@@ -55,22 +55,23 @@ enum GunzipError {
 // Inflight Throttle Guard
 // ============================================================================
 
-/// RAII guard that subtracts bytes from an atomic counter and notifies waiters on drop.
-struct InflightGuard<'a> {
-    counter: &'a std::sync::atomic::AtomicI64,
+/// An upload's charge on the inflight upload bytes, given back and its
+/// waiters notified when the last holder drops it: the handler, or the write
+/// task that carries the upload's body on after the handler is gone.
+pub(crate) struct UploadCharge {
+    state: Arc<VolumeServerState>,
     bytes: i64,
-    notify: &'a tokio::sync::Notify,
-    metric: &'a prometheus::IntGauge,
 }
 
-impl<'a> Drop for InflightGuard<'a> {
+impl Drop for UploadCharge {
     fn drop(&mut self) {
         let new_val = self
-            .counter
+            .state
+            .inflight_upload_bytes
             .fetch_sub(self.bytes, Ordering::Relaxed)
             .wrapping_sub(self.bytes);
-        self.metric.set(new_val);
-        self.notify.notify_waiters();
+        metrics::INFLIGHT_UPLOAD_SIZE.set(new_val);
+        self.state.upload_notify.notify_waiters();
     }
 }
 
@@ -3148,7 +3149,7 @@ pub async fn post_handler(
     let pending = {
         let store = state.store.read().unwrap();
         store.find_volume(vid).map(|(_, vol)| {
-            vol.track_pending_write(&Needle {
+            vol.track_incoming_write(&Needle {
                 id: needle_id,
                 cookie,
                 ..Needle::default()
@@ -3229,12 +3230,10 @@ pub async fn post_handler(
             .wrapping_add(charged);
         metrics::INFLIGHT_UPLOAD_SIZE.set(new_val);
     }
-    let _upload_guard = InflightGuard {
-        counter: &state.inflight_upload_bytes,
+    let upload_charge = Arc::new(UploadCharge {
+        state: state.clone(),
         bytes: charged,
-        notify: &state.upload_notify,
-        metric: &metrics::INFLIGHT_UPLOAD_SIZE,
-    };
+    });
 
     let content_type_str = headers
         .get(header::CONTENT_TYPE)
@@ -3884,11 +3883,13 @@ pub async fn post_handler(
 
     let (write_result, refused_before_append) = match local_refusal {
         Some(refused) => (Err(refused), true),
-        None => match write_upload_needle(&state, vid, n, fsync, pending).await {
-            Ok(Ok(written)) => (Ok(written), false),
-            Ok(Err(refused)) => (Err(refused), true),
-            Err(error) => (Err(error), false),
-        },
+        None => {
+            match write_upload_needle(&state, vid, n, fsync, pending, upload_charge.clone()).await {
+                Ok(Ok(written)) => (Ok(written), false),
+                Ok(Err(refused)) => (Err(refused), true),
+                Err(error) => (Err(error), false),
+            }
+        }
     };
 
     // No leader-known gate: when the lookup cannot run, the write must fail
@@ -3969,20 +3970,24 @@ pub async fn post_handler(
         }
     };
 
-    // _upload_guard drops here, releasing inflight bytes
+    // The handler's hold on upload_charge drops here; a write task still
+    // carrying the body keeps the bytes charged until it is done.
+    drop(upload_charge);
     resp
 }
 
 /// Durable uploads use the batching worker unless the server is stopping.
 /// Only an inner error proves refusal before append. `pending` is None when no
 /// volume was mounted as the upload came in: a delete reaching one mounted
-/// since could not cancel it.
+/// since could not cancel it. `charge` stays held by the write for as long as
+/// it carries the body, also after the handler is gone.
 async fn write_upload_needle(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
     mut n: Needle,
     fsync: bool,
     pending: Option<PendingWrite>,
+    charge: Arc<UploadCharge>,
 ) -> Result<
     Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
     crate::storage::volume::VolumeError,
@@ -3992,7 +3997,10 @@ async fn write_upload_needle(
     };
     let queued = fsync && !*state.is_stopping.read().unwrap();
     if queued && let Some(wq) = state.write_queue.get() {
-        return wq.submit(vid, n, fsync, Some(pending)).await.map(Ok);
+        return wq
+            .submit(vid, n, fsync, Some(pending), charge)
+            .await
+            .map(Ok);
     }
     let vol = {
         let store = state.store.read().unwrap();
@@ -4007,14 +4015,34 @@ async fn write_upload_needle(
     if !vol.tracks_pending_write(&pending) {
         return Ok(Err(crate::storage::volume::VolumeError::NotFound));
     }
-    if fsync {
-        vol.write_pending_needles(&mut [(n, true)], &[Some(pending)])
-            .pop()
-            .unwrap_or(Err(crate::storage::volume::VolumeError::NotFound))
-            .map(Ok)
-    } else {
-        vol.write_pending_needle_unsynced(&mut n, Some(&pending))
-    }
+    // The wait for earlier writes, the comparison and the write run in a
+    // task of their own: a handler dropped during the wait (a client that
+    // disconnected while its replicas are being written) still has its write
+    // land, as it did when nothing came before the write. The write enters
+    // before the task is spawned, so a later upload of the same id that
+    // enters first still waits for it, and the task keeps the body charged.
+    let mut pending = pending;
+    pending.enter();
+    tokio::spawn(async move {
+        let _charge = charge;
+        pending.wait_for_earlier_writes().await;
+        // Inline, as the write below is: compared before the locks either way.
+        vol.check_rewrite(&n, &mut pending);
+        if fsync {
+            vol.write_pending_needles(&mut [(n, true)], &[Some(pending)])
+                .pop()
+                .unwrap_or(Err(crate::storage::volume::VolumeError::NotFound))
+                .map(Ok)
+        } else {
+            vol.write_pending_needle_unsynced(&mut n, Some(&pending))
+        }
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(crate::storage::volume::VolumeError::Io(
+            std::io::Error::other(format!("upload write task failed: {e}")),
+        ))
+    })
 }
 
 // ============================================================================
@@ -7611,12 +7639,14 @@ pub(crate) mod tests {
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 0);
     }
 
-    /// write_upload_needle for a write tracked on volume 1, as post_handler
-    /// tracks it.
+    /// write_upload_needle for a write tracked on volume 1 and charged
+    /// `bytes` of the inflight upload bytes, as post_handler tracks and
+    /// charges it.
     async fn write_tracked_needle(
         state: &Arc<VolumeServerState>,
         n: Needle,
         fsync: bool,
+        bytes: i64,
     ) -> Result<
         Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
         crate::storage::volume::VolumeError,
@@ -7626,7 +7656,14 @@ pub(crate) mod tests {
             let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
             vol.track_pending_write(&n)
         };
-        write_upload_needle(state, VolumeId(1), n, fsync, Some(pending)).await
+        state
+            .inflight_upload_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        let charge = Arc::new(UploadCharge {
+            state: state.clone(),
+            bytes,
+        });
+        write_upload_needle(state, VolumeId(1), n, fsync, Some(pending), charge).await
     }
 
     /// Starts an upload whose body has been sent but not ended. The first
@@ -11639,7 +11676,7 @@ Content-Type: application/octet-stream\r\n\r\n"
             n.checksum = CRC::new(&n.data);
             let write = tokio::spawn({
                 let state = state.clone();
-                async move { write_tracked_needle(&state, n, fsync).await }
+                async move { write_tracked_needle(&state, n, fsync, 0).await }
             });
             let deadline = Instant::now() + Duration::from_secs(10);
             while vol.pending_writes_for_test(NeedleId(id)) == 0 {
@@ -11679,6 +11716,182 @@ Content-Type: application/octet-stream\r\n\r\n"
         }
     }
 
+    /// An upload whose handler is dropped while it waits for an earlier write
+    /// of its id (a client that disconnected while its replicas are being
+    /// written) still lands once that write returns, inline and through the
+    /// write queue, and its tracking ends with it. The upload's charge stays
+    /// with the body until the write no longer carries it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_upload_dropped_while_waiting_for_an_earlier_write_still_lands() {
+        use crate::server::write_queue::{SyncBatchOption, WriteQueue};
+        use std::time::{Duration, Instant};
+
+        for fsync in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = volume_test_state(&tmp);
+            assert!(
+                state
+                    .write_queue
+                    .set(WriteQueue::new(
+                        state.clone(),
+                        128,
+                        SyncBatchOption::default()
+                    ))
+                    .is_ok()
+            );
+            let vol = state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1;
+            let id = NeedleId(0x6e7a_0d01);
+            let mut n = Needle {
+                id,
+                cookie: Cookie(TEST_COOKIE),
+                data: b"after the drop".to_vec(),
+                data_size: 14,
+                ..Needle::default()
+            };
+            n.checksum = CRC::new(&n.data);
+            let earlier = vol.track_pending_write(&n);
+
+            let write = tokio::spawn({
+                let state = state.clone();
+                async move { write_tracked_needle(&state, n, fsync, 14).await }
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while vol.pending_writes_for_test(id) < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "fsync={fsync}: the write never registered"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                !write.is_finished(),
+                "fsync={fsync}: the write did not wait"
+            );
+            write.abort();
+            assert!(write.await.unwrap_err().is_cancelled());
+            assert_eq!(
+                state.inflight_upload_bytes.load(Ordering::Relaxed),
+                14,
+                "fsync={fsync}: the charge left with the handler, not the body"
+            );
+            drop(earlier);
+
+            loop {
+                let mut got = Needle {
+                    id,
+                    ..Needle::default()
+                };
+                let read = vol.read_needle(&mut got);
+                if read.is_ok()
+                    && vol.pending_writes_for_test(id) == 0
+                    && state.inflight_upload_bytes.load(Ordering::Relaxed) == 0
+                {
+                    assert_eq!(got.data, b"after the drop", "fsync={fsync}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "fsync={fsync}: the dropped upload never landed: {read:?}, {} pending, {} charged",
+                    vol.pending_writes_for_test(id),
+                    state.inflight_upload_bytes.load(Ordering::Relaxed)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    /// An upload enters the volume when it is handed to its write, not when
+    /// the task carrying the write first runs: a write of the same id that
+    /// enters after the hand-off waits for the upload, inline and through
+    /// the write queue.
+    #[tokio::test]
+    async fn test_upload_enters_when_handed_to_its_write() {
+        use crate::server::write_queue::{SyncBatchOption, WriteQueue};
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        for fsync in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = volume_test_state(&tmp);
+            assert!(
+                state
+                    .write_queue
+                    .set(WriteQueue::new(
+                        state.clone(),
+                        128,
+                        SyncBatchOption::default()
+                    ))
+                    .is_ok()
+            );
+            let vol = state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1;
+            let needle = |data: &[u8]| {
+                let mut n = Needle {
+                    id: NeedleId(0x6e7a_0d02),
+                    cookie: Cookie(TEST_COOKIE),
+                    data: data.to_vec(),
+                    data_size: data.len() as u32,
+                    ..Needle::default()
+                };
+                n.checksum = CRC::new(&n.data);
+                n
+            };
+            let earlier = vol.track_pending_write(&needle(b"earlier"));
+            let upload = needle(b"the upload");
+            let incoming = vol.track_incoming_write(&upload);
+            let charge = Arc::new(UploadCharge {
+                state: state.clone(),
+                bytes: 0,
+            });
+            // Handed off but not run: this test's runtime has one thread, and
+            // nothing has yielded to the task carrying the write yet.
+            let mut write = Box::pin(write_upload_needle(
+                &state,
+                VolumeId(1),
+                upload,
+                fsync,
+                Some(incoming),
+                charge,
+            ));
+            assert!(
+                write
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            let mut later = vol.track_pending_write(&needle(b"later"));
+            drop(earlier);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                later.wait_for_earlier_writes(),
+            )
+            .await
+            .unwrap();
+            let mut got = Needle {
+                id: NeedleId(0x6e7a_0d02),
+                ..Needle::default()
+            };
+            assert!(
+                vol.read_needle(&mut got).is_ok(),
+                "fsync={fsync}: the later write did not wait for the upload"
+            );
+            assert_eq!(got.data, b"the upload", "fsync={fsync}");
+            assert!(write.await.unwrap().is_ok(), "fsync={fsync}");
+        }
+    }
+
     /// Issue #801: an fsync upload takes the per-volume worker so its sync is
     /// shared across the batch (Go's `writeNeedle2` split); a non-fsync write,
     /// or an fsync write landing while the server is stopping, takes the
@@ -11711,20 +11924,20 @@ Content-Type: application/octet-stream\r\n\r\n"
             n
         };
 
-        write_tracked_needle(&state, needle(0x6e7a_0b01), true)
+        write_tracked_needle(&state, needle(0x6e7a_0b01), true, 0)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(queue.submits_for_test(), 1);
 
-        write_tracked_needle(&state, needle(0x6e7a_0b02), false)
+        write_tracked_needle(&state, needle(0x6e7a_0b02), false, 0)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(queue.submits_for_test(), 1);
 
         *state.is_stopping.write().unwrap() = true;
-        write_tracked_needle(&state, needle(0x6e7a_0b03), true)
+        write_tracked_needle(&state, needle(0x6e7a_0b03), true, 0)
             .await
             .unwrap()
             .unwrap();

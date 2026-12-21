@@ -28,7 +28,9 @@ use crate::storage::io_error::{IoErrorTracker, StreakMark};
 use crate::storage::needle::crc::CRC;
 use crate::storage::needle::needle::{self, Needle, NeedleError, get_actual_size};
 use crate::storage::needle_map::sorted_file::SortedFileNeedleMap;
-use crate::storage::needle_map::{CompactNeedleMap, NeedleMap, NeedleMapKind, RedbNeedleMap};
+use crate::storage::needle_map::{
+    CompactNeedleMap, NeedleMap, NeedleMapKind, NeedleValue, RedbNeedleMap,
+};
 use crate::storage::page_cache::{self, ReadCacheDropper, WriteCacheDropper};
 use crate::storage::super_block::{ReplicaPlacement, SUPER_BLOCK_SIZE, SuperBlock};
 use crate::storage::types::*;
@@ -648,6 +650,48 @@ pub(crate) mod commit_swap_hook {
         if let Some(hook) = hook {
             hook();
         }
+    }
+}
+
+/// Test seam: a hook sees, and may hold or replace, every read
+/// `check_rewrite` makes of a stored record. It is given the read it stands
+/// in for.
+#[cfg(test)]
+pub(crate) mod rewrite_read_hook {
+    use super::DataFileAccessControl;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) type Read<'a> = &'a dyn Fn(&mut [u8], u64) -> io::Result<()>;
+    pub(crate) type Hook = Arc<dyn Fn(Read<'_>, &mut [u8], u64) -> io::Result<()> + Send + Sync>;
+    static HOOKS: Mutex<Vec<(usize, Hook)>> = Mutex::new(Vec::new());
+
+    pub(crate) struct Registration(usize);
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            HOOKS.lock().unwrap().retain(|(key, _)| *key != self.0);
+        }
+    }
+
+    /// Keyed by the volume instance, so parallel tests do not see each other.
+    pub(crate) fn register(
+        volume: &super::Volume,
+        hook: impl Fn(Read<'_>, &mut [u8], u64) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Registration {
+        let key = Arc::as_ptr(&volume.data_file_access_control) as usize;
+        HOOKS.lock().unwrap().push((key, Arc::new(hook)));
+        Registration(key)
+    }
+
+    pub(crate) fn find(instance: &Arc<DataFileAccessControl>) -> Option<Hook> {
+        let key = Arc::as_ptr(instance) as usize;
+        HOOKS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, hook)| hook.clone())
     }
 }
 
@@ -2069,11 +2113,47 @@ const NO_WRITE_OR_DELETE: u8 = 1;
 const NO_WRITE_CAN_DELETE: u8 = 2;
 
 #[derive(Default)]
-struct PendingWrites(Mutex<HashMap<NeedleId, Vec<Arc<CancelFlag>>>>);
+struct PendingWrites(Mutex<HashMap<NeedleId, Vec<Arc<TrackedWrite>>>>);
 
-struct CancelFlag {
+struct TrackedWrite {
     cookie: Cookie,
     cancelled: AtomicBool,
+    /// Set when the write returns, for the writes of its id that entered
+    /// after it and wait for it before comparing (see `Volume::check_rewrite`).
+    returned: tokio::sync::watch::Sender<bool>,
+    /// Whether the write has entered the volume: false for an upload tracked
+    /// before its body is read, until it reaches the write path. Only writes
+    /// that entered are waited for, since an upload still coming in may itself
+    /// be about to wait for this one.
+    entered: AtomicBool,
+    /// The write of the same id this one still has to wait for: the latest
+    /// that had entered when this one did, and None once the wait is over.
+    /// Each write waits for its predecessor before it returns, so the chain
+    /// orders every write of the id while each holds one link, however many
+    /// are queued. A write that returns before its wait is over (an upload
+    /// whose client went away) leaves its link here, and its successor
+    /// waits for that write instead, as it would have. Mirrors Go's
+    /// PendingWrite.earlier, whose writes cannot leave mid-wait.
+    waits_for: Mutex<Option<Arc<TrackedWrite>>>,
+}
+
+impl PendingWrites {
+    /// Sets `flag` as the latest write of its id to enter the volume and
+    /// links it to the one that entered before it. `writes` keeps the writes
+    /// that entered in the order they did, after the uploads still coming in
+    /// that were tracked before them.
+    fn enter(writes: &mut Vec<Arc<TrackedWrite>>, flag: &Arc<TrackedWrite>) {
+        if let Some(at) = writes.iter().position(|w| Arc::ptr_eq(w, flag)) {
+            writes.remove(at);
+        }
+        *flag.waits_for.lock().unwrap() = writes
+            .iter()
+            .rev()
+            .find(|w| w.entered.load(Ordering::Acquire))
+            .cloned();
+        flag.entered.store(true, Ordering::Release);
+        writes.push(flag.clone());
+    }
 }
 
 /// A write that has not returned yet, an upload from before its body is read.
@@ -2083,8 +2163,67 @@ struct CancelFlag {
 pub struct PendingWrite {
     writes: Arc<PendingWrites>,
     id: NeedleId,
-    flag: Arc<CancelFlag>,
+    flag: Arc<TrackedWrite>,
+    /// What the write learned, before the volume locks, about the record of
+    /// its id it replaces; see `Volume::check_rewrite`.
+    rewrite: Option<RewriteCheck>,
 }
+
+impl PendingWrite {
+    /// Marks an upload tracked before its body was read as entering the
+    /// volume, behind the latest write of its id that had entered. Called by
+    /// `wait_for_earlier_writes` if the write has not entered yet.
+    pub fn enter(&mut self) {
+        if self.flag.entered.load(Ordering::Acquire) {
+            return;
+        }
+        let mut by_id = self.writes.0.lock().unwrap();
+        PendingWrites::enter(by_id.entry(self.id).or_default(), &self.flag);
+    }
+
+    /// Waits for the writes of the same id that were pending when this one
+    /// entered, as the volume locks would make it wait anyway. A write sent
+    /// again while its first copy still waits for the locks (a replica
+    /// forward whose primary gave up) then compares itself with that copy in
+    /// `Volume::check_rewrite` instead of finding no record and comparing
+    /// under the locks after the copy landed. Async, so a wait holds no
+    /// thread that the earlier write may need to finish.
+    pub async fn wait_for_earlier_writes(&mut self) {
+        self.enter();
+        loop {
+            let earlier = self.flag.waits_for.lock().unwrap().clone();
+            let Some(earlier) = earlier else {
+                return;
+            };
+            // The sender lives as long as `earlier`, so this ends only when
+            // that write has returned.
+            let _ = earlier.returned.subscribe().wait_for(|r| *r).await;
+            // Whatever it still had to wait for when it returned, this one
+            // waits for in its place.
+            let rest = earlier.waits_for.lock().unwrap().clone();
+            *self.flag.waits_for.lock().unwrap() = rest;
+        }
+    }
+}
+
+/// What a write of a file id the volume already holds learned about the
+/// record it replaces before taking the volume's locks: whether the record
+/// holds the same cookie, checksum and data (`is_file_unchanged`'s answer)
+/// and the record's header for the cookie check. Valid only while the needle
+/// map still points at the same offset and size of the same loaded files.
+struct RewriteCheck {
+    offset: Offset,
+    size: Size,
+    compaction_revision: u16,
+    load_generation: u64,
+    /// Cookie, id and size, and the flags when the record was read to its end.
+    stored: Needle,
+    same: bool,
+}
+
+/// The most of a stored record `check_rewrite` holds at a time: every rewrite
+/// comparing at once holds one such buffer.
+const REWRITE_COMPARE_CHUNK: usize = 256 * 1024;
 
 /// A write cancelled before it appends is refused: its delete may already be
 /// durable, and an unsynced row could outlive its tombstone.
@@ -2101,6 +2240,7 @@ impl PendingWrite {
 impl Drop for PendingWrite {
     fn drop(&mut self) {
         let mut by_id = self.writes.0.lock().unwrap();
+        self.flag.returned.send_replace(true);
         if let Some(writes) = by_id.get_mut(&self.id) {
             writes.retain(|w| !Arc::ptr_eq(w, &self.flag));
             if writes.is_empty() {
@@ -3572,7 +3712,7 @@ impl Volume {
         if let Err(refused) = self.check_writable() {
             return Ok(Err(refused));
         }
-        let written = self.do_write_request(&mut io, n, true, false)?;
+        let written = self.do_write_request(&mut io, n, true, false, pending)?;
         self.drop_cancelled_write(&mut io, pending, n, &written)?;
         Ok(Ok(written))
     }
@@ -3624,7 +3764,7 @@ impl Volume {
                         if is_cancelled_write(pending) {
                             return Err(VolumeError::Deleted);
                         }
-                        self.do_write_request(&mut io, n, true, false)
+                        self.do_write_request(&mut io, n, true, false, pending)
                     });
                     results.push(written.and_then(|written| {
                         self.drop_cancelled_write(&mut io, pending, n, &written)
@@ -3658,10 +3798,11 @@ impl Volume {
             let mut io = self.io.write().unwrap();
             last_append_at_ns = io.last_append_at_ns;
             for (i, (n, fsync)) in run.iter_mut().enumerate() {
-                let r = if is_cancelled_write(pending.get(i).and_then(Option::as_ref)) {
+                let tracked = pending.get(i).and_then(Option::as_ref);
+                let r = if is_cancelled_write(tracked) {
                     Err(VolumeError::Deleted)
                 } else {
-                    self.append_unpublished(&mut io, n, &mut last_append_at_ns)
+                    self.append_unpublished(&mut io, n, &mut last_append_at_ns, tracked)
                 };
                 marks.push(self.io_errors.mark());
                 if let Ok(Some(offset)) = r {
@@ -3778,9 +3919,10 @@ impl Volume {
         io: &mut VolumeIo,
         n: &mut Needle,
         last_append_at_ns: &mut u64,
+        pending: Option<&PendingWrite>,
     ) -> Result<Option<u64>, VolumeError> {
         self.check_writable()?;
-        if self.prepare_write(io, n, true)? {
+        if self.prepare_write(io, n, true, pending)? {
             return Ok(None);
         }
         n.append_at_ns = get_append_at_ns(*last_append_at_ns);
@@ -3892,8 +4034,9 @@ impl Volume {
         n: &mut Needle,
         check_cookie: bool,
         fsync: bool,
+        pending: Option<&PendingWrite>,
     ) -> Result<(u64, Size, bool), VolumeError> {
-        if self.prepare_write(io, n, check_cookie)? {
+        if self.prepare_write(io, n, check_cookie, pending)? {
             // Nothing to append, but the write this matched may have been
             // non-durable, and the caller is asking for the content to be on
             // disk. Its .idx row can be sitting in the page cache too, so both
@@ -3948,6 +4091,7 @@ impl Volume {
         io: &VolumeIo,
         n: &mut Needle,
         check_cookie: bool,
+        pending: Option<&PendingWrite>,
     ) -> Result<bool, VolumeError> {
         // TTL inheritance from volume (matching Go's writeNeedle2)
         {
@@ -3965,23 +4109,52 @@ impl Volume {
             n.checksum = crate::storage::needle::crc::CRC::new(&n.data);
         }
 
+        let indexed = match io.nm.as_ref() {
+            Some(nm) => nm.get(n.id),
+            None => Ok(None),
+        };
+        // The comparison the write made before the locks, if it still
+        // describes the record the needle map holds.
+        let rewrite = match &indexed {
+            Ok(Some(nv)) => self.rewrite_for(pending, nv),
+            _ => None,
+        };
+
         // Dedup check (matches Go: n.DataSize = oldNeedle.DataSize on dedup)
-        if let Some(old_data_size) = self.is_file_unchanged(io, n) {
+        if let Some(check) = rewrite {
+            // is_file_unchanged's rule: a needle with a TTL is always rewritten.
+            if check.same
+                && self.super_block.read().unwrap().ttl == crate::storage::needle::ttl::TTL::EMPTY
+                && !n.has_ttl()
+                && !check.stored.has_ttl()
+            {
+                n.data_size = n.data.len() as u32;
+                return Ok(true);
+            }
+        } else if let Some(old_data_size) = self.is_file_unchanged(io, n) {
             n.data_size = old_data_size;
             return Ok(true);
         }
 
         // Cookie validation for existing needle (matches Go: check whenever nm.Get returns ok)
-        let indexed = match io.nm.as_ref() {
-            Some(nm) => nm.get(n.id)?,
-            None => None,
-        };
-        if let Some(nv) = indexed
+        if let Some(nv) = indexed?
             && !nv.offset.is_zero()
         {
             let mut existing = Needle::default();
-            // Read only the header to check cookie
-            self.read_needle_header_unlocked(io, &mut existing, nv.offset.to_actual_offset())?;
+            match rewrite {
+                // The header the comparison read: this id and the indexed size.
+                Some(check) => {
+                    existing.cookie = check.stored.cookie;
+                    existing.id = check.stored.id;
+                    existing.size = check.stored.size;
+                }
+                // Read only the header to check cookie
+                None => self.read_needle_header_unlocked(
+                    io,
+                    &mut existing,
+                    nv.offset.to_actual_offset(),
+                )?,
+            }
 
             if existing.id != n.id && existing.size != nv.size {
                 // a 4-byte index entry can index past the 32 GiB wrap: the
@@ -4167,6 +4340,113 @@ impl Volume {
         Ok(())
     }
 
+    /// Compares a write of a file id the volume already holds with the
+    /// record it replaces, holding no volume lock, and keeps the answer with
+    /// the write for `prepare_write`. That record used to be read only under
+    /// `data_file_sync_lock` and the write lease: `is_file_unchanged` read it
+    /// whole and the cookie check its header. On a disk with a deep read
+    /// queue that read waited behind every read queued before it while every
+    /// other write and read of the volume waited for the locks. Compared
+    /// here, only this write waits for the disk, and it holds at most
+    /// `REWRITE_COMPARE_CHUNK` bytes of the record while it does.
+    ///
+    /// Call it after `PendingWrite::wait_for_earlier_writes`. It compares
+    /// nothing when the id is new, the volume is not on a local disk or the
+    /// record cannot be compared; the write then checks under the locks as
+    /// before. The read goes through the volume's `-dat.readMode` on a handle
+    /// of its own, so a compaction commit in the meantime cannot break it:
+    /// `prepare_write` then finds another compaction revision and checks
+    /// again.
+    pub fn check_rewrite(&self, n: &Needle, pending: &mut PendingWrite) {
+        pending.rewrite = None;
+        if !self.tracks_pending_write(pending) || (n.checksum == CRC(0) && !n.data.is_empty()) {
+            // prepare_write computes a missing checksum under the locks.
+            return;
+        }
+        let (source, nv, compaction_revision, load_generation, version, always_rewritten) = {
+            let _guard = self.data_file_access_control.read_lock();
+            if self.unavailable_error().is_some() {
+                return;
+            }
+            let io = self.io.read().unwrap();
+            let Some(Ok(Some(nv))) = io.nm.as_ref().map(|nm| nm.get(n.id)) else {
+                return;
+            };
+            if nv.offset.is_zero() || !nv.size.is_valid() {
+                return;
+            }
+            let source = match self.read_source(&io) {
+                Ok(NeedleStreamSource::Remote(_)) | Err(_) => return,
+                Ok(source) => source,
+            };
+            let version = self.version();
+            let (compaction_revision, volume_ttl) = {
+                let super_block = self.super_block.read().unwrap();
+                (super_block.compaction_revision, super_block.ttl)
+            };
+            (
+                source,
+                nv,
+                compaction_revision,
+                self.load_generation.load(Ordering::Relaxed),
+                version,
+                // is_file_unchanged's rule: a needle with a TTL is always
+                // rewritten, so its data need not be compared; the cookie
+                // check still needs the header.
+                volume_ttl != crate::storage::needle::ttl::TTL::EMPTY || n.has_ttl(),
+            )
+        };
+
+        #[cfg(test)]
+        let hook = rewrite_read_hook::find(&self.data_file_access_control);
+        let read_at = |buf: &mut [u8], at: u64| {
+            #[cfg(test)]
+            if let Some(hook) = &hook {
+                return hook(
+                    &|buf: &mut [u8], at: u64| source.read_exact_at(buf, at),
+                    buf,
+                    at,
+                );
+            }
+            source.read_exact_at(buf, at)
+        };
+        let offset = nv.offset.to_actual_offset() as u64;
+        let compared = if always_rewritten {
+            n.stored_header(read_at, offset, nv.size)
+                .map(|stored| (stored, false))
+        } else {
+            let mut buf = vec![0u8; n.data.len().clamp(1, REWRITE_COMPARE_CHUNK)];
+            n.compare_stored(read_at, offset, nv.size, version, &mut buf)
+        };
+        if let Ok((stored, same)) = compared {
+            pending.rewrite = Some(RewriteCheck {
+                offset: nv.offset,
+                size: nv.size,
+                compaction_revision,
+                load_generation,
+                stored,
+                same,
+            });
+        }
+    }
+
+    /// The write's `check_rewrite` answer if it still describes the record
+    /// the needle map holds for its id (`nv`): same offset and size, and the
+    /// same files (no compaction commit or reload since). Called under the
+    /// volume's write locks.
+    fn rewrite_for<'a>(
+        &self,
+        pending: Option<&'a PendingWrite>,
+        nv: &NeedleValue,
+    ) -> Option<&'a RewriteCheck> {
+        let check = pending?.rewrite.as_ref()?;
+        let same_record = check.offset == nv.offset
+            && check.size == nv.size
+            && check.compaction_revision == self.super_block.read().unwrap().compaction_revision
+            && check.load_generation == self.load_generation.load(Ordering::Relaxed);
+        same_record.then_some(check)
+    }
+
     /// Check if the needle is unchanged from the existing one on disk.
     /// Returns `Some(old_data_size)` if unchanged, `None` otherwise.
     /// Matches Go's isFileUnchanged which also sets n.DataSize = oldNeedle.DataSize.
@@ -4262,22 +4542,37 @@ impl Volume {
         Ok((offset, n.size, actual_size))
     }
 
+    /// Tracks a write as it enters the volume.
     pub fn track_pending_write(&self, n: &Needle) -> PendingWrite {
-        let flag = Arc::new(CancelFlag {
+        self.track_write(n, true)
+    }
+
+    /// Tracks an upload before it waits for budget or its body is read; it
+    /// enters the volume when it reaches the write path.
+    pub fn track_incoming_write(&self, n: &Needle) -> PendingWrite {
+        self.track_write(n, false)
+    }
+
+    fn track_write(&self, n: &Needle, entered: bool) -> PendingWrite {
+        let flag = Arc::new(TrackedWrite {
             cookie: n.cookie,
             cancelled: AtomicBool::new(false),
+            returned: tokio::sync::watch::Sender::new(false),
+            entered: AtomicBool::new(false),
+            waits_for: Mutex::new(None),
         });
-        self.pending_writes
-            .0
-            .lock()
-            .unwrap()
-            .entry(n.id)
-            .or_default()
-            .push(flag.clone());
+        let mut by_id = self.pending_writes.0.lock().unwrap();
+        let writes = by_id.entry(n.id).or_default();
+        if entered {
+            PendingWrites::enter(writes, &flag);
+        } else {
+            writes.push(flag.clone());
+        }
         PendingWrite {
             writes: self.pending_writes.clone(),
             id: n.id,
             flag,
+            rewrite: None,
         }
     }
 
@@ -11141,6 +11436,82 @@ mod tests {
         }
     }
 
+    /// An upload is tracked before its body is read, and may wait to enter the
+    /// volume behind a write of the same id. A write entering the volume waits
+    /// only for the writes that entered before it, never for such an upload;
+    /// the upload, once it enters, waits for the writes that entered before it.
+    #[test]
+    fn test_write_does_not_wait_for_an_upload_still_coming_in() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+
+        let mut incoming = v.track_incoming_write(&pending_needle(1, b""));
+        let mut entered = v.track_pending_write(&pending_needle(1, b"payload"));
+        assert!(
+            waits_for(&entered).is_none(),
+            "a write entering the volume waits for an upload still coming in"
+        );
+        futures::executor::block_on(entered.wait_for_earlier_writes());
+
+        incoming.enter();
+        assert!(
+            links(waits_for(&incoming), &entered),
+            "an upload entering the volume does not wait for the write that entered before it"
+        );
+        drop(entered);
+        futures::executor::block_on(incoming.wait_for_earlier_writes());
+    }
+
+    /// The write a pending write still has to wait for.
+    fn waits_for(w: &PendingWrite) -> Option<Arc<TrackedWrite>> {
+        w.flag.waits_for.lock().unwrap().clone()
+    }
+
+    fn links(link: Option<Arc<TrackedWrite>>, to: &PendingWrite) -> bool {
+        link.is_some_and(|link| Arc::ptr_eq(&link, &to.flag))
+    }
+
+    /// A write entering the volume keeps one link, to the latest write of
+    /// its id that entered before it, so however many rewrites of an id are
+    /// queued each holds one; an upload still coming in is skipped, and goes
+    /// behind the latest once it enters. A write that returns before its own
+    /// wait is over (its client went away) leaves what it still waited for to
+    /// the write behind it.
+    #[test]
+    fn test_writes_of_an_id_wait_in_a_chain() {
+        use futures::FutureExt;
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let n = || pending_needle(1, b"payload");
+
+        let mut incoming = v.track_incoming_write(&n());
+        let first = v.track_pending_write(&n());
+        let mut second = v.track_pending_write(&n());
+        let mut third = v.track_pending_write(&n());
+        assert!(waits_for(&first).is_none());
+        assert!(links(waits_for(&second), &first));
+        assert!(links(waits_for(&third), &second));
+        incoming.enter();
+        assert!(
+            links(waits_for(&incoming), &third),
+            "an upload entering the volume goes behind the latest write that entered"
+        );
+
+        assert!(second.wait_for_earlier_writes().now_or_never().is_none());
+        drop(second);
+        assert!(
+            third.wait_for_earlier_writes().now_or_never().is_none(),
+            "a write behind one that left mid-wait went ahead of the write before that"
+        );
+        assert!(links(waits_for(&third), &first));
+        drop(first);
+        futures::executor::block_on(third.wait_for_earlier_writes());
+        assert!(waits_for(&third).is_none());
+        drop(third);
+        futures::executor::block_on(incoming.wait_for_earlier_writes());
+        assert!(waits_for(&incoming).is_none());
+    }
+
     /// A durable write taken back appends its tombstone after the .dat sync;
     /// the tombstone is flushed before the .idx row that points at it.
     #[test]
@@ -11162,6 +11533,547 @@ mod tests {
         let pending = v.track_pending_write(&n);
         write_pending(&v, n, true, pending).unwrap();
         assert_eq!(v.sync_counts_for_test(), (3, 2));
+    }
+
+    /// A write as the upload handler sends it, with its checksum.
+    fn rewrite_needle(id: u64, cookie: u32, data: &[u8]) -> Needle {
+        let mut n = batch_needle(id, cookie, data);
+        n.checksum = CRC::new(&n.data);
+        n
+    }
+
+    /// A write the way the upload paths make it: tracked, compared with the
+    /// record it replaces before the volume locks, then written.
+    fn write_compared(
+        v: &Volume,
+        mut n: Needle,
+        fsync: bool,
+    ) -> Result<(u64, Size, bool), VolumeError> {
+        let mut pending = v.track_pending_write(&n);
+        futures::executor::block_on(pending.wait_for_earlier_writes());
+        v.check_rewrite(&n, &mut pending);
+        if fsync {
+            write_pending(v, n, true, pending)
+        } else {
+            v.write_pending_needle_unsynced(&mut n, Some(&pending))
+                .and_then(|written| written)
+        }
+    }
+
+    /// Makes check_rewrite read through `read`, and counts the reads.
+    fn read_rewrites_through(
+        v: &Volume,
+        read: impl Fn(rewrite_read_hook::Read<'_>, &mut [u8], u64) -> io::Result<()>
+        + Send
+        + Sync
+        + 'static,
+    ) -> (
+        rewrite_read_hook::Registration,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reads.clone();
+        let hook = rewrite_read_hook::register(v, move |real, buf, at| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            read(real, buf, at)
+        });
+        (hook, reads)
+    }
+
+    /// Holds whoever passes it until it is opened, and tells when the first
+    /// one arrived.
+    #[derive(Default)]
+    struct Gate {
+        state: Mutex<(bool, bool)>, // (reached, open)
+        changed: Condvar,
+    }
+
+    impl Gate {
+        fn pass(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.0 = true;
+            self.changed.notify_all();
+            while !state.1 {
+                state = self.changed.wait(state).unwrap();
+            }
+        }
+
+        fn reached_within(&self, timeout: Duration) -> bool {
+            let state = self.state.lock().unwrap();
+            let (state, _) = self
+                .changed
+                .wait_timeout_while(state, timeout, |state| !state.0)
+                .unwrap();
+            state.0
+        }
+
+        fn open(&self) {
+            self.state.lock().unwrap().1 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    fn pending_count(v: &Volume, id: NeedleId) -> usize {
+        v.pending_writes
+            .0
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map_or(0, Vec::len)
+    }
+
+    /// A rewrite compares itself with the record it replaces holding no
+    /// volume lock: while that read waits for the disk, other writes and
+    /// reads of the volume go on, and the rewrite then finds itself
+    /// unchanged.
+    #[test]
+    fn test_rewrite_compares_without_the_volume_locks() {
+        for fsync in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
+            let payload = vec![b'a'; 600 * 1024];
+            write_compared(&v, rewrite_needle(1, 0xaa, &payload), fsync).unwrap();
+            let before = dat_len(&v);
+
+            let gate = Arc::new(Gate::default());
+            let (_hook, reads) = read_rewrites_through(&v, {
+                let gate = gate.clone();
+                move |read, buf, at| {
+                    gate.pass();
+                    read(buf, at)
+                }
+            });
+            let rewrite = {
+                let v = v.clone();
+                let n = rewrite_needle(1, 0xaa, &payload);
+                std::thread::spawn(move || write_compared(&v, n, fsync))
+            };
+            assert!(
+                gate.reached_within(Duration::from_secs(5)),
+                "fsync={fsync}: the rewrite never read the record it replaces"
+            );
+
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            {
+                let v = v.clone();
+                std::thread::spawn(move || {
+                    let mut other = rewrite_needle(2, 0xbb, b"another file");
+                    let written = v.write_needle(&mut other, true, fsync).and_then(|_| {
+                        let mut got = batch_needle(1, 0xaa, b"");
+                        v.read_needle(&mut got).map(|_| got.data.len())
+                    });
+                    let _ = done_tx.send(written);
+                });
+            }
+            let read_len = done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("another write or read of the volume waited for the rewrite's disk read")
+                .unwrap();
+            assert_eq!(read_len, payload.len());
+            let after_other = dat_len(&v);
+
+            gate.open();
+            let (_, _, unchanged) = rewrite.join().unwrap().unwrap();
+            assert!(
+                unchanged,
+                "fsync={fsync}: the rewrite was not found unchanged"
+            );
+            assert!(after_other > before);
+            assert_eq!(dat_len(&v), after_other, "the unchanged rewrite appended");
+            // the header, the data in chunks of at most REWRITE_COMPARE_CHUNK, the tail
+            let want_reads = 2 + payload.len().div_ceil(REWRITE_COMPARE_CHUNK);
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                want_reads,
+                "reads of a 600 KiB record"
+            );
+        }
+    }
+
+    /// Under the locks the write takes the comparison's answer instead of
+    /// reading the record again. The comparison here reads an intact copy of
+    /// the record while the .dat holds a damaged one: a second read under
+    /// the locks would find a CRC error and append.
+    #[test]
+    fn test_rewrite_uses_the_comparison_under_the_locks() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let payload = vec![b'a'; 4096];
+        write_compared(&v, rewrite_needle(1, 0xaa, &payload), false).unwrap();
+        let nv =
+            v.io.read()
+                .unwrap()
+                .nm
+                .as_ref()
+                .unwrap()
+                .get(NeedleId(1))
+                .unwrap()
+                .unwrap();
+
+        let intact = std::fs::read(v.file_name(".dat")).unwrap();
+        let mut damaged = intact.clone();
+        let at = nv.offset.to_actual_offset() as usize + NEEDLE_HEADER_SIZE + DATA_SIZE_SIZE + 10;
+        damaged[at] = b'b';
+        std::fs::write(v.file_name(".dat"), &damaged).unwrap();
+        let (_hook, reads) = read_rewrites_through(&v, move |_, buf, at| {
+            let at = at as usize;
+            buf.copy_from_slice(&intact[at..at + buf.len()]);
+            Ok(())
+        });
+
+        let before = dat_len(&v);
+        let (_, _, unchanged) =
+            write_compared(&v, rewrite_needle(1, 0xaa, &payload), false).unwrap();
+        assert!(unchanged, "the locks read the record again");
+        assert!(reads.load(Ordering::SeqCst) > 0);
+        assert_eq!(dat_len(&v), before, "the unchanged rewrite appended");
+    }
+
+    /// A comparison made before a compaction commit describes the volume's
+    /// old files: the write checks under the locks as before. The comparison
+    /// here reads a copy in which the record differs, so it answers
+    /// "changed"; used after the commit it would append a record the volume
+    /// already holds.
+    #[test]
+    fn test_rewrite_compared_before_a_compaction_checks_again() {
+        let tmp = TempDir::new().unwrap();
+        let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
+        write_compared(&v, rewrite_needle(1, 0xaa, b"payload"), false).unwrap();
+        let nv =
+            v.io.read()
+                .unwrap()
+                .nm
+                .as_ref()
+                .unwrap()
+                .get(NeedleId(1))
+                .unwrap()
+                .unwrap();
+        let mut other = std::fs::read(v.file_name(".dat")).unwrap();
+        other[nv.offset.to_actual_offset() as usize + NEEDLE_HEADER_SIZE + DATA_SIZE_SIZE] ^= 0xff;
+
+        let gate = Arc::new(Gate::default());
+        let (_hook, _) = read_rewrites_through(&v, {
+            let gate = gate.clone();
+            move |_, buf, at| {
+                gate.pass();
+                let at = at as usize;
+                buf.copy_from_slice(&other[at..at + buf.len()]);
+                Ok(())
+            }
+        });
+        let rewrite = {
+            let v = v.clone();
+            std::thread::spawn(move || {
+                write_compared(&v, rewrite_needle(1, 0xaa, b"payload"), false)
+            })
+        };
+        assert!(
+            gate.reached_within(Duration::from_secs(5)),
+            "the rewrite never read the record it replaces"
+        );
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+        let after_commit =
+            v.io.read()
+                .unwrap()
+                .nm
+                .as_ref()
+                .unwrap()
+                .get(NeedleId(1))
+                .unwrap()
+                .unwrap();
+        // the record sits where it was: only the revision tells the files apart
+        assert_eq!(
+            (after_commit.offset, after_commit.size),
+            (nv.offset, nv.size)
+        );
+        let before = dat_len(&v);
+
+        gate.open();
+        let (_, _, unchanged) = rewrite.join().unwrap().unwrap();
+        assert!(unchanged, "the stale comparison was used after the commit");
+        assert_eq!(dat_len(&v), before, "the unchanged rewrite appended");
+    }
+
+    /// A write of a file id the volume does not hold compares nothing.
+    #[test]
+    fn test_fresh_write_compares_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let (_hook, reads) = read_rewrites_through(&v, |read, buf, at| read(buf, at));
+        write_compared(&v, rewrite_needle(1, 0xaa, b"first"), false).unwrap();
+        write_compared(&v, rewrite_needle(2, 0xaa, b"second"), true).unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        // a rewrite does compare, so the hook is in place
+        write_compared(&v, rewrite_needle(2, 0xaa, b"second"), false).unwrap();
+        assert!(reads.load(Ordering::SeqCst) > 0);
+    }
+
+    /// When the comparison cannot be made (a compaction commit swapped the
+    /// file, a read error), the locked checks decide as before: an unchanged
+    /// rewrite, a changed one, a wrong cookie.
+    #[test]
+    fn test_rewrite_without_a_comparison_checks_under_the_locks() {
+        for fsync in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+            write_compared(&v, rewrite_needle(1, 7, b"original"), fsync).unwrap();
+            let (_hook, reads) =
+                read_rewrites_through(&v, |_, _, _| Err(io::Error::other("file closed")));
+
+            let (_, _, unchanged) =
+                write_compared(&v, rewrite_needle(1, 7, b"original"), fsync).unwrap();
+            assert!(unchanged, "fsync={fsync}: same data");
+            let (_, _, unchanged) =
+                write_compared(&v, rewrite_needle(1, 7, b"changed"), fsync).unwrap();
+            assert!(!unchanged, "fsync={fsync}: changed data");
+            let mut got = batch_needle(1, 7, b"");
+            v.read_needle(&mut got).unwrap();
+            assert_eq!(got.data, b"changed");
+            let err = write_compared(&v, rewrite_needle(1, 8, b"changed"), fsync).unwrap_err();
+            assert!(matches!(err, VolumeError::CookieMismatch(8)), "{err}");
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                3,
+                "one comparison read per rewrite"
+            );
+        }
+    }
+
+    /// With a comparison that succeeds, the cookie check still refuses a
+    /// write of an existing id under another cookie, from the stored header
+    /// the comparison read.
+    #[test]
+    fn test_rewrite_comparison_keeps_the_cookie_check() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        write_compared(&v, rewrite_needle(1, 7, b"original"), false).unwrap();
+        let (_hook, reads) = read_rewrites_through(&v, |read, buf, at| read(buf, at));
+        let err = write_compared(&v, rewrite_needle(1, 8, b"original"), false).unwrap_err();
+        assert!(matches!(err, VolumeError::CookieMismatch(8)), "{err}");
+        assert!(
+            reads.load(Ordering::SeqCst) > 0,
+            "the rewrite made no comparison"
+        );
+        let mut got = batch_needle(1, 7, b"");
+        v.read_needle(&mut got).unwrap();
+        assert_eq!(got.data, b"original");
+    }
+
+    /// The comparison keeps is_file_unchanged's rule: a needle with a TTL,
+    /// stored or arriving, is always rewritten, so the rewrite restarts its
+    /// expiry on every replica.
+    #[test]
+    fn test_rewrite_comparison_keeps_the_ttl_rule() {
+        use crate::storage::needle::ttl::TTL;
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let (_hook, reads) = read_rewrites_through(&v, |read, buf, at| read(buf, at));
+        let ttl_needle = |id: u64, with_ttl: bool| {
+            let mut n = rewrite_needle(id, 0x1234, format!("payload {id}").as_bytes());
+            if with_ttl {
+                n.ttl = Some(TTL::read("1m").unwrap());
+                n.set_has_ttl();
+            }
+            n
+        };
+        let cases = [
+            ("same ttl", true, true, false),
+            ("ttl added", false, true, false),
+            ("ttl dropped", true, false, false),
+            ("no ttl", false, false, true),
+        ];
+        for (i, (name, first, second, want_unchanged)) in cases.into_iter().enumerate() {
+            let id = i as u64 + 1;
+            write_compared(&v, ttl_needle(id, first), false).unwrap();
+            let reads_before = reads.load(Ordering::SeqCst);
+            let dat_before = dat_len(&v);
+            let (_, _, unchanged) = write_compared(&v, ttl_needle(id, second), false).unwrap();
+            // an arriving TTL is known before the read: the header alone, for
+            // the cookie check; otherwise the header, the data and the tail
+            let want_reads = if second { 1 } else { 3 };
+            assert_eq!(
+                reads.load(Ordering::SeqCst) - reads_before,
+                want_reads,
+                "{name}: reads of the stored record"
+            );
+            assert_eq!(unchanged, want_unchanged, "{name}");
+            assert_eq!(dat_len(&v) > dat_before, !want_unchanged, "{name}: append");
+            let mut got = batch_needle(id, 0x1234, b"");
+            v.read_needle(&mut got).unwrap();
+            assert_eq!(got.has_ttl(), second, "{name}: stored ttl flag");
+        }
+    }
+
+    /// A needle with a TTL is always rewritten, so the comparison before the
+    /// locks reads only the stored header, for the cookie check, not the
+    /// whole record: an identical resend with a TTL, arriving or from the
+    /// volume, appends after one header read, and another cookie is still
+    /// refused. Mirrors Go's TestTtlRewriteReadsOnlyTheStoredHeader.
+    #[test]
+    fn test_ttl_rewrite_reads_only_the_stored_header() {
+        use crate::storage::needle::ttl::TTL;
+        let ttl = TTL::read("1m").unwrap();
+        let payload = vec![b'a'; 600 * 1024];
+        for (name, volume_ttl, needle_ttl) in [
+            ("arriving ttl", None, true),
+            ("volume ttl", Some(ttl), false),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let v = Volume::new(
+                dir,
+                dir,
+                VolumeId(1),
+                NeedleMapKind::InMemory,
+                &VolumeSpec {
+                    ttl: volume_ttl,
+                    ..VolumeSpec::default()
+                },
+            )
+            .unwrap();
+            let needle = |cookie: u32| {
+                let mut n = rewrite_needle(1, cookie, &payload);
+                if needle_ttl {
+                    n.ttl = Some(ttl);
+                    n.set_has_ttl();
+                }
+                n
+            };
+            write_compared(&v, needle(0xaa), false).unwrap();
+            let (_hook, reads) = read_rewrites_through(&v, |read, buf, at| read(buf, at));
+
+            let before = dat_len(&v);
+            let (_, _, unchanged) = write_compared(&v, needle(0xaa), false).unwrap();
+            assert!(!unchanged, "{name}: the resend was not appended");
+            assert!(dat_len(&v) > before, "{name}: the resend did not append");
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                1,
+                "{name}: reads of the stored record"
+            );
+
+            let err = write_compared(&v, needle(0xbb), false).unwrap_err();
+            assert!(
+                matches!(err, VolumeError::CookieMismatch(0xbb)),
+                "{name}: {err}"
+            );
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                2,
+                "{name}: reads after the refused write"
+            );
+            let mut got = batch_needle(1, 0xaa, b"");
+            v.read_needle(&mut got).unwrap();
+            assert_eq!(got.data.len(), payload.len(), "{name}");
+        }
+    }
+
+    /// A write sent again while its first copy still waits for the volume
+    /// locks (a replica forward whose primary gave up) compares itself with
+    /// the first copy once that has landed, instead of finding no record and
+    /// comparing under the locks afterwards.
+    #[test]
+    fn test_resent_write_compares_with_the_copy_still_queued() {
+        let tmp = TempDir::new().unwrap();
+        let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
+        let (_hook, reads) = read_rewrites_through(&v, |read, buf, at| read(buf, at));
+
+        let held = v.data_file_sync_lock.lock().unwrap(); // the first copy queues for the locks
+        let send = || {
+            let v = v.clone();
+            std::thread::spawn(move || {
+                write_compared(&v, rewrite_needle(1, 0xaa, b"payload"), false)
+            })
+        };
+        let wait_pending = |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pending_count(&v, NeedleId(1)) < count {
+                assert!(
+                    Instant::now() < deadline,
+                    "{count} writes never became pending"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let first = send();
+        wait_pending(1);
+        let resent = send();
+        wait_pending(2);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "the resent write compared before the first copy landed"
+        );
+        drop(held);
+
+        let (_, _, unchanged) = first.join().unwrap().unwrap();
+        assert!(!unchanged, "first copy");
+        let (_, _, unchanged) = resent.join().unwrap().unwrap();
+        assert!(unchanged, "resent copy");
+        assert!(
+            reads.load(Ordering::SeqCst) > 0,
+            "the resent write did not compare itself with the first copy before the locks"
+        );
+    }
+
+    /// Compared before the locks or under them, every rewrite gets the same
+    /// answer: two volumes with the same history, one taking every rewrite
+    /// through check_rewrite and one through the locked check alone.
+    #[test]
+    fn test_rewrite_comparison_answers_as_the_locked_check() {
+        use crate::storage::needle::ttl::TTL;
+        let tmp_a = TempDir::new().unwrap();
+        let tmp_b = TempDir::new().unwrap();
+        let compared = make_test_volume(tmp_a.path().to_str().unwrap());
+        let locked = make_test_volume(tmp_b.path().to_str().unwrap());
+        let (_hook, reads) = read_rewrites_through(&compared, |read, buf, at| read(buf, at));
+        let needle = |id: u64, cookie: u32, data: &[u8], ttl: bool| {
+            let mut n = rewrite_needle(id, cookie, data);
+            if ttl {
+                n.ttl = Some(TTL::read("3d").unwrap());
+                n.set_has_ttl();
+            }
+            n
+        };
+        let mut expected_reads = 0;
+        for id in 1..=60u64 {
+            let data: Vec<u8> = (0..(id * 997 % 5000)).map(|i| (i * id) as u8).collect();
+            let ttl = id % 5 == 0;
+            for v in [&compared, &locked] {
+                v.write_needle(&mut needle(id, 0x10, &data, ttl), true, false)
+                    .unwrap();
+            }
+            let mut changed = data.clone();
+            if let Some(b) = changed.get_mut(data.len() / 2) {
+                *b ^= 1;
+            }
+            let variants = [
+                needle(id, 0x10, &data, ttl),
+                needle(id, 0x10, &data, !ttl),
+                needle(id, 0x11, &data, ttl),
+                needle(id, 0x10, &changed, ttl),
+                needle(id, 0x10, &[&data[..], b"x"].concat(), ttl),
+                needle(id, 0x10, &data, ttl),
+            ];
+            for (variant, n) in variants.into_iter().enumerate() {
+                let mut twin = n.clone();
+                let got = write_compared(&compared, n, variant % 2 == 0);
+                let want = locked.write_needle(&mut twin, true, variant % 2 == 0);
+                assert_eq!(
+                    format!("{:?}", got.map(|(_, size, unchanged)| (size, unchanged))),
+                    format!("{:?}", want.map(|(_, size, unchanged)| (size, unchanged))),
+                    "id {id} variant {variant}"
+                );
+                expected_reads += 1;
+            }
+        }
+        assert!(
+            reads.load(Ordering::SeqCst) >= expected_reads,
+            "rewrites made no comparison"
+        );
+        assert_eq!(dat_len(&compared), dat_len(&locked));
     }
 
     // Guard the Rust integrity-check tombstone path against the Go regression
