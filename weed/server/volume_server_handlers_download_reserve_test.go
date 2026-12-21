@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -365,6 +366,19 @@ func TestDownloadOverBudgetWithNoWaitIsRefusedAtOnce(t *testing.T) {
 		t.Fatal("a read over budget waited although no wait is configured")
 	}
 	require.Equal(t, http.StatusTooManyRequests, second.Code)
+}
+
+// A refusal does not tell a request with the wrong cookie the size the needle
+// map holds for its needle id.
+func TestDownloadRefusalDoesNotRevealTheNeedleSize(t *testing.T) {
+	vs, needleSize := downloadReserveServer(t, 3000, 0)
+	atomic.StoreInt64(&vs.inFlightDownloadDataSize, 2500)
+
+	w := httptest.NewRecorder()
+	vs.handleGetRequest(w, httptest.NewRequest(http.MethodGet, "/1,01deadbeef", nil))
+	require.Equal(t, http.StatusTooManyRequests, w.Code)
+	require.NotContains(t, w.Body.String(), fmt.Sprint(needleSize))
+	require.Equal(t, int64(2500), atomic.LoadInt64(&vs.inFlightDownloadDataSize))
 }
 
 // With read JWTs required, a request without one is answered 401 before it
