@@ -1335,8 +1335,10 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	}
 	// The kernel still resolves the name to the inode whose handle just lost
 	// it, for as long as it trusts its lookup. With that lookup dropped, a
-	// call by path reaches the file that has the name now, or none.
-	if detached {
+	// call by path reaches the file that has the name now, or none. A removed
+	// name of a hard-linked file goes too: a flush or an open here may have
+	// moved the inode off it before this event, which then detaches nothing.
+	if detached || (invalidation.Deleted && len(invalidation.LiveHardLinkId) > 0) {
 		wfs.invalidateKernelEntry(invalidation.Path)
 	}
 }
@@ -1356,9 +1358,15 @@ func (wfs *WFS) invalidateKernelEntry(path util.FullPath) {
 	if !found {
 		return
 	}
-	if status := server.EntryNotify(dirInode, name); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+	if status := kernelEntryNotify(server, dirInode, name); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
 		glog.V(4).Infof("invalidate kernel lookup of %s: %v", path, status)
 	}
+}
+
+// kernelEntryNotify drops the kernel's cached lookup of name in the directory
+// parent. Tests replace it.
+var kernelEntryNotify = func(server *fuse.Server, parent uint64, name string) fuse.Status {
+	return server.EntryNotify(parent, name)
 }
 
 // invalidateKernelDirListing drops the kernel's cached listing of the directory

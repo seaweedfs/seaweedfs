@@ -86,6 +86,37 @@ func TestFlushBeforePeerUnlinkEventReachesSurvivor(t *testing.T) {
 	}
 }
 
+// The flush moved the handle off the removed name before the delete's event
+// came, so the event finds no inode there to detach. The kernel's lookup of
+// the name is dropped all the same: it no longer opens the file by that name.
+func TestPeerUnlinkEventAfterFlushDropsKernelLookup(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	event := peerDelete(t, fake, "tmp")
+	if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+		t.Fatalf("flush: %v", code)
+	}
+	var mu sync.Mutex
+	var dropped []string
+	oldEntry, oldInode := kernelEntryNotify, kernelInodeNotify
+	kernelEntryNotify = func(_ *fuse.Server, _ uint64, name string) fuse.Status {
+		mu.Lock()
+		defer mu.Unlock()
+		dropped = append(dropped, name)
+		return fuse.OK
+	}
+	kernelInodeNotify = func(*fuse.Server, uint64, int64, int64) fuse.Status { return fuse.OK }
+	t.Cleanup(func() { kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode })
+	wfs.fuseServer = &fuse.Server{}
+
+	deliverPeerDelete(t, wfs, event)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dropped) != 1 || dropped[0] != "tmp" {
+		t.Fatalf("kernel lookups dropped %v, want [tmp]", dropped)
+	}
+}
+
 // The kernel opens the closed file by its nodeid after another mount removed
 // the inode's first name and before the delete's event arrives. The open
 // reaches the file through its other name, and so does the write.
