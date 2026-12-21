@@ -1201,7 +1201,9 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 	// Return version and lock metadata only after authorizing this entry.
 	if versioningConfigured {
 		w.Header().Set("x-amz-version-id", targetVersionId)
-		s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
+		if locked, _ := s3a.isObjectLockEnabled(bucket); locked {
+			s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
+		}
 	}
 
 	// Handle remote storage objects: initiate background caching without blocking
@@ -2899,7 +2901,9 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	// Return version and lock metadata only after authorizing this entry.
 	if versioningConfigured {
 		w.Header().Set("x-amz-version-id", targetVersionId)
-		s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
+		if locked, _ := s3a.isObjectLockEnabled(bucket); locked {
+			s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
+		}
 	}
 
 	// Implicit Directory Handling for s3fs Compatibility

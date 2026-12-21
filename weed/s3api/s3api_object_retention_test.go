@@ -1393,3 +1393,45 @@ func TestPutDirectoryMarkerOverLockedMarkerFailsClosedOnLookupError(t *testing.T
 		})
 	}
 }
+
+func TestHeadObjectLockHeadersNeedObjectLockConfiguration(t *testing.T) {
+	retainUntil := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)
+	for _, locked := range []bool{false, true} {
+		bucketExt := map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningEnabled)}
+		if locked {
+			bucketExt[s3_constants.ExtObjectLockEnabledKey] = []byte(s3_constants.ObjectLockEnabled)
+		}
+		f := &retentionTestFiler{entries: map[string]*filer_pb.Entry{
+			"/buckets/b": {Name: "b", IsDirectory: true, Extended: bucketExt},
+			"/buckets/b/key.versions": {
+				Name:        "key.versions",
+				IsDirectory: true,
+				Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+					s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+				},
+			},
+			"/buckets/b/key.versions/v_v1": {
+				Name:       "v_v1",
+				Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix()},
+				Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey:          []byte("v1"),
+					s3_constants.ExtObjectLockModeKey:     []byte(s3_constants.RetentionModeCompliance),
+					s3_constants.ExtRetentionUntilDateKey: []byte(retainUntil),
+				},
+			},
+		}}
+		s3a := newRetentionTestServer(t, f)
+
+		req := httptest.NewRequest(http.MethodHead, "http://localhost:8333/b/key?versionId=v1", nil)
+		req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "key"})
+		rec := httptest.NewRecorder()
+		s3a.HeadObjectHandler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("locked=%v: HeadObject = %d, want 200", locked, rec.Code)
+		}
+		if got := rec.Header().Get(s3_constants.AmzObjectLockMode) != ""; got != locked {
+			t.Fatalf("locked=%v: lock mode header present = %v", locked, got)
+		}
+	}
+}
