@@ -230,10 +230,6 @@ type WFS struct {
 	routedLockWaiters atomic.Int64
 	// asyncCreates counts file creates being sent to the filer in the background.
 	asyncCreates atomic.Int64
-	// followedRename is the rename an open handle last followed to a new
-	// name. The event's other half, for the new name, comes next, and brings
-	// that handle its own file.
-	followedRename atomic.Pointer[followedRename]
 	// handoverMetaTsNs, set by ImportHandoverState, is the log position the
 	// metadata subscription resumes from instead of the start time.
 	handoverMetaTsNs  int64
@@ -1486,7 +1482,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	if invalidation.RenamedTo != "" {
 		if sourceInode, replaced := wfs.inodeToPath.MovePath(filePath, invalidation.RenamedTo, inode); sourceInode != 0 {
 			moved = true
-			wfs.followedRename.Store(&followedRename{fh: fh.fh, to: invalidation.RenamedTo, tsNs: eventTsNs})
+			fh.followedRename = followedRename{to: invalidation.RenamedTo, tsNs: eventTsNs}
 			if replaced != inode {
 				replacedInode = replaced
 			}
@@ -1628,7 +1624,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// it. The inode gives the name up instead, as a replaced rename target
 	// does: the kernel walks the path again and reaches the newcomer under an
 	// inode of its own.
-	if replacedByAnotherFile(candidate, base) || (!wfs.followedRename.Load().broughtHere(fh, invalidation) && tookTheNameWithTheSameInode(invalidation, candidate, base)) {
+	if replacedByAnotherFile(candidate, base) || (!fh.followedRename.broughtHere(invalidation) && tookTheNameWithTheSameInode(invalidation, candidate, base)) {
 		// A hard-linked file lives on under its other names, and the handle
 		// with it under one this mount knows, as after a peer's unlink of
 		// one name. The next flush reads the survivor's stored entry before
@@ -1708,7 +1704,6 @@ func tookTheNameWithTheSameInode(invalidation meta_cache.EntryInvalidation, cand
 
 // followedRename is a rename event a handle followed from the name it vacated.
 type followedRename struct {
-	fh   FileHandleId
 	to   util.FullPath
 	tsNs int64
 }
@@ -1716,8 +1711,8 @@ type followedRename struct {
 // broughtHere reports whether invalidation is the other half of that event:
 // the handle came to the name with the file the rename moved, and is not what
 // the rename replaced there.
-func (r *followedRename) broughtHere(fh *FileHandle, invalidation meta_cache.EntryInvalidation) bool {
-	return r != nil && invalidation.RenamedFrom != "" && r.fh == fh.fh && r.to == invalidation.Path && r.tsNs == invalidation.TsNs
+func (r followedRename) broughtHere(invalidation meta_cache.EntryInvalidation) bool {
+	return invalidation.RenamedFrom != "" && r.to == invalidation.Path && r.tsNs == invalidation.TsNs
 }
 
 // cachedEntrySince returns the meta cache's entry at path when its directory is

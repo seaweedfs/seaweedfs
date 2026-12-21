@@ -240,3 +240,36 @@ func TestSameInodeEventsAboutTheOpenFileStillInstall(t *testing.T) {
 		check(t, wfs, fh, inode, 2)
 	})
 }
+
+// The two halves of a rename the handle followed reach it one after the
+// other, but other handles follow renames in between: the invalidation worker
+// and a local rename's catch-up both move handles. The destination's half
+// still brings the handle its own file.
+func TestFollowedRenameSurvivesAnotherHandlesRename(t *testing.T) {
+	wfs, fh := staleRenameRound(t, true)
+	tmp, to := util.FullPath("/dir/0100.json.tmp-7"), util.FullPath("/dir/elsewhere.json")
+	event := staleRenameEvent(staleLaterInode, staleLaterCrt)
+	moved := event.EventNotification.NewEntry
+	moved.Name = to.Name()
+	sigs := event.EventNotification.Signatures
+
+	otherInode := staleLaterInode + 100
+	otherPath := util.FullPath("/dir/other.json")
+	wfs.inodeToPath.Lookup(otherPath, staleLaterCrt, false, false, otherInode, true)
+	other, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, otherInode, staleEntry("other.json", otherInode, staleLaterCrt, 10, "3,other"), staleLaterTsNs, staleOtherFiler)
+	other.RememberPath(otherPath)
+
+	wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: tmp, TsNs: event.TsNs, Signatures: sigs, RenamedTo: to, Inode: staleLaterInode, Crtime: staleLaterCrt})
+	wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: otherPath, TsNs: event.TsNs + 1, Signatures: sigs, RenamedTo: "/dir/other2.json", Inode: otherInode, Crtime: staleLaterCrt})
+	_, _, detached := wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: to, Entry: moved, TsNs: event.TsNs, Signatures: sigs, RenamedFrom: tmp, Inode: staleLaterInode, Crtime: staleLaterCrt})
+
+	if detached || fh.isDeleted {
+		t.Fatal("handle detached from its own file by the other half of the rename it followed")
+	}
+	if got, _ := wfs.inodeToPath.GetPath(staleLaterInode); got != to {
+		t.Fatalf("renamed file answers to %q, want %s", got, to)
+	}
+	if got := other.FullPath(); got != "/dir/other2.json" {
+		t.Fatalf("other handle path = %q, want /dir/other2.json", got)
+	}
+}
