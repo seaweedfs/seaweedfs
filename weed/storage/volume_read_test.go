@@ -862,6 +862,12 @@ func TestReadVersion2NeedleWithOwnTtl(t *testing.T) {
 	if _, err := v.readNeedle(&needle.Needle{Id: 2}, nil, nil); !errors.Is(err, ErrorNotFound) {
 		t.Errorf("expired needle on a version 2 volume: err = %v, want not found", err)
 	}
+	if _, err := v.ReadNeedleHeader(1, false); err != nil {
+		t.Errorf("header of an unexpired needle on a version 2 volume: %v", err)
+	}
+	if _, err := v.ReadNeedleHeader(2, false); !errors.Is(err, ErrorNotFound) {
+		t.Errorf("header of an expired needle on a version 2 volume: err = %v, want not found", err)
+	}
 }
 
 type wrappedOffsetEIOBackend struct{ backend.BackendStorageFile }

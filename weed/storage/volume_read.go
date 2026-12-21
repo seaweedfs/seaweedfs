@@ -173,9 +173,10 @@ func (v *Volume) LookupNeedle(id NeedleId) (size Size, found bool, err error) {
 	return nv.Size, true, nil
 }
 
-// ReadNeedleHeader reads only the header of id's record, its cookie, id and
-// size, whatever the needle's version or flags. With readDeleted it reads a
-// deleted needle's record, as readNeedle does.
+// ReadNeedleHeader reads id's record without its payload, whatever the
+// needle's flags: the header, and from version 2 on the fields after the
+// payload, so a needle past its TTL is not found, as readNeedle reports it.
+// With readDeleted it reads a deleted needle's record, as readNeedle does.
 func (v *Volume) ReadNeedleHeader(id NeedleId, readDeleted bool) (*needle.Needle, error) {
 	v.dataFileAccessLock.RLock()
 	defer v.dataFileAccessLock.RUnlock()
@@ -206,13 +207,18 @@ func (v *Volume) ReadNeedleHeader(id NeedleId, readDeleted bool) (*needle.Needle
 		v.checkReadWriteError(err)
 		return nil, err
 	}
-	if n.Id != id {
+	if n.Id != id || isNeedleTtlExpired(n, time.Now()) {
 		return nil, ErrorNotFound
 	}
 	return n, nil
 }
 
+// A version 1 record has no fields after its data, and no TTL.
 func (v *Volume) readNeedleHeaderAt(offset int64, size Size) (*needle.Needle, error) {
+	if v.Version() != needle.Version1 {
+		n := new(needle.Needle)
+		return n, n.ReadNeedleMeta(v.DataBackend, offset, size, v.Version())
+	}
 	n, _, _, err := needle.ReadNeedleHeader(v.DataBackend, v.Version(), offset)
 	if err == nil && n.Size != size {
 		err = needle.ErrorSizeMismatch
