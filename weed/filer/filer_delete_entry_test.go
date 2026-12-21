@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 // The path in a non-empty-folder failure is the client's, so the marker has to
@@ -168,4 +171,148 @@ func TestDeleteEntryMetaAndData_IfNotModifiedAfterSubsecond(t *testing.T) {
 	require.NoError(t, f.DeleteEntryMetaAndData(ctx, filePath, false, false, false, false, nil, time.Unix(farFuture.Attr.Mtime.Unix(), 999_999_999)))
 	_, err = f.FindEntry(ctx, filePath)
 	require.ErrorIs(t, err, filer_pb.ErrNotFound)
+}
+
+// partialDeleteStore removes the first removeCount children of a folder in
+// DeleteFolderChildren and then fails, as a store does that deletes a folder in
+// several transactions and loses one of them. Once it has failed, its listings
+// answer listErr if that is set.
+type partialDeleteStore struct {
+	*stubFilerStore
+	removeCount int
+	afterRemove func()
+	listErr     error
+	failed      bool
+}
+
+func (s *partialDeleteStore) DeleteFolderChildren(_ context.Context, dirPath util.FullPath) error {
+	s.mu.Lock()
+	prefix := string(dirPath) + "/"
+	var names []string
+	for k := range s.entries {
+		if strings.HasPrefix(k, prefix) {
+			names = append(names, k)
+		}
+	}
+	sort.Strings(names)
+	n := s.removeCount
+	if n > len(names) {
+		n = len(names)
+	}
+	for _, k := range names[:n] {
+		delete(s.entries, k)
+	}
+	s.failed = true
+	s.mu.Unlock()
+	if s.afterRemove != nil {
+		s.afterRemove()
+	}
+	return errors.New("transaction conflict: write conflict")
+}
+
+func (s *partialDeleteStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc ListEachEntryFunc) (string, error) {
+	s.mu.Lock()
+	failed := s.failed
+	s.mu.Unlock()
+	if failed && s.listErr != nil {
+		return "", s.listErr
+	}
+	return s.stubFilerStore.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, eachEntryFunc)
+}
+
+func partialDeleteChunkId(i int) string { return fmt.Sprintf("%d,01637037d6", i+1) }
+
+func partialDeleteChildPath(i int) util.FullPath {
+	return util.FullPath(fmt.Sprintf("/d/f%02d", i))
+}
+
+// newPartialDeleteFiler stores /d with the given number of one-chunk children
+// in a store that removes removeCount of them on a recursive delete and fails.
+func newPartialDeleteFiler(t *testing.T, children, removeCount int) (*Filer, *partialDeleteStore) {
+	t.Helper()
+	stub := newStubFilerStore()
+	store := &partialDeleteStore{stubFilerStore: stub, removeCount: removeCount}
+	f := newTestFiler(t, stub, NewFilerRemoteStorage())
+	f.Store = NewFilerStoreWrapper(store)
+	ctx := context.Background()
+	require.NoError(t, f.CreateEntry(ctx, &Entry{FullPath: "/d", Attr: Attr{Mode: os.ModeDir | 0755}}, nil, false, false, nil, true, 255))
+	for i := 0; i < children; i++ {
+		require.NoError(t, f.CreateEntry(ctx, &Entry{
+			FullPath: partialDeleteChildPath(i),
+			Attr:     Attr{Mode: 0644, Mtime: time.Now()},
+			Chunks:   []*filer_pb.FileChunk{{FileId: partialDeleteChunkId(i)}},
+		}, nil, false, false, nil, true, 255))
+	}
+	return f, store
+}
+
+// pendingDeletionIds returns the file ids queued for deletion.
+func pendingDeletionIds(f *Filer) map[string]bool {
+	f.deletionLedgerLock.Lock()
+	defer f.deletionLedgerLock.Unlock()
+	queued := map[string]bool{}
+	for id := range f.pendingDeletions {
+		queued[id] = true
+	}
+	return queued
+}
+
+// When the store fails half way through a recursive delete, the chunks of the
+// children it already removed must still be queued: a retry lists only the
+// children that are left. The chunks of a child that is still stored stay.
+func TestRecursiveDeleteQueuesChunksOfChildrenRemovedBeforeStoreFailure(t *testing.T) {
+	f, store := newPartialDeleteFiler(t, 10, 5)
+	f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/d/f01", Fsync: proto.Bool(true)})
+	// f02 is written again by another client after the store dropped it
+	store.afterRemove = func() {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.entries[string(partialDeleteChildPath(2))] = &Entry{
+			FullPath: partialDeleteChildPath(2),
+			Attr:     Attr{Mode: 0644, Mtime: time.Now()},
+			Chunks:   []*filer_pb.FileChunk{{FileId: "99,01637037d6"}},
+		}
+	}
+
+	err := f.DeleteEntryMetaAndData(context.Background(), "/d", true, false, true, false, nil, time.Time{})
+	require.ErrorContains(t, err, "write conflict", "the failure must still reach the caller")
+
+	// f00, f01, f03 and f04 were removed; f02 is stored again; f05..f09 are
+	// still stored for the retry
+	require.Equal(t, map[string]bool{
+		partialDeleteChunkId(0): true, partialDeleteChunkId(1): true,
+		partialDeleteChunkId(3): true, partialDeleteChunkId(4): true,
+	}, pendingDeletionIds(f))
+	f.deletionLedgerLock.Lock()
+	defer f.deletionLedgerLock.Unlock()
+	require.Contains(t, f.fsyncDeletions, partialDeleteChunkId(1), "a child's own fsync rule still decides")
+	require.NotContains(t, f.fsyncDeletions, partialDeleteChunkId(0))
+}
+
+// A failed recursive delete frees nothing when the folder cannot be listed
+// afterwards, when the folder keeps its chunks, or when the delete runs in a
+// store transaction whose rollback brings the children back.
+func TestRecursiveDeleteFailureKeepsChunksItCannotProveFree(t *testing.T) {
+	cases := map[string]func(t *testing.T, f *Filer, store *partialDeleteStore) context.Context{
+		"listing fails": func(t *testing.T, f *Filer, store *partialDeleteStore) context.Context {
+			store.listErr = errors.New("store unavailable")
+			return context.Background()
+		},
+		"folder keeps chunks": func(t *testing.T, f *Filer, store *partialDeleteStore) context.Context {
+			f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/d", DisableChunkDeletion: true})
+			return context.Background()
+		},
+		"store transaction": func(t *testing.T, f *Filer, store *partialDeleteStore) context.Context {
+			return context.WithValue(context.Background(), storeTransactionKey{}, true)
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			f, store := newPartialDeleteFiler(t, 4, 2)
+			ctx := setup(t, f, store)
+			err := f.DeleteEntryMetaAndData(ctx, "/d", true, false, true, false, nil, time.Time{})
+			require.Error(t, err)
+			require.Empty(t, pendingDeletionIds(f))
+		})
+	}
 }
