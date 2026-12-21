@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -117,6 +118,10 @@ func (vs *VolumeServer) reserveDownload(w http.ResponseWriter, r *http.Request, 
 	if admitted {
 		return true
 	}
+	if !vs.readCookieMatches(r) {
+		NotFound(w)
+		return false
+	}
 
 	stats.VolumeServerHandlerCounter.WithLabelValues(stats.DownloadLimitCond).Inc()
 	glog.V(4).Infof("request %s wait because inflight download data %d + %d > %d", r.URL.Path, inFlight, size, limit)
@@ -142,11 +147,32 @@ func (vs *VolumeServer) reserveDownload(w http.ResponseWriter, r *http.Request, 
 		return false
 	}
 	glog.V(1).Infof("too many requests: request %s because inflight download data %d + %d > %d, and wait timeout", r.URL.Path, inFlight, size, limit)
-	// The size comes from the needle map before the cookie is checked, so it
-	// stays out of the reply.
 	writeJsonError(w, r, http.StatusTooManyRequests,
 		fmt.Errorf("request %s because inflight download data %d leaves no room under %d, and wait timeout", r.URL.Path, inFlight, limit))
 	return false
+}
+
+// readCookieMatches reads the needle's metadata and reports whether r names
+// it with its cookie. A read the budget refuses checks this first, so a
+// request without the cookie is answered 404 as an admitted one is, and its
+// status does not tell it that the needle exists or whether its size fits.
+// It reports false for a needle gone since it was looked up, also a 404.
+func (vs *VolumeServer) readCookieMatches(r *http.Request) bool {
+	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
+	volumeId, err := needle.NewVolumeId(vid)
+	if err != nil {
+		return false
+	}
+	n := new(needle.Needle)
+	if err := n.ParsePath(fid); err != nil {
+		return false
+	}
+	cookie := n.Cookie
+	readOption := &storage.ReadOption{AttemptMetaOnly: true, MustMetaOnly: true}
+	if _, err := vs.store.ReadVolumeNeedle(volumeId, n, readOption, nil); err != nil {
+		return err != storage.ErrorNotFound && err != storage.ErrorDeleted
+	}
+	return n.Cookie == cookie
 }
 
 // releaseDownload gives back what reserveDownload reserved and wakes the

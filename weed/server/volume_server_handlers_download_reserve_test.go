@@ -2,7 +2,6 @@ package weed_server
 
 import (
 	"bytes"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -368,17 +367,18 @@ func TestDownloadOverBudgetWithNoWaitIsRefusedAtOnce(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, second.Code)
 }
 
-// A refusal does not tell a request with the wrong cookie the size the needle
-// map holds for its needle id.
-func TestDownloadRefusalDoesNotRevealTheNeedleSize(t *testing.T) {
-	vs, needleSize := downloadReserveServer(t, 3000, 0)
-	atomic.StoreInt64(&vs.inFlightDownloadDataSize, 2500)
-
-	w := httptest.NewRecorder()
-	vs.handleGetRequest(w, httptest.NewRequest(http.MethodGet, "/1,01deadbeef", nil))
-	require.Equal(t, http.StatusTooManyRequests, w.Code)
-	require.NotContains(t, w.Body.String(), fmt.Sprint(needleSize))
-	require.Equal(t, int64(2500), atomic.LoadInt64(&vs.inFlightDownloadDataSize))
+// A read without the needle's cookie is answered 404 whether or not the
+// budget has room for the needle, so it learns neither that the needle exists
+// nor its size.
+func TestDownloadWithAWrongCookieIsNotFoundWhetherOrNotItFits(t *testing.T) {
+	vs, _ := downloadReserveServer(t, 3000, 0)
+	for _, inFlight := range []int64{0, 2500} {
+		atomic.StoreInt64(&vs.inFlightDownloadDataSize, inFlight)
+		w := httptest.NewRecorder()
+		vs.handleGetRequest(w, httptest.NewRequest(http.MethodGet, "/1,01deadbeef", nil))
+		require.Equal(t, http.StatusNotFound, w.Code, "in flight %d", inFlight)
+		require.Equal(t, inFlight, atomic.LoadInt64(&vs.inFlightDownloadDataSize))
+	}
 }
 
 // With read JWTs required, a request without one is answered 401 before it
