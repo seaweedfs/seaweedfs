@@ -49,6 +49,7 @@ security settings:
 // Control Flow:
 //   - No limit configured → return true (proceed normally)
 //   - Within limit → return true (proceed normally)
+//   - Over limit, a GET without its needle's cookie → 404, return false (see readCookieMatches)
 //   - Over limit + has replicas + readMode not local → proxy to replica, return false (already handled)
 //   - Over limit otherwise → wait with timeout:
 //   - Timeout → send 429 response, return false (already handled)
@@ -60,6 +61,10 @@ func (vs *VolumeServer) checkDownloadLimit(w http.ResponseWriter, r *http.Reques
 
 	if vs.concurrentDownloadLimit == 0 || inFlightDownloadSize <= vs.concurrentDownloadLimit {
 		return true // no limit configured or within limit - proceed normally
+	}
+	if r.Method == http.MethodGet && !vs.readCookieMatches(r) {
+		NotFound(w)
+		return false
 	}
 
 	stats.VolumeServerHandlerCounter.WithLabelValues(stats.DownloadLimitCond).Inc()

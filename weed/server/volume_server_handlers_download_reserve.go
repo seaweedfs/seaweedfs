@@ -157,22 +157,23 @@ func (vs *VolumeServer) reserveDownload(w http.ResponseWriter, r *http.Request, 
 // without the cookie is answered 404 as an admitted one is, and its status
 // does not tell it that the needle exists or whether its size fits. Only the
 // header is read, since the payload has no room in the budget. It reports
-// false for a needle gone since it was looked up, also a 404.
+// false for a missing needle, also a 404, and true for a request it cannot
+// tell, a malformed path or a volume this server does not hold.
 func (vs *VolumeServer) readCookieMatches(r *http.Request) bool {
 	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
 	volumeId, err := needle.NewVolumeId(vid)
 	if err != nil {
-		return false
+		return true
 	}
 	n := new(needle.Needle)
 	if err := n.ParsePath(fid); err != nil {
-		return false
+		return true
 	}
 	v := vs.store.GetVolume(volumeId)
 	if v == nil {
 		return true
 	}
-	header, err := v.ReadNeedleHeader(n.Id)
+	header, err := v.ReadNeedleHeader(n.Id, r.FormValue("readDeleted") == "true")
 	if err != nil {
 		return err != storage.ErrorNotFound && err != storage.ErrorDeleted
 	}
