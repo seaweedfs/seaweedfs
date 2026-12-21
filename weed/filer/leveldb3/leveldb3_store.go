@@ -380,7 +380,10 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 
 	batch := new(leveldb.Batch)
 
-	iter := db.NewIterator(&leveldb_util.Range{Start: directoryPrefix}, nil)
+	// Bound the scan to the directory. With an open-ended range the iterator
+	// steps over every deleted key past the directory, up to the next live
+	// one, before the prefix check below can stop it.
+	iter := db.NewIterator(leveldb_util.BytesPrefix(directoryPrefix), nil)
 	for iter.Next() {
 		key := iter.Key()
 		if !bytes.HasPrefix(key, directoryPrefix) {
@@ -424,7 +427,9 @@ func (store *LevelDB3Store) ListDirectoryPrefixedEntries(ctx context.Context, di
 		lastFileStart = genDirectoryKeyPrefix(shortPath, startFileName)
 	}
 
-	iter := db.NewIterator(&leveldb_util.Range{Start: lastFileStart}, nil)
+	// Bounded for the same reason as DeleteFolderChildren: past the last child
+	// the iterator would otherwise walk deleted keys until the next live one.
+	iter := db.NewIterator(&leveldb_util.Range{Start: lastFileStart, Limit: leveldb_util.BytesPrefix(directoryPrefix).Limit}, nil)
 	for iter.Next() {
 		key := iter.Key()
 		if !bytes.HasPrefix(key, directoryPrefix) {
