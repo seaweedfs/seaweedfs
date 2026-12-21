@@ -20,25 +20,26 @@ import (
 // mount's RENAME_NOREPLACE) reach two filers on one store. Of those onto one
 // name one is made; the others are refused and keep their sources.
 
-// noReplaceRename is one of the two rename RPCs, asked not to replace.
+// noReplaceRename is one of the two rename RPCs, asked not to replace when
+// noReplace.
 type noReplaceRename struct {
 	name   string
-	rename func(server *FilerServer, from, to util.FullPath, moved bool) error
+	rename func(server *FilerServer, from, to util.FullPath, moved, noReplace bool) error
 }
 
 var noReplaceRenames = []noReplaceRename{
-	{"stream", func(server *FilerServer, from, to util.FullPath, moved bool) error {
+	{"stream", func(server *FilerServer, from, to util.FullPath, moved, noReplace bool) error {
 		oldDir, oldName := from.DirAndName()
 		newDir, newName := to.DirAndName()
 		return server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
-			OldDirectory: oldDir, OldName: oldName, NewDirectory: newDir, NewName: newName, FailIfTargetExists: true, IsMoved: moved,
+			OldDirectory: oldDir, OldName: oldName, NewDirectory: newDir, NewName: newName, FailIfTargetExists: noReplace, IsMoved: moved,
 		}, &renameTestStream{})
 	}},
-	{"atomic", func(server *FilerServer, from, to util.FullPath, moved bool) error {
+	{"atomic", func(server *FilerServer, from, to util.FullPath, moved, noReplace bool) error {
 		oldDir, oldName := from.DirAndName()
 		newDir, newName := to.DirAndName()
 		_, err := server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
-			OldDirectory: oldDir, OldName: oldName, NewDirectory: newDir, NewName: newName, FailIfTargetExists: true, IsMoved: moved,
+			OldDirectory: oldDir, OldName: oldName, NewDirectory: newDir, NewName: newName, FailIfTargetExists: noReplace, IsMoved: moved,
 		})
 		return err
 	}},
@@ -126,7 +127,7 @@ func checkNoReplaceRenamesLetOneThrough(t *testing.T, c *twoFilers, store filer.
 			}
 			sources = append(sources, source)
 			server := servers[i%len(servers)]
-			racers = append(racers, func() error { return rpc.rename(server, source, target, false) })
+			racers = append(racers, func() error { return rpc.rename(server, source, target, false, true) })
 		}
 		if withCreates {
 			// A create reaches its write in fewer lookups than a rename reaches
@@ -285,11 +286,7 @@ func TestNoReplaceRenameIsMadeByTheTargetsOwner(t *testing.T) {
 				c.callsB.onRename(func() { once.Do(func() { close(forwarded) }) })
 				done := make(chan error, 1)
 				go func() {
-					if tc.noReplace {
-						done <- rpc.rename(c.fsA, source, target, false)
-					} else {
-						done <- renameFile(c.fsA, source, target)
-					}
+					done <- rpc.rename(c.fsA, source, target, false, tc.noReplace)
 				}()
 				if tc.onOwner {
 					// B holds the target's path lock, so once B has the rename
@@ -380,7 +377,7 @@ func TestNoReplaceRenameRoutedByTargetLeavesTheTargetToItsOwner(t *testing.T) {
 				t.Fatalf("seed %s: %v", target, err)
 			}
 
-			if err := rpc.rename(c.fsA, source, target, false); err == nil {
+			if err := rpc.rename(c.fsA, source, target, false, true); err == nil {
 				t.Fatalf("renamed the missing %s", source)
 			}
 			if !c.exists(target) {
@@ -466,7 +463,7 @@ func TestForwardedNoReplaceRenameIsAdmittedByTheTargetsOwnerOnly(t *testing.T) {
 			if err := c.store.InsertEntry(ctx, newFileEntry(string(ownedByB), 7)); err != nil {
 				t.Fatalf("seed %s: %v", ownedByB, err)
 			}
-			if err := rpc.rename(c.fsB, ownedByB, ownedByA, true); err == nil {
+			if err := rpc.rename(c.fsB, ownedByB, ownedByA, true, true); err == nil {
 				t.Fatalf("B made a forwarded rename onto %s, which A owns", ownedByA)
 			}
 			if !c.exists(ownedByB) || c.exists(ownedByA) {
@@ -480,7 +477,7 @@ func TestForwardedNoReplaceRenameIsAdmittedByTheTargetsOwnerOnly(t *testing.T) {
 			if err := c.store.InsertEntry(ctx, newFileEntry(string(ownedByA), 8)); err != nil {
 				t.Fatalf("seed %s: %v", ownedByA, err)
 			}
-			if err := rpc.rename(c.fsB, ownedByA, ownedByB, true); err != nil {
+			if err := rpc.rename(c.fsB, ownedByA, ownedByB, true, true); err != nil {
 				t.Fatalf("B refused a forwarded rename onto %s, which it owns: %v", ownedByB, err)
 			}
 			if got, err := c.store.FindEntry(ctx, ownedByB); err != nil || got.Attr.Inode != 8 {
@@ -509,7 +506,7 @@ func TestForwardedNoReplaceRenameRefusedWhileRingsDisagree(t *testing.T) {
 				t.Fatalf("seed %s: %v", source, err)
 			}
 
-			err := rpc.rename(c.fsA, source, target, false)
+			err := rpc.rename(c.fsA, source, target, false, true)
 
 			if !isNotWriteOwner(err) {
 				t.Fatalf("a rename onto a name whose owner the rings disagree on: %v, want it refused as not the write owner's", err)
