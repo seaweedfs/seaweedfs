@@ -224,10 +224,10 @@ func checkAllRanges(t *testing.T, ra *ReaderAt, raw *rawLayout, want []byte, ste
 }
 
 func TestReaderAtSinglePart(t *testing.T) {
-	initSSES3KeyManagerForTest(t)
+	km := initSSES3KeyManagerForTest(t)
 	for _, sizes := range [][]int{{1000}, {96, 48, 256, 37}} {
 		f := singlePartFixture(t, sizes...)
-		ra, err := NewReaderAt(f.entry, f.chunks(), f.raw)
+		ra, err := NewReaderAt(f.entry, f.chunks(), f.raw, km)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -238,7 +238,7 @@ func TestReaderAtSinglePart(t *testing.T) {
 			c.SseType, c.SseMetadata = filer_pb.SSEType_NONE, nil
 		}
 		f.entry.Extended[s3_constants.AmzServerSideEncryption] = []byte(s3_constants.SSEAlgorithmAES256)
-		legacy, err := NewReaderAt(f.entry, f.chunks(), f.raw)
+		legacy, err := NewReaderAt(f.entry, f.chunks(), f.raw, km)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -255,9 +255,9 @@ func TestReaderAtSinglePart(t *testing.T) {
 }
 
 func TestReaderAtMultipart(t *testing.T) {
-	initSSES3KeyManagerForTest(t)
+	km := initSSES3KeyManagerForTest(t)
 	f := multipartFixture(t, []int{64, 40}, []int{33}, []int{16, 32, 99})
-	ra, err := NewReaderAt(f.entry, f.chunks(), f.raw)
+	ra, err := NewReaderAt(f.entry, f.chunks(), f.raw, km)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +275,7 @@ func TestReaderAtMultipart(t *testing.T) {
 // wins) and leave holes, which read as zeros; the size past the last chunk
 // reads as zeros too.
 func TestReaderAtOverlapsAndHoles(t *testing.T) {
-	initSSES3KeyManagerForTest(t)
+	km := initSSES3KeyManagerForTest(t)
 	a, b, c := randomBytes(t, 100), randomBytes(t, 30), randomBytes(t, 20)
 	chunks := []storedChunk{
 		ownKeyChunk(t, "3,0a", 0, a, 1),
@@ -292,7 +292,7 @@ func TestReaderAtOverlapsAndHoles(t *testing.T) {
 		entry.Chunks = append(entry.Chunks, sc.chunk)
 	}
 	raw := newRawLayout(size, chunks)
-	ra, err := NewReaderAt(entry, entry.Chunks, raw)
+	ra, err := NewReaderAt(entry, entry.Chunks, raw, km)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,12 +300,12 @@ func TestReaderAtOverlapsAndHoles(t *testing.T) {
 }
 
 func TestReaderAtInline(t *testing.T) {
-	initSSES3KeyManagerForTest(t)
+	km := initSSES3KeyManagerForTest(t)
 	key := newSSES3Key(t)
 	plain := randomBytes(t, 45)
 	for _, size := range []int{45, 20, 70} {
 		entry := &filer_pb.Entry{Content: encryptCTR(t, key, key.IV, plain), Attributes: &filer_pb.FuseAttributes{FileSize: uint64(size)}, Extended: entryMarkers(t, key)}
-		ra, err := NewReaderAt(entry, nil, nil)
+		ra, err := NewReaderAt(entry, nil, nil, km)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -316,9 +316,9 @@ func TestReaderAtInline(t *testing.T) {
 }
 
 func TestReaderAtZeroBytes(t *testing.T) {
-	initSSES3KeyManagerForTest(t)
+	km := initSSES3KeyManagerForTest(t)
 	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: entryMarkers(t, newSSES3Key(t))}
-	ra, err := NewReaderAt(entry, nil, nil)
+	ra, err := NewReaderAt(entry, nil, nil, km)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,9 +329,9 @@ func TestReaderAtZeroBytes(t *testing.T) {
 
 // pkg/sftp reads a handle from several goroutines at once.
 func TestReaderAtConcurrentReads(t *testing.T) {
-	initSSES3KeyManagerForTest(t)
+	km := initSSES3KeyManagerForTest(t)
 	f := multipartFixture(t, []int{1008, 1000}, []int{777})
-	ra, err := NewReaderAt(f.entry, f.chunks(), f.raw)
+	ra, err := NewReaderAt(f.entry, f.chunks(), f.raw, km)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,9 +342,15 @@ func TestReaderAtConcurrentReads(t *testing.T) {
 			defer wg.Done()
 			for off := int64(g); off < int64(len(f.plain)); off += 97 {
 				p := make([]byte, 50)
-				n, _ := ra.ReadAt(p, off)
-				if !bytes.Equal(p[:n], f.plain[off:off+int64(n)]) {
-					t.Errorf("concurrent read at %d differs", off)
+				want := f.plain[off:min(off+int64(len(p)), int64(len(f.plain)))]
+				n, err := ra.ReadAt(p, off)
+				wantEOF := len(want) < len(p)
+				if (!wantEOF && err != nil) || (wantEOF && err != io.EOF) {
+					t.Errorf("concurrent read at %d: err = %v, wantEOF = %v", off, err, wantEOF)
+					return
+				}
+				if n != len(want) || !bytes.Equal(p[:n], want) {
+					t.Errorf("concurrent read at %d: got %d bytes, want %d matching bytes", off, n, len(want))
 					return
 				}
 			}
@@ -390,7 +396,7 @@ func TestCTRCarriesAcross128Bits(t *testing.T) {
 func TestReaderAtFailsClosed(t *testing.T) {
 	km := initSSES3KeyManagerForTest(t)
 	f := singlePartFixture(t, 64, 64)
-	ra, err := NewReaderAt(f.entry, f.chunks(), f.raw)
+	ra, err := NewReaderAt(f.entry, f.chunks(), f.raw, km)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +415,7 @@ func TestReaderAtFailsClosed(t *testing.T) {
 	}
 	meta["iv"] = base64.StdEncoding.EncodeToString(randomBytes(t, aes.BlockSize))
 	tampered.entry.Chunks[0].SseMetadata, _ = json.Marshal(meta)
-	ra, err = NewReaderAt(tampered.entry, tampered.chunks(), tampered.raw)
+	ra, err = NewReaderAt(tampered.entry, tampered.chunks(), tampered.raw, km)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +426,7 @@ func TestReaderAtFailsClosed(t *testing.T) {
 	tracked := singlePartFixture(t, 64, 64)
 	tracked.entry.Extended[s3_constants.MountSSES3LayoutKey] = []byte("layout")
 	tracked.entry.Chunks[1].SseType, tracked.entry.Chunks[1].SseMetadata = filer_pb.SSEType_NONE, nil
-	ra, err = NewReaderAt(tracked.entry, tracked.chunks(), tracked.raw)
+	ra, err = NewReaderAt(tracked.entry, tracked.chunks(), tracked.raw, km)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +436,7 @@ func TestReaderAtFailsClosed(t *testing.T) {
 }
 
 func TestNewReaderAtRefusesOtherTypes(t *testing.T) {
-	initSSES3KeyManagerForTest(t)
+	km := initSSES3KeyManagerForTest(t)
 	kms := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: 1}, Extended: map[string][]byte{
 		s3_constants.AmzServerSideEncryption: []byte(s3_constants.SSEAlgorithmKMS),
 		s3_constants.SeaweedFSSSEKMSKey:      []byte("k"),
@@ -441,18 +447,24 @@ func TestNewReaderAtRefusesOtherTypes(t *testing.T) {
 	}}
 	plain := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: 1}, Content: []byte("x")}
 	for name, e := range map[string]*filer_pb.Entry{"kms": kms, "ssec": ssec, "plain": plain} {
-		if _, err := NewReaderAt(e, nil, nil); !errors.Is(err, ErrUnsupportedSSE) {
+		if _, err := NewReaderAt(e, nil, nil, km); !errors.Is(err, ErrUnsupportedSSE) {
 			t.Errorf("%s: NewReaderAt err = %v, want ErrUnsupportedSSE", name, err)
 		}
 	}
 	f := singlePartFixture(t, 10)
+	if _, err := NewReaderAt(f.entry, f.chunks(), f.raw, nil); err == nil {
+		t.Error("nil key manager was accepted")
+	}
+	if _, err := NewReaderAt(f.entry, f.chunks(), f.raw, NewSSES3KeyManager()); err == nil {
+		t.Error("unconfigured key manager was accepted")
+	}
 	f.entry.Chunks = append(f.entry.Chunks, &filer_pb.FileChunk{FileId: "3,ff", Offset: 10, Size: 1, SseType: filer_pb.SSEType_SSE_KMS})
-	if _, err := NewReaderAt(f.entry, f.chunks(), f.raw); err == nil {
+	if _, err := NewReaderAt(f.entry, f.chunks(), f.raw, km); err == nil {
 		t.Error("an SSE-KMS chunk in an SSE-S3 object was accepted")
 	}
 	manifest := singlePartFixture(t, 10)
 	manifest.entry.Chunks[0].IsChunkManifest = true
-	if _, err := NewReaderAt(manifest.entry, manifest.chunks(), manifest.raw); err == nil {
+	if _, err := NewReaderAt(manifest.entry, manifest.chunks(), manifest.raw, km); err == nil {
 		t.Error("unresolved chunk manifest was accepted")
 	}
 }

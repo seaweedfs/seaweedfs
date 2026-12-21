@@ -58,9 +58,9 @@ func sseS3Objects(t *testing.T, rw *rwTest) map[string][]byte {
 // With SSE enabled from [s3.sse], SFTP reads the plaintext of SSE-S3 objects
 // S3 stored, whole and in any range, and md5sum and sha1sum hash the plaintext.
 func TestSSES3ReadsWithSSE(t *testing.T) {
-	ssetest.UseKEK(t)
+	km := ssetest.UseKEK(t)
 	rw := newRWTest(t, PermAll)
-	rw.fs.sseEnabled = true
+	rw.fs.sseKeyManager = km
 	for name, want := range sseS3Objects(t, rw) {
 		t.Run(name, func(t *testing.T) {
 			p := "/b/" + name
@@ -110,9 +110,9 @@ func TestSSES3ReadsWithSSE(t *testing.T) {
 // decrypt from the middle of the chunk. (s3_sse's tests check that each
 // read fetches only its own range.)
 func TestSSES3ReadsInsideLargeChunks(t *testing.T) {
-	ssetest.UseKEK(t)
+	km := ssetest.UseKEK(t)
 	rw := newRWTest(t, PermAll)
-	rw.fs.sseEnabled = true
+	rw.fs.sseKeyManager = km
 	vol := ssetest.NewVolume(t)
 	rw.fs.downloads = newDownloads(&SFTPServiceOptions{Filer: rw.fs.filerAddr, GrpcDialOption: rw.fs.grpcDialOption})
 	plain := ssetest.Random(t, 3<<20)
@@ -120,9 +120,12 @@ func TestSSES3ReadsInsideLargeChunks(t *testing.T) {
 	rw.fake.mu.Lock()
 	rw.fake.volume = vol.Addr()
 	rw.fake.mu.Unlock()
-	ra, err := rw.fs.newFileReaderAt(context.Background(), "/f", e)
+	ra, size, err := rw.fs.newFileReaderAt(context.Background(), "/f", e)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if size != int64(len(plain)) {
+		t.Fatalf("size = %d, want %d", size, len(plain))
 	}
 	defer ra.(io.Closer).Close()
 	buf := make([]byte, 32<<10)
@@ -161,9 +164,9 @@ func TestSSES3RefusedWithoutSSE(t *testing.T) {
 // changes: SFTP does not encrypt what it writes yet, so they would replace the
 // encrypted object with plaintext.
 func TestSSEReadOnlyForSSES3(t *testing.T) {
-	ssetest.UseKEK(t)
+	km := ssetest.UseKEK(t)
 	rw := newRWTest(t, PermAll)
-	rw.fs.sseEnabled = true
+	rw.fs.sseKeyManager = km
 	plain := sseS3Objects(t, rw)
 	others := sseEntries()
 	rw.fake.mu.Lock()
@@ -213,5 +216,47 @@ func TestSSEReadOnlyForSSES3(t *testing.T) {
 	}
 	if got := rw.uploads(); len(got) != 0 {
 		t.Fatalf("refused writes uploaded %d bodies", len(got))
+	}
+}
+
+// If a remote-only SSE-S3 entry is replaced with a larger SSE-S3 object while
+// CacheRemoteObjectToLocalCluster runs, md5sum and sha1sum hash the full
+// replacement plaintext rather than truncating to the initial entry's size.
+func TestSSES3HashUsesResolvedRemoteReplacementSize(t *testing.T) {
+	km := ssetest.UseKEK(t)
+	rw := newRWTest(t, PermAll)
+	rw.fs.sseKeyManager = km
+	rw.fs.downloads = newDownloads(&SFTPServiceOptions{Filer: rw.fs.filerAddr, GrpcDialOption: rw.fs.grpcDialOption})
+	vol := ssetest.NewVolume(t)
+
+	initial := ssetest.Inline(t, ssetest.Random(t, 12))
+	initial.Name = "obj"
+	initial.Content = nil
+	initial.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "r", RemoteSize: 12}
+	initial.Attributes.FileSize = 12
+
+	replacementPlain := ssetest.Random(t, 50)
+	replacement := vol.SinglePart(t, replacementPlain, 1024, false)
+	replacement.Name = "obj"
+
+	rw.fake.mu.Lock()
+	rw.fake.volume = vol.Addr()
+	rw.fake.entries["/buckets/b/obj"] = initial
+	rw.fake.remote = map[string]*filer_pb.Entry{"/buckets/b/obj": replacement}
+	rw.fake.mu.Unlock()
+
+	md5sum, sha1sum := md5.Sum(replacementPlain), sha1.Sum(replacementPlain)
+	for cmd, sum := range map[string][]byte{"md5sum": md5sum[:], "sha1sum": sha1sum[:]} {
+		var out bytes.Buffer
+		if err := rw.fs.execCommand(context.Background(), &out, cmd+" /b/obj"); err != nil {
+			t.Fatalf("%s: %v", cmd, err)
+		}
+		if want := fmt.Sprintf("%s  /b/obj\n", hex.EncodeToString(sum)); out.String() != want {
+			t.Fatalf("%s = %q, want %q", cmd, out.String(), want)
+		}
+		// reset to remote-only initial entry for the next hash command
+		rw.fake.mu.Lock()
+		rw.fake.entries["/buckets/b/obj"] = initial
+		rw.fake.mu.Unlock()
 	}
 }

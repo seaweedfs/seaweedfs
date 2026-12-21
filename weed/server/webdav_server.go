@@ -57,10 +57,10 @@ type WebDavOption struct {
 	CacheSizeMB    int64
 	MaxMB          int
 	BasicAuth      *security.BasicAuth
-	// SSE serves the plaintext of SSE-S3 objects. The caller has set up the
-	// KEK with s3_sse.Initialize; SSE-KMS and SSE-C objects stay refused, and
-	// so does a COPY of any encrypted object.
-	SSE bool
+	// SSEKeyManager serves the plaintext of SSE-S3 objects when non-nil and
+	// configured. It is private to this gateway; SSE-KMS and SSE-C objects
+	// stay refused, and so does a COPY of any encrypted object.
+	SSEKeyManager *s3_sse.SSES3KeyManager
 }
 
 type WebDavServer struct {
@@ -92,7 +92,7 @@ func NewWebDavServer(option *WebDavOption) (ws *WebDavServer, err error) {
 	var handler http.Handler = listedEntriesHandler{
 		next: copyMoveGuardHandler{
 			fs:  fs,
-			sse: option.SSE,
+			sse: option.SSEKeyManager != nil && option.SSEKeyManager.IsConfigured(),
 			next: &webdav.Handler{
 				FileSystem: fs,
 				LockSystem: webdav.NewMemLS(),
@@ -232,7 +232,7 @@ func (w *putOutcomeWriter) Write(b []byte) (int, error) {
 // PROPFIND Depth as 1, and fixes up PUT and MOVE defaults.
 type copyMoveGuardHandler struct {
 	fs   webdav.FileSystem
-	sse  bool // WebDavOption.SSE
+	sse  bool // true when WebDavOption.SSEKeyManager is configured
 	next http.Handler
 }
 
@@ -1625,7 +1625,7 @@ func (f *WebDavFile) readDecrypted(p []byte) (int, error) {
 			// cache; Close releases its stream instead
 			stored = struct{ io.ReaderAt }{reader}
 		}
-		plain, err := s3_sse.NewReaderAt(f.entry, chunks, stored)
+		plain, err := s3_sse.NewReaderAt(f.entry, chunks, stored, f.fs.option.SSEKeyManager)
 		if err != nil {
 			if reader != nil {
 				reader.ReleaseStream()

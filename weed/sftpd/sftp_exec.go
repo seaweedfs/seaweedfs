@@ -190,7 +190,7 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	defer release()
 	h := newHash(kind)
 	if encrypted {
-		err = fs.hashDecrypted(ctx, absPath, entry, int64(size), ctxWriter{ctx, h})
+		err = fs.hashDecrypted(ctx, absPath, entry, ctxWriter{ctx, h})
 	} else {
 		err = fs.writeContent(ctx, absPath, entry, int64(size), ctxWriter{ctx, h})
 	}
@@ -201,9 +201,9 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 }
 
 // hashDecrypted writes the plaintext of an encrypted object to dst, as a
-// download reads it.
-func (fs *SftpServer) hashDecrypted(ctx context.Context, absPath string, entry *filer_pb.Entry, size int64, dst io.Writer) error {
-	ra, err := fs.newFileReaderAt(ctx, absPath, entry)
+// download reads it, sizing the section from the entry newFileReaderAt resolved.
+func (fs *SftpServer) hashDecrypted(ctx context.Context, absPath string, entry *filer_pb.Entry, dst io.Writer) error {
+	ra, size, err := fs.newFileReaderAt(ctx, absPath, entry)
 	if err != nil {
 		return err
 	}

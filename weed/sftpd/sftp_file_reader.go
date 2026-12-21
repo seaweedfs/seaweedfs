@@ -66,7 +66,7 @@ func (fs *SftpServer) checkReadable(entry *filer_pb.Entry) error {
 	case filer_pb.SSEType_NONE:
 		return nil
 	case filer_pb.SSEType_SSE_S3:
-		if fs.sseEnabled {
+		if fs.sseKeyManager != nil && fs.sseKeyManager.IsConfigured() {
 			return nil
 		}
 	}
@@ -74,32 +74,43 @@ func (fs *SftpServer) checkReadable(entry *filer_pb.Entry) error {
 }
 
 // newFileReaderAt reads FileSize bytes of the file, with zeros where no
-// chunk or inline content stores data, decrypted for an SSE-S3 object.
-func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry *filer_pb.Entry) (io.ReaderAt, error) {
+// chunk or inline content stores data, decrypted for an SSE-S3 object. It
+// also returns the plaintext size of the entry the reader was built from,
+// which may differ from the caller's entry when a remote-only object was
+// concurrently replaced during caching.
+func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry *filer_pb.Entry) (io.ReaderAt, int64, error) {
 	if err := fs.checkReadable(entry); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if isDroppedLocalCopy(entry) {
 		var err error
 		if entry, err = fs.downloadRemoteEntry(ctx, absPath); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		// The filer returns the path's current entry, which S3 may have
 		// replaced with an encrypted object since the lookup.
 		if err := fs.checkReadable(entry); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	encrypted := entry.SSEType() != filer_pb.SSEType_NONE
-	size := int64(entry.GetAttributes().GetFileSize())
+	rawSize := filer.FileSize(entry)
+	if rawSize > math.MaxInt64 {
+		return nil, 0, fmt.Errorf("read %s: size %d is out of range", absPath, rawSize)
+	}
+	size := int64(rawSize)
 	if len(entry.GetChunks()) == 0 {
 		if encrypted {
-			return s3_sse.NewReaderAt(entry, nil, nil)
+			plain, err := s3_sse.NewReaderAt(entry, nil, nil, fs.sseKeyManager)
+			if err != nil {
+				return nil, 0, err
+			}
+			return plain, size, nil
 		}
-		return inlineReaderAt{entry.Content, size}, nil
+		return inlineReaderAt{entry.Content, size}, size, nil
 	}
 	if fs.downloads == nil {
-		return nil, fmt.Errorf("read %s: downloads are not set up", absPath)
+		return nil, 0, fmt.Errorf("read %s: downloads are not set up", absPath)
 	}
 	// Like a mount's file handle: 64 MiB sections keep each read's chunk
 	// lookup short however large the file is.
@@ -108,24 +119,24 @@ func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry
 	// Resolve manifests here, under the request context and recursively.
 	chunks, _, err := filer.ResolveChunkManifest(ctx, lookup, entry.GetChunks(), 0, math.MaxInt64, dl.filerClient, true)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", absPath, err)
+		return nil, 0, fmt.Errorf("read %s: %w", absPath, err)
 	}
 	group, err := filer.NewChunkGroup(lookup, (*chunk_cache.TieredChunkCache)(nil), chunks, 0, dl.filerClient, nil, dl.budget)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", absPath, err)
+		return nil, 0, fmt.Errorf("read %s: %w", absPath, err)
 	}
 	stored := chunkReaderAt{ctx, group, size}
 	if !encrypted {
-		return stored, nil
+		return stored, size, nil
 	}
 	// The group reads the stored bytes through the shared chunk buffers;
 	// each read decrypts only the range it returns.
-	plain, err := s3_sse.NewReaderAt(entry, chunks, stored)
+	plain, err := s3_sse.NewReaderAt(entry, chunks, stored, fs.sseKeyManager)
 	if err != nil {
 		_ = group.Close()
-		return nil, fmt.Errorf("read %s: %w", absPath, err)
+		return nil, 0, fmt.Errorf("read %s: %w", absPath, err)
 	}
-	return plain, nil
+	return plain, size, nil
 }
 
 // isDroppedLocalCopy reports an entry whose content only its remote object

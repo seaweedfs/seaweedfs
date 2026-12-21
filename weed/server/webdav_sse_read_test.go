@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse/ssetest"
 )
 
@@ -42,7 +43,7 @@ type davSSES3Test struct {
 // newDavSSES3Test serves, through the WebDAV server, SSE-S3 objects in every
 // layout S3 writes plus one written in ranges, next to the SSE-KMS, SSE-C
 // and plain files of davSSEEntries.
-func newDavSSES3Test(t *testing.T, sse bool) *davSSES3Test {
+func newDavSSES3Test(t *testing.T, km *s3_sse.SSES3KeyManager) *davSSES3Test {
 	t.Helper()
 	vol := ssetest.NewVolume(t)
 	single, parts, small := ssetest.Random(t, 5000), [][]byte{ssetest.Random(t, 2100), ssetest.Random(t, 999)}, ssetest.Random(t, 45)
@@ -79,7 +80,7 @@ func newDavSSES3Test(t *testing.T, sse bool) *davSSES3Test {
 		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		CacheDir:       t.TempDir(),
 		MaxMB:          1,
-		SSE:            sse,
+		SSEKeyManager:  km,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -101,8 +102,8 @@ func (d *davSSES3Test) serve(method, target string, header map[string]string) *h
 // With SSE enabled from [s3.sse], GET, Range GET and HEAD serve the plaintext
 // of SSE-S3 objects S3 stored.
 func TestWebDavSSES3Reads(t *testing.T) {
-	ssetest.UseKEK(t)
-	d := newDavSSES3Test(t, true)
+	km := ssetest.UseKEK(t)
+	d := newDavSSES3Test(t, km)
 	for p, want := range d.plain {
 		t.Run(p, func(t *testing.T) {
 			rec := d.serve(http.MethodGet, p, nil)
@@ -131,8 +132,8 @@ func TestWebDavSSES3Reads(t *testing.T) {
 // answer 403, and a COPY of an SSE-S3 object too, as WebDAV would store the
 // copy unencrypted.
 func TestWebDavSSEReadOnlyForSSES3(t *testing.T) {
-	ssetest.UseKEK(t)
-	d := newDavSSES3Test(t, true)
+	km := ssetest.UseKEK(t)
+	d := newDavSSES3Test(t, km)
 	for _, name := range []string{"sse-kms", "sse-c.bin"} {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			if rec := d.serve(method, "/buckets/b/"+name, nil); rec.Code != http.StatusForbidden {
@@ -158,10 +159,10 @@ func TestWebDavSSEReadOnlyForSSES3(t *testing.T) {
 // A COPY's read refuses an encrypted source even when the COPY found it
 // plain: S3 may have replaced it since.
 func TestWebDavCopyReadRefusesSSES3Source(t *testing.T) {
-	ssetest.UseKEK(t)
-	d := newDavSSES3Test(t, true)
+	km := ssetest.UseKEK(t)
+	d := newDavSSES3Test(t, km)
 	fs := newTestDavFS(t, sseVolumeFiler{storingFiler{d.fake}, ""})
-	fs.option.SSE = true
+	fs.option.SSEKeyManager = km
 	ctx := context.WithValue(context.Background(), putOutcomeKey{}, &putOutcome{copying: true})
 	f := &WebDavFile{fs: fs, name: "/buckets/b/inline.txt", ctx: ctx}
 	if n, err := f.Read(make([]byte, 16)); n != 0 || !errors.Is(err, errEncryptedContent) {
@@ -177,7 +178,7 @@ func TestWebDavCopyReadRefusesSSES3Source(t *testing.T) {
 // changes nothing: SSE-S3 objects stay refused.
 func TestWebDavSSES3RefusedWithoutSSE(t *testing.T) {
 	ssetest.UseKEK(t)
-	d := newDavSSES3Test(t, false)
+	d := newDavSSES3Test(t, nil)
 	for p := range d.plain {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			if rec := d.serve(method, p, map[string]string{"Range": "bytes=0-2"}); rec.Code != http.StatusForbidden {
@@ -190,10 +191,16 @@ func TestWebDavSSES3RefusedWithoutSSE(t *testing.T) {
 // PROPFIND must not advertise oc:checksums for an encrypted inline file: its
 // inline Content is ciphertext, and a stored MD5 must not be disclosed either.
 func TestWebDavEncryptedInlineOmitsChecksums(t *testing.T) {
-	ssetest.UseKEK(t)
-	for _, sse := range []bool{false, true} {
-		t.Run(fmt.Sprintf("sse=%v", sse), func(t *testing.T) {
-			d := newDavSSES3Test(t, sse)
+	km := ssetest.UseKEK(t)
+	for _, tc := range []struct {
+		name string
+		km   *s3_sse.SSES3KeyManager
+	}{
+		{"sse=false", nil},
+		{"sse=true", km},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDavSSES3Test(t, tc.km)
 			d.fake.mu.Lock()
 			d.fake.entries["/buckets/b/inline.txt"].Attributes.Md5 = bytes.Repeat([]byte{0xab}, 16)
 			d.fake.mu.Unlock()

@@ -127,7 +127,9 @@ func TestSSES3PutReadsBackThroughGatewayReaderAt(t *testing.T) {
 				defer group.Close()
 				stored = groupReaderAt{group, int64(size)}
 			}
-			ra, err := s3_sse.NewReaderAt(entry, chunks, stored)
+			gatewayKM := s3_sse.NewSSES3KeyManager()
+			gatewayKM.SetSuperKeyForTest(testSuperKey(11))
+			ra, err := s3_sse.NewReaderAt(entry, chunks, stored, gatewayKM)
 			if err != nil {
 				t.Fatal(err)
 			}

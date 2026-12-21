@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
@@ -34,10 +35,10 @@ type SftpServer struct {
 
 	downloads *downloads // shared by all sessions
 
-	// sseEnabled serves the plaintext of SSE-S3 objects (set when [s3.sse] is
-	// configured). It, not whether a KEK is loaded, decides: S3 in the same
-	// process may have loaded one that this gateway was not given.
-	sseEnabled bool
+	// sseKeyManager serves the plaintext of SSE-S3 objects when non-nil and
+	// configured (from [s3.sse]). It, not the global S3 key manager, decides:
+	// S3 in the same process may have loaded a legacy KEK or rejected one.
+	sseKeyManager *s3_sse.SSES3KeyManager
 
 	uploadsMu sync.Mutex
 	uploads   map[string][]*SeaweedSftpFileWriter

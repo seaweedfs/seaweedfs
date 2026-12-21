@@ -150,22 +150,16 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.client")
 
 	// SSE-S3 turns on automatically when s3.sse.kek or s3.sse.key is set in
-	// security.toml (or WEED_S3_SSE_KEK / WEED_S3_SSE_KEY). The legacy
-	// /etc/s3/sse_kek file is never read here, even if S3 in this process
-	// loaded it.
-	sseInit, err := s3_sse.Initialize(s3_sse.InitOptions{})
+	// security.toml (or WEED_S3_SSE_KEK / WEED_S3_SSE_KEY). SFTP gets its own
+	// key manager so it never reads /etc/s3/sse_kek or activates a key S3
+	// rejected. On config error, log and leave SSE-S3 disabled (fail-closed)
+	// rather than killing co-hosted services in weed filer/server.
+	sseKM, err := s3_sse.NewSSES3KeyManagerFromConfig(util.GetViper())
 	if err != nil {
-		if sftpOpt.stdio {
-			glog.Errorf("sftp subsystem: SSE-S3: %v", err)
-			SetCommandExitStatus(1)
-			return true
-		}
-		glog.Fatalf("SFTP SSE-S3: %v", err)
-	}
-	if sseInit.SSES3 {
+		glog.Errorf("SFTP SSE-S3 disabled: %v", err)
+	} else if sseKM != nil {
 		glog.V(0).Infof("SFTP SSE-S3 decryption enabled from configuration")
 	}
-	sse := sseInit.SSES3
 
 	// Load JWT configuration for filer signing
 	v := util.GetViper()
@@ -227,7 +221,7 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 			FilerSigningKey:          []byte(filerSigningKey),
 			FilerSigningExpiresAfter: filerSigningExpiresAfter,
 			BucketsDir:               bucketsDir,
-			SSE:                      sse,
+			SSEKeyManager:            sseKM,
 		}); err != nil {
 			glog.Errorf("sftp subsystem: %v", err)
 			SetCommandExitStatus(1)
@@ -262,7 +256,7 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 		FilerSigningKey:          []byte(filerSigningKey),
 		FilerSigningExpiresAfter: filerSigningExpiresAfter,
 		BucketsDir:               bucketsDir,
-		SSE:                      sse,
+		SSEKeyManager:            sseKM,
 	})
 
 	// Register reload hook for HUP signal

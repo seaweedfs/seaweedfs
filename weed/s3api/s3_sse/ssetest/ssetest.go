@@ -23,12 +23,18 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// UseKEK gives the global SSE-S3 key manager a random KEK until t ends.
-func UseKEK(t testing.TB) {
+// UseKEK gives the global SSE-S3 key manager a random KEK until t ends (so
+// fixture builders calling SerializeSSES3Metadata use it) and returns a
+// separate private key manager configured with the same KEK for gateway reads.
+func UseKEK(t testing.TB) *s3_sse.SSES3KeyManager {
 	t.Helper()
+	kek := Random(t, 32)
 	km := s3_sse.GetSSES3KeyManager()
-	previous := km.SetSuperKeyForTest(Random(t, 32))
+	previous := km.SetSuperKeyForTest(kek)
 	t.Cleanup(func() { km.SetSuperKeyForTest(previous) })
+	privateKM := s3_sse.NewSSES3KeyManager()
+	privateKM.SetSuperKeyForTest(kek)
+	return privateKM
 }
 
 // Random returns n random bytes.

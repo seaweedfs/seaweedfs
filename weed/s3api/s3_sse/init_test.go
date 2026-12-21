@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -36,23 +35,14 @@ func (f *legacyKEKFiler) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerCl
 func (f *legacyKEKFiler) AdjustedUrl(l *filer_pb.Location) string { return l.Url }
 func (f *legacyKEKFiler) GetDataCenter() string                   { return "" }
 
-// freshInit gives the test a new global key manager and forgets earlier
-// Initialize calls, with no SSE-S3 key configured.
-func freshInit(t *testing.T) *SSES3KeyManager {
+// freshGlobalKM gives the test a new global key manager with no SSE-S3 key
+// configured.
+func freshGlobalKM(t *testing.T) *SSES3KeyManager {
 	t.Helper()
 	t.Setenv("WEED_S3_SSE_KEK", "")
 	t.Setenv("WEED_S3_SSE_KEY", "")
 	previous := SetGlobalSSES3KeyManagerForTest(NewSSES3KeyManager())
-	resetInit := func() {
-		initState.Lock()
-		initState.fromFiler, initState.kms = false, false
-		initState.Unlock()
-	}
-	resetInit()
-	t.Cleanup(func() {
-		SetGlobalSSES3KeyManagerForTest(previous)
-		resetInit()
-	})
+	t.Cleanup(func() { SetGlobalSSES3KeyManagerForTest(previous) })
 	return GetSSES3KeyManager()
 }
 
@@ -77,148 +67,102 @@ func TestHasExplicitSSES3Config(t *testing.T) {
 }
 
 // Without s3.sse.kek or s3.sse.key, a gateway leaves SSE-S3 disabled even
-// when the filer holds the legacy KEK file or S3 in the same process already
-// loaded that file into the key manager; it never asks the filer for it.
-func TestInitializeWithoutConfiguredKEKLeavesSSEDisabled(t *testing.T) {
-	km := freshInit(t)
+// after S3 in the same process loaded /etc/s3/sse_kek into the global manager.
+func TestNewSSES3KeyManagerFromConfigDisabledWithoutConfig(t *testing.T) {
+	globalKM := freshGlobalKM(t)
 	legacy := &legacyKEKFiler{kek: bytes.Repeat([]byte{7}, 32)}
-	res, err := Initialize(InitOptions{FilerClient: legacy})
-	if err != nil {
-		t.Fatalf("Initialize = %v, want nil", err)
+	km, err := NewSSES3KeyManagerFromConfig(nil)
+	if err != nil || km != nil {
+		t.Fatalf("NewSSES3KeyManagerFromConfig = %v, %v; want nil, nil", km, err)
 	}
-	if res.SSES3 {
-		t.Fatal("Initialize enabled SSE-S3 without s3.sse.kek or s3.sse.key")
-	}
-	if legacy.lookups.Load() != 0 || km.IsConfigured() {
-		t.Fatalf("gateway init read the legacy KEK (%d lookups, configured %v)", legacy.lookups.Load(), km.IsConfigured())
+	if globalKM.IsConfigured() {
+		t.Fatal("global key manager was configured")
 	}
 
 	// S3 (or replication) in the same process loads the legacy file
-	if err := km.InitializeWithFiler(legacy); err != nil || !km.IsConfigured() {
+	if err := globalKM.InitializeWithFiler(legacy); err != nil || !globalKM.IsConfigured() {
 		t.Fatalf("S3 init from the legacy file: %v", err)
 	}
-	res, err = Initialize(InitOptions{})
-	if err != nil {
-		t.Fatalf("Initialize after S3 loaded the legacy KEK = %v, want nil", err)
-	}
-	if res.SSES3 {
-		t.Fatal("Initialize enabled SSE-S3 from the legacy KEK S3 loaded")
+	km, err = NewSSES3KeyManagerFromConfig(nil)
+	if err != nil || km != nil {
+		t.Fatalf("NewSSES3KeyManagerFromConfig after S3 loaded legacy KEK = %v, %v; want nil, nil", km, err)
 	}
 }
 
-func TestInitializeFromConfiguredKEK(t *testing.T) {
-	km := freshInit(t)
+func TestNewSSES3KeyManagerFromConfigValidAndInvalid(t *testing.T) {
+	globalKM := freshGlobalKM(t)
 	kek := bytes.Repeat([]byte{9}, 32)
+
 	t.Setenv("WEED_S3_SSE_KEK", hex.EncodeToString(kek))
-	for i := 0; i < 2; i++ { // idempotent
-		res, err := Initialize(InitOptions{})
-		if err != nil || !res.SSES3 {
-			t.Fatalf("Initialize #%d = %+v, %v; want SSES3=true, nil", i, res, err)
-		}
+	km, err := NewSSES3KeyManagerFromConfig(nil)
+	if err != nil || km == nil || !km.IsConfigured() {
+		t.Fatalf("NewSSES3KeyManagerFromConfig(kek) = %v, %v", km, err)
+	}
+	if globalKM.IsConfigured() {
+		t.Fatal("gateway key manager mutated globalSSES3KeyManager")
 	}
 	km.mu.RLock()
 	got := bytes.Clone(km.superKey)
 	km.mu.RUnlock()
 	if !bytes.Equal(got, kek) {
-		t.Fatal("Initialize did not install the configured KEK")
+		t.Fatal("private key manager did not install the configured KEK")
 	}
 
-	derived := freshInit(t)
+	t.Setenv("WEED_S3_SSE_KEK", "")
 	t.Setenv("WEED_S3_SSE_KEY", "any secret")
-	if res, err := Initialize(InitOptions{}); err != nil || !res.SSES3 || !derived.IsConfigured() {
-		t.Fatalf("Initialize from s3.sse.key = %+v, %v", res, err)
+	derived, err := NewSSES3KeyManagerFromConfig(nil)
+	if err != nil || derived == nil || !derived.IsConfigured() {
+		t.Fatalf("NewSSES3KeyManagerFromConfig(key) = %v, %v", derived, err)
+	}
+	if globalKM.IsConfigured() {
+		t.Fatal("gateway key manager mutated globalSSES3KeyManager")
 	}
 
-	freshInit(t)
-	t.Setenv("WEED_S3_SSE_KEK", "not hex")
-	if _, err := Initialize(InitOptions{}); err == nil {
-		t.Fatal("an invalid s3.sse.kek was accepted")
-	}
-
-	freshInit(t)
-	t.Setenv("WEED_S3_SSE_KEK", hex.EncodeToString(kek))
-	t.Setenv("WEED_S3_SSE_KEY", "any secret")
-	if _, err := Initialize(InitOptions{}); err == nil {
-		t.Fatal("setting both s3.sse.kek and s3.sse.key was accepted")
+	for name, cfg := range map[string]configMap{
+		"not hex":      {SSES3KEKConfigKey: "not hex"},
+		"wrong length": {SSES3KEKConfigKey: hex.EncodeToString(bytes.Repeat([]byte{1}, 16))},
+		"both set":     {SSES3KEKConfigKey: hex.EncodeToString(kek), SSES3KeyConfigKey: "secret"},
+	} {
+		if km, err := NewSSES3KeyManagerFromConfig(cfg); err == nil || km != nil {
+			t.Errorf("%s: got %v, %v; want nil, error", name, km, err)
+		}
 	}
 }
 
-// A KEK already loaded in the process that differs from the configured one
-// is an error, not a silent switch.
-func TestInstallConfiguredKEKConflict(t *testing.T) {
-	km := freshInit(t)
-	km.SetSuperKeyForTest(bytes.Repeat([]byte{1}, 32))
-	if err := km.InstallConfiguredKEK(bytes.Repeat([]byte{2}, 32)); err == nil {
-		t.Fatal("a different KEK replaced the loaded one")
-	}
-	if err := km.InstallConfiguredKEK(bytes.Repeat([]byte{1}, 32)); err != nil {
-		t.Fatalf("the same KEK: %v", err)
-	}
-}
+// If s3.sse.kek disagrees with /etc/s3/sse_kek, a co-hosted gateway building
+// its private key manager must not populate globalSSES3KeyManager in either
+// startup order: S3 rejects the key and leaves the global manager unconfigured.
+func TestGatewayKeyManagerDoesNotActivateRejectedS3Key(t *testing.T) {
+	oldKEK := bytes.Repeat([]byte{1}, 32)
+	newKEK := bytes.Repeat([]byte{2}, 32)
+	legacy := &legacyKEKFiler{kek: oldKEK}
 
-// Replication keeps resolving the KEK as S3 does, the legacy file included.
-func TestInitializeAllowFilerKEK(t *testing.T) {
-	km := freshInit(t)
-	legacy := &legacyKEKFiler{kek: bytes.Repeat([]byte{5}, 32)}
-	res, err := Initialize(InitOptions{FilerClient: legacy, AllowFilerKEK: true, LoadKMS: true})
-	if err != nil || !res.SSES3 {
-		t.Fatalf("Initialize = %+v, %v; want SSES3=true, nil", res, err)
-	}
-	if !km.IsConfigured() {
-		t.Fatal("replication init did not load the filer KEK")
-	}
-	lookups := legacy.lookups.Load()
-	if res, err := Initialize(InitOptions{FilerClient: legacy, AllowFilerKEK: true, LoadKMS: true}); err != nil || !res.SSES3 || legacy.lookups.Load() != lookups {
-		t.Fatalf("second replication init = %+v, %v, %d more lookups", res, err, legacy.lookups.Load()-lookups)
-	}
-}
+	for _, order := range []string{"gateway_then_s3", "s3_then_gateway"} {
+		t.Run(order, func(t *testing.T) {
+			globalKM := freshGlobalKM(t)
+			t.Setenv("WEED_S3_SSE_KEK", hex.EncodeToString(newKEK))
 
-// weed server -s3 -webdav with [s3.sse] set: S3 and the gateway initialize
-// the key manager at the same time while requests decrypt. Run with -race.
-func TestConcurrentInitializeIsRaceFree(t *testing.T) {
-	km := freshInit(t)
-	kek := bytes.Repeat([]byte{3}, 32)
-	t.Setenv("WEED_S3_SSE_KEK", hex.EncodeToString(kek))
-	legacy := &legacyKEKFiler{kek: kek}
-	meta, err := func() ([]byte, error) {
-		km.SetSuperKeyForTest(kek)
-		defer km.SetSuperKeyForTest(nil)
-		key := newSSES3Key(t)
-		return SerializeSSES3Metadata(key)
-	}()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var wg sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		wg.Add(4)
-		go func() {
-			defer wg.Done()
-			if err := km.InitializeWithFiler(legacy); err != nil {
-				t.Error(err)
+			if order == "gateway_then_s3" {
+				if km, err := NewSSES3KeyManagerFromConfig(nil); err != nil || km == nil {
+					t.Fatalf("gateway init: %v, %v", km, err)
+				}
+				if globalKM.IsConfigured() {
+					t.Fatal("gateway activated globalSSES3KeyManager before S3 checked filer")
+				}
+				if err := globalKM.InitializeWithFiler(legacy); err == nil {
+					t.Fatal("S3 accepted mismatched KEK")
+				}
+			} else {
+				if err := globalKM.InitializeWithFiler(legacy); err == nil {
+					t.Fatal("S3 accepted mismatched KEK")
+				}
+				if km, err := NewSSES3KeyManagerFromConfig(nil); err != nil || km == nil {
+					t.Fatalf("gateway init: %v, %v", km, err)
+				}
 			}
-		}()
-		go func() {
-			defer wg.Done()
-			if res, err := Initialize(InitOptions{}); err != nil || !res.SSES3 {
-				t.Errorf("Initialize = %+v, %v; want SSES3=true, nil", res, err)
+			if globalKM.IsConfigured() {
+				t.Fatal("globalSSES3KeyManager is configured after S3 rejected mismatched KEK")
 			}
-		}()
-		go func() {
-			defer wg.Done()
-			km.SetKEKPassphrase("")
-		}()
-		// requests: they never take initMu, so nothing but mu orders them
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 200; j++ {
-				_, _ = DeserializeSSES3Metadata(meta, km)
-				_ = km.IsConfigured()
-			}
-		}()
-	}
-	wg.Wait()
-	if _, err := DeserializeSSES3Metadata(meta, km); err != nil {
-		t.Fatalf("after concurrent init: %v", err)
+		})
 	}
 }

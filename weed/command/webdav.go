@@ -43,6 +43,9 @@ type WebDavOption struct {
 	// HTTP server once the ctx is cancelled. Used by weed mini; nil for
 	// standalone weed webdav.
 	shutdownCtx context.Context
+	// skipAutoSSE keeps WebDAV from activating SSE-S3 from a synthetic dev KEK
+	// seeded by weed mini when the operator did not configure [s3.sse].
+	skipAutoSSE bool
 }
 
 func init() {
@@ -100,17 +103,20 @@ func (wo *WebDavOption) startWebDav() bool {
 	util.SetOutboundLocalIP(*wo.ipBind)
 
 	// SSE-S3 turns on automatically when s3.sse.kek or s3.sse.key is set in
-	// security.toml (or WEED_S3_SSE_KEK / WEED_S3_SSE_KEY). The legacy
-	// /etc/s3/sse_kek file is never read here, even if S3 in this process
-	// loaded it.
-	sseInit, err := s3_sse.Initialize(s3_sse.InitOptions{})
-	if err != nil {
-		glog.Fatalf("WebDAV SSE-S3: %v", err)
+	// security.toml (or WEED_S3_SSE_KEK / WEED_S3_SSE_KEY). WebDAV gets its own
+	// key manager so it never reads /etc/s3/sse_kek or activates a key S3
+	// rejected. On config error, log and leave SSE-S3 disabled (fail-closed)
+	// rather than killing co-hosted services in weed filer/server/mini.
+	var sseKM *s3_sse.SSES3KeyManager
+	if !wo.skipAutoSSE {
+		var err error
+		sseKM, err = s3_sse.NewSSES3KeyManagerFromConfig(util.GetViper())
+		if err != nil {
+			glog.Errorf("WebDAV SSE-S3 disabled: %v", err)
+		} else if sseKM != nil {
+			glog.V(0).Infof("WebDAV SSE-S3 decryption enabled from configuration")
+		}
 	}
-	if sseInit.SSES3 {
-		glog.V(0).Infof("WebDAV SSE-S3 decryption enabled from configuration")
-	}
-	sse := sseInit.SSES3
 
 	basicAuth := webDavBasicAuth()
 	if basicAuth == nil && !isLoopbackIp(*wo.ipBind) {
@@ -170,7 +176,7 @@ func (wo *WebDavOption) startWebDav() bool {
 		CacheSizeMB:    *wo.cacheSizeMB,
 		MaxMB:          *wo.maxMB,
 		BasicAuth:      basicAuth,
-		SSE:            sse,
+		SSEKeyManager:  sseKM,
 	})
 	if webdavServer_err != nil {
 		glog.Fatalf("WebDav Server startup error: %v", webdavServer_err)

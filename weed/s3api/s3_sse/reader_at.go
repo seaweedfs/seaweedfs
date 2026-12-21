@@ -30,6 +30,7 @@ type ReaderAt struct {
 	views   []*filer.ChunkView // the visible part of each chunk, in file order
 	chunks  map[string]*filer_pb.FileChunk
 	entry   *filer_pb.Entry
+	km      *SSES3KeyManager
 	tracked bool // a mount wrote the chunks: each must carry its own key
 
 	mu   sync.Mutex
@@ -59,13 +60,17 @@ var ErrUnsupportedSSE = errors.New("server-side encryption type is not supported
 // (FileChunk.CipherKey) and compression. Reads of ReaderAt go through raw,
 // so its chunk cache serves them. raw is not used for an inline object and
 // may be nil then. Close closes raw if it is an io.Closer.
-func NewReaderAt(entry *filer_pb.Entry, chunks []*filer_pb.FileChunk, raw io.ReaderAt) (*ReaderAt, error) {
+func NewReaderAt(entry *filer_pb.Entry, chunks []*filer_pb.FileChunk, raw io.ReaderAt, km *SSES3KeyManager) (*ReaderAt, error) {
 	if t := entry.SSEType(); t != filer_pb.SSEType_SSE_S3 {
 		return nil, fmt.Errorf("%w: %v", ErrUnsupportedSSE, t)
+	}
+	if km == nil || !km.IsConfigured() {
+		return nil, errors.New("SSE-S3 key manager is not configured")
 	}
 	r := &ReaderAt{
 		size:    int64(min(filer.FileSize(entry), math.MaxInt64)),
 		entry:   entry,
+		km:      km,
 		tracked: len(entry.Extended[s3_constants.MountSSES3LayoutKey]) > 0,
 		keys:    map[string]*ctrKey{},
 	}
@@ -204,7 +209,7 @@ func (r *ReaderAt) chunkKey(fileID string) (*ctrKey, int64, error) {
 	}
 	if chunk.GetSseType() == filer_pb.SSEType_SSE_S3 && len(chunk.GetSseMetadata()) > 0 {
 		key, err := r.cachedKey(fileID, func() (*SSES3Key, []byte, error) {
-			key, err := DeserializeSSES3Metadata(chunk.GetSseMetadata(), GetSSES3KeyManager())
+			key, err := DeserializeSSES3Metadata(chunk.GetSseMetadata(), r.km)
 			if err != nil {
 				return nil, nil, fmt.Errorf("SSE-S3 metadata of chunk %s: %w", fileID, err)
 			}
@@ -227,12 +232,11 @@ func (r *ReaderAt) entryKey() (*ctrKey, error) {
 		if len(keyData) == 0 {
 			return nil, nil, errors.New("SSE-S3 key metadata not found in entry")
 		}
-		km := GetSSES3KeyManager()
-		key, err := DeserializeSSES3Metadata(keyData, km)
+		key, err := DeserializeSSES3Metadata(keyData, r.km)
 		if err != nil {
 			return nil, nil, fmt.Errorf("SSE-S3 metadata: %w", err)
 		}
-		iv, err := GetSSES3IV(r.entry, key, km)
+		iv, err := GetSSES3IV(r.entry, key, r.km)
 		if err != nil {
 			return nil, nil, err
 		}

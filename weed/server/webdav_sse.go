@@ -32,7 +32,8 @@ func sseTypeOf(entry *filer_pb.Entry) filer_pb.SSEType {
 }
 
 // sseReadable reports whether a read may serve a file S3 encrypted with t:
-// a plain file, or with sse (WebDavOption.SSE, set from [s3.sse]) an SSE-S3 one.
+// a plain file, or with sse (WebDavOption.SSEKeyManager configured from
+// [s3.sse]) an SSE-S3 one.
 func sseReadable(t filer_pb.SSEType, sse bool) bool {
 	return t == filer_pb.SSEType_NONE || t == filer_pb.SSEType_SSE_S3 && sse
 }
@@ -140,7 +141,8 @@ func walkFiles(ctx context.Context, fs webdav.FileSystem, name string, depth int
 	return false, nil
 }
 
-// sseEnabled is WebDavOption.SSE; a file system without options decrypts nothing.
+// sseEnabled reports whether WebDavOption.SSEKeyManager is configured; a file
+// system without options or key manager decrypts nothing.
 func (fs *WebDavFileSystem) sseEnabled() bool {
-	return fs.option != nil && fs.option.SSE
+	return fs.option != nil && fs.option.SSEKeyManager != nil && fs.option.SSEKeyManager.IsConfigured()
 }
