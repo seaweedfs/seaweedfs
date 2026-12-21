@@ -5,7 +5,7 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-RUN pip install --no-cache-dir "pyiceberg[s3fs]" pyarrow
+RUN pip install --no-cache-dir "pyiceberg[s3fs]==0.12.0" "pyarrow==26.0.1"
 
 COPY append_rows.py /app/
 

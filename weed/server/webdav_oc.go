@@ -22,8 +22,10 @@ var ocChecksums = xml.Name{Space: ownCloudNS, Local: "checksums"}
 // of a chunked file is not a content MD5, so such files report none.
 func contentMd5(entry *filer_pb.Entry) []byte {
 	// inline content of another size than the file is read cut or followed
-	// by zeros, so neither its MD5 nor one stored with it is the file's
-	if entry.IsDirectory || inlineContentResized(entry) {
+	// by zeros, so neither its MD5 nor one stored with it is the file's.
+	// Encrypted entries also hold ciphertext inline, and a stored MD5 is not
+	// guaranteed to match decrypted plaintext or be disclosed when unreadable.
+	if entry.IsDirectory || inlineContentResized(entry) || entry.SSEType() != filer_pb.SSEType_NONE {
 		return nil
 	}
 	if entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
