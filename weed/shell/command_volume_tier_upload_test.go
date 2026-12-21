@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"sync"
@@ -304,5 +305,153 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFilterTierUploadByDiskUsage(t *testing.T) {
+	volume := func(id uint32, diskId uint32, size uint64) *master_pb.VolumeInformationMessage {
+		return &master_pb.VolumeInformationMessage{Id: id, DiskId: diskId, Size: size}
+	}
+	tiered := func(id uint32) *master_pb.VolumeInformationMessage {
+		v := volume(id, 0, 500)
+		v.RemoteStorageName = "s3.default"
+		return v
+	}
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+			// disk 0 needs 95 bytes freed to get below 855; disk 1 is roomy
+			{Id: "a", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:          []*master_pb.VolumeInformationMessage{volume(1, 0, 100), volume(2, 0, 100), volume(3, 0, 100), volume(4, 1, 100), volume(7, 1, 100), volume(8, 1, 100)},
+				DiskTotalBytesByDisk: map[uint32]uint64{0: 1000, 1: 1000},
+				DiskFreeBytesByDisk:  map[uint32]uint64{0: 50, 1: 900},
+			}}},
+			// needs 145 bytes freed; the tiered replicas free nothing, but
+			// their unfinished uploads are kept
+			{Id: "c", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{volume(2, 0, 100), volume(6, 0, 100), tiered(7), tiered(8)},
+				DiskTotalBytes: 1000,
+			}}},
+			// reports no disk bytes
+			{Id: "old", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos: []*master_pb.VolumeInformationMessage{volume(5, 0, 100)},
+			}}},
+		}}},
+	}}}
+
+	got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{4, 7, 1, 2, 3, 6, 5, 8}, 90)
+	if want := []needle.VolumeId{7, 8, 1, 2, 6}; !slices.Equal(got, want) {
+		t.Fatalf("selected %v, want %v", got, want)
+	}
+	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{4, 7, 1, 2, 3, 6, 5, 8}, 99); !slices.Equal(got, []needle.VolumeId{7, 8, 2}) {
+		t.Fatalf("at 99%%: selected %v, want [7 8 2]", got)
+	}
+}
+
+func TestFilterTierUploadByDiskUsageAtTheMark(t *testing.T) {
+	for _, tc := range []struct {
+		total, free uint64
+		percent     int
+		want        bool
+	}{
+		{102400000000, 45056000000, 56, true},
+		{102400000000, 45056000000, 57, false},
+		{200_000_000_000_000_000, 10_000_000_000_000_000, 56, true},
+		{200_000_000_000_000_000, 10_000_000_000_000_000, 96, false},
+	} {
+		topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+			RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+				{Id: "a", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+					VolumeInfos:    []*master_pb.VolumeInformationMessage{{Id: 1, Size: 100}},
+					DiskTotalBytes: tc.total,
+					DiskFreeBytes:  tc.free,
+				}}},
+			}}},
+		}}}
+		got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1}, tc.percent)
+		if selected := slices.Equal(got, []needle.VolumeId{1}); selected != tc.want {
+			t.Errorf("total %d free %d at %d%%: selected %v, want %v", tc.total, tc.free, tc.percent, got, tc.want)
+		}
+	}
+}
+
+func TestFilterTierUploadByDiskUsageCountsUnfinishedUploadsFirst(t *testing.T) {
+	tiered := &master_pb.VolumeInformationMessage{Id: 2, Size: 200, RemoteStorageName: "s3.default"}
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+			// needs 145 bytes freed, which the unfinished volume 2 alone frees
+			{Id: "a", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{{Id: 1, Size: 100}, {Id: 2, Size: 200}},
+				DiskTotalBytes: 1000,
+			}}},
+			{Id: "b", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{tiered},
+				DiskTotalBytes: 1000,
+				DiskFreeBytes:  1000,
+			}}},
+		}}},
+	}}}
+	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1, 2}, 90); !slices.Equal(got, []needle.VolumeId{2}) {
+		t.Fatalf("selected %v, want [2]", got)
+	}
+}
+
+func TestRunTierUploadPlanReplansAfterAFailure(t *testing.T) {
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+			// needs 145 bytes freed, which the unfinished volume 3 alone frees
+			{Id: "a", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{{Id: 1, Size: 100}, {Id: 2, Size: 100}, {Id: 3, Size: 200}},
+				DiskTotalBytes: 1000,
+			}}},
+			{Id: "b", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{{Id: 3, Size: 200, RemoteStorageName: "s3.default"}},
+				DiskTotalBytes: 1000,
+				DiskFreeBytes:  1000,
+			}}},
+		}}},
+	}}}
+	plan := func(vids []needle.VolumeId) []needle.VolumeId {
+		return filterTierUploadByDiskUsage(topo, vids, 90)
+	}
+	var uploaded []needle.VolumeId
+	err := runTierUploadPlan([]needle.VolumeId{1, 2, 3}, plan, func(vid needle.VolumeId) error {
+		uploaded = append(uploaded, vid)
+		if vid == 3 {
+			return errors.New("copy failed")
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatal("the failed upload is not reported")
+	}
+	if want := []needle.VolumeId{3, 1, 2}; !slices.Equal(uploaded, want) {
+		t.Fatalf("uploaded %v, want %v", uploaded, want)
+	}
+}
+
+func TestFilterTierUploadByDiskUsageSkipsSummedDisks(t *testing.T) {
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+			{Id: "a", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{{Id: 1, DiskId: 0, Size: 100}, {Id: 2, DiskId: 1, Size: 100}},
+				DiskTotalBytes: 2000,
+			}}},
+		}}},
+	}}}
+	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1, 2}, 90); len(got) != 0 {
+		t.Fatalf("selected %v from disks reporting only their summed bytes", got)
+	}
+}
+
+func TestTierUploadRefusesDiskUsageCombinations(t *testing.T) {
+	for _, args := range [][]string{
+		{"-maxDiskUsagePercent=101"},
+		{"-maxDiskUsagePercent=-1"},
+		{"-maxDiskUsagePercent=90", "-volumeId=3"},
+		{"-maxDiskUsagePercent=90", "-keepLocalDatFile"},
+	} {
+		if err := (&commandVolumeTierUpload{}).Do(args, nil, io.Discard); err == nil {
+			t.Errorf("%v: want an error", args)
+		}
 	}
 }

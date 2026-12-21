@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
+	"slices"
 	"sort"
 	"time"
 
@@ -56,7 +58,7 @@ func (c *commandVolumeTierUpload) Name() string {
 func (c *commandVolumeTierUpload) Help() string {
 	return `upload the dat file of a volume to a remote tier
 
-	volume.tier.upload [-collection=""] [-fullPercent=95] [-quietFor=1h]
+	volume.tier.upload [-collection=""] [-fullPercent=95] [-quietFor=1h] [-maxDiskUsagePercent=<n>]
 	volume.tier.upload [-collection=""] -volumeId=<volume_id> -dest=<storage_backend> [-keepLocalDatFile] [-concurrency=<n>]
 
 	e.g.:
@@ -80,6 +82,15 @@ func (c *commandVolumeTierUpload) Help() string {
 
 	The index file is still local, and the same O(1) disk read is applied to the remote file.
 
+	With -maxDiskUsagePercent, only volumes with a local replica on a physical disk
+	used at or above that percentage are uploaded, least recently written first,
+	until each such disk is projected below 95% of the mark. Servers that do not
+	report disk bytes, or report them only summed over several disks, are skipped.
+	Volumes whose upload reached only some replicas are the exception: they are
+	always uploaded first, whatever their disks report, so the upload finishes.
+	Several -dir on one filesystem each report the whole filesystem, so more
+	volumes may be uploaded than needed there.
+
 	Each replica keeps its own local index pointing at the same remote object,
 	so the volume keeps its replica count for reads after tiering.
 
@@ -101,8 +112,19 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	keepLocalDatFile := tierCommand.Bool("keepLocalDatFile", false, "whether keep local dat file")
 	disk := tierCommand.String("disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
 	concurrency := tierCommand.Int("concurrency", 0, "multipart upload concurrency (0 = backend default)")
+	maxDiskUsagePercent := tierCommand.Int("maxDiskUsagePercent", 0, "only upload volumes from physical disks used at or above this percentage (0 = off)")
 	if err = tierCommand.Parse(args); err != nil {
 		return err
+	}
+
+	if *maxDiskUsagePercent < 0 || *maxDiskUsagePercent > 100 {
+		return fmt.Errorf("maxDiskUsagePercent must be between 0 and 100, got %d", *maxDiskUsagePercent)
+	}
+	if *maxDiskUsagePercent > 0 && *volumeId != 0 {
+		return fmt.Errorf("-maxDiskUsagePercent selects volumes and cannot be combined with -volumeId")
+	}
+	if *maxDiskUsagePercent > 0 && *keepLocalDatFile {
+		return fmt.Errorf("-maxDiskUsagePercent cannot be combined with -keepLocalDatFile, which frees no disk space")
 	}
 
 	if err = validateTierConcurrency(*concurrency); err != nil {
@@ -135,16 +157,41 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	if err != nil {
 		return err
 	}
-	fmt.Printf("tier upload volumes: %v\n", volumeIds)
-	var errs []error
-	for _, vid := range volumeIds {
-		if err = doVolumeTierUpload(commandEnv, writer, *collection, vid, *dest, *keepLocalDatFile, *concurrency); err != nil {
-			fmt.Fprintf(writer, "volume %d tier upload failed: %v\n", vid, err)
-			errs = append(errs, fmt.Errorf("volume %d: %w", vid, err))
-			continue
+	plan := slices.Clone[[]needle.VolumeId]
+	if *maxDiskUsagePercent > 0 {
+		plan = func(vids []needle.VolumeId) []needle.VolumeId {
+			return filterTierUploadByDiskUsage(topologyInfo, vids, *maxDiskUsagePercent)
 		}
 	}
+	return runTierUploadPlan(volumeIds, plan, func(vid needle.VolumeId) error {
+		if err := doVolumeTierUpload(commandEnv, writer, *collection, vid, *dest, *keepLocalDatFile, *concurrency); err != nil {
+			fmt.Fprintf(writer, "volume %d tier upload failed: %v\n", vid, err)
+			return err
+		}
+		return nil
+	})
+}
 
+// runTierUploadPlan uploads the planned volumes in order. A volume whose upload
+// fails is dropped from the candidates and the rest is planned again, so the
+// disk space it was counted to free goes to the remaining volumes.
+func runTierUploadPlan(candidates []needle.VolumeId, plan func([]needle.VolumeId) []needle.VolumeId, upload func(needle.VolumeId) error) error {
+	vids := plan(candidates)
+	fmt.Printf("tier upload volumes: %v\n", vids)
+	attempted := make(map[needle.VolumeId]bool)
+	var errs []error
+	for i := 0; i < len(vids); i++ {
+		vid := vids[i]
+		if attempted[vid] {
+			continue
+		}
+		attempted[vid] = true
+		if err := upload(vid); err != nil {
+			errs = append(errs, fmt.Errorf("volume %d: %w", vid, err))
+			candidates = slices.DeleteFunc(slices.Clone(candidates), func(v needle.VolumeId) bool { return v == vid })
+			vids, i = plan(candidates), -1
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -194,6 +241,86 @@ func collectVolumeIdsForTierUpload(topologyInfo *master_pb.TopologyInfo, volumeS
 		return vids[i] < vids[j]
 	})
 	return vids, nil
+}
+
+// filterTierUploadByDiskUsage keeps, in order, the volumes with a local replica
+// on a physical disk used at or above maxDiskUsagePercent, until uploading them
+// is projected to bring every such disk below 95% of that mark. Volumes already
+// on the remote tier on some replica are kept whatever their disks report, and
+// come first so an earlier upload finishes.
+func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []needle.VolumeId, maxDiskUsagePercent int) (selected []needle.VolumeId) {
+	type physicalDisk struct {
+		node, diskType string
+		diskId         uint32
+	}
+	bytesToFree := make(map[physicalDisk]float64)
+	replicaBytes := make(map[needle.VolumeId]map[physicalDisk]uint64)
+	unfinished := make(map[needle.VolumeId]bool)
+	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
+		for diskType, diskInfo := range dn.DiskInfos {
+			for _, v := range diskInfo.VolumeInfos {
+				if v.RemoteStorageName != "" {
+					unfinished[needle.VolumeId(v.Id)] = true
+				}
+			}
+			disks := diskInfo.SplitByPhysicalDisk()
+			if len(disks) > 1 && len(diskInfo.DiskTotalBytesByDisk) == 0 {
+				continue
+			}
+			for _, pd := range disks {
+				if pd.DiskTotalBytes == 0 {
+					continue
+				}
+				used := pd.DiskTotalBytes - min(pd.DiskFreeBytes, pd.DiskTotalBytes)
+				usedHi, usedLo := bits.Mul64(used, 100)
+				markHi, markLo := bits.Mul64(pd.DiskTotalBytes, uint64(maxDiskUsagePercent))
+				if usedHi < markHi || usedHi == markHi && usedLo < markLo {
+					continue
+				}
+				disk := physicalDisk{dn.Id, diskType, pd.DiskId}
+				bytesToFree[disk] = float64(used) - float64(pd.DiskTotalBytes)*float64(maxDiskUsagePercent)/100*0.95
+				for _, v := range pd.VolumeInfos {
+					if v.RemoteStorageName != "" {
+						continue
+					}
+					vid := needle.VolumeId(v.Id)
+					if replicaBytes[vid] == nil {
+						replicaBytes[vid] = make(map[physicalDisk]uint64)
+					}
+					replicaBytes[vid][disk] += v.Size
+				}
+			}
+		}
+	})
+
+	pick := func(vid needle.VolumeId) {
+		selected = append(selected, vid)
+		for disk, size := range replicaBytes[vid] {
+			if _, pressured := bytesToFree[disk]; !pressured {
+				continue
+			}
+			if bytesToFree[disk] -= float64(size); bytesToFree[disk] < 0 {
+				delete(bytesToFree, disk)
+			}
+		}
+	}
+	var fresh []needle.VolumeId
+	for _, vid := range vids {
+		if unfinished[vid] {
+			pick(vid)
+		} else {
+			fresh = append(fresh, vid)
+		}
+	}
+	for _, vid := range fresh {
+		for disk := range replicaBytes[vid] {
+			if _, pressured := bytesToFree[disk]; pressured {
+				pick(vid)
+				break
+			}
+		}
+	}
+	return selected
 }
 
 func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPattern string, vid needle.VolumeId, dest string, keepLocalDatFile bool, concurrency int) (err error) {
