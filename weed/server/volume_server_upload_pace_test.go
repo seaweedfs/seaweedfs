@@ -93,6 +93,32 @@ func TestUploadPaceFollowsASlowerDisk(t *testing.T) {
 	require.InDelta(t, 100, p.rate, 1)
 }
 
+// With a target shorter than the window, admission keeps less held than a
+// window finishes. A window still counts when the server held at least what
+// it finished in the target's time, so a disk that slowed down is followed.
+func TestUploadPaceFollowsASlowerDiskWithAShortTarget(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	for _, tc := range []struct {
+		name     string
+		held     int64
+		wantRate float64
+	}{
+		// 16 bytes in 2 s is 8 B/s; the window must end holding 8, what it
+		// finished in the 1 s target. The 10 held is what admission keeps at
+		// the 10 B/s measured before.
+		{name: "held a target's worth", held: 10, wantRate: 9.5},
+		{name: "held less than a target's worth", held: 7, wantRate: 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &uploadPace{target: time.Second, rate: 10}
+			p.finished(t0, 0, tc.held)
+			p.finished(t0.Add(time.Second), 8, tc.held)
+			p.finished(t0.Add(2*time.Second), 8, tc.held)
+			require.InDelta(t, tc.wantRate, p.rate, 0.001)
+		})
+	}
+}
+
 func TestUploadPaceTimes(t *testing.T) {
 	p := &uploadPace{target: 10 * time.Second, rate: 100}
 	require.Equal(t, 6*time.Second, p.queueTime(600))

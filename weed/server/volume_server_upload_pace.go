@@ -27,10 +27,10 @@ const uploadRetryAfterMax = 30 * time.Second
 //
 // The rate is sampled only in windows where the server had a backlog all
 // along: it never ran out of uploads, and still held at least as much as the
-// window finished. Such a window finished uploads as fast as the server can,
-// not as fast as clients happened to send. Charges are the unit on both sides
-// (what is held and what was finished), so an upload of unknown length counts
-// the same in both.
+// window finished (backlogNeeded). Such a window finished uploads as fast as
+// the server can, not as fast as clients happened to send. Charges are the
+// unit on both sides (what is held and what was finished), so an upload of
+// unknown length counts the same in both.
 //
 // The time the held uploads take is held / rate (Little's law). A server that
 // has not had a backlog yet has no rate and is not limited by time.
@@ -65,7 +65,7 @@ func (p *uploadPace) finished(now time.Time, charged, inFlight int64) {
 	if elapsed < uploadPaceWindow {
 		return
 	}
-	if !p.idle && inFlight >= p.windowBytes {
+	if !p.idle && inFlight >= p.backlogNeeded(elapsed) {
 		sample := float64(p.windowBytes) / elapsed.Seconds()
 		if p.rate == 0 {
 			p.rate = sample
@@ -75,6 +75,19 @@ func (p *uploadPace) finished(now time.Time, charged, inFlight int64) {
 		stats.VolumeServerUploadRate.Set(p.rate)
 	}
 	p.windowStart, p.windowBytes, p.idle = now, 0, inFlight <= 0
+}
+
+// backlogNeeded is what the server must still hold at the end of a window of
+// elapsed for the window to count as a backlog: what the window finished, or
+// with a target shorter than the window what it finished in the target's
+// time. Admission keeps about a target's worth held, so a target shorter than
+// the window could never hold a whole window's worth, and a disk that slowed
+// down would never be measured again.
+func (p *uploadPace) backlogNeeded(elapsed time.Duration) int64 {
+	if p.target >= elapsed {
+		return p.windowBytes
+	}
+	return int64(float64(p.windowBytes) * p.target.Seconds() / elapsed.Seconds())
 }
 
 // queueTime is how long the server takes to finish held bytes at its
