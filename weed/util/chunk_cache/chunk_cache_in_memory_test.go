@@ -1,0 +1,57 @@
+package chunk_cache
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestChunkCacheInMemoryStaysWithinBytes(t *testing.T) {
+	const budget = 64 << 10
+	c := NewChunkCacheInMemory(budget)
+	for i := 0; i < 4096; i++ {
+		c.SetChunk(fmt.Sprintf("1,%x", i), make([]byte, 16))
+	}
+	for i := 0; i < 64; i++ {
+		c.SetChunk(fmt.Sprintf("2,%x", i), make([]byte, 8<<10))
+		if c.size > budget {
+			t.Fatalf("after %d large chunks the cache holds %d bytes, over %d", i+1, c.size, budget)
+		}
+	}
+	var held int64
+	for _, element := range c.entries {
+		held += int64(len(element.Value.(*memChunk).data))
+	}
+	if held != c.size || c.order.Len() != len(c.entries) {
+		t.Fatalf("accounting: size %d, held %d, list %d, map %d", c.size, held, c.order.Len(), len(c.entries))
+	}
+}
+
+func TestChunkCacheInMemoryEvictsLeastRecentlyUsed(t *testing.T) {
+	c := NewChunkCacheInMemory(3 << 10)
+	for _, id := range []string{"1,a", "1,b", "1,c"} {
+		c.SetChunk(id, make([]byte, 1<<10))
+	}
+	c.GetChunk("1,a")
+	c.SetChunk("1,d", make([]byte, 1<<10))
+	if c.IsInCache("1,b", false) {
+		t.Fatal("1,b was least recently used and should be evicted")
+	}
+	for _, id := range []string{"1,a", "1,c", "1,d"} {
+		if !c.IsInCache(id, false) {
+			t.Fatalf("%s evicted", id)
+		}
+	}
+	c.SetChunk("1,a", make([]byte, 2<<10))
+	if c.size > 3<<10 || !c.IsInCache("1,a", false) {
+		t.Fatalf("replacing 1,a with a larger chunk: size %d, 1,a cached %v", c.size, c.IsInCache("1,a", false))
+	}
+}
+
+func TestChunkCacheInMemorySkipsChunkLargerThanBudget(t *testing.T) {
+	c := NewChunkCacheInMemory(1 << 10)
+	c.SetChunk("1,a", make([]byte, 512))
+	c.SetChunk("1,b", make([]byte, 2<<10))
+	if c.IsInCache("1,b", false) || !c.IsInCache("1,a", false) {
+		t.Fatal("an oversized chunk must not be cached nor evict others")
+	}
+}

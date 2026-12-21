@@ -69,7 +69,7 @@ func cachedChunks(c *TieredChunkCache, from, to int) (n int) {
 
 func TestDiskCacheGivesBackItsOldestFileUnderMinFreeSpace(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 
 	// A full file of older chunks, then a file with one newer chunk.
@@ -119,7 +119,7 @@ func TestDiskCacheGivesBackItsOldestFileUnderMinFreeSpace(t *testing.T) {
 
 func TestDiskCacheGivesBackTheOldestChunksOfAnyLayer(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 
 	// An 8 KiB chunk lands in the big chunk layer, then a 4 KiB one, newer,
@@ -142,7 +142,7 @@ func TestDiskCacheGivesBackTheOldestChunksOfAnyLayer(t *testing.T) {
 
 func TestDiskCacheGivesBackNoMoreThanTheShortfallItFound(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 
 	// Two full files, oldest first, and a third with one chunk.
@@ -168,7 +168,7 @@ func TestDiskCacheGivesBackNoMoreThanTheShortfallItFound(t *testing.T) {
 
 func TestCachesSharingADiskDoNotAllGiveBackTheSameShortfall(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 
 	second := fillFiles(t, cache, 1, 1)
@@ -199,7 +199,7 @@ func TestCachesSharingADiskDoNotAllGiveBackTheSameShortfall(t *testing.T) {
 func TestDiskCacheGivesBackOnItsOwn(t *testing.T) {
 	giveBackEvery(t, 5*time.Millisecond)
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	t.Cleanup(cache.Shutdown)
 
 	fid, data := testChunk(1)
@@ -227,7 +227,7 @@ func TestDiskCacheGivesBackOnItsOwn(t *testing.T) {
 
 func TestNoGivingBackWithoutAFloor(t *testing.T) {
 	giveBackEvery(t, 5*time.Millisecond)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, nil)
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, nil)
 	defer cache.Shutdown()
 	if cache.stopGivingBack != nil {
 		t.Errorf("a cache keeping no free space runs a give-back loop")
@@ -245,7 +245,7 @@ func readAll(c *TieredChunkCache, from, to int) {
 }
 
 func TestAFileThatFailsToResetStaysClosedInPlace(t *testing.T) {
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, nil)
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, nil)
 	defer cache.Shutdown()
 
 	layer := cache.diskCaches[1]
@@ -304,7 +304,7 @@ func TestAFileThatFailsToResetStaysClosedInPlace(t *testing.T) {
 
 func TestGivingBackPastAFileThatFailsToReset(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 
 	second := fillFiles(t, cache, 1, 1)
@@ -347,7 +347,7 @@ func TestGivingBackPastAFileThatFailsToReset(t *testing.T) {
 
 func TestGivingBackRetriesAFileItCouldNotTruncate(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 
 	second := fillFiles(t, cache, 1, 1)
@@ -398,7 +398,7 @@ func TestGivingBackRetriesAFileItCouldNotTruncate(t *testing.T) {
 
 func TestShutdownStopsGivingBackBetweenFiles(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	next := fillFiles(t, cache, 1, 2)
 
 	// Shutdown has begun: a give-back in progress empties nothing more.
@@ -414,7 +414,7 @@ func TestShutdownStopsGivingBackBetweenFiles(t *testing.T) {
 
 func TestNoGivingBackWhenTheDiskCannotBeRead(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	fid, data := testChunk(1)
 	cache.SetChunk(fid, data)
@@ -439,13 +439,13 @@ func TestGivingBackOrdersFilesLoadedFromDiskWithNewOnes(t *testing.T) {
 	dir := t.TempDir()
 
 	// A cache that exited leaves a full file of older chunks behind.
-	before := NewTieredChunkCache(2, dir, 1024, 1024, minFreeSpace(t, "10"))
+	before := NewTieredChunkCache(2*1024, dir, 1024, 1024, minFreeSpace(t, "10"))
 	next := fillFiles(t, before, 1, 1)
 	before.Shutdown()
 
 	// The cache reopened there writes a newer chunk; the old file, known
 	// only by its modification time, still holds the oldest chunks.
-	cache := NewTieredChunkCache(2, dir, 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, dir, 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	// The first chunk of a file, at offset 0, can drop out of its map when
 	// the map is rebuilt from the .idx on reopening, which takes offset 0
@@ -471,7 +471,7 @@ func TestGivingBackOrdersFilesLoadedFromDiskWithNewOnes(t *testing.T) {
 func TestGivingBackUnderConcurrentUse(t *testing.T) {
 	giveBackEvery(t, time.Millisecond)
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(16, t.TempDir(), 256, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(16*1024, t.TempDir(), 256, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 
 	stop := make(chan struct{})
@@ -518,7 +518,7 @@ func TestGivingBackUnderConcurrentUse(t *testing.T) {
 
 func TestAFrontFileThatFailedToResetOpensAgainForTheNextChunk(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 
 	fid, data := testChunk(1)
@@ -554,7 +554,7 @@ func TestAFrontFileThatFailedToResetOpensAgainForTheNextChunk(t *testing.T) {
 
 func TestNoFileEmptiedOnceShutdownBegan(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	if cache.stopGivingBack == nil {
 		t.Fatal("the cache started no loop giving disk space back")
