@@ -14,6 +14,7 @@ func TestRustVolumeArgsIncludeReadMode(t *testing.T) {
 	profile.ConcurrentDownloadLimitMB = 9
 	profile.InflightUploadTimeout = 3 * time.Second
 	profile.InflightDownloadTimeout = 4 * time.Second
+	profile.UploadQueueTime = 1500 * time.Millisecond
 
 	args := rustVolumeArgs(profile, "/tmp/config", 9333, 18080, 28080, 38080, "/tmp/data")
 
@@ -22,6 +23,7 @@ func TestRustVolumeArgsIncludeReadMode(t *testing.T) {
 	assertArgPair(t, args, "--concurrentDownloadLimitMB", "9")
 	assertArgPair(t, args, "--inflightUploadDataTimeout", "3s")
 	assertArgPair(t, args, "--inflightDownloadDataTimeout", "4s")
+	assertArgPair(t, args, "--uploadQueueTime", "1.5s")
 }
 
 func assertArgPair(t *testing.T, args []string, flag string, want string) {
