@@ -21,6 +21,7 @@ use seaweed_volume::server::grpc_server::VolumeGrpcService;
 #[cfg(unix)]
 use seaweed_volume::server::profiling::CpuProfileSession;
 use seaweed_volume::server::request_id::GrpcRequestIdLayer;
+use seaweed_volume::server::upload_pace::UploadPace;
 use seaweed_volume::server::volume_server::{
     RuntimeMetricsConfig, VolumeServerState, build_metrics_router,
 };
@@ -554,6 +555,7 @@ async fn run(
         inflight_download_bytes: std::sync::atomic::AtomicI64::new(0),
         upload_notify: tokio::sync::Notify::new(),
         upload_intakes: Default::default(),
+        upload_pace: UploadPace::new(config.upload_queue_time),
         download_notify: tokio::sync::Notify::new(),
         data_center: config.data_center.clone(),
         rack: config.rack.clone(),

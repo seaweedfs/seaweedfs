@@ -103,6 +103,7 @@ fn build_test_state(
         inflight_download_bytes: std::sync::atomic::AtomicI64::new(0),
         upload_notify: tokio::sync::Notify::new(),
         upload_intakes: Default::default(),
+        upload_pace: seaweed_volume::server::upload_pace::UploadPace::default(),
         download_notify: tokio::sync::Notify::new(),
         data_center: String::new(),
         rack: String::new(),

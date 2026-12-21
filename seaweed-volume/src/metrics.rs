@@ -3,8 +3,8 @@
 //! Mirrors the Go SeaweedFS volume server metrics.
 
 use prometheus::{
-    self, Encoder, GaugeVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
-    IntGaugeVec, Opts, Registry, TextEncoder,
+    self, Encoder, Gauge, GaugeVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
+    IntGauge, IntGaugeVec, Opts, Registry, TextEncoder,
 };
 use std::sync::{LazyLock, Once};
 
@@ -311,6 +311,24 @@ pub static INFLIGHT_UPLOAD_SIZE: LazyLock<IntGauge> = LazyLock::new(|| {
     .expect("metric can be created")
 });
 
+/// Upload bytes per second finished with a backlog (-uploadQueueTime).
+pub static UPLOAD_RATE_BYTES: LazyLock<Gauge> = LazyLock::new(|| {
+    Gauge::new(
+        "SeaweedFS_volumeServer_upload_rate_bytes",
+        "Upload bytes per second the volume server finished while it had a backlog; set only with -uploadQueueTime, 0 until measured.",
+    )
+    .expect("metric can be created")
+});
+
+/// Time the held uploads take at the measured rate (-uploadQueueTime).
+pub static UPLOAD_QUEUE_SECONDS: LazyLock<Gauge> = LazyLock::new(|| {
+    Gauge::new(
+        "SeaweedFS_volumeServer_upload_queue_seconds",
+        "How long the uploads the volume server holds take to finish at its measured rate; set only with -uploadQueueTime.",
+    )
+    .expect("metric can be created")
+});
+
 // ---- Memory pressure (Go: MemoryPressure*) ----
 
 /// Container memory the kernel cannot reclaim at once.
@@ -522,6 +540,11 @@ pub const WRITE_TO_LOCAL_DISK: &str = "writeToLocalDisk";
 pub const WRITE_TO_REPLICAS: &str = "writeToReplicas";
 pub const DOWNLOAD_LIMIT_COND: &str = "downloadLimitCondition";
 pub const UPLOAD_LIMIT_COND: &str = "uploadLimitCondition";
+/// Client uploads refused because the uploads held would not finish within
+/// -uploadQueueTime; REPLICA_QUEUE_REFUSED those refused because a replica
+/// reported being beyond its own.
+pub const UPLOAD_QUEUE_REFUSED: &str = "uploadQueueRefused";
+pub const REPLICA_QUEUE_REFUSED: &str = "replicaQueueRefused";
 pub const READ_PROXY_REQ: &str = "readProxyRequest";
 pub const READ_REDIRECT_REQ: &str = "readRedirectRequest";
 pub const READ_DELETED_NEEDLE: &str = "readDeletedNeedle";
@@ -593,6 +616,8 @@ pub fn register_metrics() {
             Box::new(MEMORY_PRESSURE_LIMIT_BYTES.clone()),
             Box::new(MEMORY_PRESSURE_REFUSING.clone()),
             Box::new(MEMORY_PRESSURE_REFUSED_COUNTER.clone()),
+            Box::new(UPLOAD_RATE_BYTES.clone()),
+            Box::new(UPLOAD_QUEUE_SECONDS.clone()),
             Box::new(UPLOAD_ERROR_COUNTER.clone()),
             Box::new(SCRUB_LAST_TIME_SECONDS.clone()),
             Box::new(SCRUB_VOLUME_FAILURES.clone()),

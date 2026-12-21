@@ -1,0 +1,393 @@
+//! -uploadQueueTime: admit a client upload only while what the server holds
+//! finishes in time, and remember which replicas reported being behind.
+//!
+//! Mirrors Go's `weed/server/volume_server_upload_pace.go`,
+//! `weed/topology/replica_queue.go` and `weed/util/http/upload_queue.go`.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a volume server watches finished uploads before it takes one
+/// sample of its write rate. Go's uploadPaceWindow.
+const UPLOAD_PACE_WINDOW: Duration = Duration::from_secs(2);
+
+/// How much one busy window moves the rate: a quarter, so a few windows
+/// follow a disk that slowed down and one odd window does not.
+const UPLOAD_PACE_WEIGHT: f64 = 0.25;
+
+/// Caps the Retry-After a time refusal suggests. Go's uploadRetryAfterMax.
+const UPLOAD_RETRY_AFTER_MAX: Duration = Duration::from_secs(30);
+
+/// Set by a volume server on its answer to a primary's replica forward when
+/// the uploads it holds take longer than its -uploadQueueTime: the value is
+/// that excess in seconds. The primary refuses client writes for volumes
+/// replicated to that server until the excess has passed, instead of
+/// forwarding more than the replica finishes in time.
+pub const UPLOAD_QUEUE_EXCESS_HEADER: &str = "x-seaweed-upload-queue-excess";
+
+/// Bounds how long one answer stops a primary's writes: after it, the next
+/// forward measures the replica again. Go's uploadQueueExcessMax.
+const UPLOAD_QUEUE_EXCESS_MAX: Duration = Duration::from_secs(120);
+
+/// Measures how fast a volume server finishes the uploads it holds and, from
+/// that, how long the uploads it holds now will take (-uploadQueueTime).
+///
+/// The rate is sampled only in windows where the server had a backlog all
+/// along: it never ran out of uploads, and still held at least as much as the
+/// window finished. Such a window finished uploads as fast as the server can,
+/// not as fast as clients happened to send. Charges are the unit on both
+/// sides (what is held and what was finished), so an upload of unknown length
+/// counts the same in both.
+///
+/// The time the held uploads take is held / rate (Little's law). A server that
+/// has not had a backlog yet has no rate and is not limited by time.
+#[derive(Debug, Default)]
+pub struct UploadPace {
+    /// -uploadQueueTime; zero disables the time limit.
+    target: Duration,
+    window: Mutex<PaceWindow>,
+}
+
+#[derive(Debug, Default)]
+struct PaceWindow {
+    start: Option<Instant>,
+    bytes: i64,
+    /// The server held no upload at some point in the window.
+    idle: bool,
+    /// Bytes per second finished with a backlog; 0 until measured.
+    rate: f64,
+}
+
+impl UploadPace {
+    pub fn new(target: Duration) -> Self {
+        Self {
+            target,
+            window: Mutex::default(),
+        }
+    }
+
+    /// A pace that has already measured `rate` bytes per second.
+    #[cfg(test)]
+    pub(crate) fn measured(target: Duration, rate: f64) -> Self {
+        let pace = Self::new(target);
+        pace.window.lock().unwrap().rate = rate;
+        pace
+    }
+
+    pub fn enabled(&self) -> bool {
+        !self.target.is_zero()
+    }
+
+    pub fn target(&self) -> Duration {
+        self.target
+    }
+
+    /// Records that an upload charged `charged` bytes ended, leaving
+    /// `in_flight` bytes held.
+    pub fn finished(&self, now: Instant, charged: i64, in_flight: i64) {
+        if !self.enabled() {
+            return;
+        }
+        let mut w = self.window.lock().unwrap();
+        let start = *w.start.get_or_insert(now);
+        w.bytes = w.bytes.saturating_add(charged);
+        if in_flight <= 0 {
+            w.idle = true;
+        }
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed < UPLOAD_PACE_WINDOW {
+            return;
+        }
+        if !w.idle && in_flight >= w.bytes {
+            let sample = w.bytes as f64 / elapsed.as_secs_f64();
+            if w.rate == 0.0 {
+                w.rate = sample;
+            } else {
+                w.rate += UPLOAD_PACE_WEIGHT * (sample - w.rate);
+            }
+            crate::metrics::UPLOAD_RATE_BYTES.set(w.rate);
+        }
+        w.start = Some(now);
+        w.bytes = 0;
+        w.idle = in_flight <= 0;
+    }
+
+    /// How long the server takes to finish `held` bytes at its measured rate,
+    /// zero while it has no rate.
+    pub fn queue_time(&self, held: i64) -> Duration {
+        if !self.enabled() || held <= 0 {
+            return Duration::ZERO;
+        }
+        let rate = self.window.lock().unwrap().rate;
+        if rate <= 0.0 {
+            return Duration::ZERO;
+        }
+        // Nanoseconds as Go's time.Duration(seconds * 1e9) has them; the cast
+        // saturates where Go caps at its largest duration.
+        Duration::from_nanos((held as f64 / rate * 1e9) as u64)
+    }
+
+    /// Whether a client upload of `charged` bytes, joining `in_flight` held
+    /// bytes, finishes within the target. An idle server admits anything, as
+    /// the byte limit does.
+    pub fn admits(&self, in_flight: i64, charged: i64) -> bool {
+        if !self.enabled() || in_flight <= 0 {
+            return true;
+        }
+        self.queue_time(in_flight.saturating_add(charged)) <= self.target
+    }
+
+    /// How far beyond the target `held` bytes take, zero within it.
+    pub fn excess(&self, held: i64) -> Duration {
+        if !self.enabled() {
+            return Duration::ZERO;
+        }
+        self.queue_time(held).saturating_sub(self.target)
+    }
+
+    /// Sets the queue-time gauge for `held` bytes; nothing when disabled.
+    pub fn record_queue(&self, held: i64) {
+        if self.enabled() {
+            crate::metrics::UPLOAD_QUEUE_SECONDS.set(self.queue_time(held).as_secs_f64());
+        }
+    }
+}
+
+/// The Retry-After for a wait: whole seconds rounded up, at least 1 and at
+/// most UPLOAD_RETRY_AFTER_MAX. Go's retryAfterSeconds.
+pub fn retry_after_seconds(wait: Duration) -> u64 {
+    let wait = wait.clamp(Duration::from_secs(1), UPLOAD_RETRY_AFTER_MAX);
+    wait.as_secs_f64().ceil() as u64
+}
+
+/// Writes an excess as seconds with millisecond precision.
+pub fn format_upload_queue_excess(excess: Duration) -> String {
+    format!("{:.3}", excess.as_secs_f64())
+}
+
+/// Reads a value written by format_upload_queue_excess; a missing, malformed
+/// or non-positive value is none, and a value above UPLOAD_QUEUE_EXCESS_MAX
+/// counts as that much.
+pub fn parse_upload_queue_excess(value: &str) -> Duration {
+    let seconds = match value.parse::<f64>() {
+        Ok(seconds) if seconds > 0.0 => seconds,
+        _ => return Duration::ZERO,
+    };
+    if seconds >= UPLOAD_QUEUE_EXCESS_MAX.as_secs_f64() {
+        return UPLOAD_QUEUE_EXCESS_MAX;
+    }
+    // Nanoseconds rounded the way Go's time.Duration(seconds * 1e9) does.
+    Duration::from_nanos((seconds * 1e9) as u64)
+}
+
+/// Per replica server (its location URL), until when that server reported
+/// holding more uploads than it finishes within its -uploadQueueTime. A
+/// primary forwards every write it accepted, and a replica never refuses a
+/// forward, so without this a replica on a slower disk than its primaries is
+/// sent more than it can write and every write through it ends at the
+/// forward's deadline. With it, the primary refuses new client writes for that
+/// replica's volumes, before appending anything, until the replica has worked
+/// off what it reported. Process-wide like Go's replicaQueues.
+static REPLICA_QUEUES: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+
+/// Records that the replica at `url` reported being `excess` beyond its
+/// target for a forward sent at `sent`: it is behind until sent + excess. An
+/// earlier, later-reaching report does not shorten a later one.
+pub fn note_replica_queue(url: &str, sent: Instant, excess: Duration) {
+    if excess.is_zero() {
+        return;
+    }
+    let until = sent + excess;
+    let mut queues = REPLICA_QUEUES.lock().unwrap();
+    let end = queues.entry(url.to_string()).or_insert(until);
+    *end = (*end).max(until);
+}
+
+/// How much longer the replica at `url` is behind, zero when it is not. An
+/// ended report is forgotten.
+pub fn replica_queue_wait(url: &str, now: Instant) -> Duration {
+    let mut queues = REPLICA_QUEUES.lock().unwrap();
+    let Some(until) = queues.get(url) else {
+        return Duration::ZERO;
+    };
+    let wait = until.saturating_duration_since(now);
+    if wait.is_zero() {
+        queues.remove(url);
+    }
+    wait
+}
+
+/// Whether any replica is behind now. Ended reports are forgotten.
+pub fn replicas_behind(now: Instant) -> bool {
+    let mut queues = REPLICA_QUEUES.lock().unwrap();
+    queues.retain(|_, until| *until > now);
+    !queues.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window yields a rate only when the server had a backlog all along: it
+    /// never ran empty and still held at least what the window finished.
+    #[test]
+    fn upload_pace_measures_only_windows_with_a_backlog() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        for (name, finishes, want_rate) in [
+            (
+                "backlog all along",
+                vec![(s(0), 100, 900), (s(1), 100, 800), (s(2), 200, 700)],
+                // 400 bytes over 2 s.
+                200.0,
+            ),
+            (
+                "ran empty once",
+                vec![(s(0), 100, 900), (s(1), 100, 0), (s(2), 200, 700)],
+                0.0,
+            ),
+            (
+                "held less than the window finished",
+                vec![(s(0), 100, 50), (s(1), 100, 50), (s(2), 200, 50)],
+                0.0,
+            ),
+            (
+                "window not over yet",
+                vec![(s(0), 100, 900), (s(1), 100, 800)],
+                0.0,
+            ),
+        ] {
+            let pace = UploadPace::new(s(10));
+            for (at, charged, in_flight) in finishes {
+                pace.finished(t0 + at, charged, in_flight);
+            }
+            let rate = pace.window.lock().unwrap().rate;
+            assert!((rate - want_rate).abs() < 0.001, "{name}: rate {rate}");
+        }
+    }
+
+    /// Later windows move the rate a quarter of the way to what they
+    /// measured, so a disk that slowed down is followed within a few windows.
+    #[test]
+    fn upload_pace_follows_a_slower_disk() {
+        let t0 = Instant::now();
+        let pace = UploadPace::new(Duration::from_secs(10));
+        let rate = |pace: &UploadPace| pace.window.lock().unwrap().rate;
+        pace.finished(t0, 0, 1000);
+        pace.finished(t0 + Duration::from_secs(2), 400, 1000); // 200 B/s
+        assert!((rate(&pace) - 200.0).abs() < 0.001, "{}", rate(&pace));
+        pace.finished(t0 + Duration::from_secs(4), 200, 1000); // 100 B/s
+        assert!((rate(&pace) - 175.0).abs() < 0.001, "{}", rate(&pace));
+        for i in 3..20 {
+            pace.finished(t0 + Duration::from_secs(2 * i), 200, 1000);
+        }
+        assert!((rate(&pace) - 100.0).abs() < 1.0, "{}", rate(&pace));
+    }
+
+    fn paced(rate: f64) -> UploadPace {
+        UploadPace::measured(Duration::from_secs(10), rate)
+    }
+
+    #[test]
+    fn upload_pace_times() {
+        let pace = paced(100.0);
+        assert_eq!(pace.queue_time(600), Duration::from_secs(6));
+        assert!(pace.admits(500, 500), "10 s is within the target");
+        assert!(!pace.admits(500, 501));
+        assert!(pace.admits(0, 1 << 40), "an idle server admits anything");
+        assert_eq!(pace.excess(1000), Duration::ZERO);
+        assert_eq!(pace.excess(1250), Duration::from_millis(2500));
+        assert_eq!(retry_after_seconds(pace.excess(1200 + 50)), 3);
+        assert_eq!(
+            paced(1e-300).queue_time(i64::MAX),
+            Duration::from_nanos(u64::MAX)
+        );
+
+        let unmeasured = UploadPace::new(Duration::from_secs(10));
+        assert!(
+            unmeasured.admits(1 << 40, 1 << 40),
+            "no rate yet: no time limit"
+        );
+        assert_eq!(unmeasured.excess(1 << 40), Duration::ZERO);
+
+        let off = UploadPace::default();
+        assert!(!off.enabled());
+        assert!(off.admits(1 << 40, 1 << 40));
+        off.finished(Instant::now(), 1, 1);
+        assert!(off.window.lock().unwrap().start.is_none());
+    }
+
+    #[test]
+    fn retry_after_seconds_is_whole_and_bounded() {
+        for (wait, want) in [
+            (Duration::ZERO, 1),
+            (Duration::from_millis(300), 1),
+            (Duration::from_millis(1200), 2),
+            (Duration::from_secs(7), 7),
+            (Duration::from_secs(600), 30),
+        ] {
+            assert_eq!(retry_after_seconds(wait), want, "wait {wait:?}");
+        }
+    }
+
+    #[test]
+    fn parse_upload_queue_excess_matches_go() {
+        for (value, want) in [
+            ("", Duration::ZERO),
+            ("soon", Duration::ZERO),
+            ("-1", Duration::ZERO),
+            ("0", Duration::ZERO),
+            ("NaN", Duration::ZERO),
+            ("1.500", Duration::from_millis(1500)),
+            ("119.999", Duration::from_millis(119_999)),
+            ("1e9", UPLOAD_QUEUE_EXCESS_MAX),
+            ("+Inf", UPLOAD_QUEUE_EXCESS_MAX),
+            ("6.000000", Duration::from_secs(6)),
+        ] {
+            assert_eq!(parse_upload_queue_excess(value), want, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn upload_queue_excess_round_trip() {
+        for d in [
+            Duration::from_millis(1),
+            Duration::from_millis(2500),
+            Duration::from_secs(90),
+        ] {
+            assert_eq!(parse_upload_queue_excess(&format_upload_queue_excess(d)), d);
+        }
+        assert_eq!(format_upload_queue_excess(Duration::from_secs(6)), "6.000");
+    }
+
+    #[test]
+    fn note_replica_queue_keeps_the_later_report() {
+        let url = "replica-queue-test:8080";
+        let now = Instant::now();
+
+        note_replica_queue(url, now, Duration::from_secs(10));
+        note_replica_queue(url, now, Duration::from_secs(1));
+        assert_eq!(
+            replica_queue_wait(url, now),
+            Duration::from_secs(10),
+            "the longer report is kept"
+        );
+        note_replica_queue(url, now, Duration::from_secs(20));
+        assert_eq!(replica_queue_wait(url, now), Duration::from_secs(20));
+        note_replica_queue("replica-queue-other:8080", now, Duration::ZERO);
+        assert_eq!(
+            replica_queue_wait("replica-queue-other:8080", now),
+            Duration::ZERO,
+            "a report within the target is not recorded"
+        );
+        assert_eq!(
+            replica_queue_wait(url, now + Duration::from_secs(21)),
+            Duration::ZERO
+        );
+        assert!(
+            !REPLICA_QUEUES.lock().unwrap().contains_key(url),
+            "an ended report is forgotten"
+        );
+    }
+}
