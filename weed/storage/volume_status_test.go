@@ -490,3 +490,53 @@ func TestStatusAfterCommitIsNotTheOneReadBeforeIt(t *testing.T) {
 		t.Fatal("status read after the commit never finished")
 	}
 }
+
+// A heartbeat stream's first report reads the volumes, not a status kept from
+// before the connection: writes landed while no master heard from the server,
+// and a new leader checks the file ids of a first report against the ids other
+// masters recorded.
+func TestFirstReportOfAStreamWaitsForTheVolume(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	location := &DiskLocation{volumes: map[needle.VolumeId]*Volume{v.Id: v}}
+	v.location = location
+	s := &Store{Locations: []*DiskLocation{location}}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write 1: %v", err)
+	}
+	if _, m := v.ToVolumeInformationMessage(nil); m == nil || m.FileCount != 1 {
+		t.Fatalf("status before the reconnect = %+v, want 1 file", m)
+	}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(2), true, false, false); err != nil {
+		t.Fatalf("write 2: %v", err)
+	}
+
+	s.ResetVolumeReporting()
+	v.dataFileAccessLock.Lock()
+	endWrite := sync.OnceFunc(v.dataFileAccessLock.Unlock)
+	defer endWrite()
+	reported := make(chan *master_pb.VolumeInformationMessage, 1)
+	go func() {
+		_, m := v.ToVolumeInformationMessage(nil)
+		reported <- m
+	}()
+	select {
+	case m := <-reported:
+		endWrite()
+		t.Fatalf("first report of the stream did not wait: %+v", m)
+	case <-time.After(100 * time.Millisecond):
+	}
+	endWrite()
+	select {
+	case m := <-reported:
+		if m == nil || m.FileCount != 2 {
+			t.Fatalf("first report of the stream = %+v, want 2 files", m)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first report of the stream never finished")
+	}
+}

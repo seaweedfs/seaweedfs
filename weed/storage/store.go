@@ -913,9 +913,20 @@ func reportHashOf(m *master_pb.VolumeInformationMessage) uint64 {
 
 // ResetVolumeReporting forgets what the master was told, so the next heartbeat
 // carries the whole list. Called when a connection is established, since a
-// reconnect may reach a master that knows nothing about this server.
+// reconnect may reach a master that knows nothing about this server. That list
+// is read from the volumes: a status kept from before the connection misses
+// the writes that landed while no master heard from this server, and a new
+// leader checks the file ids of a server's first report against what other
+// masters recorded.
 func (s *Store) ResetVolumeReporting() {
 	s.volumeReport.reset()
+	for _, location := range s.Locations {
+		location.volumesLock.RLock()
+		for _, v := range location.volumes {
+			v.forgetStatus()
+		}
+		location.volumesLock.RUnlock()
+	}
 }
 
 // AcceptVolumeChanges records that the master compares digests, so heartbeats

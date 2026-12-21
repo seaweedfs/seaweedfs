@@ -644,6 +644,14 @@ func (v *Volume) readSnapshotLocked() (snap statusSnapshot, ok bool) {
 	return snap, true
 }
 
+// forgetStatus drops the status last read, and refuses any read started
+// before, so the next status read waits for a write in progress.
+func (v *Volume) forgetStatus() {
+	v.statusLock.Lock()
+	v.known, v.knownAt = nil, time.Now()
+	v.statusLock.Unlock()
+}
+
 // holdStatusForCommit pins what collectStatus reports to the volume's status
 // as a compaction commit starts. The commit holds dataFileAccessLock across
 // makeupDiff and the reload, which on a large volume outlasts the master's
