@@ -66,8 +66,9 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			if status != fuse.OK {
 				return nil, 0, status
 			}
-			// The other name may hold another file by now.
-			if stored := entry.GetAttributes().GetInode(); aliased && stored != 0 && stored != inode {
+			// The other name may hold another file by now. An inode has other
+			// names only as a hard link, so that name must still be one.
+			if stored := entry.GetAttributes().GetInode(); aliased && (len(entry.GetHardLinkId()) == 0 || stored != 0 && stored != inode) {
 				return nil, 0, wfs.pathlessInodeStatus(inode, fuse.ENOENT)
 			}
 			freshLookup = true
