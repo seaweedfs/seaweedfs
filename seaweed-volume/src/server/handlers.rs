@@ -8736,7 +8736,8 @@ pub(crate) mod tests {
     /// the budget. The metadata read it used to do loads a version 1 needle
     /// whole.
     #[tokio::test]
-    async fn refused_download_reads_only_the_needle_header() {
+    async fn refused_download_does_not_read_the_payload() {
+        use crate::storage::volume::needle_read_hook;
         const ID: u64 = 0x6e7b_0104;
         let tmp = tempfile::TempDir::new().unwrap();
         let mut state = volume_test_state(&tmp);
@@ -8744,7 +8745,13 @@ pub(crate) mod tests {
         let size = reserved_download_size(&state, ID);
         set_download_limit(&mut state, size, std::time::Duration::ZERO);
         state.inflight_download_bytes.store(1, Ordering::Relaxed);
-        let (_regs, reads) = watch_reads(&[ID]);
+        let read_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _reg = {
+            let read_bytes = read_bytes.clone();
+            needle_read_hook::register(NeedleId(ID), move |len| {
+                read_bytes.fetch_add(len, Ordering::SeqCst);
+            })
+        };
         let wrong_cookie = format!("/1,{:x}{:08x}", ID, TEST_COOKIE ^ 1);
         for (path, want) in [
             (wrong_cookie.as_str(), StatusCode::NOT_FOUND),
@@ -8752,7 +8759,7 @@ pub(crate) mod tests {
         ] {
             let (status, _, _) = send_read(&state, Method::GET, path, None).await;
             assert_eq!(status, want, "{path}");
-            assert_eq!(taken(&reads), [0], "{path}");
+            assert!(read_bytes.swap(0, Ordering::SeqCst) < 1024, "{path}");
         }
     }
 

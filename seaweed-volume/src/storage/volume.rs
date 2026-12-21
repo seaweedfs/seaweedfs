@@ -3197,10 +3197,11 @@ impl Volume {
             .map(|nv| nv.size))
     }
 
-    /// Go's Volume.ReadNeedleHeader: only the header of `id`'s record, its
-    /// cookie, id and size, whatever the needle's version or flags. With
-    /// `read_deleted` it reads a deleted needle's record, as
-    /// `read_needle_with_option` does.
+    /// Go's Volume.ReadNeedleHeader: `id`'s record without its payload,
+    /// whatever the needle's flags: the header, and from version 2 on the
+    /// fields after the payload, so a needle past its TTL is not found, as
+    /// `read_needle_with_option` reports it. With `read_deleted` it reads a
+    /// deleted needle's record, as `read_needle_with_option` does.
     pub fn read_needle_header(
         &self,
         id: NeedleId,
@@ -3225,14 +3226,19 @@ impl Volume {
         }
         let mut n = Needle::default();
         let mut offset = nv.offset.to_actual_offset();
-        let read = with_offset_retry(&mut offset, |off| {
-            self.read_needle_header_at(&io, &mut n, off, size)
-        });
+        // A version 1 record has no fields after its data, and no TTL.
+        let read = if self.version() == VERSION_1 {
+            with_offset_retry(&mut offset, |off| {
+                self.read_needle_header_at(&io, &mut n, off, size)
+            })
+        } else {
+            self.read_needle_meta_at_unlocked(&io, &mut n, offset, size)
+        };
         if let Err(VolumeError::Io(ref e)) = read {
             self.check_read_write_error(Some(e));
         }
         read?;
-        if n.id != id {
+        if n.id != id || needle_expired(&n) {
             return Err(VolumeError::NotFound);
         }
         Ok(n)
@@ -12954,6 +12960,14 @@ mod tests {
         };
         assert!(matches!(
             v.read_needle(&mut expired),
+            Err(VolumeError::NotFound)
+        ));
+        assert!(
+            v.read_needle_header(NeedleId(1), false).is_ok(),
+            "header of an unexpired needle on a version 2 volume"
+        );
+        assert!(matches!(
+            v.read_needle_header(NeedleId(2), false),
             Err(VolumeError::NotFound)
         ));
     }
