@@ -74,7 +74,7 @@ func TestPutToFilerETagAndContentMd5(t *testing.T) {
 			for k, v := range c.headers {
 				r.Header.Set(k, v)
 			}
-			opt := s3a.newPutChunkedUploadOption(r, "b", object, "", nil)
+			opt := s3a.newPutChunkedUploadOption(withPutChunkTimeout(r), "b", object, "", nil)
 			if !opt.SkipMd5Hash {
 				t.Fatal("putToFiler's chunked upload still computes its own content digest")
 			}

@@ -241,6 +241,9 @@ type ambiguousPutFiler struct {
 	updateErr     error
 	updateFailKey string
 	nextKey       uint64
+	// assignBudgets is the time each assign had left on its deadline when it
+	// reached the filer.
+	assignBudgets []time.Duration
 	// supersede, once, swaps in a concurrent write's entry as the routed
 	// transaction commits — issue 11631's client retry. txnNoApply models a
 	// transaction that failed before applying (e.g. its forward was refused).
@@ -268,9 +271,12 @@ type ambiguousPutFiler struct {
 	updateConds  []*filer_pb.WriteCondition
 }
 
-func (f *ambiguousPutFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+func (f *ambiguousPutFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if deadline, ok := ctx.Deadline(); ok {
+		f.assignBudgets = append(f.assignBudgets, time.Until(deadline))
+	}
 	if f.beforeAssign != nil {
 		f.beforeAssign()
 	}
