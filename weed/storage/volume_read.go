@@ -173,6 +173,41 @@ func (v *Volume) LookupNeedle(id NeedleId) (size Size, found bool, err error) {
 	return nv.Size, true, nil
 }
 
+// ReadNeedleHeader reads only the header of id's record, its cookie, id and
+// size, whatever the needle's version or flags.
+func (v *Volume) ReadNeedleHeader(id NeedleId) (*needle.Needle, error) {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+
+	if err := v.UnavailableError(); err != nil {
+		return nil, err
+	}
+	if v.nm == nil {
+		return nil, ErrorNotFound
+	}
+	nv, ok := v.nm.Get(id)
+	if !ok || nv.Offset.IsZero() {
+		return nil, ErrorNotFound
+	}
+	if nv.Size.IsDeleted() {
+		return nil, ErrorDeleted
+	}
+	offset := nv.Offset.ToActualOffset()
+	n, _, _, err := needle.ReadNeedleHeader(v.DataBackend, v.Version(), offset)
+	if err != nil {
+		return nil, err
+	}
+	if (n.Id != id || n.Size != nv.Size) && OffsetSize == 4 {
+		if wrapped, _, _, wrappedErr := needle.ReadNeedleHeader(v.DataBackend, v.Version(), offset+int64(MaxPossibleVolumeSize)); wrappedErr == nil {
+			n = wrapped
+		}
+	}
+	if n.Id != id || n.Size != nv.Size {
+		return nil, ErrorNotFound
+	}
+	return n, nil
+}
+
 // NoteMetaOnlySuccess records a request that ended at the metadata read
 // (e.g. a HEAD or a cookie mismatch), so its success may reset the streak —
 // unlike a meta read that precedes a payload read.

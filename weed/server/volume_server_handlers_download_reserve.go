@@ -152,11 +152,12 @@ func (vs *VolumeServer) reserveDownload(w http.ResponseWriter, r *http.Request, 
 	return false
 }
 
-// readCookieMatches reads the needle's metadata and reports whether r names
-// it with its cookie. A read the budget refuses checks this first, so a
-// request without the cookie is answered 404 as an admitted one is, and its
-// status does not tell it that the needle exists or whether its size fits.
-// It reports false for a needle gone since it was looked up, also a 404.
+// readCookieMatches reads the needle's header and reports whether r names it
+// with its cookie. A read the budget refuses checks this first, so a request
+// without the cookie is answered 404 as an admitted one is, and its status
+// does not tell it that the needle exists or whether its size fits. Only the
+// header is read, since the payload has no room in the budget. It reports
+// false for a needle gone since it was looked up, also a 404.
 func (vs *VolumeServer) readCookieMatches(r *http.Request) bool {
 	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
 	volumeId, err := needle.NewVolumeId(vid)
@@ -167,12 +168,15 @@ func (vs *VolumeServer) readCookieMatches(r *http.Request) bool {
 	if err := n.ParsePath(fid); err != nil {
 		return false
 	}
-	cookie := n.Cookie
-	readOption := &storage.ReadOption{AttemptMetaOnly: true, MustMetaOnly: true}
-	if _, err := vs.store.ReadVolumeNeedle(volumeId, n, readOption, nil); err != nil {
+	v := vs.store.GetVolume(volumeId)
+	if v == nil {
+		return true
+	}
+	header, err := v.ReadNeedleHeader(n.Id)
+	if err != nil {
 		return err != storage.ErrorNotFound && err != storage.ErrorDeleted
 	}
-	return n.Cookie == cookie
+	return header.Cookie == n.Cookie
 }
 
 // releaseDownload gives back what reserveDownload reserved and wakes the
