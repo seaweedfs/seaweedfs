@@ -3223,23 +3223,40 @@ impl Volume {
             }
             size = Size(-size.0);
         }
-        let offset = nv.offset.to_actual_offset() as u64;
-        let mut header = [0u8; NEEDLE_HEADER_SIZE];
-        self.read_exact_at_backend(&io, &mut header, offset)?;
         let mut n = Needle::default();
-        n.read_header(&header);
-        #[cfg(not(feature = "5bytes"))]
-        if (n.id != id || n.size != size)
-            && self
-                .read_exact_at_backend(&io, &mut header, offset + MAX_POSSIBLE_VOLUME_SIZE)
-                .is_ok()
-        {
-            n.read_header(&header);
+        let mut offset = nv.offset.to_actual_offset();
+        let read = with_offset_retry(&mut offset, |off| {
+            self.read_needle_header_at(&io, &mut n, off, size)
+        });
+        if let Err(VolumeError::Io(ref e)) = read {
+            self.check_read_write_error(Some(e));
         }
-        if n.id != id || n.size != size {
+        read?;
+        if n.id != id {
             return Err(VolumeError::NotFound);
         }
         Ok(n)
+    }
+
+    fn read_needle_header_at(
+        &self,
+        io: &VolumeIo,
+        n: &mut Needle,
+        offset: i64,
+        size: Size,
+    ) -> Result<(), VolumeError> {
+        let mut header = [0u8; NEEDLE_HEADER_SIZE];
+        self.read_exact_at_backend(io, &mut header, offset as u64)?;
+        n.read_header(&header);
+        if n.size != size {
+            return Err(VolumeError::Needle(NeedleError::SizeMismatch {
+                offset,
+                id: n.id,
+                found: n.size,
+                expected: size,
+            }));
+        }
+        Ok(())
     }
 
     /// Read needle data from .dat file at given offset.
@@ -12854,6 +12871,32 @@ mod tests {
         let mut far_future = without_append_time(ttl_needle(ttl_1h, 0));
         far_future.last_modified = (1 << 40) - 1;
         assert!(!vacuum_ttl_expired(&far_future, &TTL::EMPTY, secs));
+    }
+
+    #[test]
+    #[cfg(not(feature = "5bytes"))]
+    fn test_read_needle_header_reports_the_wrapped_read_error() {
+        let tmp = TempDir::new().unwrap();
+        let mut v = make_test_volume(tmp.path().to_str().unwrap());
+        write_test_needle(&mut v, 1, b"small");
+        write_test_needle(&mut v, 2, &[b'l'; 64]);
+        {
+            let mut io = v.io.write().unwrap();
+            let nm = io.nm.as_mut().unwrap();
+            let small = nm.get(NeedleId(1)).unwrap().unwrap();
+            let large = nm.get(NeedleId(2)).unwrap().unwrap();
+            nm.put(NeedleId(1), large.offset, small.size).unwrap();
+        }
+        let eio = media_error_for_test();
+        v.io_errors.check_read_write_error(Some(&eio));
+
+        let read = v.read_needle_header(NeedleId(1), false);
+        assert!(matches!(read, Err(VolumeError::Io(_))), "{read:?}");
+        assert_eq!(
+            v.get_io_error_state().1,
+            0,
+            "the failed read reaches the I/O error tracker"
+        );
     }
 
     #[test]
