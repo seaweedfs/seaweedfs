@@ -502,9 +502,9 @@ func TestS3PrefixObjectKeys(t *testing.T) {
 			Key:    aws.String(".uploads"),
 			Body:   bytes.NewReader(body),
 		})
-		require.ErrorAs(t, err, &refused, "the multipart staging folder is not a prefix of .uploads")
-		assert.Equal(t, http.StatusConflict, refused.StatusCode())
-		assert.Equal(t, "ExistingObjectIsDirectory", refused.Code())
+		require.ErrorAs(t, err, &refused, "the multipart staging folder is not an object key")
+		assert.Equal(t, http.StatusBadRequest, refused.StatusCode())
+		assert.Equal(t, "InvalidRequest", refused.Code())
 
 		uploads, err := cluster.s3Client.ListMultipartUploads(&s3.ListMultipartUploadsInput{Bucket: aws.String(staging)})
 		require.NoError(t, err)

@@ -157,7 +157,7 @@ func TestPutObjectPartSkipsBucketDefaultEncryption(t *testing.T) {
 }
 
 // An ordinary PutObject whose key happens to look like a staged part path
-// (.uploads/...part) is still a top-level object write and must get the
+// (<dir>/.uploads/...part) is still a top-level object write and must get the
 // bucket's default encryption; only calls explicitly marked as part writes
 // skip it.
 func TestPutObjectUnderUploadsFolderKeepsBucketDefaultEncryption(t *testing.T) {
@@ -178,9 +178,9 @@ func TestPutObjectUnderUploadsFolderKeepsBucketDefaultEncryption(t *testing.T) {
 		},
 	})
 
-	filePath := "/buckets/b/.uploads/notes.part"
-	r := httptest.NewRequest(http.MethodPut, "/b/.uploads/notes.part", nil)
-	etag, code, sseMeta := s3a.putToFiler(r, filePath, strings.NewReader("ordinary object body"), "b", ".uploads/notes.part", 1, 0, nil, false, "")
+	filePath := "/buckets/b/docs/.uploads/notes.part"
+	r := httptest.NewRequest(http.MethodPut, "/b/docs/.uploads/notes.part", nil)
+	etag, code, sseMeta := s3a.putToFiler(r, filePath, strings.NewReader("ordinary object body"), "b", "docs/.uploads/notes.part", 1, 0, nil, false, "")
 	if code != s3err.ErrNone {
 		t.Fatalf("putToFiler = %v, want %v", code, s3err.ErrNone)
 	}

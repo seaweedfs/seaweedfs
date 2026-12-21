@@ -37,6 +37,8 @@ func TestRenameSourceCandidates(t *testing.T) {
 		{"plus stays literal", "a+b.txt", []string{"a+b.txt"}, s3err.ErrNone},
 		{"duplicate slashes collapse", "//dir//key.txt", []string{"dir/key.txt"}, s3err.ErrNone},
 		{"bucket name alone is a key", "bucket", []string{"bucket"}, s3err.ErrNone},
+		{"nested uploads folder stays literal", "bucket/.uploads/key.txt", []string{"bucket/.uploads/key.txt"}, s3err.ErrNone},
+		{"uploads folder", ".uploads/u1/0001_p.part", nil, s3err.ErrInvalidRenameSource},
 		{"bucket prefix with empty key", "bucket/", []string{"bucket/"}, s3err.ErrNone},
 		{"missing header", "", nil, s3err.ErrInvalidRenameSource},
 		{"parent traversal", "../other/key.txt", nil, s3err.ErrInvalidRenameSource},
@@ -57,6 +59,16 @@ func TestRenameSourceCandidates(t *testing.T) {
 			assert.Equal(t, tc.want, candidates)
 		})
 	}
+
+	t.Run("bucket named like the uploads folder", func(t *testing.T) {
+		r, err := http.NewRequest(http.MethodPut, "/.uploads/dst.txt?renameObject", nil)
+		require.NoError(t, err)
+		r.Header.Set(s3_constants.AmzRenameSource, ".uploads/key.txt")
+
+		candidates, errCode := renameSourceCandidates(r, ".uploads")
+		assert.Equal(t, s3err.ErrNone, errCode)
+		assert.Equal(t, []string{"key.txt"}, candidates)
+	})
 }
 
 func TestRenameSourceConditionalHeaders(t *testing.T) {

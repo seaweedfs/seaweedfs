@@ -1359,3 +1359,26 @@ func TestLifecycleDelete_ReplayAfterLostReply(t *testing.T) {
 		})
 	}
 }
+
+func TestLifecycleDelete_UploadsKeyIsResolvedNotDeleted(t *testing.T) {
+	part := &filer_pb.Entry{
+		Name:       "0001_x.part",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 3}},
+	}
+	const partPath = "/buckets/b/.uploads/u1/0001_x.part"
+	fake := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{partPath: proto.Clone(part).(*filer_pb.Entry)}, apply: true}
+	s3a := newPutTestServer(t, startFakeFiler(t, fake))
+
+	resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+		Bucket:           "b",
+		ObjectPath:       ".uploads/u1/0001_x.part",
+		ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS,
+		ExpectedIdentity: computeEntryIdentity(part),
+	})
+	require.NoError(t, err)
+	require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Contains(t, fake.entries, partPath)
+}

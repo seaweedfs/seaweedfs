@@ -311,6 +311,42 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 	})
 }
 
+func TestListingSkipsTheUploadsFolder(t *testing.T) {
+	tree := filerTreeOf("/buckets/test", []string{".uploads/u1/0001_p.part", ".uploads-old/x", "a"}, nil)
+	filer := &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: tree}}
+	s3a := newFailoverTestServer(t, startFakeFiler(t, filer))
+	s3a.option.BucketsPath = "/buckets"
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test"})
+
+	for _, fromStore := range []bool{false, true} {
+		if !fromStore {
+			s3a.recursiveListDeclined.Store("test", time.Now().Add(time.Hour))
+		} else {
+			s3a.recursiveListDeclined.Delete("test")
+		}
+		for _, tc := range []struct {
+			prefix, delimiter string
+			want              []string
+		}{
+			{".uploads/u1/", "", nil},
+			{".uploads/u1/", "/", nil},
+			{"/.uploads/u1/0001", "", nil},
+			{".uploads/", "", nil},
+			{".uploads", "", []string{".uploads-old/x"}},
+			{"", "", []string{".uploads-old/x", "a"}},
+		} {
+			response, err := s3a.listFilerEntries(context.Background(), listObjectsRequest{bucket: "test", prefix: tc.prefix, delimiter: tc.delimiter, maxKeys: 1000})
+			require.NoError(t, err)
+			var keys []string
+			for _, c := range response.Contents {
+				keys = append(keys, c.Key)
+			}
+			require.Equal(t, tc.want, keys, "prefix %q delimiter %q fromStore %v", tc.prefix, tc.delimiter, fromStore)
+		}
+	}
+}
+
 func TestRecursiveListingStaysInTheBucket(t *testing.T) {
 	tree := recursiveListingTree()
 	for dir, entries := range filerTreeOf("/buckets/other", nil, []string{"dir"}) {
