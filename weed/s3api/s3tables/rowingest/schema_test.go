@@ -141,6 +141,10 @@ func TestLongDefaultBeyondFloatPrecision(t *testing.T) {
 		return &schema
 	}
 	mustValidator(t, schemaWithDefault("-9007199254740991"))
-	_, err := NewValidator(schemaWithDefault("9007199254740993"))
-	wantError(t, err, 0, "big", "beyond 2^53-1")
+	schema := schemaWithDefault("9007199254740993")
+	mustValidator(t, schema)
+	v, err := defaultValue(iceberg.PrimitiveTypes.Int64, schema.Fields()[0].WriteDefault)
+	if err != nil || v != int64(9007199254740993) {
+		t.Errorf("default = %v (%T), %v; want 9007199254740993", v, v, err)
+	}
 }
