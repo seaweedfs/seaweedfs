@@ -1201,7 +1201,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 	// Return version and lock metadata only after authorizing this entry.
 	if versioningConfigured {
 		w.Header().Set("x-amz-version-id", targetVersionId)
-		if locked, _ := s3a.isObjectLockEnabled(bucket); locked {
+		if locked, lockErr := s3a.isObjectLockEnabled(bucket); locked || lockErr != nil {
 			s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
 		}
 	}
@@ -2901,7 +2901,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	// Return version and lock metadata only after authorizing this entry.
 	if versioningConfigured {
 		w.Header().Set("x-amz-version-id", targetVersionId)
-		if locked, _ := s3a.isObjectLockEnabled(bucket); locked {
+		if locked, lockErr := s3a.isObjectLockEnabled(bucket); locked || lockErr != nil {
 			s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
 		}
 	}
