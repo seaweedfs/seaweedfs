@@ -153,7 +153,7 @@ func newCreateViewRequest(t *testing.T, namespace, name, sql string) *http.Reque
 	schema := iceberg.NewSchemaWithIdentifiers(0, nil,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
 	)
-	ver, err := view.NewVersionFromSQL(1, schema.ID, sql, table.Identifier{namespace})
+	ver, err := view.NewVersionFromSQL(1, schema.ID, view.Representation{SQL: sql, Dialect: "default"}, table.Identifier{namespace})
 	if err != nil {
 		t.Fatal(err)
 	}

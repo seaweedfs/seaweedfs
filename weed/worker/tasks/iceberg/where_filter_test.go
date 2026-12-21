@@ -47,7 +47,7 @@ func populatePartitionedDataTable(
 	metaDir := path.Join(tablePath, "metadata")
 	dataDir := path.Join(tablePath, "data")
 
-	version := meta.Version()
+	version := meta.FormatVersion()
 	var manifestFiles []iceberg.ManifestFile
 	for idx, group := range manifestGroups {
 		entries := make([]iceberg.ManifestEntry, 0, len(group))

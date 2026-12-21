@@ -83,7 +83,7 @@ func TestNewTableMetadataAcceptsV3TypeAtV3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTableMetadata() error = %v, want nil", err)
 	}
-	if got := metadata.Version(); got != 3 {
+	if got := metadata.FormatVersion(); got != 3 {
 		t.Fatalf("metadata.Version() = %d, want 3", got)
 	}
 	if _, found := metadata.CurrentSchema().FindFieldByName("payload"); !found {
@@ -295,7 +295,7 @@ func checkResolvedSourceIDs(t *testing.T, metadata table.Metadata, tc sourceIDCa
 	spec := metadata.PartitionSpec()
 	var got []partitionWant
 	for _, field := range spec.Fields() {
-		column, _ := schema.FindColumnName(field.SourceID())
+		column, _ := schema.FindColumnName(field.FirstSourceID())
 		got = append(got, partitionWant{field.Name, field.Transform.String(), column})
 	}
 	if len(got) != len(tc.wantPartitions) {

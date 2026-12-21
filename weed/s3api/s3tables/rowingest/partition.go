@@ -42,7 +42,7 @@ func NewPartitioner(schema *iceberg.Schema, spec iceberg.PartitionSpec) (*Partit
 		if len(pf.SourceIDs) > 1 {
 			return nil, &Error{Reason: fmt.Sprintf("partition field %s has more than one source, which needs Iceberg v3", pf.Name)}
 		}
-		path, names, typ, ok := structPath(schema.Fields(), pf.SourceID())
+		path, names, typ, ok := structPath(schema.Fields(), pf.FirstSourceID())
 		if !ok {
 			return nil, &Error{Reason: fmt.Sprintf("partition field %s has no source column outside lists and maps", pf.Name)}
 		}
@@ -92,7 +92,7 @@ func (p *Partitioner) Assign(b *Batch) error {
 				continue
 			}
 			values[i] = value.Any()
-			human[i] = src.field.Transform.ToHumanStrType(src.resultType, values[i])
+			human[i] = src.field.Transform.ToHumanString(src.resultType, values[i])
 			if utf8.RuneCountInString(human[i]) > MaxPartitionValueLength {
 				return rowError(row+1, src.sourcePath, "partition field %s has a value longer than %d characters", src.field.Name, MaxPartitionValueLength)
 			}

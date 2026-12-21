@@ -24,12 +24,12 @@ func TestBoundLiteralTypes(t *testing.T) {
 		roundUp bool
 		want    iceberg.Literal // nil = no bound
 	}{
-		{"decimal(18,2) as INT64", parquet.Int64Value(-12345), parquet.Decimal(2, 18, parquet.Int64Type).Type(), iceberg.DecimalTypeOf(18, 2), false,
+		{"decimal(18,2) as INT64", parquet.Int64Value(-12345), parquet.Decimal(2, 18, parquet.Int64Type).Type(), iceberg.MustDecimalTypeOf(18, 2), false,
 			iceberg.DecimalLiteral(iceberg.Decimal{Val: decimal128.FromI64(-12345), Scale: 2})},
-		{"decimal(9,2) as INT32", parquet.Int32Value(705), parquet.Decimal(2, 9, parquet.Int32Type).Type(), iceberg.DecimalTypeOf(9, 2), true,
+		{"decimal(9,2) as INT32", parquet.Int32Value(705), parquet.Decimal(2, 9, parquet.Int32Type).Type(), iceberg.MustDecimalTypeOf(9, 2), true,
 			iceberg.DecimalLiteral(iceberg.Decimal{Val: decimal128.FromI64(705), Scale: 2})},
-		{"decimal at another scale: none", parquet.Int64Value(1), parquet.Decimal(3, 18, parquet.Int64Type).Type(), iceberg.DecimalTypeOf(18, 2), false, nil},
-		{"decimal(38,2) as bytes: none", parquet.FixedLenByteArrayValue(make([]byte, 16)), parquet.Decimal(2, 38, parquet.FixedLenByteArrayType(16)).Type(), iceberg.DecimalTypeOf(38, 2), false, nil},
+		{"decimal at another scale: none", parquet.Int64Value(1), parquet.Decimal(3, 18, parquet.Int64Type).Type(), iceberg.MustDecimalTypeOf(18, 2), false, nil},
+		{"decimal(38,2) as bytes: none", parquet.FixedLenByteArrayValue(make([]byte, 16)), parquet.Decimal(2, 38, parquet.FixedLenByteArrayType(16)).Type(), iceberg.MustDecimalTypeOf(38, 2), false, nil},
 		{"time (us)", parquet.Int64Value(3_600_000_000), parquet.Time(parquet.Microsecond).Type(), iceberg.PrimitiveTypes.Time, false,
 			iceberg.TimeLiteral(3_600_000_000)},
 		{"time (ms) is INT32", parquet.Int32Value(3_600_000), parquet.Time(parquet.Millisecond).Type(), iceberg.PrimitiveTypes.Time, false,
@@ -48,9 +48,9 @@ func TestBoundLiteralTypes(t *testing.T) {
 			iceberg.TimestampNsLiteral(1_700_000_000_123_000)},
 		{"timestamp ms to us overflows: none", parquet.Int64Value(1 << 62), parquet.Timestamp(parquet.Millisecond).Type(), iceberg.PrimitiveTypes.Timestamp, false, nil},
 		{"uuid", parquet.FixedLenByteArrayValue(u[:]), parquet.UUID().Type(), iceberg.PrimitiveTypes.UUID, false, iceberg.UUIDLiteral(u)},
-		{"fixed[4]", parquet.FixedLenByteArrayValue([]byte{1, 2, 3, 4}), parquet.FixedLenByteArrayType(4), iceberg.FixedTypeOf(4), false,
+		{"fixed[4]", parquet.FixedLenByteArrayValue([]byte{1, 2, 3, 4}), parquet.FixedLenByteArrayType(4), iceberg.MustFixedTypeOf(4), false,
 			iceberg.FixedLiteral([]byte{1, 2, 3, 4})},
-		{"fixed of another length: none", parquet.FixedLenByteArrayValue([]byte{1, 2, 3}), parquet.FixedLenByteArrayType(3), iceberg.FixedTypeOf(4), false, nil},
+		{"fixed of another length: none", parquet.FixedLenByteArrayValue([]byte{1, 2, 3}), parquet.FixedLenByteArrayType(3), iceberg.MustFixedTypeOf(4), false, nil},
 		{"double from FLOAT", parquet.FloatValue(1.5), parquet.FloatType, iceberg.PrimitiveTypes.Float64, false, iceberg.Float64Literal(1.5)},
 	}
 	for _, c := range cases {
@@ -75,12 +75,12 @@ func TestBoundLiteralTypes(t *testing.T) {
 // bounds for each of them.
 func TestCollectColumnStatsBoundsMoreTypes(t *testing.T) {
 	icebergSchema := iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "price", Type: iceberg.DecimalTypeOf(18, 2), Required: true},
+		iceberg.NestedField{ID: 1, Name: "price", Type: iceberg.MustDecimalTypeOf(18, 2), Required: true},
 		iceberg.NestedField{ID: 2, Name: "ts_ms", Type: iceberg.PrimitiveTypes.Timestamp, Required: true},
 		iceberg.NestedField{ID: 3, Name: "ts_ns", Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
 		iceberg.NestedField{ID: 4, Name: "tod", Type: iceberg.PrimitiveTypes.Time, Required: true},
 		iceberg.NestedField{ID: 5, Name: "id", Type: iceberg.PrimitiveTypes.UUID, Required: true},
-		iceberg.NestedField{ID: 6, Name: "code", Type: iceberg.FixedTypeOf(4), Required: true},
+		iceberg.NestedField{ID: 6, Name: "code", Type: iceberg.MustFixedTypeOf(4), Required: true},
 	)
 	schema := parquet.NewSchema("table", parquet.Group{
 		"price": parquet.FieldID(parquet.Decimal(2, 18, parquet.Int64Type), 1),
