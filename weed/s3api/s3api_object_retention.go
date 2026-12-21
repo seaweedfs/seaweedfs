@@ -746,7 +746,7 @@ func (s3a *S3ApiServer) handleObjectLockAvailabilityCheck(w http.ResponseWriter,
 	}
 	if !enabled {
 		glog.V(2).Infof("%s: bucket %s has no Object Lock configuration", handlerName, bucket)
-		s3err.WriteErrorResponse(w, request, s3err.ErrInvalidRequest)
+		s3err.WriteErrorResponseWithMessage(w, request, s3err.ErrInvalidRequest, "Bucket is missing Object Lock Configuration")
 		return false
 	}
 	return true

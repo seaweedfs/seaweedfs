@@ -1208,8 +1208,8 @@ func TestObjectLockWritesNeedObjectLockConfiguration(t *testing.T) {
 	req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "key"})
 	rec := httptest.NewRecorder()
 	s3a.PutObjectRetentionHandler(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("PutObjectRetention without Object Lock = %d, want 400", rec.Code)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Bucket is missing Object Lock Configuration") {
+		t.Fatalf("PutObjectRetention without Object Lock = %d %s, want 400 with the missing configuration message", rec.Code, rec.Body.String())
 	}
 
 	if len(f.updates) != 0 {
