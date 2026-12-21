@@ -62,6 +62,7 @@ type Volume struct {
 	known           *statusSnapshot
 	knownAt         time.Time
 	refreshing      atomic.Bool
+	refreshAsked    atomic.Uint64
 
 	// The batch worker exists only once the volume takes a durable write. Most
 	// never do -- read-only, remote-tiered, or written without fsync -- and a
@@ -580,21 +581,28 @@ func (v *Volume) snapshot() (statusSnapshot, bool) {
 
 // refreshSnapshot reads the volume once the write holding it is done, so the
 // next status read reports it as of then. One such read per volume waits for
-// the lock at a time.
+// the lock at a time. A write may queue behind that read once it holds the
+// lock, so a status read asking during that write is not covered by it: the
+// read goes again for any asked after it set out.
 func (v *Volume) refreshSnapshot() {
+	v.refreshAsked.Add(1)
 	if !v.refreshing.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
-		v.dataFileAccessLock.RLock()
-		// Cleared as soon as the read holds the lock, not once it is kept: a
-		// write may queue for the lock while this read runs, and a status read
-		// during that write must start a read that waits it out. Left set
-		// longer, that status read found this read under way, though it came
-		// before the write, and nothing read the volume once the write was
-		// done.
-		v.refreshing.Store(false)
-		v.readSnapshot()
+		for {
+			asked := v.refreshAsked.Load()
+			v.dataFileAccessLock.RLock()
+			v.readSnapshot()
+			if v.refreshAsked.Load() != asked {
+				continue
+			}
+			v.refreshing.Store(false)
+			// One asked between the check and the store found this read under way.
+			if v.refreshAsked.Load() == asked || !v.refreshing.CompareAndSwap(false, true) {
+				return
+			}
+		}
 	}()
 }
 
