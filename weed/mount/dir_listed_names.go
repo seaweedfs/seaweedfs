@@ -2,6 +2,7 @@ package mount
 
 import (
 	"container/list"
+	"strings"
 	"sync"
 )
 
@@ -70,7 +71,12 @@ func (l *listedNames) record(inode, firstOffset uint64, names []string) {
 		d.names = append(d.names, make([]string, grow)...)
 		l.total += grow
 	}
-	copy(d.names[first:], names)
+	// A name is cut from its entry's full path: keep the name alone.
+	for i, name := range names {
+		if at := int(first) + i; d.names[at] != name {
+			d.names[at] = strings.Clone(name)
+		}
+	}
 	// One directory never holds more than the limit, so this stops short of
 	// the directory just recorded.
 	for l.total > listedNamesLimit {
