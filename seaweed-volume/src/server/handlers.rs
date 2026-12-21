@@ -1521,7 +1521,7 @@ async fn read_and_respond(
         None => false,
     };
     // A reserved read is counted already, so its reply must not count it again.
-    let track_download = if reserved {
+    let mut track_download = if reserved {
         false
     } else {
         match check_download_limit(
@@ -1585,9 +1585,15 @@ async fn read_and_respond(
     }
 
     // Chunk manifest expansion needs the full data.
-    if n.is_chunk_manifest()
-        && !request_kind.bypass_cm
-        && let Some(expanded) = try_expand_chunk_manifest(
+    if n.is_chunk_manifest() && !request_kind.bypass_cm {
+        // As in Go, the manifest's reservation is given back before its chunks
+        // are read: a chunk on a peer waits for budget there, and two manifests
+        // holding the budget each other's chunks need would both time out. The
+        // reply is counted by its tracker instead.
+        if reservation.take().is_some() {
+            track_download = true;
+        }
+        if let Some(expanded) = try_expand_chunk_manifest(
             &state,
             &n,
             &path,
@@ -1596,21 +1602,20 @@ async fn read_and_respond(
             &method,
         )
         .await
-    {
-        // HEAD, and a Range the manifest path did not answer, apply to the assembled object.
-        return match expanded {
-            // The assembled object is held in memory on top of the manifest
-            // needle a reservation covers, so it is counted either way.
-            ControlFlow::Continue((data, response_headers)) => buffered_response(
-                &state,
-                range.as_deref(),
-                &method,
-                data,
-                response_headers,
-                track_download || reserved,
-            ),
-            ControlFlow::Break(resp) => resp,
-        };
+        {
+            // HEAD, and a Range the manifest path did not answer, apply to the assembled object.
+            return match expanded {
+                ControlFlow::Continue((data, response_headers)) => buffered_response(
+                    &state,
+                    range.as_deref(),
+                    &method,
+                    data,
+                    response_headers,
+                    track_download,
+                ),
+                ControlFlow::Break(resp) => resp,
+            };
+        }
     }
     // If manifest expansion fails (invalid JSON etc.), fall through to raw data
 
@@ -8373,6 +8378,35 @@ pub(crate) mod tests {
             state.inflight_download_bytes.load(Ordering::Relaxed),
             data.len() as i64,
             "a decoded reply is counted at its decoded length"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body, data);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A manifest's reservation is given back before its chunks are read, and
+    /// its reply is counted at the assembled object it holds, once.
+    #[tokio::test]
+    async fn download_reservation_of_a_chunk_manifest_ends_before_its_chunks_are_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'c'; 1000];
+        let chunk = put_test_needle(&state, 0x6e7b_0008, &data);
+        let manifest = format!(
+            r#"{{"name":"obj.bin","size":1000,"chunks":[{{"fid":"{}","offset":0,"size":1000}}]}}"#,
+            &chunk[1..]
+        );
+        let path = put_manifest(&state, 0x6e7b_0009, &manifest);
+        set_download_limit(&mut state, 1 << 30, std::time::Duration::from_secs(1));
+
+        let resp = start_get(&state, &path).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            state.inflight_download_bytes.load(Ordering::Relaxed),
+            data.len() as i64,
+            "the assembled object is counted, the manifest no longer"
         );
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
