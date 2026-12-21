@@ -346,6 +346,62 @@ func TestNoReplaceRenameIsNotForwardedToAnOwnerOnAnotherStore(t *testing.T) {
 	}
 }
 
+// When the target's owner refuses a forward and the owner picked next is not
+// known to run on this filer's store, the rename is made here as the one it
+// received, not as a forwarded one.
+func TestNoReplaceRenameMadeHereAfterARefusalWhenTheOwnerLeavesTheStore(t *testing.T) {
+	slack := notWriteOwnerRetrySlack
+	notWriteOwnerRetrySlack = 3 * time.Second
+	t.Cleanup(func() { notWriteOwnerRetrySlack = slack })
+
+	for _, rpc := range []string{"stream", "atomic"} {
+		t.Run(rpc, func(t *testing.T) {
+			c := newTwoFilers(t)
+			setRing(c.fsA, 0, []pb.ServerAddress{c.addrA, c.addrB})
+			setRing(c.fsB, time.Minute, []pb.ServerAddress{c.addrA}, []pb.ServerAddress{c.addrA, c.addrB})
+			c.noteStores(t, true)
+			target := c.keyOwnedBy(t, c.addrB, c.addrA)
+			source := target + ".src"
+			if err := c.store.InsertEntry(context.Background(), newFileEntry(string(source), 7)); err != nil {
+				t.Fatalf("seed %s: %v", source, err)
+			}
+			// B refuses while A still counts it on A's store
+			time.AfterFunc(300*time.Millisecond, func() {
+				c.fsA.filer.MetaAggregator.NotePeerStoreForTesting(c.addrB, false)
+			})
+
+			oldDir, oldName := source.DirAndName()
+			newDir, newName := target.DirAndName()
+			if rpc == "stream" {
+				stream := &renameTestStream{}
+				if err := c.fsA.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+					OldDirectory: oldDir, OldName: oldName, NewDirectory: newDir, NewName: newName, FailIfTargetExists: true,
+				}, stream); err != nil {
+					t.Fatalf("rename via A: %v", err)
+				}
+				for _, resp := range stream.sent {
+					if resp.EventNotification == nil {
+						t.Fatalf("A answered its client as a forwarding filer: %v", resp)
+					}
+				}
+			} else {
+				resp, err := c.fsA.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+					OldDirectory: oldDir, OldName: oldName, NewDirectory: newDir, NewName: newName, FailIfTargetExists: true,
+				})
+				if err != nil {
+					t.Fatalf("rename via A: %v", err)
+				}
+				if resp.TsNs != 0 {
+					t.Fatalf("A answered its client as a forwarding filer: %v", resp)
+				}
+			}
+			if c.exists(source) || !c.exists(target) {
+				t.Fatalf("%s was not moved onto %s", source, target)
+			}
+		})
+	}
+}
+
 // The target's owner takes a forwarded rename that must not replace; the
 // source's owner, whose path lock creates of the target do not take, refuses.
 func TestForwardedNoReplaceRenameIsAdmittedByTheTargetsOwnerOnly(t *testing.T) {

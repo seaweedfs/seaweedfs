@@ -148,6 +148,8 @@ func (fs *FilerServer) forwardAtomicRenameEntry(ctx context.Context, req *filer_
 		})
 	})
 	if errors.Is(err, errTargetOwnerOnOtherStore) {
+		// an earlier owner may have refused it after it was marked
+		req.IsMoved = false
 		return nil, false, nil
 	}
 	if err != nil {
@@ -170,6 +172,7 @@ func (fs *FilerServer) forwardStreamRenameEntry(req *filer_pb.StreamRenameEntryR
 		return fs.relayStreamRenameEntry(ctx, req, stream, owner)
 	})
 	if errors.Is(err, errTargetOwnerOnOtherStore) {
+		req.IsMoved = false
 		return false, nil
 	}
 	return handled, err
