@@ -505,19 +505,24 @@ func TestRunTierUploadPlanReplansAfterAFailure(t *testing.T) {
 	plan := func(vids []needle.VolumeId) []needle.VolumeId {
 		return filterTierUploadByDiskUsage(topo, vids, 90)
 	}
-	var uploaded []needle.VolumeId
-	err := runTierUploadPlan([]needle.VolumeId{1, 2, 3}, plan, nil, 1, func(vid needle.VolumeId) error {
-		uploaded = append(uploaded, vid)
-		if vid == 3 {
-			return errors.New("copy failed")
+	for _, maxParallelization := range []int{1, 2} {
+		var mu sync.Mutex
+		var uploaded []needle.VolumeId
+		err := runTierUploadPlan([]needle.VolumeId{1, 2, 3}, plan, tierUploadSources(topo), maxParallelization, func(vid needle.VolumeId) error {
+			mu.Lock()
+			defer mu.Unlock()
+			uploaded = append(uploaded, vid)
+			if vid == 3 {
+				return errors.New("copy failed")
+			}
+			return nil
+		})
+		if err == nil {
+			t.Fatalf("parallel %d: the failed upload is not reported", maxParallelization)
 		}
-		return nil
-	})
-	if err == nil {
-		t.Fatal("the failed upload is not reported")
-	}
-	if want := []needle.VolumeId{3, 1, 2}; !slices.Equal(uploaded, want) {
-		t.Fatalf("uploaded %v, want %v", uploaded, want)
+		if want := []needle.VolumeId{3, 1, 2}; !slices.Equal(uploaded, want) {
+			t.Fatalf("parallel %d: uploaded %v, want %v", maxParallelization, uploaded, want)
+		}
 	}
 }
 
