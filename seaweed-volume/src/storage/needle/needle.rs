@@ -1595,12 +1595,12 @@ mod tests {
         let mut file = vec![0u8; 8];
         file.extend_from_slice(&stored.write_bytes(VERSION_3));
         let n = arriving_needle(&mut rnd, &stored, 1);
-        let mut reads = 0;
+        let mut reads = Vec::new();
         let mut read = read_from(&file);
         let (header, same) = n
             .compare_stored(
                 |buf: &mut [u8], at| {
-                    reads += 1;
+                    reads.push((at, buf.len()));
                     read(buf, at)
                 },
                 8,
@@ -1611,6 +1611,10 @@ mod tests {
             .unwrap();
         assert!(!same);
         assert_eq!(header.cookie, stored.cookie);
-        assert_eq!(reads, 1, "reads of a record with another cookie");
+        assert_eq!(
+            reads,
+            [(8, NEEDLE_HEADER_SIZE + DATA_SIZE_SIZE)],
+            "reads of a record with another cookie"
+        );
     }
 }
