@@ -732,5 +732,18 @@ func (s3a *S3ApiServer) handleObjectLockAvailabilityCheck(w http.ResponseWriter,
 		}
 		return false
 	}
+	// Versioning alone is not enough: deletes only honor retention and legal
+	// hold on buckets with an Object Lock configuration.
+	enabled, err := s3a.isObjectLockEnabled(bucket)
+	if err != nil {
+		glog.Errorf("%s: failed to check object lock for bucket %s: %v", handlerName, bucket, err)
+		s3err.WriteErrorResponse(w, request, s3err.ErrInternalError)
+		return false
+	}
+	if !enabled {
+		glog.V(2).Infof("%s: bucket %s has no Object Lock configuration", handlerName, bucket)
+		s3err.WriteErrorResponse(w, request, s3err.ErrInvalidRequest)
+		return false
+	}
 	return true
 }
