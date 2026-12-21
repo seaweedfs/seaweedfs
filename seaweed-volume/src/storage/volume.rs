@@ -8823,7 +8823,7 @@ mod tests {
         let sync_guard = v.sync_lock_for_test();
         let lease = v.data_file_access_control.write_lock();
         let mut io = v.io_write_for_test();
-        v.do_write_request(&mut io, &mut status_test_needle(4), true, false)
+        v.do_write_request(&mut io, &mut status_test_needle(4), true, false, None)
             .unwrap();
         let during = read_status_on_a_thread(&v)
             .recv_timeout(Duration::from_secs(5))
