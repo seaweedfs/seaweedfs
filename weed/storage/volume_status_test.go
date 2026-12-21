@@ -211,8 +211,10 @@ func TestClosingVolumeIsNotReportedFromAnEarlierRead(t *testing.T) {
 // The heartbeat picks the volumes it deletes for expiry from the status last
 // read, which does not wait for a write in progress, and from the modified
 // time, which that write renews only once it is done. A volume it finds
-// expired while a write holds it must survive when the write lands before
-// the delete takes the volume: the client was told the write succeeded.
+// expired while a write holds it is kept for that heartbeat, without the
+// delete waiting for the write under the location's volumesLock, and a write
+// that lands before the next delete keeps it for good: the client was told
+// the write succeeded.
 func TestExpiredVolumeWrittenDuringTheHeartbeatIsKept(t *testing.T) {
 	const sizeLimit = 30 << 30
 	store := newTestStore(t, 1)
@@ -244,33 +246,31 @@ func TestExpiredVolumeWrittenDuringTheHeartbeatIsKept(t *testing.T) {
 		deleted bool
 		err     error
 	}
-	deleting := make(chan result, 1)
-	go func() {
-		location.volumesLock.Lock()
-		defer location.volumesLock.Unlock()
-		deleted, err := location.deleteExpiredVolumeById(v.Id, sizeLimit)
-		deleting <- result{deleted, err}
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for location.volumesLock.TryRLock() {
-		location.volumesLock.RUnlock()
-		select {
-		case r := <-deleting:
-			t.Fatalf("the delete did not wait for the write in progress: %+v", r)
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the delete never took the volumes lock")
-		}
-		time.Sleep(time.Millisecond)
+	deleteExpired := func() chan result {
+		deleting := make(chan result, 1)
+		go func() {
+			location.volumesLock.Lock()
+			defer location.volumesLock.Unlock()
+			deleted, err := location.deleteExpiredVolumeById(v.Id, sizeLimit)
+			deleting <- result{deleted, err}
+		}()
+		return deleting
 	}
+	var r result
 	select {
-	case r := <-deleting:
-		t.Fatalf("the delete did not wait for the write in progress: %+v", r)
-	case <-time.After(100 * time.Millisecond):
+	case r = <-deleteExpired():
+	case <-time.After(5 * time.Second):
+		endWrite()
+		t.Fatal("the delete waited for the write in progress")
+	}
+	if r.deleted || r.err != nil {
+		t.Fatalf("delete during the write = %+v, want the volume kept", r)
+	}
+	if v.isCompactionInProgress.Load() {
+		t.Fatal("the delete kept the volume claimed")
 	}
 
-	// The write lands, renewing the volume's TTL, before the delete gets in.
+	// The write lands, renewing the volume's TTL, before the next heartbeat.
 	n := newRandomNeedle(2)
 	n.LastModified = uint64(time.Now().Unix())
 	if _, _, _, err := v.doWriteRequest(n, true, false); err != nil {
@@ -278,9 +278,9 @@ func TestExpiredVolumeWrittenDuringTheHeartbeatIsKept(t *testing.T) {
 	}
 	endWrite()
 
-	var r result
+	// A delete that still goes by the earlier status checks the volume live.
 	select {
-	case r = <-deleting:
+	case r = <-deleteExpired():
 	case <-time.After(5 * time.Second):
 		t.Fatal("the delete never finished")
 	}
@@ -295,6 +295,33 @@ func TestExpiredVolumeWrittenDuringTheHeartbeatIsKept(t *testing.T) {
 	}
 	if _, err := os.Stat(v.FileName(".dat")); err != nil {
 		t.Fatalf("the written volume's .dat: %v", err)
+	}
+}
+
+// A volume past its TTL and removal delay that no write holds is deleted by
+// the heartbeat that finds it so.
+func TestExpiredVolumeIsDeletedByTheHeartbeat(t *testing.T) {
+	const sizeLimit = 30 << 30
+	store := newTestStore(t, 1)
+	store.SetVolumeSizeLimit(sizeLimit)
+	location := store.Locations[0]
+	v := mountTestVolume(t, location, 1, "")
+	v.Ttl = &needle.TTL{Count: 1, Unit: needle.Minute}
+	fillTestVolume(t, v)
+	v.lastModifiedTsSeconds = uint64(time.Now().Add(-time.Hour).Unix())
+	dat := v.FileName(".dat")
+
+	heartbeat := store.CollectHeartbeat()
+	for _, m := range heartbeat.Volumes {
+		if m.Id == uint32(v.Id) {
+			t.Fatalf("expired volume reported as %+v", m)
+		}
+	}
+	if _, ok := location.FindVolume(v.Id); ok {
+		t.Fatal("expired volume still mounted")
+	}
+	if _, err := os.Stat(dat); !os.IsNotExist(err) {
+		t.Fatalf("expired volume's .dat: %v, want it removed", err)
 	}
 }
 

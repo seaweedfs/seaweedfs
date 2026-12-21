@@ -68,14 +68,21 @@ func (v *Volume) Destroy(onlyEmpty bool, onlyGarbage bool, keepRemoteData bool) 
 // which does not wait for a write in progress, and from the modified time,
 // which that write renews only once it is done. So the volume is checked
 // again here, under the locks a write holds until it is done: a write that
-// landed first keeps the volume, and none can land after. destroyed is false
-// when the volume is kept.
+// landed first keeps the volume, and none can land after. A write still in
+// progress keeps the volume for this heartbeat instead of being waited for,
+// since the caller holds the location's volumesLock for writing; the next
+// heartbeat decides with the time that write renews. destroyed is false when
+// the volume is kept.
 func (v *Volume) destroyIfExpired(volumeSizeLimit uint64) (destroyed bool, err error) {
 	// Claimed and locked as Destroy does.
 	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
 		return false, v.compactingError()
 	}
-	v.dataFileSyncLock.Lock()
+	if !v.dataFileSyncLock.TryLock() {
+		v.isCompactionInProgress.Store(false)
+		glog.V(0).Infof("volume %d is expired but being written, keeping it for now", v.Id)
+		return false, nil
+	}
 	defer v.dataFileSyncLock.Unlock()
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
