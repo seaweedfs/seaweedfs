@@ -3396,6 +3396,24 @@ fn upload_charge(
     }
 }
 
+/// What an unknown length counts as for -uploadQueueTime when no limit gives
+/// it a size: one file of the default -fileSizeLimitMB, as Go charges it at
+/// default settings.
+const UNKNOWN_LENGTH_PACE_CHARGE: i64 = 256 * 1024 * 1024;
+
+/// The charge for an upload with -uploadQueueTime: `charge` (upload_charge),
+/// except that an unknown length with neither -fileSizeLimitMB nor
+/// -concurrentUploadLimitMB, which upload_charge counts as nothing, counts
+/// as UNKNOWN_LENGTH_PACE_CHARGE, so the pace sees it held and finished. Go
+/// never meets that case: at -fileSizeLimitMB=0 it refuses every upload with
+/// a body.
+fn paced_upload_charge(charge: i64, content_length: Option<u64>, paced: bool) -> i64 {
+    if paced && charge == 0 && content_length.is_none() {
+        return UNKNOWN_LENGTH_PACE_CHARGE;
+    }
+    charge
+}
+
 /// The request body's length: Content-Length, or the body's exact size hint;
 /// `None` when it is unknown (chunked transfer).
 fn declared_body_length(request: &Request<Body>) -> Option<u64> {
@@ -3798,7 +3816,11 @@ async fn store_upload(
     // again, and a gateway's fan-out write is sent to every holder by the
     // gateway, so each holder charges its own copy.
     let copies = if is_replicate { 1 } else { local_copies };
-    let charged = upload_charge(declared_length, copies, state.file_size_limit_bytes, limit);
+    let charged = paced_upload_charge(
+        upload_charge(declared_length, copies, state.file_size_limit_bytes, limit),
+        declared_length,
+        pace.enabled(),
+    );
     if !is_replica_forward && (limit > 0 || pace.enabled()) {
         let wait = client_upload_wait(state.inflight_upload_data_timeout);
         let deadline = tokio::time::Instant::now() + wait;
@@ -9390,6 +9412,41 @@ pub(crate) mod tests {
             "2.000"
         );
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 1200);
+    }
+
+    /// With neither a file-size nor a byte limit an upload of unknown length
+    /// still counts for -uploadQueueTime: on a server far behind it is refused
+    /// at once instead of admitted as if it held nothing.
+    #[tokio::test]
+    async fn upload_queue_time_counts_an_unknown_length_upload_without_limits() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // No -fileSizeLimitMB (0 in the test state) and no byte limit.
+        let state = paced_test_state(&tmp, 0, 1, 100.0, std::time::Duration::from_millis(50));
+        let body = Body::from_stream(futures::stream::iter(vec![Ok::<_, std::io::Error>(
+            bytes::Bytes::from_static(b"abcd"),
+        )]));
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/1,0123456789abcdef")
+            .body(body)
+            .unwrap();
+
+        let resp = post_handler(State(state.clone()), request).await;
+
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "30");
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn paced_upload_charge_sizes_only_an_unsized_unknown_length() {
+        assert_eq!(
+            paced_upload_charge(0, None, true),
+            UNKNOWN_LENGTH_PACE_CHARGE
+        );
+        assert_eq!(paced_upload_charge(0, None, false), 0, "not paced");
+        assert_eq!(paced_upload_charge(0, Some(0), true), 0, "an empty body");
+        assert_eq!(paced_upload_charge(5, None, true), 5, "sized by a limit");
     }
 
     #[tokio::test]
