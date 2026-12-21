@@ -1232,7 +1232,16 @@ struct CommitStatusHold<'a>(&'a Mutex<StatusState>);
 
 impl Drop for CommitStatusHold<'_> {
     fn drop(&mut self) {
-        self.0.lock().unwrap().commit = None;
+        let mut state = self.0.lock().unwrap();
+        state.commit = None;
+        // The status last read is the volume before the commit, read as it
+        // started or by a read that ran while `io` was free between its
+        // steps. Dropped, and any such read still to be kept refused, so that
+        // a write right after the commit does not get the pre-commit size,
+        // revision and deleted counts reported. Mirrors Go's
+        // holdStatusForCommit release.
+        state.known = None;
+        state.known_at = Some(Instant::now());
     }
 }
 
@@ -8514,6 +8523,47 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// A compaction commit reads the volume before it starts, and that read
+    /// is the one a write right after the commit would get reported: the
+    /// size, revision and deleted counts from before the commit.
+    #[test]
+    fn test_status_after_commit_is_not_the_one_read_before_it() {
+        let tmp = TempDir::new().unwrap();
+        let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
+        for id in 1..=3 {
+            v.write_needle(&mut status_test_needle(id), true, false)
+                .unwrap();
+        }
+        v.delete_needle(
+            &mut Needle {
+                id: NeedleId(2),
+                cookie: Cookie(0x12345678),
+                ..Needle::default()
+            },
+            false,
+        )
+        .unwrap();
+        let before = v.collect_status();
+        assert_eq!((before.deleted_count, before.compaction_revision), (1, 0));
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+
+        // A write right after the commit.
+        let io = v.io_write_for_test();
+        let reported = read_status_on_a_thread(&v);
+        let waited = reported.recv_timeout(Duration::from_millis(100)).is_err();
+        drop(io);
+        assert!(
+            waited,
+            "the status read reported the volume as read before the commit"
+        );
+        let (status, _) = reported
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the status read after the commit never finished");
+        assert_eq!((status.deleted_count, status.compaction_revision), (0, 1));
+        assert!(status.dat_file_size < before.dat_file_size);
     }
 
     /// A volume nothing has read yet has no status to report but its own, so
