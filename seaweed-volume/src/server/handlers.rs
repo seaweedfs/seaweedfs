@@ -3264,12 +3264,26 @@ fn upload_admits(in_flight: i64, size: i64, limit: i64) -> bool {
     limit == 0 || in_flight == 0 || in_flight.saturating_add(size) <= limit
 }
 
-/// Go's VolumeServer.uploadCharge: a known length is charged as-is; an
-/// unknown one (chunked transfer) counts as one file, at most half the limit
-/// and at least 1 byte, so it is still admitted while half the budget is in use.
-fn upload_charge(content_length: Option<u64>, file_size_limit: i64, limit: i64) -> i64 {
+/// Go's VolumeServer.uploadCharge: a known length is charged once for each
+/// of `copies`, capped at i64::MAX; an unknown one (chunked transfer) counts
+/// as one file, at most half the limit and at least 1 byte, so it is still
+/// admitted while half the budget is in use.
+///
+/// `copies` is the local volume's copy count for a client write, which this
+/// server forwards to the other copies, and 1 for anything else (Go's
+/// uploadCopies). A replica counts a forward but never refuses it, as a
+/// refused forward could leave primaries waiting on each other, so the
+/// primary reserves budget for the copies it forwards.
+fn upload_charge(
+    content_length: Option<u64>,
+    copies: u32,
+    file_size_limit: i64,
+    limit: i64,
+) -> i64 {
     if let Some(len) = content_length {
-        return i64::try_from(len).unwrap_or(i64::MAX);
+        return i64::try_from(len)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(i64::from(copies.max(1)));
     }
     let half = (limit / 2).max(1);
     match (file_size_limit > 0, limit > 0) {
@@ -3465,16 +3479,21 @@ pub async fn post_handler(
     }
 
     // Tracked before the upload waits for budget or its body is read, so a
-    // delete that comes in between cancels it.
-    let pending = {
+    // delete that comes in between cancels it. The copy count is read in the
+    // same lookup; a volume this server does not hold counts as one copy.
+    let (pending, local_copies) = {
         let store = state.store.read().unwrap();
-        store.find_volume(vid).map(|(_, vol)| {
-            vol.track_incoming_write(&Needle {
-                id: needle_id,
-                cookie,
-                ..Needle::default()
-            })
-        })
+        match store.find_volume(vid) {
+            Some((_, vol)) => (
+                Some(vol.track_incoming_write(&Needle {
+                    id: needle_id,
+                    cookie,
+                    ..Needle::default()
+                })),
+                u32::from(vol.super_block().replica_placement.get_copy_count()),
+            ),
+            None => (None, 1),
+        }
     };
 
     // Upload throttling: check inflight bytes against limit
@@ -3495,7 +3514,11 @@ pub async fn post_handler(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| http_body::Body::size_hint(request.body()).exact());
-    let charged = upload_charge(declared_length, state.file_size_limit_bytes, limit);
+    // A replicate write is one copy: a primary's forward is not forwarded
+    // again, and a gateway's fan-out write is sent to every holder by the
+    // gateway, so each holder charges its own copy.
+    let copies = if is_replicate { 1 } else { local_copies };
+    let charged = upload_charge(declared_length, copies, state.file_size_limit_bytes, limit);
     if !is_replica_forward && limit > 0 {
         let deadline =
             tokio::time::Instant::now() + client_upload_wait(state.inflight_upload_data_timeout);
@@ -7854,13 +7877,124 @@ pub(crate) mod tests {
 
     #[test]
     fn upload_charge_matches_go() {
-        assert_eq!(upload_charge(Some(0), 8 << 20, 10), 0);
-        assert_eq!(upload_charge(Some(123), 8 << 20, 10), 123);
-        assert_eq!(upload_charge(None, 8 << 20, 100 << 20), 8 << 20);
-        assert_eq!(upload_charge(None, 8 << 20, 10 << 20), 5 << 20);
-        assert_eq!(upload_charge(None, 8 << 20, 1), 1);
-        assert_eq!(upload_charge(None, 8 << 20, 0), 8 << 20);
-        assert_eq!(upload_charge(None, 0, 10), 5);
+        assert_eq!(upload_charge(Some(0), 1, 8 << 20, 10), 0);
+        assert_eq!(upload_charge(Some(123), 1, 8 << 20, 10), 123);
+        assert_eq!(upload_charge(None, 1, 8 << 20, 100 << 20), 8 << 20);
+        assert_eq!(upload_charge(None, 1, 8 << 20, 10 << 20), 5 << 20);
+        assert_eq!(upload_charge(None, 1, 8 << 20, 1), 1);
+        assert_eq!(upload_charge(None, 1, 8 << 20, 0), 8 << 20);
+        assert_eq!(upload_charge(None, 1, 0, 10), 5);
+        // Go's UploadSizeForCopies: a known length once per copy, capped.
+        assert_eq!(upload_charge(Some(123), 0, 8 << 20, 10), 123);
+        assert_eq!(upload_charge(Some(123), 2, 8 << 20, 10), 246);
+        assert_eq!(upload_charge(Some(4 << 20), 3, 8 << 20, 10), 12 << 20);
+        assert_eq!(upload_charge(Some(0), 3, 8 << 20, 10), 0);
+        let half = (i64::MAX / 2) as u64;
+        assert_eq!(upload_charge(Some(half), 2, 8 << 20, 10), i64::MAX - 1);
+        assert_eq!(upload_charge(Some(half + 1), 2, 8 << 20, 10), i64::MAX);
+        assert_eq!(upload_charge(Some(u64::MAX), 3, 8 << 20, 10), i64::MAX);
+        // An unknown length is charged once whatever the copy count.
+        assert_eq!(upload_charge(None, 2, 8 << 20, 100 << 20), 8 << 20);
+    }
+
+    /// State whose store holds volume 1 with two copies (replication 001)
+    /// and volume 2 with one (000), with an upload limit of `limit` bytes.
+    fn copy_charge_test_state(tmp: &tempfile::TempDir, limit: i64) -> Arc<VolumeServerState> {
+        use crate::storage::super_block::ReplicaPlacement;
+        use crate::storage::volume::VolumeSpec;
+
+        let mut state = volume_test_state(tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.concurrent_upload_limit = limit;
+            s.inflight_upload_data_timeout = std::time::Duration::from_millis(50);
+        }
+        {
+            let mut store = state.store.write().unwrap();
+            store
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1
+                .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
+                .unwrap();
+            store
+                .add_volume(VolumeId(2), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+        }
+        state
+    }
+
+    /// A client write to a replicated volume is forwarded to the other
+    /// copies, which never refuse a forward, so it reserves its length once
+    /// per copy here. The forward itself, a gateway's fan-out write, and a
+    /// write to a single-copy volume or to a volume held elsewhere are charged
+    /// their length; whatever was reserved is given back in full. Mirrors Go's
+    /// TestUploadLimitChargesAForwardedWriteForEveryCopy.
+    #[tokio::test]
+    async fn upload_limit_charges_a_forwarded_write_for_every_copy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = copy_charge_test_state(&tmp, 12);
+        for (uri, want) in [
+            ("/1,0123456789abcdef", 8),
+            ("/1,0123456789abcdef?type=replicate", 4),
+            ("/1,0123456789abcdef?type=replicate&src=client", 4),
+            ("/2,0123456789abcdef", 4),
+            ("/3,0123456789abcdef", 4),
+        ] {
+            // The held body declares 4 bytes; admission happens before the
+            // handler reads it, so the charge is in flight once it has.
+            let (read, _release, upload) = start_held_upload(&state, uri.to_string());
+            read.await.unwrap();
+            assert_eq!(
+                state.inflight_upload_bytes.load(Ordering::Relaxed),
+                want,
+                "{uri}"
+            );
+            upload.abort();
+            assert!(upload.await.unwrap_err().is_cancelled(), "{uri}");
+            assert_eq!(
+                state.inflight_upload_bytes.load(Ordering::Relaxed),
+                0,
+                "{uri}"
+            );
+        }
+    }
+
+    /// With one write to a two-copy volume holding two thirds of the budget,
+    /// a second one waits and is refused, while a single-copy write of the
+    /// same length still fits. Mirrors Go's
+    /// TestUploadLimitHoldsASecondForwardedWriteBack.
+    #[tokio::test]
+    async fn upload_limit_holds_a_second_forwarded_write_back() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = copy_charge_test_state(&tmp, 12);
+        let (read, _release, first) = start_held_upload(&state, "/1,0123456789abcdef".to_string());
+        read.await.unwrap();
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 8);
+
+        let post = |uri: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from("abcd"))
+                .unwrap()
+        };
+        let second = post_handler(State(state.clone()), post("/1,0123456789abcdef")).await;
+        assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            second.headers().get(header::RETRY_AFTER).unwrap(),
+            &header::HeaderValue::from_static("1")
+        );
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 8);
+
+        let single = post_handler(State(state.clone()), post("/2,0123456789abcdef")).await;
+        assert_ne!(single.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 8);
+
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 0);
     }
 
     /// A chunked upload without Content-Length still reserves upload budget.
