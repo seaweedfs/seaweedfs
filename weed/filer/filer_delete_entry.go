@@ -382,7 +382,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			}
 
 			for _, sub := range entries {
-				lastFileName = sub.Name()
+				_, lastFileName = path.Split(string(sub.FullPath))
 				if !keepsRemoteObject(ctx) {
 					f.noteRemoteDeletion(sub.FullPath, sub.IsDirectory(), time.Now().UnixNano())
 				}

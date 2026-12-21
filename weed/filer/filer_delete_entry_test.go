@@ -336,3 +336,34 @@ func TestRecursiveDeleteFailureListsEveryPage(t *testing.T) {
 	require.Len(t, removed, 5)
 	require.Equal(t, removed, pendingDeletionIds(f))
 }
+
+// A page that ends on a name with bytes that are not UTF-8 is continued from
+// the stored name, not from its replacement, which sorts before the rest of the
+// page and would list it again.
+func TestRecursiveDeletePagesPastNameNotUTF8(t *testing.T) {
+	stub := newStubFilerStore()
+	f := newTestFiler(t, stub, NewFilerRemoteStorage())
+	ctx := context.Background()
+	require.NoError(t, f.CreateEntry(ctx, &Entry{FullPath: "/d", Attr: Attr{Mode: os.ModeDir | 0755}}, nil, false, false, nil, true, 255))
+	stub.mu.Lock()
+	for i := 0; i < PaginationSize; i++ {
+		name := fmt.Sprintf("a%04d", i)
+		if i == PaginationSize-1 {
+			name = "\xff"
+		}
+		p := util.FullPath("/d/" + name)
+		stub.entries[string(p)] = &Entry{FullPath: p, Attr: Attr{Mode: 0644, Mtime: time.Now()}}
+	}
+	stub.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- f.DeleteEntryMetaAndData(ctx, "/d", true, false, true, false, nil, time.Time{})
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the recursive delete lists the same page again")
+	}
+}
