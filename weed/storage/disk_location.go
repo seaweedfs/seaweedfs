@@ -608,6 +608,19 @@ func (l *DiskLocation) deleteVolumeById(vid needle.VolumeId, onlyEmpty bool, onl
 	return
 }
 
+// deleteExpiredVolumeById deletes a volume the heartbeat found expired, if it
+// still is once no write holds it. Callers hold volumesLock for writing.
+func (l *DiskLocation) deleteExpiredVolumeById(vid needle.VolumeId, volumeSizeLimit uint64) (deleted bool, e error) {
+	v, ok := l.volumes[vid]
+	if !ok {
+		return
+	}
+	if deleted, e = v.destroyIfExpired(volumeSizeLimit); deleted {
+		delete(l.volumes, vid)
+	}
+	return
+}
+
 // LoadVolume runs prepare on a volume it loads before the volume can be found.
 func (l *DiskLocation) LoadVolume(diskId uint32, vid needle.VolumeId, needleMapKind NeedleMapKind, collection *string, ownLoad bool, prepare ...func(*Volume)) bool {
 	if collection != nil {

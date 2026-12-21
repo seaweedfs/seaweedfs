@@ -54,10 +54,15 @@ type Volume struct {
 	superBlockAccessLock sync.Mutex
 	// statusLock orders a compaction commit's start against status reads, so
 	// that while commitStatus is set no read queues behind the commit's
-	// exclusive dataFileAccessLock.
+	// exclusive dataFileAccessLock. It also guards known, the last status read
+	// from the live volume, which status reads report while a write holds it.
 	statusLock      sync.Mutex
 	commitStatus    *volumeStatus
 	commitFootprint uint64
+	known           *statusSnapshot
+	knownAt         time.Time
+	refreshing      atomic.Bool
+	refreshAsked    atomic.Uint64
 
 	// The batch worker exists only once the volume takes a durable write. Most
 	// never do -- read-only, remote-tiered, or written without fsync -- and a
@@ -261,28 +266,8 @@ func (v *Volume) FileStat() (datSize uint64, idxSize uint64, modTime time.Time) 
 // volume, a preallocated .dat in full. While a commit holds the volume it is
 // the footprint the commit started from.
 func (v *Volume) diskFootprint() uint64 {
-	v.statusLock.Lock()
-	if v.commitStatus != nil {
-		defer v.statusLock.Unlock()
-		return v.commitFootprint
-	}
-	v.dataFileAccessLock.RLock()
-	v.statusLock.Unlock()
-	defer v.dataFileAccessLock.RUnlock()
-
-	if v.DataBackend == nil {
-		return 0
-	}
-	var datSize, idxSize uint64
-	if datFileSize, _, e := v.DataBackend.GetStat(); e == nil {
-		datSize, idxSize = uint64(datFileSize), v.nm.IndexFileSize()
-	}
-	if df, ok := v.DataBackend.(*backend.DiskFile); ok {
-		if fi, err := df.File.Stat(); err == nil {
-			datSize = max(datSize, AllocatedSize(fi))
-		}
-	}
-	return datSize + idxSize
+	snap, _ := v.snapshot()
+	return snap.footprint
 }
 
 func (v *Volume) ContentSize() uint64 {
@@ -551,45 +536,170 @@ type volumeStatus struct {
 }
 
 func (v *Volume) collectStatus() (status volumeStatus, ok bool) {
+	snap, ok := v.snapshot()
+	return snap.status, ok
+}
+
+// statusSnapshot is the status and disk footprint of a volume, read together
+// from the live volume at readAt.
+type statusSnapshot struct {
+	status    volumeStatus
+	footprint uint64
+	readAt    time.Time
+}
+
+// snapshot is what status reads report about the volume, without waiting for
+// a write in progress. A write holds dataFileAccessLock for its whole append,
+// and under memory pressure one append can take seconds. The heartbeat reads
+// every writable volume in turn, twice per pulse (MaybeAdjustVolumeMax, then
+// CollectHeartbeat), so waiting on each write added up past the master's
+// timeout, and the master dropped the server with all its volumes. While a
+// write holds the volume, the last status read from it is reported, and a read
+// in the background replaces it once the write is done. Only a volume not read
+// yet, or one being closed, is waited for.
+func (v *Volume) snapshot() (statusSnapshot, bool) {
 	v.statusLock.Lock()
 	if pinned := v.commitStatus; pinned != nil {
+		snap := statusSnapshot{status: *pinned, footprint: v.commitFootprint}
 		v.statusLock.Unlock()
-		return *pinned, true
+		return snap, true
 	}
-	v.dataFileAccessLock.RLock()
+	if !v.dataFileAccessLock.TryRLock() {
+		// A volume being closed holds the lock while it syncs its files, with
+		// closed already set: wait for the close rather than report the
+		// volume as it was before.
+		if known := v.known; known != nil && !v.closed.Load() {
+			v.statusLock.Unlock()
+			v.refreshSnapshot()
+			return *known, true
+		}
+		v.dataFileAccessLock.RLock()
+	}
 	v.statusLock.Unlock()
-	defer v.dataFileAccessLock.RUnlock()
+	return v.readSnapshot()
+}
 
-	if v.nm == nil || v.DataBackend == nil {
+// refreshSnapshot reads the volume once the write holding it is done, so the
+// next status read reports it as of then. One such read per volume waits for
+// the lock at a time. A write may queue behind that read once it holds the
+// lock, so a status read asking during that write is not covered by it: the
+// read goes again for any asked after it set out.
+func (v *Volume) refreshSnapshot() {
+	v.refreshAsked.Add(1)
+	if !v.refreshing.CompareAndSwap(false, true) {
 		return
 	}
+	go func() {
+		for {
+			asked := v.refreshAsked.Load()
+			v.dataFileAccessLock.RLock()
+			v.readSnapshot()
+			if v.refreshAsked.Load() != asked {
+				continue
+			}
+			v.refreshing.Store(false)
+			// One asked between the check and the store found this read under way.
+			if v.refreshAsked.Load() == asked || !v.refreshing.CompareAndSwap(false, true) {
+				return
+			}
+		}
+	}()
+}
 
+// readSnapshot reads the live volume under the read lock the caller holds,
+// releases it, and keeps the result unless a later read was kept already.
+func (v *Volume) readSnapshot() (snap statusSnapshot, ok bool) {
+	snap, ok = v.readSnapshotLocked()
+	v.dataFileAccessLock.RUnlock()
+
+	v.statusLock.Lock()
+	defer v.statusLock.Unlock()
+	if snap.readAt.Before(v.knownAt) {
+		return snap, ok
+	}
+	v.knownAt, v.known = snap.readAt, nil
+	if ok {
+		known := snap
+		v.known = &known
+	}
+	return snap, ok
+}
+
+func (v *Volume) readSnapshotLocked() (snap statusSnapshot, ok bool) {
+	snap.readAt = time.Now()
+	if v.nm == nil || v.DataBackend == nil {
+		return snap, false
+	}
+
+	status := &snap.status
 	status.maxFileKey = v.nm.MaxFileKey()
 	status.datFileSize, status.modTime, _ = v.DataBackend.GetStat()
 	status.fileCount = uint64(v.nm.FileCount())
 	status.deletedCount = uint64(v.nm.DeletedCount())
 	status.deletedSize = v.nm.DeletedSize()
 	status.compactRevision = v.SuperBlock.CompactionRevision
-	return status, true
+
+	var datSize, idxSize uint64
+	if datFileSize, _, e := v.DataBackend.GetStat(); e == nil {
+		datSize, idxSize = uint64(datFileSize), v.nm.IndexFileSize()
+	}
+	if df, ok := v.DataBackend.(*backend.DiskFile); ok {
+		if fi, err := df.File.Stat(); err == nil {
+			datSize = max(datSize, AllocatedSize(fi))
+		}
+	}
+	snap.footprint = datSize + idxSize
+	return snap, true
+}
+
+// forgetStatus drops the status last read, and refuses any read of the volume
+// made before, so status reads report the volume as read after this call.
+func (v *Volume) forgetStatus() {
+	v.statusLock.Lock()
+	v.known, v.knownAt = nil, time.Now()
+	v.statusLock.Unlock()
+}
+
+// beingWritten reports whether a write holds the volume, which status reads
+// do not wait for. Such a write renews a TTL volume's modified time only once
+// it is done, so the volume is not taken for expired meanwhile. A durable
+// write keeps only dataFileSyncLock while it fsyncs.
+func (v *Volume) beingWritten() bool {
+	if !v.dataFileSyncLock.TryLock() {
+		return true
+	}
+	defer v.dataFileSyncLock.Unlock()
+	if !v.dataFileAccessLock.TryRLock() {
+		return true
+	}
+	v.dataFileAccessLock.RUnlock()
+	return false
 }
 
 // holdStatusForCommit pins what collectStatus reports to the volume's status
 // as a compaction commit starts. The commit holds dataFileAccessLock across
 // makeupDiff and the reload, which on a large volume outlasts the master's
 // heartbeat timeout, and the heartbeat reads every volume of the server in
-// turn. The returned func lets status reads see the live volume again.
+// turn. The returned func lets status reads see the live volume again; the
+// commit calls it while it still holds dataFileAccessLock.
 func (v *Volume) holdStatusForCommit() (release func()) {
-	status, ok := v.collectStatus()
+	snap, ok := v.snapshot()
 	if !ok {
 		return func() {}
 	}
-	footprint := v.diskFootprint()
 	v.statusLock.Lock()
-	v.commitStatus, v.commitFootprint = &status, footprint
+	v.commitStatus, v.commitFootprint = &snap.status, snap.footprint
 	v.statusLock.Unlock()
 	return func() {
 		v.statusLock.Lock()
+		// The status last read is the volume before the commit, read above
+		// or by a read that started before the commit took the lock. Dropped,
+		// and any such read still to be kept refused, so that a write right
+		// after the commit does not get the pre-commit size, revision and
+		// deleted counts reported. No read after this one can start before
+		// the commit releases the lock.
 		v.commitStatus = nil
+		v.known, v.knownAt = nil, time.Now()
 		v.statusLock.Unlock()
 	}
 }
