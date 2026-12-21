@@ -316,6 +316,9 @@ func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
+	if vs.refuseForMemoryPressure(w, r, "read") {
+		return
+	}
 	if size, ok := vs.downloadSizeToReserve(r); ok {
 		if !vs.reserveDownload(w, r, size) {
 			return
@@ -342,11 +345,19 @@ func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request)
 func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Request) {
 	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
 	// An invalid volume id is left to PostHandler, which answers 400.
-	if volumeId, err := needle.NewVolumeId(vid); err == nil {
+	volumeId, vidErr := needle.NewVolumeId(vid)
+	if vidErr == nil {
 		signingKey, previousSigningKey := vs.guard.VerificationKeys(true)
 		if !vs.checkUploadJwt(w, r, vid, fid, signingKey, previousSigningKey) {
 			return
 		}
+	}
+	// After the JWT, so a write without a valid one gets the 401, and before
+	// the write is tracked or charged: a refused write holds nothing.
+	if vs.refuseUploadForMemoryPressure(w, r) {
+		return
+	}
+	if vidErr == nil {
 		pending := vs.trackUpload(volumeId, fid)
 		defer pending.Untrack()
 		r = r.WithContext(storage.ContextWithPendingWrite(r.Context(), pending))

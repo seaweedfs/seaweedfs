@@ -99,6 +99,9 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 			fs.DeleteHandler(w, r)
 		}
 	case http.MethodPost, http.MethodPut:
+		if fs.refuseUploadForMemoryPressure(w, r) {
+			return
+		}
 		// wait until in flight data is less than the limit
 		contentLength := getContentLength(r)
 		charged := fs.uploadCharge(r)

@@ -107,6 +107,9 @@ func (cb *CircuitBreaker) loadCircuitBreakerConfig(cfg *s3_pb.S3CircuitBreakerCo
 
 func (cb *CircuitBreaker) Limit(f func(w http.ResponseWriter, r *http.Request), action string) (http.HandlerFunc, Action) {
 	inner := func(w http.ResponseWriter, r *http.Request) {
+		if refuseForMemoryPressure(w, r, action) {
+			return
+		}
 		// Apply upload limiting for write actions if configured
 		if action == s3_constants.ACTION_WRITE && cb.uploadLimited() {
 			charged := cb.uploadCharge(r)

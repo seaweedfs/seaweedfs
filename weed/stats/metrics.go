@@ -728,6 +728,38 @@ var (
 			Help:      "In flight total upload size.",
 		})
 
+	MemoryPressureUsedBytes = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: "memory_pressure",
+			Name:      "used_bytes",
+			Help:      "Container memory the kernel cannot reclaim at once (cgroup usage minus clean file cache). Set only with -memoryRefusePercent.",
+		})
+
+	MemoryPressureLimitBytes = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: "memory_pressure",
+			Name:      "limit_bytes",
+			Help:      "Container memory limit the refuse mark is measured against.",
+		})
+
+	MemoryPressureRefusing = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: "memory_pressure",
+			Name:      "refusing",
+			Help:      "1 while new data requests are refused because container memory is above -memoryRefusePercent.",
+		})
+
+	MemoryPressureRefusedCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: "memory_pressure",
+			Name:      "refused_total",
+			Help:      "Requests refused because container memory was above -memoryRefusePercent.",
+		}, []string{"server", "type"})
+
 	VolumeServerMasterDisconnections = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: Namespace,
@@ -1382,6 +1414,10 @@ func init() {
 	Gather.MustRegister(VolumeServerConcurrentUploadLimit)
 	Gather.MustRegister(VolumeServerInFlightDownloadSize)
 	Gather.MustRegister(VolumeServerInFlightUploadSize)
+	Gather.MustRegister(MemoryPressureUsedBytes)
+	Gather.MustRegister(MemoryPressureLimitBytes)
+	Gather.MustRegister(MemoryPressureRefusing)
+	Gather.MustRegister(MemoryPressureRefusedCounter)
 	Gather.MustRegister(VolumeServerMasterDisconnections)
 	Gather.MustRegister(VolumeServerFileReadFailures)
 	Gather.MustRegister(VolumeServerFileReadInvalidNeedles)
