@@ -59,7 +59,8 @@ func (cfg periodicGrowthConfig) nextDelay() time.Duration {
 }
 
 // fitGrowCount trims a periodic grow to the volumes that fit in free slots. A
-// refill grows only when all of it fits; a proactive batch grows what fits.
+// refill grows only when all of it fits; a proactive or rack batch grows what
+// fits.
 func fitGrowCount(count uint32, mustGrow bool, fits int64) uint32 {
 	if int64(count) <= fits {
 		return count

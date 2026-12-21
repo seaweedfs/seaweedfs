@@ -146,14 +146,17 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				stats.MasterVolumeLayoutCrowded.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(crowded))
 				stats.MasterUnderReplicatedVolumes.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(underReplicated))
 
+				rp, rpErr := super_block.NewReplicaPlacementFromString(vgr.Replication)
+				if rpErr != nil {
+					glog.V(0).Infof("failed to parse replica placement %s: %v", vgr.Replication, rpErr)
+					continue
+				}
+				fits := func() int64 {
+					return ms.Topo.AvailableSpaceFor(&topology.VolumeGrowOption{DiskType: types.ToDiskType(vgr.DiskType)}) / int64(rp.GetCopyCount())
+				}
 				if growCount, mustGrow := ms.periodicGrowth.growCount(lastGrowCount, writable, crowded); growCount > 0 {
-					if rp, rpErr := super_block.NewReplicaPlacementFromString(vgr.Replication); rpErr != nil {
-						glog.V(0).Infof("failed to parse replica placement %s: %v", vgr.Replication, rpErr)
-					} else {
-						fits := ms.Topo.AvailableSpaceFor(&topology.VolumeGrowOption{DiskType: types.ToDiskType(vgr.DiskType)}) / int64(rp.GetCopyCount())
-						if vgr.WritableVolumeCount = fitGrowCount(growCount, mustGrow, fits); vgr.WritableVolumeCount > 0 {
-							_, err = ms.VolumeGrow(ctx, vgr)
-						}
+					if vgr.WritableVolumeCount = fitGrowCount(growCount, mustGrow, fits()); vgr.WritableVolumeCount > 0 {
+						_, err = ms.VolumeGrow(ctx, vgr)
 					}
 				}
 				if err != nil {
@@ -162,7 +165,9 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				for _, plan := range vl.PlanRackAwareGrowth(dcs, lastGrowCount, ms.periodicGrowth.step) {
 					vgr.DataCenter = plan.DataCenter
 					vgr.Rack = plan.Rack
-					vgr.WritableVolumeCount = plan.WritableVolumeCount
+					if vgr.WritableVolumeCount = fitGrowCount(plan.WritableVolumeCount, false, fits()); vgr.WritableVolumeCount == 0 {
+						continue
+					}
 					if _, err = ms.VolumeGrow(ctx, vgr); err != nil {
 						glog.V(0).Infof("volume grow request for dc:%s rack:%s failed: %+v", plan.DataCenter, plan.Rack, err)
 					}
