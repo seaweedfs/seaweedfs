@@ -737,7 +737,11 @@ func (s3a *S3ApiServer) handleObjectLockAvailabilityCheck(w http.ResponseWriter,
 	enabled, err := s3a.isObjectLockEnabled(bucket)
 	if err != nil {
 		glog.Errorf("%s: failed to check object lock for bucket %s: %v", handlerName, bucket, err)
-		s3err.WriteErrorResponse(w, request, s3err.ErrInternalError)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			s3err.WriteErrorResponse(w, request, s3err.ErrNoSuchBucket)
+		} else {
+			s3err.WriteErrorResponse(w, request, s3err.ErrInternalError)
+		}
 		return false
 	}
 	if !enabled {
