@@ -50,15 +50,27 @@ jobs:
           done
           docker logs mini 2>&1 | tail -20
           curl -fsS http://localhost:9333/cluster/status
-          docker rm -f mini
 
-      - name: Rust binaries start in strict mode on the validated module
+      - name: Rust binaries serve in strict mode on the validated module
         run: |
-          for cmd in volume-rust worker-rust "vector --masters localhost:9333"; do
-            status=0
-            docker run --rm -e WEED_FIPS_MODE=strict -e RUST_LOG=info --entrypoint timeout seaweedfs:fips 5 /entrypoint.sh $cmd > rust.log 2>&1 || status=$?
-            cat rust.log
-            # 124: still serving when the timeout stopped it.
-            test "$status" = 124
-            grep -q "the cryptographic module is AWS-LC FIPS" rust.log
+          rust() {
+            docker run -d --name "$1" --network container:mini \
+              -e WEED_FIPS_MODE=strict -e RUST_LOG=info seaweedfs:fips "${@:2}"
+          }
+          ready() {
+            for i in $(seq 1 60); do "$@" > /dev/null 2>&1 && return 0; sleep 2; done
+            return 1
+          }
+          rust vol volume-rust --port 8180 --port.grpc 18180 --ip.bind 0.0.0.0 --mserver localhost:9333
+          rust worker worker-rust --id fips-check --metrics-port 9327
+          rust vector vector --masters localhost:9333 --listen 127.0.0.1:8190
+          status=0
+          ready docker exec mini curl -fsS localhost:8180/status || { echo "volume-rust is not serving" >&2; status=1; }
+          ready docker exec mini curl -fsS localhost:9327/ready || { echo "worker-rust is not ready" >&2; status=1; }
+          ready sh -c 'docker logs vector 2>&1 | grep -q "serving gRPC"' || { echo "vector is not serving" >&2; status=1; }
+          for c in vol worker vector; do
+            docker logs "$c" > "$c.log" 2>&1
+            cat "$c.log"
+            grep -q "the cryptographic module is AWS-LC FIPS" "$c.log" || { echo "$c does not report the AWS-LC FIPS module" >&2; status=1; }
           done
+          exit $status
