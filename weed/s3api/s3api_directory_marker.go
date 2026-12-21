@@ -278,6 +278,139 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 	return nil
 }
 
+// isDirectoryMarkerOnly reports whether entry stores the key "<dir>/" and nothing
+// of the key "dir": a marker PutObject wrote, with its type, content and metadata.
+// A plain directory stores neither key.
+func isDirectoryMarkerOnly(entry *filer_pb.Entry) bool {
+	return isDirectoryMarkerEntry(entry) && entry.IsDirectoryKeyObject()
+}
+
+// deleteObjectKey removes the key object, which has no trailing slash, of an
+// unversioned bucket on the filer behind client. The entry at its path is also
+// where the key "<object>/" keeps its marker, and a delete by path removed
+// whatever was there: deleting an object that did not exist deleted the marker
+// beside it, with its content and metadata, or stripped them off when other keys
+// were nested under it. So the entry is read first and a marker is left as it
+// is, the key holding nothing to delete. Anything else is removed in a
+// transaction that commits only on the entry as read, under its path lock on the
+// filer, which a routed PutObject and the completion of a multipart upload take
+// too: when the entry changed in between, such as to a marker written once the
+// object was gone, the next read decides again. A directory other keys are
+// nested under loses the object it holds and stays, under the same condition.
+// ifMatch, the delete's If-Match if any, is checked with it, and answered with
+// errObjectPrecondition when it fails or the key holds nothing. It returns the
+// commit's filer stamp, 0 when nothing was deleted.
+func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.SeaweedFilerClient, routeKey, bucket, object string, ifMatch *filer_pb.WriteCondition) (int64, error) {
+	if !s3_constants.IsValidBucketName(bucket) || !s3_constants.IsValidObjectKey(object) {
+		return 0, errors.New("invalid bucket or object path")
+	}
+	target := util.NewFullPath(s3a.bucketDir(bucket), object)
+	dir, name := target.DirAndName()
+	var previous *filer_pb.Entry
+	for attempt := 1; ; attempt++ {
+		var entry *filer_pb.Entry
+		err := retryFilerOp(ctx, "lookup "+string(target), func() error {
+			resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+			if lookupErr != nil {
+				return lookupErr
+			}
+			entry = resp.Entry
+			return nil
+		})
+		switch {
+		case errors.Is(err, filer_pb.ErrNotFound):
+			// The delete is still sent, to commit on nothing there: its stamp orders
+			// the event, and a filer that holds an entry after all refuses it.
+			entry = nil
+		case err != nil:
+			return 0, err
+		}
+		switch {
+		case isDirectoryMarkerOnly(entry) && ifMatch == nil:
+			return 0, nil
+		case ifMatch != nil && (entry == nil || isDirectoryMarkerOnly(entry) || previous != nil && proto.Equal(previous, entry)):
+			// Nothing is stored for the key, or the condition failed on the entry
+			// as it still is, so on If-Match.
+			return 0, errObjectPrecondition
+		}
+
+		guard := &filer_pb.WriteCondition{Clauses: append(slices.Clone(ifMatch.GetClauses()),
+			&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: entry})}
+		resp, err := sendObjectTransaction(ctx, client, &filer_pb.ObjectTransactionRequest{
+			RequestId: uuid.NewString(),
+			LockKey:   string(target),
+			RouteKey:  routeKey,
+			Condition: guard,
+			Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true}},
+		})
+		switch {
+		case errors.Is(err, errNoObjectTransaction) && ifMatch == nil:
+			// A filer that predates transactions commits no write off the object
+			// write lock either: those writes are transactions too.
+			return 0, s3a.deleteUnversionedObjectWithClient(ctx, client, bucket, object, false)
+		case err != nil:
+			return 0, err
+		case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
+		case ownerRefusedNonEmpty(resp):
+			if entry == nil || !entry.IsDirectoryKeyObject() {
+				// A plain directory: the key holds nothing to remove.
+				return 0, nil
+			}
+			demoted := proto.Clone(entry).(*filer_pb.Entry)
+			clearDirectoryMarkerMetadata(demoted)
+			updated, updateErr := filer_pb.UpdateEntryWithResponse(ctx, client, &filer_pb.UpdateEntryRequest{Directory: dir, Entry: demoted, Condition: guard})
+			switch status.Code(updateErr) {
+			case codes.OK:
+				return updated.GetLogTsNs(), nil
+			case codes.NotFound:
+				return 0, nil
+			case codes.FailedPrecondition:
+			default:
+				return 0, updateErr
+			}
+		case resp.Error != "":
+			return 0, errors.New(resp.Error)
+		default:
+			return resp.LogTsNs, nil
+		}
+		// The entry changed after it was read; the next read decides again.
+		if attempt >= directoryMarkerRemoveAttempts {
+			return 0, errDirectoryMarkerChanged
+		}
+		previous = entry
+	}
+}
+
+// deleteObjectKeyOnOwner runs deleteObjectKey where the key's writes commit: on
+// owner, its write owner, or with none on batch, the client a caller already
+// holds for several keys, or else on the default filer.
+func (s3a *S3ApiServer) deleteObjectKeyOnOwner(ctx context.Context, owner pb.ServerAddress, batch filer_pb.SeaweedFilerClient, bucket, object string, ifMatch *filer_pb.WriteCondition) (int64, error) {
+	routeKey := ""
+	if owner != "" {
+		routeKey = s3a.objectRouteKey(bucket, object)
+	}
+	var logTsNs int64
+	var answer error
+	run := func(client filer_pb.SeaweedFilerClient) error {
+		var err error
+		if logTsNs, err = s3a.deleteObjectKey(ctx, client, routeKey, bucket, object, ifMatch); errors.Is(err, errObjectPrecondition) || errors.Is(err, errDirectoryMarkerChanged) {
+			// The filer's answer about the key, not a failure of the filer.
+			answer, err = err, nil
+		}
+		return err
+	}
+	var err error
+	if owner == "" && batch != nil {
+		err = run(batch)
+	} else {
+		err = s3a.withWriteOwnerFilerClient(owner, run)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return logTsNs, answer
+}
+
 // sendObjectTransaction sends req on client, and sends it again after a transient
 // failure, as the delete it replaces retried. The request keeps its id, so a filer
 // that applied it before its reply was lost answers with the recorded outcome
