@@ -1556,7 +1556,16 @@ async fn read_and_respond(
     let plan = if has_ec_volume && !has_volume {
         read_ec_shard_needle(&state, vid, needle_id, cookie).await
     } else {
-        read_volume_needle(&state, vid, needle_id, cookie, read_deleted, request_kind).await
+        read_volume_needle(
+            &state,
+            vid,
+            needle_id,
+            cookie,
+            read_deleted,
+            request_kind,
+            reservation,
+        )
+        .await
     };
     let ReadPlan {
         needle: n,
@@ -2044,7 +2053,8 @@ async fn read_ec_shard_needle(
 }
 
 /// Reads a regular volume's needle off the store lock, meta-only when the
-/// reply can be served from the data file.
+/// reply can be served from the data file. The read holds `reservation`
+/// until it ends, also when the client leaves first, as Go's handler does.
 async fn read_volume_needle(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
@@ -2052,22 +2062,29 @@ async fn read_volume_needle(
     cookie: Cookie,
     read_deleted: bool,
     request_kind: SourceReadRequest,
+    reservation: &mut Option<DownloadReservation>,
 ) -> ControlFlow<Response, ReadPlan> {
     let has_range = request_kind.has_range;
     let is_head = request_kind.is_head;
 
     let read_state = state.clone();
+    let held = reservation.take();
     let read = tokio::task::spawn_blocking(move || {
-        read_needle_for_get(
+        let read = read_needle_for_get(
             &read_state,
             vid,
             needle_id,
             cookie,
             read_deleted,
             request_kind,
-        )
+        );
+        (read, held)
     })
-    .await;
+    .await
+    .map(|(read, held)| {
+        *reservation = held;
+        read
+    });
     let (n, stream_info) = match read {
         Ok(Ok(Some(found))) => found,
         // Cookie mismatch
@@ -8761,6 +8778,60 @@ pub(crate) mod tests {
             assert_eq!(status, want, "{path}");
             assert!(read_bytes.swap(0, Ordering::SeqCst) < 1024, "{path}");
         }
+    }
+
+    /// A read whose client leaves keeps its reservation until the blocking
+    /// read ends, since the read still holds the record, as in Go.
+    #[tokio::test]
+    async fn cancelled_read_keeps_its_reservation_until_the_read_ends() {
+        use crate::storage::volume::needle_read_hook;
+        use std::sync::{Condvar, Mutex};
+        const ID: u64 = 0x6e7b_0109;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, ID, b"held");
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, size, std::time::Duration::ZERO);
+        // (read started, read released)
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let _reg = {
+            let gate = gate.clone();
+            needle_read_hook::register(NeedleId(ID), move |_| {
+                let (lock, cvar) = &*gate;
+                let mut g = lock.lock().unwrap();
+                g.0 = true;
+                cvar.notify_all();
+                let _ = cvar
+                    .wait_timeout_while(g, std::time::Duration::from_secs(10), |g| !g.1)
+                    .unwrap();
+            })
+        };
+        let in_flight = || state.inflight_download_bytes.load(Ordering::SeqCst);
+
+        let get = {
+            let state = state.clone();
+            tokio::spawn(async move { start_get(&state, &path).await })
+        };
+        for _ in 0..500 {
+            if gate.0.lock().unwrap().0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(gate.0.lock().unwrap().0, "the read started");
+        get.abort();
+        assert!(get.await.unwrap_err().is_cancelled());
+        assert_eq!(in_flight(), size, "held while the read runs");
+
+        gate.0.lock().unwrap().1 = true;
+        gate.1.notify_all();
+        for _ in 0..500 {
+            if in_flight() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(in_flight(), 0, "given back when the read ends");
     }
 
     /// Write a needle to volume 1 and return its URL path.
