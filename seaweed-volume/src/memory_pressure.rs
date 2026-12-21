@@ -106,6 +106,9 @@ fn check_mark(refuse_percent: i32) -> Result<(), String> {
 #[derive(Debug, Default)]
 pub struct MemoryPressure {
     refusing: AtomicBool,
+    /// Set once a monitor publishes to it: from then on refusals can start
+    /// at any moment.
+    monitored: AtomicBool,
     /// Woken when refusals end.
     lifted: tokio::sync::Notify,
 }
@@ -114,6 +117,12 @@ impl MemoryPressure {
     /// Whether new data-carrying requests should be refused.
     pub fn refusing(&self) -> bool {
         self.refusing.load(Ordering::Acquire)
+    }
+
+    /// Whether a monitor publishes to this state, so that refusals can start
+    /// at any moment. Go's mempressure.Enabled.
+    pub fn monitored(&self) -> bool {
+        self.monitored.load(Ordering::Acquire)
     }
 
     /// Waits up to `wait` for refusals to end and reports whether they did.
@@ -167,6 +176,7 @@ impl MemoryMonitor {
         read: impl FnMut() -> Result<Usage, CgroupError> + Send + 'static,
     ) -> Result<Self, String> {
         check_mark(refuse_percent)?;
+        pressure.monitored.store(true, Ordering::Release);
         Ok(Self {
             refuse_at: refuse_percent as u64,
             admit_at: (refuse_percent - HYSTERESIS_PERCENT) as u64,
@@ -657,6 +667,10 @@ mod tests {
         let pressure = Arc::new(MemoryPressure::default());
         assert!(!pressure.refusing());
         assert!(!start(0, pressure.clone()).unwrap());
+        assert!(!pressure.refusing());
+        assert!(!pressure.monitored());
+        let (_monitor, pressure) = monitor_reading(80, &Arc::new(Mutex::new(Reading::Used(0))));
+        assert!(pressure.monitored());
         assert!(!pressure.refusing());
     }
 
