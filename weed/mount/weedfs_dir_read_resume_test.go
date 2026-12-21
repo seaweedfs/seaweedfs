@@ -393,3 +393,33 @@ func TestReadDirResumesPastABatchOfExpiredChildren(t *testing.T) {
 	rest, _ := readDirOn(t, wfs, dir, second, offsets[0], 64, 0)
 	requireListing(t, rest, []string{"z"})
 }
+
+// A seekdir past the end of a handle that listed the whole directory, to a
+// position a later and longer listing sent, carries on after the name that
+// position was sent with.
+func TestReadDirSeeksPastTheEndOfAFinishedHandle(t *testing.T) {
+	for _, mode := range []string{resumeCached, resumeReadThrough} {
+		t.Run(mode, func(t *testing.T) {
+			d := newResumeDir(t, mode)
+			dhid, dh := d.wfs.AcquireDirectoryHandle()
+			defer d.wfs.ReleaseDirectoryHandle(dhid)
+			d.beforeRequest()
+			readDirOn(t, d.wfs, d.dir, dhid, 0, 64, 0)
+			if !dh.isFinished {
+				t.Fatal("the handle did not reach the end of the directory")
+			}
+
+			added := []string{"z-000", "z-001", "z-002"}
+			d.change(t, added, nil)
+			later, _ := d.wfs.AcquireDirectoryHandle()
+			d.beforeRequest()
+			listed, offsets := readDirOn(t, d.wfs, d.dir, later, 0, 64, 0)
+			d.wfs.ReleaseDirectoryHandle(later)
+
+			told := sort.SearchStrings(listed, added[0])
+			d.beforeRequest()
+			rest, _ := readDirOn(t, d.wfs, d.dir, dhid, offsets[told], 64, 0)
+			requireListing(t, rest, added[1:])
+		})
+	}
+}

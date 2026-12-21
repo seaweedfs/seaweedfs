@@ -209,11 +209,10 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		// again rather than reporting nothing; the preload below refills up to
 		// the requested offset.
 		dh.reset()
-	} else if dh.isFinished && input.Offset >= dh.entryStreamOffset {
-		entryCurrentIndex := input.Offset - dh.entryStreamOffset
-		if uint64(len(dh.entryStream)) <= entryCurrentIndex {
-			return fuse.OK
-		}
+	} else if dh.isFinished && input.Offset == dh.entryStreamOffset+uint64(len(dh.entryStream)) {
+		// Right after the last entry of a directory listed to its end. An
+		// offset further on comes from another listing and starts over below.
+		return fuse.OK
 	}
 
 	dirPath, code := wfs.inodeToPath.GetPath(input.NodeId)
