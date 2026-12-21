@@ -237,6 +237,22 @@ func (c *twoFilers) pathOwnedBy(t *testing.T, dir util.FullPath, owner pb.Server
 	return ""
 }
 
+// waitForPathLockWaiter returns once a writer is queued behind the shared
+// path lock the test holds on path.
+func waitForPathLockWaiter(t *testing.T, table *util.LockTable[util.FullPath], path util.FullPath) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		probe, free := table.TryAcquireLock("probe", path, util.SharedLock)
+		if !free {
+			return
+		}
+		table.ReleaseLock(path, probe)
+		if time.Now().After(deadline) {
+			t.Fatalf("nothing waited for the path lock on %s", path)
+		}
+	}
+}
+
 // A rename that must not replace its target is made by the target's write
 // owner, under the path lock an exclusive create of that name takes there,
 // when the filers share a store that takes every commit. Any other rename is
@@ -274,7 +290,9 @@ func TestNoReplaceRenameIsMadeByTheTargetsOwner(t *testing.T) {
 					t.Fatalf("seed %s: %v", source, err)
 				}
 
-				unlock, _ := c.fsB.lockEntryWrite("test", target)
+				// shared, so a probe can see a rename queue behind it
+				held := c.fsB.entryLockTable.AcquireLock("test", target, util.SharedLock)
+				unlock := func() { c.fsB.entryLockTable.ReleaseLock(target, held) }
 				released := false
 				defer func() {
 					if !released {
@@ -289,8 +307,6 @@ func TestNoReplaceRenameIsMadeByTheTargetsOwner(t *testing.T) {
 					done <- rpc.rename(c.fsA, source, target, false, tc.noReplace)
 				}()
 				if tc.onOwner {
-					// B holds the target's path lock, so once B has the rename
-					// nothing writes the target until the lock is released
 					select {
 					case <-forwarded:
 					case err := <-done:
@@ -298,6 +314,7 @@ func TestNoReplaceRenameIsMadeByTheTargetsOwner(t *testing.T) {
 					case <-time.After(10 * time.Second):
 						t.Fatal("the rename never reached the target's owner")
 					}
+					waitForPathLockWaiter(t, c.fsB.entryLockTable, target)
 					select {
 					case err := <-done:
 						t.Fatalf("renamed while the target's owner held the target's path lock: %v", err)
