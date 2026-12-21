@@ -48,6 +48,11 @@ func TestCatalogMutationAcrossFilers(t *testing.T) {
 		require.NoError(t, err)
 		return resp.Entry
 	}
+	// A plain create stays on filer 0; filer 1 sees it once it aggregates the event.
+	require.Eventually(t, func() bool {
+		_, err := filer_pb.LookupEntry(ctx, clients[1], &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		return err == nil
+	}, 20*time.Second, 100*time.Millisecond, "table entry visible via filer 1")
 
 	const writes = 5
 	var wg sync.WaitGroup
