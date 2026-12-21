@@ -165,7 +165,7 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				for _, plan := range vl.PlanRackAwareGrowth(dcs, lastGrowCount, ms.periodicGrowth.step) {
 					vgr.DataCenter = plan.DataCenter
 					vgr.Rack = plan.Rack
-					if vgr.WritableVolumeCount = fitGrowCount(plan.WritableVolumeCount, false, fits()); vgr.WritableVolumeCount == 0 {
+					if vgr.WritableVolumeCount = fitGrowCount(plan.WritableVolumeCount, lastGrowCount > 0, fits()); vgr.WritableVolumeCount == 0 {
 						continue
 					}
 					if _, err = ms.VolumeGrow(ctx, vgr); err != nil {
