@@ -476,8 +476,12 @@ func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	defer vs.releaseUploadSlot(charged)
-	if operation.IsReplicaForward(r.URL.Query()) {
-		vs.uploadPace.markUploadQueue(w, atomic.LoadInt64(&vs.inFlightUploadDataSize))
+	if vs.uploadPace.enabled() && operation.IsReplicaForward(r.URL.Query()) {
+		// What the server still holds besides this forward, which is
+		// written by the time it is answered.
+		w = &uploadQueueMarker{ResponseWriter: w, pace: vs.uploadPace, held: func() int64 {
+			return atomic.LoadInt64(&vs.inFlightUploadDataSize) - charged
+		}}
 	}
 
 	// processes uploads

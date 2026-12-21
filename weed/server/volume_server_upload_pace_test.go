@@ -234,7 +234,8 @@ func TestUploadQueueTimeAdmitsOnceTheQueueDrains(t *testing.T) {
 }
 
 // A primary's forward is never refused, however far behind the replica is, and
-// its answer tells the primary by how much.
+// its answer tells the primary by how much: what the server holds besides the
+// forward, which is done by the time it is answered.
 func TestUploadQueueTimeAdmitsAndMarksPrimaryForwards(t *testing.T) {
 	vs := newPacedVolumeServer(0, 1500, 100) // 15 s held
 	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
@@ -245,9 +246,29 @@ func TestUploadQueueTimeAdmitsAndMarksPrimaryForwards(t *testing.T) {
 	vs.handleUploadRequest(w, r)
 
 	require.Equal(t, http.StatusBadRequest, w.Code, "the forward must reach PostHandler")
-	// 1600 held at 100 B/s is 16 s, 6 s beyond the target.
-	require.Equal(t, "6.000", w.Header().Get(util_http.UploadQueueExcessHeader))
+	// 1500 held at 100 B/s is 15 s, 5 s beyond the target.
+	require.Equal(t, "5.000", w.Header().Get(util_http.UploadQueueExcessHeader))
 	require.Equal(t, int64(1500), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+}
+
+// The excess is measured when the answer is written, not when the forward was
+// admitted: the uploads held then were written while the forward waited.
+func TestUploadQueueMarkerMeasuresWhenTheAnswerIsWritten(t *testing.T) {
+	pace := &uploadPace{target: 10 * time.Second, rate: 100}
+	var held atomic.Int64
+	held.Store(3000) // 30 s at admission
+	w := httptest.NewRecorder()
+	m := &uploadQueueMarker{ResponseWriter: w, pace: pace, held: held.Load}
+
+	held.Store(1200) // 12 s when the answer is written
+	m.WriteHeader(http.StatusCreated)
+	held.Store(5000)
+	_, err := m.Write([]byte("{}"))
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusCreated, w.Code)
+	require.Equal(t, "2.000", w.Header().Get(util_http.UploadQueueExcessHeader), "marked once, as the answer starts")
+	require.Same(t, w, m.Unwrap())
 }
 
 func TestUploadQueueTimeMarksNothingWithinTheTarget(t *testing.T) {

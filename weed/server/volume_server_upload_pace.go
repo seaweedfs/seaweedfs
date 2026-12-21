@@ -151,8 +151,40 @@ func retryAfterSeconds(wait time.Duration) string {
 // server is beyond its target, so the primary stops accepting writes for
 // this server's replicas until it has caught up. Nothing is sent within the
 // target.
-func (p *uploadPace) markUploadQueue(w http.ResponseWriter, held int64) {
+func (p *uploadPace) markUploadQueue(h http.Header, held int64) {
 	if excess := p.excess(held); excess > 0 {
-		w.Header().Set(util_http.UploadQueueExcessHeader, util_http.FormatUploadQueueExcess(excess))
+		h.Set(util_http.UploadQueueExcessHeader, util_http.FormatUploadQueueExcess(excess))
 	}
 }
+
+// uploadQueueMarker marks a replica forward's answer (markUploadQueue) when
+// the answer is written, with what the server holds then. The primary dates
+// the report when it gets the answer: measured when the forward was
+// admitted, it would describe uploads the forward waited behind and that are
+// written by then.
+type uploadQueueMarker struct {
+	http.ResponseWriter
+	held   func() int64
+	pace   *uploadPace
+	marked bool
+}
+
+func (m *uploadQueueMarker) mark() {
+	if !m.marked {
+		m.marked = true
+		m.pace.markUploadQueue(m.Header(), m.held())
+	}
+}
+
+func (m *uploadQueueMarker) WriteHeader(code int) {
+	m.mark()
+	m.ResponseWriter.WriteHeader(code)
+}
+
+func (m *uploadQueueMarker) Write(b []byte) (int, error) {
+	m.mark()
+	return m.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (m *uploadQueueMarker) Unwrap() http.ResponseWriter { return m.ResponseWriter }

@@ -291,10 +291,9 @@ func replicateTo(ctx context.Context, uploader *operation.Uploader, replica stri
 	bound := replicaRequestBound(len(data))
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
-	sent := time.Now()
 	result, err := uploader.UploadData(ctx, data, option)
 	if err == nil && result != nil {
-		noteReplicaQueue(replica, sent, result.QueueExcess)
+		noteReplicaQueue(replica, time.Now(), result.QueueExcess)
 	}
 	return replicaDeadlineError(ctx, bound, err)
 }

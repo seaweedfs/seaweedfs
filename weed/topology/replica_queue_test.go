@@ -20,12 +20,15 @@ import (
 )
 
 // replicaQueueTest is a primary volume (replication 001) whose replica is an
-// HTTP server answering every forward 201, with the excess header set to
-// excess when it is not empty.
+// HTTP server answering every forward 201, after delay, with the excess
+// header set to excess when it is not empty. answered is when it last
+// answered.
 type replicaQueueTest struct {
 	replicaUrl string
 	writes     atomic.Int32
 	excess     atomic.Value // string
+	delay      atomic.Int64 // time.Duration
+	answered   atomic.Value // time.Time
 	write      func(t *testing.T, id uint64) error
 	store      *storage.Store
 	vid        needle.VolumeId
@@ -36,9 +39,11 @@ func newReplicaQueueTest(t *testing.T, vid needle.VolumeId) *replicaQueueTest {
 	tc.excess.Store("")
 	replica := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tc.writes.Add(1)
+		time.Sleep(time.Duration(tc.delay.Load()))
 		if v := tc.excess.Load().(string); v != "" {
 			w.Header().Set(util_http.UploadQueueExcessHeader, v)
 		}
+		tc.answered.Store(time.Now())
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"size":1}`))
 	}))
@@ -78,10 +83,11 @@ func (tc *replicaQueueTest) fileCount(t *testing.T) uint64 {
 
 // A replica that answers a forward with an excess makes the primary refuse
 // the next client writes, before appending anything locally or forwarding,
-// until the excess has passed.
+// until the excess has passed since the answer came.
 func TestReplicatedWriteRefusesWritesWhileTheReplicaIsBehind(t *testing.T) {
 	tc := newReplicaQueueTest(t, 31)
-	tc.excess.Store("0.300")
+	tc.excess.Store("60.000")
+	tc.delay.Store(int64(50 * time.Millisecond))
 
 	if err := tc.write(t, 1); err != nil {
 		t.Fatalf("first write: %v", err)
@@ -89,14 +95,23 @@ func TestReplicatedWriteRefusesWritesWhileTheReplicaIsBehind(t *testing.T) {
 	if got := tc.writes.Load(); got != 1 {
 		t.Fatalf("replica received %d writes, want 1", got)
 	}
+	// The replica measured as it answered: the time the forward took to be
+	// answered is not taken off the report.
+	v, ok := replicaQueues.Load(tc.replicaUrl)
+	if !ok {
+		t.Fatal("the replica's report was not recorded")
+	}
+	if until, answered := v.(time.Time), tc.answered.Load().(time.Time); until.Before(answered.Add(time.Minute)) {
+		t.Errorf("behind until %v after the answer, want at least the reported 1m", until.Sub(answered))
+	}
 
 	err := tc.write(t, 2)
 	var behind *ReplicaQueueError
 	if !errors.As(err, &behind) {
 		t.Fatalf("second write = %v, want a ReplicaQueueError", err)
 	}
-	if behind.Replica != tc.replicaUrl || behind.Wait <= 0 || behind.Wait > 300*time.Millisecond {
-		t.Errorf("refusal = %+v, want replica %s and a wait of at most 300ms", behind, tc.replicaUrl)
+	if behind.Replica != tc.replicaUrl || behind.Wait <= 0 || behind.Wait > time.Minute {
+		t.Errorf("refusal = %+v, want replica %s and a wait of at most 1m", behind, tc.replicaUrl)
 	}
 	if !errors.Is(err, ErrorWriteRefused) {
 		t.Errorf("refusal %v must say nothing was appended", err)
@@ -108,13 +123,18 @@ func TestReplicatedWriteRefusesWritesWhileTheReplicaIsBehind(t *testing.T) {
 		t.Errorf("local volume holds %d needles, want only the first", got)
 	}
 
+	// Once the report has ended, writes go through and it is forgotten.
 	tc.excess.Store("")
-	time.Sleep(behind.Wait + 20*time.Millisecond)
+	tc.delay.Store(0)
+	replicaQueues.Store(tc.replicaUrl, time.Now().Add(-time.Millisecond))
 	if err := tc.write(t, 3); err != nil {
 		t.Fatalf("write after the excess passed: %v", err)
 	}
 	if got := tc.writes.Load(); got != 2 {
 		t.Errorf("replica received %d writes, want 2", got)
+	}
+	if _, ok := replicaQueues.Load(tc.replicaUrl); ok {
+		t.Error("an ended report must be forgotten")
 	}
 }
 

@@ -17,14 +17,16 @@ import (
 // land on a volume that is not behind.
 var replicaQueues sync.Map // string -> time.Time
 
-// noteReplicaQueue records that the replica at url reported being excess
-// beyond its target for a forward sent at sent: it is behind until
-// sent+excess. An earlier, later-reaching report does not shorten a later one.
-func noteReplicaQueue(url string, sent time.Time, excess time.Duration) {
+// noteReplicaQueue records that the replica at url, in an answer received
+// at received, reported being excess beyond its target: it is behind until
+// received+excess. The replica measures when it answers, so the time the
+// forward spent on the way and in the replica's queue does not count against
+// the report. An earlier, later-reaching report does not shorten a later one.
+func noteReplicaQueue(url string, received time.Time, excess time.Duration) {
 	if excess <= 0 {
 		return
 	}
-	until := sent.Add(excess)
+	until := received.Add(excess)
 	for {
 		prev, loaded := replicaQueues.LoadOrStore(url, until)
 		if !loaded {

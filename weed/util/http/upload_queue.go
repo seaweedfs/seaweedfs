@@ -6,10 +6,11 @@ import (
 )
 
 // UploadQueueExcessHeader is set by a volume server on its answer to a
-// primary's replica forward when the uploads it holds take longer than its
-// -uploadQueueTime: the value is that excess in seconds. The primary refuses
-// client writes for volumes replicated to that server until the excess has
-// passed, instead of forwarding more than the replica finishes in time.
+// primary's replica forward when the uploads it holds as it answers take
+// longer than its -uploadQueueTime: the value is that excess in seconds. The
+// primary refuses client writes for volumes replicated to that server until
+// the excess has passed since the answer came, instead of forwarding more
+// than the replica finishes in time.
 const UploadQueueExcessHeader = "X-Seaweed-Upload-Queue-Excess"
 
 // FormatUploadQueueExcess writes d as seconds with millisecond precision.
