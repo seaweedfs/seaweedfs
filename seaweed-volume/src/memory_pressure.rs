@@ -189,10 +189,22 @@ impl MemoryMonitor {
     }
 
     /// Takes one reading and updates the decision. A reading that fails leaves
-    /// the decision as it was.
+    /// the decision as it was. A reading that finds no limit any more ends the
+    /// refusals: there is nothing left to protect the server from, and a
+    /// failed reading would not lift them. Mirrors Go's Monitor.Sample.
     pub fn sample(&mut self) {
         let mut usage = match (self.read)() {
             Ok(usage) if usage.limit != 0 => usage,
+            Err(CgroupError::NoLimit) => {
+                if self.pressure.refusing.swap(false, Ordering::AcqRel) {
+                    metrics::MEMORY_PRESSURE_REFUSING.set(0);
+                    self.pressure.lifted.notify_waiters();
+                    tracing::info!(
+                        "memory pressure: the container memory limit was removed; admitting data requests again"
+                    );
+                }
+                return;
+            }
             _ => return,
         };
         self.samples_since_reclaim = self.samples_since_reclaim.saturating_add(1);
@@ -237,7 +249,9 @@ impl MemoryMonitor {
 
 /// Begins sampling this process's cgroup on a thread of its own and makes
 /// `pressure` follow it, reporting whether it did. `refuse_percent` 0 leaves
-/// it off. Without a cgroup v2 memory limit it returns an error and stays off.
+/// it off. Without a cgroup v2 memory limit on the process's own cgroup it
+/// returns an error and stays off: a limit set only on a parent cgroup is not
+/// followed.
 pub fn start(refuse_percent: i32, pressure: Arc<MemoryPressure>) -> Result<bool, String> {
     if refuse_percent == 0 {
         return Ok(false);
@@ -246,7 +260,10 @@ pub fn start(refuse_percent: i32, pressure: Arc<MemoryPressure>) -> Result<bool,
         .ok()
         .and_then(|proc_self_cgroup| cgroup_dir(&proc_self_cgroup, Path::new(CGROUP_ROOT)))
         .ok_or_else(|| CgroupError::NoLimit.to_string())?;
-    read_cgroup(&dir).map_err(|e| e.to_string())?;
+    read_cgroup(&dir).map_err(|e| match e {
+        CgroupError::NoLimit => no_limit_on(&dir),
+        e => e.to_string(),
+    })?;
     let mut monitor = MemoryMonitor::new(refuse_percent, pressure, move || read_cgroup(&dir))?
         .with_reclaim(|| {
             crate::malloc_tuning::trim_heap();
@@ -274,10 +291,23 @@ fn cgroup_dir(proc_self_cgroup: &str, root: &Path) -> Option<PathBuf> {
         .map(|rest| root.join(rest.trim_start_matches('/')))
 }
 
+/// Explains [`CgroupError::NoLimit`] for the cgroup `dir`: only the process's
+/// own cgroup is read, so a limit set on a parent cgroup alone is not seen.
+/// Go's noLimitOn.
+fn no_limit_on(dir: &Path) -> String {
+    format!(
+        "{} on this process's cgroup {} (a limit set only on a parent cgroup is not followed)",
+        CgroupError::NoLimit,
+        dir.display()
+    )
+}
+
 /// Reads a cgroup v2 directory's memory.max, memory.current and memory.stat.
+/// It returns [`CgroupError::NoLimit`] only when memory.max is absent or the
+/// literal `max`; a memory.max that cannot be read is an error like any other,
+/// so a passing read failure is not taken for a removed limit.
 pub fn read_cgroup(dir: &Path) -> Result<Usage, CgroupError> {
-    // Absent, or the literal "max".
-    let limit = read_u64(&dir.join("memory.max")).map_err(|_| CgroupError::NoLimit)?;
+    let limit = read_limit(&dir.join("memory.max"))?;
     let current = read_u64(&dir.join("memory.current"))?;
     let stat_path = dir.join("memory.stat");
     let stat = std::fs::read_to_string(&stat_path)
@@ -302,6 +332,20 @@ pub fn read_cgroup(dir: &Path) -> Result<Usage, CgroupError> {
         used: current.saturating_sub(reclaimable),
         limit,
     })
+}
+
+fn read_limit(path: &Path) -> Result<u64, CgroupError> {
+    let data = match std::fs::read_to_string(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(CgroupError::NoLimit),
+        Err(e) => return Err(CgroupError::Read(path.to_path_buf(), e.to_string())),
+    };
+    match data.trim() {
+        "max" => Err(CgroupError::NoLimit),
+        value => value
+            .parse::<u64>()
+            .map_err(|e| CgroupError::Read(path.to_path_buf(), e.to_string())),
+    }
 }
 
 fn read_u64(path: &Path) -> Result<u64, CgroupError> {
@@ -437,6 +481,26 @@ mod tests {
             read_cgroup(dir.path()),
             Err(CgroupError::Read(..))
         ));
+        // So is a memory.max that cannot be read: a sampler that took a failed
+        // read for a removed limit would end the refusals.
+        let garbled = write_cgroup("4294967296 junk\n", "1\n", "inactive_file 0\n");
+        let unreadable = write_cgroup("", "1\n", "inactive_file 0\n");
+        std::fs::create_dir(unreadable.path().join("memory.max")).unwrap();
+        for (name, dir) in [("garbled", garbled), ("unreadable", unreadable)] {
+            assert!(
+                matches!(read_cgroup(dir.path()), Err(CgroupError::Read(..))),
+                "{name} memory.max"
+            );
+        }
+    }
+
+    #[test]
+    fn no_limit_on_names_the_cgroup_and_the_parent_case() {
+        let message = no_limit_on(Path::new("/sys/fs/cgroup/system.slice/weed.service"));
+        assert_eq!(
+            message,
+            "no cgroup v2 memory limit on this process's cgroup /sys/fs/cgroup/system.slice/weed.service (a limit set only on a parent cgroup is not followed)"
+        );
     }
 
     #[test]
@@ -455,17 +519,31 @@ mod tests {
         );
     }
 
-    /// A monitor whose readings come from `used` out of a limit of 1000.
+    /// What a test monitor reads: `used` out of a limit of 1000, a failed
+    /// read, or no limit.
+    #[derive(Debug, Clone, Copy)]
+    enum Reading {
+        Used(u64),
+        Failed,
+        NoLimit,
+    }
+
+    /// A monitor whose readings come from `reading`.
     fn monitor_reading(
         refuse_percent: i32,
-        used: &Arc<Mutex<Result<u64, ()>>>,
+        reading: &Arc<Mutex<Reading>>,
     ) -> (MemoryMonitor, Arc<MemoryPressure>) {
         let pressure = Arc::new(MemoryPressure::default());
-        let used = used.clone();
+        let reading = reading.clone();
         let monitor = MemoryMonitor::new(refuse_percent, pressure.clone(), move || {
-            match *used.lock().unwrap() {
-                Ok(used) => Ok(Usage { used, limit: 1000 }),
-                Err(()) => Err(CgroupError::NoLimit),
+            let step = *reading.lock().unwrap();
+            match step {
+                Reading::Used(used) => Ok(Usage { used, limit: 1000 }),
+                Reading::Failed => Err(CgroupError::Read(
+                    PathBuf::from("memory.current"),
+                    "gone".to_string(),
+                )),
+                Reading::NoLimit => Err(CgroupError::NoLimit),
             }
         })
         .unwrap();
@@ -474,22 +552,26 @@ mod tests {
 
     #[test]
     fn monitor_refuses_at_the_mark_and_admits_ten_points_lower() {
-        let used = Arc::new(Mutex::new(Ok(0)));
-        let (mut monitor, pressure) = monitor_reading(80, &used);
-        let steps: [(Result<u64, ()>, bool); 8] = [
-            (Ok(799), false), // just under the mark
-            (Ok(800), true),  // at the mark
-            (Ok(750), true),  // between the marks: still refusing
-            (Ok(700), true),  // at the lower mark: still refusing
-            (Ok(699), false), // under it
-            (Ok(750), false), // between the marks on the way up: still admitting
-            (Ok(900), true),
-            (Err(()), true), // a failed reading changes nothing
+        use Reading::*;
+        let reading = Arc::new(Mutex::new(Used(0)));
+        let (mut monitor, pressure) = monitor_reading(80, &reading);
+        let steps: [(Reading, bool); 11] = [
+            (Used(799), false), // just under the mark
+            (Used(800), true),  // at the mark
+            (Used(750), true),  // between the marks: still refusing
+            (Used(700), true),  // at the lower mark: still refusing
+            (Used(699), false), // under it
+            (Used(750), false), // between the marks on the way up: still admitting
+            (Used(900), true),
+            (Failed, true),   // a failed reading changes nothing
+            (NoLimit, false), // the limit was removed: nothing to protect
+            (NoLimit, false),
+            (Used(900), true), // a limit set again is followed again
         ];
-        for (i, (reading, want)) in steps.into_iter().enumerate() {
-            *used.lock().unwrap() = reading;
+        for (i, (step, want)) in steps.into_iter().enumerate() {
+            *reading.lock().unwrap() = step;
             monitor.sample();
-            assert_eq!(pressure.refusing(), want, "step {i} ({reading:?})");
+            assert_eq!(pressure.refusing(), want, "step {i} ({step:?})");
         }
     }
 
@@ -580,25 +662,32 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wait_until_admitting_wakes_when_refusals_end() {
-        let used = Arc::new(Mutex::new(Ok(950)));
-        let (mut monitor, pressure) = monitor_reading(80, &used);
-        monitor.sample();
-        assert!(pressure.refusing());
-
-        // Refusals that outlast the wait.
-        let start = tokio::time::Instant::now();
-        assert!(!pressure.wait_until_admitting(Duration::from_secs(5)).await);
-        assert_eq!(start.elapsed(), Duration::from_secs(5));
-
-        // Refusals that end within it.
-        let lifter = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            *used.lock().unwrap() = Ok(100);
+        // Usage falling under the lower mark ends the refusals, and so does a
+        // limit that is removed.
+        for lifted in [Reading::Used(100), Reading::NoLimit] {
+            let reading = Arc::new(Mutex::new(Reading::Used(950)));
+            let (mut monitor, pressure) = monitor_reading(80, &reading);
             monitor.sample();
-        });
-        let start = tokio::time::Instant::now();
-        assert!(pressure.wait_until_admitting(Duration::from_secs(30)).await);
-        assert_eq!(start.elapsed(), Duration::from_millis(150));
-        lifter.await.unwrap();
+            assert!(pressure.refusing());
+
+            // Refusals that outlast the wait.
+            let start = tokio::time::Instant::now();
+            assert!(!pressure.wait_until_admitting(Duration::from_secs(5)).await);
+            assert_eq!(start.elapsed(), Duration::from_secs(5));
+
+            // Refusals that end within it.
+            let lifter = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                *reading.lock().unwrap() = lifted;
+                monitor.sample();
+            });
+            let start = tokio::time::Instant::now();
+            assert!(
+                pressure.wait_until_admitting(Duration::from_secs(30)).await,
+                "{lifted:?}"
+            );
+            assert_eq!(start.elapsed(), Duration::from_millis(150), "{lifted:?}");
+            lifter.await.unwrap();
+        }
     }
 }
