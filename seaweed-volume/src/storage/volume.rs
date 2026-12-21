@@ -6611,9 +6611,15 @@ impl Volume {
 
     /// Whether a write holds the volume, which status reads do not wait for.
     /// Such a write renews a TTL volume's modified time only once it is done,
-    /// so the volume is not taken for expired meanwhile. Mirrors Go's
+    /// so the volume is not taken for expired meanwhile. A durable write
+    /// releases `io` for its fsync but keeps the sync lock. Mirrors Go's
     /// beingWritten.
     pub(crate) fn being_written(&self) -> bool {
+        let _sync_guard = match self.data_file_sync_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return true,
+            Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+        };
         match self.io.try_read() {
             Ok(_) => false,
             Err(TryLockError::WouldBlock) => true,

@@ -5440,14 +5440,19 @@ mod tests {
     }
 
     // An expired TTL volume a write holds is reported, both before and after
-    // its removal delay: the write renews its modified time only once it is
-    // done. Mirrors Go's TestExpiredVolumeBeingWrittenIsReported.
+    // its removal delay, and while a durable write's fsync runs without `io`:
+    // the write renews its modified time only once it is done. Mirrors Go's
+    // TestExpiredVolumeBeingWrittenIsReported.
     #[test]
     fn test_expired_volume_being_written_is_reported() {
         use crate::storage::needle::needle::Needle;
         use crate::storage::types::{Cookie, NeedleId};
 
-        for (name, minutes_ago) in [("within the removal delay", 21u64), ("past it", 60)] {
+        for (name, minutes_ago, holds_io) in [
+            ("within the removal delay", 21u64, true),
+            ("past it", 60, true),
+            ("during the fsync", 60, false),
+        ] {
             let temp_dir = tempfile::tempdir().unwrap();
             let dir = temp_dir.path().to_str().unwrap();
             let vid = VolumeId(1370);
@@ -5491,7 +5496,7 @@ mod tests {
             vol.set_last_modified_ts_for_test(now.saturating_sub(minutes_ago * 60));
 
             let sync = vol.sync_lock_for_test();
-            let write = vol.io_write_for_test();
+            let write = holds_io.then(|| vol.io_write_for_test());
             let (hb, _, actions) =
                 build_heartbeat_with_ec_status(&test_config(), &store, Vec::new(), true, false);
             drop(write);
