@@ -39,7 +39,9 @@ type DirectoryHandle struct {
 	entryStream       []*filer.Entry
 	entryStreamOffset uint64
 	// lastListedName is how far the store itself reached, which runs ahead of
-	// the last visible entry whenever children are dropped as expired.
+	// the last visible entry whenever children are dropped as expired. On a
+	// handle put at an offset it holds no entries for, it is the name that
+	// offset was sent with: where the listing the offset comes from had reached.
 	lastListedName string
 	snapshotTsNs   int64 // snapshot timestamp for consistent readdir in direct mode
 }
@@ -227,12 +229,19 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	// A failed reply never reaches the kernel: the attributes recorded for its
 	// entries stay unknown.
 	var replied []uint64
+	// The names this reply carries, and the offset of the first: what a later
+	// request resumes after when its handle no longer holds, or never held,
+	// the entries before its offset.
+	var sentNames []string
+	var sentOffset uint64
 	defer func() {
 		if code != fuse.OK {
 			for _, inode := range replied {
 				wfs.distrustKernelAttr(inode)
 			}
+			return
 		}
+		wfs.listedNames.record(input.NodeId, sentOffset, sentNames)
 	}()
 
 	// index is the position in entryStream, used to calculate the offset for next readdir
@@ -279,6 +288,10 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 				wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, entry.Inode, true)
 			}
 		}
+		if len(sentNames) == 0 {
+			sentOffset = dirEntry.Off
+		}
+		sentNames = append(sentNames, dirEntry.Name)
 		return true
 	}
 
@@ -303,6 +316,18 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	// directory read through is precisely one too big to hold, so drop the
 	// consumed head before either of them appends to it.
 	dh.dropConsumed(input.Offset)
+
+	// The handle holds nothing before this offset: it is new, or was started
+	// over above. The kernel has the offset from an earlier listing, so the
+	// stream starts here, and the walk carries on after the name that listing
+	// sent with it. Only an offset with no name on record is found by
+	// counting entries, below.
+	if len(dh.entryStream) == 0 && input.Offset > dh.entryStreamOffset {
+		if name, found := wfs.listedNames.sentWith(input.NodeId, input.Offset); found {
+			dh.entryStreamOffset = input.Offset
+			dh.lastListedName = name
+		}
+	}
 
 	if wfs.inodeToPath.ShouldReadDirectoryDirect(dirPath) {
 		return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
@@ -533,6 +558,12 @@ func (wfs *WFS) readDirectoryDirect(ctx context.Context, input *fuse.ReadIn, out
 			} else {
 				return fuse.OK
 			}
+		}
+
+		// As in the cached walk, page from where the listing reached: that is
+		// all a handle put at its offset by name has to go by.
+		if dh.lastListedName > lastEntryName {
+			lastEntryName = dh.lastListedName
 		}
 
 		entries, listed, snapshotTs, err := loadDirectoryEntriesDirect(listingCtx, wfs, wfs.option.UidGidMapper, dirPath, lastEntryName, false, batchSize, dh.snapshotTsNs, wfs.option.IncludeSystemEntries)
