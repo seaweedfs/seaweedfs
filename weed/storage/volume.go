@@ -644,8 +644,8 @@ func (v *Volume) readSnapshotLocked() (snap statusSnapshot, ok bool) {
 	return snap, true
 }
 
-// forgetStatus drops the status last read, and refuses any read started
-// before, so the next status read waits for a write in progress.
+// forgetStatus drops the status last read, and refuses any read of the volume
+// made before, so status reads report the volume as read after this call.
 func (v *Volume) forgetStatus() {
 	v.statusLock.Lock()
 	v.known, v.knownAt = nil, time.Now()
