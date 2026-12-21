@@ -154,6 +154,11 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 						assignUnservedLayoutWarning.Do(option.String(), unserved)
 						return nil, ms.warmingUpOr(unserved)
 					}
+					// No growth can help, but none is needed for a volume in
+					// this location that only waits for a missing copy.
+					if waiting := waitingForCopyMessage(vl, option); waiting != "" {
+						return nil, ms.warmingUpOr(status.Error(codes.ResourceExhausted, waiting))
+					}
 					// The blocker's slot counts can predate an in-flight grow's
 					// delivery by a heartbeat: a volume minted on the last slot
 					// still registers writable a moment later. Give a pending
@@ -180,7 +185,8 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 					// only while nothing at all has registered, a just-started
 					// cluster whose volume servers have not heartbeated, so
 					// the first write rides out the startup window instead of
-					// failing outright.
+					// failing outright, or while volumes only wait for a
+					// missing copy (see waitingForCopyMessage).
 					if ms.Topo.CapacityForAnyDisk() > 0 {
 						// Wrapped here, not beside the "no free volumes left"
 						// wrap above, so followers and growth-disabled
@@ -190,6 +196,8 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 							lastErr = unserved
 							assignUnservedLayoutWarning.Do(option.String(), lastErr)
 							unservedLayoutLogged = true
+						} else if waiting := waitingForCopyMessage(vl, option); waiting != "" {
+							return nil, ms.warmingUpOr(status.Error(codes.ResourceExhausted, waiting))
 						}
 						break // surface the real error, not a retryable shed (but see warmingUpOr)
 					}
@@ -262,6 +270,22 @@ func (ms *MasterServer) warmingUpOr(err error) error {
 		return warmingUpError(remaining)
 	}
 	return err
+}
+
+// waitingForCopyMessage refuses an assign that found no writable volume and
+// no room to grow one while volumes of its layout are unwritable only for
+// lack of a copy: a volume server that holds one is gone, typically being
+// restarted, and its next heartbeat makes them writable again. That is not a
+// full cluster, so the refusal is sent as retryable (ResourceExhausted, 503
+// over HTTP) and clients retry within their own deadline, as they do while a
+// volume grows. Empty when no volume is in that state. The layout is walked
+// only here, once nothing is writable and nothing can grow.
+func waitingForCopyMessage(vl *topology.VolumeLayout, option *topology.VolumeGrowOption) string {
+	waiting := vl.CountVolumesMissingCopies(option)
+	if waiting == 0 {
+		return ""
+	}
+	return fmt.Sprintf("no writable volumes for %s, %d volumes are waiting for a missing copy", option.String(), waiting)
 }
 
 func assignResponse(fid string, count uint64, dnList *topology.VolumeLocationList, guard *security.Guard) *master_pb.AssignResponse {

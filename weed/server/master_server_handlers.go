@@ -216,6 +216,13 @@ func (ms *MasterServer) dirAssignHandler(w http.ResponseWriter, r *http.Request)
 			lastErr = err
 			if shouldGrow {
 				if ms.Topo.AvailableSpaceFor(option) <= 0 {
+					// See Assign: volumes that only wait for a missing copy are
+					// back with their server's heartbeat, so stay retryable.
+					if waiting := waitingForCopyMessage(vl, option); waiting != "" {
+						w.Header().Set("Retry-After", "1")
+						writeJsonQuiet(w, r, http.StatusServiceUnavailable, operation.AssignResult{Error: waiting})
+						return
+					}
 					break // out of space: surface the real error (406 below; 503 within the warm-up window)
 				}
 				// See Assign: only the initiator waits, and only while the
