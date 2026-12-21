@@ -350,10 +350,6 @@ func TestNoReplaceRenameIsNotForwardedToAnOwnerOnAnotherStore(t *testing.T) {
 // known to run on this filer's store, the rename is made here as the one it
 // received, not as a forwarded one.
 func TestNoReplaceRenameMadeHereAfterARefusalWhenTheOwnerLeavesTheStore(t *testing.T) {
-	slack := notWriteOwnerRetrySlack
-	notWriteOwnerRetrySlack = 3 * time.Second
-	t.Cleanup(func() { notWriteOwnerRetrySlack = slack })
-
 	for _, rpc := range []string{"stream", "atomic"} {
 		t.Run(rpc, func(t *testing.T) {
 			c := newTwoFilers(t)
@@ -365,9 +361,14 @@ func TestNoReplaceRenameMadeHereAfterARefusalWhenTheOwnerLeavesTheStore(t *testi
 			if err := c.store.InsertEntry(context.Background(), newFileEntry(string(source), 7)); err != nil {
 				t.Fatalf("seed %s: %v", source, err)
 			}
-			// B refuses while A still counts it on A's store
-			time.AfterFunc(300*time.Millisecond, func() {
-				c.fsA.filer.MetaAggregator.NotePeerStoreForTesting(c.addrB, false)
+			// once B has refused, A stops counting B on its store
+			refused := make(chan struct{})
+			var once sync.Once
+			c.callsB.onRefusal(func() {
+				once.Do(func() {
+					c.fsA.filer.MetaAggregator.NotePeerStoreForTesting(c.addrB, false)
+					close(refused)
+				})
 			})
 
 			oldDir, oldName := source.DirAndName()
@@ -394,6 +395,11 @@ func TestNoReplaceRenameMadeHereAfterARefusalWhenTheOwnerLeavesTheStore(t *testi
 				if resp.TsNs != 0 {
 					t.Fatalf("A answered its client as a forwarding filer: %v", resp)
 				}
+			}
+			select {
+			case <-refused:
+			default:
+				t.Fatal("A made the rename without forwarding it to B first")
 			}
 			if c.exists(source) || !c.exists(target) {
 				t.Fatalf("%s was not moved onto %s", source, target)

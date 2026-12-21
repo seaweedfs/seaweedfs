@@ -23,11 +23,14 @@ import (
 )
 
 // receivedUpdates counts the UpdateEntry requests a filer receives over gRPC,
-// and how many of them another filer forwarded (is_moved).
+// and how many of them another filer forwarded (is_moved). refused, if set,
+// runs when the filer refuses a call as not the write owner, before the
+// sender sees the refusal.
 type receivedUpdates struct {
 	mu                 sync.Mutex
 	updates, moved     int
 	pingAuthorizations [][]string
+	refused            func()
 }
 
 func (c *receivedUpdates) intercept(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -45,7 +48,30 @@ func (c *receivedUpdates) intercept(ctx context.Context, req any, _ *grpc.UnaryS
 		}
 		c.mu.Unlock()
 	}
-	return handler(ctx, req)
+	resp, err := handler(ctx, req)
+	c.noteRefusal(err)
+	return resp, err
+}
+
+func (c *receivedUpdates) interceptStream(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	err := handler(srv, ss)
+	c.noteRefusal(err)
+	return err
+}
+
+func (c *receivedUpdates) onRefusal(refused func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.refused = refused
+}
+
+func (c *receivedUpdates) noteRefusal(err error) {
+	c.mu.Lock()
+	refused := c.refused
+	c.mu.Unlock()
+	if refused != nil && isNotWriteOwner(err) {
+		refused()
+	}
 }
 
 func (c *receivedUpdates) counts() (updates, moved int) {
@@ -90,7 +116,7 @@ func newTwoFilers(t *testing.T, configure ...func(*FilerServer)) *twoFilers {
 		for _, config := range configure {
 			config(fs)
 		}
-		options := []grpc.ServerOption{grpc.UnaryInterceptor(calls.intercept)}
+		options := []grpc.ServerOption{grpc.UnaryInterceptor(calls.intercept), grpc.StreamInterceptor(calls.interceptStream)}
 		if fs.grpcScope != nil {
 			options = append(options, fs.grpcScope.ServerOptions()...)
 		}
