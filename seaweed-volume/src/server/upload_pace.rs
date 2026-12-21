@@ -35,10 +35,10 @@ const UPLOAD_QUEUE_EXCESS_MAX: Duration = Duration::from_secs(120);
 ///
 /// The rate is sampled only in windows where the server had a backlog all
 /// along: it never ran out of uploads, and still held at least as much as the
-/// window finished. Such a window finished uploads as fast as the server can,
-/// not as fast as clients happened to send. Charges are the unit on both
-/// sides (what is held and what was finished), so an upload of unknown length
-/// counts the same in both.
+/// window finished (`backlog_needed`). Such a window finished uploads as fast
+/// as the server can, not as fast as clients happened to send. Charges are
+/// the unit on both sides (what is held and what was finished), so an upload
+/// of unknown length counts the same in both.
 ///
 /// The time the held uploads take is held / rate (Little's law). A server that
 /// has not had a backlog yet has no rate and is not limited by time.
@@ -99,7 +99,7 @@ impl UploadPace {
         if elapsed < UPLOAD_PACE_WINDOW {
             return;
         }
-        if !w.idle && in_flight >= w.bytes {
+        if !w.idle && in_flight >= self.backlog_needed(w.bytes, elapsed) {
             let sample = w.bytes as f64 / elapsed.as_secs_f64();
             if w.rate == 0.0 {
                 w.rate = sample;
@@ -111,6 +111,20 @@ impl UploadPace {
         w.start = Some(now);
         w.bytes = 0;
         w.idle = in_flight <= 0;
+    }
+
+    /// What the server must still hold at the end of a window of `elapsed`
+    /// that finished `bytes` for the window to count as a backlog: `bytes`,
+    /// or with a target shorter than the window what it finished in the
+    /// target's time. Admission keeps about a target's worth held, so a
+    /// target shorter than the window could never hold a whole window's
+    /// worth, and a disk that slowed down would never be measured again.
+    /// Go's uploadPace.backlogNeeded.
+    fn backlog_needed(&self, bytes: i64, elapsed: Duration) -> i64 {
+        if self.target >= elapsed {
+            return bytes;
+        }
+        (bytes as f64 * self.target.as_secs_f64() / elapsed.as_secs_f64()) as i64
     }
 
     /// How long the server takes to finish `held` bytes at its measured rate,
@@ -262,6 +276,30 @@ mod tests {
             for (at, charged, in_flight) in finishes {
                 pace.finished(t0 + at, charged, in_flight);
             }
+            let rate = pace.window.lock().unwrap().rate;
+            assert!((rate - want_rate).abs() < 0.001, "{name}: rate {rate}");
+        }
+    }
+
+    /// With a target shorter than the window, admission keeps less held than
+    /// a window finishes. A window still counts when the server held at least
+    /// what it finished in the target's time, so a disk that slowed down is
+    /// followed.
+    #[test]
+    fn upload_pace_follows_a_slower_disk_with_a_short_target() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        // 16 bytes in 2 s is 8 B/s; the window must end holding 8, what it
+        // finished in the 1 s target. The 10 held is what admission keeps at
+        // the 10 B/s measured before.
+        for (name, held, want_rate) in [
+            ("held a target's worth", 10, 9.5),
+            ("held less than a target's worth", 7, 10.0),
+        ] {
+            let pace = UploadPace::measured(s(1), 10.0);
+            pace.finished(t0, 0, held);
+            pace.finished(t0 + s(1), 8, held);
+            pace.finished(t0 + s(2), 8, held);
             let rate = pace.window.lock().unwrap().rate;
             assert!((rate - want_rate).abs() < 0.001, "{name}: rate {rate}");
         }
