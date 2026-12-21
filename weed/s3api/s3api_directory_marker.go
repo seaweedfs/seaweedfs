@@ -299,7 +299,7 @@ func isDirectoryMarkerOnly(entry *filer_pb.Entry) bool {
 // nested under loses the object it holds and stays, under the same condition.
 // ifMatch, the delete's If-Match if any, is checked with it, and answered with
 // errObjectPrecondition when it fails or the key holds nothing. It returns the
-// commit's filer stamp, 0 when nothing was deleted.
+// commit's filer stamp, or 0 when the filer gave none.
 func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.SeaweedFilerClient, routeKey, bucket, object string, ifMatch *filer_pb.WriteCondition) (int64, error) {
 	if !s3_constants.IsValidBucketName(bucket) || !s3_constants.IsValidObjectKey(object) {
 		return 0, errors.New("invalid bucket or object path")
@@ -325,15 +325,20 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 		case err != nil:
 			return 0, err
 		}
-		switch {
-		case isDirectoryMarkerOnly(entry) && ifMatch == nil:
-			return 0, nil
-		case ifMatch != nil && (entry == nil || isDirectoryMarkerOnly(entry) || previous != nil && proto.Equal(previous, entry)):
+		markerOnly := isDirectoryMarkerOnly(entry)
+		if ifMatch != nil && (entry == nil || markerOnly || previous != nil && proto.Equal(previous, entry)) {
 			// Nothing is stored for the key, or the condition failed on the entry
 			// as it still is, so on If-Match.
 			return 0, errObjectPrecondition
 		}
 
+		// A marker is kept by a transaction without mutations: the owner confirms
+		// it under its lock, as the lookup may have been answered by another filer,
+		// and stamps the event.
+		var mutations []*filer_pb.ObjectMutation
+		if !markerOnly {
+			mutations = []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true}}
+		}
 		guard := &filer_pb.WriteCondition{Clauses: append(slices.Clone(ifMatch.GetClauses()),
 			&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: entry})}
 		resp, err := sendObjectTransaction(ctx, client, &filer_pb.ObjectTransactionRequest{
@@ -341,9 +346,11 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 			LockKey:   string(target),
 			RouteKey:  routeKey,
 			Condition: guard,
-			Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true}},
+			Mutations: mutations,
 		})
 		switch {
+		case errors.Is(err, errNoObjectTransaction) && markerOnly:
+			return 0, nil
 		case errors.Is(err, errNoObjectTransaction) && ifMatch == nil:
 			// A filer that predates transactions commits no write off the object
 			// write lock either: those writes are transactions too.

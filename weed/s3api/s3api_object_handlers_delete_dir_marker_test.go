@@ -217,3 +217,40 @@ func TestDeleteObjectBesideADirectoryMarkerStillDeletesTheObject(t *testing.T) {
 		}
 	}
 }
+
+// The lookup may be answered by a filer other than the owner, which can still
+// hold the marker p/ when the owner already holds the object p. The marker is
+// kept only once the owner confirms it, so the object is deleted, not left
+// behind a 204.
+func TestDeleteObjectKeepsOnlyADirectoryMarkerTheOwnerHolds(t *testing.T) {
+	for _, path := range deleteKeyPPaths {
+		t.Run(path.name, func(t *testing.T) {
+			s3a, filer := newDeleteKeyPServer(t, path.routed)
+			marker := markerM()
+			marker.Name = "p"
+			object := &filer_pb.Entry{Name: "p", Content: []byte("object p"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 8}}
+			filer.mu.Lock()
+			filer.entries["/buckets/b/p"] = object
+			stale := true
+			filer.beforeLookup = func(key string) {
+				if stale && key == "/buckets/b/p" {
+					filer.entries[key] = marker
+				}
+			}
+			filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+				if stale {
+					stale = false
+					filer.entries["/buckets/b/p"] = object
+				}
+			}
+			filer.mu.Unlock()
+
+			path.delete(t, s3a)
+
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.False(t, stale, "the marker was kept without asking the owner")
+			require.Nil(t, filer.entries["/buckets/b/p"], "the object p the owner holds was not deleted")
+		})
+	}
+}
