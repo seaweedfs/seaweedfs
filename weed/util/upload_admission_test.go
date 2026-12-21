@@ -35,3 +35,26 @@ func TestCountedUploadSize(t *testing.T) {
 	require.Equal(t, int64(123), CountedUploadSize(123, 8<<20))
 	require.Equal(t, int64(8<<20), CountedUploadSize(-1, 8<<20))
 }
+
+func TestUploadSizeForCopies(t *testing.T) {
+	cases := []struct {
+		name   string
+		size   int64
+		copies int
+		want   int64
+	}{
+		{"one copy", 123, 1, 123},
+		{"no copy count", 123, 0, 123},
+		{"two copies", 123, 2, 246},
+		{"three copies", 4 << 20, 3, 12 << 20},
+		{"empty body", 0, 3, 0},
+		{"largest product that fits", math.MaxInt64 / 2, 2, math.MaxInt64 / 2 * 2},
+		{"product that would wrap", math.MaxInt64/2 + 1, 2, math.MaxInt64},
+		{"max size", math.MaxInt64, 3, math.MaxInt64},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			require.Equal(t, c.want, UploadSizeForCopies(c.size, c.copies))
+		})
+	}
+}
