@@ -122,6 +122,13 @@ func TestDirectoryScanStopsAtDirectoryEnd(t *testing.T) {
 		t.Fatalf("listing /a read %d bytes and deleting its children %d bytes of table data; all of it is %d bytes", listRead, purgeRead, whole)
 	}
 
+	if _, err := store.ListDirectoryEntries(ctx, "/a", "", false, 100, func(entry *filer.Entry) (bool, error) {
+		t.Fatalf("listed %s after deleting its directory's children", entry.FullPath)
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	// A start name past the prefix leaves nothing to list.
 	if _, err := store.ListDirectoryPrefixedEntries(ctx, "/b", "zzz", false, 10, "file", func(entry *filer.Entry) (bool, error) {
 		t.Fatalf("listed %s", entry.FullPath)
