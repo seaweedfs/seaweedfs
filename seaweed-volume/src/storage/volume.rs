@@ -6604,6 +6604,18 @@ impl Volume {
         state.known_at = Some(Instant::now());
     }
 
+    /// Whether a write holds the volume, which status reads do not wait for.
+    /// Such a write renews a TTL volume's modified time only once it is done,
+    /// so the volume is not taken for expired meanwhile. Mirrors Go's
+    /// beingWritten.
+    pub(crate) fn being_written(&self) -> bool {
+        match self.io.try_read() {
+            Ok(_) => false,
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+        }
+    }
+
     /// What the heartbeat reports about the volume's files. Mirrors Go's
     /// collectStatus.
     pub fn collect_status(self: &Arc<Self>) -> VolumeStatus {
