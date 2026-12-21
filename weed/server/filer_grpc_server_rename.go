@@ -59,9 +59,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 			if err := fs.checkForwardedWrite(ctx, entryRouteKey(routePath)); err != nil {
 				return nil, err
 			}
-		} else if byTarget && !fs.ownerKeepsOwnStore(entryRouteKey(routePath)) {
-			// An owner not known to run on this filer's store may not have the
-			// source: the rename stays here.
+		} else if byTarget {
 			if resp, handled, forwardErr := fs.forwardAtomicRenameEntry(ctx, req, routePath); handled {
 				return resp, forwardErr
 			}
@@ -160,8 +158,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			if err := fs.checkForwardedWrite(ctx, entryRouteKey(routePath)); err != nil {
 				return err
 			}
-		} else if byTarget && !fs.ownerKeepsOwnStore(entryRouteKey(routePath)) {
-			// as in atomicRenameEntry
+		} else if byTarget {
 			if handled, forwardErr := fs.forwardStreamRenameEntry(req, stream, routePath); handled {
 				return forwardErr
 			}

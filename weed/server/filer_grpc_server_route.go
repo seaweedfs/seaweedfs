@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -123,6 +124,9 @@ func (fs *FilerServer) forwardAtomicRenameEntry(ctx context.Context, req *filer_
 	oldPath := util.FullPath(filepath.ToSlash(req.OldDirectory)).Child(req.OldName)
 	newPath := util.FullPath(filepath.ToSlash(req.NewDirectory)).Child(req.NewName)
 	handled, err := fs.forwardToWriteOwner(ctx, entryRouteKey(routePath), func(owner pb.ServerAddress) error {
+		if err := fs.checkTargetOwnerStore(oldPath, routePath, owner); err != nil {
+			return err
+		}
 		// The owner checks the target against its own store, which may not
 		// have replayed one this filer already has.
 		if req.FailIfTargetExists && newPath != oldPath {
@@ -143,6 +147,9 @@ func (fs *FilerServer) forwardAtomicRenameEntry(ctx context.Context, req *filer_
 			return nil
 		})
 	})
+	if errors.Is(err, errTargetOwnerOnOtherStore) {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, handled, err
 	}
@@ -154,10 +161,36 @@ func (fs *FilerServer) forwardAtomicRenameEntry(ctx context.Context, req *filer_
 // responses. handled=false means this filer is the owner and applies it.
 func (fs *FilerServer) forwardStreamRenameEntry(req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, routePath util.FullPath) (bool, error) {
 	ctx := stream.Context()
-	return fs.forwardToWriteOwner(ctx, entryRouteKey(routePath), func(owner pb.ServerAddress) error {
+	oldPath := util.FullPath(filepath.ToSlash(req.OldDirectory)).Child(req.OldName)
+	handled, err := fs.forwardToWriteOwner(ctx, entryRouteKey(routePath), func(owner pb.ServerAddress) error {
+		if err := fs.checkTargetOwnerStore(oldPath, routePath, owner); err != nil {
+			return err
+		}
 		glog.V(2).InfofCtx(ctx, "StreamRenameEntry %s/%s: forwarding to %s, owner of %s", req.OldDirectory, req.OldName, owner, routePath)
 		return fs.relayStreamRenameEntry(ctx, req, stream, owner)
 	})
+	if errors.Is(err, errTargetOwnerOnOtherStore) {
+		return false, nil
+	}
+	return handled, err
+}
+
+// errTargetOwnerOnOtherStore stops a rename routed by its target at an owner
+// not known to run on this filer's store, which may not have the source.
+var errTargetOwnerOnOtherStore = errors.New("the target's write owner is not known to share this filer's store")
+
+// checkTargetOwnerStore refuses owner for a rename routed by its target
+// (routePath is not oldPath) unless owner is known to run on this filer's
+// store. forwardToWriteOwner picks the owner again after a refusal, so every
+// owner it picks is checked, and on a refusal the rename is made here.
+func (fs *FilerServer) checkTargetOwnerStore(oldPath, routePath util.FullPath, owner pb.ServerAddress) error {
+	if routePath == oldPath {
+		return nil
+	}
+	if ma := fs.filer.MetaAggregator; ma == nil || !ma.SharesStore(owner) {
+		return errTargetOwnerOnOtherStore
+	}
+	return nil
 }
 
 // relayStreamRenameEntry has target apply the rename and relays its responses.

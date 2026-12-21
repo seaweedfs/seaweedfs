@@ -320,6 +320,32 @@ func TestNoReplaceRenameIsMadeByTheTargetsOwner(t *testing.T) {
 	}
 }
 
+// A rename routed by its target is not sent to an owner not known to run on
+// this filer's store, whether that owner is the first one picked or one picked
+// again after a refusal: the rename is made here.
+func TestNoReplaceRenameIsNotForwardedToAnOwnerOnAnotherStore(t *testing.T) {
+	c := newTwoFilers(t)
+	sharedWriteRing(c)
+	c.noteStores(t, false)
+	source := c.pathOwnedBy(t, "/", c.addrA)
+	target := c.pathOwnedBy(t, "/", c.addrB)
+	oldDir, oldName := source.DirAndName()
+	newDir, newName := target.DirAndName()
+
+	_, handled, err := c.fsA.forwardAtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: oldDir, OldName: oldName, NewDirectory: newDir, NewName: newName, FailIfTargetExists: true,
+	}, target)
+	if handled || err != nil {
+		t.Errorf("atomic: forwarded to %s: %v", c.addrB, err)
+	}
+	handled, err = c.fsA.forwardStreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+		OldDirectory: oldDir, OldName: oldName, NewDirectory: newDir, NewName: newName, FailIfTargetExists: true,
+	}, &renameTestStream{}, target)
+	if handled || err != nil {
+		t.Errorf("stream: forwarded to %s: %v", c.addrB, err)
+	}
+}
+
 // The target's owner takes a forwarded rename that must not replace; the
 // source's owner, whose path lock creates of the target do not take, refuses.
 func TestForwardedNoReplaceRenameIsAdmittedByTheTargetsOwnerOnly(t *testing.T) {
