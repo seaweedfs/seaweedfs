@@ -1462,6 +1462,15 @@ async fn get_or_head_handler_inner(
     query: ReadQueryParams,
     request: Request<Body>,
 ) -> Response {
+    // Memory pressure may hold a read and refuse it, so the read JWT is
+    // checked before it: a request without a valid one gets the 401
+    // read_and_respond would give it, at once. read_and_respond checks it
+    // again. Mirrors Go's handleGetRequest.
+    if state.memory_pressure.refusing()
+        && let Some(resp) = reject_read_jwt(&state, &headers, request.uri(), request.uri().path())
+    {
+        return resp;
+    }
     if let Some(resp) = refuse_for_memory_pressure(
         &state,
         request.method(),
@@ -8370,6 +8379,30 @@ pub(crate) mod tests {
             .unwrap();
         let resp = post_handler(State(state.clone()), request).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A read's JWT is checked before the read waits out the memory pressure,
+    /// as in Go: a read without a valid one gets its 401 at once, not a 503
+    /// after MEMORY_PRESSURE_READ_WAIT.
+    #[tokio::test(start_paused = true)]
+    async fn memory_pressure_answers_a_read_without_a_valid_jwt_with_401() {
+        use crate::security::SigningKey;
+        let state = streaming_test_state();
+        state.guard.write().unwrap().read_signing_key = SigningKey(b"read-key".to_vec());
+        let _lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/1,0123456789abcdef")
+            .body(Body::empty())
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let resp = get_or_head_handler_from_request(State(state.clone()), request).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            start.elapsed(),
+            std::time::Duration::ZERO,
+            "the read waited out the pressure"
+        );
     }
 
     /// Under memory pressure a client write, a gateway's fan-out write
