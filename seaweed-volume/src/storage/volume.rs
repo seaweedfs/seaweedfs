@@ -2029,6 +2029,9 @@ pub struct Volume {
     status_state: Mutex<StatusState>,
     /// A background read that replaces the last status read is under way.
     refreshing_status: AtomicBool,
+    /// How many status reads asked for that background read, so it reads
+    /// again for any asked after it set out.
+    refresh_asked: AtomicU64,
 
     /// Set by `close` under the write lease: the handle is detached from the
     /// store. An `Arc<Volume>` outliving its mount (unmount, delete, or a
@@ -2199,6 +2202,7 @@ impl Volume {
             is_compacting: Arc::new(AtomicBool::new(false)),
             status_state: Mutex::default(),
             refreshing_status: AtomicBool::new(false),
+            refresh_asked: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -2262,6 +2266,7 @@ impl Volume {
             is_compacting: Arc::new(AtomicBool::new(false)),
             status_state: Mutex::default(),
             refreshing_status: AtomicBool::new(false),
+            refresh_asked: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -6673,9 +6678,15 @@ impl Volume {
 
     /// Reads the volume once the write holding it is done, so the next status
     /// read reports it as of then. One such read per volume waits for `io` at
-    /// a time. Mirrors Go's refreshSnapshot.
+    /// a time. A write may queue behind that read once it holds `io`, so a
+    /// status read asking during that write is not covered by it: the read
+    /// goes again for any asked after it set out. Mirrors Go's
+    /// refreshSnapshot.
     fn refresh_status_snapshot(self: &Arc<Self>) {
-        if self.refreshing_status.swap(true, Ordering::AcqRel) {
+        // SeqCst on both counters: an ask that finds the read under way must
+        // be seen by that read's last check, or it is lost.
+        self.refresh_asked.fetch_add(1, Ordering::SeqCst);
+        if self.refreshing_status.swap(true, Ordering::SeqCst) {
             return;
         }
         let volume = self.clone();
@@ -6684,20 +6695,28 @@ impl Volume {
         let spawned = std::thread::Builder::new()
             .name("volume-status".into())
             .spawn(move || {
-                let io = volume.io.read();
-                // Cleared as soon as the read holds `io`, not once it is kept:
-                // a write may queue for `io` while this read runs, and a status
-                // read during that write must start a read that waits it out.
-                // Left set longer, that status read found this read under way,
-                // though it came before the write, and nothing read the volume
-                // once the write was done.
-                volume.refreshing_status.store(false, Ordering::Release);
-                if let Ok(io) = io {
+                loop {
+                    let asked = volume.refresh_asked.load(Ordering::SeqCst);
+                    let Ok(io) = volume.io.read() else {
+                        volume.refreshing_status.store(false, Ordering::SeqCst);
+                        return;
+                    };
                     volume.read_status_snapshot(io);
+                    if volume.refresh_asked.load(Ordering::SeqCst) != asked {
+                        continue;
+                    }
+                    volume.refreshing_status.store(false, Ordering::SeqCst);
+                    // One asked between the check and the store found this
+                    // read under way.
+                    if volume.refresh_asked.load(Ordering::SeqCst) == asked
+                        || volume.refreshing_status.swap(true, Ordering::SeqCst)
+                    {
+                        return;
+                    }
                 }
             });
         if spawned.is_err() {
-            self.refreshing_status.store(false, Ordering::Release);
+            self.refreshing_status.store(false, Ordering::SeqCst);
         }
     }
 
