@@ -347,20 +347,29 @@ func TestFilterTierUploadByDiskUsage(t *testing.T) {
 }
 
 func TestFilterTierUploadByDiskUsageAtTheMark(t *testing.T) {
-	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
-		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
-			{Id: "a", DiskInfos: map[string]*master_pb.DiskInfo{"": {
-				VolumeInfos:    []*master_pb.VolumeInformationMessage{{Id: 1, Size: 100}},
-				DiskTotalBytes: 102400000000,
-				DiskFreeBytes:  45056000000,
+	for _, tc := range []struct {
+		total, free uint64
+		percent     int
+		want        bool
+	}{
+		{102400000000, 45056000000, 56, true},
+		{102400000000, 45056000000, 57, false},
+		{200_000_000_000_000_000, 10_000_000_000_000_000, 56, true},
+		{200_000_000_000_000_000, 10_000_000_000_000_000, 96, false},
+	} {
+		topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+			RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+				{Id: "a", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+					VolumeInfos:    []*master_pb.VolumeInformationMessage{{Id: 1, Size: 100}},
+					DiskTotalBytes: tc.total,
+					DiskFreeBytes:  tc.free,
+				}}},
 			}}},
-		}}},
-	}}}
-	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1}, 56); !slices.Equal(got, []needle.VolumeId{1}) {
-		t.Fatalf("disk used exactly 56%%: selected %v, want [1]", got)
-	}
-	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1}, 57); len(got) != 0 {
-		t.Fatalf("disk used below 57%%: selected %v, want none", got)
+		}}}
+		got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1}, tc.percent)
+		if selected := slices.Equal(got, []needle.VolumeId{1}); selected != tc.want {
+			t.Errorf("total %d free %d at %d%%: selected %v, want %v", tc.total, tc.free, tc.percent, got, tc.want)
+		}
 	}
 }
 

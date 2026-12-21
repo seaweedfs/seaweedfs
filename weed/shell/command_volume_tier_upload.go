@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"sort"
 	"time"
 
@@ -241,7 +242,9 @@ func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []ne
 					continue
 				}
 				used := pd.DiskTotalBytes - min(pd.DiskFreeBytes, pd.DiskTotalBytes)
-				if used*100 < pd.DiskTotalBytes*uint64(maxDiskUsagePercent) {
+				usedHi, usedLo := bits.Mul64(used, 100)
+				markHi, markLo := bits.Mul64(pd.DiskTotalBytes, uint64(maxDiskUsagePercent))
+				if usedHi < markHi || usedHi == markHi && usedLo < markLo {
 					continue
 				}
 				disk := physicalDisk{dn.Id, diskType, pd.DiskId}
