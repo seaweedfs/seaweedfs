@@ -331,11 +331,15 @@ func TestLockedDeleteCommitsUnderIfMatch(t *testing.T) {
 			defer filer.mu.Unlock()
 			require.Len(t, deletes, 1)
 			var kinds []filer_pb.WriteCondition_Kind
+			var etags []string
 			for _, clause := range deletes[0].GetCondition().GetClauses() {
 				kinds = append(kinds, clause.GetKind())
+				if clause.GetKind() == filer_pb.WriteCondition_IF_ETAG_MATCH {
+					etags = append(etags, clause.GetEtags()...)
+				}
 			}
-			require.Subset(t, kinds, []filer_pb.WriteCondition_Kind{filer_pb.WriteCondition_IF_ENTRY_EQUAL})
-			require.Greater(t, len(kinds), 1, "the commit does not carry the ETag: %v", kinds)
+			require.ElementsMatch(t, []filer_pb.WriteCondition_Kind{filer_pb.WriteCondition_IF_ETAG_MATCH, filer_pb.WriteCondition_IF_ENTRY_EQUAL}, kinds)
+			require.Equal(t, []string{`"abc123"`}, etags)
 			require.Nil(t, filer.entries["/buckets/b/p"])
 		})
 	}
