@@ -38,6 +38,15 @@ type hardLinkFiler struct {
 	// beforeCreate, when set, runs once as the next create arrives, under the
 	// lock: another client's change that lands just before it.
 	beforeCreate func()
+	// lookupEntered, when set, runs as a lookup of the name arrives, before
+	// it takes the store's lock.
+	lookupEntered func(ctx context.Context, name string)
+}
+
+func (s *hardLinkFiler) onLookup(entered func(ctx context.Context, name string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lookupEntered = entered
 }
 
 func (s *hardLinkFiler) resolve(name string) *filer_pb.Entry {
@@ -81,6 +90,15 @@ func (s *hardLinkFiler) unlinkBlob(id []byte) {
 }
 
 func (s *hardLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	s.mu.Lock()
+	entered := s.lookupEntered
+	s.mu.Unlock()
+	if entered != nil {
+		entered(ctx, r.Name)
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.deleted && r.Name == s.failName && s.failLookups > 0 {

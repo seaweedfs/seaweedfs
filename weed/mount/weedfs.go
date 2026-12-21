@@ -1557,7 +1557,17 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			// No name left here: the inode gives this one up, as after a
 			// local unlink. A file created at the name later is another
 			// file, and gets an inode and a handle of its own.
-			detached = wfs.inodeToPath.RemovePathOf(inode, filePath)
+			//
+			// The inode was resolved from the name before the wait for the
+			// handle's lock. A flush that held the lock meanwhile may have
+			// found the name gone from the filer and moved the handle to
+			// another name of the file (followRemovedLink), as a rename on
+			// this mount moves it: the delete is then of a name the handle
+			// has left, and the file it publishes is not the one removed.
+			// Marked deleted, its flushes would be skipped and acknowledged.
+			if detached = wfs.inodeToPath.RemovePathOf(inode, filePath); !detached {
+				return
+			}
 			fh.isDeleted = true
 			fh.deleteEpoch++
 			wfs.dropNameLease(fh)

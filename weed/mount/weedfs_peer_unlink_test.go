@@ -4,14 +4,20 @@ package mount
 
 import (
 	"context"
+	"io"
 	"os"
+	"sort"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // peerUnlink removes name on the filer the way another mount does and
@@ -134,6 +140,208 @@ func TestOpenBeforePeerUnlinkEventSkipsAReplacedName(t *testing.T) {
 		in := &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Flags: uint32(os.O_WRONLY)}
 		if code := wfs.Open(make(chan struct{}), in, &fuse.OpenOut{}); code != fuse.Status(syscall.ESTALE) {
 			t.Fatalf("open through a name that holds another file (inode %d, link id %x): %v, want ESTALE", replacement.inode, replacement.hardLinkId, code)
+		}
+	}
+}
+
+// linkChunkStore stands in for the volume servers: it keeps the bytes of the
+// chunks saved through it and reads an entry's content from them.
+type linkChunkStore struct {
+	mu     sync.Mutex
+	bodies map[string][]byte
+}
+
+func (s *linkChunkStore) save(util.FullPath) filer.SaveDataAsChunkFunctionType {
+	return func(reader io.Reader, _ string, offset int64, tsNs int64, _ uint64) (*filer_pb.FileChunk, error) {
+		body, err := io.ReadAll(reader)
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: uint64(len(s.bodies) + 1), Cookie: 1}, Offset: offset, Size: uint64(len(body)), ModifiedTsNs: tsNs}
+		s.bodies[contentFileIdKey(chunk)] = body
+		return chunk, nil
+	}
+}
+
+// read returns the bytes a read of entry takes: each chunk over the older ones.
+func (s *linkChunkStore) read(entry *filer_pb.Entry) string {
+	chunks := append([]*filer_pb.FileChunk{}, entry.GetChunks()...)
+	sort.SliceStable(chunks, func(i, j int) bool { return chunks[i].ModifiedTsNs < chunks[j].ModifiedTsNs })
+	content := make([]byte, filer.FileSize(entry))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range chunks {
+		copy(content[c.Offset:], s.bodies[contentFileIdKey(c)])
+	}
+	return string(content)
+}
+
+// linkedFileRun is the state of one round of the two-mount run: a file of
+// "DATA" x 1024 another process wrote as x and linked to y, both names looked
+// up here, and the file opened for writing by its inode, as an open of y is.
+type linkedFileRun struct {
+	wfs     *WFS
+	fake    *hardLinkFiler
+	volumes *linkChunkStore
+	fh      *FileHandle
+	handle  uint64
+	inode   uint64
+	old     string
+}
+
+func openLinkedFileForWrite(t *testing.T) *linkedFileRun {
+	t.Helper()
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.FilerMountRootPath = "/"
+	wfs.option.ConcurrentWriters = 1
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(1)
+	wfs.openMtimeCache = map[uint64][2]int64{}
+	fake := &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}
+	startFakeFiler(t, wfs, fake)
+	run := &linkedFileRun{wfs: wfs, fake: fake, volumes: &linkChunkStore{bodies: map[string][]byte{}}, old: strings.Repeat("DATA", 1024)}
+	chunk, err := run.volumes.save("/x")(strings.NewReader(run.old), "x", 0, 1, uint64(len(run.old)))
+	if err != nil {
+		t.Fatalf("store the file's chunk: %v", err)
+	}
+	fake.mu.Lock()
+	for _, name := range []string{"x", "y"} {
+		fake.store(&filer_pb.Entry{
+			Name:       name,
+			Chunks:     []*filer_pb.FileChunk{chunk},
+			HardLinkId: []byte("link"), HardLinkCounter: 2,
+			Attributes: &filer_pb.FuseAttributes{Inode: 42, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: uint64(len(run.old)), Crtime: 1, Mtime: 1, Ctime: 1},
+		})
+	}
+	fake.mu.Unlock()
+	run.inode = wfs.inodeToPath.Lookup("/x", 1, false, true, 42, true)
+	wfs.inodeToPath.Lookup("/y", 1, false, true, 42, true)
+
+	in := &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: run.inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Flags: uint32(os.O_WRONLY)}
+	out := &fuse.OpenOut{}
+	if code := wfs.Open(make(chan struct{}), in, out); code != fuse.OK {
+		t.Fatalf("open: %v", code)
+	}
+	run.handle, run.fh = out.Fh, wfs.GetHandle(FileHandleId(out.Fh))
+	t.Cleanup(func() { wfs.ReleaseHandle(FileHandleId(out.Fh)) })
+	run.fh.dirtyPages.randomWriter.(*ChunkedDirtyPages).saveDataAsChunk = run.volumes.save
+	return run
+}
+
+func (r *linkedFileRun) pwrite(t *testing.T, data string, offset uint64) {
+	t.Helper()
+	in := &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: r.inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Fh: r.handle, Offset: offset, Size: uint32(len(data))}
+	if n, code := r.wfs.Write(nil, in, []byte(data)); code != fuse.OK || n != uint32(len(data)) {
+		t.Fatalf("pwrite %q at %d: %d %v", data, offset, n, code)
+	}
+}
+
+func (r *linkedFileRun) fsync() fuse.Status {
+	return r.wfs.Fsync(make(chan struct{}), &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: r.inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Fh: r.handle})
+}
+
+// wantContent checks what a read of name through the filer returns.
+func (r *linkedFileRun) wantContent(t *testing.T, name, want string) {
+	t.Helper()
+	entry := r.fake.stored(name)
+	if entry == nil {
+		t.Fatalf("%s is gone", name)
+	}
+	if got := r.volumes.read(entry); got != want {
+		t.Fatalf("%s holds %.12q... in %d chunks, want %.12q...", name, got, len(entry.Chunks), want)
+	}
+}
+
+// The two-mount run: another mount unlinks x while this one has the file open
+// through y, writes four bytes at offset 0 and fsyncs. The flush is refused at
+// x, which the filer no longer has, and the delete's event arrives while that
+// flush still holds the handle's lock: the event resolved the inode from x and
+// waits for the lock. The flush moves the handle to y. The event then finds
+// the handle off the name it is about, and must leave it alone: marked deleted,
+// the flush's next attempt was skipped as unlinked and fsync returned success
+// with nothing stored.
+func TestFsyncDuringPeerUnlinkEventStoresTheWrite(t *testing.T) {
+	run := openLinkedFileForWrite(t)
+	wfs, fake := run.wfs, run.fake
+	event := peerDelete(t, fake, "x")
+	run.pwrite(t, "WWWW", 0)
+
+	// The first read of x is the refused flush asking what the name holds,
+	// under the handle's lock.
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var enter, release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(resume) }) })
+	fake.onLookup(func(_ context.Context, name string) {
+		if name == "x" {
+			enter.Do(func() {
+				close(entered)
+				<-resume
+			})
+		}
+	})
+	synced := make(chan fuse.Status, 1)
+	go func() { synced <- run.fsync() }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the flush never asked the filer what x holds")
+	}
+	applied := make(chan error, 1)
+	go func() {
+		applied <- wfs.metaCache.ApplyMetadataResponse(context.Background(), event, meta_cache.SubscriberMetadataResponseApplyOptions)
+	}()
+	waitAttributeReadFrame(t, "invalidateOpenFileHandle", "AcquireLock")
+	release.Do(func() { close(resume) })
+	code := <-synced
+	if err := <-applied; err != nil {
+		t.Fatalf("apply peer event: %v", err)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
+
+	want := "WWWW" + run.old[4:]
+	if code != fuse.OK {
+		// Not acknowledged is allowed, acknowledged and not stored is not;
+		// with y known here the write is expected to reach it.
+		t.Fatalf("fsync after the peer unlinked x: %v", code)
+	}
+	run.wantContent(t, "y", want)
+	if fake.stored("x") != nil {
+		t.Fatal("the flush recreated x")
+	}
+	if wfs.handleDeleted(run.fh) {
+		t.Fatal("the event of the peer's unlink of x marked the handle on y deleted")
+	}
+
+	// The descriptor keeps writing through y, and close stores it.
+	run.pwrite(t, "ZZZZ", 4)
+	flush := &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: run.inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Fh: run.handle}
+	if code := wfs.Flush(make(chan struct{}), flush); code != fuse.OK {
+		t.Fatalf("close: %v", code)
+	}
+	run.wantContent(t, "y", "WWWWZZZZ"+run.old[8:])
+}
+
+// The file loses its last name known here between the refusal at the removed
+// name and the attempt through the other one. That attempt stores nothing, so
+// the refused flush is not acknowledged.
+func TestFlushRefusedAtRemovedNameThenUnlinkedIsNotAcknowledged(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	peerDelete(t, fake, "tmp")
+	table := wfs.metadataPublicationTable()
+	held := table.AcquireLock("test", "/final", util.SharedLock)
+	done := make(chan fuse.Status, 1)
+	go func() { done <- appendAndFlush(t, wfs, fh, 2) }()
+	waitForPublicationWaiter(t, table, "/final")
+	unlinkInRoot(t, wfs, "final")
+	table.ReleaseLock("/final", held)
+	if code := <-done; code == fuse.OK {
+		t.Fatal("a flush refused at the removed name and skipped at the unlinked one was acknowledged")
+	}
+	for _, name := range []string{"tmp", "final"} {
+		if fake.stored(name) != nil {
+			t.Fatalf("the flush recreated %s", name)
 		}
 	}
 }
