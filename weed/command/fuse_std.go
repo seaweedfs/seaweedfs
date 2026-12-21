@@ -281,6 +281,12 @@ func runFuse(cmd *Command, args []string) bool {
 			} else {
 				panic(fmt.Errorf("readRetryTime: %s", err))
 			}
+		case "retryTimeLimit":
+			if parsed, err := time.ParseDuration(parameter.value); err == nil {
+				mountRetryTimeLimit = &parsed
+			} else {
+				panic(fmt.Errorf("retryTimeLimit: %s", err))
+			}
 		case "fusermount.path":
 			fusermountPath = parameter.value
 		case "config_dir":

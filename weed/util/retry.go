@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -16,7 +17,111 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// RetryWaitTime is the longest wait between two attempts of a retry loop.
 var RetryWaitTime = 6 * time.Second
+
+// RetryTotalTime bounds Retry, MultiRetry, RetryOnError and the chunk reads in
+// util/http by time instead of by attempt count: they keep retrying a
+// retryable error, waiting at most RetryWaitTime between attempts, until the
+// next attempt would start more than RetryTotalTime after the first. A
+// program behind a mount then rides out an overloaded cluster instead of
+// getting an I/O error after a few seconds. Zero keeps the attempt count.
+var RetryTotalTime time.Duration
+
+// retryNow and retrySleep let tests drive the bounded loops without waiting.
+var (
+	retryNow   = time.Now
+	retrySleep = time.Sleep
+)
+
+// RetryAfterError is an error that carries the delay the server asked for
+// before the next attempt, such as an HTTP Retry-After.
+type RetryAfterError interface {
+	RetryAfter() time.Duration
+}
+
+// ParseRetryAfter reads a Retry-After header in its delay-seconds form. An
+// HTTP date, a value that is not a positive number of seconds, or a missing
+// header gives 0.
+func ParseRetryAfter(value string) time.Duration {
+	seconds, err := strconv.ParseInt(strings.TrimSpace(value), 10, 32)
+	if err != nil || seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// suggestedRetryDelay is the delay err says the server asked for: an HTTP
+// Retry-After or a gRPC RetryInfo, else 0.
+func suggestedRetryDelay(err error) time.Duration {
+	var hinted RetryAfterError
+	if errors.As(err, &hinted) {
+		return hinted.RetryAfter()
+	}
+	if delay, ok := serverRetryDelay(err); ok {
+		return delay
+	}
+	return 0
+}
+
+// RetryBackoff paces a bounded retry loop, the one decision Retry,
+// MultiRetry, RetryOnError and the chunk reads in util/http share:
+//
+//	for b := NewRetryBackoff(); b.Retrying(); {
+//		if err = job(); err == nil || !retryable(err) {
+//			break
+//		}
+//		wait, ok := b.Next(err)
+//		if !ok {
+//			break
+//		}
+//		sleep(wait)
+//	}
+//
+// With RetryTotalTime zero, the wait grows by half from 1s and the loop stops
+// once it reaches RetryWaitTime: five attempts at the default 6s. With
+// RetryTotalTime set, the wait grows the same way up to RetryWaitTime, is at
+// least what the server asked for, and Next refuses the wait that would start
+// the next attempt past the budget.
+type RetryBackoff struct {
+	start  time.Time
+	wait   time.Duration
+	budget time.Duration
+}
+
+func NewRetryBackoff() *RetryBackoff {
+	return &RetryBackoff{start: retryNow(), wait: time.Second, budget: RetryTotalTime}
+}
+
+// Retrying reports whether the loop may make another attempt. Only the
+// attempt-count mode stops here; a time budget stops in Next.
+func (b *RetryBackoff) Retrying() bool {
+	return b.budget > 0 || b.wait < RetryWaitTime
+}
+
+// WithinAttemptCount reports whether the attempt-count mode would still make
+// another attempt. A failure a time budget must not stretch, such as a chunk
+// that is not there, stops here instead of waiting out the whole budget.
+func (b *RetryBackoff) WithinAttemptCount() bool {
+	return b.wait < RetryWaitTime
+}
+
+// Next returns how long to wait after err before the next attempt and
+// advances the backoff. It returns false when the next attempt would start
+// past the time budget: the loop returns err then.
+func (b *RetryBackoff) Next(err error) (time.Duration, bool) {
+	wait := b.wait
+	b.wait += b.wait / 2
+	if b.budget <= 0 {
+		return wait, true
+	}
+	b.wait = min(b.wait, RetryWaitTime)
+	wait = min(max(wait, suggestedRetryDelay(err)), RetryWaitTime)
+	if retryNow().Sub(b.start)+wait >= b.budget {
+		return 0, false
+	}
+	return wait, true
+}
 
 // ErrLockContended marks a lock acquisition abandoned instead of waited on —
 // the caller already holds other locks and cannot queue without inverting
@@ -115,60 +220,19 @@ func IsTransientError(err error) bool {
 	return IsTransientErrorMessage(err.Error())
 }
 
-func Retry(name string, job func() error) (err error) {
-	waitTime := time.Second
-	hasErr := false
-	for waitTime < RetryWaitTime {
-		err = job()
-		if err == nil {
-			if hasErr {
-				glog.V(0).Infof("retry %s successfully", name)
-			}
-			waitTime = time.Second
-			break
-		}
-		if IsTransientError(err) {
-			hasErr = true
-			glog.V(0).Infof("retry %s: err: %v", name, err)
-		} else {
-			break
-		}
-		time.Sleep(waitTime)
-		waitTime += waitTime / 2
-	}
-	return err
+func Retry(name string, job func() error) error {
+	return RetryOnError(name, IsTransientError, job)
 }
 
-func MultiRetry(name string, errList []string, job func() error) (err error) {
-	waitTime := time.Second
-	hasErr := false
-	for waitTime < RetryWaitTime {
-		err = job()
-		if err == nil {
-			if hasErr {
-				glog.V(0).Infof("retry %s successfully", name)
-			}
-			waitTime = time.Second
-			break
-		}
-		if containErr(err.Error(), errList) {
-			hasErr = true
-			glog.V(0).Infof("retry %s: err: %v", name, err)
-		} else {
-			break
-		}
-		time.Sleep(waitTime)
-		waitTime += waitTime / 2
-	}
-	return err
+func MultiRetry(name string, errList []string, job func() error) error {
+	return RetryOnError(name, func(err error) bool { return containErr(err.Error(), errList) }, job)
 }
 
-// RetryOnError retries job with the same bounded backoff as MultiRetry, but
-// decides retriability with a predicate instead of an error-substring list.
+// RetryOnError retries job while shouldRetry accepts its error, paced by
+// RetryBackoff.
 func RetryOnError(name string, shouldRetry func(error) bool, job func() error) (err error) {
-	waitTime := time.Second
 	hasErr := false
-	for waitTime < RetryWaitTime {
+	for b := NewRetryBackoff(); b.Retrying(); {
 		err = job()
 		if err == nil {
 			if hasErr {
@@ -176,14 +240,16 @@ func RetryOnError(name string, shouldRetry func(error) bool, job func() error) (
 			}
 			break
 		}
-		if shouldRetry(err) {
-			hasErr = true
-			glog.V(0).Infof("retry %s: err: %v", name, err)
-		} else {
+		if !shouldRetry(err) {
 			break
 		}
-		time.Sleep(waitTime)
-		waitTime += waitTime / 2
+		hasErr = true
+		glog.V(0).Infof("retry %s: err: %v", name, err)
+		wait, ok := b.Next(err)
+		if !ok {
+			break
+		}
+		retrySleep(wait)
 	}
 	return err
 }
