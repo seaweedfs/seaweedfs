@@ -28,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/mount_write"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -1028,8 +1029,6 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		case sseKMSKey != nil:
 			// SSE-KMS: Create per-chunk metadata with chunk-specific offsets
 			// Each chunk needs its own metadata with ChunkOffset set for proper IV calculation during decryption
-			chunk.SseType = filer_pb.SSEType_SSE_KMS
-
 			// Create a copy of the SSE-KMS key with chunk-specific offset
 			chunkSSEKey := &SSEKMSKey{
 				KeyID:             sseKMSKey.KeyID,
@@ -1042,36 +1041,21 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			}
 
 			// Serialize per-chunk metadata
-			if chunkMetadata, serErr := SerializeSSEKMSMetadata(chunkSSEKey); serErr == nil {
-				chunk.SseMetadata = chunkMetadata
-			} else {
+			if serErr := s3_sse.StampChunkSSEKMS(chunk, chunkSSEKey); serErr != nil {
 				glog.Errorf("Failed to serialize SSE-KMS metadata for chunk at offset %d: %v", chunk.Offset, serErr)
 			}
 		case sseS3Key != nil:
 			// SSE-S3: Create per-chunk metadata with chunk-specific IVs
 			// Each chunk needs its own IV calculated from the base IV + chunk offset
-			chunk.SseType = filer_pb.SSEType_SSE_S3
-
-			// Calculate chunk-specific IV using base IV and chunk offset
-			chunkIV, _ := calculateIVWithOffset(sseS3Key.IV, chunk.Offset)
-
-			// Create a copy of the SSE-S3 key with chunk-specific IV
-			chunkSSEKey := &SSES3Key{
-				Key:       sseS3Key.Key,
-				KeyID:     sseS3Key.KeyID,
-				Algorithm: sseS3Key.Algorithm,
-				IV:        chunkIV, // Use chunk-specific IV
-			}
+			chunkSSEKey := s3_sse.SSES3ChunkKey(sseS3Key, sseS3Key.IV, chunk.Offset)
 
 			// Only this metadata records the part's random IV, so a chunk
 			// stored without it could not be decrypted.
-			chunkMetadata, serErr := SerializeSSES3Metadata(chunkSSEKey)
-			if serErr != nil {
+			if serErr := s3_sse.StampChunkSSES3(chunk, chunkSSEKey); serErr != nil {
 				glog.Errorf("Failed to serialize SSE-S3 metadata for chunk at offset %d: %v", chunk.Offset, serErr)
 				s3a.deleteOrphanedChunks(context.Background(), chunkResult.FileChunks)
 				return "", s3err.ErrInternalError, SSEResponseMetadata{}
 			}
-			chunk.SseMetadata = chunkMetadata
 		}
 	}
 
@@ -3194,12 +3178,8 @@ func ObjectETag(entry *filer_pb.Entry) string {
 func objectETag(entry *filer_pb.Entry) string {
 	// Try to get ETag from Extended attributes first
 	if etagBytes, hasETag := entry.Extended[s3_constants.ExtETagKey]; hasETag {
-		etag := string(etagBytes)
-		if len(etag) > 0 {
-			if !strings.HasPrefix(etag, "\"") {
-				return "\"" + etag + "\""
-			}
-			return etag
+		if len(etagBytes) > 0 {
+			return quoteETag(string(etagBytes))
 		}
 		// Empty stored ETag — fall through to Md5/chunk-based calculation
 	}

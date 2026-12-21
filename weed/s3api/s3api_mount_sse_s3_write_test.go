@@ -315,15 +315,7 @@ func (f *mountSSES3CollectionFiler) CreateEntry(_ context.Context, _ *filer_pb.C
 }
 
 func TestMountSSES3ZeroByteVerifiesCollection(t *testing.T) {
-	prevKeyManager := globalSSES3KeyManager
-	globalSSES3KeyManager = NewSSES3KeyManager()
-	globalSSES3KeyManager.superKey = make([]byte, 32)
-	for i := range globalSSES3KeyManager.superKey {
-		globalSSES3KeyManager.superKey[i] = byte(i + 1)
-	}
-	t.Cleanup(func() {
-		globalSSES3KeyManager = prevKeyManager
-	})
+	useSSES3KeyManagerForTest(t, testSuperKey(1))
 
 	for _, tc := range []struct {
 		name               string
@@ -610,15 +602,7 @@ func responseETag(h http.Header) string {
 }
 
 func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
-	prevKeyManager := globalSSES3KeyManager
-	globalSSES3KeyManager = NewSSES3KeyManager()
-	globalSSES3KeyManager.superKey = make([]byte, 32)
-	for i := range globalSSES3KeyManager.superKey {
-		globalSSES3KeyManager.superKey[i] = byte(i + 7)
-	}
-	t.Cleanup(func() {
-		globalSSES3KeyManager = prevKeyManager
-	})
+	useSSES3KeyManagerForTest(t, testSuperKey(7))
 
 	vol := startSSES3RoundTripVolume(t)
 	fakeFiler := newSSES3RoundTripFiler(vol, "tenant-a")
@@ -1000,15 +984,15 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		if err != nil || !bytes.Equal(digest.Sum(nil), want[:]) || response.Header.Get(s3_constants.MountSSES3LayoutKey) != "" {
 			t.Fatalf("invalid GET over HTTP: %v", err)
 		}
-		originalKey, err := DeserializeSSES3Metadata(old.Chunks[1].SseMetadata, globalSSES3KeyManager)
+		originalKey, err := DeserializeSSES3Metadata(old.Chunks[1].SseMetadata, GetSSES3KeyManager())
 		if err != nil {
 			t.Fatal(err)
 		}
-		freshKey, err := DeserializeSSES3Metadata(patched.Chunks[1].SseMetadata, globalSSES3KeyManager)
+		freshKey, err := DeserializeSSES3Metadata(patched.Chunks[1].SseMetadata, GetSSES3KeyManager())
 		if err != nil || bytes.Equal(originalKey.Key, freshKey.Key) {
 			t.Fatal("no fresh data key")
 		}
-		second, err := DeserializeSSES3Metadata(patched.Chunks[3].SseMetadata, globalSSES3KeyManager)
+		second, err := DeserializeSSES3Metadata(patched.Chunks[3].SseMetadata, GetSSES3KeyManager())
 		if err != nil || bytes.Equal(freshKey.IV, second.IV) {
 			t.Fatal("overlapping replacement IVs")
 		}

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 
@@ -381,23 +382,13 @@ func completedMultipartChunk(chunk *filer_pb.FileChunk, offset int64, sses3Info 
 
 	// Only parts written before each part got its own random IV can lack the
 	// metadata. Those were encrypted from offset 0 at the upload's base IV, so
-	// a chunk's IV is calculateIVWithOffset(baseIV, chunk.Offset_part_local),
+	// a chunk's IV is CalculateIVWithOffset(baseIV, chunk.Offset_part_local),
 	// with no partNumber term. Parts written since always carry per-chunk
 	// metadata (putToFiler's chunk loop) and return above.
-	chunkIV, _ := calculateIVWithOffset(sses3Info.baseIV, chunk.GetOffset())
-	chunkKey := &SSES3Key{
-		Key:       sses3Info.key.Key,
-		KeyID:     sses3Info.key.KeyID,
-		Algorithm: sses3Info.key.Algorithm,
-		IV:        chunkIV,
-	}
-	chunkMetadata, err := SerializeSSES3Metadata(chunkKey)
-	if err != nil {
+	chunkKey := s3_sse.SSES3ChunkKey(sses3Info.key, sses3Info.baseIV, chunk.GetOffset())
+	if err := s3_sse.StampChunkSSES3(finalChunk, chunkKey); err != nil {
 		return nil, fmt.Errorf("serialize SSE-S3 chunk metadata for %s: %w", chunk.GetFileIdString(), err)
 	}
-
-	finalChunk.SseType = filer_pb.SSEType_SSE_S3
-	finalChunk.SseMetadata = chunkMetadata
 	return finalChunk, nil
 }
 

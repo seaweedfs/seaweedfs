@@ -1,4 +1,4 @@
-package repl_util
+package s3_sse
 
 import (
 	"bytes"
@@ -18,7 +18,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
@@ -128,7 +127,7 @@ func TestDetectSSEType(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := detectSSEType(tt.entry)
+			got, err := DetectSSEType(tt.entry)
 			if tt.wantError {
 				if err == nil {
 					t.Fatalf("expected error, got type %v", got)
@@ -257,7 +256,7 @@ func TestMaybeDecryptContent_MixedExtended_Error(t *testing.T) {
 
 // --- SSE-S3 integration tests ---
 // These tests exercise the full MaybeDecryptReader/MaybeDecryptContent path
-// for SSE-S3: detectSSEType → decryptSSES3 → DeserializeSSES3Metadata →
+// for SSE-S3: DetectSSEType → decryptSSES3 → DeserializeSSES3Metadata →
 // GetSSES3IV → CreateSSES3DecryptedReader. A test KEK is injected via
 // WEED_S3_SSE_KEK env var and a mock filer client.
 
@@ -289,7 +288,7 @@ func setupTestSSES3(t *testing.T) (kek []byte, cleanup func()) {
 	v.AutomaticEnv()
 
 	// Re-initialize the global key manager with the KEK from env
-	km := s3api.GetSSES3KeyManager()
+	km := GetSSES3KeyManager()
 	if err := km.InitializeWithFiler(&testFilerClient{}); err != nil {
 		os.Unsetenv("WEED_S3_SSE_KEK")
 		t.Fatalf("InitializeWithFiler: %v", err)
@@ -309,11 +308,11 @@ func TestMaybeDecryptReader_SSES3(t *testing.T) {
 	plaintext := []byte("SSE-S3 encrypted content for testing round-trip decryption")
 
 	// Generate a DEK and encrypt
-	sseKey, err := s3api.GenerateSSES3Key()
+	sseKey, err := GenerateSSES3Key()
 	if err != nil {
 		t.Fatal(err)
 	}
-	encReader, encIV, err := s3api.CreateSSES3EncryptedReader(bytes.NewReader(plaintext), sseKey)
+	encReader, encIV, err := CreateSSES3EncryptedReader(bytes.NewReader(plaintext), sseKey)
 	if err != nil {
 		t.Fatalf("encrypt: %v", err)
 	}
@@ -325,7 +324,7 @@ func TestMaybeDecryptReader_SSES3(t *testing.T) {
 	// Build serialized SSE-S3 metadata (uses the global key manager to
 	// envelope-encrypt the DEK with the test KEK)
 	sseKey.IV = encIV
-	metadataBytes, err := s3api.SerializeSSES3Metadata(sseKey)
+	metadataBytes, err := SerializeSSES3Metadata(sseKey)
 	if err != nil {
 		t.Fatalf("serialize metadata: %v", err)
 	}
@@ -355,11 +354,11 @@ func TestMaybeDecryptReader_SSES3ChunksWithOwnKeys(t *testing.T) {
 	defer cleanup()
 
 	encryptChunk := func(plaintext []byte, offset int64) (*filer_pb.FileChunk, []byte) {
-		sseKey, err := s3api.GenerateSSES3Key()
+		sseKey, err := GenerateSSES3Key()
 		if err != nil {
 			t.Fatal(err)
 		}
-		encReader, encIV, err := s3api.CreateSSES3EncryptedReader(bytes.NewReader(plaintext), sseKey)
+		encReader, encIV, err := CreateSSES3EncryptedReader(bytes.NewReader(plaintext), sseKey)
 		if err != nil {
 			t.Fatalf("encrypt: %v", err)
 		}
@@ -368,7 +367,7 @@ func TestMaybeDecryptReader_SSES3ChunksWithOwnKeys(t *testing.T) {
 			t.Fatalf("read ciphertext: %v", err)
 		}
 		sseKey.IV = encIV
-		metadata, err := s3api.SerializeSSES3Metadata(sseKey)
+		metadata, err := SerializeSSES3Metadata(sseKey)
 		if err != nil {
 			t.Fatalf("serialize metadata: %v", err)
 		}
@@ -463,11 +462,11 @@ func TestMaybeDecryptContent_SSES3(t *testing.T) {
 	plaintext := []byte("inline SSE-S3 content")
 
 	// Generate a DEK and encrypt inline content
-	sseKey, err := s3api.GenerateSSES3Key()
+	sseKey, err := GenerateSSES3Key()
 	if err != nil {
 		t.Fatal(err)
 	}
-	encReader, encIV, err := s3api.CreateSSES3EncryptedReader(bytes.NewReader(plaintext), sseKey)
+	encReader, encIV, err := CreateSSES3EncryptedReader(bytes.NewReader(plaintext), sseKey)
 	if err != nil {
 		t.Fatalf("encrypt: %v", err)
 	}
@@ -477,7 +476,7 @@ func TestMaybeDecryptContent_SSES3(t *testing.T) {
 	}
 
 	sseKey.IV = encIV
-	metadataBytes, err := s3api.SerializeSSES3Metadata(sseKey)
+	metadataBytes, err := SerializeSSES3Metadata(sseKey)
 	if err != nil {
 		t.Fatalf("serialize metadata: %v", err)
 	}
@@ -558,7 +557,7 @@ func TestMaybeDecryptReader_SSEKMS(t *testing.T) {
 	defer kms.SetGlobalKMSProvider(nil)
 
 	// Build serialized KMS metadata
-	kmsMetadata := s3api.SSEKMSMetadata{
+	kmsMetadata := SSEKMSMetadata{
 		Algorithm:        s3_constants.SSEAlgorithmKMS,
 		KeyID:            keyID,
 		EncryptedDataKey: base64.StdEncoding.EncodeToString(encryptedDEK),
@@ -616,7 +615,7 @@ func TestMaybeDecryptContent_SSEKMS(t *testing.T) {
 	})
 	defer kms.SetGlobalKMSProvider(nil)
 
-	kmsMetadata := s3api.SSEKMSMetadata{
+	kmsMetadata := SSEKMSMetadata{
 		Algorithm:        s3_constants.SSEAlgorithmKMS,
 		KeyID:            keyID,
 		EncryptedDataKey: base64.StdEncoding.EncodeToString([]byte("fake-encrypted-dek")),
@@ -639,38 +638,5 @@ func TestMaybeDecryptContent_SSEKMS(t *testing.T) {
 	}
 	if !bytes.Equal(result, plaintext) {
 		t.Errorf("SSE-KMS round-trip failed: got %q, want %q", result, plaintext)
-	}
-}
-
-func TestSkipRemoteOnly(t *testing.T) {
-	remote := func(extended map[string][]byte) *filer_pb.Entry {
-		return &filer_pb.Entry{RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4}, Extended: extended}
-	}
-	tests := []struct {
-		name     string
-		entry    *filer_pb.Entry
-		wantSkip bool
-		wantErr  bool
-	}{
-		{name: "remote-only", entry: remote(nil), wantSkip: true},
-		{name: "remote-only SSE-S3", entry: remote(map[string][]byte{s3_constants.SeaweedFSSSES3Key: {0x01}}), wantSkip: true},
-		{name: "remote-only SSE-C", entry: remote(map[string][]byte{s3_constants.SeaweedFSSSEIV: {0x01}}), wantErr: true},
-		{name: "remote-only conflicting SSE", entry: remote(map[string][]byte{
-			s3_constants.SeaweedFSSSES3Key: {0x01},
-			s3_constants.SeaweedFSSSEIV:    {0x01},
-		}), wantErr: true},
-		{name: "cached", entry: &filer_pb.Entry{
-			RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4},
-			Chunks:      []*filer_pb.FileChunk{{FileId: "1,aa", Size: 4}},
-		}},
-		{name: "inline", entry: &filer_pb.Entry{RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4}, Content: []byte("data")}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			skip, err := SkipRemoteOnly("file", tt.entry)
-			if skip != tt.wantSkip || (err != nil) != tt.wantErr {
-				t.Fatalf("got skip=%v err=%v, want skip=%v err=%v", skip, err, tt.wantSkip, tt.wantErr)
-			}
-		})
 	}
 }

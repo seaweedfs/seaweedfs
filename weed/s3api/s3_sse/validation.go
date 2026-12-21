@@ -1,4 +1,4 @@
-package s3api
+package s3_sse
 
 import (
 	"crypto/hmac"
@@ -33,10 +33,10 @@ func init() {
 	}
 }
 
-// SetRequireKeyCommitment toggles strict-commitment enforcement at runtime.
-// Used by tests and by future config-reload code paths.
-func SetRequireKeyCommitment(require bool) {
-	requireKeyCommitment.Store(require)
+// SetRequireKeyCommitment toggles strict-commitment enforcement at runtime
+// and returns the previous setting.
+func SetRequireKeyCommitment(require bool) bool {
+	return requireKeyCommitment.Swap(require)
 }
 
 // ComputeKeyCommitment computes an HMAC-SHA256 key commitment over the
@@ -78,13 +78,13 @@ func VerifyKeyCommitment(key []byte, iv []byte, algorithm string, commitment []b
 	return nil
 }
 
-// isValidKMSKeyID performs basic validation of KMS key identifiers.
+// IsValidKMSKeyID performs basic validation of KMS key identifiers.
 // Following Minio's approach: be permissive and accept any reasonable key format.
 // Only reject keys with leading/trailing spaces or other obvious issues.
 //
 // This function is used across multiple S3 API handlers to ensure consistent
 // validation of KMS key IDs in various contexts (bucket encryption, object operations, etc.).
-func isValidKMSKeyID(keyID string) bool {
+func IsValidKMSKeyID(keyID string) bool {
 	// Reject empty keys
 	if keyID == "" {
 		return false

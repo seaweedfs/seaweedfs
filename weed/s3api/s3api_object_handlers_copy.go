@@ -28,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -2593,14 +2594,9 @@ func (s3a *S3ApiServer) copyMultipartSSEKMSChunk(chunk *filer_pb.FileChunk, sour
 		// For copy operations, reset chunk offset to 0 (similar to SSE-C approach)
 		// The copied chunks form a new object structure independent of original part boundaries
 		destSSEKey.ChunkOffset = 0
-		kmsMetadata, err := SerializeSSEKMSMetadata(destSSEKey)
-		if err != nil {
+		if err := s3_sse.StampChunkSSEKMS(dstChunk, destSSEKey); err != nil {
 			return nil, fmt.Errorf("serialize SSE-KMS metadata: %w", err)
 		}
-
-		// Set the SSE type and metadata on destination chunk (unified approach)
-		dstChunk.SseType = filer_pb.SSEType_SSE_KMS
-		dstChunk.SseMetadata = kmsMetadata
 
 		glog.V(4).Infof("Re-encrypted multipart SSE-KMS chunk: %d bytes → %d bytes", originalSize, len(finalData))
 	}
@@ -3108,13 +3104,9 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 
 		// Create per-chunk SSE-KMS metadata (offset=0 for cross-encryption copies)
 		destSSEKey.ChunkOffset = 0
-		kmsMetadata, err := SerializeSSEKMSMetadata(destSSEKey)
-		if err != nil {
+		if err := s3_sse.StampChunkSSEKMS(dstChunk, destSSEKey); err != nil {
 			return nil, fmt.Errorf("serialize SSE-KMS metadata: %w", err)
 		}
-
-		dstChunk.SseType = filer_pb.SSEType_SSE_KMS
-		dstChunk.SseMetadata = kmsMetadata
 
 		glog.V(4).Infof("Re-encrypted chunk with SSE-KMS")
 
@@ -3138,13 +3130,9 @@ func (s3a *S3ApiServer) copyCrossEncryptionChunk(chunk *filer_pb.FileChunk, sour
 			Algorithm: destSSES3Key.Algorithm,
 			IV:        iv,
 		}
-		sses3Metadata, err := SerializeSSES3Metadata(chunkSSEKey)
-		if err != nil {
+		if err := s3_sse.StampChunkSSES3(dstChunk, chunkSSEKey); err != nil {
 			return nil, fmt.Errorf("serialize SSE-S3 metadata: %w", err)
 		}
-
-		dstChunk.SseType = filer_pb.SSEType_SSE_S3
-		dstChunk.SseMetadata = sses3Metadata
 
 		glog.V(4).Infof("Re-encrypted chunk with SSE-S3")
 	}
@@ -3726,12 +3714,9 @@ func (s3a *S3ApiServer) copyChunkWithSSEKMSReencryption(chunk *filer_pb.FileChun
 		// chunk.Offset/16 blocks past the position the encryption was at,
 		// producing deterministic garbage on chunks whose chunk.Offset > 0.
 		destSSEKey.ChunkOffset = 0
-		kmsMetadata, metaErr := SerializeSSEKMSMetadata(destSSEKey)
-		if metaErr != nil {
+		if metaErr := s3_sse.StampChunkSSEKMS(dstChunk, destSSEKey); metaErr != nil {
 			return nil, fmt.Errorf("serialize SSE-KMS chunk metadata: %w", metaErr)
 		}
-		dstChunk.SseType = filer_pb.SSEType_SSE_KMS
-		dstChunk.SseMetadata = kmsMetadata
 	}
 
 	// Upload the processed data

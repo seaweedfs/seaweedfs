@@ -125,10 +125,7 @@ func TestGetObjectServesSparseEntryAsZeros(t *testing.T) {
 	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
 	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
 
-	km := GetSSES3KeyManager()
-	oldSuperKey := km.superKey
-	km.superKey = make([]byte, 32)
-	t.Cleanup(func() { km.superKey = oldSuperKey })
+	setSSES3SuperKeyForTest(t, make([]byte, 32))
 	ssecKey := GenerateTestSSECKey(1)
 	withSSEC := map[string]bool{"sparse": false, "cut": false, "sse-s3": false, "sse-c": true}
 	for _, object := range []string{"sse-s3", "sse-c"} {

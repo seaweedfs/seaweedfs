@@ -374,9 +374,7 @@ type dropKeyAtEOF struct {
 func (d *dropKeyAtEOF) Read(p []byte) (int, error) {
 	n, err := d.Reader.Read(p)
 	if err == io.EOF {
-		d.keyManager.mu.Lock()
-		d.keyManager.superKey = nil
-		d.keyManager.mu.Unlock()
+		d.keyManager.SetSuperKeyForTest(nil)
 	}
 	return n, err
 }

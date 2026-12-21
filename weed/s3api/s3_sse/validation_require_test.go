@@ -1,4 +1,4 @@
-package s3api
+package s3_sse
 
 import "testing"
 
@@ -95,7 +95,9 @@ func TestSetRequireKeyCommitment(t *testing.T) {
 	if !requireKeyCommitment.Load() {
 		t.Fatal("SetRequireKeyCommitment(true) did not propagate to the atomic")
 	}
-	SetRequireKeyCommitment(false)
+	if !SetRequireKeyCommitment(false) {
+		t.Fatal("SetRequireKeyCommitment(false) did not return the previous setting")
+	}
 	if requireKeyCommitment.Load() {
 		t.Fatal("SetRequireKeyCommitment(false) did not propagate to the atomic")
 	}

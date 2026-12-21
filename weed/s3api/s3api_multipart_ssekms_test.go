@@ -254,9 +254,8 @@ func TestBuildMultipartSSEKMSReader_SortsByOffset(t *testing.T) {
 func TestPutToFilerSSEKMSChunksCarryKeyCommitment(t *testing.T) {
 	kmsKey := SetupTestKMS(t)
 	defer kmsKey.Cleanup()
-	prev := requireKeyCommitment.Load()
-	t.Cleanup(func() { requireKeyCommitment.Store(prev) })
-	requireKeyCommitment.Store(true)
+	prev := SetRequireKeyCommitment(true)
+	t.Cleanup(func() { SetRequireKeyCommitment(prev) })
 
 	filerImpl := &ambiguousPutFiler{
 		volume:  startFakeVolumeServer(t),
