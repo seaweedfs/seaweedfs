@@ -170,6 +170,25 @@ func TestVolumeServerHandlersAnswerUnderMemoryPressureBeforeTouchingTheStore(t *
 	require.Equal(t, http.StatusUnauthorized, w.Code)
 }
 
+// A read's JWT is checked before the read waits out the pressure, with or
+// without a download limit: a read without a valid one gets its 401 at once,
+// not a 503 after the wait.
+func TestVolumeServerAnswersAReadWithoutAValidJwtWith401UnderMemoryPressure(t *testing.T) {
+	shortReadWait(t, 30*time.Second)
+	underMemoryPressure(t)
+	for _, downloadLimit := range []int64{0, 64 << 20} {
+		vs := &VolumeServer{
+			guard:                   security.NewGuard(nil, "", 0, "read-key", 0, "", ""),
+			concurrentDownloadLimit: downloadLimit,
+		}
+		start := time.Now()
+		w := httptest.NewRecorder()
+		vs.handleGetRequest(w, httptest.NewRequest(http.MethodGet, "/1,0123456789abcdef", nil))
+		require.Equal(t, http.StatusUnauthorized, w.Code, "download limit %d", downloadLimit)
+		require.Less(t, time.Since(start), 5*time.Second, "download limit %d: the read waited", downloadLimit)
+	}
+}
+
 // A chunk upload through the filer's proxy (?proxyChunkId) is refused like
 // any other upload; a chunk read through it is not. The fid is malformed, so
 // a request that reaches the proxy is answered 400 by its fid check.
