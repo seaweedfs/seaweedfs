@@ -284,19 +284,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			// The name may hold the link: the next lookup asks the filer.
 			wfs.inodeToPath.InvalidateChildrenCache(newParentPath)
 		} else {
-			// Rollback: restore original HardLinkId/Counter on the source entry
-			oldEntry.HardLinkId = origHardLinkId
-			oldEntry.HardLinkCounter = origHardLinkCounter
-			rollbackReq := &filer_pb.UpdateEntryRequest{
-				Directory:  oldParentPath,
-				Entry:      oldEntry,
-				Signatures: []int32{wfs.signature},
-			}
-			if rollbackResp, rollbackErr := wfs.streamUpdateEntry(context.Background(), rollbackReq); rollbackErr != nil {
-				glog.Warningf("link rollback %s: %v", oldEntryPath, rollbackErr)
-			} else {
-				wfs.applyLinkSourceUpdate(oldParentPath, rollbackReq.Entry, rollbackResp)
-			}
+			wfs.rollbackLinkSource(oldParentPath, oldEntryPath, oldEntry, origHardLinkId, origHardLinkCounter)
 		}
 		if err == nil {
 			if stored := createEvent.GetEventNotification().GetNewEntry(); stored != nil {
@@ -362,6 +350,33 @@ func (wfs *WFS) applyLinkSourceUpdate(dir string, entry *filer_pb.Entry, resp *f
 		glog.Warningf("link %s: best-effort metadata apply failed: %v", util.NewFullPath(dir, entry.GetName()), err)
 		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
 	}
+}
+
+// rollbackLinkSource puts the source's link id and count back after the
+// create of the new name failed. Only those change, over the entry the filer
+// holds now and on condition that it still holds it, so a write that reached
+// the file since the source update stays. A link or unlink of the file since
+// then leaves the count as it is: too high keeps the data.
+func (wfs *WFS) rollbackLinkSource(dir string, path util.FullPath, linked *filer_pb.Entry, hardLinkId []byte, counter int32) {
+	stored, _, _, err := filer_pb.GetEntry(context.Background(), wfs, path)
+	if err != nil || stored == nil || !bytes.Equal(stored.HardLinkId, linked.HardLinkId) || stored.HardLinkCounter != linked.HardLinkCounter {
+		glog.Warningf("link rollback %s: the source changed since the link, its count stays: %v", path, err)
+		return
+	}
+	expected := proto.Clone(stored).(*filer_pb.Entry)
+	stored.HardLinkId, stored.HardLinkCounter = hardLinkId, counter
+	request := &filer_pb.UpdateEntryRequest{
+		Directory:  dir,
+		Entry:      stored,
+		Signatures: []int32{wfs.signature},
+		Condition:  &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}}},
+	}
+	resp, err := wfs.streamUpdateEntry(context.Background(), request)
+	if err != nil {
+		glog.Warningf("link rollback %s: %v", path, err)
+		return
+	}
+	wfs.applyLinkSourceUpdate(dir, stored, resp)
 }
 
 // storedLink reads path back after the create of a hard link there, a name

@@ -164,6 +164,31 @@ func TestLinkToANameAPeerLinkedTheFileToFails(t *testing.T) {
 	}
 }
 
+// The link is refused over a name another mount linked the file to, and a
+// write to the file lands between the link's count update and its rollback.
+// The rollback puts back the count only: the write stays.
+func TestRefusedLinkRollbackKeepsAPeerWrite(t *testing.T) {
+	wfs, fake, _, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	fake.mu.Lock()
+	peer := fake.resolve("tmp")
+	peer.Name = "third"
+	peer.HardLinkCounter++
+	fake.store(peer)
+	fake.beforeCreate = func() {
+		blob := fake.blobs[string(peer.HardLinkId)]
+		blob.Chunks = append(blob.Chunks, linkHandleChunk(7, 100))
+		blob.Attributes.FileSize = 200
+	}
+	fake.mu.Unlock()
+
+	in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
+	if code := wfs.Link(make(chan struct{}), in, "third", &fuse.EntryOut{}); code != fuse.Status(syscall.EEXIST) {
+		t.Fatalf("link to a name another mount linked the file to: %v, want EEXIST", code)
+	}
+	wantStored(t, fake, "tmp", 2, 3)
+}
+
 // Another mount removes one of the two names of a file open here. The handle
 // keeps publishing through the other name, over the link count and ctime the
 // filer stored there, and the removed name stays removed.

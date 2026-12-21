@@ -35,6 +35,9 @@ type hardLinkFiler struct {
 	// deleteEntered, when set, is closed as a delete arrives, which then
 	// waits for deleteRelease.
 	deleteEntered, deleteRelease chan struct{}
+	// beforeCreate, when set, runs once as the next create arrives, under the
+	// lock: another client's change that lands just before it.
+	beforeCreate func()
 }
 
 func (s *hardLinkFiler) resolve(name string) *filer_pb.Entry {
@@ -94,26 +97,16 @@ func (s *hardLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.Lo
 func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if before := s.beforeCreate; before != nil {
+		s.beforeCreate = nil
+		before()
+	}
 	current := s.resolve(r.Entry.Name)
 	if r.OExcl && current != nil {
 		return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrEntryAlreadyExists.Error(), ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
 	}
-	for _, c := range r.GetCondition().GetClauses() {
-		matches := false
-		switch c.Kind {
-		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
-			expected := proto.Clone(c.ExpectedEntry).(*filer_pb.Entry)
-			filer_pb.BeforeEntrySerialization(expected.Chunks)
-			if current != nil {
-				filer_pb.BeforeEntrySerialization(current.Chunks)
-			}
-			matches = current != nil && proto.Equal(expected, current)
-		case filer_pb.WriteCondition_IF_NOT_EXISTS:
-			matches = current == nil
-		}
-		if !matches {
-			return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
-		}
+	if !conditionHolds(r.GetCondition(), current) {
+		return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
 	}
 	stored := s.store(r.Entry)
 	return &filer_pb.CreateEntryResponse{LogTsNs: stored.CommitTsNs, MetadataEvent: &filer_pb.SubscribeMetadataResponse{
@@ -130,12 +123,36 @@ func (s *hardLinkFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntry
 	if current == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
+	if !conditionHolds(r.GetCondition(), current) {
+		return nil, status.Error(codes.FailedPrecondition, filer_pb.ErrPreconditionFailed.Error())
+	}
 	stored := s.store(r.Entry)
 	return &filer_pb.UpdateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 		Directory:         r.Directory,
 		TsNs:              stored.CommitTsNs,
 		EventNotification: &filer_pb.EventNotification{OldEntry: current, NewEntry: stored, NewParentPath: r.Directory},
 	}}, nil
+}
+
+func conditionHolds(condition *filer_pb.WriteCondition, current *filer_pb.Entry) bool {
+	for _, c := range condition.GetClauses() {
+		matches := false
+		switch c.Kind {
+		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
+			expected := proto.Clone(c.ExpectedEntry).(*filer_pb.Entry)
+			filer_pb.BeforeEntrySerialization(expected.Chunks)
+			if current != nil {
+				filer_pb.BeforeEntrySerialization(current.Chunks)
+			}
+			matches = current != nil && proto.Equal(expected, current)
+		case filer_pb.WriteCondition_IF_NOT_EXISTS:
+			matches = current == nil
+		}
+		if !matches {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *hardLinkFiler) DeleteEntry(ctx context.Context, r *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
