@@ -198,19 +198,26 @@ func (v *Volume) ReadNeedleHeader(id NeedleId, readDeleted bool) (*needle.Needle
 		size = -size
 	}
 	offset := nv.Offset.ToActualOffset()
-	n, _, _, err := needle.ReadNeedleHeader(v.DataBackend, v.Version(), offset)
+	n, err := v.readNeedleHeaderAt(offset, size)
+	if err == needle.ErrorSizeMismatch && OffsetSize == 4 {
+		n, err = v.readNeedleHeaderAt(offset+int64(MaxPossibleVolumeSize), size)
+	}
 	if err != nil {
+		v.checkReadWriteError(err)
 		return nil, err
 	}
-	if (n.Id != id || n.Size != size) && OffsetSize == 4 {
-		if wrapped, _, _, wrappedErr := needle.ReadNeedleHeader(v.DataBackend, v.Version(), offset+int64(MaxPossibleVolumeSize)); wrappedErr == nil {
-			n = wrapped
-		}
-	}
-	if n.Id != id || n.Size != size {
+	if n.Id != id {
 		return nil, ErrorNotFound
 	}
 	return n, nil
+}
+
+func (v *Volume) readNeedleHeaderAt(offset int64, size Size) (*needle.Needle, error) {
+	n, _, _, err := needle.ReadNeedleHeader(v.DataBackend, v.Version(), offset)
+	if err == nil && n.Size != size {
+		err = needle.ErrorSizeMismatch
+	}
+	return n, err
 }
 
 // NoteMetaOnlySuccess records a request that ended at the metadata read
