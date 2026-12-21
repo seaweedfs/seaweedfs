@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -360,4 +361,35 @@ func TestReadDirCountsAnUnrecordedOffsetFromTheFirstChild(t *testing.T) {
 	d.beforeRequest()
 	rest, _ := readDirOn(t, d.wfs, d.dir, dhid, offsets[told], 64, 0)
 	d.requireUntouchedOnce(t, append(listed[:told+1:told+1], rest...))
+}
+
+// A whole batch of expired children between a handle's position and the next
+// live one does not end the listing there: an empty reply would.
+func TestReadDirResumesPastABatchOfExpiredChildren(t *testing.T) {
+	dir := util.FullPath("/d")
+	var expired []string
+	for i := 0; i < 2*batchSize; i++ {
+		expired = append(expired, fmt.Sprintf("m%05d", i))
+	}
+	wfs := newPagingWFS(t, dir, expired, 30)
+	now := time.Now()
+	for _, name := range []string{"a", "z"} {
+		child := dir.Child(name)
+		if err := wfs.metaCache.InsertEntry(context.Background(), &filer.Entry{
+			FullPath: child,
+			Attr:     filer.Attr{Mode: 0o644, Mtime: now, Crtime: now, FileSize: 1, Inode: child.AsInode(now.Unix())},
+		}, 0); err != nil {
+			t.Fatalf("insert %s: %v", name, err)
+		}
+	}
+
+	first, _ := wfs.AcquireDirectoryHandle()
+	listed, offsets := readDirOn(t, wfs, dir, first, 0, 64, 0)
+	wfs.ReleaseDirectoryHandle(first)
+	requireListing(t, listed, []string{"a", "z"})
+
+	second, _ := wfs.AcquireDirectoryHandle()
+	defer wfs.ReleaseDirectoryHandle(second)
+	rest, _ := readDirOn(t, wfs, dir, second, offsets[0], 64, 0)
+	requireListing(t, rest, []string{"z"})
 }

@@ -438,26 +438,35 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 			glog.V(1).Infof("refresh %s sections: %v", dirPath, err)
 		}
 
-		bufferFull := false
-		storeLastName, loadErr := wfs.metaCache.ListDirectoryEntries(listingCtx, dirPath, lastEntryName, false, int64(batchSize), func(entry *filer.Entry) (bool, error) {
-			currentIndex := int64(len(dh.entryStream))
-			dh.entryStream = append(dh.entryStream, entry)
-			if !processEachEntryFn(entry, currentIndex) {
-				bufferFull = true
-				return false, nil
+		// A batch the store filled with expired entries only adds nothing, and
+		// a reply left empty ends the listing in the kernel: list the next one.
+		for {
+			streamLen := len(dh.entryStream)
+			bufferFull := false
+			storeLastName, loadErr := wfs.metaCache.ListDirectoryEntries(listingCtx, dirPath, lastEntryName, false, int64(batchSize), func(entry *filer.Entry) (bool, error) {
+				currentIndex := int64(len(dh.entryStream))
+				dh.entryStream = append(dh.entryStream, entry)
+				if !processEachEntryFn(entry, currentIndex) {
+					bufferFull = true
+					return false, nil
+				}
+				return true, nil
+			})
+			if loadErr != nil {
+				return dirReadStatus(ctx, loadErr, "list meta cache: %v", loadErr)
 			}
-			return true, nil
-		})
-		if loadErr != nil {
-			return dirReadStatus(ctx, loadErr, "list meta cache: %v", loadErr)
-		}
-		dh.lastListedName = storeLastName
+			dh.lastListedName = storeLastName
 
-		// The store reaching nothing is the only sound end-of-directory signal:
-		// a batch can come back short because entries expired, not because the
-		// directory ran out.
-		if !bufferFull && storeLastName == "" {
-			dh.isFinished = true
+			// The store reaching nothing is the only sound end-of-directory signal:
+			// a batch can come back short because entries expired, not because the
+			// directory ran out.
+			if !bufferFull && storeLastName == "" {
+				dh.isFinished = true
+			}
+			if storeLastName == "" || len(dh.entryStream) > streamLen {
+				break
+			}
+			lastEntryName = storeLastName
 		}
 	}
 
