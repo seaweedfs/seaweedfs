@@ -16,6 +16,9 @@ import (
 // is as slow again: without the bound the chunk waits for both assigns, with it
 // the chunk ends at its deadline and says so.
 func TestChunkTimeoutBoundsAChunksAssignsAndWrites(t *testing.T) {
+	// A 4 KiB chunk's write then needs a few milliseconds at the minimum body
+	// rate, well inside every bound below.
+	setUploadBodyMinWait(t, 0)
 	const assignTakes = 200 * time.Millisecond
 	for _, tc := range []struct {
 		name         string
@@ -84,6 +87,59 @@ func TestChunkTimeoutBoundsAChunksAssignsAndWrites(t *testing.T) {
 				if elapsed < 2*assignTakes {
 					t.Errorf("unbounded chunk ended after %v, before its second assign could", elapsed)
 				}
+			}
+		})
+	}
+}
+
+// The chunk bound stops one chunk's waits adding up; it must not cut a write
+// the body deadline still allows. A chunk whose write alone needs longer than
+// ChunkTimeout at the minimum body rate (a large -maxMB) gets the body
+// deadline as its bound, and a smaller one keeps ChunkTimeout.
+func TestChunkTimeoutLeavesALargeChunkItsBodyDeadline(t *testing.T) {
+	setUploadBodyMinWait(t, 0)
+	const (
+		chunkTimeout = 50 * time.Millisecond
+		writeTakes   = 200 * time.Millisecond
+	)
+	for _, tc := range []struct {
+		name         string
+		size         int
+		wantTimedOut bool
+	}{
+		// 512 KiB at 1 MiB/s: a 500ms body deadline, past the write.
+		{"write needs longer than the bound", 512 * 1024, false},
+		// 4 KiB: a 3ms body deadline, so ChunkTimeout stays the bound.
+		{"write fits the bound", 4 * 1024, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if bodyDeadline := uploadBodyDeadline(int64(tc.size)); (bodyDeadline > writeTakes) == tc.wantTimedOut {
+				t.Fatalf("body deadline of %d bytes is %v; the case needs it on the other side of %v", tc.size, bodyDeadline, writeTakes)
+			}
+			assign := func(ctx context.Context, count int, expectedDataSize uint64) (*VolumeAssignRequest, *AssignResult, error) {
+				return nil, &AssignResult{Fid: "1,0a0b0c0d", Url: "127.0.0.1:1", Count: 1}, nil
+			}
+			write := func(ctx context.Context, data []byte, option *UploadOption) (*UploadResult, error) {
+				select {
+				case <-time.After(writeTakes):
+					return &UploadResult{Size: uint32(len(data))}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+
+			result, err := UploadReaderInChunks(context.Background(), bytes.NewReader(make([]byte, tc.size)), &ChunkedUploadOption{
+				ChunkSize:    int32(tc.size),
+				ChunkTimeout: chunkTimeout,
+				AssignFunc:   assign,
+				UploadFunc:   write,
+			})
+
+			if got := errors.Is(err, ErrChunkTimedOut); got != tc.wantTimedOut {
+				t.Fatalf("errors.Is(%v, ErrChunkTimedOut) = %v, want %v", err, got, tc.wantTimedOut)
+			}
+			if !tc.wantTimedOut && (err != nil || len(result.FileChunks) != 1) {
+				t.Fatalf("write the body deadline allows: err %v, result %+v", err, result)
 			}
 		})
 	}

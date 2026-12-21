@@ -73,7 +73,9 @@ type ChunkedUploadOption struct {
 	// read: its volume assigns, its writes and their retries share this one
 	// deadline. A caller whose client waits for the answer sets it, so the
 	// waits of one chunk (an assign, a refused write, a second assign) cannot
-	// add up past what that client will wait. Zero means no bound.
+	// add up past what that client will wait. A chunk too large for its write
+	// to fit at the slowest rate the body deadline allows gets that longer
+	// bound instead (chunkDeadline). Zero means no bound.
 	ChunkTimeout time.Duration
 }
 
@@ -213,7 +215,7 @@ uploadLoop:
 
 			chunkCtx, cancelChunk := ctx, context.CancelFunc(func() {})
 			if opt.ChunkTimeout > 0 {
-				chunkCtx, cancelChunk = context.WithTimeout(ctx, opt.ChunkTimeout)
+				chunkCtx, cancelChunk = context.WithTimeout(ctx, chunkDeadline(opt.ChunkTimeout, size))
 			}
 			defer cancelChunk()
 
@@ -359,6 +361,15 @@ uploadLoop:
 		TotalSize:    chunkOffset,
 		SmallContent: nil,
 	}, nil
+}
+
+// chunkDeadline is the bound on one chunk of size bytes under a ChunkTimeout
+// of timeout. It is never shorter than the body deadline of the chunk's own
+// write (uploadBodyDeadline): the bound is there to stop one chunk's waits
+// adding up, not to cut a write the body deadline still allows, which for a
+// large chunk can alone take longer than timeout.
+func chunkDeadline(timeout time.Duration, size int64) time.Duration {
+	return max(timeout, uploadBodyDeadline(size))
 }
 
 // chunkTimeoutError tags err with ErrChunkTimedOut when the chunk's own
