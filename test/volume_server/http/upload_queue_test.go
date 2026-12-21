@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,23 +59,32 @@ func TestUploadQueueTimeRefusesAndMarksTheReplica(t *testing.T) {
 	}
 
 	// The upload node 1 holds all along, so every window it measures has a
-	// backlog.
+	// backlog. It asks for 100-continue, so its body is sent only once node 1
+	// reads it, which it does after admitting it: the first read of the body
+	// says node 1 holds it.
 	const heldSize = 4 * 1024 * 1024
 	unblock := make(chan struct{})
 	heldDone := make(chan error, 1)
+	held := make(chan struct{})
 	go func() {
-		req, err := http.NewRequest(http.MethodPost, clusterHarness.VolumeAdminURL(1)+"/"+framework.NewFileID(localVolume, 890001, 0x1F2E3D4C), &pausableReader{
-			remaining:  heldSize,
-			pauseAfter: 1,
-			unblock:    unblock,
+		req, err := http.NewRequest(http.MethodPost, clusterHarness.VolumeAdminURL(1)+"/"+framework.NewFileID(localVolume, 890001, 0x1F2E3D4C), &firstReadSignal{
+			Reader: &pausableReader{
+				remaining:  heldSize,
+				pauseAfter: 1,
+				unblock:    unblock,
+			},
+			first: held,
 		})
 		if err != nil {
 			heldDone <- err
 			return
 		}
 		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Expect", "100-continue")
 		req.ContentLength = heldSize
-		resp, err := (&http.Client{}).Do(req)
+		transport := &http.Transport{ExpectContinueTimeout: time.Minute}
+		defer transport.CloseIdleConnections()
+		resp, err := (&http.Client{Transport: transport}).Do(req)
 		if resp != nil {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
@@ -89,7 +99,14 @@ func TestUploadQueueTimeRefusesAndMarksTheReplica(t *testing.T) {
 			t.Errorf("timed out waiting for the held upload to finish")
 		}
 	}()
-	time.Sleep(300 * time.Millisecond)
+	select {
+	case <-held:
+	case err := <-heldDone:
+		heldDone <- err
+		t.Fatalf("held upload ended before node 1 read its body: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("node 1 did not read the held upload's body within 10s")
+	}
 
 	upload := func(node int, fid string) *http.Response {
 		t.Helper()
@@ -153,4 +170,18 @@ func TestUploadQueueTimeRefusesAndMarksTheReplica(t *testing.T) {
 	for node := 0; node < 2; node++ {
 		expectStatus(framework.ReadBytes(t, client, clusterHarness.VolumeAdminURL(node), notWritten), http.StatusNotFound, "refused write")
 	}
+}
+
+// firstReadSignal closes first when the body is first read. With
+// Expect: 100-continue the client sends the body only once the server reads
+// it.
+type firstReadSignal struct {
+	io.Reader
+	once  sync.Once
+	first chan struct{}
+}
+
+func (r *firstReadSignal) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.first) })
+	return r.Reader.Read(p)
 }
