@@ -6595,6 +6595,15 @@ impl Volume {
         Self::dat_file_mod_time_io(&self.io.read().unwrap())
     }
 
+    /// Drops the status last read, and refuses any read started before, so
+    /// the next status read waits for a write in progress. Mirrors Go's
+    /// forgetStatus.
+    pub(crate) fn forget_status(&self) {
+        let mut state = self.status_state.lock().unwrap();
+        state.known = None;
+        state.known_at = Some(Instant::now());
+    }
+
     /// What the heartbeat reports about the volume's files. Mirrors Go's
     /// collectStatus.
     pub fn collect_status(self: &Arc<Self>) -> VolumeStatus {

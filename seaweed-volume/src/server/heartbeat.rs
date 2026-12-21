@@ -779,8 +779,9 @@ async fn do_heartbeat(
     // Keep track of what we sent, to generate delta updates
     let (initial_hb, initial_volumes) = off_runtime(config, state, |config, state| {
         // This master may know nothing about this server, and has not yet said
-        // whether it understands digests, so start from the whole list.
-        state.store.read().unwrap().volume_report.reset();
+        // whether it understands digests, so start from the whole list, read
+        // from the volumes.
+        state.store.read().unwrap().reset_volume_reporting();
         collect_heartbeat_with_snapshot(config, state)
     })
     .await?;

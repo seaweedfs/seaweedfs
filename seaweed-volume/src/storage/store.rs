@@ -253,6 +253,21 @@ impl Store {
         self.reconcile_ec_shards_across_disks();
     }
 
+    /// Forgets what the master was told, so the next heartbeat carries the
+    /// whole list, read from the volumes: a status kept from before the
+    /// connection misses the writes that landed while no master heard from
+    /// this server, and a new leader checks the file ids of a server's first
+    /// report against what other masters recorded. Called when a heartbeat
+    /// stream starts. Mirrors Go's Store.ResetVolumeReporting.
+    pub fn reset_volume_reporting(&self) {
+        self.volume_report.reset();
+        for loc in &self.locations {
+            for (_, v) in loc.iter_volumes() {
+                v.forget_status();
+            }
+        }
+    }
+
     // ---- Volume lookup ----
 
     /// Find which location contains a volume, returning a shared handle.
@@ -3240,6 +3255,53 @@ mod tests {
             format!("{}.dat", base0),
             std::fs::Permissions::from_mode(0o644),
         );
+    }
+
+    /// A heartbeat stream's first report reads the volumes, not a status kept
+    /// from before the connection: writes landed while no master heard from
+    /// the server, and a new leader checks the file ids of a first report
+    /// against the ids other masters recorded.
+    #[test]
+    fn test_first_report_of_a_stream_waits_for_the_volume() {
+        use std::time::Duration;
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = make_test_store(&[dir]);
+        store
+            .add_volume(VolumeId(1), DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        let write = |store: &Store, id: u64| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0xaa),
+                data: b"written".to_vec(),
+                data_size: 7,
+                ..Needle::default()
+            };
+            store
+                .write_volume_needle(VolumeId(1), &mut n, false)
+                .unwrap();
+        };
+        let (_, v) = store.find_volume(VolumeId(1)).unwrap();
+        write(&store, 1);
+        assert_eq!(v.collect_status().file_count, 1);
+        write(&store, 2);
+
+        store.reset_volume_reporting();
+        let io = v.io_write_for_test();
+        let (reported, read) = std::sync::mpsc::channel();
+        let held = v.clone();
+        std::thread::spawn(move || {
+            let _ = reported.send(held.collect_status());
+        });
+        let waited = read.recv_timeout(Duration::from_millis(100)).is_err();
+        drop(io);
+        assert!(waited, "the first report of the stream did not wait");
+        let status = read
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first report of the stream never finished");
+        assert_eq!(status.file_count, 2);
     }
 
     #[test]
