@@ -41,6 +41,10 @@ func TestCheckDownloadLimitLocalReadModeWaitsInsteadOfProxying(t *testing.T) {
 		close(done)
 	})
 	require.NoError(t, store.AddVolume(1, "", storage.NeedleMapInMemory, "001", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+	n := &needle.Needle{Id: 0x01234567, Cookie: 0x89abcdef, Data: []byte("data")}
+	n.Checksum = needle.NewCRC(n.Data)
+	_, err := store.WriteVolumeNeedle(1, n, true, false)
+	require.NoError(t, err)
 
 	vs := &VolumeServer{
 		store:                         store,

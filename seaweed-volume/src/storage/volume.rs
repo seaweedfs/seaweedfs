@@ -3403,6 +3403,74 @@ impl Volume {
             .map(|nv| nv.size))
     }
 
+    /// Go's Volume.ReadNeedleHeader: `id`'s record without its payload,
+    /// whatever the needle's flags: the header, and from version 2 on the
+    /// fields after the payload, so a needle past its TTL is not found, as
+    /// `read_needle_with_option` reports it. With `read_deleted` it reads a
+    /// deleted needle's record, as `read_needle_with_option` does.
+    pub fn read_needle_header(
+        &self,
+        id: NeedleId,
+        read_deleted: bool,
+    ) -> Result<Needle, VolumeError> {
+        let _guard = self.data_file_access_control.read_lock();
+        if let Some(e) = self.unavailable_error() {
+            return Err(e);
+        }
+        let io = self.io.read().unwrap();
+        let nv = self
+            .nm_or_not_found(&io)?
+            .get(id)?
+            .filter(|nv| !nv.offset.is_zero())
+            .ok_or(VolumeError::NotFound)?;
+        let mut size = nv.size;
+        if size.is_deleted() {
+            if !read_deleted || size.is_tombstone() {
+                return Err(VolumeError::Deleted);
+            }
+            size = Size(-size.0);
+        }
+        let mut n = Needle::default();
+        let mut offset = nv.offset.to_actual_offset();
+        // A version 1 record has no fields after its data, and no TTL.
+        let read = if self.version() == VERSION_1 {
+            with_offset_retry(&mut offset, |off| {
+                self.read_needle_header_at(&io, &mut n, off, size)
+            })
+        } else {
+            self.read_needle_meta_at_unlocked(&io, &mut n, offset, size)
+        };
+        if let Err(VolumeError::Io(ref e)) = read {
+            self.check_read_write_error(Some(e));
+        }
+        read?;
+        if n.id != id || needle_expired(&n) {
+            return Err(VolumeError::NotFound);
+        }
+        Ok(n)
+    }
+
+    fn read_needle_header_at(
+        &self,
+        io: &VolumeIo,
+        n: &mut Needle,
+        offset: i64,
+        size: Size,
+    ) -> Result<(), VolumeError> {
+        let mut header = [0u8; NEEDLE_HEADER_SIZE];
+        self.read_exact_at_backend(io, &mut header, offset as u64)?;
+        n.read_header(&header);
+        if n.size != size {
+            return Err(VolumeError::Needle(NeedleError::SizeMismatch {
+                offset,
+                id: n.id,
+                found: n.size,
+                expected: size,
+            }));
+        }
+        Ok(())
+    }
+
     /// Read needle data from .dat file at given offset.
     pub fn read_needle_data_at(
         &self,
@@ -14224,6 +14292,32 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "5bytes"))]
+    fn test_read_needle_header_reports_the_wrapped_read_error() {
+        let tmp = TempDir::new().unwrap();
+        let mut v = make_test_volume(tmp.path().to_str().unwrap());
+        write_test_needle(&mut v, 1, b"small");
+        write_test_needle(&mut v, 2, &[b'l'; 64]);
+        {
+            let mut io = v.io.write().unwrap();
+            let nm = io.nm.as_mut().unwrap();
+            let small = nm.get(NeedleId(1)).unwrap().unwrap();
+            let large = nm.get(NeedleId(2)).unwrap().unwrap();
+            nm.put(NeedleId(1), large.offset, small.size).unwrap();
+        }
+        let eio = media_error_for_test();
+        v.io_errors.check_read_write_error(Some(&eio));
+
+        let read = v.read_needle_header(NeedleId(1), false);
+        assert!(matches!(read, Err(VolumeError::Io(_))), "{read:?}");
+        assert_eq!(
+            v.get_io_error_state().1,
+            0,
+            "the failed read reaches the I/O error tracker"
+        );
+    }
+
+    #[test]
     fn test_read_version2_needle_with_own_ttl() {
         use crate::storage::needle::ttl::TTL;
         let tmp = TempDir::new().unwrap();
@@ -14278,6 +14372,14 @@ mod tests {
         };
         assert!(matches!(
             v.read_needle(&mut expired),
+            Err(VolumeError::NotFound)
+        ));
+        assert!(
+            v.read_needle_header(NeedleId(1), false).is_ok(),
+            "header of an unexpired needle on a version 2 volume"
+        );
+        assert!(matches!(
+            v.read_needle_header(NeedleId(2), false),
             Err(VolumeError::NotFound)
         ));
     }

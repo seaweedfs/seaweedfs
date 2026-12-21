@@ -3,6 +3,7 @@ package volume_server_http_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
 	"github.com/seaweedfs/seaweedfs/test/volume_server/matrix"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
@@ -732,5 +734,162 @@ func TestDownloadLimitInvalidVidWhileOverLimitReturnsBadRequest(t *testing.T) {
 	_ = framework.ReadAllAndClose(t, invalidResp)
 	if invalidResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid vid while over limit expected 400, got %d", invalidResp.StatusCode)
+	}
+}
+
+// Reads arriving together are admitted only while their sizes fit the
+// download limit: with room for two 12MB needles under 30MB, a burst of six
+// serves two and refuses four, instead of letting the whole burst pass a check
+// none of its reads was counted in yet.
+func TestDownloadLimitBurstIsAdmittedOnlyUpToTheLimit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	profile := matrix.P8()
+	profile.ConcurrentDownloadLimitMB = 30
+	profile.InflightDownloadTimeout = time.Second
+	clusterHarness := framework.StartVolumeCluster(t, profile)
+	conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress())
+	defer conn.Close()
+
+	const volumeID = uint32(116)
+	framework.AllocateVolume(t, grpcClient, volumeID, "")
+
+	largePayload := make([]byte, 12*1024*1024)
+	for i := range largePayload {
+		largePayload[i] = byte(i % 251)
+	}
+	fid := framework.NewFileID(volumeID, 881101, 0x8090A0B0)
+	uploadResp := framework.UploadBytes(t, framework.NewHTTPClient(), clusterHarness.VolumeAdminURL(), fid, largePayload)
+	_ = framework.ReadAllAndClose(t, uploadResp)
+	if uploadResp.StatusCode != http.StatusCreated {
+		t.Fatalf("large upload expected 201, got %d", uploadResp.StatusCode)
+	}
+
+	type readResult struct {
+		resp *http.Response
+		err  error
+	}
+	const burst = 6
+	start := make(chan struct{})
+	results := make(chan readResult, burst)
+	for i := 0; i < burst; i++ {
+		go func() {
+			req := mustNewRequest(t, http.MethodGet, clusterHarness.VolumeAdminURL()+"/"+fid)
+			<-start
+			// Each read on its own connection; a served body is left unread
+			// so the read keeps what it was admitted with.
+			client := &http.Client{Transport: &http.Transport{}}
+			resp, err := client.Do(req)
+			results <- readResult{resp: resp, err: err}
+		}()
+	}
+	close(start)
+
+	var served []*http.Response
+	defer func() {
+		for _, resp := range served {
+			_ = resp.Body.Close()
+		}
+	}()
+	refused := 0
+	for i := 0; i < burst; i++ {
+		select {
+		case result := <-results:
+			if result.err != nil {
+				t.Fatalf("burst GET failed: %v", result.err)
+			}
+			switch result.resp.StatusCode {
+			case http.StatusOK:
+				served = append(served, result.resp)
+			case http.StatusTooManyRequests:
+				_ = framework.ReadAllAndClose(t, result.resp)
+				refused++
+			default:
+				_ = framework.ReadAllAndClose(t, result.resp)
+				t.Fatalf("burst GET expected 200 or 429, got %d", result.resp.StatusCode)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for the burst: %d served, %d refused", len(served), refused)
+		}
+	}
+	if len(served) != 2 || refused != burst-2 {
+		t.Fatalf("burst of %d under a limit for two reads: %d served, %d refused; want 2 and %d", burst, len(served), refused, burst-2)
+	}
+
+	for _, resp := range served {
+		_ = resp.Body.Close()
+	}
+	served = nil
+
+	recoveryResp := framework.ReadBytes(t, framework.NewHTTPClient(), clusterHarness.VolumeAdminURL(), fid)
+	recoveryBody := framework.ReadAllAndClose(t, recoveryResp)
+	if recoveryResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET after the burst ended expected 200, got %d", recoveryResp.StatusCode)
+	}
+	if len(recoveryBody) != len(largePayload) {
+		t.Fatalf("GET after the burst body size mismatch: got %d want %d", len(recoveryBody), len(largePayload))
+	}
+}
+
+// A chunk manifest read does not keep its own chunks waiting for budget: with
+// one server and a chunk larger than the download limit, the chunk is
+// admitted only when nothing else is in flight, so the manifest read must
+// not still hold its reservation while the chunk is read.
+func TestDownloadLimitChunkManifestIsServedWhenItsChunkFillsTheBudget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	profile := matrix.P8()
+	profile.InflightDownloadTimeout = time.Second
+	clusterHarness := framework.StartVolumeCluster(t, profile)
+	conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress())
+	defer conn.Close()
+
+	const volumeID = uint32(117)
+	framework.AllocateVolume(t, grpcClient, volumeID, "")
+	client := framework.NewHTTPClient()
+
+	chunkPayload := make([]byte, profile.ConcurrentDownloadLimitMB*1024*1024)
+	for i := range chunkPayload {
+		chunkPayload[i] = byte(i % 251)
+	}
+	chunkFID := framework.NewFileID(volumeID, 881201, 0x90A0B0C0)
+	chunkUploadResp := framework.UploadBytes(t, client, clusterHarness.VolumeAdminURL(), chunkFID, chunkPayload)
+	_ = framework.ReadAllAndClose(t, chunkUploadResp)
+	if chunkUploadResp.StatusCode != http.StatusCreated {
+		t.Fatalf("chunk upload expected 201, got %d", chunkUploadResp.StatusCode)
+	}
+
+	manifestBytes, err := json.Marshal(&operation.ChunkManifest{
+		Name:   "manifest-over-budget.bin",
+		Mime:   "application/octet-stream",
+		Size:   int64(len(chunkPayload)),
+		Chunks: []*operation.ChunkInfo{{Fid: chunkFID, Offset: 0, Size: int64(len(chunkPayload))}},
+	})
+	if err != nil {
+		t.Fatalf("marshal chunk manifest: %v", err)
+	}
+	manifestFID := framework.NewFileID(volumeID, 881202, 0xA0B0C0D0)
+	manifestUploadReq, err := http.NewRequest(http.MethodPost, clusterHarness.VolumeAdminURL()+"/"+manifestFID+"?cm=true", bytes.NewReader(manifestBytes))
+	if err != nil {
+		t.Fatalf("create manifest upload request: %v", err)
+	}
+	manifestUploadReq.Header.Set("Content-Type", "application/json")
+	manifestUploadResp := framework.DoRequest(t, client, manifestUploadReq)
+	_ = framework.ReadAllAndClose(t, manifestUploadResp)
+	if manifestUploadResp.StatusCode != http.StatusCreated {
+		t.Fatalf("manifest upload expected 201, got %d", manifestUploadResp.StatusCode)
+	}
+
+	readResp := framework.ReadBytes(t, client, clusterHarness.VolumeAdminURL(), manifestFID)
+	readBody := framework.ReadAllAndClose(t, readResp)
+	if readResp.StatusCode != http.StatusOK {
+		t.Fatalf("manifest read expected 200, got %d", readResp.StatusCode)
+	}
+	if !bytes.Equal(readBody, chunkPayload) {
+		t.Fatalf("manifest read body mismatch: got %d bytes want %d", len(readBody), len(chunkPayload))
 	}
 }
