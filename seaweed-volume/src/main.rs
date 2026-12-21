@@ -603,7 +603,23 @@ async fn run(
         volume_copies_in_flight,
         ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
         ec_decode_tail_notify: tokio::sync::Notify::new(),
+        memory_pressure: Default::default(),
     });
+
+    match seaweed_volume::memory_pressure::start(
+        config.memory_refuse_percent,
+        state.memory_pressure.clone(),
+    ) {
+        Ok(false) => {}
+        Ok(true) => info!(
+            "memory pressure: refusing new data requests at {}% of the container memory limit",
+            config.memory_refuse_percent
+        ),
+        Err(e) => warn!(
+            "memory pressure: -memoryRefusePercent={} ignored: {}",
+            config.memory_refuse_percent, e
+        ),
+    }
 
     // Load persisted state from disk if it exists (matches Go's State.Load on startup)
     if let Some(saved) =

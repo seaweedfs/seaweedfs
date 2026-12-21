@@ -1,0 +1,604 @@
+//! Refuse new data-carrying requests while the container this server runs in
+//! is close to its memory limit, instead of being OOM-killed by the kernel.
+//!
+//! The request budgets (-concurrentUploadLimitMB and friends) count request
+//! bodies. They do not see what else a busy server holds: buffers per
+//! request, task and thread stacks, socket buffers, and file pages written
+//! but not yet on disk. On a slow disk that last part alone can fill a
+//! container. The kernel accounts all of it to the cgroup, so this module
+//! samples the cgroup and turns "nearly full" into answers a client can retry.
+//!
+//! It is off unless [`start`] is called with a percentage, and it stays off
+//! where there is no cgroup v2 memory limit to measure against.
+//!
+//! Mirrors Go's `weed/util/mempressure`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use crate::metrics;
+
+/// What a refused client is told to wait, in seconds. Memory held by pages
+/// waiting for a disk drains over seconds, not milliseconds.
+pub const RETRY_AFTER_SECONDS: &str = "2";
+
+/// How far below the refuse mark usage must fall before requests are admitted
+/// again, so a server at the mark does not alternate between admitting and
+/// refusing on every sample.
+const HYSTERESIS_PERCENT: i32 = 10;
+
+/// The kinds of refused work, as counted in
+/// `SeaweedFS_memory_pressure_refused_total`.
+pub const KIND_READ: &str = "read";
+pub const KIND_WRITE: &str = "write";
+pub const KIND_COMPACT: &str = "compact";
+
+/// How often [`start`]'s sampler reads the cgroup.
+pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Spaces the heap trims: at most one per this many samples (2 s) while usage
+/// is at the refuse mark or refusals are on.
+const RECLAIM_EVERY_SAMPLES: u32 = 4;
+
+/// The cgroup v2 hierarchy, as mounted in a container.
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// Why the cgroup could not be read.
+#[derive(Debug)]
+pub enum CgroupError {
+    /// Nothing to measure against: no cgroup v2, or a cgroup without a memory
+    /// limit (`memory.max` is absent or the literal `max`).
+    NoLimit,
+    /// A file of a limited cgroup could not be read or parsed.
+    Read(PathBuf, String),
+}
+
+impl std::fmt::Display for CgroupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CgroupError::NoLimit => write!(f, "no cgroup v2 memory limit"),
+            CgroupError::Read(path, e) => write!(f, "read {}: {}", path.display(), e),
+        }
+    }
+}
+
+impl std::error::Error for CgroupError {}
+
+/// One reading of the container's memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    /// What the kernel cannot give back at once: everything charged to the
+    /// cgroup except clean file cache, which reclaim drops without I/O. That
+    /// covers the active list as well as the inactive one: a server whose
+    /// files are being read keeps them in active cache up to its limit, and
+    /// counting that would refuse requests on a healthy server for as long as
+    /// it is read. File pages that are dirty or under writeback are counted:
+    /// they stay until the disk has taken them.
+    pub used: u64,
+    pub limit: u64,
+}
+
+/// Checks a `-memoryRefusePercent` value: 0 (off), or a mark the monitor can
+/// honour.
+pub fn validate_refuse_percent(refuse_percent: i32) -> Result<(), String> {
+    if refuse_percent == 0 {
+        return Ok(());
+    }
+    check_mark(refuse_percent)
+}
+
+/// A mark must leave room for the hysteresis below it and be at most 100.
+fn check_mark(refuse_percent: i32) -> Result<(), String> {
+    if refuse_percent > HYSTERESIS_PERCENT && refuse_percent <= 100 {
+        return Ok(());
+    }
+    Err(format!(
+        "memory refuse percent {}: must be between {} and 100",
+        refuse_percent,
+        HYSTERESIS_PERCENT + 1
+    ))
+}
+
+/// Whether new data-carrying requests are refused, shared by the sampler and
+/// the request paths. The default never refuses: nothing samples it.
+#[derive(Debug, Default)]
+pub struct MemoryPressure {
+    refusing: AtomicBool,
+    /// Woken when refusals end.
+    lifted: tokio::sync::Notify,
+}
+
+impl MemoryPressure {
+    /// Whether new data-carrying requests should be refused.
+    pub fn refusing(&self) -> bool {
+        self.refusing.load(Ordering::Acquire)
+    }
+
+    /// Waits up to `wait` for refusals to end and reports whether they did.
+    pub async fn wait_until_admitting(&self, wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            // Created before the check, so a lift in between still wakes it.
+            let lifted = self.lifted.notified();
+            if !self.refusing() {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, lifted).await.is_err() {
+                return !self.refusing();
+            }
+        }
+    }
+
+    /// Counts a request refused for memory pressure, by kind ("read",
+    /// "write", "compact").
+    pub fn refused(kind: &str) {
+        metrics::MEMORY_PRESSURE_REFUSED_COUNTER
+            .with_label_values(&["volumeServer", kind])
+            .inc();
+    }
+}
+
+type ReadUsage = Box<dyn FnMut() -> Result<Usage, CgroupError> + Send>;
+
+/// Decides from periodic readings whether to refuse.
+pub struct MemoryMonitor {
+    refuse_at: u64,
+    admit_at: u64,
+    read: ReadUsage,
+    pressure: Arc<MemoryPressure>,
+    /// Returns memory the process no longer needs to the kernel. glibc keeps
+    /// freed chunks in its arenas (see `malloc_tuning`), and the cgroup counts
+    /// them as anonymous memory: a reading at the mark may be partly freed
+    /// heap, and a server that has just shed its load allocates and frees too
+    /// little for glibc to give that heap back on its own.
+    reclaim: Option<Box<dyn FnMut() + Send>>,
+    samples_since_reclaim: u32,
+}
+
+impl MemoryMonitor {
+    /// Refuses at `refuse_percent` of the limit and admits again below
+    /// `refuse_percent - 10`, publishing the decision to `pressure`. `read`
+    /// supplies the readings.
+    pub fn new(
+        refuse_percent: i32,
+        pressure: Arc<MemoryPressure>,
+        read: impl FnMut() -> Result<Usage, CgroupError> + Send + 'static,
+    ) -> Result<Self, String> {
+        check_mark(refuse_percent)?;
+        Ok(Self {
+            refuse_at: refuse_percent as u64,
+            admit_at: (refuse_percent - HYSTERESIS_PERCENT) as u64,
+            read: Box::new(read),
+            pressure,
+            reclaim: None,
+            // The first reading at the mark is reclaimed before it is judged.
+            samples_since_reclaim: RECLAIM_EVERY_SAMPLES,
+        })
+    }
+
+    /// Sets what [`MemoryMonitor::sample`] calls to return freed memory.
+    pub fn with_reclaim(mut self, reclaim: impl FnMut() + Send + 'static) -> Self {
+        self.reclaim = Some(Box::new(reclaim));
+        self
+    }
+
+    fn at_or_above(usage: Usage, percent: u64) -> bool {
+        u128::from(usage.used) * 100 >= u128::from(usage.limit) * u128::from(percent)
+    }
+
+    /// Takes one reading and updates the decision. A reading that fails leaves
+    /// the decision as it was.
+    pub fn sample(&mut self) {
+        let mut usage = match (self.read)() {
+            Ok(usage) if usage.limit != 0 => usage,
+            _ => return,
+        };
+        self.samples_since_reclaim = self.samples_since_reclaim.saturating_add(1);
+        if let Some(reclaim) = self.reclaim.as_mut()
+            && self.samples_since_reclaim >= RECLAIM_EVERY_SAMPLES
+            && (self.pressure.refusing() || Self::at_or_above(usage, self.refuse_at))
+        {
+            self.samples_since_reclaim = 0;
+            reclaim();
+            if let Ok(again) = (self.read)()
+                && again.limit != 0
+            {
+                usage = again;
+            }
+        }
+        metrics::MEMORY_PRESSURE_USED_BYTES.set(i64::try_from(usage.used).unwrap_or(i64::MAX));
+        metrics::MEMORY_PRESSURE_LIMIT_BYTES.set(i64::try_from(usage.limit).unwrap_or(i64::MAX));
+        if Self::at_or_above(usage, self.refuse_at) {
+            if !self.pressure.refusing.swap(true, Ordering::AcqRel) {
+                metrics::MEMORY_PRESSURE_REFUSING.set(1);
+                tracing::warn!(
+                    "memory pressure: {} of {} MiB in use (>= {}%); refusing new data requests",
+                    usage.used >> 20,
+                    usage.limit >> 20,
+                    self.refuse_at
+                );
+            }
+        } else if !Self::at_or_above(usage, self.admit_at)
+            && self.pressure.refusing.swap(false, Ordering::AcqRel)
+        {
+            metrics::MEMORY_PRESSURE_REFUSING.set(0);
+            self.pressure.lifted.notify_waiters();
+            tracing::info!(
+                "memory pressure: {} of {} MiB in use (< {}%); admitting data requests again",
+                usage.used >> 20,
+                usage.limit >> 20,
+                self.admit_at
+            );
+        }
+    }
+}
+
+/// Begins sampling this process's cgroup on a thread of its own and makes
+/// `pressure` follow it, reporting whether it did. `refuse_percent` 0 leaves
+/// it off. Without a cgroup v2 memory limit it returns an error and stays off.
+pub fn start(refuse_percent: i32, pressure: Arc<MemoryPressure>) -> Result<bool, String> {
+    if refuse_percent == 0 {
+        return Ok(false);
+    }
+    let dir = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|proc_self_cgroup| cgroup_dir(&proc_self_cgroup, Path::new(CGROUP_ROOT)))
+        .ok_or_else(|| CgroupError::NoLimit.to_string())?;
+    read_cgroup(&dir).map_err(|e| e.to_string())?;
+    let mut monitor = MemoryMonitor::new(refuse_percent, pressure, move || read_cgroup(&dir))?
+        .with_reclaim(|| {
+            crate::malloc_tuning::trim_heap();
+        });
+    std::thread::Builder::new()
+        .name("memory-pressure".to_string())
+        .spawn(move || {
+            loop {
+                monitor.sample();
+                std::thread::sleep(SAMPLE_INTERVAL);
+            }
+        })
+        .map_err(|e| format!("start the sampler: {e}"))?;
+    Ok(true)
+}
+
+/// This process's cgroup v2 directory under `root`, from the contents of
+/// `/proc/self/cgroup`. Inside a container the cgroup namespace makes that the
+/// mount root itself.
+fn cgroup_dir(proc_self_cgroup: &str, root: &Path) -> Option<PathBuf> {
+    // cgroup v2 has the single entry "0::<path>".
+    proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(|rest| root.join(rest.trim_start_matches('/')))
+}
+
+/// Reads a cgroup v2 directory's memory.max, memory.current and memory.stat.
+pub fn read_cgroup(dir: &Path) -> Result<Usage, CgroupError> {
+    // Absent, or the literal "max".
+    let limit = read_u64(&dir.join("memory.max")).map_err(|_| CgroupError::NoLimit)?;
+    let current = read_u64(&dir.join("memory.current"))?;
+    let stat_path = dir.join("memory.stat");
+    let stat = std::fs::read_to_string(&stat_path)
+        .map_err(|e| CgroupError::Read(stat_path, e.to_string()))?;
+    let (mut file_cache, mut dirty, mut writeback) = (0u64, 0u64, 0u64);
+    for line in stat.lines() {
+        let Some((name, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let value = value.parse::<u64>().unwrap_or(0);
+        match name {
+            // Not "file": that includes tmpfs, which stays.
+            "inactive_file" | "active_file" => file_cache = file_cache.saturating_add(value),
+            "file_dirty" => dirty = value,
+            "file_writeback" => writeback = value,
+            _ => {}
+        }
+    }
+    // Clean file cache is the part reclaim frees at once.
+    let reclaimable = file_cache.saturating_sub(dirty.saturating_add(writeback));
+    Ok(Usage {
+        used: current.saturating_sub(reclaimable),
+        limit,
+    })
+}
+
+fn read_u64(path: &Path) -> Result<u64, CgroupError> {
+    std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|data| data.trim().parse::<u64>().map_err(|e| e.to_string()))
+        .map_err(|e| CgroupError::Read(path.to_path_buf(), e))
+}
+
+/// Makes `pressure` refuse the way a reading of 95 of 100 against a mark of
+/// 80 does, and returns what lifts the refusal: a reading of 10. For the tests
+/// of the request paths that consult it.
+#[cfg(test)]
+pub(crate) fn under_memory_pressure(
+    pressure: &Arc<MemoryPressure>,
+) -> impl FnOnce() + Send + use<> {
+    let used = Arc::new(std::sync::atomic::AtomicU64::new(95));
+    let reading = used.clone();
+    let mut monitor = MemoryMonitor::new(80, pressure.clone(), move || {
+        Ok(Usage {
+            used: reading.load(Ordering::SeqCst),
+            limit: 100,
+        })
+    })
+    .unwrap();
+    monitor.sample();
+    assert!(pressure.refusing());
+    move || {
+        used.store(10, Ordering::SeqCst);
+        monitor.sample();
+        assert!(!monitor.pressure.refusing());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    const GIB: u64 = 1 << 30;
+
+    fn write_cgroup(max: &str, current: &str, stat: &str) -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        for (name, content) in [
+            ("memory.max", max),
+            ("memory.current", current),
+            ("memory.stat", stat),
+        ] {
+            if !content.is_empty() {
+                std::fs::write(dir.path().join(name), content).unwrap();
+            }
+        }
+        dir
+    }
+
+    #[test]
+    fn read_cgroup_counts_what_reclaim_cannot_drop() {
+        let cases: [(&str, &str, &str, &str, u64); 5] = [
+            (
+                // A healthy volume server after a large read: the limit is
+                // full of clean cache, and almost nothing is really in use.
+                "clean inactive cache is not in use",
+                "4294967296\n",
+                "4290000000\n",
+                "anon 226492416\nfile 4000000000\ninactive_file 3900000000\nactive_file 100000000\nfile_dirty 0\nfile_writeback 0\n",
+                4290000000 - 4000000000,
+            ),
+            (
+                // Files read again and again: the kernel moved the cache to
+                // the active list, and it is as droppable there.
+                "clean active cache is not in use",
+                "4294967296\n",
+                "4290000000\n",
+                "anon 250000000\nfile 3940000000\ninactive_file 5000000\nactive_file 3935000000\nfile_dirty 0\nfile_writeback 0\n",
+                4290000000 - 3940000000,
+            ),
+            (
+                // tmpfs pages are in "file" but on neither file list: they stay.
+                "tmpfs is in use",
+                "4294967296\n",
+                "3000000000\n",
+                "anon 500000000\nfile 2400000000\nshmem 400000000\ninactive_file 1500000000\nactive_file 500000000\nfile_dirty 0\nfile_writeback 0\n",
+                3000000000 - 2000000000,
+            ),
+            (
+                // Pages waiting for a slow disk sit on the inactive list too,
+                // but cannot be dropped: they count.
+                "dirty and writeback pages are in use",
+                "4294967296\n",
+                "4000000000\n",
+                "anon 1000000000\nfile 3000000000\ninactive_file 2500000000\nfile_dirty 900000000\nfile_writeback 400000000\n",
+                4000000000 - (2500000000 - 1300000000),
+            ),
+            (
+                "more dirty than cache subtracts nothing",
+                "4294967296\n",
+                "2000000000\n",
+                "inactive_file 100\nfile_dirty 500\nfile_writeback 0\n",
+                2000000000,
+            ),
+        ];
+        for (name, max, current, stat, want_used) in cases {
+            let dir = write_cgroup(max, current, stat);
+            let usage = read_cgroup(dir.path()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                usage,
+                Usage {
+                    used: want_used,
+                    limit: 4 * GIB
+                },
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_cgroup_without_a_limit_is_no_limit() {
+        for (name, dir) in [
+            (
+                "no limit",
+                write_cgroup("max\n", "1\n", "inactive_file 0\n"),
+            ),
+            ("no cgroup files", write_cgroup("", "", "")),
+        ] {
+            assert!(
+                matches!(read_cgroup(dir.path()), Err(CgroupError::NoLimit)),
+                "{name}"
+            );
+        }
+        // A limited cgroup whose usage cannot be read is an error, not "off".
+        let dir = write_cgroup("4294967296\n", "", "inactive_file 0\n");
+        assert!(matches!(
+            read_cgroup(dir.path()),
+            Err(CgroupError::Read(..))
+        ));
+    }
+
+    #[test]
+    fn cgroup_dir_is_the_v2_entry_under_the_root() {
+        let root = Path::new("/sys/fs/cgroup");
+        // In a container the namespace root is the cgroup itself.
+        assert_eq!(cgroup_dir("0::/\n", root), Some(root.to_path_buf()));
+        assert_eq!(
+            cgroup_dir("0::/system.slice/weed.service\n", root),
+            Some(root.join("system.slice/weed.service"))
+        );
+        // cgroup v1 only: no v2 entry.
+        assert_eq!(
+            cgroup_dir("12:memory:/docker/abc\n1:name=systemd:/docker/abc\n", root),
+            None
+        );
+    }
+
+    /// A monitor whose readings come from `used` out of a limit of 1000.
+    fn monitor_reading(
+        refuse_percent: i32,
+        used: &Arc<Mutex<Result<u64, ()>>>,
+    ) -> (MemoryMonitor, Arc<MemoryPressure>) {
+        let pressure = Arc::new(MemoryPressure::default());
+        let used = used.clone();
+        let monitor = MemoryMonitor::new(refuse_percent, pressure.clone(), move || {
+            match *used.lock().unwrap() {
+                Ok(used) => Ok(Usage { used, limit: 1000 }),
+                Err(()) => Err(CgroupError::NoLimit),
+            }
+        })
+        .unwrap();
+        (monitor, pressure)
+    }
+
+    #[test]
+    fn monitor_refuses_at_the_mark_and_admits_ten_points_lower() {
+        let used = Arc::new(Mutex::new(Ok(0)));
+        let (mut monitor, pressure) = monitor_reading(80, &used);
+        let steps: [(Result<u64, ()>, bool); 8] = [
+            (Ok(799), false), // just under the mark
+            (Ok(800), true),  // at the mark
+            (Ok(750), true),  // between the marks: still refusing
+            (Ok(700), true),  // at the lower mark: still refusing
+            (Ok(699), false), // under it
+            (Ok(750), false), // between the marks on the way up: still admitting
+            (Ok(900), true),
+            (Err(()), true), // a failed reading changes nothing
+        ];
+        for (i, (reading, want)) in steps.into_iter().enumerate() {
+            *used.lock().unwrap() = reading;
+            monitor.sample();
+            assert_eq!(pressure.refusing(), want, "step {i} ({reading:?})");
+        }
+    }
+
+    /// A reading at the mark is reclaimed before it is judged, and a refusing
+    /// server is reclaimed again every RECLAIM_EVERY_SAMPLES samples: heap the
+    /// allocator has not returned yet must neither start a refusal nor keep one.
+    #[test]
+    fn monitor_reclaims_before_and_while_refusing() {
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+        let used = Arc::new(AtomicU64::new(0));
+        let freed = Arc::new(AtomicU64::new(0));
+        let reclaims = Arc::new(AtomicU32::new(0));
+        let pressure = Arc::new(MemoryPressure::default());
+        let mut monitor = {
+            let (used, freed_unreturned) = (used.clone(), freed.clone());
+            let (freed, reclaims) = (freed.clone(), reclaims.clone());
+            MemoryMonitor::new(80, pressure.clone(), move || {
+                Ok(Usage {
+                    used: used.load(Ordering::SeqCst) + freed_unreturned.load(Ordering::SeqCst),
+                    limit: 1000,
+                })
+            })
+            .unwrap()
+            .with_reclaim(move || {
+                reclaims.fetch_add(1, Ordering::SeqCst);
+                freed.store(0, Ordering::SeqCst);
+            })
+        };
+        let set = |in_use: u64, freed_unreturned: u64| {
+            used.store(in_use, Ordering::SeqCst);
+            freed.store(freed_unreturned, Ordering::SeqCst);
+        };
+        let reclaim_count = || reclaims.load(Ordering::SeqCst);
+
+        set(300, 600); // at the mark, mostly freed heap
+        monitor.sample();
+        assert!(!pressure.refusing(), "freed heap alone started a refusal");
+        assert_eq!(reclaim_count(), 1);
+
+        set(850, 0); // really in use; the last reclaim was one sample ago
+        monitor.sample();
+        assert!(pressure.refusing());
+        assert_eq!(reclaim_count(), 1);
+
+        set(300, 600); // the load is gone, what it left is freed heap
+        for _ in 0..RECLAIM_EVERY_SAMPLES - 2 {
+            monitor.sample();
+        }
+        assert!(
+            pressure.refusing(),
+            "lifted before the next reclaim was due"
+        );
+        assert_eq!(reclaim_count(), 1);
+        monitor.sample();
+        assert!(!pressure.refusing(), "freed heap kept the refusal");
+        assert_eq!(reclaim_count(), 2);
+
+        set(300, 0); // healthy: never reclaimed
+        for _ in 0..3 * RECLAIM_EVERY_SAMPLES {
+            monitor.sample();
+        }
+        assert_eq!(reclaim_count(), 2, "a healthy server was reclaimed");
+    }
+
+    #[test]
+    fn monitor_rejects_marks_it_cannot_honour() {
+        for percent in [-1, 0, 5, 10, 101] {
+            assert!(
+                MemoryMonitor::new(percent, Arc::default(), || Err(CgroupError::NoLimit)).is_err(),
+                "{percent} accepted"
+            );
+        }
+        for percent in [-1, 5, 10, 101] {
+            assert!(validate_refuse_percent(percent).is_err(), "{percent}");
+        }
+        for percent in [0, 11, 80, 100] {
+            assert!(validate_refuse_percent(percent).is_ok(), "{percent}");
+        }
+    }
+
+    #[test]
+    fn default_pressure_and_percent_zero_never_refuse() {
+        let pressure = Arc::new(MemoryPressure::default());
+        assert!(!pressure.refusing());
+        assert!(!start(0, pressure.clone()).unwrap());
+        assert!(!pressure.refusing());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_until_admitting_wakes_when_refusals_end() {
+        let used = Arc::new(Mutex::new(Ok(950)));
+        let (mut monitor, pressure) = monitor_reading(80, &used);
+        monitor.sample();
+        assert!(pressure.refusing());
+
+        // Refusals that outlast the wait.
+        let start = tokio::time::Instant::now();
+        assert!(!pressure.wait_until_admitting(Duration::from_secs(5)).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+
+        // Refusals that end within it.
+        let lifter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            *used.lock().unwrap() = Ok(100);
+            monitor.sample();
+        });
+        let start = tokio::time::Instant::now();
+        assert!(pressure.wait_until_admitting(Duration::from_secs(30)).await);
+        assert_eq!(start.elapsed(), Duration::from_millis(150));
+        lifter.await.unwrap();
+    }
+}
