@@ -14,7 +14,8 @@ ARG TAGS
 RUN cd /go/src/github.com/seaweedfs/seaweedfs/weed \
   && export LDFLAGS="-X github.com/seaweedfs/seaweedfs/weed/util/version.COMMIT=$(git rev-parse --short HEAD)" \
   && CGO_ENABLED=0 GOFIPS140=v1.0.0 go build -tags "$TAGS" -ldflags "-extldflags -static ${LDFLAGS}" -o /go/bin/weed . \
-  && go version -m /go/bin/weed | grep -q 'GOFIPS140=v1.0.0'
+  && go version -m /go/bin/weed | grep -q 'GOFIPS140=v1.0.0' \
+  && git rev-parse --short HEAD > /commit
 
 FROM amazonlinux:2023 AS aws_lc
 ARG AWS_LC_COMMIT=1276fc7d9cd0f509000294e9657914c3a23e65d2
@@ -46,10 +47,6 @@ COPY --from=builder /go/src/github.com/seaweedfs/seaweedfs/seaweed-worker /build
 COPY --from=builder /go/src/github.com/seaweedfs/seaweedfs/seaweed-vector /build/seaweed-vector
 COPY --from=builder /go/src/github.com/seaweedfs/seaweedfs/weed /build/weed
 ENV AWS_LC_FIPS_SYS_SYSTEM_DIR=/opt/aws-lc-fips
-RUN cd /build/seaweed-volume \
- && case ",$TAGS," in *,5BytesOffset,*) features= ;; *) features=--no-default-features ;; esac \
- && cargo build --release $features --features fips \
- && cp target/release/weed-volume /weed-volume
 # lance's build scripts look for a protoc; use the one protoc-bin-vendored ships.
 RUN cd /build/seaweed-worker \
  && cargo fetch \
@@ -62,6 +59,11 @@ RUN cd /build/seaweed-worker \
  && cd /build/seaweed-vector \
  && cargo build --release -p weed-vector-server --features fips \
  && cp target/release/weed-vector /weed-vector
+COPY --from=builder /commit /build/commit
+RUN cd /build/seaweed-volume \
+ && case ",$TAGS," in *,5BytesOffset,*) features= ;; *) features=--no-default-features ;; esac \
+ && SEAWEEDFS_COMMIT=$(cat /build/commit) cargo build --release $features --features fips \
+ && cp target/release/weed-volume /weed-volume
 # Each binary carries the validated module, statically linked, and no other.
 RUN for b in /weed-volume /weed-worker /weed-vector; do \
       nm "$b" | grep -q ' T awslc_version_string$' \
