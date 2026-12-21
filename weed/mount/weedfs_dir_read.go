@@ -465,6 +465,9 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 			if storeLastName == "" || len(dh.entryStream) > streamLen {
 				break
 			}
+			if err := ctx.Err(); err != nil {
+				return dirReadStatus(ctx, err, "list meta cache: %v", err)
+			}
 			lastEntryName = storeLastName
 		}
 	}

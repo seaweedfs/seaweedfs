@@ -423,3 +423,29 @@ func TestReadDirSeeksPastTheEndOfAFinishedHandle(t *testing.T) {
 		})
 	}
 }
+
+// A canceled request stops after the batch it is listing rather than going on
+// through every expired child behind it.
+func TestReadDirStopsListingExpiredChildrenWhenCanceled(t *testing.T) {
+	dir := util.FullPath("/d")
+	var expired []string
+	for i := 0; i < 2*batchSize; i++ {
+		expired = append(expired, fmt.Sprintf("m%05d", i))
+	}
+	wfs := newPagingWFS(t, dir, expired, 30)
+	dirInode, _ := wfs.inodeToPath.GetInode(dir)
+	dhid, _ := wfs.AcquireDirectoryHandle()
+	defer wfs.ReleaseDirectoryHandle(dhid)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	status := wfs.doReadDirectory(canceled, &fuse.ReadIn{
+		InHeader: fuse.InHeader{NodeId: dirInode},
+		Fh:       uint64(dhid),
+		Offset:   directoryStreamBaseOffset,
+		Size:     1 << 20,
+	}, &offsetSink{limit: 64}, false)
+	if status != fuse.EINTR {
+		t.Fatalf("a canceled readdir returned %v, want %v", status, fuse.EINTR)
+	}
+}
