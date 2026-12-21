@@ -2,6 +2,7 @@ package storage
 
 import (
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -329,6 +330,60 @@ func TestExpiredVolumeIsDeletedByTheHeartbeat(t *testing.T) {
 	}
 	if _, err := os.Stat(dat); !os.IsNotExist(err) {
 		t.Fatalf("expired volume's .dat: %v, want it removed", err)
+	}
+}
+
+// A write landing on a TTL volume past its TTL renews it once done, and the
+// heartbeat no longer waits for it. Taken for expired, the volume went
+// unreported for the pulse, its locations dropped by the master, though the
+// write kept it.
+func TestExpiredVolumeBeingWrittenIsReported(t *testing.T) {
+	const sizeLimit = 30 << 30
+	for name, expiredFor := range map[string]time.Duration{
+		"within the removal delay": 2 * time.Minute,
+		"past the removal delay":   time.Hour,
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newTestStore(t, 1)
+			store.SetVolumeSizeLimit(sizeLimit)
+			location := store.Locations[0]
+			v := mountTestVolume(t, location, 1, "")
+			v.Ttl = &needle.TTL{Count: 1, Unit: needle.Hour}
+			fillTestVolume(t, v)
+			if _, m := v.ToVolumeInformationMessage(nil); m == nil {
+				t.Fatal("volume not reported")
+			}
+			v.lastModifiedTsSeconds = uint64(time.Now().Add(-time.Hour - expiredFor).Unix())
+
+			// A write in progress: the locks syncWrite holds while it appends.
+			v.dataFileSyncLock.Lock()
+			v.dataFileAccessLock.Lock()
+			endWrite := sync.OnceFunc(func() {
+				v.dataFileAccessLock.Unlock()
+				v.dataFileSyncLock.Unlock()
+			})
+			defer endWrite()
+
+			collected := make(chan *master_pb.Heartbeat, 1)
+			go func() { collected <- store.CollectHeartbeat() }()
+			var heartbeat *master_pb.Heartbeat
+			select {
+			case heartbeat = <-collected:
+			case <-time.After(5 * time.Second):
+				endWrite()
+				t.Fatal("the heartbeat waited for the write in progress")
+			}
+			endWrite()
+
+			if !slices.ContainsFunc(heartbeat.Volumes, func(m *master_pb.VolumeInformationMessage) bool {
+				return m.Id == uint32(v.Id)
+			}) {
+				t.Fatal("volume being written not reported")
+			}
+			if _, ok := location.FindVolume(v.Id); !ok {
+				t.Fatal("volume being written unmounted")
+			}
+		})
 	}
 }
 

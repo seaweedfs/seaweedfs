@@ -652,6 +652,17 @@ func (v *Volume) forgetStatus() {
 	v.statusLock.Unlock()
 }
 
+// beingWritten reports whether a write holds the volume, which status reads
+// do not wait for. Such a write renews a TTL volume's modified time only once
+// it is done, so the volume is not taken for expired meanwhile.
+func (v *Volume) beingWritten() bool {
+	if !v.dataFileAccessLock.TryRLock() {
+		return true
+	}
+	v.dataFileAccessLock.RUnlock()
+	return false
+}
+
 // holdStatusForCommit pins what collectStatus reports to the volume's status
 // as a compaction commit starts. The commit holds dataFileAccessLock across
 // makeupDiff and the reload, which on a large volume outlasts the master's

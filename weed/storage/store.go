@@ -725,7 +725,7 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			}
 
 			shouldDeleteVolume := false
-			if !v.expired(volumeMessage.Size, s.GetVolumeSizeLimit()) {
+			if v.beingWritten() || !v.expired(volumeMessage.Size, s.GetVolumeSizeLimit()) {
 				reportHash := reportHashOf(volumeMessage)
 				volumeDigest ^= reportHash
 				if s.volumeReport.record(volumeMessage, reportHash, reportPass) || sendFullList {
@@ -1326,7 +1326,7 @@ func (s *Store) DropUnreportedVolumes(announced []*master_pb.VolumeShortInformat
 			return true
 		}
 		_, reported := v.ToVolumeInformationMessage(nil)
-		if reported == nil || v.expired(reported.Size, s.GetVolumeSizeLimit()) {
+		if reported == nil || (!v.beingWritten() && v.expired(reported.Size, s.GetVolumeSizeLimit())) {
 			return true
 		}
 		ioErr, ioCount, quarantined := v.getIoErrorState()
