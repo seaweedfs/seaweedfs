@@ -59,6 +59,16 @@ func TestRenameSourceCandidates(t *testing.T) {
 			assert.Equal(t, tc.want, candidates)
 		})
 	}
+
+	t.Run("bucket named like the uploads folder", func(t *testing.T) {
+		r, err := http.NewRequest(http.MethodPut, "/.uploads/dst.txt?renameObject", nil)
+		require.NoError(t, err)
+		r.Header.Set(s3_constants.AmzRenameSource, ".uploads/key.txt")
+
+		candidates, errCode := renameSourceCandidates(r, ".uploads")
+		assert.Equal(t, s3err.ErrNone, errCode)
+		assert.Equal(t, []string{"key.txt"}, candidates)
+	})
 }
 
 func TestRenameSourceConditionalHeaders(t *testing.T) {
