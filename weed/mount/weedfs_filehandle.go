@@ -50,6 +50,12 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		} else {
 			entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
 			if status == fuse.ENOENT {
+				// Another client removed this name of a hard-linked file, and
+				// its event has not arrived: the file is opened through
+				// another name of the inode, which the event would leave.
+				if _, survives := wfs.inodeToPath.RemoveAliasOf(inode, path); survives {
+					continue
+				}
 				// The name the kernel resolved is gone from the filer: ESTALE
 				// has the open look it up again (with O_CREAT, create it),
 				// where ENOENT failed it.

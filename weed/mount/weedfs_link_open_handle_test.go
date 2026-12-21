@@ -95,6 +95,9 @@ func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current := s.resolve(r.Entry.Name)
+	if r.OExcl && current != nil {
+		return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrEntryAlreadyExists.Error(), ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
+	}
 	for _, c := range r.GetCondition().GetClauses() {
 		matches := false
 		switch c.Kind {

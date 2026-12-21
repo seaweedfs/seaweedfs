@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -252,7 +253,8 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	if err == nil {
 		var createResp *filer_pb.CreateEntryResponse
 		var createEvent *filer_pb.SubscribeMetadataResponse
-		createResp, err = wfs.streamCreateEntry(context.Background(), request, nil)
+		var answerLost atomic.Bool
+		createResp, err = wfs.streamCreateEntry(context.Background(), request, &answerLost)
 		if err == nil {
 			linkVersionTsNs = ackVersionTsNs(createResp)
 			linkSignature = createResp.GetLogSignature()
@@ -263,7 +265,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 					createEvent.TsNs = linkVersionTsNs
 				}
 			}
-		} else if stored, tsNs, signature, known := wfs.storedLink(newEntryPath, request.Entry.HardLinkId, err); stored != nil {
+		} else if stored, tsNs, signature, known := wfs.storedLink(newEntryPath, request.Entry.HardLinkId, err, answerLost.Load()); stored != nil {
 			// The create stored the link and its answer was lost: the retry
 			// was refused over the name it had stored, or nothing answered.
 			glog.V(0).Infof("Link %v -> %s: %v, but the name holds the link", oldEntryPath, newEntryPath, err)
@@ -370,11 +372,19 @@ func (wfs *WFS) applyLinkSourceUpdate(dir string, entry *filer_pb.Entry, resp *f
 // whether the filer showed what the name holds. A refusal that leaves the
 // name as it was needs no read.
 //
-// A name that holds the link id is a name of this file. Another mount that
-// linked the same file to the same name meanwhile stored it too; the link
-// then succeeds on both, and the count errs high, which keeps the data.
-func (wfs *WFS) storedLink(path util.FullPath, hardLinkId []byte, createErr error) (stored *filer_pb.Entry, tsNs int64, signature int32, known bool) {
+// A name that holds the link id is a name of this file, and this create's
+// own only if one of its sends may have stored it: answerLost says a send
+// ended without the filer's verdict. A create the filer refused on its only
+// send found the name there: another client linked the same file to it, and
+// link(2) fails on a name that exists, whatever it names. When an answer was
+// lost and another mount linked the same file to the same name meanwhile, the
+// two cannot be told apart; the link then succeeds on both, and the count
+// errs high, which keeps the data.
+func (wfs *WFS) storedLink(path util.FullPath, hardLinkId []byte, createErr error, answerLost bool) (stored *filer_pb.Entry, tsNs int64, signature int32, known bool) {
 	if len(hardLinkId) == 0 || (!errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) && !isRetryableFilerError(createErr)) {
+		return nil, 0, 0, true
+	}
+	if errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) && !answerLost {
 		return nil, 0, 0, true
 	}
 	// Not the request's context: an interrupted link still has to learn
