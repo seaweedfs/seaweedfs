@@ -1877,7 +1877,8 @@ async fn download_size_to_reserve(
 /// Go's reserveDownload: adds `size` to the inflight download bytes once the
 /// budget admits it (`upload_admits`), in the same atomic update that checks
 /// it, so reads arriving together cannot all pass a check none of them is
-/// counted in yet. Over budget the read is sent to a replica once when there
+/// counted in yet. Over budget a read without its needle's cookie is answered
+/// 404 (`read_cookie_matches`); any other is sent to a replica once when there
 /// is one, else it waits up to -inflightDownloadDataTimeout and is answered
 /// 429, as `check_download_limit` does.
 async fn reserve_download(
@@ -1918,6 +1919,9 @@ async fn reserve_download(
         metrics::INFLIGHT_DOWNLOAD_SIZE.set(in_flight);
         if !waited {
             waited = true;
+            if !read_cookie_matches(state, path).await {
+                return ControlFlow::Break(StatusCode::NOT_FOUND.into_response());
+            }
             metrics::HANDLER_COUNTER
                 .with_label_values(&[metrics::DOWNLOAD_LIMIT_COND])
                 .inc();
@@ -1934,6 +1938,37 @@ async fn reserve_download(
                 uri.query(),
             ));
         }
+    }
+}
+
+/// Go's readCookieMatches: reads the needle's metadata and reports whether
+/// `path` names it with its cookie. A read the budget refuses checks this
+/// first, so a request without the cookie is answered 404 as an admitted one
+/// is, and its status does not tell it that the needle exists or whether its
+/// size fits. A needle gone since it was looked up reports false, also a 404.
+async fn read_cookie_matches(state: &Arc<VolumeServerState>, path: &str) -> bool {
+    let Some((vid, needle_id, cookie)) = parse_url_path(path) else {
+        return false;
+    };
+    let state = state.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let mut plan =
+            crate::storage::store::Store::needle_read_plan(&state.store, vid, needle_id, false)?;
+        let mut n = Needle {
+            id: needle_id,
+            ..Needle::default()
+        };
+        plan.read_meta(&mut n)?;
+        Ok::<_, crate::storage::volume::VolumeError>(n.cookie)
+    })
+    .await;
+    match read {
+        Ok(Ok(found)) => found == cookie,
+        Ok(Err(
+            crate::storage::volume::VolumeError::NotFound
+            | crate::storage::volume::VolumeError::Deleted,
+        )) => false,
+        _ => true,
     }
 }
 
@@ -8553,6 +8588,7 @@ pub(crate) mod tests {
 
         let tmp = tempfile::TempDir::new().unwrap();
         let mut state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, 0x6e7b_0101, b"local");
         set_download_limit(&mut state, 10, std::time::Duration::from_millis(50));
         *state.current_master_url.write().await = "127.0.0.1:1".to_string();
         state.inflight_download_bytes.store(1, Ordering::Relaxed);
@@ -8566,14 +8602,13 @@ pub(crate) mod tests {
             .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
             .unwrap();
 
-        let path = "/1,0123456789abcdef";
         let uri: axum::http::Uri = path.parse().unwrap();
         let started = std::time::Instant::now();
         let flow = reserve_download(
             &state,
             &uri,
             &HeaderMap::new(),
-            path,
+            &path,
             VolumeId(1),
             &Method::GET,
             10,
@@ -8593,10 +8628,10 @@ pub(crate) mod tests {
     async fn download_reservation_with_no_wait_refuses_at_once() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, 0x6e7b_0102, b"nowait");
         set_download_limit(&mut state, 10, std::time::Duration::ZERO);
         state.inflight_download_bytes.store(1, Ordering::Relaxed);
 
-        let path = "/1,0123456789abcdef";
         let uri: axum::http::Uri = path.parse().unwrap();
         let flow = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -8604,7 +8639,7 @@ pub(crate) mod tests {
                 &state,
                 &uri,
                 &HeaderMap::new(),
-                path,
+                &path,
                 VolumeId(1),
                 &Method::GET,
                 10,
@@ -8615,6 +8650,36 @@ pub(crate) mod tests {
         match flow {
             ControlFlow::Break(resp) => assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS),
             ControlFlow::Continue(_) => panic!("a read over the budget must not be admitted"),
+        }
+    }
+
+    /// A read without the needle's cookie is answered 404 whether or not the
+    /// budget has room for the needle, so it learns neither that the needle
+    /// exists nor its size.
+    #[tokio::test]
+    async fn download_with_a_wrong_cookie_is_not_found_whether_or_not_it_fits() {
+        const ID: u64 = 0x6e7b_0103;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        put_test_needle(&state, ID, &[b'c'; 1000]);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, 3 * size, std::time::Duration::from_secs(5));
+        let wrong_cookie = format!("/1,{:x}{:08x}", ID, TEST_COOKIE ^ 1);
+        for in_flight in [0, 2 * size + 1] {
+            state
+                .inflight_download_bytes
+                .store(in_flight, Ordering::Relaxed);
+            let (status, _, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                send_read(&state, Method::GET, &wrong_cookie, None),
+            )
+            .await
+            .expect("a read with a wrong cookie waited for budget");
+            assert_eq!(status, StatusCode::NOT_FOUND, "in flight {in_flight}");
+            assert_eq!(
+                state.inflight_download_bytes.load(Ordering::Relaxed),
+                in_flight
+            );
         }
     }
 
