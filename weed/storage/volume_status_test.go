@@ -75,9 +75,16 @@ func TestStatusReadsDoNotWaitForAWriteInProgress(t *testing.T) {
 	}
 
 	endWrite()
-	// The read skipped during the write runs once the write is done.
+	// The read skipped during the write runs once the write is done, and
+	// keeps what it found.
 	deadline := time.Now().Add(5 * time.Second)
-	for v.refreshing.Load() {
+	for {
+		v.statusLock.Lock()
+		known := v.known
+		v.statusLock.Unlock()
+		if known != nil && known.status.fileCount == 4 {
+			break
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("the status read after the write did not finish")
 		}
@@ -383,6 +390,10 @@ func TestStatusReadDuringAWriteQueuedBehindARefreshIsRefreshedAfterIt(t *testing
 
 	// The next write queues for the volume behind that read.
 	locked, release := make(chan struct{}), make(chan struct{})
+	// Released on every exit, so a failed check does not leave the writer
+	// holding the volume that the deferred Close waits for.
+	releaseWriter := sync.OnceFunc(func() { close(release) })
+	defer releaseWriter()
 	go func() {
 		v.dataFileAccessLock.Lock()
 		close(locked)
@@ -408,7 +419,7 @@ func TestStatusReadDuringAWriteQueuedBehindARefreshIsRefreshedAfterIt(t *testing
 		t.Fatal("the second write never got the volume")
 	}
 	written := time.Now()
-	close(release)
+	releaseWriter()
 
 	// The volume is read again once the second write is done.
 	deadline = time.Now().Add(5 * time.Second)
