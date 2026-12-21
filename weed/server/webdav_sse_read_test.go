@@ -174,6 +174,23 @@ func TestWebDavCopyReadRefusesSSES3Source(t *testing.T) {
 	}
 }
 
+// A COPY's read refuses a remote-only source that the remote cache returns
+// SSE-S3 encrypted, before any of its plaintext is read.
+func TestWebDavCopyReadRefusesCachedSSES3Source(t *testing.T) {
+	km := ssetest.UseKEK(t)
+	fs, _ := newRemoteCacheFS(t, func(cached *filer_pb.Entry) (*filer_pb.Entry, error) {
+		enc := ssetest.Inline(t, bytes.Repeat([]byte("s"), len(remoteObject)))
+		enc.Name, enc.RemoteEntry = cached.Name, cached.RemoteEntry
+		return enc, nil
+	})
+	fs.option.SSEKeyManager = km
+	ctx := context.WithValue(context.Background(), putOutcomeKey{}, &putOutcome{copying: true})
+	f := &WebDavFile{fs: fs, name: "/buckets/b/remote.bin", ctx: ctx}
+	if n, err := f.Read(make([]byte, 64)); n != 0 || !errors.Is(err, errEncryptedContent) {
+		t.Fatalf("COPY read of a source cached as SSE-S3 = %d, %v, want errEncryptedContent", n, err)
+	}
+}
+
 // Without SSE enabled from [s3.sse], a KEK that S3 in the same process loaded
 // changes nothing: SSE-S3 objects stay refused.
 func TestWebDavSSES3RefusedWithoutSSE(t *testing.T) {

@@ -1580,6 +1580,9 @@ func (f *WebDavFile) loadEntry() (err error) {
 		if err != nil {
 			return err
 		}
+		if err := f.checkReadable(cached); err != nil {
+			return err
+		}
 		f.entry = cached
 	}
 	return nil
