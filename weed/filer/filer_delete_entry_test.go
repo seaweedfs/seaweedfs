@@ -316,3 +316,23 @@ func TestRecursiveDeleteFailureKeepsChunksItCannotProveFree(t *testing.T) {
 		})
 	}
 }
+
+// The cleanup reads the folder again to its last page: a child still stored
+// past the first page keeps its chunks.
+func TestRecursiveDeleteFailureListsEveryPage(t *testing.T) {
+	children := PaginationSize + 10
+	f, store := newPartialDeleteFiler(t, children, 5)
+	err := f.DeleteEntryMetaAndData(context.Background(), "/d", true, false, true, false, nil, time.Time{})
+	require.ErrorContains(t, err, "write conflict")
+
+	removed := map[string]bool{}
+	store.mu.Lock()
+	for i := 0; i < children; i++ {
+		if _, stored := store.entries[string(partialDeleteChildPath(i))]; !stored {
+			removed[partialDeleteChunkId(i)] = true
+		}
+	}
+	store.mu.Unlock()
+	require.Len(t, removed, 5)
+	require.Equal(t, removed, pendingDeletionIds(f))
+}
