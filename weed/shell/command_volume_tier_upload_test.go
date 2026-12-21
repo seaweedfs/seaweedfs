@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -337,11 +338,11 @@ func TestFilterTierUploadByDiskUsage(t *testing.T) {
 		}}},
 	}}}
 
-	got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{4, 7, 1, 2, 3, 6, 5, 8}, 90)
+	got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{4, 7, 1, 2, 3, 6, 5, 8}, 90, nil)
 	if want := []needle.VolumeId{7, 8, 1, 2, 6}; !slices.Equal(got, want) {
 		t.Fatalf("selected %v, want %v", got, want)
 	}
-	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{4, 7, 1, 2, 3, 6, 5, 8}, 99); !slices.Equal(got, []needle.VolumeId{7, 8, 2}) {
+	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{4, 7, 1, 2, 3, 6, 5, 8}, 99, nil); !slices.Equal(got, []needle.VolumeId{7, 8, 2}) {
 		t.Fatalf("at 99%%: selected %v, want [7 8 2]", got)
 	}
 }
@@ -366,7 +367,7 @@ func TestFilterTierUploadByDiskUsageAtTheMark(t *testing.T) {
 				}}},
 			}}},
 		}}}
-		got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1}, tc.percent)
+		got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1}, tc.percent, nil)
 		if selected := slices.Equal(got, []needle.VolumeId{1}); selected != tc.want {
 			t.Errorf("total %d free %d at %d%%: selected %v, want %v", tc.total, tc.free, tc.percent, got, tc.want)
 		}
@@ -389,8 +390,38 @@ func TestFilterTierUploadByDiskUsageCountsUnfinishedUploadsFirst(t *testing.T) {
 			}}},
 		}}},
 	}}}
-	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1, 2}, 90); !slices.Equal(got, []needle.VolumeId{2}) {
+	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1, 2}, 90, nil); !slices.Equal(got, []needle.VolumeId{2}) {
 		t.Fatalf("selected %v, want [2]", got)
+	}
+}
+
+func TestFilterTierUploadByDiskUsageFinishesFrozenUploads(t *testing.T) {
+	readOnly := func(id uint32, canDelete bool) *master_pb.VolumeInformationMessage {
+		return &master_pb.VolumeInformationMessage{Id: id, Size: 100, ReadOnly: true, ReadOnlyCanDelete: canDelete}
+	}
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+			// below the mark
+			{Id: "a", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{readOnly(1, false), readOnly(2, false), readOnly(3, true), {Id: 4, Size: 100}},
+				DiskTotalBytes: 1000,
+				DiskFreeBytes:  500,
+			}}},
+		}}},
+	}}}
+	var asked []needle.VolumeId
+	got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1, 2, 3, 4}, 90, func(vid needle.VolumeId, server pb.ServerAddress) bool {
+		asked = append(asked, vid)
+		if server != "a" {
+			t.Errorf("volume %d: asked %s", vid, server)
+		}
+		return vid == 1
+	})
+	if !slices.Equal(got, []needle.VolumeId{1}) {
+		t.Fatalf("selected %v, want [1]", got)
+	}
+	if !slices.Equal(asked, []needle.VolumeId{1, 2}) {
+		t.Fatalf("asked about %v, want [1 2]", asked)
 	}
 }
 
@@ -403,7 +434,7 @@ func TestFilterTierUploadByDiskUsageSkipsSummedDisks(t *testing.T) {
 			}}},
 		}}},
 	}}}
-	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1, 2}, 90); len(got) != 0 {
+	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1, 2}, 90, nil); len(got) != 0 {
 		t.Fatalf("selected %v from disks reporting only their summed bytes", got)
 	}
 }
