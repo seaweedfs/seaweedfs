@@ -21,9 +21,16 @@ var compactionMemoryPressurePoll = time.Second
 // pressure: compactionMemoryPressurePause in all, however many of its needles
 // find the container near its limit. The check runs for every needle, so a
 // bound per call would let a server that stays busy pause the compaction once
-// per needle.
+// per needle. Only time spent waiting is charged: a compaction that copies
+// for a while between two pauses keeps what is left.
+//
+// When the caller set a deadline, the allowance is at most half the time left
+// to it at the first pause: the master and the vacuum worker give a small
+// volume's compaction only a few minutes, and a compaction that waited out
+// its whole RPC deadline would be cleaned up instead of committed.
 type compactionPause struct {
-	deadline time.Time
+	started   bool
+	remaining time.Duration
 }
 
 // waitOutMemoryPressure blocks while the container is near its memory limit,
@@ -33,16 +40,21 @@ func (p *compactionPause) waitOutMemoryPressure(ctx context.Context) bool {
 	if !mempressure.Refusing() {
 		return true
 	}
-	if p.deadline.IsZero() {
-		p.deadline = time.Now().Add(compactionMemoryPressurePause)
+	if !p.started {
+		p.started = true
+		p.remaining = compactionMemoryPressurePause
+		if deadline, ok := ctx.Deadline(); ok {
+			p.remaining = min(p.remaining, time.Until(deadline)/2)
+		}
 	}
-	wait := time.Until(p.deadline)
-	if wait <= 0 {
+	if p.remaining <= 0 {
 		return true
 	}
 	mempressure.Refused("volumeServer", "compact")
 	glog.V(0).Infof("compaction paused: container memory is near its limit")
-	deadline := time.NewTimer(wait)
+	start := time.Now()
+	defer func() { p.remaining -= time.Since(start) }()
+	deadline := time.NewTimer(p.remaining)
 	defer deadline.Stop()
 	tick := time.NewTicker(compactionMemoryPressurePoll)
 	defer tick.Stop()
@@ -51,7 +63,7 @@ func (p *compactionPause) waitOutMemoryPressure(ctx context.Context) bool {
 		case <-ctx.Done():
 			return false
 		case <-deadline.C:
-			glog.V(0).Infof("compaction resumes after %v under memory pressure", compactionMemoryPressurePause)
+			glog.V(0).Infof("compaction resumes under memory pressure: its pause allowance is spent")
 			return true
 		case <-tick.C:
 		}

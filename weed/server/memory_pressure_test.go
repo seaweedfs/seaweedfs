@@ -312,8 +312,43 @@ func TestCompactionWaitsOutMemoryPressure(t *testing.T) {
 	t.Run("stops when the caller goes away", func(t *testing.T) {
 		compactionMemoryPressurePause = time.Minute
 		underMemoryPressure(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-		defer cancel()
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(30*time.Millisecond, cancel)
 		require.False(t, (&compactionPause{}).waitOutMemoryPressure(ctx))
+	})
+
+	// A caller with a deadline shorter than twice the allowance (the master
+	// and the vacuum worker give a small volume three minutes) gets half its
+	// time left as the allowance, so the compaction goes on and can finish
+	// before the caller gives up on it.
+	t.Run("the allowance is at most half the caller's time left", func(t *testing.T) {
+		compactionMemoryPressurePause = time.Minute
+		underMemoryPressure(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		require.True(t, (&compactionPause{}).waitOutMemoryPressure(ctx), "the pause outlasted the caller")
+		waited := time.Since(start)
+		require.GreaterOrEqual(t, waited, 150*time.Millisecond)
+		require.Less(t, waited, 300*time.Millisecond)
+		require.NoError(t, ctx.Err(), "no time was left for the compaction")
+	})
+
+	// Only time spent paused counts: a compaction that copied for longer than
+	// the allowance between two pauses can still pause the second time.
+	t.Run("time spent copying is not charged", func(t *testing.T) {
+		compactionMemoryPressurePause = 200 * time.Millisecond
+		var pause compactionPause
+		lift := underMemoryPressure(t)
+		time.AfterFunc(50*time.Millisecond, lift)
+		require.True(t, pause.waitOutMemoryPressure(context.Background()))
+
+		time.Sleep(250 * time.Millisecond) // copying, under no pressure
+		underMemoryPressure(t)
+		start := time.Now()
+		require.True(t, pause.waitOutMemoryPressure(context.Background()))
+		waited := time.Since(start)
+		require.GreaterOrEqual(t, waited, 100*time.Millisecond, "the copying time was charged to the allowance")
+		require.Less(t, waited, 190*time.Millisecond, "the first pause was not charged")
 	})
 }
