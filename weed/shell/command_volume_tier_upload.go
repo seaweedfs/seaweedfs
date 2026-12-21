@@ -84,11 +84,10 @@ func (c *commandVolumeTierUpload) Help() string {
 	With -maxDiskUsagePercent, only volumes with a local replica on a physical disk
 	used at or above that percentage are uploaded, least recently written first,
 	until each such disk is projected below 95% of the mark. Volumes whose upload
-	reached only some replicas, or was stopped before it reached any, are
-	uploaded first. Servers that do not report disk bytes, or report them only
-	summed over several disks, are skipped. Several -dir on one filesystem each
-	report the whole filesystem, so more volumes may be uploaded than needed
-	there.
+	reached only some replicas are uploaded first. Servers that do not report disk
+	bytes, or report them only summed over several disks, are skipped. Several
+	-dir on one filesystem each report the whole filesystem, so more volumes may
+	be uploaded than needed there.
 
 	Each replica keeps its own local index pointing at the same remote object,
 	so the volume keeps its replica count for reads after tiering.
@@ -157,13 +156,7 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 		return err
 	}
 	if *maxDiskUsagePercent > 0 {
-		volumeIds = filterTierUploadByDiskUsage(topologyInfo, volumeIds, *maxDiskUsagePercent, func(vid needle.VolumeId, server pb.ServerAddress) bool {
-			savedReadOnly, err := volumeSavedReadOnly(commandEnv, vid, server)
-			if err != nil {
-				fmt.Fprintf(writer, "check volume %d read-only mark on %s: %v\n", vid, server, err)
-			}
-			return err == nil && !savedReadOnly
-		})
+		volumeIds = filterTierUploadByDiskUsage(topologyInfo, volumeIds, *maxDiskUsagePercent)
 	}
 	fmt.Printf("tier upload volumes: %v\n", volumeIds)
 	var errs []error
@@ -229,9 +222,8 @@ func collectVolumeIdsForTierUpload(topologyInfo *master_pb.TopologyInfo, volumeS
 // filterTierUploadByDiskUsage keeps, in order, the volumes with a local replica
 // on a physical disk used at or above maxDiskUsagePercent, until uploading them
 // is projected to bring every such disk below 95% of that mark. Volumes already
-// on the remote tier on some replica, or frozen by an upload on one, come first
-// so that upload finishes.
-func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []needle.VolumeId, maxDiskUsagePercent int, frozen func(needle.VolumeId, pb.ServerAddress) bool) (selected []needle.VolumeId) {
+// on the remote tier on some replica come first so an earlier upload finishes.
+func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []needle.VolumeId, maxDiskUsagePercent int) (selected []needle.VolumeId) {
 	type physicalDisk struct {
 		node, diskType string
 		diskId         uint32
@@ -239,14 +231,11 @@ func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []ne
 	bytesToFree := make(map[physicalDisk]float64)
 	replicaBytes := make(map[needle.VolumeId]map[physicalDisk]uint64)
 	unfinished := make(map[needle.VolumeId]bool)
-	readOnlyAt := make(map[needle.VolumeId]pb.ServerAddress)
 	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
 		for diskType, diskInfo := range dn.DiskInfos {
 			for _, v := range diskInfo.VolumeInfos {
 				if v.RemoteStorageName != "" {
 					unfinished[needle.VolumeId(v.Id)] = true
-				} else if v.ReadOnly && !v.ReadOnlyCanDelete {
-					readOnlyAt[needle.VolumeId(v.Id)] = pb.NewServerAddressFromDataNode(dn)
 				}
 			}
 			disks := diskInfo.SplitByPhysicalDisk()
@@ -292,7 +281,7 @@ func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []ne
 	}
 	var fresh []needle.VolumeId
 	for _, vid := range vids {
-		if server, readOnly := readOnlyAt[vid]; unfinished[vid] || readOnly && frozen(vid, server) {
+		if unfinished[vid] {
 			pick(vid)
 		} else {
 			fresh = append(fresh, vid)
