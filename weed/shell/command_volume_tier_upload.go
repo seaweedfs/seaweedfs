@@ -84,7 +84,7 @@ func (c *commandVolumeTierUpload) Help() string {
 	With -maxDiskUsagePercent, only volumes with a local replica on a physical disk
 	used at or above that percentage are uploaded, least recently written first,
 	until each such disk is projected below 95% of the mark. Volumes whose upload
-	reached only some replicas are uploaded too. Servers that do not report disk
+	reached only some replicas are uploaded first. Servers that do not report disk
 	bytes, or report them only summed over several disks, are skipped. Several
 	-dir on one filesystem each report the whole filesystem, so more volumes may
 	be uploaded than needed there.
@@ -222,7 +222,7 @@ func collectVolumeIdsForTierUpload(topologyInfo *master_pb.TopologyInfo, volumeS
 // filterTierUploadByDiskUsage keeps, in order, the volumes with a local replica
 // on a physical disk used at or above maxDiskUsagePercent, until uploading them
 // is projected to bring every such disk below 95% of that mark. Volumes already
-// on the remote tier on some replica are kept so an earlier upload finishes.
+// on the remote tier on some replica come first so an earlier upload finishes.
 func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []needle.VolumeId, maxDiskUsagePercent int) (selected []needle.VolumeId) {
 	type physicalDisk struct {
 		node, diskType string
@@ -268,16 +268,7 @@ func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []ne
 		}
 	})
 
-	for _, vid := range vids {
-		frees := false
-		for disk := range replicaBytes[vid] {
-			if _, pressured := bytesToFree[disk]; pressured {
-				frees = true
-			}
-		}
-		if !frees && !unfinished[vid] {
-			continue
-		}
+	pick := func(vid needle.VolumeId) {
 		selected = append(selected, vid)
 		for disk, size := range replicaBytes[vid] {
 			if _, pressured := bytesToFree[disk]; !pressured {
@@ -285,6 +276,22 @@ func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []ne
 			}
 			if bytesToFree[disk] -= float64(size); bytesToFree[disk] < 0 {
 				delete(bytesToFree, disk)
+			}
+		}
+	}
+	var fresh []needle.VolumeId
+	for _, vid := range vids {
+		if unfinished[vid] {
+			pick(vid)
+		} else {
+			fresh = append(fresh, vid)
+		}
+	}
+	for _, vid := range fresh {
+		for disk := range replicaBytes[vid] {
+			if _, pressured := bytesToFree[disk]; pressured {
+				pick(vid)
+				break
 			}
 		}
 	}

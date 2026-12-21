@@ -338,11 +338,11 @@ func TestFilterTierUploadByDiskUsage(t *testing.T) {
 	}}}
 
 	got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{4, 7, 1, 2, 3, 6, 5, 8}, 90)
-	if want := []needle.VolumeId{7, 1, 2, 6, 8}; !slices.Equal(got, want) {
+	if want := []needle.VolumeId{7, 8, 1, 2, 6}; !slices.Equal(got, want) {
 		t.Fatalf("selected %v, want %v", got, want)
 	}
-	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{4, 7, 1, 2, 3, 6, 5, 8}, 99); !slices.Equal(got, []needle.VolumeId{7, 2, 8}) {
-		t.Fatalf("at 99%%: selected %v, want [7 2 8]", got)
+	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{4, 7, 1, 2, 3, 6, 5, 8}, 99); !slices.Equal(got, []needle.VolumeId{7, 8, 2}) {
+		t.Fatalf("at 99%%: selected %v, want [7 8 2]", got)
 	}
 }
 
@@ -370,6 +370,27 @@ func TestFilterTierUploadByDiskUsageAtTheMark(t *testing.T) {
 		if selected := slices.Equal(got, []needle.VolumeId{1}); selected != tc.want {
 			t.Errorf("total %d free %d at %d%%: selected %v, want %v", tc.total, tc.free, tc.percent, got, tc.want)
 		}
+	}
+}
+
+func TestFilterTierUploadByDiskUsageCountsUnfinishedUploadsFirst(t *testing.T) {
+	tiered := &master_pb.VolumeInformationMessage{Id: 2, Size: 200, RemoteStorageName: "s3.default"}
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+			// needs 145 bytes freed, which the unfinished volume 2 alone frees
+			{Id: "a", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{{Id: 1, Size: 100}, {Id: 2, Size: 200}},
+				DiskTotalBytes: 1000,
+			}}},
+			{Id: "b", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{tiered},
+				DiskTotalBytes: 1000,
+				DiskFreeBytes:  1000,
+			}}},
+		}}},
+	}}}
+	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1, 2}, 90); !slices.Equal(got, []needle.VolumeId{2}) {
+		t.Fatalf("selected %v, want [2]", got)
 	}
 }
 
