@@ -169,21 +169,10 @@ impl WriteQueue {
     ///
     /// Returns `Err` if the worker has shut down or the response channel was dropped.
     /// `pending` is the upload's tracking from before its body was read.
+    /// `hold` is kept until the write is handed to its worker or given up,
+    /// also after the caller is gone: an upload's charge for the body the
+    /// write carries.
     pub async fn submit(
-        &self,
-        volume_id: VolumeId,
-        needle: Needle,
-        fsync: bool,
-        pending: Option<PendingWrite>,
-    ) -> WriteResult {
-        self.submit_holding(volume_id, needle, fsync, pending, ())
-            .await
-    }
-
-    /// `submit`, with `hold` kept until the write is handed to its worker or
-    /// given up, also after the caller is gone: an upload's charge for the
-    /// body the write carries.
-    pub async fn submit_holding(
         &self,
         volume_id: VolumeId,
         needle: Needle,
@@ -563,7 +552,7 @@ mod tests {
             ..Needle::default()
         };
 
-        let result = queue.submit(VolumeId(999), needle, false, None).await;
+        let result = queue.submit(VolumeId(999), needle, false, None, ()).await;
         assert!(result.is_err());
         match result {
             Err(VolumeError::NotFound) => {} // expected
@@ -588,7 +577,7 @@ mod tests {
                     data_size: 10,
                     ..Needle::default()
                 };
-                q.submit(VolumeId(1), needle, false, None).await
+                q.submit(VolumeId(1), needle, false, None, ()).await
             }));
         }
 
@@ -617,7 +606,7 @@ mod tests {
                     data_size: 4,
                     ..Needle::default()
                 };
-                q.submit(VolumeId(42), needle, false, None).await
+                q.submit(VolumeId(42), needle, false, None, ()).await
             }));
         }
 
@@ -710,7 +699,7 @@ mod tests {
             data_size: 0,
             ..Needle::default()
         };
-        let result = queue2.submit(VolumeId(1), needle, false, None).await;
+        let result = queue2.submit(VolumeId(1), needle, false, None, ()).await;
         assert!(result.is_err()); // NotFound is fine -- the point is it doesn't panic
     }
 
@@ -862,7 +851,7 @@ mod tests {
         };
         let a1 = tokio::spawn({
             let queue = queue.clone();
-            async move { queue.submit(VolumeId(1), needle_a, false, None).await }
+            async move { queue.submit(VolumeId(1), needle_a, false, None, ()).await }
         });
         // The hook parks on a blocking thread, so wait on the barrier off the
         // runtime worker.
@@ -881,7 +870,7 @@ mod tests {
             ..Needle::default()
         };
         queue
-            .submit(VolumeId(2), needle_b, true, None)
+            .submit(VolumeId(2), needle_b, true, None, ())
             .await
             .unwrap();
 
@@ -895,7 +884,7 @@ mod tests {
         };
         let mut a2 = tokio::spawn({
             let queue = queue.clone();
-            async move { queue.submit(VolumeId(1), needle_a2, false, None).await }
+            async move { queue.submit(VolumeId(1), needle_a2, false, None, ()).await }
         });
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(200), &mut a2)
@@ -964,7 +953,7 @@ mod tests {
 
         let start = tokio::time::Instant::now();
         queue
-            .submit(VolumeId(1), needle(1), true, None)
+            .submit(VolumeId(1), needle(1), true, None, ())
             .await
             .unwrap();
         assert!(start.elapsed() >= Duration::from_secs(30));
@@ -975,7 +964,7 @@ mod tests {
         let armed = queue.windows_armed_for_test();
         let second = tokio::spawn({
             let queue = queue.clone();
-            async move { queue.submit(VolumeId(1), needle(2), true, None).await }
+            async move { queue.submit(VolumeId(1), needle(2), true, None, ()).await }
         });
         for _ in 0..10_000 {
             if queue.windows_armed_for_test() > armed {
@@ -986,7 +975,7 @@ mod tests {
         assert!(queue.windows_armed_for_test() > armed);
         let third = tokio::spawn({
             let queue = queue.clone();
-            async move { queue.submit(VolumeId(1), needle(3), true, None).await }
+            async move { queue.submit(VolumeId(1), needle(3), true, None, ()).await }
         });
         let (second, third) = tokio::join!(second, third);
         second.unwrap().unwrap();
@@ -1088,7 +1077,7 @@ mod tests {
         let (state, queue) = rewrite_test_queue(&tmp);
         let needle = rewrite_test_needle;
         let (_, _, unchanged) = queue
-            .submit(VolumeId(1), needle(1, b"payload"), true, None)
+            .submit(VolumeId(1), needle(1, b"payload"), true, None, ())
             .await
             .unwrap();
         assert!(!unchanged);
@@ -1104,14 +1093,14 @@ mod tests {
         let rewrite = tokio::spawn({
             let queue = queue.clone();
             let n = needle(1, b"payload");
-            async move { queue.submit(VolumeId(1), n, true, None).await }
+            async move { queue.submit(VolumeId(1), n, true, None, ()).await }
         });
         rewrite_read_reached(reached_rx).await;
 
         // The worker is free: another write of the volume lands meanwhile.
         let other = tokio::time::timeout(
             Duration::from_secs(5),
-            queue.submit(VolumeId(1), needle(2, b"another file"), true, None),
+            queue.submit(VolumeId(1), needle(2, b"another file"), true, None, ()),
         )
         .await;
         let _ = release_tx.send(());
@@ -1136,7 +1125,13 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let (state, queue) = rewrite_test_queue(&tmp);
         queue
-            .submit(VolumeId(1), rewrite_test_needle(1, b"original"), true, None)
+            .submit(
+                VolumeId(1),
+                rewrite_test_needle(1, b"original"),
+                true,
+                None,
+                (),
+            )
             .await
             .unwrap();
         let (_, vol) = state
@@ -1150,7 +1145,7 @@ mod tests {
         let rewrite = tokio::spawn({
             let queue = queue.clone();
             let n = rewrite_test_needle(1, b"changed");
-            async move { queue.submit(VolumeId(1), n, true, None).await }
+            async move { queue.submit(VolumeId(1), n, true, None, ()).await }
         });
         rewrite_read_reached(reached_rx).await;
         rewrite.abort();

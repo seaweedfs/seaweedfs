@@ -3998,7 +3998,7 @@ async fn write_upload_needle(
     let queued = fsync && !*state.is_stopping.read().unwrap();
     if queued && let Some(wq) = state.write_queue.get() {
         return wq
-            .submit_holding(vid, n, fsync, Some(pending), charge)
+            .submit(vid, n, fsync, Some(pending), charge)
             .await
             .map(Ok);
     }
@@ -7639,22 +7639,10 @@ pub(crate) mod tests {
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 0);
     }
 
-    /// write_upload_needle for a write tracked on volume 1, as post_handler
-    /// tracks it.
+    /// write_upload_needle for a write tracked on volume 1 and charged
+    /// `bytes` of the inflight upload bytes, as post_handler tracks and
+    /// charges it.
     async fn write_tracked_needle(
-        state: &Arc<VolumeServerState>,
-        n: Needle,
-        fsync: bool,
-    ) -> Result<
-        Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
-        crate::storage::volume::VolumeError,
-    > {
-        write_tracked_needle_charged(state, n, fsync, 0).await
-    }
-
-    /// write_tracked_needle for an upload charged `bytes` of the inflight
-    /// upload bytes, as post_handler charges it.
-    async fn write_tracked_needle_charged(
         state: &Arc<VolumeServerState>,
         n: Needle,
         fsync: bool,
@@ -11688,7 +11676,7 @@ Content-Type: application/octet-stream\r\n\r\n"
             n.checksum = CRC::new(&n.data);
             let write = tokio::spawn({
                 let state = state.clone();
-                async move { write_tracked_needle(&state, n, fsync).await }
+                async move { write_tracked_needle(&state, n, fsync, 0).await }
             });
             let deadline = Instant::now() + Duration::from_secs(10);
             while vol.pending_writes_for_test(NeedleId(id)) == 0 {
@@ -11771,7 +11759,7 @@ Content-Type: application/octet-stream\r\n\r\n"
 
             let write = tokio::spawn({
                 let state = state.clone();
-                async move { write_tracked_needle_charged(&state, n, fsync, 14).await }
+                async move { write_tracked_needle(&state, n, fsync, 14).await }
             });
             let deadline = Instant::now() + Duration::from_secs(10);
             while vol.pending_writes_for_test(id) < 2 {
@@ -11936,20 +11924,20 @@ Content-Type: application/octet-stream\r\n\r\n"
             n
         };
 
-        write_tracked_needle(&state, needle(0x6e7a_0b01), true)
+        write_tracked_needle(&state, needle(0x6e7a_0b01), true, 0)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(queue.submits_for_test(), 1);
 
-        write_tracked_needle(&state, needle(0x6e7a_0b02), false)
+        write_tracked_needle(&state, needle(0x6e7a_0b02), false, 0)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(queue.submits_for_test(), 1);
 
         *state.is_stopping.write().unwrap() = true;
-        write_tracked_needle(&state, needle(0x6e7a_0b03), true)
+        write_tracked_needle(&state, needle(0x6e7a_0b03), true, 0)
             .await
             .unwrap()
             .unwrap();
