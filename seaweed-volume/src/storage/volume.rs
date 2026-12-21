@@ -3198,8 +3198,14 @@ impl Volume {
     }
 
     /// Go's Volume.ReadNeedleHeader: only the header of `id`'s record, its
-    /// cookie, id and size, whatever the needle's version or flags.
-    pub fn read_needle_header(&self, id: NeedleId) -> Result<Needle, VolumeError> {
+    /// cookie, id and size, whatever the needle's version or flags. With
+    /// `read_deleted` it reads a deleted needle's record, as
+    /// `read_needle_with_option` does.
+    pub fn read_needle_header(
+        &self,
+        id: NeedleId,
+        read_deleted: bool,
+    ) -> Result<Needle, VolumeError> {
         let _guard = self.data_file_access_control.read_lock();
         if let Some(e) = self.unavailable_error() {
             return Err(e);
@@ -3210,8 +3216,12 @@ impl Volume {
             .get(id)?
             .filter(|nv| !nv.offset.is_zero())
             .ok_or(VolumeError::NotFound)?;
-        if nv.size.is_deleted() {
-            return Err(VolumeError::Deleted);
+        let mut size = nv.size;
+        if size.is_deleted() {
+            if !read_deleted || size.is_tombstone() {
+                return Err(VolumeError::Deleted);
+            }
+            size = Size(-size.0);
         }
         let offset = nv.offset.to_actual_offset() as u64;
         let mut header = [0u8; NEEDLE_HEADER_SIZE];
@@ -3219,14 +3229,14 @@ impl Volume {
         let mut n = Needle::default();
         n.read_header(&header);
         #[cfg(not(feature = "5bytes"))]
-        if (n.id != id || n.size != nv.size)
+        if (n.id != id || n.size != size)
             && self
                 .read_exact_at_backend(&io, &mut header, offset + MAX_POSSIBLE_VOLUME_SIZE)
                 .is_ok()
         {
             n.read_header(&header);
         }
-        if n.id != id || n.size != nv.size {
+        if n.id != id || n.size != size {
             return Err(VolumeError::NotFound);
         }
         Ok(n)

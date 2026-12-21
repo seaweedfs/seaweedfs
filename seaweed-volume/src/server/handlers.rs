@@ -1772,7 +1772,9 @@ fn is_proxied_query(query_string: &str) -> bool {
     query_string.split('&').any(|kv| kv == "proxied=true")
 }
 
-/// Download throttling — Go's checkDownloadLimit + waitForDownloadSlot.
+/// Download throttling — Go's checkDownloadLimit + waitForDownloadSlot. Over
+/// the limit a GET without its needle's cookie is answered 404
+/// (`read_cookie_matches`).
 /// `Continue(true)` when the reply must count toward the inflight download bytes.
 async fn check_download_limit(
     state: &Arc<VolumeServerState>,
@@ -1790,6 +1792,9 @@ async fn check_download_limit(
 
     let current = state.inflight_download_bytes.load(Ordering::Relaxed);
     if current > state.concurrent_download_limit {
+        if method == Method::GET && !read_cookie_matches(state, uri).await {
+            return ControlFlow::Break(StatusCode::NOT_FOUND.into_response());
+        }
         metrics::HANDLER_COUNTER
             .with_label_values(&[metrics::DOWNLOAD_LIMIT_COND])
             .inc();
@@ -1919,7 +1924,7 @@ async fn reserve_download(
         metrics::INFLIGHT_DOWNLOAD_SIZE.set(in_flight);
         if !waited {
             waited = true;
-            if !read_cookie_matches(state, path).await {
+            if !read_cookie_matches(state, uri).await {
                 return ControlFlow::Break(StatusCode::NOT_FOUND.into_response());
             }
             metrics::HANDLER_COUNTER
@@ -1942,19 +1947,28 @@ async fn reserve_download(
 }
 
 /// Go's readCookieMatches: reads the needle's header and reports whether
-/// `path` names it with its cookie. A read the budget refuses checks this
+/// `uri` names it with its cookie. A read the budget refuses checks this
 /// first, so a request without the cookie is answered 404 as an admitted one
 /// is, and its status does not tell it that the needle exists or whether its
 /// size fits. Only the header is read, since the payload has no room in the
-/// budget. A needle gone since it was looked up reports false, also a 404.
-async fn read_cookie_matches(state: &Arc<VolumeServerState>, path: &str) -> bool {
-    let Some((vid, needle_id, cookie)) = parse_url_path(path) else {
-        return false;
+/// budget. A missing needle reports false, also a 404; a request it cannot
+/// tell, a malformed path or a volume this server does not hold, reports true.
+async fn read_cookie_matches(state: &Arc<VolumeServerState>, uri: &axum::http::Uri) -> bool {
+    let Some((vid, needle_id, cookie)) = parse_url_path(uri.path()) else {
+        return true;
     };
     let Some((_, volume)) = state.store.read().unwrap().find_volume(vid) else {
         return true;
     };
-    match tokio::task::spawn_blocking(move || volume.read_needle_header(needle_id)).await {
+    let read_deleted = uri
+        .query()
+        .and_then(|q| serde_urlencoded::from_str::<ReadQueryParams>(q).ok())
+        .and_then(|q| q.read_deleted)
+        .as_deref()
+        == Some("true");
+    match tokio::task::spawn_blocking(move || volume.read_needle_header(needle_id, read_deleted))
+        .await
+    {
         Ok(Ok(n)) => n.cookie == cookie,
         Ok(Err(
             crate::storage::volume::VolumeError::NotFound
@@ -8140,13 +8154,13 @@ pub(crate) mod tests {
             .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
             .unwrap();
 
-        let path = "/1,0123456789abcdef";
+        let path = put_test_needle(&state, 0x6e7b_0107, b"local");
         let uri: axum::http::Uri = path.parse().unwrap();
         let flow = check_download_limit(
             &state,
             &uri,
             &HeaderMap::new(),
-            path,
+            &path,
             VolumeId(1),
             &Method::GET,
         )
@@ -8672,6 +8686,48 @@ pub(crate) mod tests {
                 state.inflight_download_bytes.load(Ordering::Relaxed),
                 in_flight
             );
+        }
+    }
+
+    /// Over budget, a GET of a missing or deleted needle is answered 404 as
+    /// one without the cookie is, so its status does not tell which needles
+    /// exist. A deleted needle read with readDeleted is checked by its cookie.
+    #[tokio::test]
+    async fn download_over_budget_of_a_missing_needle_is_not_found() {
+        const ID: u64 = 0x6e7b_0105;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let deleted = put_test_needle(&state, ID, b"deleted");
+        let mut n = Needle {
+            id: NeedleId(ID),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        };
+        state
+            .store
+            .write()
+            .unwrap()
+            .delete_volume_needle(VolumeId(1), &mut n, false)
+            .unwrap();
+        set_download_limit(&mut state, 1, std::time::Duration::ZERO);
+        state.inflight_download_bytes.store(2, Ordering::Relaxed);
+        for (path, want) in [
+            (
+                format!("/1,{:x}{:08x}", ID + 1, TEST_COOKIE),
+                StatusCode::NOT_FOUND,
+            ),
+            (deleted.clone(), StatusCode::NOT_FOUND),
+            (
+                format!("/1,{:x}{:08x}?readDeleted=true", ID, TEST_COOKIE ^ 1),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                format!("{deleted}?readDeleted=true"),
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+        ] {
+            let (status, _, _) = send_read(&state, Method::GET, &path, None).await;
+            assert_eq!(status, want, "{path}");
         }
     }
 
