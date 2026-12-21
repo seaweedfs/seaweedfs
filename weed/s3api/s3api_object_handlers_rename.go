@@ -207,7 +207,7 @@ func renameSourceCandidates(r *http.Request, bucket string) ([]string, s3err.Err
 	}
 
 	candidates := []string{source}
-	if qualified := strings.TrimPrefix(source, bucket+"/"); qualified != source && qualified != "" {
+	if qualified := strings.TrimPrefix(source, bucket+"/"); qualified != source && qualified != "" && s3_constants.IsValidObjectKey(qualified) {
 		candidates = append(candidates, qualified)
 	}
 	// `.`/`..` segments are collapsed by the filer's path join, so reject them

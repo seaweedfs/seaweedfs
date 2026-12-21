@@ -37,6 +37,8 @@ func TestRenameSourceCandidates(t *testing.T) {
 		{"plus stays literal", "a+b.txt", []string{"a+b.txt"}, s3err.ErrNone},
 		{"duplicate slashes collapse", "//dir//key.txt", []string{"dir/key.txt"}, s3err.ErrNone},
 		{"bucket name alone is a key", "bucket", []string{"bucket"}, s3err.ErrNone},
+		{"nested uploads folder stays literal", "bucket/.uploads/key.txt", []string{"bucket/.uploads/key.txt"}, s3err.ErrNone},
+		{"uploads folder", ".uploads/u1/0001_p.part", nil, s3err.ErrInvalidRenameSource},
 		{"bucket prefix with empty key", "bucket/", []string{"bucket/"}, s3err.ErrNone},
 		{"missing header", "", nil, s3err.ErrInvalidRenameSource},
 		{"parent traversal", "../other/key.txt", nil, s3err.ErrInvalidRenameSource},
