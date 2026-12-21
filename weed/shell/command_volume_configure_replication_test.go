@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"google.golang.org/grpc"
@@ -70,6 +71,7 @@ func startConfigureReplicationTestVolumeServer(t *testing.T, server volume_serve
 	t.Cleanup(srv.Stop)
 
 	port := lis.Addr().(*net.TCPAddr).Port
+	pb.InvalidateGrpcConnection(lis.Addr().String())
 	disk := &master_pb.DiskInfo{}
 	for _, vid := range volumeIds {
 		disk.VolumeInfos = append(disk.VolumeInfos, &master_pb.VolumeInformationMessage{Id: vid})
