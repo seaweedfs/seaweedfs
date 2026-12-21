@@ -1941,29 +1941,21 @@ async fn reserve_download(
     }
 }
 
-/// Go's readCookieMatches: reads the needle's metadata and reports whether
+/// Go's readCookieMatches: reads the needle's header and reports whether
 /// `path` names it with its cookie. A read the budget refuses checks this
 /// first, so a request without the cookie is answered 404 as an admitted one
 /// is, and its status does not tell it that the needle exists or whether its
-/// size fits. A needle gone since it was looked up reports false, also a 404.
+/// size fits. Only the header is read, since the payload has no room in the
+/// budget. A needle gone since it was looked up reports false, also a 404.
 async fn read_cookie_matches(state: &Arc<VolumeServerState>, path: &str) -> bool {
     let Some((vid, needle_id, cookie)) = parse_url_path(path) else {
         return false;
     };
-    let state = state.clone();
-    let read = tokio::task::spawn_blocking(move || {
-        let mut plan =
-            crate::storage::store::Store::needle_read_plan(&state.store, vid, needle_id, false)?;
-        let mut n = Needle {
-            id: needle_id,
-            ..Needle::default()
-        };
-        plan.read_meta(&mut n)?;
-        Ok::<_, crate::storage::volume::VolumeError>(n.cookie)
-    })
-    .await;
-    match read {
-        Ok(Ok(found)) => found == cookie,
+    let Some((_, volume)) = state.store.read().unwrap().find_volume(vid) else {
+        return true;
+    };
+    match tokio::task::spawn_blocking(move || volume.read_needle_header(needle_id)).await {
+        Ok(Ok(n)) => n.cookie == cookie,
         Ok(Err(
             crate::storage::volume::VolumeError::NotFound
             | crate::storage::volume::VolumeError::Deleted,
@@ -8680,6 +8672,31 @@ pub(crate) mod tests {
                 state.inflight_download_bytes.load(Ordering::Relaxed),
                 in_flight
             );
+        }
+    }
+
+    /// A read the budget refuses checks its cookie from the needle header
+    /// alone and reads none of the rest of the record, which has no room in
+    /// the budget. The metadata read it used to do loads a version 1 needle
+    /// whole.
+    #[tokio::test]
+    async fn refused_download_reads_only_the_needle_header() {
+        const ID: u64 = 0x6e7b_0104;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let path = put_test_needle_with(&state, ID, &[b'y'; 4096], |n| n.set_is_compressed());
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, size, std::time::Duration::ZERO);
+        state.inflight_download_bytes.store(1, Ordering::Relaxed);
+        let (_regs, reads) = watch_reads(&[ID]);
+        let wrong_cookie = format!("/1,{:x}{:08x}", ID, TEST_COOKIE ^ 1);
+        for (path, want) in [
+            (wrong_cookie.as_str(), StatusCode::NOT_FOUND),
+            (path.as_str(), StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let (status, _, _) = send_read(&state, Method::GET, path, None).await;
+            assert_eq!(status, want, "{path}");
+            assert_eq!(taken(&reads), [0], "{path}");
         }
     }
 

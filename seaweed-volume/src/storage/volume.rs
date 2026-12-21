@@ -3197,6 +3197,41 @@ impl Volume {
             .map(|nv| nv.size))
     }
 
+    /// Go's Volume.ReadNeedleHeader: only the header of `id`'s record, its
+    /// cookie, id and size, whatever the needle's version or flags.
+    pub fn read_needle_header(&self, id: NeedleId) -> Result<Needle, VolumeError> {
+        let _guard = self.data_file_access_control.read_lock();
+        if let Some(e) = self.unavailable_error() {
+            return Err(e);
+        }
+        let io = self.io.read().unwrap();
+        let nv = self
+            .nm_or_not_found(&io)?
+            .get(id)?
+            .filter(|nv| !nv.offset.is_zero())
+            .ok_or(VolumeError::NotFound)?;
+        if nv.size.is_deleted() {
+            return Err(VolumeError::Deleted);
+        }
+        let offset = nv.offset.to_actual_offset() as u64;
+        let mut header = [0u8; NEEDLE_HEADER_SIZE];
+        self.read_exact_at_backend(&io, &mut header, offset)?;
+        let mut n = Needle::default();
+        n.read_header(&header);
+        #[cfg(not(feature = "5bytes"))]
+        if (n.id != id || n.size != nv.size)
+            && self
+                .read_exact_at_backend(&io, &mut header, offset + MAX_POSSIBLE_VOLUME_SIZE)
+                .is_ok()
+        {
+            n.read_header(&header);
+        }
+        if n.id != id || n.size != nv.size {
+            return Err(VolumeError::NotFound);
+        }
+        Ok(n)
+    }
+
     /// Read needle data from .dat file at given offset.
     pub fn read_needle_data_at(
         &self,
