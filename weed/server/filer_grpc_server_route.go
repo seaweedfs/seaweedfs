@@ -127,9 +127,11 @@ func (fs *FilerServer) forwardAtomicRenameEntry(ctx context.Context, req *filer_
 		if err := fs.checkTargetOwnerStore(oldPath, routePath, owner); err != nil {
 			return err
 		}
-		// The owner checks the target against its own store, which may not
-		// have replayed one this filer already has.
-		if req.FailIfTargetExists && newPath != oldPath {
+		// The source's owner checks the target against its own store, which
+		// may not have replayed one this filer already has. The target's owner
+		// reads this store, and a lookup here could remove an expired target
+		// outside its lock.
+		if req.FailIfTargetExists && routePath == oldPath && newPath != oldPath {
 			if _, findErr := fs.filer.FindEntry(ctx, newPath); findErr == nil {
 				return fmt.Errorf("%s: %w", newPath, filer_pb.ErrEntryAlreadyExists)
 			} else if findErr != filer_pb.ErrNotFound {

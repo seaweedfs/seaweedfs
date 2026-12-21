@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -343,6 +344,32 @@ func TestNoReplaceRenameIsNotForwardedToAnOwnerOnAnotherStore(t *testing.T) {
 	}, &renameTestStream{}, target)
 	if handled || err != nil {
 		t.Errorf("stream: forwarded to %s: %v", c.addrB, err)
+	}
+}
+
+// A rename routed by its target leaves the target to its owner: the filer that
+// received it does not look the target up, which would remove an expired one
+// outside the owner's lock even when there is no source to move.
+func TestNoReplaceRenameRoutedByTargetLeavesTheTargetToItsOwner(t *testing.T) {
+	for _, rpc := range noReplaceRenames {
+		t.Run(rpc.name, func(t *testing.T) {
+			c, _ := twoFilersSharing(t, nil)
+			source := c.pathOwnedBy(t, "/", c.addrA)
+			target := c.pathOwnedBy(t, "/", c.addrB)
+			expired := newFileEntry(string(target), 7)
+			expired.TtlSec = 60
+			expired.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+			if err := c.store.InsertEntry(context.Background(), expired); err != nil {
+				t.Fatalf("seed %s: %v", target, err)
+			}
+
+			if err := rpc.rename(c.fsA, source, target, false); err == nil {
+				t.Fatalf("renamed the missing %s", source)
+			}
+			if !c.exists(target) {
+				t.Fatalf("%s was removed by a rename with no source", target)
+			}
+		})
 	}
 }
 
