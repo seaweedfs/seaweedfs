@@ -3,14 +3,12 @@ package shell
 import (
 	"bytes"
 	"context"
-	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
-	"google.golang.org/grpc"
 )
 
 type offlineCollectionMaster struct {
@@ -34,17 +32,8 @@ func (s *offlineCollectionMaster) VolumeList(_ context.Context, req *master_pb.V
 	}}}}, nil
 }
 func TestCollectionListIncludesOfflineNamespace(t *testing.T) {
-	lis, e := net.Listen("tcp", "127.0.0.1:0")
-	if e != nil {
-		t.Fatal(e)
-	}
-	server := grpc.NewServer()
 	srv := &offlineCollectionMaster{}
-	master_pb.RegisterSeaweedServer(server, srv)
-	go server.Serve(lis)
-	defer server.Stop()
-	_, port, _ := net.SplitHostPort(lis.Addr().String())
-	srv.leader = "127.0.0.1:0." + port
+	srv.leader = startFakeDiscoveryMaster(t, srv)
 	ce, cancel := discoveryEnv(srv.leader, 3*time.Second)
 	defer cancel()
 	var out bytes.Buffer

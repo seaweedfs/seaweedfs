@@ -53,6 +53,7 @@ func TestObjectWriteLockHandsOffAtRelease(t *testing.T) {
 	filer_pb.RegisterSeaweedFilerServer(grpcServer, &dlmLockFiler{dlm: dlm})
 	go grpcServer.Serve(listener)
 	t.Cleanup(grpcServer.Stop)
+	pb.InvalidateGrpcConnection(listener.Addr().String())
 
 	lc := newObjectWriteLockClient(&S3ApiServerOption{
 		Filers:         []pb.ServerAddress{filer},
