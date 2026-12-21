@@ -237,9 +237,12 @@ func (vs *VolumeServer) clientUploadWait() time.Duration {
 // SetUploadQueueTime limits client uploads by time as well as bytes
 // (-uploadQueueTime): a client upload is admitted only while the uploads the
 // server holds, replica forwards included, finish within d at the rate the
-// server has shown with a backlog, and a primary refuses client writes for
-// volumes whose replica reported being beyond its own limit. 0 disables it.
-// Call it before the server takes requests.
+// server has shown with a backlog, and the server's answers to replica
+// forwards say how far beyond d it is. A primary refuses client writes for
+// volumes replicated to a server that said so, whatever the primary's own
+// setting (topology.ReplicatedWrite): the server that is behind decides, so
+// setting it on a slow server alone protects that server. 0 disables the
+// limit and the reports. Call it before the server takes requests.
 func (vs *VolumeServer) SetUploadQueueTime(d time.Duration) {
 	if d <= 0 {
 		vs.uploadPace = nil

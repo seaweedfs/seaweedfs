@@ -101,7 +101,10 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 
 	// A replica that reported being behind would hold this write past the
 	// client's own deadline; refuse it before anything is appended
-	// (replicaQueues). Only a primary has remote locations.
+	// (replicaQueues). Only a primary has remote locations. The report is
+	// honoured whatever this server's own -uploadQueueTime: a replica sends
+	// one only when its own is set, and it never refuses a forward, so this
+	// is the only way it is protected.
 	now := time.Now()
 	for _, location := range remoteLocations {
 		if wait := replicaQueueWait(location.Url, now); wait > 0 {
