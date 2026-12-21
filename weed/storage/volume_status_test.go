@@ -3,10 +3,12 @@ package storage
 import (
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 )
@@ -293,5 +295,106 @@ func TestExpiredVolumeWrittenDuringTheHeartbeatIsKept(t *testing.T) {
 	}
 	if _, err := os.Stat(v.FileName(".dat")); err != nil {
 		t.Fatalf("the written volume's .dat: %v", err)
+	}
+}
+
+// gatedStatBackend holds the next GetStat once armed, so a test can keep a
+// status read inside the volume's read lock.
+type gatedStatBackend struct {
+	backend.BackendStorageFile
+	armed   atomic.Bool
+	entered chan struct{}
+	gate    chan struct{}
+}
+
+func (b *gatedStatBackend) GetStat() (int64, time.Time, error) {
+	if b.armed.CompareAndSwap(true, false) {
+		close(b.entered)
+		<-b.gate
+	}
+	return b.BackendStorageFile.GetStat()
+}
+
+// A write can queue for the volume while the background status read holds
+// it. A status read during that write found that read under way and started
+// none, though it came before the write, so nothing read the volume once the
+// write was done, and status reads during later writes reported the volume
+// from before it.
+func TestStatusReadDuringAWriteQueuedBehindARefreshIsRefreshedAfterIt(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	v.location = &DiskLocation{}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	gated := &gatedStatBackend{BackendStorageFile: v.DataBackend, entered: make(chan struct{}), gate: make(chan struct{})}
+	v.DataBackend = gated
+	openGate := sync.OnceFunc(func() { close(gated.gate) })
+	defer openGate()
+	if _, m := v.ToVolumeInformationMessage(nil); m == nil {
+		t.Fatal("volume not reported")
+	}
+
+	// A status read during a write starts a background read, which holds the
+	// volume's read lock once the write is done.
+	v.dataFileAccessLock.Lock()
+	if _, m := v.ToVolumeInformationMessage(nil); m == nil {
+		v.dataFileAccessLock.Unlock()
+		t.Fatal("volume not reported during the first write")
+	}
+	gated.armed.Store(true)
+	v.dataFileAccessLock.Unlock()
+	select {
+	case <-gated.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the background read never ran")
+	}
+
+	// The next write queues for the volume behind that read.
+	locked, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		v.dataFileAccessLock.Lock()
+		close(locked)
+		<-release
+		v.dataFileAccessLock.Unlock()
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for v.dataFileAccessLock.TryRLock() {
+		v.dataFileAccessLock.RUnlock()
+		if time.Now().After(deadline) {
+			t.Fatal("the second write never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, m := v.ToVolumeInformationMessage(nil); m == nil {
+		t.Fatal("volume not reported during the second write")
+	}
+
+	openGate()
+	select {
+	case <-locked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second write never got the volume")
+	}
+	written := time.Now()
+	close(release)
+
+	// The volume is read again once the second write is done.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		v.statusLock.Lock()
+		readAt := v.knownAt
+		v.statusLock.Unlock()
+		if readAt.After(written) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the volume was last read at %v, before the second write was done at %v", readAt, written)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

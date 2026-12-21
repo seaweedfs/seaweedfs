@@ -579,14 +579,21 @@ func (v *Volume) snapshot() (statusSnapshot, bool) {
 }
 
 // refreshSnapshot reads the volume once the write holding it is done, so the
-// next status read reports it as of then. One such read per volume at a time.
+// next status read reports it as of then. One such read per volume waits for
+// the lock at a time.
 func (v *Volume) refreshSnapshot() {
 	if !v.refreshing.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
-		defer v.refreshing.Store(false)
 		v.dataFileAccessLock.RLock()
+		// Cleared as soon as the read holds the lock, not once it is kept: a
+		// write may queue for the lock while this read runs, and a status read
+		// during that write must start a read that waits it out. Left set
+		// longer, that status read found this read under way, though it came
+		// before the write, and nothing read the volume once the write was
+		// done.
+		v.refreshing.Store(false)
 		v.readSnapshot()
 	}()
 }
