@@ -179,11 +179,12 @@ func TestPeriodicGrowthKeepsHTTPAssignLayoutWritable(t *testing.T) {
 	}
 	// scan runs the per-layout steps of ProcessGrowRequest, with a grow that
 	// lands at once.
+	cfg := periodicGrowthConfig{step: defaultPeriodicStep}
 	scan := func() {
 		writable, crowded := vl.GetWritableVolumeCount()
-		count, _ := periodicGrowCount(vl.GetLastGrowCount(), writable, crowded)
+		count, _ := cfg.growCount(vl.GetLastGrowCount(), writable, crowded)
 		c.grow("photo", count)
-		for _, plan := range vl.PlanRackAwareGrowth(c.ms.Topo.ListDCAndRacks(), vl.GetLastGrowCount(), volumeGrowStepCount) {
+		for _, plan := range vl.PlanRackAwareGrowth(c.ms.Topo.ListDCAndRacks(), vl.GetLastGrowCount(), cfg.step) {
 			c.grow("photo", plan.WritableVolumeCount)
 		}
 		writable, _ = vl.GetWritableVolumeCount()

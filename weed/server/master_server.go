@@ -100,6 +100,7 @@ type MasterServer struct {
 	Topo                    *topology.Topology
 	vg                      *topology.VolumeGrowth
 	volumeGrowthRequestChan chan *topology.VolumeGrowRequest
+	periodicGrowth          periodicGrowthConfig
 
 	// notifying clients
 	clientChansLock sync.RWMutex
@@ -187,6 +188,7 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 		option:                  option,
 		preallocateSize:         preallocateSize,
 		volumeGrowthRequestChan: make(chan *topology.VolumeGrowRequest, 1<<6),
+		periodicGrowth:          parsePeriodicGrowthConfig(v),
 		clientChans:             make(map[string]chan *master_pb.KeepConnectedResponse),
 		grpcDialOption:          grpcDialOption,
 		MasterClient:            wdclient.NewMasterClient(grpcDialOption, "", cluster.MasterType, option.Master, "", "", *pb.NewServiceDiscoveryFromMap(peers)),

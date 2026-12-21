@@ -3,7 +3,6 @@ package weed_server
 import (
 	"context"
 	"fmt"
-	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,10 +26,6 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const (
-	volumeGrowStepCount = 2
-)
-
 func (ms *MasterServer) DoAutomaticVolumeGrow(req *topology.VolumeGrowRequest) {
 	if ms.option.VolumeGrowthDisabled {
 		glog.V(1).Infof("automatic volume grow disabled")
@@ -47,19 +42,23 @@ func (ms *MasterServer) DoAutomaticVolumeGrow(req *topology.VolumeGrowRequest) {
 	ms.broadcastVolumeLocationsToClients(newVidLocations)
 }
 
-// periodicGrowCount decides how many volumes the periodic growth scan adds to
+// growCount decides how many volumes the periodic growth scan adds to
 // a layout ahead of its rack-aware pass, from the writableVolumeCount clients
 // last asked for (lastGrowCount) and the layout's writable and crowded counts.
 // mustGrow reports a refill back up to lastGrowCount writable volumes, which
 // the caller only grows when there is room for all of it. A layout that never
 // received a writableVolumeCount (lastGrowCount 0) is left to the rack-aware
 // pass.
-func periodicGrowCount(lastGrowCount uint32, writable, crowded int) (count uint32, mustGrow bool) {
-	if n := int(lastGrowCount) - writable; n > 0 {
+func (cfg periodicGrowthConfig) growCount(lastGrowCount uint32, writable, crowded int) (count uint32, mustGrow bool) {
+	if n := int64(lastGrowCount) - int64(writable); n > 0 {
 		return uint32(n), true
 	}
-	if lastGrowCount > 0 && writable < int(lastGrowCount*2) && float64(crowded+volumeGrowStepCount) > float64(writable)*topology.VolumeGrowStrategy.Threshold {
-		return volumeGrowStepCount, false
+	// Keep the existing two-volume lookahead independent of the batch size.
+	// A large step must not make a nearly empty layout look crowded.
+	const lookahead = 2
+	remaining := 2*int64(lastGrowCount) - int64(writable)
+	if remaining > 0 && float64(crowded+lookahead) > float64(writable)*topology.VolumeGrowStrategy.Threshold {
+		return min(cfg.step, uint32(remaining)), false
 	}
 	return 0, false
 }
@@ -123,7 +122,7 @@ func (ms *MasterServer) ProcessGrowRequest() {
 			if firstRun {
 				firstRun = false
 			} else {
-				time.Sleep(5*time.Minute + time.Duration(30*rand.Float32())*time.Second)
+				time.Sleep(ms.periodicGrowth.nextDelay())
 			}
 			if !ms.Topo.IsLeader() {
 				resetLeaderLayoutGauges(diskSeries)
@@ -147,14 +146,14 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				stats.MasterVolumeLayoutCrowded.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(crowded))
 				stats.MasterUnderReplicatedVolumes.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(underReplicated))
 
-				growCount, mustGrow := periodicGrowCount(lastGrowCount, writable, crowded)
+				growCount, mustGrow := ms.periodicGrowth.growCount(lastGrowCount, writable, crowded)
 				switch {
 				case mustGrow:
 					if rp, rpErr := super_block.NewReplicaPlacementFromString(vgr.Replication); rpErr != nil {
 						glog.V(0).Infof("failed to parse replica placement %s: %v", vgr.Replication, rpErr)
 					} else {
 						vgr.WritableVolumeCount = growCount
-						if ms.Topo.AvailableSpaceFor(&topology.VolumeGrowOption{DiskType: types.ToDiskType(vgr.DiskType)}) >= int64(vgr.WritableVolumeCount*uint32(rp.GetCopyCount())) {
+						if ms.Topo.AvailableSpaceFor(&topology.VolumeGrowOption{DiskType: types.ToDiskType(vgr.DiskType)}) >= int64(vgr.WritableVolumeCount)*int64(rp.GetCopyCount()) {
 							_, err = ms.VolumeGrow(ctx, vgr)
 						}
 					}
@@ -165,7 +164,7 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				if err != nil {
 					glog.V(0).Infof("volume grow request failed: %+v", err)
 				}
-				for _, plan := range vl.PlanRackAwareGrowth(dcs, lastGrowCount, volumeGrowStepCount) {
+				for _, plan := range vl.PlanRackAwareGrowth(dcs, lastGrowCount, ms.periodicGrowth.step) {
 					vgr.DataCenter = plan.DataCenter
 					vgr.Rack = plan.Rack
 					vgr.WritableVolumeCount = plan.WritableVolumeCount
@@ -646,7 +645,7 @@ func (ms *MasterServer) VolumeGrow(ctx context.Context, req *master_pb.VolumeGro
 		}, nil
 	}
 
-	replicaCount := int64(req.WritableVolumeCount * uint32(replicaPlacement.GetCopyCount()))
+	replicaCount := int64(req.WritableVolumeCount) * int64(replicaPlacement.GetCopyCount())
 
 	if ms.Topo.AvailableSpaceFor(&volumeGrowOption) < replicaCount {
 		return nil, fmt.Errorf("only %d volumes left, not enough for %d", ms.Topo.AvailableSpaceFor(&volumeGrowOption), replicaCount)
