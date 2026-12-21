@@ -347,8 +347,9 @@ func flushErrorToFuseStatus(err error) fuse.Status {
 func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, name string, uid, gid uint32, commit *commitBudget, publications ...*contentPublication) error {
 	err := wfs.flushMetadataThrough(ctx, fh, dir, name, uid, gid, commit, publications...)
 	// The handle has moved to another name of its file, which the next
-	// attempt resolves; each one gives up a name this mount knew.
-	for attempt := 0; attempt < maxContentFlushMerges && errors.Is(err, errLinkNameRemoved); attempt++ {
+	// attempt resolves; each one gives up a name this mount knew. With the
+	// budget spent, a later flush publishes through that name.
+	for attempt := 0; attempt < maxContentFlushMerges && errors.Is(err, errLinkNameRemoved) && !commit.spent(); attempt++ {
 		err = wfs.flushMetadataThrough(ctx, fh, dir, name, uid, gid, commit, publications...)
 	}
 	return err
