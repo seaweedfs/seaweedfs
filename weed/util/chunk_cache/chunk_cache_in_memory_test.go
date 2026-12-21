@@ -21,6 +21,11 @@ func TestChunkCacheInMemoryStaysWithinBytes(t *testing.T) {
 			t.Fatalf("after %d large chunks the cache holds %d bytes, over %d", i+1, c.size, budget)
 		}
 	}
+	checkAccounting(t, c)
+}
+
+func checkAccounting(t *testing.T, c *ChunkCacheInMemory) {
+	t.Helper()
 	var held int64
 	for _, element := range c.entries {
 		chunk := element.Value.(*memChunk)
@@ -51,6 +56,7 @@ func TestChunkCacheInMemoryEvictsLeastRecentlyUsed(t *testing.T) {
 	if c.size > budget || !c.IsInCache("1,a", false) {
 		t.Fatalf("replacing 1,a with a larger chunk: size %d, 1,a cached %v", c.size, c.IsInCache("1,a", false))
 	}
+	checkAccounting(t, c)
 }
 
 func TestChunkCacheInMemorySkipsChunkLargerThanBudget(t *testing.T) {
