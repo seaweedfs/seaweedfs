@@ -173,7 +173,7 @@ func init() {
 
 	mountCpuProfile = cmdMount.Flag.String("cpuprofile", "", "cpu profile output file")
 	mountMemProfile = cmdMount.Flag.String("memprofile", "", "memory profile output file")
-	mountReadRetryTime = cmdMount.Flag.Duration("readRetryTime", 6*time.Second, "longest wait between two retries of a read or a write")
+	mountReadRetryTime = cmdMount.Flag.Duration("readRetryTime", 6*time.Second, "longest wait between two retries of a read or a write; under -retryTimeLimit a server's Retry-After can ask for longer")
 	mountRetryTimeLimit = cmdMount.Flag.Duration("retryTimeLimit", 0, "keep retrying an operation the cluster asked to retry later, or that failed transiently, for up to this long before returning an I/O error; 0 keeps the default attempt count")
 
 	// Distributed lock for cross-mount write coordination

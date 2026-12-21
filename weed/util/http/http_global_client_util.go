@@ -136,7 +136,7 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 			// it does on the unencrypted read paths
 			return nil, retryable, notFoundError{StatusError(url, response)}
 		}
-		return nil, retryable, StatusError(url, response)
+		return nil, retryable, statusErrorOf(url, response)
 	}
 
 	var body io.Reader = response.Body
@@ -509,6 +509,10 @@ func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte
 			// as on the plain read: another location may hold the needle
 			retryable = true
 		}
+		if errors.Is(err, ErrTooManyRequests) {
+			// as on the plain read: waited out only under a retry budget
+			retryable = tooManyRequestsRetryable()
+		}
 		return retryable, fmt.Errorf("fetch %s: %w", fileUrl, err)
 	}
 	decryptedData, err := util.Decrypt(encryptedData, util.CipherKey(cipherKey))
@@ -603,12 +607,11 @@ type refusedError struct {
 
 func (e refusedError) Unwrap() []error { return []error{e.error, e.refusal} }
 
-// statusErrorOf is StatusError, marked for the caller when the status is 503.
-// A 503 stays retryable: another location, or the same one a moment later,
-// may serve the read.
+// statusErrorOf is StatusError carrying the Retry-After of a 429 or 503
+// refusal for the retry loop.
 func statusErrorOf(fileUrl string, r *http.Response) error {
 	err := StatusError(fileUrl, r)
-	if r.StatusCode == http.StatusServiceUnavailable {
+	if r.StatusCode == http.StatusServiceUnavailable || r.StatusCode == http.StatusTooManyRequests {
 		return withRetryAfter(err, r)
 	}
 	return err
@@ -874,7 +877,7 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 			waitTime, waitOk := backoff.Next(err)
 			// A chunk no location has is not an overload to wait out: a
 			// time budget does not stretch its retries past the attempt count.
-			if errors.Is(err, ErrNotFound) && !backoff.WithinAttemptCount() {
+			if errors.Is(err, ErrNotFound) && backoff.PastAttemptCount() {
 				waitOk = false
 			}
 			if fresh, ok := refreshedUrls(ctx, refreshUrls, urlStrings, fileId); ok {
@@ -935,7 +938,7 @@ func retriedFetchChunkDataDirect(ctx context.Context, buffer []byte, urlStrings 
 			waitTime, waitOk := backoff.Next(err)
 			// A chunk no location has is not an overload to wait out: a
 			// time budget does not stretch its retries past the attempt count.
-			if errors.Is(err, ErrNotFound) && !backoff.WithinAttemptCount() {
+			if errors.Is(err, ErrNotFound) && backoff.PastAttemptCount() {
 				waitOk = false
 			}
 			if fresh, ok := refreshedUrls(ctx, refreshUrls, urlStrings, fileId); ok {

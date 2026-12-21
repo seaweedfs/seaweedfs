@@ -142,29 +142,87 @@ func TestBoundedRetryWithBudgetGivesUpWithLastError(t *testing.T) {
 	}
 }
 
-// A server's Retry-After lengthens the wait, up to RetryWaitTime.
+// A server's Retry-After is the least the loop waits, past RetryWaitTime too;
+// a shorter one leaves the backoff's own wait.
 func TestBoundedRetryWithBudgetHonoursRetryAfter(t *testing.T) {
 	for _, c := range []struct {
 		hint, want time.Duration
 	}{
 		{4 * time.Second, 4 * time.Second},
-		{time.Minute, 15 * time.Second},
+		{time.Minute, time.Minute},
+		{500 * time.Millisecond, time.Second},
 		{0, time.Second},
 	} {
-		t.Run(c.hint.String(), func(t *testing.T) {
+		for name, loop := range boundedLoops {
+			t.Run(fmt.Sprintf("%s/%v", name, c.hint), func(t *testing.T) {
+				sleeps := useFakeRetryClock(t, 15*time.Second, 5*time.Minute)
+				calls := 0
+				err := loop(func() error {
+					calls++
+					if calls == 1 {
+						return fmt.Errorf("upload: %w", hintedErr{delay: c.hint})
+					}
+					return nil
+				})
+				if err != nil || len(*sleeps) != 1 || (*sleeps)[0] != c.want {
+					t.Fatalf("err %v, waits %v, want one wait of %v", err, *sleeps, c.want)
+				}
+			})
+		}
+	}
+}
+
+// A server asking for a longer wait than the budget has left gets its error
+// returned at once: the attempt it allows would start past the budget.
+func TestBoundedRetryWithBudgetGivesUpOnRetryAfterPastBudget(t *testing.T) {
+	for name, loop := range boundedLoops {
+		t.Run(name, func(t *testing.T) {
 			sleeps := useFakeRetryClock(t, 15*time.Second, 5*time.Minute)
 			calls := 0
-			err := Retry("test", func() error {
+			err := loop(func() error {
 				calls++
-				if calls == 1 {
-					return fmt.Errorf("upload: %w", hintedErr{delay: c.hint})
-				}
-				return nil
+				// the second refusal, 3m in, asks for 6m with 2m left
+				return fmt.Errorf("attempt %d: %w", calls, hintedErr{delay: time.Duration(calls) * 3 * time.Minute})
 			})
-			if err != nil || len(*sleeps) != 1 || (*sleeps)[0] != c.want {
-				t.Fatalf("err %v, waits %v, want one wait of %v", err, *sleeps, c.want)
+			if calls != 2 || err == nil || !strings.HasPrefix(err.Error(), "attempt 2: ") {
+				t.Fatalf("got %v after %d attempts, want the second attempt's error", err, calls)
+			}
+			if want := []time.Duration{3 * time.Minute}; fmt.Sprint(*sleeps) != fmt.Sprint(want) {
+				t.Fatalf("slept %v, want %v", *sleeps, want)
 			}
 		})
+	}
+}
+
+// Under a budget no attempt starts once the budget is spent, even one the
+// loop makes without a wait (fresh locations) or after a wait that overran.
+// Without a budget the clock does not matter: the attempt count does.
+func TestRetryBackoffRetryingStopsOnceBudgetIsSpent(t *testing.T) {
+	useFakeRetryClock(t, 6*time.Second, time.Minute)
+	b := NewRetryBackoff()
+	if !b.Retrying() {
+		t.Fatal("the first attempt must be allowed")
+	}
+	retrySleep(time.Minute - time.Nanosecond)
+	if !b.Retrying() {
+		t.Fatal("an attempt within the budget must be allowed")
+	}
+	retrySleep(time.Nanosecond)
+	if b.Retrying() {
+		t.Fatal("an attempt once the budget is spent must not start")
+	}
+
+	RetryTotalTime = 0
+	b = NewRetryBackoff()
+	retrySleep(time.Hour)
+	for attempt := 1; attempt <= 5; attempt++ {
+		if !b.Retrying() || b.PastAttemptCount() {
+			t.Fatalf("attempt %d refused without a budget", attempt)
+		}
+		b.Next(hintedErr{})
+	}
+	if b.Retrying() || b.PastAttemptCount() {
+		t.Fatal("without a budget the loop stops after five attempts, and only there")
 	}
 }
 

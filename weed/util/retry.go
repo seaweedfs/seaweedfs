@@ -22,10 +22,11 @@ var RetryWaitTime = 6 * time.Second
 
 // RetryTotalTime bounds Retry, MultiRetry, RetryOnError and the chunk reads in
 // util/http by time instead of by attempt count: they keep retrying a
-// retryable error, waiting at most RetryWaitTime between attempts, until the
-// next attempt would start more than RetryTotalTime after the first. A
-// program behind a mount then rides out an overloaded cluster instead of
-// getting an I/O error after a few seconds. Zero keeps the attempt count.
+// retryable error, waiting at most RetryWaitTime between attempts unless the
+// server asked for longer, until the next attempt would start more than
+// RetryTotalTime after the first. A program behind a mount then rides out an
+// overloaded cluster instead of getting an I/O error after a few seconds.
+// Zero keeps the attempt count.
 var RetryTotalTime time.Duration
 
 // retryNow and retrySleep let tests drive the bounded loops without waiting.
@@ -80,9 +81,10 @@ func suggestedRetryDelay(err error) time.Duration {
 //
 // With RetryTotalTime zero, the wait grows by half from 1s and the loop stops
 // once it reaches RetryWaitTime: five attempts at the default 6s. With
-// RetryTotalTime set, the wait grows the same way up to RetryWaitTime, is at
-// least what the server asked for, and Next refuses the wait that would start
-// the next attempt past the budget.
+// RetryTotalTime set, the wait grows the same way up to RetryWaitTime and is
+// then raised to what the server asked for, even past RetryWaitTime; Next
+// refuses the wait that would start the next attempt past the budget, and
+// Retrying refuses an attempt once the budget is spent.
 type RetryBackoff struct {
 	start  time.Time
 	wait   time.Duration
@@ -93,22 +95,32 @@ func NewRetryBackoff() *RetryBackoff {
 	return &RetryBackoff{start: retryNow(), wait: time.Second, budget: RetryTotalTime}
 }
 
-// Retrying reports whether the loop may make another attempt. Only the
-// attempt-count mode stops here; a time budget stops in Next.
+// Retrying reports whether the loop may make another attempt. A time budget
+// mostly stops in Next, but an attempt a loop makes without a wait, such as
+// one on freshly looked-up locations, or one after a wait that overran, must
+// not start once the budget is spent either.
 func (b *RetryBackoff) Retrying() bool {
-	return b.budget > 0 || b.wait < RetryWaitTime
+	if b.budget > 0 {
+		return retryNow().Sub(b.start) < b.budget
+	}
+	return b.wait < RetryWaitTime
 }
 
-// WithinAttemptCount reports whether the attempt-count mode would still make
-// another attempt. A failure a time budget must not stretch, such as a chunk
-// that is not there, stops here instead of waiting out the whole budget.
-func (b *RetryBackoff) WithinAttemptCount() bool {
-	return b.wait < RetryWaitTime
+// PastAttemptCount reports whether only a time budget keeps the loop going:
+// without one it would make no further attempt. A failure a time budget must
+// not stretch, such as a chunk that is not there, stops here instead of
+// waiting out the whole budget. Without a budget it is always false, so such a
+// loop keeps the attempts and the waits it always made.
+func (b *RetryBackoff) PastAttemptCount() bool {
+	return b.budget > 0 && b.wait >= RetryWaitTime
 }
 
 // Next returns how long to wait after err before the next attempt and
 // advances the backoff. It returns false when the next attempt would start
-// past the time budget: the loop returns err then.
+// past the time budget: the loop returns err then. That includes a server
+// asking for a longer wait than the budget has left: the attempt it allows
+// would come too late, so the error is returned now instead of after a wait
+// that cannot end in a retry.
 func (b *RetryBackoff) Next(err error) (time.Duration, bool) {
 	wait := b.wait
 	b.wait += b.wait / 2
@@ -116,8 +128,12 @@ func (b *RetryBackoff) Next(err error) (time.Duration, bool) {
 		return wait, true
 	}
 	b.wait = min(b.wait, RetryWaitTime)
-	wait = min(max(wait, suggestedRetryDelay(err)), RetryWaitTime)
-	if retryNow().Sub(b.start)+wait >= b.budget {
+	// RetryWaitTime caps the backoff this client chooses, not the server's
+	// own minimum.
+	wait = max(min(wait, RetryWaitTime), suggestedRetryDelay(err))
+	// Compared with what is left, not added to the elapsed time: a gRPC
+	// RetryInfo can be as long as a Duration holds.
+	if wait >= b.budget-retryNow().Sub(b.start) {
 		return 0, false
 	}
 	return wait, true
