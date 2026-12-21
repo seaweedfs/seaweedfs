@@ -398,3 +398,57 @@ func TestStatusReadDuringAWriteQueuedBehindARefreshIsRefreshedAfterIt(t *testing
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// A compaction commit reads the volume before it starts, and that read is the
+// one a write right after the commit would get reported: the size, revision
+// and deleted counts from before the commit.
+func TestStatusAfterCommitIsNotTheOneReadBeforeIt(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	v.location = &DiskLocation{}
+	for i := uint64(1); i <= 3; i++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if _, err := v.deleteNeedle2(newEmptyNeedle(2), false); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	_, before := v.ToVolumeInformationMessage(nil)
+	if before == nil || before.DeleteCount != 1 || before.CompactRevision != 0 {
+		t.Fatalf("status before the commit = %+v, want 1 deleted at revision 0", before)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	if err := v.CommitCompact(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	// A write right after the commit.
+	v.dataFileAccessLock.Lock()
+	reported := make(chan *master_pb.VolumeInformationMessage, 1)
+	go func() {
+		_, m := v.ToVolumeInformationMessage(nil)
+		reported <- m
+	}()
+	select {
+	case m := <-reported:
+		v.dataFileAccessLock.Unlock()
+		t.Fatalf("status during the write after the commit = %+v, read before the commit", m)
+	case <-time.After(100 * time.Millisecond):
+	}
+	v.dataFileAccessLock.Unlock()
+	select {
+	case m := <-reported:
+		if m == nil || m.DeleteCount != 0 || m.CompactRevision != 1 || m.Size >= before.Size {
+			t.Fatalf("status after the commit = %+v, want 0 deleted at revision 1, smaller than %d", m, before.Size)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("status read after the commit never finished")
+	}
+}

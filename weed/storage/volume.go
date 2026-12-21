@@ -648,7 +648,8 @@ func (v *Volume) readSnapshotLocked() (snap statusSnapshot, ok bool) {
 // as a compaction commit starts. The commit holds dataFileAccessLock across
 // makeupDiff and the reload, which on a large volume outlasts the master's
 // heartbeat timeout, and the heartbeat reads every volume of the server in
-// turn. The returned func lets status reads see the live volume again.
+// turn. The returned func lets status reads see the live volume again; the
+// commit calls it while it still holds dataFileAccessLock.
 func (v *Volume) holdStatusForCommit() (release func()) {
 	snap, ok := v.snapshot()
 	if !ok {
@@ -659,7 +660,14 @@ func (v *Volume) holdStatusForCommit() (release func()) {
 	v.statusLock.Unlock()
 	return func() {
 		v.statusLock.Lock()
+		// The status last read is the volume before the commit, read above
+		// or by a read that started before the commit took the lock. Dropped,
+		// and any such read still to be kept refused, so that a write right
+		// after the commit does not get the pre-commit size, revision and
+		// deleted counts reported. No read after this one can start before
+		// the commit releases the lock.
 		v.commitStatus = nil
+		v.known, v.knownAt = nil, time.Now()
 		v.statusLock.Unlock()
 	}
 }
