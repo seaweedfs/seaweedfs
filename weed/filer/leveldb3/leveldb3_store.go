@@ -380,9 +380,7 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 
 	batch := new(leveldb.Batch)
 
-	// Bound the scan to the directory. With an open-ended range the iterator
-	// steps over every deleted key past the directory, up to the next live
-	// one, before the prefix check below can stop it.
+	// Bounded, or the iterator walks deleted keys past the directory up to the next live one.
 	iter := db.NewIterator(leveldb_util.BytesPrefix(directoryPrefix), nil)
 	for iter.Next() {
 		key := iter.Key()
