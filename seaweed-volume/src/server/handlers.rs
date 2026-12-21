@@ -1155,7 +1155,6 @@ async fn do_replicated_request(
         }
 
         futures.push(async move {
-            let sent = std::time::Instant::now();
             match send_replica_request(req_builder).await {
                 Ok(r)
                     if r.status().is_success()
@@ -1171,7 +1170,7 @@ async fn do_replicated_request(
                     {
                         upload_pace::note_replica_queue(
                             &loc.url,
-                            sent,
+                            std::time::Instant::now(),
                             upload_pace::parse_upload_queue_excess(excess),
                         );
                     }
@@ -3642,10 +3641,21 @@ pub async fn post_handler(
     State(state): State<Arc<VolumeServerState>>,
     request: Request<Body>,
 ) -> Response {
-    let mut queue_excess = std::time::Duration::ZERO;
-    let mut response = store_upload(state, request, &mut queue_excess).await;
-    // Go's markUploadQueue: a replica tells the primary that forwarded the
-    // write how far it is beyond -uploadQueueTime, whatever the answer.
+    let mut forward_admitted = false;
+    let mut response = store_upload(state.clone(), request, &mut forward_admitted).await;
+    // Go's uploadQueueMarker: a replica tells the primary that forwarded the
+    // write how far it is beyond -uploadQueueTime, whatever the answer. It is
+    // measured now, with what the server holds besides the forward (whose
+    // charge the handler has dropped): the uploads held when the forward was
+    // admitted were written while it waited, and the primary dates the report
+    // when the answer comes.
+    let queue_excess = if forward_admitted {
+        state
+            .upload_pace
+            .excess(state.inflight_upload_bytes.load(Ordering::Acquire))
+    } else {
+        std::time::Duration::ZERO
+    };
     if !queue_excess.is_zero()
         && let Ok(value) =
             header::HeaderValue::from_str(&upload_pace::format_upload_queue_excess(queue_excess))
@@ -3657,12 +3667,12 @@ pub async fn post_handler(
     response
 }
 
-/// post_handler after the arguments are taken apart; sets `queue_excess` for
-/// an admitted replica forward while this server is beyond -uploadQueueTime.
+/// post_handler after the arguments are taken apart; sets `forward_admitted`
+/// for a replica forward admitted while -uploadQueueTime is set.
 async fn store_upload(
     state: Arc<VolumeServerState>,
     request: Request<Body>,
-    queue_excess: &mut std::time::Duration,
+    forward_admitted: &mut bool,
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or("").to_string();
@@ -3877,7 +3887,7 @@ async fn store_upload(
             Ok(prev) => {
                 metrics::INFLIGHT_UPLOAD_SIZE.set(prev + charged);
                 pace.record_queue(prev + charged);
-                *queue_excess = pace.excess(prev + charged);
+                *forward_admitted = pace.enabled();
             }
             Err(in_flight) => {
                 if limit > 0 && in_flight > limit {
@@ -9310,7 +9320,8 @@ pub(crate) mod tests {
     }
 
     /// A primary's forward is never refused, however far behind this server
-    /// is, and its answer tells the primary by how much.
+    /// is, and its answer tells the primary by how much: what the server holds
+    /// besides the forward, which is done by the time it is answered.
     #[tokio::test]
     async fn upload_queue_time_admits_and_marks_primary_forwards() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -9324,14 +9335,61 @@ pub(crate) mod tests {
         .await;
 
         assert_eq!(resp.status(), StatusCode::CREATED, "the forward is written");
-        // 1600 held at 100 B/s is 16 s, 6 s beyond the target.
+        // 1500 held at 100 B/s is 15 s, 5 s beyond the target.
         assert_eq!(
             resp.headers()
                 .get(upload_pace::UPLOAD_QUEUE_EXCESS_HEADER)
                 .unwrap(),
-            "6.000"
+            "5.000"
         );
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 1500);
+    }
+
+    /// The excess is measured when the answer is written, not when the
+    /// forward was admitted: the uploads held then were written while the
+    /// forward waited.
+    #[tokio::test]
+    async fn upload_queue_time_marks_a_forward_when_it_answers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // 30 s held when the forward is admitted.
+        let state = paced_test_state(&tmp, 0, 3000, 100.0, std::time::Duration::from_millis(50));
+        let (body_tx, body_rx) =
+            futures::channel::mpsc::unbounded::<Result<bytes::Bytes, std::io::Error>>();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/1,0123456789abcdef?type=replicate")
+            .header(header::CONTENT_LENGTH, "100")
+            .body(Body::from_stream(body_rx))
+            .unwrap();
+        let forward = tokio::spawn(post_handler(State(state.clone()), request));
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.inflight_upload_bytes.load(Ordering::Acquire) != 3100 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the forward was not admitted"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // 12 s held besides the forward by the time it is answered.
+        state.inflight_upload_bytes.store(1300, Ordering::Release);
+        body_tx
+            .unbounded_send(Ok(bytes::Bytes::from(vec![b'x'; 100])))
+            .unwrap();
+        drop(body_tx);
+
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), forward)
+            .await
+            .expect("the forward should be answered")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            resp.headers()
+                .get(upload_pace::UPLOAD_QUEUE_EXCESS_HEADER)
+                .unwrap(),
+            "2.000"
+        );
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 1200);
     }
 
     #[tokio::test]
@@ -9369,21 +9427,33 @@ pub(crate) mod tests {
 
     /// A replica that answers a forward with an excess makes the primary
     /// refuse the next client writes for its volumes, before appending
-    /// anything locally or forwarding, until the excess has passed. Without
-    /// an excess in the replica's answers nothing is refused.
+    /// anything locally or forwarding, until the excess has passed since the
+    /// answer came. Without an excess in the replica's answers nothing is
+    /// refused.
     #[tokio::test]
     async fn http_replicated_write_is_refused_while_the_replica_is_behind() {
         use crate::storage::super_block::ReplicaPlacement;
         use tower::ServiceExt;
 
         let excess = Arc::new(std::sync::Mutex::new(String::new()));
+        let delay = Arc::new(std::sync::Mutex::new(std::time::Duration::ZERO));
+        let answered = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
         let forwards = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let app = {
-            let (excess, forwards) = (excess.clone(), forwards.clone());
+            let (excess, delay, answered, forwards) = (
+                excess.clone(),
+                delay.clone(),
+                answered.clone(),
+                forwards.clone(),
+            );
             axum::Router::new().fallback(move || {
                 forwards.fetch_add(1, Ordering::SeqCst);
                 let excess = excess.lock().unwrap().clone();
+                let delay = *delay.lock().unwrap();
+                let answered = answered.clone();
                 async move {
+                    tokio::time::sleep(delay).await;
+                    *answered.lock().unwrap() = Some(std::time::Instant::now());
                     let mut response = (StatusCode::CREATED, r#"{"size":1}"#).into_response();
                     if !excess.is_empty() {
                         response.headers_mut().insert(
@@ -9429,9 +9499,22 @@ pub(crate) mod tests {
         }
         assert_eq!(forwards.load(Ordering::SeqCst), 2);
 
-        *excess.lock().unwrap() = "0.300".to_string();
+        *excess.lock().unwrap() = "60.000".to_string();
+        *delay.lock().unwrap() = std::time::Duration::from_millis(50);
         assert_eq!(write(3).await.unwrap().status(), StatusCode::CREATED);
         assert_eq!(forwards.load(Ordering::SeqCst), 3);
+        // The replica measured as it answered: the time the forward took to
+        // be answered is not taken off the report.
+        let answered_at = answered.lock().unwrap().unwrap();
+        assert!(
+            !upload_pace::replica_queue_wait(
+                &peer.to_string(),
+                answered_at + std::time::Duration::from_secs(60)
+                    - std::time::Duration::from_millis(1),
+            )
+            .is_zero(),
+            "the report must last the reported 60 s from the answer"
+        );
 
         let before = volume.dat_file_size().unwrap();
         let refused = metrics::HANDLER_COUNTER
@@ -9443,7 +9526,7 @@ pub(crate) mod tests {
             response.headers().get("x-seaweed-write-outcome").unwrap(),
             "refused-before-append"
         );
-        assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "30");
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -9466,8 +9549,13 @@ pub(crate) mod tests {
             refused + 1
         );
 
+        // Once the report has ended, writes go through.
         excess.lock().unwrap().clear();
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        *delay.lock().unwrap() = std::time::Duration::ZERO;
+        upload_pace::replica_queue_wait(
+            &peer.to_string(),
+            std::time::Instant::now() + std::time::Duration::from_secs(61),
+        );
         assert_eq!(write(5).await.unwrap().status(), StatusCode::CREATED);
         assert_eq!(forwards.load(Ordering::SeqCst), 4);
         peer_server.abort();

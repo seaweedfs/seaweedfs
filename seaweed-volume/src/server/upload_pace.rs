@@ -20,10 +20,10 @@ const UPLOAD_PACE_WEIGHT: f64 = 0.25;
 const UPLOAD_RETRY_AFTER_MAX: Duration = Duration::from_secs(30);
 
 /// Set by a volume server on its answer to a primary's replica forward when
-/// the uploads it holds take longer than its -uploadQueueTime: the value is
-/// that excess in seconds. The primary refuses client writes for volumes
-/// replicated to that server until the excess has passed, instead of
-/// forwarding more than the replica finishes in time.
+/// the uploads it holds as it answers take longer than its -uploadQueueTime:
+/// the value is that excess in seconds. The primary refuses client writes for
+/// volumes replicated to that server until the excess has passed since the
+/// answer came, instead of forwarding more than the replica finishes in time.
 pub const UPLOAD_QUEUE_EXCESS_HEADER: &str = "x-seaweed-upload-queue-excess";
 
 /// Bounds how long one answer stops a primary's writes: after it, the next
@@ -205,14 +205,16 @@ pub fn parse_upload_queue_excess(value: &str) -> Duration {
 /// off what it reported. Process-wide like Go's replicaQueues.
 static REPLICA_QUEUES: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
 
-/// Records that the replica at `url` reported being `excess` beyond its
-/// target for a forward sent at `sent`: it is behind until sent + excess. An
-/// earlier, later-reaching report does not shorten a later one.
-pub fn note_replica_queue(url: &str, sent: Instant, excess: Duration) {
+/// Records that the replica at `url`, in an answer received at `received`,
+/// reported being `excess` beyond its target: it is behind until received +
+/// excess. The replica measures when it answers, so the time the forward
+/// spent on the way and in the replica's queue does not count against the
+/// report. An earlier, later-reaching report does not shorten a later one.
+pub fn note_replica_queue(url: &str, received: Instant, excess: Duration) {
     if excess.is_zero() {
         return;
     }
-    let until = sent + excess;
+    let until = received + excess;
     let mut queues = REPLICA_QUEUES.lock().unwrap();
     let end = queues.entry(url.to_string()).or_insert(until);
     *end = (*end).max(until);
