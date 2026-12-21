@@ -1651,6 +1651,7 @@ func TestMapChunkedUploadErrorOverloadIsSlowDown(t *testing.T) {
 		{"volume 503", overloadedUploadError(t, http.StatusServiceUnavailable), s3err.ErrTooManyRequest},
 		{"volume 429", overloadedUploadError(t, http.StatusTooManyRequests), s3err.ErrTooManyRequest},
 		{"exhausted stall", fmt.Errorf("upload chunk: %w", operation.ErrUploadStalled), s3err.ErrTooManyRequest},
+		{"chunk out of time", fmt.Errorf("%w: upload chunk: %w", operation.ErrChunkTimedOut, context.DeadlineExceeded), s3err.ErrTooManyRequest},
 		{"volume 500", overloadedUploadError(t, http.StatusInternalServerError), s3err.ErrInternalError},
 		{"dial failure", fmt.Errorf("upload chunk: %w", dialErr), s3err.ErrInternalError},
 		{"plain error", errors.New("upload chunk: 503 service unavailable"), s3err.ErrInternalError},

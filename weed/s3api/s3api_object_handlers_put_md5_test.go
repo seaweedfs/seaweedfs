@@ -74,8 +74,14 @@ func TestPutToFilerETagAndContentMd5(t *testing.T) {
 			for k, v := range c.headers {
 				r.Header.Set(k, v)
 			}
-			if !s3a.newPutChunkedUploadOption(r, "b", object, "", nil).SkipMd5Hash {
+			opt := s3a.newPutChunkedUploadOption(r, "b", object, "", nil)
+			if !opt.SkipMd5Hash {
 				t.Fatal("putToFiler's chunked upload still computes its own content digest")
+			}
+			// After the client's last byte the gateway can wait for two chunks
+			// in a row; both must fit in the minute S3 clients wait for headers.
+			if opt.ChunkTimeout <= 0 || 2*opt.ChunkTimeout >= time.Minute {
+				t.Fatalf("chunk timeout %v: two chunks must end within a minute", opt.ChunkTimeout)
 			}
 
 			etag, code, sseMeta := s3a.putToFiler(r, filePath, bytes.NewReader(body), "b", object, 1, 0, nil, false, "")

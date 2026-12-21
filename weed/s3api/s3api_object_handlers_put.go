@@ -679,7 +679,8 @@ func (s3a *S3ApiServer) newPutChunkedUploadOption(r *http.Request, bucket, objec
 		// SlowDown, so the gateway does not hold chunk buffers on it.
 		BodyDeadline: true,
 		// putToFiler hashes the body itself, before any SSE encryption.
-		SkipMd5Hash: true,
+		SkipMd5Hash:  true,
+		ChunkTimeout: s3ChunkTimeout,
 	}
 }
 
@@ -2111,6 +2112,17 @@ func filerErrorToS3Error(err error) s3err.ErrorCode {
 // unexported assignVolumeTimeout.
 const s3AssignVolumeTimeout = 30 * time.Second
 
+// s3ChunkTimeout bounds what one chunk of a PUT does after it is read: its
+// assigns, writes and retries together. S3 clients wait about 60s for response
+// headers once they have sent the body (minio-go, rclone, boto3's read
+// timeout). The body is read only as chunk buffers free up, so after the
+// client's last byte the gateway can still wait for one chunk to finish before
+// it reads the last one, and then for that last chunk: two chunks' time, which
+// this bound keeps under a minute. A chunk that needs longer is answered as
+// SlowDown, which those clients retry with backoff, instead of a request the
+// client gives up on and sends again while the first one is still writing.
+const s3ChunkTimeout = 25 * time.Second
+
 // assignUploadVolume asks a filer for a volume for one upload chunk. ctx follows
 // the client, so the call is bounded by s3AssignVolumeTimeout too, and the filer
 // walk gets the same context: a client that went away is not evidence against
@@ -2174,9 +2186,10 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		return s3err.ErrIncompleteBody
 	case errors.Is(err, errDecodedLengthExceeded), errors.Is(err, errTrailerTooLong):
 		return s3err.ErrInvalidRequest
-	case operation.IsUploadOverloaded(err), errors.Is(err, operation.ErrUploadStalled):
-		// The volumes are short of upload budget, or a stalled write used up
-		// its retries: load the client should back off from, not a fault.
+	case operation.IsUploadOverloaded(err), errors.Is(err, operation.ErrUploadStalled), errors.Is(err, operation.ErrChunkTimedOut):
+		// The volumes are short of upload budget, a stalled write used up its
+		// retries, or a chunk's assigns and writes ran out of time: load the
+		// client should back off from, not a fault.
 		return s3err.ErrTooManyRequest
 	case isVolumeReadRefused(err):
 		// A part copy's source volumes refused the read for load.

@@ -26,6 +26,10 @@ import (
 // timeout) apart from a volume-server upload fault.
 var ErrTruncatedBody = errors.New("truncated request body")
 
+// ErrChunkTimedOut tags a chunk whose assigns and writes did not finish within
+// ChunkedUploadOption.ChunkTimeout.
+var ErrChunkTimedOut = errors.New("chunk upload timed out")
+
 // ChunkedUploadResult contains the result of a chunked upload
 type ChunkedUploadResult struct {
 	FileChunks   []*filer_pb.FileChunk
@@ -64,6 +68,13 @@ type ChunkedUploadOption struct {
 	// BodyDeadline opts every chunk write (relay and fan-out) into the body
 	// deadline; see UploadOption.BodyDeadline.
 	BodyDeadline bool
+
+	// ChunkTimeout, when set, bounds everything one chunk does after it is
+	// read: its volume assigns, its writes and their retries share this one
+	// deadline. A caller whose client waits for the answer sets it, so the
+	// waits of one chunk (an assign, a refused write, a second assign) cannot
+	// add up past what that client will wait. Zero means no bound.
+	ChunkTimeout time.Duration
 }
 
 var chunkBufferPool = sync.Pool{
@@ -200,6 +211,12 @@ uploadLoop:
 				wg.Done()
 			}()
 
+			chunkCtx, cancelChunk := ctx, context.CancelFunc(func() {})
+			if opt.ChunkTimeout > 0 {
+				chunkCtx, cancelChunk = context.WithTimeout(ctx, opt.ChunkTimeout)
+			}
+			defer cancelChunk()
+
 			// Hash and prepare only this bounded chunk before minting its volume JWT.
 			chunkMd5 := util.Md5For(opt.Digest, buf.Bytes())
 			chunkMd5B64 := base64.StdEncoding.EncodeToString(chunkMd5[:])
@@ -218,11 +235,11 @@ uploadLoop:
 			}
 
 			// Assign volume for this chunk
-			_, assignResult, assignErr := opt.AssignFunc(ctx, 1, uint64(size))
+			_, assignResult, assignErr := opt.AssignFunc(chunkCtx, 1, uint64(size))
 			if assignErr != nil {
 				uploadErrLock.Lock()
 				if uploadErr == nil {
-					uploadErr = fmt.Errorf("assign volume: %w", assignErr)
+					uploadErr = chunkTimeoutError(ctx, chunkCtx, fmt.Errorf("assign volume: %w", assignErr))
 				}
 				uploadErrLock.Unlock()
 				return
@@ -247,7 +264,7 @@ uploadLoop:
 			// holds its buffer, and the client is told to slow down instead.
 			backpressureReassigned := false
 			for attempt := 1; ; attempt++ {
-				uploadResult, uploadResultErr = uploadChunk(ctx, assignResult, buf.Bytes(), prepared, jwt, chunkMd5B64, opt)
+				uploadResult, uploadResultErr = uploadChunk(chunkCtx, assignResult, buf.Bytes(), prepared, jwt, chunkMd5B64, opt)
 				if uploadResultErr == nil {
 					break
 				}
@@ -266,7 +283,7 @@ uploadLoop:
 					backpressureReassigned = true
 				}
 				glog.V(2).Infof("re-assigning chunk at offset %d after attempt %d/%d: %v", offset, attempt, chunkAssignAttempts, uploadResultErr)
-				_, assignResult, assignErr = opt.AssignFunc(ctx, 1, uint64(size))
+				_, assignResult, assignErr = opt.AssignFunc(chunkCtx, 1, uint64(size))
 				if assignErr != nil {
 					uploadResultErr = fmt.Errorf("reassign volume after %w: %w", uploadResultErr, assignErr)
 					break
@@ -280,7 +297,7 @@ uploadLoop:
 			if uploadResultErr != nil {
 				uploadErrLock.Lock()
 				if uploadErr == nil {
-					uploadErr = fmt.Errorf("upload chunk: %w", uploadResultErr)
+					uploadErr = chunkTimeoutError(ctx, chunkCtx, fmt.Errorf("upload chunk: %w", uploadResultErr))
 				}
 				uploadErrLock.Unlock()
 				return
@@ -342,6 +359,15 @@ uploadLoop:
 		TotalSize:    chunkOffset,
 		SmallContent: nil,
 	}, nil
+}
+
+// chunkTimeoutError tags err with ErrChunkTimedOut when the chunk's own
+// deadline ended it, not the caller's context.
+func chunkTimeoutError(ctx, chunkCtx context.Context, err error) error {
+	if ctx.Err() == nil && errors.Is(chunkCtx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrChunkTimedOut, err)
+	}
+	return err
 }
 
 // chunkAssignAttempts bounds how many volumes one chunk may be offered to
