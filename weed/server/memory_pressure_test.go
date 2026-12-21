@@ -351,6 +351,36 @@ func TestCompactionWaitsOutMemoryPressure(t *testing.T) {
 		require.NoError(t, ctx.Err(), "no time was left for the compaction")
 	})
 
+	// The bound holds at every pause, not only the first: a compaction that
+	// paused briefly and then copied for most of the caller's time still
+	// leaves half of what is left to the copy at its second pause.
+	t.Run("every pause leaves half the caller's time left", func(t *testing.T) {
+		compactionMemoryPressurePause = time.Minute
+		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		defer cancel()
+		var pause compactionPause
+		lift := underMemoryPressure(t)
+		time.AfterFunc(50*time.Millisecond, lift)
+		require.True(t, pause.waitOutMemoryPressure(ctx))
+
+		time.Sleep(300 * time.Millisecond) // copying, under no pressure
+		underMemoryPressure(t)
+		deadline, _ := ctx.Deadline()
+		left := time.Until(deadline)
+		start := time.Now()
+		require.True(t, pause.waitOutMemoryPressure(ctx), "the second pause outlasted the caller")
+		waited := time.Since(start)
+		require.GreaterOrEqual(t, waited, left/2-20*time.Millisecond)
+		require.Less(t, waited, left/2+60*time.Millisecond)
+		require.NoError(t, ctx.Err(), "no time was left for the compaction")
+
+		// That pause reached its bound under pressure that did not lift: the
+		// copy gets the rest of the time, not half of it again.
+		start = time.Now()
+		require.True(t, pause.waitOutMemoryPressure(ctx))
+		require.Less(t, time.Since(start), 20*time.Millisecond, "a pause after one that reached its bound")
+	})
+
 	// Only time spent paused counts: a compaction that copied for longer than
 	// the allowance between two pauses can still pause the second time.
 	t.Run("time spent copying is not charged", func(t *testing.T) {

@@ -24,10 +24,13 @@ var compactionMemoryPressurePoll = time.Second
 // per needle. Only time spent waiting is charged: a compaction that copies
 // for a while between two pauses keeps what is left.
 //
-// When the caller set a deadline, the allowance is at most half the time left
-// to it at the first pause: the master and the vacuum worker give a small
-// volume's compaction only a few minutes, and a compaction that waited out
-// its whole RPC deadline would be cleaned up instead of committed.
+// When the caller set a deadline, each pause is also at most half the time
+// then left to it: the master and the vacuum worker give a small volume's
+// compaction only a few minutes, and a compaction that waited out its RPC
+// deadline would be cleaned up instead of committed. A pause that reaches its
+// bound ends the pausing for this compaction: under pressure that does not
+// lift, the copy then gets all the time that is left, rather than half of it
+// again at every needle.
 type compactionPause struct {
 	started   bool
 	remaining time.Duration
@@ -43,30 +46,33 @@ func (p *compactionPause) waitOutMemoryPressure(ctx context.Context) bool {
 	if !p.started {
 		p.started = true
 		p.remaining = compactionMemoryPressurePause
-		if deadline, ok := ctx.Deadline(); ok {
-			p.remaining = min(p.remaining, time.Until(deadline)/2)
-		}
 	}
-	if p.remaining <= 0 {
+	wait := p.remaining
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline)/2)
+	}
+	if wait <= 0 {
 		return true
 	}
 	mempressure.Refused("volumeServer", "compact")
 	glog.V(0).Infof("compaction paused: container memory is near its limit")
 	start := time.Now()
-	defer func() { p.remaining -= time.Since(start) }()
-	deadline := time.NewTimer(p.remaining)
-	defer deadline.Stop()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	tick := time.NewTicker(compactionMemoryPressurePoll)
 	defer tick.Stop()
 	for mempressure.Refusing() {
 		select {
 		case <-ctx.Done():
+			p.remaining -= time.Since(start)
 			return false
-		case <-deadline.C:
-			glog.V(0).Infof("compaction resumes under memory pressure: its pause allowance is spent")
+		case <-timer.C:
+			glog.V(0).Infof("compaction resumes after %v under memory pressure", wait)
+			p.remaining = 0
 			return true
 		case <-tick.C:
 		}
 	}
+	p.remaining -= time.Since(start)
 	return true
 }
