@@ -78,6 +78,10 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 	// expose, and the branch reaches any needle in the cluster by file id.
 	if r.URL.Path == "/" {
 		if fileId := r.URL.Query().Get(util_http.ProxyChunkIdParam); fileId != "" {
+			// A proxied chunk upload carries data like any other upload.
+			if (r.Method == http.MethodPost || r.Method == http.MethodPut) && fs.refuseUploadForMemoryPressure(w, r) {
+				return
+			}
 			fs.proxyToVolumeServer(w, r, fileId)
 			stats.FilerHandlerCounter.WithLabelValues(stats.ChunkProxy).Inc()
 			// Name the deferred observation after the proxy rather than

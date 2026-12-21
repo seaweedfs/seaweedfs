@@ -170,6 +170,37 @@ func TestVolumeServerHandlersAnswerUnderMemoryPressureBeforeTouchingTheStore(t *
 	require.Equal(t, http.StatusUnauthorized, w.Code)
 }
 
+// A chunk upload through the filer's proxy (?proxyChunkId) is refused like
+// any other upload; a chunk read through it is not. The fid is malformed, so
+// a request that reaches the proxy is answered 400 by its fid check.
+func TestFilerRefusesProxiedChunkUploadsUnderMemoryPressure(t *testing.T) {
+	fs := &FilerServer{
+		option:     &FilerOption{},
+		filerGuard: security.NewGuard(nil, "", 0, "", 0, "", ""),
+	}
+	underMemoryPressure(t)
+	for _, tt := range []struct {
+		method string
+		body   string
+		want   int
+	}{
+		{method: http.MethodPost, body: "data", want: http.StatusServiceUnavailable},
+		{method: http.MethodPut, body: "data", want: http.StatusServiceUnavailable},
+		{method: http.MethodGet, want: http.StatusBadRequest},
+	} {
+		r := httptest.NewRequest(tt.method, "http://filer:8888/?proxyChunkId=3,not-a-fid", strings.NewReader(tt.body))
+		if tt.body == "" {
+			r = httptest.NewRequest(tt.method, "http://filer:8888/?proxyChunkId=3,not-a-fid", nil)
+		}
+		w := httptest.NewRecorder()
+		fs.filerHandler(w, r)
+		require.Equal(t, tt.want, w.Code, tt.method)
+		if tt.want == http.StatusServiceUnavailable {
+			require.Equal(t, mempressure.RetryAfterSeconds, w.Header().Get("Retry-After"), tt.method)
+		}
+	}
+}
+
 func TestFilerRefusesOnlyUploadsWithABodyUnderMemoryPressure(t *testing.T) {
 	fs := &FilerServer{}
 	tests := []struct {
