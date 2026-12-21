@@ -5,6 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 )
 
 func writeCgroup(t *testing.T, max, current, stat string) string {
@@ -80,6 +83,29 @@ func TestReadCgroup(t *testing.T) {
 	}
 }
 
+// Only an absent memory.max or the literal "max" is "no limit": a sampler
+// that took a failed read for a removed limit would end the refusals.
+func TestReadCgroupUnreadableLimitIsNotNoLimit(t *testing.T) {
+	garbled := writeCgroup(t, "4294967296 junk\n", "1\n", "inactive_file 0\n")
+	unreadable := writeCgroup(t, "", "1\n", "inactive_file 0\n")
+	if err := os.Mkdir(filepath.Join(unreadable, "memory.max"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, dir := range map[string]string{"garbled": garbled, "unreadable": unreadable} {
+		if _, err := ReadCgroup(dir); err == nil || errors.Is(err, ErrNoLimit) {
+			t.Errorf("%s memory.max: err = %v, want a read error", name, err)
+		}
+	}
+}
+
+func TestNoLimitOnNamesTheCgroupAndTheParentCase(t *testing.T) {
+	err := noLimitOn("/sys/fs/cgroup/system.slice/weed.service")
+	want := "no cgroup v2 memory limit on this process's cgroup /sys/fs/cgroup/system.slice/weed.service (a limit set only on a parent cgroup is not followed)"
+	if !errors.Is(err, ErrNoLimit) || err.Error() != want {
+		t.Fatalf("noLimitOn = %q, want %q wrapping ErrNoLimit", err, want)
+	}
+}
+
 func TestMonitorRefusesAtTheMarkAndAdmitsTenPointsLower(t *testing.T) {
 	var used uint64
 	var readErr error
@@ -100,12 +126,18 @@ func TestMonitorRefusesAtTheMarkAndAdmitsTenPointsLower(t *testing.T) {
 		{used: 750, want: false}, // between the marks on the way up: still admitting
 		{used: 900, want: true},
 		{used: 0, err: errors.New("cgroup gone"), want: true}, // a failed reading changes nothing
+		{used: 0, err: ErrNoLimit, want: false},               // the limit was removed: nothing to protect
+		{used: 0, err: ErrNoLimit, want: false},
+		{used: 900, want: true}, // a limit set again is followed again
 	}
 	for i, s := range steps {
 		used, readErr = s.used, s.err
 		m.Sample()
 		if got := m.Refusing(); got != s.want {
 			t.Fatalf("step %d (used %d): refusing = %v, want %v", i, s.used, got, s.want)
+		}
+		if gauge := testutil.ToFloat64(stats.MemoryPressureRefusing); (gauge == 1) != s.want {
+			t.Fatalf("step %d (used %d): refusing gauge = %v, want %v", i, s.used, gauge, s.want)
 		}
 	}
 }

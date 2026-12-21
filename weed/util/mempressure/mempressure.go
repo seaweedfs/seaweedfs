@@ -17,6 +17,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -90,9 +91,18 @@ func NewMonitor(refusePercent int, read func() (Usage, error)) (*Monitor, error)
 }
 
 // Sample takes one reading and updates the decision. A reading that fails
-// leaves the decision as it was.
+// leaves the decision as it was. A reading that finds no limit any more ends
+// the refusals: there is nothing left to protect the server from, and a
+// failed reading would not lift them.
 func (m *Monitor) Sample() {
 	u, err := m.read()
+	if errors.Is(err, ErrNoLimit) {
+		if m.refusing.CompareAndSwap(true, false) {
+			stats.MemoryPressureRefusing.Set(0)
+			glog.Infof("memory pressure: the container memory limit was removed; admitting data requests again")
+		}
+		return
+	}
 	if err != nil || u.Limit == 0 {
 		return
 	}
@@ -133,9 +143,10 @@ var (
 )
 
 // Start begins sampling this process's cgroup and makes Refusing follow it.
-// refusePercent 0 leaves it off. Without a cgroup v2 memory limit it logs once
-// and stays off. Servers sharing one process share one monitor; the first
-// non-zero percentage wins.
+// refusePercent 0 leaves it off. Without a cgroup v2 memory limit on the
+// process's own cgroup it logs once and stays off: a limit set only on a
+// parent cgroup is not followed. Servers sharing one process share one
+// monitor; the first non-zero percentage wins.
 func Start(refusePercent int) {
 	if refusePercent == 0 {
 		return
@@ -155,6 +166,9 @@ func Start(refusePercent int) {
 	dir, err = cgroupDir()
 	if err == nil {
 		_, err = ReadCgroup(dir)
+		if errors.Is(err, ErrNoLimit) {
+			err = noLimitOn(dir)
+		}
 	}
 	if err != nil {
 		glog.Warningf("memory pressure: -memoryRefusePercent=%d ignored: %v", refusePercent, err)
@@ -208,12 +222,20 @@ func cgroupDir() (string, error) {
 	return "", ErrNoLimit
 }
 
+// noLimitOn explains ErrNoLimit for the cgroup dir: only the process's own
+// cgroup is read, so a limit set on a parent cgroup alone is not seen.
+func noLimitOn(dir string) error {
+	return fmt.Errorf("%w on this process's cgroup %s (a limit set only on a parent cgroup is not followed)", ErrNoLimit, dir)
+}
+
 // ReadCgroup reads a cgroup v2 directory's memory.max, memory.current and
-// memory.stat.
+// memory.stat. It returns ErrNoLimit only when memory.max is absent or the
+// literal "max"; a memory.max that cannot be read is an error like any other,
+// so a passing read failure is not taken for a removed limit.
 func ReadCgroup(dir string) (Usage, error) {
-	limit, err := readUint(filepath.Join(dir, "memory.max"))
+	limit, err := readLimit(filepath.Join(dir, "memory.max"))
 	if err != nil {
-		return Usage{}, ErrNoLimit // absent, or the literal "max"
+		return Usage{}, err
 	}
 	current, err := readUint(filepath.Join(dir, "memory.current"))
 	if err != nil {
@@ -247,6 +269,21 @@ func ReadCgroup(dir string) (Usage, error) {
 	// Clean file cache is the part reclaim frees at once.
 	reclaimable := fileCache - min(fileCache, dirty+writeback)
 	return Usage{Used: current - min(current, reclaimable), Limit: limit}, nil
+}
+
+func readLimit(path string) (uint64, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, ErrNoLimit
+	}
+	if err != nil {
+		return 0, err
+	}
+	value := strings.TrimSpace(string(data))
+	if value == "max" {
+		return 0, ErrNoLimit
+	}
+	return strconv.ParseUint(value, 10, 64)
 }
 
 func readUint(path string) (uint64, error) {
