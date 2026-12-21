@@ -448,8 +448,13 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 			}
 
 			// The entry at the key's path may be the marker of "<object>/", which
-			// this delete leaves as it is.
-			if _, err := s3a.deleteObjectKeyOnOwner(r.Context(), s3a.routableWriteOwner(bucket, object), nil, bucket, object, nil, true); err != nil {
+			// this delete leaves as it is. If-Match rides the commit, as a routed
+			// write does not take this lock.
+			_, err := s3a.deleteObjectKeyOnOwner(r.Context(), s3a.routableWriteOwner(bucket, object), nil, bucket, object, buildDeleteCondition(r.Header.Get(s3_constants.IfMatch)), true)
+			switch {
+			case errors.Is(err, errObjectPrecondition):
+				return s3err.ErrPreconditionFailed
+			case err != nil:
 				glog.Errorf("DeleteObjectHandler: failed to delete %s/%s: %v", bucket, object, err)
 				return s3err.ErrInternalError
 			}

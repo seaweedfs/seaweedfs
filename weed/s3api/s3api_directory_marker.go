@@ -356,9 +356,10 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 			return 0, err
 		case errors.Is(err, errNoObjectTransaction) && markerOnly:
 			return 0, nil
-		case errors.Is(err, errNoObjectTransaction) && ifMatch == nil:
+		case errors.Is(err, errNoObjectTransaction):
 			// A filer that predates transactions commits no write off the object
-			// write lock either: those writes are transactions too.
+			// write lock either: those writes are transactions too. If-Match was
+			// checked under that lock.
 			return 0, s3a.deleteUnversionedObjectWithClient(ctx, client, bucket, object, false)
 		case err != nil:
 			return 0, err
