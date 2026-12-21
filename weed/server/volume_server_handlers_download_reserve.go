@@ -50,9 +50,11 @@ func (vs *VolumeServer) chargeReservedRead(reservation *downloadReservation, siz
 	if size <= reservation.size {
 		return
 	}
+	vs.inFlightDownloadDataLimitCond.L.Lock()
 	inFlight := atomic.AddInt64(&vs.inFlightDownloadDataSize, size-reservation.size)
-	reservation.size = size
 	stats.VolumeServerInFlightDownloadSize.Set(float64(inFlight))
+	vs.inFlightDownloadDataLimitCond.L.Unlock()
+	reservation.size = size
 }
 
 // releaseReservedRead gives back what the reservation holds, once.
@@ -113,8 +115,8 @@ func (vs *VolumeServer) reserveDownload(w http.ResponseWriter, r *http.Request, 
 
 	vs.inFlightDownloadDataLimitCond.L.Lock()
 	admitted := admit()
-	vs.inFlightDownloadDataLimitCond.L.Unlock()
 	stats.VolumeServerInFlightDownloadSize.Set(float64(inFlight))
+	vs.inFlightDownloadDataLimitCond.L.Unlock()
 	if admitted {
 		return true
 	}
@@ -136,8 +138,8 @@ func (vs *VolumeServer) reserveDownload(w http.ResponseWriter, r *http.Request, 
 	defer cancel()
 	vs.inFlightDownloadDataLimitCond.L.Lock()
 	err := util.WaitUntil(ctx, vs.inFlightDownloadDataLimitCond, 0, admit)
-	vs.inFlightDownloadDataLimitCond.L.Unlock()
 	stats.VolumeServerInFlightDownloadSize.Set(float64(inFlight))
+	vs.inFlightDownloadDataLimitCond.L.Unlock()
 	if err == nil {
 		return true
 	}
@@ -185,7 +187,7 @@ func (vs *VolumeServer) readCookieMatches(r *http.Request) bool {
 func (vs *VolumeServer) releaseDownload(size int64) {
 	vs.inFlightDownloadDataLimitCond.L.Lock()
 	inFlight := atomic.AddInt64(&vs.inFlightDownloadDataSize, -size)
+	stats.VolumeServerInFlightDownloadSize.Set(float64(inFlight))
 	vs.inFlightDownloadDataLimitCond.Broadcast()
 	vs.inFlightDownloadDataLimitCond.L.Unlock()
-	stats.VolumeServerInFlightDownloadSize.Set(float64(inFlight))
 }
