@@ -176,12 +176,27 @@ impl WriteQueue {
         fsync: bool,
         pending: Option<PendingWrite>,
     ) -> WriteResult {
+        self.submit_holding(volume_id, needle, fsync, pending, ())
+            .await
+    }
+
+    /// `submit`, with `hold` kept until the write is handed to its worker or
+    /// given up, also after the caller is gone: an upload's charge for the
+    /// body the write carries.
+    pub async fn submit_holding(
+        &self,
+        volume_id: VolumeId,
+        needle: Needle,
+        fsync: bool,
+        pending: Option<PendingWrite>,
+        hold: impl Send + 'static,
+    ) -> WriteResult {
         // Workers spawn only for mounted volumes — a bogus id never creates
         // a channel, so volume-id sprays can't grow the worker map.
         #[cfg(test)]
         self.submits
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (vol, pending) = {
+        let (vol, mut pending) = {
             let store = self.state.store.read().unwrap();
             match store.find_volume(volume_id) {
                 Some((_, vol)) => {
@@ -196,11 +211,17 @@ impl WriteQueue {
         // (a client that disconnected while its replicas are being written)
         // still has its write reach the worker, as it did when the request
         // went to the worker right away.
+        // Entered before the task is spawned, so a later write of the same
+        // id that enters first still waits for this one.
+        pending.enter();
         let (response_tx, response_rx) = oneshot::channel();
-        tokio::spawn(
-            self.clone()
-                .enqueue(vol, volume_id, needle, fsync, pending, response_tx),
-        );
+        let queue = self.clone();
+        tokio::spawn(async move {
+            let _hold = hold;
+            queue
+                .enqueue(vol, volume_id, needle, fsync, pending, response_tx)
+                .await;
+        });
 
         // Wait for the worker to process our request.
         match response_rx.await {

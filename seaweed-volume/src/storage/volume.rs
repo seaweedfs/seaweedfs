@@ -2109,8 +2109,9 @@ pub struct PendingWrite {
 
 impl PendingWrite {
     /// Marks an upload tracked before its body was read as entering the
-    /// volume, behind the latest write of its id that had entered.
-    fn enter(&mut self) {
+    /// volume, behind the latest write of its id that had entered. Called by
+    /// `wait_for_earlier_writes` if the write has not entered yet.
+    pub fn enter(&mut self) {
         if self.flag.entered.load(Ordering::Acquire) {
             return;
         }
