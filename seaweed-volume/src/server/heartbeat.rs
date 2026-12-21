@@ -779,8 +779,9 @@ async fn do_heartbeat(
     // Keep track of what we sent, to generate delta updates
     let (initial_hb, initial_volumes) = off_runtime(config, state, |config, state| {
         // This master may know nothing about this server, and has not yet said
-        // whether it understands digests, so start from the whole list.
-        state.store.read().unwrap().volume_report.reset();
+        // whether it understands digests, so start from the whole list, read
+        // from the volumes.
+        state.store.read().unwrap().reset_volume_reporting();
         collect_heartbeat_with_snapshot(config, state)
     })
     .await?;
@@ -1605,20 +1606,21 @@ fn apply_volume_actions(state: &VolumeServerState, actions: VolumeActions) {
 }
 
 /// Each target is re-checked: it may have been written to, replaced or removed
-/// since the read pass chose it.
+/// since the read pass chose it. A volume is checked for expiry inside the
+/// delete, under its own locks: the status the read pass chose it by does not
+/// wait for a write in progress, and that write renews the volume's TTL only
+/// once it is done.
 fn apply_volume_actions_to(store: &mut Store, actions: VolumeActions) {
     let volume_size_limit = store.volume_size_limit.load(Ordering::Relaxed);
     for (disk_id, vid) in actions.delete_expired {
         let Some(loc) = store.locations.get_mut(disk_id) else {
             continue;
         };
-        let still_expired = loc.find_volume(vid).is_some_and(|vol| {
-            !vol.should_quarantine()
-                && vol.is_expired(vol.collect_status().dat_file_size, volume_size_limit)
-                && vol.is_expired_long_enough(MAX_TTL_VOLUME_REMOVAL_DELAY)
-        });
-        if still_expired {
-            let _ = loc.delete_volume(vid, false, false, false);
+        if loc
+            .find_volume(vid)
+            .is_some_and(|vol| !vol.should_quarantine())
+        {
+            let _ = loc.delete_expired_volume(vid, volume_size_limit, MAX_TTL_VOLUME_REMOVAL_DELAY);
         }
     }
     for (disk_id, vid) in actions.quarantine {
@@ -1830,7 +1832,12 @@ fn build_heartbeat_with_ec_status(
                 quarantined_volumes += 1;
                 actions.quarantine.push((disk_id, vol.id));
                 continue;
-            } else if !vol.is_expired(volume_size, volume_size_limit) {
+            } else if vol.being_written() || !vol.is_expired(volume_size, volume_size_limit) {
+                // A volume a write holds is reported and left alone: its
+                // status is the one read before that write, which renews a
+                // TTL volume's modified time only once it is done, so the
+                // next pulse decides with the renewed time.
+                //
                 // Detect phantom volumes: the .dat was unlinked from disk but is still
                 // held open as a deleted FD, so the volume keeps serving and heartbeating
                 // while no disk-path operation can ever succeed. Skip remote-tiered volumes,
@@ -5171,6 +5178,69 @@ mod tests {
         assert!(store.has_volume(vid), "the volume was deleted mid-commit");
     }
 
+    // The heartbeat reads every writable volume in turn, twice per pulse:
+    // its footprint for the volume count, then its status. A write holding
+    // one volume for seconds must not hold up the pass past the master's
+    // timeout once that volume has been read before.
+    #[test]
+    fn test_heartbeat_does_not_wait_for_a_write_in_progress() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::{Cookie, NeedleId};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        const LIMIT: u64 = 1 << 30;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let vid = VolumeId(1368);
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store.volume_size_limit.store(LIMIT, Ordering::Relaxed);
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        for id in 1..=3 {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(1),
+                data_size: 4,
+                data: b"live".to_vec(),
+                ..Needle::default()
+            };
+            store.write_volume_needle(vid, &mut n, true).unwrap();
+        }
+        let idle = store.locations[0].unused_space(LIMIT);
+        build_heartbeat(&test_config(), &mut store);
+
+        let (_, vol) = store.find_volume(vid).unwrap();
+        let (unused, volumes) = std::thread::scope(|scope| {
+            let write = vol.io_write_for_test();
+            let (reported, during) = channel();
+            let store = &store;
+            scope.spawn(move || {
+                let unused = store.locations[0].unused_space(LIMIT);
+                let (_, volumes, _) =
+                    build_heartbeat_with_ec_status(&test_config(), store, Vec::new(), true, false);
+                let _ = reported.send((unused, volumes));
+            });
+            let during = during.recv_timeout(Duration::from_secs(5));
+            drop(write);
+            during.expect("the heartbeat waited for the write in progress")
+        });
+        assert_eq!(unused, idle);
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].file_count, 3);
+    }
+
     // The vacuum-commit RPC takes the sync lock and then waits out leased
     // readers before it marks the volume compacting; an expiry deletion in
     // that window must not wait for it under the store write lock.
@@ -5254,6 +5324,194 @@ mod tests {
         let store = recheck.join().unwrap();
         assert!(!waited, "the expiry deletion waited for the commit");
         assert!(store.has_volume(vid), "the volume was deleted mid-commit");
+    }
+
+    // The read pass picks the volumes it deletes for expiry from the status
+    // last read, which does not wait for a write in progress, and that write
+    // renews the volume's TTL only once it is done. A volume picked while a
+    // write holds it is kept for that pulse, without the delete waiting for
+    // the write under the store's write lock, and a write that lands before
+    // the next delete keeps it for good: the client was told the write
+    // succeeded.
+    #[test]
+    fn test_expired_volume_written_during_the_heartbeat_is_kept() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::{Cookie, NeedleId};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let vid = VolumeId(1369);
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store.volume_size_limit.store(1, Ordering::Relaxed);
+        store
+            .add_volume(
+                vid,
+                DiskType::HardDrive,
+                &VolumeSpec {
+                    ttl: Some(crate::storage::needle::ttl::TTL::read("20m").unwrap()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(1),
+            data_size: 4,
+            data: b"live".to_vec(),
+            ..Needle::default()
+        };
+        store.write_volume_needle(vid, &mut n, true).unwrap();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        let vol = vol.clone();
+        vol.collect_status();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        vol.set_last_modified_ts_for_test(now.saturating_sub(30 * 60));
+
+        // A write in progress: what a write holds while it appends. The read
+        // pass reports the volume and leaves it alone.
+        let sync = vol.sync_lock_for_test();
+        let write = vol.io_write_for_test();
+        let (hb, _, actions) =
+            build_heartbeat_with_ec_status(&test_config(), &store, Vec::new(), true, false);
+        assert!(
+            hb.volumes.iter().any(|v| v.id == vid.0),
+            "the volume a write holds was not reported"
+        );
+        assert!(
+            actions.delete_expired.is_empty(),
+            "the read pass picked the volume a write holds"
+        );
+
+        // A delete picked from a status read before the write, applied while
+        // the write is in progress, neither waits nor deletes.
+        let (applied, done) = channel();
+        let delete = std::thread::spawn(move || {
+            apply_volume_actions_to(
+                &mut store,
+                VolumeActions {
+                    delete_expired: vec![(0, vid)],
+                    ..Default::default()
+                },
+            );
+            let _ = applied.send(());
+            store
+        });
+        let waited = done.recv_timeout(Duration::from_secs(5)).is_err();
+        // The write lands, renewing the volume's TTL as finish_write does,
+        // before the next pulse.
+        vol.set_last_modified_ts_for_test(now);
+        drop(write);
+        drop(sync);
+        let mut store = delete.join().unwrap();
+        assert!(!waited, "the delete waited for the write in progress");
+        assert!(store.has_volume(vid), "the volume was deleted mid-write");
+        assert!(!vol.is_compacting(), "the delete kept the volume claimed");
+
+        // A delete that still goes by the earlier status checks the volume
+        // live.
+        apply_volume_actions_to(
+            &mut store,
+            VolumeActions {
+                delete_expired: vec![(0, vid)],
+                ..Default::default()
+            },
+        );
+        assert!(store.has_volume(vid), "the written volume was deleted");
+        assert!(!vol.is_closed(), "the written volume was closed");
+        assert!(
+            std::path::Path::new(&vol.file_name(".dat")).exists(),
+            "the written volume's .dat was removed"
+        );
+    }
+
+    // An expired TTL volume a write holds is reported, both before and after
+    // its removal delay, and while a durable write's fsync runs without `io`:
+    // the write renews its modified time only once it is done. Mirrors Go's
+    // TestExpiredVolumeBeingWrittenIsReported.
+    #[test]
+    fn test_expired_volume_being_written_is_reported() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::{Cookie, NeedleId};
+
+        for (name, minutes_ago, holds_io) in [
+            ("within the removal delay", 21u64, true),
+            ("past it", 60, true),
+            ("during the fsync", 60, false),
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let dir = temp_dir.path().to_str().unwrap();
+            let vid = VolumeId(1370);
+            let mut store = Store::new(NeedleMapKind::InMemory);
+            store
+                .add_location(
+                    dir,
+                    dir,
+                    8,
+                    DiskType::HardDrive,
+                    MinFreeSpace::Percent(1.0),
+                    Vec::new(),
+                )
+                .unwrap();
+            store.volume_size_limit.store(1, Ordering::Relaxed);
+            store
+                .add_volume(
+                    vid,
+                    DiskType::HardDrive,
+                    &VolumeSpec {
+                        ttl: Some(crate::storage::needle::ttl::TTL::read("20m").unwrap()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut n = Needle {
+                id: NeedleId(1),
+                cookie: Cookie(1),
+                data_size: 4,
+                data: b"live".to_vec(),
+                ..Needle::default()
+            };
+            store.write_volume_needle(vid, &mut n, true).unwrap();
+            let (_, vol) = store.find_volume(vid).unwrap();
+            let vol = vol.clone();
+            vol.collect_status();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            vol.set_last_modified_ts_for_test(now.saturating_sub(minutes_ago * 60));
+
+            let sync = vol.sync_lock_for_test();
+            let write = holds_io.then(|| vol.io_write_for_test());
+            let (hb, _, actions) =
+                build_heartbeat_with_ec_status(&test_config(), &store, Vec::new(), true, false);
+            drop(write);
+            drop(sync);
+            assert!(
+                hb.volumes.iter().any(|v| v.id == vid.0),
+                "{name}: the expired volume a write holds was not reported"
+            );
+            assert!(
+                actions.delete_expired.is_empty(),
+                "{name}: the expired volume a write holds was picked for deletion"
+            );
+            apply_volume_actions_to(&mut store, actions);
+            assert!(store.has_volume(vid), "{name}: the volume was removed");
+        }
     }
 
     // The commit-start status keeps the volume reported while a commit runs,

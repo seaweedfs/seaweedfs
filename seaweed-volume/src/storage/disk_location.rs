@@ -898,6 +898,29 @@ impl DiskLocation {
         }
     }
 
+    /// Deletes a volume the heartbeat found expired, if it still is once no
+    /// write holds it. Ok(false) leaves it mounted. Mirrors Go's
+    /// deleteExpiredVolumeById.
+    pub fn delete_expired_volume(
+        &mut self,
+        vid: VolumeId,
+        volume_size_limit: u64,
+        max_delay_minutes: u32,
+    ) -> Result<bool, VolumeError> {
+        let Some(v) = self.volumes.get(&vid) else {
+            return Err(VolumeError::NotFound);
+        };
+        if !v.destroy_if_expired(volume_size_limit, max_delay_minutes)? {
+            return Ok(false);
+        }
+        if let Some(v) = self.volumes.remove(&vid) {
+            crate::metrics::VOLUME_GAUGE
+                .with_label_values(&[&v.collection, "volume"])
+                .dec();
+        }
+        Ok(true)
+    }
+
     /// Delete all volumes in a collection.
     pub fn delete_collection(&mut self, collection: &str) -> Result<(), VolumeError> {
         let mut first_error = None;
@@ -974,9 +997,9 @@ impl DiskLocation {
         ids
     }
 
-    /// Iterate over all volumes.
-    pub fn iter_volumes(&self) -> impl Iterator<Item = (&VolumeId, &Volume)> {
-        self.volumes.iter().map(|(k, v)| (k, v.as_ref()))
+    /// Iterate over all volumes, as the shared handles status reads take.
+    pub fn iter_volumes(&self) -> impl Iterator<Item = (&VolumeId, &Arc<Volume>)> {
+        self.volumes.iter()
     }
 
     /// Number of free volume slots.

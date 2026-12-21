@@ -15,7 +15,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock, RwLockReadGuard, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, error, info, warn};
@@ -652,6 +652,43 @@ pub(crate) mod commit_swap_hook {
 }
 
 #[cfg(test)]
+pub(crate) mod status_read_hook {
+    use super::VolumeId;
+    use std::sync::{Arc, Mutex};
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+    static HOOKS: Mutex<Vec<(VolumeId, Hook)>> = Mutex::new(Vec::new());
+
+    pub(crate) struct Registration(VolumeId);
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            HOOKS.lock().unwrap().retain(|(id, _)| *id != self.0);
+        }
+    }
+
+    /// Runs inside a status read of the live volume, once it has taken its
+    /// read time, while it holds `io`.
+    /// Volume ids are the key, so parallel tests must use distinct ones.
+    pub(crate) fn register(id: VolumeId, hook: impl Fn() + Send + Sync + 'static) -> Registration {
+        HOOKS.lock().unwrap().push((id, Arc::new(hook)));
+        Registration(id)
+    }
+
+    pub(crate) fn fire(id: VolumeId) {
+        let hook = HOOKS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(hook_id, _)| *hook_id == id)
+            .map(|(_, hook)| hook.clone());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod needle_write_hook {
     use super::NeedleId;
     use std::sync::{Arc, Mutex};
@@ -1173,19 +1210,38 @@ pub struct VolumeStatus {
     pub compaction_revision: u16,
 }
 
-/// What a compaction commit pins for status reads while it holds the volume.
+/// The status and disk footprint of a volume, read together.
 #[derive(Clone, Copy)]
-struct CommitStatus {
+struct StatusSnapshot {
     status: VolumeStatus,
     disk_footprint: u64,
 }
 
+/// What status reads report instead of reading the live volume: the status a
+/// compaction commit started from while it holds the volume, and the status
+/// last read, for while a write holds it.
+#[derive(Default)]
+struct StatusState {
+    commit: Option<StatusSnapshot>,
+    known: Option<StatusSnapshot>,
+    known_at: Option<Instant>,
+}
+
 /// Lets `collect_status` read the live volume again once a commit is done.
-struct CommitStatusHold<'a>(&'a Mutex<Option<CommitStatus>>);
+struct CommitStatusHold<'a>(&'a Mutex<StatusState>);
 
 impl Drop for CommitStatusHold<'_> {
     fn drop(&mut self) {
-        *self.0.lock().unwrap() = None;
+        let mut state = self.0.lock().unwrap();
+        state.commit = None;
+        // The status last read is the volume before the commit, read as it
+        // started or by a read that ran while `io` was free between its
+        // steps. Dropped, and any such read still to be kept refused, so that
+        // a write right after the commit does not get the pre-commit size,
+        // revision and deleted counts reported. Mirrors Go's
+        // holdStatusForCommit release.
+        state.known = None;
+        state.known_at = Some(Instant::now());
     }
 }
 
@@ -1966,10 +2022,16 @@ pub struct Volume {
     /// Shared with an in-flight `CompactionJob`, which runs off the store lock.
     is_compacting: Arc<AtomicBool>,
 
-    /// Go's statusLock and commitStatus: while a compaction commit holds the
-    /// volume, `collect_status` answers with the status it started from
-    /// instead of waiting out the reload.
-    commit_status: Mutex<Option<CommitStatus>>,
+    /// Go's statusLock with commitStatus and known: while a compaction commit
+    /// holds the volume, `collect_status` answers with the status it started
+    /// from instead of waiting out the reload, and while a write holds `io`,
+    /// with the status last read.
+    status_state: Mutex<StatusState>,
+    /// A background read that replaces the last status read is under way.
+    refreshing_status: AtomicBool,
+    /// How many status reads asked for that background read, so it reads
+    /// again for any asked after it set out.
+    refresh_asked: AtomicU64,
 
     /// Set by `close` under the write lease: the handle is detached from the
     /// store. An `Arc<Volume>` outliving its mount (unmount, delete, or a
@@ -2138,7 +2200,9 @@ impl Volume {
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
-            commit_status: Mutex::new(None),
+            status_state: Mutex::default(),
+            refreshing_status: AtomicBool::new(false),
+            refresh_asked: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -2200,7 +2264,9 @@ impl Volume {
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
-            commit_status: Mutex::new(None),
+            status_state: Mutex::default(),
+            refreshing_status: AtomicBool::new(false),
+            refresh_asked: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -6534,25 +6600,164 @@ impl Volume {
         Self::dat_file_mod_time_io(&self.io.read().unwrap())
     }
 
+    /// Drops the status last read, and refuses any read of the volume made
+    /// before, so status reads report the volume as read after this call.
+    /// Mirrors Go's forgetStatus.
+    pub(crate) fn forget_status(&self) {
+        let mut state = self.status_state.lock().unwrap();
+        state.known = None;
+        state.known_at = Some(Instant::now());
+    }
+
+    /// Whether a write holds the volume, which status reads do not wait for.
+    /// Such a write renews a TTL volume's modified time only once it is done,
+    /// so the volume is not taken for expired meanwhile. A durable write
+    /// releases `io` for its fsync but keeps the sync lock. Mirrors Go's
+    /// beingWritten.
+    pub(crate) fn being_written(&self) -> bool {
+        let _sync_guard = match self.data_file_sync_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return true,
+            Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+        };
+        match self.io.try_read() {
+            Ok(_) => false,
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+        }
+    }
+
     /// What the heartbeat reports about the volume's files. Mirrors Go's
     /// collectStatus.
-    pub fn collect_status(&self) -> VolumeStatus {
-        let held = self.commit_status.lock().unwrap();
-        if let Some(pinned) = *held {
-            return pinned.status;
+    pub fn collect_status(self: &Arc<Self>) -> VolumeStatus {
+        self.status_snapshot().status
+    }
+
+    /// The .dat and .idx bytes `DiskLocation::unused_space` counts against
+    /// the volume, a preallocated .dat in full. While a commit holds the
+    /// volume it is the footprint the commit started from. Mirrors Go's
+    /// diskFootprint.
+    pub fn disk_footprint(self: &Arc<Self>) -> u64 {
+        self.status_snapshot().disk_footprint
+    }
+
+    /// What status reads report about the volume, without waiting for a write
+    /// in progress. A write holds `io` for its whole append, and under memory
+    /// pressure one append can take seconds. The heartbeat reads every
+    /// writable volume in turn, twice per pulse (`maybe_adjust_volume_max`,
+    /// then the heartbeat itself), so waiting on each write added up past the
+    /// master's timeout, and the master dropped the server with all its
+    /// volumes. While a write holds the volume, the last status read from it
+    /// is reported, and a read in the background replaces it once the write
+    /// is done. Only a volume not read yet, or closed, is waited for. Mirrors
+    /// Go's snapshot.
+    fn status_snapshot(self: &Arc<Self>) -> StatusSnapshot {
+        let (snapshot, earlier) = self.status_snapshot_or_earlier();
+        if earlier {
+            self.refresh_status_snapshot();
         }
-        let io = self.io.read().unwrap();
-        drop(held);
+        snapshot
+    }
+
+    /// The status snapshot, and whether it is the one last read rather than
+    /// the live volume's, which a write holds.
+    fn status_snapshot_or_earlier(&self) -> (StatusSnapshot, bool) {
+        let state = self.status_state.lock().unwrap();
+        if let Some(pinned) = state.commit {
+            return (pinned, false);
+        }
+        let io = match self.io.try_read() {
+            Ok(io) => io,
+            Err(TryLockError::WouldBlock) => {
+                if let Some(known) = state.known
+                    && !self.is_closed()
+                {
+                    return (known, true);
+                }
+                self.io.read().unwrap()
+            }
+            Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+        };
+        drop(state);
+        (self.read_status_snapshot(io), false)
+    }
+
+    /// Reads the volume once the write holding it is done, so the next status
+    /// read reports it as of then. One such read per volume waits for `io` at
+    /// a time. A write may queue behind that read once it holds `io`, so a
+    /// status read asking during that write is not covered by it: the read
+    /// goes again for any asked after it set out. Mirrors Go's
+    /// refreshSnapshot.
+    fn refresh_status_snapshot(self: &Arc<Self>) {
+        // SeqCst on both counters: an ask that finds the read under way must
+        // be seen by that read's last check, or it is lost.
+        self.refresh_asked.fetch_add(1, Ordering::SeqCst);
+        if self.refreshing_status.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let volume = self.clone();
+        // A plain thread, not spawn_blocking: it waits out a write that may
+        // take seconds, and runtime shutdown waits for blocking tasks.
+        let spawned = std::thread::Builder::new()
+            .name("volume-status".into())
+            .spawn(move || {
+                loop {
+                    let asked = volume.refresh_asked.load(Ordering::SeqCst);
+                    let Ok(io) = volume.io.read() else {
+                        volume.refreshing_status.store(false, Ordering::SeqCst);
+                        return;
+                    };
+                    volume.read_status_snapshot(io);
+                    if volume.refresh_asked.load(Ordering::SeqCst) != asked {
+                        continue;
+                    }
+                    volume.refreshing_status.store(false, Ordering::SeqCst);
+                    // One asked between the check and the store found this
+                    // read under way.
+                    if volume.refresh_asked.load(Ordering::SeqCst) == asked
+                        || volume.refreshing_status.swap(true, Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.refreshing_status.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Reads the live volume under the `io` guard the caller took, releases
+    /// it, and keeps the result for status reads unless a later read was kept
+    /// already. A volume with no index or data file is read but not kept, so
+    /// it is never reported from an earlier read.
+    fn read_status_snapshot(&self, io: RwLockReadGuard<'_, VolumeIo>) -> StatusSnapshot {
+        let read_at = Instant::now();
+        #[cfg(test)]
+        status_read_hook::fire(self.id);
         let nm = io.nm.as_ref();
-        VolumeStatus {
-            max_file_key: nm.map_or(NeedleId(0), |nm| nm.max_file_key()),
-            dat_file_size: self.current_dat_file_size_io(&io).unwrap_or(0),
-            dat_file_mod_time: Self::dat_file_mod_time_io(&io),
-            file_count: nm.map_or(0, |nm| nm.file_count()),
-            deleted_count: nm.map_or(0, |nm| nm.deleted_count()),
-            deleted_size: nm.map_or(0, |nm| nm.deleted_size()),
-            compaction_revision: self.super_block.read().unwrap().compaction_revision,
+        let dat_file_size = self.current_dat_file_size_io(&io).unwrap_or(0);
+        let snapshot = StatusSnapshot {
+            status: VolumeStatus {
+                max_file_key: nm.map_or(NeedleId(0), |nm| nm.max_file_key()),
+                dat_file_size,
+                dat_file_mod_time: Self::dat_file_mod_time_io(&io),
+                file_count: nm.map_or(0, |nm| nm.file_count()),
+                deleted_count: nm.map_or(0, |nm| nm.deleted_count()),
+                deleted_size: nm.map_or(0, |nm| nm.deleted_size()),
+                compaction_revision: self.super_block.read().unwrap().compaction_revision,
+            },
+            disk_footprint: dat_file_size.max(Self::dat_allocated_size_io(&io))
+                + nm.map_or(0, |nm| nm.index_file_size()),
+        };
+        let live = nm.is_some() && self.has_data_backend_io(&io);
+        drop(io);
+
+        let mut state = self.status_state.lock().unwrap();
+        if state.known_at.is_none_or(|known_at| known_at <= read_at) {
+            state.known_at = Some(read_at);
+            state.known = live.then_some(snapshot);
         }
+        snapshot
     }
 
     /// Pins what `collect_status` reports to the status a compaction commit
@@ -6562,31 +6767,11 @@ impl Volume {
     /// heartbeat reads every volume of the server in turn. Mirrors Go's
     /// holdStatusForCommit.
     fn hold_status_for_commit(&self) -> CommitStatusHold<'_> {
-        let status = self.collect_status();
-        let disk_footprint = self.disk_footprint();
-        *self.commit_status.lock().unwrap() = Some(CommitStatus {
-            status,
-            disk_footprint,
-        });
-        CommitStatusHold(&self.commit_status)
-    }
-
-    /// The .dat and .idx bytes `DiskLocation::unused_space` counts against
-    /// the volume, a preallocated .dat in full. While a commit holds the
-    /// volume it is the footprint the commit started from. Mirrors Go's
-    /// diskFootprint.
-    pub fn disk_footprint(&self) -> u64 {
-        let held = self.commit_status.lock().unwrap();
-        if let Some(pinned) = *held {
-            return pinned.disk_footprint;
-        }
-        let io = self.io.read().unwrap();
-        drop(held);
-        let dat_size = self
-            .current_dat_file_size_io(&io)
-            .unwrap_or(0)
-            .max(Self::dat_allocated_size_io(&io));
-        dat_size + io.nm.as_ref().map_or(0, |nm| nm.index_file_size())
+        // The commit holds the volume's sync lock and write lease, so no
+        // write holds `io` and this reads the live volume.
+        let (snapshot, _) = self.status_snapshot_or_earlier();
+        self.status_state.lock().unwrap().commit = Some(snapshot);
+        CommitStatusHold(&self.status_state)
     }
 
     fn dat_file_mod_time_io(io: &VolumeIo) -> u64 {
@@ -7312,6 +7497,61 @@ impl Volume {
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
         drop(claim);
+        self.destroy_locked(only_empty, only_garbage, keep_remote_data)
+    }
+
+    /// `destroy` for a TTL volume the heartbeat found expired and past its
+    /// removal delay. The heartbeat decides from the status last read, which
+    /// does not wait for a write in progress, and from the modified time,
+    /// which that write renews only in `finish_write`. So the volume is
+    /// checked again here, under the sync lock a write holds until it is
+    /// done: a write that landed first keeps the volume, and none can land
+    /// after. A write still in progress keeps the volume for this heartbeat
+    /// instead of being waited for, since the caller holds the store's write
+    /// lock; the next heartbeat decides with the time that write renews.
+    /// Ok(false) when the volume is kept. Mirrors Go's destroyIfExpired.
+    pub fn destroy_if_expired(
+        &self,
+        volume_size_limit: u64,
+        max_delay_minutes: u32,
+    ) -> Result<bool, VolumeError> {
+        // Claimed and locked as `destroy` does, the claim released on return.
+        let claim = self.claim_compaction()?;
+        let _sync_guard = match self.data_file_sync_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => {
+                info!(
+                    "volume {} is expired but being written, keeping it for now",
+                    self.id
+                );
+                return Ok(false);
+            }
+            Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+        };
+        let _guard = self.data_file_access_control.write_lock();
+        drop(claim);
+        // The live size: a status read reports the one read before while
+        // `io` is busy, and no write can hold `io` behind the sync lock.
+        let dat_file_size = self.current_dat_file_size().unwrap_or(0);
+        if !self.is_expired(dat_file_size, volume_size_limit)
+            || !self.is_expired_long_enough(max_delay_minutes)
+        {
+            info!(
+                "volume {} was written since it expired, keeping it",
+                self.id
+            );
+            return Ok(false);
+        }
+        self.destroy_locked(false, false, false).map(|()| true)
+    }
+
+    /// `destroy` for callers holding the sync lock and the write lease.
+    fn destroy_locked(
+        &self,
+        only_empty: bool,
+        only_garbage: bool,
+        keep_remote_data: bool,
+    ) -> Result<(), VolumeError> {
         // Either enabled check may pass: a volume with no live data qualifies
         // whether it reads empty or as all garbage. Byte counters, not counts:
         // index rows and live tallies drift apart on reload.
@@ -8179,6 +8419,266 @@ mod tests {
         writer.join().unwrap();
 
         assert!(acquired.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    fn status_test_needle(id: u64) -> Needle {
+        Needle {
+            id: NeedleId(id),
+            cookie: Cookie(0x12345678),
+            data: vec![b'x'; 1024],
+            data_size: 1024,
+            ..Needle::default()
+        }
+    }
+
+    /// What a status read on its own thread reports, once it does.
+    fn read_status_on_a_thread(v: &Arc<Volume>) -> std::sync::mpsc::Receiver<(VolumeStatus, u64)> {
+        let (reported, read) = std::sync::mpsc::channel();
+        let v = v.clone();
+        std::thread::spawn(move || {
+            let _ = reported.send((v.collect_status(), v.disk_footprint()));
+        });
+        read
+    }
+
+    /// The heartbeat reads every writable volume twice per pulse. A write
+    /// holds `io` for its whole append, which under memory pressure takes
+    /// seconds, so a heartbeat that waited for each write in turn went silent
+    /// past the master's timeout and the master dropped the server.
+    #[test]
+    fn test_status_reads_do_not_wait_for_a_write_in_progress() {
+        let tmp = TempDir::new().unwrap();
+        let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
+        for id in 1..=3 {
+            v.write_needle(&mut status_test_needle(id), true, false)
+                .unwrap();
+        }
+        let before = (v.collect_status(), v.disk_footprint());
+        assert_eq!(before.0.file_count, 3);
+
+        // A write in progress: the locks a write holds while it appends.
+        let sync_guard = v.sync_lock_for_test();
+        let lease = v.data_file_access_control.write_lock();
+        let mut io = v.io_write_for_test();
+        v.do_write_request(&mut io, &mut status_test_needle(4), true, false)
+            .unwrap();
+        let during = read_status_on_a_thread(&v)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the status read waited for the write in progress");
+        assert_eq!(during, before, "not the volume as last read");
+        drop(io);
+        drop(lease);
+        drop(sync_guard);
+
+        // The read skipped during the write runs once the write is done, so a
+        // later write in progress reports the volume as that read found it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (status, footprint) = loop {
+            let io = v.io_write_for_test();
+            let during = read_status_on_a_thread(&v)
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the status read waited for the write in progress");
+            drop(io);
+            if during.0.file_count != 3 || Instant::now() > deadline {
+                break during;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(status.file_count, 4, "the write was never read");
+        assert!(status.dat_file_size > before.0.dat_file_size);
+        assert!(footprint > before.1);
+    }
+
+    /// A write can queue for `io` while the background status read holds
+    /// it. A status read during that write found that read under way and
+    /// started none, though it came before the write, so nothing read the
+    /// volume once the write was done, and status reads during later writes
+    /// reported the volume from before it. The read it starts may get `io`
+    /// ahead of the queued write, which std's RwLock allows; the next status
+    /// read during the write then starts another. So the check is that the
+    /// volume is read after the status read asked for it.
+    #[test]
+    fn test_status_read_during_a_write_queued_behind_a_refresh_is_refreshed_after_it() {
+        use std::sync::mpsc::channel;
+
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(1371);
+        let v = Arc::new(
+            Volume::new(
+                tmp.path().to_str().unwrap(),
+                tmp.path().to_str().unwrap(),
+                vid,
+                NeedleMapKind::InMemory,
+                &VolumeSpec::default(),
+            )
+            .unwrap(),
+        );
+        v.write_needle(&mut status_test_needle(1), true, false)
+            .unwrap();
+        assert_eq!(v.collect_status().file_count, 1);
+
+        // A status read during a write starts a background read, which holds
+        // `io` once the write is done.
+        let (entered, read_entered) = channel();
+        let (open_gate, gate) = channel::<()>();
+        let gate = Mutex::new(gate);
+        let armed = Arc::new(AtomicBool::new(false));
+        let hook_armed = armed.clone();
+        let _hook = status_read_hook::register(vid, move || {
+            if hook_armed.swap(false, Ordering::AcqRel) {
+                let _ = entered.send(());
+                let _ = gate.lock().unwrap().recv();
+            }
+        });
+        let io = v.io_write_for_test();
+        read_status_on_a_thread(&v)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the status read waited for the first write");
+        armed.store(true, Ordering::Release);
+        drop(io);
+        read_entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the background read never ran");
+
+        // The next write queues for `io` behind that read.
+        let (locked, write_locked) = channel();
+        let (release, write_released) = channel::<()>();
+        let writer = {
+            let v = v.clone();
+            std::thread::spawn(move || {
+                let _io = v.io_write_for_test();
+                let _ = locked.send(());
+                let _ = write_released.recv();
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while v.io.try_read().is_ok() {
+            assert!(Instant::now() < deadline, "the second write never queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let asked = Instant::now();
+        read_status_on_a_thread(&v)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the status read waited for the second write");
+
+        drop(open_gate);
+        write_locked
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the second write never got the volume");
+        drop(release);
+        writer.join().unwrap();
+
+        // The volume is read again, after that status read.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let read_at = v.status_state.lock().unwrap().known_at;
+            if read_at.is_some_and(|read_at| read_at > asked) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the volume was last read at {read_at:?}, before the status read at {asked:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A compaction commit reads the volume before it starts, and that read
+    /// is the one a write right after the commit would get reported: the
+    /// size, revision and deleted counts from before the commit.
+    #[test]
+    fn test_status_after_commit_is_not_the_one_read_before_it() {
+        let tmp = TempDir::new().unwrap();
+        let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
+        for id in 1..=3 {
+            v.write_needle(&mut status_test_needle(id), true, false)
+                .unwrap();
+        }
+        v.delete_needle(
+            &mut Needle {
+                id: NeedleId(2),
+                cookie: Cookie(0x12345678),
+                ..Needle::default()
+            },
+            false,
+        )
+        .unwrap();
+        let before = v.collect_status();
+        assert_eq!((before.deleted_count, before.compaction_revision), (1, 0));
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+
+        // A write right after the commit.
+        let io = v.io_write_for_test();
+        let reported = read_status_on_a_thread(&v);
+        let waited = reported.recv_timeout(Duration::from_millis(100)).is_err();
+        drop(io);
+        assert!(
+            waited,
+            "the status read reported the volume as read before the commit"
+        );
+        let (status, _) = reported
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the status read after the commit never finished");
+        assert_eq!((status.deleted_count, status.compaction_revision), (0, 1));
+        assert!(status.dat_file_size < before.dat_file_size);
+    }
+
+    /// A volume nothing has read yet has no status to report but its own, so
+    /// the first read waits for the write in progress.
+    #[test]
+    fn test_first_status_read_waits_for_the_volume() {
+        let tmp = TempDir::new().unwrap();
+        let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
+
+        let io = v.io_write_for_test();
+        let reported = read_status_on_a_thread(&v);
+        let waited = reported.recv_timeout(Duration::from_millis(100)).is_err();
+        drop(io);
+        assert!(waited, "the first status read did not wait");
+        let (status, footprint) = reported
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first status read never finished");
+        assert_eq!(status.file_count, 0);
+        assert!(status.dat_file_size >= SUPER_BLOCK_SIZE as u64);
+        assert!(footprint >= status.dat_file_size);
+    }
+
+    /// A closed volume is not reported from what was read before it closed.
+    #[test]
+    fn test_closed_volume_is_not_reported_from_an_earlier_read() {
+        let tmp = TempDir::new().unwrap();
+        let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
+        v.write_needle(&mut status_test_needle(1), true, false)
+            .unwrap();
+        assert_eq!(v.collect_status().file_count, 1);
+        v.close();
+
+        // Held, the closed volume is waited for, not reported as last read.
+        let io = v.io_write_for_test();
+        let reported = read_status_on_a_thread(&v);
+        let waited = reported.recv_timeout(Duration::from_millis(100)).is_err();
+        drop(io);
+        assert!(
+            waited,
+            "the closed volume was reported from an earlier read"
+        );
+        let (status, footprint) = reported
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the status read never finished");
+        assert_eq!(status, VolumeStatus::default());
+        assert_eq!(footprint, 0);
+
+        // Nor once that read found it closed.
+        let io = v.io_write_for_test();
+        let reported = read_status_on_a_thread(&v);
+        let waited = reported.recv_timeout(Duration::from_millis(100)).is_err();
+        drop(io);
+        assert!(
+            waited,
+            "the closed volume was reported from an earlier read"
+        );
+        assert!(reported.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 
     #[test]
