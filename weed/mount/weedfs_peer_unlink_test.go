@@ -108,6 +108,28 @@ func TestOpenBeforePeerUnlinkEventReachesSurvivor(t *testing.T) {
 	}
 }
 
+// Another mount removed the inode's first name and put another file at its
+// other name. The open does not take that file for this inode: ESTALE has
+// the kernel look the name up again.
+func TestOpenBeforePeerUnlinkEventSkipsAReplacedName(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.openMtimeCache = map[uint64][2]int64{}
+	linkInRoot(t, wfs, inode, "final")
+	wfs.ReleaseHandle(fh.fh)
+	peerDelete(t, fake, "tmp")
+	fake.mu.Lock()
+	fake.store(&filer_pb.Entry{
+		Name:       "final",
+		Chunks:     []*filer_pb.FileChunk{linkHandleChunk(5, 0)},
+		Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 2, Mtime: 2, Ctime: 2},
+	})
+	fake.mu.Unlock()
+	in := &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Flags: uint32(os.O_WRONLY)}
+	if code := wfs.Open(make(chan struct{}), in, &fuse.OpenOut{}); code != fuse.Status(syscall.ESTALE) {
+		t.Fatalf("open through a name that holds another file: %v, want ESTALE", code)
+	}
+}
+
 // With no other name of the file known here, the flush through the removed
 // name fails: it is neither acknowledged nor does it bring the name back.
 func TestFlushBeforePeerUnlinkEventWithUnknownSurvivorFails(t *testing.T) {

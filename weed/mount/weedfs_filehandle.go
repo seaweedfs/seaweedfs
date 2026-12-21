@@ -16,6 +16,7 @@ import (
 // value — the id handed to the kernel and seen again at RELEASE.
 func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid uint32) (fileHandle *FileHandle, openFh FileHandleId, status fuse.Status) {
 	var path util.FullPath
+	aliased := false
 	for {
 		// If there is an in-flight async flush for this inode, wait for it to
 		// complete before reopening.  Otherwise the new handle would be built
@@ -54,6 +55,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 				// its event has not arrived: the file is opened through
 				// another name of the inode, which the event would leave.
 				if _, survives := wfs.inodeToPath.RemoveAliasOf(inode, path); survives {
+					aliased = true
 					continue
 				}
 				// The name the kernel resolved is gone from the filer: ESTALE
@@ -63,6 +65,10 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			}
 			if status != fuse.OK {
 				return nil, 0, status
+			}
+			// The other name may hold another file by now.
+			if stored := entry.GetAttributes().GetInode(); aliased && stored != 0 && stored != inode {
+				return nil, 0, wfs.pathlessInodeStatus(inode, fuse.ENOENT)
 			}
 			freshLookup = true
 		}
