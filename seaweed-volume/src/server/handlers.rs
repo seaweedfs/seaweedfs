@@ -1605,6 +1605,7 @@ async fn read_and_respond(
             &query,
             range.as_deref().filter(|_| method == Method::GET),
             &method,
+            track_download,
         )
         .await
         {
@@ -5114,6 +5115,7 @@ async fn try_expand_chunk_manifest(
     query: &ReadQueryParams,
     get_range: Option<&str>,
     method: &Method,
+    track_download: bool,
 ) -> Option<ControlFlow<Response, (Vec<u8>, HeaderMap)>> {
     let data = if n.is_compressed() {
         match maybe_decompress_gzip(&n.data) {
@@ -5291,7 +5293,7 @@ async fn try_expand_chunk_manifest(
             sum,
             read,
             response_headers,
-            None,
+            track_download.then(|| state.clone()),
         )));
     }
 
@@ -8418,6 +8420,42 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(body, data);
         assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A ranged reply of a chunk manifest, single or multipart, is counted at
+    /// the buffer it holds once the manifest's reservation is given back.
+    #[tokio::test]
+    async fn download_reservation_of_a_chunk_manifest_range_counts_its_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'r'; 1000];
+        let chunk = put_test_needle(&state, 0x6e7b_000b, &data);
+        let manifest = format!(
+            r#"{{"name":"obj.bin","size":1000,"chunks":[{{"fid":"{}","offset":0,"size":1000}}]}}"#,
+            &chunk[1..]
+        );
+        let path = put_manifest(&state, 0x6e7b_000c, &manifest);
+        set_download_limit(&mut state, 1 << 30, std::time::Duration::from_secs(1));
+
+        use tower::ServiceExt;
+        for range in ["bytes=0-999", "bytes=0-9,500-509"] {
+            let resp = super::super::volume_server::build_public_router(state.clone())
+                .oneshot(
+                    Request::get(path.as_str())
+                        .header(header::RANGE, range)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT, "{range}");
+            let held = state.inflight_download_bytes.load(Ordering::Relaxed);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(held, body.len() as i64, "{range} counted at its reply");
+            assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+        }
     }
 
     /// A multipart range reply is counted at the buffer it holds, which its
