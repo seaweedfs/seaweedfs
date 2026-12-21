@@ -61,7 +61,7 @@ RUN cd /build/seaweed-worker \
  && cp target/release/weed-vector /weed-vector
 COPY --from=builder /commit /build/commit
 RUN cd /build/seaweed-volume \
- && case ",$TAGS," in *,5BytesOffset,*) features= ;; *) features=--no-default-features ;; esac \
+ && case ",$(echo "$TAGS" | tr ' ' ',')," in *,5BytesOffset,*) features= ;; *) features=--no-default-features ;; esac \
  && SEAWEEDFS_COMMIT=$(cat /build/commit) cargo build --release $features --features fips \
  && cp target/release/weed-volume /weed-volume
 # Each binary carries the validated module, statically linked, and no other.
