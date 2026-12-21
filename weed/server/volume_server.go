@@ -34,6 +34,7 @@ type VolumeServer struct {
 	inflightDownloadDataTimeout   time.Duration
 	uploadIntakesLock             sync.Mutex
 	uploadIntakes                 map[needle.VolumeId]*uploadIntake
+	uploadPace                    *uploadPace // nil: no time limit on uploads
 	hasSlowRead                   bool
 	readBufferSizeMB              int
 

@@ -95,6 +95,10 @@ type UploadResult struct {
 	// none. A filer serving a scoped token stores the chunk in an entry only
 	// when the request presents this proof in chunk_auth.
 	AssignAuth string `json:"-"`
+	// QueueExcess is how far beyond its -uploadQueueTime the answering volume
+	// server reported being (util_http.UploadQueueExcessHeader), 0 when it
+	// reported nothing.
+	QueueExcess time.Duration `json:"-"`
 }
 
 func (uploadResult *UploadResult) ToPbFileChunk(fileId string, offset int64, tsNs int64) *filer_pb.FileChunk {
@@ -1069,6 +1073,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 		}
 		ret.ETag = etag
 		ret.ContentMd5 = uploadedContentMd5(resp, option)
+		ret.QueueExcess = util_http.ParseUploadQueueExcess(resp.Header.Get(util_http.UploadQueueExcessHeader))
 		return &ret, nil
 	}
 
@@ -1107,6 +1112,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	}
 	ret.ETag = etag
 	ret.ContentMd5 = uploadedContentMd5(resp, option)
+	ret.QueueExcess = util_http.ParseUploadQueueExcess(resp.Header.Get(util_http.UploadQueueExcessHeader))
 	return &ret, nil
 }
 

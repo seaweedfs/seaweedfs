@@ -4,15 +4,20 @@ package stats
 // The naming convention is ErrorSomeThing = "error.some.thing"
 const (
 	// volume server
-	WriteToLocalDisk   = "writeToLocalDisk"
-	WriteToReplicas    = "writeToReplicas"
-	DownloadLimitCond  = "downloadLimitCondition"
-	UploadLimitCond    = "uploadLimitCondition"
-	ReadProxyReq       = "readProxyRequest"
-	ReadRedirectReq    = "readRedirectRequest"
-	ReadDeletedNeedle  = "readDeletedNeedle"
-	EmptyReadProxyLoc  = "emptyReadProxyLocaction"
-	FailedReadProxyReq = "failedReadProxyRequest"
+	WriteToLocalDisk  = "writeToLocalDisk"
+	WriteToReplicas   = "writeToReplicas"
+	DownloadLimitCond = "downloadLimitCondition"
+	UploadLimitCond   = "uploadLimitCondition"
+	// UploadQueueRefused counts client uploads refused because the uploads
+	// held would not finish within -uploadQueueTime; ReplicaQueueRefused those
+	// refused because a replica reported being beyond its own.
+	UploadQueueRefused  = "uploadQueueRefused"
+	ReplicaQueueRefused = "replicaQueueRefused"
+	ReadProxyReq        = "readProxyRequest"
+	ReadRedirectReq     = "readRedirectRequest"
+	ReadDeletedNeedle   = "readDeletedNeedle"
+	EmptyReadProxyLoc   = "emptyReadProxyLocaction"
+	FailedReadProxyReq  = "failedReadProxyRequest"
 
 	ErrorSizeMismatchOffsetSize = "errorSizeMismatchOffsetSize"
 	ErrorSizeMismatch           = "errorSizeMismatch"

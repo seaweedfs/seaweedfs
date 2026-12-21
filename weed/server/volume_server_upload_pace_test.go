@@ -1,0 +1,266 @@
+package weed_server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/stretchr/testify/require"
+)
+
+// A window yields a rate only when the server had a backlog all along: it never
+// ran empty and still held at least what the window finished.
+func TestUploadPaceMeasuresOnlyWindowsWithABacklog(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	for _, tc := range []struct {
+		name     string
+		finishes []struct {
+			at       time.Duration
+			charged  int64
+			inFlight int64
+		}
+		wantRate float64
+	}{
+		{
+			name: "backlog all along",
+			finishes: []struct {
+				at       time.Duration
+				charged  int64
+				inFlight int64
+			}{{0, 100, 900}, {time.Second, 100, 800}, {2 * time.Second, 200, 700}},
+			// 400 bytes over 2 s.
+			wantRate: 200,
+		},
+		{
+			name: "ran empty once",
+			finishes: []struct {
+				at       time.Duration
+				charged  int64
+				inFlight int64
+			}{{0, 100, 900}, {time.Second, 100, 0}, {2 * time.Second, 200, 700}},
+		},
+		{
+			name: "held less than the window finished",
+			finishes: []struct {
+				at       time.Duration
+				charged  int64
+				inFlight int64
+			}{{0, 100, 50}, {time.Second, 100, 50}, {2 * time.Second, 200, 50}},
+		},
+		{
+			name: "window not over yet",
+			finishes: []struct {
+				at       time.Duration
+				charged  int64
+				inFlight int64
+			}{{0, 100, 900}, {time.Second, 100, 800}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &uploadPace{target: 10 * time.Second}
+			for _, f := range tc.finishes {
+				p.finished(t0.Add(f.at), f.charged, f.inFlight)
+			}
+			require.InDelta(t, tc.wantRate, p.rate, 0.001)
+		})
+	}
+}
+
+// Later windows move the rate a quarter of the way to what they measured, so
+// a disk that slowed down is followed within a few windows.
+func TestUploadPaceFollowsASlowerDisk(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	p := &uploadPace{target: 10 * time.Second}
+	p.finished(t0, 0, 1000)
+	p.finished(t0.Add(2*time.Second), 400, 1000) // 200 B/s
+	require.InDelta(t, 200, p.rate, 0.001)
+	p.finished(t0.Add(4*time.Second), 200, 1000) // 100 B/s
+	require.InDelta(t, 175, p.rate, 0.001)
+	for i := 3; i < 20; i++ {
+		p.finished(t0.Add(time.Duration(2*i)*time.Second), 200, 1000)
+	}
+	require.InDelta(t, 100, p.rate, 1)
+}
+
+func TestUploadPaceTimes(t *testing.T) {
+	p := &uploadPace{target: 10 * time.Second, rate: 100}
+	require.Equal(t, 6*time.Second, p.queueTime(600))
+	require.True(t, p.admits(500, 500), "10 s is within the target")
+	require.False(t, p.admits(500, 501))
+	require.True(t, p.admits(0, 1<<40), "an idle server admits anything")
+	require.Zero(t, p.excess(1000))
+	require.Equal(t, 2500*time.Millisecond, p.excess(1250))
+	require.Equal(t, "3", p.retryAfter(1200, 50))
+
+	unmeasured := &uploadPace{target: 10 * time.Second}
+	require.True(t, unmeasured.admits(1<<40, 1<<40), "no rate yet: no time limit")
+	require.Zero(t, unmeasured.excess(1<<40))
+
+	var off *uploadPace
+	require.False(t, off.enabled())
+	require.True(t, off.admits(1<<40, 1<<40))
+	off.finished(time.Now(), 1, 1)
+}
+
+func TestRetryAfterSecondsIsWholeAndBounded(t *testing.T) {
+	for wait, want := range map[time.Duration]string{
+		0:                       "1",
+		300 * time.Millisecond:  "1",
+		1200 * time.Millisecond: "2",
+		7 * time.Second:         "7",
+		10 * time.Minute:        "30",
+	} {
+		require.Equal(t, want, retryAfterSeconds(wait), "wait %v", wait)
+	}
+}
+
+func newPacedVolumeServer(limit, inFlight int64, rate float64) *VolumeServer {
+	vs := newUploadLimitVolumeServer(limit, inFlight, 50*time.Millisecond)
+	vs.SetUploadQueueTime(10 * time.Second)
+	vs.uploadPace.rate = rate
+	return vs
+}
+
+// A client upload that would finish beyond -uploadQueueTime is refused with
+// how far beyond it would have finished. When that is more than the upload may
+// wait, the queue cannot get within the limit in time and the refusal comes at
+// once; otherwise it waits first, like a byte-limit refusal. The byte limit
+// plays no part: it is 0 (unlimited) in one case.
+func TestUploadQueueTimeRefusesAClientUploadThatWouldFinishLate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		limit     int64
+		charged   int64
+		wantRetry string
+		wantWait  bool
+	}{
+		{name: "far beyond, no byte limit", limit: 0, charged: 250, wantRetry: "3"},
+		{name: "far beyond, byte limit", limit: 1 << 30, charged: 250, wantRetry: "3"},
+		{name: "within the wait", limit: 0, charged: 20, wantRetry: "1", wantWait: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := newPacedVolumeServer(tc.limit, 1000, 100) // 10 s held
+			vs.inflightUploadDataTimeout = 500 * time.Millisecond
+			r, body := uploadRequest(context.Background(), "/1,0123456789abcdef", tc.charged)
+			w := httptest.NewRecorder()
+			refused := testutil.ToFloat64(stats.VolumeServerHandlerCounter.WithLabelValues(stats.UploadQueueRefused))
+
+			start := time.Now()
+			ok, _ := admitUpload(vs, w, r)
+			elapsed := time.Since(start)
+
+			require.False(t, ok)
+			if tc.wantWait {
+				require.GreaterOrEqual(t, elapsed, 500*time.Millisecond, "0.2 s beyond can drain within the wait")
+			} else {
+				require.Less(t, elapsed, 250*time.Millisecond, "2.5 s beyond cannot drain within a 0.5 s wait")
+			}
+			require.Equal(t, http.StatusServiceUnavailable, w.Code)
+			require.Equal(t, tc.wantRetry, w.Header().Get("Retry-After"))
+			require.Contains(t, w.Body.String(), "-uploadQueueTime")
+			require.Zero(t, body.read.Load())
+			require.Equal(t, int64(1000), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+			require.Equal(t, refused+1, testutil.ToFloat64(stats.VolumeServerHandlerCounter.WithLabelValues(stats.UploadQueueRefused)))
+		})
+	}
+}
+
+func TestUploadQueueTimeAdmitsWithinTheTarget(t *testing.T) {
+	vs := newPacedVolumeServer(0, 500, 100)
+	r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", 500)
+	w := httptest.NewRecorder()
+
+	ok, charged := admitUpload(vs, w, r)
+
+	require.True(t, ok)
+	require.Equal(t, int64(1000), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+	vs.releaseUploadSlot(charged)
+	require.Equal(t, int64(500), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+}
+
+// A refused upload is admitted as soon as finished uploads bring the queue
+// back within the target.
+func TestUploadQueueTimeAdmitsOnceTheQueueDrains(t *testing.T) {
+	vs := newPacedVolumeServer(0, 1000, 100)
+	vs.inflightUploadDataTimeout = 5 * time.Second
+	r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", 250)
+	w := httptest.NewRecorder()
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		vs.releaseUploadSlot(500)
+	}()
+	ok, _ := admitUpload(vs, w, r)
+
+	require.True(t, ok)
+	require.Equal(t, int64(750), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+}
+
+// A primary's forward is never refused, however far behind the replica is, and
+// its answer tells the primary by how much.
+func TestUploadQueueTimeAdmitsAndMarksPrimaryForwards(t *testing.T) {
+	vs := newPacedVolumeServer(0, 1500, 100) // 15 s held
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+	// Not a volume id, so PostHandler answers 400 without a store.
+	r, _ := uploadRequest(context.Background(), "/notavolume,0123456789abcdef?type=replicate", 100)
+	w := httptest.NewRecorder()
+
+	vs.handleUploadRequest(w, r)
+
+	require.Equal(t, http.StatusBadRequest, w.Code, "the forward must reach PostHandler")
+	// 1600 held at 100 B/s is 16 s, 6 s beyond the target.
+	require.Equal(t, "6.000", w.Header().Get(util_http.UploadQueueExcessHeader))
+	require.Equal(t, int64(1500), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+}
+
+func TestUploadQueueTimeMarksNothingWithinTheTarget(t *testing.T) {
+	for name, vs := range map[string]*VolumeServer{
+		"within the target": newPacedVolumeServer(0, 100, 100),
+		"disabled":          newUploadLimitVolumeServer(0, 1<<30, 5*time.Second),
+	} {
+		vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+		r, _ := uploadRequest(context.Background(), "/notavolume,0123456789abcdef?type=replicate", 100)
+		w := httptest.NewRecorder()
+
+		vs.handleUploadRequest(w, r)
+
+		require.Empty(t, w.Header().Get(util_http.UploadQueueExcessHeader), name)
+	}
+}
+
+func TestReplicatedWriteFailureStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		err            error
+		wantStatus     int
+		wantRetry      string
+		wantRefusedPre bool
+	}{
+		{name: "replica behind", err: &topology.ReplicaQueueError{Replica: "r:8080", Wait: 4200 * time.Millisecond}, wantStatus: http.StatusServiceUnavailable, wantRetry: "5", wantRefusedPre: true},
+		{name: "read only", err: fmt.Errorf("failed to write to local disk: %w", storage.ErrorReadOnly), wantStatus: http.StatusConflict},
+		{name: "refused read only", err: fmt.Errorf("%w: %w", topology.ErrorWriteRefused, storage.ErrorReadOnly), wantStatus: http.StatusConflict, wantRefusedPre: true},
+		{name: "replica failed", err: errors.New("failed to write to replicas for volume 1: context deadline exceeded"), wantStatus: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			require.Equal(t, tc.wantStatus, replicatedWriteFailure(w, tc.err))
+			require.Equal(t, tc.wantRetry, w.Header().Get("Retry-After"))
+			if tc.wantRefusedPre {
+				require.Equal(t, util_http.WriteOutcomeRefusedBeforeAppend, w.Header().Get(util_http.WriteOutcomeHeader))
+			} else {
+				require.Empty(t, w.Header().Get(util_http.WriteOutcomeHeader))
+			}
+		})
+	}
+}

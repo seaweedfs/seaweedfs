@@ -99,6 +99,19 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 		}
 	}
 
+	// A replica that reported being behind would hold this write past the
+	// client's own deadline; refuse it before anything is appended
+	// (replicaQueues). Only a primary has remote locations.
+	now := time.Now()
+	for _, location := range remoteLocations {
+		if wait := replicaQueueWait(location.Url, now); wait > 0 {
+			stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReplicaQueueRefused).Inc()
+			refusal := &ReplicaQueueError{Replica: location.Url, Wait: wait}
+			glog.V(1).Infof("refuse write to volume %d: %v", volumeId, refusal)
+			return false, refusal
+		}
+	}
+
 	replicaCount := len(remoteLocations)
 
 	if replicaCount > 0 {
@@ -222,7 +235,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 					glog.Errorf("replication-UploadData, err:%v, url:%s", uploaderErr, u.String())
 					return uploaderErr
 				}
-				uploadErr := replicateTo(ctx, uploader, replicaData, uploadOption)
+				uploadErr := replicateTo(ctx, uploader, location.Url, replicaData, uploadOption)
 				if uploadErr != nil {
 					glog.Errorf("replication-UploadData, err:%v, url:%s", uploadErr, u.String())
 				}
@@ -272,11 +285,17 @@ func replicaRequestBound(size int) time.Duration {
 	return replicaRequestTimeout + time.Duration(int64(size)*1000/replicaMinBytesPerSec)*time.Millisecond
 }
 
-func replicateTo(ctx context.Context, uploader *operation.Uploader, data []byte, option *operation.UploadOption) error {
+// replicateTo forwards data to the replica at replica within its bound, and
+// remembers how far behind the replica said it is (noteReplicaQueue).
+func replicateTo(ctx context.Context, uploader *operation.Uploader, replica string, data []byte, option *operation.UploadOption) error {
 	bound := replicaRequestBound(len(data))
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
-	_, err := uploader.UploadData(ctx, data, option)
+	sent := time.Now()
+	result, err := uploader.UploadData(ctx, data, option)
+	if err == nil && result != nil {
+		noteReplicaQueue(replica, sent, result.QueueExcess)
+	}
 	return replicaDeadlineError(ctx, bound, err)
 }
 
