@@ -317,13 +317,15 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	// consumed head before either of them appends to it.
 	dh.dropConsumed(input.Offset)
 
-	// The handle holds nothing before this offset: it is new, or was started
-	// over above. The kernel has the offset from an earlier listing, so the
-	// stream starts here, and the walk carries on after the name that listing
-	// sent with it. Only an offset with no name on record is found by
-	// counting entries, below.
-	if len(dh.entryStream) == 0 && input.Offset > dh.entryStreamOffset {
-		if name, found := wfs.listedNames.sentWith(input.NodeId, input.Offset); found {
+	// The handle holds nothing up to this offset: it is new, was started over
+	// above, or a seekdir moved it ahead. The kernel has the offset from an
+	// earlier listing, so the handle starts over there, and the walk carries on
+	// after the name that listing sent with it. Only an offset with no name on
+	// record is found by counting entries from the first child, below.
+	if input.Offset > dh.entryStreamOffset+uint64(len(dh.entryStream)) {
+		name, found := wfs.listedNames.sentWith(input.NodeId, input.Offset)
+		dh.reset()
+		if found {
 			dh.entryStreamOffset = input.Offset
 			dh.lastListedName = name
 		}

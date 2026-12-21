@@ -296,3 +296,68 @@ func TestReadDirSeeksBackToTheNameAnOffsetWasSentWith(t *testing.T) {
 		}
 	}
 }
+
+// A seekdir ahead of everything a handle holds, to a position another listing
+// sent, carries on after the name that position was sent with.
+func TestReadDirSeeksAheadToTheNameAnOffsetWasSentWith(t *testing.T) {
+	for _, mode := range []string{resumeCached, resumeReadThrough} {
+		for _, change := range resumeChanges {
+			t.Run(mode+"/"+change.name, func(t *testing.T) {
+				d := newResumeDir(t, mode)
+
+				first, _ := d.wfs.AcquireDirectoryHandle()
+				d.beforeRequest()
+				listed, offsets := readDirOn(t, d.wfs, d.dir, first, 0, 64, 0)
+				d.wfs.ReleaseDirectoryHandle(first)
+
+				d.change(t, change.added, change.removed)
+
+				dhid, dh := d.wfs.AcquireDirectoryHandle()
+				defer d.wfs.ReleaseDirectoryHandle(dhid)
+				d.beforeRequest()
+				readDirOn(t, d.wfs, d.dir, dhid, 0, 64, 1)
+				told := sort.SearchStrings(listed, "p01500")
+				if held := dh.entryStreamOffset + uint64(len(dh.entryStream)); held+1 >= offsets[told] {
+					t.Fatalf("the handle holds up to offset %d, not short of %d", held, offsets[told])
+				}
+
+				d.beforeRequest()
+				rest, _ := readDirOn(t, d.wfs, d.dir, dhid, offsets[told], 64, 0)
+				d.requireUntouchedOnce(t, append(listed[:told+1:told+1], rest...))
+			})
+		}
+	}
+}
+
+// A resume by name that failed leaves its handle holding nothing. An offset
+// with no name on record is then counted from the directory's first child, not
+// from the offset the failed resume started at.
+func TestReadDirCountsAnUnrecordedOffsetFromTheFirstChild(t *testing.T) {
+	d := newResumeDir(t, resumeReadThrough)
+	dirInode, _ := d.wfs.inodeToPath.GetInode(d.dir)
+
+	first, _ := d.wfs.AcquireDirectoryHandle()
+	d.beforeRequest()
+	listed, offsets := readDirOn(t, d.wfs, d.dir, first, 0, 64, 0)
+	d.wfs.ReleaseDirectoryHandle(first)
+
+	dhid, _ := d.wfs.AcquireDirectoryHandle()
+	defer d.wfs.ReleaseDirectoryHandle(dhid)
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	d.beforeRequest()
+	if status := d.wfs.doReadDirectory(canceled, &fuse.ReadIn{
+		InHeader: fuse.InHeader{NodeId: dirInode},
+		Fh:       uint64(dhid),
+		Offset:   offsets[sort.SearchStrings(listed, "p00500")],
+		Size:     1 << 20,
+	}, &offsetSink{limit: 64}, false); status == fuse.OK {
+		t.Fatal("a readdir with a canceled context succeeded")
+	}
+
+	d.wfs.listedNames.forget(dirInode)
+	told := sort.SearchStrings(listed, "p01500")
+	d.beforeRequest()
+	rest, _ := readDirOn(t, d.wfs, d.dir, dhid, offsets[told], 64, 0)
+	d.requireUntouchedOnce(t, append(listed[:told+1:told+1], rest...))
+}
