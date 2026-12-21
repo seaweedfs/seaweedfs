@@ -217,6 +217,7 @@ func startFakeVolumeServer(t *testing.T) *fakeVolumeServer {
 	go grpcSrv.Serve(lis)
 	t.Cleanup(grpcSrv.Stop)
 	v.grpcPort = uint32(lis.Addr().(*net.TCPAddr).Port)
+	pb.InvalidateGrpcConnection(lis.Addr().String())
 	return v
 }
 

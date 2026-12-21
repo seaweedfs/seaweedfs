@@ -190,6 +190,7 @@ func newTierDownloadCluster(t *testing.T, states ...string) *tierDownloadCluster
 		volume_server_pb.RegisterVolumeServerServer(srv, &tierDownloadTestServer{cluster: c, addr: addr})
 		go srv.Serve(lis)
 		t.Cleanup(srv.Stop)
+		pb.InvalidateGrpcConnection(lis.Addr().String())
 		c.servers = append(c.servers, addr)
 		c.ports[addr] = port
 		c.replicas[addr] = state

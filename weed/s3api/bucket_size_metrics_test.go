@@ -158,6 +158,7 @@ func serveTestMaster(t *testing.T, lis net.Listener, master master_pb.SeaweedSer
 	master_pb.RegisterSeaweedServer(grpcServer, master)
 	go func() { _ = grpcServer.Serve(lis) }()
 	t.Cleanup(grpcServer.Stop)
+	pb.InvalidateGrpcConnection(lis.Addr().String())
 }
 
 // newS3ApiServerAfterTheMastersMoved builds an S3 server the way one looks

@@ -216,6 +216,7 @@ func startStubFiler(t *testing.T, stub *stubFilerServer) *CommandEnv {
 	filer_pb.RegisterSeaweedFilerServer(srv, stub)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
+	pb.InvalidateGrpcConnection(lis.Addr().String())
 	return &CommandEnv{
 		option: &ShellOptions{
 			FilerAddress:   pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", lis.Addr().(*net.TCPAddr).Port)),
