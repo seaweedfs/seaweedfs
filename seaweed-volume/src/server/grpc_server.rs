@@ -9173,18 +9173,19 @@ const COMPACTION_MEMORY_PRESSURE_POLL: std::time::Duration = std::time::Duration
 /// spent waiting is charged: a compaction that copies for a while between
 /// two pauses keeps what is left.
 ///
-/// When the caller set a deadline, the allowance is at most half the time
-/// left to it at the first pause: the master and the vacuum worker give a
-/// small volume's compaction only a few minutes, and a compaction that waited
-/// out its whole RPC deadline would be cleaned up instead of committed. Go's
-/// compactionPause.
+/// When the caller set a deadline, each pause is also at most half the time
+/// then left to it: the master and the vacuum worker give a small volume's
+/// compaction only a few minutes, and a compaction that waited out its RPC
+/// deadline would be cleaned up instead of committed. A pause that reaches its
+/// bound ends the pausing for this compaction: under pressure that does not
+/// lift, the copy then gets all the time that is left, rather than half of it
+/// again at every needle. Go's compactionPause.
 struct CompactionPause {
-    pause: std::time::Duration,
     poll: std::time::Duration,
     /// The caller's deadline, from its `grpc-timeout`.
     caller_deadline: Option<std::time::Instant>,
-    /// What is left of the allowance; set at the first pause.
-    remaining: std::cell::Cell<Option<std::time::Duration>>,
+    /// What is left of the allowance.
+    remaining: std::cell::Cell<std::time::Duration>,
 }
 
 impl CompactionPause {
@@ -9194,10 +9195,9 @@ impl CompactionPause {
         caller_deadline: Option<std::time::Instant>,
     ) -> Self {
         Self {
-            pause,
             poll,
             caller_deadline,
-            remaining: std::cell::Cell::new(None),
+            remaining: std::cell::Cell::new(pause),
         }
     }
 
@@ -9213,23 +9213,20 @@ impl CompactionPause {
         if !pressure.refusing() {
             return true;
         }
-        let remaining = self
-            .remaining
-            .get()
-            .unwrap_or_else(|| match self.caller_deadline {
-                Some(deadline) => self
-                    .pause
-                    .min(deadline.saturating_duration_since(std::time::Instant::now()) / 2),
-                None => self.pause,
-            });
-        if remaining.is_zero() {
-            self.remaining.set(Some(remaining));
+        let remaining = self.remaining.get();
+        let wait = match self.caller_deadline {
+            Some(deadline) => {
+                remaining.min(deadline.saturating_duration_since(std::time::Instant::now()) / 2)
+            }
+            None => remaining,
+        };
+        if wait.is_zero() {
             return true;
         }
         crate::memory_pressure::MemoryPressure::refused(crate::memory_pressure::KIND_COMPACT);
         tracing::info!("compaction paused: container memory is near its limit");
         let start = std::time::Instant::now();
-        let deadline = start + remaining;
+        let deadline = start + wait;
         let resumed = loop {
             if !pressure.refusing() {
                 break true;
@@ -9239,15 +9236,14 @@ impl CompactionPause {
             }
             let now = std::time::Instant::now();
             if now >= deadline {
-                tracing::info!(
-                    "compaction resumes under memory pressure: its pause allowance is spent"
-                );
-                break true;
+                tracing::info!("compaction resumes after {:?} under memory pressure", wait);
+                self.remaining.set(std::time::Duration::ZERO);
+                return true;
             }
             std::thread::sleep(self.poll.min(deadline - now));
         };
         self.remaining
-            .set(Some(remaining.saturating_sub(start.elapsed())));
+            .set(remaining.saturating_sub(start.elapsed()));
         resumed
     }
 }
@@ -16157,6 +16153,46 @@ mod tests {
         assert!(
             Instant::now() < caller_deadline,
             "no time was left for the compaction"
+        );
+
+        // The bound holds at every pause, not only the first: a compaction
+        // that paused briefly and then copied for most of the caller's time
+        // still leaves half of what is left to the copy at its second pause.
+        let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
+        let caller_deadline = Instant::now() + Duration::from_millis(600);
+        let pause = CompactionPause::new(Duration::from_secs(60), poll, Some(caller_deadline));
+        let lift = crate::memory_pressure::under_memory_pressure(&pressure);
+        let lifter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            lift();
+        });
+        assert!(pause.wait_out(&pressure, never));
+        lifter.join().unwrap();
+        std::thread::sleep(Duration::from_millis(300)); // copying, under no pressure
+        let _lift = crate::memory_pressure::under_memory_pressure(&pressure);
+        let left = caller_deadline.saturating_duration_since(Instant::now());
+        let start = Instant::now();
+        assert!(pause.wait_out(&pressure, never));
+        let waited = start.elapsed();
+        assert!(
+            waited + Duration::from_millis(20) >= left / 2,
+            "{waited:?} of {left:?}"
+        );
+        assert!(
+            waited < left / 2 + Duration::from_millis(60),
+            "the second pause took more than half the time left: {waited:?} of {left:?}"
+        );
+        assert!(
+            Instant::now() < caller_deadline,
+            "no time was left for the compaction"
+        );
+        // That pause reached its bound under pressure that did not lift: the
+        // copy gets the rest of the time, not half of it again.
+        let start = Instant::now();
+        assert!(pause.wait_out(&pressure, never));
+        assert!(
+            start.elapsed() < Duration::from_millis(20),
+            "a pause after one that reached its bound"
         );
 
         // Only time spent paused counts: a compaction that copied for longer
