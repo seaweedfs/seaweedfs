@@ -3,9 +3,9 @@ entries:
   seaweedfs:
   - apiVersion: v1
     appVersion: "4.59"
-    created: "2026-12-21T09:35:24.122688302Z"
+    created: "2026-12-21T09:50:57.185578999Z"
     description: SeaweedFS
-    digest: 647cc9a2a689138ebf7e0a157ecc07507a2e89ead8f37e4d81fa7a3c1d2c68c6
+    digest: 0fc3869e39cd85c9b0b32afee491cdb672fa7b9634353f87b357fa822d88aea3
     name: seaweedfs
     urls:
     - https://seaweedfs.github.io/seaweedfs/helm/seaweedfs-4.59.0.tgz
@@ -1027,4 +1027,4 @@ entries:
     urls:
     - https://seaweedfs.github.io/seaweedfs/helm/seaweedfs-3.42.tgz
     version: "3.42"
-generated: "2026-12-21T09:35:24.117819695Z"
+generated: "2026-12-21T09:50:57.181287275Z"
