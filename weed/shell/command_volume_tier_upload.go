@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"slices"
 	"sort"
 	"time"
 
@@ -156,19 +157,41 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	if err != nil {
 		return err
 	}
+	plan := slices.Clone[[]needle.VolumeId]
 	if *maxDiskUsagePercent > 0 {
-		volumeIds = filterTierUploadByDiskUsage(topologyInfo, volumeIds, *maxDiskUsagePercent)
-	}
-	fmt.Printf("tier upload volumes: %v\n", volumeIds)
-	var errs []error
-	for _, vid := range volumeIds {
-		if err = doVolumeTierUpload(commandEnv, writer, *collection, vid, *dest, *keepLocalDatFile, *concurrency); err != nil {
-			fmt.Fprintf(writer, "volume %d tier upload failed: %v\n", vid, err)
-			errs = append(errs, fmt.Errorf("volume %d: %w", vid, err))
-			continue
+		plan = func(vids []needle.VolumeId) []needle.VolumeId {
+			return filterTierUploadByDiskUsage(topologyInfo, vids, *maxDiskUsagePercent)
 		}
 	}
+	return runTierUploadPlan(volumeIds, plan, func(vid needle.VolumeId) error {
+		if err := doVolumeTierUpload(commandEnv, writer, *collection, vid, *dest, *keepLocalDatFile, *concurrency); err != nil {
+			fmt.Fprintf(writer, "volume %d tier upload failed: %v\n", vid, err)
+			return err
+		}
+		return nil
+	})
+}
 
+// runTierUploadPlan uploads the planned volumes in order. A volume whose upload
+// fails is dropped from the candidates and the rest is planned again, so the
+// disk space it was counted to free goes to the remaining volumes.
+func runTierUploadPlan(candidates []needle.VolumeId, plan func([]needle.VolumeId) []needle.VolumeId, upload func(needle.VolumeId) error) error {
+	vids := plan(candidates)
+	fmt.Printf("tier upload volumes: %v\n", vids)
+	attempted := make(map[needle.VolumeId]bool)
+	var errs []error
+	for i := 0; i < len(vids); i++ {
+		vid := vids[i]
+		if attempted[vid] {
+			continue
+		}
+		attempted[vid] = true
+		if err := upload(vid); err != nil {
+			errs = append(errs, fmt.Errorf("volume %d: %w", vid, err))
+			candidates = slices.DeleteFunc(slices.Clone(candidates), func(v needle.VolumeId) bool { return v == vid })
+			vids, i = plan(candidates), -1
+		}
+	}
 	return errors.Join(errs...)
 }
 

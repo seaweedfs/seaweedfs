@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"sync"
@@ -391,6 +392,40 @@ func TestFilterTierUploadByDiskUsageCountsUnfinishedUploadsFirst(t *testing.T) {
 	}}}
 	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1, 2}, 90); !slices.Equal(got, []needle.VolumeId{2}) {
 		t.Fatalf("selected %v, want [2]", got)
+	}
+}
+
+func TestRunTierUploadPlanReplansAfterAFailure(t *testing.T) {
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+			// needs 145 bytes freed, which the unfinished volume 3 alone frees
+			{Id: "a", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{{Id: 1, Size: 100}, {Id: 2, Size: 100}, {Id: 3, Size: 200}},
+				DiskTotalBytes: 1000,
+			}}},
+			{Id: "b", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{{Id: 3, Size: 200, RemoteStorageName: "s3.default"}},
+				DiskTotalBytes: 1000,
+				DiskFreeBytes:  1000,
+			}}},
+		}}},
+	}}}
+	plan := func(vids []needle.VolumeId) []needle.VolumeId {
+		return filterTierUploadByDiskUsage(topo, vids, 90)
+	}
+	var uploaded []needle.VolumeId
+	err := runTierUploadPlan([]needle.VolumeId{1, 2, 3}, plan, func(vid needle.VolumeId) error {
+		uploaded = append(uploaded, vid)
+		if vid == 3 {
+			return errors.New("copy failed")
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatal("the failed upload is not reported")
+	}
+	if want := []needle.VolumeId{3, 1, 2}; !slices.Equal(uploaded, want) {
+		t.Fatalf("uploaded %v, want %v", uploaded, want)
 	}
 }
 
