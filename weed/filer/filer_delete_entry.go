@@ -286,29 +286,12 @@ func (f *Filer) deletesInTransaction(ctx context.Context, entry *Entry) bool {
 // the store refuses the commit for a concurrent write to the file.
 const deleteAttempts = 5
 
-// deleteFileInTransaction deletes the file at read's path in one store
-// transaction with a read of it, and returns the entry that transaction read
-// and deleted: the one whose chunks the caller may delete, now that the commit
-// is through.
-//
-// The path locks are each filer's own. Read before the delete and outside its
-// transaction, the entry may be gone by the time the store deletes the name:
-// another filer renamed the file, and the new name reads the chunks this
-// delete was about to queue for deletion; or it deleted the name, hard link
-// and all, and this delete would take a link off the file a second time. The
-// store's delete of a name that is gone succeeds all the same.
-//
-// The transaction reads the entry and writes its key, so the store refuses the
-// commit when another writer committed the entry since the transaction began.
-// It then runs again and finds what that writer left: nothing, which is
-// filer_pb.ErrNotFound as for any delete of a missing file, or the file as it
-// is now, which has to pass the lock mark and the cutoff as the one read
-// before did. A hard-linked name's link comes off in the same transaction;
-// this filer's other changes of the link record wait for it, as they wait for
-// each other outside a transaction, instead of meeting it at the commit.
-//
-// read is the entry as read before. Without an error, a nil entry says the
-// file was modified after notModifiedAfter and stays.
+// deleteFileInTransaction reads the file at read's path again and deletes it
+// in one store transaction, run again while the store refuses the commit, and
+// returns the entry that transaction deleted: the one whose chunks the caller
+// may delete. Another filer may have renamed, replaced or deleted the file
+// since read; a file gone by then is filer_pb.ErrNotFound. A nil entry without
+// an error means the file was modified after notModifiedAfter and stays.
 func (f *Filer) deleteFileInTransaction(ctx context.Context, read *Entry, shouldDeleteChunks, isFromOtherCluster bool, signatures []int32, notModifiedAfter time.Time) (deleted *Entry, err error) {
 	p := read.FullPath
 	if len(read.HardLinkId) > 0 {

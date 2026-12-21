@@ -360,12 +360,9 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		}
 		existing = current
 	}
-	// A create without a condition over a file retires the chunks of the
-	// entry it read. Another filer may rename that file before the write
-	// lands, and the new name reads those chunks: on a store that refuses
-	// conflicting commits the write and the read it decides on then run in
-	// one transaction too, which retires the chunks of the entry it replaced
-	// itself, or none.
+	// Another filer may rename the file this create replaces before the write
+	// lands: read and write in one transaction, so the chunks retired are
+	// those of the entry actually replaced.
 	if !routed && fs.filer.RefusesConflictingCommits(ctx, fullpath) {
 		current := existing
 		if !scopeKeepOnly(ctx) {
