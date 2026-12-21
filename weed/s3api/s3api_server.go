@@ -365,10 +365,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 	// concurrent readers, so we pick a more generous default here.
 	const s3ReaderCacheDownloaderLimit = 256
 
-	// Negative CacheSizeMB is a misconfiguration; fail fast rather than
-	// silently behaving like 0.
-	if option.CacheSizeMB < 0 {
-		return nil, fmt.Errorf("invalid -s3.cacheCapacityMB %d: must be >= 0", option.CacheSizeMB)
+	// A negative or overflowing CacheSizeMB is a misconfiguration; fail fast
+	// rather than silently behaving like 0 or caching nothing.
+	if option.CacheSizeMB < 0 || option.CacheSizeMB > math.MaxInt64>>20 {
+		return nil, fmt.Errorf("invalid -s3.cacheCapacityMB %d: must be non-negative and fit in an int64 byte budget", option.CacheSizeMB)
 	}
 	var chunkCache chunk_cache.ChunkCache
 	if option.CacheSizeMB > 0 {
