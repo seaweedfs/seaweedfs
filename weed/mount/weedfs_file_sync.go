@@ -367,10 +367,17 @@ var errLinkNameRemoved = errors.New("the hard link name of the flush was removed
 // the handle the same way (followSurvivingLink). The write went through a name
 // that may still exist, so it is not failed over the one that is gone. With no
 // other name known here the refusal stands. The caller holds the handle's lock.
-func (wfs *WFS) followRemovedLink(ctx context.Context, fh *FileHandle, path util.FullPath) bool {
+func (wfs *WFS) followRemovedLink(ctx context.Context, fh *FileHandle, path util.FullPath, commit *commitBudget) bool {
 	hardLinkId := fh.baseEntry.Load().GetHardLinkId()
 	if len(hardLinkId) == 0 {
 		return false
+	}
+	// Charged while the budget lasts; once it is spent the handle still moves,
+	// for a later flush to publish through the surviving name.
+	if !commit.spent() {
+		var end func()
+		ctx, end = commit.begin(ctx)
+		defer end()
 	}
 	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
 	defer cancel()
@@ -558,7 +565,7 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	if err != nil {
 		fold.revert(fh)
 		refused := &contentPublicationError{cause: fmt.Errorf("fh flush create %s: %w", fileFullPath, err), request: proto.Clone(request).(*filer_pb.CreateEntryRequest)}
-		if errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.followRemovedLink(ctx, fh, util.NewFullPath(dir, name)) {
+		if errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.followRemovedLink(ctx, fh, util.NewFullPath(dir, name), commit) {
 			glog.V(0).Infof("fh flush create %s: the name is gone from the filer, publishing through %s", fileFullPath, fh.FullPath())
 			// The refusal was over the removed name, not over the file's content.
 			publication.refused = false
