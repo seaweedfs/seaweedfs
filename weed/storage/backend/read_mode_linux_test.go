@@ -106,3 +106,60 @@ func TestDatReadModesReadTheSameBytes(t *testing.T) {
 		})
 	}
 }
+
+// A snapshot reads as its file does, in the file's read mode, and once the
+// file is closed its reads fail without turning the mode off.
+func TestDatSnapshotReadsInTheModeAndFailsAfterClose(t *testing.T) {
+	defer SetDatReadMode("buffered")
+	data := make([]byte, 64<<10+123)
+	rand.New(rand.NewSource(5)).Read(data)
+	name := filepath.Join(t.TempDir(), "1.dat")
+	if err := os.WriteFile(name, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range readModeNames {
+		t.Run(mode, func(t *testing.T) {
+			if err := SetDatReadMode(mode); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.OpenFile(name, os.O_RDWR, 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			df := NewDiskFile(f)
+			df.UseDatReadMode(func() bool { return false })
+			snap := df.Snapshot()
+			readBytes := func() (n float64) {
+				for _, m := range readModeNames {
+					n += testutil.ToFloat64(stats.VolumeServerDatReadBytesCounter.WithLabelValues(m))
+				}
+				return
+			}
+
+			bytesBefore := readBytes()
+			p := make([]byte, 5000)
+			if n, err := snap.ReadAt(p, 1000); err != nil || n != len(p) || !bytes.Equal(p, data[1000:6000]) {
+				t.Fatalf("snapshot read: n=%d err=%v, bytes match %v", n, err, bytes.Equal(p[:n], data[1000:1000+n]))
+			}
+			// counted as the file's reads are: through its read mode
+			if got := readBytes() - bytesBefore; got != float64(len(p)) {
+				t.Errorf("dat_read_bytes grew by %v, want %d", got, len(p))
+			}
+			// the mode the file reads in, after any fallback the read caused
+			used := ReadMode(df.reader.mode.Load()).String()
+
+			if err := df.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if df.Snapshot() != nil {
+				t.Error("a closed file gave a snapshot")
+			}
+			if _, err := snap.ReadAt(p, 1000); err == nil {
+				t.Fatal("snapshot read of a closed file succeeded")
+			}
+			if got := ReadMode(df.reader.mode.Load()).String(); got != used {
+				t.Errorf("read mode after a read of the closed file = %s, want %s", got, used)
+			}
+		})
+	}
+}
