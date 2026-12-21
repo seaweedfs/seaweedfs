@@ -141,9 +141,11 @@ func (vs *VolumeServer) reserveDownload(w http.ResponseWriter, r *http.Request, 
 		w.WriteHeader(util.HttpStatusCancelled)
 		return false
 	}
-	err = fmt.Errorf("request %s because inflight download data %d + %d > %d, and wait timeout", r.URL.Path, inFlight, size, limit)
-	glog.V(1).Infof("too many requests: %v", err)
-	writeJsonError(w, r, http.StatusTooManyRequests, err)
+	glog.V(1).Infof("too many requests: request %s because inflight download data %d + %d > %d, and wait timeout", r.URL.Path, inFlight, size, limit)
+	// The size comes from the needle map before the cookie is checked, so it
+	// stays out of the reply.
+	writeJsonError(w, r, http.StatusTooManyRequests,
+		fmt.Errorf("request %s because inflight download data %d leaves no room under %d, and wait timeout", r.URL.Path, inFlight, limit))
 	return false
 }
 
