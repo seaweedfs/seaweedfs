@@ -239,3 +239,15 @@ func TestFilerUploadChargeCoversInlineUploads(t *testing.T) {
 		})
 	}
 }
+
+func TestFilerHandsTheChargeToTheUpload(t *testing.T) {
+	const chunk = 4 << 20
+	limited := newLimitedFiler(1<<30, 0)
+	if got := util.ChunkBuffers(limited.withUploadCharge(filerPutRequest(context.Background()), chunk).Context(), chunk); got != 1 {
+		t.Fatalf("under a budget an upload charged one chunk may hold %d buffers, want 1", got)
+	}
+	unlimited := newLimitedFiler(0, 0)
+	if got := util.ChunkBuffers(unlimited.withUploadCharge(filerPutRequest(context.Background()), chunk).Context(), chunk); got != util.MaxChunkBuffers {
+		t.Fatalf("without a budget an upload may hold %d buffers, want %d", got, util.MaxChunkBuffers)
+	}
+}

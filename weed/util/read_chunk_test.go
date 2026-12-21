@@ -163,3 +163,27 @@ func TestDoubledCapRefusesABufferThatCannotDouble(t *testing.T) {
 		})
 	}
 }
+
+func TestReadChunkDoesNotKeepALargerBuffer(t *testing.T) {
+	// A pooled buffer that held a 1 MiB chunk is used for a 4 KiB one.
+	buf := bytes.NewBuffer(make([]byte, 0, 1<<20))
+	n, err := ReadChunk(buf, bytes.NewReader(bytes.Repeat([]byte("x"), 100)), 4096)
+	if err != nil || n != 100 {
+		t.Fatalf("ReadChunk = %d, %v; want 100, nil", n, err)
+	}
+	if buf.Cap() > 4096 {
+		t.Fatalf("buffer kept %d bytes for a 4096-byte chunk", buf.Cap())
+	}
+}
+
+func TestReadChunkReusesABufferWithinTheChunkSize(t *testing.T) {
+	storage := make([]byte, 0, 1000)
+	buf := bytes.NewBuffer(storage)
+	n, err := ReadChunk(buf, bytes.NewReader(bytes.Repeat([]byte("x"), 100)), 4096)
+	if err != nil || n != 100 {
+		t.Fatalf("ReadChunk = %d, %v; want 100, nil", n, err)
+	}
+	if &buf.Bytes()[0] != &storage[:1][0] {
+		t.Fatal("a buffer within the chunk size was replaced instead of reused")
+	}
+}

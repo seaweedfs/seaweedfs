@@ -105,8 +105,7 @@ func (fs *FilerServer) uploadReaderToChunks(ctx context.Context, r *http.Request
 	var partReader = io.NopCloser(io.TeeReader(reader, md5Hash))
 
 	var wg sync.WaitGroup
-	var bytesBufferCounter int64 = 4
-	bytesBufferLimitChan := make(chan struct{}, bytesBufferCounter)
+	bytesBufferLimitChan := make(chan struct{}, util.ChunkBuffers(ctx, int64(chunkSize)))
 	var fileChunksLock sync.Mutex
 	var uploadErrLock sync.Mutex
 	for {

@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 type TestLimitCase struct {
@@ -778,5 +779,36 @@ func TestLimitBucketOnlyChargesTheBucketBytes(t *testing.T) {
 	release()
 	if n := atomic.LoadInt64(cb.counters[bucketKey]); n != 0 {
 		t.Fatalf("bucket bytes after release %d, want 0", n)
+	}
+}
+
+// The handler sees the charge, so the chunked upload holds no more chunk
+// buffers than the budget counts for it; with no byte budget it keeps all of
+// them.
+func TestLimitUploadSlotHandsTheChargeToTheUpload(t *testing.T) {
+	const chunk = 4 << 20
+	for _, tc := range []struct {
+		name          string
+		option        *S3ApiServerOption
+		contentLength int64
+		want          int
+	}{
+		{"unknown length under a budget", &S3ApiServerOption{ConcurrentUploadLimit: 1 << 30, MaxMB: 4}, -1, 1},
+		{"three chunks under a budget", &S3ApiServerOption{ConcurrentUploadLimit: 1 << 30, MaxMB: 4}, 3 * chunk, 3},
+		{"only a file count limit", &S3ApiServerOption{ConcurrentFileUploadLimit: 8, MaxMB: 4}, -1, util.MaxChunkBuffers},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cb := newUploadLimitedCircuitBreaker(tc.option)
+			req := putRequest(context.Background(), 1)
+			req.ContentLength = tc.contentLength
+			got := -1
+			h, _ := cb.Limit(func(w http.ResponseWriter, r *http.Request) {
+				got = util.ChunkBuffers(r.Context(), chunk)
+			}, s3_constants.ACTION_WRITE)
+			h(httptest.NewRecorder(), req)
+			if got != tc.want {
+				t.Fatalf("upload may hold %d chunk buffers, want %d", got, tc.want)
+			}
+		})
 	}
 }
