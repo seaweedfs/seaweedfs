@@ -10,6 +10,7 @@ import (
 	"math/bits"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -94,6 +95,9 @@ func (c *commandVolumeTierUpload) Help() string {
 	Each replica keeps its own local index pointing at the same remote object,
 	so the volume keeps its replica count for reads after tiering.
 
+	-maxParallelization uploads that many volumes at a time in batch mode, at most
+	one per source server; -concurrency sets the multipart parts of each upload.
+
 `
 }
 
@@ -108,6 +112,7 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	collection := tierCommand.String("collection", "", "comma-separated collection names, wildcards, or regex patterns; empty matches the collection with no name")
 	fullPercentage := tierCommand.Float64("fullPercent", 95, "the volume reaches the percentage of max volume size")
 	quietPeriod := tierCommand.Duration("quietFor", 24*time.Hour, "select volumes without no writes for this period")
+	maxParallelization := tierCommand.Int("maxParallelization", 1, "upload up to this many volumes at a time, at most one per source server")
 	dest := tierCommand.String("dest", "", "the target tier name")
 	keepLocalDatFile := tierCommand.Bool("keepLocalDatFile", false, "whether keep local dat file")
 	disk := tierCommand.String("disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
@@ -130,6 +135,9 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	if err = validateTierConcurrency(*concurrency); err != nil {
 		return err
 	}
+	if *maxParallelization < 1 {
+		return fmt.Errorf("maxParallelization must be at least 1, got %d", *maxParallelization)
+	}
 
 	if err = commandEnv.confirmIsLocked(args); err != nil {
 		return
@@ -145,7 +153,7 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 
 	// volumeId is provided
 	if vid != 0 {
-		return doVolumeTierUpload(commandEnv, writer, *collection, vid, *dest, *keepLocalDatFile, *concurrency)
+		return doVolumeTierUpload(commandEnv, writer, *collection, vid, "", *dest, *keepLocalDatFile, *concurrency)
 	}
 
 	// apply to all volumes in the collection
@@ -163,36 +171,89 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 			return filterTierUploadByDiskUsage(topologyInfo, vids, *maxDiskUsagePercent)
 		}
 	}
-	return runTierUploadPlan(volumeIds, plan, func(vid needle.VolumeId) error {
-		if err := doVolumeTierUpload(commandEnv, writer, *collection, vid, *dest, *keepLocalDatFile, *concurrency); err != nil {
-			fmt.Fprintf(writer, "volume %d tier upload failed: %v\n", vid, err)
-			return err
+	if *maxParallelization > 1 {
+		writer = &lockedWriter{w: writer}
+	}
+	sources := tierUploadSources(topologyInfo)
+	return runTierUploadPlan(volumeIds, plan, sources, *maxParallelization, func(vid needle.VolumeId) error {
+		plannedSource := ""
+		if *maxParallelization > 1 {
+			plannedSource = sources[vid]
 		}
-		return nil
+		err := doVolumeTierUpload(commandEnv, writer, *collection, vid, plannedSource, *dest, *keepLocalDatFile, *concurrency)
+		if err != nil {
+			fmt.Fprintf(writer, "volume %d tier upload failed: %v\n", vid, err)
+		}
+		return err
 	})
 }
 
-// runTierUploadPlan uploads the planned volumes in order. A volume whose upload
-// fails is dropped from the candidates and the rest is planned again, so the
-// disk space it was counted to free goes to the remaining volumes.
-func runTierUploadPlan(candidates []needle.VolumeId, plan func([]needle.VolumeId) []needle.VolumeId, upload func(needle.VolumeId) error) error {
-	vids := plan(candidates)
-	fmt.Printf("tier upload volumes: %v\n", vids)
+// runTierUploadPlan hands the planned volumes out in order, up to
+// maxParallelization at a time and at most one per source server. A volume
+// whose upload fails is dropped from the candidates and the rest is planned
+// again, so the disk space it was counted to free goes to the remaining volumes.
+func runTierUploadPlan(candidates []needle.VolumeId, plan func([]needle.VolumeId) []needle.VolumeId, sources map[needle.VolumeId]string, maxParallelization int, upload func(needle.VolumeId) error) error {
+	type result struct {
+		vid needle.VolumeId
+		err error
+	}
+	done := make(chan result)
+	busy := make(map[string]bool)
 	attempted := make(map[needle.VolumeId]bool)
+	pending := plan(candidates)
+	fmt.Printf("tier upload volumes: %v\n", pending)
 	var errs []error
-	for i := 0; i < len(vids); i++ {
-		vid := vids[i]
-		if attempted[vid] {
-			continue
+	running := 0
+	for {
+		for i := 0; i < len(pending) && running < maxParallelization; {
+			vid := pending[i]
+			if busy[sources[vid]] && !attempted[vid] {
+				i++
+				continue
+			}
+			pending = slices.Delete(pending, i, i+1)
+			if attempted[vid] {
+				continue
+			}
+			attempted[vid] = true
+			busy[sources[vid]] = true
+			running++
+			go func() { done <- result{vid, upload(vid)} }()
 		}
-		attempted[vid] = true
-		if err := upload(vid); err != nil {
-			errs = append(errs, fmt.Errorf("volume %d: %w", vid, err))
-			candidates = slices.DeleteFunc(slices.Clone(candidates), func(v needle.VolumeId) bool { return v == vid })
-			vids, i = plan(candidates), -1
+		if running == 0 {
+			break
+		}
+		r := <-done
+		running--
+		delete(busy, sources[r.vid])
+		if r.err != nil {
+			errs = append(errs, fmt.Errorf("volume %d: %w", r.vid, r.err))
+			candidates = slices.DeleteFunc(slices.Clone(candidates), func(v needle.VolumeId) bool { return v == r.vid })
+			pending = plan(candidates)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// tierUploadSources picks the server each volume uploads from the way
+// collectVolumeTierUploadLocations orders replicas: tiered first, then by url.
+func tierUploadSources(topologyInfo *master_pb.TopologyInfo) map[needle.VolumeId]string {
+	sources := make(map[needle.VolumeId]string)
+	tiered := make(map[needle.VolumeId]bool)
+	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
+		for _, diskInfo := range dn.DiskInfos {
+			for _, v := range diskInfo.VolumeInfos {
+				vid := needle.VolumeId(v.Id)
+				isTiered := v.RemoteStorageName != ""
+				source, found := sources[vid]
+				if !found || isTiered && !tiered[vid] || isTiered == tiered[vid] && dn.Id < source {
+					sources[vid] = dn.Id
+					tiered[vid] = isTiered
+				}
+			}
+		}
+	})
+	return sources
 }
 
 // collectVolumeIdsForTierUpload selects the volumes that still have a local
@@ -323,7 +384,7 @@ func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []ne
 	return selected
 }
 
-func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPattern string, vid needle.VolumeId, dest string, keepLocalDatFile bool, concurrency int) (err error) {
+func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPattern string, vid needle.VolumeId, plannedSource string, dest string, keepLocalDatFile bool, concurrency int) (err error) {
 	// find volume location
 	topoInfo, _, err := collectTopologyInfo(commandEnv, 0)
 	if err != nil {
@@ -347,6 +408,10 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 
 	if len(existingLocations) == 0 {
 		return fmt.Errorf("volume %d has no replicas in collection %s", vid, collection)
+	}
+
+	if plannedSource != "" && existingLocations[0].Url != plannedSource {
+		return fmt.Errorf("volume %d now uploads from %s instead of %s; rerun to upload it", vid, existingLocations[0].Url, plannedSource)
 	}
 
 	source := existingLocations[0].ServerAddress()
@@ -517,6 +582,9 @@ func collectVolumeTierUploadLocations(topoInfo *master_pb.TopologyInfo, vid need
 			}
 		}
 	})
+	byUrl := func(a, b wdclient.Location) int { return strings.Compare(a.Url, b.Url) }
+	slices.SortFunc(tiered, byUrl)
+	slices.SortFunc(local, byUrl)
 	return append(tiered, local...), readOnly, copies
 }
 
