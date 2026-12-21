@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
+	"reflect"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
@@ -215,6 +217,51 @@ func TestCompareStoredRefusesWhatItCannotCompare(t *testing.T) {
 	}
 	if header, same, err := n.CompareStored(f, int64(offset), size, Version3, buf); same || !errors.Is(err, ErrNotComparable) || header != nil {
 		t.Fatalf("a torn record: header %v same %v err %v, want ErrNotComparable", header, same, err)
+	}
+}
+
+type readAt struct {
+	offset int64
+	length int
+}
+
+type recordingReader struct {
+	r     io.ReaderAt
+	reads []readAt
+}
+
+func (rr *recordingReader) ReadAt(p []byte, offset int64) (int, error) {
+	rr.reads = append(rr.reads, readAt{offset, len(p)})
+	return rr.r.ReadAt(p, offset)
+}
+
+// A write with another cookie is refused under the locks whatever the
+// record holds, so only the record's header is read for it.
+func TestCompareStoredReadsOnlyTheHeaderForAnotherCookie(t *testing.T) {
+	rnd := rand.New(rand.NewSource(3))
+	f, err := os.CreateTemp(t.TempDir(), "dat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := backend.NewDiskFile(f)
+	defer file.Close()
+	stored := storedNeedle(rnd, 9, 4096)
+	offset, _, _, err := stored.Append(file, Version3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := arrivingNeedle(rnd, stored, 1)
+	r := &recordingReader{r: f}
+	header, same, err := n.CompareStored(r, int64(offset), stored.Size, Version3, make([]byte, 1024))
+	if err != nil || same {
+		t.Fatalf("same %v err %v, want not the same", same, err)
+	}
+	if header.Cookie != stored.Cookie {
+		t.Fatalf("header cookie %v, want %v", header.Cookie, stored.Cookie)
+	}
+	want := []readAt{{int64(offset), NeedleHeaderSize + DataSizeSize}}
+	if !reflect.DeepEqual(r.reads, want) {
+		t.Fatalf("reads of a record with another cookie: %v, want %v", r.reads, want)
 	}
 }
 

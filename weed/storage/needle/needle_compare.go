@@ -21,6 +21,7 @@ var ErrNotComparable = errors.New("stored record not comparable")
 // reads the whole record, as ReadData does. It also returns the stored
 // header (cookie, id and size) for the write's cookie check and, when the
 // record could be read to its checksum, its flags (whether it has a TTL).
+// A record with another cookie is not the same, and its data is not read.
 //
 // A record that fails ReadData's checks (sizes out of range, a CRC that does
 // not match its data) is reported as not the same, as ReadData's error is.
@@ -32,6 +33,9 @@ func (n *Needle) CompareStored(r io.ReaderAt, offset int64, size Size, version V
 	stored, err = n.readStoredHeader(r, offset, size, head)
 	if err != nil {
 		return nil, false, err
+	}
+	if stored.Cookie != n.Cookie {
+		return stored, false, nil
 	}
 	dataSize := util.BytesToUint32(head[NeedleHeaderSize:])
 	if uint64(dataSize)+DataSizeSize > uint64(size) || int(dataSize) != len(n.Data) {
