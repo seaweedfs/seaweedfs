@@ -174,8 +174,9 @@ func (v *Volume) LookupNeedle(id NeedleId) (size Size, found bool, err error) {
 }
 
 // ReadNeedleHeader reads only the header of id's record, its cookie, id and
-// size, whatever the needle's version or flags.
-func (v *Volume) ReadNeedleHeader(id NeedleId) (*needle.Needle, error) {
+// size, whatever the needle's version or flags. With readDeleted it reads a
+// deleted needle's record, as readNeedle does.
+func (v *Volume) ReadNeedleHeader(id NeedleId, readDeleted bool) (*needle.Needle, error) {
 	v.dataFileAccessLock.RLock()
 	defer v.dataFileAccessLock.RUnlock()
 
@@ -189,20 +190,24 @@ func (v *Volume) ReadNeedleHeader(id NeedleId) (*needle.Needle, error) {
 	if !ok || nv.Offset.IsZero() {
 		return nil, ErrorNotFound
 	}
-	if nv.Size.IsDeleted() {
-		return nil, ErrorDeleted
+	size := nv.Size
+	if size.IsDeleted() {
+		if !readDeleted || size == TombstoneFileSize {
+			return nil, ErrorDeleted
+		}
+		size = -size
 	}
 	offset := nv.Offset.ToActualOffset()
 	n, _, _, err := needle.ReadNeedleHeader(v.DataBackend, v.Version(), offset)
 	if err != nil {
 		return nil, err
 	}
-	if (n.Id != id || n.Size != nv.Size) && OffsetSize == 4 {
+	if (n.Id != id || n.Size != size) && OffsetSize == 4 {
 		if wrapped, _, _, wrappedErr := needle.ReadNeedleHeader(v.DataBackend, v.Version(), offset+int64(MaxPossibleVolumeSize)); wrappedErr == nil {
 			n = wrapped
 		}
 	}
-	if n.Id != id || n.Size != nv.Size {
+	if n.Id != id || n.Size != size {
 		return nil, ErrorNotFound
 	}
 	return n, nil

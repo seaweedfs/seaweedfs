@@ -382,6 +382,32 @@ func TestDownloadWithAWrongCookieIsNotFoundWhetherOrNotItFits(t *testing.T) {
 	}
 }
 
+// Over budget, a GET of a missing or deleted needle is answered 404 as one
+// without the cookie is, so its status does not tell which needles exist. A
+// deleted needle read with readDeleted is checked by its cookie.
+func TestDownloadOverBudgetOfAMissingNeedleIsNotFound(t *testing.T) {
+	vs, needleSize := downloadReserveServer(t, 0, 0)
+	vs.concurrentDownloadLimit = needleSize
+	n := &needle.Needle{Id: 2, Cookie: 0x1234, Data: []byte("deleted")}
+	n.Checksum = needle.NewCRC(n.Data)
+	_, err := vs.store.WriteVolumeNeedle(1, n, true, false)
+	require.NoError(t, err)
+	_, err = vs.store.DeleteVolumeNeedle(1, &needle.Needle{Id: 2, Cookie: 0x1234}, false)
+	require.NoError(t, err)
+	atomic.StoreInt64(&vs.inFlightDownloadDataSize, needleSize+1)
+
+	for path, code := range map[string]int{
+		"/1,0300001234":                  http.StatusNotFound,
+		"/1,0200001234":                  http.StatusNotFound,
+		"/1,02deadbeef?readDeleted=true": http.StatusNotFound,
+		"/1,0200001234?readDeleted=true": http.StatusTooManyRequests,
+	} {
+		w := httptest.NewRecorder()
+		vs.handleGetRequest(w, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, code, w.Code, path)
+	}
+}
+
 type readCountingBackend struct {
 	backend.BackendStorageFile
 	read atomic.Int64
