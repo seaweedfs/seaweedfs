@@ -19,6 +19,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // ErrTruncatedBody tags a source read that ended before the expected bytes
@@ -239,7 +241,7 @@ uploadLoop:
 			// Assign volume for this chunk
 			_, assignResult, assignErr := opt.AssignFunc(chunkCtx, 1, uint64(size))
 			if assignErr != nil {
-				assignErr = tagChunkTimeout(fmt.Errorf("assign volume: %w", assignErr), chunkTimedOut(ctx, chunkCtx))
+				assignErr = tagChunkTimeout(fmt.Errorf("assign volume: %w", assignErr), chunkTimedOut(ctx, chunkCtx, assignErr))
 				uploadErrLock.Lock()
 				if uploadErr == nil {
 					uploadErr = assignErr
@@ -266,16 +268,17 @@ uploadLoop:
 			// or link rate is not helped by being asked again while this chunk
 			// holds its buffer, and the client is told to slow down instead.
 			backpressureReassigned := false
-			// timedOut is read as soon as the step that failed returns, so a
-			// deadline that passes while that failure is handled does not
-			// relabel it as the chunk running out of time.
+			// timedOut is judged on the step that failed last, as soon as it
+			// returns: set for a write or a reassign the chunk deadline cut,
+			// never for a failure a volume server answered, however close to
+			// the deadline it came back.
 			timedOut := false
 			for attempt := 1; ; attempt++ {
 				uploadResult, uploadResultErr = uploadChunk(chunkCtx, assignResult, buf.Bytes(), prepared, jwt, chunkMd5B64, opt)
 				if uploadResultErr == nil {
 					break
 				}
-				timedOut = chunkTimedOut(ctx, chunkCtx)
+				timedOut = chunkTimedOut(ctx, chunkCtx, uploadResultErr)
 				// The volume server commits the needle before replicating, so a
 				// failed write can still leave a copy behind. No chunk will name
 				// this fid whether we retry or give up here, and an unreferenced
@@ -293,7 +296,7 @@ uploadLoop:
 				glog.V(2).Infof("re-assigning chunk at offset %d after attempt %d/%d: %v", offset, attempt, chunkAssignAttempts, uploadResultErr)
 				_, assignResult, assignErr = opt.AssignFunc(chunkCtx, 1, uint64(size))
 				if assignErr != nil {
-					timedOut = chunkTimedOut(ctx, chunkCtx)
+					timedOut = chunkTimedOut(ctx, chunkCtx, assignErr)
 					uploadResultErr = fmt.Errorf("reassign volume after %w: %w", uploadResultErr, assignErr)
 					break
 				}
@@ -381,14 +384,28 @@ func chunkBounded(timeout time.Duration, size int64) bool {
 	return timeout > 0 && uploadBodyDeadline(size) < timeout
 }
 
-// chunkTimedOut reports whether the chunk's own deadline has passed, as
-// opposed to the caller's context ending.
-func chunkTimedOut(ctx, chunkCtx context.Context) bool {
-	return ctx.Err() == nil && errors.Is(chunkCtx.Err(), context.DeadlineExceeded)
+// chunkTimedOut reports whether the chunk's own deadline ended the step that
+// failed with err: that deadline has passed, the caller's context has not
+// ended, and err is the deadline cutting the step (cutByDeadline) rather than
+// an answer that came back before it.
+func chunkTimedOut(ctx, chunkCtx context.Context, err error) bool {
+	return ctx.Err() == nil && errors.Is(chunkCtx.Err(), context.DeadlineExceeded) && cutByDeadline(err)
 }
 
-// tagChunkTimeout tags err with ErrChunkTimedOut when the chunk had run out
-// of time by the moment the step that ended it returned.
+// cutByDeadline reports whether a write or an assign failed because its
+// context's deadline passed: the context's own error, or the DeadlineExceeded
+// status the assign RPC returns for it. A failure status the volume server
+// answered is that server's verdict, also when the deadline passed before it
+// was read.
+func cutByDeadline(err error) bool {
+	if answeredFailure(err) {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded
+}
+
+// tagChunkTimeout tags err with ErrChunkTimedOut when the chunk's deadline
+// ended the step that failed last.
 func tagChunkTimeout(err error, timedOut bool) error {
 	if timedOut {
 		return fmt.Errorf("%w: %w", ErrChunkTimedOut, err)

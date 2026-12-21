@@ -5,10 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // A chunk's assigns and writes share ChunkTimeout. Here the first assign is
@@ -149,6 +155,122 @@ func TestChunkTimeoutLeavesALargeChunkItsBodyDeadline(t *testing.T) {
 			}
 			if !tc.wantTimedOut && (err != nil || len(result.FileChunks) != 1) {
 				t.Fatalf("write the body deadline allows: err %v, result %+v", err, result)
+			}
+		})
+	}
+}
+
+// lateAnswerClient is a volume server for the chunk loop's writes. It fails
+// the first quickFailures writes with a 500 at once, and answers the next one
+// only after its request's context has ended: with lateStatus, a failure the
+// server decided before the deadline but that is read after it, or, when
+// lateStatus is 0, with no answer, the deadline having cut the write.
+type lateAnswerClient struct {
+	quickFailures int32
+	lateStatus    int
+	posts         atomic.Int32
+}
+
+func (c *lateAnswerClient) Do(req *http.Request) (*http.Response, error) {
+	_, _ = io.Copy(io.Discard, req.Body)
+	code := http.StatusInternalServerError
+	if c.posts.Add(1) > c.quickFailures {
+		<-req.Context().Done()
+		if c.lateStatus == 0 {
+			return nil, req.Context().Err()
+		}
+		code = c.lateStatus
+	}
+	return &http.Response{
+		StatusCode: code,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"error":"volume answered %d"}`, code))),
+	}, nil
+}
+
+// A chunk is out of time only when its deadline cut the step that failed
+// last. A failure the volume server answered stays that failure, also when the
+// deadline passed before the chunk loop read it: a 4xx the loop does not
+// retry, and a 500 on the last attempt it has. The writes go through the real
+// uploader, whose own retry loop must not turn such an answer into the
+// context's error either.
+func TestChunkTimeoutTagsOnlyAWriteTheDeadlineCut(t *testing.T) {
+	// A 4 KiB chunk's write then needs a few milliseconds at the minimum body
+	// rate, so ChunkTimeout bounds it.
+	setUploadBodyMinWait(t, 0)
+	for _, tc := range []struct {
+		name          string
+		quickFailures int32 // writes failed with a 500 at once, each followed by a reassign
+		lateStatus    int   // what the write the deadline overtakes answers; 0: nothing
+		wantTimedOut  bool
+	}{
+		{"deadline cuts the write", 0, 0, true},
+		{"4xx read after the deadline", 0, http.StatusBadRequest, false},
+		{"500 on the last attempt read after the deadline", chunkAssignAttempts - 1, http.StatusInternalServerError, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &lateAnswerClient{quickFailures: tc.quickFailures, lateStatus: tc.lateStatus}
+			useGlobalUploaderClient(t, client)
+			var assigns atomic.Int32
+			_, err := UploadReaderInChunks(context.Background(), bytes.NewReader(make([]byte, 4096)), &ChunkedUploadOption{
+				ChunkSize:    8 * 1024,
+				ChunkTimeout: 100 * time.Millisecond,
+				AssignFunc: func(ctx context.Context, count int, expectedDataSize uint64) (*VolumeAssignRequest, *AssignResult, error) {
+					n := assigns.Add(1)
+					if err := ctx.Err(); err != nil {
+						return nil, nil, err
+					}
+					return nil, &AssignResult{Fid: fmt.Sprintf("%d,0a0b0c0d", n), Url: "127.0.0.1:1", Count: 1}, nil
+				},
+			})
+			pendingChunkCleanups.Wait(time.Minute)
+
+			if err == nil {
+				t.Fatal("upload succeeded against a volume that fails every write")
+			}
+			if got := errors.Is(err, ErrChunkTimedOut); got != tc.wantTimedOut {
+				t.Fatalf("errors.Is(%v, ErrChunkTimedOut) = %v, want %v", err, got, tc.wantTimedOut)
+			}
+			var se *uploadStatusError
+			switch {
+			case tc.lateStatus == 0:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("want the chunk deadline as the cause, got %v", err)
+				}
+			case !errors.As(err, &se) || se.StatusCode != tc.lateStatus:
+				t.Errorf("want the volume's %d as the cause, got %v", tc.lateStatus, err)
+			}
+			// No reassign follows the last write: it is not retried, or the
+			// chunk has no attempt left.
+			if got, want := assigns.Load(), tc.quickFailures+1; got != want {
+				t.Errorf("%d assigns, want %d", got, want)
+			}
+			if got, want := client.posts.Load(), tc.quickFailures+1; got != want {
+				t.Errorf("%d writes, want %d", got, want)
+			}
+		})
+	}
+}
+
+// cutByDeadline tells the shapes in which a deadline ends a write or an
+// assign from answers that came back before it.
+func TestChunkTimeoutCutByDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"context's own error", fmt.Errorf("assign volume: %w", context.DeadlineExceeded), true},
+		{"assign RPC's deadline status", fmt.Errorf("assign volume: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded")), true},
+		{"500 answered", &uploadStatusError{StatusCode: http.StatusInternalServerError, err: errors.New("failed to write to replicas")}, false},
+		{"500 whose body read the deadline cut", &uploadStatusError{StatusCode: http.StatusInternalServerError, err: fmt.Errorf("read response body: %w", context.DeadlineExceeded)}, false},
+		{"assign RPC failed otherwise", fmt.Errorf("assign volume: %w", status.Error(codes.Unavailable, "connection refused")), false},
+		{"filer's answer", fmt.Errorf("assign volume: %w", filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{Error: "no writable volumes"})), false},
+		{"caller went away", context.Canceled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cutByDeadline(tc.err); got != tc.want {
+				t.Fatalf("cutByDeadline(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
