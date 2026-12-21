@@ -721,19 +721,8 @@ func (s3a *S3ApiServer) isObjectLockAvailable(bucket string) error {
 
 // handleObjectLockAvailabilityCheck handles object lock availability checks for API endpoints
 func (s3a *S3ApiServer) handleObjectLockAvailabilityCheck(w http.ResponseWriter, request *http.Request, bucket, handlerName string) bool {
-	if err := s3a.isObjectLockAvailable(bucket); err != nil {
-		glog.Errorf("%s: object lock not available for bucket %s: %v", handlerName, bucket, err)
-		if errors.Is(err, ErrBucketNotFound) {
-			s3err.WriteErrorResponse(w, request, s3err.ErrNoSuchBucket)
-		} else {
-			// Return InvalidRequest for object lock operations on buckets without object lock enabled
-			// This matches AWS S3 behavior and s3-tests expectations (400 Bad Request)
-			s3err.WriteErrorResponse(w, request, s3err.ErrInvalidRequest)
-		}
-		return false
-	}
 	// Versioning alone is not enough: deletes only honor retention and legal
-	// hold on buckets with an Object Lock configuration.
+	// hold on buckets with an Object Lock configuration, which implies versioning.
 	enabled, err := s3a.isObjectLockEnabled(bucket)
 	if err != nil {
 		glog.Errorf("%s: failed to check object lock for bucket %s: %v", handlerName, bucket, err)
