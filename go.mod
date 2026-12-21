@@ -16,7 +16,7 @@ require (
 	github.com/RoaringBitmap/roaring/v2 v2.26.0
 	github.com/Shopify/sarama v1.38.1
 	github.com/ThreeDotsLabs/watermill v1.5.3
-	github.com/a-h/templ v0.3.1100
+	github.com/a-h/templ v0.3.1118
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/apache/cassandra-gocql-driver/v2 v2.1.2
 	github.com/apache/iceberg-go v0.7.0
