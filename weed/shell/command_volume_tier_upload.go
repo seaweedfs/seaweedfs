@@ -85,8 +85,9 @@ func (c *commandVolumeTierUpload) Help() string {
 	used at or above that percentage are uploaded, least recently written first,
 	until each such disk is projected below 95% of the mark. Volumes whose upload
 	reached only some replicas are uploaded too. Servers that do not report disk
-	bytes are skipped. Several -dir on one filesystem each report the
-	whole filesystem, so more volumes may be uploaded than needed there.
+	bytes, or report them only summed over several disks, are skipped. Several
+	-dir on one filesystem each report the whole filesystem, so more volumes may
+	be uploaded than needed there.
 
 	Each replica keeps its own local index pointing at the same remote object,
 	so the volume keeps its replica count for reads after tiering.
@@ -237,7 +238,11 @@ func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []ne
 					unfinished[needle.VolumeId(v.Id)] = true
 				}
 			}
-			for _, pd := range diskInfo.SplitByPhysicalDisk() {
+			disks := diskInfo.SplitByPhysicalDisk()
+			if len(disks) > 1 && len(diskInfo.DiskTotalBytesByDisk) == 0 {
+				continue
+			}
+			for _, pd := range disks {
 				if pd.DiskTotalBytes == 0 {
 					continue
 				}

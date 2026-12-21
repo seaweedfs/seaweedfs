@@ -373,6 +373,20 @@ func TestFilterTierUploadByDiskUsageAtTheMark(t *testing.T) {
 	}
 }
 
+func TestFilterTierUploadByDiskUsageSkipsSummedDisks(t *testing.T) {
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+			{Id: "a", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{{Id: 1, DiskId: 0, Size: 100}, {Id: 2, DiskId: 1, Size: 100}},
+				DiskTotalBytes: 2000,
+			}}},
+		}}},
+	}}}
+	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{1, 2}, 90); len(got) != 0 {
+		t.Fatalf("selected %v from disks reporting only their summed bytes", got)
+	}
+}
+
 func TestTierUploadRefusesDiskUsageCombinations(t *testing.T) {
 	for _, args := range [][]string{
 		{"-maxDiskUsagePercent=101"},
