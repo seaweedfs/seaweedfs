@@ -652,6 +652,43 @@ pub(crate) mod commit_swap_hook {
 }
 
 #[cfg(test)]
+pub(crate) mod status_read_hook {
+    use super::VolumeId;
+    use std::sync::{Arc, Mutex};
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+    static HOOKS: Mutex<Vec<(VolumeId, Hook)>> = Mutex::new(Vec::new());
+
+    pub(crate) struct Registration(VolumeId);
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            HOOKS.lock().unwrap().retain(|(id, _)| *id != self.0);
+        }
+    }
+
+    /// Runs inside a status read of the live volume, once it has taken its
+    /// read time, while it holds `io`.
+    /// Volume ids are the key, so parallel tests must use distinct ones.
+    pub(crate) fn register(id: VolumeId, hook: impl Fn() + Send + Sync + 'static) -> Registration {
+        HOOKS.lock().unwrap().push((id, Arc::new(hook)));
+        Registration(id)
+    }
+
+    pub(crate) fn fire(id: VolumeId) {
+        let hook = HOOKS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(hook_id, _)| *hook_id == id)
+            .map(|(_, hook)| hook.clone());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod needle_write_hook {
     use super::NeedleId;
     use std::sync::{Arc, Mutex};
@@ -6605,7 +6642,8 @@ impl Volume {
     }
 
     /// Reads the volume once the write holding it is done, so the next status
-    /// read reports it as of then. One such read per volume at a time.
+    /// read reports it as of then. One such read per volume waits for `io` at
+    /// a time. Mirrors Go's refreshSnapshot.
     fn refresh_status_snapshot(self: &Arc<Self>) {
         if self.refreshing_status.swap(true, Ordering::AcqRel) {
             return;
@@ -6616,10 +6654,17 @@ impl Volume {
         let spawned = std::thread::Builder::new()
             .name("volume-status".into())
             .spawn(move || {
-                if let Ok(io) = volume.io.read() {
+                let io = volume.io.read();
+                // Cleared as soon as the read holds `io`, not once it is kept:
+                // a write may queue for `io` while this read runs, and a status
+                // read during that write must start a read that waits it out.
+                // Left set longer, that status read found this read under way,
+                // though it came before the write, and nothing read the volume
+                // once the write was done.
+                volume.refreshing_status.store(false, Ordering::Release);
+                if let Ok(io) = io {
                     volume.read_status_snapshot(io);
                 }
-                volume.refreshing_status.store(false, Ordering::Release);
             });
         if spawned.is_err() {
             self.refreshing_status.store(false, Ordering::Release);
@@ -6632,6 +6677,8 @@ impl Volume {
     /// it is never reported from an earlier read.
     fn read_status_snapshot(&self, io: RwLockReadGuard<'_, VolumeIo>) -> StatusSnapshot {
         let read_at = Instant::now();
+        #[cfg(test)]
+        status_read_hook::fire(self.id);
         let nm = io.nm.as_ref();
         let dat_file_size = self.current_dat_file_size_io(&io).unwrap_or(0);
         let snapshot = StatusSnapshot {
@@ -8373,6 +8420,100 @@ mod tests {
         assert_eq!(status.file_count, 4, "the write was never read");
         assert!(status.dat_file_size > before.0.dat_file_size);
         assert!(footprint > before.1);
+    }
+
+    /// A write can queue for `io` while the background status read holds
+    /// it. A status read during that write found that read under way and
+    /// started none, though it came before the write, so nothing read the
+    /// volume once the write was done, and status reads during later writes
+    /// reported the volume from before it. The read it starts may get `io`
+    /// ahead of the queued write, which std's RwLock allows; the next status
+    /// read during the write then starts another. So the check is that the
+    /// volume is read after the status read asked for it.
+    #[test]
+    fn test_status_read_during_a_write_queued_behind_a_refresh_is_refreshed_after_it() {
+        use std::sync::mpsc::channel;
+
+        let tmp = TempDir::new().unwrap();
+        let vid = VolumeId(1371);
+        let v = Arc::new(
+            Volume::new(
+                tmp.path().to_str().unwrap(),
+                tmp.path().to_str().unwrap(),
+                vid,
+                NeedleMapKind::InMemory,
+                &VolumeSpec::default(),
+            )
+            .unwrap(),
+        );
+        v.write_needle(&mut status_test_needle(1), true, false)
+            .unwrap();
+        assert_eq!(v.collect_status().file_count, 1);
+
+        // A status read during a write starts a background read, which holds
+        // `io` once the write is done.
+        let (entered, read_entered) = channel();
+        let (open_gate, gate) = channel::<()>();
+        let gate = Mutex::new(gate);
+        let armed = Arc::new(AtomicBool::new(false));
+        let hook_armed = armed.clone();
+        let _hook = status_read_hook::register(vid, move || {
+            if hook_armed.swap(false, Ordering::AcqRel) {
+                let _ = entered.send(());
+                let _ = gate.lock().unwrap().recv();
+            }
+        });
+        let io = v.io_write_for_test();
+        read_status_on_a_thread(&v)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the status read waited for the first write");
+        armed.store(true, Ordering::Release);
+        drop(io);
+        read_entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the background read never ran");
+
+        // The next write queues for `io` behind that read.
+        let (locked, write_locked) = channel();
+        let (release, write_released) = channel::<()>();
+        let writer = {
+            let v = v.clone();
+            std::thread::spawn(move || {
+                let _io = v.io_write_for_test();
+                let _ = locked.send(());
+                let _ = write_released.recv();
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while v.io.try_read().is_ok() {
+            assert!(Instant::now() < deadline, "the second write never queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let asked = Instant::now();
+        read_status_on_a_thread(&v)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the status read waited for the second write");
+
+        drop(open_gate);
+        write_locked
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the second write never got the volume");
+        drop(release);
+        writer.join().unwrap();
+
+        // The volume is read again, after that status read.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let read_at = v.status_state.lock().unwrap().known_at;
+            if read_at.is_some_and(|read_at| read_at > asked) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the volume was last read at {read_at:?}, before the status read at {asked:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// A volume nothing has read yet has no status to report but its own, so
