@@ -196,13 +196,16 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		fmt.Fprintf(writer, "other path rules change new writes to the bucket: %s\n", strings.Join(changes, ", "))
 	}
 	var shortened []string
-	for _, rule := range newRules {
+	for _, rule := range fc.ToProto().Locations {
+		if !strings.HasPrefix(rule.LocationPrefix, newPrefix) {
+			continue
+		}
 		if wormShortened(fc.MatchStorageRule(oldPrefix+strings.TrimPrefix(rule.LocationPrefix, newPrefix)), fc.MatchStorageRule(rule.LocationPrefix)) {
 			shortened = append(shortened, rule.LocationPrefix)
 		}
 	}
 	if len(shortened) > 0 {
-		return fmt.Errorf("path rules above %s would shorten the WORM retention of the files moved to %s", target, strings.Join(shortened, " "))
+		return fmt.Errorf("path rules would shorten the WORM retention of the files moved to %s", strings.Join(shortened, " "))
 	}
 
 	bucketCollection := fc.MatchStorageRule(newPrefix).Collection

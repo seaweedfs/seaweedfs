@@ -509,7 +509,15 @@ func TestS3BucketAdoptRefusesShorterWormRetention(t *testing.T) {
 		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/keep/", WormRetentionTimeSeconds: 172800},
 	)
 	_, err := runBucketAdopt(t, s, "-dir", "/mydata")
-	assert.EqualError(t, err, "path rules above /buckets/mydata would shorten the WORM retention of the files moved to /buckets/mydata/", "kept for good, then for a day")
+	assert.EqualError(t, err, "path rules would shorten the WORM retention of the files moved to /buckets/mydata/", "kept for good, then for a day")
+	assert.Empty(t, s.ops)
+
+	s = newBucketAdoptTestFilerServer(t,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Worm: proto.Bool(true)},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/logs/", Worm: proto.Bool(false)},
+	)
+	_, err = runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+	assert.EqualError(t, err, "path rules would shorten the WORM retention of the files moved to /buckets/mydata/logs/", "a rule already under the bucket path")
 	assert.Empty(t, s.ops)
 
 	s = newBucketAdoptTestFilerServer(t,
