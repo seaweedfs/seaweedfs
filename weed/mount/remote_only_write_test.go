@@ -183,6 +183,13 @@ func TestWriteDoesNotGoIntoAFileThatTookTheRemoteOnlyName(t *testing.T) {
 	if code := write(3, "AB"); code == fuse.OK {
 		t.Fatal("write into the file that took the name succeeded")
 	}
+	fh := w.GetHandle(FileHandleId(handle))
+	if inode := fh.GetEntry().GetEntry().GetAttributes().GetInode(); inode != 42 {
+		t.Fatalf("the handle took the file that took the name, inode %d", inode)
+	}
+	if inode := fh.baseEntry.Load().GetAttributes().GetInode(); inode != 42 {
+		t.Fatalf("the handle's base is the file that took the name, inode %d", inode)
+	}
 	write(0, "Q")
 	w.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle})
 	peer.mu.Lock()

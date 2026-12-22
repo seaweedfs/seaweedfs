@@ -229,6 +229,11 @@ func (fh *FileHandle) downloadRemoteEntry(ctx context.Context, entry *LockedEntr
 		// keep the newer version over an older entry, fencing out corrections.
 		installed := false
 		fh.remoteInstallMu.Lock()
+		if base := fh.baseEntry.Load(); base != nil && !sameContentFile(localEntry, base) {
+			// Another file took the name: the handle keeps its own.
+			fh.remoteInstallMu.Unlock()
+			return fmt.Errorf("%s names another file now", fileFullPath)
+		}
 		switch {
 		case versionTsNs >= fh.entryVersionTsNs.Load():
 			fh.SetEntry(localEntry)
