@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -309,7 +310,7 @@ const maxLinkSourceUpdates = 30
 // under the link id the file has by then. linked is the entry as sent and
 // prior the one it replaced, in filer ids.
 func (wfs *WFS) linkSource(path util.FullPath, source *filer_pb.Entry) (linked, prior *filer_pb.Entry, err error) {
-	dir, name := path.DirAndName()
+	dir, _ := path.DirAndName()
 	hardLinkId := filer.NewHardLinkId()
 	prior = source
 	wfs.mapPbIdFromLocalToFiler(prior)
@@ -337,7 +338,7 @@ func (wfs *WFS) linkSource(path util.FullPath, source *filer_pb.Entry) (linked, 
 		}
 		if errors.Is(err, filer_pb.ErrNotFound) && wfs.asyncCreates.Load() == 0 {
 			// not a file whose create is still on its way
-			wfs.cacheLostLinkSource(dir, name, nil, 0)
+			wfs.cacheLostLinkSource(path, prior, nil, 0)
 		}
 		if err != nil {
 			return linked, prior, err
@@ -353,23 +354,23 @@ func (wfs *WFS) linkSource(path util.FullPath, source *filer_pb.Entry) (linked, 
 			prior.HardLinkCounter-- // others may have linked the file since
 			return stored, prior, nil
 		}
-		if attempt == maxLinkSourceUpdates {
-			return linked, prior, refused
-		}
-		replaced := !sameContentFile(stored, prior)
-		if !replaced && stored.IsInRemoteOnly() {
-			if stored, err = wfs.cacheRemoteOnlyEntry(context.Background(), path); err != nil {
-				return linked, prior, err
-			}
-			wfs.mapPbIdFromLocalToFiler(stored)
-			replaced = !sameContentFile(stored, prior) // the answer is what the name holds by then
-		}
-		if replaced {
-			wfs.cacheLostLinkSource(dir, name, stored, version.tsNs)
+		if !sameContentFile(stored, prior) {
+			wfs.cacheLostLinkSource(path, prior, stored, version.tsNs)
 			return linked, prior, errLinkSourceReplaced
 		}
 		if wormEnforced, _ := wfs.wormEnforcedForEntry(path, stored); wormEnforced {
 			return linked, prior, grpcstatus.Error(codes.PermissionDenied, "write once")
+		}
+		if attempt == maxLinkSourceUpdates {
+			return linked, prior, refused
+		}
+		if stored.IsInRemoteOnly() {
+			// the next update is refused, too, and what the name holds by then
+			// is read with its version
+			if _, err = wfs.cacheRemoteOnlyEntry(context.Background(), path); err != nil {
+				return linked, prior, err
+			}
+			continue
 		}
 		prior = stored
 	}
@@ -425,17 +426,21 @@ func (wfs *WFS) applyLinkSourceUpdate(dir string, entry *filer_pb.Entry, resp *f
 }
 
 // cacheLostLinkSource replaces the cached entry of a name that another client
-// took from a link's source with what the filer holds there: stored, another
-// file, or nothing. The old entry is removed first, by itself: another one
-// stored over it takes a name off the cached link count, which may be up to
+// took from source, the file to link, with what the filer holds there: stored,
+// another file, or nothing. The old entry is removed first, by itself: another
+// one stored over it takes a name off the cached link count, which may be up to
 // date already, and at zero the file's other names could not be read. An entry
 // the cache has got since then stays.
-func (wfs *WFS) cacheLostLinkSource(dir, name string, stored *filer_pb.Entry, versionTsNs int64) {
+func (wfs *WFS) cacheLostLinkSource(path util.FullPath, source, stored *filer_pb.Entry, versionTsNs int64) {
+	dir, name := path.DirAndName()
 	if !wfs.metaCache.IsDirectoryCached(util.FullPath(dir)) {
 		return // a listing under way finds it, or gets the event
 	}
-	events := []*filer_pb.SubscribeMetadataResponse{metadataDeleteEvent(dir, name, false)}
-	if stored != nil {
+	events, options := []*filer_pb.SubscribeMetadataResponse{metadataDeleteEvent(dir, name, false)}, meta_cache.LocalMetadataResponseApplyOptions
+	if stored == nil {
+		// there is no version to go by: only the source's own entry is removed
+		options.OldEntryIs = func(cached *filer_pb.Entry) bool { return sameContentFile(cached, source) }
+	} else {
 		if versionTsNs > 0 {
 			events[0].TsNs = versionTsNs - 1 // at the version itself it would fence off stored
 		}
@@ -444,8 +449,8 @@ func (wfs *WFS) cacheLostLinkSource(dir, name string, stored *filer_pb.Entry, ve
 		events = append(events, create)
 	}
 	for _, event := range events {
-		if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
-			glog.Warningf("link %s: best-effort metadata apply failed: %v", util.NewFullPath(dir, name), err)
+		if err := wfs.metaCache.ApplyMetadataResponseOwned(context.Background(), event, options); err != nil {
+			glog.Warningf("link %s: best-effort metadata apply failed: %v", path, err)
 			wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
 		}
 	}

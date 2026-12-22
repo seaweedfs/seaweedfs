@@ -255,6 +255,31 @@ func TestLinkOfANameThatHoldsTheFileNoMore(t *testing.T) {
 	}
 }
 
+// Another file takes the name of a file that kept changing until then, before
+// the last update a link sends or an earlier one. It is a replaced name all the
+// same: the cache is corrected and the kernel resolves the source again.
+func TestLinkOfAFileReplacedAfterManyChanges(t *testing.T) {
+	for _, at := range []int{2, maxLinkSourceUpdates} {
+		wfs, fake, source := cachedLinkSource(t, 1)
+		fake.beforeUpdate = func() {
+			if fake.updates < at {
+				fake.peerStores("tmp", uint64(10*fake.updates))
+				return
+			}
+			fake.store(&filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600, Mtime: 9}})
+		}
+		if _, code := linkStatus(wfs, source, "final"); code != fuse.Status(syscall.ESTALE) {
+			t.Fatalf("replaced before update %d: link: %v, want ESTALE", at, code)
+		}
+		if fake.updates != at {
+			t.Fatalf("the source was updated %d times, want %d", fake.updates, at)
+		}
+		if cached := cachedLink(t, wfs, "/tmp"); cached.Attr.Inode != 77 {
+			t.Fatalf("replaced before update %d: the cache still has inode %d at the name", at, cached.Attr.Inode)
+		}
+	}
+}
+
 // The cache can learn from a listing that another mount removed one of the
 // file's names or put another file there, before the inode has given the name
 // up. The link must not take the other file for the source.
@@ -436,10 +461,30 @@ func TestLinkLeavesALaterFileInTheCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, read := range []struct{ mtime, versionTsNs, want int64 }{{10, 10, 20}, {30, 30, 30}, {40, 0, 40}} {
-		wfs.cacheLostLinkSource("/", "tmp", file(read.mtime), read.versionTsNs)
+		wfs.cacheLostLinkSource("/tmp", nil, file(read.mtime), read.versionTsNs)
 		if cached := cachedLink(t, wfs, "/tmp"); cached.Mtime.Unix() != read.want {
 			t.Errorf("after file %d read at version %d the cache has file %d, want %d", read.mtime, read.versionTsNs, cached.Mtime.Unix(), read.want)
 		}
+	}
+}
+
+// The filer had nothing at the name when it answered the link, and another file
+// put there since is in the cache before the link takes the name out of it.
+func TestLinkOfARemovedFileLeavesALaterOneInTheCache(t *testing.T) {
+	wfs, fake, source := cachedLinkSource(t, 1)
+	fake.beforeUpdate = func() {
+		delete(fake.records, "tmp")
+		later := metadataUpdateEvent("/", &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600, Crtime: 9}})
+		later.TsNs = 1 << 40
+		if err := wfs.applyLocalMetadataEvent(context.Background(), later); err != nil {
+			t.Error(err)
+		}
+	}
+	if _, code := linkStatus(wfs, source, "final"); code != fuse.ENOENT {
+		t.Fatalf("link: %v, want ENOENT", code)
+	}
+	if cached := cachedLink(t, wfs, "/tmp"); cached.Attr.Inode != 77 {
+		t.Fatalf("the cache has inode %d at the name, want the later file's 77", cached.Attr.Inode)
 	}
 }
 
@@ -470,8 +515,8 @@ func TestLinkChecksTheSourceItReadAgain(t *testing.T) {
 		}
 		wantFile(t, fake, "tmp", 1, 2)
 		wantFile(t, fake, "final", 1, 2)
-		if fake.updates != 2 {
-			t.Fatalf("the source was updated %d times, want the refused update and one more", fake.updates)
+		if fake.updates != 3 {
+			t.Fatalf("the source was updated %d times, want one update refused before the download, one after it and the last", fake.updates)
 		}
 	})
 	t.Run("remote only and replaced meanwhile", func(t *testing.T) {
@@ -481,6 +526,15 @@ func TestLinkChecksTheSourceItReadAgain(t *testing.T) {
 		entry.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "cloud1", RemoteMtime: 1, RemoteSize: 100}
 		fake.store(entry)
 		fake.beforeCache = func() {
+			// this mount hears of a chmod, and not yet of the file after it
+			changed := fake.resolve("tmp")
+			changed.Attributes.FileMode = 0o640
+			changed = fake.store(changed)
+			event := metadataUpdateEvent("/", changed)
+			event.TsNs = changed.CommitTsNs
+			if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
+				t.Error(err)
+			}
 			other := fake.resolve("tmp")
 			other.RemoteEntry, other.Chunks, other.Attributes.Inode = nil, []*filer_pb.FileChunk{linkHandleChunk(7, 0)}, 77
 			fake.store(other)
@@ -489,6 +543,9 @@ func TestLinkChecksTheSourceItReadAgain(t *testing.T) {
 			t.Fatalf("link: %v, want ESTALE", code)
 		}
 		wantFile(t, fake, "tmp", 7, 0)
+		if cached := cachedLink(t, wfs, "/tmp"); cached.Attr.Inode != 77 {
+			t.Fatalf("the cache still has inode %d at the name", cached.Attr.Inode)
+		}
 		if fake.stored("final") != nil {
 			t.Fatal("the new name was made")
 		}
