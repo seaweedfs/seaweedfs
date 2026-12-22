@@ -191,8 +191,12 @@ func TestNameAddedAgainAfterAnotherFilerDeletedTheFile(t *testing.T) {
 	name := linkName(id, "/d/z", 2)
 	require.NoError(t, here.InsertEntry(WithAddedLink(context.Background()), name))
 	require.True(t, *deleted)
-	require.Equal(t, linkedChunk, name.GetChunks()[0].GetFileIdString())
-	require.EqualValues(t, 0o644, name.Mode)
-	require.Empty(t, name.Extended)
-	require.Equal(t, int32(2), name.HardLinkCounter)
+	stored, err := here.FindEntry(context.Background(), "/d/z")
+	require.NoError(t, err)
+	for _, entry := range []*Entry{name, stored} {
+		require.Equal(t, linkedChunk, entry.GetChunks()[0].GetFileIdString())
+		require.EqualValues(t, 0o644, entry.Mode)
+		require.Empty(t, entry.Extended)
+		require.Equal(t, int32(2), entry.HardLinkCounter)
+	}
 }
