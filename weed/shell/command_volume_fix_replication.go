@@ -483,7 +483,7 @@ func (c *commandVolumeFixReplication) deleteOneVolume(commandEnv *CommandEnv, wr
 
 		if !applyChanges {
 			fmt.Fprintf(writer, "deleting volume %d from %s ...\n", first.info.Id, first.location.dataNode.Id)
-			break
+			continue
 		}
 
 		for _, replica := range candidates {
