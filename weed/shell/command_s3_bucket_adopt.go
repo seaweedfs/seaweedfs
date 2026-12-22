@@ -245,7 +245,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		case sourceEntry == nil:
 			return nil
 		case targetEntry != nil:
-			return moveRest(ctx, client, fc, source, target)
+			return moveRest(ctx, client, source, target)
 		}
 		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
 			OldDirectory:       parent,
@@ -337,7 +337,7 @@ func sameMovedEntry(source, moved *filer_pb.Entry, movedPath util.FullPath) bool
 // same through the filer API, as the filer renames nothing from outside a
 // bucket into one: a directory found in both places is merged, and a file
 // found in both places only loses its old name.
-func moveRest(ctx context.Context, client filer_pb.SeaweedFilerClient, fc *filer.FilerConf, source, target util.FullPath) error {
+func moveRest(ctx context.Context, client filer_pb.SeaweedFilerClient, source, target util.FullPath) error {
 	var left []string
 	for lastName, more := "", true; more; {
 		var children []*filer_pb.Entry
@@ -360,17 +360,21 @@ func moveRest(ctx context.Context, client filer_pb.SeaweedFilerClient, fc *filer
 				// deleting the old name would delete the remote object the new
 				// one reads, or count off the hard link the new one holds
 				child.RemoteEntry != nil,
-				moved != nil && len(child.HardLinkId) > 0,
-				// storing it would give it the ttl of the rules there, and an
-				// old file would expire at once
-				moved == nil && !child.IsDirectory && child.Attributes.GetTtlSec() == 0 && fc.MatchStorageRule(string(to)).GetTtl() != "":
+				moved != nil && len(child.HardLinkId) > 0:
 				left = append(left, string(from))
 				continue
 			case moved == nil:
-				err = filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{Directory: string(target), Entry: child, OExcl: true})
+				// storing a file with no ttl where the rules set one would
+				// give it that ttl, and an old file would expire at once
+				err = filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{Directory: string(target), Entry: child, OExcl: true,
+					RequireNoTtl: !child.IsDirectory && child.Attributes.GetTtlSec() == 0})
+				if errors.Is(err, filer_pb.ErrTtlNotAllowed) {
+					left = append(left, string(from))
+					continue
+				}
 			}
 			if err == nil && child.IsDirectory {
-				err = moveRest(ctx, client, fc, from, to)
+				err = moveRest(ctx, client, from, to)
 			} else if err == nil {
 				err = filer_pb.DoRemove(ctx, client, string(source), child.Name, false, false, false, false, nil)
 			}

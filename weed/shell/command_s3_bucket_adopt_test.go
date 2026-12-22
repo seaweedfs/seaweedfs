@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -66,6 +67,9 @@ func (s *bucketAdoptTestFilerServer) CreateEntry(_ context.Context, req *filer_p
 	defer s.mu.Unlock()
 	if req.OExcl && s.entries[util.NewFullPath(req.Directory, req.Entry.Name)] != nil {
 		return &filer_pb.CreateEntryResponse{Error: "EEXIST", ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
+	}
+	if ttl, _ := needle.ReadTTL(s.savedConf().MatchStorageRule(string(util.NewFullPath(req.Directory, req.Entry.Name))).GetTtl()); req.RequireNoTtl && ttl.Minutes() != 0 {
+		return &filer_pb.CreateEntryResponse{Error: "ttl not allowed", ErrorCode: filer_pb.FilerError_TTL_NOT_ALLOWED}, nil
 	}
 	s.put(req.Directory, req.Entry)
 	if req.Directory == filer.DirectoryEtcSeaweedFS {
@@ -455,6 +459,20 @@ func TestS3BucketAdoptResumesInterruptedMove(t *testing.T) {
 		require.ErrorContains(t, err, "left /mydata/logs/c.log: ")
 		assert.NotContains(t, s.ops, "create /buckets/mydata/logs/c.log")
 		assert.NotNil(t, s.entries["/mydata/logs/c.log"])
+	})
+
+	t.Run("a zero ttl rule moves a file without a ttl", func(t *testing.T) {
+		s := interrupted(t)
+		s.entries["/mydata/logs/c.log"].Attributes.TtlSec = 0
+		conf := s.savedConf()
+		conf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Ttl: "0m"})
+		conf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/logs/", Ttl: "0m"})
+		var buf bytes.Buffer
+		require.NoError(t, conf.ToText(&buf))
+		s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{Name: filer.FilerConfName, Content: buf.Bytes()})
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.NoError(t, err)
+		assert.Contains(t, s.ops, "create /buckets/mydata/logs/c.log")
 	})
 }
 
