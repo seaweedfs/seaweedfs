@@ -627,6 +627,8 @@ func (f *Filer) keepFolderWrittenTo(ctx context.Context, folder *Entry, shouldDe
 		if shouldDeleteChunks && len(folder.GetChunks()) > 0 && !f.FilerConf.MatchStorageRule(string(folder.FullPath)).DisableChunkDeletion {
 			if stored, findErr := f.FindEntry(ctx, folder.FullPath); findErr == nil {
 				f.DeleteChunksIfNotNew(ctx, folder, stored)
+			} else {
+				glog.WarningfCtx(ctx, "keep chunks %v of deleted folder %s: %v", filer_pb.FileIdsString(folder.GetChunks()), folder.FullPath, findErr)
 			}
 		}
 	} else if err != nil {
