@@ -210,3 +210,20 @@ func TestReadPartOneOfAnObjectWithoutParts(t *testing.T) {
 		}
 	}
 }
+
+// An empty part of an object that is not empty is not answered with the whole object.
+func TestReadEmptyPartOfAnObject(t *testing.T) {
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = &IdentityAccessManagement{}
+	f.put("/buckets/b", &filer_pb.Entry{
+		Name:       "o",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 11, Mtime: 1700000000, Mime: "text/plain"},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "1,a", Size: 11}, {FileId: "1,b", Offset: 11}},
+		Extended:   map[string][]byte{s3_constants.SeaweedFSMultipartPartsCount: []byte("2")},
+	})
+	r := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/b/o?partNumber=2", nil), map[string]string{"bucket": "b", "object": "o"})
+	w := httptest.NewRecorder()
+	s3a.GetObjectHandler(w, r)
+	assert.Equal(t, http.StatusRequestedRangeNotSatisfiable, w.Code, w.Body.String())
+}

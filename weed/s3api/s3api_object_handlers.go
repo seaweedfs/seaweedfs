@@ -1225,7 +1225,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-		if startOffset <= endOffset {
+		if filer.FileSize(objectEntryForSSE) > 0 {
 			r.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOffset, endOffset))
 		}
 		glog.V(3).Infof("GetObject: part %d served as bytes=%d-%d", partNumber, startOffset, endOffset)
@@ -2978,7 +2978,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 			return
 		}
 		responseSize = endOffset - startOffset + 1
-		if responseSize > 0 {
+		if totalSize > 0 {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", startOffset, endOffset, totalSize))
 			statusCode = http.StatusPartialContent
 		}
