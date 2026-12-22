@@ -70,3 +70,37 @@ func TestMetadataVersionsReportLeaderNotAvailable(t *testing.T) {
 		}
 	}
 }
+
+// offsetErrorMQHandler cannot look up offsets.
+type offsetErrorMQHandler struct {
+	FastMockHandler
+	err error
+}
+
+func (h *offsetErrorMQHandler) GetEarliestOffset(string, int32) (int64, error) { return 0, h.err }
+func (h *offsetErrorMQHandler) GetLatestOffset(string, int32) (int64, error)   { return 0, h.err }
+
+func TestListOffsetsWithoutABroker(t *testing.T) {
+	h := &Handler{seaweedMQHandler: &offsetErrorMQHandler{err: fmt.Errorf("lookup: %w", status.Error(codes.Unavailable, "connection refused"))}}
+	for _, timestamp := range []int64{-2, -1} {
+		request := binary.BigEndian.AppendUint32(nil, 0) // replica_id
+		request = binary.BigEndian.AppendUint32(request, 1)
+		request = binary.BigEndian.AppendUint16(request, uint16(len("events")))
+		request = append(request, "events"...)
+		request = binary.BigEndian.AppendUint32(request, 1)
+		request = binary.BigEndian.AppendUint32(request, 0) // partition
+		request = binary.BigEndian.AppendUint64(request, uint64(timestamp))
+		response, err := h.handleListOffsets(1, 1, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The partition is last: error(2) timestamp(8) offset(8)
+		partition := response[len(response)-18:]
+		if got := int16(binary.BigEndian.Uint16(partition)); got != ErrorCodeNotLeaderOrFollower {
+			t.Errorf("timestamp %d: got error %d, want NOT_LEADER_OR_FOLLOWER", timestamp, got)
+		}
+		if got := int64(binary.BigEndian.Uint64(partition[10:])); got != -1 {
+			t.Errorf("timestamp %d: got offset %d, want -1", timestamp, got)
+		}
+	}
+}

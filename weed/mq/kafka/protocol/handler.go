@@ -1964,8 +1964,10 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 			binary.BigEndian.PutUint32(partitionIDBytes, partitionID)
 			response = append(response, partitionIDBytes...)
 
-			// Error code (0 = no error)
+			// Error code, filled in below
+			errorCodeOffset := len(response)
 			response = append(response, 0, 0)
+			errorCode := ErrorCodeNone
 
 			// Use direct SMQ reading - no ledgers needed
 			// SMQ handles offset management internally
@@ -1977,7 +1979,7 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 				// Get the actual earliest offset from SMQ
 				earliestOffset, err := h.seaweedMQHandler.GetEarliestOffset(string(topicName), int32(partitionID))
 				if err != nil {
-					responseOffset = 0 // fallback to 0
+					responseOffset, errorCode = 0, listOffsetsErrorCode(err)
 				} else {
 					responseOffset = earliestOffset
 				}
@@ -1990,7 +1992,7 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 				} else {
 					latestOffset, err := h.seaweedMQHandler.GetLatestOffset(string(topicName), int32(partitionID))
 					if err != nil {
-						responseOffset = 0 // fallback to 0
+						responseOffset, errorCode = 0, listOffsetsErrorCode(err)
 					} else {
 						responseOffset = latestOffset
 					}
@@ -2006,6 +2008,10 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 			// Ensure we never return a timestamp as offset - this was the bug!
 			if responseOffset > 1000000000 { // If offset looks like a timestamp
 				responseOffset = 0
+			}
+			if errorCode != ErrorCodeNone {
+				responseTimestamp, responseOffset = -1, -1
+				binary.BigEndian.PutUint16(response[errorCodeOffset:], uint16(errorCode))
 			}
 
 			timestampBytes := make([]byte, 8)
@@ -3936,6 +3942,15 @@ func (h *Handler) metadataTopics(requested []string) []metadataTopic {
 		topics = append(topics, topic)
 	}
 	return topics
+}
+
+// listOffsetsErrorCode is NOT_LEADER_OR_FOLLOWER while no broker can answer, which clients retry.
+// Offset 0 would send a consumer that starts at the latest offset back to the first message.
+func listOffsetsErrorCode(err error) int16 {
+	if isBrokerUnavailable(err) {
+		return ErrorCodeNotLeaderOrFollower
+	}
+	return ErrorCodeNone
 }
 
 // isBrokerUnavailable reports whether a topic request failed for want of a broker that can answer:

@@ -110,3 +110,15 @@ func TestNoBrokerGivesNoPartitionCountAndALostLeader(t *testing.T) {
 		t.Fatalf("got %v, want ErrNotLeaderOrFollower", err)
 	}
 }
+
+// A topic whose brokers are gone is not an empty topic: its offsets are unknown.
+func TestOffsetsAreUnknownWithoutABroker(t *testing.T) {
+	address, stop := startTopicBroker(t, 1)
+	stop()
+	h := newDirectoryTestHandler(t, newBrokerDirectory([]string{address}))
+	for name, lookup := range map[string]func(string, int32) (int64, error){"earliest": h.GetEarliestOffset, "latest": h.GetLatestOffset} {
+		if offset, err := lookup("events", 0); err == nil {
+			t.Errorf("%s: got offset %d and no error", name, offset)
+		}
+	}
+}

@@ -46,6 +46,8 @@ type SeaweedMQHandler struct {
 
 	// Live brokers (for Metadata responses and broker connections)
 	brokers *brokerDirectory
+	// Ends the master connection and the broker refresh
+	stopDiscovery context.CancelFunc
 
 	// Reference to protocol handler for accessing connection context
 	protocolHandler ProtocolHandler

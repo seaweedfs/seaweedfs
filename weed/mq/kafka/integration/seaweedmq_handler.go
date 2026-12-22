@@ -141,8 +141,12 @@ func (h *SeaweedMQHandler) GetStoredRecords(ctx context.Context, topic string, p
 // ALWAYS queries SMQ broker directly - no ledger involved
 func (h *SeaweedMQHandler) GetEarliestOffset(topic string, partition int32) (int64, error) {
 
-	// Check if topic exists
-	if !h.TopicExists(topic) {
+	// Check if topic exists. A broker that cannot tell is an error, not an empty topic.
+	exists, err := h.topicExists(topic)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
 		return 0, nil // Empty topic starts at offset 0
 	}
 
@@ -162,8 +166,12 @@ func (h *SeaweedMQHandler) GetEarliestOffset(topic string, partition int32) (int
 // GetLatestOffset returns the latest available offset for a topic partition
 // ALWAYS queries SMQ broker directly - no ledger involved
 func (h *SeaweedMQHandler) GetLatestOffset(topic string, partition int32) (int64, error) {
-	// Check if topic exists
-	if !h.TopicExists(topic) {
+	// Check if topic exists. A broker that cannot tell is an error, not an empty topic.
+	exists, err := h.topicExists(topic)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
 		return 0, nil // Empty topic
 	}
 

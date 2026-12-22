@@ -62,6 +62,7 @@ func NewSeaweedMQBrokerHandler(masters string, filerGroup string, clientHost str
 	})
 	if err != nil {
 		glog.Errorf("Broker discovery failed: %v", err)
+		cancel()
 		return nil, fmt.Errorf("failed to discover brokers: %v", err)
 	}
 	glog.V(1).Infof("Broker discovery returned: %v", brokerAddresses)
@@ -70,6 +71,7 @@ func NewSeaweedMQBrokerHandler(masters string, filerGroup string, clientHost str
 		return discoverFilersWithMasterClient(ctx, masterClient, filerGroup)
 	})
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("failed to discover filers: %v", err)
 	}
 
@@ -88,12 +90,14 @@ func NewSeaweedMQBrokerHandler(masters string, filerGroup string, clientHost str
 	// Create broker client with shared filer accessor
 	brokerClient, err := NewBrokerClientWithFilerAccessor(brokers, sharedFilerAccessor)
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("failed to create broker client: %v", err)
 	}
 
 	// Test the connection
 	if err := brokerClient.HealthCheck(); err != nil {
 		brokerClient.Close()
+		cancel()
 		return nil, fmt.Errorf("broker health check failed: %v", err)
 	}
 
@@ -104,6 +108,7 @@ func NewSeaweedMQBrokerHandler(masters string, filerGroup string, clientHost str
 		// topics map removed - always read from filer directly
 		// ledgers removed - SMQ broker handles all offset management
 		brokers:             brokers,
+		stopDiscovery:       cancel,
 		hwmCache:            make(map[string]*hwmCacheEntry),
 		hwmCacheTTL:         100 * time.Millisecond, // 100ms cache TTL for fresh HWM reads (critical for Schema Registry)
 		topicExistsCache:    make(map[string]*topicExistsCacheEntry),
@@ -218,6 +223,9 @@ func (h *SeaweedMQHandler) GetBrokerAddresses() []string {
 
 // Close shuts down the handler and all connections
 func (h *SeaweedMQHandler) Close() error {
+	if h.stopDiscovery != nil {
+		h.stopDiscovery()
+	}
 	if h.brokerClient != nil {
 		return h.brokerClient.Close()
 	}
