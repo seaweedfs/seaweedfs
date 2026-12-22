@@ -39,7 +39,9 @@ type DirectoryHandle struct {
 	entryStream       []*filer.Entry
 	entryStreamOffset uint64
 	// lastListedName is how far the store itself reached, which runs ahead of
-	// the last visible entry whenever children are dropped as expired.
+	// the last visible entry whenever children are dropped as expired. On a
+	// handle put at an offset it holds no entries for, it is the name that
+	// offset was sent with: where the listing the offset comes from had reached.
 	lastListedName string
 	snapshotTsNs   int64 // snapshot timestamp for consistent readdir in direct mode
 }
@@ -207,11 +209,10 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		// again rather than reporting nothing; the preload below refills up to
 		// the requested offset.
 		dh.reset()
-	} else if dh.isFinished && input.Offset >= dh.entryStreamOffset {
-		entryCurrentIndex := input.Offset - dh.entryStreamOffset
-		if uint64(len(dh.entryStream)) <= entryCurrentIndex {
-			return fuse.OK
-		}
+	} else if dh.isFinished && input.Offset == dh.entryStreamOffset+uint64(len(dh.entryStream)) {
+		// Right after the last entry of a directory listed to its end. An
+		// offset further on comes from another listing and starts over below.
+		return fuse.OK
 	}
 
 	dirPath, code := wfs.inodeToPath.GetPath(input.NodeId)
@@ -227,12 +228,19 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	// A failed reply never reaches the kernel: the attributes recorded for its
 	// entries stay unknown.
 	var replied []uint64
+	// The names this reply carries, and the offset of the first: what a later
+	// request resumes after when its handle no longer holds, or never held,
+	// the entries before its offset.
+	var sentNames []string
+	var sentOffset uint64
 	defer func() {
 		if code != fuse.OK {
 			for _, inode := range replied {
 				wfs.distrustKernelAttr(inode)
 			}
+			return
 		}
+		wfs.listedNames.record(input.NodeId, sentOffset, sentNames)
 	}()
 
 	// index is the position in entryStream, used to calculate the offset for next readdir
@@ -279,6 +287,10 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 				wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, entry.Inode, true)
 			}
 		}
+		if len(sentNames) == 0 {
+			sentOffset = dirEntry.Off
+		}
+		sentNames = append(sentNames, dirEntry.Name)
 		return true
 	}
 
@@ -303,6 +315,20 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	// directory read through is precisely one too big to hold, so drop the
 	// consumed head before either of them appends to it.
 	dh.dropConsumed(input.Offset)
+
+	// The handle holds nothing up to this offset: it is new, was started over
+	// above, or a seekdir moved it ahead. The kernel has the offset from an
+	// earlier listing, so the handle starts over there, and the walk carries on
+	// after the name that listing sent with it. Only an offset with no name on
+	// record is found by counting entries from the first child, below.
+	if input.Offset > dh.entryStreamOffset+uint64(len(dh.entryStream)) {
+		name, found := wfs.listedNames.sentWith(input.NodeId, input.Offset)
+		dh.reset()
+		if found {
+			dh.entryStreamOffset = input.Offset
+			dh.lastListedName = name
+		}
+	}
 
 	if wfs.inodeToPath.ShouldReadDirectoryDirect(dirPath) {
 		return wfs.readDirectoryDirect(ctx, input, out, dh, dirPath, processEachEntryFn)
@@ -411,26 +437,38 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 			glog.V(1).Infof("refresh %s sections: %v", dirPath, err)
 		}
 
-		bufferFull := false
-		storeLastName, loadErr := wfs.metaCache.ListDirectoryEntries(listingCtx, dirPath, lastEntryName, false, int64(batchSize), func(entry *filer.Entry) (bool, error) {
-			currentIndex := int64(len(dh.entryStream))
-			dh.entryStream = append(dh.entryStream, entry)
-			if !processEachEntryFn(entry, currentIndex) {
-				bufferFull = true
-				return false, nil
+		// A batch the store filled with expired entries only adds nothing, and
+		// a reply left empty ends the listing in the kernel: list the next one.
+		for {
+			streamLen := len(dh.entryStream)
+			bufferFull := false
+			storeLastName, loadErr := wfs.metaCache.ListDirectoryEntries(listingCtx, dirPath, lastEntryName, false, int64(batchSize), func(entry *filer.Entry) (bool, error) {
+				currentIndex := int64(len(dh.entryStream))
+				dh.entryStream = append(dh.entryStream, entry)
+				if !processEachEntryFn(entry, currentIndex) {
+					bufferFull = true
+					return false, nil
+				}
+				return true, nil
+			})
+			if loadErr != nil {
+				return dirReadStatus(ctx, loadErr, "list meta cache: %v", loadErr)
 			}
-			return true, nil
-		})
-		if loadErr != nil {
-			return dirReadStatus(ctx, loadErr, "list meta cache: %v", loadErr)
-		}
-		dh.lastListedName = storeLastName
+			dh.lastListedName = storeLastName
 
-		// The store reaching nothing is the only sound end-of-directory signal:
-		// a batch can come back short because entries expired, not because the
-		// directory ran out.
-		if !bufferFull && storeLastName == "" {
-			dh.isFinished = true
+			// The store reaching nothing is the only sound end-of-directory signal:
+			// a batch can come back short because entries expired, not because the
+			// directory ran out.
+			if !bufferFull && storeLastName == "" {
+				dh.isFinished = true
+			}
+			if storeLastName == "" || len(dh.entryStream) > streamLen {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return dirReadStatus(ctx, err, "list meta cache: %v", err)
+			}
+			lastEntryName = storeLastName
 		}
 	}
 
@@ -533,6 +571,12 @@ func (wfs *WFS) readDirectoryDirect(ctx context.Context, input *fuse.ReadIn, out
 			} else {
 				return fuse.OK
 			}
+		}
+
+		// As in the cached walk, page from where the listing reached: that is
+		// all a handle put at its offset by name has to go by.
+		if dh.lastListedName > lastEntryName {
+			lastEntryName = dh.lastListedName
 		}
 
 		entries, listed, snapshotTs, err := loadDirectoryEntriesDirect(listingCtx, wfs, wfs.option.UidGidMapper, dirPath, lastEntryName, false, batchSize, dh.snapshotTsNs, wfs.option.IncludeSystemEntries)

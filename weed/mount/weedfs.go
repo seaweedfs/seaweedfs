@@ -211,6 +211,7 @@ type WFS struct {
 	exportedHandles       *exportedHandles
 	fhMap                 *FileHandleToInode
 	dhMap                 *DirectoryHandleToInode
+	listedNames           listedNames
 	fuseServer            *fuse.Server
 	quotaMu               sync.Mutex
 	ssePendingQuota       int64 // growth reserved by dirty handles
