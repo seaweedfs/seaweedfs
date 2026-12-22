@@ -409,7 +409,14 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	if req.Fsync {
 		ctx = filer.WithSyncWrite(ctx)
 	}
-	chunks, garbage, err2 := fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)
+	chunks, garbage, err2 := req.Entry.GetChunks(), []*filer_pb.FileChunk(nil), error(nil)
+	if req.OExcl && len(req.Entry.HardLinkId) > 0 {
+		// Another name for a hard-linked file. Its record keeps the chunks it
+		// has, so of those sent none is folded and none is garbage.
+		ctx = filer.WithAddedLink(ctx)
+	} else {
+		chunks, garbage, err2 = fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)
+	}
 	if errors.Is(err2, ErrReadOnly) {
 		return &filer_pb.CreateEntryResponse{Error: err2.Error(), ErrorCode: filer_pb.FilerError_READ_ONLY}, nil
 	}
@@ -534,7 +541,8 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 			if existing != nil {
 				kept = slices.Concat(kept, existing.GetChunks())
 			}
-			fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(newEntry.GetChunks(), kept))
+			// not newEntry's: a name added to a linked file has the file's chunks
+			fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(requested.GetChunks(), kept))
 		}
 		return uncertain, err
 	}
