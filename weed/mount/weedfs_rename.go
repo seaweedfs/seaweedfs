@@ -546,8 +546,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	}
 	// Replacing a hard link lowers its count, as Unlink does: take the same
 	// lock, and the count again under it. A name that holds another hard link
-	// by then takes that one's lock.
-	for len(newEntry.GetHardLinkId()) > 0 {
+	// by then takes that one's lock, a few times at most: a name that keeps
+	// changing goes on without it.
+	for pass := 0; pass < 3 && len(newEntry.GetHardLinkId()) > 0; pass++ {
 		hlKey := string(newEntry.HardLinkId)
 		lock := wfs.hardLinkLockTable.AcquireLock("rename", hlKey, util.ExclusiveLock)
 		fresh, _, freshCode := wfs.maybeLoadEntry(ctx, newPath)

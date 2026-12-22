@@ -1087,3 +1087,37 @@ func TestRenameOverAliasCountsAfterAConcurrentUnlink(t *testing.T) {
 		t.Fatalf("/third shows %d links, want 1", got)
 	}
 }
+
+// A rename over a name that holds another hard link at every read takes the
+// link lock a few times at most, and goes on.
+func TestRenameOverANameWhoseLinkKeepsChanging(t *testing.T) {
+	wfs, fake, _, _ := openLinkTestFile(t)
+	fake.mu.Lock()
+	for _, entry := range []*filer_pb.Entry{
+		{Name: "dest", HardLinkId: []byte("link-0"), HardLinkCounter: 2, Attributes: &filer_pb.FuseAttributes{Inode: 60, FileMode: 0o600, Uid: 123, Gid: 456, Crtime: 3, Mtime: 3, Ctime: 3}},
+		{Name: "new", Chunks: []*filer_pb.FileChunk{linkHandleChunk(50, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600, Uid: 123, Gid: 456, FileSize: 100, Crtime: 5, Mtime: 5, Ctime: 5}},
+	} {
+		fake.store(entry)
+	}
+	fake.mu.Unlock()
+	wfs.inodeToPath.Lookup("/new", 5, false, false, 77, true)
+	lookups := 0
+	fake.onLookup(func(ctx context.Context, name string) {
+		if name != "dest" {
+			return
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if lookups++; lookups < 50 {
+			fake.store(&filer_pb.Entry{Name: "dest", HardLinkId: []byte(fmt.Sprintf("link-%d", lookups)), HardLinkCounter: 2, Attributes: &filer_pb.FuseAttributes{Inode: 60, FileMode: 0o600, Uid: 123, Gid: 456, Crtime: 3, Mtime: 3, Ctime: 3}})
+		}
+	})
+	if code := renameFile(wfs, 1, 1, "new", "dest"); code != fuse.OK {
+		t.Fatalf("rename new over dest: %v", code)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if lookups > 5 {
+		t.Fatalf("the rename read dest %d times", lookups)
+	}
+}
