@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -47,7 +48,10 @@ func TestRunDownload(t *testing.T) {
 		{name: "server error", fid: "33,01deadbeef", status: http.StatusInternalServerError, body: "read error", want: "earlier download", exitStatus: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// a volume of its own: volume locations are cached across cases
+			// a volume of its own: volume locations are cached across cases and runs
+			vid, _, _ := strings.Cut(tc.fid, ",")
+			operation.InvalidateVolumeIdLocationCache(vid)
+			t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache(vid) })
 			volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				require.Equal(t, tc.fid, path.Base(r.URL.Path))
 				w.WriteHeader(tc.status)
