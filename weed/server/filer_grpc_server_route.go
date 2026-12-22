@@ -77,7 +77,8 @@ func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.Del
 // orders appenders, but a filer on its own store may not have replayed the
 // previous holder's append yet, and would write the entry back without it.
 // handled=false means this filer applies it: it is the owner, or the owner
-// refused the append as not its own, so nothing was applied there.
+// refused the append as not its own and this filer's ring now gives the entry
+// to itself or to a filer on its store.
 func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, key string) (*filer_pb.AppendToEntryResponse, bool, error) {
 	var ownerResp *filer_pb.AppendToEntryResponse
 	handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
@@ -93,7 +94,7 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 			return nil
 		})
 	})
-	if isNotWriteOwner(err) {
+	if isNotWriteOwner(err) && ctx.Err() == nil && !fs.ownerKeepsOwnStore(key) {
 		return nil, false, nil
 	}
 	if err != nil {

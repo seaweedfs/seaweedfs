@@ -103,3 +103,50 @@ func TestAppendToEntryOnNonOwnerKeepsOwnerRefusal(t *testing.T) {
 	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
 	require.Empty(t, otherStore.entries[string(p)].GetChunks())
 }
+
+// refusedAppendFilers gives A an entry it routes to B, which keeps its own
+// store and gives the entry back to A until its cooling-off window closes.
+func refusedAppendFilers(t *testing.T) (*twoFilers, *filer_pb.AppendToEntryRequest) {
+	slack := notWriteOwnerRetrySlack
+	notWriteOwnerRetrySlack = 200 * time.Millisecond
+	t.Cleanup(func() { notWriteOwnerRetrySlack = slack })
+
+	c := newTwoFilers(t)
+	separateStores(c)
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA, c.addrB})
+	setRing(c.fsB, time.Minute, []pb.ServerAddress{c.addrA}, []pb.ServerAddress{c.addrA, c.addrB})
+	p := c.keyOwnedBy(t, c.addrB, c.addrA)
+	require.NoError(t, c.store.InsertEntry(context.Background(), newFileEntry(string(p), 7)))
+	dir, name := p.DirAndName()
+	return c, &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name,
+		Chunks: []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}}, MustExist: true, ExpectedInode: 7}
+}
+
+// While A's ring still gives the entry to a filer on another store, A does
+// not apply a refused append to its own copy, which may lack appends made
+// there.
+func TestAppendToEntryRefusedWhileRingsDisagree(t *testing.T) {
+	c, req := refusedAppendFilers(t)
+
+	_, err := c.fsA.AppendToEntry(context.Background(), req)
+	require.True(t, isNotWriteOwner(err), "%v", err)
+	got, err := c.store.FindEntry(context.Background(), util.NewFullPath(req.Directory, req.EntryName))
+	require.NoError(t, err)
+	require.Empty(t, got.GetChunks(), "A appended to its own copy while its ring gave the entry to B")
+}
+
+// Once A's ring gives the entry to A, A applies the append B refused: nothing
+// was applied on B.
+func TestAppendToEntryAppliedOnceRingGivesItHere(t *testing.T) {
+	c, req := refusedAppendFilers(t)
+	time.AfterFunc(50*time.Millisecond, func() {
+		c.fsA.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{c.addrA}, 2)
+	})
+
+	resp, err := c.fsA.AppendToEntry(context.Background(), req)
+	require.NoError(t, err)
+	require.True(t, resp.ConditionsChecked)
+	got, err := c.store.FindEntry(context.Background(), util.NewFullPath(req.Directory, req.EntryName))
+	require.NoError(t, err)
+	require.Len(t, got.GetChunks(), 1)
+}
