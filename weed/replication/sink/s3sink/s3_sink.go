@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
@@ -252,8 +253,10 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 // firstDataChunk descends into chunk manifests: a manifest's size is the span
 // of all the chunks it lists, not the size of one.
 func (s3sink *S3Sink) firstDataChunk(chunk *filer_pb.FileChunk) (*filer_pb.FileChunk, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	for chunk.IsChunkManifest {
-		chunks, err := filer.ResolveOneChunkManifest(context.Background(), s3sink.filerSource.LookupFileId, chunk, nil)
+		chunks, err := filer.ResolveOneChunkManifest(ctx, s3sink.filerSource.LookupFileId, chunk, nil)
 		if err != nil {
 			return nil, err
 		}
