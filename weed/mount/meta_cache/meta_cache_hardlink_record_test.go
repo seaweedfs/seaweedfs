@@ -243,14 +243,14 @@ func TestNameLinkedBeforeAListingLandsAfterIt(t *testing.T) {
 	wantLinkedSize(t, mc, "after the event of the link", 24, "/d1/f", "/d2/g")
 }
 
-// TestRebuildCreatesNoHardLinkRecord: the listed entry is read as it is while
-// there is no record, and nothing would remove one.
-func TestRebuildCreatesNoHardLinkRecord(t *testing.T) {
+// TestRebuildWithoutARecordKeepsTheListedContent: with no record, every name
+// reads its own entry, so a delayed event for another name must not make the
+// older copy the record.
+func TestRebuildWithoutARecordKeepsTheListedContent(t *testing.T) {
 	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
 	defer mc.Shutdown()
-	rebuildDir(t, mc, "/d2", 200, linkedName("/d2/f", linkedFileId, 24, 2))
-	if _, err := mc.localStore.KvGet(context.Background(), linkedFileId); !errors.Is(err, filer.ErrKvNotFound) {
-		t.Errorf("the store has a record of the file, err %v; want ErrKvNotFound", err)
-	}
-	wantLinkedSize(t, mc, "without a record", 24, "/d2/f")
+	rebuildDir(t, mc, "/d2", 150, linkedName("/d2/f", linkedFileId, 8, 2))
+	rebuildDir(t, mc, "/d1", 300, linkedName("/d1/f", linkedFileId, 24, 2))
+	applyLinkedWrite(t, mc, 200, "/d2/f", 20)
+	wantLinkedSize(t, mc, "after an event older than the listing", 24, "/d1/f", "/d2/f")
 }

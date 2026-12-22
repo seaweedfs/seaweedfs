@@ -700,9 +700,9 @@ func (mc *MetaCache) noteHardLinkVersionLocked(ctx context.Context, hardLinkId f
 // refreshHardLinkRecordLocked stores the content of entry, listed at
 // snapshotTsNs, in the shared record of its hard link. A newer record stays.
 //
-// None is created, and no version is noted without one: the entry is read as it
-// is. An older event that brings another name of the file would find a version
-// ahead of it and no content to give the name, and the name would be dropped.
+// Without a record one is made. Each name would read its own entry, and an
+// older event for another cached name would make its older copy the record;
+// with the record, such an event finds the listed content to give the name.
 func (mc *MetaCache) refreshHardLinkRecordLocked(ctx context.Context, entry *filer.Entry, snapshotTsNs int64) error {
 	if len(entry.HardLinkId) == 0 {
 		return nil
@@ -713,10 +713,7 @@ func (mc *MetaCache) refreshHardLinkRecordLocked(ctx context.Context, entry *fil
 		return nil
 	}
 	record, err := mc.localStore.KvGet(ctx, entry.HardLinkId)
-	if errors.Is(err, filer.ErrKvNotFound) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, filer.ErrKvNotFound) {
 		return err
 	}
 	content, err := entry.EncodeAttributesAndChunks()
