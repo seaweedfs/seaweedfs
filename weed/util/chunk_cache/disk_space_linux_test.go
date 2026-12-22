@@ -49,7 +49,7 @@ func TestNewCacheFilesReserveNoDiskSpace(t *testing.T) {
 
 func TestGivingBackEmptiesTheFileOnDisk(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 
 	fid, data := testChunk(1)
@@ -110,7 +110,7 @@ func TestGivingBackFreesAnEarlierVersionsPreallocation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cache := NewTieredChunkCache(2, dir, 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, dir, 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	fid, data := testChunk(1)
 	cache.SetChunk(fid, data)

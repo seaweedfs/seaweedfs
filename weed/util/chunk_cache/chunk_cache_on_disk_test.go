@@ -17,7 +17,7 @@ func TestOnDisk(t *testing.T) {
 
 	totalDiskSizeInKB := int64(32)
 
-	cache := NewTieredChunkCache(2, tmpDir, totalDiskSizeInKB, 1024, nil)
+	cache := NewTieredChunkCache(2*1024, tmpDir, totalDiskSizeInKB, 1024, nil)
 
 	writeCount := 5
 	type test_data struct {
@@ -80,7 +80,7 @@ func TestOnDisk(t *testing.T) {
 
 	cache.Shutdown()
 
-	cache = NewTieredChunkCache(2, tmpDir, totalDiskSizeInKB, 1024, nil)
+	cache = NewTieredChunkCache(2*1024, tmpDir, totalDiskSizeInKB, 1024, nil)
 
 	// After cache restart, entries may or may not be persisted depending on eviction
 	// With new validation system, we should get either correct data or cache misses
@@ -188,7 +188,7 @@ func testClosesFilesOnError(t *testing.T, broken string) {
 // A cache file removed from the disk under the cache, as by a cleaner of the
 // temp directory, holds no chunks: rotating it in creates it anew.
 func TestRotationRecreatesACacheFileRemovedFromDisk(t *testing.T) {
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, nil)
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, nil)
 	defer cache.Shutdown()
 
 	layer := cache.diskCaches[1]
@@ -207,7 +207,7 @@ func TestRotationRecreatesACacheFileRemovedFromDisk(t *testing.T) {
 }
 
 func TestShutdownCacheOpensNoFileForALateChunk(t *testing.T) {
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, nil)
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, nil)
 	cache.Shutdown()
 
 	before := openFDCount()
@@ -243,7 +243,7 @@ func openFDCount() int {
 
 func TestChunksSurviveAMapRebuiltFromTheIndex(t *testing.T) {
 	dir := t.TempDir()
-	cache := NewTieredChunkCache(2, dir, 64, 1024, nil)
+	cache := NewTieredChunkCache(2*1024, dir, 64, 1024, nil)
 	fid, data := testChunk(1)
 	cache.SetChunk(fid, data)
 	cache.Shutdown()
@@ -257,7 +257,7 @@ func TestChunksSurviveAMapRebuiltFromTheIndex(t *testing.T) {
 		}
 	}
 
-	cache = NewTieredChunkCache(2, dir, 64, 1024, nil)
+	cache = NewTieredChunkCache(2*1024, dir, 64, 1024, nil)
 	defer cache.Shutdown()
 	if !cachedChunk(cache, fid, data) {
 		t.Errorf("the first chunk of a cache file is gone after its map was rebuilt")
