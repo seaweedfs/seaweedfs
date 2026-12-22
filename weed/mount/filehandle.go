@@ -396,7 +396,7 @@ func (fh *FileHandle) mergePeerContent(peer, base *filer_pb.Entry) bool {
 		local = proto.Clone(e).(*filer_pb.Entry)
 	})
 	mark := fh.markSince(base)
-	merged, ok := fh.wfs.mergeOwnContent(mark.unfoldOwn(peer, local), base, local, local, mark)
+	merged, ok := fh.wfs.mergeOwnContent(peer, base, local, local, mark)
 	ok = ok && mergeKeepsBuffered(merged, local)
 	if ok {
 		fh.rebaseEntry(merged, local)

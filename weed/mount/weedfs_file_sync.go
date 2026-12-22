@@ -753,11 +753,11 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// The flush's own fold is no change of content: merge the chunks. A
 		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
-		own := mark.unfoldOwn(fold.unfold(stored), unfoldedLocal)
-		next, ok := wfs.mergeOwnContent(own, base, unfoldedLocal, fold.unfold(sent), mark)
+		next, ok := wfs.mergeOwnContent(fold.unfold(stored), base, unfoldedLocal, fold.unfold(sent), mark)
 		if !ok && sameContentFile(stored, base) {
+			own := mark.unfoldOwn(fold.unfold(stored), unfoldedLocal)
 			if expanded := wfs.expandStoredManifests(ctx, util.FullPath(request.Directory).Child(request.Entry.Name), own, base, unfoldedLocal); expanded != nil {
-				next, ok = wfs.mergeOwnContent(mark.unfoldOwn(expanded, unfoldedLocal), base, unfoldedLocal, fold.unfold(sent), mark)
+				next, ok = wfs.mergeOwnContent(expanded, base, unfoldedLocal, fold.unfold(sent), mark)
 			}
 		}
 		if !ok || buffered && !mergeKeepsBuffered(next, unfoldedLocal) {
@@ -995,10 +995,16 @@ func (wfs *WFS) expandStoredManifests(ctx context.Context, path util.FullPath, s
 	return expanded
 }
 
-// mergeOwnContent merges as mergeContentEntry does. Without
-// ConcurrentWriteMerge a stored chunk change that is neither base's nor the
-// handle's is not merged: only attributes, and the handle's own commits, are.
+// mergeOwnContent merges as mergeContentEntry does, onto stored without the
+// handle's own cut writes. Without ConcurrentWriteMerge a stored chunk change
+// that is neither base's nor the handle's is not merged: only attributes, and
+// the handle's own commits, are.
 func (wfs *WFS) mergeOwnContent(stored, base, local, sent *filer_pb.Entry, mark baseMark) (*filer_pb.Entry, bool) {
+	// The filer uncached the object the handle's chunks were laid over.
+	if stored.IsInRemoteOnly() && !base.IsInRemoteOnly() {
+		return nil, false
+	}
+	stored = mark.unfoldOwn(stored, local)
 	if !wfs.option.ConcurrentWriteMerge && peerChangedChunks(stored, base, local) {
 		return nil, false
 	}
@@ -1050,10 +1056,6 @@ const maxContentFlushMerges = 3
 // carry the handle's stale view.
 func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo int64, rewrote bool) (*filer_pb.Entry, bool) {
 	if !sameContentFile(stored, base) {
-		return nil, false
-	}
-	// The filer uncached the object the handle's chunks were laid over.
-	if stored.IsInRemoteOnly() && !base.IsInRemoteOnly() {
 		return nil, false
 	}
 	merged := proto.Clone(stored).(*filer_pb.Entry)
