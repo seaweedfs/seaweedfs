@@ -726,6 +726,10 @@ func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int6
 		fail(fmt.Errorf("volume %d: publish %s: %w", volumeId, ecxName, err))
 		return
 	}
+	if err := util.FsyncDir(path.Dir(ecxName)); err != nil {
+		fail(fmt.Errorf("volume %d: publish %s: %w", volumeId, ecxName, err))
+		return
+	}
 	glog.Infof("volume %d: wrote %s from %d data shards", volumeId, ecxName, dataShards)
 }
 
@@ -798,6 +802,9 @@ func writeEcxFromDat(datPath, ecxPath string) (datFileSize int64, liveNeedles in
 		return writeErr
 	}); err != nil {
 		return 0, 0, version, fmt.Errorf("write %s: %w", ecxPath, err)
+	}
+	if err := ecxFile.Sync(); err != nil {
+		return 0, 0, version, fmt.Errorf("sync %s: %w", ecxPath, err)
 	}
 
 	return datFileSize, liveNeedles, version, nil
