@@ -569,3 +569,19 @@ func TestAssignDoesNotWaitOnAFullGrowthQueue(t *testing.T) {
 	vl := ms.Topo.GetVolumeLayout("", rp, needle.EMPTY_TTL, types.HardDriveType)
 	assert.False(t, vl.HasGrowRequest(), "the growth claim outlived the request the queue had no room for")
 }
+
+// volume.grow waits for the growth it asks for, so a grow that growth refused
+// must reach the caller instead of reporting success with no volume.
+func TestVolumeGrowReportsARefusedGrow(t *testing.T) {
+	ms := newLeaderMaster()
+	ms.vg = topology.NewDefaultVolumeGrowth()
+	ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("127.0.0.1", 8080, 18080, "127.0.0.1", "dn1", map[string]uint32{"": 100})
+	_, finish, found := ms.Topo.FenceGrowth("c1")
+	require.True(t, found)
+	defer finish(false)
+
+	_, err := ms.VolumeGrow(context.Background(), &master_pb.VolumeGrowRequest{Collection: "c1", Replication: "000", WritableVolumeCount: 1})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "being deleted")
+}
