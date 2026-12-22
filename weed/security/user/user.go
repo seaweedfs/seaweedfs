@@ -9,7 +9,7 @@ import (
 // User represents a gateway user with authentication and permission details.
 type User struct {
 	Username    string              // Username for authentication
-	Password    string              // Plaintext password
+	Password    string              // bcrypt hash ($2a$/$2b$/$2y$) or plaintext
 	PublicKeys  []string            // Authorized public keys
 	HomeDir     string              // User's home directory
 	Permissions map[string][]string // path -> permissions (read, write, list, etc.)

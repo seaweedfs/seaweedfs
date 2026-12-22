@@ -10,14 +10,16 @@ import (
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/crypto/ssh"
 )
 
 // FileStore implements Store using a JSON file
 type FileStore struct {
-	filePath string
-	users    map[string]*User
-	mu       sync.RWMutex
+	filePath  string
+	users     map[string]*User
+	hasBcrypt bool
+	mu        sync.RWMutex
 }
 
 // Store defines the interface for user storage and retrieval
@@ -134,8 +136,19 @@ func (s *FileStore) loadUsers() error {
 		s.users[user.Username] = user
 
 	}
+	s.refreshHasBcryptLocked()
 
 	return nil
+}
+
+func (s *FileStore) refreshHasBcryptLocked() {
+	s.hasBcrypt = false
+	for _, u := range s.users {
+		if looksLikeBcryptHash(u.Password) {
+			s.hasBcrypt = true
+			return
+		}
+	}
 }
 
 // usernameUid picks an id in NewUser's range that stays the same across loads
@@ -192,18 +205,19 @@ func (s *FileStore) GetUser(username string) (*User, error) {
 
 // ValidatePassword checks if the password is valid for the user
 func (s *FileStore) ValidatePassword(username string, password []byte) bool {
-	user, err := s.GetUser(username)
-	if err != nil {
+	s.mu.RLock()
+	user, ok := s.users[username]
+	hasBcrypt := s.hasBcrypt
+	s.mu.RUnlock()
+
+	if !ok || len(user.Password) == 0 || len(password) == 0 {
+		if hasBcrypt && len(password) > 0 {
+			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, password)
+		}
 		return false
 	}
 
-	// An empty stored or supplied password is never a match: a public-key-only
-	// user has no password, and equal-length zero slices would otherwise compare equal.
-	if len(user.Password) == 0 || len(password) == 0 {
-		return false
-	}
-	// Compare plaintext password using constant time comparison for security
-	return subtle.ConstantTimeCompare([]byte(user.Password), password) == 1
+	return CheckPassword(user.Password, password)
 }
 
 // ValidatePublicKey checks if the public key is valid for the user
@@ -252,6 +266,7 @@ func (s *FileStore) GetUserPermissions(username string, path string) []string {
 func (s *FileStore) SaveUser(user *User) error {
 	s.mu.Lock()
 	s.users[user.Username] = user
+	s.refreshHasBcryptLocked()
 	s.mu.Unlock()
 
 	return s.saveUsers()
@@ -267,6 +282,7 @@ func (s *FileStore) DeleteUser(username string) error {
 	}
 
 	delete(s.users, username)
+	s.refreshHasBcryptLocked()
 	s.mu.Unlock()
 
 	return s.saveUsers()
@@ -306,6 +322,7 @@ func (s *FileStore) CreateUser(username, password string) (*User, error) {
 
 	// Save the user
 	s.users[username] = user
+	s.refreshHasBcryptLocked()
 	if err := s.saveUsers(); err != nil {
 		return nil, err
 	}
