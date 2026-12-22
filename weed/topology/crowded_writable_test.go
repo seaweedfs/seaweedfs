@@ -164,3 +164,14 @@ func TestAssignGrowsOnceNoUncrowdedWritableIsLeft(t *testing.T) {
 		})
 	}
 }
+
+// While a grow is pending the assign could not queue another, so it skips the
+// layout and topology scans that decide one.
+func TestAssignAsksNoGrowthWhileOneIsPending(t *testing.T) {
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":8500, "replication":"000"}], "limit":10}}}}`, 10000)
+	vl.AddGrowRequestIfAbsent()
+	option := &VolumeGrowOption{ReplicaPlacement: vl.rp}
+	if _, _, _, shouldGrow, err := topo.PickForWrite(1, option, vl, 600); err != nil || shouldGrow {
+		t.Errorf("shouldGrow = %v, err = %v; want false with a grow pending", shouldGrow, err)
+	}
+}
