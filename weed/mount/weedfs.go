@@ -1482,6 +1482,12 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		if fh.holdsAnotherFileThan(invalidation) {
 			return
 		}
+		// The hard-linked file the rename moved is open at the target, so
+		// what this handle holds at the source is another file.
+		if invalidation.RenamedTo != "" && !bytes.Equal(fh.baseEntry.Load().GetHardLinkId(), invalidation.HardLinkId) &&
+			wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) {
+			return
+		}
 	} else if wfs.ownEvent(invalidation) && fh.holdsLaterFileThan(invalidation) {
 		return
 	}

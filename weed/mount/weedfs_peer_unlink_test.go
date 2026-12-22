@@ -121,36 +121,46 @@ func TestPeerUnlinkEventAfterFlushDropsKernelLookup(t *testing.T) {
 // Another mount renames the name the open handle publishes through to a third
 // name and puts a new file at the old one. A flush before the rename's event
 // moved the handle to the file's other name, and lookups here then found the
-// open file at the third name and the new file at the old one. The late event
-// leaves both: the open file is not taken for one the rename destroyed.
+// open file at the third name and the new file at the old one, which may be
+// open too. The late event leaves both: the open file is not taken for one the
+// rename destroyed, and the new file stays at its name.
 func TestLateRenameEventKeepsOpenHardLinkAtTarget(t *testing.T) {
-	wfs, fake, fh, inode := openLinkTestFile(t)
-	linkInRoot(t, wfs, inode, "final")
-	renamed := fake.stored("tmp")
-	removal := peerDelete(t, fake, "tmp")
-	if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
-		t.Fatalf("flush: %v", code)
-	}
-	wfs.inodeToPath.AddPath(inode, "/moved")
-	replacement := wfs.inodeToPath.Lookup("/tmp", 5, false, false, 0, true)
+	for name, openNew := range map[string]bool{"new file looked up": false, "new file open": true} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			renamed := fake.stored("tmp")
+			removal := peerDelete(t, fake, "tmp")
+			if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+				t.Fatalf("flush: %v", code)
+			}
+			wfs.inodeToPath.AddPath(inode, "/moved")
+			replacement := wfs.inodeToPath.Lookup("/tmp", 5, false, false, 0, true)
+			if openNew {
+				newFile := &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{FileMode: 0o600, Crtime: 5, Mtime: 5}}
+				other, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, replacement, newFile, removal.TsNs+1, 0)
+				t.Cleanup(func() { other.dirtyPages.Destroy() })
+			}
 
-	moved := proto.Clone(renamed).(*filer_pb.Entry)
-	moved.Name = "moved"
-	deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: removal.TsNs,
-		EventNotification: &filer_pb.EventNotification{OldEntry: renamed, NewEntry: moved, NewParentPath: "/"}})
-	if fh.isDeleted {
-		t.Fatal("the late rename event marked the open file's handle replaced")
+			moved := proto.Clone(renamed).(*filer_pb.Entry)
+			moved.Name = "moved"
+			deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: removal.TsNs,
+				EventNotification: &filer_pb.EventNotification{OldEntry: renamed, NewEntry: moved, NewParentPath: "/"}})
+			if fh.isDeleted {
+				t.Fatal("the late rename event marked the open file's handle replaced")
+			}
+			if got, _ := wfs.inodeToPath.GetInode("/moved"); got != inode {
+				t.Fatalf("/moved resolves to inode %d, want the open file's %d", got, inode)
+			}
+			if got, _ := wfs.inodeToPath.GetInode("/tmp"); got != replacement {
+				t.Fatalf("/tmp resolves to inode %d, want the new file's %d", got, replacement)
+			}
+			if code := appendAndFlush(t, wfs, fh, 3); code != fuse.OK {
+				t.Fatalf("flush after the late event: %v", code)
+			}
+			wantStored(t, fake, "final", 3, 1)
+		})
 	}
-	if got, _ := wfs.inodeToPath.GetInode("/moved"); got != inode {
-		t.Fatalf("/moved resolves to inode %d, want the open file's %d", got, inode)
-	}
-	if got, _ := wfs.inodeToPath.GetInode("/tmp"); got != replacement {
-		t.Fatalf("/tmp resolves to inode %d, want the new file's %d", got, replacement)
-	}
-	if code := appendAndFlush(t, wfs, fh, 3); code != fuse.OK {
-		t.Fatalf("flush after the late event: %v", code)
-	}
-	wantStored(t, fake, "final", 3, 1)
 }
 
 // The kernel opens the closed file by its nodeid after another mount removed
