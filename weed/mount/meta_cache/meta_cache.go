@@ -1803,11 +1803,17 @@ func (mc *MetaCache) abortDirectoryBuildNow(dirPath util.FullPath) error {
 // unless the store refused an answer. Both under one hold of the lock: a lookup
 // answered meanwhile finds the directory either building or cached, and its
 // answer kept either way.
-func (mc *MetaCache) publishDirectoryBuild(ctx context.Context, dirPath util.FullPath) error {
+//
+// A listing without a snapshot does not order the answers, and they are dropped:
+// a name it does not have can have been removed since the filer answered.
+func (mc *MetaCache) publishDirectoryBuild(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64) error {
 	mc.Lock()
 	defer mc.Unlock()
 	answers := mc.buildLookupAnswers[dirPath]
 	delete(mc.buildLookupAnswers, dirPath)
+	if snapshotTsNs == 0 {
+		answers = nil
+	}
 	for _, answer := range answers {
 		if _, _, err := mc.cacheLookupAnswerLocked(ctx, dirPath, answer); err != nil {
 			return err
@@ -1891,7 +1897,7 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		state.bufferedEvents[i] = applied
 	}
 
-	if err := mc.publishDirectoryBuild(ctx, dirPath); err != nil {
+	if err := mc.publishDirectoryBuild(ctx, dirPath, snapshotTsNs); err != nil {
 		return err
 	}
 

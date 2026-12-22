@@ -153,6 +153,29 @@ func TestCacheLookupAnswerWaitsForABuildAndGoesWithItsAbort(t *testing.T) {
 	}
 }
 
+// A name was removed after the filer answered a lookup of it, and before a build
+// whose listing comes without a snapshot. The listing does not have the name,
+// and nothing says that it is the later of the two.
+func TestCacheLookupAnswerGoesWithAListingWithoutASnapshot(t *testing.T) {
+	mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
+	defer mc.Shutdown()
+	ctx := context.Background()
+
+	if err := mc.BeginDirectoryBuild(ctx, "/dir"); err != nil {
+		t.Fatalf("begin build: %v", err)
+	}
+	mc.CacheLookupAnswer(ctx, "/dir", lookupAnswer("f", 60, 200, 8))
+	if err := mc.CompleteDirectoryBuild(ctx, "/dir", 0, nil); err != nil {
+		t.Fatalf("complete build: %v", err)
+	}
+	if entry, _, err := mc.FindEntry(ctx, "/dir/f"); err != filer_pb.ErrNotFound {
+		t.Errorf("the removed name is back: %+v (%v)", entry, err)
+	}
+	if !cached["/dir"] || len(mc.buildLookupAnswers) != 0 {
+		t.Errorf("published %v, %d directories still hold answers", cached["/dir"], len(mc.buildLookupAnswers))
+	}
+}
+
 // linkedAnswer is the filer's entry for one name of a hard-linked file.
 func linkedAnswer(name string, commitTsNs int64, size uint64, links int32) *filer_pb.Entry {
 	answer := lookupAnswer(name, commitTsNs, size, 7)
