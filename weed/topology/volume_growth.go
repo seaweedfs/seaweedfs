@@ -37,7 +37,10 @@ type VolumeGrowRequest struct {
 }
 
 func (vg *VolumeGrowRequest) Equals(req *VolumeGrowRequest) bool {
-	return reflect.DeepEqual(vg.Option, req.Option) && vg.Count == req.Count && vg.Force == req.Force
+	a, b := *vg.Option, *req.Option
+	a.collection, a.deletesSeen = nil, 0
+	b.collection, b.deletesSeen = nil, 0
+	return reflect.DeepEqual(a, b) && vg.Count == req.Count && vg.Force == req.Force
 }
 
 const DefaultReservationTimeout = 5 * time.Minute
