@@ -167,8 +167,8 @@ func TestTruncateWithoutAHandleRefusesAnObjectUncachedBeforeTheSave(t *testing.T
 
 	in := &fuse.SetAttrIn{}
 	in.NodeId, in.Valid, in.Size = 42, fuse.FATTR_SIZE, 6
-	if code := w.SetAttr(nil, in, &fuse.AttrOut{}); code == fuse.OK {
-		t.Fatal("the truncate was saved on the remote-only entry")
+	if code := w.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.Status(syscall.EAGAIN) {
+		t.Fatalf("truncate over the uncached object: %v, want EAGAIN", code)
 	}
 	peer.mu.Lock()
 	defer peer.mu.Unlock()
@@ -191,11 +191,14 @@ func TestFlushRefusesAnObjectUncachedAfterTheWrite(t *testing.T) {
 			peer.entry.CommitTsNs = peer.clock
 			uncached := proto.Clone(peer.entry).(*filer_pb.Entry)
 			peer.mu.Unlock()
-			if code := w.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle}); code == fuse.OK {
-				t.Fatal("the write was published over the uncached object")
+			if code := w.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle}); code != fuse.EIO {
+				t.Fatalf("flush over the uncached object: %v, want EIO", code)
 			}
 			peer.mu.Lock()
 			defer peer.mu.Unlock()
+			if peer.rejected == 0 {
+				t.Fatal("the flush failed before its conditional create")
+			}
 			if !proto.Equal(peer.entry, uncached) {
 				t.Fatalf("the uncached entry became %v", peer.entry)
 			}
