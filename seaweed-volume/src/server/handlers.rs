@@ -7986,7 +7986,8 @@ pub(crate) mod tests {
             s.concurrent_upload_limit = 10;
             s.inflight_upload_data_timeout = std::time::Duration::from_millis(50);
         }
-        state.inflight_upload_bytes.store(4 << 20, Ordering::Relaxed);
+        // At the limit, not over it, so only the size can refuse the forward.
+        state.inflight_upload_bytes.store(10, Ordering::Relaxed);
 
         let request = |uri: &str| {
             Request::builder()
@@ -8004,7 +8005,7 @@ pub(crate) mod tests {
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
             assert_eq!(
                 state.inflight_upload_bytes.load(Ordering::Relaxed),
-                4 << 20,
+                10,
                 "{uri}"
             );
         }
