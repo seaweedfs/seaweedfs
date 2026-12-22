@@ -727,32 +727,47 @@ func (ev *EcVolume) LayoutRecorded() bool {
 	return ev.layoutRecorded
 }
 
-// PreferRecordedLayout picks which of two EcVolumes of one volume id decides
-// how its shards are read. A recorded layout wins over the build defaults, and
-// two recorded layouts that disagree are refused: either one reads the other's
+// PreferRecordedLayout picks, from the EcVolumes one server mounts for a
+// volume id, the one whose layout its shards are read with, and the encode-time
+// dat size any of them records. A recorded layout wins over the build defaults.
+// Records that disagree on the layout, the dat size or the encode run are
+// refused: they come from different encodes, and either one reads the other's
 // shards at the wrong offsets.
-func PreferRecordedLayout(current, candidate *EcVolume) (*EcVolume, error) {
-	if current == nil {
-		return candidate, nil
+func PreferRecordedLayout(evs []*EcVolume) (layout *EcVolume, datFileSize int64, err error) {
+	var sized, run *EcVolume
+	for _, ev := range evs {
+		if layout == nil || ev.layoutRecorded && !layout.layoutRecorded {
+			layout = ev
+		}
+		if sized == nil && ev.datFileSize > 0 {
+			sized = ev
+		}
+		if run == nil && ev.EncodeTsNs != 0 {
+			run = ev
+		}
 	}
-	if !candidate.layoutRecorded {
-		return current, nil
+	for _, ev := range evs {
+		var other *EcVolume
+		switch {
+		case ev.layoutRecorded && (ev.ECContext.DataShards != layout.ECContext.DataShards ||
+			ev.ECContext.ParityShards != layout.ECContext.ParityShards || ev.ECContext.BlockSize != layout.ECContext.BlockSize):
+			other = layout
+		case ev.datFileSize > 0 && ev.datFileSize != sized.datFileSize:
+			other = sized
+		case ev.EncodeTsNs != 0 && ev.EncodeTsNs != run.EncodeTsNs:
+			other = run
+		}
+		if other != nil {
+			a, b := other.ECContext, ev.ECContext
+			return nil, 0, fmt.Errorf("ec volume %d: %s records %d+%d block size %d dat size %d encode %d, but %s records %d+%d block size %d dat size %d encode %d",
+				ev.VolumeId, other.DataBaseFileName(), a.DataShards, a.ParityShards, a.BlockSize, other.datFileSize, other.EncodeTsNs,
+				ev.DataBaseFileName(), b.DataShards, b.ParityShards, b.BlockSize, ev.datFileSize, ev.EncodeTsNs)
+		}
 	}
-	if !current.layoutRecorded {
-		return candidate, nil
+	if sized != nil {
+		datFileSize = sized.datFileSize
 	}
-	a, b := current.ECContext, candidate.ECContext
-	if a.DataShards != b.DataShards || a.ParityShards != b.ParityShards || a.BlockSize != b.BlockSize ||
-		(current.datFileSize > 0 && candidate.datFileSize > 0 && current.datFileSize != candidate.datFileSize) ||
-		(current.EncodeTsNs != 0 && candidate.EncodeTsNs != 0 && current.EncodeTsNs != candidate.EncodeTsNs) {
-		return nil, fmt.Errorf("ec volume %d: %s records %d+%d block size %d dat size %d encode %d, but %s records %d+%d block size %d dat size %d encode %d",
-			current.VolumeId, current.DataBaseFileName(), a.DataShards, a.ParityShards, a.BlockSize, current.datFileSize, current.EncodeTsNs,
-			candidate.DataBaseFileName(), b.DataShards, b.ParityShards, b.BlockSize, candidate.datFileSize, candidate.EncodeTsNs)
-	}
-	if current.datFileSize == 0 && candidate.datFileSize > 0 {
-		return candidate, nil
-	}
-	return current, nil
+	return layout, datFileSize, nil
 }
 
 // encodedShardSize is the length every shard of this encode has, derived from

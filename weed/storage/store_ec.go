@@ -613,16 +613,15 @@ func (s *Store) CollectEcShards(vid needle.VolumeId, shardFileNames []string) (e
 }
 
 // EcLayoutVolume returns the EcVolume of vid whose layout the shards on this
-// server are read with; see PreferRecordedLayout.
-func (s *Store) EcLayoutVolume(vid needle.VolumeId) (layout *erasure_coding.EcVolume, err error) {
+// server are read with, and the encode-time dat size; see PreferRecordedLayout.
+func (s *Store) EcLayoutVolume(vid needle.VolumeId) (*erasure_coding.EcVolume, int64, error) {
+	var evs []*erasure_coding.EcVolume
 	for _, location := range s.Locations {
 		if ev, found := location.FindEcVolume(vid); found {
-			if layout, err = erasure_coding.PreferRecordedLayout(layout, ev); err != nil {
-				return nil, err
-			}
+			evs = append(evs, ev)
 		}
 	}
-	return layout, nil
+	return erasure_coding.PreferRecordedLayout(evs)
 }
 
 func (s *Store) DestroyEcVolume(vid needle.VolumeId) {

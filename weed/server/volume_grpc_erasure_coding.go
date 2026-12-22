@@ -1528,7 +1528,7 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 	}
 	// The index and journal stay v's: deletes collected from other servers
 	// were merged there. The shard layout comes from a disk that records it.
-	layout, err := vs.store.EcLayoutVolume(needle.VolumeId(req.VolumeId))
+	layout, encodedDatFileSize, err := vs.store.EcLayoutVolume(needle.VolumeId(req.VolumeId))
 	if err != nil {
 		return nil, err
 	}
@@ -1645,7 +1645,7 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 	// boundary, so the layout must not be derived from datFileSize. WriteDatFile
 	// infers the layout from the shard size when .vif does not record it.
 	// write .dat file from .ec00 ~ .ec09 files
-	if err := erasure_coding.WriteDatFile(dataBaseFileName, datFileSize, layout.DatFileSize(), shardFileNames, layout.ECContext.LargeBlockSize(), layout.ECContext.SmallBlockSize()); err != nil {
+	if err := erasure_coding.WriteDatFile(dataBaseFileName, datFileSize, encodedDatFileSize, shardFileNames, layout.ECContext.LargeBlockSize(), layout.ECContext.SmallBlockSize()); err != nil {
 		return nil, fmt.Errorf("WriteDatFile %s: %v", dataBaseFileName, err)
 	}
 
