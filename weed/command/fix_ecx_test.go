@@ -365,35 +365,6 @@ func TestFixEcxFromShardsInDirCollection(t *testing.T) {
 	}
 }
 
-// TestFixEcxFromShardsInDirWithoutShard0: a volume that lost .ec00 is still
-// found by its other shards.
-func TestFixEcxFromShardsInDirWithoutShard0(t *testing.T) {
-	*fixIgnoreError = true
-	t.Cleanup(func() { *fixIgnoreError = false })
-
-	dir := t.TempDir()
-	base, canonical, _, _ := buildAndEncodeTestEcVolume(t, dir, "8", 12, 200)
-	for _, ext := range []string{".ecx", ".ec00"} {
-		if err := os.Remove(base + ext); err != nil {
-			t.Fatal(err)
-		}
-	}
-	files, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !fixEcxFromShardsInDir(dir, files) {
-		t.Fatal("fixEcxFromShardsInDir failed")
-	}
-	recovered, err := os.ReadFile(base + ".ecx")
-	if err != nil {
-		t.Fatalf(".ecx not rebuilt: %v", err)
-	}
-	if !bytes.Equal(canonical, recovered) {
-		t.Fatalf(".ecx mismatch: canonical %d bytes, recovered %d bytes", len(canonical), len(recovered))
-	}
-}
-
 // TestFixEcxFromShardsInDirBadName: with -ignoreError, a shard whose name has
 // no volume id fails the run's status but not the other volumes.
 func TestFixEcxFromShardsInDirBadName(t *testing.T) {
@@ -403,7 +374,7 @@ func TestFixEcxFromShardsInDirBadName(t *testing.T) {
 	commandExitStatus = 0
 
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "1_x.ec01"), []byte("x"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "1_x.ec00"), []byte("x"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	base, _, _, _ := buildAndEncodeTestEcVolume(t, dir, "2", 12, 200)

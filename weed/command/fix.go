@@ -215,17 +215,16 @@ func selectVolumeFile(name, ext, collection string, volumeId int64) (vf volumeFi
 	return vf, true, nil
 }
 
-// fixEcxFromShardsInDir finds EC volumes in files (identified by any of their
-// .ec## shards) and regenerates the .ecx (and .vif when missing) for each,
+// fixEcxFromShardsInDir finds EC volumes in files (identified by their .ec00
+// data shard) and regenerates the .ecx (and .vif when missing) for each,
 // honoring the -collection and -volumeId filters.
 func fixEcxFromShardsInDir(basePath string, files []fs.DirEntry) bool {
-	seen := make(map[string]bool)
+	const shard0Ext = ".ec00"
 	for _, file := range files {
-		baseFileName, ok := ecShardBaseFileName(file.Name())
-		if !ok || seen[baseFileName] {
+		if !strings.HasSuffix(file.Name(), shard0Ext) {
 			continue
 		}
-		seen[baseFileName] = true
+		baseFileName := file.Name()[:len(file.Name())-len(shard0Ext)]
 		collection, volumeIdStr := splitVolumeFileName(baseFileName)
 		if *fixVolumeCollection != "" && collection != *fixVolumeCollection {
 			continue
@@ -245,16 +244,6 @@ func fixEcxFromShardsInDir(basePath string, files []fs.DirEntry) bool {
 		doFixEcxFromShards(basePath, baseFileName, collection, volumeId)
 	}
 	return true
-}
-
-// ecShardBaseFileName returns the base name of an .ec## shard file.
-func ecShardBaseFileName(name string) (string, bool) {
-	ext := path.Ext(name)
-	shardId, err := strconv.Atoi(strings.TrimPrefix(ext, ".ec"))
-	if err != nil || shardId < 0 || shardId >= erasure_coding.MaxShardCount || ext != erasure_coding.ToExt(shardId) {
-		return "", false
-	}
-	return name[:len(name)-len(ext)], true
 }
 
 func SaveToIdx(scaner *VolumeFileScanner4Fix, idxName string) (ret error) {
