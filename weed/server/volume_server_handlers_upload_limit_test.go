@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
 )
 
@@ -202,6 +203,8 @@ func TestUploadLimitCountsGatewayHolderWrites(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 }
 
+// A forward is admitted at once while the uploads in flight are within the
+// limit, even when its own size takes them past it.
 func TestUploadLimitLetsPrimaryForwardsThrough(t *testing.T) {
 	vs := newUploadLimitVolumeServer(10, 10, 5*time.Second)
 	r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef?type=replicate", 4)
@@ -214,6 +217,46 @@ func TestUploadLimitLetsPrimaryForwardsThrough(t *testing.T) {
 	require.Less(t, time.Since(start), time.Second)
 	require.Equal(t, int64(4), charged)
 	require.Equal(t, int64(14), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+}
+
+// A forward that comes while the uploads in flight are already over the limit
+// is refused at once with 503 and Retry-After, without waiting for budget and
+// without its body being read, so its primary fails the write instead of
+// waiting on this server.
+func TestUploadLimitRefusesAForwardOverTheLimitAtOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		size      int64
+		wantClose bool
+	}{
+		{name: "small body keeps the connection", size: 4, wantClose: false},
+		{name: "large body closes the connection", size: 1 << 20, wantClose: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := newUploadLimitVolumeServer(10, 11, 5*time.Second)
+			r, body := uploadRequest(context.Background(), "/1,0123456789abcdef?type=replicate", tc.size)
+			w := httptest.NewRecorder()
+			refusals := stats.VolumeServerHandlerCounter.WithLabelValues(stats.UploadLimitCond)
+			baseline := testutil.ToFloat64(refusals)
+
+			start := time.Now()
+			ok, _ := admitUpload(vs, w, r)
+
+			require.False(t, ok)
+			require.Less(t, time.Since(start), time.Second, "a forward must not wait for budget")
+			require.Equal(t, http.StatusServiceUnavailable, w.Code)
+			require.Equal(t, "1", w.Header().Get("Retry-After"))
+			if tc.wantClose {
+				require.Equal(t, "close", w.Header().Get("Connection"))
+			} else {
+				require.Empty(t, w.Header().Get("Connection"))
+			}
+			require.Empty(t, w.Header().Get(util_http.WriteOutcomeHeader))
+			require.Zero(t, body.read.Load(), "a refused forward must not read the body")
+			require.Equal(t, int64(11), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+			require.Equal(t, baseline+1, testutil.ToFloat64(refusals))
+		})
+	}
 }
 
 // newCopyChargeVolumeServer returns an upload-limited volume server holding
@@ -229,7 +272,8 @@ func newCopyChargeVolumeServer(t *testing.T, limit int64, timeout time.Duration)
 }
 
 // A client write to a replicated volume is forwarded to the other copies,
-// which never refuse a forward, so it reserves its length once per copy here.
+// which admit a forward without waiting, so it reserves its length once per
+// copy here.
 // The forward itself, a gateway's fan-out write, a write to a single-copy
 // volume or to a volume held elsewhere, and an unknown length are charged as
 // before; whatever was reserved is given back in full.
@@ -298,23 +342,36 @@ func TestUploadLimitHoldsASecondForwardedWriteBack(t *testing.T) {
 }
 
 // A client write whose copy-scaled length would pass the limit is charged
-// the limit, not more: it is admitted on an idle server either way, and a
-// replica forward that comes while it is held is still counted, not refused.
+// the limit, not more: it is admitted on an idle server, and the counter sits
+// at the limit rather than over it, so a replica forward that comes while it
+// is held is still admitted. A second forward, which finds the counter over
+// the limit, is refused at once.
 func TestUploadLimitKeepsRoomForForwardsUnderAnOversizedWrite(t *testing.T) {
 	const size = 4 << 10
-	vs := newCopyChargeVolumeServer(t, 3*size, 50*time.Millisecond)
-	huge, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", math.MaxInt64/2+1)
-	ok, hugeCharge := admitUpload(vs, httptest.NewRecorder(), huge)
+	vs := newCopyChargeVolumeServer(t, 3*size, 5*time.Second)
+	oversized, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", 2*size)
+	ok, oversizedCharge := admitUpload(vs, httptest.NewRecorder(), oversized)
 	require.True(t, ok)
-	require.Equal(t, int64(math.MaxInt64/2+1), hugeCharge)
+	require.Equal(t, int64(3*size), oversizedCharge)
 
 	forward, _ := uploadRequest(context.Background(), "/2,0123456789abcdef?type=replicate", size)
 	ok, forwardCharge := admitUpload(vs, httptest.NewRecorder(), forward)
 	require.True(t, ok)
 	require.Equal(t, int64(size), forwardCharge)
+	require.Equal(t, int64(4*size), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+
+	second, body := uploadRequest(context.Background(), "/2,0123456789abcdef?type=replicate", size)
+	w := httptest.NewRecorder()
+	start := time.Now()
+	ok, _ = admitUpload(vs, w, second)
+	require.False(t, ok)
+	require.Less(t, time.Since(start), time.Second)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	require.Zero(t, body.read.Load())
+	require.Equal(t, int64(4*size), atomic.LoadInt64(&vs.inFlightUploadDataSize))
 
 	vs.releaseUploadSlot(forwardCharge)
-	vs.releaseUploadSlot(hugeCharge)
+	vs.releaseUploadSlot(oversizedCharge)
 	require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
 }
 
