@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -186,15 +187,20 @@ func TestRefusedFolderDeleteFreesTheChunksOfAFolderMadeAgain(t *testing.T) {
 		madeAgain    bool // by the writer of the entry
 		putBack      bool // by another delete of the folder
 		deleteChunks bool
+		fsync        bool
 		freed        map[string]bool
 	}{
-		{"made again by the writer", true, false, true, map[string]bool{marker: true}},
-		{"made again by the writer, data to be kept", true, false, false, map[string]bool{}},
-		{"put back by another delete", false, true, true, map[string]bool{}},
-		{"put back by this delete", false, false, true, map[string]bool{}},
+		{"made again by the writer", true, false, true, false, map[string]bool{marker: true}},
+		{"made again by the writer, under an fsync rule", true, false, true, true, map[string]bool{marker: true}},
+		{"made again by the writer, data to be kept", true, false, false, false, map[string]bool{}},
+		{"put back by another delete", false, true, true, false, map[string]bool{}},
+		{"put back by this delete", false, false, true, false, map[string]bool{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, store := newFilerOnListedStore(t)
+			if tc.fsync {
+				require.NoError(t, f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: string(racedFolder), Fsync: proto.Bool(true)}))
+			}
 			folder := store.getEntry(string(racedFolder)).ShallowClone()
 			folder.Chunks = []*filer_pb.FileChunk{{FileId: marker, Size: 4}}
 			store.put(t, folder)
@@ -212,6 +218,7 @@ func TestRefusedFolderDeleteFreesTheChunksOfAFolderMadeAgain(t *testing.T) {
 
 			require.ErrorIs(t, err, ErrNonEmptyFolder)
 			require.Equal(t, tc.freed, pendingDeletionIds(f))
+			require.Equal(t, tc.fsync, len(f.fsyncDeletionIds([]string{marker})) == 1)
 			require.Equal(t, tc.madeAgain, len(store.getEntry(string(racedFolder)).GetChunks()) == 0)
 		})
 	}
