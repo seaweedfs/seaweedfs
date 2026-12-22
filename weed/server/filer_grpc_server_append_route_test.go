@@ -127,6 +127,29 @@ func TestAppendToEntryOnNonOwnerChecksItsOwnCopy(t *testing.T) {
 	require.Empty(t, got.GetChunks(), "the owner appended to the file the other filer replaced")
 }
 
+// A receiving filer that cannot read its copy cannot check the conditions on
+// it: the append is not sent on to the owner.
+func TestAppendToEntryOnNonOwnerStopsWhenItsLookupFails(t *testing.T) {
+	owner, other, ownerStore, otherStore := newOwnStoreFilers(t)
+	p := util.FullPath(ownerPath(t, owner, other))
+	dir, name := p.DirAndName()
+	ctx := context.Background()
+	require.NoError(t, ownerStore.InsertEntry(ctx, newFileEntry(string(p), 7)))
+	otherStore.findErr = status.Error(codes.NotFound, "store connection lost")
+
+	_, err := other.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{
+		Directory:     dir,
+		EntryName:     name,
+		Chunks:        []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}},
+		MustExist:     true,
+		ExpectedInode: 7,
+	})
+	require.Equal(t, codes.Aborted, status.Code(err), "%v", err)
+	got, err := ownerStore.FindEntry(ctx, p)
+	require.NoError(t, err)
+	require.Empty(t, got.GetChunks(), "the owner appended without the receiving filer's check")
+}
+
 // refusedAppendFilers gives A an entry it routes to B, which keeps its own
 // store and gives the entry back to A until its cooling-off window closes.
 func refusedAppendFilers(t *testing.T) (*twoFilers, *filer_pb.AppendToEntryRequest) {

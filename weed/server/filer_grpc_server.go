@@ -1935,6 +1935,9 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 			if refused := appendConditionRefusal(req, fullpath, entry, findErr); refused != nil {
 				return nil, refused.st.Err()
 			}
+			if findErr != nil && findErr != filer_pb.ErrNotFound {
+				return nil, appendOutcomeUnknown(req, findErr)
+			}
 		}
 		if resp, handled, err := fs.forwardAppendToEntry(ctx, req, key); handled {
 			return resp, err
@@ -1955,10 +1958,19 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	if errors.As(err, &refused) {
 		return nil, refused.st.Err()
 	}
-	if c := status.Code(err); conditions && (c == codes.NotFound || c == codes.FailedPrecondition) {
-		return nil, status.Errorf(codes.Aborted, "append to %s/%s: %v", req.GetDirectory(), req.GetEntryName(), err)
+	if conditions {
+		return nil, appendOutcomeUnknown(req, err)
 	}
 	return resp, err
+}
+
+// appendOutcomeUnknown reports an error of a conditional append that carries a
+// refused condition's code as Aborted.
+func appendOutcomeUnknown(req *filer_pb.AppendToEntryRequest, err error) error {
+	if c := status.Code(err); c == codes.NotFound || c == codes.FailedPrecondition {
+		return status.Errorf(codes.Aborted, "append to %s/%s: %v", req.GetDirectory(), req.GetEntryName(), err)
+	}
+	return err
 }
 
 func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, key string) (*filer_pb.AppendToEntryResponse, error) {
