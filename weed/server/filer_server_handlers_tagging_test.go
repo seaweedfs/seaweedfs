@@ -79,3 +79,23 @@ func TestTaggingRefusesWriteOnceEntry(t *testing.T) {
 		}
 	}
 }
+
+// /dir/dst.txt still holds the file as it was before a write through its other
+// name. A tag set after the shared record could not be read must not write that
+// version back, with the chunks of the newer one deleted as replaced.
+func TestTaggingKeepsANewerVersionItCouldNotRead(t *testing.T) {
+	server, f, store, _ := hardLinkChunkServer(t, 2)
+	store.entries["/dir/dst.txt"].Chunks = []*filer_pb.FileChunk{written(writtenChunk, 1)}
+	store.kvGetErrs = 1
+
+	r := httptest.NewRequest(http.MethodPut, "/dir/dst.txt?tagging", nil)
+	r.Header.Set("Seaweed-Album", "2027")
+	rec := httptest.NewRecorder()
+	server.PutTaggingHandler(rec, r)
+
+	if rec.Code < http.StatusBadRequest {
+		t.Errorf("PUT ?tagging = %d after a failed read", rec.Code)
+	}
+	checkDeletions(t, f)
+	checkOtherLink(t, f, replacedChunk, 2)
+}

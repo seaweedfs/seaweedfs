@@ -178,13 +178,22 @@ func TestCreateEntryOverHardLinkKeepsSharedChunkItCovers(t *testing.T) {
 	checkOtherLink(t, f, replacedChunk, 1)
 }
 
-// The lookup of dst.txt fails to read the shared record, so the replaced
-// entry is the name's own row, which has no chunks.
+// The lookup of dst.txt fails to read the shared record: the create is refused
+// with nothing changed, and goes through once the record can be read.
 func TestCreateEntryOverHardLinkKeepsSharedChunkItCoversAfterFailedLookup(t *testing.T) {
 	server, f, store, _ := hardLinkChunkServer(t, 2)
 	store.kvGetErrs = 1
-	createDst(t, server, dstEntry(nil, 0, written(replacedChunk, 1), written(writtenChunk, 2)))
+	resp, err := server.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+		Directory: "/dir", SkipCheckParentDirectory: true,
+		Entry: dstEntry(nil, 0, written(replacedChunk, 1), written(writtenChunk, 2)),
+	})
+	if err == nil && resp.Error == "" {
+		t.Fatal("CreateEntry replaced a name whose hard link record was not read")
+	}
+	checkDeletions(t, f)
+	checkOtherLink(t, f, replacedChunk, 2)
 
+	createDst(t, server, dstEntry(nil, 0, written(replacedChunk, 1), written(writtenChunk, 2)))
 	checkDeletions(t, f)
 	checkOtherLink(t, f, replacedChunk, 1)
 }

@@ -329,7 +329,9 @@ func (fsw *FilerStoreWrapper) FindEntry(ctx context.Context, fp util.FullPath) (
 		return nil, err
 	}
 
-	fsw.maybeReadHardLink(ctx, entry)
+	if linkErr := fsw.maybeReadHardLink(ctx, entry); errors.Is(linkErr, errHardLinkUnread) {
+		return nil, linkErr
+	}
 
 	filer_pb.AfterEntryDeserialization(entry.GetChunks())
 	return
