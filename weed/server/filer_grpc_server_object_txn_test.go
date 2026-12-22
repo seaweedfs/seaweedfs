@@ -721,15 +721,13 @@ func TestObjectTransactionVersionDeleteWaitsForVersionUpdate(t *testing.T) {
 
 	var first atomic.Bool
 	var deleteResp *filer_pb.ObjectTransactionResponse
-	var deleteErr error
-	deleteDone := make(chan struct{})
+	var call racingCall
 	store.afterFind = func(p util.FullPath) {
 		if p != versionPath || !first.CompareAndSwap(false, true) {
 			return
 		}
-		go func() {
-			defer close(deleteDone)
-			deleteResp, deleteErr = fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+		call.start(t, func() (err error) {
+			deleteResp, err = fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
 				LockKey:      "/buckets/b/obj",
 				ConditionKey: versionPath,
 				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
@@ -739,11 +737,8 @@ func TestObjectTransactionVersionDeleteWaitsForVersionUpdate(t *testing.T) {
 					{Type: filer_pb.ObjectMutation_DELETE, Directory: "/buckets/b/obj.versions", Name: "v_c"},
 				},
 			})
-		}()
-		select {
-		case <-deleteDone:
-		case <-time.After(200 * time.Millisecond):
-		}
+			return err
+		})
 	}
 
 	_, err := fs.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
@@ -757,10 +752,10 @@ func TestObjectTransactionVersionDeleteWaitsForVersionUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateEntry: %v", err)
 	}
-	<-deleteDone
-	if deleteErr != nil {
-		t.Fatalf("ObjectTransaction: %v", deleteErr)
+	if call.landed {
+		t.Fatal("the delete finished while an update of its version was in flight")
 	}
+	call.finish(t)
 	if deleteResp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
 		t.Fatalf("the delete must check the legal hold written before it, got code=%v err=%q", deleteResp.ErrorCode, deleteResp.Error)
 	}
