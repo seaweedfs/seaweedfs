@@ -762,8 +762,22 @@ func (wfs *WFS) refreshOtherNames(ctx context.Context, inode uint64, removed *fi
 	}
 	lock := wfs.fhLockTable.AcquireLock("refreshOtherNames", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
-	if err := wfs.adoptStoredLink(ctx, fh, survivor, removed.HardLinkId); err != nil {
-		glog.V(1).Infof("%s removed: read %s again at the next flush: %v", path, survivor, err)
+	for {
+		if err := wfs.adoptStoredLink(ctx, fh, survivor, removed.HardLinkId); err != nil {
+			glog.V(1).Infof("%s removed: read %s again at the next flush: %v", path, survivor, err)
+			return
+		}
+		if fh.linkRefresh == nil || fh.isDeleted {
+			return
+		}
+		// A peer removed that name too, and this mount has not heard yet.
+		if !wfs.followSurvivingLink(fh, inode, survivor) {
+			fh.isDeleted = true
+			fh.deleteEpoch++
+			wfs.dropNameLease(fh)
+			return
+		}
+		survivor = fh.FullPath()
 	}
 }
 

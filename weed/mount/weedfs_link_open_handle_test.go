@@ -625,6 +625,16 @@ func TestRemovedOnlyNameStopsTheHandle(t *testing.T) {
 				t.Fatalf("flush after a peer's unlink: %v", code)
 			}
 		},
+		"other name gone, cache stale": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, fh *FileHandle) {
+			wfs.inodeToPath.MarkChildrenCached("/")
+			if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
+				t.Fatalf("cache /tmp: %v", err)
+			}
+			linkInRoot(t, wfs, fh.inode, "final")
+			if _, err := fake.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Name: "final"}); err != nil {
+				t.Fatalf("a peer's unlink: %v", err)
+			}
+		},
 	} {
 		for op, remove := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler){
 			"rename over": func(t *testing.T, wfs *WFS, fake *hardLinkFiler) { renameNewOver(t, wfs, fake, "tmp") },
