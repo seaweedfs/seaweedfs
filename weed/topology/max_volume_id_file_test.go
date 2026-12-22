@@ -204,3 +204,39 @@ func TestMaxVolumeIdFileFreezeInstantMoves(t *testing.T) {
 		t.Fatalf("restored freeze %t at %d, want true at 200", frozen, at)
 	}
 }
+
+func TestMaxVolumeIdFileRewriteAfterDirSyncFailure(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs directory permissions to fail the directory sync")
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "max_volume_id")
+	topo := NewTopology("topo", nil, 0, 5, false)
+	topo.SetMaxVolumeIdFile(file)
+	if err := topo.PersistMaxVolumeId(3); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without read permission the rename lands but the directory sync fails.
+	if err := os.Chmod(dir, 0300); err != nil {
+		t.Fatal(err)
+	}
+	topo.SetGrowthFrozen(true, 100, 0)
+	err := topo.PersistMaxVolumeId(3)
+	if chmodErr := os.Chmod(dir, 0700); chmodErr != nil {
+		t.Fatal(chmodErr)
+	}
+	if err == nil {
+		t.Fatal("expected the directory sync to fail")
+	}
+	topo.SetGrowthFrozen(false, 0, 100)
+	if err := topo.PersistMaxVolumeId(3); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := NewTopology("topo", nil, 0, 5, false)
+	restarted.SetMaxVolumeIdFile(file)
+	if frozen, at := restarted.GrowthFreezeState(); frozen || restarted.GetMaxVolumeId() != 3 {
+		t.Fatalf("restored freeze %t at %d, max volume id %d; want unfrozen at 3", frozen, at, restarted.GetMaxVolumeId())
+	}
+}
