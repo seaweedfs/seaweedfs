@@ -1225,7 +1225,9 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-		r.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOffset, endOffset))
+		if startOffset <= endOffset {
+			r.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOffset, endOffset))
+		}
 		glog.V(3).Infof("GetObject: part %d served as bytes=%d-%d", partNumber, startOffset, endOffset)
 	}
 
@@ -2976,8 +2978,10 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 			return
 		}
 		responseSize = endOffset - startOffset + 1
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", startOffset, endOffset, totalSize))
-		statusCode = http.StatusPartialContent
+		if responseSize > 0 {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", startOffset, endOffset, totalSize))
+			statusCode = http.StatusPartialContent
+		}
 		glog.V(3).Infof("HeadObject: part %d is bytes %d-%d/%d", partNumber, startOffset, endOffset, totalSize)
 	} else if r.Header.Get("Range") != "" {
 		// A ranged HEAD reports the range like GET does: 206 with its Content-Range and length
@@ -3570,20 +3574,17 @@ type rc struct {
 
 // getMultipartInfo retrieves multipart metadata for a given part number
 // Returns: (partsCount, partInfo, hasBoundaries)
-// - partsCount: total number of parts in the multipart object
+// - partsCount: total number of parts in the multipart object, 0 when the entry records none
 // - partInfo: boundary information for the requested part (nil if not found or not a multipart object)
 // - hasBoundaries: the entry carries part boundaries, so a nil partInfo means the object has no such part
 func (s3a *S3ApiServer) getMultipartInfo(entry *filer_pb.Entry, partNumber int) (int, *PartBoundaryInfo, bool) {
-	if entry == nil {
-		return 0, nil, false
-	}
-	if entry.Extended == nil {
+	if entry.GetExtended() == nil {
 		// Not a multipart object or no metadata
-		return len(entry.GetChunks()), nil, false
+		return 0, nil, false
 	}
 
 	// Try to get parts count from metadata
-	partsCount := len(entry.GetChunks()) // default fallback
+	partsCount := 0
 	if partsCountBytes, exists := entry.Extended[s3_constants.SeaweedFSMultipartPartsCount]; exists {
 		if count, err := strconv.Atoi(string(partsCountBytes)); err == nil && count > 0 {
 			partsCount = count
@@ -3599,6 +3600,9 @@ func (s3a *S3ApiServer) getMultipartInfo(entry *filer_pb.Entry, partNumber int) 
 	if err := json.Unmarshal(boundariesJSON, &boundaries); err != nil {
 		glog.Warningf("getMultipartInfo: failed to unmarshal part boundaries: %v", err)
 		return partsCount, nil, false
+	}
+	if partsCount == 0 {
+		partsCount = len(boundaries)
 	}
 	for i := range boundaries {
 		if boundaries[i].PartNumber == partNumber {
@@ -3626,19 +3630,27 @@ func requestedPartNumber(r *http.Request) int {
 
 // partByteRange resolves the inclusive byte range a partNumber request reads,
 // narrowed by a client Range within the part, and sets the parts count header.
+// An empty object has no bytes to read: the range ends before it starts.
 // The object ETag is kept as is, matching AWS.
 func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, partNumber int) (startOffset, endOffset int64, errCode s3err.ErrorCode) {
 	// Part numbers need not be consecutive, so an object that records its part
 	// boundaries is asked for the part itself rather than for a count.
 	partsCount, partInfo, hasBoundaries := s3a.getMultipartInfo(entry, partNumber)
-	if partInfo == nil && (hasBoundaries || partNumber > partsCount) {
+	if partInfo == nil && (hasBoundaries || partNumber > max(partsCount, 1)) {
 		glog.Warningf("partByteRange: object has no part %d, it has %d parts", partNumber, partsCount)
 		return 0, 0, s3err.ErrInvalidPartNumber
 	}
 
-	w.Header().Set(s3_constants.AmzMpPartsCount, strconv.Itoa(partsCount))
+	if partsCount > 0 {
+		w.Header().Set(s3_constants.AmzMpPartsCount, strconv.Itoa(partsCount))
+	}
 
-	if partInfo != nil {
+	if partsCount == 0 {
+		// An object that records no parts is a single one. Its chunks do not stand
+		// in for parts: they can overlap or be out of order, and inline or remote
+		// content has none.
+		startOffset, endOffset = 0, int64(filer.FileSize(entry))-1
+	} else if partInfo != nil {
 		var ok bool
 		startOffset, endOffset, ok = partRange(partInfo, entry.Chunks)
 		if !ok {
