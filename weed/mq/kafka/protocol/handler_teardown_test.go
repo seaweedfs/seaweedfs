@@ -11,18 +11,22 @@ import (
 )
 
 // unreadConn delivers one request, then reports end of input once the server is writing
-// a response that the peer never reads.
+// a response that the peer never reads, or once the test is done.
 type unreadConn struct {
 	net.Conn
 	request io.Reader
 	writing chan struct{}
+	done    chan struct{}
 	once    sync.Once
 }
 
 func (c *unreadConn) Read(p []byte) (int, error) {
 	n, err := c.request.Read(p)
 	if err == io.EOF {
-		<-c.writing
+		select {
+		case <-c.writing:
+		case <-c.done:
+		}
 	}
 	return n, err
 }
@@ -39,14 +43,28 @@ func TestHandleConnReturnsWhileAResponseWriteIsBlocked(t *testing.T) {
 		Conn:    server,
 		request: bytes.NewReader([]byte{0, 0, 0, 10, 0, 18, 0, 0, 0, 0, 0, 1, 0, 0}),
 		writing: make(chan struct{}),
+		done:    make(chan struct{}),
 	}
+	h := NewTestHandlerWithMock(&FastMockHandler{})
+	defer h.Close()
 
 	done := make(chan error, 1)
-	go func() { done <- NewTestHandlerWithMock(&FastMockHandler{}).HandleConn(context.Background(), conn) }()
+	go func() { done <- h.HandleConn(context.Background(), conn) }()
 
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("HandleConn: %v", err)
+		}
 	case <-time.After(DefaultTimeoutConfig().WriteTimeout + 10*time.Second):
+		close(conn.done)
+		client.Close()
+		<-done
 		t.Fatal("HandleConn did not return while its response write was blocked")
+	}
+	select {
+	case <-conn.writing:
+	default:
+		t.Fatal("HandleConn returned before it wrote a response")
 	}
 }
