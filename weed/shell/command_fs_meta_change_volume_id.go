@@ -149,6 +149,9 @@ func readMappingFromFile(filename string, mapping map[needle.VolumeId]needle.Vol
 		if errY != nil {
 			return errY
 		}
+		if x == 0 || y == 0 {
+			return fmt.Errorf("volume id can not be zero: %s", line)
+		}
 		mapping[needle.VolumeId(x)] = needle.VolumeId(y)
 	}
 	return nil
