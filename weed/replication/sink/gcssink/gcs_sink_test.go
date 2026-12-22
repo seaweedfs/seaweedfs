@@ -24,7 +24,9 @@ func TestDeleteEntry(t *testing.T) {
 		{name: "refused", status: http.StatusForbidden, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var requests []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests = append(requests, r.Method+" "+r.URL.EscapedPath())
 				w.WriteHeader(tc.status)
 			}))
 			defer server.Close()
@@ -39,6 +41,11 @@ func TestDeleteEntry(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+			object := "backup%2Fentry"
+			if tc.isDirectory {
+				object += "%2F"
+			}
+			require.Equal(t, []string{"DELETE /storage/v1/b/bucket/o/" + object}, requests)
 		})
 	}
 }
