@@ -163,6 +163,12 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	// update old file to hardlink mode
 	origHardLinkId := oldEntry.HardLinkId
 	origHardLinkCounter := oldEntry.HardLinkCounter
+	var sourceCondition *filer_pb.WriteCondition
+	if published != 0 {
+		// the name still holds the file that passed the check above
+		sourceCondition = ifEntryEqual(oldEntry)
+		wfs.mapPbIdFromLocalToFiler(sourceCondition.Clauses[0].ExpectedEntry)
+	}
 	if len(oldEntry.HardLinkId) == 0 {
 		oldEntry.HardLinkId = filer.NewHardLinkId()
 		oldEntry.HardLinkCounter = 1
@@ -216,6 +222,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		// may have linked the file since the entry was read, and the filer
 		// refuses the file a second id. The unary RPC carries that refusal in
 		// its status; over the stream the code is only recovered from text.
+		updateOldEntryRequest.Condition = sourceCondition
 		update := func() error {
 			var refused error
 			err := wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
@@ -243,10 +250,18 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			if published != 0 && getErr == nil && stored.GetAttributes().GetInode() != published {
 				return fuse.ENOENT
 			}
-			if getErr == nil && stored != nil && len(stored.HardLinkId) > 0 && stored.Attributes != nil {
-				glog.V(1).Infof("Link: %s is hard link %x already, not %x", oldEntryPath, stored.HardLinkId, oldEntry.HardLinkId)
+			if getErr == nil && stored != nil && (len(stored.HardLinkId) > 0 || published != 0) && stored.Attributes != nil {
+				if published != 0 {
+					updateOldEntryRequest.Condition = ifEntryEqual(stored)
+				}
 				// a rollback puts back what the file has now
 				origHardLinkId, origHardLinkCounter = stored.HardLinkId, stored.HardLinkCounter
+				if len(stored.HardLinkId) > 0 {
+					glog.V(1).Infof("Link: %s is hard link %x already, not %x", oldEntryPath, stored.HardLinkId, oldEntry.HardLinkId)
+				} else {
+					// changed since it was read, and still not linked
+					stored.HardLinkId, stored.HardLinkCounter = oldEntry.HardLinkId, 1
+				}
 				// both writes carry the file as stored now, not as first read
 				oldEntry = stored
 				oldEntry.HardLinkCounter++
@@ -396,6 +411,13 @@ func (wfs *WFS) applyLinkSourceUpdate(dir string, entry *filer_pb.Entry, resp *f
 		glog.Warningf("link %s: best-effort metadata apply failed: %v", util.NewFullPath(dir, entry.GetName()), err)
 		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
 	}
+}
+
+func ifEntryEqual(entry *filer_pb.Entry) *filer_pb.WriteCondition {
+	return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+		Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+		ExpectedEntry: proto.Clone(entry).(*filer_pb.Entry),
+	}}}
 }
 
 // rollbackLinkSource puts the source's link id and count back after the

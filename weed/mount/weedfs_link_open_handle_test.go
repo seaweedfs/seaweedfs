@@ -362,45 +362,72 @@ func TestLinkOfAFileReplacedOnceStored(t *testing.T) {
 	wantStored(t, fake, "tmp", 0, 0)
 }
 
-// peerLinkedFiler stores peer at the source name as the link's first update
-// arrives, and refuses that update as a filer refuses a second link id.
+// peerLinkedFiler has a peer change the source name as the link's first
+// update arrives. A filer refuses the file a second link id.
 type peerLinkedFiler struct {
 	*hardLinkFiler
-	peer *filer_pb.Entry
+	peer func(current *filer_pb.Entry) *filer_pb.Entry
 }
 
 func (s *peerLinkedFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	s.mu.Lock()
-	peer := s.peer
-	if peer != nil && len(r.Entry.HardLinkId) > 0 {
+	if peer := s.peer; peer != nil && len(r.Entry.HardLinkId) > 0 {
 		s.peer = nil
-		s.store(peer)
-		s.mu.Unlock()
-		return nil, status.Error(codes.FailedPrecondition, filer_pb.ErrPreconditionFailed.Error())
+		if stored := s.store(peer(s.resolve(r.Entry.Name))); len(stored.HardLinkId) > 0 {
+			s.mu.Unlock()
+			return nil, status.Error(codes.FailedPrecondition, filer_pb.ErrPreconditionFailed.Error())
+		}
 	}
 	s.mu.Unlock()
 	return s.hardLinkFiler.UpdateEntry(ctx, r)
 }
 
-func TestLinkOfAFileReplacedByAHardLinkOnceStored(t *testing.T) {
-	wfs := newInvalidateTestWFS(t)
-	wfs.option.FilerMountRootPath = "/"
-	fake := &peerLinkedFiler{hardLinkFiler: &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}}
-	startFakeFiler(t, wfs, fake)
-	fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
-	t.Cleanup(func() { fh.dirtyPages.Destroy() })
-	fake.mu.Lock()
-	fake.peer = &filer_pb.Entry{Name: "tmp", HardLinkId: filer.NewHardLinkId(), HardLinkCounter: 2,
-		Attributes: &filer_pb.FuseAttributes{Inode: inode + 1, FileMode: 0o644, Crtime: 2, Mtime: 2}}
-	fake.mu.Unlock()
-	in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
-	if code := wfs.Link(make(chan struct{}), in, "final", &fuse.EntryOut{}); code != fuse.ENOENT {
-		t.Fatalf("link of a file replaced by a hard link: %v, want ENOENT", code)
+// Between the link's read of a file it stored and the link's update of it, a
+// peer may replace the file or change it. A replaced file leaves the link
+// nothing to name; a changed one is linked as it is now.
+func TestLinkOfAFileChangedOnceStored(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		peer     func(inode uint64, current *filer_pb.Entry) *filer_pb.Entry
+		wantCode fuse.Status
+		wantMode uint32
+		links    int32
+	}{
+		{"replaced by a hard link", func(inode uint64, _ *filer_pb.Entry) *filer_pb.Entry {
+			return &filer_pb.Entry{Name: "tmp", HardLinkId: filer.NewHardLinkId(), HardLinkCounter: 2,
+				Attributes: &filer_pb.FuseAttributes{Inode: inode + 1, FileMode: 0o640, Crtime: 2, Mtime: 2}}
+		}, fuse.ENOENT, 0o640, 2},
+		{"replaced by a file", func(inode uint64, _ *filer_pb.Entry) *filer_pb.Entry {
+			return &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: inode + 1, FileMode: 0o640, Crtime: 2, Mtime: 2}}
+		}, fuse.ENOENT, 0o640, 0},
+		{"changed", func(_ uint64, current *filer_pb.Entry) *filer_pb.Entry {
+			current.Attributes.FileMode = 0o640
+			return current
+		}, fuse.OK, 0o640, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.option.FilerMountRootPath = "/"
+			fake := &peerLinkedFiler{hardLinkFiler: &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}}
+			startFakeFiler(t, wfs, fake)
+			fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
+			t.Cleanup(func() { fh.dirtyPages.Destroy() })
+			fake.mu.Lock()
+			fake.peer = func(current *filer_pb.Entry) *filer_pb.Entry { return tc.peer(inode, current) }
+			fake.mu.Unlock()
+			in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
+			if code := wfs.Link(make(chan struct{}), in, "final", &fuse.EntryOut{}); code != tc.wantCode {
+				t.Fatalf("link: %v, want %v", code, tc.wantCode)
+			}
+			wantStored(t, fake.hardLinkFiler, "tmp", 0, tc.links)
+			if mode := fake.stored("tmp").Attributes.FileMode; mode != tc.wantMode {
+				t.Fatalf("tmp has mode %o, want the peer's %o", mode, tc.wantMode)
+			}
+			if final := fake.stored("final"); (final != nil) != (tc.wantCode == fuse.OK) {
+				t.Fatalf("final holds %v after a link that returned %v", final, tc.wantCode)
+			}
+		})
 	}
-	if fake.stored("final") != nil {
-		t.Fatal("the link named the peer's file")
-	}
-	wantStored(t, fake.hardLinkFiler, "tmp", 0, 2)
 }
 
 // On a writeback mount the close of a new file leaves its flush to the last
