@@ -205,7 +205,9 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 			}
 			deleteOrphanedNeedles(commandEnv, util.FullPath(path), blobs, true)
 		}
-		remanifested, manErr := filer.MaybeManifestize(newShellSaveAsChunk(commandEnv), dropSaved, chunks)
+		manifest := entry.Chunks[slices.IndexFunc(entry.Chunks, (*filer_pb.FileChunk).GetIsChunkManifest)]
+		saveAsChunk := newShellSaveAsChunk(commandEnv, assignRequestLike(volumeInfoMap, manifest))
+		remanifested, manErr := filer.MaybeManifestize(saveAsChunk, dropSaved, chunks)
 		if manErr != nil {
 			fmt.Fprintf(writer, "WARNING: re-manifestize failed: %v. Writing flat chunk list.\n", manErr)
 		} else {
@@ -767,19 +769,9 @@ func executeChunkMoves(
 				return nil
 			}
 
-			var replication, collection string
-			if vInfo, ok := volumeInfoMap[uint32(oldFid.VolumeId)]; ok {
-				replication = fmt.Sprintf("%03d", vInfo.GetReplicaPlacement())
-				collection = vInfo.GetCollection()
-			}
-
-			assignResult, assignErr := operation.Assign(context.Background(), commandEnv.MasterClient.GetMaster, commandEnv.option.GrpcDialOption,
-				&operation.VolumeAssignRequest{
-					Count:       1,
-					Replication: replication,
-					Collection:  collection,
-					DataNode:    mv.toNode,
-				})
+			request := assignRequestLike(volumeInfoMap, chunk)
+			request.DataNode = mv.toNode
+			assignResult, assignErr := operation.Assign(context.Background(), commandEnv.MasterClient.GetMaster, commandEnv.option.GrpcDialOption, request)
 			if assignErr != nil {
 				fail(fmt.Sprintf("assign: %v", assignErr))
 				return nil
@@ -838,10 +830,28 @@ func executeChunkMoves(
 	return movedCount, nil
 }
 
+// assignRequestLike asks for one file id on a volume of the same kind as the one
+// holding chunk, so that a rewritten chunk is deleted, replicated and expired as
+// the one it replaces.
+func assignRequestLike(volumeInfoMap map[uint32]*master_pb.VolumeInformationMessage, chunk *filer_pb.FileChunk) *operation.VolumeAssignRequest {
+	request := &operation.VolumeAssignRequest{Count: 1}
+	vid, err := chunkVolumeId(chunk)
+	if err != nil {
+		return request
+	}
+	if info, ok := volumeInfoMap[vid]; ok {
+		request.Collection = info.GetCollection()
+		request.Replication = fmt.Sprintf("%03d", info.GetReplicaPlacement())
+		request.Ttl = needle.LoadTTLFromUint32(info.GetTtl()).String()
+		request.DiskType = info.GetDiskType()
+	}
+	return request
+}
+
 // newShellSaveAsChunk returns a SaveDataAsChunk function for use with
-// filer.MaybeManifestize from shell context. The master selects placement —
+// filer.MaybeManifestize from shell context. The master picks the node:
 // manifest chunks are metadata and don't need fan-out distribution.
-func newShellSaveAsChunk(commandEnv *CommandEnv) filer.SaveDataAsChunkFunctionType {
+func newShellSaveAsChunk(commandEnv *CommandEnv, request *operation.VolumeAssignRequest) filer.SaveDataAsChunkFunctionType {
 	return filer.SaveDataAsChunkFunctionType(func(reader io.Reader, name string, offset int64, tsNs int64, _ uint64) (*filer_pb.FileChunk, error) {
 		uploader, err := operation.NewUploader()
 		if err != nil {
@@ -851,8 +861,7 @@ func newShellSaveAsChunk(commandEnv *CommandEnv) filer.SaveDataAsChunkFunctionTy
 		if err != nil {
 			return nil, fmt.Errorf("read manifest data: %v", err)
 		}
-		assignResult, err := operation.Assign(context.Background(), commandEnv.MasterClient.GetMaster, commandEnv.option.GrpcDialOption,
-			&operation.VolumeAssignRequest{Count: 1})
+		assignResult, err := operation.Assign(context.Background(), commandEnv.MasterClient.GetMaster, commandEnv.option.GrpcDialOption, request)
 		if err != nil {
 			return nil, fmt.Errorf("assign manifest chunk: %v", err)
 		}
