@@ -377,4 +377,21 @@ func TestGrowthBlockerNeedsRoom(t *testing.T) {
 	if err := topo2.GrowthBlocker(&VolumeGrowOption{ReplicaPlacement: rp010, DataCenter: "dc9"}); err == nil {
 		t.Fatal("a missing data center can never place 010")
 	}
+
+	// Only the rack of the first replica needs a second data node: 011 fits
+	// two nodes with room in one rack and one in the other.
+	topo3, dc3 := newMaintenanceTestTopology()
+	twoNodes, oneNode := NewRack("rack1"), NewRack("rack2")
+	dc3.LinkChildNode(twoNodes)
+	dc3.LinkChildNode(oneNode)
+	addMaintenanceTestNode(twoNodes, "s1", 5)
+	addMaintenanceTestNode(twoNodes, "s2", 5)
+	addMaintenanceTestNode(oneNode, "s3", 5)
+	rp011, _ := super_block.NewReplicaPlacementFromString("011")
+	if err := topo3.GrowthBlocker(&VolumeGrowOption{ReplicaPlacement: rp011, DataCenter: "dc1"}); err != nil {
+		t.Fatalf("rack1 hosts the first two 011 replicas, rack2 the third: %v", err)
+	}
+	if err := topo3.GrowthBlocker(&VolumeGrowOption{ReplicaPlacement: rp011, Rack: "rack2"}); err == nil {
+		t.Fatal("rack2 has one data node, 011 cannot place its first two replicas there")
+	}
 }

@@ -1739,7 +1739,7 @@ func (t *Topology) GrowthBlocker(option *VolumeGrowOption) error {
 	var errs []string
 	for _, c := range t.children {
 		var dcFree int64
-		okRacks := 0
+		racksWithRoom := 0
 		mainRackFits := false
 		for _, r := range c.Children() {
 			var rackFree int64
@@ -1757,8 +1757,8 @@ func (t *Topology) GrowthBlocker(option *VolumeGrowOption) error {
 				}
 			}
 			dcFree += rackFree
-			if nodesWithRoom >= needNodes {
-				okRacks++
+			if nodesWithRoom > 0 {
+				racksWithRoom++
 			}
 			if nodesWithRoom >= needNodes && namedNodeFits &&
 				(option.Rack == "" || string(r.Id()) == option.Rack) {
@@ -1774,10 +1774,12 @@ func (t *Topology) GrowthBlocker(option *VolumeGrowOption) error {
 		switch {
 		case len(c.Children()) < needRacks:
 			errs = append(errs, fmt.Sprintf("%s: %d racks, needs %d", c.Id(), len(c.Children()), needRacks))
-		case okRacks < needRacks:
-			errs = append(errs, fmt.Sprintf("%s: %d racks with %d data nodes with room, needs %d", c.Id(), okRacks, needNodes, needRacks))
-		case (option.Rack != "" || option.DataNode != "") && !mainRackFits:
+		case racksWithRoom < needRacks:
+			errs = append(errs, fmt.Sprintf("%s: %d racks with room, needs %d", c.Id(), racksWithRoom, needRacks))
+		case !mainRackFits && (option.Rack != "" || option.DataNode != ""):
 			errs = append(errs, fmt.Sprintf("%s: no rack fits the named placement", c.Id()))
+		case !mainRackFits:
+			errs = append(errs, fmt.Sprintf("%s: no rack has %d data nodes with room", c.Id(), needNodes))
 		case dcFree < int64(needRacks-1+needNodes):
 			errs = append(errs, fmt.Sprintf("%s: %d free volume slots, needs %d", c.Id(), dcFree, needRacks-1+needNodes))
 		default:
