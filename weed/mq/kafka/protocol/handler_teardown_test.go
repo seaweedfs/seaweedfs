@@ -36,6 +36,11 @@ func (c *unreadConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
+// SetWriteDeadline brings the deadline in, so the test does not wait out the full WriteTimeout.
+func (c *unreadConn) SetWriteDeadline(time.Time) error {
+	return c.Conn.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+}
+
 func TestHandleConnReturnsWhileAResponseWriteIsBlocked(t *testing.T) {
 	server, client := net.Pipe()
 	defer client.Close()
@@ -56,7 +61,7 @@ func TestHandleConnReturnsWhileAResponseWriteIsBlocked(t *testing.T) {
 		if err != nil {
 			t.Fatalf("HandleConn: %v", err)
 		}
-	case <-time.After(DefaultTimeoutConfig().WriteTimeout + 10*time.Second):
+	case <-time.After(5 * time.Second):
 		close(conn.done)
 		client.Close()
 		<-done
