@@ -693,6 +693,12 @@ func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int6
 	// legacy on the next start and serve the wrong offsets. It goes first: a
 	// published .ecx makes the next run skip the volume.
 	candidateEcx := ecxName + "." + candidates[bestIdx].name
+	// synced only once kept: a sync failure says nothing about its layout
+	if err := fsyncFile(candidateEcx); err != nil {
+		os.Remove(candidateEcx)
+		fail(fmt.Errorf("volume %d: sync %s: %w", volumeId, candidateEcx, err))
+		return
+	}
 	if !vifUsable {
 		size := datFileSize
 		if size <= 0 {
@@ -803,9 +809,15 @@ func writeEcxFromDat(datPath, ecxPath string) (datFileSize int64, liveNeedles in
 	}); err != nil {
 		return 0, 0, version, fmt.Errorf("write %s: %w", ecxPath, err)
 	}
-	if err := ecxFile.Sync(); err != nil {
-		return 0, 0, version, fmt.Errorf("sync %s: %w", ecxPath, err)
-	}
 
 	return datFileSize, liveNeedles, version, nil
+}
+
+func fsyncFile(name string) error {
+	f, err := os.OpenFile(name, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }
