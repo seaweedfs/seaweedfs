@@ -92,7 +92,7 @@ func TestFsDistributeChunksKeepsVolumePlacement(t *testing.T) {
 			moved, err := executeChunkMoves(commandEnv, io.Discard, []chunkMove{{chunk: chunk, fromNode: "a", toNode: "b"}}, volumes)
 			require.NoError(t, err)
 			require.Equal(t, 1, moved)
-			_, err = newShellSaveAsChunk(commandEnv, assignRequestLike(volumes, manifest))(strings.NewReader("manifest"), "", 0, 0, 0)
+			_, err = newShellSaveAsChunk(commandEnv, manifestAssignRequest(volumes, []*filer_pb.FileChunk{chunk, manifest}))(strings.NewReader("manifest"), "", 0, 0, 0)
 			require.NoError(t, err)
 
 			require.Len(t, master.assigns, 2)
@@ -100,6 +100,35 @@ func TestFsDistributeChunksKeepsVolumePlacement(t *testing.T) {
 			data.DataNode = "b"
 			assert.Truef(t, proto.Equal(data, master.assigns[0]), "data chunk assigned with %v, want %v", master.assigns[0], data)
 			assert.Truef(t, proto.Equal(tt.want, master.assigns[1]), "manifest assigned with %v, want %v", master.assigns[1], tt.want)
+		})
+	}
+}
+
+func TestManifestAssignRequestTtl(t *testing.T) {
+	volumes := map[uint32]*master_pb.VolumeInformationMessage{
+		3: {Id: 3, Collection: "c", Ttl: 0x0103},
+		4: {Id: 4, Collection: "c", Ttl: 0x0103},
+		5: {Id: 5, Collection: "c", Ttl: 0x0303},
+		6: {Id: 6, Collection: "c"},
+	}
+	for _, tt := range []struct {
+		name      string
+		manifests []string
+		want      string
+	}{
+		{"one manifest", []string{"3,01"}, "1d"},
+		{"the same ttl", []string{"3,01", "4,01"}, "1d"},
+		{"another ttl", []string{"3,01", "5,01", "4,01"}, ""},
+		{"no ttl first", []string{"6,01", "3,01"}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			chunks := []*filer_pb.FileChunk{{FileId: "6,02"}}
+			for _, fid := range tt.manifests {
+				chunks = append(chunks, &filer_pb.FileChunk{FileId: fid + "00000001", IsChunkManifest: true})
+			}
+			request := manifestAssignRequest(volumes, chunks)
+			assert.Equal(t, tt.want, request.Ttl)
+			assert.Equal(t, "c", request.Collection)
 		})
 	}
 }

@@ -205,8 +205,7 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 			}
 			deleteOrphanedNeedles(commandEnv, util.FullPath(path), blobs, true)
 		}
-		manifest := entry.Chunks[slices.IndexFunc(entry.Chunks, (*filer_pb.FileChunk).GetIsChunkManifest)]
-		saveAsChunk := newShellSaveAsChunk(commandEnv, assignRequestLike(volumeInfoMap, manifest))
+		saveAsChunk := newShellSaveAsChunk(commandEnv, manifestAssignRequest(volumeInfoMap, entry.Chunks))
 		remanifested, manErr := filer.MaybeManifestize(saveAsChunk, dropSaved, chunks)
 		if manErr != nil {
 			fmt.Fprintf(writer, "WARNING: re-manifestize failed: %v. Writing flat chunk list.\n", manErr)
@@ -844,6 +843,24 @@ func assignRequestLike(volumeInfoMap map[uint32]*master_pb.VolumeInformationMess
 		request.Replication = fmt.Sprintf("%03d", info.GetReplicaPlacement())
 		request.Ttl = needle.LoadTTLFromUint32(info.GetTtl()).String()
 		request.DiskType = info.GetDiskType()
+	}
+	return request
+}
+
+// manifestAssignRequest is for the manifests that replace those in chunks. A new
+// one may list chunks of several old ones, so with different TTLs it gets none:
+// it must not expire before a chunk that it lists.
+func manifestAssignRequest(volumeInfoMap map[uint32]*master_pb.VolumeInformationMessage, chunks []*filer_pb.FileChunk) *operation.VolumeAssignRequest {
+	var request *operation.VolumeAssignRequest
+	for _, chunk := range chunks {
+		if !chunk.IsChunkManifest {
+			continue
+		}
+		if like := assignRequestLike(volumeInfoMap, chunk); request == nil {
+			request = like
+		} else if request.Ttl != like.Ttl {
+			request.Ttl = ""
+		}
 	}
 	return request
 }
