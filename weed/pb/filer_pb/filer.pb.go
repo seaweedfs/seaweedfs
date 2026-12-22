@@ -2978,6 +2978,7 @@ type AppendToEntryRequest struct {
 	// GetFilerConfigurationResponse.capabilities.
 	MustExist     bool   `protobuf:"varint,5,opt,name=must_exist,json=mustExist,proto3" json:"must_exist,omitempty"`
 	ExpectedInode uint64 `protobuf:"varint,6,opt,name=expected_inode,json=expectedInode,proto3" json:"expected_inode,omitempty"`
+	IsMoved       bool   `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"` // set on a forwarded request so the owner applies it locally
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3054,10 +3055,18 @@ func (x *AppendToEntryRequest) GetExpectedInode() uint64 {
 	return 0
 }
 
+func (x *AppendToEntryRequest) GetIsMoved() bool {
+	if x != nil {
+		return x.IsMoved
+	}
+	return false
+}
+
 type AppendToEntryResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Set when the filer checked must_exist and expected_inode.
-	ConditionsChecked bool `protobuf:"varint,1,opt,name=conditions_checked,json=conditionsChecked,proto3" json:"conditions_checked,omitempty"`
+	ConditionsChecked bool  `protobuf:"varint,1,opt,name=conditions_checked,json=conditionsChecked,proto3" json:"conditions_checked,omitempty"`
+	LogTsNs           int64 `protobuf:"varint,2,opt,name=log_ts_ns,json=logTsNs,proto3" json:"log_ts_ns,omitempty"` // filer log position of the append's event
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -3097,6 +3106,13 @@ func (x *AppendToEntryResponse) GetConditionsChecked() bool {
 		return x.ConditionsChecked
 	}
 	return false
+}
+
+func (x *AppendToEntryResponse) GetLogTsNs() int64 {
+	if x != nil {
+		return x.LogTsNs
+	}
+	return 0
 }
 
 type DeleteEntryRequest struct {
@@ -8124,7 +8140,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0fclient_atime_ns\x18\x03 \x01(\x03R\rclientAtimeNs\"a\n" +
 	"\x17TouchAccessTimeResponse\x12,\n" +
 	"\x12persisted_atime_ns\x18\x01 \x01(\x03R\x10persistedAtimeNs\x12\x18\n" +
-	"\aupdated\x18\x02 \x01(\bR\aupdated\"\xd2\x02\n" +
+	"\aupdated\x18\x02 \x01(\bR\aupdated\"\xed\x02\n" +
 	"\x14AppendToEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x1d\n" +
 	"\n" +
@@ -8134,12 +8150,14 @@ const file_filer_proto_rawDesc = "" +
 	"chunk_auth\x18\x04 \x03(\v2-.filer_pb.AppendToEntryRequest.ChunkAuthEntryR\tchunkAuth\x12\x1d\n" +
 	"\n" +
 	"must_exist\x18\x05 \x01(\bR\tmustExist\x12%\n" +
-	"\x0eexpected_inode\x18\x06 \x01(\x04R\rexpectedInode\x1a<\n" +
+	"\x0eexpected_inode\x18\x06 \x01(\x04R\rexpectedInode\x12\x19\n" +
+	"\bis_moved\x18\a \x01(\bR\aisMoved\x1a<\n" +
 	"\x0eChunkAuthEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"F\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"b\n" +
 	"\x15AppendToEntryResponse\x12-\n" +
-	"\x12conditions_checked\x18\x01 \x01(\bR\x11conditionsChecked\"\xae\x05\n" +
+	"\x12conditions_checked\x18\x01 \x01(\bR\x11conditionsChecked\x12\x1a\n" +
+	"\tlog_ts_ns\x18\x02 \x01(\x03R\alogTsNs\"\xae\x05\n" +
 	"\x12DeleteEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12$\n" +
