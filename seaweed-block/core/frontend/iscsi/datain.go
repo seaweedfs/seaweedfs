@@ -32,12 +32,12 @@ func (w *dataInWriter) build(req *PDU, result SCSIResult) []*PDU {
 		maxSeg = uint32(len(data))
 	}
 
-	pdus := make([]*PDU, 0, (uint32(len(data))+maxSeg-1)/maxSeg)
+	pdus := make([]*PDU, 0, (len(data)+int(maxSeg)-1)/int(maxSeg))
 	var offset uint32
 	var dataSN uint32
 	for offset < uint32(len(data)) {
 		segLen := maxSeg
-		if offset+segLen > uint32(len(data)) {
+		if segLen > uint32(len(data))-offset {
 			segLen = uint32(len(data)) - offset
 		}
 		final := offset+segLen == uint32(len(data))
