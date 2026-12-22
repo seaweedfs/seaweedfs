@@ -401,6 +401,7 @@ func (wfs *WFS) followRemovedLink(ctx context.Context, fh *FileHandle, path util
 	if !wfs.followSurvivingLink(fh, fh.inode, path) {
 		return false
 	}
+	wfs.invalidateKernelEntrySoon(path)
 	// The next attempt reads the survivor's stored entry before it publishes.
 	fh.linkRefresh = hardLinkId
 	return true

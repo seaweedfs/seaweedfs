@@ -1,8 +1,11 @@
 package mount
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"runtime"
 	"syscall"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -39,6 +42,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		// version — they did not come from this lookup.
 		var entry *filer_pb.Entry
 		var entryVersionTsNs entryVersion
+		var hardLinkId []byte
 		freshLookup := false
 		existingFh, found := wfs.fhMap.FindFileHandle(inode)
 		if found {
@@ -48,13 +52,15 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 				}
 			})
 			entryVersionTsNs = entryVersion{tsNs: existingFh.entryVersionTsNs.Load(), signature: existingFh.entryVersionSignature.Load()}
+			hardLinkId = existingFh.baseEntry.Load().GetHardLinkId()
 		} else {
 			entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
 			if status == fuse.ENOENT {
 				// Another client removed this name of a hard-linked file, and
-				// its event has not arrived: the file is opened through
-				// another name of the inode, which the event would leave.
+				// its event has not arrived: the inode goes on with another
+				// of its names, which the event would leave.
 				if _, survives := wfs.inodeToPath.RemoveAliasOf(inode, path); survives {
+					wfs.invalidateKernelEntrySoon(path)
 					aliased = true
 					continue
 				}
@@ -72,7 +78,14 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			if aliased && (len(entry.GetHardLinkId()) == 0 || entry.GetAttributes().GetInode() != inode) {
 				return nil, 0, wfs.pathlessInodeStatus(inode, fuse.ENOENT)
 			}
+			hardLinkId = entry.GetHardLinkId()
 			freshLookup = true
+		}
+		// An open gives the inode, not the name the caller resolved, and a name
+		// of this file is gone. If it was that one, the caller means another
+		// file or a new one: Linux walks the path again and tells.
+		if runtime.GOOS == "linux" && (aliased || flags&fuse.O_ANYWRITE != 0 && wfs.dropRemovedNames(ctx, inode, hardLinkId)) {
+			return nil, 0, wfs.pathlessInodeStatus(inode, fuse.ENOENT)
 		}
 		if wormEnforced, _ := wfs.wormEnforcedForEntry(path, entry); wormEnforced && flags&fuse.O_ANYWRITE != 0 {
 			return nil, 0, fuse.EPERM
@@ -138,6 +151,52 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		}
 	}
 	return fileHandle, openFh, fuse.OK
+}
+
+// dropRemovedNames asks the filer for every name this mount knows of a
+// hard-linked file about to be opened for writing: another client may have
+// removed one, with the event still to come, and what a caller writes to that
+// name must not reach the file through the names it has left. The names the
+// file no longer has are taken off the inode. It reports whether there were
+// any.
+func (wfs *WFS) dropRemovedNames(ctx context.Context, inode uint64, hardLinkId []byte) (dropped bool) {
+	names := wfs.inodeToPath.GetAllPaths(inode)
+	if len(names) < 2 && len(hardLinkId) == 0 {
+		return false
+	}
+	stored := make([]*filer_pb.Entry, len(names))
+	for i, name := range names {
+		entry, _, err := wfs.lookupOwnerEntry(ctx, name)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			// Nothing to go by: the open goes on with the names it has.
+			glog.V(0).Infof("open inode %d: look up %s: %v", inode, name, err)
+			return false
+		}
+		stored[i] = entry
+		// The entry the caller read may be another file's that took the name.
+		if len(entry.GetHardLinkId()) > 0 && entry.GetAttributes().GetInode() == inode {
+			hardLinkId = entry.HardLinkId
+		}
+	}
+	if len(hardLinkId) == 0 {
+		return false
+	}
+	for i, name := range names {
+		if bytes.Equal(stored[i].GetHardLinkId(), hardLinkId) {
+			continue
+		}
+		dropped = true
+		// A listing that still shows the name would bring it back.
+		dir, _ := name.DirAndName()
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
+		// A rename made here holds this lock until the table has followed it.
+		unlock := wfs.lockMetadataPublication(name)
+		if wfs.inodeToPath.RemovePathOf(inode, name) {
+			wfs.invalidateKernelEntrySoon(name)
+		}
+		unlock()
+	}
+	return dropped
 }
 
 // lookupFilerEntry reads path from the filer, bypassing the local cache, in
