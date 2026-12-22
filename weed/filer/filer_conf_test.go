@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -450,8 +451,8 @@ func conditionHoldsLocked(cond *filer_pb.WriteCondition, current *filer_pb.Entry
 			if current == nil {
 				return false
 			}
-			stored := ""
-			if current.Attributes != nil {
+			stored := string(current.Extended[s3_constants.ExtETagKey])
+			if stored == "" && current.Attributes != nil {
 				stored = fmt.Sprintf("%x", current.Attributes.Md5)
 			}
 			matched := false
@@ -829,6 +830,27 @@ func TestUpdateFilerConf_StartsOverFromADeletedConf(t *testing.T) {
 	}))
 	assert.Contains(t, readFilerConfText(client), "/mine/")
 	assert.NotContains(t, readFilerConfText(client), "/old/")
+}
+
+// A mount that resizes filer.conf without writing it leaves an S3 ETag, and the
+// filer compares that one ahead of the MD5. It must neither fail every save nor
+// outlive the next one, whether or not somebody stamped an MD5 since.
+func TestUpdateFilerConf_SavesAResizedConf(t *testing.T) {
+	for _, md5 := range [][]byte{nil, []byte("stamped since")} {
+		client := newFakeFilerConfClient()
+		putFilerConf(t, client)
+		key := client.key(DirectoryEtcSeaweedFS, FilerConfName)
+		client.entries[key].Attributes.Md5 = md5
+		client.entries[key].Extended = map[string][]byte{s3_constants.ExtETagKey: []byte("resized-1"), "user.note": []byte("kept")}
+
+		for _, prefix := range []string{"/a/", "/b/"} {
+			require.NoError(t, UpdateFilerConf(context.Background(), client, nil, func(fc *FilerConf) (bool, error) {
+				return true, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: prefix, Collection: "c"})
+			}))
+			assert.Contains(t, readFilerConfText(client), prefix)
+			assert.Equal(t, map[string][]byte{"user.note": []byte("kept")}, client.entries[key].Extended)
+		}
+	}
 }
 
 // otherCopyFilerConfClient stands for a filer whose own copy of filer.conf is

@@ -15,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/viant/ptrie"
@@ -501,10 +502,16 @@ func saveFilerConfConditionally(ctx context.Context, client filer_pb.SeaweedFile
 	}
 
 	entry := snap.entry
+	// The filer compares the S3 ETag ahead of the MD5, and a mount or SFTP leaves
+	// one when it resizes the file without writing it (ResetResizedDigest).
+	etag := string(entry.Extended[s3_constants.ExtETagKey])
+	if etag == "" && len(entry.GetAttributes().GetMd5()) > 0 {
+		etag = fmt.Sprintf("%x", entry.Attributes.Md5)
+	}
 	var condition *filer_pb.WriteCondition
-	if entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
+	if etag != "" {
 		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-			{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{fmt.Sprintf("%x", entry.Attributes.Md5)}},
+			{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{etag}},
 		}}
 	} else {
 		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{

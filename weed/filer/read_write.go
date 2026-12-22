@@ -124,6 +124,7 @@ func setInlineContent(entry *filer_pb.Entry, content, contentMd5 []byte) (change
 	if entry.Attributes == nil {
 		entry.Attributes = &filer_pb.FuseAttributes{Crtime: time.Now().Unix(), FileMode: uint32(0644)}
 	}
+	entry.ClearContentDigest()
 	entry.Content = content
 	entry.Chunks = nil
 	entry.Attributes.Mtime = time.Now().Unix()
