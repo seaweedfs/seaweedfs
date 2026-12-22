@@ -240,6 +240,9 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		if err = update(); errors.Is(err, filer_pb.ErrPreconditionFailed) {
 			// link under the id the file has by now
 			stored, _, _, getErr := filer_pb.GetEntry(ctx, wfs, oldEntryPath)
+			if published != 0 && getErr == nil && stored.GetAttributes().GetInode() != published {
+				return fuse.ENOENT
+			}
 			if getErr == nil && stored != nil && len(stored.HardLinkId) > 0 && stored.Attributes != nil {
 				glog.V(1).Infof("Link: %s is hard link %x already, not %x", oldEntryPath, stored.HardLinkId, oldEntry.HardLinkId)
 				// a rollback puts back what the file has now

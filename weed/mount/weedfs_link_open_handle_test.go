@@ -362,6 +362,47 @@ func TestLinkOfAFileReplacedOnceStored(t *testing.T) {
 	wantStored(t, fake, "tmp", 0, 0)
 }
 
+// peerLinkedFiler stores peer at the source name as the link's first update
+// arrives, and refuses that update as a filer refuses a second link id.
+type peerLinkedFiler struct {
+	*hardLinkFiler
+	peer *filer_pb.Entry
+}
+
+func (s *peerLinkedFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	s.mu.Lock()
+	peer := s.peer
+	if peer != nil && len(r.Entry.HardLinkId) > 0 {
+		s.peer = nil
+		s.store(peer)
+		s.mu.Unlock()
+		return nil, status.Error(codes.FailedPrecondition, filer_pb.ErrPreconditionFailed.Error())
+	}
+	s.mu.Unlock()
+	return s.hardLinkFiler.UpdateEntry(ctx, r)
+}
+
+func TestLinkOfAFileReplacedByAHardLinkOnceStored(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.FilerMountRootPath = "/"
+	fake := &peerLinkedFiler{hardLinkFiler: &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}}
+	startFakeFiler(t, wfs, fake)
+	fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fake.mu.Lock()
+	fake.peer = &filer_pb.Entry{Name: "tmp", HardLinkId: filer.NewHardLinkId(), HardLinkCounter: 2,
+		Attributes: &filer_pb.FuseAttributes{Inode: inode + 1, FileMode: 0o644, Crtime: 2, Mtime: 2}}
+	fake.mu.Unlock()
+	in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
+	if code := wfs.Link(make(chan struct{}), in, "final", &fuse.EntryOut{}); code != fuse.ENOENT {
+		t.Fatalf("link of a file replaced by a hard link: %v, want ENOENT", code)
+	}
+	if fake.stored("final") != nil {
+		t.Fatal("the link named the peer's file")
+	}
+	wantStored(t, fake.hardLinkFiler, "tmp", 0, 2)
+}
+
 // On a writeback mount the close of a new file leaves its flush to the last
 // release, which may come while a link stores the file. When the link cannot,
 // the release still queues that flush: the close has returned success. That
