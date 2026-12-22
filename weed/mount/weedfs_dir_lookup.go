@@ -102,7 +102,7 @@ func (wfs *WFS) hardLinkInode(inode uint64, hardLinkId []byte) uint64 {
 	if len(hardLinkId) == 0 {
 		return inode
 	}
-	own := util.NormalizeInode(uint64(util.HashStringToLong(string(hardLinkId))))
+	own := linkIdInode(hardLinkId)
 	if wfs.inodeToPath.HasInode(own) {
 		return own
 	}
@@ -114,6 +114,10 @@ func (wfs *WFS) hardLinkInode(inode uint64, hardLinkId []byte) uint64 {
 		return inode
 	}
 	return own
+}
+
+func linkIdInode(hardLinkId []byte) uint64 {
+	return util.NormalizeInode(uint64(util.HashStringToLong(string(hardLinkId))))
 }
 
 // resolveDotName answers the lookups the kernel sends to decode a file
@@ -156,10 +160,11 @@ func (wfs *WFS) outputRootEntry(out *fuse.EntryOut) {
 }
 
 // sameFile reports whether entry, found at path, is the file inode names, and
-// not one created at that path since.
+// not one created at that path since. A hard link may have the number its link
+// id gives instead of the stored one.
 func sameFile(inode uint64, path util.FullPath, entry *filer.Entry) bool {
 	if entry.Inode != 0 {
-		return entry.Inode == inode
+		return entry.Inode == inode || len(entry.HardLinkId) > 0 && linkIdInode(entry.HardLinkId) == inode
 	}
 	return path.AsInode(entry.Crtime.Unix()) == inode
 }

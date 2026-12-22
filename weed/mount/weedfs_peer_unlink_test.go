@@ -497,6 +497,9 @@ func TestHardLinkWithTheInodeNumberOfAnOpenFile(t *testing.T) {
 			if again := comeBy("other"); again != own {
 				t.Fatalf("the name moved from inode %d to %d", own, again)
 			}
+			if out := (&fuse.EntryOut{}); wfs.Lookup(nil, &fuse.InHeader{NodeId: own}, ".", out) != fuse.OK || out.NodeId != own {
+				t.Fatalf("a handle of inode %d does not decode, node id %d", own, out.NodeId)
+			}
 			if got := comeBy("second"); got != own {
 				t.Fatalf("another name of the file has inode %d, want %d", got, own)
 			}
