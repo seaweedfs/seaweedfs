@@ -3338,12 +3338,18 @@ fn upload_charge(
     }
 }
 
+/// Go's rstAvoidanceDelay: how long a connection closed over an unread body
+/// stays open after the reply, so the client reads the reply before the reset
+/// that closing over unread data sends, which on Windows discards it.
+const RST_AVOIDANCE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The 503 for an upload that gets no budget. Go's uploadRejectCloseThreshold:
 /// a large or unknown-length HTTP/1 body is cheaper to drop with the
-/// connection than to drain.
+/// connection than to drain. The body is held unread for RST_AVOIDANCE_DELAY
+/// first, as Go's closeWriteAndWait does.
 fn upload_limit_exceeded(
     query: &str,
-    version: axum::http::Version,
+    request: Request<Body>,
     declared_length: Option<u64>,
 ) -> Response {
     let mut response = json_error_with_query(
@@ -3354,11 +3360,17 @@ fn upload_limit_exceeded(
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
-    if version < axum::http::Version::HTTP_2 && declared_length.is_none_or(|len| len > 256 << 10) {
+    if request.version() < axum::http::Version::HTTP_2
+        && declared_length.is_none_or(|len| len > 256 << 10)
+    {
         response.headers_mut().insert(
             header::CONNECTION,
             header::HeaderValue::from_static("close"),
         );
+        tokio::spawn(async move {
+            tokio::time::sleep(RST_AVOIDANCE_DELAY).await;
+            drop(request);
+        });
     }
     response
 }
@@ -3594,7 +3606,7 @@ pub async fn post_handler(
                     .inc();
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return upload_limit_exceeded(&query, request.version(), declared_length);
+                return upload_limit_exceeded(&query, request, declared_length);
             }
         }
     } else if limit > 0 {
@@ -3625,7 +3637,7 @@ pub async fn post_handler(
                         .with_label_values(&[metrics::UPLOAD_LIMIT_COND])
                         .inc();
                 }
-                return upload_limit_exceeded(&query, request.version(), declared_length);
+                return upload_limit_exceeded(&query, request, declared_length);
             }
         }
     } else {
@@ -7973,6 +7985,57 @@ pub(crate) mod tests {
             );
             assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 11);
         }
+    }
+
+    /// A 503 that closes the connection over an unread body keeps the
+    /// connection open for RST_AVOIDANCE_DELAY after it, so the client reads
+    /// the 503 before the reset. Go's closeWriteAndWait.
+    #[tokio::test]
+    async fn upload_limit_refusal_closes_the_connection_after_the_delay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().concurrent_upload_limit = 10;
+        state.inflight_upload_bytes.store(11, Ordering::Relaxed);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                super::super::volume_server::build_admin_router(state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let sent = tokio::time::Instant::now();
+        conn.write_all(
+            b"POST /1,0123456789abcdef?type=replicate HTTP/1.1\r\nHost: v\r\nContent-Length: 1048576\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut reply = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut buf))
+                .await
+                .unwrap()
+            {
+                Ok(0) | Err(_) => break,
+                Ok(n) => reply.extend_from_slice(&buf[..n]),
+            }
+        }
+        let closed = sent.elapsed();
+        let reply = String::from_utf8_lossy(&reply);
+        assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+        assert!(
+            reply.to_ascii_lowercase().contains("connection: close"),
+            "{reply}"
+        );
+        assert!(closed >= RST_AVOIDANCE_DELAY, "closed after {closed:?}");
+        server.abort();
     }
 
     /// A forward whose size the in-flight counter cannot hold is refused
