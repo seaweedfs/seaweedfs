@@ -359,6 +359,90 @@ func TestLinkWhoseSourceUpdateLostItsAnswerCountsOnce(t *testing.T) {
 	}
 }
 
+// The answer is lost and more happens around it: the update was the last one a
+// link sends for a file that keeps changing, or another mount changed the file
+// before the update came again. The new link id tells that the first one was
+// stored.
+func TestLinkFindsItsSourceUpdateStored(t *testing.T) {
+	later := func(change func(fake *hardLinkFiler, entry *filer_pb.Entry)) func(fake *hardLinkFiler) {
+		return func(fake *hardLinkFiler) {
+			entry := fake.resolve("tmp")
+			entry.Attributes.Ctime++
+			change(fake, entry)
+			fake.store(entry)
+		}
+	}
+	for _, tc := range []struct {
+		what    string
+		lost    int // the update whose answer is lost; the file changes before each earlier one
+		then    func(fake *hardLinkFiler)
+		content uint64
+		links   int32
+	}{
+		{"at the last attempt", maxLinkSourceUpdates, func(*hardLinkFiler) {}, uint64(10 * (maxLinkSourceUpdates - 1)), 2},
+		{"and the mode changed", 1, later(func(_ *hardLinkFiler, entry *filer_pb.Entry) { entry.Attributes.FileMode = 0o640 }), 1, 2},
+		{"and the file was linked", 1, later(func(fake *hardLinkFiler, entry *filer_pb.Entry) {
+			entry.HardLinkCounter++
+			fake.records["theirs"] = &filer_pb.Entry{Name: "theirs", HardLinkId: entry.HardLinkId}
+		}), 1, 3},
+	} {
+		for _, taken := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, new name taken %v", tc.what, taken), func(t *testing.T) {
+				wfs, fake, source := cachedLinkSource(t, 1)
+				wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, wfs.option.FilerAddresses[0])
+				fake.beforeUpdate = func() {
+					switch {
+					case fake.updates < tc.lost:
+						fake.peerStores("tmp", uint64(10*fake.updates))
+					case fake.updates == tc.lost:
+						fake.loseUpdateAnswer = true
+					case fake.updates == tc.lost+1:
+						tc.then(fake)
+						if taken {
+							fake.store(&filer_pb.Entry{Name: "final", Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600}})
+						}
+					}
+				}
+				want, links, updates := fuse.OK, tc.links, tc.lost+1
+				if taken {
+					// the count goes back
+					want, links, updates = fuse.Status(syscall.EEXIST), tc.links-1, tc.lost+2
+				}
+				if _, code := linkStatus(wfs, source, "final"); code != want {
+					t.Fatalf("link: %v, want %v", code, want)
+				}
+				if fake.updates != updates {
+					t.Fatalf("the source was updated %d times, want %d", fake.updates, updates)
+				}
+				wantFile(t, fake, "tmp", tc.content, links)
+				if !taken {
+					wantFile(t, fake, "final", tc.content, links)
+				}
+			})
+		}
+	}
+}
+
+// The cache may hear of a later file at the name before the link stores what it
+// read there. The later one stays.
+func TestLinkLeavesALaterFileInTheCache(t *testing.T) {
+	wfs, _, _ := cachedLinkSource(t, 1)
+	file := func(mtime int64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: uint64(mtime), FileMode: 0o600, Crtime: mtime, Mtime: mtime}}
+	}
+	event := metadataUpdateEvent("/", file(20))
+	event.TsNs = 20
+	if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
+		t.Fatal(err)
+	}
+	for _, read := range []struct{ mtime, versionTsNs, want int64 }{{10, 10, 20}, {30, 30, 30}, {40, 0, 40}} {
+		wfs.cacheLostLinkSource("/", "tmp", file(read.mtime), read.versionTsNs)
+		if cached := cachedLink(t, wfs, "/tmp"); cached.Mtime.Unix() != read.want {
+			t.Errorf("after file %d read at version %d the cache has file %d, want %d", read.mtime, read.versionTsNs, cached.Mtime.Unix(), read.want)
+		}
+	}
+}
+
 // The checks the link made on the cached entry hold for the one it read again.
 func TestLinkChecksTheSourceItReadAgain(t *testing.T) {
 	t.Run("write once", func(t *testing.T) {
@@ -388,6 +472,36 @@ func TestLinkChecksTheSourceItReadAgain(t *testing.T) {
 		wantFile(t, fake, "final", 1, 2)
 		if fake.updates != 2 {
 			t.Fatalf("the source was updated %d times, want the refused update and one more", fake.updates)
+		}
+	})
+	t.Run("remote only and replaced meanwhile", func(t *testing.T) {
+		wfs, fake, source := cachedLinkSource(t, 1)
+		entry := fake.stored("tmp")
+		entry.Chunks = nil
+		entry.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "cloud1", RemoteMtime: 1, RemoteSize: 100}
+		fake.store(entry)
+		fake.beforeCache = func() {
+			other := fake.resolve("tmp")
+			other.RemoteEntry, other.Chunks, other.Attributes.Inode = nil, []*filer_pb.FileChunk{linkHandleChunk(7, 0)}, 77
+			fake.store(other)
+		}
+		if _, code := linkStatus(wfs, source, "final"); code != fuse.Status(syscall.ESTALE) {
+			t.Fatalf("link: %v, want ESTALE", code)
+		}
+		wantFile(t, fake, "tmp", 7, 0)
+		if fake.stored("final") != nil {
+			t.Fatal("the new name was made")
+		}
+	})
+	t.Run("replaced by a remote only file", func(t *testing.T) {
+		wfs, fake, source := cachedLinkSource(t, 1)
+		entry := fake.stored("tmp")
+		entry.Chunks, entry.Attributes.Inode = nil, 77
+		entry.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "cloud1", RemoteMtime: 1, RemoteSize: 100}
+		fake.store(entry)
+		fake.beforeCache = func() { t.Error("the other file was fetched from the remote") }
+		if _, code := linkStatus(wfs, source, "final"); code != fuse.Status(syscall.ESTALE) {
+			t.Fatalf("link: %v, want ESTALE", code)
 		}
 	})
 }

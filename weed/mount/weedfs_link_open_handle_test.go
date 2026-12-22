@@ -43,6 +43,9 @@ type hardLinkFiler struct {
 	// loseUpdateAnswer has the next update stored without its answer reaching
 	// the mount.
 	loseUpdateAnswer bool
+	// beforeCache, when set, runs as a request to cache a remote object
+	// arrives, under the lock.
+	beforeCache func()
 	// updates, creates and lookups count the requests that arrived.
 	updates, creates, lookups int
 	// lookupEntered, when set, runs as a lookup of the name arrives, before
@@ -625,6 +628,9 @@ func TestAdoptLinkChangeSkipsOlderVersion(t *testing.T) {
 func (s *hardLinkFiler) CacheRemoteObjectToLocalCluster(ctx context.Context, r *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.beforeCache != nil {
+		s.beforeCache()
+	}
 	entry := s.resolve(r.Name)
 	if entry == nil {
 		return nil, status.Error(codes.NotFound, r.Name)

@@ -329,9 +329,10 @@ func (wfs *WFS) linkSource(path util.FullPath, source *filer_pb.Entry) (linked, 
 			wfs.applyLinkSourceUpdate(dir, linked, resp)
 			return linked, prior, nil
 		}
+		refused := err
 		var stored *filer_pb.Entry
 		var version entryVersion
-		if errors.Is(err, filer_pb.ErrPreconditionFailed) && attempt < maxLinkSourceUpdates {
+		if errors.Is(err, filer_pb.ErrPreconditionFailed) {
 			stored, version, err = wfs.lookupOwnerEntry(context.Background(), path)
 		}
 		if errors.Is(err, filer_pb.ErrNotFound) && wfs.asyncCreates.Load() == 0 {
@@ -342,24 +343,33 @@ func (wfs *WFS) linkSource(path util.FullPath, source *filer_pb.Entry) (linked, 
 			return linked, prior, err
 		}
 		glog.V(1).Infof("Link: %s changed since it was read (attempt %d)", path, attempt)
-		// An earlier send of this update may have stored it and lost its
-		// answer: the ctime is this link's down to the nanosecond.
-		if bytes.Equal(stored.HardLinkId, linked.HardLinkId) && stored.Attributes.Ctime == linked.Attributes.Ctime && stored.Attributes.CtimeNs == linked.Attributes.CtimeNs {
+		// An earlier send of this update may have stored it and lost its answer.
+		// Nobody else has the id of a first link; otherwise the ctime is this
+		// link's down to the nanosecond.
+		if bytes.Equal(stored.HardLinkId, linked.HardLinkId) && (len(prior.HardLinkId) == 0 ||
+			stored.Attributes.Ctime == linked.Attributes.Ctime && stored.Attributes.CtimeNs == linked.Attributes.CtimeNs) {
 			wfs.applyLinkSourceUpdate(dir, stored, &filer_pb.UpdateEntryResponse{LogTsNs: version.tsNs, LogSignature: version.signature})
+			prior = proto.Clone(stored).(*filer_pb.Entry)
+			prior.HardLinkCounter-- // others may have linked the file since
 			return stored, prior, nil
 		}
-		if !sameContentFile(stored, prior) {
+		if attempt == maxLinkSourceUpdates {
+			return linked, prior, refused
+		}
+		replaced := !sameContentFile(stored, prior)
+		if !replaced && stored.IsInRemoteOnly() {
+			if stored, err = wfs.cacheRemoteOnlyEntry(context.Background(), path); err != nil {
+				return linked, prior, err
+			}
+			wfs.mapPbIdFromLocalToFiler(stored)
+			replaced = !sameContentFile(stored, prior) // the answer is what the name holds by then
+		}
+		if replaced {
 			wfs.cacheLostLinkSource(dir, name, stored, version.tsNs)
 			return linked, prior, errLinkSourceReplaced
 		}
 		if wormEnforced, _ := wfs.wormEnforcedForEntry(path, stored); wormEnforced {
 			return linked, prior, grpcstatus.Error(codes.PermissionDenied, "write once")
-		}
-		if stored.IsInRemoteOnly() {
-			if stored, err = wfs.cacheRemoteOnlyEntry(context.Background(), path); err != nil {
-				return linked, prior, err
-			}
-			wfs.mapPbIdFromLocalToFiler(stored)
 		}
 		prior = stored
 	}
@@ -418,13 +428,17 @@ func (wfs *WFS) applyLinkSourceUpdate(dir string, entry *filer_pb.Entry, resp *f
 // took from a link's source with what the filer holds there: stored, another
 // file, or nothing. The old entry is removed first, by itself: another one
 // stored over it takes a name off the cached link count, which may be up to
-// date already, and at zero the file's other names could not be read.
+// date already, and at zero the file's other names could not be read. An entry
+// the cache has got since then stays.
 func (wfs *WFS) cacheLostLinkSource(dir, name string, stored *filer_pb.Entry, versionTsNs int64) {
 	if !wfs.metaCache.IsDirectoryCached(util.FullPath(dir)) {
 		return // a listing under way finds it, or gets the event
 	}
 	events := []*filer_pb.SubscribeMetadataResponse{metadataDeleteEvent(dir, name, false)}
 	if stored != nil {
+		if versionTsNs > 0 {
+			events[0].TsNs = versionTsNs - 1 // at the version itself it would fence off stored
+		}
 		create := metadataCreateEvent(dir, stored)
 		create.TsNs = versionTsNs
 		events = append(events, create)
