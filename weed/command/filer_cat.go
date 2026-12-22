@@ -109,14 +109,30 @@ func runFilerCat(cmd *Command, args []string) bool {
 			return err
 		}
 
-		if len(respLookupEntry.Entry.Content) > 0 {
-			_, err = writer.Write(respLookupEntry.Entry.Content)
-			return err
+		entry := respLookupEntry.Entry
+		// some writers of inline content leave FileSize at zero
+		size := max(int64(filer.FileSize(entry)), int64(len(entry.Content)))
+
+		// inline content, with zeros past its end if the file was grown
+		if size == int64(len(entry.Content)) || entry.IsInlineFile() {
+			return filer.WriteInlineContent(writer, entry.Content, 0, size)
+		}
+
+		// a file of a mounted remote has no chunks until it is cached
+		if entry.IsInRemoteOnly() {
+			resp, err := client.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+				Directory: dir,
+				Name:      name,
+			})
+			if err != nil {
+				return fmt.Errorf("cache from remote: %w", err)
+			}
+			entry = resp.Entry
 		}
 
 		filerCat.filerClient = client
 
-		return filer.StreamContent(&filerCat, writer, respLookupEntry.Entry.GetChunks(), 0, int64(filer.FileSize(respLookupEntry.Entry)))
+		return filer.StreamContent(&filerCat, writer, entry.GetChunks(), 0, size)
 
 	})
 	if err != nil {

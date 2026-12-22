@@ -1,0 +1,106 @@
+package command
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+)
+
+type catFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	entry        *filer_pb.Entry
+	cached       *filer_pb.Entry
+	volumeServer string
+}
+
+func (f *catFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: f.entry}, nil
+}
+
+func (f *catFiler) CacheRemoteObjectToLocalCluster(ctx context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
+	if f.cached == nil || req.Directory != "/d" || req.Name != "f" {
+		return nil, errors.New("remote storage unreachable")
+	}
+	return &filer_pb.CacheRemoteObjectToLocalClusterResponse{Entry: f.cached}, nil
+}
+
+func (f *catFiler) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	locations := map[string]*filer_pb.Locations{}
+	for _, vid := range req.VolumeIds {
+		locations[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.volumeServer}}}
+	}
+	return &filer_pb.LookupVolumeResponse{LocationsMap: locations}, nil
+}
+
+func TestRunFilerCat(t *testing.T) {
+	volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader([]byte("chunk!")))
+	}))
+	defer volumeServer.Close()
+
+	chunked := &filer_pb.Entry{
+		Name:       "f",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 6},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01deadbeef", Size: 6, ModifiedTsNs: 1}},
+	}
+	remoteOnly := &filer_pb.Entry{
+		Name:        "f",
+		Attributes:  &filer_pb.FuseAttributes{FileSize: 6},
+		RemoteEntry: &filer_pb.RemoteEntry{StorageName: "s", RemoteSize: 6},
+	}
+	inline := func(size uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "f", Content: []byte("abc"), Attributes: &filer_pb.FuseAttributes{FileSize: size}}
+	}
+
+	for _, tc := range []struct {
+		name          string
+		entry, cached *filer_pb.Entry
+		want          string
+		wantFailure   bool
+	}{
+		{name: "chunks", entry: chunked, want: "chunk!"},
+		{name: "inline content", entry: inline(3), want: "abc"},
+		{name: "inline content without a size", entry: inline(0), want: "abc"},
+		{name: "inline content grown later", entry: inline(6), want: "abc\x00\x00\x00"},
+		{name: "remote file not cached", entry: remoteOnly, cached: chunked, want: "chunk!"},
+		{name: "remote file that cannot be cached", entry: remoteOnly, wantFailure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var listener net.Listener
+			// the address carries the HTTP port, which is the gRPC port - 10000
+			for port := 0; port <= 10000; port = listener.Addr().(*net.TCPAddr).Port {
+				var err error
+				listener, err = net.Listen("tcp", "127.0.0.1:0")
+				require.NoError(t, err)
+			}
+			grpcServer := grpc.NewServer()
+			filer_pb.RegisterSeaweedFilerServer(grpcServer, &catFiler{entry: tc.entry, cached: tc.cached, volumeServer: strings.TrimPrefix(volumeServer.URL, "http://")})
+			go grpcServer.Serve(listener)
+			defer grpcServer.Stop()
+
+			output := filepath.Join(t.TempDir(), "out")
+			oldOutput := *filerCat.output
+			defer func() { *filerCat.output = oldOutput }()
+			*filerCat.output = output
+
+			url := "http://127.0.0.1:" + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port-10000) + "/d/f"
+			require.Equal(t, !tc.wantFailure, runFilerCat(cmdFilerCat, []string{url}))
+			got, err := os.ReadFile(output)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(got))
+		})
+	}
+}
