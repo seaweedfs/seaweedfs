@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -245,7 +244,11 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 	}
 
 	if !rulesSaved {
-		if err = saveFilerConf(commandEnv, fc); err != nil {
+		if err = updateFilerConf(commandEnv, func(fc *filer.FilerConf) {
+			for _, rule := range newRules {
+				fc.AddLocationConf(rule)
+			}
+		}); err != nil {
 			return fmt.Errorf("save filer.conf: %w", err)
 		}
 	}
@@ -456,20 +459,10 @@ func pathConfChanges(from, to *filer_pb.FilerConf_PathConf) (changes []string) {
 
 // updateFilerConf applies update to the current filer.conf and saves it.
 func updateFilerConf(commandEnv *CommandEnv, update func(fc *filer.FilerConf)) error {
-	fc, err := filer.ReadFilerConf(commandEnv.FilerAddress(), commandEnv.option.GrpcDialOption, commandEnv.MasterClient, commandEnv.option.FilerTokenSource)
-	if err != nil {
-		return err
-	}
-	update(fc)
-	return saveFilerConf(commandEnv, fc)
-}
-
-func saveFilerConf(commandEnv *CommandEnv, fc *filer.FilerConf) error {
-	var buf bytes.Buffer
-	if err := fc.ToText(&buf); err != nil {
-		return err
-	}
 	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer.SaveInsideFiler(context.Background(), client, filer.DirectoryEtcSeaweedFS, filer.FilerConfName, buf.Bytes())
+		return filer.UpdateFilerConf(context.Background(), client, commandEnv.MasterClient, func(fc *filer.FilerConf) (changed bool, err error) {
+			update(fc)
+			return true, nil
+		})
 	})
 }

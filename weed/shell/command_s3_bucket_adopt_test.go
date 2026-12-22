@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -26,13 +27,14 @@ type bucketAdoptTestFilerServer struct {
 	collection string
 	filerGroup string
 
-	mu       sync.Mutex
-	entries  map[util.FullPath]*filer_pb.Entry
-	ops      []string
-	renames  []*filer_pb.AtomicRenameEntryRequest
-	onRename func() error
-	saves    int
-	failSave int
+	mu         sync.Mutex
+	entries    map[util.FullPath]*filer_pb.Entry
+	ops        []string
+	renames    []*filer_pb.AtomicRenameEntryRequest
+	onRename   func() error
+	beforeSave func() // runs once, as the next save of filer.conf arrives
+	saves      int
+	failSave   int
 }
 
 func newBucketAdoptTestFilerServer(t *testing.T, rules ...*filer_pb.FilerConf_PathConf) *bucketAdoptTestFilerServer {
@@ -43,7 +45,10 @@ func newBucketAdoptTestFilerServer(t *testing.T, rules ...*filer_pb.FilerConf_Pa
 	if len(rules) > 0 {
 		var buf bytes.Buffer
 		require.NoError(t, filer.ProtoToText(&buf, &filer_pb.FilerConf{Version: filer.FilerConfVersion, Locations: rules}))
-		s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{Name: filer.FilerConfName, Content: buf.Bytes()})
+		s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{
+			Name: filer.FilerConfName, Content: buf.Bytes(),
+			Attributes: &filer_pb.FuseAttributes{Md5: util.Md5(buf.Bytes())},
+		})
 	}
 	return s
 }
@@ -85,6 +90,17 @@ func (s *bucketAdoptTestFilerServer) UpdateEntry(_ context.Context, req *filer_p
 	defer s.mu.Unlock()
 	if s.saves++; s.saves == s.failSave {
 		return nil, status.Error(codes.Unavailable, "save refused")
+	}
+	if run := s.beforeSave; run != nil {
+		s.beforeSave = nil
+		run()
+	}
+	for _, clause := range req.GetCondition().GetClauses() {
+		current := s.entries[util.NewFullPath(req.Directory, req.Entry.Name)].GetAttributes()
+		if clause.Kind == filer_pb.WriteCondition_IF_ETAG_MATCH && clause.Etags[0] != fmt.Sprintf("%x", current.GetMd5()) ||
+			clause.Kind == filer_pb.WriteCondition_IF_UNMODIFIED_SINCE && current.GetMtime() > clause.UnixTime {
+			return nil, status.Error(codes.FailedPrecondition, "precondition failed")
+		}
 	}
 	s.put(req.Directory, req.Entry)
 	s.ops = append(s.ops, "save "+s.ruleText())
@@ -151,6 +167,18 @@ func (s *bucketAdoptTestFilerServer) savedConf() *filer.FilerConf {
 		_ = fc.LoadFromBytes(entry.Content)
 	}
 	return fc
+}
+
+// saveAnotherRule adds the rule /meanwhile/ to filer.conf, as another writer.
+func (s *bucketAdoptTestFilerServer) saveAnotherRule(t *testing.T) {
+	fc := s.savedConf()
+	fc.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/meanwhile/", ReadOnly: true})
+	var buf bytes.Buffer
+	require.NoError(t, fc.ToText(&buf))
+	s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{
+		Name: filer.FilerConfName, Content: buf.Bytes(),
+		Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), Md5: util.Md5(buf.Bytes())},
+	})
 }
 
 func runBucketAdopt(t *testing.T, s *bucketAdoptTestFilerServer, args ...string) (string, error) {
@@ -334,11 +362,7 @@ func TestS3BucketAdoptRemovesOldRulesFromCurrentConf(t *testing.T) {
 		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Ttl: "7d"},
 	)
 	s.onRename = func() error {
-		fc := s.savedConf()
-		fc.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/meanwhile/", ReadOnly: true})
-		var buf bytes.Buffer
-		require.NoError(t, fc.ToText(&buf))
-		s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{Name: filer.FilerConfName, Content: buf.Bytes()})
+		s.saveAnotherRule(t)
 		return nil
 	}
 	_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")

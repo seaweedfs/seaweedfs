@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"bytes"
 	"context"
 	"flag"
 	"fmt"
@@ -66,7 +65,7 @@ func (c *commandS3BucketQuotaEnforce) Do(args []string, commandEnv *CommandEnv, 
 	}
 
 	// process each bucket
-	hasConfChanges := false
+	var confChanges []func(fc *filer.FilerConf)
 	err = filer_pb.List(context.Background(), commandEnv, filerBucketsPath, "", func(entry *filer_pb.Entry, isLast bool) error {
 		if !entry.IsDirectory {
 			return nil
@@ -77,7 +76,9 @@ func (c *commandS3BucketQuotaEnforce) Do(args []string, commandEnv *CommandEnv, 
 			collectionSize = collectionInfo.LogicalSize()
 		}
 		if c.processEachBucket(fc, filerBucketsPath, entry, writer, collectionSize) {
-			hasConfChanges = true
+			confChanges = append(confChanges, func(fc *filer.FilerConf) {
+				c.processEachBucket(fc, filerBucketsPath, entry, io.Discard, collectionSize)
+			})
 		}
 		return nil
 	}, "", false, math.MaxUint32)
@@ -86,19 +87,15 @@ func (c *commandS3BucketQuotaEnforce) Do(args []string, commandEnv *CommandEnv, 
 	}
 
 	// apply the configuration changes
-	if hasConfChanges && *applyQuotaLimit {
-
-		var buf2 bytes.Buffer
-		fc.ToText(&buf2)
-
-		if err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			return filer.SaveInsideFiler(context.Background(), client, filer.DirectoryEtcSeaweedFS, filer.FilerConfName, buf2.Bytes())
-		}); err != nil && err != filer_pb.ErrNotFound {
-			return err
-		}
+	if len(confChanges) > 0 && *applyQuotaLimit {
+		return updateFilerConf(commandEnv, func(fc *filer.FilerConf) {
+			for _, change := range confChanges {
+				change(fc)
+			}
+		})
 	}
 
-	return err
+	return nil
 
 }
 

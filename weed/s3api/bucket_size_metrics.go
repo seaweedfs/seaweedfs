@@ -1,7 +1,6 @@
 package s3api
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -158,7 +157,7 @@ func (s3a *S3ApiServer) enforceBucketQuotas(ctx context.Context, buckets []*file
 		return
 	}
 
-	changed := false
+	var flips []func(fc *filer.FilerConf) (flipped bool)
 	for _, bucket := range buckets {
 		var size float64
 		if info, found := collectionInfos[s3a.getCollectionName(bucket.Name)]; found {
@@ -168,22 +167,27 @@ func (s3a *S3ApiServer) enforceBucketQuotas(ctx context.Context, buckets []*file
 		readOnly, flipped := fc.ApplyBucketQuotaReadOnly(locPrefix, size, float64(bucket.Quota))
 		stats.UpdateBucketQuotaMetrics(bucket.Name, float64(bucket.Quota), readOnly)
 		if flipped {
-			changed = true
+			flips = append(flips, func(fc *filer.FilerConf) bool {
+				_, flipped := fc.ApplyBucketQuotaReadOnly(locPrefix, size, float64(bucket.Quota))
+				return flipped
+			})
 			glog.V(0).Infof("bucket %s quota enforcement: readOnly=%v (size=%.0f quota=%d)", bucket.Name, readOnly, size, bucket.Quota)
 		}
 	}
 
-	if !changed {
+	if len(flips) == 0 {
 		return
 	}
 
-	var buf bytes.Buffer
-	if err := fc.ToText(&buf); err != nil {
-		glog.Errorf("serialize filer.conf for quota enforcement: %v", err)
-		return
-	}
 	if err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer.SaveInsideFiler(ctx, client, filer.DirectoryEtcSeaweedFS, filer.FilerConfName, buf.Bytes())
+		return filer.UpdateFilerConf(ctx, client, nil, func(fc *filer.FilerConf) (changed bool, err error) {
+			for _, flip := range flips {
+				if flip(fc) {
+					changed = true
+				}
+			}
+			return changed, nil
+		})
 	}); err != nil {
 		glog.Errorf("save filer.conf for quota enforcement: %v", err)
 	}
