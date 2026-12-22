@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -221,6 +223,30 @@ func TestScopeWormRefusesDirectoryHoldingObjectLockedVersion(t *testing.T) {
 				}
 				if _, err := store.FindEntry(context.Background(), lockedVersionPath); tc.locked != (err == nil) {
 					t.Errorf("version after scoped %s: %v", op.name, err)
+				}
+			})
+		}
+	}
+}
+
+func TestUploadRechecksObjectLockUnderWriteLock(t *testing.T) {
+	for _, tc := range objectLockCases() {
+		for _, query := range []string{"", "?op=append"} {
+			t.Run(tc.name+query, func(t *testing.T) {
+				server, store := newObjectLockServer(t, tc.lock)
+				server.option.SaveToFilerLimit = 1024
+
+				r := httptest.NewRequest(http.MethodPut, lockedVersionPath+query, nil)
+				_, err, _ := server.saveMetaData(context.Background(), r, "v_1", "", &operation.StorageOption{}, 1024, nil, nil, 3, []byte("new"))
+				if refused := err != nil && err.Error() == constants.ErrMsgOperationNotPermitted; refused != tc.locked || err != nil && !refused {
+					t.Fatalf("write = %v, locked %v", err, tc.locked)
+				}
+				entry, err := store.FindEntry(context.Background(), lockedVersionPath)
+				if err != nil {
+					t.Fatalf("FindEntry: %v", err)
+				}
+				if kept := string(entry.Content) == "kept"; kept != tc.locked {
+					t.Errorf("version content after write = %q, locked %v", entry.Content, tc.locked)
 				}
 			})
 		}

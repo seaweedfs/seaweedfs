@@ -392,6 +392,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			return
 		}
 		if existingEntry != nil {
+			if fs.filer.FilerConf.WormEnforced(path, existingEntry.WORMEnforcedAtTsNs) || fs.objectLocked(existingEntry) {
+				replyerr = errors.New(constants.ErrMsgOperationNotPermitted)
+				return
+			}
 			if existingEntry.IsInRemoteOnly() && (len(fileChunks) > 0 || len(content) > 0) {
 				replyerr = errors.New(constants.ErrMsgPartialWriteRemoteOnly)
 				return
@@ -638,6 +642,14 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		unlock, waited := fs.lockEntryWrite("CreateEntry", util.FullPath(path))
 		defer unlock()
 		skipParents = skipParents && !waited
+		// The entry may have come under Object Lock or WORM since checkPermissions.
+		if enforced, err := fs.wormEnforcedForEntry(ctx, path); err != nil {
+			replyerr = err
+			return
+		} else if enforced {
+			replyerr = errors.New(constants.ErrMsgOperationNotPermitted)
+			return
+		}
 	}
 
 	var dbErr error
