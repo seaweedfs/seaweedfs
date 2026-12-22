@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
@@ -158,25 +159,26 @@ func TestMaxVolumeIdFileConcurrentResume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// While a freeze is being written, a resume matches the old mirror
-	// but must not skip its write. The temporary file signals that the
-	// writer has taken its snapshot; it may also finish before we see it.
+	// Holding the mirror lock keeps the freeze write outstanding. A resume
+	// matches the old mirror but must wait for that write, not skip its own.
+	topo.maxVolumeIdFileLock.Lock()
 	topo.SetGrowthFrozen(true, 456, 0)
-	done := make(chan error, 1)
-	go func() { done <- topo.PersistMaxVolumeId(7) }()
-	for len(done) == 0 {
-		if _, err := os.Stat(file + ".tmp"); err == nil {
-			break
-		}
-		runtime.Gosched()
-	}
+	freeze := make(chan error, 1)
+	go func() { freeze <- topo.PersistMaxVolumeId(7) }()
 	topo.SetGrowthFrozen(false, 0, 456)
-	err := topo.PersistMaxVolumeId(7)
-	if freezeErr := <-done; freezeErr != nil {
-		t.Fatal(freezeErr)
+	resume := make(chan error, 1)
+	go func() { resume <- topo.PersistMaxVolumeId(7) }()
+	select {
+	case err := <-resume:
+		topo.maxVolumeIdFileLock.Unlock()
+		t.Fatalf("resume returned %v while a freeze write was outstanding", err)
+	case <-time.After(100 * time.Millisecond):
 	}
-	if err != nil {
-		t.Fatal(err)
+	topo.maxVolumeIdFileLock.Unlock()
+	for _, done := range []chan error{freeze, resume} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 	}
 	restarted := NewTopology("topo", nil, 0, 5, false)
 	restarted.SetMaxVolumeIdFile(file)
@@ -202,5 +204,41 @@ func TestMaxVolumeIdFileFreezeInstantMoves(t *testing.T) {
 	restarted.SetMaxVolumeIdFile(file)
 	if frozen, at := restarted.GrowthFreezeState(); !frozen || at != 200 {
 		t.Fatalf("restored freeze %t at %d, want true at 200", frozen, at)
+	}
+}
+
+func TestMaxVolumeIdFileRewriteAfterDirSyncFailure(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs directory permissions to fail the directory sync")
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "max_volume_id")
+	topo := NewTopology("topo", nil, 0, 5, false)
+	topo.SetMaxVolumeIdFile(file)
+	if err := topo.PersistMaxVolumeId(3); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without read permission the rename lands but the directory sync fails.
+	if err := os.Chmod(dir, 0300); err != nil {
+		t.Fatal(err)
+	}
+	topo.SetGrowthFrozen(true, 100, 0)
+	err := topo.PersistMaxVolumeId(3)
+	if chmodErr := os.Chmod(dir, 0700); chmodErr != nil {
+		t.Fatal(chmodErr)
+	}
+	if err == nil {
+		t.Fatal("expected the directory sync to fail")
+	}
+	topo.SetGrowthFrozen(false, 0, 100)
+	if err := topo.PersistMaxVolumeId(3); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := NewTopology("topo", nil, 0, 5, false)
+	restarted.SetMaxVolumeIdFile(file)
+	if frozen, at := restarted.GrowthFreezeState(); frozen || restarted.GetMaxVolumeId() != 3 {
+		t.Fatalf("restored freeze %t at %d, max volume id %d; want unfrozen at 3", frozen, at, restarted.GetMaxVolumeId())
 	}
 }
