@@ -150,7 +150,8 @@ func inCollections(collections []*Collection, vid needle.VolumeId) bool {
 // with no unfenced collection under its name now, is fenced too: it gets that
 // collection's own layout, nil once gone, to release its claim, and does not
 // publish the name again. A request that follows the collection published in
-// its place is bound to it, so that collection's delete fences it too. A delete that fences it during the lookup
+// its place, while no delete finished since the assign, is bound to it, so
+// that collection's delete fences it too. A delete that fences it during the lookup
 // waits for the lookup before it unpublishes the name, and the lookup never
 // waits behind a delete for the volume in flight.
 func (t *Topology) GrowRequestLayout(option *VolumeGrowOption) (vl *VolumeLayout, fenced bool) {
@@ -162,9 +163,8 @@ func (t *Topology) GrowRequestLayout(option *VolumeGrowOption) (vl *VolumeLayout
 			}
 			time.Sleep(time.Millisecond)
 		}
-		option.deletesSeen = t.deletes.Load()
 		published, found := t.FindCollection(c.Name)
-		if c.isDeleting() || !found || published.isDeleting() {
+		if c.isDeleting() || !found || published.isDeleting() || published != c && t.deletes.Load() != option.deletesSeen {
 			vl, _ = c.GetVolumeLayout(option.ReplicaPlacement, option.Ttl, option.DiskType)
 			return vl, true
 		}

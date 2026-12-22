@@ -977,13 +977,14 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	vid, count, volumeLocationList, shouldGrow, err = volumeLayout.PickForWrite(requestedCount, option)
 	// Its volumes are about to be deleted: a write placed there is lost, and a
 	// grow queued for it would recreate the collection after the delete.
+	deletes := t.deletes.Load()
 	c, found := t.FindCollection(option.Collection)
 	if found && c.isDeleting() {
 		return "", 0, nil, false, fmt.Errorf("collection %q is being deleted", option.Collection)
 	}
 	if found && option.collection == nil && c.hasLayout(volumeLayout) {
 		// nor into one recreated under the name once the delete is done
-		option.collection = c
+		option.collection, option.deletesSeen = c, deletes
 	}
 	if err != nil {
 		return "", 0, nil, shouldGrow, fmt.Errorf("failed to find writable volumes for collection:%s replication:%s ttl:%s error: %v", option.Collection, option.ReplicaPlacement.String(), option.Ttl.String(), err)
