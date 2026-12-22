@@ -54,7 +54,7 @@ type spatialPlan struct {
 
 // resolveSpatialPlan is the spatial plan for the table, or nil when it does not qualify.
 func resolveSpatialPlan(config Config, meta table.Metadata) *spatialPlan {
-	if !config.SpatialClustering || meta == nil || meta.Version() < 3 || meta.CurrentSchema() == nil {
+	if !config.SpatialClustering || meta == nil || meta.FormatVersion() < 3 || meta.CurrentSchema() == nil {
 		return nil
 	}
 	if !meta.SortOrder().IsUnsorted() {

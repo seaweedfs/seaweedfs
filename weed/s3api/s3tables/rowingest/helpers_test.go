@@ -19,7 +19,7 @@ func allTypesSchema() *iceberg.Schema {
 		iceberg.NestedField{ID: 3, Name: "i", Type: iceberg.PrimitiveTypes.Int32},
 		iceberg.NestedField{ID: 4, Name: "f", Type: iceberg.PrimitiveTypes.Float32},
 		iceberg.NestedField{ID: 5, Name: "d", Type: iceberg.PrimitiveTypes.Float64},
-		iceberg.NestedField{ID: 6, Name: "dec", Type: iceberg.DecimalTypeOf(9, 2)},
+		iceberg.NestedField{ID: 6, Name: "dec", Type: iceberg.MustDecimalTypeOf(9, 2)},
 		iceberg.NestedField{ID: 7, Name: "dt", Type: iceberg.PrimitiveTypes.Date},
 		iceberg.NestedField{ID: 8, Name: "t", Type: iceberg.PrimitiveTypes.Time},
 		iceberg.NestedField{ID: 9, Name: "ts", Type: iceberg.PrimitiveTypes.Timestamp},
@@ -27,7 +27,7 @@ func allTypesSchema() *iceberg.Schema {
 		iceberg.NestedField{ID: 11, Name: "s", Type: iceberg.PrimitiveTypes.String},
 		iceberg.NestedField{ID: 12, Name: "u", Type: iceberg.PrimitiveTypes.UUID},
 		iceberg.NestedField{ID: 13, Name: "bin", Type: iceberg.PrimitiveTypes.Binary},
-		iceberg.NestedField{ID: 14, Name: "fx", Type: iceberg.FixedTypeOf(4)},
+		iceberg.NestedField{ID: 14, Name: "fx", Type: iceberg.MustFixedTypeOf(4)},
 		iceberg.NestedField{ID: 15, Name: "st", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
 			{ID: 16, Name: "a", Type: iceberg.PrimitiveTypes.Int32, Required: true},
 			{ID: 17, Name: "b", Type: iceberg.PrimitiveTypes.String},

@@ -126,7 +126,7 @@ func ForeignPartitionManifest(
 		t.Fatalf("close foreign manifest writer: %v", err)
 	}
 
-	return foreign.Bytes(), iceberg.NewManifestFile(2, manifest.FilePath(), int64(foreign.Len()), manifest.PartitionSpecID(), 1).AddedFiles(1).SequenceNum(1, 1).Build()
+	return foreign.Bytes(), iceberg.NewManifestBuilder(2, manifest.FilePath(), int64(foreign.Len()), manifest.PartitionSpecID(), 1).AddedFiles(1).SequenceNumber(1, 1).Build()
 }
 
 func findAvroField(t *testing.T, record map[string]any, name string) map[string]any {

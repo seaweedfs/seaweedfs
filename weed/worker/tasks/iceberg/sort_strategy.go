@@ -98,15 +98,15 @@ func resolveCompactionSortFields(meta table.Metadata) ([]compactionSortField, er
 			return nil, errUnsupportedTableSortOrder
 		}
 
-		field, ok := schema.FindFieldByID(sortField.SourceID())
+		field, ok := schema.FindFieldByID(sortField.FirstSourceID())
 		if !ok {
-			return nil, fmt.Errorf("table sort field %d not found in schema", sortField.SourceID())
+			return nil, fmt.Errorf("table sort field %d not found in schema", sortField.FirstSourceID())
 		}
 		if _, ok := field.Type.(iceberg.PrimitiveType); !ok {
 			return nil, fmt.Errorf("table sort field %q is not a primitive column", field.Name)
 		}
 
-		columnPath, ok := schema.FindColumnName(sortField.SourceID())
+		columnPath, ok := schema.FindColumnName(sortField.FirstSourceID())
 		if !ok {
 			columnPath = field.Name
 		}

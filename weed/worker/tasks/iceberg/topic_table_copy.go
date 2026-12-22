@@ -371,7 +371,7 @@ func topicTablePartition(spec *iceberg.PartitionSpec, schema *iceberg.Schema, pa
 	values := map[int]any{}
 	var key strings.Builder
 	for _, field := range spec.Fields() {
-		source, ok := schema.FindFieldByID(field.SourceID())
+		source, ok := schema.FindFieldByID(field.FirstSourceID())
 		if !ok {
 			return nil, "", fmt.Errorf("partition field %s has no source column", field.Name)
 		}

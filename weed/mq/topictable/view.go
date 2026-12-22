@@ -406,7 +406,7 @@ func readManifestFiles(ctx context.Context, filers filer_pb.FilerClient, tableDi
 	}
 	partitionFieldID := -1
 	for _, field := range spec.Fields() {
-		if source, ok := schema.FindFieldByID(field.SourceID()); ok && source.Name == PartitionColumn {
+		if source, ok := schema.FindFieldByID(field.FirstSourceID()); ok && source.Name == PartitionColumn {
 			if _, identity := field.Transform.(iceberg.IdentityTransform); identity {
 				partitionFieldID = field.FieldID
 			}
