@@ -290,6 +290,8 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			if stored := createEvent.GetEventNotification().GetNewEntry(); stored != nil {
 				linkedEntry = proto.Clone(stored).(*filer_pb.Entry)
 				linkedEntry.Name = oldEntry.Name
+				// the filer stores the name with the file as its record has it
+				request.Entry = proto.Clone(stored).(*filer_pb.Entry)
 			}
 			if applyErr := wfs.applyLocalMetadataEvent(context.Background(), createEvent); applyErr != nil {
 				glog.Warningf("link %s: best-effort metadata apply failed: %v", newEntryPath, applyErr)
