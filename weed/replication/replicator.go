@@ -3,6 +3,7 @@ package replication
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -165,11 +166,13 @@ func (r *Replicator) isExcluded(path string) bool {
 }
 
 func (r *Replicator) sourceToSinkKey(sourceKey, dateKey string) string {
-	return util.Join(r.sink.GetSinkToDirectory(), dateKey, sourceKey[len(r.source.Dir):])
+	return r.sourceToSinkPath(sourceKey, dateKey)
 }
 
 func (r *Replicator) sourceToSinkPath(sourcePath, dateKey string) string {
-	return util.Join(r.sink.GetSinkToDirectory(), dateKey, sourcePath[len(r.source.Dir):])
+	// the source directory may be configured with a trailing slash
+	relative := strings.TrimPrefix(sourcePath, strings.TrimSuffix(r.source.Dir, "/"))
+	return util.Join(r.sink.GetSinkToDirectory(), dateKey, relative)
 }
 
 func metadataEventTarget(key string, newEntry *filer_pb.Entry, newParentPath string) (targetKey, targetParent string) {

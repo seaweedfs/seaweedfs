@@ -9,6 +9,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var _ sink.ReplicationSink = (*recordingSink)(nil)
@@ -488,5 +490,34 @@ func TestReplicateDeletesHandTheDeletedVersionToTheSink(t *testing.T) {
 	}
 	if len(s.deleteCalls) != 2 || s.deleteCalls[0].key != "/dest/dir/gone.bin" || s.deleteCalls[1].key != "/dest/dir/old.bin" {
 		t.Fatalf("deletes = %+v", s.deleteCalls)
+	}
+}
+
+// filer.sync and filer.backup accept a source directory with or without a
+// trailing slash, so filer.replicate does too.
+func TestReplicateSourceDirSpelling(t *testing.T) {
+	for _, tc := range []struct {
+		sourceDir string
+		key       string
+		want      string
+	}{
+		{sourceDir: "/buckets", key: "/buckets/a.txt", want: "/backup/a.txt"},
+		{sourceDir: "/buckets/", key: "/buckets/a.txt", want: "/backup/a.txt"},
+		{sourceDir: "/buckets/", key: "/buckets/b/a.txt", want: "/backup/b/a.txt"},
+		{sourceDir: "/", key: "/a.txt", want: "/backup/a.txt"},
+	} {
+		t.Run(tc.sourceDir+" "+tc.key, func(t *testing.T) {
+			s := &recordingSink{name: "local", sinkToDirectory: "/backup", updateFoundExisting: true}
+			r := &Replicator{sink: s, source: &source.FilerSource{Dir: tc.sourceDir}}
+			parent, name := util.FullPath(tc.key).DirAndName()
+			entry := &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}}
+
+			require.NoError(t, r.Replicate(context.Background(), tc.key, &filer_pb.EventNotification{NewEntry: entry, NewParentPath: parent}))
+			require.NoError(t, r.Replicate(context.Background(), tc.key, &filer_pb.EventNotification{OldEntry: entry, NewEntry: entry, NewParentPath: parent}))
+
+			assert.Equal(t, []createCall{{key: tc.want}}, s.createCalls)
+			wantParent, _ := util.FullPath(tc.want).DirAndName()
+			assert.Equal(t, []updateCall{{key: tc.want, newParentPath: wantParent}}, s.updateCalls)
+		})
 	}
 }
