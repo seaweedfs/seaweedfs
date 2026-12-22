@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -68,21 +69,15 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	// The filer does not have a file created here that was never flushed.
+	if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok && wfs.deferredCreatePending(fh) {
+		if flushStatus := wfs.publishHeld(fh, metadataFlushTimeout); flushStatus != fuse.OK {
+			return flushStatus
+		}
+	}
 	// A queued close may not have created or updated the source on the filer.
 	if !wfs.waitForPendingAsyncFlush(ctx, sourceInode) {
 		return fuse.EINTR
-	}
-	// Nor has a file created here that is still open and was never flushed.
-	if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok {
-		fhLock := wfs.fhLockTable.AcquireLock("Link", fh.fh, util.SharedLock)
-		unpublished := fh.unpublishedCreate()
-		wfs.fhLockTable.ReleaseLock(fh.fh, fhLock)
-		if unpublished {
-			// not the caller's flush: a file of uid or gid 0 stays that
-			if flushStatus := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataFlushTimeout); flushStatus != fuse.OK {
-				return flushStatus
-			}
-		}
 	}
 	oldEntry, _, status := wfs.maybeLoadEntry(ctx, oldEntryPath)
 	if status != fuse.OK {
@@ -343,17 +338,37 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	wfs.syncHardLinkSiblings(ctx, sourceInode, oldEntry, linkVersionTsNs, oldEntryPath, newEntryPath)
 
 	if fh, found := wfs.fhMap.FindFileHandle(sourceInode); found {
-		// The kernel takes the size in this reply as the file's, whatever it
-		// wrote since, and the stored entry lacks the writes not flushed yet:
-		// the next append would land on them.
-		wfs.outputHandleEntry(out, sourceInode, fh)
-		linked := request.Entry
-		out.Nlink, out.Ctime, out.Ctimensec = uint32(linked.HardLinkCounter), uint64(linked.Attributes.Ctime), uint32(linked.Attributes.CtimeNs)
+		wfs.outputLinkedHandle(out, sourceInode, fh, request.Entry)
 	} else {
 		wfs.outputPbEntry(out, sourceInode, request.Entry)
 	}
 
 	return fuse.OK
+}
+
+// outputLinkedHandle answers a link of a file that is open here. The kernel
+// takes the size in the reply as the file's, whatever it wrote since, and the
+// stored entry lacks the writes not flushed yet: the next append would land on
+// them. So the size and the times come from the handle, and a mode or an owner
+// changed through it. The rest is as linked: another client may have changed
+// it unseen by the handle.
+func (wfs *WFS) outputLinkedHandle(out *fuse.EntryOut, inode uint64, fh *FileHandle, linked *filer_pb.Entry) {
+	lock := wfs.fhLockTable.AcquireLock("outputLinkedHandle", fh.fh, util.SharedLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	fh.entry.RLock()
+	defer fh.entry.RUnlock()
+	wfs.outputPbEntry(out, inode, fh.entry.Entry)
+	held, base, stored := fh.entry.Entry.GetAttributes(), fh.baseEntry.Load().GetAttributes(), linked.Attributes
+	if held.GetFileMode() == base.GetFileMode() {
+		out.Mode = toSyscallMode(os.FileMode(stored.FileMode))
+	}
+	if held.GetUid() == base.GetUid() {
+		out.Uid = stored.Uid
+	}
+	if held.GetGid() == base.GetGid() {
+		out.Gid = stored.Gid
+	}
+	out.Nlink, out.Ctime, out.Ctimensec = uint32(linked.HardLinkCounter), uint64(stored.Ctime), uint32(stored.CtimeNs)
 }
 
 // applyLinkSourceUpdate applies the filer's answer to an update of a link's

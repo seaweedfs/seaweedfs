@@ -4,7 +4,9 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -333,6 +335,65 @@ func TestLinkStoresAnOpenFileTheFilerDoesNotHaveYet(t *testing.T) {
 	wantStored(t, fake, "final", 2, 2)
 }
 
+// On a writeback mount the close of a new file leaves its flush to the last
+// release, which may come while a link stores the file. When the link cannot,
+// the release still queues that flush: the close has returned success.
+func TestLinkLeavesAClosedFileItsQueuedFlush(t *testing.T) {
+	for _, taken := range []bool{false, true} {
+		t.Run(fmt.Sprintf("name taken %v", taken), func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.option.FilerMountRootPath = "/"
+			fake := &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}
+			startFakeFiler(t, wfs, fake)
+			fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
+			fh.UpdateEntry(func(e *filer_pb.Entry) {
+				e.Chunks = []*filer_pb.FileChunk{linkHandleChunk(1, 0)}
+				e.Attributes.FileSize = 100
+			})
+			fh.asyncFlushPending = true
+			wfs.pendingAsyncFlush = map[uint64]chan struct{}{}
+			wfs.asyncFlushCh = make(chan *asyncFlushItem, 1)
+			opens := func() int64 {
+				wfs.fhMap.RLock()
+				defer wfs.fhMap.RUnlock()
+				return fh.counter
+			}
+			fake.beforeCreate = func() {
+				before := opens()
+				go wfs.ReleaseHandle(fh.fh)
+				for opens() == before {
+					time.Sleep(time.Millisecond)
+				}
+				if taken {
+					fake.store(&filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600, Crtime: 9}})
+				}
+			}
+			in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
+			code := wfs.Link(make(chan struct{}), in, "final", &fuse.EntryOut{})
+			if (code != fuse.OK) != taken {
+				t.Fatalf("link: %v", code)
+			}
+			if !taken {
+				if _, open := wfs.fhMap.FindFileHandle(inode); open || len(wfs.asyncFlushCh) != 0 {
+					t.Fatalf("the stored file is still open: %v, %d flushes queued", open, len(wfs.asyncFlushCh))
+				}
+				wantStored(t, fake, "tmp", 1, 2)
+				return
+			}
+			fake.mu.Lock()
+			delete(fake.records, "tmp")
+			fake.mu.Unlock()
+			select {
+			case item := <-wfs.asyncFlushCh:
+				wfs.processAsyncFlushItem(item)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the flush the close was promised is not queued")
+			}
+			wantStored(t, fake, "tmp", 1, 0)
+		})
+	}
+}
+
 // Another mount created a file at the name before this one was flushed. The
 // link fails, and does not take the other file for this one.
 func TestLinkOfAnOpenFileWhoseNameIsTaken(t *testing.T) {
@@ -356,27 +417,37 @@ func TestLinkOfAnOpenFileWhoseNameIsTaken(t *testing.T) {
 // The kernel takes the size in the reply to a link as the file's. With writes
 // or a truncate not flushed yet only the open handle knows it: the stored size
 // had the next append overwrite the writes before it. The count and the ctime
-// are the link's, also when another mount's write keeps the handle from
-// taking them.
+// are the link's, also when another mount's change keeps the handle from
+// taking them, and so are the mode and the owner unless they changed here.
 func TestLinkReplyHasTheSizeOfTheOpenHandle(t *testing.T) {
 	appended := func(e *filer_pb.Entry) {
 		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 		e.Attributes.FileSize, e.Attributes.Mtime = 200, 5
 	}
+	private := func(e *filer_pb.Entry) {
+		e.Attributes.FileMode, e.Attributes.Uid, e.Attributes.Gid = 0o400, 3000, 30
+	}
+	type owned struct{ mode, uid, gid uint32 }
 	for _, tc := range []struct {
-		what   string
-		change func(*filer_pb.Entry)
-		peer   bool
-		size   uint64
-		mtime  uint64
+		what         string
+		change, peer func(*filer_pb.Entry)
+		size, mtime  uint64
+		owned        owned
 	}{
-		{"nothing pending", nil, false, 100, 1},
-		{"a write pending", appended, false, 200, 5},
+		{"nothing pending", nil, nil, 100, 1, owned{0o600, 1000, 20}},
+		{"a write pending", appended, nil, 200, 5, owned{0o600, 1000, 20}},
 		{"a truncate pending", func(e *filer_pb.Entry) {
 			e.Chunks = nil
 			e.Attributes.FileSize, e.Attributes.Mtime = 50, 5
-		}, false, 50, 5},
-		{"a write pending, and one of another mount", appended, true, 200, 5},
+		}, nil, 50, 5, owned{0o600, 1000, 20}},
+		{"a write pending, and one of another mount", appended, func(e *filer_pb.Entry) {
+			e.Chunks = append(e.Chunks, linkHandleChunk(7, 200))
+			e.Attributes.FileSize, e.Attributes.Mtime = 300, 7
+		}, 200, 5, owned{0o600, 1000, 20}},
+		{"a chmod and chown of another mount", nil, private, 100, 1, owned{0o400, 3000, 30}},
+		{"a write pending, a chmod and chown of another mount", appended, private, 200, 5, owned{0o400, 3000, 30}},
+		{"a chmod pending, a chmod and chown of another mount", func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o640 }, private, 100, 1, owned{0o640, 3000, 30}},
+		{"a chown pending, a chmod and chown of another mount", func(e *filer_pb.Entry) { e.Attributes.Uid, e.Attributes.Gid = 1001, 21 }, private, 100, 1, owned{0o400, 1001, 21}},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
 			wfs, fake, fh, inode := openLinkTestFile(t)
@@ -384,10 +455,9 @@ func TestLinkReplyHasTheSizeOfTheOpenHandle(t *testing.T) {
 				fh.UpdateEntry(tc.change)
 				fh.dirtyMetadata = true
 			}
-			if tc.peer {
+			if tc.peer != nil {
 				entry := fake.stored("tmp")
-				entry.Chunks = append(entry.Chunks, linkHandleChunk(7, 200))
-				entry.Attributes.FileSize, entry.Attributes.Mtime = 300, 7
+				tc.peer(entry)
 				fake.store(entry)
 			}
 			out := &fuse.EntryOut{}
@@ -396,9 +466,12 @@ func TestLinkReplyHasTheSizeOfTheOpenHandle(t *testing.T) {
 				t.Fatalf("link: %v", code)
 			}
 			linked := fake.stored("final").Attributes
-			if out.NodeId != inode || out.Attr.Size != tc.size || out.Attr.Mtime != tc.mtime || out.Attr.Nlink != 2 || out.Attr.Uid != 1000 ||
+			if out.NodeId != inode || out.Attr.Size != tc.size || out.Attr.Mtime != tc.mtime || out.Attr.Nlink != 2 ||
 				out.Attr.Ctime != uint64(linked.Ctime) || out.Attr.Ctimensec != uint32(linked.CtimeNs) {
-				t.Fatalf("the reply has %+v, want size %d, mtime %d, 2 links, uid 1000 and ctime %d.%09d", out.Attr, tc.size, tc.mtime, linked.Ctime, linked.CtimeNs)
+				t.Fatalf("the reply has %+v, want size %d, mtime %d, 2 links and ctime %d.%09d", out.Attr, tc.size, tc.mtime, linked.Ctime, linked.CtimeNs)
+			}
+			if got := (owned{out.Attr.Mode, out.Attr.Uid, out.Attr.Gid}); got != (owned{syscall.S_IFREG | tc.owned.mode, tc.owned.uid, tc.owned.gid}) {
+				t.Fatalf("the reply has mode, uid and gid %o, want %o", got, tc.owned)
 			}
 		})
 	}
