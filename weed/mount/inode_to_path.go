@@ -245,14 +245,26 @@ func (i *InodeToPath) EnsurePath(path util.FullPath, isDirectory bool) bool {
 func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool) uint64 {
 	i.Lock()
 	defer i.Unlock()
-	inode, found := i.path2inode[path]
-	if ie := i.inode2path[inode]; isLookup && found && !isHardlink && possibleInode != inode && ie != nil && ie.extraPaths != nil {
+	if inode, found := i.path2inode[path]; found && isLookup && !isHardlink && possibleInode != inode {
 		// An inode with other names is a hard-linked file, and this entry is
-		// not: another file has the name now. A listing hands out entries it
-		// read earlier, maybe from before the name was linked here.
-		_, dropped := i.removeAlias(inode, path)
-		found = !dropped
+		// not: another file has the name now.
+		i.removeAlias(inode, path)
 	}
+	return i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup)
+}
+
+// LookupListed takes the lookup reference of a listed entry. A listing hands
+// out entries it read earlier, maybe from before the name was linked here, so
+// the name stays with the inode that has it.
+func (i *InodeToPath) LookupListed(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64) uint64 {
+	i.Lock()
+	defer i.Unlock()
+	return i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true)
+}
+
+// lookup requires the table lock.
+func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool) uint64 {
+	inode, found := i.path2inode[path]
 	if !found {
 		if possibleInode == 0 {
 			inode = path.AsInode(unixTime)

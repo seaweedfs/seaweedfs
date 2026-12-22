@@ -1811,21 +1811,29 @@ func (wfs *WFS) followSurvivingLink(fh *FileHandle, owner uint64, removed util.F
 	return ok
 }
 
-// hardLinkLostName tells the open handle of the hard-linked file an event took
-// a name from, when the name leads to it no more: a lookup or a create here has
-// given the name to the file that holds it now, ahead of the event.
+// hardLinkLostName tells the open handles of the hard-linked file an event took
+// a name from, when the name leads to none of them any more: a lookup or a
+// create here has given the name to the file that holds it now, ahead of the
+// event.
 func (wfs *WFS) hardLinkLostName(invalidation meta_cache.EntryInvalidation) {
 	inode, _ := wfs.inodeToPath.GetInode(invalidation.Path)
-	fh := wfs.fhMap.FindHardLink(invalidation.LiveHardLinkId, inode)
-	if fh == nil || fh.inode == inode {
-		return
+	for _, fh := range wfs.fhMap.FindHardLink(invalidation.LiveHardLinkId, inode) {
+		if fh.inode == inode {
+			return
+		}
+		wfs.refreshLinkedHandle(fh, invalidation.LiveHardLinkId)
 	}
+}
+
+// refreshLinkedHandle makes fh remember a name its inode still has, and its
+// next flush read what the filer stores of the file under hardLinkId.
+func (wfs *WFS) refreshLinkedHandle(fh *FileHandle, hardLinkId []byte) {
 	lock := wfs.fhLockTable.AcquireLock("hardLinkLostName", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	if survivor, status := wfs.inodeToPath.GetPath(fh.inode); status == fuse.OK && !fh.isDeleted {
 		fh.RememberPath(survivor)
 		wfs.readAuth.TrackHandle(survivor, fh)
-		fh.linkRefresh = invalidation.LiveHardLinkId
+		fh.linkRefresh = hardLinkId
 	}
 }
 

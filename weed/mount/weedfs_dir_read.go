@@ -254,7 +254,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		}
 		var inode uint64
 		if takesLookupRef {
-			inode = wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, entry.Inode, false)
+			inode = wfs.inodeToPath.LookupListed(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, entry.Inode)
 		} else {
 			inode = wfs.inodeToPath.InodeForListing(childPath, entry.Crtime.Unix(), entry.Inode)
 		}
@@ -270,6 +270,10 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		} else {
 			entryOut := out.AddEntryPlus(dirEntry)
 			if entryOut == nil {
+				// The kernel never gets an entry that did not fit, so it never forgets it.
+				if takesLookupRef {
+					wfs.Forget(inode, 1)
+				}
 				return false
 			}
 			if fh, found := wfs.fhMap.FindFileHandle(inode); found {
@@ -280,14 +284,6 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 			replied = append(replied, inode)
 			if entry.IsDirectory() {
 				wfs.applyInMemoryDirMtime(&entryOut.Attr, inode)
-			}
-			// Taken only once the entry is really in the sink, so one that did not
-			// fit leaves no reference behind. The fallback covers a racing Forget:
-			// the listed entry takes no name, and the reference counts only while
-			// the name still leads to the inode this reply carries.
-			if takesLookupRef && !wfs.inodeToPath.IncrementNlookup(inode) &&
-				wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, entry.Inode, false) == inode {
-				wfs.inodeToPath.IncrementNlookup(inode)
 			}
 		}
 		if len(sentNames) == 0 {

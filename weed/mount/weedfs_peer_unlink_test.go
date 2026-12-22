@@ -946,3 +946,96 @@ func TestLookupAheadOfPeerEventMovesOpenHandle(t *testing.T) {
 		})
 	}
 }
+
+// The names of a file whose entry has no inode number can be open as an inode
+// each. Whichever of them had the name, its handle hears that it is lost.
+func TestLostNameReachesEveryHandleOfTheFile(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	wfs.inodeToPath.RemovePath("/final", nil)
+	second := wfs.inodeToPath.Lookup("/final", 1, false, true, 0, true)
+	other, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, second, fake.stored("final"), fake.stamp, 0)
+	t.Cleanup(func() { other.dirtyPages.Destroy() })
+	for range 20 { // whatever order the map gives them in
+		fh.linkRefresh, other.linkRefresh = nil, nil
+		wfs.hardLinkLostName(meta_cache.EntryInvalidation{Path: "/gone", LiveHardLinkId: fh.baseEntry.Load().HardLinkId})
+		if fh.linkRefresh == nil || other.linkRefresh == nil {
+			t.Fatalf("the next flush reads what the filer stores: %v and %v, want both", fh.linkRefresh != nil, other.linkRefresh != nil)
+		}
+	}
+}
+
+// A listing replies with an entry it read before a link here gave the name to
+// another file. That file keeps the name, whether the link came before the
+// entry's turn or, with the kernel forgetting the name, while it was replied.
+func TestListingKeepsANameLinkedMeanwhile(t *testing.T) {
+	for _, at := range []string{"tmp", "x"} {
+		t.Run("linked at "+at, func(t *testing.T) {
+			wfs, fake, _, inode := openLinkTestFile(t)
+			wfs.dhMap = NewDirectoryHandleToInode()
+			linkInRoot(t, wfs, inode, "final")
+			peerOverwrite(t, fake, "x")
+			var found fuse.EntryOut
+			if code := wfs.Lookup(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "x", &found); code != fuse.OK {
+				t.Fatalf("lookup x: %v", code)
+			}
+			wfs.inodeToPath.MarkChildrenCached("/")
+			for _, name := range []string{"tmp", "final", "x"} {
+				if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored(name)), 1); err != nil {
+					t.Fatalf("cache %s: %v", name, err)
+				}
+			}
+			var listed []string
+			sink := &interruptedSink{benchSink: benchSink{plus: true, takesRef: true, sinkLimit: 16}, onAdd: func(name string) {
+				if listed = append(listed, name); name == at {
+					wfs.inodeToPath.Forget(found.NodeId, 1, nil, nil)
+					wfs.inodeToPath.AddPath(inode, "/x")
+				}
+			}}
+			dh, _ := wfs.AcquireDirectoryHandle()
+			defer wfs.ReleaseDirectoryHandle(dh)
+			if code := wfs.doReadDirectory(context.Background(), &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: 1}, Fh: uint64(dh), Size: 1 << 20}, sink, true); code != fuse.OK {
+				t.Fatalf("readdirplus: %v", code)
+			}
+			if got := strings.Join(listed, " "); !strings.HasSuffix(got, "final tmp x") {
+				t.Fatalf("listed %q", got)
+			}
+			if got, _ := wfs.inodeToPath.GetInode("/x"); got != inode {
+				t.Fatalf("after the listing /x maps to %d, want %d", got, inode)
+			}
+		})
+	}
+}
+
+// The kernel never forgets an entry the reply had no room for.
+func TestListedEntryThatDoesNotFitHoldsNoReference(t *testing.T) {
+	wfs, fake, _, _ := openLinkTestFile(t)
+	wfs.dhMap = NewDirectoryHandleToInode()
+	peerOverwrite(t, fake, "a")
+	peerOverwrite(t, fake, "b")
+	wfs.inodeToPath.MarkChildrenCached("/")
+	for _, name := range []string{"a", "b"} {
+		if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored(name)), 1); err != nil {
+			t.Fatalf("cache %s: %v", name, err)
+		}
+	}
+	dh, _ := wfs.AcquireDirectoryHandle()
+	defer wfs.ReleaseDirectoryHandle(dh)
+	sink := &benchSink{plus: true, takesRef: true, sinkLimit: 3} // ".", ".." and a
+	if code := wfs.doReadDirectory(context.Background(), &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: 1}, Fh: uint64(dh), Size: 1 << 20}, sink, true); code != fuse.OK || sink.count != 3 {
+		t.Fatalf("readdirplus: %v, %d entries", code, sink.count)
+	}
+	if !wfs.inodeToPath.HasPath("/a") || wfs.inodeToPath.HasPath("/b") {
+		t.Fatalf("the table has /a %v, /b %v, want only the one the kernel got", wfs.inodeToPath.HasPath("/a"), wfs.inodeToPath.HasPath("/b"))
+	}
+}
+
+type interruptedSink struct {
+	benchSink
+	onAdd func(name string)
+}
+
+func (s *interruptedSink) AddEntryPlus(entry fuse.DirEntry) *fuse.EntryOut {
+	s.onAdd(entry.Name)
+	return s.benchSink.AddEntryPlus(entry)
+}
