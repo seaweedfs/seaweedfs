@@ -509,6 +509,10 @@ func (mc *MetaCache) updateHardLinkCountLocked(ctx context.Context, path util.Fu
 	if err != nil {
 		return err
 	}
+	// a build can have listed the name after the change
+	if versionTsNs != 0 && row.CommitTsNs > versionTsNs {
+		return nil
+	}
 	setCount(row)
 	if err := mc.leveldbStore.UpdateEntry(ctx, row); err != nil {
 		return err

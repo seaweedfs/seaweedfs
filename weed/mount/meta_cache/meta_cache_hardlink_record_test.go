@@ -450,15 +450,18 @@ func TestLinkRefreshDuringARebuild(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
 		listedTsNs, snapshotTsNs int64
-		listedLinks              int32
+		listedLinks, wantLinks   int32
 		refresh                  func(mc *MetaCache) error
 	}{
-		"with content looked up before a write": {250, 300, 3, func(mc *MetaCache) error {
+		"with content looked up before a write": {250, 300, 3, 3, func(mc *MetaCache) error {
 			lookedUp := linkedName("/d2/f", linkedFileId, 16, 3)
 			lookedUp.CommitTsNs = 150
 			return mc.UpdateEntryChecked(ctx, lookedUp, 200)
 		}},
-		"after a failed lookup": {150, 160, 2, func(mc *MetaCache) error {
+		"after a failed lookup": {150, 160, 2, 3, func(mc *MetaCache) error {
+			return mc.UpdateHardLinkCount(ctx, "/d2/f", linkedFileId, 3, time.Unix(50, 0), 200)
+		}},
+		"after a failed lookup, listed after a later link": {250, 300, 4, 4, func(mc *MetaCache) error {
 			return mc.UpdateHardLinkCount(ctx, "/d2/f", linkedFileId, 3, time.Unix(50, 0), 200)
 		}},
 	} {
@@ -483,8 +486,8 @@ func TestLinkRefreshDuringARebuild(t *testing.T) {
 				t.Fatalf("complete: %v", err)
 			}
 			wantLinkedSize(t, mc, "after the rebuild", 24, "/d1/f", "/d2/f")
-			if entry, _, err := mc.FindEntry(ctx, "/d1/f"); err != nil || entry.HardLinkCounter != 3 {
-				t.Errorf("/d1/f is %+v (%v), want 3 links", entry, err)
+			if entry, _, err := mc.FindEntry(ctx, "/d1/f"); err != nil || entry.HardLinkCounter != tc.wantLinks {
+				t.Errorf("/d1/f is %+v (%v), want %d links", entry, err, tc.wantLinks)
 			}
 		})
 	}
