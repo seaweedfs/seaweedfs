@@ -187,8 +187,8 @@ func TestRefusedFallocateDoesNotCacheTheRemoteObject(t *testing.T) {
 	}
 }
 
-func TestCopyFileRangeIntoRemoteOnlyFileKeepsItsContent(t *testing.T) {
-	w, handle, peer := openRemoteOnlyFile(t)
+func openCopySource(t *testing.T, w *WFS) *FileHandle {
+	t.Helper()
 	w.copyBufferPool.New = func() any { return make([]byte, 1024) }
 	path := util.FullPath("/dir/src")
 	inode := w.inodeToPath.Lookup(path, 1, false, false, 43, true)
@@ -199,6 +199,12 @@ func TestCopyFileRangeIntoRemoteOnlyFileKeepsItsContent(t *testing.T) {
 	}, 0, 0)
 	src.RememberPath(path)
 	t.Cleanup(src.dirtyPages.Destroy)
+	return src
+}
+
+func TestCopyFileRangeIntoRemoteOnlyFileKeepsItsContent(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	src := openCopySource(t, w)
 
 	written, code := w.CopyFileRange(nil, &fuse.CopyFileRangeIn{FhIn: uint64(src.fh), FhOut: handle, OffIn: 1, OffOut: 4, Len: 3})
 	if code != fuse.OK || written != 3 {
@@ -323,5 +329,19 @@ func TestFallocateRefusesWhatTheCacheShows(t *testing.T) {
 				t.Fatalf("fallocate grew the file to %d", size)
 			}
 		})
+	}
+}
+
+func TestCopyFileRangeRefusesAnObjectTheCacheShowsEncrypted(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	src := openCopySource(t, w)
+	peer.mu.Lock()
+	peer.sseType = filer_pb.SSEType_SSE_S3
+	peer.mu.Unlock()
+	if _, code := w.CopyFileRange(nil, &fuse.CopyFileRangeIn{FhIn: uint64(src.fh), FhOut: handle, OffIn: 1, OffOut: 4, Len: 3}); code != fuse.ENOTSUP {
+		t.Fatalf("copy into an encrypted object: %v, want ENOTSUP", code)
+	}
+	if w.GetHandle(FileHandleId(handle)).dirtyPages.HasWrites() {
+		t.Fatal("the copy was buffered into the encrypted object")
 	}
 }

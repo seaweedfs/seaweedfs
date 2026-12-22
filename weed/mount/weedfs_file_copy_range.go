@@ -141,6 +141,10 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		glog.Errorf("copy into %s: %v", fhOut.FullPath(), err)
 		return 0, fuse.EIO
 	}
+	// The cache may have installed a newer entry of the file, encrypted since.
+	if fhOut.entry.sseType() != filer_pb.SSEType_NONE {
+		return 0, fuse.ENOTSUP
+	}
 	// We want to stream the copy operation to avoid allocating massive buffers.
 	nowUnixNano := fhOut.writeTsNs(time.Now().UnixNano())
 	// The destination's bytes inside its entry, as a write before the copy.
