@@ -364,3 +364,32 @@ func TestFixEcxFromShardsInDirCollection(t *testing.T) {
 		}
 	}
 }
+
+// TestFixEcxFromShardsInDirWithoutShard0: a volume that lost .ec00 is still
+// found by its other shards.
+func TestFixEcxFromShardsInDirWithoutShard0(t *testing.T) {
+	*fixIgnoreError = true
+	t.Cleanup(func() { *fixIgnoreError = false })
+
+	dir := t.TempDir()
+	base, canonical, _, _ := buildAndEncodeTestEcVolume(t, dir, "8", 12, 200)
+	for _, ext := range []string{".ecx", ".ec00"} {
+		if err := os.Remove(base + ext); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fixEcxFromShardsInDir(dir, files) {
+		t.Fatal("fixEcxFromShardsInDir failed")
+	}
+	recovered, err := os.ReadFile(base + ".ecx")
+	if err != nil {
+		t.Fatalf(".ecx not rebuilt: %v", err)
+	}
+	if !bytes.Equal(canonical, recovered) {
+		t.Fatalf(".ecx mismatch: canonical %d bytes, recovered %d bytes", len(canonical), len(recovered))
+	}
+}
