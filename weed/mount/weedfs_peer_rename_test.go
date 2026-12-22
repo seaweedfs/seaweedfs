@@ -422,11 +422,59 @@ func TestPeerLinkNamesTheOpenFile(t *testing.T) {
 	}
 }
 
+// Another mount renames a name of a hard-linked file and puts a new file there.
+// When a flush here found the file gone from the name and a lookup gave it to
+// the new file, the late event of the rename leaves the new file where it is.
+// An inode that still is the renamed file's moves, also when the new file was
+// created with the same number.
+func TestLateRenameEventLeavesTheFileThatTookTheName(t *testing.T) {
+	for name, tc := range map[string]struct {
+		number   uint64 // the new file's
+		lookedUp bool
+	}{
+		"looked up":                 {77, true},
+		"not looked up":             {77, false},
+		"not looked up, one number": {42, false},
+	} {
+		for _, closed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, closed %v", name, closed), func(t *testing.T) {
+				wfs, fake, fh, inode := openLinkTestFile(t)
+				linkInRoot(t, wfs, inode, "final")
+				event := peerRename(fake, "tmp", "moved", 5)
+				if tc.lookedUp {
+					if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+						t.Fatalf("flush before the event: %v", code)
+					}
+				}
+				link := fh.baseEntry.Load().HardLinkId
+				if closed {
+					wfs.ReleaseHandle(fh.fh)
+				}
+				cacheInRoot(t, wfs, &filer_pb.Entry{Name: "moved", HardLinkId: link})
+				cacheInRoot(t, wfs, &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: tc.number, FileMode: 0o600, Crtime: 5}})
+				wantNew, wantMoved := uint64(0), inode
+				if tc.lookedUp {
+					wantNew = wfs.inodeToPath.Lookup("/tmp", 5, false, false, tc.number, true)
+					if closed {
+						wantMoved = 0 // unknown until it is looked up
+					}
+				}
+
+				wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/tmp", RenamedTo: "/moved", TsNs: event.TsNs, Inode: 42, HardLinkId: link})
+				wantInodeAt(t, wfs, "/tmp", wantNew)
+				wantInodeAt(t, wfs, "/moved", wantMoved)
+			})
+		}
+	}
+}
+
 // cacheInRoot puts entry into the cached listing of the root.
 func cacheInRoot(t *testing.T, wfs *WFS, entry *filer_pb.Entry) {
 	t.Helper()
 	wfs.inodeToPath.MarkChildrenCached("/")
-	entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0o600, Crtime: 5, Mtime: 5}
+	if entry.Attributes == nil {
+		entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0o600, Crtime: 5, Mtime: 5}
+	}
 	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", entry), 1<<40); err != nil {
 		t.Fatalf("cache /%s: %v", entry.Name, err)
 	}

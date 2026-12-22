@@ -1347,7 +1347,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		// A handle at the target already holds the hard-linked file the
 		// rename moved: a flush or an open here moved it off the source name
 		// before this event, and a lookup may have put another file there.
-		if !wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) {
+		if !wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) && !wfs.laterFileAt(invalidation) {
 			_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo, fileInode)
 		}
 	} else if !handled && invalidation.Deleted && len(invalidation.LiveHardLinkId) > 0 {
@@ -1830,6 +1830,18 @@ func (wfs *WFS) holdsHardLinkAt(path util.FullPath, hardLinkId []byte) bool {
 	}
 	fh, open := wfs.fhMap.FindFileHandle(inode)
 	return open && bytes.Equal(fh.baseEntry.Load().GetHardLinkId(), hardLinkId)
+}
+
+// laterFileAt reports whether the inode at the event's path is that of a file
+// which took the name after the event, by the number a cached listing has for
+// it. A file that got the number of the one before cannot be told from it.
+func (wfs *WFS) laterFileAt(event meta_cache.EntryInvalidation) bool {
+	entry, _, newer := wfs.cachedEntrySince(event.Path, event.TsNs)
+	if !newer || entry.Inode == event.Inode {
+		return false
+	}
+	inode, found := wfs.inodeToPath.GetInode(event.Path)
+	return found && inode == entry.Inode
 }
 
 // nameOpenHardLink gives a hard-linked file that is open here the name a peer's
