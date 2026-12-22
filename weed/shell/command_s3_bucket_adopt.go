@@ -1,0 +1,236 @@
+package shell
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"path"
+	"strings"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
+)
+
+func init() {
+	Commands = append(Commands, &commandS3BucketAdopt{})
+}
+
+type commandS3BucketAdopt struct {
+}
+
+func (c *commandS3BucketAdopt) Name() string {
+	return "s3.bucket.adopt"
+}
+
+func (c *commandS3BucketAdopt) Help() string {
+	return `turn an existing directory into an S3 bucket, keeping its files and storage settings
+
+	# show what would change
+	s3.bucket.adopt -dir=/mydata
+	# move /mydata to /buckets/mybucket
+	s3.bucket.adopt -dir=/mydata -name=mybucket -apply
+	# the clients wrote with their own collection, e.g. weed mount -collection=mycollection
+	s3.bucket.adopt -dir=/mydata -collection=mycollection -apply
+
+	The directory moves under the filer's buckets folder and becomes a bucket.
+	No file data is copied, but every entry under the directory is moved, so
+	this takes longer the more files it holds. Stop the clients that write to
+	the directory first, and afterwards point mounts at the bucket, e.g.
+	weed mount -filer.path=/buckets/mybucket.
+
+	New S3 writes to a bucket go to a collection named after the bucket. The
+	adopted bucket gets a filer.conf rule that keeps them in the directory's
+	collection: -collection if given, otherwise the collection the directory's
+	path rules or the filer's -collection assign to it. The rule also carries
+	the directory's other path settings, and rules under the directory move
+	with it.
+
+	Deleting the bucket later deletes its collection with every file in it,
+	also files other directories wrote there, unless the filer's -collection
+	or a path rule outside the bucket uses that collection. In a filer group,
+	S3 writes always go to the collection <filerGroup>_<bucket>.
+
+	Use s3.bucket.owner to give the bucket an owner.
+`
+}
+
+func (c *commandS3BucketAdopt) HasTag(CommandTag) bool {
+	return false
+}
+
+func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer io.Writer) (err error) {
+
+	adoptCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
+	dir := adoptCommand.String("dir", "", "the directory to turn into a bucket")
+	bucketName := adoptCommand.String("name", "", "bucket name, defaults to the directory name")
+	collection := adoptCommand.String("collection", "", "collection for new writes to the bucket, defaults to the directory's current one")
+	apply := adoptCommand.Bool("apply", false, "move the directory and update filer.conf")
+	if err = adoptCommand.Parse(args); err != nil {
+		return err
+	}
+
+	if *dir == "" {
+		return fmt.Errorf("empty -dir")
+	}
+	dirPath, err := commandEnv.parseUrl(*dir)
+	if err != nil {
+		return err
+	}
+	source := util.FullPath(path.Clean(dirPath))
+	name := *bucketName
+	if name == "" {
+		name = source.Name()
+	}
+	if err = s3bucket.VerifyS3BucketName(name); err != nil {
+		return err
+	}
+	if *collection == CollectionDefault {
+		return fmt.Errorf("a bucket cannot write to the collection with no name")
+	}
+
+	ctx := context.Background()
+	var conf *filer_pb.GetFilerConfigurationResponse
+	parent, base := source.DirAndName()
+	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+		if conf, err = client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{}); err != nil {
+			return fmt.Errorf("get filer configuration: %w", err)
+		}
+		if util.IsEqualOrUnder(string(source), conf.DirBuckets) || util.IsEqualOrUnder(conf.DirBuckets, string(source)) {
+			return fmt.Errorf("%s overlaps the buckets folder %s", source, conf.DirBuckets)
+		}
+		if util.IsEqualOrUnder(string(source), filer.DirectoryEtcRoot) {
+			return fmt.Errorf("%s holds filer configuration", source)
+		}
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: parent, Name: base})
+		if err != nil {
+			return fmt.Errorf("lookup %s: %w", source, err)
+		}
+		if !resp.Entry.IsDirectory {
+			return fmt.Errorf("%s is not a directory", source)
+		}
+		_, err = filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: conf.DirBuckets, Name: name})
+		if err == nil {
+			return fmt.Errorf("bucket %s already exists", name)
+		}
+		if !errors.Is(err, filer_pb.ErrNotFound) {
+			return fmt.Errorf("lookup bucket %s: %w", name, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	fc, err := filer.ReadFilerConf(commandEnv.FilerAddress(), commandEnv.option.GrpcDialOption, commandEnv.MasterClient, commandEnv.option.FilerTokenSource)
+	if err != nil {
+		return err
+	}
+	oldPrefix := string(source) + "/"
+	newPrefix := conf.DirBuckets + "/" + name + "/"
+	target := util.NewFullPath(conf.DirBuckets, name)
+	fmt.Fprintf(writer, "move %s => %s\n", source, target)
+
+	bucketRule := filer.ClonePathConf(fc.MatchStorageRule(oldPrefix))
+	bucketRule.LocationPrefix = newPrefix
+	bucketRule.Collection = util.Nvl(*collection, bucketRule.Collection, conf.Collection)
+
+	var oldPrefixes []string
+	for _, rule := range fc.ToProto().Locations {
+		if !strings.HasPrefix(rule.LocationPrefix, oldPrefix) {
+			continue
+		}
+		oldPrefixes = append(oldPrefixes, rule.LocationPrefix)
+		if rule.LocationPrefix == oldPrefix {
+			continue
+		}
+		moved := filer.ClonePathConf(rule)
+		moved.LocationPrefix = newPrefix + strings.TrimPrefix(rule.LocationPrefix, oldPrefix)
+		fc.AddLocationConf(moved)
+		fmt.Fprintf(writer, "move path rule %s => %s\n", rule.LocationPrefix, moved.LocationPrefix)
+	}
+	hasBucketRule := !proto.Equal(bucketRule, &filer_pb.FilerConf_PathConf{LocationPrefix: newPrefix})
+	if hasBucketRule {
+		fc.AddLocationConf(bucketRule)
+	}
+
+	switch {
+	case conf.FilerGroup != "":
+		fmt.Fprintf(writer, "new S3 writes go to collection %s_%s, as for every bucket in filer group %s\n", conf.FilerGroup, name, conf.FilerGroup)
+	case bucketRule.Collection == "":
+		fmt.Fprintf(writer, "new S3 writes go to collection %s, pass -collection to keep them with the existing files\n", name)
+	default:
+		fmt.Fprintf(writer, "new writes go to collection %s\n", bucketRule.Collection)
+		if !collectionUsedOutside(fc, bucketRule.Collection, conf.Collection, oldPrefix, newPrefix) {
+			fmt.Fprintf(writer, "deleting bucket %s will delete collection %s, including files other directories wrote to it\n", name, bucketRule.Collection)
+		}
+	}
+
+	infoAboutSimulationMode(writer, *apply, "-apply")
+	if !*apply {
+		return nil
+	}
+
+	if hasBucketRule || len(oldPrefixes) > 0 {
+		if err = saveFilerConf(commandEnv, fc); err != nil {
+			return fmt.Errorf("save filer.conf: %w", err)
+		}
+	}
+	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+			OldDirectory: parent,
+			OldName:      base,
+			NewDirectory: conf.DirBuckets,
+			NewName:      name,
+		})
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("move %s => %s: %w", source, target, err)
+	}
+	if len(oldPrefixes) > 0 {
+		for _, prefix := range oldPrefixes {
+			fc.DeleteLocationConf(prefix)
+		}
+		if err = saveFilerConf(commandEnv, fc); err != nil {
+			return fmt.Errorf("remove path rules under %s: %w", oldPrefix, err)
+		}
+	}
+
+	fmt.Fprintf(writer, "adopted %s as bucket %s, mount it with -filer.path=%s\n", source, name, target)
+	return nil
+}
+
+// collectionUsedOutside reports whether something other than the bucket
+// still writes to collection once the rules under oldPrefix are gone, which
+// keeps a bucket delete from dropping it.
+func collectionUsedOutside(fc *filer.FilerConf, collection, filerCollection, oldPrefix, bucketPrefix string) bool {
+	if collection == filerCollection {
+		return true
+	}
+	for _, rule := range fc.ToProto().Locations {
+		prefix := strings.TrimSuffix(rule.LocationPrefix, "/") + "/"
+		if strings.HasPrefix(rule.LocationPrefix, oldPrefix) || strings.HasPrefix(prefix, bucketPrefix) {
+			continue
+		}
+		if fc.MatchStorageRule(prefix).Collection == collection {
+			return true
+		}
+	}
+	return false
+}
+
+func saveFilerConf(commandEnv *CommandEnv, fc *filer.FilerConf) error {
+	var buf bytes.Buffer
+	if err := fc.ToText(&buf); err != nil {
+		return err
+	}
+	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		return filer.SaveInsideFiler(context.Background(), client, filer.DirectoryEtcSeaweedFS, filer.FilerConfName, buf.Bytes())
+	})
+}
