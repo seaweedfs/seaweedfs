@@ -90,8 +90,8 @@ type FileHandle struct {
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64
 
-	// writeAfterTsNs is the latest chunk time the handle has seen, which a
-	// write of its own orders after.
+	// writeAfterTsNs is the latest chunk or write time the handle has seen,
+	// which a write of its own orders after.
 	writeAfterTsNs atomic.Int64
 
 	// entryVersionTsNs is the filer log position the handle's entry reflects.
@@ -206,12 +206,11 @@ func (fh *FileHandle) entrySnapshot(dir string) *filer.Entry {
 
 // writeTsNs is the time a write of the handle's at now orders by: after the
 // chunks it has seen, which another clock may have stamped later, as the
-// filer stamps those of a cached object with its own.
+// filer stamps those of a cached object with its own, and after its earlier
+// writes, should the clock step back.
 func (fh *FileHandle) writeTsNs(now int64) int64 {
-	if after := fh.writeAfterTsNs.Load(); now <= after {
-		now = after + 1
-		fh.writeAfterTsNs.Store(now)
-	}
+	now = max(now, fh.writeAfterTsNs.Load()+1)
+	fh.writeAfterTsNs.Store(now)
 	return now
 }
 

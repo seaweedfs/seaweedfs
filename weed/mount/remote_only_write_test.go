@@ -345,3 +345,12 @@ func TestCopyFileRangeRefusesAnObjectTheCacheShowsEncrypted(t *testing.T) {
 		t.Fatal("the copy was buffered into the encrypted object")
 	}
 }
+
+// A write after the clock stepped back ordered below the handle's earlier one.
+func TestWriteTsNsOrdersAfterTheHandlesEarlierWrites(t *testing.T) {
+	fh := &FileHandle{}
+	first := fh.writeTsNs(1000)
+	if second := fh.writeTsNs(500); second <= first {
+		t.Fatalf("a write after a clock step back ordered at %d, before %d", second, first)
+	}
+}
