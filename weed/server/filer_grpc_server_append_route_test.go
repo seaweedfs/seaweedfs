@@ -104,6 +104,29 @@ func TestAppendToEntryOnNonOwnerKeepsOwnerRefusal(t *testing.T) {
 	require.Empty(t, otherStore.entries[string(p)].GetChunks())
 }
 
+// A replacement acknowledged on the receiving filer refuses an append to the
+// file it replaced, even before the owner has replayed it.
+func TestAppendToEntryOnNonOwnerChecksItsOwnCopy(t *testing.T) {
+	owner, other, ownerStore, otherStore := newOwnStoreFilers(t)
+	p := util.FullPath(ownerPath(t, owner, other))
+	dir, name := p.DirAndName()
+	ctx := context.Background()
+	require.NoError(t, ownerStore.InsertEntry(ctx, newFileEntry(string(p), 7)))
+	require.NoError(t, otherStore.InsertEntry(ctx, newFileEntry(string(p), 8)))
+
+	_, err := other.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{
+		Directory:     dir,
+		EntryName:     name,
+		Chunks:        []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}},
+		MustExist:     true,
+		ExpectedInode: 7,
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	got, err := ownerStore.FindEntry(ctx, p)
+	require.NoError(t, err)
+	require.Empty(t, got.GetChunks(), "the owner appended to the file the other filer replaced")
+}
+
 // refusedAppendFilers gives A an entry it routes to B, which keeps its own
 // store and gives the entry back to A until its cooling-off window closes.
 func refusedAppendFilers(t *testing.T) (*twoFilers, *filer_pb.AppendToEntryRequest) {

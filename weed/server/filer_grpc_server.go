@@ -1919,18 +1919,27 @@ func (e *appendConditionRefused) Error() string { return e.st.Message() }
 // outcome it does not know: any other error that carries one of them is
 // reported as Aborted.
 func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
-	key := entryRouteKey(util.NewFullPath(req.Directory, req.EntryName))
+	fullpath := util.NewFullPath(req.Directory, req.EntryName)
+	key := entryRouteKey(fullpath)
+	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
 	moved := req.IsMoved
 	if moved {
 		if err := fs.checkForwardedWrite(ctx, key); err != nil {
 			return nil, err
 		}
 	} else if fs.ownerKeepsOwnStore(key) {
+		// A delete or replacement acknowledged here may not have reached the
+		// owner yet: the conditions must hold on this filer's copy too.
+		if conditions {
+			entry, findErr := fs.filer.FindEntry(ctx, fullpath)
+			if refused := appendConditionRefusal(req, fullpath, entry, findErr); refused != nil {
+				return nil, refused.st.Err()
+			}
+		}
 		if resp, handled, err := fs.forwardAppendToEntry(ctx, req, key); handled {
 			return resp, err
 		}
 	}
-	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
 	resp, err := fs.appendToEntry(ctx, req, key)
 	if isNotWriteOwner(err) && !moved {
 		if ownerResp, handled, forwardErr := fs.forwardAppendToEntry(ctx, req, key); handled {
@@ -1978,8 +1987,8 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 
 	var offset int64 = 0
 	entry, err := fs.filer.FindEntry(ctx, fullpath)
-	if err == filer_pb.ErrNotFound && req.GetMustExist() {
-		return nil, &appendConditionRefused{status.Newf(codes.NotFound, "append to %s: no entry", fullpath)}
+	if refused := appendConditionRefusal(req, fullpath, entry, err); refused != nil {
+		return nil, refused
 	}
 	if err == filer_pb.ErrNotFound {
 		entry = &filer.Entry{
@@ -1994,9 +2003,6 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		}
 	} else if err != nil {
 		return nil, err
-	}
-	if inode := req.GetExpectedInode(); inode != 0 && entry.Attr.Inode != inode {
-		return nil, &appendConditionRefused{status.Newf(codes.FailedPrecondition, "stale inode for %s: expected %d, found %d", fullpath, inode, entry.Attr.Inode)}
 	}
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return &filer_pb.AppendToEntryResponse{}, err
@@ -2058,6 +2064,24 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, nil, false, fs.filer.MaxFilenameLength)
 
 	return &filer_pb.AppendToEntryResponse{LogTsNs: eventSink.Last().GetTsNs()}, err
+}
+
+// appendConditionRefusal refuses an append whose must_exist or expected_inode
+// fails against entry, the lookup of fullpath that returned findErr.
+func appendConditionRefusal(req *filer_pb.AppendToEntryRequest, fullpath util.FullPath, entry *filer.Entry, findErr error) *appendConditionRefused {
+	var inode uint64
+	switch {
+	case findErr == filer_pb.ErrNotFound && req.GetMustExist():
+		return &appendConditionRefused{status.Newf(codes.NotFound, "append to %s: no entry", fullpath)}
+	case findErr == nil:
+		inode = entry.Attr.Inode
+	case findErr != filer_pb.ErrNotFound:
+		return nil
+	}
+	if want := req.GetExpectedInode(); want != 0 && inode != want {
+		return &appendConditionRefused{status.Newf(codes.FailedPrecondition, "stale inode for %s: expected %d, found %d", fullpath, want, inode)}
+	}
+	return nil
 }
 
 func scopeAppendChunkTotalFits(offset int64, chunks []*filer_pb.FileChunk) error {
