@@ -318,11 +318,14 @@ func TestLinkStoresAnOpenFileTheFilerDoesNotHaveYet(t *testing.T) {
 	t.Cleanup(func() { fh.dirtyPages.Destroy() })
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		e.Chunks = []*filer_pb.FileChunk{linkHandleChunk(1, 0)}
-		e.Attributes.FileSize = 100
+		e.Attributes.FileSize, e.Attributes.Uid, e.Attributes.Gid = 100, 0, 0
 	})
 	linkInRoot(t, wfs, inode, "final")
 	wantStored(t, fake, "tmp", 1, 2)
 	wantStored(t, fake, "final", 1, 2)
+	if a := fake.stored("tmp").Attributes; a.Uid != 0 || a.Gid != 0 {
+		t.Fatalf("root's file went to %d:%d, who linked it", a.Uid, a.Gid)
+	}
 	if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
 		t.Fatalf("flush after link: %v", code)
 	}

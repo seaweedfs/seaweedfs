@@ -78,7 +78,8 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		unpublished := fh.unpublishedCreate()
 		wfs.fhLockTable.ReleaseLock(fh.fh, fhLock)
 		if unpublished {
-			if flushStatus := wfs.doFlush(context.Background(), fh, in.Uid, in.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
+			// not the caller's flush: a file of uid or gid 0 stays that
+			if flushStatus := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataFlushTimeout); flushStatus != fuse.OK {
 				return flushStatus
 			}
 		}
