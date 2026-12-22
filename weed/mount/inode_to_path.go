@@ -246,9 +246,10 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 	i.Lock()
 	defer i.Unlock()
 	inode, found := i.path2inode[path]
-	if ie := i.inode2path[inode]; found && !isHardlink && possibleInode != inode && ie != nil && ie.extraPaths != nil {
+	if ie := i.inode2path[inode]; isLookup && found && !isHardlink && possibleInode != inode && ie != nil && ie.extraPaths != nil {
 		// An inode with other names is a hard-linked file, and this entry is
-		// not: another file has the name now.
+		// not: another file has the name now. A listing hands out entries it
+		// read earlier, maybe from before the name was linked here.
 		_, dropped := i.removeAlias(inode, path)
 		found = !dropped
 	}

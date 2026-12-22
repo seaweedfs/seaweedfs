@@ -310,6 +310,10 @@ func TestLookupDropsNameAnotherFileTook(t *testing.T) {
 	if got := table.Lookup("/x", 1, false, true, 77, false); got != inode {
 		t.Fatalf("a hard link entry got inode %d, want %d", got, inode)
 	}
+	// a listing may hand out an entry from before the name was linked here
+	if got := table.Lookup("/x", 2, false, false, 77, false); got != inode {
+		t.Fatalf("a listed plain entry got inode %d, want %d", got, inode)
+	}
 	got := table.Lookup("/x", 2, false, false, 77, true)
 	if got != 77 {
 		t.Fatalf("the file that took /x got inode %d, want 77", got)

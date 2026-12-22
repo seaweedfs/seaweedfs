@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"bytes"
 	"sync"
 	"sync/atomic"
 
@@ -37,6 +38,22 @@ func (i *FileHandleToInode) FindFileHandle(inode uint64) (fh *FileHandle, found 
 	defer i.RUnlock()
 	fh, found = i.inode2fh[inode]
 	return
+}
+
+// FindHardLink returns an open handle on the file hardLinkId names, whichever
+// of its names it is open by: the one on inode, if that is such a handle.
+func (i *FileHandleToInode) FindHardLink(hardLinkId []byte, inode uint64) (found *FileHandle) {
+	if len(hardLinkId) == 0 {
+		return nil
+	}
+	i.RLock()
+	defer i.RUnlock()
+	for at, fh := range i.inode2fh {
+		if (found == nil || at == inode) && bytes.Equal(fh.baseEntry.Load().GetHardLinkId(), hardLinkId) {
+			found = fh
+		}
+	}
+	return found
 }
 
 // MarkInodeRenamed sets or clears isRenamed on the inode's open handle.

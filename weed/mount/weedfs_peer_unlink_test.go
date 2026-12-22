@@ -859,3 +859,54 @@ func TestPeerOverwrittenAliasKeepsOpenHandlePublishing(t *testing.T) {
 		})
 	}
 }
+
+// A lookup gives the name to the file a peer put there before the event that
+// took it from the hard-linked file arrives, so the name leads to the open
+// handle no more. The event still tells the handle which name it has left.
+func TestLookupAheadOfPeerEventMovesOpenHandle(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		take func(t *testing.T, fake *hardLinkFiler) *filer_pb.SubscribeMetadataResponse
+	}{
+		{"overwritten", func(t *testing.T, fake *hardLinkFiler) *filer_pb.SubscribeMetadataResponse {
+			return peerOverwrite(t, fake, "tmp")
+		}},
+		{"removed and created", func(t *testing.T, fake *hardLinkFiler) *filer_pb.SubscribeMetadataResponse {
+			removed := peerDelete(t, fake, "tmp")
+			peerOverwrite(t, fake, "tmp")
+			return removed
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			wfs.readAuth = newReadAuth(wfs)
+			linkInRoot(t, wfs, inode, "final")
+			wfs.readAuth.TrackHandle("/tmp", fh)
+			event := tc.take(t, fake)
+			var out fuse.EntryOut
+			if code := wfs.Lookup(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "tmp", &out); code != fuse.OK || out.NodeId == inode {
+				t.Fatalf("lookup of the replaced name: %v, inode %d, the old file has %d", code, out.NodeId, inode)
+			}
+			deliverPeerDelete(t, wfs, event)
+			if fh.isDeleted {
+				t.Fatal("the handle of a file that still has a name is marked deleted")
+			}
+			if saved := util.FullPath(fh.savedDir).Child(fh.savedName); saved != "/final" {
+				t.Fatalf("without the table the handle would publish to %s, want /final", saved)
+			}
+			if got := wfs.readAuth.paths[linkHandleChunk(1, 0).GetFileIdString()]; got != "/final" {
+				t.Fatalf("the read token of the file's chunk is asked for under %q, want /final", got)
+			}
+			if fh.linkRefresh == nil {
+				t.Fatal("the next flush would not read the link count the peer's change left")
+			}
+			if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+				t.Fatalf("flush after the event: %v", code)
+			}
+			wantStored(t, fake, "final", 2, 1)
+			if taker := fake.stored("tmp"); len(taker.HardLinkId) > 0 || len(taker.Chunks) != 1 || taker.Chunks[0].Fid.FileKey != 50 {
+				t.Fatalf("the flush changed the file that took tmp: %v", taker)
+			}
+		})
+	}
+}
