@@ -295,14 +295,17 @@ func planLocalToRemoteSync(localFiles map[string]*filer_pb.Entry, remoteFiles ma
 	}
 
 	for remotePath, isDirectory := range remoteFiles {
+		// the marker object of a directory is listed as "<directory>/": it
+		// stays as long as the local directory does
+		localPath := strings.TrimSuffix(remotePath, "/")
 		// Traverse lists by key prefix (no delimiter), so it can return entries
 		// outside dirToCopy that merely share its name prefix (e.g. a sibling
 		// "foobar" when dirToCopy maps to prefix "foo"). Never delete anything
 		// outside the requested subtree.
-		if !util.FullPath(remotePath).IsUnder(dirToCopy) {
+		if !util.FullPath(localPath).IsUnder(dirToCopy) {
 			continue
 		}
-		if _, foundLocally := localFiles[remotePath]; foundLocally {
+		if _, foundLocally := localFiles[localPath]; foundLocally {
 			continue
 		}
 		// object stores expose no real directories; only files are deleted
@@ -311,7 +314,7 @@ func planLocalToRemoteSync(localFiles map[string]*filer_pb.Entry, remoteFiles ma
 		}
 		// name filters also protect remote files from deletion;
 		// size/age filters need local attributes, so they only apply to copying
-		if !fileFilter.matchesName(util.FullPath(remotePath).Name()) {
+		if !fileFilter.matchesName(util.FullPath(localPath).Name()) {
 			continue
 		}
 		plan.filesToDelete = append(plan.filesToDelete, remotePath)

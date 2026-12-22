@@ -227,6 +227,36 @@ func TestPlanLocalToRemoteSync(t *testing.T) {
 			fileFilter:      newTestFileFilter("", ""),
 			wantFilesToCopy: []string{"/mnt/a.txt"},
 		},
+		{
+			name:      "delete keeps the markers of the directories that exist",
+			dirToCopy: "/mnt",
+			localFiles: map[string]*filer_pb.Entry{
+				"/mnt/dir":       testDirEntry("dir"),
+				"/mnt/dir/a.txt": testFileEntry("a.txt"),
+			},
+			remoteFiles: map[string]bool{
+				"/mnt/":          false, // the marker of the mounted prefix
+				"/mnt/dir/":      false,
+				"/mnt/dir/a.txt": false,
+				"/mnt/gone/":     false,
+			},
+			deleteExtraneous:  true,
+			fileFilter:        newTestFileFilter("", ""),
+			wantFilesToDelete: []string{"/mnt/gone/"},
+		},
+		{
+			name:       "delete below a directory keeps its marker",
+			dirToCopy:  "/mnt/dir",
+			localFiles: map[string]*filer_pb.Entry{},
+			remoteFiles: map[string]bool{
+				"/mnt/dir/":   false,
+				"/mnt/dir2/":  false,
+				"/mnt/dir/x/": false,
+			},
+			deleteExtraneous:  true,
+			fileFilter:        newTestFileFilter("", ""),
+			wantFilesToDelete: []string{"/mnt/dir/x/"},
+		},
 	}
 
 	for _, tt := range tests {
