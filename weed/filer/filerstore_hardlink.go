@@ -183,6 +183,7 @@ func (fsw *FilerStoreWrapper) keepLinkedFile(ctx context.Context, entry *Entry) 
 	if !moved {
 		// the new name takes the file's lock mark, so it needs its lock
 		if err = CheckLockMark(ctx, entry, nil); err != nil {
+			*entry = sent // the caller releases the create's own commit stamp
 			return err
 		}
 	}
