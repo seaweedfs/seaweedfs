@@ -18,11 +18,13 @@ import (
 
 // remoteCachePeer holds a file that is only in remote storage until the
 // mount has the filer cache it. The remote object is object, or
-// inlineTestContent when that is empty.
+// inlineTestContent when that is empty. The filer's clock is clockAhead
+// ahead of the mount's.
 type remoteCachePeer struct {
 	*g6ConditionalPeer
-	caches int
-	object string
+	caches     int
+	object     string
+	clockAhead time.Duration
 }
 
 func (s *remoteCachePeer) CacheRemoteObjectToLocalCluster(_ context.Context, r *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
@@ -34,7 +36,7 @@ func (s *remoteCachePeer) CacheRemoteObjectToLocalCluster(_ context.Context, r *
 		if object == "" {
 			object = inlineTestContent
 		}
-		chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 1, Cookie: 1}, Size: uint64(len(object)), ModifiedTsNs: time.Now().UnixNano()}
+		chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 1, Cookie: 1}, Size: uint64(len(object)), ModifiedTsNs: time.Now().Add(s.clockAhead).UnixNano()}
 		s.blobs[chunk.GetFileIdString()] = []byte(object)
 		s.entry.Chunks = []*filer_pb.FileChunk{chunk}
 		s.clock = max(max(s.clock, s.entry.CommitTsNs), 10000) + 1
@@ -82,6 +84,20 @@ func TestWriteToRemoteOnlyFileKeepsTheBytesItLeavesAlone(t *testing.T) {
 				t.Fatalf("cached the remote object %d times, want once", peer.caches)
 			}
 		})
+	}
+}
+
+// The filer stamps the chunks it caches with its own clock: one ahead of the
+// mount's put the cached bytes over the writes that came after the cache.
+func TestWritesAfterTheCacheWinOverAFilerClockAhead(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	peer.mu.Lock()
+	peer.clockAhead = time.Hour
+	peer.mu.Unlock()
+	writeInlineFile(t, w, handle, 3, "AB")
+	writeInlineFile(t, w, handle, 4, "C")
+	if got, want := storedInlineFile(t, w, handle, peer.g6ConditionalPeer), "012AC56789"; string(got) != want {
+		t.Fatalf("stored %q, want %q", got, want)
 	}
 }
 

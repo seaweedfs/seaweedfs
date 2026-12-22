@@ -142,7 +142,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		return 0, fuse.EIO
 	}
 	// We want to stream the copy operation to avoid allocating massive buffers.
-	nowUnixNano := time.Now().UnixNano()
+	nowUnixNano := fhOut.writeTsNs(time.Now().UnixNano())
 	// The destination's bytes inside its entry, as a write before the copy.
 	if err := fhOut.bufferInlineContent(fhOut.entry.Entry, nowUnixNano); err != nil {
 		glog.Errorf("%v", err)

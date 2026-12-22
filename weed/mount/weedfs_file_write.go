@@ -92,8 +92,9 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		glog.Errorf("write %s: %v", fh.FullPath(), err)
 		return 0, fuse.EIO
 	}
-	// After the cache: its chunks carry the time the filer downloaded them.
-	tsNs := time.Now().UnixNano()
+	// After the cache, whose chunks carry the filer's time.
+	writeNow := time.Now()
+	tsNs := fh.writeTsNs(writeNow.UnixNano())
 
 	// The bytes the filer kept inside the entry, as a write before this one.
 	if err := fh.bufferInlineContent(entry.Entry, tsNs); err != nil {
@@ -134,7 +135,6 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	// POSIX: writes update mtime and ctime. Stamp the entry now so the
 	// flush path persists the write time rather than overwriting any
 	// user-set mtime (e.g., utimes/touch -m -d) at flush time.
-	writeNow := time.Unix(0, tsNs)
 	entry.Attributes.Mtime = writeNow.Unix()
 	entry.Attributes.MtimeNs = int32(writeNow.Nanosecond())
 	entry.Attributes.Ctime = writeNow.Unix()
