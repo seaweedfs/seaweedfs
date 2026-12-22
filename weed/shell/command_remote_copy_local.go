@@ -90,11 +90,15 @@ func (c *commandRemoteCopyLocal) Do(args []string, commandEnv *CommandEnv, write
 	if *dir == "" {
 		return fmt.Errorf("need to specify -dir option")
 	}
+	givenDir := *dir
 	// the paths under it are compared without its trailing slash
 	*dir = string(util.NormalizePath(*dir))
 
 	// remote.mount keeps a trailing slash of its -dir in the mount key
 	mappings, localMountedDir, remoteStorageMountedLocation, remoteStorageConf, detectErr := detectMountInfo(commandEnv, writer, strings.TrimSuffix(*dir, "/")+"/")
+	if _, exact := mappings.GetMappings()[givenDir]; exact && localMountedDir != givenDir {
+		mappings, localMountedDir, remoteStorageMountedLocation, remoteStorageConf, detectErr = detectMountInfo(commandEnv, writer, givenDir)
+	}
 	if detectErr != nil {
 		jsonPrintln(writer, mappings)
 		return detectErr

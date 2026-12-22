@@ -349,6 +349,25 @@ func TestRemoteCopyLocalFindsTheMountKeyedAsGiven(t *testing.T) {
 	}
 }
 
+// A mount keyed exactly as -dir wins over one keyed with a slash added.
+func TestRemoteCopyLocalPrefersTheMountKeyedExactly(t *testing.T) {
+	remote_storage.RemoteStorageClientMakers["exactmounttest"] = &keyListRemote{keys: []string{"/a/x.txt", "/b/y.txt"}}
+	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "exactmounttest") })
+	commandEnv := newRemoteCopyLocalTestEnv(t, "exactmounttest", map[string]*remote_pb.RemoteStorageLocation{
+		"/mnt":  {Name: "exactmounttest", Bucket: "b", Path: "/a"},
+		"/mnt/": {Name: "exactmounttest", Bucket: "b", Path: "/b"},
+	})
+	for dir, want := range map[string]string{
+		"/mnt":  "DELETE: /mnt/x.txt",
+		"/mnt/": "DELETE: /mnt/y.txt",
+	} {
+		deletes := remoteCopyLocalDeletes(t, commandEnv, dir)
+		if !reflect.DeepEqual(deletes, []string{want}) {
+			t.Errorf("-dir=%s: %q, want %q", dir, deletes, want)
+		}
+	}
+}
+
 func newRemoteCopyLocalTestEnv(t *testing.T, remoteName string, mappings map[string]*remote_pb.RemoteStorageLocation, dirs ...string) *CommandEnv {
 	filerServer := newFsDuTestFilerServer()
 	for _, dir := range dirs {
