@@ -246,6 +246,12 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 	i.Lock()
 	defer i.Unlock()
 	inode, found := i.path2inode[path]
+	if ie := i.inode2path[inode]; found && !isHardlink && possibleInode != inode && ie != nil && ie.extraPaths != nil {
+		// An inode with other names is a hard-linked file, and this entry is
+		// not: another file has the name now.
+		_, dropped := i.removeAlias(inode, path)
+		found = !dropped
+	}
 	if !found {
 		if possibleInode == 0 {
 			inode = path.AsInode(unixTime)
@@ -698,11 +704,19 @@ func (i *InodeToPath) CollectEvictableDirs(now time.Time, idle time.Duration) []
 func (i *InodeToPath) AddPath(inode uint64, path util.FullPath) {
 	i.Lock()
 	defer i.Unlock()
+	current, mapped := i.path2inode[path]
+	held := mapped && current == inode
+	if mapped && !held {
+		// The table still has a file there that another client removed.
+		i.dropMovedOver(path)
+	}
 	i.path2inode[path] = inode
 
 	ie, found := i.inode2path[inode]
 	if found {
-		ie.addPath(path)
+		if !held {
+			ie.addPath(path)
+		}
 		ie.nlookup++
 	} else {
 		i.inode2path[inode] = &InodeEntry{

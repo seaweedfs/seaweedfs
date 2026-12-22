@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -669,6 +670,19 @@ func TestPeerUnlinkLastNameKeepsHandleDeleted(t *testing.T) {
 	}
 }
 
+// A peer removed both names, and the event of the last one arrives first. The
+// other name this mount still knows holds nothing for the handle to go on
+// under.
+func TestPeerUnlinkOfLastNameArrivingFirstMarksHandleDeleted(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	peerDelete(t, fake, "final")
+	peerUnlink(t, wfs, fake, "tmp")
+	if !fh.isDeleted {
+		t.Fatalf("the handle of a file with no names left went on under %s", fh.FullPath())
+	}
+}
+
 // The periodic metadata flush publishes through the survivor as well.
 func TestPeerUnlinkedAliasKeepsPeriodicFlushPublishing(t *testing.T) {
 	wfs, fake, fh, inode := openLinkTestFile(t)
@@ -685,5 +699,163 @@ func TestPeerUnlinkedAliasKeepsPeriodicFlushPublishing(t *testing.T) {
 	wantStored(t, fake, "final", 2, 1)
 	if fake.stored("tmp") != nil {
 		t.Fatal("the periodic flush recreated tmp")
+	}
+}
+
+// A peer's delete of one name of a closed hard-linked file arrives after the
+// cache already shows what holds the name now.
+func TestDelayedPeerUnlinkAfterAnotherFileTookTheName(t *testing.T) {
+	link := func(name, id string, inode uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, HardLinkId: []byte(id), HardLinkCounter: 2, Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600}}
+	}
+	plain := &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600}}
+	for _, tc := range []struct {
+		name  string
+		taker *filer_pb.Entry
+		// ownInode: the table has the taker at the name under its own inode
+		ownInode bool
+		open     bool
+		dropped  bool
+	}{
+		{"plain file", plain, false, false, true},
+		{"hard link", link("tmp", "other", 77), false, false, true},
+		{"hard link under its own inode", link("tmp", "other", 77), true, false, false},
+		{"open hard link under its own inode", link("tmp", "other", 77), true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.inodeToPath.MarkChildrenCached("/")
+			ctx := context.Background()
+			for _, entry := range []*filer_pb.Entry{link("tmp", "link", 42), link("final", "link", 42), link("third", "other", 77)} {
+				if err := wfs.metaCache.InsertEntry(ctx, filer.FromPbEntry("/", entry), 1); err != nil {
+					t.Fatalf("insert %s: %v", entry.Name, err)
+				}
+			}
+			inode := wfs.inodeToPath.Lookup("/final", 1, false, true, 42, true)
+			holder := inode
+			if tc.ownInode {
+				holder = wfs.inodeToPath.Lookup("/third", 1, false, true, 77, true)
+			}
+			wfs.inodeToPath.AddPath(holder, "/tmp")
+			var fh *FileHandle
+			if tc.open {
+				fh, _, _, _ = wfs.fhMap.AcquireFileHandle(wfs, holder, link("third", "other", 77), 0, 0)
+			}
+			took := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: 20, EventNotification: &filer_pb.EventNotification{NewEntry: tc.taker}}
+			if err := wfs.applyLocalMetadataEvent(ctx, took); err != nil {
+				t.Fatalf("apply the newer entry: %v", err)
+			}
+			del := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: 10, EventNotification: &filer_pb.EventNotification{OldEntry: link("tmp", "link", 42)}}
+			deliverPeerDelete(t, wfs, del)
+
+			got, found := wfs.inodeToPath.GetInode("/tmp")
+			if tc.dropped && found && got == inode {
+				t.Fatal("/tmp still maps to the file that lost it")
+			}
+			if !tc.dropped && (!found || got != holder) {
+				t.Fatalf("/tmp maps to %d (%v), want %d", got, found, holder)
+			}
+			if fh != nil && (fh.isDeleted || fh.linkRefresh != nil) {
+				t.Fatalf("the handle on the file that has /tmp was moved: deleted %v, link refresh %x", fh.isDeleted, fh.linkRefresh)
+			}
+			if path, status := wfs.inodeToPath.GetPath(inode); status != fuse.OK || path != "/final" {
+				t.Fatalf("the file answers to %q (%v), want /final", path, status)
+			}
+		})
+	}
+}
+
+// peerOverwrite stores another file at name in place, as a write through the
+// filer's HTTP API does, and returns the update event.
+func peerOverwrite(t *testing.T, fake *hardLinkFiler, name string) *filer_pb.SubscribeMetadataResponse {
+	t.Helper()
+	old := fake.stored(name)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	stored := fake.store(&filer_pb.Entry{
+		Name:       name,
+		Chunks:     []*filer_pb.FileChunk{linkHandleChunk(50, 0)},
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 5, Mtime: 5, Ctime: 5},
+	})
+	fake.stamp++
+	return &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp, EventNotification: &filer_pb.EventNotification{OldEntry: old, NewEntry: stored}}
+}
+
+// A peer writes another file in place over one name of a hard-linked file:
+// one update event, no delete.
+func TestPeerOverwrittenAliasLeavesClosedInode(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.openMtimeCache = map[uint64][2]int64{}
+	linkInRoot(t, wfs, inode, "final")
+	wfs.ReleaseHandle(fh.fh)
+	var dropped atomic.Value
+	oldEntry, oldInode := kernelEntryNotify, kernelInodeNotify
+	kernelEntryNotify = func(_ *fuse.Server, _ uint64, name string) fuse.Status {
+		dropped.Store(name)
+		return fuse.OK
+	}
+	kernelInodeNotify = func(*fuse.Server, uint64, int64, int64) fuse.Status { return fuse.OK }
+	t.Cleanup(func() { kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode })
+	wfs.fuseServer = &fuse.Server{}
+	deliverPeerDelete(t, wfs, peerOverwrite(t, fake, "tmp"))
+	if got, found := wfs.inodeToPath.GetInode("/tmp"); found && got == inode {
+		t.Fatal("/tmp still maps to the file that lost it")
+	}
+	// The kernel would go on opening the old inode by that name.
+	if dropped.Load() != "tmp" {
+		t.Fatalf("kernel lookup dropped: %v, want tmp", dropped.Load())
+	}
+	if path, status := wfs.inodeToPath.GetPath(inode); status != fuse.OK || path != "/final" {
+		t.Fatalf("the file answers to %q (%v), want /final", path, status)
+	}
+}
+
+// A peer's update of the hard-linked file itself takes no name from it.
+func TestPeerUpdatedAliasStaysWithClosedInode(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.openMtimeCache = map[uint64][2]int64{}
+	linkInRoot(t, wfs, inode, "final")
+	wfs.ReleaseHandle(fh.fh)
+	old := fake.stored("tmp")
+	updated := proto.Clone(old).(*filer_pb.Entry)
+	updated.Attributes.FileMode = 0o640
+	fake.mu.Lock()
+	event := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp + 1, EventNotification: &filer_pb.EventNotification{OldEntry: old, NewEntry: updated}}
+	fake.mu.Unlock()
+	deliverPeerDelete(t, wfs, event)
+	if paths := wfs.inodeToPath.GetAllPaths(inode); len(paths) != 2 {
+		t.Fatalf("after a peer's chmod of tmp the file answers to %v, want both names", paths)
+	}
+}
+
+func TestPeerOverwrittenAliasKeepsOpenHandlePublishing(t *testing.T) {
+	for _, dirty := range []bool{false, true} {
+		t.Run(map[bool]string{false: "clean", true: "dirty"}[dirty], func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			chunks := 2
+			if dirty {
+				fh.UpdateEntry(func(e *filer_pb.Entry) {
+					e.Chunks = append(e.Chunks, linkHandleChunk(9, 100))
+					e.Attributes.FileSize = 200
+				})
+				fh.dirtyMetadata = true
+				chunks = 3
+			}
+			deliverPeerDelete(t, wfs, peerOverwrite(t, fake, "tmp"))
+			if fh.isDeleted {
+				t.Fatal("a peer writing over one of two names marked the open handle deleted")
+			}
+			if got := fh.FullPath(); got != "/final" {
+				t.Fatalf("the handle is at %s, want /final", got)
+			}
+			if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+				t.Fatalf("flush after the peer overwrite: %v", code)
+			}
+			wantStored(t, fake, "final", chunks, 1)
+			if taker := fake.stored("tmp"); taker == nil || len(taker.HardLinkId) > 0 || len(taker.Chunks) != 1 || taker.Chunks[0].Fid.FileKey != 50 {
+				t.Fatalf("the flush changed the file that took tmp: %v", taker)
+			}
+		})
 	}
 }

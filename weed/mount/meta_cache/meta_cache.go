@@ -1,6 +1,7 @@
 package meta_cache
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -1263,8 +1264,9 @@ type EntryInvalidation struct {
 	// once the path is empty, so this is the only thing left saying whether a
 	// directory or a file went away.
 	WasDirectory bool
-	// LiveHardLinkId is set on a delete that left other names holding the
-	// hard-linked file, by the count the filer kept its chunks on.
+	// LiveHardLinkId is set when a delete, or a write of another file over the
+	// name, left other names holding the hard-linked file, by the count the
+	// filer kept its chunks on.
 	LiveHardLinkId []byte
 	// Inode and Crtime say which file the event is about, from the entry it
 	// carries (for a vacated path, the entry that left it): the inode number
@@ -2017,7 +2019,11 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
 			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
 		} else {
-			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
+			invalidation := EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry)
+			if !bytes.Equal(message.OldEntry.HardLinkId, message.NewEntry.HardLinkId) {
+				invalidation.LiveHardLinkId = liveHardLinkId(message.OldEntry)
+			}
+			invalidations = append(invalidations, invalidation)
 		}
 		return invalidations
 	}
@@ -2034,13 +2040,19 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 	if filer_pb.IsDelete(resp) && message.OldEntry != nil {
 		oldKey := util.NewFullPath(resp.Directory, message.OldEntry.Name)
 		invalidation := EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Deleted: true, Signatures: signatures, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(message.OldEntry)
-		if len(message.OldEntry.HardLinkId) > 0 && message.OldEntry.HardLinkCounter > 1 {
-			invalidation.LiveHardLinkId = message.OldEntry.HardLinkId
-		}
+		invalidation.LiveHardLinkId = liveHardLinkId(message.OldEntry)
 		invalidations = append(invalidations, invalidation)
 	}
 
 	return invalidations
+}
+
+// liveHardLinkId is the link id of a removed entry whose file has other names.
+func liveHardLinkId(removed *filer_pb.Entry) []byte {
+	if removed.HardLinkCounter > 1 {
+		return removed.HardLinkId
+	}
+	return nil
 }
 
 // removalBy returns the invalidation resp makes at the name it vacates, by a
