@@ -82,6 +82,34 @@ func TestLoginNegotiator_DirectLoginOpToFullFeature(t *testing.T) {
 	}
 }
 
+// Without the key the initiator's limit is the RFC default, 8192.
+func TestLoginNegotiator_MaxRecvDataSegmentLength(t *testing.T) {
+	for _, tc := range []struct {
+		declared string
+		target   int
+		want     int
+	}{
+		{declared: "65536", target: 262144, want: 65536},
+		{declared: "", target: 262144, want: 8192},
+		{declared: "", target: 4096, want: 4096},
+	} {
+		cfg := iscsi.DefaultNegotiableConfig()
+		cfg.MaxRecvDataSegmentLength = tc.target
+		neg := iscsi.NewLoginNegotiator(cfg)
+
+		params := iscsi.NewParams()
+		params.Set("InitiatorName", "iqn.example.host:1")
+		params.Set("SessionType", iscsi.SessionTypeDiscovery)
+		if tc.declared != "" {
+			params.Set("MaxRecvDataSegmentLength", tc.declared)
+		}
+		neg.HandleLoginPDU(mkLoginReq(iscsi.StageLoginOp, iscsi.StageFullFeature, true, params), nil)
+		if got := neg.Result().MaxRecvDataSegLen; got != tc.want {
+			t.Errorf("declared %q, target %d: MaxRecvDataSegLen=%d want %d", tc.declared, tc.target, got, tc.want)
+		}
+	}
+}
+
 // Two-round: SecurityNeg (no transit) → SecurityNeg→LoginOp transit →
 // LoginOp→FullFeature transit. iscsiadm's default flow.
 func TestLoginNegotiator_MultiRound_SecurityThenLoginOp(t *testing.T) {
