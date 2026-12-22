@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"strings"
 
@@ -175,7 +176,16 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		fmt.Fprintf(writer, "new S3 writes go to collection %s, pass -collection to keep them with the existing files\n", name)
 	default:
 		fmt.Fprintf(writer, "new writes go to collection %s\n", bucketRule.Collection)
-		if !collectionUsedOutside(fc, bucketRule.Collection, conf.Collection, oldPrefix, newPrefix) {
+		var buckets []string
+		if err = filer_pb.List(ctx, commandEnv, conf.DirBuckets, "", func(entry *filer_pb.Entry, isLast bool) error {
+			if entry.IsDirectory && !strings.HasPrefix(entry.Name, ".") {
+				buckets = append(buckets, entry.Name)
+			}
+			return nil
+		}, "", false, math.MaxUint32); err != nil {
+			return fmt.Errorf("list buckets: %w", err)
+		}
+		if !collectionUsedOutside(fc, bucketRule.Collection, conf, oldPrefix, newPrefix, buckets) {
 			fmt.Fprintf(writer, "deleting bucket %s will delete collection %s, including files other directories wrote to it\n", name, bucketRule.Collection)
 		}
 	}
@@ -249,9 +259,14 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 // collectionUsedOutside reports whether something other than the bucket
 // still writes to collection once the rules under oldPrefix are gone, which
 // keeps a bucket delete from dropping it.
-func collectionUsedOutside(fc *filer.FilerConf, collection, filerCollection, oldPrefix, bucketPrefix string) bool {
-	if collection == filerCollection {
+func collectionUsedOutside(fc *filer.FilerConf, collection string, conf *filer_pb.GetFilerConfigurationResponse, oldPrefix, bucketPrefix string, buckets []string) bool {
+	if collection == conf.Collection {
 		return true
+	}
+	for _, bucket := range buckets {
+		if util.Nvl(fc.MatchStorageRule(conf.DirBuckets+"/"+bucket+"/").Collection, bucket) == collection {
+			return true
+		}
 	}
 	for _, rule := range fc.ToProto().Locations {
 		prefix := strings.TrimSuffix(rule.LocationPrefix, "/") + "/"

@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -89,6 +90,24 @@ func (s *bucketAdoptTestFilerServer) AtomicRenameEntry(_ context.Context, req *f
 		}
 	}
 	return &filer_pb.AtomicRenameEntryResponse{}, nil
+}
+
+func (s *bucketAdoptTestFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	s.mu.Lock()
+	var children []*filer_pb.Entry
+	for p, entry := range s.entries {
+		if dir, _ := p.DirAndName(); dir == req.Directory && entry.Name > req.StartFromFileName {
+			children = append(children, entry)
+		}
+	}
+	s.mu.Unlock()
+	sort.Slice(children, func(i, j int) bool { return children[i].Name < children[j].Name })
+	for _, entry := range children {
+		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: entry}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ruleText lists the saved rule prefixes, in trie order.
@@ -178,6 +197,18 @@ func TestS3BucketAdoptCollection(t *testing.T) {
 		bucketRule, found := s.savedConf().GetLocationConf("/buckets/mydata/")
 		require.True(t, found)
 		assert.Equal(t, "mycol", bucketRule.Collection)
+	})
+
+	t.Run("another bucket writing to it keeps it", func(t *testing.T) {
+		s := newBucketAdoptTestFilerServer(t)
+		out, err := runBucketAdopt(t, s, "-dir", "/mydata", "-collection", "taken")
+		require.NoError(t, err)
+		assert.NotContains(t, out, "will delete collection")
+
+		s = newBucketAdoptTestFilerServer(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/taken/", Collection: "mycol"})
+		out, err = runBucketAdopt(t, s, "-dir", "/mydata", "-collection", "mycol")
+		require.NoError(t, err)
+		assert.NotContains(t, out, "will delete collection")
 	})
 
 	t.Run("a rule outside the bucket keeps it", func(t *testing.T) {
