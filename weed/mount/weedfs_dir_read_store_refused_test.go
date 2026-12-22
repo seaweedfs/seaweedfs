@@ -10,6 +10,7 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -118,5 +119,52 @@ func TestReadDirStoreRefusedListsFromTheFilerAFewAtATime(t *testing.T) {
 		if got := fmt.Sprint(results[i]); got != fmt.Sprint(names) {
 			t.Errorf("listing %d = %s, want %s", i, got, fmt.Sprint(names))
 		}
+	}
+}
+
+// A listing read through because the store refused it says nothing about what
+// the store holds, so a cached listing whose TTL has passed stays expired. The
+// refused rebuild may have wiped the directory from the store: counted as
+// cached, it would answer ENOENT for every file for another TTL.
+func TestReadDirStoreRefusedLeavesAnExpiredListingExpired(t *testing.T) {
+	ctx := context.Background()
+	dir := util.FullPath("/dir")
+	wfs := newLookupCacheTestWFS(t, 60)
+	wfs.dhMap = NewDirectoryHandleToInode()
+	wfs.option.FilerMountRootPath = "/"
+	wfs.inodeToPath.Lookup(dir, time.Now().Unix(), true, false, 0, true)
+	startFakeFiler(t, wfs, &lookupCacheTestFiler{snapshotTsNs: 5000, entries: []*filer_pb.Entry{
+		{Name: "a", Attributes: &filer_pb.FuseAttributes{FileSize: 1, FileMode: 0100644}},
+		{Name: "b", Attributes: &filer_pb.FuseAttributes{FileSize: 1, FileMode: 0100644}},
+	}})
+	if err := meta_cache.EnsureVisited(ctx, wfs.metaCache, wfs, dir, 0); err != nil {
+		t.Fatalf("EnsureVisited: %v", err)
+	}
+
+	// The TTL passes. The rebuild wipes the store, which then refuses the
+	// batch of new entries, and the listing reads through.
+	expireDirCache(t, wfs.inodeToPath, dir)
+	if err := wfs.metaCache.DeleteFolderChildren(ctx, dir); err != nil {
+		t.Fatalf("DeleteFolderChildren: %v", err)
+	}
+	dhid, dh := wfs.AcquireDirectoryHandle()
+	defer wfs.ReleaseDirectoryHandle(dhid)
+	var names []string
+	status := wfs.readDirectoryDirectStoreRefused(ctx, &fuse.ReadIn{Offset: directoryStreamBaseOffset}, &pagingSink{limit: 100}, dh, dir, func(entry *filer.Entry, _ int64) bool {
+		names = append(names, entry.Name())
+		return true
+	})
+	if status != fuse.OK || !dh.isFinished || fmt.Sprint(names) != "[a b]" {
+		t.Fatalf("listing read through = %v %v, finished %v, want [a b] to the end", names, status, dh.isFinished)
+	}
+
+	if wfs.metaCache.IsDirectoryCached(dir) {
+		t.Error("the directory counts as cached over a store that holds none of its files")
+	}
+	if !wfs.inodeToPath.ShouldRebuildExpiredDir(dir, expiredDirRebuildCooldown) {
+		t.Error("a lookup would not rebuild the expired directory")
+	}
+	if _, _, status := wfs.lookupEntry(ctx, dir.Child("a")); status != fuse.OK {
+		t.Errorf("lookup of a file that is on the filer = %v", status)
 	}
 }
