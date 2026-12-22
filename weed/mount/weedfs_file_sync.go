@@ -199,7 +199,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		if wfs.IsOverQuotaWithUncommitted() {
 			return fuse.Status(syscall.ENOSPC)
 		}
-		fh.asyncFlushPending = true
+		fh.asyncFlushPending.Store(true)
 		fh.asyncFlushDeferrals.Add(1)
 		fh.asyncFlushUid = uid
 		fh.asyncFlushGid = gid
@@ -211,7 +211,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	// shutdown flush starts, a close's deferral stays, so the last release
 	// waits for the drain instead of tearing down pages still uploading.
 	if !wfs.shuttingDown.Load() {
-		fh.asyncFlushPending = false
+		fh.asyncFlushPending.Store(false)
 	}
 	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load()}
 

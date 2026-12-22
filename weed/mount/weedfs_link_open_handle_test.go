@@ -251,7 +251,7 @@ func appendAndFlush(t *testing.T, wfs *WFS, fh *FileHandle, key uint64) fuse.Sta
 // the handle is marked deleted, or a moment later, so callers that do not wait
 // for it run first.
 func queueClose(wfs *WFS, fh *FileHandle) {
-	fh.asyncFlushPending = true
+	fh.asyncFlushPending.Store(true)
 	wfs.pendingAsyncFlush = map[uint64]chan struct{}{}
 	wfs.asyncFlushCh = make(chan *asyncFlushItem, 1)
 	wfs.ReleaseHandle(fh.fh)
@@ -361,7 +361,7 @@ func TestLinkLeavesAClosedFileItsQueuedFlush(t *testing.T) {
 				e.Chunks = []*filer_pb.FileChunk{linkHandleChunk(1, 0)}
 				e.Attributes.FileSize = 100
 			})
-			fh.asyncFlushPending = tc.closed
+			fh.asyncFlushPending.Store(tc.closed)
 			wfs.pendingAsyncFlush = map[uint64]chan struct{}{}
 			wfs.asyncFlushCh = make(chan *asyncFlushItem, 1)
 			opens := func() int64 {
@@ -390,8 +390,8 @@ func TestLinkLeavesAClosedFileItsQueuedFlush(t *testing.T) {
 				t.Fatalf("link: %v", code)
 			}
 			if tc.open {
-				if _, open := wfs.fhMap.FindFileHandle(inode); !open || fh.asyncFlushPending {
-					t.Fatalf("open %v, close flush deferred %v: want the handle open with no close flush", open, fh.asyncFlushPending)
+				if _, open := wfs.fhMap.FindFileHandle(inode); !open || fh.asyncFlushPending.Load() {
+					t.Fatalf("open %v, close flush deferred %v: want the handle open with no close flush", open, fh.asyncFlushPending.Load())
 				}
 				return
 			}
@@ -917,7 +917,7 @@ func TestQueuedCloseDuringUnlinkStaysUnlinked(t *testing.T) {
 		e.Attributes.FileSize = 200
 	})
 	fh.dirtyMetadata = true
-	fh.asyncFlushPending = true
+	fh.asyncFlushPending.Store(true)
 	wfs.pendingAsyncFlush = map[uint64]chan struct{}{}
 	wfs.asyncFlushCh = make(chan *asyncFlushItem, 1)
 	wfs.ReleaseHandle(fh.fh)

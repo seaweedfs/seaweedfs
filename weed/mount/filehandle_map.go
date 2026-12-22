@@ -191,7 +191,7 @@ func (i *FileHandleToInode) ReleaseByHandle(fh FileHandleId) *FileHandle {
 
 	fhHandle.counter--
 	if fhHandle.counter <= 0 {
-		if fhHandle.asyncFlushPending || fhHandle.wfs.option.SSES3CSIWrite {
+		if fhHandle.asyncFlushPending.Load() || fhHandle.wfs.option.SSES3CSIWrite {
 			// Keep the zero-count handle visible until its deferred flush or
 			// synchronous SSE rollback finishes. Acquires must wait and retry.
 			return fhHandle
