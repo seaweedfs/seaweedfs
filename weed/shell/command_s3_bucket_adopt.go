@@ -193,6 +193,15 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 	if changes := pathConfChanges(bucketRule, fc.MatchStorageRule(newPrefix)); len(changes) > 0 {
 		fmt.Fprintf(writer, "other path rules change new writes to the bucket: %s\n", strings.Join(changes, ", "))
 	}
+	var shortened []string
+	for _, rule := range newRules {
+		if wormShortened(fc.MatchStorageRule(oldPrefix+strings.TrimPrefix(rule.LocationPrefix, newPrefix)), fc.MatchStorageRule(rule.LocationPrefix)) {
+			shortened = append(shortened, rule.LocationPrefix)
+		}
+	}
+	if len(shortened) > 0 {
+		return fmt.Errorf("path rules above %s would shorten the WORM retention of the files moved to %s", target, strings.Join(shortened, " "))
+	}
 
 	switch {
 	case conf.FilerGroup != "":
@@ -393,6 +402,16 @@ func collectionUsedOutside(fc *filer.FilerConf, collection string, conf *filer_p
 		}
 	}
 	return false
+}
+
+// wormShortened reports whether files kept under from would be kept for less
+// time under to. A retention of zero keeps them for good.
+func wormShortened(from, to *filer_pb.FilerConf_PathConf) bool {
+	if !from.GetWorm() {
+		return false
+	}
+	before, after := from.GetWormRetentionTimeSeconds(), to.GetWormRetentionTimeSeconds()
+	return !to.GetWorm() || after != 0 && (before == 0 || after < before)
 }
 
 // pathConfChanges lists the settings that differ from one rule to the other.

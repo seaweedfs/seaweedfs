@@ -491,3 +491,27 @@ func TestSameMovedEntry(t *testing.T) {
 	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000001}}, target))
 	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}, target))
 }
+
+func TestS3BucketAdoptRefusesShorterWormRetention(t *testing.T) {
+	s := newBucketAdoptTestFilerServer(t,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/", Worm: proto.Bool(true), WormRetentionTimeSeconds: 86400},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Worm: proto.Bool(true)},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", WormRetentionTimeSeconds: 3600},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/keep/", WormRetentionTimeSeconds: 172800},
+	)
+	_, err := runBucketAdopt(t, s, "-dir", "/mydata")
+	assert.EqualError(t, err, "path rules above /buckets/mydata would shorten the WORM retention of the files moved to /buckets/mydata/", "kept for good, then for a day")
+	assert.Empty(t, s.ops)
+
+	s = newBucketAdoptTestFilerServer(t,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/", Worm: proto.Bool(true), WormRetentionTimeSeconds: 86400},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Worm: proto.Bool(true), WormRetentionTimeSeconds: 3600},
+	)
+	_, err = runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+	require.NoError(t, err, "the bucket rule keeps the directory's own retention")
+
+	assert.False(t, wormShortened(&filer_pb.FilerConf_PathConf{}, &filer_pb.FilerConf_PathConf{}))
+	assert.True(t, wormShortened(&filer_pb.FilerConf_PathConf{Worm: proto.Bool(true)}, &filer_pb.FilerConf_PathConf{Worm: proto.Bool(false)}))
+	assert.True(t, wormShortened(&filer_pb.FilerConf_PathConf{Worm: proto.Bool(true), WormRetentionTimeSeconds: 7200}, &filer_pb.FilerConf_PathConf{Worm: proto.Bool(true), WormRetentionTimeSeconds: 3600}))
+	assert.False(t, wormShortened(&filer_pb.FilerConf_PathConf{Worm: proto.Bool(true), WormRetentionTimeSeconds: 3600}, &filer_pb.FilerConf_PathConf{Worm: proto.Bool(true)}))
+}
