@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -125,6 +126,24 @@ func (c *commandRemoteCopyLocal) doLocalToRemoteCopy(commandEnv *CommandEnv, wri
 	}
 
 	fmt.Fprintf(writer, "Found %d files/directories in local storage\n", len(localFiles))
+
+	if deleteExtraneous {
+		// the listing leaves out dirToCopy itself, whose marker follows it
+		err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			parent, name := dirToCopy.DirAndName()
+			resp, lookupErr := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{Directory: parent, Name: name, SkipRemoteFetch: true})
+			if errors.Is(lookupErr, filer_pb.ErrNotFound) {
+				return nil
+			}
+			if lookupErr == nil && resp.Entry.IsDirectory {
+				localFiles[string(dirToCopy)] = resp.Entry
+			}
+			return lookupErr
+		})
+		if err != nil {
+			return fmt.Errorf("failed to look up %s: %w", dirToCopy, err)
+		}
+	}
 
 	// Step 2: Check which files exist on remote storage
 	remoteFiles := make(map[string]bool) // full path -> isDirectory
@@ -297,15 +316,15 @@ func planLocalToRemoteSync(localFiles map[string]*filer_pb.Entry, remoteFiles ma
 	for remotePath, isDirectory := range remoteFiles {
 		// the marker object of a directory is listed as "<directory>/": it
 		// stays as long as the local directory does
-		localPath := strings.TrimSuffix(remotePath, "/")
+		localPath, isMarker := strings.CutSuffix(remotePath, "/")
 		// Traverse lists by key prefix (no delimiter), so it can return entries
 		// outside dirToCopy that merely share its name prefix (e.g. a sibling
 		// "foobar" when dirToCopy maps to prefix "foo"). Never delete anything
 		// outside the requested subtree.
-		if !util.FullPath(localPath).IsUnder(dirToCopy) {
+		if !util.FullPath(localPath).IsUnder(dirToCopy) && !(isMarker && localPath == string(dirToCopy)) {
 			continue
 		}
-		if _, foundLocally := localFiles[localPath]; foundLocally {
+		if localEntry, foundLocally := localFiles[localPath]; foundLocally && (localEntry.IsDirectory || !isMarker) {
 			continue
 		}
 		// object stores expose no real directories; only files are deleted

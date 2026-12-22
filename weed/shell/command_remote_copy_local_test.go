@@ -2,10 +2,13 @@ package shell
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -231,23 +234,27 @@ func TestPlanLocalToRemoteSync(t *testing.T) {
 			name:      "delete keeps the markers of the directories that exist",
 			dirToCopy: "/mnt",
 			localFiles: map[string]*filer_pb.Entry{
+				"/mnt":           testDirEntry("mnt"),
 				"/mnt/dir":       testDirEntry("dir"),
 				"/mnt/dir/a.txt": testFileEntry("a.txt"),
+				"/mnt/file":      testFileEntry("file"),
 			},
 			remoteFiles: map[string]bool{
 				"/mnt/":          false, // the marker of the mounted prefix
 				"/mnt/dir/":      false,
 				"/mnt/dir/a.txt": false,
+				"/mnt/file":      false,
+				"/mnt/file/":     false, // a file has that name now
 				"/mnt/gone/":     false,
 			},
 			deleteExtraneous:  true,
 			fileFilter:        newTestFileFilter("", ""),
-			wantFilesToDelete: []string{"/mnt/gone/"},
+			wantFilesToDelete: []string{"/mnt/file/", "/mnt/gone/"},
 		},
 		{
 			name:       "delete below a directory keeps its marker",
 			dirToCopy:  "/mnt/dir",
-			localFiles: map[string]*filer_pb.Entry{},
+			localFiles: map[string]*filer_pb.Entry{"/mnt/dir": testDirEntry("dir")},
 			remoteFiles: map[string]bool{
 				"/mnt/dir/":   false,
 				"/mnt/dir2/":  false,
@@ -269,6 +276,59 @@ func TestPlanLocalToRemoteSync(t *testing.T) {
 				t.Errorf("filesToDelete = %v, want %v", plan.filesToDelete, tt.wantFilesToDelete)
 			}
 		})
+	}
+}
+
+type keyListRemote struct {
+	remote_storage.RemoteStorageClient
+	keys []string
+}
+
+func (r *keyListRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return r, nil
+}
+
+func (r *keyListRemote) HasBucket() bool { return true }
+
+func (r *keyListRemote) Traverse(loc *remote_pb.RemoteStorageLocation, visit remote_storage.VisitFunc) error {
+	for _, key := range r.keys {
+		if strings.HasPrefix(key, loc.Path) {
+			dir, name := util.FullPath(key).DirAndName()
+			if err := visit(dir, name, false, &filer_pb.RemoteEntry{}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// The marker of the directory given with -dir goes with that directory.
+func TestRemoteCopyLocalDeletesTheMarkerOfAMissingDir(t *testing.T) {
+	remote_storage.RemoteStorageClientMakers["keylisttest"] = &keyListRemote{keys: []string{"/dir/", "/gone/", "/gone/a.txt"}}
+	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "keylisttest") })
+	filerServer := newFsDuTestFilerServer()
+	filerServer.addDir("/mnt/dir")
+	commandEnv := newFsDuTestCommandEnv(t, filerServer)
+
+	for dir, want := range map[string][]string{
+		"/mnt/dir":  nil,
+		"/mnt/gone": {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
+	} {
+		var out strings.Builder
+		c := &commandRemoteCopyLocal{}
+		err := c.doLocalToRemoteCopy(commandEnv, &out, "/mnt", &remote_pb.RemoteStorageLocation{Name: "r", Bucket: "b", Path: "/"}, util.FullPath(dir), &remote_pb.RemoteConf{Name: "r", Type: "keylisttest"}, 1, true, false, true, newTestFileFilter("", ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var deletes []string
+		for _, line := range strings.Split(out.String(), "\n") {
+			if strings.HasPrefix(line, "DELETE: ") {
+				deletes = append(deletes, line)
+			}
+		}
+		if !reflect.DeepEqual(deletes, want) {
+			t.Errorf("-dir=%s: %q, want %q", dir, deletes, want)
+		}
 	}
 }
 
