@@ -16,7 +16,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// partitionFetchResult holds the result of fetching from a single partition
 // recordBatchesWithin returns the leading whole record batches that fit in budget bytes. Like a Kafka
 // broker, it keeps the first batch of the first partition with data whatever its size, so a consumer
 // can always make progress.
@@ -35,6 +34,7 @@ func recordBatchesWithin(batches []byte, budget int, first bool) []byte {
 	return batches[:end]
 }
 
+// partitionFetchResult holds the result of fetching from a single partition
 type partitionFetchResult struct {
 	recordBatch   []byte
 	highWaterMark int64
