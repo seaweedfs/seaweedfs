@@ -359,13 +359,14 @@ func (wfs *WFS) outputLinkedHandle(out *fuse.EntryOut, inode uint64, fh *FileHan
 	defer fh.entry.RUnlock()
 	wfs.outputPbEntry(out, inode, fh.entry.Entry)
 	held, base, stored := fh.entry.Entry.GetAttributes(), fh.baseEntry.Load().GetAttributes(), linked.Attributes
-	if held.GetFileMode() == base.GetFileMode() {
+	pending := fh.pendingAttrs // also a change back to what base has
+	if pending&fuse.FATTR_MODE == 0 && held.GetFileMode() == base.GetFileMode() {
 		out.Mode = toSyscallMode(os.FileMode(stored.FileMode))
 	}
-	if held.GetUid() == base.GetUid() {
+	if pending&fuse.FATTR_UID == 0 && held.GetUid() == base.GetUid() {
 		out.Uid = stored.Uid
 	}
-	if held.GetGid() == base.GetGid() {
+	if pending&fuse.FATTR_GID == 0 && held.GetGid() == base.GetGid() {
 		out.Gid = stored.Gid
 	}
 	out.Nlink, out.Ctime, out.Ctimensec = uint32(linked.HardLinkCounter), uint64(stored.Ctime), uint32(stored.CtimeNs)

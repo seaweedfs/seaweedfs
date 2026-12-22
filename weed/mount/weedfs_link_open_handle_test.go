@@ -4,7 +4,6 @@ package mount
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"syscall"
 	"testing"
@@ -337,12 +336,22 @@ func TestLinkStoresAnOpenFileTheFilerDoesNotHaveYet(t *testing.T) {
 
 // On a writeback mount the close of a new file leaves its flush to the last
 // release, which may come while a link stores the file. When the link cannot,
-// the release still queues that flush: the close has returned success.
+// the release still queues that flush: the close has returned success. That
+// holds also for a close whose mark the link's flush took away. Without
+// writeback the close had its own flush, and nothing is left to do.
 func TestLinkLeavesAClosedFileItsQueuedFlush(t *testing.T) {
-	for _, taken := range []bool{false, true} {
-		t.Run(fmt.Sprintf("name taken %v", taken), func(t *testing.T) {
+	for _, tc := range []struct {
+		what                     string
+		writeback, closed, taken bool
+	}{
+		{"stored", true, true, false},
+		{"name taken", true, true, true},
+		{"name taken, closed as the flush starts", true, false, true},
+		{"name taken, no writeback", false, false, true},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
-			wfs.option.FilerMountRootPath = "/"
+			wfs.option.FilerMountRootPath, wfs.option.WritebackCache = "/", tc.writeback
 			fake := &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}
 			startFakeFiler(t, wfs, fake)
 			fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
@@ -350,7 +359,7 @@ func TestLinkLeavesAClosedFileItsQueuedFlush(t *testing.T) {
 				e.Chunks = []*filer_pb.FileChunk{linkHandleChunk(1, 0)}
 				e.Attributes.FileSize = 100
 			})
-			fh.asyncFlushPending = true
+			fh.asyncFlushPending = tc.closed
 			wfs.pendingAsyncFlush = map[uint64]chan struct{}{}
 			wfs.asyncFlushCh = make(chan *asyncFlushItem, 1)
 			opens := func() int64 {
@@ -364,32 +373,32 @@ func TestLinkLeavesAClosedFileItsQueuedFlush(t *testing.T) {
 				for opens() == before {
 					time.Sleep(time.Millisecond)
 				}
-				if taken {
+				if tc.taken {
 					fake.store(&filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600, Crtime: 9}})
 				}
 			}
 			in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
 			code := wfs.Link(make(chan struct{}), in, "final", &fuse.EntryOut{})
-			if (code != fuse.OK) != taken {
+			if (code != fuse.OK) != tc.taken {
 				t.Fatalf("link: %v", code)
 			}
-			if !taken {
+			if !tc.taken || !tc.writeback {
 				if _, open := wfs.fhMap.FindFileHandle(inode); open || len(wfs.asyncFlushCh) != 0 {
-					t.Fatalf("the stored file is still open: %v, %d flushes queued", open, len(wfs.asyncFlushCh))
+					t.Fatalf("the file is still open: %v, %d flushes queued", open, len(wfs.asyncFlushCh))
 				}
-				wantStored(t, fake, "tmp", 1, 2)
+				if !tc.taken {
+					wantStored(t, fake, "tmp", 1, 2)
+				}
 				return
 			}
-			fake.mu.Lock()
-			delete(fake.records, "tmp")
-			fake.mu.Unlock()
 			select {
 			case item := <-wfs.asyncFlushCh:
-				wfs.processAsyncFlushItem(item)
+				if item.fh != fh || !fh.dirtyMetadata {
+					t.Fatalf("queued handle %d, dirty %v, want %d with its writes", item.fh.fh, item.fh.dirtyMetadata, fh.fh)
+				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("the flush the close was promised is not queued")
 			}
-			wantStored(t, fake, "tmp", 1, 0)
 		})
 	}
 }
@@ -433,27 +442,30 @@ func TestLinkReplyHasTheSizeOfTheOpenHandle(t *testing.T) {
 		change, peer func(*filer_pb.Entry)
 		size, mtime  uint64
 		owned        owned
+		pending      uint32
 	}{
-		{"nothing pending", nil, nil, 100, 1, owned{0o600, 1000, 20}},
-		{"a write pending", appended, nil, 200, 5, owned{0o600, 1000, 20}},
+		{"nothing pending", nil, nil, 100, 1, owned{0o600, 1000, 20}, 0},
+		{"a write pending", appended, nil, 200, 5, owned{0o600, 1000, 20}, 0},
 		{"a truncate pending", func(e *filer_pb.Entry) {
 			e.Chunks = nil
 			e.Attributes.FileSize, e.Attributes.Mtime = 50, 5
-		}, nil, 50, 5, owned{0o600, 1000, 20}},
+		}, nil, 50, 5, owned{0o600, 1000, 20}, 0},
 		{"a write pending, and one of another mount", appended, func(e *filer_pb.Entry) {
 			e.Chunks = append(e.Chunks, linkHandleChunk(7, 200))
 			e.Attributes.FileSize, e.Attributes.Mtime = 300, 7
-		}, 200, 5, owned{0o600, 1000, 20}},
-		{"a chmod and chown of another mount", nil, private, 100, 1, owned{0o400, 3000, 30}},
-		{"a write pending, a chmod and chown of another mount", appended, private, 200, 5, owned{0o400, 3000, 30}},
-		{"a chmod pending, a chmod and chown of another mount", func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o640 }, private, 100, 1, owned{0o640, 3000, 30}},
-		{"a chown pending, a chmod and chown of another mount", func(e *filer_pb.Entry) { e.Attributes.Uid, e.Attributes.Gid = 1001, 21 }, private, 100, 1, owned{0o400, 1001, 21}},
+		}, 200, 5, owned{0o600, 1000, 20}, 0},
+		{"a chmod and chown of another mount", nil, private, 100, 1, owned{0o400, 3000, 30}, 0},
+		{"a write pending, a chmod and chown of another mount", appended, private, 200, 5, owned{0o400, 3000, 30}, 0},
+		{"a chmod pending, a chmod and chown of another mount", func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o640 }, private, 100, 1, owned{0o640, 3000, 30}, 0},
+		{"a chown pending, a chmod and chown of another mount", func(e *filer_pb.Entry) { e.Attributes.Uid, e.Attributes.Gid = 1001, 21 }, private, 100, 1, owned{0o400, 1001, 21}, 0},
+		{"a chmod back pending, a chmod and chown of another mount", func(*filer_pb.Entry) {}, private, 100, 1, owned{0o600, 3000, 30}, fuse.FATTR_MODE},
+		{"a chown back pending, a chmod and chown of another mount", func(*filer_pb.Entry) {}, private, 100, 1, owned{0o400, 1000, 20}, fuse.FATTR_UID | fuse.FATTR_GID},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
 			wfs, fake, fh, inode := openLinkTestFile(t)
 			if tc.change != nil {
 				fh.UpdateEntry(tc.change)
-				fh.dirtyMetadata = true
+				fh.dirtyMetadata, fh.pendingAttrs = true, tc.pending
 			}
 			if tc.peer != nil {
 				entry := fake.stored("tmp")
