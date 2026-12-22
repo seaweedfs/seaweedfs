@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/protocol"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/schema"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -152,7 +153,7 @@ func (s *Server) Start() error {
 	// This is important when using port 0 (random port) for testing
 	actualListenAddr := s.ln.Addr().String()
 	host, port := s.handler.GetAdvertisedAddress(actualListenAddr)
-	gatewayAddress := net.JoinHostPort(host, strconv.Itoa(port))
+	gatewayAddress := util.JoinHostPort(host, port)
 	glog.V(1).Infof("Kafka gateway listening on %s, advertising as %s in Metadata responses", actualListenAddr, gatewayAddress)
 
 	// Set gateway address in handler for coordinator registry
