@@ -350,3 +350,75 @@ func TestSectionRefreshOrdersTheListedContentByItsCommit(t *testing.T) {
 	applyLinkedWrite(t, mc, 550, "/dir/q", 20)
 	wantLinkedSize(t, mc, "after an event older than the listed content", 24, "/dir/b", "/dir/q")
 }
+
+// refreshSection applies the listing of the names below m of /dir.
+func refreshSection(t *testing.T, mc *MetaCache, snapshotTsNs int64, entries ...*filer.Entry) {
+	t.Helper()
+	if err := mc.enqueueAndWait(context.Background(), metadataApplyRequest{
+		kind:      metadataSectionRefresh,
+		buildPath: "/dir",
+		refresh:   &sectionRefresh{hi: "m", snapshotTsNs: snapshotTsNs, entries: entries},
+	}); err != nil {
+		t.Fatalf("refresh at %d: %v", snapshotTsNs, err)
+	}
+}
+
+// TestListedContentNewerThanTheRecord: a listing brought content newer than its
+// snapshot. What is read after that write is newer still, also where the
+// snapshot of the read is older than the write.
+func TestListedContentNewerThanTheRecord(t *testing.T) {
+	listed := func(commitTsNs int64, size uint64) *filer.Entry {
+		entry := linkedName("/dir/b", linkedFileId, size, 2)
+		entry.CommitTsNs = commitTsNs
+		return entry
+	}
+	for name, read := range map[string]func(t *testing.T, mc *MetaCache, snapshotTsNs int64, entry *filer.Entry){
+		"by a section refresh": func(t *testing.T, mc *MetaCache, snapshotTsNs int64, entry *filer.Entry) {
+			refreshSection(t, mc, snapshotTsNs, entry)
+		},
+		"for a sibling of a new link": func(t *testing.T, mc *MetaCache, snapshotTsNs int64, entry *filer.Entry) {
+			if err := mc.UpdateEntryChecked(context.Background(), entry, snapshotTsNs); err != nil {
+				t.Fatalf("update at %d: %v", snapshotTsNs, err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/dir": true})
+			defer mc.Shutdown()
+			buildSectionedDir(t, mc, "/dir", 100, []string{"m"})
+			applyLinkedWrite(t, mc, 200, "/dir/q", 8)
+			refreshSection(t, mc, 500, listed(600, 24))
+
+			read(t, mc, 550, listed(650, 40))
+			wantLinkedSize(t, mc, "after the newer content", 40, "/dir/b", "/dir/q")
+			applyLinkedWrite(t, mc, 620, "/dir/q", 30)
+			wantLinkedSize(t, mc, "after an event older than that", 40, "/dir/b", "/dir/q")
+			read(t, mc, 560, listed(610, 28))
+			wantLinkedSize(t, mc, "after content read before it", 40, "/dir/b", "/dir/q")
+		})
+	}
+}
+
+// TestSectionRefreshKeepsTheListedLinkCount: the count a section lists for a
+// file is without the names that left it before the listing.
+func TestSectionRefreshKeepsTheListedLinkCount(t *testing.T) {
+	for name, others := range map[string][]*filer.Entry{
+		"removed":  nil,
+		"replaced": {linkedName("/dir/c", nil, 5, 0)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/dir": true})
+			defer mc.Shutdown()
+			buildSectionedDir(t, mc, "/dir", 100, []string{"m"})
+			for _, path := range []util.FullPath{"/dir/a", "/dir/c", "/dir/q"} {
+				applyLinkedWrite(t, mc, 200, path, 8)
+			}
+			refreshSection(t, mc, 500, append([]*filer.Entry{linkedName("/dir/a", linkedFileId, 8, 2)}, others...)...)
+			for _, path := range []util.FullPath{"/dir/a", "/dir/q"} {
+				if entry, _, err := mc.FindEntry(context.Background(), path); err != nil || entry.HardLinkCounter != 2 {
+					t.Errorf("%s is %+v (%v), want the 2 links listed", path, entry, err)
+				}
+			}
+		})
+	}
+}

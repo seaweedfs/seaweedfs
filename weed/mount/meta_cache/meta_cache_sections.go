@@ -420,8 +420,11 @@ func (mc *MetaCache) applySectionRefreshNow(ctx context.Context, dirPath util.Fu
 		// at the path is a stale occupant of a reused name, so the listed
 		// name still lands — carrying the group's parked content rather
 		// than the snapshot's.
+		//
+		// The listed content can be newer than the snapshot, and counts from
+		// its commit stamp then.
 		staleOccupant := false
-		if mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > snapshotTsNs {
+		if mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > max(snapshotTsNs, entry.CommitTsNs) {
 			if existing, findErr := mc.localStore.FindEntry(ctx, entry.FullPath); findErr == nil && existing != nil {
 				if !isTtlExpired(existing) && string(existing.HardLinkId) == string(entry.HardLinkId) {
 					continue
@@ -454,7 +457,6 @@ func (mc *MetaCache) applySectionRefreshNow(ctx context.Context, dirPath util.Fu
 		if err := mc.replaceEntryLocked(ctx, entry, snapshotTsNs); err != nil {
 			return err
 		}
-		// The content can be newer than the snapshot.
 		if err := mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, max(snapshotTsNs, entry.CommitTsNs)); err != nil {
 			return err
 		}
@@ -488,7 +490,7 @@ func (mc *MetaCache) applySectionRefreshNow(ctx context.Context, dirPath util.Fu
 				continue
 			}
 			deleteCtx := ctx
-			if mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > snapshotTsNs {
+			if mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) >= snapshotTsNs {
 				// The links are counted without the name already, as above.
 				deleteCtx = context.WithValue(ctx, "OP", "MV")
 			}

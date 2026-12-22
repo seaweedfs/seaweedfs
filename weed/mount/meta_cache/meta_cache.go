@@ -313,13 +313,13 @@ func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPa
 
 // replaceEntryLocked stores entry, which is at its name as of tsNs. The insert
 // counts the name off the links of another file that had it. Where the record
-// of that file is newer than tsNs, its count is without the name already, and
-// counting it off again could remove the record the other names read. The name
-// is then vacated first, like a rename does.
+// of that file is not older than tsNs, its count is without the name already,
+// and counting it off again could remove the record the other names read. The
+// name is then vacated first, like a rename does.
 func (mc *MetaCache) replaceEntryLocked(ctx context.Context, entry *filer.Entry, tsNs int64) error {
 	if tsNs != 0 {
 		replaced, err := mc.leveldbStore.FindEntry(ctx, entry.FullPath)
-		if err == nil && !bytes.Equal(replaced.HardLinkId, entry.HardLinkId) && mc.hardLinkVersionFloorLocked(ctx, replaced.HardLinkId) > tsNs {
+		if err == nil && !bytes.Equal(replaced.HardLinkId, entry.HardLinkId) && mc.hardLinkVersionFloorLocked(ctx, replaced.HardLinkId) >= tsNs {
 			if err := mc.localStore.DeleteEntry(context.WithValue(ctx, "OP", "MV"), entry.FullPath); err != nil {
 				return err
 			}
@@ -495,15 +495,17 @@ func (mc *MetaCache) UpdateEntry(ctx context.Context, entry *filer.Entry, versio
 // write is skipped instead of restoring old contents or a removed name.
 func (mc *MetaCache) UpdateEntryChecked(ctx context.Context, entry *filer.Entry, versionTsNs int64) error {
 	mc.Lock()
+	// The writer can have read content newer than versionTsNs.
+	contentTsNs := max(versionTsNs, entry.CommitTsNs)
 	if mc.entryVersionBlocksLocked(ctx, entry.FullPath, versionTsNs, false) ||
-		mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > versionTsNs {
+		mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > contentTsNs {
 		mc.Unlock()
 		return nil
 	}
 	err := mc.localStore.UpdateEntry(ctx, entry)
 	if err == nil {
 		mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
-		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
+		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, contentTsNs)
 	}
 	mc.Unlock()
 	if err != nil {
