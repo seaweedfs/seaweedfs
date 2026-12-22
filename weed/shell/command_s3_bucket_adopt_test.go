@@ -12,6 +12,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -21,15 +23,16 @@ type bucketAdoptTestFilerServer struct {
 	collection string
 	filerGroup string
 
-	mu      sync.Mutex
-	entries map[util.FullPath]*filer_pb.Entry
-	ops     []string
-	renames []*filer_pb.AtomicRenameEntryRequest
+	mu       sync.Mutex
+	entries  map[util.FullPath]*filer_pb.Entry
+	ops      []string
+	renames  []*filer_pb.AtomicRenameEntryRequest
+	onRename func() error
 }
 
 func newBucketAdoptTestFilerServer(t *testing.T, rules ...*filer_pb.FilerConf_PathConf) *bucketAdoptTestFilerServer {
 	s := &bucketAdoptTestFilerServer{entries: map[util.FullPath]*filer_pb.Entry{}}
-	s.put("/", &filer_pb.Entry{Name: "mydata", IsDirectory: true})
+	s.put("/", &filer_pb.Entry{Name: "mydata", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Inode: 7}})
 	s.put("/", &filer_pb.Entry{Name: "afile"})
 	s.put("/buckets", &filer_pb.Entry{Name: "taken", IsDirectory: true})
 	if len(rules) > 0 {
@@ -75,6 +78,11 @@ func (s *bucketAdoptTestFilerServer) AtomicRenameEntry(_ context.Context, req *f
 	defer s.mu.Unlock()
 	s.renames = append(s.renames, req)
 	s.ops = append(s.ops, "rename")
+	if s.onRename != nil {
+		if err := s.onRename(); err != nil {
+			return nil, err
+		}
+	}
 	return &filer_pb.AtomicRenameEntryResponse{}, nil
 }
 
@@ -122,6 +130,7 @@ func TestS3BucketAdoptMovesDirectoryAndPathRules(t *testing.T) {
 	assert.Equal(t, "mydata", s.renames[0].OldName)
 	assert.Equal(t, "/buckets", s.renames[0].NewDirectory)
 	assert.Equal(t, "mybucket", s.renames[0].NewName)
+	assert.True(t, s.renames[0].FailIfTargetExists)
 
 	// The bucket's rules are in place before the move, and the old ones only go after it.
 	assert.Equal(t, []string{
@@ -204,4 +213,53 @@ func TestS3BucketAdoptRefuses(t *testing.T) {
 		}
 		assert.Empty(t, s.ops, tc.args)
 	}
+}
+
+func TestS3BucketAdoptFailedMove(t *testing.T) {
+	rules := func() []*filer_pb.FilerConf_PathConf {
+		return []*filer_pb.FilerConf_PathConf{
+			{LocationPrefix: "/mydata/", Collection: "mycol"},
+			{LocationPrefix: "/buckets/mydata/", Replication: "010"},
+		}
+	}
+	checkUndone := func(t *testing.T, s *bucketAdoptTestFilerServer) {
+		t.Helper()
+		assert.Equal(t, []string{"save /buckets/mydata/ /mydata/", "rename", "save /buckets/mydata/ /mydata/"}, s.ops)
+		bucketRule, found := s.savedConf().GetLocationConf("/buckets/mydata/")
+		require.True(t, found)
+		assert.True(t, proto.Equal(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/", Replication: "010"}, bucketRule), "%v", bucketRule)
+	}
+
+	t.Run("a bucket created meanwhile gets its rules back", func(t *testing.T) {
+		s := newBucketAdoptTestFilerServer(t, rules()...)
+		s.onRename = func() error {
+			s.put("/buckets", &filer_pb.Entry{Name: "mydata", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Inode: 99}})
+			return status.Error(codes.Unknown, "/buckets/mydata: entry already exists")
+		}
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.ErrorContains(t, err, "move /mydata => /buckets/mydata")
+		checkUndone(t, s)
+	})
+
+	t.Run("nothing moved", func(t *testing.T) {
+		s := newBucketAdoptTestFilerServer(t, rules()...)
+		s.onRename = func() error { return status.Error(codes.Unavailable, "store down") }
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.ErrorContains(t, err, "store down")
+		checkUndone(t, s)
+	})
+
+	t.Run("part of the directory moved", func(t *testing.T) {
+		s := newBucketAdoptTestFilerServer(t, rules()...)
+		s.onRename = func() error {
+			s.put("/buckets", &filer_pb.Entry{Name: "mydata", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Inode: 7}})
+			return status.Error(codes.Unavailable, "store down")
+		}
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.ErrorContains(t, err, "only part of /mydata moved, move the rest into /buckets/mydata with fs.mv")
+		assert.Equal(t, []string{"save /buckets/mydata/ /mydata/", "rename"}, s.ops)
+		bucketRule, found := s.savedConf().GetLocationConf("/buckets/mydata/")
+		require.True(t, found)
+		assert.Equal(t, "mycol", bucketRule.Collection, "the moved part keeps its collection")
+	})
 }

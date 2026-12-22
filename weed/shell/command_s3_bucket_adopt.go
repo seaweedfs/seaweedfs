@@ -96,6 +96,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 
 	ctx := context.Background()
 	var conf *filer_pb.GetFilerConfigurationResponse
+	var sourceInode uint64
 	parent, base := source.DirAndName()
 	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
 		if conf, err = client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{}); err != nil {
@@ -114,6 +115,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		if !resp.Entry.IsDirectory {
 			return fmt.Errorf("%s is not a directory", source)
 		}
+		sourceInode = resp.Entry.Attributes.GetInode()
 		_, err = filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: conf.DirBuckets, Name: name})
 		if err == nil {
 			return fmt.Errorf("bucket %s already exists", name)
@@ -141,6 +143,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 	bucketRule.Collection = util.Nvl(*collection, bucketRule.Collection, conf.Collection)
 
 	var oldPrefixes []string
+	var newRules []*filer_pb.FilerConf_PathConf
 	for _, rule := range fc.ToProto().Locations {
 		if !strings.HasPrefix(rule.LocationPrefix, oldPrefix) {
 			continue
@@ -151,12 +154,18 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		}
 		moved := filer.ClonePathConf(rule)
 		moved.LocationPrefix = newPrefix + strings.TrimPrefix(rule.LocationPrefix, oldPrefix)
-		fc.AddLocationConf(moved)
+		newRules = append(newRules, moved)
 		fmt.Fprintf(writer, "move path rule %s => %s\n", rule.LocationPrefix, moved.LocationPrefix)
 	}
-	hasBucketRule := !proto.Equal(bucketRule, &filer_pb.FilerConf_PathConf{LocationPrefix: newPrefix})
-	if hasBucketRule {
-		fc.AddLocationConf(bucketRule)
+	if !proto.Equal(bucketRule, &filer_pb.FilerConf_PathConf{LocationPrefix: newPrefix}) {
+		newRules = append(newRules, bucketRule)
+	}
+	previous := make(map[string]*filer_pb.FilerConf_PathConf)
+	for _, rule := range newRules {
+		if prev, found := fc.GetLocationConf(rule.LocationPrefix); found {
+			previous[rule.LocationPrefix] = filer.ClonePathConf(prev)
+		}
+		fc.AddLocationConf(rule)
 	}
 
 	switch {
@@ -176,22 +185,52 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		return nil
 	}
 
-	if hasBucketRule || len(oldPrefixes) > 0 {
+	if len(newRules) > 0 {
 		if err = saveFilerConf(commandEnv, fc); err != nil {
 			return fmt.Errorf("save filer.conf: %w", err)
 		}
 	}
 	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
-			OldDirectory: parent,
-			OldName:      base,
-			NewDirectory: conf.DirBuckets,
-			NewName:      name,
+			OldDirectory:       parent,
+			OldName:            base,
+			NewDirectory:       conf.DirBuckets,
+			NewName:            name,
+			FailIfTargetExists: true,
 		})
 		return err
 	})
 	if err != nil {
-		return fmt.Errorf("move %s => %s: %w", source, target, err)
+		err = fmt.Errorf("move %s => %s: %w", source, target, err)
+		var moved *filer_pb.Entry
+		lookupErr := commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: conf.DirBuckets, Name: name})
+			if err == nil {
+				moved = resp.Entry
+			}
+			return err
+		})
+		switch {
+		case lookupErr != nil && !errors.Is(lookupErr, filer_pb.ErrNotFound):
+			return fmt.Errorf("%w; look up %s: %v; its path rules stay in filer.conf", err, target, lookupErr)
+		case moved != nil && moved.Attributes.GetInode() == sourceInode:
+			return fmt.Errorf("%w; only part of %s moved, move the rest into %s with fs.mv", err, source, target)
+		}
+		if len(newRules) == 0 {
+			return err
+		}
+		if undoErr := updateFilerConf(commandEnv, func(fc *filer.FilerConf) {
+			for _, rule := range newRules {
+				if prev, found := previous[rule.LocationPrefix]; found {
+					fc.SetLocationConf(prev)
+				} else {
+					fc.DeleteLocationConf(rule.LocationPrefix)
+				}
+			}
+		}); undoErr != nil {
+			return fmt.Errorf("%w; remove the path rules under %s with fs.configure -delete: %v", err, newPrefix, undoErr)
+		}
+		return err
 	}
 	if len(oldPrefixes) > 0 {
 		for _, prefix := range oldPrefixes {
@@ -223,6 +262,16 @@ func collectionUsedOutside(fc *filer.FilerConf, collection, filerCollection, old
 		}
 	}
 	return false
+}
+
+// updateFilerConf applies update to the current filer.conf and saves it.
+func updateFilerConf(commandEnv *CommandEnv, update func(fc *filer.FilerConf)) error {
+	fc, err := filer.ReadFilerConf(commandEnv.FilerAddress(), commandEnv.option.GrpcDialOption, commandEnv.MasterClient, commandEnv.option.FilerTokenSource)
+	if err != nil {
+		return err
+	}
+	update(fc)
+	return saveFilerConf(commandEnv, fc)
 }
 
 func saveFilerConf(commandEnv *CommandEnv, fc *filer.FilerConf) error {
