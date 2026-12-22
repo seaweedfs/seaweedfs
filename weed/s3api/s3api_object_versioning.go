@@ -2710,6 +2710,7 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 		Attributes:  latestVersionEntry.Attributes,
 		Extended:    latestVersionEntry.Extended,
 		Chunks:      latestVersionEntry.Chunks,
+		Content:     latestVersionEntry.Content,
 	}
 
 	return logicalEntry, nil
@@ -2791,6 +2792,7 @@ func (s3a *S3ApiServer) recoverLatestListEntryByScan(bucket, normalizedObject st
 		Attributes:  latestEntry.Attributes,
 		Extended:    extended,
 		Chunks:      latestEntry.Chunks,
+		Content:     latestEntry.Content,
 	}, nil
 }
 

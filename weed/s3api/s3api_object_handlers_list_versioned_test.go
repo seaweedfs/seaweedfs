@@ -778,6 +778,10 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 	version.Chunks = chunks(8, 4)
 	version.Attributes.FileSize = 12
 	version.Attributes.Md5 = []byte{0xab, 0xcd}
+	// a small version keeps its body inline, with no stored MD5
+	inlineVersion := versionFile("67127da8ee8502364d1a8a3dc0e500e5", false)
+	inlineVersion.Content = []byte("xyz")
+	inlineVersion.Attributes.FileSize = 3
 	s3a := metadataTestServer(t, map[string][]*filer_pb.Entry{
 		"/buckets": {{Name: "test", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}},
 		"/buckets/test": {
@@ -786,6 +790,7 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 			// a trailing-slash key keeps its body inline in the directory entry
 			{Name: "dir", IsDirectory: true, Content: []byte("abc"), Attributes: &filer_pb.FuseAttributes{Mime: "text/plain", Md5: []byte{0xab, 0xc0}}},
 			{Name: "empty", Attributes: &filer_pb.FuseAttributes{}},
+			versionedDir("inline", "67127da8ee8502364d1a8a3dc0e500e5"),
 			{Name: "multipart", Chunks: chunks(8, 4, 8), Attributes: &filer_pb.FuseAttributes{FileSize: 20},
 				Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("0123-2")}},
 			{Name: "put", Chunks: chunks(8, 4), Attributes: &filer_pb.FuseAttributes{FileSize: 12, Md5: []byte{0xab, 0xcd}}},
@@ -794,6 +799,7 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 				RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 7, RemoteETag: "feed"}},
 			versionedDir("versioned", "67127da8ee8502364d1a8a3dc0e500e4"),
 		},
+		"/buckets/test/inline" + s3_constants.VersionsFolder:    {inlineVersion},
 		"/buckets/test/versioned" + s3_constants.VersionsFolder: {version},
 	})
 	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: s3_constants.VersioningEnabled})
@@ -801,6 +807,7 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 		"appended":  {`"` + filer.ETagChunks(chunks(8, 4)) + `"`, 12},
 		"dir/":      {`"abc0"`, 3},
 		"empty":     {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
+		"inline":    {`"d16fb36f0911f878998c136191af705e"`, 3},
 		"multipart": {`"0123-2"`, 20},
 		"put":       {`"abcd"`, 12},
 		"remote/":   {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
