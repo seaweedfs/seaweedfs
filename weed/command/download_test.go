@@ -14,9 +14,12 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 type lookupMaster struct {
@@ -42,11 +45,13 @@ func TestRunDownload(t *testing.T) {
 		status     int
 		body       string
 		want       string
+		errIs      error
+		errText    string
 		exitStatus int
 	}{
 		{name: "found", fid: "31,01deadbeef", status: http.StatusOK, body: "new content", want: "new content"},
-		{name: "not found", fid: "32,01deadbeef", status: http.StatusNotFound, want: "earlier download", exitStatus: 1},
-		{name: "server error", fid: "33,01deadbeef", status: http.StatusInternalServerError, body: "read error", want: "earlier download", exitStatus: 1},
+		{name: "not found", fid: "32,01deadbeef", status: http.StatusNotFound, want: "earlier download", errIs: util_http.ErrNotFound, errText: "404 Not Found", exitStatus: 1},
+		{name: "server error", fid: "33,01deadbeef", status: http.StatusInternalServerError, body: "read error", want: "earlier download", errText: "500 Internal Server Error", exitStatus: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// a volume of its own: volume locations are cached across cases and runs
@@ -80,8 +85,19 @@ func TestRunDownload(t *testing.T) {
 			*d.dir = dir
 			commandExitStatus = 0
 
+			err = downloadToFile(func(context.Context) pb.ServerAddress { return pb.ServerAddress(*d.master) },
+				grpc.WithTransportCredentials(insecure.NewCredentials()), tc.fid, dir)
+			if tc.errText == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.errText)
+			}
+			if tc.errIs != nil {
+				require.ErrorIs(t, err, tc.errIs)
+			}
+
 			runDownload(cmdDownload, []string{tc.fid})
-			require.Equal(t, int32(1), requests.Load(), "volume server requests")
+			require.Equal(t, int32(2), requests.Load(), "volume server requests")
 
 			got, err := os.ReadFile(file)
 			require.NoError(t, err)
