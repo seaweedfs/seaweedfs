@@ -820,3 +820,28 @@ func TestAtomicRenameReleasesCreatedParentStampsOnCommitFailure(t *testing.T) {
 		t.Fatalf("LocalDeliveredThroughTsNs = %d, want %d: a leaked parent stamp still caps the claim", got, now)
 	}
 }
+
+// A WORM-protected file keeps its enforcement time when its directory moves,
+// so the rule at the new path still protects it.
+func TestAtomicRenameEntryKeepsWormEnforcement(t *testing.T) {
+	store := newRenameTestStore()
+	store.entries["/a"] = newDirectoryEntry("/a", 10)
+	retained := newFileEntry("/a/f.txt", 11)
+	retained.WORMEnforcedAtTsNs = 1700000000123456789
+	store.entries["/a/f.txt"] = retained
+
+	swapNotificationQueue(t, &captureQueue{})
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	if _, err := server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/", OldName: "a", NewDirectory: "/", NewName: "b",
+	}); err != nil {
+		t.Fatalf("AtomicRenameEntry: %v", err)
+	}
+	moved, err := store.FindEntry(context.Background(), "/b/f.txt")
+	if err != nil {
+		t.Fatalf("find /b/f.txt: %v", err)
+	}
+	if moved.WORMEnforcedAtTsNs != retained.WORMEnforcedAtTsNs {
+		t.Fatalf("WORM enforcement time = %d, want %d", moved.WORMEnforcedAtTsNs, retained.WORMEnforcedAtTsNs)
+	}
+}

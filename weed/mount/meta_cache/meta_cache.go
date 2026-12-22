@@ -515,6 +515,10 @@ func (mc *MetaCache) TouchDirMtimeCtime(ctx context.Context, dirPath util.FullPa
 func (mc *MetaCache) FindEntry(ctx context.Context, fp util.FullPath) (entry *filer.Entry, versionTsNs int64, err error) {
 	mc.RLock()
 	defer mc.RUnlock()
+	return mc.findEntryLocked(ctx, fp)
+}
+
+func (mc *MetaCache) findEntryLocked(ctx context.Context, fp util.FullPath) (entry *filer.Entry, versionTsNs int64, err error) {
 	entry, err = mc.localStore.FindEntry(ctx, fp)
 	if err != nil {
 		return nil, 0, err
@@ -539,7 +543,7 @@ func (mc *MetaCache) RemovedSince(ctx context.Context, fp util.FullPath, tsNs in
 		return EntryInvalidation{}, false
 	}
 	value, err := mc.localStore.KvGet(ctx, entryVersionKey(fp))
-	if err != nil || len(value) < 17 || value[8] != entryVersionTombstone {
+	if err != nil || len(value) < 17 || !isTombstoneRecord(value) {
 		return EntryInvalidation{}, false
 	}
 	removal := EntryInvalidation{
@@ -552,13 +556,74 @@ func (mc *MetaCache) RemovedSince(ctx context.Context, fp util.FullPath, tsNs in
 	return removal, removal.TsNs >= tsNs
 }
 
+// FindEntryOrRemoval is FindEntry for a caller that takes a miss to mean the
+// name does not exist. When the cache has no entry at fp, it also reports
+// whether that is on the word of an event alone, with the log position of that
+// event.
+//
+// An event that removes a name does not say whether the name is gone. A rename
+// over an existing file is logged as two events, the removal of the file that
+// had the name and then the rename that puts the new one there, while the
+// filer holds the name throughout. Until the second event arrives, the
+// tombstone of the first is all the cache has. So a lookup asks the filer
+// about such a name instead of answering that it does not exist, and reports
+// a miss there with ConfirmRemoval, after which the cache answers again.
+//
+// The entry and its record are read under one hold of the lock, and an event
+// is applied under one hold too. Read apart, the second event of the rename
+// can land between the two reads: the entry is missed, the record found is the
+// new entry's and no longer a tombstone, and the two together pass for a name
+// that does not exist.
+func (mc *MetaCache) FindEntryOrRemoval(ctx context.Context, fp util.FullPath) (entry *filer.Entry, versionTsNs int64, removedTsNs int64, removalToConfirm bool, err error) {
+	mc.RLock()
+	defer mc.RUnlock()
+	entry, versionTsNs, err = mc.findEntryLocked(ctx, fp)
+	if entry != nil || (err != nil && err != filer_pb.ErrNotFound) {
+		return entry, versionTsNs, 0, false, err
+	}
+	value, kvErr := mc.localStore.KvGet(ctx, entryVersionKey(fp))
+	if kvErr != nil || len(value) < 9 || value[8] != entryVersionTombstone {
+		return nil, 0, 0, false, err
+	}
+	return nil, 0, int64(util.BytesToUint64(value[:8])), true, err
+}
+
 // entryVersionKeyPrefix namespaces per-entry version records apart from entry
 // keys. Keys encode parent-NUL-name, so a directory's direct children form one
 // contiguous range: pruning scans exactly them, never a subtree.
 const (
 	entryVersionTombstone   = 1 // the path was deleted at the recorded position
 	entryVersionUnversioned = 2 // local content no log position describes
+	// a tombstone, and the filer has since answered that it holds no entry
+	// at the path; see FindEntryOrRemoval
+	entryVersionConfirmedTombstone = 3
 )
+
+// isTombstoneRecord reports whether a version record is a tombstone,
+// confirmed or not.
+func isTombstoneRecord(value []byte) bool {
+	return len(value) >= 9 && (value[8] == entryVersionTombstone || value[8] == entryVersionConfirmedTombstone)
+}
+
+// ConfirmRemoval records that the filer held no entry at fp after the removal
+// at tsNs was applied here, so the name is absent and not being replaced. It
+// does nothing if the path's record has changed since FindEntryOrRemoval read
+// it: an event applied in between is newer than the filer's answer.
+func (mc *MetaCache) ConfirmRemoval(ctx context.Context, fp util.FullPath, tsNs int64) {
+	mc.Lock()
+	defer mc.Unlock()
+	value, err := mc.localStore.KvGet(ctx, entryVersionKey(fp))
+	if err != nil || len(value) < 9 || value[8] != entryVersionTombstone || int64(util.BytesToUint64(value[:8])) != tsNs {
+		return
+	}
+	// Keep the rest of the record (the removed file's inode, where it went):
+	// RemovedSince reports it whether or not the removal is confirmed.
+	confirmed := append([]byte(nil), value...)
+	confirmed[8] = entryVersionConfirmedTombstone
+	if err := mc.localStore.KvPut(ctx, entryVersionKey(fp), confirmed); err != nil {
+		glog.V(1).Infof("confirm removal of %s: %v", fp, err)
+	}
+}
 
 const entryVersionKeyPrefix = "\x00mount.entry.ver\x00"
 
@@ -702,7 +767,7 @@ func (mc *MetaCache) entryVersionRecordLocked(ctx context.Context, fp util.FullP
 		return 0, false, false
 	}
 	if len(value) >= 9 {
-		tombstone = value[8] == entryVersionTombstone
+		tombstone = isTombstoneRecord(value)
 		unversioned = value[8] == entryVersionUnversioned
 	}
 	return int64(util.BytesToUint64(value[:8])), tombstone, unversioned
@@ -781,7 +846,7 @@ func isTtlExpired(entry *filer.Entry) bool {
 func (mc *MetaCache) pruneSupersededTombstonesLocked(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64) {
 	var superseded [][]byte
 	if err := mc.leveldbStore.VisitKvPrefix(ctx, entryVersionChildPrefix(dirPath), func(key, value []byte) error {
-		if len(value) < 9 || value[8] != entryVersionTombstone {
+		if !isTombstoneRecord(value) {
 			return nil
 		}
 		if int64(util.BytesToUint64(value[:8])) <= snapshotTsNs {
@@ -1188,6 +1253,9 @@ type EntryInvalidation struct {
 	// RenamedTo is the destination when a rename vacated this path: the file
 	// lives on there, so an open handle follows it rather than being orphaned.
 	RenamedTo util.FullPath
+	// RenamedFrom is the source when a rename brought Entry to this path:
+	// whatever file had the name before is not the one that has it now.
+	RenamedFrom util.FullPath
 	// Signatures from the event. The filer that logged it appends its own, so
 	// this identifies the clock domain TsNs belongs to.
 	Signatures []int32
@@ -1201,12 +1269,12 @@ type EntryInvalidation struct {
 	// Inode and Crtime say which file the event is about, from the entry it
 	// carries (for a vacated path, the entry that left it): the inode number
 	// the file's creator stored and its creation time in seconds, zero where
-	// unknown. HardLink marks an entry known by its link record instead. A
+	// unknown. HardLinkId names an entry known by its link record instead. A
 	// writer that renames tmp files into place recreates the same name every
 	// few seconds, so a delayed event can find a later file at its path.
-	Inode    uint64
-	Crtime   int64
-	HardLink bool
+	Inode      uint64
+	Crtime     int64
+	HardLinkId []byte
 }
 
 // identifiedBy fills in which file the invalidation is about from entry.
@@ -1214,7 +1282,7 @@ func (inv EntryInvalidation) identifiedBy(entry *filer_pb.Entry) EntryInvalidati
 	if attributes := entry.GetAttributes(); attributes != nil {
 		inv.Inode, inv.Crtime = attributes.Inode, attributes.Crtime
 	}
-	inv.HardLink = len(entry.GetHardLinkId()) > 0
+	inv.HardLinkId = entry.GetHardLinkId()
 	return inv
 }
 
@@ -1230,7 +1298,7 @@ func (inv EntryInvalidation) movedTo(dest util.FullPath) EntryInvalidation {
 // FileInode is the inode number of the file the event is about, or zero when
 // the event cannot tell it: no number recorded, or a hard link.
 func (inv EntryInvalidation) FileInode() uint64 {
-	if inv.HardLink {
+	if len(inv.HardLinkId) > 0 {
 		return 0
 	}
 	return inv.Inode
@@ -1947,7 +2015,7 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 				left = message.NewEntry
 			}
 			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
-			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
+			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
 		} else {
 			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
 		}
