@@ -1974,12 +1974,14 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 			var responseTimestamp int64
 			var responseOffset int64
 
+			// A failed lookup is NOT_LEADER_OR_FOLLOWER, which clients retry: offset 0 would send a
+			// consumer that starts at the latest offset back to the first message.
 			switch timestamp {
 			case -2: // earliest offset
 				// Get the actual earliest offset from SMQ
 				earliestOffset, err := h.seaweedMQHandler.GetEarliestOffset(string(topicName), int32(partitionID))
 				if err != nil {
-					responseOffset, errorCode = 0, listOffsetsErrorCode(err)
+					responseOffset, errorCode = 0, ErrorCodeNotLeaderOrFollower
 				} else {
 					responseOffset = earliestOffset
 				}
@@ -1992,7 +1994,7 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 				} else {
 					latestOffset, err := h.seaweedMQHandler.GetLatestOffset(string(topicName), int32(partitionID))
 					if err != nil {
-						responseOffset, errorCode = 0, listOffsetsErrorCode(err)
+						responseOffset, errorCode = 0, ErrorCodeNotLeaderOrFollower
 					} else {
 						responseOffset = latestOffset
 					}
@@ -3942,15 +3944,6 @@ func (h *Handler) metadataTopics(requested []string) []metadataTopic {
 		topics = append(topics, topic)
 	}
 	return topics
-}
-
-// listOffsetsErrorCode is NOT_LEADER_OR_FOLLOWER while no broker can answer, which clients retry.
-// Offset 0 would send a consumer that starts at the latest offset back to the first message.
-func listOffsetsErrorCode(err error) int16 {
-	if isBrokerUnavailable(err) {
-		return ErrorCodeNotLeaderOrFollower
-	}
-	return ErrorCodeNone
 }
 
 // isBrokerUnavailable reports whether a topic request failed for want of a broker that can answer:
