@@ -804,15 +804,18 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 		// the remote data of a remote-only directory is the object "remote", not "remote/"
 		{Name: "remote", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileSize: 7},
 			RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 7, RemoteETag: "feed"}},
+		{Name: "remotefile", Attributes: &filer_pb.FuseAttributes{FileSize: 5},
+			RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 5, RemoteETag: "beef"}},
 	}
 	buckets := []*filer_pb.Entry{{Name: "test", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}}
 	want := map[string]listed{
-		"appended":  {`"` + filer.ETagChunks(chunks(8, 4)) + `"`, 12},
-		"dir/":      {`"abc0"`, 3},
-		"empty":     {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
-		"multipart": {`"0123-2"`, 20},
-		"put":       {`"abcd"`, 12},
-		"remote/":   {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
+		"appended":   {`"` + filer.ETagChunks(chunks(8, 4)) + `"`, 12},
+		"dir/":       {`"abc0"`, 3},
+		"empty":      {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
+		"multipart":  {`"0123-2"`, 20},
+		"put":        {`"abcd"`, 12},
+		"remote/":    {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
+		"remotefile": {`"beef"`, 5},
 	}
 	listObjects := func(s3a *S3ApiServer, fromStore bool) map[string]listed {
 		body, _ := listV2(t, s3a, nil, fromStore, url.Values{})
