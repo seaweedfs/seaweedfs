@@ -543,6 +543,10 @@ func (wfs *WFS) syncHardLinkSiblings(ctx context.Context, inode uint64, authorit
 	for _, p := range skipPaths {
 		skip[p] = struct{}{}
 	}
+	var ctime time.Time
+	if attributes := authoritativeEntry.Attributes; attributes != nil {
+		ctime = time.Unix(attributes.Ctime, int64(attributes.CtimeNs))
+	}
 	// One overall deadline for the sequential sibling lookups: they run
 	// under the caller's exclusive hard-link lock, so a slow filer must not
 	// stall every other link operation on this group.
@@ -552,8 +556,7 @@ func (wfs *WFS) syncHardLinkSiblings(ctx context.Context, inode uint64, authorit
 		if _, skipped := skip[p]; skipped {
 			continue
 		}
-		sibling, siblingTsNs, err := wfs.metaCache.FindEntry(ctx, p)
-		if err != nil || sibling == nil {
+		if sibling, _, err := wfs.metaCache.FindEntry(ctx, p); err != nil || sibling == nil {
 			continue
 		}
 		// Refresh the sibling from the filer rather than stamping the cached
@@ -580,19 +583,12 @@ func (wfs *WFS) syncHardLinkSiblings(ctx context.Context, inode uint64, authorit
 			}
 			continue
 		}
-		// The fetch failed: patch the counter in place so the sibling is
-		// not left stale, but claim only the version its content already
-		// holds — a newer in-flight event still lands and corrects it,
-		// while a replayed older delete stays fenced instead of removing
-		// a live link.
-		if !bytes.Equal(sibling.HardLinkId, authoritativeEntry.HardLinkId) {
-			continue
-		}
-		sibling.HardLinkCounter = authoritativeEntry.HardLinkCounter
-		if authoritativeEntry.Attributes != nil {
-			sibling.Attr.Ctime = time.Unix(authoritativeEntry.Attributes.Ctime, int64(authoritativeEntry.Attributes.CtimeNs))
-		}
-		if err := wfs.metaCache.UpdateEntry(ctx, sibling, siblingTsNs); err != nil {
+		// The fetch failed: give the sibling the count alone, so it is not left
+		// stale. Its content can have changed since the look above, and it
+		// keeps its version — a newer in-flight event still lands and corrects
+		// it, while a replayed older delete stays fenced instead of removing a
+		// live link.
+		if err := wfs.metaCache.UpdateHardLinkCount(ctx, p, authoritativeEntry.HardLinkId, authoritativeEntry.HardLinkCounter, ctime, versionTsNs); err != nil {
 			glog.V(4).Infof("syncHardLinkSiblings update %s: %v", p, err)
 		}
 	}
