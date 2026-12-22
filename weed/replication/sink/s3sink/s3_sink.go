@@ -204,7 +204,7 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 			if err != nil {
 				return fmt.Errorf("part size of %s: %w", key, err)
 			}
-			if firstChunkSize := int64(firstChunk.Size); firstChunkSize > s3manager.MinUploadPartSize {
+			if firstChunkSize := int64(firstChunk.Size); firstChunkSize >= s3manager.MinUploadPartSize {
 				uploader.PartSize = firstChunkSize
 			}
 		default:

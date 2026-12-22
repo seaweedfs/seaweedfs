@@ -75,7 +75,7 @@ func (multipartOnlyTransport) RoundTrip(req *http.Request) (*http.Response, erro
 }
 
 func TestS3SinkKeepPartSize(t *testing.T) {
-	const chunkSize = 8 << 20
+	const minimum, chunkSize = 5 << 20, 8 << 20
 	chunk := func(i int) *filer_pb.FileChunk {
 		return &filer_pb.FileChunk{FileId: "1,02", Offset: int64(i) * chunkSize, Size: chunkSize, ModifiedTsNs: 1}
 	}
@@ -104,10 +104,15 @@ func TestS3SinkKeepPartSize(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		chunks []*filer_pb.FileChunk
+		want   int64
 	}{
-		{name: "data chunks", chunks: []*filer_pb.FileChunk{chunk(0), chunk(1)}},
-		{name: "manifest and a data chunk", chunks: []*filer_pb.FileChunk{manifest, chunk(3)}},
-		{name: "one manifest", chunks: []*filer_pb.FileChunk{manifest}},
+		{name: "data chunks", chunks: []*filer_pb.FileChunk{chunk(0), chunk(1)}, want: chunkSize},
+		{name: "manifest and a data chunk", chunks: []*filer_pb.FileChunk{manifest, chunk(3)}, want: chunkSize},
+		{name: "one manifest", chunks: []*filer_pb.FileChunk{manifest}, want: chunkSize},
+		{name: "data chunks of the minimum size", chunks: []*filer_pb.FileChunk{
+			{FileId: "1,02", Size: minimum, ModifiedTsNs: 1},
+			{FileId: "1,02", Offset: minimum, Size: minimum, ModifiedTsNs: 1},
+		}, want: minimum},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sess, err := session.NewSession(&aws.Config{
@@ -134,13 +139,13 @@ func TestS3SinkKeepPartSize(t *testing.T) {
 				filerSource:            filerSource,
 				bucket:                 "bucket",
 				keepPartSize:           true,
-				uploaderPartSizeMb:     5,
+				uploaderPartSizeMb:     6,
 				uploaderConcurrency:    1,
 				uploaderMaxUploadParts: 1000,
 				sourceDigestIsMd5:      func() bool { return false },
 			}
 			require.ErrorContains(t, s.CreateEntry("/f", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Chunks: tc.chunks}, nil), "stop")
-			require.EqualValues(t, chunkSize, partSize)
+			require.Equal(t, tc.want, partSize)
 		})
 	}
 }
