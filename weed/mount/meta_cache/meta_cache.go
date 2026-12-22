@@ -1,11 +1,13 @@
 package meta_cache
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
 	"math"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -81,6 +83,10 @@ type MetaCache struct {
 	// sections, so a churn burst invalidates one section instead of the
 	// whole listing. See meta_cache_sections.go.
 	dirSections map[util.FullPath]*sectionList
+
+	// listedHardLinks holds the names of the hard-linked files the build of
+	// each directory has listed so far; see refreshListedHardLinks.
+	listedHardLinks map[util.FullPath][]string
 
 	// Entry invalidations run on a worker, not inline on the apply loop:
 	// invalidateFunc takes the fh lock, which a flush can hold while waiting on
@@ -180,6 +186,7 @@ func NewMetaCache(dbFolder string, uidGidMapper *UidGidMapper, root util.FullPat
 		dedupRing:            newDedupRingBuffer(),
 		dirVersionFloors:     make(map[util.FullPath]int64),
 		dirSections:          make(map[util.FullPath]*sectionList),
+		listedHardLinks:      make(map[util.FullPath][]string),
 		oversizedDirs:        make(map[util.FullPath]struct{}),
 		rebuildWipeInserts:   make(map[util.FullPath]map[string]struct{}),
 	}
@@ -236,7 +243,22 @@ func (mc *MetaCache) doInsertEntry(ctx context.Context, entry *filer.Entry, vers
 // This is more efficient than inserting entries one by one.
 
 func (mc *MetaCache) doBatchInsertEntries(ctx context.Context, entries []*filer.Entry) error {
-	return mc.batchStore.BatchInsertEntries(ctx, entries)
+	if err := mc.batchStore.BatchInsertEntries(ctx, entries); err != nil {
+		return err
+	}
+	var linked []string
+	for _, entry := range entries {
+		if len(entry.HardLinkId) != 0 {
+			linked = append(linked, entry.Name())
+		}
+	}
+	if len(linked) != 0 {
+		dir, _ := entries[0].DirAndName()
+		mc.Lock()
+		mc.listedHardLinks[util.FullPath(dir)] = append(mc.listedHardLinks[util.FullPath(dir)], linked...)
+		mc.Unlock()
+	}
+	return nil
 }
 
 func (mc *MetaCache) AtomicUpdateEntryFromFiler(ctx context.Context, oldPath util.FullPath, newEntry *filer.Entry) error {
@@ -673,6 +695,75 @@ func (mc *MetaCache) noteHardLinkVersionLocked(ctx context.Context, hardLinkId f
 	}
 }
 
+// refreshHardLinkRecordLocked stores the content entry has at versionTsNs in
+// the shared record of its hard link. A newer record stays. None is created:
+// without one the entry is read as it is.
+func (mc *MetaCache) refreshHardLinkRecordLocked(ctx context.Context, entry *filer.Entry, versionTsNs int64) error {
+	if len(entry.HardLinkId) == 0 {
+		return nil
+	}
+	if versionTsNs != 0 && mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > versionTsNs {
+		return nil
+	}
+	record, err := mc.localStore.KvGet(ctx, entry.HardLinkId)
+	if errors.Is(err, filer.ErrKvNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	content, err := entry.EncodeAttributesAndChunks()
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(record, content) {
+		if err := mc.localStore.KvPut(ctx, entry.HardLinkId, content); err != nil {
+			return err
+		}
+	}
+	mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
+	return nil
+}
+
+// refreshListedHardLinks brings the shared records of the hard-linked files a
+// build listed in dirPath up to the listing. The build stores the entries
+// alone, and a read takes the content from the record: one kept from an
+// earlier time the file was cached would hide what was listed for good.
+//
+// A filer that sends no snapshot leaves nothing to order the two by. The
+// listing is then taken as the newer one, as it is for the entries.
+func (mc *MetaCache) refreshListedHardLinks(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64) error {
+	mc.Lock()
+	listed := mc.listedHardLinks[dirPath]
+	delete(mc.listedHardLinks, dirPath)
+	mc.Unlock()
+
+	refresh := func(names []string) error {
+		mc.Lock()
+		defer mc.Unlock()
+		for _, name := range names {
+			// from under the record, as it was listed
+			entry, err := mc.leveldbStore.FindEntry(ctx, dirPath.Child(name))
+			if errors.Is(err, filer_pb.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := mc.refreshHardLinkRecordLocked(ctx, entry, snapshotTsNs); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for names := range slices.Chunk(listed, batchInsertSize) {
+		if err := refresh(names); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // rebaseHardLinkEntryLocked returns the hard-link group's current cached
 // content parked at the event's new path — a rename or delayed write whose
 // shared blob is newer than the event must not roll that content back, but
@@ -992,6 +1083,7 @@ func (mc *MetaCache) deleteFolderChildrenForRebuild(ctx context.Context, dirPath
 func (mc *MetaCache) keepInsertsDuringWipe(dirPath util.FullPath) func() {
 	mc.Lock()
 	mc.rebuildWipeInserts[dirPath] = make(map[string]struct{})
+	delete(mc.listedHardLinks, dirPath) // the listing starts over
 	mc.Unlock()
 	return func() {
 		mc.Lock()
@@ -1700,6 +1792,9 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		mc.deleteChildVersionRecordsLocked(ctx, dirPath)
 	}
 	mc.Unlock()
+	if err := mc.refreshListedHardLinks(ctx, dirPath, snapshotTsNs); err != nil {
+		return err
+	}
 
 	for i, event := range state.bufferedEvents {
 		replayOptions := state.replayOptions[event]
