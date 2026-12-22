@@ -989,6 +989,11 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 			bucket, object, totalTime, conditionalHeadersTime, versioningCheckTime, entryFetchTime, streamTime)
 	}()
 
+	if rangeWithPartNumber(r) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRangePartNumber)
+		return
+	}
+
 	// A non-null versionId only has meaning once versioning has been
 	// configured; reject it before directory or conditional handling can
 	// answer the request as a plain object.
@@ -2711,6 +2716,11 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 		return // SOSAPI request was handled
 	}
 
+	if rangeWithPartNumber(r) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRangePartNumber)
+		return
+	}
+
 	// Reject named versions before directory or conditional handling can
 	// answer the request as a plain object.
 	versionId := r.URL.Query().Get("versionId")
@@ -3626,6 +3636,12 @@ func requestedPartNumber(r *http.Request) int {
 		return 0
 	}
 	return partNumber
+}
+
+// rangeWithPartNumber reports a request that names both a Range and a
+// partNumber, which S3 refuses.
+func rangeWithPartNumber(r *http.Request) bool {
+	return r.Header.Get("Range") != "" && requestedPartNumber(r) > 0
 }
 
 // partByteRange resolves the inclusive byte range a partNumber request reads,
