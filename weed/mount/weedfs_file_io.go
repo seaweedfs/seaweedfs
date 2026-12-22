@@ -214,7 +214,9 @@ type kernelAttrRecord struct {
 	// record it was sent for, and not one a later reply renewed.
 	reply uint64
 	// mixed: two replies differed. The kernel keeps the one it applies first
-	// and drops one it asked for before that, so it may hold either.
+	// and drops one it asked for before that, so it may hold either. Also set
+	// when a notify found the kernel without the inode: a reply on its way
+	// creates it, and no later reply tells which of them the kernel keeps.
 	mixed bool
 	// unknown: this mount changed the file since, or a notify for it is on
 	// its way. The kernel may hold its attributes all the same, so an open
@@ -366,17 +368,32 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	if !stale {
 		return
 	}
-	if status := kernelInodeNotify(server, inode, -1, 0); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+	status := kernelInodeNotify(server, inode, -1, 0)
+	if status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
 		glog.V(4).Infof("invalidate kernel attributes of inode %d: %v", inode, status)
 		return // the record stays unknown: the next open tries again
 	}
+	wfs.openMtimeMu.Lock()
+	defer wfs.openMtimeMu.Unlock()
+	record = wfs.kernelAttrRecordOf(inode)
+	if record == nil {
+		return
+	}
+	if status == fuse.ENOENT {
+		// The kernel has no such inode, and the notify dropped nothing. A
+		// reply recorded for the node id may be on its way all the same, a
+		// LOOKUP's or a READDIRPLUS's: it creates the inode, and the kernel
+		// trusts what it carries. The record stays, as mixed, so that the next
+		// open, when the kernel has the inode, sends the notify again. Not as
+		// unknown, which a later reply clears: the kernel may keep this one.
+		record.mixed, record.unknown = true, false
+		return
+	}
 	// The kernel trusts no reply from before the notify. A reply recorded
 	// since may reach it after the notify, so the record it renewed stays.
-	wfs.openMtimeMu.Lock()
-	if record := wfs.kernelAttrRecordOf(inode); record != nil && record.reply == covered {
+	if record.reply == covered {
 		wfs.dropKernelAttr(inode)
 	}
-	wfs.openMtimeMu.Unlock()
 }
 
 func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
