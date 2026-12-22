@@ -8017,6 +8017,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let mut reply = Vec::new();
+        let mut answered = None;
         let mut buf = [0u8; 4096];
         loop {
             match tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut buf))
@@ -8024,7 +8025,10 @@ pub(crate) mod tests {
                 .unwrap()
             {
                 Ok(0) | Err(_) => break,
-                Ok(n) => reply.extend_from_slice(&buf[..n]),
+                Ok(n) => {
+                    answered.get_or_insert_with(|| sent.elapsed());
+                    reply.extend_from_slice(&buf[..n]);
+                }
             }
         }
         let closed = sent.elapsed();
@@ -8033,6 +8037,11 @@ pub(crate) mod tests {
         assert!(
             reply.to_ascii_lowercase().contains("connection: close"),
             "{reply}"
+        );
+        let answered = answered.unwrap();
+        assert!(
+            answered < RST_AVOIDANCE_DELAY / 2,
+            "answered after {answered:?}"
         );
         assert!(closed >= RST_AVOIDANCE_DELAY, "closed after {closed:?}");
         server.abort();
