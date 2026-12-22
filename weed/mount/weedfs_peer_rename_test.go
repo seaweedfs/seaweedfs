@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 // peerRename moves a name on the filer the way another mount does and returns
@@ -271,14 +272,16 @@ func TestPeerWriteOnAnotherClockReachesTheOpenHardLink(t *testing.T) {
 	wantChunks(t, "the handle", fh.GetEntry().GetEntry(), 1, 8)
 }
 
-// A rename's event gives an open file no name that is not the file's by now,
-// and a handle marked deleted, whose flushes are skipped, no name at all.
-func TestLateRenameEventLeavesOtherNamesAlone(t *testing.T) {
+// A rename's or a link's event gives an open file no name that is not the
+// file's by now, and a handle marked deleted, whose flushes are skipped, no name
+// at all.
+func TestLateEventLeavesOtherNamesAlone(t *testing.T) {
 	const another = 77
 	for name, tc := range map[string]struct {
 		prepare func(t *testing.T, wfs *WFS, fh *FileHandle)
 		own     bool
 		want    uint64
+		dropped bool // the kernel is told to look the name up again
 	}{
 		"free": {want: 42},
 		"another file's": {prepare: func(t *testing.T, wfs *WFS, _ *FileHandle) {
@@ -295,21 +298,127 @@ func TestLateRenameEventLeavesOtherNamesAlone(t *testing.T) {
 		"cached, still the file's": {prepare: func(t *testing.T, wfs *WFS, fh *FileHandle) {
 			cacheInRoot(t, wfs, &filer_pb.Entry{Name: "moved", HardLinkId: fh.baseEntry.Load().HardLinkId})
 		}, want: 42},
+		// one the kernel still knows by the name, though the peer removed it
+		"cached, a removed file's before": {prepare: func(t *testing.T, wfs *WFS, fh *FileHandle) {
+			wfs.inodeToPath.Lookup("/moved", 5, false, false, another, true)
+			cacheInRoot(t, wfs, &filer_pb.Entry{Name: "moved", HardLinkId: fh.baseEntry.Load().HardLinkId})
+		}, want: 42, dropped: true},
+		"cached, another open file's": {prepare: func(t *testing.T, wfs *WFS, fh *FileHandle) {
+			wfs.inodeToPath.Lookup("/moved", 5, false, false, another, true)
+			other, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, another, &filer_pb.Entry{Name: "moved", Attributes: &filer_pb.FuseAttributes{}}, 1<<40, 0)
+			t.Cleanup(func() { other.dirtyPages.Destroy() })
+			cacheInRoot(t, wfs, &filer_pb.Entry{Name: "moved", HardLinkId: fh.baseEntry.Load().HardLinkId})
+		}, want: another},
 	} {
-		t.Run(name, func(t *testing.T) {
-			wfs, fake, fh, inode := openLinkTestFile(t)
-			linkInRoot(t, wfs, inode, "final")
-			wfs.inodeToPath.RemovePath("/tmp", nil)
-			if tc.prepare != nil {
-				tc.prepare(t, wfs, fh)
-			}
-			invalidation := meta_cache.EntryInvalidation{Path: "/tmp", RenamedTo: "/moved", TsNs: fake.stamp + 1, HardLinkId: fh.baseEntry.Load().HardLinkId}
-			if tc.own {
-				invalidation.Signatures = []int32{wfs.signature}
-			}
-			wfs.onEntryInvalidation(invalidation)
-			wantInodeAt(t, wfs, "/moved", tc.want)
-		})
+		for _, linked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, linked %v", name, linked), func(t *testing.T) {
+				wfs, fake, fh, inode := openLinkTestFile(t)
+				linkInRoot(t, wfs, inode, "final")
+				wfs.inodeToPath.RemovePath("/tmp", nil)
+				if tc.prepare != nil {
+					tc.prepare(t, wfs, fh)
+				}
+				id := fh.baseEntry.Load().HardLinkId
+				invalidation := meta_cache.EntryInvalidation{Path: "/tmp", RenamedTo: "/moved", TsNs: fake.stamp + 1, HardLinkId: id}
+				if linked {
+					invalidation.Path, invalidation.RenamedTo = "/moved", ""
+					invalidation.Entry = &filer_pb.Entry{Name: "moved", HardLinkId: id}
+				}
+				if tc.own {
+					invalidation.Signatures = []int32{wfs.signature}
+				}
+				dropped := false
+				oldEntry, oldInode := kernelEntryNotify, kernelInodeNotify
+				kernelEntryNotify = func(_ *fuse.Server, _ uint64, name string) fuse.Status {
+					dropped = dropped || name == "moved"
+					return fuse.OK
+				}
+				kernelInodeNotify = func(*fuse.Server, uint64, int64, int64) fuse.Status { return fuse.OK }
+				t.Cleanup(func() { kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode })
+				wfs.fuseServer = &fuse.Server{}
+
+				wfs.onEntryInvalidation(invalidation)
+				wantInodeAt(t, wfs, "/moved", tc.want)
+				if dropped != tc.dropped {
+					t.Fatalf("kernel lookup of moved dropped: %v, want %v", dropped, tc.dropped)
+				}
+			})
+		}
+	}
+}
+
+// linkByPeer gives the file at from its first other name on the filer the way
+// another mount does and returns the events: the file with its link id, and
+// the new name.
+func linkByPeer(fake *hardLinkFiler, from, to string) []*filer_pb.SubscribeMetadataResponse {
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	before := fake.resolve(from)
+	linked := proto.Clone(before).(*filer_pb.Entry)
+	linked.HardLinkId, linked.HardLinkCounter = filer.NewHardLinkId(), 2
+	events := []*filer_pb.SubscribeMetadataResponse{{Directory: "/", EventNotification: &filer_pb.EventNotification{OldEntry: before, NewEntry: fake.store(linked), NewParentPath: "/"}}}
+	events[0].TsNs = fake.stamp
+	linked.Name = to
+	events = append(events, &filer_pb.SubscribeMetadataResponse{Directory: "/", EventNotification: &filer_pb.EventNotification{NewEntry: fake.store(linked), NewParentPath: "/"}})
+	events[1].TsNs = fake.stamp
+	return events
+}
+
+// Another mount links the open file to a second name, which nothing here ever
+// looked up, and the first one goes. The handle goes on under the second, also
+// when the cached directory shows all of that before the first event reaches
+// the handle.
+func TestPeerLinkNamesTheOpenFile(t *testing.T) {
+	for name, take := range map[string]func(t *testing.T, fake *hardLinkFiler) []*filer_pb.SubscribeMetadataResponse{
+		"removed": func(t *testing.T, fake *hardLinkFiler) []*filer_pb.SubscribeMetadataResponse {
+			return []*filer_pb.SubscribeMetadataResponse{peerDelete(t, fake, "tmp")}
+		},
+		// the filer logs a rename over a file as a delete and a rename
+		"replaced": func(t *testing.T, fake *hardLinkFiler) []*filer_pb.SubscribeMetadataResponse {
+			removed := peerDelete(t, fake, "tmp")
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			source := &filer_pb.Entry{Name: "source", Chunks: []*filer_pb.FileChunk{linkHandleChunk(7, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: 43, Crtime: 5, Mtime: 5}}
+			target := proto.Clone(source).(*filer_pb.Entry)
+			target.Name = "tmp"
+			moved := &filer_pb.EventNotification{OldEntry: source, NewEntry: fake.store(target), NewParentPath: "/"}
+			return []*filer_pb.SubscribeMetadataResponse{removed, {Directory: "/", TsNs: fake.stamp, EventNotification: moved}}
+		},
+	} {
+		for _, cacheAhead := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, cache ahead %v", name, cacheAhead), func(t *testing.T) {
+				wfs, fake, fh, inode := openLinkTestFile(t)
+				events := func() []*filer_pb.SubscribeMetadataResponse {
+					return append(linkByPeer(fake, "tmp", "final"), take(t, fake)...)
+				}
+				if cacheAhead {
+					wfs.inodeToPath.MarkChildrenCached("/")
+					if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored("tmp")), fake.stamp); err != nil {
+						t.Fatal(err)
+					}
+					held := wfs.fhLockTable.AcquireLock("test", fh.fh, util.ExclusiveLock)
+					for _, event := range events() {
+						if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), event, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+							t.Fatal(err)
+						}
+					}
+					wfs.fhLockTable.ReleaseLock(fh.fh, held)
+					wfs.metaCache.WaitForEntryInvalidations()
+				} else {
+					for _, event := range events() {
+						deliverPeerDelete(t, wfs, event)
+					}
+				}
+				wantInodeAt(t, wfs, "/final", inode)
+				if got, _ := wfs.inodeToPath.GetInode("/tmp"); got == inode {
+					t.Fatal("/tmp still answers to the open file")
+				}
+				if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+					t.Fatalf("flush after the first name went: %v", code)
+				}
+				wantChunks(t, "/final", fake.stored("final"), 1, 2)
+			})
+		}
 	}
 }
 
@@ -375,4 +484,23 @@ func TestLateUnlinkEventAfterAFlushTakesTheName(t *testing.T) {
 			wantStored(t, fake, "tmp", 3, 1)
 		})
 	}
+}
+
+// Another hard-linked file had the open file's name for a while. The cache is
+// ahead of that event and shows the open file there again: it keeps the name.
+func TestLateEventOfAnotherLinkYieldsToTheCache(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	wfs.inodeToPath.RemovePath("/final", nil)
+	wfs.inodeToPath.MarkChildrenCached("/")
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored("tmp")), 1<<40); err != nil {
+		t.Fatal(err)
+	}
+	other := &filer_pb.Entry{Name: "tmp", HardLinkId: []byte("other"), HardLinkCounter: 2,
+		Chunks: []*filer_pb.FileChunk{linkHandleChunk(7, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: 43, Crtime: 5, Mtime: 5}}
+	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/tmp", Entry: other, TsNs: fake.stamp + 1, Inode: 43, Crtime: 5, HardLinkId: other.HardLinkId})
+	if fh.isDeleted {
+		t.Fatal("the open file was marked deleted at a name it has")
+	}
+	wantInodeAt(t, wfs, "/tmp", inode)
 }

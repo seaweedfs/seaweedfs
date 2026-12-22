@@ -1321,7 +1321,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		listener(invalidation)
 	}
 	wfs.invalidateKernelDirListing(invalidation.Path)
-	if invalidation.RenamedTo != "" && !wfs.ownEvent(invalidation) {
+	if !wfs.ownEvent(invalidation) {
 		wfs.nameOpenHardLink(invalidation)
 	}
 	// An inode with an open handle has its rename applied above, together with
@@ -1591,6 +1591,12 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			candidateTsNs = storeVersionTsNs
 		}
 	}
+	// The cache may be events ahead and hold another file at the name by now.
+	// That a peer linked the handle's file is then in the event alone.
+	if id := eventEntry.GetHardLinkId(); candidate != nil && len(id) > 0 && !bytes.Equal(candidate.HardLinkId, id) &&
+		!replacedByAnotherFile(eventEntry, fh.baseEntry.Load()) {
+		candidate, candidateTsNs = nil, eventTsNs
+	}
 	if candidate == nil && eventEntry != nil {
 		candidate = proto.Clone(eventEntry).(*filer_pb.Entry)
 		if candidate.Attributes == nil {
@@ -1827,27 +1833,42 @@ func (wfs *WFS) holdsHardLinkAt(path util.FullPath, hardLinkId []byte) bool {
 }
 
 // nameOpenHardLink gives a hard-linked file that is open here the name a peer's
-// rename took it to, unless something else has that name by now. The old name
-// may be none of the handle's: a flush or an open found the file gone from it
-// ahead of the event, or this mount never saw it. Without the new one the
-// handle counts as deleted once the file's other names are removed.
-func (wfs *WFS) nameOpenHardLink(renamed meta_cache.EntryInvalidation) {
-	source, _ := wfs.inodeToPath.GetInode(renamed.Path)
-	fh := wfs.fhMap.FindHardLink(renamed.HardLinkId, source)
+// link or rename put it at, unless something else has that name by now. The old
+// name of a rename may be none of the handle's: a flush or an open found the
+// file gone from it ahead of the event, or this mount never saw it. Without the
+// new one the handle counts as deleted once the file's other names are removed.
+func (wfs *WFS) nameOpenHardLink(event meta_cache.EntryInvalidation) {
+	name := event.RenamedTo
+	if event.Entry != nil {
+		name = event.Path
+	}
+	if name == "" || len(event.HardLinkId) == 0 {
+		return
+	}
+	holder, taken := wfs.inodeToPath.GetInode(name)
+	if _, open := wfs.fhMap.FindFileHandle(holder); taken && open {
+		return
+	}
+	source, _ := wfs.inodeToPath.GetInode(event.Path)
+	fh := wfs.fhMap.FindHardLink(event.HardLinkId, source)
 	if fh == nil {
 		return
 	}
-	if dir, _ := renamed.RenamedTo.DirAndName(); wfs.metaCache.IsDirectoryCached(util.FullPath(dir)) {
+	if dir, _ := name.DirAndName(); wfs.metaCache.IsDirectoryCached(util.FullPath(dir)) {
 		// The cache may be several events ahead of this one.
-		entry, _, err := wfs.metaCache.FindEntry(context.Background(), renamed.RenamedTo)
-		if err != nil || !bytes.Equal(entry.HardLinkId, renamed.HardLinkId) {
+		entry, _, err := wfs.metaCache.FindEntry(context.Background(), name)
+		if err != nil || !bytes.Equal(entry.HardLinkId, event.HardLinkId) {
 			return
+		}
+		// What the kernel still knows by the name is a file removed before.
+		if taken && wfs.inodeToPath.RemovePathOf(holder, name) {
+			wfs.invalidateKernelEntry(name)
 		}
 	}
 	lock := wfs.fhLockTable.AcquireLock("nameOpenHardLink", fh.fh, util.SharedLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	if !fh.isDeleted {
-		wfs.inodeToPath.AddAlias(fh.inode, renamed.RenamedTo)
+		wfs.inodeToPath.AddAlias(fh.inode, name)
 	}
 }
 
