@@ -399,11 +399,11 @@ func TestFixEcxFromShardsInDirBadName(t *testing.T) {
 // TestFixEcxFromShardsVifWriteFails: the .ecx is published only after the
 // .vif, so a run that cannot write the .vif leaves the volume for the next.
 func TestFixEcxFromShardsVifWriteFails(t *testing.T) {
-	oldData, oldParity := *fixEcDataShards, *fixEcParityShards
+	oldData, oldParity, oldStatus := *fixEcDataShards, *fixEcParityShards, commandExitStatus
 	*fixEcDataShards, *fixEcParityShards = 0, 0
 	*fixIgnoreError = true
 	t.Cleanup(func() {
-		*fixIgnoreError = false
+		*fixIgnoreError, commandExitStatus = false, oldStatus
 		*fixEcDataShards, *fixEcParityShards = oldData, oldParity
 	})
 
