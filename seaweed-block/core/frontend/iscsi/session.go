@@ -278,6 +278,11 @@ func (s *Session) dispatch(ctx context.Context, pdu *PDU) error {
 			return fmt.Errorf("SCSI handler not configured for this session")
 		}
 		return s.handleSCSICmd(ctx, pdu)
+	case OpSCSITaskMgmt:
+		if s.negResult.SessionType == SessionTypeDiscovery {
+			return fmt.Errorf("task management request in Discovery session")
+		}
+		return s.handleTaskMgmt(pdu)
 	case OpSCSIDataOut:
 		// In the minimal session, SCSI-Cmd carries immediate data
 		// for all writes (see handleSCSICmd). A stray Data-Out
