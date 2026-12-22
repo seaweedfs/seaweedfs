@@ -148,7 +148,10 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			glog.V(0).Infof("Link %v: cache remote object: %v", oldEntryPath, err)
 			return fuse.EIO
 		}
-		oldEntry = cached
+		// linkSource finds another file that took the name meanwhile
+		if sameContentFile(cached, oldEntry) {
+			oldEntry = cached
+		}
 	}
 
 	// update old file to hardlink mode
@@ -438,8 +441,11 @@ func (wfs *WFS) cacheLostLinkSource(path util.FullPath, source, stored *filer_pb
 	}
 	events, options := []*filer_pb.SubscribeMetadataResponse{metadataDeleteEvent(dir, name, false)}, meta_cache.LocalMetadataResponseApplyOptions
 	if stored == nil {
-		// there is no version to go by: only the source's own entry is removed
-		options.OldEntryIs = func(cached *filer_pb.Entry) bool { return sameContentFile(cached, source) }
+		// there is no version to go by: only the source's own entry is removed,
+		// which may be from before the file's first link, or from after it
+		options.OldEntryIs = func(cached *filer_pb.Entry) bool {
+			return sameContentFile(cached, source) || sameContentFile(source, cached)
+		}
 	} else {
 		if versionTsNs > 0 {
 			events[0].TsNs = versionTsNs - 1 // at the version itself it would fence off stored

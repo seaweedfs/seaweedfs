@@ -488,6 +488,41 @@ func TestLinkOfARemovedFileLeavesALaterOneInTheCache(t *testing.T) {
 	}
 }
 
+// Another mount makes the file's first link and removes the name, all while
+// this mount links it. The cache loses its entry for the name, whether that is
+// from before the first link or from after it.
+func TestLinkForgetsAFileLinkedAndRemovedMeanwhile(t *testing.T) {
+	for _, heard := range []bool{false, true} {
+		t.Run(fmt.Sprintf("heard of the first link %v", heard), func(t *testing.T) {
+			wfs, fake, source := cachedLinkSource(t, 1)
+			fake.beforeUpdate = func() {
+				if fake.updates > 1 {
+					delete(fake.records, "tmp")
+					return
+				}
+				entry := fake.resolve("tmp")
+				entry.HardLinkId, entry.HardLinkCounter = []byte("theirs"), 2
+				entry = fake.store(entry)
+				fake.records["theirs"] = &filer_pb.Entry{Name: "theirs", HardLinkId: entry.HardLinkId}
+				if heard {
+					event := metadataUpdateEvent("/", entry)
+					event.TsNs = entry.CommitTsNs
+					if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
+						t.Error(err)
+					}
+					delete(fake.records, "tmp")
+				}
+			}
+			if _, code := linkStatus(wfs, source, "final"); code != fuse.ENOENT {
+				t.Fatalf("link: %v, want ENOENT", code)
+			}
+			if cached, _, err := wfs.metaCache.FindEntry(context.Background(), "/tmp"); err == nil {
+				t.Fatalf("the cache still has %v at the name", cached.FullPath)
+			}
+		})
+	}
+}
+
 // The checks the link made on the cached entry hold for the one it read again.
 func TestLinkChecksTheSourceItReadAgain(t *testing.T) {
 	t.Run("write once", func(t *testing.T) {
@@ -519,37 +554,46 @@ func TestLinkChecksTheSourceItReadAgain(t *testing.T) {
 			t.Fatalf("the source was updated %d times, want one update refused before the download, one after it and the last", fake.updates)
 		}
 	})
-	t.Run("remote only and replaced meanwhile", func(t *testing.T) {
-		wfs, fake, source := cachedLinkSource(t, 1)
-		entry := fake.stored("tmp")
-		entry.Chunks = nil
-		entry.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "cloud1", RemoteMtime: 1, RemoteSize: 100}
-		fake.store(entry)
-		fake.beforeCache = func() {
-			// this mount hears of a chmod, and not yet of the file after it
-			changed := fake.resolve("tmp")
-			changed.Attributes.FileMode = 0o640
-			changed = fake.store(changed)
-			event := metadataUpdateEvent("/", changed)
-			event.TsNs = changed.CommitTsNs
-			if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
-				t.Error(err)
+	for _, known := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote only, known here %v, and replaced meanwhile", known), func(t *testing.T) {
+			wfs, fake, source := cachedLinkSource(t, 1)
+			entry := fake.stored("tmp")
+			entry.Chunks = nil
+			entry.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "cloud1", RemoteMtime: 1, RemoteSize: 100}
+			entry = fake.store(entry)
+			if known {
+				event := metadataUpdateEvent("/", entry)
+				event.TsNs = entry.CommitTsNs
+				if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
+					t.Fatal(err)
+				}
 			}
-			other := fake.resolve("tmp")
-			other.RemoteEntry, other.Chunks, other.Attributes.Inode = nil, []*filer_pb.FileChunk{linkHandleChunk(7, 0)}, 77
-			fake.store(other)
-		}
-		if _, code := linkStatus(wfs, source, "final"); code != fuse.Status(syscall.ESTALE) {
-			t.Fatalf("link: %v, want ESTALE", code)
-		}
-		wantFile(t, fake, "tmp", 7, 0)
-		if cached := cachedLink(t, wfs, "/tmp"); cached.Attr.Inode != 77 {
-			t.Fatalf("the cache still has inode %d at the name", cached.Attr.Inode)
-		}
-		if fake.stored("final") != nil {
-			t.Fatal("the new name was made")
-		}
-	})
+			fake.beforeCache = func() {
+				// this mount hears of a chmod, and not yet of the file after it
+				changed := fake.resolve("tmp")
+				changed.Attributes.FileMode = 0o640
+				changed = fake.store(changed)
+				event := metadataUpdateEvent("/", changed)
+				event.TsNs = changed.CommitTsNs
+				if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
+					t.Error(err)
+				}
+				other := fake.resolve("tmp")
+				other.RemoteEntry, other.Chunks, other.Attributes.Inode = nil, []*filer_pb.FileChunk{linkHandleChunk(7, 0)}, 77
+				fake.store(other)
+			}
+			if _, code := linkStatus(wfs, source, "final"); code != fuse.Status(syscall.ESTALE) {
+				t.Fatalf("link: %v, want ESTALE", code)
+			}
+			wantFile(t, fake, "tmp", 7, 0)
+			if cached := cachedLink(t, wfs, "/tmp"); cached.Attr.Inode != 77 {
+				t.Fatalf("the cache still has inode %d at the name", cached.Attr.Inode)
+			}
+			if fake.stored("final") != nil {
+				t.Fatal("the new name was made")
+			}
+		})
+	}
 	t.Run("replaced by a remote only file", func(t *testing.T) {
 		wfs, fake, source := cachedLinkSource(t, 1)
 		entry := fake.stored("tmp")
