@@ -145,6 +145,41 @@ func TestCopyRefusesObjectLockedDestination(t *testing.T) {
 	}
 }
 
+func TestTaggingRefusesObjectLockedVersion(t *testing.T) {
+	for _, tc := range objectLockCases() {
+		for _, method := range []string{http.MethodPut, http.MethodDelete} {
+			t.Run(tc.name+"/"+method, func(t *testing.T) {
+				server, store := newObjectLockServer(t, tc.lock)
+
+				r := httptest.NewRequest(method, lockedVersionPath+"?tagging", nil)
+				rec := httptest.NewRecorder()
+				if method == http.MethodPut {
+					r.Header.Set(s3_constants.ExtRetentionUntilDateKey, "0")
+					r.Header.Set(s3_constants.ExtLegalHoldKey, "OFF")
+					server.PutTaggingHandler(rec, r)
+				} else {
+					server.DeleteTaggingHandler(rec, r)
+				}
+				if refused := rec.Code == http.StatusForbidden; refused != tc.locked || rec.Code >= http.StatusMultipleChoices && !refused {
+					t.Fatalf("%s ?tagging = %d, locked %v; body=%q", method, rec.Code, tc.locked, rec.Body.String())
+				}
+				if !tc.locked {
+					return
+				}
+				entry, err := store.FindEntry(context.Background(), lockedVersionPath)
+				if err != nil {
+					t.Fatalf("FindEntry: %v", err)
+				}
+				for k, v := range tc.lock {
+					if string(entry.Extended[k]) != string(v) {
+						t.Errorf("%s after a refused %s = %q, want %q", k, method, entry.Extended[k], v)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestScopeWormRefusesObjectLockedVersion(t *testing.T) {
 	for _, tc := range objectLockCases() {
 		t.Run(tc.name, func(t *testing.T) {

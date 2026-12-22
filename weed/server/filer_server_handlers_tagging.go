@@ -34,7 +34,7 @@ func (fs *FilerServer) PutTaggingHandler(w http.ResponseWriter, r *http.Request)
 		writeJsonError(w, r, http.StatusNotFound, err)
 		return
 	}
-	if fs.filer.FilerConf.WormEnforced(path, existingEntry.WORMEnforcedAtTsNs) {
+	if fs.filer.FilerConf.WormEnforced(path, existingEntry.WORMEnforcedAtTsNs) || fs.objectLocked(existingEntry) {
 		writeJsonError(w, r, http.StatusForbidden, errors.New(constants.ErrMsgOperationNotPermitted))
 		return
 	}
@@ -83,7 +83,7 @@ func (fs *FilerServer) DeleteTaggingHandler(w http.ResponseWriter, r *http.Reque
 		writeJsonError(w, r, http.StatusNotFound, err)
 		return
 	}
-	if fs.filer.FilerConf.WormEnforced(path, existingEntry.WORMEnforcedAtTsNs) {
+	if fs.filer.FilerConf.WormEnforced(path, existingEntry.WORMEnforcedAtTsNs) || fs.objectLocked(existingEntry) {
 		writeJsonError(w, r, http.StatusForbidden, errors.New(constants.ErrMsgOperationNotPermitted))
 		return
 	}
