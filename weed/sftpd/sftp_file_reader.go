@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
@@ -49,36 +50,67 @@ func (dl *downloads) hashTurn(ctx context.Context, username string) (release fun
 }
 
 // errEncryptedContent refuses the content of an object S3 stored with
-// server-side encryption: only the S3 gateway holds the keys, so the filer
-// would hand out ciphertext. A mount refuses these reads too; its -sseS3Read
-// option borrows one set of S3 credentials, which SFTP's many accounts don't
-// have. SFTP also refuses writes that start from the stored bytes, and size
-// changes, since both would mix plain bytes into the ciphertext.
+// server-side encryption, as the filer would hand out ciphertext. When [s3.sse]
+// is configured, SFTP decrypts SSE-S3 objects for reads; SSE-KMS and SSE-C
+// objects stay refused. A mount refuses these reads too; its -sseS3Read option
+// borrows one set of S3 credentials, which SFTP's many accounts don't have.
+// SFTP also refuses writes that start from the stored bytes, and size changes,
+// even when [s3.sse] is configured: it does not write encrypted objects yet, so
+// either would store the plaintext in place of the encrypted object.
 var errEncryptedContent = fmt.Errorf("S3 server-side encrypted object: only S3 can access its content: %w", sftp.ErrSSHFxOpUnsupported)
 
+// checkReadable refuses to read an encrypted object, except an SSE-S3 one
+// when SSE-S3 is enabled from [s3.sse].
+func (fs *SftpServer) checkReadable(entry *filer_pb.Entry) error {
+	switch entry.SSEType() {
+	case filer_pb.SSEType_NONE:
+		return nil
+	case filer_pb.SSEType_SSE_S3:
+		if fs.sseKeyManager != nil && fs.sseKeyManager.IsConfigured() {
+			return nil
+		}
+	}
+	return errEncryptedContent
+}
+
 // newFileReaderAt reads FileSize bytes of the file, with zeros where no
-// chunk or inline content stores data.
-func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry *filer_pb.Entry) (io.ReaderAt, error) {
-	if entry.SSEType() != filer_pb.SSEType_NONE {
-		return nil, errEncryptedContent
+// chunk or inline content stores data, decrypted for an SSE-S3 object. It
+// also returns the plaintext size of the entry the reader was built from,
+// which may differ from the caller's entry when a remote-only object was
+// concurrently replaced during caching.
+func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry *filer_pb.Entry) (io.ReaderAt, int64, error) {
+	if err := fs.checkReadable(entry); err != nil {
+		return nil, 0, err
 	}
 	if isDroppedLocalCopy(entry) {
 		var err error
 		if entry, err = fs.downloadRemoteEntry(ctx, absPath); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		// The filer returns the path's current entry, which S3 may have
 		// replaced with an encrypted object since the lookup.
-		if entry.SSEType() != filer_pb.SSEType_NONE {
-			return nil, errEncryptedContent
+		if err := fs.checkReadable(entry); err != nil {
+			return nil, 0, err
 		}
 	}
-	size := int64(entry.GetAttributes().GetFileSize())
+	encrypted := entry.SSEType() != filer_pb.SSEType_NONE
+	rawSize := filer.FileSize(entry)
+	if rawSize > math.MaxInt64 {
+		return nil, 0, fmt.Errorf("read %s: size %d is out of range", absPath, rawSize)
+	}
+	size := int64(rawSize)
 	if len(entry.GetChunks()) == 0 {
-		return inlineReaderAt{entry.Content, size}, nil
+		if encrypted {
+			plain, err := s3_sse.NewReaderAt(entry, nil, nil, fs.sseKeyManager)
+			if err != nil {
+				return nil, 0, err
+			}
+			return plain, size, nil
+		}
+		return inlineReaderAt{entry.Content, size}, size, nil
 	}
 	if fs.downloads == nil {
-		return nil, fmt.Errorf("read %s: downloads are not set up", absPath)
+		return nil, 0, fmt.Errorf("read %s: downloads are not set up", absPath)
 	}
 	// Like a mount's file handle: 64 MiB sections keep each read's chunk
 	// lookup short however large the file is.
@@ -87,13 +119,24 @@ func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry
 	// Resolve manifests here, under the request context and recursively.
 	chunks, _, err := filer.ResolveChunkManifest(ctx, lookup, entry.GetChunks(), 0, math.MaxInt64, dl.filerClient, true)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", absPath, err)
+		return nil, 0, fmt.Errorf("read %s: %w", absPath, err)
 	}
 	group, err := filer.NewChunkGroup(lookup, (*chunk_cache.TieredChunkCache)(nil), chunks, 0, dl.filerClient, nil, dl.budget)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", absPath, err)
+		return nil, 0, fmt.Errorf("read %s: %w", absPath, err)
 	}
-	return chunkReaderAt{ctx, group, size}, nil
+	stored := chunkReaderAt{ctx, group, size}
+	if !encrypted {
+		return stored, size, nil
+	}
+	// The group reads the stored bytes through the shared chunk buffers;
+	// each read decrypts only the range it returns.
+	plain, err := s3_sse.NewReaderAt(entry, chunks, stored, fs.sseKeyManager)
+	if err != nil {
+		_ = group.Close()
+		return nil, 0, fmt.Errorf("read %s: %w", absPath, err)
+	}
+	return plain, size, nil
 }
 
 // isDroppedLocalCopy reports an entry whose content only its remote object

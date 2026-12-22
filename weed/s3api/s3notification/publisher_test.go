@@ -479,12 +479,14 @@ type fakeBroker struct {
 	addr        string
 	refuseFirst int32
 	failLookups bool // the partitions never get a leader
-	lookups     atomic.Int32
 	hang        bool // ConfigureTopic accepts the call and never answers
 
 	mu         sync.Mutex
 	configures int32
 	configured *mq_pb.ConfigureTopicRequest
+	// lookups counts LookupTopicBrokers calls per topic name; a publisher
+	// another test left retrying can reach this broker on a reused port
+	lookups    map[string]int
 	recordType []*schema_pb.RecordType // every record type a ConfigureTopic carried
 	stored     map[string][]string
 	values     [][]byte
@@ -531,12 +533,12 @@ func (b *fakeBroker) ConfigureTopic(ctx context.Context, req *mq_pb.ConfigureTop
 }
 
 func (b *fakeBroker) LookupTopicBrokers(ctx context.Context, req *mq_pb.LookupTopicBrokersRequest) (*mq_pb.LookupTopicBrokersResponse, error) {
-	b.lookups.Add(1)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lookups[req.GetTopic().GetName()]++
 	if b.failLookups {
 		return nil, status.Error(codes.Unavailable, "no broker available")
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	resp := &mq_pb.LookupTopicBrokersResponse{Topic: req.Topic}
 	for _, partition := range b.assignedLocked() {
 		resp.BrokerPartitionAssignments = append(resp.BrokerPartitionAssignments, &mq_pb.BrokerPartitionAssignment{
@@ -626,6 +628,7 @@ func startFakeBroker(t *testing.T, broker *fakeBroker) *fakeBroker {
 	}
 	broker.addr = listener.Addr().String()
 	broker.stored = map[string][]string{}
+	broker.lookups = map[string]int{}
 	server := grpc.NewServer()
 	mq_pb.RegisterSeaweedMessagingServer(server, broker)
 	go server.Serve(listener)
@@ -666,7 +669,12 @@ func TestRemovingATargetStopsItsPublisherStillStarting(t *testing.T) {
 	p.mu.Lock()
 	worker := p.targets["orphan"]
 	p.mu.Unlock()
-	waitUntil(t, "partition lookups to be retried", func() bool { return broker.lookups.Load() >= 2 })
+	lookupsOf := func() int {
+		broker.mu.Lock()
+		defer broker.mu.Unlock()
+		return broker.lookups[topicPrefix+"orphan"]
+	}
+	waitUntil(t, "partition lookups to be retried", func() bool { return lookupsOf() >= 2 })
 
 	p.Sync(registryOf(t))
 	select {
@@ -674,9 +682,9 @@ func TestRemovingATargetStopsItsPublisherStillStarting(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the removed target's publisher is still starting")
 	}
-	lookups := broker.lookups.Load()
+	lookups := lookupsOf()
 	time.Sleep(6 * time.Second) // past the MQ publisher's longest lookup backoff
-	if after := broker.lookups.Load(); after != lookups {
+	if after := lookupsOf(); after != lookups {
 		t.Fatalf("lookups went on after the target was removed: %d then %d", lookups, after)
 	}
 }

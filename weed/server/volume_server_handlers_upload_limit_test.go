@@ -20,6 +20,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -212,6 +214,108 @@ func TestUploadLimitLetsPrimaryForwardsThrough(t *testing.T) {
 	require.Less(t, time.Since(start), time.Second)
 	require.Equal(t, int64(4), charged)
 	require.Equal(t, int64(14), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+}
+
+// newCopyChargeVolumeServer returns an upload-limited volume server holding
+// volume 1 with two copies (replication 001) and volume 2 with one (000).
+func newCopyChargeVolumeServer(t *testing.T, limit int64, timeout time.Duration) *VolumeServer {
+	vs := newUploadLimitVolumeServer(limit, 0, timeout)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	for vid, replication := range map[needle.VolumeId]string{1: "001", 2: "000"} {
+		require.NoError(t, vs.store.AddVolume(vid, "", storage.NeedleMapInMemory, replication, "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+	}
+	return vs
+}
+
+// A client write to a replicated volume is forwarded to the other copies,
+// which never refuse a forward, so it reserves its length once per copy here.
+// The forward itself, a gateway's fan-out write, a write to a single-copy
+// volume or to a volume held elsewhere, and an unknown length are charged as
+// before; whatever was reserved is given back in full.
+func TestUploadLimitChargesAForwardedWriteForEveryCopy(t *testing.T) {
+	const size = 4 << 10
+	vs := newCopyChargeVolumeServer(t, 3*size, 50*time.Millisecond)
+	for _, tc := range []struct {
+		name   string
+		target string
+		size   int64
+		want   int64
+	}{
+		{name: "client write to two copies", target: "/1,0123456789abcdef", size: size, want: 2 * size},
+		{name: "primary forward", target: "/1,0123456789abcdef?type=replicate", size: size, want: size},
+		{name: "gateway fan-out write", target: "/1,0123456789abcdef?type=replicate&src=client", size: size, want: size},
+		{name: "client write to one copy", target: "/2,0123456789abcdef", size: size, want: size},
+		{name: "volume held elsewhere", target: "/3,0123456789abcdef", size: size, want: size},
+		{name: "unknown length", target: "/1,0123456789abcdef", size: -1, want: 3 * size / 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Starts idle even when an earlier case failed before its release.
+			atomic.StoreInt64(&vs.inFlightUploadDataSize, 0)
+			r, _ := uploadRequest(context.Background(), tc.target, tc.size)
+			w := httptest.NewRecorder()
+
+			ok, charged := admitUpload(vs, w, r)
+
+			require.True(t, ok)
+			require.Equal(t, tc.want, charged)
+			require.Equal(t, tc.want, atomic.LoadInt64(&vs.inFlightUploadDataSize))
+			vs.releaseUploadSlot(charged)
+			require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
+		})
+	}
+}
+
+// With one write to a two-copy volume holding two thirds of the budget, a
+// second one waits and is refused, while a single-copy write of the same
+// length still fits.
+func TestUploadLimitHoldsASecondForwardedWriteBack(t *testing.T) {
+	const size = 4 << 10
+	vs := newCopyChargeVolumeServer(t, 3*size, 50*time.Millisecond)
+	first, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", size)
+	ok, firstCharge := admitUpload(vs, httptest.NewRecorder(), first)
+	require.True(t, ok)
+	require.Equal(t, int64(2*size), firstCharge)
+
+	second, body := uploadRequest(context.Background(), "/1,0123456789abcdef", size)
+	w := httptest.NewRecorder()
+	ok, _ = admitUpload(vs, w, second)
+
+	require.False(t, ok)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	require.Equal(t, "1", w.Header().Get("Retry-After"))
+	require.Zero(t, body.read.Load())
+	require.Equal(t, int64(2*size), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+
+	single, _ := uploadRequest(context.Background(), "/2,0123456789abcdef", size)
+	ok, singleCharge := admitUpload(vs, httptest.NewRecorder(), single)
+	require.True(t, ok)
+	require.Equal(t, int64(3*size), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+
+	vs.releaseUploadSlot(singleCharge)
+	vs.releaseUploadSlot(firstCharge)
+	require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
+}
+
+// A client write whose copy-scaled length would pass the limit is charged
+// the limit, not more: it is admitted on an idle server either way, and a
+// replica forward that comes while it is held is still counted, not refused.
+func TestUploadLimitKeepsRoomForForwardsUnderAnOversizedWrite(t *testing.T) {
+	const size = 4 << 10
+	vs := newCopyChargeVolumeServer(t, 3*size, 50*time.Millisecond)
+	huge, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", math.MaxInt64/2+1)
+	ok, hugeCharge := admitUpload(vs, httptest.NewRecorder(), huge)
+	require.True(t, ok)
+	require.Equal(t, int64(math.MaxInt64/2+1), hugeCharge)
+
+	forward, _ := uploadRequest(context.Background(), "/2,0123456789abcdef?type=replicate", size)
+	ok, forwardCharge := admitUpload(vs, httptest.NewRecorder(), forward)
+	require.True(t, ok)
+	require.Equal(t, int64(size), forwardCharge)
+
+	vs.releaseUploadSlot(forwardCharge)
+	vs.releaseUploadSlot(hugeCharge)
+	require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
 }
 
 func TestUploadLimitChargesUnknownLength(t *testing.T) {

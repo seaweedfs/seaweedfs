@@ -78,12 +78,16 @@ func requireRowIngestJob(t *testing.T, filerPort, filerGrpcPort int, tbl rowsTab
 // table bucket's s3://<bucket>/... is <filer>/buckets/<bucket>/....
 type filerHTTPIO struct{ base string }
 
-func (f filerHTTPIO) Open(name string) (icebergio.File, error) {
+func (f filerHTTPIO) Open(ctx context.Context, name string) (icebergio.File, error) {
 	rel, ok := strings.CutPrefix(name, "s3://")
 	if !ok {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
 	}
-	resp, err := http.Get(f.base + path.Join(s3tables.TablesPath, rel))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.base+path.Join(s3tables.TablesPath, rel), nil)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
 	}
@@ -98,7 +102,7 @@ func (f filerHTTPIO) Open(name string) (icebergio.File, error) {
 	return &memFile{Reader: bytes.NewReader(data), name: path.Base(name), size: int64(len(data))}, nil
 }
 
-func (filerHTTPIO) Remove(name string) error {
+func (filerHTTPIO) Remove(_ context.Context, name string) error {
 	return &fs.PathError{Op: "remove", Path: name, Err: errors.ErrUnsupported}
 }
 

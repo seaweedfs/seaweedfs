@@ -773,14 +773,18 @@ func quietMiniLogs() {
 // later runs reuse the same key — necessary because s3.sse.kek is checked for
 // equality against any existing KEK file on the filer. If the operator already
 // configured one or both via security.toml or WEED_ env vars, their values win.
-func ensureMiniDevSSES3Keys(dataFolder string) {
+//
+// Returns true when it provisioned the synthetic dev KEK (no operator KEK was
+// configured), so mini does not automatically enable SSE-S3 plaintext reads on
+// its default unauthenticated WebDAV listener.
+func ensureMiniDevSSES3Keys(dataFolder string) bool {
 	topDir := util.StringSplit(dataFolder, ",")[0]
 	if topDir == "" {
-		return
+		return false
 	}
 	if err := os.MkdirAll(topDir, 0755); err != nil {
 		glog.Warningf("mini: failed to create data folder for dev SSE-S3 keys: %v", err)
-		return
+		return false
 	}
 
 	// (1) KEK passphrase — wraps the KEK on the filer at rest, also gates the
@@ -799,8 +803,10 @@ func ensureMiniDevSSES3Keys(dataFolder string) {
 	if !hasOperatorKEK {
 		if kek := loadOrCreateMiniHexSecret(filepath.Join(topDir, ".mini_sse_kek"), 32); kek != "" {
 			_ = os.Setenv("WEED_S3_SSE_KEK", kek)
+			return true
 		}
 	}
+	return false
 }
 
 // loadOrCreateMiniHexSecret loads a hex-encoded secret from path or generates
@@ -1549,7 +1555,9 @@ func runMini(cmd *Command, args []string) bool {
 	// Seed stable dev SSE-S3 keys before any service starts, so the SSE-S3
 	// plaintext-KEK warning and the IAM "no signing key" error don't fire.
 	// Does nothing for keys the operator has already configured.
-	ensureMiniDevSSES3Keys(*miniDataFolders)
+	// mini's synthetic dev KEK must not silently enable SSE-S3 plaintext reads
+	// on mini's default unauthenticated WebDAV listener.
+	miniWebDavOptions.skipAutoSSE = ensureMiniDevSSES3Keys(*miniDataFolders)
 	prepareMiniVector()
 
 	*miniOptions.cpuprofile = util.ResolvePath(*miniOptions.cpuprofile)

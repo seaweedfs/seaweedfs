@@ -206,16 +206,17 @@ func renameSourceCandidates(r *http.Request, bucket string) ([]string, s3err.Err
 		return nil, s3err.ErrInvalidRenameSource
 	}
 
-	candidates := []string{source}
-	if qualified := strings.TrimPrefix(source, bucket+"/"); qualified != source && qualified != "" {
+	// `.`/`..` segments are collapsed by the filer's path join, so a reading
+	// carrying them is dropped as the request URL's own key is refused.
+	var candidates []string
+	if s3_constants.IsValidObjectKey(source) {
+		candidates = append(candidates, source)
+	}
+	if qualified := strings.TrimPrefix(source, bucket+"/"); qualified != source && qualified != "" && s3_constants.IsValidObjectKey(qualified) {
 		candidates = append(candidates, qualified)
 	}
-	// `.`/`..` segments are collapsed by the filer's path join, so reject them
-	// here as the request URL's own key already is.
-	for _, candidate := range candidates {
-		if !s3_constants.IsValidObjectKey(candidate) {
-			return nil, s3err.ErrInvalidRenameSource
-		}
+	if len(candidates) == 0 {
+		return nil, s3err.ErrInvalidRenameSource
 	}
 	return candidates, s3err.ErrNone
 }

@@ -88,7 +88,7 @@ func TestEveryScalarMaps(t *testing.T) {
 		schema_pb.ScalarType_TIMESTAMP: iceberg.PrimitiveTypes.TimestampTz,
 		schema_pb.ScalarType_DATE:      iceberg.PrimitiveTypes.Date,
 		schema_pb.ScalarType_TIME:      iceberg.PrimitiveTypes.Time,
-		schema_pb.ScalarType_DECIMAL:   iceberg.DecimalTypeOf(DecimalPrecision, DecimalScale),
+		schema_pb.ScalarType_DECIMAL:   iceberg.MustDecimalTypeOf(DecimalPrecision, DecimalScale),
 	}
 	if len(want) != len(schema_pb.ScalarType_name) {
 		t.Fatalf("%d scalar types mapped, schema_pb has %d", len(want), len(schema_pb.ScalarType_name))
@@ -190,10 +190,10 @@ func TestPartitionSpecAndSortOrder(t *testing.T) {
 		t.Fatalf("spec has %d fields", spec.NumFields())
 	}
 	identity, day := spec.Field(0), spec.Field(1)
-	if identity.SourceID() != field(t, s, PartitionColumn).ID || identity.Transform != (iceberg.IdentityTransform{}) || identity.Name != PartitionColumn {
+	if identity.FirstSourceID() != field(t, s, PartitionColumn).ID || identity.Transform != (iceberg.IdentityTransform{}) || identity.Name != PartitionColumn {
 		t.Fatalf("first partition field %v", identity)
 	}
-	if day.SourceID() != field(t, s, TsColumn).ID || day.Transform != (iceberg.DayTransform{}) || day.Name != TsDayField {
+	if day.FirstSourceID() != field(t, s, TsColumn).ID || day.Transform != (iceberg.DayTransform{}) || day.Name != TsDayField {
 		t.Fatalf("second partition field %v", day)
 	}
 
@@ -206,7 +206,7 @@ func TestPartitionSpecAndSortOrder(t *testing.T) {
 		if f.Transform != (iceberg.IdentityTransform{}) || f.Direction != table.SortASC {
 			t.Fatalf("sort field %s", &f)
 		}
-		sources = append(sources, f.SourceID())
+		sources = append(sources, f.FirstSourceID())
 	}
 	if len(sources) != 2 || sources[0] != field(t, s, PartitionColumn).ID || sources[1] != field(t, s, OffsetColumn).ID {
 		t.Fatalf("sorted by %v, want _partition then _offset", sources)

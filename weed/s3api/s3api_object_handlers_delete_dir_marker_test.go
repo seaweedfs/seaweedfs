@@ -1,0 +1,346 @@
+package s3api
+
+import (
+	"crypto/md5"
+	"encoding/base64"
+	"encoding/xml"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// The ways an unversioned bucket deletes the key "p": DeleteObject under the
+// object write lock, DeleteObject routed to the key's write owner, and
+// DeleteObjects.
+var deleteKeyPPaths = []struct {
+	name   string
+	routed bool
+	delete func(t *testing.T, s3a *S3ApiServer)
+}{
+	{name: "DeleteObject", delete: deleteKeyP},
+	{name: "DeleteObject routed to the owner", routed: true, delete: deleteKeyP},
+	{name: "DeleteObjects", delete: func(t *testing.T, s3a *S3ApiServer) {
+		body := `<Delete><Object><Key>p</Key></Object></Delete>`
+		r := httptest.NewRequest(http.MethodPost, "/b?delete", strings.NewReader(body))
+		sum := md5.Sum([]byte(body))
+		r.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(sum[:]))
+		w := httptest.NewRecorder()
+		s3a.DeleteMultipleObjectsHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b"}))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var result DeleteObjectsResponse
+		require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &result))
+		require.Empty(t, result.Errors)
+		require.Equal(t, []ObjectIdentifier{{Key: "p"}}, result.DeletedObjects)
+	}},
+}
+
+func deleteKeyP(t *testing.T, s3a *S3ApiServer) {
+	rr := deleteInBucketB(s3a, "p")
+	require.Equal(t, http.StatusNoContent, rr.Code, rr.Body.String())
+}
+
+// newDeleteKeyPServer is a gateway over one filer, which with routed is also the
+// write owner of every key.
+func newDeleteKeyPServer(t *testing.T, routed bool) (*S3ApiServer, *ambiguousPutFiler) {
+	s3a, filer, _ := newHeaderTestServer(t, "")
+	if routed {
+		owner := s3a.filerClient.GetCurrentFiler()
+		s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, owner)
+		s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{owner}, 1)
+		_, ok := s3a.routedObjectOwner("b", "p")
+		require.True(t, ok, "the delete of p is not routed")
+	}
+	return s3a, filer
+}
+
+// putMarkerP writes the key "p/" as a client does, and returns the entry it is
+// stored as: the directory p.
+func putMarkerP(t *testing.T, s3a *S3ApiServer, filer *ambiguousPutFiler, body string, headers map[string]string) *filer_pb.Entry {
+	req := httptest.NewRequest(http.MethodPut, "/b/p/", strings.NewReader(body))
+	req.ContentLength = int64(len(body))
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	rr := httptest.NewRecorder()
+	s3a.PutObjectHandler(rr, mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "p/"}))
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	marker := filer.entries["/buckets/b/p"]
+	require.True(t, isDirectoryMarkerEntry(marker) && marker.IsDirectoryKeyObject(), "p/ is not stored as a marker: %v", marker)
+	return marker
+}
+
+// "p" and "p/" are two keys, and the marker of "p/" is stored as the directory
+// p, where a delete of "p" by path found it: deleting the key "p", which does
+// not exist, removed the marker with its content and metadata, or stripped them
+// off when other keys were nested under it. The marker now stays as it was
+// written, and the delete still answers as for any key that does not exist.
+func TestDeleteObjectLeavesTheDirectoryMarkerBesideIt(t *testing.T) {
+	for _, marker := range []struct {
+		name    string
+		body    string
+		headers map[string]string
+		nested  bool
+	}{
+		{name: "empty marker"},
+		{name: "marker with content", body: "hello", headers: map[string]string{"Content-Type": "text/plain"}},
+		{name: "marker with user metadata", headers: map[string]string{"X-Amz-Meta-V": "k5"}},
+		{name: "marker with a key under it", nested: true},
+		{name: "marker with content and a key under it", body: "hello", nested: true},
+	} {
+		for _, path := range deleteKeyPPaths {
+			t.Run(marker.name+"/"+path.name, func(t *testing.T) {
+				s3a, filer := newDeleteKeyPServer(t, path.routed)
+				written := putMarkerP(t, s3a, filer, marker.body, marker.headers).String()
+				if marker.nested {
+					filer.mu.Lock()
+					filer.entries["/buckets/b/p/c"] = childOfP()
+					filer.mu.Unlock()
+				}
+
+				path.delete(t, s3a)
+
+				filer.mu.Lock()
+				defer filer.mu.Unlock()
+				stored := filer.entries["/buckets/b/p"]
+				require.NotNil(t, stored, "deleting p removed the marker p/")
+				require.Equal(t, written, stored.String(), "deleting p changed the marker p/")
+				require.Equal(t, marker.body, string(stored.Content))
+				if marker.nested {
+					require.Equal(t, childOfP().String(), filer.entries["/buckets/b/p/c"].String())
+				}
+			})
+		}
+	}
+}
+
+// The delete reads the entry at p before it removes it, and a routed write does
+// not wait for the object write lock: the object read may be gone and the marker
+// "p/" written in its place by the time the delete commits. The removal commits
+// only on the entry as read, so the marker written meanwhile stays.
+func TestDeleteObjectLeavesADirectoryMarkerWrittenMeanwhile(t *testing.T) {
+	for _, path := range deleteKeyPPaths {
+		t.Run(path.name, func(t *testing.T) {
+			s3a, filer := newDeleteKeyPServer(t, path.routed)
+			marker := markerM()
+			marker.Name = "p"
+			filer.mu.Lock()
+			filer.entries["/buckets/b/p"] = &filer_pb.Entry{Name: "p", Content: []byte("object p"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 8}}
+			landed := false
+			land := func() {
+				if !landed {
+					landed = true
+					filer.entries["/buckets/b/p"] = marker
+				}
+			}
+			filer.beforeDelete = land
+			filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) { land() }
+			filer.mu.Unlock()
+
+			path.delete(t, s3a)
+
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.True(t, landed, "the marker was not written before the delete committed")
+			require.NotNil(t, filer.entries["/buckets/b/p"], "deleting p removed the marker p/ written meanwhile")
+			require.Equal(t, marker.String(), filer.entries["/buckets/b/p"].String())
+		})
+	}
+}
+
+// What else the entry at p can be is deleted as before: the object p, as a file
+// or stored on the directory other keys are nested under, which stays without
+// it, and a directory that holds neither key.
+func TestDeleteObjectBesideADirectoryMarkerStillDeletesTheObject(t *testing.T) {
+	plainDirectory := func() *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "p", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)},
+			Extended: map[string][]byte{"xattr-user.note": []byte("kept")}}
+	}
+	for _, shape := range []struct {
+		name   string
+		entry  func() *filer_pb.Entry
+		nested bool
+		want   string // of the entry at p: "deleted", "stripped" of the object p, or "unchanged"
+	}{
+		{name: "file", want: "deleted", entry: func() *filer_pb.Entry {
+			return &filer_pb.Entry{Name: "p", Content: []byte("object p"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 8}}
+		}},
+		{name: "file with chunks", want: "deleted", entry: func() *filer_pb.Entry {
+			return &filer_pb.Entry{Name: "p", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 11},
+				Chunks: []*filer_pb.FileChunk{{FileId: "1,0123456789", Size: 11}}}
+		}},
+		{name: "object on an empty directory", want: "deleted", entry: prefixObjectEntry},
+		{name: "object on a directory with keys under it", nested: true, want: "stripped", entry: prefixObjectEntry},
+		{name: "file promoted to a directory", nested: true, want: "stripped", entry: promotedFileEntry},
+		{name: "empty directory without a marker", want: "deleted", entry: plainDirectory},
+		{name: "directory without a marker", nested: true, want: "unchanged", entry: plainDirectory},
+	} {
+		for _, path := range deleteKeyPPaths {
+			t.Run(shape.name+"/"+path.name, func(t *testing.T) {
+				s3a, filer := newDeleteKeyPServer(t, path.routed)
+				filer.mu.Lock()
+				filer.entries["/buckets/b/p"] = shape.entry()
+				if shape.nested {
+					filer.entries["/buckets/b/p/c"] = childOfP()
+				}
+				filer.mu.Unlock()
+
+				path.delete(t, s3a)
+
+				filer.mu.Lock()
+				defer filer.mu.Unlock()
+				stored := filer.entries["/buckets/b/p"]
+				switch shape.want {
+				case "deleted":
+					require.Nil(t, stored, "p was not deleted")
+				case "stripped":
+					require.NotNil(t, stored, "the directory other keys are nested under is gone")
+					require.True(t, stored.IsDirectory)
+					require.False(t, stored.IsDirectoryKeyObject(), "the object p is still stored: %v", stored)
+					require.False(t, stored.IsPrefixObject())
+				case "unchanged":
+					require.Equal(t, shape.entry().String(), stored.String())
+				}
+				if shape.nested {
+					require.Equal(t, childOfP().String(), filer.entries["/buckets/b/p/c"].String())
+				}
+			})
+		}
+	}
+}
+
+// The lookup may be answered by a filer other than the owner, which can still
+// hold the marker p/ when the owner already holds the object p. The marker is
+// kept only once the owner confirms it, so the object is deleted, not left
+// behind a 204.
+func TestDeleteObjectKeepsOnlyADirectoryMarkerTheOwnerHolds(t *testing.T) {
+	for _, path := range deleteKeyPPaths {
+		t.Run(path.name, func(t *testing.T) {
+			s3a, filer := newDeleteKeyPServer(t, path.routed)
+			marker := markerM()
+			marker.Name = "p"
+			object := &filer_pb.Entry{Name: "p", Content: []byte("object p"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 8}}
+			filer.mu.Lock()
+			filer.entries["/buckets/b/p"] = object
+			stale := true
+			filer.beforeLookup = func(key string) {
+				if stale && key == "/buckets/b/p" {
+					filer.entries[key] = marker
+				}
+			}
+			filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+				if stale {
+					stale = false
+					filer.entries["/buckets/b/p"] = object
+				}
+			}
+			filer.mu.Unlock()
+
+			path.delete(t, s3a)
+
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.False(t, stale, "the marker was kept without asking the owner")
+			require.Nil(t, filer.entries["/buckets/b/p"], "the object p the owner holds was not deleted")
+		})
+	}
+}
+
+// A filer without ObjectTransaction commits every write under the object write
+// lock, so the routed delete leaves the plain delete to the locked path.
+func TestRoutedDeleteTakesTheWriteLockOnAFilerWithoutTransactions(t *testing.T) {
+	s3a, filer := newDeleteKeyPServer(t, true)
+	locked, unlockedDelete := false, false
+	s3a.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
+		filer.mu.Lock()
+		locked = true
+		filer.mu.Unlock()
+		return noopObjectWriteLock{}, nil
+	}
+	filer.mu.Lock()
+	filer.entries["/buckets/b/p"] = &filer_pb.Entry{Name: "p", Content: []byte("object p"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 8}}
+	filer.txnNoApply = true
+	filer.txnErr = status.Error(codes.Unimplemented, "ObjectTransaction")
+	filer.beforeDelete = func() { unlockedDelete = unlockedDelete || !locked }
+	filer.mu.Unlock()
+
+	deleteKeyP(t, s3a)
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.False(t, unlockedDelete, "the plain delete ran without the object write lock")
+	require.Nil(t, filer.entries["/buckets/b/p"], "p was not deleted")
+}
+
+// The locked DeleteObject and DeleteObjects check the ETag before they read the
+// entry, and a routed write does not take their lock, so the condition rides
+// the commit too.
+func TestLockedDeleteCommitsUnderIfMatch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		delete func(t *testing.T, s3a *S3ApiServer)
+	}{
+		{name: "DeleteObject", delete: func(t *testing.T, s3a *S3ApiServer) {
+			r := httptest.NewRequest(http.MethodDelete, "/b/p", nil)
+			r.Header.Set(s3_constants.IfMatch, `"abc123"`)
+			w := httptest.NewRecorder()
+			s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "p"}))
+			require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+		}},
+		{name: "DeleteObjects", delete: func(t *testing.T, s3a *S3ApiServer) {
+			body := `<Delete><Object><Key>p</Key><ETag>"abc123"</ETag></Object></Delete>`
+			r := httptest.NewRequest(http.MethodPost, "/b?delete", strings.NewReader(body))
+			sum := md5.Sum([]byte(body))
+			r.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(sum[:]))
+			w := httptest.NewRecorder()
+			s3a.DeleteMultipleObjectsHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b"}))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var result DeleteObjectsResponse
+			require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &result))
+			require.Empty(t, result.Errors)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filer := newDeleteKeyPServer(t, false)
+			filer.mu.Lock()
+			filer.entries["/buckets/b/p"] = &filer_pb.Entry{Name: "p", Content: []byte("object p"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 8},
+				Extended: map[string][]byte{s3_constants.ExtETagKey: []byte(`"abc123"`)}}
+			var deletes []*filer_pb.ObjectTransactionRequest
+			filer.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+				if len(req.Mutations) == 1 && req.Mutations[0].Type == filer_pb.ObjectMutation_DELETE {
+					deletes = append(deletes, req)
+				}
+			}
+			filer.mu.Unlock()
+
+			tc.delete(t, s3a)
+
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.Len(t, deletes, 1)
+			var kinds []filer_pb.WriteCondition_Kind
+			var etags []string
+			for _, clause := range deletes[0].GetCondition().GetClauses() {
+				kinds = append(kinds, clause.GetKind())
+				if clause.GetKind() == filer_pb.WriteCondition_IF_ETAG_MATCH {
+					etags = append(etags, clause.GetEtags()...)
+				}
+			}
+			require.ElementsMatch(t, []filer_pb.WriteCondition_Kind{filer_pb.WriteCondition_IF_ETAG_MATCH, filer_pb.WriteCondition_IF_ENTRY_EQUAL}, kinds)
+			require.Equal(t, []string{`"abc123"`}, etags)
+			require.Nil(t, filer.entries["/buckets/b/p"])
+		})
+	}
+}

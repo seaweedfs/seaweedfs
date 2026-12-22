@@ -12,8 +12,8 @@ import (
 func writeManifestList(t *testing.T, version int) []byte {
 	t.Helper()
 
-	dataManifest := iceberg.NewManifestFile(version, "s3://bucket/ns/tbl/metadata/data-m0.avro", 1024, 0, 7).
-		SequenceNum(3, 3).
+	dataManifest := iceberg.NewManifestBuilder(version, "s3://bucket/ns/tbl/metadata/data-m0.avro", 1024, 0, 7).
+		SequenceNumber(3, 3).
 		Content(iceberg.ManifestContentData).
 		AddedFiles(1).
 		AddedRows(10).
@@ -21,8 +21,8 @@ func writeManifestList(t *testing.T, version int) []byte {
 	files := []iceberg.ManifestFile{dataManifest}
 	if version > 1 {
 		// Delete manifests only exist from v2 onwards.
-		files = append(files, iceberg.NewManifestFile(version, "s3://bucket/ns/tbl/metadata/deletes-m0.avro", 512, 0, 7).
-			SequenceNum(3, 3).
+		files = append(files, iceberg.NewManifestBuilder(version, "s3://bucket/ns/tbl/metadata/deletes-m0.avro", 512, 0, 7).
+			SequenceNumber(3, 3).
 			Content(iceberg.ManifestContentDeletes).
 			AddedFiles(1).
 			AddedRows(1).
@@ -98,8 +98,8 @@ func TestReadManifestListWithoutFormatVersion(t *testing.T) {
 		if mf.Version() != 2 {
 			t.Errorf("manifest %s: version = %d, want 2", mf.FilePath(), mf.Version())
 		}
-		if mf.SequenceNum() != 3 || mf.MinSequenceNum() != 3 {
-			t.Errorf("manifest %s: sequence numbers = %d/%d, want 3/3", mf.FilePath(), mf.SequenceNum(), mf.MinSequenceNum())
+		if mf.SequenceNumber() != 3 || mf.MinSequenceNumber() != 3 {
+			t.Errorf("manifest %s: sequence numbers = %d/%d, want 3/3", mf.FilePath(), mf.SequenceNumber(), mf.MinSequenceNumber())
 		}
 	}
 	if got := manifests[0].ManifestContent(); got != iceberg.ManifestContentData {

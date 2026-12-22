@@ -4,9 +4,8 @@ package tikv
 
 import "github.com/tikv/client-go/v2/txnkv"
 
-// NewStoreForTesting returns a store on client, for tests outside this package
-// that run filers on the client library's in-process TiKV
-// (testutils.NewMockTiKV). Test support only.
+// NewStoreForTesting returns a store on client, for a test of another package
+// that runs filers on an in-process TiKV. Test support only.
 func NewStoreForTesting(client *txnkv.Client) *TikvStore {
 	return &TikvStore{client: client, batchCommitSize: defaultBatchCommitSize}
 }

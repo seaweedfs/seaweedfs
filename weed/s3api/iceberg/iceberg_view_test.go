@@ -69,7 +69,7 @@ func TestViewResponseRoundTrip(t *testing.T) {
 	schema := iceberg.NewSchemaWithIdentifiers(0, nil,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
 	)
-	ver, err := view.NewVersionFromSQL(1, schema.ID, "SELECT 1", table.Identifier{"ns"})
+	ver, err := view.NewVersionFromSQL(1, schema.ID, view.Representation{SQL: "SELECT 1", Dialect: "default"}, table.Identifier{"ns"})
 	if err != nil {
 		t.Fatal(err)
 	}

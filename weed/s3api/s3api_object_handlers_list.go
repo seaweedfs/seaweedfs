@@ -426,7 +426,9 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 
 	// Special case: when maxKeys = 0, return empty results immediately with IsTruncated=false.
 	// No key has a "." or ".." directory, and the filer would resolve one out of the bucket.
-	if maxKeys == 0 || util.FullPath(originalPrefix[:strings.LastIndex(originalPrefix, "/")+1]).HasDotSegment() {
+	// Nor does any key live in the bucket's .uploads folder.
+	prefixDir := originalPrefix[:strings.LastIndex(originalPrefix, "/")+1]
+	if maxKeys == 0 || util.FullPath(prefixDir).HasDotSegment() || strings.HasPrefix(strings.TrimLeft(prefixDir, "/"), s3_constants.MultipartUploadsFolder+"/") {
 		response = ListBucketResult{
 			Name:           bucket,
 			Prefix:         originalPrefix,

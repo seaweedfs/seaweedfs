@@ -1510,9 +1510,8 @@ func isSuperseded(filerClient filer_pb.FilerClient, dir string, entry *filer_pb.
 		len(filer.DoMinusChunks(current.GetChunks(), entry.GetChunks())) > 0, nil
 }
 
-// remoteUploadChunkCache is one per process: a chunk cache runs a worker
-// goroutine that nothing stops, so a cache per upload leaks one per file.
-var remoteUploadChunkCache = chunk_cache.NewChunkCacheInMemory(8)
+// remoteUploadChunkCache is one per process, so uploads share its budget.
+var remoteUploadChunkCache = chunk_cache.NewChunkCacheInMemory(8 * 8 << 20)
 
 // remoteUploadReader streams the entry's full declared size through
 // ChunkReadAt, which zero-fills any range no chunk view covers: a sparse

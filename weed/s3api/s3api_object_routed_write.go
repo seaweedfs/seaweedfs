@@ -350,22 +350,15 @@ func (s3a *S3ApiServer) routedUploadRemoval(owner pb.ServerAddress, uploadDirect
 	}, nil
 }
 
-func (s3a *S3ApiServer) routedDelete(owner pb.ServerAddress, bucket, object string, cond *filer_pb.WriteCondition) (*filer_pb.ObjectTransactionResponse, error) {
-	// NewFullPath normalizes a trailing-slash directory-marker key (e.g. "dir/")
-	// to the entry name "dir", matching deleteUnversionedObjectWithClient.
-	fullpath := util.NewFullPath(s3a.bucketDir(bucket), object)
-	dir, name := fullpath.DirAndName()
-	return s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
-		LockKey:   string(fullpath),
-		RouteKey:  s3a.objectRouteKey(bucket, object),
-		Condition: cond,
-		Mutations: []*filer_pb.ObjectMutation{{
-			Type:         filer_pb.ObjectMutation_DELETE,
-			Directory:    dir,
-			Name:         name,
-			IsDeleteData: true,
-		}},
-	})
+// routedDelete deletes the key object, which has no trailing slash, of an
+// unversioned bucket on its owner filer, under the per-path lock there. The
+// entry at its path may instead be the marker of "<object>/", which is left as
+// it is (see deleteObjectKey). cond is the delete's If-Match, answered with
+// errObjectPrecondition when it fails. It returns the commit's filer stamp. A
+// filer without transactions answers errNoObjectTransaction, for the delete
+// under the object write lock.
+func (s3a *S3ApiServer) routedDelete(ctx context.Context, owner pb.ServerAddress, bucket, object string, cond *filer_pb.WriteCondition) (int64, error) {
+	return s3a.deleteObjectKeyOnOwner(ctx, owner, nil, bucket, object, cond, false)
 }
 
 // routedSelfCopy updates metadata and attributes together, guarded by the raw
