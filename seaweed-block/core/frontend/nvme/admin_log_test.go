@@ -48,7 +48,7 @@ func newANAHarness(t *testing.T, p nvme.ANAProvider) (*nvme.Target, *nvmeClient)
 
 func TestNVMeANALogPage_NoProviderRejected(t *testing.T) {
 	_, cli := newANAHarness(t, nil)
-	status, data := cli.adminGetLogPage(t, 0x0C, 9)
+	status, data := cli.adminGetLogPage(t, 0x0C, 12)
 	if status == 0 {
 		t.Fatal("ANA log page succeeded without ANA provider")
 	}
@@ -87,10 +87,10 @@ func TestNVMeANALogPage_ReportsProviderState(t *testing.T) {
 		groupID:     1,
 		changeCount: 42,
 	})
-	status, data := cli.adminGetLogPage(t, 0x0C, 9) // 10 dwords = 40 bytes.
+	status, data := cli.adminGetLogPage(t, 0x0C, 12) // 13 dwords = 52 bytes, what Linux asks for.
 	expectStatusSuccess(t, status, "GetLogPage(ANA)")
-	if len(data) != 40 {
-		t.Fatalf("ANA log len=%d want 40", len(data))
+	if len(data) != 52 {
+		t.Fatalf("ANA log len=%d want 52", len(data))
 	}
 	if got := binary.LittleEndian.Uint64(data[0:8]); got != 42 {
 		t.Fatalf("ANA CHGCNT=%d want 42", got)
@@ -110,7 +110,7 @@ func TestNVMeANALogPage_ReportsProviderState(t *testing.T) {
 	if got := data[32]; got != byte(nvme.ANANonOptimized) {
 		t.Fatalf("ANA state=0x%02x want 0x%02x", got, byte(nvme.ANANonOptimized))
 	}
-	if got := binary.LittleEndian.Uint32(data[36:40]); got != 1 {
+	if got := binary.LittleEndian.Uint32(data[48:52]); got != 1 {
 		t.Fatalf("ANA NSID=%d want 1", got)
 	}
 }
@@ -126,7 +126,7 @@ func TestNVMeANAIdentifyAndLogGroupIDsAreConsistent(t *testing.T) {
 	expectStatusSuccess(t, status, "Identify Controller")
 	status, ns := cli.adminIdentify(t, 0x00, 1)
 	expectStatusSuccess(t, status, "Identify Namespace")
-	status, logData := cli.adminGetLogPage(t, 0x0C, 9)
+	status, logData := cli.adminGetLogPage(t, 0x0C, 12)
 	expectStatusSuccess(t, status, "GetLogPage(ANA)")
 
 	anaGrpMax := binary.LittleEndian.Uint32(ctrl[344:348])
