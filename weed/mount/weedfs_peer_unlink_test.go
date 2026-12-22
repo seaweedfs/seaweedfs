@@ -407,6 +407,18 @@ func TestOpenForWriteBesideAFileWithTheSameInodeNumber(t *testing.T) {
 					if names := wfs.inodeToPath.GetAllPaths(inode); len(names) != 1 || names[0] != util.FullPath("/"+kept) {
 						t.Fatalf("the open file keeps the names %v, want /%s", names, kept)
 					}
+					// The walk finds the other file, open beside this one now.
+					other, code := openInode(t, wfs, lookupInRoot(t, wfs, taken), uint32(os.O_WRONLY))
+					if code != fuse.OK || other == fh {
+						t.Fatalf("open of %s after the walk: %v, the other file's handle: %v", taken, code, other == fh)
+					}
+					for _, handle := range []*FileHandle{other, fh} {
+						if code := appendAndFlush(t, wfs, handle, 2); code != fuse.OK {
+							t.Fatalf("flush at %s: %v", handle.FullPath(), code)
+						}
+					}
+					wantStored(t, fake, kept, 2, 1)
+					wantStored(t, fake, taken, 2, 2)
 					return
 				}
 				// The kernel repeats a walk once. The open above was kept's first.
@@ -428,6 +440,80 @@ func TestOpenForWriteBesideAFileWithTheSameInodeNumber(t *testing.T) {
 				wantStored(t, fake, taken, 2, 2)
 			})
 		}
+	}
+}
+
+// However this mount comes by a name of the file that stores the number of an
+// open one, the name gets an inode of its own and keeps it. A name of the open
+// file itself shares that file's.
+func TestHardLinkWithTheInodeNumberOfAnOpenFile(t *testing.T) {
+	for _, via := range []string{"lookup", "create", "listing"} {
+		t.Run(via, func(t *testing.T) {
+			wfs, fake, _, inode := openLinkTestFile(t)
+			wfs.openMtimeCache = map[uint64][2]int64{}
+			wfs.dhMap = NewDirectoryHandleToInode()
+			linkInRoot(t, wfs, inode, "final")
+			wfs.inodeToPath.RemovePath("/final", nil)
+			fake.mu.Lock()
+			fake.store(&filer_pb.Entry{Name: "other", HardLinkId: []byte("another file's link"), HardLinkCounter: 2,
+				Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600, Uid: 2000, Gid: 20, Crtime: 2, Mtime: 2, Ctime: 2}})
+			fake.mu.Unlock()
+			if via == "listing" {
+				wfs.inodeToPath.MarkChildrenCached("/")
+				for _, name := range []string{"tmp", "final", "other"} {
+					if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored(name)), 1); err != nil {
+						t.Fatalf("cache %s: %v", name, err)
+					}
+				}
+			}
+			comeBy := func(name string) uint64 {
+				switch via {
+				case "create":
+					in, out := &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Flags: uint32(os.O_WRONLY)}, &fuse.CreateOut{}
+					if code := wfs.Create(make(chan struct{}), in, name, out); code != fuse.OK {
+						t.Fatalf("create %s: %v", name, code)
+					}
+					t.Cleanup(func() { wfs.ReleaseHandle(FileHandleId(out.Fh)) })
+				case "listing":
+					dh, _ := wfs.AcquireDirectoryHandle()
+					defer wfs.ReleaseDirectoryHandle(dh)
+					in := &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: 1}, Fh: uint64(dh), Size: 1 << 20}
+					if code := wfs.doReadDirectory(context.Background(), in, &benchSink{plus: true, takesRef: true, sinkLimit: 16}, true); code != fuse.OK {
+						t.Fatalf("readdirplus: %v", code)
+					}
+				default:
+					return lookupInRoot(t, wfs, name)
+				}
+				got, _ := wfs.inodeToPath.GetInode(util.FullPath("/" + name))
+				return got
+			}
+			own := comeBy("other")
+			if own == inode || own == 0 {
+				t.Fatalf("the other file's name has inode %d, the open file %d", own, inode)
+			}
+			if again := comeBy("other"); again != own {
+				t.Fatalf("the name moved from inode %d to %d", own, again)
+			}
+			if got := comeBy("final"); got != inode {
+				t.Fatalf("a name of the open file has inode %d, want %d", got, inode)
+			}
+		})
+	}
+}
+
+// A peer gives the open file its first other name, and the event has yet to
+// arrive: the handle knows no link id, and the new name is still the file's.
+func TestLookupOfTheFirstLinkAPeerGaveAnOpenFile(t *testing.T) {
+	wfs, fake, _, inode := openLinkTestFile(t)
+	linked := fake.stored("tmp")
+	linked.HardLinkId, linked.HardLinkCounter = []byte("link"), 2
+	fake.mu.Lock()
+	for _, linked.Name = range []string{"tmp", "final"} {
+		fake.store(linked)
+	}
+	fake.mu.Unlock()
+	if got := lookupInRoot(t, wfs, "final"); got != inode {
+		t.Fatalf("the new name has inode %d, the open file %d", got, inode)
 	}
 }
 

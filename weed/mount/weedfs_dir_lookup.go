@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"syscall"
 	"unicode/utf8"
@@ -66,7 +67,7 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 			return fuse.Status(syscall.ESTALE)
 		}
 	} else {
-		inode = wfs.inodeToPath.Lookup(fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), len(localEntry.HardLinkId) > 0, localEntry.Inode, true)
+		inode = wfs.inodeToPath.Lookup(fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), wfs.sharesInode(fullFilePath, localEntry.Inode, localEntry.HardLinkId), localEntry.Inode, true)
 	}
 
 	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
@@ -90,6 +91,22 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 
 	return fuse.OK
 
+}
+
+// sharesInode reports whether path, a name of the hard-linked file hardLinkId
+// names, goes to the inode number stored with it, which all names of a file
+// share. Another hard-linked file may store the same number: while that one is
+// open here, a name new to this mount gets a number of its own.
+func (wfs *WFS) sharesInode(path util.FullPath, inode uint64, hardLinkId []byte) bool {
+	if len(hardLinkId) == 0 {
+		return false
+	}
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	if !open || wfs.inodeToPath.HasPath(path) {
+		return true
+	}
+	held := fh.baseEntry.Load().GetHardLinkId()
+	return len(held) == 0 || bytes.Equal(held, hardLinkId)
 }
 
 // resolveDotName answers the lookups the kernel sends to decode a file
