@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -195,6 +196,36 @@ func TestLinkToALockedFileNeedsItsLock(t *testing.T) {
 	}
 	if mark := entryAt(t, server, "/dir/new.txt").Extended[filer_pb.ExtLockRequiredKey]; string(mark) != "lock-1" {
 		t.Fatalf("the new name has lock mark %q, want lock-1", mark)
+	}
+	checkNoStampInFlight(t, server)
+}
+
+// Another client marks the file with a named lock after a rename checked it.
+// The moved name would take the mark: the rename is refused before it stores
+// the name, and the file keeps the name it had.
+func TestRenameOfAFileLockedMeanwhileNeedsItsLock(t *testing.T) {
+	store := newRenameTestStore()
+	server, id := linkedFileServer(t, store, store, "/dir/a.txt", "/other/b.txt")
+	marked := false
+	store.afterFind = func(p util.FullPath) {
+		if p == "/dir/c.txt" && !marked {
+			marked = true
+			markLinkRecord(t, store, id, "lock-1")
+		}
+	}
+	_, err := server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/dir", OldName: "a.txt", NewDirectory: "/dir", NewName: "c.txt"})
+	store.afterFind = nil
+	if !marked {
+		t.Fatal("the rename never looked up its target")
+	}
+	if err == nil || !strings.Contains(err.Error(), "requires lock lock-1") {
+		t.Fatalf("the rename without the lock: %v", err)
+	}
+	if _, err := server.filer.FindEntry(context.Background(), "/dir/c.txt"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("the refused name: %v", err)
+	}
+	if entry := entryAt(t, server, "/dir/a.txt"); entry.HardLinkCounter != 2 {
+		t.Fatalf("the old name has link count %d, want 2", entry.HardLinkCounter)
 	}
 	checkNoStampInFlight(t, server)
 }

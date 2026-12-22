@@ -180,12 +180,10 @@ func (fsw *FilerStoreWrapper) keepLinkedFile(ctx context.Context, entry *Entry) 
 	if err = entry.DecodeAttributesAndChunks(value); err != nil {
 		return err
 	}
-	if !moved {
-		// the new name takes the file's lock mark, so it needs its lock
-		if err = CheckLockMark(ctx, entry, nil); err != nil {
-			*entry = sent // the caller releases the create's own commit stamp
-			return err
-		}
+	// the name takes the file's lock mark, which may be newer than a rename's check
+	if err = CheckLockMark(ctx, entry, nil); err != nil {
+		*entry = sent // the caller releases the create's own commit stamp
+		return err
 	}
 	entry.HardLinkCounter, entry.CommitTsNs = sent.HardLinkCounter, sent.CommitTsNs
 	if entry.Ctime.Before(sent.Ctime) {
