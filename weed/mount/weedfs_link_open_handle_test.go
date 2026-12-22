@@ -372,7 +372,7 @@ func TestLinkLeavesAClosedFileItsQueuedFlush(t *testing.T) {
 			fake.beforeCreate = func() {
 				if !tc.open {
 					if tc.writeback && !tc.closed {
-						fh.asyncFlushDeferrals.Add(1)
+						fh.asyncFlushPending.Store(true)
 					}
 					before := opens()
 					go wfs.ReleaseHandle(fh.fh)
@@ -411,6 +411,42 @@ func TestLinkLeavesAClosedFileItsQueuedFlush(t *testing.T) {
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("the flush the close was promised is not queued")
+			}
+		})
+	}
+}
+
+// An fsync that fails leaves a close that deferred its flush the mark that
+// queues it, whether the close came before the fsync or while it ran. With no
+// such close it leaves no mark.
+func TestFailedFsyncKeepsAQueuedCloseFlush(t *testing.T) {
+	for _, tc := range []struct {
+		what           string
+		before, during bool
+	}{
+		{"closed before", true, false},
+		{"closed during", false, true},
+		{"not closed", false, false},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.option.FilerMountRootPath, wfs.option.WritebackCache = "/", true
+			fake := &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}
+			startFakeFiler(t, wfs, fake)
+			fh, _ := openUnpublishedCreate(t, wfs, "/tmp", nil)
+			t.Cleanup(func() { fh.dirtyPages.Destroy() })
+			fh.asyncFlushPending.Store(tc.before)
+			fake.beforeCreate = func() {
+				if tc.during {
+					fh.asyncFlushPending.Store(true)
+				}
+				fake.store(&filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600, Crtime: 9}})
+			}
+			if code := wfs.Fsync(make(chan struct{}), &fuse.FsyncIn{Fh: uint64(fh.fh)}); code == fuse.OK {
+				t.Fatal("fsync stored over another file")
+			}
+			if queued := fh.asyncFlushPending.Load(); queued != (tc.before || tc.during) {
+				t.Fatalf("close flush deferred %v after the failed fsync", queued)
 			}
 		})
 	}
