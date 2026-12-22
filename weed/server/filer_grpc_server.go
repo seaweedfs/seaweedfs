@@ -640,9 +640,11 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			cleanup()
 		}
 	}()
-	// Lock the upload and object together in path order. CreateEntry takes
-	// the upload lock shared as an ancestor of each part, so a late retry
-	// cannot land between listing and deleting the children.
+	// Lock the upload, the object and the entry the condition is checked on
+	// together in path order. CreateEntry takes the upload lock shared as an
+	// ancestor of each part, so a late retry cannot land between listing and
+	// deleting the children; a write of the condition's entry cannot land
+	// between its check and the mutations.
 	var uploadPath util.FullPath
 	for _, m := range req.Mutations {
 		if len(m.GetMultipartParts()) != 0 && m.Type == filer_pb.ObjectMutation_DELETE && m.IsRecursive && !m.IsDeleteData {
@@ -653,7 +655,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		}
 	}
 	lockPath := util.FullPath(req.LockKey)
-	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath)
+	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath, util.FullPath(req.ConditionKey))
 	defer unlock()
 
 	// Under the same lock the first application committed with, a failover
