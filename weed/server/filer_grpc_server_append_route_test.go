@@ -175,7 +175,7 @@ func TestAppendToEntryRefusedWhileRingsDisagree(t *testing.T) {
 	c, req := refusedAppendFilers(t)
 
 	_, err := c.fsA.AppendToEntry(context.Background(), req)
-	require.True(t, isNotWriteOwner(err), "%v", err)
+	require.True(t, filer_pb.IsNotWriteOwner(err), "%v", err)
 	got, err := c.store.FindEntry(context.Background(), util.NewFullPath(req.Directory, req.EntryName))
 	require.NoError(t, err)
 	require.Empty(t, got.GetChunks(), "A appended to its own copy while its ring gave the entry to B")

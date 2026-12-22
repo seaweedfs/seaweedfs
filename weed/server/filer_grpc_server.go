@@ -592,7 +592,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	// bounds this to one hop: a forwarded transaction is applied only by the
 	// owner in this filer's ring, and refused with a status the sender retries.
 	if req.RouteKey != "" && req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, req.RouteKey); isNotWriteOwner(err) {
+		if err := fs.checkForwardedWrite(ctx, req.RouteKey); filer_pb.IsNotWriteOwner(err) {
 			return &filer_pb.ObjectTransactionResponse{}, err
 		} else if err != nil {
 			return &filer_pb.ObjectTransactionResponse{Error: err.Error()}, nil
@@ -1944,7 +1944,7 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		}
 	}
 	resp, err := fs.appendToEntry(ctx, req, key)
-	if isNotWriteOwner(err) && !moved {
+	if filer_pb.IsNotWriteOwner(err) && !moved {
 		if ownerResp, handled, forwardErr := fs.forwardAppendToEntry(ctx, req, key); handled {
 			return ownerResp, forwardErr
 		}

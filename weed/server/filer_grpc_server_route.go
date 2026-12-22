@@ -94,7 +94,7 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 			return nil
 		})
 	})
-	if isNotWriteOwner(err) && ctx.Err() == nil && !fs.ownerKeepsOwnStore(key) {
+	if filer_pb.IsNotWriteOwner(err) && ctx.Err() == nil && !fs.ownerKeepsOwnStore(key) {
 		return nil, false, nil
 	}
 	if err != nil {
@@ -330,7 +330,7 @@ func (fs *FilerServer) forwardToWriteOwner(ctx context.Context, key string, send
 			return true, nil
 		}
 		glog.V(1).InfofCtx(ctx, "route %s to owner %s: %v", key, owner, err)
-		if !isNotWriteOwner(err) {
+		if !filer_pb.IsNotWriteOwner(err) {
 			return true, err
 		}
 		if firstRefusal.IsZero() {
@@ -485,10 +485,6 @@ func (fs *FilerServer) checkMovedMarker(ctx context.Context, isMoved bool, owner
 	return status.Errorf(codes.PermissionDenied, "is_moved not sent by a ring member; the key's owner is %s", owner)
 }
 
-// notWriteOwnerReason marks a forwarded write refused by a filer whose own ring
-// names another write owner for the key.
-const notWriteOwnerReason = "NOT_WRITE_OWNER"
-
 // checkForwardedWrite admits a routed write that arrived with is_moved only on
 // the key's write owner in this filer's own ring. While two rings disagree, a
 // forward applied here would be checked under a second filer's lock, and
@@ -507,23 +503,9 @@ func (fs *FilerServer) checkForwardedWrite(ctx context.Context, key string) erro
 
 func notWriteOwnerError(key string, owner pb.ServerAddress) error {
 	st := status.Newf(codes.Unavailable, "not the write owner of %s: %s is", key, owner)
-	withReason, err := st.WithDetails(&errdetails.ErrorInfo{Reason: notWriteOwnerReason, Domain: "seaweedfs"})
+	withReason, err := st.WithDetails(&errdetails.ErrorInfo{Reason: filer_pb.NotWriteOwnerReason, Domain: "seaweedfs"})
 	if err != nil {
 		return st.Err()
 	}
 	return withReason.Err()
-}
-
-// isNotWriteOwner reports whether err is checkForwardedWrite's refusal.
-func isNotWriteOwner(err error) bool {
-	st, ok := util.ServerStatus(err)
-	if !ok || st.Code() != codes.Unavailable {
-		return false
-	}
-	for _, d := range st.Details() {
-		if info, ok := d.(*errdetails.ErrorInfo); ok && info.GetReason() == notWriteOwnerReason {
-			return true
-		}
-	}
-	return false
 }
