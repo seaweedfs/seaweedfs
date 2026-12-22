@@ -45,16 +45,19 @@ func TestFsMetaChangeVolumeIdReportsFailures(t *testing.T) {
 
 	for _, tt := range []struct {
 		name    string
-		mapping string
+		args    []string
 		refused string
 		wantErr string // "" for success
 		updated []string
 	}{
-		{name: "applied", mapping: mappingFile("1 => 11\n2 => 12\n"), updated: []string{"a", "b"}},
-		{name: "missing mapping file", mapping: "-mapping=" + filepath.Join(t.TempDir(), "none"), wantErr: "failed to open file"},
-		{name: "bad line in the mapping file", mapping: mappingFile("1 => 11\n2 => 12x\n"), wantErr: `parsing "12x"`},
-		{name: "volume id above 32 bits", mapping: mappingFile("4294967297 => 11\n"), wantErr: `parsing "4294967297"`},
-		{name: "refused update", mapping: mappingFile("1 => 11\n2 => 12\n"), refused: "a", wantErr: "failed to update 1 entries", updated: []string{"b"}},
+		{name: "applied", args: []string{mappingFile("1 => 11\n2 => 12\n")}, updated: []string{"a", "b"}},
+		{name: "missing mapping file", args: []string{"-mapping=" + filepath.Join(t.TempDir(), "none")}, wantErr: "failed to open file"},
+		{name: "bad line in the mapping file", args: []string{mappingFile("1 => 11\n2 => 12x\n")}, wantErr: `parsing "12x"`},
+		{name: "volume id above 32 bits", args: []string{mappingFile("4294967297 => 11\n")}, wantErr: `parsing "4294967297"`},
+		{name: "flags", args: []string{"-fromVolumeId=1", "-toVolumeId=11"}, updated: []string{"a"}},
+		{name: "from volume id above 32 bits", args: []string{"-fromVolumeId=4294967297", "-toVolumeId=11"}, wantErr: "above 4294967295"},
+		{name: "to volume id above 32 bits", args: []string{"-fromVolumeId=1", "-toVolumeId=4294967307"}, wantErr: "above 4294967295"},
+		{name: "refused update", args: []string{mappingFile("1 => 11\n2 => 12\n")}, refused: "a", wantErr: "failed to update 1 entries", updated: []string{"b"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			filer := &changeVolumeIdTestFiler{fsDuTestFilerServer: newFsDuTestFilerServer(), refused: map[string]bool{tt.refused: true}}
@@ -64,7 +67,7 @@ func TestFsMetaChangeVolumeIdReportsFailures(t *testing.T) {
 					Chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: uint32(i + 1), FileKey: 1}}}})
 			}
 
-			err := (&commandFsMetaChangeVolumeId{}).Do([]string{tt.mapping, "-apply"}, newFsDuTestCommandEnv(t, filer), io.Discard)
+			err := (&commandFsMetaChangeVolumeId{}).Do(append(tt.args, "-apply"), newFsDuTestCommandEnv(t, filer), io.Discard)
 			if tt.wantErr == "" && err != nil || tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
 				t.Errorf("error %v, want %q", err, tt.wantErr)
 			}

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -74,6 +75,9 @@ func (c *commandFsMetaChangeVolumeId) Do(args []string, commandEnv *CommandEnv, 
 		}
 		if *fromVolumeId == 0 || *toVolumeId == 0 {
 			return fmt.Errorf("volume id can not be zero")
+		}
+		if *fromVolumeId > math.MaxUint32 || *toVolumeId > math.MaxUint32 {
+			return fmt.Errorf("volume id can not be above %d", uint32(math.MaxUint32))
 		}
 		mapping[needle.VolumeId(*fromVolumeId)] = needle.VolumeId(*toVolumeId)
 	}
