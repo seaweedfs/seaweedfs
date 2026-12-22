@@ -36,8 +36,12 @@ func (c *unreadConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-// SetWriteDeadline brings the deadline in, so the test does not wait out the full WriteTimeout.
-func (c *unreadConn) SetWriteDeadline(time.Time) error {
+// SetWriteDeadline brings a deadline within the WriteTimeout in, so the test does not
+// wait it out. A zero or later deadline is kept and leaves the write blocked.
+func (c *unreadConn) SetWriteDeadline(t time.Time) error {
+	if t.IsZero() || t.After(time.Now().Add(DefaultTimeoutConfig().WriteTimeout)) {
+		return c.Conn.SetWriteDeadline(t)
+	}
 	return c.Conn.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
 }
 
