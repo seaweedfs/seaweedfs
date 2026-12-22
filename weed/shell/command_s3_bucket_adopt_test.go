@@ -515,6 +515,13 @@ func TestS3BucketAdoptFinishesMovedDirectory(t *testing.T) {
 	require.NoError(t, err, "the first run merged its bucket rule into the one there")
 	assert.Contains(t, out, "/mydata already moved to /buckets/mydata, its old path rules are left")
 	assert.Equal(t, []string{"save /buckets/mydata/ /buckets/mydata/logs/"}, s.ops)
+
+	s = newBucketAdoptTestFilerServer(t, rules(true)...)
+	delete(s.entries, "/mydata")
+	s.put("/buckets", &filer_pb.Entry{Name: "mydata"})
+	_, err = runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+	assert.EqualError(t, err, "lookup /mydata: filer: no entry is found in filer store", "a file at the bucket path is not the moved directory")
+	assert.Empty(t, s.ops)
 }
 
 func TestSameMovedEntry(t *testing.T) {

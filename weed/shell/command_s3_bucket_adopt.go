@@ -183,7 +183,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		rulesSaved = rulesSaved && found && proto.Equal(prev, merged)
 	}
 	switch {
-	case sourceEntry == nil && (len(oldPrefixes) == 0 || !rulesSaved):
+	case sourceEntry == nil && (len(oldPrefixes) == 0 || !rulesSaved || !targetEntry.IsDirectory):
 		return fmt.Errorf("lookup %s: %w", source, filer_pb.ErrNotFound)
 	case sourceEntry == nil:
 		fmt.Fprintf(writer, "%s already moved to %s, its old path rules are left\n", source, target)
