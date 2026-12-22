@@ -175,10 +175,12 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 	for _, rule := range newRules {
 		prev, found := fc.GetLocationConf(rule.LocationPrefix)
 		if found {
-			previous[rule.LocationPrefix] = filer.ClonePathConf(prev)
+			prev = filer.ClonePathConf(prev)
+			previous[rule.LocationPrefix] = prev
 		}
-		rulesSaved = rulesSaved && found && proto.Equal(prev, rule)
 		fc.AddLocationConf(rule)
+		merged, _ := fc.GetLocationConf(rule.LocationPrefix)
+		rulesSaved = rulesSaved && found && proto.Equal(prev, merged)
 	}
 	switch {
 	case sourceEntry == nil && (len(oldPrefixes) == 0 || !rulesSaved):
