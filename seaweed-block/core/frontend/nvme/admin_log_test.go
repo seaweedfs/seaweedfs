@@ -110,6 +110,11 @@ func TestNVMeANALogPage_ReportsProviderState(t *testing.T) {
 	if got := data[32]; got != byte(nvme.ANANonOptimized) {
 		t.Fatalf("ANA state=0x%02x want 0x%02x", got, byte(nvme.ANANonOptimized))
 	}
+	for i, b := range data[33:48] {
+		if b != 0 {
+			t.Fatalf("ANA reserved byte %d=0x%02x want 0", 33+i, b)
+		}
+	}
 	if got := binary.LittleEndian.Uint32(data[48:52]); got != 1 {
 		t.Fatalf("ANA NSID=%d want 1", got)
 	}
