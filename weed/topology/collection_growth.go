@@ -3,6 +3,7 @@ package topology
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -147,12 +148,16 @@ func inCollections(collections []*Collection, vid needle.VolumeId) bool {
 // whose assign saw a collection a delete has fenced since is fenced too: it
 // gets that collection's own layout, nil once gone, to release its claim, and
 // does not publish the name again. A delete that fences it during the lookup
-// waits for the lookup before it unpublishes the name.
+// waits for the lookup before it unpublishes the name, and the lookup never
+// waits behind a delete for the volume in flight.
 func (t *Topology) GrowRequestLayout(option *VolumeGrowOption) (vl *VolumeLayout, fenced bool) {
 	if c := option.collection; c != nil {
-		if !c.isDeleting() {
-			c.growth.lock.RLock()
-			defer c.growth.lock.RUnlock()
+		for !c.isDeleting() {
+			if c.growth.lock.TryRLock() {
+				defer c.growth.lock.RUnlock()
+				break
+			}
+			time.Sleep(time.Millisecond)
 		}
 		if c.isDeleting() {
 			vl, _ = c.GetVolumeLayout(option.ReplicaPlacement, option.Ttl, option.DiskType)

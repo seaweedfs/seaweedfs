@@ -496,3 +496,42 @@ func TestGrowRequestDoesNotWaitBehindADelete(t *testing.T) {
 		t.Fatal("the grow request waited for the volume in flight")
 	}
 }
+
+// A delete that fences the collection after the request found it unfenced
+// leaves its lock wanted by a writer, which a new reader would queue behind.
+func TestGrowRequestDoesNotWaitBehindAPendingFence(t *testing.T) {
+	topo, option := newGrowthFenceTopology()
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	option.ReplicaPlacement, option.Ttl, option.DiskType = rp, needle.EMPTY_TTL, types.HardDriveType
+	c := option.collection
+	inFlight := *option
+	if !topo.lockForGrowth(&inFlight) {
+		t.Fatal("growth refused by a collection nothing is deleting")
+	}
+	defer c.unlockForGrowth()
+	go func() {
+		c.growth.lock.Lock()
+		c.growth.lock.Unlock()
+	}()
+	for c.growth.lock.TryRLock() {
+		c.growth.lock.RUnlock()
+		runtime.Gosched()
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		_, fenced := topo.GrowRequestLayout(option)
+		done <- fenced
+	}()
+	time.Sleep(50 * time.Millisecond)
+	c.growth.deleting.Add(1)
+	defer c.growth.deleting.Add(-1)
+	select {
+	case fenced := <-done:
+		if !fenced {
+			t.Error("a grow dequeued while the delete runs is not fenced")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the grow request waited behind the pending fence for the volume in flight")
+	}
+}
