@@ -1781,7 +1781,7 @@ func (wfs *WFS) cachedEntrySince(path util.FullPath, tsNs int64) (*filer.Entry, 
 	return entry, versionTsNs, true
 }
 
-// followSurvivingLink drops a hard link name another client deleted and
+// followSurvivingLink drops a hard link name that has been deleted and
 // keeps the handle on a name of the inode this mount still knows, reporting
 // false when it knows none or the removed name no longer belongs to owner.
 func (wfs *WFS) followSurvivingLink(fh *FileHandle, owner uint64, removed util.FullPath) bool {

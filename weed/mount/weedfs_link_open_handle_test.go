@@ -195,6 +195,23 @@ func (s *hardLinkFiler) DeleteEntry(ctx context.Context, r *filer_pb.DeleteEntry
 	return &filer_pb.DeleteEntryResponse{}, nil
 }
 
+// StreamRenameEntry moves a name within "/", over what the new name held.
+func (s *hardLinkFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
+	s.mu.Lock()
+	moved := s.resolve(r.OldName)
+	moved.Name = r.NewName
+	moved = s.store(moved)
+	delete(s.records, r.OldName)
+	s.mu.Unlock()
+	old := &filer_pb.Entry{Name: r.OldName}
+	for _, notification := range []*filer_pb.EventNotification{{OldEntry: old, NewEntry: moved, NewParentPath: r.NewDirectory}, {OldEntry: old}} {
+		if err := stream.Send(&filer_pb.StreamRenameEntryResponse{Directory: r.OldDirectory, EventNotification: notification, TsNs: moved.CommitTsNs}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *hardLinkFiler) stored(name string) *filer_pb.Entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -478,6 +495,157 @@ func waitForPublicationWaiter(t *testing.T, table *util.LockTable[util.FullPath]
 		table.ReleaseLock(path, probe)
 		if time.Now().After(deadline) {
 			t.Fatalf("the flush never waited for the publication lock on %s", path)
+		}
+	}
+}
+
+// A close that waits for the handle while one of the file's two names is
+// unlinked runs right after the filer's answer. The other name keeps the
+// content, so the close must store it there rather than be skipped.
+func TestCloseDuringAliasUnlinkPublishes(t *testing.T) {
+	for name, kept := range map[string]string{"tmp": "final", "final": "tmp"} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			fake.deleteEntered, fake.deleteRelease = make(chan struct{}), make(chan struct{})
+			fh.UpdateEntry(func(e *filer_pb.Entry) {
+				e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
+				e.Attributes.FileSize = 200
+			})
+			fh.dirtyMetadata = true
+			unlinked := make(chan struct{})
+			go func() {
+				defer close(unlinked)
+				unlinkInRoot(t, wfs, name)
+			}()
+			<-fake.deleteEntered
+			closed := make(chan fuse.Status, 1)
+			go func() { closed <- wfs.doFlush(context.Background(), fh, 1000, 20, false, 0) }()
+			waitAttributeReadFrame(t, "doFlush", "AcquireLock")
+			close(fake.deleteRelease)
+			<-unlinked
+			if code := <-closed; code != fuse.OK {
+				t.Fatalf("close during the unlink: %v", code)
+			}
+			wantStored(t, fake, kept, 2, 1)
+			if fake.stored(name) != nil {
+				t.Fatal("the close recreated the unlinked name")
+			}
+		})
+	}
+}
+
+// renameNewOver creates another file, /new, and renames it over name.
+func renameNewOver(t *testing.T, wfs *WFS, fake *hardLinkFiler, name string) {
+	t.Helper()
+	fake.mu.Lock()
+	created := fake.store(&filer_pb.Entry{
+		Name:       "new",
+		Chunks:     []*filer_pb.FileChunk{linkHandleChunk(50, 0)},
+		Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 5, Mtime: 5, Ctime: 5},
+	})
+	fake.mu.Unlock()
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", created), created.CommitTsNs); err != nil {
+		t.Fatalf("cache /new: %v", err)
+	}
+	wfs.inodeToPath.Lookup("/new", 5, false, false, 77, true)
+	if code := renameFile(wfs, 1, 1, "new", name); code != fuse.OK {
+		t.Fatalf("rename new over %s: %v", name, code)
+	}
+}
+
+// A rename here puts another file over one of two names of an open file. The
+// file lives on under the other one, with what is written through the handle
+// before the rename and after it. The mount shows the link count left at once.
+func TestRenameOverAliasKeepsOpenHandlePublishing(t *testing.T) {
+	for name, kept := range map[string]string{"tmp": "final", "final": "tmp"} {
+		for _, dirty := range []bool{false, true} {
+			t.Run(name+map[bool]string{false: "/clean", true: "/dirty"}[dirty], func(t *testing.T) {
+				wfs, fake, fh, inode := openLinkTestFile(t)
+				wfs.readAuth = newReadAuth(wfs)
+				wfs.inodeToPath.MarkChildrenCached("/")
+				if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
+					t.Fatalf("cache /tmp: %v", err)
+				}
+				linkInRoot(t, wfs, inode, "final")
+				chunks := 2
+				if dirty {
+					fh.UpdateEntry(func(e *filer_pb.Entry) {
+						e.Chunks = append(e.Chunks, linkHandleChunk(9, 100))
+						e.Attributes.FileSize = 200
+					})
+					fh.dirtyMetadata = true
+					chunks = 3
+				}
+				renameNewOver(t, wfs, fake, name)
+				if fh.isDeleted {
+					t.Fatal("the handle of a file that still has a name is marked deleted")
+				}
+				if got := fh.FullPath(); got != util.FullPath("/"+kept) {
+					t.Fatalf("the handle is at %s, want /%s", got, kept)
+				}
+				if saved := util.FullPath(fh.savedDir).Child(fh.savedName); saved != util.FullPath("/"+kept) {
+					t.Fatalf("without the table the handle would publish to %s, want /%s", saved, kept)
+				}
+				if got := wfs.readAuth.paths[linkHandleChunk(1, 0).GetFileIdString()]; got != util.FullPath("/"+kept) {
+					t.Fatalf("read tokens of the open file are asked for under %q, want /%s", got, kept)
+				}
+				if links, cached := fh.GetEntry().GetEntry().HardLinkCounter, cachedLink(t, wfs, util.FullPath("/"+kept)).HardLinkCounter; links != 1 || cached != 1 {
+					t.Fatalf("the open file shows %d links, the cached entry %d, want 1", links, cached)
+				}
+				if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+					t.Fatalf("flush after the rename: %v", code)
+				}
+				wantStored(t, fake, kept, chunks, 1)
+				if taker := fake.stored(name); len(taker.HardLinkId) > 0 || len(taker.Chunks) != 1 || taker.Chunks[0].Fid.FileKey != 50 {
+					t.Fatalf("the flush changed the file renamed over %s: %v", name, taker)
+				}
+			})
+		}
+	}
+}
+
+// Renamed over or unlinked here, a file without another name is gone for its
+// open handle, also when the other name is one this mount does not know or has
+// not heard the removal of.
+func TestRemovedOnlyNameStopsTheHandle(t *testing.T) {
+	for name, prepare := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler, fh *FileHandle){
+		"plain file": func(*testing.T, *WFS, *hardLinkFiler, *FileHandle) {},
+		"other name unknown": func(t *testing.T, wfs *WFS, _ *hardLinkFiler, fh *FileHandle) {
+			linkInRoot(t, wfs, fh.inode, "final")
+			wfs.inodeToPath.RemovePath("/final", nil)
+		},
+		"other name gone": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, fh *FileHandle) {
+			linkInRoot(t, wfs, fh.inode, "final")
+			if _, err := fake.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Name: "final"}); err != nil {
+				t.Fatalf("a peer's unlink: %v", err)
+			}
+			fh.linkRefresh = fh.baseEntry.Load().HardLinkId
+			if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+				t.Fatalf("flush after a peer's unlink: %v", code)
+			}
+		},
+	} {
+		for op, remove := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler){
+			"rename over": func(t *testing.T, wfs *WFS, fake *hardLinkFiler) { renameNewOver(t, wfs, fake, "tmp") },
+			"unlink":      func(t *testing.T, wfs *WFS, _ *hardLinkFiler) { unlinkInRoot(t, wfs, "tmp") },
+		} {
+			t.Run(name+"/"+op, func(t *testing.T) {
+				wfs, fake, fh, _ := openLinkTestFile(t)
+				prepare(t, wfs, fake, fh)
+				remove(t, wfs, fake)
+				if !fh.isDeleted {
+					t.Fatalf("the handle goes on under %s", fh.FullPath())
+				}
+				if code := appendAndFlush(t, wfs, fh, 3); code != fuse.OK {
+					t.Fatalf("flush after the name is gone: %v", code)
+				}
+				if op == "rename over" {
+					wantStored(t, fake, "tmp", 1, 0)
+				} else if fake.stored("tmp") != nil {
+					t.Fatal("the flush recreated the unlinked name")
+				}
+			})
 		}
 	}
 }

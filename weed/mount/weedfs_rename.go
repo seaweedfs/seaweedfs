@@ -752,6 +752,8 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			replacedInode = targetInode
 		}
 	}
+	// A replaced hard link lives on under its other names.
+	replacedLink := replacedInode != 0 && newEntry.GetAttributes() != nil && newEntry.HardLinkCounter > 1
 
 	// update remote filer
 	request := &filer_pb.StreamRenameEntryRequest{
@@ -784,9 +786,17 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		err := wfs.doRename(context.Background(), request, oldPath, newPath, source, mappedSourceInode, &newPathLock)
 		if err == nil && replacedInode != 0 {
 			// Under the publication locks: a flush of the destination that
-			// waited for the rename sees the mark and leaves the new content
-			// alone; after a refused rename it publishes.
-			wfs.markHandleDeleted(replacedInode)
+			// waited for the rename sees the mark, or its new name, and leaves
+			// the new content alone; after a refused rename it publishes.
+			livesOn := false
+			if replacedLink {
+				_, unlock, replaced := wfs.lockHandleForDelete(replacedInode)
+				livesOn = wfs.keepOtherName(replaced, newPath, newEntry.HardLinkId)
+				unlock()
+			}
+			if !livesOn {
+				wfs.markHandleDeleted(replacedInode)
+			}
 		}
 		// Also under the locks, so a flush of the source that waited for
 		// them reads the mark this rename left. A refusal moved nothing and
@@ -804,6 +814,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	}
 	if err != nil && !errors.Is(err, errRenameNotChecked) {
 		return failed
+	}
+	if replacedLink {
+		wfs.refreshOtherNames(ctx, replacedInode, newEntry, 0, newPath)
 	}
 	wfs.inodeToPath.TouchDirectory(oldDir)
 	wfs.inodeToPath.TouchDirectory(newDir)
