@@ -34,12 +34,12 @@ func init() {
 	mqKafkaGatewayOptions.pprofPort = cmdMqKafkaGateway.Flag.Int("port.pprof", 0, "HTTP profiling port (0 to disable)")
 	mqKafkaGatewayOptions.master = cmdMqKafkaGateway.Flag.String("master", "localhost:9333", "comma-separated SeaweedFS master servers")
 	mqKafkaGatewayOptions.filerGroup = cmdMqKafkaGateway.Flag.String("filerGroup", "", "filer group name")
-	mqKafkaGatewayOptions.schemaRegistryURL = cmdMqKafkaGateway.Flag.String("schema-registry-url", "", "Schema Registry URL (required for schema management)")
+	mqKafkaGatewayOptions.schemaRegistryURL = cmdMqKafkaGateway.Flag.String("schema-registry-url", "", "Schema Registry URL for schema management; without it messages are stored as plain bytes")
 	mqKafkaGatewayOptions.defaultPartitions = cmdMqKafkaGateway.Flag.Int("default-partitions", 4, "Default number of partitions for auto-created topics")
 }
 
 var cmdMqKafkaGateway = &Command{
-	UsageLine: "mq.kafka.gateway [-ip=<host>] [-ip.bind=<bind_addr>] [-port=9092] [-master=<master_servers>] [-filerGroup=<group>] [-default-partitions=4] -schema-registry-url=<url>",
+	UsageLine: "mq.kafka.gateway [-ip=<host>] [-ip.bind=<bind_addr>] [-port=9092] [-master=<master_servers>] [-filerGroup=<group>] [-default-partitions=4] [-schema-registry-url=<url>]",
 	Short:     "start a Kafka wire-protocol gateway for SeaweedMQ with schema management",
 	Long: `Start a Kafka wire-protocol gateway translating Kafka client requests to SeaweedMQ.
 
@@ -52,9 +52,11 @@ Options:
                        Use 0.0.0.0 to bind to all interfaces while advertising specific IP
   -port                Listen port (default: 9092)
   -default-partitions  Default number of partitions for auto-created topics (default: 4)
-  -schema-registry-url Schema Registry URL (REQUIRED for schema management)
+  -schema-registry-url Schema Registry URL. With it, a topic is created only when the registry
+                       has its schema; without it, messages are stored as plain bytes.
 
 Examples:
+  weed mq.kafka.gateway -port=9092 -master=localhost:9333
   weed mq.kafka.gateway -port=9092 -master=localhost:9333 -schema-registry-url=http://localhost:8081
   weed mq.kafka.gateway -ip=gateway1 -port=9092 -master=master1:9333,master2:9333 -schema-registry-url=http://schema-registry:8081
   weed mq.kafka.gateway -ip=external.host.com -ip.bind=0.0.0.0 -master=localhost:9333 -schema-registry-url=http://schema-registry:8081
@@ -70,10 +72,8 @@ func runMqKafkaGateway(cmd *Command, args []string) bool {
 		return false
 	}
 
-	// Schema Registry URL is required for schema management
 	if *mqKafkaGatewayOptions.schemaRegistryURL == "" {
-		glog.Fatalf("Schema Registry URL is required (-schema-registry-url)")
-		return false
+		glog.V(0).Infof("No Schema Registry (-schema-registry-url): messages are stored as plain bytes")
 	}
 
 	// Determine bind address - default to advertised IP if not specified
