@@ -1177,3 +1177,37 @@ func TestRenameOverANameLinkedAfterAnUnlockedRead(t *testing.T) {
 	}
 	wantStored(t, fake, "final", 2, 1)
 }
+
+// The rename read another user's hard link at the name in a sticky directory,
+// and the reread under the link's lock found the name empty. The first read
+// still refuses the rename: the filer replaces whatever the name holds then.
+func TestRenameOverAProtectedNameThatEmptiedStaysRefused(t *testing.T) {
+	wfs, fake, _, _ := openLinkTestFile(t)
+	wfs.option.MountMode, wfs.option.MountUid = 0o1777, 0
+	fake.mu.Lock()
+	for _, entry := range []*filer_pb.Entry{
+		{Name: "dest", HardLinkId: []byte("theirs"), HardLinkCounter: 2, Attributes: &filer_pb.FuseAttributes{Inode: 60, FileMode: 0o600, Uid: 999, Gid: 999, Crtime: 3, Mtime: 3, Ctime: 3}},
+		{Name: "new", Chunks: []*filer_pb.FileChunk{linkHandleChunk(50, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600, Uid: 123, Gid: 456, FileSize: 100, Crtime: 5, Mtime: 5, Ctime: 5}},
+	} {
+		fake.store(entry)
+	}
+	fake.mu.Unlock()
+	wfs.inodeToPath.Lookup("/new", 5, false, false, 77, true)
+	lookups := 0
+	fake.onLookup(func(ctx context.Context, name string) {
+		if name != "dest" {
+			return
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if lookups++; lookups == 2 {
+			delete(fake.records, "dest")
+		}
+	})
+	if code := renameFile(wfs, 1, 1, "new", "dest"); code != fuse.EPERM {
+		t.Fatalf("rename new over another user's dest in a sticky directory: %v, want EPERM", code)
+	}
+	if fake.stored("new") == nil {
+		t.Fatal("the refused rename moved new")
+	}
+}

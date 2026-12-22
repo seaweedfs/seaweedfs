@@ -548,7 +548,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// lock, and the count again under it. A name that holds another hard link
 	// by then takes that one's lock, a few times at most: a name that keeps
 	// changing goes on without it, and its count is then not known.
-	linkLocked := false
+	firstEntry, linkLocked := newEntry, false
 	for pass := 0; pass < 3 && len(newEntry.GetHardLinkId()) > 0; pass++ {
 		hlKey := string(newEntry.HardLinkId)
 		lock := wfs.hardLinkLockTable.AcquireLock("rename", hlKey, util.ExclusiveLock)
@@ -570,17 +570,24 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		newEntry = fresh
 	}
 
-	// POSIX: enforce sticky bit on the destination directory when replacing an existing entry.
-	if newEntry != nil {
+	// POSIX: enforce sticky bit on the destination directory when replacing an
+	// existing entry, also the one the name held at the first read: a reread
+	// that finds the name empty does not mean the filer will.
+	if firstEntry != nil || newEntry != nil {
 		if newDirEntry, _, dirCode := wfs.maybeLoadEntry(ctx, newDir); dirCode != fuse.OK {
 			return dirCode
 		} else if newDirEntry != nil && newDirEntry.Attributes != nil {
-			targetUid := uint32(0)
-			if newEntry.Attributes != nil {
-				targetUid = newEntry.Attributes.Uid
-			}
-			if code := checkStickyBit(newDirEntry.Attributes.FileMode, newDirEntry.Attributes.Uid, targetUid, in.Uid); code != fuse.OK {
-				return code
+			for _, target := range []*filer_pb.Entry{firstEntry, newEntry} {
+				if target == nil {
+					continue
+				}
+				targetUid := uint32(0)
+				if target.Attributes != nil {
+					targetUid = target.Attributes.Uid
+				}
+				if code := checkStickyBit(newDirEntry.Attributes.FileMode, newDirEntry.Attributes.Uid, targetUid, in.Uid); code != fuse.OK {
+					return code
+				}
 			}
 		}
 	}
