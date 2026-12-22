@@ -367,6 +367,11 @@ func (fs *FilerServer) finishRename(ctx context.Context, effects *renameEffects,
 	if len(effects.pendingChunkDeletes) > 0 {
 		fs.filer.DeleteChunksNotRecursive(effects.pendingChunkDeletes)
 	}
+	for _, event := range effects.metadataEvents {
+		if event.checkParents {
+			fs.ensureParentsAfterCommit(ctx, event.newEntry, false)
+		}
+	}
 	fs.finishRemoteCopies(ctx, effects.pendingRemoteCopies)
 	applyRemoteCopies(effects.metadataEvents, effects.pendingRemoteCopies)
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
@@ -410,6 +415,9 @@ type metadataEvent struct {
 	// The old entry's remote object is deleted once the rename has committed:
 	// it was copied to the new key, or belonged to an overwritten target.
 	deleteOldRemote bool
+	// The new entry's parents were looked up inside the transaction only
+	// (ensureParentsAfterCommit).
+	checkParents bool
 }
 
 // releaseMetadataEventStamps drops the commit stamps queued events would
@@ -744,7 +752,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		// Peers replay events into their own store, so a new parent only
 		// reaches them through its own create event, published before the move.
 		for _, parent := range createdParents {
-			*metadataEvents = append(*metadataEvents, metadataEvent{newEntry: parent})
+			*metadataEvents = append(*metadataEvents, metadataEvent{newEntry: parent, checkParents: fs.filer.TransactionCovers(ctx, parent.FullPath)})
 		}
 		if createErr != nil {
 			return createErr
@@ -803,6 +811,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		oldEntry:        sourceEntry,
 		newEntry:        newEntry,
 		deleteOldRemote: copiedRemote != nil || deferredCopy,
+		checkParents:    !skipTargetLookup && fs.filer.TransactionCovers(ctx, newPath),
 	})
 	selfEvent := len(*metadataEvents) - 1
 	keepOldRemote := copiedRemote != nil || deferredCopy

@@ -241,6 +241,12 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 		if err != nil {
 			return fmt.Errorf("delete file %s: %w", p, err)
 		}
+		// A store that keeps each bucket apart has dropped what the bucket held.
+		if entry.IsDirectory() && !isRecursive && !(isDeleteCollection && f.Store.CanDropWholeBucket()) {
+			if err = f.keepFolderWrittenTo(ctx, entry); err != nil {
+				return err
+			}
+		}
 	}
 
 	if shouldDeleteChunks && !dropsCollection {
@@ -571,6 +577,48 @@ func (f *Filer) doDeleteEntryMetaAndData(ctx context.Context, entry *Entry, shou
 	}
 
 	return nil
+}
+
+// keepFolderWrittenTo looks at folder again after a delete that found it empty
+// has removed it. The path locks are per filer, so another filer on the same
+// store can have written an entry there between the two steps, and no listing
+// shows an entry whose folder is gone. If the folder holds something now, it is
+// put back as it was, unless the writer has made it again already, and the
+// delete is refused as for any folder that is not empty.
+//
+// A writer looks for the folder after its write (see CreateEntry), so whichever
+// of the two acts second sees what the other did. A folder that cannot be
+// listed stays deleted.
+//
+// The delete's event went out before the removal, so it comes before the event
+// of whoever makes the folder again, here or on another filer.
+func (f *Filer) keepFolderWrittenTo(ctx context.Context, folder *Entry) error {
+	if ctx.Value(storeTransactionKey{}) != nil {
+		// A rename deletes the folder it has moved, or the empty one it is about
+		// to replace.
+		return nil
+	}
+	// The folder is gone, so a caller that hung up does not end this.
+	ctx = WithoutRemoteFetch(context.WithoutCancel(ctx))
+	written := false
+	_, err := f.Store.ListDirectoryPrefixedEntries(ctx, folder.FullPath, "", true, PaginationSize, "", func(entry *Entry) (bool, error) {
+		// the listing before the delete does not count expired entries either
+		written = !listingExpired(entry)
+		return !written, nil
+	})
+	if err != nil {
+		glog.WarningfCtx(ctx, "list folder %s again after its delete: %v", folder.FullPath, err)
+		return nil
+	}
+	if !written {
+		return nil
+	}
+	// no limit on the name: the folder was stored under it
+	err = f.CreateEntry(ctx, folder.ShallowClone(), nil, true, false, nil, false, 0)
+	if err != nil && !errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+		return fmt.Errorf("put back folder %s, written to while it was deleted: %w", folder.FullPath, err)
+	}
+	return fmt.Errorf("%w: %s", ErrNonEmptyFolder, folder.FullPath)
 }
 
 // collectionDeleteTimeout bounds the collection delete a bucket entry's own
