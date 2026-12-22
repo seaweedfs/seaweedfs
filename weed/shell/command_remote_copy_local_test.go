@@ -349,17 +349,19 @@ func TestRemoteCopyLocalFindsTheMountKeyedAsGiven(t *testing.T) {
 	}
 }
 
-// A mount keyed exactly as -dir wins over one keyed with a slash added.
+// A mount keyed exactly as -dir wins over one keyed with more or fewer trailing slashes.
 func TestRemoteCopyLocalPrefersTheMountKeyedExactly(t *testing.T) {
-	remote_storage.RemoteStorageClientMakers["exactmounttest"] = &keyListRemote{keys: []string{"/a/x.txt", "/b/y.txt"}}
+	remote_storage.RemoteStorageClientMakers["exactmounttest"] = &keyListRemote{keys: []string{"/a/x.txt", "/b/y.txt", "/c/z.txt"}}
 	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "exactmounttest") })
 	commandEnv := newRemoteCopyLocalTestEnv(t, "exactmounttest", map[string]*remote_pb.RemoteStorageLocation{
-		"/mnt":  {Name: "exactmounttest", Bucket: "b", Path: "/a"},
-		"/mnt/": {Name: "exactmounttest", Bucket: "b", Path: "/b"},
+		"/mnt":   {Name: "exactmounttest", Bucket: "b", Path: "/a"},
+		"/mnt/":  {Name: "exactmounttest", Bucket: "b", Path: "/b"},
+		"/mnt//": {Name: "exactmounttest", Bucket: "b", Path: "/c"},
 	})
 	for dir, want := range map[string]string{
-		"/mnt":  "DELETE: /mnt/x.txt",
-		"/mnt/": "DELETE: /mnt/y.txt",
+		"/mnt":   "DELETE: /mnt/x.txt",
+		"/mnt/":  "DELETE: /mnt/y.txt",
+		"/mnt//": "DELETE: /mnt/z.txt",
 	} {
 		deletes := remoteCopyLocalDeletes(t, commandEnv, dir)
 		if !reflect.DeepEqual(deletes, []string{want}) {

@@ -91,8 +91,8 @@ func (c *commandRemoteCopyLocal) Do(args []string, commandEnv *CommandEnv, write
 		return fmt.Errorf("need to specify -dir option")
 	}
 	givenDir := *dir
-	// the paths under it are compared without its trailing slash
-	*dir = string(util.NormalizePath(*dir))
+	// the paths under it are compared without its trailing slashes
+	*dir = string(util.NormalizePath(strings.TrimRight(*dir, "/") + "/"))
 
 	// remote.mount keeps a trailing slash of its -dir in the mount key
 	mappings, localMountedDir, remoteStorageMountedLocation, remoteStorageConf, detectErr := detectMountInfo(commandEnv, writer, strings.TrimSuffix(*dir, "/")+"/")
@@ -105,7 +105,7 @@ func (c *commandRemoteCopyLocal) Do(args []string, commandEnv *CommandEnv, write
 	}
 
 	// perform local to remote copy
-	return c.doLocalToRemoteCopy(commandEnv, writer, util.NormalizePath(localMountedDir), remoteStorageMountedLocation, util.FullPath(*dir), remoteStorageConf, *concurrency, *dryRun, *forceUpdate, *deleteExtraneous, fileFilter)
+	return c.doLocalToRemoteCopy(commandEnv, writer, util.NormalizePath(strings.TrimRight(localMountedDir, "/")+"/"), remoteStorageMountedLocation, util.FullPath(*dir), remoteStorageConf, *concurrency, *dryRun, *forceUpdate, *deleteExtraneous, fileFilter)
 }
 
 func (c *commandRemoteCopyLocal) doLocalToRemoteCopy(commandEnv *CommandEnv, writer io.Writer, localMountedDir util.FullPath, remoteMountedLocation *remote_pb.RemoteStorageLocation, dirToCopy util.FullPath, remoteConf *remote_pb.RemoteConf, concurrency int, dryRun bool, forceUpdate bool, deleteExtraneous bool, fileFilter *FileFilter) error {
