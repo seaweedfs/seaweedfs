@@ -1816,7 +1816,7 @@ func (wfs *WFS) followSurvivingLink(fh *FileHandle, owner uint64, removed util.F
 // can have given the name to the file that holds it now, ahead of the event.
 func (wfs *WFS) hardLinkLostName(invalidation meta_cache.EntryInvalidation) {
 	inode, _ := wfs.inodeToPath.GetInode(invalidation.Path)
-	for _, fh := range wfs.fhMap.FindHardLink(invalidation.LiveHardLinkId, inode) {
+	for _, fh := range wfs.fhMap.FindHardLink(invalidation.LiveHardLinkId) {
 		if fh.inode != inode {
 			wfs.refreshLinkedHandle(fh, invalidation.LiveHardLinkId)
 		}
