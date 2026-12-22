@@ -243,7 +243,7 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 		}
 		// A store that keeps each bucket apart has dropped what the bucket held.
 		if entry.IsDirectory() && !isRecursive && !(isDeleteCollection && f.Store.CanDropWholeBucket()) {
-			if err = f.keepFolderWrittenTo(ctx, entry); err != nil {
+			if err = f.keepFolderWrittenTo(ctx, entry, shouldDeleteChunks); err != nil {
 				return err
 			}
 		}
@@ -592,7 +592,7 @@ func (f *Filer) doDeleteEntryMetaAndData(ctx context.Context, entry *Entry, shou
 //
 // The delete's event went out before the removal, so it comes before the event
 // of whoever makes the folder again, here or on another filer.
-func (f *Filer) keepFolderWrittenTo(ctx context.Context, folder *Entry) error {
+func (f *Filer) keepFolderWrittenTo(ctx context.Context, folder *Entry, shouldDeleteChunks bool) error {
 	if ctx.Value(storeTransactionKey{}) != nil {
 		// A rename deletes the folder it has moved, or the empty one it is about
 		// to replace.
@@ -600,22 +600,36 @@ func (f *Filer) keepFolderWrittenTo(ctx context.Context, folder *Entry) error {
 	}
 	// The folder is gone, so a caller that hung up does not end this.
 	ctx = WithoutRemoteFetch(context.WithoutCancel(ctx))
-	written := false
-	_, err := f.Store.ListDirectoryPrefixedEntries(ctx, folder.FullPath, "", true, PaginationSize, "", func(entry *Entry) (bool, error) {
-		// the listing before the delete does not count expired entries either
-		written = !listingExpired(entry)
-		return !written, nil
-	})
-	if err != nil {
-		glog.WarningfCtx(ctx, "list folder %s again after its delete: %v", folder.FullPath, err)
-		return nil
-	}
-	if !written {
-		return nil
+	written, lastFileName := false, ""
+	for !written {
+		count := 0
+		_, err := f.Store.ListDirectoryPrefixedEntries(ctx, folder.FullPath, lastFileName, false, PaginationSize, "", func(entry *Entry) (bool, error) {
+			count++
+			// the stored name: Name() replaces bytes that are not UTF-8
+			_, lastFileName = path.Split(string(entry.FullPath))
+			// the listing before the delete does not count expired entries either
+			written = !listingExpired(entry)
+			return !written, nil
+		})
+		if err != nil {
+			glog.WarningfCtx(ctx, "list folder %s again after its delete: %v", folder.FullPath, err)
+			return nil
+		}
+		if !written && count < PaginationSize {
+			return nil
+		}
 	}
 	// no limit on the name: the folder was stored under it
-	err = f.CreateEntry(ctx, folder.ShallowClone(), nil, true, false, nil, false, 0)
-	if err != nil && !errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+	err := f.CreateEntry(ctx, folder.ShallowClone(), nil, true, false, nil, false, 0)
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+		// Nothing reads the deleted folder's chunks now, unless another delete
+		// of the same folder has put it back.
+		if shouldDeleteChunks && len(folder.GetChunks()) > 0 {
+			if stored, findErr := f.FindEntry(ctx, folder.FullPath); findErr == nil {
+				f.DeleteChunks(ctx, folder.FullPath, DoMinusChunks(folder.GetChunks(), stored.GetChunks()))
+			}
+		}
+	} else if err != nil {
 		return fmt.Errorf("put back folder %s, written to while it was deleted: %w", folder.FullPath, err)
 	}
 	return fmt.Errorf("%w: %s", ErrNonEmptyFolder, folder.FullPath)

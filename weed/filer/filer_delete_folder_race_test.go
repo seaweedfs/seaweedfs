@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -129,16 +130,91 @@ func TestFolderDeleteFailsWhenTheFolderCannotBePutBack(t *testing.T) {
 	require.NotErrorIs(t, err, ErrNonEmptyFolder)
 }
 
-// A listing leaves an expired entry out, so the folder of nothing else is empty.
-func TestFolderDeleteStandsOverAnExpiredEntry(t *testing.T) {
-	f, store := newFilerOnListedStore(t)
-	store.onDeleteEntry = func(util.FullPath) {
-		store.put(t, &Entry{FullPath: racedFolder.Child("x"), Attr: Attr{Mode: 0644, TtlSec: 60, Crtime: time.Now().Add(-time.Hour)}})
+// A listing leaves expired entries out, so a folder of nothing else is empty.
+// A full page of them can have an entry behind it.
+func TestFolderDeleteLooksBehindExpiredEntries(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		expired  int
+		live     bool
+		listings int
+	}{
+		{"an expired entry", 1, false, 2},
+		{"a page of expired entries", PaginationSize, false, 3},
+		{"an entry behind a page of expired ones", PaginationSize, true, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, store := newFilerOnListedStore(t)
+			store.onDeleteEntry = func(util.FullPath) {
+				// not UTF-8, so Name() is not the name to list on from
+				for i := range tc.expired {
+					store.put(t, &Entry{FullPath: racedFolder.Child(fmt.Sprintf("\xff%04d", i)), Attr: Attr{Mode: 0644, TtlSec: 60, Crtime: time.Now().Add(-time.Hour)}})
+				}
+				if tc.live {
+					store.put(t, &Entry{FullPath: racedFolder.Child("\xffx"), Attr: Attr{Mode: 0644}})
+				}
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- deleteRacedFolder(context.Background(), f, false) }()
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the delete lists the same page again")
+			}
+
+			require.Equal(t, tc.listings, store.listings[racedFolder])
+			if tc.live {
+				require.ErrorIs(t, err, ErrNonEmptyFolder)
+				require.NotNil(t, store.getEntry(string(racedFolder)), "the folder of the live entry is gone")
+			} else {
+				require.NoError(t, err)
+				require.Nil(t, store.getEntry(string(racedFolder)))
+			}
+		})
 	}
+}
 
-	require.NoError(t, deleteRacedFolder(context.Background(), f, false))
+// A folder can have chunks of its own. A refused delete frees them if the
+// folder has been made again without them, and not while a folder that was put
+// back reads them.
+func TestRefusedFolderDeleteFreesTheChunksOfAFolderMadeAgain(t *testing.T) {
+	const marker = "3,01637037d6"
+	for _, tc := range []struct {
+		name         string
+		madeAgain    bool // by the writer of the entry
+		putBack      bool // by another delete of the folder
+		deleteChunks bool
+		freed        map[string]bool
+	}{
+		{"made again by the writer", true, false, true, map[string]bool{marker: true}},
+		{"made again by the writer, data to be kept", true, false, false, map[string]bool{}},
+		{"put back by another delete", false, true, true, map[string]bool{}},
+		{"put back by this delete", false, false, true, map[string]bool{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, store := newFilerOnListedStore(t)
+			folder := store.getEntry(string(racedFolder)).ShallowClone()
+			folder.Chunks = []*filer_pb.FileChunk{{FileId: marker, Size: 4}}
+			store.put(t, folder)
+			store.onDeleteEntry = func(util.FullPath) {
+				store.put(t, &Entry{FullPath: racedFolder.Child("x"), Attr: Attr{Mode: 0644}})
+				if tc.madeAgain {
+					store.put(t, &Entry{FullPath: racedFolder, Attr: folder.Attr})
+				}
+				if tc.putBack {
+					store.put(t, folder)
+				}
+			}
 
-	require.Nil(t, store.getEntry(string(racedFolder)))
+			err := f.DeleteEntryMetaAndData(context.Background(), racedFolder, false, false, tc.deleteChunks, false, nil, time.Time{})
+
+			require.ErrorIs(t, err, ErrNonEmptyFolder)
+			require.Equal(t, tc.freed, pendingDeletionIds(f))
+			require.Equal(t, tc.madeAgain, len(store.getEntry(string(racedFolder)).GetChunks()) == 0)
+		})
+	}
 }
 
 // Only a delete that depends on the folder being empty looks again, and not

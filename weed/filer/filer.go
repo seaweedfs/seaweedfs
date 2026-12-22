@@ -1397,7 +1397,7 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 		}
 		delErr := f.doDeleteEntryMetaAndData(f.emptyFolderDeleteContext(ctx, dirPath), dirEntry, false, false, nil)
 		if delErr == nil {
-			delErr = f.keepFolderWrittenTo(ctx, dirEntry)
+			delErr = f.keepFolderWrittenTo(ctx, dirEntry, false)
 		}
 		if delErr == nil {
 			// Successfully deleted, continue checking upwards
