@@ -212,6 +212,13 @@ func answeredFailure(err error) bool {
 	return errors.As(err, &se) && se.StatusCode >= http.StatusBadRequest
 }
 
+// IsUploadAnswered reports whether a failed upload got an answer from the
+// volume server, whatever it said.
+func IsUploadAnswered(err error) bool {
+	var se *uploadStatusError
+	return errors.As(err, &se) && se.StatusCode != 0
+}
+
 // ShouldReassignUpload reports whether an upload error means the client should
 // ask for a fresh volume assignment and retry on another volume.
 //

@@ -101,7 +101,7 @@ func TestReplicatedWriteRefusesWritesWhileTheReplicaIsBehind(t *testing.T) {
 	if !ok {
 		t.Fatal("the replica's report was not recorded")
 	}
-	if until, answered := v.(time.Time), tc.answered.Load().(time.Time); until.Before(answered.Add(time.Minute)) {
+	if until, answered := v.(replicaMark).until, tc.answered.Load().(time.Time); until.Before(answered.Add(time.Minute)) {
 		t.Errorf("behind until %v after the answer, want at least the reported 1m", until.Sub(answered))
 	}
 
@@ -126,7 +126,7 @@ func TestReplicatedWriteRefusesWritesWhileTheReplicaIsBehind(t *testing.T) {
 	// Once the report has ended, writes go through and it is forgotten.
 	tc.excess.Store("")
 	tc.delay.Store(0)
-	replicaQueues.Store(tc.replicaUrl, time.Now().Add(-time.Millisecond))
+	replicaQueues.Store(tc.replicaUrl, replicaMark{until: time.Now().Add(-time.Millisecond)})
 	if err := tc.write(t, 3); err != nil {
 		t.Fatalf("write after the excess passed: %v", err)
 	}
@@ -195,5 +195,89 @@ func TestNoteReplicaQueueKeepsTheLaterReport(t *testing.T) {
 	}
 	if _, ok := replicaQueues.Load(url); ok {
 		t.Error("an ended report must be forgotten")
+	}
+}
+
+// A replica that lets a forward time out counts as behind: client writes are
+// refused before anything is appended. After replicaProbeInterval one write is
+// let through as a probe, and any answer ends it.
+func TestReplicatedWriteProbesAReplicaThatTimedOut(t *testing.T) {
+	defer func(d time.Duration) { replicaRequestTimeout = d }(replicaRequestTimeout)
+	replicaRequestTimeout = 100 * time.Millisecond
+	MarkSilentReplicas(true)
+	t.Cleanup(func() { MarkSilentReplicas(false) })
+	tc := newReplicaQueueTest(t, 34)
+	due := func() {
+		replicaQueues.Store(tc.replicaUrl, replicaMark{until: time.Now().Add(-time.Millisecond), silent: true})
+	}
+
+	tc.delay.Store(int64(300 * time.Millisecond))
+	if err := tc.write(t, 1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("write to a silent replica = %v, want a deadline", err)
+	}
+	sent, stored := tc.writes.Load(), tc.fileCount(t)
+	var behind *ReplicaQueueError
+	if err := tc.write(t, 2); !errors.As(err, &behind) || behind.Wait <= 0 || behind.Wait > replicaProbeInterval {
+		t.Fatalf("next write = %v, want it refused for at most %v", err, replicaProbeInterval)
+	}
+	if tc.writes.Load() != sent || tc.fileCount(t) != stored {
+		t.Error("a refused write must not be forwarded or stored")
+	}
+
+	// A probe that times out leaves the replica marked for the next interval.
+	due()
+	if err := tc.write(t, 3); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("probe = %v, want a deadline", err)
+	}
+	if err := tc.write(t, 4); !errors.As(err, &behind) {
+		t.Fatalf("write after a failed probe = %v, want it refused", err)
+	}
+
+	// A probe that is answered ends it.
+	tc.delay.Store(0)
+	due()
+	for id := uint64(5); id <= 6; id++ {
+		if err := tc.write(t, id); err != nil {
+			t.Fatalf("write %d after the replica answered: %v", id, err)
+		}
+	}
+	if _, ok := replicaQueues.Load(tc.replicaUrl); ok {
+		t.Error("an answer must clear the mark")
+	}
+}
+
+// Without -uploadQueueTime a timed-out forward changes nothing for the next
+// write.
+func TestReplicatedWriteDoesNotMarkSilentReplicasByDefault(t *testing.T) {
+	defer func(d time.Duration) { replicaRequestTimeout = d }(replicaRequestTimeout)
+	replicaRequestTimeout = 100 * time.Millisecond
+	tc := newReplicaQueueTest(t, 35)
+	tc.delay.Store(int64(300 * time.Millisecond))
+	if err := tc.write(t, 1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("write = %v, want a deadline", err)
+	}
+	tc.delay.Store(0)
+	if err := tc.write(t, 2); err != nil {
+		t.Fatalf("next write: %v", err)
+	}
+}
+
+func TestClaimReplicaProbeLetsOneWriteThrough(t *testing.T) {
+	const url = "replica-probe-test:8080"
+	t.Cleanup(func() { replicaQueues.Delete(url) })
+	now := time.Now()
+	if got := claimReplicaProbe(url, now); got != 0 {
+		t.Errorf("unmarked replica: wait %v, want 0", got)
+	}
+	replicaQueues.Store(url, replicaMark{until: now, silent: true})
+	if got := claimReplicaProbe(url, now); got != 0 {
+		t.Errorf("first write: wait %v, want it to be the probe", got)
+	}
+	if got := claimReplicaProbe(url, now); got != replicaProbeInterval {
+		t.Errorf("second write: wait %v, want %v", got, replicaProbeInterval)
+	}
+	noteReplicaAnswer(url)
+	if got := replicaQueueWait(url, now); got != 0 {
+		t.Errorf("after an answer: wait %v, want 0", got)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
@@ -244,6 +245,7 @@ func (vs *VolumeServer) clientUploadWait() time.Duration {
 // setting it on a slow server alone protects that server. 0 disables the
 // limit and the reports. Call it before the server takes requests.
 func (vs *VolumeServer) SetUploadQueueTime(d time.Duration) {
+	topology.MarkSilentReplicas(d > 0)
 	if d <= 0 {
 		vs.uploadPace = nil
 		return

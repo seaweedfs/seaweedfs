@@ -25,10 +25,13 @@ const uploadRetryAfterMax = 30 * time.Second
 // uploadPace measures how fast a volume server finishes the uploads it holds
 // and, from that, how long the uploads it holds now will take (-uploadQueueTime).
 //
-// The rate is sampled only in windows where the server had a backlog all
-// along: it never ran out of uploads, and still held at least as much as the
-// window finished (backlogNeeded). Such a window finished uploads as fast as
-// the server can, not as fast as clients happened to send. Charges are the
+// The rate is sampled in windows where the server had a backlog all along: it
+// never ran out of uploads, and still held at least as much as the window
+// finished. Such a window finished uploads as fast as the server can, not as
+// fast as clients happened to send. A window without a backlog proves only
+// that the server is at least that fast, so it counts when it raises the rate:
+// after a stall, admission keeps too little held for a backlog, and without
+// those windows the low rate would go on refusing uploads. Charges are the
 // unit on both sides (what is held and what was finished), so an upload of
 // unknown length counts the same in both.
 //
@@ -65,8 +68,9 @@ func (p *uploadPace) finished(now time.Time, charged, inFlight int64) {
 	if elapsed < uploadPaceWindow {
 		return
 	}
-	if !p.idle && inFlight >= p.backlogNeeded(elapsed) {
-		sample := float64(p.windowBytes) / elapsed.Seconds()
+	sample := float64(p.windowBytes) / elapsed.Seconds()
+	backlog := !p.idle && inFlight >= p.backlogNeeded(elapsed)
+	if backlog || (p.rate > 0 && sample > p.rate) {
 		if p.rate == 0 {
 			p.rate = sample
 		} else {

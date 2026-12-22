@@ -93,6 +93,26 @@ func TestUploadPaceFollowsASlowerDisk(t *testing.T) {
 	require.InDelta(t, 100, p.rate, 1)
 }
 
+// After a stall the low rate keeps too little held for a backlog. Windows that
+// finish more than the rate says still raise it, and slower ones without a
+// backlog do not lower it.
+func TestUploadPaceRecoversAfterAStallWithoutABacklog(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	p := &uploadPace{target: 10 * time.Second}
+	p.finished(t0, 0, 1000)
+	p.finished(t0.Add(2*time.Second), 20, 1000) // 10 B/s
+	require.InDelta(t, 10, p.rate, 0.001)
+	require.False(t, p.admits(50, 100))
+	for i := 2; i < 12; i++ {
+		p.finished(t0.Add(time.Duration(2*i)*time.Second), 400, 0) // 200 B/s, ran empty
+	}
+	require.InDelta(t, 200, p.rate, 15)
+	require.True(t, p.admits(50, 100))
+	recovered := p.rate
+	p.finished(t0.Add(24*time.Second), 20, 0)
+	require.Equal(t, recovered, p.rate)
+}
+
 // With a target shorter than the window, admission keeps less held than a
 // window finishes. A window still counts when the server held at least what
 // it finished in the target's time, so a disk that slowed down is followed.
