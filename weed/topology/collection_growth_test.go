@@ -573,4 +573,12 @@ func TestGrowQueuedInAnEmptiedCollectionFollowsItsSuccessor(t *testing.T) {
 	if got, fenced := topo.GrowRequestLayout(option); fenced || got != successor {
 		t.Errorf("a grow queued in the emptied collection: fenced=%v, successor's layout=%v", fenced, got == successor)
 	}
+	_, finish, _ := topo.FenceGrowth("bucket")
+	finish(true)
+	if _, err := NewDefaultVolumeGrowth().GrowByCountAndType(nil, 1, option, topo); err == nil || !strings.Contains(err.Error(), "being deleted") {
+		t.Errorf("a grow that followed the successor ran after the successor's delete: %v", err)
+	}
+	if _, found := topo.FindCollection("bucket"); found {
+		t.Error("a grow that followed the successor published it again after its delete")
+	}
 }
