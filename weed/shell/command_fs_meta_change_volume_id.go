@@ -137,11 +137,11 @@ func readMappingFromFile(filename string, mapping map[needle.VolumeId]needle.Vol
 			println("unrecognized line:", line)
 			continue
 		}
-		x, errX := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 64)
+		x, errX := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
 		if errX != nil {
 			return errX
 		}
-		y, errY := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 64)
+		y, errY := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 32)
 		if errY != nil {
 			return errY
 		}

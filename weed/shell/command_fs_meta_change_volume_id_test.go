@@ -53,6 +53,7 @@ func TestFsMetaChangeVolumeIdReportsFailures(t *testing.T) {
 		{name: "applied", mapping: mappingFile("1 => 11\n2 => 12\n"), updated: []string{"a", "b"}},
 		{name: "missing mapping file", mapping: "-mapping=" + filepath.Join(t.TempDir(), "none"), wantErr: "failed to open file"},
 		{name: "bad line in the mapping file", mapping: mappingFile("1 => 11\n2 => 12x\n"), wantErr: `parsing "12x"`},
+		{name: "volume id above 32 bits", mapping: mappingFile("4294967297 => 11\n"), wantErr: `parsing "4294967297"`},
 		{name: "refused update", mapping: mappingFile("1 => 11\n2 => 12\n"), refused: "a", wantErr: "failed to update 1 entries", updated: []string{"b"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
