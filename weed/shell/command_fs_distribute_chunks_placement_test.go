@@ -89,10 +89,11 @@ func TestFsDistributeChunksKeepsVolumePlacement(t *testing.T) {
 			chunk := &filer_pb.FileChunk{FileId: "3,0100000001", Size: 4}
 			manifest := &filer_pb.FileChunk{FileId: "3,0200000001", Size: 4, IsChunkManifest: true}
 
+			manifestRequest := manifestAssignRequest(volumes, []*filer_pb.FileChunk{chunk, manifest})
 			moved, err := executeChunkMoves(commandEnv, io.Discard, []chunkMove{{chunk: chunk, fromNode: "a", toNode: "b"}}, volumes)
 			require.NoError(t, err)
 			require.Equal(t, 1, moved)
-			_, err = newShellSaveAsChunk(commandEnv, manifestAssignRequest(volumes, []*filer_pb.FileChunk{chunk, manifest}))(strings.NewReader("manifest"), "", 0, 0, 0)
+			_, err = newShellSaveAsChunk(commandEnv, manifestRequest)(strings.NewReader("manifest"), "", 0, 0, 0)
 			require.NoError(t, err)
 
 			require.Len(t, master.assigns, 2)
@@ -113,16 +114,22 @@ func TestManifestAssignRequestTtl(t *testing.T) {
 	}
 	for _, tt := range []struct {
 		name      string
+		data      []string
 		manifests []string
 		want      string
 	}{
-		{"one manifest", []string{"3,01"}, "1d"},
-		{"the same ttl", []string{"3,01", "4,01"}, "1d"},
-		{"another ttl", []string{"3,01", "5,01", "4,01"}, ""},
-		{"no ttl first", []string{"6,01", "3,01"}, ""},
+		{"one manifest", []string{"4,02"}, []string{"3,01"}, "1d"},
+		{"the same ttl", []string{"4,02", "3,02"}, []string{"3,01", "4,01"}, "1d"},
+		{"another ttl", []string{"3,02"}, []string{"3,01", "5,01", "4,01"}, ""},
+		{"no ttl first", []string{"3,02"}, []string{"6,01", "3,01"}, ""},
+		{"a data chunk without ttl", []string{"3,02", "6,02"}, []string{"3,01"}, ""},
+		{"a data chunk on an unknown volume", []string{"3,02", "7,02"}, []string{"3,01"}, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			chunks := []*filer_pb.FileChunk{{FileId: "6,02"}}
+			var chunks []*filer_pb.FileChunk
+			for _, fid := range tt.data {
+				chunks = append(chunks, &filer_pb.FileChunk{FileId: fid + "00000001"})
+			}
 			for _, fid := range tt.manifests {
 				chunks = append(chunks, &filer_pb.FileChunk{FileId: fid + "00000001", IsChunkManifest: true})
 			}

@@ -187,6 +187,12 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 		readFids[chunk.GetFileIdString()] = true
 	}
 
+	// a moved chunk may land on a volume that volumeInfoMap does not have
+	var manifestRequest *operation.VolumeAssignRequest
+	if hadManifest {
+		manifestRequest = manifestAssignRequest(volumeInfoMap, slices.Concat(entry.Chunks, chunks))
+	}
+
 	movedCount, err := executeChunkMoves(commandEnv, writer, moves, volumeInfoMap)
 	if err != nil {
 		return err
@@ -205,7 +211,7 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 			}
 			deleteOrphanedNeedles(commandEnv, util.FullPath(path), blobs, true)
 		}
-		saveAsChunk := newShellSaveAsChunk(commandEnv, manifestAssignRequest(volumeInfoMap, entry.Chunks))
+		saveAsChunk := newShellSaveAsChunk(commandEnv, manifestRequest)
 		remanifested, manErr := filer.MaybeManifestize(saveAsChunk, dropSaved, chunks)
 		if manErr != nil {
 			fmt.Fprintf(writer, "WARNING: re-manifestize failed: %v. Writing flat chunk list.\n", manErr)
@@ -847,20 +853,22 @@ func assignRequestLike(volumeInfoMap map[uint32]*master_pb.VolumeInformationMess
 	return request
 }
 
-// manifestAssignRequest is for the manifests that replace those in chunks. A new
-// one may list chunks of several old ones, so with different TTLs it gets none:
-// it must not expire before a chunk that it lists.
+// manifestAssignRequest is for the manifests that replace those in chunks, which
+// are the manifests and the data chunks of a file. A new one may list any of the
+// data chunks, so with different TTLs it gets none: it must not expire before a
+// chunk that it lists.
 func manifestAssignRequest(volumeInfoMap map[uint32]*master_pb.VolumeInformationMessage, chunks []*filer_pb.FileChunk) *operation.VolumeAssignRequest {
 	var request *operation.VolumeAssignRequest
+	ttls := make(map[string]bool)
 	for _, chunk := range chunks {
-		if !chunk.IsChunkManifest {
-			continue
-		}
-		if like := assignRequestLike(volumeInfoMap, chunk); request == nil {
+		like := assignRequestLike(volumeInfoMap, chunk)
+		ttls[like.Ttl] = true
+		if request == nil && chunk.IsChunkManifest {
 			request = like
-		} else if request.Ttl != like.Ttl {
-			request.Ttl = ""
 		}
+	}
+	if len(ttls) > 1 {
+		request.Ttl = ""
 	}
 	return request
 }
