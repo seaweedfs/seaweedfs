@@ -367,6 +367,24 @@ func TestAssignQueuesNoGrowthForACollectionBeingDeleted(t *testing.T) {
 	}
 }
 
+func TestGrowQueuedByAnAssignStaysOutOfARecreatedCollection(t *testing.T) {
+	topo := NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	option := &VolumeGrowOption{Collection: "bucket", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, DiskType: types.HardDriveType}
+	vl := topo.GetVolumeLayout("bucket", rp, needle.EMPTY_TTL, types.HardDriveType)
+	if _, _, _, shouldGrow, _ := topo.PickForWrite(1, option, vl, 0); !shouldGrow {
+		t.Fatal("a pick from an empty layout queued no growth")
+	}
+
+	_, finish, _ := topo.FenceGrowth("bucket")
+	finish(true)
+	topo.GetVolumeLayout("bucket", rp, needle.EMPTY_TTL, types.HardDriveType)
+
+	if _, err := NewDefaultVolumeGrowth().GrowByCountAndType(nil, 1, option, topo); err == nil || !strings.Contains(err.Error(), "being deleted") {
+		t.Errorf("grow the assign queued before the delete ran in the recreated collection: %v", err)
+	}
+}
+
 func TestFailedGrowListsNoCollection(t *testing.T) {
 	topo := NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
 	rp, _ := super_block.NewReplicaPlacementFromString("000")

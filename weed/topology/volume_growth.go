@@ -155,9 +155,12 @@ func (vg *VolumeGrowth) AutomaticGrowByType(option *VolumeGrowOption, grpcDialOp
 	return result, err
 }
 func (vg *VolumeGrowth) GrowByCountAndType(grpcDialOption grpc.DialOption, targetCount uint32, option *VolumeGrowOption, topo *Topology) (result []*master_pb.VolumeLocation, err error) {
-	// Taken before waiting for the lock: a delete that lands while this request
-	// waits behind another grow stops it as well.
-	collection := topo.getOrCreateCollection(option.Collection)
+	// Taken before waiting for the lock, or by the assign that queued this
+	// request: a delete that lands in between stops it as well.
+	collection := option.collection
+	if collection == nil {
+		collection = topo.getOrCreateCollection(option.Collection)
+	}
 	vg.accessLock.Lock()
 	defer vg.accessLock.Unlock()
 
