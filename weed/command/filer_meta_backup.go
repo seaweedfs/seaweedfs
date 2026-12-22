@@ -308,6 +308,11 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 
 	store := metaBackup.store
 
+	prefix := *metaBackup.filerDirectory
+	if !strings.HasSuffix(prefix, "/") {
+		prefix = prefix + "/"
+	}
+
 	eachEntryFunc := func(resp *filer_pb.SubscribeMetadataResponse) error {
 
 		ctx := context.Background()
@@ -317,16 +322,17 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 			return nil
 		}
 
-		// Compute exclusion for both old and new paths
+		// Compute exclusion for both old and new paths. A rename also carries
+		// the side outside filerDir, which is not part of the backup.
 		var oldPathExcluded, newPathExcluded bool
 		var oldPath, newPath string
 		if message.OldEntry != nil {
 			oldPath = string(util.FullPath(resp.Directory).Child(message.OldEntry.Name))
-			oldPathExcluded = !metaBackup.shouldInclude(oldPath)
+			oldPathExcluded = !strings.HasPrefix(oldPath, prefix) || !metaBackup.shouldInclude(oldPath)
 		}
 		if message.NewEntry != nil {
 			newPath = string(util.FullPath(message.NewParentPath).Child(message.NewEntry.Name))
-			newPathExcluded = !metaBackup.shouldInclude(newPath)
+			newPathExcluded = !strings.HasPrefix(newPath, prefix) || !metaBackup.shouldInclude(newPath)
 		}
 
 		if filer_pb.IsCreate(resp) {
@@ -373,10 +379,6 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 
 	metaBackup.clientEpoch++
 
-	prefix := *metaBackup.filerDirectory
-	if !strings.HasSuffix(prefix, "/") {
-		prefix = prefix + "/"
-	}
 	metadataFollowOption := &pb.MetadataFollowOption{
 		ClientName:             "meta_backup",
 		ClientId:               metaBackup.clientId,
