@@ -11,7 +11,9 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -446,6 +448,22 @@ func (s *remountTestServer) VolumeUnmount(context.Context, *volume_server_pb.Vol
 func (s *remountTestServer) VolumeMount(context.Context, *volume_server_pb.VolumeMountRequest) (*volume_server_pb.VolumeMountResponse, error) {
 	s.mounted = s.mountErr == nil
 	return &volume_server_pb.VolumeMountResponse{}, s.mountErr
+}
+
+func TestTierDownloadFailsWhenTheVolumeServerIsUnreachable(t *testing.T) {
+	// a port that was just freed, so the dial is refused
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := lis.Addr().(*net.TCPAddr).Port
+	lis.Close()
+
+	dial := grpc.WithTransportCredentials(insecure.NewCredentials())
+	err = downloadDatFromRemoteTier(dial, io.Discard, needle.VolumeId(7), "c", pb.NewServerAddress("127.0.0.1", port, port), false, 0)
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("want the call's Unavailable error, got %v", err)
+	}
 }
 
 func TestRemountVolumeDoesNotLeaveItUnmountedSilently(t *testing.T) {
