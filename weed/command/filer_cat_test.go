@@ -61,6 +61,16 @@ func TestRunFilerCat(t *testing.T) {
 		Attributes:  &filer_pb.FuseAttributes{FileSize: 6},
 		RemoteEntry: &filer_pb.RemoteEntry{StorageName: "s", RemoteSize: 6},
 	}
+	// replaced while the filer was asked to cache it
+	longer := &filer_pb.Entry{
+		Name:       "f",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 12},
+		Chunks: []*filer_pb.FileChunk{
+			{FileId: "3,01deadbeef", Size: 6, ModifiedTsNs: 1},
+			{FileId: "3,02deadbeef", Offset: 6, Size: 6, ModifiedTsNs: 1},
+		},
+	}
+	sameSize := &filer_pb.Entry{Name: "f", Content: []byte("abcdef"), Attributes: &filer_pb.FuseAttributes{FileSize: 6}}
 	inline := func(size uint64) *filer_pb.Entry {
 		return &filer_pb.Entry{Name: "f", Content: []byte("abc"), Attributes: &filer_pb.FuseAttributes{FileSize: size}}
 	}
@@ -77,6 +87,9 @@ func TestRunFilerCat(t *testing.T) {
 		{name: "inline content grown later", entry: inline(6), want: "abc\x00\x00\x00"},
 		{name: "remote file not cached", entry: remoteOnly, cached: chunked, want: "chunk!"},
 		{name: "remote file that cannot be cached", entry: remoteOnly, wantFailure: true},
+		{name: "remote file answered uncached", entry: remoteOnly, cached: remoteOnly, wantFailure: true},
+		{name: "remote file replaced by a longer one", entry: remoteOnly, cached: longer, want: "chunk!chunk!"},
+		{name: "remote file replaced by inline content", entry: remoteOnly, cached: sameSize, want: "abcdef"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var listener net.Listener
