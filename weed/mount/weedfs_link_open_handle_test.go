@@ -38,6 +38,13 @@ type hardLinkFiler struct {
 	// beforeCreate, when set, runs once as the next create arrives, under the
 	// lock: another client's change that lands just before it.
 	beforeCreate func()
+	// beforeUpdate, when set, runs as each update arrives, under the lock.
+	beforeUpdate func()
+	// loseUpdateAnswer has the next update stored without its answer reaching
+	// the mount.
+	loseUpdateAnswer bool
+	// updates, creates and lookups count the requests that arrived.
+	updates, creates, lookups int
 	// lookupEntered, when set, runs as a lookup of the name arrives, before
 	// it takes the store's lock.
 	lookupEntered func(ctx context.Context, name string)
@@ -101,6 +108,7 @@ func (s *hardLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.Lo
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.lookups++
 	if s.deleted && r.Name == s.failName && s.failLookups > 0 {
 		s.failLookups--
 		return nil, status.Error(codes.Internal, "store read failed")
@@ -115,6 +123,7 @@ func (s *hardLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.Lo
 func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.creates++
 	if before := s.beforeCreate; before != nil {
 		s.beforeCreate = nil
 		before()
@@ -137,6 +146,10 @@ func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 func (s *hardLinkFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.updates++
+	if s.beforeUpdate != nil {
+		s.beforeUpdate()
+	}
 	current := s.resolve(r.Entry.Name)
 	if current == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
@@ -145,6 +158,10 @@ func (s *hardLinkFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntry
 		return nil, status.Error(codes.FailedPrecondition, filer_pb.ErrPreconditionFailed.Error())
 	}
 	stored := s.store(r.Entry)
+	if s.loseUpdateAnswer {
+		s.loseUpdateAnswer = false
+		return nil, status.Error(codes.Unavailable, "connection lost")
+	}
 	return &filer_pb.UpdateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 		Directory:         r.Directory,
 		TsNs:              stored.CommitTsNs,
