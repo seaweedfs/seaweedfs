@@ -444,3 +444,86 @@ func TestVersionIdConditionalDeleteGuardsOnOwner(t *testing.T) {
 		})
 	}
 }
+
+func batchDelete(t *testing.T, s3a *S3ApiServer, key, versionId string) DeleteObjectsResponse {
+	t.Helper()
+	body, err := xml.Marshal(DeleteObjectsRequest{Objects: []ObjectIdentifier{{Key: key, VersionId: versionId}}})
+	require.NoError(t, err)
+	r := httptest.NewRequest(http.MethodPost, "/b?delete", strings.NewReader(string(body)))
+	w := httptest.NewRecorder()
+	s3a.DeleteMultipleObjectsHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b"}))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var response DeleteObjectsResponse
+	require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &response), w.Body.String())
+	return response
+}
+
+// A bucket that never had versioning holds the current object only, which a
+// version id other than "null" does not name.
+func TestBatchDeleteByVersionIdWithoutVersioning(t *testing.T) {
+	for _, tc := range []struct {
+		name, versionId string
+		wantDeleted     bool
+	}{
+		{"a version id", "67127da8ee8502364d1a8a3dc0e500e4", false},
+		{"the null version", "null", true},
+		{"no version id", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+			f.put("/buckets/b", &filer_pb.Entry{Name: "k", Attributes: &filer_pb.FuseAttributes{Mtime: 784111777}})
+			s3a := newPutTestServer(t, startFakeFiler(t, f))
+			s3a.iam = &IdentityAccessManagement{}
+
+			response := batchDelete(t, s3a, "k", tc.versionId)
+			if tc.wantDeleted {
+				require.Empty(t, response.Errors)
+				require.Len(t, response.DeletedObjects, 1)
+				require.Nil(t, f.entries["/buckets/b"]["k"])
+				return
+			}
+			require.NotNil(t, f.entries["/buckets/b"]["k"], "the current object was deleted")
+			require.Empty(t, response.DeletedObjects)
+			require.Len(t, response.Errors, 1)
+			require.Equal(t, "InvalidArgument", response.Errors[0].Code)
+			require.Equal(t, "k", response.Errors[0].Key)
+			require.Equal(t, tc.versionId, response.Errors[0].VersionId)
+		})
+	}
+}
+
+// The answer names a delete marker that was removed twice, as the version it was
+// and as the marker. One that was created is named as the marker only.
+func TestBatchDeleteNamesTheDeleteMarker(t *testing.T) {
+	const object, marker = "67127da8ee8502364d1a8a3dc0e500e4", "67127da000000000000000000000000a"
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	f.put("/buckets/b", &filer_pb.Entry{Name: "k.versions", IsDirectory: true, Extended: map[string][]byte{
+		s3_constants.ExtLatestVersionIdKey:       []byte(marker),
+		s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + marker),
+	}})
+	for id, isMarker := range map[string]string{object: "false", marker: "true"} {
+		f.put("/buckets/b/k.versions", &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{Mtime: 784111777}, Extended: map[string][]byte{
+			s3_constants.ExtVersionIdKey:    []byte(id),
+			s3_constants.ExtDeleteMarkerKey: []byte(isMarker),
+		}})
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+
+	removed := batchDelete(t, s3a, "k", marker)
+	require.Empty(t, removed.Errors)
+	require.Equal(t, []ObjectIdentifier{{Key: "k", VersionId: marker, DeleteMarker: true, DeleteMarkerVersionId: marker}}, removed.DeletedObjects)
+	require.Nil(t, f.entries["/buckets/b/k.versions"]["v_"+marker])
+
+	created := batchDelete(t, s3a, "k", "")
+	require.Empty(t, created.Errors)
+	require.Len(t, created.DeletedObjects, 1)
+	require.True(t, created.DeletedObjects[0].DeleteMarker)
+	require.NotEmpty(t, created.DeletedObjects[0].DeleteMarkerVersionId)
+	require.Empty(t, created.DeletedObjects[0].VersionId)
+
+	version := batchDelete(t, s3a, "k", object)
+	require.Empty(t, version.Errors)
+	require.Equal(t, []ObjectIdentifier{{Key: "k", VersionId: object}}, version.DeletedObjects)
+}
