@@ -282,9 +282,12 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 				wfs.applyInMemoryDirMtime(&entryOut.Attr, inode)
 			}
 			// Taken only once the entry is really in the sink, so one that did not
-			// fit leaves no reference behind. The fallback covers a racing Forget.
-			if takesLookupRef && !wfs.inodeToPath.IncrementNlookup(inode) {
-				wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, entry.Inode, true)
+			// fit leaves no reference behind. The fallback covers a racing Forget:
+			// the listed entry takes no name, and the reference counts only while
+			// the name still leads to the inode this reply carries.
+			if takesLookupRef && !wfs.inodeToPath.IncrementNlookup(inode) &&
+				wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, entry.Inode, false) == inode {
+				wfs.inodeToPath.IncrementNlookup(inode)
 			}
 		}
 		if len(sentNames) == 0 {
