@@ -92,6 +92,10 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		glog.Errorf("write %s: %v", fh.FullPath(), err)
 		return 0, fuse.EIO
 	}
+	// The cache may have installed a newer entry of the file, encrypted since.
+	if entry.sseType() != filer_pb.SSEType_NONE {
+		return 0, fuse.ENOTSUP
+	}
 	// After the cache, whose chunks carry the filer's time.
 	writeNow := time.Now()
 	tsNs := fh.writeTsNs(writeNow.UnixNano())

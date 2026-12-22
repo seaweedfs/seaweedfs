@@ -19,12 +19,13 @@ import (
 // remoteCachePeer holds a file that is only in remote storage until the
 // mount has the filer cache it. The remote object is object, or
 // inlineTestContent when that is empty. The filer's clock is clockAhead
-// ahead of the mount's.
+// ahead of the mount's. The cached chunk is encrypted with sseType.
 type remoteCachePeer struct {
 	*g6ConditionalPeer
 	caches     int
 	object     string
 	clockAhead time.Duration
+	sseType    filer_pb.SSEType
 }
 
 func (s *remoteCachePeer) CacheRemoteObjectToLocalCluster(_ context.Context, r *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
@@ -36,7 +37,7 @@ func (s *remoteCachePeer) CacheRemoteObjectToLocalCluster(_ context.Context, r *
 		if object == "" {
 			object = inlineTestContent
 		}
-		chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 1, Cookie: 1}, Size: uint64(len(object)), ModifiedTsNs: time.Now().Add(s.clockAhead).UnixNano()}
+		chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 1, Cookie: 1}, Size: uint64(len(object)), ModifiedTsNs: time.Now().Add(s.clockAhead).UnixNano(), SseType: s.sseType}
 		s.blobs[chunk.GetFileIdString()] = []byte(object)
 		s.entry.Chunks = []*filer_pb.FileChunk{chunk}
 		s.clock = max(max(s.clock, s.entry.CommitTsNs), 10000) + 1
@@ -273,5 +274,20 @@ func TestTruncateWithoutAHandleDoesNotCutAFileThatTookTheRemoteOnlyName(t *testi
 	defer peer.mu.Unlock()
 	if !proto.Equal(peer.entry, replacement) {
 		t.Fatalf("the file that took the name became %v", peer.entry)
+	}
+}
+
+// The filer's entry was encrypted after the handle took its view: a write
+// buffered after the cache put plain bytes among the ciphertext.
+func TestWriteRefusesAnObjectTheCacheShowsEncrypted(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	peer.mu.Lock()
+	peer.sseType = filer_pb.SSEType_SSE_S3
+	peer.mu.Unlock()
+	if _, code := w.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: 3, Size: 2}, []byte("AB")); code != fuse.ENOTSUP {
+		t.Fatalf("write into an encrypted object: %v, want ENOTSUP", code)
+	}
+	if fh := w.GetHandle(FileHandleId(handle)); fh.dirtyPages.HasWrites() {
+		t.Fatal("the write was buffered into the encrypted object")
 	}
 }
