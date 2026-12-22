@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -40,8 +41,20 @@ const (
 // setting off nested paths, so a false from an older version is dropped to unset.
 const FilerConfVersion = 2
 
+// A live FilerConf publishes whole tries on reload. Build or edit rules only
+// on a private configuration, never on one being read by the filer.
 type FilerConf struct {
-	rules ptrie.Trie[*filer_pb.FilerConf_PathConf]
+	rules *atomic.Pointer[StorageRules]
+}
+
+// StorageRules is a read-only view of one generation of filer.conf.
+type StorageRules struct {
+	trie ptrie.Trie[*filer_pb.FilerConf_PathConf]
+}
+
+// Snapshot keeps related lookups on the same rules across filer reloads.
+func (fc *FilerConf) Snapshot() StorageRules {
+	return *fc.rules.Load()
 }
 
 func ReadFilerConf(filerGrpcAddress pb.ServerAddress, grpcDialOption grpc.DialOption, masterClient *wdclient.MasterClient, tokenSource ...security.FilerTokenSource) (*FilerConf, error) {
@@ -86,10 +99,13 @@ func ReadFilerConfFromFilers(filerGrpcAddresses []pb.ServerAddress, grpcDialOpti
 }
 
 func NewFilerConf() (fc *FilerConf) {
-	fc = &FilerConf{
-		rules: ptrie.New[*filer_pb.FilerConf_PathConf](),
-	}
-	return fc
+	return &FilerConf{rules: newStorageRules(ptrie.New[*filer_pb.FilerConf_PathConf]())}
+}
+
+func newStorageRules(trie ptrie.Trie[*filer_pb.FilerConf_PathConf]) *atomic.Pointer[StorageRules] {
+	rules := new(atomic.Pointer[StorageRules])
+	rules.Store(&StorageRules{trie})
+	return rules
 }
 
 func (fc *FilerConf) loadFromFiler(filer *Filer) (err error) {
@@ -150,11 +166,11 @@ func (fc *FilerConf) doLoadConf(conf *filer_pb.FilerConf) (err error) {
 }
 
 func (fc *FilerConf) GetLocationConf(locationPrefix string) (locConf *filer_pb.FilerConf_PathConf, found bool) {
-	return fc.rules.Get([]byte(locationPrefix))
+	return fc.Snapshot().trie.Get([]byte(locationPrefix))
 }
 
 func (fc *FilerConf) SetLocationConf(locConf *filer_pb.FilerConf_PathConf) (err error) {
-	err = fc.rules.Put([]byte(locConf.LocationPrefix), locConf)
+	err = fc.Snapshot().trie.Put([]byte(locConf.LocationPrefix), locConf)
 	if err != nil {
 		glog.Errorf("put location prefix: %v", err)
 	}
@@ -162,12 +178,13 @@ func (fc *FilerConf) SetLocationConf(locConf *filer_pb.FilerConf_PathConf) (err 
 }
 
 func (fc *FilerConf) AddLocationConf(locConf *filer_pb.FilerConf_PathConf) (err error) {
-	existingConf, found := fc.rules.Get([]byte(locConf.LocationPrefix))
+	rules := fc.Snapshot()
+	existingConf, found := rules.trie.Get([]byte(locConf.LocationPrefix))
 	if found {
 		mergePathConf(existingConf, locConf)
 		locConf = existingConf
 	}
-	err = fc.rules.Put([]byte(locConf.LocationPrefix), locConf)
+	err = rules.trie.Put([]byte(locConf.LocationPrefix), locConf)
 	if err != nil {
 		glog.Errorf("put location prefix: %v", err)
 	}
@@ -176,7 +193,7 @@ func (fc *FilerConf) AddLocationConf(locConf *filer_pb.FilerConf_PathConf) (err 
 
 func (fc *FilerConf) DeleteLocationConf(locationPrefix string) {
 	rules := ptrie.New[*filer_pb.FilerConf_PathConf]()
-	fc.rules.Walk(func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
+	fc.Snapshot().trie.Walk(func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
 		if string(key) == locationPrefix {
 			return true
 		}
@@ -184,7 +201,8 @@ func (fc *FilerConf) DeleteLocationConf(locationPrefix string) {
 		_ = rules.Put(key, value)
 		return true
 	})
-	fc.rules = rules
+	// Replace only the trie here, not the one held by a shallow copy.
+	fc.rules = newStorageRules(rules)
 }
 
 // ReadFilerConfFromClient reads filer.conf through filerClient, streaming it
@@ -221,7 +239,14 @@ func (fc *FilerConf) WormEnforced(path string, enforcedAtTsNs int64) bool {
 	if enforcedAtTsNs == 0 {
 		return false
 	}
-	rule := fc.MatchStorageRule(path)
+	return fc.Snapshot().WormEnforced(path, enforcedAtTsNs)
+}
+
+func (rules StorageRules) WormEnforced(path string, enforcedAtTsNs int64) bool {
+	if enforcedAtTsNs == 0 {
+		return false
+	}
+	rule := rules.MatchStorageRule(path)
 	if !rule.GetWorm() {
 		return false
 	}
@@ -233,11 +258,15 @@ func (fc *FilerConf) WormEnforced(path string, enforcedAtTsNs int64) bool {
 
 // IntersectsWorm reports whether a WORM rule covers dir or anything below it.
 func (fc *FilerConf) IntersectsWorm(dir string) bool {
+	return fc.Snapshot().IntersectsWorm(dir)
+}
+
+func (rules StorageRules) IntersectsWorm(dir string) bool {
 	prefix := strings.TrimRight(dir, "/") + "/"
-	if fc.MatchStorageRule(prefix).GetWorm() {
+	if rules.MatchStorageRule(prefix).GetWorm() {
 		return true
 	}
-	for _, rule := range fc.ToProto().Locations {
+	for _, rule := range rules.toProto().Locations {
 		if rule.GetWorm() && strings.HasPrefix(rule.LocationPrefix, prefix) {
 			return true
 		}
@@ -249,7 +278,11 @@ func (fc *FilerConf) IntersectsWorm(dir string) bool {
 // Callers must NOT mutate the returned value
 var emptyPathConf = &filer_pb.FilerConf_PathConf{}
 
-func (fc *FilerConf) MatchStorageRule(path string) (pathConf *filer_pb.FilerConf_PathConf) {
+func (fc *FilerConf) MatchStorageRule(path string) *filer_pb.FilerConf_PathConf {
+	return fc.Snapshot().MatchStorageRule(path)
+}
+
+func (rules StorageRules) MatchStorageRule(path string) (pathConf *filer_pb.FilerConf_PathConf) {
 	// Convert once to avoid allocation in multi-match case
 	pathBytes := []byte(path)
 
@@ -258,7 +291,7 @@ func (fc *FilerConf) MatchStorageRule(path string) (pathConf *filer_pb.FilerConf
 	var firstMatch *filer_pb.FilerConf_PathConf
 	matchCount := 0
 
-	fc.rules.MatchPrefix(pathBytes, func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
+	rules.trie.MatchPrefix(pathBytes, func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
 		matchCount++
 		if matchCount == 1 {
 			firstMatch = value
@@ -280,7 +313,7 @@ func (fc *FilerConf) MatchStorageRule(path string) (pathConf *filer_pb.FilerConf
 
 	// Multiple rules match - need to merge (allocate new)
 	pathConf = &filer_pb.FilerConf_PathConf{}
-	fc.rules.MatchPrefix(pathBytes, func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
+	rules.trie.MatchPrefix(pathBytes, func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
 		mergePathConf(pathConf, value)
 		return true
 	})
@@ -558,7 +591,7 @@ func isLifecycleOwnedPathConf(c *filer_pb.FilerConf_PathConf) bool {
 
 func (fc *FilerConf) GetCollectionTtls(collection string) (ttls map[string]string) {
 	ttls = make(map[string]string)
-	fc.rules.Walk(func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
+	fc.Snapshot().trie.Walk(func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
 		if value.Collection == collection {
 			ttls[value.LocationPrefix] = value.GetTtl()
 		}
@@ -603,8 +636,12 @@ func mergePathConf(a, b *filer_pb.FilerConf_PathConf) {
 }
 
 func (fc *FilerConf) ToProto() *filer_pb.FilerConf {
+	return fc.Snapshot().toProto()
+}
+
+func (rules StorageRules) toProto() *filer_pb.FilerConf {
 	m := &filer_pb.FilerConf{Version: FilerConfVersion}
-	fc.rules.Walk(func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
+	rules.trie.Walk(func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
 		m.Locations = append(m.Locations, value)
 		return true
 	})

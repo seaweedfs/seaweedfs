@@ -127,3 +127,13 @@ func TestFilerConfConcurrentLookup(t *testing.T) {
 	}
 	<-done
 }
+
+func TestFilerConfFirstReload(t *testing.T) {
+	for _, initial := range []*FilerConf{nil, {}} {
+		f := &Filer{FilerConf: initial}
+		f.reloadFilerConfiguration(&filer_pb.Entry{Content: []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`)})
+		if f.FilerConf == nil || !f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+			t.Error("missing fsync rule after first reload")
+		}
+	}
+}
