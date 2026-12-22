@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -52,7 +53,9 @@ func TestRunDownload(t *testing.T) {
 			vid, _, _ := strings.Cut(tc.fid, ",")
 			operation.InvalidateVolumeIdLocationCache(vid)
 			t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache(vid) })
+			var requests atomic.Int32
 			volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
 				require.Equal(t, tc.fid, path.Base(r.URL.Path))
 				w.WriteHeader(tc.status)
 				w.Write([]byte(tc.body))
@@ -78,6 +81,7 @@ func TestRunDownload(t *testing.T) {
 			commandExitStatus = 0
 
 			runDownload(cmdDownload, []string{tc.fid})
+			require.Equal(t, int32(1), requests.Load(), "volume server requests")
 
 			got, err := os.ReadFile(file)
 			require.NoError(t, err)
