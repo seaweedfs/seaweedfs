@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,11 +24,14 @@ import (
 // removal, when the delete is about to list the folder again.
 
 // listedStore is hookedStore counting how often each folder is listed. A
-// listing past the first can be made to fail.
+// listing past the first can be made to fail, and a lookup of racedFolder past
+// the first that finds it after such a listing.
 type listedStore struct {
 	*hookedStore
 	listings  map[util.FullPath]int
 	relistErr error
+	refound   int
+	refindErr error
 }
 
 func (s *listedStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc ListEachEntryFunc) (string, error) {
@@ -34,6 +40,16 @@ func (s *listedStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath 
 		return "", s.relistErr
 	}
 	return s.hookedStore.ListDirectoryPrefixedEntries(ctx, dirPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
+}
+
+func (s *listedStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
+	entry, err := s.hookedStore.FindEntry(ctx, p)
+	if err == nil && p == racedFolder && s.listings[p] > 1 {
+		if s.refound++; s.refound > 1 && s.refindErr != nil {
+			return nil, s.refindErr
+		}
+	}
+	return entry, err
 }
 
 // listedBucketStore drops a deleted bucket whole, as wholeBucketStore does.
@@ -222,6 +238,64 @@ func TestRefusedFolderDeleteFreesTheChunksOfAFolderMadeAgain(t *testing.T) {
 			require.Equal(t, tc.madeAgain, len(store.getEntry(string(racedFolder)).GetChunks()) == 0)
 		})
 	}
+}
+
+// The chunks stay too where a rule keeps them, and where nothing tells whether
+// the folder that was made again still holds them.
+func TestRefusedFolderDeleteLeavesChunksItMayNotFree(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setUp func(t *testing.T, f *Filer, store *listedStore)
+	}{
+		{"a rule keeps chunks", func(t *testing.T, f *Filer, _ *listedStore) {
+			require.NoError(t, f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/data", DisableChunkDeletion: true}))
+		}},
+		{"the folder cannot be read", func(_ *testing.T, _ *Filer, store *listedStore) {
+			store.refindErr = errors.New("store unavailable")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, store := newFilerOnListedStore(t)
+			tc.setUp(t, f, store)
+			folder := store.getEntry(string(racedFolder)).ShallowClone()
+			folder.Chunks = []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 4}}
+			store.put(t, folder)
+			store.onDeleteEntry = func(util.FullPath) {
+				store.put(t, &Entry{FullPath: racedFolder.Child("x"), Attr: Attr{Mode: 0644}})
+				store.put(t, &Entry{FullPath: racedFolder, Attr: folder.Attr})
+			}
+
+			require.ErrorIs(t, deleteRacedFolder(context.Background(), f, false), ErrNonEmptyFolder)
+
+			require.Empty(t, pendingDeletionIds(f))
+		})
+	}
+}
+
+// An append can have made the folder again with the deleted one's chunks behind
+// a manifest. Those stay, and one the stored folder does not reach is freed.
+func TestRefusedFolderDeleteKeepsTheChunksBehindAManifest(t *testing.T) {
+	const listed, dropped = "3,01637037d6", "4,02637037d6"
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: []*filer_pb.FileChunk{{FileId: listed, Size: 4}}})
+	require.NoError(t, err)
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(manifest)
+	}))
+	t.Cleanup(volume.Close)
+	f, store := newFilerWithMaster(t, &lookupOnlyMaster{volumeUrl: strings.TrimPrefix(volume.URL, "http://")})
+	put := func(entry *Entry) { require.NoError(t, store.InsertEntry(context.Background(), entry)) }
+	folderOf := func(chunks ...*filer_pb.FileChunk) *Entry {
+		return &Entry{FullPath: racedFolder, Attr: Attr{Mode: os.ModeDir | 0700, Inode: 110}, Chunks: chunks}
+	}
+	put(folderOf(&filer_pb.FileChunk{FileId: listed, Size: 4}, &filer_pb.FileChunk{FileId: dropped, Offset: 4, Size: 4}))
+	store.onDeleteEntry = func(util.FullPath) {
+		put(&Entry{FullPath: racedFolder.Child("x"), Attr: Attr{Mode: 0644}})
+		put(folderOf(&filer_pb.FileChunk{FileId: "5,03637037d6", Size: 4, IsChunkManifest: true}))
+	}
+
+	require.ErrorIs(t, deleteRacedFolder(context.Background(), f, false), ErrNonEmptyFolder)
+
+	require.Equal(t, map[string]bool{dropped: true}, pendingDeletionIds(f))
 }
 
 // Only a delete that depends on the folder being empty looks again, and not
