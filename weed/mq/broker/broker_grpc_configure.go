@@ -21,10 +21,6 @@ import (
 // It generates an assignments based on existing allocations,
 // and then assign the partitions to the brokers.
 func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.ConfigureTopicRequest) (resp *mq_pb.ConfigureTopicResponse, err error) {
-	// Each partition takes a range of the ring, so the ring bounds the count.
-	if request.PartitionCount < 1 || request.PartitionCount > pub_balancer.MaxPartitionCount {
-		return nil, status.Errorf(codes.InvalidArgument, "partition count %d is not between 1 and %d", request.PartitionCount, pub_balancer.MaxPartitionCount)
-	}
 	if !b.isLockOwner() {
 		proxyErr := b.withBalancerClient(func(client mq_pb.SeaweedMessagingClient) error {
 			resp, err = client.ConfigureTopic(ctx, request)
@@ -199,6 +195,12 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 
 		glog.V(0).Infof("updated topic %s (assignments=%v schema=%v retention=%v table=%v)", request.Topic, repaired, schemaChanged, retentionChanged, tableChanged)
 		return resp, replaced, nil
+	}
+
+	// Each partition takes a range of the ring, so the ring bounds the count.
+	// Only a new layout is checked: an update keeping a stored count still saves.
+	if request.PartitionCount < 1 || request.PartitionCount > pub_balancer.MaxPartitionCount {
+		return nil, nil, status.Errorf(codes.InvalidArgument, "partition count %d is not between 1 and %d", request.PartitionCount, pub_balancer.MaxPartitionCount)
 	}
 
 	// Capture the prior retention before we overwrite resp so partition-count
