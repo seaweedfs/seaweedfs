@@ -6,10 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 func newTestFileFilter(include, exclude string) *FileFilter {
@@ -308,16 +310,28 @@ func TestRemoteCopyLocalDeletesTheMarkerOfAMissingDir(t *testing.T) {
 	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "keylisttest") })
 	filerServer := newFsDuTestFilerServer()
 	filerServer.addDir("/mnt/dir")
+	for name, message := range map[string]proto.Message{
+		filer.REMOTE_STORAGE_MOUNT_FILE: &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{
+			"/mnt": {Name: "keylisttest", Bucket: "b", Path: "/"},
+		}},
+		"keylisttest" + filer.REMOTE_STORAGE_CONF_SUFFIX: &remote_pb.RemoteConf{Name: "keylisttest", Type: "keylisttest"},
+	} {
+		content, err := proto.Marshal(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		filerServer.addEntry(filer.DirectoryEtcRemote, &filer_pb.Entry{Name: name, Content: content})
+	}
 	commandEnv := newFsDuTestCommandEnv(t, filerServer)
 
 	for dir, want := range map[string][]string{
-		"/mnt/dir":  nil,
-		"/mnt/gone": {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
+		"/mnt/dir":   nil,
+		"/mnt/dir/":  nil,
+		"/mnt/gone":  {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
+		"/mnt/gone/": {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
 	} {
 		var out strings.Builder
-		c := &commandRemoteCopyLocal{}
-		err := c.doLocalToRemoteCopy(commandEnv, &out, "/mnt", &remote_pb.RemoteStorageLocation{Name: "r", Bucket: "b", Path: "/"}, util.FullPath(dir), &remote_pb.RemoteConf{Name: "r", Type: "keylisttest"}, 1, true, false, true, newTestFileFilter("", ""))
-		if err != nil {
+		if err := (&commandRemoteCopyLocal{}).Do([]string{"-dir=" + dir, "-delete", "-dryRun"}, commandEnv, &out); err != nil {
 			t.Fatal(err)
 		}
 		var deletes []string

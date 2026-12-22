@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -90,6 +91,8 @@ func (c *commandRemoteCopyLocal) Do(args []string, commandEnv *CommandEnv, write
 	if *dir == "" {
 		return fmt.Errorf("need to specify -dir option")
 	}
+	// the paths under it are compared without its trailing slash
+	*dir = path.Clean(*dir)
 
 	mappings, localMountedDir, remoteStorageMountedLocation, remoteStorageConf, detectErr := detectMountInfo(commandEnv, writer, *dir)
 	if detectErr != nil {
