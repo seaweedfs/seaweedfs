@@ -8,6 +8,7 @@ import (
 	"io"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -401,4 +402,109 @@ func TestKvRecordsGoToTheirOwnTable(t *testing.T) {
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)
 	}
+}
+
+type upsertGen struct{ kvTableGen }
+
+func (upsertGen) GetSqlUpdate(table string, key RowKey, meta []byte) (string, []interface{}) {
+	return "UPDATE kv " + table, append([]interface{}{meta}, key.Args()...)
+}
+
+// A write whose insert the database refused is stored only where the update
+// that follows finds a row with the key. MySQL counts a row that held the
+// value before as not updated.
+func TestKvPutReportsARefusedInsert(t *testing.T) {
+	refused := errors.New("the table 'filemeta' is full")
+	for _, tc := range []struct {
+		name    string
+		updated int64
+		held    []byte
+		wantErr error
+	}{
+		{name: "the row has another value", updated: 1},
+		{name: "the row has this value", held: []byte("record")},
+		{name: "no row", wantErr: refused},
+		{name: "another filer wrote the row since", held: []byte("other"), wantErr: refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.ExpectExec("INSERT kv").WillReturnError(refused)
+			mock.ExpectExec("UPDATE kv").WillReturnResult(sqlmock.NewResult(0, tc.updated))
+			if tc.updated == 0 {
+				rows := sqlmock.NewRows([]string{"meta"})
+				if tc.held != nil {
+					rows.AddRow(tc.held)
+				}
+				mock.ExpectQuery("SELECT kv").WillReturnRows(rows)
+			}
+			store := &AbstractSqlStore{SqlGenerator: upsertGen{}, DB: db}
+			if err := store.KvPut(context.Background(), []byte("hard-link-id"), []byte("record")); !errors.Is(err, tc.wantErr) {
+				t.Errorf("KvPut = %v, want %v", err, tc.wantErr)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// A deadlock or lock wait timeout is no duplicate key: outside a transaction
+// the insert runs again, as an entry's does. Inside one there is nothing left
+// to run it in, and an update would commit on its own.
+func TestKvPutRunsAnInsertRefusedForALockAgain(t *testing.T) {
+	deadlock := errors.New("deadlock found when trying to get lock")
+	newStore := func(db *sql.DB) *AbstractSqlStore {
+		return &AbstractSqlStore{
+			SqlGenerator:           upsertGen{},
+			DB:                     db,
+			RetryableErrorCallback: func(err error) bool { return errors.Is(err, deadlock) },
+		}
+	}
+
+	t.Run("outside a transaction", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.ExpectExec("INSERT kv").WillReturnError(deadlock)
+			mock.ExpectExec("INSERT kv").WillReturnResult(sqlmock.NewResult(0, 1))
+			if err := newStore(db).KvPut(context.Background(), []byte("hard-link-id"), []byte("record")); err != nil {
+				t.Errorf("KvPut: %v", err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	})
+
+	t.Run("inside a transaction", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		mock.ExpectBegin()
+		mock.ExpectExec("INSERT kv").WillReturnError(deadlock)
+		mock.ExpectRollback()
+		store := newStore(db)
+		ctx, err := store.BeginTransaction(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.KvPut(ctx, []byte("hard-link-id"), []byte("record")); !errors.Is(err, deadlock) {
+			t.Errorf("KvPut = %v, want %v", err, deadlock)
+		}
+		if err := store.RollbackTransaction(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Error(err)
+		}
+	})
 }

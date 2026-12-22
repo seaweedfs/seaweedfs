@@ -1,11 +1,11 @@
 package abstract_sql
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
 	"fmt"
-	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -55,32 +55,46 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 		}
 		return nil
 	}
-	sqlText, args := gen.GetSqlInsert(table, rowKey, value)
-	_, err = db.ExecContext(ctx, sqlText, args...)
-	if err == nil {
-		return
+	put := func() error {
+		sqlText, args := gen.GetSqlInsert(table, rowKey, value)
+		_, insertErr := db.ExecContext(ctx, sqlText, args...)
+		if insertErr == nil {
+			return nil
+		}
+		if store.RetryableErrorCallback != nil && store.RetryableErrorCallback(insertErr) {
+			// Not a duplicate key, and a deadlock has ended the transaction the
+			// update would run in.
+			return fmt.Errorf("kv insert: %w", insertErr)
+		}
+
+		// Whether the insert failed for a duplicate key is not read from the
+		// error, which can be in a different language: the update tells.
+		glog.V(1).InfofCtx(ctx, "kv insert falls back to update: %s", insertErr)
+
+		sqlText, args = gen.GetSqlUpdate(table, rowKey, value)
+		res, err := db.ExecContext(ctx, sqlText, args...)
+		if err != nil {
+			return fmt.Errorf("kv upsert: %w", err)
+		}
+		updated, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("kv upsert no rows affected: %s", err)
+		}
+		if updated > 0 {
+			return nil
+		}
+		// No row has the key, so nothing is stored, unless the row held this
+		// value already: MySQL does not count that one.
+		if held, err := store.KvGet(ctx, key); err == nil && bytes.Equal(held, value) {
+			return nil
+		}
+		return fmt.Errorf("kv insert: %w", insertErr)
 	}
 
-	if !strings.Contains(strings.ToLower(err.Error()), "duplicate") {
-		// return fmt.Errorf("kv insert: %s", err)
-		// skip this since the error can be in a different language
+	if store.RetryableErrorCallback != nil && ctx.Value("tx") == nil {
+		return util.RetryUntil("KvPut", put, store.RetryableErrorCallback)
 	}
-
-	// now the insert failed possibly due to duplication constraints
-	glog.V(1).InfofCtx(ctx, "kv insert falls back to update: %s", err)
-
-	sqlText, args = gen.GetSqlUpdate(table, rowKey, value)
-	res, err := db.ExecContext(ctx, sqlText, args...)
-	if err != nil {
-		return fmt.Errorf("kv upsert: %w", err)
-	}
-
-	_, err = res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("kv upsert no rows affected: %s", err)
-	}
-	return nil
-
+	return put()
 }
 
 func (store *AbstractSqlStore) KvGet(ctx context.Context, key []byte) (value []byte, err error) {
