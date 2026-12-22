@@ -840,16 +840,20 @@ func (vc *versionCollector) processExplicitDirectory(entryPath string, entry *fi
 	}
 
 	vc.recordKey(directoryKey)
-	size := int64(filer.FileSize(entry))
+	body := entry
+	if !isDirectoryMarkerEntry(entry) {
+		body = bareDirectoryView(entry)
+	}
+	size := int64(filer.FileSize(body))
 	if size == 0 {
-		size = int64(len(entry.Content))
+		size = int64(len(body.Content))
 	}
 	versionEntry := &VersionEntry{
 		Key:          directoryKey,
 		VersionId:    "null",
 		IsLatest:     true,
 		LastModified: time.Unix(entry.Attributes.Mtime, 0),
-		ETag:         vc.s3a.getObjectETag(entry),
+		ETag:         vc.s3a.getObjectETag(body),
 		Size:         size,
 		Owner:        vc.s3a.getObjectOwnerFromEntry(entry),
 		StorageClass: StorageClass(vc.s3a.getStorageClassFromExtended(entry.Extended)),
