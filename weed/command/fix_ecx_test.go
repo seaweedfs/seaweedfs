@@ -424,3 +424,47 @@ func TestFixEcxFromShardsInDirBadName(t *testing.T) {
 		t.Fatalf("exit status = %d, want 1", got)
 	}
 }
+
+// TestFixEcxFromShardsVifWriteFails: the .ecx is published only after the
+// .vif, so a run that cannot write the .vif leaves the volume for the next.
+func TestFixEcxFromShardsVifWriteFails(t *testing.T) {
+	oldData, oldParity := *fixEcDataShards, *fixEcParityShards
+	*fixEcDataShards, *fixEcParityShards = 0, 0
+	*fixIgnoreError = true
+	t.Cleanup(func() {
+		*fixIgnoreError = false
+		*fixEcDataShards, *fixEcParityShards = oldData, oldParity
+	})
+
+	dir := t.TempDir()
+	base, canonical, _, _ := buildAndEncodeTestEcVolume(t, dir, "5", 12, 200)
+	for _, ext := range []string{".ecx", ".ecj", ".idx", ".dat", ".vif"} {
+		if err := os.Remove(base + ext); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	// an empty stub describes no layout, and SaveVolumeInfo refuses to replace it
+	if err := os.WriteFile(base+".vif", nil, 0444); err != nil {
+		t.Fatal(err)
+	}
+
+	doFixEcxFromShards(dir, "5", "", 5)
+	if _, err := os.Stat(base + ".ecx"); !os.IsNotExist(err) {
+		t.Fatalf(".ecx published without its .vif: %v", err)
+	}
+
+	if err := os.Chmod(base+".vif", 0644); err != nil {
+		t.Fatal(err)
+	}
+	doFixEcxFromShards(dir, "5", "", 5)
+	recovered, err := os.ReadFile(base + ".ecx")
+	if err != nil {
+		t.Fatalf(".ecx not rebuilt on the second run: %v", err)
+	}
+	if !bytes.Equal(canonical, recovered) {
+		t.Fatalf(".ecx mismatch: canonical %d bytes, recovered %d bytes", len(canonical), len(recovered))
+	}
+	if _, _, found, err := volume_info.MaybeLoadVolumeInfo(base + ".vif"); err != nil || !found {
+		t.Fatalf(".vif not written: found=%v err=%v", found, err)
+	}
+}

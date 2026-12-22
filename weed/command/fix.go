@@ -689,10 +689,6 @@ func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int6
 			os.Remove(ecxName + "." + candidates[i].name)
 		}
 	}
-	if err := os.Rename(ecxName+"."+candidates[bestIdx].name, ecxName); err != nil {
-		fail(fmt.Errorf("volume %d: publish %s: %w", volumeId, ecxName, err))
-		return
-	}
 	if blockSize < 0 {
 		if candidates[bestIdx].name == "uniform" {
 			blockSize = shardSize
@@ -701,12 +697,13 @@ func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int6
 		}
 		glog.Infof("volume %d: %s layout indexes %d needles over %d bytes; keeping it", volumeId, candidates[bestIdx].name, bestNeedles, realDatSize)
 	}
-	glog.Infof("volume %d: wrote %s from %d data shards", volumeId, ecxName, dataShards)
 
 	// Regenerate the .vif when it is missing OR unusable (an empty stub, or one
 	// with no EC config): the layout just recovered by the dual scan is the only
 	// record of it, and leaving the stub in place would mount the volume as
-	// legacy on the next start and serve the wrong offsets.
+	// legacy on the next start and serve the wrong offsets. It goes first: a
+	// published .ecx makes the next run skip the volume.
+	candidateEcx := ecxName + "." + candidates[bestIdx].name
 	if !vifUsable {
 		size := datFileSize
 		if size <= 0 {
@@ -716,6 +713,7 @@ func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int6
 		// the same check and fails closed, so an unvalidated write here would
 		// trade a recoverable volume for one that can no longer be opened.
 		if bsErr := erasure_coding.ValidateBlockSize(blockSize); bsErr != nil {
+			os.Remove(candidateEcx)
 			fail(fmt.Errorf("volume %d: refusing to write %s: %w", volumeId, vifName, bsErr))
 			return
 		}
@@ -729,11 +727,17 @@ func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int6
 			},
 		}
 		if err := volume_info.SaveVolumeInfo(vifName, volumeInfo); err != nil {
+			os.Remove(candidateEcx)
 			fail(fmt.Errorf("volume %d: write %s: %w", volumeId, vifName, err))
 			return
 		}
 		glog.Infof("volume %d: wrote %s (version %d, datFileSize %d, ec %d+%d)", volumeId, vifName, version, size, dataShards, parityShards)
 	}
+	if err := os.Rename(candidateEcx, ecxName); err != nil {
+		fail(fmt.Errorf("volume %d: publish %s: %w", volumeId, ecxName, err))
+		return
+	}
+	glog.Infof("volume %d: wrote %s from %d data shards", volumeId, ecxName, dataShards)
 }
 
 // writeEcxFromDat scans a (reconstructed) .dat and writes an ascending-sorted
