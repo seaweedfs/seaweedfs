@@ -477,12 +477,7 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	// link/00.t asserts this after `unlink n0` leaves n1/n2 behind.
 	var sharedInode uint64
 	if isHardLink {
-		sharedInode = entry.Attributes.Inode
-		if sharedInode == 0 {
-			if resolved, found := wfs.inodeToPath.GetInode(entryFullPath); found {
-				sharedInode = resolved
-			}
-		}
+		sharedInode = markedInode
 	}
 
 	wfs.inodeToPath.RemovePath(entryFullPath, nil)

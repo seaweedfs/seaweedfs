@@ -519,6 +519,33 @@ func TestHardLinkWithTheInodeNumberOfAnOpenFile(t *testing.T) {
 	}
 }
 
+// Removing one name of a hard link kept off an open file's inode number brings
+// its other names the new link count, not the open file's.
+func TestUnlinkOfAHardLinkOnItsLinkIdInode(t *testing.T) {
+	wfs, fake, _, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	fake.mu.Lock()
+	for _, name := range []string{"other", "second"} {
+		fake.store(&filer_pb.Entry{Name: name, HardLinkId: []byte("another file's link"), HardLinkCounter: 2,
+			Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600, Uid: 1000, Gid: 20, Crtime: 2, Mtime: 2, Ctime: 2}})
+	}
+	fake.mu.Unlock()
+	wfs.inodeToPath.MarkChildrenCached("/")
+	for _, name := range []string{"tmp", "final", "other", "second"} {
+		if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored(name)), 0); err != nil {
+			t.Fatalf("cache %s: %v", name, err)
+		}
+	}
+	if own := lookupInRoot(t, wfs, "other"); own == inode || lookupInRoot(t, wfs, "second") != own {
+		t.Fatalf("the names of the other file are not on an inode of their own")
+	}
+	unlinkInRoot(t, wfs, "other")
+	second, _, err := wfs.metaCache.FindEntry(context.Background(), "/second")
+	if err != nil || second.HardLinkCounter != 1 {
+		t.Fatalf("the remaining name: %+v, %v; want one link", second, err)
+	}
+}
+
 // The kernel forgets a listed name's inode, and the open file storing its
 // number closes, while the listing replies: the listing enters the name again,
 // and the reply carries the inode it counted.
