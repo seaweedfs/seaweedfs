@@ -782,6 +782,12 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 	inlineVersion := versionFile("67127da8ee8502364d1a8a3dc0e500e5", false)
 	inlineVersion.Content = []byte("xyz")
 	inlineVersion.Attributes.FileSize = 3
+	// the same, reached through the latest-version file name
+	pointedVersion := versionFile("67127da8ee8502364d1a8a3dc0e500e6", false)
+	pointedVersion.Content = []byte("xyz")
+	pointedVersion.Attributes.FileSize = 3
+	pointed := versionedDir("pointed", "67127da8ee8502364d1a8a3dc0e500e6")
+	pointed.Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte(pointedVersion.Name)
 	s3a := metadataTestServer(t, map[string][]*filer_pb.Entry{
 		"/buckets": {{Name: "test", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}},
 		"/buckets/test": {
@@ -793,6 +799,7 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 			versionedDir("inline", "67127da8ee8502364d1a8a3dc0e500e5"),
 			{Name: "multipart", Chunks: chunks(8, 4, 8), Attributes: &filer_pb.FuseAttributes{FileSize: 20},
 				Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("0123-2")}},
+			pointed,
 			{Name: "put", Chunks: chunks(8, 4), Attributes: &filer_pb.FuseAttributes{FileSize: 12, Md5: []byte{0xab, 0xcd}}},
 			// the remote data of a remote-only directory is the object "remote", not "remote/"
 			{Name: "remote", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileSize: 7},
@@ -800,6 +807,7 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 			versionedDir("versioned", "67127da8ee8502364d1a8a3dc0e500e4"),
 		},
 		"/buckets/test/inline" + s3_constants.VersionsFolder:    {inlineVersion},
+		"/buckets/test/pointed" + s3_constants.VersionsFolder:   {pointedVersion},
 		"/buckets/test/versioned" + s3_constants.VersionsFolder: {version},
 	})
 	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: s3_constants.VersioningEnabled})
@@ -809,6 +817,7 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 		"empty":     {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
 		"inline":    {`"d16fb36f0911f878998c136191af705e"`, 3},
 		"multipart": {`"0123-2"`, 20},
+		"pointed":   {`"d16fb36f0911f878998c136191af705e"`, 3},
 		"put":       {`"abcd"`, 12},
 		"remote/":   {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
 		"versioned": {`"abcd"`, 12},
