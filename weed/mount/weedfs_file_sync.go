@@ -1052,6 +1052,10 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	if !sameContentFile(stored, base) {
 		return nil, false
 	}
+	// The filer uncached the object the handle's chunks were laid over.
+	if stored.IsInRemoteOnly() && !base.IsInRemoteOnly() {
+		return nil, false
+	}
 	merged := proto.Clone(stored).(*filer_pb.Entry)
 	merged.Name = sent.Name
 	if !bytes.Equal(local.Content, base.Content) {

@@ -5,6 +5,7 @@ package mount
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -173,6 +174,32 @@ func TestTruncateWithoutAHandleRefusesAnObjectUncachedBeforeTheSave(t *testing.T
 	defer peer.mu.Unlock()
 	if !peer.entry.IsInRemoteOnly() || peer.entry.GetAttributes().GetFileSize() != uint64(len(inlineTestContent)) {
 		t.Fatalf("the remote-only entry became %v", peer.entry)
+	}
+}
+
+// The filer uncached the object after the write's cache: a merging flush
+// published the write's chunk alone, and the rest of the file read as zeros.
+func TestFlushRefusesAnObjectUncachedAfterTheWrite(t *testing.T) {
+	for _, merge := range []bool{false, true} {
+		t.Run(fmt.Sprintf("merge=%v", merge), func(t *testing.T) {
+			w, handle, peer := openRemoteOnlyFile(t)
+			w.option.ConcurrentWriteMerge = merge
+			writeInlineFile(t, w, handle, 3, "AB")
+			peer.mu.Lock()
+			peer.entry.Chunks = nil
+			peer.clock++
+			peer.entry.CommitTsNs = peer.clock
+			uncached := proto.Clone(peer.entry).(*filer_pb.Entry)
+			peer.mu.Unlock()
+			if code := w.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle}); code == fuse.OK {
+				t.Fatal("the write was published over the uncached object")
+			}
+			peer.mu.Lock()
+			defer peer.mu.Unlock()
+			if !proto.Equal(peer.entry, uncached) {
+				t.Fatalf("the uncached entry became %v", peer.entry)
+			}
+		})
 	}
 }
 
