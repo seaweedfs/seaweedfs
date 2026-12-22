@@ -232,7 +232,7 @@ func (s *IamGrpcServer) deleteUserAndReferences(ctx context.Context, username st
 	}
 	removed, err := s.removeUserReferences(ctx, username)
 	if err != nil {
-		return fmt.Errorf("user %s has no record any more, delete it again to finish the cleanup: %w", username, err)
+		return fmt.Errorf("user %s has no record any more, delete it again before reusing the name to finish the cleanup: %w", username, err)
 	}
 	if removed {
 		return nil
