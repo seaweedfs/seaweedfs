@@ -35,19 +35,20 @@ import (
 // This handles the Docker networking issue where internal IPs aren't reachable by external clients
 func (h *Handler) GetAdvertisedAddress(gatewayAddr string) (string, int) {
 	host, port := "localhost", 9093
+	if _, gatewayPort, err := net.SplitHostPort(gatewayAddr); err == nil {
+		if parsed, err := strconv.Atoi(gatewayPort); err == nil {
+			port = parsed
+		}
+	}
 
 	// First, check for environment variable override
 	if advertisedHost := os.Getenv("KAFKA_ADVERTISED_HOST"); advertisedHost != "" {
 		host = advertisedHost
 		glog.V(2).Infof("Using KAFKA_ADVERTISED_HOST: %s", advertisedHost)
 	} else if gatewayAddr != "" {
-		// Try to parse the gateway address to extract hostname and port
-		parsedHost, gatewayPort, err := net.SplitHostPort(gatewayAddr)
+		// Try to parse the gateway address to extract hostname
+		parsedHost, _, err := net.SplitHostPort(gatewayAddr)
 		if err == nil {
-			// Successfully parsed host:port
-			if gatewayPortInt, err := strconv.Atoi(gatewayPort); err == nil {
-				port = gatewayPortInt
-			}
 			// Use the parsed host if it's not 0.0.0.0 or empty
 			if parsedHost != "" && parsedHost != "0.0.0.0" {
 				host = parsedHost

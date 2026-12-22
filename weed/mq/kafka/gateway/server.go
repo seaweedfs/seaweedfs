@@ -88,7 +88,11 @@ func NewServer(opts Options) *Server {
 		clientHost = "127.0.0.1:9092" // Default Kafka port
 	}
 
-	handler, err = protocol.NewSeaweedMQBrokerHandler(opts.Masters, opts.FilerGroup, clientHost)
+	if opts.DefaultPartitions > 0 {
+		handler, err = protocol.NewSeaweedMQBrokerHandlerWithDefaults(opts.Masters, opts.FilerGroup, clientHost, opts.DefaultPartitions)
+	} else {
+		handler, err = protocol.NewSeaweedMQBrokerHandler(opts.Masters, opts.FilerGroup, clientHost)
+	}
 	if err != nil {
 		glog.Fatalf("Failed to create SeaweedMQ handler with masters %s: %v", opts.Masters, err)
 	}
