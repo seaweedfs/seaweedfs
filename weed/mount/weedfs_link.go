@@ -583,8 +583,8 @@ func (wfs *WFS) syncHardLinkSiblings(ctx context.Context, inode uint64, authorit
 		// not left stale, but claim only the version its content already
 		// holds — a newer in-flight event still lands and corrects it,
 		// while a replayed older delete stays fenced instead of removing
-		// a live link.
-		if !bytes.Equal(sibling.HardLinkId, authoritativeEntry.HardLinkId) {
+		// a live link. A count not known leaves it to that event.
+		if !bytes.Equal(sibling.HardLinkId, authoritativeEntry.HardLinkId) || authoritativeEntry.HardLinkCounter < 1 {
 			continue
 		}
 		sibling.HardLinkCounter = authoritativeEntry.HardLinkCounter

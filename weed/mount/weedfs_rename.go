@@ -547,7 +547,8 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// Replacing a hard link lowers its count, as Unlink does: take the same
 	// lock, and the count again under it. A name that holds another hard link
 	// by then takes that one's lock, a few times at most: a name that keeps
-	// changing goes on without it.
+	// changing goes on without it, and its count is then not known.
+	linkLocked := false
 	for pass := 0; pass < 3 && len(newEntry.GetHardLinkId()) > 0; pass++ {
 		hlKey := string(newEntry.HardLinkId)
 		lock := wfs.hardLinkLockTable.AcquireLock("rename", hlKey, util.ExclusiveLock)
@@ -562,6 +563,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		if string(fresh.GetHardLinkId()) == hlKey {
 			defer wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
 			newEntry = fresh
+			linkLocked = true
 			break
 		}
 		wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
@@ -775,8 +777,10 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			replacedInode = targetInode
 		}
 	}
-	// A replaced hard link lives on under its other names.
-	replacedLink := replacedInode != 0 && newEntry.GetAttributes() != nil && newEntry.HardLinkCounter > 1
+	// A replaced hard link lives on under its other names. Read without its
+	// lock, a count of one may have grown since.
+	countUnknown := len(newEntry.GetHardLinkId()) > 0 && !linkLocked
+	replacedLink := replacedInode != 0 && newEntry.GetAttributes() != nil && (newEntry.HardLinkCounter > 1 || countUnknown)
 
 	// update remote filer
 	request := &filer_pb.StreamRenameEntryRequest{
@@ -839,7 +843,13 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		return failed
 	}
 	if replacedLink {
-		wfs.refreshOtherNames(ctx, replacedInode, newEntry, 0, newPath, false)
+		removed := newEntry
+		if countUnknown {
+			// The other names are read again, not counted down.
+			removed = proto.Clone(newEntry).(*filer_pb.Entry)
+			removed.HardLinkCounter = 0
+		}
+		wfs.refreshOtherNames(ctx, replacedInode, removed, 0, newPath, false)
 	}
 	wfs.inodeToPath.TouchDirectory(oldDir)
 	wfs.inodeToPath.TouchDirectory(newDir)

@@ -39,6 +39,8 @@ type hardLinkFiler struct {
 	// beforeCreate, when set, runs once as the next create arrives, under the
 	// lock: another client's change that lands just before it.
 	beforeCreate func()
+	// beforeRename runs once as the next rename arrives, the same way.
+	beforeRename func()
 	// lookupEntered, when set, runs as a lookup of the name arrives, before
 	// it takes the store's lock.
 	lookupEntered func(ctx context.Context, name string)
@@ -202,6 +204,10 @@ func (s *hardLinkFiler) DeleteEntry(ctx context.Context, r *filer_pb.DeleteEntry
 // StreamRenameEntry moves a name within "/", over what the new name held.
 func (s *hardLinkFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
 	s.mu.Lock()
+	if before := s.beforeRename; before != nil {
+		s.beforeRename = nil
+		before()
+	}
 	moved := s.resolve(r.OldName)
 	moved.Name = r.NewName
 	moved = s.store(moved)
@@ -1128,4 +1134,46 @@ func TestRenameOverANameWhoseLinkKeepsChanging(t *testing.T) {
 	if lookups > 5 {
 		t.Fatalf("the rename read dest %d times", lookups)
 	}
+}
+
+// A rename that went on without the link's lock read a count of one at the
+// name. A link here since gave the file another name, which the open handle
+// goes on under.
+func TestRenameOverANameLinkedAfterAnUnlockedRead(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	unlinkInRoot(t, wfs, "final")
+	group := fake.stored("tmp").HardLinkId
+	lookups := 0
+	fake.onLookup(func(ctx context.Context, name string) {
+		if name != "tmp" {
+			return
+		}
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		switch lookups++; {
+		case lookups < 4:
+			id := []byte(fmt.Sprintf("other-%d", lookups))
+			fake.blobs[string(id)] = &filer_pb.Entry{Name: "tmp", HardLinkId: id, HardLinkCounter: 2, Attributes: &filer_pb.FuseAttributes{Inode: 60, FileMode: 0o600, Uid: 2000, Gid: 20, Crtime: 3, Mtime: 3, Ctime: 3}}
+			fake.records["tmp"] = &filer_pb.Entry{Name: "tmp", HardLinkId: id}
+		case lookups == 4:
+			fake.records["tmp"] = &filer_pb.Entry{Name: "tmp", HardLinkId: group}
+		}
+	})
+	fake.beforeRename = func() {
+		fake.records["final"] = &filer_pb.Entry{Name: "final", HardLinkId: group}
+		fake.blobs[string(group)].HardLinkCounter++
+		wfs.inodeToPath.Lookup("/final", 1, false, true, inode, true)
+	}
+	renameNewOver(t, wfs, fake, "tmp")
+	if lookups != 4 {
+		t.Fatalf("the rename read tmp %d times, want 4", lookups)
+	}
+	if fh.isDeleted {
+		t.Fatal("the handle of a file that still has a name is marked deleted")
+	}
+	if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+		t.Fatalf("flush after the rename: %v", code)
+	}
+	wantStored(t, fake, "final", 2, 1)
 }
