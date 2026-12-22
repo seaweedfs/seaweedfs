@@ -307,6 +307,100 @@ func TestLinkKeepsOpenHandlePublishing(t *testing.T) {
 	wantStored(t, fake, "final", 2, 2)
 }
 
+// A file created here and still open was never flushed, so the filer does not
+// have it. The link has it stored first, instead of failing.
+func TestLinkStoresAnOpenFileTheFilerDoesNotHaveYet(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.FilerMountRootPath = "/"
+	fake := &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}
+	startFakeFiler(t, wfs, fake)
+	fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks = []*filer_pb.FileChunk{linkHandleChunk(1, 0)}
+		e.Attributes.FileSize = 100
+	})
+	linkInRoot(t, wfs, inode, "final")
+	wantStored(t, fake, "tmp", 1, 2)
+	wantStored(t, fake, "final", 1, 2)
+	if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+		t.Fatalf("flush after link: %v", code)
+	}
+	wantStored(t, fake, "tmp", 2, 2)
+	wantStored(t, fake, "final", 2, 2)
+}
+
+// Another mount created a file at the name before this one was flushed. The
+// link fails, and does not take the other file for this one.
+func TestLinkOfAnOpenFileWhoseNameIsTaken(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.FilerMountRootPath = "/"
+	fake := &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}
+	startFakeFiler(t, wfs, fake)
+	fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fake.store(&filer_pb.Entry{Name: "tmp", Chunks: []*filer_pb.FileChunk{linkHandleChunk(7, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600, FileSize: 100, Crtime: 9}})
+	in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
+	if code := wfs.Link(make(chan struct{}), in, "final", &fuse.EntryOut{}); code == fuse.OK {
+		t.Fatal("the link of a file that could not be stored succeeded")
+	}
+	if fake.stored("final") != nil {
+		t.Fatal("the other file was linked")
+	}
+	wantStored(t, fake, "tmp", 1, 0)
+}
+
+// The kernel takes the size in the reply to a link as the file's. With writes
+// or a truncate not flushed yet only the open handle knows it: the stored size
+// had the next append overwrite the writes before it. The count and the ctime
+// are the link's, also when another mount's write keeps the handle from
+// taking them.
+func TestLinkReplyHasTheSizeOfTheOpenHandle(t *testing.T) {
+	appended := func(e *filer_pb.Entry) {
+		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
+		e.Attributes.FileSize, e.Attributes.Mtime = 200, 5
+	}
+	for _, tc := range []struct {
+		what   string
+		change func(*filer_pb.Entry)
+		peer   bool
+		size   uint64
+		mtime  uint64
+	}{
+		{"nothing pending", nil, false, 100, 1},
+		{"a write pending", appended, false, 200, 5},
+		{"a truncate pending", func(e *filer_pb.Entry) {
+			e.Chunks = nil
+			e.Attributes.FileSize, e.Attributes.Mtime = 50, 5
+		}, false, 50, 5},
+		{"a write pending, and one of another mount", appended, true, 200, 5},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			if tc.change != nil {
+				fh.UpdateEntry(tc.change)
+				fh.dirtyMetadata = true
+			}
+			if tc.peer {
+				entry := fake.stored("tmp")
+				entry.Chunks = append(entry.Chunks, linkHandleChunk(7, 200))
+				entry.Attributes.FileSize, entry.Attributes.Mtime = 300, 7
+				fake.store(entry)
+			}
+			out := &fuse.EntryOut{}
+			in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
+			if code := wfs.Link(make(chan struct{}), in, "final", out); code != fuse.OK {
+				t.Fatalf("link: %v", code)
+			}
+			linked := fake.stored("final").Attributes
+			if out.NodeId != inode || out.Attr.Size != tc.size || out.Attr.Mtime != tc.mtime || out.Attr.Nlink != 2 || out.Attr.Uid != 1000 ||
+				out.Attr.Ctime != uint64(linked.Ctime) || out.Attr.Ctimensec != uint32(linked.CtimeNs) {
+				t.Fatalf("the reply has %+v, want size %d, mtime %d, 2 links, uid 1000 and ctime %d.%09d", out.Attr, tc.size, tc.mtime, linked.Ctime, linked.CtimeNs)
+			}
+		})
+	}
+}
+
 // The temp-file publish pattern: write tmp, link it to its final name, unlink
 // tmp, keep appending through the handle. Every fsync must reach the filer
 // under the surviving name, and the removed name must stay removed.

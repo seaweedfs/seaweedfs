@@ -72,6 +72,17 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	if !wfs.waitForPendingAsyncFlush(ctx, sourceInode) {
 		return fuse.EINTR
 	}
+	// Nor has a file created here that is still open and was never flushed.
+	if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok {
+		fhLock := wfs.fhLockTable.AcquireLock("Link", fh.fh, util.SharedLock)
+		unpublished := fh.unpublishedCreate()
+		wfs.fhLockTable.ReleaseLock(fh.fh, fhLock)
+		if unpublished {
+			if flushStatus := wfs.doFlush(context.Background(), fh, in.Uid, in.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
+				return flushStatus
+			}
+		}
+	}
 	oldEntry, _, status := wfs.maybeLoadEntry(ctx, oldEntryPath)
 	if status != fuse.OK {
 		return status
@@ -330,7 +341,16 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	// this after `link n1 n2` when it stats n0.
 	wfs.syncHardLinkSiblings(ctx, sourceInode, oldEntry, linkVersionTsNs, oldEntryPath, newEntryPath)
 
-	wfs.outputPbEntry(out, sourceInode, request.Entry)
+	if fh, found := wfs.fhMap.FindFileHandle(sourceInode); found {
+		// The kernel takes the size in this reply as the file's, whatever it
+		// wrote since, and the stored entry lacks the writes not flushed yet:
+		// the next append would land on them.
+		wfs.outputHandleEntry(out, sourceInode, fh)
+		linked := request.Entry
+		out.Nlink, out.Ctime, out.Ctimensec = uint32(linked.HardLinkCounter), uint64(linked.Attributes.Ctime), uint32(linked.Attributes.CtimeNs)
+	} else {
+		wfs.outputPbEntry(out, sourceInode, request.Entry)
+	}
 
 	return fuse.OK
 }
