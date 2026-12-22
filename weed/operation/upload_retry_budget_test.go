@@ -22,6 +22,10 @@ func overloadedVolume(t *testing.T, refusals int32, retryAfter string) (host str
 	t.Helper()
 	uploads = &atomic.Int32{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete { // cleanup of a refused attempt
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if uploads.Add(1) <= refusals {
 			if retryAfter != "" {
 				w.Header().Set("Retry-After", retryAfter)
