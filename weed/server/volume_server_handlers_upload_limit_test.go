@@ -117,7 +117,8 @@ func TestUploadLimitRefusesASizeTheCounterCannotHold(t *testing.T) {
 		"/1,0123456789abcdef?type=replicate",
 		"/1,0123456789abcdef?type=replicate&src=client",
 	} {
-		vs := newUploadLimitVolumeServer(10, 4<<20, 50*time.Millisecond)
+		// At the limit, not over it, so only the size can refuse the forward.
+		vs := newUploadLimitVolumeServer(10, 10, 50*time.Millisecond)
 		r, body := uploadRequest(context.Background(), target, math.MaxInt64)
 		w := httptest.NewRecorder()
 
@@ -126,7 +127,7 @@ func TestUploadLimitRefusesASizeTheCounterCannotHold(t *testing.T) {
 		require.False(t, ok, target)
 		require.Equal(t, http.StatusServiceUnavailable, w.Code, target)
 		require.Zero(t, body.read.Load(), target)
-		require.Equal(t, int64(4<<20), atomic.LoadInt64(&vs.inFlightUploadDataSize), target)
+		require.Equal(t, int64(10), atomic.LoadInt64(&vs.inFlightUploadDataSize), target)
 	}
 }
 
