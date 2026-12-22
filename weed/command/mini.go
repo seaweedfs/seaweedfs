@@ -31,6 +31,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	flag "github.com/seaweedfs/seaweedfs/weed/util/fla9"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
+	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 	"github.com/seaweedfs/seaweedfs/weed/worker"
 	"github.com/seaweedfs/seaweedfs/weed/worker/tasks/vacuum"
@@ -43,11 +44,12 @@ import (
 )
 
 type MiniOptions struct {
-	cpuprofile *string
-	memprofile *string
-	debug      *bool
-	debugPort  *int
-	v          VolumeServerOptions
+	cpuprofile          *string
+	memprofile          *string
+	debug               *bool
+	debugPort           *int
+	memoryRefusePercent *int
+	v                   VolumeServerOptions
 }
 
 const (
@@ -446,6 +448,7 @@ func initMiniCommonFlags() {
 	miniOptions.memprofile = cmdMini.Flag.String("memprofile", "", "memory profile output file")
 	miniOptions.debug = cmdMini.Flag.Bool("debug", false, "serves runtime profiling data, e.g., http://localhost:6060/debug/pprof/goroutine?debug=2")
 	miniOptions.debugPort = cmdMini.Flag.Int("debug.port", 6060, "http port for debugging")
+	miniOptions.memoryRefusePercent = cmdMini.Flag.Int("memoryRefusePercent", 0, memoryRefusePercentUsage)
 	miniEnableWebDAV = cmdMini.Flag.Bool("webdav", true, "enable WebDAV server")
 	miniEnableS3 = cmdMini.Flag.Bool("s3", true, "enable S3 server")
 	miniEnableAdminUI = cmdMini.Flag.Bool("admin.ui", true, "enable Admin UI")
@@ -1730,6 +1733,11 @@ func runMini(cmd *Command, args []string) bool {
 	if *miniFilerOptions.diskType == "" && *miniOptions.v.diskType != "" {
 		miniFilerOptions.diskType = miniOptions.v.diskType
 	}
+
+	// One monitor serves every server in this process, so it is started once
+	// here, before any of them; their own -memoryRefusePercent options are
+	// not registered by weed mini and stay nil.
+	mempressure.Start(*miniOptions.memoryRefusePercent)
 
 	// Start all services with proper dependency coordination
 	// This channel will be closed when all services are fully ready
