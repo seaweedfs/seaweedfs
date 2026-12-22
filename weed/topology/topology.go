@@ -2501,19 +2501,18 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 // leader before a raft apply and by both raft implementations on apply and
 // recovery, so follower mirrors stay current too.
 func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
+	// Even a cache hit must wait for an in-flight write: a resume can
+	// match the old mirror while a freeze is being saved.
+	t.maxVolumeIdFileLock.Lock()
+	defer t.maxVolumeIdFileLock.Unlock()
+
 	topoId := t.GetTopologyId()
 	frozen, frozenAt := t.GrowthFreezeState()
 	startedAt := t.GetStartedAt()
-	mirrored := func() bool {
-		return t.lastPersistedMaxVolumeId.Load() >= uint32(vid) && t.lastPersistedTopologyId.Load() == topoId && t.lastPersistedGrowthFrozen.Load() == frozen && t.lastPersistedStartedAt.Load() == startedAt
-	}
-	if mirrored() {
-		return nil
-	}
-	t.maxVolumeIdFileLock.Lock()
-	defer t.maxVolumeIdFileLock.Unlock()
-	startedAt = t.GetStartedAt()
-	if mirrored() {
+	if t.lastPersistedMaxVolumeId.Load() >= uint32(vid) &&
+		t.lastPersistedTopologyId.Load() == topoId &&
+		t.lastPersistedGrowthFrozen.Load() == frozen &&
+		t.lastPersistedStartedAt.Load() == startedAt {
 		return nil
 	}
 	if persisted := needle.VolumeId(t.lastPersistedMaxVolumeId.Load()); persisted > vid {
