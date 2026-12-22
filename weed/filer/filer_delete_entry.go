@@ -277,6 +277,73 @@ func (f *Filer) deleteUnlinkedChunks(ctx context.Context, p util.FullPath, entry
 	}
 }
 
+// chunkOwner is a child of a folder being deleted and the chunks to delete with it.
+type chunkOwner struct {
+	path   util.FullPath
+	chunks []*filer_pb.FileChunk
+	fsync  bool
+}
+
+// deleteChunksOfRemovedChildren deletes the chunks of the owners that the store
+// no longer lists in dir. A store that removes a folder's children in several
+// transactions has dropped some of them when it fails, and a retried delete
+// lists only the survivors, so nothing else would free these chunks. An owner
+// that is still listed keeps its chunks for the delete that is still to come,
+// and so does a name written again meanwhile. If dir cannot be listed, nothing
+// is deleted: leaking chunks is better than deleting ones still referenced.
+//
+// The folder is listed again page by page rather than each owner looked up,
+// so a folder of many children costs a pass over its pages, not one round trip
+// per child.
+func (f *Filer) deleteChunksOfRemovedChildren(ctx context.Context, dir util.FullPath, owners []chunkOwner) {
+	if len(owners) == 0 {
+		return
+	}
+	// Inside the caller's store transaction the listing would show the
+	// transaction's own deletes, and its rollback brings the children back.
+	if ctx.Value(storeTransactionKey{}) != nil {
+		return
+	}
+	listed := make(map[util.FullPath]bool, len(owners))
+	for _, owner := range owners {
+		listed[owner.path] = false
+	}
+	lastFileName := ""
+	for {
+		count := 0
+		_, err := f.Store.ListDirectoryEntries(ctx, dir, lastFileName, false, PaginationSize, func(entry *Entry) (bool, error) {
+			count++
+			// the stored name: Name() replaces bytes that are not UTF-8, and a
+			// cursor of the replacement would list the same page again
+			_, lastFileName = path.Split(string(entry.FullPath))
+			if _, ok := listed[entry.FullPath]; ok {
+				listed[entry.FullPath] = true
+			}
+			return true, nil
+		})
+		if err != nil {
+			glog.WarningfCtx(ctx, "list folder %s after a failed delete, keeping the chunks of its removed children: %v", dir, err)
+			return
+		}
+		if count < PaginationSize {
+			break
+		}
+	}
+	var chunks, fsyncChunks []*filer_pb.FileChunk
+	for _, owner := range owners {
+		if listed[owner.path] {
+			continue
+		}
+		if owner.fsync {
+			fsyncChunks = append(fsyncChunks, owner.chunks...)
+		} else {
+			chunks = append(chunks, owner.chunks...)
+		}
+	}
+	f.doDeleteChunks(ctx, chunks, false)
+	f.doDeleteChunks(ctx, fsyncChunks, true)
+}
+
 func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry, isRecursive, ignoreRecursiveError, shouldDeleteChunks, isDeletingBucket, isFromOtherCluster bool, signatures []int32, children *multipartRemoval) (err error) {
 
 	var dirTombstoneTs int64
@@ -290,6 +357,8 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 
 	//collect all the chunks of this layer and delete them together at the end
 	var chunksToDelete, fsyncChunksToDelete []*filer_pb.FileChunk
+	// the children behind those chunks, for a store that fails half way
+	var chunkOwners []chunkOwner
 	lastFileName := ""
 	includeLastFile := false
 	// A store that keeps each bucket apart drops a deleted bucket whole, so
@@ -313,7 +382,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			}
 
 			for _, sub := range entries {
-				lastFileName = sub.Name()
+				_, lastFileName = path.Split(string(sub.FullPath))
 				if !keepsRemoteObject(ctx) {
 					f.noteRemoteDeletion(sub.FullPath, sub.IsDirectory(), time.Now().UnixNano())
 				}
@@ -358,6 +427,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 					} else {
 						if shouldDeleteChunks && !subRule.DisableChunkDeletion {
 							*subChunksToDelete = append(*subChunksToDelete, sub.GetChunks()...)
+							chunkOwners = append(chunkOwners, chunkOwner{sub.FullPath, sub.GetChunks(), subRule.GetFsync()})
 						}
 					}
 				}
@@ -378,6 +448,9 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 	// free an empty bucket the store keeps apart
 	if isRecursive || dropsWholeBucket {
 		if storeDeletionErr := f.Store.DeleteFolderChildren(ctx, entry.FullPath); storeDeletionErr != nil {
+			if !f.FilerConf.MatchStorageRule(string(entry.FullPath)).DisableChunkDeletion {
+				f.deleteChunksOfRemovedChildren(ctx, entry.FullPath, chunkOwners)
+			}
 			return fmt.Errorf("filer store delete: %w", storeDeletionErr)
 		}
 	}
