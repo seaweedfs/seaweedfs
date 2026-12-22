@@ -3915,9 +3915,9 @@ type metadataTopic struct {
 }
 
 // metadataTopics resolves the requested topics, or all topics when none are requested, creating
-// missing ones. A topic that cannot be created is left out, but one the brokers cannot answer for
-// is LEADER_NOT_AVAILABLE: clients retry that, while a missing topic or a guessed partition count
-// makes consumers drop partitions that still hold messages.
+// missing ones. A topic that cannot be created is left out, but one the brokers cannot answer for,
+// or that exists anyway, is LEADER_NOT_AVAILABLE: clients retry that, while a missing topic or a
+// guessed partition count makes consumers drop partitions that still hold messages.
 func (h *Handler) metadataTopics(requested []string) []metadataTopic {
 	names := requested
 	if len(requested) == 0 {
@@ -3931,9 +3931,12 @@ func (h *Handler) metadataTopics(requested []string) []metadataTopic {
 				partitions = 1
 			}
 			if err := h.ensureTopic(name, partitions); err != nil {
-				if isBrokerUnavailable(err) {
-					topics = append(topics, metadataTopic{name: name, errorCode: ErrorCodeLeaderNotAvailable})
+				if !isBrokerUnavailable(err) {
+					if _, found := h.seaweedMQHandler.GetTopicInfo(name); !found {
+						continue
+					}
 				}
+				topics = append(topics, metadataTopic{name: name, errorCode: ErrorCodeLeaderNotAvailable})
 				continue
 			}
 		}

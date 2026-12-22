@@ -15,11 +15,15 @@ type unavailableMQHandler struct {
 	FastMockHandler
 	exists    bool
 	createErr error
+	known     bool
 }
 
 func (h *unavailableMQHandler) TopicExists(string) bool         { return h.exists }
 func (h *unavailableMQHandler) CreateTopic(string, int32) error { return h.createErr }
-func (h *unavailableMQHandler) GetTopicInfo(string) (*integration.KafkaTopicInfo, bool) {
+func (h *unavailableMQHandler) GetTopicInfo(name string) (*integration.KafkaTopicInfo, bool) {
+	if h.known {
+		return &integration.KafkaTopicInfo{Name: name, Partitions: 3}, true
+	}
 	return nil, false
 }
 
@@ -33,6 +37,7 @@ func TestMetadataTopicsWithoutABroker(t *testing.T) {
 		{"topic known, partitions not", &unavailableMQHandler{exists: true}, []int16{ErrorCodeLeaderNotAvailable}},
 		{"existence unknown", &unavailableMQHandler{createErr: unavailable}, []int16{ErrorCodeLeaderNotAvailable}},
 		{"topic refused", &unavailableMQHandler{createErr: fmt.Errorf("no schema")}, nil},
+		{"existing topic refused", &unavailableMQHandler{createErr: fmt.Errorf("Schema Registry unavailable"), known: true}, []int16{ErrorCodeLeaderNotAvailable}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			topics := (&Handler{seaweedMQHandler: tc.mq}).metadataTopics([]string{"events"})
