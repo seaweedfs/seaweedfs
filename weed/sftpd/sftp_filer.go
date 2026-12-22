@@ -241,14 +241,20 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 		}
 	}
 
+	p := fs.currentPrincipal()
+	if p == nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpFile.Name())
+		return nil, errPermissionDenied
+	}
 	w := &SeaweedSftpFileWriter{
 		fs:          fs,
 		req:         r,
 		absPath:     absPath,
 		tmpFile:     tmpFile,
 		permissions: 0644,
-		uid:         fs.user.Uid,
-		gid:         fs.user.Gid,
+		uid:         p.Uid(),
+		gid:         p.Gid(),
 		offset:      0,
 	}
 	w.keepFrom = int64(filer.FileSize(existing))
@@ -277,6 +283,10 @@ func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
 func (fs *SftpServer) createEmptyFile(absPath, clientPath string) error {
 	dir, name := util.FullPath(absPath).DirAndName()
 	now := time.Now().Unix()
+	p := fs.currentPrincipal()
+	if p == nil {
+		return errPermissionDenied
+	}
 	err := fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
 			Directory: dir,
@@ -286,8 +296,8 @@ func (fs *SftpServer) createEmptyFile(absPath, clientPath string) error {
 					Mtime:    now,
 					Crtime:   now,
 					FileMode: 0644,
-					Uid:      fs.user.Uid,
-					Gid:      fs.user.Gid,
+					Uid:      p.Uid(),
+					Gid:      p.Gid(),
 				},
 			},
 			OExcl: true,
@@ -476,12 +486,16 @@ func (fs *SftpServer) checkRenameTargetDelete(absTarget, targetDir string) (requ
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if fs.user == nil || fs.user.IsSuperuser() {
+	p := fs.currentPrincipal()
+	if p == nil {
+		return false, errPermissionDenied
+	}
+	if p.Superuser() {
 		return false, nil
 	}
-	if matchingAclPrefix(fs.user, absTarget) != matchingAclPrefix(fs.user, targetDir) {
-		if !HasExplicitPermission(fs.user, absTarget, PermDelete, false) {
-			glog.V(0).Infof("permission denied for user %s: rename target %s carries a delete-protected ACL", fs.user.Username, absTarget)
+	if matchingAclPrefix(p, absTarget) != matchingAclPrefix(p, targetDir) {
+		if !p.Allowed(absTarget, PermDelete, false) {
+			glog.V(0).Infof("permission denied for user %s: rename target %s carries a delete-protected ACL", p.Name(), absTarget)
 			return false, errPermissionDenied
 		}
 		return false, nil
@@ -497,9 +511,9 @@ func (fs *SftpServer) checkRenameTargetDelete(absTarget, targetDir string) (requ
 
 // matchingAclPrefix returns the longest configured ACL path that applies to p,
 // or "" when no configured path covers it.
-func matchingAclPrefix(user *user.User, p string) string {
+func matchingAclPrefix(principal user.Principal, p string) string {
 	best := ""
-	for aclPath := range user.Permissions {
+	for _, aclPath := range principal.PermissionPaths() {
 		cleaned := path.Clean(aclPath)
 		if pathWithin(cleaned, p) && len(cleaned) > len(best) {
 			best = cleaned
@@ -514,7 +528,11 @@ func matchingAclPrefix(user *user.User, p string) string {
 // either the source or the target (mapped back to the source) so both
 // inherited restrictions and deeper destination grants are caught.
 func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
-	if fs.user == nil || fs.user.IsSuperuser() {
+	principal := fs.currentPrincipal()
+	if principal == nil {
+		return errPermissionDenied
+	}
+	if principal.Superuser() {
 		return nil
 	}
 	type aclPair struct {
@@ -527,7 +545,7 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 	}
 	pairs := []aclPair{{absPath, absTarget, srcEntry.IsDirectory}}
 	seen := map[string]bool{absPath: true}
-	for p := range fs.user.Permissions {
+	for _, p := range principal.PermissionPaths() {
 		cleaned := path.Clean(p)
 		var src string
 		switch {
@@ -566,8 +584,8 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 		}
 		for _, isDir := range shapes {
 			for _, perm := range []string{PermRead, PermList, PermWrite, PermDelete} {
-				if !HasExplicitPermission(fs.user, pair.src, perm, isDir) && HasExplicitPermission(fs.user, pair.dst, perm, isDir) {
-					glog.V(0).Infof("permission denied for user %s: rename of %s to %s would drop the ACL on %s", fs.user.Username, absPath, absTarget, pair.src)
+				if !principal.Allowed(pair.src, perm, isDir) && principal.Allowed(pair.dst, perm, isDir) {
+					glog.V(0).Infof("permission denied for user %s: rename of %s to %s would drop the ACL on %s", principal.Name(), absPath, absTarget, pair.src)
 					return errPermissionDenied
 				}
 			}
@@ -806,7 +824,8 @@ func (fs *SftpServer) fetchDirectoryPage(dirPath, start string) ([]os.FileInfo, 
 
 // makeDir creates a new directory with proper permissions.
 func (fs *SftpServer) makeDir(absPath string) error {
-	if fs.user == nil {
+	p := fs.currentPrincipal()
+	if p == nil {
 		return fmt.Errorf("cannot create directory: no user info")
 	}
 	dir, name := util.FullPath(absPath).DirAndName()
@@ -820,19 +839,19 @@ func (fs *SftpServer) makeDir(absPath string) error {
 	err := filer_pb.MkdirExclusive(context.Background(), fs, string(dir), name, func(entry *filer_pb.Entry) {
 		mode := uint32(0755 | os.ModeDir)
 		// Defensive check: all paths should be under HomeDir after toAbsolutePath translation
-		if absPath == fs.user.HomeDir || strings.HasPrefix(absPath, fs.user.HomeDir+"/") {
+		if absPath == p.HomeDir() || strings.HasPrefix(absPath, p.HomeDir()+"/") {
 			mode = uint32(0700 | os.ModeDir)
 		}
 		entry.Attributes.FileMode = mode
-		entry.Attributes.Uid = fs.user.Uid
-		entry.Attributes.Gid = fs.user.Gid
+		entry.Attributes.Uid = p.Uid()
+		entry.Attributes.Gid = p.Gid()
 		now := time.Now().Unix()
 		entry.Attributes.Crtime = now
 		entry.Attributes.Mtime = now
 		if entry.Extended == nil {
 			entry.Extended = make(map[string][]byte)
 		}
-		entry.Extended["creator"] = []byte(fs.user.Username)
+		entry.Extended["creator"] = []byte(p.Name())
 	})
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
 		return os.ErrExist
@@ -884,7 +903,7 @@ func (fs *SftpServer) requireEntry(absPath string, isDir bool) error {
 
 // putFile uploads the file, then sets the owner to user and applies stats,
 // the attributes a client set while the upload buffered.
-func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User, mode os.FileMode, stats []fileStat) error {
+func (fs *SftpServer) putFile(filepath string, reader io.Reader, principal user.Principal, mode os.FileMode, stats []fileStat) error {
 	dir, filename := util.FullPath(filepath).DirAndName()
 	// Escape the path so a "?" in the filename cannot inject filer query commands like cp.from/mv.from.
 	query := url.Values{"mode": {strconv.FormatUint(uint64(mode.Perm()), 8)}}
@@ -940,7 +959,7 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User
 	if result.Error != "" {
 		return fmt.Errorf("filer error: %s", result.Error)
 	}
-	if user != nil || len(stats) > 0 {
+	if principal != nil || len(stats) > 0 {
 		err := fs.callWithClient(false, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 			// Look up the file to get its current entry
 			lookupResp, err := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{
@@ -956,9 +975,9 @@ func (fs *SftpServer) putFile(filepath string, reader io.Reader, user *user.User
 			}
 
 			entry := lookupResp.Entry
-			if user != nil {
-				entry.Attributes.Uid = user.Uid
-				entry.Attributes.Gid = user.Gid
+			if principal != nil {
+				entry.Attributes.Uid = principal.Uid()
+				entry.Attributes.Gid = principal.Gid()
 			}
 			for _, st := range stats {
 				applyFileStat(entry, st.flags, st.attrs)
@@ -1044,7 +1063,7 @@ func (fs *SftpServer) deleteEntry(p string, recursive bool) error {
 // HTTP API would refuse to change: one under an active Object Lock or WORM.
 func (fs *SftpServer) checkEntryProtected(p string, entry *filer_pb.Entry) error {
 	if string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" && s3_objectlock.EntryHasActiveLock(entry, time.Now()) {
-		glog.V(0).Infof("permission denied for user %s: %s is under Object Lock", fs.user.Username, p)
+		glog.V(0).Infof("permission denied for user %s: %s is under Object Lock", fs.principalName(), p)
 		return errPermissionDenied
 	}
 	if entry.WormEnforcedAtTsNs == 0 {
@@ -1055,7 +1074,7 @@ func (fs *SftpServer) checkEntryProtected(p string, entry *filer_pb.Entry) error
 		return err
 	}
 	if fc.WormEnforced(p, entry.WormEnforcedAtTsNs) {
-		glog.V(0).Infof("permission denied for user %s: %s is write-once", fs.user.Username, p)
+		glog.V(0).Infof("permission denied for user %s: %s is write-once", fs.principalName(), p)
 		return errPermissionDenied
 	}
 	return nil
@@ -1069,7 +1088,7 @@ func (fs *SftpServer) checkSubtreeProtected(dir string) error {
 		return err
 	}
 	if fc.IntersectsWorm(dir) {
-		glog.V(0).Infof("permission denied for user %s: %s intersects a WORM rule", fs.user.Username, dir)
+		glog.V(0).Infof("permission denied for user %s: %s intersects a WORM rule", fs.principalName(), dir)
 		return errPermissionDenied
 	}
 	var locked bool
@@ -1080,7 +1099,7 @@ func (fs *SftpServer) checkSubtreeProtected(dir string) error {
 		return err
 	}
 	if locked {
-		glog.V(0).Infof("permission denied for user %s: %s holds objects under Object Lock", fs.user.Username, dir)
+		glog.V(0).Infof("permission denied for user %s: %s holds objects under Object Lock", fs.principalName(), dir)
 		return errPermissionDenied
 	}
 	return nil

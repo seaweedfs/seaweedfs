@@ -1,6 +1,7 @@
 package user
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,8 +36,9 @@ func TestValidatePasswordRejectsEmpty(t *testing.T) {
 		{"missing", "", false},
 	}
 	for _, c := range cases {
-		if got := s.ValidatePassword(c.username, []byte(c.password)); got != c.want {
-			t.Errorf("ValidatePassword(%q, %q) = %v, want %v", c.username, c.password, got, c.want)
+		_, err := s.Authenticate(context.Background(), c.username, Credential{Kind: CredentialPassword, Password: []byte(c.password)}, "")
+		if got := err == nil; got != c.want {
+			t.Errorf("Authenticate(%q, %q) ok = %v, want %v (err=%v)", c.username, c.password, got, c.want, err)
 		}
 	}
 }

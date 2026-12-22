@@ -1,6 +1,7 @@
 package user
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,7 +70,7 @@ func TestCheckPasswordPlaintextStillWorks(t *testing.T) {
 	}
 }
 
-func TestFileStoreValidatePasswordBcrypt(t *testing.T) {
+func TestFileStoreAuthenticateBcrypt(t *testing.T) {
 	hash, err := bcrypt.GenerateFromPassword([]byte("hunter2"), bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
@@ -80,24 +81,41 @@ func TestFileStoreValidatePasswordBcrypt(t *testing.T) {
 		&User{Username: "keyonly", Password: "", PublicKeys: []string{"ssh-ed25519 AAAA"}},
 	)
 	s.refreshBcryptCostLocked()
-	if !s.ValidatePassword("alice", []byte("hunter2")) {
+
+	var dummyCalls int
+	origDummy := dummyBcryptCompare
+	dummyBcryptCompare = func(int, []byte) { dummyCalls++ }
+	t.Cleanup(func() { dummyBcryptCompare = origDummy })
+
+	if !passwordOK(s, "alice", []byte("hunter2")) {
 		t.Error("FileStore rejected valid bcrypt password")
 	}
-	if s.ValidatePassword("alice", []byte("wrong")) {
+	if passwordOK(s, "alice", []byte("wrong")) {
 		t.Error("FileStore accepted wrong bcrypt password")
 	}
-	if s.ValidatePassword("alice", hash) {
+	if passwordOK(s, "alice", hash) {
 		t.Error("FileStore accepted bcrypt hash as plaintext password")
 	}
-	if s.ValidatePassword("unknown", []byte("hunter2")) {
+	if dummyCalls != 0 {
+		t.Errorf("dummy bcrypt ran %d times on existing bcrypt user, want 0", dummyCalls)
+	}
+	if passwordOK(s, "unknown", []byte("hunter2")) {
 		t.Error("FileStore accepted unknown user")
 	}
-	if s.ValidatePassword("keyonly", []byte("hunter2")) {
+	if passwordOK(s, "keyonly", []byte("hunter2")) {
 		t.Error("FileStore accepted password for key-only user")
 	}
-	if !s.ValidatePassword("bob", []byte("plain")) {
+	if dummyCalls != 2 {
+		t.Errorf("dummy bcrypt ran %d times for unknown/keyonly users, want 2", dummyCalls)
+	}
+	if !passwordOK(s, "bob", []byte("plain")) {
 		t.Error("FileStore rejected valid plaintext password")
 	}
+}
+
+func passwordOK(s *FileStore, username string, password []byte) bool {
+	p, err := s.Authenticate(context.Background(), username, Credential{Kind: CredentialPassword, Password: password}, "")
+	return err == nil && p != nil
 }
 
 // The bcrypt cost must follow every path that changes the users: initial load,
@@ -133,7 +151,7 @@ func TestFileStoreTracksBcryptAcrossUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(s, "save bcrypt user", bcrypt.MinCost)
-	if !s.ValidatePassword("alice", []byte("hunter2")) {
+	if !passwordOK(s, "alice", []byte("hunter2")) {
 		t.Error("saved bcrypt user rejected")
 	}
 
@@ -143,7 +161,7 @@ func TestFileStoreTracksBcryptAcrossUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(reopened, "load bcrypt", bcrypt.MinCost)
-	if !reopened.ValidatePassword("alice", []byte("hunter2")) {
+	if !passwordOK(reopened, "alice", []byte("hunter2")) {
 		t.Error("bcrypt user rejected after loading the file")
 	}
 
@@ -157,7 +175,7 @@ func TestFileStoreTracksBcryptAcrossUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(s, "reload bcrypt", bcrypt.MinCost)
-	if !s.ValidatePassword("bob", []byte("hunter2")) {
+	if !passwordOK(s, "bob", []byte("hunter2")) {
 		t.Error("bcrypt user rejected after reload")
 	}
 }
@@ -210,8 +228,8 @@ func TestFileStoreDummyBcryptCompare(t *testing.T) {
 		{"store without bcrypt", "nobody", "wrong", plain, false, false},
 	} {
 		costs = nil
-		if got := c.store.ValidatePassword(c.username, []byte(c.password)); got != c.wantOK {
-			t.Errorf("%s: ValidatePassword = %v, want %v", c.name, got, c.wantOK)
+		if got := passwordOK(c.store, c.username, []byte(c.password)); got != c.wantOK {
+			t.Errorf("%s: Authenticate ok = %v, want %v", c.name, got, c.wantOK)
 		}
 		if c.wantDummy && (len(costs) != 1 || costs[0] != 5) {
 			t.Errorf("%s: dummy costs = %v, want [5]", c.name, costs)

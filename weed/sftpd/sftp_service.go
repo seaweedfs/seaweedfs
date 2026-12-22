@@ -211,25 +211,23 @@ func (s *SFTPService) handleSSHConnection(conn net.Conn, config *ssh.ServerConfi
 	// Start keep-alive monitoring
 	go s.monitorConnection(ctx, sshConn)
 
-	username := sshConn.Permissions.Extensions["username"]
-	glog.V(0).Infof("New SSH connection from %s (%s) as user %s",
-		sshConn.RemoteAddr(), sshConn.ClientVersion(), username)
-
-	// Get user from store
-	sftpUser, err := s.authManager.GetUser(username)
-	if err != nil {
-		glog.Errorf("Failed to retrieve user %s: %v", username, err)
+	principal := auth.PrincipalFromPermissions(sshConn.Permissions)
+	if principal == nil {
+		glog.Errorf("No principal resolved for SSH connection from %s", sshConn.RemoteAddr())
 		sshConn.Close()
 		return
 	}
+	username := principal.Name()
+	glog.V(0).Infof("New SSH connection from %s (%s) as user %s",
+		sshConn.RemoteAddr(), sshConn.ClientVersion(), username)
 
 	// Create user-specific filesystem
-	userFs := NewSftpServer(
+	userFs := NewSftpServerForPrincipal(
 		s.options.Filer,
 		s.options.GrpcDialOption,
 		s.options.DataCenter,
 		s.options.FilerGroup,
-		sftpUser,
+		principal,
 		s.options.FilerSigningKey,
 		s.options.FilerSigningExpiresAfter,
 		s.options.BucketsDir,

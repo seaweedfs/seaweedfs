@@ -29,6 +29,7 @@ type SftpServer struct {
 	dataCenter               string
 	filerGroup               string
 	user                     *user.User
+	principal                user.Principal
 	filerSigningKey          []byte
 	filerSigningExpiresAfter int
 	bucketsDir               string
@@ -44,19 +45,47 @@ type SftpServer struct {
 	uploads   map[string][]*SeaweedSftpFileWriter
 }
 
-// NewSftpServer constructs the server.
-func NewSftpServer(filerAddr pb.ServerAddress, grpcDialOption grpc.DialOption, dataCenter, filerGroup string, user *user.User, filerSigningKey []byte, filerSigningExpiresAfter int, bucketsDir string) SftpServer {
-
+// NewSftpServer constructs the server for a concrete User.
+func NewSftpServer(filerAddr pb.ServerAddress, grpcDialOption grpc.DialOption, dataCenter, filerGroup string, u *user.User, filerSigningKey []byte, filerSigningExpiresAfter int, bucketsDir string) SftpServer {
 	return SftpServer{
 		filerAddr:                filerAddr,
 		grpcDialOption:           grpcDialOption,
 		dataCenter:               dataCenter,
 		filerGroup:               filerGroup,
-		user:                     user,
+		user:                     u,
+		principal:                user.NewPrincipal(u),
 		filerSigningKey:          filerSigningKey,
 		filerSigningExpiresAfter: filerSigningExpiresAfter,
 		bucketsDir:               bucketsDir,
 	}
+}
+
+// NewSftpServerForPrincipal constructs the server for an authenticated Principal.
+func NewSftpServerForPrincipal(filerAddr pb.ServerAddress, grpcDialOption grpc.DialOption, dataCenter, filerGroup string, principal user.Principal, filerSigningKey []byte, filerSigningExpiresAfter int, bucketsDir string) SftpServer {
+	return SftpServer{
+		filerAddr:                filerAddr,
+		grpcDialOption:           grpcDialOption,
+		dataCenter:               dataCenter,
+		filerGroup:               filerGroup,
+		principal:                principal,
+		filerSigningKey:          filerSigningKey,
+		filerSigningExpiresAfter: filerSigningExpiresAfter,
+		bucketsDir:               bucketsDir,
+	}
+}
+
+func (fs *SftpServer) currentPrincipal() user.Principal {
+	if fs.principal != nil {
+		return fs.principal
+	}
+	return user.NewPrincipal(fs.user)
+}
+
+func (fs *SftpServer) principalName() string {
+	if p := fs.currentPrincipal(); p != nil {
+		return p.Name()
+	}
+	return ""
 }
 
 // toAbsolutePath translates a user-relative path to an absolute filer path.
@@ -68,21 +97,26 @@ func (fs *SftpServer) toAbsolutePath(userPath string) (string, error) {
 	if !utf8.ValidString(userPath) {
 		return "", fmt.Errorf("%w: path %q is not valid UTF-8", sftp.ErrSSHFxBadMessage, userPath)
 	}
+	p := fs.currentPrincipal()
+	if p == nil {
+		return "", errPermissionDenied
+	}
+	homeDir := p.HomeDir()
 	// If user has root as home directory, no translation needed
-	if fs.user.HomeDir == "" || fs.user.HomeDir == "/" {
+	if homeDir == "" || homeDir == "/" {
 		return path.Clean(userPath), nil
 	}
 
 	// Concatenate home directory with user path, then clean to resolve any ".." components
-	p := path.Join(fs.user.HomeDir, strings.TrimPrefix(userPath, "/"))
+	absPath := path.Join(homeDir, strings.TrimPrefix(userPath, "/"))
 
 	// Security check: ensure the final path is within the home directory.
 	// This prevents path traversal attacks like `../..` that could escape the chroot jail.
-	if !strings.HasPrefix(p, fs.user.HomeDir+"/") && p != fs.user.HomeDir {
-		return "", fmt.Errorf("path traversal attempt: %s resolves to %s which is outside home dir %s", userPath, p, fs.user.HomeDir)
+	if !strings.HasPrefix(absPath, homeDir+"/") && absPath != homeDir {
+		return "", fmt.Errorf("path traversal attempt: %s resolves to %s which is outside home dir %s", userPath, absPath, homeDir)
 	}
 
-	return p, nil
+	return absPath, nil
 }
 
 // Fileread is invoked for “get” requests.
@@ -148,20 +182,22 @@ func (fs *SftpServer) Filelist(req *sftp.Request) (sftp.ListerAt, error) {
 
 // EnsureHomeDirectory creates the user's home directory if it doesn't exist
 func (fs *SftpServer) EnsureHomeDirectory() error {
-	if fs.user.HomeDir == "" {
+	p := fs.currentPrincipal()
+	if p == nil || p.HomeDir() == "" {
 		return fmt.Errorf("user has no home directory configured")
 	}
+	homeDir := p.HomeDir()
 
-	glog.V(0).Infof("Ensuring home directory exists for user %s: %s", fs.user.Username, fs.user.HomeDir)
+	glog.V(0).Infof("Ensuring home directory exists for user %s: %s", p.Name(), homeDir)
 
 	// Check if home directory already exists
-	entry, err := fs.getEntry(fs.user.HomeDir)
+	entry, err := fs.getEntry(homeDir)
 	if err == nil && entry != nil {
 		// Directory exists, just ensure proper ownership
-		if entry.Attributes.Uid != fs.user.Uid || entry.Attributes.Gid != fs.user.Gid {
-			dir, _ := util.FullPath(fs.user.HomeDir).DirAndName()
-			entry.Attributes.Uid = fs.user.Uid
-			entry.Attributes.Gid = fs.user.Gid
+		if entry.Attributes.Uid != p.Uid() || entry.Attributes.Gid != p.Gid() {
+			dir, _ := util.FullPath(homeDir).DirAndName()
+			entry.Attributes.Uid = p.Uid()
+			entry.Attributes.Gid = p.Gid()
 			return fs.updateEntry(dir, entry, nil)
 		}
 		return nil
@@ -169,27 +205,27 @@ func (fs *SftpServer) EnsureHomeDirectory() error {
 
 	// Skip permission check for home directory creation
 	// This is a special case where we want to create the directory regardless
-	dir, name := util.FullPath(fs.user.HomeDir).DirAndName()
+	dir, name := util.FullPath(homeDir).DirAndName()
 
 	// Create the directory with proper permissions using filer_pb.Mkdir
 	err = filer_pb.Mkdir(context.Background(), fs, dir, name, func(entry *filer_pb.Entry) {
 		mode := uint32(0700 | os.ModeDir) // Default to private permissions for home dirs
 		entry.Attributes.FileMode = mode
-		entry.Attributes.Uid = fs.user.Uid
-		entry.Attributes.Gid = fs.user.Gid
+		entry.Attributes.Uid = p.Uid()
+		entry.Attributes.Gid = p.Gid()
 		now := time.Now().Unix()
 		entry.Attributes.Crtime = now
 		entry.Attributes.Mtime = now
 		if entry.Extended == nil {
 			entry.Extended = make(map[string][]byte)
 		}
-		entry.Extended["creator"] = []byte(fs.user.Username)
+		entry.Extended["creator"] = []byte(p.Name())
 	})
 
 	if err != nil {
 		return fmt.Errorf("failed to create home directory: %w", err)
 	}
 
-	glog.V(0).Infof("Successfully created home directory for user %s: %s", fs.user.Username, fs.user.HomeDir)
+	glog.V(0).Infof("Successfully created home directory for user %s: %s", p.Name(), homeDir)
 	return nil
 }

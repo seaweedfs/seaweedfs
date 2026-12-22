@@ -1,6 +1,11 @@
 package auth
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/security/user"
+)
 
 // acceptAllStore records whether the store was consulted and accepts any password.
 type acceptAllStore struct {
@@ -8,9 +13,9 @@ type acceptAllStore struct {
 	called bool
 }
 
-func (s *acceptAllStore) ValidatePassword(string, []byte) bool {
+func (s *acceptAllStore) Authenticate(_ context.Context, username string, _ user.Credential, _ string) (user.Principal, error) {
 	s.called = true
-	return true
+	return user.NewPrincipal(&user.User{Username: username}), nil
 }
 
 // An empty password must be rejected before the store is consulted, so a store
