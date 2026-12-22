@@ -246,3 +246,32 @@ func TestWriteDoesNotGoIntoAFileThatTookTheRemoteOnlyName(t *testing.T) {
 		t.Fatalf("the file that took the name became %v", peer.entry)
 	}
 }
+
+// Without an open handle, a truncate took the cache's answer as the file to
+// cut, so a file that took the remote-only name lost its tail.
+func TestTruncateWithoutAHandleDoesNotCutAFileThatTookTheRemoteOnlyName(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	w.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle})
+	chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 2, FileKey: 7, Cookie: 1}, Size: 12, ModifiedTsNs: 1}
+	peer.mu.Lock()
+	peer.blobs[chunk.GetFileIdString()] = []byte("abcdefghijkl")
+	peer.entry = &filer_pb.Entry{
+		Name:       "file",
+		Attributes: &filer_pb.FuseAttributes{Inode: 77, Uid: 2000, Gid: 20, FileMode: 0644, FileSize: 12, Mtime: 20},
+		Chunks:     []*filer_pb.FileChunk{chunk},
+		CommitTsNs: 20000,
+	}
+	replacement := proto.Clone(peer.entry).(*filer_pb.Entry)
+	peer.mu.Unlock()
+
+	in := &fuse.SetAttrIn{}
+	in.NodeId, in.Valid, in.Size = 42, fuse.FATTR_SIZE, 6
+	if code := w.SetAttr(nil, in, &fuse.AttrOut{}); code == fuse.OK {
+		t.Fatal("the truncate went into the file that took the name")
+	}
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	if !proto.Equal(peer.entry, replacement) {
+		t.Fatalf("the file that took the name became %v", peer.entry)
+	}
+}

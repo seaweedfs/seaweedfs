@@ -161,11 +161,16 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	// A size other than zero keeps bytes of the remote object, which a later
 	// cache would otherwise install over the new size.
 	if size, ok := input.GetSize(); ok && size != 0 && fh == nil && path != "" && entry.IsInRemoteOnly() {
-		var err error
-		if entry, err = wfs.cacheRemoteOnlyEntry(ctx, path); err != nil {
+		cached, err := wfs.cacheRemoteOnlyEntry(ctx, path)
+		if err != nil {
 			glog.Errorf("setattr %v size=%v: %v", path, size, err)
 			return fuse.EIO
 		}
+		if !sameContentFile(cached, entry) {
+			glog.Errorf("setattr %v size=%v: the name holds another file now", path, size)
+			return fuse.EIO
+		}
+		entry = cached
 	}
 	// Without an open handle a size change is saved like the other attributes:
 	// the remembered entry may be one the filer no longer holds.
