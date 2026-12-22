@@ -1569,10 +1569,10 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		return
 	}
 	// A rename changes no content, and the handle of the same hard-linked file
-	// may have stored newer content since. Another filer's clock cannot tell:
-	// the handle keeps what it holds.
+	// may have stored newer content since. Another filer's clock cannot tell,
+	// the time of the last write does.
 	if invalidation.RenamedFrom != "" && sameHardLink(fh.baseEntry.Load().GetHardLinkId(), invalidation.HardLinkId) &&
-		!sameClockDomain(fh.entryVersionSignature.Load(), invalidation.Signatures) {
+		!sameClockDomain(fh.entryVersionSignature.Load(), invalidation.Signatures) && !writtenAfter(eventEntry, fh.baseEntry.Load()) {
 		return
 	}
 
@@ -1849,6 +1849,13 @@ func (wfs *WFS) nameOpenHardLink(renamed meta_cache.EntryInvalidation) {
 	if !fh.isDeleted {
 		wfs.inodeToPath.AddAlias(fh.inode, renamed.RenamedTo)
 	}
+}
+
+// writtenAfter reports whether a was written later than b, by the clocks of
+// their writers.
+func writtenAfter(a, b *filer_pb.Entry) bool {
+	at, bt := a.GetAttributes(), b.GetAttributes()
+	return at.GetMtime() > bt.GetMtime() || at.GetMtime() == bt.GetMtime() && at.GetMtimeNs() > bt.GetMtimeNs()
 }
 
 // sameHardLink reports whether both ids are set and name the same file.

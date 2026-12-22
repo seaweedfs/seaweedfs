@@ -118,27 +118,63 @@ func TestLateRenameEventNamesTheOpenHardLink(t *testing.T) {
 }
 
 // Another mount rewrites the open file through a name this one never saw and
-// renames that name. The event, logged by the filer the handle's entry came
-// from, is newer than what the handle holds: the handle takes the new content,
-// which shares no chunk with its own, and the file keeps the new name.
+// renames that name. The handle takes the new content, which shares no chunk
+// with its own, and the file keeps the new name: by the event's position when
+// it was logged by the filer the handle's entry came from, else by the time of
+// the write.
 func TestPeerRewriteAndRenameOfAnUnknownName(t *testing.T) {
-	wfs, fake, fh, inode := openLinkTestFile(t)
-	linkInRoot(t, wfs, inode, "final")
-	wfs.inodeToPath.RemovePath("/tmp", nil)
-	rewritten := fake.stored("tmp")
-	rewritten.Chunks = []*filer_pb.FileChunk{linkHandleChunk(8, 0)}
-	fake.mu.Lock()
-	fake.store(rewritten)
-	fake.mu.Unlock()
+	for _, tc := range []struct {
+		name      string
+		signature int32
+		mtime     int64
+	}{
+		{"same clock", 0, 1},
+		{"another clock", 7, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			fh.entryVersionSignature.Store(tc.signature)
+			wfs.inodeToPath.RemovePath("/tmp", nil)
+			rewritten := fake.stored("tmp")
+			rewritten.Chunks = []*filer_pb.FileChunk{linkHandleChunk(8, 0)}
+			rewritten.Attributes.Mtime = tc.mtime
+			fake.mu.Lock()
+			fake.store(rewritten)
+			fake.mu.Unlock()
 
-	deliverPeerDelete(t, wfs, peerRename(fake, "tmp", "moved"))
-	wantChunks(t, "the handle", fh.GetEntry().GetEntry(), 8)
-	wantInodeAt(t, wfs, "/moved", inode)
-	peerUnlink(t, wfs, fake, "final")
-	if code := appendAndFlush(t, wfs, fh, 10); code != fuse.OK {
-		t.Fatalf("flush after the peer removed the other name: %v", code)
+			deliverPeerDelete(t, wfs, peerRename(fake, "tmp", "moved", 5))
+			wantChunks(t, "the handle", fh.GetEntry().GetEntry(), 8)
+			wantInodeAt(t, wfs, "/moved", inode)
+			peerUnlink(t, wfs, fake, "final")
+			if code := appendAndFlush(t, wfs, fh, 10); code != fuse.OK {
+				t.Fatalf("flush after the peer removed the other name: %v", code)
+			}
+			wantChunks(t, "/moved", fake.stored("moved"), 8, 10)
+		})
 	}
-	wantChunks(t, "/moved", fake.stored("moved"), 8, 10)
+}
+
+func TestWrittenAfter(t *testing.T) {
+	at := func(sec int64, ns int32) *filer_pb.Entry {
+		return &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Mtime: sec, MtimeNs: ns}}
+	}
+	for _, tc := range []struct {
+		a, b *filer_pb.Entry
+		want bool
+	}{
+		{at(2, 0), at(1, 5), true},
+		{at(1, 5), at(1, 4), true},
+		{at(1, 5), at(1, 5), false},
+		{at(1, 4), at(1, 5), false},
+		{at(1, 5), at(2, 0), false},
+		{at(1, 0), nil, true},
+		{nil, at(1, 0), false},
+	} {
+		if got := writtenAfter(tc.a, tc.b); got != tc.want {
+			t.Errorf("writtenAfter(%v, %v) = %v", tc.a.GetAttributes(), tc.b.GetAttributes(), got)
+		}
+	}
 }
 
 // The file is opened by its nodeid after the peer renamed its first name and
