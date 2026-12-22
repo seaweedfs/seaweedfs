@@ -545,18 +545,26 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		}
 	}
 	// Replacing a hard link lowers its count, as Unlink does: take the same
-	// lock, and the count again under it.
-	if len(newEntry.GetHardLinkId()) > 0 {
+	// lock, and the count again under it. A name that holds another hard link
+	// by then takes that one's lock.
+	for len(newEntry.GetHardLinkId()) > 0 {
 		hlKey := string(newEntry.HardLinkId)
 		lock := wfs.hardLinkLockTable.AcquireLock("rename", hlKey, util.ExclusiveLock)
-		defer wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
-		if fresh, _, freshCode := wfs.maybeLoadEntry(ctx, newPath); freshCode == fuse.OK {
-			newEntry = fresh
-		} else if freshCode == fuse.ENOENT {
-			newEntry = nil
-		} else {
+		fresh, _, freshCode := wfs.maybeLoadEntry(ctx, newPath)
+		if freshCode != fuse.OK && freshCode != fuse.ENOENT {
+			wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
 			return freshCode
 		}
+		if freshCode == fuse.ENOENT {
+			fresh = nil
+		}
+		if string(fresh.GetHardLinkId()) == hlKey {
+			defer wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
+			newEntry = fresh
+			break
+		}
+		wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
+		newEntry = fresh
 	}
 
 	// POSIX: enforce sticky bit on the destination directory when replacing an existing entry.
