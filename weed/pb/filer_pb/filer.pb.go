@@ -2979,6 +2979,9 @@ type AppendToEntryRequest struct {
 	MustExist     bool   `protobuf:"varint,5,opt,name=must_exist,json=mustExist,proto3" json:"must_exist,omitempty"`
 	ExpectedInode uint64 `protobuf:"varint,6,opt,name=expected_inode,json=expectedInode,proto3" json:"expected_inode,omitempty"`
 	IsMoved       bool   `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"` // set on a forwarded request so the owner applies it locally
+	// Carried into the append's metadata event, as for the other mutations, so
+	// that a mount recognizes its own append when the subscription returns it.
+	Signatures    []int32 `protobuf:"varint,8,rep,packed,name=signatures,proto3" json:"signatures,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3060,6 +3063,13 @@ func (x *AppendToEntryRequest) GetIsMoved() bool {
 		return x.IsMoved
 	}
 	return false
+}
+
+func (x *AppendToEntryRequest) GetSignatures() []int32 {
+	if x != nil {
+		return x.Signatures
+	}
+	return nil
 }
 
 type AppendToEntryResponse struct {
@@ -8140,7 +8150,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0fclient_atime_ns\x18\x03 \x01(\x03R\rclientAtimeNs\"a\n" +
 	"\x17TouchAccessTimeResponse\x12,\n" +
 	"\x12persisted_atime_ns\x18\x01 \x01(\x03R\x10persistedAtimeNs\x12\x18\n" +
-	"\aupdated\x18\x02 \x01(\bR\aupdated\"\xed\x02\n" +
+	"\aupdated\x18\x02 \x01(\bR\aupdated\"\x8d\x03\n" +
 	"\x14AppendToEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x1d\n" +
 	"\n" +
@@ -8151,7 +8161,10 @@ const file_filer_proto_rawDesc = "" +
 	"\n" +
 	"must_exist\x18\x05 \x01(\bR\tmustExist\x12%\n" +
 	"\x0eexpected_inode\x18\x06 \x01(\x04R\rexpectedInode\x12\x19\n" +
-	"\bis_moved\x18\a \x01(\bR\aisMoved\x1a<\n" +
+	"\bis_moved\x18\a \x01(\bR\aisMoved\x12\x1e\n" +
+	"\n" +
+	"signatures\x18\b \x03(\x05R\n" +
+	"signatures\x1a<\n" +
 	"\x0eChunkAuthEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"b\n" +

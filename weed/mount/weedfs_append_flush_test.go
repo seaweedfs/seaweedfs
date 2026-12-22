@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -1059,5 +1060,91 @@ func TestAppendAcrossARename(t *testing.T) {
 				wantFileOfThreeRecords(t, fh, fake)
 			}
 		})
+	}
+}
+
+// appendEvent is the metadata event of the last append fake stored, logged by
+// a filer at tsNs with the signatures the request brought.
+func appendEvent(fake *appendFiler, tsNs int64) *filer_pb.SubscribeMetadataResponse {
+	fake.mu.Lock()
+	signatures := append(slices.Clone(fake.lastAppend.GetSignatures()), 99)
+	fake.mu.Unlock()
+	return &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "file"}, NewEntry: fake.entry(), NewParentPath: "/dir", Signatures: signatures}}
+}
+
+// A log is appended to, rotated away and created again, and the append's event
+// arrives only then, from a filer other than the one behind the new file's
+// version. Taken for a peer's, it marked the new file's handle deleted, and
+// what was written to it after was dropped with close returning success.
+func TestDelayedOwnAppendEventLeavesTheNextFileAtItsName(t *testing.T) {
+	const crtime = int64(1796392775)
+	wfs := newInvalidateTestWFS(t)
+	fake := attachAppendFiler(t, wfs)
+	path := util.FullPath("/dir/file")
+	open := func(entry *filer_pb.Entry, version entryVersion) *FileHandle {
+		inode := wfs.inodeToPath.Lookup(path, entry.Attributes.Crtime, false, false, entry.Attributes.Inode, true)
+		fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, entry, version.tsNs, version.signature, true)
+		fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
+		fh.RememberPath(path)
+		return fh
+	}
+
+	rotated := appendBaseEntry()
+	rotated.Attributes.Crtime = crtime
+	fake.stored = proto.Clone(rotated).(*filer_pb.Entry)
+	fh := open(rotated, entryVersion{tsNs: 4000})
+	writeOwnRecord(t, fh)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("append to the first file = %v, want OK", got)
+	}
+	delayed := appendEvent(fake, 4900)
+	wfs.ReleaseHandle(fh.fh)
+	wfs.inodeToPath.MovePath(path, "/dir/file.1", 0)
+
+	next := appendBaseEntry()
+	next.Attributes.Inode, next.Attributes.Crtime = appendFileInode+1, crtime+3
+	next.Chunks[0].FileId = "6,01637037d6"
+	fake.mu.Lock()
+	fake.stored = proto.Clone(next).(*filer_pb.Entry)
+	fake.mu.Unlock()
+	fh = open(next, entryVersion{tsNs: 6000, signature: 7})
+	defer wfs.ReleaseHandle(fh.fh)
+	applySubscribed(t, wfs, delayed)
+
+	writeOwnRecord(t, fh)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("append to the next file = %v, want OK", got)
+	}
+	if got := len(fake.entry().Chunks); got != 2 {
+		t.Fatalf("the next file holds %d chunks, want 2: its record was dropped (handle deleted=%v)", got, fh.isDeleted)
+	}
+}
+
+// Once an append is closed, a stat answers with the size the filer stored,
+// before the append's event and after it: the event is this mount's own and
+// refreshes no kernel attributes.
+func TestStatAfterAppendShowsStoredSize(t *testing.T) {
+	k := newKernelAttrTest(t)
+	fake := attachAppendFiler(t, k.wfs)
+	if err := k.wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", appendBaseEntry()), 4000); err != nil {
+		t.Fatalf("store entry: %v", err)
+	}
+	fh, _, _, _ := k.wfs.fhMap.AcquireFileHandle(k.wfs, k.inode, appendBaseEntry(), 4000, 0, true)
+	fh.setAuthoritativeBase(appendBaseEntry())
+	peerAppends(fake)
+	writeOwnRecord(t, fh)
+	if got := flushAppendHandle(k.wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	k.wfs.ReleaseHandle(fh.fh)
+
+	want := fake.entry().Attributes.FileSize
+	if got := k.getAttr().Size; got != want {
+		t.Fatalf("size before the append's event = %d, want %d", got, want)
+	}
+	k.apply(appendEvent(fake, 4900))
+	if got := k.getAttr().Size; got != want {
+		t.Fatalf("size after the append's event = %d, want %d", got, want)
 	}
 }
