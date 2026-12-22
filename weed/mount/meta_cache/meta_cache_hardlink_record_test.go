@@ -422,3 +422,22 @@ func TestSectionRefreshKeepsTheListedLinkCount(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckedUpdateFailsWithoutTheVersionOfTheRecord: an update that stores
+// the content of a hard link but not its version fails, and its listing is
+// read again.
+func TestCheckedUpdateFailsWithoutTheVersionOfTheRecord(t *testing.T) {
+	ctx := context.Background()
+	mc, _, dropped, _ := newFullDiskMetaCache(t, "/", "/d")
+	defer mc.Shutdown()
+	if err := mc.InsertEntry(ctx, linkedName("/d/f", linkedFileId, 8, 2), 100); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	mc.localStore = unfencedStore{mc.localStore}
+	if err := mc.UpdateEntryChecked(ctx, linkedName("/d/f", linkedFileId, 24, 2), 200); !errors.Is(err, errCacheDiskFull) {
+		t.Errorf("update: %v, want %v", err, errCacheDiskFull)
+	}
+	if got := dropped(); len(got) != 1 || got[0] != "/d" {
+		t.Errorf("dropped the listings of %v, want [/d]", got)
+	}
+}

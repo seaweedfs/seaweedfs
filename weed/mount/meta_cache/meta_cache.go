@@ -505,7 +505,7 @@ func (mc *MetaCache) UpdateEntryChecked(ctx context.Context, entry *filer.Entry,
 	err := mc.localStore.UpdateEntry(ctx, entry)
 	if err == nil {
 		mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
-		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, contentTsNs)
+		err = mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, contentTsNs)
 	}
 	mc.Unlock()
 	if err != nil {
