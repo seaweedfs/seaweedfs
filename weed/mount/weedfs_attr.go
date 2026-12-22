@@ -195,6 +195,10 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				if wormEnforced, _ := wfs.wormEnforcedForEntry(path, next); wormEnforced {
 					return fuse.EPERM
 				}
+				// The filer uncached the object after the cache above.
+				if size != 0 && next.IsInRemoteOnly() {
+					return fuse.Status(syscall.EAGAIN)
+				}
 				g, code := wfs.resizeEntry(ctx, input.NodeId, path, nil, next, size)
 				if code != fuse.OK {
 					return code

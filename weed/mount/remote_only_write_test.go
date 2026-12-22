@@ -20,13 +20,15 @@ import (
 // remoteCachePeer holds a file that is only in remote storage until the
 // mount has the filer cache it. The remote object is object, or
 // inlineTestContent when that is empty. The filer's clock is clockAhead
-// ahead of the mount's. The cached chunk is encrypted with sseType.
+// ahead of the mount's. The cached chunk is encrypted with sseType. With
+// evictAfterCache the filer uncaches the object right after it answers.
 type remoteCachePeer struct {
 	*g6ConditionalPeer
-	caches     int
-	object     string
-	clockAhead time.Duration
-	sseType    filer_pb.SSEType
+	caches          int
+	object          string
+	clockAhead      time.Duration
+	sseType         filer_pb.SSEType
+	evictAfterCache bool
 }
 
 func (s *remoteCachePeer) CacheRemoteObjectToLocalCluster(_ context.Context, r *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
@@ -44,7 +46,13 @@ func (s *remoteCachePeer) CacheRemoteObjectToLocalCluster(_ context.Context, r *
 		s.clock = max(max(s.clock, s.entry.CommitTsNs), 10000) + 1
 		s.entry.CommitTsNs = s.clock
 	}
-	return &filer_pb.CacheRemoteObjectToLocalClusterResponse{Entry: proto.Clone(s.entry).(*filer_pb.Entry), LogTsNs: s.entry.CommitTsNs}, nil
+	resp := &filer_pb.CacheRemoteObjectToLocalClusterResponse{Entry: proto.Clone(s.entry).(*filer_pb.Entry), LogTsNs: s.entry.CommitTsNs}
+	if s.evictAfterCache {
+		s.entry.Chunks = nil
+		s.clock++
+		s.entry.CommitTsNs = s.clock
+	}
+	return resp, nil
 }
 
 func openRemoteOnlyFile(t *testing.T) (*WFS, uint64, *remoteCachePeer) {
@@ -141,6 +149,28 @@ func TestTruncateOfRemoteOnlyFileWithoutAHandleHoldsThroughALaterWrite(t *testin
 	writeInlineFile(t, w, out.Fh, 3, "AB")
 	if got, want := storedInlineFile(t, w, out.Fh, peer.g6ConditionalPeer), "012AB5"; string(got) != want {
 		t.Fatalf("stored %q, want %q", got, want)
+	}
+}
+
+// The filer uncached the object between the cache and the save: the retry
+// stored the new size on the remote-only entry, so a later cache brought the
+// cut bytes back.
+func TestTruncateWithoutAHandleRefusesAnObjectUncachedBeforeTheSave(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	w.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle})
+	peer.mu.Lock()
+	peer.evictAfterCache = true
+	peer.mu.Unlock()
+
+	in := &fuse.SetAttrIn{}
+	in.NodeId, in.Valid, in.Size = 42, fuse.FATTR_SIZE, 6
+	if code := w.SetAttr(nil, in, &fuse.AttrOut{}); code == fuse.OK {
+		t.Fatal("the truncate was saved on the remote-only entry")
+	}
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	if !peer.entry.IsInRemoteOnly() || peer.entry.GetAttributes().GetFileSize() != uint64(len(inlineTestContent)) {
+		t.Fatalf("the remote-only entry became %v", peer.entry)
 	}
 }
 
