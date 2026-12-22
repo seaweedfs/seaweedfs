@@ -28,11 +28,28 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 )
 
 // maxRequestSize bounds one Kafka request, like socket.request.max.bytes, whose default it is.
 const maxRequestSize = 100 << 20
+
+// readRequest grows the buffer as the bytes arrive, so a size header alone cannot reserve maxRequestSize.
+func readRequest(r io.Reader, size int) ([]byte, error) {
+	buf := make([]byte, 0, min(size, 1<<20))
+	for {
+		n, err := io.ReadFull(r, buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			return nil, err
+		}
+		if len(buf) == size {
+			return buf, nil
+		}
+		grown := make([]byte, len(buf), min(size, 2*cap(buf)))
+		copy(grown, buf)
+		buf = grown
+	}
+}
 
 // GetAdvertisedAddress returns the host:port that should be advertised to clients
 // This handles the Docker networking issue where internal IPs aren't reachable by external clients
@@ -892,21 +909,11 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 		if err := conn.SetReadDeadline(time.Now().Add(timeoutConfig.ReadTimeout)); err != nil {
 		}
 
-		// Read the message into a pooled buffer, then copy to owned memory
-		// and return the pool buffer immediately.  The previous code used
-		// defer mem.Free which accumulated one deferred free per iteration,
-		// leaking pool buffers for the connection lifetime and risking
-		// use-after-free when the defers ran before processing goroutines
-		// finished draining.
-		poolBuf := mem.Allocate(int(size))
-		if _, err := io.ReadFull(r, poolBuf); err != nil {
-			mem.Free(poolBuf)
+		messageBuf, err := readRequest(r, int(size))
+		if err != nil {
 			_ = HandleTimeoutError(err, "read") // errorCode
 			return fmt.Errorf("read message: %w", err)
 		}
-		messageBuf := make([]byte, int(size))
-		copy(messageBuf, poolBuf)
-		mem.Free(poolBuf)
 
 		// Parse at least the basic header to get API key and correlation ID
 		if len(messageBuf) < 8 {

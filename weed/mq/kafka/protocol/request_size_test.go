@@ -1,10 +1,12 @@
 package protocol
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -53,5 +55,24 @@ func TestHandleConnRequestSize(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReadRequestAllocatesAsBytesArrive(t *testing.T) {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := readRequest(bytes.NewReader(make([]byte, 10)), maxRequestSize)
+	runtime.ReadMemStats(&after)
+	if err != io.ErrUnexpectedEOF {
+		t.Fatalf("err = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 4<<20 {
+		t.Fatalf("a 10-byte frame allocated %d bytes", allocated)
+	}
+
+	want := bytes.Repeat([]byte{7}, 5<<20+3)
+	got, err := readRequest(bytes.NewReader(want), len(want))
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("read %d bytes, err %v; want the %d bytes sent", len(got), err, len(want))
 	}
 }
