@@ -82,8 +82,10 @@ func (c *commandGrow) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 				if dn.Id == *dataNode {
 					dataNodeFound = true
 				}
+				// the master answers success for a location without such a disk
+				atLocation := (*dataCenter == "" || dc.Id == *dataCenter) && (*rack == "" || r.Id == *rack) && (*dataNode == "" || dn.Id == *dataNode)
 				for _, di := range dn.DiskInfos {
-					if !diskTypeFound && di.Type == types.ToDiskType(*diskType).String() {
+					if atLocation && di.Type == types.ToDiskType(*diskType).String() {
 						diskTypeFound = true
 					}
 					for _, vi := range di.VolumeInfos {
