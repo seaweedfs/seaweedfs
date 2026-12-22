@@ -652,3 +652,21 @@ func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
 		})
 	}
 }
+
+// A TTL below zero is none, on an update as on an insert.
+func TestUpdateEntryWithANegativeTtl(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	path := dir.Child("updated")
+	insertTestEntry(t, store, path, now, 0)
+	if err := store.UpdateEntry(ctx, &filer.Entry{
+		FullPath: path,
+		Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644, TtlSec: -1},
+	}); err != nil {
+		t.Fatalf("UpdateEntry: %v", err)
+	}
+	if ttl, err := store.Client.TTL(ctx, store.getKey(string(path))).Result(); err != nil || ttl != -1 {
+		t.Fatalf("TTL = %v, %v; want none", ttl, err)
+	}
+}

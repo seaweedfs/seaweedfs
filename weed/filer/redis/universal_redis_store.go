@@ -92,7 +92,9 @@ func (store *UniversalRedisStore) UpdateEntry(ctx context.Context, entry *filer.
 	if err != nil {
 		return err
 	}
-	updated, err := store.Client.SetXX(ctx, string(entry.FullPath), value, time.Duration(entry.TtlSec)*time.Second).Result()
+	// Set leaves out a TTL below zero, SetXX sends it and redis refuses the write
+	ttl := time.Duration(max(entry.TtlSec, 0)) * time.Second
+	updated, err := store.Client.SetXX(ctx, string(entry.FullPath), value, ttl).Result()
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
