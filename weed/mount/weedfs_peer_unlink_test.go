@@ -516,6 +516,53 @@ func TestHardLinkWithTheInodeNumberOfAnOpenFile(t *testing.T) {
 	}
 }
 
+// The kernel forgets a listed name's inode, and the open file storing its
+// number closes, while the listing replies: the listing enters the name again,
+// and the reply carries the inode it counted.
+func TestListingRacingForgetRepliesTheInodeItCounts(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.dhMap = NewDirectoryHandleToInode()
+	linkInRoot(t, wfs, inode, "final")
+	fake.mu.Lock()
+	fake.store(&filer_pb.Entry{Name: "other", HardLinkId: []byte("another file's link"), HardLinkCounter: 2,
+		Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600, Uid: 2000, Gid: 20, Crtime: 2, Mtime: 2, Ctime: 2}})
+	fake.mu.Unlock()
+	own := lookupInRoot(t, wfs, "other")
+	wfs.inodeToPath.MarkChildrenCached("/")
+	for _, name := range []string{"tmp", "final", "other"} {
+		if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored(name)), 1); err != nil {
+			t.Fatalf("cache %s: %v", name, err)
+		}
+	}
+	sink := &forgetSink{benchSink: benchSink{plus: true, takesRef: true, sinkLimit: 16}, onAdd: func(entry fuse.DirEntry) {
+		if entry.Name == "other" {
+			wfs.ReleaseHandle(fh.fh)
+			wfs.inodeToPath.Forget(own, 1, nil, nil)
+		}
+	}}
+	dh, _ := wfs.AcquireDirectoryHandle()
+	defer wfs.ReleaseDirectoryHandle(dh)
+	in := &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: 1}, Fh: uint64(dh), Size: 1 << 20}
+	if code := wfs.doReadDirectory(context.Background(), in, sink, true); code != fuse.OK {
+		t.Fatalf("readdirplus: %v", code)
+	}
+	for _, out := range sink.attrs {
+		if out.NodeId != 0 && !wfs.inodeToPath.HasInode(out.NodeId) {
+			t.Fatalf("the reply carries inode %d, which the table does not hold", out.NodeId)
+		}
+	}
+}
+
+type forgetSink struct {
+	benchSink
+	onAdd func(fuse.DirEntry)
+}
+
+func (s *forgetSink) AddEntryPlus(entry fuse.DirEntry) *fuse.EntryOut {
+	s.onAdd(entry)
+	return s.benchSink.AddEntryPlus(entry)
+}
+
 // A peer gives the open file its first other name, and the event has yet to
 // arrive: the handle knows no link id, and the new name is still the file's.
 func TestLookupOfTheFirstLinkAPeerGaveAnOpenFile(t *testing.T) {
