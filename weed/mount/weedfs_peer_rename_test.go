@@ -1,0 +1,342 @@
+//go:build !freebsd
+
+package mount
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"slices"
+	"syscall"
+	"testing"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// peerRename moves a name on the filer the way another mount does and returns
+// the rename's event, which this mount's subscription has not received yet.
+// The filer stamps the moved file.
+func peerRename(fake *hardLinkFiler, from, to string, signatures ...int32) *filer_pb.SubscribeMetadataResponse {
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	before := fake.resolve(from)
+	fake.stamp++
+	fake.blobs[string(before.HardLinkId)].CommitTsNs = fake.stamp
+	fake.records[to] = &filer_pb.Entry{Name: to, HardLinkId: before.HardLinkId}
+	delete(fake.records, from)
+	return &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp, EventNotification: &filer_pb.EventNotification{
+		OldEntry: before, NewEntry: fake.resolve(to), NewParentPath: "/", Signatures: signatures}}
+}
+
+// rewriteAndFlush replaces the whole content of the open file by one chunk.
+func rewriteAndFlush(t *testing.T, wfs *WFS, fh *FileHandle, key uint64) fuse.Status {
+	t.Helper()
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks, e.Attributes.FileSize = []*filer_pb.FileChunk{linkHandleChunk(key, 0)}, 100
+	})
+	fh.dirtyMetadata = true
+	return wfs.doFlush(context.Background(), fh, 1000, 20, false, 0)
+}
+
+func wantChunks(t *testing.T, what string, entry *filer_pb.Entry, want ...uint64) {
+	t.Helper()
+	if got := chunkFileKeys(entry); !slices.Equal(got, want) {
+		t.Fatalf("%s holds chunks %v, want %v", what, got, want)
+	}
+}
+
+func wantInodeAt(t *testing.T, wfs *WFS, path util.FullPath, want uint64) {
+	t.Helper()
+	if got, _ := wfs.inodeToPath.GetInode(path); got != want {
+		t.Fatalf("%s resolves to inode %d, want %d", path, got, want)
+	}
+}
+
+// Another mount renames one of the two names of an open file. A write here is
+// stored before the rename's event arrives: refused at the old name when that
+// is the one the handle publishes through, and then stored under the other. The
+// handle keeps that write over the event's older entry, also when the filer
+// that logged the event has a store, and so a clock, of its own. The new name
+// becomes one of the file's, looked up here before or not: once the peer
+// removes the other name, the handle publishes through it.
+func TestLateRenameEventNamesTheOpenHardLink(t *testing.T) {
+	type variant struct {
+		renamed, other string
+		write          string
+		lookedUp       bool
+		otherClock     bool
+	}
+	var variants []variant
+	for _, write := range []string{"none", "append", "rewrite"} {
+		for _, lookedUp := range []bool{false, true} {
+			for _, otherClock := range []bool{false, true} {
+				variants = append(variants, variant{"tmp", "final", write, lookedUp, otherClock}, variant{"final", "tmp", write, lookedUp, otherClock})
+			}
+		}
+	}
+	for _, v := range variants {
+		t.Run(fmt.Sprintf("%+v", v), func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			event := peerRename(fake, v.renamed, "moved", 5)
+			code, held := fuse.OK, []uint64{1}
+			switch v.write {
+			case "append":
+				code, held = appendAndFlush(t, wfs, fh, 9), []uint64{1, 9}
+			case "rewrite":
+				code, held = rewriteAndFlush(t, wfs, fh, 9), []uint64{9}
+			}
+			if code != fuse.OK {
+				t.Fatalf("flush before the event: %v", code)
+			}
+			if v.otherClock {
+				fh.entryVersionSignature.Store(7)
+			}
+			if v.lookedUp {
+				wfs.inodeToPath.Lookup("/moved", 1, false, true, 42, true)
+			}
+
+			deliverPeerDelete(t, wfs, event)
+			wantChunks(t, "the handle", fh.GetEntry().GetEntry(), held...)
+			wantInodeAt(t, wfs, "/moved", inode)
+			wantInodeAt(t, wfs, util.FullPath("/"+v.renamed), 0)
+			if code := appendAndFlush(t, wfs, fh, 10); code != fuse.OK {
+				t.Fatalf("flush after the event: %v", code)
+			}
+
+			peerUnlink(t, wfs, fake, v.other)
+			if code := appendAndFlush(t, wfs, fh, 11); code != fuse.OK {
+				t.Fatalf("flush after the peer removed %s: %v", v.other, code)
+			}
+			wantChunks(t, "/moved", fake.stored("moved"), append(held, 10, 11)...)
+		})
+	}
+}
+
+// Another mount rewrites the open file through a name this one never saw and
+// renames that name. The event, logged by the filer the handle's entry came
+// from, is newer than what the handle holds: the handle takes the new content,
+// which shares no chunk with its own, and the file keeps the new name.
+func TestPeerRewriteAndRenameOfAnUnknownName(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	wfs.inodeToPath.RemovePath("/tmp", nil)
+	rewritten := fake.stored("tmp")
+	rewritten.Chunks = []*filer_pb.FileChunk{linkHandleChunk(8, 0)}
+	fake.mu.Lock()
+	fake.store(rewritten)
+	fake.mu.Unlock()
+
+	deliverPeerDelete(t, wfs, peerRename(fake, "tmp", "moved"))
+	wantChunks(t, "the handle", fh.GetEntry().GetEntry(), 8)
+	wantInodeAt(t, wfs, "/moved", inode)
+	peerUnlink(t, wfs, fake, "final")
+	if code := appendAndFlush(t, wfs, fh, 10); code != fuse.OK {
+		t.Fatalf("flush after the peer removed the other name: %v", code)
+	}
+	wantChunks(t, "/moved", fake.stored("moved"), 8, 10)
+}
+
+// The file is opened by its nodeid after the peer renamed its first name and
+// before the event arrives. The open leaves the old name, and the event still
+// gives the open file the new one.
+func TestLateRenameEventAfterAnOpenLeftTheName(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.openMtimeCache = map[uint64][2]int64{}
+	linkInRoot(t, wfs, inode, "final")
+	wfs.ReleaseHandle(fh.fh)
+	event := peerRename(fake, "tmp", "moved")
+	in := &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Flags: uint32(os.O_WRONLY)}
+	out := &fuse.OpenOut{}
+	code := wfs.Open(make(chan struct{}), in, out)
+	if code == fuse.Status(syscall.ESTALE) { // the kernel opens once more
+		code = wfs.Open(make(chan struct{}), in, out)
+	}
+	if code != fuse.OK {
+		t.Fatalf("open after the peer renamed the first name: %v", code)
+	}
+	reopened := wfs.GetHandle(FileHandleId(out.Fh))
+	t.Cleanup(func() { wfs.ReleaseHandle(reopened.fh) })
+	wantInodeAt(t, wfs, "/tmp", 0)
+
+	deliverPeerDelete(t, wfs, event)
+	wantInodeAt(t, wfs, "/moved", inode)
+	peerUnlink(t, wfs, fake, "final")
+	if code := appendAndFlush(t, wfs, reopened, 2); code != fuse.OK {
+		t.Fatalf("flush after the peer removed the other name: %v", code)
+	}
+	wantChunks(t, "/moved", fake.stored("moved"), 1, 2)
+}
+
+// The peer renames a name the handle was flushed off, and by the time the
+// event arrives a new file is open here at the old name. That file keeps the
+// name, and the renamed one gets its new name though nothing looked it up.
+func TestLateRenameEventPassesANewFileAtTheOldName(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	event := peerRename(fake, "tmp", "moved")
+	if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+		t.Fatalf("flush: %v", code)
+	}
+	created := wfs.inodeToPath.Lookup("/tmp", 5, false, false, 0, true)
+	other, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, created, &filer_pb.Entry{Name: "tmp",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0o600, Crtime: 5, Mtime: 5}}, event.TsNs+1, 0)
+	t.Cleanup(func() { other.dirtyPages.Destroy() })
+
+	deliverPeerDelete(t, wfs, event)
+	wantInodeAt(t, wfs, "/tmp", created)
+	wantInodeAt(t, wfs, "/moved", inode)
+	if fh.isDeleted || other.isDeleted {
+		t.Fatalf("marked deleted: the renamed file %v, the new one %v", fh.isDeleted, other.isDeleted)
+	}
+}
+
+// Two names of a file whose entry has no inode number are open here as two
+// inodes. The rename moves the one at the old name, and the other handle, of
+// the same file, does not count as replaced.
+func TestPeerRenameOfALinkOpenAsTwoInodes(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	wfs.inodeToPath.RemovePath("/final", nil)
+	second := wfs.inodeToPath.Lookup("/final", 1, false, false, 0, true)
+	other, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, second, fake.stored("final"), fake.stamp, 0)
+	t.Cleanup(func() { other.dirtyPages.Destroy() })
+	for range 100 { // whatever order the map gives them in
+		if got := wfs.fhMap.FindHardLink(fh.baseEntry.Load().HardLinkId, inode); got != fh {
+			t.Fatal("found the other handle of the file, not the one on the inode asked for")
+		}
+	}
+	deliverPeerDelete(t, wfs, peerRename(fake, "tmp", "moved"))
+	wantInodeAt(t, wfs, "/moved", inode)
+	wantInodeAt(t, wfs, "/final", second)
+	if fh.isDeleted || other.isDeleted {
+		t.Fatalf("marked deleted: the renamed name's handle %v, the other's %v", fh.isDeleted, other.isDeleted)
+	}
+}
+
+// Only a rename's event leaves the content alone. A peer's write that a filer
+// with a clock of its own logged reaches the open handle as before.
+func TestPeerWriteOnAnotherClockReachesTheOpenHardLink(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	fh.entryVersionSignature.Store(7)
+	before, written := fake.stored("final"), fake.stored("final")
+	written.Chunks = append(written.Chunks, linkHandleChunk(8, 100))
+	fake.mu.Lock()
+	event := &filer_pb.SubscribeMetadataResponse{Directory: "/", EventNotification: &filer_pb.EventNotification{
+		OldEntry: before, NewEntry: fake.store(written), NewParentPath: "/", Signatures: []int32{5}}}
+	event.TsNs = fake.stamp
+	fake.mu.Unlock()
+	deliverPeerDelete(t, wfs, event)
+	wantChunks(t, "the handle", fh.GetEntry().GetEntry(), 1, 8)
+}
+
+// A rename's event gives an open file no name that is not the file's by now,
+// and a handle marked deleted, whose flushes are skipped, no name at all.
+func TestLateRenameEventLeavesOtherNamesAlone(t *testing.T) {
+	const another = 77
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, wfs *WFS, fh *FileHandle)
+		own     bool
+		want    uint64
+	}{
+		"free": {want: 42},
+		"another file's": {prepare: func(t *testing.T, wfs *WFS, _ *FileHandle) {
+			wfs.inodeToPath.Lookup("/moved", 5, false, false, another, true)
+		}, want: another},
+		"handle deleted": {prepare: func(t *testing.T, _ *WFS, fh *FileHandle) { fh.isDeleted = true }},
+		"not hard links": {prepare: func(t *testing.T, _ *WFS, fh *FileHandle) { fh.baseEntry.Store(&filer_pb.Entry{Name: "final"}) }},
+		"inode forgotten": {prepare: func(t *testing.T, wfs *WFS, fh *FileHandle) {
+			wfs.inodeToPath.Forget(fh.inode, 2, nil, nil)
+		}},
+		"this mount's own":   {own: true},
+		"cached, gone again": {prepare: func(t *testing.T, wfs *WFS, _ *FileHandle) { wfs.inodeToPath.MarkChildrenCached("/") }},
+		"cached, replaced":   {prepare: func(t *testing.T, wfs *WFS, _ *FileHandle) { cacheInRoot(t, wfs, &filer_pb.Entry{Name: "moved"}) }},
+		"cached, still the file's": {prepare: func(t *testing.T, wfs *WFS, fh *FileHandle) {
+			cacheInRoot(t, wfs, &filer_pb.Entry{Name: "moved", HardLinkId: fh.baseEntry.Load().HardLinkId})
+		}, want: 42},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			wfs.inodeToPath.RemovePath("/tmp", nil)
+			if tc.prepare != nil {
+				tc.prepare(t, wfs, fh)
+			}
+			invalidation := meta_cache.EntryInvalidation{Path: "/tmp", RenamedTo: "/moved", TsNs: fake.stamp + 1, HardLinkId: fh.baseEntry.Load().HardLinkId}
+			if tc.own {
+				invalidation.Signatures = []int32{wfs.signature}
+			}
+			wfs.onEntryInvalidation(invalidation)
+			wantInodeAt(t, wfs, "/moved", tc.want)
+		})
+	}
+}
+
+// cacheInRoot puts entry into the cached listing of the root.
+func cacheInRoot(t *testing.T, wfs *WFS, entry *filer_pb.Entry) {
+	t.Helper()
+	wfs.inodeToPath.MarkChildrenCached("/")
+	entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0o600, Crtime: 5, Mtime: 5}
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", entry), 1<<40); err != nil {
+		t.Fatalf("cache /%s: %v", entry.Name, err)
+	}
+}
+
+// A peer removes one name of the open file, and a write here is stored through
+// the handle's name before the event arrives. The handle's content is newer
+// than the event, and the removed name still leaves the file: a file created
+// at it later would share the inode. It stays where it is the file's again.
+func TestLateUnlinkEventAfterAFlushTakesTheName(t *testing.T) {
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, wfs *WFS, fh *FileHandle)
+		own     bool
+		stays   bool
+	}{
+		"gone":             {},
+		"cached, replaced": {prepare: func(t *testing.T, wfs *WFS, _ *FileHandle) { cacheInRoot(t, wfs, &filer_pb.Entry{Name: "final"}) }},
+		"cached, relinked": {prepare: func(t *testing.T, wfs *WFS, fh *FileHandle) {
+			cacheInRoot(t, wfs, &filer_pb.Entry{Name: "final", HardLinkId: fh.baseEntry.Load().HardLinkId})
+		}, stays: true},
+		"this mount's own": {own: true, stays: true},
+		// stored through it later than the event
+		"the handle's name": {prepare: func(t *testing.T, wfs *WFS, fh *FileHandle) {
+			wfs.inodeToPath.RemovePath("/tmp", nil)
+			wfs.inodeToPath.AddAlias(fh.inode, "/tmp")
+		}, stays: true},
+		"another file's": {prepare: func(t *testing.T, _ *WFS, fh *FileHandle) {
+			fh.baseEntry.Store(&filer_pb.Entry{Name: "final", HardLinkId: []byte("another")})
+		}, stays: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			event := peerDelete(t, fake, "final")
+			if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+				t.Fatalf("flush before the event: %v", code)
+			}
+			if tc.prepare != nil {
+				tc.prepare(t, wfs, fh)
+			}
+			link := event.EventNotification.OldEntry.HardLinkId
+			invalidation := meta_cache.EntryInvalidation{Path: "/final", Deleted: true, TsNs: event.TsNs, HardLinkId: link, LiveHardLinkId: link}
+			if tc.own {
+				invalidation.Signatures = []int32{wfs.signature}
+			}
+			wfs.onEntryInvalidation(invalidation)
+			if tc.stays {
+				wantInodeAt(t, wfs, "/final", inode)
+				return
+			}
+			wantInodeAt(t, wfs, "/final", 0)
+			if code := appendAndFlush(t, wfs, fh, 3); code != fuse.OK || fh.isDeleted {
+				t.Fatalf("flush after the event: %v, marked deleted %v", code, fh.isDeleted)
+			}
+			wantStored(t, fake, "tmp", 3, 1)
+		})
+	}
+}
