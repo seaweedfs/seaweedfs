@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -88,5 +89,19 @@ func TestRequestHeaderKeepsTheBody(t *testing.T) {
 				t.Errorf("v%d, %d topics: client id %v", version, count, header.ClientID)
 			}
 		}
+	}
+}
+
+// The first length byte of a client_id longer than 255 bytes is not zero.
+func TestRequestHeaderWithALongClientID(t *testing.T) {
+	clientID := strings.Repeat("c", 300)
+	request := []byte{0, byte(APIKeyCreateTopics), 0, 5, 0, 0, 0, 1, 1, 44}
+	request = append(append(request, clientID...), "body"...)
+	header, body, err := ParseRequestHeader(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if header.ClientID == nil || *header.ClientID != clientID || string(body) != "body" {
+		t.Fatalf("got client id %v and body %q", header.ClientID, body)
 	}
 }

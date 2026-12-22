@@ -358,8 +358,12 @@ type FlexibleVersionHeader struct {
 	TaggedFields  *TaggedFields
 }
 
-// parseRegularHeader parses a regular (non-flexible) Kafka request header
-func parseRegularHeader(data []byte) (*FlexibleVersionHeader, []byte, error) {
+// ParseRequestHeader parses a Kafka request header and returns the rest of the request.
+//
+// client_id is a regular string in every version, the flexible ones included (KIP-482). Their
+// header also ends in tagged fields, which stay at the front of the returned body: not every
+// client sends them.
+func ParseRequestHeader(data []byte) (*FlexibleVersionHeader, []byte, error) {
 	if len(data) < 8 {
 		return nil, nil, fmt.Errorf("header too short")
 	}
@@ -394,83 +398,6 @@ func parseRegularHeader(data []byte) (*FlexibleVersionHeader, []byte, error) {
 		clientID := string(data[offset : offset+int(clientIDLen)])
 		header.ClientID = &clientID
 		offset += int(clientIDLen)
-	}
-
-	return header, data[offset:], nil
-}
-
-// ParseRequestHeader parses a Kafka request header, handling both regular and flexible versions
-func ParseRequestHeader(data []byte) (*FlexibleVersionHeader, []byte, error) {
-	if len(data) < 8 {
-		return nil, nil, fmt.Errorf("header too short")
-	}
-
-	header := &FlexibleVersionHeader{}
-	offset := 0
-
-	// API Key (2 bytes)
-	header.APIKey = binary.BigEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	// API Version (2 bytes)
-	header.APIVersion = binary.BigEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	// Correlation ID (4 bytes)
-	header.CorrelationID = binary.BigEndian.Uint32(data[offset : offset+4])
-	offset += 4
-
-	// Client ID handling depends on flexible version
-	isFlexible := IsFlexibleVersion(header.APIKey, header.APIVersion)
-
-	// Clients send client_id as a regular string in flexible versions too (KIP-482), so its first
-	// byte is 0, or 0xff for null. Read as a compact string that is a null client_id, and the rest
-	// of the request parses as tagged fields by chance once it is long enough.
-	if isFlexible && len(data) > offset && (data[offset] == 0 || data[offset] == 0xff) {
-		return parseRegularHeader(data)
-	}
-
-	if isFlexible {
-		// Flexible versions use compact strings
-		clientID, consumed, err := DecodeFlexibleString(data[offset:])
-		if err != nil {
-			return nil, nil, fmt.Errorf("decode flexible client_id: %w", err)
-		}
-		offset += consumed
-
-		if clientID != "" {
-			header.ClientID = &clientID
-		}
-
-		// Parse tagged fields in header
-		taggedFields, consumed, err := DecodeTaggedFields(data[offset:])
-		if err != nil {
-			// If tagged fields parsing fails, this might be a regular header sent by kafka-go
-			// Fall back to regular header parsing
-			return parseRegularHeader(data)
-		}
-		offset += consumed
-		header.TaggedFields = taggedFields
-
-	} else {
-		// Regular versions use standard strings
-		if len(data) < offset+2 {
-			return nil, nil, fmt.Errorf("missing client_id length")
-		}
-
-		clientIDLen := int16(binary.BigEndian.Uint16(data[offset : offset+2]))
-		offset += 2
-
-		if clientIDLen >= 0 {
-			if len(data) < offset+int(clientIDLen) {
-				return nil, nil, fmt.Errorf("client_id truncated")
-			}
-
-			clientID := string(data[offset : offset+int(clientIDLen)])
-			header.ClientID = &clientID
-			offset += int(clientIDLen)
-		}
-		// No tagged fields in regular versions
 	}
 
 	return header, data[offset:], nil
