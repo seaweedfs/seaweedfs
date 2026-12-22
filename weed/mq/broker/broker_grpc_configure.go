@@ -21,6 +21,10 @@ import (
 // It generates an assignments based on existing allocations,
 // and then assign the partitions to the brokers.
 func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.ConfigureTopicRequest) (resp *mq_pb.ConfigureTopicResponse, err error) {
+	// Each partition takes a range of the ring, so the ring bounds the count.
+	if request.PartitionCount < 1 || request.PartitionCount > pub_balancer.MaxPartitionCount {
+		return nil, status.Errorf(codes.InvalidArgument, "partition count %d is not between 1 and %d", request.PartitionCount, pub_balancer.MaxPartitionCount)
+	}
 	if !b.isLockOwner() {
 		proxyErr := b.withBalancerClient(func(client mq_pb.SeaweedMessagingClient) error {
 			resp, err = client.ConfigureTopic(ctx, request)

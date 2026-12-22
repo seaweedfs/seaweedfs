@@ -37,7 +37,8 @@ func TestBalancerRequestsBeforeElection(t *testing.T) {
 	assert.Equal(t, codes.Unavailable, status.Code(err))
 
 	_, err = b.ConfigureTopic(context.Background(), &mq_pb.ConfigureTopicRequest{
-		Topic: &schema_pb.Topic{Namespace: "test", Name: "t"},
+		Topic:          &schema_pb.Topic{Namespace: "test", Name: "t"},
+		PartitionCount: 1,
 	})
 	assert.Equal(t, codes.Unavailable, status.Code(err))
 }
