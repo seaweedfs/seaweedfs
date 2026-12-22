@@ -104,3 +104,26 @@ func TestFilerConfReloadConcurrentReadNoRace(t *testing.T) {
 		t.Fatal("expected fsync after filer.conf reload")
 	}
 }
+
+func TestFilerConfConcurrentLookup(t *testing.T) {
+	f := newTestFiler(t, newStubFilerStore(), nil)
+	entry := &filer_pb.Entry{Content: []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 10 {
+			f.reloadFilerConfiguration(entry)
+			if !f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+				t.Error("missing reloaded rule")
+			}
+			f.LoadFilerConf() // no filer.conf in the store
+			if f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+				t.Error("stale rule after loading empty configuration")
+			}
+		}
+	}()
+	for range 100 {
+		f.FilerConf.MatchStorageRule("/data/file")
+	}
+	<-done
+}
