@@ -922,3 +922,47 @@ func TestQueuedCloseDuringUnlinkStaysUnlinked(t *testing.T) {
 		t.Fatal("the queued close recreated the unlinked file")
 	}
 }
+
+// A rename over one name of a file waits for an unlink of another name that
+// started first, and counts from what that unlink left. A sibling whose lookup
+// fails then gets the count the filer holds.
+func TestRenameOverAliasCountsAfterAConcurrentUnlink(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.inodeToPath.MarkChildrenCached("/")
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
+		t.Fatalf("cache /tmp: %v", err)
+	}
+	linkInRoot(t, wfs, inode, "final")
+	linkInRoot(t, wfs, inode, "third")
+	fake.mu.Lock()
+	fake.failName, fake.failLookups = "third", 1<<30
+	created := fake.store(&filer_pb.Entry{
+		Name:       "new",
+		Chunks:     []*filer_pb.FileChunk{linkHandleChunk(50, 0)},
+		Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 5, Mtime: 5, Ctime: 5},
+	})
+	fake.mu.Unlock()
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", created), created.CommitTsNs); err != nil {
+		t.Fatalf("cache /new: %v", err)
+	}
+	wfs.inodeToPath.Lookup("/new", 5, false, false, 77, true)
+
+	fake.deleteEntered, fake.deleteRelease = make(chan struct{}), make(chan struct{})
+	unlinked := make(chan struct{})
+	go func() {
+		defer close(unlinked)
+		unlinkInRoot(t, wfs, "final")
+	}()
+	<-fake.deleteEntered
+	renamed := make(chan fuse.Status, 1)
+	go func() { renamed <- renameFile(wfs, 1, 1, "new", "tmp") }()
+	waitAttributeReadFrame(t, "Rename", "AcquireLock")
+	close(fake.deleteRelease)
+	<-unlinked
+	if code := <-renamed; code != fuse.OK {
+		t.Fatalf("rename new over tmp: %v", code)
+	}
+	if got := cachedLink(t, wfs, "/third").HardLinkCounter; got != 1 {
+		t.Fatalf("/third shows %d links, want 1", got)
+	}
+}
