@@ -830,7 +830,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		return failed
 	}
 	if replacedLink {
-		wfs.refreshOtherNames(ctx, replacedInode, newEntry, 0, newPath)
+		wfs.refreshOtherNames(ctx, replacedInode, newEntry, 0, newPath, false)
 	}
 	wfs.inodeToPath.TouchDirectory(oldDir)
 	wfs.inodeToPath.TouchDirectory(newDir)

@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -187,12 +188,15 @@ func (s *hardLinkFiler) DeleteEntry(ctx context.Context, r *filer_pb.DeleteEntry
 	if record == nil {
 		return &filer_pb.DeleteEntryResponse{}, nil
 	}
+	old := s.resolve(r.Name)
 	delete(s.records, r.Name)
 	s.deleted = true
 	if len(record.HardLinkId) > 0 {
 		s.unlinkBlob(record.HardLinkId)
 	}
-	return &filer_pb.DeleteEntryResponse{}, nil
+	s.stamp++
+	return &filer_pb.DeleteEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: s.stamp,
+		EventNotification: &filer_pb.EventNotification{OldEntry: old}}}, nil
 }
 
 // StreamRenameEntry moves a name within "/", over what the new name held.
@@ -606,8 +610,7 @@ func TestRenameOverAliasKeepsOpenHandlePublishing(t *testing.T) {
 }
 
 // Renamed over or unlinked here, a file without another name is gone for its
-// open handle, also when the other name is one this mount does not know or has
-// not heard the removal of.
+// open handle, also when the other name is one this mount does not know.
 func TestRemovedOnlyNameStopsTheHandle(t *testing.T) {
 	for name, prepare := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler, fh *FileHandle){
 		"plain file": func(*testing.T, *WFS, *hardLinkFiler, *FileHandle) {},
@@ -623,16 +626,6 @@ func TestRemovedOnlyNameStopsTheHandle(t *testing.T) {
 			fh.linkRefresh = fh.baseEntry.Load().HardLinkId
 			if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
 				t.Fatalf("flush after a peer's unlink: %v", code)
-			}
-		},
-		"other name gone, cache stale": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, fh *FileHandle) {
-			wfs.inodeToPath.MarkChildrenCached("/")
-			if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
-				t.Fatalf("cache /tmp: %v", err)
-			}
-			linkInRoot(t, wfs, fh.inode, "final")
-			if _, err := fake.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Name: "final"}); err != nil {
-				t.Fatalf("a peer's unlink: %v", err)
 			}
 		},
 	} {
@@ -658,6 +651,107 @@ func TestRemovedOnlyNameStopsTheHandle(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Another mount took the other name before this one goes here, and its event
+// has not arrived. A removed file is gone for its open handle: the filer's
+// count says so at once after an unlink, after a rename the event does. A
+// renamed one is not, and no flush of it may be skipped: it fails until the
+// event brings the name.
+func TestRemovedNameWhoseOtherNameAPeerTook(t *testing.T) {
+	for _, renamed := range []bool{false, true} {
+		for op, remove := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler){
+			"rename over": func(t *testing.T, wfs *WFS, fake *hardLinkFiler) { renameNewOver(t, wfs, fake, "tmp") },
+			"unlink":      func(t *testing.T, wfs *WFS, _ *hardLinkFiler) { unlinkInRoot(t, wfs, "tmp") },
+		} {
+			t.Run(fmt.Sprintf("%s, renamed %v", op, renamed), func(t *testing.T) {
+				wfs, fake, fh, inode := openLinkTestFile(t)
+				wfs.inodeToPath.MarkChildrenCached("/")
+				if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
+					t.Fatalf("cache /tmp: %v", err)
+				}
+				linkInRoot(t, wfs, inode, "final")
+				var event *filer_pb.SubscribeMetadataResponse
+				if renamed {
+					fake.mu.Lock()
+					moved := fake.resolve("final")
+					old := &filer_pb.Entry{Name: "final", HardLinkId: moved.HardLinkId, Attributes: moved.Attributes}
+					moved.Name = "moved"
+					moved = fake.store(moved)
+					delete(fake.records, "final")
+					event = &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp, EventNotification: &filer_pb.EventNotification{OldEntry: old, NewEntry: moved, NewParentPath: "/"}}
+					fake.mu.Unlock()
+				} else {
+					event = peerDelete(t, fake, "final")
+				}
+				remove(t, wfs, fake)
+
+				atOnce := !renamed && op == "unlink"
+				if code := appendAndFlush(t, wfs, fh, 3); fh.isDeleted != atOnce || (code == fuse.OK) != atOnce {
+					t.Fatalf("before the event: deleted %v, flush %v", fh.isDeleted, code)
+				}
+				deliverPeerDelete(t, wfs, event)
+				if code := wfs.doFlush(context.Background(), fh, 1000, 20, false, metadataFlushTimeout); fh.isDeleted == renamed || code != fuse.OK {
+					t.Fatalf("after the event: deleted %v, flush %v", fh.isDeleted, code)
+				}
+				if renamed {
+					wantStored(t, fake, "moved", 2, 1)
+				} else if fake.stored("final") != nil {
+					t.Fatal("the flush recreated the removed name")
+				}
+				if op == "rename over" {
+					wantStored(t, fake, "tmp", 1, 0)
+				} else if fake.stored("tmp") != nil {
+					t.Fatal("the flush recreated the unlinked name")
+				}
+			})
+		}
+	}
+}
+
+// While an unlink here waits to refresh the handle, the event of a peer's
+// removal takes away the name the handle went to. The refresh reads the name
+// the handle has by then.
+func TestPeerUnlinkBeforeTheHandleIsRefreshed(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.inodeToPath.MarkChildrenCached("/")
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
+		t.Fatalf("cache /tmp: %v", err)
+	}
+	linkInRoot(t, wfs, inode, "second")
+	linkInRoot(t, wfs, inode, "third")
+
+	fake.deleteEntered, fake.deleteRelease = make(chan struct{}), make(chan struct{})
+	unlinked := make(chan struct{})
+	go func() {
+		defer close(unlinked)
+		unlinkInRoot(t, wfs, "tmp")
+	}()
+	<-fake.deleteEntered
+	locked := make(chan *util.ActiveLock, 1)
+	go func() { locked <- wfs.fhLockTable.AcquireLock("event", fh.fh, util.ExclusiveLock) }()
+	waitAttributeReadFrame(t, "TestPeerUnlinkBeforeTheHandleIsRefreshed", "AcquireLock")
+	close(fake.deleteRelease)
+	lock := <-locked
+	waitAttributeReadFrame(t, "refreshOtherNames", "AcquireLock")
+	fake.deleteEntered = nil
+	gone := fh.FullPath()
+	if _, err := fake.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Name: gone.Name()}); err != nil {
+		t.Fatalf("a peer's unlink of %s: %v", gone, err)
+	}
+	if !wfs.followSurvivingLink(fh, inode, gone) {
+		t.Fatalf("no name left after %s", gone)
+	}
+	wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	<-unlinked
+
+	if links := fh.GetEntry().GetEntry().HardLinkCounter; fh.isDeleted || links != 1 {
+		t.Fatalf("handle at %s: deleted %v, %d links, want 1", fh.FullPath(), fh.isDeleted, links)
+	}
+	if code := appendAndFlush(t, wfs, fh, 3); code != fuse.OK {
+		t.Fatalf("flush: %v", code)
+	}
+	wantStored(t, fake, fh.FullPath().Name(), 2, 1)
 }
 
 // With writeback caching close only queues the flush. Unlinking the alias,
