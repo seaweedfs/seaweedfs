@@ -215,6 +215,20 @@ func TestCopyFileRangeIntoRemoteOnlyFileKeepsItsContent(t *testing.T) {
 	}
 }
 
+// A copy from the source's end writes nothing, and needs nothing of the
+// destination's remote object.
+func TestCopyFileRangeFromTheSourceEndLeavesTheRemoteObject(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	src := openCopySource(t, w)
+	written, code := w.CopyFileRange(nil, &fuse.CopyFileRangeIn{FhIn: uint64(src.fh), FhOut: handle, OffIn: 6, OffOut: 4, Len: 3})
+	if code != fuse.OK || written != 0 {
+		t.Fatalf("copy: %d %v", written, code)
+	}
+	if peer.caches != 0 {
+		t.Fatalf("cached the remote object %d times for a copy of nothing", peer.caches)
+	}
+}
+
 // A peer put another file at the name before this mount heard of it: the
 // cache answers with that file, which a write through the handle must not
 // go into.

@@ -137,21 +137,10 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		defer func() { <-wfs.concurrentCopiersSem }()
 	}
 
-	if err := fhOut.cacheRemoteOnlyEntry(cancel); err != nil {
-		glog.Errorf("copy into %s: %v", fhOut.FullPath(), err)
-		return 0, fuse.EIO
-	}
-	// The cache may have installed a newer entry of the file, encrypted since.
-	if fhOut.entry.sseType() != filer_pb.SSEType_NONE {
-		return 0, fuse.ENOTSUP
-	}
 	// We want to stream the copy operation to avoid allocating massive buffers.
-	nowUnixNano := fhOut.writeTsNs(time.Now().UnixNano())
-	// The destination's bytes inside its entry, as a write before the copy.
-	if err := fhOut.bufferInlineContent(fhOut.entry.Entry, nowUnixNano); err != nil {
-		glog.Errorf("%v", err)
-		return 0, writeErrorToFuseStatus(err)
-	}
+	// The destination is readied for it before the first write, which a copy
+	// from the source's end never makes.
+	nowUnixNano := int64(0)
 	totalCopied := int64(0)
 	buff := wfs.copyBufferPool.Get().([]byte)
 	defer wfs.copyBufferPool.Put(buff)
@@ -190,6 +179,23 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		// Break if we're done copying (no more bytes to read)
 		if numBytesRead == 0 {
 			break
+		}
+
+		if nowUnixNano == 0 {
+			if err := fhOut.cacheRemoteOnlyEntry(cancel); err != nil {
+				glog.Errorf("copy into %s: %v", fhOut.FullPath(), err)
+				return 0, fuse.EIO
+			}
+			// The cache may have installed a newer entry of the file, encrypted since.
+			if fhOut.entry.sseType() != filer_pb.SSEType_NONE {
+				return 0, fuse.ENOTSUP
+			}
+			nowUnixNano = fhOut.writeTsNs(time.Now().UnixNano())
+			// The destination's bytes inside its entry, as a write before the copy.
+			if err := fhOut.bufferInlineContent(fhOut.entry.Entry, nowUnixNano); err != nil {
+				glog.Errorf("%v", err)
+				return 0, writeErrorToFuseStatus(err)
+			}
 		}
 
 		offsetOut := int64(in.OffOut) + totalCopied
