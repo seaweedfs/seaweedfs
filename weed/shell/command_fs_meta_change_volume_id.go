@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -64,7 +65,9 @@ func (c *commandFsMetaChangeVolumeId) Do(args []string, commandEnv *CommandEnv, 
 	// load the mapping
 	mapping := make(map[needle.VolumeId]needle.VolumeId)
 	if *mappingFileName != "" {
-		readMappingFromFile(util.ResolvePath(*mappingFileName), mapping)
+		if err = readMappingFromFile(util.ResolvePath(*mappingFileName), mapping); err != nil {
+			return err
+		}
 	} else {
 		if *fromVolumeId == *toVolumeId {
 			return fmt.Errorf("no volume id changes")
@@ -75,7 +78,9 @@ func (c *commandFsMetaChangeVolumeId) Do(args []string, commandEnv *CommandEnv, 
 		mapping[needle.VolumeId(*fromVolumeId)] = needle.VolumeId(*toVolumeId)
 	}
 
-	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	// the callback runs on several directories at once
+	var failedCount atomic.Int64
+	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return filer_pb.TraverseBfs(context.Background(), commandEnv, util.FullPath(*dir), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 			if !entry.IsDirectory {
 				var hasChanges bool
@@ -101,6 +106,7 @@ func (c *commandFsMetaChangeVolumeId) Do(args []string, commandEnv *CommandEnv, 
 						if stale, updateErr := updateEntryIfUnchanged(context.Background(), client, string(parentPath), entry, readEntry); stale {
 							fmt.Printf("skip %s/%s: changed since it was read\n", parentPath, entry.Name)
 						} else if updateErr != nil {
+							failedCount.Add(1)
 							fmt.Printf("failed to update %s/%s: %v\n", parentPath, entry.Name, updateErr)
 						}
 					}
@@ -109,6 +115,10 @@ func (c *commandFsMetaChangeVolumeId) Do(args []string, commandEnv *CommandEnv, 
 			return nil
 		})
 	})
+	if n := failedCount.Load(); err == nil && n > 0 {
+		err = fmt.Errorf("failed to update %d entries", n)
+	}
+	return err
 }
 
 func readMappingFromFile(filename string, mapping map[needle.VolumeId]needle.VolumeId) error {
