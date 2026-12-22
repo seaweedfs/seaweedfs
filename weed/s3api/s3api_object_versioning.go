@@ -998,30 +998,26 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 				continue
 			}
 
-			// Handle special directories that should bypass delimiter logic
-			// This ensures .versions directories are processed as version containers
-			// rather than being rolled up into CommonPrefixes when a delimiter is used
-			if entry.IsDirectory {
-				// Skip .uploads directory
-				if strings.HasPrefix(entry.Name, s3_constants.MultipartUploadsFolder) {
-					continue
-				}
+			// Skip .uploads directory
+			if entry.IsDirectory && strings.HasPrefix(entry.Name, s3_constants.MultipartUploadsFolder) {
+				continue
+			}
 
-				// Handle .versions directory
-				if strings.HasSuffix(entry.Name, s3_constants.VersionsFolder) {
-					if err := vc.processVersionsDirectory(entryPath, entry); err != nil {
-						return err
-					}
+			// A .versions directory stands for the key it holds the versions of: the
+			// prefix and the delimiter apply to that key, not to the directory's name.
+			fullKey := entryPath
+			isVersionsDirectory := entry.IsDirectory && strings.HasSuffix(entry.Name, s3_constants.VersionsFolder)
+			if isVersionsDirectory {
+				fullKey = strings.TrimSuffix(entryPath, s3_constants.VersionsFolder)
+				if !strings.HasPrefix(fullKey, vc.prefix) {
 					continue
 				}
+			} else if entry.IsDirectory {
+				fullKey += "/"
 			}
 
 			// Group into common prefixes if delimiter is found after the prefix
 			if vc.delimiter != "" {
-				fullKey := entryPath
-				if entry.IsDirectory {
-					fullKey += "/"
-				}
 				if strings.HasPrefix(fullKey, vc.prefix) {
 					remainder := fullKey[len(vc.prefix):]
 					if idx := strings.Index(remainder, vc.delimiter); idx >= 0 {
@@ -1053,7 +1049,11 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 				}
 			}
 
-			if entry.IsDirectory {
+			if isVersionsDirectory {
+				if err := vc.processVersionsDirectory(entryPath, entry); err != nil {
+					return err
+				}
+			} else if entry.IsDirectory {
 				if err := vc.processDirectory(currentPath, entryPath, entry); err != nil {
 					return err
 				}
