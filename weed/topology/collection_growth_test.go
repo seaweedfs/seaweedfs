@@ -308,6 +308,28 @@ func waitForLockWaiter(t *testing.T, fn string) {
 	t.Fatalf("%s never waited on a mutex", fn)
 }
 
+// waitForParked waits until a goroutine running fn is parked.
+func waitForParked(t *testing.T, fn string) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		n := runtime.Stack(buf, true)
+		if n == len(buf) {
+			buf = make([]byte, 2*len(buf))
+			continue
+		}
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			header, _, _ := strings.Cut(g, "\n")
+			if strings.Contains(g, fn) && !strings.Contains(header, "[running") && !strings.Contains(header, "[runnable") {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("%s never parked", fn)
+}
+
 func TestAssignStaysOutOfACollectionBeingDeleted(t *testing.T) {
 	layout := `
 {
@@ -523,7 +545,7 @@ func TestGrowRequestDoesNotWaitBehindAPendingFence(t *testing.T) {
 		_, fenced := topo.GrowRequestLayout(option)
 		done <- fenced
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitForParked(t, "(*Topology).GrowRequestLayout(")
 	c.growth.deleting.Add(1)
 	defer c.growth.deleting.Add(-1)
 	select {
