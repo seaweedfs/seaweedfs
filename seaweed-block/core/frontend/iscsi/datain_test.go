@@ -65,6 +65,9 @@ func TestDataInWriter_OverflowResidual(t *testing.T) {
 	if len(pdus) != 1 {
 		t.Fatalf("pdus=%d want 1", len(pdus))
 	}
+	if got := string(pdus[0].DataSegment); got != "abcd" {
+		t.Fatalf("data=%q want only the 4 bytes expected", got)
+	}
 	if got := pdus[0].ResidualCount(); got != 6 {
 		t.Fatalf("residual=%d want 6", got)
 	}
