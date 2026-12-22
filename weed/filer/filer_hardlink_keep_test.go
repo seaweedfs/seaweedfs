@@ -175,3 +175,24 @@ func TestNameAddedAgainAfterAnotherFilerWroteTheFile(t *testing.T) {
 	requireNewerFile(t, entry)
 	require.Equal(t, int32(3), entry.HardLinkCounter)
 }
+
+// The file's last name goes through another filer between this one's read of
+// the record and its commit. The change runs again and finds no record: the
+// name is stored as it was sent, without what the refused run had read.
+func TestNameAddedAgainAfterAnotherFilerDeletedTheFile(t *testing.T) {
+	store := newVersionedStore()
+	id := linkedFile(t, store.stubFilerStore, "/d/x")
+	here, other := countingWrapper(store), countingWrapper(store)
+	require.NoError(t, other.UpdateEntry(context.Background(), newerFile(id, 1)))
+	deleted := store.once(t, "k"+string(id), func() error {
+		return other.DeleteEntry(context.Background(), "/d/x")
+	})
+
+	name := linkName(id, "/d/z", 2)
+	require.NoError(t, here.InsertEntry(WithAddedLink(context.Background()), name))
+	require.True(t, *deleted)
+	require.Equal(t, linkedChunk, name.GetChunks()[0].GetFileIdString())
+	require.EqualValues(t, 0o644, name.Mode)
+	require.Empty(t, name.Extended)
+	require.Equal(t, int32(2), name.HardLinkCounter)
+}

@@ -365,7 +365,7 @@ func (fsw *FilerStoreWrapper) nameStoredAnyway(ctx context.Context, entry *Entry
 // On this filer the record's lock sees to that. Another filer on the same
 // store is kept out by a transaction, where the store refuses to commit one
 // over a change made since it began (ConflictRefusingStore); change then runs
-// again, with the count the client sent. A caller that has a transaction open
+// again, with the entry the client sent. A caller that has a transaction open
 // already leaves the refusal to it. Other stores shared by several filers have
 // no such guard, nor has a change inside a transaction of a store that does
 // not refuse such commits (the SQL stores).
@@ -376,9 +376,9 @@ func (fsw *FilerStoreWrapper) changeLinkRecord(ctx context.Context, entry *Entry
 		}
 		return store(ctx)
 	}
-	sent := entry.HardLinkCounter
+	sent := *entry
 	return fsw.lockLinkRecord(ctx, entry.HardLinkId, func(ctx context.Context) error {
-		entry.HardLinkCounter = sent
+		*entry = sent
 		return change(ctx)
 	}, store)
 }
