@@ -1920,7 +1920,8 @@ func (e *appendConditionRefused) Error() string { return e.st.Message() }
 // reported as Aborted.
 func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
 	key := entryRouteKey(util.NewFullPath(req.Directory, req.EntryName))
-	if req.IsMoved {
+	moved := req.IsMoved
+	if moved {
 		if err := fs.checkForwardedWrite(ctx, key); err != nil {
 			return nil, err
 		}
@@ -1930,7 +1931,13 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		}
 	}
 	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
-	resp, err := fs.appendToEntry(ctx, req)
+	resp, err := fs.appendToEntry(ctx, req, key)
+	if isNotWriteOwner(err) && !moved {
+		if ownerResp, handled, forwardErr := fs.forwardAppendToEntry(ctx, req, key); handled {
+			return ownerResp, forwardErr
+		}
+		resp, err = fs.appendToEntry(ctx, req, key)
+	}
 	if err == nil {
 		resp.ConditionsChecked = conditions
 		return resp, nil
@@ -1945,7 +1952,7 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	return resp, err
 }
 
-func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, key string) (*filer_pb.AppendToEntryResponse, error) {
 
 	glog.V(4).InfofCtx(ctx, "AppendToEntry %s/%s", req.GetDirectory(), req.GetEntryName())
 	fullpath := util.NewFullPath(req.Directory, req.EntryName)
@@ -1963,6 +1970,11 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	// the owner filer, and its ancestors' against a rename of a directory above.
 	unlock, _ := fs.lockEntryWrite("AppendToEntry", fullpath)
 	defer unlock()
+	// The ring may have moved the entry to a filer on another store while this
+	// one waited for the locks; that filer may have extended it since.
+	if fs.ownerKeepsOwnStore(key) {
+		return nil, notWriteOwnerError(key, fs.writeOwner(key))
+	}
 
 	var offset int64 = 0
 	entry, err := fs.filer.FindEntry(ctx, fullpath)
