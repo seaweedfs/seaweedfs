@@ -58,18 +58,20 @@ func TestRangeWithPartNumber(t *testing.T) {
 // S3 refuses a Range together with partNumber before looking up the object.
 func TestGetAndHeadRefuseRangeWithPartNumber(t *testing.T) {
 	s3a := newMissingBucketConditionalTestServer(t, &fakeLookupFiler{})
-	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		req := httptest.NewRequest(method, "/bucket/object?partNumber=1", nil)
-		req = mux.SetURLVars(req, map[string]string{"bucket": "bucket", "object": "object"})
-		req.Header.Set("Range", "bytes=0-9")
-		rr := httptest.NewRecorder()
-		if method == http.MethodGet {
-			s3a.GetObjectHandler(rr, req)
-			assert.Contains(t, rr.Body.String(), "<Code>InvalidRequest</Code>")
-		} else {
-			s3a.HeadObjectHandler(rr, req)
+	for _, object := range []string{"object", sosAPISystemXML} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			req := httptest.NewRequest(method, "/bucket/"+object+"?partNumber=1", nil)
+			req = mux.SetURLVars(req, map[string]string{"bucket": "bucket", "object": object})
+			req.Header.Set("Range", "bytes=0-9")
+			rr := httptest.NewRecorder()
+			if method == http.MethodGet {
+				s3a.GetObjectHandler(rr, req)
+				assert.Contains(t, rr.Body.String(), "<Code>InvalidRequest</Code>", object)
+			} else {
+				s3a.HeadObjectHandler(rr, req)
+			}
+			assert.Equal(t, http.StatusBadRequest, rr.Code, "%s %s", method, object)
 		}
-		assert.Equal(t, http.StatusBadRequest, rr.Code, method)
 	}
 }
 

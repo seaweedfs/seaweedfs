@@ -969,6 +969,11 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if rangeWithPartNumber(r) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRangePartNumber)
+		return
+	}
+
 	// Check for SOSAPI virtual objects (system.xml, capacity.xml)
 	// These are dynamically generated and don't exist on disk
 	if s3a.handleSOSAPIGetObject(w, r, bucket, object) {
@@ -988,11 +993,6 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 		glog.V(4).Infof("GET TTFB PROFILE %s/%s: total=%v | conditional=%v, versioning=%v, entryFetch=%v, stream=%v",
 			bucket, object, totalTime, conditionalHeadersTime, versioningCheckTime, entryFetchTime, streamTime)
 	}()
-
-	if rangeWithPartNumber(r) {
-		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRangePartNumber)
-		return
-	}
 
 	// A non-null versionId only has meaning once versioning has been
 	// configured; reject it before directory or conditional handling can
@@ -2710,15 +2710,15 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if rangeWithPartNumber(r) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRangePartNumber)
+		return
+	}
+
 	// Check for SOSAPI virtual objects (system.xml, capacity.xml)
 	// These are dynamically generated and don't exist on disk
 	if s3a.handleSOSAPIHeadObject(w, r, bucket, object) {
 		return // SOSAPI request was handled
-	}
-
-	if rangeWithPartNumber(r) {
-		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRangePartNumber)
-		return
 	}
 
 	// Reject named versions before directory or conditional handling can
