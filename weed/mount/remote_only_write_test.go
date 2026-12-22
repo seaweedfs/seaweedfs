@@ -15,10 +15,12 @@ import (
 )
 
 // remoteCachePeer holds a file that is only in remote storage until the
-// mount has the filer cache it.
+// mount has the filer cache it. The remote object is object, or
+// inlineTestContent when that is empty.
 type remoteCachePeer struct {
 	*g6ConditionalPeer
 	caches int
+	object string
 }
 
 func (s *remoteCachePeer) CacheRemoteObjectToLocalCluster(_ context.Context, r *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
@@ -26,8 +28,12 @@ func (s *remoteCachePeer) CacheRemoteObjectToLocalCluster(_ context.Context, r *
 	defer s.mu.Unlock()
 	if s.entry.IsInRemoteOnly() {
 		s.caches++
-		chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 1, Cookie: 1}, Size: uint64(len(inlineTestContent)), ModifiedTsNs: time.Now().UnixNano()}
-		s.blobs[chunk.GetFileIdString()] = []byte(inlineTestContent)
+		object := s.object
+		if object == "" {
+			object = inlineTestContent
+		}
+		chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 1, Cookie: 1}, Size: uint64(len(object)), ModifiedTsNs: time.Now().UnixNano()}
+		s.blobs[chunk.GetFileIdString()] = []byte(object)
 		s.entry.Chunks = []*filer_pb.FileChunk{chunk}
 		s.clock = max(max(s.clock, s.entry.CommitTsNs), 10000) + 1
 		s.entry.CommitTsNs = s.clock
@@ -85,6 +91,24 @@ func TestFallocateOfRemoteOnlyFileKeepsItsContent(t *testing.T) {
 	want := inlineTestContent + "\x00\x00\x00\x00\x00\x00"
 	if got := storedInlineFile(t, w, handle, peer.g6ConditionalPeer); string(got) != want {
 		t.Fatalf("stored %q, want %q", got, want)
+	}
+}
+
+// The filer caches the remote object as it is now, which can be larger than
+// the handle saw: a fallocate inside it changes nothing.
+func TestFallocateKeepsTheLargerObjectTheFilerCached(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	const object = "0123456789abcdefghij"
+	peer.mu.Lock()
+	peer.object = object
+	peer.entry.RemoteEntry.RemoteSize = int64(len(object))
+	peer.entry.Attributes.FileSize = uint64(len(object))
+	peer.mu.Unlock()
+	if code := w.Fallocate(nil, &fuse.FallocateIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: 0, Length: 16}); code != fuse.OK {
+		t.Fatalf("fallocate: %v", code)
+	}
+	if got := storedInlineFile(t, w, handle, peer.g6ConditionalPeer); string(got) != object {
+		t.Fatalf("stored %q, want %q", got, object)
 	}
 }
 
