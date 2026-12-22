@@ -89,6 +89,8 @@ type FileHandle struct {
 
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64
+	// asyncFlushDeferrals counts the closes that set asyncFlushPending.
+	asyncFlushDeferrals atomic.Uint64
 
 	// entryVersionTsNs is the filer log position the handle's entry reflects.
 	// State at or below it must not replace the entry — that rolls it back.

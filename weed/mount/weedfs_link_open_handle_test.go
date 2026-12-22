@@ -338,16 +338,18 @@ func TestLinkStoresAnOpenFileTheFilerDoesNotHaveYet(t *testing.T) {
 // release, which may come while a link stores the file. When the link cannot,
 // the release still queues that flush: the close has returned success. That
 // holds also for a close whose mark the link's flush took away. Without
-// writeback the close had its own flush, and nothing is left to do.
+// writeback the close had its own flush, and nothing is left to do. A file
+// still open and never closed is left with no flush queued.
 func TestLinkLeavesAClosedFileItsQueuedFlush(t *testing.T) {
 	for _, tc := range []struct {
-		what                     string
-		writeback, closed, taken bool
+		what                           string
+		writeback, closed, taken, open bool
 	}{
-		{"stored", true, true, false},
-		{"name taken", true, true, true},
-		{"name taken, closed as the flush starts", true, false, true},
-		{"name taken, no writeback", false, false, true},
+		{"stored", true, true, false, false},
+		{"name taken", true, true, true, false},
+		{"name taken, closed as the flush starts", true, false, true, false},
+		{"name taken, no writeback", false, false, true, false},
+		{"name taken, still open", true, false, true, true},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
@@ -368,10 +370,15 @@ func TestLinkLeavesAClosedFileItsQueuedFlush(t *testing.T) {
 				return fh.counter
 			}
 			fake.beforeCreate = func() {
-				before := opens()
-				go wfs.ReleaseHandle(fh.fh)
-				for opens() == before {
-					time.Sleep(time.Millisecond)
+				if !tc.open {
+					if tc.writeback && !tc.closed {
+						fh.asyncFlushDeferrals.Add(1)
+					}
+					before := opens()
+					go wfs.ReleaseHandle(fh.fh)
+					for opens() == before {
+						time.Sleep(time.Millisecond)
+					}
 				}
 				if tc.taken {
 					fake.store(&filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600, Crtime: 9}})
@@ -381,6 +388,12 @@ func TestLinkLeavesAClosedFileItsQueuedFlush(t *testing.T) {
 			code := wfs.Link(make(chan struct{}), in, "final", &fuse.EntryOut{})
 			if (code != fuse.OK) != tc.taken {
 				t.Fatalf("link: %v", code)
+			}
+			if tc.open {
+				if _, open := wfs.fhMap.FindFileHandle(inode); !open || fh.asyncFlushPending {
+					t.Fatalf("open %v, close flush deferred %v: want the handle open with no close flush", open, fh.asyncFlushPending)
+				}
+				return
 			}
 			if !tc.taken || !tc.writeback {
 				if _, open := wfs.fhMap.FindFileHandle(inode); open || len(wfs.asyncFlushCh) != 0 {

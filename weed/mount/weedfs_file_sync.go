@@ -200,6 +200,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 			return fuse.Status(syscall.ENOSPC)
 		}
 		fh.asyncFlushPending = true
+		fh.asyncFlushDeferrals.Add(1)
 		fh.asyncFlushUid = uid
 		fh.asyncFlushGid = gid
 		glog.V(3).Infof("doFlush async deferred %s fh %d", fileFullPath, fh.fh)

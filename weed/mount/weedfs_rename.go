@@ -920,10 +920,11 @@ func (wfs *WFS) publishHeld(fh *FileHandle, metadataTimeout time.Duration) fuse.
 		return fuse.OK
 	}
 	defer wfs.ReleaseHandle(held)
+	deferrals, closed := fh.asyncFlushDeferrals.Load(), fh.asyncFlushPending
 	flushStatus := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataTimeout)
-	if flushStatus != fuse.OK && wfs.option.WritebackCache {
-		// A close until now was told its flush would happen, and this one took
-		// that mark away: leave it to the drain.
+	if flushStatus != fuse.OK && (closed || fh.asyncFlushDeferrals.Load() != deferrals) {
+		// A close was told its flush would happen, and this one took that
+		// mark away: leave it to the drain.
 		fh.asyncFlushPending = true
 	}
 	return flushStatus
