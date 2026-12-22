@@ -73,6 +73,31 @@ func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.Del
 	return ownerResp, handled, nil
 }
 
+// forwardAppendToEntry sends the append to its write owner. The cluster lock
+// orders appenders, but a filer on its own store may not have replayed the
+// previous holder's append yet, and would write the entry back without it.
+// handled=false means this filer is the owner and applies it.
+func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, key string) (*filer_pb.AppendToEntryResponse, bool, error) {
+	var ownerResp *filer_pb.AppendToEntryResponse
+	handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
+		glog.V(2).InfofCtx(ctx, "AppendToEntry %s: forwarding to owner %s", key, owner)
+		req.IsMoved = true
+		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			forwarded, e := client.AppendToEntry(withCallerAuthContext(ctx), req)
+			if e != nil {
+				return e
+			}
+			fs.awaitOwnerEvents(ctx, owner, forwarded.GetLogTsNs())
+			ownerResp = forwarded
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, handled, err
+	}
+	return ownerResp, handled, nil
+}
+
 // ringPeerSharesStore reports whether another member of the lock ring is known
 // to run on this filer's store.
 func (fs *FilerServer) ringPeerSharesStore() bool {

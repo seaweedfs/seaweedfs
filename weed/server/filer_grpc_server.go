@@ -1919,6 +1919,16 @@ func (e *appendConditionRefused) Error() string { return e.st.Message() }
 // outcome it does not know: any other error that carries one of them is
 // reported as Aborted.
 func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+	key := entryRouteKey(util.NewFullPath(req.Directory, req.EntryName))
+	if req.IsMoved {
+		if err := fs.checkForwardedWrite(ctx, key); err != nil {
+			return nil, err
+		}
+	} else if fs.ownerKeepsOwnStore(key) {
+		if resp, handled, err := fs.forwardAppendToEntry(ctx, req, key); handled {
+			return resp, err
+		}
+	}
 	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
 	resp, err := fs.appendToEntry(ctx, req)
 	if err == nil {
@@ -2032,9 +2042,10 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		return &filer_pb.AppendToEntryResponse{}, fmt.Errorf("lost distributed lock for %s; retry the request", fullpath)
 	}
 
-	err = fs.filer.CreateEntry(context.Background(), entry, nil, false, false, nil, false, fs.filer.MaxFilenameLength)
+	writeCtx, eventSink := filer.WithMetadataEventSink(context.Background())
+	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, nil, false, fs.filer.MaxFilenameLength)
 
-	return &filer_pb.AppendToEntryResponse{}, err
+	return &filer_pb.AppendToEntryResponse{LogTsNs: eventSink.Last().GetTsNs()}, err
 }
 
 func scopeAppendChunkTotalFits(offset int64, chunks []*filer_pb.FileChunk) error {
