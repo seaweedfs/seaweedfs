@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -791,42 +792,29 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 	pointedVersion.Attributes.FileSize = 3
 	pointed := versionedDir("pointed", "67127da8ee8502364d1a8a3dc0e500e6")
 	pointed.Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte(pointedVersion.Name)
-	s3a := metadataTestServer(t, map[string][]*filer_pb.Entry{
-		"/buckets": {{Name: "test", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}},
-		"/buckets/test": {
-			// an append leaves the size in the attributes as it was
-			{Name: "appended", Chunks: chunks(8, 4), Attributes: &filer_pb.FuseAttributes{FileSize: 8}},
-			// a trailing-slash key keeps its body inline in the directory entry
-			{Name: "dir", IsDirectory: true, Content: []byte("abc"), Attributes: &filer_pb.FuseAttributes{Mime: "text/plain", Md5: []byte{0xab, 0xc0}}},
-			{Name: "empty", Attributes: &filer_pb.FuseAttributes{}},
-			versionedDir("inline", "67127da8ee8502364d1a8a3dc0e500e5"),
-			{Name: "multipart", Chunks: chunks(8, 4, 8), Attributes: &filer_pb.FuseAttributes{FileSize: 20},
-				Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("0123-2")}},
-			pointed,
-			{Name: "put", Chunks: chunks(8, 4), Attributes: &filer_pb.FuseAttributes{FileSize: 12, Md5: []byte{0xab, 0xcd}}},
-			// the remote data of a remote-only directory is the object "remote", not "remote/"
-			{Name: "remote", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileSize: 7},
-				RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 7, RemoteETag: "feed"}},
-			versionedDir("versioned", "67127da8ee8502364d1a8a3dc0e500e4"),
-		},
-		"/buckets/test/inline" + s3_constants.VersionsFolder:    {inlineVersion},
-		"/buckets/test/pointed" + s3_constants.VersionsFolder:   {pointedVersion},
-		"/buckets/test/versioned" + s3_constants.VersionsFolder: {version},
-	})
-	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: s3_constants.VersioningEnabled})
+	objects := []*filer_pb.Entry{
+		// an append leaves the size in the attributes as it was
+		{Name: "appended", Chunks: chunks(8, 4), Attributes: &filer_pb.FuseAttributes{FileSize: 8}},
+		// a trailing-slash key keeps its body inline in the directory entry
+		{Name: "dir", IsDirectory: true, Content: []byte("abc"), Attributes: &filer_pb.FuseAttributes{Mime: "text/plain", Md5: []byte{0xab, 0xc0}}},
+		{Name: "empty", Attributes: &filer_pb.FuseAttributes{}},
+		{Name: "multipart", Chunks: chunks(8, 4, 8), Attributes: &filer_pb.FuseAttributes{FileSize: 20},
+			Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("0123-2")}},
+		{Name: "put", Chunks: chunks(8, 4), Attributes: &filer_pb.FuseAttributes{FileSize: 12, Md5: []byte{0xab, 0xcd}}},
+		// the remote data of a remote-only directory is the object "remote", not "remote/"
+		{Name: "remote", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileSize: 7},
+			RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 7, RemoteETag: "feed"}},
+	}
+	buckets := []*filer_pb.Entry{{Name: "test", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}}
 	want := map[string]listed{
 		"appended":  {`"` + filer.ETagChunks(chunks(8, 4)) + `"`, 12},
 		"dir/":      {`"abc0"`, 3},
 		"empty":     {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
-		"inline":    {`"d16fb36f0911f878998c136191af705e"`, 3},
 		"multipart": {`"0123-2"`, 20},
-		"pointed":   {`"d16fb36f0911f878998c136191af705e"`, 3},
 		"put":       {`"abcd"`, 12},
 		"remote/":   {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
-		"versioned": {`"abcd"`, 12},
 	}
-
-	for _, fromStore := range []bool{false, true} {
+	listObjects := func(s3a *S3ApiServer, fromStore bool) map[string]listed {
 		body, _ := listV2(t, s3a, nil, fromStore, url.Values{})
 		var page struct {
 			Contents []struct {
@@ -836,12 +824,43 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 			}
 		}
 		require.NoError(t, xml.Unmarshal([]byte(body), &page))
-		objects := map[string]listed{}
+		got := map[string]listed{}
 		for _, c := range page.Contents {
-			objects[c.Key] = listed{c.ETag, c.Size}
+			got[c.Key] = listed{c.ETag, c.Size}
 		}
-		assert.Equal(t, want, objects, "ListObjectsV2 fromStore=%v", fromStore)
+		return got
 	}
+
+	// only a bucket without versioning or .versions entries is listed from the store
+	plainFiler := &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: map[string][]*filer_pb.Entry{
+		"/buckets": buckets, "/buckets/test": objects,
+	}}}
+	plain := newFailoverTestServer(t, startFakeFiler(t, plainFiler))
+	plain.option.BucketsPath = "/buckets"
+	plain.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	plain.bucketConfigCache.Set("test", &BucketConfig{Name: "test"})
+	for _, fromStore := range []bool{false, true} {
+		walks, ranges := plainFiler.directoryCalls.Load(), plainFiler.recursiveCalls.Load()
+		assert.Equal(t, want, listObjects(plain, fromStore), "ListObjectsV2 fromStore=%v", fromStore)
+		assert.Equal(t, fromStore, plainFiler.recursiveCalls.Load() > ranges, "store asked, fromStore=%v", fromStore)
+		assert.Equal(t, !fromStore, plainFiler.directoryCalls.Load() > walks, "directories walked, fromStore=%v", fromStore)
+	}
+
+	objects = append(objects, versionedDir("inline", "67127da8ee8502364d1a8a3dc0e500e5"), pointed,
+		versionedDir("versioned", "67127da8ee8502364d1a8a3dc0e500e4"))
+	slices.SortFunc(objects, func(a, b *filer_pb.Entry) int { return strings.Compare(a.Name, b.Name) })
+	s3a := metadataTestServer(t, map[string][]*filer_pb.Entry{
+		"/buckets":      buckets,
+		"/buckets/test": objects,
+		"/buckets/test/inline" + s3_constants.VersionsFolder:    {inlineVersion},
+		"/buckets/test/pointed" + s3_constants.VersionsFolder:   {pointedVersion},
+		"/buckets/test/versioned" + s3_constants.VersionsFolder: {version},
+	})
+	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: s3_constants.VersioningEnabled})
+	want["inline"] = listed{`"d16fb36f0911f878998c136191af705e"`, 3}
+	want["pointed"] = listed{`"d16fb36f0911f878998c136191af705e"`, 3}
+	want["versioned"] = listed{`"abcd"`, 12}
+	assert.Equal(t, want, listObjects(s3a, false), "ListObjectsV2")
 
 	result, err := s3a.listObjectVersions("test", "", "", "", "", 1000)
 	require.NoError(t, err)
