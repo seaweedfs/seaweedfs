@@ -953,6 +953,22 @@ func (vl *VolumeLayout) ShouldGrowVolumes() bool {
 	return writable <= crowded
 }
 
+// usedUpBy reports whether a write just placed on vid left the option's
+// location with no writable volume that is not crowded.
+func (vl *VolumeLayout) usedUpBy(vid needle.VolumeId, option *VolumeGrowOption) bool {
+	vl.accessLock.RLock()
+	_, crowded := vl.crowded[vid]
+	_, writable := vl.writableMembers[vid]
+	vl.accessLock.RUnlock()
+	if writable && !crowded {
+		return false
+	}
+	if option.DataCenter != "" || option.Rack != "" || option.DataNode != "" {
+		return vl.ShouldGrowVolumesWithinLocation(option)
+	}
+	return vl.ShouldGrowVolumes()
+}
+
 // WritableAvgFill returns the average fill ratio of the writable volumes and
 // how many there are. The fill of a single volume is its tracked effective
 // size over the layout's volume size limit; volumes without a size-tracking

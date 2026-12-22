@@ -1,6 +1,8 @@
 package topology
 
 import (
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -122,4 +124,41 @@ func TestSetVolumeCrowdedNoRaceWithGetWritableVolumeCount(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	close(stop)
 	wg.Wait()
+}
+
+func TestAssignGrowsOnceNoUncrowdedWritableIsLeft(t *testing.T) {
+	volumes := func(sizes ...int) string {
+		var list []string
+		for i, size := range sizes {
+			list = append(list, fmt.Sprintf(`{"id":%d, "size":%d, "replication":"000"}`, i+1, size))
+		}
+		return strings.Join(list, ",")
+	}
+	for _, tc := range []struct {
+		name     string
+		volumes  string
+		limit    int
+		dc       string
+		dataSize uint64
+		want     bool
+	}{
+		{"another volume still has room", volumes(8500, 1000), 10, "", 600, false},
+		{"the write crowds the last volume", volumes(8500), 10, "", 600, true},
+		{"the write fills the last volume", volumes(8500), 10, "", 2000, true},
+		{"the write crowds the last volume in the data center", volumes(8500), 10, "dc1", 600, true},
+		{"no slot is left for a new volume", volumes(8500), 1, "", 600, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layout := fmt.Sprintf(`{"dc1":{"rack1":{"server1":{"volumes":[%s], "limit":%d}}}}`, tc.volumes, tc.limit)
+			topo, vl := setupPickTest(t, layout, 10000)
+			option := &VolumeGrowOption{ReplicaPlacement: vl.rp, DataCenter: tc.dc}
+			_, _, _, shouldGrow, err := topo.PickForWrite(1, option, vl, tc.dataSize)
+			if err != nil {
+				t.Fatalf("pick: %v", err)
+			}
+			if shouldGrow != tc.want {
+				t.Errorf("shouldGrow = %v, want %v", shouldGrow, tc.want)
+			}
+		})
+	}
 }
