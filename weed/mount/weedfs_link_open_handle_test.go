@@ -653,6 +653,33 @@ func TestRemovedOnlyNameStopsTheHandle(t *testing.T) {
 	}
 }
 
+// Another mount put a different file over one of the other names before the
+// unlink here, and its event has not arrived. That name holds the other file
+// now: the handle passes it by and goes on under a name it still has.
+func TestUnlinkPassesAnOtherNameAPeerReplaced(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	linkInRoot(t, wfs, inode, "third")
+	peerDelete(t, fake, "final")
+	fake.mu.Lock()
+	fake.store(&filer_pb.Entry{
+		Name:       "final",
+		Chunks:     []*filer_pb.FileChunk{linkHandleChunk(60, 0)},
+		Attributes: &filer_pb.FuseAttributes{Inode: 88, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 5, Mtime: 5, Ctime: 5},
+	})
+	fake.mu.Unlock()
+
+	unlinkInRoot(t, wfs, "tmp")
+	if fh.isDeleted || fh.FullPath() != "/third" {
+		t.Fatalf("handle at %s, deleted %v, want it at /third", fh.FullPath(), fh.isDeleted)
+	}
+	if code := appendAndFlush(t, wfs, fh, 3); code != fuse.OK {
+		t.Fatalf("flush: %v", code)
+	}
+	wantStored(t, fake, "final", 1, 0)
+	wantStored(t, fake, "third", 2, 1)
+}
+
 // Another mount took the other name before this one goes here, and its event
 // has not arrived. A removed file is gone for its open handle: the filer's
 // count says so at once after an unlink, after a rename the event does. A
