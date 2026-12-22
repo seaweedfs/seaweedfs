@@ -64,6 +64,12 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 
 	glog.V(4).Infof("Fallocate %s fh %d grow to %d", fh.FullPath(), fh.fh, newFileSize)
 
+	if err := fh.cacheRemoteOnlyEntry(cancel); err != nil {
+		glog.Errorf("fallocate %s: %v", fh.FullPath(), err)
+		return fuse.EIO
+	}
+	entry = fh.GetEntry().GetEntry()
+
 	// Content inside the entry reads no further than itself: it becomes a
 	// write of the handle's, before the file grows past it.
 	now := time.Now()

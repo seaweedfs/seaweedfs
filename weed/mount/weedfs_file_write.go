@@ -71,8 +71,6 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 
 	fh.dirtyPages.writerPattern.MonitorWriteAt(int64(in.Offset), int(in.Size))
 
-	tsNs := time.Now().UnixNano()
-
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	if wfs.shuttingDown.Load() {
@@ -89,6 +87,13 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	if entry.sseType() != filer_pb.SSEType_NONE {
 		return 0, fuse.ENOTSUP
 	}
+
+	if err := fh.cacheRemoteOnlyEntry(cancel); err != nil {
+		glog.Errorf("write %s: %v", fh.FullPath(), err)
+		return 0, fuse.EIO
+	}
+	// After the cache: its chunks carry the time the filer downloaded them.
+	tsNs := time.Now().UnixNano()
 
 	// The bytes the filer kept inside the entry, as a write before this one.
 	if err := fh.bufferInlineContent(entry.Entry, tsNs); err != nil {

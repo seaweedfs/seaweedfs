@@ -137,6 +137,10 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		defer func() { <-wfs.concurrentCopiersSem }()
 	}
 
+	if err := fhOut.cacheRemoteOnlyEntry(cancel); err != nil {
+		glog.Errorf("copy into %s: %v", fhOut.FullPath(), err)
+		return 0, fuse.EIO
+	}
 	// We want to stream the copy operation to avoid allocating massive buffers.
 	nowUnixNano := time.Now().UnixNano()
 	// The destination's bytes inside its entry, as a write before the copy.
