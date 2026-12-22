@@ -48,11 +48,23 @@ func TestInsertEntryOutlastsALock(t *testing.T) {
 	if _, err := other.ExecContext(ctx, "SELECT `name` FROM `filemeta` FOR UPDATE"); err != nil {
 		t.Fatalf("lock the table's rows and gaps: %v", err)
 	}
-	time.AfterFunc(1500*time.Millisecond, func() { other.Rollback() })
+	retryable := store.RetryableErrorCallback
+	if retryable == nil {
+		t.Fatal("the store runs no write again")
+	}
+	gaveUp := false
+	store.RetryableErrorCallback = func(err error) bool {
+		gaveUp = true
+		other.Rollback()
+		return retryable(err)
+	}
 
 	entry := &filer.Entry{FullPath: "/dir/file", Attr: filer.Attr{Mode: 0o644, Mtime: time.Unix(1700000000, 0)}}
 	if err := store.InsertEntry(ctx, entry); err != nil {
 		t.Fatalf("InsertEntry gave up: %v", err)
+	}
+	if !gaveUp {
+		t.Fatal("InsertEntry did not wait for the lock")
 	}
 	if _, err := store.FindEntry(ctx, entry.FullPath); err != nil {
 		t.Errorf("FindEntry: %v", err)
