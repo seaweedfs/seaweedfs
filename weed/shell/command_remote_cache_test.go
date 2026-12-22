@@ -25,6 +25,7 @@ type mountFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	mu      sync.Mutex
 	entries map[util.FullPath]*filer_pb.Entry
+	fetches []string // the misses -remoteLazyFetch would have asked the remote for
 }
 
 func (f *mountFiler) children(dir string) (children []*filer_pb.Entry) {
@@ -53,8 +54,12 @@ func (f *mountFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.S
 func (f *mountFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	entry, found := f.entries[util.JoinPath(req.Directory, req.Name)]
+	path := util.JoinPath(req.Directory, req.Name)
+	entry, found := f.entries[path]
 	if !found {
+		if !req.SkipRemoteFetch {
+			f.fetches = append(f.fetches, string(path))
+		}
 		return nil, filer_pb.ErrNotFound
 	}
 	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
@@ -155,7 +160,7 @@ func mountedFile(etag string, chunks ...string) *filer_pb.Entry {
 	return entry
 }
 
-func runRemoteCache(t *testing.T, local map[string]*filer_pb.Entry, remote map[string]string, dir string, deleteLocalExtra bool) (*mountFiler, string, error) {
+func runRemoteCache(t *testing.T, local map[string]*filer_pb.Entry, remote map[string]string, dir string, deleteLocalExtra, dryRun bool) (*mountFiler, string, error) {
 	t.Helper()
 	fake := &mountFiler{entries: make(map[util.FullPath]*filer_pb.Entry)}
 	for path, entry := range local {
@@ -168,7 +173,7 @@ func runRemoteCache(t *testing.T, local map[string]*filer_pb.Entry, remote map[s
 
 	var out strings.Builder
 	err := (&commandRemoteCache{}).doComprehensiveSync(newFsDuTestCommandEnv(t, fake), &out, "/mnt", &remote_pb.RemoteStorageLocation{Name: conf.Name, Bucket: "b", Path: "/"},
-		util.FullPath(dir), conf, true, deleteLocalExtra, 1, 0, 0, false, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError)))
+		util.FullPath(dir), conf, true, deleteLocalExtra, 1, 0, 0, dryRun, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError)))
 	return fake, out.String(), err
 }
 
@@ -211,7 +216,7 @@ func TestRemoteCacheSyncsAMount(t *testing.T) {
 					remote["/sub/f"] = tc.remoteETag
 				}
 
-				fake, output, err := runRemoteCache(t, local, remote, "/mnt", deleteLocalExtra)
+				fake, output, err := runRemoteCache(t, local, remote, "/mnt", deleteLocalExtra, false)
 				require.NoError(t, err, output)
 
 				want := tc.want
@@ -235,10 +240,27 @@ func TestRemoteCacheStaysInTheDirectory(t *testing.T) {
 			fake, output, err := runRemoteCache(t, map[string]*filer_pb.Entry{
 				"/mnt/sub/f":  mountedFile("v1"),
 				"/mnt/sub2/f": mountedFile("v1", "written"),
-			}, map[string]string{"/sub/f": "v1", "/sub2/f": "v2"}, dir, deleteLocalExtra)
+			}, map[string]string{"/sub/f": "v1", "/sub2/f": "v2"}, dir, deleteLocalExtra, false)
 			require.NoError(t, err, output)
 			require.Equal(t, "v1 [cached v1]", fake.see("/mnt/sub/f"), output)
 			require.Equal(t, "v1 [written]", fake.see("/mnt/sub2/f"), output)
 		}
+	}
+}
+
+// A lookup that misses makes the filer import the file from the remote, which is
+// a change a dry run must not cause.
+func TestRemoteCacheDryRunChangesNothing(t *testing.T) {
+	for _, deleteLocalExtra := range []bool{true, false} {
+		fake, output, err := runRemoteCache(t, map[string]*filer_pb.Entry{
+			"/mnt/changed": mountedFile("v1", "cached v1"),
+			"/mnt/gone":    mountedFile("v1", "cached v1"),
+		}, map[string]string{"/changed": "v2", "/new": "v1"}, "/mnt", deleteLocalExtra, true)
+		require.NoError(t, err, output)
+		require.Contains(t, output, "/mnt/new")
+		require.Equal(t, "v1 [cached v1]", fake.see("/mnt/changed"), output)
+		require.Equal(t, "v1 [cached v1]", fake.see("/mnt/gone"), output)
+		require.Equal(t, "none", fake.see("/mnt/new"), output)
+		require.Empty(t, fake.fetches, output)
 	}
 }

@@ -162,8 +162,19 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 	// Find files to update/cache (exist remotely)
 	for remotePath, remoteEntry := range remoteFiles {
 		if !deleteLocalExtra {
-			// localFiles was not collected, look up this file
-			localEntry, _, _, lookupErr := filer_pb.GetEntry(context.Background(), commandEnv, util.FullPath(remotePath))
+			// localFiles was not collected, look up this file as it is: a dry run
+			// must not make the filer import a missing one
+			var localEntry *filer_pb.Entry
+			localDir, name := util.FullPath(remotePath).DirAndName()
+			lookupErr := commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+				resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
+					Directory:       localDir,
+					Name:            name,
+					SkipRemoteFetch: true,
+				})
+				localEntry = resp.GetEntry()
+				return err
+			})
 			if lookupErr != nil && !errors.Is(lookupErr, filer_pb.ErrNotFound) {
 				fmt.Fprintf(writer, "Warning: skipping %s, failed to lookup local file: %v\n", remotePath, lookupErr)
 				continue
