@@ -393,3 +393,34 @@ func TestFixEcxFromShardsInDirWithoutShard0(t *testing.T) {
 		t.Fatalf(".ecx mismatch: canonical %d bytes, recovered %d bytes", len(canonical), len(recovered))
 	}
 }
+
+// TestFixEcxFromShardsInDirBadName: with -ignoreError, a shard whose name has
+// no volume id fails the run's status but not the other volumes.
+func TestFixEcxFromShardsInDirBadName(t *testing.T) {
+	oldStatus := commandExitStatus
+	*fixIgnoreError = true
+	t.Cleanup(func() { *fixIgnoreError, commandExitStatus = false, oldStatus })
+	commandExitStatus = 0
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "1_x.ec01"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	base, _, _, _ := buildAndEncodeTestEcVolume(t, dir, "2", 12, 200)
+	if err := os.Remove(base + ".ecx"); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fixEcxFromShardsInDir(dir, files) {
+		t.Fatal("fixEcxFromShardsInDir stopped at the bad name")
+	}
+	if _, err := os.Stat(base + ".ecx"); err != nil {
+		t.Fatalf(".ecx not rebuilt: %v", err)
+	}
+	if got := CommandExitStatus(); got != 1 {
+		t.Fatalf("exit status = %d, want 1", got)
+	}
+}

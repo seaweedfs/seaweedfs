@@ -233,6 +233,10 @@ func fixEcxFromShardsInDir(basePath string, files []fs.DirEntry) bool {
 		volumeId, parseErr := strconv.ParseInt(volumeIdStr, 10, 64)
 		if parseErr != nil {
 			fmt.Printf("Failed to parse volume id from %s: %v\n", baseFileName, parseErr)
+			if *fixIgnoreError {
+				SetCommandExitStatus(1)
+				continue
+			}
 			return false
 		}
 		if *fixVolumeId != 0 && *fixVolumeId != volumeId {
