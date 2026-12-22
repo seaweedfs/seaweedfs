@@ -38,7 +38,7 @@ type bucketAdoptTestFilerServer struct {
 func newBucketAdoptTestFilerServer(t *testing.T, rules ...*filer_pb.FilerConf_PathConf) *bucketAdoptTestFilerServer {
 	s := &bucketAdoptTestFilerServer{entries: map[util.FullPath]*filer_pb.Entry{}}
 	s.put("/", &filer_pb.Entry{Name: "mydata", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Inode: 7}})
-	s.put("/", &filer_pb.Entry{Name: "afile"})
+	s.put("/", &filer_pb.Entry{Name: "plainfile"})
 	s.put("/buckets", &filer_pb.Entry{Name: "taken", IsDirectory: true})
 	if len(rules) > 0 {
 		var buf bytes.Buffer
@@ -263,7 +263,7 @@ func TestS3BucketAdoptRefuses(t *testing.T) {
 		{[]string{"-dir", "/buckets/taken"}, "/buckets/taken overlaps the buckets folder /buckets"},
 		{[]string{"-dir", "/", "-name", "root"}, "/ overlaps the buckets folder /buckets"},
 		{[]string{"-dir", "/etc/seaweedfs"}, "/etc/seaweedfs holds filer configuration"},
-		{[]string{"-dir", "/afile"}, "/afile is not a directory"},
+		{[]string{"-dir", "/plainfile"}, "/plainfile is not a directory"},
 		{[]string{"-dir", "/missing"}, "lookup /missing: filer: no entry is found in filer store"},
 		{[]string{"-dir", "/mydata", "-name", "taken"}, "bucket taken already exists"},
 		{[]string{"-dir", "/mydata", "-name", "My_Bucket"}, ""},
