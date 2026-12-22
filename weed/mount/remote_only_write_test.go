@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -289,5 +290,38 @@ func TestWriteRefusesAnObjectTheCacheShowsEncrypted(t *testing.T) {
 	}
 	if fh := w.GetHandle(FileHandleId(handle)); fh.dirtyPages.HasWrites() {
 		t.Fatal("the write was buffered into the encrypted object")
+	}
+}
+
+// The cache can install a newer entry of the file, encrypted or under WORM
+// since the handle took its view: a fallocate checked only that view and
+// grew the file anyway.
+func TestFallocateRefusesWhatTheCacheShows(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(w *WFS, peer *remoteCachePeer)
+		want fuse.Status
+	}{
+		{"encrypted", func(w *WFS, peer *remoteCachePeer) { peer.sseType = filer_pb.SSEType_SSE_S3 }, fuse.ENOTSUP},
+		{"under worm", func(w *WFS, peer *remoteCachePeer) {
+			w.FilerConf = filer.NewFilerConf()
+			if err := w.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/", Worm: proto.Bool(true)}); err != nil {
+				t.Fatal(err)
+			}
+			peer.entry.WormEnforcedAtTsNs = time.Now().UnixNano()
+		}, fuse.EPERM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, handle, peer := openRemoteOnlyFile(t)
+			peer.mu.Lock()
+			tc.set(w, peer)
+			peer.mu.Unlock()
+			if code := w.Fallocate(nil, &fuse.FallocateIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: 0, Length: 16}); code != tc.want {
+				t.Fatalf("fallocate: %v, want %v", code, tc.want)
+			}
+			if size := w.GetHandle(FileHandleId(handle)).GetEntry().GetEntry().GetAttributes().GetFileSize(); size != uint64(len(inlineTestContent)) {
+				t.Fatalf("fallocate grew the file to %d", size)
+			}
+		})
 	}
 }
