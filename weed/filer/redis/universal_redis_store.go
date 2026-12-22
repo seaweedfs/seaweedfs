@@ -110,7 +110,7 @@ func (store *UniversalRedisStore) UpdateEntry(ctx context.Context, entry *filer.
 	if err = store.doInsertEntry(ctx, entry); err != nil {
 		return err
 	}
-	if dir, name := entry.FullPath.DirAndName(); name != "" {
+	if dir, name := entry.DirAndName(); name != "" {
 		store.restoreDirectoryListMember(ctx, util.FullPath(dir), name)
 	}
 	return nil
