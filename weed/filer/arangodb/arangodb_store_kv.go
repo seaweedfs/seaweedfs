@@ -72,9 +72,10 @@ func (store *ArangodbStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[
 
 func (store *ArangodbStore) KvDelete(ctx context.Context, key []byte) (err error) {
 	_, err = store.kvCollection.RemoveDocument(ctx, hashString(".kvstore."+string(key)))
-	if err != nil {
+	// deleting a key that is not there is not an error
+	if err != nil && !driver.IsNotFound(err) {
 		glog.ErrorfCtx(ctx, "kv del: %v", err)
-		return filer.ErrKvNotFound
+		return fmt.Errorf("kv delete: %w", err)
 	}
 	return nil
 }
