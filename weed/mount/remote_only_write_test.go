@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // remoteCachePeer holds a file that is only in remote storage until the
@@ -83,6 +84,28 @@ func TestFallocateOfRemoteOnlyFileKeepsItsContent(t *testing.T) {
 	}
 	want := inlineTestContent + "\x00\x00\x00\x00\x00\x00"
 	if got := storedInlineFile(t, w, handle, peer.g6ConditionalPeer); string(got) != want {
+		t.Fatalf("stored %q, want %q", got, want)
+	}
+}
+
+func TestCopyFileRangeIntoRemoteOnlyFileKeepsItsContent(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	w.copyBufferPool.New = func() any { return make([]byte, 1024) }
+	path := util.FullPath("/dir/src")
+	inode := w.inodeToPath.Lookup(path, 1, false, false, 43, true)
+	src, _, _, _ := w.fhMap.AcquireFileHandle(w, inode, &filer_pb.Entry{
+		Name:       "src",
+		Content:    []byte("abcdef"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 6, Inode: inode},
+	}, 0, 0)
+	src.RememberPath(path)
+	t.Cleanup(src.dirtyPages.Destroy)
+
+	written, code := w.CopyFileRange(nil, &fuse.CopyFileRangeIn{FhIn: uint64(src.fh), FhOut: handle, OffIn: 1, OffOut: 4, Len: 3})
+	if code != fuse.OK || written != 3 {
+		t.Fatalf("copy: %d %v", written, code)
+	}
+	if got, want := storedInlineFile(t, w, handle, peer.g6ConditionalPeer), "0123bcd789"; string(got) != want {
 		t.Fatalf("stored %q, want %q", got, want)
 	}
 }
