@@ -470,35 +470,84 @@ func (mc *MetaCache) DiscardDirectoryBuilds(resetFn func()) {
 	})
 }
 
-// UpdateEntry stores a local write against the entry. versionTsNs is the
-// filer log position the write restates — a section refresh listed before it
-// must not roll the content back — or zero when no position describes it,
-// which marks the content unversioned. When the store refuses the write, the
-// listing of the entry's directory is dropped (see dropListingOfRefusedUpdate).
-func (mc *MetaCache) UpdateEntry(ctx context.Context, entry *filer.Entry, versionTsNs int64) error {
+// UpdateHardLinkCount gives the file hardLinkId, cached under path, the link
+// count and ctime that a change at versionTsNs (zero if unknown) left it with.
+// Its content and versions stay as they are cached: they can be newer than what
+// the caller has seen. A file cached at a newer version has its count from
+// there.
+//
+// The name's own row gets the count too. During a build it holds what was
+// listed, and the end of the build puts that in the shared record. When the
+// store refuses the write, the listing of the name's directory is dropped (see
+// dropListingOfRefusedUpdate).
+func (mc *MetaCache) UpdateHardLinkCount(ctx context.Context, path util.FullPath, hardLinkId filer.HardLinkId, count int32, ctime time.Time, versionTsNs int64) error {
+	ctx = context.WithoutCancel(ctx) // the caller can have run out of time
 	mc.Lock()
-	err := mc.localStore.UpdateEntry(ctx, entry)
-	if err == nil {
-		mc.setEntryVersionLocked(ctx, entry.FullPath, versionTsNs)
-		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
-	}
+	err := mc.updateHardLinkCountLocked(ctx, path, hardLinkId, count, ctime, versionTsNs)
 	mc.Unlock()
 	if err != nil {
-		mc.dropListingOfRefusedUpdate(entry.FullPath)
+		mc.dropListingOfRefusedUpdate(path)
 	}
 	return err
 }
 
-// UpdateEntryChecked is UpdateEntry gated under the cache lock: when the
-// path or its hard-link group already reflects a newer change — a
-// subscription event or delete that raced the writer's read — the stale
-// write is skipped instead of restoring old contents or a removed name.
+func (mc *MetaCache) updateHardLinkCountLocked(ctx context.Context, path util.FullPath, hardLinkId filer.HardLinkId, count int32, ctime time.Time, versionTsNs int64) error {
+	if versionTsNs != 0 && mc.hardLinkVersionFloorLocked(ctx, hardLinkId) > versionTsNs {
+		return nil
+	}
+	setCount := func(entry *filer.Entry) {
+		entry.HardLinkCounter = count
+		if ctime.After(entry.Attr.Ctime) {
+			entry.Attr.Ctime = ctime
+		}
+	}
+
+	row, err := mc.leveldbStore.FindEntry(ctx, path)
+	if errors.Is(err, filer_pb.ErrNotFound) || err == nil && !bytes.Equal(row.HardLinkId, hardLinkId) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	setCount(row)
+	if err := mc.leveldbStore.UpdateEntry(ctx, row); err != nil {
+		return err
+	}
+
+	content, err := mc.localStore.KvGet(ctx, hardLinkId)
+	if errors.Is(err, filer.ErrKvNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	record := &filer.Entry{FullPath: path}
+	if err := record.DecodeAttributesAndChunks(content); err != nil {
+		return err
+	}
+	setCount(record)
+	if content, err = record.EncodeAttributesAndChunks(); err != nil {
+		return err
+	}
+	return mc.localStore.KvPut(ctx, hardLinkId, content)
+}
+
+// UpdateEntryChecked stores an entry read from the filer. versionTsNs is the
+// filer log position the read restates — a section refresh listed before it
+// must not roll the content back — or zero when no position describes it,
+// which marks the content unversioned. The write is gated under the cache
+// lock: when the path or its hard-link group already reflects a newer change —
+// a subscription event, a delete or a build's listing that raced the read — it
+// is skipped instead of restoring old contents or a removed name. When the
+// store refuses the write, the listing of the entry's directory is dropped
+// (see dropListingOfRefusedUpdate).
 func (mc *MetaCache) UpdateEntryChecked(ctx context.Context, entry *filer.Entry, versionTsNs int64) error {
 	mc.Lock()
 	// The writer can have read content newer than versionTsNs.
 	contentTsNs := max(versionTsNs, entry.CommitTsNs)
 	if mc.entryVersionBlocksLocked(ctx, entry.FullPath, versionTsNs, false) ||
-		mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > contentTsNs {
+		mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > contentTsNs ||
+		mc.listedCommitLocked(ctx, entry.FullPath) > contentTsNs {
 		mc.Unlock()
 		return nil
 	}
@@ -512,6 +561,17 @@ func (mc *MetaCache) UpdateEntryChecked(ctx context.Context, entry *filer.Entry,
 		mc.dropListingOfRefusedUpdate(entry.FullPath)
 	}
 	return err
+}
+
+// listedCommitLocked returns the commit stamp of the name's own row, zero if
+// there is none. For a hard-linked name it is newer than the file's version
+// while a build that listed the name goes on.
+func (mc *MetaCache) listedCommitLocked(ctx context.Context, path util.FullPath) int64 {
+	row, err := mc.leveldbStore.FindEntry(ctx, path)
+	if err != nil {
+		return 0
+	}
+	return row.CommitTsNs
 }
 
 // dropListingOfRefusedUpdate answers an update the local store could not

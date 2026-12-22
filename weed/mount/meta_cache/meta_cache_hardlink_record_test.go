@@ -441,3 +441,51 @@ func TestCheckedUpdateFailsWithoutTheVersionOfTheRecord(t *testing.T) {
 		t.Errorf("dropped the listings of %v, want [/d]", got)
 	}
 }
+
+// TestLinkRefreshDuringARebuild: a link at 200 refreshes the file's other names
+// while the directory of one is read again. The end of the build puts the row
+// of the listed name in the shared record, so the refresh must leave the listed
+// content there, and the new count.
+func TestLinkRefreshDuringARebuild(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		listedTsNs, snapshotTsNs int64
+		listedLinks              int32
+		refresh                  func(mc *MetaCache) error
+	}{
+		"with content looked up before a write": {250, 300, 3, func(mc *MetaCache) error {
+			lookedUp := linkedName("/d2/f", linkedFileId, 16, 3)
+			lookedUp.CommitTsNs = 150
+			return mc.UpdateEntryChecked(ctx, lookedUp, 200)
+		}},
+		"after a failed lookup": {150, 160, 2, func(mc *MetaCache) error {
+			return mc.UpdateHardLinkCount(ctx, "/d2/f", linkedFileId, 3, time.Unix(50, 0), 200)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mc, expire := newLinkedFile(t)
+			expire("/d2")
+			if err := mc.BeginDirectoryBuild(ctx, "/d2"); err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			if err := mc.deleteFolderChildrenForRebuild(ctx, "/d2"); err != nil {
+				t.Fatalf("wipe: %v", err)
+			}
+			listed := linkedName("/d2/f", linkedFileId, 24, tc.listedLinks)
+			listed.CommitTsNs = tc.listedTsNs
+			if err := mc.doBatchInsertEntries(ctx, []*filer.Entry{listed}); err != nil {
+				t.Fatalf("insert the listing: %v", err)
+			}
+			if err := tc.refresh(mc); err != nil {
+				t.Fatalf("refresh: %v", err)
+			}
+			if err := mc.CompleteDirectoryBuild(ctx, "/d2", tc.snapshotTsNs, nil); err != nil {
+				t.Fatalf("complete: %v", err)
+			}
+			wantLinkedSize(t, mc, "after the rebuild", 24, "/d1/f", "/d2/f")
+			if entry, _, err := mc.FindEntry(ctx, "/d1/f"); err != nil || entry.HardLinkCounter != 3 {
+				t.Errorf("/d1/f is %+v (%v), want 3 links", entry, err)
+			}
+		})
+	}
+}
