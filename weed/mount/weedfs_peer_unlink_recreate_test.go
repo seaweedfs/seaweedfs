@@ -124,7 +124,7 @@ func TestPeerUnlinkOfOpenFileReportsNameDetached(t *testing.T) {
 			removed := fake.stored("tmp")
 			handled, _, detached := wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{
 				Path: "/tmp", TsNs: 100, Deleted: true, LiveHardLinkId: removed.HardLinkId,
-				Inode: 42, Crtime: 1, HardLink: linked,
+				Inode: 42, Crtime: 1, HardLinkId: removed.HardLinkId,
 			})
 			if !handled || !detached {
 				t.Fatalf("handled %v detached %v, want both", handled, detached)

@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 // peerUnlink removes name on the filer the way another mount does and
@@ -115,6 +116,41 @@ func TestPeerUnlinkEventAfterFlushDropsKernelLookup(t *testing.T) {
 	if len(dropped) != 1 || dropped[0] != "tmp" {
 		t.Fatalf("kernel lookups dropped %v, want [tmp]", dropped)
 	}
+}
+
+// Another mount renames the name the open handle publishes through to a third
+// name and puts a new file at the old one. A flush before the rename's event
+// moved the handle to the file's other name, and lookups here then found the
+// open file at the third name and the new file at the old one. The late event
+// leaves both: the open file is not taken for one the rename destroyed.
+func TestLateRenameEventKeepsOpenHardLinkAtTarget(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	renamed := fake.stored("tmp")
+	removal := peerDelete(t, fake, "tmp")
+	if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+		t.Fatalf("flush: %v", code)
+	}
+	wfs.inodeToPath.AddPath(inode, "/moved")
+	replacement := wfs.inodeToPath.Lookup("/tmp", 5, false, false, 0, true)
+
+	moved := proto.Clone(renamed).(*filer_pb.Entry)
+	moved.Name = "moved"
+	deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: removal.TsNs,
+		EventNotification: &filer_pb.EventNotification{OldEntry: renamed, NewEntry: moved, NewParentPath: "/"}})
+	if fh.isDeleted {
+		t.Fatal("the late rename event marked the open file's handle replaced")
+	}
+	if got, _ := wfs.inodeToPath.GetInode("/moved"); got != inode {
+		t.Fatalf("/moved resolves to inode %d, want the open file's %d", got, inode)
+	}
+	if got, _ := wfs.inodeToPath.GetInode("/tmp"); got != replacement {
+		t.Fatalf("/tmp resolves to inode %d, want the new file's %d", got, replacement)
+	}
+	if code := appendAndFlush(t, wfs, fh, 3); code != fuse.OK {
+		t.Fatalf("flush after the late event: %v", code)
+	}
+	wantStored(t, fake, "final", 3, 1)
 }
 
 // The kernel opens the closed file by its nodeid after another mount removed
