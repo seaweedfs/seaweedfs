@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -705,6 +706,63 @@ func TestObjectTransactionVersionDeleteWithWorm(t *testing.T) {
 	ptr := store.entries["/buckets/b/obj/.versions"].Extended
 	if string(ptr["latestName"]) != "v_b" || string(ptr["latestVid"]) != "v2" {
 		t.Errorf("pointer should recompute to v_b/v2, got name=%s vid=%s", ptr["latestName"], ptr["latestVid"])
+	}
+}
+
+// A version delete holds the lock of the version its WORM guard checks, which an
+// update of the version holds from its read to its write: a legal hold read
+// before the delete started is written first, and the delete then refuses it.
+func TestObjectTransactionVersionDeleteWaitsForVersionUpdate(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	const versionPath = "/buckets/b/obj.versions/v_c"
+	fs, store := newTxnTestServer(t, map[string]*filer.Entry{
+		versionPath: {Attr: filer.Attr{Inode: 12, Mtime: now, Crtime: now, Mode: 0644}, Extended: map[string][]byte{"vid": []byte("v3")}},
+	})
+
+	var first atomic.Bool
+	var deleteResp *filer_pb.ObjectTransactionResponse
+	var call racingCall
+	store.afterFind = func(p util.FullPath) {
+		if p != versionPath || !first.CompareAndSwap(false, true) {
+			return
+		}
+		call.start(t, func() (err error) {
+			deleteResp, err = fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+				LockKey:      "/buckets/b/obj",
+				ConditionKey: versionPath,
+				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+					{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: "legalhold", ExtValue: "ON"},
+				}},
+				Mutations: []*filer_pb.ObjectMutation{
+					{Type: filer_pb.ObjectMutation_DELETE, Directory: "/buckets/b/obj.versions", Name: "v_c"},
+				},
+			})
+			return err
+		})
+	}
+
+	_, err := fs.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
+		Directory: "/buckets/b/obj.versions",
+		Entry: &filer_pb.Entry{
+			Name:       "v_c",
+			Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix(), Crtime: now.Unix(), FileMode: 0644, Inode: 12},
+			Extended:   map[string][]byte{"vid": []byte("v3"), "legalhold": []byte("ON")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateEntry: %v", err)
+	}
+	if call.landed {
+		t.Fatal("the delete finished while an update of its version was in flight")
+	}
+	call.finish(t)
+	if deleteResp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+		t.Fatalf("the delete must check the legal hold written before it, got code=%v err=%q", deleteResp.ErrorCode, deleteResp.Error)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if got := store.entries[versionPath]; got == nil || string(got.Extended["legalhold"]) != "ON" {
+		t.Fatalf("the held version must survive, got %v", got)
 	}
 }
 
