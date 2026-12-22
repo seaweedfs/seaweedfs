@@ -154,6 +154,38 @@ func TestLinkWithDemandsIsStoredAsSent(t *testing.T) {
 	}
 }
 
+// A name added to a file marked with a named lock takes the mark from the
+// file's record, and so needs the lock, though the request carries no mark.
+func TestLinkToALockedFileNeedsItsLock(t *testing.T) {
+	store := newRenameTestStore()
+	server, id := linkedFileServer(t, store, store, "/dir/a.txt", "/dir/b.txt")
+	record := &filer.Entry{}
+	if err := record.DecodeAttributesAndChunks(store.kv[string(id)]); err != nil {
+		t.Fatalf("decode the record: %v", err)
+	}
+	record.Extended = map[string][]byte{filer_pb.ExtLockRequiredKey: []byte("lock-1")}
+	blob, err := record.EncodeAttributesAndChunks()
+	if err != nil {
+		t.Fatalf("encode the record: %v", err)
+	}
+	store.kv[string(id)] = blob
+
+	if resp, err := server.CreateEntry(context.Background(), newNameOf(id, 3)); err != nil || resp.ErrorCode != filer_pb.FilerError_LOCK_NOT_HELD {
+		t.Fatalf("a link without the lock: %v %v", err, resp)
+	}
+	if _, err := server.filer.FindEntry(context.Background(), "/dir/new.txt"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("the refused name: %v", err)
+	}
+
+	resp, err := server.CreateEntry(filer.WithHeldLock(context.Background(), "lock-1"), newNameOf(id, 3))
+	if err != nil || resp.Error != "" {
+		t.Fatalf("a link under the lock: %v %q", err, resp.GetError())
+	}
+	if mark := entryAt(t, server, "/dir/new.txt").Extended[filer_pb.ExtLockRequiredKey]; string(mark) != "lock-1" {
+		t.Fatalf("the new name has lock mark %q, want lock-1", mark)
+	}
+}
+
 func entryAt(t *testing.T, server *FilerServer, name util.FullPath) *filer_pb.Entry {
 	t.Helper()
 	entry, err := server.filer.FindEntry(context.Background(), name)
