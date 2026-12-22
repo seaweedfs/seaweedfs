@@ -181,23 +181,25 @@ func (c *Collection) unlockForGrowth() {
 // lockForGrowth holds off a delete of the grow request's collection while
 // growth creates one volume in it, and fails once a delete fenced it. A
 // collection dropped only because its last layout emptied is followed to the
-// one now published under its name, where the volume registers. With none
-// published, the name is recreated only if no delete finished since the
-// request resolved its collection, which that delete would have removed.
+// one now published under its name, where the volume registers, only while no
+// delete finished since the request resolved its collection: that delete may
+// have removed the name in between.
 func (t *Topology) lockForGrowth(option *VolumeGrowOption) bool {
-	for {
+	for followed := false; ; followed = true {
 		c := option.collection
 		c.growth.lock.RLock()
-		if c.isDeleting() {
+		if c.isDeleting() || followed && t.deletes.Load() != option.deletesSeen {
 			c.growth.lock.RUnlock()
+			if followed {
+				t.deleteEmptyCollection(c)
+			}
 			return false
 		}
-		published, found := t.FindCollection(c.Name)
-		if found && published == c {
+		if published, found := t.FindCollection(c.Name); found && published == c {
 			return true
 		}
 		c.growth.lock.RUnlock()
-		if !found && t.deletes.Load() != option.deletesSeen {
+		if t.deletes.Load() != option.deletesSeen {
 			return false
 		}
 		option.collection = t.getOrCreateCollection(c.Name)
