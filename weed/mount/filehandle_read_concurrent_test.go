@@ -155,7 +155,8 @@ func TestRemoteReadDuringUpload(t *testing.T) {
 }
 
 // At the minimum readRetryTime, RetryOnError can return without calling
-// the filer. There is no reply to install on the handle.
+// the filer. There is no reply to install on the handle, and no bytes to
+// read.
 func TestRemoteReadWithoutCacheAttempt(t *testing.T) {
 	fh := openRemoteReadHandle(t, func() { t.Error("unexpected cache request") })
 	prev := util.RetryWaitTime
@@ -165,8 +166,12 @@ func TestRemoteReadWithoutCacheAttempt(t *testing.T) {
 	for _, off := range []uint64{0, 20} {
 		reads.Go(func() {
 			in := &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: fh.inode}, Fh: uint64(fh.fh), Offset: off, Size: 20}
-			if result, _ := fh.wfs.Read(nil, in, make([]byte, in.Size)); result != nil {
+			result, code := fh.wfs.Read(nil, in, make([]byte, in.Size))
+			if result != nil {
 				result.Done()
+			}
+			if code == fuse.OK {
+				t.Errorf("Read at %d returned OK without the remote object", off)
 			}
 		})
 	}

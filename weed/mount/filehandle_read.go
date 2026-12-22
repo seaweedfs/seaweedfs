@@ -218,8 +218,11 @@ func (fh *FileHandle) downloadRemoteEntry(ctx context.Context, entry *LockedEntr
 		}
 		return nil
 	})
-	if err != nil || resp == nil {
+	if err != nil {
 		return err
+	}
+	if resp == nil {
+		return fmt.Errorf("CacheRemoteObjectToLocalCluster file %s: no reply", fileFullPath)
 	}
 
 	// Entry and base are kept in local uid/gid form like every other
