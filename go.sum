@@ -149,8 +149,8 @@ github.com/antlr4-go/antlr/v4 v4.13.1 h1:SqQKkuVZ+zWkMMNkjy5FZe5mr5WURWnlpmOuzYW
 github.com/antlr4-go/antlr/v4 v4.13.1/go.mod h1:GKmUxMtwp6ZgGwZSva4eWPC5mS6vUAmOABFgjdkM7Nw=
 github.com/apache/arrow-go/v18 v18.9.0 h1:o+CdPvv7G7tXRc3UCq7sAkMOEEzvPFhunnWPMtIDZeQ=
 github.com/apache/arrow-go/v18 v18.9.0/go.mod h1:QbEIuSG88lfEwkBfq1OKoZ5/aFXLObsS2awz9F5OKak=
-github.com/apache/cassandra-gocql-driver/v2 v2.1.2 h1:lu/p0Db2av18enHJvWJQoChLssI0P+AR06STq4VdvCc=
-github.com/apache/cassandra-gocql-driver/v2 v2.1.2/go.mod h1:QH/asJjB3mHvY6Dot6ZKMMpTcOrWJ8i9GhsvG1g0PK4=
+github.com/apache/cassandra-gocql-driver/v2 v2.2.0 h1:t/tcCpYdBQuyPy0E52SNsyKRG/61Pv2V8+429gKYKzw=
+github.com/apache/cassandra-gocql-driver/v2 v2.2.0/go.mod h1:YrDMQWYKILVs27u3u0VOdOqssyx5FnIaVEisehz7KL8=
 github.com/apache/datasketches-go v0.3.0 h1:wuy91o+YiAq1LzUeqNoxKVw7r4ywXLG6LDx+aQbbpio=
 github.com/apache/datasketches-go v0.3.0/go.mod h1:2uFqFMsu21griPfN2rrK47rYO6XnJs4x+GvkrDwRbt8=
 github.com/apache/iceberg-go v0.8.0 h1:L9eYUiRPG2A7nSPfRo3tmrdE94poIhMCxPr/rsl0SFY=

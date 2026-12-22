@@ -18,7 +18,7 @@ require (
 	github.com/ThreeDotsLabs/watermill v1.5.3
 	github.com/a-h/templ v0.3.1100
 	github.com/apache/arrow-go/v18 v18.9.0
-	github.com/apache/cassandra-gocql-driver/v2 v2.1.2
+	github.com/apache/cassandra-gocql-driver/v2 v2.2.0
 	github.com/apache/iceberg-go v0.8.0
 	github.com/apple/foundationdb/bindings/go v0.0.0-20250911184653-27f7192f47c3
 	github.com/arangodb/go-driver v1.6.9
