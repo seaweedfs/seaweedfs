@@ -3,6 +3,7 @@ package topology
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -100,5 +101,86 @@ func TestMaxVolumeIdFileCorrupt(t *testing.T) {
 	topo.SetMaxVolumeIdFile(file)
 	if got := topo.GetMaxVolumeId(); got != 0 {
 		t.Fatalf("corrupt file seeded bound %d, want 0", got)
+	}
+}
+
+func TestMaxVolumeIdFileConcurrentPersist(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "max_volume_id")
+	topo := NewTopology("topo", nil, 0, 5, false)
+	topo.SetMaxVolumeIdFile(file)
+
+	// Queue writers with the old state while the mirror is busy. Regardless
+	// of which writer gets the lock first, the new state must survive.
+	topo.maxVolumeIdFileLock.Lock()
+	ready := make(chan struct{})
+	const writers = 8
+	done := make(chan error, writers)
+	for i := range writers {
+		go func() {
+			ready <- struct{}{}
+			done <- topo.PersistMaxVolumeId(needle.VolumeId(i + 1))
+		}()
+		<-ready
+	}
+	topo.SetTopologyId("cluster-a")
+	topo.SetStartedAt(42)
+	topo.SetGrowthFrozen(true, 123, 0)
+	topo.maxVolumeIdFileLock.Unlock()
+	if err := topo.PersistMaxVolumeId(1); err != nil {
+		t.Error(err)
+	}
+	for range writers {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if t.Failed() {
+		return
+	}
+
+	restarted := NewTopology("topo", nil, 0, 5, false)
+	restarted.SetMaxVolumeIdFile(file)
+	if got := restarted.GetStartedAt(); got != 42 {
+		t.Fatalf("restored start time %d, want 42", got)
+	}
+	id := restarted.GetTopologyId()
+	frozen, at := restarted.GrowthFreezeState()
+	if id != "cluster-a" || !frozen || at != 123 || restarted.GetMaxVolumeId() != writers {
+		t.Fatalf("restored topology %q, frozen %t at %d, max volume id %d; want cluster-a, true at 123, 8", id, frozen, at, restarted.GetMaxVolumeId())
+	}
+}
+
+func TestMaxVolumeIdFileConcurrentResume(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "max_volume_id")
+	topo := NewTopology("topo", nil, 0, 5, false)
+	topo.SetMaxVolumeIdFile(file)
+	if err := topo.PersistMaxVolumeId(7); err != nil {
+		t.Fatal(err)
+	}
+
+	// While a freeze is being written, a resume matches the old mirror
+	// but must not skip its write. The temporary file signals that the
+	// writer has taken its snapshot; it may also finish before we see it.
+	topo.SetGrowthFrozen(true, 456, 0)
+	done := make(chan error, 1)
+	go func() { done <- topo.PersistMaxVolumeId(7) }()
+	for len(done) == 0 {
+		if _, err := os.Stat(file + ".tmp"); err == nil {
+			break
+		}
+		runtime.Gosched()
+	}
+	topo.SetGrowthFrozen(false, 0, 456)
+	err := topo.PersistMaxVolumeId(7)
+	if freezeErr := <-done; freezeErr != nil {
+		t.Fatal(freezeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewTopology("topo", nil, 0, 5, false)
+	restarted.SetMaxVolumeIdFile(file)
+	if restarted.IsGrowthFrozen() || restarted.GetMaxVolumeId() != 7 {
+		t.Fatal("expected resumed growth at volume id 7 after concurrent persist")
 	}
 }
