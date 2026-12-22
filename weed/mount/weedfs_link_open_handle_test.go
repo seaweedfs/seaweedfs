@@ -334,6 +334,34 @@ func TestLinkStoresAnOpenFileTheFilerDoesNotHaveYet(t *testing.T) {
 	wantStored(t, fake, "final", 2, 2)
 }
 
+// A peer that replaces the file between its storing here and the link's read
+// of it leaves the link nothing to name: the kernel's node is the file stored
+// here, not the one at the name now.
+func TestLinkOfAFileReplacedOnceStored(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.FilerMountRootPath = "/"
+	fake := &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}
+	startFakeFiler(t, wfs, fake)
+	fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	peer := &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: inode + 1, FileMode: 0o644, Crtime: 2, Mtime: 2}}
+	fake.onLookup(func(ctx context.Context, name string) {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if stored := fake.resolve(name); name == "tmp" && stored.GetAttributes().GetInode() == inode {
+			fake.store(peer)
+		}
+	})
+	in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
+	if code := wfs.Link(make(chan struct{}), in, "final", &fuse.EntryOut{}); code != fuse.ENOENT {
+		t.Fatalf("link of a replaced file: %v, want ENOENT", code)
+	}
+	if fake.stored("final") != nil {
+		t.Fatal("the link named the peer's file")
+	}
+	wantStored(t, fake, "tmp", 0, 0)
+}
+
 // On a writeback mount the close of a new file leaves its flush to the last
 // release, which may come while a link stores the file. When the link cannot,
 // the release still queues that flush: the close has returned success. That

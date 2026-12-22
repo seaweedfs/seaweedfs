@@ -70,10 +70,12 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
 	// The filer does not have a file created here that was never flushed.
+	var published uint64
 	if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok && wfs.deferredCreatePending(fh) {
 		if flushStatus := wfs.publishHeld(fh, metadataFlushTimeout); flushStatus != fuse.OK {
 			return flushStatus
 		}
+		published, _, _ = fh.fileIdentity()
 	}
 	// A queued close may not have created or updated the source on the filer.
 	if !wfs.waitForPendingAsyncFlush(ctx, sourceInode) {
@@ -116,6 +118,10 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			return freshStatus
 		}
 		oldEntry = fresh
+	}
+	// Another file took the name since this mount stored the source there.
+	if published != 0 && oldEntry.GetAttributes().GetInode() != published {
+		return fuse.ENOENT
 	}
 
 	// A new name resolves the remote object from its own path, so the names
