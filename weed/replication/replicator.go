@@ -170,8 +170,10 @@ func (r *Replicator) sourceToSinkKey(sourceKey, dateKey string) string {
 }
 
 func (r *Replicator) sourceToSinkPath(sourcePath, dateKey string) string {
-	// the source directory may be configured with a trailing slash
-	relative := strings.TrimPrefix(sourcePath, strings.TrimSuffix(r.source.Dir, "/"))
+	var relative string
+	if strings.HasPrefix(sourcePath, r.source.Dir) {
+		relative = sourcePath[len(r.source.Dir):]
+	}
 	return util.Join(r.sink.GetSinkToDirectory(), dateKey, relative)
 }
 

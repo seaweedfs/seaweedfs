@@ -497,17 +497,23 @@ func TestReplicateDeletesHandTheDeletedVersionToTheSink(t *testing.T) {
 // trailing slash, so filer.replicate does too.
 func TestReplicateSourceDirSpelling(t *testing.T) {
 	for _, tc := range []struct {
-		sourceDir string
-		key       string
-		want      string
+		sourceDir  string
+		sinkDir    string
+		key        string
+		want       string
+		wantParent string
 	}{
-		{sourceDir: "/buckets", key: "/buckets/a.txt", want: "/backup/a.txt"},
-		{sourceDir: "/buckets/", key: "/buckets/a.txt", want: "/backup/a.txt"},
-		{sourceDir: "/buckets/", key: "/buckets/b/a.txt", want: "/backup/b/a.txt"},
-		{sourceDir: "/", key: "/a.txt", want: "/backup/a.txt"},
+		{sourceDir: "/buckets", sinkDir: "/backup", key: "/buckets/a.txt", want: "/backup/a.txt", wantParent: "/backup"},
+		{sourceDir: "/buckets/", sinkDir: "/backup", key: "/buckets/a.txt", want: "/backup/a.txt", wantParent: "/backup"},
+		{sourceDir: "/buckets/", sinkDir: "/backup", key: "/buckets/b/a.txt", want: "/backup/b/a.txt", wantParent: "/backup/b"},
+		{sourceDir: "/", sinkDir: "/backup", key: "/a.txt", want: "/backup/a.txt", wantParent: "/backup"},
+		// an empty sink directory keeps the object names written before
+		{sourceDir: "/", sinkDir: "", key: "/a.txt", want: "a.txt", wantParent: ""},
+		{sourceDir: "/buckets/", sinkDir: "", key: "/buckets/b/a.txt", want: "b/a.txt", wantParent: "b"},
+		{sourceDir: "/buckets", sinkDir: "", key: "/buckets/a.txt", want: "/a.txt", wantParent: ""},
 	} {
-		t.Run(tc.sourceDir+" "+tc.key, func(t *testing.T) {
-			s := &recordingSink{name: "local", sinkToDirectory: "/backup", updateFoundExisting: true}
+		t.Run(tc.sourceDir+" "+tc.sinkDir+" "+tc.key, func(t *testing.T) {
+			s := &recordingSink{name: "local", sinkToDirectory: tc.sinkDir, updateFoundExisting: true}
 			r := &Replicator{sink: s, source: &source.FilerSource{Dir: tc.sourceDir}}
 			parent, name := util.FullPath(tc.key).DirAndName()
 			entry := &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}}
@@ -516,8 +522,7 @@ func TestReplicateSourceDirSpelling(t *testing.T) {
 			require.NoError(t, r.Replicate(context.Background(), tc.key, &filer_pb.EventNotification{OldEntry: entry, NewEntry: entry, NewParentPath: parent}))
 
 			assert.Equal(t, []createCall{{key: tc.want}}, s.createCalls)
-			wantParent, _ := util.FullPath(tc.want).DirAndName()
-			assert.Equal(t, []updateCall{{key: tc.want, newParentPath: wantParent}}, s.updateCalls)
+			assert.Equal(t, []updateCall{{key: tc.want, newParentPath: tc.wantParent}}, s.updateCalls)
 		})
 	}
 }
