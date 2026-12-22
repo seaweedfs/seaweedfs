@@ -202,8 +202,8 @@ func (bc *BrokerClient) fetchMessage(ctx context.Context, leader string, req *mq
 // partitionNotOnBroker is the FetchMessage error code of a broker that does not hold the partition.
 const partitionNotOnBroker = 1
 
-// leaderLost marks a fetch whose leader could not be found or reached, so the client looks
-// the partition up again and backs off. A fetch that only ran out of time is left as it is.
+// leaderLost marks a fetch or publish whose leader could not be found or reached, so the client looks
+// the partition up again and backs off. A call that only ran out of time is left as it is.
 func leaderLost(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return err

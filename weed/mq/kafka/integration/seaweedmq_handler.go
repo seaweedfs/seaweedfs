@@ -10,16 +10,25 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
+// requireTopic fails for a topic that does not exist, and with ErrNotLeaderOrFollower while no broker can tell.
+func (h *SeaweedMQHandler) requireTopic(topic string) error {
+	exists, err := h.topicExists(topic)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrNotLeaderOrFollower, err)
+	}
+	if !exists {
+		return fmt.Errorf("topic %s does not exist", topic)
+	}
+	return nil
+}
+
 // GetStoredRecords retrieves records from SeaweedMQ using the proper subscriber API
 // ctx controls the fetch timeout (should match Kafka fetch request's MaxWaitTime)
 func (h *SeaweedMQHandler) GetStoredRecords(ctx context.Context, topic string, partition int32, fromOffset int64, maxRecords int) ([]SMQRecord, error) {
 	glog.V(4).Infof("[FETCH] GetStoredRecords: topic=%s partition=%d fromOffset=%d maxRecords=%d", topic, partition, fromOffset, maxRecords)
 
-	// Verify topic exists
-	if exists, err := h.topicExists(topic); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrNotLeaderOrFollower, err)
-	} else if !exists {
-		return nil, fmt.Errorf("topic %s does not exist", topic)
+	if err := h.requireTopic(topic); err != nil {
+		return nil, err
 	}
 
 	// CRITICAL: Use per-connection BrokerClient to prevent gRPC stream interference
@@ -239,9 +248,8 @@ func (h *SeaweedMQHandler) ProduceRecord(ctx context.Context, topic string, part
 	} else {
 	}
 
-	// Verify topic exists
-	if !h.TopicExists(topic) {
-		return 0, fmt.Errorf("topic %s does not exist", topic)
+	if err := h.requireTopic(topic); err != nil {
+		return 0, err
 	}
 
 	// Get current timestamp
@@ -276,9 +284,8 @@ func (h *SeaweedMQHandler) ProduceRecord(ctx context.Context, topic string, part
 // ALWAYS uses broker's assigned offset - no ledger involved
 // ctx controls the publish timeout - if client cancels, broker operation is cancelled
 func (h *SeaweedMQHandler) ProduceRecordValue(ctx context.Context, topic string, partition int32, key []byte, recordValueBytes []byte) (int64, error) {
-	// Verify topic exists
-	if !h.TopicExists(topic) {
-		return 0, fmt.Errorf("topic %s does not exist", topic)
+	if err := h.requireTopic(topic); err != nil {
+		return 0, err
 	}
 
 	// Get current timestamp

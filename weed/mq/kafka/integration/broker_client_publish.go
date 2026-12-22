@@ -195,7 +195,7 @@ func (bc *BrokerClient) getOrCreatePublisher(ctx context.Context, key, topic str
 	}
 	actualPartition, leader, err := bc.getActualPartitionAssignment(streamCtx, topic, partition)
 	if err != nil {
-		return nil, fail(fmt.Errorf("failed to get actual partition assignment: %w", err))
+		return nil, fail(leaderLost(ctx, fmt.Errorf("failed to get actual partition assignment: %w", err)))
 	}
 	var stream mq_pb.SeaweedMessaging_PublishMessageClient
 	err = bc.withLeaderClient(leader, func(client mq_pb.SeaweedMessagingClient) error {

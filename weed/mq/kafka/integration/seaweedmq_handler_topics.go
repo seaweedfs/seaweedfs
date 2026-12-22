@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -207,8 +208,9 @@ func (h *SeaweedMQHandler) InvalidateTopicExistsCache(name string) {
 	h.topicExistsCacheMu.Unlock()
 }
 
-// GetTopicInfo returns information about a topic from broker, and false while no broker can tell.
-// It never guesses the partition count: clients would read and write only the guessed partitions.
+// GetTopicInfo returns information about a topic from broker, or from the filer while no broker answers,
+// and false when neither can tell. It never guesses the partition count: clients would read and write only
+// the guessed partitions.
 func (h *SeaweedMQHandler) GetTopicInfo(name string) (*KafkaTopicInfo, bool) {
 	// Get topic configuration from broker
 	if h.brokerClient != nil {
@@ -224,7 +226,41 @@ func (h *SeaweedMQHandler) GetTopicInfo(name string) (*KafkaTopicInfo, bool) {
 		glog.V(2).Infof("Failed to get topic configuration for %s from broker: %v", name, err)
 	}
 
-	return nil, false
+	return h.topicInfoFromFiler(name)
+}
+
+// topicInfoFromFiler reads the configuration the brokers saved. A consumer group that rebalances while no
+// broker answers needs the partition count: its leader would otherwise assign no partitions, and a client
+// that knew the topic before does not notice afterwards that they are missing.
+func (h *SeaweedMQHandler) topicInfoFromFiler(name string) (*KafkaTopicInfo, bool) {
+	if h.filerClientAccessor == nil {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var info *KafkaTopicInfo
+	err := h.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		conf, entry, err := topic.NewTopic("kafka", name).ReadConfFileWithMetadata(ctx, client)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			// the filer answered, and any other would say the same
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if partitions := len(conf.BrokerPartitionAssignments); partitions > 0 {
+			info = &KafkaTopicInfo{Name: name, Partitions: int32(partitions)}
+			if entry.Attributes != nil {
+				info.CreatedAt = entry.Attributes.Crtime * int64(time.Second)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		glog.V(1).Infof("read configuration of topic %s from filer: %v", name, err)
+	}
+	return info, info != nil
 }
 
 // ListTopics returns all topic names from SeaweedMQ broker (includes in-memory topics)

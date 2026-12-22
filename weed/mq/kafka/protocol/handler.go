@@ -3963,8 +3963,9 @@ func isBrokerUnavailable(err error) bool {
 	return false
 }
 
-// ensureTopicExists reports whether the named topic exists, auto-creating it
-// when missing (matching auto.create.topics.enable=true).
+// ensureTopic returns nil when the named topic exists, auto-creating it
+// when missing (matching auto.create.topics.enable=true), and otherwise why
+// it could not be created.
 //
 // TopicExists can return a transient false negative for a topic that is in fact
 // present: a broker/filer blip, or a just-created topic whose existence cache is
@@ -3972,11 +3973,6 @@ func isBrokerUnavailable(err error) bool {
 // ErrTopicAlreadyExists - which confirms the topic exists. Treating that as
 // success (rather than dropping the topic) is what keeps producers from getting
 // a spurious UNKNOWN_TOPIC_OR_PARTITION right after the topic was created.
-func (h *Handler) ensureTopicExists(topicName string, partitions int32) bool {
-	return h.ensureTopic(topicName, partitions) == nil
-}
-
-// ensureTopic is ensureTopicExists, returning why the topic could not be created.
 func (h *Handler) ensureTopic(topicName string, partitions int32) error {
 	if h.seaweedMQHandler.TopicExists(topicName) {
 		return nil
