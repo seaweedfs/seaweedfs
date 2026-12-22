@@ -354,3 +354,18 @@ func TestWriteTsNsOrdersAfterTheHandlesEarlierWrites(t *testing.T) {
 		t.Fatalf("a write after a clock step back ordered at %d, before %d", second, first)
 	}
 }
+
+// A peer's chunks a merge installed, stamped by a clock ahead of this one,
+// hid the handle's next write.
+func TestRebaseOrdersTheNextWriteAfterThePeersChunks(t *testing.T) {
+	w, handle, _ := openRemoteOnlyFile(t)
+	fh := w.GetHandle(FileHandleId(handle))
+	sent := proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry)
+	merged := proto.Clone(sent).(*filer_pb.Entry)
+	ahead := time.Now().Add(time.Hour).UnixNano()
+	merged.Chunks = append(merged.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 2, FileKey: 9, Cookie: 1}, Size: 4, ModifiedTsNs: ahead})
+	fh.rebaseEntry(merged, sent)
+	if ts := fh.writeTsNs(time.Now().UnixNano()); ts <= ahead {
+		t.Fatalf("the next write ordered at %d, below the peer's chunk at %d", ts, ahead)
+	}
+}
