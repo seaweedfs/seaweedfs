@@ -119,3 +119,30 @@ func TestLseekReadsTheSizeUnderTheEntryLock(t *testing.T) {
 	close(stop)
 	<-done
 }
+
+// A queued chmod takes entryLock for writing even on an ordinary local
+// file. Checking for staged data must not take a second read lock.
+func TestLseekDuringChmod(t *testing.T) {
+	wfs, fh := newOpenFileHandle(t, 100)
+	fh.dirtyMetadata = true // keep the mode change on the open handle
+	fh.entry.Entry.Content = make([]byte, 100)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 256 {
+			in := &fuse.SetAttrIn{}
+			in.NodeId, in.Valid, in.Mode = fh.inode, fuse.FATTR_MODE, uint32(0600|i%2)
+			if status := wfs.SetAttr(nil, in, &fuse.AttrOut{}); status != fuse.OK {
+				t.Errorf("chmod: %v", status)
+				return
+			}
+		}
+	}()
+	for range 1024 {
+		if got, status := lseek(wfs, fh, 1, SEEK_DATA); status != fuse.OK || got != 1 {
+			t.Errorf("SEEK_DATA = %d, %v; want 1, OK", got, status)
+			break
+		}
+	}
+	<-done
+}

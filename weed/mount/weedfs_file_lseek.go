@@ -41,6 +41,10 @@ func (wfs *WFS) Lseek(cancel <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekO
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Lseek", fh.fh, util.SharedLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 
+	// A remote download can replace the group under the shared handle lock.
+	fh.entryLock.RLock()
+	defer fh.entryLock.RUnlock()
+
 	// Upload workers append chunks under the entry lock.
 	entry := fh.GetEntry()
 	entry.RLock()
@@ -64,7 +68,7 @@ func (wfs *WFS) Lseek(cancel <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekO
 
 	// Pending uploads are not in the chunk group either; report one data
 	// range up to the end of the file, as lseek(2) allows.
-	if fh.hasDirtySSEStage() || dataOutsideChunks || fh.dirtyPages.HasPendingUploads() {
+	if fh.hasDirtySSEStageLocked() || dataOutsideChunks || fh.dirtyPages.HasPendingUploads() {
 		if in.Whence == SEEK_DATA {
 			out.Offset = uint64(offset)
 		} else {

@@ -123,7 +123,6 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 				}
 			}
 			fhLock := wfs.fhLockTable.AcquireLock("Link", fh.fh, util.SharedLock)
-			fh.entryLock.RLock()
 			entry := fh.GetEntry()
 			entry.RLock()
 			remoteOnly := entry.Entry.IsInRemoteOnly()
@@ -132,7 +131,6 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			if remoteOnly {
 				err = fh.downloadRemoteEntry(ctx, entry)
 			}
-			fh.entryLock.RUnlock()
 			wfs.fhLockTable.ReleaseLock(fh.fh, fhLock)
 			if err != nil {
 				glog.V(0).Infof("Link %v: cache remote object: %v", oldEntryPath, err)
