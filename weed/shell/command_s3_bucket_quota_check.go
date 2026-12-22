@@ -66,6 +66,7 @@ func (c *commandS3BucketQuotaEnforce) Do(args []string, commandEnv *CommandEnv, 
 
 	// process each bucket
 	var confChanges []func(fc *filer.FilerConf)
+	var changedBuckets []string
 	err = filer_pb.List(context.Background(), commandEnv, filerBucketsPath, "", func(entry *filer_pb.Entry, isLast bool) error {
 		if !entry.IsDirectory {
 			return nil
@@ -79,6 +80,7 @@ func (c *commandS3BucketQuotaEnforce) Do(args []string, commandEnv *CommandEnv, 
 			confChanges = append(confChanges, func(fc *filer.FilerConf) {
 				c.processEachBucket(fc, filerBucketsPath, entry, io.Discard, collectionSize)
 			})
+			changedBuckets = append(changedBuckets, entry.Name)
 		}
 		return nil
 	}, "", false, math.MaxUint32)
@@ -88,10 +90,19 @@ func (c *commandS3BucketQuotaEnforce) Do(args []string, commandEnv *CommandEnv, 
 
 	// apply the configuration changes
 	if len(confChanges) > 0 && *applyQuotaLimit {
-		return updateFilerConf(commandEnv, func(fc *filer.FilerConf) {
+		if err = updateFilerConf(commandEnv, func(fc *filer.FilerConf) {
 			for _, change := range confChanges {
 				change(fc)
 			}
+		}); err != nil {
+			return err
+		}
+		return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			cleared, err := filer.ClearReadOnlyWithoutQuota(context.Background(), client, filerBucketsPath, changedBuckets)
+			for _, bucketName := range cleared {
+				fmt.Fprintf(writer, "  bucket %s is writable again: its quota was removed meanwhile\n", bucketName)
+			}
+			return err
 		})
 	}
 

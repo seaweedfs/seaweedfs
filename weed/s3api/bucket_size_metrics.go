@@ -158,6 +158,7 @@ func (s3a *S3ApiServer) enforceBucketQuotas(ctx context.Context, buckets []*file
 	}
 
 	var flips []func(fc *filer.FilerConf) (flipped bool)
+	var flippedBuckets []string
 	for _, bucket := range buckets {
 		var size float64
 		if info, found := collectionInfos[s3a.getCollectionName(bucket.Name)]; found {
@@ -171,6 +172,7 @@ func (s3a *S3ApiServer) enforceBucketQuotas(ctx context.Context, buckets []*file
 				_, flipped := fc.ApplyBucketQuotaReadOnly(locPrefix, size, float64(bucket.Quota))
 				return flipped
 			})
+			flippedBuckets = append(flippedBuckets, bucket.Name)
 			glog.V(0).Infof("bucket %s quota enforcement: readOnly=%v (size=%.0f quota=%d)", bucket.Name, readOnly, size, bucket.Quota)
 		}
 	}
@@ -180,7 +182,7 @@ func (s3a *S3ApiServer) enforceBucketQuotas(ctx context.Context, buckets []*file
 	}
 
 	if err := s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer.UpdateFilerConf(ctx, client, nil, func(fc *filer.FilerConf) (changed bool, err error) {
+		err := filer.UpdateFilerConf(ctx, client, nil, func(fc *filer.FilerConf) (changed bool, err error) {
 			for _, flip := range flips {
 				if flip(fc) {
 					changed = true
@@ -188,6 +190,14 @@ func (s3a *S3ApiServer) enforceBucketQuotas(ctx context.Context, buckets []*file
 			}
 			return changed, nil
 		})
+		if err != nil {
+			return err
+		}
+		cleared, err := filer.ClearReadOnlyWithoutQuota(ctx, client, s3a.option.BucketsPath, flippedBuckets)
+		if len(cleared) > 0 {
+			glog.V(0).Infof("buckets %v are writable again: their quota was removed meanwhile", cleared)
+		}
+		return err
 	}); err != nil {
 		glog.Errorf("save filer.conf for quota enforcement: %v", err)
 	}

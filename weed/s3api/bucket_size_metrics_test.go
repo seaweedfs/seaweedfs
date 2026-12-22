@@ -82,38 +82,44 @@ func TestBucketSizeMetricsTickWithoutLockDropsGauges(t *testing.T) {
 	}
 }
 
-// Somebody else saves a path rule while the quotas are checked: the rule and the
-// read-only flag must both be in filer.conf.
-func TestEnforceBucketQuotasKeepsRuleSavedMeanwhile(t *testing.T) {
+// What somebody else changes while the quotas are enforced must hold: a path rule
+// they save stays in filer.conf, and a bucket whose quota they remove, too early
+// to find the read-only flag, does not stay read-only.
+func TestEnforceBucketQuotasKeepsChangesMadeMeanwhile(t *testing.T) {
 	t.Cleanup(stats.ResetBucketSizeMetrics)
-	const confKey = filer.DirectoryEtcSeaweedFS + "/" + filer.FilerConfName
-	f := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{}}
-	conf := func() *filer.FilerConf {
-		fc := filer.NewFilerConf()
-		require.NoError(t, fc.LoadFromBytes(f.entries[confKey].Content))
-		return fc
-	}
-	save := func(fc *filer.FilerConf) {
-		var buf bytes.Buffer
-		require.NoError(t, fc.ToText(&buf))
-		f.entries[confKey] = &filer_pb.Entry{
-			Name: filer.FilerConfName, Content: buf.Bytes(),
-			Attributes: &filer_pb.FuseAttributes{Md5: util.Md5(buf.Bytes())},
+	const confKey, bucketKey = filer.DirectoryEtcSeaweedFS + "/" + filer.FilerConfName, "/buckets/full"
+	for _, removeQuota := range []bool{false, true} {
+		f := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{bucketKey: {Name: "full", IsDirectory: true, Quota: 1000}}}
+		conf := func() *filer.FilerConf {
+			fc := filer.NewFilerConf()
+			require.NoError(t, fc.LoadFromBytes(f.entries[confKey].Content))
+			return fc
 		}
-	}
-	save(filer.NewFilerConf())
-	f.beforeUpdate = func() {
-		f.beforeUpdate = nil
-		fc := conf()
-		require.NoError(t, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/meanwhile/", Ttl: "1d"}))
-		save(fc)
-	}
+		save := func(fc *filer.FilerConf) {
+			var buf bytes.Buffer
+			require.NoError(t, fc.ToText(&buf))
+			f.entries[confKey] = &filer_pb.Entry{
+				Name: filer.FilerConfName, Content: buf.Bytes(),
+				Attributes: &filer_pb.FuseAttributes{Md5: util.Md5(buf.Bytes())},
+			}
+		}
+		save(filer.NewFilerConf())
+		f.beforeUpdate = func() {
+			f.beforeUpdate = nil
+			fc := conf()
+			require.NoError(t, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/meanwhile/", Ttl: "1d"}))
+			save(fc)
+			if removeQuota {
+				f.entries[bucketKey].Quota = 0
+			}
+		}
 
-	s3a := newHeadBucketTestServer(t, f)
-	s3a.enforceBucketQuotas(context.Background(), []*filer_pb.Entry{{Name: "full", Quota: 1000}}, map[string]*CollectionInfo{"full": {Size: 2000}})
+		s3a := newHeadBucketTestServer(t, f)
+		s3a.enforceBucketQuotas(context.Background(), []*filer_pb.Entry{{Name: "full", Quota: 1000}}, map[string]*CollectionInfo{"full": {Size: 2000}})
 
-	require.True(t, conf().MatchStorageRule("/buckets/full/").ReadOnly)
-	require.Equal(t, "1d", conf().MatchStorageRule("/meanwhile/").Ttl)
+		require.Equal(t, !removeQuota, conf().MatchStorageRule("/buckets/full/").ReadOnly, "quota removed: %v", removeQuota)
+		require.Equal(t, "1d", conf().MatchStorageRule("/meanwhile/").Ttl)
+	}
 }
 
 // raftTestMaster is a master that either leads or follows. Like a real one, a

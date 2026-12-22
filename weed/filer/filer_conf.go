@@ -381,6 +381,30 @@ func ClearBucketReadOnly(ctx context.Context, client filer_pb.SeaweedFilerClient
 	return changed && err == nil, err
 }
 
+// ClearReadOnlyWithoutQuota lifts the read-only flag that quota enforcement has
+// just saved from the buckets that have no quota any more, and returns those.
+// Whoever removed the quota meanwhile looked for the flag before it was there,
+// and enforcement leaves a bucket without a quota alone, so it would stay.
+func ClearReadOnlyWithoutQuota(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketsPath string, bucketNames []string) (cleared []string, err error) {
+	for _, bucketName := range bucketNames {
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: bucketsPath, Name: bucketName})
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			return cleared, fmt.Errorf("read the quota of bucket %s: %w", bucketName, err)
+		}
+		if err == nil && resp.Entry.Quota > 0 {
+			continue
+		}
+		changed, err := ClearBucketReadOnly(ctx, client, bucketsPath, bucketName)
+		if err != nil {
+			return cleared, err
+		}
+		if changed {
+			cleared = append(cleared, bucketName)
+		}
+	}
+	return cleared, nil
+}
+
 // filerConfSaveAttempts bounds how often a change of filer.conf starts over.
 const filerConfSaveAttempts = 30
 

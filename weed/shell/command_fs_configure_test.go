@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,4 +58,25 @@ func TestFilerConfCommandsKeepRuleSavedMeanwhile(t *testing.T) {
 			assert.Equal(t, tc.want, s.ruleText())
 		})
 	}
+}
+
+// The quota is removed while it is enforced, too early to find the read-only flag:
+// the bucket must not stay read-only.
+func TestS3BucketQuotaEnforceUnlocksBucketWithoutQuota(t *testing.T) {
+	master := &volumeListTestMaster{volumes: []*master_pb.VolumeInformationMessage{{Id: 1, Collection: "taken", Size: 2000}}}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	masterEnv, cancel := discoveryEnv(master.leader, 10*time.Second)
+	defer cancel()
+	s := newBucketAdoptTestFilerServer(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/old/", Ttl: "7d"})
+	s.put("/buckets", &filer_pb.Entry{Name: "taken", IsDirectory: true, Quota: 1000})
+	s.beforeSave = func() { s.put("/buckets", &filer_pb.Entry{Name: "taken", IsDirectory: true}) }
+	commandEnv, cleanup := newFsTestCommandEnv(t, s)
+	defer cleanup()
+	commandEnv.MasterClient = masterEnv.MasterClient
+	commandEnv.option.FilerGroup = new(string)
+
+	var out strings.Builder
+	require.NoError(t, (&commandS3BucketQuotaEnforce{}).Do([]string{"-apply"}, commandEnv, &out))
+	assert.False(t, s.savedConf().MatchStorageRule("/buckets/taken/").ReadOnly)
+	assert.Contains(t, out.String(), "bucket taken is writable again")
 }
