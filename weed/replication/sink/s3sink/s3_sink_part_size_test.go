@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -86,8 +87,15 @@ func TestS3SinkKeepPartSize(t *testing.T) {
 	manifestData, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: listed})
 	require.NoError(t, err)
 	manifest := &filer_pb.FileChunk{FileId: "1,01", Size: 3 * chunkSize, IsChunkManifest: true, ModifiedTsNs: 1}
+	// the reader gets this manifest, the sizing read after it does not
+	readOnceManifest := &filer_pb.FileChunk{FileId: "1,03", Size: 3 * chunkSize, IsChunkManifest: true, ModifiedTsNs: 1}
+	var readOnceReads atomic.Int32
 
 	volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/1,03" && readOnceReads.Add(1) > 1 {
+			http.NotFound(w, r)
+			return
+		}
 		w.Write(manifestData)
 	}))
 	defer volumeServer.Close()
@@ -109,6 +117,7 @@ func TestS3SinkKeepPartSize(t *testing.T) {
 		{name: "data chunks", chunks: []*filer_pb.FileChunk{chunk(0), chunk(1)}, want: chunkSize},
 		{name: "manifest and a data chunk", chunks: []*filer_pb.FileChunk{manifest, chunk(3)}, want: chunkSize},
 		{name: "one manifest", chunks: []*filer_pb.FileChunk{manifest}, want: chunkSize},
+		{name: "manifest the sizing read cannot get", chunks: []*filer_pb.FileChunk{readOnceManifest, chunk(3)}, want: 6 << 20},
 		{name: "data chunks of the minimum size", chunks: []*filer_pb.FileChunk{
 			{FileId: "1,02", Size: minimum, ModifiedTsNs: 1},
 			{FileId: "1,02", Offset: minimum, Size: minimum, ModifiedTsNs: 1},
