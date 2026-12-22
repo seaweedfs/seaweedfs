@@ -289,6 +289,34 @@ func TestRecursiveDeleteQueuesChunksOfChildrenRemovedBeforeStoreFailure(t *testi
 	require.NotContains(t, f.fsyncDeletions, partialDeleteChunkId(0))
 }
 
+// The cleanup reads only which names are left: a name linked into the folder
+// meanwhile, whose record cannot be read at that moment, does not stop it.
+func TestRecursiveDeleteFailureNeedsNoHardLinkRecord(t *testing.T) {
+	f, store := newPartialDeleteFiler(t, 5, 3)
+	linked := &Entry{
+		FullPath:        partialDeleteChildPath(5),
+		Attr:            Attr{Mode: 0644, Mtime: time.Now()},
+		Chunks:          []*filer_pb.FileChunk{{FileId: "99,01637037d6"}},
+		HardLinkId:      HardLinkId("link-f05-0123456789"),
+		HardLinkCounter: 2,
+	}
+	record, err := linked.EncodeAttributesAndChunks()
+	require.NoError(t, err)
+	store.afterRemove = func() {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.entries[string(linked.FullPath)] = linked
+		store.kv[string(linked.HardLinkId)] = record
+		store.kvGetErr = errors.New("region unavailable")
+	}
+
+	err = f.DeleteEntryMetaAndData(context.Background(), "/d", true, false, true, false, nil, time.Time{})
+	require.ErrorContains(t, err, "write conflict")
+	require.Equal(t, map[string]bool{
+		partialDeleteChunkId(0): true, partialDeleteChunkId(1): true, partialDeleteChunkId(2): true,
+	}, pendingDeletionIds(f))
+}
+
 // A failed recursive delete frees nothing when the folder cannot be listed
 // afterwards, when the folder keeps its chunks, or when the delete runs in a
 // store transaction whose rollback brings the children back.
