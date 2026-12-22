@@ -765,6 +765,42 @@ func TestDelayedPeerUnlinkAfterAnotherFileTookTheName(t *testing.T) {
 	}
 }
 
+// The directory is not cached, so only the event says what holds the name: a
+// hard link a lookup put there under its own inode keeps it.
+func TestDelayedPeerOverwriteInUncachedDirKeepsTakersName(t *testing.T) {
+	link := func(name, id string, inode uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, HardLinkId: []byte(id), HardLinkCounter: 2, Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600}}
+	}
+	plain := &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0o600}}
+	for _, tc := range []struct {
+		name    string
+		taker   *filer_pb.Entry
+		holder  uint64
+		dropped bool
+	}{
+		{"hard link under its own inode", link("tmp", "other", 77), 77, false},
+		{"hard link still on the old inode", link("tmp", "other", 77), 42, true},
+		{"plain file on the old inode", plain, 42, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.inodeToPath.Lookup("/final", 1, false, true, 42, true)
+			wfs.inodeToPath.Lookup("/third", 1, false, true, 77, true)
+			wfs.inodeToPath.Lookup("/tmp", 1, false, true, tc.holder, true)
+			event := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: 10, EventNotification: &filer_pb.EventNotification{OldEntry: link("tmp", "link", 42), NewEntry: tc.taker}}
+			deliverPeerDelete(t, wfs, event)
+
+			got, found := wfs.inodeToPath.GetInode("/tmp")
+			if tc.dropped && found && got == tc.holder {
+				t.Fatal("/tmp still maps to the file that lost it")
+			}
+			if !tc.dropped && (!found || got != tc.holder) {
+				t.Fatalf("/tmp maps to %d (%v), want %d", got, found, tc.holder)
+			}
+		})
+	}
+}
+
 // peerOverwrite stores another file at name in place, as a write through the
 // filer's HTTP API does, and returns the update event.
 func peerOverwrite(t *testing.T, fake *hardLinkFiler, name string) *filer_pb.SubscribeMetadataResponse {

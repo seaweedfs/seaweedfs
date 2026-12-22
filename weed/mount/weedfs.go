@@ -1356,7 +1356,13 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		// Another hard link there may have the name under an inode of its own.
 		cached, _, newer := wfs.cachedEntrySince(invalidation.Path, invalidation.TsNs)
 		if !newer {
-			wfs.inodeToPath.RemoveAlias(invalidation.Path)
+			// A lookup may have put the hard link the event wrote there at the
+			// name already, under its own inode.
+			taker := invalidation.Entry
+			if inode, found := wfs.inodeToPath.GetInode(invalidation.Path); found &&
+				(len(taker.GetHardLinkId()) == 0 || taker.GetAttributes().GetInode() != inode) {
+				wfs.inodeToPath.RemoveAliasOf(inode, invalidation.Path)
+			}
 		} else if !bytes.Equal(cached.HardLinkId, invalidation.LiveHardLinkId) {
 			wfs.removeAliasOfHardLink(invalidation.Path, invalidation.LiveHardLinkId, len(cached.HardLinkId) > 0)
 		}
