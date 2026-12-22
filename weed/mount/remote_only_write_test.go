@@ -158,3 +158,36 @@ func TestCopyFileRangeIntoRemoteOnlyFileKeepsItsContent(t *testing.T) {
 		t.Fatalf("stored %q, want %q", got, want)
 	}
 }
+
+// A peer put another file at the name before this mount heard of it: the
+// cache answers with that file, which a write through the handle must not
+// go into.
+func TestWriteDoesNotGoIntoAFileThatTookTheRemoteOnlyName(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 2, FileKey: 7, Cookie: 1}, Size: 3, ModifiedTsNs: 1}
+	peer.mu.Lock()
+	peer.blobs[chunk.GetFileIdString()] = []byte("xyz")
+	peer.entry = &filer_pb.Entry{
+		Name:       "file",
+		Attributes: &filer_pb.FuseAttributes{Inode: 77, Uid: 2000, Gid: 20, FileMode: 0644, FileSize: 3, Mtime: 20},
+		Chunks:     []*filer_pb.FileChunk{chunk},
+		CommitTsNs: 20000,
+	}
+	replacement := proto.Clone(peer.entry).(*filer_pb.Entry)
+	peer.mu.Unlock()
+
+	write := func(offset uint64, data string) fuse.Status {
+		_, code := w.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: offset, Size: uint32(len(data))}, []byte(data))
+		return code
+	}
+	if code := write(3, "AB"); code == fuse.OK {
+		t.Fatal("write into the file that took the name succeeded")
+	}
+	write(0, "Q")
+	w.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle})
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	if !proto.Equal(peer.entry, replacement) {
+		t.Fatalf("the file that took the name became %v", peer.entry)
+	}
+}

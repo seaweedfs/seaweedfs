@@ -61,6 +61,7 @@ func (fh *FileHandle) cacheRemoteOnlyEntry(cancel <-chan struct{}) error {
 	if !remoteOnly {
 		return nil
 	}
+	held := fh.baseEntry.Load()
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
 	if err := fh.downloadRemoteEntry(ctx, entry); err != nil {
@@ -70,6 +71,12 @@ func (fh *FileHandle) cacheRemoteOnlyEntry(cancel <-chan struct{}) error {
 	defer entry.RUnlock()
 	if entry.Entry.IsInRemoteOnly() {
 		return fmt.Errorf("remote object of %s is not cached", fh.FullPath())
+	}
+	if held != nil && !sameContentFile(entry.Entry, held) {
+		// Another file took the name: the flush still compares against the
+		// handle's own, and refuses to publish into the newcomer.
+		fh.setAuthoritativeBase(held)
+		return fmt.Errorf("%s names another file now", fh.FullPath())
 	}
 	return nil
 }
