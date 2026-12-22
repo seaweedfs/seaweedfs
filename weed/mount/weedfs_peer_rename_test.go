@@ -537,18 +537,27 @@ func TestLateUnlinkEventAfterAFlushTakesTheName(t *testing.T) {
 // Another hard-linked file had the open file's name for a while. The cache is
 // ahead of that event and shows the open file there again: it keeps the name.
 func TestLateEventOfAnotherLinkYieldsToTheCache(t *testing.T) {
-	wfs, fake, fh, inode := openLinkTestFile(t)
-	linkInRoot(t, wfs, inode, "final")
-	wfs.inodeToPath.RemovePath("/final", nil)
-	wfs.inodeToPath.MarkChildrenCached("/")
-	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored("tmp")), 1<<40); err != nil {
-		t.Fatal(err)
+	for _, otherInode := range []uint64{43, 0} {
+		t.Run(fmt.Sprintf("stored inode %d", otherInode), func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			wfs.inodeToPath.RemovePath("/final", nil)
+			wfs.inodeToPath.MarkChildrenCached("/")
+			if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored("tmp")), 1<<40); err != nil {
+				t.Fatal(err)
+			}
+			link := fh.baseEntry.Load().GetHardLinkId()
+			other := &filer_pb.Entry{Name: "tmp", HardLinkId: []byte("other"), HardLinkCounter: 2,
+				Chunks: []*filer_pb.FileChunk{linkHandleChunk(7, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: otherInode, Crtime: 5, Mtime: 5}}
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/tmp", Entry: other, TsNs: fake.stamp + 1, Inode: otherInode, Crtime: 5, HardLinkId: other.HardLinkId})
+			if fh.isDeleted {
+				t.Fatal("the open file was marked deleted at a name it has")
+			}
+			wantInodeAt(t, wfs, "/tmp", inode)
+			if got := fh.baseEntry.Load().GetHardLinkId(); len(link) == 0 || string(got) != string(link) {
+				t.Fatalf("the open file holds link %q, want %q", got, link)
+			}
+			wantChunks(t, "the open file", fh.GetEntry().GetEntry(), 1)
+		})
 	}
-	other := &filer_pb.Entry{Name: "tmp", HardLinkId: []byte("other"), HardLinkCounter: 2,
-		Chunks: []*filer_pb.FileChunk{linkHandleChunk(7, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: 43, Crtime: 5, Mtime: 5}}
-	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/tmp", Entry: other, TsNs: fake.stamp + 1, Inode: 43, Crtime: 5, HardLinkId: other.HardLinkId})
-	if fh.isDeleted {
-		t.Fatal("the open file was marked deleted at a name it has")
-	}
-	wantInodeAt(t, wfs, "/tmp", inode)
 }

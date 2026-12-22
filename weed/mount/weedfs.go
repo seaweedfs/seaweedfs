@@ -1593,8 +1593,8 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	}
 	// The cache may be events ahead and hold another file at the name by now.
 	// That a peer linked the handle's file is then in the event alone.
-	if id := eventEntry.GetHardLinkId(); candidate != nil && len(id) > 0 && !bytes.Equal(candidate.HardLinkId, id) &&
-		!replacedByAnotherFile(eventEntry, fh.baseEntry.Load()) {
+	if id, held := eventEntry.GetHardLinkId(), fh.baseEntry.Load(); candidate != nil && len(id) > 0 && !bytes.Equal(candidate.HardLinkId, id) &&
+		(sameHardLink(held.GetHardLinkId(), id) || len(held.GetHardLinkId()) == 0 && !replacedByAnotherFile(eventEntry, held)) {
 		candidate, candidateTsNs = nil, eventTsNs
 	}
 	if candidate == nil && eventEntry != nil {
