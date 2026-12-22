@@ -411,9 +411,10 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		ctx = filer.WithSyncWrite(ctx)
 	}
 	chunks, garbage, err2 := req.Entry.GetChunks(), []*filer_pb.FileChunk(nil), error(nil)
-	if req.OExcl && len(req.Entry.HardLinkId) > 0 {
+	if req.OExcl && len(req.Entry.HardLinkId) > 0 && !req.RequireNoTtl && req.ExpectedCollection == "" {
 		// Another name for a hard-linked file. Its record keeps the chunks it
-		// has, so of those sent none is folded and none is garbage.
+		// has, so of those sent none is folded and none is garbage. A caller
+		// that demands something of the entry it sends has that one stored.
 		ctx = filer.WithAddedLink(ctx)
 	} else {
 		chunks, garbage, err2 = fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)

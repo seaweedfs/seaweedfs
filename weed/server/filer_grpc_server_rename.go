@@ -40,9 +40,10 @@ func (fs *FilerServer) lockLinkWrite(intention string, hardLinkId []byte) (unloc
 	if len(hardLinkId) == 0 {
 		return func() {}
 	}
-	// a path starts with a slash
-	unlock, _ = filer.LockEntryPaths(fs.entryLockTable, intention, util.FullPath(fmt.Sprintf("link %x", hardLinkId)))
-	return unlock
+	fs.linkLockOnce.Do(func() { fs.linkLockTable = util.NewLockTable[string]() })
+	id := string(hardLinkId)
+	lock := fs.linkLockTable.AcquireLock(intention, id, util.ExclusiveLock)
+	return func() { fs.linkLockTable.ReleaseLock(id, lock) }
 }
 
 func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {

@@ -2,6 +2,8 @@ package weed_server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -119,6 +121,66 @@ func TestLinkKeepsAWriteBetweenItsCalls(t *testing.T) {
 			}
 			checkDeletions(t, server.filer)
 		})
+	}
+}
+
+// A caller that asks for a collection, or for no ttl, asks it of the entry it
+// sends, and so that is what is checked and stored.
+func TestLinkWithDemandsIsStoredAsSent(t *testing.T) {
+	store := newRenameTestStore()
+	server, id := linkedFileServer(t, store, store, "/dir/a.txt", "/dir/b.txt")
+	expiring := entryAt(t, server, "/dir/b.txt")
+	expiring.Attributes.TtlSec = 3600
+	if _, err := server.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: "/dir", Entry: expiring}); err != nil {
+		t.Fatalf("give the file a ttl: %v", err)
+	}
+
+	misplaced := newNameOf(id, 3)
+	misplaced.ExpectedCollection = "another"
+	if resp, err := server.CreateEntry(context.Background(), misplaced); err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+		t.Fatalf("a link for another collection: %v %v", err, resp)
+	}
+	if _, err := server.filer.FindEntry(context.Background(), "/dir/new.txt"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("the refused name: %v", err)
+	}
+
+	lasting := newNameOf(id, 3)
+	lasting.RequireNoTtl = true
+	if resp, err := server.CreateEntry(context.Background(), lasting); err != nil || resp.Error != "" {
+		t.Fatalf("a link that is to have no ttl: %v %q", err, resp.GetError())
+	}
+	if entry := entryAt(t, server, "/dir/new.txt"); entry.Attributes.TtlSec != 0 {
+		t.Fatalf("the name got a ttl of %d s", entry.Attributes.TtlSec)
+	}
+}
+
+func entryAt(t *testing.T, server *FilerServer, name util.FullPath) *filer_pb.Entry {
+	t.Helper()
+	entry, err := server.filer.FindEntry(context.Background(), name)
+	if err != nil {
+		t.Fatalf("find %s: %v", name, err)
+	}
+	return entry.ToProtoEntry()
+}
+
+// The lock of a linked file is no path: a request whose directory is spelled
+// like it does not wait for itself.
+func TestLinkLockIsNotADirectory(t *testing.T) {
+	store := newRenameTestStore()
+	server, id := linkedFileServer(t, store, store, "/dir/a.txt", "/dir/b.txt")
+	for _, dir := range []string{fmt.Sprintf("link %x", id), string(id)} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req := newNameOf(id, 3)
+			req.Directory = dir
+			server.CreateEntry(context.Background(), req)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("a create in %q waits for itself", dir)
+		}
 	}
 }
 
