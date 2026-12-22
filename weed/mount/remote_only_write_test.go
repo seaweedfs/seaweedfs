@@ -171,6 +171,20 @@ func TestFallocateKeepsTheLargerObjectTheFilerCached(t *testing.T) {
 	}
 }
 
+// A fallocate refused for the quota leaves the object remote.
+func TestRefusedFallocateDoesNotCacheTheRemoteObject(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	w.option.Quota, w.IsOverQuota = 1, true
+	if code := w.Fallocate(nil, &fuse.FallocateIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: 0, Length: 16}); code != fuse.Status(syscall.ENOSPC) {
+		t.Fatalf("fallocate over quota: %v", code)
+	}
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	if peer.caches != 0 {
+		t.Fatalf("cached the remote object %d times for a refused fallocate", peer.caches)
+	}
+}
+
 func TestCopyFileRangeIntoRemoteOnlyFileKeepsItsContent(t *testing.T) {
 	w, handle, peer := openRemoteOnlyFile(t)
 	w.copyBufferPool.New = func() any { return make([]byte, 1024) }

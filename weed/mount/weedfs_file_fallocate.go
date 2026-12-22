@@ -47,16 +47,6 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		return fuse.OK
 	}
 
-	if err := fh.cacheRemoteOnlyEntry(cancel); err != nil {
-		glog.Errorf("fallocate %s: %v", fh.FullPath(), err)
-		return fuse.EIO
-	}
-	entry = fh.GetEntry().GetEntry()
-	oldFileSize := filer.FileSize(entry)
-	if newFileSize <= oldFileSize {
-		return fuse.OK
-	}
-
 	if wfs.IsOverQuotaWithUncommitted() {
 		return fuse.Status(syscall.ENOSPC)
 	}
@@ -69,6 +59,16 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		// Plain zeros after an S3 object's ciphertext corrupt it, and a
 		// staged handle's size is its stage's, as in resizeEntry.
 		return fuse.ENOTSUP
+	}
+
+	if err := fh.cacheRemoteOnlyEntry(cancel); err != nil {
+		glog.Errorf("fallocate %s: %v", fh.FullPath(), err)
+		return fuse.EIO
+	}
+	entry = fh.GetEntry().GetEntry()
+	oldFileSize := filer.FileSize(entry)
+	if newFileSize <= oldFileSize {
+		return fuse.OK
 	}
 
 	glog.V(4).Infof("Fallocate %s fh %d grow to %d", fh.FullPath(), fh.fh, newFileSize)
