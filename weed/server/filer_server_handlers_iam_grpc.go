@@ -217,17 +217,31 @@ func (s *IamGrpcServer) DeleteUser(ctx context.Context, req *iam_pb.DeleteUserRe
 	return &iam_pb.DeleteUserResponse{}, nil
 }
 
-// deleteUserAndReferences deletes a user with its group memberships and inline policies. These
+// deleteUserAndReferences deletes a user, then its group memberships and inline policies. These
 // are stored apart from the user record, and a new user with the same name would inherit them.
-// The record goes last, so that a failure leaves the user in place and the call can be retried.
+// The record goes first: a user that lost its policies but not its record would also have lost
+// their Deny statements. If the cleanup fails, a retry finds no record and finishes the cleanup.
 func (s *IamGrpcServer) deleteUserAndReferences(ctx context.Context, username string) error {
-	if _, err := s.credentialManager.GetUser(ctx, username); err != nil {
-		return err
+	deleteErr := s.credentialManager.DeleteUser(ctx, username)
+	if deleteErr != nil && !errors.Is(deleteErr, credential.ErrUserNotFound) {
+		return deleteErr
 	}
+	removed, err := s.removeUserReferences(ctx, username)
+	if err != nil {
+		return fmt.Errorf("user %s has no record any more, delete it again to finish the cleanup: %w", username, err)
+	}
+	if removed {
+		return nil
+	}
+	return deleteErr
+}
 
+// removeUserReferences removes a user's group memberships and inline policies, and reports
+// whether there were any.
+func (s *IamGrpcServer) removeUserReferences(ctx context.Context, username string) (removed bool, err error) {
 	groupNames, err := s.credentialManager.ListGroups(ctx)
 	if err != nil {
-		return fmt.Errorf("list groups: %w", err)
+		return removed, fmt.Errorf("list groups: %w", err)
 	}
 	for _, groupName := range groupNames {
 		g, err := s.credentialManager.GetGroup(ctx, groupName)
@@ -235,7 +249,7 @@ func (s *IamGrpcServer) deleteUserAndReferences(ctx context.Context, username st
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("get group %s: %w", groupName, err)
+			return removed, fmt.Errorf("get group %s: %w", groupName, err)
 		}
 		if !slices.Contains(g.Members, username) {
 			continue
@@ -243,21 +257,22 @@ func (s *IamGrpcServer) deleteUserAndReferences(ctx context.Context, username st
 		updated := proto.Clone(g).(*iam_pb.Group)
 		updated.Members = slices.DeleteFunc(updated.Members, func(m string) bool { return m == username })
 		if err := s.credentialManager.UpdateGroup(ctx, updated); err != nil {
-			return fmt.Errorf("remove %s from group %s: %w", username, groupName, err)
+			return removed, fmt.Errorf("remove %s from group %s: %w", username, groupName, err)
 		}
+		removed = true
 	}
 
 	policyNames, err := s.credentialManager.ListUserInlinePolicies(ctx, username)
 	if err != nil {
-		return fmt.Errorf("list inline policies: %w", err)
+		return removed, fmt.Errorf("list inline policies: %w", err)
 	}
 	for _, policyName := range policyNames {
 		if err := s.credentialManager.DeleteUserInlinePolicy(ctx, username, policyName); err != nil {
-			return fmt.Errorf("remove inline policy %s: %w", policyName, err)
+			return removed, fmt.Errorf("remove inline policy %s: %w", policyName, err)
 		}
+		removed = true
 	}
-
-	return s.credentialManager.DeleteUser(ctx, username)
+	return removed, nil
 }
 
 func (s *IamGrpcServer) ListUsers(ctx context.Context, req *iam_pb.ListUsersRequest) (*iam_pb.ListUsersResponse, error) {

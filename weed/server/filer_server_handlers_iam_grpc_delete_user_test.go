@@ -19,6 +19,14 @@ import (
 type separatePolicyStore struct {
 	*memory.MemoryStore
 	deleteErr error
+	policyErr error
+}
+
+func (s *separatePolicyStore) DeleteUserInlinePolicy(ctx context.Context, username, policyName string) error {
+	if s.policyErr != nil {
+		return s.policyErr
+	}
+	return s.MemoryStore.DeleteUserInlinePolicy(ctx, username, policyName)
 }
 
 func (s *separatePolicyStore) DeleteUser(ctx context.Context, username string) error {
@@ -74,16 +82,38 @@ func TestIamGrpc_DeleteUserLeavesNothingToInherit(t *testing.T) {
 	require.Equal(t, []string{"rw"}, names, "another user's policies must stay")
 }
 
-func TestIamGrpc_DeleteUserCanBeRetried(t *testing.T) {
+// The policies and groups may hold Deny statements, so a user that stays must keep them.
+func TestIamGrpc_FailedDeleteUserKeepsPoliciesAndGroups(t *testing.T) {
 	s, ctx, store := newDeleteUserTestServer(t)
 
 	store.deleteErr = errors.New("store unavailable")
 	_, err := s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "alice"})
 	requireCode(t, err, codes.Internal)
 
-	store.deleteErr = nil
+	names, err := store.ListUserInlinePolicies(ctx, "alice")
+	require.NoError(t, err)
+	require.Equal(t, []string{"rw"}, names)
+	g, err := store.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	require.Equal(t, []string{"alice", "bob"}, g.Members)
+}
+
+func TestIamGrpc_DeleteUserRetryFinishesTheCleanup(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+
+	store.policyErr = errors.New("store unavailable")
+	_, err := s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "alice"})
+	requireCode(t, err, codes.Internal)
+	_, err = store.GetUser(ctx, "alice")
+	require.ErrorIs(t, err, credential.ErrUserNotFound)
+
+	store.policyErr = nil
 	_, err = s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "alice"})
 	require.NoError(t, err)
+	names, err := store.ListUserInlinePolicies(ctx, "alice")
+	require.NoError(t, err)
+	require.Empty(t, names)
+
 	_, err = s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "alice"})
 	requireCode(t, err, codes.NotFound)
 }
