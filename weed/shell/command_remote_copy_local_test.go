@@ -308,11 +308,18 @@ func (r *keyListRemote) Traverse(loc *remote_pb.RemoteStorageLocation, visit rem
 func TestRemoteCopyLocalDeletesTheMarkerOfAMissingDir(t *testing.T) {
 	remote_storage.RemoteStorageClientMakers["keylisttest"] = &keyListRemote{keys: []string{"/dir/", "/gone/", "/gone/a.txt"}}
 	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "keylisttest") })
+	// remote.mount -dir=/mnt/ keys the mount with the slash
+	for _, mountDir := range []string{"/mnt", "/mnt/"} {
+		testRemoteCopyLocalDeletes(t, mountDir)
+	}
+}
+
+func testRemoteCopyLocalDeletes(t *testing.T, mountDir string) {
 	filerServer := newFsDuTestFilerServer()
 	filerServer.addDir("/mnt/dir")
 	for name, message := range map[string]proto.Message{
 		filer.REMOTE_STORAGE_MOUNT_FILE: &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{
-			"/mnt": {Name: "keylisttest", Bucket: "b", Path: "/"},
+			mountDir: {Name: "keylisttest", Bucket: "b", Path: "/"},
 		}},
 		"keylisttest" + filer.REMOTE_STORAGE_CONF_SUFFIX: &remote_pb.RemoteConf{Name: "keylisttest", Type: "keylisttest"},
 	} {
@@ -325,6 +332,8 @@ func TestRemoteCopyLocalDeletesTheMarkerOfAMissingDir(t *testing.T) {
 	commandEnv := newFsDuTestCommandEnv(t, filerServer)
 
 	for dir, want := range map[string][]string{
+		"/mnt":       {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
+		"/mnt/":      {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
 		"/mnt/dir":   nil,
 		"/mnt/dir/":  nil,
 		"/mnt/gone":  {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
@@ -332,7 +341,7 @@ func TestRemoteCopyLocalDeletesTheMarkerOfAMissingDir(t *testing.T) {
 	} {
 		var out strings.Builder
 		if err := (&commandRemoteCopyLocal{}).Do([]string{"-dir=" + dir, "-delete", "-dryRun"}, commandEnv, &out); err != nil {
-			t.Fatal(err)
+			t.Fatalf("mount %s, -dir=%s: %v", mountDir, dir, err)
 		}
 		var deletes []string
 		for _, line := range strings.Split(out.String(), "\n") {
@@ -341,7 +350,7 @@ func TestRemoteCopyLocalDeletesTheMarkerOfAMissingDir(t *testing.T) {
 			}
 		}
 		if !reflect.DeepEqual(deletes, want) {
-			t.Errorf("-dir=%s: %q, want %q", dir, deletes, want)
+			t.Errorf("mount %s, -dir=%s: %q, want %q", mountDir, dir, deletes, want)
 		}
 	}
 }
