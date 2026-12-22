@@ -624,9 +624,9 @@ func (f *Filer) keepFolderWrittenTo(ctx context.Context, folder *Entry, shouldDe
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
 		// Nothing reads the deleted folder's chunks now, unless another delete
 		// of the same folder has put it back.
-		if shouldDeleteChunks && len(folder.GetChunks()) > 0 {
+		if shouldDeleteChunks && len(folder.GetChunks()) > 0 && !f.FilerConf.MatchStorageRule(string(folder.FullPath)).DisableChunkDeletion {
 			if stored, findErr := f.FindEntry(ctx, folder.FullPath); findErr == nil {
-				f.DeleteChunks(ctx, folder.FullPath, DoMinusChunks(folder.GetChunks(), stored.GetChunks()))
+				f.DeleteChunksIfNotNew(ctx, folder, stored)
 			}
 		}
 	} else if err != nil {
