@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -617,5 +618,37 @@ func TestInsertEntryListsTheNameAgainAfterItsListChangeWasLost(t *testing.T) {
 	insertTestEntry(t, store, dir.Child("a"), time.Now(), 0)
 	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "a" {
 		t.Fatalf("listed %v, want [a]", names)
+	}
+}
+
+// Another filer creates the path while DeleteEntry is between dropping the value
+// and unlisting the name. The create found the name listed and added none.
+func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recreate bool
+		want     []string
+	}{
+		{name: "deleted", want: []string{}},
+		{name: "recreated meanwhile", recreate: true, want: []string{"file"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dir := newTestStore(t)
+			path := dir.Child("file")
+			insertTestEntry(t, store, path, time.Now(), 0)
+			store.Client.AddHook(&afterCommand{name: "del", key: store.getKey(string(path)), fn: func() {
+				if tc.recreate {
+					insertTestEntry(t, store, path, time.Now(), 0)
+				}
+			}})
+
+			if err := store.DeleteEntry(context.Background(), path); err != nil {
+				t.Fatalf("DeleteEntry: %v", err)
+			}
+
+			if names := listNames(t, store, dir); !slices.Equal(names, tc.want) {
+				t.Fatalf("listed %v, want %v", names, tc.want)
+			}
+		})
 	}
 }

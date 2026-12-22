@@ -60,14 +60,22 @@ func (store *UniversalRedisStore) InsertEntry(ctx context.Context, entry *filer.
 	return nil
 }
 
-func (store *UniversalRedisStore) doInsertEntry(ctx context.Context, entry *filer.Entry) error {
+func encodeEntry(entry *filer.Entry) ([]byte, error) {
 	value, err := entry.EncodeAttributesAndChunks()
 	if err != nil {
-		return fmt.Errorf("encoding %s %+v: %v", entry.FullPath, entry.Attr, err)
+		return nil, fmt.Errorf("encoding %s %+v: %v", entry.FullPath, entry.Attr, err)
 	}
 
 	if len(entry.GetChunks()) > filer.CountEntryChunksForGzip {
 		value = util.MaybeGzipData(value)
+	}
+	return value, nil
+}
+
+func (store *UniversalRedisStore) doInsertEntry(ctx context.Context, entry *filer.Entry) error {
+	value, err := encodeEntry(entry)
+	if err != nil {
+		return err
 	}
 
 	_, err = store.Client.Set(ctx, string(entry.FullPath), value, time.Duration(entry.TtlSec)*time.Second).Result()
@@ -80,7 +88,29 @@ func (store *UniversalRedisStore) doInsertEntry(ctx context.Context, entry *file
 
 func (store *UniversalRedisStore) UpdateEntry(ctx context.Context, entry *filer.Entry) (err error) {
 
-	return store.doInsertEntry(ctx, entry)
+	value, err := encodeEntry(entry)
+	if err != nil {
+		return err
+	}
+	updated, err := store.Client.SetXX(ctx, string(entry.FullPath), value, time.Duration(entry.TtlSec)*time.Second).Result()
+	if err != nil {
+		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
+	}
+	if updated {
+		return nil
+	}
+
+	// The value was deleted or expired since the caller read it, and its name may
+	// have left the directory with it. Another update finds the value again and
+	// leaves the name alone, so listing it must not depend on a retry.
+	if err = store.doInsertEntry(ctx, entry); err != nil {
+		return err
+	}
+	dir, name := entry.FullPath.DirAndName()
+	if name == "" {
+		return nil
+	}
+	return store.restoreDirectoryListMember(ctx, util.FullPath(dir), name)
 }
 
 func (store *UniversalRedisStore) FindEntry(ctx context.Context, fullpath util.FullPath) (entry *filer.Entry, err error) {
@@ -121,6 +151,12 @@ func (store *UniversalRedisStore) DeleteEntry(ctx context.Context, fullpath util
 	dir, name := fullpath.DirAndName()
 	if name != "" {
 		_, err = store.Client.SRem(ctx, genDirectoryListKey(dir), name).Result()
+		// A create of this path may have run since the Del. It found the name still
+		// listed and added none, so put the name back. The answer to the SRem does not
+		// tell: one sent again removes nothing, and one that failed may have run.
+		if exists, existsErr := store.existsOnMaster(ctx, string(fullpath)); existsErr != nil || exists != 0 {
+			store.restoreDirectoryListMember(ctx, util.FullPath(dir), name)
+		}
 		if err != nil {
 			return fmt.Errorf("delete %s in parent dir: %v", fullpath, err)
 		}
@@ -290,15 +326,23 @@ func (store *UniversalRedisStore) removeOrphanedDirectoryListMember(ctx context.
 		}
 	}
 
-	// Nothing else puts the member of a live entry back, so a failed restore
-	// goes on in the background until redis takes it or the store closes.
+	return false, store.restoreDirectoryListMember(ctx, dirPath, fileName)
+}
+
+// restoreDirectoryListMember lists the name of a live entry again. Nothing else
+// does, so a failed restore goes on in the background until redis takes it or the
+// store closes.
+func (store *UniversalRedisStore) restoreDirectoryListMember(ctx context.Context, dirPath util.FullPath, fileName string) error {
+	ctx = context.WithoutCancel(ctx)
+	dirListKey := genDirectoryListKey(string(dirPath))
+	path := util.NewFullPath(string(dirPath), fileName)
 	restore := func() error { return store.Client.SAdd(ctx, dirListKey, fileName).Err() }
-	if err = restore(); err != nil {
+	if err := restore(); err != nil {
 		glog.V(0).InfofCtx(ctx, "restore %s in %s: %v", fileName, dirPath, err)
 		go util.RetryUntil("restore "+string(path), restore, func(err error) bool { return !errors.Is(err, redis.ErrClosed) })
-		return false, fmt.Errorf("restore %s in %s: %w", fileName, dirPath, err)
+		return fmt.Errorf("restore %s in %s: %w", fileName, dirPath, err)
 	}
-	return false, nil
+	return nil
 }
 
 // existsOnMaster runs EXISTS as a script, which always runs on the key's master:

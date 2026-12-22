@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"sync/atomic"
@@ -461,5 +462,108 @@ func TestListDirectoryEntriesExpiresAnEntryAsTheFilerDoes(t *testing.T) {
 		if !kept && err != filer_pb.ErrNotFound {
 			t.Fatalf("%s after the listing: %v, want it removed", name, err)
 		}
+	}
+}
+
+// afterCommand runs do once, right after the next command of one name. The store
+// sees what do returns as the outcome; again sends the command another time.
+type afterCommand struct {
+	failingCommands
+	do   func(again func() error) error
+	done atomic.Bool
+}
+
+func (h *afterCommand) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if cmd.Name() == h.name && h.done.CompareAndSwap(false, true) {
+			err = h.do(func() error { return next(ctx, cmd) })
+			cmd.SetErr(err)
+		}
+		return err
+	}
+}
+
+// Another filer creates the path while DeleteEntry is between dropping the value
+// and unlisting the name. The create found the name listed and added none.
+func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recreate bool
+		removal  func(again func() error) error
+		wantErr  bool
+		want     []string
+	}{
+		{name: "deleted", want: []string{}},
+		{name: "recreated meanwhile", recreate: true, want: []string{"file"}},
+		{name: "recreated, and the removal sent again after a lost reply", recreate: true, want: []string{"file"},
+			removal: func(again func() error) error { return again() }},
+		{name: "recreated, and the reply to the removal lost", recreate: true, want: []string{"file"},
+			removal: func(func() error) error { return io.EOF }, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dir := newTestStore(t)
+			path := dir.Child("file")
+			insertTestEntry(t, store, path)
+			store.Client.AddHook(&afterCommand{failingCommands: failingCommands{name: "del"}, do: func(func() error) error {
+				if tc.recreate {
+					insertTestEntry(t, store, path)
+				}
+				return nil
+			}})
+			if tc.removal != nil {
+				store.Client.AddHook(&afterCommand{failingCommands: failingCommands{name: "srem"}, do: tc.removal})
+			}
+
+			if err := store.DeleteEntry(context.Background(), path); (err != nil) != tc.wantErr {
+				t.Fatalf("DeleteEntry: %v", err)
+			}
+
+			if names := listNames(t, store, dir); !slices.Equal(names, tc.want) {
+				t.Fatalf("listed %v, want %v", names, tc.want)
+			}
+		})
+	}
+}
+
+// Another filer deletes the entry after the update read it.
+func TestUpdateEntryOfADeletedEntryListsItAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int32 // to list the name
+	}{
+		{name: "listed at once"},
+		{name: "listed in the background", failures: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dir := newTestStore(t)
+			ctx := context.Background()
+			path := dir.Child("updated")
+			insertTestEntry(t, store, path)
+			if err := store.DeleteEntry(ctx, path); err != nil {
+				t.Fatalf("DeleteEntry: %v", err)
+			}
+			failing := &failingCommands{name: "sadd"}
+			failing.left.Store(tc.failures)
+			store.Client.AddHook(failing)
+
+			now := time.Now()
+			if err := store.UpdateEntry(ctx, &filer.Entry{
+				FullPath: path,
+				Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644, TtlSec: 7200},
+			}); (err != nil) != (tc.failures > 0) {
+				t.Fatalf("UpdateEntry: %v", err)
+			}
+			if ttl, err := store.Client.TTL(ctx, string(path)).Result(); err != nil || ttl <= time.Hour || ttl > 2*time.Hour {
+				t.Fatalf("TTL = %v, %v; want the update's 2h", ttl, err)
+			}
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+				if names := listNames(t, store, dir); slices.Equal(names, []string{"updated"}) {
+					return
+				} else if tc.failures == 0 || time.Now().After(deadline) {
+					t.Fatalf("listed %v, want [updated]", names)
+				}
+			}
+		})
 	}
 }
