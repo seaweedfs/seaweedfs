@@ -329,7 +329,10 @@ func (fsw *FilerStoreWrapper) FindEntry(ctx context.Context, fp util.FullPath) (
 		return nil, err
 	}
 
-	if linkErr := fsw.maybeReadHardLink(ctx, entry); errors.Is(linkErr, errHardLinkUnread) {
+	// The delete of a renamed file's old name takes nothing off the record, so
+	// the row will do. The new name is stored by then: refused, the delete would
+	// leave both, and the file counts them as one.
+	if linkErr := fsw.maybeReadHardLink(ctx, entry); errors.Is(linkErr, errHardLinkUnread) && ctx.Value("OP") != "MV" {
 		return nil, linkErr
 	}
 

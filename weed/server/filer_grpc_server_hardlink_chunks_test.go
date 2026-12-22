@@ -361,6 +361,40 @@ func TestAtomicRenameEntryOverHardLinkKeepsSharedChunks(t *testing.T) {
 	}
 }
 
+// The store stops reading hard link records once the new name is stored. The
+// rename still takes the old name away: left behind, it would be a name the
+// file's record does not count, and the file would be deleted under it.
+func TestAtomicRenameEntryOfAHardLinkFinishesWithoutItsRecord(t *testing.T) {
+	server, f, store, _ := hardLinkChunkServer(t, 2)
+	store.afterOp = func(op string, p util.FullPath) {
+		if p == "/dir/moved.txt" {
+			store.kvGetErrs = 100
+		}
+	}
+	if _, err := server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/dir", OldName: "dst.txt", NewDirectory: "/dir", NewName: "moved.txt",
+	}); err != nil {
+		t.Fatalf("AtomicRenameEntry: %v", err)
+	}
+	if store.kvGetErrs == 100 {
+		t.Fatal("the rename read no record after it stored the new name")
+	}
+	store.kvGetErrs = 0
+
+	if _, err := f.FindEntry(context.Background(), "/dir/dst.txt"); err != filer_pb.ErrNotFound {
+		t.Fatalf("old name after the rename: %v, want %v", err, filer_pb.ErrNotFound)
+	}
+	moved, err := f.FindEntry(context.Background(), "/dir/moved.txt")
+	if err != nil {
+		t.Fatalf("find the new name: %v", err)
+	}
+	if chunks := moved.GetChunks(); len(chunks) != 1 || chunks[0].GetFileIdString() != replacedChunk {
+		t.Fatalf("new name chunks = %v, want %s", chunks, replacedChunk)
+	}
+	checkDeletions(t, f)
+	checkOtherLink(t, f, replacedChunk, 2)
+}
+
 func TestAtomicRenameEntryOverLastHardLinkDeletesItsChunks(t *testing.T) {
 	server, f, store, id := hardLinkChunkServer(t, 1)
 	renameSrcOverHardLinkedDst(t, server, store)
