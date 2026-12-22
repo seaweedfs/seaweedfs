@@ -203,13 +203,14 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		return fmt.Errorf("path rules above %s would shorten the WORM retention of the files moved to %s", target, strings.Join(shortened, " "))
 	}
 
+	bucketCollection := fc.MatchStorageRule(newPrefix).Collection
 	switch {
 	case conf.FilerGroup != "":
 		fmt.Fprintf(writer, "new S3 writes go to collection %s_%s, as for every bucket in filer group %s\n", conf.FilerGroup, name, conf.FilerGroup)
-	case bucketRule.Collection == "":
+	case bucketCollection == "":
 		fmt.Fprintf(writer, "new S3 writes go to collection %s, pass -collection to keep them with the existing files\n", name)
 	default:
-		fmt.Fprintf(writer, "new writes go to collection %s\n", bucketRule.Collection)
+		fmt.Fprintf(writer, "new writes go to collection %s\n", bucketCollection)
 		var buckets []string
 		if err = filer_pb.List(ctx, commandEnv, conf.DirBuckets, "", func(entry *filer_pb.Entry, isLast bool) error {
 			if entry.IsDirectory && !strings.HasPrefix(entry.Name, ".") {
@@ -219,8 +220,8 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		}, "", false, math.MaxUint32); err != nil {
 			return fmt.Errorf("list buckets: %w", err)
 		}
-		if !collectionUsedOutside(fc, bucketRule.Collection, conf, oldPrefix, newPrefix, buckets) {
-			fmt.Fprintf(writer, "deleting bucket %s will delete collection %s, including files other directories wrote to it\n", name, bucketRule.Collection)
+		if !collectionUsedOutside(fc, bucketCollection, conf, oldPrefix, newPrefix, buckets) {
+			fmt.Fprintf(writer, "deleting bucket %s will delete collection %s, including files other directories wrote to it\n", name, bucketCollection)
 		}
 	}
 

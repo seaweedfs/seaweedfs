@@ -515,3 +515,13 @@ func TestS3BucketAdoptRefusesShorterWormRetention(t *testing.T) {
 	assert.True(t, wormShortened(&filer_pb.FilerConf_PathConf{Worm: proto.Bool(true), WormRetentionTimeSeconds: 7200}, &filer_pb.FilerConf_PathConf{Worm: proto.Bool(true), WormRetentionTimeSeconds: 3600}))
 	assert.False(t, wormShortened(&filer_pb.FilerConf_PathConf{Worm: proto.Bool(true), WormRetentionTimeSeconds: 3600}, &filer_pb.FilerConf_PathConf{Worm: proto.Bool(true)}))
 }
+
+func TestS3BucketAdoptWarnsAboutCollectionOfExistingBucketRule(t *testing.T) {
+	s := newBucketAdoptTestFilerServer(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/", Collection: "leftover"})
+	out, err := runBucketAdopt(t, s, "-dir", "/mydata")
+	require.NoError(t, err)
+	assert.Contains(t, out, `collection "" => "leftover"`)
+	assert.Contains(t, out, "new writes go to collection leftover")
+	assert.Contains(t, out, "deleting bucket mydata will delete collection leftover")
+	assert.NotContains(t, out, "new S3 writes go to collection mydata")
+}
