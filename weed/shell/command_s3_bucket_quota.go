@@ -88,6 +88,8 @@ func (c *commandS3BucketQuota) Do(args []string, commandEnv *CommandEnv, writer 
 				bucketEntry.Quota = -bucketEntry.Quota
 			}
 			clearReadOnly = true
+		default:
+			return fmt.Errorf("unknown -op %q, expecting set, get, remove, enable or disable", *operationName)
 		}
 
 		if err := filer_pb.UpdateEntry(context.Background(), client, &filer_pb.UpdateEntryRequest{
