@@ -4756,10 +4756,16 @@ impl VolumeServer for VolumeGrpcService {
             let max_shard_count = crate::storage::erasure_coding::ec_shard::MAX_SHARD_COUNT;
             let (ec_vol, shard_dirs) = store
                 .collect_ec_shard_dirs(vid, max_shard_count)
-                .map_err(Status::internal)?
                 .ok_or_else(|| {
                     Status::not_found(format!("ec volume {} not found", req.volume_id))
                 })?;
+            // The index and journal stay ec_vol's: deletes collected from other
+            // servers were merged there. The shard layout comes from a disk
+            // that records it.
+            let layout = store
+                .ec_layout_volume(vid)
+                .map_err(Status::internal)?
+                .unwrap_or(ec_vol);
 
             if ec_vol.collection != req.collection {
                 return Err(Status::internal(format!(
@@ -4769,7 +4775,7 @@ impl VolumeServer for VolumeGrpcService {
             }
 
             // Use EC context data shard count from the volume
-            let data_shards = ec_vol.data_shards as usize;
+            let data_shards = layout.data_shards as usize;
 
             // Validate data shard count range (matches Go's VolumeEcShardsToVolume)
             if data_shards == 0 || data_shards > max_shard_count {
@@ -4801,9 +4807,9 @@ impl VolumeServer for VolumeGrpcService {
                 ecx_dir: ec_vol.ecx_actual_dir().to_string(),
                 idx_dir: ec_vol.dir_idx.clone(),
                 collection: ec_vol.collection.clone(),
-                vif_dat_file_size: ec_vol.dat_file_size,
-                large_block_size: ec_vol.large_block_size() as usize,
-                small_block_size: ec_vol.small_block_size() as usize,
+                vif_dat_file_size: layout.dat_file_size,
+                large_block_size: layout.large_block_size() as usize,
+                small_block_size: layout.small_block_size() as usize,
                 shard_dirs: shard_dirs[..data_shards]
                     .iter()
                     .map(|d| d.clone().unwrap())
@@ -20169,7 +20175,6 @@ mod tests {
                     VolumeId(1),
                     crate::storage::erasure_coding::ec_shard::MAX_SHARD_COUNT,
                 )
-                .unwrap()
                 .unwrap();
             let data_shards = ec_vol.data_shards as usize;
             EcDecodeJob {

@@ -654,20 +654,25 @@ pub fn prefer_recorded_layout<'a>(
         || (current.dat_file_size > 0
             && candidate.dat_file_size > 0
             && current.dat_file_size != candidate.dat_file_size)
+        || (current.encode_ts_ns != 0
+            && candidate.encode_ts_ns != 0
+            && current.encode_ts_ns != candidate.encode_ts_ns)
     {
         return Err(format!(
-            "ec volume {}: {} records {}+{} block size {} dat size {}, but {} records {}+{} block size {} dat size {}",
+            "ec volume {}: {} records {}+{} block size {} dat size {} encode {}, but {} records {}+{} block size {} dat size {} encode {}",
             current.volume_id.0,
             current.dir,
             current.data_shards,
             current.parity_shards,
             current.block_size,
             current.dat_file_size,
+            current.encode_ts_ns,
             candidate.dir,
             candidate.data_shards,
             candidate.parity_shards,
             candidate.block_size,
-            candidate.dat_file_size
+            candidate.dat_file_size,
+            candidate.encode_ts_ns
         ));
     }
     if current.dat_file_size == 0 && candidate.dat_file_size > 0 {
@@ -6071,7 +6076,7 @@ mod uniform_layout_tests {
         EcVolume::new(dir, dir, "", VolumeId(5)).unwrap()
     }
 
-    const UNIFORM_VIF: &str = r#"{"version":3,"datFileSize":"26214500","ecShardConfig":{"dataShards":10,"parityShards":4,"blockSize":3145728}}"#;
+    const UNIFORM_VIF: &str = r#"{"version":3,"datFileSize":"26214500","ecShardConfig":{"dataShards":10,"parityShards":4,"blockSize":3145728,"encodeTsNs":"1"}}"#;
 
     #[test]
     fn prefer_recorded_layout_takes_the_disk_that_records_it() {
@@ -6108,6 +6113,15 @@ mod uniform_layout_tests {
         );
         assert!(prefer_recorded_layout(&uniform, &legacy).is_err());
         assert!(prefer_recorded_layout(&legacy, &uniform).is_err());
+
+        let c = tempfile::TempDir::new().unwrap();
+        let other_run = mount_ec_volume_with_vif(
+            c.path().to_str().unwrap(),
+            Some(
+                r#"{"version":3,"datFileSize":"26214500","ecShardConfig":{"dataShards":10,"parityShards":4,"blockSize":3145728,"encodeTsNs":"2"}}"#,
+            ),
+        );
+        assert!(prefer_recorded_layout(&uniform, &other_run).is_err());
     }
 
     /// Same, for the sidecar: with no .vif anywhere it is the surviving record
