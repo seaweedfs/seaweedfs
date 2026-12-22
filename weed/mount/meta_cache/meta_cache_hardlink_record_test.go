@@ -232,9 +232,9 @@ func TestRebuildShowsTheListedContentOfManyHardLinks(t *testing.T) {
 	}
 }
 
-// TestNameLinkedBeforeAListingLandsAfterIt: the build notes no version where
-// there is no record. The event of a link made before the listing would find
-// the version ahead of it and no content for the name, and drop the name.
+// TestNameLinkedBeforeAListingLandsAfterIt: the event of a link made before
+// the listing finds a newer version of the file. The name lands all the same,
+// with the listed content.
 func TestNameLinkedBeforeAListingLandsAfterIt(t *testing.T) {
 	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/d2": true})
 	defer mc.Shutdown()
@@ -253,4 +253,100 @@ func TestRebuildWithoutARecordKeepsTheListedContent(t *testing.T) {
 	rebuildDir(t, mc, "/d1", 300, linkedName("/d1/f", linkedFileId, 24, 2))
 	applyLinkedWrite(t, mc, 200, "/d2/f", 20)
 	wantLinkedSize(t, mc, "after an event older than the listing", 24, "/d1/f", "/d2/f")
+}
+
+// TestDelayedEventForANameOfANewerHardLink: a peer takes the name /d1/f from the
+// file at 200 and writes the file through another name at 300. The listing of
+// that name arrives first. It says nothing about /d1/f, and the links it counts
+// are without that name.
+func TestDelayedEventForANameOfANewerHardLink(t *testing.T) {
+	other := &filer_pb.Entry{Name: "f", CommitTsNs: 200, Attributes: &filer_pb.FuseAttributes{Crtime: 2, Mtime: 5, FileMode: 0100644, FileSize: 5, Inode: 9}}
+	old := linkedName("/d1/f", linkedFileId, 8, 3).ToProtoEntry()
+	for name, events := range map[string][]*filer_pb.EventNotification{
+		"removed":           {{OldEntry: old}},
+		"renamed over":      {{OldEntry: old}, {NewEntry: other, NewParentPath: "/d1"}},
+		"replaced in place": {{OldEntry: old, NewEntry: other, NewParentPath: "/d1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mc, expire := newLinkedFile(t)
+			expire("/d2")
+			listed := linkedName("/d2/f", linkedFileId, 24, 2)
+			listed.CommitTsNs = 300
+			rebuildDir(t, mc, "/d2", 400, listed)
+			for i, event := range events {
+				if err := mc.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+					Directory: "/d1", TsNs: int64(200 + i), EventNotification: event,
+				}, SubscriberMetadataResponseApplyOptions); err != nil {
+					t.Fatalf("event %d: %v", i, err)
+				}
+			}
+			if name == "removed" {
+				if entry, _, err := mc.FindEntry(context.Background(), "/d1/f"); err != filer_pb.ErrNotFound {
+					t.Errorf("the removed name is %+v (%v)", entry, err)
+				}
+			} else {
+				wantLinkedSize(t, mc, "after the events", 5, "/d1/f")
+			}
+			wantLinkedSize(t, mc, "after the events", 24, "/d2/f")
+			if entry, _, err := mc.FindEntry(context.Background(), "/d2/f"); err != nil || entry.HardLinkCounter != 2 {
+				t.Errorf("/d2/f is %+v (%v), want the 2 links listed", entry, err)
+			}
+		})
+	}
+}
+
+// TestSectionRefreshOfNamesOfANewerHardLink: the same for a section listed
+// before the write: it takes the names off the file and leaves the count.
+func TestSectionRefreshOfNamesOfANewerHardLink(t *testing.T) {
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/dir": true})
+	defer mc.Shutdown()
+	ctx := context.Background()
+	buildSectionedDir(t, mc, "/dir", 100, []string{"m"})
+	for _, path := range []util.FullPath{"/dir/a", "/dir/b", "/dir/q"} {
+		applyLinkedWrite(t, mc, 200, path, 8)
+	}
+	written := linkedName("/dir/q", linkedFileId, 24, 1)
+	written.CommitTsNs = 600
+	if err := mc.InsertEntry(ctx, written, 600); err != nil {
+		t.Fatalf("write through q: %v", err)
+	}
+	if err := mc.enqueueAndWait(ctx, metadataApplyRequest{
+		kind:      metadataSectionRefresh,
+		buildPath: "/dir",
+		refresh:   &sectionRefresh{hi: "m", snapshotTsNs: 500, entries: []*filer.Entry{linkedName("/dir/a", nil, 5, 0)}},
+	}); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+
+	wantLinkedSize(t, mc, "after the refresh", 5, "/dir/a")
+	if entry, _, err := mc.FindEntry(ctx, "/dir/b"); err != filer_pb.ErrNotFound {
+		t.Errorf("the name the listing did not have is %+v (%v)", entry, err)
+	}
+	if _, err := mc.localStore.KvGet(ctx, linkedFileId); err != nil {
+		t.Errorf("the record of the file is gone: %v", err)
+	}
+	if entry, _, err := mc.FindEntry(ctx, "/dir/q"); err != nil || entry.FileSize != 24 || entry.HardLinkCounter != 1 {
+		t.Errorf("q is %+v (%v), want size 24 and 1 link", entry, err)
+	}
+}
+
+// TestSectionRefreshOrdersTheListedContentByItsCommit: an event between the
+// snapshot of a section's listing and the content it listed does not roll that
+// content back through another name.
+func TestSectionRefreshOrdersTheListedContentByItsCommit(t *testing.T) {
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/dir": true})
+	defer mc.Shutdown()
+	buildSectionedDir(t, mc, "/dir", 100, []string{"m"})
+	applyLinkedWrite(t, mc, 200, "/dir/q", 8)
+	listed := linkedName("/dir/b", linkedFileId, 24, 2)
+	listed.CommitTsNs = 600
+	if err := mc.enqueueAndWait(context.Background(), metadataApplyRequest{
+		kind:      metadataSectionRefresh,
+		buildPath: "/dir",
+		refresh:   &sectionRefresh{hi: "m", snapshotTsNs: 500, entries: []*filer.Entry{listed}},
+	}); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	applyLinkedWrite(t, mc, 550, "/dir/q", 20)
+	wantLinkedSize(t, mc, "after an event older than the listed content", 24, "/dir/b", "/dir/q")
 }

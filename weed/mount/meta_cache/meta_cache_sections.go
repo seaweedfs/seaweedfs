@@ -451,10 +451,13 @@ func (mc *MetaCache) applySectionRefreshNow(ctx context.Context, dirPath util.Fu
 			}
 		}
 		// no per-entry version: the section floor set below covers the range
-		if err := mc.localStore.InsertEntry(ctx, entry); err != nil {
+		if err := mc.replaceEntryLocked(ctx, entry, snapshotTsNs); err != nil {
 			return err
 		}
-		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, snapshotTsNs)
+		// The content can be newer than the snapshot.
+		if err := mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, max(snapshotTsNs, entry.CommitTsNs)); err != nil {
+			return err
+		}
 		if unversioned {
 			// only once the write landed: if it fails, the old content keeps
 			// the marker, and with it the right to be corrected by any event
@@ -484,7 +487,12 @@ func (mc *MetaCache) applySectionRefreshNow(ctx context.Context, dirPath util.Fu
 			if mc.entryVersionBlocksLocked(ctx, entry.FullPath, snapshotTsNs, true) {
 				continue
 			}
-			if err := mc.localStore.DeleteEntry(ctx, entry.FullPath); err != nil {
+			deleteCtx := ctx
+			if mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > snapshotTsNs {
+				// The links are counted without the name already, as above.
+				deleteCtx = context.WithValue(ctx, "OP", "MV")
+			}
+			if err := mc.localStore.DeleteEntry(deleteCtx, entry.FullPath); err != nil {
 				return err
 			}
 			mc.clearEntryVersionLocked(ctx, entry.FullPath)

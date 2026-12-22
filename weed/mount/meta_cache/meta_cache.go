@@ -301,7 +301,7 @@ func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPa
 		newDir, _ := newEntry.DirAndName()
 		if allowUncachedInsert || mc.isCachedFn(util.FullPath(newDir)) {
 			glog.V(3).Infof("InsertEntry %s/%s", newDir, newEntry.Name())
-			if err := mc.localStore.InsertEntry(ctx, newEntry); err != nil {
+			if err := mc.replaceEntryLocked(ctx, newEntry, versionTsNs); err != nil {
 				return err
 			}
 			mc.setEntryVersionLocked(ctx, newEntry.FullPath, versionTsNs)
@@ -309,6 +309,23 @@ func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPa
 		}
 	}
 	return nil
+}
+
+// replaceEntryLocked stores entry, which is at its name as of tsNs. The insert
+// counts the name off the links of another file that had it. Where the record
+// of that file is newer than tsNs, its count is without the name already, and
+// counting it off again could remove the record the other names read. The name
+// is then vacated first, like a rename does.
+func (mc *MetaCache) replaceEntryLocked(ctx context.Context, entry *filer.Entry, tsNs int64) error {
+	if tsNs != 0 {
+		replaced, err := mc.leveldbStore.FindEntry(ctx, entry.FullPath)
+		if err == nil && !bytes.Equal(replaced.HardLinkId, entry.HardLinkId) && mc.hardLinkVersionFloorLocked(ctx, replaced.HardLinkId) > tsNs {
+			if err := mc.localStore.DeleteEntry(context.WithValue(ctx, "OP", "MV"), entry.FullPath); err != nil {
+				return err
+			}
+		}
+	}
+	return mc.localStore.InsertEntry(ctx, entry)
 }
 
 func (mc *MetaCache) shouldHideEntry(fullpath util.FullPath) bool {
@@ -892,7 +909,10 @@ func (mc *MetaCache) entryVersionBlocksLocked(ctx context.Context, fp util.FullP
 		recordTsNs = 0
 	}
 	// A live entry reflects its own commit, even under an older listing floor.
-	if live && entry.CommitTsNs > recordTsNs {
+	// The stamp of a hard-linked one is that of the content its names share,
+	// which a later write through another name leaves here too: that content is
+	// fenced by the file's version (hardLinkVersionFloorLocked), not the name.
+	if live && len(entry.HardLinkId) == 0 && entry.CommitTsNs > recordTsNs {
 		recordTsNs = entry.CommitTsNs
 	}
 	floorTsNs := mc.entryVersionFloorLocked(fp, recordTsNs)
