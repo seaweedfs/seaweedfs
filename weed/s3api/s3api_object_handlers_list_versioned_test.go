@@ -5,14 +5,17 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	grpc "google.golang.org/grpc"
 )
 
@@ -754,4 +757,69 @@ func TestListObjectVersionsMaxKeysZero(t *testing.T) {
 	assert.Equal(t, "key-marker", result.KeyMarker)
 	assert.Equal(t, "version-marker", result.VersionIdMarker)
 	assert.Equal(t, "/", result.Delimiter)
+}
+
+// A version is listed with the ETag and the size that HEAD and ListObjects give
+// for it, however many chunks it is stored in.
+func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
+	chunks := func(sizes ...uint64) (chunks []*filer_pb.FileChunk) {
+		var offset int64
+		for i, size := range sizes {
+			chunks = append(chunks, &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%02x", i), Offset: offset, Size: size, ETag: "AQID"})
+			offset += int64(size)
+		}
+		return chunks
+	}
+	type listed struct {
+		etag string
+		size int64
+	}
+	version := versionFile("67127da8ee8502364d1a8a3dc0e500e4", false)
+	version.Chunks = chunks(8, 4)
+	version.Attributes.FileSize = 12
+	version.Attributes.Md5 = []byte{0xab, 0xcd}
+	s3a := metadataTestServer(t, map[string][]*filer_pb.Entry{
+		"/buckets": {{Name: "test", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}},
+		"/buckets/test": {
+			// an append leaves the size in the attributes as it was
+			{Name: "appended", Chunks: chunks(8, 4), Attributes: &filer_pb.FuseAttributes{FileSize: 8}},
+			{Name: "empty", Attributes: &filer_pb.FuseAttributes{}},
+			{Name: "multipart", Chunks: chunks(8, 4, 8), Attributes: &filer_pb.FuseAttributes{FileSize: 20},
+				Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("0123-2")}},
+			{Name: "put", Chunks: chunks(8, 4), Attributes: &filer_pb.FuseAttributes{FileSize: 12, Md5: []byte{0xab, 0xcd}}},
+			versionedDir("versioned", "67127da8ee8502364d1a8a3dc0e500e4"),
+		},
+		"/buckets/test/versioned" + s3_constants.VersionsFolder: {version},
+	})
+	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: s3_constants.VersioningEnabled})
+	want := map[string]listed{
+		"appended":  {`"` + filer.ETagChunks(chunks(8, 4)) + `"`, 12},
+		"empty":     {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
+		"multipart": {`"0123-2"`, 20},
+		"put":       {`"abcd"`, 12},
+		"versioned": {`"abcd"`, 12},
+	}
+
+	body, _ := listV2(t, s3a, nil, false, url.Values{})
+	var page struct {
+		Contents []struct {
+			Key  string
+			ETag string
+			Size int64
+		}
+	}
+	require.NoError(t, xml.Unmarshal([]byte(body), &page))
+	objects := map[string]listed{}
+	for _, c := range page.Contents {
+		objects[c.Key] = listed{c.ETag, c.Size}
+	}
+	assert.Equal(t, want, objects, "ListObjectsV2")
+
+	result, err := s3a.listObjectVersions("test", "", "", "", "", 1000)
+	require.NoError(t, err)
+	versions := map[string]listed{}
+	for _, e := range result.Entries {
+		versions[e.Version.Key] = listed{e.Version.ETag, e.Version.Size}
+	}
+	assert.Equal(t, want, versions, "ListObjectVersions")
 }
