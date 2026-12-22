@@ -1,0 +1,162 @@
+package weed_server
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+const lockedVersionPath = "/test-buckets/b/k.versions/v_1"
+
+func objectLockCases() []struct {
+	name   string
+	lock   map[string][]byte
+	locked bool
+} {
+	until := func(d time.Duration) []byte {
+		return []byte(strconv.FormatInt(time.Now().Add(d).Unix(), 10))
+	}
+	return []struct {
+		name   string
+		lock   map[string][]byte
+		locked bool
+	}{
+		{name: "compliance", lock: map[string][]byte{s3_constants.ExtObjectLockModeKey: []byte(s3_constants.RetentionModeCompliance), s3_constants.ExtRetentionUntilDateKey: until(time.Hour)}, locked: true},
+		{name: "governance", lock: map[string][]byte{s3_constants.ExtObjectLockModeKey: []byte(s3_constants.RetentionModeGovernance), s3_constants.ExtRetentionUntilDateKey: until(time.Hour)}, locked: true},
+		{name: "legal hold", lock: map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)}, locked: true},
+		{name: "retention over", lock: map[string][]byte{s3_constants.ExtObjectLockModeKey: []byte(s3_constants.RetentionModeCompliance), s3_constants.ExtRetentionUntilDateKey: until(-time.Hour)}},
+		{name: "no lock"},
+	}
+}
+
+// newObjectLockServer serves a bucket holding an unlocked object and a version
+// carrying lock, and a file outside the buckets folder carrying the same keys.
+func newObjectLockServer(t *testing.T, lock map[string][]byte) (*FilerServer, *renameTestStore) {
+	t.Helper()
+	store := newRenameTestStore()
+	for i, dir := range []string{"/test-buckets", "/test-buckets/b", "/test-buckets/b/k.versions", "/out"} {
+		store.entries[dir] = newDirectoryEntry(dir, uint64(i+1))
+	}
+	for i, file := range []string{"/test-buckets/b/open.txt", lockedVersionPath, "/out/k"} {
+		store.entries[file] = newFileEntry(file, uint64(i+10))
+		store.entries[file].Content = []byte("kept")
+	}
+	for _, file := range []string{lockedVersionPath, "/out/k"} {
+		extended := make(map[string][]byte, len(lock))
+		for k, v := range lock {
+			extended[k] = v
+		}
+		store.entries[file].Extended = extended
+	}
+	server := &FilerServer{
+		filer:          newRenameTestFiler(t, store),
+		option:         &FilerOption{},
+		entryLockTable: util.NewLockTable[util.FullPath](),
+	}
+	return server, store
+}
+
+func TestDeleteRefusesObjectLockedVersion(t *testing.T) {
+	for _, tc := range objectLockCases() {
+		for _, target := range []string{lockedVersionPath, "/test-buckets/b/k.versions?recursive=true", "/test-buckets?recursive=true"} {
+			t.Run(tc.name+" "+target, func(t *testing.T) {
+				server, store := newObjectLockServer(t, tc.lock)
+
+				rec := httptest.NewRecorder()
+				server.DeleteHandler(rec, httptest.NewRequest(http.MethodDelete, target, nil))
+				want := http.StatusNoContent
+				if tc.locked {
+					want = http.StatusForbidden
+				}
+				if rec.Code != want {
+					t.Fatalf("delete = %d, want %d; body=%q", rec.Code, want, rec.Body.String())
+				}
+				_, err := store.FindEntry(context.Background(), lockedVersionPath)
+				if tc.locked != (err == nil) {
+					t.Errorf("version after delete = %d: %v", rec.Code, err)
+				}
+			})
+		}
+	}
+}
+
+func TestDeleteIgnoresLockKeysOutsideBuckets(t *testing.T) {
+	server, store := newObjectLockServer(t, objectLockCases()[0].lock)
+
+	rec := httptest.NewRecorder()
+	server.DeleteHandler(rec, httptest.NewRequest(http.MethodDelete, "/out/k", nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete = %d, want %d; body=%q", rec.Code, http.StatusNoContent, rec.Body.String())
+	}
+	if _, err := store.FindEntry(context.Background(), "/out/k"); err == nil {
+		t.Errorf("/out/k kept after delete")
+	}
+}
+
+func TestMoveRefusesObjectLockedVersion(t *testing.T) {
+	for _, tc := range objectLockCases() {
+		for _, move := range []struct{ name, target, source string }{
+			{name: "version", target: "/test-buckets/b/moved", source: lockedVersionPath},
+			{name: "directory", target: "/test-buckets/b/moved.versions", source: "/test-buckets/b/k.versions"},
+			{name: "onto version", target: lockedVersionPath, source: "/test-buckets/b/open.txt"},
+		} {
+			t.Run(tc.name+" "+move.name, func(t *testing.T) {
+				server, store := newObjectLockServer(t, tc.lock)
+
+				rec := httptest.NewRecorder()
+				server.PostHandler(rec, httptest.NewRequest(http.MethodPost, move.target+"?mv.from="+move.source, http.NoBody), 0)
+				want := http.StatusNoContent
+				if tc.locked {
+					want = http.StatusForbidden
+				}
+				if rec.Code != want {
+					t.Fatalf("move = %d, want %d; body=%q", rec.Code, want, rec.Body.String())
+				}
+				entry, err := store.FindEntry(context.Background(), lockedVersionPath)
+				if tc.locked && (err != nil || string(entry.Content) != "kept") {
+					t.Errorf("locked version after a refused move: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestCopyRefusesObjectLockedDestination(t *testing.T) {
+	for _, tc := range objectLockCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _ := newObjectLockServer(t, tc.lock)
+
+			_, code, err := server.checkCopyDestination(context.Background(), lockedVersionPath, true, copyRequestPreconditions{})
+			if tc.locked && code != http.StatusForbidden {
+				t.Fatalf("copy over locked version = %d, %v; want %d", code, err, http.StatusForbidden)
+			}
+			if !tc.locked && err != nil {
+				t.Fatalf("copy over unlocked version: %d, %v", code, err)
+			}
+		})
+	}
+}
+
+func TestScopeWormRefusesObjectLockedVersion(t *testing.T) {
+	for _, tc := range objectLockCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _ := newObjectLockServer(t, tc.lock)
+
+			err := server.checkScopeWorm(withScopeKeepOnly(context.Background()), lockedVersionPath)
+			if refused := status.Code(err) == codes.PermissionDenied; refused != tc.locked {
+				t.Errorf("scoped check = %v, locked %v", err, tc.locked)
+			}
+			if err := server.checkScopeWorm(context.Background(), lockedVersionPath); err != nil {
+				t.Errorf("unscoped check = %v", err)
+			}
+		})
+	}
+}

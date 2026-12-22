@@ -22,6 +22,7 @@ func newAssignTestServer(fc *filer.FilerConf, diskType string) *FilerServer {
 			DirBucketsPath:    "/buckets",
 			FilerConf:         fc,
 			MaxFilenameLength: 255,
+			Store:             filer.NewFilerStoreWrapper(newRenameTestStore()),
 		},
 	}
 }

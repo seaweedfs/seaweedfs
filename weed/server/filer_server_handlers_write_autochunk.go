@@ -22,6 +22,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
@@ -250,7 +252,7 @@ func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fi
 
 func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string) (bool, error) {
 	conf := fs.filer.FilerConf
-	if !conf.MatchStorageRule(fullPath).GetWorm() {
+	if !conf.MatchStorageRule(fullPath).GetWorm() && !util.FullPath(fullPath).IsUnder(util.FullPath(fs.filer.DirBucketsPath)) {
 		return false, nil
 	}
 
@@ -263,15 +265,26 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 		return false, err
 	}
 
-	return conf.WormEnforced(fullPath, entry.WORMEnforcedAtTsNs), nil
+	return conf.WormEnforced(fullPath, entry.WORMEnforcedAtTsNs) || fs.objectLocked(entry), nil
+}
+
+// objectLocked reports whether entry is an S3 object under an active
+// retention or legal hold, which the S3 API refuses to change.
+func (fs *FilerServer) objectLocked(entry *filer.Entry) bool {
+	if !entry.FullPath.IsUnder(util.FullPath(fs.filer.DirBucketsPath)) || string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) == "true" {
+		return false
+	}
+	return s3_objectlock.EntryHasActiveLock(&filer_pb.Entry{Extended: entry.Extended}, time.Now())
 }
 
 // wormEnforcedUnder reports whether any entry below dir is write-once. Only
-// directories a WORM rule can reach are listed, from the store itself: the
-// filer's listing deletes expired entries and the directories they leave empty.
+// directories a WORM rule or the buckets folder can reach are listed, from the
+// store itself: the filer's listing deletes expired entries and the
+// directories they leave empty.
 func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath) (bool, error) {
 	conf := fs.filer.FilerConf
-	if !conf.IntersectsWorm(string(dir)) {
+	buckets := util.FullPath(fs.filer.DirBucketsPath)
+	if !conf.IntersectsWorm(string(dir)) && !util.IsEqualOrUnder(string(dir), string(buckets)) && !buckets.IsUnder(dir) {
 		return false, nil
 	}
 
@@ -288,7 +301,7 @@ func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath)
 			return false, err
 		}
 		for _, entry := range entries {
-			if conf.WormEnforced(string(entry.FullPath), entry.WORMEnforcedAtTsNs) {
+			if conf.WormEnforced(string(entry.FullPath), entry.WORMEnforcedAtTsNs) || fs.objectLocked(entry) {
 				return true, nil
 			}
 			if entry.IsDirectory() {

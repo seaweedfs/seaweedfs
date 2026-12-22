@@ -208,7 +208,7 @@ func (fs *FilerServer) checkCopyDestination(ctx context.Context, dstPath util.Fu
 		if !overwrite {
 			return nil, http.StatusConflict, fmt.Errorf("destination file %s already exists", dstPath)
 		}
-		if fs.filer.FilerConf.WormEnforced(string(dstPath), dstEntry.WORMEnforcedAtTsNs) {
+		if fs.filer.FilerConf.WormEnforced(string(dstPath), dstEntry.WORMEnforcedAtTsNs) || fs.objectLocked(dstEntry) {
 			return nil, http.StatusForbidden, fmt.Errorf("cannot copy over write-once entry '%s': %s", dstPath, constants.ErrMsgOperationNotPermitted)
 		}
 	}
