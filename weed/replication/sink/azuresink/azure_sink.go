@@ -123,6 +123,17 @@ func (g *AzureSink) DeleteEntry(key string, isDirectory, deleteIncludeChunks boo
 }
 
 func (g *AzureSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
+	return g.createEntry(key, entry, false)
+}
+
+func (g *AzureSink) CreateRenameTarget(key string, sourcePath util.FullPath, entry *filer_pb.Entry, signatures []int32) error {
+	return g.createEntry(key, entry, true)
+}
+
+// createEntry writes entry to the blob at key. A blob that already looks up to
+// date is kept, as for a replayed create, unless overwrite says that the event
+// is known to change what the blob holds.
+func (g *AzureSink) createEntry(key string, entry *filer_pb.Entry, overwrite bool) error {
 
 	key = cleanKey(key)
 
@@ -153,7 +164,7 @@ func (g *AzureSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []
 		if bloberror.HasCode(err, bloberror.BlobAlreadyExists) {
 			// Handle existing blob - check if overwrite is needed and perform it if necessary
 			var handleErr error
-			needsWrite, handleErr = g.handleExistingBlob(appendBlobClient, key, entry, totalSize)
+			needsWrite, handleErr = g.handleExistingBlob(appendBlobClient, key, entry, totalSize, overwrite)
 			if handleErr != nil {
 				return handleErr
 			}
@@ -240,7 +251,7 @@ func newAppendBlockWriter(appendBlock func([]byte) error) *bufio.Writer {
 // It returns:
 //   - needsWrite: true if the caller should write data to the blob, false if the blob is already up-to-date
 //   - error: any error encountered during the operation
-func (g *AzureSink) handleExistingBlob(appendBlobClient *appendblob.Client, key string, entry *filer_pb.Entry, totalSize uint64) (needsWrite bool, err error) {
+func (g *AzureSink) handleExistingBlob(appendBlobClient *appendblob.Client, key string, entry *filer_pb.Entry, totalSize uint64, overwrite bool) (needsWrite bool, err error) {
 	// Get the blob's properties to decide whether to overwrite.
 	// Use a timeout to fail fast on network issues.
 	ctxProps, cancelProps := context.WithTimeout(context.Background(), azure.DefaultAzureOpTimeout)
@@ -253,7 +264,7 @@ func (g *AzureSink) handleExistingBlob(appendBlobClient *appendblob.Client, key 
 	}
 
 	// Check if we can skip writing based on modification time and size.
-	if entry.Attributes != nil && entry.Attributes.Mtime > 0 && props.LastModified != nil && props.ContentLength != nil {
+	if !overwrite && entry.Attributes != nil && entry.Attributes.Mtime > 0 && props.LastModified != nil && props.ContentLength != nil {
 		const clockSkewTolerance = int64(2) // seconds - allow small clock differences
 		remoteMtime := props.LastModified.Unix()
 		localMtime := entry.Attributes.Mtime
@@ -314,7 +325,9 @@ func (g *AzureSink) handleExistingBlob(appendBlobClient *appendblob.Client, key 
 
 func (g *AzureSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
 	key = cleanKey(key)
-	return true, g.CreateEntry(key, newEntry, signatures)
+	// The blob time is the upload time, so it cannot tell whether the blob
+	// holds the old or the new content of a file that kept its size.
+	return true, g.createEntry(key, newEntry, !filer.IsSameData(oldEntry, newEntry))
 }
 
 func cleanKey(key string) string {
