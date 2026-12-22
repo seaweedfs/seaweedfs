@@ -1,7 +1,6 @@
 package meta_cache
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -505,9 +504,11 @@ const maxBuildLookupAnswers = 4096
 // when
 //   - it carries no commit stamp (a filer from before entries had one), so
 //     nothing orders it;
+//   - it is, or the cache holds at the path, a name of a hard-linked file: the
+//     stamp is that of the content the file's names share, and does not order
+//     the name;
 //   - the path's record or its listing's floor is at or above its stamp: a
 //     removal applied since the filer read the name must not be undone;
-//   - its hard link's shared content is newer here;
 //   - the entry cached at the path is this mount's own and not on the filer
 //     yet: unversioned local content, or a file with a dirty handle or a
 //     flush pending (pinnedChildFn);
@@ -521,7 +522,7 @@ const maxBuildLookupAnswers = 4096
 // with the build and is stored once the listing is published
 // (publishDirectoryBuild).
 func (mc *MetaCache) CacheLookupAnswer(ctx context.Context, dirPath util.FullPath, answer *filer_pb.Entry) (current *filer.Entry, currentVersionTsNs int64) {
-	if answer == nil || answer.CommitTsNs == 0 || mc.shouldHideEntry(dirPath.Child(answer.Name)) {
+	if answer == nil || answer.CommitTsNs == 0 || len(answer.HardLinkId) != 0 || mc.shouldHideEntry(dirPath.Child(answer.Name)) {
 		return nil, 0
 	}
 	// A directory that reads through has nothing to keep the answer for, and
@@ -571,6 +572,9 @@ func (mc *MetaCache) cacheLookupAnswerLocked(ctx context.Context, dirPath util.F
 	if findErr != nil && findErr != filer_pb.ErrNotFound {
 		return nil, 0, findErr
 	}
+	if cached != nil && len(cached.HardLinkId) != 0 {
+		return nil, 0, nil
+	}
 	recordTsNs, tombstone, unversioned := mc.entryVersionRecordLocked(ctx, fp)
 	if findErr == nil && cached != nil && !isTtlExpired(cached) {
 		if unversioned || (mc.pinnedChildFn != nil && mc.pinnedChildFn(cached)) {
@@ -579,12 +583,7 @@ func (mc *MetaCache) cacheLookupAnswerLocked(ctx context.Context, dirPath util.F
 		// By its own version, not its listing's floor: a listing that claims a
 		// later position than the answer's and yet holds an older entry is
 		// wrong about this name, and the filer's answer is the better one.
-		cachedTsNs := cached.CommitTsNs
-		if !bytes.Equal(cached.HardLinkId, answer.HardLinkId) {
-			// Another file: what counts is when it got this name.
-			cachedTsNs = mc.ownCommitTsNsLocked(ctx, cached)
-		}
-		if cachedTsNs = max(recordTsNs, cachedTsNs); cachedTsNs >= tsNs {
+		if cachedTsNs := max(recordTsNs, cached.CommitTsNs); cachedTsNs >= tsNs {
 			mc.mapIdFromFilerToLocal(cached)
 			return cached, mc.entryVersionFloorLocked(fp, cachedTsNs), nil
 		}
@@ -595,16 +594,6 @@ func (mc *MetaCache) cacheLookupAnswerLocked(ctx context.Context, dirPath util.F
 	if mc.entryVersionFloorLocked(fp, recordTsNs) >= tsNs {
 		return nil, 0, nil
 	}
-	if mc.hardLinkVersionFloorLocked(ctx, answer.HardLinkId) > tsNs {
-		return nil, 0, nil
-	}
-	if cached != nil && !bytes.Equal(cached.HardLinkId, answer.HardLinkId) && mc.hardLinkVersionFloorLocked(ctx, cached.HardLinkId) > tsNs {
-		// The links counted for the file that was here are from after it lost
-		// this name: the insert must not count the name off again.
-		if err := mc.localStore.DeleteEntry(context.WithValue(ctx, "OP", "MV"), fp); err != nil {
-			return nil, 0, err
-		}
-	}
 	// A copy: the store rewrites the chunks of what it is given, and the
 	// lookup hands the answer on.
 	entry := filer.FromPbEntry(string(dirPath), proto.Clone(answer).(*filer_pb.Entry))
@@ -612,7 +601,6 @@ func (mc *MetaCache) cacheLookupAnswerLocked(ctx context.Context, dirPath util.F
 		return nil, 0, err
 	}
 	mc.setEntryVersionLocked(ctx, fp, tsNs)
-	mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, tsNs)
 	return nil, 0, nil
 }
 
@@ -941,29 +929,14 @@ func (mc *MetaCache) entryVersionBlocksLocked(ctx context.Context, fp util.FullP
 		recordTsNs = 0
 	}
 	// A live entry reflects its own commit, even under an older listing floor.
-	if live {
-		recordTsNs = max(recordTsNs, mc.ownCommitTsNsLocked(ctx, entry))
+	if live && entry.CommitTsNs > recordTsNs {
+		recordTsNs = entry.CommitTsNs
 	}
 	floorTsNs := mc.entryVersionFloorLocked(fp, recordTsNs)
 	if removal && !tombstone {
 		return floorTsNs > tsNs
 	}
 	return floorTsNs >= tsNs
-}
-
-// ownCommitTsNsLocked is the commit stamp entry, as read from the store, had when
-// it was stored at its name. A hard-linked entry is read with the content its
-// names share, stamped by the last write through any of them, which says nothing
-// about this name; its own stamp is in the entry under that.
-func (mc *MetaCache) ownCommitTsNsLocked(ctx context.Context, entry *filer.Entry) int64 {
-	if len(entry.HardLinkId) == 0 {
-		return entry.CommitTsNs
-	}
-	own, err := mc.leveldbStore.FindEntry(ctx, entry.FullPath)
-	if err != nil {
-		return 0
-	}
-	return own.CommitTsNs
 }
 
 // entryExistsLocked reports whether fp has a live entry, applying the same TTL

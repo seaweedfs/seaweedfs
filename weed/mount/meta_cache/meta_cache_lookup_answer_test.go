@@ -160,80 +160,75 @@ func linkedAnswer(name string, commitTsNs int64, size uint64, links int32) *file
 	return answer
 }
 
-// newLeftHardLink returns a cache of /dir where a, b and c were names of one
-// file. A peer put another file at a at 20 and wrote the linked one through b
-// at 30, and only the answer to a lookup of b was seen here.
-func newLeftHardLink(t *testing.T) *MetaCache {
-	t.Helper()
-	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/dir": true})
-	t.Cleanup(mc.Shutdown)
-	for _, name := range []string{"a", "b", "c"} {
-		mc.CacheLookupAnswer(context.Background(), "/dir", linkedAnswer(name, 10, 100, 3))
-	}
-	mc.CacheLookupAnswer(context.Background(), "/dir", linkedAnswer("b", 30, 300, 2))
-	return mc
-}
-
-func wantLeftHardLink(t *testing.T, mc *MetaCache) {
-	t.Helper()
+// A filer reads a hard-linked name and then the content the file's names share,
+// which brings its own commit stamp. So a name removed at 20 can be answered
+// with what was written through another name at 30. That answer must neither
+// bring the name back nor keep its removal out.
+func TestCacheLookupAnswerOfAHardLinkIsNotKept(t *testing.T) {
 	ctx := context.Background()
-	if a, _, err := mc.FindEntry(ctx, "/dir/a"); err != nil || a.FileSize != 200 || len(a.HardLinkId) != 0 {
-		t.Errorf("a is %+v (%v), want the file of size 200 put there at 20", a, err)
-	}
-	for _, name := range []string{"b", "c"} {
-		entry, _, err := mc.FindEntry(ctx, util.FullPath("/dir").Child(name))
-		if err != nil || entry.FileSize != 300 || entry.HardLinkCounter != 2 {
-			t.Errorf("%s is %+v (%v), want size 300 and 2 links", name, entry, err)
+	answer := func(mc *MetaCache) {
+		if current, _ := mc.CacheLookupAnswer(ctx, "/dir", linkedAnswer("f", 30, 300, 1)); current != nil {
+			t.Errorf("the answer got back %+v", current)
 		}
 	}
-}
-
-// The names of a hard-linked file read one record, the commit stamp in it
-// included. It says nothing about a name that has left the file, and the links
-// it counts are without that name already.
-func TestCacheLookupAnswerForANameThatLeftItsHardLink(t *testing.T) {
-	mc := newLeftHardLink(t)
-	if current, _ := mc.CacheLookupAnswer(context.Background(), "/dir", lookupAnswer("a", 20, 200, 8)); current != nil {
-		t.Fatalf("the lookup of a got back the file that left the name, size %d", current.FileSize)
+	remove := func(mc *MetaCache) {
+		event := &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 20, EventNotification: &filer_pb.EventNotification{OldEntry: linkedAnswer("f", 10, 100, 2)}}
+		if err := mc.ApplyMetadataResponse(ctx, event, SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Errorf("the removal: %v", err)
+		}
 	}
-	wantLeftHardLink(t, mc)
-}
-
-// The same for the events of the peer's rename over a, which come after the
-// answer for b.
-func TestEventsForANameThatLeftItsHardLink(t *testing.T) {
-	mc := newLeftHardLink(t)
-	for _, event := range []*filer_pb.SubscribeMetadataResponse{
-		{Directory: "/dir", TsNs: 19, EventNotification: &filer_pb.EventNotification{OldEntry: linkedAnswer("a", 10, 100, 3)}},
-		{Directory: "/dir", TsNs: 20, EventNotification: &filer_pb.EventNotification{NewEntry: lookupAnswer("a", 20, 200, 8), NewParentPath: "/dir"}},
+	for name, steps := range map[string]func(mc *MetaCache){
+		"answered after the removal":  func(mc *MetaCache) { remove(mc); answer(mc) },
+		"answered before the removal": func(mc *MetaCache) { answer(mc); remove(mc) },
+		"answered during a build": func(mc *MetaCache) {
+			if err := mc.BeginDirectoryBuild(ctx, "/dir"); err != nil {
+				t.Errorf("begin build: %v", err)
+			}
+			answer(mc)
+			if err := mc.DeleteFolderChildren(ctx, "/dir"); err != nil {
+				t.Errorf("wipe: %v", err)
+			}
+			if err := mc.CompleteDirectoryBuild(ctx, "/dir", 25, nil); err != nil {
+				t.Errorf("complete build: %v", err)
+			}
+		},
 	} {
-		if err := mc.ApplyMetadataResponse(context.Background(), event, SubscriberMetadataResponseApplyOptions); err != nil {
-			t.Fatalf("event at %d: %v", event.TsNs, err)
-		}
+		t.Run(name, func(t *testing.T) {
+			mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/dir": true})
+			defer mc.Shutdown()
+			if err := mc.InsertEntry(ctx, filer.FromPbEntry("/dir", linkedAnswer("f", 10, 100, 2)), 10); err != nil {
+				t.Fatalf("insert f: %v", err)
+			}
+			steps(mc)
+			if f, _, err := mc.FindEntry(ctx, "/dir/f"); err != filer_pb.ErrNotFound {
+				t.Errorf("the removed name is %+v (%v)", f, err)
+			}
+		})
 	}
-	wantLeftHardLink(t, mc)
 }
 
-// Where the shared record is from before the name left, the insert counts it off.
-func TestCacheLookupAnswerCountsANameOffItsHardLink(t *testing.T) {
+// Whether the links counted in the record a file's names share are with or
+// without a name that got another file is for the events to settle: an answer
+// is not kept over such a name either, and the lookup answers with it.
+func TestCacheLookupAnswerOverAHardLinkIsNotKept(t *testing.T) {
 	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/dir": true})
 	defer mc.Shutdown()
 	ctx := context.Background()
-	for _, name := range []string{"a", "b", "c"} {
-		mc.CacheLookupAnswer(ctx, "/dir", linkedAnswer(name, 10, 100, 3))
+	for _, name := range []string{"f", "g"} {
+		if err := mc.InsertEntry(ctx, filer.FromPbEntry("/dir", linkedAnswer(name, 10, 100, 2)), 10); err != nil {
+			t.Fatalf("insert %s: %v", name, err)
+		}
 	}
-	mc.CacheLookupAnswer(ctx, "/dir", lookupAnswer("a", 20, 200, 8))
-	if b, _, err := mc.FindEntry(ctx, "/dir/b"); err != nil || b.FileSize != 100 || b.HardLinkCounter != 2 {
-		t.Errorf("b is %+v (%v), want size 100 and 2 links", b, err)
+	for _, commitTsNs := range []int64{5, 20} {
+		if current, _ := mc.CacheLookupAnswer(ctx, "/dir", lookupAnswer("f", commitTsNs, 200, 8)); current != nil {
+			t.Errorf("the answer at %d got back the linked file, size %d", commitTsNs, current.FileSize)
+		}
 	}
-}
-
-// A lookup of the same file does get the newer content back.
-func TestCacheLookupAnswerOlderThanTheHardLinksContent(t *testing.T) {
-	mc := newLeftHardLink(t)
-	current, _ := mc.CacheLookupAnswer(context.Background(), "/dir", linkedAnswer("c", 25, 250, 2))
-	if current == nil || current.FileSize != 300 {
-		t.Fatalf("the lookup of c got back %+v, want the content of size 300", current)
+	for _, name := range []string{"f", "g"} {
+		entry, _, err := mc.FindEntry(ctx, util.FullPath("/dir").Child(name))
+		if err != nil || entry.FileSize != 100 || entry.HardLinkCounter != 2 {
+			t.Errorf("%s is %+v (%v), want the linked file of size 100 and 2 links", name, entry, err)
+		}
 	}
 }
 

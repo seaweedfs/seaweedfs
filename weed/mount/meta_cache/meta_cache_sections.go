@@ -454,8 +454,7 @@ func (mc *MetaCache) applySectionRefreshNow(ctx context.Context, dirPath util.Fu
 		if err := mc.localStore.InsertEntry(ctx, entry); err != nil {
 			return err
 		}
-		// The content can be newer than the snapshot.
-		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, max(snapshotTsNs, entry.CommitTsNs))
+		mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, snapshotTsNs)
 		if unversioned {
 			// only once the write landed: if it fails, the old content keeps
 			// the marker, and with it the right to be corrected by any event
