@@ -75,6 +75,15 @@ func (c *Collection) GetVolumeLayout(rp *super_block.ReplicaPlacement, ttl *need
 	return vl.(*VolumeLayout), true
 }
 
+func (c *Collection) hasLayout(vl *VolumeLayout) bool {
+	for _, l := range c.storageType2VolumeLayout.Items() {
+		if l == vl {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Collection) GetAllVolumeLayouts() []*VolumeLayout {
 	var vls []*VolumeLayout
 	for _, vl := range c.storageType2VolumeLayout.Items() {

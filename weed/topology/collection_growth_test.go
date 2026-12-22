@@ -432,3 +432,16 @@ func TestFencesStopCountingWhenTheirDeleteEnds(t *testing.T) {
 		t.Fatalf("%d fences counted after both deletes ended, want 0", n)
 	}
 }
+
+func TestPickFromADeletedLayoutGrowsNothingInItsSuccessor(t *testing.T) {
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":8500, "replication":"000"}], "limit":10}}}}`, 10000)
+	_, finish, _ := topo.FenceGrowth("")
+	finish(true)
+	topo.GetVolumeLayout("", vl.rp, needle.EMPTY_TTL, types.HardDriveType)
+
+	option := &VolumeGrowOption{ReplicaPlacement: vl.rp}
+	_, _, _, shouldGrow, _ := topo.PickForWrite(1, option, vl, 600)
+	if shouldGrow || option.collection != nil {
+		t.Errorf("a pick from the deleted layout asked to grow the collection recreated under its name: shouldGrow=%v bound=%v", shouldGrow, option.collection != nil)
+	}
+}

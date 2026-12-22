@@ -979,7 +979,7 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	if found && c.isDeleting() {
 		return "", 0, nil, false, fmt.Errorf("collection %q is being deleted", option.Collection)
 	}
-	if found && option.collection == nil {
+	if found && option.collection == nil && c.hasLayout(volumeLayout) {
 		// nor into one recreated under the name once the delete is done
 		option.collection = c
 	}
@@ -1015,7 +1015,7 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	}
 	// Writes that use up the last uncrowded volume start growth while they
 	// still fit, so how fast volumes fill decides how often new ones come.
-	if !shouldGrow && volumeLayout.usedUpBy(vid, option) {
+	if !shouldGrow && option.collection != nil && volumeLayout.usedUpBy(vid, option) {
 		shouldGrow = t.GrowthBlocker(option) == nil
 	}
 	fileId = needle.NewFileId(vid, nextFileId, rand.Uint32()).String()
