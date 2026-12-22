@@ -546,9 +546,12 @@ func TestListingRacingForgetRepliesTheInodeItCounts(t *testing.T) {
 	if code := wfs.doReadDirectory(context.Background(), in, sink, true); code != fuse.OK {
 		t.Fatalf("readdirplus: %v", code)
 	}
-	for _, out := range sink.attrs {
+	for i, out := range sink.attrs {
 		if out.NodeId != 0 && !wfs.inodeToPath.HasInode(out.NodeId) {
 			t.Fatalf("the reply carries inode %d, which the table does not hold", out.NodeId)
+		}
+		if out.NodeId != 0 && (sink.inodes[i] != out.NodeId || out.Attr.Ino != out.NodeId) {
+			t.Fatalf("the reply lists inode %d with node id %d and attributes of %d", sink.inodes[i], out.NodeId, out.Attr.Ino)
 		}
 	}
 }

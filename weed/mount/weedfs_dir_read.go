@@ -254,7 +254,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		}
 		var inode uint64
 		if takesLookupRef {
-			inode = wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Inode, entry.HardLinkId), false)
+			inode = wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Inode, entry.HardLinkId), true)
 		} else {
 			inode = wfs.inodeToPath.InodeForListing(childPath, entry.Crtime.Unix(), entry.Inode)
 		}
@@ -270,13 +270,11 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		} else {
 			entryOut := out.AddEntryPlus(dirEntry)
 			if entryOut == nil {
+				// The kernel never gets an entry that did not fit, so it never forgets it.
+				if takesLookupRef {
+					wfs.Forget(inode, 1)
+				}
 				return false
-			}
-			// Taken only once the entry is really in the sink, so one that did not
-			// fit leaves no reference behind. The fallback covers a racing Forget,
-			// and the reply carries the inode it counts.
-			if takesLookupRef && !wfs.inodeToPath.IncrementNlookup(inode) {
-				inode = wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Inode, entry.HardLinkId), true)
 			}
 			if fh, found := wfs.fhMap.FindFileHandle(inode); found {
 				glog.V(4).Infof("readdir opened file %s", childPath)
