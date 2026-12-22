@@ -50,6 +50,8 @@ type Topology struct {
 	// fences counts the collection fences FenceGrowth holds up, so a
 	// broadcast skips looking for fenced collections while there are none.
 	fences atomic.Int32
+	// deletes counts the collection deletes FenceGrowth finished.
+	deletes atomic.Uint64
 
 	pulse int64
 

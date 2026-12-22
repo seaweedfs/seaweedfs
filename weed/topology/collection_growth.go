@@ -65,6 +65,7 @@ func (t *Topology) FenceGrowth(collectionName string) (c *Collection, finish fun
 	return c, func(deleted bool) {
 		if deleted {
 			c.growth.deleted.Store(true)
+			t.deletes.Add(1)
 			t.DeleteCollection(collectionName)
 			// unpublished with its fence up, which no longer counts
 			t.fences.Add(-1)
@@ -161,6 +162,7 @@ func (t *Topology) GrowRequestLayout(option *VolumeGrowOption) (vl *VolumeLayout
 			}
 			time.Sleep(time.Millisecond)
 		}
+		option.deletesSeen = t.deletes.Load()
 		published, found := t.FindCollection(c.Name)
 		if c.isDeleting() || !found || published.isDeleting() {
 			vl, _ = c.GetVolumeLayout(option.ReplicaPlacement, option.Ttl, option.DiskType)
@@ -179,7 +181,9 @@ func (c *Collection) unlockForGrowth() {
 // lockForGrowth holds off a delete of the grow request's collection while
 // growth creates one volume in it, and fails once a delete fenced it. A
 // collection dropped only because its last layout emptied is followed to the
-// one now published under its name, where the volume registers.
+// one now published under its name, where the volume registers. With none
+// published, the name is recreated only if no delete finished since the
+// request resolved its collection, which that delete would have removed.
 func (t *Topology) lockForGrowth(option *VolumeGrowOption) bool {
 	for {
 		c := option.collection
@@ -188,10 +192,14 @@ func (t *Topology) lockForGrowth(option *VolumeGrowOption) bool {
 			c.growth.lock.RUnlock()
 			return false
 		}
-		if published, found := t.FindCollection(c.Name); found && published == c {
+		published, found := t.FindCollection(c.Name)
+		if found && published == c {
 			return true
 		}
 		c.growth.lock.RUnlock()
+		if !found && t.deletes.Load() != option.deletesSeen {
+			return false
+		}
 		option.collection = t.getOrCreateCollection(c.Name)
 	}
 }

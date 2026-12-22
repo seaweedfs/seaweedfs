@@ -604,3 +604,25 @@ func TestGrowQueuedInAnEmptiedCollectionFollowsItsSuccessor(t *testing.T) {
 		t.Error("a grow that followed the successor published it again after its delete")
 	}
 }
+
+func TestGrowWhoseCollectionEmptiedBeforeADeleteKeepsTheNameUnpublished(t *testing.T) {
+	topo := NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	option := &VolumeGrowOption{Collection: "bucket", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, DiskType: types.HardDriveType}
+	vl := topo.GetVolumeLayout("bucket", rp, needle.EMPTY_TTL, types.HardDriveType)
+	topo.PickForWrite(1, option, vl, 0)
+	if _, fenced := topo.GrowRequestLayout(option); fenced {
+		t.Fatal("a grow queued in a live collection is fenced")
+	}
+
+	topo.DeleteLayout("bucket", rp, needle.EMPTY_TTL, types.HardDriveType)
+	_, finish, _ := topo.FenceGrowth("bucket")
+	finish(true)
+
+	if _, err := NewDefaultVolumeGrowth().GrowByCountAndType(nil, 1, option, topo); err == nil || !strings.Contains(err.Error(), "being deleted") {
+		t.Errorf("a grow whose collection emptied before the name's delete ran after it: %v", err)
+	}
+	if _, found := topo.FindCollection("bucket"); found {
+		t.Error("a grow whose collection emptied before the name's delete published it again")
+	}
+}

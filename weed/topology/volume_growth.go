@@ -79,6 +79,8 @@ type VolumeGrowOption struct {
 	// collection is the collection the grow request started in, so a delete
 	// of it stops the request instead of the request recreating it.
 	collection *Collection
+	// deletesSeen is Topology.deletes when collection was resolved.
+	deletesSeen uint64
 
 	Collection         string                        `json:"collection,omitempty"`
 	ReplicaPlacement   *super_block.ReplicaPlacement `json:"replication,omitempty"`
@@ -157,8 +159,9 @@ func (vg *VolumeGrowth) AutomaticGrowByType(option *VolumeGrowOption, grpcDialOp
 func (vg *VolumeGrowth) GrowByCountAndType(grpcDialOption grpc.DialOption, targetCount uint32, option *VolumeGrowOption, topo *Topology) (result []*master_pb.VolumeLocation, err error) {
 	// Taken before waiting for the lock, or by the assign that queued this
 	// request: a delete that lands in between stops it as well.
-	collection := option.collection
+	collection, deletesSeen := option.collection, option.deletesSeen
 	if collection == nil {
+		deletesSeen = topo.deletes.Load()
 		collection = topo.getOrCreateCollection(option.Collection)
 	}
 	vg.accessLock.Lock()
@@ -172,6 +175,7 @@ func (vg *VolumeGrowth) GrowByCountAndType(grpcDialOption grpc.DialOption, targe
 	placed.layoutLoad = nil
 	placed.refused = nil
 	placed.collection = collection
+	placed.deletesSeen = deletesSeen
 	option = &placed
 	retries := 0
 	for i := uint32(0); i < targetCount; i++ {
