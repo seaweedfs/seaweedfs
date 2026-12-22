@@ -535,3 +535,42 @@ func TestGrowRequestDoesNotWaitBehindAPendingFence(t *testing.T) {
 		t.Fatal("the grow request waited behind the pending fence for the volume in flight")
 	}
 }
+
+func TestGrowFromAnEmptiedCollectionKeepsADeletedNameUnpublished(t *testing.T) {
+	topo := NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	option := &VolumeGrowOption{Collection: "bucket", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, DiskType: types.HardDriveType}
+	vl := topo.GetVolumeLayout("bucket", rp, needle.EMPTY_TTL, types.HardDriveType)
+	topo.PickForWrite(1, option, vl, 0)
+	if option.collection == nil {
+		t.Fatal("the pick bound no collection")
+	}
+
+	topo.DeleteLayout("bucket", rp, needle.EMPTY_TTL, types.HardDriveType)
+	if _, found := topo.FindCollection("bucket"); found {
+		t.Fatal("the emptied collection is still published")
+	}
+	_, finish, _ := topo.FenceGrowth("bucket")
+	finish(true)
+
+	if _, fenced := topo.GrowRequestLayout(option); !fenced {
+		t.Error("a grow queued before the delete of the name's next collection is not fenced")
+	}
+	if _, found := topo.FindCollection("bucket"); found {
+		t.Error("a grow queued before the delete published the collection again")
+	}
+}
+
+func TestGrowQueuedInAnEmptiedCollectionFollowsItsSuccessor(t *testing.T) {
+	topo := NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	option := &VolumeGrowOption{Collection: "bucket", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, DiskType: types.HardDriveType}
+	vl := topo.GetVolumeLayout("bucket", rp, needle.EMPTY_TTL, types.HardDriveType)
+	topo.PickForWrite(1, option, vl, 0)
+	topo.DeleteLayout("bucket", rp, needle.EMPTY_TTL, types.HardDriveType)
+	successor := topo.GetVolumeLayout("bucket", rp, needle.EMPTY_TTL, types.HardDriveType)
+
+	if got, fenced := topo.GrowRequestLayout(option); fenced || got != successor {
+		t.Errorf("a grow queued in the emptied collection: fenced=%v, successor's layout=%v", fenced, got == successor)
+	}
+}
