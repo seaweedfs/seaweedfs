@@ -795,6 +795,11 @@ func (h *SCSIHandler) reportLuns(cdb [16]byte) SCSIResult {
 	data := make([]byte, 16)
 	binary.BigEndian.PutUint32(data[0:4], 8) // list length
 	// LUN 0 encoded as zero.
+	// The list length above stays whole when the allocation length cuts
+	// the data, so that the initiator can tell and ask again.
+	if allocLen := binary.BigEndian.Uint32(cdb[6:10]); allocLen < uint32(len(data)) {
+		data = data[:allocLen]
+	}
 	return SCSIResult{Status: StatusGood, Data: data}
 }
 

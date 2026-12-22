@@ -11,13 +11,17 @@ func newDataInWriter(maxSegment int) *dataInWriter {
 	return &dataInWriter{maxSegment: uint32(maxSegment)}
 }
 
+// build splits result.Data into Data-In PDUs. No more than the expected
+// data transfer length is sent; the residual count reports the rest
+// (RFC 7143 §11.4.5).
 func (w *dataInWriter) build(req *PDU, result SCSIResult) []*PDU {
-	data := result.Data
+	expected := req.ExpectedDataTransferLength()
+	data := result.Data[:min(uint64(len(result.Data)), uint64(expected))]
 	if len(data) == 0 {
 		p := w.basePDU(req)
 		p.BHS[1] = FlagF | FlagS
 		p.SetSCSIStatusByte(result.Status)
-		setResidualFlags(p, req.ExpectedDataTransferLength(), 0)
+		setResidualFlags(p, expected, 0)
 		return []*PDU{p}
 	}
 
@@ -43,7 +47,7 @@ func (w *dataInWriter) build(req *PDU, result SCSIResult) []*PDU {
 		if final {
 			p.BHS[1] = FlagF | FlagS
 			p.SetSCSIStatusByte(result.Status)
-			setResidualFlags(p, req.ExpectedDataTransferLength(), uint32(len(data)))
+			setResidualFlags(p, expected, uint32(len(result.Data)))
 		}
 		pdus = append(pdus, p)
 
