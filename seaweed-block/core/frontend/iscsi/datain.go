@@ -1,5 +1,7 @@
 package iscsi
 
+import "math"
+
 type dataInWriter struct {
 	maxSegment uint32
 }
@@ -47,7 +49,7 @@ func (w *dataInWriter) build(req *PDU, result SCSIResult) []*PDU {
 		if final {
 			p.BHS[1] = FlagF | FlagS
 			p.SetSCSIStatusByte(result.Status)
-			setResidualFlags(p, expected, uint32(len(result.Data)))
+			setResidualFlags(p, expected, len(result.Data))
 		}
 		pdus = append(pdus, p)
 
@@ -66,14 +68,15 @@ func (w *dataInWriter) basePDU(req *PDU) *PDU {
 	return p
 }
 
-func setResidualFlags(p *PDU, expected, actual uint32) {
-	if expected > actual {
+// setResidualFlags saturates an overflow the 32-bit residual count cannot hold.
+func setResidualFlags(p *PDU, expected uint32, actual int) {
+	if uint64(expected) > uint64(actual) {
 		p.BHS[1] |= FlagU
-		p.SetResidualCount(expected - actual)
+		p.SetResidualCount(expected - uint32(actual))
 		return
 	}
-	if actual > expected {
+	if uint64(actual) > uint64(expected) {
 		p.BHS[1] |= FlagO
-		p.SetResidualCount(actual - expected)
+		p.SetResidualCount(uint32(min(uint64(actual)-uint64(expected), math.MaxUint32)))
 	}
 }

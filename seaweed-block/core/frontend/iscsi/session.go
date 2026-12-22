@@ -531,7 +531,7 @@ func (s *Session) sendSCSIResponse(req *PDU, r SCSIResult) error {
 	// A write has taken all it expected. For any other command, report how
 	// the data it had differs from what the initiator expected.
 	if r.Status == StatusGood && req.OpSpecific1()&FlagW == 0 {
-		setResidualFlags(p, req.ExpectedDataTransferLength(), uint32(len(r.Data)))
+		setResidualFlags(p, req.ExpectedDataTransferLength(), len(r.Data))
 	}
 	p.SetLUN(req.LUN())
 	p.SetInitiatorTaskTag(req.InitiatorTaskTag())

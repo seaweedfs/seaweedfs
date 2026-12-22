@@ -1,6 +1,10 @@
 package iscsi
 
-import "testing"
+import (
+	"math"
+	"strconv"
+	"testing"
+)
 
 func dataInReq(itt uint32, expected uint32) *PDU {
 	req := &PDU{}
@@ -73,6 +77,31 @@ func TestDataInWriter_OverflowResidual(t *testing.T) {
 	}
 	if flags := pdus[0].OpSpecific1(); flags&FlagO == 0 || flags&FlagU != 0 {
 		t.Fatalf("flags=0x%02x want overflow only", flags)
+	}
+}
+
+func TestResidualOfFourGiBOrMoreStaysAnOverflow(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("needs a 64-bit int")
+	}
+	fourGiB := uint64(1) << 32
+	for _, tc := range []struct {
+		expected uint32
+		actual   uint64
+		residual uint32
+	}{
+		{4096, fourGiB + 100, uint32(fourGiB + 100 - 4096)},
+		{0, fourGiB, math.MaxUint32},
+		{0, 2*fourGiB + 7, math.MaxUint32},
+	} {
+		p := &PDU{}
+		setResidualFlags(p, tc.expected, int(tc.actual))
+		if flags := p.OpSpecific1(); flags&FlagO == 0 || flags&FlagU != 0 {
+			t.Errorf("expected=%d actual=%d: flags=0x%02x want overflow only", tc.expected, tc.actual, flags)
+		}
+		if got := p.ResidualCount(); got != tc.residual {
+			t.Errorf("expected=%d actual=%d: residual=%d want %d", tc.expected, tc.actual, got, tc.residual)
+		}
 	}
 }
 
