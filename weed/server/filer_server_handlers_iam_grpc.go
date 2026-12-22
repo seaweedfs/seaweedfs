@@ -3,6 +3,9 @@ package weed_server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -12,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // IamGrpcServer implements the IAM gRPC service on the filer.
@@ -201,7 +205,7 @@ func (s *IamGrpcServer) DeleteUser(ctx context.Context, req *iam_pb.DeleteUserRe
 		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
 	}
 
-	err := s.credentialManager.DeleteUser(ctx, req.Username)
+	err := s.deleteUserAndReferences(ctx, req.Username)
 	if err != nil {
 		if err == credential.ErrUserNotFound {
 			return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
@@ -211,6 +215,49 @@ func (s *IamGrpcServer) DeleteUser(ctx context.Context, req *iam_pb.DeleteUserRe
 	}
 
 	return &iam_pb.DeleteUserResponse{}, nil
+}
+
+// deleteUserAndReferences deletes a user with its group memberships and inline policies. These
+// are stored apart from the user record, and a new user with the same name would inherit them.
+// The record goes last, so that a failure leaves the user in place and the call can be retried.
+func (s *IamGrpcServer) deleteUserAndReferences(ctx context.Context, username string) error {
+	if _, err := s.credentialManager.GetUser(ctx, username); err != nil {
+		return err
+	}
+
+	groupNames, err := s.credentialManager.ListGroups(ctx)
+	if err != nil {
+		return fmt.Errorf("list groups: %w", err)
+	}
+	for _, groupName := range groupNames {
+		g, err := s.credentialManager.GetGroup(ctx, groupName)
+		if errors.Is(err, credential.ErrGroupNotFound) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("get group %s: %w", groupName, err)
+		}
+		if !slices.Contains(g.Members, username) {
+			continue
+		}
+		updated := proto.Clone(g).(*iam_pb.Group)
+		updated.Members = slices.DeleteFunc(updated.Members, func(m string) bool { return m == username })
+		if err := s.credentialManager.UpdateGroup(ctx, updated); err != nil {
+			return fmt.Errorf("remove %s from group %s: %w", username, groupName, err)
+		}
+	}
+
+	policyNames, err := s.credentialManager.ListUserInlinePolicies(ctx, username)
+	if err != nil {
+		return fmt.Errorf("list inline policies: %w", err)
+	}
+	for _, policyName := range policyNames {
+		if err := s.credentialManager.DeleteUserInlinePolicy(ctx, username, policyName); err != nil {
+			return fmt.Errorf("remove inline policy %s: %w", policyName, err)
+		}
+	}
+
+	return s.credentialManager.DeleteUser(ctx, username)
 }
 
 func (s *IamGrpcServer) ListUsers(ctx context.Context, req *iam_pb.ListUsersRequest) (*iam_pb.ListUsersResponse, error) {

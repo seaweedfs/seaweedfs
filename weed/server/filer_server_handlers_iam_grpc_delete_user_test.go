@@ -1,0 +1,89 @@
+package weed_server
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/credential"
+	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+)
+
+// separatePolicyStore keeps inline policies when a user is deleted, the way filer_etc does,
+// where they are stored in a different file than the user record.
+type separatePolicyStore struct {
+	*memory.MemoryStore
+	deleteErr error
+}
+
+func (s *separatePolicyStore) DeleteUser(ctx context.Context, username string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	names, err := s.ListUserInlinePolicies(ctx, username)
+	if err != nil {
+		return err
+	}
+	if err := s.MemoryStore.DeleteUser(ctx, username); err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := s.PutUserInlinePolicy(ctx, username, name, policy_engine.PolicyDocument{Version: "2012-10-17"}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newDeleteUserTestServer(t *testing.T) (*IamGrpcServer, context.Context, *separatePolicyStore) {
+	t.Helper()
+	store := &separatePolicyStore{MemoryStore: &memory.MemoryStore{}}
+	require.NoError(t, store.Initialize(nil, ""))
+	s := newTestIamGrpcServer(t)
+	s.credentialManager = &credential.CredentialManager{Store: store}
+	ctx := ctxWithBearer(string(security.GenJwtForFilerAdmin(security.SigningKey(testIamSigningKey), 60)))
+	for _, name := range []string{"alice", "bob"} {
+		require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: name}))
+		require.NoError(t, store.PutUserInlinePolicy(ctx, name, "rw", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+	}
+	require.NoError(t, store.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice", "bob"}, PolicyNames: []string{"p"}}))
+	return s, ctx, store
+}
+
+func TestIamGrpc_DeleteUserLeavesNothingToInherit(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+
+	_, err := s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "alice"})
+	require.NoError(t, err)
+	require.NoError(t, store.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+
+	names, err := store.ListUserInlinePolicies(ctx, "alice")
+	require.NoError(t, err)
+	require.Empty(t, names, "the new user inherited inline policies")
+	g, err := store.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	require.Equal(t, []string{"bob"}, g.Members)
+	require.Equal(t, []string{"p"}, g.PolicyNames)
+	names, err = store.ListUserInlinePolicies(ctx, "bob")
+	require.NoError(t, err)
+	require.Equal(t, []string{"rw"}, names, "another user's policies must stay")
+}
+
+func TestIamGrpc_DeleteUserCanBeRetried(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+
+	store.deleteErr = errors.New("store unavailable")
+	_, err := s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "alice"})
+	requireCode(t, err, codes.Internal)
+
+	store.deleteErr = nil
+	_, err = s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "alice"})
+	require.NoError(t, err)
+	_, err = s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "alice"})
+	requireCode(t, err, codes.NotFound)
+}
