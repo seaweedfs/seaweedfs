@@ -1873,8 +1873,8 @@ func (wfs *WFS) nameOpenHardLink(event meta_cache.EntryInvalidation) {
 		return
 	}
 	source, _ := wfs.inodeToPath.GetInode(event.Path)
-	fh := wfs.fhMap.FindHardLink(event.HardLinkId, source)
-	if fh == nil {
+	handles := wfs.fhMap.FindHardLink(event.HardLinkId, source)
+	if len(handles) == 0 {
 		return
 	}
 	if dir, _ := name.DirAndName(); wfs.metaCache.IsDirectoryCached(util.FullPath(dir)) {
@@ -1888,12 +1888,24 @@ func (wfs *WFS) nameOpenHardLink(event meta_cache.EntryInvalidation) {
 			wfs.invalidateKernelEntry(name)
 		}
 	}
+	for _, fh := range handles {
+		if wfs.nameOpenHandle(fh, name, event.TsNs) {
+			return
+		}
+	}
+}
+
+// nameOpenHandle adds name to the inode of fh unless the handle is released or
+// marked deleted.
+func (wfs *WFS) nameOpenHandle(fh *FileHandle, name util.FullPath, tsNs int64) bool {
 	lock := wfs.fhLockTable.AcquireLock("nameOpenHardLink", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	// A released handle's inode number may belong to another file by now.
-	if live, open := wfs.fhMap.FindFileHandle(fh.inode); open && live == fh && !fh.isDeleted && wfs.inodeToPath.AddAlias(fh.inode, name) {
-		fh.followedRename = followedRename{to: name, tsNs: event.TsNs}
+	if live, open := wfs.fhMap.FindFileHandle(fh.inode); !open || live != fh || fh.isDeleted || !wfs.inodeToPath.AddAlias(fh.inode, name) {
+		return false
 	}
+	fh.followedRename = followedRename{to: name, tsNs: tsNs}
+	return true
 }
 
 // writtenAfter reports whether a was written later than b, by the clocks of

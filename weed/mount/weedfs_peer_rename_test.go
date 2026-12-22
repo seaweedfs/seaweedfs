@@ -244,7 +244,7 @@ func TestPeerRenameOfALinkOpenAsTwoInodes(t *testing.T) {
 	other, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, second, fake.stored("final"), fake.stamp, 0)
 	t.Cleanup(func() { other.dirtyPages.Destroy() })
 	for range 100 { // whatever order the map gives them in
-		if got := wfs.fhMap.FindHardLink(fh.baseEntry.Load().HardLinkId, inode); got != fh {
+		if got := wfs.fhMap.FindHardLink(fh.baseEntry.Load().HardLinkId, inode); len(got) != 2 || got[0] != fh {
 			t.Fatal("found the other handle of the file, not the one on the inode asked for")
 		}
 	}
@@ -253,6 +253,27 @@ func TestPeerRenameOfALinkOpenAsTwoInodes(t *testing.T) {
 	wantInodeAt(t, wfs, "/final", second)
 	if fh.isDeleted || other.isDeleted {
 		t.Fatalf("marked deleted: the renamed name's handle %v, the other's %v", fh.isDeleted, other.isDeleted)
+	}
+}
+
+// Of two handles on the file, the one marked deleted does not take the name a
+// peer's link gives the file: the live one does.
+func TestPeerLinkNamesTheLiveHandleOfTheFile(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	wfs.inodeToPath.RemovePath("/final", nil)
+	second := wfs.inodeToPath.Lookup("/final", 1, false, false, 0, true)
+	other, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, second, fake.stored("final"), fake.stamp, 0)
+	t.Cleanup(func() { other.dirtyPages.Destroy() })
+	lock := wfs.fhLockTable.AcquireLock("test", fh.fh, util.ExclusiveLock)
+	fh.isDeleted = true
+	wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	for i := range 20 { // whatever order the map gives them in
+		name := fmt.Sprintf("link%d", i)
+		for _, event := range linkByPeer(fake, "final", name) {
+			deliverPeerDelete(t, wfs, event)
+		}
+		wantInodeAt(t, wfs, util.FullPath("/"+name), second)
 	}
 }
 
