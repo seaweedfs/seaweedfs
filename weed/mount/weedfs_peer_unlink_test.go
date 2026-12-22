@@ -373,6 +373,64 @@ func TestOpenForWriteBesideANameAPeerReplaced(t *testing.T) {
 	}
 }
 
+// Another hard-linked file took one of the names and stores the same inode
+// number, as two files made at one path within a second do. An open handle
+// tells which of them the inode is. With none open both names are looked up
+// again, and an open reaches the file at the name it came by.
+func TestOpenForWriteBesideAFileWithTheSameInodeNumber(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux walks the path again on ESTALE")
+	}
+	for _, taken := range []string{"tmp", "final"} {
+		for _, open := range []bool{false, true} {
+			t.Run(taken+map[bool]string{false: "/closed", true: "/open"}[open], func(t *testing.T) {
+				wfs, fake, fh, inode := openLinkTestFile(t)
+				wfs.openMtimeCache = map[uint64][2]int64{}
+				linkInRoot(t, wfs, inode, "final")
+				kept := map[string]string{"tmp": "final", "final": "tmp"}[taken]
+				if !open {
+					wfs.ReleaseHandle(fh.fh)
+				}
+				fake.mu.Lock()
+				fake.store(&filer_pb.Entry{
+					Name:            taken,
+					Chunks:          []*filer_pb.FileChunk{linkHandleChunk(5, 0)},
+					Attributes:      &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 2, Mtime: 2, Ctime: 2},
+					HardLinkId:      []byte("another file's link"),
+					HardLinkCounter: 2,
+				})
+				fake.mu.Unlock()
+				if _, code := openInode(t, wfs, inode, uint32(os.O_WRONLY)); code != fuse.Status(syscall.ESTALE) {
+					t.Fatalf("open for writing, %s replaced: %v, want ESTALE", taken, code)
+				}
+				if open {
+					if names := wfs.inodeToPath.GetAllPaths(inode); len(names) != 1 || names[0] != util.FullPath("/"+kept) {
+						t.Fatalf("the open file keeps the names %v, want /%s", names, kept)
+					}
+					return
+				}
+				// The kernel repeats a walk once. The open above was kept's first.
+				for i, name := range []string{kept, taken} {
+					var reopened *FileHandle
+					code := fuse.Status(syscall.ESTALE)
+					for walk := 0; walk <= i && code == fuse.Status(syscall.ESTALE); walk++ {
+						reopened, code = openInode(t, wfs, lookupInRoot(t, wfs, name), uint32(os.O_WRONLY))
+					}
+					if code != fuse.OK {
+						t.Fatalf("open of %s: %v", name, code)
+					}
+					if code := appendAndFlush(t, wfs, reopened, 2); code != fuse.OK {
+						t.Fatalf("flush of %s: %v", name, code)
+					}
+					wfs.ReleaseHandle(reopened.fh)
+				}
+				wantStored(t, fake, kept, 2, 1)
+				wantStored(t, fake, taken, 2, 2)
+			})
+		}
+	}
+}
+
 // The same with only the removed name known here, which a cached listing still
 // shows. The file loses its name on this mount, so the one created at the name
 // gets an inode of its own, and the other name, looked up later, the old one.

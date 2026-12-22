@@ -42,7 +42,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		// version — they did not come from this lookup.
 		var entry *filer_pb.Entry
 		var entryVersionTsNs entryVersion
-		var hardLinkId []byte
+		var heldLinkId []byte
 		freshLookup := false
 		existingFh, found := wfs.fhMap.FindFileHandle(inode)
 		if found {
@@ -52,7 +52,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 				}
 			})
 			entryVersionTsNs = entryVersion{tsNs: existingFh.entryVersionTsNs.Load(), signature: existingFh.entryVersionSignature.Load()}
-			hardLinkId = existingFh.baseEntry.Load().GetHardLinkId()
+			heldLinkId = existingFh.baseEntry.Load().GetHardLinkId()
 		} else {
 			entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
 			if status == fuse.ENOENT {
@@ -78,13 +78,12 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			if aliased && (len(entry.GetHardLinkId()) == 0 || entry.GetAttributes().GetInode() != inode) {
 				return nil, 0, wfs.pathlessInodeStatus(inode, fuse.ENOENT)
 			}
-			hardLinkId = entry.GetHardLinkId()
 			freshLookup = true
 		}
 		// An open gives the inode, not the name the caller resolved, and a name
 		// of this file is gone. If it was that one, the caller means another
 		// file or a new one: Linux walks the path again and tells.
-		if runtime.GOOS == "linux" && (aliased || flags&fuse.O_ANYWRITE != 0 && wfs.dropRemovedNames(ctx, inode, hardLinkId)) {
+		if runtime.GOOS == "linux" && (aliased || flags&fuse.O_ANYWRITE != 0 && wfs.dropRemovedNames(ctx, inode, heldLinkId, entry.GetHardLinkId())) {
 			return nil, 0, wfs.pathlessInodeStatus(inode, fuse.ENOENT)
 		}
 		if wormEnforced, _ := wfs.wormEnforcedForEntry(path, entry); wormEnforced && flags&fuse.O_ANYWRITE != 0 {
@@ -158,13 +157,16 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 // removed one, with the event still to come, and what a caller writes to that
 // name must not reach the file through the names it has left. The names the
 // file no longer has are taken off the inode. It reports whether there were
-// any.
-func (wfs *WFS) dropRemovedNames(ctx context.Context, inode uint64, hardLinkId []byte) (dropped bool) {
+// any. heldLinkId is the link id of the file open here. Without one there is
+// readLinkId, of the entry the caller found, maybe of another file that took
+// one of the names.
+func (wfs *WFS) dropRemovedNames(ctx context.Context, inode uint64, heldLinkId, readLinkId []byte) (dropped bool) {
 	names := wfs.inodeToPath.GetAllPaths(inode)
-	if len(names) < 2 && len(hardLinkId) == 0 {
+	if len(names) < 2 && len(heldLinkId) == 0 && len(readLinkId) == 0 {
 		return false
 	}
 	stored := make([]*filer_pb.Entry, len(names))
+	hardLinkId, ambiguous := heldLinkId, false
 	for i, name := range names {
 		entry, _, err := wfs.lookupOwnerEntry(ctx, name)
 		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
@@ -173,16 +175,24 @@ func (wfs *WFS) dropRemovedNames(ctx context.Context, inode uint64, hardLinkId [
 			return false
 		}
 		stored[i] = entry
-		// The entry the caller read may be another file's that took the name.
-		if len(entry.GetHardLinkId()) > 0 && entry.GetAttributes().GetInode() == inode {
-			hardLinkId = entry.HardLinkId
+		id := entry.GetHardLinkId()
+		if len(heldLinkId) > 0 || len(id) == 0 || entry.GetAttributes().GetInode() != inode {
+			continue
 		}
+		// Two files can store one inode number, and nothing here tells which
+		// of them the inode is.
+		ambiguous = ambiguous || len(hardLinkId) > 0 && !bytes.Equal(hardLinkId, id)
+		hardLinkId = id
+	}
+	if len(hardLinkId) == 0 {
+		hardLinkId = readLinkId
 	}
 	if len(hardLinkId) == 0 {
 		return false
 	}
 	for i, name := range names {
-		if bytes.Equal(stored[i].GetHardLinkId(), hardLinkId) {
+		// With two such files every name goes: the walk brings one back.
+		if !ambiguous && bytes.Equal(stored[i].GetHardLinkId(), hardLinkId) {
 			continue
 		}
 		dropped = true
