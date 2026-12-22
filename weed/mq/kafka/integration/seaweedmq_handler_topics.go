@@ -8,12 +8,9 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
-	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
-	"github.com/seaweedfs/seaweedfs/weed/security"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // ErrTopicAlreadyExists is returned by the CreateTopic* methods when the topic
@@ -45,15 +42,10 @@ func (h *SeaweedMQHandler) CreateTopicWithSchemas(name string, partitions int32,
 	}
 
 	// Configure topic with SeaweedMQ broker via gRPC
-	if len(h.brokerAddresses) > 0 {
-		brokerAddress := h.brokerAddresses[0] // Use first available broker
-		glog.V(1).Infof("Configuring topic %s with broker %s", name, brokerAddress)
+	if h.brokerClient != nil {
+		glog.V(1).Infof("Configuring topic %s", name)
 
-		// Load security configuration for broker connection
-		util.LoadSecurityConfiguration()
-		grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.mq")
-
-		err := pb.WithBrokerGrpcClient(false, brokerAddress, grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
+		err := h.brokerClient.withLeaderClient("", func(client mq_pb.SeaweedMessagingClient) error {
 			// Convert dual schemas to flat schema format
 			var flatSchema *schema_pb.RecordType
 			var keyColumns []string
@@ -74,7 +66,7 @@ func (h *SeaweedMQHandler) CreateTopicWithSchemas(name string, partitions int32,
 			return nil
 		})
 		if err != nil {
-			return fmt.Errorf("failed to configure topic %s with broker %s: %w", name, brokerAddress, err)
+			return fmt.Errorf("failed to configure topic %s: %w", name, err)
 		}
 	} else {
 		glog.Warningf("No brokers available - creating topic %s in gateway memory only (testing mode)", name)
@@ -106,15 +98,10 @@ func (h *SeaweedMQHandler) CreateTopicWithRecordType(name string, partitions int
 	}
 
 	// Configure topic with SeaweedMQ broker via gRPC
-	if len(h.brokerAddresses) > 0 {
-		brokerAddress := h.brokerAddresses[0] // Use first available broker
-		glog.V(1).Infof("Configuring topic %s with broker %s", name, brokerAddress)
+	if h.brokerClient != nil {
+		glog.V(1).Infof("Configuring topic %s", name)
 
-		// Load security configuration for broker connection
-		util.LoadSecurityConfiguration()
-		grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.mq")
-
-		err := pb.WithBrokerGrpcClient(false, brokerAddress, grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
+		err := h.brokerClient.withLeaderClient("", func(client mq_pb.SeaweedMessagingClient) error {
 			_, err := client.ConfigureTopic(context.Background(), &mq_pb.ConfigureTopicRequest{
 				Topic:             seaweedTopic,
 				PartitionCount:    partitions,
@@ -174,30 +161,31 @@ func (h *SeaweedMQHandler) DeleteTopic(name string) error {
 // TopicExists checks if a topic exists in SeaweedMQ broker (includes in-memory topics)
 // Uses a 5-second cache to reduce broker queries
 func (h *SeaweedMQHandler) TopicExists(name string) bool {
+	exists, _ := h.topicExists(name)
+	return exists
+}
+
+// topicExists is TopicExists, telling a missing topic from a broker that could not answer.
+func (h *SeaweedMQHandler) topicExists(name string) (bool, error) {
 	// Check cache first
 	h.topicExistsCacheMu.RLock()
 	if entry, found := h.topicExistsCache[name]; found {
 		if time.Now().Before(entry.expiresAt) {
 			h.topicExistsCacheMu.RUnlock()
-			return entry.exists
+			return entry.exists, nil
 		}
 	}
 	h.topicExistsCacheMu.RUnlock()
 
 	// Cache miss or expired - query broker
-
-	var exists bool
+	if h.brokerClient == nil {
+		return false, fmt.Errorf("no broker client available")
+	}
 	// Check via SeaweedMQ broker (includes in-memory topics)
-	if h.brokerClient != nil {
-		var err error
-		exists, err = h.brokerClient.TopicExists(name)
-		if err != nil {
-			// Don't cache errors
-			return false
-		}
-	} else {
-		// Return false if broker is unavailable
-		return false
+	exists, err := h.brokerClient.TopicExists(name)
+	if err != nil {
+		// Don't cache errors
+		return false, err
 	}
 
 	// Update cache
@@ -208,7 +196,7 @@ func (h *SeaweedMQHandler) TopicExists(name string) bool {
 	}
 	h.topicExistsCacheMu.Unlock()
 
-	return exists
+	return exists, nil
 }
 
 // InvalidateTopicExistsCache removes a topic from the existence cache
@@ -219,7 +207,8 @@ func (h *SeaweedMQHandler) InvalidateTopicExistsCache(name string) {
 	h.topicExistsCacheMu.Unlock()
 }
 
-// GetTopicInfo returns information about a topic from broker
+// GetTopicInfo returns information about a topic from broker, and false while no broker can tell.
+// It never guesses the partition count: clients would read and write only the guessed partitions.
 func (h *SeaweedMQHandler) GetTopicInfo(name string) (*KafkaTopicInfo, bool) {
 	// Get topic configuration from broker
 	if h.brokerClient != nil {
@@ -235,19 +224,7 @@ func (h *SeaweedMQHandler) GetTopicInfo(name string) (*KafkaTopicInfo, bool) {
 		glog.V(2).Infof("Failed to get topic configuration for %s from broker: %v", name, err)
 	}
 
-	// Fallback: check if topic exists in filer (for backward compatibility)
-	if !h.checkTopicInFiler(name) {
-		return nil, false
-	}
-
-	// Return default info if broker query failed but topic exists in filer
-	topicInfo := &KafkaTopicInfo{
-		Name:       name,
-		Partitions: 1, // Default to 1 partition if broker query failed
-		CreatedAt:  0,
-	}
-
-	return topicInfo, true
+	return nil, false
 }
 
 // ListTopics returns all topic names from SeaweedMQ broker (includes in-memory topics)

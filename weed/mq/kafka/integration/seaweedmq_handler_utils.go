@@ -80,11 +80,13 @@ func NewSeaweedMQBrokerHandler(masters string, filerGroup string, clientHost str
 	)
 	sharedFilerAccessor.TokenSource = security.FilerAdminToken
 
-	// For now, use the first broker (can be enhanced later for load balancing)
-	brokerAddress := brokerAddresses[0]
+	brokers := newBrokerDirectory(brokerAddresses)
+	go brokers.keepRefreshed(ctx, brokerRefreshInterval, func() ([]string, error) {
+		return discoverBrokersWithMasterClient(ctx, masterClient, filerGroup)
+	})
 
 	// Create broker client with shared filer accessor
-	brokerClient, err := NewBrokerClientWithFilerAccessor(brokerAddress, sharedFilerAccessor)
+	brokerClient, err := NewBrokerClientWithFilerAccessor(brokers, sharedFilerAccessor)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create broker client: %v", err)
 	}
@@ -101,7 +103,7 @@ func NewSeaweedMQBrokerHandler(masters string, filerGroup string, clientHost str
 		masterClient:        masterClient,
 		// topics map removed - always read from filer directly
 		// ledgers removed - SMQ broker handles all offset management
-		brokerAddresses:     brokerAddresses, // Store all discovered broker addresses
+		brokers:             brokers,
 		hwmCache:            make(map[string]*hwmCacheEntry),
 		hwmCacheTTL:         100 * time.Millisecond, // 100ms cache TTL for fresh HWM reads (critical for Schema Registry)
 		topicExistsCache:    make(map[string]*topicExistsCacheEntry),
@@ -211,7 +213,7 @@ func (h *SeaweedMQHandler) SetProtocolHandler(handler ProtocolHandler) {
 
 // GetBrokerAddresses returns the discovered SMQ broker addresses
 func (h *SeaweedMQHandler) GetBrokerAddresses() []string {
-	return h.brokerAddresses
+	return h.brokers.list()
 }
 
 // Close shuts down the handler and all connections
@@ -226,16 +228,8 @@ func (h *SeaweedMQHandler) Close() error {
 // CRITICAL: Each Kafka TCP connection gets its own BrokerClient to prevent gRPC stream interference
 // This fixes the deadlock where CreateFreshSubscriber would block all connections
 func (h *SeaweedMQHandler) CreatePerConnectionBrokerClient() (*BrokerClient, error) {
-	// Use the same broker addresses as the shared client
-	if len(h.brokerAddresses) == 0 {
-		return nil, fmt.Errorf("no broker addresses available")
-	}
-
-	// Use the first broker address (in production, could use load balancing)
-	brokerAddress := h.brokerAddresses[0]
-
 	// Create a new client with the shared filer accessor
-	client, err := NewBrokerClientWithFilerAccessor(brokerAddress, h.filerClientAccessor)
+	client, err := NewBrokerClientWithFilerAccessor(h.brokers, h.filerClientAccessor)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create broker client: %w", err)
 	}

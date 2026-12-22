@@ -258,9 +258,9 @@ func (bc *BrokerClient) getOrCreatePublisher(ctx context.Context, key, topic str
 	return session, nil
 }
 
-// withLeaderClient runs fn against the partition's leader, or the gateway's broker when the leader is unknown.
+// withLeaderClient runs fn against the partition's leader, or any live broker when the leader is unknown.
 func (bc *BrokerClient) withLeaderClient(leader string, fn func(mq_pb.SeaweedMessagingClient) error) error {
-	if leader == "" || pb.ServerAddress(leader).Equals(pb.ServerAddress(bc.brokerAddress)) {
+	if leader == "" {
 		return fn(bc.client)
 	}
 	return pb.WithBrokerGrpcClient(false, leader, bc.grpcDialOption, fn)

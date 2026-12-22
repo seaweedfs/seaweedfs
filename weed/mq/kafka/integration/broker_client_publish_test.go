@@ -162,7 +162,7 @@ func newPublishTestClient(t *testing.T, addr string) *BrokerClient {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	bc := &BrokerClient{
-		brokerAddress:               addr,
+
 		conn:                        conn,
 		client:                      mq_pb.NewSeaweedMessagingClient(conn),
 		publishers:                  make(map[string]*BrokerPublisherSession),

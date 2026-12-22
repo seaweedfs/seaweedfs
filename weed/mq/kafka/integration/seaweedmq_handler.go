@@ -16,7 +16,9 @@ func (h *SeaweedMQHandler) GetStoredRecords(ctx context.Context, topic string, p
 	glog.V(4).Infof("[FETCH] GetStoredRecords: topic=%s partition=%d fromOffset=%d maxRecords=%d", topic, partition, fromOffset, maxRecords)
 
 	// Verify topic exists
-	if !h.TopicExists(topic) {
+	if exists, err := h.topicExists(topic); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrNotLeaderOrFollower, err)
+	} else if !exists {
 		return nil, fmt.Errorf("topic %s does not exist", topic)
 	}
 
