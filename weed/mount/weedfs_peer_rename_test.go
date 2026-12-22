@@ -277,6 +277,33 @@ func TestPeerLinkNamesTheLiveHandleOfTheFile(t *testing.T) {
 	}
 }
 
+// A peer gave the open file one more name and removed it again. A file created
+// here at that name before the removal's event arrives is a file of its own.
+func TestCreateAtANameAPeerGaveAndRemoved(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.option.DefaultPermissions = true
+	for _, event := range linkByPeer(fake, "tmp", "final") {
+		deliverPeerDelete(t, wfs, event)
+	}
+	wantInodeAt(t, wfs, "/final", inode)
+	removal := peerDelete(t, fake, "final")
+
+	created := createForWrite(t, wfs, "final")
+	t.Cleanup(func() { created.dirtyPages.Destroy() })
+	if created == fh || created.inode == inode {
+		t.Fatal("the new file shares the open file's handle")
+	}
+	deliverPeerDelete(t, wfs, removal)
+	wantInodeAt(t, wfs, "/final", created.inode)
+	for _, open := range []*FileHandle{created, fh} {
+		if code := appendAndFlush(t, wfs, open, 3); code != fuse.OK {
+			t.Fatalf("flush of %s: %v", open.FullPath(), code)
+		}
+	}
+	wantStored(t, fake, "final", 1, 0)
+	wantStored(t, fake, "tmp", 2, 1)
+}
+
 // Only a rename's event leaves the content alone. A peer's write that a filer
 // with a clock of its own logged reaches the open handle as before.
 func TestPeerWriteOnAnotherClockReachesTheOpenHardLink(t *testing.T) {

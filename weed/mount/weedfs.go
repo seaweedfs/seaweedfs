@@ -1931,9 +1931,11 @@ func isLinkOf(linked, base *filer_pb.Entry) bool {
 	return len(linked.GetHardLinkId()) > 0 && a.GetInode() == b.GetInode() && a.GetCrtime() == b.GetCrtime()
 }
 
-// releaseDeletedName takes path off an inode whose open handle is marked
-// deleted. That handle's flushes are skipped, so a file created at the name
-// must not share it: the create then gets an inode and a handle of its own.
+// releaseDeletedName takes path, where a create found nothing, off an inode
+// that must not share it with the new file. One whose open handle is marked
+// deleted has its flushes skipped, and one with another name lives on there: a
+// peer removed this one, and the event has not arrived. The create then gets an
+// inode and a handle of its own.
 func (wfs *WFS) releaseDeletedName(path util.FullPath) {
 	inode, found := wfs.inodeToPath.GetInode(path)
 	if !found {
@@ -1941,7 +1943,9 @@ func (wfs *WFS) releaseDeletedName(path util.FullPath) {
 	}
 	if fh, open := wfs.fhMap.FindFileHandle(inode); open && wfs.handleDeleted(fh) {
 		wfs.inodeToPath.RemovePathOf(inode, path)
+		return
 	}
+	wfs.inodeToPath.RemoveAliasOf(inode, path)
 }
 
 func (wfs *WFS) LookupFn() wdclient.LookupFileIdFunctionType {
