@@ -168,11 +168,14 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		numBytesRead, err := readDataByFileHandle(
 			buff[:readLen], fhIn, offsetIn)
 		if err != nil {
+			glog.Warningf("file handle read %s %d (total %d): %v",
+				fhIn.FullPath(), numBytesRead, totalCopied, err)
+			if totalCopied > 0 {
+				break
+			}
 			if err == errNativeSSERead {
 				return 0, fuse.ENOTSUP
 			}
-			glog.Warningf("file handle read %s %d (total %d): %v",
-				fhIn.FullPath(), numBytesRead, totalCopied, err)
 			return 0, fuse.EIO
 		}
 

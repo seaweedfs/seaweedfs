@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/page_writer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -256,6 +258,36 @@ func TestCopyFileRangeFromTheSourceEndLeavesTheRemoteObject(t *testing.T) {
 	}
 	if peer.caches != 0 {
 		t.Fatalf("cached the remote object %d times for a copy of nothing", peer.caches)
+	}
+}
+
+// failingDirtyPages fails the reads of the source's buffered bytes from
+// offset from on.
+type failingDirtyPages struct {
+	page_writer.DirtyPages
+	from int64
+}
+
+func (s *failingDirtyPages) ReadDirtyDataAt(data []byte, offset int64, tsNs int64) (int64, error) {
+	if offset >= s.from {
+		return 0, errors.New("read failed")
+	}
+	return s.DirtyPages.ReadDirtyDataAt(data, offset, tsNs)
+}
+
+// A source read that failed after the copy had buffered bytes reported none
+// copied, while the next flush stored the bytes buffered before it.
+func TestCopyFileRangeReportsTheBytesBufferedBeforeASourceReadFails(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	src := openCopySource(t, w)
+	w.copyBufferPool.New = func() any { return make([]byte, 3) }
+	src.dirtyPages.randomWriter = &failingDirtyPages{DirtyPages: src.dirtyPages.randomWriter, from: 3}
+	written, code := w.CopyFileRange(nil, &fuse.CopyFileRangeIn{FhIn: uint64(src.fh), FhOut: handle, OffIn: 0, OffOut: 8, Len: 6})
+	if code != fuse.OK || written != 3 {
+		t.Fatalf("copy: %d %v, want 3 bytes", written, code)
+	}
+	if got, want := storedInlineFile(t, w, handle, peer.g6ConditionalPeer), "01234567abc"; string(got) != want {
+		t.Fatalf("stored %q, want %q", got, want)
 	}
 }
 
