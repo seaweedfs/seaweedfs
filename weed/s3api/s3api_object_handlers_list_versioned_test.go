@@ -783,6 +783,8 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 		"/buckets/test": {
 			// an append leaves the size in the attributes as it was
 			{Name: "appended", Chunks: chunks(8, 4), Attributes: &filer_pb.FuseAttributes{FileSize: 8}},
+			// a trailing-slash key keeps its body inline in the directory entry
+			{Name: "dir", IsDirectory: true, Content: []byte("abc"), Attributes: &filer_pb.FuseAttributes{Mime: "text/plain", Md5: []byte{0xab, 0xc0}}},
 			{Name: "empty", Attributes: &filer_pb.FuseAttributes{}},
 			{Name: "multipart", Chunks: chunks(8, 4, 8), Attributes: &filer_pb.FuseAttributes{FileSize: 20},
 				Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("0123-2")}},
@@ -794,6 +796,7 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: s3_constants.VersioningEnabled})
 	want := map[string]listed{
 		"appended":  {`"` + filer.ETagChunks(chunks(8, 4)) + `"`, 12},
+		"dir/":      {`"abc0"`, 3},
 		"empty":     {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
 		"multipart": {`"0123-2"`, 20},
 		"put":       {`"abcd"`, 12},
