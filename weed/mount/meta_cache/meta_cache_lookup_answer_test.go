@@ -279,3 +279,19 @@ func TestCacheLookupAnswerOverAnUnreadableEntryDropsTheListing(t *testing.T) {
 		t.Errorf("dropped the listings of %v, want /dir", got)
 	}
 }
+
+// A lookup interrupted after the filer answered it does not cost the directory
+// its listing, and the answer is kept.
+func TestCacheLookupAnswerOfAnInterruptedLookup(t *testing.T) {
+	mc, _, dropped, _ := newFullDiskMetaCache(t, "/", "/dir")
+	defer mc.Shutdown()
+	ctx, interrupt := context.WithCancel(context.Background())
+	interrupt()
+	mc.CacheLookupAnswer(ctx, "/dir", lookupAnswer("f", 60, 200, 8))
+	if got := dropped(); len(got) != 0 {
+		t.Errorf("dropped the listings of %v", got)
+	}
+	if f, _, err := mc.FindEntry(context.Background(), "/dir/f"); err != nil || f.FileSize != 200 {
+		t.Errorf("the cache holds %+v (%v), want the answer of size 200", f, err)
+	}
+}

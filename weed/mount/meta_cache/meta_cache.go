@@ -552,7 +552,9 @@ func (mc *MetaCache) CacheLookupAnswer(ctx context.Context, dirPath util.FullPat
 		mc.Unlock()
 		return nil, 0
 	}
-	current, currentVersionTsNs, err := mc.cacheLookupAnswerLocked(ctx, dirPath, answer)
+	// The store refuses a write for a request interrupted by now. The filer has
+	// answered it, and that is no reason to drop the listing below.
+	current, currentVersionTsNs, err := mc.cacheLookupAnswerLocked(context.WithoutCancel(ctx), dirPath, answer)
 	mc.Unlock()
 	if err != nil {
 		// The store still holds what it had, older than what the lookup is
