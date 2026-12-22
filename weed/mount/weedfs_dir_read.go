@@ -254,7 +254,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		}
 		var inode uint64
 		if takesLookupRef {
-			inode = wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), wfs.sharesInode(childPath, entry.Inode, entry.HardLinkId), entry.Inode, false)
+			inode = wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Inode, entry.HardLinkId), false)
 		} else {
 			inode = wfs.inodeToPath.InodeForListing(childPath, entry.Crtime.Unix(), entry.Inode)
 		}
@@ -284,7 +284,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 			// Taken only once the entry is really in the sink, so one that did not
 			// fit leaves no reference behind. The fallback covers a racing Forget.
 			if takesLookupRef && !wfs.inodeToPath.IncrementNlookup(inode) {
-				wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), wfs.sharesInode(childPath, entry.Inode, entry.HardLinkId), entry.Inode, true)
+				wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Inode, entry.HardLinkId), true)
 			}
 		}
 		if len(sentNames) == 0 {

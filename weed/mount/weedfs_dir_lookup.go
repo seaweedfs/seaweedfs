@@ -67,7 +67,7 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 			return fuse.Status(syscall.ESTALE)
 		}
 	} else {
-		inode = wfs.inodeToPath.Lookup(fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), wfs.sharesInode(fullFilePath, localEntry.Inode, localEntry.HardLinkId), localEntry.Inode, true)
+		inode = wfs.inodeToPath.Lookup(fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), len(localEntry.HardLinkId) > 0, wfs.hardLinkInode(localEntry.Inode, localEntry.HardLinkId), true)
 	}
 
 	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
@@ -93,20 +93,27 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 
 }
 
-// sharesInode reports whether path, a name of the hard-linked file hardLinkId
-// names, goes to the inode number stored with it, which all names of a file
+// hardLinkInode returns the inode number a name of the hard-linked file
+// hardLinkId names goes to: the one stored with it, which all names of a file
 // share. Another hard-linked file may store the same number: while that one is
-// open here, a name new to this mount gets a number of its own.
-func (wfs *WFS) sharesInode(path util.FullPath, inode uint64, hardLinkId []byte) bool {
+// open here, the names go to a number derived from the file's own link id, and
+// keep going there while the table holds it.
+func (wfs *WFS) hardLinkInode(inode uint64, hardLinkId []byte) uint64 {
 	if len(hardLinkId) == 0 {
-		return false
+		return inode
+	}
+	own := util.NormalizeInode(uint64(util.HashStringToLong(string(hardLinkId))))
+	if wfs.inodeToPath.HasInode(own) {
+		return own
 	}
 	fh, open := wfs.fhMap.FindFileHandle(inode)
-	if !open || wfs.inodeToPath.HasPath(path) {
-		return true
+	if !open {
+		return inode
 	}
-	held := fh.baseEntry.Load().GetHardLinkId()
-	return len(held) == 0 || bytes.Equal(held, hardLinkId)
+	if held := fh.baseEntry.Load().GetHardLinkId(); len(held) == 0 || bytes.Equal(held, hardLinkId) {
+		return inode
+	}
+	return own
 }
 
 // resolveDotName answers the lookups the kernel sends to decode a file

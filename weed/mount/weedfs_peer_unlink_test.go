@@ -444,23 +444,26 @@ func TestOpenForWriteBesideAFileWithTheSameInodeNumber(t *testing.T) {
 }
 
 // However this mount comes by a name of the file that stores the number of an
-// open one, the name gets an inode of its own and keeps it. A name of the open
+// open one, the name gets an inode of its own and keeps it, and so do the
+// file's other names, also once the open one is closed. A name of the open
 // file itself shares that file's.
 func TestHardLinkWithTheInodeNumberOfAnOpenFile(t *testing.T) {
 	for _, via := range []string{"lookup", "create", "listing"} {
 		t.Run(via, func(t *testing.T) {
-			wfs, fake, _, inode := openLinkTestFile(t)
+			wfs, fake, fh, inode := openLinkTestFile(t)
 			wfs.openMtimeCache = map[uint64][2]int64{}
 			wfs.dhMap = NewDirectoryHandleToInode()
 			linkInRoot(t, wfs, inode, "final")
 			wfs.inodeToPath.RemovePath("/final", nil)
 			fake.mu.Lock()
-			fake.store(&filer_pb.Entry{Name: "other", HardLinkId: []byte("another file's link"), HardLinkCounter: 2,
-				Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600, Uid: 2000, Gid: 20, Crtime: 2, Mtime: 2, Ctime: 2}})
+			for _, name := range []string{"other", "second", "third"} {
+				fake.store(&filer_pb.Entry{Name: name, HardLinkId: []byte("another file's link"), HardLinkCounter: 3,
+					Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600, Uid: 2000, Gid: 20, Crtime: 2, Mtime: 2, Ctime: 2}})
+			}
 			fake.mu.Unlock()
 			if via == "listing" {
 				wfs.inodeToPath.MarkChildrenCached("/")
-				for _, name := range []string{"tmp", "final", "other"} {
+				for _, name := range []string{"tmp", "final", "other", "second"} {
 					if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored(name)), 1); err != nil {
 						t.Fatalf("cache %s: %v", name, err)
 					}
@@ -494,8 +497,20 @@ func TestHardLinkWithTheInodeNumberOfAnOpenFile(t *testing.T) {
 			if again := comeBy("other"); again != own {
 				t.Fatalf("the name moved from inode %d to %d", own, again)
 			}
+			if got := comeBy("second"); got != own {
+				t.Fatalf("another name of the file has inode %d, want %d", got, own)
+			}
 			if got := comeBy("final"); got != inode {
 				t.Fatalf("a name of the open file has inode %d, want %d", got, inode)
+			}
+			wfs.ReleaseHandle(fh.fh)
+			if via == "listing" {
+				if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored("third")), 1); err != nil {
+					t.Fatalf("cache third: %v", err)
+				}
+			}
+			if got := comeBy("third"); got != own {
+				t.Fatalf("a name looked up once the open file closed has inode %d, want %d", got, own)
 			}
 		})
 	}
