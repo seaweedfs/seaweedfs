@@ -184,3 +184,23 @@ func TestMaxVolumeIdFileConcurrentResume(t *testing.T) {
 		t.Fatal("expected resumed growth at volume id 7 after concurrent persist")
 	}
 }
+
+func TestMaxVolumeIdFileFreezeInstantMoves(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "max_volume_id")
+	topo := NewTopology("topo", nil, 0, 5, false)
+	topo.SetMaxVolumeIdFile(file)
+	topo.SetGrowthFrozen(true, 100, 0)
+	if err := topo.PersistMaxVolumeId(3); err != nil {
+		t.Fatal(err)
+	}
+	topo.SetGrowthFrozen(true, 200, 0)
+	if err := topo.PersistMaxVolumeId(3); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := NewTopology("topo", nil, 0, 5, false)
+	restarted.SetMaxVolumeIdFile(file)
+	if frozen, at := restarted.GrowthFreezeState(); !frozen || at != 200 {
+		t.Fatalf("restored freeze %t at %d, want true at 200", frozen, at)
+	}
+}
