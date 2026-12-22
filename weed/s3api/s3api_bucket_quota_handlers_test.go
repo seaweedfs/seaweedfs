@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
@@ -171,6 +174,37 @@ func TestPutBucketQuotaKeepsConcurrentBucketSetting(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, rr.Code, rr.Body.String())
 	require.Equal(t, int64(1<<20), stored.Quota)
 	require.Equal(t, s3_constants.VersioningEnabled, string(stored.Extended[s3_constants.ExtVersioningKey]))
+}
+
+// laggingBucketFiler has its own store, which the owner's last write has not
+// reached. It forwards an update to the owner, as a filer does.
+type laggingBucketFiler struct {
+	*ambiguousPutFiler
+	owner *racingBucketEntryFiler
+}
+
+func (f *laggingBucketFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	return f.owner.UpdateEntry(ctx, req)
+}
+
+func TestPutBucketQuotaThroughALaggingFiler(t *testing.T) {
+	const bucket, key = "quota-lag", "/buckets/quota-lag"
+	versioned := map[string][]byte{s3_constants.ExtVersioningKey: []byte(s3_constants.VersioningEnabled)}
+	owner := &racingBucketEntryFiler{ambiguousPutFiler: &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{
+		key: {Name: bucket, IsDirectory: true, Extended: versioned}}}}
+	lagging := &laggingBucketFiler{owner: owner, ambiguousPutFiler: &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{
+		key: {Name: bucket, IsDirectory: true}}}}
+	ownerAddr := startFakeFiler(t, owner)
+	s3a := newPutTestServer(t, startFakeFiler(t, lagging))
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+
+	r := httptest.NewRequest(http.MethodPut, "/"+bucket, strings.NewReader(`{"quota_size":1,"quota_unit":"MB","quota_enabled":true}`))
+	rr := httptest.NewRecorder()
+	s3a.PutBucketQuotaHandler(rr, mux.SetURLVars(r, map[string]string{"bucket": bucket}))
+	require.Equal(t, http.StatusNoContent, rr.Code, rr.Body.String())
+	require.Equal(t, int64(1<<20), owner.entries[key].Quota)
+	require.Equal(t, s3_constants.VersioningEnabled, string(owner.entries[key].Extended[s3_constants.ExtVersioningKey]))
 }
 
 func TestBucketQuotaErrorCodes(t *testing.T) {
