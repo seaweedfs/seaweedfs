@@ -32,6 +32,19 @@ func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unl
 	return filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
 }
 
+// lockLinkWrite takes the lock of a hard-linked file, after the path lock of the
+// name a write goes through. The names have path locks of their own and share
+// one record: writes through two of them would both find the file as they
+// expect it, and the later one would undo the other.
+func (fs *FilerServer) lockLinkWrite(intention string, hardLinkId []byte) (unlock func()) {
+	if len(hardLinkId) == 0 {
+		return func() {}
+	}
+	// a path starts with a slash
+	unlock, _ = filer.LockEntryPaths(fs.entryLockTable, intention, util.FullPath(fmt.Sprintf("link %x", hardLinkId)))
+	return unlock
+}
+
 func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
 
 	glog.V(1).Infof("AtomicRenameEntry %v", req)

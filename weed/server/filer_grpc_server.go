@@ -307,6 +307,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	fullpath := newEntry.FullPath
 	unlock, waited := fs.lockEntryWrite("CreateEntry", fullpath)
 	defer unlock()
+	defer fs.lockLinkWrite("CreateEntry", req.Entry.HardLinkId)()
 	// A create that waited for a write of an ancestor may find its directory
 	// renamed or deleted. It makes its parents although asked to skip them, or
 	// no listing would show the entry; one that did not wait reads nothing more.
@@ -1604,6 +1605,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	lockPath := util.FullPath(fullpath)
 	unlock, _ := fs.lockEntryWrite("UpdateEntry", lockPath)
 	defer unlock()
+	defer fs.lockLinkWrite("UpdateEntry", req.Entry.HardLinkId)()
 
 	// Fence stamped under the lock: the no-change path below returns no event,
 	// but the acknowledged state still reflects everything at or below this.

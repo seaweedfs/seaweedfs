@@ -3,6 +3,11 @@ package weed_server
 import (
 	"context"
 	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -181,6 +186,69 @@ func TestRenameKeepsAWriteThroughAnotherName(t *testing.T) {
 				t.Fatal("no write came between the rename's read and its write")
 			}
 			checkWritten(t, server, 2, "/other/b.txt", test.moved)
+		})
+	}
+}
+
+// Two clients append to one file through two names, each over the entry it read.
+// The second write arrives while the first is between its check and its store:
+// it waits, and is refused over the entry the first one stored.
+func TestWritesThroughTwoNamesCheckTheSameFile(t *testing.T) {
+	const appended = "1,0a01"
+	for _, create := range []bool{false, true} {
+		t.Run(map[bool]string{false: "update", true: "create"}[create], func(t *testing.T) {
+			store := newRenameTestStore()
+			server, _ := linkedFileServer(t, store, store, "/dir/a.txt", "/dir/b.txt")
+			appendOver := func(name string, chunk string) func() error {
+				read, err := server.filer.FindEntry(context.Background(), util.FullPath("/dir").Child(name))
+				if err != nil {
+					t.Fatalf("find %s: %v", name, err)
+				}
+				expected := read.ToProtoEntry()
+				entry := proto.Clone(expected).(*filer_pb.Entry)
+				entry.Chunks = append(entry.Chunks, &filer_pb.FileChunk{FileId: chunk, Offset: 4, Size: 4, ModifiedTsNs: 2})
+				condition := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}}}
+				return func() error {
+					if !create {
+						_, err := server.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: "/dir", Entry: entry, Condition: condition})
+						return err
+					}
+					resp, err := server.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/dir", Entry: entry, Condition: condition, SkipCheckParentDirectory: true})
+					if err == nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
+						err = status.Error(codes.FailedPrecondition, resp.Error)
+					}
+					return err
+				}
+			}
+			first, second := appendOver("a.txt", appended), appendOver("b.txt", writtenChunk)
+			late := make(chan error, 1)
+			started := false
+			store.afterFind = func(p util.FullPath) {
+				if p != "/dir/a.txt" || started {
+					return
+				}
+				started = true
+				go func() { late <- second() }()
+				select {
+				case err := <-late:
+					late <- err
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
+			if err := first(); err != nil {
+				t.Fatalf("the first write: %v", err)
+			}
+			if err := <-late; status.Code(err) != codes.FailedPrecondition {
+				t.Errorf("the second write: %v, want it refused", err)
+			}
+			store.afterFind = nil
+			entry, err := server.filer.FindEntry(context.Background(), "/dir/b.txt")
+			if err != nil {
+				t.Fatalf("find b.txt: %v", err)
+			}
+			if len(entry.GetChunks()) != 2 || entry.GetChunks()[1].GetFileIdString() != appended {
+				t.Errorf("the file has %v, want what the first write stored", entry.GetChunks())
+			}
 		})
 	}
 }
