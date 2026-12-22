@@ -30,11 +30,13 @@ func TestMqTopicTruncateFailsWhenAFileIsLeft(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		refused string
+		failing string
 		wantErr string // "" for success
 		deleted []string
 	}{
 		{name: "cleared", deleted: []string{"a", "b", "c"}},
 		{name: "a delete is refused", refused: "a", wantErr: "1 of 2 partitions not cleared, deleted 2 files", deleted: []string{"b", "c"}},
+		{name: "a partition cannot be listed", failing: version + "0630-1260", wantErr: "1 of 2 partitions not cleared, deleted 2 files", deleted: []string{"a", "b"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			filer := &topicTruncateTestFiler{fsDuTestFilerServer: newFsDuTestFilerServer(), refused: map[string]bool{tt.refused: true}}
@@ -43,6 +45,9 @@ func TestMqTopicTruncateFailsWhenAFileIsLeft(t *testing.T) {
 			filer.addFile(version + "0000-0630/a")
 			filer.addFile(version + "0000-0630/b")
 			filer.addFile(version + "0630-1260/c")
+			if tt.failing != "" {
+				filer.failing[tt.failing] = true
+			}
 
 			var out strings.Builder
 			err := (&commandMqTopicTruncate{}).Do([]string{"-namespace=ns", "-topic=t"}, newFsDuTestCommandEnv(t, filer), &out)
