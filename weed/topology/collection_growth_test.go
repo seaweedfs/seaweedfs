@@ -465,3 +465,34 @@ func TestGrowQueuedBeforeADeleteKeepsItsNameUnpublished(t *testing.T) {
 		t.Error("a grow dequeued after the delete published the collection again")
 	}
 }
+
+// The growth loop looks up every queued request, so a request for a collection
+// whose delete waits on a volume in flight must not wait with it.
+func TestGrowRequestDoesNotWaitBehindADelete(t *testing.T) {
+	topo, option := newGrowthFenceTopology()
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	option.ReplicaPlacement, option.Ttl, option.DiskType = rp, needle.EMPTY_TTL, types.HardDriveType
+	inFlight := *option
+	if !topo.lockForGrowth(&inFlight) {
+		t.Fatal("growth refused by a collection nothing is deleting")
+	}
+	defer option.collection.unlockForGrowth()
+	go topo.FenceGrowth("bucket")
+	for !option.collection.isDeleting() {
+		runtime.Gosched()
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		_, fenced := topo.GrowRequestLayout(option)
+		done <- fenced
+	}()
+	select {
+	case fenced := <-done:
+		if !fenced {
+			t.Error("a grow dequeued while the delete runs is not fenced")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the grow request waited for the volume in flight")
+	}
+}
