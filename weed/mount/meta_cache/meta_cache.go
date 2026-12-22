@@ -1188,6 +1188,9 @@ type EntryInvalidation struct {
 	// RenamedTo is the destination when a rename vacated this path: the file
 	// lives on there, so an open handle follows it rather than being orphaned.
 	RenamedTo util.FullPath
+	// RenamedFrom is the source when a rename brought Entry to this path:
+	// whatever file had the name before is not the one that has it now.
+	RenamedFrom util.FullPath
 	// Signatures from the event. The filer that logged it appends its own, so
 	// this identifies the clock domain TsNs belongs to.
 	Signatures []int32
@@ -1947,7 +1950,7 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 				left = message.NewEntry
 			}
 			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
-			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
+			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
 		} else {
 			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
 		}

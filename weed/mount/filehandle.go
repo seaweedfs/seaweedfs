@@ -82,6 +82,10 @@ type FileHandle struct {
 	// linkRefresh is the hard link id of a link change whose stored entry
 	// could not be read; the next flush reads it before publishing.
 	linkRefresh []byte
+	// followedRename is the rename event the handle last followed to a new
+	// name. The event's other half, for that name, brings the handle its own
+	// file.
+	followedRename followedRename
 
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64

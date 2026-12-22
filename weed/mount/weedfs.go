@@ -1503,6 +1503,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	if invalidation.RenamedTo != "" {
 		if sourceInode, replaced := wfs.inodeToPath.MovePath(filePath, invalidation.RenamedTo, inode); sourceInode != 0 {
 			moved = true
+			fh.followedRename = followedRename{to: invalidation.RenamedTo, tsNs: eventTsNs}
 			if replaced != inode {
 				replacedInode = replaced
 			}
@@ -1654,7 +1655,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// it. The inode gives the name up instead, as a replaced rename target
 	// does: the kernel walks the path again and reaches the newcomer under an
 	// inode of its own.
-	if replacedByAnotherFile(candidate, base) {
+	if replacedByAnotherFile(candidate, base) || (!fh.followedRename.broughtHere(invalidation) && tookTheNameWithTheSameInode(invalidation, candidate, base)) {
 		// A hard-linked file lives on under its other names, and the handle
 		// with it under one this mount knows, as after a peer's unlink of
 		// one name. The next flush reads the survivor's stored entry before
@@ -1697,6 +1698,52 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 func replacedByAnotherFile(stored, base *filer_pb.Entry) bool {
 	storedInode, baseInode := stored.GetAttributes().GetInode(), base.GetAttributes().GetInode()
 	return storedInode != 0 && baseInode != 0 && storedInode != baseInode
+}
+
+// tookTheNameWithTheSameInode reports another file at the name that
+// replacedByAnotherFile cannot tell from base, because it stores the same inode
+// number. A mount numbers a new file by its path and the second it is created
+// in, and moves on only past numbers it holds, so a writer that renames tmp
+// files into place several times a second gives every other one the same
+// number, and the same creation time. The entries then differ in nothing an
+// update in place could not have changed, so the event has to say that the
+// name changed hands: it removed the file at the name, or renamed one onto
+// it. candidate is what the name holds afterwards, from the event or from a
+// cache that may be several such events ahead. It is another file when it
+// shares no chunk with base. One that shares a chunk is the file base was: an
+// event about an earlier file of the same number that arrives late, or the
+// rename that brought the handle's own file. Without chunks on both sides
+// nothing tells, and the entry is taken for an update as before.
+func tookTheNameWithTheSameInode(invalidation meta_cache.EntryInvalidation, candidate, base *filer_pb.Entry) bool {
+	if !invalidation.Deleted && invalidation.RenamedFrom == "" {
+		return false
+	}
+	if len(candidate.GetChunks()) == 0 || len(base.GetChunks()) == 0 {
+		return false
+	}
+	held := make(map[string]struct{}, len(base.Chunks))
+	for _, c := range base.Chunks {
+		held[contentFileIdKey(c)] = struct{}{}
+	}
+	for _, c := range candidate.Chunks {
+		if _, shared := held[contentFileIdKey(c)]; shared {
+			return false
+		}
+	}
+	return true
+}
+
+// followedRename is a rename event a handle followed from the name it vacated.
+type followedRename struct {
+	to   util.FullPath
+	tsNs int64
+}
+
+// broughtHere reports whether invalidation is the other half of that event:
+// the handle came to the name with the file the rename moved, and is not what
+// the rename replaced there.
+func (r followedRename) broughtHere(invalidation meta_cache.EntryInvalidation) bool {
+	return invalidation.RenamedFrom != "" && r.to == invalidation.Path && r.tsNs == invalidation.TsNs
 }
 
 // cachedEntrySince returns the meta cache's entry at path when its directory is
