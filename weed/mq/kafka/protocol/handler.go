@@ -572,7 +572,8 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 
 	// Track consecutive read timeouts to detect stale/CLOSE_WAIT connections
 	consecutiveTimeouts := 0
-	const maxConsecutiveTimeouts = 3 // Give up after 3 timeouts in a row
+	// Kafka's default for connections.max.idle.ms. Clients report a connection closed earlier as a lost broker.
+	maxConsecutiveTimeouts := int(10 * time.Minute / timeoutConfig.ReadTimeout)
 
 	// Separate control plane from data plane
 	// Control plane: Metadata, Heartbeat, JoinGroup, etc. (must be fast, never block)
