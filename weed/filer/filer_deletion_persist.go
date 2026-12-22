@@ -604,7 +604,7 @@ func (f *Filer) touchLedgerIndex(ctx context.Context, key string) {
 			glog.V(1).Infof("failed to update deletion ledger index: %v", err)
 		}
 	}
-	glog.V(1).Infof("deletion ledger index does not hold %q yet; retrying on the next snapshot", key)
+	glog.V(1).Infof("deletion ledger index may still lack %q; the next write of the ledger tries again", key)
 }
 
 func (f *Filer) readLedgerIndex(ctx context.Context) ([]string, error) {
