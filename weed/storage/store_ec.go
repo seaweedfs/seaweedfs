@@ -601,21 +601,28 @@ func (s *Store) FindEcVolumeDiskIds(vid needle.VolumeId) []uint32 {
 	return ids
 }
 
-// CollectEcShards fills shardFileNames with the shards of vid on every disk and
-// returns the EcVolume whose layout the shards are read with; see
-// PreferRecordedLayout.
-func (s *Store) CollectEcShards(vid needle.VolumeId, shardFileNames []string) (ecVolume *erasure_coding.EcVolume, found bool, err error) {
+// shardFiles is a list of shard files, which is used to return the shard locations
+func (s *Store) CollectEcShards(vid needle.VolumeId, shardFileNames []string) (ecVolume *erasure_coding.EcVolume, found bool) {
 	for _, location := range s.Locations {
-		ev, foundShards := location.CollectEcShards(vid, shardFileNames)
-		if !foundShards {
-			continue
+		if s, foundShards := location.CollectEcShards(vid, shardFileNames); foundShards {
+			ecVolume = s
+			found = true
 		}
-		if ecVolume, err = erasure_coding.PreferRecordedLayout(ecVolume, ev); err != nil {
-			return nil, false, err
-		}
-		found = true
 	}
 	return
+}
+
+// EcLayoutVolume returns the EcVolume of vid whose layout the shards on this
+// server are read with; see PreferRecordedLayout.
+func (s *Store) EcLayoutVolume(vid needle.VolumeId) (layout *erasure_coding.EcVolume, err error) {
+	for _, location := range s.Locations {
+		if ev, found := location.FindEcVolume(vid); found {
+			if layout, err = erasure_coding.PreferRecordedLayout(layout, ev); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return layout, nil
 }
 
 func (s *Store) DestroyEcVolume(vid needle.VolumeId) {

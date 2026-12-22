@@ -43,7 +43,7 @@ func uniformLayoutVif(datFileSize, blockSize int64) *volume_server_pb.VolumeInfo
 	}
 }
 
-func TestCollectEcShardsTakesTheRecordedLayout(t *testing.T) {
+func TestEcLayoutVolumeTakesTheRecordedLayout(t *testing.T) {
 	const vid = needle.VolumeId(91)
 	datFileSize := int64(25*1024*1024 + 100)
 	blockSize := erasure_coding.UniformBlockSize(datFileSize, erasure_coding.DataShardsCount)
@@ -57,33 +57,39 @@ func TestCollectEcShardsTakesTheRecordedLayout(t *testing.T) {
 
 	for _, order := range [][]*DiskLocation{{recorded, defaulted}, {defaulted, recorded}} {
 		store := &Store{Locations: order}
-		names := make([]string, erasure_coding.MaxShardCount)
-		ev, found, err := store.CollectEcShards(vid, names)
-		if err != nil || !found {
-			t.Fatalf("CollectEcShards: found=%v err=%v", found, err)
+		layout, err := store.EcLayoutVolume(vid)
+		if err != nil {
+			t.Fatalf("EcLayoutVolume: %v", err)
 		}
-		if ev != want {
-			t.Fatalf("decode would read with block size %d, want the recorded %d", ev.ECContext.BlockSize, blockSize)
+		if layout != want {
+			t.Fatalf("decode would read with block size %d, want the recorded %d", layout.ECContext.BlockSize, blockSize)
 		}
-		if ev.DatFileSize() != datFileSize {
-			t.Fatalf("dat size %d, want %d", ev.DatFileSize(), datFileSize)
-		}
-		if names[0] == "" || names[10] == "" {
-			t.Fatalf("shards from both disks should be collected: %q %q", names[0], names[10])
+		if layout.DatFileSize() != datFileSize {
+			t.Fatalf("dat size %d, want %d", layout.DatFileSize(), datFileSize)
 		}
 	}
 }
 
-func TestCollectEcShardsRefusesDisagreeingLayouts(t *testing.T) {
-	const vid = needle.VolumeId(92)
+func TestEcLayoutVolumeRefusesDisagreeingRecords(t *testing.T) {
 	datFileSize := int64(25*1024*1024 + 100)
 	blockSize := erasure_coding.UniformBlockSize(datFileSize, erasure_coding.DataShardsCount)
+	otherRun := uniformLayoutVif(datFileSize, blockSize)
+	otherRun.EcShardConfig.EncodeTsNs = 2
 
-	uniform := mountEcShardOnNewDisk(t, vid, 0, blockSize, uniformLayoutVif(datFileSize, blockSize))
-	legacy := mountEcShardOnNewDisk(t, vid, 10, blockSize, uniformLayoutVif(datFileSize, 0))
-
-	store := &Store{Locations: []*DiskLocation{uniform, legacy}}
-	if _, _, err := store.CollectEcShards(vid, make([]string, erasure_coding.MaxShardCount)); err == nil {
-		t.Fatal("disks recording different block sizes must not be decoded")
+	for name, other := range map[string]*volume_server_pb.VolumeInfo{
+		"block size": uniformLayoutVif(datFileSize, 0),
+		"encode run": otherRun,
+	} {
+		t.Run(name, func(t *testing.T) {
+			const vid = needle.VolumeId(92)
+			first := uniformLayoutVif(datFileSize, blockSize)
+			first.EcShardConfig.EncodeTsNs = 1
+			a := mountEcShardOnNewDisk(t, vid, 0, blockSize, first)
+			b := mountEcShardOnNewDisk(t, vid, 10, blockSize, other)
+			store := &Store{Locations: []*DiskLocation{a, b}}
+			if _, err := store.EcLayoutVolume(vid); err == nil {
+				t.Fatal("disks recording different layouts must not be decoded")
+			}
+		})
 	}
 }

@@ -743,10 +743,11 @@ func PreferRecordedLayout(current, candidate *EcVolume) (*EcVolume, error) {
 	}
 	a, b := current.ECContext, candidate.ECContext
 	if a.DataShards != b.DataShards || a.ParityShards != b.ParityShards || a.BlockSize != b.BlockSize ||
-		(current.datFileSize > 0 && candidate.datFileSize > 0 && current.datFileSize != candidate.datFileSize) {
-		return nil, fmt.Errorf("ec volume %d: %s records %d+%d block size %d dat size %d, but %s records %d+%d block size %d dat size %d",
-			current.VolumeId, current.DataBaseFileName(), a.DataShards, a.ParityShards, a.BlockSize, current.datFileSize,
-			candidate.DataBaseFileName(), b.DataShards, b.ParityShards, b.BlockSize, candidate.datFileSize)
+		(current.datFileSize > 0 && candidate.datFileSize > 0 && current.datFileSize != candidate.datFileSize) ||
+		(current.EncodeTsNs != 0 && candidate.EncodeTsNs != 0 && current.EncodeTsNs != candidate.EncodeTsNs) {
+		return nil, fmt.Errorf("ec volume %d: %s records %d+%d block size %d dat size %d encode %d, but %s records %d+%d block size %d dat size %d encode %d",
+			current.VolumeId, current.DataBaseFileName(), a.DataShards, a.ParityShards, a.BlockSize, current.datFileSize, current.EncodeTsNs,
+			candidate.DataBaseFileName(), b.DataShards, b.ParityShards, b.BlockSize, candidate.datFileSize, candidate.EncodeTsNs)
 	}
 	if current.datFileSize == 0 && candidate.datFileSize > 0 {
 		return candidate, nil
