@@ -380,11 +380,7 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 		return
 	}
 	if status == fuse.ENOENT {
-		// The kernel has no such inode, and the notify dropped nothing. A
-		// reply recorded for the node id may be on its way all the same, a
-		// LOOKUP's or a READDIRPLUS's: it creates the inode, and the kernel
-		// trusts what it carries. The record stays, as mixed, so that the next
-		// open, when the kernel has the inode, sends the notify again. Not as
+		// A recorded reply on its way may still create the inode. Mixed, not
 		// unknown, which a later reply clears: the kernel may keep this one.
 		record.mixed, record.unknown = true, false
 		return
