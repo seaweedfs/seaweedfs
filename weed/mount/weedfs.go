@@ -1568,10 +1568,11 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		}
 		return
 	}
-	// A rename changes no content, and the handle of the same hard-linked file
-	// may have stored newer content since. Another filer's clock cannot tell,
-	// the time of the last write does.
-	if invalidation.RenamedFrom != "" && sameHardLink(fh.baseEntry.Load().GetHardLinkId(), invalidation.HardLinkId) &&
+	// A rename changes no content, nor does the link that gave the handle this
+	// name, and the handle of the same hard-linked file may have stored newer
+	// content since. Another filer's clock cannot tell, the time of the last
+	// write does.
+	if (invalidation.RenamedFrom != "" || fh.followedRename.isFor(invalidation)) && sameHardLink(fh.baseEntry.Load().GetHardLinkId(), invalidation.HardLinkId) &&
 		!sameClockDomain(fh.entryVersionSignature.Load(), invalidation.Signatures) && !writtenAfter(eventEntry, fh.baseEntry.Load()) {
 		return
 	}
@@ -1592,10 +1593,14 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		}
 	}
 	// The cache may be events ahead and hold another file at the name by now.
-	// That a peer linked the handle's file is then in the event alone.
-	if id, held := eventEntry.GetHardLinkId(), fh.baseEntry.Load(); candidate != nil && len(id) > 0 && !bytes.Equal(candidate.HardLinkId, id) &&
-		(sameHardLink(held.GetHardLinkId(), id) || len(held.GetHardLinkId()) == 0 && !replacedByAnotherFile(eventEntry, held)) {
+	// What a peer did to the handle's hard-linked file is then in the event
+	// alone, and the name is given up once the inode has another.
+	if candidate != nil && !bytes.Equal(candidate.HardLinkId, eventEntry.GetHardLinkId()) && isLinkOf(eventEntry, fh.baseEntry.Load()) {
 		candidate, candidateTsNs = nil, eventTsNs
+		if wfs.followSurvivingLink(fh, inode, filePath) {
+			detached = true
+			fh.linkRefresh = eventEntry.HardLinkId
+		}
 	}
 	if candidate == nil && eventEntry != nil {
 		candidate = proto.Clone(eventEntry).(*filer_pb.Entry)
@@ -1779,7 +1784,8 @@ func tookTheNameWithTheSameInode(invalidation meta_cache.EntryInvalidation, cand
 	return true
 }
 
-// followedRename is a rename event a handle followed from the name it vacated.
+// followedRename is a rename event a handle followed from the name it vacated,
+// or a peer's rename or link that gave the handle one more name.
 type followedRename struct {
 	to   util.FullPath
 	tsNs int64
@@ -1789,7 +1795,12 @@ type followedRename struct {
 // the handle came to the name with the file the rename moved, and is not what
 // the rename replaced there.
 func (r followedRename) broughtHere(invalidation meta_cache.EntryInvalidation) bool {
-	return invalidation.RenamedFrom != "" && r.to == invalidation.Path && r.tsNs == invalidation.TsNs
+	return invalidation.RenamedFrom != "" && r.isFor(invalidation)
+}
+
+// isFor reports whether invalidation is about that name and from that event.
+func (r followedRename) isFor(invalidation meta_cache.EntryInvalidation) bool {
+	return r.to == invalidation.Path && r.tsNs == invalidation.TsNs
 }
 
 // cachedEntrySince returns the meta cache's entry at path when its directory is
@@ -1877,11 +1888,11 @@ func (wfs *WFS) nameOpenHardLink(event meta_cache.EntryInvalidation) {
 			wfs.invalidateKernelEntry(name)
 		}
 	}
-	lock := wfs.fhLockTable.AcquireLock("nameOpenHardLink", fh.fh, util.SharedLock)
+	lock := wfs.fhLockTable.AcquireLock("nameOpenHardLink", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	// A released handle's inode number may belong to another file by now.
-	if live, open := wfs.fhMap.FindFileHandle(fh.inode); open && live == fh && !fh.isDeleted {
-		wfs.inodeToPath.AddAlias(fh.inode, name)
+	if live, open := wfs.fhMap.FindFileHandle(fh.inode); open && live == fh && !fh.isDeleted && wfs.inodeToPath.AddAlias(fh.inode, name) {
+		fh.followedRename = followedRename{to: name, tsNs: event.TsNs}
 	}
 }
 
@@ -1895,6 +1906,17 @@ func writtenAfter(a, b *filer_pb.Entry) bool {
 // sameHardLink reports whether both ids are set and name the same file.
 func sameHardLink(a, b []byte) bool {
 	return len(a) > 0 && bytes.Equal(a, b)
+}
+
+// isLinkOf reports whether linked is a hard link of the file base was: by the
+// link id, or where base is from before the file's first link, by the inode
+// number and the creation time, which a link leaves alone.
+func isLinkOf(linked, base *filer_pb.Entry) bool {
+	if base == nil || len(base.HardLinkId) > 0 {
+		return sameHardLink(base.GetHardLinkId(), linked.GetHardLinkId())
+	}
+	a, b := linked.GetAttributes(), base.GetAttributes()
+	return len(linked.GetHardLinkId()) > 0 && a.GetInode() == b.GetInode() && a.GetCrtime() == b.GetCrtime()
 }
 
 // releaseDeletedName takes path off an inode whose open handle is marked

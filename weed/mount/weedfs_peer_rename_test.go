@@ -3,6 +3,7 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -347,19 +348,22 @@ func TestLateEventLeavesOtherNamesAlone(t *testing.T) {
 	}
 }
 
-// linkByPeer gives the file at from its first other name on the filer the way
-// another mount does and returns the events: the file with its link id, and
+// linkByPeer gives the file at from another name on the filer the way another
+// mount does and returns the events: the file with its link id and count, and
 // the new name.
-func linkByPeer(fake *hardLinkFiler, from, to string) []*filer_pb.SubscribeMetadataResponse {
+func linkByPeer(fake *hardLinkFiler, from, to string, signatures ...int32) []*filer_pb.SubscribeMetadataResponse {
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	before := fake.resolve(from)
 	linked := proto.Clone(before).(*filer_pb.Entry)
-	linked.HardLinkId, linked.HardLinkCounter = filer.NewHardLinkId(), 2
-	events := []*filer_pb.SubscribeMetadataResponse{{Directory: "/", EventNotification: &filer_pb.EventNotification{OldEntry: before, NewEntry: fake.store(linked), NewParentPath: "/"}}}
+	if len(linked.HardLinkId) == 0 {
+		linked.HardLinkId, linked.HardLinkCounter = filer.NewHardLinkId(), 1
+	}
+	linked.HardLinkCounter++
+	events := []*filer_pb.SubscribeMetadataResponse{{Directory: "/", EventNotification: &filer_pb.EventNotification{OldEntry: before, NewEntry: fake.store(linked), NewParentPath: "/", Signatures: signatures}}}
 	events[0].TsNs = fake.stamp
 	linked.Name = to
-	events = append(events, &filer_pb.SubscribeMetadataResponse{Directory: "/", EventNotification: &filer_pb.EventNotification{NewEntry: fake.store(linked), NewParentPath: "/"}})
+	events = append(events, &filer_pb.SubscribeMetadataResponse{Directory: "/", EventNotification: &filer_pb.EventNotification{NewEntry: fake.store(linked), NewParentPath: "/", Signatures: signatures}})
 	events[1].TsNs = fake.stamp
 	return events
 }
@@ -535,29 +539,116 @@ func TestLateUnlinkEventAfterAFlushTakesTheName(t *testing.T) {
 }
 
 // Another hard-linked file had the open file's name for a while. The cache is
-// ahead of that event and shows the open file there again: it keeps the name.
+// ahead of that event and shows the open file there again: it keeps the name
+// and its content. Files that other clients store have no inode number, and
+// one created within the same second can have the same one.
 func TestLateEventOfAnotherLinkYieldsToTheCache(t *testing.T) {
-	for _, otherInode := range []uint64{43, 0} {
-		t.Run(fmt.Sprintf("stored inode %d", otherInode), func(t *testing.T) {
+	for _, tc := range []struct {
+		linked       bool // the open file has another name, too
+		held, inode  uint64
+		createdLater int64
+	}{
+		{false, 42, 43, 0},
+		{false, 42, 0, 0},
+		{false, 0, 0, 1},
+		{true, 42, 43, 0},
+		{true, 42, 0, 0},
+		{true, 0, 0, 0},
+		{true, 42, 42, 0},
+	} {
+		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
 			wfs, fake, fh, inode := openLinkTestFile(t)
-			linkInRoot(t, wfs, inode, "final")
-			wfs.inodeToPath.RemovePath("/final", nil)
-			wfs.inodeToPath.MarkChildrenCached("/")
-			if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored("tmp")), 1<<40); err != nil {
-				t.Fatal(err)
+			if tc.linked {
+				linkInRoot(t, wfs, inode, "final")
+				wfs.inodeToPath.RemovePath("/final", nil)
 			}
-			link := fh.baseEntry.Load().GetHardLinkId()
-			other := &filer_pb.Entry{Name: "tmp", HardLinkId: []byte("other"), HardLinkCounter: 2,
-				Chunks: []*filer_pb.FileChunk{linkHandleChunk(7, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: otherInode, Crtime: 5, Mtime: 5}}
-			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/tmp", Entry: other, TsNs: fake.stamp + 1, Inode: otherInode, Crtime: 5, HardLinkId: other.HardLinkId})
+			held := fake.stored("tmp")
+			held.Attributes.Inode = tc.held
+			fh.SetEntry(proto.Clone(held).(*filer_pb.Entry))
+			fh.baseEntry.Store(proto.Clone(held).(*filer_pb.Entry))
+			cacheInRoot(t, wfs, held)
+			other := &filer_pb.Entry{Name: "tmp", HardLinkId: []byte("other"), HardLinkCounter: 2, Chunks: []*filer_pb.FileChunk{linkHandleChunk(7, 0)},
+				Attributes: &filer_pb.FuseAttributes{Inode: tc.inode, Crtime: held.Attributes.Crtime + tc.createdLater, Mtime: 5}}
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/tmp", Entry: other, TsNs: fake.stamp + 1,
+				Inode: tc.inode, Crtime: other.Attributes.Crtime, HardLinkId: other.HardLinkId})
 			if fh.isDeleted {
 				t.Fatal("the open file was marked deleted at a name it has")
 			}
 			wantInodeAt(t, wfs, "/tmp", inode)
-			if got := fh.baseEntry.Load().GetHardLinkId(); len(link) == 0 || string(got) != string(link) {
-				t.Fatalf("the open file holds link %q, want %q", got, link)
+			if got := fh.baseEntry.Load().GetHardLinkId(); !bytes.Equal(got, held.HardLinkId) {
+				t.Fatalf("the open file holds link %x, want %x", got, held.HardLinkId)
 			}
 			wantChunks(t, "the open file", fh.GetEntry().GetEntry(), 1)
+		})
+	}
+}
+
+// A peer writes to a name of the open file and then puts another file there.
+// The cache is ahead of the first event and shows that other file. The handle
+// takes the write, and goes on under the name it knows besides.
+func TestLateEventLeavesTheNameAnotherFileHas(t *testing.T) {
+	for _, number := range []uint64{0, 43} {
+		t.Run(fmt.Sprintf("inode %d", number), func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			written := fake.stored("tmp")
+			written.Chunks = append(written.Chunks, linkHandleChunk(8, 100))
+			fake.mu.Lock()
+			written = fake.store(written)
+			event := meta_cache.EntryInvalidation{Path: "/tmp", Entry: written, TsNs: fake.stamp, Inode: 42, HardLinkId: written.HardLinkId}
+			fake.mu.Unlock()
+			peerDelete(t, fake, "tmp")
+			cacheInRoot(t, wfs, &filer_pb.Entry{Name: "tmp", Chunks: []*filer_pb.FileChunk{linkHandleChunk(7, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: number, Crtime: 5, Mtime: 5}})
+
+			if _, _, detached := wfs.invalidateOpenFileHandle(event); !detached {
+				t.Error("the kernel keeps its lookup of the name")
+			}
+			wantInodeAt(t, wfs, "/tmp", 0)
+			wantInodeAt(t, wfs, "/final", inode)
+			wantChunks(t, "the handle", fh.GetEntry().GetEntry(), 1, 8)
+			if !bytes.Equal(fh.linkRefresh, event.HardLinkId) {
+				t.Error("the next flush does not read the entry under the other name")
+			}
+			if code := appendAndFlush(t, wfs, fh, 9); code != fuse.OK {
+				t.Fatalf("flush after the event: %v", code)
+			}
+			wantChunks(t, "/final", fake.stored("final"), 1, 8, 9)
+			wantStored(t, fake, "final", 3, 1)
+		})
+	}
+}
+
+// A peer links the open file to a name nothing here knows, through a filer
+// with a clock of its own, and a write here is stored before the event of that
+// name arrives. The handle gets the name and keeps its write, unless the
+// event's content was written later. A later write of the peer through the name
+// reaches the handle as any does.
+func TestLateLinkEventOnAnotherClock(t *testing.T) {
+	for _, later := range []bool{false, true} {
+		t.Run(fmt.Sprintf("written later %v", later), func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			event := linkByPeer(fake, "tmp", "moved", 5)[1]
+			if code := rewriteAndFlush(t, wfs, fh, 9); code != fuse.OK {
+				t.Fatalf("flush before the event: %v", code)
+			}
+			fh.entryVersionSignature.Store(7)
+			want := uint64(9)
+			if later {
+				want = 8
+				linked := event.EventNotification.NewEntry
+				linked.Chunks, linked.Attributes.Mtime = []*filer_pb.FileChunk{linkHandleChunk(want, 0)}, 9
+			}
+			deliverPeerDelete(t, wfs, event)
+			wantInodeAt(t, wfs, "/moved", inode)
+			wantChunks(t, "the handle", fh.GetEntry().GetEntry(), want)
+
+			before := event.EventNotification.NewEntry
+			written := proto.Clone(before).(*filer_pb.Entry)
+			written.Chunks = append(written.Chunks, linkHandleChunk(10, 100))
+			deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: event.TsNs + 1, EventNotification: &filer_pb.EventNotification{
+				OldEntry: before, NewEntry: written, NewParentPath: "/", Signatures: []int32{5}}})
+			wantChunks(t, "the handle", fh.GetEntry().GetEntry(), chunkFileKeys(written)...)
 		})
 	}
 }
