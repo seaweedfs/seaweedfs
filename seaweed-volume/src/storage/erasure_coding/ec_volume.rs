@@ -634,51 +634,67 @@ pub fn ec_shard_config_from(
         .unwrap_or(DEFAULT_EC_SHARD_CONFIG))
 }
 
-/// Which of two EcVolumes of one volume id decides how its shards are read. A
-/// recorded layout wins over the build defaults, and two recorded layouts that
-/// disagree are refused: either one reads the other's shards at the wrong
+/// From the EcVolumes one server mounts for a volume id, the one whose layout
+/// its shards are read with, and the encode-time dat size any of them records.
+/// A recorded layout wins over the build defaults. Records that disagree on the
+/// layout, the dat size or the encode run are refused: they come from
+/// different encodes, and either one reads the other's shards at the wrong
 /// offsets. Mirrors Go's `PreferRecordedLayout`.
 pub fn prefer_recorded_layout<'a>(
-    current: &'a EcVolume,
-    candidate: &'a EcVolume,
-) -> Result<&'a EcVolume, String> {
-    if !candidate.layout_recorded {
-        return Ok(current);
+    evs: &[&'a EcVolume],
+) -> Result<Option<(&'a EcVolume, i64)>, String> {
+    let mut layout: Option<&EcVolume> = None;
+    let mut sized: Option<&EcVolume> = None;
+    let mut run: Option<&EcVolume> = None;
+    for &ev in evs {
+        if layout.is_none_or(|l| ev.layout_recorded && !l.layout_recorded) {
+            layout = Some(ev);
+        }
+        if sized.is_none() && ev.dat_file_size > 0 {
+            sized = Some(ev);
+        }
+        if run.is_none() && ev.encode_ts_ns != 0 {
+            run = Some(ev);
+        }
     }
-    if !current.layout_recorded {
-        return Ok(candidate);
+    let Some(layout) = layout else {
+        return Ok(None);
+    };
+    for &ev in evs {
+        let other = if ev.layout_recorded
+            && (ev.data_shards != layout.data_shards
+                || ev.parity_shards != layout.parity_shards
+                || ev.block_size != layout.block_size)
+        {
+            Some(layout)
+        } else if ev.dat_file_size > 0 && sized.is_some_and(|s| s.dat_file_size != ev.dat_file_size)
+        {
+            sized
+        } else if ev.encode_ts_ns != 0 && run.is_some_and(|r| r.encode_ts_ns != ev.encode_ts_ns) {
+            run
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            return Err(format!(
+                "ec volume {}: {} records {}+{} block size {} dat size {} encode {}, but {} records {}+{} block size {} dat size {} encode {}",
+                ev.volume_id.0,
+                other.dir,
+                other.data_shards,
+                other.parity_shards,
+                other.block_size,
+                other.dat_file_size,
+                other.encode_ts_ns,
+                ev.dir,
+                ev.data_shards,
+                ev.parity_shards,
+                ev.block_size,
+                ev.dat_file_size,
+                ev.encode_ts_ns
+            ));
+        }
     }
-    if current.data_shards != candidate.data_shards
-        || current.parity_shards != candidate.parity_shards
-        || current.block_size != candidate.block_size
-        || (current.dat_file_size > 0
-            && candidate.dat_file_size > 0
-            && current.dat_file_size != candidate.dat_file_size)
-        || (current.encode_ts_ns != 0
-            && candidate.encode_ts_ns != 0
-            && current.encode_ts_ns != candidate.encode_ts_ns)
-    {
-        return Err(format!(
-            "ec volume {}: {} records {}+{} block size {} dat size {} encode {}, but {} records {}+{} block size {} dat size {} encode {}",
-            current.volume_id.0,
-            current.dir,
-            current.data_shards,
-            current.parity_shards,
-            current.block_size,
-            current.dat_file_size,
-            current.encode_ts_ns,
-            candidate.dir,
-            candidate.data_shards,
-            candidate.parity_shards,
-            candidate.block_size,
-            candidate.dat_file_size,
-            candidate.encode_ts_ns
-        ));
-    }
-    if current.dat_file_size == 0 && candidate.dat_file_size > 0 {
-        return Ok(candidate);
-    }
-    Ok(current)
+    Ok(Some((layout, sized.map_or(0, |s| s.dat_file_size))))
 }
 
 const DEFAULT_EC_SHARD_CONFIG: (u32, u32, i64) = (
@@ -6090,38 +6106,83 @@ mod uniform_layout_tests {
         assert!(!defaulted.layout_recorded);
         assert_eq!(defaulted.block_size, 0);
 
-        for (current, candidate) in [(&recorded, &defaulted), (&defaulted, &recorded)] {
-            let chosen = prefer_recorded_layout(current, candidate).unwrap();
+        for evs in [[&recorded, &defaulted], [&defaulted, &recorded]] {
+            let (chosen, dat_file_size) = prefer_recorded_layout(&evs).unwrap().unwrap();
             assert!(std::ptr::eq(chosen, &recorded));
             assert_eq!(chosen.block_size, 3 * 1024 * 1024);
-            assert_eq!(chosen.dat_file_size, 26214500);
+            assert_eq!(dat_file_size, 26214500);
         }
     }
 
     #[test]
-    fn prefer_recorded_layout_refuses_disagreeing_layouts() {
+    fn prefer_recorded_layout_keeps_a_default_disks_dat_size() {
         let (a, b) = (
             tempfile::TempDir::new().unwrap(),
             tempfile::TempDir::new().unwrap(),
         );
-        let uniform = mount_ec_volume_with_vif(a.path().to_str().unwrap(), Some(UNIFORM_VIF));
-        let legacy = mount_ec_volume_with_vif(
+        let no_vif = mount_ec_volume_with_vif(a.path().to_str().unwrap(), None);
+        let config_free = mount_ec_volume_with_vif(
             b.path().to_str().unwrap(),
-            Some(
-                r#"{"version":3,"datFileSize":"26214500","ecShardConfig":{"dataShards":10,"parityShards":4}}"#,
-            ),
+            Some(r#"{"version":3,"datFileSize":"10485860"}"#),
         );
-        assert!(prefer_recorded_layout(&uniform, &legacy).is_err());
-        assert!(prefer_recorded_layout(&legacy, &uniform).is_err());
+        assert!(!config_free.layout_recorded);
 
-        let c = tempfile::TempDir::new().unwrap();
-        let other_run = mount_ec_volume_with_vif(
-            c.path().to_str().unwrap(),
-            Some(
-                r#"{"version":3,"datFileSize":"26214500","ecShardConfig":{"dataShards":10,"parityShards":4,"blockSize":3145728,"encodeTsNs":"2"}}"#,
+        for evs in [[&no_vif, &config_free], [&config_free, &no_vif]] {
+            let (chosen, dat_file_size) = prefer_recorded_layout(&evs).unwrap().unwrap();
+            assert_eq!(chosen.block_size, 0);
+            assert_eq!(dat_file_size, 10485860);
+        }
+    }
+
+    #[test]
+    fn prefer_recorded_layout_refuses_disagreeing_records() {
+        let vif = |dat_file_size: i64, block_size: i64, encode_ts_ns: i64| {
+            format!(
+                r#"{{"version":3,"datFileSize":"{}","ecShardConfig":{{"dataShards":10,"parityShards":4,"blockSize":{},"encodeTsNs":"{}"}}}}"#,
+                dat_file_size, block_size, encode_ts_ns
+            )
+        };
+        let (size, block) = (26214500, 3 * 1024 * 1024);
+        let cases: [(&str, Vec<String>); 5] = [
+            ("block size", vec![vif(size, block, 1), vif(size, 0, 1)]),
+            ("encode run", vec![vif(size, block, 1), vif(size, block, 2)]),
+            (
+                "encode run past a zero",
+                vec![
+                    vif(size, block, 0),
+                    vif(size, block, 1),
+                    vif(size, block, 2),
+                ],
             ),
-        );
-        assert!(prefer_recorded_layout(&uniform, &other_run).is_err());
+            (
+                "dat size",
+                vec![vif(size, block, 1), vif(size + 1, block, 1)],
+            ),
+            (
+                "dat size past a zero",
+                vec![
+                    vif(0, block, 0),
+                    vif(size, block, 1),
+                    vif(size + 1, block, 0),
+                ],
+            ),
+        ];
+        for (name, vifs) in cases {
+            let dirs: Vec<_> = vifs
+                .iter()
+                .map(|_| tempfile::TempDir::new().unwrap())
+                .collect();
+            let vols: Vec<EcVolume> = dirs
+                .iter()
+                .zip(&vifs)
+                .map(|(d, v)| mount_ec_volume_with_vif(d.path().to_str().unwrap(), Some(v)))
+                .collect();
+            let mut evs: Vec<&EcVolume> = vols.iter().collect();
+            for _ in 0..evs.len() {
+                assert!(prefer_recorded_layout(&evs).is_err(), "{}", name);
+                evs.rotate_left(1);
+            }
+        }
     }
 
     /// Same, for the sidecar: with no .vif anywhere it is the surviving record

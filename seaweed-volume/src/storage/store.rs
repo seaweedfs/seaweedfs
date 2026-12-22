@@ -1623,22 +1623,15 @@ impl Store {
     }
 
     /// The EcVolume of `vid` whose layout the shards on this server are read
-    /// with; see `prefer_recorded_layout`. Mirrors Go's `Store.EcLayoutVolume`.
-    pub fn ec_layout_volume(&self, vid: VolumeId) -> Result<Option<&EcVolume>, String> {
-        let mut layout: Option<&EcVolume> = None;
-        for loc in &self.locations {
-            if let Some(ecv) = loc.find_ec_volume(vid) {
-                layout = Some(match layout {
-                    None => ecv,
-                    Some(current) => {
-                        crate::storage::erasure_coding::ec_volume::prefer_recorded_layout(
-                            current, ecv,
-                        )?
-                    }
-                });
-            }
-        }
-        Ok(layout)
+    /// with, and the encode-time dat size; see `prefer_recorded_layout`.
+    /// Mirrors Go's `Store.EcLayoutVolume`.
+    pub fn ec_layout_volume(&self, vid: VolumeId) -> Result<Option<(&EcVolume, i64)>, String> {
+        let evs: Vec<&EcVolume> = self
+            .locations
+            .iter()
+            .filter_map(|loc| loc.find_ec_volume(vid))
+            .collect();
+        crate::storage::erasure_coding::ec_volume::prefer_recorded_layout(&evs)
     }
 
     #[cfg(test)]
