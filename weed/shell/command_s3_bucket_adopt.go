@@ -245,7 +245,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		case sourceEntry == nil:
 			return nil
 		case targetEntry != nil:
-			return moveRest(ctx, client, source, target)
+			return moveRest(ctx, client, fc, source, target)
 		}
 		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
 			OldDirectory:       parent,
@@ -337,7 +337,7 @@ func sameMovedEntry(source, moved *filer_pb.Entry, movedPath util.FullPath) bool
 // same through the filer API, as the filer renames nothing from outside a
 // bucket into one: a directory found in both places is merged, and a file
 // found in both places only loses its old name.
-func moveRest(ctx context.Context, client filer_pb.SeaweedFilerClient, source, target util.FullPath) error {
+func moveRest(ctx context.Context, client filer_pb.SeaweedFilerClient, fc *filer.FilerConf, source, target util.FullPath) error {
 	var left []string
 	for lastName, more := "", true; more; {
 		var children []*filer_pb.Entry
@@ -360,14 +360,17 @@ func moveRest(ctx context.Context, client filer_pb.SeaweedFilerClient, source, t
 				// deleting the old name would delete the remote object the new
 				// one reads, or count off the hard link the new one holds
 				child.RemoteEntry != nil,
-				moved != nil && len(child.HardLinkId) > 0:
+				moved != nil && len(child.HardLinkId) > 0,
+				// storing it would give it the ttl of the rules there, and an
+				// old file would expire at once
+				moved == nil && !child.IsDirectory && child.Attributes.GetTtlSec() == 0 && fc.MatchStorageRule(string(to)).GetTtl() != "":
 				left = append(left, string(from))
 				continue
 			case moved == nil:
 				err = filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{Directory: string(target), Entry: child, OExcl: true})
 			}
 			if err == nil && child.IsDirectory {
-				err = moveRest(ctx, client, from, to)
+				err = moveRest(ctx, client, fc, from, to)
 			} else if err == nil {
 				err = filer_pb.DoRemove(ctx, client, string(source), child.Name, false, false, false, false, nil)
 			}
@@ -377,7 +380,7 @@ func moveRest(ctx context.Context, client filer_pb.SeaweedFilerClient, source, t
 		}
 	}
 	if len(left) > 0 {
-		return fmt.Errorf("left %s: each is a remote entry, a hard link already under %s, or differs from the entry of its name there", strings.Join(left, " "), target)
+		return fmt.Errorf("left %s: each is a remote entry, a hard link already under %s, differs from the entry of its name there, or has no ttl where the path rules set one", strings.Join(left, " "), target)
 	}
 	dir, name := source.DirAndName()
 	if err := filer_pb.DoRemove(ctx, client, dir, name, false, false, false, false, nil); err != nil {

@@ -397,7 +397,7 @@ func TestS3BucketAdoptResumesInterruptedMove(t *testing.T) {
 		s.put("/buckets/mydata/logs", &filer_pb.Entry{Name: "b.log", Attributes: &filer_pb.FuseAttributes{Inode: 11}, Chunks: chunks})
 		s.put("/mydata", &filer_pb.Entry{Name: "logs", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}})
 		s.put("/mydata/logs", &filer_pb.Entry{Name: "b.log", Attributes: &filer_pb.FuseAttributes{Inode: 11}, Chunks: chunks})
-		s.put("/mydata/logs", &filer_pb.Entry{Name: "c.log", Attributes: &filer_pb.FuseAttributes{Inode: 12}})
+		s.put("/mydata/logs", &filer_pb.Entry{Name: "c.log", Attributes: &filer_pb.FuseAttributes{Inode: 12, TtlSec: 604800}})
 		s.put("/mydata", &filer_pb.Entry{Name: "z.txt", Attributes: &filer_pb.FuseAttributes{Inode: 13}})
 		return s
 	}
@@ -418,7 +418,7 @@ func TestS3BucketAdoptResumesInterruptedMove(t *testing.T) {
 			"delete /mydata data=false",
 			"save /buckets/mydata/ /buckets/mydata/logs/",
 		}, s.ops, "the rules saved before the move are not saved again")
-		assert.True(t, proto.Equal(&filer_pb.Entry{Name: "c.log", Attributes: &filer_pb.FuseAttributes{Inode: 12}}, s.entries["/buckets/mydata/logs/c.log"]))
+		assert.True(t, proto.Equal(&filer_pb.Entry{Name: "c.log", Attributes: &filer_pb.FuseAttributes{Inode: 12, TtlSec: 604800}}, s.entries["/buckets/mydata/logs/c.log"]))
 	})
 
 	t.Run("dry run", func(t *testing.T) {
@@ -433,7 +433,7 @@ func TestS3BucketAdoptResumesInterruptedMove(t *testing.T) {
 		s := interrupted(t)
 		s.put("/buckets/mydata/logs", &filer_pb.Entry{Name: "b.log", Attributes: &filer_pb.FuseAttributes{Inode: 11}, Chunks: []*filer_pb.FileChunk{{FileId: "4,02"}}})
 		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
-		require.ErrorContains(t, err, "left /mydata/logs/b.log: each is a remote entry, a hard link already under /buckets/mydata/logs, or differs from the entry of its name there")
+		require.ErrorContains(t, err, "left /mydata/logs/b.log: each is a remote entry, a hard link already under /buckets/mydata/logs, differs from the entry of its name there, or has no ttl where the path rules set one")
 		require.ErrorContains(t, err, "only part of /mydata moved")
 		assert.NotNil(t, s.entries["/mydata/logs/b.log"])
 		assert.NotNil(t, s.entries["/buckets/mydata/logs/b.log"])
@@ -446,6 +446,15 @@ func TestS3BucketAdoptResumesInterruptedMove(t *testing.T) {
 		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
 		require.ErrorContains(t, err, "left /mydata/logs/b.log: ")
 		assert.NotContains(t, s.ops, "delete /mydata/logs/b.log data=false")
+	})
+
+	t.Run("a file without the ttl its new path gets stays", func(t *testing.T) {
+		s := interrupted(t)
+		s.entries["/mydata/logs/c.log"].Attributes.TtlSec = 0
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.ErrorContains(t, err, "left /mydata/logs/c.log: ")
+		assert.NotContains(t, s.ops, "create /buckets/mydata/logs/c.log")
+		assert.NotNil(t, s.entries["/mydata/logs/c.log"])
 	})
 }
 
