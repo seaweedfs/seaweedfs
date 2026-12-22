@@ -1879,7 +1879,8 @@ func (wfs *WFS) nameOpenHardLink(event meta_cache.EntryInvalidation) {
 	}
 	lock := wfs.fhLockTable.AcquireLock("nameOpenHardLink", fh.fh, util.SharedLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
-	if !fh.isDeleted {
+	// A released handle's inode number may belong to another file by now.
+	if live, open := wfs.fhMap.FindFileHandle(fh.inode); open && live == fh && !fh.isDeleted {
 		wfs.inodeToPath.AddAlias(fh.inode, name)
 	}
 }
