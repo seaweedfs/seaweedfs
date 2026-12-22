@@ -251,8 +251,11 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 
 // queueGrowRequest hands a grow request to the growth loop. An assign that
 // already has its file id does not wait for room in the queue: it drops the
-// request and the layout's claim, so a later assign asks again.
+// request and the layout's claim, so a later assign asks again. The request
+// gets its own copy of the option, which the assign goes on picking with.
 func (ms *MasterServer) queueGrowRequest(vl *topology.VolumeLayout, req *topology.VolumeGrowRequest, picked bool) {
+	option := *req.Option
+	req.Option = &option
 	if !picked {
 		ms.volumeGrowthRequestChan <- req
 		return
