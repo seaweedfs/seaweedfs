@@ -117,3 +117,23 @@ func TestIamGrpc_DeleteUserRetryFinishesTheCleanup(t *testing.T) {
 	_, err = s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "alice"})
 	requireCode(t, err, codes.NotFound)
 }
+
+func TestIamGrpc_DeleteStaticUserKeepsPoliciesAndGroups(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+	s.credentialManager.SetStaticIdentities([]*iam_pb.Identity{{Name: "carol"}})
+	require.NoError(t, store.PutUserInlinePolicy(ctx, "carol", "deny", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+	g, err := store.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	g.Members = append(g.Members, "carol")
+	require.NoError(t, store.UpdateGroup(ctx, g))
+
+	_, err = s.DeleteUser(ctx, &iam_pb.DeleteUserRequest{Username: "carol"})
+	requireCode(t, err, codes.NotFound)
+
+	names, err := store.ListUserInlinePolicies(ctx, "carol")
+	require.NoError(t, err)
+	require.Equal(t, []string{"deny"}, names)
+	g, err = store.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	require.Equal(t, []string{"alice", "bob", "carol"}, g.Members)
+}

@@ -221,9 +221,13 @@ func (s *IamGrpcServer) DeleteUser(ctx context.Context, req *iam_pb.DeleteUserRe
 // are stored apart from the user record, and a new user with the same name would inherit them.
 // The record goes first: a user that lost its policies but not its record would also have lost
 // their Deny statements. If the cleanup fails, a retry finds no record and finishes the cleanup.
+// A static identity stays active under its name, so it keeps them.
 func (s *IamGrpcServer) deleteUserAndReferences(ctx context.Context, username string) error {
 	deleteErr := s.credentialManager.DeleteUser(ctx, username)
 	if deleteErr != nil && !errors.Is(deleteErr, credential.ErrUserNotFound) {
+		return deleteErr
+	}
+	if s.credentialManager.IsStaticIdentity(username) {
 		return deleteErr
 	}
 	removed, err := s.removeUserReferences(ctx, username)
