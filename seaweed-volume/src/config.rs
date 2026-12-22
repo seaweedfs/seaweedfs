@@ -224,8 +224,11 @@ pub struct Cli {
     /// server has shown with a backlog; answers to replica forwards say how far
     /// beyond it this server is, and the primary, whatever its own setting,
     /// then refuses client writes for volumes replicated here until that has
-    /// passed. Keep it well below the 30s a SeaweedFS client waits for an
-    /// answer; 0 disables the limit and the reports.
+    /// passed. With it set, this server as a primary also refuses client writes
+    /// for volumes whose replica let a forward time out, until that replica
+    /// answers again, sending it one write every 30s to find out. Keep it well
+    /// below the 30s a SeaweedFS client waits for an answer; 0 disables the
+    /// limit and the reports.
     /// Go `time.Duration` syntax.
     #[arg(
         long = "uploadQueueTime",

@@ -33,12 +33,15 @@ const UPLOAD_QUEUE_EXCESS_MAX: Duration = Duration::from_secs(120);
 /// Measures how fast a volume server finishes the uploads it holds and, from
 /// that, how long the uploads it holds now will take (-uploadQueueTime).
 ///
-/// The rate is sampled only in windows where the server had a backlog all
-/// along: it never ran out of uploads, and still held at least as much as the
-/// window finished (`backlog_needed`). Such a window finished uploads as fast
-/// as the server can, not as fast as clients happened to send. Charges are
-/// the unit on both sides (what is held and what was finished), so an upload
-/// of unknown length counts the same in both.
+/// The rate is sampled in windows where the server had a backlog all along: it
+/// never ran out of uploads, and still held at least as much as the window
+/// finished (`backlog_needed`). Such a window finished uploads as fast as the
+/// server can, not as fast as clients happened to send. A window without a backlog proves only
+/// that the server is at least that fast, so it counts when it raises the
+/// rate: after a stall, admission keeps too little held for a backlog, and
+/// without those windows the low rate would go on refusing uploads. Charges are
+/// the unit on both sides (what is held and what was finished), so an upload of
+/// unknown length counts the same in both.
 ///
 /// The time the held uploads take is held / rate (Little's law). A server that
 /// has not had a backlog yet has no rate and is not limited by time.
@@ -99,8 +102,9 @@ impl UploadPace {
         if elapsed < UPLOAD_PACE_WINDOW {
             return;
         }
-        if !w.idle && in_flight >= self.backlog_needed(w.bytes, elapsed) {
-            let sample = w.bytes as f64 / elapsed.as_secs_f64();
+        let sample = w.bytes as f64 / elapsed.as_secs_f64();
+        let backlog = !w.idle && in_flight >= self.backlog_needed(w.bytes, elapsed);
+        if backlog || (w.rate > 0.0 && sample > w.rate) {
             if w.rate == 0.0 {
                 w.rate = sample;
             } else {
@@ -195,49 +199,102 @@ pub fn parse_upload_queue_excess(value: &str) -> Duration {
     Duration::from_nanos((seconds * 1e9) as u64)
 }
 
-/// Per replica server (its location URL), until when that server reported
-/// holding more uploads than it finishes within its -uploadQueueTime. A
-/// primary forwards every write it accepted, and a replica never refuses a
-/// forward, so without this a replica on a slower disk than its primaries is
-/// sent more than it can write and every write through it ends at the
-/// forward's deadline. With it, the primary refuses new client writes for that
-/// replica's volumes, before appending anything, until the replica has worked
-/// off what it reported. Process-wide like Go's replicaQueues.
-static REPLICA_QUEUES: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+/// Per replica server (its location URL), until when that server is behind on
+/// writes: it reported holding more uploads than it finishes within its
+/// -uploadQueueTime, or it let a forward time out. A primary forwards every
+/// write it accepted, and a replica refuses a forward only once it is over its
+/// byte limit, so without this a replica on a slower disk than its primaries is
+/// sent more than it can write and every write through it ends at the forward's
+/// deadline. With it, the primary refuses new client writes for that replica's
+/// volumes, before appending anything, until the replica has caught up.
+/// Process-wide like Go's replicaQueues.
+static REPLICA_QUEUES: LazyLock<Mutex<HashMap<String, ReplicaMark>>> =
+    LazyLock::new(Default::default);
+
+#[derive(Clone, Copy, Debug)]
+struct ReplicaMark {
+    until: Instant,
+    /// A forward to the replica timed out. It counts as fully behind until it
+    /// answers one. As nothing would be sent to it while its writes are
+    /// refused, one write goes through as a probe at `until`.
+    silent: bool,
+}
+
+/// How long writes to a silent replica are refused before one goes through as
+/// a probe. Go's replicaProbeInterval.
+pub const REPLICA_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Records that the replica at `url`, in an answer received at `received`,
 /// reported being `excess` beyond its target: it is behind until received +
-/// excess. The replica measures when it answers, so the time the forward
-/// spent on the way and in the replica's queue does not count against the
-/// report. An earlier, later-reaching report does not shorten a later one.
+/// excess. The replica measures when it answers, so the time the forward spent
+/// on the way and in the replica's queue does not count against the report. An
+/// earlier, later-reaching report does not shorten a later one.
 pub fn note_replica_queue(url: &str, received: Instant, excess: Duration) {
     if excess.is_zero() {
         return;
     }
-    let until = received + excess;
+    let mark = ReplicaMark {
+        until: received + excess,
+        silent: false,
+    };
     let mut queues = REPLICA_QUEUES.lock().unwrap();
-    let end = queues.entry(url.to_string()).or_insert(until);
-    *end = (*end).max(until);
+    let known = queues.entry(url.to_string()).or_insert(mark);
+    if mark.until > known.until {
+        *known = mark;
+    }
 }
 
-/// How much longer the replica at `url` is behind, zero when it is not. An
-/// ended report is forgotten.
+/// Records that a forward to the replica at `url` timed out.
+pub fn note_replica_silent(url: &str, now: Instant) {
+    let mark = ReplicaMark {
+        until: now + REPLICA_PROBE_INTERVAL,
+        silent: true,
+    };
+    REPLICA_QUEUES.lock().unwrap().insert(url.to_string(), mark);
+}
+
+/// Records that the replica at `url` answered a forward, with success or not:
+/// it is no longer silent.
+pub fn note_replica_answer(url: &str) {
+    let mut queues = REPLICA_QUEUES.lock().unwrap();
+    if queues.get(url).is_some_and(|mark| mark.silent) {
+        queues.remove(url);
+    }
+}
+
+/// How much longer the replica at `url` is behind, zero when it is not, or
+/// when a silent one is due a probe. An ended report is forgotten.
 pub fn replica_queue_wait(url: &str, now: Instant) -> Duration {
     let mut queues = REPLICA_QUEUES.lock().unwrap();
-    let Some(until) = queues.get(url) else {
+    let Some(mark) = queues.get(url).copied() else {
         return Duration::ZERO;
     };
-    let wait = until.saturating_duration_since(now);
-    if wait.is_zero() {
+    let wait = mark.until.saturating_duration_since(now);
+    if wait.is_zero() && !mark.silent {
         queues.remove(url);
     }
     wait
 }
 
-/// Whether any replica is behind now. Ended reports are forgotten.
+/// Called for a write about to be forwarded to the replica at `url`. When that
+/// replica is silent and due a probe, the first caller gets zero and is the
+/// probe, and the others get the wait until the next one.
+pub fn claim_replica_probe(url: &str, now: Instant) -> Duration {
+    let mut queues = REPLICA_QUEUES.lock().unwrap();
+    let Some(mark) = queues.get_mut(url).filter(|mark| mark.silent) else {
+        return Duration::ZERO;
+    };
+    let wait = mark.until.saturating_duration_since(now);
+    if wait.is_zero() {
+        mark.until = now + REPLICA_PROBE_INTERVAL;
+    }
+    wait
+}
+
+/// Whether any replica is behind now, or silent. Ended reports are forgotten.
 pub fn replicas_behind(now: Instant) -> bool {
     let mut queues = REPLICA_QUEUES.lock().unwrap();
-    queues.retain(|_, until| *until > now);
+    queues.retain(|_, mark| mark.silent || mark.until > now);
     !queues.is_empty()
 }
 
@@ -281,6 +338,29 @@ mod tests {
             let rate = pace.window.lock().unwrap().rate;
             assert!((rate - want_rate).abs() < 0.001, "{name}: rate {rate}");
         }
+    }
+
+    /// After a stall the low rate keeps too little held for a backlog. Windows
+    /// that finish more than the rate says still raise it, and slower ones
+    /// without a backlog do not lower it.
+    #[test]
+    fn upload_pace_recovers_after_a_stall_without_a_backlog() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let pace = UploadPace::new(s(10));
+        let rate = |pace: &UploadPace| pace.window.lock().unwrap().rate;
+        pace.finished(t0, 0, 1000);
+        pace.finished(t0 + s(2), 20, 1000); // 10 B/s
+        assert!((rate(&pace) - 10.0).abs() < 0.001, "{}", rate(&pace));
+        assert!(!pace.admits(50, 100));
+        for i in 2..12 {
+            pace.finished(t0 + s(2 * i), 400, 0); // 200 B/s, ran empty
+        }
+        let recovered = rate(&pace);
+        assert!((recovered - 200.0).abs() < 15.0, "{recovered}");
+        assert!(pace.admits(50, 100));
+        pace.finished(t0 + s(24), 20, 0);
+        assert_eq!(rate(&pace), recovered);
     }
 
     /// With a target shorter than the window, admission keeps less held than
@@ -429,5 +509,35 @@ mod tests {
             !REPLICA_QUEUES.lock().unwrap().contains_key(url),
             "an ended report is forgotten"
         );
+    }
+
+    /// A silent replica is refused for the interval, then one write is let
+    /// through as a probe, until the replica answers.
+    #[test]
+    fn claim_replica_probe_lets_one_write_through() {
+        let url = "replica-probe-test:8080";
+        let now = Instant::now();
+        assert_eq!(claim_replica_probe(url, now), Duration::ZERO, "unmarked");
+
+        note_replica_silent(url, now);
+        assert_eq!(replica_queue_wait(url, now), REPLICA_PROBE_INTERVAL);
+        let due = now + REPLICA_PROBE_INTERVAL;
+        assert_eq!(replica_queue_wait(url, due), Duration::ZERO);
+        assert!(replicas_behind(due), "a silent replica stays marked");
+        assert_eq!(claim_replica_probe(url, due), Duration::ZERO, "the probe");
+        assert_eq!(claim_replica_probe(url, due), REPLICA_PROBE_INTERVAL);
+
+        note_replica_answer(url);
+        assert_eq!(replica_queue_wait(url, due), Duration::ZERO);
+        assert_eq!(claim_replica_probe(url, due), Duration::ZERO);
+
+        note_replica_queue(url, now, Duration::from_secs(10));
+        note_replica_answer(url);
+        assert_eq!(
+            replica_queue_wait(url, now),
+            Duration::from_secs(10),
+            "an answer does not end a report"
+        );
+        REPLICA_QUEUES.lock().unwrap().remove(url);
     }
 }

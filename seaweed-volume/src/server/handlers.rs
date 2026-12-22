@@ -1155,7 +1155,19 @@ async fn do_replicated_request(
         }
 
         futures.push(async move {
-            match send_replica_request(req_builder).await {
+            let sent = send_replica_request(req_builder).await;
+            // Remember a replica that did not answer in time, until it answers
+            // (Go's noteReplicaSilent and noteReplicaAnswer).
+            if !allow_delete {
+                match &sent {
+                    Ok(_) => upload_pace::note_replica_answer(&loc.url),
+                    Err(e) if e.is_timeout() && state.upload_pace.enabled() => {
+                        upload_pace::note_replica_silent(&loc.url, std::time::Instant::now());
+                    }
+                    Err(_) => {}
+                }
+            }
+            match sent {
                 Ok(r)
                     if r.status().is_success()
                         || (allow_delete && r.status() == StatusCode::NOT_FOUND) =>
@@ -4542,22 +4554,29 @@ async fn store_upload(
         None
     };
 
-    // A replica that reported being behind would hold this write past the
-    // client's own deadline: refuse it before anything is appended, like Go's
-    // replicaQueues, whatever this server's own -uploadQueueTime (a replica
-    // reports only when its own is set, and never refuses a forward). The
-    // fan-out looks its replicas up concurrently with the local write, so they
-    // are looked up ahead of it only while a replica is behind.
+    // A replica that is behind would hold this write past the client's own
+    // deadline: refuse it before anything is appended, like Go's
+    // replicaQueues. A replica reports being behind only when its own
+    // -uploadQueueTime is set, and this server marks a silent one only when its
+    // own is. The fan-out looks its replicas up concurrently with the local
+    // write, so they are looked up ahead of it only while a replica is behind.
+    // Probes are claimed last, so that a write refused for one replica does not
+    // use up another's.
     if needs_replication
         && local_refusal.is_none()
         && upload_pace::replicas_behind(std::time::Instant::now())
         && let Ok(replicas) = replica_locations(&state, vid.0, false).await
     {
         let now = std::time::Instant::now();
-        for replica in &replicas {
-            let wait = upload_pace::replica_queue_wait(&replica.url, now);
-            if !wait.is_zero() {
-                return replica_queue_refused(&query, vid, &replica.url, wait);
+        for behind_for in [
+            upload_pace::replica_queue_wait,
+            upload_pace::claim_replica_probe,
+        ] {
+            for replica in &replicas {
+                let wait = behind_for(&replica.url, now);
+                if !wait.is_zero() {
+                    return replica_queue_refused(&query, vid, &replica.url, wait);
+                }
             }
         }
     }
@@ -4745,9 +4764,9 @@ async fn store_upload(
     resp
 }
 
-/// The 503 for a client write to a volume whose replica reported being
-/// behind: nothing was appended, and Retry-After is how long the replica said
-/// it needs.
+/// The 503 for a client write to a volume whose replica is behind: nothing was
+/// appended, and Retry-After is how long the replica said it needs, or how long
+/// until a silent one is probed.
 fn replica_queue_refused(
     query: &str,
     vid: VolumeId,
@@ -6792,6 +6811,11 @@ pub(crate) mod tests {
         assert!(
             took >= bound && took < bound + std::time::Duration::from_secs(5),
             "{took:?}"
+        );
+        assert_eq!(
+            upload_pace::replica_queue_wait(&peer.to_string(), std::time::Instant::now()),
+            std::time::Duration::ZERO,
+            "without -uploadQueueTime a silent replica is not marked"
         );
     }
 
@@ -9616,6 +9640,94 @@ pub(crate) mod tests {
         );
         assert_eq!(write(5).await.unwrap().status(), StatusCode::CREATED);
         assert_eq!(forwards.load(Ordering::SeqCst), 4);
+        peer_server.abort();
+    }
+
+    /// With -uploadQueueTime set, a replica that lets a forward time out counts
+    /// as behind: client writes are refused before anything is appended or
+    /// forwarded. Once a probe is due one write goes through, and an answer to
+    /// it, even a failure, ends the refusals.
+    #[tokio::test]
+    async fn http_replicated_write_probes_a_replica_that_timed_out() {
+        use crate::storage::super_block::ReplicaPlacement;
+        use tower::ServiceExt;
+
+        let silent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let forwards = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = {
+            let (silent, forwards) = (silent.clone(), forwards.clone());
+            axum::Router::new().fallback(move || {
+                let nth = forwards.fetch_add(1, Ordering::SeqCst);
+                let silent = silent.load(Ordering::SeqCst);
+                async move {
+                    if silent {
+                        std::future::pending::<()>().await;
+                    }
+                    if nth == 1 {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::CREATED
+                    }
+                }
+            })
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.self_url = "127.0.0.1:8080".to_string();
+            s.upload_pace = UploadPace::new(std::time::Duration::from_secs(10));
+        }
+        let volume = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1;
+        volume
+            .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
+            .unwrap();
+        *state.current_master_url.write().await = spawn_replica_master(peer).await;
+        let router = super::super::volume_server::build_admin_router(state);
+        let write = |id: u64| {
+            router.clone().oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+                    .body(Body::from("write data"))
+                    .unwrap(),
+            )
+        };
+
+        let response = write(1).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(forwards.load(Ordering::SeqCst), 1);
+
+        let before = volume.dat_file_size().unwrap();
+        let response = write(2).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get("x-seaweed-write-outcome").unwrap(),
+            "refused-before-append"
+        );
+        assert_eq!(forwards.load(Ordering::SeqCst), 1, "nothing is forwarded");
+        assert_eq!(volume.dat_file_size().unwrap(), before, "nothing is stored");
+
+        // The probe comes due, and the replica answers it with a failure.
+        silent.store(false, Ordering::SeqCst);
+        upload_pace::note_replica_silent(
+            &peer.to_string(),
+            std::time::Instant::now() - upload_pace::REPLICA_PROBE_INTERVAL,
+        );
+        let response = write(3).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(write(4).await.unwrap().status(), StatusCode::CREATED);
+        assert_eq!(forwards.load(Ordering::SeqCst), 3);
         peer_server.abort();
     }
 
