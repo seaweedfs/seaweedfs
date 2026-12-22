@@ -166,18 +166,53 @@ const uploadRejectCloseThreshold = 256 << 10
 var errUploadUncountable = errors.New("upload size overflows the in-flight upload counter")
 
 // uploadCharge returns the bytes an upload reserves against
-// concurrentUploadLimit. A known length is charged as-is. An unknown length
-// (chunked transfer) counts as one chunk, fileSizeLimitBytes, but at most half
-// the budget (and at least 1 byte): charged the whole limit, a chunked upload
-// would only be admitted on an idle server; charged half, it is admitted while
-// at most half the budget is in use. Counting the bytes it actually sends is
-// left to a later phase.
+// concurrentUploadLimit. A known length is charged as-is, once for each copy
+// this server answers for (see below). An unknown length (chunked transfer)
+// counts as one chunk, fileSizeLimitBytes, but at most half the budget (and
+// at least 1 byte): charged the whole limit, a chunked upload would only be
+// admitted on an idle server; charged half, it is admitted while at most half
+// the budget is in use. Counting the bytes it actually sends is left to a
+// later phase.
+//
+// A known length written to a local replicated volume by a client is charged
+// once per copy (see uploadCopies): this server forwards it to the other
+// copies, and a replica counts a forward but never refuses it, as a refused
+// forward could leave primaries waiting on each other. Without this
+// reservation the forwards into a replica are bounded only by what its peers
+// admit, and a burst of copied chunks can hold well over its budget.
 func (vs *VolumeServer) uploadCharge(r *http.Request) int64 {
+	if r.ContentLength >= 0 {
+		return util.UploadSizeForCopies(r.ContentLength, vs.uploadCopies(r), vs.concurrentUploadLimit)
+	}
 	unknownCharge := vs.fileSizeLimitBytes
 	if vs.concurrentUploadLimit > 0 {
 		unknownCharge = min(unknownCharge, max(vs.concurrentUploadLimit/2, 1))
 	}
 	return util.CountedUploadSize(r.ContentLength, unknownCharge)
+}
+
+// uploadCopies is how many copies of r's body this server answers for: the
+// copy count of the local volume for a client write, which this server
+// forwards to the volume's other copies, and 1 for anything else. A
+// ?type=replicate write is 1 either way: a primary's forward is not forwarded
+// again, and a gateway that fans a write out (src=client) sends it to every
+// holder itself, so each holder charges its own copy. A volume this server
+// does not hold is 1, as its copy count is not known without asking the
+// master.
+func (vs *VolumeServer) uploadCopies(r *http.Request) int {
+	if r.URL.Query().Get("type") == "replicate" {
+		return 1
+	}
+	vid, _, _, _, _ := parseURLPath(r.URL.Path)
+	volumeId, err := needle.NewVolumeId(vid)
+	if err != nil {
+		return 1
+	}
+	v := vs.store.GetVolume(volumeId)
+	if v == nil || v.ReplicaPlacement == nil {
+		return 1
+	}
+	return v.ReplicaPlacement.GetCopyCount()
 }
 
 // clientUploadWait is how long a client write waits for upload budget:
