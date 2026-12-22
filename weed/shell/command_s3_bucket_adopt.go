@@ -57,7 +57,9 @@ func (c *commandS3BucketAdopt) Help() string {
 	path rules or the filer's -collection assign to it. The rule also carries
 	the directory's other path settings, and rules under the directory move
 	with it. Rules above the bucket, such as one for the buckets folder, also
-	apply to it; the command lists the settings they change.
+	apply to it; the command lists the settings they change. WORM path rules
+	keep protecting the files through mounts and the filer, but S3 requests do
+	not enforce them.
 
 	Deleting the bucket later deletes its collection with every file in it,
 	also files other directories wrote there, unless the filer's -collection
@@ -195,17 +197,24 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 	if changes := pathConfChanges(bucketRule, fc.MatchStorageRule(newPrefix)); len(changes) > 0 {
 		fmt.Fprintf(writer, "other path rules change new writes to the bucket: %s\n", strings.Join(changes, ", "))
 	}
-	var shortened []string
+	var shortened, retained []string
 	for _, rule := range fc.ToProto().Locations {
 		if !strings.HasPrefix(rule.LocationPrefix, newPrefix) {
 			continue
 		}
-		if wormShortened(fc.MatchStorageRule(oldPrefix+strings.TrimPrefix(rule.LocationPrefix, newPrefix)), fc.MatchStorageRule(rule.LocationPrefix)) {
+		from := fc.MatchStorageRule(oldPrefix + strings.TrimPrefix(rule.LocationPrefix, newPrefix))
+		if wormShortened(from, fc.MatchStorageRule(rule.LocationPrefix)) {
 			shortened = append(shortened, rule.LocationPrefix)
+		}
+		if from.GetWorm() {
+			retained = append(retained, rule.LocationPrefix)
 		}
 	}
 	if len(shortened) > 0 {
 		return fmt.Errorf("path rules would shorten the WORM retention of the files moved to %s", strings.Join(shortened, " "))
+	}
+	if len(retained) > 0 {
+		fmt.Fprintf(writer, "S3 requests do not enforce the WORM path rules of the files moved to %s: an S3 client allowed to delete objects or the bucket can delete them\n", strings.Join(retained, " "))
 	}
 
 	bucketCollection := fc.MatchStorageRule(newPrefix).Collection

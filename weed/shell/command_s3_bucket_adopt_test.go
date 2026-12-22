@@ -174,6 +174,7 @@ func TestS3BucketAdoptMovesDirectoryAndPathRules(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, "move /mydata => /buckets/mybucket")
 	assert.Contains(t, out, "new writes go to collection mycol")
+	assert.Contains(t, out, "S3 requests do not enforce the WORM path rules of the files moved to /buckets/mybucket/ /buckets/mybucket/logs/")
 
 	require.Len(t, s.renames, 1)
 	assert.Equal(t, "/", s.renames[0].OldDirectory)
@@ -211,6 +212,7 @@ func TestS3BucketAdoptCollection(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, out, "new writes go to collection shared")
 		assert.NotContains(t, out, "will delete collection")
+		assert.NotContains(t, out, "WORM")
 		assert.Contains(t, out, "simulation mode")
 		assert.Empty(t, s.ops, "nothing changes without -apply")
 	})
