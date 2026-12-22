@@ -551,7 +551,7 @@ func TestUpdateEntryOfADeletedEntryListsItAgain(t *testing.T) {
 			if err := store.UpdateEntry(ctx, &filer.Entry{
 				FullPath: path,
 				Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644, TtlSec: 7200},
-			}); (err != nil) != (tc.failures > 0) {
+			}); err != nil {
 				t.Fatalf("UpdateEntry: %v", err)
 			}
 			if ttl, err := store.Client.TTL(ctx, string(path)).Result(); err != nil || ttl <= time.Hour || ttl > 2*time.Hour {

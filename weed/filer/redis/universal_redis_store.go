@@ -104,15 +104,16 @@ func (store *UniversalRedisStore) UpdateEntry(ctx context.Context, entry *filer.
 
 	// The value was deleted or expired since the caller read it, and its name may
 	// have left the directory with it. Another update finds the value again and
-	// leaves the name alone, so listing it must not depend on a retry.
+	// leaves the name alone, so listing it must not depend on a retry. The value
+	// is stored once doInsertEntry returns: a caller told otherwise would drop the
+	// chunks it references, so a failed listing only goes on in the background.
 	if err = store.doInsertEntry(ctx, entry); err != nil {
 		return err
 	}
-	dir, name := entry.FullPath.DirAndName()
-	if name == "" {
-		return nil
+	if dir, name := entry.FullPath.DirAndName(); name != "" {
+		store.restoreDirectoryListMember(ctx, util.FullPath(dir), name)
 	}
-	return store.restoreDirectoryListMember(ctx, util.FullPath(dir), name)
+	return nil
 }
 
 func (store *UniversalRedisStore) FindEntry(ctx context.Context, fullpath util.FullPath) (entry *filer.Entry, err error) {
