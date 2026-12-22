@@ -277,6 +277,36 @@ func TestBuildThatCannotStoreAnAnswerIsNotPublished(t *testing.T) {
 	}
 }
 
+// The events a build held are handed to open handles once it completes, also
+// when an answer could not be stored.
+func TestBuildThatCannotStoreAnAnswerInvalidatesItsEvents(t *testing.T) {
+	mc, store, _, invalidations := newFullDiskMetaCache(t, "/")
+	defer mc.Shutdown()
+	ctx := context.Background()
+	if err := mc.BeginDirectoryBuild(ctx, "/dir"); err != nil {
+		t.Fatalf("begin build: %v", err)
+	}
+	event := &filer_pb.SubscribeMetadataResponse{
+		Directory:         "/dir",
+		TsNs:              45,
+		EventNotification: &filer_pb.EventNotification{NewEntry: lookupAnswer("g", 45, 100, 9)},
+	}
+	if err := mc.ApplyMetadataResponse(ctx, event, SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatalf("apply g: %v", err)
+	}
+	mc.CacheLookupAnswer(ctx, "/dir", lookupAnswer("f", 60, 200, 8))
+	mc.WaitForEntryInvalidations()
+	before := countPath(invalidations.paths(), "/dir/g")
+	store.full.Store(true)
+	if err := mc.CompleteDirectoryBuild(ctx, "/dir", 50, nil); !errors.Is(err, errCacheDiskFull) {
+		t.Errorf("complete build: %v, want %v", err, errCacheDiskFull)
+	}
+	mc.WaitForEntryInvalidations()
+	if got := countPath(invalidations.paths(), "/dir/g"); got != before+1 {
+		t.Errorf("invalidations of /dir/g: %d after the build, want %d", got, before+1)
+	}
+}
+
 // unreadableStore fails the read of one path.
 type unreadableStore struct {
 	filer.VirtualFilerStore

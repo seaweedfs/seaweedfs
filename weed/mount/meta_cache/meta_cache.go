@@ -1897,13 +1897,12 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		state.bufferedEvents[i] = applied
 	}
 
-	if err := mc.publishDirectoryBuild(ctx, dirPath, snapshotTsNs); err != nil {
-		return err
-	}
+	publishErr := mc.publishDirectoryBuild(ctx, dirPath, snapshotTsNs)
 
 	// Re-invalidate every buffered event: each ran against a mid-build store,
 	// so a handle can hold older state than the completed directory. After
 	// markCachedFn, versioned at the snapshot to outrank the mid-build install.
+	// Also when an answer could not be stored: the events are all applied.
 	for _, event := range state.bufferedEvents {
 		if event == nil {
 			continue
@@ -1913,7 +1912,7 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		}
 		mc.applyMetadataSideEffects(event, MetadataResponseApplyOptions{InvalidateEntries: true, renamedTo: state.replayOptions[event].renamedTo})
 	}
-	return nil
+	return publishErr
 }
 
 func (mc *MetaCache) routeMetadataResponse(resp *filer_pb.SubscribeMetadataResponse) ([]*filer_pb.SubscribeMetadataResponse, map[util.FullPath][]*filer_pb.SubscribeMetadataResponse) {
