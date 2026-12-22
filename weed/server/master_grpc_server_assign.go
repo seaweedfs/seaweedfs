@@ -128,11 +128,11 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 			if err != nil && ms.Topo.AvailableSpaceFor(option) <= 0 && ms.Topo.CapacityFor(option) > 0 {
 				err = fmt.Errorf("%s and no free volumes left for %s", err.Error(), option.String())
 			}
-			ms.volumeGrowthRequestChan <- &topology.VolumeGrowRequest{
+			ms.queueGrowRequest(vl, &topology.VolumeGrowRequest{
 				Option: option,
 				Count:  req.WritableVolumeCount,
 				Reason: "grpc assign",
-			}
+			}, err == nil)
 		}
 		if err != nil {
 			glog.V(1).Infof("assign %v %v: %v", req, option.String(), err)
@@ -247,6 +247,21 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 		glog.V(0).Infof("assign %v %v: %v", req, option.String(), lastErr)
 	}
 	return nil, ms.warmingUpOr(lastErr)
+}
+
+// queueGrowRequest hands a grow request to the growth loop. An assign that
+// already has its file id does not wait for room in the queue: it drops the
+// request and the layout's claim, so a later assign asks again.
+func (ms *MasterServer) queueGrowRequest(vl *topology.VolumeLayout, req *topology.VolumeGrowRequest, picked bool) {
+	if !picked {
+		ms.volumeGrowthRequestChan <- req
+		return
+	}
+	select {
+	case ms.volumeGrowthRequestChan <- req:
+	default:
+		vl.DoneGrowRequest()
+	}
 }
 
 // warmingUpOr returns err, or the warming-up error while the warm-up window

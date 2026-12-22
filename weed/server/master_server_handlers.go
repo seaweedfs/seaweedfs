@@ -205,11 +205,11 @@ func (ms *MasterServer) dirAssignHandler(w http.ResponseWriter, r *http.Request)
 			if err != nil && ms.Topo.AvailableSpaceFor(option) <= 0 {
 				err = fmt.Errorf("%s and no free volumes left for %s", err.Error(), option.String())
 			}
-			ms.volumeGrowthRequestChan <- &topology.VolumeGrowRequest{
+			ms.queueGrowRequest(vl, &topology.VolumeGrowRequest{
 				Option: option,
 				Count:  uint32(writableVolumeCount),
 				Reason: "http assign",
-			}
+			}, err == nil)
 		}
 		if err != nil {
 			stats.MasterPickForWriteErrorCounter.Inc()

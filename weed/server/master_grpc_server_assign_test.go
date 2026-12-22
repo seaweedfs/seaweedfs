@@ -534,3 +534,38 @@ func TestAssignRefusesADataCenterThatDoesNotExist(t *testing.T) {
 		t.Fatalf("assign to a data center that does not exist queued %d volume growths", n)
 	}
 }
+
+// The assign that crowds the last volume asks for growth with its file id in
+// hand, so a full growth queue must not hold up its answer, nor keep the
+// layout's claim that later assigns need to ask again.
+func TestAssignDoesNotWaitOnAFullGrowthQueue(t *testing.T) {
+	ms := newLeaderMaster()
+	ms.volumeGrowthRequestChan = make(chan *topology.VolumeGrowRequest)
+	dn := ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("127.0.0.1", 8080, 18080, "127.0.0.1", "dn1", map[string]uint32{"": 100})
+	rp, err := super_block.NewReplicaPlacementFromString("000")
+	require.NoError(t, err)
+	v := storage.VolumeInfo{
+		Id:               needle.VolumeId(1),
+		Size:             900 << 10,
+		Version:          needle.GetCurrentVersion(),
+		ReplicaPlacement: rp,
+		Ttl:              needle.EMPTY_TTL,
+	}
+	dn.UpdateVolumes([]storage.VolumeInfo{v})
+	ms.Topo.RegisterVolumeLayout(v, dn)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := ms.Assign(context.Background(), &master_pb.AssignRequest{Count: 1, Replication: "000", ExpectedDataSize: 100 << 10})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("an assign with its file id waited on the full growth queue")
+	}
+	vl := ms.Topo.GetVolumeLayout("", rp, needle.EMPTY_TTL, types.HardDriveType)
+	assert.False(t, vl.HasGrowRequest(), "the growth claim outlived the request the queue had no room for")
+}
