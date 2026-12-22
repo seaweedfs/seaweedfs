@@ -963,6 +963,35 @@ func TestLostNameReachesEveryHandleOfTheFile(t *testing.T) {
 			t.Fatalf("the next flush reads what the filer stores: %v and %v, want both", fh.linkRefresh != nil, other.linkRefresh != nil)
 		}
 	}
+	other.linkRefresh = nil
+	wfs.hardLinkLostName(meta_cache.EntryInvalidation{Path: "/tmp", LiveHardLinkId: fh.baseEntry.Load().HardLinkId})
+	if other.linkRefresh == nil {
+		t.Fatal("the handle at the name kept the other one from hearing of it")
+	}
+}
+
+// With writeback caching a close leaves its flush to the release of the file.
+// Between the two, a lookup here gives the name the file was open by to the
+// one a peer has put there, ahead of the event. The flush goes to the name the
+// file still has.
+func TestQueuedCloseWhoseNameALookupGaveAway(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks, e.Attributes.FileSize = append(e.Chunks, linkHandleChunk(2, 100)), 200
+	})
+	fh.dirtyMetadata, fh.asyncFlushPending = true, true
+	wfs.pendingAsyncFlush, wfs.asyncFlushCh = map[uint64]chan struct{}{}, make(chan *asyncFlushItem, 1)
+
+	peerOverwrite(t, fake, "tmp")
+	var found fuse.EntryOut
+	if code := wfs.Lookup(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "tmp", &found); code != fuse.OK || found.NodeId == inode {
+		t.Fatalf("lookup tmp: %v, inode %d", code, found.NodeId)
+	}
+	wfs.ReleaseHandle(fh.fh)
+	wfs.processAsyncFlushItem(<-wfs.asyncFlushCh)
+	wantStored(t, fake, "final", 2, 1)
+	wantStored(t, fake, "tmp", 1, 0)
 }
 
 // A listing replies with an entry it read before a link here gave the name to

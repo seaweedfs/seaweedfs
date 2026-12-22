@@ -225,6 +225,15 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	// Only a reference makes a child worth entering in the inode table: without
 	// one nothing ever arrives to take the entry back out again.
 	takesLookupRef := isPlusMode && out.TakesLookupRef()
+	// The kernel never gets the entry a reply has no room for, so it never
+	// forgets it. The reference goes back after the walk, which holds the lock
+	// of the metadata cache: a directory's last one waits for the cache's queue.
+	var unsent uint64
+	defer func() {
+		if unsent != 0 {
+			wfs.Forget(unsent, 1)
+		}
+	}()
 	// A failed reply never reaches the kernel: the attributes recorded for its
 	// entries stay unknown.
 	var replied []uint64
@@ -270,9 +279,8 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		} else {
 			entryOut := out.AddEntryPlus(dirEntry)
 			if entryOut == nil {
-				// The kernel never gets an entry that did not fit, so it never forgets it.
 				if takesLookupRef {
-					wfs.Forget(inode, 1)
+					unsent = inode
 				}
 				return false
 			}
