@@ -8,6 +8,12 @@ import (
 	"testing"
 
 	"github.com/gorilla/mux"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 func TestNormalizeQuotaUnit(t *testing.T) {
@@ -152,5 +158,47 @@ func TestGetBucketQuotaHandler_NoBucket(t *testing.T) {
 	s3a.GetBucketQuotaHandler(rr, req)
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for missing bucket, got %d", rr.Code)
+	}
+}
+
+func TestPutBucketQuotaKeepsConcurrentBucketSetting(t *testing.T) {
+	entry := &filer_pb.Entry{Name: "quota-race", IsDirectory: true, Extended: map[string][]byte{}}
+	rr, stored := bucketRequestOverRace(t, entry, http.MethodPut, `{"quota_size":1,"quota_unit":"MB","quota_enabled":true}`,
+		func(s3a *S3ApiServer) http.HandlerFunc { return s3a.PutBucketQuotaHandler },
+		func(e *filer_pb.Entry) {
+			e.Extended[s3_constants.ExtVersioningKey] = []byte(s3_constants.VersioningEnabled)
+		})
+	require.Equal(t, http.StatusNoContent, rr.Code, rr.Body.String())
+	require.Equal(t, int64(1<<20), stored.Quota)
+	require.Equal(t, s3_constants.VersioningEnabled, string(stored.Extended[s3_constants.ExtVersioningKey]))
+}
+
+func TestBucketQuotaErrorCodes(t *testing.T) {
+	const bucket = "quota-bucket"
+	entry := &filer_pb.Entry{Name: bucket, IsDirectory: true}
+	filerError := status.Error(codes.Internal, "filer store unavailable")
+	get := func(s3a *S3ApiServer) http.HandlerFunc { return s3a.GetBucketQuotaHandler }
+	put := func(s3a *S3ApiServer) http.HandlerFunc { return s3a.PutBucketQuotaHandler }
+
+	for _, tc := range []struct {
+		name     string
+		method   string
+		handler  func(*S3ApiServer) http.HandlerFunc
+		filer    *fakeLookupFiler
+		wantCode int
+		want     string
+	}{
+		{"put on a missing bucket", http.MethodPut, put, &fakeLookupFiler{lookupErr: filer_pb.ErrNotFound}, http.StatusNotFound, "NoSuchBucket"},
+		{"put on a bucket deleted meanwhile", http.MethodPut, put, &fakeLookupFiler{entry: entry, updateErr: status.Error(codes.NotFound, "not found")}, http.StatusNotFound, "NoSuchBucket"},
+		{"put while the lookup fails", http.MethodPut, put, &fakeLookupFiler{lookupErr: filerError}, http.StatusInternalServerError, "InternalError"},
+		{"put while the update fails", http.MethodPut, put, &fakeLookupFiler{entry: entry, updateErr: filerError}, http.StatusInternalServerError, "InternalError"},
+		{"get on a missing bucket", http.MethodGet, get, &fakeLookupFiler{lookupErr: filer_pb.ErrNotFound}, http.StatusNotFound, "NoSuchBucket"},
+		{"get while the lookup fails", http.MethodGet, get, &fakeLookupFiler{lookupErr: filerError}, http.StatusInternalServerError, "InternalError"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, body := writeSubresource(t, tc.filer, tc.method, bucket, `{"quota_size":1,"quota_unit":"MB","quota_enabled":true}`, tc.handler)
+			require.Equal(t, tc.wantCode, code, body)
+			require.Contains(t, body, tc.want)
+		})
 	}
 }

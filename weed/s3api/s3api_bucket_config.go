@@ -13,6 +13,8 @@ import (
 
 	"github.com/aws/aws-sdk-go/service/s3"
 	lru "github.com/hashicorp/golang-lru/v2"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -539,6 +541,29 @@ func (s3a *S3ApiServer) patchBucketEntry(bucket string, m *filer_pb.ObjectMutati
 	return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return respErr(client.ObjectTransaction(context.Background(), req))
 	})
+}
+
+// updateBucketEntry applies change to the bucket's entry and stores it. The write
+// lands only over the entry that change was given, so a bucket setting written
+// since is not lost.
+func (s3a *S3ApiServer) updateBucketEntry(bucket string, change func(entry *filer_pb.Entry) error) error {
+	for attempt := 1; ; attempt++ {
+		entry, err := s3a.getEntry(s3a.bucketRoot(bucket), bucket)
+		if err == nil {
+			expected := proto.Clone(entry).(*filer_pb.Entry)
+			if err := change(entry); err != nil {
+				return err
+			}
+			err = s3a.conditionalUpdateEntry(s3a.bucketRoot(bucket), entry, expected)
+		}
+		if status.Code(err) == codes.FailedPrecondition && attempt < 3 {
+			continue
+		}
+		if err != nil && isBucketNotFoundErr(err) {
+			return fmt.Errorf("%w: %v", ErrBucketNotFound, err)
+		}
+		return err
+	}
 }
 
 // isVersioningEnabled checks if versioning is enabled for a bucket (with caching)
