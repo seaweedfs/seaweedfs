@@ -423,6 +423,13 @@ func ParseRequestHeader(data []byte) (*FlexibleVersionHeader, []byte, error) {
 	// Client ID handling depends on flexible version
 	isFlexible := IsFlexibleVersion(header.APIKey, header.APIVersion)
 
+	// Clients send client_id as a regular string in flexible versions too (KIP-482), so its first
+	// byte is 0, or 0xff for null. Read as a compact string that is a null client_id, and the rest
+	// of the request parses as tagged fields by chance once it is long enough.
+	if isFlexible && len(data) > offset && (data[offset] == 0 || data[offset] == 0xff) {
+		return parseRegularHeader(data)
+	}
+
 	if isFlexible {
 		// Flexible versions use compact strings
 		clientID, consumed, err := DecodeFlexibleString(data[offset:])

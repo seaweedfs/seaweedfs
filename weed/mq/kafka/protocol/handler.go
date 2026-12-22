@@ -2453,20 +2453,14 @@ func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, requestBody []byt
 func (h *Handler) handleCreateTopicsV2Plus(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
 	offset := 0
 
-	// ADMIN CLIENT COMPATIBILITY FIX:
-	// AdminClient's CreateTopics v5 request DOES start with top-level tagged fields (usually empty)
-	// Parse them first, then the topics compact array
-
-	// Parse top-level tagged fields first (usually 0x00 for empty)
-	_, consumed, err := DecodeTaggedFields(requestBody[offset:])
-	if err != nil {
-		// Don't fail - AdminClient might not always include tagged fields properly
-		// Just log and continue with topics parsing
-	} else {
-		offset += consumed
+	// The request header's empty tagged fields may still be in front of the body as one zero
+	// byte, which cannot start the topics array. Anything else is the topic count: parsing it
+	// as tagged fields succeeds by chance once enough topics follow.
+	if len(requestBody) > 0 && requestBody[0] == 0 {
+		offset++
 	}
 
-	// Topics (compact array) - Now correctly positioned after tagged fields
+	// Topics (compact array)
 	topicsCount, consumed, err := DecodeCompactArrayLength(requestBody[offset:])
 	if err != nil {
 		return nil, fmt.Errorf("CreateTopics v%d: decode topics compact array: %w", apiVersion, err)
