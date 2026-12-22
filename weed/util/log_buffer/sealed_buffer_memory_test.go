@@ -26,6 +26,10 @@ func TestSmallWindowsHoldLittleMemory(t *testing.T) {
 			}
 			readWindow(t, lb)
 		}
+		// the sealed slot keeps this array, whatever the capacity of its slice
+		if got := cap(lb.curSnap); got > minSnapshotSize {
+			t.Fatalf("snapshot of a window of %d bytes takes %d bytes", lb.pos, got)
+		}
 		window := append([]byte(nil), lb.buf[:lb.pos]...)
 		lb.ForceFlush()
 		sealed := lb.prevBuffers.buffers[PreviousBufferCount-1]
