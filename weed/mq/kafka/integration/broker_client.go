@@ -434,7 +434,7 @@ func (bc *BrokerClient) TopicExists(topicName string) (bool, error) {
 	})
 	if err != nil {
 		glog.V(1).Infof("[BrokerClient] TopicExists: ERROR for topic %s: %v", topicName, err)
-		return false, fmt.Errorf("failed to check topic existence: %v", err)
+		return false, fmt.Errorf("failed to check topic existence: %w", err)
 	}
 
 	glog.V(2).Infof("[BrokerClient] TopicExists: Topic %s exists=%v", topicName, resp.Exists)
