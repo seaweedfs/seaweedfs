@@ -247,6 +247,14 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		if wfs.shuttingDown.Load() {
 			return fuse.EIO
 		}
+		// A size other than zero keeps bytes of the remote object, which a
+		// later cache would otherwise install over the new size.
+		if size, ok := input.GetSize(); ok && size != 0 {
+			if err := fh.cacheRemoteOnlyEntry(cancel); err != nil {
+				glog.Errorf("setattr %v size=%v: %v", path, size, err)
+				return fuse.EIO
+			}
+		}
 		fh.entryLock.Lock()
 		defer fh.entryLock.Unlock()
 		// entry is the handle's shared LockedEntry.Entry. Async upload workers

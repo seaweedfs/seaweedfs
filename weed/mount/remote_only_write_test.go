@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,6 +79,30 @@ func TestWriteToRemoteOnlyFileKeepsTheBytesItLeavesAlone(t *testing.T) {
 			}
 			if peer.caches != 1 {
 				t.Fatalf("cached the remote object %d times, want once", peer.caches)
+			}
+		})
+	}
+}
+
+// With the writeback cache a truncate through a handle waits for the flush;
+// caching the object for a later write must not undo it.
+func TestTruncateOfRemoteOnlyFileHoldsThroughALaterWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size uint64
+		want string
+	}{
+		{"grown", 14, "012AB56789\x00\x00\x00\x00"},
+		{"cut", 6, "012AB5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, handle, peer := openRemoteOnlyFile(t)
+			w.option.WritebackCache = true
+			w.GetHandle(FileHandleId(handle)).writebackContentError = new(atomic.Bool)
+			resizeInlineFile(t, w, tc.size)
+			writeInlineFile(t, w, handle, 3, "AB")
+			if got := storedInlineFile(t, w, handle, peer.g6ConditionalPeer); string(got) != tc.want {
+				t.Fatalf("stored %q, want %q", got, tc.want)
 			}
 		})
 	}
