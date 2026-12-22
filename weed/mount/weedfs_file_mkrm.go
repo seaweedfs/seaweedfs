@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -472,7 +473,10 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	wfs.inodeToPath.RemovePath(entryFullPath, nil)
 
 	if isHardLink && markedInode != 0 {
-		last := event.GetEventNotification().GetOldEntry().GetHardLinkCounter() == 1
+		// Another client can have put another file at the name: its count says
+		// nothing about this one.
+		old := event.GetEventNotification().GetOldEntry()
+		last := old.GetHardLinkCounter() == 1 && bytes.Equal(old.GetHardLinkId(), entry.HardLinkId)
 		wfs.refreshOtherNames(ctx, markedInode, entry, event.GetTsNs(), entryFullPath, last)
 		// A name looked up meanwhile keeps the handle publishing as well.
 		if _, status := wfs.inodeToPath.GetPath(markedInode); status == fuse.OK {

@@ -690,6 +690,14 @@ func TestRemovedNameWhoseOtherNameAPeerTook(t *testing.T) {
 		for op, remove := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler){
 			"rename over": func(t *testing.T, wfs *WFS, fake *hardLinkFiler) { renameNewOver(t, wfs, fake, "tmp") },
 			"unlink":      func(t *testing.T, wfs *WFS, _ *hardLinkFiler) { unlinkInRoot(t, wfs, "tmp") },
+			// The count in the filer's answer is then that of another file.
+			"unlink of another link's last name": func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+				fake.mu.Lock()
+				fake.store(&filer_pb.Entry{Name: "tmp", HardLinkId: []byte("another"), HardLinkCounter: 1,
+					Attributes: &filer_pb.FuseAttributes{Inode: 60, FileMode: 0o600, Uid: 2000, Gid: 20, Crtime: 3, Mtime: 3, Ctime: 3}})
+				fake.mu.Unlock()
+				unlinkInRoot(t, wfs, "tmp")
+			},
 		} {
 			t.Run(fmt.Sprintf("%s, renamed %v", op, renamed), func(t *testing.T) {
 				wfs, fake, fh, inode := openLinkTestFile(t)
