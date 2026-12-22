@@ -1,6 +1,7 @@
 package S3Sink
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"mime"
@@ -86,7 +87,12 @@ func (s3sink *S3Sink) Initialize(configuration util.Configuration, prefix string
 	s3sink.s3DisableContentMD5Validation = configuration.GetBool(prefix + "s3_disable_content_md5_validation")
 	s3sink.s3ForcePathStyle = configuration.GetBool(prefix + "s3_force_path_style")
 	s3sink.uploaderMaxUploadParts = configuration.GetInt(prefix + "uploader_max_upload_parts")
-	s3sink.uploaderPartSizeMb = configuration.GetInt(prefix + "uploader_part_size")
+	// uploader_part_size is the other name of the key and, when set, wins
+	if s3sink.uploaderPartSizeMb = configuration.GetInt(prefix + "uploader_part_size"); s3sink.uploaderPartSizeMb == 0 {
+		s3sink.uploaderPartSizeMb = configuration.GetInt(prefix + "uploader_part_size_mb")
+	}
+	// the uploader fails every upload below its minimum, and S3 refuses parts above its maximum
+	s3sink.uploaderPartSizeMb = min(max(s3sink.uploaderPartSizeMb, int(s3manager.MinUploadPartSize>>20)), s3_constants.S3MaxPartSize>>20)
 	s3sink.uploaderConcurrency = configuration.GetInt(prefix + "uploader_concurrency")
 
 	glog.V(0).Infof("sink.s3.region: %v", s3sink.region)
@@ -186,15 +192,19 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 
 	// Create an uploader with the session and custom options
 	uploader := s3manager.NewUploaderWithClient(s3sink.conn, func(u *s3manager.Uploader) {
-		u.PartSize = int64(s3sink.uploaderPartSizeMb * 1024 * 1024)
+		u.PartSize = int64(s3sink.uploaderPartSizeMb) * 1024 * 1024
 		u.Concurrency = s3sink.uploaderConcurrency
 		u.MaxUploadParts = s3sink.uploaderMaxUploadParts
 	})
 
 	if s3sink.keepPartSize {
-		switch chunkCount := len(entry.Chunks); {
-		case chunkCount > 1:
-			if firstChunkSize := int64(entry.Chunks[0].Size); firstChunkSize > s3manager.MinUploadPartSize {
+		switch {
+		case len(entry.Chunks) > 1 || filer.HasChunkManifest(entry.Chunks):
+			firstChunk, err := s3sink.firstDataChunk(entry.Chunks[0])
+			if err != nil {
+				return fmt.Errorf("part size of %s: %w", key, err)
+			}
+			if firstChunkSize := int64(firstChunk.Size); firstChunkSize > s3manager.MinUploadPartSize {
 				uploader.PartSize = firstChunkSize
 			}
 		default:
@@ -238,6 +248,22 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 
 	return err
 
+}
+
+// firstDataChunk descends into chunk manifests: a manifest's size is the span
+// of all the chunks it lists, not the size of one.
+func (s3sink *S3Sink) firstDataChunk(chunk *filer_pb.FileChunk) (*filer_pb.FileChunk, error) {
+	for chunk.IsChunkManifest {
+		chunks, err := filer.ResolveOneChunkManifest(context.Background(), s3sink.filerSource.LookupFileId, chunk, nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(chunks) == 0 {
+			return nil, fmt.Errorf("empty chunk manifest %s", chunk.GetFileIdString())
+		}
+		chunk = chunks[0]
+	}
+	return chunk, nil
 }
 
 func (s3sink *S3Sink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
