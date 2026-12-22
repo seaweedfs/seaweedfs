@@ -1522,7 +1522,10 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 	// Collect all EC shards (NewEcVolume will load EC config from .vif into v.ECContext)
 	// Use MaxShardCount (32) to support custom EC ratios up to 32 total shards
 	tempShards := make([]string, erasure_coding.MaxShardCount)
-	v, found := vs.store.CollectEcShards(needle.VolumeId(req.VolumeId), tempShards)
+	v, found, err := vs.store.CollectEcShards(needle.VolumeId(req.VolumeId), tempShards)
+	if err != nil {
+		return nil, err
+	}
 	if !found {
 		return nil, fmt.Errorf("ec volume %d not found", req.VolumeId)
 	}

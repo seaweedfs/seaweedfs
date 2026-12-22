@@ -84,6 +84,9 @@ type EcVolume struct {
 	datFileSize int64
 	ExpireAtSec uint64     //ec volume destroy time, calculated from the ec volume was created
 	ECContext   *ECContext // EC encoding parameters
+	// layoutRecorded is false when no .vif config or bitrot sidecar was found
+	// and ECContext holds the build defaults.
+	layoutRecorded bool
 
 	// EncodeTsNs is the encode time (unix nanos) loaded from .vif; reads carry it
 	// so a shard from a different encode run is rejected. 0 for pre-upgrade volumes.
@@ -423,6 +426,7 @@ func newEcVolumeWith(diskType types.DiskType, dir string, dirIdx string, collect
 					ParityShards: ps,
 					BlockSize:    volumeInfo.EcShardConfig.GetBlockSize(),
 				}
+				ev.layoutRecorded = true
 				glog.V(1).Infof("Loaded EC config from VolumeInfo for volume %d: %s", vid, ev.ECContext.String())
 			}
 		} else {
@@ -444,6 +448,7 @@ func newEcVolumeWith(diskType types.DiskType, dir string, dirIdx string, collect
 					BlockSize:    cfg.GetBlockSize(),
 				}
 				ev.EncodeTsNs = cfg.GetEncodeTsNs()
+				ev.layoutRecorded = true
 				glog.V(0).Infof("ec volume %d: .vif records no EC config; took it from the bitrot sidecar: %s",
 					vid, ev.ECContext.String())
 			} else {
@@ -482,6 +487,7 @@ func newEcVolumeWith(diskType types.DiskType, dir string, dirIdx string, collect
 				BlockSize:    cfg.GetBlockSize(),
 			}
 			ev.EncodeTsNs = cfg.GetEncodeTsNs()
+			ev.layoutRecorded = true
 			glog.V(0).Infof("ec volume %d: .vif missing; took EC config from the bitrot sidecar: %s",
 				vid, ev.ECContext.String())
 		} else {
@@ -713,6 +719,39 @@ func (ev *EcVolume) ShardSize() uint64 {
 // is plausibly the encoding source before deleting the partial EC.
 func (ev *EcVolume) DatFileSize() int64 {
 	return ev.datFileSize
+}
+
+// LayoutRecorded reports whether the shard layout came from a .vif or bitrot
+// sidecar rather than the build defaults.
+func (ev *EcVolume) LayoutRecorded() bool {
+	return ev.layoutRecorded
+}
+
+// PreferRecordedLayout picks which of two EcVolumes of one volume id decides
+// how its shards are read. A recorded layout wins over the build defaults, and
+// two recorded layouts that disagree are refused: either one reads the other's
+// shards at the wrong offsets.
+func PreferRecordedLayout(current, candidate *EcVolume) (*EcVolume, error) {
+	if current == nil {
+		return candidate, nil
+	}
+	if !candidate.layoutRecorded {
+		return current, nil
+	}
+	if !current.layoutRecorded {
+		return candidate, nil
+	}
+	a, b := current.ECContext, candidate.ECContext
+	if a.DataShards != b.DataShards || a.ParityShards != b.ParityShards || a.BlockSize != b.BlockSize ||
+		(current.datFileSize > 0 && candidate.datFileSize > 0 && current.datFileSize != candidate.datFileSize) {
+		return nil, fmt.Errorf("ec volume %d: %s records %d+%d block size %d dat size %d, but %s records %d+%d block size %d dat size %d",
+			current.VolumeId, current.DataBaseFileName(), a.DataShards, a.ParityShards, a.BlockSize, current.datFileSize,
+			candidate.DataBaseFileName(), b.DataShards, b.ParityShards, b.BlockSize, candidate.datFileSize)
+	}
+	if current.datFileSize == 0 && candidate.datFileSize > 0 {
+		return candidate, nil
+	}
+	return current, nil
 }
 
 // encodedShardSize is the length every shard of this encode has, derived from

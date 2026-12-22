@@ -1,0 +1,89 @@
+package storage
+
+import (
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+func mountEcShardOnNewDisk(t *testing.T, vid needle.VolumeId, shardId int, shardSize int64, vif *volume_server_pb.VolumeInfo) *DiskLocation {
+	t.Helper()
+	dir := t.TempDir()
+	l := NewDiskLocation(dir, 10, util.MinFreeSpace{}, dir, types.HardDriveType, nil, stats.DefaultDiskIOProbeConfig())
+	t.Cleanup(l.Close)
+	base := erasure_coding.EcShardFileName("", dir, int(vid))
+	if vif != nil {
+		if err := volume_info.SaveVolumeInfo(base+".vif", vif); err != nil {
+			t.Fatalf("save .vif: %v", err)
+		}
+	}
+	writeSizedFile(t, base+".ecx", 0)
+	writeSizedFile(t, base+erasure_coding.ToExt(shardId), shardSize)
+	if _, err := l.LoadEcShard("", vid, erasure_coding.ShardId(shardId)); err != nil {
+		t.Fatalf("mount shard %d in %s: %v", shardId, dir, err)
+	}
+	return l
+}
+
+func uniformLayoutVif(datFileSize, blockSize int64) *volume_server_pb.VolumeInfo {
+	return &volume_server_pb.VolumeInfo{
+		Version:     uint32(needle.GetCurrentVersion()),
+		DatFileSize: datFileSize,
+		EcShardConfig: &volume_server_pb.EcShardConfig{
+			DataShards:   uint32(erasure_coding.DataShardsCount),
+			ParityShards: uint32(erasure_coding.ParityShardsCount),
+			BlockSize:    blockSize,
+		},
+	}
+}
+
+func TestCollectEcShardsTakesTheRecordedLayout(t *testing.T) {
+	const vid = needle.VolumeId(91)
+	datFileSize := int64(25*1024*1024 + 100)
+	blockSize := erasure_coding.UniformBlockSize(datFileSize, erasure_coding.DataShardsCount)
+
+	recorded := mountEcShardOnNewDisk(t, vid, 0, blockSize, uniformLayoutVif(datFileSize, blockSize))
+	defaulted := mountEcShardOnNewDisk(t, vid, 10, blockSize, nil)
+	want, _ := recorded.FindEcVolume(vid)
+	if other, _ := defaulted.FindEcVolume(vid); other.ECContext.BlockSize != 0 || other.LayoutRecorded() {
+		t.Fatalf("the disk without a .vif should mount on the defaults, got block size %d", other.ECContext.BlockSize)
+	}
+
+	for _, order := range [][]*DiskLocation{{recorded, defaulted}, {defaulted, recorded}} {
+		store := &Store{Locations: order}
+		names := make([]string, erasure_coding.MaxShardCount)
+		ev, found, err := store.CollectEcShards(vid, names)
+		if err != nil || !found {
+			t.Fatalf("CollectEcShards: found=%v err=%v", found, err)
+		}
+		if ev != want {
+			t.Fatalf("decode would read with block size %d, want the recorded %d", ev.ECContext.BlockSize, blockSize)
+		}
+		if ev.DatFileSize() != datFileSize {
+			t.Fatalf("dat size %d, want %d", ev.DatFileSize(), datFileSize)
+		}
+		if names[0] == "" || names[10] == "" {
+			t.Fatalf("shards from both disks should be collected: %q %q", names[0], names[10])
+		}
+	}
+}
+
+func TestCollectEcShardsRefusesDisagreeingLayouts(t *testing.T) {
+	const vid = needle.VolumeId(92)
+	datFileSize := int64(25*1024*1024 + 100)
+	blockSize := erasure_coding.UniformBlockSize(datFileSize, erasure_coding.DataShardsCount)
+
+	uniform := mountEcShardOnNewDisk(t, vid, 0, blockSize, uniformLayoutVif(datFileSize, blockSize))
+	legacy := mountEcShardOnNewDisk(t, vid, 10, blockSize, uniformLayoutVif(datFileSize, 0))
+
+	store := &Store{Locations: []*DiskLocation{uniform, legacy}}
+	if _, _, err := store.CollectEcShards(vid, make([]string, erasure_coding.MaxShardCount)); err == nil {
+		t.Fatal("disks recording different block sizes must not be decoded")
+	}
+}

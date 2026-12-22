@@ -601,13 +601,19 @@ func (s *Store) FindEcVolumeDiskIds(vid needle.VolumeId) []uint32 {
 	return ids
 }
 
-// shardFiles is a list of shard files, which is used to return the shard locations
-func (s *Store) CollectEcShards(vid needle.VolumeId, shardFileNames []string) (ecVolume *erasure_coding.EcVolume, found bool) {
+// CollectEcShards fills shardFileNames with the shards of vid on every disk and
+// returns the EcVolume whose layout the shards are read with; see
+// PreferRecordedLayout.
+func (s *Store) CollectEcShards(vid needle.VolumeId, shardFileNames []string) (ecVolume *erasure_coding.EcVolume, found bool, err error) {
 	for _, location := range s.Locations {
-		if s, foundShards := location.CollectEcShards(vid, shardFileNames); foundShards {
-			ecVolume = s
-			found = true
+		ev, foundShards := location.CollectEcShards(vid, shardFileNames)
+		if !foundShards {
+			continue
 		}
+		if ecVolume, err = erasure_coding.PreferRecordedLayout(ecVolume, ev); err != nil {
+			return nil, false, err
+		}
+		found = true
 	}
 	return
 }
