@@ -11609,7 +11609,8 @@ pub(crate) mod tests {
     /// forward and lands anyway, so the primary does not say the write was
     /// refused before append. A body over the replica's close threshold, which
     /// it answers without reading and closes the connection on, still brings
-    /// the 503 back. Mirrors Go's
+    /// the 503 back. A replica that fails the forward otherwise still makes it
+    /// a 500. Mirrors Go's
     /// TestPostHandlerAnswers503WhenAReplicaRefusesItsForward.
     #[tokio::test]
     async fn http_replicated_write_answers_503_when_a_replica_refuses_its_forward() {
@@ -11617,16 +11618,18 @@ pub(crate) mod tests {
         use tower::ServiceExt;
 
         const REPLICA_LIMIT: i64 = 4 << 20;
-        for (i, (body_len, over, status)) in [
-            (16usize, false, StatusCode::CREATED),
-            (16, true, StatusCode::SERVICE_UNAVAILABLE),
-            (1 << 20, false, StatusCode::CREATED),
-            (1 << 20, true, StatusCode::SERVICE_UNAVAILABLE),
+        for (i, (body_len, over, fail, status)) in [
+            (16usize, false, false, StatusCode::CREATED),
+            (16, true, false, StatusCode::SERVICE_UNAVAILABLE),
+            (1 << 20, false, false, StatusCode::CREATED),
+            (1 << 20, true, false, StatusCode::SERVICE_UNAVAILABLE),
+            (16, false, true, StatusCode::INTERNAL_SERVER_ERROR),
         ]
         .into_iter()
         .enumerate()
         {
-            let case = format!("{body_len} bytes, replica over its limit: {over}");
+            let case =
+                format!("{body_len} bytes, replica over its limit: {over}, replica fails: {fail}");
             let tmp = tempfile::TempDir::new().unwrap();
             let mut state = volume_test_state(&tmp);
             Arc::get_mut(&mut state).unwrap().self_url = "127.0.0.1:8080".to_string();
@@ -11661,16 +11664,15 @@ pub(crate) mod tests {
             let peer_before = peer_volume.dat_file_size().unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let peer_addr = listener.local_addr().unwrap();
-            let peer_server = tokio::spawn({
-                let peer = peer.clone();
-                async move {
-                    axum::serve(
-                        listener,
-                        super::super::volume_server::build_admin_router(peer),
-                    )
-                    .await
-                    .unwrap();
-                }
+            let peer_router = if fail {
+                axum::Router::new().fallback(|| async {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "replica disk failed")
+                })
+            } else {
+                super::super::volume_server::build_admin_router(peer.clone())
+            };
+            let peer_server = tokio::spawn(async move {
+                axum::serve(listener, peer_router).await.unwrap();
             });
             *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
 
@@ -11702,7 +11704,7 @@ pub(crate) mod tests {
             assert_eq!(response.status(), status, "{case}");
             assert_eq!(
                 response.headers().get(header::RETRY_AFTER).is_some(),
-                over,
+                status == StatusCode::SERVICE_UNAVAILABLE,
                 "{case}"
             );
             assert!(
@@ -11718,7 +11720,7 @@ pub(crate) mod tests {
             assert_eq!(stored.data, payload, "{case}: the local copy lands anyway");
             assert_eq!(
                 peer_volume.dat_file_size().unwrap() > peer_before,
-                !over,
+                status == StatusCode::CREATED,
                 "{case}"
             );
             assert_eq!(
