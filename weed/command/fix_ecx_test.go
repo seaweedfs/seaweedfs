@@ -330,3 +330,37 @@ func TestFixEcxFromShardsUniformLayout(t *testing.T) {
 		})
 	}
 }
+
+// TestFixEcxFromShardsInDirCollection: -collection=a must leave the EC volumes
+// of collection a_b alone.
+func TestFixEcxFromShardsInDirCollection(t *testing.T) {
+	oldCollection := *fixVolumeCollection
+	t.Cleanup(func() { *fixVolumeCollection = oldCollection })
+
+	dir := t.TempDir()
+	base, _, _, _ := buildAndEncodeTestEcVolume(t, dir, "a_b_7", 12, 200)
+	if err := os.Remove(base + ".ecx"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		collection string
+		rebuilt    bool
+	}{
+		{collection: "a"},
+		{collection: "a_b", rebuilt: true},
+	} {
+		*fixVolumeCollection = tc.collection
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !fixEcxFromShardsInDir(dir, files) {
+			t.Fatalf("-collection=%s failed", tc.collection)
+		}
+		_, err = os.Stat(base + ".ecx")
+		if rebuilt := err == nil; rebuilt != tc.rebuilt {
+			t.Errorf("-collection=%s: .ecx rebuilt = %v, want %v", tc.collection, rebuilt, tc.rebuilt)
+		}
+	}
+}

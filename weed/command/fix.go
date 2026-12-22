@@ -177,6 +177,15 @@ type volumeFile struct {
 	volumeId     int64
 }
 
+// splitVolumeFileName splits [collection_]id. A collection name may itself
+// hold underscores, so the id follows the last one.
+func splitVolumeFileName(baseFileName string) (collection, volumeIdStr string) {
+	if sepIndex := strings.LastIndex(baseFileName, "_"); sepIndex > 0 {
+		return baseFileName[:sepIndex], baseFileName[sepIndex+1:]
+	}
+	return "", baseFileName
+}
+
 // selectVolumeFile parses a [collection_]id<ext> file name. ok is false when
 // the name does not end in ext or the collection or volumeId filter (when
 // set) excludes it; the filter applies before the range check, so a file it
@@ -186,14 +195,11 @@ func selectVolumeFile(name, ext, collection string, volumeId int64) (vf volumeFi
 	if !strings.HasSuffix(name, ext) {
 		return vf, false, nil
 	}
-	if collection != "" && !strings.HasPrefix(name, collection+"_") {
-		return vf, false, nil
-	}
 	vf.baseFileName = name[:len(name)-len(ext)]
-	idStr := vf.baseFileName
-	if sepIndex := strings.LastIndex(vf.baseFileName, "_"); sepIndex > 0 {
-		vf.collection = vf.baseFileName[:sepIndex]
-		idStr = vf.baseFileName[sepIndex+1:]
+	var idStr string
+	vf.collection, idStr = splitVolumeFileName(vf.baseFileName)
+	if collection != "" && vf.collection != collection {
+		return vf, false, nil
 	}
 	id, err := strconv.ParseInt(idStr, 10, 64)
 	if err == nil && volumeId != 0 && volumeId != id {
@@ -218,16 +224,10 @@ func fixEcxFromShardsInDir(basePath string, files []fs.DirEntry) bool {
 		if !strings.HasSuffix(file.Name(), shard0Ext) {
 			continue
 		}
-		if *fixVolumeCollection != "" {
-			if !strings.HasPrefix(file.Name(), *fixVolumeCollection+"_") {
-				continue
-			}
-		}
 		baseFileName := file.Name()[:len(file.Name())-len(shard0Ext)]
-		collection, volumeIdStr := "", baseFileName
-		if sepIndex := strings.LastIndex(baseFileName, "_"); sepIndex > 0 {
-			collection = baseFileName[:sepIndex]
-			volumeIdStr = baseFileName[sepIndex+1:]
+		collection, volumeIdStr := splitVolumeFileName(baseFileName)
+		if *fixVolumeCollection != "" && collection != *fixVolumeCollection {
+			continue
 		}
 		volumeId, parseErr := strconv.ParseInt(volumeIdStr, 10, 64)
 		if parseErr != nil {
