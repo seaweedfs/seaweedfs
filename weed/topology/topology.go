@@ -106,12 +106,13 @@ type Topology struct {
 	dataNodeIndex     map[string]*DataNode
 	dataNodeIndexLock sync.RWMutex
 
-	maxVolumeIdFile           string
-	maxVolumeIdFileLock       sync.Mutex
-	lastPersistedMaxVolumeId  atomic.Uint32
-	lastPersistedTopologyId   atomic.Value
-	lastPersistedGrowthFrozen atomic.Bool
-	lastPersistedStartedAt    atomic.Int64
+	maxVolumeIdFile             string
+	maxVolumeIdFileLock         sync.Mutex
+	lastPersistedMaxVolumeId    atomic.Uint32
+	lastPersistedTopologyId     atomic.Value
+	lastPersistedGrowthFrozen   atomic.Bool
+	lastPersistedGrowthFrozenAt atomic.Int64
+	lastPersistedStartedAt      atomic.Int64
 
 	// growthFrozenState packs the freeze flag and its generation into one
 	// value: 0 = unfrozen, -1 = frozen without a recorded instant (entries
@@ -2491,6 +2492,7 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 	}
 	if cmd.GrowthFrozen != nil {
 		t.lastPersistedGrowthFrozen.Store(*cmd.GrowthFrozen)
+		t.lastPersistedGrowthFrozenAt.Store(cmd.GrowthFrozenAt)
 		t.SetGrowthFrozen(*cmd.GrowthFrozen, cmd.GrowthFrozenAt, 0)
 	}
 	t.lastPersistedStartedAt.Store(cmd.StartedAt)
@@ -2512,6 +2514,7 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	if t.lastPersistedMaxVolumeId.Load() >= uint32(vid) &&
 		t.lastPersistedTopologyId.Load() == topoId &&
 		t.lastPersistedGrowthFrozen.Load() == frozen &&
+		t.lastPersistedGrowthFrozenAt.Load() == frozenAt &&
 		t.lastPersistedStartedAt.Load() == startedAt {
 		return nil
 	}
@@ -2522,6 +2525,7 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 		t.lastPersistedMaxVolumeId.Store(uint32(vid))
 		t.lastPersistedTopologyId.Store(topoId)
 		t.lastPersistedGrowthFrozen.Store(frozen)
+		t.lastPersistedGrowthFrozenAt.Store(frozenAt)
 		t.lastPersistedStartedAt.Store(startedAt)
 		return nil
 	}
@@ -2560,6 +2564,7 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	t.lastPersistedMaxVolumeId.Store(uint32(vid))
 	t.lastPersistedTopologyId.Store(topoId)
 	t.lastPersistedGrowthFrozen.Store(frozen)
+	t.lastPersistedGrowthFrozenAt.Store(frozenAt)
 	t.lastPersistedStartedAt.Store(startedAt)
 	return nil
 }
