@@ -973,6 +973,53 @@ func TestSectionRefreshSweepsANameRecordedAtTheSnapshot(t *testing.T) {
 	}
 }
 
+// A listing can hold content newer than its snapshot. An event between the two,
+// for another name of the file, does not roll it back.
+func TestSectionRefreshFencesHardLinkContentAtItsCommit(t *testing.T) {
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/dir": true})
+	defer mc.Shutdown()
+	buildSectionedDir(t, mc, util.FullPath("/dir"), 1000, []string{"m"})
+
+	linked := func(name string, commitTsNs int64, size uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{
+			Name:            name,
+			CommitTsNs:      commitTsNs,
+			HardLinkId:      []byte{1, 2, 3, 4},
+			HardLinkCounter: 2,
+			Attributes:      &filer_pb.FuseAttributes{Crtime: 1, Mtime: commitTsNs, FileMode: 0100644, FileSize: size},
+		}
+	}
+	write := func(tsNs int64, size uint64) {
+		t.Helper()
+		if err := mc.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+			Directory:         "/dir",
+			EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: "x"}, NewEntry: linked("x", tsNs, size)},
+			TsNs:              tsNs,
+		}, SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Fatalf("write x at %d: %v", tsNs, err)
+		}
+	}
+	write(2000, 8)
+	if err := mc.enqueueAndWait(context.Background(), metadataApplyRequest{
+		kind:      metadataSectionRefresh,
+		buildPath: util.FullPath("/dir"),
+		refresh: &sectionRefresh{
+			hi:           "m",
+			entries:      []*filer.Entry{filer.FromPbEntry("/dir", linked("b", 6000, 99))},
+			snapshotTsNs: 5000,
+		},
+	}); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	write(5500, 55)
+	for _, name := range []string{"b", "x"} {
+		entry, _, err := mc.FindEntry(context.Background(), util.FullPath("/dir").Child(name))
+		if err != nil || entry.FileSize != 99 {
+			t.Errorf("%s is %+v (%v), want the listed content of size 99", name, entry, err)
+		}
+	}
+}
+
 // TestSectionRefreshParksHardLinkBlobContent checks that a stale snapshot
 // install of an uncached hard-link sibling keeps the name but parks the
 // group's shared blob content, rather than rolling every sibling back to

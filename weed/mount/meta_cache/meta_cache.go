@@ -1,6 +1,7 @@
 package meta_cache
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -568,7 +569,7 @@ func (mc *MetaCache) cacheLookupAnswerLocked(ctx context.Context, dirPath util.F
 	tsNs := answer.CommitTsNs
 	cached, findErr := mc.localStore.FindEntry(ctx, fp)
 	if findErr != nil && findErr != filer_pb.ErrNotFound {
-		return nil, 0, nil
+		return nil, 0, findErr
 	}
 	recordTsNs, tombstone, unversioned := mc.entryVersionRecordLocked(ctx, fp)
 	if findErr == nil && cached != nil && !isTtlExpired(cached) {
@@ -578,7 +579,12 @@ func (mc *MetaCache) cacheLookupAnswerLocked(ctx context.Context, dirPath util.F
 		// By its own version, not its listing's floor: a listing that claims a
 		// later position than the answer's and yet holds an older entry is
 		// wrong about this name, and the filer's answer is the better one.
-		if cachedTsNs := max(recordTsNs, cached.CommitTsNs); cachedTsNs >= tsNs {
+		cachedTsNs := cached.CommitTsNs
+		if !bytes.Equal(cached.HardLinkId, answer.HardLinkId) {
+			// Another file: what counts is when it got this name.
+			cachedTsNs = mc.ownCommitTsNsLocked(ctx, cached)
+		}
+		if cachedTsNs = max(recordTsNs, cachedTsNs); cachedTsNs >= tsNs {
 			mc.mapIdFromFilerToLocal(cached)
 			return cached, mc.entryVersionFloorLocked(fp, cachedTsNs), nil
 		}
@@ -591,6 +597,13 @@ func (mc *MetaCache) cacheLookupAnswerLocked(ctx context.Context, dirPath util.F
 	}
 	if mc.hardLinkVersionFloorLocked(ctx, answer.HardLinkId) > tsNs {
 		return nil, 0, nil
+	}
+	if cached != nil && !bytes.Equal(cached.HardLinkId, answer.HardLinkId) && mc.hardLinkVersionFloorLocked(ctx, cached.HardLinkId) > tsNs {
+		// The links counted for the file that was here are from after it lost
+		// this name: the insert must not count the name off again.
+		if err := mc.localStore.DeleteEntry(context.WithValue(ctx, "OP", "MV"), fp); err != nil {
+			return nil, 0, err
+		}
 	}
 	// A copy: the store rewrites the chunks of what it is given, and the
 	// lookup hands the answer on.
@@ -928,14 +941,29 @@ func (mc *MetaCache) entryVersionBlocksLocked(ctx context.Context, fp util.FullP
 		recordTsNs = 0
 	}
 	// A live entry reflects its own commit, even under an older listing floor.
-	if live && entry.CommitTsNs > recordTsNs {
-		recordTsNs = entry.CommitTsNs
+	if live {
+		recordTsNs = max(recordTsNs, mc.ownCommitTsNsLocked(ctx, entry))
 	}
 	floorTsNs := mc.entryVersionFloorLocked(fp, recordTsNs)
 	if removal && !tombstone {
 		return floorTsNs > tsNs
 	}
 	return floorTsNs >= tsNs
+}
+
+// ownCommitTsNsLocked is the commit stamp entry, as read from the store, had when
+// it was stored at its name. A hard-linked entry is read with the content its
+// names share, stamped by the last write through any of them, which says nothing
+// about this name; its own stamp is in the entry under that.
+func (mc *MetaCache) ownCommitTsNsLocked(ctx context.Context, entry *filer.Entry) int64 {
+	if len(entry.HardLinkId) == 0 {
+		return entry.CommitTsNs
+	}
+	own, err := mc.leveldbStore.FindEntry(ctx, entry.FullPath)
+	if err != nil {
+		return 0
+	}
+	return own.CommitTsNs
 }
 
 // entryExistsLocked reports whether fp has a live entry, applying the same TTL
@@ -1793,29 +1821,25 @@ func (mc *MetaCache) abortDirectoryBuildNow(dirPath util.FullPath) error {
 	return nil
 }
 
-// publishDirectoryBuild marks a built directory cached and stores the entries
-// the filer answered lookups with while it was being built, each through the
-// check CacheLookupAnswer makes: over the listing's floor and the replayed
-// events, an answer newer than what they left at its name replaces it. Both
-// under one hold of the lock: a lookup that finds the directory cached reads
-// its entry after the answers are in, and a lookup answered meanwhile finds
-// the directory either building or cached, and its answer kept either way.
-func (mc *MetaCache) publishDirectoryBuild(ctx context.Context, dirPath util.FullPath) {
-	var refused bool
+// publishDirectoryBuild stores the entries the filer answered lookups with
+// while a directory was being built, each through the check CacheLookupAnswer
+// makes: over the listing's floor and the replayed events, an answer newer than
+// what they left at its name replaces it. Then it marks the directory cached,
+// unless the store refused an answer. Both under one hold of the lock: a lookup
+// answered meanwhile finds the directory either building or cached, and its
+// answer kept either way.
+func (mc *MetaCache) publishDirectoryBuild(ctx context.Context, dirPath util.FullPath) error {
 	mc.Lock()
-	mc.markCachedFn(dirPath)
+	defer mc.Unlock()
 	answers := mc.buildLookupAnswers[dirPath]
 	delete(mc.buildLookupAnswers, dirPath)
 	for _, answer := range answers {
 		if _, _, err := mc.cacheLookupAnswerLocked(ctx, dirPath, answer); err != nil {
-			glog.V(1).Infof("cache the filer's answer for %s: %v", dirPath.Child(answer.Name), err)
-			refused = true
+			return err
 		}
 	}
-	mc.Unlock()
-	if refused && mc.dropListingFn != nil {
-		mc.dropListingFn(dirPath)
-	}
+	mc.markCachedFn(dirPath)
+	return nil
 }
 
 // purgeDirectoryChildrenNow runs in the apply loop, serialized with
@@ -1892,7 +1916,9 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		state.bufferedEvents[i] = applied
 	}
 
-	mc.publishDirectoryBuild(ctx, dirPath)
+	if err := mc.publishDirectoryBuild(ctx, dirPath); err != nil {
+		return err
+	}
 
 	// Re-invalidate every buffered event: each ran against a mid-build store,
 	// so a handle can hold older state than the completed directory. After

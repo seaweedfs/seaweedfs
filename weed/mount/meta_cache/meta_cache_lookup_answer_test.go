@@ -2,6 +2,7 @@ package meta_cache
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -149,5 +150,137 @@ func TestCacheLookupAnswerWaitsForABuildAndGoesWithItsAbort(t *testing.T) {
 	mc.RUnlock()
 	if waiting != 0 {
 		t.Fatalf("%d directories still hold answers", waiting)
+	}
+}
+
+// linkedAnswer is the filer's entry for one name of a hard-linked file.
+func linkedAnswer(name string, commitTsNs int64, size uint64, links int32) *filer_pb.Entry {
+	answer := lookupAnswer(name, commitTsNs, size, 7)
+	answer.HardLinkId, answer.HardLinkCounter = []byte{1, 2, 3, 4}, links
+	return answer
+}
+
+// newLeftHardLink returns a cache of /dir where a, b and c were names of one
+// file. A peer put another file at a at 20 and wrote the linked one through b
+// at 30, and only the answer to a lookup of b was seen here.
+func newLeftHardLink(t *testing.T) *MetaCache {
+	t.Helper()
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/dir": true})
+	t.Cleanup(mc.Shutdown)
+	for _, name := range []string{"a", "b", "c"} {
+		mc.CacheLookupAnswer(context.Background(), "/dir", linkedAnswer(name, 10, 100, 3))
+	}
+	mc.CacheLookupAnswer(context.Background(), "/dir", linkedAnswer("b", 30, 300, 2))
+	return mc
+}
+
+func wantLeftHardLink(t *testing.T, mc *MetaCache) {
+	t.Helper()
+	ctx := context.Background()
+	if a, _, err := mc.FindEntry(ctx, "/dir/a"); err != nil || a.FileSize != 200 || len(a.HardLinkId) != 0 {
+		t.Errorf("a is %+v (%v), want the file of size 200 put there at 20", a, err)
+	}
+	for _, name := range []string{"b", "c"} {
+		entry, _, err := mc.FindEntry(ctx, util.FullPath("/dir").Child(name))
+		if err != nil || entry.FileSize != 300 || entry.HardLinkCounter != 2 {
+			t.Errorf("%s is %+v (%v), want size 300 and 2 links", name, entry, err)
+		}
+	}
+}
+
+// The names of a hard-linked file read one record, the commit stamp in it
+// included. It says nothing about a name that has left the file, and the links
+// it counts are without that name already.
+func TestCacheLookupAnswerForANameThatLeftItsHardLink(t *testing.T) {
+	mc := newLeftHardLink(t)
+	if current, _ := mc.CacheLookupAnswer(context.Background(), "/dir", lookupAnswer("a", 20, 200, 8)); current != nil {
+		t.Fatalf("the lookup of a got back the file that left the name, size %d", current.FileSize)
+	}
+	wantLeftHardLink(t, mc)
+}
+
+// The same for the events of the peer's rename over a, which come after the
+// answer for b.
+func TestEventsForANameThatLeftItsHardLink(t *testing.T) {
+	mc := newLeftHardLink(t)
+	for _, event := range []*filer_pb.SubscribeMetadataResponse{
+		{Directory: "/dir", TsNs: 19, EventNotification: &filer_pb.EventNotification{OldEntry: linkedAnswer("a", 10, 100, 3)}},
+		{Directory: "/dir", TsNs: 20, EventNotification: &filer_pb.EventNotification{NewEntry: lookupAnswer("a", 20, 200, 8), NewParentPath: "/dir"}},
+	} {
+		if err := mc.ApplyMetadataResponse(context.Background(), event, SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Fatalf("event at %d: %v", event.TsNs, err)
+		}
+	}
+	wantLeftHardLink(t, mc)
+}
+
+// Where the shared record is from before the name left, the insert counts it off.
+func TestCacheLookupAnswerCountsANameOffItsHardLink(t *testing.T) {
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/dir": true})
+	defer mc.Shutdown()
+	ctx := context.Background()
+	for _, name := range []string{"a", "b", "c"} {
+		mc.CacheLookupAnswer(ctx, "/dir", linkedAnswer(name, 10, 100, 3))
+	}
+	mc.CacheLookupAnswer(ctx, "/dir", lookupAnswer("a", 20, 200, 8))
+	if b, _, err := mc.FindEntry(ctx, "/dir/b"); err != nil || b.FileSize != 100 || b.HardLinkCounter != 2 {
+		t.Errorf("b is %+v (%v), want size 100 and 2 links", b, err)
+	}
+}
+
+// A lookup of the same file does get the newer content back.
+func TestCacheLookupAnswerOlderThanTheHardLinksContent(t *testing.T) {
+	mc := newLeftHardLink(t)
+	current, _ := mc.CacheLookupAnswer(context.Background(), "/dir", linkedAnswer("c", 25, 250, 2))
+	if current == nil || current.FileSize != 300 {
+		t.Fatalf("the lookup of c got back %+v, want the content of size 300", current)
+	}
+}
+
+// The listing of a directory is not served when an answer newer than it could
+// not be stored: the build fails like one that cannot store its events.
+func TestBuildThatCannotStoreAnAnswerIsNotPublished(t *testing.T) {
+	mc, store, _, _ := newFullDiskMetaCache(t, "/")
+	defer mc.Shutdown()
+	ctx := context.Background()
+	if err := mc.BeginDirectoryBuild(ctx, "/dir"); err != nil {
+		t.Fatalf("begin build: %v", err)
+	}
+	if err := mc.InsertEntry(ctx, filer.FromPbEntry("/dir", lookupAnswer("f", 40, 100, 7)), 40); err != nil {
+		t.Fatalf("list f: %v", err)
+	}
+	mc.CacheLookupAnswer(ctx, "/dir", lookupAnswer("f", 60, 200, 8))
+	store.full.Store(true)
+	if err := mc.CompleteDirectoryBuild(ctx, "/dir", 50, nil); !errors.Is(err, errCacheDiskFull) {
+		t.Errorf("complete build: %v, want %v", err, errCacheDiskFull)
+	}
+	if mc.isCachedFn("/dir") {
+		t.Error("the directory is served from its listing")
+	}
+}
+
+// unreadableStore fails the read of one path.
+type unreadableStore struct {
+	filer.VirtualFilerStore
+	path util.FullPath
+}
+
+func (s *unreadableStore) FindEntry(ctx context.Context, fp util.FullPath) (*filer.Entry, error) {
+	if fp == s.path {
+		return nil, errCacheDiskFull
+	}
+	return s.VirtualFilerStore.FindEntry(ctx, fp)
+}
+
+// What the cache holds at the name cannot be read, so the answer is not stored
+// and the listing goes: a read that works again would serve the older entry.
+func TestCacheLookupAnswerOverAnUnreadableEntryDropsTheListing(t *testing.T) {
+	mc, _, dropped, _ := newFullDiskMetaCache(t, "/", "/dir")
+	defer mc.Shutdown()
+	mc.CacheLookupAnswer(context.Background(), "/dir", lookupAnswer("f", 40, 100, 7))
+	mc.localStore = &unreadableStore{VirtualFilerStore: mc.localStore, path: "/dir/f"}
+	mc.CacheLookupAnswer(context.Background(), "/dir", lookupAnswer("f", 60, 200, 8))
+	if got := dropped(); !sameDirs(got, []util.FullPath{"/dir"}) {
+		t.Errorf("dropped the listings of %v, want /dir", got)
 	}
 }
