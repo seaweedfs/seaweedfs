@@ -233,11 +233,12 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		return err
 	}
 	if len(oldPrefixes) > 0 {
-		for _, prefix := range oldPrefixes {
-			fc.DeleteLocationConf(prefix)
-		}
-		if err = saveFilerConf(commandEnv, fc); err != nil {
-			return fmt.Errorf("remove path rules under %s: %w", oldPrefix, err)
+		if err = updateFilerConf(commandEnv, func(fc *filer.FilerConf) {
+			for _, prefix := range oldPrefixes {
+				fc.DeleteLocationConf(prefix)
+			}
+		}); err != nil {
+			return fmt.Errorf("moved %s => %s, but remove its old path rules %s with fs.configure -delete: %w", source, target, strings.Join(oldPrefixes, " "), err)
 		}
 	}
 

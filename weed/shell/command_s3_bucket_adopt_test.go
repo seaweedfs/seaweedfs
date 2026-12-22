@@ -28,6 +28,8 @@ type bucketAdoptTestFilerServer struct {
 	ops      []string
 	renames  []*filer_pb.AtomicRenameEntryRequest
 	onRename func() error
+	saves    int
+	failSave int
 }
 
 func newBucketAdoptTestFilerServer(t *testing.T, rules ...*filer_pb.FilerConf_PathConf) *bucketAdoptTestFilerServer {
@@ -68,6 +70,9 @@ func (s *bucketAdoptTestFilerServer) CreateEntry(_ context.Context, req *filer_p
 func (s *bucketAdoptTestFilerServer) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.saves++; s.saves == s.failSave {
+		return nil, status.Error(codes.Unavailable, "save refused")
+	}
 	s.put(req.Directory, req.Entry)
 	s.ops = append(s.ops, "save "+s.ruleText())
 	return &filer_pb.UpdateEntryResponse{}, nil
@@ -262,4 +267,30 @@ func TestS3BucketAdoptFailedMove(t *testing.T) {
 		require.True(t, found)
 		assert.Equal(t, "mycol", bucketRule.Collection, "the moved part keeps its collection")
 	})
+}
+
+func TestS3BucketAdoptRemovesOldRulesFromCurrentConf(t *testing.T) {
+	s := newBucketAdoptTestFilerServer(t,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol"},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Ttl: "7d"},
+	)
+	s.onRename = func() error {
+		fc := s.savedConf()
+		fc.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/meanwhile/", ReadOnly: true})
+		var buf bytes.Buffer
+		require.NoError(t, fc.ToText(&buf))
+		s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{Name: filer.FilerConfName, Content: buf.Bytes()})
+		return nil
+	}
+	_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+	require.NoError(t, err)
+	assert.Equal(t, "/buckets/mydata/ /buckets/mydata/logs/ /meanwhile/", s.ruleText(), "a rule saved during the move stays")
+
+	s = newBucketAdoptTestFilerServer(t,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol"},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Ttl: "7d"},
+	)
+	s.failSave = 2
+	_, err = runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+	require.ErrorContains(t, err, "moved /mydata => /buckets/mydata, but remove its old path rules /mydata/ /mydata/logs/ with fs.configure -delete: ")
 }
