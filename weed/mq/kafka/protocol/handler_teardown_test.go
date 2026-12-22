@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -18,6 +19,8 @@ type unreadConn struct {
 	writing chan struct{}
 	done    chan struct{}
 	once    sync.Once
+	// badDeadline records a deadline outside (now, now+WriteTimeout].
+	badDeadline atomic.Bool
 }
 
 func (c *unreadConn) Read(p []byte) (int, error) {
@@ -37,12 +40,18 @@ func (c *unreadConn) Write(p []byte) (int, error) {
 }
 
 // SetWriteDeadline brings a deadline within the WriteTimeout in, so the test does not
-// wait it out. A zero or later deadline is kept and leaves the write blocked.
+// wait it out. A zero deadline is kept and leaves the write blocked; any other one
+// outside the WriteTimeout is kept and recorded.
 func (c *unreadConn) SetWriteDeadline(t time.Time) error {
-	if t.IsZero() || t.After(time.Now().Add(DefaultTimeoutConfig().WriteTimeout)) {
+	now := time.Now()
+	if t.IsZero() {
 		return c.Conn.SetWriteDeadline(t)
 	}
-	return c.Conn.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+	if !t.After(now) || t.After(now.Add(DefaultTimeoutConfig().WriteTimeout)) {
+		c.badDeadline.Store(true)
+		return c.Conn.SetWriteDeadline(t)
+	}
+	return c.Conn.SetWriteDeadline(now.Add(50 * time.Millisecond))
 }
 
 func TestHandleConnReturnsWhileAResponseWriteIsBlocked(t *testing.T) {
@@ -64,6 +73,9 @@ func TestHandleConnReturnsWhileAResponseWriteIsBlocked(t *testing.T) {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("HandleConn: %v", err)
+		}
+		if conn.badDeadline.Load() {
+			t.Fatal("the teardown write deadline is outside (now, now+WriteTimeout]")
 		}
 	case <-time.After(5 * time.Second):
 		close(conn.done)
