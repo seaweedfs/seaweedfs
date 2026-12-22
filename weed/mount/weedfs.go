@@ -1343,7 +1343,8 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// call by path reaches the file that has the name now, or none. A removed
 	// name of a hard-linked file goes too: a flush or an open here may have
 	// moved the inode off it before this event, which then detaches nothing.
-	if detached || (invalidation.Deleted && len(invalidation.LiveHardLinkId) > 0) {
+	if detached || (invalidation.Deleted && len(invalidation.LiveHardLinkId) > 0) ||
+		(invalidation.RenamedTo != "" && len(invalidation.HardLinkId) > 0) {
 		wfs.invalidateKernelEntry(invalidation.Path)
 	}
 }
