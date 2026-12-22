@@ -97,13 +97,13 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 // hardLinkId names goes to: the one stored with it, which all names of a file
 // share. Another hard-linked file may store the same number: while that one is
 // open here, the names go to a number derived from the file's own link id, and
-// keep going there while the table holds it.
+// keep going there while the table holds it or a handle on it is still draining.
 func (wfs *WFS) hardLinkInode(inode uint64, hardLinkId []byte) uint64 {
 	if len(hardLinkId) == 0 {
 		return inode
 	}
 	own := linkIdInode(hardLinkId)
-	if wfs.inodeToPath.HasInode(own) {
+	if _, open := wfs.fhMap.FindFileHandle(own); open || wfs.inodeToPath.HasInode(own) {
 		return own
 	}
 	fh, open := wfs.fhMap.FindFileHandle(inode)

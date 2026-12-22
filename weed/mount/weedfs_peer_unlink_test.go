@@ -519,6 +519,28 @@ func TestHardLinkWithTheInodeNumberOfAnOpenFile(t *testing.T) {
 	}
 }
 
+// The kernel forgets the link id's inode while a handle on it still drains, as
+// after a close with -writebackCache: a lookup finds the inode that handle has,
+// so an open waits for its flush.
+func TestHardLinkKeepsTheInodeOfADrainingHandle(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.openMtimeCache = map[uint64][2]int64{}
+	linkInRoot(t, wfs, inode, "final")
+	fake.mu.Lock()
+	fake.store(&filer_pb.Entry{Name: "other", HardLinkId: []byte("another file's link"), HardLinkCounter: 2,
+		Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600, Uid: 2000, Gid: 20, Crtime: 2, Mtime: 2, Ctime: 2}})
+	fake.mu.Unlock()
+	own := lookupInRoot(t, wfs, "other")
+	if _, code := openInode(t, wfs, own, uint32(os.O_WRONLY)); code != fuse.OK {
+		t.Fatalf("open: %v", code)
+	}
+	wfs.ReleaseHandle(fh.fh)
+	wfs.inodeToPath.Forget(own, 1, nil, nil)
+	if got := lookupInRoot(t, wfs, "other"); got != own {
+		t.Fatalf("the name has inode %d, its handle %d", got, own)
+	}
+}
+
 // Removing one name of a hard link kept off an open file's inode number brings
 // its other names the new link count, not the open file's.
 func TestUnlinkOfAHardLinkOnItsLinkIdInode(t *testing.T) {
