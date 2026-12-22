@@ -148,6 +148,9 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 	var oldPrefixes []string
 	var newRules []*filer_pb.FilerConf_PathConf
 	for _, rule := range fc.ToProto().Locations {
+		if rule.LocationPrefix == string(source) {
+			fmt.Fprintf(writer, "path rule %s stays: without a trailing slash it also matches other paths starting with %s\n", rule.LocationPrefix, source)
+		}
 		if !strings.HasPrefix(rule.LocationPrefix, oldPrefix) {
 			continue
 		}

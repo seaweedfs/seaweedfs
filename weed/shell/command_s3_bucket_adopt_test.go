@@ -340,3 +340,19 @@ func TestS3BucketAdoptReportsSettingsFromRulesAbove(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, out, "other path rules change")
 }
+
+func TestS3BucketAdoptKeepsRuleWithoutTrailingSlash(t *testing.T) {
+	s := newBucketAdoptTestFilerServer(t,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata", Collection: "mycol"},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs", Ttl: "7d"},
+	)
+	out, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+	require.NoError(t, err)
+	assert.Contains(t, out, "path rule /mydata stays: without a trailing slash it also matches other paths starting with /mydata\n")
+	assert.Contains(t, out, "move path rule /mydata/logs => /buckets/mydata/logs\n")
+	assert.NotContains(t, out, "will delete collection", "the rule that stays still writes to mycol")
+	assert.Equal(t, "/buckets/mydata/ /buckets/mydata/logs /mydata", s.ruleText())
+	bucketRule, found := s.savedConf().GetLocationConf("/buckets/mydata/")
+	require.True(t, found)
+	assert.Equal(t, "mycol", bucketRule.Collection)
+}
