@@ -1225,7 +1225,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 
 	// If PartNumber is specified, turn the request into a ranged read of that part
 	if partNumber := requestedPartNumber(r); partNumber > 0 {
-		startOffset, endOffset, errCode := s3a.partByteRange(w, r, objectEntryForSSE, partNumber)
+		startOffset, endOffset, errCode := s3a.partByteRange(w, objectEntryForSSE, partNumber)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
@@ -2982,7 +2982,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 
 	// A partNumber HEAD is a ranged HEAD of that part: report the part's size and range
 	if partNumber := requestedPartNumber(r); partNumber > 0 {
-		startOffset, endOffset, errCode := s3a.partByteRange(w, r, objectEntryForSSE, partNumber)
+		startOffset, endOffset, errCode := s3a.partByteRange(w, objectEntryForSSE, partNumber)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
@@ -3644,11 +3644,10 @@ func rangeWithPartNumber(r *http.Request) bool {
 	return r.Header.Get("Range") != "" && requestedPartNumber(r) > 0
 }
 
-// partByteRange resolves the inclusive byte range a partNumber request reads,
-// narrowed by a client Range within the part, and sets the parts count header.
-// An empty object has no bytes to read: the range ends before it starts.
-// The object ETag is kept as is, matching AWS.
-func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, partNumber int) (startOffset, endOffset int64, errCode s3err.ErrorCode) {
+// partByteRange resolves the inclusive byte range a partNumber request reads
+// and sets the parts count header. An empty object has no bytes to read: the
+// range ends before it starts. The object ETag is kept as is, matching AWS.
+func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, entry *filer_pb.Entry, partNumber int) (startOffset, endOffset int64, errCode s3err.ErrorCode) {
 	// Part numbers need not be consecutive, so an object that records its part
 	// boundaries is asked for the part itself rather than for a count.
 	partsCount, partInfo, hasBoundaries := s3a.getMultipartInfo(entry, partNumber)
@@ -3682,16 +3681,6 @@ func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, r *http.Request, en
 		}
 		partChunk := entry.Chunks[chunkIndex]
 		startOffset, endOffset = partChunk.Offset, partChunk.Offset+int64(partChunk.Size)-1
-	}
-
-	// S3 allows both partNumber and Range together, where Range applies within the selected part
-	if clientRangeHeader := r.Header.Get("Range"); clientRangeHeader != "" {
-		adjustedStart, adjustedEnd, rangeErr := adjustRangeForPart(startOffset, endOffset, clientRangeHeader)
-		if rangeErr != nil {
-			glog.Warningf("partByteRange: invalid Range for part %d: %v", partNumber, rangeErr)
-			return 0, 0, s3err.ErrInvalidRange
-		}
-		startOffset, endOffset = adjustedStart, adjustedEnd
 	}
 
 	return startOffset, endOffset, s3err.ErrNone
