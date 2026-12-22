@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
@@ -193,5 +194,35 @@ func TestScopeWormRefusesObjectLockedVersion(t *testing.T) {
 				t.Errorf("unscoped check = %v", err)
 			}
 		})
+	}
+}
+
+func TestScopeWormRefusesDirectoryHoldingObjectLockedVersion(t *testing.T) {
+	for _, tc := range objectLockCases() {
+		for _, op := range []struct {
+			name string
+			run  func(context.Context, *FilerServer) error
+		}{
+			{name: "recursive delete", run: func(ctx context.Context, fs *FilerServer) error {
+				_, err := fs.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/test-buckets/b", Name: "k.versions", IsRecursive: true, IsDeleteData: true})
+				return err
+			}},
+			{name: "rename", run: func(ctx context.Context, fs *FilerServer) error {
+				_, err := fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/test-buckets/b", OldName: "k.versions", NewDirectory: "/test-buckets/b", NewName: "moved.versions"})
+				return err
+			}},
+		} {
+			t.Run(tc.name+" "+op.name, func(t *testing.T) {
+				server, store := newObjectLockServer(t, tc.lock)
+
+				err := op.run(withScopeKeepOnly(context.Background()), server)
+				if refused := status.Code(err) == codes.PermissionDenied; refused != tc.locked || err != nil && !refused {
+					t.Fatalf("scoped %s = %v, locked %v", op.name, err, tc.locked)
+				}
+				if _, err := store.FindEntry(context.Background(), lockedVersionPath); tc.locked != (err == nil) {
+					t.Errorf("version after scoped %s: %v", op.name, err)
+				}
+			})
+		}
 	}
 }
