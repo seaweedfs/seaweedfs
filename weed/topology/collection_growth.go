@@ -143,6 +143,18 @@ func inCollections(collections []*Collection, vid needle.VolumeId) bool {
 	return false
 }
 
+// GrowRequestLayout returns the layout a queued grow request is for. A request
+// whose assign saw a collection a delete has fenced since is fenced too: it
+// gets that collection's own layout, nil once gone, to release its claim, and
+// does not publish the name again.
+func (t *Topology) GrowRequestLayout(option *VolumeGrowOption) (vl *VolumeLayout, fenced bool) {
+	if c := option.collection; c != nil && c.isDeleting() {
+		vl, _ = c.GetVolumeLayout(option.ReplicaPlacement, option.Ttl, option.DiskType)
+		return vl, true
+	}
+	return t.GetVolumeLayout(option.Collection, option.ReplicaPlacement, option.Ttl, option.DiskType), false
+}
+
 func (c *Collection) unlockForGrowth() {
 	c.growth.lock.RUnlock()
 }

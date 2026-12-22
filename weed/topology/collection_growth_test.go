@@ -445,3 +445,23 @@ func TestPickFromADeletedLayoutGrowsNothingInItsSuccessor(t *testing.T) {
 		t.Errorf("a pick from the deleted layout asked to grow the collection recreated under its name: shouldGrow=%v bound=%v", shouldGrow, option.collection != nil)
 	}
 }
+
+func TestGrowQueuedBeforeADeleteKeepsItsNameUnpublished(t *testing.T) {
+	topo := NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	option := &VolumeGrowOption{Collection: "bucket", ReplicaPlacement: rp, Ttl: needle.EMPTY_TTL, DiskType: types.HardDriveType}
+	vl := topo.GetVolumeLayout("bucket", rp, needle.EMPTY_TTL, types.HardDriveType)
+	topo.PickForWrite(1, option, vl, 0)
+
+	_, finish, _ := topo.FenceGrowth("bucket")
+	if got, fenced := topo.GrowRequestLayout(option); !fenced || got != vl {
+		t.Errorf("a grow dequeued while the delete runs: fenced=%v, own layout=%v", fenced, got == vl)
+	}
+	finish(true)
+	if _, fenced := topo.GrowRequestLayout(option); !fenced {
+		t.Error("a grow dequeued after the delete is not fenced")
+	}
+	if _, found := topo.FindCollection("bucket"); found {
+		t.Error("a grow dequeued after the delete published the collection again")
+	}
+}

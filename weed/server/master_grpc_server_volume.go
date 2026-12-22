@@ -185,7 +185,13 @@ func (ms *MasterServer) ProcessGrowRequest() {
 			}
 
 			option := req.Option
-			vl := ms.Topo.GetVolumeLayout(option.Collection, option.ReplicaPlacement, option.Ttl, option.DiskType)
+			vl, fenced := ms.Topo.GrowRequestLayout(option)
+			if fenced {
+				if vl != nil {
+					vl.DoneGrowRequest()
+				}
+				continue
+			}
 
 			if !ms.Topo.IsLeader() {
 				//discard buffered requests
