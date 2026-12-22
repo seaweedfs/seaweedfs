@@ -625,12 +625,14 @@ func TestInsertEntryListsTheNameAgainAfterItsListChangeWasLost(t *testing.T) {
 // and unlisting the name. The create found the name listed and added none.
 func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		recreate bool
-		want     []string
+		name      string
+		recreate  bool
+		failCheck bool
+		want      []string
 	}{
 		{name: "deleted", want: []string{}},
 		{name: "recreated meanwhile", recreate: true, want: []string{"file"}},
+		{name: "check failed", failCheck: true, want: []string{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, dir := newTestStore(t)
@@ -641,6 +643,11 @@ func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
 					insertTestEntry(t, store, path, time.Now(), 0)
 				}
 			}})
+			if tc.failCheck {
+				failing := &failingCommands{name: "exists"}
+				failing.left.Store(1)
+				store.Client.AddHook(failing)
+			}
 
 			if err := store.DeleteEntry(context.Background(), path); err != nil {
 				t.Fatalf("DeleteEntry: %v", err)

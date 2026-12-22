@@ -179,10 +179,11 @@ func (store *UniversalRedis3Store) DeleteEntry(ctx context.Context, fullpath uti
 
 	if name != "" {
 		// A create of this path may have run since the Del and listed the name
-		// already, so a value present under the lock keeps its name.
+		// already, so a value present under the lock keeps its name. So does a
+		// failed check: the value is gone, and a listing drops a name without one.
 		recreated := func() (bool, error) {
 			exists, err := store.existsOnMaster(ctx, store.getKey(string(fullpath)))
-			return exists != 0, err
+			return err != nil || exists != 0, nil
 		}
 		if err = removeChild(ctx, store, store.getKey(genDirectoryListKey(dir)), name, recreated); err != nil {
 			return fmt.Errorf("DeleteEntry %s in parent dir: %v", fullpath, err)
