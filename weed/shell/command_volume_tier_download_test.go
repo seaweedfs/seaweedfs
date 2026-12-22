@@ -451,13 +451,22 @@ func (s *remountTestServer) VolumeMount(context.Context, *volume_server_pb.Volum
 }
 
 func TestTierDownloadFailsWhenTheVolumeServerIsUnreachable(t *testing.T) {
-	// a port that was just freed, so the dial is refused
+	// a server that hangs up before the gRPC handshake, on a port nobody else can take
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
+	defer lis.Close()
+	go func() {
+		for {
+			conn, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
 	port := lis.Addr().(*net.TCPAddr).Port
-	lis.Close()
 
 	dial := grpc.WithTransportCredentials(insecure.NewCredentials())
 	err = downloadDatFromRemoteTier(dial, io.Discard, needle.VolumeId(7), "c", pb.NewServerAddress("127.0.0.1", port, port), false, 0)
