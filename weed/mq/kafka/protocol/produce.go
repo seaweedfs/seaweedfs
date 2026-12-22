@@ -120,7 +120,7 @@ func (h *Handler) handleProduceV0V1(ctx context.Context, correlationID uint32, a
 
 			var errorCode uint16 = 0
 			var baseOffset int64 = 0
-			currentTime := time.Now().UnixNano()
+			currentTime := time.Now().UnixMilli()
 
 			if !topicExists {
 				errorCode = 3 // UNKNOWN_TOPIC_OR_PARTITION
@@ -692,7 +692,7 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 			// Process the record set and store in ledger
 			var errorCode uint16 = 0
 			var baseOffset int64 = 0
-			currentTime := time.Now().UnixNano()
+			currentTime := time.Now().UnixMilli()
 
 			// Check if topic exists, auto-creating if needed. ensureTopicExists
 			// tolerates a transient TopicExists false-negative for a topic that
@@ -767,7 +767,7 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 			binary.BigEndian.PutUint64(baseOffsetBytes, uint64(baseOffset))
 			response = append(response, baseOffsetBytes...)
 
-			// log_append_time (8 bytes) - v2+ field (actual timestamp, not -1)
+			// log_append_time (8 bytes) - v2+ field, in milliseconds (actual timestamp, not -1)
 			if apiVersion >= 2 {
 				logAppendTimeBytes := make([]byte, 8)
 				binary.BigEndian.PutUint64(logAppendTimeBytes, uint64(currentTime))
