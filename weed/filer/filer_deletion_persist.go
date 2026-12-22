@@ -740,17 +740,11 @@ func (f *Filer) recoverForeignDeletionLedgers(key string) (ids, fsyncIds []strin
 		curIds, curFsyncIds, curGen, curParts, rerr := f.readDeletionLedger(src)
 		if rerr != nil || curGen != claim.gen || curParts != claim.parts || !sameStringSet(curIds, claim.ids) {
 			if rerr == nil {
-				for _, id := range curIds {
-					if !containsId(ids, id) {
-						ids = append(ids, id)
-						mergedMore = true
-					}
-				}
-				for _, id := range curFsyncIds {
-					if !containsId(fsyncIds, id) {
-						fsyncIds = append(fsyncIds, id)
-						mergedMore = true
-					}
+				before := len(ids) + len(fsyncIds)
+				ids = appendMissingIds(ids, curIds)
+				fsyncIds = appendMissingIds(fsyncIds, curFsyncIds)
+				if len(ids)+len(fsyncIds) > before {
+					mergedMore = true
 				}
 			}
 			glog.V(0).Infof("deletion ledger %s changed while claiming; leaving it for its owner", src)
@@ -771,13 +765,20 @@ func (f *Filer) recoverForeignDeletionLedgers(key string) (ids, fsyncIds []strin
 	return ids, fsyncIds, nil
 }
 
-func containsId(ids []string, id string) bool {
-	for _, s := range ids {
-		if s == id {
-			return true
+// appendMissingIds appends the ids of more that ids does not have. Both can be
+// the ledger of a busy filer, with millions of ids.
+func appendMissingIds(ids, more []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		seen[id] = struct{}{}
+	}
+	for _, id := range more {
+		if _, found := seen[id]; !found {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
 		}
 	}
-	return false
+	return ids
 }
 
 type ledgerClaim struct {
