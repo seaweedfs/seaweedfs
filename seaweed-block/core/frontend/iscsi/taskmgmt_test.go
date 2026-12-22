@@ -124,3 +124,48 @@ func TestTaskManagementResponseFollowsTheWriteAheadOfIt(t *testing.T) {
 		t.Errorf("backend writes=%d want 1", n)
 	}
 }
+
+// A reset from one session leaves a write of another session to complete.
+func TestTaskManagementLeavesOtherSessionsAlone(t *testing.T) {
+	tg, addr, rec := startP2Target(t)
+	defer tg.Close()
+	writer := dialAndLogin(t, addr)
+	defer writer.logout(t)
+	resetter := dialAndLogin(t, addr)
+	defer resetter.logout(t)
+
+	write := &iscsi.PDU{}
+	write.SetOpcode(iscsi.OpSCSICmd)
+	write.SetOpSpecific1(iscsi.FlagF | iscsi.FlagW)
+	write.SetInitiatorTaskTag(10)
+	write.SetExpectedDataTransferLength(512)
+	write.SetCmdSN(writer.cmdSN)
+	writer.cmdSN++
+	write.SetCDB(writeCDB10(0, 1))
+	if err := iscsi.WritePDU(writer.conn, write); err != nil {
+		t.Fatal(err)
+	}
+	r2t := readPDU(t, writer, iscsi.OpR2T)
+
+	sendTaskMgmt(t, resetter, iscsi.TMFLogicalUnitReset, 0, 11, 0xffffffff)
+	if resp := readPDU(t, resetter, iscsi.OpSCSITaskResp); resp.BHS[2] != iscsi.TMFRespComplete {
+		t.Fatalf("reset response=%d want %d", resp.BHS[2], iscsi.TMFRespComplete)
+	}
+
+	out := &iscsi.PDU{}
+	out.SetOpcode(iscsi.OpSCSIDataOut)
+	out.SetOpSpecific1(iscsi.FlagF)
+	out.SetInitiatorTaskTag(10)
+	out.SetTargetTransferTag(r2t.TargetTransferTag())
+	out.DataSegment = make([]byte, 512)
+	if err := iscsi.WritePDU(writer.conn, out); err != nil {
+		t.Fatal(err)
+	}
+	done := readPDU(t, writer, iscsi.OpSCSIResp)
+	if done.InitiatorTaskTag() != 10 || done.SCSIStatusByte() != iscsi.StatusGood {
+		t.Fatalf("write response: ITT=%d status=0x%02x", done.InitiatorTaskTag(), done.SCSIStatusByte())
+	}
+	if n := rec.WriteCount(); n != 1 {
+		t.Errorf("backend writes=%d want 1", n)
+	}
+}
