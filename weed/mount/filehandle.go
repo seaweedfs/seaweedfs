@@ -294,10 +294,11 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 			}
 		}
 		e.Attributes, e.Extended, e.Content, e.Chunks = final.Attributes, final.Extended, final.Content, final.Chunks
-		// The merge published the stored link count, which a peer's link or
-		// unlink moved; kept as it was, the next flush would store the old one.
-		if bytes.Equal(e.HardLinkId, merged.HardLinkId) {
-			e.HardLinkCounter = merged.HardLinkCounter
+		// The merge published the stored link id and count, which a peer's
+		// link or unlink moved; kept as they were, the next flush would store
+		// the old ones.
+		if len(e.HardLinkId) == 0 || bytes.Equal(e.HardLinkId, merged.HardLinkId) {
+			e.HardLinkId, e.HardLinkCounter = merged.HardLinkId, merged.HardLinkCounter
 		}
 		err := fh.entryChunkGroup.SetChunks(final.Chunks)
 		if err != nil {
