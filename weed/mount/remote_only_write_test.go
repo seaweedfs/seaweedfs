@@ -369,3 +369,23 @@ func TestRebaseOrdersTheNextWriteAfterThePeersChunks(t *testing.T) {
 		t.Fatalf("the next write ordered at %d, below the peer's chunk at %d", ts, ahead)
 	}
 }
+
+// Setting the size an encrypted object already has changes nothing; the
+// cache through the handle showed the encryption only after the request
+// passed that check, and the resize refused it.
+func TestSameSizeSetAttrAcceptsAnObjectTheCacheShowsEncrypted(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	peer.mu.Lock()
+	peer.sseType = filer_pb.SSEType_SSE_S3
+	peer.mu.Unlock()
+	resizeInlineFile(t, w, uint64(len(inlineTestContent)))
+	fh := w.GetHandle(FileHandleId(handle))
+	if fh.dirtyContent || fh.dirtyPages.HasWrites() {
+		t.Fatal("a same-size set marked the encrypted object's content changed")
+	}
+	in := &fuse.SetAttrIn{}
+	in.NodeId, in.Valid, in.Size = 42, fuse.FATTR_SIZE, 6
+	if code := w.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.ENOTSUP {
+		t.Fatalf("cut an encrypted object: %v, want ENOTSUP", code)
+	}
+}

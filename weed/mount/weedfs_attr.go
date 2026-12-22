@@ -251,7 +251,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			// Deferred ahead of the unlocks below so it runs after them: the
 			// flush takes these locks itself.
 			defer func() {
-				if code == fuse.OK && (quotaCut != nil || !wfs.option.WritebackCache || wfs.option.NfsExport) {
+				if _, ok := input.GetSize(); ok && code == fuse.OK && (quotaCut != nil || !wfs.option.WritebackCache || wfs.option.NfsExport) {
 					code = wfs.doFlush(withOverQuotaCut(context.Background(), quotaCut), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
 				}
 			}()
@@ -280,6 +280,11 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		fh.entry.Lock()
 		defer fh.entry.Unlock()
 		entry = fh.entry.Entry
+		// The cache may show the object encrypted at the size asked for:
+		// nothing to change, as when that showed before it.
+		if size, ok := input.GetSize(); ok && size != 0 && isSSEAtSize(nil, entry, size) {
+			input.Valid &^= fuse.FATTR_SIZE
+		}
 	}
 
 	wormEnforced, _ := wfs.wormEnforcedForEntry(path, entry)
