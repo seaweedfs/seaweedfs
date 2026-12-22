@@ -76,12 +76,8 @@ func (c *Collection) GetVolumeLayout(rp *super_block.ReplicaPlacement, ttl *need
 }
 
 func (c *Collection) hasLayout(vl *VolumeLayout) bool {
-	for _, l := range c.storageType2VolumeLayout.Items() {
-		if l == vl {
-			return true
-		}
-	}
-	return false
+	l, found := c.GetVolumeLayout(vl.rp, vl.ttl, vl.diskType)
+	return found && l == vl
 }
 
 func (c *Collection) GetAllVolumeLayouts() []*VolumeLayout {
