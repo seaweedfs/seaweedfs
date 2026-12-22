@@ -325,3 +325,18 @@ func TestS3BucketAdoptRemovesOldRulesFromCurrentConf(t *testing.T) {
 	_, err = runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
 	require.ErrorContains(t, err, "moved /mydata => /buckets/mydata, but remove its old path rules /mydata/ /mydata/logs/ with fs.configure -delete: ")
 }
+
+func TestS3BucketAdoptReportsSettingsFromRulesAbove(t *testing.T) {
+	s := newBucketAdoptTestFilerServer(t,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/", Ttl: "7d", VolumeGrowthCount: 2},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol", VolumeGrowthCount: 3},
+	)
+	out, err := runBucketAdopt(t, s, "-dir", "/mydata")
+	require.NoError(t, err)
+	assert.Contains(t, out, `other path rules change new writes to the bucket: ttl "" => "7d"`+"\n")
+
+	s = newBucketAdoptTestFilerServer(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Ttl: "7d"})
+	out, err = runBucketAdopt(t, s, "-dir", "/mydata", "-collection", "mycol")
+	require.NoError(t, err)
+	assert.NotContains(t, out, "other path rules change")
+}

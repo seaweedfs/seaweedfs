@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 func init() {
@@ -50,7 +51,8 @@ func (c *commandS3BucketAdopt) Help() string {
 	collection: -collection if given, otherwise the collection the directory's
 	path rules or the filer's -collection assign to it. The rule also carries
 	the directory's other path settings, and rules under the directory move
-	with it.
+	with it. Rules above the bucket, such as one for the buckets folder, also
+	apply to it; the command lists the settings they change.
 
 	Deleting the bucket later deletes its collection with every file in it,
 	also files other directories wrote there, unless the filer's -collection
@@ -168,6 +170,9 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		}
 		fc.AddLocationConf(rule)
 	}
+	if changes := pathConfChanges(bucketRule, fc.MatchStorageRule(newPrefix)); len(changes) > 0 {
+		fmt.Fprintf(writer, "other path rules change new writes to the bucket: %s\n", strings.Join(changes, ", "))
+	}
 
 	switch {
 	case conf.FilerGroup != "":
@@ -278,6 +283,24 @@ func collectionUsedOutside(fc *filer.FilerConf, collection string, conf *filer_p
 		}
 	}
 	return false
+}
+
+// pathConfChanges lists the settings that differ from one rule to the other.
+func pathConfChanges(from, to *filer_pb.FilerConf_PathConf) (changes []string) {
+	a, b := from.ProtoReflect(), to.ProtoReflect()
+	fields := a.Descriptor().Fields()
+	for i := 0; i < fields.Len(); i++ {
+		field := fields.Get(i)
+		if field.Name() == "location_prefix" || a.Get(field).Equal(b.Get(field)) {
+			continue
+		}
+		format := "%s %v => %v"
+		if field.Kind() == protoreflect.StringKind {
+			format = "%s %q => %q"
+		}
+		changes = append(changes, fmt.Sprintf(format, field.Name(), a.Get(field), b.Get(field)))
+	}
+	return changes
 }
 
 // updateFilerConf applies update to the current filer.conf and saves it.
