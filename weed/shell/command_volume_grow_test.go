@@ -1,0 +1,62 @@
+package shell
+
+import (
+	"context"
+	"io"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// growMaster has one ttl volume of collection c on hdd, and a free ssd disk.
+type growMaster struct {
+	fakeDiscoveryServer
+	grows []*master_pb.VolumeGrowRequest
+}
+
+func (s *growMaster) VolumeList(context.Context, *master_pb.VolumeListRequest) (*master_pb.VolumeListResponse, error) {
+	return &master_pb.VolumeListResponse{TopologyInfo: &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		Id: "dc",
+		RackInfos: []*master_pb.RackInfo{{Id: "r", DataNodeInfos: []*master_pb.DataNodeInfo{{
+			Id: "a:8080",
+			DiskInfos: map[string]*master_pb.DiskInfo{
+				"":    {VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 1, Collection: "c", ReplicaPlacement: 1, Ttl: 0x0303}}},
+				"ssd": {Type: "ssd"},
+			},
+		}}}},
+	}}}}, nil
+}
+
+func (s *growMaster) VolumeGrow(_ context.Context, req *master_pb.VolumeGrowRequest) (*master_pb.VolumeGrowResponse, error) {
+	s.grows = append(s.grows, req)
+	return &master_pb.VolumeGrowResponse{}, nil
+}
+
+func TestVolumeGrowSendsDiskType(t *testing.T) {
+	master := &growMaster{}
+	addr := startFakeDiscoveryMaster(t, master)
+	master.leader = addr
+	commandEnv, cancel := discoveryEnv(addr, 10*time.Second)
+	defer cancel()
+
+	for _, tt := range []struct {
+		name     string
+		args     []string
+		diskType string
+	}{
+		{name: "as the collection's volumes", args: []string{"-collection=c"}, diskType: ""},
+		{name: "on the requested disk type", args: []string{"-collection=c", "-diskType=ssd"}, diskType: "ssd"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			master.grows = nil
+			require.NoError(t, (&commandGrow{}).Do(tt.args, commandEnv, io.Discard))
+			require.Len(t, master.grows, 1)
+			assert.Equal(t, tt.diskType, master.grows[0].DiskType)
+			assert.Equal(t, "001", master.grows[0].Replication)
+			assert.Equal(t, "3d", master.grows[0].Ttl)
+		})
+	}
+}

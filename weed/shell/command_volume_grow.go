@@ -61,6 +61,7 @@ func (c *commandGrow) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 		DataCenter:          *dataCenter,
 		Rack:                *rack,
 		DataNode:            *dataNode,
+		DiskType:            *diskType,
 		WritableVolumeCount: uint32(*growCount),
 	}
 
@@ -89,7 +90,9 @@ func (c *commandGrow) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 						if !collectionFound && vi.Collection == *collection {
 							replicaPlacement, _ := super_block.NewReplicaPlacementFromByte(byte(vi.ReplicaPlacement))
 							volumeGrowRequest.Ttl = needle.LoadTTLFromUint32(vi.Ttl).String()
-							volumeGrowRequest.DiskType = vi.DiskType
+							if *diskType == "" {
+								volumeGrowRequest.DiskType = vi.DiskType
+							}
 							volumeGrowRequest.Replication = replicaPlacement.String()
 							collectionFound = true
 						}
