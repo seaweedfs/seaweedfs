@@ -1320,6 +1320,10 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if listener != nil {
 		listener(invalidation)
 	}
+	// Noted before the names move, so that no request finds them moved and
+	// nothing noted.
+	losing := wfs.losingName(invalidation)
+	wfs.inodeToPath.LoseName(losing...)
 	wfs.invalidateKernelDirListing(invalidation.Path)
 	// An inode with an open handle has its rename applied above, together with
 	// the handle's own path bookkeeping. This is for the rest: the kernel goes
@@ -1354,6 +1358,11 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 			wfs.inodeToPath.RemoveAlias(invalidation.Path)
 		}
 	}
+	// And again: a lookup in between still found the file by its old name, and
+	// took the note away.
+	wfs.inodeToPath.LoseName(losing...)
+	// The kernel holds a lookup of an inode without a handle as well.
+	detached = detached || len(losing) > 0 && invalidation.RenamedTo != ""
 	// A rename over an existing file destroys it, so its handle must not flush
 	// the old content back over what took the name. Marked from here, holding
 	// no other handle's lock.
@@ -1789,6 +1798,7 @@ func (wfs *WFS) followSurvivingLink(fh *FileHandle, owner uint64, removed util.F
 	if ok {
 		fh.RememberPath(survivor)
 		wfs.readAuth.TrackHandle(survivor, fh)
+		wfs.inodeToPath.LoseName(owner)
 	}
 	return ok
 }

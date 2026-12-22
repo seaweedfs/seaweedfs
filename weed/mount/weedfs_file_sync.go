@@ -233,6 +233,9 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	// Skip metadata flush if the file was unlinked while open.
 	// The filer entry is already gone; flushing would recreate it.
 	if fh.isDeleted {
+		if flushNameFrom(ctx) != "" {
+			return nameLost
+		}
 		glog.V(3).Infof("doFlush %s fh %d: file was unlinked, skipping metadata flush", fileFullPath, fh.fh)
 		return fuse.OK
 	}
@@ -255,6 +258,10 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d/%d) after %v: %v",
 			fileFullPath, fh.fh, nextAttempt, totalAttempts, backoff, err)
 	}); err != nil {
+		if errors.Is(err, errNameLost) {
+			glog.V(1).Infof("%v fh %d flush: %v", fileFullPath, fh.fh, err)
+			return nameLost
+		}
 		if fh.dirtyContent {
 			publication.retire(err)
 		}
@@ -422,6 +429,10 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 
 	glog.V(4).Infof("flushMetadataToFiler %s/%s inode %d fh %d", dir, name, fh.inode, fh.fh)
 
+	only := flushNameFrom(ctx)
+	if only != "" && (fh.isDeleted || fileFullPath != only) {
+		return errNameLost
+	}
 	// Re-check under the lock: Unlink sets the flag under it, so a flush that
 	// was already past the earlier check cannot write the entry back after
 	// the delete removed it.
@@ -582,7 +593,10 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	if err != nil {
 		fold.revert(fh)
 		refusal := &contentPublicationError{cause: fmt.Errorf("fh flush create %s: %w", fileFullPath, err), request: proto.Clone(request).(*filer_pb.CreateEntryRequest)}
-		if errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.followRemovedLink(ctx, fh, util.NewFullPath(dir, name), commit) {
+		if only != "" && errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.lostNameOnFiler(ctx, fh, only, commit) {
+			return errNameLost
+		}
+		if only == "" && errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.followRemovedLink(ctx, fh, util.NewFullPath(dir, name), commit) {
 			glog.V(0).Infof("fh flush create %s: the name is gone from the filer, publishing through %s", fileFullPath, fh.FullPath())
 			// The refusal was over the removed name, not over the file's content.
 			publication.refused = false

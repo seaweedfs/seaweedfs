@@ -36,6 +36,9 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	if name, s = checkName(name); s != fuse.OK {
 		return s
 	}
+	if wfs.resolvedLostDir(&in.InHeader, name) {
+		return fuse.Status(syscall.ESTALE)
+	}
 
 	// An exclusive create goes to the filer at open, so a name another mount
 	// holds fails here rather than at close. Writeback assumes one writer.

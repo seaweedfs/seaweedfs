@@ -77,6 +77,10 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
 	fileHandle, openFh, status = wfs.AcquireHandle(ctx, in.NodeId, in.Flags, in.Uid, in.Gid)
+	if status == fuse.OK && in.Flags&fuse.O_ANYWRITE != 0 && wfs.resolvedLostName(&in.InHeader) {
+		wfs.ReleaseHandle(openFh)
+		return fuse.Status(syscall.ESTALE)
+	}
 	if status == fuse.OK {
 		openFlags, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
 		if sseStatus != fuse.OK {
