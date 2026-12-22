@@ -5,12 +5,15 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -823,20 +826,22 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 		"versioned": {`"abcd"`, 12},
 	}
 
-	body, _ := listV2(t, s3a, nil, false, url.Values{})
-	var page struct {
-		Contents []struct {
-			Key  string
-			ETag string
-			Size int64
+	for _, fromStore := range []bool{false, true} {
+		body, _ := listV2(t, s3a, nil, fromStore, url.Values{})
+		var page struct {
+			Contents []struct {
+				Key  string
+				ETag string
+				Size int64
+			}
 		}
+		require.NoError(t, xml.Unmarshal([]byte(body), &page))
+		objects := map[string]listed{}
+		for _, c := range page.Contents {
+			objects[c.Key] = listed{c.ETag, c.Size}
+		}
+		assert.Equal(t, want, objects, "ListObjectsV2 fromStore=%v", fromStore)
 	}
-	require.NoError(t, xml.Unmarshal([]byte(body), &page))
-	objects := map[string]listed{}
-	for _, c := range page.Contents {
-		objects[c.Key] = listed{c.ETag, c.Size}
-	}
-	assert.Equal(t, want, objects, "ListObjectsV2")
 
 	result, err := s3a.listObjectVersions("test", "", "", "", "", 1000)
 	require.NoError(t, err)
@@ -845,4 +850,17 @@ func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
 		versions[e.Version.Key] = listed{e.Version.ETag, e.Version.Size}
 	}
 	assert.Equal(t, want, versions, "ListObjectVersions")
+
+	heads := map[string]listed{}
+	for key := range want {
+		r := httptest.NewRequest(http.MethodHead, "/test/"+key, nil)
+		r = mux.SetURLVars(r, map[string]string{"bucket": "test", "object": key})
+		w := httptest.NewRecorder()
+		s3a.HeadObjectHandler(w, r)
+		require.Equal(t, http.StatusOK, w.Code, "HEAD %s", key)
+		size, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64)
+		require.NoError(t, err, "HEAD %s", key)
+		heads[key] = listed{w.Header().Get("ETag"), size}
+	}
+	assert.Equal(t, want, heads, "HEAD")
 }
