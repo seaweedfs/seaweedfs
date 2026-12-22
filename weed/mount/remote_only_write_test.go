@@ -5,6 +5,7 @@ package mount
 import (
 	"context"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -105,6 +106,23 @@ func TestTruncateOfRemoteOnlyFileHoldsThroughALaterWrite(t *testing.T) {
 				t.Fatalf("stored %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// Without an open handle, a truncate stored the new size and left the
+// object remote, and the cache for a later write brought the cut bytes back.
+func TestTruncateOfRemoteOnlyFileWithoutAHandleHoldsThroughALaterWrite(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	w.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle})
+	resizeInlineFile(t, w, 6)
+	out := &fuse.OpenOut{}
+	if code := w.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: 42}, Flags: syscall.O_RDWR}, out); code != fuse.OK {
+		t.Fatalf("open: %v", code)
+	}
+	g6AppendUploader(t, w.GetHandle(FileHandleId(out.Fh)), 200, peer.g6ConditionalPeer)
+	writeInlineFile(t, w, out.Fh, 3, "AB")
+	if got, want := storedInlineFile(t, w, out.Fh, peer.g6ConditionalPeer), "012AB5"; string(got) != want {
+		t.Fatalf("stored %q, want %q", got, want)
 	}
 }
 
