@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,6 +158,57 @@ func TestRebuildDoesNotRollTheHardLinkContentBack(t *testing.T) {
 	wantLinkedSize(t, mc, "after an event older than the listing", 60, "/d1/f", "/d2/f")
 }
 
+// TestRebuildOrdersTheListedContentByItsCommit: a listing can hold content
+// newer than its snapshot. Neither an event between the two nor a listing of
+// the same snapshot that was read before the write rolls it back.
+func TestRebuildOrdersTheListedContentByItsCommit(t *testing.T) {
+	listed := func(path util.FullPath, commitTsNs int64, size uint64) *filer.Entry {
+		entry := linkedName(path, linkedFileId, size, 2)
+		entry.CommitTsNs = commitTsNs
+		return entry
+	}
+	mc, expire := newLinkedFile(t)
+	expire("/d1")
+	rebuildDir(t, mc, "/d1", 300, listed("/d1/f", 400, 40))
+	applyLinkedWrite(t, mc, 350, "/d2/g", 35)
+	wantLinkedSize(t, mc, "after the event of a new name", 40, "/d1/f", "/d2/f", "/d2/g")
+
+	expire("/d1", "/d2")
+	rebuildDir(t, mc, "/d2", 500, listed("/d2/f", 600, 60))
+	rebuildDir(t, mc, "/d1", 500, listed("/d1/f", 400, 40))
+	wantLinkedSize(t, mc, "after the listing read before the write", 60, "/d1/f", "/d2/f")
+}
+
+// unfencedStore refuses the versions of hard links.
+type unfencedStore struct {
+	filer.VirtualFilerStore
+}
+
+func (s unfencedStore) KvPut(ctx context.Context, key []byte, value []byte) error {
+	if strings.HasPrefix(string(key), entryVersionHardLinkPrefix) {
+		return errCacheDiskFull
+	}
+	return s.VirtualFilerStore.KvPut(ctx, key, value)
+}
+
+// TestRebuildFailsWithoutTheVersionOfTheRecord: with the new content and no
+// version, an older event would roll it back.
+func TestRebuildFailsWithoutTheVersionOfTheRecord(t *testing.T) {
+	mc, expire := newLinkedFile(t)
+	expire("/d1")
+	mc.localStore = unfencedStore{mc.localStore}
+	ctx := context.Background()
+	if err := mc.BeginDirectoryBuild(ctx, "/d1"); err != nil {
+		t.Fatalf("begin the build: %v", err)
+	}
+	if err := mc.doBatchInsertEntries(ctx, []*filer.Entry{linkedName("/d1/f", linkedFileId, 24, 2)}); err != nil {
+		t.Fatalf("insert the listing: %v", err)
+	}
+	if err := mc.CompleteDirectoryBuild(ctx, "/d1", 300, nil); !errors.Is(err, errCacheDiskFull) {
+		t.Errorf("complete the build: %v, want %v", err, errCacheDiskFull)
+	}
+}
+
 // TestRebuildShowsTheListedContentOfManyHardLinks takes more than one batch.
 func TestRebuildShowsTheListedContentOfManyHardLinks(t *testing.T) {
 	mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
@@ -178,6 +230,17 @@ func TestRebuildShowsTheListedContentOfManyHardLinks(t *testing.T) {
 	for _, entry := range version(24) {
 		wantLinkedSize(t, mc, "after the rebuild", 24, entry.FullPath)
 	}
+}
+
+// TestNameLinkedBeforeAListingLandsAfterIt: the build notes no version where
+// there is no record. The event of a link made before the listing would find
+// the version ahead of it and no content for the name, and drop the name.
+func TestNameLinkedBeforeAListingLandsAfterIt(t *testing.T) {
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/d2": true})
+	defer mc.Shutdown()
+	rebuildDir(t, mc, "/d1", 300, linkedName("/d1/f", linkedFileId, 24, 2))
+	applyLinkedWrite(t, mc, 200, "/d2/g", 24)
+	wantLinkedSize(t, mc, "after the event of the link", 24, "/d1/f", "/d2/g")
 }
 
 // TestRebuildCreatesNoHardLinkRecord: the listed entry is read as it is while

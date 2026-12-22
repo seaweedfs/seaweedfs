@@ -684,24 +684,31 @@ func (mc *MetaCache) hardLinkVersionFloorLocked(ctx context.Context, hardLinkId 
 // noteHardLinkVersionLocked raises a hard-link group's version floor to
 // tsNs. It never lowers the floor, so a slow event cannot drag the fence
 // backwards, and a write with no position claims nothing.
-func (mc *MetaCache) noteHardLinkVersionLocked(ctx context.Context, hardLinkId filer.HardLinkId, tsNs int64) {
+func (mc *MetaCache) noteHardLinkVersionLocked(ctx context.Context, hardLinkId filer.HardLinkId, tsNs int64) error {
 	if len(hardLinkId) == 0 || tsNs <= mc.hardLinkVersionFloorLocked(ctx, hardLinkId) {
-		return
+		return nil
 	}
 	value := make([]byte, 8)
 	util.Uint64toBytes(value, uint64(tsNs))
-	if err := mc.localStore.KvPut(ctx, entryVersionHardLinkKey(hardLinkId), value); err != nil {
+	err := mc.localStore.KvPut(ctx, entryVersionHardLinkKey(hardLinkId), value)
+	if err != nil {
 		glog.V(1).Infof("set hardlink version %x: %v", []byte(hardLinkId), err)
 	}
+	return err
 }
 
-// refreshHardLinkRecordLocked stores the content entry has at versionTsNs in
-// the shared record of its hard link. A newer record stays. None is created:
-// without one the entry is read as it is.
-func (mc *MetaCache) refreshHardLinkRecordLocked(ctx context.Context, entry *filer.Entry, versionTsNs int64) error {
+// refreshHardLinkRecordLocked stores the content of entry, listed at
+// snapshotTsNs, in the shared record of its hard link. A newer record stays.
+//
+// None is created, and no version is noted without one: the entry is read as it
+// is. An older event that brings another name of the file would find a version
+// ahead of it and no content to give the name, and the name would be dropped.
+func (mc *MetaCache) refreshHardLinkRecordLocked(ctx context.Context, entry *filer.Entry, snapshotTsNs int64) error {
 	if len(entry.HardLinkId) == 0 {
 		return nil
 	}
+	// The content can be newer than the snapshot.
+	versionTsNs := max(snapshotTsNs, entry.CommitTsNs)
 	if versionTsNs != 0 && mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > versionTsNs {
 		return nil
 	}
@@ -721,8 +728,7 @@ func (mc *MetaCache) refreshHardLinkRecordLocked(ctx context.Context, entry *fil
 			return err
 		}
 	}
-	mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
-	return nil
+	return mc.noteHardLinkVersionLocked(ctx, entry.HardLinkId, versionTsNs)
 }
 
 // refreshListedHardLinks brings the shared records of the hard-linked files a
