@@ -39,6 +39,9 @@ func (s *recordingStore) DeleteEntry(_ context.Context, path util.FullPath) erro
 	return nil
 }
 
+// KvPut takes the offset, which a slow run saves.
+func (s *recordingStore) KvPut(context.Context, []byte, []byte) error { return nil }
+
 // The filer sends a rename when either side is under -filerDir.
 func TestStreamMetadataBackupRenameAcrossFilerDir(t *testing.T) {
 	for _, tc := range []struct {
