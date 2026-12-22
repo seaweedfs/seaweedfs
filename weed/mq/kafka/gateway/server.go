@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -153,7 +152,7 @@ func (s *Server) Start() error {
 	// This is important when using port 0 (random port) for testing
 	actualListenAddr := s.ln.Addr().String()
 	host, port := s.handler.GetAdvertisedAddress(actualListenAddr)
-	gatewayAddress := fmt.Sprintf("%s:%d", host, port)
+	gatewayAddress := net.JoinHostPort(host, strconv.Itoa(port))
 	glog.V(1).Infof("Kafka gateway listening on %s, advertising as %s in Metadata responses", actualListenAddr, gatewayAddress)
 
 	// Set gateway address in handler for coordinator registry

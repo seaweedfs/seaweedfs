@@ -14,6 +14,7 @@ func TestGetAdvertisedAddress(t *testing.T) {
 		{"kafka.example.com", "0.0.0.0:19092", "kafka.example.com", 19092},
 		{"kafka.example.com", "[::]:19092", "kafka.example.com", 19092},
 		{"kafka.example.com", "", "kafka.example.com", 9093},
+		{"::1", "[::1]:19092", "::1", 19092},
 	} {
 		t.Setenv("KAFKA_ADVERTISED_HOST", tc.env)
 		host, port := (&Handler{}).GetAdvertisedAddress(tc.gateway)
