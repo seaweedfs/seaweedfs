@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -63,8 +64,15 @@ func (s *bucketAdoptTestFilerServer) LookupDirectoryEntry(_ context.Context, req
 func (s *bucketAdoptTestFilerServer) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if req.OExcl && s.entries[util.NewFullPath(req.Directory, req.Entry.Name)] != nil {
+		return &filer_pb.CreateEntryResponse{Error: "EEXIST", ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
+	}
 	s.put(req.Directory, req.Entry)
-	s.ops = append(s.ops, "save "+s.ruleText())
+	if req.Directory == filer.DirectoryEtcSeaweedFS {
+		s.ops = append(s.ops, "save "+s.ruleText())
+	} else {
+		s.ops = append(s.ops, "create "+string(util.NewFullPath(req.Directory, req.Entry.Name)))
+	}
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
@@ -90,6 +98,20 @@ func (s *bucketAdoptTestFilerServer) AtomicRenameEntry(_ context.Context, req *f
 		}
 	}
 	return &filer_pb.AtomicRenameEntryResponse{}, nil
+}
+
+func (s *bucketAdoptTestFilerServer) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := util.NewFullPath(req.Directory, req.Name)
+	for child := range s.entries {
+		if dir, _ := child.DirAndName(); dir == string(p) && !req.IsRecursive {
+			return &filer_pb.DeleteEntryResponse{Error: "fail to delete non-empty folder: " + string(p)}, nil
+		}
+	}
+	delete(s.entries, p)
+	s.ops = append(s.ops, fmt.Sprintf("delete %s data=%v", p, req.IsDeleteData))
+	return &filer_pb.DeleteEntryResponse{}, nil
 }
 
 func (s *bucketAdoptTestFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -292,7 +314,7 @@ func TestS3BucketAdoptFailedMove(t *testing.T) {
 			return status.Error(codes.Unavailable, "store down")
 		}
 		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
-		require.ErrorContains(t, err, "only part of /mydata moved, move the rest into /buckets/mydata with fs.mv")
+		require.ErrorContains(t, err, "only part of /mydata moved, run the command again to move the rest")
 		assert.Equal(t, []string{"save /buckets/mydata/ /mydata/", "rename"}, s.ops)
 		bucketRule, found := s.savedConf().GetLocationConf("/buckets/mydata/")
 		require.True(t, found)
@@ -323,7 +345,7 @@ func TestS3BucketAdoptRemovesOldRulesFromCurrentConf(t *testing.T) {
 	)
 	s.failSave = 2
 	_, err = runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
-	require.ErrorContains(t, err, "moved /mydata => /buckets/mydata, but remove its old path rules /mydata/ /mydata/logs/ with fs.configure -delete: ")
+	require.ErrorContains(t, err, "moved /mydata => /buckets/mydata, but its old path rules /mydata/ /mydata/logs/ are left, run the command again to remove them: ")
 }
 
 func TestS3BucketAdoptReportsSettingsFromRulesAbove(t *testing.T) {
@@ -355,4 +377,117 @@ func TestS3BucketAdoptKeepsRuleWithoutTrailingSlash(t *testing.T) {
 	bucketRule, found := s.savedConf().GetLocationConf("/buckets/mydata/")
 	require.True(t, found)
 	assert.Equal(t, "mycol", bucketRule.Collection)
+}
+
+func TestS3BucketAdoptResumesInterruptedMove(t *testing.T) {
+	rules := []*filer_pb.FilerConf_PathConf{
+		{LocationPrefix: "/mydata/", Collection: "mycol"},
+		{LocationPrefix: "/mydata/logs/", Ttl: "7d"},
+		{LocationPrefix: "/buckets/mydata/", Collection: "mycol"},
+		{LocationPrefix: "/buckets/mydata/logs/", Ttl: "7d"},
+	}
+	chunks := []*filer_pb.FileChunk{{FileId: "3,01637037d6"}}
+	interrupted := func(t *testing.T) *bucketAdoptTestFilerServer {
+		s := newBucketAdoptTestFilerServer(t, rules...)
+		// the rename stopped after it stored /mydata/logs/b.log under its new name
+		s.put("/buckets", &filer_pb.Entry{Name: "mydata", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Inode: 7}})
+		s.put("/buckets/mydata", &filer_pb.Entry{Name: "a.txt", Attributes: &filer_pb.FuseAttributes{Inode: 8}})
+		s.put("/buckets/mydata", &filer_pb.Entry{Name: "logs", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}})
+		s.put("/buckets/mydata/logs", &filer_pb.Entry{Name: "a.log", Attributes: &filer_pb.FuseAttributes{Inode: 10}})
+		s.put("/buckets/mydata/logs", &filer_pb.Entry{Name: "b.log", Attributes: &filer_pb.FuseAttributes{Inode: 11}, Chunks: chunks})
+		s.put("/mydata", &filer_pb.Entry{Name: "logs", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}})
+		s.put("/mydata/logs", &filer_pb.Entry{Name: "b.log", Attributes: &filer_pb.FuseAttributes{Inode: 11}, Chunks: chunks})
+		s.put("/mydata/logs", &filer_pb.Entry{Name: "c.log", Attributes: &filer_pb.FuseAttributes{Inode: 12}})
+		s.put("/mydata", &filer_pb.Entry{Name: "z.txt", Attributes: &filer_pb.FuseAttributes{Inode: 13}})
+		return s
+	}
+
+	t.Run("moves the rest", func(t *testing.T) {
+		s := interrupted(t)
+		out, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.NoError(t, err)
+		assert.Contains(t, out, "move the rest of /mydata => /buckets/mydata, an earlier run moved part of it")
+		assert.Empty(t, s.renames, "the filer renames nothing from outside a bucket into one")
+		assert.Equal(t, []string{
+			"delete /mydata/logs/b.log data=false",
+			"create /buckets/mydata/logs/c.log",
+			"delete /mydata/logs/c.log data=false",
+			"delete /mydata/logs data=false",
+			"create /buckets/mydata/z.txt",
+			"delete /mydata/z.txt data=false",
+			"delete /mydata data=false",
+			"save /buckets/mydata/ /buckets/mydata/logs/",
+		}, s.ops, "the rules saved before the move are not saved again")
+		assert.True(t, proto.Equal(&filer_pb.Entry{Name: "c.log", Attributes: &filer_pb.FuseAttributes{Inode: 12}}, s.entries["/buckets/mydata/logs/c.log"]))
+	})
+
+	t.Run("dry run", func(t *testing.T) {
+		s := interrupted(t)
+		out, err := runBucketAdopt(t, s, "-dir", "/mydata")
+		require.NoError(t, err)
+		assert.Contains(t, out, "move the rest of /mydata => /buckets/mydata")
+		assert.Empty(t, s.ops)
+	})
+
+	t.Run("an entry in both places that differs stays", func(t *testing.T) {
+		s := interrupted(t)
+		s.put("/buckets/mydata/logs", &filer_pb.Entry{Name: "b.log", Attributes: &filer_pb.FuseAttributes{Inode: 11}, Chunks: []*filer_pb.FileChunk{{FileId: "4,02"}}})
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.ErrorContains(t, err, "left /mydata/logs/b.log: each is a remote entry, a hard link already under /buckets/mydata/logs, or differs from the entry of its name there")
+		require.ErrorContains(t, err, "only part of /mydata moved")
+		assert.NotNil(t, s.entries["/mydata/logs/b.log"])
+		assert.NotNil(t, s.entries["/buckets/mydata/logs/b.log"])
+	})
+
+	t.Run("a hard link in both places stays", func(t *testing.T) {
+		s := interrupted(t)
+		s.entries["/mydata/logs/b.log"].HardLinkId = []byte("link")
+		s.entries["/buckets/mydata/logs/b.log"].HardLinkId = []byte("link")
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.ErrorContains(t, err, "left /mydata/logs/b.log: ")
+		assert.NotContains(t, s.ops, "delete /mydata/logs/b.log data=false")
+	})
+}
+
+func TestS3BucketAdoptFinishesMovedDirectory(t *testing.T) {
+	rules := func(withBucket bool) []*filer_pb.FilerConf_PathConf {
+		r := []*filer_pb.FilerConf_PathConf{
+			{LocationPrefix: "/mydata/", Collection: "mycol"},
+			{LocationPrefix: "/mydata/logs/", Ttl: "7d"},
+		}
+		if withBucket {
+			r = append(r,
+				&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/", Collection: "mycol"},
+				&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/logs/", Ttl: "7d"})
+		}
+		return r
+	}
+	moved := func(s *bucketAdoptTestFilerServer) {
+		delete(s.entries, "/mydata")
+		s.put("/buckets", &filer_pb.Entry{Name: "mydata", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Inode: 7}})
+	}
+
+	s := newBucketAdoptTestFilerServer(t, rules(true)...)
+	moved(s)
+	out, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+	require.NoError(t, err)
+	assert.Contains(t, out, "/mydata already moved to /buckets/mydata, its old path rules are left")
+	assert.Equal(t, []string{"save /buckets/mydata/ /buckets/mydata/logs/"}, s.ops)
+
+	s = newBucketAdoptTestFilerServer(t, rules(false)...)
+	moved(s)
+	_, err = runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+	assert.EqualError(t, err, "lookup /mydata: filer: no entry is found in filer store", "the bucket was not made from /mydata")
+	assert.Empty(t, s.ops)
+}
+
+func TestSameMovedEntry(t *testing.T) {
+	source := &filer_pb.Entry{Name: "mydata", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}
+	target := util.FullPath("/buckets/mydata")
+	assert.True(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}, target))
+	assert.True(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000, Inode: target.AsInode(1700000000)}}, target),
+		"the filer gives an entry without an inode one when it stores it")
+	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000, Inode: 5}}, target))
+	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000001}}, target))
+	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}, target))
 }

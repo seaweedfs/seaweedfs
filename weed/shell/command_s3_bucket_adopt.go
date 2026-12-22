@@ -46,6 +46,11 @@ func (c *commandS3BucketAdopt) Help() string {
 	the directory first, and afterwards point mounts at the bucket, e.g.
 	weed mount -filer.path=/buckets/mybucket.
 
+	If the command stops before it is done, run it again with the same flags:
+	it moves what is left of the directory and finishes the filer.conf
+	changes. A filer store with transactions, such as the SQL stores, moves
+	the whole directory or nothing.
+
 	New S3 writes to a bucket go to a collection named after the bucket. The
 	adopted bucket gets a filer.conf rule that keeps them in the directory's
 	collection: -collection if given, otherwise the collection the directory's
@@ -99,7 +104,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 
 	ctx := context.Background()
 	var conf *filer_pb.GetFilerConfigurationResponse
-	var sourceInode uint64
+	var sourceEntry, targetEntry *filer_pb.Entry
 	parent, base := source.DirAndName()
 	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
 		if conf, err = client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{}); err != nil {
@@ -111,25 +116,26 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		if util.IsEqualOrUnder(string(source), filer.DirectoryEtcRoot) {
 			return fmt.Errorf("%s holds filer configuration", source)
 		}
-		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: parent, Name: base})
-		if err != nil {
+		if sourceEntry, err = lookupEntryIfExists(ctx, client, source); err != nil {
 			return fmt.Errorf("lookup %s: %w", source, err)
 		}
-		if !resp.Entry.IsDirectory {
+		if sourceEntry != nil && !sourceEntry.IsDirectory {
 			return fmt.Errorf("%s is not a directory", source)
 		}
-		sourceInode = resp.Entry.Attributes.GetInode()
-		_, err = filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: conf.DirBuckets, Name: name})
-		if err == nil {
-			return fmt.Errorf("bucket %s already exists", name)
-		}
-		if !errors.Is(err, filer_pb.ErrNotFound) {
+		if targetEntry, err = lookupEntryIfExists(ctx, client, util.NewFullPath(conf.DirBuckets, name)); err != nil {
 			return fmt.Errorf("lookup bucket %s: %w", name, err)
 		}
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+	target := util.NewFullPath(conf.DirBuckets, name)
+	switch {
+	case sourceEntry == nil && targetEntry == nil:
+		return fmt.Errorf("lookup %s: %w", source, filer_pb.ErrNotFound)
+	case sourceEntry != nil && targetEntry != nil && !sameMovedEntry(sourceEntry, targetEntry, target):
+		return fmt.Errorf("bucket %s already exists", name)
 	}
 
 	fc, err := filer.ReadFilerConf(commandEnv.FilerAddress(), commandEnv.option.GrpcDialOption, commandEnv.MasterClient, commandEnv.option.FilerTokenSource)
@@ -138,8 +144,6 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 	}
 	oldPrefix := string(source) + "/"
 	newPrefix := conf.DirBuckets + "/" + name + "/"
-	target := util.NewFullPath(conf.DirBuckets, name)
-	fmt.Fprintf(writer, "move %s => %s\n", source, target)
 
 	bucketRule := filer.ClonePathConf(fc.MatchStorageRule(oldPrefix))
 	bucketRule.LocationPrefix = newPrefix
@@ -167,11 +171,24 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		newRules = append(newRules, bucketRule)
 	}
 	previous := make(map[string]*filer_pb.FilerConf_PathConf)
+	rulesSaved := true
 	for _, rule := range newRules {
-		if prev, found := fc.GetLocationConf(rule.LocationPrefix); found {
+		prev, found := fc.GetLocationConf(rule.LocationPrefix)
+		if found {
 			previous[rule.LocationPrefix] = filer.ClonePathConf(prev)
 		}
+		rulesSaved = rulesSaved && found && proto.Equal(prev, rule)
 		fc.AddLocationConf(rule)
+	}
+	switch {
+	case sourceEntry == nil && (len(oldPrefixes) == 0 || !rulesSaved):
+		return fmt.Errorf("lookup %s: %w", source, filer_pb.ErrNotFound)
+	case sourceEntry == nil:
+		fmt.Fprintf(writer, "%s already moved to %s, its old path rules are left\n", source, target)
+	case targetEntry != nil:
+		fmt.Fprintf(writer, "move the rest of %s => %s, an earlier run moved part of it\n", source, target)
+	default:
+		fmt.Fprintf(writer, "move %s => %s\n", source, target)
 	}
 	if changes := pathConfChanges(bucketRule, fc.MatchStorageRule(newPrefix)); len(changes) > 0 {
 		fmt.Fprintf(writer, "other path rules change new writes to the bucket: %s\n", strings.Join(changes, ", "))
@@ -203,12 +220,18 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		return nil
 	}
 
-	if len(newRules) > 0 {
+	if !rulesSaved {
 		if err = saveFilerConf(commandEnv, fc); err != nil {
 			return fmt.Errorf("save filer.conf: %w", err)
 		}
 	}
 	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		switch {
+		case sourceEntry == nil:
+			return nil
+		case targetEntry != nil:
+			return moveRest(ctx, client, source, target)
+		}
 		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
 			OldDirectory:       parent,
 			OldName:            base,
@@ -221,20 +244,17 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 	if err != nil {
 		err = fmt.Errorf("move %s => %s: %w", source, target, err)
 		var moved *filer_pb.Entry
-		lookupErr := commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: conf.DirBuckets, Name: name})
-			if err == nil {
-				moved = resp.Entry
-			}
+		lookupErr := commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+			moved, err = lookupEntryIfExists(ctx, client, target)
 			return err
 		})
 		switch {
-		case lookupErr != nil && !errors.Is(lookupErr, filer_pb.ErrNotFound):
+		case lookupErr != nil:
 			return fmt.Errorf("%w; look up %s: %v; its path rules stay in filer.conf", err, target, lookupErr)
-		case moved != nil && moved.Attributes.GetInode() == sourceInode:
-			return fmt.Errorf("%w; only part of %s moved, move the rest into %s with fs.mv", err, source, target)
+		case moved != nil && sameMovedEntry(sourceEntry, moved, target):
+			return fmt.Errorf("%w; only part of %s moved, run the command again to move the rest", err, source)
 		}
-		if len(newRules) == 0 {
+		if rulesSaved {
 			return err
 		}
 		if undoErr := updateFilerConf(commandEnv, func(fc *filer.FilerConf) {
@@ -256,11 +276,98 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 				fc.DeleteLocationConf(prefix)
 			}
 		}); err != nil {
-			return fmt.Errorf("moved %s => %s, but remove its old path rules %s with fs.configure -delete: %w", source, target, strings.Join(oldPrefixes, " "), err)
+			return fmt.Errorf("moved %s => %s, but its old path rules %s are left, run the command again to remove them: %w", source, target, strings.Join(oldPrefixes, " "), err)
 		}
 	}
 
 	fmt.Fprintf(writer, "adopted %s as bucket %s, mount it with -filer.path=%s\n", source, name, target)
+	return nil
+}
+
+func lookupEntryIfExists(ctx context.Context, client filer_pb.SeaweedFilerClient, p util.FullPath) (*filer_pb.Entry, error) {
+	dir, name := p.DirAndName()
+	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return resp.Entry, nil
+}
+
+// sameMovedEntry reports whether moved at movedPath is source as a rename
+// stores it under its new name: with source's attributes, and an inode
+// derived from the new path where source had none.
+func sameMovedEntry(source, moved *filer_pb.Entry, movedPath util.FullPath) bool {
+	if source.IsDirectory != moved.IsDirectory || source.Attributes.GetCrtime() != moved.Attributes.GetCrtime() {
+		return false
+	}
+	inode := source.Attributes.GetInode()
+	if inode == 0 && moved.Attributes.GetInode() != 0 {
+		inode = movedPath.AsInode(source.Attributes.GetCrtime())
+	}
+	if inode != moved.Attributes.GetInode() {
+		return false
+	}
+	return source.IsDirectory || proto.Equal(
+		&filer_pb.Entry{Chunks: source.Chunks, Content: source.Content, HardLinkId: source.HardLinkId, RemoteEntry: source.RemoteEntry},
+		&filer_pb.Entry{Chunks: moved.Chunks, Content: moved.Content, HardLinkId: moved.HardLinkId, RemoteEntry: moved.RemoteEntry})
+}
+
+// moveRest moves into target what a rename of source, stopped by a filer
+// restart, left behind. The filer moves a directory by storing it under its
+// new name, moving its entries and deleting the old name, and a file by
+// storing it under its new name and deleting the old one. moveRest does the
+// same through the filer API, as the filer renames nothing from outside a
+// bucket into one: a directory found in both places is merged, and a file
+// found in both places only loses its old name.
+func moveRest(ctx context.Context, client filer_pb.SeaweedFilerClient, source, target util.FullPath) error {
+	var left []string
+	for lastName, more := "", true; more; {
+		var children []*filer_pb.Entry
+		if err := filer_pb.SeaweedList(ctx, client, string(source), "", func(entry *filer_pb.Entry, isLast bool) error {
+			children = append(children, entry)
+			return nil
+		}, lastName, false, 1024); err != nil {
+			return fmt.Errorf("list %s: %w", source, err)
+		}
+		more = len(children) == 1024
+		for _, child := range children {
+			lastName = child.Name
+			from, to := source.Child(child.Name), target.Child(child.Name)
+			moved, err := lookupEntryIfExists(ctx, client, to)
+			if err != nil {
+				return fmt.Errorf("lookup %s: %w", to, err)
+			}
+			switch {
+			case moved != nil && !sameMovedEntry(child, moved, to),
+				// deleting the old name would delete the remote object the new
+				// one reads, or count off the hard link the new one holds
+				child.RemoteEntry != nil,
+				moved != nil && len(child.HardLinkId) > 0:
+				left = append(left, string(from))
+				continue
+			case moved == nil:
+				err = filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{Directory: string(target), Entry: child, OExcl: true})
+			}
+			if err == nil && child.IsDirectory {
+				err = moveRest(ctx, client, from, to)
+			} else if err == nil {
+				err = filer_pb.DoRemove(ctx, client, string(source), child.Name, false, false, false, false, nil)
+			}
+			if err != nil {
+				return fmt.Errorf("move %s => %s: %w", from, to, err)
+			}
+		}
+	}
+	if len(left) > 0 {
+		return fmt.Errorf("left %s: each is a remote entry, a hard link already under %s, or differs from the entry of its name there", strings.Join(left, " "), target)
+	}
+	dir, name := source.DirAndName()
+	if err := filer_pb.DoRemove(ctx, client, dir, name, false, false, false, false, nil); err != nil {
+		return fmt.Errorf("delete %s: %w", source, err)
+	}
 	return nil
 }
 
