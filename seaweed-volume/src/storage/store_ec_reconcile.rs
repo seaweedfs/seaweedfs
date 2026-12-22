@@ -1687,7 +1687,10 @@ mod tests {
         let vid = VolumeId(7005);
         let max_shards = 14;
 
-        let (_ev, dirs) = store.collect_ec_shard_dirs(vid, max_shards).unwrap();
+        let (_ev, dirs) = store
+            .collect_ec_shard_dirs(vid, max_shards)
+            .unwrap()
+            .unwrap();
 
         // Shards 0 and 12 → disk 0's directory.
         assert_eq!(

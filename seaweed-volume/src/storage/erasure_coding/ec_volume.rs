@@ -328,6 +328,9 @@ pub struct EcVolume {
     /// Uniform block layout: each shard is one contiguous block of this many
     /// bytes. 0 = legacy 1GiB/1MiB two-tier layout. Loaded from .vif.
     pub block_size: i64,
+    /// False when no .vif config or bitrot sidecar was found and the layout
+    /// fields hold the build defaults.
+    pub layout_recorded: bool,
     ecx_file: Option<File>,
     ecx_file_size: i64,
     ecj: Arc<Mutex<EcJournal>>,
@@ -627,8 +630,66 @@ pub fn ec_shard_config_from(
     collection: &str,
     volume_id: VolumeId,
 ) -> io::Result<(u32, u32, i64)> {
-    let default_ds = crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT as u32;
-    let default_ps = crate::storage::erasure_coding::ec_shard::PARITY_SHARDS_COUNT as u32;
+    Ok(recorded_ec_shard_config(vif, dirs, collection, volume_id)?
+        .unwrap_or(DEFAULT_EC_SHARD_CONFIG))
+}
+
+/// Which of two EcVolumes of one volume id decides how its shards are read. A
+/// recorded layout wins over the build defaults, and two recorded layouts that
+/// disagree are refused: either one reads the other's shards at the wrong
+/// offsets. Mirrors Go's `PreferRecordedLayout`.
+pub fn prefer_recorded_layout<'a>(
+    current: &'a EcVolume,
+    candidate: &'a EcVolume,
+) -> Result<&'a EcVolume, String> {
+    if !candidate.layout_recorded {
+        return Ok(current);
+    }
+    if !current.layout_recorded {
+        return Ok(candidate);
+    }
+    if current.data_shards != candidate.data_shards
+        || current.parity_shards != candidate.parity_shards
+        || current.block_size != candidate.block_size
+        || (current.dat_file_size > 0
+            && candidate.dat_file_size > 0
+            && current.dat_file_size != candidate.dat_file_size)
+    {
+        return Err(format!(
+            "ec volume {}: {} records {}+{} block size {} dat size {}, but {} records {}+{} block size {} dat size {}",
+            current.volume_id.0,
+            current.dir,
+            current.data_shards,
+            current.parity_shards,
+            current.block_size,
+            current.dat_file_size,
+            candidate.dir,
+            candidate.data_shards,
+            candidate.parity_shards,
+            candidate.block_size,
+            candidate.dat_file_size
+        ));
+    }
+    if current.dat_file_size == 0 && candidate.dat_file_size > 0 {
+        return Ok(candidate);
+    }
+    Ok(current)
+}
+
+const DEFAULT_EC_SHARD_CONFIG: (u32, u32, i64) = (
+    crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT as u32,
+    crate::storage::erasure_coding::ec_shard::PARITY_SHARDS_COUNT as u32,
+    0,
+);
+
+/// [`ec_shard_config_from`] without the defaults: `None` when neither the vif
+/// nor a bitrot sidecar records the layout.
+fn recorded_ec_shard_config(
+    vif: Option<&crate::storage::volume::VifVolumeInfo>,
+    dirs: &[&str],
+    collection: &str,
+    volume_id: VolumeId,
+) -> io::Result<Option<(u32, u32, i64)>> {
     // Sum as u64: counts near the u32 ceiling would wrap and pass the bound.
     let usable =
         |ds: u32, ps: u32| ds > 0 && ps > 0 && (ds as u64 + ps as u64) <= MAX_SHARD_COUNT as u64;
@@ -652,7 +713,7 @@ pub fn ec_shard_config_from(
         // every read to the wrong shard offset. Refuse the mount rather
         // than serve those bytes or silently pick a layout.
         validate_block_size(ec.block_size)?;
-        return Ok((ec.data_shards, ec.parity_shards, ec.block_size));
+        return Ok(Some((ec.data_shards, ec.parity_shards, ec.block_size)));
     }
     // With no usable vif config the sidecar is the ONLY record of this volume's
     // layout, so the three answers stay distinct: absent EVERYWHERE means the
@@ -680,7 +741,7 @@ pub fn ec_shard_config_from(
         }
     }
     if path.is_empty() {
-        return Ok((default_ds, default_ps, 0));
+        return Ok(None);
     }
     let prot = crate::storage::erasure_coding::ec_bitrot::load_bitrot_sidecar(&path)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("read {}: {}", path, e)))?;
@@ -711,7 +772,7 @@ pub fn ec_shard_config_from(
     }
     validate_block_size(ec.block_size)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {}", path, e)))?;
-    Ok((ec.data_shards, ec.parity_shards, ec.block_size))
+    Ok(Some((ec.data_shards, ec.parity_shards, ec.block_size)))
 }
 
 /// Reports whether a `.vif`-recorded shard block size is one an encoder could
@@ -830,8 +891,10 @@ impl EcVolume {
         // Both directories: a split -dir/-dir.idx layout keeps the .ecsum with
         // the INDEX, and it is the only layout record a volume whose vif is
         // absent or config-free still has.
-        let (data_shards, parity_shards, block_size) =
-            ec_shard_config_from(vif.as_ref(), &[dir, dir_idx], collection, volume_id)?;
+        let recorded =
+            recorded_ec_shard_config(vif.as_ref(), &[dir, dir_idx], collection, volume_id)?;
+        let layout_recorded = recorded.is_some();
+        let (data_shards, parity_shards, block_size) = recorded.unwrap_or(DEFAULT_EC_SHARD_CONFIG);
 
         let total_shards = (data_shards + parity_shards) as usize;
         let mut shards = Vec::with_capacity(total_shards);
@@ -882,6 +945,7 @@ impl EcVolume {
             data_shards,
             parity_shards,
             block_size,
+            layout_recorded,
             ecx_file: None,
             ecx_file_size: 0,
             ecj: Arc::default(),
@@ -5996,6 +6060,54 @@ mod uniform_layout_tests {
         )
         .unwrap();
         assert_eq!((ds, ps, bs), (12, 4, 3 * 1024 * 1024));
+    }
+
+    fn mount_ec_volume_with_vif(dir: &str, vif: Option<&str>) -> EcVolume {
+        let base = crate::storage::volume::volume_file_name(dir, "", VolumeId(5));
+        std::fs::write(format!("{}.ecx", base), b"").unwrap();
+        if let Some(vif) = vif {
+            std::fs::write(format!("{}.vif", base), vif).unwrap();
+        }
+        EcVolume::new(dir, dir, "", VolumeId(5)).unwrap()
+    }
+
+    const UNIFORM_VIF: &str = r#"{"version":3,"datFileSize":"26214500","ecShardConfig":{"dataShards":10,"parityShards":4,"blockSize":3145728}}"#;
+
+    #[test]
+    fn prefer_recorded_layout_takes_the_disk_that_records_it() {
+        let (a, b) = (
+            tempfile::TempDir::new().unwrap(),
+            tempfile::TempDir::new().unwrap(),
+        );
+        let recorded = mount_ec_volume_with_vif(a.path().to_str().unwrap(), Some(UNIFORM_VIF));
+        let defaulted = mount_ec_volume_with_vif(b.path().to_str().unwrap(), None);
+        assert!(recorded.layout_recorded);
+        assert!(!defaulted.layout_recorded);
+        assert_eq!(defaulted.block_size, 0);
+
+        for (current, candidate) in [(&recorded, &defaulted), (&defaulted, &recorded)] {
+            let chosen = prefer_recorded_layout(current, candidate).unwrap();
+            assert!(std::ptr::eq(chosen, &recorded));
+            assert_eq!(chosen.block_size, 3 * 1024 * 1024);
+            assert_eq!(chosen.dat_file_size, 26214500);
+        }
+    }
+
+    #[test]
+    fn prefer_recorded_layout_refuses_disagreeing_layouts() {
+        let (a, b) = (
+            tempfile::TempDir::new().unwrap(),
+            tempfile::TempDir::new().unwrap(),
+        );
+        let uniform = mount_ec_volume_with_vif(a.path().to_str().unwrap(), Some(UNIFORM_VIF));
+        let legacy = mount_ec_volume_with_vif(
+            b.path().to_str().unwrap(),
+            Some(
+                r#"{"version":3,"datFileSize":"26214500","ecShardConfig":{"dataShards":10,"parityShards":4}}"#,
+            ),
+        );
+        assert!(prefer_recorded_layout(&uniform, &legacy).is_err());
+        assert!(prefer_recorded_layout(&legacy, &uniform).is_err());
     }
 
     /// Same, for the sidecar: with no .vif anywhere it is the surviving record

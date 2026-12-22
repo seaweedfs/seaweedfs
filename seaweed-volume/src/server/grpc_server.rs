@@ -4756,6 +4756,7 @@ impl VolumeServer for VolumeGrpcService {
             let max_shard_count = crate::storage::erasure_coding::ec_shard::MAX_SHARD_COUNT;
             let (ec_vol, shard_dirs) = store
                 .collect_ec_shard_dirs(vid, max_shard_count)
+                .map_err(Status::internal)?
                 .ok_or_else(|| {
                     Status::not_found(format!("ec volume {} not found", req.volume_id))
                 })?;
@@ -20168,6 +20169,7 @@ mod tests {
                     VolumeId(1),
                     crate::storage::erasure_coding::ec_shard::MAX_SHARD_COUNT,
                 )
+                .unwrap()
                 .unwrap();
             let data_shards = ec_vol.data_shards as usize;
             EcDecodeJob {

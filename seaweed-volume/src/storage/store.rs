@@ -1596,19 +1596,25 @@ impl Store {
     /// Mirrors Go's `Store.CollectEcShards` in
     /// `weed/storage/store_ec.go`. The decoder needs per-shard paths
     /// to support cross-disk reconciled volumes whose shards are
-    /// split across data dirs.
+    /// split across data dirs. The EcVolume returned is the one whose
+    /// layout the shards are read with; see `prefer_recorded_layout`.
     pub fn collect_ec_shard_dirs(
         &self,
         vid: VolumeId,
         max_shard_count: usize,
-    ) -> Option<(&EcVolume, Vec<Option<String>>)> {
+    ) -> Result<Option<(&EcVolume, Vec<Option<String>>)>, String> {
         let mut found_vol: Option<&EcVolume> = None;
         let mut dirs: Vec<Option<String>> = vec![None; max_shard_count];
         for loc in &self.locations {
             if let Some(ecv) = loc.find_ec_volume(vid) {
-                if found_vol.is_none() {
-                    found_vol = Some(ecv);
-                }
+                found_vol = Some(match found_vol {
+                    None => ecv,
+                    Some(current) => {
+                        crate::storage::erasure_coding::ec_volume::prefer_recorded_layout(
+                            current, ecv,
+                        )?
+                    }
+                });
                 for (shard_id, dir) in dirs.iter_mut().enumerate() {
                     let Ok(sid) = ShardId::try_from(shard_id) else {
                         continue;
@@ -1619,7 +1625,7 @@ impl Store {
                 }
             }
         }
-        found_vol.map(|v| (v, dirs))
+        Ok(found_vol.map(|v| (v, dirs)))
     }
 
     #[cfg(test)]
