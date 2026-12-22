@@ -593,7 +593,13 @@ type putFinalize struct {
 	// version orders after every write committed during its upload or lock
 	// wait. It renames entry and returns the new write path.
 	newVersion func(entry *filer_pb.Entry) string
+	// latestGuard reads the .versions entry before the id is minted and
+	// returns the condition the routed version PUT carries on it: a version
+	// committed in between may order after the new id, so the PUT re-mints.
+	latestGuard func() (string, *filer_pb.WriteCondition)
 }
+
+const maxLatestGuardAttempts = 3
 
 const (
 	// defaultUploadChunkSizeMB applies when the filer reports no -maxMB.
@@ -1344,8 +1350,19 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				lockKey, finalizeMutations = finalize.lockKey, finalize.mutations()
 			}
 			routeKey := s3a.objectRouteKey(bucket, object)
-			remintVersion()
-			resp, err := s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, "", condAltKey, false, nil, "", finalizeMutations)
+			var resp *filer_pb.ObjectTransactionResponse
+			var err error
+			for attempt := 0; ; attempt++ {
+				guardKey, guard := "", (*filer_pb.WriteCondition)(nil)
+				if finalize != nil && finalize.latestGuard != nil && attempt < maxLatestGuardAttempts {
+					guardKey, guard = finalize.latestGuard()
+				}
+				remintVersion()
+				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, "", condAltKey, false, guard, guardKey, finalizeMutations)
+				if guard == nil || err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED || resp.FailedMutation == nil || *resp.FailedMutation != 0 {
+					break
+				}
+			}
 			if err == nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && condAltKey != "" {
 				// A filer that ignores condition_alt_key evaluated the empty
 				// null slot alone; resend the transaction against the entry the
