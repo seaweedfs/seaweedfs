@@ -360,6 +360,21 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		}
 		existing = current
 	}
+	// Another filer may rename the file this create replaces before the write
+	// lands: read and write in one transaction, so the chunks retired are
+	// those of the entry actually replaced.
+	if !routed && fs.filer.RefusesConflictingCommits(ctx, fullpath) {
+		current := existing
+		if !scopeKeepOnly(ctx) {
+			var findErr error
+			if current, findErr = fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+				return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry %s: %w", fullpath, findErr)
+			}
+		}
+		if current != nil && !current.IsDirectory() && len(current.GetChunks()) > 0 {
+			transactional, existing = true, current
+		}
+	}
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
 	}

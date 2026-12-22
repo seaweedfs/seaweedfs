@@ -82,6 +82,10 @@ type FileHandle struct {
 	// linkRefresh is the hard link id of a link change whose stored entry
 	// could not be read; the next flush reads it before publishing.
 	linkRefresh []byte
+	// followedRename is the rename event the handle last followed to a new
+	// name. The event's other half, for that name, brings the handle its own
+	// file.
+	followedRename followedRename
 
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64
@@ -290,6 +294,11 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 			}
 		}
 		e.Attributes, e.Extended, e.Content, e.Chunks = final.Attributes, final.Extended, final.Content, final.Chunks
+		// The merge published the stored link count, which a peer's link or
+		// unlink moved; kept as it was, the next flush would store the old one.
+		if bytes.Equal(e.HardLinkId, merged.HardLinkId) {
+			e.HardLinkCounter = merged.HardLinkCounter
+		}
 		err := fh.entryChunkGroup.SetChunks(final.Chunks)
 		if err != nil {
 			glog.Warningf("rebase %s: resolve chunks: %v", fh.FullPath(), err)

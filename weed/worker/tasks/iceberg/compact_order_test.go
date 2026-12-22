@@ -47,7 +47,7 @@ func populateBoundedTableSorted(t *testing.T, fs *fakeFilerServer, setup tableSe
 	tableFilerPath := path.Join(bucketPath, setup.dataPath())
 	metaDir := path.Join(tableFilerPath, "metadata")
 	dataDir := path.Join(tableFilerPath, "data")
-	version := meta.Version()
+	version := meta.FormatVersion()
 
 	var entries []iceberg.ManifestEntry
 	for _, f := range files {

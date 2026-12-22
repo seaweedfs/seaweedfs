@@ -1188,6 +1188,9 @@ type EntryInvalidation struct {
 	// RenamedTo is the destination when a rename vacated this path: the file
 	// lives on there, so an open handle follows it rather than being orphaned.
 	RenamedTo util.FullPath
+	// RenamedFrom is the source when a rename brought Entry to this path:
+	// whatever file had the name before is not the one that has it now.
+	RenamedFrom util.FullPath
 	// Signatures from the event. The filer that logged it appends its own, so
 	// this identifies the clock domain TsNs belongs to.
 	Signatures []int32
@@ -1201,12 +1204,12 @@ type EntryInvalidation struct {
 	// Inode and Crtime say which file the event is about, from the entry it
 	// carries (for a vacated path, the entry that left it): the inode number
 	// the file's creator stored and its creation time in seconds, zero where
-	// unknown. HardLink marks an entry known by its link record instead. A
+	// unknown. HardLinkId names an entry known by its link record instead. A
 	// writer that renames tmp files into place recreates the same name every
 	// few seconds, so a delayed event can find a later file at its path.
-	Inode    uint64
-	Crtime   int64
-	HardLink bool
+	Inode      uint64
+	Crtime     int64
+	HardLinkId []byte
 }
 
 // identifiedBy fills in which file the invalidation is about from entry.
@@ -1214,7 +1217,7 @@ func (inv EntryInvalidation) identifiedBy(entry *filer_pb.Entry) EntryInvalidati
 	if attributes := entry.GetAttributes(); attributes != nil {
 		inv.Inode, inv.Crtime = attributes.Inode, attributes.Crtime
 	}
-	inv.HardLink = len(entry.GetHardLinkId()) > 0
+	inv.HardLinkId = entry.GetHardLinkId()
 	return inv
 }
 
@@ -1230,7 +1233,7 @@ func (inv EntryInvalidation) movedTo(dest util.FullPath) EntryInvalidation {
 // FileInode is the inode number of the file the event is about, or zero when
 // the event cannot tell it: no number recorded, or a hard link.
 func (inv EntryInvalidation) FileInode() uint64 {
-	if inv.HardLink {
+	if len(inv.HardLinkId) > 0 {
 		return 0
 	}
 	return inv.Inode
@@ -1947,7 +1950,7 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 				left = message.NewEntry
 			}
 			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
-			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
+			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
 		} else {
 			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
 		}

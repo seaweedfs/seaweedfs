@@ -83,7 +83,7 @@ func rewriteForeignDayPartitions(t *testing.T, valueFirst bool) {
 
 	var manifestList bytes.Buffer
 	seqNum := int64(1)
-	if err := iceberg.WriteManifestList(meta.Version(), &manifestList, 1, nil, &seqNum, 0, manifests); err != nil {
+	if err := iceberg.WriteManifestList(meta.FormatVersion(), &manifestList, 1, nil, &seqNum, 0, manifests); err != nil {
 		t.Fatalf("write manifest list: %v", err)
 	}
 	fs.putEntry(metaDir, "snap-1.avro", &filer_pb.Entry{

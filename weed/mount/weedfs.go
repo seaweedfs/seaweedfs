@@ -211,6 +211,7 @@ type WFS struct {
 	exportedHandles       *exportedHandles
 	fhMap                 *FileHandleToInode
 	dhMap                 *DirectoryHandleToInode
+	listedNames           listedNames
 	fuseServer            *fuse.Server
 	quotaMu               sync.Mutex
 	ssePendingQuota       int64 // growth reserved by dirty handles
@@ -448,7 +449,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	wfs.option.filerIndex = int32(rand.IntN(len(option.FilerAddresses)))
 	wfs.option.setupUniqueCacheDirectory()
 	if option.CacheSizeMBForRead > 0 {
-		wfs.chunkCache = chunk_cache.NewTieredChunkCache(256, option.getUniqueCacheDirForRead(), option.CacheSizeMBForRead, 1024*1024, option.CacheMinFreeSpace)
+		wfs.chunkCache = chunk_cache.NewTieredChunkCache(memoryChunkCacheSize, option.getUniqueCacheDirForRead(), option.CacheSizeMBForRead, 1024*1024, option.CacheMinFreeSpace)
 	}
 	if option.WriteBufferSizeMB > 0 {
 		wfs.writeBufferAccountant = page_writer.NewWriteBufferAccountant(option.WriteBufferSizeMB * 1024 * 1024)
@@ -1319,7 +1320,12 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		if wfs.ownEvent(invalidation) {
 			fileInode = invalidation.FileInode()
 		}
-		_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo, fileInode)
+		// A handle at the target already holds the hard-linked file the
+		// rename moved: a flush or an open here moved it off the source name
+		// before this event, and a lookup may have put another file there.
+		if !wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) {
+			_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo, fileInode)
+		}
 	} else if !handled && invalidation.Deleted && len(invalidation.LiveHardLinkId) > 0 {
 		// Otherwise the next open by nodeid resolves to the deleted name. A
 		// newer stored entry means something has taken the name since.
@@ -1335,8 +1341,11 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	}
 	// The kernel still resolves the name to the inode whose handle just lost
 	// it, for as long as it trusts its lookup. With that lookup dropped, a
-	// call by path reaches the file that has the name now, or none.
-	if detached {
+	// call by path reaches the file that has the name now, or none. A removed
+	// name of a hard-linked file goes too: a flush or an open here may have
+	// moved the inode off it before this event, which then detaches nothing.
+	if detached || (invalidation.Deleted && len(invalidation.LiveHardLinkId) > 0) ||
+		(invalidation.RenamedTo != "" && len(invalidation.HardLinkId) > 0) {
 		wfs.invalidateKernelEntry(invalidation.Path)
 	}
 }
@@ -1356,9 +1365,15 @@ func (wfs *WFS) invalidateKernelEntry(path util.FullPath) {
 	if !found {
 		return
 	}
-	if status := server.EntryNotify(dirInode, name); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+	if status := kernelEntryNotify(server, dirInode, name); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
 		glog.V(4).Infof("invalidate kernel lookup of %s: %v", path, status)
 	}
+}
+
+// kernelEntryNotify drops the kernel's cached lookup of name in the directory
+// parent. Tests replace it.
+var kernelEntryNotify = func(server *fuse.Server, parent uint64, name string) fuse.Status {
+	return server.EntryNotify(parent, name)
 }
 
 // invalidateKernelDirListing drops the kernel's cached listing of the directory
@@ -1469,6 +1484,12 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		if fh.holdsAnotherFileThan(invalidation) {
 			return
 		}
+		// The hard-linked file the rename moved is open at the target, so
+		// what this handle holds at the source is another file.
+		if invalidation.RenamedTo != "" && !bytes.Equal(fh.baseEntry.Load().GetHardLinkId(), invalidation.HardLinkId) &&
+			wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) {
+			return
+		}
 	} else if wfs.ownEvent(invalidation) && fh.holdsLaterFileThan(invalidation) {
 		return
 	}
@@ -1482,6 +1503,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	if invalidation.RenamedTo != "" {
 		if sourceInode, replaced := wfs.inodeToPath.MovePath(filePath, invalidation.RenamedTo, inode); sourceInode != 0 {
 			moved = true
+			fh.followedRename = followedRename{to: invalidation.RenamedTo, tsNs: eventTsNs}
 			if replaced != inode {
 				replacedInode = replaced
 			}
@@ -1557,7 +1579,17 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			// No name left here: the inode gives this one up, as after a
 			// local unlink. A file created at the name later is another
 			// file, and gets an inode and a handle of its own.
-			detached = wfs.inodeToPath.RemovePathOf(inode, filePath)
+			//
+			// The inode was resolved from the name before the wait for the
+			// handle's lock. A flush that held the lock meanwhile may have
+			// found the name gone from the filer and moved the handle to
+			// another name of the file (followRemovedLink), as a rename on
+			// this mount moves it: the delete is then of a name the handle
+			// has left, and the file it publishes is not the one removed.
+			// Marked deleted, its flushes would be skipped and acknowledged.
+			if detached = wfs.inodeToPath.RemovePathOf(inode, filePath); !detached {
+				return
+			}
 			fh.isDeleted = true
 			fh.deleteEpoch++
 			wfs.dropNameLease(fh)
@@ -1623,7 +1655,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// it. The inode gives the name up instead, as a replaced rename target
 	// does: the kernel walks the path again and reaches the newcomer under an
 	// inode of its own.
-	if replacedByAnotherFile(candidate, base) {
+	if replacedByAnotherFile(candidate, base) || (!fh.followedRename.broughtHere(invalidation) && tookTheNameWithTheSameInode(invalidation, candidate, base)) {
 		// A hard-linked file lives on under its other names, and the handle
 		// with it under one this mount knows, as after a peer's unlink of
 		// one name. The next flush reads the survivor's stored entry before
@@ -1668,6 +1700,52 @@ func replacedByAnotherFile(stored, base *filer_pb.Entry) bool {
 	return storedInode != 0 && baseInode != 0 && storedInode != baseInode
 }
 
+// tookTheNameWithTheSameInode reports another file at the name that
+// replacedByAnotherFile cannot tell from base, because it stores the same inode
+// number. A mount numbers a new file by its path and the second it is created
+// in, and moves on only past numbers it holds, so a writer that renames tmp
+// files into place several times a second gives every other one the same
+// number, and the same creation time. The entries then differ in nothing an
+// update in place could not have changed, so the event has to say that the
+// name changed hands: it removed the file at the name, or renamed one onto
+// it. candidate is what the name holds afterwards, from the event or from a
+// cache that may be several such events ahead. It is another file when it
+// shares no chunk with base. One that shares a chunk is the file base was: an
+// event about an earlier file of the same number that arrives late, or the
+// rename that brought the handle's own file. Without chunks on both sides
+// nothing tells, and the entry is taken for an update as before.
+func tookTheNameWithTheSameInode(invalidation meta_cache.EntryInvalidation, candidate, base *filer_pb.Entry) bool {
+	if !invalidation.Deleted && invalidation.RenamedFrom == "" {
+		return false
+	}
+	if len(candidate.GetChunks()) == 0 || len(base.GetChunks()) == 0 {
+		return false
+	}
+	held := make(map[string]struct{}, len(base.Chunks))
+	for _, c := range base.Chunks {
+		held[contentFileIdKey(c)] = struct{}{}
+	}
+	for _, c := range candidate.Chunks {
+		if _, shared := held[contentFileIdKey(c)]; shared {
+			return false
+		}
+	}
+	return true
+}
+
+// followedRename is a rename event a handle followed from the name it vacated.
+type followedRename struct {
+	to   util.FullPath
+	tsNs int64
+}
+
+// broughtHere reports whether invalidation is the other half of that event:
+// the handle came to the name with the file the rename moved, and is not what
+// the rename replaced there.
+func (r followedRename) broughtHere(invalidation meta_cache.EntryInvalidation) bool {
+	return invalidation.RenamedFrom != "" && r.to == invalidation.Path && r.tsNs == invalidation.TsNs
+}
+
 // cachedEntrySince returns the meta cache's entry at path when its directory is
 // cached and the entry is no older than tsNs.
 func (wfs *WFS) cachedEntrySince(path util.FullPath, tsNs int64) (*filer.Entry, int64, bool) {
@@ -1692,6 +1770,20 @@ func (wfs *WFS) followSurvivingLink(fh *FileHandle, owner uint64, removed util.F
 		wfs.readAuth.TrackHandle(survivor, fh)
 	}
 	return ok
+}
+
+// holdsHardLinkAt reports whether the inode at path has an open handle on the
+// hard-linked file hardLinkId names.
+func (wfs *WFS) holdsHardLinkAt(path util.FullPath, hardLinkId []byte) bool {
+	if len(hardLinkId) == 0 {
+		return false
+	}
+	inode, found := wfs.inodeToPath.GetInode(path)
+	if !found {
+		return false
+	}
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	return open && bytes.Equal(fh.baseEntry.Load().GetHardLinkId(), hardLinkId)
 }
 
 // releaseDeletedName takes path off an inode whose open handle is marked
@@ -1813,6 +1905,10 @@ func (option *Option) removeStaleTakeoverCacheDirs(id string) {
 func (option *Option) getUniqueCacheDirForWrite() string {
 	return option.uniqueCacheDirForWrite
 }
+
+// memoryChunkCacheSize bounds the chunks a mount keeps in its heap; the kernel
+// page cache and the disk tier already hold hot data.
+const memoryChunkCacheSize = 32 << 20
 
 func (option *Option) getUniqueCacheDirForRead() string {
 	return option.uniqueCacheDirForRead

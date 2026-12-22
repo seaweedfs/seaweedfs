@@ -371,6 +371,8 @@ password = ""
 # SSE-S3 server-side encryption key management
 # These settings configure the Key Encryption Key (KEK) for S3 SSE-S3 encryption.
 # Set exactly one of kek or key. If neither is set, SSE-S3 is disabled.
+# weed sftp and weed webdav also read [s3.sse] to decrypt SSE-S3 objects; they
+# do not fall back to /etc/s3/sse_kek (copy it into kek below first).
 # Can also be set via env vars: WEED_S3_SSE_KEK, WEED_S3_SSE_KEY
 [s3.sse]
 # hex-encoded 256-bit key, same format as the legacy /etc/s3/sse_kek filer file.

@@ -36,7 +36,7 @@ func createViewAt(t *testing.T, name, location string) *http.Request {
 	t.Helper()
 	schema := iceberg.NewSchemaWithIdentifiers(0, nil,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true})
-	ver, err := view.NewVersionFromSQL(1, schema.ID, "SELECT 1", table.Identifier{"finance"})
+	ver, err := view.NewVersionFromSQL(1, schema.ID, view.Representation{SQL: "SELECT 1", Dialect: "default"}, table.Identifier{"finance"})
 	if err != nil {
 		t.Fatal(err)
 	}

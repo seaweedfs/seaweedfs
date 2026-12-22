@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -252,7 +253,8 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	if err == nil {
 		var createResp *filer_pb.CreateEntryResponse
 		var createEvent *filer_pb.SubscribeMetadataResponse
-		createResp, err = wfs.streamCreateEntry(context.Background(), request, nil)
+		var answerLost atomic.Bool
+		createResp, err = wfs.streamCreateEntry(context.Background(), request, &answerLost)
 		if err == nil {
 			linkVersionTsNs = ackVersionTsNs(createResp)
 			linkSignature = createResp.GetLogSignature()
@@ -263,7 +265,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 					createEvent.TsNs = linkVersionTsNs
 				}
 			}
-		} else if stored, tsNs, signature, known := wfs.storedLink(newEntryPath, request.Entry.HardLinkId, err); stored != nil {
+		} else if stored, tsNs, signature, known := wfs.storedLink(newEntryPath, request.Entry.HardLinkId, err, answerLost.Load()); stored != nil {
 			// The create stored the link and its answer was lost: the retry
 			// was refused over the name it had stored, or nothing answered.
 			glog.V(0).Infof("Link %v -> %s: %v, but the name holds the link", oldEntryPath, newEntryPath, err)
@@ -282,19 +284,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			// The name may hold the link: the next lookup asks the filer.
 			wfs.inodeToPath.InvalidateChildrenCache(newParentPath)
 		} else {
-			// Rollback: restore original HardLinkId/Counter on the source entry
-			oldEntry.HardLinkId = origHardLinkId
-			oldEntry.HardLinkCounter = origHardLinkCounter
-			rollbackReq := &filer_pb.UpdateEntryRequest{
-				Directory:  oldParentPath,
-				Entry:      oldEntry,
-				Signatures: []int32{wfs.signature},
-			}
-			if rollbackResp, rollbackErr := wfs.streamUpdateEntry(context.Background(), rollbackReq); rollbackErr != nil {
-				glog.Warningf("link rollback %s: %v", oldEntryPath, rollbackErr)
-			} else {
-				wfs.applyLinkSourceUpdate(oldParentPath, rollbackReq.Entry, rollbackResp)
-			}
+			wfs.rollbackLinkSource(oldParentPath, oldEntryPath, oldEntry, origHardLinkId, origHardLinkCounter)
 		}
 		if err == nil {
 			if stored := createEvent.GetEventNotification().GetNewEntry(); stored != nil {
@@ -362,6 +352,33 @@ func (wfs *WFS) applyLinkSourceUpdate(dir string, entry *filer_pb.Entry, resp *f
 	}
 }
 
+// rollbackLinkSource puts the source's link id and count back after the
+// create of the new name failed. Only those change, over the entry the filer
+// holds now and on condition that it still holds it, so a write that reached
+// the file since the source update stays. A link or unlink of the file since
+// then leaves the count as it is: too high keeps the data.
+func (wfs *WFS) rollbackLinkSource(dir string, path util.FullPath, linked *filer_pb.Entry, hardLinkId []byte, counter int32) {
+	stored, _, _, err := filer_pb.GetEntry(context.Background(), wfs, path)
+	if err != nil || stored == nil || !bytes.Equal(stored.HardLinkId, linked.HardLinkId) || stored.HardLinkCounter != linked.HardLinkCounter {
+		glog.Warningf("link rollback %s: the source changed since the link, its count stays: %v", path, err)
+		return
+	}
+	expected := proto.Clone(stored).(*filer_pb.Entry)
+	stored.HardLinkId, stored.HardLinkCounter = hardLinkId, counter
+	request := &filer_pb.UpdateEntryRequest{
+		Directory:  dir,
+		Entry:      stored,
+		Signatures: []int32{wfs.signature},
+		Condition:  &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}}},
+	}
+	resp, err := wfs.streamUpdateEntry(context.Background(), request)
+	if err != nil {
+		glog.Warningf("link rollback %s: %v", path, err)
+		return
+	}
+	wfs.applyLinkSourceUpdate(dir, stored, resp)
+}
+
 // storedLink reads path back after the create of a hard link there, a name
 // for the file whose link id is hardLinkId, failed with createErr. A create
 // whose answer was lost may have stored the name: its retry is then refused
@@ -370,11 +387,19 @@ func (wfs *WFS) applyLinkSourceUpdate(dir string, entry *filer_pb.Entry, resp *f
 // whether the filer showed what the name holds. A refusal that leaves the
 // name as it was needs no read.
 //
-// A name that holds the link id is a name of this file. Another mount that
-// linked the same file to the same name meanwhile stored it too; the link
-// then succeeds on both, and the count errs high, which keeps the data.
-func (wfs *WFS) storedLink(path util.FullPath, hardLinkId []byte, createErr error) (stored *filer_pb.Entry, tsNs int64, signature int32, known bool) {
+// A name that holds the link id is a name of this file, and this create's
+// own only if one of its sends may have stored it: answerLost says a send
+// ended without the filer's verdict. A create the filer refused on its only
+// send found the name there: another client linked the same file to it, and
+// link(2) fails on a name that exists, whatever it names. When an answer was
+// lost and another mount linked the same file to the same name meanwhile, the
+// two cannot be told apart; the link then succeeds on both, and the count
+// errs high, which keeps the data.
+func (wfs *WFS) storedLink(path util.FullPath, hardLinkId []byte, createErr error, answerLost bool) (stored *filer_pb.Entry, tsNs int64, signature int32, known bool) {
 	if len(hardLinkId) == 0 || (!errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) && !isRetryableFilerError(createErr)) {
+		return nil, 0, 0, true
+	}
+	if errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) && !answerLost {
 		return nil, 0, 0, true
 	}
 	// Not the request's context: an interrupted link still has to learn

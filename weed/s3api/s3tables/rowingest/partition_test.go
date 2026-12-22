@@ -27,7 +27,7 @@ func mustSpec(t *testing.T, schema *iceberg.Schema, fields ...iceberg.PartitionF
 	var opts []iceberg.PartitionOption
 	for _, f := range fields {
 		id := f.FieldID
-		opts = append(opts, iceberg.AddPartitionFieldBySourceID(f.SourceID(), f.Name, f.Transform, schema, &id))
+		opts = append(opts, iceberg.AddPartitionFieldBySourceID(f.FirstSourceID(), f.Name, f.Transform, schema, &id))
 	}
 	spec, err := iceberg.NewPartitionSpecOpts(opts...)
 	if err != nil {

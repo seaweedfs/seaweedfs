@@ -341,7 +341,7 @@ func setupCatalog(t *testing.T, client filer_pb.SeaweedFilerClient) catalogFixtu
 	// Write manifests and manifest lists into the table's metadata directory.
 	metaDir := path.Join(s3tables.TablesPath, fx.bucket, fx.namespace, fx.table, "metadata")
 	spec := meta.PartitionSpec()
-	version := meta.Version()
+	version := meta.FormatVersion()
 
 	mf1 := writeManifest(t, ctx, client, metaDir, "manifest-3001.avro", version, spec, schema, fx.snap1ID, fx.file1Path, int64(len(rows1)), int64(len(parquet1)))
 	mf2 := writeManifest(t, ctx, client, metaDir, "manifest-3002.avro", version, spec, schema, fx.snap2ID, fx.file2Path, int64(len(rows2)), int64(len(parquet2)))

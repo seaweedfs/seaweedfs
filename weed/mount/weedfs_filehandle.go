@@ -16,6 +16,7 @@ import (
 // value — the id handed to the kernel and seen again at RELEASE.
 func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid uint32) (fileHandle *FileHandle, openFh FileHandleId, status fuse.Status) {
 	var path util.FullPath
+	aliased := false
 	for {
 		// If there is an in-flight async flush for this inode, wait for it to
 		// complete before reopening.  Otherwise the new handle would be built
@@ -50,6 +51,13 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		} else {
 			entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
 			if status == fuse.ENOENT {
+				// Another client removed this name of a hard-linked file, and
+				// its event has not arrived: the file is opened through
+				// another name of the inode, which the event would leave.
+				if _, survives := wfs.inodeToPath.RemoveAliasOf(inode, path); survives {
+					aliased = true
+					continue
+				}
 				// The name the kernel resolved is gone from the filer: ESTALE
 				// has the open look it up again (with O_CREAT, create it),
 				// where ENOENT failed it.
@@ -57,6 +65,12 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			}
 			if status != fuse.OK {
 				return nil, 0, status
+			}
+			// The other name may hold another file by now. An inode has other
+			// names only as a hard link, so that name must still be one, of the
+			// file the inode stored; one that cannot show that is looked up again.
+			if aliased && (len(entry.GetHardLinkId()) == 0 || entry.GetAttributes().GetInode() != inode) {
+				return nil, 0, wfs.pathlessInodeStatus(inode, fuse.ENOENT)
 			}
 			freshLookup = true
 		}

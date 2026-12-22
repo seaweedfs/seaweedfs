@@ -83,7 +83,7 @@ func (ri *tableRowIngester) PutRows(r *http.Request, it *s3tables.IngestTable, _
 	if err != nil {
 		return 0, err
 	}
-	if v := metadata.Version(); v != 2 {
+	if v := metadata.FormatVersion(); v != 2 {
 		return 0, badRowsRequest("row ingestion supports Iceberg v2 tables; this table is v%d", v)
 	}
 	target := rowingest.Table{Tenant: record.Owner, UUID: record.Ingest.TableUUID, Schema: metadata.CurrentSchema(), Spec: metadata.PartitionSpec()}

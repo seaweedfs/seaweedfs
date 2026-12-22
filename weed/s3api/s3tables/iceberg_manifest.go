@@ -103,7 +103,6 @@ func rebuildManifestEntry(entry iceberg.ManifestEntry, spec iceberg.PartitionSpe
 		return entry
 	}
 
-	builder.BlockSizeInBytes(64 * 1024 * 1024) // v1 schema default; deprecated and omitted in v2+
 	if sizes := df.ColumnSizes(); sizes != nil {
 		builder.ColumnSizes(sizes)
 	}
@@ -115,9 +114,6 @@ func rebuildManifestEntry(entry iceberg.ManifestEntry, spec iceberg.PartitionSpe
 	}
 	if counts := df.NaNValueCounts(); counts != nil {
 		builder.NaNValueCounts(counts)
-	}
-	if counts := df.DistinctValueCounts(); counts != nil {
-		builder.DistinctValueCounts(counts)
 	}
 	if bounds := df.LowerBoundValues(); bounds != nil {
 		builder.LowerBoundValues(bounds)
@@ -151,11 +147,11 @@ func rebuildManifestEntry(entry iceberg.ManifestEntry, spec iceberg.PartitionSpe
 	}
 
 	newEntry := iceberg.NewManifestEntryBuilder(entry.Status(), ptrInt64(entry.SnapshotID()), builder.Build())
-	if seq := entry.SequenceNum(); seq != -1 {
-		newEntry.SequenceNum(seq)
+	if seq := entry.DataSequenceNumber(); seq != -1 {
+		newEntry.DataSequenceNumber(seq)
 	}
-	if fileSeq := entry.FileSequenceNum(); fileSeq != nil {
-		newEntry.FileSequenceNum(*fileSeq)
+	if fileSeq := entry.FileSequenceNumber(); fileSeq != nil {
+		newEntry.FileSequenceNumber(*fileSeq)
 	}
 	return newEntry.Build()
 }
