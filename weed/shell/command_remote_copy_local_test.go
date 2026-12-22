@@ -315,21 +315,9 @@ func TestRemoteCopyLocalDeletesTheMarkerOfAMissingDir(t *testing.T) {
 }
 
 func testRemoteCopyLocalDeletes(t *testing.T, mountDir string) {
-	filerServer := newFsDuTestFilerServer()
-	filerServer.addDir("/mnt/dir")
-	for name, message := range map[string]proto.Message{
-		filer.REMOTE_STORAGE_MOUNT_FILE: &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{
-			mountDir: {Name: "keylisttest", Bucket: "b", Path: "/"},
-		}},
-		"keylisttest" + filer.REMOTE_STORAGE_CONF_SUFFIX: &remote_pb.RemoteConf{Name: "keylisttest", Type: "keylisttest"},
-	} {
-		content, err := proto.Marshal(message)
-		if err != nil {
-			t.Fatal(err)
-		}
-		filerServer.addEntry(filer.DirectoryEtcRemote, &filer_pb.Entry{Name: name, Content: content})
-	}
-	commandEnv := newFsDuTestCommandEnv(t, filerServer)
+	commandEnv := newRemoteCopyLocalTestEnv(t, "keylisttest", map[string]*remote_pb.RemoteStorageLocation{
+		mountDir: {Name: "keylisttest", Bucket: "b", Path: "/"},
+	}, "/mnt/dir")
 
 	for dir, want := range map[string][]string{
 		"/mnt":       {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
@@ -339,20 +327,57 @@ func testRemoteCopyLocalDeletes(t *testing.T, mountDir string) {
 		"/mnt/gone":  {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
 		"/mnt/gone/": {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
 	} {
-		var out strings.Builder
-		if err := (&commandRemoteCopyLocal{}).Do([]string{"-dir=" + dir, "-delete", "-dryRun"}, commandEnv, &out); err != nil {
-			t.Fatalf("mount %s, -dir=%s: %v", mountDir, dir, err)
-		}
-		var deletes []string
-		for _, line := range strings.Split(out.String(), "\n") {
-			if strings.HasPrefix(line, "DELETE: ") {
-				deletes = append(deletes, line)
-			}
-		}
-		if !reflect.DeepEqual(deletes, want) {
+		if deletes := remoteCopyLocalDeletes(t, commandEnv, dir); !reflect.DeepEqual(deletes, want) {
 			t.Errorf("mount %s, -dir=%s: %q, want %q", mountDir, dir, deletes, want)
 		}
 	}
+}
+
+// Only the trailing slash of -dir is dropped, so a mount keyed with a doubled
+// slash is still found under its parent mount.
+func TestRemoteCopyLocalFindsTheMountKeyedAsGiven(t *testing.T) {
+	remote_storage.RemoteStorageClientMakers["nestedmounttest"] = &keyListRemote{keys: []string{"/a/sub/x.txt", "/b/x.txt"}}
+	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "nestedmounttest") })
+	commandEnv := newRemoteCopyLocalTestEnv(t, "nestedmounttest", map[string]*remote_pb.RemoteStorageLocation{
+		"/mnt":      {Name: "nestedmounttest", Bucket: "b", Path: "/a"},
+		"/mnt//sub": {Name: "nestedmounttest", Bucket: "b", Path: "/b"},
+	})
+	for _, dir := range []string{"/mnt//sub", "/mnt//sub/"} {
+		if deletes, want := remoteCopyLocalDeletes(t, commandEnv, dir), []string{"DELETE: /mnt//sub/x.txt"}; !reflect.DeepEqual(deletes, want) {
+			t.Errorf("-dir=%s: %q, want %q", dir, deletes, want)
+		}
+	}
+}
+
+func newRemoteCopyLocalTestEnv(t *testing.T, remoteName string, mappings map[string]*remote_pb.RemoteStorageLocation, dirs ...string) *CommandEnv {
+	filerServer := newFsDuTestFilerServer()
+	for _, dir := range dirs {
+		filerServer.addDir(dir)
+	}
+	for name, message := range map[string]proto.Message{
+		filer.REMOTE_STORAGE_MOUNT_FILE:               &remote_pb.RemoteStorageMapping{Mappings: mappings},
+		remoteName + filer.REMOTE_STORAGE_CONF_SUFFIX: &remote_pb.RemoteConf{Name: remoteName, Type: remoteName},
+	} {
+		content, err := proto.Marshal(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		filerServer.addEntry(filer.DirectoryEtcRemote, &filer_pb.Entry{Name: name, Content: content})
+	}
+	return newFsDuTestCommandEnv(t, filerServer)
+}
+
+func remoteCopyLocalDeletes(t *testing.T, commandEnv *CommandEnv, dir string) (deletes []string) {
+	var out strings.Builder
+	if err := (&commandRemoteCopyLocal{}).Do([]string{"-dir=" + dir, "-delete", "-dryRun"}, commandEnv, &out); err != nil {
+		t.Fatalf("-dir=%s: %v", dir, err)
+	}
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "DELETE: ") {
+			deletes = append(deletes, line)
+		}
+	}
+	return deletes
 }
 
 func TestFileFilter_matchesName(t *testing.T) {
