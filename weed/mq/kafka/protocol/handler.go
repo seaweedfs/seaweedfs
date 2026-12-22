@@ -31,6 +31,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 )
 
+// maxRequestSize bounds one Kafka request, like socket.request.max.bytes, whose default it is.
+const maxRequestSize = 100 << 20
+
 // GetAdvertisedAddress returns the host:port that should be advertised to clients
 // This handles the Docker networking issue where internal IPs aren't reachable by external clients
 func (h *Handler) GetAdvertisedAddress(gatewayAddr string) (string, int) {
@@ -876,7 +879,7 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 
 		// Successfully read the message size
 		size := binary.BigEndian.Uint32(sizeBytes[:])
-		if size == 0 || size > 1024*1024 { // 1MB limit
+		if size == 0 || size > maxRequestSize {
 			// Use standardized error for message size limit
 			// Send error response for message too large
 			errorResponse := BuildErrorResponse(0, ErrorCodeMessageTooLarge) // correlation ID 0 since we can't parse it yet
