@@ -590,6 +590,47 @@ func TestDeletionLedgerClaimKeepsChangedSource(t *testing.T) {
 	}
 }
 
+// A busy filer can have a million deletions pending, and the claim runs before
+// the new filer serves: comparing every id with every other takes hours.
+func TestDeletionLedgerClaimMergesALargeChangedSource(t *testing.T) {
+	withPersistedConfig(t, true)
+	store := newStubFilerStore()
+	srcKey := KvKeyDeletionLedger + ".filer-old:8888"
+	const count = 300_000
+	ledger := func(first int) []byte {
+		ids := make([]string, count)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("%d,%016x", 1+i%50, first+i)
+		}
+		payload, _ := json.Marshal(ids)
+		return payload
+	}
+	store.kv[srcKey] = ledger(0)
+	index, _ := json.Marshal([]string{srcKey})
+	store.kv[KvKeyDeletionLedgerIndex] = index
+	srcReads := 0
+	store.kvGetHook = func(key []byte) {
+		if string(key) == srcKey {
+			if srcReads++; srcReads == 2 {
+				store.kv[srcKey] = ledger(count / 2)
+			}
+		}
+	}
+
+	f := newLedgerTestFiler(store)
+	f.Dlm = lock_manager.NewDistributedLockManager("filer-new:9999")
+	claimed := make(chan bool, 1)
+	go func() { claimed <- f.reloadDeletionLedger() }()
+	select {
+	case ok := <-claimed:
+		if want := count + count/2; !ok || f.pendingDeletionCount() != want {
+			t.Fatalf("claim succeeded %v with %d ids, want %d", ok, f.pendingDeletionCount(), want)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the claim of a ledger with %d ids is not done after 30 s", count)
+	}
+}
+
 // An expired retry item must not erase a newer enqueue for the same file id:
 // expiry forgets only the epoch the retry item recorded.
 func TestForgetDeletionEpochSkipsNewer(t *testing.T) {
