@@ -340,23 +340,31 @@ func TestRenameOfDirectoryRunsAgainAfterConcurrentWrite(t *testing.T) {
 	}
 }
 
-// waitedForStream notes when its client got a response without entries after
-// the rename's own.
+// waitedForStream notes when its client got a response without entries while
+// the store committed, and after the rename's own.
 type waitedForStream struct {
 	commitStampedStream
-	own   int
-	heard chan struct{}
+	own        int
+	committing chan struct{}
+	heard      chan struct{}
+}
+
+func closeOnce(c chan struct{}) {
+	select {
+	case <-c:
+	default:
+		close(c)
+	}
 }
 
 func (s *waitedForStream) Send(resp *filer_pb.StreamRenameEntryResponse) error {
-	if resp.EventNotification.GetOldEntry() != nil {
+	switch {
+	case resp.EventNotification.GetOldEntry() != nil:
 		s.own++
-	} else if s.own == 4 {
-		select {
-		case <-s.heard:
-		default:
-			close(s.heard)
-		}
+	case s.own == 0 && s.store.commitCount() == 1:
+		closeOnce(s.committing)
+	case s.own == 4:
+		closeOnce(s.heard)
 	}
 	return s.commitStampedStream.Send(resp)
 }
@@ -377,26 +385,33 @@ func (q *slowQueue) SendMessage(key string, message proto.Message) error {
 }
 
 // A client gives a rename up that it hears nothing from. One that holds its
-// responses for long, or takes long to finish, sends some without entries,
-// which move nothing there.
+// responses, waits on its store, or takes long to finish, sends some without
+// entries, which move nothing there.
 func TestStreamRenameKeepsItsClientWaiting(t *testing.T) {
 	defer func(d time.Duration) { renameKeepAlive = d }(renameKeepAlive)
-	renameKeepAlive = time.Nanosecond
+	renameKeepAlive = time.Millisecond
 	store := newTxnRenameStore()
 	store.entries["/ckpt/tmp"] = newDirectoryEntry("/ckpt/tmp", 101)
 	store.entries["/ckpt/tmp/w0"] = fileEntryWithChunk("/ckpt/tmp/w0", 102, "1,0a01")
-	heard := make(chan struct{})
+	committing, heard := make(chan struct{}), make(chan struct{})
+	store.refuse = func(int) error {
+		select {
+		case <-committing:
+			return nil
+		case <-time.After(10 * time.Second):
+			return errors.New("the client heard nothing while the store committed")
+		}
+	}
 	queue := &slowQueue{heard: heard}
 	swapNotificationQueue(t, queue)
 	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
-	stream := &waitedForStream{commitStampedStream: commitStampedStream{store: store}, heard: heard}
+	stream := &waitedForStream{commitStampedStream: commitStampedStream{store: store}, committing: committing, heard: heard}
 
 	if err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
 		OldDirectory: "/ckpt", OldName: "tmp", NewDirectory: "/ckpt", NewName: "step-1",
 	}, stream); err != nil {
 		t.Fatalf("StreamRenameEntry: %v", err)
 	}
-	moving := 0
 	for i, resp := range stream.sent {
 		event := resp.EventNotification
 		if event == nil {
@@ -405,12 +420,9 @@ func TestStreamRenameKeepsItsClientWaiting(t *testing.T) {
 		if event.OldEntry != nil && stream.at[i] == 0 {
 			t.Fatalf("response %d has entries before the commit: %+v", i, event)
 		}
-		if event.OldEntry == nil && event.NewEntry == nil && stream.at[i] == 0 {
-			moving++
-		}
 	}
-	if moving != 4 || stream.own != 4 {
-		t.Fatalf("client got %d responses without entries before the commit and %d of the rename, want 4 and 4", moving, stream.own)
+	if stream.own != 4 {
+		t.Fatalf("client got %d responses of the rename, want 4", stream.own)
 	}
 	if events := queue.snapshot(); len(events) != 2 {
 		t.Fatalf("metadata events = %d, want 2: the client hears from the rename while it finishes", len(events))
