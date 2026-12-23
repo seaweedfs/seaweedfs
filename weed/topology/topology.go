@@ -988,7 +988,7 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	// retries a failed pick with this option. A layout dropped during the pick
 	// still names the collection that made it.
 	bound := func() bool {
-		if found && option.collection == nil && volumeLayout.collection == c {
+		if found && option.collection == nil && volumeLayout.owner == c {
 			option.collection, option.deletesSeen = c, deletes
 		}
 		return option.collection != nil

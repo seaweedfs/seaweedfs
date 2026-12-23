@@ -60,8 +60,8 @@ const oversizedVerdictTTL = 24 * time.Hour
 
 // mapping from volume to its locations, inverted from server to volume
 type VolumeLayout struct {
-	// collection is the collection that made the layout.
-	collection    *Collection
+	// owner is the collection that made the layout.
+	owner         *Collection
 	growRequest   atomic.Bool
 	lastGrowCount atomic.Uint32
 	rp            *super_block.ReplicaPlacement
