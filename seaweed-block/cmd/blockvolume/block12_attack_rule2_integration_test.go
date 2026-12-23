@@ -367,25 +367,33 @@ func TestBlock12AttackRule2_SettlerLossStopsGuestIO(t *testing.T) {
 		})
 	}
 	e.f.arm(faultApplyForeignLoseReply)
-	acked, refused := guestUntilRefused(c, 4096, 2*time.Minute, "r10")
+	const bound = 2 * time.Minute
+	g := guestUntilRefused(c, 4096, bound, "r10")
 	code := u.awaitExit(120 * time.Second)
 	c.close()
 	e.f.mu.Lock()
 	foreignErr, foreign := e.f.foreignErr, e.f.foreignRec
 	e.f.mu.Unlock()
-	t.Logf("OBSERVED store front: %v; foreign write err %v; guest: %d flushes acknowledged, then %v; exit %d", e.f.log(), foreignErr, acked, refused, code)
+	t.Logf("OBSERVED store front: %v; foreign write err %v; guest: %d flushes acknowledged, then at %s answered %v / other %v; exit %d",
+		e.f.log(), foreignErr, g.acked, g.at.Round(time.Millisecond), g.answered, g.other, code)
 	if foreignErr != nil || foreign == nil {
 		t.Fatalf("setup: the foreign record did not land and read back (err %v); store front saw %v", foreignErr, e.f.log())
 	}
-	g, err := strconv.ParseUint(string(foreign.Extended["swb.layout.gen"]), 10, 64)
+	gen, err := strconv.ParseUint(string(foreign.Extended["swb.layout.gen"]), 10, 64)
 	if err != nil {
 		t.Fatalf("the foreign record's generation: %v", err)
 	}
-	if h, _, err := layout.DecodeNamedHead(foreign.Content, g, nil); err != nil || h.Holder != "intruder/r1" {
+	if h, _, err := layout.DecodeNamedHead(foreign.Content, gen, nil); err != nil || h.Holder != "intruder/r1" {
 		t.Fatalf("the foreign record read back is not the other writer's (holder %q, err %v)", h.Holder, err)
 	}
-	if refused == nil {
-		t.Errorf("the guest's I/O was never refused within the bound after the binding was lost (%d flushes acknowledged)", acked)
+	switch {
+	case g.answered != nil && g.at <= bound:
+	case g.answered != nil:
+		t.Errorf("the guest's refusal (%v) completed %s after the loop began, past the %s bound", g.answered, g.at, bound)
+	case g.other != nil:
+		t.Errorf("the guest's I/O ended without an answered refusal: %v (a disconnect, timeout or malformed reply is not a refusal)", g.other)
+	default:
+		t.Errorf("the guest's I/O was never refused within %s after the binding was lost (%d flushes acknowledged)", bound, g.acked)
 	}
 	if code != 75 || !u.cur.has("binding_lost") {
 		t.Errorf("the lost binding ended the process with %d (want 75 binding_lost); its log ends:\n%s", code, u.cur.tail(30))
@@ -424,14 +432,14 @@ func r10UnboundControl(t *testing.T) {
 	t.Logf("OBSERVED the cut: %s", first)
 	settled := time.Now()
 	acked, tried := r.serveWindow(t, 20*time.Second, "r10-probe")
-	t.Logf("OBSERVED guest probes in the 20 s after the settler's read of the foreign record: %d of %d acknowledged", acked, tried)
+	t.Logf("OBSERVED guest probes in the 20 s after the cut answered (no binding, so no settler read): %d of %d acknowledged", acked, tried)
 	t.Logf("OBSERVED HEAD updates seen by the front: %v", r.f.log())
 	out, code := r.cut(t, "20s")
 	t.Logf("OBSERVED a cut afterwards: exit %d %s", code, out)
 	holderLog(t, r.holder, "lost the volume", "fenc", "settle", "exiting", "not serving")
 	_ = settled
 	if acked > 0 {
-		t.Errorf("VIOLATION (R10): the holder acknowledged %d guest writes after its settler read a different higher record (lost)", acked)
+		t.Errorf("RED CONTROL (R10, no binding): the holder acknowledged %d guest writes after a different higher record was written", acked)
 	}
 }
 
