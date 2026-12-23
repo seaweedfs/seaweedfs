@@ -24,10 +24,9 @@ import (
 // this mount has listed.
 type lostNameRun struct {
 	*testing.T
-	wfs     *WFS
-	fake    *hardLinkFiler
-	inode   uint64
-	dropped []string // the kernel lookups dropped
+	wfs   *WFS
+	fake  *hardLinkFiler
+	inode uint64
 }
 
 func newLostNameRun(t *testing.T) *lostNameRun {
@@ -38,14 +37,6 @@ func newLostNameRun(t *testing.T) *lostNameRun {
 	r := &lostNameRun{T: t, wfs: wfs, fake: fake, inode: inode}
 	wfs.inodeToPath.MarkChildrenCached("/")
 	r.cache("tmp")
-	oldEntry, oldInode := kernelEntryNotify, kernelInodeNotify
-	kernelEntryNotify = func(_ *fuse.Server, _ uint64, name string) fuse.Status {
-		r.dropped = append(r.dropped, name)
-		return fuse.OK
-	}
-	kernelInodeNotify = func(*fuse.Server, uint64, int64, int64) fuse.Status { return fuse.OK }
-	t.Cleanup(func() { kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode })
-	wfs.fuseServer = &fuse.Server{}
 	return r
 }
 
@@ -124,9 +115,10 @@ const staleHandle = fuse.Status(syscall.ESTALE)
 // look the name up again.
 func TestPeerRenameKeepsWritesToTheOldNameOffTheFile(t *testing.T) {
 	r := newLostNameRun(t)
+	dropped := recordKernelDrops(t, r.wfs)
 	r.rename("tmp", "final", 77)
-	if !slices.Contains(r.dropped, "tmp") {
-		t.Fatalf("kernel lookups dropped: %v, want tmp", r.dropped)
+	if !slices.Contains(dropped(), "tmp") {
+		t.Fatalf("kernel lookups dropped: %v, want tmp", dropped())
 	}
 	r.open(1, os.O_WRONLY, staleHandle)
 	r.open(2, os.O_RDWR, staleHandle)
@@ -523,6 +515,7 @@ func (r *lostNameRun) create(pid uint32, dir uint64, name string, want fuse.Stat
 // each name.
 func TestPeerRenamesTheDirectoryOfAFile(t *testing.T) {
 	r := newLostNameRun(t)
+	dropped := recordKernelDrops(t, r.wfs)
 	table := r.wfs.inodeToPath
 	dir := table.Lookup("/dir", 1, true, false, 50, true)
 	table.MovePath("/tmp", "/dir/tmp", 0)
@@ -531,8 +524,8 @@ func TestPeerRenamesTheDirectoryOfAFile(t *testing.T) {
 		OldEntry: &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: attributes},
 		NewEntry: &filer_pb.Entry{Name: "dir.old", IsDirectory: true, Attributes: attributes}, NewParentPath: "/", Signatures: []int32{77},
 	}})
-	if !slices.Contains(r.dropped, "dir") {
-		t.Fatalf("kernel lookups dropped: %v, want dir", r.dropped)
+	if !slices.Contains(dropped(), "dir") {
+		t.Fatalf("kernel lookups dropped: %v, want dir", dropped())
 	}
 	table.MovePath("/dir/tmp", "/dir.old/tmp", 0)
 	for _, pid := range []uint32{1, 0} {
@@ -590,9 +583,10 @@ func TestLookupBeforeThePeersEventIsApplied(t *testing.T) {
 // files by their handles.
 func TestLostNameIsAnotherClients(t *testing.T) {
 	r := newLostNameRun(t)
+	dropped := recordKernelDrops(t, r.wfs)
 	r.rename("tmp", "final", r.wfs.signature)
-	if len(r.dropped) != 0 {
-		t.Fatalf("kernel lookups dropped after this mount's own rename: %v", r.dropped)
+	if names := dropped(); len(names) != 0 {
+		t.Fatalf("kernel lookups dropped after this mount's own rename: %v", names)
 	}
 	r.open(1, os.O_WRONLY, fuse.OK)
 
