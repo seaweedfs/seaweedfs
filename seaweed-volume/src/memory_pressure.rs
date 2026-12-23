@@ -753,19 +753,23 @@ mod tests {
         monitor.sample();
         *reading.lock().unwrap() = Reading::Failed;
         monitor.sample();
-        assert!(pressure.refusing() && !pressure.admit(), "the refusal ended");
+        assert!(
+            pressure.refusing() && !pressure.admit(),
+            "the refusal ended"
+        );
         *reading.lock().unwrap() = Reading::Used(690);
         monitor.sample();
         *reading.lock().unwrap() = Reading::Failed;
-        let mut size = RAMP_FIRST;
-        while size <= RAMP_LAST {
+        let mut admitted = || {
             monitor.sample();
-            size *= 2;
+            (0..2 * RAMP_LAST).take_while(|_| pressure.admit()).count() as i64
+        };
+        let mut want = 2 * RAMP_FIRST;
+        while want <= RAMP_LAST {
+            assert_eq!(admitted(), want);
+            want *= 2;
         }
-        assert!(
-            (0..2 * RAMP_LAST).all(|_| pressure.admit()),
-            "refused after the ramp"
-        );
+        assert_eq!(admitted(), 2 * RAMP_LAST, "after the ramp");
     }
 
     /// The sample that starts a refusal must not let more in first, least of
