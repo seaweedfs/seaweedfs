@@ -140,3 +140,50 @@ func TestVersionedRoutedPutAfterConcurrentDeleteBecomesLatest(t *testing.T) {
 		t.Fatalf("latest version = %q, want the returned version %q (delete marker %q)", got, versionId, markerId)
 	}
 }
+
+// A delete marker minted after a routed PUT's id but committed before the
+// PUT's transaction must not stay latest over the accepted write.
+func TestVersionedRoutedPutAfterNewerDeleteMarkerBecomesLatest(t *testing.T) {
+	filerImpl, s3a := newVersionedPutFiler(t)
+	filerAddr := s3a.option.Filers[0]
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, filerAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{filerAddr}, 1)
+
+	markerId, firstPut := "", ""
+	filerImpl.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+		if markerId != "" {
+			return
+		}
+		firstPut = req.Mutations[0].Entry.Name
+		markerId = generateVersionId(true)
+		markerName := "v_" + markerId
+		filerImpl.entries["/buckets/b/k.versions/"+markerName] = &filer_pb.Entry{
+			Name:       markerName,
+			Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{
+				s3_constants.ExtVersionIdKey:    []byte(markerId),
+				s3_constants.ExtDeleteMarkerKey: []byte("true"),
+			},
+		}
+		pointer := filerImpl.entries["/buckets/b/k.versions"]
+		pointer.Extended[s3_constants.ExtLatestVersionIdKey] = []byte(markerId)
+		pointer.Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte(markerName)
+	}
+
+	r := httptest.NewRequest(http.MethodPut, "/b/k", strings.NewReader("new"))
+	versionId, _, code, _ := s3a.putVersionedObject(r, "b", "k", r.Body, "")
+	if code != s3err.ErrNone {
+		t.Fatalf("PUT = %v", code)
+	}
+	if got := latestVersionId(filerImpl); got != versionId {
+		t.Fatalf("latest version = %q, want the returned version %q (delete marker %q)", got, versionId, markerId)
+	}
+	if compareVersionIds(markerId, versionId) <= 0 {
+		t.Fatalf("version %q does not order after delete marker %q", versionId, markerId)
+	}
+	filerImpl.mu.Lock()
+	defer filerImpl.mu.Unlock()
+	if _, ok := filerImpl.entries["/buckets/b/k.versions/"+firstPut]; ok && firstPut != s3a.getVersionFileName(versionId) {
+		t.Fatalf("refused attempt %s left a version file", firstPut)
+	}
+}

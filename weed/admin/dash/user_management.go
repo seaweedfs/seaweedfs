@@ -18,6 +18,9 @@ var (
 	ErrAccessKeyInUse = errors.New("access key already in use")
 	ErrUserNotFound   = errors.New("user not found")
 	ErrInvalidInput   = errors.New("invalid input")
+
+	// ErrUserHasServiceAccounts is returned when a user to be deleted still parents service accounts
+	ErrUserHasServiceAccounts = errors.New("user has service accounts")
 )
 
 // CreateObjectStoreUser creates a new user using the credential manager
@@ -157,8 +160,19 @@ func (s *AdminServer) DeleteObjectStoreUser(username string) error {
 
 	ctx := context.Background()
 
+	// Like DeleteUser in the IAM API: a service account must not outlive its parent, or its
+	// key works again as soon as a user with the same name is created.
+	accounts, err := s.GetServiceAccounts(ctx, username)
+	if err != nil {
+		return err
+	}
+	if len(accounts) > 0 {
+		return fmt.Errorf("cannot delete user %s: %w (%d). Delete service accounts first",
+			username, ErrUserHasServiceAccounts, len(accounts))
+	}
+
 	// Delete user using credential manager
-	err := s.credentialManager.DeleteUser(ctx, username)
+	err = s.credentialManager.DeleteUser(ctx, username)
 	if err != nil {
 		if err == credential.ErrUserNotFound {
 			return fmt.Errorf("user %s not found", username)

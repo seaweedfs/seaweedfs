@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -516,6 +517,39 @@ func TestDeletionLedgerUnreadableForeignBlocks(t *testing.T) {
 	}
 }
 
+// refusedOnceStore refuses the first write of a key, as a SQL database that gave
+// up waiting for a lock does.
+type refusedOnceStore struct {
+	*stubFilerStore
+	key string
+}
+
+func (s *refusedOnceStore) KvPut(ctx context.Context, key []byte, value []byte) error {
+	if string(key) == s.key {
+		s.key = ""
+		return errors.New("lock wait timeout exceeded")
+	}
+	return s.stubFilerStore.KvPut(ctx, key, value)
+}
+
+// The index is what leads a filer that restarts under a new address to the
+// ledger, so a refused write of it is tried again, over what a peer may have
+// written in between.
+func TestDeletionLedgerIndexWriteIsTriedAgain(t *testing.T) {
+	withPersistedConfig(t, true)
+	store := &refusedOnceStore{stubFilerStore: newStubFilerStore(), key: KvKeyDeletionLedgerIndex}
+	f := newLedgerTestFiler(store)
+	f.Dlm = lock_manager.NewDistributedLockManager("filer-a:8888")
+
+	f.queueDeletions(false, "1,01")
+	f.snapshotDeletionLedger()
+
+	keys, err := f.readLedgerIndex(context.Background())
+	if err != nil || !slices.Equal(keys, []string{KvKeyDeletionLedger + ".filer-a:8888"}) {
+		t.Fatalf("index = %v, %v, want this filer's ledger", keys, err)
+	}
+}
+
 // A live filer's ledger is not deleted when it republished between the claim's
 // read and cleanup: the source stays and its newer ids merge into the claim.
 // The hook swaps the source content on its second read — the claim's first
@@ -553,6 +587,47 @@ func TestDeletionLedgerClaimKeepsChangedSource(t *testing.T) {
 	persisted, ok := readPersistedLedger(t, f)
 	if !ok || len(persisted) != 3 {
 		t.Fatalf("merged ids must be durable under our key, got %v", persisted)
+	}
+}
+
+// A busy filer can have a million deletions pending, and the claim runs before
+// the new filer serves: comparing every id with every other takes hours.
+func TestDeletionLedgerClaimMergesALargeChangedSource(t *testing.T) {
+	withPersistedConfig(t, true)
+	store := newStubFilerStore()
+	srcKey := KvKeyDeletionLedger + ".filer-old:8888"
+	const count = 300_000
+	ledger := func(first int) []byte {
+		ids := make([]string, count)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("%d,%016x", 1+i%50, first+i)
+		}
+		payload, _ := json.Marshal(ids)
+		return payload
+	}
+	store.kv[srcKey] = ledger(0)
+	index, _ := json.Marshal([]string{srcKey})
+	store.kv[KvKeyDeletionLedgerIndex] = index
+	srcReads := 0
+	store.kvGetHook = func(key []byte) {
+		if string(key) == srcKey {
+			if srcReads++; srcReads == 2 {
+				store.kv[srcKey] = ledger(count / 2)
+			}
+		}
+	}
+
+	f := newLedgerTestFiler(store)
+	f.Dlm = lock_manager.NewDistributedLockManager("filer-new:9999")
+	claimed := make(chan bool, 1)
+	go func() { claimed <- f.reloadDeletionLedger() }()
+	select {
+	case ok := <-claimed:
+		if want := count + count/2; !ok || f.pendingDeletionCount() != want {
+			t.Fatalf("claim succeeded %v with %d ids, want %d", ok, f.pendingDeletionCount(), want)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the claim of a ledger with %d ids is not done after 30 s", count)
 	}
 }
 

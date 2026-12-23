@@ -34,7 +34,8 @@ func (s3a *S3ApiServer) objectWriteOwner(bucket, object string) pb.ServerAddress
 // latestPointerRecompute builds the RECOMPUTE_LATEST mutation that re-derives an
 // object's .versions pointer. excludeName, when set, omits a version about to be
 // deleted (so the pointer is repointed before the blob is removed); demote, when
-// set, stamps the displaced prior latest with NoncurrentSinceNs.
+// set, stamps the displaced prior latest with NoncurrentSinceNs and clears a stale
+// one from the version made current.
 func (s3a *S3ApiServer) latestPointerRecompute(bucket, object string, useInvertedFormat bool, excludeName string, demote bool) *filer_pb.ObjectMutation {
 	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	vdir, vname := util.FullPath(versionsPath).DirAndName()
@@ -323,7 +324,7 @@ func (s3a *S3ApiServer) routedDeleteNullMarker(owner pb.ServerAddress, bucket, o
 
 func (s3a *S3ApiServer) routedDeleteVersionFile(owner pb.ServerAddress, bucket, object, versionId string, useInvertedFormat, worm, bypass, metadataOnly bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
 	versionFileName := s3a.getVersionFileName(versionId)
-	recompute := s3a.latestPointerRecompute(bucket, object, useInvertedFormat, versionFileName, false)
+	recompute := s3a.latestPointerRecompute(bucket, object, useInvertedFormat, versionFileName, true)
 	recompute.GetRecompute().OnlyIfCurrentName = versionFileName
 	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	if ifMatch != nil {
@@ -573,10 +574,24 @@ func ownerRefusedNonEmpty(resp *filer_pb.ObjectTransactionResponse) bool {
 // committing atomically under the object's per-path lock; off the ring
 // updateLatestVersionInDirectory does it under the object write lock.
 func (s3a *S3ApiServer) versionedFinalize(bucket, object string, versionId *string, useInvertedFormat bool) *putFinalize {
+	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	return &putFinalize{
 		lockKey: s3a.toFilerPath(bucket, object),
 		mutations: func() []*filer_pb.ObjectMutation {
 			return []*filer_pb.ObjectMutation{s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)}
+		},
+		latestGuard: func() (string, *filer_pb.WriteCondition) {
+			versionsEntry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, s3a.bucketDir(bucket), object+s3_constants.VersionsFolder)
+			if err != nil && !isObjectEntryMiss(err) {
+				return "", nil
+			}
+			if err != nil {
+				versionsEntry = nil
+			}
+			return versionsPath, &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+				ExpectedEntry: versionsEntry,
+			}}}
 		},
 		newVersion: func(entry *filer_pb.Entry) string {
 			*versionId = generateVersionId(useInvertedFormat)

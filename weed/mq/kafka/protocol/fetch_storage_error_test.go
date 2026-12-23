@@ -54,6 +54,13 @@ func TestFetchReportsOffsetOutOfRange(t *testing.T) {
 	checkFetchPartitionError(t, mq, ErrorCodeOffsetOutOfRange)
 }
 
+// A partition without a reachable leader is an error, so the client backs off instead of repeating an empty fetch at once.
+func TestFetchReportsLostLeader(t *testing.T) {
+	mq := &storageErrorMQHandler{FastMockHandler: FastMockHandler{topics: []string{"events"}},
+		readErr: fmt.Errorf("failed to fetch records: %w: connection refused", integration.ErrNotLeaderOrFollower)}
+	checkFetchPartitionError(t, mq, ErrorCodeNotLeaderOrFollower)
+}
+
 func checkFetchReportsStorageError(t *testing.T, laterErr error) {
 	mq := &storageErrorMQHandler{FastMockHandler: FastMockHandler{topics: []string{"events"}}, laterErr: laterErr}
 	checkFetchPartitionError(t, mq, ErrorCodeKafkaStorageError)

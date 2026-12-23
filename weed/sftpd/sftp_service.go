@@ -14,8 +14,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
+	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/auth"
-	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
 	"golang.org/x/crypto/ssh"
 	"google.golang.org/grpc"
 )

@@ -527,3 +527,147 @@ func TestBatchDeleteNamesTheDeleteMarker(t *testing.T) {
 	require.Empty(t, version.Errors)
 	require.Equal(t, []ObjectIdentifier{{Key: "k", VersionId: object}}, version.DeletedObjects)
 }
+
+// Deleting the latest version by id makes the older version current again, so
+// its NoncurrentSinceNs from the first overwrite must go: a later demotion that
+// misses the re-stamp would otherwise expire it from that old time.
+func TestDeleteLatestVersionClearsPromotedNoncurrentStamp(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	volume := startFakeVolumeServer(t)
+	owner := &ambiguousPutFiler{volume: volume, apply: true, entries: map[string]*filer_pb.Entry{}}
+	ownerAddr := startFakeFiler(t, owner)
+	s3a := newPutTestServer(t, ownerAddr)
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("bucket", &BucketConfig{Name: "bucket", Versioning: s3_constants.VersioningEnabled})
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+
+	put := func(body string) string {
+		r := httptest.NewRequest(http.MethodPut, "/bucket/key", strings.NewReader(body))
+		r = mux.SetURLVars(r, map[string]string{"bucket": "bucket", "object": "key"})
+		w := httptest.NewRecorder()
+		s3a.PutObjectHandler(w, r)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		return w.Header().Get("x-amz-version-id")
+	}
+	first := put("one")
+	second := put("two")
+	firstKey := "/buckets/bucket/key.versions/v_" + first
+
+	owner.mu.Lock()
+	require.NotEmpty(t, owner.entries[firstKey].Extended[s3_constants.ExtNoncurrentSinceNsKey], "first version not stamped when overwritten")
+	owner.mu.Unlock()
+
+	del := httptest.NewRequest(http.MethodDelete, "/bucket/key?versionId="+second, nil)
+	del = mux.SetURLVars(del, map[string]string{"bucket": "bucket", "object": "key"})
+	delResult := httptest.NewRecorder()
+	s3a.DeleteObjectHandler(delResult, del)
+	require.Equal(t, http.StatusNoContent, delResult.Code, delResult.Body.String())
+
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	pointer := owner.entries["/buckets/bucket/key.versions"]
+	require.NotNil(t, pointer)
+	require.Equal(t, "v_"+first, string(pointer.Extended[s3_constants.ExtLatestVersionFileNameKey]))
+	_, stale := owner.entries[firstKey].Extended[s3_constants.ExtNoncurrentSinceNsKey]
+	require.False(t, stale, "promoted version kept its NoncurrentSinceNs")
+}
+
+// The same promotion off the ring, where the gateway re-points the pointer.
+func TestUpdateLatestVersionAfterDeletionClearsPromotedNoncurrentStamp(t *testing.T) {
+	filer := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/bucket/key.versions": {
+			Name:        "key.versions",
+			IsDirectory: true,
+			Attributes:  &filer_pb.FuseAttributes{FileMode: uint32(0755) | 1<<31},
+			Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte("200"),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_200"),
+			},
+		},
+		"/buckets/bucket/key.versions/v_100": {
+			Name:       "v_100",
+			Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{
+				s3_constants.ExtVersionIdKey:         []byte("100"),
+				s3_constants.ExtNoncurrentSinceNsKey: []byte("5"),
+			},
+		},
+	}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+
+	require.NoError(t, s3a.updateLatestVersionAfterDeletion(context.Background(), "bucket", "key"))
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.Equal(t, "v_100", string(filer.entries["/buckets/bucket/key.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]))
+	_, stale := filer.entries["/buckets/bucket/key.versions/v_100"].Extended[s3_constants.ExtNoncurrentSinceNsKey]
+	require.False(t, stale, "promoted version kept its NoncurrentSinceNs")
+}
+
+// Off the ring, deleting the latest version re-points the pointer before the
+// blob goes, and that path must clear the promoted version's stamp as well.
+func TestDeleteLatestVersionOffRingClearsPromotedNoncurrentStamp(t *testing.T) {
+	versionEntry := func(id string, ext map[string][]byte) *filer_pb.Entry {
+		ext[s3_constants.ExtVersionIdKey] = []byte(id)
+		return &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{}, Extended: ext}
+	}
+	filer := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/bucket/key.versions": {
+			Name:        "key.versions",
+			IsDirectory: true,
+			Attributes:  &filer_pb.FuseAttributes{FileMode: uint32(0755) | 1<<31},
+			Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte("200"),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_200"),
+			},
+		},
+		"/buckets/bucket/key.versions/v_100": versionEntry("100", map[string][]byte{s3_constants.ExtNoncurrentSinceNsKey: []byte("5")}),
+		"/buckets/bucket/key.versions/v_200": versionEntry("200", map[string][]byte{}),
+	}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+
+	require.NoError(t, s3a.deleteVersionFile(context.Background(), "bucket", "key", "200", false))
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.Nil(t, filer.entries["/buckets/bucket/key.versions/v_200"])
+	require.Equal(t, "v_100", string(filer.entries["/buckets/bucket/key.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]))
+	_, stale := filer.entries["/buckets/bucket/key.versions/v_100"].Extended[s3_constants.ExtNoncurrentSinceNsKey]
+	require.False(t, stale, "promoted version kept its NoncurrentSinceNs")
+}
+
+// A tagging write that lands between the clear's read and its write must not be
+// rolled back by it.
+func TestClearVersionNoncurrentKeepsConcurrentUpdate(t *testing.T) {
+	const key = "/buckets/bucket/key.versions/v_100"
+	filer := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{
+		key: {
+			Name:       "v_100",
+			Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{
+				s3_constants.ExtVersionIdKey:         []byte("100"),
+				s3_constants.ExtNoncurrentSinceNsKey: []byte("5"),
+			},
+		},
+	}}
+	updates := 0
+	filer.beforeUpdate = func() {
+		if updates == 0 {
+			filer.entries[key].Extended[s3_constants.AmzObjectTagging+"-k"] = []byte("v")
+		}
+		updates++
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+
+	s3a.clearVersionNoncurrent("/buckets/bucket/key.versions", "v_100")
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.Equal(t, 2, updates)
+	stored := filer.entries[key]
+	require.Equal(t, "v", string(stored.Extended[s3_constants.AmzObjectTagging+"-k"]), "concurrent tag write lost")
+	_, stale := stored.Extended[s3_constants.ExtNoncurrentSinceNsKey]
+	require.False(t, stale, "NoncurrentSinceNs not cleared after the retry")
+}

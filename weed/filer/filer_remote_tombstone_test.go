@@ -642,3 +642,21 @@ func TestLookupOfAQuicklyDeletedFileRecreatesNothing(t *testing.T) {
 	_, stored := store.entries[string(lockPath)]
 	assert.False(t, stored, "the lookup must not persist an entry for the deleted path")
 }
+
+// TestListingWithoutLazyListingDoesNotWaitForRebuild: a mount that never lists
+// its remote (listing_cache_ttl_seconds 0, the default) does not hold its
+// listings for the replay, which retries for minutes when a log piece is gone.
+func TestListingWithoutLazyListingDoesNotWaitForRebuild(t *testing.T) {
+	stub := &countingRemoteClient{}
+	f, _ := newMountedTestFiler(t, "stub_tomb_listing", stub, 0)
+	gate := make(chan struct{})
+	defer close(gate)
+	f.remoteTombstonesDone.Store(&gate)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	f.maybeLazyListFromRemote(ctx, "/buckets/mybucket")
+	assert.NoError(t, ctx.Err())
+	assert.Less(t, time.Since(start), time.Second)
+}

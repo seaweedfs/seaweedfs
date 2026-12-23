@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -507,6 +508,38 @@ func (f *Filer) SetStore(store FilerStore) (isFresh bool) {
 	f.startDeletionLedgerSnapshotter()
 
 	return isFresh
+}
+
+// localStores keep their data in this filer's own files, so that no other filer
+// can start on the same one.
+var localStores = []string{"leveldb", "leveldb2", "leveldb3", "rocksdb", "sqlite"}
+
+// storeSignatureSettleTime is how long a filer that starts on an empty store
+// waits before it reads the store's id again. Every id is written by a filer that
+// looked for one before the first was there, so by then the last one is.
+const storeSignatureSettleTime = time.Second
+
+// settleFilerStoreSignature makes filers that start together on one empty store
+// use one id. Those that find none each write their own, and only the last one
+// stays. A filer that went on with another would take its peers for filers with
+// a store of their own, and replay their changes into the store it shares with
+// them. A store with entries got its id before them, and is not waited for.
+func (f *Filer) settleFilerStoreSignature(store FilerStore, isFresh bool) {
+	if slices.Contains(localStores, store.GetName()) {
+		return
+	}
+	if !isFresh {
+		inUse := false
+		_, err := f.Store.ListDirectoryEntries(context.Background(), "/", "", false, 1, func(*Entry) (bool, error) {
+			inUse = true
+			return false, nil
+		})
+		if err == nil && inUse {
+			return
+		}
+	}
+	time.Sleep(storeSignatureSettleTime)
+	f.setOrLoadFilerStoreSignature(store)
 }
 
 func (f *Filer) setOrLoadFilerStoreSignature(store FilerStore) (isFresh bool) {

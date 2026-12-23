@@ -234,6 +234,40 @@ func openUploadSvc(versioning string, txnResp *filer_pb.ObjectTransactionRespons
 	}
 }
 
+type cleanUploadsTestFiler struct {
+	*fsDuTestFilerServer
+}
+
+func (s cleanUploadsTestFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
+}
+
+func TestS3CleanUploadsFailsWhenABucketFails(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		failing bool
+		wantErr string // "" for success
+	}{
+		{name: "all buckets cleaned"},
+		{name: "one bucket fails", failing: true, wantErr: "failed cleanup uploads for 1 of 2 buckets: a"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			filer := newFsDuTestFilerServer()
+			filer.addDir("/buckets/a")
+			filer.addDir("/buckets/b")
+			filer.failing["/buckets/a/.uploads"] = tt.failing
+
+			err := (&commandS3CleanUploads{}).Do(nil, newFsDuTestCommandEnv(t, cleanUploadsTestFiler{filer}), io.Discard)
+			if tt.wantErr == "" && err != nil || tt.wantErr != "" && (err == nil || err.Error() != tt.wantErr) {
+				t.Errorf("error %v, want %q", err, tt.wantErr)
+			}
+			if filer.listed["/buckets/b/.uploads"] == 0 {
+				t.Error("the bucket after the failing one was not cleaned")
+			}
+		})
+	}
+}
+
 func TestRemoveUploadDir(t *testing.T) {
 	c := &commandS3CleanUploads{}
 	const uploadsDir = "/buckets/b/" + s3_constants.MultipartUploadsFolder
