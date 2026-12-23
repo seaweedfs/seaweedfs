@@ -715,6 +715,9 @@ func (s *Session) handleAdminConnect(req *Request, cd *ConnectData, qid, queueSi
 	// do not call. Store unit matches V2 (uint32 round-trip; QA
 	// constraint #2 keeps this store-only, no timer).
 	ctrl.setKATO(req.capsule.D12)
+	if ana := s.handler.ANAProvider(); ana != nil {
+		ctrl.tellANA(ana)
+	}
 	s.connected.Store(true)
 	if s.target != nil {
 		s.target.stats.adminConnects.Add(1)

@@ -75,6 +75,12 @@ type adminController struct {
 	// event completion can use the initiator's original command id.
 	pendingAERCID    uint16
 	pendingAERHasCID bool // distinguishes CID 0 (valid) from "no pending"
+
+	// anaTold is the ANA report the host has: the one at Connect, then the one
+	// of each log page read that clears the event. A notice masks the event
+	// until such a read (NVMe 1.3 §5.2).
+	anaTold   anaReport
+	anaMasked bool
 }
 
 // newAdminController constructs a controller in its boot state:
@@ -233,8 +239,8 @@ func (c *adminController) getKATO() uint32 {
 // rejects with AER-limit-exceeded).
 //
 // If an ANA provider is wired, Phase 127 can complete the parked AER when the
-// ANA change count advances. Otherwise the AER remains parked until admin
-// session close.
+// host does not have the current ANA report. Otherwise the AER remains parked
+// until admin session close.
 func (c *adminController) tryParkAER(cid uint16) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -246,14 +252,25 @@ func (c *adminController) tryParkAER(cid uint16) bool {
 	return true
 }
 
-// completePendingAER consumes the pending AER slot and returns the CID that
-// must be used for the asynchronous event completion.
-func (c *adminController) completePendingAER() (uint16, bool) {
+// tellANA returns the ANA report for the host and records that the host has it.
+// It is read under the lock, so an older report never replaces a newer one.
+func (c *adminController) tellANA(ana ANAProvider) anaReport {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.pendingAERHasCID {
+	c.anaTold, c.anaMasked = readANAReport(ana), false
+	return c.anaTold
+}
+
+// completeAERForANA consumes the pending AER slot if the host does not have the
+// current ANA report and no notice is on its way already. It returns the CID
+// that must be used for the asynchronous event completion.
+func (c *adminController) completeAERForANA(ana ANAProvider) (uint16, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.pendingAERHasCID || readANAReport(ana) == c.anaTold || c.anaMasked {
 		return 0, false
 	}
+	c.anaMasked = true
 	cid := c.pendingAERCID
 	c.pendingAERCID = 0
 	c.pendingAERHasCID = false
