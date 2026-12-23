@@ -120,7 +120,8 @@ func (f *mountFiler) see(path util.FullPath) string {
 }
 
 // objectRemote lists its objects as the object stores do: by key prefix, files
-// only, with the marker object of a directory as a key ending in a slash.
+// only, with the marker object of a directory as a key ending in a slash. A
+// stat takes the key as the path without its leading slash.
 type objectRemote struct {
 	remote_storage.RemoteStorageClient
 	etags map[string]string
@@ -133,7 +134,7 @@ func (r *objectRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorage
 func (r *objectRemote) HasBucket() bool { return true }
 
 func (r *objectRemote) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
-	if etag, found := r.etags[loc.Path]; found {
+	if etag, found := r.etags["/"+loc.Path[1:]]; found {
 		return remoteStamp(etag), nil
 	}
 	return nil, remote_storage.ErrRemoteObjectNotFound
@@ -328,6 +329,19 @@ func TestRemoteCacheOfAPathTheFilerDoesNotKnow(t *testing.T) {
 		require.Contains(t, fake.fetches, "/mnt/new", output)
 		require.Equal(t, "v1 [cached v1]", fake.see("/mnt/new/f"), output)
 		require.Equal(t, "none", fake.see("/mnt/new2/f"), output)
+	}
+}
+
+// A bucket mounted whole syncs while the filer has no directory for it.
+func TestRemoteCacheOfABucketRootTheFilerDoesNotKnow(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		fake, output, err := runRemoteCache(t, nil, map[string]string{"/f": "v1"}, "/mnt", true, dryRun)
+		require.NoError(t, err, output)
+		if dryRun {
+			require.Contains(t, output, "UPDATE: /mnt/f\n")
+			continue
+		}
+		require.Equal(t, "v1 [cached v1]", fake.see("/mnt/f"), output)
 	}
 }
 
