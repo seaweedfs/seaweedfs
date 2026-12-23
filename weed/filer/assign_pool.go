@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"math/bits"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -94,8 +95,11 @@ func (f *Filer) SetVolumeGuard(guard *security.Guard) {
 	}
 }
 
-// assignShape is what the master picks a volume by.
+// assignShape is what the master picks a volume by, and the size class of the
+// uploads: the master counts each id of a batch as pending by the batch's
+// upload size, so small uploads do not draw from batches sized for large ones.
 type assignShape struct {
+	sizeClass           int
 	collection          string
 	replication         string
 	diskType            string
@@ -107,6 +111,7 @@ type assignShape struct {
 
 func shapeOf(r *operation.VolumeAssignRequest) assignShape {
 	return assignShape{
+		sizeClass:           (bits.Len64(uploadSizeOf(r)) + 1) / 2,
 		collection:          r.Collection,
 		replication:         r.Replication,
 		diskType:            r.DiskType,
