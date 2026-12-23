@@ -260,8 +260,12 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 	}
 	fmt.Fprintf(writer, "Filer metadata updated successfully.\n")
 
+	if failedMoves != nil {
+		fmt.Fprintf(writer, "\nRedistribution incomplete. %d chunks moved.\n", movedCount)
+		return failedMoves
+	}
 	fmt.Fprintf(writer, "\nRedistribution complete. %d chunks moved.\n", movedCount)
-	return failedMoves
+	return nil
 }
 
 // planMoves prints how the chunks on one disk type are distributed, and plans the

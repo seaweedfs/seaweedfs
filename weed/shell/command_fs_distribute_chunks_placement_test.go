@@ -122,6 +122,7 @@ func TestFsDistributeChunksReportsFailedMoves(t *testing.T) {
 				require.NoError(t, err, out.String())
 			} else {
 				require.ErrorContains(t, err, tt.wantErr, out.String())
+				assert.NotContains(t, out.String(), "Redistribution complete")
 			}
 			var volumes []string
 			for _, chunk := range files.entries["/f"].Chunks {
