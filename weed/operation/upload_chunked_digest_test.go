@@ -7,6 +7,8 @@ import (
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
+	"slices"
+	"sync"
 	"testing"
 )
 
@@ -55,6 +57,60 @@ func TestUploadChunksUseTargetDigest(t *testing.T) {
 		}
 		if len(result.FileChunks) != 1 || result.FileChunks[0].ETag != wantB64 {
 			t.Errorf("digest %s: chunk ETag %v, want %s", c.digest, result.FileChunks, wantB64)
+		}
+	}
+}
+
+// TestUploadChunksReuseBodyMd5 checks that a body ending within its first
+// chunk takes the caller's body digest as the chunk digest, and that a body
+// spanning chunks hashes each chunk itself.
+func TestUploadChunksReuseBodyMd5(t *testing.T) {
+	if fips140.Enforced() {
+		t.Skip("GODEBUG=fips140=only refuses digest md5")
+	}
+	bodyMd5 := bytes.Repeat([]byte{0xab}, md5.Size)
+	for _, c := range []struct {
+		size  int
+		reuse bool
+	}{
+		{size: 100, reuse: true},
+		{size: 1024, reuse: false},
+		{size: 1500, reuse: false},
+	} {
+		payload := bytes.Repeat([]byte{'x'}, c.size)
+		var mu sync.Mutex
+		var md5s []string
+		_, err := uploadReaderInChunks(context.Background(), bytes.NewReader(payload), &ChunkedUploadOption{
+			ChunkSize: 1024,
+			BodyMd5:   func() []byte { return bodyMd5 },
+			AssignFunc: func(context.Context, int, uint64) (*VolumeAssignRequest, *AssignResult, error) {
+				return nil, &AssignResult{Fid: "3,01637037d6", Url: "unused"}, nil
+			},
+			UploadFunc: func(_ context.Context, data []byte, opt *UploadOption) (*UploadResult, error) {
+				mu.Lock()
+				md5s = append(md5s, opt.Md5)
+				mu.Unlock()
+				return &UploadResult{Size: uint32(len(data)), ContentMd5: opt.Md5}, nil
+			},
+		}, func([]byte, *UploadOption) (*preparedUpload, error) {
+			t.Fatal("custom uploader must receive original bytes")
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []string
+		for offset := 0; offset < c.size; offset += 1024 {
+			sum := md5.Sum(payload[offset:min(offset+1024, c.size)])
+			want = append(want, base64.StdEncoding.EncodeToString(sum[:]))
+		}
+		if c.reuse {
+			want = []string{base64.StdEncoding.EncodeToString(bodyMd5)}
+		}
+		slices.Sort(md5s)
+		slices.Sort(want)
+		if !slices.Equal(md5s, want) {
+			t.Errorf("size %d: chunk Md5s %v, want %v", c.size, md5s, want)
 		}
 	}
 }
