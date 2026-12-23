@@ -372,6 +372,16 @@ func TestS3BucketAdoptFailedMove(t *testing.T) {
 		assert.True(t, proto.Equal(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/", Replication: "001"}, bucketRule), "%v", bucketRule)
 	})
 
+	t.Run("an undo that cannot save names what to put back", func(t *testing.T) {
+		s := newBucketAdoptTestFilerServer(t, rules()...)
+		s.onRename = func() error { return status.Error(codes.Unavailable, "store down") }
+		s.failSave = 2
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.ErrorContains(t, err, "undo the path rules still as saved under /buckets/mydata/ by hand: set /buckets/mydata/ back to {")
+		require.Regexp(t, `"replication":\s*"010"`, err.Error())
+		assert.NotContains(t, err.Error(), "-delete")
+	})
+
 	t.Run("part of the directory moved", func(t *testing.T) {
 		s := newBucketAdoptTestFilerServer(t, rules()...)
 		s.onRename = func() error {

@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -300,7 +301,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 			}
 			return nil
 		}); undoErr != nil {
-			return fmt.Errorf("%w; remove the path rules under %s with fs.configure -delete: %v", err, newPrefix, undoErr)
+			return fmt.Errorf("%w; undo the path rules still as saved under %s by hand: %s: %v", err, newPrefix, undoSteps(newRules, previous), undoErr)
 		}
 		if len(changed) > 0 {
 			return fmt.Errorf("%w; path rules %s changed since they were saved and are left", err, strings.Join(changed, " "))
@@ -329,6 +330,21 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 
 	fmt.Fprintf(writer, "adopted %s as bucket %s, mount it with -filer.path=%s\n", source, name, target)
 	return nil
+}
+
+// undoSteps tells how to put back the rules an adoption saved: the ones it
+// added go, and the ones it merged into get their earlier settings again.
+func undoSteps(newRules []*filer_pb.FilerConf_PathConf, previous map[string]*filer_pb.FilerConf_PathConf) string {
+	steps := make([]string, 0, len(newRules))
+	for _, rule := range newRules {
+		if prev, found := previous[rule.LocationPrefix]; found {
+			text, _ := protojson.Marshal(prev)
+			steps = append(steps, fmt.Sprintf("set %s back to %s", rule.LocationPrefix, text))
+		} else {
+			steps = append(steps, fmt.Sprintf("remove %s with fs.configure -delete", rule.LocationPrefix))
+		}
+	}
+	return strings.Join(steps, "; ")
 }
 
 func lookupEntryIfExists(ctx context.Context, client filer_pb.SeaweedFilerClient, p util.FullPath) (*filer_pb.Entry, error) {
