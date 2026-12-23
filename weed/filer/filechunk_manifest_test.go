@@ -1141,3 +1141,23 @@ func TestFetchWholeChunkWithinBudgetSelectsTokenPerRequest(t *testing.T) {
 	assert.Equal(t, security.BearerPrefix+"tok-2", <-seen)
 	assert.Equal(t, manifestBytes, bytesBuffer.Bytes())
 }
+
+// The wait under a budget is chosen after the location lookup, so a slow lookup
+// that returns the same list does not leave room for a wait past the budget.
+func TestFetchWholeChunkWithinBudgetWaitsAfterLookup(t *testing.T) {
+	withRetryTimes(t, time.Second, 1500*time.Millisecond)
+	srv, calls := refusingManifestServer(t, []byte("unused"), 10)
+	var lookups atomic.Int32
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		if lookups.Add(1) == 2 {
+			time.Sleep(time.Second)
+		}
+		return []string{srv.URL + "/5,abc"}, nil
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	start := time.Now()
+	assert.ErrorIs(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, &countingInvalidator{}, nil), util_http.ErrTooManyRequests)
+	assert.Less(t, time.Since(start), 1800*time.Millisecond)
+	assert.Equal(t, int32(1), calls.Load())
+}

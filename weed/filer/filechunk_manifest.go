@@ -537,7 +537,6 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 			break
 		}
 		if err != nil && shouldRetry {
-			waitTime, ok := backoff.Next(err)
 			if util.RetryTotalTime > 0 && refreshUrls != nil {
 				// a stale list is not an overload to wait out
 				fresh := refreshUrls()
@@ -547,6 +546,8 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 					continue
 				}
 			}
+			// after the lookup, so the time it took counts against the budget
+			waitTime, ok := backoff.Next(err)
 			if !ok {
 				break
 			}
