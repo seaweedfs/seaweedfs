@@ -440,9 +440,9 @@ func printCurrentDistribution(
 			marker = "-"
 		}
 		if mode == "replica" {
-			fmt.Fprintf(writer, "  %s %-20s %4d chunks  %4d copies  %-30s\n", marker, shortName(node), oc, cc, bar)
+			fmt.Fprintf(writer, "  %s %-25s %4d chunks  %4d copies  %-30s\n", marker, shortName(node), oc, cc, bar)
 		} else {
-			fmt.Fprintf(writer, "  %s %-20s %4d chunks  %-30s\n", marker, shortName(node), oc, bar)
+			fmt.Fprintf(writer, "  %s %-25s %4d chunks  %-30s\n", marker, shortName(node), oc, bar)
 		}
 	}
 	fmt.Fprintf(writer, "  Ideal: ~%.0f chunks per node", math.Ceil(float64(totalChunks)/float64(totalNodes)))
