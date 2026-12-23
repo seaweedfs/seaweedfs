@@ -4,8 +4,10 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -97,24 +99,77 @@ func TestPeerUnlinkEventAfterFlushDropsKernelLookup(t *testing.T) {
 	if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
 		t.Fatalf("flush: %v", code)
 	}
+	dropped := recordKernelDrops(t, wfs)
+
+	deliverPeerDelete(t, wfs, event)
+	if got := dropped(); len(got) != 1 || got[0] != "tmp" {
+		t.Fatalf("kernel lookups dropped %v, want [tmp]", got)
+	}
+}
+
+// recordKernelDrops has the test take the names whose lookup the mount tells
+// the kernel to drop from here on.
+func recordKernelDrops(t *testing.T, wfs *WFS) (dropped func() []string) {
+	t.Helper()
 	var mu sync.Mutex
-	var dropped []string
+	var names []string
 	oldEntry, oldInode := kernelEntryNotify, kernelInodeNotify
 	kernelEntryNotify = func(_ *fuse.Server, _ uint64, name string) fuse.Status {
 		mu.Lock()
 		defer mu.Unlock()
-		dropped = append(dropped, name)
+		names = append(names, name)
 		return fuse.OK
 	}
 	kernelInodeNotify = func(*fuse.Server, uint64, int64, int64) fuse.Status { return fuse.OK }
 	t.Cleanup(func() { kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode })
 	wfs.fuseServer = &fuse.Server{}
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), names...)
+	}
+}
 
-	deliverPeerDelete(t, wfs, event)
-	mu.Lock()
-	defer mu.Unlock()
-	if len(dropped) != 1 || dropped[0] != "tmp" {
-		t.Fatalf("kernel lookups dropped %v, want [tmp]", dropped)
+// A name the filer no longer has is taken off the inode ahead of its event by
+// a flush, an open for reading and one for writing. Nothing here tells then
+// that an open by that name is not meant for this file, so the kernel is told
+// to drop its lookup at once.
+func TestNameDroppedBeforeItsEventLeavesTheKernel(t *testing.T) {
+	for name, drop := range map[string]func(t *testing.T, wfs *WFS, fh *FileHandle, inode uint64){
+		"flush": func(t *testing.T, wfs *WFS, fh *FileHandle, inode uint64) {
+			if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+				t.Fatalf("flush: %v", code)
+			}
+		},
+		"open for reading": func(t *testing.T, wfs *WFS, fh *FileHandle, inode uint64) {
+			wfs.ReleaseHandle(fh.fh)
+			openInode(t, wfs, inode, uint32(os.O_RDONLY))
+		},
+		"open for writing": func(t *testing.T, wfs *WFS, fh *FileHandle, inode uint64) {
+			wfs.inodeToPath.MarkChildrenCached("/")
+			openInode(t, wfs, inode, uint32(os.O_WRONLY))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if name == "open for writing" && runtime.GOOS != "linux" {
+				t.Skip("only Linux walks the path again on ESTALE")
+			}
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			wfs.openMtimeCache = map[uint64][2]int64{}
+			linkInRoot(t, wfs, inode, "final")
+			peerDelete(t, fake, "tmp")
+			dropped := recordKernelDrops(t, wfs)
+			drop(t, wfs, fh, inode)
+			if _, found := wfs.inodeToPath.GetInode("/tmp"); found {
+				t.Fatal("the inode kept the name that is gone")
+			}
+			for deadline := time.Now().Add(5 * time.Second); len(dropped()) == 0 && time.Now().Before(deadline); {
+				time.Sleep(time.Millisecond)
+			}
+			if got := dropped(); len(got) != 1 || got[0] != "tmp" {
+				t.Fatalf("kernel lookups dropped %v, want [tmp]", got)
+			}
+		})
 	}
 }
 
@@ -163,31 +218,581 @@ func TestLateRenameEventKeepsOpenHardLinkAtTarget(t *testing.T) {
 	}
 }
 
+// openInode opens inode the way the kernel does, by its nodeid.
+func openInode(t *testing.T, wfs *WFS, inode uint64, flags uint32) (*FileHandle, fuse.Status) {
+	t.Helper()
+	in := &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Flags: flags}
+	out := &fuse.OpenOut{}
+	if code := wfs.Open(make(chan struct{}), in, out); code != fuse.OK {
+		return nil, code
+	}
+	t.Cleanup(func() { wfs.ReleaseHandle(FileHandleId(out.Fh)) })
+	return wfs.GetHandle(FileHandleId(out.Fh)), fuse.OK
+}
+
+// lookupInRoot returns the inode a lookup of name finds, or 0 when it is gone.
+func lookupInRoot(t *testing.T, wfs *WFS, name string) uint64 {
+	t.Helper()
+	out := &fuse.EntryOut{}
+	switch code := wfs.Lookup(nil, &fuse.InHeader{NodeId: 1}, name, out); code {
+	case fuse.OK:
+		return out.NodeId
+	case fuse.ENOENT:
+		return 0
+	default:
+		t.Fatalf("lookup %s: %v", name, code)
+		return 0
+	}
+}
+
 // The kernel opens the closed file by its nodeid after another mount removed
-// the inode's first name and before the delete's event arrives. The open
-// reaches the file through its other name, and so does the write.
+// the inode's first name and before the delete's event arrives. Which name the
+// caller used only a new walk of the path tells, so on Linux ESTALE asks for
+// one, and that open reaches the file through its other name.
 func TestOpenBeforePeerUnlinkEventReachesSurvivor(t *testing.T) {
+	for _, flags := range []uint32{uint32(os.O_WRONLY), uint32(os.O_RDONLY)} {
+		wfs, fake, fh, inode := openLinkTestFile(t)
+		wfs.openMtimeCache = map[uint64][2]int64{}
+		linkInRoot(t, wfs, inode, "final")
+		wfs.ReleaseHandle(fh.fh)
+		peerDelete(t, fake, "tmp")
+		reopened, code := openInode(t, wfs, inode, flags)
+		if runtime.GOOS == "linux" {
+			if code != fuse.Status(syscall.ESTALE) {
+				t.Fatalf("open after the peer unlinked the other name: %v, want ESTALE", code)
+			}
+			if got := lookupInRoot(t, wfs, "final"); got != inode {
+				t.Fatalf("final looked up as inode %d, want %d", got, inode)
+			}
+			reopened, code = openInode(t, wfs, inode, flags)
+		}
+		if code != fuse.OK {
+			t.Fatalf("open after the peer unlinked the other name: %v", code)
+		}
+		if got := reopened.FullPath(); got != "/final" {
+			t.Fatalf("reopened at %s, want /final", got)
+		}
+		if code := appendAndFlush(t, wfs, reopened, 2); code != fuse.OK {
+			t.Fatalf("flush: %v", code)
+		}
+		wantStored(t, fake, "final", 2, 1)
+		if fake.stored("tmp") != nil {
+			t.Fatal("the flush recreated tmp")
+		}
+	}
+}
+
+// Another mount removes one name of a file and a program here writes that name
+// anew before the event arrives, while the kernel still resolves it to the old
+// file. The open does not reach that file, whose content lives on under its
+// other name: the walk repeated after ESTALE finds the name gone, so the
+// program creates it. The name may be the inode's first or not, the file may
+// be open here, and a cached listing may still show the name.
+func TestOpenForWriteOfANameAPeerRemoved(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux walks the path again on ESTALE")
+	}
+	for _, removed := range []string{"tmp", "final"} {
+		for _, cached := range []bool{false, true} {
+			for _, open := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/cached=%v/open=%v", removed, cached, open), func(t *testing.T) {
+					wfs, fake, fh, inode := openLinkTestFile(t)
+					wfs.openMtimeCache = map[uint64][2]int64{}
+					if cached {
+						wfs.inodeToPath.MarkChildrenCached("/")
+					}
+					linkInRoot(t, wfs, inode, "final")
+					if !open {
+						wfs.ReleaseHandle(fh.fh)
+					}
+					peerDelete(t, fake, removed)
+					if _, code := openInode(t, wfs, inode, uint32(os.O_WRONLY)); code != fuse.Status(syscall.ESTALE) {
+						t.Fatalf("open for writing, %s removed: %v, want ESTALE", removed, code)
+					}
+					if got := lookupInRoot(t, wfs, removed); got != 0 {
+						t.Fatalf("%s still looked up as inode %d", removed, got)
+					}
+					survivor := map[string]string{"tmp": "final", "final": "tmp"}[removed]
+					if got := lookupInRoot(t, wfs, survivor); got != inode {
+						t.Fatalf("%s looked up as inode %d, want %d", survivor, got, inode)
+					}
+					reopened, code := openInode(t, wfs, inode, uint32(os.O_WRONLY))
+					if code != fuse.OK {
+						t.Fatalf("open by the name that is left: %v", code)
+					}
+					if code := appendAndFlush(t, wfs, reopened, 2); code != fuse.OK {
+						t.Fatalf("flush: %v", code)
+					}
+					wantStored(t, fake, survivor, 2, 1)
+				})
+			}
+		}
+	}
+}
+
+// Another mount puts a new file at one name of a file. An open for writing by
+// the other name does not take the new file's entry for this inode's.
+func TestOpenForWriteBesideANameAPeerReplaced(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux walks the path again on ESTALE")
+	}
+	for name, linkId := range map[string][]byte{"plain file": nil, "hard link": []byte("another file's link")} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			wfs.openMtimeCache = map[uint64][2]int64{}
+			linkInRoot(t, wfs, inode, "final")
+			wfs.ReleaseHandle(fh.fh)
+			replacement := &filer_pb.Entry{
+				Name:       "tmp",
+				Chunks:     []*filer_pb.FileChunk{linkHandleChunk(5, 0)},
+				Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 2, Mtime: 2, Ctime: 2},
+				HardLinkId: linkId,
+			}
+			if linkId != nil {
+				replacement.HardLinkCounter = 2
+			}
+			fake.mu.Lock()
+			fake.store(replacement)
+			fake.mu.Unlock()
+			if _, code := openInode(t, wfs, inode, uint32(os.O_WRONLY)); code != fuse.Status(syscall.ESTALE) {
+				t.Fatalf("open for writing, tmp replaced: %v, want ESTALE", code)
+			}
+			if got := lookupInRoot(t, wfs, "tmp"); got == inode || got == 0 {
+				t.Fatalf("the new file at tmp looked up as inode %d, the old file's is %d", got, inode)
+			}
+			reopened, code := openInode(t, wfs, inode, uint32(os.O_WRONLY))
+			if code != fuse.OK {
+				t.Fatalf("open by the name that is left: %v", code)
+			}
+			if code := appendAndFlush(t, wfs, reopened, 2); code != fuse.OK {
+				t.Fatalf("flush: %v", code)
+			}
+			wantStored(t, fake, "final", 2, 1)
+			wantStored(t, fake, "tmp", 1, replacement.HardLinkCounter)
+		})
+	}
+}
+
+// Another hard-linked file took one of the names and stores the same inode
+// number, as two files made at one path within a second do. An open handle
+// tells which of them the inode is. With none open both names are looked up
+// again, and an open reaches the file at the name it came by.
+func TestOpenForWriteBesideAFileWithTheSameInodeNumber(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux walks the path again on ESTALE")
+	}
+	for _, taken := range []string{"tmp", "final"} {
+		for _, open := range []bool{false, true} {
+			t.Run(taken+map[bool]string{false: "/closed", true: "/open"}[open], func(t *testing.T) {
+				wfs, fake, fh, inode := openLinkTestFile(t)
+				wfs.openMtimeCache = map[uint64][2]int64{}
+				linkInRoot(t, wfs, inode, "final")
+				kept := map[string]string{"tmp": "final", "final": "tmp"}[taken]
+				if !open {
+					wfs.ReleaseHandle(fh.fh)
+				}
+				fake.mu.Lock()
+				fake.store(&filer_pb.Entry{
+					Name:            taken,
+					Chunks:          []*filer_pb.FileChunk{linkHandleChunk(5, 0)},
+					Attributes:      &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 2, Mtime: 2, Ctime: 2},
+					HardLinkId:      []byte("another file's link"),
+					HardLinkCounter: 2,
+				})
+				fake.mu.Unlock()
+				if _, code := openInode(t, wfs, inode, uint32(os.O_WRONLY)); code != fuse.Status(syscall.ESTALE) {
+					t.Fatalf("open for writing, %s replaced: %v, want ESTALE", taken, code)
+				}
+				if open {
+					if names := wfs.inodeToPath.GetAllPaths(inode); len(names) != 1 || names[0] != util.FullPath("/"+kept) {
+						t.Fatalf("the open file keeps the names %v, want /%s", names, kept)
+					}
+					// The walk finds the other file, open beside this one now.
+					other, code := openInode(t, wfs, lookupInRoot(t, wfs, taken), uint32(os.O_WRONLY))
+					if code != fuse.OK || other == fh {
+						t.Fatalf("open of %s after the walk: %v, the other file's handle: %v", taken, code, other == fh)
+					}
+					for _, handle := range []*FileHandle{other, fh} {
+						if code := appendAndFlush(t, wfs, handle, 2); code != fuse.OK {
+							t.Fatalf("flush at %s: %v", handle.FullPath(), code)
+						}
+					}
+					wantStored(t, fake, kept, 2, 1)
+					wantStored(t, fake, taken, 2, 2)
+					return
+				}
+				// The kernel repeats a walk once. The open above was kept's first.
+				for i, name := range []string{kept, taken} {
+					var reopened *FileHandle
+					code := fuse.Status(syscall.ESTALE)
+					for walk := 0; walk <= i && code == fuse.Status(syscall.ESTALE); walk++ {
+						reopened, code = openInode(t, wfs, lookupInRoot(t, wfs, name), uint32(os.O_WRONLY))
+					}
+					if code != fuse.OK {
+						t.Fatalf("open of %s: %v", name, code)
+					}
+					if code := appendAndFlush(t, wfs, reopened, 2); code != fuse.OK {
+						t.Fatalf("flush of %s: %v", name, code)
+					}
+					wfs.ReleaseHandle(reopened.fh)
+				}
+				wantStored(t, fake, kept, 2, 1)
+				wantStored(t, fake, taken, 2, 2)
+			})
+		}
+	}
+}
+
+// However this mount comes by a name of the file that stores the number of an
+// open one, the name gets an inode of its own and keeps it, and so do the
+// file's other names, also once the open one is closed. A name of the open
+// file itself shares that file's.
+func TestHardLinkWithTheInodeNumberOfAnOpenFile(t *testing.T) {
+	for _, via := range []string{"lookup", "create", "listing"} {
+		t.Run(via, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			wfs.openMtimeCache = map[uint64][2]int64{}
+			wfs.dhMap = NewDirectoryHandleToInode()
+			linkInRoot(t, wfs, inode, "final")
+			wfs.inodeToPath.RemovePath("/final", nil)
+			fake.mu.Lock()
+			for _, name := range []string{"other", "second", "third"} {
+				fake.store(&filer_pb.Entry{Name: name, HardLinkId: []byte("another file's link"), HardLinkCounter: 3,
+					Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600, Uid: 2000, Gid: 20, Crtime: 2, Mtime: 2, Ctime: 2}})
+			}
+			fake.mu.Unlock()
+			if via == "listing" {
+				wfs.inodeToPath.MarkChildrenCached("/")
+				for _, name := range []string{"tmp", "final", "other", "second"} {
+					if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored(name)), 1); err != nil {
+						t.Fatalf("cache %s: %v", name, err)
+					}
+				}
+			}
+			comeBy := func(name string) uint64 {
+				switch via {
+				case "create":
+					in, out := &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Flags: uint32(os.O_WRONLY)}, &fuse.CreateOut{}
+					if code := wfs.Create(make(chan struct{}), in, name, out); code != fuse.OK {
+						t.Fatalf("create %s: %v", name, code)
+					}
+					t.Cleanup(func() { wfs.ReleaseHandle(FileHandleId(out.Fh)) })
+				case "listing":
+					dh, _ := wfs.AcquireDirectoryHandle()
+					defer wfs.ReleaseDirectoryHandle(dh)
+					in := &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: 1}, Fh: uint64(dh), Size: 1 << 20}
+					if code := wfs.doReadDirectory(context.Background(), in, &benchSink{plus: true, takesRef: true, sinkLimit: 16}, true); code != fuse.OK {
+						t.Fatalf("readdirplus: %v", code)
+					}
+				default:
+					return lookupInRoot(t, wfs, name)
+				}
+				got, _ := wfs.inodeToPath.GetInode(util.FullPath("/" + name))
+				return got
+			}
+			own := comeBy("other")
+			if own == inode || own == 0 {
+				t.Fatalf("the other file's name has inode %d, the open file %d", own, inode)
+			}
+			if again := comeBy("other"); again != own {
+				t.Fatalf("the name moved from inode %d to %d", own, again)
+			}
+			if out := (&fuse.EntryOut{}); wfs.Lookup(nil, &fuse.InHeader{NodeId: own}, ".", out) != fuse.OK || out.NodeId != own {
+				t.Fatalf("a handle of inode %d does not decode, node id %d", own, out.NodeId)
+			}
+			if got := comeBy("second"); got != own {
+				t.Fatalf("another name of the file has inode %d, want %d", got, own)
+			}
+			if got := comeBy("final"); got != inode {
+				t.Fatalf("a name of the open file has inode %d, want %d", got, inode)
+			}
+			wfs.ReleaseHandle(fh.fh)
+			if via == "listing" {
+				if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored("third")), 1); err != nil {
+					t.Fatalf("cache third: %v", err)
+				}
+			}
+			if got := comeBy("third"); got != own {
+				t.Fatalf("a name looked up once the open file closed has inode %d, want %d", got, own)
+			}
+		})
+	}
+}
+
+// The kernel forgets the link id's inode while a handle on it still drains, as
+// after a close with -writebackCache: a lookup finds the inode that handle has,
+// so an open waits for its flush.
+func TestHardLinkKeepsTheInodeOfADrainingHandle(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.openMtimeCache = map[uint64][2]int64{}
+	linkInRoot(t, wfs, inode, "final")
+	fake.mu.Lock()
+	fake.store(&filer_pb.Entry{Name: "other", HardLinkId: []byte("another file's link"), HardLinkCounter: 2,
+		Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600, Uid: 2000, Gid: 20, Crtime: 2, Mtime: 2, Ctime: 2}})
+	fake.mu.Unlock()
+	own := lookupInRoot(t, wfs, "other")
+	if _, code := openInode(t, wfs, own, uint32(os.O_WRONLY)); code != fuse.OK {
+		t.Fatalf("open: %v", code)
+	}
+	wfs.ReleaseHandle(fh.fh)
+	wfs.inodeToPath.Forget(own, 1, nil, nil)
+	if got := lookupInRoot(t, wfs, "other"); got != own {
+		t.Fatalf("the name has inode %d, its handle %d", got, own)
+	}
+}
+
+// Removing one name of a hard link kept off an open file's inode number brings
+// its other names the new link count, not the open file's.
+func TestUnlinkOfAHardLinkOnItsLinkIdInode(t *testing.T) {
+	wfs, fake, _, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	fake.mu.Lock()
+	for _, name := range []string{"other", "second"} {
+		fake.store(&filer_pb.Entry{Name: name, HardLinkId: []byte("another file's link"), HardLinkCounter: 2,
+			Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600, Uid: 1000, Gid: 20, Crtime: 2, Mtime: 2, Ctime: 2}})
+	}
+	fake.mu.Unlock()
+	wfs.inodeToPath.MarkChildrenCached("/")
+	for _, name := range []string{"tmp", "final", "other", "second"} {
+		if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored(name)), 0); err != nil {
+			t.Fatalf("cache %s: %v", name, err)
+		}
+	}
+	if own := lookupInRoot(t, wfs, "other"); own == inode || lookupInRoot(t, wfs, "second") != own {
+		t.Fatalf("the names of the other file are not on an inode of their own")
+	}
+	unlinkInRoot(t, wfs, "other")
+	second, _, err := wfs.metaCache.FindEntry(context.Background(), "/second")
+	if err != nil || second.HardLinkCounter != 1 {
+		t.Fatalf("the remaining name: %+v, %v; want one link", second, err)
+	}
+}
+
+// The kernel forgets a listed name's inode, and the open file storing its
+// number closes, while the listing replies: the listing enters the name again,
+// and the reply carries the inode it counted.
+func TestListingRacingForgetRepliesTheInodeItCounts(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.dhMap = NewDirectoryHandleToInode()
+	linkInRoot(t, wfs, inode, "final")
+	fake.mu.Lock()
+	fake.store(&filer_pb.Entry{Name: "other", HardLinkId: []byte("another file's link"), HardLinkCounter: 2,
+		Attributes: &filer_pb.FuseAttributes{Inode: inode, FileMode: 0o600, Uid: 2000, Gid: 20, Crtime: 2, Mtime: 2, Ctime: 2}})
+	fake.mu.Unlock()
+	own := lookupInRoot(t, wfs, "other")
+	wfs.inodeToPath.MarkChildrenCached("/")
+	for _, name := range []string{"tmp", "final", "other"} {
+		if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored(name)), 1); err != nil {
+			t.Fatalf("cache %s: %v", name, err)
+		}
+	}
+	sink := &forgetSink{benchSink: benchSink{plus: true, takesRef: true, sinkLimit: 16}, onAdd: func(entry fuse.DirEntry) {
+		if entry.Name == "other" {
+			wfs.ReleaseHandle(fh.fh)
+			wfs.inodeToPath.Forget(own, 1, nil, nil)
+		}
+	}}
+	dh, _ := wfs.AcquireDirectoryHandle()
+	defer wfs.ReleaseDirectoryHandle(dh)
+	in := &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: 1}, Fh: uint64(dh), Size: 1 << 20}
+	if code := wfs.doReadDirectory(context.Background(), in, sink, true); code != fuse.OK {
+		t.Fatalf("readdirplus: %v", code)
+	}
+	for i, out := range sink.attrs {
+		if out.NodeId != 0 && !wfs.inodeToPath.HasInode(out.NodeId) {
+			t.Fatalf("the reply carries inode %d, which the table does not hold", out.NodeId)
+		}
+		if out.NodeId != 0 && (sink.inodes[i] != out.NodeId || out.Attr.Ino != out.NodeId) {
+			t.Fatalf("the reply lists inode %d with node id %d and attributes of %d", sink.inodes[i], out.NodeId, out.Attr.Ino)
+		}
+	}
+}
+
+type forgetSink struct {
+	benchSink
+	onAdd func(fuse.DirEntry)
+}
+
+func (s *forgetSink) AddEntryPlus(entry fuse.DirEntry) *fuse.EntryOut {
+	s.onAdd(entry)
+	return s.benchSink.AddEntryPlus(entry)
+}
+
+// A peer gives the open file its first other name, and the event has yet to
+// arrive: the handle knows no link id, and the new name is still the file's.
+func TestLookupOfTheFirstLinkAPeerGaveAnOpenFile(t *testing.T) {
+	wfs, fake, _, inode := openLinkTestFile(t)
+	linked := fake.stored("tmp")
+	linked.HardLinkId, linked.HardLinkCounter = []byte("link"), 2
+	fake.mu.Lock()
+	for _, linked.Name = range []string{"tmp", "final"} {
+		fake.store(linked)
+	}
+	fake.mu.Unlock()
+	if got := lookupInRoot(t, wfs, "final"); got != inode {
+		t.Fatalf("the new name has inode %d, the open file %d", got, inode)
+	}
+}
+
+// The same with only the removed name known here, which a cached listing still
+// shows. The file loses its name on this mount, so the one created at the name
+// gets an inode of its own, and the other name, looked up later, the old one.
+func TestOpenForWriteOfTheOnlyKnownNameAPeerRemoved(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux walks the path again on ESTALE")
+	}
+	for _, open := range []bool{false, true} {
+		t.Run(fmt.Sprintf("open=%v", open), func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			wfs.openMtimeCache = map[uint64][2]int64{}
+			wfs.option.DefaultPermissions = true
+			wfs.inodeToPath.MarkChildrenCached("/")
+			linkInRoot(t, wfs, inode, "final")
+			wfs.inodeToPath.RemovePath("/final", nil)
+			if !open {
+				wfs.ReleaseHandle(fh.fh)
+			}
+			peerDelete(t, fake, "tmp")
+			if _, code := openInode(t, wfs, inode, uint32(os.O_WRONLY)); code != fuse.Status(syscall.ESTALE) {
+				t.Fatalf("open for writing, tmp removed: %v, want ESTALE", code)
+			}
+			if got := lookupInRoot(t, wfs, "tmp"); got != 0 {
+				t.Fatalf("tmp still looked up as inode %d", got)
+			}
+			created := &fuse.CreateOut{}
+			in := &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: 1}, Flags: uint32(os.O_WRONLY), Mode: 0o600}
+			if code := wfs.Create(make(chan struct{}), in, "tmp", created); code != fuse.OK {
+				t.Fatalf("create tmp: %v", code)
+			}
+			t.Cleanup(func() { wfs.ReleaseHandle(FileHandleId(created.Fh)) })
+			if created.NodeId == inode {
+				t.Fatalf("the new file at tmp got the inode of the file that is final: %d", inode)
+			}
+			if got := lookupInRoot(t, wfs, "final"); got != inode {
+				t.Fatalf("final looked up as inode %d, want %d", got, inode)
+			}
+		})
+	}
+}
+
+// The names are asked for only when a hard-linked file is opened for writing,
+// and an open does not fail over them: not when the filer does not answer, nor
+// when the table numbers the file otherwise than its entry does.
+func TestOpenAsksForNamesOnlyToWriteAHardLink(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		flags         int
+		linked        bool
+		failing       bool
+		renumbered    bool
+		wantedLookups int
+	}{
+		{name: "plain file", flags: os.O_RDWR},
+		{name: "hard link read", flags: os.O_RDONLY, linked: true},
+		{name: "hard link written", flags: os.O_RDWR, linked: true, wantedLookups: 2},
+		{name: "another inode number", flags: os.O_RDWR, linked: true, renumbered: true, wantedLookups: 2},
+		{name: "no answer", flags: os.O_RDWR, linked: true, failing: true, wantedLookups: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if runtime.GOOS != "linux" {
+				tc.wantedLookups = 0
+			}
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			wfs.openMtimeCache = map[uint64][2]int64{}
+			wfs.inodeToPath.MarkChildrenCached("/")
+			if tc.linked {
+				linkInRoot(t, wfs, inode, "final")
+			} else if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored("tmp")), 1); err != nil {
+				t.Fatal(err)
+			}
+			wfs.ReleaseHandle(fh.fh)
+			fake.mu.Lock()
+			if tc.renumbered {
+				for _, blob := range fake.blobs {
+					blob.Attributes.Inode = inode + 1
+				}
+			}
+			if tc.failing {
+				fake.deleted, fake.failName, fake.failLookups = true, "tmp", 1<<30
+			}
+			fake.mu.Unlock()
+			lookups := map[string]bool{}
+			var mu sync.Mutex
+			fake.onLookup(func(_ context.Context, name string) {
+				mu.Lock()
+				defer mu.Unlock()
+				lookups[name] = true
+			})
+			if _, code := openInode(t, wfs, inode, uint32(tc.flags)); code != fuse.OK {
+				t.Fatalf("open: %v", code)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(lookups) != tc.wantedLookups {
+				t.Fatalf("the open looked up %v, want %d names", lookups, tc.wantedLookups)
+			}
+		})
+	}
+}
+
+// The mount gave the open file a second name, and what its handle and the
+// entries say does not show whose link id they carry: every name stays.
+func TestOpenForWriteKeepsNamesItCannotTell(t *testing.T) {
+	wfs, fake, _, inode := openLinkTestFile(t)
+	wfs.openMtimeCache = map[uint64][2]int64{}
+	fake.mu.Lock()
+	for _, name := range []string{"tmp", "final"} {
+		linked := fake.resolve("tmp")
+		linked.Name, linked.HardLinkId, linked.HardLinkCounter, linked.Attributes.Inode = name, []byte("link"), 2, 0
+		fake.store(linked)
+	}
+	fake.mu.Unlock()
+	wfs.inodeToPath.AddPath(inode, "/final")
+	if _, code := openInode(t, wfs, inode, uint32(os.O_WRONLY)); code != fuse.OK {
+		t.Fatalf("open for writing: %v", code)
+	}
+	if names := wfs.inodeToPath.GetAllPaths(inode); len(names) != 2 {
+		t.Fatalf("the open left the file %v, want both names", names)
+	}
+}
+
+// This mount renames a name of the file while the file is opened for writing:
+// the filer has moved the name and the table has not. The open waits for that,
+// so the inode keeps the name it moved to.
+func TestOpenForWriteDuringALocalRenameKeepsTheNewName(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("only Linux walks the path again on ESTALE")
+	}
 	wfs, fake, fh, inode := openLinkTestFile(t)
 	wfs.openMtimeCache = map[uint64][2]int64{}
 	linkInRoot(t, wfs, inode, "final")
 	wfs.ReleaseHandle(fh.fh)
-	peerDelete(t, fake, "tmp")
-	in := &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Flags: uint32(os.O_WRONLY)}
-	out := &fuse.OpenOut{}
-	if code := wfs.Open(make(chan struct{}), in, out); code != fuse.OK {
-		t.Fatalf("open after the peer unlinked the other name: %v", code)
+	unlock := wfs.lockRenamePublication("/final", "/moved")
+	fake.mu.Lock()
+	fake.records["moved"] = &filer_pb.Entry{Name: "moved", HardLinkId: fake.records["final"].HardLinkId}
+	delete(fake.records, "final")
+	fake.mu.Unlock()
+	asked := make(chan struct{})
+	var once sync.Once
+	fake.onLookup(func(_ context.Context, name string) {
+		if name == "final" {
+			once.Do(func() { close(asked) })
+		}
+	})
+	opened := make(chan fuse.Status, 1)
+	go func() {
+		_, code := openInode(t, wfs, inode, uint32(os.O_WRONLY))
+		opened <- code
+	}()
+	<-asked
+	time.Sleep(50 * time.Millisecond)
+	wfs.inodeToPath.MovePath("/final", "/moved", inode)
+	unlock()
+	if code := <-opened; code != fuse.Status(syscall.ESTALE) {
+		t.Fatalf("open during the rename: %v, want ESTALE", code)
 	}
-	reopened := wfs.GetHandle(FileHandleId(out.Fh))
-	t.Cleanup(func() { wfs.ReleaseHandle(reopened.fh) })
-	if got := reopened.FullPath(); got != "/final" {
-		t.Fatalf("reopened at %s, want /final", got)
-	}
-	if code := appendAndFlush(t, wfs, reopened, 2); code != fuse.OK {
-		t.Fatalf("flush: %v", code)
-	}
-	wantStored(t, fake, "final", 2, 1)
-	if fake.stored("tmp") != nil {
-		t.Fatal("the flush recreated tmp")
+	if got, found := wfs.inodeToPath.GetInode("/moved"); !found || got != inode {
+		t.Fatalf("/moved maps to %d (%v), want %d", got, found, inode)
 	}
 }
 

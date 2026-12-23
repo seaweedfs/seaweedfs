@@ -26,7 +26,7 @@ const (
 	kafkaErrorCodeKafkaStorageError       int16 = 56
 )
 
-// ErrNotLeaderOrFollower marks a publish that lost its partition leader or could not reach it.
+// ErrNotLeaderOrFollower marks a publish or fetch that lost its partition leader or could not reach it.
 // The Kafka client should refresh its metadata and retry.
 var ErrNotLeaderOrFollower = errors.New("not leader or follower")
 

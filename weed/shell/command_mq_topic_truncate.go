@@ -84,15 +84,21 @@ func (c *commandMqTopicTruncate) Do(args []string, commandEnv *CommandEnv, write
 	fmt.Fprintf(writer, "Found %d partitions, clearing data...\n", len(partitions))
 
 	// Clear data from each partition
-	totalFilesDeleted := 0
+	totalFilesDeleted, failedPartitions := 0, 0
 	for _, partitionPath := range partitions {
 		filesDeleted, err := c.clearPartitionData(commandEnv, partitionPath, writer)
+		totalFilesDeleted += filesDeleted
 		if err != nil {
 			fmt.Fprintf(writer, "Warning: failed to clear partition %s: %v\n", partitionPath, err)
+			failedPartitions++
 			continue
 		}
-		totalFilesDeleted += filesDeleted
 		fmt.Fprintf(writer, "Cleared partition: %s (%d files)\n", partitionPath, filesDeleted)
+	}
+
+	if failedPartitions > 0 {
+		return fmt.Errorf("topic %s.%s: %d of %d partitions not cleared, deleted %d files",
+			*namespace, *topicName, failedPartitions, len(partitions), totalFilesDeleted)
 	}
 
 	fmt.Fprintf(writer, "Successfully truncated topic %s.%s - deleted %d files from %d partitions\n",
@@ -104,7 +110,7 @@ func (c *commandMqTopicTruncate) Do(args []string, commandEnv *CommandEnv, write
 // clearPartitionData deletes all data files (log files, parquet files) from a partition directory
 // Returns the number of files deleted
 func (c *commandMqTopicTruncate) clearPartitionData(commandEnv *CommandEnv, partitionPath string, writer io.Writer) (int, error) {
-	filesDeleted := 0
+	filesDeleted, filesLeft := 0, 0
 
 	err := filer_pb.ReadDirAllEntries(context.Background(), commandEnv, util.FullPath(partitionPath), "", func(entry *filer_pb.Entry, isLast bool) error {
 		if entry.IsDirectory {
@@ -129,6 +135,7 @@ func (c *commandMqTopicTruncate) clearPartitionData(commandEnv *CommandEnv, part
 		if deleteErr != nil {
 			fmt.Fprintf(writer, "  Warning: failed to delete %s/%s: %v\n", partitionPath, fileName, deleteErr)
 			// Continue with other files rather than failing entirely
+			filesLeft++
 		} else {
 			fmt.Fprintf(writer, "  Deleted: %s\n", fileName)
 			filesDeleted++
@@ -136,6 +143,9 @@ func (c *commandMqTopicTruncate) clearPartitionData(commandEnv *CommandEnv, part
 
 		return nil
 	})
+	if err == nil && filesLeft > 0 {
+		err = fmt.Errorf("%d files not deleted", filesLeft)
+	}
 
 	return filesDeleted, err
 }

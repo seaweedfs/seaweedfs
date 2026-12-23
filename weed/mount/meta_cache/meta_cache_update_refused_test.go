@@ -18,8 +18,8 @@ import (
 func TestRefusedUpdateDropsTheListingOfItsDirectory(t *testing.T) {
 	ctx := context.Background()
 	for name, update := range map[string]func(mc *MetaCache, entry *filer.Entry, versionTsNs int64) error{
-		"UpdateEntry": func(mc *MetaCache, entry *filer.Entry, versionTsNs int64) error {
-			return mc.UpdateEntry(ctx, entry, versionTsNs)
+		"UpdateHardLinkCount": func(mc *MetaCache, entry *filer.Entry, versionTsNs int64) error {
+			return mc.UpdateHardLinkCount(ctx, entry.FullPath, entry.HardLinkId, entry.HardLinkCounter, entry.Attr.Ctime, versionTsNs)
 		},
 		"UpdateEntryChecked": func(mc *MetaCache, entry *filer.Entry, versionTsNs int64) error {
 			return mc.UpdateEntryChecked(ctx, entry, versionTsNs)
@@ -31,6 +31,7 @@ func TestRefusedUpdateDropsTheListingOfItsDirectory(t *testing.T) {
 			entry := &filer.Entry{
 				FullPath:        "/d/f",
 				Attr:            filer.Attr{Mode: 0o644, Crtime: time.Unix(1, 0), Mtime: time.Unix(1, 0)},
+				HardLinkId:      linkedFileId,
 				HardLinkCounter: 2,
 			}
 			if err := mc.InsertEntry(ctx, entry, 100); err != nil {
@@ -42,10 +43,8 @@ func TestRefusedUpdateDropsTheListingOfItsDirectory(t *testing.T) {
 				t.Fatalf("update with room on the disk: %v", err)
 			}
 			store.full.Store(true)
-			if name == "UpdateEntryChecked" {
-				if err := update(mc, entry, 150); err != nil {
-					t.Fatalf("an update the version gate skips failed: %v", err)
-				}
+			if err := update(mc, entry, 50); err != nil {
+				t.Fatalf("an update the version gate skips failed: %v", err)
 			}
 			if got := dropped(); len(got) != 0 {
 				t.Fatalf("updates the store took or skipped dropped the listings of %v", got)

@@ -1,0 +1,108 @@
+package command
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+)
+
+type lookupMaster struct {
+	master_pb.UnimplementedSeaweedServer
+	volumeServer string
+}
+
+func (m *lookupMaster) LookupVolume(ctx context.Context, req *master_pb.LookupVolumeRequest) (*master_pb.LookupVolumeResponse, error) {
+	resp := &master_pb.LookupVolumeResponse{}
+	for _, vid := range req.VolumeOrFileIds {
+		resp.VolumeIdLocations = append(resp.VolumeIdLocations, &master_pb.LookupVolumeResponse_VolumeIdLocation{
+			VolumeOrFileId: vid,
+			Locations:      []*master_pb.Location{{Url: m.volumeServer}},
+		})
+	}
+	return resp, nil
+}
+
+func TestRunDownload(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fid        string
+		status     int
+		body       string
+		want       string
+		errIs      error
+		errText    string
+		exitStatus int
+	}{
+		{name: "found", fid: "31,01deadbeef", status: http.StatusOK, body: "new content", want: "new content"},
+		{name: "not found", fid: "32,01deadbeef", status: http.StatusNotFound, want: "earlier download", errIs: util_http.ErrNotFound, errText: "404 Not Found", exitStatus: 1},
+		{name: "server error", fid: "33,01deadbeef", status: http.StatusInternalServerError, body: "read error", want: "earlier download", errText: "500 Internal Server Error", exitStatus: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// a volume of its own: volume locations are cached across cases and runs
+			vid, _, _ := strings.Cut(tc.fid, ",")
+			operation.InvalidateVolumeIdLocationCache(vid)
+			t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache(vid) })
+			var requests atomic.Int32
+			volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				require.Equal(t, tc.fid, path.Base(r.URL.Path))
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer volumeServer.Close()
+
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			grpcServer := grpc.NewServer()
+			master_pb.RegisterSeaweedServer(grpcServer, &lookupMaster{volumeServer: strings.TrimPrefix(volumeServer.URL, "http://")})
+			go grpcServer.Serve(listener)
+			defer grpcServer.Stop()
+
+			dir := t.TempDir()
+			file := filepath.Join(dir, tc.fid)
+			require.NoError(t, os.WriteFile(file, []byte("earlier download"), 0644))
+
+			oldMaster, oldDir, oldExitStatus := *d.master, *d.dir, commandExitStatus
+			defer func() { *d.master, *d.dir, commandExitStatus = oldMaster, oldDir, oldExitStatus }()
+			// host:httpPort.grpcPort
+			*d.master = "127.0.0.1:1." + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+			*d.dir = dir
+			commandExitStatus = 0
+
+			err = downloadToFile(func(context.Context) pb.ServerAddress { return pb.ServerAddress(*d.master) },
+				grpc.WithTransportCredentials(insecure.NewCredentials()), tc.fid, dir)
+			if tc.errText == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.errText)
+			}
+			if tc.errIs != nil {
+				require.ErrorIs(t, err, tc.errIs)
+			}
+
+			runDownload(cmdDownload, []string{tc.fid})
+			require.Equal(t, int32(2), requests.Load(), "volume server requests")
+
+			got, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(got))
+			require.Equal(t, tc.exitStatus, CommandExitStatus())
+		})
+	}
+}

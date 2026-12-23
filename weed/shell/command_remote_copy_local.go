@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -89,15 +90,22 @@ func (c *commandRemoteCopyLocal) Do(args []string, commandEnv *CommandEnv, write
 	if *dir == "" {
 		return fmt.Errorf("need to specify -dir option")
 	}
+	givenDir := *dir
+	// the paths under it are compared without its trailing slashes
+	*dir = string(util.NormalizePath(strings.TrimRight(*dir, "/") + "/"))
 
-	mappings, localMountedDir, remoteStorageMountedLocation, remoteStorageConf, detectErr := detectMountInfo(commandEnv, writer, *dir)
+	// remote.mount keeps a trailing slash of its -dir in the mount key
+	mappings, localMountedDir, remoteStorageMountedLocation, remoteStorageConf, detectErr := detectMountInfo(commandEnv, writer, strings.TrimSuffix(*dir, "/")+"/")
+	if _, exact := mappings.GetMappings()[givenDir]; exact && localMountedDir != givenDir {
+		mappings, localMountedDir, remoteStorageMountedLocation, remoteStorageConf, detectErr = detectMountInfo(commandEnv, writer, givenDir)
+	}
 	if detectErr != nil {
 		jsonPrintln(writer, mappings)
 		return detectErr
 	}
 
 	// perform local to remote copy
-	return c.doLocalToRemoteCopy(commandEnv, writer, util.FullPath(localMountedDir), remoteStorageMountedLocation, util.FullPath(*dir), remoteStorageConf, *concurrency, *dryRun, *forceUpdate, *deleteExtraneous, fileFilter)
+	return c.doLocalToRemoteCopy(commandEnv, writer, util.NormalizePath(strings.TrimRight(localMountedDir, "/")+"/"), remoteStorageMountedLocation, util.FullPath(*dir), remoteStorageConf, *concurrency, *dryRun, *forceUpdate, *deleteExtraneous, fileFilter)
 }
 
 func (c *commandRemoteCopyLocal) doLocalToRemoteCopy(commandEnv *CommandEnv, writer io.Writer, localMountedDir util.FullPath, remoteMountedLocation *remote_pb.RemoteStorageLocation, dirToCopy util.FullPath, remoteConf *remote_pb.RemoteConf, concurrency int, dryRun bool, forceUpdate bool, deleteExtraneous bool, fileFilter *FileFilter) error {
@@ -125,6 +133,24 @@ func (c *commandRemoteCopyLocal) doLocalToRemoteCopy(commandEnv *CommandEnv, wri
 	}
 
 	fmt.Fprintf(writer, "Found %d files/directories in local storage\n", len(localFiles))
+
+	if deleteExtraneous {
+		// the listing leaves out dirToCopy itself, whose marker follows it
+		err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			parent, name := dirToCopy.DirAndName()
+			resp, lookupErr := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{Directory: parent, Name: name, SkipRemoteFetch: true})
+			if errors.Is(lookupErr, filer_pb.ErrNotFound) {
+				return nil
+			}
+			if lookupErr == nil && resp.Entry.IsDirectory {
+				localFiles[string(dirToCopy)] = resp.Entry
+			}
+			return lookupErr
+		})
+		if err != nil {
+			return fmt.Errorf("failed to look up %s: %w", dirToCopy, err)
+		}
+	}
 
 	// Step 2: Check which files exist on remote storage
 	remoteFiles := make(map[string]bool) // full path -> isDirectory
@@ -295,14 +321,17 @@ func planLocalToRemoteSync(localFiles map[string]*filer_pb.Entry, remoteFiles ma
 	}
 
 	for remotePath, isDirectory := range remoteFiles {
+		// the marker object of a directory is listed as "<directory>/": it
+		// stays as long as the local directory does
+		localPath, isMarker := strings.CutSuffix(remotePath, "/")
 		// Traverse lists by key prefix (no delimiter), so it can return entries
 		// outside dirToCopy that merely share its name prefix (e.g. a sibling
 		// "foobar" when dirToCopy maps to prefix "foo"). Never delete anything
 		// outside the requested subtree.
-		if !util.FullPath(remotePath).IsUnder(dirToCopy) {
+		if !util.FullPath(localPath).IsUnder(dirToCopy) && !(isMarker && localPath == string(dirToCopy)) {
 			continue
 		}
-		if _, foundLocally := localFiles[remotePath]; foundLocally {
+		if localEntry, foundLocally := localFiles[localPath]; foundLocally && (localEntry.IsDirectory || !isMarker) {
 			continue
 		}
 		// object stores expose no real directories; only files are deleted
@@ -311,7 +340,7 @@ func planLocalToRemoteSync(localFiles map[string]*filer_pb.Entry, remoteFiles ma
 		}
 		// name filters also protect remote files from deletion;
 		// size/age filters need local attributes, so they only apply to copying
-		if !fileFilter.matchesName(util.FullPath(remotePath).Name()) {
+		if !fileFilter.matchesName(util.FullPath(localPath).Name()) {
 			continue
 		}
 		plan.filesToDelete = append(plan.filesToDelete, remotePath)

@@ -215,6 +215,39 @@ func TestLinkKeepsMtime(t *testing.T) {
 	}
 }
 
+// The filer stores a name added to a hard-linked file with the file as its
+// record has it, which may be newer than what the mount sent: here another
+// client changed the mode through another name in between.
+func TestLinkRepliesWithTheFileTheFilerStored(t *testing.T) {
+	wfs, server := newCreateTestWFS(t)
+	_, sourceInode := linkTestSource(t, wfs, "shared.txt", 0)
+
+	server.createEntry = func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		stored := proto.Clone(req.GetEntry()).(*filer_pb.Entry)
+		stored.Attributes.FileMode = 0o600
+		stored.Attributes.FileSize = 20
+		return &filer_pb.CreateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+			Directory:         req.GetDirectory(),
+			EventNotification: &filer_pb.EventNotification{NewEntry: stored, NewParentPath: req.GetDirectory()},
+			TsNs:              time.Now().UnixNano(),
+		}}, nil
+	}
+
+	out := doLink(t, wfs, sourceInode, "other.txt")
+	if mode := out.Attr.Mode & 0o777; mode != 0o600 {
+		t.Errorf("Link replied with mode %o, want the stored %o", mode, 0o600)
+	}
+	if out.Attr.Size != 20 {
+		t.Errorf("Link replied with size %d, want the stored 20", out.Attr.Size)
+	}
+	if out.Attr.Uid != 99 || out.Attr.Gid != 100 {
+		t.Errorf("Link replied with owner %d:%d, want 99:100", out.Attr.Uid, out.Attr.Gid)
+	}
+	if out.NodeId != sourceInode {
+		t.Errorf("Link NodeId = %d, want %d", out.NodeId, sourceInode)
+	}
+}
+
 // cachedLink returns what the mount would serve for path out of its own meta
 // cache, which is what a stat on that name reads before the kernel's attr
 // cache expires.
@@ -398,6 +431,86 @@ func TestSyncHardLinkSiblingFetchFailureKeepsVersion(t *testing.T) {
 	}
 	if sib := cachedLink(t, wfs, sibPath); sib.FileSize != 99 {
 		t.Errorf("pending event was fenced by the patched version: FileSize = %d, want 99", sib.FileSize)
+	}
+}
+
+// The cache can move on while the lookup of a sibling fails, which takes seconds
+// of retries when the filer is away. The fallback then changes the link count
+// and ctime alone, and only where nothing newer than the mutation is cached.
+func TestSyncHardLinkSiblingFetchFailureKeepsNewerState(t *testing.T) {
+	type state struct {
+		size  uint64
+		links int32
+		ctime int64
+	}
+	hardLinkId := filer.HardLinkId([]byte{9, 9, 9, 9})
+	file := func(id filer.HardLinkId, s state) *filer_pb.Entry {
+		return &filer_pb.Entry{
+			Name:            "sib.txt",
+			HardLinkId:      id,
+			HardLinkCounter: s.links,
+			Attributes:      &filer_pb.FuseAttributes{Crtime: 1, Mtime: 5, Ctime: s.ctime, FileMode: 0o644, FileSize: s.size, Uid: 99, Gid: 100},
+		}
+	}
+	before := file(hardLinkId, state{12, 2, 1})
+
+	// The mutation leaves 4 links and ctime 8.
+	for name, tc := range map[string]struct {
+		mutatedAt int64 // zero when unknown
+		eventAt   int64 // zero when the lookup runs out of time instead
+		event     *filer_pb.Entry
+		want      state
+	}{
+		"written before the mutation": {9000, 8000, file(hardLinkId, state{99, 2, 6}), state{99, 4, 8}},
+		"linked again after it":       {9000, 9500, file(hardLinkId, state{99, 5, 9}), state{99, 5, 9}},
+		"written at an unknown time":  {0, 9500, file(hardLinkId, state{99, 2, 9}), state{99, 4, 9}},
+		"replaced by another file":    {9000, 9500, file(nil, state{99, 0, 6}), state{99, 0, 6}},
+		"removed":                     {9000, 9500, nil, state{}},
+		"lookup out of time":          {9000, 0, nil, state{12, 4, 8}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, server := newCreateTestWFS(t)
+			wfs.metaCache.SetDropListingFn(wfs.inodeToPath.InvalidateChildrenCache)
+			saved := metadataFlushTimeout
+			metadataFlushTimeout = 300 * time.Millisecond
+			t.Cleanup(func() { metadataFlushTimeout = saved })
+
+			ctx := context.Background()
+			if err := wfs.metaCache.InsertEntry(ctx, filer.FromPbEntry("/", before), 7000); err != nil {
+				t.Fatalf("seed sibling: %v", err)
+			}
+			inode := wfs.inodeToPath.Lookup("/sib.txt", 1, false, false, 77, true)
+			testDone := make(chan struct{})
+			t.Cleanup(func() { close(testDone) })
+			server.lookupEntry = func(*filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+				if tc.eventAt == 0 {
+					<-testDone
+				} else if err := wfs.metaCache.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+					Directory:         "/",
+					TsNs:              tc.eventAt,
+					EventNotification: &filer_pb.EventNotification{OldEntry: before, NewEntry: tc.event},
+				}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+					t.Errorf("apply the event: %v", err)
+				}
+				return nil, status.Error(codes.Internal, "store failed")
+			}
+
+			wfs.syncHardLinkSiblings(ctx, inode, file(hardLinkId, state{0, 4, 8}), tc.mutatedAt)
+
+			cached, _, err := wfs.metaCache.FindEntry(ctx, "/sib.txt")
+			if tc.want == (state{}) {
+				if err != filer_pb.ErrNotFound {
+					t.Errorf("the removed name is %+v (%v)", cached, err)
+				}
+			} else if err != nil {
+				t.Errorf("find the sibling: %v", err)
+			} else if got := (state{cached.FileSize, cached.HardLinkCounter, cached.Attr.Ctime.Unix()}); got != tc.want {
+				t.Errorf("the sibling is %+v, want %+v", got, tc.want)
+			}
+			if !wfs.inodeToPath.IsChildrenCached("/") {
+				t.Error("the listing of its directory was dropped")
+			}
+		})
 	}
 }
 

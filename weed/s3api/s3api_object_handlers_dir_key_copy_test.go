@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -115,6 +116,32 @@ func TestCopyBesideDirectoryKeysStillWorks(t *testing.T) {
 		filer.mu.Lock()
 		require.Equal(t, want, string(filer.entries["/buckets/b/"+src+"-copy"].GetContent()), src)
 		filer.mu.Unlock()
+	}
+}
+
+// UploadPartCopy reads such an object as CopyObject does; clients copy a large
+// one in parts. The directory key next to it is still no source.
+func TestCopyObjectPartFromAPrefixObject(t *testing.T) {
+	for source, want := range map[string]s3err.ErrorCode{keepAliveObject: s3err.ErrNone, keepAliveObject + "/": s3err.ErrNoSuchKey} {
+		t.Run(source, func(t *testing.T) {
+			s3a, filer, copies := keepAliveCopyServer(t, time.Minute, "", func() error { return nil })
+			object := filer.entries["/buckets/"+keepAliveSrc+"/"+keepAliveObject]
+			object.IsDirectory = true
+			object.Attributes.FileMode = uint32(os.ModeDir | 0755)
+			object.MarkPrefixObject()
+
+			req := partCopyRequest(s3a, filer, nil)
+			req.Header.Set("X-Amz-Copy-Source", "/"+keepAliveSrc+"/"+source)
+			rr := httptest.NewRecorder()
+			s3a.CopyObjectPartHandler(rr, req)
+
+			if want != s3err.ErrNone {
+				requireS3Error(t, rr, want)
+				return
+			}
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			require.EqualValues(t, 1, copies.Load(), "the object's data was not copied")
+		})
 	}
 }
 

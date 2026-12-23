@@ -281,7 +281,7 @@ func TestPlanningIndexHoldsTodayAndRecordsTheRelease(t *testing.T) {
 			}
 			config := spatialHoldConfig(true)
 			config.TargetFileSizeBytes, config.MinInputFiles = 256<<20, 2
-			idx, err := buildPlanningIndexFromManifests(ctx, client, setup.BucketName, state.DataPath, state.Metadata, config, []string{"compact"}, manifests)
+			idx, err := buildPlanningIndexFromManifests(ctx, client, setup.BucketName, state.DataPath, state.Metadata, config, []string{"compact"}, manifests, nil)
 			if err != nil || idx == nil || idx.Compaction == nil {
 				t.Fatalf("index %+v, err %v", idx, err)
 			}
@@ -294,7 +294,7 @@ func TestPlanningIndexHoldsTodayAndRecordsTheRelease(t *testing.T) {
 			}
 			// control: with the hold off, today is eligible and nothing is held
 			config.SpatialHoldOpenPartitions = false
-			idx, err = buildPlanningIndexFromManifests(ctx, client, setup.BucketName, state.DataPath, state.Metadata, config, []string{"compact"}, manifests)
+			idx, err = buildPlanningIndexFromManifests(ctx, client, setup.BucketName, state.DataPath, state.Metadata, config, []string{"compact"}, manifests, nil)
 			if err != nil || !idx.Compaction.Eligible || idx.Compaction.RecheckAfterMs != 0 {
 				t.Errorf("hold off: index %+v, err %v", idx.Compaction, err)
 			}
