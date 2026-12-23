@@ -269,35 +269,54 @@ func TestFailedTopicTableChangeWaitsForARename(t *testing.T) {
 	}
 }
 
-// The wait for a claim nobody lifts ends, with the claimed record left alone.
-// Naming the table again once it is lifted takes the mark off.
+// The wait for a claim nobody lifts ends, also while the filer stalls a read
+// of the record, and leaves the claimed record alone. Naming the table again
+// once the claim is lifted takes the mark off.
 func TestFailedTopicTableChangeGivesUpOnAStuckClaim(t *testing.T) {
 	saved := topicTableClaimWait
 	topicTableClaimWait = 200 * time.Millisecond
 	t.Cleanup(func() { topicTableClaimWait = saved })
-	_, b := newBalancer(t, "127.0.0.1:18888")
-	tables := withTableBucket(t, b)
-	var claimed map[string][]byte
-	begin := time.Now()
-	failMove(t, b, tables, func() {
-		claimed = tables.attributes("events")
-		claimed[s3tables.ExtendedKeyDeleting] = []byte("rename")
-		tables.filer.Put(topicTableRecords, "events", maps.Clone(claimed))
-	}, func() {})
-	if waited := time.Since(begin); waited > topicConfTimeout/2 {
-		t.Errorf("the configure took %v, want it to give up after %v", waited, topicTableClaimWait)
-	}
-	tables.filer.OnLookup = nil
-	if got := tables.attributes("events"); !maps.EqualFunc(got, claimed, bytes.Equal) {
-		t.Errorf("the claimed record changed: %v, want %v", got, claimed)
-	}
+	for _, tc := range []struct {
+		name   string
+		stalls bool
+	}{{"filer answers", false}, {"filer stalls", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, b := newBalancer(t, "127.0.0.1:18888")
+			tables := withTableBucket(t, b)
+			answer := make(chan struct{})
+			var claimed map[string][]byte
+			var reads atomic.Int32
+			begin := time.Now()
+			failMove(t, b, tables, func() {
+				claimed = tables.attributes("events")
+				claimed[s3tables.ExtendedKeyDeleting] = []byte("rename")
+				tables.filer.Put(topicTableRecords, "events", maps.Clone(claimed))
+			}, func() {
+				// the first read met the claim, so this is one of the wait's
+				if reads.Add(1) > 1 && tc.stalls {
+					<-answer
+				}
+			})
+			waited := time.Since(begin)
+			close(answer)
+			if waited > topicConfTimeout/2 {
+				t.Errorf("the configure took %v, want it to give up after %v", waited, topicTableClaimWait)
+			}
+			if reads.Load() < 2 {
+				t.Error("precondition: the configure did not wait for the claim")
+			}
+			if got := tables.attributes("events"); !maps.EqualFunc(got, claimed, bytes.Equal) {
+				t.Errorf("the claimed record changed: %v, want %v", got, claimed)
+			}
 
-	delete(claimed, s3tables.ExtendedKeyDeleting)
-	tables.filer.Put(topicTableRecords, "events", claimed)
-	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
-		t.Fatalf("configure once the claim is lifted: %v", err)
-	}
-	if mark := tables.leftMark("events"); mark != nil {
-		t.Errorf("events stays marked as left: %q", mark)
+			delete(claimed, s3tables.ExtendedKeyDeleting)
+			tables.filer.Put(topicTableRecords, "events", claimed)
+			if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
+				t.Fatalf("configure once the claim is lifted: %v", err)
+			}
+			if mark := tables.leftMark("events"); mark != nil {
+				t.Errorf("events stays marked as left: %q", mark)
+			}
+		})
 	}
 }

@@ -443,9 +443,14 @@ func (b *MessageQueueBroker) keepTopicTableIfNamed(ctx context.Context, t topic.
 	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
 	if err == nil {
 		err = b.unmarkTopicTable(ctx, bucket, tt, mark)
-		for giveUp := time.Now().Add(topicTableClaimWait); errors.Is(err, s3tables.ErrConcurrentUpdate) && time.Now().Before(giveUp); {
-			time.Sleep(topicTableClaimPoll)
-			err = b.unmarkTopicTable(ctx, bucket, tt, mark)
+		claimCtx, giveUp := context.WithTimeout(ctx, topicTableClaimWait)
+		defer giveUp()
+		for errors.Is(err, s3tables.ErrConcurrentUpdate) && claimCtx.Err() == nil {
+			select {
+			case <-claimCtx.Done():
+			case <-time.After(topicTableClaimPoll):
+				err = b.unmarkTopicTable(claimCtx, bucket, tt, mark)
+			}
 		}
 	}
 	if err != nil {
