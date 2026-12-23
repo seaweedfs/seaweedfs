@@ -1003,6 +1003,12 @@ func TestBlock12Named_MaintenanceRefusalsThroughTheProcess(t *testing.T) {
 			if out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", token, "--timeout", "60s"); code != 0 {
 				t.Fatalf("the cut that puts the block's objects in the store: exit %d: %s %s", code, out, errOut)
 			}
+			// The cut may first be answered cut_busy capture_held: the capture holding
+			// the lock is likely the first SCHEDULED snapshot, due at once on a volume
+			// with no scheduled history (core/frontend/durable/chunk_snapshot_schedule.go,
+			// snapshotScheduleFromHead). The helper waits it out; then every capture
+			// session this process began must have ended.
+			requireCaptureSessionsClosed(t, vol, 60*time.Second)
 			// passes returns the named-clean lines and retention's refusal
 			// lines the process logged after the log's first from bytes.
 			passes := func(from int) (cleans, refusals []string) {
