@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/require"
@@ -235,4 +236,29 @@ func TestBucketQuotaErrorCodes(t *testing.T) {
 			require.Contains(t, body, tc.want)
 		})
 	}
+}
+
+func TestPutBucketQuotaStoresNothingOnceAborted(t *testing.T) {
+	const bucket, key = "quota-revoked", "/buckets/quota-revoked"
+	filerImpl := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{key: {Name: bucket, IsDirectory: true}}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	s3a.iam = newRevokeIAM(t, revokeIdentity("bob", revokeKeyB, revokeSecretB, "Admin"))
+	s3a.iam.policyEngine = NewBucketPolicyEngine()
+	require.NoError(t, s3a.iam.policyEngine.engine.SetBucketPolicy(bucket,
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::quota-revoked","arn:aws:s3:::quota-revoked/*"]}]}`))
+
+	r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/"+bucket+"?seaweedfs-quota",
+		strings.NewReader(`{"quota_size":1,"quota_unit":"MB","quota_enabled":true}`)), map[string]string{"bucket": bucket})
+	r.Header.Set(s3_constants.AmzAuthType, "SigV4")
+	r = r.WithContext(s3_constants.SetAccessKeyIdInContext(r.Context(), revokeKeyB))
+	s3a.iam.abortWhenRevoked(func(w http.ResponseWriter, r *http.Request) {
+		s3a.iam.revalidateBucketInFlight(bucket)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the denied request was not aborted")
+		}
+		s3a.PutBucketQuotaHandler(w, r)
+	}, s3a.iam.lookupByIdentityName("bob"), s3_constants.ACTION_PUT_BUCKET_QUOTA, s3a.iam.inFlightGeneration())(httptest.NewRecorder(), r)
+	require.Zero(t, filerImpl.entries[key].Quota, "an aborted request must not store its quota")
 }

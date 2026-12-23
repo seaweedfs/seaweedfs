@@ -107,6 +107,9 @@ func (s3a *S3ApiServer) PutBucketQuotaHandler(w http.ResponseWriter, r *http.Req
 		quota = 0
 	}
 
+	if !s3a.iam.untrackInFlight(r) {
+		return
+	}
 	err = s3a.updateBucketEntry(bucket, func(entry *filer_pb.Entry) error {
 		entry.Quota = quota
 		return nil
