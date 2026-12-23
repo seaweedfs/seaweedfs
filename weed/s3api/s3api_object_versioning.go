@@ -79,6 +79,32 @@ func (s3a *S3ApiServer) markVersionNoncurrent(bucketDir, versionsObjectPath, fil
 	}
 }
 
+// clearVersionNoncurrent drops the NoncurrentSinceNs a version made current
+// again kept from its earlier noncurrent period, so a later demotion that misses
+// the re-stamp does not age it from that old time. The write holds only while the
+// entry is unchanged, so it cannot roll back a concurrent update such as a
+// tagging write; it then reads again. Best-effort.
+func (s3a *S3ApiServer) clearVersionNoncurrent(versionsDir, fileName string) {
+	for attempt := 0; attempt < 3; attempt++ {
+		entry, err := s3a.getEntry(versionsDir, fileName)
+		if err != nil {
+			return
+		}
+		if _, stale := entry.Extended[s3_constants.ExtNoncurrentSinceNsKey]; !stale {
+			return
+		}
+		cleared := proto.Clone(entry).(*filer_pb.Entry)
+		delete(cleared.Extended, s3_constants.ExtNoncurrentSinceNsKey)
+		_, err = s3a.conditionalUpdateEntry(versionsDir, cleared, entry)
+		if status.Code(err) != codes.FailedPrecondition {
+			if err != nil {
+				glog.V(1).Infof("clearVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
+			}
+			return
+		}
+	}
+}
+
 // setCachedListMetadata caches list metadata in the .versions directory entry for single-scan efficiency
 func setCachedListMetadata(versionsEntry, versionEntry *filer_pb.Entry) {
 	if versionEntry == nil || versionsEntry == nil {
@@ -840,13 +866,21 @@ func (vc *versionCollector) processExplicitDirectory(entryPath string, entry *fi
 	}
 
 	vc.recordKey(directoryKey)
+	body := entry
+	if !isDirectoryMarkerEntry(entry) {
+		body = bareDirectoryView(entry)
+	}
+	size := int64(filer.FileSize(body))
+	if size == 0 {
+		size = int64(len(body.Content))
+	}
 	versionEntry := &VersionEntry{
 		Key:          directoryKey,
 		VersionId:    "null",
 		IsLatest:     true,
 		LastModified: time.Unix(entry.Attributes.Mtime, 0),
-		ETag:         "\"d41d8cd98f00b204e9800998ecf8427e\"", // Empty content ETag
-		Size:         0,
+		ETag:         vc.s3a.getObjectETag(body),
+		Size:         size,
 		Owner:        vc.s3a.getObjectOwnerFromEntry(entry),
 		StorageClass: StorageClass(vc.s3a.getStorageClassFromExtended(entry.Extended)),
 	}
@@ -931,8 +965,8 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 		VersionId:    "null",
 		IsLatest:     isLatest,
 		LastModified: time.Unix(entry.Attributes.Mtime, 0),
-		ETag:         vc.s3a.calculateETagFromChunks(entry.Chunks),
-		Size:         int64(entry.Attributes.FileSize),
+		ETag:         vc.s3a.getObjectETag(entry),
+		Size:         int64(filer.FileSize(entry)),
 		Owner:        vc.s3a.getObjectOwnerFromEntry(entry),
 		StorageClass: StorageClass(vc.s3a.getStorageClassFromExtended(entry.Extended)),
 	}
@@ -1216,17 +1250,8 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 			}
 
 			if !isDeleteMarker {
-				// Try to get ETag from Extended attributes first
-				if etagBytes, hasETag := entry.Extended[s3_constants.ExtETagKey]; hasETag {
-					version.ETag = string(etagBytes)
-					if !strings.HasPrefix(version.ETag, "\"") {
-						version.ETag = "\"" + version.ETag + "\""
-					}
-				} else {
-					// Fallback: calculate ETag from chunks
-					version.ETag = vc.s3a.calculateETagFromChunks(entry.Chunks)
-				}
-				version.Size = int64(entry.Attributes.FileSize)
+				version.ETag = vc.s3a.getObjectETag(entry)
+				version.Size = int64(filer.FileSize(entry))
 			}
 
 			versions = append(versions, version)
@@ -1249,21 +1274,6 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 	}
 
 	return versions, nil
-}
-
-// calculateETagFromChunks calculates ETag from file chunks following S3 multipart rules
-// This is a wrapper around filer.ETagChunks that adds quotes for S3 compatibility
-func (s3a *S3ApiServer) calculateETagFromChunks(chunks []*filer_pb.FileChunk) string {
-	if len(chunks) == 0 {
-		return "\"\""
-	}
-
-	// Use the existing filer ETag calculation and add quotes for S3 compatibility
-	etag := filer.ETagChunks(chunks)
-	if etag == "" {
-		return "\"\""
-	}
-	return fmt.Sprintf("\"%s\"", etag)
 }
 
 // getSpecificObjectVersion retrieves a specific version of an object
@@ -1603,6 +1613,9 @@ func (s3a *S3ApiServer) repointLatestBeforeDeletion(ctx context.Context, bucket,
 	}); mkErr != nil {
 		return false, false, fmt.Errorf("persist repointed pointer: %w", mkErr)
 	}
+	if newLatestEntry != nil {
+		s3a.clearVersionNoncurrent(versionsDir, newLatestVersionFile)
+	}
 
 	return true, newLatestEntry == nil, nil
 }
@@ -1875,6 +1888,7 @@ func (s3a *S3ApiServer) updateLatestVersionAfterDeletion(ctx context.Context, bu
 		}); err != nil {
 			return fmt.Errorf("failed to update .versions directory metadata: %w", err)
 		}
+		s3a.clearVersionNoncurrent(versionsDir, latestVersionFileName)
 	} else {
 		// No version-tagged entries remain - try to delete the .versions
 		// directory. rm is non-recursive, so any stray non-version entries
@@ -2731,6 +2745,7 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 		Attributes:  latestVersionEntry.Attributes,
 		Extended:    latestVersionEntry.Extended,
 		Chunks:      latestVersionEntry.Chunks,
+		Content:     latestVersionEntry.Content,
 	}
 
 	return logicalEntry, nil
@@ -2812,6 +2827,7 @@ func (s3a *S3ApiServer) recoverLatestListEntryByScan(bucket, normalizedObject st
 		Attributes:  latestEntry.Attributes,
 		Extended:    extended,
 		Chunks:      latestEntry.Chunks,
+		Content:     latestEntry.Content,
 	}, nil
 }
 

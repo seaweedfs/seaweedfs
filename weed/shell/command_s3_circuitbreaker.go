@@ -103,6 +103,10 @@ func (c *commandS3CircuitBreaker) Do(args []string, commandEnv *CommandEnv, writ
 		if err != nil {
 			return err
 		}
+		// a limit is named by its action and its type
+		if len(cmdActions) > 0 && *limitType != s3_constants.LimitTypeCount && *limitType != s3_constants.LimitTypeBytes {
+			return fmt.Errorf("type not valid, only 'Count' and 'MB' are allowed")
+		}
 
 		if len(cmdBuckets) <= 0 && !*global {
 			if len(cmdActions) > 0 {
@@ -123,7 +127,7 @@ func (c *commandS3CircuitBreaker) Do(args []string, commandEnv *CommandEnv, writ
 				deleteBucketsActions(cmdBuckets, cbCfg, cmdActions, limitType)
 			}
 			if *global {
-				deleteGlobalActions(cbCfg, cmdActions, nil)
+				deleteGlobalActions(cbCfg, cmdActions, limitType)
 			}
 		}
 	} else {

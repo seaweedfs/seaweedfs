@@ -225,6 +225,15 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	// Only a reference makes a child worth entering in the inode table: without
 	// one nothing ever arrives to take the entry back out again.
 	takesLookupRef := isPlusMode && out.TakesLookupRef()
+	// The kernel never gets the entry a reply has no room for, so it never
+	// forgets it. The reference goes back after the walk, which holds the lock
+	// of the metadata cache: a directory's last one waits for the cache's queue.
+	var unsent uint64
+	defer func() {
+		if unsent != 0 {
+			wfs.Forget(unsent, 1)
+		}
+	}()
 	// A failed reply never reaches the kernel: the attributes recorded for its
 	// entries stay unknown.
 	var replied []uint64
@@ -254,7 +263,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		}
 		var inode uint64
 		if takesLookupRef {
-			inode = wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, entry.Inode, false)
+			inode = wfs.inodeToPath.LookupListed(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Inode, entry.HardLinkId))
 		} else {
 			inode = wfs.inodeToPath.InodeForListing(childPath, entry.Crtime.Unix(), entry.Inode)
 		}
@@ -270,6 +279,9 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 		} else {
 			entryOut := out.AddEntryPlus(dirEntry)
 			if entryOut == nil {
+				if takesLookupRef {
+					unsent = inode
+				}
 				return false
 			}
 			if fh, found := wfs.fhMap.FindFileHandle(inode); found {
@@ -280,11 +292,6 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 			replied = append(replied, inode)
 			if entry.IsDirectory() {
 				wfs.applyInMemoryDirMtime(&entryOut.Attr, inode)
-			}
-			// Taken only once the entry is really in the sink, so one that did not
-			// fit leaves no reference behind. The fallback covers a racing Forget.
-			if takesLookupRef && !wfs.inodeToPath.IncrementNlookup(inode) {
-				wfs.inodeToPath.Lookup(childPath, entry.Crtime.Unix(), entry.IsDirectory(), len(entry.HardLinkId) > 0, entry.Inode, true)
 			}
 		}
 		if len(sentNames) == 0 {

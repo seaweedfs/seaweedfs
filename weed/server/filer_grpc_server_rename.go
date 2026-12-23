@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // acquireRenamePathLocks holds both paths across commit and notification so a
@@ -30,6 +31,20 @@ func (fs *FilerServer) acquireRenamePathLocks(intention string, oldPath, newPath
 // rename or delete of a directory above it, or after. waited reports the second.
 func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unlock func(), waited bool) {
 	return filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
+}
+
+// lockLinkWrite takes the lock of a hard-linked file, after the path lock of the
+// name a write goes through. The names have path locks of their own and share
+// one record: writes through two of them would both find the file as they
+// expect it, and the later one would undo the other.
+func (fs *FilerServer) lockLinkWrite(intention string, hardLinkId []byte) (unlock func()) {
+	if len(hardLinkId) == 0 {
+		return func() {}
+	}
+	fs.linkLockOnce.Do(func() { fs.linkLockTable = util.NewLockTable[string]() })
+	id := string(hardLinkId)
+	lock := fs.linkLockTable.AcquireLock(intention, id, util.ExclusiveLock)
+	return func() { fs.linkLockTable.ReleaseLock(id, lock) }
 }
 
 func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
@@ -606,7 +621,19 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			return fmt.Errorf("%s: %w", existingTarget.FullPath, filer_pb.ErrExistingIsFile)
 		}
 	}
-	if err := filer.CheckLockMark(ctx, sourceEntry, nil); err != nil {
+	checked := sourceEntry
+	if len(entry.HardLinkId) > 0 && !fs.filer.TransactionCovers(ctx, oldPath, newPath) {
+		// The moved name takes the file's record, which a write through another
+		// name may have marked since. The store would refuse it after the target
+		// is gone, and no transaction brings that back: check the record now, and
+		// no write here marks it until the move is stored.
+		defer fs.lockLinkWrite("AtomicRenameEntry", entry.HardLinkId)()
+		var err error
+		if checked, err = fs.filer.FindEntry(ctx, oldPath); err != nil {
+			return err
+		}
+	}
+	if err := filer.CheckLockMark(ctx, checked, nil); err != nil {
 		return err
 	}
 	if err := filer.CheckLockMark(ctx, existingTarget, entry); err != nil {
@@ -638,6 +665,10 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	remoteEntry := entry.Remote
 	if copiedRemote != nil {
 		remoteEntry = copiedRemote
+	} else if !deferredCopy && remoteEntry.GetLastLocalSyncTsNs() > 0 && len(entry.GetChunks()) > 0 {
+		// no remote key holds the local copy until remote.sync uploads it to the new one
+		remoteEntry = proto.Clone(remoteEntry).(*filer_pb.RemoteEntry)
+		remoteEntry.LastLocalSyncTsNs = 0
 	}
 
 	// A file renamed over a file is written over the target with one store

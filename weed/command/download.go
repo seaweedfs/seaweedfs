@@ -63,6 +63,7 @@ func runDownload(cmd *Command, args []string) bool {
 	for _, fid := range args {
 		if e := downloadToFile(func(_ context.Context) pb.ServerAddress { return pb.ServerAddress(masterServer) }, grpcDialOption, fid, *d.dir); e != nil {
 			fmt.Println("Download Error: ", fid, e)
+			SetCommandExitStatus(1)
 		}
 	}
 	return true
