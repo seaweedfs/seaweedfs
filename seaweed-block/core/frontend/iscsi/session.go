@@ -590,6 +590,10 @@ func (s *Session) handleLogout(req *PDU) error {
 }
 
 func (s *Session) handleNOPOut(req *PDU) error {
+	// A NOP-Out without a task tag asks for no answer (RFC 7143 11.18.1).
+	if req.InitiatorTaskTag() == 0xFFFFFFFF {
+		return nil
+	}
 	// Echo back as NOP-In, preserving the initiator's ITT.
 	resp := &PDU{}
 	resp.SetOpcode(OpNOPIn)
@@ -598,6 +602,11 @@ func (s *Session) handleNOPOut(req *PDU) error {
 	resp.SetInitiatorTaskTag(req.InitiatorTaskTag())
 	// Target Transfer Tag = 0xFFFFFFFF for unsolicited NOP-In.
 	resp.SetTargetTransferTag(0xFFFFFFFF)
+	// The ping data comes back, cut at what the initiator receives (11.19).
+	resp.DataSegment = req.DataSegment
+	if limit := s.negResult.MaxRecvDataSegLen; limit > 0 && len(resp.DataSegment) > limit {
+		resp.DataSegment = resp.DataSegment[:limit]
+	}
 	s.statSN++
 	resp.SetStatSN(s.statSN)
 	resp.SetExpCmdSN(req.CmdSN() + 1)
