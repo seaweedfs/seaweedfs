@@ -9,6 +9,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var _ sink.ReplicationSink = (*recordingSink)(nil)
@@ -488,5 +490,39 @@ func TestReplicateDeletesHandTheDeletedVersionToTheSink(t *testing.T) {
 	}
 	if len(s.deleteCalls) != 2 || s.deleteCalls[0].key != "/dest/dir/gone.bin" || s.deleteCalls[1].key != "/dest/dir/old.bin" {
 		t.Fatalf("deletes = %+v", s.deleteCalls)
+	}
+}
+
+// filer.sync and filer.backup accept a source directory with or without a
+// trailing slash, so filer.replicate does too.
+func TestReplicateSourceDirSpelling(t *testing.T) {
+	for _, tc := range []struct {
+		sourceDir  string
+		sinkDir    string
+		key        string
+		want       string
+		wantParent string
+	}{
+		{sourceDir: "/buckets", sinkDir: "/backup", key: "/buckets/a.txt", want: "/backup/a.txt", wantParent: "/backup"},
+		{sourceDir: "/buckets/", sinkDir: "/backup", key: "/buckets/a.txt", want: "/backup/a.txt", wantParent: "/backup"},
+		{sourceDir: "/buckets/", sinkDir: "/backup", key: "/buckets/b/a.txt", want: "/backup/b/a.txt", wantParent: "/backup/b"},
+		{sourceDir: "/", sinkDir: "/backup", key: "/a.txt", want: "/backup/a.txt", wantParent: "/backup"},
+		// an empty sink directory keeps the object names written before
+		{sourceDir: "/", sinkDir: "", key: "/a.txt", want: "a.txt", wantParent: ""},
+		{sourceDir: "/buckets/", sinkDir: "", key: "/buckets/b/a.txt", want: "b/a.txt", wantParent: "b"},
+		{sourceDir: "/buckets", sinkDir: "", key: "/buckets/a.txt", want: "/a.txt", wantParent: ""},
+	} {
+		t.Run(tc.sourceDir+" "+tc.sinkDir+" "+tc.key, func(t *testing.T) {
+			s := &recordingSink{name: "local", sinkToDirectory: tc.sinkDir, updateFoundExisting: true}
+			r := &Replicator{sink: s, source: &source.FilerSource{Dir: tc.sourceDir}}
+			parent, name := util.FullPath(tc.key).DirAndName()
+			entry := &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}}
+
+			require.NoError(t, r.Replicate(context.Background(), tc.key, &filer_pb.EventNotification{NewEntry: entry, NewParentPath: parent}))
+			require.NoError(t, r.Replicate(context.Background(), tc.key, &filer_pb.EventNotification{OldEntry: entry, NewEntry: entry, NewParentPath: parent}))
+
+			assert.Equal(t, []createCall{{key: tc.want}}, s.createCalls)
+			assert.Equal(t, []updateCall{{key: tc.want, newParentPath: tc.wantParent}}, s.updateCalls)
+		})
 	}
 }
