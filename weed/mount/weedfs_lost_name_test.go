@@ -602,6 +602,10 @@ func TestFlushThatHasNoEventToWaitFor(t *testing.T) {
 			r.open(2, os.O_WRONLY, fuse.OK)
 			r.renameOnFiler("tmp", "final", 77)
 		}, false},
+		{"opened again by a create a moment ago", func(r *lostNameRun) {
+			r.create(2, 1, "tmp", fuse.OK)
+			r.renameOnFiler("tmp", "final", 77)
+		}, false},
 		{"another file came to the name", func(r *lostNameRun) {
 			event := r.replaceOnFiler()
 			time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(r.T, r.wfs, event) })

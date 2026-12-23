@@ -273,6 +273,9 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 	if status != fuse.OK {
 		return status
 	}
+	if in.Flags&fuse.O_ANYWRITE != 0 {
+		fileHandle.openedToWrite.Store(time.Now().UnixNano())
+	}
 
 	if in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
 		var code fuse.Status
