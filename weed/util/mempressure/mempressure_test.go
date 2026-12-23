@@ -186,6 +186,52 @@ func TestMonitorCollectsGarbageBeforeAndWhileRefusing(t *testing.T) {
 	}
 }
 
+// After a refusal requests come in a few at a time, twice as many at each
+// sample, until all are admitted; reaching the mark again closes the door.
+func TestMonitorAdmitsGraduallyAfterARefusal(t *testing.T) {
+	var used uint64
+	m, err := NewMonitor(80, func() (Usage, error) { return Usage{Used: used, Limit: 1000}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitted := func() (n int) {
+		for n < 2*rampLast && m.Admit() {
+			n++
+		}
+		return n
+	}
+	sample := func(u uint64) int { used = u; m.Sample(); return admitted() }
+
+	if n := sample(500); n != 2*rampLast {
+		t.Fatalf("a server that never refused admitted %d requests, want all", n)
+	}
+	for round := range 2 {
+		if n := sample(850); n != 0 {
+			t.Fatalf("round %d: %d requests admitted at the mark", round, n)
+		}
+		if n := sample(750); n != 0 {
+			t.Fatalf("round %d: %d requests admitted between the marks while refusing", round, n)
+		}
+		if n := sample(690); n != rampFirst {
+			t.Fatalf("round %d: %d requests admitted first, want %d", round, n, rampFirst)
+		}
+		if m.Refusing() {
+			t.Fatalf("round %d: the ramp counts as refusing", round)
+		}
+		if n := sample(750); n != 2*rampFirst { // between the marks on the way up
+			t.Fatalf("round %d: %d requests admitted next, want %d", round, n, 2*rampFirst)
+		}
+	}
+	for want := 4 * rampFirst; want <= rampLast; want *= 2 {
+		if n := sample(500); n != want {
+			t.Fatalf("%d requests admitted, want %d", n, want)
+		}
+	}
+	if n := sample(500); n != 2*rampLast {
+		t.Fatalf("%d requests admitted after the ramp, want all", n)
+	}
+}
+
 func TestMonitorRejectsMarksItCannotHonour(t *testing.T) {
 	for _, percent := range []int{-1, 5, 10, 101} {
 		if _, err := NewMonitor(percent, nil); err == nil {
@@ -196,6 +242,9 @@ func TestMonitorRejectsMarksItCannotHonour(t *testing.T) {
 
 func TestNilMonitorAndUnstartedProcessNeverRefuse(t *testing.T) {
 	var m *Monitor
+	if !m.Admit() || !Admit() {
+		t.Fatal("not admitting without a monitor")
+	}
 	if m.Refusing() || Refusing() || Enabled() {
 		t.Fatal("refusing without a monitor")
 	}

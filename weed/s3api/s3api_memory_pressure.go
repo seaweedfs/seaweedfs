@@ -28,7 +28,7 @@ const (
 // that start, complete or abort a multipart upload go on, so a client can
 // still finish or clean up what it began.
 func refuseForMemoryPressure(w http.ResponseWriter, r *http.Request, kind string) bool {
-	if kind == "" || !mempressure.Refusing() {
+	if kind == "" || mempressure.Admit() {
 		return false
 	}
 	mempressure.Refused("s3", kind)

@@ -49,6 +49,16 @@ const sampleInterval = 100 * time.Millisecond
 // this many samples (2 s) while usage is at the refuse mark or refusals are on.
 const reclaimEverySamples = 20
 
+// When refusals end, everything that waited or was told to retry comes back at
+// once, and a busy server takes in more than the hysteresis leaves before the
+// next reading. So requests are let in gradually: rampFirst of them until the
+// next sample, then twice as many at each sample, and all of them once that
+// passes rampLast (about a second). Reaching the mark again ends the ramp.
+const (
+	rampFirst = 4
+	rampLast  = 1024
+)
+
 // ErrNoLimit means there is nothing to measure against: no cgroup v2, or a
 // cgroup without a memory limit.
 var ErrNoLimit = errors.New("no cgroup v2 memory limit")
@@ -73,6 +83,13 @@ type Monitor struct {
 	read     func() (Usage, error)
 	refusing atomic.Bool
 
+	// ramping is set from the end of a refusal until every request is admitted
+	// again; meanwhile rampLeft is how many more are until the next sample.
+	// rampSize is used only by Sample.
+	ramping  atomic.Bool
+	rampLeft atomic.Int64
+	rampSize int64
+
 	// reclaim returns memory the process no longer needs to the kernel. The Go
 	// runtime lets the heap grow to GOMEMLIMIT before it collects, and gives
 	// freed memory back slowly, so a reading at the mark may be mostly garbage,
@@ -83,7 +100,8 @@ type Monitor struct {
 }
 
 // NewMonitor refuses at refusePercent of the limit and admits again below
-// refusePercent-hysteresisPercent. read supplies the readings.
+// refusePercent-hysteresisPercent, a few requests at first (see rampFirst).
+// read supplies the readings.
 func NewMonitor(refusePercent int, read func() (Usage, error)) (*Monitor, error) {
 	if refusePercent <= hysteresisPercent || refusePercent > 100 {
 		return nil, fmt.Errorf("memory refuse percent %d: must be between %d and 100", refusePercent, hysteresisPercent+1)
@@ -100,6 +118,7 @@ func NewMonitor(refusePercent int, read func() (Usage, error)) (*Monitor, error)
 func (m *Monitor) Sample() {
 	u, err := m.read()
 	if errors.Is(err, ErrNoLimit) {
+		m.ramping.Store(false)
 		if m.refusing.CompareAndSwap(true, false) {
 			stats.MemoryPressureRefusing.Set(0)
 			glog.Infof("memory pressure: the container memory limit was removed; admitting data requests again")
@@ -118,6 +137,7 @@ func (m *Monitor) Sample() {
 			u = again
 		}
 	}
+	m.advanceRamp()
 	stats.MemoryPressureUsedBytes.Set(float64(u.Used))
 	stats.MemoryPressureLimitBytes.Set(float64(u.Limit))
 	switch {
@@ -127,15 +147,48 @@ func (m *Monitor) Sample() {
 			glog.Warningf("memory pressure: %d of %d MiB in use (>= %d%%); refusing new data requests", u.Used>>20, u.Limit>>20, m.refuseAt)
 		}
 	case u.Used*100 < u.Limit*m.admitAt:
-		if m.refusing.CompareAndSwap(true, false) {
+		if m.refusing.Load() {
+			m.startRamp()
+			m.refusing.Store(false)
 			stats.MemoryPressureRefusing.Set(0)
 			glog.Infof("memory pressure: %d of %d MiB in use (< %d%%); admitting data requests again", u.Used>>20, u.Limit>>20, m.admitAt)
 		}
 	}
 }
 
-// Refusing reports whether new data-carrying requests should be refused. A
-// nil Monitor never refuses.
+// startRamp comes before refusing is cleared, so no request slips in between.
+func (m *Monitor) startRamp() {
+	m.rampSize = rampFirst
+	m.rampLeft.Store(m.rampSize)
+	m.ramping.Store(true)
+}
+
+// advanceRamp is called at every sample, before it is judged.
+func (m *Monitor) advanceRamp() {
+	if !m.ramping.Load() || m.refusing.Load() {
+		return
+	}
+	if m.rampSize *= 2; m.rampSize > rampLast {
+		m.ramping.Store(false)
+		return
+	}
+	m.rampLeft.Store(m.rampSize)
+}
+
+// Admit reports whether to let a new data-carrying request in, and counts it
+// against the ramp that follows a refusal. A nil Monitor admits everything.
+func (m *Monitor) Admit() bool {
+	if m == nil {
+		return true
+	}
+	if m.refusing.Load() {
+		return false
+	}
+	return !m.ramping.Load() || m.rampLeft.Add(-1) >= 0
+}
+
+// Refusing reports whether the container is near its memory limit. A nil
+// Monitor never refuses. Requests ask Admit instead.
 func (m *Monitor) Refusing() bool {
 	return m != nil && m.refusing.Load()
 }
@@ -198,6 +251,12 @@ func Enabled() bool {
 // until Start has succeeded.
 func Refusing() bool {
 	return global.Load().Refusing()
+}
+
+// Admit asks the process-wide monitor whether to let a new data-carrying
+// request in. It is true until Start has succeeded.
+func Admit() bool {
+	return global.Load().Admit()
 }
 
 // Override replaces the process-wide monitor and returns a function that puts

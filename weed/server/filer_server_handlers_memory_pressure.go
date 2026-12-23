@@ -12,7 +12,7 @@ import (
 // upload: a rename (?mv.from), a tagging change or a directory creation has
 // none and goes on, as do reads, deletes and every gRPC call.
 func (fs *FilerServer) refuseUploadForMemoryPressure(w http.ResponseWriter, r *http.Request) bool {
-	if r.ContentLength == 0 || !mempressure.Refusing() {
+	if r.ContentLength == 0 || mempressure.Admit() {
 		return false
 	}
 	mempressure.Refused("filer", "write")

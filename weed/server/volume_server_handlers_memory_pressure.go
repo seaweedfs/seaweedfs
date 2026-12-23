@@ -34,7 +34,7 @@ func (vs *VolumeServer) refuseUploadForMemoryPressure(w http.ResponseWriter, r *
 // begun to send, and refusing it cuts that download short. A waiting read
 // holds no needle data.
 func (vs *VolumeServer) refuseForMemoryPressure(w http.ResponseWriter, r *http.Request, kind string) bool {
-	if r.Method == http.MethodHead || !mempressure.Refusing() {
+	if r.Method == http.MethodHead || mempressure.Admit() {
 		return false
 	}
 	if kind == "read" && waitForMemoryPressureToLift(r.Context(), memoryPressureReadWait) {
@@ -54,7 +54,7 @@ func (vs *VolumeServer) refuseForMemoryPressure(w http.ResponseWriter, r *http.R
 // writes are refused and the garbage they left is collected.
 var memoryPressureReadWait = 5 * time.Second
 
-// waitForMemoryPressureToLift reports whether the monitor stopped refusing
+// waitForMemoryPressureToLift reports whether the monitor admitted the request
 // within wait. It gives up early when the request is cancelled.
 func waitForMemoryPressureToLift(ctx context.Context, wait time.Duration) bool {
 	tick := time.NewTicker(100 * time.Millisecond)
@@ -66,9 +66,9 @@ func waitForMemoryPressureToLift(ctx context.Context, wait time.Duration) bool {
 		case <-ctx.Done():
 			return false
 		case <-deadline.C:
-			return !mempressure.Refusing()
+			return mempressure.Admit()
 		case <-tick.C:
-			if !mempressure.Refusing() {
+			if mempressure.Admit() {
 				return true
 			}
 		}
