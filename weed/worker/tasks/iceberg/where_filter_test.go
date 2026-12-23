@@ -216,8 +216,6 @@ func TestPartitionPredicateMatchesDate(t *testing.T) {
 		{"dt = '1969-12-31'", iceberg.IdentityTransform{}, iceberg.Date(-1), true},
 		{"dt = '1970-01-01'", iceberg.IdentityTransform{}, nil, false},
 		{"dt = 20527", iceberg.IdentityTransform{}, iceberg.Date(march15), true},
-		// an older spec may have used the name for a date, the current one for a string
-		{"dt = 'us'", iceberg.IdentityTransform{}, iceberg.Date(march15), false},
 		{"dt = '2026-03-15'", iceberg.DayTransform{}, iceberg.Date(march15), true},
 		// a day partition may also be stored as a plain int
 		{"dt = '2026-03-15'", iceberg.DayTransform{}, int32(march15), true},
@@ -237,6 +235,33 @@ func TestPartitionPredicateMatchesDate(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("Matches = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// An older spec may have used a field's name for another type. Its entries do
+// not match a literal of the current type, and do not fail the run.
+func TestPartitionPredicateMatchesOlderSpec(t *testing.T) {
+	for _, tc := range []struct {
+		where     string
+		transform iceberg.Transform
+		actual    any
+	}{
+		{"dt = 'us'", iceberg.IdentityTransform{}, iceberg.Date(20527)},
+		{"dt = '2026-03-15'", iceberg.MonthTransform{}, int32(674)},
+		{"dt = '2026-03-15'", iceberg.IdentityTransform{}, int64(20527)},
+	} {
+		t.Run(fmt.Sprintf("%s on %s %T", tc.where, tc.transform, tc.actual), func(t *testing.T) {
+			clause, err := parseWhereClause(tc.where)
+			if err != nil {
+				t.Fatalf("parseWhereClause: %v", err)
+			}
+			older := iceberg.NewPartitionSpecID(0, iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1000, Name: "dt", Transform: tc.transform})
+			predicate := &partitionPredicate{Clauses: []whereClause{clause}, SpecID: 1}
+			got, err := predicate.Matches(older, map[int]any{1000: tc.actual})
+			if got || err != nil {
+				t.Errorf("Matches = %v, %v, want false, nil", got, err)
 			}
 		})
 	}

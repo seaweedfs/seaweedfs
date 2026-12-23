@@ -27,6 +27,7 @@ type whereClause struct {
 
 type partitionPredicate struct {
 	Clauses []whereClause
+	SpecID  int
 }
 
 func validateWhereOperations(where string, ops []string) error {
@@ -81,7 +82,7 @@ func parsePartitionPredicate(where string, meta table.Metadata) (*partitionPredi
 		return nil, err
 	}
 
-	return &partitionPredicate{Clauses: clauses}, nil
+	return &partitionPredicate{Clauses: clauses, SpecID: currentSpec.ID()}, nil
 }
 
 func validateDateLiterals(clauses []whereClause, partitionType *iceberg.StructType) error {
@@ -258,7 +259,8 @@ func (p *partitionPredicate) Matches(spec iceberg.PartitionSpec, partition map[i
 		matched := false
 		for _, literal := range clause.Literals {
 			ok, err := literalMatchesActual(literal, actual)
-			if err != nil {
+			// An older spec may have used the field's name for another type.
+			if err != nil && spec.ID() == p.SpecID {
 				return false, fmt.Errorf("where field %q: %w", clause.Field, err)
 			}
 			if ok {
@@ -323,10 +325,11 @@ func literalMatchesActual(raw string, actual any) (bool, error) {
 		}
 		return v == value, nil
 	case iceberg.Date:
-		// parsePartitionPredicate has checked the value against the current spec, so
-		// one that is no date is meant for a field that was a date in an older spec.
 		value, err := parseDateLiteral(raw)
-		return err == nil && v == value, nil
+		if err != nil {
+			return false, err
+		}
+		return v == value, nil
 	default:
 		value, err := unquoteLiteral(raw)
 		if err != nil {
