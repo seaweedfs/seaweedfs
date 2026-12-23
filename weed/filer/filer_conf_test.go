@@ -925,3 +925,34 @@ func TestClearBucketLifecycleDayTTLs_LeavesChunkOnlyFilerConf(t *testing.T) {
 	assert.Equal(t, 0, client.updateCalls)
 	assert.Equal(t, []*filer_pb.FileChunk{chunk}, client.entries[key].GetChunks())
 }
+
+type failLookupFilerConfClient struct {
+	*fakeFilerConfClient
+	failKey string
+}
+
+func (c failLookupFilerConfClient) LookupDirectoryEntry(ctx context.Context, in *filer_pb.LookupDirectoryEntryRequest, opts ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if c.key(in.Directory, in.Name) == c.failKey {
+		return nil, status.Error(codes.Unavailable, "unavailable")
+	}
+	return c.fakeFilerConfClient.LookupDirectoryEntry(ctx, in, opts...)
+}
+
+func TestClearReadOnlyWithoutQuota_UnlocksPastAFailedBucket(t *testing.T) {
+	fake := newFakeFilerConfClient()
+	putFilerConf(t, fake,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/a/", ReadOnly: true},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/b/", ReadOnly: true},
+	)
+	fake.entries[fake.key("/buckets", "a")] = &filer_pb.Entry{Name: "a", IsDirectory: true}
+	fake.entries[fake.key("/buckets", "b")] = &filer_pb.Entry{Name: "b", IsDirectory: true}
+	client := failLookupFilerConfClient{fakeFilerConfClient: fake, failKey: fake.key("/buckets", "a")}
+
+	cleared, err := ClearReadOnlyWithoutQuota(context.Background(), client, "/buckets", []string{"a", "b"})
+	assert.ErrorContains(t, err, "read the quota of bucket a")
+	assert.Equal(t, []string{"b"}, cleared)
+	fc := NewFilerConf()
+	require.NoError(t, fc.LoadFromBytes([]byte(readFilerConfText(fake))))
+	assert.True(t, fc.MatchStorageRule("/buckets/a/").ReadOnly)
+	assert.False(t, fc.MatchStorageRule("/buckets/b/").ReadOnly)
+}
