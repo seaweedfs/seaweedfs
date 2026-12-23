@@ -24,8 +24,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
-	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -476,7 +476,7 @@ func (fs *SftpServer) checkRenameTargetDelete(absTarget, targetDir string) (requ
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if fs.user == nil || fs.user.Username == "root" || fs.user.Uid == 0 {
+	if fs.user == nil || fs.user.IsSuperuser() {
 		return false, nil
 	}
 	if matchingAclPrefix(fs.user, absTarget) != matchingAclPrefix(fs.user, targetDir) {
@@ -514,7 +514,7 @@ func matchingAclPrefix(user *user.User, p string) string {
 // either the source or the target (mapped back to the source) so both
 // inherited restrictions and deeper destination grants are caught.
 func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
-	if fs.user == nil || fs.user.Username == "root" || fs.user.Uid == 0 {
+	if fs.user == nil || fs.user.IsSuperuser() {
 		return nil
 	}
 	type aclPair struct {

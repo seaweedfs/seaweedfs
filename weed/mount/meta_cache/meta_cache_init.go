@@ -299,8 +299,8 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 		if err := mc.CompleteDirectoryBuild(context.Background(), path, snapshotTsNs, sections.bounds); err != nil {
 			cleanupBuild("unreplayed")
 			if !errors.Is(err, ErrClosed) && !errors.Is(err, ErrDirectoryBuildDiscarded) {
-				// Otherwise completing fails only on writing the events
-				// buffered during the listing to the store.
+				// Otherwise completing fails only on writing to the store the
+				// events and the lookup answers that waited for the listing.
 				err = &LocalStoreError{Path: path, Err: fmt.Errorf("replay buffered events: %w", err)}
 				noteIfRefused(err)
 			}

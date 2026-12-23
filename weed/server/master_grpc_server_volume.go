@@ -31,16 +31,17 @@ const (
 	volumeGrowStepCount = 2
 )
 
-func (ms *MasterServer) DoAutomaticVolumeGrow(req *topology.VolumeGrowRequest) {
+func (ms *MasterServer) DoAutomaticVolumeGrow(req *topology.VolumeGrowRequest) error {
 	glog.V(1).Infoln("starting automatic volume grow")
 	start := time.Now()
 	newVidLocations, err := ms.vg.AutomaticGrowByType(req.Option, ms.grpcDialOption, ms.Topo, req.Count)
 	glog.V(1).Infoln("finished automatic volume grow, cost ", time.Now().Sub(start))
 	if err != nil {
 		glog.V(1).Infof("automatic volume grow failed: %+v", err)
-		return
+		return err
 	}
 	ms.broadcastVolumeLocationsToClients(newVidLocations)
+	return nil
 }
 
 // periodicGrowCount decides how many volumes the periodic growth scan adds to
@@ -184,7 +185,13 @@ func (ms *MasterServer) ProcessGrowRequest() {
 			}
 
 			option := req.Option
-			vl := ms.Topo.GetVolumeLayout(option.Collection, option.ReplicaPlacement, option.Ttl, option.DiskType)
+			vl, fenced := ms.Topo.GrowRequestLayout(option)
+			if fenced {
+				if vl != nil {
+					vl.DoneGrowRequest()
+				}
+				continue
+			}
 
 			if !ms.Topo.IsLeader() {
 				//discard buffered requests
@@ -651,7 +658,9 @@ func (ms *MasterServer) VolumeGrow(ctx context.Context, req *master_pb.VolumeGro
 		return nil, fmt.Errorf("only %d volumes left, not enough for %d", ms.Topo.AvailableSpaceFor(&volumeGrowOption), replicaCount)
 	}
 
-	ms.DoAutomaticVolumeGrow(&volumeGrowRequest)
+	if err := ms.DoAutomaticVolumeGrow(&volumeGrowRequest); err != nil {
+		return nil, err
+	}
 
 	return &master_pb.VolumeGrowResponse{
 		AvgFill:       float32(avgFill),

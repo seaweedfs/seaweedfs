@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -139,4 +141,89 @@ func TestSetResponseHeadersSkipsChecksumForPart(t *testing.T) {
 		s3a.setResponseHeaders(w, r, entry, part1Size)
 		assert.Equal(t, want, w.Header().Get("x-amz-checksum-crc32"), "query %q", query)
 	}
+}
+
+// An object that was not uploaded in parts is a single part, whatever its chunks
+// look like, and has no parts count.
+func TestPartNumberOfAnObjectWithoutParts(t *testing.T) {
+	s3a := &S3ApiServer{}
+	for name, entry := range map[string]*filer_pb.Entry{
+		"chunked": {
+			Attributes: &filer_pb.FuseAttributes{FileSize: 20},
+			Chunks:     []*filer_pb.FileChunk{{FileId: "1,a", Size: 8}, {FileId: "1,b", Offset: 8, Size: 8}, {FileId: "1,c", Offset: 16, Size: 4}},
+		},
+		"edited in place": {
+			Attributes: &filer_pb.FuseAttributes{FileSize: 20},
+			Chunks:     []*filer_pb.FileChunk{{FileId: "1,b", Offset: 8, Size: 12}, {FileId: "1,a", Size: 8}, {FileId: "1,c", Offset: 3, Size: 2}},
+			Extended:   map[string][]byte{"x-amz-meta-k": []byte("v")},
+		},
+		"inline": {
+			Attributes: &filer_pb.FuseAttributes{FileSize: 20},
+			Content:    make([]byte, 20),
+		},
+		"remote only": {
+			Attributes:  &filer_pb.FuseAttributes{FileSize: 20},
+			RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 20},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			start, end, errCode := s3a.partByteRange(w, partRequest(""), entry, 1)
+			assert.Equal(t, s3err.ErrNone, errCode)
+			assert.Equal(t, int64(0), start)
+			assert.Equal(t, int64(19), end)
+			assert.Empty(t, w.Header().Get(s3_constants.AmzMpPartsCount))
+
+			start, end, errCode = s3a.partByteRange(httptest.NewRecorder(), partRequest("bytes=5-9"), entry, 1)
+			assert.Equal(t, s3err.ErrNone, errCode)
+			assert.Equal(t, int64(5), start)
+			assert.Equal(t, int64(9), end)
+
+			_, _, errCode = s3a.partByteRange(httptest.NewRecorder(), partRequest(""), entry, 2)
+			assert.Equal(t, s3err.ErrInvalidPartNumber, errCode)
+		})
+	}
+}
+
+func TestReadPartOneOfAnObjectWithoutParts(t *testing.T) {
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = &IdentityAccessManagement{}
+	for body, want := range map[string]struct {
+		code         int
+		contentRange string
+	}{
+		"hello world": {http.StatusPartialContent, "bytes 0-10/11"},
+		"":            {http.StatusOK, ""},
+	} {
+		f.put("/buckets/b", &filer_pb.Entry{Name: "o", Content: []byte(body), Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(body)), Mtime: 1700000000, Mime: "text/plain"}})
+		for method, handler := range map[string]http.HandlerFunc{http.MethodGet: s3a.GetObjectHandler, http.MethodHead: s3a.HeadObjectHandler} {
+			r := mux.SetURLVars(httptest.NewRequest(method, "/b/o?partNumber=1", nil), map[string]string{"bucket": "b", "object": "o"})
+			w := httptest.NewRecorder()
+			handler(w, r)
+			require.Equal(t, want.code, w.Code, "%s of %q: %s", method, body, w.Body.String())
+			assert.Equal(t, want.contentRange, w.Header().Get("Content-Range"), "%s of %q", method, body)
+			assert.Equal(t, strconv.Itoa(len(body)), w.Header().Get("Content-Length"), "%s of %q", method, body)
+			if method == http.MethodGet {
+				assert.Equal(t, body, w.Body.String())
+			}
+		}
+	}
+}
+
+// An empty part of an object that is not empty is not answered with the whole object.
+func TestReadEmptyPartOfAnObject(t *testing.T) {
+	f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, f))
+	s3a.iam = &IdentityAccessManagement{}
+	f.put("/buckets/b", &filer_pb.Entry{
+		Name:       "o",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 11, Mtime: 1700000000, Mime: "text/plain"},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "1,a", Size: 11}, {FileId: "1,b", Offset: 11}},
+		Extended:   map[string][]byte{s3_constants.SeaweedFSMultipartPartsCount: []byte("2")},
+	})
+	r := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/b/o?partNumber=2", nil), map[string]string{"bucket": "b", "object": "o"})
+	w := httptest.NewRecorder()
+	s3a.GetObjectHandler(w, r)
+	assert.Equal(t, http.StatusRequestedRangeNotSatisfiable, w.Code, w.Body.String())
 }

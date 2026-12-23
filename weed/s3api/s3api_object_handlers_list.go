@@ -1546,6 +1546,11 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 					}
 					// Extract object name from .versions directory name
 					baseObjectName := strings.TrimSuffix(entry.Name, s3_constants.VersionsFolder)
+					// The filer matched the prefix with the directory's name: "k." and
+					// "k.v" find the directory of the key "k", which has neither.
+					if !strings.HasPrefix(baseObjectName, prefix) {
+						continue
+					}
 					// A marker at or past the folded key already covered it.
 					if marker != "" && baseObjectName <= marker {
 						continue

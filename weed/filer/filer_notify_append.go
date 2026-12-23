@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
 func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte) error {
@@ -210,6 +211,11 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 
 	// upload data
 	targetUrl := "http://" + assignResult.Url + "/" + assignResult.Fid
+	if _, rule := f.resolveMetadataLogAssignDiskType(targetFile); rule.GetFsync() {
+		// The entry naming this chunk can outlive a crash the chunk's bytes did
+		// not, and readers then fail on it or skip its events.
+		targetUrl = util_http.AppendQueryParameter(targetUrl, "fsync", "true")
+	}
 	uploadOption := &operation.UploadOption{
 		UploadUrl:         targetUrl,
 		Filename:          "",

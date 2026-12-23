@@ -165,9 +165,9 @@ func TestAttributeSnapshotReadLockOrder(t *testing.T) {
 // test arrangement. No sleep is used to make either handler win a race.
 func waitAttributeReadFrame(t *testing.T, caller string, blocked ...string) {
 	t.Helper()
+	buf := make([]byte, 8<<20) // the tests before leave thousands of goroutines
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		buf := make([]byte, 1<<20)
 		n := runtime.Stack(buf, true)
 		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
 			if !strings.Contains(stack, caller) {
@@ -280,9 +280,9 @@ func attributeTruncateLockScenario(t *testing.T) {
 }
 func waitAttributeLockPair(t *testing.T, pairs [][2]string) {
 	t.Helper()
+	buf := make([]byte, 8<<20)
 	end := time.Now().Add(5 * time.Second)
 	for time.Now().Before(end) {
-		buf := make([]byte, 1<<20)
 		n := runtime.Stack(buf, true)
 		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
 			header, _, _ := strings.Cut(stack, "\n")
