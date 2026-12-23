@@ -80,8 +80,9 @@ func TestContentAsyncSuccessReleasesHandle(t *testing.T) {
 
 // The kernel can forget a closed file, short of memory, before its deferred
 // flush gets to the metadata. The flush publishes at the name the file had, and
-// is refused and retained if a peer's file has that by now. One whose name went
-// to another file here, or was taken off its inode, publishes nothing.
+// is refused and retained if a peer's file has that by now. A hard-linked file
+// looked up again at its other name publishes there. One whose name went to
+// another file here, or was taken off its inode, publishes nothing.
 func TestContentAsyncFlushOfAForgottenFile(t *testing.T) {
 	oldSleep := metadataFlushSleep
 	metadataFlushSleep = func(context.Context, time.Duration) {}
@@ -89,20 +90,29 @@ func TestContentAsyncFlushOfAForgottenFile(t *testing.T) {
 	const name = util.FullPath("/dir/file")
 	for _, tt := range []struct {
 		name            string
-		peer            bool
+		peer, linked    bool
 		change          func(w *WFS, inode uint64)
 		calls, retained int
 	}{
-		{"forgotten", false, func(w *WFS, inode uint64) { w.Forget(inode, 1) }, 1, 0},
-		{"forgotten, a peer replaced it", true, func(w *WFS, inode uint64) { w.Forget(inode, 1) }, metadataFlushRetries + 1, 1},
-		{"forgotten, another file here", false, func(w *WFS, inode uint64) {
+		{"forgotten", false, false, func(w *WFS, inode uint64) { w.Forget(inode, 1) }, 1, 0},
+		{"forgotten, a peer replaced it", true, false, func(w *WFS, inode uint64) { w.Forget(inode, 1) }, metadataFlushRetries + 1, 1},
+		{"forgotten, another file here", false, false, func(w *WFS, inode uint64) {
 			w.Forget(inode, 1)
 			w.inodeToPath.Lookup(name, 0, false, false, inode+1, true)
 		}, 0, 0},
-		{"name taken off", false, func(w *WFS, inode uint64) { w.inodeToPath.RemovePath(name, nil) }, 0, 0},
+		{"forgotten, looked up at its other link", false, true, func(w *WFS, inode uint64) {
+			w.Forget(inode, 1)
+			w.inodeToPath.Lookup("/dir/link", 0, false, false, inode, true)
+		}, 1, 0},
+		{"name taken off", false, false, func(w *WFS, inode uint64) { w.inodeToPath.RemovePath(name, nil) }, 0, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			w, fh, s := committedContentHandle(t, tt.peer)
+			if tt.linked {
+				for _, e := range []*filer_pb.Entry{fh.baseEntry.Load(), fh.GetEntry().GetEntry(), s.entry} {
+					e.HardLinkId = []byte("link")
+				}
+			}
 			w.option.CacheDirForWrite = t.TempDir()
 			w.inodeToPath.Lookup(name, 0, false, false, fh.inode, true)
 			tt.change(w, fh.inode)
