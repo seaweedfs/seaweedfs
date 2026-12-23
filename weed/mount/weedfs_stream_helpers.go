@@ -8,17 +8,19 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // streamCreateEntry routes a CreateEntryRequest through the streaming mux
-// if available, falling back to a unary gRPC call on transport errors.
+// if available, falling back to a unary gRPC call on transport errors, and
+// when the filer could not reach the entry's write owner (writeOwnerDown).
 // answerLost, when not nil, is set when a send ended without the filer's
 // answer, or with one the attempt's deadline dropped: the filer may have
-// stored the entry all the same.
+// stored the entry all the same. So may a write owner that went away.
 func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest, answerLost *atomic.Bool) (*filer_pb.CreateEntryResponse, error) {
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.CreateEntry(ctx, req)
-		if err == nil || !errors.Is(err, ErrStreamTransport) {
+		if err == nil || !errors.Is(err, ErrStreamTransport) && !writeOwnerDown(err) {
 			return resp, err // success or application error — don't retry
 		}
 		if answerLost != nil {
@@ -38,6 +40,16 @@ func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntry
 		return err
 	})
 	return resp, err
+}
+
+// writeOwnerDown reports an answer over the stream that passes on a failure to
+// reach the entry's write owner. The filer answers so until the lock ring has
+// given the entry another owner, some seconds later, which the retries of the
+// unary call wait out. An error without a status is no answer of the filer: a
+// reply lost near the token's expiry must not be sent again (lostReply).
+func writeOwnerDown(err error) bool {
+	_, answered := util.ServerStatus(err)
+	return answered && isRetryableFilerCall(err)
 }
 
 // streamUpdateEntry routes an UpdateEntryRequest through the streaming mux
