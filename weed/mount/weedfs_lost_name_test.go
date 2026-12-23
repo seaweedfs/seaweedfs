@@ -227,8 +227,10 @@ func TestTruncateOfANameTheFilerGaveAway(t *testing.T) {
 }
 
 // The event reaches the handle after it was cut and before the cut is stored.
+// A write or a chmod that comes in meanwhile keeps the cut with it.
 func TestPeerRenameBetweenATruncateAndItsFlush(t *testing.T) {
-	for _, written := range []bool{false, true} {
+	for _, change := range []string{"", "write", "chmod"} {
+		written := change != ""
 		r := newLostNameRun(t)
 		fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
 		event := r.renameOnFiler("tmp", "final", 77)
@@ -243,15 +245,20 @@ func TestPeerRenameBetweenATruncateAndItsFlush(t *testing.T) {
 			size = fh.entry.Attributes.FileSize
 			fh.entry.RUnlock()
 		}
-		if written {
+		switch change {
+		case "write":
 			fh.pageWrites.Add(1)
+		case "chmod":
+			lock := r.wfs.fhLockTable.AcquireLock("chmod", fh.fh, util.ExclusiveLock)
+			fh.pendingAttrs |= fuse.FATTR_MODE
+			r.wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 		}
 		deliverPeerDelete(t, r.wfs, event)
 		unlock()
 		<-done
 		wantStored(t, r.fake, "final", 1, 0)
 		if fh.dirtyMetadata != written {
-			t.Fatalf("a write came after the cut: %v, and the handle has something to store: %v", written, fh.dirtyMetadata)
+			t.Fatalf("%q came after the cut, and the handle has something to store: %v", change, fh.dirtyMetadata)
 		}
 		if name := fh.GetEntry().GetEntry().Name; name != "final" {
 			t.Fatalf("the handle's entry goes by %s", name)
@@ -268,7 +275,7 @@ func TestPeerRenameBetweenATruncateAndItsFlush(t *testing.T) {
 	r := newLostNameRun(t)
 	fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
 	fh.dirtyMetadata, fh.isDeleted = true, true
-	if code := r.wfs.doFlush(withFlushName(context.Background(), "/tmp"), fh, 1000, 20, false, 0); code != nameLost {
+	if code := r.wfs.doFlush(withFlushName(context.Background(), "/tmp", nil), fh, 1000, 20, false, 0); code != nameLost {
 		t.Fatalf("flush to the name of a removed file: %v", code)
 	}
 }
@@ -355,7 +362,7 @@ func TestTruncateOfALostNameKeepsAnUnstoredAppend(t *testing.T) {
 				return was
 			}
 			moved := swap(there)
-			if code := wfs.doFlush(withFlushName(context.Background(), "/dir/file"), fh, 0, 0, false, metadataFlushTimeout); code != nameLost {
+			if code := wfs.doFlush(withFlushName(context.Background(), "/dir/file", nil), fh, 0, 0, false, metadataFlushTimeout); code != nameLost {
 				t.Fatalf("flush before the truncate: %v", code)
 			}
 			swap(moved)

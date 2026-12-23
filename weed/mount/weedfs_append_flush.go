@@ -265,7 +265,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	case codes.NotFound, codes.FailedPrecondition:
 		// With conditions set the filer gives these codes for a refused
 		// condition only, before anything is stored.
-		if flushNameFrom(ctx) != "" {
+		if flushNameFrom(ctx).path != "" {
 			return true, errNameLost
 		}
 		glog.Errorf("append %s fh %d through the filer refused: %v", path, fh.fh, err)

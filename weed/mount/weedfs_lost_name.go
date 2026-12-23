@@ -90,17 +90,30 @@ func (wfs *WFS) awaitLostName(header *fuse.InHeader, name util.FullPath, since t
 
 type flushNameKey struct{}
 
-// withFlushName keeps a flush to name: if the file lost it, the flush fails
-// with errNameLost instead of following the file to its new name.
-func withFlushName(ctx context.Context, name util.FullPath) context.Context {
+// flushName keeps a flush to path: if the file lost it, the flush fails with
+// errNameLost instead of following the file to its new name. cut is set for
+// the flush of a truncate, which is then undone.
+type flushName struct {
+	path util.FullPath
+	cut  *truncateMark
+}
+
+// truncateMark is the handle's pageWrites and pendingAttrs right after a
+// truncate. A handle that changed since goes where the file goes.
+type truncateMark struct {
+	writes uint64
+	attrs  uint32
+}
+
+func withFlushName(ctx context.Context, name util.FullPath, cut *truncateMark) context.Context {
 	if name == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, flushNameKey{}, name)
+	return context.WithValue(ctx, flushNameKey{}, flushName{name, cut})
 }
 
-func flushNameFrom(ctx context.Context) util.FullPath {
-	name, _ := ctx.Value(flushNameKey{}).(util.FullPath)
+func flushNameFrom(ctx context.Context) flushName {
+	name, _ := ctx.Value(flushNameKey{}).(flushName)
 	return name
 }
 
@@ -117,14 +130,13 @@ func (wfs *WFS) lostNameOnFiler(ctx context.Context, fh *FileHandle, name util.F
 
 // undoTruncate gives a handle that was clean before a truncate, which was not
 // stored, the content of its file back: its next flush would store the
-// truncate under the file's new name. writes is its pageWrites at the truncate.
-func (wfs *WFS) undoTruncate(fh *FileHandle, writes uint64) {
-	lock := wfs.fhLockTable.AcquireLock("undoTruncate", fh.fh, util.ExclusiveLock)
-	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+// truncate under the file's new name. The caller holds the handle's lock, so
+// no other flush stores the truncate first.
+func (fh *FileHandle) undoTruncate(cut *truncateMark) {
 	fh.entryLock.Lock()
 	defer fh.entryLock.Unlock()
 	base := fh.baseEntry.Load()
-	if base == nil || fh.pageWrites.Load() != writes {
+	if cut == nil || base == nil || fh.pageWrites.Load() != cut.writes || fh.pendingAttrs != cut.attrs {
 		return
 	}
 	entry := proto.Clone(base).(*filer_pb.Entry)

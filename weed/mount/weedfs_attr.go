@@ -241,7 +241,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		// grow the file again, so turn them into chunks first. Runs before
 		// the entry locks below: the flush takes its own. It also leaves only
 		// the truncate to undo when the file lost its name.
-		if flushStatus := wfs.doFlush(withFlushName(context.Background(), name), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
+		if flushStatus := wfs.doFlush(withFlushName(context.Background(), name, nil), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
 			return flushStatus
 		}
 	}
@@ -257,7 +257,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 	}()
 	var quotaCut *overQuotaCut // a cut made over quota, set under the locks below
-	var writes uint64
+	var cut truncateMark
 	if fh != nil {
 		if _, ok := input.GetSize(); ok && path != "" {
 			// A size change is stored before the reply, as it is without an
@@ -267,10 +267,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			// flush takes these locks itself.
 			defer func() {
 				if code == fuse.OK && (quotaCut != nil || !wfs.option.WritebackCache || wfs.option.NfsExport) {
-					code = wfs.doFlush(withFlushName(withOverQuotaCut(context.Background(), quotaCut), name), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
-					if code == nameLost {
-						wfs.undoTruncate(fh, writes)
-					}
+					code = wfs.doFlush(withFlushName(withOverQuotaCut(context.Background(), quotaCut), name, &cut), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
 				}
 			}()
 		}
@@ -290,7 +287,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		fh.entry.Lock()
 		defer fh.entry.Unlock()
 		entry = fh.entry.Entry
-		if writes = fh.pageWrites.Load(); fh.dirtyMetadata {
+		if cut.writes = fh.pageWrites.Load(); fh.dirtyMetadata {
 			name = "" // written to since: goes where the file goes
 		}
 	}
@@ -355,6 +352,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				quotaCut.writes, quotaCut.size = fh.pageWrites.Load(), size
 			}
 		}
+		cut.attrs = fh.pendingAttrs
 		return fuse.OK
 	}
 	// A directory removed while open: an entry with a name and no handle was
