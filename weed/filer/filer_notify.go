@@ -105,6 +105,7 @@ type metaLogInflight struct {
 	stamped     map[int64]int
 	lastStampNs int64
 	lastClaimNs int64
+	lead        clockLead
 }
 
 // stamp assigns the event timestamp and registers it as in flight. Stamps
@@ -135,12 +136,21 @@ func (t *metaLogInflight) nextLocked() int64 {
 	if t.lastClaimNs > floor {
 		floor = t.lastClaimNs
 	}
-	tsNs := time.Now().UnixNano()
+	now := time.Now()
+	tsNs := now.UnixNano() + t.lead.ns(now)
 	if tsNs <= floor {
 		tsNs = floor + 1
 	}
 	t.lastStampNs = tsNs
 	return tsNs
+}
+
+// followClock takes a delivery claim of peer that arrived at now: while the
+// peer's clock is ahead of this filer's, stamps and fences keep up with it.
+func (t *metaLogInflight) followClock(peer pb.ServerAddress, claimTsNs int64, now time.Time) {
+	t.Lock()
+	defer t.Unlock()
+	t.lead.note(peer, claimTsNs, now)
 }
 
 // delivered keeps later stamps and fences above a position the buffer
