@@ -1662,6 +1662,7 @@ Notes:
 
 | ID | Statement | Machine / transition | Enforced in | Test | TLA+ property | Status |
 |---|---|---|---|---|---|---|
+| `INV-NVME-OUTSTANDING-001` | A host that has more than 128 commands outstanding on a connection loses the connection at once. That is twice the queue size that the target reports (MQES, MAXCMD). Commands received while a write waits for its data count. | Frontend command receive; no storage state transition | `core/frontend/nvme/session.go` `receiveCommand`, `writeResponse` | `TestOutstandingCommandsAreLimited`, `TestFullQueueIsServedEachTime` (`core/frontend/nvme/outstanding_test.go`) | — | ACTIVE |
 | `INV-NVME-H2C-RANGE-001` | An H2CData range exceeding the expected transfer size is refused before slicing, including a uint32 offset-plus-length overflow; an exact-bound payload is preserved. | Frontend H2C receive validation; no storage state transition | `core/frontend/nvme/session.go` `recvH2CData` | `TestRecvH2CDataRangeBounds` (`core/frontend/nvme/h2c_bounds_test.go`) | — | ACTIVE |
 
 ### B.9 Security: gRPC links
