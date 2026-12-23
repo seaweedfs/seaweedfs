@@ -446,6 +446,9 @@ func getBindIp() string {
 
 func miniStopTimeout() time.Duration {
 	seconds := *miniStopTimeoutSeconds
+	if seconds <= 0 {
+		return 0
+	}
 	if seconds > int64(math.MaxInt64/time.Second) {
 		seconds = int64(math.MaxInt64 / time.Second)
 	}
