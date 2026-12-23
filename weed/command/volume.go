@@ -100,6 +100,10 @@ type VolumeServerOptions struct {
 	// ctx is cancelled. Used by integration tests and by weed mini; nil for
 	// standalone weed volume.
 	shutdownCtx context.Context
+	// gracefulStopTimeout caps each wait of a shutdown: for the open http
+	// requests, for closing their connections, and for gRPC. 0 keeps the
+	// defaults (30s, 1m, and no cap on gRPC).
+	gracefulStopTimeout time.Duration
 }
 
 func (v *VolumeServerOptions) setDiskIOProbeDefaults() {
@@ -529,7 +533,7 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 			time.Sleep(time.Duration(*v.preStopSeconds) * time.Second)
 		}
 
-		shutdown(publicHttpDown, clusterHttpServer, grpcS, volumeServer)
+		shutdown(publicHttpDown, clusterHttpServer, grpcS, volumeServer, v.gracefulStopTimeout)
 		if closeCert != nil {
 			closeCert()
 		}
@@ -540,7 +544,7 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 		select {
 		case <-stopChan:
 		case <-v.shutdownCtx.Done():
-			shutdown(publicHttpDown, clusterHttpServer, grpcS, volumeServer)
+			shutdown(publicHttpDown, clusterHttpServer, grpcS, volumeServer, v.gracefulStopTimeout)
 			if closeCert != nil {
 				closeCert()
 			}
@@ -583,7 +587,7 @@ func parseVolumeTags(tagsArg string, folderCount int) [][]string {
 	return folderTags
 }
 
-func shutdown(publicHttpDown httpdown.Server, clusterHttpServer httpdown.Server, grpcS *grpc.Server, volumeServer *weed_server.VolumeServer) {
+func shutdown(publicHttpDown httpdown.Server, clusterHttpServer httpdown.Server, grpcS *grpc.Server, volumeServer *weed_server.VolumeServer, grpcTimeout time.Duration) {
 
 	// firstly, stop the public http service to prevent from receiving new user request
 	if nil != publicHttpDown {
@@ -599,8 +603,12 @@ func shutdown(publicHttpDown httpdown.Server, clusterHttpServer httpdown.Server,
 	}
 
 	glog.V(0).Infof("graceful stop gRPC ...")
-	pb.StopHealthWatches(grpcS)
-	grpcS.GracefulStop()
+	if grpcTimeout > 0 {
+		gracefulStopGrpc(grpcS, grpcTimeout)
+	} else {
+		pb.StopHealthWatches(grpcS)
+		grpcS.GracefulStop()
+	}
 
 	volumeServer.Shutdown()
 
@@ -717,6 +725,9 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, liste
 	httpDown := httpdown.HTTP{
 		KillTimeout: time.Minute,
 		StopTimeout: 30 * time.Second,
+	}
+	if v.gracefulStopTimeout > 0 {
+		httpDown.StopTimeout, httpDown.KillTimeout = v.gracefulStopTimeout, v.gracefulStopTimeout
 	}
 	httpS := &http.Server{Handler: handler}
 
