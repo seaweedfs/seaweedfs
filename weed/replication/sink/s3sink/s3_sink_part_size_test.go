@@ -90,6 +90,7 @@ func TestS3SinkKeepPartSize(t *testing.T) {
 		{name: "data chunks", chunks: []*filer_pb.FileChunk{chunk(0), chunk(1)}, want: chunkSize},
 		{name: "manifest and a data chunk", chunks: []*filer_pb.FileChunk{manifest, chunk(3)}, want: chunkSize},
 		{name: "one manifest", chunks: []*filer_pb.FileChunk{manifest}, want: chunkSize},
+		{name: "one data chunk", chunks: []*filer_pb.FileChunk{chunk(0)}, want: uploadPartSize},
 		{name: "manifest the sizing read cannot get", chunks: []*filer_pb.FileChunk{readOnceManifest, chunk(3)}, want: uploadPartSize},
 		{name: "data chunks of the minimum size", chunks: []*filer_pb.FileChunk{
 			{FileId: "1,02", Size: minimum, ModifiedTsNs: 1},

@@ -191,17 +191,12 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 		u.MaxUploadParts = s3sink.uploaderMaxUploadParts
 	})
 
-	if s3sink.keepPartSize {
-		switch {
-		case len(entry.Chunks) > 1 || filer.HasChunkManifest(entry.Chunks):
-			// the reader decides whether the source can be read, not this sizing read
-			if firstChunk, err := s3sink.firstDataChunk(entry.Chunks[0]); err != nil {
-				glog.Warningf("[%s] %s: size parts from the first chunk: %v", s3sink.bucket, key, err)
-			} else if firstChunkSize := int64(firstChunk.Size); firstChunkSize >= s3manager.MinUploadPartSize {
-				uploader.PartSize = firstChunkSize
-			}
-		default:
-			uploader.PartSize = 0
+	if s3sink.keepPartSize && (len(entry.Chunks) > 1 || filer.HasChunkManifest(entry.Chunks)) {
+		// the reader decides whether the source can be read, not this sizing read
+		if firstChunk, err := s3sink.firstDataChunk(entry.Chunks[0]); err != nil {
+			glog.Warningf("[%s] %s: size parts from the first chunk: %v", s3sink.bucket, key, err)
+		} else if firstChunkSize := int64(firstChunk.Size); firstChunkSize >= s3manager.MinUploadPartSize {
+			uploader.PartSize = firstChunkSize
 		}
 	}
 
