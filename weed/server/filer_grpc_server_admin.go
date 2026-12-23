@@ -160,6 +160,10 @@ func (fs *FilerServer) GetFilerConfiguration(ctx context.Context, req *filer_pb.
 		Digest:             util.Digest(),
 		Capabilities:       []string{filer_pb.CapabilityLockRequiredMark, filer_pb.CapabilityAppendConditions, filer_pb.CapabilityRenameNoReplace},
 	}
+	// Signature is the default store's, so that one has to hold every entry.
+	if fs.filer.RefusesConflictingCommits(ctx, "/") && fs.filer.DefaultStoreHolds("/") {
+		t.Capabilities = append(t.Capabilities, filer_pb.CapabilityStoreChecksConditions)
+	}
 
 	glog.V(4).InfofCtx(ctx, "GetFilerConfiguration: %v", t)
 

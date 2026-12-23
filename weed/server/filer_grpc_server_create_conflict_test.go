@@ -1011,3 +1011,34 @@ func TestRenamePromotesARemoteObjectAtTheKeyOfAParentItMakes(t *testing.T) {
 		t.Fatalf("the parent is %+v, want the remote object promoted to a prefix object", parent)
 	}
 }
+
+// Filers that report the capability take conditional writes of one entry side by
+// side, so all their entries have to be in a store that refuses conflicts.
+func TestFilerAdvertisesThatItsStoreChecksConditions(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		store filer.FilerStore
+		other string // a path with a store of its own
+		want  bool
+	}{
+		{name: "store that refuses conflicts", store: newVersionedTxnStore(), want: true},
+		{name: "store that does not", store: newRenameTestStore()},
+		{name: "path with a store of its own", store: newVersionedTxnStore(), other: "/other/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := filer.NewFilerStoreWrapper(tc.store)
+			if tc.other != "" {
+				stores.AddPathSpecificStore(tc.other, "other", newRenameTestStore())
+			}
+			fs := newCheckWithMasterFilerServer()
+			fs.filer.Store = stores
+			resp, err := fs.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+			if err != nil {
+				t.Fatalf("GetFilerConfiguration: %v", err)
+			}
+			if got := slices.Contains(resp.GetCapabilities(), filer_pb.CapabilityStoreChecksConditions); got != tc.want {
+				t.Fatalf("capabilities %v have %q: %v, want %v", resp.GetCapabilities(), filer_pb.CapabilityStoreChecksConditions, got, tc.want)
+			}
+		})
+	}
+}
