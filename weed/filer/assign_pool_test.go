@@ -596,7 +596,7 @@ func TestAssignPoolSpendsOnlyTheBytesTheMasterCounted(t *testing.T) {
 	spent := small.ExpectedDataSize
 	for i := 0; i < 4; i++ {
 		large := uploadRequest()
-		large.ExpectedDataSize = 64 << 20
+		large.ExpectedDataSize = 3 << 20
 		result, err := p.Assign(context.Background(), nil, large, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -607,6 +607,28 @@ func TestAssignPoolSpendsOnlyTheBytesTheMasterCounted(t *testing.T) {
 	}
 	if spent > counted {
 		t.Fatalf("the first batch took %d bytes of uploads, but the master counted %d for it", spent, counted)
+	}
+}
+
+// Small uploads of a kind that also takes large ones draw batches of their
+// own, so the master counts their ids as pending by their own size.
+func TestAssignPoolDrawsBatchesForEachUploadSize(t *testing.T) {
+	p := newTestAssignPool(1)
+	large := uploadRequest()
+	large.ExpectedDataSize = 4 << 20
+	if _, err := p.Assign(context.Background(), nil, large, nil); err != nil {
+		t.Fatal(err)
+	}
+	small := uploadRequest()
+	small.ExpectedDataSize = 4 << 10
+	if _, err := p.Assign(context.Background(), nil, small, nil); err != nil {
+		t.Fatal(err)
+	}
+	if p.master.callCount() != 2 {
+		t.Fatalf("%d draws for an upload of 4 MiB and one of 4 KiB, want 2", p.master.callCount())
+	}
+	if drawn := p.master.call(1); drawn.ExpectedDataSize != small.ExpectedDataSize {
+		t.Fatalf("the batch for uploads of %d bytes told the master %d bytes each", small.ExpectedDataSize, drawn.ExpectedDataSize)
 	}
 }
 
@@ -627,15 +649,18 @@ func TestAssignPoolFindsTheBatchThatFitsTheUpload(t *testing.T) {
 	if len(sp.batches) < assignPoolVolumes {
 		t.Fatalf("%d batches of small uploads, want %d", len(sp.batches), assignPoolVolumes)
 	}
+	for _, b := range sp.batches {
+		b.bytesLeft = 2 << 20
+	}
 
 	large := uploadRequest()
-	large.ExpectedDataSize = 64 << 20
+	large.ExpectedDataSize = 3 << 20
 	r := *large
 	if _, err := p.Assign(context.Background(), nil, &r, nil); err != nil {
 		t.Fatal(err)
 	}
 	if size, batches := sp.batchSize(p.batchBytes()); sp.remaining() >= size*batches/2 {
-		t.Fatalf("the batches can take %d more uploads of 64 MiB by their ids, but their bytes take fewer", sp.remaining())
+		t.Fatalf("the batches can take %d more uploads of 3 MiB by their ids, but their bytes take fewer", sp.remaining())
 	}
 	calls := p.master.callCount()
 	r = *large
@@ -643,7 +668,7 @@ func TestAssignPoolFindsTheBatchThatFitsTheUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	if p.master.callCount() != calls {
-		t.Fatalf("a batch drawn for 64 MiB uploads was not used for the next one: the master was asked again")
+		t.Fatalf("a batch drawn for 3 MiB uploads was not used for the next one: the master was asked again")
 	}
 }
 
@@ -714,6 +739,101 @@ func TestAssignPoolUsesABatchThatCameInWhileTheMasterFailed(t *testing.T) {
 	result := p.mustAssign(t)
 	if got := mustParseFid(t, result.Fid); got.VolumeId != 7 || got.Key != fid.Key {
 		t.Fatalf("got %s, want the first id of the batch that came in", result.Fid)
+	}
+}
+
+// While the master fails, an upload of a size class with no batch takes an id
+// from another class of its kind that has the bytes for it.
+func TestAssignPoolLendsAnotherSizeClassWhileTheMasterFails(t *testing.T) {
+	p := newTestAssignPool(1)
+	large := uploadRequest()
+	large.ExpectedDataSize = 4 << 20
+	if _, err := p.Assign(context.Background(), nil, large, nil); err != nil {
+		t.Fatal(err)
+	}
+	p.master.err = errors.New("master is warming up")
+	lender := p.shapes[shapeOf(large)].batches[0]
+	wantKey, bytesLeft := uint64(lender.first.Key)+lender.used, lender.bytesLeft
+	small := uploadRequest()
+	small.ExpectedDataSize = 4 << 10
+	result, err := p.Assign(context.Background(), nil, small, nil)
+	if err != nil {
+		t.Fatalf("an upload of 4 KiB failed with the master although a batch for 4 MiB uploads was pooled: %v", err)
+	}
+	if got := mustParseFid(t, result.Fid); got.VolumeId != lender.first.VolumeId || uint64(got.Key) != wantKey {
+		t.Fatalf("got %s, want the next id %x of the batch of the 4 MiB uploads on volume %d", result.Fid, wantKey, lender.first.VolumeId)
+	}
+	if lender.bytesLeft != bytesLeft-small.ExpectedDataSize {
+		t.Fatalf("the lending batch has %d bytes left, want %d", lender.bytesLeft, bytesLeft-small.ExpectedDataSize)
+	}
+}
+
+// The sweep keeps a size class while it lends to another one, even when its
+// own uploads stopped before its batch was drawn.
+func TestAssignPoolKeepsALenderWhileItLends(t *testing.T) {
+	p := newTestAssignPool(1)
+	p.master.onAssign = func() { p.clock = p.clock.Add(30 * time.Second) }
+	large := uploadRequest()
+	large.ExpectedDataSize = 4 << 20
+	if _, err := p.Assign(context.Background(), nil, large, nil); err != nil {
+		t.Fatal(err)
+	}
+	p.master.err = errors.New("master is warming up")
+	small := uploadRequest()
+	small.ExpectedDataSize = 4 << 10
+	for _, at := range []time.Duration{110 * time.Second, 130 * time.Second} {
+		p.clock = time.Unix(1_700_000_000, 0).Add(at)
+		if _, err := p.Assign(context.Background(), nil, small, nil); err != nil {
+			t.Fatalf("an upload of 4 KiB %v after the 4 MiB one, while its batch is still usable: %v", at, err)
+		}
+	}
+}
+
+// An upload another size class can lend to does not wait out the retries of a
+// master that does not answer, and waits on the master after all when the
+// lender ran out meanwhile.
+func TestAssignPoolLendsBeforeTheMasterRetriesRunOut(t *testing.T) {
+	p := newTestAssignPool(1)
+	large := uploadRequest()
+	large.ExpectedDataSize = 4 << 20
+	if _, err := p.Assign(context.Background(), nil, large, nil); err != nil {
+		t.Fatal(err)
+	}
+	lender := p.shapes[shapeOf(large)].batches[0]
+	answer := p.assign
+	var drain bool
+	var waited int
+	p.assign = func(ctx context.Context, grpcDialOption grpc.DialOption, requests ...*operation.VolumeAssignRequest) (*operation.AssignResult, error) {
+		if _, bounded := ctx.Deadline(); bounded {
+			if drain {
+				lender.bytesLeft = 0
+			}
+			<-ctx.Done()
+			return &operation.AssignResult{}, ctx.Err()
+		}
+		waited++
+		return answer(ctx, grpcDialOption, requests...)
+	}
+	small := uploadRequest()
+	small.ExpectedDataSize = 4 << 10
+	started := time.Now()
+	result, err := p.Assign(context.Background(), nil, small, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > 10*assignPoolLendAfter {
+		t.Fatalf("the upload waited %v on the master before it was lent an id", elapsed)
+	}
+	if got := mustParseFid(t, result.Fid); got.VolumeId != lender.first.VolumeId || waited != 0 {
+		t.Fatalf("got %s after %d waits on the master, want an id lent from volume %d", result.Fid, waited, lender.first.VolumeId)
+	}
+
+	drain = true
+	if _, err := p.Assign(context.Background(), nil, small, nil); err != nil {
+		t.Fatalf("the lender ran out while the upload waited, and then: %v", err)
+	}
+	if waited != 1 {
+		t.Fatalf("%d waits on the master once nothing was left to lend, want 1", waited)
 	}
 }
 
@@ -816,6 +936,12 @@ func TestAssignPoolForgetsAVolumeListedWithoutItsPrimary(t *testing.T) {
 	}
 }
 
+func steadyUpload() *operation.VolumeAssignRequest {
+	r := uploadRequest()
+	r.ExpectedDataSize = 1 << 20
+	return r
+}
+
 // steadyUploads runs an upload of 1 MiB every interval for the duration, and
 // tells the volumes of those in the last second.
 func (t *testAssignPool) steadyUploads(tb testing.TB, interval, duration time.Duration) map[needle.VolumeId]int {
@@ -823,9 +949,7 @@ func (t *testAssignPool) steadyUploads(tb testing.TB, interval, duration time.Du
 	end := t.clock.Add(duration)
 	lastSecond := map[needle.VolumeId]int{}
 	for t.clock.Before(end) {
-		r := uploadRequest()
-		r.ExpectedDataSize = 1 << 20
-		result, err := t.Assign(context.Background(), nil, r, nil)
+		result, err := t.Assign(context.Background(), nil, steadyUpload(), nil)
 		if err != nil {
 			tb.Fatal(err)
 		}
@@ -847,7 +971,7 @@ func TestAssignPoolSpreadsABusyKindOverItsVolumes(t *testing.T) {
 	}
 	// more batches, not more pooled: about assignPoolVolumes batches of
 	// assignPoolBatchTime of uploads
-	pooled := p.shapes[shapeOf(uploadRequest())].remaining()
+	pooled := p.shapes[shapeOf(steadyUpload())].remaining()
 	if most := uint64(100 * assignPoolVolumes * assignPoolBatchTime.Seconds()); pooled > most {
 		t.Fatalf("%d ids pooled at 100 uploads a second, want at most %d", pooled, most)
 	}
@@ -856,13 +980,13 @@ func TestAssignPoolSpreadsABusyKindOverItsVolumes(t *testing.T) {
 func TestAssignPoolKeepsFewBatchesForFewVolumes(t *testing.T) {
 	p := newTestAssignPool(2)
 	p.steadyUploads(t, 10*time.Millisecond, 20*time.Second)
-	if n := len(p.shapes[shapeOf(uploadRequest())].batches); n > assignPoolVolumes+1 {
+	if n := len(p.shapes[shapeOf(steadyUpload())].batches); n > assignPoolVolumes+1 {
 		t.Fatalf("a busy kind with 2 writable volumes keeps %d batches, want about %d", n, assignPoolVolumes)
 	}
 
 	quiet := newTestAssignPool(40)
 	quiet.steadyUploads(t, 5*time.Second, time.Minute)
-	if n := len(quiet.shapes[shapeOf(uploadRequest())].batches); n > assignPoolVolumes {
+	if n := len(quiet.shapes[shapeOf(steadyUpload())].batches); n > assignPoolVolumes {
 		t.Fatalf("a kind with an upload every 5 seconds keeps %d batches, want %d at most", n, assignPoolVolumes)
 	}
 }
