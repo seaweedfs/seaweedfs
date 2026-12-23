@@ -1177,6 +1177,33 @@ func (mc *MetaCache) pruneSupersededTombstonesLocked(ctx context.Context, dirPat
 	}
 }
 
+// restoreTombstonesLocked gives the names of dirPath that an event removed
+// before its build began their tombstones, where the removal is later than the
+// listing's snapshot. None was recorded while the directory was not cached, and
+// evicting it dropped those it had.
+//
+// This mount applies its own changes from the filer's answers, ahead of the
+// subscription, and a snapshot trails the listing. So an event older than the
+// removal, a peer's create of the file, can still arrive after the build. It
+// brought the name back, and the name stayed: when the removal arrives as well,
+// it is a duplicate.
+//
+// The listing was read after the removal: a name it has is another file's.
+func (mc *MetaCache) restoreTombstonesLocked(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64) {
+	for i := range mc.dedupRing.size {
+		removal := &mc.dedupRing.removals[i]
+		if removal.TsNs <= snapshotTsNs {
+			continue
+		}
+		if dir, _ := removal.Path.DirAndName(); util.FullPath(dir) != dirPath || mc.entryExistsLocked(ctx, removal.Path) {
+			continue
+		}
+		if tsNs, tombstone := mc.getEntryVersionRecordLocked(ctx, removal.Path); !tombstone || tsNs < removal.TsNs {
+			mc.setEntryTombstoneLocked(ctx, removal.Path, removal.TsNs, *removal)
+		}
+	}
+}
+
 // deleteChildVersionRecordsLocked drops a directory's direct-child version
 // records when it is evicted. An uncached directory reads through to the filer
 // and gates its own inserts, so its records fence nothing — keeping them only
@@ -2046,6 +2073,7 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 	if snapshotTsNs != 0 {
 		mc.dirVersionFloors[dirPath] = snapshotTsNs
 		mc.pruneSupersededTombstonesLocked(ctx, dirPath, snapshotTsNs)
+		mc.restoreTombstonesLocked(ctx, dirPath, snapshotTsNs)
 	} else {
 		delete(mc.dirVersionFloors, dirPath)
 		mc.deleteChildVersionRecordsLocked(ctx, dirPath)
@@ -2271,24 +2299,29 @@ func (mc *MetaCache) shouldSkipDuplicateEvent(resp *filer_pb.SubscribeMetadataRe
 	if resp == nil || resp.TsNs == 0 {
 		return false
 	}
-	key := metadataEventDedupKey(resp)
-	return !mc.dedupRing.Add(key)
+	return !mc.dedupRing.Add(resp)
 }
 
 type dedupRingBuffer struct {
 	keys [recentEventDedupWindow]string
-	head int
-	size int
-	set  map[string]struct{}
+	// removals holds what the event of the same slot removed, zero if nothing.
+	// It is known for as long as the event would be skipped as a duplicate;
+	// see restoreTombstonesLocked.
+	removals []EntryInvalidation
+	head     int
+	size     int
+	set      map[string]struct{}
 }
 
 func newDedupRingBuffer() dedupRingBuffer {
 	return dedupRingBuffer{
-		set: make(map[string]struct{}, recentEventDedupWindow),
+		removals: make([]EntryInvalidation, recentEventDedupWindow),
+		set:      make(map[string]struct{}, recentEventDedupWindow),
 	}
 }
 
-func (r *dedupRingBuffer) Add(key string) bool {
+func (r *dedupRingBuffer) Add(resp *filer_pb.SubscribeMetadataResponse) bool {
+	key := metadataEventDedupKey(resp)
 	if _, found := r.set[key]; found {
 		return false // duplicate
 	}
@@ -2298,7 +2331,7 @@ func (r *dedupRingBuffer) Add(key string) bool {
 	} else {
 		r.size++
 	}
-	r.keys[r.head] = key
+	r.keys[r.head], r.removals[r.head] = key, removalBy(resp)
 	r.set[key] = struct{}{}
 	r.head = (r.head + 1) % recentEventDedupWindow
 	return true // new entry
