@@ -547,14 +547,14 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 				recordCount, _, parseErr := h.parseRecordSet(recordSetData) // totalSize unused
 
 				if parseErr != nil {
-					errorCode = 42 // INVALID_RECORD
+					errorCode = uint16(ErrorCodeInvalidRecord)
 				} else if recordCount > 0 {
 					// Extract all records from the record set and publish each one
 					// extractAllRecords handles fallback internally for various cases
 					records := h.extractAllRecords(recordSetData)
 
 					if len(records) == 0 {
-						errorCode = 42 // INVALID_RECORD
+						errorCode = uint16(ErrorCodeInvalidRecord)
 					} else {
 						for idx, kv := range records {
 							offsetProduced, prodErr := h.produceSchemaBasedRecord(ctx, topicName, int32(partitionID), kv.Key, kv.Value)

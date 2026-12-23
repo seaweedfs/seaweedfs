@@ -86,7 +86,7 @@ func TestProduceRefusesLegacyMessageSetVersions(t *testing.T) {
 func TestProduceRefusesRecordSetShorterThanBatchHeader(t *testing.T) {
 	h := &Handler{seaweedMQHandler: &noStoreTopicHandler{t: t}}
 	for _, recordSet := range [][]byte{legacyMessageSet(), make([]byte, 60)} {
-		if code := produceErrorCodeAt(t, h, 7, recordSet); code != ErrorCodeInvalidRecord {
+		if code := produceErrorCodeAt(t, h, 7, recordSet); code != 87 {
 			t.Fatalf("%d-byte record set: error code %d, want INVALID_RECORD", len(recordSet), code)
 		}
 	}
@@ -126,7 +126,7 @@ func TestProduceRefusesRecordBatchWithWrongCRC(t *testing.T) {
 	}
 	corrupted := oneRecordBatch()
 	corrupted[len(corrupted)-2] ^= 0xFF
-	if code := produceErrorCodeAt(t, &Handler{seaweedMQHandler: &noStoreTopicHandler{t: t}}, 7, corrupted); code != ErrorCodeInvalidRecord {
+	if code := produceErrorCodeAt(t, &Handler{seaweedMQHandler: &noStoreTopicHandler{t: t}}, 7, corrupted); code != 87 {
 		t.Fatalf("batch with a wrong CRC: error code %d, want INVALID_RECORD", code)
 	}
 }
