@@ -68,3 +68,40 @@ func TestAttachRemoteDatFileKeepsACommittedVifEntry(t *testing.T) {
 	_, err = v.readNeedle(n, &ReadOption{}, nil)
 	require.NoError(t, err)
 }
+
+// A heartbeat can use cached status while the upload holds dataFileAccessLock.
+// It still looks up the remote name and key on the live volume.
+func TestToVolumeInformationMessageAttachRemoteDatFileRace(t *testing.T) {
+	b := newLocalDirBackend(t)
+	registerTestBackend(t, b)
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	require.NoError(t, err)
+	defer v.Close()
+	v.location = &DiskLocation{}
+	disk := v.DataBackend.(*backend.DiskFile)
+	key, size, err := b.CopyFile(disk.File, nil, 0)
+	require.NoError(t, err)
+	bType, bId := backend.BackendNameToTypeId(testBackendName)
+	_, msg := v.ToVolumeInformationMessage(nil)
+	require.Empty(t, msg.RemoteStorageName)
+
+	attached := make(chan error, 1)
+	go func() {
+		attached <- v.AttachRemoteDatFile(disk, &volume_server_pb.RemoteFile{
+			BackendType: bType, BackendId: bId, Key: key, FileSize: uint64(size),
+		})
+	}()
+	for {
+		v.ToVolumeInformationMessage(msg)
+		select {
+		case err := <-attached:
+			require.NoError(t, err)
+			_, msg = v.ToVolumeInformationMessage(msg)
+			require.Equal(t, testBackendName, msg.RemoteStorageName)
+			require.Equal(t, key, msg.RemoteStorageKey)
+			return
+		default:
+		}
+	}
+}
