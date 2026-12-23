@@ -2400,8 +2400,11 @@ func TestPeerInvalidationLeavesAnotherInodesHardLinks(t *testing.T) {
 			if paths := wfs.inodeToPath.GetAllPaths(other); len(paths) != 2 {
 				t.Errorf("other inode's paths %v, want both hard links", paths)
 			}
-			if fh.savedDir != "/dir" || fh.savedName != "renamed" || len(fh.linkRefresh) != 0 {
-				t.Errorf("handle followed another inode's alias: saved path %s/%s, linkRefresh %v", fh.savedDir, fh.savedName, fh.linkRefresh)
+			if fh.savedDir != "/dir" || fh.savedName != "renamed" {
+				t.Errorf("handle followed another inode's alias: saved path %s/%s", fh.savedDir, fh.savedName)
+			}
+			if string(fh.linkRefresh) != string(base.HardLinkId) {
+				t.Errorf("linkRefresh %v, want %v: a peer took a name from the handle's file", fh.linkRefresh, base.HardLinkId)
 			}
 		})
 	}
@@ -2561,6 +2564,34 @@ func TestRemovePathOfLeavesAnotherInodesName(t *testing.T) {
 	}
 	if !table.HasInode(inode) {
 		t.Fatal("the inode went with its name; its open handle still needs it")
+	}
+}
+
+// RestorePathOf puts back a name RemovePathOf took, but not over another inode
+// that has the name by now.
+func TestRestorePathOfLeavesAnotherInodesName(t *testing.T) {
+	table := NewInodeToPath(util.FullPath("/"), 0)
+	path := util.FullPath("/dir/file")
+	inode := table.Lookup(path, time.Now().Unix(), false, false, 0, true)
+
+	table.RemovePathOf(inode, path)
+	if !table.RestorePathOf(inode, path) {
+		t.Fatal("did not put the name back")
+	}
+	if got, found := table.GetInode(path); !found || got != inode {
+		t.Fatalf("the name answers to %d (found %v), want %d", got, found, inode)
+	}
+	if got, status := table.GetPath(inode); status != fuse.OK || got != path {
+		t.Fatalf("the inode's path is %q (%v), want %q", got, status, path)
+	}
+
+	table.RemovePathOf(inode, path)
+	other := table.Lookup(path, time.Now().Unix(), false, false, inode+100, true)
+	if table.RestorePathOf(inode, path) {
+		t.Fatal("took the name back from another inode")
+	}
+	if got, _ := table.GetInode(path); got != other {
+		t.Fatalf("the name answers to %d, want %d", got, other)
 	}
 }
 

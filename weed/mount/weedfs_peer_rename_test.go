@@ -191,7 +191,8 @@ func TestLateRenameEventAfterAnOpenLeftTheName(t *testing.T) {
 	in := &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Flags: uint32(os.O_WRONLY)}
 	out := &fuse.OpenOut{}
 	code := wfs.Open(make(chan struct{}), in, out)
-	if code == fuse.Status(syscall.ESTALE) { // the kernel opens once more
+	if code == fuse.Status(syscall.ESTALE) { // the kernel looks it up and opens once more
+		lookupInRoot(t, wfs, "final")
 		code = wfs.Open(make(chan struct{}), in, out)
 	}
 	if code != fuse.OK {

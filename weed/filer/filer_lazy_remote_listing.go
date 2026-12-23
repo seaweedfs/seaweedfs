@@ -58,17 +58,19 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 		}
 	}
 
+	// Lazy listing is opt-in: disabled when TTL is 0
+	if remoteLoc.ListingCacheTtlSeconds <= 0 {
+		return
+	}
+
+	// Only a listing that reads the remote waits for the startup tombstone
+	// replay: it can last minutes (a log piece that is gone is retried).
 	if done := f.remoteTombstonesDone.Load(); done != nil {
 		select {
 		case <-*done:
 		case <-ctx.Done():
 			return
 		}
-	}
-
-	// Lazy listing is opt-in: disabled when TTL is 0
-	if remoteLoc.ListingCacheTtlSeconds <= 0 {
-		return
 	}
 	cacheTTL := time.Duration(remoteLoc.ListingCacheTtlSeconds) * time.Second
 
@@ -118,8 +120,10 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 				return nil // skip this entry on transient store error
 			}
 
-			// Skip entries that exist locally without a RemoteEntry (local-only uploads)
-			if existingEntry != nil && existingEntry.Remote == nil {
+			// Skip entries that exist locally without a RemoteEntry (local-only uploads).
+			// A directory is listed without one, and so has nothing to merge: the entry
+			// can be an object of the same name, which reads as zeros without its own.
+			if existingEntry != nil && (existingEntry.Remote == nil || isDirectory) {
 				return nil
 			}
 

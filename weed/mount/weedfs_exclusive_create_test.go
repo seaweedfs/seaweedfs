@@ -178,6 +178,40 @@ func TestSymlinkFailsOnNameAnotherMountCreated(t *testing.T) {
 	}
 }
 
+// Files created at one path within a second, by mounts that know nothing of
+// each other's, have inode numbers of their own: expected_inode, and the mounts,
+// tell files apart by them.
+func TestFilesCreatedAtOnePathHaveTheirOwnInodes(t *testing.T) {
+	owner := fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}}
+	for name, create := range map[string]func(wfs *WFS) fuse.Status{
+		"create": func(wfs *WFS) fuse.Status {
+			return wfs.Create(nil, createIn(syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL), "x", &fuse.CreateOut{})
+		},
+		"mknod": func(wfs *WFS) fuse.Status {
+			return wfs.Mknod(nil, &fuse.MknodIn{InHeader: owner, Mode: syscall.S_IFREG | 0o644}, "x", &fuse.EntryOut{})
+		},
+		"mkdir": func(wfs *WFS) fuse.Status { return wfs.Mkdir(nil, mkdirIn(), "x", &fuse.EntryOut{}) },
+		"symlink": func(wfs *WFS) fuse.Status {
+			return wfs.Symlink(nil, &owner, "target", "x", &fuse.EntryOut{})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			seen := map[uint64]bool{}
+			for range 3 { // two of them in the same second
+				fake := newExclusiveCreateFiler()
+				if st := create(peerMount(t, fake)); st != fuse.OK {
+					t.Fatalf("create = %v", st)
+				}
+				inode := fake.stored("/x").GetAttributes().GetInode()
+				if seen[inode] {
+					t.Fatalf("two files have the inode number %d", inode)
+				}
+				seen[inode] = true
+			}
+		})
+	}
+}
+
 // linkSource stores a plain file at name and makes it known to wfs the way a
 // kernel lookup does, returning its node id.
 func linkSource(t *testing.T, wfs *WFS, fake *exclusiveCreateFiler, name string) uint64 {

@@ -2774,22 +2774,27 @@ func TestMetadataUpdateKeepsTheStoredStampOnNilResult(t *testing.T) {
 // RemoteEntry, and the stamp is an update event of its own, which
 // shouldSendToRemote still reads as dirty because the mtime is past
 // RemoteMtime. Each stamp was processed into the next one, forever. An mtime
-// ahead of the sync's clock stays past every stamp it takes.
+// ahead of the sync's clock stays past every stamp it takes. A file with
+// chunks: the filer logs the update's old entry with FileId set beside Fid and
+// its new one with Fid alone, which is the same chunk.
 func TestTouchedEntryIsStampedOnce(t *testing.T) {
 	const uploaded = 1786096669
 	for _, tc := range []struct {
-		name  string
-		mtime int64
+		name   string
+		mtime  int64
+		chunks []*filer_pb.FileChunk
 	}{
 		{name: "touched", mtime: uploaded + 3600},
 		{name: "touched into the future", mtime: time.Now().Add(24 * time.Hour).Unix()},
+		{name: "touched, with chunks", mtime: uploaded + 1, chunks: []*filer_pb.FileChunk{{
+			FileId: "11,2e4fd25a1a73", SourceFileId: "29,2627f3c98cc4", Size: 4451, ETag: "e", ModifiedTsNs: uploaded * 1e9}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const mountedDir = "/buckets"
 			const dir = "/buckets/b"
 			mountLoc := &remote_pb.RemoteStorageLocation{Name: "s3", Bucket: "bucket", Path: "/"}
 			synced := &filer_pb.RemoteEntry{StorageName: "s3", RemoteETag: `"d41d8cd98f00b204e9800998ecf8427e"`, RemoteMtime: uploaded, LastLocalSyncTsNs: uploaded*1e9 + 500}
-			before := &filer_pb.Entry{Name: "app.lock", Attributes: &filer_pb.FuseAttributes{Mtime: uploaded}, RemoteEntry: synced, CommitTsNs: uploaded * 1e9}
+			before := &filer_pb.Entry{Name: "app.lock", Attributes: &filer_pb.FuseAttributes{Mtime: uploaded}, RemoteEntry: synced, CommitTsNs: uploaded * 1e9, Chunks: tc.chunks}
 			touched := proto.Clone(before).(*filer_pb.Entry)
 			touched.Attributes.Mtime = tc.mtime
 			touched.CommitTsNs++
@@ -2817,10 +2822,14 @@ func TestTouchedEntryIsStampedOnce(t *testing.T) {
 					t.Fatal("precondition: the stamped entry still reads dirty, its mtime is past RemoteMtime")
 				}
 				// the filer logs the stamp as the next update of the entry
+				old := proto.Clone(filerClient.updated.Condition.Clauses[0].ExpectedEntry).(*filer_pb.Entry)
+				filer_pb.BeforeEntrySerialization(old.Chunks)
+				filer_pb.AfterEntryDeserialization(old.Chunks)
+				filer_pb.BeforeEntrySerialization(stamped.Chunks)
 				event = &filer_pb.SubscribeMetadataResponse{
 					Directory: dir,
 					EventNotification: &filer_pb.EventNotification{
-						OldEntry:      proto.Clone(filerClient.updated.Condition.Clauses[0].ExpectedEntry).(*filer_pb.Entry),
+						OldEntry:      old,
 						NewParentPath: dir,
 						NewEntry:      stamped,
 					},

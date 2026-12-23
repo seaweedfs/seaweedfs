@@ -266,6 +266,10 @@ func (h *SCSIHandler) write10(ctx context.Context, cdb [16]byte, dataOut []byte)
 	return h.doWrite(ctx, lba, transferLen, dataOut, cdb[1]&0x08 != 0)
 }
 
+// maxReadBytes bounds the buffer of one READ. A command of the Linux initiator
+// stays below it (max_sectors in iscsi_tcp.c).
+const maxReadBytes = 32 << 20
+
 func (h *SCSIHandler) doRead(ctx context.Context, lba uint64, transferLen uint32) SCSIResult {
 	if transferLen == 0 {
 		return SCSIResult{Status: StatusGood}
@@ -274,7 +278,10 @@ func (h *SCSIHandler) doRead(ctx context.Context, lba uint64, transferLen uint32
 	if lba >= totalBlocks || uint64(transferLen) > totalBlocks-lba {
 		return illegalRequest(ASCLBAOutOfRange, 0x00, "read LBA out of range")
 	}
-	byteLen := int(transferLen) * int(h.blockSize)
+	byteLen := uint64(transferLen) * uint64(h.blockSize)
+	if byteLen > maxReadBytes {
+		return illegalRequest(ASCInvalidFieldInCDB, 0x00, "read exceeds target read buffer limit")
+	}
 	buf := make([]byte, byteLen)
 	_, err := h.backend.Read(ctx, int64(lba)*int64(h.blockSize), buf)
 	if err != nil {
@@ -795,6 +802,11 @@ func (h *SCSIHandler) reportLuns(cdb [16]byte) SCSIResult {
 	data := make([]byte, 16)
 	binary.BigEndian.PutUint32(data[0:4], 8) // list length
 	// LUN 0 encoded as zero.
+	// The list length above stays whole when the allocation length cuts
+	// the data, so that the initiator can tell and ask again.
+	if allocLen := binary.BigEndian.Uint32(cdb[6:10]); allocLen < uint32(len(data)) {
+		data = data[:allocLen]
+	}
 	return SCSIResult{Status: StatusGood, Data: data}
 }
 

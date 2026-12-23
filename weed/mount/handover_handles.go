@@ -54,15 +54,15 @@ import (
 //	                            writes: dirtyPages is empty.
 //	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,
 //	                            which crosses on its own (set flags only).
-//	wfs, entryLock, remoteInstallMu, pageWrites, mirrorFile
-//	                            rebuilt: process-local; pageWrites only compares against itself.
+//	wfs, entryLock, remoteInstallMu, pageWrites, attrChanges, mirrorFile
+//	                            rebuilt: process-local; the counters only compare against themselves.
 
 // handoverBlocker returns why fh cannot cross, or "". The caller holds fh's
 // lock.
 func (fh *FileHandle) handoverBlocker() string {
 	name := fh.FullPath()
 	switch {
-	case fh.counter <= 0 || fh.asyncFlushPending:
+	case fh.counter <= 0 || fh.asyncFlushPending.Load():
 		return fmt.Sprintf("%s: close flush still deferred", name)
 	case fh.dlmLock != nil:
 		return fmt.Sprintf("%s: holds a distributed lock", name)

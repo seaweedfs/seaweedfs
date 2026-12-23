@@ -629,6 +629,10 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 					continue
 				}
 			}
+			if errCode := s3a.checkVersionIdConfigured(bucket, object.VersionId); errCode != s3err.ErrNone {
+				deleteErrors = append(deleteErrors, deleteErrorFromCode(errCode, object.Key, object.VersionId))
+				continue
+			}
 			if errCode := s3a.recheckTagConditionedPolicyWithLookup(objectKeyPolicyRequest(r, http.MethodDelete, bucket, key, object.VersionId), bucket, key, object.VersionId, string(s3_constants.ACTION_WRITE), "DeleteMultipleObjectsHandler"); errCode != s3err.ErrNone {
 				deleteErrors = append(deleteErrors, deleteErrorFromCode(errCode, object.Key, object.VersionId))
 				continue
@@ -687,7 +691,8 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 				if deleteResult.deleteMarker {
 					deletedObject.DeleteMarker = true
 					deletedObject.DeleteMarkerVersionId = deleteResult.versionId
-					deletedObject.VersionId = ""
+					// Empty for a marker this delete created, the marker's own id for one it removed.
+					deletedObject.VersionId = object.VersionId
 				}
 				deletedObjects = append(deletedObjects, deletedObject)
 			}

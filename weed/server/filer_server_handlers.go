@@ -78,6 +78,10 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 	// expose, and the branch reaches any needle in the cluster by file id.
 	if r.URL.Path == "/" {
 		if fileId := r.URL.Query().Get(util_http.ProxyChunkIdParam); fileId != "" {
+			// A proxied chunk upload carries data like any other upload.
+			if (r.Method == http.MethodPost || r.Method == http.MethodPut) && fs.refuseUploadForMemoryPressure(w, r) {
+				return
+			}
 			fs.proxyToVolumeServer(w, r, fileId)
 			stats.FilerHandlerCounter.WithLabelValues(stats.ChunkProxy).Inc()
 			// Name the deferred observation after the proxy rather than
@@ -99,6 +103,13 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 			fs.DeleteHandler(w, r)
 		}
 	case http.MethodPost, http.MethodPut:
+		// A tagging change keeps its tags in headers: a body does not make it
+		// an upload.
+		_, tagging := r.URL.Query()["tagging"]
+		tagging = tagging && r.Method == http.MethodPut
+		if !tagging && fs.refuseUploadForMemoryPressure(w, r) {
+			return
+		}
 		// wait until in flight data is less than the limit
 		contentLength := getContentLength(r)
 		charged := fs.uploadCharge(r)
@@ -118,13 +129,9 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 		}()
 		r = fs.withUploadCharge(r, charged)
 
-		if r.Method == http.MethodPut {
-			if _, ok := r.URL.Query()["tagging"]; ok {
-				fs.PutTaggingHandler(w, r)
-			} else {
-				fs.PostHandler(w, r, contentLength)
-			}
-		} else { // method == "POST"
+		if tagging {
+			fs.PutTaggingHandler(w, r)
+		} else {
 			fs.PostHandler(w, r, contentLength)
 		}
 	default:

@@ -36,6 +36,45 @@ func TestRequestedPartNumber(t *testing.T) {
 	}
 }
 
+func TestRangeWithPartNumber(t *testing.T) {
+	for _, tc := range []struct {
+		query, rangeHeader string
+		want               bool
+	}{
+		{"partNumber=1", "bytes=0-9", true},
+		{"PartNumber=2", "bytes=5-", true},
+		{"partNumber=1", "", false},
+		{"", "bytes=0-9", false},
+		{"partNumber=0", "bytes=0-9", false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/bucket/object?"+tc.query, nil)
+		if tc.rangeHeader != "" {
+			r.Header.Set("Range", tc.rangeHeader)
+		}
+		assert.Equal(t, tc.want, rangeWithPartNumber(r), "query %q range %q", tc.query, tc.rangeHeader)
+	}
+}
+
+// S3 refuses a Range together with partNumber before looking up the object.
+func TestGetAndHeadRefuseRangeWithPartNumber(t *testing.T) {
+	s3a := newMissingBucketConditionalTestServer(t, &fakeLookupFiler{})
+	for _, object := range []string{"object", sosAPISystemXML} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			req := httptest.NewRequest(method, "/bucket/"+object+"?partNumber=1", nil)
+			req = mux.SetURLVars(req, map[string]string{"bucket": "bucket", "object": object})
+			req.Header.Set("Range", "bytes=0-9")
+			rr := httptest.NewRecorder()
+			if method == http.MethodGet {
+				s3a.GetObjectHandler(rr, req)
+				assert.Contains(t, rr.Body.String(), "<Code>InvalidRequest</Code>", object)
+			} else {
+				s3a.HeadObjectHandler(rr, req)
+			}
+			assert.Equal(t, http.StatusBadRequest, rr.Code, "%s %s", method, object)
+		}
+	}
+}
+
 // twoPartEntry models a 2-part multipart object of part1Size + part2Size bytes.
 func twoPartEntry(t *testing.T, withBoundaries bool) *filer_pb.Entry {
 	t.Helper()
@@ -60,15 +99,6 @@ func twoPartEntry(t *testing.T, withBoundaries bool) *filer_pb.Entry {
 	return entry
 }
 
-// partRequest is a HEAD of partNumber, optionally narrowed by a client Range.
-func partRequest(rangeHeader string) *http.Request {
-	r := httptest.NewRequest(http.MethodHead, "/bucket/object", nil)
-	if rangeHeader != "" {
-		r.Header.Set("Range", rangeHeader)
-	}
-	return r
-}
-
 func TestPartByteRange(t *testing.T) {
 	s3a := &S3ApiServer{}
 
@@ -76,27 +106,20 @@ func TestPartByteRange(t *testing.T) {
 		entry := twoPartEntry(t, withBoundaries)
 
 		w := httptest.NewRecorder()
-		start, end, errCode := s3a.partByteRange(w, partRequest(""), entry, 1)
+		start, end, errCode := s3a.partByteRange(w, entry, 1)
 		assert.Equal(t, s3err.ErrNone, errCode)
 		assert.Equal(t, int64(0), start)
 		assert.Equal(t, int64(part1Size-1), end)
 		assert.Equal(t, "2", w.Header().Get(s3_constants.AmzMpPartsCount))
 
 		w = httptest.NewRecorder()
-		start, end, errCode = s3a.partByteRange(w, partRequest(""), entry, 2)
+		start, end, errCode = s3a.partByteRange(w, entry, 2)
 		assert.Equal(t, s3err.ErrNone, errCode)
 		assert.Equal(t, int64(part1Size), start)
 		assert.Equal(t, int64(part1Size+part2Size-1), end)
 
-		// A client Range applies within the selected part
 		w = httptest.NewRecorder()
-		start, end, errCode = s3a.partByteRange(w, partRequest("bytes=0-1023"), entry, 2)
-		assert.Equal(t, s3err.ErrNone, errCode)
-		assert.Equal(t, int64(part1Size), start)
-		assert.Equal(t, int64(part1Size+1023), end)
-
-		w = httptest.NewRecorder()
-		_, _, errCode = s3a.partByteRange(w, partRequest(""), entry, 3)
+		_, _, errCode = s3a.partByteRange(w, entry, 3)
 		assert.Equal(t, s3err.ErrInvalidPartNumber, errCode, "part beyond the object must not resolve")
 	}
 
@@ -115,12 +138,12 @@ func TestPartByteRangeSparsePartNumbers(t *testing.T) {
 	require.NoError(t, err)
 	entry.Extended[s3_constants.SeaweedFSMultipartPartBoundaries] = boundaries
 
-	start, end, errCode := s3a.partByteRange(httptest.NewRecorder(), partRequest(""), entry, 3)
+	start, end, errCode := s3a.partByteRange(httptest.NewRecorder(), entry, 3)
 	assert.Equal(t, s3err.ErrNone, errCode, "the uploaded part 3 must resolve")
 	assert.Equal(t, int64(part1Size), start)
 	assert.Equal(t, int64(part1Size+part2Size-1), end)
 
-	_, _, errCode = s3a.partByteRange(httptest.NewRecorder(), partRequest(""), entry, 2)
+	_, _, errCode = s3a.partByteRange(httptest.NewRecorder(), entry, 2)
 	assert.Equal(t, s3err.ErrInvalidPartNumber, errCode, "part 2 was never uploaded")
 }
 
@@ -168,18 +191,13 @@ func TestPartNumberOfAnObjectWithoutParts(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			start, end, errCode := s3a.partByteRange(w, partRequest(""), entry, 1)
+			start, end, errCode := s3a.partByteRange(w, entry, 1)
 			assert.Equal(t, s3err.ErrNone, errCode)
 			assert.Equal(t, int64(0), start)
 			assert.Equal(t, int64(19), end)
 			assert.Empty(t, w.Header().Get(s3_constants.AmzMpPartsCount))
 
-			start, end, errCode = s3a.partByteRange(httptest.NewRecorder(), partRequest("bytes=5-9"), entry, 1)
-			assert.Equal(t, s3err.ErrNone, errCode)
-			assert.Equal(t, int64(5), start)
-			assert.Equal(t, int64(9), end)
-
-			_, _, errCode = s3a.partByteRange(httptest.NewRecorder(), partRequest(""), entry, 2)
+			_, _, errCode = s3a.partByteRange(httptest.NewRecorder(), entry, 2)
 			assert.Equal(t, s3err.ErrInvalidPartNumber, errCode)
 		})
 	}

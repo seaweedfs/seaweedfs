@@ -121,7 +121,8 @@ func (store *TarantoolStore) KvDelete(ctx context.Context, key []byte) (err erro
 		Opts(delOpts).
 		Context(ctx)
 
-	if _, err := store.pool.Do(req, pool.ModeRW).Get(); err != nil {
+	// crud reports a failure in the reply, which only decoding it shows
+	if err := store.pool.Do(req, pool.ModeRW).GetTyped(&crud.Result{}); err != nil {
 		return fmt.Errorf("kv delete: %w", err)
 	}
 

@@ -32,10 +32,6 @@ const (
 )
 
 func (ms *MasterServer) DoAutomaticVolumeGrow(req *topology.VolumeGrowRequest) error {
-	if ms.option.VolumeGrowthDisabled {
-		glog.V(1).Infof("automatic volume grow disabled")
-		return nil
-	}
 	glog.V(1).Infoln("starting automatic volume grow")
 	start := time.Now()
 	newVidLocations, err := ms.vg.AutomaticGrowByType(req.Option, ms.grpcDialOption, ms.Topo, req.Count)
@@ -148,6 +144,9 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				stats.MasterVolumeLayoutCrowded.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(crowded))
 				stats.MasterUnderReplicatedVolumes.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(underReplicated))
 
+				if ms.option.VolumeGrowthDisabled {
+					continue
+				}
 				growCount, mustGrow := periodicGrowCount(lastGrowCount, writable, crowded)
 				switch {
 				case mustGrow:

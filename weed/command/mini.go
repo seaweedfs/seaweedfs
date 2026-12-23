@@ -31,6 +31,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	flag "github.com/seaweedfs/seaweedfs/weed/util/fla9"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
+	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 	"github.com/seaweedfs/seaweedfs/weed/worker"
 	"github.com/seaweedfs/seaweedfs/weed/worker/tasks/vacuum"
@@ -43,11 +44,12 @@ import (
 )
 
 type MiniOptions struct {
-	cpuprofile *string
-	memprofile *string
-	debug      *bool
-	debugPort  *int
-	v          VolumeServerOptions
+	cpuprofile          *string
+	memprofile          *string
+	debug               *bool
+	debugPort           *int
+	memoryRefusePercent *int
+	v                   VolumeServerOptions
 }
 
 const (
@@ -409,6 +411,7 @@ Notes:
 var (
 	miniIp                          = cmdMini.Flag.String("ip", util.DetectedHostAddress(), "ip or server name, also used as identifier")
 	miniBindIp                      = cmdMini.Flag.String("ip.bind", "0.0.0.0", "ip address to bind to. If empty, default to same as -ip option.")
+	miniStopTimeout                 = cmdMini.Flag.Duration("stopTimeout", 0, "cap on each wait of a shutdown: for the admin, S3 and worker clients to stop, for the S3 gateway's open requests, for running maintenance tasks, and for the volume server's open requests and their connections. 0 keeps each wait's default")
 	miniTimeout                     = cmdMini.Flag.Int("idleTimeout", 30, "connection idle seconds")
 	miniDataCenter                  = cmdMini.Flag.String("dataCenter", "", "current volume server's data center name")
 	miniRack                        = cmdMini.Flag.String("rack", "", "current volume server's rack name")
@@ -446,6 +449,7 @@ func initMiniCommonFlags() {
 	miniOptions.memprofile = cmdMini.Flag.String("memprofile", "", "memory profile output file")
 	miniOptions.debug = cmdMini.Flag.Bool("debug", false, "serves runtime profiling data, e.g., http://localhost:6060/debug/pprof/goroutine?debug=2")
 	miniOptions.debugPort = cmdMini.Flag.Int("debug.port", 6060, "http port for debugging")
+	miniOptions.memoryRefusePercent = cmdMini.Flag.Int("memoryRefusePercent", 0, memoryRefusePercentUsage)
 	miniEnableWebDAV = cmdMini.Flag.Bool("webdav", true, "enable WebDAV server")
 	miniEnableS3 = cmdMini.Flag.Bool("s3", true, "enable S3 server")
 	miniEnableAdminUI = cmdMini.Flag.Bool("admin.ui", true, "enable Admin UI")
@@ -1732,12 +1736,19 @@ func runMini(cmd *Command, args []string) bool {
 	// gRPC graceful-stop at 1s so Ctrl+C returns quickly instead of sitting
 	// on the default 10s waiting for background subscription streams.
 	miniFilerOptions.gracefulStopTimeout = 1 * time.Second
+	miniOptions.v.gracefulStopTimeout = *miniStopTimeout
+	miniS3Options.gracefulStopTimeout = *miniStopTimeout
 
 	// Mirror weed server: fall back to -volume.disk so the filer's default
 	// disk type still tags metadata-log assigns when only -volume.disk is set.
 	if *miniFilerOptions.diskType == "" && *miniOptions.v.diskType != "" {
 		miniFilerOptions.diskType = miniOptions.v.diskType
 	}
+
+	// One monitor serves every server in this process, so it is started once
+	// here, before any of them; their own -memoryRefusePercent options are
+	// not registered by weed mini and stay nil.
+	mempressure.Start(*miniOptions.memoryRefusePercent)
 
 	// Start all services with proper dependency coordination
 	// This channel will be closed when all services are fully ready
@@ -1753,7 +1764,11 @@ func runMini(cmd *Command, args []string) bool {
 	// registered theirs. Under grace's LIFO firing, this hook runs FIRST on
 	// Ctrl+C so admin/s3/webdav drain before filer/volume/master tear down.
 	grace.OnInterrupt(func() {
-		triggerMiniClientsShutdown(10 * time.Second)
+		clients := 10 * time.Second
+		if *miniStopTimeout > 0 {
+			clients = *miniStopTimeout
+		}
+		triggerMiniClientsShutdown(clients)
 	})
 
 	// Create the requested bucket(s) (if any) before announcing readiness.
@@ -2338,6 +2353,7 @@ func startMiniWorker(workerDir string) {
 		TaskRequestInterval: 5 * time.Second,
 		BaseWorkingDir:      workerDir,
 		GrpcDialOption:      grpcDialOption,
+		StopTimeout:         *miniStopTimeout,
 	}
 
 	// Create worker instance

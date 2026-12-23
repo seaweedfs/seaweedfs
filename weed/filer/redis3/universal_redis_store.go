@@ -119,7 +119,9 @@ func (store *UniversalRedis3Store) UpdateEntry(ctx context.Context, entry *filer
 	if err != nil {
 		return err
 	}
-	updated, err := store.Client.SetXX(ctx, store.getKey(string(entry.FullPath)), value, time.Duration(entry.TtlSec)*time.Second).Result()
+	// Set leaves out a TTL below zero, SetXX sends it and redis refuses the write
+	ttl := time.Duration(max(entry.TtlSec, 0)) * time.Second
+	updated, err := store.Client.SetXX(ctx, store.getKey(string(entry.FullPath)), value, ttl).Result()
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
@@ -176,7 +178,14 @@ func (store *UniversalRedis3Store) DeleteEntry(ctx context.Context, fullpath uti
 	dir, name := fullpath.DirAndName()
 
 	if name != "" {
-		if err = removeChild(ctx, store, store.getKey(genDirectoryListKey(dir)), name, nil); err != nil {
+		// A create of this path may have run since the Del and listed the name
+		// already, so a value present under the lock keeps its name. So does a
+		// failed check: the value is gone, and a listing drops a name without one.
+		recreated := func() (bool, error) {
+			exists, err := store.existsOnMaster(ctx, store.getKey(string(fullpath)))
+			return err != nil || exists != 0, nil
+		}
+		if err = removeChild(ctx, store, store.getKey(genDirectoryListKey(dir)), name, recreated); err != nil {
 			return fmt.Errorf("DeleteEntry %s in parent dir: %v", fullpath, err)
 		}
 	}

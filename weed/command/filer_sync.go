@@ -416,10 +416,6 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 		return persistEventFn(resp)
 	}
 
-	if concurrency < 0 || concurrency > 1024 {
-		glog.Warningf("invalid concurrency value, using default: %d", DefaultConcurrencyLimit)
-		concurrency = DefaultConcurrencyLimit
-	}
 	clientName := fmt.Sprintf("syncFrom_%s_To_%s", string(sourceFiler), string(targetFiler))
 	processor := NewMetadataProcessor(processEventFn, concurrency, sourceFilerOffsetTsNs)
 	processor.SetMetrics(sourceFiler.String(), targetFiler.String(), clientName, sourcePath)
@@ -827,19 +823,7 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 					// root and recursively delete the whole sink tree.
 					if doDeleteFiles && string(sourceOldKey) != sourcePath {
 						oldKey := buildKey(dataSink, message, targetPath, sourceOldKey, sourcePath)
-						if mover, ok := dataSink.(sink.EntryMover); ok {
-							// native atomic move: no re-copy, no descendant gap, no chunk leak.
-							return mover.MoveEntry(oldKey, newKey, message.OldEntry, message.NewEntry, message.Signatures)
-						}
-						// no native move: create the new entry first, then delete the
-						// old, so a crash between the two leaves the entry visible.
-						if err := sink.CreateRenameTarget(dataSink, newKey, sourceNewKey, message.NewEntry, message.Signatures); err != nil {
-							return fmt.Errorf("create entry2 : %w", err)
-						}
-						if err := sink.DeleteEntryVersion(dataSink, oldKey, message.OldEntry, mutationTsNs, false, false, message.Signatures); err != nil {
-							return fmt.Errorf("delete old entry %v: %w", oldKey, err)
-						}
-						return nil
+						return replication.ReplicateRename(dataSink, oldKey, newKey, sourceNewKey, message, mutationTsNs)
 					}
 					// deletes disabled (backup/incremental) or the watched root moved:
 					// create the new entry and keep the old.

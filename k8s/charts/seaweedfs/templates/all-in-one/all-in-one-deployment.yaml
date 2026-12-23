@@ -156,7 +156,7 @@ spec:
             - "/bin/sh"
             - "-ec"
             - |
-              /usr/bin/weed \
+              exec /usr/bin/weed \
               {{- if .Values.allInOne.loggingOverrideLevel }}
               -v={{ .Values.allInOne.loggingOverrideLevel }} \
               {{- else }}

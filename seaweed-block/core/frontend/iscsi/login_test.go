@@ -82,6 +82,34 @@ func TestLoginNegotiator_DirectLoginOpToFullFeature(t *testing.T) {
 	}
 }
 
+// Without the key the initiator's limit is the RFC default, 8192.
+func TestLoginNegotiator_MaxRecvDataSegmentLength(t *testing.T) {
+	for _, tc := range []struct {
+		declared string
+		target   int
+		want     int
+	}{
+		{declared: "65536", target: 262144, want: 65536},
+		{declared: "", target: 262144, want: 8192},
+		{declared: "", target: 4096, want: 4096},
+	} {
+		cfg := iscsi.DefaultNegotiableConfig()
+		cfg.MaxRecvDataSegmentLength = tc.target
+		neg := iscsi.NewLoginNegotiator(cfg)
+
+		params := iscsi.NewParams()
+		params.Set("InitiatorName", "iqn.example.host:1")
+		params.Set("SessionType", iscsi.SessionTypeDiscovery)
+		if tc.declared != "" {
+			params.Set("MaxRecvDataSegmentLength", tc.declared)
+		}
+		neg.HandleLoginPDU(mkLoginReq(iscsi.StageLoginOp, iscsi.StageFullFeature, true, params), nil)
+		if got := neg.Result().MaxRecvDataSegLen; got != tc.want {
+			t.Errorf("declared %q, target %d: MaxRecvDataSegLen=%d want %d", tc.declared, tc.target, got, tc.want)
+		}
+	}
+}
+
 // Two-round: SecurityNeg (no transit) → SecurityNeg→LoginOp transit →
 // LoginOp→FullFeature transit. iscsiadm's default flow.
 func TestLoginNegotiator_MultiRound_SecurityThenLoginOp(t *testing.T) {
@@ -401,6 +429,48 @@ func TestLoginNegotiator_CHAP_BadResponseRejected(t *testing.T) {
 		resp.LoginStatusDetail() != iscsi.LoginDetailAuthFailed {
 		t.Fatalf("status=0x%02x detail=0x%02x want InitiatorErr/AuthFailed",
 			resp.LoginStatusClass(), resp.LoginStatusDetail())
+	}
+}
+
+// A security stage that did not verify a CHAP answer does not open the
+// operational stage.
+func TestLoginNegotiator_CHAP_LoginOpBeforeAnswerRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		security [][2]string // one security request for each key and value
+	}{
+		{"no method offered", [][2]string{{"SessionType", "Normal"}}},
+		{"method agreed", [][2]string{{"AuthMethod", "CHAP"}}},
+		{"challenge sent", [][2]string{{"AuthMethod", "CHAP"}, {"CHAP_A", "5"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := iscsi.DefaultNegotiableConfig()
+			cfg.CHAP = iscsi.CHAPConfig{Username: "user1", Secret: "secret1"}
+			neg := iscsi.NewLoginNegotiator(cfg)
+			resolver := &fakeResolver{names: map[string]bool{"iqn.example:t1": true}}
+
+			for _, kv := range tc.security {
+				params := iscsi.NewParams()
+				params.Set("InitiatorName", "iqn.example.host:1")
+				params.Set("TargetName", "iqn.example:t1")
+				params.Set(kv[0], kv[1])
+				resp := neg.HandleLoginPDU(mkLoginReq(iscsi.StageSecurityNeg, iscsi.StageSecurityNeg, false, params), resolver)
+				if resp.LoginStatusClass() != iscsi.LoginStatusSuccess {
+					t.Fatalf("%s=%s: status=0x%02x detail=0x%02x want Success",
+						kv[0], kv[1], resp.LoginStatusClass(), resp.LoginStatusDetail())
+				}
+			}
+
+			resp := neg.HandleLoginPDU(mkLoginReq(iscsi.StageLoginOp, iscsi.StageFullFeature, true, nil), resolver)
+			if resp.LoginStatusClass() != iscsi.LoginStatusInitiatorErr ||
+				resp.LoginStatusDetail() != iscsi.LoginDetailAuthFailed {
+				t.Errorf("status=0x%02x detail=0x%02x want InitiatorErr/AuthFailed",
+					resp.LoginStatusClass(), resp.LoginStatusDetail())
+			}
+			if neg.Done() {
+				t.Error("the login is complete without a CHAP answer")
+			}
+		})
 	}
 }
 

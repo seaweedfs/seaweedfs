@@ -818,11 +818,15 @@ func newListEntry(s3a *S3ApiServer, entry *filer_pb.Entry, key string, dir strin
 	}
 	// Determine ETag: prioritize ExtETagKey for versioned objects (supports multipart ETags),
 	// then fall back to filer.ETag() which uses Md5 attribute or calculates from chunks
-	etag := s3a.getObjectETag(entry)
-	size := int64(filer.FileSize(entry))
+	body := entry
+	if isDirectory && !isDirectoryMarkerEntry(entry) {
+		body = bareDirectoryView(entry)
+	}
+	etag := s3a.getObjectETag(body)
+	size := int64(filer.FileSize(body))
 	if isDirectory && size == 0 {
 		// A trailing-slash key keeps its body inline in the directory entry, with no FileSize.
-		size = int64(len(entry.Content))
+		size = int64(len(body.Content))
 	}
 	listEntry = ListEntry{
 		Key:          key,
@@ -975,6 +979,11 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 	glog.V(3).Infof("GetObjectHandler %s %s", bucket, object)
 	if _, err := s3a.validateTableBucketObjectPathOrVerify(bucket, object); err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+		return
+	}
+
+	if rangeWithPartNumber(r) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRangePartNumber)
 		return
 	}
 
@@ -1229,7 +1238,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 
 	// If PartNumber is specified, turn the request into a ranged read of that part
 	if partNumber := requestedPartNumber(r); partNumber > 0 {
-		startOffset, endOffset, errCode := s3a.partByteRange(w, r, objectEntryForSSE, partNumber)
+		startOffset, endOffset, errCode := s3a.partByteRange(w, objectEntryForSSE, partNumber)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
@@ -1375,7 +1384,14 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				// latest-version read -- has no origin key, so it keeps the error
 				// paths below.
 				if cacheVersionId == "" || cacheVersionId == "null" {
-					served, streamErr := s3a.serveObjectFromRemoteMount(w, r, entry, bucket, object, offset, size, isRangeRequest, totalSize, t0)
+					// Serve no other object than the one the headers describe: the cache
+					// fill has the entry follow a replaced one, so a retry gets it.
+					// Without a fill nothing does that, and a refusal would last.
+					var generation *filer_pb.RemoteEntry
+					if (cachedEntry != nil || cacheErr != nil) && !weed_server.IsPermanentCacheError(cacheErr) {
+						generation = entry.GetRemoteEntry()
+					}
+					served, streamErr := s3a.serveObjectFromRemoteMount(w, r, entry, generation, bucket, object, offset, size, isRangeRequest, totalSize, t0)
 					if served {
 						if streamErr != nil {
 							return newStreamErrorWithResponse(streamErr)
@@ -1388,7 +1404,7 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				}
 				// Origin unreadable. A permanent cache error is final; a transient one
 				// gets 503 so the client retries the still-filling cache.
-				if cacheErr != nil && !errors.Is(cacheErr, context.DeadlineExceeded) && !errors.Is(cacheErr, context.Canceled) && status.Code(cacheErr) != codes.DeadlineExceeded && status.Code(cacheErr) != codes.Canceled {
+				if weed_server.IsPermanentCacheError(cacheErr) {
 					glog.Errorf("streamFromVolumeServers: permanent cache error for %s/%s: %v", bucket, object, cacheErr)
 					s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 					return newStreamErrorWithResponse(cacheErr)
@@ -1437,7 +1453,7 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 		}
 		if s3a.shouldFallBackToRemote(entry, totalSize, versionId) {
 			glog.V(1).Infof("streamFromVolumeServers: resolving chunks for %s/%s failed, falling back to remote mount", bucket, object)
-			if served, streamErr := s3a.serveObjectFromRemoteMount(w, r, entry, bucket, object, offset, size, isRangeRequest, totalSize, t0); served {
+			if served, streamErr := s3a.serveObjectFromRemoteMount(w, r, entry, entry.GetRemoteEntry(), bucket, object, offset, size, isRangeRequest, totalSize, t0); served {
 				if streamErr != nil {
 					return newStreamErrorWithResponse(streamErr)
 				}
@@ -1483,7 +1499,7 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				return probeErr
 			}
 			glog.V(1).Infof("streamFromVolumeServers: local read of %s/%s failed (%v), falling back to remote mount", bucket, object, probeErr)
-			if served, streamErr := s3a.serveObjectFromRemoteMount(w, r, entry, bucket, object, offset, size, isRangeRequest, totalSize, t0); served {
+			if served, streamErr := s3a.serveObjectFromRemoteMount(w, r, entry, entry.GetRemoteEntry(), bucket, object, offset, size, isRangeRequest, totalSize, t0); served {
 				if streamErr != nil {
 					return newStreamErrorWithResponse(streamErr)
 				}
@@ -1617,9 +1633,10 @@ func respondObjectGone(w http.ResponseWriter, r *http.Request, bucket, object st
 // serveObjectFromRemoteMount serves [offset, offset+size) straight from the
 // mounted remote. served=false means nothing was written and the caller still
 // owns the error path, with err saying why the origin could not be opened; once
-// served is true the response is committed.
-func (s3a *S3ApiServer) serveObjectFromRemoteMount(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, bucket, object string, offset, size int64, isRangeRequest bool, totalSize int64, t0 time.Time) (served bool, err error) {
-	remoteReader, remoteErr := s3a.openRemoteStream(r.Context(), bucket, object, offset, size, nil)
+// served is true the response is committed. generation, when set, is the only one
+// to serve.
+func (s3a *S3ApiServer) serveObjectFromRemoteMount(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, generation *filer_pb.RemoteEntry, bucket, object string, offset, size int64, isRangeRequest bool, totalSize int64, t0 time.Time) (served bool, err error) {
+	remoteReader, remoteErr := s3a.openRemoteStream(r.Context(), bucket, object, offset, size, generation, false)
 	if remoteErr != nil {
 		glog.Warningf("streamFromVolumeServers: origin stream %s/%s: %v", bucket, object, remoteErr)
 		return false, remoteErr
@@ -1679,7 +1696,7 @@ func (s3a *S3ApiServer) streamRangeToClient(w io.Writer, r *http.Request, reader
 	glog.V(1).Infof("streamFromVolumeServers: local read of %s/%s failed after %d bytes (%v), finishing from the remote mount", bucket, object, cw.written, err)
 	// the bytes already sent are the cached generation, so splice on the remote
 	// only while it still is that generation
-	remoteReader, remoteErr := s3a.openRemoteStream(r.Context(), bucket, object, offset+cw.written, remaining, entry.GetRemoteEntry())
+	remoteReader, remoteErr := s3a.openRemoteStream(r.Context(), bucket, object, offset+cw.written, remaining, entry.GetRemoteEntry(), true)
 	if remoteErr != nil {
 		glog.Warningf("streamFromVolumeServers: origin stream %s/%s: %v", bucket, object, remoteErr)
 		return cw.written, err
@@ -2735,6 +2752,11 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if rangeWithPartNumber(r) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRangePartNumber)
+		return
+	}
+
 	// Check for SOSAPI virtual objects (system.xml, capacity.xml)
 	// These are dynamically generated and don't exist on disk
 	if s3a.handleSOSAPIHeadObject(w, r, bucket, object) {
@@ -3002,7 +3024,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 
 	// A partNumber HEAD is a ranged HEAD of that part: report the part's size and range
 	if partNumber := requestedPartNumber(r); partNumber > 0 {
-		startOffset, endOffset, errCode := s3a.partByteRange(w, r, objectEntryForSSE, partNumber)
+		startOffset, endOffset, errCode := s3a.partByteRange(w, objectEntryForSSE, partNumber)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
@@ -3658,11 +3680,16 @@ func requestedPartNumber(r *http.Request) int {
 	return partNumber
 }
 
-// partByteRange resolves the inclusive byte range a partNumber request reads,
-// narrowed by a client Range within the part, and sets the parts count header.
-// An empty object has no bytes to read: the range ends before it starts.
-// The object ETag is kept as is, matching AWS.
-func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, partNumber int) (startOffset, endOffset int64, errCode s3err.ErrorCode) {
+// rangeWithPartNumber reports a request that names both a Range and a
+// partNumber, which S3 refuses.
+func rangeWithPartNumber(r *http.Request) bool {
+	return r.Header.Get("Range") != "" && requestedPartNumber(r) > 0
+}
+
+// partByteRange resolves the inclusive byte range a partNumber request reads
+// and sets the parts count header. An empty object has no bytes to read: the
+// range ends before it starts. The object ETag is kept as is, matching AWS.
+func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, entry *filer_pb.Entry, partNumber int) (startOffset, endOffset int64, errCode s3err.ErrorCode) {
 	// Part numbers need not be consecutive, so an object that records its part
 	// boundaries is asked for the part itself rather than for a count.
 	partsCount, partInfo, hasBoundaries := s3a.getMultipartInfo(entry, partNumber)
@@ -3696,16 +3723,6 @@ func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, r *http.Request, en
 		}
 		partChunk := entry.Chunks[chunkIndex]
 		startOffset, endOffset = partChunk.Offset, partChunk.Offset+int64(partChunk.Size)-1
-	}
-
-	// S3 allows both partNumber and Range together, where Range applies within the selected part
-	if clientRangeHeader := r.Header.Get("Range"); clientRangeHeader != "" {
-		adjustedStart, adjustedEnd, rangeErr := adjustRangeForPart(startOffset, endOffset, clientRangeHeader)
-		if rangeErr != nil {
-			glog.Warningf("partByteRange: invalid Range for part %d: %v", partNumber, rangeErr)
-			return 0, 0, s3err.ErrInvalidRange
-		}
-		startOffset, endOffset = adjustedStart, adjustedEnd
 	}
 
 	return startOffset, endOffset, s3err.ErrNone
@@ -3744,9 +3761,10 @@ func (s3a *S3ApiServer) findMountedRemoteMapping(ctx context.Context, dir string
 
 // openRemoteStream opens a ranged read of a remote-only object straight from
 // its mounted origin, resolving the mount and storage conf from the filer.
-// cached, when set, is the remote generation the local copy was made from: the
-// stream is refused unless the remote still matches it.
-func (s3a *S3ApiServer) openRemoteStream(ctx context.Context, bucket, object string, offset, size int64, cached *filer_pb.RemoteEntry) (io.ReadCloser, error) {
+// generation, when set, is the remote object to read: the stream is refused once
+// the remote has another one. Not every store can check that on a read, so with
+// statFirst it is asked before.
+func (s3a *S3ApiServer) openRemoteStream(ctx context.Context, bucket, object string, offset, size int64, generation *filer_pb.RemoteEntry, statFirst bool) (io.ReadCloser, error) {
 	dir, name := s3a.buildRemoteObjectPath(bucket, object)
 
 	localMountedDir, mountedLocation, err := s3a.findMountedRemoteMapping(ctx, dir)
@@ -3777,12 +3795,13 @@ func (s3a *S3ApiServer) openRemoteStream(ctx context.Context, bucket, object str
 	}
 
 	loc := filer.MapFullPathToRemoteStorageLocation(util.FullPath(localMountedDir), mountedLocation, util.FullPath(dir).Child(name))
-	if cached != nil {
+	loc.IfMatchEtag = generation.GetRemoteETag()
+	if statFirst {
 		current, statErr := client.StatFile(loc)
 		if statErr != nil {
 			return nil, statErr
 		}
-		if current.GetRemoteSize() != cached.GetRemoteSize() || current.GetRemoteETag() != cached.GetRemoteETag() || current.GetRemoteMtime() != cached.GetRemoteMtime() {
+		if current.GetRemoteSize() != generation.GetRemoteSize() || !remote_storage.SameETag(current.GetRemoteETag(), generation.GetRemoteETag()) || current.GetRemoteMtime() != generation.GetRemoteMtime() {
 			return nil, fmt.Errorf("remote %s/%s changed since it was cached", bucket, object)
 		}
 	}
@@ -3858,7 +3877,7 @@ func sameRemoteObject(src, cached *filer_pb.Entry) bool {
 	if srcRemote == nil || cachedRemote == nil {
 		return srcRemote == cachedRemote
 	}
-	return srcRemote.RemoteETag == cachedRemote.RemoteETag &&
+	return remote_storage.SameETag(srcRemote.RemoteETag, cachedRemote.RemoteETag) &&
 		srcRemote.RemoteMtime == cachedRemote.RemoteMtime &&
 		srcRemote.RemoteSize == cachedRemote.RemoteSize
 }

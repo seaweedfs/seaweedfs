@@ -95,7 +95,7 @@ func (s3a *S3ApiServer) clearVersionNoncurrent(versionsDir, fileName string) {
 		}
 		cleared := proto.Clone(entry).(*filer_pb.Entry)
 		delete(cleared.Extended, s3_constants.ExtNoncurrentSinceNsKey)
-		_, err = s3a.conditionalUpdateEntry(versionsDir, cleared, entry)
+		_, err = s3a.conditionalUpdateEntry(context.Background(), versionsDir, cleared, entry)
 		if status.Code(err) != codes.FailedPrecondition {
 			if err != nil {
 				glog.V(1).Infof("clearVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
@@ -866,13 +866,21 @@ func (vc *versionCollector) processExplicitDirectory(entryPath string, entry *fi
 	}
 
 	vc.recordKey(directoryKey)
+	body := entry
+	if !isDirectoryMarkerEntry(entry) {
+		body = bareDirectoryView(entry)
+	}
+	size := int64(filer.FileSize(body))
+	if size == 0 {
+		size = int64(len(body.Content))
+	}
 	versionEntry := &VersionEntry{
 		Key:          directoryKey,
 		VersionId:    "null",
 		IsLatest:     true,
 		LastModified: time.Unix(entry.Attributes.Mtime, 0),
-		ETag:         "\"d41d8cd98f00b204e9800998ecf8427e\"", // Empty content ETag
-		Size:         0,
+		ETag:         vc.s3a.getObjectETag(body),
+		Size:         size,
 		Owner:        vc.s3a.getObjectOwnerFromEntry(entry),
 		StorageClass: StorageClass(vc.s3a.getStorageClassFromExtended(entry.Extended)),
 	}
@@ -957,8 +965,8 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 		VersionId:    "null",
 		IsLatest:     isLatest,
 		LastModified: time.Unix(entry.Attributes.Mtime, 0),
-		ETag:         vc.s3a.calculateETagFromChunks(entry.Chunks),
-		Size:         int64(entry.Attributes.FileSize),
+		ETag:         vc.s3a.getObjectETag(entry),
+		Size:         int64(filer.FileSize(entry)),
 		Owner:        vc.s3a.getObjectOwnerFromEntry(entry),
 		StorageClass: StorageClass(vc.s3a.getStorageClassFromExtended(entry.Extended)),
 	}
@@ -1242,17 +1250,8 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 			}
 
 			if !isDeleteMarker {
-				// Try to get ETag from Extended attributes first
-				if etagBytes, hasETag := entry.Extended[s3_constants.ExtETagKey]; hasETag {
-					version.ETag = string(etagBytes)
-					if !strings.HasPrefix(version.ETag, "\"") {
-						version.ETag = "\"" + version.ETag + "\""
-					}
-				} else {
-					// Fallback: calculate ETag from chunks
-					version.ETag = vc.s3a.calculateETagFromChunks(entry.Chunks)
-				}
-				version.Size = int64(entry.Attributes.FileSize)
+				version.ETag = vc.s3a.getObjectETag(entry)
+				version.Size = int64(filer.FileSize(entry))
 			}
 
 			versions = append(versions, version)
@@ -1275,21 +1274,6 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 	}
 
 	return versions, nil
-}
-
-// calculateETagFromChunks calculates ETag from file chunks following S3 multipart rules
-// This is a wrapper around filer.ETagChunks that adds quotes for S3 compatibility
-func (s3a *S3ApiServer) calculateETagFromChunks(chunks []*filer_pb.FileChunk) string {
-	if len(chunks) == 0 {
-		return "\"\""
-	}
-
-	// Use the existing filer ETag calculation and add quotes for S3 compatibility
-	etag := filer.ETagChunks(chunks)
-	if etag == "" {
-		return "\"\""
-	}
-	return fmt.Sprintf("\"%s\"", etag)
 }
 
 // getSpecificObjectVersion retrieves a specific version of an object
@@ -2550,7 +2534,7 @@ func versionPointerGraceLeft(versionsEntry *filer_pb.Entry) time.Duration {
 func (s3a *S3ApiServer) conditionalUpdateEntryRouted(bucket, object, directory string, entry, expected *filer_pb.Entry) error {
 	owner := s3a.routableWriteOwner(bucket, object)
 	if owner == "" {
-		_, err := s3a.conditionalUpdateEntry(directory, entry, expected)
+		_, err := s3a.conditionalUpdateEntry(context.Background(), directory, entry, expected)
 		return err
 	}
 	setExtended := make(map[string][]byte)
@@ -2599,9 +2583,9 @@ func (s3a *S3ApiServer) conditionalUpdateEntryRouted(bucket, object, directory s
 // committing between the caller's snapshot and this update fails the
 // precondition instead of being rolled back. FailedPrecondition and NotFound
 // are authoritative replies, not transport failures — they return without
-// retrying or marking the filer down. It returns the filer's commit stamp of
-// the update.
-func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected *filer_pb.Entry) (logTsNs int64, err error) {
+// retrying or marking the filer down. Once ctx ends no other filer is tried.
+// It returns the filer's commit stamp of the update.
+func (s3a *S3ApiServer) conditionalUpdateEntry(ctx context.Context, directory string, entry, expected *filer_pb.Entry) (logTsNs int64, err error) {
 	req := &filer_pb.UpdateEntryRequest{
 		Directory: directory,
 		Entry:     entry,
@@ -2629,7 +2613,7 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected
 			return err
 		}
 	}
-	if err := s3a.WithFilerClient(false, update); err != nil {
+	if err := s3a.withFilerClient(ctx, false, update); err != nil {
 		return 0, err
 	}
 	return logTsNs, conditionErr
@@ -2761,6 +2745,7 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 		Attributes:  latestVersionEntry.Attributes,
 		Extended:    latestVersionEntry.Extended,
 		Chunks:      latestVersionEntry.Chunks,
+		Content:     latestVersionEntry.Content,
 	}
 
 	return logicalEntry, nil
@@ -2842,6 +2827,7 @@ func (s3a *S3ApiServer) recoverLatestListEntryByScan(bucket, normalizedObject st
 		Attributes:  latestEntry.Attributes,
 		Extended:    extended,
 		Chunks:      latestEntry.Chunks,
+		Content:     latestEntry.Content,
 	}, nil
 }
 

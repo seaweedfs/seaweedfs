@@ -88,6 +88,23 @@ func TestPathAncestors(t *testing.T) {
 	}
 }
 
+// A concurrency out of range is replaced by the default, so events still run.
+func TestMetadataProcessorConcurrencyOutOfRange(t *testing.T) {
+	for _, concurrency := range []int{0, -1, 1025} {
+		ran := make(chan struct{})
+		p := NewMetadataProcessor(func(*filer_pb.SubscribeMetadataResponse) error { close(ran); return nil }, concurrency, 0)
+		if p.concurrencyLimit != DefaultConcurrencyLimit {
+			t.Errorf("concurrency %d: limit %d, want %d", concurrency, p.concurrencyLimit, DefaultConcurrencyLimit)
+		}
+		go p.AddSyncJob(makeResp("/dir1", "file.txt", false, 1, true))
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("concurrency %d: the event never ran", concurrency)
+		}
+	}
+}
+
 // TestFileVsFileConflict verifies that two file operations on the same path conflict,
 // and on different paths do not.
 func TestFileVsFileConflict(t *testing.T) {

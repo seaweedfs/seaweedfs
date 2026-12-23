@@ -176,6 +176,22 @@ func TestS3CachedReadFallsBackToRemote(t *testing.T) {
 		assert.Equal(t, int64(4), client.gotSize)
 	})
 
+	t.Run("a remote overwritten since caching is not served as the cached object", func(t *testing.T) {
+		client := &fakeStreamRemoteClient{data: []byte("a new object, and longer"), stat: &filer_pb.RemoteEntry{RemoteETag: "v2"}}
+		remote_storage.RemoteStorageClientMakers["faketest"] = &fakeStreamRemoteMaker{client: client}
+		s3a := newLocalReadFallbackServer(t, startStreamThroughFiler(t, "faketest-cachedreplaced", nil))
+		cached := cachedEntry(content)
+		cached.RemoteEntry.RemoteETag = "v1"
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/mybucket/dir/obj.bin", nil)
+
+		err := s3a.streamFromVolumeServers(w, r, cached, "", "mybucket", "dir/obj.bin", "")
+
+		require.Error(t, err)
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+		assert.Contains(t, w.Body.String(), "InternalError")
+	})
+
 	t.Run("a local-only object gets a clean 500, not a broken 200 body", func(t *testing.T) {
 		client := &fakeStreamRemoteClient{data: content}
 		remote_storage.RemoteStorageClientMakers["faketest"] = &fakeStreamRemoteMaker{client: client}
@@ -345,6 +361,21 @@ func TestStreamRangeToClientFinishesFromRemote(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, int64(4), written, "a truncated body beats one mixing two generations")
 		assert.Nil(t, client.gotLoc, "must not read a remote that no longer matches what was cached")
+	})
+
+	t.Run("the ETag of a listing without quotes is that of the remote", func(t *testing.T) {
+		s3a, client := newServer(t, "faketest-midstreamquotes")
+		client.stat = &filer_pb.RemoteEntry{RemoteSize: size, RemoteETag: `"e1"`}
+		cached := cachedEntry(content)
+		cached.RemoteEntry.RemoteETag = "e1"
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/mybucket/dir/obj.bin", nil)
+		local := truncatedReaderAt{data: content, breakAt: 4, err: errors.New("volume: connection refused")}
+
+		_, err := s3a.streamRangeToClient(w, r, local, cached, "mybucket", "dir/obj.bin", 0, size, size, "")
+
+		require.NoError(t, err)
+		assert.Equal(t, content, w.Body.Bytes())
 	})
 
 	t.Run("a local-only object keeps the mid-stream error", func(t *testing.T) {

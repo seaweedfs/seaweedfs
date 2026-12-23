@@ -185,3 +185,48 @@ func TestS3PreStopDelay(t *testing.T) {
 		}
 	}
 }
+
+func TestS3ShutdownStopsWaitingAtTheStopTimeout(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(entered)
+		<-release
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(release) })
+	go func() {
+		if response, err := server.Client().Get(server.URL); err == nil {
+			response.Body.Close()
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not reach the handler")
+	}
+
+	s3opt := &S3Options{gracefulStopTimeout: 100 * time.Millisecond}
+	shutdown := s3opt.newShutdown(func() {}, &s3api.S3ApiServer{}, []*http.Server{server.Config})
+	returned := make(chan struct{})
+	go func() { shutdown(); close(returned) }()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown still waits for the request after the stop timeout")
+	}
+}
+
+func TestS3StopTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		set, want time.Duration
+	}{
+		{0, 15 * time.Second},
+		{-time.Second, 15 * time.Second},
+		{time.Second, time.Second},
+	} {
+		if got := (&S3Options{gracefulStopTimeout: tc.set}).stopTimeout(); got != tc.want {
+			t.Errorf("stopTimeout() with %s = %s, want %s", tc.set, got, tc.want)
+		}
+	}
+}
