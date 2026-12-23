@@ -115,6 +115,8 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	release := acquireBodySlot(volumeId)
+	defer release()
 	bytesBuffer := buffer_pool.SyncPoolGetBuffer()
 	defer buffer_pool.SyncPoolPutBuffer(bytesBuffer)
 
