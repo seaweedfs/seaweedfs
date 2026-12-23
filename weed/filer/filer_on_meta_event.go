@@ -115,6 +115,15 @@ func (f *Filer) readEntry(chunks []*filer_pb.FileChunk, size uint64) ([]byte, er
 	return buf.Bytes(), nil
 }
 
+func (f *Filer) publishFilerConf(fc *FilerConf) {
+	// NewFiler initializes FilerConf before sharing the filer with readers.
+	if f.FilerConf == nil || f.FilerConf.rules == nil {
+		f.FilerConf = fc
+		return
+	}
+	f.FilerConf.rules.Store(fc.rules.Load())
+}
+
 func (f *Filer) reloadFilerConfiguration(entry *filer_pb.Entry) {
 	fc := NewFilerConf()
 	err := fc.loadFromChunks(f, entry.Content, entry.GetChunks(), FileSize(entry))
@@ -122,7 +131,7 @@ func (f *Filer) reloadFilerConfiguration(entry *filer_pb.Entry) {
 		glog.Errorf("read filer conf chunks: %v", err)
 		return
 	}
-	f.FilerConf = fc
+	f.publishFilerConf(fc)
 }
 
 func (f *Filer) LoadFilerConf() {
@@ -134,7 +143,7 @@ func (f *Filer) LoadFilerConf() {
 		glog.Errorf("read filer conf: %v", err)
 		return
 	}
-	f.FilerConf = fc
+	f.publishFilerConf(fc)
 }
 
 // //////////////////////////////////
