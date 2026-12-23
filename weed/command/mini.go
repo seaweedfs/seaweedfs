@@ -412,7 +412,7 @@ Notes:
 var (
 	miniIp                          = cmdMini.Flag.String("ip", util.DetectedHostAddress(), "ip or server name, also used as identifier")
 	miniBindIp                      = cmdMini.Flag.String("ip.bind", "0.0.0.0", "ip address to bind to. If empty, default to same as -ip option.")
-	miniStopTimeoutSeconds          = cmdMini.Flag.Int("stopTimeoutSeconds", 0, "cap in seconds on each wait of a shutdown: for the admin, S3 and worker clients to stop, for the S3 gateway's open requests, for running maintenance tasks, and for the volume server's open requests and their connections. 0 keeps each wait's default")
+	miniStopTimeoutSeconds          = cmdMini.Flag.Int64("stopTimeoutSeconds", 0, "cap in seconds on each wait of a shutdown: for the admin, S3 and worker clients to stop, for the S3 gateway's open requests, for running maintenance tasks, and for the volume server's open requests and their connections. 0 keeps each wait's default")
 	miniTimeout                     = cmdMini.Flag.Int("idleTimeout", 30, "connection idle seconds")
 	miniDataCenter                  = cmdMini.Flag.String("dataCenter", "", "current volume server's data center name")
 	miniRack                        = cmdMini.Flag.String("rack", "", "current volume server's rack name")
@@ -445,7 +445,7 @@ func getBindIp() string {
 }
 
 func miniStopTimeout() time.Duration {
-	seconds := int64(*miniStopTimeoutSeconds)
+	seconds := *miniStopTimeoutSeconds
 	if seconds > int64(math.MaxInt64/time.Second) {
 		seconds = int64(math.MaxInt64 / time.Second)
 	}
