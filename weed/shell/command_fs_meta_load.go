@@ -35,6 +35,11 @@ func (c *commandFsMetaLoad) Help() string {
 	fs.meta.load -v=false <filer_host>-<port>-<time>.meta // skip printing out the verbose output
  	fs.meta.load -concurrency=1 <filer_host>-<port>-<time>.meta // number of parallel meta load to filer
 	fs.meta.load -dirPrefix=/buckets/important <filer_host>.meta // load any dirs with prefix "important"
+	fs.meta.load -remoteOnly <filer_host>.meta // files a remote mount holds in full are loaded without their chunks
+
+	Use -remoteOnly to load into another cluster than the one the file was saved from. The chunks it names are the old
+	cluster's: here they are missing, or another file's under the same volume and key, which remote.uncache, an
+	overwrite or a delete of the entry would then delete.
 
 `
 }
@@ -56,6 +61,7 @@ func (c *commandFsMetaLoad) Do(args []string, commandEnv *CommandEnv, writer io.
 	c.dirPrefix = metaLoadCommand.String("dirPrefix", "", "load entries only with directories matching prefix")
 	concurrency := metaLoadCommand.Int("concurrency", 1, "number of parallel meta load to filer")
 	verbose := metaLoadCommand.Bool("v", true, "verbose mode")
+	remoteOnly := metaLoadCommand.Bool("remoteOnly", false, "load files that a remote mount holds in full without their local chunks")
 	if err = metaLoadCommand.Parse(args[0 : len(args)-1]); err != nil {
 		return err
 	}
@@ -90,7 +96,7 @@ func (c *commandFsMetaLoad) Do(args []string, commandEnv *CommandEnv, writer io.
 
 	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var loadErr error
-		dirCount, fileCount, loadErr = c.loadEntries(dst, client, *c.dirPrefix, *concurrency, *verbose, writer)
+		dirCount, fileCount, loadErr = c.loadEntries(dst, client, *c.dirPrefix, *concurrency, *verbose, *remoteOnly, writer)
 		return loadErr
 	})
 
@@ -102,7 +108,7 @@ func (c *commandFsMetaLoad) Do(args []string, commandEnv *CommandEnv, writer io.
 	return err
 }
 
-func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFilerClient, dirPrefix string, concurrency int, verbose bool, writer io.Writer) (dirCount, fileCount uint64, err error) {
+func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFilerClient, dirPrefix string, concurrency int, verbose, remoteOnly bool, writer io.Writer) (dirCount, fileCount uint64, err error) {
 
 	lastLogTime := time.Now()
 	sizeBuf := make([]byte, 4)
@@ -189,6 +195,9 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 			}
 			dirCount++
 		} else {
+			if remoteOnly && mayHaveCachedToLocal(fullEntry.Entry) && isSyncedWithRemote(fullEntry.Entry) {
+				dropLocalCopy(fullEntry.Entry)
+			}
 			wg.Add(1)
 			waitChan <- struct{}{}
 			go func(entry *filer_pb.FullEntry) {

@@ -41,7 +41,7 @@ func writeMetaEntry(t *testing.T, buf *bytes.Buffer, dir, name string, isDir boo
 }
 
 func runLoadEntries(c *commandFsMetaLoad, buf *bytes.Buffer, client filer_pb.SeaweedFilerClient) (dirCount, fileCount uint64, err error) {
-	return c.loadEntries(buf, client, "", 4, false, io.Discard)
+	return c.loadEntries(buf, client, "", 4, false, false, io.Discard)
 }
 
 func TestFsMetaLoadCreatesAllEntries(t *testing.T) {
@@ -244,4 +244,58 @@ func writeCorruptTail(buf *bytes.Buffer) {
 	util.Uint32toBytes(sizeBuf, 100)
 	buf.Write(sizeBuf)
 	buf.Write([]byte{1, 2, 3})
+}
+
+// TestFsMetaLoadRemoteOnly: a file the remote mount holds in full is loaded
+// without the chunks of the cluster it was saved from; one written since its
+// sync, or on no remote, keeps the only data it names.
+func TestFsMetaLoadRemoteOnly(t *testing.T) {
+	const mtime = 1786096669
+	chunks := []*filer_pb.FileChunk{{FileId: "5,010a3f62d07a", Size: 9}}
+	entry := func(name string, remote *filer_pb.RemoteEntry) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: 9}, Chunks: chunks, RemoteEntry: remote}
+	}
+	var dump bytes.Buffer
+	for _, e := range []*filer_pb.Entry{
+		entry("synced", &filer_pb.RemoteEntry{RemoteSize: 9, LastLocalSyncTsNs: mtime*1e9 + 1}),
+		entry("dirty", &filer_pb.RemoteEntry{RemoteSize: 9, LastLocalSyncTsNs: mtime*1e9 - 1}),
+		entry("local", nil),
+	} {
+		data, err := proto.Marshal(&filer_pb.FullEntry{Dir: "/buckets/b", Entry: e})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sizeBuf := make([]byte, 4)
+		util.Uint32toBytes(sizeBuf, uint32(len(data)))
+		dump.Write(sizeBuf)
+		dump.Write(data)
+	}
+	for _, tc := range []struct {
+		remoteOnly bool
+		want       map[string]int
+	}{
+		{remoteOnly: false, want: map[string]int{"synced": 1, "dirty": 1, "local": 1}},
+		{remoteOnly: true, want: map[string]int{"synced": 0, "dirty": 1, "local": 1}},
+	} {
+		var mu sync.Mutex
+		got := map[string]*filer_pb.Entry{}
+		client := &stubMetaLoadClient{createEntry: func(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+			mu.Lock()
+			got[req.Entry.Name] = req.Entry
+			mu.Unlock()
+			return &filer_pb.CreateEntryResponse{}, nil
+		}}
+		c := &commandFsMetaLoad{}
+		if _, _, err := c.loadEntries(bytes.NewReader(dump.Bytes()), client, "", 1, false, tc.remoteOnly, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		for name, n := range tc.want {
+			if e := got[name]; e == nil || len(e.Chunks) != n {
+				t.Errorf("remoteOnly=%v: %s loaded as %v, want %d chunks", tc.remoteOnly, name, e, n)
+			}
+		}
+		if e := got["synced"]; tc.remoteOnly && (e.RemoteEntry.LastLocalSyncTsNs != 0 || e.Attributes.FileSize != 9) {
+			t.Errorf("synced loaded as %v, want it remote-only with its size", e)
+		}
+	}
 }
