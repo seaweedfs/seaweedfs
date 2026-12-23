@@ -409,6 +409,20 @@ func TestS3BucketAdoptRemovesOldRulesFromCurrentConf(t *testing.T) {
 	require.ErrorContains(t, err, "moved /mydata => /buckets/mydata, but its old path rules /mydata/ /mydata/logs/ are left, run the command again to remove them: ")
 }
 
+func TestS3BucketAdoptKeepsOldRulesChangedAfterTheCopy(t *testing.T) {
+	s := newBucketAdoptTestFilerServer(t,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol"},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Ttl: "7d"},
+	)
+	s.onRename = func() error {
+		s.saveRule(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Ttl: "30d"})
+		return nil
+	}
+	_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+	require.EqualError(t, err, "moved /mydata => /buckets/mydata, but its old path rules /mydata/logs/ changed since they were copied under /buckets/mydata/ and are left: compare them with fs.configure and remove them with -delete")
+	assert.Equal(t, "/buckets/mydata/ /buckets/mydata/logs/ /mydata/logs/", s.ruleText())
+}
+
 func TestS3BucketAdoptReportsSettingsFromRulesAbove(t *testing.T) {
 	s := newBucketAdoptTestFilerServer(t,
 		&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/", Ttl: "7d", VolumeGrowthCount: 2},

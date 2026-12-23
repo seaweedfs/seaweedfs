@@ -151,6 +151,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 	bucketRule.Collection = util.Nvl(*collection, bucketRule.Collection, conf.Collection)
 
 	var oldPrefixes []string
+	planned := make(map[string]*filer_pb.FilerConf_PathConf)
 	var newRules []*filer_pb.FilerConf_PathConf
 	for _, rule := range fc.ToProto().Locations {
 		if rule.LocationPrefix == string(source) {
@@ -160,6 +161,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 			continue
 		}
 		oldPrefixes = append(oldPrefixes, rule.LocationPrefix)
+		planned[rule.LocationPrefix] = filer.ClonePathConf(rule)
 		if rule.LocationPrefix == oldPrefix {
 			continue
 		}
@@ -306,13 +308,22 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		return err
 	}
 	if len(oldPrefixes) > 0 {
+		var changed []string
 		if err = updateFilerConf(commandEnv, func(fc *filer.FilerConf) error {
+			changed = nil
 			for _, prefix := range oldPrefixes {
-				fc.DeleteLocationConf(prefix)
+				if current, found := fc.GetLocationConf(prefix); found && !proto.Equal(current, planned[prefix]) {
+					changed = append(changed, prefix)
+				} else {
+					fc.DeleteLocationConf(prefix)
+				}
 			}
 			return nil
 		}); err != nil {
 			return fmt.Errorf("moved %s => %s, but its old path rules %s are left, run the command again to remove them: %w", source, target, strings.Join(oldPrefixes, " "), err)
+		}
+		if len(changed) > 0 {
+			return fmt.Errorf("moved %s => %s, but its old path rules %s changed since they were copied under %s and are left: compare them with fs.configure and remove them with -delete", source, target, strings.Join(changed, " "), newPrefix)
 		}
 	}
 
