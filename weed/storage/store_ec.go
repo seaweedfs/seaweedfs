@@ -319,15 +319,20 @@ func (s *Store) MountEcShards(collection string, vid needle.VolumeId, shardId er
 		return fmt.Errorf("ec volume %d on disk %d is quarantined after IO errors, shard %d not announced", vid, diskId, shardId)
 	}
 
-	// Apply the orchestrator-supplied source disk type so the EC
-	// volume reports under it instead of the location's. Empty means
-	// "fall back to location's disk type" (#9423).
+	// The volume is already visible to heartbeats. Apply the source disk
+	// type and snapshot the shard metadata under the same lock, but don't
+	// hold it while sending the notification.
+	location := s.Locations[diskId]
+	location.ecVolumesLock.Lock()
 	if sourceDiskType != "" {
 		ecVolume.SetDiskType(types.ToDiskType(sourceDiskType))
 	}
+	diskType := ecVolume.DiskType()
+	shardSize := ecVolume.ShardSize()
+	location.ecVolumesLock.Unlock()
 
 	si := erasure_coding.NewShardsInfo()
-	si.Set(erasure_coding.NewShardInfo(shardId, erasure_coding.ShardSize(ecVolume.ShardSize())))
+	si.Set(erasure_coding.NewShardInfo(shardId, erasure_coding.ShardSize(shardSize)))
 	// Same counts the full EC heartbeat carries, so a volume the master first
 	// learns of here does not read 0 files until the next full heartbeat.
 	fileCount, deleteCount := ecVolume.FileAndDeleteCount()
@@ -336,7 +341,7 @@ func (s *Store) MountEcShards(collection string, vid needle.VolumeId, shardId er
 		Collection:  collection,
 		EcIndexBits: uint32(si.Bitmap()),
 		ShardSizes:  si.SizesInt64(),
-		DiskType:    string(ecVolume.DiskType()),
+		DiskType:    string(diskType),
 		ExpireAtSec: ecVolume.ExpireAtSec,
 		DiskId:      uint32(diskId),
 		FileCount:   fileCount,

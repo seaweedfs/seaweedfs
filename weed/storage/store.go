@@ -964,7 +964,9 @@ func (s *Store) deleteExpiredEcVolumes() (ecShards, deleted []*master_pb.VolumeE
 
 		// Delete expired volumes
 		for _, ev := range toDeleteEvs {
+			location.ecVolumesLock.RLock()
 			messages := ev.ToVolumeEcShardInformationMessage(uint32(diskId))
+			location.ecVolumesLock.RUnlock()
 			// deleteEcVolumeById has its own lock
 			err := location.deleteEcVolumeById(ev.VolumeId)
 			if err != nil {
@@ -989,7 +991,9 @@ func (s *Store) deleteExpiredEcVolumes() (ecShards, deleted []*master_pb.VolumeE
 				ev.MarkIoQuarantined()
 				glog.Warningf("ec volume %d quarantined after %d consecutive IO errors: %v",
 					ev.VolumeId, ioCount, ioErr)
+				location.ecVolumesLock.RLock()
 				deleted = append(deleted, ev.ToVolumeEcShardInformationMessage(uint32(diskId))...)
+				location.ecVolumesLock.RUnlock()
 			}
 		}
 	}
