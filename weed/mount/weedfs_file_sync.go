@@ -435,6 +435,10 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 			}
 		}()
 		if fh.isDeleted || fileFullPath != only.path {
+			if publication.mayStore {
+				// an attempt before may have stored the cut at the name
+				return fmt.Errorf("fh flush %s: the file left %s after a send whose answer was lost: %w", fileFullPath, only.path, filer_pb.ErrPreconditionFailed)
+			}
 			return errNameLost
 		}
 	}

@@ -322,6 +322,22 @@ func TestTruncateOfALostNameWhoseAnswerWasLost(t *testing.T) {
 	if !fh.dirtyMetadata {
 		t.Fatal("the handle dropped a cut the filer may have stored")
 	}
+
+	// The rename comes between the flush's attempts.
+	r = newLostNameRun(t)
+	fh = r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+	r.fake.afterCreate = func() error { return status.Error(codes.Internal, "the answer was lost") }
+	sleep := metadataFlushSleep
+	t.Cleanup(func() { metadataFlushSleep = sleep })
+	metadataFlushSleep = func(context.Context, time.Duration) {
+		metadataFlushSleep = func(context.Context, time.Duration) {}
+		r.rename("tmp", "final", 77)
+	}
+	r.truncate(1, 0, fuse.EIO)
+	if !fh.dirtyMetadata {
+		t.Fatal("the handle dropped a cut the filer may have stored before the rename")
+	}
+	wantStored(t, r.fake, "final", 0, 0)
 }
 
 // writeUnstored leaves the handle with one more chunk and not flushed.
