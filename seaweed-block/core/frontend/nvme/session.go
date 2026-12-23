@@ -132,6 +132,10 @@ type Session struct {
 	// prior R2T data collection window. rxLoop-local; no mutex.
 	pendingCapsules []*Request
 
+	// outstanding counts the commands received and not answered yet, those in
+	// pendingCapsules included.
+	outstanding atomic.Int32
+
 	closed atomic.Bool
 }
 
@@ -169,6 +173,11 @@ func (s *Session) serve(ctx context.Context) error {
 	}()
 
 	rxErr := s.rxLoop(ctx)
+	if rxErr != nil && !errors.Is(rxErr, errDisconnect) {
+		// The connection cannot be used any more. Commands may still wait for
+		// the socket, and a host that does not read would keep them there.
+		_ = s.conn.Close()
+	}
 
 	// The old transport is gone. Unacknowledged commands held by pre-copy
 	// must stop waiting before we join them; they cannot complete this path.
@@ -245,7 +254,7 @@ func (s *Session) rxLoop(ctx context.Context) error {
 		}
 		switch ch.Type {
 		case pduCapsuleCmd:
-			req, err := s.parseCapsule()
+			req, err := s.receiveCommand()
 			if err != nil {
 				return fmt.Errorf("capsule: %w", err)
 			}
@@ -258,6 +267,20 @@ func (s *Session) rxLoop(ctx context.Context) error {
 			return fmt.Errorf("unsupported PDU type 0x%x", ch.Type)
 		}
 	}
+}
+
+// maxOutstandingCommands is twice the queue size that the target reports (MQES
+// and MAXCMD), as in the Linux target. A host may send a command as soon as it
+// has an answer, which can be before writeResponse has counted that answer.
+const maxOutstandingCommands = 128
+
+// receiveCommand reads a capsule. It is an error that ends the connection if the
+// host has more commands outstanding than its queue can hold: each keeps memory.
+func (s *Session) receiveCommand() (*Request, error) {
+	if s.outstanding.Add(1) > maxOutstandingCommands {
+		return nil, fmt.Errorf("the host has more than %d commands outstanding", maxOutstandingCommands)
+	}
+	return s.parseCapsule()
 }
 
 func (s *Session) parseCapsule() (*Request, error) {
@@ -427,7 +450,7 @@ func (s *Session) recvH2CData(totalBytes uint32) ([]byte, error) {
 // during H2CData collection, appends it to pendingCapsules for
 // rxLoop to dispatch after collectR2TData returns.
 func (s *Session) bufferInterleaved() error {
-	req, err := s.parseCapsule()
+	req, err := s.receiveCommand()
 	if err != nil {
 		return err
 	}
@@ -540,6 +563,7 @@ func (s *Session) writeResponse(resp *response) error {
 		}
 		return err
 	}
+	defer s.outstanding.Add(-1)
 
 	if s.flowCtlOff {
 		resp.resp.SQHD = 0xFFFF
@@ -715,6 +739,9 @@ func (s *Session) handleAdminConnect(req *Request, cd *ConnectData, qid, queueSi
 	// do not call. Store unit matches V2 (uint32 round-trip; QA
 	// constraint #2 keeps this store-only, no timer).
 	ctrl.setKATO(req.capsule.D12)
+	if ana := s.handler.ANAProvider(); ana != nil {
+		ctrl.tellANA(ana)
+	}
 	s.connected.Store(true)
 	if s.target != nil {
 		s.target.stats.adminConnects.Add(1)

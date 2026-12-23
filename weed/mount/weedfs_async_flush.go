@@ -82,7 +82,9 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 			// the old path would re-insert a stale entry into the meta
 			// cache, breaking git's lock file protocol. An unpublished
 			// create has no stored entry to go stale: its flush creates the
-			// entry only if the name is free, or is refused and retained.
+			// entry only if the name is free, or is refused and retained. A
+			// file the kernel has forgotten had the name last: its flush is
+			// refused as well when another file is there by now.
 			// A hard-linked file goes on under a name its inode still has.
 			// It can live on under one not known here as well: its flush is
 			// then refused and retained, too.
@@ -132,12 +134,13 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 }
 
 // savedPathOwned reports whether a deferred flush may publish at the handle's
-// saved path: the path maps to its inode, or the handle followed a rename there
-// while its inode lost its name, as when another inode keeps the new name (see
+// saved path: the path maps to its inode, or to none as the kernel has
+// forgotten the file, or the handle followed a rename there while its inode
+// lost its name, as when another inode keeps the new name (see
 // dropVacatedName). The publication's condition on the handle's base then
 // tells the file there from another.
 func (wfs *WFS) savedPathOwned(fh *FileHandle, savedPath util.FullPath) bool {
-	if inode, found := wfs.inodeToPath.GetInode(savedPath); found && inode == fh.inode {
+	if inode, found := wfs.inodeToPath.GetInode(savedPath); found && inode == fh.inode || !found && !wfs.inodeToPath.HasInode(fh.inode) {
 		return true
 	}
 	fhActiveLock := wfs.fhLockTable.AcquireLock("savedPathOwned", fh.fh, util.SharedLock)

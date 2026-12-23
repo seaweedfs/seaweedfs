@@ -10,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 // routeTestServer builds a filer whose ring holds the given snapshots, newest
@@ -131,7 +132,7 @@ func TestForwardToWriteOwnerSurfacesARefusalOnceOwned(t *testing.T) {
 		ring.SetSnapshot([]pb.ServerAddress{"f2:8888"}, 2)
 		return notWriteOwnerError(key, "f2:8888")
 	})
-	if !handled || !isNotWriteOwner(err) {
+	if !handled || !filer_pb.IsNotWriteOwner(err) {
 		t.Fatalf("a refused forward must not fall back to a local apply, got handled=%v err=%v", handled, err)
 	}
 	if len(tried) != 1 {
@@ -175,7 +176,7 @@ func TestForwardToWriteOwnerSurfacesAPersistentRefusal(t *testing.T) {
 		tries++
 		return notWriteOwnerError(key, "f9:8888")
 	})
-	if !handled || !isNotWriteOwner(err) {
+	if !handled || !filer_pb.IsNotWriteOwner(err) {
 		t.Fatalf("a persistent refusal must surface, got handled=%v err=%v", handled, err)
 	}
 	if tries < 2 {

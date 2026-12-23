@@ -937,7 +937,7 @@ func TestObjectTransactionIsMovedRefusedByNonOwner(t *testing.T) {
 			SetExtended: map[string][]byte{"X-Amz-Meta-k": []byte("v")},
 		}},
 	})
-	if !isNotWriteOwner(err) {
+	if !filer_pb.IsNotWriteOwner(err) {
 		t.Fatalf("a forwarded txn on a non-owner must be refused as not the write owner, got err=%v", err)
 	}
 	if _, set := store.entries["/buckets/b/obj"].Extended["X-Amz-Meta-k"]; set {

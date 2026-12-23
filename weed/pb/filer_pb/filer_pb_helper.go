@@ -394,6 +394,24 @@ var (
 	ErrStoreNotShared      = errors.New("store not shared")
 )
 
+// NotWriteOwnerReason marks a routed write refused by a filer whose own ring
+// names another write owner for the key. Nothing was applied.
+const NotWriteOwnerReason = "NOT_WRITE_OWNER"
+
+// IsNotWriteOwner reports whether err is a filer's NOT_WRITE_OWNER refusal.
+func IsNotWriteOwner(err error) bool {
+	st, ok := util.ServerStatus(err)
+	if !ok || st.Code() != codes.Unavailable {
+		return false
+	}
+	for _, d := range st.Details() {
+		if info, ok := d.(*errdetails.ErrorInfo); ok && info.GetReason() == NotWriteOwnerReason {
+			return true
+		}
+	}
+	return false
+}
+
 // FilerErrorToSentinel maps a proto FilerError code to its sentinel error.
 // Returns nil for OK or unknown codes.
 func FilerErrorToSentinel(code FilerError) error {

@@ -249,7 +249,7 @@ func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fi
 }
 
 func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string) (bool, error) {
-	conf := fs.filer.FilerConf
+	conf := fs.filer.FilerConf.Snapshot()
 	if !conf.MatchStorageRule(fullPath).GetWorm() {
 		return false, nil
 	}
@@ -270,7 +270,7 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 // directories a WORM rule can reach are listed, from the store itself: the
 // filer's listing deletes expired entries and the directories they leave empty.
 func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath) (bool, error) {
-	conf := fs.filer.FilerConf
+	conf := fs.filer.FilerConf.Snapshot()
 	if !conf.IntersectsWorm(string(dir)) {
 		return false, nil
 	}

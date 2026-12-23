@@ -15,9 +15,10 @@ import (
 
 // FileStore implements Store using a JSON file
 type FileStore struct {
-	filePath string
-	users    map[string]*User
-	mu       sync.RWMutex
+	filePath      string
+	users         map[string]*User
+	maxBcryptCost int // highest cost among the users' hashes, 0 without any
+	mu            sync.RWMutex
 }
 
 // Store defines the interface for user storage and retrieval
@@ -131,11 +132,22 @@ func (s *FileStore) loadUsers() error {
 		if user.HomeDir != "" {
 			user.HomeDir = path.Clean(user.HomeDir)
 		}
+		if looksLikeBcryptHash(user.Password) && bcryptCost(user.Password) == 0 {
+			glog.Warningf("user %s has a malformed bcrypt hash as password, password logins will fail", user.Username)
+		}
 		s.users[user.Username] = user
 
 	}
+	s.refreshBcryptCostLocked()
 
 	return nil
+}
+
+func (s *FileStore) refreshBcryptCostLocked() {
+	s.maxBcryptCost = 0
+	for _, u := range s.users {
+		s.maxBcryptCost = max(s.maxBcryptCost, bcryptCost(u.Password))
+	}
 }
 
 // usernameUid picks an id in NewUser's range that stays the same across loads
@@ -192,18 +204,23 @@ func (s *FileStore) GetUser(username string) (*User, error) {
 
 // ValidatePassword checks if the password is valid for the user
 func (s *FileStore) ValidatePassword(username string, password []byte) bool {
-	user, err := s.GetUser(username)
-	if err != nil {
-		return false
-	}
+	s.mu.RLock()
+	user, ok := s.users[username]
+	maxCost := s.maxBcryptCost
+	s.mu.RUnlock()
 
-	// An empty stored or supplied password is never a match: a public-key-only
-	// user has no password, and equal-length zero slices would otherwise compare equal.
-	if len(user.Password) == 0 || len(password) == 0 {
+	if len(password) == 0 {
 		return false
 	}
-	// Compare plaintext password using constant time comparison for security
-	return subtle.ConstantTimeCompare([]byte(user.Password), password) == 1
+	if ok && CheckPassword(user.Password, password) {
+		return true
+	}
+	// Once the store has bcrypt hashes, a failed login that did not run bcrypt
+	// (unknown, key-only or plaintext user) must not stand out by being faster.
+	if maxCost > 0 && (!ok || bcryptCost(user.Password) == 0) {
+		dummyBcryptCompare(maxCost, password)
+	}
+	return false
 }
 
 // ValidatePublicKey checks if the public key is valid for the user
@@ -252,6 +269,7 @@ func (s *FileStore) GetUserPermissions(username string, path string) []string {
 func (s *FileStore) SaveUser(user *User) error {
 	s.mu.Lock()
 	s.users[user.Username] = user
+	s.refreshBcryptCostLocked()
 	s.mu.Unlock()
 
 	return s.saveUsers()
@@ -267,6 +285,7 @@ func (s *FileStore) DeleteUser(username string) error {
 	}
 
 	delete(s.users, username)
+	s.refreshBcryptCostLocked()
 	s.mu.Unlock()
 
 	return s.saveUsers()
@@ -283,34 +302,6 @@ func (s *FileStore) ListUsers() ([]string, error) {
 	}
 
 	return usernames, nil
-}
-
-// CreateUser creates a new user with the given username and password
-func (s *FileStore) CreateUser(username, password string) (*User, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Check if user already exists
-	if _, exists := s.users[username]; exists {
-		return nil, fmt.Errorf("user already exists: %s", username)
-	}
-
-	// Create new user
-	user := NewUser(username)
-
-	// Store plaintext password
-	user.Password = password
-
-	// Add default permissions
-	user.Permissions[user.HomeDir] = []string{"all"}
-
-	// Save the user
-	s.users[username] = user
-	if err := s.saveUsers(); err != nil {
-		return nil, err
-	}
-
-	return user, nil
 }
 
 // Reload reloads users from the file, useful for HUP signal handling

@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -351,24 +352,30 @@ func (vs *VolumeServer) releaseUploadSlot(charged int64) {
 //
 // This function orchestrates the complete GET/HEAD request handling workflow:
 // 1. Records read request statistics
-// 2. Applies download concurrency limits with proxy fallback, read JWT checked first
+// 2. Applies memory pressure and download limits with proxy fallback, read JWT checked first
 // 3. Delegates to GetOrHeadHandler for actual file serving (if limits allow)
 //
 // The download limiting logic may handle the request completely (via proxy,
 // timeout, or error), in which case normal file serving is skipped.
 func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request) {
 	stats.ReadRequest()
-	if vs.concurrentDownloadLimit != 0 {
-		// Admission looks the needle up and may refuse the read, so the read
-		// JWT is checked before it: a request without a valid one gets the
-		// 401 GetOrHeadHandler would give it, and learns nothing about the
-		// needle or the download budget. GetOrHeadHandler checks it again,
-		// as it does for HEAD and for a server without a limit.
+	if vs.concurrentDownloadLimit != 0 || mempressure.Enabled() {
+		// Admission looks the needle up and may refuse the read, and memory
+		// pressure may hold it and refuse it, so the read JWT is checked
+		// before either: a request without a valid one gets the 401
+		// GetOrHeadHandler would give it, at once, and learns nothing about
+		// the needle or the download budget. It is checked whenever the
+		// memory monitor runs, not only while it refuses: refusals can start
+		// between this check and the one below. GetOrHeadHandler checks it
+		// again, as it does for HEAD and for a server without either.
 		vid, fid, _, _, _ := parseURLPath(r.URL.Path)
 		if !vs.maybeCheckJwtAuthorization(r, vid, fid, false) {
 			writeJsonError(w, r, http.StatusUnauthorized, errors.New("wrong jwt"))
 			return
 		}
+	}
+	if vs.refuseForMemoryPressure(w, r, "read") {
+		return
 	}
 	if size, ok := vs.downloadSizeToReserve(r); ok {
 		if !vs.reserveDownload(w, r, size) {
@@ -397,11 +404,19 @@ func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request)
 func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Request) {
 	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
 	// An invalid volume id is left to PostHandler, which answers 400.
-	if volumeId, err := needle.NewVolumeId(vid); err == nil {
+	volumeId, vidErr := needle.NewVolumeId(vid)
+	if vidErr == nil {
 		signingKey, previousSigningKey := vs.guard.VerificationKeys(true)
 		if !vs.checkUploadJwt(w, r, vid, fid, signingKey, previousSigningKey) {
 			return
 		}
+	}
+	// After the JWT, so a write without a valid one gets the 401, and before
+	// the write is tracked or charged: a refused write holds nothing.
+	if vs.refuseUploadForMemoryPressure(w, r) {
+		return
+	}
+	if vidErr == nil {
 		pending := vs.trackUpload(volumeId, fid)
 		defer pending.Untrack()
 		r = r.WithContext(storage.ContextWithPendingWrite(r.Context(), pending))
