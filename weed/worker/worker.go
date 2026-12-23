@@ -485,7 +485,11 @@ func (w *Worker) Stop() error {
 	// Best-effort task drain: wait up to 30s for in-flight tasks to finish.
 	// Still done BEFORE ActionStop so getTaskLoad can round-trip through the
 	// manager loop.
-	timeout := time.NewTimer(30 * time.Second)
+	drain := 30 * time.Second
+	if w.config.StopTimeout > 0 {
+		drain = w.config.StopTimeout
+	}
+	timeout := time.NewTimer(drain)
 	defer timeout.Stop()
 out:
 	for w.getTaskLoad() > 0 {
