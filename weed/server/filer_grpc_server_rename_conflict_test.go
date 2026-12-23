@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -712,6 +715,47 @@ func TestStreamRenameWhoseClientCanceledIsRolledBack(t *testing.T) {
 	}
 	if _, err := store.renameTestStore.FindEntry(context.Background(), "/ckpt/.tmpC"); err != nil {
 		t.Fatalf("source after the canceled rename: %v", err)
+	}
+}
+
+// A directory rename whose scoped token expires before its responses are
+// sent is rolled back, as it is when they go out at once.
+func TestStreamRenameWhoseTokenExpiredIsRolledBack(t *testing.T) {
+	store := newRenameTestStore()
+	fs, scope := newScopeRetentionServer(t, store)
+	txn := &txnRenameStore{renameTestStore: store}
+	fs.filer = newRenameTestFiler(t, txn)
+	store.entries["/"] = newDirectoryEntry("/", 1)
+	store.entries[aliceWS] = newDirectoryEntry(aliceWS, 2)
+	store.entries[aliceWS+"/dir"] = newDirectoryEntry(aliceWS+"/dir", 3)
+	store.entries[aliceWS+"/dir/f"] = fileEntryWithChunk(aliceWS+"/dir/f", 4, "1,0a01")
+	swapNotificationQueue(t, &captureQueue{})
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+		"authorization", "Bearer "+scopedToken("rename-expiry", time.Hour, []string{aliceWS}, nil),
+	))
+	raw := &scopedWormRenameStream{ctx: ctx, req: &filer_pb.StreamRenameEntryRequest{
+		OldDirectory: aliceWS, OldName: "dir", NewDirectory: aliceWS, NewName: "moved",
+	}}
+
+	err := scope.stream(nil, raw, &grpc.StreamServerInfo{
+		FullMethod: filer_pb.SeaweedFiler_StreamRenameEntry_FullMethodName,
+	}, func(_ any, stream grpc.ServerStream) error {
+		req := &filer_pb.StreamRenameEntryRequest{}
+		if err := stream.RecvMsg(req); err != nil {
+			return err
+		}
+		authority := stream.Context().Value(scopeWriteAuthorityKey{}).(*scopeWriteAuthority)
+		authority.sc.exp = time.Now().Add(-authority.sc.leeway - time.Second)
+		return fs.StreamRenameEntry(req, &grpc.GenericServerStream[filer_pb.StreamRenameEntryRequest, filer_pb.StreamRenameEntryResponse]{ServerStream: stream})
+	})
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("StreamRenameEntry = %v, want Unauthenticated", err)
+	}
+	if got := txn.commitCount(); got != 0 {
+		t.Fatalf("commits = %d, want the rename rolled back", got)
+	}
+	if _, err := store.FindEntry(context.Background(), util.FullPath(aliceWS+"/dir/f")); err != nil {
+		t.Fatalf("source after the refused rename: %v", err)
 	}
 }
 

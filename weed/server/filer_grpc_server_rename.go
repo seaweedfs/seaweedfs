@@ -476,10 +476,14 @@ type renameResponseBuffer struct {
 }
 
 // Send keeps resp for after the commit. It fails as the stream would once the
-// client has gone away, so a rename whose client canceled is rolled back, as
-// it is when the responses go out at once, instead of committed unseen.
+// client has gone away or its scoped token has expired, so such a rename is
+// rolled back, as it is when the responses go out at once, instead of
+// committed unseen.
 func (b *renameResponseBuffer) Send(resp *filer_pb.StreamRenameEntryResponse) error {
 	if err := b.Context().Err(); err != nil {
+		return err
+	}
+	if err := checkScopeExpiry(b.Context()); err != nil {
 		return err
 	}
 	b.held = append(b.held, resp)
