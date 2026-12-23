@@ -90,7 +90,6 @@ func streamChunksPrefetched(
 
 			pr, pw := io.Pipe()
 			urlStrings := fileId2Url[chunkView.FileId]
-			jwt := jwtFunc(chunkView.FileId)
 
 			result := &chunkPipeResult{
 				chunkView:  chunkView,
@@ -100,12 +99,12 @@ func streamChunksPrefetched(
 			}
 
 			// Launch fetch goroutine
-			go func(cv *ChunkView, urls []string, jwt string, pw *io.PipeWriter, res *chunkPipeResult, refresh util_http.RefreshUrlsFunc) {
+			go func(cv *ChunkView, urls []string, pw *io.PipeWriter, res *chunkPipeResult, refresh util_http.RefreshUrlsFunc) {
 				defer func() { <-sem }() // release semaphore
 				defer close(res.done)
 
 				written, err := retriedStreamFetchChunkData(
-					localCtx, pw, urls, jwt,
+					localCtx, pw, urls, func() string { return jwtFunc(cv.FileId) },
 					cv.CipherKey, cv.IsGzipped, cv.IsFullChunk(),
 					cv.OffsetInChunk, int(cv.ViewSize), refresh,
 				)
@@ -117,7 +116,7 @@ func streamChunksPrefetched(
 				} else {
 					pw.Close()
 				}
-			}(chunkView, urlStrings, jwt, pw, result, refreshUrls(localCtx, invalidator, masterClient.GetLookupFileIdFunction(), chunkView.FileId))
+			}(chunkView, urlStrings, pw, result, refreshUrls(localCtx, invalidator, masterClient.GetLookupFileIdFunction(), chunkView.FileId))
 
 			// Send result to consumer (blocks if channel full, back-pressuring producer)
 			select {
@@ -245,9 +244,8 @@ func retryWithCacheInvalidation(
 ) error {
 	invalidator, _ := masterClient.(CacheInvalidator)
 	return retryFetchWithFreshLocations(ctx, invalidator, masterClient.GetLookupFileIdFunction(), chunkView.FileId, oldUrlStrings, originalErr, func(newUrls []string) error {
-		jwt := jwtFunc(chunkView.FileId)
 		_, err := retriedStreamFetchChunkData(
-			ctx, writer, newUrls, jwt,
+			ctx, writer, newUrls, func() string { return jwtFunc(chunkView.FileId) },
 			chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(),
 			chunkView.OffsetInChunk, int(chunkView.ViewSize), nil,
 		)

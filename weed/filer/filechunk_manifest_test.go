@@ -799,7 +799,7 @@ func TestRetriedStreamFetchChunkDataReportsWriteError(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	written, err := retriedStreamFetchChunkData(context.Background(), &failOnWrite{}, []string{srv.URL + "/5,abc"}, "", nil, false, true, 0, 0, nil)
+	written, err := retriedStreamFetchChunkData(context.Background(), &failOnWrite{}, []string{srv.URL + "/5,abc"}, func() string { return "" }, nil, false, true, 0, 0, nil)
 	assert.Error(t, err)
 	assert.Zero(t, written)
 }
@@ -1098,5 +1098,46 @@ func TestFetchWholeChunkWithinBudgetRefreshesBeforeWaiting(t *testing.T) {
 	require.NoError(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup.lookup, "5,abc", nil, false, &countingInvalidator{}, nil))
 	assert.Less(t, time.Since(start), time.Second)
 	assert.Equal(t, int32(1), staleCalls.Load())
+	assert.Equal(t, manifestBytes, bytesBuffer.Bytes())
+}
+
+// Under a budget every request asks for the read token again, so a wait that
+// outlasts a token's life does not end in a rejected credential.
+func TestFetchWholeChunkWithinBudgetSelectsTokenPerRequest(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 30*time.Second)
+	var issued atomic.Int32
+	security.SetVolumeReadTokenProvider(func(ctx context.Context, fileId string) string {
+		return "tok-" + strconv.Itoa(int(issued.Add(1)))
+	})
+	t.Cleanup(func() { security.SetVolumeReadTokenProvider(nil) })
+	manifestBytes, err := proto.Marshal(&filer_pb.FileChunkManifest{
+		Chunks: []*filer_pb.FileChunk{{FileId: "100,abc", Offset: 0, Size: 8}},
+	})
+	require.NoError(t, err)
+	var calls atomic.Int32
+	seen := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		seen <- auth
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		if auth != security.BearerPrefix+"tok-"+strconv.Itoa(int(issued.Load())) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(manifestBytes)))
+		w.Write(manifestBytes)
+	}))
+	t.Cleanup(srv.Close)
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{srv.URL + "/5,abc"}, nil
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	require.NoError(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, nil, nil))
+	assert.Equal(t, security.BearerPrefix+"tok-1", <-seen)
+	assert.Equal(t, security.BearerPrefix+"tok-2", <-seen)
 	assert.Equal(t, manifestBytes, bytesBuffer.Bytes())
 }
