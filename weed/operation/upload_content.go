@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"os"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
@@ -247,6 +248,8 @@ type Uploader struct {
 	fastUploadHosts sync.Map // host:port → fastHostMark
 }
 
+var protoExpectContinue = os.Getenv("WEED_PROTO_EXPECT") != ""
+
 func NewUploader() (*Uploader, error) {
 	once.Do(func() {
 		// With Dial context
@@ -256,6 +259,9 @@ func NewUploader() (*Uploader, error) {
 			uploaderErr = fmt.Errorf("error initializing the loader: %s", uploaderErr)
 		}
 		if httpClient != nil {
+			if protoExpectContinue {
+				httpClient.Transport.ExpectContinueTimeout = 30 * time.Second
+			}
 			uploader = newUploader(httpClient)
 		}
 	})
@@ -813,6 +819,9 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	req.ContentLength = bodySize
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(newBody()), nil }
 	req.Header.Set("Content-Type", content_type)
+	if protoExpectContinue && len(data) >= 1<<20 {
+		req.Header.Set("Expect", "100-continue")
+	}
 	for k, v := range option.PairMap {
 		req.Header.Set(k, v)
 	}
