@@ -1805,15 +1805,12 @@ func (wfs *WFS) followSurvivingLink(fh *FileHandle, owner uint64, removed util.F
 // holdsHardLinkAt reports whether the inode at path has an open handle on the
 // hard-linked file hardLinkId names.
 func (wfs *WFS) holdsHardLinkAt(path util.FullPath, hardLinkId []byte) bool {
-	if len(hardLinkId) == 0 {
-		return false
-	}
 	inode, found := wfs.inodeToPath.GetInode(path)
 	if !found {
 		return false
 	}
 	fh, open := wfs.fhMap.FindFileHandle(inode)
-	return open && bytes.Equal(fh.baseEntry.Load().GetHardLinkId(), hardLinkId)
+	return open && fh.holdsHardLink(hardLinkId)
 }
 
 // releaseDeletedName takes path off an inode whose open handle is marked

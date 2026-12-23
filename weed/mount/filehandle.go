@@ -643,6 +643,12 @@ func (fh *FileHandle) holdsFileOf(inv meta_cache.EntryInvalidation) bool {
 	return eventInode != 0 && !heldHardLink && heldInode == eventInode && heldCrtime == inv.Crtime && heldCrtime != 0
 }
 
+// holdsHardLink reports whether the handle holds the hard-linked file the link
+// record names.
+func (fh *FileHandle) holdsHardLink(hardLinkId []byte) bool {
+	return len(hardLinkId) > 0 && bytes.Equal(fh.baseEntry.Load().GetHardLinkId(), hardLinkId)
+}
+
 // holdsLaterFileThan reports whether the event is about an earlier file of
 // the name than the one the handle holds: another file, created before it.
 func (fh *FileHandle) holdsLaterFileThan(inv meta_cache.EntryInvalidation) bool {

@@ -158,24 +158,25 @@ func TestPeerRenameOntoUnpublishedCreateDoesNotMarkItDeleted(t *testing.T) {
 }
 
 // Another mount renames /dir/other over /dir/file, which is open here with the
-// attributes held. The renamed file may be open by its old name as well.
-func peerRenameOntoOpenFile(t *testing.T, held, renamed *filer_pb.FuseAttributes, sourceOpen bool) (*WFS, *FileHandle) {
+// attributes held. The renamed file may be open by its old name as well. With
+// link, both are the hard link of that id.
+func peerRenameOntoOpenFile(t *testing.T, held, renamed *filer_pb.FuseAttributes, sourceOpen bool, link ...byte) (*WFS, *FileHandle) {
 	t.Helper()
 	wfs := newInvalidateTestWFS(t)
 	target := wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 42, true)
 	source := wfs.inodeToPath.Lookup("/dir/other", 2, false, false, 43, true)
 	if sourceOpen {
-		wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: proto.Clone(renamed).(*filer_pb.FuseAttributes)}, 0, 0)
+		wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: proto.Clone(renamed).(*filer_pb.FuseAttributes), HardLinkId: link}, 0, 0)
 	}
-	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, target, &filer_pb.Entry{Name: "file", Attributes: held}, 0, 0)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, target, &filer_pb.Entry{Name: "file", Attributes: held, HardLinkId: link}, 0, 0)
 	fh.RememberPath("/dir/file")
 	fh.dirtyMetadata = true
 	applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{
 		Directory: "/dir",
 		TsNs:      1500,
 		EventNotification: &filer_pb.EventNotification{
-			OldEntry:      &filer_pb.Entry{Name: "other", Attributes: renamed},
-			NewEntry:      &filer_pb.Entry{Name: "file", Attributes: renamed},
+			OldEntry:      &filer_pb.Entry{Name: "other", Attributes: renamed, HardLinkId: link},
+			NewEntry:      &filer_pb.Entry{Name: "file", Attributes: renamed, HardLinkId: link},
 			NewParentPath: "/dir",
 		},
 	})
@@ -202,6 +203,16 @@ func TestPeerRenameOntoANameOpenedSince(t *testing.T) {
 				t.Fatalf("the vacated /dir/other still goes by inode %d", inode)
 			}
 		})
+	}
+}
+
+// As for a hard link, which has no inode number to go by.
+func TestPeerRenameOfAHardLinkOntoANameOpenedSince(t *testing.T) {
+	for _, sourceOpen := range []bool{false, true} {
+		attributes := &filer_pb.FuseAttributes{Inode: 43, Crtime: 2}
+		if _, fh := peerRenameOntoOpenFile(t, attributes, attributes, sourceOpen, 1); fh.isDeleted {
+			t.Errorf("source open %v: the handle of the renamed file was marked deleted: its writes are dropped", sourceOpen)
+		}
 	}
 }
 

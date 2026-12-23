@@ -798,7 +798,7 @@ func (wfs *WFS) markHandleReplaced(inode uint64, rename meta_cache.EntryInvalida
 		fh.nameTaken = true
 		return
 	}
-	if fh.holdsFileOf(rename) {
+	if fh.holdsFileOf(rename) || fh.holdsHardLink(rename.HardLinkId) {
 		return
 	}
 	fh.isDeleted = true
