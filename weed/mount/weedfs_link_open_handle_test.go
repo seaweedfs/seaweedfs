@@ -430,6 +430,48 @@ func TestLinkOfAFileChangedOnceStored(t *testing.T) {
 	}
 }
 
+// answerLostFiler stores the link's first update of its source and loses the
+// answer, so the retried send finds the update already there.
+type answerLostFiler struct {
+	*hardLinkFiler
+	lost bool
+}
+
+func (s *answerLostFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	resp, err := s.hardLinkFiler.UpdateEntry(ctx, r)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil && !s.lost && len(r.Entry.HardLinkId) > 0 {
+		s.lost = true
+		return nil, status.Error(codes.Unavailable, "connection reset")
+	}
+	return resp, err
+}
+
+// A link of a file stored here whose source update was stored but not
+// answered counts the new name once.
+func TestLinkWhoseSourceUpdateAnswerWasLost(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.FilerMountRootPath = "/"
+	fake := &answerLostFiler{hardLinkFiler: &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}}
+	startFakeFiler(t, wfs, fake)
+	fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
+	out := &fuse.EntryOut{}
+	if code := wfs.Link(make(chan struct{}), in, "final", out); code != fuse.OK {
+		t.Fatalf("link: %v", code)
+	}
+	if !fake.lost {
+		t.Fatal("no update answer was lost")
+	}
+	wantStored(t, fake.hardLinkFiler, "tmp", 0, 2)
+	wantStored(t, fake.hardLinkFiler, "final", 0, 2)
+	if out.Nlink != 2 {
+		t.Fatalf("link reported %d links, want 2", out.Nlink)
+	}
+}
+
 // On a writeback mount the close of a new file leaves its flush to the last
 // release, which may come while a link stores the file. When the link cannot,
 // the release still queues that flush: the close has returned success. That

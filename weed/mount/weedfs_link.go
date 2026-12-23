@@ -246,31 +246,40 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		}
 		if err = update(); errors.Is(err, filer_pb.ErrPreconditionFailed) {
 			// link under the id the file has by now
-			stored, _, _, getErr := filer_pb.GetEntry(ctx, wfs, oldEntryPath)
+			stored, storedTsNs, _, getErr := filer_pb.GetEntry(ctx, wfs, oldEntryPath)
 			if published != 0 && getErr == nil && stored.GetAttributes().GetInode() != published {
 				return fuse.ENOENT
 			}
 			if getErr == nil && stored != nil && (len(stored.HardLinkId) > 0 || published != 0) && stored.Attributes != nil {
-				if published != 0 {
-					updateOldEntryRequest.Condition = ifEntryEqual(stored)
-				}
-				// a rollback puts back what the file has now
-				origHardLinkId, origHardLinkCounter = stored.HardLinkId, stored.HardLinkCounter
-				if len(stored.HardLinkId) > 0 {
-					glog.V(1).Infof("Link: %s is hard link %x already, not %x", oldEntryPath, stored.HardLinkId, oldEntry.HardLinkId)
-				} else {
-					// changed since it was read, and still not linked
-					stored.HardLinkId, stored.HardLinkCounter = oldEntry.HardLinkId, 1
+				// a send whose answer was lost stored this update, and its retry was refused over it
+				replayed := bytes.Equal(stored.HardLinkId, oldEntry.HardLinkId) &&
+					stored.Attributes.Ctime == linkNow.Unix() && stored.Attributes.CtimeNs == int32(linkNow.Nanosecond())
+				if !replayed {
+					if published != 0 {
+						updateOldEntryRequest.Condition = ifEntryEqual(stored)
+					}
+					// a rollback puts back what the file has now
+					origHardLinkId, origHardLinkCounter = stored.HardLinkId, stored.HardLinkCounter
+					if len(stored.HardLinkId) > 0 {
+						glog.V(1).Infof("Link: %s is hard link %x already, not %x", oldEntryPath, stored.HardLinkId, oldEntry.HardLinkId)
+					} else {
+						// changed since it was read, and still not linked
+						stored.HardLinkId, stored.HardLinkCounter = oldEntry.HardLinkId, 1
+					}
+					stored.HardLinkCounter++
+					stored.Attributes.Ctime, stored.Attributes.CtimeNs = linkNow.Unix(), int32(linkNow.Nanosecond())
 				}
 				// both writes carry the file as stored now, not as first read
 				oldEntry = stored
-				oldEntry.HardLinkCounter++
-				oldEntry.Attributes.Ctime, oldEntry.Attributes.CtimeNs = linkNow.Unix(), int32(linkNow.Nanosecond())
 				updateOldEntryRequest.Entry = oldEntry
 				request.Entry.Attributes, request.Entry.Chunks, request.Entry.Extended = oldEntry.Attributes, oldEntry.GetChunks(), oldEntry.Extended
 				request.Entry.Content, request.Entry.RemoteEntry = oldEntry.Content, oldEntry.RemoteEntry
 				request.Entry.HardLinkId, request.Entry.HardLinkCounter = oldEntry.HardLinkId, oldEntry.HardLinkCounter
-				err = update()
+				if replayed {
+					updateResp, err = &filer_pb.UpdateEntryResponse{LogTsNs: storedTsNs}, nil
+				} else {
+					err = update()
+				}
 			}
 		}
 	}
