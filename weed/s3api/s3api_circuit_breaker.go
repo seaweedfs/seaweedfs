@@ -106,9 +106,20 @@ func (cb *CircuitBreaker) loadCircuitBreakerConfig(cfg *s3_pb.S3CircuitBreakerCo
 }
 
 func (cb *CircuitBreaker) Limit(f func(w http.ResponseWriter, r *http.Request), action string) (http.HandlerFunc, Action) {
+	return cb.limitHandler(f, action, action == s3_constants.ACTION_WRITE)
+}
+
+// LimitDelete is Limit for a delete: a write that uploads nothing, so it takes
+// no upload slot and never waits behind the uploads that hold them. The other
+// limits apply to it as to any write.
+func (cb *CircuitBreaker) LimitDelete(f func(w http.ResponseWriter, r *http.Request)) (http.HandlerFunc, Action) {
+	return cb.limitHandler(f, s3_constants.ACTION_WRITE, false)
+}
+
+func (cb *CircuitBreaker) limitHandler(f func(w http.ResponseWriter, r *http.Request), action string, uploads bool) (http.HandlerFunc, Action) {
 	inner := func(w http.ResponseWriter, r *http.Request) {
-		// Apply upload limiting for write actions if configured
-		if action == s3_constants.ACTION_WRITE && cb.uploadLimited() {
+		// Apply upload limiting if configured
+		if uploads && cb.uploadLimited() {
 			charged := cb.uploadCharge(r)
 			if !cb.waitForUploadSlot(w, r, charged) {
 				return

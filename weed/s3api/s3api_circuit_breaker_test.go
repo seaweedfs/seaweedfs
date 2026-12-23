@@ -812,3 +812,68 @@ func TestLimitUploadSlotHandsTheChargeToTheUpload(t *testing.T) {
 		})
 	}
 }
+
+// Deletes upload nothing: with every upload slot taken they go straight to the
+// other limits, while an upload waits. A write count limit of 0 answers for the
+// handlers, which would need a filer, and shows that limit still applies.
+func TestDeletesTakeNoUploadSlot(t *testing.T) {
+	const multiDelete = `<Delete><Object><Key>object</Key></Object></Delete>`
+	for _, tc := range []struct {
+		name, method, target, body string
+		waits                      bool
+	}{
+		{"DeleteObject", http.MethodDelete, "/bucket/object", "", false},
+		{"DeleteMultipleObjects", http.MethodPost, "/bucket?delete=", multiDelete, false},
+		{"AbortMultipartUpload", http.MethodDelete, "/bucket/object?uploadId=1", "", false},
+		{"PutObject", http.MethodPut, "/bucket/object", "x", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a := setupRoutingTestServer(t)
+			s3a.iam.isAuthEnabled = false
+			s3a.option.ConcurrentFileUploadLimit = 1 // and no wait timeout: a queued request stays queued
+			s3a.inFlightDataLimitCond = sync.NewCond(new(sync.Mutex))
+			s3a.inFlightUploads.Store(1)
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("bucket", &BucketConfig{Name: "bucket"})
+			s3a.cb = &CircuitBreaker{
+				Enabled:     true,
+				counters:    make(map[string]*int64),
+				limitations: map[string]int64{s3_constants.Concat(s3_constants.ACTION_WRITE, s3_constants.LimitTypeCount): 0},
+				s3a:         s3a,
+			}
+			router := mux.NewRouter()
+			s3a.registerRouter(router)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req := httptest.NewRequest(tc.method, "http://localhost:8333"+tc.target, strings.NewReader(tc.body)).WithContext(ctx)
+			rec, done := httptest.NewRecorder(), make(chan struct{})
+			go func() {
+				defer close(done)
+				router.ServeHTTP(rec, req)
+			}()
+
+			if tc.waits {
+				select {
+				case <-done:
+					t.Fatalf("answered %d %q without waiting for a slot", rec.Code, rec.Body.String())
+				case <-time.After(200 * time.Millisecond):
+				}
+				cancel()
+				<-done
+				return
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("waited for an upload slot")
+			}
+			if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "SlowDown") {
+				t.Fatalf("got %d %q, want the write count limit's 503 SlowDown", rec.Code, rec.Body.String())
+			}
+			if n := s3a.inFlightUploads.Load(); n != 1 {
+				t.Fatalf("in-flight uploads %d, want 1", n)
+			}
+		})
+	}
+}
