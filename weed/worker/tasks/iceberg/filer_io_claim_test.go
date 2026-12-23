@@ -13,10 +13,14 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowchannel"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // A delete or rename claims the table's record, does its work, and finishes
@@ -40,7 +44,26 @@ func newClaimFixture(t *testing.T) *claimFixture {
 	}
 	f := &claimFixture{fs: s3tablestest.Start(t), arn: arn}
 
-	location := "s3://" + claimTestBucket + "/ns/t"
+	for _, step := range []struct {
+		op  string
+		req any
+	}{
+		{"CreateTableBucket", &s3tables.CreateTableBucketRequest{Name: claimTestBucket, Format: s3tables.FormatIceberg}},
+		{"CreateNamespace", &s3tables.CreateNamespaceRequest{TableBucketARN: arn, Namespace: []string{"ns"}}},
+	} {
+		if err := f.catalog(step.op, step.req); err != nil {
+			t.Fatalf("%s: %v", step.op, err)
+		}
+	}
+	f.create(t, "ns/t")
+	f.fs.PutFile(path.Join(s3tables.GetTablePath(claimTestBucket, "ns", "t"), "data"), "1.parquet", time.Now())
+	return f
+}
+
+// create creates table ns/t, whose files go under location.
+func (f *claimFixture) create(t *testing.T, location string) {
+	t.Helper()
+	location = "s3://" + claimTestBucket + "/" + location
 	meta, err := table.NewMetadata(newTestSchema(), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -49,21 +72,10 @@ func newClaimFixture(t *testing.T) *claimFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, step := range []struct {
-		op  string
-		req any
-	}{
-		{"CreateTableBucket", &s3tables.CreateTableBucketRequest{Name: claimTestBucket, Format: s3tables.FormatIceberg}},
-		{"CreateNamespace", &s3tables.CreateNamespaceRequest{TableBucketARN: arn, Namespace: []string{"ns"}}},
-		{"CreateTable", &s3tables.CreateTableRequest{TableBucketARN: arn, Namespace: []string{"ns"}, Name: "t", Format: s3tables.FormatIceberg,
-			Metadata: &s3tables.TableMetadata{FullMetadata: full}, MetadataVersion: 1, MetadataLocation: location + "/metadata/v1.metadata.json"}},
-	} {
-		if err := f.catalog(step.op, step.req); err != nil {
-			t.Fatalf("%s: %v", step.op, err)
-		}
+	if err := f.catalog("CreateTable", &s3tables.CreateTableRequest{TableBucketARN: f.arn, Namespace: []string{"ns"}, Name: "t", Format: s3tables.FormatIceberg,
+		Metadata: &s3tables.TableMetadata{FullMetadata: full}, MetadataVersion: 1, MetadataLocation: location + "/metadata/v1.metadata.json"}); err != nil {
+		t.Fatalf("CreateTable: %v", err)
 	}
-	f.fs.PutFile(path.Join(s3tables.GetTablePath(claimTestBucket, "ns", "t"), "data"), "1.parquet", time.Now())
-	return f
 }
 
 func (f *claimFixture) catalog(op string, req any) error {
@@ -140,7 +152,11 @@ var workerWrites = map[string]func(client filer_pb.SeaweedFilerClient, tablePath
 		_ = persistPlanningIndex(context.Background(), client, claimTestBucket, tablePath, &planningIndex{SnapshotID: 1})
 	},
 	"job status": func(client filer_pb.SeaweedFilerClient, tablePath string) {
-		recordJobStatus(context.Background(), client, claimTestBucket, tablePath, buildJobStatus(map[string]error{"compact": nil}, time.Now()))
+		var tableUUID string
+		if state, err := loadCurrentMetadata(context.Background(), client, claimTestBucket, tablePath); err == nil {
+			tableUUID = state.Metadata.TableUUID().String()
+		}
+		recordJobStatus(context.Background(), client, claimTestBucket, tablePath, tableUUID, buildJobStatus(map[string]error{"compact": nil}, time.Now()))
 	},
 }
 
@@ -295,6 +311,79 @@ func TestJobStatusAfterRenameLeavesTheNameFree(t *testing.T) {
 	}
 	if err := f.catalog("CreateTable", &s3tables.CreateTableRequest{TableBucketARN: f.arn, Namespace: []string{"ns"}, Name: "t", Format: s3tables.FormatIceberg}); err != nil {
 		t.Errorf("CreateTable at the old name: %v", err)
+	}
+}
+
+// stageSender calls onStage as a job reports each of its stages.
+type stageSender struct {
+	recordingExecutionSender
+	onStage func(stage string)
+}
+
+func (s *stageSender) SendProgress(p *plugin_pb.JobProgressUpdate) error {
+	s.onStage(p.Stage)
+	return s.recordingExecutionSender.SendProgress(p)
+}
+
+// A job's status goes to the table it ran on, not to another one created at
+// the name while it ran.
+func TestJobStatusStaysOffATableThatTookTheName(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		vacate   func(f *claimFixture) error
+		recorded bool
+	}{
+		{"same table", nil, true},
+		{"dropped and created again", func(f *claimFixture) error { return f.delete("t") }, false},
+		{"renamed and created again", func(f *claimFixture) error { return f.rename("t", "t2") }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newClaimFixture(t)
+			var compacting bool
+			sender := &stageSender{onStage: func(stage string) {
+				if stage != "compact" || compacting {
+					return
+				}
+				compacting = true
+				if tc.vacate == nil {
+					return
+				}
+				if err := tc.vacate(f); err != nil {
+					t.Fatal(err)
+				}
+				f.create(t, "ns/t-new")
+			}}
+			if err := NewHandler(grpc.WithTransportCredentials(insecure.NewCredentials())).Execute(t.Context(), &plugin_pb.ExecuteJobRequest{
+				Job: &plugin_pb.JobSpec{JobId: "j1", JobType: jobType, Parameters: map[string]*plugin_pb.ConfigValue{
+					"bucket_name":   stringValue(claimTestBucket),
+					"namespace":     stringValue("ns"),
+					"table_name":    stringValue("t"),
+					"filer_address": stringValue(f.fs.Address),
+				}},
+				WorkerConfigValues: map[string]*plugin_pb.ConfigValue{"operations": stringValue("compact")},
+			}, sender); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if !compacting {
+				t.Fatal("precondition: the job did not compact")
+			}
+			if status := f.attributes("t")[s3tables.ExtendedKeyMaintenanceStatus]; (len(status) > 0) != tc.recorded {
+				t.Errorf("job status on t: %q, want recorded %v", status, tc.recorded)
+			}
+		})
+	}
+}
+
+// A record that keeps no UUID cannot tell its table from another, and still
+// takes the status.
+func TestJobStatusOnARecordWithoutAUUID(t *testing.T) {
+	f := newClaimFixture(t)
+	attributes := f.attributes("t")
+	attributes[s3tables.ExtendedKeyMetadata] = []byte(`{"name":"t"}`)
+	f.fs.Put(s3tables.GetNamespacePath(claimTestBucket, "ns"), "t", attributes)
+	recordJobStatus(t.Context(), f.fs.Client, claimTestBucket, "ns/t", uuid.NewString(), buildJobStatus(map[string]error{"compact": nil}, time.Now()))
+	if len(f.attributes("t")[s3tables.ExtendedKeyMaintenanceStatus]) == 0 {
+		t.Error("the status was not recorded")
 	}
 }
 

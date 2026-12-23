@@ -719,7 +719,7 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 		}
 	}
 
-	recordJobStatus(ctx, filerClient, bucketName, tablePath, buildJobStatus(opErrors, time.Now().UTC()))
+	recordJobStatus(ctx, filerClient, bucketName, tablePath, state.Metadata.TableUUID().String(), buildJobStatus(opErrors, time.Now().UTC()))
 
 	resultSummary := strings.Join(results, "; ")
 	success := lastErr == nil

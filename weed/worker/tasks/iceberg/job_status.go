@@ -3,6 +3,7 @@ package iceberg
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path"
 	"time"
 
@@ -43,13 +44,14 @@ func buildJobStatus(opErrors map[string]error, ranAt time.Time) s3tables.Mainten
 	return jobStatus
 }
 
-// recordJobStatus merges this job's outcome into the table's stored status.
+// recordJobStatus merges this job's outcome into the stored status of
+// tableUUID, the table the job ran on.
 // Status is advisory, so a lost race is logged rather than failing a job whose
 // work already committed.
 func recordJobStatus(
 	ctx context.Context,
 	client filer_pb.SeaweedFilerClient,
-	bucketName, tablePath string,
+	bucketName, tablePath, tableUUID string,
 	jobStatus s3tables.MaintenanceJobStatus,
 ) {
 	if len(jobStatus) == 0 {
@@ -65,6 +67,10 @@ func recordJobStatus(
 		// is no record, and an attribute on it would keep its name taken
 		if _, ok := entry.Extended[s3tables.ExtendedKeyMetadata]; !ok {
 			return filer_pb.ErrNotFound
+		}
+		// or another table has been created at the name since
+		if stored := s3tables.RecordTableUUID(entry); stored != "" && !s3tables.SameTableUUID(stored, tableUUID) {
+			return fmt.Errorf("table %s is now table %s, not %s", entry.Name, stored, tableUUID)
 		}
 		current := entry.Extended[s3tables.ExtendedKeyMaintenanceStatus]
 		merged := s3tables.MaintenanceJobStatus{}
