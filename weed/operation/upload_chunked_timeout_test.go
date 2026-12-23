@@ -191,7 +191,8 @@ func (c *lateAnswerClient) Do(req *http.Request) (*http.Response, error) {
 // A chunk is out of time only when its deadline cut the step that failed
 // last. A failure the volume server answered stays that failure, also when the
 // deadline passed before the chunk loop read it: a 4xx the loop does not
-// retry, and a 500 on the last attempt it has. The writes go through the real
+// retry, and a 500 it would, on the last attempt or before it: there is no time
+// left for a reassign, whose failure would hide the answer. The writes go through the real
 // uploader, whose own retry loop must not turn such an answer into the
 // context's error either.
 func TestChunkTimeoutTagsOnlyAWriteTheDeadlineCut(t *testing.T) {
@@ -206,6 +207,7 @@ func TestChunkTimeoutTagsOnlyAWriteTheDeadlineCut(t *testing.T) {
 	}{
 		{"deadline cuts the write", 0, 0, true},
 		{"4xx read after the deadline", 0, http.StatusBadRequest, false},
+		{"500 on an earlier attempt read after the deadline", 0, http.StatusInternalServerError, false},
 		{"500 on the last attempt read after the deadline", chunkAssignAttempts - 1, http.StatusInternalServerError, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -241,7 +243,7 @@ func TestChunkTimeoutTagsOnlyAWriteTheDeadlineCut(t *testing.T) {
 				t.Errorf("want the volume's %d as the cause, got %v", tc.lateStatus, err)
 			}
 			// No reassign follows the last write: it is not retried, or the
-			// chunk has no attempt left.
+			// chunk has no attempt or no time left.
 			if got, want := assigns.Load(), tc.quickFailures+1; got != want {
 				t.Errorf("%d assigns, want %d", got, want)
 			}

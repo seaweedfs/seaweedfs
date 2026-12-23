@@ -287,6 +287,11 @@ uploadLoop:
 				if attempt == chunkAssignAttempts || !ShouldReassignUpload(uploadResultErr) || objectFailed() {
 					break
 				}
+				// The chunk's time is up: a reassign could only fail with the
+				// deadline and hide what the volume server answered.
+				if ctx.Err() == nil && chunkCtx.Err() != nil {
+					break
+				}
 				if IsUploadBackpressure(uploadResultErr) {
 					if backpressureReassigned {
 						break
