@@ -752,14 +752,19 @@ func TestAssignPoolLendsAnotherSizeClassWhileTheMasterFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.master.err = errors.New("master is warming up")
+	lender := p.shapes[shapeOf(large)].batches[0]
+	wantKey, bytesLeft := uint64(lender.first.Key)+lender.used, lender.bytesLeft
 	small := uploadRequest()
 	small.ExpectedDataSize = 4 << 10
 	result, err := p.Assign(context.Background(), nil, small, nil)
 	if err != nil {
 		t.Fatalf("an upload of 4 KiB failed with the master although a batch for 4 MiB uploads was pooled: %v", err)
 	}
-	if got, first := mustParseFid(t, result.Fid), p.shapes[shapeOf(large)].batches[0].first; got.VolumeId != first.VolumeId {
-		t.Fatalf("got %s, want an id from the batch of the 4 MiB uploads on volume %d", result.Fid, first.VolumeId)
+	if got := mustParseFid(t, result.Fid); got.VolumeId != lender.first.VolumeId || uint64(got.Key) != wantKey {
+		t.Fatalf("got %s, want the next id %x of the batch of the 4 MiB uploads on volume %d", result.Fid, wantKey, lender.first.VolumeId)
+	}
+	if lender.bytesLeft != bytesLeft-small.ExpectedDataSize {
+		t.Fatalf("the lending batch has %d bytes left, want %d", lender.bytesLeft, bytesLeft-small.ExpectedDataSize)
 	}
 }
 
