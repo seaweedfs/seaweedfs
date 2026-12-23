@@ -1,6 +1,8 @@
 package user
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -98,5 +100,67 @@ func TestFileStoreValidatePasswordBcrypt(t *testing.T) {
 	}
 	if !s.ValidatePassword("bob", []byte("plain")) {
 		t.Error("FileStore rejected valid plaintext password")
+	}
+}
+
+// The bcrypt flag must follow every path that changes the users: initial load,
+// SaveUser, DeleteUser and Reload.
+func TestFileStoreTracksBcryptAcrossUpdates(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("hunter2"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "users.json")
+	writeUsers := func(password string) {
+		t.Helper()
+		data := `[{"Username":"bob","Password":"` + password + `","Uid":1001}]`
+		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(s *FileStore, step string, want bool) {
+		t.Helper()
+		if s.hasBcrypt != want {
+			t.Errorf("%s: hasBcrypt = %v, want %v", step, s.hasBcrypt, want)
+		}
+	}
+
+	writeUsers("plain")
+	s, err := NewFileStore(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(s, "load plaintext", false)
+
+	if err := s.SaveUser(&User{Username: "alice", Password: string(hash), Uid: 1002}); err != nil {
+		t.Fatal(err)
+	}
+	check(s, "save bcrypt user", true)
+	if !s.ValidatePassword("alice", []byte("hunter2")) {
+		t.Error("saved bcrypt user rejected")
+	}
+
+	// what SaveUser wrote must load back as a working bcrypt user
+	reopened, err := NewFileStore(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(reopened, "load bcrypt", true)
+	if !reopened.ValidatePassword("alice", []byte("hunter2")) {
+		t.Error("bcrypt user rejected after loading the file")
+	}
+
+	if err := s.DeleteUser("alice"); err != nil {
+		t.Fatal(err)
+	}
+	check(s, "delete bcrypt user", false)
+
+	writeUsers(string(hash))
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	check(s, "reload bcrypt", true)
+	if !s.ValidatePassword("bob", []byte("hunter2")) {
+		t.Error("bcrypt user rejected after reload")
 	}
 }

@@ -301,35 +301,6 @@ func (s *FileStore) ListUsers() ([]string, error) {
 	return usernames, nil
 }
 
-// CreateUser creates a new user with the given username and password
-func (s *FileStore) CreateUser(username, password string) (*User, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Check if user already exists
-	if _, exists := s.users[username]; exists {
-		return nil, fmt.Errorf("user already exists: %s", username)
-	}
-
-	// Create new user
-	user := NewUser(username)
-
-	// Store plaintext password
-	user.Password = password
-
-	// Add default permissions
-	user.Permissions[user.HomeDir] = []string{"all"}
-
-	// Save the user
-	s.users[username] = user
-	s.refreshHasBcryptLocked()
-	if err := s.saveUsers(); err != nil {
-		return nil, err
-	}
-
-	return user, nil
-}
-
 // Reload reloads users from the file, useful for HUP signal handling
 func (s *FileStore) Reload() error {
 	return s.loadUsers()
