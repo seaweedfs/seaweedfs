@@ -31,6 +31,7 @@ type VolumeServer struct {
 	inFlightDownloadDataLimitCond *sync.Cond
 	inflightUploadDataTimeout     time.Duration
 	inflightDownloadDataTimeout   time.Duration
+	uploadIntakes                 sync.Map // needle.VolumeId -> *uploadIntake
 	hasSlowRead                   bool
 	readBufferSizeMB              int
 
