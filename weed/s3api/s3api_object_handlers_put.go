@@ -816,6 +816,8 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 	}
 
+	plainReader := dataReader
+
 	// Handle all SSE encryption types in a unified manner
 	sseResult, sseErrorCode := s3a.handleAllSSEEncryption(r, dataReader, partOffset)
 	if sseErrorCode != s3err.ErrNone {
@@ -956,7 +958,11 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if mountRanges && (sseS3Key == nil || checksumHeaderName != s3_constants.AmzChecksumSHA256) {
 		return "", s3err.ErrInvalidRequest, SSEResponseMetadata{}
 	}
-	chunkResult, err := stages.uploadRanges(r.Context(), dataReader, s3a.newPutChunkedUploadOption(r, bucket, object, collection, assignFunc), ranges)
+	chunkOption := s3a.newPutChunkedUploadOption(r, bucket, object, collection, assignFunc)
+	if dataReader == plainReader && len(ranges) == 0 {
+		chunkOption.BodyMd5 = func() []byte { return plaintextHash.Sum(nil) }
+	}
+	chunkResult, err := stages.uploadRanges(r.Context(), dataReader, chunkOption, ranges)
 	if err != nil {
 		if errors.Is(r.Context().Err(), context.Canceled) {
 			glog.V(1).Infof("putToFiler: chunked upload stopped, client gone: %v", err)

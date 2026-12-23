@@ -79,6 +79,11 @@ type ChunkedUploadOption struct {
 	// to fit at the slowest rate the body deadline allows is not bounded
 	// (chunkBounded). Zero means no bound.
 	ChunkTimeout time.Duration
+
+	// BodyMd5 returns the caller's digest of the bytes read so far, in this
+	// process's digest mode. A body that ends within its first chunk takes it
+	// as the chunk's digest rather than hashing the same bytes again.
+	BodyMd5 func() []byte
 }
 
 var chunkBufferPool = sync.Pool{
@@ -222,7 +227,12 @@ uploadLoop:
 			defer cancelChunk()
 
 			// Hash and prepare only this bounded chunk before minting its volume JWT.
-			chunkMd5 := util.Md5For(opt.Digest, buf.Bytes())
+			var chunkMd5 []byte
+			if offset == 0 && size < int64(opt.ChunkSize) && opt.BodyMd5 != nil && opt.Digest == "" {
+				chunkMd5 = opt.BodyMd5()
+			} else {
+				chunkMd5 = util.Md5For(opt.Digest, buf.Bytes())
+			}
 			chunkMd5B64 := base64.StdEncoding.EncodeToString(chunkMd5[:])
 			var prepared *preparedUpload
 			if opt.UploadFunc == nil {
