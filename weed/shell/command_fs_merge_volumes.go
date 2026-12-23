@@ -24,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"golang.org/x/exp/maps"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -42,6 +43,7 @@ func init() {
 
 type commandFsMergeVolumes struct {
 	volumes         map[needle.VolumeId]*master_pb.VolumeInformationMessage
+	replicas        map[needle.VolumeId][]vidReplica
 	volumeSizeLimit uint64
 }
 
@@ -65,6 +67,12 @@ func (c *commandFsMergeVolumes) Help() string {
 
 	Parts of in-progress S3 multipart uploads are not moved, so a source volume
 	holding them is not cleared until those uploads complete or are cleaned up.
+
+	-apply first marks each source volume readonly while it still takes deletes,
+	as volume.mark -readonlyCanDelete does, so new writes go to other volumes
+	while it is emptied. The mark stays after the merge: vacuum and
+	volume.deleteEmpty remove the emptied volume, and volume.mark -writable takes
+	it back into use.
 `
 }
 
@@ -136,6 +144,11 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 
 	if len(plan.targets) == 0 {
 		return nil
+	}
+	if *apply {
+		if err = c.markSourcesReadonly(commandEnv.option.GrpcDialOption, writer, plan); err != nil {
+			return err
+		}
 	}
 
 	defer util_http.GetGlobalHttpClient().CloseIdleConnections()
@@ -567,6 +580,7 @@ func (c *commandFsMergeVolumes) volumesAreCompatible(src needle.VolumeId, dest n
 
 func (c *commandFsMergeVolumes) reloadVolumesInfo(masterClient *wdclient.MasterClient) error {
 	c.volumes = make(map[needle.VolumeId]*master_pb.VolumeInformationMessage)
+	c.replicas = make(map[needle.VolumeId][]vidReplica)
 
 	return masterClient.WithClient(context.Background(), false, func(client master_pb.SeaweedClient) error {
 		volumes, err := pb.CollectVolumeList(context.Background(), client, &master_pb.VolumeListRequest{})
@@ -585,6 +599,10 @@ func (c *commandFsMergeVolumes) reloadVolumesInfo(masterClient *wdclient.MasterC
 							if found := c.volumes[vid]; found == nil {
 								c.volumes[vid] = volume
 							}
+							c.replicas[vid] = append(c.replicas[vid], vidReplica{
+								server:   pb.NewServerAddressFromDataNode(node),
+								readOnly: volume.ReadOnly,
+							})
 						}
 					}
 				}
@@ -592,6 +610,24 @@ func (c *commandFsMergeVolumes) reloadVolumesInfo(masterClient *wdclient.MasterC
 		}
 		return nil
 	})
+}
+
+// markSourcesReadonly keeps new writes out of the volumes being emptied. The
+// mark still takes the deletes of the moved needles, and is persisted so a
+// restarted volume server does not take writes again.
+func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOption, writer io.Writer, plan *mergePlan) error {
+	for src := range plan.targets {
+		for _, r := range c.replicas[src] {
+			if r.readOnly {
+				continue
+			}
+			if err := markVolumeState(context.Background(), grpcDialOption, src, r.server, false, true, true); err != nil {
+				return fmt.Errorf("mark volume %d readonly on %s: %w", src, r.server, err)
+			}
+			fmt.Fprintf(writer, "volume %d on %s marked readonly (can delete)\n", src, r.server)
+		}
+	}
+	return nil
 }
 
 // mergePlan maps each source volume to candidate targets: a single-target

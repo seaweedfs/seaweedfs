@@ -10,12 +10,15 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -633,5 +636,62 @@ func TestRecordPlanSources(t *testing.T) {
 	}
 	if !found || seen.count(needle.VolumeId(203)) != 1 {
 		t.Fatalf("chunks behind a readable manifest lost when a later one is unreadable: found %v, %d references to 203", found, seen.count(needle.VolumeId(203)))
+	}
+}
+
+type mergeMarkVolumeServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	fail string
+	mu   sync.Mutex
+	got  []*volume_server_pb.VolumeMarkReadonlyRequest
+}
+
+func (s *mergeMarkVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.got = append(s.got, req)
+	if s.fail != "" {
+		return nil, status.Error(codes.Internal, s.fail)
+	}
+	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
+}
+
+func TestMarkSourcesReadonly(t *testing.T) {
+	first, second, readOnly := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{}
+	addr := func(s *mergeMarkVolumeServer) pb.ServerAddress {
+		return pb.NewServerAddressFromDataNode(startConfigureReplicationTestVolumeServer(t, s))
+	}
+	c := newMergeCmd(250000)
+	c.replicas = map[needle.VolumeId][]vidReplica{
+		7: {{server: addr(first)}, {server: addr(second)}, {server: addr(readOnly), readOnly: true}},
+		9: {{server: addr(first)}},
+	}
+	plan := newMergePlan(c.volumeSizeLimit)
+	plan.targets[7] = []needle.VolumeId{9}
+	dial := grpc.WithTransportCredentials(insecure.NewCredentials())
+
+	var out strings.Builder
+	if err := c.markSourcesReadonly(dial, &out, plan); err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	for name, s := range map[string]*mergeMarkVolumeServer{"first": first, "second": second} {
+		if len(s.got) != 1 {
+			t.Fatalf("%s replica: expected one mark, got %d", name, len(s.got))
+		}
+		if req := s.got[0]; req.VolumeId != 7 || !req.CanDelete || !req.Persist {
+			t.Fatalf("%s replica: expected a persisted can-delete mark of volume 7, got %v", name, req)
+		}
+	}
+	if len(readOnly.got) != 0 {
+		t.Fatalf("readonly replica: expected no mark, got %v", readOnly.got)
+	}
+	if got := strings.Count(out.String(), "marked readonly (can delete)"); got != 2 {
+		t.Fatalf("expected two marked lines, got %q", out.String())
+	}
+
+	failing := &mergeMarkVolumeServer{fail: "disk gone"}
+	c.replicas[7] = []vidReplica{{server: addr(failing)}}
+	if err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), "mark volume 7 readonly") {
+		t.Fatalf("expected the mark failure, got %v", err)
 	}
 }
