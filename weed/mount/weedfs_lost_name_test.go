@@ -460,6 +460,9 @@ func TestLostNameWaitsForTheTable(t *testing.T) {
 			if _, found := r.wfs.inodeToPath.GetInode("/tmp"); found {
 				t.Error("the path still leads to the file")
 			}
+			if call == "open" {
+				r.open(2, os.O_WRONLY, fuse.OK) // told once: a reopen through /proc
+			}
 		})
 	}
 }

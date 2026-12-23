@@ -766,7 +766,12 @@ func (i *InodeToPath) LoseName(inodes ...uint64) {
 		i.lostNamesSwept = now
 	}
 	for _, inode := range inodes {
-		i.lostNames[inode] = lostName{now, make(map[lostNameUser]bool)}
+		lost, found := i.lostNames[inode]
+		if !found || now.Sub(lost.at) > lostNameWait {
+			lost.refused = make(map[lostNameUser]bool)
+		}
+		// a thread already told is not told again
+		i.lostNames[inode] = lostName{now, lost.refused}
 	}
 }
 
