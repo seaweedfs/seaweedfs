@@ -88,7 +88,7 @@ require (
 	github.com/seaweedfs/cockroachdb-parser v0.0.0-20260225204133-2f342c5ea564
 	github.com/seaweedfs/go-fuse/v2 v2.9.6
 	github.com/seaweedfs/goexif v1.0.3
-	github.com/seaweedfs/raft v1.2.5-0.20261223153409-66ba98b7bc83
+	github.com/seaweedfs/raft v1.2.5
 	github.com/shirou/gopsutil/v4 v4.26.10
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
