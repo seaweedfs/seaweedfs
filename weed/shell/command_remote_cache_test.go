@@ -2,8 +2,10 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage/yandex"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -26,6 +29,8 @@ type mountFiler struct {
 	mu      sync.Mutex
 	entries map[util.FullPath]*filer_pb.Entry
 	fetches []string // the misses -remoteLazyFetch would have asked the remote for
+	lists   []string
+	refused []string // the names of files whose create and update fail
 }
 
 func (f *mountFiler) children(dir string) (children []*filer_pb.Entry) {
@@ -40,6 +45,7 @@ func (f *mountFiler) children(dir string) (children []*filer_pb.Entry) {
 func (f *mountFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.ServerStreamingServer[filer_pb.ListEntriesResponse]) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lists = append(f.lists, string(util.NormalizePath(req.Directory)))
 	if req.StartFromFileName != "" {
 		return nil
 	}
@@ -68,6 +74,9 @@ func (f *mountFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.Looku
 func (f *mountFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if slices.Contains(f.refused, req.Entry.Name) {
+		return nil, errors.New("read-only store")
+	}
 	f.entries[util.JoinPath(req.Directory, req.Entry.Name)] = req.Entry
 	return &filer_pb.CreateEntryResponse{}, nil
 }
@@ -75,6 +84,9 @@ func (f *mountFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryReq
 func (f *mountFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if slices.Contains(f.refused, req.Entry.Name) {
+		return nil, errors.New("read-only store")
+	}
 	f.entries[util.JoinPath(req.Directory, req.Entry.Name)] = req.Entry
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
@@ -118,10 +130,12 @@ func (f *mountFiler) see(path util.FullPath) string {
 }
 
 // objectRemote lists its objects as the object stores do: by key prefix, files
-// only, with the marker object of a directory as a key ending in a slash.
+// only, with the marker object of a directory as a key ending in a slash. A
+// stat takes the key as the path without its leading slash.
 type objectRemote struct {
 	remote_storage.RemoteStorageClient
-	etags map[string]string
+	etags   map[string]string
+	statErr error
 }
 
 func (r *objectRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
@@ -129,6 +143,16 @@ func (r *objectRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorage
 }
 
 func (r *objectRemote) HasBucket() bool { return true }
+
+func (r *objectRemote) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	if r.statErr != nil {
+		return nil, r.statErr
+	}
+	if etag, found := r.etags["/"+loc.Path[1:]]; found {
+		return remoteStamp(etag), nil
+	}
+	return nil, remote_storage.ErrRemoteObjectNotFound
+}
 
 func (r *objectRemote) Traverse(loc *remote_pb.RemoteStorageLocation, visit remote_storage.VisitFunc) error {
 	for key, etag := range r.etags {
@@ -160,9 +184,9 @@ func mountedFile(etag string, chunks ...string) *filer_pb.Entry {
 	return entry
 }
 
-func runRemoteCache(t *testing.T, local map[string]*filer_pb.Entry, remote map[string]string, dir string, deleteLocalExtra, dryRun bool) (*mountFiler, string, error) {
+func runRemoteCache(t *testing.T, local map[string]*filer_pb.Entry, remote map[string]string, dir string, deleteLocalExtra, dryRun bool, refused ...string) (*mountFiler, string, error) {
 	t.Helper()
-	fake := &mountFiler{entries: make(map[util.FullPath]*filer_pb.Entry)}
+	fake := &mountFiler{entries: make(map[util.FullPath]*filer_pb.Entry), refused: refused}
 	for path, entry := range local {
 		entry.Name = util.FullPath(path).Name()
 		fake.entries[util.FullPath(path)] = entry
@@ -196,8 +220,8 @@ func TestRemoteCacheSyncsAMount(t *testing.T) {
 		{name: "not cached yet", local: mountedFile("v1"), remoteETag: "v1", want: "v1 [cached v1]"},
 		{name: "written locally, not uploaded yet", local: mountedFile("v1", "written"), remoteETag: "v1", want: "v1 [written]"},
 		{name: "uploaded, then listed without the quotes of its ETag", local: mountedFile(`"v1"`, "cached v1"), remoteETag: "v1", want: `"v1" [cached v1]`},
-		{name: "changed on the remote", local: mountedFile("v1", "cached v1"), remoteETag: "v2", want: "v2 []"},
-		{name: "new on the remote", remoteETag: "v1", want: "v1 []"},
+		{name: "changed on the remote", local: mountedFile("v1", "cached v1"), remoteETag: "v2", want: "v2 [cached v2]"},
+		{name: "new on the remote", remoteETag: "v1", want: "v1 [cached v1]"},
 		{name: "a local file with the name of a remote one", local: localOnly, remoteETag: "v1", want: " [written]"},
 		{name: "gone from the remote", local: mountedFile("v1", "cached v1"), want: "v1 [cached v1]", wantIfDelete: "none"},
 		{name: "a directory with the name of a remote file", local: directory(), remoteETag: "v1", want: "directory"},
@@ -225,12 +249,174 @@ func TestRemoteCacheSyncsAMount(t *testing.T) {
 					want = tc.wantIfDelete
 				}
 				require.Equal(t, want, fake.see("/mnt/sub/f"), output)
+				if strings.Contains(output, "/mnt/sub/f... skipped") {
+					require.NotContains(t, output, "Caching /mnt/sub/f...", output)
+				}
 				require.Equal(t, "v1 [cached v1]", fake.see("/mnt/sub/other"), output)
 				require.Equal(t, "directory", fake.see("/mnt/sub"), output)
 				require.Equal(t, "directory", fake.see("/mnt/empty"), output)
 				require.Equal(t, "none", fake.see("/mnt/new"), output)
 			})
 		}
+	}
+}
+
+func TestRemoteCacheSyncsAFile(t *testing.T) {
+	localOnly := mountedFile("", "written")
+	localOnly.RemoteEntry = nil
+
+	for _, tc := range []struct {
+		name       string
+		local      *filer_pb.Entry
+		remoteETag string
+		want       string
+		wantErr    string
+	}{
+		{name: "cached", local: mountedFile("v1", "cached v1"), remoteETag: "v1", want: "v1 [cached v1]"},
+		{name: "not cached yet", local: mountedFile("v1"), remoteETag: "v1", want: "v1 [cached v1]"},
+		{name: "written locally, not uploaded yet", local: mountedFile("v1", "written"), remoteETag: "v1", want: "v1 [written]"},
+		{name: "uploaded, then stat'd without the quotes of its ETag", local: mountedFile(`"v1"`, "cached v1"), remoteETag: "v1", want: `"v1" [cached v1]`},
+		{name: "changed on the remote", local: mountedFile("v1", "cached v1"), remoteETag: "v2", want: "v2 [cached v2]"},
+		{name: "gone from the remote", local: mountedFile("v1", "cached v1"), want: "v1 [cached v1]", wantErr: "remote object not found"},
+		{name: "a local file with the name of a remote one", local: localOnly, remoteETag: "v1", want: " [written]"},
+	} {
+		for dir, deleteLocalExtra := range map[string]bool{"/mnt/sub/f": true, "/mnt/sub/f/": false} {
+			t.Run(fmt.Sprintf("%s/deleteLocalExtra=%v", tc.name, deleteLocalExtra), func(t *testing.T) {
+				local := map[string]*filer_pb.Entry{
+					"/mnt/sub/f":  proto.Clone(tc.local).(*filer_pb.Entry),
+					"/mnt/sub/f2": mountedFile("v1", "cached v1"),
+				}
+				remote := map[string]string{"/sub/f2": "v2"}
+				if tc.remoteETag != "" {
+					remote["/sub/f"] = tc.remoteETag
+				}
+
+				fake, output, err := runRemoteCache(t, local, remote, dir, deleteLocalExtra, false)
+
+				if tc.wantErr == "" {
+					require.NoError(t, err, output)
+				} else {
+					require.ErrorContains(t, err, tc.wantErr, output)
+				}
+				require.Equal(t, tc.want, fake.see("/mnt/sub/f"), output)
+				if strings.Contains(output, "/mnt/sub/f... skipped") {
+					require.NotContains(t, output, "Caching /mnt/sub/f...", output)
+				}
+				require.Equal(t, "v1 [cached v1]", fake.see("/mnt/sub/f2"), output)
+				require.NotContains(t, fake.lists, "/mnt/sub/f", output)
+			})
+		}
+	}
+}
+
+// The fake filer imports nothing on lookup, as -remoteLazyFetch=false does.
+func TestRemoteCacheOfAFileOnlyTheRemoteHas(t *testing.T) {
+	for _, deleteLocalExtra := range []bool{true, false} {
+		for _, dryRun := range []bool{true, false} {
+			fake, output, err := runRemoteCache(t, nil, map[string]string{"/f": "v1", "/f2": "v1"}, "/mnt/f", deleteLocalExtra, dryRun)
+			require.NoError(t, err, output)
+			require.NotContains(t, output, "/mnt/f2", output)
+			require.Empty(t, fake.lists, output)
+			require.Equal(t, "none", fake.see("/mnt/f2"), output)
+			if dryRun {
+				require.Contains(t, output, "UPDATE: /mnt/f\n")
+				require.Contains(t, output, "CACHE: /mnt/f\n")
+				require.Empty(t, fake.fetches, output)
+				require.Equal(t, "none", fake.see("/mnt/f"), output)
+			} else {
+				require.Equal(t, "v1 [cached v1]", fake.see("/mnt/f"), output)
+			}
+		}
+	}
+}
+
+// The filer imports a file it does not know when it is looked up. If the remote
+// has a directory there, it does not.
+func TestRemoteCacheOfAPathTheFilerDoesNotKnow(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		fake, output, err := runRemoteCache(t, nil, map[string]string{"/new/f": "v1", "/new2/f": "v1"}, "/mnt/new", true, dryRun)
+		require.NoError(t, err, output)
+		if dryRun {
+			require.Contains(t, output, "UPDATE: /mnt/new/f\n")
+			require.Contains(t, output, "CACHE: /mnt/new/f\n")
+			require.Empty(t, fake.fetches, output)
+			continue
+		}
+		require.Contains(t, fake.fetches, "/mnt/new", output)
+		require.Equal(t, "v1 [cached v1]", fake.see("/mnt/new/f"), output)
+		require.Equal(t, "none", fake.see("/mnt/new2/f"), output)
+	}
+}
+
+// A bucket mounted whole syncs while the filer has no directory for it.
+func TestRemoteCacheOfABucketRootTheFilerDoesNotKnow(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		fake, output, err := runRemoteCache(t, nil, map[string]string{"/f": "v1"}, "/mnt", true, dryRun)
+		require.NoError(t, err, output)
+		if dryRun {
+			require.Contains(t, output, "UPDATE: /mnt/f\n")
+			continue
+		}
+		require.Equal(t, "v1 [cached v1]", fake.see("/mnt/f"), output)
+	}
+}
+
+// A stat that fails for another reason than a missing object is reported when
+// a listing finds nothing either. A directory that lists is synced.
+func TestRemoteCacheOfAPathWhoseStatFails(t *testing.T) {
+	for _, tc := range []struct {
+		statErr error
+		remote  map[string]string
+		dir     string
+		wantErr bool
+	}{
+		{errors.New("access denied"), map[string]string{"/f": "v1"}, "/mnt/f", true},
+		{errors.New("access denied"), map[string]string{"/new/f": "v1"}, "/mnt/new", false},
+		{fmt.Errorf("stat yandex /new: %w", yandex.ErrDirectory), map[string]string{"/new/f": "v1"}, "/mnt/new", false},
+	} {
+		for _, dryRun := range []bool{true, false} {
+			fake := &mountFiler{entries: make(map[util.FullPath]*filer_pb.Entry)}
+			conf := &remote_pb.RemoteConf{Name: tc.dir, Type: t.Name()}
+			remote_storage.RemoteStorageClientMakers[conf.Type] = &objectRemote{etags: tc.remote, statErr: tc.statErr}
+			var out strings.Builder
+			err := (&commandRemoteCache{}).doComprehensiveSync(newFsDuTestCommandEnv(t, fake), &out, "/mnt", &remote_pb.RemoteStorageLocation{Name: conf.Name, Bucket: "b", Path: "/"},
+				util.FullPath(tc.dir), conf, true, true, 1, 0, 0, dryRun, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError)))
+			delete(remote_storage.RemoteStorageClientMakers, conf.Type)
+			output := out.String()
+			if tc.wantErr {
+				require.ErrorContains(t, err, tc.statErr.Error(), output)
+				require.Empty(t, fake.lists, output)
+				require.Empty(t, fake.entries, output)
+				continue
+			}
+			require.NoError(t, err, output)
+			if dryRun {
+				require.Contains(t, output, "UPDATE: /mnt/new/f\n")
+			} else {
+				require.Equal(t, "v1 [cached v1]", fake.see("/mnt/new/f"), output)
+			}
+		}
+	}
+}
+
+// A file whose entry cannot be written fails the run, after the other files.
+func TestRemoteCacheReportsAFileThatIsNotUpdated(t *testing.T) {
+	for _, tc := range []struct {
+		name, dir, wantErr, want string
+		local                    map[string]*filer_pb.Entry
+	}{
+		{"new file", "/mnt/f", "failed to create /mnt/f", "none", nil},
+		{"changed file", "/mnt/f", "failed to update /mnt/f", "v0 []", map[string]*filer_pb.Entry{"/mnt/f": mountedFile("v0")}},
+		{"one of two files", "/mnt", "failed to create /mnt/f", "none", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, output, err := runRemoteCache(t, tc.local, map[string]string{"/f": "v1", "/g": "v1"}, tc.dir, true, false, "f")
+			require.ErrorContains(t, err, tc.wantErr, output)
+			require.Equal(t, tc.want, fake.see("/mnt/f"), output)
+			if tc.dir == "/mnt" {
+				require.Equal(t, "v1 [cached v1]", fake.see("/mnt/g"), output)
+			}
+		})
 	}
 }
 
