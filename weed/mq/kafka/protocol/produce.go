@@ -42,25 +42,6 @@ func produceErrorCode(err error) uint16 {
 // - CRC32 validation
 // - Individual record extraction
 func (h *Handler) parseRecordSet(recordSetData []byte) (recordCount int32, totalSize int32, err error) {
-
-	// Heuristic: permit short inputs for tests
-	if len(recordSetData) < 61 {
-		// If very small, decide error vs fallback
-		if len(recordSetData) < 8 {
-			return 0, 0, fmt.Errorf("failed to parse record batch: record set too small: %d bytes", len(recordSetData))
-		}
-		// If we have at least 20 bytes, attempt to read a count at [16:20]
-		if len(recordSetData) >= 20 {
-			cnt := int32(binary.BigEndian.Uint32(recordSetData[16:20]))
-			if cnt <= 0 || cnt > 1000000 {
-				cnt = 1
-			}
-			return cnt, int32(len(recordSetData)), nil
-		}
-		// Otherwise default to 1 record
-		return 1, int32(len(recordSetData)), nil
-	}
-
 	parser := NewRecordBatchParser()
 
 	// Parse the record batch with CRC validation
