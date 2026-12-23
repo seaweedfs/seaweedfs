@@ -1559,6 +1559,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		if sourceInode, replaced := wfs.inodeToPath.MovePath(filePath, invalidation.RenamedTo, inode); sourceInode != 0 {
 			moved = true
 			fh.followedRename = followedRename{to: invalidation.RenamedTo, tsNs: eventTsNs}
+			fh.takenName.Store(util.FullPath(""))
 			if replaced != inode {
 				replacedInode = replaced
 			}

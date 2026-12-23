@@ -470,6 +470,29 @@ func TestFlushFollowsASecondRename(t *testing.T) {
 	wantStored(t, r.fake, "final", 2, 0)
 }
 
+// The file comes back to the name another file took from it, then moves on:
+// the name taken before does not end the wait.
+func TestFlushFollowsTheFileBackToANameTakenBefore(t *testing.T) {
+	r := newLostNameRun(t)
+	fh, flush := r.openForAWhile("fsync")
+	away := r.renameOnFiler("tmp", "final", 77)
+	deliverPeerDelete(t, r.wfs, r.replaceOnFiler())
+	deliverPeerDelete(t, r.wfs, away)
+	if code := flush(); code != fuse.OK {
+		t.Fatalf("fsync: %v", code)
+	}
+	deliverPeerDelete(t, r.wfs, r.renameOnFiler("final", "tmp", 77))
+	if name := fh.FullPath(); name != "/tmp" {
+		t.Fatalf("the handle is at %s, want /tmp", name)
+	}
+	fh.dirtyMetadata = true
+	on := r.renameOnFiler("tmp", "last", 77)
+	time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, on) })
+	if code := flush(); code != fuse.OK || r.fake.stored("last") == nil {
+		t.Fatalf("fsync after the file moved on: %v", code)
+	}
+}
+
 // A flush in parallel gives the handle's pages up while the fsync waits for the
 // rename: a flush to the new name would find nothing left to store.
 func TestFlushAfterTheWaitOfPagesGivenUpMeanwhile(t *testing.T) {
