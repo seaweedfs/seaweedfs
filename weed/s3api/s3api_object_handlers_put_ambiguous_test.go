@@ -324,6 +324,10 @@ func putConditionSatisfied(cond *filer_pb.WriteCondition, current *filer_pb.Entr
 			if current != nil {
 				return false
 			}
+		case filer_pb.WriteCondition_IF_ETAG_MATCH:
+			if current == nil || !slices.Contains(c.Etags, filer.ETag(current)) {
+				return false
+			}
 		case filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL:
 			if v, ok := current.GetExtended()[c.ExtKey]; ok && string(v) == c.ExtValue {
 				return false

@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"bytes"
 	"context"
 	"flag"
 	"fmt"
@@ -66,7 +65,8 @@ func (c *commandS3BucketQuotaEnforce) Do(args []string, commandEnv *CommandEnv, 
 	}
 
 	// process each bucket
-	hasConfChanges := false
+	var confChanges []func(fc *filer.FilerConf) (locked bool)
+	var changedBuckets []string
 	err = filer_pb.List(context.Background(), commandEnv, filerBucketsPath, "", func(entry *filer_pb.Entry, isLast bool) error {
 		if !entry.IsDirectory {
 			return nil
@@ -77,7 +77,11 @@ func (c *commandS3BucketQuotaEnforce) Do(args []string, commandEnv *CommandEnv, 
 			collectionSize = collectionInfo.LogicalSize()
 		}
 		if c.processEachBucket(fc, filerBucketsPath, entry, writer, collectionSize) {
-			hasConfChanges = true
+			confChanges = append(confChanges, func(fc *filer.FilerConf) bool {
+				readOnly, flipped := fc.ApplyBucketQuotaReadOnly(filerBucketsPath+"/"+entry.Name+"/", collectionSize, float64(entry.Quota))
+				return readOnly && flipped
+			})
+			changedBuckets = append(changedBuckets, entry.Name)
 		}
 		return nil
 	}, "", false, math.MaxUint32)
@@ -86,19 +90,29 @@ func (c *commandS3BucketQuotaEnforce) Do(args []string, commandEnv *CommandEnv, 
 	}
 
 	// apply the configuration changes
-	if hasConfChanges && *applyQuotaLimit {
-
-		var buf2 bytes.Buffer
-		fc.ToText(&buf2)
-
-		if err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			return filer.SaveInsideFiler(context.Background(), client, filer.DirectoryEtcSeaweedFS, filer.FilerConfName, buf2.Bytes())
-		}); err != nil && err != filer_pb.ErrNotFound {
+	if len(confChanges) > 0 && *applyQuotaLimit {
+		var locked []string
+		if err = updateFilerConf(commandEnv, func(fc *filer.FilerConf) error {
+			locked = nil
+			for i, change := range confChanges {
+				if change(fc) {
+					locked = append(locked, changedBuckets[i])
+				}
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
+		return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			cleared, err := filer.ClearReadOnlyWithoutQuota(context.Background(), client, filerBucketsPath, locked)
+			for _, bucketName := range cleared {
+				fmt.Fprintf(writer, "  bucket %s is writable again: its quota was removed meanwhile\n", bucketName)
+			}
+			return err
+		})
 	}
 
-	return err
+	return nil
 
 }
 
