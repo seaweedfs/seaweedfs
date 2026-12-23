@@ -473,11 +473,13 @@ func TestLinkOfAFileLinkedAndChangedOnceStored(t *testing.T) {
 	}
 }
 
-// answerLostFiler stores the link's first update of its source and loses the
-// answer, so the retried send finds the update already there.
+// answerLostFiler stores the link's first update of its source that it does
+// not refuse and loses the answer, so the retried send finds the update
+// already there. afterLoss, when set, runs under the lock once it is lost.
 type answerLostFiler struct {
 	*hardLinkFiler
-	lost bool
+	lost      bool
+	afterLoss func()
 }
 
 func (s *answerLostFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
@@ -486,32 +488,65 @@ func (s *answerLostFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEnt
 	defer s.mu.Unlock()
 	if err == nil && !s.lost && len(r.Entry.HardLinkId) > 0 {
 		s.lost = true
+		if s.afterLoss != nil {
+			s.afterLoss()
+		}
 		return nil, status.Error(codes.Unavailable, "connection reset")
 	}
 	return resp, err
 }
 
 // A link of a file stored here whose source update was stored but not
-// answered counts the new name once.
+// answered counts the new name once, and keeps a peer's change of the file.
 func TestLinkWhoseSourceUpdateAnswerWasLost(t *testing.T) {
-	wfs := newInvalidateTestWFS(t)
-	wfs.option.FilerMountRootPath = "/"
-	fake := &answerLostFiler{hardLinkFiler: &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}}
-	startFakeFiler(t, wfs, fake)
-	fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
-	t.Cleanup(func() { fh.dirtyPages.Destroy() })
-	in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
-	out := &fuse.EntryOut{}
-	if code := wfs.Link(make(chan struct{}), in, "final", out); code != fuse.OK {
-		t.Fatalf("link: %v", code)
+	chmod := func(entry *filer_pb.Entry) {
+		entry.Attributes.FileMode, entry.Attributes.Ctime = 0o640, entry.Attributes.Ctime+1
 	}
-	if !fake.lost {
-		t.Fatal("no update answer was lost")
-	}
-	wantStored(t, fake.hardLinkFiler, "tmp", 0, 2)
-	wantStored(t, fake.hardLinkFiler, "final", 0, 2)
-	if out.Nlink != 2 {
-		t.Fatalf("link reported %d links, want 2", out.Nlink)
+	for _, tc := range []struct {
+		name  string
+		peer  func(fake *answerLostFiler, inode uint64)
+		mode  uint32
+		names []string
+	}{
+		{"first send", func(*answerLostFiler, uint64) {}, 0o644, []string{"tmp", "final"}},
+		{"first send, then a peer's chmod", func(fake *answerLostFiler, _ uint64) {
+			fake.afterLoss = func() { chmod(fake.blobs[string(fake.records["tmp"].HardLinkId)]) }
+		}, 0o640, []string{"tmp", "final"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.option.FilerMountRootPath = "/"
+			fake := &answerLostFiler{hardLinkFiler: &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}}
+			startFakeFiler(t, wfs, fake)
+			fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
+			t.Cleanup(func() { fh.dirtyPages.Destroy() })
+			var once sync.Once
+			fake.onLookup(func(ctx context.Context, name string) {
+				fake.mu.Lock()
+				defer fake.mu.Unlock()
+				if name == "tmp" && fake.resolve(name).GetAttributes().GetInode() == inode {
+					once.Do(func() { tc.peer(fake, inode) })
+				}
+			})
+			in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
+			out := &fuse.EntryOut{}
+			if code := wfs.Link(make(chan struct{}), in, "final", out); code != fuse.OK {
+				t.Fatalf("link: %v", code)
+			}
+			if !fake.lost {
+				t.Fatal("no update answer was lost")
+			}
+			links := int32(len(tc.names))
+			for _, name := range tc.names {
+				wantStored(t, fake.hardLinkFiler, name, 0, links)
+				if mode := fake.stored(name).Attributes.FileMode; mode != tc.mode {
+					t.Fatalf("%s has mode %o, want %o", name, mode, tc.mode)
+				}
+			}
+			if out.Nlink != uint32(links) {
+				t.Fatalf("link reported %d links, want %d", out.Nlink, links)
+			}
+		})
 	}
 }
 

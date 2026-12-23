@@ -245,6 +245,11 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			}
 			return err
 		}
+		// no other client knows a link id made up here
+		var minted []byte
+		if len(origHardLinkId) == 0 {
+			minted = oldEntry.HardLinkId
+		}
 		if err = update(); errors.Is(err, filer_pb.ErrPreconditionFailed) {
 			// link under the id the file has by now
 			stored, storedTsNs, _, getErr := filer_pb.GetEntry(ctx, wfs, oldEntryPath)
@@ -253,8 +258,9 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			}
 			if getErr == nil && stored != nil && (len(stored.HardLinkId) > 0 || published != 0) && stored.Attributes != nil {
 				// a send whose answer was lost stored this update, and its retry was refused over it
-				replayed := bytes.Equal(stored.HardLinkId, oldEntry.HardLinkId) &&
-					stored.Attributes.Ctime == linkNow.Unix() && stored.Attributes.CtimeNs == int32(linkNow.Nanosecond())
+				replayed := len(minted) > 0 && bytes.Equal(stored.HardLinkId, minted) ||
+					bytes.Equal(stored.HardLinkId, oldEntry.HardLinkId) &&
+						stored.Attributes.Ctime == linkNow.Unix() && stored.Attributes.CtimeNs == int32(linkNow.Nanosecond())
 				if !replayed {
 					if published != 0 {
 						updateOldEntryRequest.Condition = ifEntryEqual(stored)
