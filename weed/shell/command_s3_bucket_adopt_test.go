@@ -170,8 +170,13 @@ func (s *bucketAdoptTestFilerServer) savedConf() *filer.FilerConf {
 
 // saveAnotherRule adds the rule /meanwhile/ to filer.conf, as another writer.
 func (s *bucketAdoptTestFilerServer) saveAnotherRule(t *testing.T) {
+	s.saveRule(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/meanwhile/", ReadOnly: true})
+}
+
+// saveRule sets rule in filer.conf, as another writer.
+func (s *bucketAdoptTestFilerServer) saveRule(t *testing.T, rule *filer_pb.FilerConf_PathConf) {
 	fc := s.savedConf()
-	fc.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/meanwhile/", ReadOnly: true})
+	require.NoError(t, fc.SetLocationConf(rule))
 	var buf bytes.Buffer
 	require.NoError(t, fc.ToText(&buf))
 	s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{
@@ -338,6 +343,33 @@ func TestS3BucketAdoptFailedMove(t *testing.T) {
 		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
 		require.ErrorContains(t, err, "store down")
 		checkUndone(t, s)
+	})
+
+	t.Run("a rule changed meanwhile stays", func(t *testing.T) {
+		s := newBucketAdoptTestFilerServer(t, rules()...)
+		changed := &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/", Collection: "mycol", Replication: "010", Ttl: "1d"}
+		s.onRename = func() error {
+			s.saveRule(t, changed)
+			return status.Error(codes.Unavailable, "store down")
+		}
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.ErrorContains(t, err, "store down; path rules /buckets/mydata/ changed since they were saved and are left")
+		bucketRule, found := s.savedConf().GetLocationConf("/buckets/mydata/")
+		require.True(t, found)
+		assert.True(t, proto.Equal(changed, bucketRule), "%v", bucketRule)
+	})
+
+	t.Run("the undo restores a rule saved just before the command's save", func(t *testing.T) {
+		s := newBucketAdoptTestFilerServer(t, rules()...)
+		s.beforeSave = func() {
+			s.saveRule(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/", Replication: "001"})
+		}
+		s.onRename = func() error { return status.Error(codes.Unavailable, "store down") }
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.EqualError(t, err, "move /mydata => /buckets/mydata: rpc error: code = Unavailable desc = store down")
+		bucketRule, found := s.savedConf().GetLocationConf("/buckets/mydata/")
+		require.True(t, found)
+		assert.True(t, proto.Equal(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/", Replication: "001"}, bucketRule), "%v", bucketRule)
 	})
 
 	t.Run("part of the directory moved", func(t *testing.T) {
@@ -581,13 +613,7 @@ func TestS3BucketAdoptChecksWormRetentionOfRulesSavedMeanwhile(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newBucketAdoptTestFilerServer(t, tc.bucket)
-			s.beforeSave = func() {
-				fc := s.savedConf()
-				fc.AddLocationConf(tc.another)
-				var buf bytes.Buffer
-				require.NoError(t, fc.ToText(&buf))
-				s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{Name: filer.FilerConfName, Content: buf.Bytes(), Attributes: &filer_pb.FuseAttributes{Md5: util.Md5(buf.Bytes())}})
-			}
+			s.beforeSave = func() { s.saveRule(t, tc.another) }
 			_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
 			assert.EqualError(t, err, "save filer.conf: path rules would shorten the WORM retention of the files moved to /buckets/mydata/logs/")
 			assert.Empty(t, s.renames)

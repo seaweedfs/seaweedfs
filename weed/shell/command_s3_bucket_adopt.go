@@ -231,10 +231,17 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		return nil
 	}
 
+	saved := make(map[string]*filer_pb.FilerConf_PathConf)
 	if !rulesSaved {
 		if err = updateFilerConf(commandEnv, func(fc *filer.FilerConf) error {
+			previous = make(map[string]*filer_pb.FilerConf_PathConf)
 			for _, rule := range newRules {
+				if prev, found := fc.GetLocationConf(rule.LocationPrefix); found {
+					previous[rule.LocationPrefix] = filer.ClonePathConf(prev)
+				}
 				fc.AddLocationConf(rule)
+				merged, _ := fc.GetLocationConf(rule.LocationPrefix)
+				saved[rule.LocationPrefix] = filer.ClonePathConf(merged)
 			}
 			// rules saved since the check above are kept, so check again what is saved
 			if shortened, _ := wormRulesMoved(fc, oldPrefix, newPrefix); len(shortened) > 0 {
@@ -277,9 +284,13 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		if rulesSaved {
 			return err
 		}
+		var changed []string
 		if undoErr := updateFilerConf(commandEnv, func(fc *filer.FilerConf) error {
+			changed = nil
 			for _, rule := range newRules {
-				if prev, found := previous[rule.LocationPrefix]; found {
+				if current, found := fc.GetLocationConf(rule.LocationPrefix); !found || !proto.Equal(current, saved[rule.LocationPrefix]) {
+					changed = append(changed, rule.LocationPrefix)
+				} else if prev, found := previous[rule.LocationPrefix]; found {
 					fc.SetLocationConf(prev)
 				} else {
 					fc.DeleteLocationConf(rule.LocationPrefix)
@@ -288,6 +299,9 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 			return nil
 		}); undoErr != nil {
 			return fmt.Errorf("%w; remove the path rules under %s with fs.configure -delete: %v", err, newPrefix, undoErr)
+		}
+		if len(changed) > 0 {
+			return fmt.Errorf("%w; path rules %s changed since they were saved and are left", err, strings.Join(changed, " "))
 		}
 		return err
 	}
