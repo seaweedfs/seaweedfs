@@ -50,8 +50,14 @@ func OutboundLocalAddr() *net.TCPAddr {
 // default timeouts, binding the local (source) address to the configured
 // -ip.bind value for non-loopback tcp targets. Loopback targets and non-tcp
 // networks (e.g. unix sockets) keep the OS-chosen source address: a routable
-// bind IP cannot originate a packet on the loopback interface.
+// bind IP cannot originate a packet on the loopback interface. An address an
+// in-process listener serves is reached through memory.
 func OutboundDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if strings.HasPrefix(network, "tcp") {
+		if conn, ok, err := DialInProcess(ctx, address); ok {
+			return conn, err
+		}
+	}
 	d := net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,

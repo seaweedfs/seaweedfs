@@ -1,0 +1,57 @@
+package util
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+func TestInProcessListenerServesDialsToItsAddress(t *testing.T) {
+	const address = "127.0.0.1:1"
+	l := NewInProcessListener(address)
+	var remote string
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remote = r.RemoteAddr
+		_, _ = io.Copy(w, r.Body)
+	})}
+	go server.Serve(l)
+	defer server.Close()
+
+	client := &http.Client{Transport: &http.Transport{DialContext: OutboundDialContext}}
+	resp, err := client.Post("http://"+address+"/x", "text/plain", strings.NewReader("hello"))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "hello" {
+		t.Fatalf("body = %q", body)
+	}
+	if remote != address {
+		t.Fatalf("RemoteAddr = %q, want %q", remote, address)
+	}
+
+	l.Close()
+	if _, ok, _ := DialInProcess(context.Background(), address); ok {
+		t.Fatal("a closed listener still took dials")
+	}
+}
+
+func TestDialInProcessWithoutListener(t *testing.T) {
+	if _, ok, err := DialInProcess(context.Background(), "127.0.0.1:2"); ok || err != nil {
+		t.Fatalf("ok=%v err=%v, want no in-process listener", ok, err)
+	}
+}
+
+func TestDialInProcessHonorsContext(t *testing.T) {
+	const address = "127.0.0.1:3"
+	l := NewInProcessListener(address)
+	defer l.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, ok, err := DialInProcess(ctx, address); !ok || err == nil {
+		t.Fatalf("ok=%v err=%v, want the context's error", ok, err)
+	}
+}
