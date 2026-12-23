@@ -504,6 +504,54 @@ func TestWriteFromALayoutGoneDuringThePickAsksForGrowth(t *testing.T) {
 	}
 }
 
+// The name's delete unpublishes the collection before it drops the layout, and
+// the collection created after it is found by a write it crowded: that write
+// asks no growth for it, whether the delete ran during the pick or was already
+// finishing when the pick began.
+func TestWriteFromALayoutTheNamesDeleteDroppedBindsNoSuccessor(t *testing.T) {
+	for _, deleteFirst := range []bool{false, true} {
+		topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":9100, "replication":"000"}], "limit":10}}}}`, 10000)
+		option := &VolumeGrowOption{ReplicaPlacement: vl.rp, Ttl: needle.EMPTY_TTL, DiskType: types.HardDriveType}
+		deleted, _ := topo.FindCollection("")
+		deleted.dropLock.Lock()
+		done := make(chan struct{})
+		deleteName := func() {
+			go func() {
+				_, finish, _ := topo.FenceGrowth("")
+				finish(true)
+				close(done)
+			}()
+			waitForLockWaiter(t, "(*Collection).drop")
+		}
+		if deleteFirst {
+			deleteName()
+		}
+		vl.accessLock.Lock()
+		topo.fileIdCeilingLock.Lock()
+		picked := make(chan error, 1)
+		go func() {
+			_, _, _, _, err := topo.PickForWrite(1, option, vl, 1)
+			picked <- err
+		}()
+		waitForParked(t, "(*Topology).PickForWrite")
+		if !deleteFirst {
+			deleteName()
+		}
+		topo.getOrCreateCollection("")
+		vl.accessLock.Unlock()
+		waitForLockWaiter(t, "(*Topology).recordFileIdCeiling")
+		deleted.dropLock.Unlock()
+		<-done
+		topo.fileIdCeilingLock.Unlock()
+		if err := <-picked; err != nil {
+			t.Fatal(err)
+		}
+		if option.collection != nil {
+			t.Errorf("delete first %v: a write from a layout the name's delete dropped bound the collection created after the delete", deleteFirst)
+		}
+	}
+}
+
 func TestFailedGrowListsNoCollection(t *testing.T) {
 	topo := NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
 	rp, _ := super_block.NewReplicaPlacementFromString("000")

@@ -976,8 +976,11 @@ const DefaultNeedleSizeEstimate uint64 = 1024 * 1024 // 1 MB
 
 func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption, volumeLayout *VolumeLayout, expectedDataSize uint64) (fileId string, count uint64, volumeLocationList *VolumeLocationList, shouldGrow bool, err error) {
 	var vid needle.VolumeId
+	// A layout leaves its collection only once dropped, so one dropped during
+	// the pick still names the collection found after it, unless a delete ran
+	// meanwhile and the name now holds another.
 	deletes := t.deletes.Load()
-	droppedBefore := volumeLayout.isDropped()
+	followDrop := t.fences.Load() == 0 && !volumeLayout.isDropped()
 	vid, count, volumeLocationList, shouldGrow, err = volumeLayout.PickForWrite(requestedCount, option)
 	// Its volumes are about to be deleted: a write placed there is lost, and a
 	// grow queued for it would recreate the collection after the delete.
@@ -986,11 +989,9 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 		return "", 0, nil, false, fmt.Errorf("collection %q is being deleted", option.Collection)
 	}
 	// nor into one recreated under the name once the delete is done; an assign
-	// retries a failed pick with this option. A layout leaves its collection
-	// only once it is dropped, so one dropped during this pick still names it,
-	// and a delete that dropped it moved deletes past the one bound.
+	// retries a failed pick with this option.
 	bound := func() bool {
-		if found && option.collection == nil && (c.hasLayout(volumeLayout) || !droppedBefore && volumeLayout.isDropped()) {
+		if found && option.collection == nil && (c.hasLayout(volumeLayout) || followDrop && volumeLayout.isDropped() && t.deletes.Load() == deletes) {
 			option.collection, option.deletesSeen = c, deletes
 		}
 		return option.collection != nil
