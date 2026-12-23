@@ -772,13 +772,13 @@ func (s *mergeMarkVolumeServer) VolumeMarkReadonly(_ context.Context, req *volum
 }
 
 func TestMarkSourcesReadonly(t *testing.T) {
-	first, second, readOnly := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{}
+	first, second, readOnly, strict := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{frozen: true}, &mergeMarkVolumeServer{frozen: true}
 	addr := func(s *mergeMarkVolumeServer) pb.ServerAddress {
 		return pb.NewServerAddressFromDataNode(startConfigureReplicationTestVolumeServer(t, s))
 	}
 	c := newMergeCmd(250000)
 	c.replicas = map[needle.VolumeId][]vidReplica{
-		7: {{server: addr(first)}, {server: addr(second)}, {server: addr(readOnly), readOnly: true}},
+		7: {{server: addr(first)}, {server: addr(second)}, {server: addr(readOnly), readOnly: true, canDelete: true}, {server: addr(strict), readOnly: true}},
 		9: {{server: addr(first)}},
 	}
 	plan := newMergePlan(c.volumeSizeLimit)
@@ -789,7 +789,7 @@ func TestMarkSourcesReadonly(t *testing.T) {
 	if err := c.markSourcesReadonly(dial, &out, plan); err != nil {
 		t.Fatalf("mark: %v", err)
 	}
-	for name, s := range map[string]*mergeMarkVolumeServer{"first": first, "second": second} {
+	for name, s := range map[string]*mergeMarkVolumeServer{"first": first, "second": second, "can-delete": readOnly} {
 		if len(s.got) != 1 {
 			t.Fatalf("%s replica: expected one mark, got %d", name, len(s.got))
 		}
@@ -797,11 +797,11 @@ func TestMarkSourcesReadonly(t *testing.T) {
 			t.Fatalf("%s replica: expected a persisted can-delete mark of volume 7, got %v", name, req)
 		}
 	}
-	if len(readOnly.got) != 0 {
-		t.Fatalf("readonly replica: expected no mark, got %v", readOnly.got)
+	if len(strict.got) != 0 {
+		t.Fatalf("strict readonly replica: expected no mark, got %v", strict.got)
 	}
-	if got := strings.Count(out.String(), "marked readonly (can delete)"); got != 2 {
-		t.Fatalf("expected two marked lines, got %q", out.String())
+	if got := strings.Count(out.String(), "marked readonly (can delete)"); got != 3 {
+		t.Fatalf("expected three marked lines, got %q", out.String())
 	}
 
 	healthy, failing := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{fail: "disk gone"}

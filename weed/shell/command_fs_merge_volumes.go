@@ -626,7 +626,8 @@ func (c *commandFsMergeVolumes) addReplica(server pb.ServerAddress, volume *mast
 // marked, it and the replicas marked so far are made writable again, since a
 // failed mark may still have landed, unless a mark that refuses deletes, such
 // as a scrub's, has replaced the merge's since. A replica that turned readonly
-// after the volume list was read stops the merge and keeps its mark.
+// after the volume list was read stops the merge and keeps its mark. One that
+// already took only deletes gets the persisted mark and keeps it.
 func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOption, writer io.Writer, plan *mergePlan) error {
 	checkWritable := func(vid needle.VolumeId, server pb.ServerAddress) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -657,11 +658,14 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 	var marked []markedReplica
 	for src := range plan.targets {
 		for _, r := range c.replicas[src] {
-			if r.readOnly {
+			if r.readOnly && !r.canDelete {
 				continue
 			}
-			err := checkWritable(src, r.server)
-			if err == nil {
+			var err error
+			if r.readOnly {
+				// low disk space also reports this, and lifts it once space is back
+				err = mark(src, r.server, false)
+			} else if err = checkWritable(src, r.server); err == nil {
 				marked = append(marked, markedReplica{src, r.server})
 				err = mark(src, r.server, false)
 			}
