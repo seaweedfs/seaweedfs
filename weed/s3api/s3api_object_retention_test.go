@@ -1435,3 +1435,40 @@ func TestHeadObjectLockHeadersNeedObjectLockConfiguration(t *testing.T) {
 		}
 	}
 }
+
+// The mode of a retention is fixed while the retention is active.
+func TestApplyObjectRetentionChangesTheModeOfAnExpiredOne(t *testing.T) {
+	const compliance, governance = s3_constants.RetentionModeCompliance, s3_constants.RetentionModeGovernance
+	hourAgo, inAnHour, tomorrow := time.Now().Add(-time.Hour), time.Now().Add(time.Hour), time.Now().Add(24*time.Hour)
+	for _, tt := range []struct {
+		name     string
+		from, to string
+		until    *time.Time // of the existing retention
+		wantErr  error
+	}{
+		{"expired compliance", compliance, governance, &hourAgo, nil},
+		{"expired governance", governance, compliance, &hourAgo, nil},
+		{"active compliance", compliance, governance, &inAnHour, ErrComplianceModeActive},
+		{"active governance", governance, compliance, &inAnHour, ErrGovernanceModeActive},
+		{"compliance without a date", compliance, governance, nil, ErrComplianceModeActive},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			entry := &filer_pb.Entry{Extended: map[string][]byte{s3_constants.ExtObjectLockModeKey: []byte(tt.from)}}
+			if tt.until != nil {
+				entry.Extended[s3_constants.ExtRetentionUntilDateKey] = []byte(strconv.FormatInt(tt.until.Unix(), 10))
+			}
+
+			err := applyObjectRetention(entry, &ObjectRetention{Mode: tt.to, RetainUntilDate: &tomorrow}, false)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+			want := tt.to
+			if tt.wantErr != nil {
+				want = tt.from
+			}
+			if got := string(entry.Extended[s3_constants.ExtObjectLockModeKey]); got != want {
+				t.Errorf("mode = %s, want %s", got, want)
+			}
+		})
+	}
+}
