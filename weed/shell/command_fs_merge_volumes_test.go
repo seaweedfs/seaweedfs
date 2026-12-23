@@ -786,7 +786,8 @@ func TestMarkSourcesReadonly(t *testing.T) {
 	dial := grpc.WithTransportCredentials(insecure.NewCredentials())
 
 	var out strings.Builder
-	if err := c.markSourcesReadonly(dial, &out, plan); err != nil {
+	undo, err := c.markSourcesReadonly(dial, &out, plan)
+	if err != nil {
 		t.Fatalf("mark: %v", err)
 	}
 	for name, s := range map[string]*mergeMarkVolumeServer{"first": first, "second": second, "can-delete": readOnly} {
@@ -803,10 +804,17 @@ func TestMarkSourcesReadonly(t *testing.T) {
 	if got := strings.Count(out.String(), "marked readonly (can delete)"); got != 3 {
 		t.Fatalf("expected three marked lines, got %q", out.String())
 	}
+	undo()
+	if !slices.Equal(first.writable, []uint32{7}) || !slices.Equal(second.writable, []uint32{7}) || first.strict || second.strict {
+		t.Fatalf("undo: expected the marked replicas made writable again keeping strict marks, got %v %v", first.writable, second.writable)
+	}
+	if len(readOnly.writable) != 0 || len(strict.writable) != 0 {
+		t.Fatalf("undo: replicas found readonly must keep their marks, got %v %v", readOnly.writable, strict.writable)
+	}
 
 	healthy, failing := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{fail: "disk gone"}
 	c.replicas[7] = []vidReplica{{server: addr(healthy)}, {server: addr(failing)}}
-	if err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), "mark volume 7 readonly") {
+	if _, err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), "mark volume 7 readonly") {
 		t.Fatalf("expected the mark failure, got %v", err)
 	}
 	if len(healthy.got) != 1 || !slices.Equal(healthy.writable, []uint32{7}) {
@@ -821,7 +829,7 @@ func TestMarkSourcesReadonly(t *testing.T) {
 
 	healthy, frozen := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{frozen: true}
 	c.replicas[7] = []vidReplica{{server: addr(healthy)}, {server: addr(frozen)}}
-	if err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), "became readonly") {
+	if _, err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), "became readonly") {
 		t.Fatalf("expected the frozen replica to stop the merge, got %v", err)
 	}
 	if !slices.Equal(healthy.writable, []uint32{7}) {
