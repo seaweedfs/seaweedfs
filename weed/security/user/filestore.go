@@ -10,16 +10,15 @@ import (
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/crypto/ssh"
 )
 
 // FileStore implements Store using a JSON file
 type FileStore struct {
-	filePath  string
-	users     map[string]*User
-	hasBcrypt bool
-	mu        sync.RWMutex
+	filePath      string
+	users         map[string]*User
+	maxBcryptCost int // highest cost among the users' hashes, 0 without any
+	mu            sync.RWMutex
 }
 
 // Store defines the interface for user storage and retrieval
@@ -133,21 +132,21 @@ func (s *FileStore) loadUsers() error {
 		if user.HomeDir != "" {
 			user.HomeDir = path.Clean(user.HomeDir)
 		}
+		if looksLikeBcryptHash(user.Password) && bcryptCost(user.Password) == 0 {
+			glog.Warningf("user %s has a malformed bcrypt hash as password, password logins will fail", user.Username)
+		}
 		s.users[user.Username] = user
 
 	}
-	s.refreshHasBcryptLocked()
+	s.refreshBcryptCostLocked()
 
 	return nil
 }
 
-func (s *FileStore) refreshHasBcryptLocked() {
-	s.hasBcrypt = false
+func (s *FileStore) refreshBcryptCostLocked() {
+	s.maxBcryptCost = 0
 	for _, u := range s.users {
-		if looksLikeBcryptHash(u.Password) {
-			s.hasBcrypt = true
-			return
-		}
+		s.maxBcryptCost = max(s.maxBcryptCost, bcryptCost(u.Password))
 	}
 }
 
@@ -207,17 +206,21 @@ func (s *FileStore) GetUser(username string) (*User, error) {
 func (s *FileStore) ValidatePassword(username string, password []byte) bool {
 	s.mu.RLock()
 	user, ok := s.users[username]
-	hasBcrypt := s.hasBcrypt
+	maxCost := s.maxBcryptCost
 	s.mu.RUnlock()
 
-	if !ok || len(user.Password) == 0 || len(password) == 0 {
-		if hasBcrypt && len(password) > 0 {
-			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, password)
-		}
+	if len(password) == 0 {
 		return false
 	}
-
-	return CheckPassword(user.Password, password)
+	if ok && CheckPassword(user.Password, password) {
+		return true
+	}
+	// Once the store has bcrypt hashes, a failed login that did not run bcrypt
+	// (unknown, key-only or plaintext user) must not stand out by being faster.
+	if maxCost > 0 && (!ok || bcryptCost(user.Password) == 0) {
+		dummyBcryptCompare(maxCost, password)
+	}
+	return false
 }
 
 // ValidatePublicKey checks if the public key is valid for the user
@@ -266,7 +269,7 @@ func (s *FileStore) GetUserPermissions(username string, path string) []string {
 func (s *FileStore) SaveUser(user *User) error {
 	s.mu.Lock()
 	s.users[user.Username] = user
-	s.refreshHasBcryptLocked()
+	s.refreshBcryptCostLocked()
 	s.mu.Unlock()
 
 	return s.saveUsers()
@@ -282,7 +285,7 @@ func (s *FileStore) DeleteUser(username string) error {
 	}
 
 	delete(s.users, username)
-	s.refreshHasBcryptLocked()
+	s.refreshBcryptCostLocked()
 	s.mu.Unlock()
 
 	return s.saveUsers()

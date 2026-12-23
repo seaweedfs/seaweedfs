@@ -79,10 +79,7 @@ func TestFileStoreValidatePasswordBcrypt(t *testing.T) {
 		&User{Username: "bob", Password: "plain"},
 		&User{Username: "keyonly", Password: "", PublicKeys: []string{"ssh-ed25519 AAAA"}},
 	)
-	s.refreshHasBcryptLocked()
-	if !s.hasBcrypt {
-		t.Fatal("expected hasBcrypt to be true")
-	}
+	s.refreshBcryptCostLocked()
 	if !s.ValidatePassword("alice", []byte("hunter2")) {
 		t.Error("FileStore rejected valid bcrypt password")
 	}
@@ -103,7 +100,7 @@ func TestFileStoreValidatePasswordBcrypt(t *testing.T) {
 	}
 }
 
-// The bcrypt flag must follow every path that changes the users: initial load,
+// The bcrypt cost must follow every path that changes the users: initial load,
 // SaveUser, DeleteUser and Reload.
 func TestFileStoreTracksBcryptAcrossUpdates(t *testing.T) {
 	hash, err := bcrypt.GenerateFromPassword([]byte("hunter2"), bcrypt.MinCost)
@@ -118,10 +115,10 @@ func TestFileStoreTracksBcryptAcrossUpdates(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	check := func(s *FileStore, step string, want bool) {
+	check := func(s *FileStore, step string, want int) {
 		t.Helper()
-		if s.hasBcrypt != want {
-			t.Errorf("%s: hasBcrypt = %v, want %v", step, s.hasBcrypt, want)
+		if s.maxBcryptCost != want {
+			t.Errorf("%s: maxBcryptCost = %d, want %d", step, s.maxBcryptCost, want)
 		}
 	}
 
@@ -130,12 +127,12 @@ func TestFileStoreTracksBcryptAcrossUpdates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check(s, "load plaintext", false)
+	check(s, "load plaintext", 0)
 
 	if err := s.SaveUser(&User{Username: "alice", Password: string(hash), Uid: 1002}); err != nil {
 		t.Fatal(err)
 	}
-	check(s, "save bcrypt user", true)
+	check(s, "save bcrypt user", bcrypt.MinCost)
 	if !s.ValidatePassword("alice", []byte("hunter2")) {
 		t.Error("saved bcrypt user rejected")
 	}
@@ -145,7 +142,7 @@ func TestFileStoreTracksBcryptAcrossUpdates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check(reopened, "load bcrypt", true)
+	check(reopened, "load bcrypt", bcrypt.MinCost)
 	if !reopened.ValidatePassword("alice", []byte("hunter2")) {
 		t.Error("bcrypt user rejected after loading the file")
 	}
@@ -153,14 +150,72 @@ func TestFileStoreTracksBcryptAcrossUpdates(t *testing.T) {
 	if err := s.DeleteUser("alice"); err != nil {
 		t.Fatal(err)
 	}
-	check(s, "delete bcrypt user", false)
+	check(s, "delete bcrypt user", 0)
 
 	writeUsers(string(hash))
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
-	check(s, "reload bcrypt", true)
+	check(s, "reload bcrypt", bcrypt.MinCost)
 	if !s.ValidatePassword("bob", []byte("hunter2")) {
 		t.Error("bcrypt user rejected after reload")
+	}
+}
+
+// In a store with bcrypt hashes, a failed login that skips the real bcrypt
+// check runs a dummy one at the highest cost in the store.
+func TestFileStoreDummyBcryptCompare(t *testing.T) {
+	low, err := bcrypt.GenerateFromPassword([]byte("hunter2"), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	high, err := bcrypt.GenerateFromPassword([]byte("hunter2"), 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var costs []int
+	orig := dummyBcryptCompare
+	dummyBcryptCompare = func(cost int, _ []byte) { costs = append(costs, cost) }
+	t.Cleanup(func() { dummyBcryptCompare = orig })
+
+	plainUsers := []*User{
+		{Username: "bob", Password: "plain"},
+		{Username: "keyonly"},
+		{Username: "broken", Password: string(low[:59])},
+	}
+	mixed := newTestStore(append([]*User{
+		{Username: "alice", Password: string(low)},
+		{Username: "carol", Password: string(high)},
+	}, plainUsers...)...)
+	mixed.refreshBcryptCostLocked()
+	plain := newTestStore(plainUsers...)
+	plain.refreshBcryptCostLocked()
+
+	for _, c := range []struct {
+		name, username, password string
+		store                    *FileStore
+		wantOK, wantDummy        bool
+	}{
+		{"unknown user", "nobody", "wrong", mixed, false, true},
+		{"key-only user", "keyonly", "wrong", mixed, false, true},
+		{"plaintext user, wrong password", "bob", "wrong", mixed, false, true},
+		{"malformed hash", "broken", "hunter2", mixed, false, true},
+		{"bcrypt user, wrong password", "alice", "wrong", mixed, false, false},
+		{"bcrypt user, right password", "alice", "hunter2", mixed, true, false},
+		{"plaintext user, right password", "bob", "plain", mixed, true, false},
+		{"empty password", "nobody", "", mixed, false, false},
+		{"store without bcrypt", "nobody", "wrong", plain, false, false},
+	} {
+		costs = nil
+		if got := c.store.ValidatePassword(c.username, []byte(c.password)); got != c.wantOK {
+			t.Errorf("%s: ValidatePassword = %v, want %v", c.name, got, c.wantOK)
+		}
+		if c.wantDummy && (len(costs) != 1 || costs[0] != 5) {
+			t.Errorf("%s: dummy costs = %v, want [5]", c.name, costs)
+		}
+		if !c.wantDummy && len(costs) != 0 {
+			t.Errorf("%s: dummy ran at %v, want none", c.name, costs)
+		}
 	}
 }

@@ -33,7 +33,7 @@ func NewUser(username string) *User {
 	}
 }
 
-// SetPassword sets a plaintext password for the user
+// SetPassword sets the stored password, a bcrypt hash or plaintext
 func (u *User) SetPassword(password string) {
 	u.Password = password
 }

@@ -2,14 +2,18 @@ package user
 
 import (
 	"crypto/subtle"
+	"fmt"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
 )
 
-// dummyBcryptHash is a valid cost-10 bcrypt hash used to equalize response
-// timing when a bcrypt-enabled store rejects an unknown user or empty password.
-var dummyBcryptHash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
+// dummyBcryptCompare spends the time of a bcrypt check at the given cost, for
+// logins that fail without one. Overridden in tests to observe the calls.
+var dummyBcryptCompare = func(cost int, password []byte) {
+	hash := fmt.Sprintf("$2a$%02d$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy", cost)
+	_ = bcrypt.CompareHashAndPassword([]byte(hash), password)
+}
 
 // hasBcryptPrefix reports whether s starts with a recognized bcrypt identifier.
 func hasBcryptPrefix(s string) bool {
@@ -30,6 +34,19 @@ func looksLikeBcryptHash(stored string) bool {
 		stored[4] >= '0' && stored[4] <= '9' &&
 		stored[5] >= '0' && stored[5] <= '9' &&
 		stored[6] == '$'
+}
+
+// bcryptCost returns the cost of a usable bcrypt hash, or 0 if stored is
+// plaintext or a malformed hash.
+func bcryptCost(stored string) int {
+	if len(stored) != 60 || !looksLikeBcryptHash(stored) {
+		return 0
+	}
+	cost, err := bcrypt.Cost([]byte(stored))
+	if err != nil {
+		return 0
+	}
+	return cost
 }
 
 // CheckPassword reports whether supplied matches the stored password.
