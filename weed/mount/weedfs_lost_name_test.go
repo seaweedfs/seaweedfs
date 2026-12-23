@@ -15,6 +15,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // lostNameRun is /tmp, looked up here and with no handle open, in a directory
@@ -303,6 +305,23 @@ func TestTruncateOfALostNameTheFilerCannotLookUp(t *testing.T) {
 		t.Fatalf("%d lookups of the name, and unstored changes: %v; want 2 and none", lookups, fh.dirtyMetadata)
 	}
 	wantStored(t, r.fake, "final", 1, 1)
+}
+
+// A send stores the cut and its answer is lost, then the rename takes the name
+// and the next send is refused. The renamed file may have the cut, so the
+// handle keeps it.
+func TestTruncateOfALostNameWhoseAnswerWasLost(t *testing.T) {
+	r := newLostNameRun(t)
+	fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+	r.fake.afterCreate = func() error {
+		r.fake.records["final"] = r.fake.records["tmp"]
+		delete(r.fake.records, "tmp")
+		return status.Error(codes.Unavailable, "the answer was lost")
+	}
+	r.truncate(1, 0, fuse.EIO)
+	if !fh.dirtyMetadata {
+		t.Fatal("the handle dropped a cut the filer may have stored")
+	}
 }
 
 // writeUnstored leaves the handle with one more chunk and not flushed.

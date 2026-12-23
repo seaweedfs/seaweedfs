@@ -38,6 +38,9 @@ type hardLinkFiler struct {
 	// beforeCreate, when set, runs once as the next create arrives, under the
 	// lock: another client's change that lands just before it.
 	beforeCreate func()
+	// afterCreate, when set, runs once after the next create is stored, under
+	// the lock; an error it returns is the answer the mount gets instead.
+	afterCreate func() error
 	// lookupEntered, when set, runs as a lookup of the name arrives, before
 	// it takes the store's lock.
 	lookupEntered func(ctx context.Context, name string)
@@ -127,6 +130,12 @@ func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 		return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
 	}
 	stored := s.store(r.Entry)
+	if after := s.afterCreate; after != nil {
+		s.afterCreate = nil
+		if err := after(); err != nil {
+			return nil, err
+		}
+	}
 	return &filer_pb.CreateEntryResponse{LogTsNs: stored.CommitTsNs, MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 		Directory:         r.Directory,
 		TsNs:              stored.CommitTsNs,
