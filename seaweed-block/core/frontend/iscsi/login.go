@@ -256,13 +256,14 @@ func (ln *LoginNegotiator) HandleLoginPDU(req *PDU, resolver TargetResolver) *PD
 			if !ln.captureSessionIdentity(params, resolver, resp) {
 				return resp
 			}
-			if ln.chapRequiredForSession() {
-				setLoginReject(resp, LoginStatusInitiatorErr, LoginDetailAuthFailed)
-				return resp
-			}
 			ln.isid = req.ISID()
 		} else if ln.phase != LoginPhaseSecurity && ln.phase != LoginPhaseOperational {
 			setLoginReject(resp, LoginStatusInitiatorErr, LoginDetailInitiatorError)
+			return resp
+		}
+		// However the login got here, CHAP comes before the operational stage.
+		if ln.chapRequiredForSession() && !ln.chapOK {
+			setLoginReject(resp, LoginStatusInitiatorErr, LoginDetailAuthFailed)
 			return resp
 		}
 		ln.phase = LoginPhaseOperational
