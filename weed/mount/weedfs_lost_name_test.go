@@ -648,6 +648,44 @@ func TestAwaitTakenNameOfASilentFiler(t *testing.T) {
 	}
 }
 
+// The table shows the name moved late in the wait, and the event's change to
+// the handle is held up: the wait still ends within lostNameWait.
+func TestAwaitTakenNameOfAHeldUpEvent(t *testing.T) {
+	r := newLostNameRun(t)
+	fh, _ := r.openForAWhile("fsync")
+	r.renameOnFiler("tmp", "final", 77)
+	// The event of another open file waits for that handle's lock.
+	r.fake.mu.Lock()
+	r.fake.store(&filer_pb.Entry{Name: "other", Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o644, Crtime: 2}})
+	r.fake.mu.Unlock()
+	r.cache("other")
+	header := r.header(2)
+	header.NodeId = r.wfs.inodeToPath.Lookup("/other", 2, false, false, 43, true)
+	out := &fuse.OpenOut{}
+	if code := r.wfs.Open(make(chan struct{}), &fuse.OpenIn{InHeader: header, Flags: uint32(os.O_RDONLY)}, out); code != fuse.OK {
+		t.Fatalf("open other: %v", code)
+	}
+	other := r.wfs.GetHandle(FileHandleId(out.Fh))
+	held := r.wfs.fhLockTable.AcquireLock("test", other.fh, util.ExclusiveLock)
+	t.Cleanup(func() {
+		r.wfs.fhLockTable.ReleaseLock(other.fh, held)
+		r.wfs.metaCache.WaitForEntryInvalidations()
+		r.wfs.ReleaseHandle(FileHandleId(out.Fh))
+	})
+	if err := r.wfs.metaCache.ApplyMetadataResponse(context.Background(), peerDelete(t, r.fake, "other"), meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatal(err)
+	}
+	moved := time.AfterFunc(lostNameWait*7/10, func() { r.wfs.inodeToPath.MovePath("/tmp", "/final", r.inode) })
+	defer moved.Stop()
+	start := time.Now()
+	if r.wfs.awaitTakenName(fh, "/tmp") {
+		t.Fatal("the event came")
+	}
+	if took := time.Since(start); took > lostNameWait*13/10 {
+		t.Fatalf("the wait took %v", took)
+	}
+}
+
 // The unstored write is an append, which goes through the filer. Another client
 // took the name: the handle keeps the write for the file's new name.
 func TestTruncateOfALostNameKeepsAnUnstoredAppend(t *testing.T) {

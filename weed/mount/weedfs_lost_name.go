@@ -95,17 +95,18 @@ func (wfs *WFS) awaitLostName(header *fuse.InHeader, name util.FullPath, since t
 // for what has it now.
 func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), lostNameWait)
+	deadline := start.Add(lostNameWait)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	if start.Sub(time.Unix(0, fh.openedToWrite.Load())) < lostNameWait || !wfs.lostNameOnFiler(ctx, fh, name, nil) {
 		return false
 	}
 	// It ends as well when the event leaves the handle at a name which another
 	// client's file has.
-	for ; time.Since(start) < lostNameWait && fh.takenName.Load() != name; time.Sleep(5 * time.Millisecond) {
+	for ; time.Now().Before(deadline) && fh.takenName.Load() != name; time.Sleep(5 * time.Millisecond) {
 		if inode, found := wfs.inodeToPath.GetInode(name); !found || inode != fh.inode {
 			// The table is changed first, then the handle.
-			if !wfs.metaCache.WaitForEntryInvalidationsWithin(lostNameWait) {
+			if !wfs.metaCache.WaitForEntryInvalidationsWithin(time.Until(deadline)) {
 				return false
 			}
 			// A hard-linked file without a name here may have one elsewhere:
