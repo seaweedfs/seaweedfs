@@ -67,13 +67,18 @@ func (c *commandS3CleanUploads) Do(args []string, commandEnv *CommandEnv, writer
 	}
 
 	lock := newObjectWriteLock(commandEnv)
+	var failed []string
 	for _, bucket := range buckets {
 		if err := c.cleanupUploads(commandEnv, writer, filerBucketsPath, bucket.Name, *uploadedTimeAgo, lock); err != nil {
 			fmt.Fprintf(writer, "failed cleanup uploads for bucket %s: %v\n", bucket.Name, err)
+			failed = append(failed, bucket.Name)
 		}
 	}
+	if len(failed) > 0 {
+		return fmt.Errorf("failed cleanup uploads for %d of %d buckets: %s", len(failed), len(buckets), strings.Join(failed, ", "))
+	}
 
-	return err
+	return nil
 }
 
 func (c *commandS3CleanUploads) cleanupUploads(commandEnv *CommandEnv, writer io.Writer, filerBucketsPath string, bucket string, timeAgo time.Duration, lock objectWriteLock) error {
