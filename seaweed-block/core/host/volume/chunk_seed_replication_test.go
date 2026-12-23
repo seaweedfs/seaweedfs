@@ -64,6 +64,7 @@ func restoredHostWrites(t *testing.T, inheritedLSN uint64, observerAfterSeed boo
 		}
 		head.Epoch, head.Holder, head.ClaimID = 1, "old/r1", "old-claim"
 		head.Current, head.Position = &name, inheritedLSN
+		head.State = layout.StateDetached // the old holder handed over
 		if err := st.UpdateHead(ctx, head.Gen, head, layout.CauseCommit); err != nil {
 			t.Fatal(err)
 		}

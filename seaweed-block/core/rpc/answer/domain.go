@@ -18,6 +18,23 @@ func isDomainKind(kind Kind) bool {
 	return kind.Name == "server_domain" || strings.HasPrefix(kind.Name, "guard/")
 }
 
+// Three codes of a named volume's control entry (Block 1.2), each a refusal
+// with nothing done, none retried as sent (the server's message is the cure):
+//
+//	named_request_unchecked     the request changes a named volume and names no
+//	                            incarnation (or this process cannot name its own):
+//	                            send it with the incarnation of the process it is
+//	                            aimed at (<id>,<epoch>, from that process's start line).
+//	named_incarnation_mismatch  the request's token and this process's are NOT EQUAL:
+//	                            that is all it proves. It is not proof of a restart (a
+//	                            restart keeps the epoch) nor of another holder; read the
+//	                            incarnation of the process the request is meant for and
+//	                            never resend a token that was refused.
+//	not_holder                  THIS PROCESS HAS NO LOCAL BINDING TO THE VOLUME's RECORD
+//	                            (before its opening, or after the binding was
+//	                            released): NOTHING WAS SENT to the store. It is not
+//	                            proof that another holder exists, nor that this
+//	                            process has exited.
 func addDomainCells(registry map[key]Policy) {
 	for _, phase := range []Phase{Unsent, PossiblyAdmitted} {
 		for _, code := range strings.Fields(`awaiting_assignment bad_request base_installing canceled capture_refused closing
@@ -28,11 +45,12 @@ invalid_name invalid_policy layout_busy layout_refused lsn_behind method_not_all
 not_chunk_volume not_found not_primary operation_capacity operation_conflict operation_handle_mismatch
 operation_incomplete operation_intent_conflict operation_not_found operation_retired outcome_unknown
 plain_detach_busy plain_detach_unsupported precopy_not_converged precopy_unknown queue_full reconciling
-remote_full remote_unavailable schedule_not_running snapshot_delete_requires_operation snapshot_deleting
+remote_full remote_unavailable store_not_synced schedule_not_running snapshot_delete_requires_operation snapshot_deleting
 snapshot_exists snapshot_generation_mismatch snapshot_generation_unavailable snapshot_has_dependents
 snapshot_limit snapshot_name_taken snapshot_not_found snapshot_operations_unsupported target_exists
 unknown_cut_id volume_not_served volume_not_found restore_source_not_own not_admitted target_live
-identity_mismatch volume_deleting conflict unsupported_api_version unsupported_error_code`) {
+identity_mismatch volume_deleting conflict unsupported_api_version unsupported_error_code named_volume_unsupported
+named_request_unchecked named_incarnation_mismatch not_holder`) {
 			registry[key{phase, Kind{Name: "server_domain", ServerCode: code}}] = Policy{Retry: Never}
 		}
 		registry[key{phase, LeaseBarrier("")}] = Policy{"not_admitted", true, Recover, "", 0}
@@ -55,6 +73,7 @@ identity_mismatch volume_deleting conflict unsupported_api_version unsupported_e
 		{"snapshot_delete_requires_operation", false, "delete through the snapshot operation interface with a stable request id"},
 		{"snapshot_has_dependents", false, "remove dependent volumes or release their dependency before resuming the same request id"},
 		{"restore_source_not_own", false, "use a source that owns its snapshot's chunks"},
+		{"named_volume_unsupported", false, "this operation does not support an object-named volume; do not retry it"},
 		{"volume_not_found", false, "check the recorded volume identity"},
 		{"target_exists", false, "read the existing target and reconcile the original operation"},
 		{"volume_deleting", false, "resume the existing deletion instead of creating a new operation"},

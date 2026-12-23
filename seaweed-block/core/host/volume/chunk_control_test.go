@@ -82,6 +82,10 @@ func (f *fakeChunkControl) DeleteSnapshot(ctx context.Context, vol, name string)
 	f.calls++
 	return f.state, f.err
 }
+func (f *fakeChunkControl) DeleteSnapshotAt(ctx context.Context, vol, name string, gen uint64) (string, error) {
+	f.calls++
+	return f.state, f.err
+}
 func (f *fakeChunkControl) Usage(ctx context.Context, vol string) (chunkstore.Usage, error) {
 	f.calls++
 	f.remember(ctx)
@@ -281,6 +285,13 @@ func TestStatusServer_ChunkErrorBodyIsTyped(t *testing.T) {
 		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkLayerDetached, storage.ErrChunkRemoteUnavailable, context.Canceled), "closing", 409, false},
 		{fmt.Errorf("x: %w", storage.ErrChunkLayerDetached), "closing", 409, false},
 		{fmt.Errorf("%w: %w", durable.ErrDetachAborted, storage.ErrChunkRemoteUnavailable), "detach_aborted", 409, true},
+		// A confirmed abort whose upload the store's rule refused names that
+		// cause (nothing published, Live, serving resumed); the unknown and
+		// the fence keep their precedence over it.
+		{fmt.Errorf("%w: %w", durable.ErrDetachAborted, storage.ErrChunkStoreNotSynced), "store_not_synced", 503, true},
+		{fmt.Errorf("%w: %w", durable.ErrDetachOutcomeUnknown, storage.ErrChunkStoreNotSynced), "outcome_unknown", 503, true},
+		{errors.Join(storage.ErrChunkLayerFenced, storage.ErrChunkStoreNotSynced), "fenced", 409, false},
+		{fmt.Errorf("x: %w", storage.ErrChunkStoreNotSynced), "store_not_synced", 503, true},
 		// The detach sentinels decide even over a catalog-error cause (which
 		// alone maps to its own code), and without the storage CAS sentinel.
 		{fmt.Errorf("%w: %w", durable.ErrDetachAborted, &chunkstore.CatalogError{Code: chunkstore.CodeSnapshotExists, Message: "m"}), "detach_aborted", 409, true},

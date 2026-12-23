@@ -174,3 +174,44 @@ func scheduleKeepOf(s Snapshot) int {
 	}
 	return DefaultScheduleKeep
 }
+
+// ErrInvalidKeepLabel: a scheduled snapshot's keep label is missing or not a
+// positive decimal count (named records only; the legacy pass takes the
+// default for it).
+var ErrInvalidKeepLabel = errors.New("retain: scheduled snapshot keep label missing or not a positive decimal count")
+
+// StrictKeepLabel parses a scheduled snapshot's keep label: present and a
+// positive decimal count, or ErrInvalidKeepLabel.
+func StrictKeepLabel(labels map[string]string) (int, error) {
+	v, ok := labels[LabelScheduleKeep]
+	if !ok {
+		return 0, fmt.Errorf("%w: absent", ErrInvalidKeepLabel)
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 || strconv.Itoa(n) != v {
+		return 0, fmt.Errorf("%w: %q", ErrInvalidKeepLabel, v)
+	}
+	return n, nil
+}
+
+// CheckNamed refuses what a named record's pass cannot rank: a zero creation
+// time on any snapshot, or a newest scheduled snapshot whose keep label is
+// not strict. It writes nothing; the plan is then Plan's.
+func CheckNamed(snaps []Snapshot) error {
+	var newest *Snapshot
+	for i := range snaps {
+		s := &snaps[i]
+		if s.CreatedNs == 0 {
+			return fmt.Errorf("retain: snapshot %q has no creation time; a named pass cannot rank it", s.Name)
+		}
+		if s.Class == layout.ClassScheduled && (newest == nil || s.CreatedNs > newest.CreatedNs || s.CreatedNs == newest.CreatedNs && s.Name < newest.Name) {
+			newest = s
+		}
+	}
+	if newest != nil {
+		if _, err := StrictKeepLabel(newest.Labels); err != nil {
+			return fmt.Errorf("newest scheduled snapshot %q: %w", newest.Name, err)
+		}
+	}
+	return nil
+}

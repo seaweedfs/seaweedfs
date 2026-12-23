@@ -559,3 +559,39 @@ func TestCutCLIFullStoreAnswerKeepsItsFailureClass(t *testing.T) {
 		})
 	}
 }
+
+// A store_not_synced answer (the named volume's upload refused for a rule
+// that does not fsync) is terminal for the command, as remote_full is: the
+// typed code and its retryable flag, at the admission or at the poll.
+func TestCutCLIStoreNotSyncedAnswerIsTerminal(t *testing.T) {
+	for _, admitted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("admitted=%v", admitted), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				posts, polls := 0, 0
+				installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodPost {
+						posts++
+						if admitted {
+							return cutPollReply(202, `{"apiVersion":1,"code":"in_progress","cutID":"sync-cut","sequence":1}`), nil
+						}
+					} else {
+						polls++
+					}
+					id := ""
+					if admitted {
+						id = "sync-cut"
+					}
+					return cutPollReply(503, fmt.Sprintf(`{"apiVersion":1,"code":"store_not_synced","cutID":%q,"message":"set the rule","retryable":true}`, id)), nil
+				})
+				code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut")
+				wantPolls := 0
+				if admitted {
+					wantPolls = 1
+				}
+				if code != 1 || !strings.Contains(out, `"code":"store_not_synced"`) || posts != 1 || polls != wantPolls {
+					t.Fatalf("store_not_synced not terminal: exit=%d posts=%d polls=%d body=%s", code, posts, polls, out)
+				}
+			})
+		})
+	}
+}

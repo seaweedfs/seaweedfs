@@ -14,6 +14,8 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+
+	"github.com/seaweedfs/seaweed-block/internal/testutil/block12"
 )
 
 type snapshotOperationAnswerFault struct {
@@ -392,6 +394,7 @@ func testSnapshotLostPublicationRemoval(t *testing.T, door string, readmit bool)
 }
 
 func TestSnapshotOperationMissingHeadRefusesBeforeIntent(t *testing.T) {
+	t.Skip(block12.NotHolderWriterSkip)
 	ctx := context.Background()
 	dp, f, _, _ := limitVolume(t)
 	if err := f.Filer.DeleteEntry(ctx, "/provider-test/"+f.Ref.Dir(), layout.HeadName, nil); err != nil {

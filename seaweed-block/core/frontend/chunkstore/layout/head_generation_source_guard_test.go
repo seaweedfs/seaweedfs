@@ -187,7 +187,13 @@ func TestHeadGenerationComparedOnlyByConditionalUpdate(t *testing.T) {
 		"core/frontend/chunkstore/clean_b.go RemoveUnreachableAll fresh.Gen != closed.Gen":  1, // cache provenance; TestMaintenanceBatchDropsReachabilityAfterPublication
 		"core/frontend/chunkstore/clean_b.go RemoveUnreachableAll opened.Gen != base.Gen+1": 1, // refuse stale preparation after begin; TestMaintenanceBatchDropsReachabilityAfterPublication
 		"core/frontend/chunkstore/layout/remove.go removePlanned h.Gen != batch.base.Gen":   2, // close read/view race before preparing; TestMaintenanceBatchDropsReachabilityAfterPublication
-		"core/frontend/chunkstore/layout_verify.go VerifyLayout head.Gen != heads[p].Gen":   1, // read-only observation window; TestVerifyLayoutRequiresStableHeadForMissingAndOrphans
+		"core/frontend/chunkstore/layout_verify.go VerifyLayout head.Gen != heads[p].Gen":   1,
+		"core/frontend/chunkstore/holder_store.go heldBy r.Gen < prior.Gen":                 1, // the holder's one decision (its maintenance pass, its cleaner): stops on a record older than its own (rule 1); a refusal only, nothing written or deleted; TestCleanNamedWritesNoRecord, TestNamedCleanRefusesARecordThisProcessNoLongerHolds
+		"core/frontend/chunkstore/layout/binding.go Settle h.Gen == b.last.Gen+1":           1, // rule 2's read while a reply is lost: the lost write landed (Block 1.2); TestBlock12Step1_LostBeginIsResentAndTheCutCompletes
+		"core/frontend/chunkstore/layout/binding.go Settle h.Gen == b.last.Gen":             1, // rule 2's read: the lost write did not land, resend as itself; TestBlock12Step1_LostBeginIsResentAndTheCutCompletes // read-only observation window; TestVerifyLayoutRequiresStableHeadForMissingAndOrphans
+		"core/frontend/chunkstore/layout/start_at.go atCheck h.Gen != at.Gen":               1, // the exact version a named claim names (one helper, called on StartAt's read and again on the read its conditional write is built on); TestStartAtRechecksTheVersionInTheClaim
+		"core/frontend/chunkstore/layout/recover_at.go restoreCheck h.Gen != r.At.Gen":      1, // the exact version a restore names (one helper, called on RecoverAt's read and again on the read its conditional write is built on); TestRecoverAtRefusesARecordThatMovedUnderIt
+		"core/frontend/chunkstore/layout/recover_at.go restoresOwnResult h.Gen > r.At.Gen":  1, // a rerun is this restore's own result only ABOVE the generation it named (a restore built on g lands above g); it selects rule 4's restart, whose own conditional write follows (the same-g case); TestRecoverAtOwnResultNeedsARealEarlierRestore
 		"core/frontend/chunkstore/layout/list_chain.go ListSlotRefusal now.Gen != h.Gen":    1, // read-only same-generation confirm that HEAD still names an intent whose page is gone; it only types a refusal and is no write precondition; TestListSlotRefusalNeedsHeadToStillNameTheIntent
 
 		"core/storage/chunk_head_belt.go confirmChunkHead got.Gen != want.Gen":         1, // publication confirmation
@@ -199,6 +205,8 @@ func TestHeadGenerationComparedOnlyByConditionalUpdate(t *testing.T) {
 		"core/storage/chunk_layer.go stage sc.headGen == l.head.Gen":                   1, // staged image cache
 		"core/storage/chunk_memremote.go CASHead expected.Gen != m.head.Gen":           1, // in-memory conditional update
 		"core/storage/chunk_publish_settled.go noteSettled next.Gen == prev.Gen":       1, // publication notification deduplication
+
+		"internal/testutil/vmpair/pair.go Decide o.Gen > l.Gen": 1, // a test harness's decision, never a product one: the record it observed is exactly one opening after the label it wrote; only test code imports the package; TestTheResumeDecisionTermByTerm
 	}
 	seen := map[string]int{}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {

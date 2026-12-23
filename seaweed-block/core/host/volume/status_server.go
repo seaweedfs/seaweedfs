@@ -71,6 +71,7 @@ type StatusServer struct {
 	nvmeSource      nvmeStatusSource
 	guestSources    map[string]func() int // frontend -> guests connected now
 	ublkSource      ublkStatusSource
+	ublkNote        string // under mu: SetUblkNote
 	runtimeSource   runtimeRecoverySource
 	frontendCaps    []FrontendTransportCapability
 	nvmePending     bool         // configured listener has not started (or is stopping)
@@ -173,8 +174,9 @@ type NVMeStatus struct {
 
 // UblkStatus is the /status/ublk body: the ublk device's request counters.
 type UblkStatus struct {
-	VolumeID string     `json:"volumeID"` // the served volume
-	Stats    ublk.Stats `json:"stats"`    // the ublk device's request counters since start
+	VolumeID string     `json:"volumeID"`       // the served volume
+	Stats    ublk.Stats `json:"stats"`          // the ublk device's request counters since start
+	Note     string     `json:"note,omitempty"` // what the process says about serving on ublk (a named volume: any exit is an I/O error to the guest); absent when it says nothing
 }
 
 const (
@@ -339,6 +341,13 @@ func (s *StatusServer) SetUblkStatusSource(src ublkStatusSource) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ublkSource = src
+}
+
+// SetUblkNote sets the sentence /status/ublk carries (empty: none).
+func (s *StatusServer) SetUblkNote(note string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ublkNote = note
 }
 
 // SetNVMeStatusSource enables /status/nvme with a read-only target snapshot.
@@ -538,14 +547,14 @@ func (s *StatusServer) handleStatusUblk(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.mu.Lock()
-	src := s.ublkSource
+	src, note := s.ublkSource, s.ublkNote
 	s.mu.Unlock()
 	if src == nil {
 		http.Error(w, "ublk status source unavailable", http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(UblkStatus{VolumeID: p.VolumeID, Stats: src.Stats()})
+	_ = json.NewEncoder(w).Encode(UblkStatus{VolumeID: p.VolumeID, Stats: src.Stats(), Note: note})
 }
 
 // GuestsStatus is /status/guests: the guests connected now through each
@@ -628,8 +637,12 @@ func (s *StatusServer) statusProjection() StatusProjection {
 	s.mu.Lock()
 	nvmePending := s.nvmePending
 	p.Healthy = p.Healthy && !nvmePending
-	p.FrontendPrimaryReady = p.FrontendPrimaryReady && !nvmePending
 	src := s.durableSource
+	if bound, ok := src.(interface{ RecordBound() bool }); ok && bound.RecordBound() {
+		// Block 1.2: bound by its record; the backend's own gate below decides.
+		p.Healthy, p.FrontendPrimaryReady = !nvmePending, true
+	}
+	p.FrontendPrimaryReady = p.FrontendPrimaryReady && !nvmePending
 	masterWait := s.masterWait
 	s.mu.Unlock()
 	// INV-FE-PRIMARY-READY-OPERATIONAL-001: not FrontendPrimaryReady while the
@@ -656,6 +669,9 @@ func (s *StatusServer) statusProjection() StatusProjection {
 		}
 	}
 	leaseNotHeld := s.view.workspaceLeaseNotHeld()
+	if bound, ok := src.(interface{ RecordBound() bool }); ok && bound.RecordBound() {
+		leaseNotHeld = false // Block 1.2: bound to its record by its own restart write; no master lease asked
+	}
 	// Read once: the refusal is the cause of the backend's refusal too, so
 	// it is named before the backend's generic reason.
 	profileRefusal := s.view.ackProfileRefusal()

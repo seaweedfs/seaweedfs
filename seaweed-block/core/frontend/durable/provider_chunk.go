@@ -34,6 +34,10 @@ type ChunkGeometry struct {
 	NumBlocks   uint64
 	BlockSize   uint32
 	ChunkBlocks uint32
+	// FormatLevel is the format level the chunk layer will attach at (with
+	// HEAD's version it decides whether the layer commits by change, which
+	// an object-named volume needs).
+	FormatLevel uint8
 }
 
 // ErrChunkNotPrimary and ErrChunkEpochStale are the causes of a cut the
@@ -147,7 +151,10 @@ func finalLayoutStartRefusal(err error) bool {
 		errors.Is(err, layout.ErrNotHolder) || errors.Is(err, layout.ErrIdentity) ||
 		errors.Is(err, layout.ErrCorrupt) || errors.Is(err, layout.ErrMalformed) ||
 		errors.Is(err, layout.ErrMissing) || errors.Is(err, layout.ErrHeadTooLarge) ||
-		errors.Is(err, chunkstore.ErrLegacyStore)
+		errors.Is(err, chunkstore.ErrLegacyStore) || errors.Is(err, ErrOpeningStopped) ||
+		errors.Is(err, layout.ErrPublished) || errors.Is(err, layout.ErrNotAtVersion) || errors.Is(err, layout.ErrNamedNeedsStartAt) ||
+		errors.Is(err, layout.ErrNotAtRestore) || errors.Is(err, layout.ErrRestoreOnRecordsCopy) || errors.Is(err, layout.ErrRestoreUnfenced) ||
+		errors.Is(err, ErrNamedOpeningRefused)
 }
 
 // startChunkAuthorityWait starts the authority wait of recovery gen,
@@ -407,7 +414,7 @@ func (p *DurableProvider) attachChunk(ctx context.Context, volumeID string, h *v
 	}
 	ws := h.storage.(*storage.WALStore)
 	id, _, _ := ws.LayoutIdentity()
-	if err := ws.SetLayoutIdentity(id, false); err != nil {
+	if err := clearLocalFresh(ws, id); err != nil {
 		return err
 	}
 	// RULE-FRESH-KNOWN-ZERO order: the marker is retired (above), THEN the
@@ -433,8 +440,12 @@ func (p *DurableProvider) attachChunk(ctx context.Context, volumeID string, h *v
 		// can publish, until marker retirement is durably committed.
 		h.chunk = layer
 		h.chunkPending = nil
+		// Guest admission reads the layer's fence AND the bound binding's own
+		// loss (a loss the background settler alone saw stops guest writes
+		// at once, with no notification in between).
+		lost := h.bindingLost
 		h.backend.mu.Lock()
-		h.backend.chunkFenced = layer.Fenced
+		h.backend.chunkFenced = func() bool { return layer.Fenced() || (lost != nil && lost() != nil) }
 		h.backend.mu.Unlock()
 		p.startChunkLoop(volumeID, h, layer)
 		p.inflight.Add(1) // under p.mu with closed false: Close joins the watcher
@@ -447,7 +458,8 @@ func (p *DurableProvider) attachChunk(ctx context.Context, volumeID string, h *v
 // and not already running. The caller holds h.attachMu and p.mu.
 func (p *DurableProvider) startChunkLoop(volumeID string, h *volHandle, layer storage.ChunkLayer) {
 	snapshotsOn := p.cfg.ChunkSnapshotPeriod > 0 && p.cfg.ChunkScheduledSnapshot != nil
-	if (p.cfg.ChunkCaptureInterval <= 0 && (p.cfg.ChunkMaintenanceInterval <= 0 || p.cfg.ChunkMaintenance == nil) && !snapshotsOn) || h.chunkStop != nil {
+	timer, _ := p.cutTimerFor(h.born)
+	if (!p.automaticCuts(timer) && (p.cfg.ChunkMaintenanceInterval <= 0 || p.cfg.ChunkMaintenance == nil) && !snapshotsOn) || h.chunkStop != nil {
 		return
 	}
 	loopCtx, cancel := context.WithCancel(context.Background())
@@ -459,7 +471,7 @@ func (p *DurableProvider) startChunkLoop(volumeID string, h *volHandle, layer st
 	} else if h.snapshots == nil {
 		h.snapshots = &snapshotSlot{s: newSnapshotSchedule(volumeID, p.cfg.ChunkSnapshotPeriod, time.Now()), dueNow: make(chan struct{}, 1)}
 	}
-	if p.cfg.ChunkCaptureInterval <= 0 {
+	if !p.automaticCuts(timer) {
 		h.cutWait = nil
 	} else if h.cutWait == nil {
 		h.cutWait = &cutWaitSlot{}
@@ -475,7 +487,10 @@ func (p *DurableProvider) startChunkLoop(volumeID string, h *volHandle, layer st
 	}
 	lin := h.chunkLineage
 	current := func() bool { return p.maintenanceCurrent(volumeID, h, layer, lin) }
-	go p.chunkBackground(loopCtx, cancel, volumeID, layer, h.chunkDone, current, h.snapshots, h.cutWait, h.maintKick)
+	// THE LOOP's ARM: taken here, at the opening's end, before the worker exists. The first maintenance due is
+	// counted from it, however late the worker runs.
+	armed := time.Now()
+	go p.chunkBackground(loopCtx, cancel, volumeID, layer, h.chunkDone, current, h.snapshots, h.cutWait, h.maintKick, h.born, armed)
 }
 
 func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h *volHandle) (storage.ChunkLayer, error) {
@@ -488,11 +503,22 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		return nil, fmt.Errorf("durable: %s storage is %T, not a walstore", ImplWALStoreChunk, h.storage)
 	}
 	proj := p.view.Projection()
-	if !chunkAuthority(proj, volumeID) {
+	fromRecord := false
+	p.mu.Lock()
+	openAt, restore := h.openAt, h.restore
+	p.mu.Unlock()
+	if openAt != nil {
+		// No master: the record decides, through the exact version's claim
+		// (or this copy's restart); the line is latched from the opening.
+		proj = frontend.Projection{VolumeID: volumeID, ReplicaID: proj.ReplicaID, EndpointVersion: recordBoundEndpointVersion, Healthy: true}
+		fromRecord = true
+	} else if !chunkAuthority(proj, volumeID) {
+		// The birth decides the path: a volume born before 1.2 starts only with
+		// the master's projection (the authority wait); no start on its record.
 		return nil, errChunkNoAuthority
 	}
 	if check := p.cfg.ChunkAttachCheck; check != nil {
-		g := ChunkGeometry{NumBlocks: uint64(ws.NumBlocks()), BlockSize: uint32(ws.BlockSize()), ChunkBlocks: p.cfg.ChunkBlocks}
+		g := ChunkGeometry{NumBlocks: uint64(ws.NumBlocks()), BlockSize: uint32(ws.BlockSize()), ChunkBlocks: p.cfg.ChunkBlocks, FormatLevel: attachFormatLevel(proj.FormatLevel)}
 		cctx, cancel := context.WithTimeout(ctx, chunkAttachTimeout)
 		stop := context.AfterFunc(p.closeCtx, cancel)
 		err := check(cctx, volumeID, g)
@@ -513,10 +539,41 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		return nil, e
 	}
 	sctx, scancel := context.WithTimeout(ctx, chunkAttachTimeout)
-	layoutHead, cleanStop, err = startLayoutRoot(sctx, ws, st, layout.HolderID{Epoch: proj.Epoch, Holder: holder})
+	if openAt != nil {
+		if restore != nil {
+			layoutHead, err = startLayoutRestore(sctx, ws, st, h, holder, p.cfg.ChunkEndpoint, *restore)
+		} else {
+			layoutHead, err = startLayoutAt(sctx, ws, st, h, holder, p.cfg.ChunkEndpoint, *openAt)
+		}
+		if err == nil {
+			proj.Epoch = layoutHead.Epoch
+			lin = chunkLineage{volumeID: proj.VolumeID, replicaID: proj.ReplicaID, epoch: proj.Epoch, endpoint: proj.EndpointVersion}
+		}
+	} else {
+		layoutHead, cleanStop, err = startLayoutRoot(sctx, ws, st, layout.HolderID{Epoch: proj.Epoch, Holder: holder, Endpoint: p.cfg.ChunkEndpoint}, attachFormatLevel(proj.FormatLevel))
+	}
 	scancel()
 	if err != nil {
 		return nil, err
+	}
+	// The kind of the record, fixed for this open: a record that carries a
+	// birth is named and binds the process; one without a birth is a
+	// master-leased volume's, whose lease stays its stop (no record binding).
+	named := layoutHead.CarriesBirth()
+	if named != fromRecord {
+		return nil, fmt.Errorf("durable: %s: the record's kind (named %t) is not the opening's (from the record %t)", volumeID, named, fromRecord)
+	}
+	// Only now: this process's own claim or restart write was accepted on the
+	// record's line: a named volume's process is bound by its record.
+	line := proj
+	if named {
+		p.record.bound.Store(&line)
+	}
+	if fromRecord {
+		// The frontends start only once the backend admits I/O, so the
+		// record's line latches the backend's identity here (no assignment).
+		h.backend.SetIdentity(frontend.Identity{VolumeID: line.VolumeID, ReplicaID: line.ReplicaID,
+			Epoch: line.Epoch, EndpointVersion: line.EndpointVersion})
 	}
 	me := layout.HolderID{Epoch: layoutHead.Epoch, Holder: layoutHead.Holder, ClaimID: layoutHead.ClaimID}
 	p.mu.Lock()
@@ -539,7 +596,39 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		}
 		p.mu.Lock()
 		h.layoutHolder, h.layoutHead, h.layoutRemote = me, st, inner
+		h.born = named
 		p.mu.Unlock()
+		// Block 1.2 rule 1: a named volume's HEAD writes are conditional on
+		// the generation its own last accepted write produced, never a re-read.
+		// A volume without a name keeps the public line's writer: a refused
+		// HEAD write there proves no other holder (an older master or command
+		// may write its live record), so it binds nothing.
+		if named {
+			if bh, ok := inner.(interface {
+				BindHeadLost(layout.Head) (func() <-chan struct{}, func() error)
+			}); ok {
+				p.mu.Lock()
+				if h.unbindHead != nil {
+					h.unbindHead()
+				}
+				h.unbindHead, h.bindingLost = bh.BindHeadLost(layoutHead)
+				p.mu.Unlock()
+			} else if bh, ok := inner.(interface{ BindHead(layout.Head) func() }); ok {
+				p.mu.Lock()
+				if h.unbindHead != nil {
+					h.unbindHead()
+				}
+				release := bh.BindHead(layoutHead)
+				h.unbindHead = func() <-chan struct{} {
+					release()
+					done := make(chan struct{})
+					close(done)
+					return done
+				}
+				h.bindingLost = nil
+				p.mu.Unlock()
+			}
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("durable: chunk remote for %s: %w", volumeID, err)
@@ -558,6 +647,8 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		return nil, errors.New("durable: layout remote lacks content keys")
 	}
 	var remote storage.ChunkRemote = &layoutBoundRemote{closeBoundRemote: bound, keyer: keyer}
+	_, born := layoutHead.Birth()
+	spillLimit, spillUnlimited, _ := p.cowSpillFor(born)
 	cfg := storage.ChunkLayerConfig{
 		VolumeID:            volumeID,
 		OnPublishSettled:    p.publishSettledHook(volumeID),
@@ -577,7 +668,8 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		UploadConcurrency:   p.cfg.ChunkUploadConcurrency,
 		PayloadMemoryBudget: p.cfg.ChunkPayloadMemoryBudget,
 		Budget:              p.cfg.ChunkBudget,
-		COWSpillLimit:       p.cfg.ChunkCOWSpillLimit,
+		COWSpillLimit:       spillLimit,
+		COWSpillUnlimited:   spillUnlimited,
 		COWSpillFree:        spillFree(p.cfg.StorageRoot),
 		CaptureAllowed: func(ctx context.Context) error {
 			if err := captureGuard(ctx); err != nil {
@@ -597,7 +689,7 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 			return nil
 		},
 	}
-	if p.cfg.ChunkLayoutHeadFor != nil {
+	if p.cfg.ChunkLayoutHeadFor != nil && openAt == nil { // OpenAt seeded before its claim; never reseed
 		// The kernel already claimed and validated this root. Seed only a fresh
 		// root; an existing root keeps its acknowledged WAL and synced position.
 		path, err := canStartFrom(ws, h.fresh, layoutHead)
@@ -876,6 +968,15 @@ func (r *closeBoundRemote) Begin(ctx context.Context) (string, error) {
 // open is rolled back at the next HEAD read).
 func (r *closeBoundRemote) Abort() { r.ChunkRemote.Abort() }
 
+// ObjectSendsIssued forwards the wrapped remote's own object creates (the
+// layer's send evidence); 0 for a remote that creates none.
+func (r *closeBoundRemote) ObjectSendsIssued() uint64 {
+	if s, ok := r.ChunkRemote.(storage.ChunkObjectSends); ok {
+		return s.ObjectSendsIssued()
+	}
+	return 0
+}
+
 // Cut scheduler constants (B9 W3 ruling).
 const (
 	chunkSchedulePoll      = 100 * time.Millisecond
@@ -883,28 +984,144 @@ const (
 	chunkCutBackoffMin     = time.Second
 	chunkCutBackoffMax     = 30 * time.Second
 	chunkZeroProgressLimit = 3 // yield an unfinished session to cleaning after this many stalled attempts
+	// chunkLocalRoomRetry: after a local_room abort with no timer (T = 0)
+	// and a level (x > 0), the next automatic attempt waits this long (the
+	// named volume's default T).
+	chunkLocalRoomRetry = NamedCutTimerDefault
 )
 
 // cutPolicy decides when an automatic cut is due. The remote holds
 // snapshots, not live data: cuts are published at Snapshot, Detach/stop
-// and explicit Cut, and automatically by the configured timer:
+// and explicit Cut, and automatically by the configured timer and level:
 //   - the timer fires once interval has passed since the last successful
 //     cut of any kind (explicit Cut, Snapshot and Detach included); zero
-//     disables it, and with it every automatic cut;
+//     disables it;
+//   - the level: an automatic cut is also due once the log distance
+//     (HeadLSN - RemoteLSN, the blocks written after the barrier of the
+//     last committed cut) reaches distance blocks, the local head is not
+//     below RemoteLSN and no cut is running; zero disables it. A guest
+//     write never waits for a cut;
 //   - the dirty-chunk count never triggers a cut;
 //   - automatic cuts are at least minSpacing apart (explicit ones are not
 //     subject to it);
-//   - a failed cut with new staging retries at the next poll; without
-//     progress it resets nothing and is retried after a backoff
-//     doubling from backoffMin to backoffMax; any later successful cut (a
+//   - after an unsuccessful sending attempt (a failure or a yield that
+//     sent any object), neither the periodic/distance loop nor the
+//     scheduled snapshot loop retries before T (chunkLocalRoomRetry, 5 min,
+//     when T = 0), in the same live process. This bounds attempts, not
+//     bytes, successes, operator cuts or starts; the T = 0 dirty-start
+//     maintenance kick is outside these loops. A failed cut that sent nothing resets nothing and
+//     is retried after a backoff doubling from backoffMin to backoffMax; any later successful cut (a
 //     no-op cut and an explicit cut included) clears the backoff and
 //     restarts the timer;
 //   - an automatic cut refused because every host slot is held ran
 //     nothing: it is retried at the next poll, with no backoff and no
 //     minimum spacing, holding its host ticket so that waiting cuts are
-//     admitted in due order; the wait lasts until a cut succeeds.
+//     admitted in due order; the wait lasts until a cut succeeds;
+//   - a failed attempt with a SAVE cause anywhere in its error (the save
+//     budget, the saver slot, the host COW budget) that sent nothing keeps
+//     the backoff; one that sent objects waits T as any other.
+//   - a local_room abort (the side file would take the free-space reserve)
+//     retries at the timer T, or chunkLocalRoomRetry when T = 0: each
+//     attempt stages the dirty set again.
 type cutPolicy struct {
 	interval, minSpacing, backoffMin, backoffMax time.Duration
+	distance                                     uint64 // level threshold in blocks; 0: off
+}
+
+// automaticCuts: the one decision whether a volume has automatic cuts
+// (the timer T, as cutTimerFor gives it, or the level), read by every
+// site that starts or waits on them.
+func (p *DurableProvider) automaticCuts(timer time.Duration) bool {
+	return timer > 0 || p.cfg.ChunkCutDistanceBytes > 0
+}
+
+// NamedCutTimerDefault is a named (born) volume's cut timer T when none is
+// set: the working value until the cost of a cut is measured.
+const NamedCutTimerDefault = 5 * time.Minute
+
+// Where a volume's cut timer came from (ChunkStatus.CutTimerSource).
+const (
+	CutTimerFromFlag     = "flag"
+	CutTimerNamedDefault = "named-default"
+	CutTimerDefault      = "default"
+)
+
+// cutTimerFor is the one place that decides a volume's cut timer T and
+// its source: a set interval holds for every volume (0 explicitly set:
+// off, named volumes included); otherwise a named (born) volume gets
+// NamedCutTimerDefault and any other volume (the released line's) none.
+func (p *DurableProvider) cutTimerFor(born bool) (time.Duration, string) {
+	switch {
+	case p.cfg.ChunkCaptureIntervalSet || p.cfg.ChunkCaptureInterval != 0:
+		return p.cfg.ChunkCaptureInterval, CutTimerFromFlag
+	case born:
+		return NamedCutTimerDefault, CutTimerNamedDefault
+	default:
+		return 0, CutTimerDefault
+	}
+}
+
+// cowSpillFor is the one place that decides a volume's cut side-file
+// ceiling: a set limit holds for every volume; otherwise a named (born)
+// volume has none (each cut's room is the free-space probe alone) and any
+// other volume (the released line's) the configured value (0: the storage
+// default, 1 GiB). The host limiter's per-slot copy-on-write bytes, when
+// the limiter is on, are a separate bound and stay as configured.
+func (p *DurableProvider) cowSpillFor(born bool) (limit int64, unlimited bool, source string) {
+	switch {
+	case p.cfg.ChunkCOWSpillLimitSet:
+		return p.cfg.ChunkCOWSpillLimit, false, CutTimerFromFlag
+	case born:
+		return 0, true, CutTimerNamedDefault
+	default:
+		return p.cfg.ChunkCOWSpillLimit, false, CutTimerDefault
+	}
+}
+
+// cutTimer is cutTimerFor for an open volume; it takes p.mu.
+func (p *DurableProvider) cutTimer(volumeID string) time.Duration {
+	p.mu.Lock()
+	h := p.volumes[volumeID]
+	born := h != nil && h.born
+	p.mu.Unlock()
+	timer, _ := p.cutTimerFor(born)
+	return timer
+}
+
+// cutDistanceBlocks is the level threshold x in blocks: a distance of
+// 1 + (x - 1) / block bytes blocks (any write reaches 1 block); 0: off.
+func cutDistanceBlocks(x int64, blockSize int) uint64 {
+	if x <= 0 || blockSize <= 0 {
+		return 0
+	}
+	return 1 + uint64(x-1)/uint64(blockSize)
+}
+
+// cutLevelReader is what the level reads of a layer: two cheap getters and
+// whether a cut runs, with no Stats() call.
+type cutLevelReader interface {
+	HeadLSN() uint64
+	RemoteLSN() uint64
+	CutRunning() bool
+}
+
+// layerBlockSize is the layer's block size, 0 when it does not say.
+func layerBlockSize(layer storage.ChunkLayer) int {
+	if b, ok := layer.(interface{ BlockSize() int }); ok {
+		return b.BlockSize()
+	}
+	return 0
+}
+
+// levelReached samples the distance: H >= P and H - P >= distance, no cut
+// running. H < P only on a fresh copy before its seed: never a level.
+func (pol cutPolicy) levelReached(layer storage.ChunkLayer) bool {
+	lv, ok := layer.(cutLevelReader)
+	if pol.distance == 0 || !ok || lv.CutRunning() {
+		return false
+	}
+	h, p := lv.HeadLSN(), lv.RemoteLSN()
+	return h >= p && h-p >= pol.distance
 }
 
 // cutSchedule runs on in-process monotonic time: every time in it is a
@@ -951,7 +1168,7 @@ func (s cutSchedule) observe(seq uint64, now time.Time) cutSchedule {
 // due reports whether an automatic cut is due at now, and why. Nothing is
 // due while the layer reconciles its dirty set: no HEAD moves until then,
 // and the skipped tick is not a failure (no backoff).
-func (pol cutPolicy) due(s cutSchedule, now time.Time, reconciling bool) (string, bool) {
+func (pol cutPolicy) due(s cutSchedule, now time.Time, reconciling, level bool) (string, bool) {
 	if reconciling || now.Before(s.retryAt) {
 		return "", false
 	}
@@ -963,7 +1180,10 @@ func (pol cutPolicy) due(s cutSchedule, now time.Time, reconciling bool) (string
 		deadline = s.firstDue
 	}
 	if pol.interval > 0 && !now.Before(deadline) {
-		return "periodic", true
+		return storage.CutReasonPeriodic, true
+	}
+	if level {
+		return storage.CutReasonLevel, true
 	}
 	return "", false
 }
@@ -997,6 +1217,16 @@ func (pol cutPolicy) after(s cutSchedule, start, end time.Time, err error, seq u
 		}
 		return s
 	}
+	if errors.Is(err, storage.ErrCutLocalRoom) {
+		// Each attempt stages the dirty set again before it meets the
+		// reserve: the retry follows the timer T, not the doubling backoff.
+		wait := pol.interval
+		if wait <= 0 {
+			wait = chunkLocalRoomRetry
+		}
+		s.backoff, s.failedAt, s.retryAt, s.failedSeenSeq = wait, end, end.Add(wait), seq
+		return s
+	}
 	switch {
 	case s.backoff == 0:
 		s.backoff = pol.backoffMin
@@ -1009,16 +1239,72 @@ func (pol cutPolicy) after(s cutSchedule, start, end time.Time, err error, seq u
 	return s
 }
 
-// afterStaging retries at the next poll when a failed attempt completed new
-// staging. Minimum spacing and exponential backoff apply only without progress.
-func (pol cutPolicy) afterStaging(s cutSchedule, start, end time.Time, err error, seq, staged uint64) cutSchedule {
+// afterStaging: a failed attempt that sent any object (sent > 0: the PUTs it
+// issued, a lost reply included) waits the timer T before the next,
+// whatever its cause (chunkLocalRoomRetry when T = 0): nothing it sent is
+// reused. An attempt that sent nothing keeps the back-off.
+func (pol cutPolicy) afterStaging(s cutSchedule, start, end time.Time, err error, seq, sent uint64) cutSchedule {
 	s = pol.after(s, start, end, err, seq)
-	if err != nil && staged > 0 {
-		s.lastAuto = time.Time{}
-		s.backoff = 0
-		s.retryAt = end
+	if failedSend(err, sent) {
+		if t := end.Add(failedSendWait(pol.interval)); t.After(s.retryAt) {
+			s.retryAt = t
+		}
 	}
 	return s
+}
+
+// failedSend: an attempt that ended without success (a failure, or a yield
+// that discards its work) having sent objects. A slot wait sends nothing.
+func failedSend(err error, sent uint64) bool {
+	return err != nil && sent > 0
+}
+
+// holdSends sets volumeID's 'not before' for automatic cuts to until (never
+// earlier than it is). Both loops of the volume read it: after an
+// unsuccessful sending attempt neither loop retries before T, in the same
+// live process (attempts, not bytes).
+func (p *DurableProvider) holdSends(volumeID string, until time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sendHold == nil {
+		p.sendHold = map[string]time.Time{}
+	}
+	if until.After(p.sendHold[volumeID]) {
+		p.sendHold[volumeID] = until
+	}
+}
+
+// autoSendLock is volumeID's lock over one automatic attempt: the hold is
+// checked, the attempt runs and the hold is updated under it, so the two
+// loops of a volume never both send within T.
+func (p *DurableProvider) autoSendLock(volumeID string) *sync.Mutex {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sendLock == nil {
+		p.sendLock = map[string]*sync.Mutex{}
+	}
+	m := p.sendLock[volumeID]
+	if m == nil {
+		m = &sync.Mutex{}
+		p.sendLock[volumeID] = m
+	}
+	return m
+}
+
+// sendsHeldUntil is volumeID's 'not before' (zero: none).
+func (p *DurableProvider) sendsHeldUntil(volumeID string) time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sendHold[volumeID]
+}
+
+// failedSendWait is the wait after a failed attempt that sent objects: the
+// timer T, or chunkLocalRoomRetry when T = 0.
+func failedSendWait(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return chunkLocalRoomRetry
+	}
+	return interval
 }
 
 // initialCutSchedule starts a fresh schedule at now; seq is the layer's
@@ -1040,10 +1326,11 @@ func initialCutSchedule(volumeID string, interval time.Duration, now time.Time, 
 func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer storage.ChunkLayer, done chan struct{}, wait *cutWaitSlot, attempted func(storage.ChunkLayerStats, storage.ChunkLayerStats, error)) {
 	defer close(done)
 	pol := cutPolicy{
-		interval:   p.cfg.ChunkCaptureInterval,
+		interval:   p.cutTimer(volumeID),
 		minSpacing: chunkCutMinSpacing,
 		backoffMin: chunkCutBackoffMin,
 		backoffMax: chunkCutBackoffMax,
+		distance:   cutDistanceBlocks(p.cfg.ChunkCutDistanceBytes, layerBlockSize(layer)),
 	}
 	s := initialCutSchedule(volumeID, pol.interval, time.Now(), p.cfg.ChunkStagger, layer.Stats().CutSeq)
 	if wait != nil {
@@ -1089,7 +1376,17 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 			dropTicket("") // a cut succeeded: the wait is over
 		}
 		wait.record(s, ticket)
-		reason, ok := pol.due(s, start, ls.Reconciling)
+		if p.quietVolume(volumeID, layer) {
+			// A quiet opening admits no automatic cut, for any reason. It
+			// is no attempt: nothing recorded (no after, back-off or
+			// spacing), so the first write finds the cut due as today.
+			dropTicket("")
+			continue
+		}
+		reason, ok := pol.due(s, start, ls.Reconciling, pol.levelReached(layer))
+		if ok && start.Before(p.sendsHeldUntil(volumeID)) {
+			ok = false // a failed attempt of this volume sent objects within T
+		}
 		if !ok {
 			// Not attempting (backoff, spacing, reconciling): a ticket held
 			// now would make other volumes wait for a cut that does not come.
@@ -1099,13 +1396,16 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 		cutCtx, cancel := p.chunkCutContext(ctx)
 		// A scheduled cut: a plain detach may preempt it (CutTime r7).
 		cutCtx = storage.WithScheduledCut(cutCtx)
+		cutCtx = storage.WithCutReason(cutCtx, reason)
 		if taker != nil && ticket == nil {
 			dueAt := s.lastSuccess.Add(pol.interval)
 			if !s.firstDue.IsZero() {
 				dueAt = s.firstDue
 			}
 			due := hostlimit.HostTime(dueAt)
-			if requeue {
+			if requeue || reason == storage.CutReasonLevel {
+				// The level is due at the poll that saw it, not at the
+				// timer's deadline.
 				due = hostlimit.HostNow()
 			}
 			tk, terr := taker.TakeTicket(due)
@@ -1126,6 +1426,15 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 		if trace != nil {
 			trace("due", ls.LastCutNs, false)
 		}
+		lock := p.autoSendLock(volumeID)
+		lock.Lock()
+		if time.Now().Before(p.sendsHeldUntil(volumeID)) {
+			lock.Unlock() // the other loop's attempt sent and failed meanwhile
+			cancel()
+			dropTicket("")
+			continue
+		}
+		putsBefore := layer.Stats().PutsIssued
 		var err error
 		if pc, ok := layer.(storage.ChunkPeriodicCutter); ok {
 			// A cut that completed after this decision (an explicit one
@@ -1136,6 +1445,7 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 				trace("cut", ls.LastCutNs, skipped)
 			}
 			if skipped {
+				lock.Unlock()
 				if attempted != nil {
 					attempted(ls, layer.Stats(), nil)
 				}
@@ -1172,7 +1482,13 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 		if attempted != nil {
 			attempted(ls, after, err)
 		}
-		s = pol.afterStaging(s, start, time.Now(), err, after.CutSeq, after.StagedChunks-ls.StagedChunks)
+		end := time.Now()
+		sent := after.PutsIssued - putsBefore
+		s = pol.afterStaging(s, start, end, err, after.CutSeq, sent)
+		if failedSend(err, sent) {
+			p.holdSends(volumeID, end.Add(failedSendWait(pol.interval)))
+		}
+		lock.Unlock()
 		wait.record(s, ticket)
 		if err != nil && !errors.Is(err, storage.ErrChunkCaptureRefused) && !errors.Is(err, storage.ErrCutYielded) && ctx.Err() == nil {
 			if note, stuck := capturePendingNote(err); stuck {
@@ -1187,7 +1503,10 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 // chunkBackground owns both workers and their cancellation. A fence is observed
 // even while either worker is waiting on a cooperative remote call. INV-MAINT-JOIN:
 // done closes only after every admitted worker has returned.
-func (p *DurableProvider) chunkBackground(ctx context.Context, cancel context.CancelFunc, volumeID string, layer storage.ChunkLayer, done chan struct{}, current func() bool, snapshots *snapshotSlot, cutWait *cutWaitSlot, kick chan struct{}) {
+func (p *DurableProvider) chunkBackground(ctx context.Context, cancel context.CancelFunc, volumeID string, layer storage.ChunkLayer, done chan struct{}, current func() bool, snapshots *snapshotSlot, cutWait *cutWaitSlot, kick chan struct{}, named bool, armed time.Time) {
+	if hook := chunkBackgroundStartHook; hook != nil {
+		hook()
+	}
 	defer close(done)
 	defer cancel()
 	var workers sync.WaitGroup
@@ -1196,7 +1515,12 @@ func (p *DurableProvider) chunkBackground(ctx context.Context, cancel context.Ca
 	var attemptMu sync.Mutex
 	var firstAttempt *maintenanceStart
 	initial := layer.Stats()
-	if initial.DirtyChunks > 0 {
+	// The killed-start wait is the layout's whose objects are named by content
+	// (a first cut may adopt what its predecessor uploaded, and a pass that ran
+	// first would delete it). A named volume has none: its objects carry their
+	// session's number, a cut opens a new session and adopts nothing of an
+	// ended one, and a pass deletes only names at or below the record it read.
+	if initial.DirtyChunks > 0 && !named {
 		firstAttempt = &maintenanceStart{attempts: cutAttempts(initial), deadline: time.Now().Add(p.cfg.ChunkMaintenanceInterval)}
 	}
 	zeroProgress := 0
@@ -1236,7 +1560,7 @@ func (p *DurableProvider) chunkBackground(ctx context.Context, cancel context.Ca
 			}
 		}
 	}
-	if p.cfg.ChunkCaptureInterval > 0 {
+	if p.automaticCuts(p.cutTimer(volumeID)) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -1248,7 +1572,7 @@ func (p *DurableProvider) chunkBackground(ctx context.Context, cancel context.Ca
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			p.chunkMaintenanceLoop(ctx, volumeID, layer, current, kick, firstAttempt)
+			p.chunkMaintenanceLoop(ctx, volumeID, layer, current, kick, firstAttempt, named, armed)
 		}()
 	}
 	if snapshots != nil {
@@ -1278,6 +1602,16 @@ func (p *DurableProvider) maintenanceCurrent(volumeID string, h *volHandle, laye
 	cur := p.view.Projection()
 	return active && chunkAuthority(cur, volumeID) && cur.VolumeID == lin.volumeID && cur.ReplicaID == lin.replicaID && cur.Epoch == lin.epoch && cur.EndpointVersion == lin.endpoint
 }
+
+// chunkBackgroundStartHook, tests only: runs when the loop's worker starts,
+// before anything of it.
+var chunkBackgroundStartHook func()
+
+// namedFirstPassSpread is the range a named volume's FIRST pass after a start is
+// spread over (its stable phase over min(interval, this)): the pass is DUE
+// within it of the loop's arm, for every start. Not a bound on when a pass is
+// done. A control timer; nothing safe depends on it.
+var namedFirstPassSpread = 30 * time.Second // a var only so tests can shorten it
 
 // maintenanceKickRetry is how soon a kicked pass that found the volume busy
 // (a cut session open: the cleaning never runs during one) is tried again.
@@ -1351,7 +1685,7 @@ type kickedFirstCut struct {
 }
 
 func (k *kickedFirstCut) start(p *DurableProvider, ctx context.Context, volumeID string, layer storage.ChunkLayer, current func() bool, first *maintenanceStart) {
-	if k.done != nil || p.cfg.ChunkCaptureInterval > 0 {
+	if k.done != nil || p.cutTimer(volumeID) > 0 {
 		return
 	}
 	st := layer.Stats()
@@ -1420,11 +1754,23 @@ func cutAttempts(st storage.ChunkLayerStats) uint64 {
 	return st.CutsOK + st.CutsNoop + st.CutsFailed
 }
 
-func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID string, layer storage.ChunkLayer, current func() bool, kick <-chan struct{}, firstAttempt *maintenanceStart) {
+func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID string, layer storage.ChunkLayer, current func() bool, kick <-chan struct{}, firstAttempt *maintenanceStart, named bool, armed time.Time) {
 	interval := p.cfg.ChunkMaintenanceInterval
-	due := time.Now().Add(interval)
+	// The first due is counted from THE LOOP's ARM (the opening's end, taken before this worker was started), not
+	// from when this line runs: a worker that starts late keeps the original deadline, and a due already past
+	// expires at once. A caller that hands no arm is the arm.
+	if armed.IsZero() {
+		armed = time.Now()
+	}
+	due := armed.Add(interval)
 	if p.cfg.ChunkStagger {
-		due = time.Now().Add(hostlimit.Phase(volumeID+":maintenance", interval))
+		due = armed.Add(hostlimit.Phase(volumeID+":maintenance", interval))
+	}
+	if named {
+		// A named volume's first pass is DUE within the spread of the loop's
+		// arm, at every start: its stable phase over the whole interval would
+		// never come for a volume whose sessions are shorter than that phase.
+		due = armed.Add(hostlimit.Phase(volumeID+":maintenance", min(interval, namedFirstPassSpread)))
 	}
 	timer := time.NewTimer(time.Until(due))
 	defer timer.Stop()
@@ -1556,6 +1902,11 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 		if slot != nil {
 			slot.begin()
 			passCtx = context.WithValue(ctx, maintenanceContextKey{}, slot)
+		}
+		if p.quietVolume(volumeID, layer) {
+			// Every pass, the timer's, a kick's or a probe's: a delete is
+			// explicit, a further retirement is not.
+			passCtx = context.WithValue(passCtx, quietPassKey{}, true)
 		}
 		err := maintenancePass(passCtx, layer, current, timeout, func(passCtx context.Context) error {
 			return p.cfg.ChunkMaintenance(passCtx, volumeID)
@@ -2260,3 +2611,7 @@ func (w *cutWaitSlot) status(cutSeq uint64) CutScheduleStatus {
 	}
 	return st
 }
+
+// clearLocalFresh durably clears the local root's Fresh before the volume
+// serves (a test replaces it to fail the descriptor's sync).
+var clearLocalFresh = func(ws *storage.WALStore, id string) error { return ws.SetLayoutIdentity(id, false) }

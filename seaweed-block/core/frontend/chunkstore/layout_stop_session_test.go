@@ -51,7 +51,19 @@ func TestLayoutRemoteSessionFieldSites(t *testing.T) {
 	// TestDetachWaitsForTheScheduledSnapshotHeadWriteAndSeals runs the real handoff.
 	// ProbeSnapshots skips open activity
 	// (TestLayoutSnapshotProbeSkipsOpenActivityWithoutReadingHEAD).
-	if !reflect.DeepEqual(fields, map[string]int{"openSessionLocked": 1, "beginSessionLocked": 1, "rollBackLocked": 1, "Begin": 1, "PutPaced": 1, "casHead": 2, "checkCommit": 1, "clearCheckedLocked": 1, "isCheckedLocked": 3, "prepareCommitLocked": 2, "CommitPendingSnapshot": 3, "writeRootLocked": 1, "writeDeltaRootLocked": 1, "Clean": 1, "syncSessionLocked": 4, "takeAbandonLocked": 1, "ProbeSnapshots": 1}) {
+	// Block 1.2: beginSessionLocked sets the session from its own begin's
+	// accepted record and from nothing else; rollBackLocked only compares it
+	// and never takes up a session it finds open
+	// (TestBlock12ACutNeverTakesUpASessionItFindsOpenOnTheRecord).
+	// Object naming: ChunkKey and KeyInSession read the open session's g
+	// (sessionGen: none or a malformed name is an error, never 0, so their
+	// separate no-session checks went into it); PutPaced refuses a key not
+	// naming the open session; prepareCommitLocked
+	// names its commit by it; writeDeltaRootLocked creates the commit's
+	// objects once under it (block12_naming_test.go T1-T5). On a named
+	// volume CommitPendingSnapshot names its no-change commit by it
+	// (block12_snapshot_unchanged_test.go).
+	if !reflect.DeepEqual(fields, map[string]int{"openSessionLocked": 1, "beginSessionLocked": 1, "rollBackLocked": 1, "Begin": 1, "ChunkKey": 1, "KeyInSession": 1, "PutPaced": 3, "casHead": 2, "checkCommit": 1, "clearCheckedLocked": 1, "isCheckedLocked": 3, "prepareCommitLocked": 3, "CommitPendingSnapshot": 4, "writeRootLocked": 1, "writeDeltaRootLocked": 3, "Clean": 1, "syncSessionLocked": 4, "takeAbandonLocked": 1, "ProbeSnapshots": 1}) {
 		t.Fatal("session field sites changed; enumerate and probe them", fields)
 	}
 	if !reflect.DeepEqual(purposes, map[string]int{"casHead": 1, "CommitPendingSnapshot": 2, "syncSessionLocked": 2}) {

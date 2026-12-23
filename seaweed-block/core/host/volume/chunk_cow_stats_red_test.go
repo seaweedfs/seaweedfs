@@ -19,6 +19,7 @@ func TestChunkCutStatsBody_ExposesCOWCounters(t *testing.T) {
 		{"COWSavedChunks", "cowSavedChunks", 31},
 		{"COWSaveNs", "cowSaveNs", 47},
 		{"COWWaitNs", "cowWaitNs", 59},
+		{"COWWaitMaxNs", "cowWaitMaxNs", 71},
 		{"COWWALReadAttempts", "cowWALReadAttempts", 61},
 		{"COWLocalReadNs", "cowLocalReadNs", 67},
 	}

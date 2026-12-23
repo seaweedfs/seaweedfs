@@ -85,7 +85,7 @@ func parseTrace(text string) map[string]map[string]bool {
 			continue
 		}
 		f := strings.Split(line, "\t")
-		if len(f) != 2 {
+		if len(f) != 2 || strings.HasPrefix(f[1], "NONE:") || strings.HasPrefix(f[1], "NOT ACCEPTED:") { // annotations, no action
 			continue
 		}
 		if out[f[0]] == nil {
@@ -160,7 +160,7 @@ func check(sites []site, rows []row, trace map[string]map[string]bool, readDoc f
 				bad("%s: the note says what the bound covers", where)
 			}
 		}
-		problems = append(problems, checkModel(where, r, trace, allActions)...)
+		problems = append(problems, checkModelB12(where, r, trace, activeB12)...)
 	}
 	return problems
 }

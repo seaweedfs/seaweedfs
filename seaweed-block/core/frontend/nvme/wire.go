@@ -7,6 +7,7 @@ package nvme
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -62,9 +63,44 @@ func (r *Reader) Dequeue() (*CommonHeader, error) {
 	return &r.CH, nil
 }
 
+// ErrHeaderLength is a PDU whose HeaderLength is not the one its type
+// defines. The PDU is not read further; its connection is ended.
+var ErrHeaderLength = errors.New("nvme: header length does not match the PDU type")
+
+// ErrInCapsuleData is a command capsule carrying more in-capsule data than
+// the target advertises (IOCCSZ). Nothing of it is read; its connection is
+// ended.
+var ErrInCapsuleData = errors.New("nvme: in-capsule data above the advertised size")
+
+// specificHeaderSize is the specific header size the NVMe/TCP transport
+// defines for each PDU this package decodes: the same sizes it writes.
+func specificHeaderSize(pdu PDU) (int, bool) {
+	switch pdu.(type) {
+	case *ICRequest, *ICResponse:
+		return icBodySize, true
+	case *CapsuleCommand:
+		return capsuleCmdSize, true
+	case *CapsuleResponse:
+		return capsuleRespSize, true
+	case *H2CDataHeader:
+		return h2cDataHdrSize, true
+	case *C2HDataHeader:
+		return c2hDataHdrSize, true
+	case *R2THeader:
+		return r2tHdrSize, true
+	}
+	return 0, false
+}
+
 // Receive reads the PDU-specific header (HeaderLength - 8 bytes)
-// and unmarshals it into pdu. Skips any padding before data.
+// and unmarshals it into pdu. Skips any padding before data. A
+// HeaderLength other than the one pdu's type defines is refused with
+// ErrHeaderLength before any byte of the specific header is read.
 func (r *Reader) Receive(pdu PDU) error {
+	size, ok := specificHeaderSize(pdu)
+	if !ok || int(r.CH.HeaderLength) != commonHeaderSize+size {
+		return fmt.Errorf("%w: type 0x%x HeaderLength %d, want %d", ErrHeaderLength, r.CH.Type, r.CH.HeaderLength, commonHeaderSize+size)
+	}
 	remain := int(r.CH.HeaderLength) - commonHeaderSize
 	if remain > 0 {
 		if _, err := io.ReadFull(r.rd, r.header[commonHeaderSize:r.CH.HeaderLength]); err != nil {

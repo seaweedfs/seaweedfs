@@ -182,9 +182,9 @@ func TestChunkPrecopy_WriteRightAfterStagingReadIsNotLost(t *testing.T) {
 	assertEveryHeadIsPrefixImage(t, f, w)
 }
 
-// A barrier Sync that fails after staging uploaded keys keeps the session
-// with the staged uploads open, and the next cut publishes the exact image
-// in it.
+// A barrier Sync that fails after staging uploaded keys ends the session
+// with the staged uploads; the next cut stages again in a new session and
+// publishes the exact image.
 func TestChunkPrecopy_BarrierSyncFailureSettlesStagedIntents(t *testing.T) {
 	s, f, l, w := precopyLayer(t, 2, 5)
 	orig := s.committer.syncFunc
@@ -200,8 +200,8 @@ func TestChunkPrecopy_BarrierSyncFailureSettlesStagedIntents(t *testing.T) {
 	if st := f.stats(); st.puts == before.puts {
 		t.Fatal("schedule did not stage any upload before the barrier")
 	}
-	if f.openSession() == "" {
-		t.Fatal("completed uploads lost their open session")
+	if s := f.openSession(); s != "" {
+		t.Fatalf("the failed attempt left session %q open", s)
 	}
 	l.testAfterStageHook = nil
 	s.committer.syncFunc = orig

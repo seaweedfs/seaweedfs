@@ -1,23 +1,55 @@
 # Exact repository-relative path<TAB>Module.Action; repeat a path for alternatives.
 # FormatGate.Finalize: BeginFormatFinalize checks and sets its memory-only intent atomically under Publisher mu + leaseMu; the durable raise holds neither lock.
 # FormatGate.Grant: grants/regrants and deadline-extending renewals require GrantReport (a current process report) during intent and at level 1.
+# Block12.ObserveOK / ObserveFail (pend[x]; witness S-V4-I1): rule 2 settlement of a lost reply (layout_settle.go, the bound ReadHead in layout_store.go, binding.go Settle/Resolve). Two differences, both stops the model allows: (a) the code ends the binding on a refused resend with the record unmoved (the model has no wrong store answer); (b) an OPENING write is not settled by observation: the process stops.
+# Evidence for cmd/blockvolume/last_exit.go: TestStartupProbeTimeoutLastExitRecord checks the diagnostic receipt and TestHolderClosedStderrPreservesSelectedStatus checks that diagnostic output cannot change the selected exit.
+# Evidence for cmd/blockvolume/process_exit.go: TestAnOpeningStopExitsWithItsOwnReason verifies exit 75 for an unanswered opening. TestANamedFinalOpeningRefusalIsNotRestarted verifies exit 78 for a final named refusal.
+# Evidence for core/frontend/chunkstore/layout/binding_release.go: TestBlock12HostLockWaitsForTheSettlement verifies the host lock remains held across the release timeout.
+# Evidence for core/frontend/chunkstore/layout/start_at.go: TestStartAtClaimsOnlyFromACopySeededAtP and TestStartAtDecidesAfreshAfterAStop check the seed and stopped-send boundary.
+# Evidence for core/frontend/chunkstore/layout/recover_at.go: TestRecoverAtRefusalsWriteNothing, TestRecoverAtIsOneWriteThatKeepsTheImage and TestRecoverAtRefusesARecordThatMovedUnderIt check the table, the one write and the version condition.
+# Evidence for core/frontend/chunkstore/layout_settle.go: TestBlock12LostReplySettledAtOnce checks background ObserveOK. TestBlock12RowRefusedResendOnAnUnchangedRecordFences checks the binding refusal outcome.
+# Evidence for core/frontend/durable/provider_open_at.go: TestBlock12OpenAtSeedFailureSendsNoClaim and TestBlock12OpenAtUnknownClaimThenAFreshCopyClaimsNothing check preparation and opening stop.
+# Evidence for core/frontend/durable/provider_recover_at.go: TestBlock12ARestoreRerunResendsTheSameWrite checks the one seed, the same write on a rerun and the opening stop.
+# Evidence for core/frontend/durable/provider_startup.go: TestBlock12SettlerLossEndsTheProcess checks the watcher stop on settler loss.
+# Scoped paths can have both active Block12 actions and explicit classified NONE rows.
+# Signed Block12 overlay, model SHA256 799fa556153d929b9a8b413e11632dcfc53200c72eb6add58dff8297c47542fd.
+# Writer causes and mixed variants are reconciled in the separate census handoff.
+cmd/blockmaster/layout_create.go	NONE: text-and-tests: Block12 Init starts after ordinary master creation. TestCreateVolumeExclusiveCollisionRedraws checks collision redraw only. Old-form create-race and own-ID lost-reply classification remain open findings.
+cmd/blockmaster/main.go	NONE: outside-model-scope: Process startup and catalog wiring are not signed actions; reaches: Block12.WSend at core/frontend/chunkstore/layout/objects.go:81; chooses: none (wiring and dispatch: forwards what the mapped callee or the caller's words decided)
+cmd/blockvolume/chunk_maintenance.go	Block12.CDel
+cmd/blockvolume/chunk_maintenance.go	Block12.CDone
+cmd/blockvolume/chunk_maintenance.go	Block12.CRead
+cmd/blockvolume/chunk_remote.go	NONE: outside-model-scope: Catalog and transport construction, attach probes and path checks are not signed actions; reaches: census create at core/frontend/chunkstore/startup_head_probe.go:123 (TestCatalogStartupRequiresWrongGenerationHeadRefusal); chooses: none (wiring and dispatch: forwards what the mapped callee or the caller's words decided (dial, attach check))
+cmd/blockvolume/hold_freshmark.go	NONE: text-and-tests: a TEST-ONLY build (tag freshmark, never released: TestFreshMarkNeverInReleaseBuild checks that a normal build holds none of its symbols). It logs that the build is test-only and arms the provider's mark for the power-loss harness. No record transition, no signed bound.
+cmd/blockvolume/hold_release.go	NONE: text-and-tests: the released build's hold, which does nothing; only its build line changed (it is left out of the two test-only builds, kzhold and freshmark). TestFreshMarkNeverInReleaseBuild checks that a normal build holds no symbol of the freshmark hold.
+cmd/blockvolume/last_exit.go	NONE: outside-model-scope: The last-exit receipt describes process outcomes outside the signed state.
+cmd/blockvolume/main.go	NONE: outside-model-scope: Process wiring and status/exit timers have no signed bound or record transition; reaches: Block12.OpenRestart at core/frontend/chunkstore/layout/head.go:1073, Block12.PubAbort at core/frontend/chunkstore/layout_remote.go:426, Block12.PubBegin at core/frontend/chunkstore/layout/head.go:1015, Block12.PubCommit at core/frontend/chunkstore/layout_remote.go:1458, Block12.SendTake at core/frontend/chunkstore/layout/claim.go:67, Block12.SnapDel at core/frontend/chunkstore/layout/named_delete.go:41, Block12.WSend at core/frontend/chunkstore/layout/objects.go:113; chooses: none (wiring and dispatch: forwards what the mapped callee or the caller's words decided)
+cmd/blockvolume/named_open.go	NONE: text-and-tests: the named process reads its record by name before anything local; it checks the LOCAL PRESENCE of a copy (named_open.go:55-63, :89-101), not the holder's identity: absence with a local copy, or a disk that cannot be examined, retries (exit 75, named_start.go:49-58; TestStartNamedVolumeAbsentRecord); other refusals are final and create nothing (TestOpenNamedVolumeRefusalsAreFinalAndCreateNothing); the claim and the restart are layout/start_at.go:46-83 (Block12.SendTake, Block12.OpenRestart)
+cmd/blockvolume/named_restore.go	NONE: text-and-tests: the start line of a process opened under the operator's restore: it prints the restore's arguments with the fence statement (the statement is stored nowhere else), the record as it is now (id, generation, history, its CURRENT position), the current root's stamp labelled as its writer's clock (information: it decides nothing), what the restore gave up stated as everything after the position the record held when the restore landed (never tied to the position read at a later restart), and the cold-boot sentence; a failed read is printed, the process serves (TestNamedRestoreStartLine); namedRestoreExitDetail adds the restore's arguments once to every exit's record and final line (TestARestoresExitsCarryItsArguments)
+cmd/blockvolume/named_start.go	NONE: text-and-tests: a named volume's process starts with no master and every exit of its start is a registered reason; a final opening refusal is not restarted (TestBlock12NamedStart_ServesWithNoMaster, TestEveryNamedStartExitIsARegisteredReason, TestANamedFinalOpeningRefusalIsNotRestarted, TestNamedAttachCheckComparesWithTheBirth)
+cmd/blockvolume/named_stop.go	NONE: text-and-tests: a named volume's graceful stop runs one final cut before the provider closes and exits by its verdict: 0 only when covered, else a registered restartable exit that says proved or unknown (TestANamedStopExitsByItsFinalCutsVerdict, TestANamedProcessWaitsForItsStopsVerdictOnASignal, TestANamedStopThatDoesNotFinishEndsAtItsLimit, TestANamedStopRunsItsFinalCutOnceAndDecidesTheExit, TestBlock12NamedStopTable)
+cmd/blockvolume/named_ublk.go	NONE: outside-model-scope: the ublk device's start-line text only; no record read or write
+cmd/blockvolume/process_exit.go	NONE: outside-model-scope: Exit-code classification is process supervision policy beyond the signed binding stop; reaches: Block12.OpenRestart at core/frontend/chunkstore/layout/head.go:1073, Block12.PubAbort at core/frontend/chunkstore/layout_remote.go:426, Block12.PubBegin at core/frontend/chunkstore/layout/head.go:1015, Block12.PubCommit at core/frontend/chunkstore/layout_remote.go:1458, Block12.SendTake at core/frontend/chunkstore/layout/claim.go:67, Block12.SnapDel at core/frontend/chunkstore/layout/named_delete.go:41, Block12.WSend at core/frontend/chunkstore/layout/objects.go:113; chooses: none (wiring and dispatch: forwards what the mapped callee or the caller's words decided)
+cmd/blockvolume/process_exit.go	NONE: text-and-tests: the exit's one decision point (choose): for a named volume status 0 is a claim that stands only for a confirmed final cut or a confirmed seal, each produced at one place; every other end is nonzero and a nonzero decision is never rewritten (TestForANamedVolumeExitZeroIsAClaim, TestANamedZeroExitIsProducedAtOnePlaceEach, TestANamedProcessExitsZeroOnlyByCoverageOrASeal, TestBlock12NamedStopTable)
 cmd/blockvolume/snapshot_operation_shutdown.go	SnapOps.Stall
-cmd/sw-block/chunk.go	CutTime.Poll
-cmd/sw-block/cut_progress_poll.go	CutTime.CliGiveUp
-cmd/sw-block/cut_progress_poll.go	CutTime.CliServerUnknown
-cmd/sw-block/cut_progress_poll.go	CutTime.CliSilent
-cmd/sw-block/cut_progress_poll.go	CutTime.HolderRestart
-cmd/sw-block/cut_progress_poll.go	CutTime.Poll
+cmd/sw-block/chunk.go	NONE: outside-model-scope: operator CLI dispatch and its HTTP calls to the holder (cut, snapshot, detach); the record writes are mapped where the holder makes them; reaches: Block12.SnapDel at core/frontend/chunkstore/layout/named_delete.go:41 (STATIC-ONLY FOR CLI RETAIN: TestBlock12NamespaceSweepEachNamesakeUntouched, TestRetainOnALegacyVolumeUsesTheUnnamedRetire); chooses: none (command dispatch: forwards the parsed flags to the command that chooses)
+cmd/sw-block/chunk_b.go	NONE: old-form-unreachable: ForkStart/ForkTarget model the old shape, not a Published-image start. THE OLD RESTORE ONLY: its command forwards to the master once and decides nothing itself; given the master's refusal it answers exit 1, not_admitted, the master's typed reason, not retryable, with no retry and without opening the store (TestBlock12TheForkCommandOnANamedSourceIsRefusedWithItsReason, both reasons). The reason is RESTORE_SOURCE_NAMED for a named volume the master knows (services.go:107-128; TestBlock12RestoreFromANamedSourceRefusedBeforeTheTarget); a volume born at names/ only, which the master does not know, gets RESTORE_SOURCE_NOT_READY, not that reason. The new named-start-from is a separate entry (chunk_named.go:293; TestNamedStartFromAtTheCommand), credited by text and tests, not a signed action.
+cmd/sw-block/chunk_b.go	NONE: old-form-unreachable: legacy release, tombstone and volume delete remain v1.x; the CLI's command entries refuse a named volume (TestBlock12NamedVolumeRefusedAtTheCommandEntries).
+cmd/sw-block/chunk_b.go	NONE: old-form-unreachable: legacy snapshot list/intent/progress have no signed action; the CLI's command entries refuse a named volume (TestBlock12NamedVolumeRefusedAtTheCommandEntries).
+cmd/sw-block/chunk_b.go	NONE: text-and-tests: Detached snapshot deletion is outside SnapDel. TestStartAtRacesASnapshotDelete exercises both orders at the same g.
+cmd/sw-block/chunk_named.go	NONE: outside-model-scope: operator CLI entries for the named create, delete, publish, start from a published image, and the listing of images (a read); the record writes are named_create.go's (the create, and the start's born record), named_delete.go's and layout published.go's (the publish); reaches: census create at core/frontend/chunkstore/named_create.go:95 (TestTwoNamedCreatesOfOneNameOneWins, TestANamedCreateWhoseFirstReplyWasLost), census delete-done at core/frontend/chunkstore/layout/named_delete.go:124 (TestANamedDeleteWhoseLastWriteLostItsReplyEndsDeletedOnce), census delete-marking at core/frontend/chunkstore/layout/named_delete.go:99 (TestANamedDeleteInterruptedResumesAtTheSweep, TestANamedDeleteRefusesALiveRecordWithNoWrite); chooses: none (the named CLI entries: forward the operator's name to CreateNamed, DeleteNamedVolume, PublishNamed and StartNamedFrom, which choose)
+cmd/sw-block/chunk_named_detach.go	NONE: text-and-tests: the operator CLI's named detach carries the (id, record epoch) token; a replay of an old token has no effect (TestBlock12NamedDetach_TheReplayOfAnOldTokenHasNoEffect); the seal is the holder's
+cmd/sw-block/chunk_named_restore_show.go	NONE: text-and-tests: the operator's show before a restore is a READ with no master (the module's Show is the operator reading the record and typing it back: nothing is stored for it): it prints the record, in words what a restore gives up, when to start by name instead, the cold-boot sentence and the exact restore arguments; on a record that is not live it names the command that applies (TestNamedRestoreShowAtTheCommand); it sends no write to the store, the scaffold's probe included, counted at the command (TestNamedRestoreShowSendsNoWriteAtTheCommand)
+cmd/sw-block/chunk_volume_delete.go	NONE: old-form-unreachable: legacy release, tombstone and volume delete remain v1.x; the unnamed delete does not reach a named volume (TestTheUnnamedDeleteDoesNotReachANamedVolume).
+cmd/sw-block/chunk_volume_delete.go	NONE: old-form-unreachable: this is the unnamed volume delete; the named delete is chunk_named.go:140, and this command does not reach a named volume (TestTheUnnamedDeleteDoesNotReachANamedVolume).
+cmd/sw-block/cut_progress_poll.go	NONE: outside-model-scope: the operator CLI admits a cut or detach once, then polls its handle (:71) and prints the answer (an aborted cut answers at once); no record write
 cmd/sw-block/snapshot_operation.go	SnapOps.Send
-cmd/sw-block/volume_backup.go	RestoreCommand.Abort
-cmd/sw-block/volume_backup.go	RestoreCommand.AbortVerify
-cmd/sw-block/volume_backup.go	RestoreCommand.Run
-cmd/sw-block/volume_backup.go	RestoreCommand.Start
+cmd/sw-block/volume_backup.go	NONE: outside-model-scope: the backup and restore verbs of a volume without a birth (the v1.1 RestoreCommand rows); 1.2 changes only their operator texts (a failed cut uploads again from the start)
+cmd/sw-block/volume_create.go	NONE: old-form-unreachable: this is the master's unnamed create; the named create is chunk_named.go:78 and calls no master (TestNamedCreateAndDeleteCallNoMaster).
 cmd/sw-block/volume_start_release.go	StopAndRestart.CrashRestart
 cmd/sw-block/volume_start_release.go	StopAndRestart.IssueClean
 cmd/sw-block/volume_start_release.go	StopAndRestart.ReadClean
-cmd/sw-block/volume_verbs.go	CutTime.CliGiveUp
-cmd/sw-block/volume_verbs.go	CutTime.Poll
+cmd/sw-block/volume_verbs.go	NONE: outside-model-scope: the cut, start and stop verbs of a volume without a birth (the v1.1 CutTime rows); 1.2 changes only their operator texts (a failed cut uploads again from the start)
 cmd/sw-block/workspace_show.go	MoveAdmission.ReadForMove
 core/authority/authority.go	DeleteRetire.RetireLine
 core/authority/authority.go	FormatGate.Finalize
@@ -47,32 +79,37 @@ core/authority/workspace_lease_view.go	HolderInterface.Grant
 core/authority/workspace_lease_view.go	HolderInterface.Regrant
 core/authority/workspace_retirement.go	DeleteRetire.RetireLine
 core/engine/apply.go	ReplicationPeer.Reconcile
-core/frontend/chunkstore/catalog_b.go	CleanBatch.Publish
-core/frontend/chunkstore/catalog_b.go	CleanBatch.Request
-core/frontend/chunkstore/catalog_snapshot_operation.go	CleanBatch.Publish
+core/frontend/chunkstore/catalog_b.go	NONE: not-a-safety-bound: No row; not a safety bound. The timeout returns control only; Stop closes admission and the lock waits for the settler to exit.
+core/frontend/chunkstore/catalog_b.go	NONE: old-form-unreachable: legacy release, tombstone and volume delete remain v1.x; TestEveryLegacyWriterRefusesANamedVolume (legacy release, tombstone write, legacy volume delete) refuses them on a named volume.
+core/frontend/chunkstore/catalog_b.go	NONE: old-form-unreachable: the legacy restore's dependent registration refuses a named source or target (TestEveryLegacyWriterRefusesANamedVolume: dependent registration); refusal only, the named fork is a start from a published image (BCatalog.PublishNamed, then BCatalog.StartNamedFrom).
+core/frontend/chunkstore/catalog_b.go	NONE: text-and-tests: Init starts after birth; the by-name create race and its lost reply are named_create.go:63-99 (TestTwoNamedCreatesOfOneNameOneWins, TestANamedCreateWhoseFirstReplyWasLost), not this file.
+core/frontend/chunkstore/catalog_snapshot_operation.go	NONE: old-form-unreachable: legacy snapshot list/intent/progress have no signed action; refused on a named volume (TestEveryLegacyWriterRefusesANamedVolume: lists: snapshot delete operation, delete admission).
 core/frontend/chunkstore/clean_admission.go	CleanBatch.Begin
 core/frontend/chunkstore/clean_admission.go	CleanBatch.Close
 core/frontend/chunkstore/clean_admission.go	CleanBatch.Request
-core/frontend/chunkstore/clean_b.go	CleanBatch.BeginIn
-core/frontend/chunkstore/clean_b.go	CleanBatch.Close
-core/frontend/chunkstore/clean_b.go	CleanBatch.Effects
-core/frontend/chunkstore/clean_b.go	CleanBatch.PrepIn
-core/frontend/chunkstore/clean_b.go	CleanBatch.PrepOut
-core/frontend/chunkstore/clean_b.go	CutTime.Complete
-core/frontend/chunkstore/clean_b.go	PageChain.Sweep
-core/frontend/chunkstore/clean_b.go	SnapshotRemoval.BeginClean
-core/frontend/chunkstore/clean_b.go	SnapshotRemoval.EndClean
-core/frontend/chunkstore/clean_b.go	StaleClean.HeadRead
-core/frontend/chunkstore/clean_intent_b.go	CleanBatch.Publish
-core/frontend/chunkstore/clean_intent_b.go	CleanBatch.Request
-core/frontend/chunkstore/clean_intent_b.go	PageChain.CRead
-core/frontend/chunkstore/clean_intent_b.go	QueueCap.Consume
+core/frontend/chunkstore/clean_b.go	NONE: old-form-unreachable: legacy clean writes HEAD; CRead/CDel/CDone do not. TestOldCleaningBatchRefusesANamedVolume and TestEveryLegacyWriterRefusesANamedVolume (legacy clean) refuse it on a named volume.
+core/frontend/chunkstore/clean_intent_b.go	NONE: old-form-unreachable: the unnamed volume's snapshot-delete intent pages; refused on a named volume before any write (TestEveryLegacyWriterRefusesANamedVolume)
+core/frontend/chunkstore/clean_named.go	Block12.CDel
+core/frontend/chunkstore/clean_named.go	Block12.CDone
+core/frontend/chunkstore/clean_named.go	Block12.CRead
+core/frontend/chunkstore/clean_named.go	NONE: text-and-tests: CleanNamedOn is CRead and CDel (its delete is a direct DeleteEntry, :144), run by the maintenance pass only in production: TestBlock12MaintenanceRoutesANamedVolumeToCleanNamed, TestCleanNamedLateCreatesNeverReachable
+core/frontend/chunkstore/control_types.go	NONE: outside-model-scope: the control plane's error codes and their typed error (CatalogError), store_not_synced among them; names an outcome, writes nothing
 core/frontend/chunkstore/cut_verification_window.go	CutTime.Complete
 core/frontend/chunkstore/cut_verification_window.go	CutWindow.CallTimeout
-core/frontend/chunkstore/layout/claim.go	EngineAdapter.Takeover
-core/frontend/chunkstore/layout/claim.go	MoveAdmission.ClaimB
-core/frontend/chunkstore/layout/claim.go	SnapshotRemoval.Claim
-core/frontend/chunkstore/layout/claim.go	StopAndRestart.ClaimB
+core/frontend/chunkstore/delete_named.go	Block12.SnapDel
+core/frontend/chunkstore/delete_named.go	NONE: text-and-tests: DelVol, Sweep and MarkDeleted do not cover the operator's Deleting-to-Deleted; TestDeleteNamedVolumeResumesAndReplays (replay) and TestANamedDeleteWhoseLastWriteLostItsReplyEndsDeletedOnce (lost reply on the last write).
+core/frontend/chunkstore/delete_named.go	NONE: text-and-tests: Detached snapshot deletion is outside SnapDel. TestStartAtRacesASnapshotDelete exercises both orders at the same g.
+core/frontend/chunkstore/delete_named.go	NONE: text-and-tests: TestStartAtRacesAVolumeDelete covers the layout exact-g race and TestANamedDeleteAndAClaimPreparedAtTheSameGenerationOneLands the operator path.
+core/frontend/chunkstore/delete_named.go	NONE: text-and-tests: sweepDir deletes only under the deleted volume's own id, directly with DeleteEntry (:153); it is not Sweep: an operator may resume, including the sweep of a Deleted record; TestANamedDeleteSweepsEverythingUnderItsID, TestANamedDeleteLeavesEveryNeighbourAlone
+core/frontend/chunkstore/holder_store.go	NONE: text-and-tests: a holder-only command writes only through the binding it found, and a not-holder answer stops before retention or any write (TestHolderStoreWritesOnlyThroughTheBindingItFound, TestBlock12MaintenanceOnARecordThisProcessNoLongerHolds, TestBlock12MaintenanceStopsWhenTheRecordIsTakenAfterItsTopRead)
+core/frontend/chunkstore/layout/at_text.go	NONE: outside-model-scope: parses the "<id>,<generation>" text of an exact version; no record read or write
+core/frontend/chunkstore/layout/binding.go	Block12.Crash
+core/frontend/chunkstore/layout/binding.go	Block12.ObserveFail
+core/frontend/chunkstore/layout/binding.go	Block12.ObserveOK
+core/frontend/chunkstore/layout/binding_release.go	NONE: not-a-safety-bound: Release returns after its timer; Stop closes admission and the host lock waits for the settler to exit.
+core/frontend/chunkstore/layout/claim.go	Block12.SendTake
+core/frontend/chunkstore/layout/claim.go	NONE: outside-model-scope: The holder endpoint and history number are record metadata outside the signed state.
+core/frontend/chunkstore/layout/claim.go	NONE: text-and-tests: a live record that carries a birth is claimed only with no holder; one without a birth is taken at a higher epoch after the old lease's end, as on the public line (Claim's one kind condition). TestClaimFollowsTheRecordsKindExhaustively; TestStart_ClaimsAnUnclaimedHeadFromAFreshRoot covers first opening. Prepare/SendTake covers Detached only.
 core/frontend/chunkstore/layout/clean.go	EngineAdapter.MaintBegin
 core/frontend/chunkstore/layout/clean.go	EngineAdapter.MaintEnd
 core/frontend/chunkstore/layout/clean.go	SnapshotRemoval.BeginClean
@@ -81,20 +118,14 @@ core/frontend/chunkstore/layout/clean_batch.go	CleanBatch.PrepIn
 core/frontend/chunkstore/layout/clean_batch.go	CleanBatch.PrepOut
 core/frontend/chunkstore/layout/clean_batch.go	SnapshotRemoval.EndClean
 core/frontend/chunkstore/layout/clean_batch.go	SnapshotRemoval.Validate
-core/frontend/chunkstore/layout/commit.go	CutTime.Complete
-core/frontend/chunkstore/layout/commit.go	EngineAdapter.Apply
-core/frontend/chunkstore/layout/commit.go	QueueCap.TakeBack
-core/frontend/chunkstore/layout/commit.go	SnapshotRemoval.Commit
-core/frontend/chunkstore/layout/commit.go	StaleClean.CommitCheck
-core/frontend/chunkstore/layout/commit.go	StaleClean.HeadCommit
-core/frontend/chunkstore/layout/commit.go	VolumeCreate.Commit
-core/frontend/chunkstore/layout/create.go	RestoreTarget.CreateHead
-core/frontend/chunkstore/layout/create.go	RestoreTarget.CreateVol
-core/frontend/chunkstore/layout/create.go	VolumeCreate.Claim
-core/frontend/chunkstore/layout/delete.go	MoveAdmission.DelMark
-core/frontend/chunkstore/layout/delete.go	MoveAdmission.DelRead
-core/frontend/chunkstore/layout/delete.go	RestoreTarget.OpRelease
-core/frontend/chunkstore/layout/delete.go	RestoreTarget.OpTomb
+core/frontend/chunkstore/layout/commit.go	Block12.PubCommit
+core/frontend/chunkstore/layout/commit.go	NONE: outside-model-scope: The existing-root snapshot names no fresh object of its own session. The fresh empty-root branch is carried by PubCommit.
+core/frontend/chunkstore/layout/commit.go	NONE: outside-model-scope: The holder endpoint and history number are record metadata outside the signed state.
+core/frontend/chunkstore/layout/create.go	NONE: old-form-unreachable: the legacy restore's dependent registration refuses a named source or target (TestEveryLegacyWriterRefusesANamedVolume: dependent registration); refusal only, the named fork is a start from a published image (BCatalog.PublishNamed, then BCatalog.StartNamedFrom).
+core/frontend/chunkstore/layout/create.go	NONE: text-and-tests: Init starts after birth; the by-name create race and its lost reply are named_create.go:63-99 (TestTwoNamedCreatesOfOneNameOneWins, TestANamedCreateWhoseFirstReplyWasLost), not this file.
+core/frontend/chunkstore/layout/delete.go	NONE: old-form-unreachable: this file's legacy release, tombstone and volume delete remain v1.x (TestEveryLegacyWriterRefusesANamedVolume); its legacy writers are DeleteVolume, RunMarkDeleting, RunMarkDeleted (called only by DeleteVolume), RunReleaseDependent and OperatorReleaseDependent; MarkDeleted (delete.go:88) is the named delete's last step (named_delete.go:117).
+core/frontend/chunkstore/layout/delete.go	NONE: outside-model-scope: Published and its birth base are outside Block12. A considered variant adds an operator Detached-to-Published exact-g idle action. After publication no holder write is accepted and CRead takes no view. Extend I3 to Published and have a fork read the Published image into whead, checked with I6. Run K with clean and fork before either command ships.
+core/frontend/chunkstore/layout/delete.go	NONE: text-and-tests: MarkDeleted (delete.go:88) is the named delete's last step (named_delete.go:110-117) but not Block12.MarkDeleted: an operator may resume another process's delete after a crash, even on a never-held Detached birth; TestDeleteNamedVolumeResumesAndReplays (replay) and TestANamedDeleteWhoseLastWriteLostItsReplyEndsDeletedOnce (lost reply on the last write).
 core/frontend/chunkstore/layout/delete_intent.go	CutTime.Complete
 core/frontend/chunkstore/layout/delete_intent.go	PageChain.CAdvance
 core/frontend/chunkstore/layout/delete_intent.go	PageChain.CApply
@@ -107,14 +138,19 @@ core/frontend/chunkstore/layout/delete_intent.go	QueueCap.Consume
 core/frontend/chunkstore/layout/delete_intent.go	QueueCap.Produce
 core/frontend/chunkstore/layout/delete_intent.go	VolDelSweep.Land
 core/frontend/chunkstore/layout/delete_intent.go	VolDelSweep.Stage
+core/frontend/chunkstore/layout/delta.go	NONE: outside-model-scope: Per-position delta, shard reuse and unchanged references are outside the one-block model.
 core/frontend/chunkstore/layout/format_level.go	FormatGate.PublishOp
 core/frontend/chunkstore/layout/format_level.go	FormatGate.Upgrade1
-core/frontend/chunkstore/layout/head.go	CleanBatch.Publish
-core/frontend/chunkstore/layout/head.go	CleanBatch.Request
-core/frontend/chunkstore/layout/head.go	SnapshotRemoval.Abort
-core/frontend/chunkstore/layout/head.go	SnapshotRemoval.Begin
-core/frontend/chunkstore/layout/head.go	StopAndRestart.Apply
-core/frontend/chunkstore/layout/head.go	StopAndRestart.Begin
+core/frontend/chunkstore/layout/head.go	Block12.OpenRestart
+core/frontend/chunkstore/layout/head.go	Block12.PubAbort
+core/frontend/chunkstore/layout/head.go	Block12.PubBegin
+core/frontend/chunkstore/layout/head.go	NONE: old-form-unreachable: legacy snapshot list/intent/progress have no signed action and are refused on a named volume (TestEveryLegacyWriterRefusesANamedVolume: lists); the generation stamps are not excluded here (head.go:1101).
+core/frontend/chunkstore/layout/head.go	NONE: outside-model-scope: Published and its birth base are outside Block12. A considered variant adds an operator Detached-to-Published exact-g idle action. After publication no holder write is accepted and CRead takes no view. Extend I3 to Published and have a fork read the Published image into whead, checked with I6. Run K with clean and fork before either command ships.
+core/frontend/chunkstore/layout/head.go	NONE: outside-model-scope: The holder endpoint and history number are record metadata outside the signed state.
+core/frontend/chunkstore/layout/head.go	NONE: text-and-tests: CARRIER: runTransition takes the cause and the target from its caller (every caller names a census cause or forwards one), but it is NOT 'chooses none': it reads the expected generation itself (head.go:1066, :1124) and guards and stamps the write (:1080-1076). Test: TestHeadGenerationComparedOnlyByConditionalUpdate
+core/frontend/chunkstore/layout/head.go	NONE: text-and-tests: Init starts after birth; the by-name create race and its lost reply are named_create.go:63-99 (TestTwoNamedCreatesOfOneNameOneWins, TestANamedCreateWhoseFirstReplyWasLost), not this file.
+core/frontend/chunkstore/layout/head_cause.go	NONE: outside-model-scope: This file names causes; statements here do not send or apply a record transition.
+core/frontend/chunkstore/layout/layout.go	NONE: outside-model-scope: Object and manifest codecs encode references; no signed record or object action occurs in the codec.
 core/frontend/chunkstore/layout/list_chain.go	CutTime.Complete
 core/frontend/chunkstore/layout/list_chain.go	PageChain.CAdvance
 core/frontend/chunkstore/layout/list_chain.go	PageChain.CRead
@@ -126,8 +162,23 @@ core/frontend/chunkstore/layout/list_chain.go	QueueCap.Produce
 core/frontend/chunkstore/layout/list_chain.go	VolDelSweep.Land
 core/frontend/chunkstore/layout/list_chain.go	VolDelSweep.Stage
 core/frontend/chunkstore/layout/maintenance_progress.go	CutTime.Complete
-core/frontend/chunkstore/layout/objects.go	SnapshotRemoval.Upload
-core/frontend/chunkstore/layout/read.go	CutTime.Complete
+core/frontend/chunkstore/layout/named_delete.go	Block12.SnapDel
+core/frontend/chunkstore/layout/named_delete.go	NONE: text-and-tests: DelVol, Sweep and MarkDeleted do not cover the operator Detached-to-Deleting write. TestStartAtRacesAVolumeDelete covers both exact-g orders at the layout boundary.
+core/frontend/chunkstore/layout/named_delete.go	NONE: text-and-tests: DelVol, Sweep and MarkDeleted do not cover the operator's Deleting-to-Deleted; TestDeleteNamedVolumeResumesAndReplays (replay) and TestANamedDeleteWhoseLastWriteLostItsReplyEndsDeletedOnce (lost reply on the last write).
+core/frontend/chunkstore/layout/named_delete.go	NONE: text-and-tests: Detached snapshot deletion is outside SnapDel. TestStartAtRacesASnapshotDelete exercises both orders at the same g.
+core/frontend/chunkstore/layout/named_delete.go	NONE: text-and-tests: the named delete marks RunMarkDeletingDetached, RunMarkDeletingDetachedAt (census delete-marking) and RunMarkDeletedAt (census delete-done) are not DelVol or Sweep: an operator may resume, including the sweep of a Deleted record; TestANamedDeleteInterruptedResumesAtTheSweep, TestANamedDeleteRefusesALiveRecordWithNoWrite, TestANamedDeleteWhoseLastWriteLostItsReplyEndsDeletedOnce
+core/frontend/chunkstore/layout/named_open.go	NONE: outside-model-scope: the reader of a named volume's objects by id (the path is the identity); reads only, no record write
+core/frontend/chunkstore/layout/objects.go	Block12.WSend
+core/frontend/chunkstore/layout/objects.go	NONE: old-form-unreachable: Reuse (ownedOrAdopted :228, EnsureObjectPaced :89) is a legacy-only conditional writer-session replacement and mark clear (layout_store.go:553-554, :593), not WSend; the named path uses WriteObjectOnce (:495) and the named plan forbids adoption (commit.go:333, :504, :570-573): TestEnsureObject, TestEveryLegacyWriterRefusesANamedVolume
+core/frontend/chunkstore/layout/objects.go	NONE: text-and-tests: an object of a session is one exclusive Create under the session's own name (:81, :113; WSend); Reuse and Mark rewrite an entry's writer or mark only while its metadata is still the expected, so a late write fails its own condition (:89, :228; TestEnsureObject)
+core/frontend/chunkstore/layout/published.go	NONE: outside-model-scope: Published and its birth base are outside Block12 in 1.2. A considered variant (an operator Detached-to-Published exact-g idle action; after publication no holder write is accepted and CRead takes no view; I3 extended to Published; a fork reading the Published image into whead, checked with I6) is not a module revision in 1.2. The publish command has shipped (BCatalog.PublishNamed and 'ops chunk named-publish', with publish_named.go's own row); the check the variant asked for before either command ships is discharged by the text rule.
+core/frontend/chunkstore/layout/published.go	NONE: outside-model-scope: The holder endpoint and history number are record metadata outside the signed state.
+core/frontend/chunkstore/layout/published.go	NONE: outside-model-scope: no Published state or option-B start in the module. The check before a publish or start command ships is discharged by the text rule: a born volume's root references objects under the image's id, which is safe only because no new clean of the image's id is authorised after the publish.
+core/frontend/chunkstore/layout/published.go	NONE: text-and-tests: RunPublish names CausePublish (:57), the one record write here; its product caller is BCatalog.PublishNamed (publish_named.go); Published stays outside the signed module in 1.2 (discharged by the text rule), not a signed action (TestPublishOnlyFromDetachedAndIdle, TestStalePublishIsRefused, TestPublish_Closure)
+core/frontend/chunkstore/layout/read.go	NONE: outside-model-scope: Derived EmptyRoot and file-format reading have no standalone signed action.
+core/frontend/chunkstore/layout/recover_at.go	Block12.OpenRestart
+core/frontend/chunkstore/layout/recover_at.go	Block12.SendTake
+core/frontend/chunkstore/layout/recover_at.go	NONE: outside-model-scope: RecoverAt is the restore, the third form of the opening (claim, restart, restore): SendTake and Apply(restore), accepted only at the exact version (Accept); the checks of what the operator was shown are Show and the guard of Prepare; the copy-at-P check is the guard of SendTake; a record naming this root's copy id is either this restore's own result (OpenRestart) or refused before any write. Preparing and seeding the copy run in provider_recover_at.go startLayoutRestore. ONE RESTORE PER RUN IN THE SIGNED ROWS: a second restore of the same volume is outside the checked bound: TEXT-AND-TESTS (TestBlock12ASecondRestoreDoesNotReopenTheFirstRoot: it lands at history h + 2 on a fresh root, and the first root, started with its arguments, is refused by the version check with zero writes). UNDER E5, STATED NOT CHECKED: the fence statement is the operator's word for FenceOff or FenceLinks. The endpoint and the epoch are record metadata outside the signed state (the module's inc is the writer's incarnation and also moves at a restart). No copy history is stored: a copy that attached under a landed claim or restore is marked and never claims again; the record's current copy id is never sent again by a restore; a copy that never attached holds only the store's image at a position at or below the record's, seeded again when behind.
 core/frontend/chunkstore/layout/remove.go	CleanBatch.Effects
 core/frontend/chunkstore/layout/remove.go	CutTime.Complete
 core/frontend/chunkstore/layout/remove.go	PageChain.Sweep
@@ -138,39 +189,48 @@ core/frontend/chunkstore/layout/remove.go	StaleClean.DeleteIt
 core/frontend/chunkstore/layout/remove.go	StaleClean.HeadRead
 core/frontend/chunkstore/layout/remove.go	StaleClean.MarkIt
 core/frontend/chunkstore/layout/remove.go	StaleClean.Stat
+core/frontend/chunkstore/layout/snapshot_generation.go	Block12.SnapDel
+core/frontend/chunkstore/layout/snapshot_generation.go	NONE: outside-model-scope: SnapDel maps the holder's removal of an admitted incarnation only; a delete from Detached and a name created again after its delete are not SnapDel
+core/frontend/chunkstore/layout/snapshot_generation.go	NONE: text-and-tests: the named generation stamps are safety-relevant: a record write keeps a pre-existing unstamped snapshot unstamped (head.go:1101 stampedForWriteOver; TestNamedWriteKeepsAPreExistingUnstampedSnapshotUnstamped) and a delete binds the generation it read (s@10 vs s@14, TestBlock12NamedSnapshotDeleteBindsItsGeneration)
 core/frontend/chunkstore/layout/snapshots.go	EngineAdapter.OpWrite
 core/frontend/chunkstore/layout/snapshots.go	MoveAdmission.OpWrite
 core/frontend/chunkstore/layout/snapshots.go	RestoreTarget.AddDep
 core/frontend/chunkstore/layout/snapshots.go	SnapshotRemoval.DeleteSnap
-core/frontend/chunkstore/layout/start.go	HolderInterface.Start
-core/frontend/chunkstore/layout/start.go	StopAndRestart.CrashRestart
-core/frontend/chunkstore/layout/start.go	VolumeCreate.Claim
-core/frontend/chunkstore/layout_create.go	VolumeCreate.IssueHead
-core/frontend/chunkstore/layout_create.go	VolumeCreate.IssueVol
-core/frontend/chunkstore/layout_remote.go	CleanBatch.Begin
-core/frontend/chunkstore/layout_remote.go	CleanBatch.Publish
-core/frontend/chunkstore/layout_remote.go	CutTime.Complete
-core/frontend/chunkstore/layout_remote.go	EngineAdapter.Begin
-core/frontend/chunkstore/layout_remote.go	EngineAdapter.ReadHead
-core/frontend/chunkstore/layout_remote.go	EngineAdapter.SendCommit
-core/frontend/chunkstore/layout_remote.go	EngineAdapter.SettleAbort
-core/frontend/chunkstore/layout_remote.go	EngineAdapter.TakeAbandon
-core/frontend/chunkstore/layout_remote.go	FormatGate.CutPublish
-core/frontend/chunkstore/layout_remote.go	FormatGate.Upgrade1
-core/frontend/chunkstore/layout_remote.go	PageChain.CRead
-core/frontend/chunkstore/layout_remote.go	StopAndRestart.SendCommit
-core/frontend/chunkstore/layout_remote.go	StopAndRestart.SettleAbort
-core/frontend/chunkstore/layout_store.go	CleanBatch.Publish
-core/frontend/chunkstore/layout_store.go	CleanBatch.Request
-core/frontend/chunkstore/layout_store.go	SnapshotRemoval.ApplyDelete
-core/frontend/chunkstore/layout_store.go	SnapshotRemoval.ApplyMark
-core/frontend/chunkstore/layout_store.go	StaleClean.Adopt
+core/frontend/chunkstore/layout/start.go	Block12.OpenRestart
+core/frontend/chunkstore/layout/start.go	NONE: outside-model-scope: The holder endpoint and history number are record metadata outside the signed state.
+core/frontend/chunkstore/layout/start.go	NONE: text-and-tests: a born (named) record is refused at layout.Start's read on the master path (start.go:154-155), so startLayoutRoot claims no named record; TestStartRefusesABornRecordAtItsRead, TestBlock12MasterPathNamedFinalRefusal.
+core/frontend/chunkstore/layout/start.go	NONE: text-and-tests: a live record that carries a birth is claimed only with no holder; one without a birth is taken at a higher epoch after the old lease's end, as on the public line (Claim's one kind condition). TestClaimFollowsTheRecordsKindExhaustively; TestStart_ClaimsAnUnclaimedHeadFromAFreshRoot covers first opening. Prepare/SendTake covers Detached only.
+core/frontend/chunkstore/layout/start_at.go	Block12.OpenRestart
+core/frontend/chunkstore/layout/start_at.go	Block12.SendTake
+core/frontend/chunkstore/layout/start_at.go	NONE: outside-model-scope: The copy-at-P check is the guard of SendTake. Preparing and seeding the copy run in provider_layout.go startLayoutAt.
+core/frontend/chunkstore/layout/volume.go	NONE: text-and-tests: Init starts after birth; the by-name create race and its lost reply are named_create.go:63-99 (TestTwoNamedCreatesOfOneNameOneWins, TestANamedCreateWhoseFirstReplyWasLost), not this file.
+core/frontend/chunkstore/layout_create.go	NONE: old-form-unreachable: the legacy exclusive first-record, tombstone and VOLUME creates (layout_create.go:42, :90) are refused on a named volume (TestEveryLegacyWriterRefusesANamedVolume: first record by the legacy create, tombstone write, volume object)
+core/frontend/chunkstore/layout_remote.go	Block12.PubAbort
+core/frontend/chunkstore/layout_remote.go	Block12.PubBegin
+core/frontend/chunkstore/layout_remote.go	Block12.PubCommit
+core/frontend/chunkstore/layout_remote.go	Block12.SnapDel
+core/frontend/chunkstore/layout_remote.go	Block12.WSend
+core/frontend/chunkstore/layout_remote.go	NONE: old-form-unreachable: LayoutRemote.Clean is the legacy clean's end only (:1588; census clean-end, old-form): TestOldCleaningBatchRefusesANamedVolume, TestEveryLegacyWriterRefusesANamedVolume
+core/frontend/chunkstore/layout_remote.go	NONE: old-form-unreachable: legacy clean writes HEAD; CRead/CDel/CDone do not. TestOldCleaningBatchRefusesANamedVolume and TestEveryLegacyWriterRefusesANamedVolume (legacy clean) refuse it on a named volume.
+core/frontend/chunkstore/layout_remote.go	NONE: old-form-unreachable: legacy snapshot list/intent/progress; the remote's clean refuses a named volume (TestOldCleaningBatchRefusesANamedVolume) and the list writers are refused (TestEveryLegacyWriterRefusesANamedVolume: lists).
+core/frontend/chunkstore/layout_remote.go	NONE: outside-model-scope: PubCommit requires a worker object of this session; existing-root snapshot is excluded until the branch is removed. Fresh empty image is carried as fresh-object commit.
+core/frontend/chunkstore/layout_remote.go	NONE: text-and-tests: manifestSends.Create (:1290) forwards the same WSend (:1149 to objects.go:145, :153, :113), on the named branch only: TestCommitCountsTheManifestObjectsItReadsAndSends
+core/frontend/chunkstore/layout_settle.go	Block12.ObserveFail
+core/frontend/chunkstore/layout_settle.go	Block12.ObserveOK
+core/frontend/chunkstore/layout_settle.go	NONE: not-a-safety-bound: Resend backoff schedules retries. a refused resend at unchanged g ends the binding; a refused or unanswered opening stops the process. TestStartAtDecidesAfreshAfterAStop checks that a stopped write ID is not reused.
+core/frontend/chunkstore/layout_store.go	Block12.ObserveFail
+core/frontend/chunkstore/layout_store.go	Block12.ObserveOK
+core/frontend/chunkstore/layout_store.go	NONE: text-and-tests: CARRIER (the store's write layer): sendHead, Create, changeMeta and deleteObject; cause, expected generation and target come from the caller. Every caller of sendHead names a census cause or forwards one (the validator's caller inventory); Create, changeMeta and deleteObject write objects the census does not count: Create's named-session callers are WSend (objects.go:113; manifestSends.Create :1290 forwards it), and its fourth caller, layout/delete_intent.go:69, stages a legacy list page with p.Producer, not a named session object; changeMeta's are the object store's Reuse and Mark, deleteObject's are its DeleteMarked and DeleteOfVolume (the legacy clean and delete); the named CDel and the named sweep delete directly with DeleteEntry (clean_named.go:144, delete_named.go:153), not through deleteObject. Tests: TestLayoutStoreHEADGenerationAndVolumeIdentity, TestLayoutStoreLateCleanCannotDeleteReusedFile
+core/frontend/chunkstore/layout_verify.go	NONE: outside-model-scope: Verification and forensic findings are not record transitions.
+core/frontend/chunkstore/list_published.go	NONE: outside-model-scope: a read: the listing of published images lists the records' directory and reads each record by name; no record write, no object write, nothing listed under ids/ (TestBlock12ListPublishedImagesIsARead)
 core/frontend/chunkstore/maintenance_request.go	CutTime.CallTimeout
-core/frontend/chunkstore/retain_b.go	CleanBatch.Publish
-core/frontend/chunkstore/retain_b.go	CleanBatch.Request
-core/frontend/chunkstore/retain_b.go	CutTime.Complete
-core/frontend/chunkstore/snapshot_delete_operation.go	FormatGate.AdmitOp
-core/frontend/chunkstore/snapshot_delete_operation.go	SnapDelete.Send
+core/frontend/chunkstore/memfiler.go	NONE: outside-model-scope: the in-memory filer, a test double compiled into the package; no production writer
+core/frontend/chunkstore/named_create.go	NONE: text-and-tests: the named birth is one exclusive create at the name; Init presupposes the record; TestTwoNamedCreatesOfOneNameOneWins and TestANamedCreateWhoseFirstReplyWasLost; the same exclusive create (createNamedRecord) carries the born record of a start from a published image: see start_named_from.go; THE ONE CLASSIFICATION OF A TAKEN NAME (namedRecordAnswer), used by a start's read before any send and by the readback after an exclusive create that did not land, the start's and the plain create's alike: Deleting, Deleted and Published refused; another birth CONFLICT; the same birth EXISTS (for a Live record EXISTS is not permission to attach: the volume has its holder); never CREATED: a record is this call's own create only after its create was sent and the readback finds the id it drew (TestBlock12ATakenNameIsClassifiedAlikeAtEveryDoor, TestBlock12StartNamedFromNeverAdoptsARecordFoundBeforeItsSend, TestBlock12StartNamedFromLosesItsNameToAPublishedVolume)
+core/frontend/chunkstore/publish_named.go	NONE: text-and-tests: the named publish's one product caller: its checks (a named volume, an exact nonzero version, the record's own id), then the one conditional write of layout RunPublish (CausePublish); a rerun writes nothing; every refusal writes nothing; a publish and a claim prepared at one generation: exactly one lands (TestBlock12PublishNamedIsOneWriteAtTheExactVersion, TestBlock12PublishNamedRefusalsWriteNothing, TestBlock12PublishAndAClaimAtOneGenerationExactlyOneLands)
+core/frontend/chunkstore/restore_show.go	NONE: text-and-tests: a read: ShowNamedRestore reads the record by name and the stamp on its current root object's entry; no record write, no object write (TestShowNamedRestoreIsARead, TestBlock12TheShowReadsTheTimeTheImageLastChanged); the stamp is its WRITER's (the holder stamps the entry before its commit), not the store's: information, and no decision uses it
+core/frontend/chunkstore/retain/retain.go	NONE: outside-model-scope: retention policy and selection only (pure, no record write); the snapshot-retire write is retain_b.go's
+core/frontend/chunkstore/retain_b.go	NONE: text-and-tests: Retention metadata is outside SnapDel. TestRetainRetiresAnExpiredNamedSnapshot checks expiry; TestStartAtRacesASnapshotDelete checks the underlying detached exact-version delete against claim.
+core/frontend/chunkstore/snapshot_delete_operation.go	NONE: old-form-unreachable: legacy snapshot list/intent/progress have no signed action; refused on a named volume (TestEveryLegacyWriterRefusesANamedVolume: lists: snapshot delete operation, delete admission).
 core/frontend/chunkstore/snapshot_delete_target.go	FormatGate.AdmitOp
 core/frontend/chunkstore/snapshot_operation.go	SnapOps.Retire
 core/frontend/chunkstore/snapshot_operation.go	SnapOps.Send
@@ -180,28 +240,50 @@ core/frontend/chunkstore/snapshot_operation_guard.go	SnapOps.Publish
 core/frontend/chunkstore/snapshot_operation_index.go	SnapOps.GC
 core/frontend/chunkstore/snapshot_operation_index.go	SnapOps.Poll
 core/frontend/chunkstore/snapshot_operation_index.go	SnapOps.TermFlag
-core/frontend/chunkstore/swfs.go	VolumeCreate.Land
+core/frontend/chunkstore/start_named_from.go	NONE: text-and-tests: the start of a named volume from a PUBLISHED image (the 1.2 text rule; no module action): the image's record is read and anything but Published is refused with nothing written; THE TARGET NAME IS READ BEFORE ANY WRITE AND BEFORE AN ID IS DRAWN: a record there answers by its own state and birth (EXISTS, CONFLICT, deleted, a published image) and is never taken for this call's own create, and a failed read stops, zero sends to the store; only on absence, and after the id it drew is checked (anything under ids/<id>/ or a record carrying it: refused, nothing written) the new volume's segments and root are created under its own new id by the exclusive create of an object, each is read back, and only then the one record write, the exclusive create at the name (named_create.go createNamedRecord, census cause create), whose birth carries the image's id and geometry; nothing is written to the image's record or under its id (TestBlock12StartNamedFromRefusesASourceThatIsNotPublished, TestBlock12StartNamedFromAPublishedImage, TestBlock12StartNamedFromATakenNameWritesNothing, TestBlock12StartNamedFromNeverAdoptsARecordFoundBeforeItsSend, TestBlock12StartNamedFromRefusesADrawnIDInUse, layout TestNamedBirthOfImageNamesItsRootAndItsBase)
+core/frontend/chunkstore/startup_head_probe.go	NONE: outside-model-scope: the reserved .startup-head-probe-<id> directory (startup_head_probe.go:37,116) is disjoint from VolumeDir(name,id) and names/<name> volume record keys.
+core/frontend/chunkstore/swfs.go	NONE: text-and-tests: CARRIER (the filer transport under the store's write layer): CreateEntry, updateEntry and DeleteEntry send the entry, condition and target their caller built (layout_store.go sendHead, Create, deleteObject); the assign path, set at the dial or by SetAssignPath, names the filer's rules for the objects it writes. Tests: TestSWFS_UpdateEntry_FailedPreconditionStyle and TestSWFS_SetAssignPathIsTheAssignsPath.
+core/frontend/durable/chunk_snapshot_schedule.go	NONE: outside-model-scope: The scheduled snapshot loop's slots, the per-volume hold after an unsuccessful sending attempt and its overdue report are when a cut starts, not a signed transition; reaches: Block12.PubAbort at core/frontend/chunkstore/layout_remote.go:426, Block12.PubBegin at core/frontend/chunkstore/layout/head.go:993, Block12.PubCommit at core/frontend/chunkstore/layout_remote.go:894, Block12.WSend at core/frontend/chunkstore/layout/objects.go:113; chooses: none (starts a scheduled cut; the cut's mapped functions choose its cause and expected generation (whether a cut is due is when, not what))
+core/frontend/durable/chunk_snapshot_schedule.go	NONE: text-and-tests: invariants.md 'Background cut/clean ordering' (after an unsuccessful sending attempt neither loop retries before T); TestTwoLoopsOfAVolumeSendAtMostOncePerT and TestSnapshotSchedule_FailureIsTypedAndBacksOff.
+core/frontend/durable/hold_freshmark.go	NONE: text-and-tests: a TEST-ONLY build (tag freshmark, never released). With the harness's command set in the environment it runs that command and waits for it at ONE point of the opening (right after the local root's fresh flag is cleared, or before the fresh marker is retired), so that the power-loss harness can mark its log at that instant. It changes no decision and writes no record; unset, nothing runs. TestFreshMarkNeverInReleaseBuild checks that a normal build holds none of its symbols.
 core/frontend/durable/maintenance_progress.go	CutTime.Complete
 core/frontend/durable/maintenance_progress.go	CutTime.Fail
 core/frontend/durable/maintenance_progress.go	CutTime.Tick
-core/frontend/durable/provider_chunk.go	CutTime.Admit
-core/frontend/durable/provider_chunk.go	CutWindow.Fail
-core/frontend/durable/provider_chunk.go	EngineAdapter.SettleResume
-core/frontend/durable/provider_chunk.go	EngineAdapter.StartStop
-core/frontend/durable/provider_chunk.go	FormatGate.CutPublish
-core/frontend/durable/provider_chunk.go	HolderInterface.StopBegin
-core/frontend/durable/provider_chunk.go	StopAndRestart.SendDetach
-core/frontend/durable/provider_chunk.go	StopAndRestart.SettleResume
-core/frontend/durable/provider_layout.go	EngineAdapter.SettleDown
-core/frontend/durable/provider_layout.go	StopAndRestart.SettleDown
+core/frontend/durable/provider.go	NONE: outside-model-scope: Close and local resource management have no dedicated signed timer or transition; reaches: Block12.OpenRestart at core/frontend/chunkstore/layout/head.go:1073, Block12.PubAbort at core/frontend/chunkstore/layout_remote.go:426, Block12.PubBegin at core/frontend/chunkstore/layout/head.go:1015, Block12.PubCommit at core/frontend/chunkstore/layout_remote.go:894, Block12.SendTake at core/frontend/chunkstore/layout/claim.go:67, Block12.WSend at core/frontend/chunkstore/layout/objects.go:113; chooses: none (close and recover dispatch: RecoverVolume forwards to recoverChunk, which is mapped)
+core/frontend/durable/provider_chunk.go	Block12.Crash
+core/frontend/durable/provider_chunk.go	Block12.GWrite
+core/frontend/durable/provider_chunk.go	Block12.OpenRestart
+core/frontend/durable/provider_chunk.go	Block12.PubCommit
+core/frontend/durable/provider_chunk.go	Block12.SendTake
+core/frontend/durable/provider_chunk.go	NONE: text-and-tests: The master path seeds after claiming. TestStartAtClaimsOnlyFromACopySeededAtP exercises the separate exact-version path.
+core/frontend/durable/provider_layout.go	Block12.Crash
+core/frontend/durable/provider_layout.go	Block12.OpenRestart
+core/frontend/durable/provider_layout.go	Block12.Prepare
+core/frontend/durable/provider_layout.go	Block12.SendTake
+core/frontend/durable/provider_layout.go	NONE: text-and-tests: a born (named) record is refused at layout.Start's read on the master path (start.go:154-155), so startLayoutRoot claims no named record; TestStartRefusesABornRecordAtItsRead, TestBlock12MasterPathNamedFinalRefusal.
+core/frontend/durable/provider_layout.go	NONE: text-and-tests: a live record that carries a birth is claimed only with no holder; one without a birth is taken at a higher epoch after the old lease's end, as on the public line (Claim's one kind condition). TestClaimFollowsTheRecordsKindExhaustively; TestStart_ClaimsAnUnclaimedHeadFromAFreshRoot covers first opening. Prepare/SendTake covers Detached only.
+core/frontend/durable/provider_open_at.go	NONE: outside-model-scope: OpenAt is the entry wrapper. The exact-version seed, send and opening stop are traced in provider_layout.go startLayoutAt; reaches: Block12.OpenRestart at core/frontend/chunkstore/layout/head.go:1073, Block12.PubAbort at core/frontend/chunkstore/layout_remote.go:426, Block12.PubBegin at core/frontend/chunkstore/layout/head.go:1015, Block12.PubCommit at core/frontend/chunkstore/layout_remote.go:894, Block12.SendTake at core/frontend/chunkstore/layout/claim.go:67, Block12.WSend at core/frontend/chunkstore/layout/objects.go:113; chooses: none (an attach handing on: OpenAt forwards to RecoverVolume)
 core/frontend/durable/provider_preempt.go	CutTime.Preempt
 core/frontend/durable/provider_preempt.go	CutTime.Settle
+core/frontend/durable/provider_quiet.go	NONE: text-and-tests: the quiet opening's admission predicate (no new automatic attempt while the layer's shared idle test holds and H = the attach position); it writes no record and only withholds automatic attempts; TestBlock12QuietRestartAdmitsNoAutomaticAttempt, TestBlock12QuietAPendingCommitAdmitsTheNextAttempt and TestChunkQuietIsThePeriodicCutsIdleTest.
+core/frontend/durable/provider_record.go	NONE: outside-model-scope: the frozen bound view (newRecordView); no signed master-projection read
+core/frontend/durable/provider_recover_at.go	Block12.Prepare
+core/frontend/durable/provider_recover_at.go	Block12.SendTake
+core/frontend/durable/provider_recover_at.go	NONE: outside-model-scope: RecoverAt is the entry wrapper of the restore. startLayoutRestore seeds the fresh copy at the position of the record the restore names (once: a rerun on the same root sends the same write), sends by layout.RecoverAt and stops the opening on an unknown or refused answer, as startLayoutAt does for a claim. THE POWER-LOSS ROW (TestPowerLossReplayNamedVolume_AServedCopyNeverClaimsAgain, with root under the dm-log-writes replay harness) is credited with ONE thing: after a power loss right after the first guest read, the replayed copy never claims again (refused, the record unchanged). It is NOT credited with the durability of the fresh flag's clear before the first serve: with the sync of that one descriptor publish removed the row still passes (a later publish syncs the same slot file), so that order rests on the source and on TestBlock12OpenAtNoServiceWhenTheFreshClearFails.
 core/frontend/durable/provider_seal_replay.go	PlainSealReplay.Reply
-core/frontend/durable/storage_adapter.go	EngineAdapter.GuestWrite
-core/frontend/durable/storage_adapter.go	HolderInterface.Write
-core/frontend/durable/storage_adapter.go	WALHold.Resubmit
+core/frontend/durable/provider_startup.go	Block12.Crash
+core/frontend/durable/provider_startup.go	Block12.ObserveFail
+core/frontend/durable/provider_stop_cut.go	NONE: text-and-tests: a graceful stop's final cut is the ordinary cut (the commit is the layer's own, cited there): the record stays Live and this holder's, and its verdict never guesses: covered, not committed (proved), or outcome unknown (TestBlock12StopCutCoversTheAcknowledgedWriteAndKeepsTheRecordLive, TestBlock12StopCutSaysProvedOrUnknownNeverAGuess)
+core/frontend/durable/storage_adapter.go	Block12.GWrite
+core/frontend/durable/storage_adapter.go	NONE: outside-model-scope: Local batching, retry deadlines and WAL holds have no signed timing action.
 core/frontend/iscsi/scsi.go	WALHold.Stall
-core/frontend/nvme/io.go	WALHold.Stall
+core/frontend/nvme/admin_log.go	NONE: outside-model-scope: NVMe/TCP framing of the ANA log page and Identify Controller fields at the offsets a host reads (INV-FE-NVME-ANA-LAYOUT-001)
+core/frontend/nvme/h2c.go	NONE: outside-model-scope: NVMe transport framing and I/O dispatch; the cap B lines left with group A (the cap's removal), read for acceptance on the one receipt now that the twin pair is signed (hold B lifted); the guest write's admission is the provider's (provider_chunk.go GWrite)
+core/frontend/nvme/identify.go	NONE: outside-model-scope: NVMe/TCP framing of the ANA log page and Identify Controller fields at the offsets a host reads (INV-FE-NVME-ANA-LAYOUT-001)
+core/frontend/nvme/io.go	NONE: outside-model-scope: NVMe transport framing and I/O dispatch; the cap B lines left with group A (the cap's removal), read for acceptance on the one receipt now that the twin pair is signed (hold B lifted); the guest write's admission is the provider's (provider_chunk.go GWrite)
+core/frontend/nvme/session.go	NONE: outside-model-scope: NVMe transport framing; a received PDU is read only at the header length its type defines and in-capsule data only up to the advertised size (INV-NVME-HEADER-LENGTH-001, INV-NVME-INCAPSULE-SIZE-001); any other length ends that connection
+core/frontend/nvme/target.go	NONE: outside-model-scope: NVMe transport framing and I/O dispatch; the cap B lines left with group A (the cap's removal), read for acceptance on the one receipt now that the twin pair is signed (hold B lifted); the guest write's admission is the provider's (provider_chunk.go GWrite)
+core/frontend/nvme/wire.go	NONE: outside-model-scope: NVMe transport framing; a received PDU is read only at the header length its type defines and in-capsule data only up to the advertised size (INV-NVME-HEADER-LENGTH-001, INV-NVME-INCAPSULE-SIZE-001); any other length ends that connection
 core/host/master/format_gate.go	FormatGate.Finalize
 core/host/master/format_gate.go	FormatGate.Grant
 core/host/master/format_gate.go	FormatGate.Place
@@ -215,7 +297,8 @@ core/host/master/probe_round.go	FencingRound.Open
 core/host/master/product_loop.go	FencingRound.Decide
 core/host/master/product_loop.go	PromoSelect.Promote
 core/host/master/product_loop.go	Promotion.Decide
-core/host/master/services.go	FormatGate.Report
+core/host/master/services.go	NONE: old-form-unreachable: the master's legacy release, tombstone and volume delete remain v1.x; a named volume does not reach them: the named create and delete call no master (TestNamedCreateAndDeleteCallNoMaster).
+core/host/master/services.go	NONE: text-and-tests: Block12 Init starts after ordinary master creation. TestCreateVolumeExclusiveCollisionRedraws checks collision redraw only. Old-form create-race and own-ID lost-reply classification remain open findings.
 core/host/master/spec_retirement.go	DeleteRetire.ReadOK
 core/host/master/spec_retirement.go	DeleteRetire.RetirePlace
 core/host/master/store_attestation.go	FormatGate.Finalize
@@ -227,43 +310,31 @@ core/host/master/workspace_service.go	FormatGate.Place
 core/host/master/workspace_service.go	FormatGate.Renew
 core/host/master/workspace_service.go	MoveAdmission.ReadForMove
 core/host/master/workspace_service.go	StopAndRestart.ReadClean
-core/host/volume/chunk_control.go	CutTime.InProgress
-core/host/volume/chunk_control.go	CutWindow.Fail
-core/host/volume/chunk_control.go	FormatGate.Upgrade1
-core/host/volume/chunk_control.go	SnapOps.Start
-core/host/volume/host.go	FormatGate.Downgrade
-core/host/volume/host.go	FormatGate.Renew
-core/host/volume/host.go	FormatGate.Upgrade
-core/host/volume/host.go	PromoSelect.Write
+core/host/volume/assignment_holder.go	NONE: outside-model-scope: The signed model has no master assignment protocol or observer.
+core/host/volume/chunk_control.go	Block12.PubCommit
+core/host/volume/chunk_control.go	Block12.SnapDel
+core/host/volume/host.go	NONE: outside-model-scope: The signed model has no master subscription, role scheduler or lease renewal.
 core/host/volume/manual_cut.go	CutTime.Admit
 core/host/volume/manual_cut.go	CutTime.InProgress
 core/host/volume/manual_cut.go	CutTime.Poll
 core/host/volume/manual_cut.go	CutTime.Retire
-core/host/volume/plain_detach_handle.go	CutTime.OtherEnd
-core/host/volume/plain_detach_handle.go	CutTime.OtherStep
-core/host/volume/plain_detach_handle.go	CutTime.Preempt
-core/host/volume/plain_detach_handle.go	CutTime.Settle
-core/host/volume/plain_detach_handle.go	CutTime.SettleStall
+core/host/volume/plain_detach_handle.go	NONE: text-and-tests: the plain detach tells the process on the worker's confirmed seal, with no observer needed, and only once (TestBlock12NamedDetachTellsTheProcessWithNoObserver, TestBlock12NamedDetachReportsTheSealAndTellsTheProcessOnce); the seal's record write is the provider's PubCommit
 core/host/volume/primary_evidence.go	FencingRound.Adopt
 core/host/volume/primary_evidence.go	Promotion.Adopt
 core/host/volume/primary_evidence.go	Promotion.Refuse
 core/host/volume/probe_round.go	FencingRound.Answer
+core/host/volume/projection_bridge.go	NONE: text-and-tests: a named host's view is the provider's record binding itself, read on every call, with no master input (TestANamedHostsViewIsTheProvidersBinding, TestANamedHostDialsNoMasterAndStartsNoLoop)
 core/host/volume/recovery_watchdog.go	RecoveryProgress.Authority
 core/host/volume/recovery_watchdog.go	RecoveryProgress.Fence
 core/host/volume/recovery_watchdog.go	RecoveryProgress.Replay
 core/host/volume/recovery_watchdog.go	RecoveryProgress.Stall
 core/host/volume/recovery_watchdog.go	RecoveryProgress.ToFence
-core/host/volume/snapshot_operation.go	SnapOps.Start
-core/host/volume/workspace_lease.go	FormatGate.Renew
-core/host/volume/workspace_lease.go	HolderInterface.Expire
-core/host/volume/workspace_lease.go	MoveAdmission.StopOnExpiry
-core/host/volume/workspace_lease.go	MoveAdmission.Write
-core/host/volume/workspace_lease.go	SnapshotRemoval.Expire
-core/host/volume/workspace_lease.go	StopAndRestart.Write
+core/host/volume/snapshot_operation.go	NONE: old-form-unreachable: a snapshot operation START by request id has no named form and is refused before any read or write on a named volume (snapshot_operation.go:105; TestBlock12NamedSnapshotDeleteBindsItsGeneration); a status GET by id reads the record (readOperationIndex) and writes nothing
+core/host/volume/status_server.go	NONE: outside-model-scope: Status reporting is observational and writes no modeled record; reaches: Block12.PubAbort at core/frontend/chunkstore/layout_remote.go:1526, Block12.PubBegin at core/frontend/chunkstore/layout/head.go:1015, Block12.PubCommit at core/frontend/chunkstore/layout_remote.go:1458, Block12.SnapDel at core/frontend/chunkstore/layout/named_delete.go:27, Block12.WSend at core/frontend/chunkstore/layout/objects.go:113; chooses: none (HTTP routing: forwards each request to its handler)
+core/host/volume/workspace_lease.go	NONE: outside-model-scope: Master lease scheduling and revoke RPC/ACK are outside the signed holder model.
 core/host/volume/workspace_runtime.go	FormatGate.Renew
 core/host/volume/workspace_startup.go	FormatGate.Renew
-core/lifecycle/store.go	VolumeCreate.MarkReady
-core/lifecycle/store.go	VolumeCreate.Record
+core/lifecycle/store.go	NONE: outside-model-scope: Lifecycle metadata is a separate store and no signed record action writes it.
 core/replication/peer.go	Promotion.Ship1
 core/replication/peer.go	Promotion.Ship2
 core/replication/peer.go	ReplicationPeer.Barrier
@@ -279,39 +350,44 @@ core/replication/volume.go	Promotion.Write1
 core/replication/volume.go	Promotion.Write2
 core/replication/volume.go	ReplicationPeer.Ack
 core/replication/volume.go	ReplicationPeer.Write
+core/rpc/answer/domain.go	NONE: outside-model-scope: RPC status projection has no signed transition.
+core/rpc/answer/domain.go	NONE: outside-model-scope: Wire error classification projects the opening result without deciding the record transition.
+core/rpc/lifecycleclient/reason.go	NONE: outside-model-scope: Client reason decoding has no signed transition.
 core/storage/chunk_coverage.go	SlotFence.Publish
 core/storage/chunk_coverage_map.go	MoveWide2.Write
+core/storage/chunk_cut_cow.go	NONE: outside-model-scope: the local copy-on-write window of a cut (saver reserve, wait accounting, spill limit); no record write; reaches: Block12.PubAbort at core/frontend/chunkstore/layout_remote.go:426, Block12.PubBegin at core/frontend/chunkstore/layout/head.go:1015, Block12.WSend at core/frontend/chunkstore/layout/objects.go:113; chooses: none (starts or feeds a cut; the cut's mapped functions choose its cause and expected generation)
+core/storage/chunk_cut_payload.go	Block12.PubBegin
+core/storage/chunk_cut_payload.go	NONE: outside-model-scope: Payload budgeting and staging are local implementation detail outside Block12.
+core/storage/chunk_cut_payload.go	NONE: outside-model-scope: The engine derives a named payload key only after session begin; local worker ordering and buffering are implementation details of the carried session.
 core/storage/chunk_head_belt.go	HolderInterface.Fence
-core/storage/chunk_layer.go	CutTime.Settle
-core/storage/chunk_layer.go	CutWindow.Publish
-core/storage/chunk_layer.go	CutWindow.Retry
-core/storage/chunk_layer.go	EngineAdapter.EngineReRead
-core/storage/chunk_layer.go	EngineAdapter.NoOpCut
-core/storage/chunk_layer.go	FormatGate.Upgrade1
-core/storage/chunk_layer.go	HolderInterface.Commit
-core/storage/chunk_layer.go	HolderInterface.StopCommit
-core/storage/chunk_layer.go	MoveAdmission.Detach
-core/storage/chunk_layer.go	MoveAdmission.Publish
-core/storage/chunk_layer.go	SnapshotRemoval.Write
+core/storage/chunk_layer.go	Block12.PubAbort
+core/storage/chunk_layer.go	Block12.PubBegin
+core/storage/chunk_layer.go	Block12.PubCommit
+core/storage/chunk_layer.go	NONE: outside-model-scope: Local staging, candidate tracking and generation-aware reuse support publication. Its cut dispatch, resource and WAL bounds are outside Block12.
 core/storage/chunk_manual_cut.go	CutTime.Busy
 core/storage/chunk_manual_cut.go	CutTime.PublishLost
 core/storage/chunk_manual_cut.go	CutTime.Settle
 core/storage/chunk_manual_cut.go	CutTime.SettleInherited
 core/storage/chunk_manual_cut.go	CutTime.SettleStall
 core/storage/chunk_manual_cut.go	HolderInterface.Fence
+core/storage/chunk_own.go	NONE: outside-model-scope: the delta removes only reuse bookkeeping (a remembered failed-cut payload); OwnBatch still dispatches capture (:49), whose record write is the cut's (chunk_layer.go Block12.PubBegin/PubCommit); reaches: Block12.PubAbort at core/frontend/chunkstore/layout_remote.go:426, Block12.PubBegin at core/frontend/chunkstore/layout/head.go:1015, Block12.PubCommit at core/frontend/chunkstore/layout_remote.go:894, Block12.WSend at core/frontend/chunkstore/layout/objects.go:113; chooses: none (starts or feeds a cut; the cut's mapped functions choose its cause and expected generation)
+core/storage/chunk_periodic_cut.go	NONE: outside-model-scope: Local scheduling and yielding of the capacity slot are outside the signed transition; reaches: Block12.PubAbort at core/frontend/chunkstore/layout_remote.go:426, Block12.PubBegin at core/frontend/chunkstore/layout/head.go:1015, Block12.PubCommit at core/frontend/chunkstore/layout_remote.go:894, Block12.WSend at core/frontend/chunkstore/layout/objects.go:113; chooses: none (starts or feeds a cut; the cut's mapped functions choose its cause and expected generation (whether a cut is due is when, not what))
+core/storage/chunk_periodic_cut.go	NONE: outside-model-scope: Periodic scheduling is not a signed timing or record action.
 core/storage/chunk_preempt.go	CutTime.OtherStep
 core/storage/chunk_preempt.go	CutTime.Preempt
-core/storage/chunk_public.go	FormatGate.Upgrade1
-core/storage/chunk_seam.go	FormatGate.Upgrade1
+core/storage/chunk_public.go	NONE: outside-model-scope: exported error names of a cut's abort causes; no record write; reaches: Block12.PubAbort at core/frontend/chunkstore/layout_remote.go:426; chooses: none (the attach entry: hands the layer on)
+core/storage/chunk_seam.go	NONE: outside-model-scope: the delta adds spill configuration and status to the seam, not bitmap changes; no record write in this file's delta; reaches: Block12.PubAbort at core/frontend/chunkstore/layout_remote.go:426; chooses: none (the attach seam: hands the layer on)
 core/storage/chunk_state_upgrade.go	SlotFence.Publish
 core/storage/chunk_state_upgrade.go	SlotFence.Sync
-core/storage/chunk_upload.go	CutWindow.CallTimeout
-core/storage/chunk_upload.go	CutWindow.Start
+core/storage/chunk_upload.go	NONE: outside-model-scope: One immutable chunk PUT (:17, :38) or its verification GET (:50), its same-object retry backoff and the count of sends issued (PutsIssued) inside a cut; no record write: the named PutPaced refuses a key whose session is absent or not the open one (layout_remote.go:470-480, :351-353) and sends the object by its create-once (:495 -> layout/objects.go:113), not a HEAD decision; chooses: none (feeds a cut's objects; the cut's mapped functions choose its cause and expected generation)
+core/storage/chunk_upload.go	NONE: text-and-tests: invariants.md 'Background cut/clean ordering': an attempt counts every create issued, the record store's own included; TestTheRemoteWrappersForwardTheRemotesOwnSends and TestTwoLoopsOfAVolumeSendAtMostOncePerT.
+core/storage/chunk_upload.go	NONE: text-and-tests: putCaptured and putCapturedWith send one immutable chunk object per key and retry only that object; a KeyExists counts as done only on the exact bytes read back, a collision is terminal and the cut never publishes it; the record names the object only at the cut's commit (Block12.PubCommit); TestChunkCutUploadCollisionNeverPublishes and TestChunkCutRetriesOnlyTheFailedUpload.
 core/storage/cut_progress_window.go	CutTime.Complete
 core/storage/cut_progress_window.go	CutWindow.CallTimeout
 core/storage/cut_progress_window.go	CutWindow.Complete
 core/storage/cut_progress_window.go	CutWindow.Fail
 core/storage/cut_progress_window.go	CutWindow.Tick
+core/storage/cut_trigger.go	NONE: outside-model-scope: cut reasons and abort-cause names, and the log distance a level trigger reads; no record write
 core/storage/flusher.go	WALHold.Reclaim
 core/storage/recovery_progress.go	RecoveryProgress.Replay
 core/storage/wal_admission.go	WALHold.Arrive
@@ -325,7 +401,7 @@ core/storage/wal_hold_window.go	WALHold.CapAnswer
 core/storage/wal_hold_window.go	WALHold.Stall
 core/storage/wal_write_hold.go	WALHold.CapAnswer
 core/storage/wal_write_hold.go	WALHold.Stall
-core/storage/walstore.go	WALHold.Admit
+core/storage/walstore.go	NONE: outside-model-scope: The existing local WAL admission and capture lock timers are outside the signed record transitions.
 core/storage/walstore_v3.go	RecoveryProgress.Fence
 core/storage/walstore_v3.go	SlotFence2.OpenNew
 core/transport/catchup_sender.go	ReplicationPeer.CatchUp
@@ -334,3 +410,10 @@ core/transport/replica.go	FencingRound.Recv
 core/transport/replica.go	ReplicationPeer.CatchUp
 core/transport/replica.go	ReplicationPeer.Rebuild
 core/transport/replica.go	ReplicationPeer.Ship
+internal/testutil/block12/block12.go	NONE: outside-model-scope: skip reasons for tests only; no production code imports it
+internal/testutil/vmpair/clone.go	NONE: outside-model-scope: a test harness's decision over a clone's printed record and status; only test code imports it
+internal/testutil/vmpair/clone_readers.go	NONE: outside-model-scope: decodes the commands' answers about a clone for a test harness; only test code imports it
+internal/testutil/vmpair/kept.go	NONE: outside-model-scope: a test harness's decision when the volume's process kept running; only test code imports it
+internal/testutil/vmpair/kept_label.go	NONE: outside-model-scope: the label a test harness makes for that decision; only test code imports it
+internal/testutil/vmpair/pair.go	NONE: outside-model-scope: a test harness's resume decision over the printed record and status; only test code imports it
+internal/testutil/vmpair/readers.go	NONE: outside-model-scope: decodes the commands' answers for a test harness; only test code imports it

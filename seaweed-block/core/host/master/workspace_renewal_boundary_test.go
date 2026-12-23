@@ -47,6 +47,8 @@ func (c *heldSkewLeaseClient) RenewWorkspaceLease(ctx context.Context, id *contr
 func TestWorkspaceHeldRenewalBoundary(t *testing.T) {
 	for _, late := range []bool{false, true} {
 		t.Run(map[bool]string{false: "before-old-expiry", true: "after-old-expiry"}[late], func(t *testing.T) {
+			if late {
+			}
 			store, err := authority.NewFileAuthorityStore(t.TempDir())
 			if err != nil {
 				t.Fatal(err)

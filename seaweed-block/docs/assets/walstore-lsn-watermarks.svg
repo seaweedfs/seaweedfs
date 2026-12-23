@@ -45,9 +45,9 @@
 
   <!-- RemoteLSN marker (workspace) -->
   <line x1="740" y1="226" x2="740" y2="262" stroke="#6366f1" stroke-width="2" stroke-dasharray="4 3"/>
-  <text x="760" y="290" font-size="12" font-weight="600" fill="#4338ca">HEAD RemoteLSN (workspace only)</text>
-  <text x="760" y="306" font-size="11" fill="#4338ca">the last cut H: always a synced LSN,</text>
-  <text x="760" y="320" font-size="11" fill="#4338ca">independent of the checkpoint</text>
+  <text x="760" y="290" font-size="12" font-weight="600" fill="#4338ca">the last checkpoint (cut): RemoteLSN</text>
+  <text x="760" y="306" font-size="11" fill="#4338ca">a restore returns here; always a synced LSN,</text>
+  <text x="760" y="320" font-size="11" fill="#4338ca">independent of the log's own checkpoint</text>
 
   <!-- survival table -->
   <rect x="40" y="346" width="1120" height="230" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>

@@ -114,6 +114,8 @@ type layoutHeadRecord struct {
 	Position uint64          `json:"position"`
 	State    string          `json:"state"`
 	Current  json.RawMessage `json:"current"`
+	Version  int             `json:"version"`
+	VolumeID []byte          `json:"volumeID"`
 }
 
 func parseLayoutHead(out string) (layoutHeadRecord, error) {

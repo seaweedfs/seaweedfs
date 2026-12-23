@@ -40,7 +40,16 @@ type ChunkStagedDiscarder interface {
 	DiscardStagedIfUnchanged(staged, seq uint64) bool
 }
 
+// ChunkSessionKeeper is a remote whose cleaning never waits for a session
+// (an object-named volume): its sessions are never yielded to cleaning.
+type ChunkSessionKeeper interface {
+	SessionsNeedNoYield() bool
+}
+
 func (l *chunkLayerImpl) DiscardStagedIfUnchanged(staged, seq uint64) bool {
+	if k, ok := l.remote.(ChunkSessionKeeper); ok && k.SessionsNeedNoYield() {
+		return false
+	}
 	if !l.capMu.TryLock() {
 		return false
 	}
