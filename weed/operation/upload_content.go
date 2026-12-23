@@ -818,6 +818,9 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	req.ContentLength = bodySize
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(newBody()), nil }
 	req.Header.Set("Content-Type", content_type)
+	if bodySize >= uploadExpectContinueMinBytes {
+		req.Header.Set("Expect", "100-continue")
+	}
 	for k, v := range option.PairMap {
 		req.Header.Set(k, v)
 	}
@@ -1172,6 +1175,11 @@ var (
 // (volumeClientUploadWaitCap, 5s), also through a filer chunk proxy, which
 // streams the body on without parking it.
 var uploadNoProgressTimeout = 30 * time.Second
+
+// uploadExpectContinueMinBytes is the smallest body sent only once the server
+// answers 100 Continue, so a volume server that cannot take it yet keeps it
+// out of its memory. A smaller body costs less than the extra round trip.
+const uploadExpectContinueMinBytes = 1 << 20
 
 // uploadBodyDeadline is the most an opted-in upload's body of size bytes may
 // take to send, proven host or not: the floor plus the time the body needs at
