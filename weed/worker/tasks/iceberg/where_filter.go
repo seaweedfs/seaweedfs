@@ -1,10 +1,12 @@
 package iceberg
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -14,6 +16,9 @@ var (
 	whereEqualsPattern = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$`)
 	whereInPattern     = regexp.MustCompile(`^(?i)([A-Za-z_][A-Za-z0-9_]*)\s+IN\s*\((.*)\)$`)
 )
+
+// errInvalidWhereLiteral marks a where value that its field's type cannot hold.
+var errInvalidWhereLiteral = errors.New("invalid where value")
 
 type whereClause struct {
 	Field    string
@@ -72,8 +77,30 @@ func parsePartitionPredicate(where string, meta table.Metadata) (*partitionPredi
 			return nil, fmt.Errorf("where field %q is not present in current partition spec %d", clause.Field, currentSpec.ID())
 		}
 	}
+	if err := validateDateLiterals(clauses, currentSpec.PartitionType(meta.CurrentSchema())); err != nil {
+		return nil, err
+	}
 
 	return &partitionPredicate{Clauses: clauses}, nil
+}
+
+func validateDateLiterals(clauses []whereClause, partitionType *iceberg.StructType) error {
+	for _, field := range partitionType.FieldList {
+		if _, isDate := field.Type.(iceberg.DateType); !isDate {
+			continue
+		}
+		for _, clause := range clauses {
+			if clause.Field != field.Name {
+				continue
+			}
+			for _, literal := range clause.Literals {
+				if _, err := parseDateLiteral(literal); err != nil {
+					return fmt.Errorf("where field %q: %w", clause.Field, err)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func splitWhereConjunction(where string) []string {
@@ -213,6 +240,10 @@ func (p *partitionPredicate) Matches(spec iceberg.PartitionSpec, partition map[i
 	valuesByName := make(map[string]any)
 	for _, field := range spec.Fields() {
 		if value, ok := partition[field.FieldID]; ok {
+			// The spec lets a writer store a day partition as a plain int.
+			if days, isInt := value.(int32); isInt && (iceberg.DayTransform{}).Equals(field.Transform) {
+				value = iceberg.Date(days)
+			}
 			valuesByName[field.Name] = value
 		}
 	}
@@ -291,6 +322,11 @@ func literalMatchesActual(raw string, actual any) (bool, error) {
 			return false, fmt.Errorf("parse float64 literal %q: %w", raw, err)
 		}
 		return v == value, nil
+	case iceberg.Date:
+		// parsePartitionPredicate has checked the value against the current spec, so
+		// one that is no date is meant for a field that was a date in an older spec.
+		value, err := parseDateLiteral(raw)
+		return err == nil && v == value, nil
 	default:
 		value, err := unquoteLiteral(raw)
 		if err != nil {
@@ -298,6 +334,27 @@ func literalMatchesActual(raw string, actual any) (bool, error) {
 		}
 		return fmt.Sprint(actual) == value, nil
 	}
+}
+
+// maxDateLiteral is 9999-12-31, the last date YYYY-MM-DD can hold.
+const maxDateLiteral = 2932896
+
+// parseDateLiteral reads YYYY-MM-DD, or an unquoted number of days since
+// 1970-01-01, which is what a date partition stores. '2026' and 20260315 are
+// mistyped dates, not day numbers.
+func parseDateLiteral(raw string) (iceberg.Date, error) {
+	value, err := unquoteLiteral(raw)
+	if err != nil {
+		return 0, err
+	}
+	if day, err := time.Parse(time.DateOnly, value); err == nil {
+		return iceberg.Date(day.Unix() / (24 * 60 * 60)), nil
+	}
+	days, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 32)
+	if err != nil || days > maxDateLiteral {
+		return 0, fmt.Errorf("%w: %s is not a date, want 'YYYY-MM-DD'", errInvalidWhereLiteral, raw)
+	}
+	return iceberg.Date(days), nil
 }
 
 func unquoteLiteral(raw string) (string, error) {

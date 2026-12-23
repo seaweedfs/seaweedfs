@@ -318,6 +318,10 @@ func (s *bucketScan) evaluate(ctx context.Context, nsName string, tableEntry *fi
 	needsWork, err := guardRead(path.Join(bucketName, tablePath), func() (bool, error) {
 		return s.h.tableNeedsMaintenance(ctx, s.client, bucketName, tablePath, state, effective, tableOps)
 	})
+	if errors.Is(err, errInvalidWhereLiteral) {
+		glog.Warningf("iceberg maintenance: skipping %s/%s/%s: %v", bucketName, nsName, tblName, err)
+		return nil
+	}
 	if err != nil {
 		glog.V(2).Infof("iceberg maintenance: skipping %s/%s/%s: cannot evaluate maintenance need: %v", bucketName, nsName, tblName, err)
 		return nil

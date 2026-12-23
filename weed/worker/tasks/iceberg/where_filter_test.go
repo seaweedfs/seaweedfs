@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -33,8 +34,19 @@ func populatePartitionedDataTable(
 	manifestGroups [][]partitionedTestFile,
 ) table.Metadata {
 	t.Helper()
+	return populatePartitionedDataTableWithSchema(t, fs, setup, newTestSchema(), partitionSpec, manifestGroups)
+}
 
-	schema := newTestSchema()
+func populatePartitionedDataTableWithSchema(
+	t *testing.T,
+	fs *fakeFilerServer,
+	setup tableSetup,
+	schema *iceberg.Schema,
+	partitionSpec iceberg.PartitionSpec,
+	manifestGroups [][]partitionedTestFile,
+) table.Metadata {
+	t.Helper()
+
 	meta, err := table.NewMetadata(schema, &partitionSpec, table.UnsortedSortOrder, "s3://"+setup.BucketName+"/"+setup.tablePath(), nil)
 	if err != nil {
 		t.Fatalf("create metadata: %v", err)
@@ -186,6 +198,233 @@ func TestPartitionPredicateMatchesUsesPartitionFieldIDs(t *testing.T) {
 	}
 	if match {
 		t.Fatal("expected source-column key to not match partition predicate")
+	}
+}
+
+func TestPartitionPredicateMatchesDate(t *testing.T) {
+	const march15 = 20527 // days since 1970-01-01
+	for _, tc := range []struct {
+		where     string
+		transform iceberg.Transform
+		actual    any
+		want      bool
+	}{
+		{"dt = '2026-03-15'", iceberg.IdentityTransform{}, iceberg.Date(march15), true},
+		{"dt = 2026-03-15", iceberg.IdentityTransform{}, iceberg.Date(march15), true},
+		{"dt = '2026-03-16'", iceberg.IdentityTransform{}, iceberg.Date(march15), false},
+		{"dt IN ('2026-03-14', '2026-03-15')", iceberg.IdentityTransform{}, iceberg.Date(march15), true},
+		{"dt = '1969-12-31'", iceberg.IdentityTransform{}, iceberg.Date(-1), true},
+		{"dt = '1970-01-01'", iceberg.IdentityTransform{}, nil, false},
+		{"dt = 20527", iceberg.IdentityTransform{}, iceberg.Date(march15), true},
+		// an older spec may have used the name for a date, the current one for a string
+		{"dt = 'us'", iceberg.IdentityTransform{}, iceberg.Date(march15), false},
+		{"dt = '2026-03-15'", iceberg.DayTransform{}, iceberg.Date(march15), true},
+		// a day partition may also be stored as a plain int
+		{"dt = '2026-03-15'", iceberg.DayTransform{}, int32(march15), true},
+		{"dt = '2026-03-16'", iceberg.DayTransform{}, int32(march15), false},
+		{"dt = 20527", iceberg.DayTransform{}, int32(march15), true},
+	} {
+		t.Run(fmt.Sprintf("%s on %s %T %v", tc.where, tc.transform, tc.actual, tc.actual), func(t *testing.T) {
+			clause, err := parseWhereClause(tc.where)
+			if err != nil {
+				t.Fatalf("parseWhereClause: %v", err)
+			}
+			spec := iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1000, Name: "dt", Transform: tc.transform})
+			predicate := &partitionPredicate{Clauses: []whereClause{clause}}
+			got, err := predicate.Matches(spec, map[int]any{1000: tc.actual})
+			if err != nil {
+				t.Fatalf("Matches: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("Matches = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Only date partitions are read as dates. The others keep their own form, also
+// for a value that looks like a date or is too large for a day number.
+func TestPartitionPredicateMatchesOtherTypes(t *testing.T) {
+	identity := iceberg.IdentityTransform{}
+	for _, tc := range []struct {
+		where     string
+		column    iceberg.Type
+		transform iceberg.Transform
+		actual    any
+		want      bool
+		wantErr   bool
+	}{
+		{where: "p = '2026-03-15'", column: iceberg.PrimitiveTypes.String, transform: identity, actual: "2026-03-15", want: true},
+		{where: "p = '20260315'", column: iceberg.PrimitiveTypes.String, transform: identity, actual: "20260315", want: true},
+		{where: "p = '2026-03-15'", column: iceberg.PrimitiveTypes.String, transform: identity, actual: "20527", want: false},
+		{where: "p = 20260315", column: iceberg.PrimitiveTypes.Int32, transform: identity, actual: int32(20260315), want: true},
+		{where: "p = 20260316", column: iceberg.PrimitiveTypes.Int32, transform: identity, actual: int32(20260315), want: false},
+		{where: "p = '2026-03-15'", column: iceberg.PrimitiveTypes.Int32, transform: identity, actual: int32(20527), wantErr: true},
+		{where: "p = 20260315", column: iceberg.PrimitiveTypes.Int64, transform: identity, actual: int64(20260315), want: true},
+		{where: "p = true", column: iceberg.PrimitiveTypes.Bool, transform: identity, actual: true, want: true},
+		{where: "p = 1.5", column: iceberg.PrimitiveTypes.Float64, transform: identity, actual: 1.5, want: true},
+		{where: "p = 1773532800000000", column: iceberg.PrimitiveTypes.Timestamp, transform: identity, actual: iceberg.Timestamp(1773532800000000), want: true},
+		{where: "p = 674", column: iceberg.PrimitiveTypes.Date, transform: iceberg.MonthTransform{}, actual: int32(674), want: true},
+		{where: "p = 3", column: iceberg.PrimitiveTypes.Date, transform: iceberg.BucketTransform{NumBuckets: 16}, actual: int32(3), want: true},
+	} {
+		t.Run(fmt.Sprintf("%s on %s(%s) %v", tc.where, tc.transform, tc.column, tc.actual), func(t *testing.T) {
+			schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "c", Type: tc.column})
+			spec := iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "p", Transform: tc.transform})
+			meta, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, "s3://tb/ns/tbl", nil)
+			if err != nil {
+				t.Fatalf("create metadata: %v", err)
+			}
+			predicate, err := parsePartitionPredicate(tc.where, meta)
+			if err != nil {
+				t.Fatalf("parsePartitionPredicate: %v", err)
+			}
+			got, err := predicate.Matches(meta.PartitionSpec(), map[int]any{1000: tc.actual})
+			if got != tc.want || (err != nil) != tc.wantErr {
+				t.Errorf("Matches = %v, %v, want %v, error %v", got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestPartitionPredicateMatchesEveryClause(t *testing.T) {
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1000, Name: "name", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1001, Name: "id", Transform: iceberg.IdentityTransform{}},
+	)
+	predicate := &partitionPredicate{Clauses: []whereClause{
+		{Field: "name", Literals: []string{"'us'"}},
+		{Field: "id", Literals: []string{"5", "6"}},
+	}}
+	for _, tc := range []struct {
+		name string
+		id   int64
+		want bool
+	}{
+		{"us", 5, true},
+		{"us", 6, true},
+		{"us", 7, false},
+		{"eu", 5, false},
+	} {
+		got, err := predicate.Matches(spec, map[int]any{1000: tc.name, 1001: tc.id})
+		if err != nil || got != tc.want {
+			t.Errorf("name %s, id %d: Matches = %v, %v, want %v", tc.name, tc.id, got, err, tc.want)
+		}
+	}
+}
+
+// populateDateTable has two data files, each in its own manifest, on both
+// 2026-03-15 and 2026-03-16.
+func populateDateTable(t *testing.T, transform iceberg.Transform) (filer_pb.SeaweedFilerClient, tableSetup) {
+	t.Helper()
+
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "tbl"}
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1000, Name: "dt", Transform: transform})
+	var manifests [][]partitionedTestFile
+	for i, day := range []iceberg.Date{20527, 20527, 20528, 20528} {
+		manifests = append(manifests, []partitionedTestFile{{
+			Name:      fmt.Sprintf("%d.parquet", i),
+			Partition: map[int]any{1000: day},
+			Rows: []struct {
+				ID   int64
+				Name string
+			}{{int64(i), "x"}},
+		}})
+	}
+	// The data files have no dt column, as if it was added later.
+	schema := iceberg.NewSchema(0, append(newTestSchema().Fields(), iceberg.NestedField{ID: 3, Type: iceberg.PrimitiveTypes.Date, Name: "dt"})...)
+	populatePartitionedDataTableWithSchema(t, fs, setup, schema, spec, manifests)
+	return client, setup
+}
+
+func TestDateWhereFilter(t *testing.T) {
+	ctx := context.Background()
+	config := Config{
+		TargetFileSizeBytes:   256 * 1024 * 1024,
+		MinInputFiles:         2,
+		MinManifestsToRewrite: 2,
+		MaxCommitRetries:      3,
+		Where:                 "dt = '2026-03-15'",
+	}
+	for _, tc := range []struct {
+		op        string
+		transform iceberg.Transform
+	}{
+		{"compact", iceberg.IdentityTransform{}},
+		{"compact", iceberg.DayTransform{}},
+		{"rewrite_manifests", iceberg.IdentityTransform{}},
+		{"rewrite_manifests", iceberg.DayTransform{}},
+	} {
+		t.Run(fmt.Sprintf("%s %s", tc.op, tc.transform), func(t *testing.T) {
+			client, setup := populateDateTable(t, tc.transform)
+			var result string
+			var err error
+			if tc.op == "compact" {
+				result, _, err = NewHandler(nil).compactDataFiles(ctx, client, setup.BucketName, setup.tablePath(), config, nil)
+			} else {
+				result, _, err = NewHandler(nil).rewriteManifests(ctx, client, setup.BucketName, setup.tablePath(), config)
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", tc.op, err)
+			}
+
+			state, err := loadCurrentMetadata(ctx, client, setup.BucketName, setup.tablePath())
+			if err != nil {
+				t.Fatalf("loadCurrentMetadata: %v", err)
+			}
+			manifests, err := loadCurrentManifests(ctx, client, setup.BucketName, state.DataPath, state.Metadata)
+			if err != nil {
+				t.Fatalf("loadCurrentManifests: %v", err)
+			}
+			// what the operation merges, per day: data files or manifests
+			got := make(map[any]int)
+			for _, mf := range manifests {
+				data, err := loadFileByIcebergPath(ctx, client, setup.BucketName, state.DataPath, mf.FilePath())
+				if err != nil {
+					t.Fatalf("load manifest: %v", err)
+				}
+				entries, err := iceberg.ReadManifest(mf, bytes.NewReader(data), true)
+				if err != nil {
+					t.Fatalf("read manifest: %v", err)
+				}
+				for i, entry := range entries {
+					if tc.op == "compact" || i == 0 {
+						got[entry.DataFile().Partition()[1000]]++
+					}
+				}
+			}
+			if got[iceberg.Date(20527)] != 1 || got[iceberg.Date(20528)] != 2 {
+				t.Errorf("left %v, want 2026-03-15 merged into 1 and 2026-03-16 still 2 (%s)", got, result)
+			}
+		})
+	}
+}
+
+// A value that is no date is an error, not a filter that matches nothing: the
+// job fails, and detection skips the table.
+func TestInvalidDateWhere(t *testing.T) {
+	ctx := context.Background()
+	for _, transform := range []iceberg.Transform{iceberg.IdentityTransform{}, iceberg.DayTransform{}} {
+		client, setup := populateDateTable(t, transform)
+		for _, where := range []string{
+			"dt = 'abc'",
+			"dt = ''",
+			"dt = '2026-02-30'",
+			"dt = '2026-03'",
+			"dt = '2026'",
+			"dt = '20260315'",
+			"dt = 20260315",
+			"dt IN ('2026-03-15', 'abc')",
+		} {
+			config := Config{TargetFileSizeBytes: 256 * 1024 * 1024, MinInputFiles: 2, Operations: "compact", Where: where}
+			if _, _, err := NewHandler(nil).compactDataFiles(ctx, client, setup.BucketName, setup.tablePath(), config, nil); !errors.Is(err, errInvalidWhereLiteral) {
+				t.Errorf("%s on %s: compact err = %v, want errInvalidWhereLiteral", where, transform, err)
+			}
+			tables, err := NewHandler(nil).scanTablesForMaintenance(ctx, client, config, "", "", "", 0)
+			if err != nil || len(tables) != 0 {
+				t.Errorf("%s on %s: detection proposed %d tables, err %v", where, transform, len(tables), err)
+			}
+		}
 	}
 }
 
