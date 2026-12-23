@@ -78,6 +78,42 @@ func TestContentAsyncSuccessReleasesHandle(t *testing.T) {
 	}
 }
 
+// The kernel can forget a closed file, short of memory, before its deferred
+// flush gets to the metadata. The flush publishes at the name the file had, and
+// is refused and retained if a peer's file has that by now. One whose name went
+// to another file here, or was taken off its inode, publishes nothing.
+func TestContentAsyncFlushOfAForgottenFile(t *testing.T) {
+	oldSleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	defer func() { metadataFlushSleep = oldSleep }()
+	const name = util.FullPath("/dir/file")
+	for _, tt := range []struct {
+		name            string
+		peer            bool
+		change          func(w *WFS, inode uint64)
+		calls, retained int
+	}{
+		{"forgotten", false, func(w *WFS, inode uint64) { w.Forget(inode, 1) }, 1, 0},
+		{"forgotten, a peer replaced it", true, func(w *WFS, inode uint64) { w.Forget(inode, 1) }, metadataFlushRetries + 1, 1},
+		{"forgotten, another file here", false, func(w *WFS, inode uint64) {
+			w.Forget(inode, 1)
+			w.inodeToPath.Lookup(name, 0, false, false, inode+1, true)
+		}, 0, 0},
+		{"name taken off", false, func(w *WFS, inode uint64) { w.inodeToPath.RemovePath(name, nil) }, 0, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w, fh, s := committedContentHandle(t, tt.peer)
+			w.option.CacheDirForWrite = t.TempDir()
+			w.inodeToPath.Lookup(name, 0, false, false, fh.inode, true)
+			tt.change(w, fh.inode)
+			w.completeAsyncFlush(fh)
+			if files, err := globFailedContent(t, w); err != nil || len(files) != tt.retained || s.calls != tt.calls {
+				t.Fatalf("%d publications and %d retained (%v), want %d and %d", s.calls, len(files), err, tt.calls, tt.retained)
+			}
+		})
+	}
+}
+
 func TestContentAsyncConflictKeepsRecoveryRecord(t *testing.T) {
 	w, fh, s := committedContentHandle(t, true)
 	w.option.CacheDirForWrite = t.TempDir()
