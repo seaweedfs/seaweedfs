@@ -231,13 +231,13 @@ func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 // installAckedEntry installs filer-acknowledged state under the handle lock
 // when it outranks the handle. A version never advances without its value:
 // stamping alone would fence out the events carrying what the handle lacks.
-// Dirty handles are skipped — local writes supersede the ack. Deleted ones
-// too: their path may already name a different file, and no acknowledged
-// state belongs to this handle anymore.
+// Dirty handles are skipped — local writes supersede the ack. Deleted and
+// nameless ones too: their path may already name a different file, and no
+// acknowledged state belongs to this handle anymore.
 func (fh *FileHandle) installAckedEntry(entry *filer_pb.Entry, versionTsNs int64, signature int32) {
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("installAckedEntry", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-	if versionTsNs == 0 || fh.dirtyMetadata || fh.hasDirtySSEStage() || fh.isDeleted || entry == fh.GetEntry().GetEntry() {
+	if versionTsNs == 0 || fh.dirtyMetadata || fh.hasDirtySSEStage() || fh.isDeleted || fh.nameless() || entry == fh.GetEntry().GetEntry() {
 		return
 	}
 	// Refuse only what is provably older. Two known, differing filer
@@ -652,6 +652,26 @@ func anotherFile(inv meta_cache.EntryInvalidation, heldInode uint64, heldLink []
 		return !bytes.Equal(inv.HardLinkId, heldLink)
 	}
 	return inv.Inode != 0 && heldInode != 0 && inv.Inode != heldInode
+}
+
+// hardLinkIdIn returns the link id of the handle's file, or nil without one. It
+// takes it from stored if that is the file's entry and the handle's base is from
+// before the first link.
+func (fh *FileHandle) hardLinkIdIn(stored *filer_pb.Entry) []byte {
+	if fh == nil {
+		return nil
+	}
+	if base := fh.baseEntry.Load(); !isLinkOf(stored, base) {
+		return base.GetHardLinkId()
+	}
+	return stored.HardLinkId
+}
+
+// nameless reports whether this mount knows no name of the handle's hard-linked
+// file (see leaveLastName).
+func (fh *FileHandle) nameless() bool {
+	_, status := fh.wfs.inodeToPath.GetPath(fh.inode)
+	return fh.linkRefresh != nil && status != fuse.OK
 }
 
 // unpublishedCreate reports a file this mount created whose deferred create

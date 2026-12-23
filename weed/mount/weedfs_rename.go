@@ -822,12 +822,10 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			// Under the publication locks: a flush of the destination that
 			// waited for the rename sees the mark, or its new name, and leaves
 			// the new content alone; after a refused rename it publishes.
-			livesOn := false
-			if replacedLink {
-				_, unlock, replaced := wfs.lockHandleForDelete(replacedInode)
-				livesOn = wfs.keepOtherName(replaced, newPath, newEntry.HardLinkId)
-				unlock()
-			}
+			_, unlock, replaced := wfs.lockHandleForDelete(replacedInode)
+			livesOn := replacedLink && wfs.keepOtherName(replaced, newPath, newEntry.HardLinkId) ||
+				wfs.leaveLastName(replaced, replaced.hardLinkIdIn(newEntry))
+			unlock()
 			if !livesOn {
 				wfs.markHandleDeleted(replacedInode)
 			}
