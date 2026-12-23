@@ -389,9 +389,10 @@ func (f *Filer) deleteChunksOfRemovedChildren(ctx context.Context, dir util.Full
 		listed[owner.path] = false
 	}
 	lastFileName := ""
+	listCtx := context.WithValue(ctx, listNamesKey{}, true)
 	for {
 		count := 0
-		_, err := f.Store.ListDirectoryEntries(ctx, dir, lastFileName, false, PaginationSize, func(entry *Entry) (bool, error) {
+		_, err := f.Store.ListDirectoryEntries(listCtx, dir, lastFileName, false, PaginationSize, func(entry *Entry) (bool, error) {
 			count++
 			// the stored name: Name() replaces bytes that are not UTF-8, and a
 			// cursor of the replacement would list the same page again

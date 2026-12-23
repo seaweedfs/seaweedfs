@@ -1033,8 +1033,8 @@ func (s *Store) HasIoQuarantine() bool {
 }
 
 func (s *Store) LoadNewVolumes() {
-	for _, location := range s.Locations {
-		location.loadExistingVolumes(s.NeedleMapKind, 0)
+	for diskId, location := range s.Locations {
+		location.loadExistingVolumesWithId(s.NeedleMapKind, 0, uint32(diskId))
 	}
 }
 
@@ -1268,7 +1268,6 @@ func (s *Store) mountVolume(locations []*DiskLocation, i needle.VolumeId, collec
 			if !mounted {
 				return fmt.Errorf("volume %d was deleted while it was being mounted", i)
 			}
-			v.diskId = uint32(diskId) // Set disk ID when mounting
 			for _, validator := range validators {
 				if validator == nil {
 					continue

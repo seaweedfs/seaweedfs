@@ -334,6 +334,10 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 					for key, value := range tagSet {
 						entry.Extended[S3TAG_PREFIX+key] = []byte(value)
 					}
+					// A marker keeps its user metadata like any object: file-system
+					// clients such as s3fs store a directory's mode, owner and
+					// times there.
+					storeObjectHeaders(entry.Extended, r.Header)
 
 					storeSSEMetadata(entry, sseResult)
 
@@ -593,7 +597,13 @@ type putFinalize struct {
 	// version orders after every write committed during its upload or lock
 	// wait. It renames entry and returns the new write path.
 	newVersion func(entry *filer_pb.Entry) string
+	// latestGuard reads the .versions entry before the id is minted and
+	// returns the condition the routed version PUT carries on it: a version
+	// committed in between may order after the new id, so the PUT re-mints.
+	latestGuard func() (string, *filer_pb.WriteCondition)
 }
+
+const maxLatestGuardAttempts = 3
 
 const (
 	// defaultUploadChunkSizeMB applies when the filer reports no -maxMB.
@@ -1170,29 +1180,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		entry.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
 	}
 
-	// Copy user metadata and standard headers. An empty user metadata value is
-	// kept, as S3 does and as CreateMultipartUpload and CopyObject already do.
-	for k, v := range r.Header {
-		if len(v) > 0 && (len(v[0]) > 0 || strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix)) {
-			if strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix) {
-				// Go's HTTP server canonicalizes headers (e.g., x-amz-meta-foo → X-Amz-Meta-Foo)
-				// We store them as they come in (after canonicalization) to preserve the user's intent
-				entry.Extended[k] = []byte(v[0])
-			} else {
-				switch k {
-				case "Cache-Control", "Expires", "Content-Disposition", "Content-Language":
-					entry.Extended[k] = []byte(v[0])
-				case "Content-Encoding":
-					if ce := storedContentEncoding(v); ce != "" {
-						entry.Extended[k] = []byte(ce)
-					}
-				}
-			}
-			if k == "Response-Content-Disposition" {
-				entry.Extended["Content-Disposition"] = []byte(v[0])
-			}
-		}
-	}
+	storeObjectHeaders(entry.Extended, r.Header)
 
 	// Store the storage class validated before the chunk upload
 	if storageClass != "" {
@@ -1344,8 +1332,19 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				lockKey, finalizeMutations = finalize.lockKey, finalize.mutations()
 			}
 			routeKey := s3a.objectRouteKey(bucket, object)
-			remintVersion()
-			resp, err := s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, "", condAltKey, false, nil, "", finalizeMutations)
+			var resp *filer_pb.ObjectTransactionResponse
+			var err error
+			for attempt := 0; ; attempt++ {
+				guardKey, guard := "", (*filer_pb.WriteCondition)(nil)
+				if finalize != nil && finalize.latestGuard != nil && attempt < maxLatestGuardAttempts {
+					guardKey, guard = finalize.latestGuard()
+				}
+				remintVersion()
+				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, "", condAltKey, false, guard, guardKey, finalizeMutations)
+				if guard == nil || err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED || resp.FailedMutation == nil || *resp.FailedMutation != 0 {
+					break
+				}
+			}
 			if err == nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && condAltKey != "" {
 				// A filer that ignores condition_alt_key evaluated the empty
 				// null slot alone; resend the transaction against the entry the
@@ -3608,4 +3607,32 @@ func (s3a *S3ApiServer) getStorageClassFromExtended(extended map[string][]byte) 
 		}
 	}
 	return "STANDARD"
+}
+
+// storeObjectHeaders keeps what a PUT stores with an object from its request
+// headers: the user metadata and the standard headers S3 returns on GET and
+// HEAD. An empty user metadata value is kept, as S3 does and as
+// CreateMultipartUpload and CopyObject already do.
+func storeObjectHeaders(extended map[string][]byte, h http.Header) {
+	for k, v := range h {
+		if len(v) > 0 && (len(v[0]) > 0 || strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix)) {
+			if strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix) {
+				// Go's HTTP server canonicalizes headers (e.g., x-amz-meta-foo → X-Amz-Meta-Foo)
+				// We store them as they come in (after canonicalization) to preserve the user's intent
+				extended[k] = []byte(v[0])
+			} else {
+				switch k {
+				case "Cache-Control", "Expires", "Content-Disposition", "Content-Language":
+					extended[k] = []byte(v[0])
+				case "Content-Encoding":
+					if ce := storedContentEncoding(v); ce != "" {
+						extended[k] = []byte(ce)
+					}
+				}
+			}
+			if k == "Response-Content-Disposition" {
+				extended["Content-Disposition"] = []byte(v[0])
+			}
+		}
+	}
 }

@@ -186,12 +186,17 @@ func (s *Session) buildIdentifyController() []byte {
 	// the connection. Matches V2 behavior.
 	binary.LittleEndian.PutUint16(buf[320:], 1)
 
-	// byte 341: ANACAP (ANA Capabilities).
+	// byte 342: ANATT (ANA Transition Time, seconds): how long a group may
+	// stay in the change state. Required with ANA; Linux resets the
+	// controller after twice this time. 10 is what Linux nvmet reports.
+	//
+	// byte 343: ANACAP (ANA Capabilities).
 	// Advertise the states V3 can report through ANAProvider:
 	// optimized, non-optimized, inaccessible, and ANA change.
 	// Persistent loss stays off until a product state maps to it.
 	if ana != nil {
-		buf[341] = 0x17
+		buf[342] = 10
+		buf[343] = 0x17
 	}
 
 	// bytes 344-347: ANAGRPMAX; bytes 348-351: NANAGRPID.

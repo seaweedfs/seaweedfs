@@ -573,10 +573,24 @@ func ownerRefusedNonEmpty(resp *filer_pb.ObjectTransactionResponse) bool {
 // committing atomically under the object's per-path lock; off the ring
 // updateLatestVersionInDirectory does it under the object write lock.
 func (s3a *S3ApiServer) versionedFinalize(bucket, object string, versionId *string, useInvertedFormat bool) *putFinalize {
+	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	return &putFinalize{
 		lockKey: s3a.toFilerPath(bucket, object),
 		mutations: func() []*filer_pb.ObjectMutation {
 			return []*filer_pb.ObjectMutation{s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)}
+		},
+		latestGuard: func() (string, *filer_pb.WriteCondition) {
+			versionsEntry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, s3a.bucketDir(bucket), object+s3_constants.VersionsFolder)
+			if err != nil && !isObjectEntryMiss(err) {
+				return "", nil
+			}
+			if err != nil {
+				versionsEntry = nil
+			}
+			return versionsPath, &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+				ExpectedEntry: versionsEntry,
+			}}}
 		},
 		newVersion: func(entry *filer_pb.Entry) string {
 			*versionId = generateVersionId(useInvertedFormat)
