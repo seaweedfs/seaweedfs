@@ -535,6 +535,15 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 		}
 		if err != nil && shouldRetry {
 			waitTime, ok := backoff.Next(err)
+			if util.RetryTotalTime > 0 && refreshUrls != nil {
+				// a stale list is not an overload to wait out
+				fresh := refreshUrls()
+				refreshUrls = nil
+				if len(fresh) > 0 && !util_http.SameUrls(urlStrings, fresh) {
+					urlStrings = fresh
+					continue
+				}
+			}
 			if !ok {
 				break
 			}

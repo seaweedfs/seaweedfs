@@ -1073,3 +1073,30 @@ func TestFetchWholeChunkAlwaysMakesOnePass(t *testing.T) {
 	assert.Equal(t, int32(1), calls.Load())
 	assert.Equal(t, manifestBytes, bytesBuffer.Bytes())
 }
+
+// Under a budget a manifest whose cached location is stale moves to the fresh
+// one at once instead of retrying the stale server until the budget is spent.
+func TestFetchWholeChunkWithinBudgetRefreshesBeforeWaiting(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 30*time.Second)
+	manifestBytes, err := proto.Marshal(&filer_pb.FileChunkManifest{
+		Chunks: []*filer_pb.FileChunk{{FileId: "100,abc", Offset: 0, Size: 8}},
+	})
+	require.NoError(t, err)
+	var staleCalls atomic.Int32
+	staleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		staleCalls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(staleSrv.Close)
+	lookup := &stagedLookup{
+		staleUrls: []string{staleSrv.URL + "/5,abc"},
+		freshUrls: []string{manifestServer(t, manifestBytes).URL + "/5,abc"},
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	start := time.Now()
+	require.NoError(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup.lookup, "5,abc", nil, false, &countingInvalidator{}, nil))
+	assert.Less(t, time.Since(start), time.Second)
+	assert.Equal(t, int32(1), staleCalls.Load())
+	assert.Equal(t, manifestBytes, bytesBuffer.Bytes())
+}
