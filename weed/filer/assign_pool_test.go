@@ -624,6 +624,7 @@ func TestAssignPoolDrawsBatchesForEachUploadSize(t *testing.T) {
 	if _, err := p.Assign(context.Background(), nil, small, nil); err != nil {
 		t.Fatal(err)
 	}
+	p.runRefills()
 	if p.master.callCount() != 2 {
 		t.Fatalf("%d draws for an upload of 4 MiB and one of 4 KiB, want 2", p.master.callCount())
 	}
@@ -789,10 +790,9 @@ func TestAssignPoolKeepsALenderWhileItLends(t *testing.T) {
 	}
 }
 
-// An upload another size class can lend to does not wait out the retries of a
-// master that does not answer, and waits on the master after all when the
-// lender ran out meanwhile.
-func TestAssignPoolLendsBeforeTheMasterRetriesRunOut(t *testing.T) {
+// An upload another size class can lend to does not wait on the master: its
+// own size class draws a batch in the background, which the next upload takes.
+func TestAssignPoolLendsWhileASizeClassDrawsItsBatch(t *testing.T) {
 	p := newTestAssignPool(1)
 	large := uploadRequest()
 	large.ExpectedDataSize = 4 << 20
@@ -800,40 +800,28 @@ func TestAssignPoolLendsBeforeTheMasterRetriesRunOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	lender := p.shapes[shapeOf(large)].batches[0]
-	answer := p.assign
-	var drain bool
-	var waited int
-	p.assign = func(ctx context.Context, grpcDialOption grpc.DialOption, requests ...*operation.VolumeAssignRequest) (*operation.AssignResult, error) {
-		if _, bounded := ctx.Deadline(); bounded {
-			if drain {
-				lender.bytesLeft = 0
-			}
-			<-ctx.Done()
-			return &operation.AssignResult{}, ctx.Err()
-		}
-		waited++
-		return answer(ctx, grpcDialOption, requests...)
-	}
+	wantKey := uint64(lender.first.Key) + lender.used
 	small := uploadRequest()
 	small.ExpectedDataSize = 4 << 10
-	started := time.Now()
 	result, err := p.Assign(context.Background(), nil, small, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := time.Since(started); elapsed > 10*assignPoolLendAfter {
-		t.Fatalf("the upload waited %v on the master before it was lent an id", elapsed)
-	}
-	if got := mustParseFid(t, result.Fid); got.VolumeId != lender.first.VolumeId || waited != 0 {
-		t.Fatalf("got %s after %d waits on the master, want an id lent from volume %d", result.Fid, waited, lender.first.VolumeId)
+	if got := mustParseFid(t, result.Fid); uint64(got.Key) != wantKey || p.master.callCount() != 1 {
+		t.Fatalf("got %s after %d master calls, want the lent id %x and no call", result.Fid, p.master.callCount()-1, wantKey)
 	}
 
-	drain = true
-	if _, err := p.Assign(context.Background(), nil, small, nil); err != nil {
-		t.Fatalf("the lender ran out while the upload waited, and then: %v", err)
+	p.runRefills()
+	if p.master.callCount() != 2 || p.master.call(1).ExpectedDataSize != small.ExpectedDataSize {
+		t.Fatalf("%d master calls, want one drawing a batch for uploads of %d bytes", p.master.callCount()-1, small.ExpectedDataSize)
 	}
-	if waited != 1 {
-		t.Fatalf("%d waits on the master once nothing was left to lend, want 1", waited)
+	own := p.shapes[shapeOf(small)].batches[0]
+	result, err = p.Assign(context.Background(), nil, small, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mustParseFid(t, result.Fid); got.Key != own.first.Key {
+		t.Fatalf("got %s, want the first id %x of the batch drawn for 4 KiB uploads", result.Fid, uint64(own.first.Key))
 	}
 }
 
