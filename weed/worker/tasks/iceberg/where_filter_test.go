@@ -806,7 +806,8 @@ func TestDetectionReusesPlanningIndexForSameWhere(t *testing.T) {
 	}
 }
 
-// An index cached before where was part of its key stays valid without where.
+// An empty where adds nothing to the cache keys, so a rewrite_manifests index
+// cached before where was part of its key stays valid.
 func TestPlanningIndexKeyWithoutWhere(t *testing.T) {
 	config := whereDetectionConfig("compact", "")
 	if hash := compactionPlanningConfigHash(config); strings.Contains(hash, "where") {
