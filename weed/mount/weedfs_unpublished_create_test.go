@@ -186,30 +186,35 @@ func peerRenameOntoOpenFile(t *testing.T, held, renamed *filer_pb.FuseAttributes
 // the filer had the renamed file there already, and it was opened under the
 // inode of the file before it. The handle goes on with it.
 func TestPeerRenameOntoANameOpenedSince(t *testing.T) {
-	for _, number := range []uint64{43, 0} {
-		for _, sourceOpen := range []bool{false, true} {
-			t.Run(fmt.Sprintf("number %d, source open %v", number, sourceOpen), func(t *testing.T) {
-				wfs, fh := peerRenameOntoOpenFile(t, &filer_pb.FuseAttributes{Inode: number, Crtime: 2}, &filer_pb.FuseAttributes{Inode: number, Crtime: 2}, sourceOpen)
-				if fh.isDeleted {
-					t.Fatal("the handle of the renamed file was marked deleted: its writes are dropped")
-				}
-				if got := fh.FullPath(); got != "/dir/file" {
-					t.Fatalf("the handle publishes at %q, want /dir/file", got)
-				}
-				if inode, _ := wfs.inodeToPath.GetInode("/dir/file"); !sourceOpen && inode != fh.inode {
-					t.Fatalf("/dir/file goes by inode %d, want the open one, %d", inode, fh.inode)
-				}
-			})
-		}
+	for _, sourceOpen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("source open %v", sourceOpen), func(t *testing.T) {
+			wfs, fh := peerRenameOntoOpenFile(t, &filer_pb.FuseAttributes{Inode: 43, Crtime: 2}, &filer_pb.FuseAttributes{Inode: 43, Crtime: 2}, sourceOpen)
+			if fh.isDeleted {
+				t.Fatal("the handle of the renamed file was marked deleted: its writes are dropped")
+			}
+			if got := fh.FullPath(); got != "/dir/file" {
+				t.Fatalf("the handle publishes at %q, want /dir/file", got)
+			}
+			if inode, _ := wfs.inodeToPath.GetInode("/dir/file"); !sourceOpen && inode != fh.inode {
+				t.Fatalf("/dir/file goes by inode %d, want the open one, %d", inode, fh.inode)
+			}
+		})
 	}
 }
 
 // Control: the file that was there before is destroyed, also when it has the
-// number or the creation time of the renamed one.
+// number or the creation time of the renamed one, or when neither has a number
+// and both were created in one second.
 func TestPeerRenameOntoAFileOpenedBefore(t *testing.T) {
-	for _, held := range []*filer_pb.FuseAttributes{{Inode: 43, Crtime: 1}, {Inode: 42, Crtime: 2}} {
-		if _, fh := peerRenameOntoOpenFile(t, held, &filer_pb.FuseAttributes{Inode: 43, Crtime: 2}, false); !fh.isDeleted {
-			t.Errorf("the handle of the replaced file %v was not marked deleted", held)
+	for _, c := range []struct{ held, renamed *filer_pb.FuseAttributes }{
+		{&filer_pb.FuseAttributes{Inode: 43, Crtime: 1}, &filer_pb.FuseAttributes{Inode: 43, Crtime: 2}},
+		{&filer_pb.FuseAttributes{Inode: 42, Crtime: 2}, &filer_pb.FuseAttributes{Inode: 43, Crtime: 2}},
+		{&filer_pb.FuseAttributes{Crtime: 2}, &filer_pb.FuseAttributes{Crtime: 2}},
+	} {
+		for _, sourceOpen := range []bool{false, true} {
+			if _, fh := peerRenameOntoOpenFile(t, c.held, c.renamed, sourceOpen); !fh.isDeleted {
+				t.Errorf("the handle of the replaced file %v, source open %v, was not marked deleted", c.held, sourceOpen)
+			}
 		}
 	}
 }
