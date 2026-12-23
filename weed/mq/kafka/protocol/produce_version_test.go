@@ -131,22 +131,29 @@ func TestProduceRefusesRecordBatchWithWrongCRC(t *testing.T) {
 	}
 }
 
-// A body that ends before the topics and partitions it counts gets an error, which the
-// connection answers with a well-formed error response, not one whose counts exceed its entries.
+// A body that ends before the topics and partitions it counts gets an error, and none of its
+// partitions is stored, not even those that arrived complete before the cut.
 func TestProduceRefusesTruncatedRequest(t *testing.T) {
-	h := &Handler{seaweedMQHandler: &noStoreTopicHandler{t: t}}
-	request := produceRequest(7, "events", 4, legacyMessageSet())
-	headerEnd := len(request) - len(legacyMessageSet()) - 8
+	batch := oneRecordBatch()
+	request := produceRequest(7, "events", 4, batch)
+	headerEnd := len(request) - len(batch) - 8
 	extraTopic := append([]byte(nil), request...)
 	binary.BigEndian.PutUint32(extraTopic[2+2+4:], 2)
+	extraPartition := append([]byte(nil), request...)
+	binary.BigEndian.PutUint32(extraPartition[headerEnd-4:], 2)
 	for name, body := range map[string][]byte{
 		"record set":       request[:len(request)-1],
 		"partition header": request[:headerEnd+4],
 		"partition list":   request[:headerEnd],
-		"topic list":       extraTopic,
+		"second partition": extraPartition,
+		"second topic":     extraTopic,
 	} {
-		if _, err := h.handleProduce(context.Background(), 1, 7, body); err == nil {
+		stored := &storingTopicHandler{}
+		if _, err := (&Handler{seaweedMQHandler: stored}).handleProduce(context.Background(), 1, 7, body); err == nil {
 			t.Errorf("%s cut short: no error", name)
+		}
+		if len(stored.values) != 0 {
+			t.Errorf("%s cut short: stored %q", name, stored.values)
 		}
 	}
 }

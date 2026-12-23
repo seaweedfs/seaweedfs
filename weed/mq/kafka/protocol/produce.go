@@ -35,6 +35,34 @@ func produceErrorCode(err error) uint16 {
 	return 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
 }
 
+// produceTopicsComplete reports whether requestBody holds, from offset, every topic and partition
+// it counts, so a truncated request is refused before any of its partitions is stored.
+func produceTopicsComplete(requestBody []byte, offset int, topicsCount uint32) bool {
+	for i := uint32(0); i < topicsCount; i++ {
+		if len(requestBody) < offset+2 {
+			return false
+		}
+		offset += 2 + int(binary.BigEndian.Uint16(requestBody[offset:]))
+		if len(requestBody) < offset+4 {
+			return false
+		}
+		partitionsCount := binary.BigEndian.Uint32(requestBody[offset:])
+		offset += 4
+		for j := uint32(0); j < partitionsCount; j++ {
+			if len(requestBody) < offset+8 {
+				return false
+			}
+			recordSetSize := int64(binary.BigEndian.Uint32(requestBody[offset+4:]))
+			offset += 8
+			if int64(len(requestBody)-offset) < recordSetSize {
+				return false
+			}
+			offset += int(recordSetSize)
+		}
+	}
+	return true
+}
+
 // produceTopicErrorCode asks the client to retry while no broker can tell whether the topic exists.
 func produceTopicErrorCode(err error) uint16 {
 	if isBrokerUnavailable(err) {
@@ -465,6 +493,9 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 	// If topicsCount is implausible, there might be a parsing issue
 	if topicsCount > 1000 {
 		return nil, fmt.Errorf("Produce v%d request has implausible topics count: %d", apiVersion, topicsCount)
+	}
+	if !produceTopicsComplete(requestBody, offset, topicsCount) {
+		return nil, fmt.Errorf("Produce v%d request ends before its %d topics and their partitions", apiVersion, topicsCount)
 	}
 
 	// Build response
