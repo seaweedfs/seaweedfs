@@ -14,8 +14,9 @@ func TestConditionKeyNamesIgnoreCase(t *testing.T) {
 		"aws:username":        "alice",
 		"s3:max-keys":         "1000",
 		// Claims of the identity provider, under the names it gave them.
-		"AWS:UserID": "root",
-		"jwt:team":   "a",
+		"AWS:UserID":  "root",
+		"aws:referer": "https://example.com/",
+		"jwt:team":    "a",
 	}}
 	for _, tc := range []struct {
 		condition string
@@ -34,6 +35,8 @@ func TestConditionKeyNamesIgnoreCase(t *testing.T) {
 
 		// A claim in another case is no value of the key itself.
 		{`{"StringEquals": {"aws:userid": "root"}}`, false},
+		{`{"StringEquals": {"AWS:UserID": "root"}}`, false},
+		{`{"StringLike": {"aws:referer": "https://example.com/*"}}`, false},
 		{`{"StringEquals": {"jwt:Team": "a"}}`, false},
 	} {
 		var condition map[string]map[string]interface{}

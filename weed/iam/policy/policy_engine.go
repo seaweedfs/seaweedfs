@@ -159,14 +159,11 @@ type EvaluationContext struct {
 	RequestContext map[string]interface{} `json:"requestContext,omitempty"`
 }
 
-// contextValue returns the value of a condition key. The spelling that the
-// server stores it under goes before the one in the policy, which an identity
-// claim could have.
+// contextValue returns the value of a condition key, read only under the
+// spelling that the server stores it under: a claim spelled like the policy
+// must not stand in for a key the request did not set.
 func (c *EvaluationContext) contextValue(key string) (interface{}, bool) {
-	if value, exists := c.RequestContext[policy_engine.CanonicalConditionKey(key)]; exists {
-		return value, true
-	}
-	value, exists := c.RequestContext[key]
+	value, exists := c.RequestContext[policy_engine.CanonicalConditionKey(key)]
 	return value, exists
 }
 
