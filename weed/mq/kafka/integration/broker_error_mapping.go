@@ -22,7 +22,7 @@ const (
 	kafkaErrorCodeTopicAlreadyExists      int16 = 36
 	kafkaErrorCodeInvalidPartitions       int16 = 37
 	kafkaErrorCodeInvalidConfig           int16 = 40
-	kafkaErrorCodeInvalidRecord           int16 = 42
+	kafkaErrorCodeInvalidRecord           int16 = 87
 	kafkaErrorCodeKafkaStorageError       int16 = 56
 )
 

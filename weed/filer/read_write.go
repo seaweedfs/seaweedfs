@@ -99,10 +99,9 @@ func SaveInsideFiler(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 		})
 	} else if err == nil {
 		entry := resp.Entry
-		if bytes.Equal(entry.Content, content) && bytes.Equal(entry.GetAttributes().GetMd5(), contentMd5) && len(entry.GetChunks()) == 0 {
+		if !setInlineContent(entry, content, contentMd5) {
 			return nil
 		}
-		setInlineContent(entry, content, contentMd5)
 		err = filer_pb.UpdateEntry(ctx, client, &filer_pb.UpdateEntryRequest{
 			Directory: dir,
 			Entry:     entry,
@@ -116,14 +115,20 @@ func SaveInsideFiler(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 // been written in chunks, by a mount, WebDAV or SFTP: those are dropped, for
 // the filer to free on the update as on any overwrite. Left beside the
 // content, they keep the file's size and are what the filer's HTTP GET, SFTP
-// and S3 serve, while the filer itself and WebDAV read the content.
-func setInlineContent(entry *filer_pb.Entry, content, contentMd5 []byte) {
+// and S3 serve, while the filer itself and WebDAV read the content. It reports
+// false, and changes nothing, when the entry holds just that content already.
+func setInlineContent(entry *filer_pb.Entry, content, contentMd5 []byte) (changed bool) {
+	if bytes.Equal(entry.Content, content) && bytes.Equal(entry.GetAttributes().GetMd5(), contentMd5) && len(entry.GetChunks()) == 0 {
+		return false
+	}
 	if entry.Attributes == nil {
 		entry.Attributes = &filer_pb.FuseAttributes{Crtime: time.Now().Unix(), FileMode: uint32(0644)}
 	}
+	entry.ClearContentDigest()
 	entry.Content = content
 	entry.Chunks = nil
 	entry.Attributes.Mtime = time.Now().Unix()
 	entry.Attributes.FileSize = uint64(len(content))
 	entry.Attributes.Md5 = contentMd5
+	return true
 }

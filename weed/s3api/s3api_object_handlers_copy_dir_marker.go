@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -158,7 +159,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 			updated.Attributes.Mime = s3_constants.FolderMimeType
 		}
 		updated.Attributes.Mtime = t.Unix()
-		if logTsNs, err = s3a.conditionalUpdateEntry(parentDir, updated, current); err != nil {
+		if logTsNs, err = s3a.conditionalUpdateEntry(context.Background(), parentDir, updated, current); err != nil {
 			switch status.Code(err) {
 			case codes.FailedPrecondition:
 				return s3err.ErrConditionalRequestConflict

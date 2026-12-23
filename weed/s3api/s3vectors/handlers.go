@@ -583,6 +583,7 @@ func validateVectorPolicy(raw string) error {
 
 // vectorConditionKey reports whether the vector evaluation supplies key.
 func vectorConditionKey(key string) bool {
+	key = policy_engine.CanonicalConditionKey(key)
 	if key == "aws:TagKeys" {
 		return true
 	}
@@ -795,7 +796,7 @@ func readsResourceTags(policy string) bool {
 	for _, stmt := range doc.Statement {
 		for _, keys := range stmt.Condition {
 			for key := range keys {
-				if strings.HasPrefix(key, "aws:ResourceTag/") {
+				if strings.HasPrefix(policy_engine.CanonicalConditionKey(key), "aws:ResourceTag/") {
 					return true
 				}
 			}

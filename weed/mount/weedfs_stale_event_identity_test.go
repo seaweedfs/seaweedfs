@@ -203,6 +203,35 @@ func TestDelayedCreateOfEarlierFileDoesNotBecomeTheNextOnesBase(t *testing.T) {
 	}
 }
 
+// Round k+1 can create its tmp file within the second of round k's: the
+// delayed create of round k's file has the creation time of the one open.
+func TestDelayedCreateOfEarlierFileInTheSameSecondLeavesTheNextOneBe(t *testing.T) {
+	wfs, fh := staleRenameRound(t, true)
+	fh.entry.Lock()
+	fh.entry.Entry.Attributes.Crtime = staleEarlierCrt
+	fh.entry.Unlock()
+	fh.baseEntry.Load().Attributes.Crtime = staleEarlierCrt
+
+	applySubscribed(t, wfs, &filer_pb.SubscribeMetadataResponse{
+		Directory: "/dir",
+		TsNs:      1796392775117988000,
+		EventNotification: &filer_pb.EventNotification{
+			NewEntry:      staleEntry("0100.json.tmp-7", staleEarlierInode, staleEarlierCrt, 218686, "3,earlier"),
+			NewParentPath: "/dir",
+			Signatures:    []int32{1, -1390797052},
+		},
+	})
+	if fh.isDeleted {
+		t.Fatal("handle marked deleted by the earlier file's create; its flushes would be dropped")
+	}
+	if got := fh.GetEntry().GetEntry(); got.GetAttributes().GetInode() != staleLaterInode || got.Chunks[0].FileId != "3,later" {
+		t.Fatalf("handle entry = %v, want the later file's own", got)
+	}
+	if got, _ := wfs.inodeToPath.GetPath(staleLaterInode); got != "/dir/0100.json.tmp-7" {
+		t.Fatalf("later file answers to %q, want the tmp name", got)
+	}
+}
+
 // A later file another client put at the name is not filtered out as an
 // earlier one: it reaches the handle, which gives the name up to it, as for a
 // peer's rename over the file it has open (replacedByAnotherFile).

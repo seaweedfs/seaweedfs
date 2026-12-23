@@ -56,8 +56,12 @@ func (vs *VolumeServer) VacuumVolumeCompact(req *volume_server_pb.VacuumVolumeCo
 	nextReportTarget := reportInterval
 	fs, fsErr := procfs.NewDefaultFS()
 	var sendErr error
+	var pause compactionPause
 	err := vs.store.CompactVolume(needle.VolumeId(req.VolumeId), req.Preallocate, vs.compactionBytePerSecond, func(processed int64) bool {
 		if stream.Context().Err() != nil {
+			return false
+		}
+		if !pause.waitOutMemoryPressure(stream.Context()) {
 			return false
 		}
 		if processed > nextReportTarget {

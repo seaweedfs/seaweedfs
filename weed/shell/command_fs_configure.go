@@ -2,7 +2,6 @@ package shell
 
 import (
 	"bytes"
-	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -83,11 +82,7 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 		return err
 	}
 
-	fc, err := filer.ReadFilerConf(commandEnv.FilerAddress(), commandEnv.option.GrpcDialOption, commandEnv.MasterClient, commandEnv.option.FilerTokenSource)
-	if err != nil {
-		return err
-	}
-
+	edit := func(fc *filer.FilerConf) {}
 	if *locationPrefix != "" {
 		infoAboutSimulationMode(writer, *apply, "-apply")
 		// A path rule cannot express "the collection with no name": an empty
@@ -149,10 +144,11 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 			}
 		}
 
-		// save it
-		if *isDelete {
-			fc.DeleteLocationConf(*locationPrefix)
-		} else {
+		edit = func(fc *filer.FilerConf) {
+			if *isDelete {
+				fc.DeleteLocationConf(*locationPrefix)
+				return
+			}
 			fc.AddLocationConf(locConf)
 			// AddLocationConf merges this boolean field with OR, which can never
 			// turn it off; let an explicitly passed false win, e.g. -readOnly=false
@@ -170,20 +166,27 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 	}
 
 	var buf2 bytes.Buffer
-	fc.ToText(&buf2)
+	update := func(fc *filer.FilerConf) error {
+		edit(fc)
+		buf2.Reset()
+		return fc.ToText(&buf2)
+	}
+	if *apply {
+		if err = updateFilerConf(commandEnv, update); err != nil {
+			return err
+		}
+	} else {
+		fc, err := filer.ReadFilerConf(commandEnv.FilerAddress(), commandEnv.option.GrpcDialOption, commandEnv.MasterClient, commandEnv.option.FilerTokenSource)
+		if err != nil {
+			return err
+		}
+		if err = update(fc); err != nil {
+			return err
+		}
+	}
 
 	fmt.Fprint(writer, buf2.String())
 	fmt.Fprintln(writer)
-
-	if *apply {
-
-		if err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			return filer.SaveInsideFiler(context.Background(), client, filer.DirectoryEtcSeaweedFS, filer.FilerConfName, buf2.Bytes())
-		}); err != nil && err != filer_pb.ErrNotFound {
-			return err
-		}
-
-	}
 
 	return nil
 

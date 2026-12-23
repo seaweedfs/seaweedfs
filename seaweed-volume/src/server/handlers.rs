@@ -23,6 +23,7 @@ use super::grpc_client::{
 };
 use super::volume_server::{VolumeServerState, normalize_outgoing_http_url, to_http_address};
 use crate::config::ReadMode;
+use crate::memory_pressure;
 use crate::metrics;
 use crate::pb::{master_pb, volume_server_pb};
 use crate::storage::needle::CRC;
@@ -455,7 +456,7 @@ impl http_body::Body for StreamingBody {
                 let _lease = if hold_read_lock_for_stream {
                     None
                 } else {
-                    Some(data_file_access_control.read_lock())
+                    Some(data_file_access_control.read_lock_queued())
                 };
                 // Under the lease: a writer marks the volume holding the write lock.
                 if let Some(e) = io_unavailable.error() {
@@ -1496,6 +1497,33 @@ async fn get_or_head_handler_inner(
     query: ReadQueryParams,
     request: Request<Body>,
 ) -> Response {
+    // Memory pressure may hold a read and refuse it, so the read JWT is
+    // checked before it: a request without a valid one gets the 401
+    // read_and_respond would give it, at once. It is checked whenever the
+    // monitor runs, not only while it refuses: refusals can start between
+    // this check and the one below. read_and_respond checks it again.
+    // Mirrors Go's handleGetRequest.
+    if state.memory_pressure.monitored()
+        && let Some(resp) = reject_read_jwt(&state, &headers, request.uri(), request.uri().path())
+    {
+        return resp;
+    }
+    if let Some(resp) = refuse_for_memory_pressure(
+        &state,
+        request.method(),
+        request.version(),
+        declared_body_length(&request),
+        request.uri().query(),
+        memory_pressure::KIND_READ,
+    )
+    .await
+    {
+        if resp.headers().contains_key(header::CONNECTION) {
+            hold_unread_body(request);
+        }
+        return resp;
+    }
+
     let mut reservation = None;
     let response = read_and_respond(state, headers, query, request, &mut reservation).await;
     match reservation {
@@ -3338,10 +3366,94 @@ fn upload_charge(
     }
 }
 
+/// The request body's length: Content-Length, or the body's exact size hint;
+/// `None` when it is unknown (chunked transfer).
+fn declared_body_length(request: &Request<Body>) -> Option<u64> {
+    request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| http_body::Body::size_hint(request.body()).exact())
+}
+
+/// Go's errMemoryPressure.
+const MEMORY_PRESSURE_REFUSED: &str = "refused: container memory is near its limit, retry later";
+
+/// How long a needle read waits for memory pressure to lift; Go's
+/// memoryPressureReadWait. Pressure caused by a burst of writes lifts within a
+/// few samples once new writes are refused.
+const MEMORY_PRESSURE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Go's refuseForMemoryPressure: the 503 with Retry-After for a data request
+/// while the container is near its memory limit (-memoryRefusePercent), or
+/// `None` to serve it. Only requests that carry data come here: needle reads
+/// and client writes. Deletes, status and metrics are never refused, and HEAD
+/// is let through as well: it reads no needle data.
+///
+/// The body of a refused upload is not read; as with the upload budget, an
+/// HTTP/1 connection carrying one is closed rather than drained.
+///
+/// A read waits up to MEMORY_PRESSURE_READ_WAIT for the pressure to lift
+/// before it is refused. A refused write costs its client one retry, but a
+/// refused read is often one chunk in the middle of a download that a gateway
+/// has already begun to send, and refusing it cuts that download short. A
+/// waiting read holds no needle data. A client that goes away drops the wait
+/// with the rest of the request.
+///
+/// Takes the request's parts rather than the request: a reference to its body
+/// held across the wait would keep the handler future from being Send.
+async fn refuse_for_memory_pressure(
+    state: &VolumeServerState,
+    method: &Method,
+    version: axum::http::Version,
+    declared_length: Option<u64>,
+    query: Option<&str>,
+    kind: &'static str,
+) -> Option<Response> {
+    let pressure = &state.memory_pressure;
+    if method == Method::HEAD || pressure.admit() {
+        return None;
+    }
+    if kind == memory_pressure::KIND_READ
+        && pressure
+            .wait_until_admitting(MEMORY_PRESSURE_READ_WAIT)
+            .await
+    {
+        return None;
+    }
+    memory_pressure::MemoryPressure::refused(kind);
+    let mut response = json_error_with_query(
+        StatusCode::SERVICE_UNAVAILABLE,
+        MEMORY_PRESSURE_REFUSED,
+        query,
+    );
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        header::HeaderValue::from_static(memory_pressure::RETRY_AFTER_SECONDS),
+    );
+    if version < axum::http::Version::HTTP_2 && declared_length != Some(0) {
+        response.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
+    }
+    Some(response)
+}
+
 /// Go's rstAvoidanceDelay: how long a connection closed over an unread body
 /// stays open after the reply, so the client reads the reply before the reset
 /// that closing over unread data sends, which on Windows discards it.
 const RST_AVOIDANCE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Holds a refused request, its body unread, for RST_AVOIDANCE_DELAY before
+/// its connection closes.
+fn hold_unread_body(request: Request<Body>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(RST_AVOIDANCE_DELAY).await;
+        drop(request);
+    });
+}
 
 /// The 503 for an upload that gets no budget. Go's uploadRejectCloseThreshold:
 /// a large or unknown-length HTTP/1 body is cheaper to drop with the
@@ -3367,10 +3479,7 @@ fn upload_limit_exceeded(
             header::CONNECTION,
             header::HeaderValue::from_static("close"),
         );
-        tokio::spawn(async move {
-            tokio::time::sleep(RST_AVOIDANCE_DELAY).await;
-            drop(request);
-        });
+        hold_unread_body(request);
     }
     response
 }
@@ -3485,6 +3594,17 @@ pub async fn post_handler(
         }
     };
 
+    let is_replicate = query_fields
+        .iter()
+        .find(|(name, _)| name == "type")
+        .is_some_and(|(_, value)| value == "replicate");
+    // Go's operation.IsReplicaForward: a gateway's fan-out write to each
+    // holder (src=client) is client traffic, not a primary-to-replica forward.
+    let is_replica_forward = is_replicate
+        && !query_fields
+            .iter()
+            .find(|(name, _)| name == "src")
+            .is_some_and(|(_, value)| value == "client");
     let (vid, needle_id, cookie) = match parse_url_path(&path) {
         Some(parsed) => parsed,
         None => {
@@ -3534,6 +3654,28 @@ pub async fn post_handler(
         return response;
     }
 
+    // Checked after the JWT, as in Go, so a request without a valid one gets
+    // the 401, and before the write is tracked or charged: a refused write
+    // holds nothing. A primary-to-replica forward is let through: the primary
+    // has already written, and refusing here would only fail a write that is
+    // half done.
+    if !is_replica_forward
+        && let Some(resp) = refuse_for_memory_pressure(
+            &state,
+            &method,
+            request.version(),
+            declared_body_length(&request),
+            Some(&query),
+            memory_pressure::KIND_WRITE,
+        )
+        .await
+    {
+        if resp.headers().contains_key(header::CONNECTION) {
+            hold_unread_body(request);
+        }
+        return resp;
+    }
+
     // Tracked before the upload waits for budget or its body is read, so a
     // delete that comes in between cancels it. The copy count is read in the
     // same lookup; a volume this server does not hold counts as one copy.
@@ -3553,23 +3695,8 @@ pub async fn post_handler(
     };
 
     // Upload throttling: check inflight bytes against limit
-    let is_replicate = query_fields
-        .iter()
-        .find(|(name, _)| name == "type")
-        .is_some_and(|(_, value)| value == "replicate");
-    // Go's operation.IsReplicaForward: a gateway's fan-out write to each
-    // holder (src=client) is client traffic, not a primary-to-replica forward.
-    let is_replica_forward = is_replicate
-        && !query_fields
-            .iter()
-            .find(|(name, _)| name == "src")
-            .is_some_and(|(_, value)| value == "client");
     let limit = state.concurrent_upload_limit;
-    let declared_length = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| http_body::Body::size_hint(request.body()).exact());
+    let declared_length = declared_body_length(&request);
     // A replicate write is one copy: a primary's forward is not forwarded
     // again, and a gateway's fan-out write is sent to every holder by the
     // gateway, so each holder charges its own copy.
@@ -7783,6 +7910,7 @@ pub(crate) mod tests {
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
+            memory_pressure: Default::default(),
         })
     }
 
@@ -7987,17 +8115,29 @@ pub(crate) mod tests {
         }
     }
 
-    /// A 503 that closes the connection over an unread body keeps the
-    /// connection open for RST_AVOIDANCE_DELAY after it, so the client reads
-    /// the 503 before the reset. Go's closeWriteAndWait.
     #[tokio::test]
     async fn upload_limit_refusal_closes_the_connection_after_the_delay() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let tmp = tempfile::TempDir::new().unwrap();
         let mut state = volume_test_state(&tmp);
         Arc::get_mut(&mut state).unwrap().concurrent_upload_limit = 10;
         state.inflight_upload_bytes.store(11, Ordering::Relaxed);
+        assert_refusal_closes_after_the_delay(state, "/1,0123456789abcdef?type=replicate").await;
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_refusal_closes_the_connection_after_the_delay() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let _lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        assert_refusal_closes_after_the_delay(state.clone(), "/1,0123456789abcdef").await;
+    }
+
+    /// A 503 that closes the connection over an unread body keeps the
+    /// connection open for RST_AVOIDANCE_DELAY after it, so the client reads
+    /// the 503 before the reset. Go's closeWriteAndWait.
+    async fn assert_refusal_closes_after_the_delay(state: Arc<VolumeServerState>, target: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -8012,7 +8152,8 @@ pub(crate) mod tests {
         let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
         let sent = tokio::time::Instant::now();
         conn.write_all(
-            b"POST /1,0123456789abcdef?type=replicate HTTP/1.1\r\nHost: v\r\nContent-Length: 1048576\r\n\r\n",
+            format!("POST {target} HTTP/1.1\r\nHost: v\r\nContent-Length: 1048576\r\n\r\n")
+                .as_bytes(),
         )
         .await
         .unwrap();
@@ -8574,6 +8715,255 @@ pub(crate) mod tests {
         assert_eq!(
             client_upload_wait(Duration::from_secs(60)),
             VOLUME_CLIENT_UPLOAD_WAIT_CAP
+        );
+    }
+
+    fn refused_counter(kind: &str) -> u64 {
+        metrics::MEMORY_PRESSURE_REFUSED_COUNTER
+            .with_label_values(&["volumeServer", kind])
+            .get()
+    }
+
+    /// A needle read under memory pressure waits up to
+    /// MEMORY_PRESSURE_READ_WAIT for it to lift, and is served if it does;
+    /// HEAD reads no needle data and is never held. The refusal comes before
+    /// the store is looked at: this store holds no volume, so a read let
+    /// through answers 404.
+    #[tokio::test(start_paused = true)]
+    async fn memory_pressure_read_waits_for_the_pressure_to_lift() {
+        let state = streaming_test_state();
+        let read = |method: Method| {
+            let request = Request::builder()
+                .method(method)
+                .uri("/1,0123456789abcdef")
+                .body(Body::empty())
+                .unwrap();
+            get_or_head_handler_from_request(State(state.clone()), request)
+        };
+
+        let resp = read(Method::GET).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "refused without pressure"
+        );
+
+        // Pressure that outlasts the wait.
+        let lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        let refused_before = refused_counter(memory_pressure::KIND_READ);
+        let start = tokio::time::Instant::now();
+        let resp = read(Method::GET).await;
+        assert_eq!(start.elapsed(), MEMORY_PRESSURE_READ_WAIT);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(header::RETRY_AFTER).unwrap(),
+            memory_pressure::RETRY_AFTER_SECONDS
+        );
+        assert!(
+            resp.headers().get(header::CONNECTION).is_none(),
+            "a read without a body keeps its connection"
+        );
+        assert!(refused_counter(memory_pressure::KIND_READ) > refused_before);
+
+        let start = tokio::time::Instant::now();
+        let resp = read(Method::HEAD).await;
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "HEAD was held");
+
+        // Pressure that lifts within the wait.
+        let lifter = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            lift();
+        });
+        let start = tokio::time::Instant::now();
+        let resp = read(Method::GET).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_millis(150));
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        lifter.await.unwrap();
+    }
+
+    /// A read refused with a body it did not read holds that body for
+    /// RST_AVOIDANCE_DELAY before its connection closes, as a refused write
+    /// does.
+    #[tokio::test(start_paused = true)]
+    async fn memory_pressure_read_refusal_holds_its_unread_body() {
+        use std::sync::atomic::AtomicBool;
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let state = streaming_test_state();
+        let _lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(dropped.clone());
+        let body = futures::stream::once(async move {
+            let _guard = guard;
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"abcd"))
+        });
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/1,0123456789abcdef")
+            .header(header::CONTENT_LENGTH, "4")
+            .body(Body::from_stream(body))
+            .unwrap();
+        let resp = get_or_head_handler_from_request(State(state.clone()), request).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get(header::CONNECTION).unwrap(), "close");
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "the body was dropped with the reply"
+        );
+        tokio::time::sleep(RST_AVOIDANCE_DELAY + std::time::Duration::from_millis(1)).await;
+        assert!(dropped.load(Ordering::SeqCst), "the body was never dropped");
+    }
+
+    /// A write's JWT is checked before the memory pressure, as in Go: a write
+    /// without a valid one gets the 401 even while writes are refused.
+    #[tokio::test]
+    async fn memory_pressure_answers_a_write_without_a_valid_jwt_with_401() {
+        use crate::security::SigningKey;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        state.guard.write().unwrap().signing_key = SigningKey(b"write-key".to_vec());
+        let _lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/1,0123456789abcdef")
+            .header(header::CONTENT_LENGTH, "4")
+            .body(Body::from("abcd"))
+            .unwrap();
+        let resp = post_handler(State(state.clone()), request).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A read's JWT is checked before the read waits out the memory pressure,
+    /// as in Go: a read without a valid one gets its 401 at once, not a 503
+    /// after MEMORY_PRESSURE_READ_WAIT.
+    ///
+    /// The check runs whenever the monitor runs, not only while it refuses: a
+    /// check made only while refusing leaves a gap for refusals that start
+    /// between it and the admission. The second case has a running monitor
+    /// that does not refuse.
+    #[tokio::test(start_paused = true)]
+    async fn memory_pressure_answers_a_read_without_a_valid_jwt_with_401() {
+        use crate::security::SigningKey;
+        let state = streaming_test_state();
+        state.guard.write().unwrap().read_signing_key = SigningKey(b"read-key".to_vec());
+        let lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        let read = || {
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("/1,0123456789abcdef")
+                .body(Body::empty())
+                .unwrap();
+            get_or_head_handler_from_request(State(state.clone()), request)
+        };
+        let start = tokio::time::Instant::now();
+        let resp = read().await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            start.elapsed(),
+            std::time::Duration::ZERO,
+            "the read waited out the pressure"
+        );
+
+        lift();
+        assert!(state.memory_pressure.monitored());
+        let resp = read().await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Under memory pressure a client write, a gateway's fan-out write
+    /// included, is refused at once with Retry-After and its body unread; a
+    /// primary-to-replica forward and a delete go on. Once the pressure lifts
+    /// a client write is stored again.
+    #[tokio::test]
+    async fn memory_pressure_refuses_client_writes_but_not_replica_forwards() {
+        use std::sync::atomic::AtomicBool;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        // A body that records whether anything read it.
+        let post = |uri: &str, body_read: &Arc<AtomicBool>| {
+            let body_read = body_read.clone();
+            let body = futures::stream::once(async move {
+                body_read.store(true, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"abcd"))
+            });
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from_stream(body))
+                .unwrap()
+        };
+
+        let lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        let refused_before = refused_counter(memory_pressure::KIND_WRITE);
+        for uri in [
+            "/1,0123456789abcdef",
+            "/1,0123456789abcdef?type=replicate&src=client",
+        ] {
+            let body_read = Arc::new(AtomicBool::new(false));
+            let start = std::time::Instant::now();
+            let resp = post_handler(State(state.clone()), post(uri, &body_read)).await;
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(1),
+                "{uri} waited"
+            );
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert_eq!(
+                resp.headers().get(header::RETRY_AFTER).unwrap(),
+                memory_pressure::RETRY_AFTER_SECONDS,
+                "{uri}"
+            );
+            assert_eq!(
+                resp.headers().get(header::CONNECTION).unwrap(),
+                "close",
+                "{uri}"
+            );
+            assert!(
+                !body_read.load(Ordering::SeqCst),
+                "{uri}: the refused body was read"
+            );
+        }
+        assert!(refused_counter(memory_pressure::KIND_WRITE) >= refused_before + 2);
+
+        let body_read = Arc::new(AtomicBool::new(false));
+        let resp = post_handler(
+            State(state.clone()),
+            post("/1,0123456789abcdef?type=replicate", &body_read),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "the replica forward was refused"
+        );
+
+        let request = Request::builder()
+            .method(Method::DELETE)
+            .uri("/1,0123456789abcdef")
+            .body(Body::empty())
+            .unwrap();
+        let resp = delete_handler(State(state.clone()), request).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::ACCEPTED,
+            "the delete was refused"
+        );
+
+        lift();
+        let resp = post_handler(
+            State(state.clone()),
+            post("/1,0123456789abcdef", &body_read),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "still refused after the pressure lifted"
         );
     }
 

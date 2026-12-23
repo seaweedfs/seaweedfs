@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -9,12 +8,14 @@ import (
 	"io"
 	"math"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -152,6 +153,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 	bucketRule.Collection = util.Nvl(*collection, bucketRule.Collection, conf.Collection)
 
 	var oldPrefixes []string
+	planned := make(map[string]*filer_pb.FilerConf_PathConf)
 	var newRules []*filer_pb.FilerConf_PathConf
 	for _, rule := range fc.ToProto().Locations {
 		if rule.LocationPrefix == string(source) {
@@ -161,6 +163,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 			continue
 		}
 		oldPrefixes = append(oldPrefixes, rule.LocationPrefix)
+		planned[rule.LocationPrefix] = filer.ClonePathConf(rule)
 		if rule.LocationPrefix == oldPrefix {
 			continue
 		}
@@ -197,21 +200,9 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 	if changes := pathConfChanges(bucketRule, fc.MatchStorageRule(newPrefix)); len(changes) > 0 {
 		fmt.Fprintf(writer, "other path rules change new writes to the bucket: %s\n", strings.Join(changes, ", "))
 	}
-	var shortened, retained []string
-	for _, rule := range fc.ToProto().Locations {
-		if !strings.HasPrefix(rule.LocationPrefix, newPrefix) {
-			continue
-		}
-		from := fc.MatchStorageRule(oldPrefix + strings.TrimPrefix(rule.LocationPrefix, newPrefix))
-		if wormShortened(from, fc.MatchStorageRule(rule.LocationPrefix)) {
-			shortened = append(shortened, rule.LocationPrefix)
-		}
-		if from.GetWorm() {
-			retained = append(retained, rule.LocationPrefix)
-		}
-	}
+	shortened, retained := wormRulesMoved(fc, oldPrefix, newPrefix)
 	if len(shortened) > 0 {
-		return fmt.Errorf("path rules would shorten the WORM retention of the files moved to %s", strings.Join(shortened, " "))
+		return wormShortenedError(shortened)
 	}
 	if len(retained) > 0 {
 		fmt.Fprintf(writer, "S3 requests do not enforce the WORM path rules of the files moved to %s: an S3 client allowed to delete objects or the bucket can delete them\n", strings.Join(retained, " "))
@@ -244,8 +235,24 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		return nil
 	}
 
+	saved := make(map[string]*filer_pb.FilerConf_PathConf)
 	if !rulesSaved {
-		if err = saveFilerConf(commandEnv, fc); err != nil {
+		if err = updateFilerConf(commandEnv, func(fc *filer.FilerConf) error {
+			previous = make(map[string]*filer_pb.FilerConf_PathConf)
+			for _, rule := range newRules {
+				if prev, found := fc.GetLocationConf(rule.LocationPrefix); found {
+					previous[rule.LocationPrefix] = filer.ClonePathConf(prev)
+				}
+				fc.AddLocationConf(rule)
+				merged, _ := fc.GetLocationConf(rule.LocationPrefix)
+				saved[rule.LocationPrefix] = filer.ClonePathConf(merged)
+			}
+			// rules saved since the check above are kept, so check again what is saved
+			if shortened, _ := wormRulesMoved(fc, oldPrefix, newPrefix); len(shortened) > 0 {
+				return wormShortenedError(shortened)
+			}
+			return nil
+		}); err != nil {
 			return fmt.Errorf("save filer.conf: %w", err)
 		}
 	}
@@ -281,31 +288,69 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 		if rulesSaved {
 			return err
 		}
-		if undoErr := updateFilerConf(commandEnv, func(fc *filer.FilerConf) {
+		var changed []string
+		if undoErr := updateFilerConf(commandEnv, func(fc *filer.FilerConf) error {
+			changed = nil
 			for _, rule := range newRules {
-				if prev, found := previous[rule.LocationPrefix]; found {
+				if current, found := fc.GetLocationConf(rule.LocationPrefix); !found || !proto.Equal(current, saved[rule.LocationPrefix]) {
+					changed = append(changed, rule.LocationPrefix)
+				} else if prev, found := previous[rule.LocationPrefix]; found {
 					fc.SetLocationConf(prev)
 				} else {
 					fc.DeleteLocationConf(rule.LocationPrefix)
 				}
 			}
+			return nil
 		}); undoErr != nil {
-			return fmt.Errorf("%w; remove the path rules under %s with fs.configure -delete: %v", err, newPrefix, undoErr)
+			return fmt.Errorf("%w; undo the path rules still as saved under %s by hand: %s: %v", err, newPrefix, undoSteps(newRules, previous, changed), undoErr)
+		}
+		if len(changed) > 0 {
+			return fmt.Errorf("%w; path rules %s changed since they were saved and are left", err, strings.Join(changed, " "))
 		}
 		return err
 	}
 	if len(oldPrefixes) > 0 {
-		if err = updateFilerConf(commandEnv, func(fc *filer.FilerConf) {
+		var changed []string
+		if err = updateFilerConf(commandEnv, func(fc *filer.FilerConf) error {
+			changed = nil
 			for _, prefix := range oldPrefixes {
-				fc.DeleteLocationConf(prefix)
+				if current, found := fc.GetLocationConf(prefix); found && !proto.Equal(current, planned[prefix]) {
+					changed = append(changed, prefix)
+				} else {
+					fc.DeleteLocationConf(prefix)
+				}
 			}
+			return nil
 		}); err != nil {
 			return fmt.Errorf("moved %s => %s, but its old path rules %s are left, run the command again to remove them: %w", source, target, strings.Join(oldPrefixes, " "), err)
+		}
+		if len(changed) > 0 {
+			return fmt.Errorf("moved %s => %s, but its old path rules %s changed since they were copied under %s and are left: compare them with fs.configure and remove them with -delete", source, target, strings.Join(changed, " "), newPrefix)
 		}
 	}
 
 	fmt.Fprintf(writer, "adopted %s as bucket %s, mount it with -filer.path=%s\n", source, name, target)
 	return nil
+}
+
+// undoSteps tells how to put back the rules an adoption saved: the ones it
+// added go, the ones it merged into get their earlier settings again, and the
+// ones changed since stay.
+func undoSteps(newRules []*filer_pb.FilerConf_PathConf, previous map[string]*filer_pb.FilerConf_PathConf, changed []string) string {
+	steps := make([]string, 0, len(newRules))
+	for _, rule := range newRules {
+		prefix := rule.LocationPrefix
+		if slices.Contains(changed, prefix) {
+			steps = append(steps, fmt.Sprintf("leave %s, changed since", prefix))
+		} else if prev, found := previous[prefix]; found {
+			// fs.configure merges into an existing rule, so it cannot unset a field
+			text, _ := protojson.Marshal(prev)
+			steps = append(steps, fmt.Sprintf("remove %s with fs.configure -delete and add back %s", prefix, text))
+		} else {
+			steps = append(steps, fmt.Sprintf("remove %s with fs.configure -delete", prefix))
+		}
+	}
+	return strings.Join(steps, "; ")
 }
 
 func lookupEntryIfExists(ctx context.Context, client filer_pb.SeaweedFilerClient, p util.FullPath) (*filer_pb.Entry, error) {
@@ -426,6 +471,40 @@ func collectionUsedOutside(fc *filer.FilerConf, collection string, conf *filer_p
 	return false
 }
 
+// wormRulesMoved returns the paths under newPrefix, one for each rule under
+// either prefix, where files moved there from oldPrefix would be kept for less
+// time, and those where they keep a WORM rule.
+func wormRulesMoved(fc *filer.FilerConf, oldPrefix, newPrefix string) (shortened, retained []string) {
+	seen := make(map[string]bool)
+	for _, rule := range fc.ToProto().Locations {
+		var suffix string
+		switch {
+		case strings.HasPrefix(rule.LocationPrefix, newPrefix):
+			suffix = strings.TrimPrefix(rule.LocationPrefix, newPrefix)
+		case strings.HasPrefix(rule.LocationPrefix, oldPrefix):
+			suffix = strings.TrimPrefix(rule.LocationPrefix, oldPrefix)
+		default:
+			continue
+		}
+		if seen[suffix] {
+			continue
+		}
+		seen[suffix] = true
+		from := fc.MatchStorageRule(oldPrefix + suffix)
+		if wormShortened(from, fc.MatchStorageRule(newPrefix+suffix)) {
+			shortened = append(shortened, newPrefix+suffix)
+		}
+		if from.GetWorm() {
+			retained = append(retained, newPrefix+suffix)
+		}
+	}
+	return shortened, retained
+}
+
+func wormShortenedError(shortened []string) error {
+	return fmt.Errorf("path rules would shorten the WORM retention of the files moved to %s", strings.Join(shortened, " "))
+}
+
 // wormShortened reports whether files kept under from would be kept for less
 // time under to. A retention of zero keeps them for good.
 func wormShortened(from, to *filer_pb.FilerConf_PathConf) bool {
@@ -455,21 +534,10 @@ func pathConfChanges(from, to *filer_pb.FilerConf_PathConf) (changes []string) {
 }
 
 // updateFilerConf applies update to the current filer.conf and saves it.
-func updateFilerConf(commandEnv *CommandEnv, update func(fc *filer.FilerConf)) error {
-	fc, err := filer.ReadFilerConf(commandEnv.FilerAddress(), commandEnv.option.GrpcDialOption, commandEnv.MasterClient, commandEnv.option.FilerTokenSource)
-	if err != nil {
-		return err
-	}
-	update(fc)
-	return saveFilerConf(commandEnv, fc)
-}
-
-func saveFilerConf(commandEnv *CommandEnv, fc *filer.FilerConf) error {
-	var buf bytes.Buffer
-	if err := fc.ToText(&buf); err != nil {
-		return err
-	}
+func updateFilerConf(commandEnv *CommandEnv, update func(fc *filer.FilerConf) error) error {
 	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return filer.SaveInsideFiler(context.Background(), client, filer.DirectoryEtcSeaweedFS, filer.FilerConfName, buf.Bytes())
+		return filer.UpdateFilerConf(context.Background(), client, commandEnv.MasterClient, func(fc *filer.FilerConf) (changed bool, err error) {
+			return true, update(fc)
+		})
 	})
 }

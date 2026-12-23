@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -15,9 +16,12 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/viant/ptrie"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	jsonpb "google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -40,8 +44,20 @@ const (
 // setting off nested paths, so a false from an older version is dropped to unset.
 const FilerConfVersion = 2
 
+// A live FilerConf publishes whole tries on reload. Build or edit rules only
+// on a private configuration, never on one being read by the filer.
 type FilerConf struct {
-	rules ptrie.Trie[*filer_pb.FilerConf_PathConf]
+	rules *atomic.Pointer[StorageRules]
+}
+
+// StorageRules is a read-only view of one generation of filer.conf.
+type StorageRules struct {
+	trie ptrie.Trie[*filer_pb.FilerConf_PathConf]
+}
+
+// Snapshot keeps related lookups on the same rules across filer reloads.
+func (fc *FilerConf) Snapshot() StorageRules {
+	return *fc.rules.Load()
 }
 
 func ReadFilerConf(filerGrpcAddress pb.ServerAddress, grpcDialOption grpc.DialOption, masterClient *wdclient.MasterClient, tokenSource ...security.FilerTokenSource) (*FilerConf, error) {
@@ -86,10 +102,13 @@ func ReadFilerConfFromFilers(filerGrpcAddresses []pb.ServerAddress, grpcDialOpti
 }
 
 func NewFilerConf() (fc *FilerConf) {
-	fc = &FilerConf{
-		rules: ptrie.New[*filer_pb.FilerConf_PathConf](),
-	}
-	return fc
+	return &FilerConf{rules: newStorageRules(ptrie.New[*filer_pb.FilerConf_PathConf]())}
+}
+
+func newStorageRules(trie ptrie.Trie[*filer_pb.FilerConf_PathConf]) *atomic.Pointer[StorageRules] {
+	rules := new(atomic.Pointer[StorageRules])
+	rules.Store(&StorageRules{trie})
+	return rules
 }
 
 func (fc *FilerConf) loadFromFiler(filer *Filer) (err error) {
@@ -150,11 +169,11 @@ func (fc *FilerConf) doLoadConf(conf *filer_pb.FilerConf) (err error) {
 }
 
 func (fc *FilerConf) GetLocationConf(locationPrefix string) (locConf *filer_pb.FilerConf_PathConf, found bool) {
-	return fc.rules.Get([]byte(locationPrefix))
+	return fc.Snapshot().trie.Get([]byte(locationPrefix))
 }
 
 func (fc *FilerConf) SetLocationConf(locConf *filer_pb.FilerConf_PathConf) (err error) {
-	err = fc.rules.Put([]byte(locConf.LocationPrefix), locConf)
+	err = fc.Snapshot().trie.Put([]byte(locConf.LocationPrefix), locConf)
 	if err != nil {
 		glog.Errorf("put location prefix: %v", err)
 	}
@@ -162,12 +181,13 @@ func (fc *FilerConf) SetLocationConf(locConf *filer_pb.FilerConf_PathConf) (err 
 }
 
 func (fc *FilerConf) AddLocationConf(locConf *filer_pb.FilerConf_PathConf) (err error) {
-	existingConf, found := fc.rules.Get([]byte(locConf.LocationPrefix))
+	rules := fc.Snapshot()
+	existingConf, found := rules.trie.Get([]byte(locConf.LocationPrefix))
 	if found {
 		mergePathConf(existingConf, locConf)
 		locConf = existingConf
 	}
-	err = fc.rules.Put([]byte(locConf.LocationPrefix), locConf)
+	err = rules.trie.Put([]byte(locConf.LocationPrefix), locConf)
 	if err != nil {
 		glog.Errorf("put location prefix: %v", err)
 	}
@@ -176,7 +196,7 @@ func (fc *FilerConf) AddLocationConf(locConf *filer_pb.FilerConf_PathConf) (err 
 
 func (fc *FilerConf) DeleteLocationConf(locationPrefix string) {
 	rules := ptrie.New[*filer_pb.FilerConf_PathConf]()
-	fc.rules.Walk(func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
+	fc.Snapshot().trie.Walk(func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
 		if string(key) == locationPrefix {
 			return true
 		}
@@ -184,7 +204,8 @@ func (fc *FilerConf) DeleteLocationConf(locationPrefix string) {
 		_ = rules.Put(key, value)
 		return true
 	})
-	fc.rules = rules
+	// Replace only the trie here, not the one held by a shallow copy.
+	fc.rules = newStorageRules(rules)
 }
 
 // ReadFilerConfFromClient reads filer.conf through filerClient, streaming it
@@ -221,7 +242,14 @@ func (fc *FilerConf) WormEnforced(path string, enforcedAtTsNs int64) bool {
 	if enforcedAtTsNs == 0 {
 		return false
 	}
-	rule := fc.MatchStorageRule(path)
+	return fc.Snapshot().WormEnforced(path, enforcedAtTsNs)
+}
+
+func (rules StorageRules) WormEnforced(path string, enforcedAtTsNs int64) bool {
+	if enforcedAtTsNs == 0 {
+		return false
+	}
+	rule := rules.MatchStorageRule(path)
 	if !rule.GetWorm() {
 		return false
 	}
@@ -233,11 +261,15 @@ func (fc *FilerConf) WormEnforced(path string, enforcedAtTsNs int64) bool {
 
 // IntersectsWorm reports whether a WORM rule covers dir or anything below it.
 func (fc *FilerConf) IntersectsWorm(dir string) bool {
+	return fc.Snapshot().IntersectsWorm(dir)
+}
+
+func (rules StorageRules) IntersectsWorm(dir string) bool {
 	prefix := strings.TrimRight(dir, "/") + "/"
-	if fc.MatchStorageRule(prefix).GetWorm() {
+	if rules.MatchStorageRule(prefix).GetWorm() {
 		return true
 	}
-	for _, rule := range fc.ToProto().Locations {
+	for _, rule := range rules.toProto().Locations {
 		if rule.GetWorm() && strings.HasPrefix(rule.LocationPrefix, prefix) {
 			return true
 		}
@@ -249,7 +281,11 @@ func (fc *FilerConf) IntersectsWorm(dir string) bool {
 // Callers must NOT mutate the returned value
 var emptyPathConf = &filer_pb.FilerConf_PathConf{}
 
-func (fc *FilerConf) MatchStorageRule(path string) (pathConf *filer_pb.FilerConf_PathConf) {
+func (fc *FilerConf) MatchStorageRule(path string) *filer_pb.FilerConf_PathConf {
+	return fc.Snapshot().MatchStorageRule(path)
+}
+
+func (rules StorageRules) MatchStorageRule(path string) (pathConf *filer_pb.FilerConf_PathConf) {
 	// Convert once to avoid allocation in multi-match case
 	pathBytes := []byte(path)
 
@@ -258,7 +294,7 @@ func (fc *FilerConf) MatchStorageRule(path string) (pathConf *filer_pb.FilerConf
 	var firstMatch *filer_pb.FilerConf_PathConf
 	matchCount := 0
 
-	fc.rules.MatchPrefix(pathBytes, func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
+	rules.trie.MatchPrefix(pathBytes, func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
 		matchCount++
 		if matchCount == 1 {
 			firstMatch = value
@@ -280,7 +316,7 @@ func (fc *FilerConf) MatchStorageRule(path string) (pathConf *filer_pb.FilerConf
 
 	// Multiple rules match - need to merge (allocate new)
 	pathConf = &filer_pb.FilerConf_PathConf{}
-	fc.rules.MatchPrefix(pathBytes, func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
+	rules.trie.MatchPrefix(pathBytes, func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
 		mergePathConf(pathConf, value)
 		return true
 	})
@@ -369,30 +405,74 @@ func (fc *FilerConf) ClearReadOnly(locationPrefix string) (changed bool) {
 // left on the bucket's path rule, saving the updated configuration back to the
 // filer. It reports whether anything was cleared.
 func ClearBucketReadOnly(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketsPath, bucketName string) (changed bool, err error) {
-	data, err := ReadInsideFiler(ctx, client, DirectoryEtcSeaweedFS, FilerConfName)
-	if err == filer_pb.ErrNotFound || (err == nil && len(data) == 0) {
-		return false, nil
+	err = UpdateFilerConf(ctx, client, nil, func(fc *FilerConf) (bool, error) {
+		// join the rule key exactly as s3.bucket.quota.enforce writes it, so the
+		// exact-match lookup finds the rule even for a non-canonical bucketsPath
+		changed = fc.ClearReadOnly(bucketsPath + "/" + bucketName + "/")
+		return changed, nil
+	})
+	return changed && err == nil, err
+}
+
+// ClearReadOnlyWithoutQuota lifts the read-only flag that quota enforcement has
+// just saved from the buckets that have no quota any more, and returns those.
+// Whoever removed the quota meanwhile looked for the flag before it was there,
+// and enforcement leaves a bucket without a quota alone, so it would stay.
+func ClearReadOnlyWithoutQuota(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketsPath string, bucketNames []string) (cleared []string, err error) {
+	var errs []error
+	for _, bucketName := range bucketNames {
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: bucketsPath, Name: bucketName})
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("read the quota of bucket %s: %w", bucketName, err))
+			continue
+		}
+		if err == nil && resp.Entry.Quota > 0 {
+			continue
+		}
+		changed, err := ClearBucketReadOnly(ctx, client, bucketsPath, bucketName)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("unlock bucket %s, whose quota was removed: %w", bucketName, err))
+			continue
+		}
+		if changed {
+			cleared = append(cleared, bucketName)
+		}
 	}
-	if err != nil {
-		return false, fmt.Errorf("read %s/%s: %w", DirectoryEtcSeaweedFS, FilerConfName, err)
+	return cleared, errors.Join(errs...)
+}
+
+// filerConfSaveAttempts bounds how often a change of filer.conf starts over.
+const filerConfSaveAttempts = 30
+
+// UpdateFilerConf applies update to filer.conf and saves it if update reports a
+// change. When somebody else saved or deleted the file in between, it starts
+// over from what is there now instead of overwriting it. A file held only in
+// chunks is read through masterClient, and refused if that is nil.
+func UpdateFilerConf(ctx context.Context, client filer_pb.SeaweedFilerClient, masterClient *wdclient.MasterClient, update func(fc *FilerConf) (changed bool, err error)) error {
+	for attempt := 1; ; attempt++ {
+		snap, err := readFilerConfSnapshot(ctx, client, masterClient)
+		if err != nil {
+			return err
+		}
+		if changed, err := update(snap.fc); err != nil || !changed {
+			return err
+		}
+		err = saveFilerConfConditionally(ctx, client, snap)
+		code := status.Code(err)
+		if !errors.Is(err, filer_pb.ErrPreconditionFailed) && code != codes.FailedPrecondition && code != codes.NotFound {
+			return err
+		}
+		if attempt == filerConfSaveAttempts {
+			return fmt.Errorf("gave up after %d attempts, the file keeps changing or the filers hold different copies of it: %w", attempt, err)
+		}
+		// A conflict means that another save landed. A filer with its own store
+		// may still have to receive that save, so wait a little longer each time.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * 10 * time.Millisecond):
+		}
 	}
-	fc := NewFilerConf()
-	if err = fc.LoadFromBytes(data); err != nil {
-		return false, fmt.Errorf("parse %s/%s: %v", DirectoryEtcSeaweedFS, FilerConfName, err)
-	}
-	// join the rule key exactly as s3.bucket.quota.enforce writes it, so the
-	// exact-match lookup finds the rule even for a non-canonical bucketsPath
-	if !fc.ClearReadOnly(bucketsPath + "/" + bucketName + "/") {
-		return false, nil
-	}
-	var buf bytes.Buffer
-	if err = fc.ToText(&buf); err != nil {
-		return false, err
-	}
-	if err = SaveInsideFiler(ctx, client, DirectoryEtcSeaweedFS, FilerConfName, buf.Bytes()); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 // filerConfSnapshot is a read of filer.conf plus enough of the entry (or its
@@ -404,10 +484,10 @@ type filerConfSnapshot struct {
 	entry *filer_pb.Entry // nil if filer.conf did not exist at read time
 }
 
-// A filer.conf held only in chunks reads as empty here. Callers only remove
-// rules, which an empty conf has none of, so they never save over it; a
-// caller that adds rules must refuse that case first.
-func readFilerConfSnapshot(ctx context.Context, client filer_pb.SeaweedFilerClient) (*filerConfSnapshot, error) {
+// readFilerConfSnapshot reads filer.conf. One held only in chunks is read
+// through masterClient; without that it is refused with ErrDataInChunks, for a
+// caller would save its change over rules it has not seen.
+func readFilerConfSnapshot(ctx context.Context, client filer_pb.SeaweedFilerClient, masterClient *wdclient.MasterClient) (*filerConfSnapshot, error) {
 	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
 		Directory: DirectoryEtcSeaweedFS,
 		Name:      FilerConfName,
@@ -417,10 +497,24 @@ func readFilerConfSnapshot(ctx context.Context, client filer_pb.SeaweedFilerClie
 		return &filerConfSnapshot{fc: fc}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read %s/%s: %v", DirectoryEtcSeaweedFS, FilerConfName, err)
+		return nil, fmt.Errorf("read %s/%s: %w", DirectoryEtcSeaweedFS, FilerConfName, err)
 	}
-	if len(resp.Entry.Content) > 0 {
-		if err := fc.LoadFromBytes(resp.Entry.Content); err != nil {
+	content := resp.Entry.Content
+	if err = checkDataInsideFiler(resp.Entry); err != nil {
+		var buf bytes.Buffer
+		if masterClient != nil {
+			var streamFn DoStreamContent
+			if streamFn, err = PrepareStreamContentWithThrottler(ctx, masterClient, JwtForVolumeServer, resp.Entry.GetChunks(), 0, int64(FileSize(resp.Entry)), 0); err == nil {
+				err = streamFn(&buf)
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read %s/%s: %w", DirectoryEtcSeaweedFS, FilerConfName, err)
+		}
+		content = buf.Bytes()
+	}
+	if len(content) > 0 {
+		if err := fc.LoadFromBytes(content); err != nil {
 			return nil, fmt.Errorf("parse %s/%s: %v", DirectoryEtcSeaweedFS, FilerConfName, err)
 		}
 	}
@@ -432,11 +526,10 @@ func readFilerConfSnapshot(ctx context.Context, client filer_pb.SeaweedFilerClie
 // filer evaluates the condition under its per-path lock, so a racing writer
 // fails the precondition instead of silently losing its change.
 //
-// The condition is an exact content check (IF_ETAG_MATCH against the MD5
-// every writer stamps, see SaveInsideFiler), which mtime's one-second
-// resolution cannot match. A filer.conf written before that stamp existed
-// carries no hash, so that one write falls back to IF_UNMODIFIED_SINCE and
-// self-heals from the next write on.
+// The condition is an exact content check: IF_ETAG_MATCH against the ETag the
+// filer itself names the entry by, which mtime's one-second resolution cannot
+// match. That ETag is there without a stamped MD5 too, as for a filer.conf a
+// mount wrote in chunks.
 func saveFilerConfConditionally(ctx context.Context, client filer_pb.SeaweedFilerClient, snap *filerConfSnapshot) error {
 	var buf bytes.Buffer
 	if err := snap.fc.ToText(&buf); err != nil {
@@ -471,18 +564,19 @@ func saveFilerConfConditionally(ctx context.Context, client filer_pb.SeaweedFile
 	}
 
 	entry := snap.entry
-	var condition *filer_pb.WriteCondition
-	if entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
-		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-			{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{fmt.Sprintf("%x", entry.Attributes.Md5)}},
-		}}
-	} else {
-		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-			{Kind: filer_pb.WriteCondition_IF_UNMODIFIED_SINCE, UnixTime: entry.GetAttributes().GetMtime()},
-		}}
+	// The filer compares the S3 ETag ahead of the MD5, and a mount or SFTP leaves
+	// one when it resizes the file without writing it (ResetResizedDigest).
+	etag := string(entry.Extended[s3_constants.ExtETagKey])
+	if etag == "" {
+		etag = ETag(entry)
 	}
+	condition := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+		{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{etag}},
+	}}
 
-	setInlineContent(entry, content, contentMd5)
+	if !setInlineContent(entry, content, contentMd5) {
+		return nil
+	}
 	err := filer_pb.UpdateEntry(ctx, client, &filer_pb.UpdateEntryRequest{
 		Directory: DirectoryEtcSeaweedFS,
 		Entry:     entry,
@@ -499,48 +593,39 @@ func saveFilerConfConditionally(ctx context.Context, client filer_pb.SeaweedFile
 // Per-write TTL is now driven by the LifecycleTTLResolver built off the
 // stored lifecycle XML, so a lingering day-TTL rule would double-stamp
 // expiration (volume server expires under the old rule) or contradict a
-// newly saved XML. The write is conditioned on filer.conf being unchanged
-// since it was read here, so a concurrent writer fails this call rather than
-// silently losing one side's change.
+// newly saved XML. A filer.conf held only in chunks is left alone.
 func ClearBucketLifecycleDayTTLs(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketsPath, bucketName, collection string) error {
-	snap, err := readFilerConfSnapshot(ctx, client)
-	if err != nil {
-		return err
-	}
-	if snap.entry == nil {
-		return nil
-	}
-
-	changed := false
 	bucketPrefix := fmt.Sprintf("%s/%s/", bucketsPath, bucketName)
-	for prefix, ttl := range snap.fc.GetCollectionTtls(collection) {
-		if !strings.HasPrefix(prefix, bucketPrefix) || !strings.HasSuffix(ttl, "d") {
-			continue
-		}
-		locConf, found := snap.fc.GetLocationConf(prefix)
-		if !found {
-			continue
-		}
-		// Logged either way: this is a one-way migration, and the prefix and
-		// TTL are all an operator needs to put a rule back by hand.
-		if isLifecycleOwnedPathConf(locConf) {
-			glog.V(0).Infof("lifecycle migration: dropping legacy day-TTL rule %s ttl=%s", prefix, ttl)
-			snap.fc.DeleteLocationConf(prefix)
-		} else {
-			glog.V(0).Infof("lifecycle migration: clearing legacy day-TTL %s on operator rule %s", ttl, prefix)
-			updated := ClonePathConf(locConf)
-			updated.Ttl = ""
-			if err := snap.fc.SetLocationConf(updated); err != nil {
-				return err
+	err := UpdateFilerConf(ctx, client, nil, func(fc *FilerConf) (changed bool, err error) {
+		for prefix, ttl := range fc.GetCollectionTtls(collection) {
+			if !strings.HasPrefix(prefix, bucketPrefix) || !strings.HasSuffix(ttl, "d") {
+				continue
 			}
+			locConf, found := fc.GetLocationConf(prefix)
+			if !found {
+				continue
+			}
+			// Logged either way: this is a one-way migration, and the prefix and
+			// TTL are all an operator needs to put a rule back by hand.
+			if isLifecycleOwnedPathConf(locConf) {
+				glog.V(0).Infof("lifecycle migration: dropping legacy day-TTL rule %s ttl=%s", prefix, ttl)
+				fc.DeleteLocationConf(prefix)
+			} else {
+				glog.V(0).Infof("lifecycle migration: clearing legacy day-TTL %s on operator rule %s", ttl, prefix)
+				updated := ClonePathConf(locConf)
+				updated.Ttl = ""
+				if err := fc.SetLocationConf(updated); err != nil {
+					return false, err
+				}
+			}
+			changed = true
 		}
-		changed = true
-	}
-	if !changed {
+		return changed, nil
+	})
+	if errors.Is(err, ErrDataInChunks) {
 		return nil
 	}
-
-	return saveFilerConfConditionally(ctx, client, snap)
+	return err
 }
 
 // isLifecycleOwnedPathConf reports whether a rule looks like one the removed
@@ -558,7 +643,7 @@ func isLifecycleOwnedPathConf(c *filer_pb.FilerConf_PathConf) bool {
 
 func (fc *FilerConf) GetCollectionTtls(collection string) (ttls map[string]string) {
 	ttls = make(map[string]string)
-	fc.rules.Walk(func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
+	fc.Snapshot().trie.Walk(func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
 		if value.Collection == collection {
 			ttls[value.LocationPrefix] = value.GetTtl()
 		}
@@ -603,8 +688,12 @@ func mergePathConf(a, b *filer_pb.FilerConf_PathConf) {
 }
 
 func (fc *FilerConf) ToProto() *filer_pb.FilerConf {
+	return fc.Snapshot().toProto()
+}
+
+func (rules StorageRules) toProto() *filer_pb.FilerConf {
 	m := &filer_pb.FilerConf{Version: FilerConfVersion}
-	fc.rules.Walk(func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
+	rules.trie.Walk(func(key []byte, value *filer_pb.FilerConf_PathConf) bool {
 		m.Locations = append(m.Locations, value)
 		return true
 	})

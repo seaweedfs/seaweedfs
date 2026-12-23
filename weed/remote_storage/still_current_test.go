@@ -26,6 +26,8 @@ func TestStillCurrent(t *testing.T) {
 		{name: "other content, newer", stamp: stamp, live: &filer_pb.RemoteEntry{RemoteETag: `"e2"`, RemoteSize: 7, RemoteMtime: 200}, want: false},
 		{name: "other size", stamp: stamp, live: &filer_pb.RemoteEntry{RemoteETag: `"e1"`, RemoteSize: 8, RemoteMtime: 100}, want: false},
 		{name: "an object that dropped the stamp's ETag", stamp: stamp, live: &filer_pb.RemoteEntry{RemoteSize: 7, RemoteMtime: 100}, want: false},
+		{name: "a stamp from a listing without the quotes", stamp: &filer_pb.RemoteEntry{RemoteETag: "e1", RemoteSize: 7, RemoteMtime: 100}, live: stamp, want: true},
+		{name: "other content than a listing without the quotes had", stamp: &filer_pb.RemoteEntry{RemoteETag: "e2", RemoteSize: 7, RemoteMtime: 100}, live: stamp, want: false},
 		{name: "no ETag, same time", stamp: noETag, live: &filer_pb.RemoteEntry{RemoteSize: 7, RemoteMtime: 100}, want: true},
 		{name: "no ETag, newer", stamp: noETag, live: &filer_pb.RemoteEntry{RemoteSize: 7, RemoteMtime: 101}, want: false},
 		{name: "no stamp", stamp: nil, live: &filer_pb.RemoteEntry{RemoteETag: `"e1"`, RemoteSize: 7, RemoteMtime: 100}, want: false},
