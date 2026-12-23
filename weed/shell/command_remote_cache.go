@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage/yandex"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -132,9 +133,14 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			return fmt.Errorf("failed to stat %s on the remote: %w", fileToSync, statErr)
 		}
 		remoteFiles[string(fileToSync)] = remoteEntry
-	} else if fileEntry == nil {
-		// a dry run, or a filer with -remoteLazyFetch=false, imports nothing on lookup
-		if remoteEntry, statErr := remoteStorage.StatFile(remote); statErr == nil && remoteEntry != nil {
+	} else if fileEntry == nil && remote.Path != "" {
+		// a dry run, or a filer with -remoteLazyFetch=false, imports nothing on lookup;
+		// the root of a bucket is a directory
+		remoteEntry, statErr := remoteStorage.StatFile(remote)
+		if statErr != nil && !errors.Is(statErr, remote_storage.ErrRemoteObjectNotFound) && !errors.Is(statErr, yandex.ErrDirectory) {
+			return fmt.Errorf("failed to stat %s on the remote: %w", fileToSync, statErr)
+		}
+		if statErr == nil && remoteEntry != nil {
 			remoteFiles[string(fileToSync)] = remoteEntry
 			isFile = true
 		}
@@ -253,8 +259,16 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			}
 		}
 
-		// Update metadata for files that exist on remote
+		// Update metadata for files that exist on remote. A file that fails does
+		// not stop the others, but it fails the run.
 		notUpdated := make(map[string]bool)
+		var firstErr error
+		failed := func(path, what string, err error) {
+			fmt.Fprintf(writer, "failed to %s: %v\n", what, err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("failed to %s %s: %w", what, path, err)
+			}
+		}
 		for _, pathToUpdate := range filesToUpdate {
 			notUpdated[pathToUpdate] = true
 			remoteEntry := remoteFiles[pathToUpdate]
@@ -270,7 +284,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 					continue
 				}
 				if updateErr != nil {
-					fmt.Fprintf(writer, "failed to update: %v\n", updateErr)
+					failed(pathToUpdate, "update", updateErr)
 					continue
 				}
 				delete(notUpdated, pathToUpdate)
@@ -285,7 +299,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			})
 
 			if lookupErr != nil && !errors.Is(lookupErr, filer_pb.ErrNotFound) {
-				fmt.Fprintf(writer, "failed to lookup: %v\n", lookupErr)
+				failed(pathToUpdate, "lookup", lookupErr)
 				continue
 			}
 
@@ -312,7 +326,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 					continue
 				}
 				if createErr != nil {
-					fmt.Fprintf(writer, "failed to create: %v\n", createErr)
+					failed(pathToUpdate, "create", createErr)
 					continue
 				}
 			} else {
@@ -374,7 +388,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			}
 		}
 
-		return nil
+		return firstErr
 	})
 }
 
