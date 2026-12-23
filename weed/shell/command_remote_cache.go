@@ -205,21 +205,27 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 				localFiles[remotePath] = localEntry
 			}
 		}
-		if localEntry, exists := localFiles[remotePath]; exists {
-			// File exists locally, check if it needs updating
-			if localEntry.RemoteEntry.RemoteETag != remoteEntry.RemoteETag ||
-				localEntry.RemoteEntry.RemoteMtime < remoteEntry.RemoteMtime ||
-				(remoteEntry.RemoteContentEncoding != nil &&
-					localEntry.RemoteEntry.GetRemoteContentEncoding() != remoteEntry.GetRemoteContentEncoding()) {
-				filesToUpdate = append(filesToUpdate, remotePath)
-			}
-			// Check if it needs caching
-			if shouldCache && shouldCacheToLocal(localEntry) && fileFilter.matches(localEntry) {
-				filesToCache = append(filesToCache, remotePath)
-			}
-		} else {
-			// File doesn't exist locally, needs to be created
+		localEntry, exists := localFiles[remotePath]
+		if !exists ||
+			localEntry.RemoteEntry.RemoteETag != remoteEntry.RemoteETag ||
+			localEntry.RemoteEntry.RemoteMtime < remoteEntry.RemoteMtime ||
+			(remoteEntry.RemoteContentEncoding != nil &&
+				localEntry.RemoteEntry.GetRemoteContentEncoding() != remoteEntry.GetRemoteContentEncoding()) {
 			filesToUpdate = append(filesToUpdate, remotePath)
+			// the entry as the update leaves it: no content cached
+			localEntry = &filer_pb.Entry{
+				Name: util.FullPath(remotePath).Name(),
+				Attributes: &filer_pb.FuseAttributes{
+					FileSize: uint64(remoteEntry.RemoteSize),
+					Mtime:    remoteEntry.RemoteMtime,
+					Crtime:   localEntry.GetAttributes().GetCrtime(),
+				},
+				RemoteEntry: remoteEntry,
+			}
+			localFiles[remotePath] = localEntry
+		}
+		if shouldCache && shouldCacheToLocal(localEntry) && fileFilter.matches(localEntry) {
+			filesToCache = append(filesToCache, remotePath)
 		}
 	}
 
@@ -260,7 +266,9 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 		}
 
 		// Update metadata for files that exist on remote
+		notUpdated := make(map[string]bool)
 		for _, pathToUpdate := range filesToUpdate {
+			notUpdated[pathToUpdate] = true
 			remoteEntry := remoteFiles[pathToUpdate]
 			localDir, name := util.FullPath(pathToUpdate).DirAndName()
 
@@ -322,6 +330,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 					continue
 				}
 			}
+			delete(notUpdated, pathToUpdate)
 			fmt.Fprintf(writer, "done\n")
 		}
 
@@ -335,6 +344,9 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			var execErrMu sync.Mutex
 
 			for _, pathToCache := range filesToCache {
+				if notUpdated[pathToCache] {
+					continue
+				}
 				wg.Add(1)
 				pathToCacheCopy := pathToCache // Capture for closure
 				limitedConcurrentExecutor.Execute(func() {

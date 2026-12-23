@@ -204,8 +204,8 @@ func TestRemoteCacheSyncsAMount(t *testing.T) {
 		{name: "cached", local: mountedFile("v1", "cached v1"), remoteETag: "v1", want: "v1 [cached v1]"},
 		{name: "not cached yet", local: mountedFile("v1"), remoteETag: "v1", want: "v1 [cached v1]"},
 		{name: "written locally, not uploaded yet", local: mountedFile("v1", "written"), remoteETag: "v1", want: "v1 [written]"},
-		{name: "changed on the remote", local: mountedFile("v1", "cached v1"), remoteETag: "v2", want: "v2 []"},
-		{name: "new on the remote", remoteETag: "v1", want: "v1 []"},
+		{name: "changed on the remote", local: mountedFile("v1", "cached v1"), remoteETag: "v2", want: "v2 [cached v2]"},
+		{name: "new on the remote", remoteETag: "v1", want: "v1 [cached v1]"},
 		{name: "a local file with the name of a remote one", local: localOnly, remoteETag: "v1", want: " [written]"},
 		{name: "gone from the remote", local: mountedFile("v1", "cached v1"), want: "v1 [cached v1]", wantIfDelete: "none"},
 		{name: "a directory with the name of a remote file", local: directory(), remoteETag: "v1", want: "directory"},
@@ -233,6 +233,9 @@ func TestRemoteCacheSyncsAMount(t *testing.T) {
 					want = tc.wantIfDelete
 				}
 				require.Equal(t, want, fake.see("/mnt/sub/f"), output)
+				if strings.Contains(output, "/mnt/sub/f... skipped") {
+					require.NotContains(t, output, "Caching /mnt/sub/f...", output)
+				}
 				require.Equal(t, "v1 [cached v1]", fake.see("/mnt/sub/other"), output)
 				require.Equal(t, "directory", fake.see("/mnt/sub"), output)
 				require.Equal(t, "directory", fake.see("/mnt/empty"), output)
@@ -256,7 +259,7 @@ func TestRemoteCacheSyncsAFile(t *testing.T) {
 		{name: "cached", local: mountedFile("v1", "cached v1"), remoteETag: "v1", want: "v1 [cached v1]"},
 		{name: "not cached yet", local: mountedFile("v1"), remoteETag: "v1", want: "v1 [cached v1]"},
 		{name: "written locally, not uploaded yet", local: mountedFile("v1", "written"), remoteETag: "v1", want: "v1 [written]"},
-		{name: "changed on the remote", local: mountedFile("v1", "cached v1"), remoteETag: "v2", want: "v2 []"},
+		{name: "changed on the remote", local: mountedFile("v1", "cached v1"), remoteETag: "v2", want: "v2 [cached v2]"},
 		{name: "gone from the remote", local: mountedFile("v1", "cached v1"), want: "v1 [cached v1]", wantErr: "remote object not found"},
 		{name: "a local file with the name of a remote one", local: localOnly, remoteETag: "v1", want: " [written]"},
 	} {
@@ -279,6 +282,9 @@ func TestRemoteCacheSyncsAFile(t *testing.T) {
 					require.ErrorContains(t, err, tc.wantErr, output)
 				}
 				require.Equal(t, tc.want, fake.see("/mnt/sub/f"), output)
+				if strings.Contains(output, "/mnt/sub/f... skipped") {
+					require.NotContains(t, output, "Caching /mnt/sub/f...", output)
+				}
 				require.Equal(t, "v1 [cached v1]", fake.see("/mnt/sub/f2"), output)
 				require.NotContains(t, fake.lists, "/mnt/sub/f", output)
 			})
@@ -297,10 +303,11 @@ func TestRemoteCacheOfAFileOnlyTheRemoteHas(t *testing.T) {
 			require.Equal(t, "none", fake.see("/mnt/f2"), output)
 			if dryRun {
 				require.Contains(t, output, "UPDATE: /mnt/f\n")
+				require.Contains(t, output, "CACHE: /mnt/f\n")
 				require.Empty(t, fake.fetches, output)
 				require.Equal(t, "none", fake.see("/mnt/f"), output)
 			} else {
-				require.Equal(t, "v1 []", fake.see("/mnt/f"), output)
+				require.Equal(t, "v1 [cached v1]", fake.see("/mnt/f"), output)
 			}
 		}
 	}
@@ -314,11 +321,12 @@ func TestRemoteCacheOfAPathTheFilerDoesNotKnow(t *testing.T) {
 		require.NoError(t, err, output)
 		if dryRun {
 			require.Contains(t, output, "UPDATE: /mnt/new/f\n")
+			require.Contains(t, output, "CACHE: /mnt/new/f\n")
 			require.Empty(t, fake.fetches, output)
 			continue
 		}
 		require.Contains(t, fake.fetches, "/mnt/new", output)
-		require.Equal(t, "v1 []", fake.see("/mnt/new/f"), output)
+		require.Equal(t, "v1 [cached v1]", fake.see("/mnt/new/f"), output)
 		require.Equal(t, "none", fake.see("/mnt/new2/f"), output)
 	}
 }
