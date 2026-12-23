@@ -63,6 +63,9 @@ type MetaAggregator struct {
 	// peerSharesStore marks followed peers whose store signature matched this
 	// filer's when their subscription last connected. Guarded by peerChansLock.
 	peerSharesStore map[pb.ServerAddress]bool
+	// leftSharedStore marks removed peers that shared this filer's store until
+	// then (RanOnThisStore). Guarded by peerChansLock.
+	leftSharedStore map[pb.ServerAddress]bool
 	// storeShared stays set once any followed peer has shared this store.
 	storeShared atomic.Bool
 	// lowWatermarkTsNs and lowFlushWatermarkTsNs are the last minima signalled
@@ -131,6 +134,7 @@ func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
+		leftSharedStore:        make(map[pb.ServerAddress]bool),
 	}
 	t.peerSubscribeLoop = t.loopSubscribeToOneFiler
 	t.peerLogDirLister = t.readPeerLogDir
@@ -165,6 +169,7 @@ func (ma *MetaAggregator) OnPeerUpdate(update *master_pb.ClusterNodeUpdate, star
 		}
 		stopChan := make(chan struct{})
 		ma.peerChans[address] = stopChan
+		delete(ma.leftSharedStore, address)
 		if address != ma.self {
 			ma.noteRemotePeerArrivalLocked()
 		}
@@ -189,6 +194,9 @@ func (ma *MetaAggregator) removePeerLocked(address pb.ServerAddress) {
 		delete(ma.peerChans, address)
 	}
 	delete(ma.peerUnreachableSinceNs, address)
+	if ma.peerSharesStore[address] {
+		ma.leftSharedStore[address] = true
+	}
 	delete(ma.peerSharesStore, address)
 	// Only mark: dropping the watermarks at once would let subscribers
 	// advance past a flapping peer's unflushed events (see peerRemovedAtNs).
@@ -335,6 +343,15 @@ func (ma *MetaAggregator) SharesStore(peer pb.ServerAddress) bool {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
 	return ma.peerSharesStore[peer]
+}
+
+// RanOnThisStore is SharesStore that keeps its answer for a removed peer. The
+// master removes a filer that crashed at once, while the lock ring names it as
+// a write owner until its cooling-off window ends.
+func (ma *MetaAggregator) RanOnThisStore(peer pb.ServerAddress) bool {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	return ma.peerSharesStore[peer] || ma.leftSharedStore[peer]
 }
 
 // PeerOnOtherStore returns a followed peer not known to run on this filer's

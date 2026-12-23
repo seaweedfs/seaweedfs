@@ -18,6 +18,7 @@ func newTestAggregator() *MetaAggregator {
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
+		leftSharedStore:        make(map[pb.ServerAddress]bool),
 	}
 	ma.peerSubscribeLoop = ma.loopSubscribeToOneFiler
 	return ma
@@ -360,10 +361,22 @@ func TestSharesStoreFollowsTheConnectedSubscription(t *testing.T) {
 	if !ma.SharesStore(shared) || ma.SharesStore(separate) {
 		t.Fatalf("shared=%v separate=%v, want true false", ma.SharesStore(shared), ma.SharesStore(separate))
 	}
+	if !ma.RanOnThisStore(shared) || ma.RanOnThisStore(separate) {
+		t.Fatal("a followed peer must answer as SharesStore does")
+	}
 
 	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(shared), IsAdd: false}, time.Now())
 	ma.notePeerStore(shared, stopShared, true)
 	if ma.SharesStore(shared) {
 		t.Fatal("a removed peer, or its exiting subscription, must not keep the shared mark")
+	}
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(separate), IsAdd: false}, time.Now())
+	if !ma.RanOnThisStore(shared) || ma.RanOnThisStore(separate) {
+		t.Fatal("what was known of a removed peer's store must stay known")
+	}
+
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(shared), IsAdd: true}, time.Now())
+	if ma.SharesStore(shared) || ma.RanOnThisStore(shared) {
+		t.Fatal("a peer that came back must not count as sharing the store before it has connected")
 	}
 }
