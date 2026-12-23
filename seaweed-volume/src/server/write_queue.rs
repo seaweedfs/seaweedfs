@@ -499,6 +499,7 @@ mod tests {
             inflight_upload_bytes: AtomicI64::new(0),
             inflight_download_bytes: AtomicI64::new(0),
             upload_notify: tokio::sync::Notify::new(),
+            upload_intakes: Default::default(),
             download_notify: tokio::sync::Notify::new(),
             data_center: String::new(),
             rack: String::new(),

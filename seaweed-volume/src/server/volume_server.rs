@@ -54,6 +54,7 @@ pub struct VolumeServerState {
     pub inflight_download_bytes: AtomicI64,
     /// Notify waiters when inflight bytes decrease.
     pub upload_notify: tokio::sync::Notify,
+    pub upload_intakes: crate::server::upload_intake::UploadIntakes,
     pub download_notify: tokio::sync::Notify,
     /// Data center name from config.
     pub data_center: String,

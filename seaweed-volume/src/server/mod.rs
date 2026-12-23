@@ -16,6 +16,7 @@ pub mod request_id;
 pub mod server_stats;
 pub mod store_ec;
 pub mod ui;
+pub mod upload_intake;
 pub mod volume_server;
 pub mod write_queue;
 

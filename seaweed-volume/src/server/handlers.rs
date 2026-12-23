@@ -3779,6 +3779,18 @@ pub async fn post_handler(
         bytes: charged,
     });
 
+    // A primary that forwards to replicas writes for as long as its slowest
+    // replica takes, which says nothing about its own append.
+    let expects_continue = headers
+        .get(header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let mut intake =
+        if expects_continue && (is_replicate || (pending.is_some() && local_copies == 1)) {
+            Some(state.upload_intakes.enter(vid).await)
+        } else {
+            None
+        };
+
     let content_type_str = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -4033,6 +4045,10 @@ pub async fn post_handler(
             Err(e) => return body_read_error(e),
         }
     };
+
+    if let Some(intake) = intake.as_mut() {
+        intake.body_read();
+    }
 
     let form_value = |name: &str| {
         query_fields
@@ -7874,6 +7890,7 @@ pub(crate) mod tests {
             inflight_upload_bytes: AtomicI64::new(0),
             inflight_download_bytes: AtomicI64::new(0),
             upload_notify: tokio::sync::Notify::new(),
+            upload_intakes: Default::default(),
             download_notify: tokio::sync::Notify::new(),
             data_center: String::new(),
             rack: String::new(),
@@ -12622,6 +12639,26 @@ pub(crate) mod tests {
                     "{text:?}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_uploads_waiting_for_continue_are_written() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let uploads = (0..6u64).map(|i| {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/1,{:x}{TEST_COOKIE:08x}", 0x7e7a_0c00u64 + i))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::EXPECT, "100-continue")
+                .body(Body::from(vec![i as u8; 64 * 1024]))
+                .unwrap();
+            super::super::volume_server::build_admin_router(state.clone()).oneshot(request)
+        });
+        for response in futures::future::join_all(uploads).await {
+            assert_eq!(response.unwrap().status(), StatusCode::CREATED);
         }
     }
 
