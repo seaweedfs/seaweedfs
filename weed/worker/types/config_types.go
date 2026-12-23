@@ -17,6 +17,8 @@ type WorkerConfig struct {
 	BaseWorkingDir      string                 `json:"base_working_dir,omitempty"`
 	CustomParameters    map[string]interface{} `json:"custom_parameters,omitempty"`
 	GrpcDialOption      grpc.DialOption        `json:"-"` // Not serializable, for runtime use only
+	// StopTimeout caps how long Stop waits for running tasks. 0 keeps 30s.
+	StopTimeout time.Duration `json:"-"`
 }
 
 // MaintenanceConfig represents the configuration for the maintenance system

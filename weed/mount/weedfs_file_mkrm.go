@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -886,8 +887,9 @@ func (wfs *WFS) lockHandleForDelete(inode uint64) (mark func() uint64, unlock fu
 // filer, so the rename replaced nothing of it: its handle keeps its writes,
 // but the name is no longer its own. Its publication is refused, so the
 // writes are reported or retained instead of landing later at a name that
-// was unlinked or whose directory moved since.
-func (wfs *WFS) markHandleReplaced(inode uint64) {
+// was unlinked or whose directory moved since. A handle that already holds the
+// file the rename moved was opened at the name after it.
+func (wfs *WFS) markHandleReplaced(inode uint64, rename meta_cache.EntryInvalidation) {
 	fh, found := wfs.fhMap.FindFileHandle(inode)
 	if !found {
 		return
@@ -898,12 +900,59 @@ func (wfs *WFS) markHandleReplaced(inode uint64) {
 		fh.nameTaken = true
 		return
 	}
+	if fh.holdsFileOf(rename) || fh.holdsHardLink(rename.HardLinkId) {
+		return
+	}
 	if wfs.leaveLastName(fh, fh.baseEntry.Load().GetHardLinkId()) {
 		return
 	}
 	fh.isDeleted = true
 	fh.deleteEpoch++
 	wfs.dropNameLease(fh)
+}
+
+// holdsFileAt reports whether the inode at path has an open handle on the file
+// the event is about.
+func (wfs *WFS) holdsFileAt(path util.FullPath, event meta_cache.EntryInvalidation) bool {
+	inode, found := wfs.inodeToPath.GetInode(path)
+	if !found {
+		return false
+	}
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	return open && fh.holdsFileOf(event)
+}
+
+// dropVacatedName takes a rename's old name off its inode, if that may be the
+// renamed file: fileInode, when nonzero, is the one the rename moved. An open
+// that read the name before it went has a handle on the file by now, which
+// then follows it to the new name. A handle on another file, one that took the
+// old name since, keeps it.
+func (wfs *WFS) dropVacatedName(rename meta_cache.EntryInvalidation, fileInode uint64) bool {
+	inode, found := wfs.inodeToPath.GetInode(rename.Path)
+	if !found || (fileInode != 0 && inode != fileInode) {
+		return false
+	}
+	if fh, open := wfs.fhMap.FindFileHandle(inode); open && !fh.holdsFileOf(rename) {
+		return false
+	}
+	if !wfs.inodeToPath.RemovePathOf(inode, rename.Path) {
+		return false
+	}
+	if fh, open := wfs.fhMap.FindFileHandle(inode); open {
+		fhActiveLock := wfs.fhLockTable.AcquireLock("dropVacatedName", fh.fh, util.ExclusiveLock)
+		fh.entryLock.Lock()
+		holds := fh.holdsFileOf(rename)
+		if holds {
+			wfs.followRename(fh, rename.RenamedTo, rename.TsNs)
+		}
+		fh.entryLock.Unlock()
+		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+		// Opened since the check above, after it read the name.
+		if !holds && wfs.inodeToPath.RestorePathOf(inode, rename.Path) {
+			return false
+		}
+	}
+	return true
 }
 
 // dropNameLease gives up the distributed lock of a handle whose name is gone,

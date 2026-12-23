@@ -289,12 +289,7 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 	// busy source keeps outrunning the backup. The metadata processor fans
 	// events out while serializing same-path and subtree-barrier conflicts,
 	// and the checkpoint only advances on the contiguous processed watermark.
-	concurrency := *backupOption.concurrency
-	if concurrency < 1 || concurrency > 1024 {
-		glog.Warningf("invalid concurrency value %d, using default: %d", concurrency, DefaultConcurrencyLimit)
-		concurrency = DefaultConcurrencyLimit
-	}
-	processor := NewMetadataProcessor(processEventFn, concurrency, startFrom.UnixNano())
+	processor := NewMetadataProcessor(processEventFn, *backupOption.concurrency, startFrom.UnixNano())
 
 	// AddOffsetFunc only checkpoints while events arrive; persist the
 	// completed watermark on a ticker too so work finishing on a quiet

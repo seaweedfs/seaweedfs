@@ -74,3 +74,22 @@ func mustNotBlock(t *testing.T, name string, fn func()) {
 		t.Fatalf("%s blocked after manager loop stopped (goroutine leak)", name)
 	}
 }
+
+func TestStopWaitsForRunningTasksOnlyUntilStopTimeout(t *testing.T) {
+	w, err := NewWorker(&types.WorkerConfig{
+		BaseWorkingDir: t.TempDir(),
+		MaxConcurrent:  2,
+		StopTimeout:    100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	if err := w.setTask(&types.TaskInput{ID: "running"}); err != nil {
+		t.Fatalf("setTask: %v", err)
+	}
+	started := time.Now()
+	mustNotBlock(t, "Stop with a running task", func() { w.Stop() })
+	if elapsed := time.Since(started); elapsed < 100*time.Millisecond {
+		t.Errorf("Stop returned after %s, before the stop timeout", elapsed)
+	}
+}

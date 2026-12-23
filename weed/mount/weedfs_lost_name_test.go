@@ -1035,6 +1035,43 @@ func TestNameFoundGoneAheadOfTheEvent(t *testing.T) {
 	}
 }
 
+// The event of another mount's rename is applied while an open by the old name
+// is under way, and a handle opened since at the new name keeps the file: the
+// open is told to look the name up again and leaves no handle.
+func TestOpenWhileAPeerRenameOntoANameOpenedSinceIsApplied(t *testing.T) {
+	r := newLostNameRun(t)
+	r.fake.mu.Lock()
+	r.fake.records["tmp"].Attributes.FileMode = 0o644
+	r.fake.mu.Unlock()
+	r.cache("tmp")
+	event := r.renameOnFiler("tmp", "final", 77)
+	r.wfs.inodeToPath.Lookup("/final", 1, false, false, 43, true)
+	target, _, _, _ := r.wfs.fhMap.AcquireFileHandle(r.wfs, 43, r.fake.stored("final"), r.fake.stamp, 0)
+	target.RememberPath("/final")
+	t.Cleanup(func() { r.wfs.ReleaseHandle(target.fh) })
+	oldLookup := lookupSupplementaryGroupIDs
+	lookupSupplementaryGroupIDs = func(uint32) ([]string, error) {
+		deliverPeerDelete(t, r.wfs, event)
+		return nil, nil
+	}
+	clearSupplementaryGroupCache()
+	t.Cleanup(func() {
+		lookupSupplementaryGroupIDs = oldLookup
+		clearSupplementaryGroupCache()
+	})
+	header := r.header(1)
+	header.Owner = fuse.Owner{Uid: 2000, Gid: 2000}
+	if code := r.wfs.Open(make(chan struct{}), &fuse.OpenIn{InHeader: header}, &fuse.OpenOut{}); code != staleHandle {
+		t.Fatalf("open: %v, want %v", code, staleHandle)
+	}
+	if _, open := r.wfs.fhMap.FindFileHandle(r.inode); open {
+		t.Fatal("the refused open left a handle")
+	}
+	if got := target.FullPath(); got != "/final" || target.isDeleted {
+		t.Fatalf("the handle at the new name publishes at %q, marked deleted %v", got, target.isDeleted)
+	}
+}
+
 // What was noted goes once it can matter no more.
 func TestLostNamesAreForgotten(t *testing.T) {
 	table := NewInodeToPath("/", 0)

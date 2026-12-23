@@ -411,6 +411,7 @@ Notes:
 var (
 	miniIp                          = cmdMini.Flag.String("ip", util.DetectedHostAddress(), "ip or server name, also used as identifier")
 	miniBindIp                      = cmdMini.Flag.String("ip.bind", "0.0.0.0", "ip address to bind to. If empty, default to same as -ip option.")
+	miniStopTimeout                 = cmdMini.Flag.Duration("stopTimeout", 0, "cap on each wait of a shutdown: for the admin, S3 and worker clients to stop, for the S3 gateway's open requests, for running maintenance tasks, and for the volume server's open requests and their connections. 0 keeps each wait's default")
 	miniTimeout                     = cmdMini.Flag.Int("idleTimeout", 30, "connection idle seconds")
 	miniDataCenter                  = cmdMini.Flag.String("dataCenter", "", "current volume server's data center name")
 	miniRack                        = cmdMini.Flag.String("rack", "", "current volume server's rack name")
@@ -1735,6 +1736,8 @@ func runMini(cmd *Command, args []string) bool {
 	// gRPC graceful-stop at 1s so Ctrl+C returns quickly instead of sitting
 	// on the default 10s waiting for background subscription streams.
 	miniFilerOptions.gracefulStopTimeout = 1 * time.Second
+	miniOptions.v.gracefulStopTimeout = *miniStopTimeout
+	miniS3Options.gracefulStopTimeout = *miniStopTimeout
 
 	// Mirror weed server: fall back to -volume.disk so the filer's default
 	// disk type still tags metadata-log assigns when only -volume.disk is set.
@@ -1761,7 +1764,11 @@ func runMini(cmd *Command, args []string) bool {
 	// registered theirs. Under grace's LIFO firing, this hook runs FIRST on
 	// Ctrl+C so admin/s3/webdav drain before filer/volume/master tear down.
 	grace.OnInterrupt(func() {
-		triggerMiniClientsShutdown(10 * time.Second)
+		clients := 10 * time.Second
+		if *miniStopTimeout > 0 {
+			clients = *miniStopTimeout
+		}
+		triggerMiniClientsShutdown(clients)
 	})
 
 	// Create the requested bucket(s) (if any) before announcing readiness.
@@ -2346,6 +2353,7 @@ func startMiniWorker(workerDir string) {
 		TaskRequestInterval: 5 * time.Second,
 		BaseWorkingDir:      workerDir,
 		GrpcDialOption:      grpcDialOption,
+		StopTimeout:         *miniStopTimeout,
 	}
 
 	// Create worker instance
