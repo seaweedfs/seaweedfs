@@ -1333,15 +1333,6 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 			wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
 		}
 	}
-	// The new name was opened here since the rename, once the filer or the
-	// cache had the file there, under the inode the name had. It keeps it, and
-	// the vacated name no longer leads to the inode it had.
-	if !handled && invalidation.RenamedTo != "" && wfs.holdsFileAt(invalidation.RenamedTo, invalidation) {
-		handled = true
-		if inode, found := wfs.inodeToPath.GetInode(invalidation.Path); found && wfs.inodeToPath.RemovePathOf(inode, invalidation.Path) {
-			detached = true
-		}
-	}
 	if !handled && invalidation.RenamedTo != "" {
 		// Only the file this mount's own rename moved: a later file at the old
 		// name stays. A peer's rename names a file by a number another file
@@ -1350,10 +1341,17 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		if wfs.ownEvent(invalidation) {
 			fileInode = invalidation.FileInode()
 		}
-		// A handle at the target already holds the hard-linked file the
-		// rename moved: a flush or an open here moved it off the source name
-		// before this event, and a lookup may have put another file there.
-		if !wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) {
+		if wfs.holdsFileAt(invalidation.RenamedTo, invalidation) {
+			// The new name was opened here since the rename, once the filer or
+			// the cache had the file there, under the inode the name had. It
+			// keeps it, and the vacated name no longer leads to the inode it had.
+			if inode, found := wfs.inodeToPath.GetInode(invalidation.Path); found && (fileInode == 0 || inode == fileInode) && wfs.inodeToPath.RemovePathOf(inode, invalidation.Path) {
+				detached = true
+			}
+		} else if !wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) {
+			// A handle at the target already holds the hard-linked file the
+			// rename moved: a flush or an open here moved it off the source name
+			// before this event, and a lookup may have put another file there.
 			_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo, fileInode)
 		}
 	} else if !handled && invalidation.Deleted && len(invalidation.LiveHardLinkId) > 0 {

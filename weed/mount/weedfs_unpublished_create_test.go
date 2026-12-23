@@ -216,6 +216,21 @@ func TestPeerRenameOfAHardLinkOntoANameOpenedSince(t *testing.T) {
 	}
 }
 
+// This mount renamed /dir/other over /dir/file, the new name was opened, and a
+// later file was created at /dir/other before the rename's own event: that
+// file keeps its inode.
+func TestOwnRenameOntoANameOpenedSinceKeepsALaterSource(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	moved := wfs.inodeToPath.Lookup("/dir/file", 2, false, false, 43, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, moved, &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Inode: 43, Crtime: 2}}, 0, 0)
+	fh.RememberPath("/dir/file")
+	later := wfs.inodeToPath.Lookup("/dir/other", 3, false, false, 50, true)
+	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/dir/other", RenamedTo: "/dir/file", Inode: 43, Crtime: 2, TsNs: 1500, Signatures: []int32{wfs.signature}})
+	if inode, found := wfs.inodeToPath.GetInode("/dir/other"); !found || inode != later {
+		t.Fatalf("/dir/other goes by inode %d (%v), want the later file's %d", inode, found, later)
+	}
+}
+
 // Control: the file that was there before is destroyed, also when it has the
 // number or the creation time of the renamed one, or when neither has a number
 // and both were created in one second.
