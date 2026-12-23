@@ -157,7 +157,7 @@ func retryAfterSeconds(wait time.Duration) string {
 // target.
 func (p *uploadPace) markUploadQueue(h http.Header, held int64) {
 	if excess := p.excess(held); excess > 0 {
-		h.Set(util_http.UploadQueueExcessHeader, util_http.FormatUploadQueueExcess(excess))
+		h.Set(util_http.ReplicaStateHeader, util_http.FormatReplicaBehind(excess))
 	}
 }
 

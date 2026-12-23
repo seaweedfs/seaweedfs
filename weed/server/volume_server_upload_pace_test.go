@@ -267,7 +267,7 @@ func TestUploadQueueTimeAdmitsAndMarksPrimaryForwards(t *testing.T) {
 
 	require.Equal(t, http.StatusBadRequest, w.Code, "the forward must reach PostHandler")
 	// 1500 held at 100 B/s is 15 s, 5 s beyond the target.
-	require.Equal(t, "5.000", w.Header().Get(util_http.UploadQueueExcessHeader))
+	require.Equal(t, "behind;wait=5.000", w.Header().Get(util_http.ReplicaStateHeader))
 	require.Equal(t, int64(1500), atomic.LoadInt64(&vs.inFlightUploadDataSize))
 }
 
@@ -287,7 +287,7 @@ func TestUploadQueueMarkerMeasuresWhenTheAnswerIsWritten(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, http.StatusCreated, w.Code)
-	require.Equal(t, "2.000", w.Header().Get(util_http.UploadQueueExcessHeader), "marked once, as the answer starts")
+	require.Equal(t, "behind;wait=2.000", w.Header().Get(util_http.ReplicaStateHeader), "marked once, as the answer starts")
 	require.Same(t, w, m.Unwrap())
 }
 
@@ -302,7 +302,7 @@ func TestUploadQueueTimeMarksNothingWithinTheTarget(t *testing.T) {
 
 		vs.handleUploadRequest(w, r)
 
-		require.Empty(t, w.Header().Get(util_http.UploadQueueExcessHeader), name)
+		require.Empty(t, w.Header().Get(util_http.ReplicaStateHeader), name)
 	}
 }
 

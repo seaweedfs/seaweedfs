@@ -41,7 +41,7 @@ func newReplicaQueueTest(t *testing.T, vid needle.VolumeId) *replicaQueueTest {
 		tc.writes.Add(1)
 		time.Sleep(time.Duration(tc.delay.Load()))
 		if v := tc.excess.Load().(string); v != "" {
-			w.Header().Set(util_http.UploadQueueExcessHeader, v)
+			w.Header().Set(util_http.ReplicaStateHeader, v)
 		}
 		tc.answered.Store(time.Now())
 		w.WriteHeader(http.StatusCreated)
@@ -86,7 +86,7 @@ func (tc *replicaQueueTest) fileCount(t *testing.T) uint64 {
 // until the excess has passed since the answer came.
 func TestReplicatedWriteRefusesWritesWhileTheReplicaIsBehind(t *testing.T) {
 	tc := newReplicaQueueTest(t, 31)
-	tc.excess.Store("60.000")
+	tc.excess.Store("behind;wait=60.000")
 	tc.delay.Store(int64(50 * time.Millisecond))
 
 	if err := tc.write(t, 1); err != nil {
