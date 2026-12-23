@@ -3,7 +3,6 @@ package filer
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"reflect"
 	"sync"
 	"testing"
@@ -443,17 +442,13 @@ func conditionHoldsLocked(cond *filer_pb.WriteCondition, current *filer_pb.Entry
 			if current != nil {
 				return false
 			}
-		case filer_pb.WriteCondition_IF_UNMODIFIED_SINCE:
-			if current != nil && current.Attributes != nil && current.Attributes.Mtime > clause.UnixTime {
-				return false
-			}
 		case filer_pb.WriteCondition_IF_ETAG_MATCH:
 			if current == nil {
 				return false
 			}
 			stored := string(current.Extended[s3_constants.ExtETagKey])
-			if stored == "" && current.Attributes != nil {
-				stored = fmt.Sprintf("%x", current.Attributes.Md5)
+			if stored == "" {
+				stored = ETag(current)
 			}
 			matched := false
 			for _, want := range clause.Etags {
@@ -617,35 +612,35 @@ func TestClearBucketLifecycleDayTTLs_KeepsOtherBucketsAndCollections(t *testing.
 	assert.Contains(t, text, "group_mybucket")
 }
 
-// bumpMtime models a writer that landed after unmodifiedSince, so an
-// IF_UNMODIFIED_SINCE precondition built on that timestamp no longer holds.
-func bumpMtime(client *fakeFilerConfClient, unmodifiedSince int64) {
-	client.mu.Lock()
-	defer client.mu.Unlock()
-	e := client.entries[client.key(DirectoryEtcSeaweedFS, FilerConfName)]
-	if e == nil {
-		return
-	}
-	if e.Attributes == nil {
-		e.Attributes = &filer_pb.FuseAttributes{}
-	}
-	e.Attributes.Mtime = unmodifiedSince + 1
-}
-
+// A filer.conf that carries no MD5, inline or in chunks as a mount writes it,
+// is rewritten by a writer that stamps none either, within the same second.
 func TestSaveFilerConfConditionally_RejectsUpdateModifiedConcurrently(t *testing.T) {
-	client := newFakeFilerConfClient()
-	putFilerConf(t, client, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/a/", Collection: "a", Ttl: "7d"})
+	for name, rewrite := range map[string]func(e *filer_pb.Entry){
+		"inline": func(e *filer_pb.Entry) { e.Content = []byte(`{"locations":[{"locationPrefix":"/buckets/b/"}]}`) },
+		"chunks": func(e *filer_pb.Entry) {
+			e.Content = nil
+			e.Chunks = []*filer_pb.FileChunk{{FileId: "3,02", Size: 9, ETag: "zjvRnyRh+nfz7D9S4xGl1w=="}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newFakeFilerConfClient()
+			putFilerConf(t, client, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/a/", Collection: "a", Ttl: "7d"})
+			stored := client.entries[client.key(DirectoryEtcSeaweedFS, FilerConfName)]
+			if name == "chunks" {
+				stored.Content = nil
+				stored.Chunks = []*filer_pb.FileChunk{{FileId: "3,01", Size: 9, ETag: "XUFAKrxLKna5cZ2REBfFkg=="}}
+			}
+			snap := &filerConfSnapshot{fc: NewFilerConf(), entry: cloneFakeEntry(stored)}
+			require.Empty(t, snap.entry.Attributes.Md5)
 
-	snap, err := readFilerConfSnapshot(context.Background(), client, nil)
-	require.NoError(t, err)
-	require.NotNil(t, snap.entry)
-	require.Empty(t, snap.entry.Attributes.Md5, "test setup should model a pre-existing filer.conf with no stamped Md5")
+			rewrite(stored)
 
-	// Someone else writes filer.conf after our read but before our write.
-	bumpMtime(client, snap.entry.Attributes.Mtime)
-
-	err = saveFilerConfConditionally(context.Background(), client, snap)
-	assert.Error(t, err, "expected a concurrent modification to fail the conditional write")
+			require.NoError(t, snap.fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mine/", Collection: "mine"}))
+			err := saveFilerConfConditionally(context.Background(), client, snap)
+			assert.Error(t, err, "expected a concurrent modification to fail the conditional write")
+			assert.NotContains(t, readFilerConfText(client), "/buckets/mine/")
+		})
+	}
 }
 
 // TestSaveFilerConfConditionally_ExactContentCheckRejectsConcurrentModification

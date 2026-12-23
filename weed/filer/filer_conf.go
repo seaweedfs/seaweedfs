@@ -487,11 +487,10 @@ func readFilerConfSnapshot(ctx context.Context, client filer_pb.SeaweedFilerClie
 // filer evaluates the condition under its per-path lock, so a racing writer
 // fails the precondition instead of silently losing its change.
 //
-// The condition is an exact content check (IF_ETAG_MATCH against the MD5
-// every writer stamps, see SaveInsideFiler), which mtime's one-second
-// resolution cannot match. A filer.conf written before that stamp existed
-// carries no hash, so that one write falls back to IF_UNMODIFIED_SINCE and
-// self-heals from the next write on.
+// The condition is an exact content check: IF_ETAG_MATCH against the ETag the
+// filer itself names the entry by, which mtime's one-second resolution cannot
+// match. That ETag is there without a stamped MD5 too, as for a filer.conf a
+// mount wrote in chunks.
 func saveFilerConfConditionally(ctx context.Context, client filer_pb.SeaweedFilerClient, snap *filerConfSnapshot) error {
 	var buf bytes.Buffer
 	if err := snap.fc.ToText(&buf); err != nil {
@@ -529,19 +528,12 @@ func saveFilerConfConditionally(ctx context.Context, client filer_pb.SeaweedFile
 	// The filer compares the S3 ETag ahead of the MD5, and a mount or SFTP leaves
 	// one when it resizes the file without writing it (ResetResizedDigest).
 	etag := string(entry.Extended[s3_constants.ExtETagKey])
-	if etag == "" && len(entry.GetAttributes().GetMd5()) > 0 {
-		etag = fmt.Sprintf("%x", entry.Attributes.Md5)
+	if etag == "" {
+		etag = ETag(entry)
 	}
-	var condition *filer_pb.WriteCondition
-	if etag != "" {
-		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-			{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{etag}},
-		}}
-	} else {
-		condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-			{Kind: filer_pb.WriteCondition_IF_UNMODIFIED_SINCE, UnixTime: entry.GetAttributes().GetMtime()},
-		}}
-	}
+	condition := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+		{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{etag}},
+	}}
 
 	if !setInlineContent(entry, content, contentMd5) {
 		return nil

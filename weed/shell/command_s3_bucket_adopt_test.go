@@ -96,9 +96,8 @@ func (s *bucketAdoptTestFilerServer) UpdateEntry(_ context.Context, req *filer_p
 		run()
 	}
 	for _, clause := range req.GetCondition().GetClauses() {
-		current := s.entries[util.NewFullPath(req.Directory, req.Entry.Name)].GetAttributes()
-		if clause.Kind == filer_pb.WriteCondition_IF_ETAG_MATCH && clause.Etags[0] != fmt.Sprintf("%x", current.GetMd5()) ||
-			clause.Kind == filer_pb.WriteCondition_IF_UNMODIFIED_SINCE && current.GetMtime() > clause.UnixTime {
+		current := s.entries[util.NewFullPath(req.Directory, req.Entry.Name)]
+		if clause.Kind == filer_pb.WriteCondition_IF_ETAG_MATCH && (current == nil || clause.Etags[0] != filer.ETag(current)) {
 			return nil, status.Error(codes.FailedPrecondition, "precondition failed")
 		}
 	}
