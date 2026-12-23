@@ -120,8 +120,10 @@ type FileHandle struct {
 	// Acquired in AcquireHandle, released in ReleaseHandle.
 	dlmLock *cluster.LiveLock
 
-	// remoteInstallMu serializes downloadRemoteEntry's install, which holds
-	// only the handle's shared lock and so races a second concurrent read.
+	// remoteInstallMu keeps a remote install from splitting an upload's
+	// append to the entry and its chunk group. An invalidate can
+	// destroy dirty pages under entryLock, so uploads holding attachLock
+	// must not acquire entryLock.
 	remoteInstallMu sync.Mutex
 
 	// for debugging
