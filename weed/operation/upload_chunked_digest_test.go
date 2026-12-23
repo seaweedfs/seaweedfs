@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"slices"
+	"sync"
 	"testing"
 )
 
@@ -77,6 +78,7 @@ func TestUploadChunksReuseBodyMd5(t *testing.T) {
 		{size: 1500, reuse: false},
 	} {
 		payload := bytes.Repeat([]byte{'x'}, c.size)
+		var mu sync.Mutex
 		var md5s []string
 		_, err := uploadReaderInChunks(context.Background(), bytes.NewReader(payload), &ChunkedUploadOption{
 			ChunkSize: 1024,
@@ -85,7 +87,9 @@ func TestUploadChunksReuseBodyMd5(t *testing.T) {
 				return nil, &AssignResult{Fid: "3,01637037d6", Url: "unused"}, nil
 			},
 			UploadFunc: func(_ context.Context, data []byte, opt *UploadOption) (*UploadResult, error) {
+				mu.Lock()
 				md5s = append(md5s, opt.Md5)
+				mu.Unlock()
 				return &UploadResult{Size: uint32(len(data)), ContentMd5: opt.Md5}, nil
 			},
 		}, func([]byte, *UploadOption) (*preparedUpload, error) {
