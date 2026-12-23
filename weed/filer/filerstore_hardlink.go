@@ -435,6 +435,12 @@ func (fsw *FilerStoreWrapper) setHardLink(ctx context.Context, entry *Entry) err
 	return fsw.KvPut(ctx, key, newBlob)
 }
 
+// errHardLinkUnread reports that the store failed to read a hard link record.
+// The row of a name keeps the file as this name last wrote it. It answers for a
+// record that is gone or damaged, not for one that was not read: the file may
+// have moved on through another name.
+var errHardLinkUnread = errors.New("read the hard link record")
+
 func (fsw *FilerStoreWrapper) maybeReadHardLink(ctx context.Context, entry *Entry) error {
 	if len(entry.HardLinkId) == 0 {
 		return nil
@@ -449,6 +455,7 @@ func (fsw *FilerStoreWrapper) maybeReadHardLink(ctx context.Context, entry *Entr
 			glog.V(4).InfofCtx(ctx, "maybeReadHardLink %s HardLinkId %x: not found", entry.FullPath, entry.HardLinkId)
 		} else {
 			glog.ErrorfCtx(ctx, "read %s HardLinkId %x: %v", entry.FullPath, entry.HardLinkId, err)
+			err = fmt.Errorf("%w of %s: %w", errHardLinkUnread, entry.FullPath, err)
 		}
 		return err
 	}
@@ -531,7 +538,10 @@ func (l *hardLinkListing) release() (bool, error) {
 		if len(entry.HardLinkId) != 0 {
 			if batchErr != nil {
 				// one at a time
-				l.fsw.maybeReadHardLink(l.ctx, entry)
+				if err := l.fsw.maybeReadHardLink(l.ctx, entry); errors.Is(err, errHardLinkUnread) {
+					l.ended = true
+					return false, err
+				}
 			} else if record, found := records[string(entry.HardLinkId)]; found {
 				if err := entry.DecodeAttributesAndChunks(record); err != nil {
 					glog.ErrorfCtx(l.ctx, "decode %s HardLinkId %x: %v", entry.FullPath, entry.HardLinkId, err)

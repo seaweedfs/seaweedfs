@@ -329,7 +329,12 @@ func (fsw *FilerStoreWrapper) FindEntry(ctx context.Context, fp util.FullPath) (
 		return nil, err
 	}
 
-	fsw.maybeReadHardLink(ctx, entry)
+	// The delete of a renamed file's old name takes nothing off the record, so
+	// the row will do. The new name is stored by then: refused, the delete would
+	// leave both, and the file counts them as one.
+	if linkErr := fsw.maybeReadHardLink(ctx, entry); errors.Is(linkErr, errHardLinkUnread) && ctx.Value("OP") != "MV" {
+		return nil, linkErr
+	}
 
 	filer_pb.AfterEntryDeserialization(entry.GetChunks())
 	return
@@ -401,6 +406,10 @@ func (fsw *FilerStoreWrapper) DeleteFolderChildren(ctx context.Context, fp util.
 	return actualStore.DeleteFolderChildren(ctx, fp)
 }
 
+// listNamesKey marks a listing whose caller reads only the names, so the hard
+// link records of its entries are not read.
+type listNamesKey struct{}
+
 func (fsw *FilerStoreWrapper) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc ListEachEntryFunc) (lastFileName string, err error) {
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(dirPath + "/")
@@ -409,6 +418,9 @@ func (fsw *FilerStoreWrapper) ListDirectoryEntries(ctx context.Context, dirPath 
 	defer func() {
 		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "list").Observe(time.Since(start).Seconds())
 	}()
+	if ctx.Value(listNamesKey{}) != nil {
+		return actualStore.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, eachEntryFunc)
+	}
 
 	listing := fsw.newHardLinkListing(ctx, eachEntryFunc)
 	defer func() {

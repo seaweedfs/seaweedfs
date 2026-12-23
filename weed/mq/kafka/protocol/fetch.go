@@ -16,6 +16,24 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// recordBatchesWithin returns the leading whole record batches that fit in budget bytes. Like a Kafka
+// broker, it keeps the first batch of the first partition with data whatever its size, so a consumer
+// can always make progress.
+func recordBatchesWithin(batches []byte, budget int, first bool) []byte {
+	if len(batches) <= budget {
+		return batches
+	}
+	end := 0
+	for end+12 <= len(batches) {
+		next := end + 12 + int(binary.BigEndian.Uint32(batches[end+8:end+12]))
+		if next > len(batches) || (next > budget && !(first && end == 0)) {
+			break
+		}
+		end = next
+	}
+	return batches[:end]
+}
+
 // partitionFetchResult holds the result of fetching from a single partition
 type partitionFetchResult struct {
 	recordBatch   []byte
@@ -362,8 +380,10 @@ done:
 				response = append(response, 0, 0, 0, 0)
 			}
 
-			// Use the pre-fetched record batch
 			recordBatch := result.recordBatch
+			if fetchRequest.MaxBytes > 0 {
+				recordBatch = recordBatchesWithin(recordBatch, int(fetchRequest.MaxBytes)-totalAppendedRecordBytes, totalAppendedRecordBytes == 0)
+			}
 
 			// Records size - flexible versions (v12+) use compact format: varint(size+1)
 			if isFlexible {

@@ -28,8 +28,28 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 )
+
+// maxRequestSize bounds one Kafka request, like socket.request.max.bytes, whose default it is.
+const maxRequestSize = 100 << 20
+
+// readRequest grows the buffer as the bytes arrive, so a size header alone cannot reserve maxRequestSize.
+func readRequest(r io.Reader, size int) ([]byte, error) {
+	buf := make([]byte, 0, min(size, 1<<20))
+	for {
+		n, err := io.ReadFull(r, buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			return nil, err
+		}
+		if len(buf) == size {
+			return buf, nil
+		}
+		grown := make([]byte, len(buf), min(size, 2*cap(buf)))
+		copy(grown, buf)
+		buf = grown
+	}
+}
 
 // GetAdvertisedAddress returns the host:port that should be advertised to clients
 // This handles the Docker networking issue where internal IPs aren't reachable by external clients
@@ -572,7 +592,8 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 
 	// Track consecutive read timeouts to detect stale/CLOSE_WAIT connections
 	consecutiveTimeouts := 0
-	const maxConsecutiveTimeouts = 3 // Give up after 3 timeouts in a row
+	// Kafka's default for connections.max.idle.ms. Clients report a connection closed earlier as a lost broker.
+	maxConsecutiveTimeouts := int(10 * time.Minute / timeoutConfig.ReadTimeout)
 
 	// Separate control plane from data plane
 	// Control plane: Metadata, Heartbeat, JoinGroup, etc. (must be fast, never block)
@@ -876,7 +897,7 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 
 		// Successfully read the message size
 		size := binary.BigEndian.Uint32(sizeBytes[:])
-		if size == 0 || size > 1024*1024 { // 1MB limit
+		if size == 0 || size > maxRequestSize {
 			// Use standardized error for message size limit
 			// Send error response for message too large
 			errorResponse := BuildErrorResponse(0, ErrorCodeMessageTooLarge) // correlation ID 0 since we can't parse it yet
@@ -889,21 +910,11 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 		if err := conn.SetReadDeadline(time.Now().Add(timeoutConfig.ReadTimeout)); err != nil {
 		}
 
-		// Read the message into a pooled buffer, then copy to owned memory
-		// and return the pool buffer immediately.  The previous code used
-		// defer mem.Free which accumulated one deferred free per iteration,
-		// leaking pool buffers for the connection lifetime and risking
-		// use-after-free when the defers ran before processing goroutines
-		// finished draining.
-		poolBuf := mem.Allocate(int(size))
-		if _, err := io.ReadFull(r, poolBuf); err != nil {
-			mem.Free(poolBuf)
+		messageBuf, err := readRequest(r, int(size))
+		if err != nil {
 			_ = HandleTimeoutError(err, "read") // errorCode
 			return fmt.Errorf("read message: %w", err)
 		}
-		messageBuf := make([]byte, int(size))
-		copy(messageBuf, poolBuf)
-		mem.Free(poolBuf)
 
 		// Parse at least the basic header to get API key and correlation ID
 		if len(messageBuf) < 8 {
@@ -2453,20 +2464,14 @@ func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, requestBody []byt
 func (h *Handler) handleCreateTopicsV2Plus(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
 	offset := 0
 
-	// ADMIN CLIENT COMPATIBILITY FIX:
-	// AdminClient's CreateTopics v5 request DOES start with top-level tagged fields (usually empty)
-	// Parse them first, then the topics compact array
-
-	// Parse top-level tagged fields first (usually 0x00 for empty)
-	_, consumed, err := DecodeTaggedFields(requestBody[offset:])
-	if err != nil {
-		// Don't fail - AdminClient might not always include tagged fields properly
-		// Just log and continue with topics parsing
-	} else {
-		offset += consumed
+	// The request header's empty tagged fields may still be in front of the body as one zero
+	// byte, which cannot start the topics array. Anything else is the topic count: parsing it
+	// as tagged fields succeeds by chance once enough topics follow.
+	if len(requestBody) > 0 && requestBody[0] == 0 {
+		offset++
 	}
 
-	// Topics (compact array) - Now correctly positioned after tagged fields
+	// Topics (compact array)
 	topicsCount, consumed, err := DecodeCompactArrayLength(requestBody[offset:])
 	if err != nil {
 		return nil, fmt.Errorf("CreateTopics v%d: decode topics compact array: %w", apiVersion, err)
