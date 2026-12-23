@@ -83,12 +83,21 @@ func TestBucketSizeMetricsTickWithoutLockDropsGauges(t *testing.T) {
 }
 
 // What somebody else changes while the quotas are enforced must hold: a path rule
-// they save stays in filer.conf, and a bucket whose quota they remove, too early
-// to find the read-only flag, does not stay read-only.
+// they save stays in filer.conf, a bucket whose quota they remove, too early
+// to find the read-only flag, does not stay read-only, and one they lock
+// themselves after removing its quota stays locked.
 func TestEnforceBucketQuotasKeepsChangesMadeMeanwhile(t *testing.T) {
 	t.Cleanup(stats.ResetBucketSizeMetrics)
 	const confKey, bucketKey = filer.DirectoryEtcSeaweedFS + "/" + filer.FilerConfName, "/buckets/full"
-	for _, removeQuota := range []bool{false, true} {
+	for _, tc := range []struct {
+		name                       string
+		removeQuota, lockMeanwhile bool
+		wantReadOnly               bool
+	}{
+		{name: "quota kept", wantReadOnly: true},
+		{name: "quota removed", removeQuota: true},
+		{name: "quota removed and bucket locked", removeQuota: true, lockMeanwhile: true, wantReadOnly: true},
+	} {
 		f := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{bucketKey: {Name: "full", IsDirectory: true, Quota: 1000}}}
 		conf := func() *filer.FilerConf {
 			fc := filer.NewFilerConf()
@@ -108,8 +117,11 @@ func TestEnforceBucketQuotasKeepsChangesMadeMeanwhile(t *testing.T) {
 			f.beforeUpdate = nil
 			fc := conf()
 			require.NoError(t, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/meanwhile/", Ttl: "1d"}))
+			if tc.lockMeanwhile {
+				require.NoError(t, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/full/", ReadOnly: true}))
+			}
 			save(fc)
-			if removeQuota {
+			if tc.removeQuota {
 				f.entries[bucketKey].Quota = 0
 			}
 		}
@@ -117,7 +129,7 @@ func TestEnforceBucketQuotasKeepsChangesMadeMeanwhile(t *testing.T) {
 		s3a := newHeadBucketTestServer(t, f)
 		s3a.enforceBucketQuotas(context.Background(), []*filer_pb.Entry{{Name: "full", Quota: 1000}}, map[string]*CollectionInfo{"full": {Size: 2000}})
 
-		require.Equal(t, !removeQuota, conf().MatchStorageRule("/buckets/full/").ReadOnly, "quota removed: %v", removeQuota)
+		require.Equal(t, tc.wantReadOnly, conf().MatchStorageRule("/buckets/full/").ReadOnly, tc.name)
 		require.Equal(t, "1d", conf().MatchStorageRule("/meanwhile/").Ttl)
 	}
 }

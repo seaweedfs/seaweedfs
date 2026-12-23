@@ -1,14 +1,17 @@
 package shell
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -79,4 +82,32 @@ func TestS3BucketQuotaEnforceUnlocksBucketWithoutQuota(t *testing.T) {
 	require.NoError(t, (&commandS3BucketQuotaEnforce{}).Do([]string{"-apply"}, commandEnv, &out))
 	assert.False(t, s.savedConf().MatchStorageRule("/buckets/taken/").ReadOnly)
 	assert.Contains(t, out.String(), "bucket taken is writable again")
+}
+
+// The quota is removed and the bucket then locked by hand while the quota is
+// enforced: the lock is not enforcement's to lift.
+func TestS3BucketQuotaEnforceKeepsBucketLockedMeanwhile(t *testing.T) {
+	master := &volumeListTestMaster{volumes: []*master_pb.VolumeInformationMessage{{Id: 1, Collection: "taken", Size: 2000}}}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	masterEnv, cancel := discoveryEnv(master.leader, 10*time.Second)
+	defer cancel()
+	s := newBucketAdoptTestFilerServer(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/old/", Ttl: "7d"})
+	s.put("/buckets", &filer_pb.Entry{Name: "taken", IsDirectory: true, Quota: 1000})
+	s.beforeSave = func() {
+		s.put("/buckets", &filer_pb.Entry{Name: "taken", IsDirectory: true})
+		fc := s.savedConf()
+		require.NoError(t, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/taken/", ReadOnly: true}))
+		var buf bytes.Buffer
+		require.NoError(t, fc.ToText(&buf))
+		s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{Name: filer.FilerConfName, Content: buf.Bytes(), Attributes: &filer_pb.FuseAttributes{Md5: util.Md5(buf.Bytes())}})
+	}
+	commandEnv, cleanup := newFsTestCommandEnv(t, s)
+	defer cleanup()
+	commandEnv.MasterClient = masterEnv.MasterClient
+	commandEnv.option.FilerGroup = new(string)
+
+	var out strings.Builder
+	require.NoError(t, (&commandS3BucketQuotaEnforce{}).Do([]string{"-apply"}, commandEnv, &out))
+	assert.True(t, s.savedConf().MatchStorageRule("/buckets/taken/").ReadOnly)
+	assert.NotContains(t, out.String(), "writable again")
 }
