@@ -404,6 +404,48 @@ func TestLoginNegotiator_CHAP_BadResponseRejected(t *testing.T) {
 	}
 }
 
+// A security stage that did not verify a CHAP answer does not open the
+// operational stage.
+func TestLoginNegotiator_CHAP_LoginOpBeforeAnswerRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		security [][2]string // one security request for each key and value
+	}{
+		{"no method offered", [][2]string{{"SessionType", "Normal"}}},
+		{"method agreed", [][2]string{{"AuthMethod", "CHAP"}}},
+		{"challenge sent", [][2]string{{"AuthMethod", "CHAP"}, {"CHAP_A", "5"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := iscsi.DefaultNegotiableConfig()
+			cfg.CHAP = iscsi.CHAPConfig{Username: "user1", Secret: "secret1"}
+			neg := iscsi.NewLoginNegotiator(cfg)
+			resolver := &fakeResolver{names: map[string]bool{"iqn.example:t1": true}}
+
+			for _, kv := range tc.security {
+				params := iscsi.NewParams()
+				params.Set("InitiatorName", "iqn.example.host:1")
+				params.Set("TargetName", "iqn.example:t1")
+				params.Set(kv[0], kv[1])
+				resp := neg.HandleLoginPDU(mkLoginReq(iscsi.StageSecurityNeg, iscsi.StageSecurityNeg, false, params), resolver)
+				if resp.LoginStatusClass() != iscsi.LoginStatusSuccess {
+					t.Fatalf("%s=%s: status=0x%02x detail=0x%02x want Success",
+						kv[0], kv[1], resp.LoginStatusClass(), resp.LoginStatusDetail())
+				}
+			}
+
+			resp := neg.HandleLoginPDU(mkLoginReq(iscsi.StageLoginOp, iscsi.StageFullFeature, true, nil), resolver)
+			if resp.LoginStatusClass() != iscsi.LoginStatusInitiatorErr ||
+				resp.LoginStatusDetail() != iscsi.LoginDetailAuthFailed {
+				t.Errorf("status=0x%02x detail=0x%02x want InitiatorErr/AuthFailed",
+					resp.LoginStatusClass(), resp.LoginStatusDetail())
+			}
+			if neg.Done() {
+				t.Error("the login is complete without a CHAP answer")
+			}
+		})
+	}
+}
+
 // Discovery sessions skip the TargetName resolver check.
 func TestLoginNegotiator_DiscoverySession_NoTargetCheck(t *testing.T) {
 	neg := iscsi.NewLoginNegotiator(iscsi.DefaultNegotiableConfig())
