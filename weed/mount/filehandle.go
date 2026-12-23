@@ -638,10 +638,11 @@ func (fh *FileHandle) holdsAnotherFileThan(inv meta_cache.EntryInvalidation) boo
 }
 
 // holdsLaterFileThan reports whether the event is about an earlier file of
-// the name than the one the handle holds: another file, created before it.
+// the name than the one the handle holds: another file, created before it or
+// within its second.
 func (fh *FileHandle) holdsLaterFileThan(inv meta_cache.EntryInvalidation) bool {
 	heldInode, heldCrtime, heldLink := fh.fileIdentity()
-	return inv.Crtime != 0 && anotherFile(inv, heldInode, heldLink) && inv.Crtime < heldCrtime
+	return inv.Crtime != 0 && anotherFile(inv, heldInode, heldLink) && inv.Crtime <= heldCrtime
 }
 
 // anotherFile reports whether the event is about another file than the held
