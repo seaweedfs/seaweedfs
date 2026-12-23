@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"google.golang.org/grpc/codes"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -46,10 +48,11 @@ func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntry
 // reach the entry's write owner. The filer answers so until the lock ring has
 // given the entry another owner, some seconds later, which the retries of the
 // unary call wait out. An error without a status is no answer of the filer: a
-// reply lost near the token's expiry must not be sent again (lostReply).
+// reply lost near the token's expiry must not be sent again (lostReply). Any
+// other status is a refusal, whatever words its message has.
 func writeOwnerDown(err error) bool {
-	_, answered := util.ServerStatus(err)
-	return answered && isRetryableFilerCall(err)
+	st, answered := util.ServerStatus(err)
+	return answered && (st.Code() == codes.Unavailable || st.Code() == codes.Canceled) && isRetryableFilerCall(err)
 }
 
 // streamUpdateEntry routes an UpdateEntryRequest through the streaming mux

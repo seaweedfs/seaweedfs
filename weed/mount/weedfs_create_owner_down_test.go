@@ -84,7 +84,7 @@ func TestCreateIsSentAgainWhenItsWriteOwnerIsDown(t *testing.T) {
 // second send is refused over the create's own entry, which is no EEXIST.
 func TestCreateItsWriteOwnerStoredBeforeItWentDownSucceeds(t *testing.T) {
 	gone := status.Error(codes.Unavailable, "error reading from server: EOF")
-	for _, tc := range createKinds[:2] {
+	for _, tc := range createKinds {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs, fake, _ := ownerDownMount(t, gone, true)
 			if st := tc.call(wfs, "out"); st != fuse.OK {
@@ -97,11 +97,12 @@ func TestCreateItsWriteOwnerStoredBeforeItWentDownSucceeds(t *testing.T) {
 	}
 }
 
-// A refusal over the stream is the filer's answer and stays final.
+// A refusal over the stream is the filer's answer and stays final, also when
+// its message names a path with a word that a connection failure has.
 func TestCreateRefusedOnTheStreamIsNotSentAgain(t *testing.T) {
 	for _, tc := range createKinds {
 		t.Run(tc.name, func(t *testing.T) {
-			wfs, fake, streamed := ownerDownMount(t, status.Error(codes.PermissionDenied, "not for this mount"), false)
+			wfs, fake, streamed := ownerDownMount(t, status.Error(codes.PermissionDenied, "not for this mount: /transport/out"), false)
 			if st := tc.call(wfs, "out"); st == fuse.OK {
 				t.Fatalf("%s succeeded", tc.name)
 			}
