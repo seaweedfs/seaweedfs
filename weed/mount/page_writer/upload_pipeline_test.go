@@ -42,7 +42,7 @@ func TestUploadPipelineWithoutWriterLimit(t *testing.T) {
 		n, _ := io.Copy(io.Discard, reader)
 		saved.Add(n)
 	}
-	up := NewUploadPipeline(nil, chunkSize, save, chunks, t.TempDir(), nil)
+	up := NewUploadPipeline(nil, chunkSize, save, 0, t.TempDir(), nil)
 	defer up.Shutdown()
 
 	for i := int64(0); i < chunks; i++ {
