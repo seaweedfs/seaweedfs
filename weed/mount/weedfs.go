@@ -1208,6 +1208,14 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 		glog.Warningf("lookupEntry GetEntry %s: %v", fullpath, err)
 		return nil, entryVersion{}, fuse.EIO
 	}
+	// The filer reads its store, which is ahead of the events applied here, so
+	// the cache must not answer the next lookup with an older entry than this
+	// one. It takes the answer with the filer's ids, as it holds every entry,
+	// and hands back what it has when that is at least as new.
+	if current, currentVersionTsNs := wfs.metaCache.CacheLookupAnswer(ctx, dirPath, entry); current != nil {
+		glog.V(4).Infof("lookupEntry %s: the cache is at least as new as the filer's answer", fullpath)
+		return current, entryVersion{tsNs: currentVersionTsNs}, fuse.OK
+	}
 	if entry != nil && entry.Attributes != nil && wfs.option.UidGidMapper != nil {
 		entry.Attributes.Uid, entry.Attributes.Gid = wfs.option.UidGidMapper.FilerToLocal(entry.Attributes.Uid, entry.Attributes.Gid)
 	}
