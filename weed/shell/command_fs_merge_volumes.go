@@ -621,16 +621,33 @@ func (c *commandFsMergeVolumes) addReplica(server pb.ServerAddress, volume *mast
 
 // markSourcesReadonly keeps new writes out of the volumes being emptied. The
 // mark still takes the deletes of the moved needles, and is persisted so a
-// restarted volume server does not take writes again.
+// restarted volume server does not take writes again. If a replica cannot be
+// marked, the replicas marked so far are made writable again.
 func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOption, writer io.Writer, plan *mergePlan) error {
+	mark := func(vid needle.VolumeId, server pb.ServerAddress, writable bool) error {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		return markVolumeState(ctx, grpcDialOption, vid, server, writable, true, true)
+	}
+	type markedReplica struct {
+		vid    needle.VolumeId
+		server pb.ServerAddress
+	}
+	var marked []markedReplica
 	for src := range plan.targets {
 		for _, r := range c.replicas[src] {
 			if r.readOnly {
 				continue
 			}
-			if err := markVolumeState(context.Background(), grpcDialOption, src, r.server, false, true, true); err != nil {
+			if err := mark(src, r.server, false); err != nil {
+				for _, m := range marked {
+					if wErr := mark(m.vid, m.server, true); wErr != nil {
+						fmt.Fprintf(writer, "volume %d on %s stays readonly: %v\n", m.vid, m.server, wErr)
+					}
+				}
 				return fmt.Errorf("mark volume %d readonly on %s: %w", src, r.server, err)
 			}
+			marked = append(marked, markedReplica{src, r.server})
 			fmt.Fprintf(writer, "volume %d on %s marked readonly (can delete)\n", src, r.server)
 		}
 	}

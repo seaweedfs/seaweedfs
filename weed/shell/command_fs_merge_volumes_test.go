@@ -718,9 +718,17 @@ func TestCreateMergePlan_ReadonlyCanDeleteSource(t *testing.T) {
 
 type mergeMarkVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
-	fail string
-	mu   sync.Mutex
-	got  []*volume_server_pb.VolumeMarkReadonlyRequest
+	fail     string
+	mu       sync.Mutex
+	got      []*volume_server_pb.VolumeMarkReadonlyRequest
+	writable []uint32
+}
+
+func (s *mergeMarkVolumeServer) VolumeMarkWritable(_ context.Context, req *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writable = append(s.writable, req.VolumeId)
+	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
 }
 
 func (s *mergeMarkVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
@@ -766,9 +774,12 @@ func TestMarkSourcesReadonly(t *testing.T) {
 		t.Fatalf("expected two marked lines, got %q", out.String())
 	}
 
-	failing := &mergeMarkVolumeServer{fail: "disk gone"}
-	c.replicas[7] = []vidReplica{{server: addr(failing)}}
+	healthy, failing := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{fail: "disk gone"}
+	c.replicas[7] = []vidReplica{{server: addr(healthy)}, {server: addr(failing)}}
 	if err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), "mark volume 7 readonly") {
 		t.Fatalf("expected the mark failure, got %v", err)
+	}
+	if len(healthy.got) != 1 || !slices.Equal(healthy.writable, []uint32{7}) {
+		t.Fatalf("expected the marked replica made writable again, got marks %v writable %v", healthy.got, healthy.writable)
 	}
 }
