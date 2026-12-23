@@ -63,9 +63,9 @@ func recordJobStatus(
 		if err := requireUnclaimedRecord(entry, ""); err != nil {
 			return err
 		}
-		// a table dropped or renamed while its job ran leaves a directory that
-		// is no record, and an attribute on it would keep its name taken
-		if _, ok := entry.Extended[s3tables.ExtendedKeyMetadata]; !ok {
+		// a table dropped or renamed while its job ran leaves no table at the
+		// name: a directory an attribute would keep taken, or a view since
+		if _, ok := entry.Extended[s3tables.ExtendedKeyMetadata]; !ok || s3tables.EntryType(entry.Extended) == s3tables.EntryTypeView {
 			return filer_pb.ErrNotFound
 		}
 		// or another table has been created at the name since

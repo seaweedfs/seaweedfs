@@ -374,6 +374,27 @@ func TestJobStatusStaysOffATableThatTookTheName(t *testing.T) {
 	}
 }
 
+// A view that takes a dropped table's name keeps no table UUID, and gets no
+// status of the table's job.
+func TestJobStatusStaysOffAViewThatTookTheName(t *testing.T) {
+	f := newClaimFixture(t)
+	state, err := loadCurrentMetadata(t.Context(), f.fs.Client, claimTestBucket, "ns/t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.delete("t"); err != nil {
+		t.Fatalf("DeleteTable: %v", err)
+	}
+	if err := f.catalog("CreateView", &s3tables.CreateViewRequest{TableBucketARN: f.arn, Namespace: []string{"ns"}, Name: "t",
+		MetadataLocation: "s3://" + claimTestBucket + "/ns/t/metadata/v1.metadata.json"}); err != nil {
+		t.Fatalf("CreateView: %v", err)
+	}
+	recordJobStatus(t.Context(), f.fs.Client, claimTestBucket, "ns/t", state.Metadata.TableUUID().String(), buildJobStatus(map[string]error{"compact": nil}, time.Now()))
+	if status := f.attributes("t")[s3tables.ExtendedKeyMaintenanceStatus]; len(status) > 0 {
+		t.Errorf("job status on the view: %q", status)
+	}
+}
+
 // A record that keeps no UUID cannot tell its table from another, and still
 // takes the status.
 func TestJobStatusOnARecordWithoutAUUID(t *testing.T) {
