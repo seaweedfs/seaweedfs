@@ -33,7 +33,10 @@ func kernelSudo(t *testing.T, args ...string) []byte {
 	return out
 }
 
-var kernelNamespace = regexp.MustCompile(`^nvme[0-9]+n[0-9]+$`)
+var (
+	kernelNamespace  = regexp.MustCompile(`^nvme[0-9]+n[0-9]+$`)
+	kernelController = regexp.MustCompile(`^nvme[0-9]+$`)
+)
 
 // kernelDevice resolves the block device of the ONE subsystem whose NQN is
 // nqn, read from sysfs; it never takes a device by name, and it refuses the
@@ -55,17 +58,31 @@ func kernelDevice(t *testing.T, nqn string) (dev string, ok bool) {
 	if len(hits) != 1 || filepath.Base(hits[0]) == "nvme-subsys0" {
 		t.Fatalf("refused: subsystems %v for %s; want exactly one, never nvme-subsys0", hits, nqn)
 	}
+	// The namespace sits under the subsystem (native multipath) or under its
+	// one controller (/sys/class/nvme/<controller>), by the host's setting.
 	ents, _ := os.ReadDir(hits[0])
-	var ns []string
+	dirs := []string{hits[0]}
 	for _, e := range ents {
-		if kernelNamespace.MatchString(e.Name()) {
-			ns = append(ns, e.Name())
+		if kernelController.MatchString(e.Name()) {
+			dirs = append(dirs, filepath.Join("/sys/class/nvme", e.Name()))
 		}
 	}
-	if len(ns) != 1 {
+	set := map[string]bool{}
+	for _, d := range dirs {
+		names, _ := os.ReadDir(d)
+		for _, e := range names {
+			if kernelNamespace.MatchString(e.Name()) {
+				set[e.Name()] = true
+			}
+		}
+	}
+	if len(set) != 1 {
 		return "", false
 	}
-	return "/dev/" + ns[0], true
+	for n := range set {
+		return "/dev/" + n, true
+	}
+	return "", false
 }
 
 // kernelNQNs is the NQN of every NVMe subsystem the kernel holds now.
