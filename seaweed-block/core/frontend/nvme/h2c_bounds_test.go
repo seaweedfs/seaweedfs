@@ -68,10 +68,14 @@ func TestParseCapsuleDataBounds(t *testing.T) {
 			if _, err := s.wire.Dequeue(); err != nil {
 				t.Fatal(err)
 			}
+			unread := stream.Len()
 			req, err := s.parseCapsule()
 			if tc.reject {
 				if err == nil {
 					t.Fatalf("a capsule with %d bytes of data was accepted", tc.size)
+				}
+				if n := unread - stream.Len(); n != 0 {
+					t.Fatalf("the target read %d bytes of the data that it refused", n)
 				}
 			} else if err != nil || len(req.payload) != int(tc.size) {
 				t.Fatalf("a capsule with %d bytes of data was refused: %v", tc.size, err)

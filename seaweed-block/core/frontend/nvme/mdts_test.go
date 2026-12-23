@@ -38,8 +38,13 @@ func TestTransferAboveMDTSIsRefused(t *testing.T) {
 			if status, _ := cli.readCmd(t, 0, blocks+1, 0); status != refused {
 				t.Errorf("read above MDTS: status=0x%04x want 0x%04x", status, refused)
 			}
-			if status := cli.writeCmd(t, 0, blocks+1, make([]byte, mdts+int(nvme.DefaultBlockSize))); status != refused {
-				t.Errorf("write above MDTS: status=0x%04x want 0x%04x", status, refused)
+			// The answer to the write is the refusal, not an R2T for its data.
+			write := nvme.CapsuleCommand{OpCode: 0x01, CID: uint16(cli.cid.Add(1)), NSID: 1, D12: uint32(blocks)}
+			if err := cli.ioW.SendHeaderOnly(0x4, &write, 64); err != nil {
+				t.Fatal(err)
+			}
+			if resp := recvCapsuleResp(t, cli.ioR); resp.CID != write.CID || resp.Status != refused {
+				t.Errorf("write above MDTS: CID=%d status=0x%04x want CID=%d status=0x%04x", resp.CID, resp.Status, write.CID, refused)
 			}
 			if r, w := rec.ReadCount(), rec.WriteCount(); r != 0 || w != 0 {
 				t.Errorf("the backend saw %d reads and %d writes above MDTS", r, w)

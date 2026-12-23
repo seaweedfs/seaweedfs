@@ -328,8 +328,8 @@ func (s *Session) dispatchFromRx(ctx context.Context, req *Request) error {
 	}
 
 	if cmd.OpCode == ioRead || cmd.OpCode == ioWrite {
-		// Above the MDTS that Identify reports: refused before any buffer is
-		// made for it.
+		// Above the MDTS that Identify reports: refused before a buffer of the
+		// size of the transfer is made, or its data requested.
 		if uint64(cmd.LbaLength())*uint64(s.handler.BlockSize()) > uint64(s.maxH2CDataLength()) {
 			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 			s.enqueueResponse(&response{resp: req.resp})
