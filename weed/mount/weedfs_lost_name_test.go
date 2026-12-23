@@ -284,6 +284,41 @@ func TestPeerRenameBetweenATruncateAndItsFlush(t *testing.T) {
 	}
 }
 
+// The same for the only name known here of a hard-linked file, which another
+// mount removes: the truncate does not reach the name the file has besides.
+func TestPeerUnlinkBetweenATruncateAndItsFlush(t *testing.T) {
+	r := newLostNameRun(t)
+	linkInRoot(t, r.wfs, r.inode, "final")
+	r.wfs.inodeToPath.RemovePath("/final", nil)
+	fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+	event := peerDelete(t, r.fake, "tmp")
+	unlock := r.wfs.lockMetadataPublication("/tmp") // the flush waits for it
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.truncate(1, 0, staleHandle)
+	}()
+	for size := uint64(100); size != 0; time.Sleep(time.Millisecond) {
+		fh.entry.RLock()
+		size = fh.entry.Attributes.FileSize
+		fh.entry.RUnlock()
+	}
+	deliverPeerDelete(t, r.wfs, event)
+	unlock()
+	<-done
+	if fh.dirtyMetadata {
+		t.Error("the handle still has the truncate to store")
+	}
+	r.wfs.inodeToPath.InvalidateChildrenCache("/")
+	if got := lookupInRoot(t, r.wfs, "final"); got != r.inode {
+		t.Fatalf("/final is inode %d, want %d", got, r.inode)
+	}
+	if code := r.wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
+		t.Fatalf("flush: %v", code)
+	}
+	wantStored(t, r.fake, "final", 1, 1)
+}
+
 // The filer refuses the cut and then cannot say why. It is undone all the
 // same, and does not go to a name the file has besides.
 func TestTruncateOfALostNameTheFilerCannotLookUp(t *testing.T) {
