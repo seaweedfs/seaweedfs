@@ -192,7 +192,7 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 			}
 		}
 
-		if mounts != nil && fullEntry.Dir == filer.DirectoryEtcRemote {
+		if mounts != nil && util.IsEqualOrUnder(entryFullName, filer.DirectoryEtcRemote) {
 			printf("keep this filer's %s\n", entryFullName)
 			continue
 		}

@@ -268,6 +268,8 @@ func TestFsMetaLoadRemoteOnly(t *testing.T) {
 		{Dir: "/buckets/bb", Entry: entry("moved", synced)},
 		{Dir: "/etc/remote", Entry: &filer_pb.Entry{Name: "mount.mapping", Content: []byte("source mounts")}},
 		{Dir: "/etc/remote", Entry: &filer_pb.Entry{Name: "s3.conf", Content: []byte("source credentials")}},
+		{Dir: "/etc", Entry: &filer_pb.Entry{Name: "remote", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}}},
+		{Dir: "/etc/remote/sub", Entry: &filer_pb.Entry{Name: "nested.conf", Content: []byte("source nested")}},
 	} {
 		data, err := proto.Marshal(fe)
 		if err != nil {
@@ -317,7 +319,7 @@ func TestFsMetaLoadRemoteOnly(t *testing.T) {
 		if e := got["synced"]; tc.mounts != nil && !tc.held && (e.RemoteEntry.LastLocalSyncTsNs != 0 || e.Attributes.FileSize != 9) {
 			t.Errorf("synced loaded as %v, want it remote-only with its size", e)
 		}
-		for _, name := range []string{"mount.mapping", "s3.conf"} {
+		for _, name := range []string{"mount.mapping", "s3.conf", "remote", "nested.conf"} {
 			if _, loaded := got[name]; loaded != (tc.mounts == nil) {
 				t.Errorf("mounts=%v: %s loaded=%v", tc.mounts, name, loaded)
 			}
