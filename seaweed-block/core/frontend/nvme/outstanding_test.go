@@ -114,6 +114,31 @@ func TestOutstandingCommandsAreLimited(t *testing.T) {
 	}
 }
 
+// The answers that nobody reads must not keep the session from ending.
+func TestReceiveErrorEndsTheSessionOfAHostThatDoesNotRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := connectIOQueue(t, testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"}))
+		defer h.Close()
+		if err := h.send(ioRead); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		// Data that the target has not asked for.
+		if err := h.w.SendHeaderOnly(pduH2CData, &H2CDataHeader{}, h2cDataHdrSize); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case err := <-h.ended:
+			if err == nil {
+				t.Error("the session ended without an error")
+			}
+		default:
+			t.Error("the session goes on after a PDU that ends the connection")
+		}
+	})
+}
+
 // The target reports 64 entries for a queue. Each kind of command is sent more
 // than 128 times in all, so the session would end if its answers did not count.
 func TestFullQueueIsServedEachTime(t *testing.T) {
