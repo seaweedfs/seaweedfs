@@ -1402,6 +1402,16 @@ func (wfs *WFS) invalidateKernelEntry(path util.FullPath) {
 	}
 }
 
+// invalidateKernelEntrySoon is invalidateKernelEntry for a name taken off its
+// inode while a request is served. An open by that name would still reach the
+// inode, and nothing here would tell any more. It does not wait: the kernel may
+// be holding the directory for that very request.
+func (wfs *WFS) invalidateKernelEntrySoon(path util.FullPath) {
+	if wfs.fuseServer != nil {
+		go wfs.invalidateKernelEntry(path)
+	}
+}
+
 // kernelEntryNotify drops the kernel's cached lookup of name in the directory
 // parent. Tests replace it.
 var kernelEntryNotify = func(server *fuse.Server, parent uint64, name string) fuse.Status {

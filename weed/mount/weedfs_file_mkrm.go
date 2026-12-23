@@ -259,7 +259,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		return fuse.Status(syscall.EEXIST)
 	}
 
-	inode := wfs.inodeToPath.Lookup(entryFullPath, entry.Attributes.Crtime, false, len(entry.HardLinkId) > 0, entry.Attributes.Inode, true)
+	inode := wfs.inodeToPath.Lookup(entryFullPath, entry.Attributes.Crtime, false, len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Attributes.Inode, entry.HardLinkId), true)
 	defer func() {
 		// The kernel gets no entry with an error, so it never forgets this lookup.
 		if code != fuse.OK {
