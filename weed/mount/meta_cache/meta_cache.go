@@ -319,6 +319,8 @@ func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPa
 				if err := mc.refreshHardLinkRecordLocked(ctx, newEntry, versionTsNs); err != nil {
 					return err
 				}
+			} else if !errors.Is(err, filer.ErrKvNotFound) {
+				return err
 			}
 		}
 	}
