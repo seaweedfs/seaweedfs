@@ -72,6 +72,34 @@ func TestFsMetaLoadCreatesAllEntries(t *testing.T) {
 	}
 }
 
+// A concurrency below 1 loads one file at a time.
+func TestFsMetaLoadConcurrencyBelowOne(t *testing.T) {
+	client := &stubMetaLoadClient{createEntry: func(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		return &filer_pb.CreateEntryResponse{}, nil
+	}}
+	for _, concurrency := range []int{0, -1} {
+		var buf bytes.Buffer
+		writeMetaEntry(t, &buf, "/dir", "file1", false)
+		writeMetaEntry(t, &buf, "/dir", "file2", false)
+		done := make(chan uint64, 1)
+		go func() {
+			_, fileCount, err := (&commandFsMetaLoad{}).loadEntries(&buf, client, "", concurrency, false, io.Discard)
+			if err != nil {
+				t.Errorf("concurrency %d: %v", concurrency, err)
+			}
+			done <- fileCount
+		}()
+		select {
+		case fileCount := <-done:
+			if fileCount != 2 {
+				t.Errorf("concurrency %d: loaded %d files, want 2", concurrency, fileCount)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("concurrency %d: loadEntries hangs", concurrency)
+		}
+	}
+}
+
 func TestFsMetaLoadWaitsForInflightCreateAtEOF(t *testing.T) {
 	var buf bytes.Buffer
 	writeMetaEntry(t, &buf, "/dir", "file1", false)

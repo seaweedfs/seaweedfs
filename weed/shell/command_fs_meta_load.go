@@ -106,7 +106,7 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 
 	lastLogTime := time.Now()
 	sizeBuf := make([]byte, 4)
-	waitChan := make(chan struct{}, concurrency)
+	waitChan := make(chan struct{}, max(concurrency, 1))
 	defer close(waitChan)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
