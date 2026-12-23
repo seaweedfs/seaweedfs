@@ -196,6 +196,13 @@ func IsUploadOverloaded(err error) bool {
 	return false
 }
 
+// answeredFailure reports whether err carries a failure status (4xx or 5xx)
+// the volume server answered, as opposed to a request that got no answer.
+func answeredFailure(err error) bool {
+	var se *uploadStatusError
+	return errors.As(err, &se) && se.StatusCode >= http.StatusBadRequest
+}
+
 // ShouldReassignUpload reports whether an upload error means the client should
 // ask for a fresh volume assignment and retry on another volume.
 //
@@ -518,6 +525,12 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, prepared *prepa
 			return
 		}
 		if ctx.Err() != nil {
+			// A failure status the volume server answered is its verdict on
+			// this attempt, also when ctx ended before it was read here; only
+			// a request ctx may have cut is reported as ctx's.
+			if answeredFailure(err) {
+				return nil, err
+			}
 			return nil, ctx.Err()
 		}
 		// An overloaded holder, or one whose body crawled past the body
