@@ -742,7 +742,7 @@ func (c *fakeStreamRemoteClient) ReadFileAsStream(ctx context.Context, loc *remo
 	if c.openErr != nil {
 		return nil, c.openErr
 	}
-	if c.stat != nil && loc.IfMatchEtag != "" && loc.IfMatchEtag != c.stat.RemoteETag {
+	if c.stat != nil && loc.IfMatchEtag != "" && !remote_storage.SameETag(loc.IfMatchEtag, c.stat.RemoteETag) {
 		return nil, remote_storage.ErrRemoteObjectChanged
 	}
 	end := min(offset+size, int64(len(c.data)))
