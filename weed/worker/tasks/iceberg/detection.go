@@ -661,7 +661,6 @@ func compactionEligibility(
 	}
 
 	var dataManifests []iceberg.ManifestFile
-	specIDs := make(map[int32]struct{})
 	for _, mf := range manifests {
 		if mf.ManifestContent() != iceberg.ManifestContentData {
 			if !config.ApplyDeletes {
@@ -671,12 +670,8 @@ func compactionEligibility(
 			continue
 		}
 		dataManifests = append(dataManifests, mf)
-		specIDs[mf.PartitionSpecID()] = struct{}{}
 	}
 	if len(dataManifests) == 0 {
-		return false, time.Time{}, nil
-	}
-	if len(specIDs) > 1 {
 		return false, time.Time{}, nil
 	}
 
