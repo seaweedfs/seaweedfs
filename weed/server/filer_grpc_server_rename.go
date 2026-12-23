@@ -192,20 +192,22 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		}
 		return err
 	}
+	if req.FailIfTargetExists {
+		// Set here, after the forwards above: a rename the owner makes is
+		// marked by the owner, which may not check.
+		stream = checkedRenameStream{stream}
+	}
+	// Started before the path locks, which another rename may hold for long,
+	// and stopped after they are given up.
+	keptAlive := &keptAliveRenameStream{SeaweedFiler_StreamRenameEntryServer: stream, sentAt: time.Now()}
+	stream = keptAlive
+	defer keptAlive.keepAlive()()
 
 	defer fs.acquireRenamePathLocks("StreamRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
 	if err := checkScopeAncestors(ctx, "StreamRenameEntry", string(newParent.Child(req.NewName))); err != nil {
 		return err
 	}
 	fs.filer.FetchMissingRemoteParents(ctx, newParent.Child(req.NewName))
-	if req.FailIfTargetExists {
-		// Set here, after the forward above: a rename the owner makes is
-		// marked by the owner, which may not check.
-		stream = checkedRenameStream{stream}
-	}
-	keptAlive := &keptAliveRenameStream{SeaweedFiler_StreamRenameEntryServer: stream, sentAt: time.Now()}
-	stream = keptAlive
-	defer keptAlive.keepAlive()()
 
 	afterCommitCtx := context.Background()
 	if scopeKeepOnly(ctx) {
