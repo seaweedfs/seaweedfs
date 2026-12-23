@@ -60,6 +60,8 @@ const oversizedVerdictTTL = 24 * time.Hour
 
 // mapping from volume to its locations, inverted from server to volume
 type VolumeLayout struct {
+	// owner is the collection that made the layout.
+	owner         *Collection
 	growRequest   atomic.Bool
 	lastGrowCount atomic.Uint32
 	rp            *super_block.ReplicaPlacement
@@ -96,7 +98,13 @@ type VolumeLayout struct {
 	// dropped: the layout went away with its collection; late registrations must re-resolve.
 	dropped         bool
 	writableChanges *writableChanges
+	// growthChecks holds when a write that crowded each location last looked
+	// at whether growth can run there.
+	growthChecks    map[growthLocation]time.Time
+	growthCheckLock sync.Mutex
 }
+
+type growthLocation struct{ dataCenter, rack, dataNode string }
 
 type VolumeLayoutStats struct {
 	TotalSize uint64
@@ -719,6 +727,12 @@ func (vl *VolumeLayout) dropIfEmpty() bool {
 	return true
 }
 
+func (vl *VolumeLayout) isDropped() bool {
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+	return vl.dropped
+}
+
 func (vl *VolumeLayout) ListVids() (vids []needle.VolumeId) {
 	vl.accessLock.RLock()
 	defer vl.accessLock.RUnlock()
@@ -955,8 +969,10 @@ func (vl *VolumeLayout) ShouldGrowVolumes() bool {
 }
 
 // usedUpBy reports whether a write just placed on vid left the option's
-// location with no writable volume that is not crowded.
-func (vl *VolumeLayout) usedUpBy(vid needle.VolumeId, option *VolumeGrowOption) bool {
+// location with no writable volume that is not crowded. Writes keep landing on
+// crowded volumes while growth is refused or nobody claims it, so a location is
+// looked at once every interval at most.
+func (vl *VolumeLayout) usedUpBy(vid needle.VolumeId, option *VolumeGrowOption, interval time.Duration) bool {
 	vl.accessLock.RLock()
 	_, crowded := vl.crowded[vid]
 	_, writable := vl.writableMembers[vid]
@@ -964,6 +980,19 @@ func (vl *VolumeLayout) usedUpBy(vid needle.VolumeId, option *VolumeGrowOption) 
 	if writable && !crowded {
 		return false
 	}
+	location := growthLocation{option.DataCenter, option.Rack, option.DataNode}
+	now := time.Now()
+	vl.growthCheckLock.Lock()
+	last, checked := vl.growthChecks[location]
+	if checked && now.Sub(last) < interval {
+		vl.growthCheckLock.Unlock()
+		return false
+	}
+	if vl.growthChecks == nil {
+		vl.growthChecks = make(map[growthLocation]time.Time)
+	}
+	vl.growthChecks[location] = now
+	vl.growthCheckLock.Unlock()
 	if option.DataCenter != "" || option.Rack != "" || option.DataNode != "" {
 		return vl.ShouldGrowVolumesWithinLocation(option)
 	}
