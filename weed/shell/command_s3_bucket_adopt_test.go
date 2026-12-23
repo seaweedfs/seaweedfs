@@ -377,9 +377,8 @@ func TestS3BucketAdoptFailedMove(t *testing.T) {
 		s.onRename = func() error { return status.Error(codes.Unavailable, "store down") }
 		s.failSave = 2
 		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
-		require.ErrorContains(t, err, "undo the path rules still as saved under /buckets/mydata/ by hand: set /buckets/mydata/ back to {")
+		require.ErrorContains(t, err, "undo the path rules still as saved under /buckets/mydata/ by hand: remove /buckets/mydata/ with fs.configure -delete and add back {")
 		require.Regexp(t, `"replication":\s*"010"`, err.Error())
-		assert.NotContains(t, err.Error(), "-delete")
 	})
 
 	t.Run("part of the directory moved", func(t *testing.T) {

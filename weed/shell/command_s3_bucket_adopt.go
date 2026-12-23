@@ -337,11 +337,13 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 func undoSteps(newRules []*filer_pb.FilerConf_PathConf, previous map[string]*filer_pb.FilerConf_PathConf) string {
 	steps := make([]string, 0, len(newRules))
 	for _, rule := range newRules {
-		if prev, found := previous[rule.LocationPrefix]; found {
+		prefix := rule.LocationPrefix
+		if prev, found := previous[prefix]; found {
+			// fs.configure merges into an existing rule, so it cannot unset a field
 			text, _ := protojson.Marshal(prev)
-			steps = append(steps, fmt.Sprintf("set %s back to %s", rule.LocationPrefix, text))
+			steps = append(steps, fmt.Sprintf("remove %s with fs.configure -delete and add back %s", prefix, text))
 		} else {
-			steps = append(steps, fmt.Sprintf("remove %s with fs.configure -delete", rule.LocationPrefix))
+			steps = append(steps, fmt.Sprintf("remove %s with fs.configure -delete", prefix))
 		}
 	}
 	return strings.Join(steps, "; ")
