@@ -68,6 +68,11 @@ func (list *ChunkWrittenIntervalList) MarkWritten(startOffset, stopOffset, tsNs 
 // (seaweedfs issue #8777 / PR #9066). Walking the list and tracking
 // the furthest covered offset detects adjacency correctly.
 func (list *ChunkWrittenIntervalList) IsComplete(chunkSize int64) bool {
+	// The intervals are in order and do not overlap: a chunk that is being
+	// filled from its start is told by the last one, without a walk per write.
+	if list.tail.prev.stopOffset < chunkSize {
+		return false
+	}
 	var covered int64
 	for t := list.head.next; t != list.tail; t = t.next {
 		if t.StartOffset > covered {
@@ -121,6 +126,13 @@ func (list *ChunkWrittenIntervalList) addInterval(interval *ChunkWrittenInterval
 	//		println("writes is out of order", t.TsNs-interval.TsNs, "ns")
 	//	}
 	//}
+
+	// A write after all others, as each of an append is.
+	if last := list.tail.prev; last.stopOffset <= interval.StartOffset {
+		last.next, interval.prev = interval, last
+		list.tail.prev, interval.next = interval, list.tail
+		return
+	}
 
 	p := list.head
 	for ; p.next != nil && p.next.stopOffset <= interval.StartOffset; p = p.next {
