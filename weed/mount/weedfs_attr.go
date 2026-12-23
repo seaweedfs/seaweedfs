@@ -125,6 +125,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				return status
 			}
 			sseResized = true
+			name = "" // the rest goes where the resized file goes
 			otherValid &^= fuse.FATTR_MTIME
 			// The publication adopts the filer's entry, which a peer may have changed.
 			if modeMatches() {
