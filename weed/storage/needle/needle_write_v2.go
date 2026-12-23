@@ -49,6 +49,7 @@ func writeNeedleCommon(n *Needle, offset uint64, bytesBuffer *bytes.Buffer, vers
 	if err = n.checkRecordSize(version); err != nil {
 		return
 	}
+	bytesBuffer.Grow(int(GetActualSize(n.Size, version)))
 	SizeToBytes(header[CookieSize+NeedleIdSize:CookieSize+NeedleIdSize+SizeSize], n.Size)
 	bytesBuffer.Write(header[0:NeedleHeaderSize])
 	if n.DataSize > 0 {

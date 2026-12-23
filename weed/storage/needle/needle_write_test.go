@@ -186,3 +186,34 @@ func createTempDat(t *testing.T) *os.File {
 	}
 	return f
 }
+
+func TestWriteNeedleSizesBufferToRecord(t *testing.T) {
+	n := &Needle{
+		Cookie:       types.Cookie(1),
+		Id:           types.NeedleId(1),
+		Data:         bytes.Repeat([]byte{'a'}, 4*1024*1024),
+		Name:         []byte("chunk"),
+		Mime:         []byte("application/octet-stream"),
+		Pairs:        []byte(`{"Seaweed-Content-Location":"/buckets/b/o"}`),
+		LastModified: 123,
+		AppendAtNs:   123,
+	}
+	n.SetHasName()
+	n.SetHasMime()
+	n.SetHasLastModifiedDate()
+	n.SetHasPairs()
+	n.PairsSize = uint16(len(n.Pairs))
+	for _, version := range []Version{Version2, Version3} {
+		var buf bytes.Buffer
+		_, actualSize, err := writeNeedleByVersion(version, n, 0, &buf)
+		if err != nil {
+			t.Fatalf("version %d: %v", version, err)
+		}
+		if int64(buf.Len()) != actualSize {
+			t.Fatalf("version %d: wrote %d bytes, record is %d", version, buf.Len(), actualSize)
+		}
+		if slack := int64(buf.Cap()) - actualSize; slack > 64*1024 {
+			t.Fatalf("version %d: buffer cap %d for a %d byte record", version, buf.Cap(), actualSize)
+		}
+	}
+}
