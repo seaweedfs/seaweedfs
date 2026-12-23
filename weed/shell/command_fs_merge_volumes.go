@@ -30,6 +30,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/operation/volume_move"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -634,7 +635,8 @@ func (c *commandFsMergeVolumes) addReplica(server pb.ServerAddress, volume *mast
 // failed mark may still have landed, unless a mark that refuses deletes, such
 // as a scrub's, has replaced the merge's since. A replica that turned readonly
 // after the volume list was read stops the merge and keeps its mark. One that
-// already took only deletes gets the persisted mark and keeps it.
+// already took only deletes keeps a persisted mark as it is, and otherwise,
+// e.g. on low disk space, which lifts once space is back, gets one.
 func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOption, writer io.Writer, plan *mergePlan) (undo func(), err error) {
 	checkWritable := func(vid needle.VolumeId, server pb.ServerAddress) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -644,6 +646,21 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 			err = errors.New("became readonly after the volume list was read")
 		}
 		return err
+	}
+	// a mark an earlier merge persisted needs no new one, unlike low disk
+	// space or a transient mark, which lift
+	persistedCanDelete := func(vid needle.VolumeId, server pb.ServerAddress) (bool, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		resp, err := volume_move.NewMover(grpcDialOption).ReadVolumeFileStatus(ctx, vid, server)
+		if err != nil {
+			return false, err
+		}
+		info := resp.GetVolumeInfo()
+		if info.GetReadOnly() && !info.GetReadOnlyCanDelete() {
+			return false, errors.New("refuses deletes since the volume list was read")
+		}
+		return info.GetReadOnly(), nil
 	}
 	mark := func(vid needle.VolumeId, server pb.ServerAddress, writable bool) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -674,8 +691,14 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 				continue
 			}
 			if r.readOnly {
-				// low disk space also reports this, and lifts it once space is back
-				err = mark(src, r.server, false)
+				var persisted bool
+				if persisted, err = persistedCanDelete(src, r.server); err == nil && persisted {
+					fmt.Fprintf(writer, "volume %d on %s already readonly (can delete)\n", src, r.server)
+					continue
+				}
+				if err == nil {
+					err = mark(src, r.server, false)
+				}
 			} else if err = checkWritable(src, r.server); err == nil {
 				marked = append(marked, markedReplica{src, r.server})
 				err = mark(src, r.server, false)

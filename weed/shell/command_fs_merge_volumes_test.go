@@ -747,6 +747,11 @@ type mergeMarkVolumeServer struct {
 	// strict: a request lifted a mark that refuses deletes
 	strict bool
 	frozen bool
+	vif    *volume_server_pb.VolumeInfo
+}
+
+func (s *mergeMarkVolumeServer) ReadVolumeFileStatus(_ context.Context, req *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeId: req.VolumeId, VolumeInfo: s.vif}, nil
 }
 
 func (s *mergeMarkVolumeServer) VolumeStatus(_ context.Context, req *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
@@ -773,12 +778,13 @@ func (s *mergeMarkVolumeServer) VolumeMarkReadonly(_ context.Context, req *volum
 
 func TestMarkSourcesReadonly(t *testing.T) {
 	first, second, readOnly, strict := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{frozen: true}, &mergeMarkVolumeServer{frozen: true}
+	merged := &mergeMarkVolumeServer{frozen: true, vif: &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: true}}
 	addr := func(s *mergeMarkVolumeServer) pb.ServerAddress {
 		return pb.NewServerAddressFromDataNode(startConfigureReplicationTestVolumeServer(t, s))
 	}
 	c := newMergeCmd(250000)
 	c.replicas = map[needle.VolumeId][]vidReplica{
-		7: {{server: addr(first)}, {server: addr(second)}, {server: addr(readOnly), readOnly: true, canDelete: true}, {server: addr(strict), readOnly: true}},
+		7: {{server: addr(first)}, {server: addr(second)}, {server: addr(readOnly), readOnly: true, canDelete: true}, {server: addr(strict), readOnly: true}, {server: addr(merged), readOnly: true, canDelete: true}},
 		9: {{server: addr(first)}},
 	}
 	plan := newMergePlan(c.volumeSizeLimit)
@@ -798,18 +804,30 @@ func TestMarkSourcesReadonly(t *testing.T) {
 			t.Fatalf("%s replica: expected a persisted can-delete mark of volume 7, got %v", name, req)
 		}
 	}
-	if len(strict.got) != 0 {
-		t.Fatalf("strict readonly replica: expected no mark, got %v", strict.got)
+	if len(strict.got) != 0 || len(merged.got) != 0 {
+		t.Fatalf("strict or already marked replica: expected no mark, got %v %v", strict.got, merged.got)
 	}
-	if got := strings.Count(out.String(), "marked readonly (can delete)"); got != 3 {
-		t.Fatalf("expected three marked lines, got %q", out.String())
+	if got := strings.Count(out.String(), "marked readonly (can delete)"); got != 3 || !strings.Contains(out.String(), "already readonly (can delete)") {
+		t.Fatalf("expected three marked lines and one already marked, got %q", out.String())
 	}
 	undo()
 	if !slices.Equal(first.writable, []uint32{7}) || !slices.Equal(second.writable, []uint32{7}) || first.strict || second.strict {
 		t.Fatalf("undo: expected the marked replicas made writable again keeping strict marks, got %v %v", first.writable, second.writable)
 	}
-	if len(readOnly.writable) != 0 || len(strict.writable) != 0 {
-		t.Fatalf("undo: replicas found readonly must keep their marks, got %v %v", readOnly.writable, strict.writable)
+	if len(readOnly.writable) != 0 || len(strict.writable) != 0 || len(merged.writable) != 0 {
+		t.Fatalf("undo: replicas found readonly must keep their marks, got %v %v %v", readOnly.writable, strict.writable, merged.writable)
+	}
+
+	healthy, persistedStrict := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{frozen: true, vif: &volume_server_pb.VolumeInfo{ReadOnly: true}}
+	c.replicas[7] = []vidReplica{{server: addr(healthy)}, {server: addr(persistedStrict), readOnly: true, canDelete: true}}
+	if _, err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), "refuses deletes") {
+		t.Fatalf("expected the replica persisted strict readonly to stop the merge, got %v", err)
+	}
+	if !slices.Equal(healthy.writable, []uint32{7}) {
+		t.Fatalf("expected the marked replica made writable again, got %v", healthy.writable)
+	}
+	if len(persistedStrict.got) != 0 || len(persistedStrict.writable) != 0 {
+		t.Fatalf("the strict replica must keep its mark, got marks %v writable %v", persistedStrict.got, persistedStrict.writable)
 	}
 
 	healthy, failing := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{fail: "disk gone"}
