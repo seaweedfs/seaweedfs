@@ -737,6 +737,21 @@ func (i *InodeToPath) AddPath(inode uint64, path util.FullPath) {
 	}
 }
 
+// AddAlias makes path one more name of inode and reports whether it did: not
+// when the path is taken or the table no longer has the inode. The kernel did
+// not look the name up, so the inode's references stay as they are.
+func (i *InodeToPath) AddAlias(inode uint64, path util.FullPath) bool {
+	i.Lock()
+	defer i.Unlock()
+	entry, found := i.inode2path[inode]
+	if _, taken := i.path2inode[path]; taken || !found {
+		return false
+	}
+	i.path2inode[path] = inode
+	entry.addPath(path)
+	return true
+}
+
 // RemovePathOf takes path away from inode when the path is still the inode's,
 // and reports whether it was. Checked and removed under one lock: a rename on
 // this mount may have given the path to another inode since the caller looked,

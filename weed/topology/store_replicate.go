@@ -238,7 +238,9 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 				stats.VolumeServerReplicationCounter.WithLabelValues(stats.ReplicationOpWrite, stats.ReplicationFailure).Inc()
 				reason := classifyReplicationError(remoteErr)
 				stats.VolumeServerReplicationFailures.WithLabelValues(stats.ReplicationOpWrite, reason).Inc()
-				remoteErr = fmt.Errorf("failed to write to replicas for volume %d: %v", volumeId, remoteErr)
+				// %w keeps the replica's status reachable: the handler answers a
+				// replica's upload-limit refusal with 503, not 500.
+				remoteErr = fmt.Errorf("failed to write to replicas for volume %d: %w", volumeId, remoteErr)
 				glog.V(0).Infoln(remoteErr)
 			} else {
 				stats.VolumeServerReplicationCounter.WithLabelValues(stats.ReplicationOpWrite, stats.ReplicationSuccess).Inc()
