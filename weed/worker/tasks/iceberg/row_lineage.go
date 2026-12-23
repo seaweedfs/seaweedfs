@@ -34,7 +34,7 @@ func hasRowLineage(version int) bool { return version >= minFormatVersionRowLine
 
 // rowLineageFirstRowID is the first-row-id a snapshot planned on meta starts at (0 below v3, where it is unused).
 func rowLineageFirstRowID(meta table.Metadata) int64 {
-	if !hasRowLineage(meta.Version()) {
+	if !hasRowLineage(meta.FormatVersion()) {
 		return 0
 	}
 	return meta.NextRowID()
@@ -63,7 +63,7 @@ func checkCommitPlan(currentMeta table.Metadata, snapshotID int64, version int, 
 	if cs == nil || cs.SnapshotID != snapshotID {
 		return nil, errStalePlan
 	}
-	if err := checkRowLineagePlan(version, currentMeta.Version(), firstRowID, rowLineageFirstRowID(currentMeta)); err != nil {
+	if err := checkRowLineagePlan(version, currentMeta.FormatVersion(), firstRowID, rowLineageFirstRowID(currentMeta)); err != nil {
 		return nil, err
 	}
 	return cs, nil

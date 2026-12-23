@@ -127,7 +127,7 @@ func populateWholePassTable(t *testing.T, fs *fakeFilerServer, files []wholePass
 
 	bucketPath := path.Join(s3tables.TablesPath, setup.BucketName)
 	metaDir := path.Join(bucketPath, setup.dataPath(), "metadata")
-	version := meta.Version()
+	version := meta.FormatVersion()
 
 	type group struct {
 		seq     int64
@@ -201,8 +201,8 @@ func populateWholePassTable(t *testing.T, fs *fakeFilerServer, files []wholePass
 		if g.content != iceberg.EntryContentData {
 			mc = iceberg.ManifestContentDeletes
 		}
-		manifests = append(manifests, iceberg.NewManifestFile(version, written.FilePath(), written.Length(), int32(g.specID), wholePassSnapshotID(g.seq)).
-			Content(mc).SequenceNum(g.seq, g.seq).AddedFiles(int32(len(entries[g]))).ExistingFiles(0).DeletedFiles(0).
+		manifests = append(manifests, iceberg.NewManifestBuilder(version, written.FilePath(), written.Length(), int32(g.specID), wholePassSnapshotID(g.seq)).
+			Content(mc).SequenceNumber(g.seq, g.seq).AddedFiles(int32(len(entries[g]))).ExistingFiles(0).DeletedFiles(0).
 			AddedRows(rows[g]).ExistingRows(0).DeletedRows(0).Partitions(written.Partitions()).Build())
 	}
 
@@ -298,8 +298,8 @@ func readWholePassTable(t *testing.T, client filer_pb.SeaweedFilerClient) wholeP
 			t.Fatalf("parse manifest %s: %v", mf.FilePath(), err)
 		}
 		for _, e := range entries {
-			if e.SequenceNum() < 0 {
-				t.Fatalf("%s: no data sequence number (%d)", e.DataFile().FilePath(), e.SequenceNum())
+			if e.DataSequenceNumber() < 0 {
+				t.Fatalf("%s: no data sequence number (%d)", e.DataFile().FilePath(), e.DataSequenceNumber())
 			}
 			raw, err := loadFileByIcebergPath(ctx, client, setup.BucketName, state.DataPath, e.DataFile().FilePath())
 			if err != nil {
@@ -328,7 +328,7 @@ func readWholePassTable(t *testing.T, client filer_pb.SeaweedFilerClient) wholeP
 		return key
 	}
 	applies := func(del, d iceberg.ManifestEntry) bool {
-		if del.SequenceNum() <= d.SequenceNum() {
+		if del.DataSequenceNumber() <= d.DataSequenceNumber() {
 			return false
 		}
 		if specs[int(del.DataFile().SpecID())].IsUnpartitioned() {

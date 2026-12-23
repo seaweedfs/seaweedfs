@@ -113,11 +113,8 @@ type S3ApiServerOption struct {
 	MqBroker pb.ServerAddress
 }
 
-// s3ChunkCacheChunkSizeMB is the assumed chunk size (in MiB) used to convert
-// CacheSizeMB into the entry count the in-memory cache accepts. This matches
-// the default -filer.maxMB for all filer/webdav/mini flag sites. It is NOT a
-// hard limit — larger chunks still get cached, this just means the byte budget
-// is approximate when upload-side chunking is configured larger.
+// s3ChunkCacheChunkSizeMB is the default chunk size (in MiB), matching the
+// default -filer.maxMB; the chunk cache never goes below 8 of them.
 const s3ChunkCacheChunkSizeMB = 4
 
 type S3ApiServer struct {
@@ -358,9 +355,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 	//     refetch from volume servers.
 	//   - CacheSizeMB > 0: a chunk_cache.ChunkCacheInMemory is created and
 	//     wrapped in the ReaderCache, so repeat and concurrent reads hit
-	//     memory. maxEntries is approximated from the byte budget and the
-	//     assumed chunk size (s3ChunkCacheChunkSizeMB), clamped to a small
-	//     floor so tiny caches still function.
+	//     memory, within CacheSizeMB and no less than 8 default-sized chunks.
 	//
 	// Downloader slots: each slot holds one in-flight or not-yet-consumed
 	// chunk buffer (~4 MiB by default), so this caps both peak memory for
@@ -370,25 +365,16 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 	// concurrent readers, so we pick a more generous default here.
 	const s3ReaderCacheDownloaderLimit = 256
 
-	// Negative CacheSizeMB is a misconfiguration; fail fast rather than
-	// silently behaving like 0.
-	if option.CacheSizeMB < 0 {
-		return nil, fmt.Errorf("invalid -s3.cacheCapacityMB %d: must be >= 0", option.CacheSizeMB)
+	// A negative or overflowing CacheSizeMB is a misconfiguration; fail fast
+	// rather than silently behaving like 0 or caching nothing.
+	if option.CacheSizeMB < 0 || option.CacheSizeMB > math.MaxInt64>>20 {
+		return nil, fmt.Errorf("invalid -s3.cacheCapacityMB %d: must be non-negative and fit in an int64 byte budget", option.CacheSizeMB)
 	}
 	var chunkCache chunk_cache.ChunkCache
 	if option.CacheSizeMB > 0 {
-		// ccache sizes entries by count; convert the configured byte budget
-		// via the assumed chunk size. Clamp to a floor so tiny caches still
-		// function.
-		maxEntries := option.CacheSizeMB / s3ChunkCacheChunkSizeMB
-		if maxEntries < 8 {
-			maxEntries = 8
-		}
-		chunkCache = chunk_cache.NewChunkCacheInMemory(maxEntries)
-		// Log the effective capacity after the floor clamp, not the configured
-		// value — a user passing `-s3.cacheCapacityMB=1` actually gets 8 entries
-		// ≈ 32 MiB because of the floor.
-		glog.V(0).Infof("s3 chunk cache enabled: in-memory, ~%dMB (%d chunks of ~%dMB)", maxEntries*s3ChunkCacheChunkSizeMB, maxEntries, s3ChunkCacheChunkSizeMB)
+		cacheMB := max(option.CacheSizeMB, 8*s3ChunkCacheChunkSizeMB)
+		chunkCache = chunk_cache.NewChunkCacheInMemory(cacheMB << 20)
+		glog.V(0).Infof("s3 chunk cache enabled: in-memory, %dMB", cacheMB)
 	} else {
 		chunkCache = (*chunk_cache.TieredChunkCache)(nil)
 	}

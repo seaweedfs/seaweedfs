@@ -227,8 +227,9 @@ func (km *SSES3KeyManager) InitializeWithFiler(filerClient filer_pb.FilerClient)
 	cfgKEK := v.GetString(SSES3KEKConfigKey) // hex-encoded, drop-in for filer file
 	cfgKey := v.GetString(SSES3KeyConfigKey) // any string, HKDF-derived
 
-	if cfgKEK != "" && cfgKey != "" {
-		return fmt.Errorf("only one of %s and %s may be set, not both", SSES3KEKConfigKey, SSES3KeyConfigKey)
+	configured, err := configuredKEK(v)
+	if err != nil {
+		return err
 	}
 
 	var resolvedKey []byte
@@ -236,15 +237,6 @@ func (km *SSES3KeyManager) InitializeWithFiler(filerClient filer_pb.FilerClient)
 	switch {
 	// --- Case 1: s3.sse.kek (hex, same format as filer file) ---
 	case cfgKEK != "":
-		key, err := hex.DecodeString(cfgKEK)
-		if err != nil {
-			return fmt.Errorf("invalid %s: must be hex-encoded: %w", SSES3KEKConfigKey, err)
-		}
-		if len(key) != SSES3KeySize {
-			return fmt.Errorf("invalid %s: must be %d bytes (%d hex chars), got %d bytes",
-				SSES3KEKConfigKey, SSES3KeySize, SSES3KeySize*2, len(key))
-		}
-
 		// Best-effort consistency check: if the filer file exists, warn on
 		// mismatch. A temporarily unreachable filer must not block startup
 		// when the operator has explicitly provided a KEK.
@@ -252,14 +244,14 @@ func (km *SSES3KeyManager) InitializeWithFiler(filerClient filer_pb.FilerClient)
 		if err != nil {
 			glog.Warningf("SSE-S3 KeyManager: could not reach filer to verify %s against %s: %v (proceeding with configured KEK)",
 				SSES3KEKConfigKey, km.kekPath, err)
-		} else if filerKey != nil && !bytes.Equal(filerKey, key) {
+		} else if filerKey != nil && !bytes.Equal(filerKey, configured) {
 			return fmt.Errorf("%s does not match existing %s — "+
 				"use the same key value as the filer file, or migrate existing data to the new key. "+
 				"See the Server-Side-Encryption wiki for migration steps",
 				SSES3KEKConfigKey, km.kekPath)
 		}
 
-		resolvedKey = key
+		resolvedKey = configured
 		glog.V(0).Infof("SSE-S3 KeyManager: Loaded KEK from %s config", SSES3KEKConfigKey)
 
 	// --- Case 2: s3.sse.key (any string, HKDF-derived) ---
@@ -278,11 +270,7 @@ func (km *SSES3KeyManager) InitializeWithFiler(filerClient filer_pb.FilerClient)
 				SSES3KeyConfigKey, km.kekPath, SSES3KEKConfigKey)
 		}
 
-		derived, err := deriveKeyFromSecret(cfgKey)
-		if err != nil {
-			return err
-		}
-		resolvedKey = derived
+		resolvedKey = configured
 		glog.V(0).Infof("SSE-S3 KeyManager: Derived KEK from %s config", SSES3KeyConfigKey)
 
 	// --- Case 3: Load existing filer KEK (backward compatibility) ---

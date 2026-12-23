@@ -77,7 +77,7 @@ func TestUnsupportedSchemas(t *testing.T) {
 		{"unknown", iceberg.UnknownType{}, "c", "needs an Iceberg v3 table"},
 		{"timestamp_ns", iceberg.TimestampNsType{}, "c", "needs an Iceberg v3 table"},
 		{"nested timestamptz_ns", nested(iceberg.TimestampTzNsType{}), "c.x", "needs an Iceberg v3 table"},
-		{"fixed[0]", iceberg.FixedTypeOf(0), "c", "has no bytes"},
+		{"fixed[0]", iceberg.MustFixedTypeOf(0), "c", "has no bytes"},
 		{"empty struct", &iceberg.StructType{}, "c", "struct has no fields"},
 		{"empty struct in a list", &iceberg.ListType{ElementID: 102, Element: &iceberg.StructType{}}, "c.element", "struct has no fields"},
 		{"struct map key", &iceberg.MapType{KeyID: 102, KeyType: nested(iceberg.PrimitiveTypes.Int32), ValueID: 103, ValueType: iceberg.PrimitiveTypes.Int32}, "c", "map key must be a primitive"},
@@ -119,7 +119,7 @@ func TestDepthLimit(t *testing.T) {
 }
 
 func TestTypedDecimalDefault(t *testing.T) {
-	typ := iceberg.DecimalTypeOf(5, 2)
+	typ := iceberg.MustDecimalTypeOf(5, 2)
 	v, err := defaultValue(typ, iceberg.Decimal{Val: decimal128.FromI64(-1500), Scale: 3})
 	if err != nil || v.(decimal128.Num).ToString(2) != "-1.50" {
 		t.Errorf("1.500 at scale 2 = %v, %v", v, err)
@@ -141,6 +141,10 @@ func TestLongDefaultBeyondFloatPrecision(t *testing.T) {
 		return &schema
 	}
 	mustValidator(t, schemaWithDefault("-9007199254740991"))
-	_, err := NewValidator(schemaWithDefault("9007199254740993"))
-	wantError(t, err, 0, "big", "beyond 2^53-1")
+	schema := schemaWithDefault("9007199254740993")
+	mustValidator(t, schema)
+	v, err := defaultValue(iceberg.PrimitiveTypes.Int64, schema.Fields()[0].WriteDefault)
+	if err != nil || v != int64(9007199254740993) {
+		t.Errorf("default = %v (%T), %v; want 9007199254740993", v, v, err)
+	}
 }

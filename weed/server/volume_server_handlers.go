@@ -166,19 +166,58 @@ const uploadRejectCloseThreshold = 256 << 10
 // inFlightUploadDataSize negative and let later uploads past admission.
 var errUploadUncountable = errors.New("upload size overflows the in-flight upload counter")
 
+// errReplicaForwardOverLimit refuses a replica forward that comes while the
+// uploads in flight are already over concurrentUploadLimit.
+var errReplicaForwardOverLimit = errors.New("uploads in flight are over the limit")
+
 // uploadCharge returns the bytes an upload reserves against
-// concurrentUploadLimit. A known length is charged as-is. An unknown length
-// (chunked transfer) counts as one chunk, fileSizeLimitBytes, but at most half
-// the budget (and at least 1 byte): charged the whole limit, a chunked upload
-// would only be admitted on an idle server; charged half, it is admitted while
-// at most half the budget is in use. Counting the bytes it actually sends is
-// left to a later phase.
+// concurrentUploadLimit. A known length is charged as-is, once for each copy
+// this server answers for (see below). An unknown length (chunked transfer)
+// counts as one chunk, fileSizeLimitBytes, but at most half the budget (and
+// at least 1 byte): charged the whole limit, a chunked upload would only be
+// admitted on an idle server; charged half, it is admitted while at most half
+// the budget is in use. Counting the bytes it actually sends is left to a
+// later phase.
+//
+// A known length written to a local replicated volume by a client is charged
+// once per copy (see uploadCopies): this server forwards it to the other
+// copies, and a replica admits a forward without waiting while its uploads
+// in flight are within the limit (see waitForUploadSlot). Without this
+// reservation the forwards into a replica are bounded only by what its peers
+// admit, and a burst of copied chunks can hold well over its budget.
 func (vs *VolumeServer) uploadCharge(r *http.Request) int64 {
+	if r.ContentLength >= 0 {
+		return util.UploadSizeForCopies(r.ContentLength, vs.uploadCopies(r), vs.concurrentUploadLimit)
+	}
 	unknownCharge := vs.fileSizeLimitBytes
 	if vs.concurrentUploadLimit > 0 {
 		unknownCharge = min(unknownCharge, max(vs.concurrentUploadLimit/2, 1))
 	}
 	return util.CountedUploadSize(r.ContentLength, unknownCharge)
+}
+
+// uploadCopies is how many copies of r's body this server answers for: the
+// copy count of the local volume for a client write, which this server
+// forwards to the volume's other copies, and 1 for anything else. A
+// ?type=replicate write is 1 either way: a primary's forward is not forwarded
+// again, and a gateway that fans a write out (src=client) sends it to every
+// holder itself, so each holder charges its own copy. A volume this server
+// does not hold is 1, as its copy count is not known without asking the
+// master.
+func (vs *VolumeServer) uploadCopies(r *http.Request) int {
+	if r.URL.Query().Get("type") == "replicate" {
+		return 1
+	}
+	vid, _, _, _, _ := parseURLPath(r.URL.Path)
+	volumeId, err := needle.NewVolumeId(vid)
+	if err != nil {
+		return 1
+	}
+	v := vs.store.GetVolume(volumeId)
+	if v == nil || v.ReplicaPlacement == nil {
+		return 1
+	}
+	return v.ReplicaPlacement.GetCopyCount()
 }
 
 // clientUploadWait is how long a client write waits for upload budget:
@@ -200,17 +239,22 @@ func (vs *VolumeServer) clientUploadWait() time.Duration {
 //
 // Admission:
 //   - concurrentUploadLimit == 0: counted without a lock, never refused.
-//   - Primary-to-replica forwards (operation.IsReplicaForward): counted under
-//     the lock, never refused, so a write the primary already accepted always
-//     reaches its replicas.
+//   - Primary-to-replica forwards (operation.IsReplicaForward): never wait.
+//     A forward is admitted while the uploads in flight are within the limit,
+//     even when its own size takes them past it, and refused at once when
+//     they are already over it. A forward that waited could leave primaries
+//     waiting on each other; one refused at once fails its primary's write
+//     with 503 (see PostHandler), which the client retries elsewhere. Client
+//     writes, which must also fit their own size, are held back before
+//     forwards are.
 //   - Everything else, including a gateway's ?type=replicate&src=client
 //     fan-out: waits up to clientUploadWait until util.UploadAdmits, then
 //     reserves before the lock is released.
 //
 // HTTP Status Codes:
-//   - 503 Service Unavailable with Retry-After: no budget within the wait.
-//     The body is never read; an HTTP/1 connection carrying a large or
-//     unknown-length body is closed rather than drained.
+//   - 503 Service Unavailable with Retry-After: no budget within the wait, or
+//     at once for a forward. The body is never read; an HTTP/1 connection
+//     carrying a large or unknown-length body is closed rather than drained.
 //   - 499 Client Closed Request: the client went away while waiting.
 func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request, charged int64) bool {
 	if vs.concurrentUploadLimit == 0 {
@@ -222,8 +266,14 @@ func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request
 	limit := vs.concurrentUploadLimit
 	var inFlight int64
 	var err error
+	forward := operation.IsReplicaForward(r.URL.Query())
 	vs.inFlightUploadDataLimitCond.L.Lock()
-	if !operation.IsReplicaForward(r.URL.Query()) {
+	if forward {
+		if inFlight = atomic.LoadInt64(&vs.inFlightUploadDataSize); inFlight > limit {
+			stats.VolumeServerHandlerCounter.WithLabelValues(stats.UploadLimitCond).Inc()
+			err = errReplicaForwardOverLimit
+		}
+	} else {
 		admits := func() bool {
 			inFlight = atomic.LoadInt64(&vs.inFlightUploadDataSize)
 			return util.UploadAdmits(inFlight, charged, limit)
@@ -270,7 +320,11 @@ func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request
 			_ = http.NewResponseController(w).EnableFullDuplex()
 		}
 	}
-	if err != errUploadUncountable {
+	switch err {
+	case errUploadUncountable:
+	case errReplicaForwardOverLimit:
+		err = fmt.Errorf("refuse replica forward because inflight upload data %d > %d", inFlight, limit)
+	default:
 		err = fmt.Errorf("reject because inflight upload data %d + %d > %d, and wait timeout",
 			inFlight, charged, limit)
 	}
@@ -342,7 +396,8 @@ func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request)
 // It reserves the request's charge (see uploadCharge) with
 // waitForUploadSlot, hands the request to PostHandler, and releases the
 // charge when PostHandler returns. A request that gets no budget is answered
-// by waitForUploadSlot (503 on timeout, 499 on cancellation).
+// by waitForUploadSlot (503 on timeout, or at once for a replica forward over
+// the limit; 499 on cancellation).
 //
 // The write is tracked before the wait, so a delete that comes while it has
 // no budget or its body is still being read cancels it.

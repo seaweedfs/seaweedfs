@@ -345,3 +345,14 @@ func TestBuildRequestEncryptionContextKeepsDerivedARN(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"aws:s3:arn": "arn:aws:s3:::b", "team": "a"}, encryptionContext)
 }
+
+func TestNewMultipartUploadLockHeadersNeedObjectLock(t *testing.T) {
+	s3a, f := newMultipartInitiateSSETestServer(t, nil)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+
+	rr := initiateMultipartWithHeaders(s3a, map[string]string{s3_constants.AmzObjectLockLegalHold: s3_constants.LegalHoldOn})
+	require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
+	for path := range f.entries {
+		require.NotContains(t, path, s3_constants.MultipartUploadsFolder)
+	}
+}

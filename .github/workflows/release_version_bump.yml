@@ -4,7 +4,9 @@ name: "release: bump version and cut the release"
 #   1. bump MAJOR/MINOR in constants.go and the Helm Chart.yaml, point the
 #      chart's cosi.image at the newest COSI driver release, commit to master
 #   2. push the <appVersion> tag, which fans out to the workflows that trigger on
-#      `push: tags` (binaries_release*, container_release_unified, helm_manual_release)
+#      `push: tags` (binaries_release*, container_release_unified); the chart
+#      (helm_manual_release) follows once container_release_unified has pushed
+#      the image it names
 #   3. create the GitHub release, with GitHub's generated notes
 #   4. dispatch "Prepare release" in seaweedfs-csi-driver, seaweedfs-operator and
 #      seaweedfs-cosi-driver, which pick up the new master through `go get`, and

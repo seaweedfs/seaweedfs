@@ -467,7 +467,7 @@ func populateTableViaFiler(
 	// Write manifest + manifest list + data file for each snapshot
 	schema := meta.CurrentSchema()
 	spec := meta.PartitionSpec()
-	version := meta.Version()
+	version := meta.FormatVersion()
 
 	for _, snap := range snapshots {
 		if snap.ManifestList == "" {
@@ -674,7 +674,7 @@ func testCompactDataFiles(t *testing.T) {
 
 	schema := meta.CurrentSchema()
 	spec := meta.PartitionSpec()
-	version := meta.Version()
+	version := meta.FormatVersion()
 	snapID := snapshots[0].SnapshotID
 
 	entries := make([]iceberg.ManifestEntry, 0, len(files))
@@ -771,8 +771,8 @@ func testCompactDataFiles(t *testing.T) {
 	manifestFiles, err := iceberg.ReadManifestList(bytes.NewReader(manifestListBytes))
 	require.NoError(t, err)
 	require.Len(t, manifestFiles, 1, "compaction should commit a single replacement manifest")
-	assert.Equal(t, snapshots[0].SequenceNumber+1, manifestFiles[0].SequenceNum(), "new manifest should use the committed snapshot sequence number")
-	assert.Equal(t, snapshots[0].SequenceNumber+1, manifestFiles[0].MinSequenceNum(), "compaction manifest should inherit the committed sequence number for added data")
+	assert.Equal(t, snapshots[0].SequenceNumber+1, manifestFiles[0].SequenceNumber(), "new manifest should use the committed snapshot sequence number")
+	assert.Equal(t, snapshots[0].SequenceNumber+1, manifestFiles[0].MinSequenceNumber(), "compaction manifest should inherit the committed sequence number for added data")
 
 	manifestName = path.Base(manifestFiles[0].FilePath())
 	manifestBytes := readFile(t, client, metaDir, manifestName)
@@ -786,14 +786,14 @@ func testCompactDataFiles(t *testing.T) {
 		switch entry.Status() {
 		case iceberg.EntryStatusADDED:
 			addedPaths[entry.DataFile().FilePath()] = struct{}{}
-			assert.Equal(t, snapshots[0].SequenceNumber+1, entry.SequenceNum(), "added entries should inherit the new snapshot sequence number")
-			fileSeqNum := entry.FileSequenceNum()
+			assert.Equal(t, snapshots[0].SequenceNumber+1, entry.DataSequenceNumber(), "added entries should inherit the new snapshot sequence number")
+			fileSeqNum := entry.FileSequenceNumber()
 			require.NotNil(t, fileSeqNum, "added entries should carry a file sequence number")
 			assert.Equal(t, snapshots[0].SequenceNumber+1, *fileSeqNum)
 		case iceberg.EntryStatusDELETED:
 			deletedPaths[entry.DataFile().FilePath()] = struct{}{}
-			assert.Equal(t, snapshots[0].SequenceNumber, entry.SequenceNum(), "deleted entries should preserve the original data sequence number")
-			fileSeqNum := entry.FileSequenceNum()
+			assert.Equal(t, snapshots[0].SequenceNumber, entry.DataSequenceNumber(), "deleted entries should preserve the original data sequence number")
+			fileSeqNum := entry.FileSequenceNumber()
 			require.NotNil(t, fileSeqNum, "deleted entries should preserve file sequence numbers")
 			assert.Equal(t, snapshots[0].SequenceNumber, *fileSeqNum)
 		default:

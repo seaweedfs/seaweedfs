@@ -113,6 +113,15 @@ func TestIsValidObjectKey(t *testing.T) {
 		{"mixed-slash dotdot", "good\\..\\evil/test.txt", false},
 		{"dotdot after duplicate slash", "good//../evil", false},
 		{"nul byte", "foo\x00bar", false},
+
+		{"uploads folder", ".uploads", false},
+		{"uploads folder slash", ".uploads/", false},
+		{"upload part", ".uploads/abc/0001_x.part", false},
+		{"upload part leading slashes", "//.uploads/abc/0001_x.part", false},
+		{"upload part backslash", "\\.uploads\\abc\\0001_x.part", false},
+		{"uploads-like name", ".uploads0", true},
+		{"uploads-like folder", ".uploads-old/x", true},
+		{"nested uploads folder", "a/.uploads/x", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

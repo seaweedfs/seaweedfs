@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1191,6 +1192,70 @@ func (vl *VolumeLayout) CountUnderReplicatedVolumes() int {
 	return count
 }
 
+// CountVolumesMissingCopies returns how many volumes are out of the writable
+// list only because a server holding one of their copies is gone: the copies
+// still registered take writes and the volume has room, so it is writable
+// again as soon as the missing copy registers, where EnsureCorrectWritables
+// applies the same tests. No volume growth is needed for that, only the
+// server's heartbeat, e.g. after a restart.
+//
+// A location in option narrows the count to the volumes with a registered
+// copy inside it, as PickForWrite matches them. Where the missing copy was is
+// not remembered, so a volume whose only copy in that location is the missing
+// one is not counted, and neither is a volume with no copy left: its entry
+// goes with its last location.
+func (vl *VolumeLayout) CountVolumesMissingCopies(option *VolumeGrowOption) (count int) {
+	located := option != nil && (option.DataCenter != "" || option.Rack != "" || option.DataNode != "")
+
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+
+	for vid, location := range vl.vid2location {
+		if !vl.missesOnlyCopies(vid, location) {
+			continue
+		}
+		if located {
+			matched := false
+			for _, dn := range location.list {
+				if dn.matchesLocation(option) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		count++
+	}
+	return count
+}
+
+// missesOnlyCopies reports whether vid lacks a copy and nothing else keeps it
+// out of the writable list. The cheap tests come first: on a full cluster
+// every volume has its copies and is turned away by the first one. It only
+// reads, so the read lock is enough: a remembered oversized verdict counts
+// without the expiry isMarkedOversized applies, which only errs towards not
+// counting a volume. Callers hold accessLock.
+func (vl *VolumeLayout) missesOnlyCopies(vid needle.VolumeId, location *VolumeLocationList) bool {
+	if location.Length() >= vl.rp.GetCopyCount() || vl.degradedWritable(vid) {
+		return false
+	}
+	if _, deleting := vl.deletingVolumes[vid]; deleting {
+		return false
+	}
+	// Full, or just removed for capacity: ensureCorrectWritables leaves both
+	// out when the copy is back.
+	if st := vl.sizeTracking[vid]; st != nil && (st.effectiveSize >= vl.volumeSizeLimit ||
+		(!st.fullSince.IsZero() && time.Since(st.fullSince) < capacityRecoveryDelay)) {
+		return false
+	}
+	if len(vl.oversizedVolumes[vid]) > 0 || location.AnyOversized() {
+		return false
+	}
+	return vl.isAllWritable(vid)
+}
+
 type WritableDisk struct {
 	DataCenter string
 	Rack       string
@@ -1472,7 +1537,10 @@ type VolumeLayoutInfo struct {
 func (vl *VolumeLayout) ToInfo() (info VolumeLayoutInfo) {
 	info.Replication = vl.rp.String()
 	info.TTL = vl.ttl.String()
-	info.Writables = vl.writables
+	// Unlike CloneWritableVolumes, preserve nil for the status JSON.
+	vl.accessLock.RLock()
+	info.Writables = slices.Clone(vl.writables)
+	vl.accessLock.RUnlock()
 	info.DiskType = vl.diskType.ReadableString()
 	//m["locations"] = vl.vid2location
 	return

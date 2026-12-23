@@ -313,7 +313,7 @@ func (tb *Table) AppendAt(t testing.TB, commitTime time.Time, marks map[string]i
 	if len(entries) > 0 {
 		name := fmt.Sprintf("metadata/m-%d.avro", snapshotID)
 		var buf bytes.Buffer
-		manifest, err := iceberg.WriteManifest(meta.Location()+"/"+name, &buf, meta.Version(), spec, schema, snapshotID, entries)
+		manifest, err := iceberg.WriteManifest(meta.Location()+"/"+name, &buf, meta.FormatVersion(), spec, schema, snapshotID, entries)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -327,7 +327,7 @@ func (tb *Table) AppendAt(t testing.TB, commitTime time.Time, marks map[string]i
 	}
 	listName := fmt.Sprintf("metadata/snap-%d.avro", snapshotID)
 	var list bytes.Buffer
-	if err := iceberg.WriteManifestList(meta.Version(), &list, snapshotID, parentID, &sequence, 0, manifests); err != nil {
+	if err := iceberg.WriteManifestList(meta.FormatVersion(), &list, snapshotID, parentID, &sequence, 0, manifests); err != nil {
 		t.Fatal(err)
 	}
 	tb.Filer.PutFile(t, path.Join(tableDir, listName), list.Bytes())

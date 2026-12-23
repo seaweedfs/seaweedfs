@@ -1131,7 +1131,7 @@ func (h *HybridMessageScanner) ReadParquetStatistics(partitionPath string) ([]*P
 	var fileStats []*ParquetFileStats
 
 	// Use the same chunk cache as the logstore package
-	chunkCache := chunk_cache.NewChunkCacheInMemory(256)
+	chunkCache := chunk_cache.NewChunkCacheInMemory(256 * 8 << 20)
 	lookupFileIdFn := filer.LookupFn(h.filerClient)
 
 	err := filer_pb.ReadDirAllEntries(context.Background(), h.filerClient, util.FullPath(partitionPath), "", func(entry *filer_pb.Entry, isLast bool) error {

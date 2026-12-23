@@ -998,30 +998,26 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 				continue
 			}
 
-			// Handle special directories that should bypass delimiter logic
-			// This ensures .versions directories are processed as version containers
-			// rather than being rolled up into CommonPrefixes when a delimiter is used
-			if entry.IsDirectory {
-				// Skip .uploads directory
-				if strings.HasPrefix(entry.Name, s3_constants.MultipartUploadsFolder) {
-					continue
-				}
+			// Skip .uploads directory
+			if entry.IsDirectory && strings.HasPrefix(entry.Name, s3_constants.MultipartUploadsFolder) {
+				continue
+			}
 
-				// Handle .versions directory
-				if strings.HasSuffix(entry.Name, s3_constants.VersionsFolder) {
-					if err := vc.processVersionsDirectory(entryPath, entry); err != nil {
-						return err
-					}
+			// A .versions directory stands for the key it holds the versions of: the
+			// prefix and the delimiter apply to that key, not to the directory's name.
+			fullKey := entryPath
+			isVersionsDirectory := entry.IsDirectory && strings.HasSuffix(entry.Name, s3_constants.VersionsFolder)
+			if isVersionsDirectory {
+				fullKey = strings.TrimSuffix(entryPath, s3_constants.VersionsFolder)
+				if !strings.HasPrefix(fullKey, vc.prefix) {
 					continue
 				}
+			} else if entry.IsDirectory {
+				fullKey += "/"
 			}
 
 			// Group into common prefixes if delimiter is found after the prefix
 			if vc.delimiter != "" {
-				fullKey := entryPath
-				if entry.IsDirectory {
-					fullKey += "/"
-				}
 				if strings.HasPrefix(fullKey, vc.prefix) {
 					remainder := fullKey[len(vc.prefix):]
 					if idx := strings.Index(remainder, vc.delimiter); idx >= 0 {
@@ -1053,7 +1049,11 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 				}
 			}
 
-			if entry.IsDirectory {
+			if isVersionsDirectory {
+				if err := vc.processVersionsDirectory(entryPath, entry); err != nil {
+					return err
+				}
+			} else if entry.IsDirectory {
 				if err := vc.processDirectory(currentPath, entryPath, entry); err != nil {
 					return err
 				}
@@ -2390,11 +2390,11 @@ func (s3a *S3ApiServer) healStaleLatestVersionPointer(bucket, normalizedObject s
 	}
 
 	if latestEntry == nil {
-		if stalePointerFile != "" {
-			if liveEntry, liveErr := s3a.getObjectScopedEntryRoutedByKey(bucket, normalizedObject, bucketDir, versionsObjectPath); liveErr != nil || versionPointerGraceLeft(liveEntry) > 0 {
-				versioningHealInfof("deferred", "bucket=%s key=%s mode=recent_commit_empty missing_file=%s err=%v", bucket, normalizedObject, stalePointerFile, liveErr)
-				return nil, fmt.Errorf("%w: no remaining version in %s", filer_pb.ErrNotFound, versionsDir)
-			}
+		// With or without a pointer: filer.sync can store the directory before
+		// its first version file and before the pointer.
+		if liveEntry, liveErr := s3a.getObjectScopedEntryRoutedByKey(bucket, normalizedObject, bucketDir, versionsObjectPath); liveErr != nil || versionPointerGraceLeft(liveEntry) > 0 {
+			versioningHealInfof("deferred", "bucket=%s key=%s mode=recent_commit_empty missing_file=%s err=%v", bucket, normalizedObject, stalePointerFile, liveErr)
+			return nil, fmt.Errorf("%w: no remaining version in %s", filer_pb.ErrNotFound, versionsDir)
 		}
 		// No version remains: remove the residue directory outright so future
 		// reads take the clean ErrNotFound path instead of re-entering this
@@ -2520,7 +2520,8 @@ func versionPointerGraceLeft(versionsEntry *filer_pb.Entry) time.Duration {
 func (s3a *S3ApiServer) conditionalUpdateEntryRouted(bucket, object, directory string, entry, expected *filer_pb.Entry) error {
 	owner := s3a.routableWriteOwner(bucket, object)
 	if owner == "" {
-		return s3a.conditionalUpdateEntry(directory, entry, expected)
+		_, err := s3a.conditionalUpdateEntry(directory, entry, expected)
+		return err
 	}
 	setExtended := make(map[string][]byte)
 	for k, v := range entry.Extended {
@@ -2568,8 +2569,9 @@ func (s3a *S3ApiServer) conditionalUpdateEntryRouted(bucket, object, directory s
 // committing between the caller's snapshot and this update fails the
 // precondition instead of being rolled back. FailedPrecondition and NotFound
 // are authoritative replies, not transport failures — they return without
-// retrying or marking the filer down.
-func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected *filer_pb.Entry) error {
+// retrying or marking the filer down. It returns the filer's commit stamp of
+// the update.
+func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected *filer_pb.Entry) (logTsNs int64, err error) {
 	req := &filer_pb.UpdateEntryRequest{
 		Directory: directory,
 		Entry:     entry,
@@ -2580,13 +2582,16 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected
 	}
 	var conditionErr error
 	update := func(client filer_pb.SeaweedFilerClient) error {
-		err := filer_pb.UpdateEntry(context.Background(), client, req)
+		resp, err := filer_pb.UpdateEntryWithResponse(context.Background(), client, req)
 		if wrapped := errors.Unwrap(err); wrapped != nil {
 			// The helper wraps the RPC error ("UpdateEntry: %w"); unwrap so
 			// the status code below survives the wrapping.
 			err = wrapped
 		}
 		switch status.Code(err) {
+		case codes.OK:
+			logTsNs = resp.GetLogTsNs()
+			return nil
 		case codes.FailedPrecondition, codes.NotFound:
 			conditionErr = err
 			return nil
@@ -2595,9 +2600,9 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected
 		}
 	}
 	if err := s3a.WithFilerClient(false, update); err != nil {
-		return err
+		return 0, err
 	}
-	return conditionErr
+	return logTsNs, conditionErr
 }
 
 // getLatestVersionEntryFromDirectoryEntry creates a logical entry for list operations using cached metadata

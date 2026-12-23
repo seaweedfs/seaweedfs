@@ -39,8 +39,8 @@ func withOutputBudget(t *testing.T, n int64) {
 func wideSchema() *iceberg.Schema {
 	return iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32},
-		iceberg.NestedField{ID: 2, Name: "blob", Type: iceberg.FixedTypeOf(4096)},
-		iceberg.NestedField{ID: 3, Name: "l", Type: &iceberg.ListType{ElementID: 4, Element: iceberg.FixedTypeOf(4096)}},
+		iceberg.NestedField{ID: 2, Name: "blob", Type: iceberg.MustFixedTypeOf(4096)},
+		iceberg.NestedField{ID: 3, Name: "l", Type: &iceberg.ListType{ElementID: 4, Element: iceberg.MustFixedTypeOf(4096)}},
 	)
 }
 

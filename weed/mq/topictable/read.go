@@ -30,7 +30,7 @@ import (
 // readBatchRows is how many rows a data file is read in at a time.
 const readBatchRows = 1024
 
-var dataFileChunkCache = chunk_cache.NewChunkCacheInMemory(256)
+var dataFileChunkCache = chunk_cache.NewChunkCacheInMemory(256 * 8 << 20)
 
 // PartitionView is what a view of a table holds of one partition.
 type PartitionView struct {

@@ -79,7 +79,7 @@ func TestDiskCacheShrinksToFitAboveMinFreeSpace(t *testing.T) {
 	// whole 1 MiB units of the rest.
 	useFakeDisk(t, 100<<20, 20<<20)
 
-	cache := NewTieredChunkCache(2, t.TempDir(), 64, 1<<20, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2<<20, t.TempDir(), 64, 1<<20, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	if got, want := diskCacheSize(cache), int64(9<<20); got != want {
 		t.Errorf("disk cache takes %d bytes, want %d of the 10 MiB above the floor", got, want)
@@ -88,7 +88,7 @@ func TestDiskCacheShrinksToFitAboveMinFreeSpace(t *testing.T) {
 		t.Errorf("max file part in cache %d, want a quarter of the shrunk cache %d", got, want)
 	}
 
-	unguarded := NewTieredChunkCache(2, t.TempDir(), 64, 1<<20, nil)
+	unguarded := NewTieredChunkCache(2<<20, t.TempDir(), 64, 1<<20, nil)
 	defer unguarded.Shutdown()
 	if got, want := diskCacheSize(unguarded), int64(64<<20); got != want {
 		t.Errorf("without a floor the disk cache takes %d bytes, want the configured %d", got, want)
@@ -135,7 +135,7 @@ func TestDiskCacheWithNoRoomKeepsNothingOnDisk(t *testing.T) {
 	useFakeDisk(t, 100<<20, 5<<20)
 	dir := t.TempDir()
 
-	cache := NewTieredChunkCache(2, dir, 64, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, dir, 64, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Fatalf("cache created %d files on a disk under its floor", len(entries))
@@ -188,7 +188,7 @@ func TestDiskCacheReopenedWithNoRoomRemovesTheFilesLeftBehind(t *testing.T) {
 
 	// Under the floor, those files are all the room the cache has.
 	useFakeDisk(t, 100<<20, 5<<20)
-	cache := NewTieredChunkCache(2, dir, 64, 1<<20, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2<<20, dir, 64, 1<<20, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	if got := remainingFiles(t, dir, left...); len(got) != 0 {
 		t.Errorf("files no layer opens left behind: %v", got)
@@ -204,7 +204,7 @@ func TestDiskCacheRemovesTheFilesNumberedPastItsLayers(t *testing.T) {
 	kept := []string{"c2_2_x.dat", "c2_2_0.tmp", "unrelated.dat"}
 	for _, floor := range []*util.MinFreeSpace{nil, minFreeSpace(t, "10")} {
 		dir := t.TempDir()
-		before := NewTieredChunkCache(2, dir, 64, 1024, floor)
+		before := NewTieredChunkCache(2*1024, dir, 64, 1024, floor)
 		fid, data := testChunk(1)
 		before.SetChunk(fid, data)
 		before.Shutdown()
@@ -213,7 +213,7 @@ func TestDiskCacheRemovesTheFilesNumberedPastItsLayers(t *testing.T) {
 		writeFiles(t, dir, 4096, past...)
 		writeFiles(t, dir, 4096, kept...)
 
-		cache := NewTieredChunkCache(2, dir, 64, 1024, floor)
+		cache := NewTieredChunkCache(2*1024, dir, 64, 1024, floor)
 		got := remainingFiles(t, dir, past...)
 		if floor == nil && len(got) != len(past) {
 			t.Errorf("without a floor, files no layer opens were removed: %v left", got)
@@ -263,7 +263,7 @@ func testChunk(i int) (string, []byte) {
 
 func TestDiskCacheTakesNoNewSpaceUnderMinFreeSpace(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	holdNoBlocks(cache)
 
@@ -295,7 +295,7 @@ func TestDiskCacheTakesNoNewSpaceUnderMinFreeSpace(t *testing.T) {
 
 func TestDiskCacheSeesOtherWritersAtOnce(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10MiB"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10MiB"))
 	defer cache.Shutdown()
 	holdNoBlocks(cache)
 
@@ -320,7 +320,7 @@ func TestDiskCacheSeesOtherWritersAtOnce(t *testing.T) {
 
 func TestDiskCacheFillsTheSpaceItHoldsUnderMinFreeSpace(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	holdAllBlocks(cache)
 
@@ -361,7 +361,7 @@ func TestDiskCacheIgnoresAnUnreadableDisk(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
 	disk.err = errors.New("statfs failed")
 
-	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(2*1024, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	if got, want := diskCacheSize(cache), int64(1024*1024); got != want {
 		t.Errorf("disk cache takes %d bytes, want the configured %d when the disk cannot be read", got, want)
@@ -378,7 +378,7 @@ func TestDiskCacheIgnoresAnUnreadableDisk(t *testing.T) {
 func TestDiskCacheFloorUnderConcurrentUse(t *testing.T) {
 	disk := useFakeDisk(t, 100<<20, 50<<20)
 
-	cache := NewTieredChunkCache(16, t.TempDir(), 2048, 1024, minFreeSpace(t, "10"))
+	cache := NewTieredChunkCache(16*1024, t.TempDir(), 2048, 1024, minFreeSpace(t, "10"))
 	defer cache.Shutdown()
 	holdNoBlocks(cache)
 

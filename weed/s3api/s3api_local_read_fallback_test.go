@@ -219,7 +219,7 @@ func TestS3LocalReadCommitsStatusOnFirstWrite(t *testing.T) {
 	content := []byte("0123456789")
 	newLocalServer := func(t *testing.T, name string) *S3ApiServer {
 		s3a := newLocalReadFallbackServer(t, startStreamThroughFiler(t, name, nil))
-		cache := chunk_cache.NewChunkCacheInMemory(16)
+		cache := chunk_cache.NewChunkCacheInMemory(1 << 20)
 		cache.SetChunk("1,0123456789ab", content)
 		s3a.readerCache = filer.NewReaderCache(8, cache, s3a.filerClient.GetLookupFileIdFunction(), s3a.filerClient)
 		return s3a
@@ -379,7 +379,7 @@ func TestS3ReadFailingAfterCommitCountsAbortedRead(t *testing.T) {
 	const bucket = "abortedreadbkt"
 	content := []byte("0123456789")
 	s3a := newLocalReadFallbackServer(t, startStreamThroughFiler(t, "faketest-abortedread", nil))
-	cache := chunk_cache.NewChunkCacheInMemory(16)
+	cache := chunk_cache.NewChunkCacheInMemory(1 << 20)
 	cache.SetChunk("1,0123456789ab", content[:5])
 	s3a.readerCache = filer.NewReaderCache(8, cache, s3a.filerClient.GetLookupFileIdFunction(), s3a.filerClient)
 	entry := &filer_pb.Entry{
