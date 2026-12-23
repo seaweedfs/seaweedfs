@@ -42,6 +42,16 @@ type hardLinkFiler struct {
 	// afterCreate, when set, runs once after the next create is stored, under
 	// the lock; an error it returns is the answer the mount gets instead.
 	afterCreate func() error
+	// beforeUpdate, when set, runs as each update arrives, under the lock.
+	beforeUpdate func()
+	// loseUpdateAnswer has the next update stored without its answer reaching
+	// the mount.
+	loseUpdateAnswer bool
+	// beforeCache, when set, runs as a request to cache a remote object
+	// arrives, under the lock.
+	beforeCache func()
+	// updates, creates and lookups count the requests that arrived.
+	updates, creates, lookups int
 	// beforeRename runs once as the next rename arrives, the same way.
 	beforeRename func()
 	// lookupEntered, when set, runs as a lookup of the name arrives, before
@@ -107,6 +117,7 @@ func (s *hardLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.Lo
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.lookups++
 	if s.deleted && r.Name == s.failName && s.failLookups > 0 {
 		s.failLookups--
 		return nil, status.Error(codes.Internal, "store read failed")
@@ -115,12 +126,13 @@ func (s *hardLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.Lo
 	if entry == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry, LogTsNs: s.stamp}, nil
 }
 
 func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.creates++
 	if before := s.beforeCreate; before != nil {
 		s.beforeCreate = nil
 		before()
@@ -149,6 +161,10 @@ func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 func (s *hardLinkFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.updates++
+	if s.beforeUpdate != nil {
+		s.beforeUpdate()
+	}
 	current := s.resolve(r.Entry.Name)
 	if current == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
@@ -157,6 +173,10 @@ func (s *hardLinkFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntry
 		return nil, status.Error(codes.FailedPrecondition, filer_pb.ErrPreconditionFailed.Error())
 	}
 	stored := s.store(r.Entry)
+	if s.loseUpdateAnswer {
+		s.loseUpdateAnswer = false
+		return nil, status.Error(codes.Unavailable, "connection lost")
+	}
 	return &filer_pb.UpdateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 		Directory:         r.Directory,
 		TsNs:              stored.CommitTsNs,
@@ -930,6 +950,9 @@ func TestAdoptLinkChangeSkipsOlderVersion(t *testing.T) {
 func (s *hardLinkFiler) CacheRemoteObjectToLocalCluster(ctx context.Context, r *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.beforeCache != nil {
+		s.beforeCache()
+	}
 	entry := s.resolve(r.Name)
 	if entry == nil {
 		return nil, status.Error(codes.NotFound, r.Name)

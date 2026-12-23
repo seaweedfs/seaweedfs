@@ -105,9 +105,13 @@ func (s *sseCSIStage) publicationSize() uint64 {
 
 func (fh *FileHandle) hasDirtySSEStage() bool {
 	fh.entryLock.RLock()
-	dirty := fh.sseStage != nil && (fh.sseStage.dirty || fh.sseStage.resize != nil)
+	dirty := fh.hasDirtySSEStageLocked()
 	fh.entryLock.RUnlock()
 	return dirty
+}
+
+func (fh *FileHandle) hasDirtySSEStageLocked() bool {
+	return fh.sseStage != nil && (fh.sseStage.dirty || fh.sseStage.resize != nil)
 }
 
 // A new open can share this handle before the failed writer's Release.

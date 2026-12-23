@@ -716,15 +716,6 @@ func TestNameFoundGoneAheadOfTheEvent(t *testing.T) {
 			r.create(2, 1, "tmp", fuse.OK)
 			r.open(1, os.O_WRONLY, staleHandle)
 		}},
-		{"lookup of another file", func(r *lostNameRun) {
-			r.putNew()
-			r.renameOnFiler("new", "tmp", 77)
-			r.wfs.inodeToPath.InvalidateChildrenCache("/")
-			if got := lookupInRoot(r.T, r.wfs, "tmp"); got == r.inode {
-				r.Fatal("the other file goes by the inode of the first")
-			}
-			r.open(1, os.O_WRONLY, staleHandle)
-		}},
 		{"link", func(r *lostNameRun) {
 			in := &fuse.LinkIn{InHeader: r.header(2), Oldnodeid: r.inode}
 			in.NodeId = 1

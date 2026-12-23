@@ -121,8 +121,10 @@ type FileHandle struct {
 	// Acquired in AcquireHandle, released in ReleaseHandle.
 	dlmLock *cluster.LiveLock
 
-	// remoteInstallMu serializes downloadRemoteEntry's install, which holds
-	// only the handle's shared lock and so races a second concurrent read.
+	// remoteInstallMu keeps a remote install from splitting an upload's
+	// append to the entry and its chunk group. An invalidate can
+	// destroy dirty pages under entryLock, so uploads holding attachLock
+	// must not acquire entryLock.
 	remoteInstallMu sync.Mutex
 
 	// for debugging
@@ -295,10 +297,11 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 			}
 		}
 		e.Attributes, e.Extended, e.Content, e.Chunks = final.Attributes, final.Extended, final.Content, final.Chunks
-		// The merge published the stored link count, which a peer's link or
-		// unlink moved; kept as it was, the next flush would store the old one.
-		if bytes.Equal(e.HardLinkId, merged.HardLinkId) {
-			e.HardLinkCounter = merged.HardLinkCounter
+		// The merge published the stored link id and count, which a peer's
+		// link or unlink moved; kept as they were, the next flush would store
+		// the old ones.
+		if len(e.HardLinkId) == 0 || bytes.Equal(e.HardLinkId, merged.HardLinkId) {
+			e.HardLinkId, e.HardLinkCounter = merged.HardLinkId, merged.HardLinkCounter
 		}
 		err := fh.entryChunkGroup.SetChunks(final.Chunks)
 		if err != nil {
