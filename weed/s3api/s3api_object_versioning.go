@@ -95,7 +95,7 @@ func (s3a *S3ApiServer) clearVersionNoncurrent(versionsDir, fileName string) {
 		}
 		cleared := proto.Clone(entry).(*filer_pb.Entry)
 		delete(cleared.Extended, s3_constants.ExtNoncurrentSinceNsKey)
-		err = s3a.conditionalUpdateEntry(versionsDir, cleared, entry)
+		_, err = s3a.conditionalUpdateEntry(versionsDir, cleared, entry)
 		if status.Code(err) != codes.FailedPrecondition {
 			if err != nil {
 				glog.V(1).Infof("clearVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
