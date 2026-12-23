@@ -639,6 +639,48 @@ func TestRecordPlanSources(t *testing.T) {
 	}
 }
 
+// A source left readonlyCanDelete by an earlier -apply can be merged again by
+// naming it; such a target, a tiered source, or an unnamed source still is not.
+func TestCreateMergePlan_ReadonlyCanDeleteSource(t *testing.T) {
+	marked := &master_pb.VolumeInformationMessage{Id: 87, Size: 100, ReadOnly: true, ReadOnlyCanDelete: true}
+	target := &master_pb.VolumeInformationMessage{Id: 83, Size: 200}
+	c := newMergeCmd(250000, marked, target)
+
+	plan, err := c.createMergePlan("*", []needle.VolumeId{83}, 87)
+	if err != nil {
+		t.Fatalf("directed: %v", err)
+	}
+	if got := plan.targets[87]; len(got) != 1 || got[0] != 83 {
+		t.Fatalf("directed: expected 87->83, got %v", plan.targets)
+	}
+
+	plan, err = c.createMergePlan("*", nil, 87)
+	if err != nil {
+		t.Fatalf("heuristic: %v", err)
+	}
+	if got := plan.targets[87]; len(got) != 1 || got[0] != 83 {
+		t.Fatalf("heuristic: expected 87->83, got %v", plan.targets)
+	}
+
+	plan, err = c.createMergePlan("*", nil, 0)
+	if err != nil {
+		t.Fatalf("unnamed: %v", err)
+	}
+	if len(plan.targets) != 0 {
+		t.Fatalf("unnamed: expected no plan, got %v", plan.targets)
+	}
+
+	if _, err = c.createMergePlan("*", []needle.VolumeId{87}, 83); err == nil || !strings.Contains(err.Error(), "volume 87 is readonly") {
+		t.Fatalf("marked target: expected readonly error, got %v", err)
+	}
+
+	tiered := &master_pb.VolumeInformationMessage{Id: 87, Size: 100, ReadOnly: true, ReadOnlyCanDelete: true, RemoteStorageName: "s3"}
+	c = newMergeCmd(250000, tiered, target)
+	if _, err = c.createMergePlan("*", []needle.VolumeId{83}, 87); err == nil || !strings.Contains(err.Error(), "volume 87 is readonly") {
+		t.Fatalf("tiered source: expected readonly error, got %v", err)
+	}
+}
+
 type mergeMarkVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
 	fail string

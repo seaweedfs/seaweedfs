@@ -72,7 +72,8 @@ func (c *commandFsMergeVolumes) Help() string {
 	as volume.mark -readonlyCanDelete does, so new writes go to other volumes
 	while it is emptied. The mark stays after the merge: vacuum and
 	volume.deleteEmpty remove the emptied volume, and volume.mark -writable takes
-	it back into use.
+	it back into use. A source marked this way is merged again only when it is
+	named with -fromVolumeId.
 `
 }
 
@@ -630,6 +631,12 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 	return nil
 }
 
+// refusesMerge: a source is only read and has its moved needles deleted, which
+// a readonlyCanDelete mark, such as the one -apply leaves, still allows.
+func refusesMerge(volume *master_pb.VolumeInformationMessage, asSource bool) bool {
+	return volume.GetReadOnly() && !(asSource && volume.GetReadOnlyCanDelete() && volume.GetRemoteStorageName() == "")
+}
+
 // mergePlan maps each source volume to candidate targets: a single-target
 // source sends every chunk there (historic behavior), a multi-target source
 // allocates per chunk under mu since TraverseBfs callbacks run in parallel.
@@ -744,10 +751,11 @@ func (c *commandFsMergeVolumes) createMergePlan(collection string, toVolumeIds [
 	l := len(volumeIds)
 	for i := 0; i < l; i++ {
 		volume := c.volumes[volumeIds[i]]
-		if volume.GetReadOnly() || c.getVolumeSize(volume) == 0 || !collectionMatcher.Matches(volume.GetCollection()) {
+		readOnly := refusesMerge(volume, fromVolumeId != 0 && volumeIds[i] == fromVolumeId)
+		if readOnly || c.getVolumeSize(volume) == 0 || !collectionMatcher.Matches(volume.GetCollection()) {
 
 			if fromVolumeId != 0 && volumeIds[i] == fromVolumeId || slices.Contains(toVolumeIds, volumeIds[i]) {
-				if volume.GetReadOnly() {
+				if readOnly {
 					return nil, fmt.Errorf("volume %d is readonly", volumeIds[i])
 				}
 				if c.getVolumeSize(volume) == 0 {
@@ -811,7 +819,7 @@ func (c *commandFsMergeVolumes) createDirectedMergePlan(collectionMatcher *wildc
 		if err != nil {
 			return nil, err
 		}
-		if volume.GetReadOnly() {
+		if refusesMerge(volume, vid == from) {
 			return nil, fmt.Errorf("volume %d is readonly", vid)
 		}
 		if !collectionMatcher.Matches(volume.GetCollection()) {
