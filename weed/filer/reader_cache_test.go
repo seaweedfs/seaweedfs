@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -1200,4 +1202,32 @@ func TestReaderCacheServesCachedChunkPastCacheCutoff(t *testing.T) {
 	if got := atomic.LoadInt32(&lookups); got != 0 {
 		t.Fatalf("looked up the volume %d times for a cached chunk", got)
 	}
+}
+
+// Under a budget a download that moved to fresh locations and failed there is
+// not fetched from them again by the fallback, under a second budget.
+func TestChunkDownloadWithinBudgetFallbackSkipsTriedLocations(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 30*time.Second)
+	fileId := "3077,02c3475d67aaf564"
+	lookup := &stagedLookup{
+		staleUrls: []string{"http://stale/" + fileId},
+		freshUrls: []string{"http://fresh/" + fileId},
+	}
+	rc := NewReaderCache(10, newMockChunkCacheForReaderCache(), lookup.lookup, &countingInvalidator{})
+	defer rc.destroy()
+
+	var fetches [][]string
+	rc.fetchChunkDataFn = func(ctx context.Context, buffer []byte, urlStrings []string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, fileId string, refreshUrls util_http.RefreshUrlsFunc) (int, error) {
+		fetches = append(fetches, urlStrings)
+		if refreshUrls != nil {
+			refreshUrls()
+		}
+		return 0, util_http.ErrTooManyRequests
+	}
+
+	var stream chunkStream
+	_, err := rc.readChunkAt(context.Background(), &stream, make([]byte, 100), fileId, nil, true, 0, 4<<20, false)
+	rc.releaseStream(&stream)
+	assert.ErrorIs(t, err, util_http.ErrTooManyRequests)
+	assert.Equal(t, [][]string{lookup.staleUrls}, fetches)
 }
