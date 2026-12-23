@@ -102,7 +102,7 @@ type VolumeServerOptions struct {
 	shutdownCtx context.Context
 	// gracefulStopTimeout caps each wait of a shutdown: for the open http
 	// requests, for closing their connections, and for gRPC. 0 keeps the
-	// defaults (30s, 1m, and no cap on gRPC).
+	// defaults (30s and 1m, 5m on a separate public port, no cap on gRPC).
 	gracefulStopTimeout time.Duration
 }
 
@@ -686,7 +686,7 @@ func (v VolumeServerOptions) startPublicHttpService(handler http.Handler, listen
 		glog.Fatalf("Volume server listener error:%v", e)
 	}
 
-	pubHttp := httpdown.HTTP{StopTimeout: 5 * time.Minute, KillTimeout: 5 * time.Minute}
+	pubHttp := v.newHttpDown(5*time.Minute, 5*time.Minute)
 	publicHttpDown := multiHttpdownServer{pubHttp.Serve(&http.Server{Handler: handler}, publicListener)}
 	if publicLocalListener != nil {
 		publicHttpDown = append(publicHttpDown, pubHttp.Serve(&http.Server{Handler: handler}, publicLocalListener))
@@ -698,6 +698,13 @@ func (v VolumeServerOptions) startPublicHttpService(handler http.Handler, listen
 	}()
 
 	return publicHttpDown
+}
+
+func (v VolumeServerOptions) newHttpDown(stopTimeout, killTimeout time.Duration) httpdown.HTTP {
+	if v.gracefulStopTimeout > 0 {
+		stopTimeout, killTimeout = v.gracefulStopTimeout, v.gracefulStopTimeout
+	}
+	return httpdown.HTTP{StopTimeout: stopTimeout, KillTimeout: killTimeout}
 }
 
 // startClusterHttpService starts the volume cluster HTTP server and
@@ -722,13 +729,7 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, liste
 		glog.Fatalf("Volume server listener error:%v", e)
 	}
 
-	httpDown := httpdown.HTTP{
-		KillTimeout: time.Minute,
-		StopTimeout: 30 * time.Second,
-	}
-	if v.gracefulStopTimeout > 0 {
-		httpDown.StopTimeout, httpDown.KillTimeout = v.gracefulStopTimeout, v.gracefulStopTimeout
-	}
+	httpDown := v.newHttpDown(30*time.Second, time.Minute)
 	httpS := &http.Server{Handler: handler}
 
 	if viper.GetString("https.volume.ca") != "" {
