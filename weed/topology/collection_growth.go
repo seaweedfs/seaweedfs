@@ -3,6 +3,7 @@ package topology
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -64,6 +65,7 @@ func (t *Topology) FenceGrowth(collectionName string) (c *Collection, finish fun
 	return c, func(deleted bool) {
 		if deleted {
 			c.growth.deleted.Store(true)
+			t.deletes.Add(1)
 			t.DeleteCollection(collectionName)
 			// unpublished with its fence up, which no longer counts
 			t.fences.Add(-1)
@@ -143,6 +145,35 @@ func inCollections(collections []*Collection, vid needle.VolumeId) bool {
 	return false
 }
 
+// GrowRequestLayout returns the layout a queued grow request is for. A request
+// whose assign saw a collection a delete has fenced since, or one unpublished
+// with no unfenced collection under its name now, is fenced too: it gets that
+// collection's own layout, nil once gone, to release its claim, and does not
+// publish the name again. A request that follows the collection published in
+// its place, while no delete finished since the assign, is bound to it, so
+// that collection's delete fences it too. A delete that fences it during the lookup
+// waits for the lookup before it unpublishes the name, and the lookup never
+// waits behind a delete for the volume in flight.
+func (t *Topology) GrowRequestLayout(option *VolumeGrowOption) (vl *VolumeLayout, fenced bool) {
+	if c := option.collection; c != nil {
+		for !c.isDeleting() {
+			if c.growth.lock.TryRLock() {
+				defer c.growth.lock.RUnlock()
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		published, found := t.FindCollection(c.Name)
+		if c.isDeleting() || !found || published.isDeleting() || published != c && t.deletes.Load() != option.deletesSeen {
+			vl, _ = c.GetVolumeLayout(option.ReplicaPlacement, option.Ttl, option.DiskType)
+			return vl, true
+		}
+		option.collection = published
+		return published.GetOrCreateVolumeLayout(option.ReplicaPlacement, option.Ttl, option.DiskType), false
+	}
+	return t.GetVolumeLayout(option.Collection, option.ReplicaPlacement, option.Ttl, option.DiskType), false
+}
+
 func (c *Collection) unlockForGrowth() {
 	c.growth.lock.RUnlock()
 }
@@ -150,19 +181,27 @@ func (c *Collection) unlockForGrowth() {
 // lockForGrowth holds off a delete of the grow request's collection while
 // growth creates one volume in it, and fails once a delete fenced it. A
 // collection dropped only because its last layout emptied is followed to the
-// one now published under its name, where the volume registers.
+// one now published under its name, where the volume registers, only while no
+// delete finished since the request resolved its collection: that delete may
+// have removed the name in between.
 func (t *Topology) lockForGrowth(option *VolumeGrowOption) bool {
-	for {
+	for followed := false; ; followed = true {
 		c := option.collection
 		c.growth.lock.RLock()
-		if c.isDeleting() {
+		if c.isDeleting() || followed && t.deletes.Load() != option.deletesSeen {
 			c.growth.lock.RUnlock()
+			if followed {
+				t.deleteEmptyCollection(c)
+			}
 			return false
 		}
 		if published, found := t.FindCollection(c.Name); found && published == c {
 			return true
 		}
 		c.growth.lock.RUnlock()
+		if t.deletes.Load() != option.deletesSeen {
+			return false
+		}
 		option.collection = t.getOrCreateCollection(c.Name)
 	}
 }

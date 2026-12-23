@@ -37,7 +37,10 @@ type VolumeGrowRequest struct {
 }
 
 func (vg *VolumeGrowRequest) Equals(req *VolumeGrowRequest) bool {
-	return reflect.DeepEqual(vg.Option, req.Option) && vg.Count == req.Count && vg.Force == req.Force
+	a, b := *vg.Option, *req.Option
+	a.collection, a.deletesSeen = nil, 0
+	b.collection, b.deletesSeen = nil, 0
+	return reflect.DeepEqual(a, b) && vg.Count == req.Count && vg.Force == req.Force
 }
 
 const DefaultReservationTimeout = 5 * time.Minute
@@ -79,6 +82,8 @@ type VolumeGrowOption struct {
 	// collection is the collection the grow request started in, so a delete
 	// of it stops the request instead of the request recreating it.
 	collection *Collection
+	// deletesSeen is Topology.deletes when collection was resolved.
+	deletesSeen uint64
 
 	Collection         string                        `json:"collection,omitempty"`
 	ReplicaPlacement   *super_block.ReplicaPlacement `json:"replication,omitempty"`
@@ -155,9 +160,13 @@ func (vg *VolumeGrowth) AutomaticGrowByType(option *VolumeGrowOption, grpcDialOp
 	return result, err
 }
 func (vg *VolumeGrowth) GrowByCountAndType(grpcDialOption grpc.DialOption, targetCount uint32, option *VolumeGrowOption, topo *Topology) (result []*master_pb.VolumeLocation, err error) {
-	// Taken before waiting for the lock: a delete that lands while this request
-	// waits behind another grow stops it as well.
-	collection := topo.getOrCreateCollection(option.Collection)
+	// Taken before waiting for the lock, or by the assign that queued this
+	// request: a delete that lands in between stops it as well.
+	collection, deletesSeen := option.collection, option.deletesSeen
+	if collection == nil {
+		deletesSeen = topo.deletes.Load()
+		collection = topo.getOrCreateCollection(option.Collection)
+	}
 	vg.accessLock.Lock()
 	defer vg.accessLock.Unlock()
 
@@ -169,6 +178,7 @@ func (vg *VolumeGrowth) GrowByCountAndType(grpcDialOption grpc.DialOption, targe
 	placed.layoutLoad = nil
 	placed.refused = nil
 	placed.collection = collection
+	placed.deletesSeen = deletesSeen
 	option = &placed
 	retries := 0
 	for i := uint32(0); i < targetCount; i++ {
