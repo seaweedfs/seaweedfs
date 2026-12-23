@@ -279,9 +279,6 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	if err != nil {
 		return lockRefusalStatus(err)
 	}
-	if held == nil {
-		return sendForwardedRenameEnd(req, stream, fs.finishRename(afterCommitCtx, effects, req.Signatures))
-	}
 	// Committed. The held responses go out while the rename finishes what the
 	// commit leaves (events, chunk deletions, remote copies): a client that
 	// stopped reading cannot hold that work up, and a slow remote copy does
@@ -293,12 +290,24 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		defer close(finished)
 		lastEventTsNs = fs.finishRename(afterCommitCtx, effects, req.Signatures)
 	}()
-	err = held.release()
-	<-finished
-	if err != nil {
-		return err
+	if held != nil {
+		err = held.release()
 	}
-	return sendForwardedRenameEnd(req, stream, lastEventTsNs)
+	keepAlive := time.NewTicker(renameKeepAlive)
+	defer keepAlive.Stop()
+	for {
+		select {
+		case <-finished:
+			if err != nil {
+				return err
+			}
+			return sendForwardedRenameEnd(req, stream, lastEventTsNs)
+		case <-keepAlive.C:
+			if err == nil {
+				err = sendRenameKeepAlive(stream)
+			}
+		}
+	}
 }
 
 // sendForwardedRenameEnd ends a forwarded rename's responses with one that
@@ -400,10 +409,16 @@ func (fs *FilerServer) finishRename(ctx context.Context, effects *renameEffects,
 	return eventSink.Last().GetTsNs()
 }
 
-// renameKeepAlive is how long a rename that holds its responses leaves its
-// client without any. weed mount gives a rename up after 20 seconds of silence,
-// and moving a large directory takes longer.
+// renameKeepAlive is how long a rename leaves its client without a response
+// while it holds them and while it finishes. weed mount gives a rename up after
+// 20 seconds of silence, and moving a large directory takes longer.
 var renameKeepAlive = 5 * time.Second
+
+// sendRenameKeepAlive sends an event without entries: clients of any version
+// pass over it.
+func sendRenameKeepAlive(stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
+	return stream.Send(&filer_pb.StreamRenameEntryResponse{EventNotification: &filer_pb.EventNotification{}})
+}
 
 // renameResponseBuffer holds a rename's responses for its client until the
 // transaction that produced them has committed.
@@ -427,10 +442,7 @@ func (b *renameResponseBuffer) Send(resp *filer_pb.StreamRenameEntryResponse) er
 		return nil
 	}
 	*b.heardAt = time.Now()
-	// An event without entries: clients of any version pass over it.
-	return b.SeaweedFiler_StreamRenameEntryServer.Send(&filer_pb.StreamRenameEntryResponse{
-		EventNotification: &filer_pb.EventNotification{},
-	})
+	return sendRenameKeepAlive(b.SeaweedFiler_StreamRenameEntryServer)
 }
 
 func (b *renameResponseBuffer) release() error {
