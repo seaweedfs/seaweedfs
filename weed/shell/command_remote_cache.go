@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage/yandex"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -129,7 +130,11 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 	} else if fileEntry == nil && remote.Path != "" {
 		// a dry run, or a filer with -remoteLazyFetch=false, imports nothing on lookup;
 		// the root of a bucket is a directory
-		if remoteEntry, statErr := remoteStorage.StatFile(remote); statErr == nil && remoteEntry != nil {
+		remoteEntry, statErr := remoteStorage.StatFile(remote)
+		if statErr != nil && !errors.Is(statErr, remote_storage.ErrRemoteObjectNotFound) && !errors.Is(statErr, yandex.ErrDirectory) {
+			return fmt.Errorf("failed to stat %s on the remote: %w", fileToSync, statErr)
+		}
+		if statErr == nil && remoteEntry != nil {
 			remoteFiles[string(fileToSync)] = remoteEntry
 			isFile = true
 		}

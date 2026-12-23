@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage/yandex"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -124,7 +126,8 @@ func (f *mountFiler) see(path util.FullPath) string {
 // stat takes the key as the path without its leading slash.
 type objectRemote struct {
 	remote_storage.RemoteStorageClient
-	etags map[string]string
+	etags   map[string]string
+	statErr error
 }
 
 func (r *objectRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
@@ -134,6 +137,9 @@ func (r *objectRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorage
 func (r *objectRemote) HasBucket() bool { return true }
 
 func (r *objectRemote) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	if r.statErr != nil {
+		return nil, r.statErr
+	}
 	if etag, found := r.etags["/"+loc.Path[1:]]; found {
 		return remoteStamp(etag), nil
 	}
@@ -342,6 +348,43 @@ func TestRemoteCacheOfABucketRootTheFilerDoesNotKnow(t *testing.T) {
 			continue
 		}
 		require.Equal(t, "v1 [cached v1]", fake.see("/mnt/f"), output)
+	}
+}
+
+// A stat that fails for another reason than a missing object is reported, not
+// taken for a directory. A remote that tells a directory from a file is listed.
+func TestRemoteCacheOfAPathWhoseStatFails(t *testing.T) {
+	for _, tc := range []struct {
+		statErr error
+		remote  map[string]string
+		dir     string
+		wantErr bool
+	}{
+		{errors.New("access denied"), map[string]string{"/f": "v1"}, "/mnt/f", true},
+		{fmt.Errorf("stat yandex /new: %w", yandex.ErrDirectory), map[string]string{"/new/f": "v1"}, "/mnt/new", false},
+	} {
+		for _, dryRun := range []bool{true, false} {
+			fake := &mountFiler{entries: make(map[util.FullPath]*filer_pb.Entry)}
+			conf := &remote_pb.RemoteConf{Name: tc.dir, Type: t.Name()}
+			remote_storage.RemoteStorageClientMakers[conf.Type] = &objectRemote{etags: tc.remote, statErr: tc.statErr}
+			var out strings.Builder
+			err := (&commandRemoteCache{}).doComprehensiveSync(newFsDuTestCommandEnv(t, fake), &out, "/mnt", &remote_pb.RemoteStorageLocation{Name: conf.Name, Bucket: "b", Path: "/"},
+				util.FullPath(tc.dir), conf, true, true, 1, 0, 0, dryRun, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError)))
+			delete(remote_storage.RemoteStorageClientMakers, conf.Type)
+			output := out.String()
+			if tc.wantErr {
+				require.ErrorIs(t, err, tc.statErr, output)
+				require.Empty(t, fake.lists, output)
+				require.Empty(t, fake.entries, output)
+				continue
+			}
+			require.NoError(t, err, output)
+			if dryRun {
+				require.Contains(t, output, "UPDATE: /mnt/new/f\n")
+			} else {
+				require.Equal(t, "v1 [cached v1]", fake.see("/mnt/new/f"), output)
+			}
+		}
 	}
 }
 
