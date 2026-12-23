@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -150,4 +151,37 @@ func TestNewDiskLocation_CreatesIdxDirectory(t *testing.T) {
 	if _, err := os.Stat(idxDir); err != nil {
 		t.Fatalf("idx dir not created: %v", err)
 	}
+}
+
+func TestLoadExistingVolumesCountsWhileVolumesChange(t *testing.T) {
+	dir := t.TempDir()
+	loc := &DiskLocation{Directory: dir, IdxDirectory: dir, DiskType: types.HardDriveType}
+	loc.volumes = make(map[needle.VolumeId]*Volume)
+	loc.ecVolumes = make(map[needle.VolumeId]*erasure_coding.EcVolume)
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			vid := needle.VolumeId(i%8 + 1)
+			loc.SetVolume(vid, &Volume{Id: vid})
+			loc.volumesLock.Lock()
+			delete(loc.volumes, vid)
+			loc.volumesLock.Unlock()
+			loc.ecVolumesLock.Lock()
+			loc.ecVolumes[vid] = &erasure_coding.EcVolume{}
+			delete(loc.ecVolumes, vid)
+			loc.ecVolumesLock.Unlock()
+		}
+	})
+	for range 20 {
+		loc.loadExistingVolumesWithId(NeedleMapInMemory, 0, 0)
+	}
+	close(done)
+	wg.Wait()
 }
