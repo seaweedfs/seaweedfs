@@ -198,6 +198,9 @@ func (s3a *S3ApiServer) enforceBucketQuotas(ctx context.Context, buckets []*file
 			return err
 		}
 		cleared, err := filer.ClearReadOnlyWithoutQuota(ctx, client, s3a.option.BucketsPath, locked)
+		for _, bucketName := range cleared {
+			stats.UpdateBucketQuotaMetrics(bucketName, 0, false)
+		}
 		if len(cleared) > 0 {
 			glog.V(0).Infof("buckets %v are writable again: their quota was removed meanwhile", cleared)
 		}

@@ -130,6 +130,11 @@ func TestEnforceBucketQuotasKeepsChangesMadeMeanwhile(t *testing.T) {
 		s3a.enforceBucketQuotas(context.Background(), []*filer_pb.Entry{{Name: "full", Quota: 1000}}, map[string]*CollectionInfo{"full": {Size: 2000}})
 
 		require.Equal(t, tc.wantReadOnly, conf().MatchStorageRule("/buckets/full/").ReadOnly, tc.name)
+		wantGauge := 0.0
+		if tc.wantReadOnly {
+			wantGauge = 1
+		}
+		require.Equal(t, wantGauge, testutil.ToFloat64(stats.S3BucketReadOnlyGauge.WithLabelValues("full")), tc.name)
 		require.Equal(t, "1d", conf().MatchStorageRule("/meanwhile/").Ttl)
 	}
 }
