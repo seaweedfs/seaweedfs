@@ -976,18 +976,21 @@ const DefaultNeedleSizeEstimate uint64 = 1024 * 1024 // 1 MB
 
 func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption, volumeLayout *VolumeLayout, expectedDataSize uint64) (fileId string, count uint64, volumeLocationList *VolumeLocationList, shouldGrow bool, err error) {
 	var vid needle.VolumeId
+	deletes := t.deletes.Load()
+	droppedBefore := volumeLayout.isDropped()
 	vid, count, volumeLocationList, shouldGrow, err = volumeLayout.PickForWrite(requestedCount, option)
 	// Its volumes are about to be deleted: a write placed there is lost, and a
 	// grow queued for it would recreate the collection after the delete.
-	deletes := t.deletes.Load()
 	c, found := t.FindCollection(option.Collection)
 	if found && c.isDeleting() {
 		return "", 0, nil, false, fmt.Errorf("collection %q is being deleted", option.Collection)
 	}
 	// nor into one recreated under the name once the delete is done; an assign
-	// retries a failed pick with this option
+	// retries a failed pick with this option. A layout leaves its collection
+	// only once it is dropped, so one dropped during this pick still names it,
+	// and a delete that dropped it moved deletes past the one bound.
 	bound := func() bool {
-		if found && option.collection == nil && c.hasLayout(volumeLayout) {
+		if found && option.collection == nil && (c.hasLayout(volumeLayout) || !droppedBefore && volumeLayout.isDropped()) {
 			option.collection, option.deletesSeen = c, deletes
 		}
 		return option.collection != nil
@@ -1005,10 +1008,6 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	}
 	nextFileId, err := t.nextFileId(requestedCount)
 	if err != nil {
-		if !bound() && found && volumeLayout.isDropped() {
-			// the picked volume left, and the layout with it, while the ids were recorded
-			option.collection, option.deletesSeen = c, deletes
-		}
 		return "", 0, nil, shouldGrow, fmt.Errorf("record file ids as handed out: %w", err)
 	}
 	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {

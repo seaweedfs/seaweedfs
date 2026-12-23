@@ -466,6 +466,44 @@ func TestAssignRetryKeepsTheCollectionOfALayoutGoneDuringThePick(t *testing.T) {
 	}
 }
 
+// The collection stays published by another layout, so the write still asks
+// for the growth that brings its layout back.
+func TestWriteFromALayoutGoneDuringThePickAsksForGrowth(t *testing.T) {
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":4096, "replication":"000"},{"id":2, "size":4096, "replication":"001"}], "limit":10}}}}`, 30*1024*1024)
+	option := &VolumeGrowOption{ReplicaPlacement: vl.rp, Ttl: needle.EMPTY_TTL, DiskType: types.HardDriveType}
+	topo.fileIdCeilingLock.Lock()
+	type pick struct {
+		shouldGrow bool
+		err        error
+	}
+	picked := make(chan pick, 1)
+	go func() {
+		_, _, _, shouldGrow, err := topo.PickForWrite(1, option, vl, 0)
+		picked <- pick{shouldGrow, err}
+	}()
+	waitForLockWaiter(t, "(*Topology).recordFileIdCeiling")
+	dn := topo.Lookup("", 1)[0]
+	v, err := dn.GetVolumesById(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topo.UnRegisterVolumeLayout(v, dn)
+	if _, found := topo.FindCollection(""); !found {
+		t.Fatal("test setup: the collection went away with the layout")
+	}
+	topo.fileIdCeilingLock.Unlock()
+	p := <-picked
+	if p.err != nil {
+		t.Fatal(p.err)
+	}
+	if !p.shouldGrow {
+		t.Error("a write from a layout that went away while its ids were recorded asked for no growth")
+	}
+	if option.collection == nil {
+		t.Error("a write from a layout that went away while its ids were recorded kept no collection")
+	}
+}
+
 func TestFailedGrowListsNoCollection(t *testing.T) {
 	topo := NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
 	rp, _ := super_block.NewReplicaPlacementFromString("000")
