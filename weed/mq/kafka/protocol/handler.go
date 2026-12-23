@@ -846,6 +846,8 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 		// Close input channels to stop accepting new requests
 		close(controlChan)
 		close(dataChan)
+		// A response write to a client that stopped reading would otherwise hold wg.Wait() forever.
+		_ = conn.SetWriteDeadline(time.Now().Add(timeoutConfig.WriteTimeout))
 		// Wait for worker goroutines to finish processing and sending responses
 		wg.Wait()
 		// NOW close responseChan (safe — all senders have exited)
