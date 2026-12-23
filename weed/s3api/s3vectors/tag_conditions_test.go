@@ -265,6 +265,7 @@ func TestValidateVectorPolicyConditions(t *testing.T) {
 		`{"Null":{"aws:ResourceTag/owner":true}}`,
 		`{"StringEquals":{"aws:ResourceTag/env":["prod","staging"]}}`,
 		`{"NumericLessThan":{"aws:RequestTag/priority":10}}`,
+		`{"StringEquals":{"aws:resourcetag/env":"prod"}}`,
 	} {
 		if err := validateVectorPolicy(withCondition(ok)); err != nil {
 			t.Errorf("%s rejected: %v", ok, err)
@@ -274,7 +275,6 @@ func TestValidateVectorPolicyConditions(t *testing.T) {
 		`{"StringEquals":{"aws:SourceIp":"10.0.0.1"}}`,
 		`{"StringEquals":{"s3tables:TableBucketTag/env":"prod"}}`,
 		`{"StringEquals":{"aws:ResourceTag/":"prod"}}`,
-		`{"StringEquals":{"aws:resourcetag/env":"prod"}}`,
 		`{"StringEqualsIfExists":{"aws:ResourceTag/env":"prod"}}`,
 		`{"NoSuchOperator":{"aws:ResourceTag/env":"prod"}}`,
 		`"aws:ResourceTag/env"`,
@@ -375,5 +375,15 @@ func TestIndexNameStaysInsideTheBucket(t *testing.T) {
 	}
 	if len(outside) > 0 {
 		t.Fatalf("lookups left the named bucket: %v", outside)
+	}
+}
+
+func TestVectorPolicyConditionKeyNamesIgnoreCase(t *testing.T) {
+	policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3vectors:*","Resource":"*","Condition":{"StringEquals":{"AWS:ResourceTag/a":"b"}}}]}`
+	if err := validateVectorPolicy(policy); err != nil {
+		t.Fatalf("policy rejected: %v", err)
+	}
+	if !readsResourceTags(policy) {
+		t.Error("the policy reads resource tags")
 	}
 }
