@@ -442,6 +442,11 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 		if named.name != volumeID { // a named holder serves the volume by its name
 			return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume must be the --named-volume name "+named.name, false)
 		}
+		if frozen { // the holder refuses a frozen detach; its record is not read for one
+			const msg = "frozen detach is not supported in this release; stop the guest and send a plain detach"
+			policy, _ := answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, answer.Domain("frozen_detach_unsupported", false, msg)))
+			return chunkWriteFailure("detach", stdout, stderr, policy.Exit, "frozen_detach_unsupported", msg, false)
+		}
 		if ask, exit := namedDetachFirst(named, *at, volumeID, timeout, stdout, stderr); !ask {
 			return exit
 		}

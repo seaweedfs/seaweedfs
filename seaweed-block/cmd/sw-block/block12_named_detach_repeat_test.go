@@ -13,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // reclaimNamed claims a Detached named record at its exact version, as the
@@ -157,5 +158,43 @@ func TestBlock12NamedDetachRefusesAnotherVolumeName(t *testing.T) {
 		"--chunk-filer", "filer:18888", "--status-addr", "127.0.0.1:1", "--timeout", "2s")
 	if code == 0 || strings.Contains(out, "ALREADY_DETACHED") || !strings.Contains(out+errOut, codeBadRequestCLI) {
 		t.Fatalf("exit %d %s %s; want the bad-request refusal, no seal answered", code, out, errOut)
+	}
+}
+
+// A named detach with --frozen is refused before its record is read, with
+// the holder's own reason frozen_detach_unsupported: the record already
+// shows the seal, and a frozen detach is never answered ALREADY_DETACHED.
+// Both a past and a future freeze origin are refused; no filer is dialed
+// and the process is never asked.
+func TestBlock12NamedFrozenDetachIsRefusedBeforeTheRecord(t *testing.T) {
+	store := newMemChunkStore()
+	useMemChunkStore(t, store)
+	v := cliNamedVolume(t, store, "n") // claimed at epoch 1, detached
+	var dials atomic.Int64
+	prevDial := dialChunkFiler
+	dialChunkFiler = func(addr string, tls link.TLSFiles) (chunkstore.Filer, func() error, error) {
+		dials.Add(1)
+		return prevDial(addr, tls)
+	}
+	t.Cleanup(func() { dialChunkFiler = prevDial })
+	var asked atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { asked.Add(1) }))
+	defer srv.Close()
+	for _, o := range []struct {
+		name   string
+		origin time.Time
+	}{{"past origin", time.Now().Add(-time.Minute)}, {"future origin", time.Now().Add(time.Hour)}} {
+		t.Run(o.name, func(t *testing.T) {
+			before, beforeAsked := dials.Load(), asked.Load()
+			code, out, errOut := runChunkWithin(t, 30*time.Second, "detach", "--volume", "n", "--named-volume", "n", "--at", v.ID.String()+",1",
+				"--frozen", "--freeze-started-at-ns", strconv.FormatInt(o.origin.UnixNano(), 10),
+				"--chunk-filer", "filer:18888", "--status-addr", srv.URL, "--timeout", "2s")
+			if code == 0 || strings.Contains(out, "ALREADY_DETACHED") || !strings.Contains(out+errOut, "frozen_detach_unsupported") {
+				t.Errorf("exit %d %s %s; want frozen_detach_unsupported, no seal answered", code, out, errOut)
+			}
+			if d, a := dials.Load()-before, asked.Load()-beforeAsked; d != 0 || a != 0 {
+				t.Errorf("the filer was dialed %d times and the process asked %d times; want neither", d, a)
+			}
+		})
 	}
 }
