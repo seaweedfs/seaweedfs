@@ -214,6 +214,12 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 		return nil, err
 	}
 
+	// Peers go in before Start: a server resuming its log campaigns early
+	// only with the peers it has by then.
+	if err := s.raftServer.Init(); err != nil {
+		return nil, err
+	}
+
 	// In single-master mode resuming state, the log is not empty so the
 	// normal self-join path won't promote to leader. The server will
 	// self-elect after the election timeout, so use a tiny timeout to
@@ -221,12 +227,6 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 	fastResume := option.SingleMaster && option.RaftResumeState && !s.raftServer.IsLogEmpty()
 	if fastResume {
 		s.raftServer.SetElectionTimeout(time.Millisecond)
-	}
-
-	// Peers go in before Start: a server resuming its log campaigns early
-	// only with the peers it has by then.
-	if err := s.raftServer.Init(); err != nil {
-		return nil, err
 	}
 	for name, peer := range s.peers {
 		if err := s.raftServer.AddPeer(name, peer.ToGrpcAddress()); err != nil {
