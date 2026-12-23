@@ -258,6 +258,11 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	callCtx, end := commit.begin(ctx)
 	resp, err := wfs.appendToEntryOnce(callCtx, request)
 	end()
+	if filer_pb.IsNotWriteOwner(err) {
+		// Refused before anything was stored, while the filers' rings
+		// disagree on the entry's owner: the bytes stay for a retry.
+		return true, err
+	}
 	switch status.Code(err) {
 	case codes.Unimplemented:
 		// A filer without the call placed nothing: flush as before.
@@ -277,8 +282,8 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 		err = errors.New("the filer did not check the append's conditions")
 	}
 
-	// From here the record may be in the file. Apart from the two condition
-	// codes above, AppendToEntryResponse carries no error code, so a refusal
+	// From here the record may be in the file. Apart from the refusals
+	// above, AppendToEntryResponse carries no error code, so a refusal
 	// (WORM, scope, a lost lock) cannot be told from a lost reply, and every
 	// other error is an unknown outcome. The bytes
 	// are given up whatever happens below, or a later flush would publish

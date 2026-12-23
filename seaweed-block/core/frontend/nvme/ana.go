@@ -20,3 +20,13 @@ type ANAProvider interface {
 	ANAGroupID() uint32
 	ANAChangeCount() uint64
 }
+
+// anaReport is what a host learns about the path from the ANA log page.
+type anaReport struct {
+	state       ANAState
+	changeCount uint64
+}
+
+func readANAReport(ana ANAProvider) anaReport {
+	return anaReport{state: ana.ANAState(), changeCount: ana.ANAChangeCount()}
+}

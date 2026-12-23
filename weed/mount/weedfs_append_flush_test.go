@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -48,6 +49,8 @@ type appendFiler struct {
 	// afterLookup and afterAppend, when set, run once: after a lookup read the
 	// entry, after an append is stored
 	afterLookup, afterAppend func()
+	// notOwnerFor: this many appends are refused as NOT_WRITE_OWNER
+	notOwnerFor atomic.Int32
 }
 
 func (s *appendFiler) entry() *filer_pb.Entry {
@@ -101,6 +104,10 @@ func (s *appendFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntry
 
 func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
 	s.appends.Add(1)
+	if s.notOwnerFor.Add(-1) >= 0 {
+		st, _ := status.New(codes.Unavailable, "not the write owner").WithDetails(&errdetails.ErrorInfo{Reason: filer_pb.NotWriteOwnerReason})
+		return nil, st.Err()
+	}
 	s.mu.Lock()
 	s.lastAppend = proto.Clone(req).(*filer_pb.AppendToEntryRequest)
 	if req.MustExist && s.stored == nil {
@@ -570,6 +577,45 @@ func TestAppendWithLostReplyIsNeverSentAgain(t *testing.T) {
 	}
 	if got := fake.appends.Load(); got != 1 {
 		t.Fatalf("AppendToEntry calls = %d, want 1: a second send places the record twice", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+}
+
+// A filer refuses an append as not its own while the rings disagree, before
+// storing anything: the flush sends it again and the record is placed once.
+func TestAppendRefusedAsNotWriteOwnerIsSentAgain(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.notOwnerFor.Store(1)
+	oldSleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { metadataFlushSleep = oldSleep })
+
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("fsync = %v, want OK", got)
+	}
+	if got := fake.appends.Load(); got != 2 {
+		t.Fatalf("AppendToEntry calls = %d, want 2", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+}
+
+// Refused every time, the record stays with the handle for a later flush.
+func TestAppendAlwaysRefusedAsNotWriteOwnerKeepsTheRecord(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.notOwnerFor.Store(1 << 20)
+	oldSleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { metadataFlushSleep = oldSleep })
+
+	if got := flushAppendHandle(wfs, fh); got == fuse.OK {
+		t.Fatal("fsync = OK, want an error")
+	}
+	if !fh.dirtyMetadata {
+		t.Fatal("the handle gave its bytes up")
+	}
+	fake.notOwnerFor.Store(0)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
 	}
 	wantFileOfThreeRecords(t, fh, fake)
 }

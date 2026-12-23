@@ -2,6 +2,7 @@ package filer
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -69,5 +70,70 @@ func TestOnBucketEventsRenameIntoBucketsRootCreatesBucket(t *testing.T) {
 	}
 	if len(store.deleted) != 0 {
 		t.Fatalf("deleted buckets = %v, want []", store.deleted)
+	}
+}
+
+func TestFilerConfReloadConcurrentReadNoRace(t *testing.T) {
+	f := newTestFiler(t, newStubFilerStore(), nil)
+	event := &filer_pb.SubscribeMetadataResponse{
+		Directory: DirectoryEtcSeaweedFS,
+		EventNotification: &filer_pb.EventNotification{
+			NewEntry: &filer_pb.Entry{
+				Name:    FilerConfName,
+				Content: []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`),
+			},
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 10 {
+			f.onMetadataChangeEvent(event)
+		}
+	}()
+	ctx := context.Background()
+	for i := range 10 {
+		entry := &Entry{FullPath: util.FullPath(fmt.Sprintf("/data/file%d", i))}
+		if err := f.CreateEntry(ctx, entry, nil, false, false, nil, false, 0); err != nil {
+			t.Error(err)
+		}
+	}
+	<-done
+	if !SyncWrite(f.syncWriteContext(ctx, "/data/file")) {
+		t.Fatal("expected fsync after filer.conf reload")
+	}
+}
+
+func TestFilerConfConcurrentLookup(t *testing.T) {
+	f := newTestFiler(t, newStubFilerStore(), nil)
+	entry := &filer_pb.Entry{Content: []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 10 {
+			f.reloadFilerConfiguration(entry)
+			if !f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+				t.Error("missing reloaded rule")
+			}
+			f.LoadFilerConf() // no filer.conf in the store
+			if f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+				t.Error("stale rule after loading empty configuration")
+			}
+		}
+	}()
+	for range 100 {
+		f.FilerConf.MatchStorageRule("/data/file")
+	}
+	<-done
+}
+
+func TestFilerConfFirstReload(t *testing.T) {
+	for _, initial := range []*FilerConf{nil, {}} {
+		f := &Filer{FilerConf: initial}
+		f.reloadFilerConfiguration(&filer_pb.Entry{Content: []byte(`{"locations":[{"locationPrefix":"/data/","fsync":true}]}`)})
+		if f.FilerConf == nil || !f.FilerConf.MatchStorageRule("/data/file").GetFsync() {
+			t.Error("missing fsync rule after first reload")
+		}
 	}
 }
