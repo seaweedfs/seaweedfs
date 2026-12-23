@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -65,7 +66,7 @@ func sameRemoteObject(src, cached *filer_pb.Entry) bool {
 	if srcRemote == nil || cachedRemote == nil {
 		return srcRemote == cachedRemote
 	}
-	return srcRemote.RemoteETag == cachedRemote.RemoteETag &&
+	return remote_storage.SameETag(srcRemote.RemoteETag, cachedRemote.RemoteETag) &&
 		srcRemote.RemoteMtime == cachedRemote.RemoteMtime &&
 		srcRemote.RemoteSize == cachedRemote.RemoteSize
 }

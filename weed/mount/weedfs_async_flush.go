@@ -76,7 +76,7 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 		if wfs.handleDeleted(fh) {
 			glog.V(3).Infof("completeAsyncFlush inode %d: file was unlinked, skipping metadata flush", fh.inode)
 		} else if savedPath := util.FullPath(fh.savedDir).Child(fh.savedName); !fh.unpublishedCreate() && !wfs.savedPathOwned(fh, savedPath) &&
-			!wfs.refreshLinkedHandle(fh, fh.baseEntry.Load().GetHardLinkId()) {
+			!wfs.refreshLinkedHandle(fh, fh.baseEntry.Load().GetHardLinkId()) && len(fh.baseEntry.Load().GetHardLinkId()) == 0 {
 			// The saved path no longer maps to this inode — the file was
 			// renamed (or deleted and recreated). Flushing metadata under
 			// the old path would re-insert a stale entry into the meta
@@ -84,6 +84,8 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 			// create has no stored entry to go stale: its flush creates the
 			// entry only if the name is free, or is refused and retained.
 			// A hard-linked file goes on under a name its inode still has.
+			// It can live on under one not known here as well: its flush is
+			// then refused and retained, too.
 			glog.V(3).Infof("completeAsyncFlush inode %d: saved path %s/%s no longer maps to this inode, skipping metadata flush",
 				fh.inode, fh.savedDir, fh.savedName)
 		} else {

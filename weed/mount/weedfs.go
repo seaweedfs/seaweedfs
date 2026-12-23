@@ -1328,6 +1328,10 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if listener != nil {
 		listener(invalidation)
 	}
+	// Noted before the names move, so that no request finds them moved and
+	// nothing noted.
+	losing := wfs.losingName(invalidation)
+	wfs.inodeToPath.LoseName(losing...)
 	wfs.invalidateKernelDirListing(invalidation.Path)
 	if !wfs.ownEvent(invalidation) {
 		wfs.nameOpenHardLink(invalidation)
@@ -1383,6 +1387,15 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 			wfs.removeAliasOfHardLink(invalidation.Path, invalidation.LiveHardLinkId, len(cached.HardLinkId) > 0)
 		}
 	}
+	// And again: a lookup in between still found the file by its old name, and
+	// took the note away.
+	wfs.inodeToPath.LoseName(losing...)
+	if invalidation.RenamedTo != "" {
+		// What still has the old name took it after the rename.
+		wfs.inodeToPath.KeepName(invalidation.Path)
+	}
+	// The kernel holds a lookup of an inode without a handle as well.
+	detached = detached || len(losing) > 0 && invalidation.RenamedTo != ""
 	// A rename over an existing file destroys it, so its handle must not flush
 	// the old content back over what took the name. Marked from here, holding
 	// no other handle's lock.
@@ -1560,8 +1573,8 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// flush publishing under the wrong name or not at all. A rename or a
 	// delete names the file it moved or removed; any other event is skipped
 	// only when it is this mount's own and about an earlier file (another
-	// inode number, created before the one held), so a file a peer put at the
-	// name still reaches the handle.
+	// inode number, created no later than the one held), so a file a peer put
+	// at the name still reaches the handle.
 	if invalidation.RenamedTo != "" || invalidation.Deleted {
 		if fh.holdsAnotherFileThan(invalidation) {
 			return
@@ -1684,7 +1697,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			// this mount moves it: the delete is then of a name the handle
 			// has left, and the file it publishes is not the one removed.
 			// Marked deleted, its flushes would be skipped and acknowledged.
-			if detached = wfs.inodeToPath.RemovePathOf(inode, filePath); !detached {
+			if detached = wfs.inodeToPath.RemovePathOf(inode, filePath); !detached || wfs.leaveLastName(fh, invalidation.LiveHardLinkId) {
 				return
 			}
 			fh.isDeleted = true
@@ -1767,8 +1780,11 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		if !wfs.inodeToPath.RemovePathOf(inode, filePath) {
 			return
 		}
-		// No name left here: the handle's file is gone, as after a delete.
 		detached = true
+		if wfs.leaveLastName(fh, base.HardLinkId) {
+			return
+		}
+		// No name left here: the handle's file is gone, as after a delete.
 		fh.isDeleted = true
 		fh.deleteEpoch++
 		wfs.dropNameLease(fh)
@@ -1799,9 +1815,9 @@ func replacedByAnotherFile(stored, base *filer_pb.Entry) bool {
 
 // tookTheNameWithTheSameInode reports another file at the name that
 // replacedByAnotherFile cannot tell from base, because it stores the same inode
-// number. A mount numbers a new file by its path and the second it is created
-// in, and moves on only past numbers it holds, so a writer that renames tmp
-// files into place several times a second gives every other one the same
+// number. Earlier mounts numbered a new file by its path and the second it was
+// created in, and moved on only past numbers they held, so a writer that renames
+// tmp files into place several times a second gave every other one the same
 // number, and the same creation time. The entries then differ in nothing an
 // update in place could not have changed, so the event has to say that the
 // name changed hands: it removed the file at the name, or renamed one onto

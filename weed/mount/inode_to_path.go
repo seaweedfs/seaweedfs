@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"maps"
 	"sync"
 	"time"
 
@@ -37,6 +38,26 @@ type InodeToPath struct {
 	wasCachedDirs  map[util.FullPath]uint64
 	wasCachedOrder []wasCachedEntry
 	wasCachedGen   uint64
+	// lostNames has the inodes another client took a name from, until the
+	// kernel looks them up again; see OpenedByLostName.
+	lostNames      map[uint64]lostName
+	lostNamesSwept time.Time
+}
+
+// lostNameWait is how long a request the kernel resolved by a name before it
+// was taken may take to arrive.
+const lostNameWait = time.Second
+
+type lostName struct {
+	at      time.Time
+	refused map[lostNameUser]bool // told to look their path up again
+}
+
+// lostNameUser is a thread, or for a directory what a thread of another pid
+// namespace wants in it: those all have pid 0.
+type lostNameUser struct {
+	pid  uint32
+	name string
 }
 
 // wasCachedEntry pairs a queued path with the insertion generation that put
@@ -163,6 +184,7 @@ func NewInodeToPath(root util.FullPath, ttlSec int) *InodeToPath {
 		dirStates:       make(map[uint64]*dirState),
 		dirPaths:        make(map[util.FullPath]*dirState),
 		wasCachedDirs:   make(map[util.FullPath]uint64),
+		lostNames:       make(map[uint64]lostName),
 		cacheMetaTtlSec: time.Second * time.Duration(ttlSec),
 	}
 	t.inode2path[1] = &InodeEntry{
@@ -265,6 +287,9 @@ func (i *InodeToPath) LookupListed(path util.FullPath, unixTime int64, isDirecto
 // lookup requires the table lock.
 func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool) uint64 {
 	inode, found := i.path2inode[path]
+	if isLookup {
+		defer func() { delete(i.lostNames, inode) }()
+	}
 	if !found {
 		if possibleInode == 0 {
 			inode = path.AsInode(unixTime)
@@ -366,13 +391,18 @@ func (i *InodeToPath) InodeForListing(path util.FullPath, unixTime int64, possib
 	return path.AsInode(unixTime)
 }
 
-func (i *InodeToPath) AllocateInode(path util.FullPath, unixTime int64) uint64 {
+// AllocateInode picks the inode number of a file about to be created at path.
+// It is stored with the file, and mounts tell files apart by it, so createdNs
+// is the time in nanoseconds: a number that came from the second would be given
+// again to a file created at the path within that second, on another mount or
+// once this one no longer holds the first.
+func (i *InodeToPath) AllocateInode(path util.FullPath, createdNs int64) uint64 {
 	if path == "/" {
 		return 1
 	}
 	i.Lock()
 	defer i.Unlock()
-	inode := path.AsInode(unixTime)
+	inode := path.AsInode(createdNs)
 	for _, found := i.inode2path[inode]; found; inode++ {
 		_, found = i.inode2path[inode+1]
 	}
@@ -757,7 +787,7 @@ func (i *InodeToPath) AddAlias(inode uint64, path util.FullPath) bool {
 // RemovePathOf takes path away from inode when the path is still the inode's,
 // and reports whether it was. Checked and removed under one lock: a rename on
 // this mount may have given the path to another inode since the caller looked,
-// and that mapping is not the caller's to drop.
+// and that mapping is not the caller's to drop. Another client took the name.
 func (i *InodeToPath) RemovePathOf(inode uint64, path util.FullPath) bool {
 	i.Lock()
 	defer i.Unlock()
@@ -767,6 +797,95 @@ func (i *InodeToPath) RemovePathOf(inode uint64, path util.FullPath) bool {
 	delete(i.path2inode, path)
 	i.dropDirPath(inode)
 	i.removePathFromInode2Path(inode, path)
+	i.loseName(inode)
+	return true
+}
+
+// LoseName notes that another client took a name from each of the inodes.
+func (i *InodeToPath) LoseName(inodes ...uint64) {
+	if len(inodes) == 0 {
+		return
+	}
+	i.Lock()
+	defer i.Unlock()
+	i.loseName(inodes...)
+}
+
+// loseName requires the table lock.
+func (i *InodeToPath) loseName(inodes ...uint64) {
+	now := time.Now()
+	if now.Sub(i.lostNamesSwept) > lostNameWait {
+		maps.DeleteFunc(i.lostNames, func(_ uint64, lost lostName) bool { return now.Sub(lost.at) > lostNameWait })
+		i.lostNamesSwept = now
+	}
+	for _, inode := range inodes {
+		lost, found := i.lostNames[inode]
+		if !found || now.Sub(lost.at) > lostNameWait {
+			lost.refused = make(map[lostNameUser]bool)
+		}
+		// a thread already told is not told again
+		i.lostNames[inode] = lostName{now, lost.refused}
+	}
+}
+
+// KeepName takes the note off the inode that has path.
+func (i *InodeToPath) KeepName(path util.FullPath) {
+	i.Lock()
+	defer i.Unlock()
+	delete(i.lostNames, i.path2inode[path])
+}
+
+// LostNameSince reports whether path is not the inode's, or the inode lost a
+// name to another client at since or later.
+func (i *InodeToPath) LostNameSince(inode uint64, path util.FullPath, since time.Time) bool {
+	i.RLock()
+	defer i.RUnlock()
+	if current, found := i.path2inode[path]; !found || current != inode {
+		return true
+	}
+	lost, found := i.lostNames[inode]
+	return found && !lost.at.Before(since)
+}
+
+// OpenedByLostName reports whether a request of thread pid, which gives only
+// the inode, may be for a name the inode has just lost, or for one in a
+// directory that has: the kernel resolved it before, and has not looked it up
+// since. Told to look the path up, a thread that comes back without doing so
+// has none, as when it reopens a descriptor through /proc, and means the inode.
+func (i *InodeToPath) OpenedByLostName(inode uint64, pid uint32) bool {
+	i.Lock()
+	defer i.Unlock()
+	entry, found := i.inode2path[inode]
+	if len(i.lostNames) == 0 || !found {
+		return false
+	}
+	dir, name := entry.path.DirAndName()
+	// Told once for both.
+	itself := i.resolvedLostName(inode, lostNameUser{pid: pid})
+	directory := i.resolvedLostName(i.path2inode[util.FullPath(dir)], lostNameUser{pid, name})
+	return itself || directory
+}
+
+// CreatedByLostName is OpenedByLostName for a request to create name in the
+// directory dirInode.
+func (i *InodeToPath) CreatedByLostName(dirInode uint64, name string, pid uint32) bool {
+	i.Lock()
+	defer i.Unlock()
+	return i.resolvedLostName(dirInode, lostNameUser{pid, name})
+}
+
+// resolvedLostName requires the table lock.
+func (i *InodeToPath) resolvedLostName(inode uint64, user lostNameUser) bool {
+	lost, found := i.lostNames[inode]
+	if user.pid != 0 {
+		user.name = ""
+	}
+	if !found || time.Since(lost.at) > lostNameWait || lost.refused[user] {
+		return false
+	}
+	if user != (lostNameUser{}) {
+		lost.refused[user] = true
+	}
 	return true
 }
 
@@ -831,6 +950,7 @@ func (i *InodeToPath) RemoveAliasOf(inode uint64, path util.FullPath) (util.Full
 }
 
 // removeAlias requires the table lock and a path that belongs to inode.
+// Another client took the name.
 func (i *InodeToPath) removeAlias(inode uint64, path util.FullPath) (util.FullPath, bool) {
 	ie := i.inode2path[inode]
 	if ie == nil {
@@ -845,6 +965,7 @@ func (i *InodeToPath) removeAlias(inode uint64, path util.FullPath) (util.FullPa
 	}
 	delete(i.path2inode, path)
 	ie.removeOnePath(path)
+	i.loseName(inode)
 	return ie.path, true
 }
 
@@ -975,6 +1096,7 @@ func (i *InodeToPath) Forget(inode, nlookup uint64, onRelease func(inode uint64)
 			delete(i.inode2path, inode)
 			i.dropDirPath(inode)
 			delete(i.dirStates, inode)
+			delete(i.lostNames, inode)
 		} else {
 			glog.V(4).Infof("kernel forget but nlookup not zero: inode %d path %v nlookup %d", inode, path.path, path.nlookup)
 		}

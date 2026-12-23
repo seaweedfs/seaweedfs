@@ -272,13 +272,13 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 	if fhToRelease != nil {
 		wfs.exportedHandles.ReleaseHandle(fhToRelease.inode)
 	}
-	if fhToRelease != nil && (fhToRelease.asyncFlushPending || wfs.option.SSES3CSIWrite) {
+	if fhToRelease != nil && (fhToRelease.asyncFlushPending.Load() || wfs.option.SSES3CSIWrite) {
 		done := make(chan struct{})
 		if wfs.pendingAsyncFlush == nil {
 			wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
 		}
 		wfs.pendingAsyncFlush[fhToRelease.inode] = done
-		if !fhToRelease.asyncFlushPending {
+		if !fhToRelease.asyncFlushPending.Load() {
 			// Rollback can perform a Filer RPC. Fence only this inode, without
 			// holding the map mutex or delaying unrelated opens. The
 			// deletion itself joins the shutdown drain before its RPC.

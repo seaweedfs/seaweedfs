@@ -62,7 +62,28 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 	return status
 }
 
-func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) (code fuse.Status) {
+func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
+	_, sizeSet := input.GetSize()
+	if _, byHandle := input.GetFh(); !sizeSet || byHandle || !wfs.opensByPath() {
+		return wfs.setAttr(cancel, input, out, "")
+	}
+	// A truncate by path, or the one of an open with O_TRUNC, is for the file
+	// at the name.
+	since := time.Now()
+	name, _ := wfs.inodeToPath.GetPath(input.NodeId)
+	if wfs.resolvedLostName(&input.InHeader) {
+		return fuse.Status(syscall.ESTALE)
+	}
+	code := wfs.setAttr(cancel, input, out, name)
+	if code == nameLost {
+		code = wfs.awaitLostName(&input.InHeader, name, since)
+	}
+	return code
+}
+
+// setAttr returns nameLost, with nothing changed, when the size is to be set
+// only while the file has name and it lost it to another client.
+func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut, name util.FullPath) (code fuse.Status) {
 	sseResized := false
 	if wfs.option.SSES3CSIWrite {
 		if size, ok := input.GetSize(); ok {
@@ -100,10 +121,11 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			if stamp, ok := input.GetMTime(); ok && input.Valid&fuse.FATTR_MTIME_NOW == 0 {
 				mtime = stamp.UTC().Format(time.RFC3339Nano)
 			}
-			if status := wfs.resizeCSIAtRevision(ctx, fh, size, nil, mtime); status != fuse.OK {
+			if status := wfs.resizeCSIAtRevision(withFlushName(ctx, name, nil), fh, size, nil, mtime); status != fuse.OK {
 				return status
 			}
 			sseResized = true
+			name = "" // the rest goes where the resized file goes
 			otherValid &^= fuse.FATTR_MTIME
 			// The publication adopts the filer's entry, which a peer may have changed.
 			if modeMatches() {
@@ -172,6 +194,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			defer unlock()
 		}
 	}
+	if name != "" && path != name {
+		return nameLost
+	}
 	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && (!sizeSet || fh == nil) && path != "" {
 		var grown uint64
 		entry, status = wfs.saveEntryAttributes(ctx, path, snapshot, input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID), func(next *filer_pb.Entry) fuse.Status {
@@ -197,6 +222,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		// whose first answer was lost replays on the entry it already grew,
 		// and a failure after a lost answer may follow stored growth.
 		wfs.AddUncommittedBytes(int64(grown))
+		if name != "" && (status == fuse.ENOENT || status == fuse.Status(syscall.ESTALE)) {
+			return nameLost // the filer has another file at the name, or none
+		}
 		if status != fuse.OK {
 			return status
 		}
@@ -208,12 +236,13 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
 		return fuse.OK
 	}
-	if size, ok := input.GetSize(); ok && fh != nil && fh.dirtyPages.HasWrites() && size < filer.FileSize(entry) {
+	if size, ok := input.GetSize(); ok && fh != nil && (fh.dirtyPages.HasWrites() && size < filer.FileSize(entry) || name != "" && fh.dirtyMetadata && !wfs.option.WritebackCache) {
 		// The truncation below trims chunks; dirty pages it cannot see. Left
 		// alone, pages beyond the new size come back with the next flush and
 		// grow the file again, so turn them into chunks first. Runs before
-		// the entry locks below: the flush takes its own.
-		if flushStatus := wfs.doFlush(context.Background(), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
+		// the entry locks below: the flush takes its own. It also leaves only
+		// the truncate to undo when the file lost its name.
+		if flushStatus := wfs.doFlush(withFlushName(context.Background(), name, nil), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
 			return flushStatus
 		}
 	}
@@ -229,6 +258,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 	}()
 	var quotaCut *overQuotaCut // a cut made over quota, set under the locks below
+	var cut truncateMark
 	if fh != nil {
 		if _, ok := input.GetSize(); ok && path != "" {
 			// A size change is stored before the reply, as it is without an
@@ -238,7 +268,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			// flush takes these locks itself.
 			defer func() {
 				if code == fuse.OK && (quotaCut != nil || !wfs.option.WritebackCache || wfs.option.NfsExport) {
-					code = wfs.doFlush(withOverQuotaCut(context.Background(), quotaCut), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
+					code = wfs.doFlush(withFlushName(withOverQuotaCut(context.Background(), quotaCut), name, &cut), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
 				}
 			}()
 		}
@@ -258,6 +288,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		fh.entry.Lock()
 		defer fh.entry.Unlock()
 		entry = fh.entry.Entry
+		if cut.writes = fh.pageWrites.Load(); fh.dirtyMetadata {
+			name = "" // written to since: goes where the file goes
+		}
 	}
 
 	wormEnforced, _ := wfs.wormEnforcedForEntry(path, entry)
@@ -309,6 +342,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	if fh != nil {
 		fh.pendingAttrs |= input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME)
+		fh.attrChanges++
 		if entry.GetAttributes().GetFileMode() != modeBefore {
 			// a chown that cleared the set-id bits
 			fh.pendingAttrs |= fuse.FATTR_MODE
@@ -320,6 +354,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				quotaCut.writes, quotaCut.size = fh.pageWrites.Load(), size
 			}
 		}
+		cut.attrs = fh.attrChanges
 		return fuse.OK
 	}
 	// A directory removed while open: an entry with a name and no handle was
