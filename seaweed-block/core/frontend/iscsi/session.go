@@ -514,6 +514,10 @@ func (s *Session) collectWriteData(req *PDU, edtl uint32) ([]byte, error) {
 }
 
 func (s *Session) sendDataInWithStatus(req *PDU, r SCSIResult) error {
+	// Nothing may be transferred: the status and residual go in a response.
+	if req.ExpectedDataTransferLength() == 0 {
+		return s.sendSCSIResponse(req, r)
+	}
 	writer := newDataInWriter(s.negResult.MaxRecvDataSegLen)
 	pdus := writer.build(req, r)
 	for _, p := range pdus {
@@ -538,6 +542,11 @@ func (s *Session) sendSCSIResponse(req *PDU, r SCSIResult) error {
 	p.BHS[1] = FlagF
 	p.SetSCSIResponse(ISCSIRespCompleted)
 	p.SetSCSIStatusByte(r.Status)
+	// A write has taken all it expected. For any other command, report how
+	// the data it had differs from what the initiator expected.
+	if r.Status == StatusGood && req.OpSpecific1()&FlagW == 0 {
+		setResidualFlags(p, req.ExpectedDataTransferLength(), len(r.Data))
+	}
 	p.SetLUN(req.LUN())
 	p.SetInitiatorTaskTag(req.InitiatorTaskTag())
 	s.statSN++
