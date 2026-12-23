@@ -23,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"google.golang.org/protobuf/proto"
@@ -56,7 +57,11 @@ func (c *commandFsDistributeChunks) Help() string {
 	               chunk[2]->C, ...). Best mode for sequential read performance — ensures
 	               consecutive chunks are on different nodes for I/O pipelining.
 	               Recommended for replication environments as it does not depend on
-	               ownership calculation.
+	               ownership calculation. Each disk type has its own rotation, so
+	               neighboring chunks on different disk types can share a node.
+
+	A moved chunk stays on its disk type: the chunks on each disk type are spread
+	over the nodes that have a disk of that type.
 
 	Files using chunk manifests (very large files) are handled by resolving manifests
 	to the underlying data chunks, redistributing those, then re-manifestizing before
@@ -133,48 +138,56 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 		fmt.Fprintf(writer, "Resolved chunk manifests: %d top-level chunk(s) -> %d data chunks.\n", len(entry.GetChunks()), len(chunks))
 	}
 
-	volumeInfoMap, volumeNodesList, volumeToOwner, nodeList, err := collectVolumeTopology(commandEnv)
+	volumeInfoMap, volumeNodesList, volumeToOwner, diskNodes, err := collectVolumeTopology(commandEnv)
 	if err != nil {
 		return err
-	}
-
-	if len(nodeList) < 2 {
-		return fmt.Errorf("need at least 2 volume nodes, found %d", len(nodeList))
 	}
 	if *targetNodeCount < 0 {
 		return fmt.Errorf("-nodes must be >= 0 (0 = all nodes)")
 	}
-	if *targetNodeCount > len(nodeList) {
-		return fmt.Errorf("-nodes=%d exceeds available nodes (%d)", *targetNodeCount, len(nodeList))
-	}
 
-	chunkToNode, ownerCount, copiesCount, err := buildDistributionCounts(chunks, volumeToOwner, volumeNodesList)
-	if err != nil {
-		return err
-	}
-
-	activeNodeList, activeSet := selectActiveNodes(nodeList, ownerCount, *targetNodeCount)
-
-	totalChunks := len(chunks)
-	totalNodes := len(activeNodeList)
-	totalCopies := 0
-	for _, cnt := range copiesCount {
-		totalCopies += cnt
+	// a moved chunk stays on its disk type, which only some of the nodes may have
+	diskChunks, stuck := make(map[string][]*filer_pb.FileChunk), 0
+	for _, chunk := range chunks {
+		vid, vidErr := chunkVolumeId(chunk)
+		if vidErr != nil {
+			return vidErr
+		}
+		info, found := volumeInfoMap[vid]
+		if !found {
+			return fmt.Errorf("volume %d not found in topology", vid)
+		}
+		diskType := string(types.ToDiskType(info.GetDiskType()))
+		if len(diskNodes[diskType]) < 2 {
+			stuck++
+			continue
+		}
+		diskChunks[diskType] = append(diskChunks[diskType], chunk)
 	}
 
 	fmt.Fprintf(writer, "\nFile: %s\n", path)
-	fmt.Fprintf(writer, "Total chunks: %d, Total nodes: %d, Mode: %s\n", totalChunks, totalNodes, *mode)
-	printCurrentDistribution(writer, nodeList, ownerCount, copiesCount, activeSet, *targetNodeCount, *mode, totalChunks, totalNodes, totalCopies)
-
-	moves, ownerTarget := planDistribution(*mode, writer, activeNodeList, nodeList, activeSet, ownerCount, copiesCount, chunkToNode, chunks, volumeNodesList, totalChunks, totalNodes, totalCopies)
-
+	if stuck > 0 {
+		fmt.Fprintf(writer, "%d chunk(s) cannot move: no other node has a disk of their type.\n", stuck)
+	}
+	if len(diskChunks) == 0 {
+		return fmt.Errorf("need at least 2 volume nodes with a disk of the type that the chunks are on")
+	}
+	_, fileOwnerCount, _, err := buildDistributionCounts(chunks, volumeToOwner, volumeNodesList)
+	if err != nil {
+		return err
+	}
+	var moves []chunkMove
+	for _, diskType := range slices.Sorted(maps.Keys(diskChunks)) {
+		diskMoves, planErr := planMoves(writer, *mode, *targetNodeCount, fileOwnerCount, diskType, diskNodes[diskType], diskChunks[diskType], volumeToOwner, volumeNodesList)
+		if planErr != nil {
+			return planErr
+		}
+		moves = append(moves, diskMoves...)
+	}
 	if len(moves) == 0 {
 		fmt.Fprintf(writer, "\nAlready well distributed. No moves needed.\n")
 		return nil
 	}
-
-	allRelevantNodes := relevantNodes(nodeList, activeSet, ownerCount)
-	printRedistributionPlan(writer, allRelevantNodes, ownerCount, ownerTarget, len(moves))
 
 	if !*apply {
 		fmt.Fprintf(writer, "\nTo apply, add -apply flag\n")
@@ -199,9 +212,12 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 	if err != nil {
 		return err
 	}
+	var failedMoves error
+	if movedCount < len(moves) {
+		failedMoves = fmt.Errorf("%d of %d moves failed", len(moves)-movedCount, len(moves))
+	}
 	if movedCount == 0 {
-		fmt.Fprintf(writer, "\nNo chunks were moved successfully.\n")
-		return nil
+		return failedMoves
 	}
 
 	finalChunks := chunks
@@ -251,8 +267,63 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 	}
 	fmt.Fprintf(writer, "Filer metadata updated successfully.\n")
 
+	if failedMoves != nil {
+		fmt.Fprintf(writer, "\nRedistribution incomplete. %d chunks moved.\n", movedCount)
+		return failedMoves
+	}
 	fmt.Fprintf(writer, "\nRedistribution complete. %d chunks moved.\n", movedCount)
 	return nil
+}
+
+// planMoves prints how the chunks on one disk type are distributed, and plans the
+// moves that even them out over nodeList, the nodes that have such a disk.
+func planMoves(
+	writer io.Writer,
+	mode string,
+	targetNodeCount int,
+	fileOwnerCount map[string]int,
+	diskType string,
+	nodeList []string,
+	chunks []*filer_pb.FileChunk,
+	volumeToOwner map[uint32]string,
+	volumeNodesList map[uint32][]string,
+) ([]chunkMove, error) {
+	diskType = types.ToDiskType(diskType).ReadableString()
+	if targetNodeCount > len(nodeList) {
+		return nil, fmt.Errorf("-nodes=%d exceeds available nodes with %s disks (%d)", targetNodeCount, diskType, len(nodeList))
+	}
+
+	chunkToNode, ownerCount, copiesCount, err := buildDistributionCounts(chunks, volumeToOwner, volumeNodesList)
+	if err != nil {
+		return nil, err
+	}
+
+	activeNodeList, activeSet := selectActiveNodes(nodeList, fileOwnerCount, targetNodeCount)
+
+	// a replica can be on another disk type: its node gives chunks away, and gets none
+	nodeList = slices.Clone(nodeList)
+	for node := range ownerCount {
+		if !slices.Contains(nodeList, node) {
+			nodeList = append(nodeList, node)
+		}
+	}
+	sort.Strings(nodeList)
+
+	totalChunks := len(chunks)
+	totalNodes := len(activeNodeList)
+	totalCopies := 0
+	for _, cnt := range copiesCount {
+		totalCopies += cnt
+	}
+
+	fmt.Fprintf(writer, "Disk type: %s, Total chunks: %d, Total nodes: %d, Mode: %s\n", diskType, totalChunks, totalNodes, mode)
+	printCurrentDistribution(writer, nodeList, ownerCount, copiesCount, activeSet, targetNodeCount, mode, totalChunks, totalNodes, totalCopies)
+
+	moves, ownerTarget := planDistribution(mode, writer, activeNodeList, nodeList, activeSet, ownerCount, copiesCount, chunkToNode, chunks, volumeNodesList, totalChunks, totalNodes, totalCopies)
+	if len(moves) > 0 {
+		printRedistributionPlan(writer, relevantNodes(nodeList, activeSet, ownerCount), ownerCount, ownerTarget, len(moves))
+	}
+	return moves, nil
 }
 
 // lookupFileEntry fetches the filer entry for the given directory and name.
@@ -299,12 +370,12 @@ func resolveEntryDataChunks(commandEnv *CommandEnv, entry *filer_pb.Entry) (data
 }
 
 // collectVolumeTopology queries the master for cluster topology and returns per-volume
-// metadata, per-volume node lists, per-volume ownership, and the sorted node list.
+// metadata, per-volume node lists, per-volume ownership, and the sorted nodes with each disk type.
 func collectVolumeTopology(commandEnv *CommandEnv) (
 	volumeInfoMap map[uint32]*master_pb.VolumeInformationMessage,
 	volumeNodesList map[uint32][]string,
 	volumeToOwner map[uint32]string,
-	nodeList []string,
+	diskNodes map[string][]string,
 	err error,
 ) {
 	topoInfo, _, err := collectTopologyInfo(commandEnv, 0)
@@ -314,14 +385,17 @@ func collectVolumeTopology(commandEnv *CommandEnv) (
 
 	volumeInfoMap = make(map[uint32]*master_pb.VolumeInformationMessage)
 	volumeNodesList = make(map[uint32][]string)
-	allNodes := make(map[string]bool)
+	diskNodes = make(map[string][]string)
 
 	for _, dc := range topoInfo.GetDataCenterInfos() {
 		for _, rack := range dc.GetRackInfos() {
 			for _, dn := range rack.GetDataNodeInfos() {
 				nodeId := dn.GetId()
-				allNodes[nodeId] = true
-				for _, disk := range dn.GetDiskInfos() {
+				for diskType, disk := range dn.GetDiskInfos() {
+					diskType = string(types.ToDiskType(diskType))
+					if !slices.Contains(diskNodes[diskType], nodeId) {
+						diskNodes[diskType] = append(diskNodes[diskType], nodeId)
+					}
 					for _, vol := range disk.GetVolumeInfos() {
 						volumeNodesList[vol.GetId()] = append(volumeNodesList[vol.GetId()], nodeId)
 						if _, exists := volumeInfoMap[vol.GetId()]; !exists {
@@ -338,14 +412,11 @@ func collectVolumeTopology(commandEnv *CommandEnv) (
 		sort.Strings(nodes)
 		volumeToOwner[vid] = nodes[int(vid)%len(nodes)]
 	}
-
-	nodeList = make([]string, 0, len(allNodes))
-	for node := range allNodes {
-		nodeList = append(nodeList, node)
+	for _, nodes := range diskNodes {
+		sort.Strings(nodes)
 	}
-	sort.Strings(nodeList)
 
-	return volumeInfoMap, volumeNodesList, volumeToOwner, nodeList, nil
+	return volumeInfoMap, volumeNodesList, volumeToOwner, diskNodes, nil
 }
 
 // buildDistributionCounts maps each chunk to its owning node and tallies owner/copy counts.
