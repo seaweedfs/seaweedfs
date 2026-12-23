@@ -840,8 +840,8 @@ func TestMarkSourcesReadonly(t *testing.T) {
 
 	healthy, failing := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{fail: "disk gone"}
 	c.replicas[7] = []vidReplica{{server: addr(healthy)}, {server: addr(failing)}}
-	if _, err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), "mark volume 7 readonly") {
-		t.Fatalf("expected the mark failure, got %v", err)
+	if _, err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), "mark volume 7 readonly") || !strings.Contains(err.Error(), "may still land") {
+		t.Fatalf("expected the mark failure naming a late mark, got %v", err)
 	}
 	if len(healthy.got) != 1 || !slices.Equal(healthy.writable, []uint32{7}) {
 		t.Fatalf("expected the marked replica made writable again, got marks %v writable %v", healthy.got, healthy.writable)

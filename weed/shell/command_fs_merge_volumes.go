@@ -698,7 +698,9 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 				}
 			} else if err = checkWritable(src, r.server); err == nil {
 				marked = append(marked, markedReplica{src, r.server})
-				err = mark(src, r.server, false)
+				if err = mark(src, r.server, false); err != nil {
+					err = fmt.Errorf("%w; the mark may still land after the rollback, volume.mark -writable takes it back", err)
+				}
 			}
 			if err != nil {
 				undo()
