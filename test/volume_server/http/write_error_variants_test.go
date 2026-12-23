@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
 	"github.com/seaweedfs/seaweedfs/test/volume_server/matrix"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
 func TestWriteInvalidVidAndFidReturnBadRequest(t *testing.T) {
@@ -76,6 +77,19 @@ func TestWriteMalformedMultipartAndMD5Mismatch(t *testing.T) {
 	}
 	if !strings.Contains(string(md5MismatchBody), "Content-MD5") {
 		t.Fatalf("content-md5 mismatch response should mention Content-MD5, got %q", string(md5MismatchBody))
+	}
+
+	// A matching CRC32C covers the same bytes, so the Content-MD5 is kept as sent.
+	crc32cReq := newUploadRequest(t, clusterHarness.VolumeAdminURL()+"/"+fid, []byte("content-md5-mismatch-body"))
+	crc32cReq.Header.Set("Content-MD5", "AAAAAAAAAAAAAAAAAAAAAA==")
+	crc32cReq.Header.Set(needle.ContentCrc32cHeader, needle.ContentCrc32c([]byte("content-md5-mismatch-body")))
+	crc32cResp := framework.DoRequest(t, client, crc32cReq)
+	crc32cBody := framework.ReadAllAndClose(t, crc32cResp)
+	if crc32cResp.StatusCode != http.StatusCreated {
+		t.Fatalf("content-md5 mismatch write with a matching crc32c expected 201, got %d: %s", crc32cResp.StatusCode, crc32cBody)
+	}
+	if !strings.Contains(string(crc32cBody), `"contentMd5":"AAAAAAAAAAAAAAAAAAAAAA=="`) {
+		t.Fatalf("upload result should carry the client's Content-MD5, got %s", crc32cBody)
 	}
 }
 

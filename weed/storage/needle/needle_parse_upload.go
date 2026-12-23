@@ -113,7 +113,7 @@ func ParseUpload(r *http.Request, sizeLimit int64, bytesBuffer *bytes.Buffer) (p
 	if pu.IsGzipped {
 		// MD5 check needs the uncompressed bytes; otherwise just count
 		// the gunzip stream — see #6541.
-		needMD5 := r.Header.Get("Content-MD5") != "" || pu.ContentMd5 != ""
+		needMD5 := expectedCrc32c == "" && (r.Header.Get("Content-MD5") != "" || pu.ContentMd5 != "")
 		if needMD5 {
 			if unzipped, err := util.DecompressData(pu.Data); err == nil {
 				pu.OriginalDataSize = len(unzipped)
@@ -154,8 +154,9 @@ func ParseUpload(r *http.Request, sizeLimit int64, bytesBuffer *bytes.Buffer) (p
 	if expectedChecksum == "" {
 		expectedChecksum = pu.ContentMd5
 	}
-	if expectedChecksum != "" && fips140.Enforced() {
-		// fips140=only refuses MD5: keep the client's digest unchecked.
+	if expectedChecksum != "" && (fips140.Enforced() || expectedCrc32c != "") {
+		// fips140=only refuses MD5, and the CRC32C check below covers the
+		// same bytes: keep the client's digest unchecked.
 		pu.ContentMd5 = expectedChecksum
 	} else if expectedChecksum != "" {
 		h := md5.New()
