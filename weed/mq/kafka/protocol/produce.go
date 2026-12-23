@@ -479,17 +479,17 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 	response = append(response, topicsCountBytes...)
 
 	// Process each topic with correct parsing and response format
-	for i := uint32(0); i < topicsCount && offset < len(requestBody); i++ {
+	for i := uint32(0); i < topicsCount; i++ {
 		// Parse topic name
 		if len(requestBody) < offset+2 {
-			break
+			return nil, fmt.Errorf("Produce v%d request truncated in topic %d of %d", apiVersion, i, topicsCount)
 		}
 
 		topicNameSize := binary.BigEndian.Uint16(requestBody[offset : offset+2])
 		offset += 2
 
 		if len(requestBody) < offset+int(topicNameSize)+4 {
-			break
+			return nil, fmt.Errorf("Produce v%d request truncated in topic %d of %d", apiVersion, i, topicsCount)
 		}
 
 		topicName := string(requestBody[offset : offset+int(topicNameSize)])
@@ -509,17 +509,17 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 		response = append(response, partitionsCountBytes...)
 
 		// Process each partition with correct parsing
-		for j := uint32(0); j < partitionsCount && offset < len(requestBody); j++ {
+		for j := uint32(0); j < partitionsCount; j++ {
 			// Parse partition request: partition_id(4) + record_set_size(4) + record_set_data
 			if len(requestBody) < offset+8 {
-				break
+				return nil, fmt.Errorf("Produce v%d request truncated in partition %d of %d of topic %s", apiVersion, j, partitionsCount, topicName)
 			}
 			partitionID := binary.BigEndian.Uint32(requestBody[offset : offset+4])
 			offset += 4
 			recordSetSize := binary.BigEndian.Uint32(requestBody[offset : offset+4])
 			offset += 4
 			if len(requestBody) < offset+int(recordSetSize) {
-				break
+				return nil, fmt.Errorf("Produce v%d request truncated in partition %d of %d of topic %s", apiVersion, j, partitionsCount, topicName)
 			}
 			// CRITICAL FIX: Make a copy of recordSetData to prevent buffer sharing corruption
 			// The slice requestBody[offset:offset+int(recordSetSize)] shares the underlying array

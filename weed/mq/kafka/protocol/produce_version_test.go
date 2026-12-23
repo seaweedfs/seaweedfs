@@ -130,3 +130,23 @@ func TestProduceRefusesRecordBatchWithWrongCRC(t *testing.T) {
 		t.Fatalf("batch with a wrong CRC: error code %d, want INVALID_RECORD", code)
 	}
 }
+
+// A body that ends before the topics and partitions it counts gets an error, which the
+// connection answers with a well-formed error response, not one whose counts exceed its entries.
+func TestProduceRefusesTruncatedRequest(t *testing.T) {
+	h := &Handler{seaweedMQHandler: &noStoreTopicHandler{t: t}}
+	request := produceRequest(7, "events", 4, legacyMessageSet())
+	headerEnd := len(request) - len(legacyMessageSet()) - 8
+	extraTopic := append([]byte(nil), request...)
+	binary.BigEndian.PutUint32(extraTopic[2+2+4:], 2)
+	for name, body := range map[string][]byte{
+		"record set":       request[:len(request)-1],
+		"partition header": request[:headerEnd+4],
+		"partition list":   request[:headerEnd],
+		"topic list":       extraTopic,
+	} {
+		if _, err := h.handleProduce(context.Background(), 1, 7, body); err == nil {
+			t.Errorf("%s cut short: no error", name)
+		}
+	}
+}
