@@ -58,6 +58,14 @@ func recordJobStatus(
 
 	tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
 	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, nil, func(entry *filer_pb.Entry) error {
+		if err := requireUnclaimedRecord(entry, ""); err != nil {
+			return err
+		}
+		// a table dropped or renamed while its job ran leaves a directory that
+		// is no record, and an attribute on it would keep its name taken
+		if _, ok := entry.Extended[s3tables.ExtendedKeyMetadata]; !ok {
+			return filer_pb.ErrNotFound
+		}
 		current := entry.Extended[s3tables.ExtendedKeyMaintenanceStatus]
 		merged := s3tables.MaintenanceJobStatus{}
 		if len(current) > 0 {
