@@ -429,6 +429,61 @@ func TestStreamRenameKeepsItsClientWaiting(t *testing.T) {
 	}
 }
 
+// slowLookupStore answers its first lookup only once the client heard from
+// the rename.
+type slowLookupStore struct {
+	*txnRenameStore
+	looked bool
+	heard  chan struct{}
+}
+
+func (s *slowLookupStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	if !s.looked {
+		s.looked = true
+		select {
+		case <-s.heard:
+		case <-time.After(10 * time.Second):
+			return nil, errors.New("the client heard nothing while the source was looked up")
+		}
+	}
+	return s.txnRenameStore.FindEntry(ctx, p)
+}
+
+// heardStream notes when its client got a response without entries.
+type heardStream struct {
+	commitStampedStream
+	heard chan struct{}
+}
+
+func (s *heardStream) Send(resp *filer_pb.StreamRenameEntryResponse) error {
+	if resp.EventNotification.GetOldEntry() == nil && resp.EventNotification.GetNewEntry() == nil {
+		closeOnce(s.heard)
+	}
+	return s.commitStampedStream.Send(resp)
+}
+
+// The source is looked up before the rename's path locks, and may take as
+// long as any other store read.
+func TestStreamRenameKeepsItsClientWaitingForTheSource(t *testing.T) {
+	defer func(d time.Duration) { renameKeepAlive = d }(renameKeepAlive)
+	renameKeepAlive = time.Millisecond
+	txnStore := newTxnRenameStore()
+	txnStore.entries["/ckpt/tmp"] = newDirectoryEntry("/ckpt/tmp", 101)
+	heard := make(chan struct{})
+	store := &slowLookupStore{txnRenameStore: txnStore, heard: heard}
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	stream := &heardStream{commitStampedStream: commitStampedStream{store: txnStore}, heard: heard}
+
+	if err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+		OldDirectory: "/ckpt", OldName: "tmp", NewDirectory: "/ckpt", NewName: "step-1",
+	}, stream); err != nil {
+		t.Fatalf("StreamRenameEntry: %v", err)
+	}
+	if _, err := txnStore.FindEntry(context.Background(), "/ckpt/step-1"); err != nil {
+		t.Fatalf("renamed directory: %v", err)
+	}
+}
+
 // A rename the store refuses for good must not reach the client: weed mount
 // applies each response as it arrives, and would hold the file under a name
 // the filer never gave it.

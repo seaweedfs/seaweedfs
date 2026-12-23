@@ -180,28 +180,32 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			}
 		}
 	}
+	unwrapped := stream
+	if req.FailIfTargetExists {
+		// An owner the rename is forwarded to marks its own responses, and
+		// may not check: they go out on unwrapped.
+		stream = checkedRenameStream{stream}
+	}
+	// Started before the source lookup and the path locks, which another
+	// rename may hold for long, and stopped after they are given up.
+	keptAlive := &keptAliveRenameStream{SeaweedFiler_StreamRenameEntryServer: stream, sentAt: time.Now()}
+	stream = keptAlive
+	stopKeepAlive := keptAlive.keepAlive()
+	defer stopKeepAlive()
+
 	if err := fs.filer.CanRename(ctx, oldParent, newParent, req.OldName); err != nil {
 		// Exclusive and conditional creates land on the write owner, so a
 		// source missing here may only not have replicated yet: the owner
 		// renames it. A scoped rename goes there with the caller's token, and
 		// the owner runs the scope's checks again.
 		if routed && err == filer_pb.ErrNotFound && !req.IsMoved && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
-			if handled, forwardErr := fs.forwardStreamRenameEntry(req, stream, oldPath); handled {
+			stopKeepAlive()
+			if handled, forwardErr := fs.forwardStreamRenameEntry(req, unwrapped, oldPath); handled {
 				return forwardErr
 			}
 		}
 		return err
 	}
-	if req.FailIfTargetExists {
-		// Set here, after the forwards above: a rename the owner makes is
-		// marked by the owner, which may not check.
-		stream = checkedRenameStream{stream}
-	}
-	// Started before the path locks, which another rename may hold for long,
-	// and stopped after they are given up.
-	keptAlive := &keptAliveRenameStream{SeaweedFiler_StreamRenameEntryServer: stream, sentAt: time.Now()}
-	stream = keptAlive
-	defer keptAlive.keepAlive()()
 
 	defer fs.acquireRenamePathLocks("StreamRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
 	if err := checkScopeAncestors(ctx, "StreamRenameEntry", string(newParent.Child(req.NewName))); err != nil {
@@ -433,7 +437,7 @@ func (s *keptAliveRenameStream) Send(resp *filer_pb.StreamRenameEntryResponse) e
 
 // keepAlive sends a response without entries whenever the client has heard
 // nothing for renameKeepAlive, until the returned function, which waits for
-// the last one to be sent, is called.
+// the last one to be sent, is first called.
 func (s *keptAliveRenameStream) keepAlive() (stop func()) {
 	done, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
@@ -458,10 +462,10 @@ func (s *keptAliveRenameStream) keepAlive() (stop func()) {
 			}
 		}
 	}()
-	return func() {
+	return sync.OnceFunc(func() {
 		close(done)
 		<-stopped
-	}
+	})
 }
 
 // renameResponseBuffer holds a rename's responses for its client until the
