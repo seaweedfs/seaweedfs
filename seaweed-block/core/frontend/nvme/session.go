@@ -216,6 +216,15 @@ func (s *Session) maxH2CDataLength() uint32 {
 	return normalizeMaxH2CDataLength(s.target.cfg.MaxH2CDataLength)
 }
 
+// maxInCapsuleData is the limit of the queue: fixed for admin and fabrics
+// commands, and what Identify reports as IOCCSZ for I/O commands.
+func (s *Session) maxInCapsuleData() uint32 {
+	if s.qid == 0 {
+		return adminInCapsuleDataSize
+	}
+	return s.maxH2CDataLength()
+}
+
 // ---------- Phase 2: rxLoop ----------
 
 func (s *Session) rxLoop(ctx context.Context) error {
@@ -268,6 +277,9 @@ func (s *Session) parseCapsule() (*Request, error) {
 	}
 	var payload []byte
 	if n := s.wire.Length(); n > 0 {
+		if limit := s.maxInCapsuleData(); n > limit {
+			return nil, fmt.Errorf("%d bytes of in-capsule data exceed the limit of %d", n, limit)
+		}
 		payload = make([]byte, n)
 		if err := s.wire.ReceiveData(payload); err != nil {
 			return nil, err
@@ -313,6 +325,16 @@ func (s *Session) dispatchFromRx(ctx context.Context, req *Request) error {
 
 	if s.qid == 0 {
 		return s.adminDispatch(ctx, req)
+	}
+
+	if cmd.OpCode == ioRead || cmd.OpCode == ioWrite {
+		// Above the MDTS that Identify reports: refused before any buffer is
+		// made for it.
+		if uint64(cmd.LbaLength())*uint64(s.handler.BlockSize()) > uint64(s.maxH2CDataLength()) {
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
+			s.enqueueResponse(&response{resp: req.resp})
+			return nil
+		}
 	}
 
 	// IO queue. For Write without inline data, collect R2T data

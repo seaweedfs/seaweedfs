@@ -1659,6 +1659,8 @@ Notes:
 | ID | Statement | Machine / transition | Enforced in | Test | TLA+ property | Status |
 |---|---|---|---|---|---|---|
 | `INV-NVME-H2C-RANGE-001` | An H2CData range exceeding the expected transfer size is refused before slicing, including a uint32 offset-plus-length overflow; an exact-bound payload is preserved. | Frontend H2C receive validation; no storage state transition | `core/frontend/nvme/session.go` `recvH2CData` | `TestRecvH2CDataRangeBounds` (`core/frontend/nvme/h2c_bounds_test.go`) | — | ACTIVE |
+| `INV-NVME-CAPSULE-DATA-001` | A capsule that announces more data than its queue allows ends the connection before a buffer is made for it. The limit is 8 KiB before Connect and on the admin queue, and what Identify reports as IOCCSZ on an I/O queue. | Frontend capsule receive validation; no storage state transition | `core/frontend/nvme/session.go` `parseCapsule` | `TestParseCapsuleDataBounds` (`core/frontend/nvme/h2c_bounds_test.go`) | — | ACTIVE |
+| `INV-NVME-MDTS-001` | A read or write above the MDTS that Identify reports completes with Invalid Field in Command, DNR=1: no data is requested, no buffer is made for it and the backend is not called. | Frontend command validation; no storage state transition | `core/frontend/nvme/session.go` `dispatchFromRx` | `TestTransferAboveMDTSIsRefused` (`core/frontend/nvme/mdts_test.go`) | — | ACTIVE |
 
 ### B.9 Security: gRPC links
 

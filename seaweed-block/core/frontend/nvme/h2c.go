@@ -6,6 +6,10 @@ const (
 	DefaultMaxH2CDataLength uint32 = 32 * 1024
 	MaxH2CDataLengthLimit   uint32 = 1024 * 1024
 	nvmeMinMemoryPageSize   uint32 = 4096
+
+	// adminInCapsuleDataSize is the in-capsule data that the NVMe/TCP transport
+	// allows an admin or fabrics command.
+	adminInCapsuleDataSize uint32 = 8192
 )
 
 func normalizeMaxH2CDataLength(v uint32) uint32 {
