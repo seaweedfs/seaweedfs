@@ -521,7 +521,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	fileMode := toOsFileMode(mode)
 	createTime := time.Now()
 	now, nowNs := createTime.Unix(), createStampNs(createTime)
-	inode = wfs.inodeToPath.AllocateInode(entryFullPath, now)
+	inode = wfs.inodeToPath.AllocateInode(entryFullPath, createTime.UnixNano())
 
 	newEntry = &filer_pb.Entry{
 		Name:        name,
@@ -622,11 +622,11 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 
 // createStampNs is the nanoseconds of a create's time, never 0, which the
 // create stamps on its entry's modification and change times. Another create
-// of the same path in the same second gets the same inode and creation time
-// (AllocateInode), but its own nanoseconds, so a create whose answer was lost
-// can tell its own entry from that one (ownExclusiveCreate). A clock that
-// does not resolve nanoseconds leaves two such creates apart only by as much
-// as it resolves.
+// of the same path in the same second gets the same creation time, and from an
+// earlier mount the same inode (AllocateInode), but its own nanoseconds, so a
+// create whose answer was lost can tell its own entry from that one
+// (ownExclusiveCreate). A clock that does not resolve nanoseconds leaves two
+// such creates apart only by as much as it resolves.
 func createStampNs(t time.Time) int32 {
 	if ns := int32(t.Nanosecond()); ns != 0 {
 		return ns

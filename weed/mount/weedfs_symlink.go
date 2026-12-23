@@ -30,12 +30,13 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 	}
 	entryFullPath := dirPath.Child(name)
 
-	now := time.Now().Unix()
+	createTime := time.Now()
+	now := createTime.Unix()
 	// Pre-allocate the mount's local inode so the filer stores the same
 	// object identity we report to the kernel below. Without this, the filer
 	// assigns its own inode and subsequent cached reads would disagree with
 	// the inode we return from Symlink.
-	inode := wfs.inodeToPath.AllocateInode(entryFullPath, now)
+	inode := wfs.inodeToPath.AllocateInode(entryFullPath, createTime.UnixNano())
 	request := &filer_pb.CreateEntryRequest{
 		Directory: string(dirPath),
 		Entry: &filer_pb.Entry{

@@ -1770,9 +1770,9 @@ func replacedByAnotherFile(stored, base *filer_pb.Entry) bool {
 
 // tookTheNameWithTheSameInode reports another file at the name that
 // replacedByAnotherFile cannot tell from base, because it stores the same inode
-// number. A mount numbers a new file by its path and the second it is created
-// in, and moves on only past numbers it holds, so a writer that renames tmp
-// files into place several times a second gives every other one the same
+// number. Earlier mounts numbered a new file by its path and the second it was
+// created in, and moved on only past numbers they held, so a writer that renames
+// tmp files into place several times a second gave every other one the same
 // number, and the same creation time. The entries then differ in nothing an
 // update in place could not have changed, so the event has to say that the
 // name changed hands: it removed the file at the name, or renamed one onto
