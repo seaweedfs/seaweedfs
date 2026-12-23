@@ -33,6 +33,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -622,12 +623,19 @@ func (c *commandFsMergeVolumes) addReplica(server pb.ServerAddress, volume *mast
 // markSourcesReadonly keeps new writes out of the volumes being emptied. The
 // mark still takes the deletes of the moved needles, and is persisted so a
 // restarted volume server does not take writes again. If a replica cannot be
-// marked, the replicas marked so far are made writable again.
+// marked, the replicas marked so far are made writable again, unless a mark
+// that refuses deletes, such as a scrub's, has replaced the merge's since.
 func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOption, writer io.Writer, plan *mergePlan) error {
 	mark := func(vid needle.VolumeId, server pb.ServerAddress, writable bool) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		return markVolumeState(ctx, grpcDialOption, vid, server, writable, true, true)
+		if !writable {
+			return markVolumeState(ctx, grpcDialOption, vid, server, false, true, true)
+		}
+		return operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+			_, err := client.VolumeMarkWritable(ctx, &volume_server_pb.VolumeMarkWritableRequest{VolumeId: uint32(vid), OnlyCanDelete: true})
+			return err
+		})
 	}
 	type markedReplica struct {
 		vid    needle.VolumeId

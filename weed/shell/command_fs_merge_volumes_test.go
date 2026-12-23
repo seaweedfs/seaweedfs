@@ -722,12 +722,15 @@ type mergeMarkVolumeServer struct {
 	mu       sync.Mutex
 	got      []*volume_server_pb.VolumeMarkReadonlyRequest
 	writable []uint32
+	// strict: a request lifted a mark that refuses deletes
+	strict bool
 }
 
 func (s *mergeMarkVolumeServer) VolumeMarkWritable(_ context.Context, req *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.writable = append(s.writable, req.VolumeId)
+	s.strict = s.strict || !req.OnlyCanDelete
 	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
 }
 
@@ -781,5 +784,8 @@ func TestMarkSourcesReadonly(t *testing.T) {
 	}
 	if len(healthy.got) != 1 || !slices.Equal(healthy.writable, []uint32{7}) {
 		t.Fatalf("expected the marked replica made writable again, got marks %v writable %v", healthy.got, healthy.writable)
+	}
+	if healthy.strict {
+		t.Fatalf("the rollback must keep a mark that refuses deletes")
 	}
 }
