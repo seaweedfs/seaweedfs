@@ -85,7 +85,7 @@ func TestFsMetaLoadConcurrencyBelowOne(t *testing.T) {
 		writeMetaEntry(t, &buf, "/dir", "file2", false)
 		done := make(chan uint64, 1)
 		go func() {
-			_, fileCount, err := (&commandFsMetaLoad{}).loadEntries(&buf, client, "", concurrency, false, io.Discard)
+			_, fileCount, err := (&commandFsMetaLoad{}).loadEntries(&buf, client, "", concurrency, false, nil, io.Discard)
 			if err != nil {
 				t.Errorf("concurrency %d: %v", concurrency, err)
 			}
