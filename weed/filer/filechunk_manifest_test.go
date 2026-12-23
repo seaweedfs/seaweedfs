@@ -1161,3 +1161,32 @@ func TestFetchWholeChunkWithinBudgetWaitsAfterLookup(t *testing.T) {
 	assert.Less(t, time.Since(start), 1800*time.Millisecond)
 	assert.Equal(t, int32(1), calls.Load())
 }
+
+// A manifest read that moved to fresh locations under a budget and failed there
+// is not fetched from them again by the fallback, under a second budget.
+func TestFetchWholeChunkWithinBudgetFallbackSkipsTriedLocations(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 30*time.Second)
+	refusing := func(calls *atomic.Int32, retryAfter string) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if retryAfter != "" {
+				w.Header().Set("Retry-After", retryAfter)
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	var staleCalls, freshCalls atomic.Int32
+	lookup := &stagedLookup{
+		staleUrls: []string{refusing(&staleCalls, "").URL + "/5,abc"},
+		freshUrls: []string{refusing(&freshCalls, "120").URL + "/5,abc"},
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	start := time.Now()
+	assert.Error(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup.lookup, "5,abc", nil, false, &countingInvalidator{}, nil))
+	assert.Less(t, time.Since(start), time.Second)
+	assert.Equal(t, int32(1), staleCalls.Load())
+	assert.Equal(t, int32(1), freshCalls.Load())
+}

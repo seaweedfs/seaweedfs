@@ -439,7 +439,18 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 		}
 		return ChunkReadJwt(urlStrings, fileId)
 	}
-	if _, err = retriedStreamFetchChunkData(ctx, bytesBuffer, urlStrings, selectJwt, cipherKey, isGzipped, true, 0, 0, refreshUrls(ctx, invalidator, lookupFileIdFn, fileId)); err == nil {
+	refresh := refreshUrls(ctx, invalidator, lookupFileIdFn, fileId)
+	if lookup := refresh; lookup != nil {
+		// the fallback below must not refetch from servers this read moved to
+		refresh = func() []string {
+			fresh := lookup()
+			if len(fresh) > 0 {
+				urlStrings = fresh
+			}
+			return fresh
+		}
+	}
+	if _, err = retriedStreamFetchChunkData(ctx, bytesBuffer, urlStrings, selectJwt, cipherKey, isGzipped, true, 0, 0, refresh); err == nil {
 		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
