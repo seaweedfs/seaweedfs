@@ -23,10 +23,10 @@ import (
 
 // errNameLost ends the flush of a truncate by path once the handle's file no
 // longer has the name; nothing was stored. The truncate then has the status
-// nameLost, which the kernel never sees.
+// nameLost, which the kernel never sees: it is no error number of any system.
 var errNameLost = fmt.Errorf("another client took the name from the file: %w", filer_pb.ErrPreconditionFailed)
 
-const nameLost = fuse.Status(syscall.EREMCHG)
+const nameLost = fuse.Status(1 << 16)
 
 // opensByPath reports whether the kernel looks a path up again on ESTALE. An
 // NFS server opens files by handles, which follow a rename.
