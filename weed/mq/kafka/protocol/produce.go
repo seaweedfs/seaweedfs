@@ -19,156 +19,11 @@ func (h *Handler) handleProduce(ctx context.Context, correlationID uint32, apiVe
 
 	// Version-specific handling
 	switch apiVersion {
-	case 0, 1:
-		return h.handleProduceV0V1(ctx, correlationID, apiVersion, requestBody)
-	case 2, 3, 4, 5, 6, 7:
+	case 0, 1, 2, 3, 4, 5, 6, 7:
 		return h.handleProduceV2Plus(ctx, correlationID, apiVersion, requestBody)
 	default:
 		return nil, fmt.Errorf("produce version %d not implemented yet", apiVersion)
 	}
-}
-
-func (h *Handler) handleProduceV0V1(ctx context.Context, correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
-	// Parse Produce v0/v1 request body (client_id already stripped in HandleConn)
-	// Body format: acks(INT16) + timeout_ms(INT32) + topics(ARRAY)
-
-	if len(requestBody) < 10 { // acks(2) + timeout_ms(4) + topics_count(4)
-		return nil, fmt.Errorf("Produce request too short")
-	}
-
-	offset := 0
-
-	_ = int16(binary.BigEndian.Uint16(requestBody[offset : offset+2])) // acks
-	offset += 2
-
-	_ = binary.BigEndian.Uint32(requestBody[offset : offset+4]) // timeout_ms
-	offset += 4
-
-	topicsCount := binary.BigEndian.Uint32(requestBody[offset : offset+4])
-	offset += 4
-
-	response := make([]byte, 0, 1024)
-
-	// NOTE: Correlation ID is handled by writeResponseWithHeader
-	// Do NOT include it in the response body
-
-	// Topics count (same as request)
-	topicsCountBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(topicsCountBytes, topicsCount)
-	response = append(response, topicsCountBytes...)
-
-	// Process each topic
-	for i := uint32(0); i < topicsCount && offset < len(requestBody); i++ {
-		if len(requestBody) < offset+2 {
-			break
-		}
-
-		// Parse topic name
-		topicNameSize := binary.BigEndian.Uint16(requestBody[offset : offset+2])
-		offset += 2
-
-		if len(requestBody) < offset+int(topicNameSize)+4 {
-			break
-		}
-
-		topicName := string(requestBody[offset : offset+int(topicNameSize)])
-		offset += int(topicNameSize)
-
-		// Parse partitions count
-		partitionsCount := binary.BigEndian.Uint32(requestBody[offset : offset+4])
-		offset += 4
-
-		// Check if topic exists, auto-create if it doesn't (simulates auto.create.topics.enable=true)
-		topicErr := h.ensureTopic(topicName, h.GetDefaultPartitions())
-
-		// Response: topic_name_size(2) + topic_name + partitions_array
-		response = append(response, byte(topicNameSize>>8), byte(topicNameSize))
-		response = append(response, []byte(topicName)...)
-
-		partitionsCountBytes := make([]byte, 4)
-		binary.BigEndian.PutUint32(partitionsCountBytes, partitionsCount)
-		response = append(response, partitionsCountBytes...)
-
-		// Process each partition
-		for j := uint32(0); j < partitionsCount && offset < len(requestBody); j++ {
-			if len(requestBody) < offset+8 {
-				break
-			}
-
-			// Parse partition: partition_id(4) + record_set_size(4) + record_set
-			partitionID := binary.BigEndian.Uint32(requestBody[offset : offset+4])
-			offset += 4
-
-			recordSetSize := binary.BigEndian.Uint32(requestBody[offset : offset+4])
-			offset += 4
-
-			if len(requestBody) < offset+int(recordSetSize) {
-				break
-			}
-
-			// CRITICAL FIX: Make a copy of recordSetData to prevent buffer sharing corruption
-			// The slice requestBody[offset:offset+int(recordSetSize)] shares the underlying array
-			// with the request buffer, which can be reused and cause data corruption
-			recordSetData := make([]byte, recordSetSize)
-			copy(recordSetData, requestBody[offset:offset+int(recordSetSize)])
-			offset += int(recordSetSize)
-
-			// Response: partition_id(4) + error_code(2) + base_offset(8) + log_append_time(8) + log_start_offset(8)
-			partitionIDBytes := make([]byte, 4)
-			binary.BigEndian.PutUint32(partitionIDBytes, partitionID)
-			response = append(response, partitionIDBytes...)
-
-			var errorCode uint16 = 0
-			var baseOffset int64 = 0
-			currentTime := time.Now().UnixMilli()
-
-			if topicErr != nil {
-				errorCode = produceTopicErrorCode(topicErr)
-			} else {
-				// Process the record set
-				recordCount, _, parseErr := h.parseRecordSet(recordSetData) // totalSize unused
-				if parseErr != nil {
-					errorCode = 42 // INVALID_RECORD
-				} else if recordCount > 0 {
-					// Use SeaweedMQ integration
-					offset, err := h.produceToSeaweedMQ(ctx, topicName, int32(partitionID), recordSetData)
-					if err != nil {
-						// Check if this is a schema validation error and add delay to prevent overloading
-						if h.isSchemaValidationError(err) {
-							time.Sleep(200 * time.Millisecond) // Brief delay for schema validation failures
-						}
-						errorCode = produceErrorCode(err)
-					} else {
-						baseOffset = offset
-					}
-				}
-			}
-
-			// Error code
-			response = append(response, byte(errorCode>>8), byte(errorCode))
-
-			// Base offset (8 bytes)
-			baseOffsetBytes := make([]byte, 8)
-			binary.BigEndian.PutUint64(baseOffsetBytes, uint64(baseOffset))
-			response = append(response, baseOffsetBytes...)
-
-			// Log append time (8 bytes) - timestamp when appended
-			logAppendTimeBytes := make([]byte, 8)
-			binary.BigEndian.PutUint64(logAppendTimeBytes, uint64(currentTime))
-			response = append(response, logAppendTimeBytes...)
-
-			// Log start offset (8 bytes) - same as base for now
-			logStartOffsetBytes := make([]byte, 8)
-			binary.BigEndian.PutUint64(logStartOffsetBytes, uint64(baseOffset))
-			response = append(response, logStartOffsetBytes...)
-		}
-	}
-
-	// Add throttle time at the end (4 bytes)
-	response = append(response, 0, 0, 0, 0)
-
-	// Even for acks=0, kafka-go expects a minimal response structure
-	return response, nil
 }
 
 // produceErrorCode answers a publish that lost or could not reach its partition leader with
@@ -178,6 +33,34 @@ func produceErrorCode(err error) uint16 {
 		return uint16(ErrorCodeNotLeaderOrFollower)
 	}
 	return 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
+}
+
+// produceTopicsComplete reports whether requestBody holds, from offset, every topic and partition
+// it counts, so a truncated request is refused before any of its partitions is stored.
+func produceTopicsComplete(requestBody []byte, offset int, topicsCount uint32) bool {
+	for i := uint32(0); i < topicsCount; i++ {
+		if len(requestBody) < offset+2 {
+			return false
+		}
+		offset += 2 + int(binary.BigEndian.Uint16(requestBody[offset:]))
+		if len(requestBody) < offset+4 {
+			return false
+		}
+		partitionsCount := binary.BigEndian.Uint32(requestBody[offset:])
+		offset += 4
+		for j := uint32(0); j < partitionsCount; j++ {
+			if len(requestBody) < offset+8 {
+				return false
+			}
+			recordSetSize := int64(binary.BigEndian.Uint32(requestBody[offset+4:]))
+			offset += 8
+			if int64(len(requestBody)-offset) < recordSetSize {
+				return false
+			}
+			offset += int(recordSetSize)
+		}
+	}
+	return true
 }
 
 // produceTopicErrorCode asks the client to retry while no broker can tell whether the topic exists.
@@ -195,35 +78,11 @@ func produceTopicErrorCode(err error) uint16 {
 // - CRC32 validation
 // - Individual record extraction
 func (h *Handler) parseRecordSet(recordSetData []byte) (recordCount int32, totalSize int32, err error) {
-
-	// Heuristic: permit short inputs for tests
-	if len(recordSetData) < 61 {
-		// If very small, decide error vs fallback
-		if len(recordSetData) < 8 {
-			return 0, 0, fmt.Errorf("failed to parse record batch: record set too small: %d bytes", len(recordSetData))
-		}
-		// If we have at least 20 bytes, attempt to read a count at [16:20]
-		if len(recordSetData) >= 20 {
-			cnt := int32(binary.BigEndian.Uint32(recordSetData[16:20]))
-			if cnt <= 0 || cnt > 1000000 {
-				cnt = 1
-			}
-			return cnt, int32(len(recordSetData)), nil
-		}
-		// Otherwise default to 1 record
-		return 1, int32(len(recordSetData)), nil
-	}
-
 	parser := NewRecordBatchParser()
 
-	// Parse the record batch with CRC validation
 	batch, err := parser.ParseRecordBatchWithValidation(recordSetData, true)
 	if err != nil {
-		// If CRC validation fails, try without validation for backward compatibility
-		batch, err = parser.ParseRecordBatch(recordSetData)
-		if err != nil {
-			return 0, 0, fmt.Errorf("failed to parse record batch: %w", err)
-		}
+		return 0, 0, fmt.Errorf("failed to parse record batch: %w", err)
 	}
 
 	return batch.RecordCount, int32(len(recordSetData)), nil
@@ -579,7 +438,7 @@ func decodeVarint(data []byte) (int64, int) {
 	return 0, 0 // incomplete varint
 }
 
-// handleProduceV2Plus handles Produce API v2-v7 (Kafka 0.11+)
+// handleProduceV2Plus handles Produce API v0-v7 and stores records from v3+ (Kafka 0.11+)
 func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
 
 	// For now, use simplified parsing similar to v0/v1 but handle v2+ response format
@@ -635,6 +494,9 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 	if topicsCount > 1000 {
 		return nil, fmt.Errorf("Produce v%d request has implausible topics count: %d", apiVersion, topicsCount)
 	}
+	if !produceTopicsComplete(requestBody, offset, topicsCount) {
+		return nil, fmt.Errorf("Produce v%d request ends before its %d topics and their partitions", apiVersion, topicsCount)
+	}
 
 	// Build response
 	response := make([]byte, 0, 256)
@@ -648,17 +510,17 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 	response = append(response, topicsCountBytes...)
 
 	// Process each topic with correct parsing and response format
-	for i := uint32(0); i < topicsCount && offset < len(requestBody); i++ {
+	for i := uint32(0); i < topicsCount; i++ {
 		// Parse topic name
 		if len(requestBody) < offset+2 {
-			break
+			return nil, fmt.Errorf("Produce v%d request truncated in topic %d of %d", apiVersion, i, topicsCount)
 		}
 
 		topicNameSize := binary.BigEndian.Uint16(requestBody[offset : offset+2])
 		offset += 2
 
 		if len(requestBody) < offset+int(topicNameSize)+4 {
-			break
+			return nil, fmt.Errorf("Produce v%d request truncated in topic %d of %d", apiVersion, i, topicsCount)
 		}
 
 		topicName := string(requestBody[offset : offset+int(topicNameSize)])
@@ -678,17 +540,17 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 		response = append(response, partitionsCountBytes...)
 
 		// Process each partition with correct parsing
-		for j := uint32(0); j < partitionsCount && offset < len(requestBody); j++ {
+		for j := uint32(0); j < partitionsCount; j++ {
 			// Parse partition request: partition_id(4) + record_set_size(4) + record_set_data
 			if len(requestBody) < offset+8 {
-				break
+				return nil, fmt.Errorf("Produce v%d request truncated in partition %d of %d of topic %s", apiVersion, j, partitionsCount, topicName)
 			}
 			partitionID := binary.BigEndian.Uint32(requestBody[offset : offset+4])
 			offset += 4
 			recordSetSize := binary.BigEndian.Uint32(requestBody[offset : offset+4])
 			offset += 4
 			if len(requestBody) < offset+int(recordSetSize) {
-				break
+				return nil, fmt.Errorf("Produce v%d request truncated in partition %d of %d of topic %s", apiVersion, j, partitionsCount, topicName)
 			}
 			// CRITICAL FIX: Make a copy of recordSetData to prevent buffer sharing corruption
 			// The slice requestBody[offset:offset+int(recordSetSize)] shares the underlying array
@@ -702,27 +564,28 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 			var baseOffset int64 = 0
 			currentTime := time.Now().UnixMilli()
 
+			// v0-v2 carry legacy message sets (magic 0/1), which Kafka 4.0 refuses too.
 			// Check if topic exists, auto-creating if needed. ensureTopic
 			// tolerates a transient TopicExists false-negative for a topic that
 			// already exists, which otherwise surfaces as a spurious
 			// UNKNOWN_TOPIC_OR_PARTITION right after the topic was created.
-			topicErr := h.ensureTopic(topicName, h.GetDefaultPartitions())
-
-			if topicErr != nil {
+			if apiVersion < 3 {
+				errorCode = uint16(ErrorCodeUnsupportedVersion)
+			} else if topicErr := h.ensureTopic(topicName, h.GetDefaultPartitions()); topicErr != nil {
 				errorCode = produceTopicErrorCode(topicErr)
 			} else {
 				// Process the record set (lenient parsing)
 				recordCount, _, parseErr := h.parseRecordSet(recordSetData) // totalSize unused
 
 				if parseErr != nil {
-					errorCode = 42 // INVALID_RECORD
+					errorCode = uint16(ErrorCodeInvalidRecord)
 				} else if recordCount > 0 {
 					// Extract all records from the record set and publish each one
 					// extractAllRecords handles fallback internally for various cases
 					records := h.extractAllRecords(recordSetData)
 
 					if len(records) == 0 {
-						errorCode = 42 // INVALID_RECORD
+						errorCode = uint16(ErrorCodeInvalidRecord)
 					} else {
 						for idx, kv := range records {
 							offsetProduced, prodErr := h.produceSchemaBasedRecord(ctx, topicName, int32(partitionID), kv.Key, kv.Value)

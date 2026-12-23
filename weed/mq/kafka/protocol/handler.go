@@ -1213,7 +1213,7 @@ type ApiKeyInfo struct {
 var SupportedApiKeys = []ApiKeyInfo{
 	{APIKeyApiVersions, 0, 4},     // ApiVersions - support up to v4 for Kafka 8.0.0 compatibility
 	{APIKeyMetadata, 0, 7},        // Metadata - support up to v7
-	{APIKeyProduce, 0, 7},         // Produce
+	{APIKeyProduce, 0, 7},         // Produce: librdkafka before 2.11.1 turns off gzip, snappy and lz4 unless v0 is advertised
 	{APIKeyFetch, 0, 7},           // Fetch
 	{APIKeyListOffsets, 0, 2},     // ListOffsets
 	{APIKeyCreateTopics, 0, 5},    // CreateTopics
