@@ -11,7 +11,7 @@ This document audits the advertised API versions in `handleApiVersions()` agains
 |---------|----------|------------|-----------|---------------------|--------|
 | 18 | ApiVersions | v0-v4 | v0-v4 | v0-v4 | ✅ Match |
 | 3 | Metadata | v0-v7 | v0-v7 | v0-v7 | ✅ Match |
-| 0 | Produce | v0-v7 | v0-v7 | v0-v7 | ✅ Match |
+| 0 | Produce | v3-v7 | v3-v7 | v3-v7 | ✅ Match |
 | 1 | Fetch | v0-v7 | v0-v7 | v0-v7 | ✅ Match |
 | 2 | ListOffsets | v0-v2 | v0-v2 | v0-v2 | ✅ Match |
 | 19 | CreateTopics | v0-v5 | v0-v5 | v0-v5 | ✅ Match |
@@ -34,7 +34,7 @@ This document audits the advertised API versions in `handleApiVersions()` agains
 ### Core APIs
 - **ApiVersions (v0-v4)**: Supports both flexible (v3+) and non-flexible formats. v4 added for Kafka 8.0.0 compatibility.
 - **Metadata (v0-v7)**: Full version support with flexible format in v7+
-- **Produce (v0-v7)**: Supports transactional writes and idempotent producers
+- **Produce (v3-v7)**: Supports transactional writes and idempotent producers. Record batches (magic 2) only; v0-v2 carry legacy message sets and were removed in Kafka 4.0
 - **Fetch (v0-v7)**: Includes schema-aware fetching and multi-batch support
 
 ### Consumer Group Coordination

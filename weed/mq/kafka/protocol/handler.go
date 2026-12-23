@@ -1198,7 +1198,7 @@ type ApiKeyInfo struct {
 var SupportedApiKeys = []ApiKeyInfo{
 	{APIKeyApiVersions, 0, 4},     // ApiVersions - support up to v4 for Kafka 8.0.0 compatibility
 	{APIKeyMetadata, 0, 7},        // Metadata - support up to v7
-	{APIKeyProduce, 0, 7},         // Produce
+	{APIKeyProduce, 3, 7},         // Produce
 	{APIKeyFetch, 0, 7},           // Fetch
 	{APIKeyListOffsets, 0, 2},     // ListOffsets
 	{APIKeyCreateTopics, 0, 5},    // CreateTopics
@@ -2851,7 +2851,7 @@ func (h *Handler) validateAPIVersion(apiKey, apiVersion uint16) error {
 	supportedVersions := map[APIKey][2]uint16{
 		APIKeyApiVersions:     {0, 4}, // ApiVersions: v0-v4 (Kafka 8.0.0 compatibility)
 		APIKeyMetadata:        {0, 7}, // Metadata: v0-v7
-		APIKeyProduce:         {0, 7}, // Produce: v0-v7
+		APIKeyProduce:         {3, 7}, // Produce: v3-v7
 		APIKeyFetch:           {0, 7}, // Fetch: v0-v7
 		APIKeyListOffsets:     {0, 2}, // ListOffsets: v0-v2
 		APIKeyCreateTopics:    {0, 5}, // CreateTopics: v0-v5 (updated to match implementation)
