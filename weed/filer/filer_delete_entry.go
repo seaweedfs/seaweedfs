@@ -590,13 +590,14 @@ const collectionDeleteTimeout = 15 * time.Second
 // safe side of an unknown.
 func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection string) {
 	bucketDir := f.DirBucketsPath + "/" + bucket + "/"
+	rules := f.FilerConf.Snapshot()
 	resolve := func(dir, name string) string {
 		if f.MasterClient != nil {
 			if group := f.MasterClient.FilerGroup; group != "" {
 				return group + "_" + name
 			}
 		}
-		return util.Nvl(f.FilerConf.MatchStorageRule(dir).Collection, name)
+		return util.Nvl(rules.MatchStorageRule(dir).Collection, name)
 	}
 	collection = resolve(bucketDir, bucket)
 
@@ -613,12 +614,12 @@ func (f *Filer) bucketCollection(ctx context.Context, bucket string) (collection
 
 	// A rule whose prefix escapes the bucket can route other paths into the
 	// same collection, including prefixes nested under surviving buckets.
-	for _, rule := range f.FilerConf.ToProto().Locations {
+	for _, rule := range rules.toProto().Locations {
 		prefix := strings.TrimSuffix(rule.LocationPrefix, "/") + "/"
 		if strings.HasPrefix(prefix, bucketDir) {
 			continue
 		}
-		if f.FilerConf.MatchStorageRule(prefix).Collection == collection {
+		if rules.MatchStorageRule(prefix).Collection == collection {
 			return ""
 		}
 	}
