@@ -223,6 +223,29 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 		s.raftServer.SetElectionTimeout(time.Millisecond)
 	}
 
+	// Peers go in before Start: a server resuming its log campaigns early
+	// only with the peers it has by then.
+	if err := s.raftServer.Init(); err != nil {
+		return nil, err
+	}
+	for name, peer := range s.peers {
+		if err := s.raftServer.AddPeer(name, peer.ToGrpcAddress()); err != nil {
+			return nil, err
+		}
+	}
+
+	// Remove deleted peers
+	for existsPeerName := range s.raftServer.Peers() {
+		if existingPeer, found := s.peers[existsPeerName]; !found {
+			if err := s.raftServer.RemovePeer(existsPeerName); err != nil {
+				glog.V(0).Infoln(err)
+				return nil, err
+			} else {
+				glog.V(0).Infof("removing old peer: %s", existingPeer)
+			}
+		}
+	}
+
 	if err := s.raftServer.Start(); err != nil {
 		return nil, err
 	}
@@ -243,24 +266,6 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 			}
 			glog.V(0).Infof("Resumed as leader with election timeout restored to %v", option.ElectionTimeout)
 		}()
-	}
-
-	for name, peer := range s.peers {
-		if err := s.raftServer.AddPeer(name, peer.ToGrpcAddress()); err != nil {
-			return nil, err
-		}
-	}
-
-	// Remove deleted peers
-	for existsPeerName := range s.raftServer.Peers() {
-		if existingPeer, found := s.peers[existsPeerName]; !found {
-			if err := s.raftServer.RemovePeer(existsPeerName); err != nil {
-				glog.V(0).Infoln(err)
-				return nil, err
-			} else {
-				glog.V(0).Infof("removing old peer: %s", existingPeer)
-			}
-		}
 	}
 
 	s.GrpcServer = raft.NewGrpcServer(s.raftServer)
