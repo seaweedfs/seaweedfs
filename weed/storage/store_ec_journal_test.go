@@ -250,7 +250,7 @@ func TestMergeEcJournal_SiblingMountDuringReadIsMergedThrough(t *testing.T) {
 		ids, size, err := erasure_coding.ReadEcjIds(path)
 		if sibling == nil {
 			var mountErr error
-			sibling, mountErr = store.Locations[1].loadEcShardWithIdxDir(collection, vid, 0, disk0)
+			sibling, mountErr = store.Locations[1].loadEcShardWithIdxDir(collection, vid, 0, disk0, "")
 			require.NoError(t, mountErr)
 			require.Equal(t, ownerBase+".ecj", sibling.FileName(".ecj"))
 		}
@@ -344,7 +344,7 @@ func TestMergeEcJournal_FailedSync(t *testing.T) {
 					return a.Sync()
 				}
 				for i := 1; i <= tt.mounts; i++ {
-					ev, err := store.Locations[i].loadEcShardWithIdxDir(collection, vid, 0, disks[0])
+					ev, err := store.Locations[i].loadEcShardWithIdxDir(collection, vid, 0, disks[0], "")
 					require.NoError(t, err)
 					require.True(t, ev.IsNeedleDeleted(2), "the mount loads the unsynced record")
 					holders = append(holders, ev)
