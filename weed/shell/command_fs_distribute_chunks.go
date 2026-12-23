@@ -157,13 +157,13 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 		}
 		diskChunks[info.GetDiskType()] = append(diskChunks[info.GetDiskType()], chunk)
 	}
-	if len(diskChunks) == 0 {
-		return fmt.Errorf("need at least 2 volume nodes with a disk of the type that the chunks are on")
-	}
 
 	fmt.Fprintf(writer, "\nFile: %s\n", path)
 	if stuck > 0 {
 		fmt.Fprintf(writer, "%d chunk(s) cannot move: no other node has a disk of their type.\n", stuck)
+	}
+	if len(diskChunks) == 0 {
+		return fmt.Errorf("need at least 2 volume nodes with a disk of the type that the chunks are on")
 	}
 	_, fileOwnerCount, _, err := buildDistributionCounts(chunks, volumeToOwner, volumeNodesList)
 	if err != nil {

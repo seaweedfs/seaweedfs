@@ -487,7 +487,7 @@ func TestFsDistributeChunksPlansWithinTheDiskType(t *testing.T) {
 		{name: "ssd and hdd", volumes: []uint32{1, 1, 1, 2, 2, 2}, want: []string{"all 0 -> 1", "hdd1 3 -> 1", "hdd2 0 -> 1", "all 0 -> 1", "ssd1 3 -> 1", "ssd2 0 -> 1"}},
 		{name: "a disk type on one node only", volumes: []uint32{3, 2, 2, 2}, want: []string{"all 0 -> 1", "hdd1 3 -> 1", "hdd2 0 -> 1"}, wantOut: "1 chunk(s) cannot move"},
 		{name: "a replica on another disk type", volumes: []uint32{5, 5, 5}, want: []string{"all 0 -> 1", "hdd1 0 -> 1", "hdd2 0 -> 1", "ssd2 3 -> 0"}},
-		{name: "no other node has the disk type", volumes: []uint32{3, 3}, wantErr: "need at least 2 volume nodes"},
+		{name: "no other node has the disk type", volumes: []uint32{3, 3}, wantErr: "need at least 2 volume nodes", wantOut: "2 chunk(s) cannot move"},
 		{name: "fewer nodes, the same for both disk types", volumes: []uint32{6, 6, 6, 1, 1}, nodes: "1", want: []string{"all 0 -> 2", "ssd1 2 -> 0"}},
 		{name: "more nodes than have the disk type", volumes: []uint32{1, 1}, nodes: "4", wantErr: "exceeds available nodes with ssd disks (3)"},
 		{name: "a volume that is gone", volumes: []uint32{1, 9}, wantErr: "volume 9 not found"},
@@ -514,6 +514,7 @@ func TestFsDistributeChunksPlansWithinTheDiskType(t *testing.T) {
 				err := (&commandFsDistributeChunks{}).Do(args, env, &out)
 				if tc.wantErr != "" {
 					require.ErrorContains(t, err, tc.wantErr, out.String())
+					assert.Contains(t, out.String(), tc.wantOut)
 					return
 				}
 				require.NoError(t, err)
