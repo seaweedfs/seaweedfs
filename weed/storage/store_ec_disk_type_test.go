@@ -305,3 +305,33 @@ func TestNewStore_StartupEcMessageReportsFileAndDeleteCounts(t *testing.T) {
 		}
 	}
 }
+
+// Exercise mount retries while the master heartbeat reads the published volume.
+func TestMountEcShards_ConcurrentHeartbeat(t *testing.T) {
+	store, _, vid, collection, plant := setupECStoreWithMixedDisks(t)
+	plant()
+	if err := store.MountEcShards(collection, vid, 0, "ssd"); err != nil {
+		t.Fatal(err)
+	}
+
+	const iterations = 200
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range iterations {
+			store.CollectErasureCodingHeartbeat()
+		}
+	})
+	for i := range iterations {
+		diskType := []string{"ssd", "nvme"}[i%2]
+		if err := store.MountEcShards(collection, vid, 0, diskType); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	wg.Wait()
+
+	msg := findHeartbeatShard(t, store.CollectErasureCodingHeartbeat(), vid)
+	if msg.DiskType != "nvme" {
+		t.Errorf("heartbeat disk type = %q, want nvme", msg.DiskType)
+	}
+}
