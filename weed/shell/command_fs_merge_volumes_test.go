@@ -746,6 +746,11 @@ type mergeMarkVolumeServer struct {
 	writable []uint32
 	// strict: a request lifted a mark that refuses deletes
 	strict bool
+	frozen bool
+}
+
+func (s *mergeMarkVolumeServer) VolumeStatus(_ context.Context, req *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.frozen}, nil
 }
 
 func (s *mergeMarkVolumeServer) VolumeMarkWritable(_ context.Context, req *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
@@ -812,5 +817,17 @@ func TestMarkSourcesReadonly(t *testing.T) {
 	}
 	if !slices.Equal(failing.writable, []uint32{7}) || failing.strict {
 		t.Fatalf("expected the replica whose mark failed made writable again, got writable %v strict %v", failing.writable, failing.strict)
+	}
+
+	healthy, frozen := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{frozen: true}
+	c.replicas[7] = []vidReplica{{server: addr(healthy)}, {server: addr(frozen)}}
+	if err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), "became readonly") {
+		t.Fatalf("expected the frozen replica to stop the merge, got %v", err)
+	}
+	if !slices.Equal(healthy.writable, []uint32{7}) {
+		t.Fatalf("expected the marked replica made writable again, got %v", healthy.writable)
+	}
+	if len(frozen.got) != 0 || len(frozen.writable) != 0 {
+		t.Fatalf("the frozen replica must keep its mark, got marks %v writable %v", frozen.got, frozen.writable)
 	}
 }

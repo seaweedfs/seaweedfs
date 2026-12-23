@@ -625,8 +625,20 @@ func (c *commandFsMergeVolumes) addReplica(server pb.ServerAddress, volume *mast
 // restarted volume server does not take writes again. If a replica cannot be
 // marked, it and the replicas marked so far are made writable again, since a
 // failed mark may still have landed, unless a mark that refuses deletes, such
-// as a scrub's, has replaced the merge's since.
+// as a scrub's, has replaced the merge's since. A replica that turned readonly
+// after the volume list was read stops the merge and keeps its mark.
 func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOption, writer io.Writer, plan *mergePlan) error {
+	checkWritable := func(vid needle.VolumeId, server pb.ServerAddress) error {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		return operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+			resp, err := client.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: uint32(vid)})
+			if err == nil && resp.IsReadOnly {
+				err = errors.New("became readonly after the volume list was read")
+			}
+			return err
+		})
+	}
 	mark := func(vid needle.VolumeId, server pb.ServerAddress, writable bool) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
@@ -648,8 +660,12 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 			if r.readOnly {
 				continue
 			}
-			marked = append(marked, markedReplica{src, r.server})
-			if err := mark(src, r.server, false); err != nil {
+			err := checkWritable(src, r.server)
+			if err == nil {
+				marked = append(marked, markedReplica{src, r.server})
+				err = mark(src, r.server, false)
+			}
+			if err != nil {
 				for _, m := range marked {
 					if wErr := mark(m.vid, m.server, true); wErr != nil {
 						fmt.Fprintf(writer, "volume %d on %s may stay readonly: %v\n", m.vid, m.server, wErr)
