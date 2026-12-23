@@ -2,6 +2,7 @@ package meta_cache
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
@@ -11,8 +12,9 @@ import (
 )
 
 // removalTestCache returns a cache of /dir, which is not cached yet, and the
-// steps the tests of removals share.
-func removalTestCache(t *testing.T) (mc *MetaCache, apply func(oldName, newName string, tsNs int64, options MetadataResponseApplyOptions), list func(snapshotTsNs int64, entries ...*filer.Entry), names func() string) {
+// steps the tests of removals share. What list is given as during runs once
+// the listing is stored, before the build completes.
+func removalTestCache(t *testing.T) (mc *MetaCache, apply func(oldName, newName string, tsNs int64, options MetadataResponseApplyOptions), list func(snapshotTsNs int64, during func(), entries ...*filer.Entry), names func() string) {
 	mc, _, _, _ = newTestMetaCache(t, map[util.FullPath]bool{"/": true})
 	t.Cleanup(mc.Shutdown)
 	ctx := context.Background()
@@ -32,7 +34,7 @@ func removalTestCache(t *testing.T) (mc *MetaCache, apply func(oldName, newName 
 			t.Fatalf("apply %q -> %q at %d: %v", oldName, newName, tsNs, err)
 		}
 	}
-	list = func(snapshotTsNs int64, entries ...*filer.Entry) {
+	list = func(snapshotTsNs int64, during func(), entries ...*filer.Entry) {
 		t.Helper()
 		if err := mc.BeginDirectoryBuild(ctx, "/dir"); err != nil {
 			t.Fatalf("begin build: %v", err)
@@ -44,6 +46,9 @@ func removalTestCache(t *testing.T) (mc *MetaCache, apply func(oldName, newName 
 			if err := mc.doBatchInsertEntries(ctx, entries); err != nil {
 				t.Fatalf("insert the listing: %v", err)
 			}
+		}
+		if during != nil {
+			during()
 		}
 		if err := mc.CompleteDirectoryBuild(ctx, "/dir", snapshotTsNs, nil); err != nil {
 			t.Fatalf("complete build: %v", err)
@@ -65,7 +70,7 @@ func removalTestCache(t *testing.T) (mc *MetaCache, apply func(oldName, newName 
 
 // The mount applies its own delete or rename from the filer's answer, ahead of
 // the subscription, and a listing's snapshot trails the listing. A peer's create
-// of the file can then arrive after the directory was listed without it.
+// of the file can then arrive while the directory is listed without it, or later.
 func TestBuildKeepsOlderEventsOffNamesRemovedBeforeIt(t *testing.T) {
 	moved := &filer.Entry{FullPath: "/dir/moved", CommitTsNs: 2000}
 	for _, tc := range []struct {
@@ -73,16 +78,19 @@ func TestBuildKeepsOlderEventsOffNamesRemovedBeforeIt(t *testing.T) {
 		newName string
 		listed  []*filer.Entry
 		evicted bool // the directory was cached when the name went, and dropped since
+		during  bool // the create arrives before the build completes
 	}{
 		{name: "deleted"},
 		{name: "renamed", newName: "moved", listed: []*filer.Entry{moved}},
 		{name: "deleted, then evicted", evicted: true},
 		{name: "renamed, then evicted", newName: "moved", listed: []*filer.Entry{moved}, evicted: true},
+		{name: "deleted, create during the build", during: true},
+		{name: "renamed, create during the build", newName: "moved", listed: []*filer.Entry{moved}, during: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mc, apply, list, names := removalTestCache(t)
 			if tc.evicted {
-				list(1000)
+				list(1000, nil)
 			}
 			apply("file", tc.newName, 2000, LocalMetadataResponseApplyOptions)
 			if tc.evicted {
@@ -90,9 +98,13 @@ func TestBuildKeepsOlderEventsOffNamesRemovedBeforeIt(t *testing.T) {
 					t.Fatalf("evict: %v", err)
 				}
 			}
-			list(1500, tc.listed...)
-
-			apply("", "file", 1800, SubscriberMetadataResponseApplyOptions)
+			create := func() { apply("", "file", 1800, SubscriberMetadataResponseApplyOptions) }
+			if tc.during {
+				list(1500, create, tc.listed...)
+			} else {
+				list(1500, nil, tc.listed...)
+				create()
+			}
 			if got := names(); got != tc.newName {
 				t.Fatalf("after the peer's create arrived: %q, want %q", got, tc.newName)
 			}
@@ -114,7 +126,7 @@ func TestBuildKeepsFilesCreatedAfterARemoval(t *testing.T) {
 	_, apply, list, names := removalTestCache(t)
 	apply("again", "", 2000, LocalMetadataResponseApplyOptions)
 	apply("old", "", 1400, LocalMetadataResponseApplyOptions)
-	list(1500, &filer.Entry{FullPath: "/dir/again", CommitTsNs: 2200})
+	list(1500, nil, &filer.Entry{FullPath: "/dir/again", CommitTsNs: 2200})
 
 	apply("again", "", 2000, SubscriberMetadataResponseApplyOptions)
 	apply("", "old", 1450, SubscriberMetadataResponseApplyOptions)
@@ -136,11 +148,42 @@ func TestForgottenRemovalAppliesWhenItArrives(t *testing.T) {
 	for i := range recentEventDedupWindow {
 		mc.dedupRing.Add(&filer_pb.SubscribeMetadataResponse{Directory: "/other", TsNs: int64(3000 + i)})
 	}
-	list(1500)
+	list(1500, nil)
 
 	apply("", "file", 1800, SubscriberMetadataResponseApplyOptions)
 	apply("file", "", 2000, SubscriberMetadataResponseApplyOptions)
 	if got := names(); got != "" {
 		t.Fatalf("listed %q after the removal arrived", got)
+	}
+}
+
+// A removal that arrives while the directory is listed again waits for the
+// build. It still takes a directory's cached children with it, and it still
+// keeps an older create off the name.
+func TestBuildReplaysRemovalsThatArrivedDuringIt(t *testing.T) {
+	mc, apply, list, names := removalTestCache(t)
+	ctx := context.Background()
+	list(1000, nil, &filer.Entry{FullPath: "/dir/sub", Attr: filer.Attr{Mode: os.ModeDir | 0755}, CommitTsNs: 900})
+	child := util.FullPath("/dir/sub/child")
+	if err := mc.InsertEntry(ctx, &filer.Entry{FullPath: child}, 950); err != nil {
+		t.Fatalf("cache the child: %v", err)
+	}
+
+	list(1500, func() {
+		if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 2000, EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "sub", IsDirectory: true},
+			NewEntry:      &filer_pb.Entry{Name: "moved", IsDirectory: true, CommitTsNs: 2000, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}},
+			NewParentPath: "/dir",
+		}}, SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Fatalf("rename during the build: %v", err)
+		}
+	})
+
+	if entry, _, err := mc.FindEntry(ctx, child); err == nil {
+		t.Fatalf("%s is still cached after its directory was renamed: %+v", child, entry)
+	}
+	apply("", "sub", 1800, SubscriberMetadataResponseApplyOptions)
+	if got := names(); got != "moved" {
+		t.Fatalf("listed %q, want only the new name", got)
 	}
 }

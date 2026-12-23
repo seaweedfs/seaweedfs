@@ -1188,11 +1188,20 @@ func (mc *MetaCache) pruneSupersededTombstonesLocked(ctx context.Context, dirPat
 // brought the name back, and the name stayed: when the removal arrives as well,
 // it is a duplicate.
 //
-// The listing was read after the removal: a name it has is another file's.
-func (mc *MetaCache) restoreTombstonesLocked(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64) {
+// The listing was read after the removal: a name it has is another file's. A
+// removal among buffered, the events that arrived during the build, is left to
+// its replay, which also takes a removed directory's children out of the cache.
+func (mc *MetaCache) restoreTombstonesLocked(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64, buffered []*filer_pb.SubscribeMetadataResponse) {
+	toReplay := make(map[int64]struct{}, len(buffered))
+	for _, event := range buffered {
+		toReplay[event.TsNs] = struct{}{}
+	}
 	for i := range mc.dedupRing.size {
 		removal := &mc.dedupRing.removals[i]
 		if removal.TsNs <= snapshotTsNs {
+			continue
+		}
+		if _, found := toReplay[removal.TsNs]; found {
 			continue
 		}
 		if dir, _ := removal.Path.DirAndName(); util.FullPath(dir) != dirPath || mc.entryExistsLocked(ctx, removal.Path) {
@@ -2073,7 +2082,7 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 	if snapshotTsNs != 0 {
 		mc.dirVersionFloors[dirPath] = snapshotTsNs
 		mc.pruneSupersededTombstonesLocked(ctx, dirPath, snapshotTsNs)
-		mc.restoreTombstonesLocked(ctx, dirPath, snapshotTsNs)
+		mc.restoreTombstonesLocked(ctx, dirPath, snapshotTsNs, state.bufferedEvents)
 	} else {
 		delete(mc.dirVersionFloors, dirPath)
 		mc.deleteChildVersionRecordsLocked(ctx, dirPath)
