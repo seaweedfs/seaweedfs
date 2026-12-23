@@ -165,9 +165,13 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 	if stuck > 0 {
 		fmt.Fprintf(writer, "%d chunk(s) cannot move: no other node has a disk of their type.\n", stuck)
 	}
+	_, fileOwnerCount, _, err := buildDistributionCounts(chunks, volumeToOwner, volumeNodesList)
+	if err != nil {
+		return err
+	}
 	var moves []chunkMove
 	for _, diskType := range slices.Sorted(maps.Keys(diskChunks)) {
-		diskMoves, planErr := planMoves(writer, *mode, *targetNodeCount, diskType, diskNodes[diskType], diskChunks[diskType], volumeToOwner, volumeNodesList)
+		diskMoves, planErr := planMoves(writer, *mode, *targetNodeCount, fileOwnerCount, diskType, diskNodes[diskType], diskChunks[diskType], volumeToOwner, volumeNodesList)
 		if planErr != nil {
 			return planErr
 		}
@@ -266,6 +270,7 @@ func planMoves(
 	writer io.Writer,
 	mode string,
 	targetNodeCount int,
+	fileOwnerCount map[string]int,
 	diskType string,
 	nodeList []string,
 	chunks []*filer_pb.FileChunk,
@@ -282,7 +287,7 @@ func planMoves(
 		return nil, err
 	}
 
-	activeNodeList, activeSet := selectActiveNodes(nodeList, ownerCount, targetNodeCount)
+	activeNodeList, activeSet := selectActiveNodes(nodeList, fileOwnerCount, targetNodeCount)
 
 	// a replica can be on another disk type: its node gives chunks away, and gets none
 	nodeList = slices.Clone(nodeList)
