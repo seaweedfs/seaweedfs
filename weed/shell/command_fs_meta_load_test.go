@@ -250,7 +250,7 @@ func writeCorruptTail(buf *bytes.Buffer) {
 // TestFsMetaLoadRemoteOnly: a file the remote mount holds in full is loaded
 // without the chunks of the cluster it was saved from; one written since its
 // sync, on no remote, or moved out of the mount keeps the only data it names,
-// and the dump's mount.mapping cannot unmount the files it dropped.
+// and the dump's /etc/remote cannot unmount or misconfigure the files it dropped.
 func TestFsMetaLoadRemoteOnly(t *testing.T) {
 	const mtime = 1786096669
 	chunks := []*filer_pb.FileChunk{{FileId: "5,010a3f62d07a", Size: 9}}
@@ -265,6 +265,7 @@ func TestFsMetaLoadRemoteOnly(t *testing.T) {
 		{Dir: "/buckets/b", Entry: entry("local", nil)},
 		{Dir: "/buckets/bb", Entry: entry("moved", synced)},
 		{Dir: "/etc/remote", Entry: &filer_pb.Entry{Name: "mount.mapping", Content: []byte("source mounts")}},
+		{Dir: "/etc/remote", Entry: &filer_pb.Entry{Name: "s3.conf", Content: []byte("source credentials")}},
 	} {
 		data, err := proto.Marshal(fe)
 		if err != nil {
@@ -303,8 +304,10 @@ func TestFsMetaLoadRemoteOnly(t *testing.T) {
 		if e := got["synced"]; tc.mounts != nil && (e.RemoteEntry.LastLocalSyncTsNs != 0 || e.Attributes.FileSize != 9) {
 			t.Errorf("synced loaded as %v, want it remote-only with its size", e)
 		}
-		if _, loaded := got["mount.mapping"]; loaded != (tc.mounts == nil) {
-			t.Errorf("mounts=%v: mount.mapping loaded=%v", tc.mounts, loaded)
+		for _, name := range []string{"mount.mapping", "s3.conf"} {
+			if _, loaded := got[name]; loaded != (tc.mounts == nil) {
+				t.Errorf("mounts=%v: %s loaded=%v", tc.mounts, name, loaded)
+			}
 		}
 	}
 }

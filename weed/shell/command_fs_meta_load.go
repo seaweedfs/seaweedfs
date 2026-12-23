@@ -37,7 +37,7 @@ func (c *commandFsMetaLoad) Help() string {
 	fs.meta.load -v=false <filer_host>-<port>-<time>.meta // skip printing out the verbose output
  	fs.meta.load -concurrency=1 <filer_host>-<port>-<time>.meta // number of parallel meta load to filer
 	fs.meta.load -dirPrefix=/buckets/important <filer_host>.meta // load any dirs with prefix "important"
-	fs.meta.load -remoteOnly <filer_host>.meta // files a remote mounted on this filer holds in full are loaded without their chunks, and the filer keeps its mount.mapping
+	fs.meta.load -remoteOnly <filer_host>.meta // files a remote mounted on this filer holds in full are loaded without their chunks, and the filer keeps its own /etc/remote
 
 	Use -remoteOnly to load into another cluster than the one the file was saved from. The chunks it names are the old
 	cluster's: here they are missing, or another file's under the same volume and key, which remote.uncache, an
@@ -186,7 +186,7 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 			}
 		}
 
-		if mounts != nil && fullEntry.Dir == filer.DirectoryEtcRemote && fullEntry.Entry.Name == filer.REMOTE_STORAGE_MOUNT_FILE {
+		if mounts != nil && fullEntry.Dir == filer.DirectoryEtcRemote {
 			fmt.Fprintf(writer, "keep this filer's %s\n", entryFullName)
 			continue
 		}
