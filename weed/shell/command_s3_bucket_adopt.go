@@ -424,21 +424,31 @@ func collectionUsedOutside(fc *filer.FilerConf, collection string, conf *filer_p
 	return false
 }
 
-// wormShortened reports whether files kept under from would be kept for less
-// time under to. A retention of zero keeps them for good.
-// wormRulesMoved returns the rules under newPrefix that would shorten the WORM
-// retention of the files moved there from oldPrefix, and those that keep it.
+// wormRulesMoved returns the paths under newPrefix, one for each rule under
+// either prefix, where files moved there from oldPrefix would be kept for less
+// time, and those where they keep a WORM rule.
 func wormRulesMoved(fc *filer.FilerConf, oldPrefix, newPrefix string) (shortened, retained []string) {
+	seen := make(map[string]bool)
 	for _, rule := range fc.ToProto().Locations {
-		if !strings.HasPrefix(rule.LocationPrefix, newPrefix) {
+		var suffix string
+		switch {
+		case strings.HasPrefix(rule.LocationPrefix, newPrefix):
+			suffix = strings.TrimPrefix(rule.LocationPrefix, newPrefix)
+		case strings.HasPrefix(rule.LocationPrefix, oldPrefix):
+			suffix = strings.TrimPrefix(rule.LocationPrefix, oldPrefix)
+		default:
 			continue
 		}
-		from := fc.MatchStorageRule(oldPrefix + strings.TrimPrefix(rule.LocationPrefix, newPrefix))
-		if wormShortened(from, fc.MatchStorageRule(rule.LocationPrefix)) {
-			shortened = append(shortened, rule.LocationPrefix)
+		if seen[suffix] {
+			continue
+		}
+		seen[suffix] = true
+		from := fc.MatchStorageRule(oldPrefix + suffix)
+		if wormShortened(from, fc.MatchStorageRule(newPrefix+suffix)) {
+			shortened = append(shortened, newPrefix+suffix)
 		}
 		if from.GetWorm() {
-			retained = append(retained, rule.LocationPrefix)
+			retained = append(retained, newPrefix+suffix)
 		}
 	}
 	return shortened, retained
@@ -448,6 +458,8 @@ func wormShortenedError(shortened []string) error {
 	return fmt.Errorf("path rules would shorten the WORM retention of the files moved to %s", strings.Join(shortened, " "))
 }
 
+// wormShortened reports whether files kept under from would be kept for less
+// time under to. A retention of zero keeps them for good.
 func wormShortened(from, to *filer_pb.FilerConf_PathConf) bool {
 	if !from.GetWorm() {
 		return false

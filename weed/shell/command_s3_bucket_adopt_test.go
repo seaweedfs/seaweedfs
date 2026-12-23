@@ -561,18 +561,39 @@ func TestSameMovedEntry(t *testing.T) {
 }
 
 func TestS3BucketAdoptChecksWormRetentionOfRulesSavedMeanwhile(t *testing.T) {
-	s := newBucketAdoptTestFilerServer(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol", Worm: proto.Bool(true)})
-	s.beforeSave = func() {
-		fc := s.savedConf()
-		fc.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/logs/", Worm: proto.Bool(false)})
-		var buf bytes.Buffer
-		require.NoError(t, fc.ToText(&buf))
-		s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{Name: filer.FilerConfName, Content: buf.Bytes(), Attributes: &filer_pb.FuseAttributes{Md5: util.Md5(buf.Bytes())}})
+	for _, tc := range []struct {
+		name            string
+		bucket, another *filer_pb.FilerConf_PathConf
+		want            string
+	}{
+		{
+			name:    "under the bucket",
+			bucket:  &filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol", Worm: proto.Bool(true)},
+			another: &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/logs/", Worm: proto.Bool(false)},
+			want:    "/buckets/mydata/logs/ /mydata/",
+		},
+		{
+			name:    "under the directory",
+			bucket:  &filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol"},
+			another: &filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Worm: proto.Bool(true)},
+			want:    "/mydata/ /mydata/logs/",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newBucketAdoptTestFilerServer(t, tc.bucket)
+			s.beforeSave = func() {
+				fc := s.savedConf()
+				fc.AddLocationConf(tc.another)
+				var buf bytes.Buffer
+				require.NoError(t, fc.ToText(&buf))
+				s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{Name: filer.FilerConfName, Content: buf.Bytes(), Attributes: &filer_pb.FuseAttributes{Md5: util.Md5(buf.Bytes())}})
+			}
+			_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+			assert.EqualError(t, err, "save filer.conf: path rules would shorten the WORM retention of the files moved to /buckets/mydata/logs/")
+			assert.Empty(t, s.renames)
+			assert.Equal(t, tc.want, s.ruleText())
+		})
 	}
-	_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
-	assert.EqualError(t, err, "save filer.conf: path rules would shorten the WORM retention of the files moved to /buckets/mydata/logs/")
-	assert.Empty(t, s.renames)
-	assert.Equal(t, "/buckets/mydata/logs/ /mydata/", s.ruleText())
 }
 
 func TestS3BucketAdoptRefusesShorterWormRetention(t *testing.T) {
