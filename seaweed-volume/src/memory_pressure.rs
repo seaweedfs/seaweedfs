@@ -252,9 +252,10 @@ impl MemoryMonitor {
     }
 
     /// Takes one reading and updates the decision. A reading that fails leaves
-    /// the decision as it was. A reading that finds no limit any more ends the
-    /// refusals: there is nothing left to protect the server from, and a
-    /// failed reading would not lift them. Mirrors Go's Monitor.Sample.
+    /// the decision as it was, and a ramp under way goes on. A reading that
+    /// finds no limit any more ends the refusals: there is nothing left to
+    /// protect the server from, and a failed reading would not lift them.
+    /// Mirrors Go's Monitor.Sample.
     pub fn sample(&mut self) {
         let mut usage = match (self.read)() {
             Ok(usage) if usage.limit != 0 => usage,
@@ -272,7 +273,14 @@ impl MemoryMonitor {
                 }
                 return;
             }
-            _ => return,
+            _ => {
+                // The ramp goes on: readings that keep failing must not hold
+                // requests to its last step for good.
+                if !self.pressure.refusing() {
+                    self.advance_ramp();
+                }
+                return;
+            }
         };
         self.samples_since_reclaim = self.samples_since_reclaim.saturating_add(1);
         if let Some(reclaim) = self.reclaim.as_mut()
@@ -733,6 +741,31 @@ mod tests {
             want *= 2;
         }
         assert_eq!(sample(500), ALL, "after the ramp");
+    }
+
+    /// Readings that fail once refusals have ended must not leave requests held
+    /// to the ramp's last step: the ramp goes on. While refusing they change
+    /// nothing.
+    #[test]
+    fn monitor_ramp_goes_on_when_readings_fail() {
+        let reading = Arc::new(Mutex::new(Reading::Used(850)));
+        let (mut monitor, pressure) = monitor_reading(80, &reading);
+        monitor.sample();
+        *reading.lock().unwrap() = Reading::Failed;
+        monitor.sample();
+        assert!(pressure.refusing() && !pressure.admit(), "the refusal ended");
+        *reading.lock().unwrap() = Reading::Used(690);
+        monitor.sample();
+        *reading.lock().unwrap() = Reading::Failed;
+        let mut size = RAMP_FIRST;
+        while size <= RAMP_LAST {
+            monitor.sample();
+            size *= 2;
+        }
+        assert!(
+            (0..2 * RAMP_LAST).all(|_| pressure.admit()),
+            "refused after the ramp"
+        );
     }
 
     /// The sample that starts a refusal must not let more in first, least of
