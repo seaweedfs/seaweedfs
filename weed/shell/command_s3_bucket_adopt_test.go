@@ -560,6 +560,21 @@ func TestSameMovedEntry(t *testing.T) {
 	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}, target))
 }
 
+func TestS3BucketAdoptChecksWormRetentionOfRulesSavedMeanwhile(t *testing.T) {
+	s := newBucketAdoptTestFilerServer(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol", Worm: proto.Bool(true)})
+	s.beforeSave = func() {
+		fc := s.savedConf()
+		fc.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/logs/", Worm: proto.Bool(false)})
+		var buf bytes.Buffer
+		require.NoError(t, fc.ToText(&buf))
+		s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{Name: filer.FilerConfName, Content: buf.Bytes(), Attributes: &filer_pb.FuseAttributes{Md5: util.Md5(buf.Bytes())}})
+	}
+	_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+	assert.EqualError(t, err, "save filer.conf: path rules would shorten the WORM retention of the files moved to /buckets/mydata/logs/")
+	assert.Empty(t, s.renames)
+	assert.Equal(t, "/buckets/mydata/logs/ /mydata/", s.ruleText())
+}
+
 func TestS3BucketAdoptRefusesShorterWormRetention(t *testing.T) {
 	s := newBucketAdoptTestFilerServer(t,
 		&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/", Worm: proto.Bool(true), WormRetentionTimeSeconds: 86400},

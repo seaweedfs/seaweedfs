@@ -166,10 +166,10 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 	}
 
 	var buf2 bytes.Buffer
-	update := func(fc *filer.FilerConf) {
+	update := func(fc *filer.FilerConf) error {
 		edit(fc)
 		buf2.Reset()
-		fc.ToText(&buf2)
+		return fc.ToText(&buf2)
 	}
 	if *apply {
 		if err = updateFilerConf(commandEnv, update); err != nil {
@@ -180,7 +180,9 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 		if err != nil {
 			return err
 		}
-		update(fc)
+		if err = update(fc); err != nil {
+			return err
+		}
 	}
 
 	fmt.Fprint(writer, buf2.String())

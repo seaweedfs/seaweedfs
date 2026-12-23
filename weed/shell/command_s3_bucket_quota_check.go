@@ -90,10 +90,11 @@ func (c *commandS3BucketQuotaEnforce) Do(args []string, commandEnv *CommandEnv, 
 
 	// apply the configuration changes
 	if len(confChanges) > 0 && *applyQuotaLimit {
-		if err = updateFilerConf(commandEnv, func(fc *filer.FilerConf) {
+		if err = updateFilerConf(commandEnv, func(fc *filer.FilerConf) error {
 			for _, change := range confChanges {
 				change(fc)
 			}
+			return nil
 		}); err != nil {
 			return err
 		}
