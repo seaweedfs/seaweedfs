@@ -50,6 +50,10 @@ const (
 	assignPoolMaxAge = 2 * time.Minute
 	// assignPoolRetryAfter spaces the refills of a kind whose last one failed.
 	assignPoolRetryAfter = time.Second
+	// assignPoolLendAfter is how long an upload that another size class of its
+	// kind can lend to waits on the master: about one failed attempt, where
+	// operation.Assign would retry for 30 seconds.
+	assignPoolLendAfter = time.Second
 	// assignPoolRefillTimeout bounds a refill as operation.Assign bounds an
 	// assignment.
 	assignPoolRefillTimeout = 30 * time.Second
@@ -387,6 +391,7 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 		sp.refilling = true
 	}
 	invalidations := p.invalidations
+	lending := p.lendsLocked(shape, size, now)
 	p.mu.Unlock()
 
 	var fallback *operation.VolumeAssignRequest
@@ -395,7 +400,12 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 		one.Count = 1
 		fallback = &one
 	}
-	result, err := p.assign(ctx, grpcDialOption, &batch, fallback)
+	assignCtx, cancel := ctx, context.CancelFunc(func() {})
+	if lending {
+		assignCtx, cancel = context.WithTimeout(ctx, assignPoolLendAfter)
+	}
+	result, err := p.assign(assignCtx, grpcDialOption, &batch, fallback)
+	cancel()
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -408,6 +418,13 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 		if pooled := p.takeAnyClassLocked(shape, size); pooled != nil {
 			return pooled, nil
 		}
+		if !lending || ctx.Err() != nil {
+			return result, err
+		}
+		// the other size classes ran out meanwhile: wait on the master after all
+		p.mu.Unlock()
+		result, err = p.assign(ctx, grpcDialOption, primary, fallback)
+		p.mu.Lock()
 		return result, err
 	}
 	if result.Count <= 1 {
@@ -436,10 +453,7 @@ func (p *assignPool) takeAnyClassLocked(shape assignShape, size uint64) *operati
 		}
 	}
 	for other, sp := range p.shapes {
-		if other.sizeClass == shape.sizeClass {
-			continue
-		}
-		if other.sizeClass = shape.sizeClass; other == shape {
+		if otherClassOf(other, shape) {
 			if pooled := p.takeLocked(sp, now, size); pooled != nil {
 				// the sweep keeps a lender while it lends
 				sp.lastUsed = now
@@ -448,6 +462,30 @@ func (p *assignPool) takeAnyClassLocked(shape assignShape, size uint64) *operati
 		}
 	}
 	return nil
+}
+
+// lendsLocked tells whether another size class of the kind of shape has a
+// batch with size bytes left.
+func (p *assignPool) lendsLocked(shape assignShape, size uint64, now time.Time) bool {
+	for other, sp := range p.shapes {
+		if otherClassOf(other, shape) {
+			for _, b := range sp.batches {
+				if b.bytesLeft >= size && p.usableLocked(b, now) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// otherClassOf tells whether other is another size class of the kind of shape.
+func otherClassOf(other, shape assignShape) bool {
+	if other.sizeClass == shape.sizeClass {
+		return false
+	}
+	other.sizeClass = shape.sizeClass
+	return other == shape
 }
 
 func (p *assignPool) shapeLocked(shape assignShape, now time.Time) *assignShapePool {

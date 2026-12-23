@@ -789,6 +789,54 @@ func TestAssignPoolKeepsALenderWhileItLends(t *testing.T) {
 	}
 }
 
+// An upload another size class can lend to does not wait out the retries of a
+// master that does not answer, and waits on the master after all when the
+// lender ran out meanwhile.
+func TestAssignPoolLendsBeforeTheMasterRetriesRunOut(t *testing.T) {
+	p := newTestAssignPool(1)
+	large := uploadRequest()
+	large.ExpectedDataSize = 4 << 20
+	if _, err := p.Assign(context.Background(), nil, large, nil); err != nil {
+		t.Fatal(err)
+	}
+	lender := p.shapes[shapeOf(large)].batches[0]
+	answer := p.assign
+	var drain bool
+	var waited int
+	p.assign = func(ctx context.Context, grpcDialOption grpc.DialOption, requests ...*operation.VolumeAssignRequest) (*operation.AssignResult, error) {
+		if _, bounded := ctx.Deadline(); bounded {
+			if drain {
+				lender.bytesLeft = 0
+			}
+			<-ctx.Done()
+			return &operation.AssignResult{}, ctx.Err()
+		}
+		waited++
+		return answer(ctx, grpcDialOption, requests...)
+	}
+	small := uploadRequest()
+	small.ExpectedDataSize = 4 << 10
+	started := time.Now()
+	result, err := p.Assign(context.Background(), nil, small, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > 10*assignPoolLendAfter {
+		t.Fatalf("the upload waited %v on the master before it was lent an id", elapsed)
+	}
+	if got := mustParseFid(t, result.Fid); got.VolumeId != lender.first.VolumeId || waited != 0 {
+		t.Fatalf("got %s after %d waits on the master, want an id lent from volume %d", result.Fid, waited, lender.first.VolumeId)
+	}
+
+	drain = true
+	if _, err := p.Assign(context.Background(), nil, small, nil); err != nil {
+		t.Fatalf("the lender ran out while the upload waited, and then: %v", err)
+	}
+	if waited != 1 {
+		t.Fatalf("%d waits on the master once nothing was left to lend, want 1", waited)
+	}
+}
+
 // A reload of the signing key retires the batches drawn under the old one and
 // lets a filer that now has the master's key draw batches again.
 func TestAssignPoolFollowsASigningKeyReload(t *testing.T) {
