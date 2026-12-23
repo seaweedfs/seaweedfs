@@ -67,7 +67,7 @@ func testEntry(name string, inode uint64) *filer_pb.Entry {
 			FileMode: 0o644, FileSize: 10, Inode: inode, Mtime: 5, Uid: 1000, Gid: 1000,
 		},
 		Chunks: []*filer_pb.FileChunk{
-			{FileId: "3,0102", Offset: 0, Size: 5},
+			{FileId: "3,0102", Offset: 0, Size: 5, ModifiedTsNs: 7},
 			{FileId: "3,0203", Offset: 5, Size: 5, IsChunkManifest: true},
 		},
 		Extended: map[string][]byte{"k": []byte("v")},
@@ -258,6 +258,9 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 		}
 		if got.chunkViewStale.Load() != hasManifest {
 			t.Fatalf("inode %d: chunkViewStale %v, manifest %v", inode, got.chunkViewStale.Load(), hasManifest)
+		}
+		if after := filer.LatestModifiedTsNs(want.entry.Entry.Chunks); got.writeAfterTsNs.Load() != after {
+			t.Fatalf("inode %d: writes order after %d, want %d", inode, got.writeAfterTsNs.Load(), after)
 		}
 	}
 }
@@ -789,7 +792,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
 			"nameTaken": "crosses", "linkRefresh": "crosses", "followedRename": "dropped", "pageWrites": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
-			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt",
+			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "writeAfterTsNs": "rebuilt",
 		},
 		"InodeToPath": {
 			"RWMutex": "rebuilt", "nextInodeId": "unused", "forgotten": "crosses", "forgottenInodes": "crosses",

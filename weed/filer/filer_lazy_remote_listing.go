@@ -137,7 +137,7 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 					if hasLocalChangeToSync(existingEntry) {
 						return nil
 					}
-					if sameRemoteObject(existingEntry.Remote, remoteEntry) {
+					if SameRemoteObject(existingEntry.Remote, remoteEntry) {
 						listed, stored := remoteEntry.RemoteContentEncoding, existingEntry.Remote.RemoteContentEncoding
 						if listed == nil || (stored != nil && *stored == *listed) {
 							return nil

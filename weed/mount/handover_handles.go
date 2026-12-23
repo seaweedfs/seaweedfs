@@ -50,6 +50,8 @@ import (
 //	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
 //	entryChunkGroup, chunkViewStale, reader
 //	                            rebuilt: read state.
+//	writeAfterTsNs              rebuilt from the entry's chunks, which hold those of the handle's
+//	                            writes: dirtyPages is empty.
 //	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,
 //	                            which crosses on its own (set flags only).
 //	wfs, entryLock, remoteInstallMu, pageWrites, attrChanges, mirrorFile
@@ -372,6 +374,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 // resolution.
 func (fh *FileHandle) restoreEntry(entry *filer_pb.Entry) {
 	filer_pb.AfterEntryDeserialization(entry.Chunks)
+	fh.writeAfterTsNs.Store(filer.LatestModifiedTsNs(entry.Chunks))
 	fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
 	plain := make([]*filer_pb.FileChunk, 0, len(entry.Chunks))
 	for _, c := range entry.Chunks {

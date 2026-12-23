@@ -91,6 +91,10 @@ type FileHandle struct {
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64
 
+	// writeAfterTsNs is the latest chunk or write time the handle has seen,
+	// which a write of its own orders after.
+	writeAfterTsNs atomic.Int64
+
 	// entryVersionTsNs is the filer log position the handle's entry reflects.
 	// State at or below it must not replace the entry — that rolls it back.
 	entryVersionTsNs atomic.Int64
@@ -203,11 +207,22 @@ func (fh *FileHandle) entrySnapshot(dir string) *filer.Entry {
 	return filer.FromPbEntry(dir, snapshot)
 }
 
+// writeTsNs is the time a write of the handle's at now orders by: after the
+// chunks it has seen, which another clock may have stamped later, as the
+// filer stamps those of a cached object with its own, and after its earlier
+// writes, should the clock step back.
+func (fh *FileHandle) writeTsNs(now int64) int64 {
+	now = max(now, fh.writeAfterTsNs.Load()+1)
+	fh.writeAfterTsNs.Store(now)
+	return now
+}
+
 func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 	if entry != nil {
 		// Readers under different locks call GetFileIdString, which writes a
 		// missing id string, so the chunks get theirs before they are shared.
 		filer_pb.AfterEntryDeserialization(entry.Chunks)
+		fh.writeAfterTsNs.Store(max(fh.writeAfterTsNs.Load(), filer.LatestModifiedTsNs(entry.Chunks)))
 		fileSize := filer.FileSize(entry)
 		entry.Attributes.FileSize = fileSize
 		if fh.entryChunkGroup != nil {
@@ -267,6 +282,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 	merged = proto.Clone(merged).(*filer_pb.Entry)
 	filer_pb.AfterEntryDeserialization(merged.Chunks)
 	fh.wfs.readAuth.Track(fh.FullPath(), merged.Chunks)
+	fh.writeAfterTsNs.Store(max(fh.writeAfterTsNs.Load(), filer.LatestModifiedTsNs(merged.Chunks)))
 	// merged's digest does not count bytes the handle holds beyond sent
 	pending := fh.dirtyPages.HasPendingUploads()
 	ownBytes := pending
@@ -379,12 +395,17 @@ func (fh *FileHandle) refreshChunkView() {
 // mergePeerContent folds a peer's change into a dirty handle, so its own
 // writes stay on top of the peer's instead of being discarded.
 func (fh *FileHandle) mergePeerContent(peer, base *filer_pb.Entry) bool {
+	// Writes still buffered are not chunks yet: a copy that cannot be
+	// ordered under them waits for the flush.
+	if replaced, fresh := replacedBaseCopy(peer, base); replaced && !fresh {
+		return false
+	}
 	var local *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		local = proto.Clone(e).(*filer_pb.Entry)
 	})
 	mark := fh.markSince(base)
-	merged, ok := fh.wfs.mergeOwnContent(mark.unfoldOwn(peer, local), base, local, local, mark)
+	merged, ok := fh.wfs.mergeOwnContent(peer, base, local, local, mark)
 	ok = ok && mergeKeepsBuffered(merged, local)
 	if ok {
 		fh.rebaseEntry(merged, local)
