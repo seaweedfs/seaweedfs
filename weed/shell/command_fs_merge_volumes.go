@@ -24,14 +24,17 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"golang.org/x/exp/maps"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/operation/volume_move"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -42,6 +45,7 @@ func init() {
 
 type commandFsMergeVolumes struct {
 	volumes         map[needle.VolumeId]*master_pb.VolumeInformationMessage
+	replicas        map[needle.VolumeId][]vidReplica
 	volumeSizeLimit uint64
 }
 
@@ -65,6 +69,15 @@ func (c *commandFsMergeVolumes) Help() string {
 
 	Parts of in-progress S3 multipart uploads are not moved, so a source volume
 	holding them is not cleared until those uploads complete or are cleaned up.
+
+	-apply first marks each source volume readonly while it still takes deletes,
+	as volume.mark -readonlyCanDelete does, so new writes go to other volumes
+	while it is emptied. The mark stays after a completed merge: vacuum and
+	volume.deleteEmpty remove the emptied volume, and volume.mark -writable takes
+	it back into use. A source marked this way, for example by a run that
+	stopped partway, is merged again only when it is named with -fromVolumeId;
+	volume.list shows the readonly volumes. Before volume.mark -writable, check
+	that nothing else, such as low disk space or a scrub, holds it readonly.
 `
 }
 
@@ -168,6 +181,12 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 	bucketsPath, err := readFilerBucketsPath(commandEnv)
 	if err != nil {
 		return err
+	}
+	var undoMarks func()
+	if *apply {
+		if undoMarks, err = c.markSourcesReadonly(commandEnv.option.GrpcDialOption, writer, plan); err != nil {
+			return err
+		}
 	}
 
 	if err := commandEnv.WithFilerClient(false, func(filerClient filer_pb.SeaweedFilerClient) error {
@@ -298,9 +317,15 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 			return nil
 		})
 	}); err != nil {
+		if undoMarks != nil {
+			undoMarks()
+		}
 		return err
 	}
 
+	if *apply {
+		c.reportSources(commandEnv.option.GrpcDialOption, writer, plan)
+	}
 	c.warnUnreferencedSources(writer, plan, seen, dir)
 	return nil
 }
@@ -567,6 +592,7 @@ func (c *commandFsMergeVolumes) volumesAreCompatible(src needle.VolumeId, dest n
 
 func (c *commandFsMergeVolumes) reloadVolumesInfo(masterClient *wdclient.MasterClient) error {
 	c.volumes = make(map[needle.VolumeId]*master_pb.VolumeInformationMessage)
+	c.replicas = make(map[needle.VolumeId][]vidReplica)
 
 	return masterClient.WithClient(context.Background(), false, func(client master_pb.SeaweedClient) error {
 		volumes, err := pb.CollectVolumeList(context.Background(), client, &master_pb.VolumeListRequest{})
@@ -581,10 +607,7 @@ func (c *commandFsMergeVolumes) reloadVolumesInfo(masterClient *wdclient.MasterC
 				for _, node := range rack.DataNodeInfos {
 					for _, disk := range node.DiskInfos {
 						for _, volume := range disk.VolumeInfos {
-							vid := needle.VolumeId(volume.Id)
-							if found := c.volumes[vid]; found == nil {
-								c.volumes[vid] = volume
-							}
+							c.addReplica(pb.NewServerAddressFromDataNode(node), volume)
 						}
 					}
 				}
@@ -592,6 +615,138 @@ func (c *commandFsMergeVolumes) reloadVolumesInfo(masterClient *wdclient.MasterC
 		}
 		return nil
 	})
+}
+
+// addReplica records one replica; volumes keeps the first one found.
+func (c *commandFsMergeVolumes) addReplica(server pb.ServerAddress, volume *master_pb.VolumeInformationMessage) {
+	vid := needle.VolumeId(volume.Id)
+	if c.volumes[vid] == nil {
+		c.volumes[vid] = volume
+	}
+	c.replicas[vid] = append(c.replicas[vid], vidReplica{
+		server:    server,
+		readOnly:  volume.ReadOnly,
+		canDelete: volume.ReadOnly && volume.ReadOnlyCanDelete && volume.RemoteStorageName == "",
+	})
+}
+
+// markSourcesReadonly keeps new writes out of the volumes being emptied. The
+// mark still takes the deletes of the moved needles, and is persisted so a
+// restarted volume server does not take writes again. If a replica cannot be
+// marked, undo makes it and the replicas marked so far writable again, since a
+// failed mark may still have landed, unless a mark that refuses deletes, such
+// as a scrub's, has replaced the merge's since. A replica that turned readonly
+// after the volume list was read stops the merge and keeps its mark. One that
+// already took only deletes needs a persisted mark: otherwise its status cannot
+// tell low disk space, which may clear and let writes in, from a strict mark
+// held only in memory, which a new mark would lift, so the merge stops.
+func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOption, writer io.Writer, plan *mergePlan) (undo func(), err error) {
+	checkWritable := func(vid needle.VolumeId, server pb.ServerAddress) error {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		resp, err := readVolumeStatus(ctx, grpcDialOption, server, vid)
+		if err == nil && resp.IsReadOnly {
+			err = errors.New("became readonly after the volume list was read")
+		}
+		return err
+	}
+	checkPersistedCanDelete := func(vid needle.VolumeId, server pb.ServerAddress) error {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		resp, err := volume_move.NewMover(grpcDialOption).ReadVolumeFileStatus(ctx, vid, server)
+		if err != nil {
+			return err
+		}
+		switch info := resp.GetVolumeInfo(); {
+		case !info.GetReadOnly():
+			return errors.New("readonly with no persisted mark, e.g. for low disk space, so it may take writes again; once the cause is known, volume.mark -readonlyCanDelete lets the merge go on")
+		case !info.GetReadOnlyCanDelete():
+			return errors.New("refuses deletes since the volume list was read")
+		}
+		return nil
+	}
+	mark := func(vid needle.VolumeId, server pb.ServerAddress, writable bool) error {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if !writable {
+			return markVolumeState(ctx, grpcDialOption, vid, server, false, true, true)
+		}
+		return operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+			_, err := client.VolumeMarkWritable(ctx, &volume_server_pb.VolumeMarkWritableRequest{VolumeId: uint32(vid), OnlyCanDelete: true})
+			return err
+		})
+	}
+	type markedReplica struct {
+		vid    needle.VolumeId
+		server pb.ServerAddress
+	}
+	var marked []markedReplica
+	undo = func() {
+		for _, m := range marked {
+			if wErr := mark(m.vid, m.server, true); wErr != nil {
+				fmt.Fprintf(writer, "volume %d on %s may stay readonly, volume.mark -writable takes it back: %v\n", m.vid, m.server, wErr)
+			}
+		}
+	}
+	for src := range plan.targets {
+		for _, r := range c.replicas[src] {
+			if r.readOnly && !r.canDelete {
+				continue
+			}
+			if r.readOnly {
+				if err = checkPersistedCanDelete(src, r.server); err == nil {
+					fmt.Fprintf(writer, "volume %d on %s already readonly (can delete)\n", src, r.server)
+					continue
+				}
+			} else if err = checkWritable(src, r.server); err == nil {
+				marked = append(marked, markedReplica{src, r.server})
+				if err = mark(src, r.server, false); err != nil {
+					err = fmt.Errorf("%w; the mark may still land after the rollback, volume.mark -writable takes it back", err)
+				}
+			}
+			if err != nil {
+				undo()
+				return nil, fmt.Errorf("mark volume %d readonly on %s: %w", src, r.server, err)
+			}
+			fmt.Fprintf(writer, "volume %d on %s marked readonly (can delete)\n", src, r.server)
+		}
+	}
+	return undo, nil
+}
+
+// reportSources names each source replica the merge did not leave readonly
+// and empty: one whose mark was lifted, e.g. by the master, takes new writes
+// that keep it from being deleted, and one with needles left, e.g. after
+// failed moves, keeps its mark until -fromVolumeId merges it again.
+func (c *commandFsMergeVolumes) reportSources(grpcDialOption grpc.DialOption, writer io.Writer, plan *mergePlan) {
+	for src := range plan.targets {
+		for _, r := range c.replicas[src] {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			resp, err := readVolumeStatus(ctx, grpcDialOption, r.server, src)
+			cancel()
+			switch {
+			case err != nil:
+				fmt.Fprintf(writer, "warning: volume %d on %s status unknown: %v\n", src, r.server, err)
+			case !resp.IsReadOnly:
+				fmt.Fprintf(writer, "warning: volume %d on %s takes writes again, volume.mark -readonlyCanDelete stops them\n", src, r.server)
+			case resp.FileCount > resp.FileDeletedCount:
+				fmt.Fprintf(writer, "volume %d on %s stays readonly with %d needles left: -fromVolumeId %d merges them, volume.mark -writable takes it back\n", src, r.server, resp.FileCount-resp.FileDeletedCount, src)
+			}
+		}
+	}
+}
+
+// refusesMerge: a volume with a readonly replica is neither filled nor
+// emptied, except a named source. That is only read and has its moved needles
+// deleted, which a readonlyCanDelete mark, such as the one -apply leaves,
+// still allows, as long as every replica takes those deletes.
+func (c *commandFsMergeVolumes) refusesMerge(vid needle.VolumeId, namedSource bool) bool {
+	for _, r := range c.replicas[vid] {
+		if r.readOnly && (!namedSource || !r.canDelete) {
+			return true
+		}
+	}
+	return false
 }
 
 // mergePlan maps each source volume to candidate targets: a single-target
@@ -615,6 +770,15 @@ func newMergePlan(volumeSizeLimit uint64) *mergePlan {
 func (p *mergePlan) isSource(vid needle.VolumeId) bool {
 	_, found := p.targets[vid]
 	return found
+}
+
+func (p *mergePlan) isTarget(vid needle.VolumeId) bool {
+	for _, dests := range p.targets {
+		if slices.Contains(dests, vid) {
+			return true
+		}
+	}
+	return false
 }
 
 // allocate picks the candidate with the most remaining capacity that still
@@ -708,10 +872,11 @@ func (c *commandFsMergeVolumes) createMergePlan(collection string, toVolumeIds [
 	l := len(volumeIds)
 	for i := 0; i < l; i++ {
 		volume := c.volumes[volumeIds[i]]
-		if volume.GetReadOnly() || c.getVolumeSize(volume) == 0 || !collectionMatcher.Matches(volume.GetCollection()) {
+		readOnly := c.refusesMerge(volumeIds[i], fromVolumeId != 0 && volumeIds[i] == fromVolumeId)
+		if readOnly || c.getVolumeSize(volume) == 0 || !collectionMatcher.Matches(volume.GetCollection()) {
 
 			if fromVolumeId != 0 && volumeIds[i] == fromVolumeId || slices.Contains(toVolumeIds, volumeIds[i]) {
-				if volume.GetReadOnly() {
+				if readOnly {
 					return nil, fmt.Errorf("volume %d is readonly", volumeIds[i])
 				}
 				if c.getVolumeSize(volume) == 0 {
@@ -725,7 +890,7 @@ func (c *commandFsMergeVolumes) createMergePlan(collection string, toVolumeIds [
 	}
 	for i := l - 1; i >= 0; i-- {
 		src := volumeIds[i]
-		if fromVolumeId != 0 && src != fromVolumeId {
+		if fromVolumeId != 0 && src != fromVolumeId || plan.isTarget(src) {
 			continue
 		}
 		for j := 0; j < i; j++ {
@@ -775,7 +940,7 @@ func (c *commandFsMergeVolumes) createDirectedMergePlan(collectionMatcher *wildc
 		if err != nil {
 			return nil, err
 		}
-		if volume.GetReadOnly() {
+		if c.refusesMerge(vid, vid == from) {
 			return nil, fmt.Errorf("volume %d is readonly", vid)
 		}
 		if !collectionMatcher.Matches(volume.GetCollection()) {
