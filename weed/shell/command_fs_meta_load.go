@@ -3,6 +3,7 @@ package shell
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -41,7 +42,7 @@ func (c *commandFsMetaLoad) Help() string {
 
 	Use -remoteOnly to load into another cluster than the one the file was saved from. The chunks it names are the old
 	cluster's: here they are missing, or another file's under the same volume and key, which remote.uncache, an
-	overwrite or a delete of the entry would then delete.
+	overwrite or a delete of the entry would then delete. A file this filer already holds with chunks is kept as it is.
 
 `
 }
@@ -141,6 +142,11 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 		}
 		mu.Unlock()
 	}
+	printf := func(format string, a ...any) {
+		mu.Lock()
+		fmt.Fprintf(writer, format, a...)
+		mu.Unlock()
+	}
 
 	for {
 		if _, err := io.ReadFull(dst, sizeBuf); err != nil {
@@ -180,14 +186,14 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 		if dirPrefix != "" {
 			if !strings.HasPrefix(fullEntry.Dir, dirPrefix) {
 				if verbose {
-					fmt.Fprintf(writer, "not match dir prefix %s\n", entryFullName)
+					printf("not match dir prefix %s\n", entryFullName)
 				}
 				continue
 			}
 		}
 
 		if mounts != nil && fullEntry.Dir == filer.DirectoryEtcRemote {
-			fmt.Fprintf(writer, "keep this filer's %s\n", entryFullName)
+			printf("keep this filer's %s\n", entryFullName)
 			continue
 		}
 
@@ -195,7 +201,7 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 			if !verbose {
 				lastLogTime = time.Now()
 			}
-			fmt.Fprintf(writer, "load %s\n", entryFullName)
+			printf("load %s\n", entryFullName)
 		}
 
 		fullEntry.Entry.Name = strings.ReplaceAll(fullEntry.Entry.Name, "/", "x")
@@ -212,23 +218,32 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 			}
 			dirCount++
 		} else {
+			var condition *filer_pb.WriteCondition
 			if mounts != nil && mayHaveCachedToLocal(fullEntry.Entry) && isSyncedWithRemote(fullEntry.Entry) {
 				if _, _, notMounted := filer.FindMountedRemoteMapping(mounts, fullEntry.Dir); notMounted == nil {
 					dropLocalCopy(fullEntry.Entry)
+					// replacing an entry deletes the chunks it holds here, unchecked
+					condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL}}}
 				}
 			}
 			wg.Add(1)
 			waitChan <- struct{}{}
-			go func(entry *filer_pb.FullEntry) {
-				if errEntry := filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
+			go func(entry *filer_pb.FullEntry, condition *filer_pb.WriteCondition) {
+				errEntry := filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
 					Directory: entry.Dir,
 					Entry:     entry.Entry,
-				}); errEntry != nil {
+					Condition: condition,
+				})
+				if condition != nil && errors.Is(errEntry, filer_pb.ErrPreconditionFailed) {
+					printf("keep %s: it holds chunks on this filer\n", util.FullPath(entry.Dir).Child(entry.Entry.Name))
+					errEntry = nil
+				}
+				if errEntry != nil {
 					setErr(errEntry)
 				}
 				defer wg.Done()
 				<-waitChan
-			}(fullEntry)
+			}(fullEntry, condition)
 			if loadErr := getErr(); loadErr != nil {
 				wg.Wait()
 				return dirCount, fileCount, loadErr

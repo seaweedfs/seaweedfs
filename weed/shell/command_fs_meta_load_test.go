@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -250,7 +251,8 @@ func writeCorruptTail(buf *bytes.Buffer) {
 // TestFsMetaLoadRemoteOnly: a file the remote mount holds in full is loaded
 // without the chunks of the cluster it was saved from; one written since its
 // sync, on no remote, or moved out of the mount keeps the only data it names,
-// and the dump's /etc/remote cannot unmount or misconfigure the files it dropped.
+// the dump's /etc/remote cannot unmount or misconfigure the files it dropped,
+// and a file this filer holds with chunks is not replaced, which would delete them.
 func TestFsMetaLoadRemoteOnly(t *testing.T) {
 	const mtime = 1786096669
 	chunks := []*filer_pb.FileChunk{{FileId: "5,010a3f62d07a", Size: 9}}
@@ -279,29 +281,40 @@ func TestFsMetaLoadRemoteOnly(t *testing.T) {
 	mounts := &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/b": {Name: "s3"}}}
 	for _, tc := range []struct {
 		mounts *remote_pb.RemoteStorageMapping
+		held   bool // this filer holds the files with chunks of its own
 		want   map[string]int
 	}{
 		{mounts: nil, want: map[string]int{"synced": 1, "dirty": 1, "local": 1, "moved": 1}},
 		{mounts: mounts, want: map[string]int{"synced": 0, "dirty": 1, "local": 1, "moved": 1}},
+		{mounts: mounts, held: true, want: map[string]int{"dirty": 1, "local": 1, "moved": 1}},
 	} {
 		var mu sync.Mutex
 		got := map[string]*filer_pb.Entry{}
 		client := &stubMetaLoadClient{createEntry: func(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+			if conditional := req.Condition != nil; conditional != (len(req.Entry.Chunks) == 0 && req.Entry.RemoteEntry != nil) {
+				t.Errorf("%s created with condition %v", req.Entry.Name, req.Condition)
+			} else if conditional && tc.held {
+				return &filer_pb.CreateEntryResponse{ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+			}
 			mu.Lock()
 			got[req.Entry.Name] = req.Entry
 			mu.Unlock()
 			return &filer_pb.CreateEntryResponse{}, nil
 		}}
 		c := &commandFsMetaLoad{}
-		if _, _, err := c.loadEntries(bytes.NewReader(dump.Bytes()), client, "", 1, false, tc.mounts, io.Discard); err != nil {
+		var out bytes.Buffer
+		if _, _, err := c.loadEntries(bytes.NewReader(dump.Bytes()), client, "", 1, false, tc.mounts, &out); err != nil {
 			t.Fatal(err)
+		}
+		if _, loaded := got["synced"]; tc.held && (loaded || !strings.Contains(out.String(), "keep /buckets/b/synced")) {
+			t.Errorf("synced held here: loaded=%v, output %q", loaded, out.String())
 		}
 		for name, n := range tc.want {
 			if e := got[name]; e == nil || len(e.Chunks) != n {
 				t.Errorf("mounts=%v: %s loaded as %v, want %d chunks", tc.mounts, name, e, n)
 			}
 		}
-		if e := got["synced"]; tc.mounts != nil && (e.RemoteEntry.LastLocalSyncTsNs != 0 || e.Attributes.FileSize != 9) {
+		if e := got["synced"]; tc.mounts != nil && !tc.held && (e.RemoteEntry.LastLocalSyncTsNs != 0 || e.Attributes.FileSize != 9) {
 			t.Errorf("synced loaded as %v, want it remote-only with its size", e)
 		}
 		for _, name := range []string{"mount.mapping", "s3.conf"} {
