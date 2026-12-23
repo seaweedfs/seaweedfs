@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -101,7 +102,20 @@ func (e *remoteObjectTooLargeError) Error() string {
 
 // doCacheRemoteObjectToLocalCluster performs the actual caching operation.
 // This is called from singleflight, so only one instance runs per object.
-func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
+func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (resp *filer_pb.CacheRemoteObjectToLocalClusterResponse, err error) {
+	for range 3 { // the object can be replaced again while it downloads
+		if resp, err = fs.cacheRemoteObjectOnce(ctx, req); err != errRemoteEntryFollowed {
+			break
+		}
+	}
+	return resp, err
+}
+
+// errRemoteEntryFollowed asks for another try: the remote had another object
+// than the entry described, and by now the entry describes that one.
+var errRemoteEntryFollowed = fmt.Errorf("%w while it was read", remote_storage.ErrRemoteObjectChanged)
+
+func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
 	lockPath := util.JoinPath(req.Directory, req.Name)
 	entry, logTsNs, err := fs.fencedFindEntry(ctx, lockPath)
 
@@ -139,6 +153,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	if err != nil {
 		return nil, err
 	}
+	remoteLocation.IfMatchEtag = entry.Remote.RemoteETag
 
 	// detect storage option
 	so, err := fs.detectStorageOption(ctx, req.Directory, "", "", 0, "", "", "", "")
@@ -201,6 +216,12 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 		wg.Add(1)
 		limitedConcurrentExecutor.Execute(func() {
 			defer wg.Done()
+			chunksMu.Lock()
+			replaced := errors.Is(fetchAndWriteErr, remote_storage.ErrRemoteObjectChanged)
+			chunksMu.Unlock()
+			if replaced {
+				return // the remote refuses the other chunks just the same
+			}
 			size := chunkSize
 			if localOffset+chunkSize > entry.Remote.RemoteSize {
 				size = entry.Remote.RemoteSize - localOffset
@@ -268,7 +289,8 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 
 			if err != nil {
 				chunksMu.Lock()
-				if fetchAndWriteErr == nil {
+				// a replaced object has the entry follow it, whatever else failed first
+				if fetchAndWriteErr == nil || errors.Is(err, remote_storage.ErrRemoteObjectChanged) {
 					fetchAndWriteErr = err
 				}
 				failedChunks = append(failedChunks, &filer_pb.FileChunk{FileId: assignResult.Fid})
@@ -320,6 +342,16 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 			}
 			fs.notePendingRemoteCacheVids(fileIds)
 			go fs.reclaimRemoteCacheSpace(fs.evictCtx(), entry.Remote.RemoteSize, nil)
+		}
+		if errors.Is(err, remote_storage.ErrRemoteObjectChanged) {
+			switch followErr := fs.followRemoteObject(ctx, lockPath, entry, storageConf, remoteLocation); {
+			case followErr == nil:
+				return nil, errRemoteEntryFollowed
+			case errors.Is(followErr, remote_storage.ErrRemoteObjectNotFound):
+				err = followErr // deleted by now
+			default:
+				err = fmt.Errorf("%w, and its entry does not follow: %v", err, followErr)
+			}
 		}
 		fs.pruneEntryMissingFromRemote(ctx, lockPath, entry, err)
 		return nil, err
@@ -415,35 +447,108 @@ func (fs *FilerServer) resolveMountedRemote(ctx context.Context, dir, name strin
 	return storageConf, remoteLocation, nil
 }
 
-// fetchAndWriteError restores the remote's not-found sentinel from the volume
-// server's answer, so it is told apart from failures worth retrying.
+// fetchAndWriteError restores the remote's sentinels from the volume server's
+// answer, so they are told apart from failures worth retrying.
 func fetchAndWriteError(volumeServer, path string, err error) error {
-	if st, ok := status.FromError(err); ok && st.Code() == codes.NotFound && strings.Contains(st.Message(), remote_storage.ErrRemoteObjectNotFound.Error()) {
-		return fmt.Errorf("volume server %s fetchAndWrite %s: %w", volumeServer, path, remote_storage.ErrRemoteObjectNotFound)
+	for code, sentinel := range map[codes.Code]error{
+		codes.NotFound:           remote_storage.ErrRemoteObjectNotFound,
+		codes.FailedPrecondition: remote_storage.ErrRemoteObjectChanged,
+	} {
+		if st, ok := status.FromError(err); ok && st.Code() == code && strings.Contains(st.Message(), sentinel.Error()) {
+			return fmt.Errorf("volume server %s fetchAndWrite %s: %w", volumeServer, path, sentinel)
+		}
 	}
 	return fmt.Errorf("volume server %s fetchAndWrite %s: %v", volumeServer, path, err)
 }
 
-// cacheRemoteObjectError makes the not-found sentinels canonical: they would
-// cross gRPC as codes.Unknown, and remote callers classify a vanished entry or
-// remote object by codes.NotFound.
+// cacheRemoteObjectError makes the sentinels canonical: they would cross gRPC as
+// codes.Unknown, and remote callers classify a vanished entry or remote object by
+// codes.NotFound, and a replaced remote object by codes.FailedPrecondition.
 func cacheRemoteObjectError(err error) error {
 	if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {
 		return status.Error(codes.NotFound, err.Error())
 	}
+	if errors.Is(err, remote_storage.ErrRemoteObjectChanged) {
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+	return err
+}
+
+// IsPermanentCacheError reports a CacheRemoteObjectToLocalCluster that failed for
+// good. One that timed out goes on in the filer, and one that met another object
+// than the entry described finds the entry following it next time.
+func IsPermanentCacheError(err error) bool {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.DeadlineExceeded, codes.Canceled, codes.FailedPrecondition:
+		return false
+	}
+	return true
+}
+
+// followRemoteObject has the entry at p describe the object that the remote has
+// now. It refuses an entry that is more than a view of that object: one that the
+// prune below would keep, one with a truncate still to reach the remote, and one
+// whose rename is still to reach it. The last reads the object of its source,
+// which the sync deletes only while the stamp describes it.
+func (fs *FilerServer) followRemoteObject(ctx context.Context, p util.FullPath, fetched *filer.Entry, storageConf *remote_pb.RemoteConf, remoteLocation *remote_pb.RemoteStorageLocation) error {
+	if !isPrunableRemoteEntry(fetched) || fetched.FileSize != uint64(fetched.Remote.RemoteSize) || len(fetched.Extended[filer.ExtRemoteRenameSourceKey]) > 0 {
+		return errors.New("it is more than a view of the object")
+	}
+	client, err := BuildGuardedRemoteStorageClient(ctx, storageConf, fs.option.AllowUntrustedRemoteEndpoints)
+	if err != nil {
+		return err
+	}
+	live, err := client.StatFile(remoteLocation)
+	if err != nil {
+		return err
+	}
+
+	following := fetched.ShallowClone()
+	following.Remote = live
+	following.FileSize = uint64(live.RemoteSize)
+	following.Mtime = time.Unix(live.RemoteMtime, 0)
+	following.Extended = maps.Clone(fetched.Extended)
+	following.ClearContentDigest()
+	following.Extended = filer.MergeRemoteContentEncoding(live, following.Extended)
+	dir, _ := p.DirAndName()
+	_, err = fs.mutateFetchedEntry(ctx, p, fetched, &filer_pb.ObjectMutation{
+		Type:      filer_pb.ObjectMutation_PUT,
+		Directory: dir,
+		Entry:     following.ToProtoEntry(),
+	})
 	return err
 }
 
 // pruneEntryMissingFromRemote converges the filer on the remote once the remote
-// confirms the object is gone. It removes the entry only while it is still the
-// one the failed fetch read: any write since then owns the path. The check and
-// delete run as an object transaction so they land on the path's write owner,
-// under the lock the S3 object writes take.
+// confirms the object is gone.
 func (fs *FilerServer) pruneEntryMissingFromRemote(ctx context.Context, p util.FullPath, fetched *filer.Entry, fetchErr error) bool {
 	if !errors.Is(fetchErr, remote_storage.ErrRemoteObjectNotFound) || !isPrunableRemoteEntry(fetched) {
 		return false
 	}
 	dir, name := p.DirAndName()
+	pruned, err := fs.mutateFetchedEntry(ctx, p, fetched, &filer_pb.ObjectMutation{
+		Type:             filer_pb.ObjectMutation_DELETE,
+		Directory:        dir,
+		Name:             name,
+		KeepRemoteObject: true,
+	})
+	if err != nil {
+		glog.WarningfCtx(ctx, "prune %s missing from remote: %v", p, err)
+	}
+	if pruned {
+		glog.V(0).InfofCtx(ctx, "pruned %s: its remote object no longer exists", p)
+	}
+	return pruned
+}
+
+// mutateFetchedEntry applies mutation to the entry at p only while it is still
+// the one the failed fetch read: any write since then owns the path. The check
+// and the mutation run as an object transaction so they land on the path's write
+// owner, under the lock the S3 object writes take.
+func (fs *FilerServer) mutateFetchedEntry(ctx context.Context, p util.FullPath, fetched *filer.Entry, mutation *filer_pb.ObjectMutation) (applied bool, err error) {
 	resp, err := fs.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
 		LockKey:  string(p),
 		RouteKey: entryRouteKey(p),
@@ -451,25 +556,15 @@ func (fs *FilerServer) pruneEntryMissingFromRemote(ctx context.Context, p util.F
 			Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
 			ExpectedEntry: fetched.ToProtoEntry(),
 		}}},
-		Mutations: []*filer_pb.ObjectMutation{{
-			Type:             filer_pb.ObjectMutation_DELETE,
-			Directory:        dir,
-			Name:             name,
-			KeepRemoteObject: true,
-		}},
+		Mutations: []*filer_pb.ObjectMutation{mutation},
 	})
-	if err != nil {
-		glog.WarningfCtx(ctx, "prune %s missing from remote: %v", p, err)
-		return false
+	if err != nil || resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
+		return false, err
 	}
 	if resp.Error != "" {
-		if resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
-			glog.WarningfCtx(ctx, "prune %s missing from remote: %s", p, resp.Error)
-		}
-		return false
+		return false, errors.New(resp.Error)
 	}
-	glog.V(0).InfofCtx(ctx, "pruned %s: its remote object no longer exists", p)
-	return true
+	return true, nil
 }
 
 // isPrunableRemoteEntry admits only a file whose content lives solely on the

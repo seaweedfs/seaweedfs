@@ -301,7 +301,7 @@ func (y *yandexRemoteStorageClient) ReadFile(loc *remote_pb.RemoteStorageLocatio
 
 func (y *yandexRemoteStorageClient) readFile(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) ([]byte, error) {
 	path := y.resourcePath(loc)
-	resp, err := y.api.openRange(ctx, path, offset, size)
+	resp, err := y.openRange(ctx, loc, offset, size)
 	if err != nil {
 		if isNotFound(err) {
 			return nil, y.missingObjectError(ctx, loc, path)
@@ -331,7 +331,7 @@ func (y *yandexRemoteStorageClient) readFile(ctx context.Context, loc *remote_pb
 
 func (y *yandexRemoteStorageClient) ReadFileAsStream(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (io.ReadCloser, error) {
 	path := y.resourcePath(loc)
-	resp, err := y.api.openRange(ctx, path, offset, size)
+	resp, err := y.openRange(ctx, loc, offset, size)
 	if err != nil {
 		if isNotFound(err) {
 			return nil, y.missingObjectError(ctx, loc, path)
@@ -339,6 +339,27 @@ func (y *yandexRemoteStorageClient) ReadFileAsStream(ctx context.Context, loc *r
 		return nil, fmt.Errorf("open yandex %s: %w", path, err)
 	}
 	return resp.Body, nil
+}
+
+// openRange checks the ETag that loc asks for once the download is open: a read
+// takes no condition here, and an object that still has the ETag then is the one
+// that was opened.
+func (y *yandexRemoteStorageClient) openRange(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (*http.Response, error) {
+	resp, err := y.api.openRange(ctx, y.resourcePath(loc), offset, size)
+	if loc.IfMatchEtag == "" {
+		return resp, err
+	}
+	live, statErr := y.statFile(ctx, loc)
+	if statErr == nil && live.RemoteETag == loc.IfMatchEtag {
+		return resp, err
+	}
+	if err == nil {
+		resp.Body.Close()
+	}
+	if statErr != nil {
+		return nil, statErr
+	}
+	return nil, remote_storage.ErrRemoteObjectChanged
 }
 
 func (y *yandexRemoteStorageClient) WriteDirectory(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry) error {

@@ -276,3 +276,42 @@ func TestPullMetadataDirectoryReportsAKeptEntry(t *testing.T) {
 		})
 	}
 }
+
+// quotelessRemote lists one file, without the quotes of its ETag as Azure does.
+type quotelessRemote struct {
+	remote_storage.RemoteStorageClient
+	etag string
+}
+
+func (r *quotelessRemote) ListDirectory(_ context.Context, loc *remote_pb.RemoteStorageLocation, visitFn remote_storage.VisitFunc) error {
+	return visitFn(loc.Path, "f", false, &filer_pb.RemoteEntry{StorageName: "r", RemoteETag: r.etag, RemoteSize: 1, RemoteMtime: 10})
+}
+
+type listedUpdateFiler struct {
+	conditionalUpdateFiler
+	listing []*filer_pb.Entry
+}
+
+func (s *listedUpdateFiler) ListEntries(context.Context, *filer_pb.ListEntriesRequest, ...grpc.CallOption) (filer_pb.SeaweedFiler_ListEntriesClient, error) {
+	return &stubListStream{entries: s.listing}, nil
+}
+
+// The stamp of a file that was uploaded has the ETag with its quotes.
+func TestPullMetadataDirectoryKeepsTheCopyOfAnUploadedFile(t *testing.T) {
+	for etag, wantUpdate := range map[string]bool{"e1": false, "e2": true} {
+		fake := &listedUpdateFiler{listing: []*filer_pb.Entry{{
+			Name:        "f",
+			Attributes:  &filer_pb.FuseAttributes{Mtime: 10, FileSize: 1},
+			Chunks:      []*filer_pb.FileChunk{{FileId: "1,01", Size: 1}},
+			RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r", RemoteETag: `"e1"`, RemoteSize: 1, RemoteMtime: 10},
+		}}}
+		var out strings.Builder
+		loc := &remote_pb.RemoteStorageLocation{Name: "r", Bucket: "rb", Path: "/"}
+		if err := pullMetadataDirectory(context.Background(), fake, &out, &quotelessRemote{etag: etag}, util.FullPath("/buckets/b"), loc, true, false); err != nil {
+			t.Fatalf("sync: %v", err)
+		}
+		if updated := fake.req != nil; updated != wantUpdate {
+			t.Errorf("listed with ETag %s: updated %v, want %v: %s", etag, updated, wantUpdate, out.String())
+		}
+	}
+}

@@ -397,6 +397,58 @@ func TestReadFileAsStream(t *testing.T) {
 	}
 }
 
+func TestReadFileIfMatch(t *testing.T) {
+	const object, path = "hello world", "/root/bucket/a.txt"
+	disk := newFakeDisk(t)
+	disk.put(path, &fakeNode{data: []byte(object)})
+	client, _ := newTestClient(t, disk)
+	stamp, err := client.StatFile(testLocation("bucket", "/a.txt"))
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+
+	for _, tt := range []struct {
+		name, ifMatch  string
+		before, during string // what the disk has before the read, and by the download; "" is no object
+		want           string
+		wantErr        error
+	}{
+		{"same object", stamp.RemoteETag, object, object, "hello", nil},
+		{"replaced object", stamp.RemoteETag, "replaced", "replaced", "", remote_storage.ErrRemoteObjectChanged},
+		{"replaced once the link is made", stamp.RemoteETag, object, "replaced", "", remote_storage.ErrRemoteObjectChanged},
+		{"deleted object", stamp.RemoteETag, "", "", "", remote_storage.ErrRemoteObjectNotFound},
+		{"any object", "", "replaced", "replaced", "repla", nil},
+	} {
+		loc := testLocation("bucket", "/a.txt")
+		loc.IfMatchEtag = tt.ifMatch
+		for via, read := range map[string]func() ([]byte, error){
+			"ReadFile": func() ([]byte, error) { return client.ReadFile(loc, 0, 5) },
+			"ReadFileAsStream": func() ([]byte, error) {
+				reader, err := client.ReadFileAsStream(context.Background(), loc, 0, 5)
+				if err != nil {
+					return nil, err
+				}
+				defer reader.Close()
+				return io.ReadAll(reader)
+			},
+		} {
+			t.Run(tt.name+"/"+via, func(t *testing.T) {
+				hold := func(content string) {
+					disk.remove(path)
+					if content != "" {
+						disk.put(path, &fakeNode{data: []byte(content)})
+					}
+				}
+				hold(tt.before)
+				disk.beforeDownload = func() { hold(tt.during) }
+				if data, err := read(); string(data) != tt.want || !errors.Is(err, tt.wantErr) {
+					t.Errorf("read = %q, %v, want %q, %v", data, err, tt.want, tt.wantErr)
+				}
+			})
+		}
+	}
+}
+
 func TestCopyFileKeepsTheSourceStamp(t *testing.T) {
 	disk := newFakeDisk(t)
 	mtime := "2024-01-02T03:04:05Z"

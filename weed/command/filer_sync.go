@@ -416,10 +416,6 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 		return persistEventFn(resp)
 	}
 
-	if concurrency < 0 || concurrency > 1024 {
-		glog.Warningf("invalid concurrency value, using default: %d", DefaultConcurrencyLimit)
-		concurrency = DefaultConcurrencyLimit
-	}
 	clientName := fmt.Sprintf("syncFrom_%s_To_%s", string(sourceFiler), string(targetFiler))
 	processor := NewMetadataProcessor(processEventFn, concurrency, sourceFilerOffsetTsNs)
 	processor.SetMetrics(sourceFiler.String(), targetFiler.String(), clientName, sourcePath)

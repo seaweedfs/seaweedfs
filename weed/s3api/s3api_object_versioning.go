@@ -95,7 +95,7 @@ func (s3a *S3ApiServer) clearVersionNoncurrent(versionsDir, fileName string) {
 		}
 		cleared := proto.Clone(entry).(*filer_pb.Entry)
 		delete(cleared.Extended, s3_constants.ExtNoncurrentSinceNsKey)
-		_, err = s3a.conditionalUpdateEntry(versionsDir, cleared, entry)
+		_, err = s3a.conditionalUpdateEntry(context.Background(), versionsDir, cleared, entry)
 		if status.Code(err) != codes.FailedPrecondition {
 			if err != nil {
 				glog.V(1).Infof("clearVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
@@ -2534,7 +2534,7 @@ func versionPointerGraceLeft(versionsEntry *filer_pb.Entry) time.Duration {
 func (s3a *S3ApiServer) conditionalUpdateEntryRouted(bucket, object, directory string, entry, expected *filer_pb.Entry) error {
 	owner := s3a.routableWriteOwner(bucket, object)
 	if owner == "" {
-		_, err := s3a.conditionalUpdateEntry(directory, entry, expected)
+		_, err := s3a.conditionalUpdateEntry(context.Background(), directory, entry, expected)
 		return err
 	}
 	setExtended := make(map[string][]byte)
@@ -2583,9 +2583,9 @@ func (s3a *S3ApiServer) conditionalUpdateEntryRouted(bucket, object, directory s
 // committing between the caller's snapshot and this update fails the
 // precondition instead of being rolled back. FailedPrecondition and NotFound
 // are authoritative replies, not transport failures — they return without
-// retrying or marking the filer down. It returns the filer's commit stamp of
-// the update.
-func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected *filer_pb.Entry) (logTsNs int64, err error) {
+// retrying or marking the filer down. Once ctx ends no other filer is tried.
+// It returns the filer's commit stamp of the update.
+func (s3a *S3ApiServer) conditionalUpdateEntry(ctx context.Context, directory string, entry, expected *filer_pb.Entry) (logTsNs int64, err error) {
 	req := &filer_pb.UpdateEntryRequest{
 		Directory: directory,
 		Entry:     entry,
@@ -2613,7 +2613,7 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected
 			return err
 		}
 	}
-	if err := s3a.WithFilerClient(false, update); err != nil {
+	if err := s3a.withFilerClient(ctx, false, update); err != nil {
 		return 0, err
 	}
 	return logTsNs, conditionErr

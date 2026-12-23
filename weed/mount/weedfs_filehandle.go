@@ -118,6 +118,13 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			// install only state that provably improves on what it holds.
 			fileHandle.installAckedEntry(entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature)
 		}
+		// A peer's rename may have taken the name off the inode since it was
+		// read, when a handle at the new name keeps the file: the kernel looks
+		// the name up again.
+		if _, pathStatus = wfs.inodeToPath.GetPath(inode); pathStatus != fuse.OK {
+			wfs.ReleaseHandle(openFh)
+			return nil, 0, wfs.pathlessInodeStatus(inode, pathStatus)
+		}
 		break
 	}
 
@@ -265,13 +272,13 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 	if fhToRelease != nil {
 		wfs.exportedHandles.ReleaseHandle(fhToRelease.inode)
 	}
-	if fhToRelease != nil && (fhToRelease.asyncFlushPending || wfs.option.SSES3CSIWrite) {
+	if fhToRelease != nil && (fhToRelease.asyncFlushPending.Load() || wfs.option.SSES3CSIWrite) {
 		done := make(chan struct{})
 		if wfs.pendingAsyncFlush == nil {
 			wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
 		}
 		wfs.pendingAsyncFlush[fhToRelease.inode] = done
-		if !fhToRelease.asyncFlushPending {
+		if !fhToRelease.asyncFlushPending.Load() {
 			// Rollback can perform a Filer RPC. Fence only this inode, without
 			// holding the map mutex or delaying unrelated opens. The
 			// deletion itself joins the shutdown drain before its RPC.

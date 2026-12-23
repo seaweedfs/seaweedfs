@@ -11,12 +11,15 @@ import (
 	"unicode/utf8"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -36,6 +39,9 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	var s fuse.Status
 	if name, s = checkName(name); s != fuse.OK {
 		return s
+	}
+	if wfs.resolvedLostDir(&in.InHeader, name) {
+		return fuse.Status(syscall.ESTALE)
 	}
 
 	// An exclusive create goes to the filer at open, so a name another mount
@@ -450,7 +456,14 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		return fuse.EIO
 	}
 	if !isHardLink || !wfs.keepOtherName(openHandle, entryFullPath, entry.HardLinkId) {
-		deleteEpoch = markDeleted()
+		// By the filer's count, not the cached one: a peer may have linked the
+		// file since.
+		old := resp.GetMetadataEvent().GetEventNotification().GetOldEntry()
+		link := openHandle.hardLinkIdIn(old)
+		last := bytes.Equal(old.GetHardLinkId(), link) && old.GetHardLinkCounter() <= 1
+		if last || !wfs.leaveLastName(openHandle, link) {
+			deleteEpoch = markDeleted()
+		}
 	}
 	unlockHandle()
 	// A queued close that was waiting for the answer sees the mark; let it
@@ -521,7 +534,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	fileMode := toOsFileMode(mode)
 	createTime := time.Now()
 	now, nowNs := createTime.Unix(), createStampNs(createTime)
-	inode = wfs.inodeToPath.AllocateInode(entryFullPath, now)
+	inode = wfs.inodeToPath.AllocateInode(entryFullPath, createTime.UnixNano())
 
 	newEntry = &filer_pb.Entry{
 		Name:        name,
@@ -622,11 +635,11 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 
 // createStampNs is the nanoseconds of a create's time, never 0, which the
 // create stamps on its entry's modification and change times. Another create
-// of the same path in the same second gets the same inode and creation time
-// (AllocateInode), but its own nanoseconds, so a create whose answer was lost
-// can tell its own entry from that one (ownExclusiveCreate). A clock that
-// does not resolve nanoseconds leaves two such creates apart only by as much
-// as it resolves.
+// of the same path in the same second gets the same creation time, and from an
+// earlier mount the same inode (AllocateInode), but its own nanoseconds, so a
+// create whose answer was lost can tell its own entry from that one
+// (ownExclusiveCreate). A clock that does not resolve nanoseconds leaves two
+// such creates apart only by as much as it resolves.
 func createStampNs(t time.Time) int32 {
 	if ns := int32(t.Nanosecond()); ns != 0 {
 		return ns
@@ -747,6 +760,50 @@ func (wfs *WFS) keepOtherName(fh *FileHandle, path util.FullPath, hardLinkId []b
 	return true
 }
 
+// leaveLastName is for an open file that lost the last name this mount knows of
+// it. A file with hard links may live on under a name this mount does not know,
+// and a handle marked deleted acknowledges writes it never stores. So the handle
+// is not marked: its next flush asks the filer, or publishes if another name has
+// been found by then. It reports false for a file without hard links, which is
+// gone. The caller holds the handle's lock.
+func (wfs *WFS) leaveLastName(fh *FileHandle, hardLinkId []byte) bool {
+	if len(hardLinkId) == 0 {
+		return false
+	}
+	fh.linkRefresh = hardLinkId
+	if base := fh.baseEntry.Load(); base != nil && len(base.HardLinkId) == 0 {
+		// A peer has just made the file's first link. The event that names the
+		// file finds the handle by the link id of its base (FindHardLink).
+		linked := proto.Clone(base).(*filer_pb.Entry)
+		linked.HardLinkId = hardLinkId
+		fh.adoptPeerBase(linked)
+	}
+	wfs.dropNameLease(fh)
+	return true
+}
+
+// lastLinkGone returns nil if the filer holds no name of the hard-linked file
+// any more. It keeps the content under the link id until the last one is gone.
+// A mount with -filer.tokenFile may not read that: the file may live on then.
+func (wfs *WFS) lastLinkGone(ctx context.Context, hardLinkId []byte) error {
+	return wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.KvGet(ctx, &filer_pb.KvGetRequest{Key: hardLinkId})
+		if grpcstatus.Code(err) == codes.PermissionDenied {
+			return fmt.Errorf("the file may live on under a hard link name not known here: %v: %w", err, filer_pb.ErrPreconditionFailed)
+		}
+		if err != nil {
+			return err
+		}
+		if resp.Error != "" {
+			return errors.New(resp.Error)
+		}
+		if len(resp.Value) > 0 {
+			return fmt.Errorf("the file lives on under a hard link name not known here: %w", filer_pb.ErrPreconditionFailed)
+		}
+		return nil
+	})
+}
+
 // refreshOtherNames brings what this mount holds of a hard-linked file to the
 // link count and ctime the filer left when an unlink or a rename here removed
 // path: the cached entries of its other names, which carry the count from
@@ -827,8 +884,9 @@ func (wfs *WFS) lockHandleForDelete(inode uint64) (mark func() uint64, unlock fu
 // filer, so the rename replaced nothing of it: its handle keeps its writes,
 // but the name is no longer its own. Its publication is refused, so the
 // writes are reported or retained instead of landing later at a name that
-// was unlinked or whose directory moved since.
-func (wfs *WFS) markHandleReplaced(inode uint64) {
+// was unlinked or whose directory moved since. A handle that already holds the
+// file the rename moved was opened at the name after it.
+func (wfs *WFS) markHandleReplaced(inode uint64, rename meta_cache.EntryInvalidation) {
 	fh, found := wfs.fhMap.FindFileHandle(inode)
 	if !found {
 		return
@@ -839,9 +897,59 @@ func (wfs *WFS) markHandleReplaced(inode uint64) {
 		fh.nameTaken = true
 		return
 	}
+	if fh.holdsFileOf(rename) || fh.holdsHardLink(rename.HardLinkId) {
+		return
+	}
+	if wfs.leaveLastName(fh, fh.baseEntry.Load().GetHardLinkId()) {
+		return
+	}
 	fh.isDeleted = true
 	fh.deleteEpoch++
 	wfs.dropNameLease(fh)
+}
+
+// holdsFileAt reports whether the inode at path has an open handle on the file
+// the event is about.
+func (wfs *WFS) holdsFileAt(path util.FullPath, event meta_cache.EntryInvalidation) bool {
+	inode, found := wfs.inodeToPath.GetInode(path)
+	if !found {
+		return false
+	}
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	return open && fh.holdsFileOf(event)
+}
+
+// dropVacatedName takes a rename's old name off its inode, if that may be the
+// renamed file: fileInode, when nonzero, is the one the rename moved. An open
+// that read the name before it went has a handle on the file by now, which
+// then follows it to the new name. A handle on another file, one that took the
+// old name since, keeps it.
+func (wfs *WFS) dropVacatedName(rename meta_cache.EntryInvalidation, fileInode uint64) bool {
+	inode, found := wfs.inodeToPath.GetInode(rename.Path)
+	if !found || (fileInode != 0 && inode != fileInode) {
+		return false
+	}
+	if fh, open := wfs.fhMap.FindFileHandle(inode); open && !fh.holdsFileOf(rename) {
+		return false
+	}
+	if !wfs.inodeToPath.RemovePathOf(inode, rename.Path) {
+		return false
+	}
+	if fh, open := wfs.fhMap.FindFileHandle(inode); open {
+		fhActiveLock := wfs.fhLockTable.AcquireLock("dropVacatedName", fh.fh, util.ExclusiveLock)
+		fh.entryLock.Lock()
+		holds := fh.holdsFileOf(rename)
+		if holds {
+			wfs.followRename(fh, rename.RenamedTo, rename.TsNs)
+		}
+		fh.entryLock.Unlock()
+		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+		// Opened since the check above, after it read the name.
+		if !holds && wfs.inodeToPath.RestorePathOf(inode, rename.Path) {
+			return false
+		}
+	}
+	return true
 }
 
 // dropNameLease gives up the distributed lock of a handle whose name is gone,

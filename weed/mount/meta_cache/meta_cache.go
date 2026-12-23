@@ -312,6 +312,16 @@ func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPa
 			}
 			mc.setEntryVersionLocked(ctx, newEntry.FullPath, versionTsNs)
 			mc.noteHardLinkVersionLocked(ctx, newEntry.HardLinkId, versionTsNs)
+		} else if len(newEntry.HardLinkId) != 0 {
+			// The file's names in cached directories read its content from the
+			// shared record. Without a record, none of them is cached.
+			if _, err := mc.localStore.KvGet(ctx, newEntry.HardLinkId); err == nil {
+				if err := mc.refreshHardLinkRecordLocked(ctx, newEntry, versionTsNs); err != nil {
+					return err
+				}
+			} else if !errors.Is(err, filer.ErrKvNotFound) {
+				return err
+			}
 		}
 	}
 	return nil
@@ -913,18 +923,18 @@ func (mc *MetaCache) noteHardLinkVersionLocked(ctx context.Context, hardLinkId f
 	return err
 }
 
-// refreshHardLinkRecordLocked stores the content of entry, listed at
-// snapshotTsNs, in the shared record of its hard link. A newer record stays.
+// refreshHardLinkRecordLocked stores the content of entry, listed or written
+// at tsNs, in the shared record of its hard link. A newer record stays.
 //
 // Without a record one is made. Each name would read its own entry, and an
 // older event for another cached name would make its older copy the record;
 // with the record, such an event finds the listed content to give the name.
-func (mc *MetaCache) refreshHardLinkRecordLocked(ctx context.Context, entry *filer.Entry, snapshotTsNs int64) error {
+func (mc *MetaCache) refreshHardLinkRecordLocked(ctx context.Context, entry *filer.Entry, tsNs int64) error {
 	if len(entry.HardLinkId) == 0 {
 		return nil
 	}
 	// The content can be newer than the snapshot.
-	versionTsNs := max(snapshotTsNs, entry.CommitTsNs)
+	versionTsNs := max(tsNs, entry.CommitTsNs)
 	if versionTsNs != 0 && mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > versionTsNs {
 		return nil
 	}
@@ -1173,6 +1183,48 @@ func (mc *MetaCache) pruneSupersededTombstonesLocked(ctx context.Context, dirPat
 	for _, key := range superseded {
 		if err := mc.localStore.KvDelete(ctx, key); err != nil {
 			glog.V(1).Infof("prune tombstone %s: %v", string(key), err)
+		}
+	}
+}
+
+// restoreTombstonesLocked gives the names of dirPath that an event removed
+// before its build began their tombstones, where the removal is later than the
+// listing's snapshot. None was recorded while the directory was not cached, and
+// evicting it dropped those it had.
+//
+// This mount applies its own changes from the filer's answers, ahead of the
+// subscription, and a snapshot trails the listing. So an event older than the
+// removal, a peer's create of the file, can still arrive after the build. It
+// brought the name back, and the name stayed: when the removal arrives as well,
+// it is a duplicate.
+//
+// The listing was read after the removal: a name it has is another file's. A
+// removal among buffered, the events that arrived during the build, is left to
+// its replay, which also takes a removed directory's children out of the cache.
+func (mc *MetaCache) restoreTombstonesLocked(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64, buffered []*filer_pb.SubscribeMetadataResponse) {
+	type replayedRemoval struct {
+		path util.FullPath
+		tsNs int64
+	}
+	toReplay := make(map[replayedRemoval]struct{}, len(buffered))
+	for _, event := range buffered {
+		if removal := removalBy(event); removal.Path != "" {
+			toReplay[replayedRemoval{removal.Path, event.TsNs}] = struct{}{}
+		}
+	}
+	for i := range mc.dedupRing.size {
+		removal := &mc.dedupRing.removals[i]
+		if removal.TsNs <= snapshotTsNs {
+			continue
+		}
+		if _, found := toReplay[replayedRemoval{removal.Path, removal.TsNs}]; found {
+			continue
+		}
+		if dir, _ := removal.Path.DirAndName(); util.FullPath(dir) != dirPath || mc.entryExistsLocked(ctx, removal.Path) {
+			continue
+		}
+		if tsNs, tombstone := mc.getEntryVersionRecordLocked(ctx, removal.Path); !tombstone || tsNs < removal.TsNs {
+			mc.setEntryTombstoneLocked(ctx, removal.Path, removal.TsNs, *removal)
 		}
 	}
 }
@@ -1577,8 +1629,9 @@ type EntryInvalidation struct {
 	// once the path is empty, so this is the only thing left saying whether a
 	// directory or a file went away.
 	WasDirectory bool
-	// LiveHardLinkId is set on a delete that left other names holding the
-	// hard-linked file, by the count the filer kept its chunks on.
+	// LiveHardLinkId is set when a delete, or a write of another file over the
+	// name, left other names holding the hard-linked file, by the count the
+	// filer kept its chunks on.
 	LiveHardLinkId []byte
 	// Inode and Crtime say which file the event is about, from the entry it
 	// carries (for a vacated path, the entry that left it): the inode number
@@ -2045,6 +2098,7 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 	if snapshotTsNs != 0 {
 		mc.dirVersionFloors[dirPath] = snapshotTsNs
 		mc.pruneSupersededTombstonesLocked(ctx, dirPath, snapshotTsNs)
+		mc.restoreTombstonesLocked(ctx, dirPath, snapshotTsNs, state.bufferedEvents)
 	} else {
 		delete(mc.dirVersionFloors, dirPath)
 		mc.deleteChildVersionRecordsLocked(ctx, dirPath)
@@ -2270,24 +2324,29 @@ func (mc *MetaCache) shouldSkipDuplicateEvent(resp *filer_pb.SubscribeMetadataRe
 	if resp == nil || resp.TsNs == 0 {
 		return false
 	}
-	key := metadataEventDedupKey(resp)
-	return !mc.dedupRing.Add(key)
+	return !mc.dedupRing.Add(resp)
 }
 
 type dedupRingBuffer struct {
 	keys [recentEventDedupWindow]string
-	head int
-	size int
-	set  map[string]struct{}
+	// removals holds what the event of the same slot removed, zero if nothing.
+	// It is known for as long as the event would be skipped as a duplicate;
+	// see restoreTombstonesLocked.
+	removals []EntryInvalidation
+	head     int
+	size     int
+	set      map[string]struct{}
 }
 
 func newDedupRingBuffer() dedupRingBuffer {
 	return dedupRingBuffer{
-		set: make(map[string]struct{}, recentEventDedupWindow),
+		removals: make([]EntryInvalidation, recentEventDedupWindow),
+		set:      make(map[string]struct{}, recentEventDedupWindow),
 	}
 }
 
-func (r *dedupRingBuffer) Add(key string) bool {
+func (r *dedupRingBuffer) Add(resp *filer_pb.SubscribeMetadataResponse) bool {
+	key := metadataEventDedupKey(resp)
 	if _, found := r.set[key]; found {
 		return false // duplicate
 	}
@@ -2297,7 +2356,7 @@ func (r *dedupRingBuffer) Add(key string) bool {
 	} else {
 		r.size++
 	}
-	r.keys[r.head] = key
+	r.keys[r.head], r.removals[r.head] = key, removalBy(resp)
 	r.set[key] = struct{}{}
 	r.head = (r.head + 1) % recentEventDedupWindow
 	return true // new entry
@@ -2371,7 +2430,11 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
 			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
 		} else {
-			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
+			invalidation := EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry)
+			if !bytes.Equal(message.OldEntry.HardLinkId, message.NewEntry.HardLinkId) {
+				invalidation.LiveHardLinkId = liveHardLinkId(message.OldEntry)
+			}
+			invalidations = append(invalidations, invalidation)
 		}
 		return invalidations
 	}
@@ -2388,13 +2451,19 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 	if filer_pb.IsDelete(resp) && message.OldEntry != nil {
 		oldKey := util.NewFullPath(resp.Directory, message.OldEntry.Name)
 		invalidation := EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Deleted: true, Signatures: signatures, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(message.OldEntry)
-		if len(message.OldEntry.HardLinkId) > 0 && message.OldEntry.HardLinkCounter > 1 {
-			invalidation.LiveHardLinkId = message.OldEntry.HardLinkId
-		}
+		invalidation.LiveHardLinkId = liveHardLinkId(message.OldEntry)
 		invalidations = append(invalidations, invalidation)
 	}
 
 	return invalidations
+}
+
+// liveHardLinkId is the link id of a removed entry whose file has other names.
+func liveHardLinkId(removed *filer_pb.Entry) []byte {
+	if removed.HardLinkCounter > 1 {
+		return removed.HardLinkId
+	}
+	return nil
 }
 
 // removalBy returns the invalidation resp makes at the name it vacates, by a

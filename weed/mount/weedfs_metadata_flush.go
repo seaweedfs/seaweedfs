@@ -150,6 +150,9 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		if err := wfs.adoptStoredLink(context.Background(), fh, fileFullPath, fh.linkRefresh); err != nil {
 			return err
 		}
+		if fh.nameless() {
+			return nil // the next close or fsync reports it
+		}
 	}
 
 	// Snapshot the current chunk list. Async uploader goroutines call

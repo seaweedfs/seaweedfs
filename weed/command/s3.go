@@ -36,6 +36,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 	"google.golang.org/grpc"
 )
@@ -87,6 +88,7 @@ type S3Options struct {
 	concurrentUploadLimitMB   *int
 	concurrentFileUploadLimit *int
 	inflightUploadDataTimeout *time.Duration
+	memoryRefusePercent       *int
 	enableIam                 *bool
 	iamReadOnly               *bool
 	debug                     *bool
@@ -109,6 +111,8 @@ type S3Options struct {
 	// its HTTP/gRPC servers once the ctx is cancelled, in addition to on
 	// interrupt. Used by weed mini to orchestrate an ordered shutdown.
 	shutdownCtx context.Context
+	// gracefulStopTimeout caps the gRPC and HTTP drains at shutdown. 0 keeps 15s.
+	gracefulStopTimeout time.Duration
 
 	// icebergBound/lanceBound record whether the auxiliary catalog listeners
 	// bound their ports. The aux binds happen before the S3 listener serves,
@@ -159,6 +163,7 @@ func init() {
 	s3StandaloneOptions.idleTimeout = cmdS3.Flag.Int("idleTimeout", 120, "connection idle seconds")
 	s3StandaloneOptions.concurrentUploadLimitMB = cmdS3.Flag.Int("concurrentUploadLimitMB", 0, "limit total concurrent upload size, 0 means unlimited")
 	s3StandaloneOptions.concurrentFileUploadLimit = cmdS3.Flag.Int("concurrentFileUploadLimit", 0, "limit number of concurrent file uploads, 0 means unlimited")
+	s3StandaloneOptions.memoryRefusePercent = cmdS3.Flag.Int("memoryRefusePercent", 0, "refuse new object reads and writes with 503 while the container's memory in use (cgroup v2, clean file cache excluded) is at or above this percent of its limit, and admit them again 10 points lower; 0 disables")
 	s3StandaloneOptions.inflightUploadDataTimeout = cmdS3.Flag.Duration("inflightUploadDataTimeout", 60*time.Second, "how long an upload waits for a slot under the concurrent upload limits before it is rejected with SlowDown, 0 means no limit")
 	s3StandaloneOptions.enableIam = cmdS3.Flag.Bool("iam", true, "enable embedded IAM API on the same port")
 	s3StandaloneOptions.iamReadOnly = cmdS3.Flag.Bool("iam.readOnly", true, "disable IAM write operations on this server")
@@ -369,6 +374,9 @@ func (s3opt *S3Options) resolvePaths() {
 }
 
 func (s3opt *S3Options) startS3Server() bool {
+	if s3opt.memoryRefusePercent != nil {
+		mempressure.Start(*s3opt.memoryRefusePercent)
+	}
 
 	// Before the first filer dial below; gRPC caches conns and binds at dial time.
 	util.SetOutboundLocalIP(*s3opt.bindIp)
@@ -588,7 +596,7 @@ func (s3opt *S3Options) startS3Server() bool {
 	}
 	go grpcS.Serve(grpcL)
 	pb.ServeGrpcOnLocalSocket(grpcS, grpcPort)
-	stopGrpcServer := func() { gracefulStopGrpc(grpcS, 15*time.Second) }
+	stopGrpcServer := func() { gracefulStopGrpc(grpcS, s3opt.stopTimeout()) }
 
 	if *s3opt.tlsPrivateKey != "" {
 		// Check for port conflict when both HTTP and HTTPS are enabled on the same port
@@ -765,7 +773,7 @@ func (s3opt *S3Options) startMqBroker(masters []pb.ServerAddress, filerGroup str
 }
 
 func (s3opt *S3Options) newShutdown(stopGrpc func(), s3ApiServer *s3api.S3ApiServer, httpServers []*http.Server) func() {
-	shutdown := newGracefulShutdown(stopGrpc, s3ApiServer.Shutdown, httpServers...)
+	shutdown := newGracefulShutdown(s3opt.stopTimeout(), stopGrpc, s3ApiServer.Shutdown, httpServers...)
 	var cancelled <-chan struct{}
 	if s3opt.shutdownCtx != nil {
 		cancelled = s3opt.shutdownCtx.Done()
@@ -782,6 +790,13 @@ func (s3opt *S3Options) newShutdown(stopGrpc func(), s3ApiServer *s3api.S3ApiSer
 	grace.OnInterruptFirst(preStop)
 	grace.OnInterrupt(shutdown)
 	return shutdown
+}
+
+func (s3opt *S3Options) stopTimeout() time.Duration {
+	if s3opt.gracefulStopTimeout > 0 {
+		return s3opt.gracefulStopTimeout
+	}
+	return 15 * time.Second
 }
 
 func (s3opt *S3Options) preStopDelay() time.Duration {

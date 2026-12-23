@@ -8,7 +8,10 @@ type LimitedConcurrentExecutor struct {
 	tokenChan chan int
 }
 
+// NewLimitedConcurrentExecutor runs up to limit jobs at a time, and one at a
+// time for a limit below 1, as NewErrorWaitGroup does.
 func NewLimitedConcurrentExecutor(limit int) *LimitedConcurrentExecutor {
+	limit = max(limit, 1)
 
 	// allocate a limiter instance
 	c := &LimitedConcurrentExecutor{

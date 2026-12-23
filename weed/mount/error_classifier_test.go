@@ -90,6 +90,15 @@ func TestWriteErrorToFuseStatus(t *testing.T) {
 	}
 }
 
+// The path is in the text of a refused write condition, and a path with
+// "transport" in it must not make the refusal look transient.
+func TestRefusedFlushIsEIOAtAnyPath(t *testing.T) {
+	err := fmt.Errorf("fh flush /transport/tmp: %w", filer_pb.ErrPreconditionFailed)
+	if got := flushErrorToFuseStatus(err); got != fuse.EIO {
+		t.Fatalf("a refused flush of /transport/tmp maps to %v, want EIO", got)
+	}
+}
+
 func TestIsRetryableFilerError(t *testing.T) {
 	cases := []struct {
 		name string

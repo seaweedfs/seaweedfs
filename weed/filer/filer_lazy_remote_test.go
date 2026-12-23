@@ -1818,24 +1818,33 @@ func TestMaybeLazyListFromRemote_MergesExistingRemoteEntry(t *testing.T) {
 }
 
 func TestMaybeLazyListFromRemote_KeepsCacheOfSameRemoteObject(t *testing.T) {
-	existingChunks := []*filer_pb.FileChunk{
-		{FileId: "1,abc123", Size: 100, Offset: 0},
+	for name, storedETag := range map[string]string{
+		"same ETag":                         "old-etag",
+		"the listing leaves out the quotes": `"old-etag"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			existingChunks := []*filer_pb.FileChunk{
+				{FileId: "1,abc123", Size: 100, Offset: 0},
+			}
+			syncTsNs := time.Unix(1700000050, 0).UnixNano()
+			cached := cachedRemoteEntry(existingChunks, syncTsNs)
+			cached.Remote.RemoteETag = storedETag
+			f, store, _ := newListMergeFiler(t, "stub_lazy_list_same", &filer_pb.RemoteEntry{
+				RemoteMtime: 1700000000,
+				RemoteSize:  100,
+				RemoteETag:  "old-etag",
+				StorageName: "mergestore",
+			}, cached)
+
+			f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+
+			kept := store.getEntry("/buckets/mybucket/cached.txt")
+			require.NotNil(t, kept)
+			assert.Equal(t, existingChunks, kept.Chunks)
+			assert.Equal(t, syncTsNs, kept.Remote.LastLocalSyncTsNs, "the cache stamp keeps the copy evictable")
+			assert.True(t, IsEvictableRemoteEntry(kept))
+		})
 	}
-	syncTsNs := time.Unix(1700000050, 0).UnixNano()
-	f, store, _ := newListMergeFiler(t, "stub_lazy_list_same", &filer_pb.RemoteEntry{
-		RemoteMtime: 1700000000,
-		RemoteSize:  100,
-		RemoteETag:  "old-etag",
-		StorageName: "mergestore",
-	}, cachedRemoteEntry(existingChunks, syncTsNs))
-
-	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
-
-	kept := store.getEntry("/buckets/mybucket/cached.txt")
-	require.NotNil(t, kept)
-	assert.Equal(t, existingChunks, kept.Chunks)
-	assert.Equal(t, syncTsNs, kept.Remote.LastLocalSyncTsNs, "the cache stamp keeps the copy evictable")
-	assert.True(t, IsEvictableRemoteEntry(kept))
 }
 
 func TestMaybeLazyListFromRemote_StampsEncodingOfSameRemoteObject(t *testing.T) {
@@ -1944,6 +1953,55 @@ func TestMaybeLazyListFromRemote_KeepsPendingLocalChanges(t *testing.T) {
 			require.NotNil(t, got)
 			assert.Equal(t, tc.wantSize, got.FileSize)
 			assert.Equal(t, tc.wantETag, got.Remote.RemoteETag)
+		})
+	}
+}
+
+// A remote can have an object and a directory of the same name, and it lists the
+// directory without a RemoteEntry. The entry there must keep its own: a file with a
+// size, but with neither chunks nor a RemoteEntry, reads as zeros.
+func TestMaybeLazyListFromRemote_KeepsRemoteEntryWhereADirectoryIsListed(t *testing.T) {
+	object := &filer_pb.RemoteEntry{RemoteMtime: 1700000000, RemoteSize: 100, RemoteETag: "old-etag", StorageName: "mergestore"}
+	withChildren := cachedRemoteEntry(nil, 0)
+	withChildren.Mode |= os.ModeDir
+	directory := cachedRemoteEntry(nil, 0)
+	directory.Mode, directory.FileSize = os.ModeDir|0755, 0
+	directory.Remote = &filer_pb.RemoteEntry{StorageName: "mergestore"} // as remote.mount creates it
+
+	for name, tc := range map[string]struct {
+		existing    *Entry
+		objectFirst bool // the GCS client visits the objects of a page before its directories
+		want        *filer_pb.RemoteEntry
+	}{
+		"object":               {cachedRemoteEntry(nil, 0), false, object},
+		"object with children": {withChildren, false, object},
+		"directory":            {directory, false, directory.Remote},
+		"new object":           {nil, true, object},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, store, stub := newListMergeFiler(t, "stub_lazy_list_same_name_"+strings.ReplaceAll(name, " ", "_"), nil, cachedRemoteEntry(nil, 0))
+			delete(store.entries, "/buckets/mybucket/cached.txt")
+			isDirectory := false
+			if tc.existing != nil {
+				isDirectory = tc.existing.IsDirectory()
+				store.entries["/buckets/mybucket/cached.txt"] = tc.existing
+			}
+			want := proto.Clone(tc.want)
+			stub.listDirFn = func(_ *remote_pb.RemoteStorageLocation, visitFn remote_storage.VisitFunc) error {
+				if tc.objectFirst {
+					if err := visitFn("/", "cached.txt", false, proto.Clone(object).(*filer_pb.RemoteEntry)); err != nil {
+						return err
+					}
+				}
+				return visitFn("/", "cached.txt", true, nil)
+			}
+
+			f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+
+			got := store.getEntry("/buckets/mybucket/cached.txt")
+			require.NotNil(t, got)
+			assert.Equal(t, isDirectory, got.IsDirectory())
+			assert.True(t, proto.Equal(want, got.Remote), "got %v, want %v", got.Remote, want)
 		})
 	}
 }
