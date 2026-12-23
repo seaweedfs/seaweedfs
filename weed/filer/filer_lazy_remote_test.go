@@ -1818,24 +1818,33 @@ func TestMaybeLazyListFromRemote_MergesExistingRemoteEntry(t *testing.T) {
 }
 
 func TestMaybeLazyListFromRemote_KeepsCacheOfSameRemoteObject(t *testing.T) {
-	existingChunks := []*filer_pb.FileChunk{
-		{FileId: "1,abc123", Size: 100, Offset: 0},
+	for name, storedETag := range map[string]string{
+		"same ETag":                         "old-etag",
+		"the listing leaves out the quotes": `"old-etag"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			existingChunks := []*filer_pb.FileChunk{
+				{FileId: "1,abc123", Size: 100, Offset: 0},
+			}
+			syncTsNs := time.Unix(1700000050, 0).UnixNano()
+			cached := cachedRemoteEntry(existingChunks, syncTsNs)
+			cached.Remote.RemoteETag = storedETag
+			f, store, _ := newListMergeFiler(t, "stub_lazy_list_same", &filer_pb.RemoteEntry{
+				RemoteMtime: 1700000000,
+				RemoteSize:  100,
+				RemoteETag:  "old-etag",
+				StorageName: "mergestore",
+			}, cached)
+
+			f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+
+			kept := store.getEntry("/buckets/mybucket/cached.txt")
+			require.NotNil(t, kept)
+			assert.Equal(t, existingChunks, kept.Chunks)
+			assert.Equal(t, syncTsNs, kept.Remote.LastLocalSyncTsNs, "the cache stamp keeps the copy evictable")
+			assert.True(t, IsEvictableRemoteEntry(kept))
+		})
 	}
-	syncTsNs := time.Unix(1700000050, 0).UnixNano()
-	f, store, _ := newListMergeFiler(t, "stub_lazy_list_same", &filer_pb.RemoteEntry{
-		RemoteMtime: 1700000000,
-		RemoteSize:  100,
-		RemoteETag:  "old-etag",
-		StorageName: "mergestore",
-	}, cachedRemoteEntry(existingChunks, syncTsNs))
-
-	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
-
-	kept := store.getEntry("/buckets/mybucket/cached.txt")
-	require.NotNil(t, kept)
-	assert.Equal(t, existingChunks, kept.Chunks)
-	assert.Equal(t, syncTsNs, kept.Remote.LastLocalSyncTsNs, "the cache stamp keeps the copy evictable")
-	assert.True(t, IsEvictableRemoteEntry(kept))
 }
 
 func TestMaybeLazyListFromRemote_StampsEncodingOfSameRemoteObject(t *testing.T) {

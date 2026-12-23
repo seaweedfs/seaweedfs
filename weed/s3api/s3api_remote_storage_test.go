@@ -679,6 +679,11 @@ func TestCacheRemoteObjectForCopyStaleGeneration(t *testing.T) {
 		&filer_pb.Entry{Name: "obj.bin", RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 100, RemoteETag: "fresh"}},
 		"mybucket", "obj.bin", "")
 	assert.Nil(t, got, "a different generation must not replace the resolved source")
+
+	got = s3a.cacheRemoteObjectForCopy(context.Background(),
+		&filer_pb.Entry{Name: "obj.bin", RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 100, RemoteETag: `"stale"`}},
+		"mybucket", "obj.bin", "")
+	assert.NotNil(t, got, "an ETag with quotes is the ETag of a listing without them")
 }
 
 // TestS3VersionedReadRejectsStaleCacheFill pins that a versioned GET does not

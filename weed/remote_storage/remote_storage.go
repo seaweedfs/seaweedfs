@@ -30,7 +30,13 @@ func Describes(stamp, object *filer_pb.RemoteEntry) bool {
 	if stamp == nil || object == nil || stamp.RemoteSize != object.RemoteSize {
 		return false
 	}
-	return stamp.RemoteETag == "" || object.RemoteETag == "" || stamp.RemoteETag == object.RemoteETag
+	return stamp.RemoteETag == "" || object.RemoteETag == "" || SameETag(stamp.RemoteETag, object.RemoteETag)
+}
+
+// SameETag compares two ETags without the quotes around them, which are not
+// always reported: Azure leaves them out of a listing, but not of a stat.
+func SameETag(a, b string) bool {
+	return strings.Trim(a, `"`) == strings.Trim(b, `"`)
 }
 
 // StillCurrent reports whether live can still be the object the stored stamp
@@ -47,7 +53,7 @@ func StillCurrent(stamp, live *filer_pb.RemoteEntry) bool {
 		return false
 	}
 	if stamp.GetRemoteETag() != "" {
-		return live.RemoteETag == stamp.RemoteETag
+		return SameETag(live.RemoteETag, stamp.RemoteETag)
 	}
 	return live.RemoteMtime <= stamp.GetRemoteMtime()
 }
