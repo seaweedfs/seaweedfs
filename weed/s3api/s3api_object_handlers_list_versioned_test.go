@@ -5,14 +5,21 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	grpc "google.golang.org/grpc"
 )
 
@@ -754,4 +761,128 @@ func TestListObjectVersionsMaxKeysZero(t *testing.T) {
 	assert.Equal(t, "key-marker", result.KeyMarker)
 	assert.Equal(t, "version-marker", result.VersionIdMarker)
 	assert.Equal(t, "/", result.Delimiter)
+}
+
+// A version is listed with the ETag and the size that HEAD and ListObjects give
+// for it, however many chunks it is stored in.
+func TestListObjectVersionsETagAndSizeOfTheObject(t *testing.T) {
+	chunks := func(sizes ...uint64) (chunks []*filer_pb.FileChunk) {
+		var offset int64
+		for i, size := range sizes {
+			chunks = append(chunks, &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%02x", i), Offset: offset, Size: size, ETag: "AQID"})
+			offset += int64(size)
+		}
+		return chunks
+	}
+	type listed struct {
+		etag string
+		size int64
+	}
+	version := versionFile("67127da8ee8502364d1a8a3dc0e500e4", false)
+	version.Chunks = chunks(8, 4)
+	version.Attributes.FileSize = 12
+	version.Attributes.Md5 = []byte{0xab, 0xcd}
+	// a small version keeps its body inline, with no stored MD5
+	inlineVersion := versionFile("67127da8ee8502364d1a8a3dc0e500e5", false)
+	inlineVersion.Content = []byte("xyz")
+	inlineVersion.Attributes.FileSize = 3
+	// the same, reached through the latest-version file name
+	pointedVersion := versionFile("67127da8ee8502364d1a8a3dc0e500e6", false)
+	pointedVersion.Content = []byte("xyz")
+	pointedVersion.Attributes.FileSize = 3
+	pointed := versionedDir("pointed", "67127da8ee8502364d1a8a3dc0e500e6")
+	pointed.Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte(pointedVersion.Name)
+	objects := []*filer_pb.Entry{
+		// an append leaves the size in the attributes as it was
+		{Name: "appended", Chunks: chunks(8, 4), Attributes: &filer_pb.FuseAttributes{FileSize: 8}},
+		// a trailing-slash key keeps its body inline in the directory entry
+		{Name: "dir", IsDirectory: true, Content: []byte("abc"), Attributes: &filer_pb.FuseAttributes{Mime: "text/plain", Md5: []byte{0xab, 0xc0}}},
+		{Name: "empty", Attributes: &filer_pb.FuseAttributes{}},
+		{Name: "multipart", Chunks: chunks(8, 4, 8), Attributes: &filer_pb.FuseAttributes{FileSize: 20},
+			Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("0123-2")}},
+		{Name: "put", Chunks: chunks(8, 4), Attributes: &filer_pb.FuseAttributes{FileSize: 12, Md5: []byte{0xab, 0xcd}}},
+		// the remote data of a remote-only directory is the object "remote", not "remote/"
+		{Name: "remote", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileSize: 7},
+			RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 7, RemoteETag: "feed"}},
+		{Name: "remotefile", Attributes: &filer_pb.FuseAttributes{FileSize: 5},
+			RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 5, RemoteETag: "beef"}},
+	}
+	buckets := []*filer_pb.Entry{{Name: "test", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}}
+	want := map[string]listed{
+		"appended":   {`"` + filer.ETagChunks(chunks(8, 4)) + `"`, 12},
+		"dir/":       {`"abc0"`, 3},
+		"empty":      {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
+		"multipart":  {`"0123-2"`, 20},
+		"put":        {`"abcd"`, 12},
+		"remote/":    {`"d41d8cd98f00b204e9800998ecf8427e"`, 0},
+		"remotefile": {`"beef"`, 5},
+	}
+	listObjects := func(s3a *S3ApiServer, fromStore bool) map[string]listed {
+		body, _ := listV2(t, s3a, nil, fromStore, url.Values{})
+		var page struct {
+			Contents []struct {
+				Key  string
+				ETag string
+				Size int64
+			}
+		}
+		require.NoError(t, xml.Unmarshal([]byte(body), &page))
+		got := map[string]listed{}
+		for _, c := range page.Contents {
+			got[c.Key] = listed{c.ETag, c.Size}
+		}
+		return got
+	}
+
+	// only a bucket without versioning or .versions entries is listed from the store
+	plainFiler := &recursiveFakeFiler{fakeBucketDeleteFiler: &fakeBucketDeleteFiler{entriesByDir: map[string][]*filer_pb.Entry{
+		"/buckets": buckets, "/buckets/test": objects,
+	}}}
+	plain := newFailoverTestServer(t, startFakeFiler(t, plainFiler))
+	plain.option.BucketsPath = "/buckets"
+	plain.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	plain.bucketConfigCache.Set("test", &BucketConfig{Name: "test"})
+	for _, fromStore := range []bool{false, true} {
+		walks, ranges := plainFiler.directoryCalls.Load(), plainFiler.recursiveCalls.Load()
+		assert.Equal(t, want, listObjects(plain, fromStore), "ListObjectsV2 fromStore=%v", fromStore)
+		assert.Equal(t, fromStore, plainFiler.recursiveCalls.Load() > ranges, "store asked, fromStore=%v", fromStore)
+		assert.Equal(t, !fromStore, plainFiler.directoryCalls.Load() > walks, "directories walked, fromStore=%v", fromStore)
+	}
+
+	objects = append(objects, versionedDir("inline", "67127da8ee8502364d1a8a3dc0e500e5"), pointed,
+		versionedDir("versioned", "67127da8ee8502364d1a8a3dc0e500e4"))
+	slices.SortFunc(objects, func(a, b *filer_pb.Entry) int { return strings.Compare(a.Name, b.Name) })
+	s3a := metadataTestServer(t, map[string][]*filer_pb.Entry{
+		"/buckets":      buckets,
+		"/buckets/test": objects,
+		"/buckets/test/inline" + s3_constants.VersionsFolder:    {inlineVersion},
+		"/buckets/test/pointed" + s3_constants.VersionsFolder:   {pointedVersion},
+		"/buckets/test/versioned" + s3_constants.VersionsFolder: {version},
+	})
+	s3a.bucketConfigCache.Set("test", &BucketConfig{Name: "test", Versioning: s3_constants.VersioningEnabled})
+	want["inline"] = listed{`"d16fb36f0911f878998c136191af705e"`, 3}
+	want["pointed"] = listed{`"d16fb36f0911f878998c136191af705e"`, 3}
+	want["versioned"] = listed{`"abcd"`, 12}
+	assert.Equal(t, want, listObjects(s3a, false), "ListObjectsV2")
+
+	result, err := s3a.listObjectVersions("test", "", "", "", "", 1000)
+	require.NoError(t, err)
+	versions := map[string]listed{}
+	for _, e := range result.Entries {
+		versions[e.Version.Key] = listed{e.Version.ETag, e.Version.Size}
+	}
+	assert.Equal(t, want, versions, "ListObjectVersions")
+
+	heads := map[string]listed{}
+	for key := range want {
+		r := httptest.NewRequest(http.MethodHead, "/test/"+key, nil)
+		r = mux.SetURLVars(r, map[string]string{"bucket": "test", "object": key})
+		w := httptest.NewRecorder()
+		s3a.HeadObjectHandler(w, r)
+		require.Equal(t, http.StatusOK, w.Code, "HEAD %s", key)
+		size, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64)
+		require.NoError(t, err, "HEAD %s", key)
+		heads[key] = listed{w.Header().Get("ETag"), size}
+	}
+	assert.Equal(t, want, heads, "HEAD")
 }

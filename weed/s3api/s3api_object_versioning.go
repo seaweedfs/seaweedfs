@@ -866,13 +866,21 @@ func (vc *versionCollector) processExplicitDirectory(entryPath string, entry *fi
 	}
 
 	vc.recordKey(directoryKey)
+	body := entry
+	if !isDirectoryMarkerEntry(entry) {
+		body = bareDirectoryView(entry)
+	}
+	size := int64(filer.FileSize(body))
+	if size == 0 {
+		size = int64(len(body.Content))
+	}
 	versionEntry := &VersionEntry{
 		Key:          directoryKey,
 		VersionId:    "null",
 		IsLatest:     true,
 		LastModified: time.Unix(entry.Attributes.Mtime, 0),
-		ETag:         "\"d41d8cd98f00b204e9800998ecf8427e\"", // Empty content ETag
-		Size:         0,
+		ETag:         vc.s3a.getObjectETag(body),
+		Size:         size,
 		Owner:        vc.s3a.getObjectOwnerFromEntry(entry),
 		StorageClass: StorageClass(vc.s3a.getStorageClassFromExtended(entry.Extended)),
 	}
@@ -957,8 +965,8 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 		VersionId:    "null",
 		IsLatest:     isLatest,
 		LastModified: time.Unix(entry.Attributes.Mtime, 0),
-		ETag:         vc.s3a.calculateETagFromChunks(entry.Chunks),
-		Size:         int64(entry.Attributes.FileSize),
+		ETag:         vc.s3a.getObjectETag(entry),
+		Size:         int64(filer.FileSize(entry)),
 		Owner:        vc.s3a.getObjectOwnerFromEntry(entry),
 		StorageClass: StorageClass(vc.s3a.getStorageClassFromExtended(entry.Extended)),
 	}
@@ -1242,17 +1250,8 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 			}
 
 			if !isDeleteMarker {
-				// Try to get ETag from Extended attributes first
-				if etagBytes, hasETag := entry.Extended[s3_constants.ExtETagKey]; hasETag {
-					version.ETag = string(etagBytes)
-					if !strings.HasPrefix(version.ETag, "\"") {
-						version.ETag = "\"" + version.ETag + "\""
-					}
-				} else {
-					// Fallback: calculate ETag from chunks
-					version.ETag = vc.s3a.calculateETagFromChunks(entry.Chunks)
-				}
-				version.Size = int64(entry.Attributes.FileSize)
+				version.ETag = vc.s3a.getObjectETag(entry)
+				version.Size = int64(filer.FileSize(entry))
 			}
 
 			versions = append(versions, version)
@@ -1275,21 +1274,6 @@ func (vc *versionCollector) getObjectVersionList(object string, versionsEntry *f
 	}
 
 	return versions, nil
-}
-
-// calculateETagFromChunks calculates ETag from file chunks following S3 multipart rules
-// This is a wrapper around filer.ETagChunks that adds quotes for S3 compatibility
-func (s3a *S3ApiServer) calculateETagFromChunks(chunks []*filer_pb.FileChunk) string {
-	if len(chunks) == 0 {
-		return "\"\""
-	}
-
-	// Use the existing filer ETag calculation and add quotes for S3 compatibility
-	etag := filer.ETagChunks(chunks)
-	if etag == "" {
-		return "\"\""
-	}
-	return fmt.Sprintf("\"%s\"", etag)
 }
 
 // getSpecificObjectVersion retrieves a specific version of an object
@@ -2761,6 +2745,7 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 		Attributes:  latestVersionEntry.Attributes,
 		Extended:    latestVersionEntry.Extended,
 		Chunks:      latestVersionEntry.Chunks,
+		Content:     latestVersionEntry.Content,
 	}
 
 	return logicalEntry, nil
@@ -2842,6 +2827,7 @@ func (s3a *S3ApiServer) recoverLatestListEntryByScan(bucket, normalizedObject st
 		Attributes:  latestEntry.Attributes,
 		Extended:    extended,
 		Chunks:      latestEntry.Chunks,
+		Content:     latestEntry.Content,
 	}, nil
 }
 
