@@ -403,11 +403,10 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 		sp.refilling = false
 	}
 	if err != nil {
-		// another upload's batch may have come in while the master failed
-		if sp := p.shapes[shape]; sp != nil {
-			if pooled := p.takeLocked(sp, p.now(), size); pooled != nil {
-				return pooled, nil
-			}
+		// another upload's batch may have come in while the master failed,
+		// and the other size classes of the kind may have the bytes left
+		if pooled := p.takeAnyClassLocked(shape, size); pooled != nil {
+			return pooled, nil
 		}
 		return result, err
 	}
@@ -425,6 +424,28 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 		sp.batches = append(sp.batches, b)
 	}
 	return first, nil
+}
+
+// takeAnyClassLocked hands out an id from the batches of shape, or else from
+// those of another size class of the same kind with size bytes left.
+func (p *assignPool) takeAnyClassLocked(shape assignShape, size uint64) *operation.AssignResult {
+	now := p.now()
+	if sp := p.shapes[shape]; sp != nil {
+		if pooled := p.takeLocked(sp, now, size); pooled != nil {
+			return pooled
+		}
+	}
+	for other, sp := range p.shapes {
+		if other.sizeClass == shape.sizeClass {
+			continue
+		}
+		if other.sizeClass = shape.sizeClass; other == shape {
+			if pooled := p.takeLocked(sp, now, size); pooled != nil {
+				return pooled
+			}
+		}
+	}
+	return nil
 }
 
 func (p *assignPool) shapeLocked(shape assignShape, now time.Time) *assignShapePool {

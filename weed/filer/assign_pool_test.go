@@ -742,6 +742,27 @@ func TestAssignPoolUsesABatchThatCameInWhileTheMasterFailed(t *testing.T) {
 	}
 }
 
+// While the master fails, an upload of a size class with no batch takes an id
+// from another class of its kind that has the bytes for it.
+func TestAssignPoolLendsAnotherSizeClassWhileTheMasterFails(t *testing.T) {
+	p := newTestAssignPool(1)
+	large := uploadRequest()
+	large.ExpectedDataSize = 4 << 20
+	if _, err := p.Assign(context.Background(), nil, large, nil); err != nil {
+		t.Fatal(err)
+	}
+	p.master.err = errors.New("master is warming up")
+	small := uploadRequest()
+	small.ExpectedDataSize = 4 << 10
+	result, err := p.Assign(context.Background(), nil, small, nil)
+	if err != nil {
+		t.Fatalf("an upload of 4 KiB failed with the master although a batch for 4 MiB uploads was pooled: %v", err)
+	}
+	if got, first := mustParseFid(t, result.Fid), p.shapes[shapeOf(large)].batches[0].first; got.VolumeId != first.VolumeId {
+		t.Fatalf("got %s, want an id from the batch of the 4 MiB uploads on volume %d", result.Fid, first.VolumeId)
+	}
+}
+
 // A reload of the signing key retires the batches drawn under the old one and
 // lets a filer that now has the master's key draw batches again.
 func TestAssignPoolFollowsASigningKeyReload(t *testing.T) {
