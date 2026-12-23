@@ -3,6 +3,7 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"syscall"
@@ -558,6 +559,41 @@ func TestLinkWhoseSourceUpdateAnswerWasLost(t *testing.T) {
 				t.Fatalf("link reported %d links, want %d", out.Nlink, links)
 			}
 		})
+	}
+}
+
+// A link whose first update of its source was stored under the link id it
+// made up, and not answered, and whose new name is then taken, leaves the file
+// shared with the name a peer linked under that id meanwhile.
+func TestFailedLinkKeepsAPeerLinkOfItsLostUpdate(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.FilerMountRootPath = "/"
+	fake := &answerLostFiler{hardLinkFiler: &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}}
+	startFakeFiler(t, wfs, fake)
+	fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fake.afterLoss = func() {
+		id := fake.records["tmp"].HardLinkId
+		fake.records["peer"] = &filer_pb.Entry{Name: "peer", HardLinkId: id}
+		blob := fake.blobs[string(id)]
+		blob.HardLinkCounter++
+		blob.Attributes.Ctime++
+		fake.beforeCreate = func() {
+			fake.store(&filer_pb.Entry{Name: "final", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644}})
+		}
+	}
+	in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
+	if code := wfs.Link(make(chan struct{}), in, "final", &fuse.EntryOut{}); code != fuse.Status(syscall.EEXIST) {
+		t.Fatalf("link: %v, want EEXIST", code)
+	}
+	if !fake.lost {
+		t.Fatal("no update answer was lost")
+	}
+	for _, name := range []string{"tmp", "peer"} {
+		wantStored(t, fake.hardLinkFiler, name, 0, 3)
+	}
+	if !bytes.Equal(fake.records["tmp"].HardLinkId, fake.records["peer"].HardLinkId) {
+		t.Fatal("tmp no longer shares the file with peer")
 	}
 }
 

@@ -175,6 +175,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		glog.V(4).Infof("Link: new HardLinkId %x for %s", oldEntry.HardLinkId, oldEntryPath)
 	}
 	oldEntry.HardLinkCounter++
+	linkedCounter := oldEntry.HardLinkCounter
 	glog.V(4).Infof("Link: %s -> %s/%s HardLinkId %x counter=%d",
 		oldEntryPath, newParentPath, name, oldEntry.HardLinkId, oldEntry.HardLinkCounter)
 	updateOldEntryRequest := &filer_pb.UpdateEntryRequest{
@@ -280,6 +281,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 					stored.HardLinkId, stored.HardLinkCounter = oldEntry.HardLinkId, 1
 				}
 				stored.HardLinkCounter++
+				linkedCounter = stored.HardLinkCounter
 				stored.Attributes.Ctime, stored.Attributes.CtimeNs = linkNow.Unix(), int32(linkNow.Nanosecond())
 			}
 			// both writes carry the file as stored now, not as first read
@@ -336,7 +338,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			// The name may hold the link: the next lookup asks the filer.
 			wfs.inodeToPath.InvalidateChildrenCache(newParentPath)
 		} else {
-			wfs.rollbackLinkSource(oldParentPath, oldEntryPath, oldEntry, origHardLinkId, origHardLinkCounter)
+			wfs.rollbackLinkSource(oldParentPath, oldEntryPath, oldEntry.HardLinkId, linkedCounter, origHardLinkId, origHardLinkCounter)
 		}
 		if err == nil {
 			if stored := createEvent.GetEventNotification().GetNewEntry(); stored != nil {
@@ -444,11 +446,12 @@ func ifEntryEqual(entry *filer_pb.Entry) *filer_pb.WriteCondition {
 // rollbackLinkSource puts the source's link id and count back after the
 // create of the new name failed. Only those change, over the entry the filer
 // holds now and on condition that it still holds it, so a write that reached
-// the file since the source update stays. A link or unlink of the file since
-// then leaves the count as it is: too high keeps the data.
-func (wfs *WFS) rollbackLinkSource(dir string, path util.FullPath, linked *filer_pb.Entry, hardLinkId []byte, counter int32) {
+// the file since the source update stays. linkId and linkCounter are what the
+// link stored: a link or unlink of the file since then leaves another count,
+// and the count stays as it is: too high keeps the data.
+func (wfs *WFS) rollbackLinkSource(dir string, path util.FullPath, linkId []byte, linkCounter int32, hardLinkId []byte, counter int32) {
 	stored, _, _, err := filer_pb.GetEntry(context.Background(), wfs, path)
-	if err != nil || stored == nil || !bytes.Equal(stored.HardLinkId, linked.HardLinkId) || stored.HardLinkCounter != linked.HardLinkCounter {
+	if err != nil || stored == nil || !bytes.Equal(stored.HardLinkId, linkId) || stored.HardLinkCounter != linkCounter {
 		glog.Warningf("link rollback %s: the source changed since the link, its count stays: %v", path, err)
 		return
 	}
