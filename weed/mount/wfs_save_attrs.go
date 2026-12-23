@@ -110,7 +110,7 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 		if stored := resp.GetMetadataEvent().GetEventNotification().GetNewEntry(); stored != nil {
 			committed = stored.CommitTsNs
 		}
-		wfs.retainAcknowledgedAttributes(path, next, committed, retain)
+		wfs.retainAcknowledgedAttributes(node, next, committed, retain)
 		return next, fuse.OK
 	}
 	return nil, fuse.Status(syscall.EAGAIN)
@@ -133,12 +133,10 @@ func mapIdsToFiler(entry *filer_pb.Entry, toFiler func(uid, gid uint32) (uint32,
 // only the acknowledged attribute delta there, so the next content flush
 // cannot undo a successful syscall. Do not recheck CREATE/REPLACE or WORM:
 // those preconditions were already validated by the acknowledged mutation.
+// inode is the node the change was made for: a peer's rename may have given its
+// path to another open file meanwhile.
 // committed is the revision the filer stored, which acked does not carry.
-func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb.Entry, committed int64, retain func(live, acked *filer_pb.Entry)) {
-	inode, found := wfs.inodeToPath.GetInode(path)
-	if !found {
-		return
-	}
+func (wfs *WFS) retainAcknowledgedAttributes(inode uint64, acked *filer_pb.Entry, committed int64, retain func(live, acked *filer_pb.Entry)) {
 	fh, found := wfs.fhMap.FindFileHandle(inode)
 	if !found {
 		return

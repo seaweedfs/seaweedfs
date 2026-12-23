@@ -1172,11 +1172,17 @@ func TestAttributeChangeAfterPeerUnlinkReachesSurvivor(t *testing.T) {
 // While an attribute change is under way, a peer renames another open file over
 // the path. Its filer's clock is behind, so the event looks older than the
 // answer to the change, which is not for that file. A file another client wrote
-// carries no inode number.
+// carries no inode number. When both files are written meanwhile, the change is
+// kept for the next flush of the file it was made to.
 func TestAttributeChangeAnsweredAfterPeerReplacedTheName(t *testing.T) {
-	for _, otherInode := range []uint64{43, 0} {
-		t.Run(fmt.Sprintf("inode %d", otherInode), func(t *testing.T) {
-			wfs, fake, _, inode := openLinkTestFile(t)
+	for _, tc := range []struct {
+		otherInode uint64
+		written    bool
+	}{{43, false}, {0, false}, {43, true}, {0, true}} {
+		otherInode := tc.otherInode
+		t.Run(fmt.Sprintf("inode %d, written %v", otherInode, tc.written), func(t *testing.T) {
+			wfs, fake, changed, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
 			other := fake.store(&filer_pb.Entry{
 				Name:       "other",
 				Chunks:     []*filer_pb.FileChunk{linkHandleChunk(7, 0), linkHandleChunk(8, 100)},
@@ -1185,10 +1191,15 @@ func TestAttributeChangeAnsweredAfterPeerReplacedTheName(t *testing.T) {
 			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, wfs.inodeToPath.Lookup("/other", 1, false, false, otherInode, true), other, other.CommitTsNs, 0)
 			t.Cleanup(func() { fh.dirtyPages.Destroy() })
 			fh.RememberPath("/other")
+			changed.entryVersionSignature.Store(7)
+			replaced := fake.stored("tmp")
 			fake.beforeUpdate = func() {
 				fake.beforeUpdate = nil
+				changed.dirtyMetadata, fh.dirtyMetadata = tc.written, tc.written
+				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp - 2, EventNotification: &filer_pb.EventNotification{
+					OldEntry: replaced, Signatures: []int32{5}}})
 				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp - 1, EventNotification: &filer_pb.EventNotification{
-					OldEntry: other, NewEntry: &filer_pb.Entry{Name: "tmp", Chunks: other.Chunks, Attributes: other.Attributes}, NewParentPath: "/"}})
+					OldEntry: other, NewEntry: &filer_pb.Entry{Name: "tmp", Chunks: other.Chunks, Attributes: other.Attributes}, NewParentPath: "/", Signatures: []int32{5}}})
 			}
 			header := fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
 			chmod := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: header, Valid: fuse.FATTR_MODE, Mode: 0o640}}
@@ -1197,6 +1208,12 @@ func TestAttributeChangeAnsweredAfterPeerReplacedTheName(t *testing.T) {
 			}
 			if held := fh.GetEntry().GetEntry(); fh.FullPath() != "/tmp" || held.Attributes.Inode != otherInode || len(held.Chunks) != 2 {
 				t.Fatalf("the other file is open at %s with inode %d and %d chunks", fh.FullPath(), held.Attributes.Inode, len(held.Chunks))
+			}
+			if mode := fh.GetEntry().GetEntry().Attributes.FileMode & 0o777; mode != 0o600 {
+				t.Fatalf("the other file took mode %o", mode)
+			}
+			if mode := changed.GetEntry().GetEntry().Attributes.FileMode & 0o777; tc.written && mode != 0o640 {
+				t.Fatalf("the changed file would be stored with mode %o", mode)
 			}
 		})
 	}

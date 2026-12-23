@@ -62,7 +62,7 @@ func TestCSISSEStageHandle(t *testing.T) {
 	}
 	ack := proto.Clone(peer).(*filer_pb.Entry)
 	ack.Attributes.FileMode = 0600
-	w.retainAcknowledgedAttributes(path, ack, ack.CommitTsNs, func(live, acked *filer_pb.Entry) { live.Attributes.FileMode = acked.Attributes.FileMode })
+	w.retainAcknowledgedAttributes(fh.inode, ack, ack.CommitTsNs, func(live, acked *filer_pb.Entry) { live.Attributes.FileMode = acked.Attributes.FileMode })
 	if fh.entry.Entry.Attributes.FileMode != 0600 {
 		t.Error("acknowledged chmod lost")
 	}
@@ -168,7 +168,7 @@ func TestCSISSEStageOlderAckKeepsNewerPeerMode(t *testing.T) {
 		peer.CommitTsNs++
 		setattr := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{Valid: fuse.FATTR_MODE | fuse.FATTR_MTIME, Mode: 0600, Mtime: 50}}
 		retain := func() {
-			w.retainAcknowledgedAttributes(path, ack, ack.CommitTsNs, func(live, acked *filer_pb.Entry) { retainSetAttr(setattr, live, acked) })
+			w.retainAcknowledgedAttributes(fh.inode, ack, ack.CommitTsNs, func(live, acked *filer_pb.Entry) { retainSetAttr(setattr, live, acked) })
 		}
 		if !peerFirst {
 			retain()
@@ -251,7 +251,7 @@ func TestCSISSEStageWriteAfterAckedCommitKeepsItsMtime(t *testing.T) {
 		if _, code := w.Write(nil, &in, []byte("d")); code != fuse.OK {
 			t.Fatal(code)
 		}
-		w.retainAcknowledgedAttributes(fh.FullPath(), ack, ack.CommitTsNs, keep)
+		w.retainAcknowledgedAttributes(fh.inode, ack, ack.CommitTsNs, keep)
 		check(t, fh)
 	})
 	t.Run("stage begun from a newer revision", func(t *testing.T) {
@@ -261,7 +261,7 @@ func TestCSISSEStageWriteAfterAckedCommitKeepsItsMtime(t *testing.T) {
 		if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
 			t.Fatal(code)
 		}
-		w.retainAcknowledgedAttributes(fh.FullPath(), ack, ack.CommitTsNs, keep)
+		w.retainAcknowledgedAttributes(fh.inode, ack, ack.CommitTsNs, keep)
 		check(t, fh)
 	})
 	t.Run("stage begun from the acknowledged revision", func(t *testing.T) {
@@ -344,7 +344,7 @@ func TestCSISSEStagePeerUtimens(t *testing.T) {
 		peer.Attributes.Mtime, peer.Attributes.MtimeNs = 60, 34
 		peer.CommitTsNs++
 		retain := func() {
-			w.retainAcknowledgedAttributes(path, ack, ack.CommitTsNs, func(live, acked *filer_pb.Entry) {
+			w.retainAcknowledgedAttributes(fh.inode, ack, ack.CommitTsNs, func(live, acked *filer_pb.Entry) {
 				live.Attributes.Mtime, live.Attributes.MtimeNs = acked.Attributes.Mtime, acked.Attributes.MtimeNs
 			})
 		}
