@@ -293,6 +293,15 @@ func (s *Store) CollectErasureCodingHeartbeat() *master_pb.Heartbeat {
 
 }
 
+// ecShardMount carries the requested disk type and the announcement snapshot
+// taken while the loader still holds the disk's EC volume lock.
+type ecShardMount struct {
+	sourceDiskType string
+	quarantined    bool
+	diskType       types.DiskType
+	shardSize      uint64
+}
+
 func (s *Store) MountEcShards(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, sourceDiskType string) error {
 	// Serialize against full teardown and the other canonical-EC-file writers for
 	// this vid (which all hold the per-vid lifecycle lock) so a fresh generation
@@ -303,7 +312,8 @@ func (s *Store) MountEcShards(collection string, vid needle.VolumeId, shardId er
 	defer lifecycle.Unlock()
 
 	ownersBefore := s.EcShardOwnerDisks(vid, []erasure_coding.ShardId{shardId})
-	ecVolume, diskId, err := s.loadEcShardAcrossDisks(collection, vid, shardId, sourceDiskType)
+	mount := ecShardMount{sourceDiskType: sourceDiskType}
+	ecVolume, diskId, err := s.loadEcShardAcrossDisks(collection, vid, shardId, &mount)
 	if err != nil {
 		return err
 	}
@@ -312,21 +322,15 @@ func (s *Store) MountEcShards(collection string, vid needle.VolumeId, shardId er
 	// caller moving the shard here keeps its source copy on this error. A
 	// shard this call loaded is dropped again, so it does not draw later
 	// copies to the same disk.
-	if _, _, quarantined := ecVolume.GetIoErrorState(); quarantined {
+	if mount.quarantined {
 		if location := s.Locations[diskId]; !slices.Contains(ownersBefore, location) {
 			location.UnloadEcShard(vid, shardId)
 		}
 		return fmt.Errorf("ec volume %d on disk %d is quarantined after IO errors, shard %d not announced", vid, diskId, shardId)
 	}
 
-	location := s.Locations[diskId]
-	location.ecVolumesLock.RLock()
-	diskType := ecVolume.DiskType()
-	shardSize := ecVolume.ShardSize()
-	location.ecVolumesLock.RUnlock()
-
 	si := erasure_coding.NewShardsInfo()
-	si.Set(erasure_coding.NewShardInfo(shardId, erasure_coding.ShardSize(shardSize)))
+	si.Set(erasure_coding.NewShardInfo(shardId, erasure_coding.ShardSize(mount.shardSize)))
 	// Same counts the full EC heartbeat carries, so a volume the master first
 	// learns of here does not read 0 files until the next full heartbeat.
 	fileCount, deleteCount := ecVolume.FileAndDeleteCount()
@@ -335,7 +339,7 @@ func (s *Store) MountEcShards(collection string, vid needle.VolumeId, shardId er
 		Collection:  collection,
 		EcIndexBits: uint32(si.Bitmap()),
 		ShardSizes:  si.SizesInt64(),
-		DiskType:    string(diskType),
+		DiskType:    string(mount.diskType),
 		ExpireAtSec: ecVolume.ExpireAtSec,
 		DiskId:      uint32(diskId),
 		FileCount:   fileCount,
@@ -352,10 +356,10 @@ func (s *Store) MountEcShards(collection string, vid needle.VolumeId, shardId er
 // themselves (MountEcShards), while same-server repoints that must not flip
 // the master's registration use it directly.
 func (s *Store) LoadEcShardAcrossDisks(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId) (*erasure_coding.EcVolume, uint32, error) {
-	return s.loadEcShardAcrossDisks(collection, vid, shardId, "")
+	return s.loadEcShardAcrossDisks(collection, vid, shardId, nil)
 }
 
-func (s *Store) loadEcShardAcrossDisks(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, sourceDiskType string) (*erasure_coding.EcVolume, uint32, error) {
+func (s *Store) loadEcShardAcrossDisks(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, mount *ecShardMount) (*erasure_coding.EcVolume, uint32, error) {
 	// The .ecx index file may live on a different disk than the one
 	// holding the .ec?? shard being mounted: ec.balance / ec.rebuild can
 	// place the .ecx on one local disk while later distributing shards
@@ -393,7 +397,7 @@ func (s *Store) loadEcShardAcrossDisks(collection string, vid needle.VolumeId, s
 				}
 			}
 		}
-		ecVolume, err := location.loadEcShardWithIdxDir(collection, vid, shardId, idxDir, sourceDiskType)
+		ecVolume, err := location.loadEcShardWithIdxDir(collection, vid, shardId, idxDir, mount)
 		if err == nil {
 			return ecVolume, uint32(diskId), nil
 		}

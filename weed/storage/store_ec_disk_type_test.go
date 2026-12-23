@@ -369,11 +369,14 @@ func TestMountEcShards_ConcurrentDeletionHeartbeat(t *testing.T) {
 				var hb *master_pb.Heartbeat
 				wg.Go(func() { hb = store.CollectHeartbeat() })
 				// The retry can fail if the heartbeat deletes or quarantines first.
-				_ = store.MountEcShards(collection, vid, 0, "nvme")
+				err := store.MountEcShards(collection, vid, 0, "nvme")
 				wg.Wait()
 				deleted := ecShardMessagesFor(hb.DeletedEcShards, vid)
 				if len(deleted) != 1 || (deleted[0].DiskType != "ssd" && deleted[0].DiskType != "nvme") {
 					t.Fatalf("expected one deletion with either mount's disk type, got %v", deleted)
+				}
+				if err != nil && deleted[0].DiskType != "ssd" {
+					t.Fatalf("failed retry changed deletion disk type to %q: %v", deleted[0].DiskType, err)
 				}
 				loc.DestroyEcVolume(vid)
 			}

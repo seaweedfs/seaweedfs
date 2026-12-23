@@ -160,7 +160,7 @@ func (l *DiskLocation) HasEcxFileOnDisk(collection string, vid needle.VolumeId) 
 }
 
 func (l *DiskLocation) LoadEcShard(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId) (*erasure_coding.EcVolume, error) {
-	return l.loadEcShardWithIdxDir(collection, vid, shardId, l.IdxDirectory, "")
+	return l.loadEcShardWithIdxDir(collection, vid, shardId, l.IdxDirectory, nil)
 }
 
 // loadEcShardWithIdxDir is like LoadEcShard but uses the supplied idxDir as
@@ -168,7 +168,7 @@ func (l *DiskLocation) LoadEcShard(collection string, vid needle.VolumeId, shard
 // orphan-shard reconciliation calls this with a sibling disk's idx folder
 // when shards live on a disk that does not own the index files itself
 // (issue #9212).
-func (l *DiskLocation) loadEcShardWithIdxDir(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, idxDir, sourceDiskType string) (*erasure_coding.EcVolume, error) {
+func (l *DiskLocation) loadEcShardWithIdxDir(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, idxDir string, mount *ecShardMount) (*erasure_coding.EcVolume, error) {
 
 	// A destroy-in-progress or already-finished one leaves a tombstone; it
 	// stays in the map until a mount clears it, so comparing the channel
@@ -258,13 +258,20 @@ func (l *DiskLocation) loadEcShardWithIdxDir(collection string, vid needle.Volum
 		ecVolumeShard.Close()
 	}
 
-	// Apply the orchestrator-supplied source disk type so the EC
-	// volume reports under it instead of the location's. Empty means
-	// "fall back to location's disk type" (#9423).
-	if sourceDiskType != "" {
-		if _, _, quarantined := ecVolume.GetIoErrorState(); !quarantined {
-			ecVolume.SetDiskType(types.ToDiskType(sourceDiskType))
+	if mount != nil {
+		// Use one quarantine decision for the override and the mount result.
+		_, _, mount.quarantined = ecVolume.GetIoErrorState()
+		if mount.quarantined {
+			return ecVolume, nil
 		}
+		// Apply the orchestrator-supplied source disk type so the EC
+		// volume reports under it instead of the location's. Empty means
+		// "fall back to location's disk type" (#9423).
+		if mount.sourceDiskType != "" {
+			ecVolume.SetDiskType(types.ToDiskType(mount.sourceDiskType))
+		}
+		mount.diskType = ecVolume.DiskType()
+		mount.shardSize = ecVolume.ShardSize()
 	}
 	return ecVolume, nil
 }
@@ -515,7 +522,7 @@ func (l *DiskLocation) loadEcShardsWithIdxDir(shards []string, collection string
 			return fmt.Errorf("shard ID out of range: %d", shardId)
 		}
 
-		ecVolume, err := l.loadEcShardWithIdxDir(collection, vid, erasure_coding.ShardId(shardId), idxDir, "")
+		ecVolume, err := l.loadEcShardWithIdxDir(collection, vid, erasure_coding.ShardId(shardId), idxDir, nil)
 		if errors.Is(err, erasure_coding.ErrShortShard) {
 			glog.Warningf("leaving ec shard %v unmounted: %v", shard, err)
 			continue
