@@ -355,7 +355,7 @@ func TestBlock12AttackRule2_SettlerLossStopsGuestIO(t *testing.T) {
 const r9Limit = "A resend refused while the record has not moved ends the binding. One wrong store answer thus stops a " +
 	"healthy holder, and after F4 it refuses guest writes. A restart recovers it (T2's second half)."
 
-// r9RestartBound is the bound this test holds a restart to (measured on the receipt hosts well under it).
+// r9RestartBound is the bound this test holds a restart to (restarts measured on the test machines took well under it).
 const r9RestartBound = 60 * time.Second
 
 // After a dropped begin and a refused resend on an unchanged record, the holder stops (exit 78, head_fenced: the
