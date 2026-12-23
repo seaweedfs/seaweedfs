@@ -1959,10 +1959,14 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	return resp, err
 }
 
-// checkAppendConditionsHere checks an append's conditions on this filer's copy
-// before it goes to an owner on another store: a delete or replacement
-// acknowledged here may not have reached the owner yet.
+// checkAppendConditionsHere checks an append's conditions and WORM retention on
+// this filer's copy before it goes to an owner on another store: a delete,
+// replacement or retained file acknowledged here may not have reached the
+// owner yet.
 func (fs *FilerServer) checkAppendConditionsHere(ctx context.Context, req *filer_pb.AppendToEntryRequest, fullpath util.FullPath) error {
+	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
+		return err
+	}
 	if !req.GetMustExist() && req.GetExpectedInode() == 0 {
 		return nil
 	}

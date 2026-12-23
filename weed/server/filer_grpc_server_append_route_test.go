@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // newOwnStoreFilers starts two gRPC-serving filers, each on its own store,
@@ -129,6 +130,28 @@ func TestAppendToEntryOnNonOwnerWaitsForOwnerToReplayCreate(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got.GetChunks(), 1)
 	require.Equal(t, "3,02637037d6", got.GetChunks()[0].GetFileIdString())
+}
+
+// A file retained on this filer is refused here, even when the owner on
+// another store has not replayed it yet and would create it on a miss.
+func TestAppendToEntryOnNonOwnerChecksItsWorm(t *testing.T) {
+	owner, other, ownerStore, otherStore := newOwnStoreFilers(t)
+	p := util.FullPath(ownerPath(t, owner, other))
+	dir, name := p.DirAndName()
+	require.NoError(t, other.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{
+		LocationPrefix: dir, Worm: proto.Bool(true),
+	}))
+	require.NoError(t, otherStore.InsertEntry(context.Background(), &filer.Entry{FullPath: p,
+		Attr: filer.Attr{Mode: 0644}, WORMEnforcedAtTsNs: time.Now().UnixNano()}))
+
+	_, err := other.AppendToEntry(withScopeKeepOnly(context.Background()), &filer_pb.AppendToEntryRequest{
+		Directory: dir,
+		EntryName: name,
+		Chunks:    []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}},
+	})
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+	_, err = ownerStore.FindEntry(context.Background(), p)
+	require.ErrorIs(t, err, filer_pb.ErrNotFound)
 }
 
 // A replacement acknowledged on the receiving filer refuses an append to the
