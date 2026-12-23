@@ -90,7 +90,7 @@ func (c *receivedUpdates) noteRefusal(err error) {
 	c.mu.Lock()
 	refused := c.refused
 	c.mu.Unlock()
-	if refused != nil && isNotWriteOwner(err) {
+	if refused != nil && filer_pb.IsNotWriteOwner(err) {
 		refused()
 	}
 }
@@ -234,7 +234,7 @@ func TestForwardedConditionalUpdateRefusedByNonOwner(t *testing.T) {
 	expected := c.seed(t, p)
 
 	err := c.update(c.addrA, p, expected, "via-A")
-	if !isNotWriteOwner(err) {
+	if !filer_pb.IsNotWriteOwner(err) {
 		t.Fatalf("B applied or failed otherwise a forward its ring gives to A: %v", err)
 	}
 	if got := c.stored(t, p); got != "seed" {

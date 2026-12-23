@@ -73,6 +73,60 @@ func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.Del
 	return ownerResp, handled, nil
 }
 
+// forwardAppendToEntry sends the append to its write owner. The cluster lock
+// orders appenders, but a filer on its own store may not have replayed the
+// previous holder's append yet, and would write the entry back without it.
+// handled=false means this filer applies it: it is the owner, or the owner
+// refused the append as not its own and this filer's ring now gives the entry
+// to itself or to a filer on its store.
+func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, key string) (*filer_pb.AppendToEntryResponse, bool, error) {
+	var ownerResp *filer_pb.AppendToEntryResponse
+	handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
+		glog.V(2).InfofCtx(ctx, "AppendToEntry %s: forwarding to owner %s", key, owner)
+		req.IsMoved = true
+		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			forwarded, e := appendOnOwner(ctx, client, req)
+			if e != nil {
+				return e
+			}
+			fs.awaitOwnerEvents(ctx, owner, forwarded.GetLogTsNs())
+			ownerResp = forwarded
+			return nil
+		})
+	})
+	if filer_pb.IsNotWriteOwner(err) && ctx.Err() == nil && !fs.ownerKeepsOwnStore(key) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, handled, err
+	}
+	return ownerResp, handled, nil
+}
+
+// appendOnOwner sends the append to the owner. This filer has found the
+// append's conditions met on its own copy, and a plain create applies on the
+// filer that takes it, so an owner that refuses them may not have replayed
+// that create yet: a refused condition stores nothing, so it is sent again
+// while notWriteOwnerRetrySlack has not passed. That bounds when an attempt
+// starts; each attempt runs under the caller's context.
+func appendOnOwner(ctx context.Context, client filer_pb.SeaweedFilerClient, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
+	deadline := time.Now().Add(notWriteOwnerRetrySlack)
+	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
+		resp, err := client.AppendToEntry(withCallerAuthContext(ctx), req)
+		if c := status.Code(err); !conditions || c != codes.NotFound && c != codes.FailedPrecondition || time.Now().Add(wait).After(deadline) {
+			return resp, err
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return resp, err
+		case <-timer.C:
+		}
+	}
+}
+
 // ringPeerSharesStore reports whether another member of the lock ring is known
 // to run on this filer's store.
 func (fs *FilerServer) ringPeerSharesStore() bool {
@@ -300,7 +354,7 @@ func (fs *FilerServer) forwardToWriteOwner(ctx context.Context, key string, send
 			return true, nil
 		}
 		glog.V(1).InfofCtx(ctx, "route %s to owner %s: %v", key, owner, err)
-		if !isNotWriteOwner(err) {
+		if !filer_pb.IsNotWriteOwner(err) {
 			return true, err
 		}
 		if firstRefusal.IsZero() {
@@ -455,10 +509,6 @@ func (fs *FilerServer) checkMovedMarker(ctx context.Context, isMoved bool, owner
 	return status.Errorf(codes.PermissionDenied, "is_moved not sent by a ring member; the key's owner is %s", owner)
 }
 
-// notWriteOwnerReason marks a forwarded write refused by a filer whose own ring
-// names another write owner for the key.
-const notWriteOwnerReason = "NOT_WRITE_OWNER"
-
 // checkForwardedWrite admits a routed write that arrived with is_moved only on
 // the key's write owner in this filer's own ring. While two rings disagree, a
 // forward applied here would be checked under a second filer's lock, and
@@ -477,23 +527,9 @@ func (fs *FilerServer) checkForwardedWrite(ctx context.Context, key string) erro
 
 func notWriteOwnerError(key string, owner pb.ServerAddress) error {
 	st := status.Newf(codes.Unavailable, "not the write owner of %s: %s is", key, owner)
-	withReason, err := st.WithDetails(&errdetails.ErrorInfo{Reason: notWriteOwnerReason, Domain: "seaweedfs"})
+	withReason, err := st.WithDetails(&errdetails.ErrorInfo{Reason: filer_pb.NotWriteOwnerReason, Domain: "seaweedfs"})
 	if err != nil {
 		return st.Err()
 	}
 	return withReason.Err()
-}
-
-// isNotWriteOwner reports whether err is checkForwardedWrite's refusal.
-func isNotWriteOwner(err error) bool {
-	st, ok := util.ServerStatus(err)
-	if !ok || st.Code() != codes.Unavailable {
-		return false
-	}
-	for _, d := range st.Details() {
-		if info, ok := d.(*errdetails.ErrorInfo); ok && info.GetReason() == notWriteOwnerReason {
-			return true
-		}
-	}
-	return false
 }
