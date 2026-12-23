@@ -1,0 +1,21 @@
+# The demo kit's guest: Lima on macOS Virtualization.framework, nested virtualization, no host folders mounted,
+# no ports forwarded. The guest user is fixed (lima, home /home/lima.guest): the drivers and the build use these paths.
+vmType: vz
+nestedVirtualization: true
+cpus: 4
+memory: 8GiB
+disk: 30GiB
+images:
+- location: "@IMAGE@"
+  arch: aarch64
+  digest: "sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
+user:
+  name: lima
+  home: /home/lima.guest
+mounts: []
+containerd:
+  system: false
+  user: false
+portForwards:
+- guestPortRange: [1, 65535]
+  ignore: true
