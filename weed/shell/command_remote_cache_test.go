@@ -114,11 +114,7 @@ func (f *mountFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTr
 	deletion := req.Mutations[0]
 	path := util.JoinPath(deletion.Directory, deletion.Name)
 	for _, clause := range req.GetCondition().GetClauses() {
-		held := proto.Equal(clause.ExpectedEntry, f.entries[path])
-		if clause.Kind == filer_pb.WriteCondition_IF_UNMODIFIED_SINCE {
-			held = f.entries[path].GetAttributes().GetMtime() <= clause.UnixTime
-		}
-		if !held {
+		if !proto.Equal(clause.ExpectedEntry, f.entries[path]) {
 			return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
 		}
 	}
@@ -588,20 +584,26 @@ func TestSyncKeepsWhatIsPutOnTheRemoteMeanwhile(t *testing.T) {
 	}
 }
 
-// A file that is moved over a listed one keeps its mtime, so it can be the older
-// of the two. It is not deleted in the place of the other.
+// A file that is moved to the place of a listed entry keeps its mtime, so it can
+// be the older of the two. It is not deleted in the place of the other.
 func TestSyncKeepsAnOlderFileThatIsMovedThereMeanwhile(t *testing.T) {
 	for command, run := range mountSyncs {
 		t.Run(command, func(t *testing.T) {
-			fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{"/mnt/f": mountedFile("v1", "cached v1")}, map[string]string{})
+			fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{
+				"/mnt/f": mountedFile("v1", "cached v1"),
+				"/mnt/d": {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 100}, RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r"}},
+			}, map[string]string{})
 			fake.remote.duringListing = func() {
-				moved := mountedFile("", "written")
-				moved.RemoteEntry, moved.Attributes.Mtime = nil, 50
-				fake.write("/mnt/f", moved)
+				for _, path := range []string{"/mnt/f", "/mnt/d"} {
+					moved := mountedFile("", "written")
+					moved.RemoteEntry, moved.Attributes.Mtime = nil, 50
+					fake.write(path, moved)
+				}
 			}
 			var out strings.Builder
 			require.NoError(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf, true), out.String())
 			require.Equal(t, " [written]", fake.see("/mnt/f"), out.String())
+			require.Equal(t, " [written]", fake.see("/mnt/d"), out.String())
 			require.Contains(t, out.String(), "changed since", out.String())
 		})
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -15,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 func init() {
@@ -344,30 +346,37 @@ func deleteRemoteBackedEntry(ctx context.Context, client filer_pb.SeaweedFilerCl
 		return nil
 	}
 	empty, err := isLocalDirectoryEmpty(ctx, client, localPath)
+	if err != nil || !empty {
+		return err
+	}
+	// a listing can stamp the directory since it was listed itself
+	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: string(localDir), Name: name})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if empty {
-		_, err = deleteLocalEntry(ctx, client, writer, localDir, existingEntry)
+	if !proto.Equal(resp.Entry.Attributes, existingEntry.Attributes) {
+		fmt.Fprintf(writer, "%s (skip, changed since listed)\n", localPath)
+		return nil
 	}
+	_, err = deleteLocalEntry(ctx, client, writer, localDir, resp.Entry)
 	return err
 }
 
 // deleteLocalEntry removes the entry as it was listed. The filer compares it in the
-// same step, and keeps one that was changed or renamed over since, reported as
-// kept. What is on the remote by now is newer than the listing, so that object
-// stays.
+// same step, and keeps one that was changed or renamed over since, and a directory
+// that got an entry, reported as kept. What is on the remote by now is newer than
+// the listing, so that object stays.
 func deleteLocalEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, writer io.Writer, localDir util.FullPath, entry *filer_pb.Entry) (kept bool, err error) {
-	unchanged := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: entry}
-	if entry.IsDirectory {
-		// a listing of the directory can stamp it
-		unchanged = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_UNMODIFIED_SINCE, UnixTime: entry.Attributes.GetMtime()}
-	}
 	localPath := localDir.Child(entry.Name)
 	resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
-		LockKey:   string(localPath),
-		RouteKey:  s3_constants.ObjectWriteRouteKeyPrefix + string(localPath),
-		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{unchanged}},
+		LockKey:  string(localPath),
+		RouteKey: s3_constants.ObjectWriteRouteKeyPrefix + string(localPath),
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+			Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: entry,
+		}}},
 		Mutations: []*filer_pb.ObjectMutation{{
 			Type:             filer_pb.ObjectMutation_DELETE,
 			Directory:        string(localDir),
@@ -379,7 +388,7 @@ func deleteLocalEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, w
 	if err != nil {
 		return false, err
 	}
-	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
+	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED || strings.HasPrefix(resp.Error, "mutation 0: "+filer.MsgFailDelNonEmptyFolder) {
 		fmt.Fprintf(writer, "%s (skip, changed since listed)\n", localPath)
 		return true, nil
 	}
