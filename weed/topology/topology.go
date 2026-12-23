@@ -50,6 +50,8 @@ type Topology struct {
 	// fences counts the collection fences FenceGrowth holds up, so a
 	// broadcast skips looking for fenced collections while there are none.
 	fences atomic.Int32
+	// deletes counts the collection deletes FenceGrowth finished.
+	deletes atomic.Uint64
 
 	pulse int64
 
@@ -107,12 +109,14 @@ type Topology struct {
 	dataNodeIndex     map[string]*DataNode
 	dataNodeIndexLock sync.RWMutex
 
-	maxVolumeIdFile           string
-	maxVolumeIdFileLock       sync.Mutex
-	lastPersistedMaxVolumeId  atomic.Uint32
-	lastPersistedTopologyId   atomic.Value
-	lastPersistedGrowthFrozen atomic.Bool
-	lastPersistedStartedAt    atomic.Int64
+	maxVolumeIdFile             string
+	maxVolumeIdFileLock         sync.Mutex
+	maxVolumeIdFileStale        bool
+	lastPersistedMaxVolumeId    atomic.Uint32
+	lastPersistedTopologyId     atomic.Value
+	lastPersistedGrowthFrozen   atomic.Bool
+	lastPersistedGrowthFrozenAt atomic.Int64
+	lastPersistedStartedAt      atomic.Int64
 
 	// growthFrozenState packs the freeze flag and its generation into one
 	// value: 0 = unfrozen, -1 = frozen without a recorded instant (entries
@@ -975,8 +979,14 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	vid, count, volumeLocationList, shouldGrow, err = volumeLayout.PickForWrite(requestedCount, option)
 	// Its volumes are about to be deleted: a write placed there is lost, and a
 	// grow queued for it would recreate the collection after the delete.
-	if c, found := t.FindCollection(option.Collection); found && c.isDeleting() {
+	deletes := t.deletes.Load()
+	c, found := t.FindCollection(option.Collection)
+	if found && c.isDeleting() {
 		return "", 0, nil, false, fmt.Errorf("collection %q is being deleted", option.Collection)
+	}
+	if found && option.collection == nil && c.hasLayout(volumeLayout) {
+		// nor into one recreated under the name once the delete is done
+		option.collection, option.deletesSeen = c, deletes
 	}
 	if err != nil {
 		return "", 0, nil, shouldGrow, fmt.Errorf("failed to find writable volumes for collection:%s replication:%s ttl:%s error: %v", option.Collection, option.ReplicaPlacement.String(), option.Ttl.String(), err)
@@ -1007,6 +1017,11 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	pendingBytes := min(uint64(count)*sizePerFile, uint64(math.MaxInt64))
 	if volumeLayout.RecordAssign(vid, int64(pendingBytes)) {
 		volumeLayout.AdjustActiveVolumeCountForFull(vid)
+	}
+	// Writes that use up the last uncrowded volume start growth while they
+	// still fit, so how fast volumes fill decides how often new ones come.
+	if !shouldGrow && option.collection != nil && !volumeLayout.HasGrowRequest() && volumeLayout.usedUpBy(vid, option) {
+		shouldGrow = t.GrowthBlocker(option) == nil
 	}
 	fileId = needle.NewFileId(vid, nextFileId, rand.Uint32()).String()
 	return fileId, count, volumeLocationList, shouldGrow, nil
@@ -1734,7 +1749,7 @@ func (t *Topology) GrowthBlocker(option *VolumeGrowOption) error {
 	var errs []string
 	for _, c := range t.children {
 		var dcFree int64
-		okRacks := 0
+		racksWithRoom := 0
 		mainRackFits := false
 		for _, r := range c.Children() {
 			var rackFree int64
@@ -1752,8 +1767,8 @@ func (t *Topology) GrowthBlocker(option *VolumeGrowOption) error {
 				}
 			}
 			dcFree += rackFree
-			if nodesWithRoom >= needNodes {
-				okRacks++
+			if nodesWithRoom > 0 {
+				racksWithRoom++
 			}
 			if nodesWithRoom >= needNodes && namedNodeFits &&
 				(option.Rack == "" || string(r.Id()) == option.Rack) {
@@ -1769,10 +1784,12 @@ func (t *Topology) GrowthBlocker(option *VolumeGrowOption) error {
 		switch {
 		case len(c.Children()) < needRacks:
 			errs = append(errs, fmt.Sprintf("%s: %d racks, needs %d", c.Id(), len(c.Children()), needRacks))
-		case okRacks < needRacks:
-			errs = append(errs, fmt.Sprintf("%s: %d racks with %d data nodes with room, needs %d", c.Id(), okRacks, needNodes, needRacks))
-		case (option.Rack != "" || option.DataNode != "") && !mainRackFits:
+		case racksWithRoom < needRacks:
+			errs = append(errs, fmt.Sprintf("%s: %d racks with room, needs %d", c.Id(), racksWithRoom, needRacks))
+		case !mainRackFits && (option.Rack != "" || option.DataNode != ""):
 			errs = append(errs, fmt.Sprintf("%s: no rack fits the named placement", c.Id()))
+		case !mainRackFits:
+			errs = append(errs, fmt.Sprintf("%s: no rack has %d data nodes with room", c.Id(), needNodes))
 		case dcFree < int64(needRacks-1+needNodes):
 			errs = append(errs, fmt.Sprintf("%s: %d free volume slots, needs %d", c.Id(), dcFree, needRacks-1+needNodes))
 		default:
@@ -2526,6 +2543,7 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 	}
 	if cmd.GrowthFrozen != nil {
 		t.lastPersistedGrowthFrozen.Store(*cmd.GrowthFrozen)
+		t.lastPersistedGrowthFrozenAt.Store(cmd.GrowthFrozenAt)
 		t.SetGrowthFrozen(*cmd.GrowthFrozen, cmd.GrowthFrozenAt, 0)
 	}
 	t.lastPersistedStartedAt.Store(cmd.StartedAt)
@@ -2536,19 +2554,20 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 // leader before a raft apply and by both raft implementations on apply and
 // recovery, so follower mirrors stay current too.
 func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
+	// Even a cache hit must wait for an in-flight write: a resume can
+	// match the old mirror while a freeze is being saved.
+	t.maxVolumeIdFileLock.Lock()
+	defer t.maxVolumeIdFileLock.Unlock()
+
 	topoId := t.GetTopologyId()
 	frozen, frozenAt := t.GrowthFreezeState()
 	startedAt := t.GetStartedAt()
-	mirrored := func() bool {
-		return t.lastPersistedMaxVolumeId.Load() >= uint32(vid) && t.lastPersistedTopologyId.Load() == topoId && t.lastPersistedGrowthFrozen.Load() == frozen && t.lastPersistedStartedAt.Load() == startedAt
-	}
-	if mirrored() {
-		return nil
-	}
-	t.maxVolumeIdFileLock.Lock()
-	defer t.maxVolumeIdFileLock.Unlock()
-	startedAt = t.GetStartedAt()
-	if mirrored() {
+	if !t.maxVolumeIdFileStale &&
+		t.lastPersistedMaxVolumeId.Load() >= uint32(vid) &&
+		t.lastPersistedTopologyId.Load() == topoId &&
+		t.lastPersistedGrowthFrozen.Load() == frozen &&
+		t.lastPersistedGrowthFrozenAt.Load() == frozenAt &&
+		t.lastPersistedStartedAt.Load() == startedAt {
 		return nil
 	}
 	if persisted := needle.VolumeId(t.lastPersistedMaxVolumeId.Load()); persisted > vid {
@@ -2558,6 +2577,7 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 		t.lastPersistedMaxVolumeId.Store(uint32(vid))
 		t.lastPersistedTopologyId.Store(topoId)
 		t.lastPersistedGrowthFrozen.Store(frozen)
+		t.lastPersistedGrowthFrozenAt.Store(frozenAt)
 		t.lastPersistedStartedAt.Store(startedAt)
 		return nil
 	}
@@ -2590,12 +2610,16 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	if err := os.Rename(tmp, t.maxVolumeIdFile); err != nil {
 		return err
 	}
+	t.lastPersistedMaxVolumeId.Store(uint32(vid))
+	// After a failed directory sync the file may not match the cache.
 	if err := util.FsyncDir(filepath.Dir(t.maxVolumeIdFile)); err != nil {
+		t.maxVolumeIdFileStale = true
 		return err
 	}
-	t.lastPersistedMaxVolumeId.Store(uint32(vid))
+	t.maxVolumeIdFileStale = false
 	t.lastPersistedTopologyId.Store(topoId)
 	t.lastPersistedGrowthFrozen.Store(frozen)
+	t.lastPersistedGrowthFrozenAt.Store(frozenAt)
 	t.lastPersistedStartedAt.Store(startedAt)
 	return nil
 }

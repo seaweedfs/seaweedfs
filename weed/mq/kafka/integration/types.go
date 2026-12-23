@@ -44,8 +44,10 @@ type SeaweedMQHandler struct {
 	// Master client for service discovery
 	masterClient *wdclient.MasterClient
 
-	// Discovered broker addresses (for Metadata responses)
-	brokerAddresses []string
+	// Live brokers (for Metadata responses and broker connections)
+	brokers *brokerDirectory
+	// Ends the master connection and the broker refresh
+	stopDiscovery context.CancelFunc
 
 	// Reference to protocol handler for accessing connection context
 	protocolHandler ProtocolHandler
@@ -171,7 +173,6 @@ type BrokerClient struct {
 	// Reference to shared filer client accessor
 	filerClientAccessor *filer_client.FilerClientAccessor
 
-	brokerAddress  string
 	grpcDialOption grpc.DialOption
 	conn           *grpc.ClientConn
 	client         mq_pb.SeaweedMessagingClient

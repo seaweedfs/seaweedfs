@@ -179,6 +179,10 @@ func runCopy(cmd *Command, args []string) bool {
 	}
 	close(fileCopyTaskChan)
 	workers.Wait()
+	// Failed upload attempts are deleted in the background.
+	if !operation.WaitForChunkCleanups(10 * time.Second) {
+		fmt.Fprintln(os.Stderr, "filer.copy: chunks of failed uploads are still being deleted after 10s")
+	}
 	if failed.Load() {
 		SetCommandExitStatus(1)
 	}

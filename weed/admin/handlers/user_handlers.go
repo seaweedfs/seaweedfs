@@ -140,6 +140,10 @@ func (h *UserHandlers) DeleteUser(w http.ResponseWriter, r *http.Request) {
 
 	err := h.adminServer.DeleteObjectStoreUser(username)
 	if err != nil {
+		if errors.Is(err, dash.ErrUserHasServiceAccounts) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
 		glog.Errorf("Failed to delete user %s: %v", username, err)
 		writeJSONError(w, http.StatusInternalServerError, "Failed to delete user: "+err.Error())
 		return

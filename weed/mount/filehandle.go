@@ -124,8 +124,10 @@ type FileHandle struct {
 	// Acquired in AcquireHandle, released in ReleaseHandle.
 	dlmLock *cluster.LiveLock
 
-	// remoteInstallMu serializes downloadRemoteEntry's install, which holds
-	// only the handle's shared lock and so races a second concurrent read.
+	// remoteInstallMu keeps a remote install from splitting an upload's
+	// append to the entry and its chunk group. An invalidate can
+	// destroy dirty pages under entryLock, so uploads holding attachLock
+	// must not acquire entryLock.
 	remoteInstallMu sync.Mutex
 
 	// for debugging
@@ -310,10 +312,11 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 			}
 		}
 		e.Attributes, e.Extended, e.Content, e.Chunks = final.Attributes, final.Extended, final.Content, final.Chunks
-		// The merge published the stored link count, which a peer's link or
-		// unlink moved; kept as it was, the next flush would store the old one.
-		if bytes.Equal(e.HardLinkId, merged.HardLinkId) {
-			e.HardLinkCounter = merged.HardLinkCounter
+		// The merge published the stored link id and count, which a peer's
+		// link or unlink moved; kept as they were, the next flush would store
+		// the old ones.
+		if len(e.HardLinkId) == 0 || bytes.Equal(e.HardLinkId, merged.HardLinkId) {
+			e.HardLinkId, e.HardLinkCounter = merged.HardLinkId, merged.HardLinkCounter
 		}
 		err := fh.entryChunkGroup.SetChunks(final.Chunks)
 		if err != nil {
@@ -629,16 +632,16 @@ func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool) {
 	fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
 }
 
-// fileIdentity is the inode number, creation time and hard link mark of the
-// file the handle holds, as its entry records them.
-func (fh *FileHandle) fileIdentity() (inode uint64, crtime int64, hardLink bool) {
+// fileIdentity is the inode number, creation time and hard link id of the file
+// the handle holds, as its entry records them.
+func (fh *FileHandle) fileIdentity() (inode uint64, crtime int64, hardLinkId []byte) {
 	fh.entry.RLock()
 	defer fh.entry.RUnlock()
 	if e := fh.entry.Entry; e != nil {
 		if a := e.Attributes; a != nil {
 			inode, crtime = a.Inode, a.Crtime
 		}
-		hardLink = len(e.HardLinkId) > 0
+		hardLinkId = e.HardLinkId
 	}
 	return
 }
@@ -646,24 +649,25 @@ func (fh *FileHandle) fileIdentity() (inode uint64, crtime int64, hardLink bool)
 // holdsAnotherFileThan reports whether the handle holds a file other than the
 // one the event is about.
 func (fh *FileHandle) holdsAnotherFileThan(inv meta_cache.EntryInvalidation) bool {
-	heldInode, _, heldHardLink := fh.fileIdentity()
-	return anotherFile(inv, heldInode, heldHardLink)
+	heldInode, _, heldLink := fh.fileIdentity()
+	return anotherFile(inv, heldInode, heldLink)
 }
 
 // holdsLaterFileThan reports whether the event is about an earlier file of
 // the name than the one the handle holds: another file, created before it.
 func (fh *FileHandle) holdsLaterFileThan(inv meta_cache.EntryInvalidation) bool {
-	heldInode, heldCrtime, heldHardLink := fh.fileIdentity()
-	return inv.Crtime != 0 && anotherFile(inv, heldInode, heldHardLink) && inv.Crtime < heldCrtime
+	heldInode, heldCrtime, heldLink := fh.fileIdentity()
+	return inv.Crtime != 0 && anotherFile(inv, heldInode, heldLink) && inv.Crtime < heldCrtime
 }
 
-// anotherFile reports whether the event is about another file than the one
-// numbered heldInode: both carry an inode number from their creators and the
-// numbers differ. Zero says nothing, and a hard link is known by its link
-// record instead.
-func anotherFile(inv meta_cache.EntryInvalidation, heldInode uint64, heldHardLink bool) bool {
-	eventInode := inv.FileInode()
-	return eventInode != 0 && !heldHardLink && heldInode != 0 && heldInode != eventInode
+// anotherFile reports whether the event is about another file than the held
+// one. Two hard link ids tell; without both, the inode numbers from the files'
+// creators do, as a file keeps its number when it is linked. Zero says nothing.
+func anotherFile(inv meta_cache.EntryInvalidation, heldInode uint64, heldLink []byte) bool {
+	if len(inv.HardLinkId) > 0 && len(heldLink) > 0 {
+		return !bytes.Equal(inv.HardLinkId, heldLink)
+	}
+	return inv.Inode != 0 && heldInode != 0 && inv.Inode != heldInode
 }
 
 // unpublishedCreate reports a file this mount created whose deferred create

@@ -330,3 +330,112 @@ func TestFixEcxFromShardsUniformLayout(t *testing.T) {
 		})
 	}
 }
+
+// TestFixEcxFromShardsInDirCollection: -collection=a must leave the EC volumes
+// of collection a_b alone.
+func TestFixEcxFromShardsInDirCollection(t *testing.T) {
+	oldCollection := *fixVolumeCollection
+	t.Cleanup(func() { *fixVolumeCollection = oldCollection })
+
+	dir := t.TempDir()
+	base, _, _, _ := buildAndEncodeTestEcVolume(t, dir, "a_b_7", 12, 200)
+	if err := os.Remove(base + ".ecx"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		collection string
+		rebuilt    bool
+	}{
+		{collection: "a"},
+		{collection: "a_b", rebuilt: true},
+	} {
+		*fixVolumeCollection = tc.collection
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !fixEcxFromShardsInDir(dir, files) {
+			t.Fatalf("-collection=%s failed", tc.collection)
+		}
+		_, err = os.Stat(base + ".ecx")
+		if rebuilt := err == nil; rebuilt != tc.rebuilt {
+			t.Errorf("-collection=%s: .ecx rebuilt = %v, want %v", tc.collection, rebuilt, tc.rebuilt)
+		}
+	}
+}
+
+// TestFixEcxFromShardsInDirBadName: with -ignoreError, a shard whose name has
+// no volume id fails the run's status but not the other volumes.
+func TestFixEcxFromShardsInDirBadName(t *testing.T) {
+	oldStatus := commandExitStatus
+	*fixIgnoreError = true
+	t.Cleanup(func() { *fixIgnoreError, commandExitStatus = false, oldStatus })
+	commandExitStatus = 0
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "1_x.ec00"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	base, _, _, _ := buildAndEncodeTestEcVolume(t, dir, "2", 12, 200)
+	if err := os.Remove(base + ".ecx"); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fixEcxFromShardsInDir(dir, files) {
+		t.Fatal("fixEcxFromShardsInDir stopped at the bad name")
+	}
+	if _, err := os.Stat(base + ".ecx"); err != nil {
+		t.Fatalf(".ecx not rebuilt: %v", err)
+	}
+	if got := CommandExitStatus(); got != 1 {
+		t.Fatalf("exit status = %d, want 1", got)
+	}
+}
+
+// TestFixEcxFromShardsVifWriteFails: the .ecx is published only after the
+// .vif, so a run that cannot write the .vif leaves the volume for the next.
+func TestFixEcxFromShardsVifWriteFails(t *testing.T) {
+	oldData, oldParity, oldStatus := *fixEcDataShards, *fixEcParityShards, commandExitStatus
+	*fixEcDataShards, *fixEcParityShards = 0, 0
+	*fixIgnoreError = true
+	t.Cleanup(func() {
+		*fixIgnoreError, commandExitStatus = false, oldStatus
+		*fixEcDataShards, *fixEcParityShards = oldData, oldParity
+	})
+
+	dir := t.TempDir()
+	base, canonical, _, _ := buildAndEncodeTestEcVolume(t, dir, "5", 12, 200)
+	for _, ext := range []string{".ecx", ".ecj", ".idx", ".dat", ".vif"} {
+		if err := os.Remove(base + ext); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	// an empty stub describes no layout, and SaveVolumeInfo refuses to replace it
+	if err := os.WriteFile(base+".vif", nil, 0444); err != nil {
+		t.Fatal(err)
+	}
+
+	doFixEcxFromShards(dir, "5", "", 5)
+	if _, err := os.Stat(base + ".ecx"); !os.IsNotExist(err) {
+		t.Fatalf(".ecx published without its .vif: %v", err)
+	}
+
+	if err := os.Chmod(base+".vif", 0644); err != nil {
+		t.Fatal(err)
+	}
+	doFixEcxFromShards(dir, "5", "", 5)
+	recovered, err := os.ReadFile(base + ".ecx")
+	if err != nil {
+		t.Fatalf(".ecx not rebuilt on the second run: %v", err)
+	}
+	if !bytes.Equal(canonical, recovered) {
+		t.Fatalf(".ecx mismatch: canonical %d bytes, recovered %d bytes", len(canonical), len(recovered))
+	}
+	if _, _, found, err := volume_info.MaybeLoadVolumeInfo(base + ".vif"); err != nil || !found {
+		t.Fatalf(".vif not written: found=%v err=%v", found, err)
+	}
+}

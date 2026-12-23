@@ -332,6 +332,62 @@ func TestListingReadsRecordsOneByOneWhenTheBatchFails(t *testing.T) {
 	require.Equal(t, 4, *batchedReads)
 }
 
+// A record that was not read ends the listing with that error: the row of the
+// name may hold an older version of the file. A damaged record will not get
+// better, and its name lists its row, so that it can be replaced or removed.
+func TestListingFailsAtARecordItCouldNotRead(t *testing.T) {
+	_, _, batched, _ := linkListingStores(t, mixedDirectory(t))
+	var got []string
+	list := func() error {
+		got = nil
+		_, err := NewFilerStoreWrapper(batched).ListDirectoryEntries(context.Background(), "/d", "", false, 100, func(entry *Entry) (bool, error) {
+			got = append(got, entry.Name())
+			return true, nil
+		})
+		return err
+	}
+
+	unavailable := errors.New("region unavailable")
+	batched.batchErr, batched.kvGetErr = unavailable, unavailable
+	require.ErrorIs(t, list(), unavailable)
+	require.Equal(t, []string{"a"}, got, "the entries before the first linked name")
+
+	batched.kvGetErr = nil
+	batched.kv["link-x-0123456789"] = []byte("not an entry")
+	for _, batched.batchErr = range []error{nil, unavailable} {
+		require.NoError(t, list())
+		require.Equal(t, []string{"a", "b", "c", "d", "e", "f", "g"}, got)
+	}
+}
+
+// A lookup answers with the file's record, and with the name's row where the
+// record is gone or damaged. Where it was not read the lookup fails: a change
+// made to what the row holds would be written back as the file, over the newer
+// version another name wrote.
+func TestLookupFailsWhereTheRecordWasNotRead(t *testing.T) {
+	store := newStubFilerStore()
+	mixedDirectory(t)(store)
+	wrapper := NewFilerStoreWrapper(store)
+	ctx := context.Background()
+	find := func(path util.FullPath) listed {
+		entry, err := wrapper.FindEntry(ctx, path)
+		require.NoError(t, err)
+		return see(entry)
+	}
+
+	require.Equal(t, listed{Name: "b", Size: 11, Mode: 0o600, Links: 2, Chunks: "7,0b"}, find("/d/b"))
+	require.Equal(t, listed{Name: "f", Mode: 0o644, Links: 1}, find("/d/f"), "the record is gone")
+	store.kv["link-y-0123456789"] = []byte("not an entry")
+	require.Equal(t, listed{Name: "d", Mode: 0o644, Links: 1}, find("/d/d"), "the record is damaged")
+
+	store.kvGetErr = errors.New("region unavailable")
+	entry, err := wrapper.FindEntry(ctx, "/d/b")
+	require.ErrorIs(t, err, store.kvGetErr)
+	require.NotErrorIs(t, err, filer_pb.ErrNotFound)
+	require.Nil(t, entry)
+	require.Equal(t, "a", find("/d/a").Name, "a file without a hard link needs no record")
+}
+
 // A store that fails its listing part of the way has handed some entries over
 // already. They reach the caller before the error does, as they do when each
 // is handed on as it arrives.

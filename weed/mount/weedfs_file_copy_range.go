@@ -108,7 +108,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	}
 
 	// directories are not supported
-	if fhIn.entry.IsDirectory || fhOut.entry.IsDirectory {
+	if fhIn.entry.GetEntry().IsDirectory || fhOut.entry.IsDirectory {
 		return 0, fuse.EISDIR
 	}
 	// Neither decrypt the source nor mix plain bytes into the target's
@@ -404,12 +404,12 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 		glog.V(4).Infof("server-side copy: skipped (nil entry: src=%v dst=%v)", srcEntry == nil, dstEntry == nil)
 		return wholeFileServerCopyRequest{}, false
 	}
-	if srcEntry.IsDirectory || dstEntry.IsDirectory {
+	srcPbEntry := srcEntry.GetEntry()
+	if srcPbEntry.GetIsDirectory() || dstEntry.IsDirectory {
 		glog.V(4).Infof("server-side copy: skipped (directory)")
 		return wholeFileServerCopyRequest{}, false
 	}
 
-	srcPbEntry := srcEntry.GetEntry()
 	dstPbEntry := dstEntry.GetEntry()
 	if srcPbEntry == nil || dstPbEntry == nil || srcPbEntry.Attributes == nil || dstPbEntry.Attributes == nil {
 		glog.V(4).Infof("server-side copy: skipped (missing entry attributes)")

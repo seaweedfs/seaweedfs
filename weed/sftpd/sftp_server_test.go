@@ -3,7 +3,7 @@ package sftpd
 import (
 	"testing"
 
-	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
+	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	"github.com/stretchr/testify/assert"
 )
 
