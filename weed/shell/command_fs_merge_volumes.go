@@ -322,7 +322,7 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 	}
 
 	if *apply {
-		c.warnWritableSources(commandEnv.option.GrpcDialOption, writer, plan)
+		c.reportSources(commandEnv.option.GrpcDialOption, writer, plan)
 	}
 	c.warnUnreferencedSources(writer, plan, seen, dir)
 	return nil
@@ -712,16 +712,23 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 	return undo, nil
 }
 
-// warnWritableSources reports a source replica whose mark was lifted during
-// the merge, e.g. by the master, since new writes keep it from being deleted.
-func (c *commandFsMergeVolumes) warnWritableSources(grpcDialOption grpc.DialOption, writer io.Writer, plan *mergePlan) {
+// reportSources names each source replica the merge did not leave readonly
+// and empty: one whose mark was lifted, e.g. by the master, takes new writes
+// that keep it from being deleted, and one with needles left, e.g. after
+// failed moves, keeps its mark until -fromVolumeId merges it again.
+func (c *commandFsMergeVolumes) reportSources(grpcDialOption grpc.DialOption, writer io.Writer, plan *mergePlan) {
 	for src := range plan.targets {
 		for _, r := range c.replicas[src] {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			resp, err := readVolumeStatus(ctx, grpcDialOption, r.server, src)
 			cancel()
-			if err == nil && !resp.IsReadOnly {
+			switch {
+			case err != nil:
+				fmt.Fprintf(writer, "warning: volume %d on %s status unknown: %v\n", src, r.server, err)
+			case !resp.IsReadOnly:
 				fmt.Fprintf(writer, "warning: volume %d on %s takes writes again, volume.mark -readonlyCanDelete stops them\n", src, r.server)
+			case resp.FileCount > resp.FileDeletedCount:
+				fmt.Fprintf(writer, "volume %d on %s stays readonly with %d needles left: -fromVolumeId %d merges them, volume.mark -writable takes it back\n", src, r.server, resp.FileCount-resp.FileDeletedCount, src)
 			}
 		}
 	}

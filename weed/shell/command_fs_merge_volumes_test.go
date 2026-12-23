@@ -748,6 +748,9 @@ type mergeMarkVolumeServer struct {
 	strict bool
 	frozen bool
 	vif    *volume_server_pb.VolumeInfo
+	// live needles VolumeStatus reports; noStatus fails it
+	live     uint64
+	noStatus bool
 }
 
 func (s *mergeMarkVolumeServer) ReadVolumeFileStatus(_ context.Context, req *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
@@ -755,7 +758,10 @@ func (s *mergeMarkVolumeServer) ReadVolumeFileStatus(_ context.Context, req *vol
 }
 
 func (s *mergeMarkVolumeServer) VolumeStatus(_ context.Context, req *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
-	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.frozen}, nil
+	if s.noStatus {
+		return nil, status.Error(codes.NotFound, "volume not found")
+	}
+	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.frozen, FileCount: s.live}, nil
 }
 
 func (s *mergeMarkVolumeServer) VolumeMarkWritable(_ context.Context, req *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
@@ -858,21 +864,26 @@ func TestMarkSourcesReadonly(t *testing.T) {
 	}
 }
 
-func TestWarnWritableSources(t *testing.T) {
-	marked, lifted := &mergeMarkVolumeServer{frozen: true}, &mergeMarkVolumeServer{}
+func TestReportSources(t *testing.T) {
+	marked, lifted, left, gone := &mergeMarkVolumeServer{frozen: true}, &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{frozen: true, live: 3}, &mergeMarkVolumeServer{noStatus: true}
 	addr := func(s *mergeMarkVolumeServer) pb.ServerAddress {
 		return pb.NewServerAddressFromDataNode(startConfigureReplicationTestVolumeServer(t, s))
 	}
 	c := newMergeCmd(250000)
 	c.replicas = map[needle.VolumeId][]vidReplica{
-		7: {{server: addr(marked)}, {server: addr(lifted)}},
+		7: {{server: addr(marked)}, {server: addr(lifted)}, {server: addr(left)}, {server: addr(gone)}},
 	}
 	plan := newMergePlan(c.volumeSizeLimit)
 	plan.targets[7] = []needle.VolumeId{9}
 
 	var out strings.Builder
-	c.warnWritableSources(grpc.WithTransportCredentials(insecure.NewCredentials()), &out, plan)
-	if got := strings.Count(out.String(), "takes writes again"); got != 1 || !strings.Contains(out.String(), fmt.Sprintf("on %s ", c.replicas[7][1].server)) {
-		t.Fatalf("expected one warning for the lifted replica, got %q", out.String())
+	c.reportSources(grpc.WithTransportCredentials(insecure.NewCredentials()), &out, plan)
+	for msg, r := range map[string]vidReplica{"takes writes again": c.replicas[7][1], "stays readonly with 3 needles left": c.replicas[7][2], "status unknown": c.replicas[7][3]} {
+		if got := strings.Count(out.String(), msg); got != 1 || !strings.Contains(out.String(), fmt.Sprintf("on %s %s", r.server, msg)) {
+			t.Fatalf("expected one %q line for %s, got %q", msg, r.server, out.String())
+		}
+	}
+	if strings.Contains(out.String(), fmt.Sprintf("on %s ", c.replicas[7][0].server)) {
+		t.Fatalf("expected no line for the emptied replica, got %q", out.String())
 	}
 }
