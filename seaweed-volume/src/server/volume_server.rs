@@ -156,6 +156,10 @@ pub struct VolumeServerState {
     pub volume_copies_in_flight: std::sync::Arc<
         std::sync::Mutex<std::collections::HashSet<crate::storage::types::VolumeId>>,
     >,
+    /// Whether new data requests are refused because the container is near
+    /// its memory limit (-memoryRefusePercent). Never refuses unless main
+    /// starts its sampler. Mirrors Go's process-wide mempressure monitor.
+    pub memory_pressure: Arc<crate::memory_pressure::MemoryPressure>,
 }
 
 impl VolumeServerState {

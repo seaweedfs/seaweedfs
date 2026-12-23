@@ -1531,6 +1531,9 @@ impl VolumeServer for VolumeGrpcService {
     ) -> Result<Response<Self::VacuumVolumeCompactStream>, Status> {
         self.check_grpc_admin_auth(&request)?;
         self.state.check_maintenance()?;
+        // Bounds the compaction's memory pressure pause, as Go reads it from
+        // the stream context's deadline.
+        let caller_deadline = grpc_timeout_deadline(&request).map(|d| d.into_std());
         let req = request.into_inner();
         let vid = VolumeId(req.volume_id);
         let preallocate = req.preallocate as u64;
@@ -1539,7 +1542,14 @@ impl VolumeServer for VolumeGrpcService {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
 
         tokio::task::spawn_blocking(move || {
-            run_vacuum_compact(&state, vid, preallocate, COMPACT_REPORT_INTERVAL, &tx);
+            run_vacuum_compact(
+                &state,
+                vid,
+                preallocate,
+                COMPACT_REPORT_INTERVAL,
+                caller_deadline,
+                &tx,
+            );
         });
 
         let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -9156,6 +9166,98 @@ async fn fetch_and_write_replica(
 /// Bytes compacted between two `VacuumVolumeCompact` progress reports.
 const COMPACT_REPORT_INTERVAL: i64 = 128 * 1024 * 1024;
 
+/// Bounds how long one compaction waits for memory to fall; Go's
+/// compactionMemoryPressurePause. Compaction rewrites whole volumes through
+/// the page cache, so on a disk that cannot keep up it adds to the pages
+/// waiting for that disk; pausing it lets them drain. Past the bound it goes
+/// on: vacuum must not be starved for good by a server that stays busy.
+const COMPACTION_MEMORY_PRESSURE_PAUSE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How often a paused compaction looks again; Go's compactionMemoryPressurePoll.
+const COMPACTION_MEMORY_PRESSURE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// One compaction's allowance for waiting out memory pressure:
+/// `pause` in all, however many of its needles find the container near its
+/// limit. The check runs for every needle, so a bound per call would let a
+/// server that stays busy pause the compaction once per needle. Only time
+/// spent waiting is charged: a compaction that copies for a while between
+/// two pauses keeps what is left.
+///
+/// When the caller set a deadline, each pause is also at most half the time
+/// then left to it: the master and the vacuum worker give a small volume's
+/// compaction only a few minutes, and a compaction that waited out its RPC
+/// deadline would be cleaned up instead of committed. A pause that reaches its
+/// bound ends the pausing for this compaction: under pressure that does not
+/// lift, the copy then gets all the time that is left, rather than half of it
+/// again at every needle. Go's compactionPause.
+struct CompactionPause {
+    poll: std::time::Duration,
+    /// The caller's deadline, from its `grpc-timeout`.
+    caller_deadline: Option<std::time::Instant>,
+    /// What is left of the allowance.
+    remaining: std::cell::Cell<std::time::Duration>,
+}
+
+impl CompactionPause {
+    fn new(
+        pause: std::time::Duration,
+        poll: std::time::Duration,
+        caller_deadline: Option<std::time::Instant>,
+    ) -> Self {
+        Self {
+            poll,
+            caller_deadline,
+            remaining: std::cell::Cell::new(pause),
+        }
+    }
+
+    /// Blocks the compaction thread while the container is near its memory
+    /// limit, until the allowance is spent. It returns false only when
+    /// `cancelled` reports that the caller went away first. Go's
+    /// waitOutMemoryPressure.
+    fn wait_out(
+        &self,
+        pressure: &crate::memory_pressure::MemoryPressure,
+        cancelled: impl Fn() -> bool,
+    ) -> bool {
+        if !pressure.refusing() {
+            return true;
+        }
+        let remaining = self.remaining.get();
+        let wait = match self.caller_deadline {
+            Some(deadline) => {
+                remaining.min(deadline.saturating_duration_since(std::time::Instant::now()) / 2)
+            }
+            None => remaining,
+        };
+        if wait.is_zero() {
+            return true;
+        }
+        crate::memory_pressure::MemoryPressure::refused(crate::memory_pressure::KIND_COMPACT);
+        tracing::info!("compaction paused: container memory is near its limit");
+        let start = std::time::Instant::now();
+        let deadline = start + wait;
+        let resumed = loop {
+            if !pressure.refusing() {
+                break true;
+            }
+            if cancelled() {
+                break false;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                tracing::info!("compaction resumes after {:?} under memory pressure", wait);
+                self.remaining.set(std::time::Duration::ZERO);
+                return true;
+            }
+            std::thread::sleep(self.poll.min(deadline - now));
+        };
+        self.remaining
+            .set(remaining.saturating_sub(start.elapsed()));
+        resumed
+    }
+}
+
 /// The blocking body of `vacuum_volume_compact`. The store lock is held only
 /// to start the job; the copy and its progress sends run without it.
 fn run_vacuum_compact(
@@ -9163,13 +9265,22 @@ fn run_vacuum_compact(
     vid: VolumeId,
     preallocate: u64,
     report_interval: i64,
+    caller_deadline: Option<std::time::Instant>,
     tx: &tokio::sync::mpsc::Sender<Result<volume_server_pb::VacuumVolumeCompactResponse, Status>>,
 ) {
     let compact_start = std::time::Instant::now();
     let next_report = std::sync::atomic::AtomicI64::new(report_interval);
+    let pause = CompactionPause::new(
+        COMPACTION_MEMORY_PRESSURE_PAUSE,
+        COMPACTION_MEMORY_PRESSURE_POLL,
+        caller_deadline,
+    );
     let progress = |processed: i64| {
         // A copy nobody waits for would keep refusing unmount/delete/cleanup.
         if tx.is_closed() {
+            return false;
+        }
+        if !pause.wait_out(&state.memory_pressure, || tx.is_closed()) {
             return false;
         }
         let target = next_report.load(std::sync::atomic::Ordering::Relaxed);
@@ -9719,6 +9830,7 @@ mod tests {
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
+            memory_pressure: Default::default(),
         });
 
         (
@@ -9900,6 +10012,7 @@ mod tests {
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
+            memory_pressure: Default::default(),
         });
 
         (VolumeGrpcService { state }, tmp)
@@ -15757,6 +15870,7 @@ mod tests {
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
+            memory_pressure: Default::default(),
         });
 
         (VolumeGrpcService { state }, tmp)
@@ -15980,7 +16094,7 @@ mod tests {
         // copy parks in `blocking_send` after the first report.
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let state = service.state.clone();
-        let copy = std::thread::spawn(move || run_vacuum_compact(&state, vid, 0, 0, &tx));
+        let copy = std::thread::spawn(move || run_vacuum_compact(&state, vid, 0, 0, None, &tx));
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
@@ -16047,7 +16161,7 @@ mod tests {
         // The client is gone and no report is due for 128 MiB.
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         drop(rx);
-        run_vacuum_compact(&service.state, vid, 0, COMPACT_REPORT_INTERVAL, &tx);
+        run_vacuum_compact(&service.state, vid, 0, COMPACT_REPORT_INTERVAL, None, &tx);
 
         assert!(
             !std::path::Path::new(&cpd).exists(),
@@ -16055,6 +16169,271 @@ mod tests {
         );
         let store = service.state.store.read().unwrap();
         assert!(!store.find_volume(vid).unwrap().1.is_compacting());
+    }
+
+    #[test]
+    fn test_compaction_pause_waits_out_memory_pressure() {
+        use std::time::{Duration, Instant};
+        let poll = Duration::from_millis(5);
+        let never = || false;
+        let fresh = move |pause| CompactionPause::new(pause, poll, None);
+
+        // No pressure does not wait.
+        let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
+        let start = Instant::now();
+        assert!(fresh(Duration::from_secs(60)).wait_out(&pressure, never));
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        // Waits until memory falls.
+        let lift = crate::memory_pressure::under_memory_pressure(&pressure);
+        let waiter = {
+            let pressure = pressure.clone();
+            std::thread::spawn(move || fresh(Duration::from_secs(60)).wait_out(&pressure, never))
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !waiter.is_finished(),
+            "compaction went on under memory pressure"
+        );
+        lift();
+        assert!(waiter.join().unwrap());
+
+        // Goes on after the pause bound, which is one compaction's in all: a
+        // later needle under the same pressure does not pause again.
+        let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
+        let _lift = crate::memory_pressure::under_memory_pressure(&pressure);
+        let pause = fresh(Duration::from_millis(40));
+        let start = Instant::now();
+        assert!(pause.wait_out(&pressure, never));
+        assert!(start.elapsed() >= Duration::from_millis(40));
+        let start = Instant::now();
+        for _ in 0..10 {
+            assert!(pause.wait_out(&pressure, never));
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(20),
+            "a later needle paused again"
+        );
+
+        // Stops when the caller goes away.
+        let deadline = Instant::now() + Duration::from_millis(30);
+        assert!(!fresh(Duration::from_secs(60)).wait_out(&pressure, || Instant::now() >= deadline));
+
+        // A caller with a deadline shorter than twice the allowance (the
+        // master and the vacuum worker give a small volume three minutes)
+        // gets half its time left as the allowance, so the compaction goes
+        // on and can finish before the caller gives up on it.
+        let caller_deadline = Instant::now() + Duration::from_millis(400);
+        let pause = CompactionPause::new(Duration::from_secs(60), poll, Some(caller_deadline));
+        let start = Instant::now();
+        assert!(pause.wait_out(&pressure, never));
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_millis(150), "{waited:?}");
+        assert!(waited < Duration::from_millis(300), "{waited:?}");
+        assert!(
+            Instant::now() < caller_deadline,
+            "no time was left for the compaction"
+        );
+
+        // The bound holds at every pause, not only the first: a compaction
+        // that paused briefly and then copied for most of the caller's time
+        // still leaves half of what is left to the copy at its second pause.
+        let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
+        let caller_deadline = Instant::now() + Duration::from_millis(600);
+        let pause = CompactionPause::new(Duration::from_secs(60), poll, Some(caller_deadline));
+        let lift = crate::memory_pressure::under_memory_pressure(&pressure);
+        let lifter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            lift();
+        });
+        assert!(pause.wait_out(&pressure, never));
+        lifter.join().unwrap();
+        std::thread::sleep(Duration::from_millis(300)); // copying, under no pressure
+        let _lift = crate::memory_pressure::under_memory_pressure(&pressure);
+        let left = caller_deadline.saturating_duration_since(Instant::now());
+        let start = Instant::now();
+        assert!(pause.wait_out(&pressure, never));
+        let waited = start.elapsed();
+        assert!(
+            waited + Duration::from_millis(20) >= left / 2,
+            "{waited:?} of {left:?}"
+        );
+        assert!(
+            waited < left / 2 + Duration::from_millis(60),
+            "the second pause took more than half the time left: {waited:?} of {left:?}"
+        );
+        assert!(
+            Instant::now() < caller_deadline,
+            "no time was left for the compaction"
+        );
+        // That pause reached its bound under pressure that did not lift: the
+        // copy gets the rest of the time, not half of it again.
+        let start = Instant::now();
+        assert!(pause.wait_out(&pressure, never));
+        assert!(
+            start.elapsed() < Duration::from_millis(20),
+            "a pause after one that reached its bound"
+        );
+
+        // Only time spent paused counts: a compaction that copied for longer
+        // than the allowance between two pauses can still pause again.
+        let pressure = Arc::new(crate::memory_pressure::MemoryPressure::default());
+        let pause = fresh(Duration::from_millis(200));
+        let lift = crate::memory_pressure::under_memory_pressure(&pressure);
+        let lifter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            lift();
+        });
+        assert!(pause.wait_out(&pressure, never));
+        lifter.join().unwrap();
+        std::thread::sleep(Duration::from_millis(250)); // copying, under no pressure
+        let _lift = crate::memory_pressure::under_memory_pressure(&pressure);
+        let start = Instant::now();
+        assert!(pause.wait_out(&pressure, never));
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_millis(100),
+            "the copying time was charged to the allowance: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_millis(190),
+            "the first pause was not charged: {waited:?}"
+        );
+    }
+
+    /// The pause is bounded by the caller's `grpc-timeout`, as Go bounds it by
+    /// the stream context's deadline: under pressure that does not lift, a
+    /// compaction whose caller allows it 600 ms pauses for about half of that
+    /// and then completes, rather than for the 5-minute allowance.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_vacuum_compact_pause_follows_the_caller_deadline() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        {
+            let store = service.state.store.read().unwrap();
+            for i in 100..110u64 {
+                let data = format!("data-{i}");
+                let mut n = Needle {
+                    id: NeedleId(i),
+                    cookie: Cookie(i as u32),
+                    data_size: data.len() as u32,
+                    data: data.into_bytes(),
+                    ..Needle::default()
+                };
+                store
+                    .write_volume_needle(VolumeId(1), &mut n, true)
+                    .unwrap();
+            }
+        }
+        let _lift = crate::memory_pressure::under_memory_pressure(&service.state.memory_pressure);
+        let mut request = Request::new(volume_server_pb::VacuumVolumeCompactRequest {
+            volume_id: 1,
+            preallocate: 0,
+        });
+        request
+            .metadata_mut()
+            .insert("grpc-timeout", "600m".parse().unwrap());
+        let start = std::time::Instant::now();
+        let mut stream = service
+            .vacuum_volume_compact(request)
+            .await
+            .unwrap()
+            .into_inner();
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(message) = stream.next().await {
+                message.expect("the compaction must succeed");
+            }
+        })
+        .await;
+        assert!(
+            finished.is_ok(),
+            "the pause outlasted the caller's deadline"
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "the compaction did not pause: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "the compaction ran past the caller's deadline: {elapsed:?}"
+        );
+    }
+
+    /// A running compaction pauses while the container is near its memory
+    /// limit and resumes once it is not; a client that goes away during the
+    /// pause ends it, and the copy with it.
+    #[test]
+    fn test_vacuum_compact_pauses_under_memory_pressure() {
+        let write_needles = |service: &VolumeGrpcService| {
+            let store = service.state.store.read().unwrap();
+            for i in 100..110u64 {
+                let data = format!("data-{i}");
+                let mut n = Needle {
+                    id: NeedleId(i),
+                    cookie: Cookie(i as u32),
+                    data_size: data.len() as u32,
+                    data: data.into_bytes(),
+                    ..Needle::default()
+                };
+                store
+                    .write_volume_needle(VolumeId(1), &mut n, true)
+                    .unwrap();
+            }
+            store.find_volume(VolumeId(1)).unwrap().1.file_name(".cpd")
+        };
+        let pause = std::time::Duration::from_millis(300);
+
+        // Resumes when the pressure lifts.
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        write_needles(&service);
+        let lift = crate::memory_pressure::under_memory_pressure(&service.state.memory_pressure);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let state = service.state.clone();
+        let copy =
+            std::thread::spawn(move || run_vacuum_compact(&state, VolumeId(1), 0, 0, None, &tx));
+        std::thread::sleep(pause);
+        assert!(
+            !copy.is_finished(),
+            "compaction went on under memory pressure"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a paused compaction reported progress"
+        );
+        lift();
+        copy.join().unwrap();
+        let mut reports = 0;
+        while let Some(msg) = rx.blocking_recv() {
+            msg.expect("the compaction must succeed");
+            reports += 1;
+        }
+        assert!(reports > 0);
+        service
+            .state
+            .store
+            .write()
+            .unwrap()
+            .commit_compact_volume(VolumeId(1))
+            .unwrap();
+
+        // Stops when the client goes away during the pause.
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let cpd = write_needles(&service);
+        let _lift = crate::memory_pressure::under_memory_pressure(&service.state.memory_pressure);
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let state = service.state.clone();
+        let copy =
+            std::thread::spawn(move || run_vacuum_compact(&state, VolumeId(1), 0, 0, None, &tx));
+        std::thread::sleep(pause);
+        assert!(!copy.is_finished());
+        drop(rx);
+        copy.join().unwrap();
+        assert!(
+            !std::path::Path::new(&cpd).exists(),
+            "the copy ran to the end after its client disconnected"
+        );
+        let store = service.state.store.read().unwrap();
+        assert!(!store.find_volume(VolumeId(1)).unwrap().1.is_compacting());
     }
 
     // VolumeConfigure unmounts, rewrites the super block and remounts. While
@@ -18597,6 +18976,7 @@ mod tests {
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
+            memory_pressure: Default::default(),
         });
 
         VolumeGrpcService { state }
