@@ -19,7 +19,7 @@ func (h *Handler) handleProduce(ctx context.Context, correlationID uint32, apiVe
 
 	// Version-specific handling
 	switch apiVersion {
-	case 3, 4, 5, 6, 7:
+	case 0, 1, 2, 3, 4, 5, 6, 7:
 		return h.handleProduceV2Plus(ctx, correlationID, apiVersion, requestBody)
 	default:
 		return nil, fmt.Errorf("produce version %d not implemented yet", apiVersion)
@@ -426,7 +426,7 @@ func decodeVarint(data []byte) (int64, int) {
 	return 0, 0 // incomplete varint
 }
 
-// handleProduceV2Plus handles Produce API v2-v7 (Kafka 0.11+)
+// handleProduceV2Plus handles Produce API v0-v7 and stores records from v3+ (Kafka 0.11+)
 func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
 
 	// For now, use simplified parsing similar to v0/v1 but handle v2+ response format
@@ -549,13 +549,14 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 			var baseOffset int64 = 0
 			currentTime := time.Now().UnixMilli()
 
+			// v0-v2 carry legacy message sets (magic 0/1), which Kafka 4.0 refuses too.
 			// Check if topic exists, auto-creating if needed. ensureTopicExists
 			// tolerates a transient TopicExists false-negative for a topic that
 			// already exists, which otherwise surfaces as a spurious
 			// UNKNOWN_TOPIC_OR_PARTITION right after the topic was created.
-			topicExists := h.ensureTopicExists(topicName, h.GetDefaultPartitions())
-
-			if !topicExists {
+			if apiVersion < 3 {
+				errorCode = uint16(ErrorCodeUnsupportedVersion)
+			} else if !h.ensureTopicExists(topicName, h.GetDefaultPartitions()) {
 				errorCode = 3 // UNKNOWN_TOPIC_OR_PARTITION
 			} else {
 				// Process the record set (lenient parsing)
