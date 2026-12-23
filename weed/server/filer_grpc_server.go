@@ -1928,16 +1928,8 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 			return nil, err
 		}
 	} else if fs.ownerKeepsOwnStore(key) {
-		// A delete or replacement acknowledged here may not have reached the
-		// owner yet: the conditions must hold on this filer's copy too.
-		if conditions {
-			entry, findErr := fs.filer.FindEntry(ctx, fullpath)
-			if refused := appendConditionRefusal(req, fullpath, entry, findErr); refused != nil {
-				return nil, refused.st.Err()
-			}
-			if findErr != nil && findErr != filer_pb.ErrNotFound {
-				return nil, appendOutcomeUnknown(req, findErr)
-			}
+		if err := fs.checkAppendConditionsHere(ctx, req, fullpath); err != nil {
+			return nil, err
 		}
 		if resp, handled, err := fs.forwardAppendToEntry(ctx, req, key); handled {
 			return resp, err
@@ -1945,6 +1937,9 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 	resp, err := fs.appendToEntry(ctx, req, key)
 	if filer_pb.IsNotWriteOwner(err) && !moved {
+		if err := fs.checkAppendConditionsHere(ctx, req, fullpath); err != nil {
+			return nil, err
+		}
 		if ownerResp, handled, forwardErr := fs.forwardAppendToEntry(ctx, req, key); handled {
 			return ownerResp, forwardErr
 		}
@@ -1962,6 +1957,23 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		return nil, appendOutcomeUnknown(req, err)
 	}
 	return resp, err
+}
+
+// checkAppendConditionsHere checks an append's conditions on this filer's copy
+// before it goes to an owner on another store: a delete or replacement
+// acknowledged here may not have reached the owner yet.
+func (fs *FilerServer) checkAppendConditionsHere(ctx context.Context, req *filer_pb.AppendToEntryRequest, fullpath util.FullPath) error {
+	if !req.GetMustExist() && req.GetExpectedInode() == 0 {
+		return nil
+	}
+	entry, findErr := fs.filer.FindEntry(ctx, fullpath)
+	if refused := appendConditionRefusal(req, fullpath, entry, findErr); refused != nil {
+		return refused.st.Err()
+	}
+	if findErr != nil && findErr != filer_pb.ErrNotFound {
+		return appendOutcomeUnknown(req, findErr)
+	}
+	return nil
 }
 
 // appendOutcomeUnknown reports an error of a conditional append that carries a

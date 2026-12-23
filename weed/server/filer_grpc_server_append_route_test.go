@@ -233,3 +233,38 @@ func TestAppendToEntryFollowsOwnerThatMovedDuringLockWait(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got.GetChunks(), 1)
 }
+
+// An append that finds after its lock wait that the entry moved to a filer on
+// another store still answers to a replacement this filer acknowledged, which
+// the new owner may not have replayed yet.
+func TestAppendToEntryMovedDuringLockWaitChecksThisCopy(t *testing.T) {
+	c := newTwoFilers(t)
+	storeB := separateStores(c)
+	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA})
+	setRing(c.fsB, 0, []pb.ServerAddress{c.addrA, c.addrB})
+	p := c.keyOwnedBy(t, c.addrA, c.addrB)
+	ctx := context.Background()
+	require.NoError(t, c.store.InsertEntry(ctx, newFileEntry(string(p), 8)))
+	require.NoError(t, storeB.InsertEntry(ctx, newFileEntry(string(p), 7)))
+	dir, name := p.DirAndName()
+
+	unlock, _ := c.fsA.lockEntryWrite("test", p)
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.fsA.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name,
+			Chunks: []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}}, MustExist: true, ExpectedInode: 7})
+		done <- err
+	}()
+	require.Eventually(t, func() bool {
+		owner, _, err := c.fsA.filer.Dlm.FindLockOwner(string(p))
+		return err == nil && owner != ""
+	}, 5*time.Second, 5*time.Millisecond, "the append never took the cluster lock")
+	c.fsA.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{c.addrA, c.addrB}, 2)
+	unlock()
+
+	err := <-done
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	got, err := storeB.FindEntry(ctx, p)
+	require.NoError(t, err)
+	require.Empty(t, got.GetChunks(), "B appended to the file A replaced")
+}
