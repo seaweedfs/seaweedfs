@@ -1236,8 +1236,8 @@ func TestAttributeChangeAnsweredAfterPeerReplacedTheName(t *testing.T) {
 			if mode := fh.GetEntry().GetEntry().Attributes.FileMode & 0o777; mode != 0o600 {
 				t.Fatalf("the other file took mode %o", mode)
 			}
-			if mode := changed.GetEntry().GetEntry().Attributes.FileMode & 0o777; tc.written && mode != 0o640 {
-				t.Fatalf("the changed file would be stored with mode %o", mode)
+			if mode := changed.GetEntry().GetEntry().Attributes.FileMode & 0o777; mode != 0o640 {
+				t.Fatalf("the changed file holds mode %o", mode)
 			}
 			if cached, _, err := wfs.metaCache.FindEntry(context.Background(), "/tmp"); err != nil || len(cached.GetChunks()) != 2 || cached.Attr.Mode&0o777 != 0o600 {
 				t.Fatalf("the cache has at /tmp %+v, %v; want the other file", cached, err)

@@ -80,18 +80,15 @@ func (wfs *WFS) applySavedEntry(path util.FullPath, inode uint64, entry *filer_p
 	// fence out the events carrying what it lacks. A no-change update
 	// returns no event but still carries the log position it confirmed.
 	ackVersion := ackVersionTsNs(resp)
-	// A peer's rename may have given path to another file meanwhile, which
-	// the cache has there now: the answer is for neither.
-	now, found := wfs.inodeToPath.GetInode(path)
-	if found && inode != 0 && now != inode {
-		return
+	if fh, fhFound := wfs.fhMap.FindFileHandle(inode); inode != 0 && fhFound {
+		ackedEntry := proto.Clone(entry).(*filer_pb.Entry)
+		wfs.mapPbIdFromFilerToLocal(ackedEntry)
+		fh.installAckedEntry(ackedEntry, ackVersion, resp.GetLogSignature())
 	}
-	if found && now == inode {
-		if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound {
-			ackedEntry := proto.Clone(entry).(*filer_pb.Entry)
-			wfs.mapPbIdFromFilerToLocal(ackedEntry)
-			fh.installAckedEntry(ackedEntry, ackVersion, resp.GetLogSignature())
-		}
+	// A peer's rename may have given path to another file meanwhile, which
+	// the cache has there now.
+	if now, found := wfs.inodeToPath.GetInode(path); found && inode != 0 && now != inode {
+		return
 	}
 
 	event := resp.GetMetadataEvent()
