@@ -257,7 +257,7 @@ func (s3a *S3ApiServer) setBucketPolicy(bucket string, policyDoc *policy_engine.
 		return fmt.Errorf("failed to serialize policy: %v", err)
 	}
 
-	return s3a.updateBucketEntry(bucket, func(entry *filer_pb.Entry) error {
+	return s3a.updateBucketEntry(context.Background(), bucket, func(entry *filer_pb.Entry) error {
 		if storedPublicAccessBlock(bucket, entry.Extended).blocksPublicPolicy() && isPublicPolicy(policyDoc) {
 			return errPublicPolicyBlocked
 		}
@@ -271,7 +271,7 @@ func (s3a *S3ApiServer) setBucketPolicy(bucket string, policyDoc *policy_engine.
 
 // deleteBucketPolicy removes a bucket policy from filer metadata
 func (s3a *S3ApiServer) deleteBucketPolicy(bucket string) error {
-	return s3a.updateBucketEntry(bucket, func(entry *filer_pb.Entry) error {
+	return s3a.updateBucketEntry(context.Background(), bucket, func(entry *filer_pb.Entry) error {
 		delete(entry.Extended, BUCKET_POLICY_METADATA_KEY)
 		return nil
 	})

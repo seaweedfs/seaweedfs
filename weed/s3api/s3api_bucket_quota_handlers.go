@@ -108,10 +108,7 @@ func (s3a *S3ApiServer) PutBucketQuotaHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	// The request stays revocable until each write is sent.
-	err = s3a.updateBucketEntry(bucket, func(entry *filer_pb.Entry) error {
-		if err := r.Context().Err(); err != nil {
-			return err
-		}
+	err = s3a.updateBucketEntry(r.Context(), bucket, func(entry *filer_pb.Entry) error {
 		entry.Quota = quota
 		return nil
 	})

@@ -264,3 +264,19 @@ func TestPutBucketQuotaStoresNothingOnceAborted(t *testing.T) {
 	}, s3a.iam.lookupByIdentityName("bob"), s3_constants.ACTION_PUT_BUCKET_QUOTA, s3a.iam.inFlightGeneration())(httptest.NewRecorder(), r)
 	require.Zero(t, filerImpl.entries[key].Quota, "an aborted request must not store its quota")
 }
+
+func TestPutBucketQuotaStopsFailoverOnceAborted(t *testing.T) {
+	const bucket, key = "quota-failover", "/buckets/quota-failover"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{key: {Name: bucket, IsDirectory: true}},
+		beforeUpdate: cancel, updateErr: status.Error(codes.Unavailable, "connection reset"), updateFailKey: key}
+	second := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{key: {Name: bucket, IsDirectory: true}}}
+	s3a := newPutTestServer(t, startFakeFiler(t, first), startFakeFiler(t, second))
+
+	r := httptest.NewRequest(http.MethodPut, "/"+bucket, strings.NewReader(`{"quota_size":1,"quota_unit":"MB","quota_enabled":true}`))
+	s3a.PutBucketQuotaHandler(httptest.NewRecorder(), mux.SetURLVars(r.WithContext(ctx), map[string]string{"bucket": bucket}))
+	require.Len(t, first.updateConds, 1)
+	require.Empty(t, second.updateConds, "an aborted request must not retry its write on another filer")
+	require.Zero(t, second.entries[key].Quota)
+}
