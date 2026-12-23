@@ -582,10 +582,9 @@ mod tests {
             small_block_size: block_size as usize,
         })
         .unwrap();
-        assert_eq!(
-            std::fs::read(out.path().join("1.dat")).unwrap()[..original_dat_size as usize],
-            original_dat[..original_dat_size as usize]
-        );
+        let decoded = std::fs::read(out.path().join("1.dat")).unwrap();
+        assert_eq!(decoded.len(), original_dat_size as usize);
+        assert_eq!(decoded, original_dat[..original_dat_size as usize]);
 
         // Atomic publish must rename the temp files away, never leaving them behind.
         assert!(!std::path::Path::new(&format!("{}/1.dat.tmp", dir)).exists());
