@@ -194,7 +194,11 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		s3a.extractZipObject(w, r, bucket, object, dataReader)
 		return
 	}
-	r = withPutChunkTimeout(r)
+	// The mount publishes through this handler too, and sends its POST once: a
+	// SlowDown would fail the application's write instead of costing a retry.
+	if mountSSES3Collection(r.Context()) == "" {
+		r = withPutChunkTimeout(r)
+	}
 
 	objectContentType := r.Header.Get("Content-Type")
 	var eventETag, eventVersionID string
@@ -2129,7 +2133,8 @@ const s3AssignVolumeTimeout = 30 * time.Second
 // Only PutObject and UploadPart set it (withPutChunkTimeout): their clients
 // stream the body, wait for the headers and retry SlowDown. The other writes
 // through putToFiler keep no chunk bound: a form POST mostly answers a
-// browser, which does not retry SlowDown; an archive extraction answers once
+// browser, which does not retry SlowDown; a mount's SSE-S3 publication is sent
+// once and never replayed; an archive extraction answers once
 // for all its members and cannot retry one of them; a streamed UploadPartCopy
 // reads its bytes from the cluster and answers under the copy keep-alive
 // unless it returns SSE headers.

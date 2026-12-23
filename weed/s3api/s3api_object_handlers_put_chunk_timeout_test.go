@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
@@ -56,6 +57,15 @@ func TestPutChunkTimeoutBoundsOnlyPutObjectAndUploadPart(t *testing.T) {
 			if rr.Code != http.StatusOK {
 				t.Fatalf("UploadPart: %d %s", rr.Code, rr.Body.String())
 			}
+			return f
+		}},
+		{"mount POST", false, func(t *testing.T) *ambiguousPutFiler {
+			s3a, f := newMultipartInitiateSSETestServer(t, nil)
+			r := objectPut(http.MethodPost, "http://s3/b/dir/o", "object body")
+			r = r.WithContext(context.WithValue(r.Context(), mountSSES3CollectionKey{}, "c"))
+			// The assign is what counts here; the fake filer names no collection,
+			// so the write is refused after it.
+			s3a.PutObjectHandler(httptest.NewRecorder(), r)
 			return f
 		}},
 		{"archive extraction", false, func(t *testing.T) *ambiguousPutFiler {
