@@ -40,11 +40,14 @@ const RetryAfterSeconds = "2"
 // between admitting and refusing on every sample.
 const hysteresisPercent = 10
 
-const sampleInterval = 500 * time.Millisecond
+// sampleInterval bounds how long requests are admitted on an old reading. When
+// refusals end, everything that waited comes in at once, and a busy server can
+// take in hundreds of MiB in half a second.
+const sampleInterval = 100 * time.Millisecond
 
 // reclaimEverySamples spaces the forced garbage collections: at most one per
 // this many samples (2 s) while usage is at the refuse mark or refusals are on.
-const reclaimEverySamples = 4
+const reclaimEverySamples = 20
 
 // ErrNoLimit means there is nothing to measure against: no cgroup v2, or a
 // cgroup without a memory limit.
