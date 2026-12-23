@@ -216,6 +216,33 @@ func TestPeerRenameOfAHardLinkOntoANameOpenedSince(t *testing.T) {
 	}
 }
 
+// An open by the old name read it before a peer's rename over the open
+// /dir/file took it away, and made its handle once the rename's event had
+// looked for one. That handle follows the file to its new name.
+func TestPeerRenameOntoANameOpenedSinceMovesASourceOpenedMeanwhile(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	renamed := &filer_pb.FuseAttributes{Inode: 43, Crtime: 2}
+	target := wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 42, true)
+	targetFh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, target, &filer_pb.Entry{Name: "file", Attributes: proto.Clone(renamed).(*filer_pb.FuseAttributes)}, 0, 0)
+	targetFh.RememberPath("/dir/file")
+	source := wfs.inodeToPath.Lookup("/dir/other", 2, false, false, 43, true)
+	rename := meta_cache.EntryInvalidation{Path: "/dir/other", RenamedTo: "/dir/file", Inode: 43, Crtime: 2, TsNs: 1500}
+	if !wfs.holdsFileAt(rename.RenamedTo, rename) {
+		t.Fatal("the handle at /dir/file does not hold the renamed file")
+	}
+	sourceFh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: proto.Clone(renamed).(*filer_pb.FuseAttributes)}, 0, 0)
+	sourceFh.RememberPath("/dir/other")
+	if !wfs.dropVacatedName(rename, 0) {
+		t.Fatal("the vacated /dir/other was not dropped")
+	}
+	if got := sourceFh.FullPath(); got != "/dir/file" {
+		t.Fatalf("the handle opened by the old name publishes at %q, want /dir/file", got)
+	}
+	if got := targetFh.FullPath(); got != "/dir/file" {
+		t.Fatalf("the handle at the new name publishes at %q, want /dir/file", got)
+	}
+}
+
 // This mount renamed /dir/other over /dir/file, the new name was opened, and a
 // later file was created at /dir/other before the rename's own event: that
 // file keeps its inode.

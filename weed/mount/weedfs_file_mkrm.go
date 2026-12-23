@@ -817,6 +817,27 @@ func (wfs *WFS) holdsFileAt(path util.FullPath, event meta_cache.EntryInvalidati
 	return open && fh.holdsFileOf(event)
 }
 
+// dropVacatedName takes a rename's old name off its inode, if that may be the
+// renamed file: fileInode, when nonzero, is the one the rename moved. An open
+// that read the name before it went has a handle on the file by now, which
+// then follows it to the new name.
+func (wfs *WFS) dropVacatedName(rename meta_cache.EntryInvalidation, fileInode uint64) bool {
+	inode, found := wfs.inodeToPath.GetInode(rename.Path)
+	if !found || (fileInode != 0 && inode != fileInode) || !wfs.inodeToPath.RemovePathOf(inode, rename.Path) {
+		return false
+	}
+	if fh, open := wfs.fhMap.FindFileHandle(inode); open {
+		fhActiveLock := wfs.fhLockTable.AcquireLock("dropVacatedName", fh.fh, util.ExclusiveLock)
+		fh.entryLock.Lock()
+		if fh.holdsFileOf(rename) {
+			wfs.followRename(fh, rename.RenamedTo, rename.TsNs)
+		}
+		fh.entryLock.Unlock()
+		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	}
+	return true
+}
+
 // dropNameLease gives up the distributed lock of a handle whose name is gone,
 // as a rename over it does: the handle never publishes there again. An SSE-S3
 // create of a new file at the name waits for that lock while it holds the path
