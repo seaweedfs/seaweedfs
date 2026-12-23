@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"syscall"
@@ -43,7 +44,7 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 	defer cancel()
 	dir, name := path.DirAndName()
 	base.Name = name // an open file's entry may have another of its names
-	inode := base.GetAttributes().GetInode()
+	inode, linkId := base.GetAttributes().GetInode(), base.HardLinkId
 	node, _ := wfs.inodeToPath.GetInode(path)
 	localUid, localGid := base.GetAttributes().GetUid(), base.GetAttributes().GetGid()
 	// The snapshot has local ids only. Where the id mapping is not one-to-one
@@ -62,7 +63,8 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 			base = entry
 			filerUid, filerGid = base.GetAttributes().GetUid(), base.GetAttributes().GetGid()
 			wfs.mapPbIdFromFilerToLocal(base)
-			if inode != 0 && base.GetAttributes().GetInode() != inode {
+			// A file without an inode number is told by its link id, if it has one.
+			if inode != 0 && base.GetAttributes().GetInode() != inode || len(linkId) > 0 && !bytes.Equal(base.HardLinkId, linkId) {
 				return nil, fuse.Status(syscall.ESTALE)
 			}
 		}
