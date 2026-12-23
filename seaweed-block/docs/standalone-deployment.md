@@ -459,9 +459,11 @@ master to answer and name the same leader. Only that leader's list decides:
 it must contain the configured filer, alone or with others on its store, and
 the selected master must confirm its leadership again after listing. A
 follower's empty list is not evidence for or against admission. A leader
-listing a filer that does not share the configured one's store refuses at once.
-Missing master answers, disagreement about the leader, or a leader list without
-the configured filer retry every second within 60 s, then refuse.
+listing a filer that does not share the configured one's store refuses at once,
+and a configured filer that does not report such a store (SeaweedFS 4.59 and
+older) shares it with none. Missing master answers, disagreement about the
+leader, an empty leader list, or a list of filers on the configured one's store
+that does not have it yet retry every second within 60 s, then refuse.
 The check does not detect a second filer started within about 15 seconds
 before the volume, or at any time after it starts, because the leader's
 registration list can lag: do not add filers to the group while volumes run.
