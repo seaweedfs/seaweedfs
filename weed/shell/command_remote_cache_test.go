@@ -359,8 +359,8 @@ func TestRemoteCacheOfABucketRootTheFilerDoesNotKnow(t *testing.T) {
 	}
 }
 
-// A stat that fails for another reason than a missing object is reported, not
-// taken for a directory. A remote that tells a directory from a file is listed.
+// A stat that fails for another reason than a missing object is reported when
+// a listing finds nothing either. A directory that lists is synced.
 func TestRemoteCacheOfAPathWhoseStatFails(t *testing.T) {
 	for _, tc := range []struct {
 		statErr error
@@ -369,6 +369,7 @@ func TestRemoteCacheOfAPathWhoseStatFails(t *testing.T) {
 		wantErr bool
 	}{
 		{errors.New("access denied"), map[string]string{"/f": "v1"}, "/mnt/f", true},
+		{errors.New("access denied"), map[string]string{"/new/f": "v1"}, "/mnt/new", false},
 		{fmt.Errorf("stat yandex /new: %w", yandex.ErrDirectory), map[string]string{"/new/f": "v1"}, "/mnt/new", false},
 	} {
 		for _, dryRun := range []bool{true, false} {
