@@ -497,7 +497,8 @@ func (s *answerLostFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEnt
 }
 
 // A link of a file stored here whose source update was stored but not
-// answered counts the new name once, and keeps a peer's change of the file.
+// answered counts the new name once, whichever send it was, and keeps a
+// peer's change of the file.
 func TestLinkWhoseSourceUpdateAnswerWasLost(t *testing.T) {
 	chmod := func(entry *filer_pb.Entry) {
 		entry.Attributes.FileMode, entry.Attributes.Ctime = 0o640, entry.Attributes.Ctime+1
@@ -512,6 +513,16 @@ func TestLinkWhoseSourceUpdateAnswerWasLost(t *testing.T) {
 		{"first send, then a peer's chmod", func(fake *answerLostFiler, _ uint64) {
 			fake.afterLoss = func() { chmod(fake.blobs[string(fake.records["tmp"].HardLinkId)]) }
 		}, 0o640, []string{"tmp", "final"}},
+		{"send after a peer's chmod", func(fake *answerLostFiler, _ uint64) {
+			fake.beforeUpdate = func() { chmod(fake.records["tmp"]) }
+		}, 0o640, []string{"tmp", "final"}},
+		{"send after a peer's link and chmod", func(fake *answerLostFiler, _ uint64) {
+			stored := fake.resolve("tmp")
+			stored.HardLinkId, stored.HardLinkCounter = filer.NewHardLinkId(), 2
+			fake.store(stored)
+			fake.records["peer"] = &filer_pb.Entry{Name: "peer", HardLinkId: stored.HardLinkId}
+			fake.beforeUpdate = func() { chmod(fake.blobs[string(stored.HardLinkId)]) }
+		}, 0o640, []string{"tmp", "peer", "final"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
