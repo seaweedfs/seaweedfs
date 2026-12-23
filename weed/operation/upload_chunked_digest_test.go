@@ -99,13 +99,18 @@ func TestUploadChunksReuseBodyMd5(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		first := md5.Sum(payload[:min(c.size, 1024)])
-		want := base64.StdEncoding.EncodeToString(first[:])
-		if c.reuse {
-			want = base64.StdEncoding.EncodeToString(bodyMd5)
+		var want []string
+		for offset := 0; offset < c.size; offset += 1024 {
+			sum := md5.Sum(payload[offset:min(offset+1024, c.size)])
+			want = append(want, base64.StdEncoding.EncodeToString(sum[:]))
 		}
-		if !slices.Contains(md5s, want) {
-			t.Errorf("size %d: chunk Md5s %v, want one of %s", c.size, md5s, want)
+		if c.reuse {
+			want = []string{base64.StdEncoding.EncodeToString(bodyMd5)}
+		}
+		slices.Sort(md5s)
+		slices.Sort(want)
+		if !slices.Equal(md5s, want) {
+			t.Errorf("size %d: chunk Md5s %v, want %v", c.size, md5s, want)
 		}
 	}
 }
