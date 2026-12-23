@@ -366,13 +366,18 @@ func (i *InodeToPath) InodeForListing(path util.FullPath, unixTime int64, possib
 	return path.AsInode(unixTime)
 }
 
-func (i *InodeToPath) AllocateInode(path util.FullPath, unixTime int64) uint64 {
+// AllocateInode picks the inode number of a file about to be created at path.
+// It is stored with the file, and mounts tell files apart by it, so createdNs
+// is the time in nanoseconds: a number that came from the second would be given
+// again to a file created at the path within that second, on another mount or
+// once this one no longer holds the first.
+func (i *InodeToPath) AllocateInode(path util.FullPath, createdNs int64) uint64 {
 	if path == "/" {
 		return 1
 	}
 	i.Lock()
 	defer i.Unlock()
-	inode := path.AsInode(unixTime)
+	inode := path.AsInode(createdNs)
 	for _, found := i.inode2path[inode]; found; inode++ {
 		_, found = i.inode2path[inode+1]
 	}

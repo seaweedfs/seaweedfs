@@ -313,11 +313,11 @@ func (wfs *WFS) renameOutcome(ctx context.Context, request *filer_pb.StreamRenam
 // sameRenamedFile reports whether moved, found at a rename's destination, is
 // the file source was. A rename keeps an entry's attributes whole. The stored
 // inode and creation time tell the file apart from one put there by anyone
-// else, but for one created at the same path in the same second, which gets
-// the same two; its own write time, to the nanosecond, and size tell that one
-// apart. A symlink is stamped to the second only, so its target does. A
-// destination written since the move fails the test as well, and the rename
-// keeps its failure. An entry stored without an inode proves nothing:
+// else, but for one an earlier mount created at the same path in the same
+// second, which got the same two; its own write time, to the nanosecond, and
+// size tell that one apart. A symlink is stamped to the second only, so its
+// target does. A destination written since the move fails the test as well, and
+// the rename keeps its failure. An entry stored without an inode proves nothing:
 // its creation time has one-second steps, and small files of one job, empty
 // markers above all, share their content.
 func sameRenamedFile(source, moved *filer_pb.Entry) bool {

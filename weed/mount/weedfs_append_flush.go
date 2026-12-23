@@ -40,10 +40,10 @@ import (
 // The append names the file it extends (must_exist, and the inode the handle
 // read): a file deleted, or deleted and created again, while open for append
 // is not written to; the flush is EIO and the handle keeps its bytes. The
-// inode is not a full identity: a mount gives a new file hash(path) + 37 x
-// the creation second (util.FullPath.AsInode), so a file created again at the
-// name within the same second as the first, by a mount that no longer holds
-// the old number, gets the same inode and takes the record.
+// inode is not a full identity: the filer gives a file created without one, as
+// earlier mounts gave theirs, hash(path) + 37 x the creation second
+// (util.FullPath.AsInode), so a file created again that way at the name within
+// the same second as the first gets the same inode and takes the record.
 //
 // The condition this rests on: one filer. AppendToEntry's own store write is
 // not conditional, so across filers a lapse of its cluster lock still goes
