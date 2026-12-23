@@ -132,16 +132,10 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Authoritative existence check before touching storage: a registered view
-	// short-circuits with its stored definition (idempotent CreateView) so we
-	// never overwrite the persisted metadata of an existing view.
-	if existsResp, existsErr := s.getView(r, namespace, req.Name); existsErr == nil {
-		result, buildErr := s.buildViewResponse(r, existsResp, bucketName, namespace, req.Name)
-		if buildErr != nil {
-			writeError(w, http.StatusInternalServerError, "InternalServerError", buildErr.Error())
-			return
-		}
-		writeLoadResult(w, http.StatusOK, result)
+	// Authoritative existence check before touching storage, so we never
+	// overwrite the persisted metadata of an existing view.
+	if _, existsErr := s.getView(r, namespace, req.Name); existsErr == nil {
+		writeViewAlreadyExists(w, namespace, req.Name)
 		return
 	} else if !isViewNotFound(existsErr) {
 		glog.V(1).Infof("Iceberg: CreateView existence check failed for %s.%s: %v", flattenNamespacePath(namespace), req.Name, existsErr)
@@ -214,19 +208,9 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if createResp.MetadataLocation != metadataLocation {
-		// Another create registered the name first; answer with its view.
+		// Another create registered the name first.
 		discardStaged()
-		existsResp, existsErr := s.getView(r, namespace, req.Name)
-		if existsErr != nil {
-			writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("View already exists: %s", req.Name))
-			return
-		}
-		result, buildErr := s.buildViewResponse(r, existsResp, bucketName, namespace, req.Name)
-		if buildErr != nil {
-			writeError(w, http.StatusInternalServerError, "InternalServerError", buildErr.Error())
-			return
-		}
-		writeLoadResult(w, http.StatusOK, result)
+		writeViewAlreadyExists(w, namespace, req.Name)
 		return
 	}
 
@@ -405,6 +389,13 @@ func isViewNotFound(err error) bool {
 		}
 	}
 	return strings.Contains(strings.ToLower(err.Error()), "not found")
+}
+
+// writeViewAlreadyExists answers a create for a name that holds a view with the
+// REST spec's 409, as for tables: a client given the stored definition with 200
+// takes it for the one it sent.
+func writeViewAlreadyExists(w http.ResponseWriter, namespace []string, viewName string) {
+	writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("View already exists: %s.%s", strings.Join(namespace, "."), viewName))
 }
 
 func isViewAlreadyExists(err error) bool {
