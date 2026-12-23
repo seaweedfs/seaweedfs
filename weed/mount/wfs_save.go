@@ -21,6 +21,7 @@ import (
 func (wfs *WFS) saveEntry(path util.FullPath, entry *filer_pb.Entry, bestEffort bool) (code fuse.Status) {
 
 	parentDir, _ := path.DirAndName()
+	inode, _ := wfs.inodeToPath.GetInode(path)
 
 	wfs.mapPbIdFromLocalToFiler(entry)
 	defer wfs.mapPbIdFromFilerToLocal(entry)
@@ -65,12 +66,13 @@ func (wfs *WFS) saveEntry(path util.FullPath, entry *filer_pb.Entry, bestEffort 
 		return fuseStatus
 	}
 
-	wfs.applySavedEntry(path, entry, resp)
+	wfs.applySavedEntry(path, inode, entry, resp)
 	return fuse.OK
 }
 
 // applySavedEntry publishes an acknowledged entry with filer-side uid/gid.
-func (wfs *WFS) applySavedEntry(path util.FullPath, entry *filer_pb.Entry, resp *filer_pb.UpdateEntryResponse) {
+// inode is the node path named when the entry was sent.
+func (wfs *WFS) applySavedEntry(path util.FullPath, inode uint64, entry *filer_pb.Entry, resp *filer_pb.UpdateEntryResponse) {
 	parentDir, _ := path.DirAndName()
 	// The mutation is acknowledged; bring any open handle for this path up
 	// to the acknowledged state — a handle opened while this save was in
@@ -78,9 +80,9 @@ func (wfs *WFS) applySavedEntry(path util.FullPath, entry *filer_pb.Entry, resp 
 	// fence out the events carrying what it lacks. A no-change update
 	// returns no event but still carries the log position it confirmed.
 	ackVersion := ackVersionTsNs(resp)
-	if inode, found := wfs.inodeToPath.GetInode(path); found {
-		// A peer's rename may have given path to another open file meanwhile.
-		if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound && fh.mayHoldEntry(entry) {
+	// A peer's rename may have given path to another open file meanwhile.
+	if now, found := wfs.inodeToPath.GetInode(path); found && now == inode {
+		if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound {
 			ackedEntry := proto.Clone(entry).(*filer_pb.Entry)
 			wfs.mapPbIdFromFilerToLocal(ackedEntry)
 			fh.installAckedEntry(ackedEntry, ackVersion, resp.GetLogSignature())

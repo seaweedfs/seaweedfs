@@ -44,6 +44,7 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 	dir, name := path.DirAndName()
 	base.Name = name // an open file's entry may have another of its names
 	inode := base.GetAttributes().GetInode()
+	node, _ := wfs.inodeToPath.GetInode(path)
 	localUid, localGid := base.GetAttributes().GetUid(), base.GetAttributes().GetGid()
 	// The snapshot has local ids only. Where the id mapping is not one-to-one
 	// the filer ids derived from them can miss; the re-read supplies the real ones.
@@ -101,7 +102,7 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 		if err != nil {
 			return nil, grpcErrorToFuseStatus(err)
 		}
-		wfs.applySavedEntry(path, next, resp)
+		wfs.applySavedEntry(path, node, next, resp)
 		restoreNext()
 		committed := next.CommitTsNs
 		if stored := resp.GetMetadataEvent().GetEventNotification().GetNewEntry(); stored != nil {
