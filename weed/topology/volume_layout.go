@@ -725,6 +725,12 @@ func (vl *VolumeLayout) dropIfEmpty() bool {
 	return true
 }
 
+func (vl *VolumeLayout) isDropped() bool {
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+	return vl.dropped
+}
+
 func (vl *VolumeLayout) ListVids() (vids []needle.VolumeId) {
 	vl.accessLock.RLock()
 	defer vl.accessLock.RUnlock()

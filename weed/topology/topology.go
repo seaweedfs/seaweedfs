@@ -1005,6 +1005,10 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	}
 	nextFileId, err := t.nextFileId(requestedCount)
 	if err != nil {
+		if found && option.collection == nil && volumeLayout.isDropped() {
+			// the picked volume left, and the layout with it, while the ids were recorded
+			option.collection, option.deletesSeen = c, deletes
+		}
 		return "", 0, nil, shouldGrow, fmt.Errorf("record file ids as handed out: %w", err)
 	}
 	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {
