@@ -169,6 +169,37 @@ func TestGenProcessFunctionRenameCreatesThenDeletes(t *testing.T) {
 	}
 }
 
+func TestGenProcessFunctionRemoteOnlyRenameKeepsOldBackup(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "old")
+	if err := os.WriteFile(old, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dst := &localsink.LocalSink{Dir: dir}
+	process := genProcessFunction("/src", dir, nil, nil, nil, nil, dst, true, false)
+	err := process(&filer_pb.SubscribeMetadataResponse{
+		Directory: "/src",
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: "old"},
+			NewEntry: &filer_pb.Entry{
+				Name:        "new",
+				Attributes:  &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 4},
+				RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4},
+			},
+			NewParentPath: "/src",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(old); err != nil || string(got) != "keep" {
+		t.Fatalf("old backup = %q, %v, want keep", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "new")); !os.IsNotExist(err) {
+		t.Fatalf("expected no placeholder at new name, got %v", err)
+	}
+}
+
 type guardedRenameSink struct {
 	recordingSyncSink
 	sourcePath util.FullPath

@@ -192,6 +192,43 @@ func TestReplicateRenameWithoutMoverUsesCreateThenDelete(t *testing.T) {
 	}
 }
 
+func TestReplicateRemoteOnlyRenameKeepsOldBackup(t *testing.T) {
+	s := &recordingSink{name: "s3", sinkToDirectory: "/dest"}
+	r := &Replicator{sink: s, source: &source.FilerSource{Dir: "/source"}}
+	event := &filer_pb.EventNotification{
+		OldEntry:      &filer_pb.Entry{Name: "old"},
+		NewEntry:      &filer_pb.Entry{Name: "new", RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4}},
+		NewParentPath: "/source",
+	}
+	if err := r.Replicate(t.Context(), "/source/old", event); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.ordered) != 0 {
+		t.Fatalf("uncached rename called %v, want no writes or deletes", s.ordered)
+	}
+
+	// A native move can relocate the remote metadata without the bytes.
+	mover := &movingSink{recordingSink: s}
+	r.sink = mover
+	if err := r.Replicate(t.Context(), "/source/old", event); err != nil {
+		t.Fatal(err)
+	}
+	if !equalStrings(s.ordered, []string{"move"}) {
+		t.Fatalf("native rename called %v, want move", s.ordered)
+	}
+
+	// Once the bytes are cached, a copy-based sink can publish the new name.
+	r.sink = s
+	s.ordered = nil
+	event.NewEntry.Chunks = []*filer_pb.FileChunk{{FileId: "1,aa", Size: 4}}
+	if err := r.Replicate(t.Context(), "/source/old", event); err != nil {
+		t.Fatal(err)
+	}
+	if !equalStrings(s.ordered, []string{"create", "delete"}) {
+		t.Fatalf("cached rename called %v, want create then delete", s.ordered)
+	}
+}
+
 // A sink with a native move (the filer) relocates a rename via MoveEntry — never
 // create-then-delete, so a failed copy can't delete the only valid destination.
 func TestReplicateRenameUsesMoveEntryWhenSupported(t *testing.T) {
