@@ -544,18 +544,50 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			return newStatus
 		}
 	}
+	// Replacing a hard link lowers its count, as Unlink does: take the same
+	// lock, and the count again under it. A name that holds another hard link
+	// by then takes that one's lock, a few times at most: a name that keeps
+	// changing goes on without it, and its count is then not known.
+	firstEntry, linkLocked := newEntry, false
+	for pass := 0; pass < 3 && len(newEntry.GetHardLinkId()) > 0; pass++ {
+		hlKey := string(newEntry.HardLinkId)
+		lock := wfs.hardLinkLockTable.AcquireLock("rename", hlKey, util.ExclusiveLock)
+		fresh, _, freshCode := wfs.maybeLoadEntry(ctx, newPath)
+		if freshCode != fuse.OK && freshCode != fuse.ENOENT {
+			wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
+			return freshCode
+		}
+		if freshCode == fuse.ENOENT {
+			fresh = nil
+		}
+		if string(fresh.GetHardLinkId()) == hlKey {
+			defer wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
+			newEntry = fresh
+			linkLocked = true
+			break
+		}
+		wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
+		newEntry = fresh
+	}
 
-	// POSIX: enforce sticky bit on the destination directory when replacing an existing entry.
-	if newEntry != nil {
+	// POSIX: enforce sticky bit on the destination directory when replacing an
+	// existing entry, also the one the name held at the first read: a reread
+	// that finds the name empty does not mean the filer will.
+	if firstEntry != nil || newEntry != nil {
 		if newDirEntry, _, dirCode := wfs.maybeLoadEntry(ctx, newDir); dirCode != fuse.OK {
 			return dirCode
 		} else if newDirEntry != nil && newDirEntry.Attributes != nil {
-			targetUid := uint32(0)
-			if newEntry.Attributes != nil {
-				targetUid = newEntry.Attributes.Uid
-			}
-			if code := checkStickyBit(newDirEntry.Attributes.FileMode, newDirEntry.Attributes.Uid, targetUid, in.Uid); code != fuse.OK {
-				return code
+			for _, target := range []*filer_pb.Entry{firstEntry, newEntry} {
+				if target == nil {
+					continue
+				}
+				targetUid := uint32(0)
+				if target.Attributes != nil {
+					targetUid = target.Attributes.Uid
+				}
+				if code := checkStickyBit(newDirEntry.Attributes.FileMode, newDirEntry.Attributes.Uid, targetUid, in.Uid); code != fuse.OK {
+					return code
+				}
 			}
 		}
 	}
@@ -752,6 +784,10 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			replacedInode = targetInode
 		}
 	}
+	// A replaced hard link lives on under its other names. Read without its
+	// lock, a count of one may have grown since.
+	countUnknown := len(newEntry.GetHardLinkId()) > 0 && !linkLocked
+	replacedLink := replacedInode != 0 && newEntry.GetAttributes() != nil && (newEntry.HardLinkCounter > 1 || countUnknown)
 
 	// update remote filer
 	request := &filer_pb.StreamRenameEntryRequest{
@@ -784,9 +820,17 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		err := wfs.doRename(context.Background(), request, oldPath, newPath, source, mappedSourceInode, &newPathLock)
 		if err == nil && replacedInode != 0 {
 			// Under the publication locks: a flush of the destination that
-			// waited for the rename sees the mark and leaves the new content
-			// alone; after a refused rename it publishes.
-			wfs.markHandleDeleted(replacedInode)
+			// waited for the rename sees the mark, or its new name, and leaves
+			// the new content alone; after a refused rename it publishes.
+			livesOn := false
+			if replacedLink {
+				_, unlock, replaced := wfs.lockHandleForDelete(replacedInode)
+				livesOn = wfs.keepOtherName(replaced, newPath, newEntry.HardLinkId)
+				unlock()
+			}
+			if !livesOn {
+				wfs.markHandleDeleted(replacedInode)
+			}
 		}
 		// Also under the locks, so a flush of the source that waited for
 		// them reads the mark this rename left. A refusal moved nothing and
@@ -804,6 +848,15 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	}
 	if err != nil && !errors.Is(err, errRenameNotChecked) {
 		return failed
+	}
+	if replacedLink {
+		removed := newEntry
+		if countUnknown {
+			// The other names are read again, not counted down.
+			removed = proto.Clone(newEntry).(*filer_pb.Entry)
+			removed.HardLinkCounter = 0
+		}
+		wfs.refreshOtherNames(ctx, replacedInode, removed, 0, newPath, false)
 	}
 	wfs.inodeToPath.TouchDirectory(oldDir)
 	wfs.inodeToPath.TouchDirectory(newDir)

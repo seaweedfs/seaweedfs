@@ -34,7 +34,8 @@ type scriptedHTTPResponse struct {
 type scriptedHTTPClient struct {
 	mu        sync.Mutex
 	responses map[string][]scriptedHTTPResponse
-	calls     []string
+	calls     []string // uploads
+	deletes   []string // deletes of abandoned chunks
 }
 
 func (c *scriptedHTTPClient) Do(req *http.Request) (*http.Response, error) {
@@ -42,6 +43,10 @@ func (c *scriptedHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	defer c.mu.Unlock()
 
 	url := req.URL.String()
+	if req.Method == http.MethodDelete {
+		c.deletes = append(c.deletes, url)
+		return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody}, nil
+	}
 	c.calls = append(c.calls, url)
 
 	plans := c.responses[url]
