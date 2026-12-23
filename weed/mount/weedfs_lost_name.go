@@ -103,10 +103,15 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 	}
 	// It ends as well when the event leaves the handle at a name which another
 	// client's file has.
-	for ; time.Now().Before(deadline) && fh.takenName.Load() != name; time.Sleep(5 * time.Millisecond) {
+	const poll = 5 * time.Millisecond
+	for fh.takenName.Load() != name {
 		if inode, found := wfs.inodeToPath.GetInode(name); !found || inode != fh.inode {
 			// The table is changed first, then the handle.
-			if !wfs.metaCache.WaitForEntryInvalidationsWithin(time.Until(deadline)) {
+			wait := time.Until(deadline)
+			if wait < poll {
+				wait = poll
+			}
+			if !wfs.metaCache.WaitForEntryInvalidationsWithin(wait) {
 				return false
 			}
 			// A hard-linked file without a name here may have one elsewhere:
@@ -114,6 +119,10 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 			_, named := wfs.inodeToPath.GetPath(fh.inode)
 			return named == fuse.OK || len(fh.baseEntry.Load().GetHardLinkId()) == 0
 		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(poll)
 	}
 	return false
 }
