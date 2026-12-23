@@ -26,7 +26,10 @@ const (
 // GetPart read it. Deletes, listings (multipart uploads and parts included),
 // HEAD, tagging, attributes, bucket configuration, renames, and the POSTs
 // that start, complete or abort a multipart upload go on, so a client can
-// still finish or clean up what it began.
+// still finish or clean up what it began. A mount's SSE-S3 publication goes on
+// as well: the mount sends it once and never replays it, so a refusal would
+// fail the application's flush instead of costing a retry. The upload slots
+// still bound it.
 func refuseForMemoryPressure(w http.ResponseWriter, r *http.Request, kind string) bool {
 	if kind == "" || mempressure.Admit() {
 		return false
@@ -34,7 +37,7 @@ func refuseForMemoryPressure(w http.ResponseWriter, r *http.Request, kind string
 	mempressure.Refused("s3", kind)
 	// As for a refused upload slot: the body is not read, over any protocol,
 	// and an HTTP/1 connection that carries one is closed rather than drained.
-	if kind == memoryPressureWrite && r.ProtoMajor == 1 {
+	if r.ProtoMajor == 1 && r.ContentLength != 0 {
 		w.Header().Set("Connection", "close")
 	}
 	refused := r.WithContext(r.Context())

@@ -235,6 +235,36 @@ func TestMonitorAdmitsGraduallyAfterARefusal(t *testing.T) {
 	}
 }
 
+// Readings that fail once refusals have ended must not leave requests held to
+// the ramp's last step: the ramp goes on. While refusing they change nothing.
+func TestMonitorRampGoesOnWhenReadingsFail(t *testing.T) {
+	var used uint64
+	var readErr error
+	m, err := NewMonitor(80, func() (Usage, error) { return Usage{Used: used, Limit: 1000}, readErr })
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := errors.New("too many open files")
+	used = 850
+	m.Sample()
+	readErr = failed
+	m.Sample()
+	if !m.Refusing() || m.Admit() {
+		t.Fatal("a failed reading ended the refusal")
+	}
+	used, readErr = 690, nil
+	m.Sample()
+	readErr = failed
+	for size := rampFirst; size <= rampLast; size *= 2 {
+		m.Sample()
+	}
+	for n := range 2 * rampLast {
+		if !m.Admit() {
+			t.Fatalf("request %d refused after the ramp", n)
+		}
+	}
+}
+
 // The sample that starts a refusal must not let more in first, least of all
 // everything at the last step.
 func TestMonitorDoesNotAdvanceTheRampAtTheMark(t *testing.T) {

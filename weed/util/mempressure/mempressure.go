@@ -112,8 +112,9 @@ func NewMonitor(refusePercent int, read func() (Usage, error)) (*Monitor, error)
 }
 
 // Sample takes one reading and updates the decision. A reading that fails
-// leaves the decision as it was. A reading that finds no limit any more ends
-// the refusals: there is nothing left to protect the server from, and a
+// leaves the decision as it was, and a ramp under way goes on: readings that
+// keep failing must not hold requests to its last step for good. A reading that
+// finds no limit any more ends the refusals: there is nothing left to protect the server from, and a
 // failed reading would not lift them.
 func (m *Monitor) Sample() {
 	u, err := m.read()
@@ -126,6 +127,9 @@ func (m *Monitor) Sample() {
 		return
 	}
 	if err != nil || u.Limit == 0 {
+		if !m.refusing.Load() {
+			m.advanceRamp()
+		}
 		return
 	}
 	m.samplesSinceReclaim++
@@ -162,7 +166,7 @@ func (m *Monitor) startRamp() {
 	m.ramping.Store(true)
 }
 
-// advanceRamp is called at every sample below the mark: one at the mark must
+// advanceRamp is called at every sample not at the mark: one at the mark must
 // not let more in just before it refuses.
 func (m *Monitor) advanceRamp() {
 	if !m.ramping.Load() {

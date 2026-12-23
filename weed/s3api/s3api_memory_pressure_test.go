@@ -41,6 +41,9 @@ func TestRefuseForMemoryPressureAnswersWithoutReadingTheBody(t *testing.T) {
 		// not drained either: a refused upload stops transferring at once.
 		{name: "HTTP/2 write", kind: memoryPressureWrite, method: http.MethodPut, protoMajor: 2, body: "data"},
 		{name: "HTTP/1 read", kind: memoryPressureRead, method: http.MethodGet, protoMajor: 1},
+		{name: "HTTP/1 read with a body", kind: memoryPressureRead, method: http.MethodGet, protoMajor: 1, body: "data", wantClose: true},
+		// Nothing to drain, so the connection can serve the retry.
+		{name: "HTTP/1 copy", kind: memoryPressureWrite, method: http.MethodPut, protoMajor: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -147,6 +150,8 @@ func TestGatewayRoutesRefuseOnlyObjectDataUnderMemoryPressure(t *testing.T) {
 		{name: "RenameObject", method: http.MethodPut, target: "/bucket/key?renameObject", headers: map[string]string{s3_constants.AmzRenameSource: "/bucket/src"}},
 		{name: "CompleteMultipartUpload", method: http.MethodPost, target: "/bucket/key?uploadId=u", body: "<xml/>"},
 		{name: "DeleteObject", method: http.MethodDelete, target: "/bucket/key"},
+		// Sent once by the mount, which never replays it.
+		{name: "mount SSE-S3 publication", method: http.MethodPost, target: "/bucket/dir/key?" + s3_constants.MountSSES3CollectionQuery + "=c", body: "data"},
 	}
 	refusedCount := func(kind string) float64 {
 		return testutil.ToFloat64(stats.MemoryPressureRefusedCounter.WithLabelValues("s3", kind))
