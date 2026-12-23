@@ -130,6 +130,17 @@ jobs:
         if: matrix.suite == 'unit'
         run: go vet ./...
 
+      - name: Vet linux/arm64
+        if: matrix.suite == 'unit'
+        # A *_linux.go or *_linux_test.go file builds on every Linux
+        # architecture, and the vet above checks only the runner's own: a call
+        # that linux/arm64 does not have (syscall.Dup2) passes it and the
+        # package then does not build there. The controls run first.
+        run: |
+          set -euo pipefail
+          bash .github/scripts/vet-linux-arm64-test.sh
+          bash .github/scripts/vet-linux-arm64.sh .
+
       - name: Lab build tags stay out of images and releases
         if: matrix.suite == 'unit'
         # swblock_lab_bigvol lifts the 1 TiB create cap and the local
