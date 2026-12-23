@@ -483,7 +483,12 @@ At startup every filer that the leader lists has to answer that its store checks
 conditional writes, and with the same store id as the filer of `--chunk-filer`.
 An answer without this refuses at once; a filer that does not answer is asked
 again within the 60 s. SeaweedFS 4.59 and older do not report it, so their
-groups of several filers are refused on any store.
+groups of several filers are refused on any store. Seaweed Block v1.1.4 refuses
+every group of several filers.
+
+Start one filer alone on a new store and the others after it. Filers that start
+together on an empty store can each choose a store id, and are then refused as
+filers on different stores until they are restarted.
 
 Processes may be given different filers of the group. A process that is given
 one filer's address stops cutting while that filer is down. Given a host name

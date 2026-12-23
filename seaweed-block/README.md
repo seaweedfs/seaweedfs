@@ -460,7 +460,8 @@ Seaweed Block v1.1.x is a **Beta**. "Supported" means the configuration this Bet
   stops advancing until SeaweedFS is back. `blockmaster` cannot start while its filer is down; if it restarts then,
   volumes stop when their leases run out.
 - **One filer, one blockmaster:** the filer is a single point of availability for checkpoints, snapshots and moves,
-  unless [several filers share one store](docs/standalone-deployment.md#several-filers).
+  unless [several filers share one store](docs/standalone-deployment.md#several-filers) and are reached by a host name
+  that resolves to all of them.
   `blockmaster` is a single instance with no high availability; with the default lease, a volume keeps serving for
   about 20 s after its last renewal, then stops I/O and exits; its unit restarts it, and it serves again once
   `blockmaster` is back and its start barrier has passed (at least 50 s after a restart).

@@ -76,9 +76,9 @@ systemd and root access.
    chronyd while leases are live.
 
 2. **A SeaweedFS 4.53 cluster with one filer.** A volume keeps its chunks in SeaweedFS, through the filer's
-   gRPC port (18888 by default). You need one master and one filer; a second filer is refused, unless a newer
-   SeaweedFS has [both on one TiKV or FoundationDB store](standalone-deployment.md#several-filers). For a single-host
-   trial, install `weed` and run it as a systemd unit:
+   gRPC port (18888 by default). You need one master and one filer; a second filer is refused, unless newer
+   releases of SeaweedFS and Seaweed Block have [both on one TiKV or FoundationDB store](standalone-deployment.md#several-filers).
+   For a single-host trial, install `weed` and run it as a systemd unit:
 
    ```sh
    curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/4.53/linux_amd64.tar.gz
@@ -1531,7 +1531,8 @@ In every v1.1.x:
 - **The first restart right after a large fill** can take seconds longer than later restarts, while the kernel writes
   back the fill.
 - **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves, unless
-  [several filers share one store](standalone-deployment.md#several-filers).
+  [several filers share one store](standalone-deployment.md#several-filers) and are reached by a host name that resolves
+  to all of them.
 - **SeaweedFS rack or data center outage (SeaweedFS releases up to 4.56).** When a SeaweedFS data center or rack is down
   and the chunk replication cannot be placed, SeaweedFS does not refuse the upload; each upload waits until it times out.
 
