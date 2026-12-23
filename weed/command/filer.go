@@ -767,7 +767,7 @@ func (fo *FilerOptions) startFiler() {
 // Then it ends its metadata subscriptions, so gRPC GracefulStop does not wait
 // out its timeout on streams whose subscribers sit in this same process.
 func newFilerShutdown(flushMetadataLog, leaveLockRing, stopSubscriptions, stopGrpc, shutdownFiler func(), httpServers ...*http.Server) func() {
-	drain := newGracefulShutdown(stopGrpc, shutdownFiler, httpServers...)
+	drain := newGracefulShutdown(15*time.Second, stopGrpc, shutdownFiler, httpServers...)
 	return sync.OnceFunc(func() {
 		go flushMetadataLog()
 		leaveLockRing()

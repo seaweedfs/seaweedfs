@@ -1734,6 +1734,7 @@ func runMini(cmd *Command, args []string) bool {
 	// on the default 10s waiting for background subscription streams.
 	miniFilerOptions.gracefulStopTimeout = 1 * time.Second
 	miniOptions.v.gracefulStopTimeout = *miniStopTimeout
+	miniS3Options.gracefulStopTimeout = *miniStopTimeout
 
 	// Mirror weed server: fall back to -volume.disk so the filer's default
 	// disk type still tags metadata-log assigns when only -volume.disk is set.

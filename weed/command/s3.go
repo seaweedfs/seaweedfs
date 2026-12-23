@@ -109,6 +109,8 @@ type S3Options struct {
 	// its HTTP/gRPC servers once the ctx is cancelled, in addition to on
 	// interrupt. Used by weed mini to orchestrate an ordered shutdown.
 	shutdownCtx context.Context
+	// gracefulStopTimeout caps the gRPC and HTTP drains at shutdown. 0 keeps 15s.
+	gracefulStopTimeout time.Duration
 
 	// icebergBound/lanceBound record whether the auxiliary catalog listeners
 	// bound their ports. The aux binds happen before the S3 listener serves,
@@ -588,7 +590,7 @@ func (s3opt *S3Options) startS3Server() bool {
 	}
 	go grpcS.Serve(grpcL)
 	pb.ServeGrpcOnLocalSocket(grpcS, grpcPort)
-	stopGrpcServer := func() { gracefulStopGrpc(grpcS, 15*time.Second) }
+	stopGrpcServer := func() { gracefulStopGrpc(grpcS, s3opt.stopTimeout()) }
 
 	if *s3opt.tlsPrivateKey != "" {
 		// Check for port conflict when both HTTP and HTTPS are enabled on the same port
@@ -765,7 +767,7 @@ func (s3opt *S3Options) startMqBroker(masters []pb.ServerAddress, filerGroup str
 }
 
 func (s3opt *S3Options) newShutdown(stopGrpc func(), s3ApiServer *s3api.S3ApiServer, httpServers []*http.Server) func() {
-	shutdown := newGracefulShutdown(stopGrpc, s3ApiServer.Shutdown, httpServers...)
+	shutdown := newGracefulShutdown(s3opt.stopTimeout(), stopGrpc, s3ApiServer.Shutdown, httpServers...)
 	var cancelled <-chan struct{}
 	if s3opt.shutdownCtx != nil {
 		cancelled = s3opt.shutdownCtx.Done()
@@ -782,6 +784,13 @@ func (s3opt *S3Options) newShutdown(stopGrpc func(), s3ApiServer *s3api.S3ApiSer
 	grace.OnInterruptFirst(preStop)
 	grace.OnInterrupt(shutdown)
 	return shutdown
+}
+
+func (s3opt *S3Options) stopTimeout() time.Duration {
+	if s3opt.gracefulStopTimeout > 0 {
+		return s3opt.gracefulStopTimeout
+	}
+	return 15 * time.Second
 }
 
 func (s3opt *S3Options) preStopDelay() time.Duration {
