@@ -26,6 +26,7 @@ func (f *Filer) LoadConfiguration(config *util.ViperProxy) (isFresh bool) {
 				glog.Fatalf("failed to initialize store for %s: %+v", store.GetName(), err)
 			}
 			isFresh = f.SetStore(store)
+			f.settleFilerStoreSignature(store, isFresh)
 			glog.V(0).Infof("configured filer store to %s", store.GetName())
 			hasDefaultStoreConfigured = true
 			break

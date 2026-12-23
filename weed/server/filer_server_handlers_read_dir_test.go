@@ -67,3 +67,16 @@ func TestListDirectoryWriteControlsFollowPort(t *testing.T) {
 		}
 	}
 }
+
+// A listing that fails at a hard link record it could not read is a failure of
+// the filer, not a directory that is not there.
+func TestListDirectoryFailsWhereARecordWasNotRead(t *testing.T) {
+	server, _, store, _ := hardLinkChunkServer(t, 2)
+	server.option = &FilerOption{ExposeDirectoryData: true, DirListingLimit: 100}
+	store.kvGetErrs = 2
+	rec := httptest.NewRecorder()
+	server.listDirectoryHandler(rec, httptest.NewRequest(http.MethodGet, "/dir/", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+}

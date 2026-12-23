@@ -232,7 +232,8 @@ func (store *TarantoolStore) DeleteEntry(ctx context.Context, fullpath weed_util
 		Opts(delOpts).
 		Context(ctx)
 
-	if _, err := store.pool.Do(req, pool.ModeRW).Get(); err != nil {
+	// crud reports a failure in the reply, which only decoding it shows
+	if err := store.pool.Do(req, pool.ModeRW).GetTyped(&crud.Result{}); err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
 

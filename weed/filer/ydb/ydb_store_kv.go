@@ -14,6 +14,9 @@ import (
 	"github.com/ydb-platform/ydb-go-sdk/v3/table/types"
 )
 
+// The queries below wrap an error with %w, or the client does not recognize it as
+// one of YDB's and does not retry it.
+
 func (store *YdbStore) KvPut(ctx context.Context, key []byte, value []byte) (err error) {
 	dirStr, dirHash, name := abstract_sql.GenDirAndName(key)
 	fileMeta := FileMeta{dirHash, name, dirStr, value}
@@ -21,7 +24,7 @@ func (store *YdbStore) KvPut(ctx context.Context, key []byte, value []byte) (err
 		_, err = s.Query(ctx, *withPragma(&store.tablePathPrefix, upsertQuery),
 			query.WithParameters(fileMeta.queryParameters(0)), rwQC)
 		if err != nil {
-			return fmt.Errorf("kv put execute %s: %v", util.NewFullPath(dirStr, name).Name(), err)
+			return fmt.Errorf("kv put execute %s: %w", util.NewFullPath(dirStr, name).Name(), err)
 		}
 		return nil
 	}, query.WithIdempotent())
@@ -37,7 +40,7 @@ func (store *YdbStore) KvGet(ctx context.Context, key []byte) (value []byte, err
 				table.ValueParam("$directory", types.UTF8Value(dirStr)),
 				table.ValueParam("$name", types.UTF8Value(name)))), roQC)
 		if err != nil {
-			return fmt.Errorf("kv get execute %s: %v", util.NewFullPath(dirStr, name).Name(), err)
+			return fmt.Errorf("kv get execute %s: %w", util.NewFullPath(dirStr, name).Name(), err)
 		}
 		defer func() { _ = res.Close(ctx) }()
 		for rs, err := range res.ResultSets(ctx) {
@@ -57,6 +60,9 @@ func (store *YdbStore) KvGet(ctx context.Context, key []byte) (value []byte, err
 		}
 		return nil
 	}, query.WithIdempotent())
+	if err != nil {
+		return nil, err
+	}
 
 	if !valueFound {
 		return nil, filer.ErrKvNotFound
@@ -85,7 +91,7 @@ func (store *YdbStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[strin
 				query.WithParameters(table.NewQueryParameters(
 					table.ValueParam("$keys", types.ListValue(tuples...)))), roQC)
 			if err != nil {
-				return fmt.Errorf("kv batch get execute: %v", err)
+				return fmt.Errorf("kv batch get execute: %w", err)
 			}
 			defer func() { _ = res.Close(ctx) }()
 			for rs, err := range res.ResultSets(ctx) {
@@ -124,7 +130,7 @@ func (store *YdbStore) KvDelete(ctx context.Context, key []byte) (err error) {
 				table.ValueParam("$directory", types.UTF8Value(dirStr)),
 				table.ValueParam("$name", types.UTF8Value(name)))), rwQC)
 		if err != nil {
-			return fmt.Errorf("kv delete %s: %v", util.NewFullPath(dirStr, name).Name(), err)
+			return fmt.Errorf("kv delete %s: %w", util.NewFullPath(dirStr, name).Name(), err)
 		}
 		return nil
 	}, query.WithIdempotent())

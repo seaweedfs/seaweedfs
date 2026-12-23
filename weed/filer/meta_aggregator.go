@@ -103,6 +103,19 @@ type MetaAggregator struct {
 	stopped bool
 }
 
+// The aggregated log has to reach back in memory to where the persisted logs
+// end for a subscriber. One that reads log files itself is sent them up to a
+// whole minute one to four minutes back: a file is safe to send only once no
+// filer can still add to it. If memory starts later than that, the subscriber
+// waits for the next minute's files, and then finds memory a minute further on
+// again: it stays minutes behind until the cluster writes less.
+const (
+	aggregatedLogRetention = 5 * time.Minute
+	// aggregatedLogMaxBytes bounds the memory that takes. Five minutes need all
+	// of it from 3.5 MB/s of metadata log on.
+	aggregatedLogMaxBytes = 1 << 30
+)
+
 // MetaAggregator only aggregates data "on the fly". The logs are not re-persisted to disk.
 // The old data comes from what each LocalMetadata persisted on disk.
 func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.DialOption) *MetaAggregator {
@@ -125,6 +138,7 @@ func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.
 	// nil notifyFn: aggregated subscribers wake through the buffer's
 	// subscriber channels, not a cond.
 	t.MetaLogBuffer = log_buffer.NewLogBuffer("aggr", LogFlushInterval, nil, nil, nil)
+	t.MetaLogBuffer.RetainSealedFor(aggregatedLogRetention, aggregatedLogMaxBytes)
 	return t
 }
 

@@ -2,6 +2,7 @@ package gcssink
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -102,7 +103,9 @@ func (g *GcsSink) DeleteEntry(key string, isDirectory, deleteIncludeChunks bool,
 		key = key + "/"
 	}
 
-	if err := g.client.Bucket(g.bucket).Object(key).Delete(context.Background()); err != nil {
+	// Nothing to delete is a success: directories are never stored, and a
+	// replayed event finds its object already gone.
+	if err := g.client.Bucket(g.bucket).Object(key).Delete(context.Background()); err != nil && !errors.Is(err, storage.ErrObjectNotExist) {
 		return fmt.Errorf("gcs delete %s/%s: %v", g.bucket, key, err)
 	}
 

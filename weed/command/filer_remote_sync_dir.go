@@ -1746,7 +1746,9 @@ func isMetadataOnlyUpdate(dir string, message *filer_pb.EventNotification) bool 
 
 // isStampOnlyUpdate reports an update that changed the entry's RemoteEntry
 // and nothing else, as a sync stamp does. CommitTsNs is the filer's, new on
-// every stored update.
+// every stored update. An event's old entry can name its chunks by FileId and
+// its new one by Fid (or carry both): one chunk, two spellings, so both are
+// brought to one before they are compared.
 func isStampOnlyUpdate(message *filer_pb.EventNotification) bool {
 	if proto.Equal(message.OldEntry.GetRemoteEntry(), message.NewEntry.GetRemoteEntry()) {
 		return false
@@ -1755,6 +1757,8 @@ func isStampOnlyUpdate(message *filer_pb.EventNotification) bool {
 	newEntry := proto.Clone(message.NewEntry).(*filer_pb.Entry)
 	oldEntry.RemoteEntry, newEntry.RemoteEntry = nil, nil
 	oldEntry.CommitTsNs, newEntry.CommitTsNs = 0, 0
+	filer_pb.BeforeEntrySerialization(oldEntry.Chunks)
+	filer_pb.BeforeEntrySerialization(newEntry.Chunks)
 	return proto.Equal(oldEntry, newEntry)
 }
 

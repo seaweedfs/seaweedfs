@@ -83,7 +83,7 @@ func runMqKafkaGateway(cmd *Command, args []string) bool {
 	}
 
 	// Construct listen address from bind IP and port
-	listenAddr := fmt.Sprintf("%s:%d", bindIP, *mqKafkaGatewayOptions.port)
+	listenAddr := util.JoinHostPort(bindIP, *mqKafkaGatewayOptions.port)
 
 	// Set advertised host for Kafka protocol handler
 	if err := os.Setenv("KAFKA_ADVERTISED_HOST", *mqKafkaGatewayOptions.ip); err != nil {
@@ -102,8 +102,8 @@ func runMqKafkaGateway(cmd *Command, args []string) bool {
 
 	// Show bind vs advertised addresses for clarity
 	if bindIP != *mqKafkaGatewayOptions.ip {
-		glog.V(0).Infof("Starting MQ Kafka Gateway: binding to %s, advertising %s:%d to clients",
-			listenAddr, *mqKafkaGatewayOptions.ip, *mqKafkaGatewayOptions.port)
+		glog.V(0).Infof("Starting MQ Kafka Gateway: binding to %s, advertising %s to clients",
+			listenAddr, util.JoinHostPort(*mqKafkaGatewayOptions.ip, *mqKafkaGatewayOptions.port))
 	} else {
 		glog.V(0).Infof("Starting MQ Kafka Gateway on %s", listenAddr)
 	}

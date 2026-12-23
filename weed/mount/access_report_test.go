@@ -45,6 +45,16 @@ func newAccessReportTestFiler(err error) *accessReportTestFiler {
 	}
 }
 
+// LookupDirectoryEntry answers for a hard link with the entry listed for it.
+func (s *accessReportTestFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	for _, entry := range s.entries {
+		if entry.Name == req.Name && len(entry.HardLinkId) > 0 {
+			return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
+		}
+	}
+	return s.lookupCacheTestFiler.LookupDirectoryEntry(ctx, req)
+}
+
 func (s *accessReportTestFiler) TouchAccessTime(ctx context.Context, req *filer_pb.TouchAccessTimeRequest) (*filer_pb.TouchAccessTimeResponse, error) {
 	s.touches <- string(util.JoinPath(req.Directory, req.Name))
 	if s.onTouch != nil {

@@ -316,13 +316,16 @@ func (pr *partitionReader) readRecords(ctx context.Context, fromOffset int64, ma
 
 // fetchErrorCode answers records the broker could not read with KAFKA_STORAGE_ERROR, so the client
 // retries at the same offset instead of taking an empty fetch for the end of the partition, and an
-// offset below retention with OFFSET_OUT_OF_RANGE, so the client resets its position.
+// offset below retention with OFFSET_OUT_OF_RANGE, so the client resets its position. A partition
+// without a reachable leader is NOT_LEADER_OR_FOLLOWER: an empty fetch would be repeated at once.
 func fetchErrorCode(err error) int16 {
 	switch {
 	case errors.Is(err, integration.ErrOffsetOutOfRange):
 		return ErrorCodeOffsetOutOfRange
 	case errors.Is(err, integration.ErrKafkaStorageError):
 		return ErrorCodeKafkaStorageError
+	case errors.Is(err, integration.ErrNotLeaderOrFollower):
+		return ErrorCodeNotLeaderOrFollower
 	}
 	return ErrorCodeNone
 }

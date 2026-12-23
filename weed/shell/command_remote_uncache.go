@@ -103,7 +103,7 @@ func (c *commandRemoteUncache) uncacheContentData(commandEnv *CommandEnv, writer
 			return true
 		}
 
-		if entry.RemoteEntry.LastLocalSyncTsNs < entry.Attributes.Mtime*1e9+int64(entry.Attributes.MtimeNs) {
+		if !isSyncedWithRemote(entry) {
 			return true // should not uncache an entry that is not synchronized with remote
 		}
 
@@ -129,12 +129,23 @@ func (c *commandRemoteUncache) uncacheContentData(commandEnv *CommandEnv, writer
 	})
 }
 
+// isSyncedWithRemote reports that the remote object holds the entry's content:
+// nothing was written since the sync stamped it.
+func isSyncedWithRemote(entry *filer_pb.Entry) bool {
+	return entry.RemoteEntry.LastLocalSyncTsNs >= entry.Attributes.Mtime*1e9+int64(entry.Attributes.MtimeNs)
+}
+
+// dropLocalCopy makes the entry remote-only.
+func dropLocalCopy(entry *filer_pb.Entry) {
+	entry.RemoteEntry.LastLocalSyncTsNs = 0
+	entry.Chunks = nil
+}
+
 // uncacheEntry drops the local copy of entry only while the filer still holds
 // it as read, so a write that landed after the read keeps its data.
 func uncacheEntry(client filer_pb.SeaweedFilerClient, dir string, entry *filer_pb.Entry) (stale bool, err error) {
 	readEntry := proto.Clone(entry).(*filer_pb.Entry)
-	entry.RemoteEntry.LastLocalSyncTsNs = 0
-	entry.Chunks = nil
+	dropLocalCopy(entry)
 	return updateEntryIfUnchanged(context.Background(), client, dir, entry, readEntry)
 }
 

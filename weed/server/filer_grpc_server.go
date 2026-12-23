@@ -1365,7 +1365,7 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 		return nil, nil
 
 	case filer_pb.ObjectMutation_RECOMPUTE_LATEST:
-		return nil, fs.applyRecomputeLatest(ctx, m, fromOtherCluster, signatures)
+		return fs.applyRecomputeLatest(ctx, m, fromOtherCluster, signatures)
 
 	default:
 		return nil, fmt.Errorf("unknown mutation type %v", m.Type)
@@ -1407,22 +1407,22 @@ func patchedEntry(oldEntry *filer.Entry, m *filer_pb.ObjectMutation) *filer.Entr
 // name_to_key. When the scanned directory is empty the pointer keys are cleared.
 // The caller, which knows the versioning scheme, supplies the direction and the
 // key mappings. A missing pointer entry is a no-op (idempotent on replay).
-func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.ObjectMutation, fromOtherCluster bool, signatures []int32) error {
+func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.ObjectMutation, fromOtherCluster bool, signatures []int32) (func(), error) {
 	rc := m.Recompute
 	if rc == nil {
-		return fmt.Errorf("RECOMPUTE_LATEST requires recompute parameters")
+		return nil, fmt.Errorf("RECOMPUTE_LATEST requires recompute parameters")
 	}
 
 	pointer, err := fs.filer.FindEntry(ctx, util.NewFullPath(m.Directory, m.Name))
 	if err == filer_pb.ErrNotFound {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if rc.OnlyIfCurrentName != "" && string(pointer.Extended[rc.NameToKey]) != rc.OnlyIfCurrentName {
-		return nil
+		return nil, nil
 	}
 
 	// Capture the pre-update image so the metadata notification carries a correct
@@ -1461,7 +1461,7 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		return rc.Descending, nil
 	})
 	if listErr != nil {
-		return listErr
+		return nil, listErr
 	}
 
 	cleared := []string{rc.NameToKey, rc.SizeToKey, rc.MtimeToKey}
@@ -1496,44 +1496,130 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 	fs.filer.StampEntryCommitTsNs(pointer)
 	if err := fs.filer.UpdateEntry(ctx, oldPointer, pointer, fromOtherCluster); err != nil {
 		fs.filer.ReleaseEntryCommitTsNs(pointer.CommitTsNs)
-		return err
+		return nil, err
 	}
 	// Replicate the recomputed pointer to peer filers and subscribers. Without
 	// this the latest-version pointer stays in this filer's store only, so other
 	// filers never learn the current version and ListObjects undercounts.
 	fs.filer.NotifyUpdateEvent(ctx, oldPointer, pointer, false, fromOtherCluster, signatures)
 
-	// Stamp the displaced prior child (e.g. NoncurrentSinceNs for lifecycle).
+	// The chosen child is current, so a demote stamp left from an earlier
+	// noncurrent period no longer applies. Best-effort: the pointer already moved.
+	pointerPath := util.NewFullPath(m.Directory, m.Name)
+	var clearRetry, stampRetry func()
+	if chosen != nil && rc.DemoteKey != "" {
+		if _, stale := chosen.Extended[rc.DemoteKey]; stale {
+			var err error
+			if clearRetry, err = fs.setDemoteStamp(ctx, pointerPath, rc, chosen.Name(), nil, chosen.Name(), fromOtherCluster, signatures); err != nil {
+				glog.WarningfCtx(ctx, "recompute %s: clear %s on %s: %v", m.Name, rc.DemoteKey, chosen.Name(), err)
+			}
+		}
+	}
+
+	// Stamp the displaced prior child (e.g. NoncurrentSinceNs for lifecycle),
+	// unless it is the excluded one this transaction is about to delete.
 	newName := ""
 	if chosen != nil {
 		newName = chosen.Name()
 	}
-	if rc.DemoteKey != "" && priorName != "" && priorName != newName {
-		priorEntry, perr := fs.filer.FindEntry(ctx, util.NewFullPath(rc.ScanDir, priorName))
-		if perr == filer_pb.ErrNotFound {
-			return nil
-		}
-		if perr != nil {
-			return perr
-		}
-		oldPrior := priorEntry.ShallowClone()
-		oldPrior.Extended = make(map[string][]byte, len(priorEntry.Extended))
-		for k, v := range priorEntry.Extended {
-			oldPrior.Extended[k] = v
-		}
-		if priorEntry.Extended == nil {
-			priorEntry.Extended = make(map[string][]byte)
-		}
-		priorEntry.Extended[rc.DemoteKey] = rc.DemoteValue
-		fs.filer.StampEntryCommitTsNs(priorEntry)
-		if err := fs.filer.UpdateEntry(ctx, oldPrior, priorEntry, fromOtherCluster); err != nil {
-			fs.filer.ReleaseEntryCommitTsNs(priorEntry.CommitTsNs)
-			return err
-		}
-		fs.filer.NotifyUpdateEvent(ctx, oldPrior, priorEntry, false, fromOtherCluster, signatures)
-		return nil
+	var stampErr error
+	if rc.DemoteKey != "" && priorName != "" && priorName != newName && priorName != rc.ExcludeName {
+		stampRetry, stampErr = fs.setDemoteStamp(ctx, pointerPath, rc, priorName, rc.DemoteValue, newName, fromOtherCluster, signatures)
 	}
 
+	if clearRetry == nil && stampRetry == nil {
+		return nil, stampErr
+	}
+	return func() {
+		for _, retry := range []func(){clearRetry, stampRetry} {
+			if retry != nil {
+				retry()
+			}
+		}
+	}, stampErr
+}
+
+// tryLockEntry takes the entry lock that writers of path hold, only if it is
+// free: a caller already holding other entry locks could deadlock waiting.
+func (fs *FilerServer) tryLockEntry(intention string, path util.FullPath) (unlock func(), acquired bool) {
+	lt := fs.entryLockTable
+	if lt == nil {
+		return func() {}, true
+	}
+	lock, acquired := lt.TryAcquireLock(intention, path, util.ExclusiveLock)
+	if !acquired {
+		return nil, false
+	}
+	return func() { lt.ReleaseLock(path, lock) }, true
+}
+
+// setDemoteStamp sets rc.DemoteKey on a version to value, or removes it when
+// value is nil, under the version's entry lock so a concurrent writer of that
+// version is not overwritten. The transaction's locks are held here, so the lock
+// is only tried; when a writer holds it, the returned func waits for it after
+// the transaction unlocks and applies the change while the pointer still names
+// latest, the version this transaction made current. Once the pointer has moved
+// on, it only drops a stamp older than this transaction, which predates the
+// version's latest move; lifecycle then ages the version from its successor.
+func (fs *FilerServer) setDemoteStamp(ctx context.Context, pointerPath util.FullPath, rc *filer_pb.Recompute, name string, value []byte, latest string, fromOtherCluster bool, signatures []int32) (retry func(), err error) {
+	path := util.NewFullPath(rc.ScanDir, name)
+	if unlock, acquired := fs.tryLockEntry("RecomputeLatest", path); acquired {
+		defer unlock()
+		return nil, fs.patchDemoteStamp(ctx, path, rc.DemoteKey, value, fromOtherCluster, signatures)
+	}
+	glog.V(1).InfofCtx(ctx, "recompute %s: %s is being written, update %s after unlock", pointerPath, path, rc.DemoteKey)
+	return func() {
+		lock := fs.entryLockTable.AcquireLock("RecomputeLatest", path, util.ExclusiveLock)
+		defer fs.entryLockTable.ReleaseLock(path, lock)
+		pointer, err := fs.filer.FindEntry(ctx, pointerPath)
+		if err != nil {
+			return
+		}
+		if string(pointer.Extended[rc.NameToKey]) != latest {
+			entry, err := fs.filer.FindEntry(ctx, path)
+			if err != nil || !demoteStampBefore(entry.Extended[rc.DemoteKey], rc.DemoteValue) {
+				return
+			}
+			value = nil
+		}
+		if err := fs.patchDemoteStamp(ctx, path, rc.DemoteKey, value, fromOtherCluster, signatures); err != nil {
+			glog.WarningfCtx(ctx, "recompute %s: update %s on %s: %v", pointerPath, rc.DemoteKey, path, err)
+		}
+	}, nil
+}
+
+// demoteStampBefore reports whether stamp is an earlier decimal timestamp than ref.
+func demoteStampBefore(stamp, ref []byte) bool {
+	s, err := strconv.ParseInt(string(stamp), 10, 64)
+	if err != nil {
+		return false
+	}
+	r, err := strconv.ParseInt(string(ref), 10, 64)
+	return err == nil && s < r
+}
+
+func (fs *FilerServer) patchDemoteStamp(ctx context.Context, path util.FullPath, key string, value []byte, fromOtherCluster bool, signatures []int32) error {
+	entry, err := fs.filer.FindEntry(ctx, path)
+	if err == filer_pb.ErrNotFound {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	patch := &filer_pb.ObjectMutation{SetExtended: map[string][]byte{key: value}}
+	if value == nil {
+		if _, ok := entry.Extended[key]; !ok {
+			return nil
+		}
+		patch = &filer_pb.ObjectMutation{DeleteExtended: []string{key}}
+	}
+	updated := patchedEntry(entry, patch)
+	fs.filer.StampEntryCommitTsNs(updated)
+	if err := fs.filer.UpdateEntry(ctx, entry, updated, fromOtherCluster); err != nil {
+		fs.filer.ReleaseEntryCommitTsNs(updated.CommitTsNs)
+		return err
+	}
+	fs.filer.NotifyUpdateEvent(ctx, entry, updated, false, fromOtherCluster, signatures)
 	return nil
 }
 

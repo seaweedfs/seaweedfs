@@ -27,6 +27,21 @@ type MysqlStore struct {
 	abstract_sql.AbstractSqlStore
 }
 
+// IsRetryableError reports a statement MySQL gave up because of another
+// transaction's lock. The statement goes through when it runs again.
+func IsRetryableError(err error) bool {
+	var mysqlError *mysql.MySQLError
+	if errors.As(err, &mysqlError) {
+		if mysqlError.Number == 1213 { // ER_LOCK_DEADLOCK
+			return true
+		}
+		if mysqlError.Number == 1205 { // ER_LOCK_WAIT_TIMEOUT
+			return true
+		}
+	}
+	return false
+}
+
 func (store *MysqlStore) GetName() string {
 	return "mysql"
 }
@@ -80,18 +95,7 @@ func (store *MysqlStore) initialize(dsn string, upsertQuery string, enableUpsert
 	}
 	store.SqlGenerator = gen
 
-	store.RetryableErrorCallback = func(err error) bool {
-		var mysqlError *mysql.MySQLError
-		if errors.As(err, &mysqlError) {
-			if mysqlError.Number == 1213 { // ER_LOCK_DEADLOCK
-				return true
-			}
-			if mysqlError.Number == 1205 { // ER_LOCK_WAIT_TIMEOUT
-				return true
-			}
-		}
-		return false
-	}
+	store.RetryableErrorCallback = IsRetryableError
 
 	if dsn == "" {
 		dsn = fmt.Sprintf(CONNECTION_URL_PATTERN, user, password, hostname, port, database)

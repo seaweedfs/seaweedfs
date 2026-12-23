@@ -3,7 +3,8 @@ package nvme
 import "encoding/binary"
 
 const (
-	anaLogSize   = 40
+	// 16-byte header, one 32-byte group descriptor, one namespace id.
+	anaLogSize   = 52
 	smartLogSize = 512
 )
 
@@ -82,12 +83,13 @@ func (s *Session) handleANALogPage(req *Request, length uint32, offset uint64) e
 	// [20:24] NNSID
 	// [24:32] group change count
 	// [32]    ANA state
-	// [36:40] NSID
+	// [33:48] reserved
+	// [48:52] NSID
 	binary.LittleEndian.PutUint32(buf[16:], groupID)
 	binary.LittleEndian.PutUint32(buf[20:], 1)
 	binary.LittleEndian.PutUint64(buf[24:], changeCount)
 	buf[32] = byte(prov.ANAState())
-	binary.LittleEndian.PutUint32(buf[36:], s.handler.NSID())
+	binary.LittleEndian.PutUint32(buf[48:], s.handler.NSID())
 
 	s.enqueueLogPageResponse(req, buf, length, offset)
 	return nil

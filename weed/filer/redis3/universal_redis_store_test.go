@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -617,5 +618,62 @@ func TestInsertEntryListsTheNameAgainAfterItsListChangeWasLost(t *testing.T) {
 	insertTestEntry(t, store, dir.Child("a"), time.Now(), 0)
 	if names := listNames(t, store, dir); len(names) != 1 || names[0] != "a" {
 		t.Fatalf("listed %v, want [a]", names)
+	}
+}
+
+// Another filer creates the path while DeleteEntry is between dropping the value
+// and unlisting the name. The create found the name listed and added none.
+func TestDeleteEntryKeepsTheNameOfARecreatedEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		recreate  bool
+		failCheck bool
+		want      []string
+	}{
+		{name: "deleted", want: []string{}},
+		{name: "recreated meanwhile", recreate: true, want: []string{"file"}},
+		{name: "check failed", failCheck: true, want: []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dir := newTestStore(t)
+			path := dir.Child("file")
+			insertTestEntry(t, store, path, time.Now(), 0)
+			store.Client.AddHook(&afterCommand{name: "del", key: store.getKey(string(path)), fn: func() {
+				if tc.recreate {
+					insertTestEntry(t, store, path, time.Now(), 0)
+				}
+			}})
+			if tc.failCheck {
+				failing := &failingCommands{name: "exists"}
+				failing.left.Store(1)
+				store.Client.AddHook(failing)
+			}
+
+			if err := store.DeleteEntry(context.Background(), path); err != nil {
+				t.Fatalf("DeleteEntry: %v", err)
+			}
+
+			if names := listNames(t, store, dir); !slices.Equal(names, tc.want) {
+				t.Fatalf("listed %v, want %v", names, tc.want)
+			}
+		})
+	}
+}
+
+// A TTL below zero is none, on an update as on an insert.
+func TestUpdateEntryWithANegativeTtl(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	path := dir.Child("updated")
+	insertTestEntry(t, store, path, now, 0)
+	if err := store.UpdateEntry(ctx, &filer.Entry{
+		FullPath: path,
+		Attr:     filer.Attr{Crtime: now, Mtime: now, Mode: 0644, TtlSec: -1},
+	}); err != nil {
+		t.Fatalf("UpdateEntry: %v", err)
+	}
+	if ttl, err := store.Client.TTL(ctx, store.getKey(string(path))).Result(); err != nil || ttl != -1 {
+		t.Fatalf("TTL = %v, %v; want none", ttl, err)
 	}
 }

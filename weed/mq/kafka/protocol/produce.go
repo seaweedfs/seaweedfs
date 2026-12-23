@@ -35,6 +35,14 @@ func produceErrorCode(err error) uint16 {
 	return 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
 }
 
+// produceTopicErrorCode asks the client to retry while no broker can tell whether the topic exists.
+func produceTopicErrorCode(err error) uint16 {
+	if isBrokerUnavailable(err) {
+		return uint16(ErrorCodeNotLeaderOrFollower)
+	}
+	return uint16(ErrorCodeUnknownTopicOrPartition)
+}
+
 // parseRecordSet parses a Kafka record set using the enhanced record batch parser
 // Now supports:
 // - Proper record batch format parsing (v2)
@@ -526,14 +534,14 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 			currentTime := time.Now().UnixMilli()
 
 			// v0-v2 carry legacy message sets (magic 0/1), which Kafka 4.0 refuses too.
-			// Check if topic exists, auto-creating if needed. ensureTopicExists
+			// Check if topic exists, auto-creating if needed. ensureTopic
 			// tolerates a transient TopicExists false-negative for a topic that
 			// already exists, which otherwise surfaces as a spurious
 			// UNKNOWN_TOPIC_OR_PARTITION right after the topic was created.
 			if apiVersion < 3 {
 				errorCode = uint16(ErrorCodeUnsupportedVersion)
-			} else if !h.ensureTopicExists(topicName, h.GetDefaultPartitions()) {
-				errorCode = 3 // UNKNOWN_TOPIC_OR_PARTITION
+			} else if topicErr := h.ensureTopic(topicName, h.GetDefaultPartitions()); topicErr != nil {
+				errorCode = produceTopicErrorCode(topicErr)
 			} else {
 				// Process the record set (lenient parsing)
 				recordCount, _, parseErr := h.parseRecordSet(recordSetData) // totalSize unused
