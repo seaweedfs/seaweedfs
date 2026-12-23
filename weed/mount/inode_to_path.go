@@ -728,6 +728,20 @@ func (i *InodeToPath) RemovePathOf(inode uint64, path util.FullPath) bool {
 	return true
 }
 
+// RestorePathOf gives path back to inode after RemovePathOf took it, unless
+// the inode is gone or the path names another inode by now.
+func (i *InodeToPath) RestorePathOf(inode uint64, path util.FullPath) bool {
+	i.Lock()
+	defer i.Unlock()
+	ie, known := i.inode2path[inode]
+	if _, taken := i.path2inode[path]; taken || !known {
+		return false
+	}
+	i.path2inode[path] = inode
+	ie.addPath(path)
+	return true
+}
+
 // RemovePath drops the name. onStillReferenced, if given, runs under the
 // table's lock when the kernel still holds lookup references to the inode:
 // such an inode keeps receiving requests until the final forget, and holding
