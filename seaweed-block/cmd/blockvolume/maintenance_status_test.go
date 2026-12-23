@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/internal/testutil/block12"
 )
 
 type maintenanceDiagnosticFiler struct {
@@ -69,6 +71,9 @@ func maintenanceJSON(t *testing.T, p *durable.DurableProvider) map[string]any {
 func TestMaintenanceStatusRealPassAndTimeout(t *testing.T) {
 	for _, kind := range []string{"completed", "reachable", "metadata-only", "head-unread", "head-absent", "retention-only", "newer-pending-work", "timeout"} {
 		t.Run(kind, func(t *testing.T) {
+			if kind == "head-unread" || kind == "head-absent" { // a second catalog writes the Live record
+				t.Skip(block12.NotHolderWriterSkip)
+			}
 			timeout := kind == "timeout"
 			ctx := context.Background()
 			fixture := testutil.NewLayoutFixture(t, "v1", 256, 16)

@@ -329,6 +329,7 @@ func run(f flags) int {
 			return 1
 		}
 		defer client.Close()
+		cat.RefuseLiveWritesOfOthers() // Block 1.2: the master is never a holder; no fork from a serving volume
 		cfg.LayoutCreateVolume = layoutVolumeCreator(cat)
 		cfg.LayoutReadVolume = layoutVolumeReader(cat)
 		cfg.LayoutReadHead = layoutHeadReader(cat)

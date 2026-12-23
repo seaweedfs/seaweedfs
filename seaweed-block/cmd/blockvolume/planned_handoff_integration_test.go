@@ -253,6 +253,11 @@ func startHandoffEnvConfigured(t *testing.T, n int, targets []string, tlsNotAfte
 
 // startHandoffEnvOnCluster also admits a caller-owned stock filer behind a
 // fault-injection front; ordinary callers keep the default cluster unchanged.
+// handoffMasterStorePrep, when set, prepares the master's authority store
+// directory before the environment starts the master (nil: a new cluster at
+// format level 1).
+var handoffMasterStorePrep func(t *testing.T, authorityDir string)
+
 func startHandoffEnvOnCluster(t *testing.T, n int, targets []string, tlsNotAfter map[string]time.Time, precreateTargets bool, cluster *w4WeedCluster, masterArgs ...string) *handoffEnv {
 	t.Helper()
 	h := newPlannedHandoffHarness(t)
@@ -306,6 +311,9 @@ func startHandoffEnvOnCluster(t *testing.T, n int, targets []string, tlsNotAfter
 
 	// 2. blockmaster with the lifecycle store and the cluster spec.
 	mstate := filepath.Join(h.dir, "master")
+	if handoffMasterStorePrep != nil {
+		handoffMasterStorePrep(t, filepath.Join(mstate, "authority"))
+	}
 	env.masterArgs = append([]string{
 		"--authority-store", filepath.Join(mstate, "authority"), "--lifecycle-store", filepath.Join(mstate, "lifecycle"),
 		"--cluster-spec", spec, "--expected-slots-per-volume", "1", "--listen", h.masterAddr,

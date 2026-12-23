@@ -28,6 +28,8 @@ func TestProcedureMasterUnreachableFencesBeforeForcedMove(t *testing.T) {
 
 func masterLoss(t *testing.T, silent bool) {
 	env := startHandoffEnv(t, 2)
+	// The first scheduled snapshot is due at the start; its cut would meet this row's own cut.
+	env.volExtra = []string{"--chunk-snapshot-schedule", "off"}
 	proxy, disconnect, drop := holderMasterProxy(t, env.h.masterAddr)
 	args := env.volArgs("s1")
 	for i := range args {

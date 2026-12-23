@@ -152,6 +152,18 @@ func runOpsChunk(args []string, stdout, stderr io.Writer) int {
 		return chunkVerify(args[1:], stdout, stderr)
 	case "volume-delete":
 		return chunkVolumeDelete(args[1:], stdout, stderr)
+	case "named-create":
+		return chunkNamedCreate(args[1:], stdout, stderr)
+	case "named-delete":
+		return chunkNamedDelete(args[1:], stdout, stderr)
+	case "named-publish":
+		return chunkNamedPublish(args[1:], stdout, stderr)
+	case "named-start-from":
+		return chunkNamedStartFrom(args[1:], stdout, stderr)
+	case "named-images":
+		return chunkNamedImages(args[1:], stdout, stderr)
+	case "named-restore-show":
+		return chunkNamedRestoreShow(args[1:], stdout, stderr)
 	case "restore":
 		return chunkRestore(args[1:], stdout, stderr)
 	default:
@@ -298,6 +310,7 @@ func chunkCut(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&volumeID, "volume", "", "volume id")
 	fs.StringVar(&statusAddr, "status-addr", "", "blockvolume status address or URL (with --chunk-control-endpoint)")
 	fs.Uint64Var(&minLSN, "min-lsn", 0, "fail unless the cut reaches this LSN")
+	at := fs.String("at", "", "a named volume only: the incarnation the request is aimed at, <id>,<epoch> as its process's start line prints it (\"incarnation ...\"); the holder refuses any other")
 	fs.DurationVar(&timeout, "timeout", 60*time.Second, "no-progress window for this cut; answered polls alone do not renew it")
 	fs.StringVar(&deadlineText, "deadline", "", "optional absolute RFC3339 deadline")
 	if err := fs.Parse(args); err != nil {
@@ -314,7 +327,7 @@ func chunkCut(args []string, stdout, stderr io.Writer) int {
 			return chunkFail("cut", stdout, stderr, 2, codeBadRequestCLI, "--deadline must be a nonzero absolute RFC3339 time representable as Unix nanoseconds", false)
 		}
 	}
-	return chunkObserveCut(statusAddr, timeout, deadline, map[string]any{"volumeID": volumeID, "minLSN": minLSN}, stdout, stderr)
+	return chunkObserveCut(statusAddr, timeout, deadline, namedTarget(map[string]any{"volumeID": volumeID, "minLSN": minLSN}, *at), stdout, stderr)
 }
 
 func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
@@ -331,6 +344,7 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&statusAddr, "status-addr", "", "blockvolume status address or URL (with --chunk-control-endpoint)")
 	fs.StringVar(&name, "name", "", "snapshot name")
 	fs.StringVar(&requestID, "request-id", "", "idempotency id; generated and printed when empty (reuse it to retry)")
+	at := fs.String("at", "", "a named volume only: the incarnation the request is aimed at, <id>,<epoch> as its process's start line prints it (\"incarnation ...\"); the holder refuses any other")
 	fs.StringVar(&consistency, "consistency", "crash", "crash, or app when the guest was frozen by the caller")
 	fs.Int64Var(&expiresAtNs, "expires-at-ns", 0, "pins the snapshot until this time (unix ns); retention expires it afterwards")
 	fs.DurationVar(&expires, "expires", 0, "pins the snapshot for this long from now (sets --expires-at-ns)")
@@ -373,6 +387,7 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 	if class != "" {
 		body["class"] = class // only when set: the request otherwise keeps its spec fields
 	}
+	namedTarget(body, *at)
 	if expires == 0 {
 		return chunkObserveSnapshot(statusAddr, timeout, body, noWait, stdout, stderr)
 	}
@@ -398,6 +413,9 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	fs.Int64Var(&freezeStartedAtNs, "freeze-started-at-ns", 0, "not supported in this release; only valid with --frozen")
 	fs.BoolVar(&allowOverBudget, "allow-over-budget", false, "not supported in this release; only valid with --frozen")
 	fs.StringVar(&deadlineText, "deadline", "", "with --plain: optional absolute RFC3339 deadline, the only total bound on the observed detach")
+	at := fs.String("at", "", "a named volume only: the incarnation the request is aimed at, <id>,<epoch> as its process's start line prints it (\"incarnation ...\"); the holder refuses any other")
+	var named namedDetachFlags
+	named.register(fs)
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
@@ -412,6 +430,11 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	if volumeID == "" || statusAddr == "" {
 		return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume and --status-addr are required", false)
 	}
+	if named.name != "" {
+		if ask, exit := namedDetachFirst(named, *at, volumeID, timeout, stdout, stderr); !ask {
+			return exit
+		}
+	}
 	// M5 PlainStop -> Quiesce, INV-CUT-PLAIN-DETACH-001: an idle seal has
 	// its own finite caller bound and cannot encode frozen policy fields.
 	if plain && (timeout <= 0 || frozen || freezeStartedAtNs != 0 || allowOverBudget || fs.NArg() != 0) {
@@ -420,7 +443,7 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	if (frozen && freezeStartedAtNs <= 0) || (!frozen && (freezeStartedAtNs != 0 || allowOverBudget)) {
 		return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--frozen requires --freeze-started-at-ns; --allow-over-budget requires --frozen", false)
 	}
-	body := map[string]any{"volumeID": volumeID}
+	body := namedTarget(map[string]any{"volumeID": volumeID}, *at)
 	if plain {
 		body["plain"] = true
 		return chunkPlainDetachPost(statusAddr, volumeID, timeout, deadline, body, stdout, stderr)
@@ -533,4 +556,14 @@ func chunkErrorAdvice(code string, retryable bool, message string) string {
 		return policy.Cure
 	}
 	return message
+}
+
+// namedTarget adds a named volume's incarnation token to a request that
+// changes the volume (--at; Block 1.2): only when given, so an unnamed
+// volume's request is as it always was.
+func namedTarget(body map[string]any, at string) map[string]any {
+	if at != "" {
+		body["at"] = at
+	}
+	return body
 }
