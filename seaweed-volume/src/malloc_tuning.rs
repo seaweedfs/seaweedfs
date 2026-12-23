@@ -103,6 +103,24 @@ fn pin_mmap_threshold_inner() -> MallocTuning {
     MallocTuning::NotApplicable
 }
 
+/// Give freed heap back to the OS: `malloc_trim(0)` releases the free pages
+/// of every arena, not only the top of the main one. The memory-pressure
+/// monitor calls it before it judges a reading at its mark, so heap that is
+/// free but not yet returned neither starts a refusal nor keeps one. Reports
+/// whether anything was released; elsewhere than glibc it does nothing.
+pub fn trim_heap() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim` takes a padding size, touches only memory the
+        // allocator already holds as free, and has no preconditions.
+        unsafe { libc::malloc_trim(0) == 1 }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
+    }
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn operator_mmap_threshold_override_active() -> bool {
     // MALLOC_MMAP_THRESHOLD_: glibc calls atoi(value) then mallopt, which

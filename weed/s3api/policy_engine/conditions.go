@@ -706,6 +706,7 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 		}
 
 		for key, value := range conditionMap {
+			key = CanonicalConditionKey(key)
 			contextVals := getConditionContextValue(key, contextValues, objectEntry)
 			if original := originalGrants[key]; len(original) != 0 && isGrantConditionKey(key) {
 				// Extra values can only make ForAllValues fail, so it keeps the canonical list.

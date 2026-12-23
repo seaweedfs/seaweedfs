@@ -10,12 +10,15 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -23,10 +26,11 @@ import (
 func newMergeCmd(limitMB uint64, vols ...*master_pb.VolumeInformationMessage) *commandFsMergeVolumes {
 	c := &commandFsMergeVolumes{
 		volumes:         make(map[needle.VolumeId]*master_pb.VolumeInformationMessage),
+		replicas:        make(map[needle.VolumeId][]vidReplica),
 		volumeSizeLimit: limitMB * 1024 * 1024,
 	}
 	for _, v := range vols {
-		c.volumes[needle.VolumeId(v.Id)] = v
+		c.addReplica("", v)
 	}
 	return c
 }
@@ -198,6 +202,27 @@ func TestCreateMergePlan_MultiTargetRejectsInsufficientCapacity(t *testing.T) {
 	_, err := c.createMergePlan("*", []needle.VolumeId{111, 107}, needle.VolumeId(112))
 	if err == nil || !strings.Contains(err.Error(), "cannot merge into volumes") {
 		t.Fatalf("expected capacity rejection, got %v", err)
+	}
+}
+
+// The planner sorts by raw size but fits by live size, so a target can look
+// small enough to merge on; it must not be emptied while chunks move into it.
+func TestCreateMergePlan_TargetIsNotASource(t *testing.T) {
+	mb := uint64(1024 * 1024)
+	big := &master_pb.VolumeInformationMessage{Id: 1, Size: 95 * mb}
+	mostlyDeleted := &master_pb.VolumeInformationMessage{Id: 2, Size: 50 * mb, DeletedByteCount: 49 * mb}
+	small := &master_pb.VolumeInformationMessage{Id: 3, Size: 10 * mb}
+	c := newMergeCmd(100, big, mostlyDeleted, small)
+
+	plan, err := c.createMergePlan("*", nil, 0)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := plan.targets[3]; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("expected 3->2, got %v", plan.targets)
+	}
+	if plan.isSource(2) {
+		t.Fatalf("target 2 must not merge anywhere, got %v", plan.targets)
 	}
 }
 
@@ -633,5 +658,234 @@ func TestRecordPlanSources(t *testing.T) {
 	}
 	if !found || seen.count(needle.VolumeId(203)) != 1 {
 		t.Fatalf("chunks behind a readable manifest lost when a later one is unreadable: found %v, %d references to 203", found, seen.count(needle.VolumeId(203)))
+	}
+}
+
+// A source left readonlyCanDelete by an earlier -apply can be merged again by
+// naming it; such a target, a tiered source, or an unnamed source still is not.
+func TestCreateMergePlan_ReadonlyCanDeleteSource(t *testing.T) {
+	marked := &master_pb.VolumeInformationMessage{Id: 87, Size: 100, ReadOnly: true, ReadOnlyCanDelete: true}
+	target := &master_pb.VolumeInformationMessage{Id: 83, Size: 200}
+	c := newMergeCmd(250000, marked, target)
+
+	plan, err := c.createMergePlan("*", []needle.VolumeId{83}, 87)
+	if err != nil {
+		t.Fatalf("directed: %v", err)
+	}
+	if got := plan.targets[87]; len(got) != 1 || got[0] != 83 {
+		t.Fatalf("directed: expected 87->83, got %v", plan.targets)
+	}
+
+	plan, err = c.createMergePlan("*", nil, 87)
+	if err != nil {
+		t.Fatalf("heuristic: %v", err)
+	}
+	if got := plan.targets[87]; len(got) != 1 || got[0] != 83 {
+		t.Fatalf("heuristic: expected 87->83, got %v", plan.targets)
+	}
+
+	plan, err = c.createMergePlan("*", nil, 0)
+	if err != nil {
+		t.Fatalf("unnamed: %v", err)
+	}
+	if len(plan.targets) != 0 {
+		t.Fatalf("unnamed: expected no plan, got %v", plan.targets)
+	}
+
+	if _, err = c.createMergePlan("*", []needle.VolumeId{87}, 83); err == nil || !strings.Contains(err.Error(), "volume 87 is readonly") {
+		t.Fatalf("marked target: expected readonly error, got %v", err)
+	}
+
+	tiered := &master_pb.VolumeInformationMessage{Id: 87, Size: 100, ReadOnly: true, ReadOnlyCanDelete: true, RemoteStorageName: "s3"}
+	c = newMergeCmd(250000, tiered, target)
+	if _, err = c.createMergePlan("*", []needle.VolumeId{83}, 87); err == nil || !strings.Contains(err.Error(), "volume 87 is readonly") {
+		t.Fatalf("tiered source: expected readonly error, got %v", err)
+	}
+
+	for _, first := range []*master_pb.VolumeInformationMessage{marked, {Id: 87, Size: 100}} {
+		c = newMergeCmd(250000, first, target)
+		c.addReplica("", &master_pb.VolumeInformationMessage{Id: 87, Size: 100, ReadOnly: true})
+		if _, err = c.createMergePlan("*", []needle.VolumeId{83}, 87); err == nil || !strings.Contains(err.Error(), "volume 87 is readonly") {
+			t.Fatalf("a replica refusing deletes after %v: expected readonly error, got %v", first, err)
+		}
+	}
+	c = newMergeCmd(250000, &master_pb.VolumeInformationMessage{Id: 87, Size: 100}, target)
+	c.addReplica("", marked)
+	if _, err = c.createMergePlan("*", []needle.VolumeId{83}, 87); err != nil {
+		t.Fatalf("writable and marked replicas: %v", err)
+	}
+}
+
+// A volume with any readonly replica is not picked without being named, so
+// -apply never marks part of a source that a later run would skip.
+func TestCreateMergePlan_ReadonlyReplicaKeepsVolumeOut(t *testing.T) {
+	for _, sibling := range []*master_pb.VolumeInformationMessage{
+		{Id: 87, Size: 100, ReadOnly: true},
+		{Id: 87, Size: 100, ReadOnly: true, ReadOnlyCanDelete: true},
+	} {
+		c := newMergeCmd(250000, &master_pb.VolumeInformationMessage{Id: 87, Size: 100}, &master_pb.VolumeInformationMessage{Id: 83, Size: 200})
+		c.addReplica("", sibling)
+		plan, err := c.createMergePlan("*", nil, 0)
+		if err != nil {
+			t.Fatalf("sibling %v: %v", sibling, err)
+		}
+		if len(plan.targets) != 0 {
+			t.Fatalf("sibling %v: expected no plan, got %v", sibling, plan.targets)
+		}
+		if _, err = c.createMergePlan("*", []needle.VolumeId{87}, 83); err == nil || !strings.Contains(err.Error(), "volume 87 is readonly") {
+			t.Fatalf("sibling %v as target: expected readonly error, got %v", sibling, err)
+		}
+	}
+}
+
+type mergeMarkVolumeServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	fail     string
+	mu       sync.Mutex
+	got      []*volume_server_pb.VolumeMarkReadonlyRequest
+	writable []uint32
+	// strict: a request lifted a mark that refuses deletes
+	strict bool
+	frozen bool
+	vif    *volume_server_pb.VolumeInfo
+	// live needles VolumeStatus reports; noStatus fails it
+	live     uint64
+	noStatus bool
+}
+
+func (s *mergeMarkVolumeServer) ReadVolumeFileStatus(_ context.Context, req *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeId: req.VolumeId, VolumeInfo: s.vif}, nil
+}
+
+func (s *mergeMarkVolumeServer) VolumeStatus(_ context.Context, req *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	if s.noStatus {
+		return nil, status.Error(codes.NotFound, "volume not found")
+	}
+	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: s.frozen, FileCount: s.live}, nil
+}
+
+func (s *mergeMarkVolumeServer) VolumeMarkWritable(_ context.Context, req *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writable = append(s.writable, req.VolumeId)
+	s.strict = s.strict || !req.OnlyCanDelete
+	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
+}
+
+func (s *mergeMarkVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.got = append(s.got, req)
+	if s.fail != "" {
+		return nil, status.Error(codes.Internal, s.fail)
+	}
+	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
+}
+
+func TestMarkSourcesReadonly(t *testing.T) {
+	first, second, strict := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{frozen: true}
+	merged := &mergeMarkVolumeServer{frozen: true, vif: &volume_server_pb.VolumeInfo{ReadOnly: true, ReadOnlyCanDelete: true}}
+	addr := func(s *mergeMarkVolumeServer) pb.ServerAddress {
+		return pb.NewServerAddressFromDataNode(startConfigureReplicationTestVolumeServer(t, s))
+	}
+	c := newMergeCmd(250000)
+	c.replicas = map[needle.VolumeId][]vidReplica{
+		7: {{server: addr(first)}, {server: addr(second)}, {server: addr(strict), readOnly: true}, {server: addr(merged), readOnly: true, canDelete: true}},
+		9: {{server: addr(first)}},
+	}
+	plan := newMergePlan(c.volumeSizeLimit)
+	plan.targets[7] = []needle.VolumeId{9}
+	dial := grpc.WithTransportCredentials(insecure.NewCredentials())
+
+	var out strings.Builder
+	undo, err := c.markSourcesReadonly(dial, &out, plan)
+	if err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	for name, s := range map[string]*mergeMarkVolumeServer{"first": first, "second": second} {
+		if len(s.got) != 1 {
+			t.Fatalf("%s replica: expected one mark, got %d", name, len(s.got))
+		}
+		if req := s.got[0]; req.VolumeId != 7 || !req.CanDelete || !req.Persist {
+			t.Fatalf("%s replica: expected a persisted can-delete mark of volume 7, got %v", name, req)
+		}
+	}
+	if len(strict.got) != 0 || len(merged.got) != 0 {
+		t.Fatalf("readonly replica: expected no mark, got %v %v", strict.got, merged.got)
+	}
+	if got := strings.Count(out.String(), "marked readonly (can delete)"); got != 2 || !strings.Contains(out.String(), "already readonly (can delete)") {
+		t.Fatalf("expected two marked lines and one already marked, got %q", out.String())
+	}
+	undo()
+	if !slices.Equal(first.writable, []uint32{7}) || !slices.Equal(second.writable, []uint32{7}) || first.strict || second.strict {
+		t.Fatalf("undo: expected the marked replicas made writable again keeping strict marks, got %v %v", first.writable, second.writable)
+	}
+	if len(strict.writable) != 0 || len(merged.writable) != 0 {
+		t.Fatalf("undo: replicas found readonly must keep their marks, got %v %v", strict.writable, merged.writable)
+	}
+
+	for name, vif := range map[string]*volume_server_pb.VolumeInfo{"not persisted": nil, "persisted strict": {ReadOnly: true}} {
+		healthy, readOnly := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{frozen: true, vif: vif}
+		c.replicas[7] = []vidReplica{{server: addr(healthy)}, {server: addr(readOnly), readOnly: true, canDelete: true}}
+		if _, err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("readonly on %s:", c.replicas[7][1].server)) {
+			t.Fatalf("%s: expected the readonly replica to stop the merge, got %v", name, err)
+		}
+		if !slices.Equal(healthy.writable, []uint32{7}) {
+			t.Fatalf("%s: expected the marked replica made writable again, got %v", name, healthy.writable)
+		}
+		if len(readOnly.got) != 0 || len(readOnly.writable) != 0 {
+			t.Fatalf("%s: the readonly replica must keep its state, got marks %v writable %v", name, readOnly.got, readOnly.writable)
+		}
+	}
+
+	healthy, failing := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{fail: "disk gone"}
+	c.replicas[7] = []vidReplica{{server: addr(healthy)}, {server: addr(failing)}}
+	if _, err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), "mark volume 7 readonly") || !strings.Contains(err.Error(), "may still land") {
+		t.Fatalf("expected the mark failure naming a late mark, got %v", err)
+	}
+	if len(healthy.got) != 1 || !slices.Equal(healthy.writable, []uint32{7}) {
+		t.Fatalf("expected the marked replica made writable again, got marks %v writable %v", healthy.got, healthy.writable)
+	}
+	if healthy.strict {
+		t.Fatalf("the rollback must keep a mark that refuses deletes")
+	}
+	if !slices.Equal(failing.writable, []uint32{7}) || failing.strict {
+		t.Fatalf("expected the replica whose mark failed made writable again, got writable %v strict %v", failing.writable, failing.strict)
+	}
+
+	healthy, frozen := &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{frozen: true}
+	c.replicas[7] = []vidReplica{{server: addr(healthy)}, {server: addr(frozen)}}
+	if _, err := c.markSourcesReadonly(dial, &out, plan); err == nil || !strings.Contains(err.Error(), "became readonly") {
+		t.Fatalf("expected the frozen replica to stop the merge, got %v", err)
+	}
+	if !slices.Equal(healthy.writable, []uint32{7}) {
+		t.Fatalf("expected the marked replica made writable again, got %v", healthy.writable)
+	}
+	if len(frozen.got) != 0 || len(frozen.writable) != 0 {
+		t.Fatalf("the frozen replica must keep its mark, got marks %v writable %v", frozen.got, frozen.writable)
+	}
+}
+
+func TestReportSources(t *testing.T) {
+	marked, lifted, left, gone := &mergeMarkVolumeServer{frozen: true}, &mergeMarkVolumeServer{}, &mergeMarkVolumeServer{frozen: true, live: 3}, &mergeMarkVolumeServer{noStatus: true}
+	addr := func(s *mergeMarkVolumeServer) pb.ServerAddress {
+		return pb.NewServerAddressFromDataNode(startConfigureReplicationTestVolumeServer(t, s))
+	}
+	c := newMergeCmd(250000)
+	c.replicas = map[needle.VolumeId][]vidReplica{
+		7: {{server: addr(marked)}, {server: addr(lifted)}, {server: addr(left)}, {server: addr(gone)}},
+	}
+	plan := newMergePlan(c.volumeSizeLimit)
+	plan.targets[7] = []needle.VolumeId{9}
+
+	var out strings.Builder
+	c.reportSources(grpc.WithTransportCredentials(insecure.NewCredentials()), &out, plan)
+	for msg, r := range map[string]vidReplica{"takes writes again": c.replicas[7][1], "stays readonly with 3 needles left": c.replicas[7][2], "status unknown": c.replicas[7][3]} {
+		if got := strings.Count(out.String(), msg); got != 1 || !strings.Contains(out.String(), fmt.Sprintf("on %s %s", r.server, msg)) {
+			t.Fatalf("expected one %q line for %s, got %q", msg, r.server, out.String())
+		}
+	}
+	if strings.Contains(out.String(), fmt.Sprintf("on %s ", c.replicas[7][0].server)) {
+		t.Fatalf("expected no line for the emptied replica, got %q", out.String())
 	}
 }

@@ -56,7 +56,7 @@ const (
 	ErrorCodeInvalidReplicaAssignment  int16 = 39
 	ErrorCodeInvalidConfig             int16 = 40
 	ErrorCodeNotController             int16 = 41
-	ErrorCodeInvalidRecord             int16 = 42
+	ErrorCodeInvalidRecord             int16 = 87
 	ErrorCodePolicyViolation           int16 = 43
 	ErrorCodeOutOfOrderSequenceNumber  int16 = 44
 	ErrorCodeDuplicateSequenceNumber   int16 = 45

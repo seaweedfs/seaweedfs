@@ -984,5 +984,12 @@ func (f *Filer) DeleteChunksIfNotNew(ctx context.Context, oldEntry, newEntry *En
 		glog.ErrorfCtx(ctx, "Failed to resolve old entry chunks when delete old entry chunks. new: %v, old: %v", filer_pb.FileIdsString(newChunks), filer_pb.FileIdsString(oldChunks))
 		return
 	}
-	f.DeleteChunksNotRecursive(toDelete)
+	if len(toDelete) == 0 {
+		return
+	}
+	// as DeleteChunks: the old entry's path decides fsync
+	fsync := f.FilerConf.MatchStorageRule(string(oldEntry.FullPath)).GetFsync()
+	for _, chunk := range toDelete {
+		f.queueDeletions(fsync, chunk.GetFileIdString())
+	}
 }

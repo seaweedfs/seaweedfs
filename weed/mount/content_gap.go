@@ -20,6 +20,8 @@ type contentPublication struct {
 	// deferred is a close's flush after it returned, which skips the name
 	// of a handle a rename left marked.
 	deferred bool
+	// mayStore: a send whose answer was lost may have stored the entry.
+	mayStore bool
 }
 
 func (p *contentPublication) retire(err error) {

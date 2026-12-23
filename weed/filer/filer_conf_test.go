@@ -3,17 +3,19 @@ package filer
 import (
 	"bytes"
 	"context"
-	"errors"
-	"fmt"
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -358,6 +360,7 @@ type fakeFilerConfClient struct {
 	mu          sync.Mutex
 	entries     map[string]*filer_pb.Entry // key: dir+"/"+name
 	updateCalls int
+	beforeWrite func() // runs once, as the next write arrives
 }
 
 func newFakeFilerConfClient() *fakeFilerConfClient {
@@ -390,24 +393,36 @@ func cloneFakeEntry(e *filer_pb.Entry) *filer_pb.Entry {
 	return proto.Clone(e).(*filer_pb.Entry)
 }
 
+func (c *fakeFilerConfClient) runBeforeWrite() {
+	if run := c.beforeWrite; run != nil {
+		c.beforeWrite = nil
+		run()
+	}
+}
+
 func (c *fakeFilerConfClient) CreateEntry(_ context.Context, in *filer_pb.CreateEntryRequest, _ ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
+	c.runBeforeWrite()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	key := c.key(in.Directory, in.Entry.Name)
 	if !conditionHoldsLocked(in.Condition, c.entries[key]) {
-		return nil, errors.New("precondition failed")
+		return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
 	}
 	c.entries[key] = in.Entry
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
 func (c *fakeFilerConfClient) UpdateEntry(_ context.Context, in *filer_pb.UpdateEntryRequest, _ ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
+	c.runBeforeWrite()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.updateCalls++
 	key := c.key(in.Directory, in.Entry.Name)
+	if c.entries[key] == nil {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
 	if !conditionHoldsLocked(in.Condition, c.entries[key]) {
-		return nil, errors.New("precondition failed")
+		return nil, status.Error(codes.FailedPrecondition, "precondition failed")
 	}
 	c.entries[key] = in.Entry
 	return &filer_pb.UpdateEntryResponse{}, nil
@@ -427,17 +442,13 @@ func conditionHoldsLocked(cond *filer_pb.WriteCondition, current *filer_pb.Entry
 			if current != nil {
 				return false
 			}
-		case filer_pb.WriteCondition_IF_UNMODIFIED_SINCE:
-			if current != nil && current.Attributes != nil && current.Attributes.Mtime > clause.UnixTime {
-				return false
-			}
 		case filer_pb.WriteCondition_IF_ETAG_MATCH:
 			if current == nil {
 				return false
 			}
-			stored := ""
-			if current.Attributes != nil {
-				stored = fmt.Sprintf("%x", current.Attributes.Md5)
+			stored := string(current.Extended[s3_constants.ExtETagKey])
+			if stored == "" {
+				stored = ETag(current)
 			}
 			matched := false
 			for _, want := range clause.Etags {
@@ -601,35 +612,35 @@ func TestClearBucketLifecycleDayTTLs_KeepsOtherBucketsAndCollections(t *testing.
 	assert.Contains(t, text, "group_mybucket")
 }
 
-// bumpMtime models a writer that landed after unmodifiedSince, so an
-// IF_UNMODIFIED_SINCE precondition built on that timestamp no longer holds.
-func bumpMtime(client *fakeFilerConfClient, unmodifiedSince int64) {
-	client.mu.Lock()
-	defer client.mu.Unlock()
-	e := client.entries[client.key(DirectoryEtcSeaweedFS, FilerConfName)]
-	if e == nil {
-		return
-	}
-	if e.Attributes == nil {
-		e.Attributes = &filer_pb.FuseAttributes{}
-	}
-	e.Attributes.Mtime = unmodifiedSince + 1
-}
-
+// A filer.conf that carries no MD5, inline or in chunks as a mount writes it,
+// is rewritten by a writer that stamps none either, within the same second.
 func TestSaveFilerConfConditionally_RejectsUpdateModifiedConcurrently(t *testing.T) {
-	client := newFakeFilerConfClient()
-	putFilerConf(t, client, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/a/", Collection: "a", Ttl: "7d"})
+	for name, rewrite := range map[string]func(e *filer_pb.Entry){
+		"inline": func(e *filer_pb.Entry) { e.Content = []byte(`{"locations":[{"locationPrefix":"/buckets/b/"}]}`) },
+		"chunks": func(e *filer_pb.Entry) {
+			e.Content = nil
+			e.Chunks = []*filer_pb.FileChunk{{FileId: "3,02", Size: 9, ETag: "zjvRnyRh+nfz7D9S4xGl1w=="}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newFakeFilerConfClient()
+			putFilerConf(t, client, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/a/", Collection: "a", Ttl: "7d"})
+			stored := client.entries[client.key(DirectoryEtcSeaweedFS, FilerConfName)]
+			if name == "chunks" {
+				stored.Content = nil
+				stored.Chunks = []*filer_pb.FileChunk{{FileId: "3,01", Size: 9, ETag: "XUFAKrxLKna5cZ2REBfFkg=="}}
+			}
+			snap := &filerConfSnapshot{fc: NewFilerConf(), entry: cloneFakeEntry(stored)}
+			require.Empty(t, snap.entry.Attributes.Md5)
 
-	snap, err := readFilerConfSnapshot(context.Background(), client)
-	require.NoError(t, err)
-	require.NotNil(t, snap.entry)
-	require.Empty(t, snap.entry.Attributes.Md5, "test setup should model a pre-existing filer.conf with no stamped Md5")
+			rewrite(stored)
 
-	// Someone else writes filer.conf after our read but before our write.
-	bumpMtime(client, snap.entry.Attributes.Mtime)
-
-	err = saveFilerConfConditionally(context.Background(), client, snap)
-	assert.Error(t, err, "expected a concurrent modification to fail the conditional write")
+			require.NoError(t, snap.fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mine/", Collection: "mine"}))
+			err := saveFilerConfConditionally(context.Background(), client, snap)
+			assert.Error(t, err, "expected a concurrent modification to fail the conditional write")
+			assert.NotContains(t, readFilerConfText(client), "/buckets/mine/")
+		})
+	}
 }
 
 // TestSaveFilerConfConditionally_ExactContentCheckRejectsConcurrentModification
@@ -644,11 +655,11 @@ func TestSaveFilerConfConditionally_ExactContentCheckRejectsConcurrentModificati
 
 	// First write through saveFilerConfConditionally stamps Md5, moving
 	// subsequent reads onto the exact-content check.
-	snap, err := readFilerConfSnapshot(context.Background(), client)
+	snap, err := readFilerConfSnapshot(context.Background(), client, nil)
 	require.NoError(t, err)
 	require.NoError(t, saveFilerConfConditionally(context.Background(), client, snap))
 
-	snap2, err := readFilerConfSnapshot(context.Background(), client)
+	snap2, err := readFilerConfSnapshot(context.Background(), client, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, snap2.entry.Attributes.Md5, "expected Md5 to have been stamped by the prior write")
 
@@ -665,6 +676,7 @@ func TestSaveFilerConfConditionally_ExactContentCheckRejectsConcurrentModificati
 	require.NoError(t, SaveInsideFiler(context.Background(), client, DirectoryEtcSeaweedFS, FilerConfName, buf.Bytes()))
 	client.entries[client.key(DirectoryEtcSeaweedFS, FilerConfName)].Attributes.Mtime = snap2.entry.Attributes.Mtime
 
+	require.NoError(t, snap2.fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mine/", Collection: "mine"}))
 	err = saveFilerConfConditionally(context.Background(), client, snap2)
 	assert.Error(t, err, "expected the exact-content check to reject a write whose baseline content hash no longer matches")
 	assert.Contains(t, readFilerConfText(client), "/buckets/other/", "the concurrent writer's content must survive")
@@ -673,7 +685,7 @@ func TestSaveFilerConfConditionally_ExactContentCheckRejectsConcurrentModificati
 func TestSaveFilerConfConditionally_RejectsCreateWhenCreatedConcurrently(t *testing.T) {
 	client := newFakeFilerConfClient()
 
-	snap, err := readFilerConfSnapshot(context.Background(), client)
+	snap, err := readFilerConfSnapshot(context.Background(), client, nil)
 	require.NoError(t, err)
 	require.Nil(t, snap.entry, "filer.conf should not exist yet")
 
@@ -695,7 +707,7 @@ func TestSaveFilerConfConditionally_DropsChunks(t *testing.T) {
 	client.entries[key].Chunks = []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 2 << 20}}
 	client.entries[key].Attributes.FileSize = 2 << 20
 
-	snap, err := readFilerConfSnapshot(context.Background(), client)
+	snap, err := readFilerConfSnapshot(context.Background(), client, nil)
 	require.NoError(t, err)
 	require.NoError(t, saveFilerConfConditionally(context.Background(), client, snap))
 
@@ -710,15 +722,193 @@ func TestSaveFilerConfConditionally_DefaultsMissingAttributes(t *testing.T) {
 	key := client.key(DirectoryEtcSeaweedFS, FilerConfName)
 	client.entries[key].Attributes = nil
 
-	snap, err := readFilerConfSnapshot(context.Background(), client)
+	snap, err := readFilerConfSnapshot(context.Background(), client, nil)
 	require.NoError(t, err)
 	require.NoError(t, saveFilerConfConditionally(context.Background(), client, snap))
 
 	assert.Equal(t, uint32(0644), client.entries[key].GetAttributes().GetFileMode())
 }
 
-// The snapshot read takes a filer.conf held only in chunks as empty. Clearing
-// a bucket's day TTLs from an empty conf changes nothing, so it must not save:
+// Somebody else saves a rule between the read and the save of filer.conf: both
+// changes must be in the file.
+func TestUpdateFilerConf_KeepsRuleSavedMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	addRule := func(fc *FilerConf, prefix string) {
+		require.NoError(t, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: prefix, Collection: "c"}))
+	}
+	for _, tc := range []struct {
+		name   string
+		rules  []*filer_pb.FilerConf_PathConf
+		change func(client *fakeFilerConfClient) error
+		want   []string
+	}{
+		{
+			name:  "add a rule",
+			rules: []*filer_pb.FilerConf_PathConf{{LocationPrefix: "/old/", Ttl: "7d"}},
+			change: func(client *fakeFilerConfClient) error {
+				return UpdateFilerConf(ctx, client, nil, func(fc *FilerConf) (bool, error) {
+					addRule(fc, "/mine/")
+					return true, nil
+				})
+			},
+			want: []string{"/meanwhile/", "/mine/", "/old/"},
+		},
+		{
+			name: "add the first rule",
+			change: func(client *fakeFilerConfClient) error {
+				return UpdateFilerConf(ctx, client, nil, func(fc *FilerConf) (bool, error) {
+					addRule(fc, "/mine/")
+					return true, nil
+				})
+			},
+			want: []string{"/meanwhile/", "/mine/"},
+		},
+		{
+			name:  "clear a bucket's read-only flag",
+			rules: []*filer_pb.FilerConf_PathConf{{LocationPrefix: "/buckets/b/", ReadOnly: true}},
+			change: func(client *fakeFilerConfClient) error {
+				changed, err := ClearBucketReadOnly(ctx, client, "/buckets", "b")
+				assert.True(t, changed)
+				return err
+			},
+			want: []string{"/buckets/b/", "/meanwhile/"},
+		},
+		{
+			name:  "drop a bucket's day TTL",
+			rules: []*filer_pb.FilerConf_PathConf{{LocationPrefix: "/buckets/b/logs/", Collection: "b", Ttl: "7d"}},
+			change: func(client *fakeFilerConfClient) error {
+				return ClearBucketLifecycleDayTTLs(ctx, client, "/buckets", "b", "b")
+			},
+			want: []string{"/meanwhile/"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newFakeFilerConfClient()
+			if tc.rules != nil {
+				putFilerConf(t, client, tc.rules...)
+			}
+			stored := func() *FilerConf {
+				fc := NewFilerConf()
+				if text := readFilerConfText(client); text != "" {
+					require.NoError(t, fc.LoadFromBytes([]byte(text)))
+				}
+				return fc
+			}
+			client.beforeWrite = func() {
+				fc := stored()
+				addRule(fc, "/meanwhile/")
+				var buf bytes.Buffer
+				require.NoError(t, fc.ToText(&buf))
+				require.NoError(t, SaveInsideFiler(ctx, client, DirectoryEtcSeaweedFS, FilerConfName, buf.Bytes()))
+			}
+
+			require.NoError(t, tc.change(client))
+			var prefixes []string
+			for _, rule := range stored().ToProto().Locations {
+				prefixes = append(prefixes, rule.LocationPrefix)
+				assert.False(t, rule.ReadOnly)
+			}
+			assert.Equal(t, tc.want, prefixes)
+		})
+	}
+}
+
+// Somebody else deletes filer.conf between the read and the save: the file is
+// created with the new rule, and the deleted ones do not come back.
+func TestUpdateFilerConf_StartsOverFromADeletedConf(t *testing.T) {
+	client := newFakeFilerConfClient()
+	putFilerConf(t, client, &filer_pb.FilerConf_PathConf{LocationPrefix: "/old/", Ttl: "7d"})
+	client.beforeWrite = func() { delete(client.entries, client.key(DirectoryEtcSeaweedFS, FilerConfName)) }
+
+	require.NoError(t, UpdateFilerConf(context.Background(), client, nil, func(fc *FilerConf) (bool, error) {
+		return true, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/mine/", Collection: "c"})
+	}))
+	assert.Contains(t, readFilerConfText(client), "/mine/")
+	assert.NotContains(t, readFilerConfText(client), "/old/")
+}
+
+// A mount that resizes filer.conf without writing it leaves an S3 ETag, and the
+// filer compares that one ahead of the MD5. It must neither fail every save nor
+// outlive the next one, whether or not somebody stamped an MD5 since.
+func TestUpdateFilerConf_SavesAResizedConf(t *testing.T) {
+	for _, md5 := range [][]byte{nil, []byte("stamped since")} {
+		client := newFakeFilerConfClient()
+		putFilerConf(t, client)
+		key := client.key(DirectoryEtcSeaweedFS, FilerConfName)
+		client.entries[key].Attributes.Md5 = md5
+		client.entries[key].Extended = map[string][]byte{s3_constants.ExtETagKey: []byte("resized-1"), "user.note": []byte("kept")}
+
+		for _, prefix := range []string{"/a/", "/b/"} {
+			require.NoError(t, UpdateFilerConf(context.Background(), client, nil, func(fc *FilerConf) (bool, error) {
+				return true, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: prefix, Collection: "c"})
+			}))
+			assert.Contains(t, readFilerConfText(client), prefix)
+			assert.Equal(t, map[string][]byte{"user.note": []byte("kept")}, client.entries[key].Extended)
+		}
+	}
+}
+
+// otherCopyFilerConfClient stands for a filer whose own copy of filer.conf is
+// not the one that conditional writes are checked against.
+type otherCopyFilerConfClient struct{ *fakeFilerConfClient }
+
+func (c otherCopyFilerConfClient) UpdateEntry(context.Context, *filer_pb.UpdateEntryRequest, ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
+	c.updateCalls++
+	return nil, status.Error(codes.FailedPrecondition, "precondition failed")
+}
+
+func TestUpdateFilerConf_GivesUp(t *testing.T) {
+	addRule := func(fc *FilerConf) (bool, error) {
+		return true, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/mine/", Collection: "c"})
+	}
+	synctest.Test(t, func(t *testing.T) {
+		client := otherCopyFilerConfClient{newFakeFilerConfClient()}
+		putFilerConf(t, client.fakeFilerConfClient, &filer_pb.FilerConf_PathConf{LocationPrefix: "/old/", Ttl: "7d"})
+
+		err := UpdateFilerConf(t.Context(), client, nil, addRule)
+		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+		assert.ErrorContains(t, err, "the filers hold different copies")
+		assert.Equal(t, filerConfSaveAttempts, client.updateCalls)
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		start := time.Now()
+		assert.ErrorIs(t, UpdateFilerConf(ctx, client, nil, addRule), context.DeadlineExceeded)
+		assert.Equal(t, time.Second, time.Since(start), "a cancelled caller must not wait for the other attempts")
+	})
+}
+
+// A script that applies the same rule again must not write a metadata event.
+func TestUpdateFilerConf_SkipsUnchangedConf(t *testing.T) {
+	client := newFakeFilerConfClient()
+	for range 2 {
+		require.NoError(t, UpdateFilerConf(context.Background(), client, nil, func(fc *FilerConf) (bool, error) {
+			return true, fc.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/mine/", Collection: "c"})
+		}))
+	}
+	assert.Contains(t, readFilerConfText(client), "/mine/")
+	assert.Equal(t, 0, client.updateCalls, "the first save creates the file, the second has nothing to write")
+}
+
+// Without a way to read the chunks, a rule added to a filer.conf held only in
+// chunks would replace all the rules in them.
+func TestUpdateFilerConf_RefusesChunkOnlyFilerConf(t *testing.T) {
+	client := newFakeFilerConfClient()
+	key := client.key(DirectoryEtcSeaweedFS, FilerConfName)
+	client.entries[key] = &filer_pb.Entry{
+		Name:       FilerConfName,
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 2 << 20}},
+		Attributes: &filer_pb.FuseAttributes{FileSize: 2 << 20},
+	}
+
+	err := UpdateFilerConf(context.Background(), client, nil, func(fc *FilerConf) (bool, error) {
+		return true, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/mine/", Collection: "c"})
+	})
+	assert.ErrorIs(t, err, ErrDataInChunks)
+	assert.Equal(t, 0, client.updateCalls)
+}
+
+// Clearing a bucket's day TTLs leaves a filer.conf held only in chunks alone:
 // the conditional save drops chunks, and with them every rule the filer
 // enforces from them.
 func TestClearBucketLifecycleDayTTLs_LeavesChunkOnlyFilerConf(t *testing.T) {
@@ -734,4 +924,35 @@ func TestClearBucketLifecycleDayTTLs_LeavesChunkOnlyFilerConf(t *testing.T) {
 	require.NoError(t, ClearBucketLifecycleDayTTLs(context.Background(), client, "/buckets", "a", "a"))
 	assert.Equal(t, 0, client.updateCalls)
 	assert.Equal(t, []*filer_pb.FileChunk{chunk}, client.entries[key].GetChunks())
+}
+
+type failLookupFilerConfClient struct {
+	*fakeFilerConfClient
+	failKey string
+}
+
+func (c failLookupFilerConfClient) LookupDirectoryEntry(ctx context.Context, in *filer_pb.LookupDirectoryEntryRequest, opts ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if c.key(in.Directory, in.Name) == c.failKey {
+		return nil, status.Error(codes.Unavailable, "unavailable")
+	}
+	return c.fakeFilerConfClient.LookupDirectoryEntry(ctx, in, opts...)
+}
+
+func TestClearReadOnlyWithoutQuota_UnlocksPastAFailedBucket(t *testing.T) {
+	fake := newFakeFilerConfClient()
+	putFilerConf(t, fake,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/a/", ReadOnly: true},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/b/", ReadOnly: true},
+	)
+	fake.entries[fake.key("/buckets", "a")] = &filer_pb.Entry{Name: "a", IsDirectory: true}
+	fake.entries[fake.key("/buckets", "b")] = &filer_pb.Entry{Name: "b", IsDirectory: true}
+	client := failLookupFilerConfClient{fakeFilerConfClient: fake, failKey: fake.key("/buckets", "a")}
+
+	cleared, err := ClearReadOnlyWithoutQuota(context.Background(), client, "/buckets", []string{"a", "b"})
+	assert.ErrorContains(t, err, "read the quota of bucket a")
+	assert.Equal(t, []string{"b"}, cleared)
+	fc := NewFilerConf()
+	require.NoError(t, fc.LoadFromBytes([]byte(readFilerConfText(fake))))
+	assert.True(t, fc.MatchStorageRule("/buckets/a/").ReadOnly)
+	assert.False(t, fc.MatchStorageRule("/buckets/b/").ReadOnly)
 }

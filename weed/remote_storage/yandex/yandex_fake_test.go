@@ -59,6 +59,7 @@ type fakeDisk struct {
 	failCopy              bool // copies answer 500
 	acceptedWithoutLink   bool // deletes answer 202 with no operation link
 	stallResources        time.Duration
+	beforeDownload        func() // runs when a download link is opened
 }
 
 type recordedRequest struct {
@@ -413,6 +414,9 @@ func (d *fakeDisk) handleDownloadLink(w http.ResponseWriter, r *http.Request) {
 
 func (d *fakeDisk) handleDownload(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/download/")
+	if d.beforeDownload != nil {
+		d.beforeDownload()
+	}
 	d.mu.Lock()
 	path, found := d.downloads[id]
 	node := d.nodes[path]

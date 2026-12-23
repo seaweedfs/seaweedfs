@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -26,13 +27,14 @@ type bucketAdoptTestFilerServer struct {
 	collection string
 	filerGroup string
 
-	mu       sync.Mutex
-	entries  map[util.FullPath]*filer_pb.Entry
-	ops      []string
-	renames  []*filer_pb.AtomicRenameEntryRequest
-	onRename func() error
-	saves    int
-	failSave int
+	mu         sync.Mutex
+	entries    map[util.FullPath]*filer_pb.Entry
+	ops        []string
+	renames    []*filer_pb.AtomicRenameEntryRequest
+	onRename   func() error
+	beforeSave func() // runs once, as the next save of filer.conf arrives
+	saves      int
+	failSave   int
 }
 
 func newBucketAdoptTestFilerServer(t *testing.T, rules ...*filer_pb.FilerConf_PathConf) *bucketAdoptTestFilerServer {
@@ -43,7 +45,10 @@ func newBucketAdoptTestFilerServer(t *testing.T, rules ...*filer_pb.FilerConf_Pa
 	if len(rules) > 0 {
 		var buf bytes.Buffer
 		require.NoError(t, filer.ProtoToText(&buf, &filer_pb.FilerConf{Version: filer.FilerConfVersion, Locations: rules}))
-		s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{Name: filer.FilerConfName, Content: buf.Bytes()})
+		s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{
+			Name: filer.FilerConfName, Content: buf.Bytes(),
+			Attributes: &filer_pb.FuseAttributes{Md5: util.Md5(buf.Bytes())},
+		})
 	}
 	return s
 }
@@ -85,6 +90,16 @@ func (s *bucketAdoptTestFilerServer) UpdateEntry(_ context.Context, req *filer_p
 	defer s.mu.Unlock()
 	if s.saves++; s.saves == s.failSave {
 		return nil, status.Error(codes.Unavailable, "save refused")
+	}
+	if run := s.beforeSave; run != nil {
+		s.beforeSave = nil
+		run()
+	}
+	for _, clause := range req.GetCondition().GetClauses() {
+		current := s.entries[util.NewFullPath(req.Directory, req.Entry.Name)]
+		if clause.Kind == filer_pb.WriteCondition_IF_ETAG_MATCH && (current == nil || clause.Etags[0] != filer.ETag(current)) {
+			return nil, status.Error(codes.FailedPrecondition, "precondition failed")
+		}
 	}
 	s.put(req.Directory, req.Entry)
 	s.ops = append(s.ops, "save "+s.ruleText())
@@ -151,6 +166,23 @@ func (s *bucketAdoptTestFilerServer) savedConf() *filer.FilerConf {
 		_ = fc.LoadFromBytes(entry.Content)
 	}
 	return fc
+}
+
+// saveAnotherRule adds the rule /meanwhile/ to filer.conf, as another writer.
+func (s *bucketAdoptTestFilerServer) saveAnotherRule(t *testing.T) {
+	s.saveRule(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/meanwhile/", ReadOnly: true})
+}
+
+// saveRule sets rule in filer.conf, as another writer.
+func (s *bucketAdoptTestFilerServer) saveRule(t *testing.T, rule *filer_pb.FilerConf_PathConf) {
+	fc := s.savedConf()
+	require.NoError(t, fc.SetLocationConf(rule))
+	var buf bytes.Buffer
+	require.NoError(t, fc.ToText(&buf))
+	s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{
+		Name: filer.FilerConfName, Content: buf.Bytes(),
+		Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), Md5: util.Md5(buf.Bytes())},
+	})
 }
 
 func runBucketAdopt(t *testing.T, s *bucketAdoptTestFilerServer, args ...string) (string, error) {
@@ -313,6 +345,58 @@ func TestS3BucketAdoptFailedMove(t *testing.T) {
 		checkUndone(t, s)
 	})
 
+	t.Run("a rule changed meanwhile stays", func(t *testing.T) {
+		s := newBucketAdoptTestFilerServer(t, rules()...)
+		changed := &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/", Collection: "mycol", Replication: "010", Ttl: "1d"}
+		s.onRename = func() error {
+			s.saveRule(t, changed)
+			return status.Error(codes.Unavailable, "store down")
+		}
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.ErrorContains(t, err, "store down; path rules /buckets/mydata/ changed since they were saved and are left")
+		bucketRule, found := s.savedConf().GetLocationConf("/buckets/mydata/")
+		require.True(t, found)
+		assert.True(t, proto.Equal(changed, bucketRule), "%v", bucketRule)
+	})
+
+	t.Run("the undo restores a rule saved just before the command's save", func(t *testing.T) {
+		s := newBucketAdoptTestFilerServer(t, rules()...)
+		s.beforeSave = func() {
+			s.saveRule(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/", Replication: "001"})
+		}
+		s.onRename = func() error { return status.Error(codes.Unavailable, "store down") }
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.EqualError(t, err, "move /mydata => /buckets/mydata: rpc error: code = Unavailable desc = store down")
+		bucketRule, found := s.savedConf().GetLocationConf("/buckets/mydata/")
+		require.True(t, found)
+		assert.True(t, proto.Equal(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/", Replication: "001"}, bucketRule), "%v", bucketRule)
+	})
+
+	t.Run("an undo that cannot save names what to put back", func(t *testing.T) {
+		s := newBucketAdoptTestFilerServer(t, rules()...)
+		s.onRename = func() error { return status.Error(codes.Unavailable, "store down") }
+		s.failSave = 2
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.ErrorContains(t, err, "undo the path rules still as saved under /buckets/mydata/ by hand: remove /buckets/mydata/ with fs.configure -delete and add back {")
+		require.Regexp(t, `"replication":\s*"010"`, err.Error())
+	})
+
+	t.Run("an undo that cannot save leaves a rule changed meanwhile", func(t *testing.T) {
+		s := newBucketAdoptTestFilerServer(t,
+			&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol"},
+			&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Ttl: "7d"},
+		)
+		s.onRename = func() error {
+			s.saveRule(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/logs/", Ttl: "1d"})
+			return status.Error(codes.Unavailable, "store down")
+		}
+		s.failSave = 2
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.ErrorContains(t, err, "remove /buckets/mydata/ with fs.configure -delete")
+		require.ErrorContains(t, err, "leave /buckets/mydata/logs/, changed since")
+		assert.NotContains(t, err.Error(), "remove /buckets/mydata/logs/")
+	})
+
 	t.Run("part of the directory moved", func(t *testing.T) {
 		s := newBucketAdoptTestFilerServer(t, rules()...)
 		s.onRename = func() error {
@@ -334,11 +418,7 @@ func TestS3BucketAdoptRemovesOldRulesFromCurrentConf(t *testing.T) {
 		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Ttl: "7d"},
 	)
 	s.onRename = func() error {
-		fc := s.savedConf()
-		fc.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/meanwhile/", ReadOnly: true})
-		var buf bytes.Buffer
-		require.NoError(t, fc.ToText(&buf))
-		s.put(filer.DirectoryEtcSeaweedFS, &filer_pb.Entry{Name: filer.FilerConfName, Content: buf.Bytes()})
+		s.saveAnotherRule(t)
 		return nil
 	}
 	_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
@@ -352,6 +432,20 @@ func TestS3BucketAdoptRemovesOldRulesFromCurrentConf(t *testing.T) {
 	s.failSave = 2
 	_, err = runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
 	require.ErrorContains(t, err, "moved /mydata => /buckets/mydata, but its old path rules /mydata/ /mydata/logs/ are left, run the command again to remove them: ")
+}
+
+func TestS3BucketAdoptKeepsOldRulesChangedAfterTheCopy(t *testing.T) {
+	s := newBucketAdoptTestFilerServer(t,
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol"},
+		&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Ttl: "7d"},
+	)
+	s.onRename = func() error {
+		s.saveRule(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Ttl: "30d"})
+		return nil
+	}
+	_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+	require.EqualError(t, err, "moved /mydata => /buckets/mydata, but its old path rules /mydata/logs/ changed since they were copied under /buckets/mydata/ and are left: compare them with fs.configure and remove them with -delete")
+	assert.Equal(t, "/buckets/mydata/ /buckets/mydata/logs/ /mydata/logs/", s.ruleText())
 }
 
 func TestS3BucketAdoptReportsSettingsFromRulesAbove(t *testing.T) {
@@ -535,6 +629,36 @@ func TestSameMovedEntry(t *testing.T) {
 	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000, Inode: 5}}, target))
 	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Crtime: 1700000001}}, target))
 	assert.False(t, sameMovedEntry(source, &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Crtime: 1700000000}}, target))
+}
+
+func TestS3BucketAdoptChecksWormRetentionOfRulesSavedMeanwhile(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		bucket, another *filer_pb.FilerConf_PathConf
+		want            string
+	}{
+		{
+			name:    "under the bucket",
+			bucket:  &filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol", Worm: proto.Bool(true)},
+			another: &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/logs/", Worm: proto.Bool(false)},
+			want:    "/buckets/mydata/logs/ /mydata/",
+		},
+		{
+			name:    "under the directory",
+			bucket:  &filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol"},
+			another: &filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Worm: proto.Bool(true)},
+			want:    "/mydata/ /mydata/logs/",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newBucketAdoptTestFilerServer(t, tc.bucket)
+			s.beforeSave = func() { s.saveRule(t, tc.another) }
+			_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+			assert.EqualError(t, err, "save filer.conf: path rules would shorten the WORM retention of the files moved to /buckets/mydata/logs/")
+			assert.Empty(t, s.renames)
+			assert.Equal(t, tc.want, s.ruleText())
+		})
+	}
 }
 
 func TestS3BucketAdoptRefusesShorterWormRetention(t *testing.T) {

@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -10,13 +11,17 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/seaweedfs/raft"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
@@ -74,6 +79,63 @@ func TestBucketSizeMetricsTickWithoutLockDropsGauges(t *testing.T) {
 		if n := testutil.CollectAndCount(g); n != 0 {
 			t.Errorf("after a tick without the lock, %s has %d series, want 0", name, n)
 		}
+	}
+}
+
+// What somebody else changes while the quotas are enforced must hold: a path rule
+// they save stays in filer.conf, a bucket whose quota they remove, too early
+// to find the read-only flag, does not stay read-only, and one they lock
+// themselves after removing its quota stays locked.
+func TestEnforceBucketQuotasKeepsChangesMadeMeanwhile(t *testing.T) {
+	t.Cleanup(stats.ResetBucketSizeMetrics)
+	const confKey, bucketKey = filer.DirectoryEtcSeaweedFS + "/" + filer.FilerConfName, "/buckets/full"
+	for _, tc := range []struct {
+		name                       string
+		removeQuota, lockMeanwhile bool
+		wantReadOnly               bool
+	}{
+		{name: "quota kept", wantReadOnly: true},
+		{name: "quota removed", removeQuota: true},
+		{name: "quota removed and bucket locked", removeQuota: true, lockMeanwhile: true, wantReadOnly: true},
+	} {
+		f := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{bucketKey: {Name: "full", IsDirectory: true, Quota: 1000}}}
+		conf := func() *filer.FilerConf {
+			fc := filer.NewFilerConf()
+			require.NoError(t, fc.LoadFromBytes(f.entries[confKey].Content))
+			return fc
+		}
+		save := func(fc *filer.FilerConf) {
+			var buf bytes.Buffer
+			require.NoError(t, fc.ToText(&buf))
+			f.entries[confKey] = &filer_pb.Entry{
+				Name: filer.FilerConfName, Content: buf.Bytes(),
+				Attributes: &filer_pb.FuseAttributes{Md5: util.Md5(buf.Bytes())},
+			}
+		}
+		save(filer.NewFilerConf())
+		f.beforeUpdate = func() {
+			f.beforeUpdate = nil
+			fc := conf()
+			require.NoError(t, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/meanwhile/", Ttl: "1d"}))
+			if tc.lockMeanwhile {
+				require.NoError(t, fc.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/full/", ReadOnly: true}))
+			}
+			save(fc)
+			if tc.removeQuota {
+				f.entries[bucketKey].Quota = 0
+			}
+		}
+
+		s3a := newHeadBucketTestServer(t, f)
+		s3a.enforceBucketQuotas(context.Background(), []*filer_pb.Entry{{Name: "full", Quota: 1000}}, map[string]*CollectionInfo{"full": {Size: 2000}})
+
+		require.Equal(t, tc.wantReadOnly, conf().MatchStorageRule("/buckets/full/").ReadOnly, tc.name)
+		wantGauge := 0.0
+		if tc.wantReadOnly {
+			wantGauge = 1
+		}
+		require.Equal(t, wantGauge, testutil.ToFloat64(stats.S3BucketReadOnlyGauge.WithLabelValues("full")), tc.name)
+		require.Equal(t, "1d", conf().MatchStorageRule("/meanwhile/").Ttl)
 	}
 }
 

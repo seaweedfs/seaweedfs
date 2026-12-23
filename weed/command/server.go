@@ -17,15 +17,22 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	flag "github.com/seaweedfs/seaweedfs/weed/util/fla9"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
+	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 )
 
 type ServerOptions struct {
-	cpuprofile *string
-	memprofile *string
-	debug      *bool
-	debugPort  *int
-	v          VolumeServerOptions
+	cpuprofile          *string
+	memprofile          *string
+	debug               *bool
+	debugPort           *int
+	memoryRefusePercent *int
+	v                   VolumeServerOptions
 }
+
+// memoryRefusePercentUsage describes the one -memoryRefusePercent of weed
+// server and weed mini: the memory monitor is per process, so the flag covers
+// every server the process runs.
+const memoryRefusePercentUsage = "refuse new data requests with 503 in every server of this process (volume reads and uploads, filer uploads, S3 object reads and writes) while the container's memory in use (cgroup v2, clean file cache excluded) is at or above this percent of its limit, and admit them again 10 points lower; 0 disables"
 
 var (
 	serverOptions        ServerOptions
@@ -98,6 +105,7 @@ func init() {
 	serverOptions.memprofile = cmdServer.Flag.String("memprofile", "", "memory profile output file")
 	serverOptions.debug = cmdServer.Flag.Bool("debug", false, "serves runtime profiling data, e.g., http://localhost:6060/debug/pprof/goroutine?debug=2")
 	serverOptions.debugPort = cmdServer.Flag.Int("debug.port", 6060, "http port for debugging")
+	serverOptions.memoryRefusePercent = cmdServer.Flag.Int("memoryRefusePercent", 0, memoryRefusePercentUsage)
 
 	masterOptions.port = cmdServer.Flag.Int("master.port", 9333, "master server http listen port")
 	masterOptions.portGrpc = cmdServer.Flag.Int("master.port.grpc", 0, "master server grpc listen port")
@@ -537,6 +545,11 @@ func runServer(cmd *Command, args []string) bool {
 	}
 
 	serverWhiteList := util.StringSplit(*serverWhiteListOption, ",")
+
+	// One monitor serves every server in this process, so it is started once
+	// here, before any of them; their own -memoryRefusePercent options are
+	// not registered by weed server and stay nil.
+	mempressure.Start(*serverOptions.memoryRefusePercent)
 
 	if *isStartingFiler {
 		if *filerOptions.diskType == "" && *serverOptions.v.diskType != "" {

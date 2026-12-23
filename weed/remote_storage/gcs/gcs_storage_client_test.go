@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/storage"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -105,6 +106,47 @@ func TestGCSReadNotFoundClassification(t *testing.T) {
 			_, err = client.ReadFileAsStream(context.Background(), loc, 0, 10)
 			require.Equal(t, tt.notFound, err == remote_storage.ErrRemoteObjectNotFound, "ReadFileAsStream: %v", err)
 			require.Equal(t, tt.wantLists, tt.gcs.listCalls.Load())
+		})
+	}
+}
+
+func TestGCSReadIfMatch(t *testing.T) {
+	tests := []struct {
+		name          string
+		ifMatch       string
+		statted, live string // generations, with the ETag etag-<generation>
+		wantErr       error
+	}{
+		{"same object", "etag-1", "1", "1", nil},
+		{"replaced object", "etag-1", "2", "2", remote_storage.ErrRemoteObjectChanged},
+		{"replaced between the check and the read", "etag-1", "1", "2", remote_storage.ErrRemoteObjectChanged},
+		{"no condition", "", "2", "2", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/storage/v1/b/") {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"name":"dir/obj.bin","bucket":"bucket","size":"7","etag":"etag-`+tt.statted+`","generation":"`+tt.statted+`"}`)
+					return
+				}
+				if generation := r.Header.Get("x-goog-if-generation-match"); generation != "" && generation != tt.live {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+				http.ServeContent(w, r, "", time.Unix(1700000000, 0), strings.NewReader("content"))
+			}))
+			t.Cleanup(srv.Close)
+			client, err := storage.NewClient(context.Background(), option.WithEndpoint(srv.URL+"/storage/v1/"), option.WithoutAuthentication())
+			require.NoError(t, err)
+			t.Cleanup(func() { client.Close() })
+			gcs := &gcsRemoteStorageClient{conf: &remote_pb.RemoteConf{Name: "test"}, client: client}
+
+			data, err := gcs.ReadFile(&remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: "/dir/obj.bin", IfMatchEtag: tt.ifMatch}, 2, 4)
+			require.ErrorIs(t, err, tt.wantErr)
+			if tt.wantErr == nil {
+				require.Equal(t, "nten", string(data))
+			}
 		})
 	}
 }

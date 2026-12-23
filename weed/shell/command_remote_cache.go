@@ -218,7 +218,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 		}
 		localEntry, exists := localFiles[remotePath]
 		if !exists ||
-			localEntry.RemoteEntry.RemoteETag != remoteEntry.RemoteETag ||
+			!remote_storage.SameETag(localEntry.RemoteEntry.RemoteETag, remoteEntry.RemoteETag) ||
 			localEntry.RemoteEntry.RemoteMtime < remoteEntry.RemoteMtime ||
 			(remoteEntry.RemoteContentEncoding != nil &&
 				localEntry.RemoteEntry.GetRemoteContentEncoding() != remoteEntry.GetRemoteContentEncoding()) {

@@ -8,6 +8,10 @@ const (
 	smartLogSize = 512
 )
 
+// retainAsyncEvent is RAE, bit 15 of Get Log Page's CDW10: this read does not
+// clear the asynchronous event of the page (NVMe 1.3 §5.14).
+const retainAsyncEvent uint32 = 1 << 15
+
 // handleGetLogPage services admin opcode 0x02.
 //
 // P3 initially implements only ANA log page 0x0c. Identify still does not
@@ -69,13 +73,17 @@ func (s *Session) handleANALogPage(req *Request, length uint32, offset uint64) e
 	}
 
 	buf := make([]byte, anaLogSize)
-	changeCount := prov.ANAChangeCount()
+	report := readANAReport(prov)
+	// The read clears the event, unless it fails or retains the event.
+	if offset < anaLogSize && req.capsule.D10&retainAsyncEvent == 0 {
+		report = s.ctrl.tellANA(prov)
+	}
 	groupID := prov.ANAGroupID()
 	if groupID == 0 {
 		groupID = 1
 	}
 
-	binary.LittleEndian.PutUint64(buf[0:], changeCount)
+	binary.LittleEndian.PutUint64(buf[0:], report.changeCount)
 	binary.LittleEndian.PutUint16(buf[8:], 1) // NGRPS
 
 	// Single ANA group descriptor:
@@ -87,8 +95,8 @@ func (s *Session) handleANALogPage(req *Request, length uint32, offset uint64) e
 	// [48:52] NSID
 	binary.LittleEndian.PutUint32(buf[16:], groupID)
 	binary.LittleEndian.PutUint32(buf[20:], 1)
-	binary.LittleEndian.PutUint64(buf[24:], changeCount)
-	buf[32] = byte(prov.ANAState())
+	binary.LittleEndian.PutUint64(buf[24:], report.changeCount)
+	buf[32] = byte(report.state)
 	binary.LittleEndian.PutUint32(buf[48:], s.handler.NSID())
 
 	s.enqueueLogPageResponse(req, buf, length, offset)

@@ -219,6 +219,7 @@ func TestRemoteCacheSyncsAMount(t *testing.T) {
 		{name: "cached", local: mountedFile("v1", "cached v1"), remoteETag: "v1", want: "v1 [cached v1]"},
 		{name: "not cached yet", local: mountedFile("v1"), remoteETag: "v1", want: "v1 [cached v1]"},
 		{name: "written locally, not uploaded yet", local: mountedFile("v1", "written"), remoteETag: "v1", want: "v1 [written]"},
+		{name: "uploaded, then listed without the quotes of its ETag", local: mountedFile(`"v1"`, "cached v1"), remoteETag: "v1", want: `"v1" [cached v1]`},
 		{name: "changed on the remote", local: mountedFile("v1", "cached v1"), remoteETag: "v2", want: "v2 [cached v2]"},
 		{name: "new on the remote", remoteETag: "v1", want: "v1 [cached v1]"},
 		{name: "a local file with the name of a remote one", local: localOnly, remoteETag: "v1", want: " [written]"},

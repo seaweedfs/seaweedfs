@@ -44,3 +44,42 @@ func TestRecvH2CDataRangeBounds(t *testing.T) {
 		})
 	}
 }
+
+// 8 KiB for fabrics and admin commands, and what Identify reports as IOCCSZ on
+// an I/O queue.
+func TestParseCapsuleDataBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		qid    uint16
+		size   uint32
+		reject bool
+	}{
+		{"admin-exact-bound", 0, 8192, false},
+		{"admin-bound-plus-one", 0, 8193, true},
+		{"io-exact-bound", 1, DefaultMaxH2CDataLength, false},
+		{"io-bound-plus-one", 1, DefaultMaxH2CDataLength + 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream bytes.Buffer
+			if err := NewWriter(&stream).SendWithData(pduCapsuleCmd, 0, &CapsuleCommand{}, capsuleCmdSize, make([]byte, tc.size)); err != nil {
+				t.Fatal(err)
+			}
+			s := &Session{wire: newTCPPDUTransport(&stream), qid: tc.qid}
+			if _, err := s.wire.Dequeue(); err != nil {
+				t.Fatal(err)
+			}
+			unread := stream.Len()
+			req, err := s.parseCapsule()
+			if tc.reject {
+				if err == nil {
+					t.Fatalf("a capsule with %d bytes of data was accepted", tc.size)
+				}
+				if n := unread - stream.Len(); n != 0 {
+					t.Fatalf("the target read %d bytes of the data that it refused", n)
+				}
+			} else if err != nil || len(req.payload) != int(tc.size) {
+				t.Fatalf("a capsule with %d bytes of data was refused: %v", tc.size, err)
+			}
+		})
+	}
+}

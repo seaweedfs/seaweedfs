@@ -1,6 +1,7 @@
 pub mod config;
 pub mod images;
 pub mod malloc_tuning;
+pub mod memory_pressure;
 pub mod metrics;
 pub mod open_file_limit;
 pub mod remote_storage;

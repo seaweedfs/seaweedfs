@@ -214,7 +214,8 @@ func ecFreeShardCount(loc *DiskLocation, dataShardCount int) int32 {
 	if dataShardCount <= 0 {
 		return 0
 	}
-	if loc.MaxVolumeCount <= 0 {
+	maxVolumeCount := atomic.LoadInt32(&loc.MaxVolumeCount)
+	if maxVolumeCount <= 0 {
 		const unlimitedFree = int32(1 << 30)
 		used := int32(loc.VolumesLen())*int32(dataShardCount) + int32(loc.EcShardCount())
 		if used >= unlimitedFree {
@@ -222,7 +223,7 @@ func ecFreeShardCount(loc *DiskLocation, dataShardCount int) int32 {
 		}
 		return unlimitedFree - used
 	}
-	free := (loc.MaxVolumeCount - int32(loc.VolumesLen())) * int32(dataShardCount)
+	free := (maxVolumeCount - int32(loc.VolumesLen())) * int32(dataShardCount)
 	free -= int32(loc.EcShardCount())
 	if free < 0 {
 		return 0
@@ -293,6 +294,15 @@ func (s *Store) CollectErasureCodingHeartbeat() *master_pb.Heartbeat {
 
 }
 
+// ecShardMount carries the requested disk type and the announcement snapshot
+// taken while the loader still holds the disk's EC volume lock.
+type ecShardMount struct {
+	sourceDiskType string
+	quarantined    bool
+	diskType       types.DiskType
+	shardSize      uint64
+}
+
 func (s *Store) MountEcShards(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, sourceDiskType string) error {
 	// Serialize against full teardown and the other canonical-EC-file writers for
 	// this vid (which all hold the per-vid lifecycle lock) so a fresh generation
@@ -303,7 +313,8 @@ func (s *Store) MountEcShards(collection string, vid needle.VolumeId, shardId er
 	defer lifecycle.Unlock()
 
 	ownersBefore := s.EcShardOwnerDisks(vid, []erasure_coding.ShardId{shardId})
-	ecVolume, diskId, err := s.LoadEcShardAcrossDisks(collection, vid, shardId)
+	mount := ecShardMount{sourceDiskType: sourceDiskType}
+	ecVolume, diskId, err := s.loadEcShardAcrossDisks(collection, vid, shardId, &mount)
 	if err != nil {
 		return err
 	}
@@ -312,22 +323,15 @@ func (s *Store) MountEcShards(collection string, vid needle.VolumeId, shardId er
 	// caller moving the shard here keeps its source copy on this error. A
 	// shard this call loaded is dropped again, so it does not draw later
 	// copies to the same disk.
-	if _, _, quarantined := ecVolume.GetIoErrorState(); quarantined {
+	if mount.quarantined {
 		if location := s.Locations[diskId]; !slices.Contains(ownersBefore, location) {
 			location.UnloadEcShard(vid, shardId)
 		}
 		return fmt.Errorf("ec volume %d on disk %d is quarantined after IO errors, shard %d not announced", vid, diskId, shardId)
 	}
 
-	// Apply the orchestrator-supplied source disk type so the EC
-	// volume reports under it instead of the location's. Empty means
-	// "fall back to location's disk type" (#9423).
-	if sourceDiskType != "" {
-		ecVolume.SetDiskType(types.ToDiskType(sourceDiskType))
-	}
-
 	si := erasure_coding.NewShardsInfo()
-	si.Set(erasure_coding.NewShardInfo(shardId, erasure_coding.ShardSize(ecVolume.ShardSize())))
+	si.Set(erasure_coding.NewShardInfo(shardId, erasure_coding.ShardSize(mount.shardSize)))
 	// Same counts the full EC heartbeat carries, so a volume the master first
 	// learns of here does not read 0 files until the next full heartbeat.
 	fileCount, deleteCount := ecVolume.FileAndDeleteCount()
@@ -336,7 +340,7 @@ func (s *Store) MountEcShards(collection string, vid needle.VolumeId, shardId er
 		Collection:  collection,
 		EcIndexBits: uint32(si.Bitmap()),
 		ShardSizes:  si.SizesInt64(),
-		DiskType:    string(ecVolume.DiskType()),
+		DiskType:    string(mount.diskType),
 		ExpireAtSec: ecVolume.ExpireAtSec,
 		DiskId:      uint32(diskId),
 		FileCount:   fileCount,
@@ -353,6 +357,10 @@ func (s *Store) MountEcShards(collection string, vid needle.VolumeId, shardId er
 // themselves (MountEcShards), while same-server repoints that must not flip
 // the master's registration use it directly.
 func (s *Store) LoadEcShardAcrossDisks(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId) (*erasure_coding.EcVolume, uint32, error) {
+	return s.loadEcShardAcrossDisks(collection, vid, shardId, nil)
+}
+
+func (s *Store) loadEcShardAcrossDisks(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, mount *ecShardMount) (*erasure_coding.EcVolume, uint32, error) {
 	// The .ecx index file may live on a different disk than the one
 	// holding the .ec?? shard being mounted: ec.balance / ec.rebuild can
 	// place the .ecx on one local disk while later distributing shards
@@ -390,7 +398,7 @@ func (s *Store) LoadEcShardAcrossDisks(collection string, vid needle.VolumeId, s
 				}
 			}
 		}
-		ecVolume, err := location.loadEcShardWithIdxDir(collection, vid, shardId, idxDir)
+		ecVolume, err := location.loadEcShardWithIdxDir(collection, vid, shardId, idxDir, mount)
 		if err == nil {
 			return ecVolume, uint32(diskId), nil
 		}
@@ -610,6 +618,18 @@ func (s *Store) CollectEcShards(vid needle.VolumeId, shardFileNames []string) (e
 		}
 	}
 	return
+}
+
+// EcLayoutVolume returns the EcVolume of vid whose layout the shards on this
+// server are read with, and the encode-time dat size; see PreferRecordedLayout.
+func (s *Store) EcLayoutVolume(vid needle.VolumeId) (*erasure_coding.EcVolume, int64, error) {
+	var evs []*erasure_coding.EcVolume
+	for _, location := range s.Locations {
+		if ev, found := location.FindEcVolume(vid); found {
+			evs = append(evs, ev)
+		}
+	}
+	return erasure_coding.PreferRecordedLayout(evs)
 }
 
 func (s *Store) DestroyEcVolume(vid needle.VolumeId) {

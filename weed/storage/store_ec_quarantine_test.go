@@ -189,6 +189,7 @@ func TestMountEcShardsRefusesQuarantinedEcVolume(t *testing.T) {
 		<-store.NewEcShardsChan
 	}
 
+	diskType := ecVolume.DiskType()
 	ecVolume.MarkIoQuarantined()
 	if err := store.MountEcShards("", vid, last, ""); err == nil {
 		t.Error("mount onto a quarantined ec volume succeeded")
@@ -196,11 +197,13 @@ func TestMountEcShardsRefusesQuarantinedEcVolume(t *testing.T) {
 	if _, _, found := store.FindEcShard(vid, last); found {
 		t.Error("the refused shard stayed loaded")
 	}
-	if err := store.MountEcShards("", vid, 0, ""); err == nil {
+	if err := store.MountEcShards("", vid, 0, "nvme"); err == nil {
 		t.Error("remount of a shard on a quarantined ec volume succeeded")
 	}
-	if _, _, found := store.FindEcShard(vid, 0); !found {
+	if _, shard, found := store.FindEcShard(vid, 0); !found {
 		t.Error("a refused remount unloaded a shard that was already mounted")
+	} else if ecVolume.DiskType() != diskType || shard.DiskType != diskType {
+		t.Errorf("refused remount changed disk type: volume %q, shard %q, want %q", ecVolume.DiskType(), shard.DiskType, diskType)
 	}
 	store.Locations[0].ecShardNotifyHandler("", vid, last, ecVolume)
 	if pending := len(store.NewEcShardsChan); pending != 0 {
