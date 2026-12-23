@@ -242,6 +242,45 @@ func TestMergingFlushKeepsTheWriteOverAnObjectCachedAgain(t *testing.T) {
 	}
 }
 
+// peerWriteBeside stores a peer's write of data at offset. Its chunks change
+// without a fresh sync stamp, so the filer clears the stamp.
+func (s *remoteCachePeer) peerWriteBeside(offset int64, data string) *filer_pb.Entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 2, FileKey: uint64(len(s.entry.Chunks)), Cookie: 1}, Offset: offset, Size: uint64(len(data)), ModifiedTsNs: time.Now().UnixNano()}
+	s.blobs[chunk.GetFileIdString()] = []byte(data)
+	s.entry.Chunks = append(s.entry.Chunks, chunk)
+	s.entry.RemoteEntry.LastLocalSyncTsNs = 0
+	s.clock = max(s.clock, s.entry.CommitTsNs) + 1
+	s.entry.CommitTsNs = s.clock
+	return proto.Clone(s.entry).(*filer_pb.Entry)
+}
+
+// The handle merged the new copy from its update event, then a peer wrote
+// another range: merging that write gave the copy back the time of its
+// fetch, and the copy hid the handle's write.
+func TestMergedCopyKeepsItsOrderThroughALaterPeerWrite(t *testing.T) {
+	w, handle, peer := openRemoteOnlyFile(t)
+	w.option.ConcurrentWriteMerge = true
+	writeInlineFile(t, w, handle, 3, "AB")
+	peer.mu.Lock()
+	peer.evict()
+	peer.mu.Unlock()
+	resp, err := peer.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{Directory: "/dir", Name: "file"})
+	if err != nil {
+		t.Fatalf("cache again: %v", err)
+	}
+	w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: "/dir/file", Entry: resp.Entry, TsNs: resp.LogTsNs})
+	wrote := peer.peerWriteBeside(8, "P")
+	w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: "/dir/file", Entry: wrote, TsNs: wrote.CommitTsNs})
+	if base := w.GetHandle(FileHandleId(handle)).baseEntry.Load(); len(base.GetChunks()) != len(wrote.Chunks) {
+		t.Fatalf("the handle did not merge the peer's write: base %v", base)
+	}
+	if got, want := storedInlineFile(t, w, handle, peer.g6ConditionalPeer), "012AB567P9"; string(got) != want {
+		t.Fatalf("stored %q, want %q", got, want)
+	}
+}
+
 func TestFallocateOfRemoteOnlyFileKeepsItsContent(t *testing.T) {
 	w, handle, peer := openRemoteOnlyFile(t)
 	if code := w.Fallocate(nil, &fuse.FallocateIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: 0, Length: 16}); code != fuse.OK {

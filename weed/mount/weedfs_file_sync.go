@@ -1070,6 +1070,8 @@ const maxContentFlushMerges = 3
 // the handle's size and clips stored chunks at the lowest size truncated to
 // (truncatedTo, or -1); otherwise the stored size stands unless the handle
 // changed its size or wrote past it. A time both sides moved keeps the later.
+// A chunk both hold keeps the earlier time: the handle may have ordered a
+// cached copy under its writes (orderedAsBaseCopy).
 // A different file at the path, inline content changed on both sides,
 // inline content next to chunks (reads stop at the inline bytes), a manifest
 // across the truncate (its members keep their sizes), a local truncate across
@@ -1095,9 +1097,9 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 		inBase[contentChunkKey(c)] = true
 		baseFiles[contentFileIdKey(c)] = true
 	}
-	inLocal := make(map[string]bool, len(local.Chunks))
+	inLocal := make(map[string]*filer_pb.FileChunk, len(local.Chunks))
 	for _, c := range local.Chunks {
-		inLocal[contentChunkKey(c)] = true
+		inLocal[contentChunkKey(c)] = c
 	}
 	localSize := filer.FileSize(local)
 	if truncatedTo < 0 && localSize < filer.FileSize(base) {
@@ -1108,13 +1110,17 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	for _, c := range stored.Chunks {
 		key := contentChunkKey(c)
 		peerChanged = peerChanged || !inBase[key]
-		if truncatedTo >= 0 && c.Offset+int64(c.Size) > truncatedTo && !baseFiles[contentFileIdKey(c)] && !inLocal[key] {
+		held := inLocal[key]
+		if truncatedTo >= 0 && c.Offset+int64(c.Size) > truncatedTo && !baseFiles[contentFileIdKey(c)] && held == nil {
 			return nil, false
 		}
-		if inBase[key] != inLocal[key] || truncatedTo >= 0 && c.Offset >= truncatedTo {
+		if inBase[key] != (held != nil) || truncatedTo >= 0 && c.Offset >= truncatedTo {
 			continue
 		}
 		c = proto.Clone(c).(*filer_pb.FileChunk)
+		if held != nil {
+			c.ModifiedTsNs = min(c.ModifiedTsNs, held.ModifiedTsNs)
+		}
 		if truncatedTo >= 0 && c.Offset+int64(c.Size) > truncatedTo {
 			if c.IsChunkManifest {
 				return nil, false
