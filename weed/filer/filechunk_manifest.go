@@ -462,7 +462,7 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 	var shouldRetry bool
 	var totalWritten int
 
-	for waitTime := time.Second; waitTime < util.RetryWaitTime; waitTime += waitTime / 2 {
+	for backoff := util.NewRetryBackoff(); backoff.Retrying(); {
 		// Check for context cancellation before starting retry loop
 		select {
 		case <-ctx.Done():
@@ -528,11 +528,16 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 		if err == nil && failed && refreshUrls != nil {
 			refreshUrls()
 		}
-		// all nodes have tried it
-		if retriedCnt == len(urlStrings) {
+		// all nodes have tried it; only a mount's retry time budget waits
+		// for an overloaded one
+		if retriedCnt == len(urlStrings) && (util.RetryTotalTime <= 0 || errors.Is(err, util_http.ErrNotFound)) {
 			break
 		}
 		if err != nil && shouldRetry {
+			waitTime, ok := backoff.Next(err)
+			if !ok {
+				break
+			}
 			glog.V(0).InfofCtx(ctx, "retry reading in %v", waitTime)
 			// Sleep with proper context cancellation and timer cleanup
 			timer := time.NewTimer(waitTime)

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -978,4 +980,96 @@ func TestMaybeManifestizeKeepsOrderBelowSmallBatch(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, store.nextID)
 	assertEqualChunks(t, chunks, packed)
+}
+
+func withRetryTimes(t *testing.T, waitTime, totalTime time.Duration) {
+	oldWait, oldTotal := util.RetryWaitTime, util.RetryTotalTime
+	util.RetryWaitTime, util.RetryTotalTime = waitTime, totalTime
+	t.Cleanup(func() { util.RetryWaitTime, util.RetryTotalTime = oldWait, oldTotal })
+}
+
+// refusingManifestServer answers the first refusals reads with 429, then serves
+// the manifest.
+func refusingManifestServer(t *testing.T, manifestBytes []byte, refusals int32) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) <= refusals {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(manifestBytes)))
+		w.Write(manifestBytes)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &calls
+}
+
+// A mount with a retry time budget reads a manifest the way it reads data
+// chunks: a volume server refusing reads is waited out.
+func TestFetchWholeChunkWaitsOutRefusalWithinBudget(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 30*time.Second)
+	manifestBytes, err := proto.Marshal(&filer_pb.FileChunkManifest{
+		Chunks: []*filer_pb.FileChunk{{FileId: "100,abc", Offset: 0, Size: 8}},
+	})
+	require.NoError(t, err)
+	srv, calls := refusingManifestServer(t, manifestBytes, 1)
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{srv.URL + "/5,abc"}, nil
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	require.NoError(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, nil, nil))
+	assert.Equal(t, int32(2), calls.Load())
+	assert.Equal(t, manifestBytes, bytesBuffer.Bytes())
+}
+
+// Without a budget the manifest read keeps its single pass.
+func TestFetchWholeChunkRefusalWithoutBudgetFailsAtOnce(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 0)
+	srv, calls := refusingManifestServer(t, []byte("unused"), 3)
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{srv.URL + "/5,abc"}, nil
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	assert.ErrorIs(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, nil, nil), util_http.ErrTooManyRequests)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+// A manifest no location has is not waited for under a budget either.
+func TestFetchWholeChunkNotFoundWithinBudgetFailsAtOnce(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 30*time.Second)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{srv.URL + "/5,abc"}, nil
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	assert.ErrorIs(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, nil, nil), util_http.ErrNotFound)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+// At a -readRetryTime of 1s the manifest read still makes its pass instead of
+// returning an empty manifest it never fetched.
+func TestFetchWholeChunkAlwaysMakesOnePass(t *testing.T) {
+	withRetryTimes(t, time.Second, 0)
+	manifestBytes, err := proto.Marshal(&filer_pb.FileChunkManifest{
+		Chunks: []*filer_pb.FileChunk{{FileId: "100,abc", Offset: 0, Size: 8}},
+	})
+	require.NoError(t, err)
+	srv, calls := refusingManifestServer(t, manifestBytes, 0)
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{srv.URL + "/5,abc"}, nil
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	require.NoError(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, nil, nil))
+	assert.Equal(t, int32(1), calls.Load())
+	assert.Equal(t, manifestBytes, bytesBuffer.Bytes())
 }
