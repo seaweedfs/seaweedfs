@@ -788,4 +788,7 @@ func TestMarkSourcesReadonly(t *testing.T) {
 	if healthy.strict {
 		t.Fatalf("the rollback must keep a mark that refuses deletes")
 	}
+	if !slices.Equal(failing.writable, []uint32{7}) || failing.strict {
+		t.Fatalf("expected the replica whose mark failed made writable again, got writable %v strict %v", failing.writable, failing.strict)
+	}
 }
