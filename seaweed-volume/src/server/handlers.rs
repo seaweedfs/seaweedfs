@@ -3968,11 +3968,11 @@ pub async fn post_handler(
 
     // Only compute and validate Content-MD5 when the client provided one
     // (Go only computes MD5 when Content-MD5 header/field is present).
-    // Under fips.mode strict no MD5 is computed: the client's value is kept
-    // unchecked, as Go does under GODEBUG=fips140=only.
+    // Under fips.mode strict no MD5 is computed, and the CRC32C check below
+    // covers the same bytes: the client's value is kept unchecked, as Go does.
     let content_md5 = content_md5.or(parsed_content_md5);
     let original_content_md5 = match &content_md5 {
-        Some(expected) if strict_fips_mode() => Some(expected.clone()),
+        Some(expected) if strict_fips_mode() || content_crc32c.is_some() => Some(expected.clone()),
         Some(_) => Some(compute_md5_base64(uncompressed_data)),
         None => None,
     };
@@ -12233,6 +12233,32 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn http_upload_echoes_the_content_md5_with_a_crc32c() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload = "chunk bytes from the uploader ".repeat(64);
+        let md5 = compute_md5_base64(payload.as_bytes());
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,6e7a0c26{TEST_COOKIE:08x}"))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header("Content-MD5", md5.as_str())
+            .header(
+                CONTENT_CRC32C_HEADER,
+                encode_content_crc32c(crc32c::crc32c(payload.as_bytes())),
+            )
+            .body(Body::from(payload))
+            .unwrap();
+        let response = super::super::volume_server::build_admin_router(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()["Content-MD5"], md5.as_str());
     }
 
     #[tokio::test]

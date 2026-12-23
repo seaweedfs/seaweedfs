@@ -77,6 +77,7 @@ func TestParseUploadContentCrc32c(t *testing.T) {
 	}{
 		{name: "absent", body: data},
 		{name: "match", body: data, crc: right},
+		{name: "with Content-MD5 match", body: data, md5: md5, crc: right},
 		{name: "mismatch", body: data, crc: wrong, wantErr: "did not match crc32c"},
 		{name: "malformed", body: data, crc: "AAAA", wantErr: "not the base64"},
 		{name: "gzipped match", body: gzipped, gzipped: true, crc: right},
@@ -94,6 +95,9 @@ func TestParseUploadContentCrc32c(t *testing.T) {
 				}
 				if pu.OriginalDataSize != len(data) {
 					t.Errorf("OriginalDataSize = %d, want %d", pu.OriginalDataSize, len(data))
+				}
+				if pu.ContentMd5 != c.md5 {
+					t.Errorf("ContentMd5 = %q, want %q", pu.ContentMd5, c.md5)
 				}
 				return
 			}
