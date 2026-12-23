@@ -100,7 +100,9 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 	if start.Sub(time.Unix(0, fh.openedToWrite.Load())) < lostNameWait || !wfs.lostNameOnFiler(ctx, fh, name, nil) {
 		return false
 	}
-	for ; time.Since(start) < lostNameWait && !wfs.keepsTakenName(fh, name); time.Sleep(5 * time.Millisecond) {
+	// It ends as well when the event leaves the handle at a name which another
+	// client's file has.
+	for ; time.Since(start) < lostNameWait && fh.takenName.Load() != name; time.Sleep(5 * time.Millisecond) {
 		if inode, found := wfs.inodeToPath.GetInode(name); !found || inode != fh.inode {
 			// The table is changed first, then the handle.
 			if !wfs.metaCache.WaitForEntryInvalidationsWithin(lostNameWait) {
@@ -113,14 +115,6 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 		}
 	}
 	return false
-}
-
-// keepsTakenName reports whether the event came and left the handle at name,
-// which another client's file has.
-func (wfs *WFS) keepsTakenName(fh *FileHandle, name util.FullPath) bool {
-	lock := wfs.fhLockTable.AcquireLock("keepsTakenName", fh.fh, util.SharedLock)
-	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
-	return fh.takenName == name
 }
 
 type flushNameKey struct{}

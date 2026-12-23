@@ -244,6 +244,9 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 			got.nonAppendWrite != want.nonAppendWrite {
 			t.Fatalf("inode %d: flags differ:\n got %+v\nwant %+v", inode, got, want)
 		}
+		if opened := time.Unix(0, got.openedToWrite.Load()); time.Since(opened) > time.Minute {
+			t.Fatalf("inode %d: counts as opened at %v, want the time of the import", inode, opened)
+		}
 		gm, wm := got.sinceBase.Load(), want.sinceBase.Load()
 		if (gm == nil) != (wm == nil) || gm != nil && (gm.truncatedTo != wm.truncatedTo || gm.rewrote != wm.rewrote || gm.base != got.baseEntry.Load()) {
 			t.Fatalf("inode %d: base mark %+v, want %+v", inode, gm, wm)
@@ -787,7 +790,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
 			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
-			"nameTaken": "crosses", "linkRefresh": "crosses", "followedRename": "dropped", "takenName": "dropped", "openedToWrite": "dropped", "pageWrites": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
+			"nameTaken": "crosses", "linkRefresh": "crosses", "followedRename": "dropped", "takenName": "dropped", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "pageResets": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
 			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt",
 		},

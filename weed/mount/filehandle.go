@@ -89,13 +89,15 @@ type FileHandle struct {
 	followedRename followedRename
 	// takenName is the name another client's file took from this one, which
 	// had unflushed writes: the handle keeps it, and its flushes fail.
-	takenName util.FullPath
+	takenName atomic.Value // util.FullPath
 	// openedToWrite is the time of the last open for writing, in Unix
 	// nanoseconds: see awaitTakenName.
 	openedToWrite atomic.Int64
 
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64
+	// pageResets counts the times the handle gave its unstored pages up.
+	pageResets atomic.Uint64
 
 	// entryVersionTsNs is the filer log position the handle's entry reflects.
 	// State at or below it must not replace the entry — that rolls it back.
@@ -692,6 +694,7 @@ func (fh *FileHandle) advanceEntryVersion(tsNs int64, signature int32) {
 }
 
 func (fh *FileHandle) ResetDirtyPages() {
+	fh.pageResets.Add(1)
 	fh.dirtyPages.Destroy()
 	fh.dirtyPages = newPageWriter(fh, fh.wfs.option.ChunkSizeLimit)
 	fh.dirtyMetadata = false

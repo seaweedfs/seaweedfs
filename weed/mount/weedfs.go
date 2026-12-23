@@ -1727,8 +1727,10 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			fh.adoptPeerBase(proto.Clone(candidate).(*filer_pb.Entry))
 			fh.advanceEntryVersion(candidateTsNs, 0)
 		}
-		if fh.takenName = ""; replacedByAnotherFile(candidate, base) {
-			fh.takenName = filePath
+		if replacedByAnotherFile(candidate, base) {
+			fh.takenName.Store(filePath)
+		} else {
+			fh.takenName.Store(util.FullPath(""))
 		}
 		return
 	}

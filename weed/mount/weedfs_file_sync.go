@@ -170,9 +170,11 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 // name, or nowhere when the file is gone. So it waits for the event.
 func (wfs *WFS) flushAndFollow(fh *FileHandle, uid, gid uint32, allowAsync bool) fuse.Status {
 	for moves := 0; ; moves++ {
-		name := fh.FullPath()
+		name, resets := fh.FullPath(), fh.pageResets.Load()
 		code := wfs.doFlush(context.Background(), fh, uid, gid, allowAsync, metadataFlushTimeout)
-		if code != fuse.EIO || moves == maxContentFlushMerges || !wfs.awaitTakenName(fh, name) {
+		// An append of unknown outcome gave its pages up, so the next flush
+		// has nothing to store: its success would hide the error.
+		if code != fuse.EIO || moves == maxContentFlushMerges || fh.pageResets.Load() != resets || !wfs.awaitTakenName(fh, name) {
 			return code
 		}
 	}

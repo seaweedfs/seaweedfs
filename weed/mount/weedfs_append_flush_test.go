@@ -45,6 +45,8 @@ type appendFiler struct {
 	replaceAfterAppend bool
 	// linkAfterAppend: a peer makes a hard link of the file once an append is stored
 	linkAfterAppend bool
+	// afterLookup, when set, runs once after a lookup read the entry
+	afterLookup func()
 }
 
 func (s *appendFiler) entry() *filer_pb.Entry {
@@ -72,6 +74,10 @@ func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.Lo
 		return nil, ctx.Err()
 	}
 	entry := s.entry()
+	if s.afterLookup != nil {
+		s.afterLookup()
+		s.afterLookup = nil
+	}
 	if entry == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
@@ -934,5 +940,33 @@ func TestAppendFlushFillsSizePublishedAheadOfItsChunk(t *testing.T) {
 	size := uint64(len(firstRecord) + len(ownRecord))
 	if stored.Attributes.FileSize != size || len(stored.Chunks) != 2 || stored.Chunks[1].Offset != int64(len(firstRecord)) {
 		t.Fatalf("stored size %d chunks %v, want the record at %d and size %d", stored.Attributes.FileSize, stored.Chunks, len(firstRecord), size)
+	}
+}
+
+// The answer to an append is lost, the filer's entry is read back, and another
+// mount renames the file. The bytes were given up by then, so the close fails,
+// although a flush to the new name would find nothing left to store.
+func TestAppendOfUnknownOutcomeFailsAfterARename(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.dropAppendReply = true
+	delivered := make(chan struct{})
+	fake.afterLookup = func() {
+		old := fake.entry()
+		moved := proto.Clone(old).(*filer_pb.Entry)
+		moved.Name = "moved"
+		fake.mu.Lock()
+		fake.stored = nil
+		fake.mu.Unlock()
+		time.AfterFunc(50*time.Millisecond, func() {
+			defer close(delivered)
+			deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 6000, EventNotification: &filer_pb.EventNotification{
+				OldEntry: old, NewEntry: moved, NewParentPath: "/dir", Signatures: []int32{77},
+			}})
+		})
+	}
+	code := flushAppendHandle(wfs, fh)
+	<-delivered
+	if name := fh.FullPath(); code != fuse.EIO || name != "/dir/moved" || fh.dirtyMetadata {
+		t.Fatalf("close: %v, want %v; the handle is at %s, with unstored changes %v", code, fuse.EIO, name, fh.dirtyMetadata)
 	}
 }
