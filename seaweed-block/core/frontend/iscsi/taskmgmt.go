@@ -53,12 +53,6 @@ func (s *Session) handleTaskMgmt(req *PDU) error {
 	resp.SetInitiatorTaskTag(req.InitiatorTaskTag())
 	s.statSN++
 	resp.SetStatSN(s.statSN)
-	// An immediate request does not use up its CmdSN.
-	expCmdSN := req.CmdSN()
-	if !req.Immediate() {
-		expCmdSN++
-	}
-	resp.SetExpCmdSN(expCmdSN)
-	resp.SetMaxCmdSN(expCmdSN + 31)
+	s.setCmdWindow(resp)
 	return WritePDU(s.conn, resp)
 }

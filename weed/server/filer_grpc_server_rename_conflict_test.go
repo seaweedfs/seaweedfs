@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ type txnRenameStore struct {
 	*renameTestStore
 	refuse  func(commit int) error // commit counts from 1; nil lets every commit through
 	commits int
+	begun   atomic.Int32 // transactions begun
 }
 
 type txnRenameWrites map[util.FullPath]*filer.Entry // nil: deleted
@@ -46,6 +48,7 @@ func txnWrites(ctx context.Context) txnRenameWrites {
 }
 
 func (s *txnRenameStore) BeginTransaction(ctx context.Context) (context.Context, error) {
+	s.begun.Add(1)
 	return context.WithValue(ctx, txnRenameKey{}, txnRenameWrites{}), nil
 }
 
@@ -130,6 +133,9 @@ func (s *txnRenameStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPa
 		visible[util.FullPath(p)] = entry
 	}
 	s.mu.Unlock()
+	if s.afterList != nil {
+		s.afterList(dirPath)
+	}
 	for p, entry := range txnWrites(ctx) {
 		if entry == nil {
 			delete(visible, p)

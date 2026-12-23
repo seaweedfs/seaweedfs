@@ -552,11 +552,28 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		return false, nil
 	}
 	for _, parent := range parents {
+		fs.ensureParentsAfterCommit(ctx, parent, req.IsFromOtherCluster)
 		fs.filer.NotifyUpdateEvent(ctx, nil, parent, false, req.IsFromOtherCluster, nil)
+	}
+	if replaced == nil && !req.SkipCheckParentDirectory {
+		fs.ensureParentsAfterCommit(ctx, newEntry, req.IsFromOtherCluster)
 	}
 	fs.filer.NotifyUpdateEvent(ctx, replaced, newEntry, true, req.IsFromOtherCluster, req.Signatures)
 	fs.filer.DeleteChunksIfNotNew(ctx, replaced, newEntry)
 	return false, nil
+}
+
+// ensureParentsAfterCommit makes the directories missing above entry, which a
+// store transaction has just created. The transaction looked them up too, but
+// it reads a directory without writing it: a store with snapshot isolation
+// commits although another filer deleted the directory meanwhile, and that
+// filer could not see the entry yet. Now that the entry shows, one of the two
+// sees what the other did, as for a create outside a transaction. The entry is
+// stored by now, so a failed check does not fail its write.
+func (fs *FilerServer) ensureParentsAfterCommit(ctx context.Context, entry *filer.Entry, isFromOtherCluster bool) {
+	if err := fs.filer.EnsureParentDirectories(context.WithoutCancel(ctx), entry, isFromOtherCluster); err != nil {
+		glog.WarningfCtx(ctx, "check the parent directories of %s after its commit: %v", entry.FullPath, err)
+	}
 }
 
 // filerErrorCode maps a filer error to its proto code so a client can match it

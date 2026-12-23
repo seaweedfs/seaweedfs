@@ -1,6 +1,9 @@
 package page_writer
 
 import (
+	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -25,6 +28,32 @@ func TestUploadPipeline(t *testing.T) {
 	confirmRange(t, uploadPipeline, 1296896, 2162688)
 
 	confirmRange(t, uploadPipeline, 1296896, 2162688)
+}
+
+// weed mount -concurrentWriters=0 has no executor: uploads run without a limit.
+func TestUploadPipelineWithoutWriterLimit(t *testing.T) {
+	const chunkSize, chunks = 1024, 8
+	var started sync.WaitGroup
+	started.Add(chunks)
+	var saved atomic.Int64
+	save := func(reader io.Reader, offset int64, size int64, modifiedTsNs int64, cleanupFn func()) {
+		started.Done()
+		started.Wait() // all of them at once
+		n, _ := io.Copy(io.Discard, reader)
+		saved.Add(n)
+	}
+	up := NewUploadPipeline(nil, chunkSize, save, 0, t.TempDir(), nil)
+	defer up.Shutdown()
+
+	for i := int64(0); i < chunks; i++ {
+		if _, err := up.SaveDataAt(make([]byte, chunkSize), i*chunkSize, true, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	up.FlushAll()
+	if got := saved.Load(); got != chunks*chunkSize {
+		t.Errorf("uploaded %d bytes, want %d", got, chunks*chunkSize)
+	}
 }
 
 // startOff and stopOff must be divided by 4

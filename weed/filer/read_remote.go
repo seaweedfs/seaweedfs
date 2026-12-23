@@ -5,6 +5,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -20,7 +21,7 @@ func (entry *Entry) IsInlineFile() bool {
 // sameRemoteObject reports whether two stamps describe the same generation of
 // a remote object.
 func sameRemoteObject(a, b *filer_pb.RemoteEntry) bool {
-	return a != nil && b != nil && a.RemoteETag == b.RemoteETag &&
+	return a != nil && b != nil && remote_storage.SameETag(a.RemoteETag, b.RemoteETag) &&
 		a.RemoteMtime == b.RemoteMtime && a.RemoteSize == b.RemoteSize
 }
 

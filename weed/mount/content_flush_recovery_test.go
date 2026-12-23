@@ -137,7 +137,7 @@ func TestContentAsyncConflictKeepsRecoveryRecord(t *testing.T) {
 	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Chunks = append(e.Chunks, pending) })
 	w.inodeToPath.Lookup("/dir/file", 0, false, false, fh.inode, true)
 	w.fhMap.inode2fh[fh.inode] = fh
-	fh.asyncFlushPending = true
+	fh.asyncFlushPending.Store(true)
 	done := make(chan struct{})
 	w.pendingAsyncFlush = map[uint64]chan struct{}{fh.inode: done}
 	w.asyncFlushWg.Add(1)

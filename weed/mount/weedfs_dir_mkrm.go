@@ -49,7 +49,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	// the start. Without this, the filer assigns its own inode in CreateEntry
 	// and the cached entry then reports a different value than the one we
 	// return to the kernel here.
-	inode := wfs.inodeToPath.AllocateInode(entryFullPath, now)
+	inode := wfs.inodeToPath.AllocateInode(entryFullPath, createTime.UnixNano())
 	newEntry := &filer_pb.Entry{
 		Name:        name,
 		IsDirectory: true,

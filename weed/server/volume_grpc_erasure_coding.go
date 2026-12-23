@@ -1526,13 +1526,22 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 	if !found {
 		return nil, fmt.Errorf("ec volume %d not found", req.VolumeId)
 	}
+	// The index and journal stay v's: deletes collected from other servers
+	// were merged there. The shard layout comes from a disk that records it.
+	layout, encodedDatFileSize, err := vs.store.EcLayoutVolume(needle.VolumeId(req.VolumeId))
+	if err != nil {
+		return nil, err
+	}
+	if layout == nil {
+		return nil, fmt.Errorf("ec volume %d not found", req.VolumeId)
+	}
 
 	if v.Collection != req.Collection {
 		return nil, fmt.Errorf("existing collection:%v unexpected input: %v", v.Collection, req.Collection)
 	}
 
 	// Use EC context (already loaded from .vif) to determine data shard count
-	dataShards := v.ECContext.DataShards
+	dataShards := layout.ECContext.DataShards
 
 	// Defensive validation to prevent panics from corrupted ECContext
 	if dataShards <= 0 || dataShards > erasure_coding.MaxShardCount {
@@ -1636,7 +1645,7 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 	// boundary, so the layout must not be derived from datFileSize. WriteDatFile
 	// infers the layout from the shard size when .vif does not record it.
 	// write .dat file from .ec00 ~ .ec09 files
-	if err := erasure_coding.WriteDatFile(dataBaseFileName, datFileSize, v.DatFileSize(), shardFileNames, v.ECContext.LargeBlockSize(), v.ECContext.SmallBlockSize()); err != nil {
+	if err := erasure_coding.WriteDatFile(dataBaseFileName, datFileSize, encodedDatFileSize, shardFileNames, layout.ECContext.LargeBlockSize(), layout.ECContext.SmallBlockSize()); err != nil {
 		return nil, fmt.Errorf("WriteDatFile %s: %v", dataBaseFileName, err)
 	}
 

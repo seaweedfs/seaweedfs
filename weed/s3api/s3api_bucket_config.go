@@ -13,9 +13,12 @@ import (
 
 	"github.com/aws/aws-sdk-go/service/s3"
 	lru "github.com/hashicorp/golang-lru/v2"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/cors"
@@ -539,6 +542,38 @@ func (s3a *S3ApiServer) patchBucketEntry(bucket string, m *filer_pb.ObjectMutati
 	return s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return respErr(client.ObjectTransaction(context.Background(), req))
 	})
+}
+
+// updateBucketEntry applies change to the bucket's entry and stores it. The write
+// lands only over the entry that change was given, so a bucket setting written
+// since is not lost. After a conflict the entry is read from the owner filer,
+// which refused the write: another filer may not have the newer setting yet.
+// Once ctx ends no further write is sent.
+func (s3a *S3ApiServer) updateBucketEntry(ctx context.Context, bucket string, change func(entry *filer_pb.Entry) error) error {
+	var owner pb.ServerAddress
+	for attempt := 1; ; attempt++ {
+		entry, err := s3a.lookupEntryPreferringOwner(owner, s3a.bucketRoot(bucket), bucket)
+		if err == nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			expected := proto.Clone(entry).(*filer_pb.Entry)
+			if err := change(entry); err != nil {
+				return err
+			}
+			_, err = s3a.conditionalUpdateEntry(ctx, s3a.bucketRoot(bucket), entry, expected)
+		}
+		if status.Code(err) == codes.FailedPrecondition && attempt < 3 {
+			if s3a.objectWriteLockClient != nil {
+				owner = s3a.objectWriteLockClient.PrimaryForKey(objectWriteRouteKeyPrefix + s3a.bucketDir(bucket))
+			}
+			continue
+		}
+		if err != nil && isBucketNotFoundErr(err) {
+			return fmt.Errorf("%w: %v", ErrBucketNotFound, err)
+		}
+		return err
+	}
 }
 
 // isVersioningEnabled checks if versioning is enabled for a bucket (with caching)

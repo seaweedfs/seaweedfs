@@ -455,7 +455,7 @@ impl http_body::Body for StreamingBody {
                 let _lease = if hold_read_lock_for_stream {
                     None
                 } else {
-                    Some(data_file_access_control.read_lock())
+                    Some(data_file_access_control.read_lock_queued())
                 };
                 // Under the lease: a writer marks the volume holding the write lock.
                 if let Some(e) = io_unavailable.error() {
