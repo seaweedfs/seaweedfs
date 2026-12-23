@@ -69,7 +69,7 @@ func TestUploadLimitTimeoutAndReplicateBypass(t *testing.T) {
 	const volumeID = uint32(98)
 	framework.AllocateVolume(t, grpcClient, volumeID, "")
 
-	const blockedUploadSize = 2 * 1024 * 1024 // over 1MB P8 upload limit
+	const blockedUploadSize = 1024 * 1024 // fills the 1MB P8 upload limit; a forward is refused only above it
 
 	unblockFirstUpload := make(chan struct{})
 	firstUploadDone := make(chan error, 1)
