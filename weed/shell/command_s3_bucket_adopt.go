@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -301,7 +302,7 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 			}
 			return nil
 		}); undoErr != nil {
-			return fmt.Errorf("%w; undo the path rules still as saved under %s by hand: %s: %v", err, newPrefix, undoSteps(newRules, previous), undoErr)
+			return fmt.Errorf("%w; undo the path rules still as saved under %s by hand: %s: %v", err, newPrefix, undoSteps(newRules, previous, changed), undoErr)
 		}
 		if len(changed) > 0 {
 			return fmt.Errorf("%w; path rules %s changed since they were saved and are left", err, strings.Join(changed, " "))
@@ -333,12 +334,15 @@ func (c *commandS3BucketAdopt) Do(args []string, commandEnv *CommandEnv, writer 
 }
 
 // undoSteps tells how to put back the rules an adoption saved: the ones it
-// added go, and the ones it merged into get their earlier settings again.
-func undoSteps(newRules []*filer_pb.FilerConf_PathConf, previous map[string]*filer_pb.FilerConf_PathConf) string {
+// added go, the ones it merged into get their earlier settings again, and the
+// ones changed since stay.
+func undoSteps(newRules []*filer_pb.FilerConf_PathConf, previous map[string]*filer_pb.FilerConf_PathConf, changed []string) string {
 	steps := make([]string, 0, len(newRules))
 	for _, rule := range newRules {
 		prefix := rule.LocationPrefix
-		if prev, found := previous[prefix]; found {
+		if slices.Contains(changed, prefix) {
+			steps = append(steps, fmt.Sprintf("leave %s, changed since", prefix))
+		} else if prev, found := previous[prefix]; found {
 			// fs.configure merges into an existing rule, so it cannot unset a field
 			text, _ := protojson.Marshal(prev)
 			steps = append(steps, fmt.Sprintf("remove %s with fs.configure -delete and add back %s", prefix, text))

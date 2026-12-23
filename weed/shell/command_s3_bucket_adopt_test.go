@@ -381,6 +381,22 @@ func TestS3BucketAdoptFailedMove(t *testing.T) {
 		require.Regexp(t, `"replication":\s*"010"`, err.Error())
 	})
 
+	t.Run("an undo that cannot save leaves a rule changed meanwhile", func(t *testing.T) {
+		s := newBucketAdoptTestFilerServer(t,
+			&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/", Collection: "mycol"},
+			&filer_pb.FilerConf_PathConf{LocationPrefix: "/mydata/logs/", Ttl: "7d"},
+		)
+		s.onRename = func() error {
+			s.saveRule(t, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/mydata/logs/", Ttl: "1d"})
+			return status.Error(codes.Unavailable, "store down")
+		}
+		s.failSave = 2
+		_, err := runBucketAdopt(t, s, "-dir", "/mydata", "-apply")
+		require.ErrorContains(t, err, "remove /buckets/mydata/ with fs.configure -delete")
+		require.ErrorContains(t, err, "leave /buckets/mydata/logs/, changed since")
+		assert.NotContains(t, err.Error(), "remove /buckets/mydata/logs/")
+	})
+
 	t.Run("part of the directory moved", func(t *testing.T) {
 		s := newBucketAdoptTestFilerServer(t, rules()...)
 		s.onRename = func() error {
