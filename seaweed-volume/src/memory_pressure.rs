@@ -234,9 +234,10 @@ impl MemoryMonitor {
         self.pressure.ramping.store(true, Ordering::Release);
     }
 
-    /// Called at every sample, before it is judged.
+    /// Called at every sample below the mark: one at the mark must not let more
+    /// in just before it refuses.
     fn advance_ramp(&mut self) {
-        if !self.pressure.ramping.load(Ordering::Acquire) || self.pressure.refusing() {
+        if !self.pressure.ramping.load(Ordering::Acquire) {
             return;
         }
         self.ramp_size *= 2;
@@ -258,10 +259,13 @@ impl MemoryMonitor {
         let mut usage = match (self.read)() {
             Ok(usage) if usage.limit != 0 => usage,
             Err(CgroupError::NoLimit) => {
-                self.pressure.ramping.store(false, Ordering::Release);
-                if self.pressure.refusing.swap(false, Ordering::AcqRel) {
-                    metrics::MEMORY_PRESSURE_REFUSING.set(0);
+                let ramping = self.pressure.ramping.swap(false, Ordering::AcqRel);
+                let refusing = self.pressure.refusing.swap(false, Ordering::AcqRel);
+                if ramping || refusing {
                     self.pressure.lifted.notify_waiters();
+                }
+                if refusing {
+                    metrics::MEMORY_PRESSURE_REFUSING.set(0);
                     tracing::info!(
                         "memory pressure: the container memory limit was removed; admitting data requests again"
                     );
@@ -283,7 +287,6 @@ impl MemoryMonitor {
                 usage = again;
             }
         }
-        self.advance_ramp();
         metrics::MEMORY_PRESSURE_USED_BYTES.set(i64::try_from(usage.used).unwrap_or(i64::MAX));
         metrics::MEMORY_PRESSURE_LIMIT_BYTES.set(i64::try_from(usage.limit).unwrap_or(i64::MAX));
         if Self::at_or_above(usage, self.refuse_at) {
@@ -296,7 +299,9 @@ impl MemoryMonitor {
                     self.refuse_at
                 );
             }
-        } else if !Self::at_or_above(usage, self.admit_at) && self.pressure.refusing() {
+        } else if !self.pressure.refusing() {
+            self.advance_ramp();
+        } else if !Self::at_or_above(usage, self.admit_at) {
             self.start_ramp();
             self.pressure.refusing.store(false, Ordering::Release);
             metrics::MEMORY_PRESSURE_REFUSING.set(0);
@@ -730,6 +735,25 @@ mod tests {
         assert_eq!(sample(500), ALL, "after the ramp");
     }
 
+    /// The sample that starts a refusal must not let more in first, least of
+    /// all everything at the last step.
+    #[test]
+    fn monitor_does_not_advance_the_ramp_at_the_mark() {
+        let reading = Arc::new(Mutex::new(Reading::Used(850)));
+        let (mut monitor, pressure) = monitor_reading(80, &reading);
+        monitor.sample();
+        *reading.lock().unwrap() = Reading::Used(690);
+        monitor.sample();
+        while monitor.ramp_size < RAMP_LAST {
+            monitor.sample();
+        }
+        pressure.ramp_left.store(0, Ordering::Release);
+        *reading.lock().unwrap() = Reading::Used(850);
+        monitor.sample();
+        assert!(pressure.ramping.load(Ordering::Acquire), "the ramp ended");
+        assert_eq!(pressure.ramp_left.load(Ordering::Acquire), 0);
+    }
+
     /// More requests wait than the first step lets in: the rest follow at the
     /// next samples, without a new refusal ending.
     #[tokio::test(start_paused = true)]
@@ -755,6 +779,27 @@ mod tests {
         for w in waiting {
             assert!(w.await.unwrap());
         }
+    }
+
+    /// A limit removed during the ramp wakes the requests that still wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_limit_removed_during_the_ramp_admits_waiting_requests() {
+        let reading = Arc::new(Mutex::new(Reading::Used(950)));
+        let (mut monitor, pressure) = monitor_reading(80, &reading);
+        monitor.sample();
+        *reading.lock().unwrap() = Reading::Used(100);
+        monitor.sample();
+        while pressure.admit() {}
+        let waiting = {
+            let pressure = pressure.clone();
+            tokio::spawn(async move { pressure.wait_until_admitting(Duration::from_secs(5)).await })
+        };
+        tokio::time::sleep(SAMPLE_INTERVAL).await;
+        let start = tokio::time::Instant::now();
+        *reading.lock().unwrap() = Reading::NoLimit;
+        monitor.sample();
+        assert!(waiting.await.unwrap());
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     #[test]
