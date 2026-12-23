@@ -43,6 +43,7 @@ func TestDetectionCompactsMixedSpecTables(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for i := range tc.files {
 				tc.files[i].Name = fmt.Sprintf("%d.parquet", i)
+				tc.files[i].Rows = []idNameRow{{int64(i + 1), "a"}}
 			}
 			fs, client := startFakeFiler(t)
 			populateWholePassTable(t, fs, tc.files, table.UnsortedSortOrder)
@@ -52,13 +53,25 @@ func TestDetectionCompactsMixedSpecTables(t *testing.T) {
 				t.Errorf("detection proposed the table = %v, want %v", detected, tc.wantWork)
 			}
 
-			before := readWholePassTable(t, client).snapshotID
+			before := readWholePassTable(t, client)
 			result, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, wholePassSetup.BucketName, wholePassSetup.tablePath(), config, nil)
 			if err != nil {
 				t.Fatalf("compactDataFiles: %v", err)
 			}
-			if committed := readWholePassTable(t, client).snapshotID != before; committed != tc.wantWork {
+			after := readWholePassTable(t, client)
+			if committed := after.snapshotID != before.snapshotID; committed != tc.wantWork {
 				t.Errorf("compact committed = %v, want %v (%s)", committed, tc.wantWork, result)
+			}
+			if !slices.Equal(after.rows, before.rows) {
+				t.Errorf("rows after compaction = %v, want %v", after.rows, before.rows)
+			}
+			// the two files of one spec and partition become one
+			wantFiles := len(tc.files)
+			if tc.wantWork {
+				wantFiles--
+			}
+			if after.liveData != wantFiles {
+				t.Errorf("live data files = %d, want %d", after.liveData, wantFiles)
 			}
 		})
 	}
