@@ -107,6 +107,11 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		}
 		// only a caller who may read the existing table gets it back
 		readable, readErr := h.mayReadTable(r, filerClient, existing, bucketName, namespaceName, tableName, existingMetadata.OwnerAccountID)
+		if errors.Is(readErr, filer_pb.ErrNotFound) {
+			// the namespace went with its bucket since the caller was authorized
+			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", namespaceName))
+			return readErr
+		}
 		if readErr != nil {
 			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to check table")
 			return readErr
@@ -539,7 +544,7 @@ func (h *S3TablesHandler) getTable(w http.ResponseWriter, r *http.Request, filer
 		// Fetch bucket metadata to use correct owner for bucket policy evaluation
 		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
 		if err != nil {
-			return fmt.Errorf("failed to fetch bucket metadata: %v", err)
+			return fmt.Errorf("failed to fetch bucket metadata: %w", err)
 		}
 		if data, err := extendedAttr(bucket, ExtendedKeyMetadata); err == nil {
 			if err := json.Unmarshal(data, &bucketMetadata); err != nil {
@@ -566,6 +571,11 @@ func (h *S3TablesHandler) getTable(w http.ResponseWriter, r *http.Request, filer
 		return nil
 	})
 
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		// the table went with its bucket between the two reads
+		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
+		return nil, err
+	}
 	if err != nil {
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to fetch policies: %v", err))
 		return nil, err
@@ -2504,10 +2514,17 @@ func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Re
 		// namespace, a missing bucket leaves nothing to authorize against.
 		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
 		if err != nil {
-			if !namespaceExists && errors.Is(err, filer_pb.ErrNotFound) {
-				return nil
+			if !errors.Is(err, filer_pb.ErrNotFound) {
+				return fmt.Errorf("failed to fetch bucket metadata: %w", err)
 			}
-			return fmt.Errorf("failed to fetch bucket metadata: %v", err)
+			if namespaceExists {
+				// it went with its bucket between the two reads
+				namespaceExists, namespacePolicy = false, ""
+				if !allowMissingNamespace {
+					namespaceErr = err
+				}
+			}
+			return nil
 		}
 		// The bucket's owner is the one its policy is evaluated for.
 		if data, err := extendedAttr(bucket, ExtendedKeyMetadata); err == nil {

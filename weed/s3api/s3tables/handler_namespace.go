@@ -359,7 +359,7 @@ func (h *S3TablesHandler) handleGetNamespace(w http.ResponseWriter, r *http.Requ
 
 		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
 		if err != nil {
-			return fmt.Errorf("failed to fetch bucket policy: %v", err)
+			return fmt.Errorf("failed to fetch bucket policy: %w", err)
 		}
 		bucketPolicy = policyFromEntry(bucket)
 		bucketTags, err = tagsFromEntry(bucket)
@@ -451,7 +451,7 @@ func (h *S3TablesHandler) handleUpdateNamespace(w http.ResponseWriter, r *http.R
 
 		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
 		if err != nil {
-			return fmt.Errorf("failed to fetch bucket policy: %v", err)
+			return fmt.Errorf("failed to fetch bucket policy: %w", err)
 		}
 		bucketPolicy = policyFromEntry(bucket)
 		bucketTags, err = tagsFromEntry(bucket)
@@ -815,7 +815,7 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 			}
 		}
 		if err != nil {
-			return fmt.Errorf("failed to fetch bucket policy: %v", err)
+			return fmt.Errorf("failed to fetch bucket policy: %w", err)
 		}
 		bucketPolicy = policyFromEntry(bucket)
 		bucketTags, err = tagsFromEntry(bucket)
