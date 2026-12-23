@@ -204,6 +204,27 @@ func TestCreateMergePlan_MultiTargetRejectsInsufficientCapacity(t *testing.T) {
 	}
 }
 
+// The planner sorts by raw size but fits by live size, so a target can look
+// small enough to merge on; it must not be emptied while chunks move into it.
+func TestCreateMergePlan_TargetIsNotASource(t *testing.T) {
+	mb := uint64(1024 * 1024)
+	big := &master_pb.VolumeInformationMessage{Id: 1, Size: 95 * mb}
+	mostlyDeleted := &master_pb.VolumeInformationMessage{Id: 2, Size: 50 * mb, DeletedByteCount: 49 * mb}
+	small := &master_pb.VolumeInformationMessage{Id: 3, Size: 10 * mb}
+	c := newMergeCmd(100, big, mostlyDeleted, small)
+
+	plan, err := c.createMergePlan("*", nil, 0)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := plan.targets[3]; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("expected 3->2, got %v", plan.targets)
+	}
+	if plan.isSource(2) {
+		t.Fatalf("target 2 must not merge anywhere, got %v", plan.targets)
+	}
+}
+
 // Without -fromVolumeId, a -toVolumeId list restricts the heuristic planner's
 // target candidates to the listed volumes.
 func TestCreateMergePlan_TargetListRestrictsHeuristic(t *testing.T) {

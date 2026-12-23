@@ -660,6 +660,15 @@ func (p *mergePlan) isSource(vid needle.VolumeId) bool {
 	return found
 }
 
+func (p *mergePlan) isTarget(vid needle.VolumeId) bool {
+	for _, dests := range p.targets {
+		if slices.Contains(dests, vid) {
+			return true
+		}
+	}
+	return false
+}
+
 // allocate picks the candidate with the most remaining capacity that still
 // fits the chunk, and reserves the chunk size against it.
 func (p *mergePlan) allocate(src needle.VolumeId, size uint64) (needle.VolumeId, bool) {
@@ -769,7 +778,7 @@ func (c *commandFsMergeVolumes) createMergePlan(collection string, toVolumeIds [
 	}
 	for i := l - 1; i >= 0; i-- {
 		src := volumeIds[i]
-		if fromVolumeId != 0 && src != fromVolumeId {
+		if fromVolumeId != 0 && src != fromVolumeId || plan.isTarget(src) {
 			continue
 		}
 		for j := 0; j < i; j++ {
