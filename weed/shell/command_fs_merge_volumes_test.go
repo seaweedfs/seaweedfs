@@ -839,3 +839,22 @@ func TestMarkSourcesReadonly(t *testing.T) {
 		t.Fatalf("the frozen replica must keep its mark, got marks %v writable %v", frozen.got, frozen.writable)
 	}
 }
+
+func TestWarnWritableSources(t *testing.T) {
+	marked, lifted := &mergeMarkVolumeServer{frozen: true}, &mergeMarkVolumeServer{}
+	addr := func(s *mergeMarkVolumeServer) pb.ServerAddress {
+		return pb.NewServerAddressFromDataNode(startConfigureReplicationTestVolumeServer(t, s))
+	}
+	c := newMergeCmd(250000)
+	c.replicas = map[needle.VolumeId][]vidReplica{
+		7: {{server: addr(marked)}, {server: addr(lifted)}},
+	}
+	plan := newMergePlan(c.volumeSizeLimit)
+	plan.targets[7] = []needle.VolumeId{9}
+
+	var out strings.Builder
+	c.warnWritableSources(grpc.WithTransportCredentials(insecure.NewCredentials()), &out, plan)
+	if got := strings.Count(out.String(), "takes writes again"); got != 1 || !strings.Contains(out.String(), fmt.Sprintf("on %s ", c.replicas[7][1].server)) {
+		t.Fatalf("expected one warning for the lifted replica, got %q", out.String())
+	}
+}

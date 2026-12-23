@@ -320,6 +320,9 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 		return err
 	}
 
+	if *apply {
+		c.warnWritableSources(commandEnv.option.GrpcDialOption, writer, plan)
+	}
 	c.warnUnreferencedSources(writer, plan, seen, dir)
 	return nil
 }
@@ -636,13 +639,11 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 	checkWritable := func(vid needle.VolumeId, server pb.ServerAddress) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		return operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-			resp, err := client.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: uint32(vid)})
-			if err == nil && resp.IsReadOnly {
-				err = errors.New("became readonly after the volume list was read")
-			}
-			return err
-		})
+		resp, err := readVolumeStatus(ctx, grpcDialOption, server, vid)
+		if err == nil && resp.IsReadOnly {
+			err = errors.New("became readonly after the volume list was read")
+		}
+		return err
 	}
 	mark := func(vid needle.VolumeId, server pb.ServerAddress, writable bool) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -687,6 +688,21 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 		}
 	}
 	return undo, nil
+}
+
+// warnWritableSources reports a source replica whose mark was lifted during
+// the merge, e.g. by the master, since new writes keep it from being deleted.
+func (c *commandFsMergeVolumes) warnWritableSources(grpcDialOption grpc.DialOption, writer io.Writer, plan *mergePlan) {
+	for src := range plan.targets {
+		for _, r := range c.replicas[src] {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			resp, err := readVolumeStatus(ctx, grpcDialOption, r.server, src)
+			cancel()
+			if err == nil && !resp.IsReadOnly {
+				fmt.Fprintf(writer, "warning: volume %d on %s takes writes again, volume.mark -readonlyCanDelete stops them\n", src, r.server)
+			}
+		}
+	}
 }
 
 // refusesMerge: a volume with a readonly replica is neither filled nor
