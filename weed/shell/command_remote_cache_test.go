@@ -26,6 +26,7 @@ type mountFiler struct {
 	mu      sync.Mutex
 	entries map[util.FullPath]*filer_pb.Entry
 	fetches []string // the misses -remoteLazyFetch would have asked the remote for
+	lists   []string
 }
 
 func (f *mountFiler) children(dir string) (children []*filer_pb.Entry) {
@@ -40,6 +41,7 @@ func (f *mountFiler) children(dir string) (children []*filer_pb.Entry) {
 func (f *mountFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.ServerStreamingServer[filer_pb.ListEntriesResponse]) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lists = append(f.lists, string(util.NormalizePath(req.Directory)))
 	if req.StartFromFileName != "" {
 		return nil
 	}
@@ -274,6 +276,7 @@ func TestRemoteCacheSyncsAFile(t *testing.T) {
 				}
 				require.Equal(t, tc.want, fake.see("/mnt/sub/f"), output)
 				require.Equal(t, "v1 [cached v1]", fake.see("/mnt/sub/f2"), output)
+				require.NotContains(t, fake.lists, "/mnt/sub/f", output)
 			})
 		}
 	}

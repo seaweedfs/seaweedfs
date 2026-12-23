@@ -148,17 +148,19 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 	localFiles := make(map[string]*filer_pb.Entry)
 	if deleteLocalExtra {
 		if isRemoteBackedFile(fileEntry) {
+			// listing a file as a directory makes a -listingCacheTTL mount stamp it
 			localFiles[string(fileToSync)] = fileEntry
-		}
-		err = recursivelyTraverseDirectory(commandEnv, dirToSync, func(dir util.FullPath, entry *filer_pb.Entry) bool {
-			if isRemoteBackedFile(entry) { // only consider files that are part of remote mount
-				fullPath := string(dir.Child(entry.Name))
-				localFiles[fullPath] = entry
+		} else {
+			err = recursivelyTraverseDirectory(commandEnv, dirToSync, func(dir util.FullPath, entry *filer_pb.Entry) bool {
+				if isRemoteBackedFile(entry) { // only consider files that are part of remote mount
+					fullPath := string(dir.Child(entry.Name))
+					localFiles[fullPath] = entry
+				}
+				return true
+			})
+			if err != nil {
+				return fmt.Errorf("failed to traverse local directory: %w", err)
 			}
-			return true
-		})
-		if err != nil {
-			return fmt.Errorf("failed to traverse local directory: %w", err)
 		}
 		fmt.Fprintf(writer, "Found %d files/directories in local storage\n", len(localFiles))
 	} else {
