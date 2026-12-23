@@ -157,6 +157,11 @@ func TestCSISSEStageOlderAckKeepsNewerPeerMode(t *testing.T) {
 	for _, peerFirst := range []bool{false, true} {
 		w, f, _, fh, in := newSSEHandle(t)
 		path := fh.FullPath()
+		// The stage begins from mtime 50, which the peer keeps: only the
+		// acknowledged change undoes the write's mtime.
+		f.mu.Lock()
+		f.entries[path].Attributes.Mtime, f.entries[path].Attributes.MtimeNs = 50, 0
+		f.mu.Unlock()
 		if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
 			t.Fatal(code)
 		}
