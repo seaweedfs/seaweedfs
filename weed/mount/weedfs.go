@@ -1673,7 +1673,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			// this mount moves it: the delete is then of a name the handle
 			// has left, and the file it publishes is not the one removed.
 			// Marked deleted, its flushes would be skipped and acknowledged.
-			if detached = wfs.inodeToPath.RemovePathOf(inode, filePath); !detached {
+			if detached = wfs.inodeToPath.RemovePathOf(inode, filePath); !detached || wfs.leaveLastName(fh, invalidation.LiveHardLinkId) {
 				return
 			}
 			fh.isDeleted = true
@@ -1756,8 +1756,11 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		if !wfs.inodeToPath.RemovePathOf(inode, filePath) {
 			return
 		}
-		// No name left here: the handle's file is gone, as after a delete.
 		detached = true
+		if wfs.leaveLastName(fh, base.HardLinkId) {
+			return
+		}
+		// No name left here: the handle's file is gone, as after a delete.
 		fh.isDeleted = true
 		fh.deleteEpoch++
 		wfs.dropNameLease(fh)

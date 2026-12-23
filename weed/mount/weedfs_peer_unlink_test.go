@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -1009,23 +1011,34 @@ func TestFsyncDuringPeerUnlinkEventStoresTheWrite(t *testing.T) {
 // name and the attempt through the other one. That attempt stores nothing, so
 // the refused flush is not acknowledged.
 func TestFlushRefusedAtRemovedNameThenUnlinkedIsNotAcknowledged(t *testing.T) {
-	wfs, fake, fh, inode := openLinkTestFile(t)
-	linkInRoot(t, wfs, inode, "final")
-	peerDelete(t, fake, "tmp")
-	table := wfs.metadataPublicationTable()
-	held := table.AcquireLock("test", "/final", util.SharedLock)
-	done := make(chan fuse.Status, 1)
-	go func() { done <- appendAndFlush(t, wfs, fh, 2) }()
-	waitForPublicationWaiter(t, table, "/final")
-	unlinkInRoot(t, wfs, "final")
-	table.ReleaseLock("/final", held)
-	if code := <-done; code == fuse.OK {
-		t.Fatal("a flush refused at the removed name and skipped at the unlinked one was acknowledged")
-	}
-	for _, name := range []string{"tmp", "final"} {
-		if fake.stored(name) != nil {
-			t.Fatalf("the flush recreated %s", name)
-		}
+	for name, remove := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler){
+		"here": func(t *testing.T, wfs *WFS, _ *hardLinkFiler) { unlinkInRoot(t, wfs, "final") },
+		"by a peer, with a name not known here": func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			linkByPeer(fake, "final", "other")
+			peerUnlink(t, wfs, fake, "final")
+			peerDelete(t, fake, "other")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			peerDelete(t, fake, "tmp")
+			table := wfs.metadataPublicationTable()
+			held := table.AcquireLock("test", "/final", util.SharedLock)
+			done := make(chan fuse.Status, 1)
+			go func() { done <- appendAndFlush(t, wfs, fh, 2) }()
+			waitForPublicationWaiter(t, table, "/final")
+			remove(t, wfs, fake)
+			table.ReleaseLock("/final", held)
+			if code := <-done; code == fuse.OK {
+				t.Fatal("a flush refused at the removed name and skipped at the unlinked one was acknowledged")
+			}
+			for _, name := range []string{"tmp", "final"} {
+				if fake.stored(name) != nil {
+					t.Fatalf("the flush recreated %s", name)
+				}
+			}
+		})
 	}
 }
 
@@ -1168,21 +1181,248 @@ func TestPeerUnlinkedAliasKeepsLookedUpSurvivor(t *testing.T) {
 	}
 }
 
-// With no other name known here, the handle stops rather than recreating the
-// removed one.
-func TestPeerUnlinkedAliasWithUnknownSurvivorStops(t *testing.T) {
+// openUnnamedLink opens /tmp, which has a hard link /final this mount does not
+// know.
+func openUnnamedLink(t *testing.T) (*WFS, *hardLinkFiler, *FileHandle) {
+	t.Helper()
 	wfs, fake, fh, inode := openLinkTestFile(t)
 	linkInRoot(t, wfs, inode, "final")
 	wfs.inodeToPath.RemovePath("/final", nil)
+	return wfs, fake, fh
+}
+
+// With no other name known here, the handle stops rather than recreating the
+// removed one. The file lives on without the writes, so the flush fails.
+func TestPeerUnlinkedAliasWithUnknownSurvivorStops(t *testing.T) {
+	wfs, fake, fh := openUnnamedLink(t)
 	peerUnlink(t, wfs, fake, "tmp")
-	if !fh.isDeleted {
-		t.Fatal("a handle with no known surviving name was left publishing")
+	if fh.isDeleted {
+		t.Fatal("the handle of a file with a surviving name is marked deleted")
 	}
-	if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
-		t.Fatalf("flush: %v", code)
+	if code := appendAndFlush(t, wfs, fh, 2); code != fuse.EIO {
+		t.Fatalf("flush: %v, want %v", code, fuse.EIO)
 	}
 	if fake.stored("tmp") != nil {
 		t.Fatal("the flush recreated tmp")
+	}
+}
+
+// peerReplaceTmp renames another file, /source, over /tmp the way another mount
+// does and returns the events: the filer logs a delete and a rename.
+func peerReplaceTmp(t *testing.T, fake *hardLinkFiler) []*filer_pb.SubscribeMetadataResponse {
+	t.Helper()
+	removed := peerDelete(t, fake, "tmp")
+	source := &filer_pb.Entry{Name: "source", Chunks: []*filer_pb.FileChunk{linkHandleChunk(50, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: 43, Crtime: 5, Mtime: 5}}
+	target := proto.Clone(source).(*filer_pb.Entry)
+	target.Name = "tmp"
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	moved := &filer_pb.EventNotification{OldEntry: source, NewEntry: fake.store(target), NewParentPath: "/"}
+	return []*filer_pb.SubscribeMetadataResponse{removed, {Directory: "/", TsNs: fake.stamp, EventNotification: moved}}
+}
+
+// The open file loses the only name this mount knows and lives on under another.
+// Nothing stores what is written through the handle until that name is known
+// here, so no flush before acknowledges it. The next one then stores all of it,
+// also when a reader closes the file, and has nothing to do once that name is
+// gone as well.
+func TestFlushOfAFileWithoutAKnownName(t *testing.T) {
+	sleep, retries := metadataFlushSleep, 0
+	metadataFlushSleep = func(context.Context, time.Duration) { retries++ }
+	t.Cleanup(func() { metadataFlushSleep = sleep })
+	for name, take := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler, fh *FileHandle){
+		"a peer removes it": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, _ *FileHandle) {
+			peerUnlink(t, wfs, fake, "tmp")
+		},
+		"a peer replaces it": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, _ *FileHandle) {
+			for _, event := range peerReplaceTmp(t, fake) {
+				applyPeerEvent(t, wfs, event)
+			}
+		},
+		"a peer replaces it, the cache is ahead": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, fh *FileHandle) {
+			wfs.inodeToPath.MarkChildrenCached("/")
+			cacheStored(t, wfs, fake, "tmp")
+			cacheStored(t, wfs, fake, "final")
+			held := wfs.fhLockTable.AcquireLock("test", fh.fh, util.ExclusiveLock)
+			for _, event := range peerReplaceTmp(t, fake) {
+				if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), event, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wfs.fhLockTable.ReleaseLock(fh.fh, held)
+			wfs.metaCache.WaitForEntryInvalidations()
+		},
+		"a peer replaces it, the filer logs the rename alone": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, _ *FileHandle) {
+			wfs.inodeToPath.Lookup("/source", 5, false, false, 43, true)
+			applyPeerEvent(t, wfs, peerReplaceTmp(t, fake)[1])
+		},
+		"the same, with a file not looked up here": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, _ *FileHandle) {
+			dropped := recordKernelDrops(t, wfs)
+			applyPeerEvent(t, wfs, peerReplaceTmp(t, fake)[1])
+			if names := dropped(); !slices.Contains(names, "tmp") {
+				t.Fatalf("the kernel still opens the lost file by /tmp, dropped: %v", names)
+			}
+		},
+		"this mount removes it": func(t *testing.T, wfs *WFS, _ *hardLinkFiler, _ *FileHandle) {
+			unlinkInRoot(t, wfs, "tmp")
+		},
+		"this mount removes it, the filer tells no count": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, _ *FileHandle) {
+			fake.noDeleteEvents = true
+			unlinkInRoot(t, wfs, "tmp")
+		},
+		"this mount removes another file's link that took it": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, _ *FileHandle) {
+			peerDelete(t, fake, "tmp")
+			fake.mu.Lock()
+			fake.store(&filer_pb.Entry{Name: "tmp", HardLinkId: []byte("another"), HardLinkCounter: 1, Attributes: &filer_pb.FuseAttributes{Inode: 43, Crtime: 5, Mtime: 5}})
+			fake.mu.Unlock()
+			unlinkInRoot(t, wfs, "tmp")
+		},
+		"this mount replaces it": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, _ *FileHandle) {
+			renameNewOver(t, wfs, fake, "tmp")
+		},
+	} {
+		for then, find := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler, inode uint64) (now string){
+			"looked up": func(t *testing.T, wfs *WFS, _ *hardLinkFiler, inode uint64) string {
+				if got := lookupInRoot(t, wfs, "final"); got != inode {
+					t.Fatalf("/final is inode %d, want the open file's %d", got, inode)
+				}
+				return "final"
+			},
+			"told by an event": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, _ uint64) string {
+				applyPeerEvent(t, wfs, peerRename(fake, "final", "kept"))
+				return "kept"
+			},
+			"gone": func(t *testing.T, _ *WFS, fake *hardLinkFiler, _ uint64) string {
+				peerDelete(t, fake, "final")
+				return ""
+			},
+		} {
+			t.Run(name+", then "+then, func(t *testing.T) {
+				wfs, fake, fh := openUnnamedLink(t)
+				take(t, wfs, fake, fh)
+				retries = 0
+				if code := appendAndFlush(t, wfs, fh, 2); code != fuse.EIO || fh.isDeleted || retries != 0 {
+					t.Fatalf("flush while the file lives on: %v after %d retries, want %v at once; marked deleted %v", code, retries, fuse.EIO, fh.isDeleted)
+				}
+				creates := fake.creates
+				if err := wfs.flushFileMetadata(fh); err != nil || fake.creates != creates {
+					t.Fatalf("the periodic flush sent %d creates: %v", fake.creates-creates, err)
+				}
+				wantStored(t, fake, "final", 1, 1)
+				if taker := fake.stored("tmp"); taker != nil {
+					wantChunks(t, "/tmp", taker, 50)
+				}
+
+				now := find(t, wfs, fake, fh.inode)
+				if now == "" {
+					for _, answer := range []string{"error", "denied", "gone"} {
+						fake.failKvGets, fake.denyKvGets = answer == "error", answer == "denied"
+						gone := answer == "gone"
+						want := map[bool]fuse.Status{false: fuse.EIO, true: fuse.OK}[gone]
+						if code := appendAndFlush(t, wfs, fh, 3); code != want || fh.isDeleted != gone {
+							t.Fatalf("flush of the removed file, the filer answers %q: %v, want %v; marked deleted %v", answer, code, want, fh.isDeleted)
+						}
+					}
+					if fake.stored("final") != nil {
+						t.Fatal("the flush recreated /final")
+					}
+					return
+				}
+				if code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
+					t.Fatalf("a reader's close: %v", code)
+				}
+				wantChunks(t, "/"+now, fake.stored(now), 1, 2)
+				if code := appendAndFlush(t, wfs, fh, 3); code != fuse.OK {
+					t.Fatalf("flush once /%s is known: %v", now, code)
+				}
+				wantChunks(t, "/"+now, fake.stored(now), 1, 2, 3)
+				if taker := fake.stored("tmp"); taker != nil {
+					wantChunks(t, "/tmp", taker, 50)
+				}
+			})
+		}
+	}
+}
+
+// A writeback mount flushes the file after its close was acknowledged. No name
+// known here does not mean the file is gone: the writes reach a name found by
+// then, or are kept for recovery while the file lives on under another.
+func TestDeferredFlushOfAFileWithoutAKnownName(t *testing.T) {
+	sleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { metadataFlushSleep = sleep })
+	for name, c := range map[string]struct {
+		lose    func(t *testing.T, wfs *WFS, fake *hardLinkFiler)
+		stored  string
+		chunks  int
+		records int
+	}{
+		"lives on": {func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			peerUnlink(t, wfs, fake, "tmp")
+		}, "final", 1, 1},
+		"named by an event since": {func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			peerUnlink(t, wfs, fake, "tmp")
+			applyPeerEvent(t, wfs, peerRename(fake, "final", "kept"))
+		}, "kept", 2, 0},
+		"gone": {func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			peerUnlink(t, wfs, fake, "tmp")
+			peerDelete(t, fake, "final")
+		}, "", 0, 0},
+		"replaced, the handle is not told yet": {func(t *testing.T, wfs *WFS, fake *hardLinkFiler) {
+			peerReplaceTmp(t, fake)
+			wfs.inodeToPath.Lookup("/source", 5, false, false, 43, true)
+			wfs.inodeToPath.MovePath("/source", "/tmp", 43)
+			wantInodeAt(t, wfs, "/tmp", 43)
+		}, "final", 1, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fake, fh := openUnnamedLink(t)
+			wfs.option.CacheDirForWrite = t.TempDir()
+			c.lose(t, wfs, fake)
+			fh.UpdateEntry(func(e *filer_pb.Entry) {
+				e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
+				e.Attributes.FileSize = 200
+			})
+			fh.dirtyMetadata = true
+			wfs.completeAsyncFlush(fh)
+			if records, err := globFailedContent(t, wfs); err != nil || len(records) != c.records {
+				t.Fatalf("recovery records %v, want %d: %v", records, c.records, err)
+			}
+			if c.stored != "" {
+				wantStored(t, fake, c.stored, c.chunks, 1)
+			} else if fake.stored("final") != nil {
+				t.Fatal("the flush recreated /final")
+			}
+			if taker := fake.stored("tmp"); taker != nil {
+				wantChunks(t, "/tmp", taker, 50)
+			}
+		})
+	}
+}
+
+// The name an open file lost can hold a file with the same inode number by now.
+// A read that asks the filer again does not take that file's content.
+func TestReadOfAFileWithoutAKnownNameKeepsItsContent(t *testing.T) {
+	wfs, fake, fh := openUnnamedLink(t)
+	peerUnlink(t, wfs, fake, "tmp")
+	fake.mu.Lock()
+	fake.store(&filer_pb.Entry{Name: "tmp", Chunks: []*filer_pb.FileChunk{linkHandleChunk(50, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: fh.inode, Crtime: 5, Mtime: 5}})
+	fake.mu.Unlock()
+	if fh.refreshEntryForRead(context.Background()) {
+		t.Error("the handle took an entry from the name it lost")
+	}
+	wantChunks(t, "the open file", fh.GetEntry().GetEntry(), 1)
+}
+
+// A create of the lost name waits for this lease.
+func TestFileWithoutAKnownNameGivesUpNameLease(t *testing.T) {
+	wfs, fake, fh := openUnnamedLink(t)
+	wfs.option.SSES3CSIWrite = true
+	fh.dlmLock = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0]).
+		StartLongLivedLock("/tmp", "the open file", nil, time.Second)
+	peerUnlink(t, wfs, fake, "tmp")
+	if fh.dlmLock != nil {
+		t.Fatal("the handle kept the lease of the name it lost")
 	}
 }
 

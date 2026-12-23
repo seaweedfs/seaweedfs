@@ -35,6 +35,11 @@ type hardLinkFiler struct {
 	deleted     bool
 	// failDeletes refuses every delete, as a store that cannot write does.
 	failDeletes bool
+	// noDeleteEvents answers a delete without its event.
+	noDeleteEvents bool
+	// failKvGets refuses to read a hard link's record, denyKvGets does it the
+	// way the filer refuses a scoped token.
+	failKvGets, denyKvGets bool
 	// deleteEntered, when set, is closed as a delete arrives, which then
 	// waits for deleteRelease.
 	deleteEntered, deleteRelease chan struct{}
@@ -219,8 +224,29 @@ func (s *hardLinkFiler) DeleteEntry(ctx context.Context, r *filer_pb.DeleteEntry
 		s.unlinkBlob(record.HardLinkId)
 	}
 	s.stamp++
+	if s.noDeleteEvents {
+		return &filer_pb.DeleteEntryResponse{}, nil
+	}
 	return &filer_pb.DeleteEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: s.stamp,
 		EventNotification: &filer_pb.EventNotification{OldEntry: old}}}, nil
+}
+
+// KvGet returns the record of a hard-linked file, which goes with its last name.
+func (s *hardLinkFiler) KvGet(ctx context.Context, r *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.denyKvGets {
+		return nil, status.Error(codes.PermissionDenied, "not allowed to a scoped token")
+	}
+	if s.failKvGets {
+		return &filer_pb.KvGetResponse{Error: "store read failed"}, nil
+	}
+	blob := s.blobs[string(r.Key)]
+	if blob == nil {
+		return &filer_pb.KvGetResponse{}, nil
+	}
+	value, err := proto.Marshal(blob)
+	return &filer_pb.KvGetResponse{Value: value}, err
 }
 
 // StreamRenameEntry moves a name within "/", over what the new name held.
@@ -1124,23 +1150,31 @@ func TestRenameOverAliasKeepsOpenHandlePublishing(t *testing.T) {
 }
 
 // Renamed over or unlinked here, a file without another name is gone for its
-// open handle, also when the other name is one this mount does not know.
+// open handle. One with a name this mount does not know lives on: a flush does
+// not acknowledge what is stored nowhere, and stores it once the name is looked
+// up.
 func TestRemovedOnlyNameStopsTheHandle(t *testing.T) {
 	for name, prepare := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler, fh *FileHandle){
-		"plain file": func(*testing.T, *WFS, *hardLinkFiler, *FileHandle) {},
+		"plain file": func(_ *testing.T, _ *WFS, fake *hardLinkFiler, _ *FileHandle) {
+			fake.failKvGets = true // it has no record to ask for
+		},
 		"other name unknown": func(t *testing.T, wfs *WFS, _ *hardLinkFiler, fh *FileHandle) {
 			linkInRoot(t, wfs, fh.inode, "final")
 			wfs.inodeToPath.RemovePath("/final", nil)
 		},
 		"other name gone": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, fh *FileHandle) {
 			linkInRoot(t, wfs, fh.inode, "final")
-			if _, err := fake.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Name: "final"}); err != nil {
-				t.Fatalf("a peer's unlink: %v", err)
-			}
-			fh.linkRefresh = fh.baseEntry.Load().HardLinkId
-			if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
-				t.Fatalf("flush after a peer's unlink: %v", code)
-			}
+			peerUnlink(t, wfs, fake, "final")
+		},
+		"linked by a peer, no event yet": func(_ *testing.T, _ *WFS, fake *hardLinkFiler, _ *FileHandle) {
+			linkByPeer(fake, "tmp", "final")
+		},
+		"linked again by a peer, the cache has the count before": func(t *testing.T, wfs *WFS, fake *hardLinkFiler, fh *FileHandle) {
+			linkInRoot(t, wfs, fh.inode, "final")
+			unlinkInRoot(t, wfs, "final")
+			wfs.inodeToPath.MarkChildrenCached("/")
+			cacheStored(t, wfs, fake, "tmp")
+			linkByPeer(fake, "tmp", "final")
 		},
 	} {
 		for op, remove := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler){
@@ -1148,22 +1182,59 @@ func TestRemovedOnlyNameStopsTheHandle(t *testing.T) {
 			"unlink":      func(t *testing.T, wfs *WFS, _ *hardLinkFiler) { unlinkInRoot(t, wfs, "tmp") },
 		} {
 			t.Run(name+"/"+op, func(t *testing.T) {
-				wfs, fake, fh, _ := openLinkTestFile(t)
+				wfs, fake, fh, inode := openLinkTestFile(t)
 				prepare(t, wfs, fake, fh)
 				remove(t, wfs, fake)
-				if !fh.isDeleted {
-					t.Fatalf("the handle goes on under %s", fh.FullPath())
-				}
-				if code := appendAndFlush(t, wfs, fh, 3); code != fuse.OK {
-					t.Fatalf("flush after the name is gone: %v", code)
+				lives := fake.stored("final") != nil
+				want := map[bool]fuse.Status{false: fuse.OK, true: fuse.EIO}[lives]
+				if code := appendAndFlush(t, wfs, fh, 3); code != want || fh.isDeleted == lives {
+					t.Fatalf("flush after the name is gone: %v, want %v; marked deleted %v", code, want, fh.isDeleted)
 				}
 				if op == "rename over" {
 					wantStored(t, fake, "tmp", 1, 0)
 				} else if fake.stored("tmp") != nil {
 					t.Fatal("the flush recreated the unlinked name")
 				}
+				if !lives {
+					return
+				}
+				wantStored(t, fake, "final", 1, 1)
+				wfs.inodeToPath.InvalidateChildrenCache("/")
+				if got := lookupInRoot(t, wfs, "final"); got != inode {
+					t.Fatalf("/final is inode %d, want the open file's %d", got, inode)
+				}
+				if code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
+					t.Fatalf("flush once /final is known: %v", code)
+				}
+				wantStored(t, fake, "final", 2, 1)
 			})
 		}
+	}
+}
+
+// Another mount makes the file's first link just before the only name known here
+// goes. The event of that link then names the open file.
+func TestEventNamesAFileLinkedJustBeforeItsNameWent(t *testing.T) {
+	for op, remove := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler){
+		"rename over": func(t *testing.T, wfs *WFS, fake *hardLinkFiler) { renameNewOver(t, wfs, fake, "tmp") },
+		"unlink":      func(t *testing.T, wfs *WFS, _ *hardLinkFiler) { unlinkInRoot(t, wfs, "tmp") },
+	} {
+		t.Run(op, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			events := linkByPeer(fake, "tmp", "final")
+			remove(t, wfs, fake)
+			if code := appendAndFlush(t, wfs, fh, 3); code != fuse.EIO {
+				t.Fatalf("flush before the events: %v, want %v", code, fuse.EIO)
+			}
+			for _, event := range events {
+				applyPeerEvent(t, wfs, event)
+			}
+			wantInodeAt(t, wfs, "/final", inode)
+			if code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
+				t.Fatalf("flush after the events: %v", code)
+			}
+			wantStored(t, fake, "final", 2, 1)
+		})
 	}
 }
 
