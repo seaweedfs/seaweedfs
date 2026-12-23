@@ -131,3 +131,24 @@ func TestS3SinkKeepPartSize(t *testing.T) {
 		})
 	}
 }
+
+func TestFitPartSize(t *testing.T) {
+	const mb = 1 << 20
+	for _, tc := range []struct {
+		name     string
+		size     int64
+		maxParts int
+		want     int64
+	}{
+		{name: "fits", size: 999 * 8 * mb, maxParts: 1000, want: 8 * mb},
+		{name: "one part too many", size: 1000 * 8 * mb, maxParts: 1000, want: 8*mb + 1},
+		{name: "large stream", size: 96000 * mb, maxParts: 10000, want: 96000*mb/10000 + 1},
+		{name: "unset limit uses the S3 limit", size: 96000 * mb, maxParts: 0, want: 96000*mb/10000 + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := fitPartSize(8*mb, tc.size, tc.maxParts)
+			require.Equal(t, tc.want, got)
+			require.LessOrEqual(t, (tc.size+got-1)/got, int64(10000))
+		})
+	}
+}

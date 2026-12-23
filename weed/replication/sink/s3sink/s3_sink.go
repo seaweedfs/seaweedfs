@@ -199,6 +199,8 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 			uploader.PartSize = firstChunkSize
 		}
 	}
+	// the SDK fits a seekable body to the part limit itself, not a decrypted one
+	uploader.PartSize = fitPartSize(uploader.PartSize, int64(filer.FileSize(entry)), uploader.MaxUploadParts)
 
 	// process tagging
 	tags := buildTaggingString(entry.Extended)
@@ -236,6 +238,16 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 
 	return err
 
+}
+
+func fitPartSize(partSize, size int64, maxParts int) int64 {
+	if maxParts <= 0 || maxParts > s3manager.MaxUploadParts {
+		maxParts = s3manager.MaxUploadParts
+	}
+	if size/partSize >= int64(maxParts) {
+		return size/int64(maxParts) + 1
+	}
+	return partSize
 }
 
 // firstDataChunk descends into chunk manifests: a manifest's size is the span
