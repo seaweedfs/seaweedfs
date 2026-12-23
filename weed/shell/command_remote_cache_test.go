@@ -282,6 +282,18 @@ func TestRemoteCacheSyncsAFile(t *testing.T) {
 	}
 }
 
+func TestRemoteCacheDryRunOfAFileOnlyTheRemoteHas(t *testing.T) {
+	for _, deleteLocalExtra := range []bool{true, false} {
+		fake, output, err := runRemoteCache(t, nil, map[string]string{"/f": "v1", "/f2": "v1"}, "/mnt/f", deleteLocalExtra, true)
+		require.NoError(t, err, output)
+		require.Contains(t, output, "UPDATE: /mnt/f\n")
+		require.NotContains(t, output, "/mnt/f2", output)
+		require.Empty(t, fake.fetches, output)
+		require.Empty(t, fake.lists, output)
+		require.Equal(t, "none", fake.see("/mnt/f"), output)
+	}
+}
+
 // The filer imports a file it does not know when it is looked up. If the remote
 // has a directory there, it does not.
 func TestRemoteCacheOfAPathTheFilerDoesNotKnow(t *testing.T) {

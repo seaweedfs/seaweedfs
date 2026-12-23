@@ -119,13 +119,21 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 
 	// Step 1: Collect all remote files
 	remoteFiles := make(map[string]*filer_pb.RemoteEntry)
-	if isRemoteBackedFile(fileEntry) {
+	isFile := isRemoteBackedFile(fileEntry)
+	if isFile {
 		remoteEntry, statErr := remoteStorage.StatFile(remote)
 		if statErr != nil {
 			return fmt.Errorf("failed to stat %s on the remote: %w", fileToSync, statErr)
 		}
 		remoteFiles[string(fileToSync)] = remoteEntry
-	} else {
+	} else if fileEntry == nil && dryRun {
+		// the lookup of a dry run does not import a file only the remote has
+		if remoteEntry, statErr := remoteStorage.StatFile(remote); statErr == nil && remoteEntry != nil {
+			remoteFiles[string(fileToSync)] = remoteEntry
+			isFile = true
+		}
+	}
+	if !isFile {
 		// Traverse lists by key prefix: without the slash, /dir also finds /dir2/file
 		remote.Path += "/"
 		err = remoteStorage.Traverse(remote, func(remoteDir, name string, isDirectory bool, remoteEntry *filer_pb.RemoteEntry) error {
@@ -148,9 +156,10 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 	localFiles := make(map[string]*filer_pb.Entry)
 	if deleteLocalExtra {
 		if isRemoteBackedFile(fileEntry) {
-			// listing a file as a directory makes a -listingCacheTTL mount stamp it
 			localFiles[string(fileToSync)] = fileEntry
-		} else {
+		}
+		// listing a file as a directory makes a -listingCacheTTL mount stamp it
+		if !isFile {
 			err = recursivelyTraverseDirectory(commandEnv, dirToSync, func(dir util.FullPath, entry *filer_pb.Entry) bool {
 				if isRemoteBackedFile(entry) { // only consider files that are part of remote mount
 					fullPath := string(dir.Child(entry.Name))
