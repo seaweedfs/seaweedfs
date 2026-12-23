@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -145,7 +146,7 @@ func TestRemoteObjectETagAcrossCacheFill(t *testing.T) {
 	}
 	entry.Extended = nil
 	entry.RemoteEntry.LastLocalSyncTsNs = 0
-	if got, want := s3a.getObjectETag(entry), s3a.calculateETagFromChunks(entry.Chunks); got != want {
+	if got, want := s3a.getObjectETag(entry), quoteETag(filer.ETagChunks(entry.Chunks)); got != want {
 		t.Errorf("unsynced local ETag = %q, want %q", got, want)
 	}
 }

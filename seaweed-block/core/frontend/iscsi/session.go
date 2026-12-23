@@ -278,6 +278,11 @@ func (s *Session) dispatch(ctx context.Context, pdu *PDU) error {
 			return fmt.Errorf("SCSI handler not configured for this session")
 		}
 		return s.handleSCSICmd(ctx, pdu)
+	case OpSCSITaskMgmt:
+		if s.negResult.SessionType == SessionTypeDiscovery {
+			return fmt.Errorf("task management request in Discovery session")
+		}
+		return s.handleTaskMgmt(pdu)
 	case OpSCSIDataOut:
 		// In the minimal session, SCSI-Cmd carries immediate data
 		// for all writes (see handleSCSICmd). A stray Data-Out
@@ -509,6 +514,10 @@ func (s *Session) collectWriteData(req *PDU, edtl uint32) ([]byte, error) {
 }
 
 func (s *Session) sendDataInWithStatus(req *PDU, r SCSIResult) error {
+	// Nothing may be transferred: the status and residual go in a response.
+	if req.ExpectedDataTransferLength() == 0 {
+		return s.sendSCSIResponse(req, r)
+	}
 	writer := newDataInWriter(s.negResult.MaxRecvDataSegLen)
 	pdus := writer.build(req, r)
 	for _, p := range pdus {
@@ -533,6 +542,11 @@ func (s *Session) sendSCSIResponse(req *PDU, r SCSIResult) error {
 	p.BHS[1] = FlagF
 	p.SetSCSIResponse(ISCSIRespCompleted)
 	p.SetSCSIStatusByte(r.Status)
+	// A write has taken all it expected. For any other command, report how
+	// the data it had differs from what the initiator expected.
+	if r.Status == StatusGood && req.OpSpecific1()&FlagW == 0 {
+		setResidualFlags(p, req.ExpectedDataTransferLength(), len(r.Data))
+	}
 	p.SetLUN(req.LUN())
 	p.SetInitiatorTaskTag(req.InitiatorTaskTag())
 	s.statSN++
@@ -576,6 +590,10 @@ func (s *Session) handleLogout(req *PDU) error {
 }
 
 func (s *Session) handleNOPOut(req *PDU) error {
+	// A NOP-Out without a task tag asks for no answer (RFC 7143 11.18.1).
+	if req.InitiatorTaskTag() == 0xFFFFFFFF {
+		return nil
+	}
 	// Echo back as NOP-In, preserving the initiator's ITT.
 	resp := &PDU{}
 	resp.SetOpcode(OpNOPIn)
@@ -584,6 +602,11 @@ func (s *Session) handleNOPOut(req *PDU) error {
 	resp.SetInitiatorTaskTag(req.InitiatorTaskTag())
 	// Target Transfer Tag = 0xFFFFFFFF for unsolicited NOP-In.
 	resp.SetTargetTransferTag(0xFFFFFFFF)
+	// The ping data comes back, cut at what the initiator receives (11.19).
+	resp.DataSegment = req.DataSegment
+	if limit := s.negResult.MaxRecvDataSegLen; limit > 0 && len(resp.DataSegment) > limit {
+		resp.DataSegment = resp.DataSegment[:limit]
+	}
 	s.statSN++
 	resp.SetStatSN(s.statSN)
 	resp.SetExpCmdSN(req.CmdSN() + 1)

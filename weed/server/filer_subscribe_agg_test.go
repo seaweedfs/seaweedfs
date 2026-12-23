@@ -9,6 +9,7 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
 const (
@@ -65,7 +67,7 @@ func (h *subscribeHarness) appendAggregated(tsNs int64) {
 	}
 }
 
-func (h *subscribeHarness) subscribeAggregated(sinceNs int64) *runningSubscribe {
+func (h *subscribeHarness) subscribeAggregated(sinceNs int64, mutate ...func(*filer_pb.SubscribeMetadataRequest)) *runningSubscribe {
 	// A peer in the context keeps findClientAddress quiet, so an ERROR count
 	// across the run sees only what the subscribe loop itself writes.
 	ctx, cancel := context.WithCancel(peer.NewContext(context.Background(),
@@ -76,6 +78,9 @@ func (h *subscribeHarness) subscribeAggregated(sinceNs int64) *runningSubscribe 
 		ClientId:    11,
 		ClientEpoch: 1,
 		SinceNs:     sinceNs,
+	}
+	for _, m := range mutate {
+		m(req)
 	}
 	r := &runningSubscribe{stream: stream, cancel: cancel, done: make(chan error, 1), finished: make(chan struct{})}
 	go func() {
@@ -385,4 +390,118 @@ func TestSubscribeLoop_AggregatedNewPeerHistoryReadFromDisk(t *testing.T) {
 
 	r := h.subscribeAggregated(now.Add(-25 * time.Second).UnixNano())
 	waitForEvents(t, r, []int64{onDisk, live}, 3*time.Second)
+}
+
+// appliedByChunkClient replays a stream the way a client that reads log files
+// itself does: it collects references until another message comes, reads the
+// files from its position on, and takes later events as they are. The last file
+// may hold events past its minute, which the stream then sends again from
+// memory: the client drops those, as a mount does.
+func (h *subscribeHarness) appliedByChunkClient(sinceNs int64, msgs []*filer_pb.SubscribeMetadataResponse) (applied []int64) {
+	h.t.Helper()
+	last := sinceNs
+	var refs []*filer_pb.LogFileChunkRef
+	for _, m := range msgs {
+		if len(m.LogFileRefs) > 0 {
+			refs = append(refs, m.LogFileRefs...)
+			continue
+		}
+		if len(refs) > 0 {
+			_, err := pb.ReadLogFileRefs(h.t.Context(), refs,
+				func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
+					return &chunkStreamReader{vol: h.vol, chunks: chunks}, nil
+				},
+				last, 0, pb.PathFilter{},
+				func(resp *filer_pb.SubscribeMetadataResponse) error {
+					applied, last = append(applied, resp.TsNs), resp.TsNs
+					return nil
+				}, nil)
+			if err != nil {
+				h.t.Fatalf("client replay: %v", err)
+			}
+			refs = nil
+		}
+		if m.EventNotification != nil && m.EventNotification.NewEntry != nil && m.TsNs > last {
+			applied, last = append(applied, m.TsNs), m.TsNs
+		}
+	}
+	return applied
+}
+
+// TestSubscribeLoop_AggregatedChunkClientReachesMemory: a client that reads log
+// files itself is sent them up to a whole minute some minutes back, and gets
+// the rest from the aggregated log in memory. On a busy cluster a fixed number
+// of windows reaches back a few seconds, so the client waited for the next
+// minute's files, and the one after, and stayed minutes behind.
+func TestSubscribeLoop_AggregatedChunkClientReachesMemory(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reaches bool
+	}{
+		{"with the aggregator's memory", true},
+		{"control: with the newest windows only", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSubscribeHarness(t)
+			ma := h.startAggregator()
+			if !tc.reaches {
+				ma.MetaLogBuffer = log_buffer.NewLogBuffer("aggr", filer.LogFlushInterval, nil, nil, nil)
+				t.Cleanup(ma.MetaLogBuffer.ShutdownLogBuffer)
+			}
+
+			// Six minutes of events, one every two seconds. The filer's own log
+			// goes to a file a minute; the aggregated one fills a window every
+			// four seconds, as it does at 2 MB/s.
+			now := time.Now()
+			since := now.Add(-5 * time.Minute).UnixNano()
+			var want []int64
+			var newest int64
+			for i, at := 0, now.Add(-6*time.Minute); at.Before(now); i, at = i+1, at.Add(2*time.Second) {
+				newest = at.UnixNano()
+				h.append(newest)
+				h.appendAggregated(newest)
+				if i%2 == 1 {
+					ma.MetaLogBuffer.ForceFlush() // seals the window
+				}
+				if newest > since {
+					want = append(want, newest)
+				}
+			}
+			waitForFlushedFiles(t, h, now.Add(-90*time.Second).UnixNano())
+			flushed := h.f.LocalMetaLogBuffer.GetLastFlushTsNs()
+			reportPeersAt(ma, newest, flushed)
+
+			r := h.subscribeAggregated(since, func(req *filer_pb.SubscribeMetadataRequest) { req.ClientSupportsMetadataChunks = true })
+			wait := 5 * time.Second
+			if !tc.reaches {
+				wait = 500 * time.Millisecond
+			}
+			var got []int64
+			for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+				if got = h.appliedByChunkClient(since, r.stream.snapshot()); len(got) > 0 && got[len(got)-1] >= newest {
+					break
+				}
+			}
+			if len(got) == 0 {
+				t.Fatal("the client got nothing")
+			}
+			if !tc.reaches {
+				behind := now.Sub(time.Unix(0, got[len(got)-1]))
+				if behind < time.Minute {
+					t.Fatalf("control: the client is %v behind, want it stuck where the files end", behind)
+				}
+				return
+			}
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("the client applied %d events through %v, want the %d since %v through %v", len(got),
+					time.Unix(0, got[len(got)-1]), len(want), time.Unix(0, since), time.Unix(0, newest))
+			}
+
+			// It is live now: the next event comes at once.
+			live := time.Now().UnixNano()
+			h.appendAggregated(live)
+			reportPeersAt(ma, live, flushed)
+			waitForEventsAtLeastOnce(t, r, []int64{live}, 3*time.Second)
+		})
+	}
 }

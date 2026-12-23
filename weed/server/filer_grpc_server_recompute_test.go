@@ -2,9 +2,14 @@ package weed_server
 
 import (
 	"context"
+	"maps"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // RECOMPUTE_LATEST must emit a metadata notification for the pointer it writes.
@@ -202,4 +207,282 @@ func TestRecomputeLatestOnlyIfCurrentName(t *testing.T) {
 			t.Fatalf("pointer latest-vid copied on a skipped recompute: %+v", ptr.Extended)
 		}
 	})
+}
+
+// Deleting the latest version promotes an older one, which must not keep the
+// demote stamp from its earlier noncurrent period.
+func TestRecomputeLatestClearsChosenDemoteStamp(t *testing.T) {
+	store := newRenameTestStore()
+	pointer := newDirectoryEntry("/buckets/b/obj.versions", 10)
+	pointer.Extended = map[string][]byte{"latest-file": []byte("v_200"), "latest-vid": []byte("200")}
+	store.entries["/buckets/b/obj.versions"] = pointer
+
+	older := newFileEntry("/buckets/b/obj.versions/v_100", 11)
+	older.Extended = map[string][]byte{"vid": []byte("100"), "noncurrent-since": []byte("5")}
+	store.entries["/buckets/b/obj.versions/v_100"] = older
+
+	deleted := newFileEntry("/buckets/b/obj.versions/v_200", 12)
+	deleted.Extended = map[string][]byte{"vid": []byte("200")}
+	store.entries["/buckets/b/obj.versions/v_200"] = deleted
+
+	swapNotificationQueue(t, &captureQueue{})
+	server := &FilerServer{filer: newRenameTestFiler(t, store)}
+	m := &filer_pb.ObjectMutation{
+		Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
+		Directory: "/buckets/b",
+		Name:      "obj.versions",
+		Recompute: &filer_pb.Recompute{
+			ScanDir:           "/buckets/b/obj.versions",
+			Descending:        true,
+			NameToKey:         "latest-file",
+			CopyExtended:      map[string]string{"latest-vid": "vid"},
+			DemoteKey:         "noncurrent-since",
+			DemoteValue:       []byte("999"),
+			ExcludeName:       "v_200",
+			OnlyIfCurrentName: "v_200",
+		},
+	}
+	if _, err := server.applyObjectMutation(context.Background(), m, false, nil); err != nil {
+		t.Fatalf("applyObjectMutation: %v", err)
+	}
+
+	gotPtr, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions")
+	if err != nil {
+		t.Fatalf("find pointer: %v", err)
+	}
+	if got := string(gotPtr.Extended["latest-file"]); got != "v_100" {
+		t.Fatalf("pointer latest-file = %q, want v_100", got)
+	}
+	gotOlder, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions/v_100")
+	if err != nil {
+		t.Fatalf("find promoted: %v", err)
+	}
+	if v, ok := gotOlder.Extended["noncurrent-since"]; ok {
+		t.Fatalf("promoted version kept noncurrent-since %q", v)
+	}
+	gotDeleted, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions/v_200")
+	if err != nil {
+		t.Fatalf("find excluded: %v", err)
+	}
+	if v, ok := gotDeleted.Extended["noncurrent-since"]; ok {
+		t.Fatalf("excluded version about to be deleted was stamped %q", v)
+	}
+}
+
+// A version another writer holds is not rewritten inside the transaction with
+// the entry read there. The returned retry waits for that writer, then clears
+// the promoted version's stamp, keeping the writer's update. Once the version is
+// replaced meanwhile, only a stamp from before the promotion is cleared.
+func TestRecomputeLatestClearsLockedChosenVersionAfterUnlock(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		movePointer bool
+		laterStamp  string
+		wantStamp   string
+	}{
+		{name: "still current", wantStamp: ""},
+		{name: "replaced meanwhile", movePointer: true, wantStamp: ""},
+		{name: "replaced and stamped", movePointer: true, laterStamp: "1500", wantStamp: "1500"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newRenameTestStore()
+			pointer := newDirectoryEntry("/buckets/b/obj.versions", 10)
+			pointer.Extended = map[string][]byte{"latest-file": []byte("v_200")}
+			store.entries["/buckets/b/obj.versions"] = pointer
+
+			older := newFileEntry("/buckets/b/obj.versions/v_100", 11)
+			older.Extended = map[string][]byte{"noncurrent-since": []byte("5")}
+			store.entries["/buckets/b/obj.versions/v_100"] = older
+			store.entries["/buckets/b/obj.versions/v_200"] = newFileEntry("/buckets/b/obj.versions/v_200", 12)
+
+			swapNotificationQueue(t, &captureQueue{})
+			server, release := serverWithHeldVersion(t, store, "/buckets/b/obj.versions/v_100")
+
+			retry, err := server.applyObjectMutation(context.Background(), &filer_pb.ObjectMutation{
+				Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
+				Directory: "/buckets/b",
+				Name:      "obj.versions",
+				Recompute: &filer_pb.Recompute{
+					ScanDir:     "/buckets/b/obj.versions",
+					Descending:  true,
+					NameToKey:   "latest-file",
+					DemoteKey:   "noncurrent-since",
+					DemoteValue: []byte("999"),
+					ExcludeName: "v_200",
+				},
+			}, false, nil)
+			if err != nil {
+				t.Fatalf("applyObjectMutation: %v", err)
+			}
+			if got := string(findTestEntry(t, store, "/buckets/b/obj.versions").Extended["latest-file"]); got != "v_100" {
+				t.Fatalf("pointer latest-file = %q, want v_100", got)
+			}
+			if got := string(findTestEntry(t, store, "/buckets/b/obj.versions/v_100").Extended["noncurrent-since"]); got != "5" {
+				t.Fatalf("locked promoted version was rewritten: noncurrent-since = %q, want 5", got)
+			}
+
+			holderWritesTag(t, store, "/buckets/b/obj.versions/v_100")
+			if tc.movePointer {
+				movePointer(t, store, "v_300")
+			}
+			if tc.laterStamp != "" {
+				stampTestVersion(t, store, "/buckets/b/obj.versions/v_100", tc.laterStamp)
+			}
+			runRetryAfterRelease(t, retry, release)
+
+			got := findTestEntry(t, store, "/buckets/b/obj.versions/v_100")
+			if stamp := string(got.Extended["noncurrent-since"]); stamp != tc.wantStamp {
+				t.Fatalf("noncurrent-since = %q, want %q", stamp, tc.wantStamp)
+			}
+			if string(got.Extended["tag"]) != "held" {
+				t.Fatalf("the holder's update was lost: %+v", got.Extended)
+			}
+		})
+	}
+}
+
+// The displaced version is likewise stamped after the holder releases it, so a
+// stale stamp it carries cannot stand for the new noncurrent period. Once the
+// pointer has moved on, a stamp from before this move is dropped, and a newer
+// one from a later demotion stays.
+func TestRecomputeLatestStampsLockedPriorVersionAfterUnlock(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		pointerTo  string
+		laterStamp string
+		wantStamp  string
+	}{
+		{name: "still noncurrent", wantStamp: "999"},
+		{name: "current again", pointerTo: "v_100", wantStamp: ""},
+		{name: "pointer moved on", pointerTo: "v_300", wantStamp: ""},
+		{name: "demoted again", pointerTo: "v_300", laterStamp: "1500", wantStamp: "1500"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newRenameTestStore()
+			pointer := newDirectoryEntry("/buckets/b/obj.versions", 10)
+			pointer.Extended = map[string][]byte{"latest-file": []byte("v_100")}
+			store.entries["/buckets/b/obj.versions"] = pointer
+			prior := newFileEntry("/buckets/b/obj.versions/v_100", 11)
+			prior.Extended = map[string][]byte{"noncurrent-since": []byte("5")}
+			store.entries["/buckets/b/obj.versions/v_100"] = prior
+			store.entries["/buckets/b/obj.versions/v_200"] = newFileEntry("/buckets/b/obj.versions/v_200", 12)
+
+			swapNotificationQueue(t, &captureQueue{})
+			server, release := serverWithHeldVersion(t, store, "/buckets/b/obj.versions/v_100")
+
+			retry, err := server.applyObjectMutation(context.Background(), &filer_pb.ObjectMutation{
+				Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
+				Directory: "/buckets/b",
+				Name:      "obj.versions",
+				Recompute: &filer_pb.Recompute{
+					ScanDir:     "/buckets/b/obj.versions",
+					Descending:  true,
+					NameToKey:   "latest-file",
+					DemoteKey:   "noncurrent-since",
+					DemoteValue: []byte("999"),
+				},
+			}, false, nil)
+			if err != nil {
+				t.Fatalf("applyObjectMutation: %v", err)
+			}
+			if got := string(findTestEntry(t, store, "/buckets/b/obj.versions").Extended["latest-file"]); got != "v_200" {
+				t.Fatalf("pointer latest-file = %q, want v_200", got)
+			}
+			if got := string(findTestEntry(t, store, "/buckets/b/obj.versions/v_100").Extended["noncurrent-since"]); got != "5" {
+				t.Fatalf("locked prior version was rewritten: noncurrent-since = %q, want 5", got)
+			}
+
+			holderWritesTag(t, store, "/buckets/b/obj.versions/v_100")
+			if tc.pointerTo != "" {
+				movePointer(t, store, tc.pointerTo)
+			}
+			if tc.laterStamp != "" {
+				stampTestVersion(t, store, "/buckets/b/obj.versions/v_100", tc.laterStamp)
+			}
+			runRetryAfterRelease(t, retry, release)
+
+			got := findTestEntry(t, store, "/buckets/b/obj.versions/v_100")
+			if stamp := string(got.Extended["noncurrent-since"]); stamp != tc.wantStamp {
+				t.Fatalf("noncurrent-since = %q, want %q", stamp, tc.wantStamp)
+			}
+			if string(got.Extended["tag"]) != "held" {
+				t.Fatalf("the holder's update was lost: %+v", got.Extended)
+			}
+		})
+	}
+}
+
+func serverWithHeldVersion(t *testing.T, store *renameTestStore, path util.FullPath) (*FilerServer, func()) {
+	t.Helper()
+	lockTable := util.NewLockTable[util.FullPath]()
+	held := lockTable.AcquireLock("UpdateEntry", path, util.ExclusiveLock)
+	var once sync.Once
+	release := func() { once.Do(func() { lockTable.ReleaseLock(path, held) }) }
+	t.Cleanup(release)
+	return &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: lockTable}, release
+}
+
+func findTestEntry(t *testing.T, store *renameTestStore, path util.FullPath) *filer.Entry {
+	t.Helper()
+	entry, err := store.FindEntry(context.Background(), path)
+	if err != nil {
+		t.Fatalf("find %s: %v", path, err)
+	}
+	return entry
+}
+
+func holderWritesTag(t *testing.T, store *renameTestStore, path util.FullPath) {
+	t.Helper()
+	setTestExtended(t, store, path, "tag", "held")
+}
+
+// stampTestVersion stands for a later demotion stamping the version.
+func stampTestVersion(t *testing.T, store *renameTestStore, path util.FullPath, stamp string) {
+	t.Helper()
+	setTestExtended(t, store, path, "noncurrent-since", stamp)
+}
+
+func setTestExtended(t *testing.T, store *renameTestStore, path util.FullPath, key, value string) {
+	t.Helper()
+	entry := findTestEntry(t, store, path).ShallowClone()
+	entry.Extended = maps.Clone(entry.Extended)
+	entry.Extended[key] = []byte(value)
+	if err := store.UpdateEntry(context.Background(), entry); err != nil {
+		t.Fatalf("update %s %s: %v", path, key, err)
+	}
+}
+
+func movePointer(t *testing.T, store *renameTestStore, latest string) {
+	t.Helper()
+	pointer := findTestEntry(t, store, "/buckets/b/obj.versions").ShallowClone()
+	pointer.Extended = maps.Clone(pointer.Extended)
+	pointer.Extended["latest-file"] = []byte(latest)
+	if err := store.UpdateEntry(context.Background(), pointer); err != nil {
+		t.Fatalf("move pointer: %v", err)
+	}
+}
+
+// runRetryAfterRelease checks that retry waits for the held version lock and
+// completes once it is released.
+func runRetryAfterRelease(t *testing.T, retry func(), release func()) {
+	t.Helper()
+	if retry == nil {
+		t.Fatal("no retry returned for a version another writer holds")
+	}
+	done := make(chan struct{})
+	go func() {
+		retry()
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("retry ran while the version lock was held")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("retry did not finish after the version lock was released")
+	}
 }

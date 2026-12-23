@@ -292,3 +292,71 @@ func TestCircuitBreakerShell(t *testing.T) {
 		}
 	}
 }
+
+func TestCircuitBreakerShellDeleteActions(t *testing.T) {
+	const before = `{
+		"global": {"enabled": true, "actions": {"Read:Count": "1", "Read:MB": "2", "Write:Count": "3"}},
+		"buckets": {"x": {"enabled": true, "actions": {"Read:Count": "4", "Write:Count": "5"}}}
+	}`
+	originalLoadConfig := LoadConfig
+	t.Cleanup(func() { LoadConfig = originalLoadConfig })
+	LoadConfig = func(commandEnv *CommandEnv, dir string, file string, buf *bytes.Buffer) error {
+		_, err := buf.WriteString(before)
+		return err
+	}
+
+	for _, tt := range []struct {
+		args    string
+		result  string
+		wantErr bool
+	}{
+		{
+			args: "-global -delete -actions Read -type Count",
+			result: `{
+				"global": {"enabled": true, "actions": {"Read:MB": "2", "Write:Count": "3"}},
+				"buckets": {"x": {"enabled": true, "actions": {"Read:Count": "4", "Write:Count": "5"}}}
+			}`,
+		},
+		{
+			args: "-buckets x -delete -actions Read -type Count",
+			result: `{
+				"global": {"enabled": true, "actions": {"Read:Count": "1", "Read:MB": "2", "Write:Count": "3"}},
+				"buckets": {"x": {"enabled": true, "actions": {"Write:Count": "5"}}}
+			}`,
+		},
+		{
+			args: "-global -buckets x -delete -actions Read -type Count",
+			result: `{
+				"global": {"enabled": true, "actions": {"Read:MB": "2", "Write:Count": "3"}},
+				"buckets": {"x": {"enabled": true, "actions": {"Write:Count": "5"}}}
+			}`,
+		},
+		{args: "-global -delete -actions Read", wantErr: true},
+		{args: "-buckets x -delete -actions Read", wantErr: true},
+		{args: "-delete -actions Read -type count", wantErr: true},
+	} {
+		t.Run(tt.args, func(t *testing.T) {
+			var out bytes.Buffer
+			err := (&commandS3CircuitBreaker{}).Do(strings.Split(tt.args, " "), nil, &out)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("no error, wrote %s", out.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			actual, expect := &s3_pb.S3CircuitBreakerConfig{}, &s3_pb.S3CircuitBreakerConfig{}
+			if err := filer.ParseS3ConfigurationFromBytes(out.Bytes(), actual); err != nil {
+				t.Fatalf("parse output: %v", err)
+			}
+			if err := protojson.Unmarshal([]byte(tt.result), expect); err != nil {
+				t.Fatalf("parse expected result: %v", err)
+			}
+			if !proto.Equal(actual, expect) {
+				t.Errorf("got  %v\nwant %v", actual, expect)
+			}
+		})
+	}
+}

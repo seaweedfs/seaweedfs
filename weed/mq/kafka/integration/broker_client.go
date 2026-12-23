@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -25,8 +26,8 @@ const (
 	brokerHealthCheckBackoff = 250 * time.Millisecond
 )
 
-// NewBrokerClientWithFilerAccessor creates a client with a shared filer accessor
-func NewBrokerClientWithFilerAccessor(brokerAddress string, filerClientAccessor *filer_client.FilerClientAccessor) (*BrokerClient, error) {
+// NewBrokerClientWithFilerAccessor creates a client of the live brokers with a shared filer accessor
+func NewBrokerClientWithFilerAccessor(brokers *brokerDirectory, filerClientAccessor *filer_client.FilerClientAccessor) (*BrokerClient, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// Use background context for gRPC connections to prevent them from being canceled
@@ -40,13 +41,19 @@ func NewBrokerClientWithFilerAccessor(brokerAddress string, filerClientAccessor 
 	dialCtx, dialCancel := context.WithTimeout(dialCtx, 30*time.Second)
 	defer dialCancel()
 
-	// Connect to broker
+	// Connect to a live broker
 	// Load security configuration for broker connection
 	util.LoadSecurityConfiguration()
 	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.mq")
 
-	conn, err := grpc.DialContext(dialCtx, brokerAddress,
+	conn, err := grpc.DialContext(dialCtx, brokers.target(),
 		grpcDialOption,
+		grpc.WithResolvers(brokers),
+		// a broker's node can vanish without closing the connection
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:    pb.GrpcKeepAliveTime,
+			Timeout: pb.GrpcKeepAliveTimeout,
+		}),
 		// as large as the broker accepts: gRPC's 4 MB default fails every fetch of a larger message
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallSendMsgSize(pb.Max_Message_Size),
@@ -55,14 +62,13 @@ func NewBrokerClientWithFilerAccessor(brokerAddress string, filerClientAccessor 
 	)
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("failed to connect to broker %s: %v", brokerAddress, err)
+		return nil, fmt.Errorf("failed to connect to brokers %v: %v", brokers.list(), err)
 	}
 
 	client := mq_pb.NewSeaweedMessagingClient(conn)
 
 	return &BrokerClient{
 		filerClientAccessor:         filerClientAccessor,
-		brokerAddress:               brokerAddress,
 		grpcDialOption:              grpcDialOption,
 		conn:                        conn,
 		client:                      client,
@@ -433,7 +439,7 @@ func (bc *BrokerClient) TopicExists(topicName string) (bool, error) {
 	})
 	if err != nil {
 		glog.V(1).Infof("[BrokerClient] TopicExists: ERROR for topic %s: %v", topicName, err)
-		return false, fmt.Errorf("failed to check topic existence: %v", err)
+		return false, fmt.Errorf("failed to check topic existence: %w", err)
 	}
 
 	glog.V(2).Infof("[BrokerClient] TopicExists: Topic %s exists=%v", topicName, resp.Exists)

@@ -4,26 +4,26 @@ import (
 	"fmt"
 	"os"
 	stdpath "path"
-	"strings"
 
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
+	"github.com/seaweedfs/seaweedfs/weed/security/user"
 )
 
-// Permission constants for clarity and consistency
+// Permission constants for clarity and consistency. They alias the user
+// package so SFTP and WebDAV agree on permission names.
 const (
-	PermRead      = "read"
-	PermWrite     = "write"
-	PermExecute   = "execute"
-	PermList      = "list"
-	PermDelete    = "delete"
-	PermMkdir     = "mkdir"
-	PermTraverse  = "traverse"
-	PermAll       = "*"
-	PermAdmin     = "admin"
-	PermReadWrite = "readwrite"
+	PermRead      = user.PermRead
+	PermWrite     = user.PermWrite
+	PermExecute   = user.PermExecute
+	PermList      = user.PermList
+	PermDelete    = user.PermDelete
+	PermMkdir     = user.PermMkdir
+	PermTraverse  = user.PermTraverse
+	PermAll       = user.PermAll
+	PermAdmin     = user.PermAdmin
+	PermReadWrite = user.PermReadWrite
 )
 
 // errPermissionDenied is os.ErrPermission that clients also see as
@@ -111,7 +111,7 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 	}
 
 	// Special case: root user always has permission
-	if fs.user.Username == "root" || fs.user.Uid == 0 {
+	if fs.user.IsSuperuser() {
 		return nil
 	}
 
@@ -144,12 +144,7 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 // pathWithin reports whether candidate is base itself or a descendant of base,
 // on path-component boundaries so /a does not match /a-sibling.
 func pathWithin(base, candidate string) bool {
-	base = stdpath.Clean(base)
-	candidate = stdpath.Clean(candidate)
-	if base == "/" {
-		return strings.HasPrefix(candidate, "/")
-	}
-	return candidate == base || strings.HasPrefix(candidate, base+"/")
+	return user.PathWithin(base, candidate)
 }
 
 // isPathInHomeDirectory checks if a path is in the user's home directory
@@ -217,64 +212,6 @@ func HasUnixPermission(isOwner, isGroup bool, fileMode os.FileMode, isDirectory 
 }
 
 // HasExplicitPermission checks if the user has explicit permission from user config
-func HasExplicitPermission(user *user.User, filepath, requiredPerm string, isDirectory bool) bool {
-	// Find the most specific permission that applies to this path
-	var bestMatch string
-	var perms []string
-
-	for p, userPerms := range user.Permissions {
-		// The path must be the permission path exactly or under that path
-		cleaned := stdpath.Clean(p)
-		if pathWithin(cleaned, filepath) && len(cleaned) > len(bestMatch) {
-			bestMatch = cleaned
-			perms = userPerms
-		}
-	}
-
-	// No matching permissions found
-	if bestMatch == "" {
-		return false
-	}
-
-	// Check if user has admin role
-	if containsString(perms, PermAdmin) {
-		return true
-	}
-
-	// If user has list permission and is requesting traverse/execute permission, grant it
-	if isDirectory && requiredPerm == PermExecute && containsString(perms, PermList) {
-		return true
-	}
-
-	// Check if the required permission is in the list
-	for _, perm := range perms {
-		if perm == requiredPerm || perm == PermAll {
-			return true
-		}
-
-		// Handle combined permissions
-		if perm == PermReadWrite && (requiredPerm == PermRead || requiredPerm == PermWrite) {
-			return true
-		}
-
-		// Directory-specific permissions
-		if isDirectory && perm == PermList && requiredPerm == PermRead {
-			return true
-		}
-		if isDirectory && perm == PermTraverse && requiredPerm == PermExecute {
-			return true
-		}
-	}
-
-	return false
-}
-
-// Helper function to check if a string is in a slice
-func containsString(slice []string, s string) bool {
-	for _, item := range slice {
-		if item == s {
-			return true
-		}
-	}
-	return false
+func HasExplicitPermission(u *user.User, filepath, requiredPerm string, isDirectory bool) bool {
+	return u.HasPermission(filepath, requiredPerm, isDirectory)
 }

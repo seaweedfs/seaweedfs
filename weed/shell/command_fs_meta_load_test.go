@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -41,7 +43,7 @@ func writeMetaEntry(t *testing.T, buf *bytes.Buffer, dir, name string, isDir boo
 }
 
 func runLoadEntries(c *commandFsMetaLoad, buf *bytes.Buffer, client filer_pb.SeaweedFilerClient) (dirCount, fileCount uint64, err error) {
-	return c.loadEntries(buf, client, "", 4, false, io.Discard)
+	return c.loadEntries(buf, client, "", 4, false, nil, io.Discard)
 }
 
 func TestFsMetaLoadCreatesAllEntries(t *testing.T) {
@@ -272,4 +274,92 @@ func writeCorruptTail(buf *bytes.Buffer) {
 	util.Uint32toBytes(sizeBuf, 100)
 	buf.Write(sizeBuf)
 	buf.Write([]byte{1, 2, 3})
+}
+
+// TestFsMetaLoadRemoteOnly: a file the remote mount holds in full is loaded
+// without the chunks of the cluster it was saved from; one written since its
+// sync, on no remote, or moved out of the mount keeps the only data it names,
+// the dump's /etc/remote cannot unmount or misconfigure the files it dropped,
+// and a file this filer holds with chunks is not replaced, which would delete them.
+func TestFsMetaLoadRemoteOnly(t *testing.T) {
+	const mtime = 1786096669
+	chunks := []*filer_pb.FileChunk{{FileId: "5,010a3f62d07a", Size: 9}}
+	entry := func(name string, remote *filer_pb.RemoteEntry) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: 9}, Chunks: chunks, RemoteEntry: remote}
+	}
+	synced := &filer_pb.RemoteEntry{RemoteSize: 9, LastLocalSyncTsNs: mtime*1e9 + 1}
+	var dump bytes.Buffer
+	for _, fe := range []*filer_pb.FullEntry{
+		{Dir: "/buckets/b", Entry: entry("synced", synced)},
+		{Dir: "/buckets/b", Entry: entry("dirty", &filer_pb.RemoteEntry{RemoteSize: 9, LastLocalSyncTsNs: mtime*1e9 - 1})},
+		{Dir: "/buckets/b", Entry: entry("local", nil)},
+		{Dir: "/buckets/bb", Entry: entry("moved", synced)},
+		{Dir: "/etc/remote", Entry: &filer_pb.Entry{Name: "mount.mapping", Content: []byte("source mounts")}},
+		{Dir: "/etc/remote", Entry: &filer_pb.Entry{Name: "s3.conf", Content: []byte("source credentials")}},
+		{Dir: "/etc", Entry: &filer_pb.Entry{Name: "remote", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: mtime}}},
+		{Dir: "/etc/remote/sub", Entry: &filer_pb.Entry{Name: "nested.conf", Content: []byte("source nested")}},
+	} {
+		data, err := proto.Marshal(fe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sizeBuf := make([]byte, 4)
+		util.Uint32toBytes(sizeBuf, uint32(len(data)))
+		dump.Write(sizeBuf)
+		dump.Write(data)
+	}
+	mounts := &remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{"/buckets/b": {Name: "s3"}}}
+	for _, tc := range []struct {
+		mounts *remote_pb.RemoteStorageMapping
+		held   bool // this filer holds the files with chunks of its own
+		want   map[string]int
+		files  uint64
+	}{
+		{mounts: nil, want: map[string]int{"synced": 1, "dirty": 1, "local": 1, "moved": 1}, files: 7},
+		{mounts: mounts, want: map[string]int{"synced": 0, "dirty": 1, "local": 1, "moved": 1}, files: 4},
+		{mounts: mounts, held: true, want: map[string]int{}, files: 0},
+	} {
+		var mu sync.Mutex
+		got := map[string]*filer_pb.Entry{}
+		client := &stubMetaLoadClient{createEntry: func(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+			if conditional := req.Condition != nil; conditional != (tc.mounts != nil && !req.Entry.IsDirectory) {
+				t.Errorf("%s created with condition %v", req.Entry.Name, req.Condition)
+			} else if cl := req.Condition.GetClauses(); conditional && (len(cl) != 1 || cl[0].Kind != filer_pb.WriteCondition_IF_CHUNKS_EQUAL || len(cl[0].Fids) != 0) {
+				t.Errorf("%s created with condition %v, want one IF_CHUNKS_EQUAL with no fids", req.Entry.Name, req.Condition)
+			} else if conditional && tc.held {
+				return &filer_pb.CreateEntryResponse{ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+			}
+			mu.Lock()
+			got[req.Entry.Name] = req.Entry
+			mu.Unlock()
+			return &filer_pb.CreateEntryResponse{}, nil
+		}}
+		c := &commandFsMetaLoad{}
+		var out bytes.Buffer
+		_, files, err := c.loadEntries(bytes.NewReader(dump.Bytes()), client, "", 1, false, tc.mounts, &out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if files != tc.files {
+			t.Errorf("mounts=%v held=%v: counted %d files, want %d", tc.mounts, tc.held, files, tc.files)
+		}
+		for _, name := range []string{"synced", "dirty", "local", "moved"} {
+			if _, loaded := got[name]; tc.held && (loaded || !strings.Contains(out.String(), "/"+name+": it holds chunks on this filer")) {
+				t.Errorf("%s held here: loaded=%v, output %q", name, loaded, out.String())
+			}
+		}
+		for name, n := range tc.want {
+			if e := got[name]; e == nil || len(e.Chunks) != n {
+				t.Errorf("mounts=%v: %s loaded as %v, want %d chunks", tc.mounts, name, e, n)
+			}
+		}
+		if e := got["synced"]; tc.mounts != nil && !tc.held && (e.RemoteEntry.LastLocalSyncTsNs != 0 || e.Attributes.FileSize != 9) {
+			t.Errorf("synced loaded as %v, want it remote-only with its size", e)
+		}
+		for _, name := range []string{"mount.mapping", "s3.conf", "remote", "nested.conf"} {
+			if _, loaded := got[name]; loaded != (tc.mounts == nil) {
+				t.Errorf("mounts=%v: %s loaded=%v", tc.mounts, name, loaded)
+			}
+		}
+	}
 }

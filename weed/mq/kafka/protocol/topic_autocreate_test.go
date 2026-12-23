@@ -36,8 +36,8 @@ func TestEnsureTopicExistsTreatsAlreadyExistsAsSuccess(t *testing.T) {
 		},
 	}
 
-	if !handler.ensureTopicExists("offset-resumption", 1) {
-		t.Fatal("ensureTopicExists must report true when the create attempt finds the topic already exists")
+	if err := handler.ensureTopic("offset-resumption", 1); err != nil {
+		t.Fatal("ensureTopic must report true when the create attempt finds the topic already exists")
 	}
 }
 
@@ -52,8 +52,8 @@ func TestEnsureTopicExistsReportsGenuineFailure(t *testing.T) {
 		},
 	}
 
-	if handler.ensureTopicExists("missing-topic", 1) {
-		t.Fatal("ensureTopicExists must report false when the topic is absent and creation genuinely fails")
+	if err := handler.ensureTopic("missing-topic", 1); err == nil {
+		t.Fatal("ensureTopic must report false when the topic is absent and creation genuinely fails")
 	}
 }
 
@@ -68,7 +68,7 @@ func TestEnsureTopicExistsWhenPresent(t *testing.T) {
 		},
 	}
 
-	if !handler.ensureTopicExists("present-topic", 1) {
-		t.Fatal("ensureTopicExists must report true for an existing topic")
+	if err := handler.ensureTopic("present-topic", 1); err != nil {
+		t.Fatal("ensureTopic must report true for an existing topic")
 	}
 }
