@@ -552,6 +552,43 @@ func TestWriteFromALayoutTheNamesDeleteDroppedBindsNoSuccessor(t *testing.T) {
 	}
 }
 
+// Another collection's delete during the pick does not keep the retry's grow
+// from following the collection that replaced its emptied one.
+func TestAssignRetryFollowsAReplacementPastAnotherCollectionsDelete(t *testing.T) {
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":4096, "replication":"000"}], "limit":10}}}}`, 30*1024*1024)
+	option := &VolumeGrowOption{ReplicaPlacement: vl.rp, Ttl: needle.EMPTY_TTL, DiskType: types.HardDriveType}
+	vl.accessLock.Lock()
+	picked := make(chan error, 1)
+	go func() {
+		_, _, _, _, err := topo.PickForWrite(math.MaxUint32+1, option, vl, 0)
+		picked <- err
+	}()
+	waitForParked(t, "(*Topology).PickForWrite")
+	_, finish, _ := topo.FenceGrowth("other")
+	finish(true)
+	vl.accessLock.Unlock()
+	if err := <-picked; err == nil {
+		t.Fatal("test setup: a pick handed out more file ids than it may")
+	}
+	if option.collection == nil {
+		t.Fatal("a failed pick kept no collection for its retry")
+	}
+	dn := topo.Lookup("", 1)[0]
+	v, err := dn.GetVolumesById(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topo.UnRegisterVolumeLayout(v, dn)
+	if _, found := topo.FindCollection(""); found {
+		t.Fatal("test setup: the emptied collection stayed published")
+	}
+	topo.getOrCreateCollection("")
+
+	if _, fenced := topo.GrowRequestLayout(option); fenced {
+		t.Error("another collection's delete during the pick fenced the retry's grow out of the replacement")
+	}
+}
+
 func TestFailedGrowListsNoCollection(t *testing.T) {
 	topo := NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
 	rp, _ := super_block.NewReplicaPlacementFromString("000")
