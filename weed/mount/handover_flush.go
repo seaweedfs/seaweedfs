@@ -69,7 +69,7 @@ func (wfs *WFS) flushForHandover(ctx context.Context) error {
 	wfs.fhMap.RLock()
 	handles := make([]openHandle, 0, len(wfs.fhMap.inode2fh))
 	for _, fh := range wfs.fhMap.inode2fh {
-		handles = append(handles, openHandle{fh, fh.asyncFlushPending})
+		handles = append(handles, openHandle{fh, fh.asyncFlushPending.Load()})
 	}
 	wfs.fhMap.RUnlock()
 

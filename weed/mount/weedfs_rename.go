@@ -950,29 +950,30 @@ func (wfs *WFS) publishHandlesBelow(dir util.FullPath) ([]util.FullPath, fuse.St
 			continue
 		}
 		below = append(below, path)
-		// A file the filer already holds moves with the directory. A handle
-		// closed meanwhile is left to its queued flush, waited for below. The
-		// handle is held open across the flush, so a release meanwhile leaves
-		// it, or its drain, to this one.
+		// A file the filer already holds moves with the directory.
 		if wfs.deferredCreatePending(fh) || fh.hasDirtySSEStage() {
-			if held, open := wfs.fhMap.hold(fh); open {
-				glog.V(4).Infof("dir Rename %s: publishing %s before rename", dir, path)
-				closed := fh.asyncFlushPending
-				flushStatus := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, 0)
-				if flushStatus != fuse.OK && closed {
-					// The close was told its flush would happen: leave it to the drain.
-					fh.asyncFlushPending = true
-				}
-				wfs.ReleaseHandle(held)
-				if flushStatus != fuse.OK {
-					glog.Warningf("dir Rename %s: flush of %s before rename failed: %v", dir, path, flushStatus)
-					return nil, flushStatus
-				}
+			glog.V(4).Infof("dir Rename %s: publishing %s before rename", dir, path)
+			if flushStatus := wfs.publishHeld(fh, 0); flushStatus != fuse.OK {
+				glog.Warningf("dir Rename %s: flush of %s before rename failed: %v", dir, path, flushStatus)
+				return nil, flushStatus
 			}
 		}
 		wfs.waitForPendingAsyncFlush(context.Background(), fh.inode)
 	}
 	return below, fuse.OK
+}
+
+// publishHeld flushes fh for an operation that needs the file on the filer,
+// and leaves its owner as it is. The handle is held open across the flush, so
+// a release meanwhile leaves it, or its drain, to this one. A handle closed
+// before that is left to its queued flush, for the caller to wait for.
+func (wfs *WFS) publishHeld(fh *FileHandle, metadataTimeout time.Duration) fuse.Status {
+	held, open := wfs.fhMap.hold(fh)
+	if !open {
+		return fuse.OK
+	}
+	defer wfs.ReleaseHandle(held)
+	return wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataTimeout)
 }
 
 // lockDirRename holds dir against creates below it until the returned func:

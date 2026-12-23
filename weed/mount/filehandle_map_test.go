@@ -17,7 +17,7 @@ func TestAcquireFileHandleRefusesDrainingHandle(t *testing.T) {
 	if existed || draining || fh == nil {
 		t.Fatalf("first acquire: fh=%v existed=%v draining=%v", fh, existed, draining)
 	}
-	fh.asyncFlushPending = true
+	fh.asyncFlushPending.Store(true)
 
 	// Last release with a deferred flush keeps the draining handle in the map.
 	released := fhMap.ReleaseByHandle(fh.fh)

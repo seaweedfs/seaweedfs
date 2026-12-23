@@ -61,11 +61,11 @@ type FileHandle struct {
 	sseWriteErr           fuse.Status     // protected by the active handle lock
 	reader                *filer.ChunkReadAt
 	contentType           string
-	asyncFlushPending     bool   // set in writebackCache mode to defer flush to Release
-	asyncFlushUid         uint32 // saved uid for deferred metadata flush
-	asyncFlushGid         uint32 // saved gid for deferred metadata flush
-	savedDir              string // last known parent path if inode-to-path state is forgotten
-	savedName             string // last known file name if inode-to-path state is forgotten
+	asyncFlushPending     atomic.Bool // set in writebackCache mode to defer flush to Release
+	asyncFlushUid         uint32      // saved uid for deferred metadata flush
+	asyncFlushGid         uint32      // saved gid for deferred metadata flush
+	savedDir              string      // last known parent path if inode-to-path state is forgotten
+	savedName             string      // last known file name if inode-to-path state is forgotten
 
 	isDeleted bool
 	// deleteEpoch counts the times isDeleted was raised, all of them under the
