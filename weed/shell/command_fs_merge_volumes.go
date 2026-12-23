@@ -147,11 +147,6 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 	if len(plan.targets) == 0 {
 		return nil
 	}
-	if *apply {
-		if err = c.markSourcesReadonly(commandEnv.option.GrpcDialOption, writer, plan); err != nil {
-			return err
-		}
-	}
 
 	defer util_http.GetGlobalHttpClient().CloseIdleConnections()
 
@@ -183,6 +178,11 @@ func (c *commandFsMergeVolumes) Do(args []string, commandEnv *CommandEnv, writer
 	bucketsPath, err := readFilerBucketsPath(commandEnv)
 	if err != nil {
 		return err
+	}
+	if *apply {
+		if err = c.markSourcesReadonly(commandEnv.option.GrpcDialOption, writer, plan); err != nil {
+			return err
+		}
 	}
 
 	if err := commandEnv.WithFilerClient(false, func(filerClient filer_pb.SeaweedFilerClient) error {
