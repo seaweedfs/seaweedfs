@@ -187,3 +187,16 @@ func TestBuildReplaysRemovalsThatArrivedDuringIt(t *testing.T) {
 		t.Fatalf("listed %q, want only the new name", got)
 	}
 }
+
+// Another name's event at the same version, buffered during the build, does
+// not stand in for a removal the build does not replay.
+func TestBuildRestoresARemovalWhoseVersionABufferedEventShares(t *testing.T) {
+	_, apply, list, names := removalTestCache(t)
+	apply("file", "", 2000, LocalMetadataResponseApplyOptions)
+	list(1500, func() { apply("", "other", 2000, SubscriberMetadataResponseApplyOptions) })
+
+	apply("", "file", 1800, SubscriberMetadataResponseApplyOptions)
+	if got := names(); got != "other" {
+		t.Fatalf("listed %q, want the removed name kept away", got)
+	}
+}

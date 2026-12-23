@@ -1192,16 +1192,22 @@ func (mc *MetaCache) pruneSupersededTombstonesLocked(ctx context.Context, dirPat
 // removal among buffered, the events that arrived during the build, is left to
 // its replay, which also takes a removed directory's children out of the cache.
 func (mc *MetaCache) restoreTombstonesLocked(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64, buffered []*filer_pb.SubscribeMetadataResponse) {
-	toReplay := make(map[int64]struct{}, len(buffered))
+	type replayedRemoval struct {
+		path util.FullPath
+		tsNs int64
+	}
+	toReplay := make(map[replayedRemoval]struct{}, len(buffered))
 	for _, event := range buffered {
-		toReplay[event.TsNs] = struct{}{}
+		if removal := removalBy(event); removal.Path != "" {
+			toReplay[replayedRemoval{removal.Path, event.TsNs}] = struct{}{}
+		}
 	}
 	for i := range mc.dedupRing.size {
 		removal := &mc.dedupRing.removals[i]
 		if removal.TsNs <= snapshotTsNs {
 			continue
 		}
-		if _, found := toReplay[removal.TsNs]; found {
+		if _, found := toReplay[replayedRemoval{removal.Path, removal.TsNs}]; found {
 			continue
 		}
 		if dir, _ := removal.Path.DirAndName(); util.FullPath(dir) != dirPath || mc.entryExistsLocked(ctx, removal.Path) {
