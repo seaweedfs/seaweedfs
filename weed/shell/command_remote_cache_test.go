@@ -36,7 +36,7 @@ type mountFiler struct {
 	remote  *objectRemote
 	fetches []string // the misses -remoteLazyFetch would have asked the remote for
 	lists   []string
-	refused []string // the names of files whose create and update fail
+	refused []string // the names of files whose create, update and delete fail
 }
 
 func (f *mountFiler) children(dir string) (children []*filer_pb.Entry) {
@@ -107,21 +107,32 @@ func (f *mountFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryReq
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
-func (f *mountFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+// ObjectTransaction deletes an entry on which the condition holds.
+func (f *mountFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	path := util.JoinPath(req.Directory, req.Name)
-	if !req.IsRecursive && len(f.children(string(path))) > 0 {
-		return &filer_pb.DeleteEntryResponse{Error: "fail to delete non-empty folder: " + string(path)}, nil
+	deletion := req.Mutations[0]
+	path := util.JoinPath(deletion.Directory, deletion.Name)
+	for _, clause := range req.GetCondition().GetClauses() {
+		held := proto.Equal(clause.ExpectedEntry, f.entries[path])
+		if clause.Kind == filer_pb.WriteCondition_IF_UNMODIFIED_SINCE {
+			held = f.entries[path].GetAttributes().GetMtime() <= clause.UnixTime
+		}
+		if !held {
+			return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
 	}
-	if entry := f.entries[path]; req.IfNotModifiedAfterNs > 0 && entry.GetAttributes().GetMtime()*1e9 > req.IfNotModifiedAfterNs {
-		return &filer_pb.DeleteEntryResponse{}, nil
+	if slices.Contains(f.refused, deletion.Name) {
+		return &filer_pb.ObjectTransactionResponse{Error: "mutation 0: read-only store"}, nil
+	}
+	if !deletion.IsRecursive && len(f.children(string(path))) > 0 {
+		return &filer_pb.ObjectTransactionResponse{Error: "mutation 0: fail to delete non-empty folder: " + string(path)}, nil
 	}
 	delete(f.entries, path)
-	if !req.KeepRemoteObject {
+	if !deletion.KeepRemoteObject {
 		delete(f.remote.etags, strings.TrimPrefix(string(path), "/mnt"))
 	}
-	return &filer_pb.DeleteEntryResponse{}, nil
+	return &filer_pb.ObjectTransactionResponse{}, nil
 }
 
 func (f *mountFiler) CacheRemoteObjectToLocalCluster(_ context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
@@ -235,9 +246,14 @@ func newMountFiler(t *testing.T, local map[string]*filer_pb.Entry, remote map[st
 	return fake, conf, &remote_pb.RemoteStorageLocation{Name: conf.Name, Bucket: "b", Path: "/"}
 }
 
+// write puts the entry at path, or nothing if it is nil.
 func (f *mountFiler) write(path string, entry *filer_pb.Entry) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if entry == nil {
+		delete(f.entries, util.FullPath(path))
+		return
+	}
 	entry.Name = util.FullPath(path).Name()
 	f.entries[util.FullPath(path)] = entry
 }
@@ -533,7 +549,8 @@ func TestSyncKeepsWhatIsUploadedMeanwhile(t *testing.T) {
 							fake.write("/mnt"+name, uploaded)
 							fake.remote.etags[name] = "v2"
 						}
-						_, _ = fake.DeleteEntry(t.Context(), &filer_pb.DeleteEntryRequest{Directory: "/mnt", Name: "deleted"})
+						fake.write("/mnt/deleted", nil)
+						delete(fake.remote.etags, "/deleted")
 					}
 					if listed {
 						fake.remote.beforeListing = meanwhile
@@ -566,6 +583,37 @@ func TestSyncKeepsWhatIsPutOnTheRemoteMeanwhile(t *testing.T) {
 			require.NoError(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf, true), out.String())
 			require.Equal(t, "none", fake.see("/mnt/f"), out.String())
 			require.Equal(t, map[string]string{"/f": "v2"}, fake.remote.etags, out.String())
+		})
+	}
+}
+
+// A file that is moved over a listed one keeps its mtime, so it can be the older
+// of the two. It is not deleted in the place of the other.
+func TestSyncKeepsAnOlderFileThatIsMovedThereMeanwhile(t *testing.T) {
+	for command, run := range mountSyncs {
+		t.Run(command, func(t *testing.T) {
+			fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{"/mnt/f": mountedFile("v1", "cached v1")}, map[string]string{})
+			fake.remote.duringListing = func() {
+				moved := mountedFile("", "written")
+				moved.RemoteEntry, moved.Attributes.Mtime = nil, 50
+				fake.write("/mnt/f", moved)
+			}
+			var out strings.Builder
+			require.NoError(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf, true), out.String())
+			require.Equal(t, " [written]", fake.see("/mnt/f"), out.String())
+			require.Contains(t, out.String(), "changed since", out.String())
+		})
+	}
+}
+
+func TestSyncReportsAFileThatIsNotDeleted(t *testing.T) {
+	for command, run := range mountSyncs {
+		t.Run(command, func(t *testing.T) {
+			fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{"/mnt/f": mountedFile("v1", "cached v1")}, map[string]string{})
+			fake.refused = []string{"f"}
+			var out strings.Builder
+			require.ErrorContains(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf, true), "delete /mnt/f: mutation 0: read-only store", out.String())
+			require.Equal(t, "v1 [cached v1]", fake.see("/mnt/f"), out.String())
 		})
 	}
 }

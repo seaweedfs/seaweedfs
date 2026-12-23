@@ -156,17 +156,11 @@ func TestPullMetadataDirectoryDescendsOnlyIntoATakenDirectory(t *testing.T) {
 
 type deleteRecordingFiler struct {
 	takenNameFiler
-	deletes []*filer_pb.DeleteEntryRequest
 	listing map[string][]*filer_pb.Entry
 }
 
 func (s *deleteRecordingFiler) ListEntries(_ context.Context, req *filer_pb.ListEntriesRequest, _ ...grpc.CallOption) (filer_pb.SeaweedFiler_ListEntriesClient, error) {
 	return &stubListStream{entries: s.listing[req.Directory]}, nil
-}
-
-func (s *deleteRecordingFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest, _ ...grpc.CallOption) (*filer_pb.DeleteEntryResponse, error) {
-	s.deletes = append(s.deletes, req)
-	return &filer_pb.DeleteEntryResponse{}, nil
 }
 
 // A remote-backed entry that meta.sync drops may be replaced locally after the
@@ -178,18 +172,18 @@ func TestPullMetadataDirectoryDeletesOnlyTheListedFile(t *testing.T) {
 		listed      *filer_pb.Entry
 		remote      map[string]bool
 		deleteStale bool
-		sec, ns     int64
 	}{
-		{"remote turned it into a directory", &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{Mtime: 10, MtimeNs: 5, FileSize: 1}, RemoteEntry: remoteFile}, map[string]bool{"f": true}, false, 10, 10e9 + 5},
-		{"gone from the remote", &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{Mtime: 10, MtimeNs: 5, FileSize: 1}, RemoteEntry: remoteFile}, map[string]bool{}, true, 10, 10e9 + 5},
-		{"listed without an mtime", &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}, RemoteEntry: remoteFile}, map[string]bool{}, true, 0, 1},
-		{"listed at the epoch with nanoseconds", &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{MtimeNs: 500}, RemoteEntry: remoteFile}, map[string]bool{}, true, 0, 500},
-		{"empty directory gone from the remote", &filer_pb.Entry{Name: "f", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 20}, RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r"}}, map[string]bool{}, true, 20, 20e9},
+		{"remote turned it into a directory", &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{Mtime: 10, MtimeNs: 5, FileSize: 1}, RemoteEntry: remoteFile}, map[string]bool{"f": true}, false},
+		{"gone from the remote", &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{Mtime: 10, MtimeNs: 5, FileSize: 1}, RemoteEntry: remoteFile}, map[string]bool{}, true},
+		{"listed without an mtime", &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}, RemoteEntry: remoteFile}, map[string]bool{}, true},
+		{"empty directory gone from the remote", &filer_pb.Entry{Name: "f", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 20}, RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r"}}, map[string]bool{}, true},
+		{"empty directory listed without an mtime", &filer_pb.Entry{Name: "f", IsDirectory: true, RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r"}}, map[string]bool{}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &deleteRecordingFiler{
 				takenNameFiler: takenNameFiler{stubFilerSvc: stubFilerSvc{
-					lookupResp: &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: "f"}},
+					lookupErr: filer_pb.ErrNotFound,
+					txnResp:   &filer_pb.ObjectTransactionResponse{},
 				}},
 				listing: map[string][]*filer_pb.Entry{"/buckets/b": {tc.listed}},
 			}
@@ -199,15 +193,27 @@ func TestPullMetadataDirectoryDeletesOnlyTheListedFile(t *testing.T) {
 			if err := pullMetadataDirectory(context.Background(), fake, &out, remote, util.FullPath("/buckets/b"), loc, tc.deleteStale, false); err != nil {
 				t.Fatalf("sync: %v", err)
 			}
-			if len(fake.deletes) != 1 || fake.deletes[0].Name != "f" || fake.deletes[0].IfNotModifiedAfter != tc.sec || fake.deletes[0].IfNotModifiedAfterNs != tc.ns {
-				t.Fatalf("deletes %v must be conditioned on the listed mtime", fake.deletes)
+			unchanged := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: tc.listed}
+			if tc.listed.IsDirectory {
+				unchanged = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_UNMODIFIED_SINCE, UnixTime: tc.listed.Attributes.GetMtime()}
+			}
+			want := &filer_pb.ObjectTransactionRequest{
+				LockKey:   "/buckets/b/f",
+				RouteKey:  "s3.object.write:/buckets/b/f",
+				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{unchanged}},
+				Mutations: []*filer_pb.ObjectMutation{{
+					Type: filer_pb.ObjectMutation_DELETE, Directory: "/buckets/b", Name: "f", IsDeleteData: true, KeepRemoteObject: true,
+				}},
+			}
+			if len(fake.txnReqs) != 1 || !proto.Equal(fake.txnReqs[0], want) {
+				t.Fatalf("requests %v, want the delete of what was listed: %v", fake.txnReqs, want)
 			}
 		})
 	}
 }
 
-// The filer answers a delete it skipped under the cutoff with success, so the
-// sync reports what a lookup after the delete finds.
+// What takes the place of a listed file is kept and reported, and nothing is
+// created in its place.
 func TestPullMetadataDirectoryReportsAKeptEntry(t *testing.T) {
 	listed := &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{Mtime: 10, FileSize: 1}, RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r", RemoteSize: 1, RemoteMtime: 10}}
 	for _, tc := range []struct {
@@ -224,9 +230,9 @@ func TestPullMetadataDirectoryReportsAKeptEntry(t *testing.T) {
 		{"file replaced by a remote directory deleted", map[string]bool{"f": true}, false, false, "/buckets/b/f (delete)\n/buckets/b/f (skip, created since listed)\n", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stub := stubFilerSvc{lookupErr: filer_pb.ErrNotFound}
+			stub := stubFilerSvc{lookupErr: filer_pb.ErrNotFound, txnResp: &filer_pb.ObjectTransactionResponse{}}
 			if tc.kept {
-				stub = stubFilerSvc{lookupResp: &filer_pb.LookupDirectoryEntryResponse{Entry: listed}}
+				stub.txnResp = &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}
 			}
 			fake := &deleteRecordingFiler{
 				takenNameFiler: takenNameFiler{stubFilerSvc: stub},

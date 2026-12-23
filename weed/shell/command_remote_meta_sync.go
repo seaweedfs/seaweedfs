@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -352,28 +353,38 @@ func deleteRemoteBackedEntry(ctx context.Context, client filer_pb.SeaweedFilerCl
 	return err
 }
 
-// deleteLocalEntry removes the entry as it was listed; the filer keeps an entry
-// whose mtime a local write has moved past the listed one, reported as kept.
-// An entry listed without an mtime is kept once a write sets one. What is on the
-// remote by now is newer than the listing, so that object stays.
+// deleteLocalEntry removes the entry as it was listed. The filer compares it in the
+// same step, and keeps one that was changed or renamed over since, reported as
+// kept. What is on the remote by now is newer than the listing, so that object
+// stays.
 func deleteLocalEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, writer io.Writer, localDir util.FullPath, entry *filer_pb.Entry) (kept bool, err error) {
-	req := &filer_pb.DeleteEntryRequest{Directory: string(localDir), Name: entry.Name, IsDeleteData: true, KeepRemoteObject: true}
-	var ok bool
-	req.IfNotModifiedAfter, req.IfNotModifiedAfterNs, ok = deleteEntryCutoff(entry.Attributes.GetMtime(), entry.Attributes.GetMtimeNs())
-	if !ok {
-		req.IfNotModifiedAfterNs = max(1, int64(entry.Attributes.GetMtimeNs()))
-	}
-	if _, err = filer_pb.DoRemoveRequest(ctx, client, req); err != nil {
-		return false, err
+	unchanged := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: entry}
+	if entry.IsDirectory {
+		// a listing of the directory can stamp it
+		unchanged = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_UNMODIFIED_SINCE, UnixTime: entry.Attributes.GetMtime()}
 	}
 	localPath := localDir.Child(entry.Name)
-	_, err = filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: string(localDir), Name: entry.Name})
-	if err == nil {
+	resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+		LockKey:   string(localPath),
+		RouteKey:  s3_constants.ObjectWriteRouteKeyPrefix + string(localPath),
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{unchanged}},
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type:             filer_pb.ObjectMutation_DELETE,
+			Directory:        string(localDir),
+			Name:             entry.Name,
+			IsDeleteData:     true,
+			KeepRemoteObject: true,
+		}},
+	})
+	if err != nil {
+		return false, err
+	}
+	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
 		fmt.Fprintf(writer, "%s (skip, changed since listed)\n", localPath)
 		return true, nil
 	}
-	if !errors.Is(err, filer_pb.ErrNotFound) {
-		return false, err
+	if resp.Error != "" {
+		return false, fmt.Errorf("delete %s: %s", localPath, resp.Error)
 	}
 	fmt.Fprintf(writer, "%s (delete)\n", localPath)
 	return false, nil
