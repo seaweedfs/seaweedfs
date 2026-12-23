@@ -107,12 +107,14 @@ type Topology struct {
 	dataNodeIndex     map[string]*DataNode
 	dataNodeIndexLock sync.RWMutex
 
-	maxVolumeIdFile           string
-	maxVolumeIdFileLock       sync.Mutex
-	lastPersistedMaxVolumeId  atomic.Uint32
-	lastPersistedTopologyId   atomic.Value
-	lastPersistedGrowthFrozen atomic.Bool
-	lastPersistedStartedAt    atomic.Int64
+	maxVolumeIdFile             string
+	maxVolumeIdFileLock         sync.Mutex
+	maxVolumeIdFileStale        bool
+	lastPersistedMaxVolumeId    atomic.Uint32
+	lastPersistedTopologyId     atomic.Value
+	lastPersistedGrowthFrozen   atomic.Bool
+	lastPersistedGrowthFrozenAt atomic.Int64
+	lastPersistedStartedAt      atomic.Int64
 
 	// growthFrozenState packs the freeze flag and its generation into one
 	// value: 0 = unfrozen, -1 = frozen without a recorded instant (entries
@@ -2526,6 +2528,7 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 	}
 	if cmd.GrowthFrozen != nil {
 		t.lastPersistedGrowthFrozen.Store(*cmd.GrowthFrozen)
+		t.lastPersistedGrowthFrozenAt.Store(cmd.GrowthFrozenAt)
 		t.SetGrowthFrozen(*cmd.GrowthFrozen, cmd.GrowthFrozenAt, 0)
 	}
 	t.lastPersistedStartedAt.Store(cmd.StartedAt)
@@ -2536,19 +2539,20 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 // leader before a raft apply and by both raft implementations on apply and
 // recovery, so follower mirrors stay current too.
 func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
+	// Even a cache hit must wait for an in-flight write: a resume can
+	// match the old mirror while a freeze is being saved.
+	t.maxVolumeIdFileLock.Lock()
+	defer t.maxVolumeIdFileLock.Unlock()
+
 	topoId := t.GetTopologyId()
 	frozen, frozenAt := t.GrowthFreezeState()
 	startedAt := t.GetStartedAt()
-	mirrored := func() bool {
-		return t.lastPersistedMaxVolumeId.Load() >= uint32(vid) && t.lastPersistedTopologyId.Load() == topoId && t.lastPersistedGrowthFrozen.Load() == frozen && t.lastPersistedStartedAt.Load() == startedAt
-	}
-	if mirrored() {
-		return nil
-	}
-	t.maxVolumeIdFileLock.Lock()
-	defer t.maxVolumeIdFileLock.Unlock()
-	startedAt = t.GetStartedAt()
-	if mirrored() {
+	if !t.maxVolumeIdFileStale &&
+		t.lastPersistedMaxVolumeId.Load() >= uint32(vid) &&
+		t.lastPersistedTopologyId.Load() == topoId &&
+		t.lastPersistedGrowthFrozen.Load() == frozen &&
+		t.lastPersistedGrowthFrozenAt.Load() == frozenAt &&
+		t.lastPersistedStartedAt.Load() == startedAt {
 		return nil
 	}
 	if persisted := needle.VolumeId(t.lastPersistedMaxVolumeId.Load()); persisted > vid {
@@ -2558,6 +2562,7 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 		t.lastPersistedMaxVolumeId.Store(uint32(vid))
 		t.lastPersistedTopologyId.Store(topoId)
 		t.lastPersistedGrowthFrozen.Store(frozen)
+		t.lastPersistedGrowthFrozenAt.Store(frozenAt)
 		t.lastPersistedStartedAt.Store(startedAt)
 		return nil
 	}
@@ -2590,12 +2595,16 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	if err := os.Rename(tmp, t.maxVolumeIdFile); err != nil {
 		return err
 	}
+	t.lastPersistedMaxVolumeId.Store(uint32(vid))
+	// After a failed directory sync the file may not match the cache.
 	if err := util.FsyncDir(filepath.Dir(t.maxVolumeIdFile)); err != nil {
+		t.maxVolumeIdFileStale = true
 		return err
 	}
-	t.lastPersistedMaxVolumeId.Store(uint32(vid))
+	t.maxVolumeIdFileStale = false
 	t.lastPersistedTopologyId.Store(topoId)
 	t.lastPersistedGrowthFrozen.Store(frozen)
+	t.lastPersistedGrowthFrozenAt.Store(frozenAt)
 	t.lastPersistedStartedAt.Store(startedAt)
 	return nil
 }

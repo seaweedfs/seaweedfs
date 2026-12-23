@@ -306,6 +306,11 @@ func (s *Session) dispatch(ctx context.Context, pdu *PDU) error {
 			return fmt.Errorf("SCSI handler not configured for this session")
 		}
 		return s.handleSCSICmd(ctx, pdu)
+	case OpSCSITaskMgmt:
+		if s.negResult.SessionType == SessionTypeDiscovery {
+			return fmt.Errorf("task management request in Discovery session")
+		}
+		return s.handleTaskMgmt(pdu)
 	case OpSCSIDataOut:
 		// In the minimal session, SCSI-Cmd carries immediate data
 		// for all writes (see handleSCSICmd). A stray Data-Out
@@ -365,6 +370,15 @@ func (s *Session) handleSCSICmd(ctx context.Context, req *PDU) error {
 	cdb := req.CDB()
 	edtl := req.ExpectedDataTransferLength()
 	isWrite := req.OpSpecific1()&FlagW != 0
+
+	// The target has LUN 0 only. REPORT LUNS is answered on any LUN.
+	if req.LUN() != 0 && cdb[0] != ScsiReportLuns {
+		result := absentLUN(cdb)
+		if len(result.Data) > 0 {
+			return s.sendDataInWithStatus(req, result)
+		}
+		return s.sendSCSIResponse(req, result)
+	}
 
 	var dataOut []byte
 	if isWrite && edtl > 0 {

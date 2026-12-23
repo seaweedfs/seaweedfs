@@ -33,9 +33,8 @@ func (fh *FileHandle) readFromChunks(buff []byte, offset int64) (int64, int64, e
 
 func (fh *FileHandle) readFromChunksWithContext(ctx context.Context, buff []byte, offset int64) (int64, int64, error) {
 	fh.entryLock.RLock()
-	defer fh.entryLock.RUnlock()
-
 	if fh.sseStage != nil && fh.sseStage.dirty {
+		defer fh.entryLock.RUnlock()
 		if offset < 0 {
 			return 0, 0, errors.New("invalid read offset")
 		}
@@ -57,12 +56,17 @@ func (fh *FileHandle) readFromChunksWithContext(ctx context.Context, buff []byte
 	entry.RUnlock()
 	if remoteOnly {
 		glog.V(4).Infof("download remote entry %s", fileFullPath)
+		// Installation takes the write lock. Pin the resulting entry and
+		// chunk group again before the snapshot, through ReadDataAt.
+		fh.entryLock.RUnlock()
 		err := fh.downloadRemoteEntry(ctx, entry)
 		if err != nil {
 			glog.V(1).Infof("download remote entry %s: %v", fileFullPath, err)
 			return 0, 0, err
 		}
+		fh.entryLock.RLock()
 	}
+	defer fh.entryLock.RUnlock()
 
 	// Snapshot size, inline content, and the chunk list under the LockedEntry
 	// lock. Async upload workers append chunks under this lock (AddChunks), so
@@ -197,71 +201,81 @@ func (fh *FileHandle) downloadRemoteEntry(ctx context.Context, entry *LockedEntr
 	fileFullPath := fh.FullPath()
 	dir, _ := fileFullPath.DirAndName()
 
+	request := &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+		Directory: dir,
+		Name:      entry.GetEntry().Name,
+	}
+	var resp *filer_pb.CacheRemoteObjectToLocalClusterResponse
 	// callWait 0: this RPC streams a whole remote object filer-side, so a
 	// healthy download can legitimately outlast any metadata-call bound. The
 	// attempt stays bound to the caller's context instead.
 	err := fh.wfs.withFilerClient(ctx, false, 0, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-
-		request := &filer_pb.CacheRemoteObjectToLocalClusterRequest{
-			Directory: string(dir),
-			Name:      entry.Name,
-		}
-
+		var err error
 		glog.V(4).Infof("download entry: %v", request)
-		resp, err := client.CacheRemoteObjectToLocalCluster(ctx, request)
+		resp, err = client.CacheRemoteObjectToLocalCluster(ctx, request)
 		if err != nil {
 			return fmt.Errorf("CacheRemoteObjectToLocalCluster file %s: %v", fileFullPath, err)
 		}
-
-		// Entry and base are kept in local uid/gid form like every other
-		// install path; the response carries filer ids. Without mapping, an
-		// unchanged re-delivery compares unequal and destroys dirty pages.
-		localEntry := proto.Clone(resp.Entry).(*filer_pb.Entry)
-		if localEntry.Attributes != nil && fh.wfs.option.UidGidMapper != nil {
-			localEntry.Attributes.Uid, localEntry.Attributes.Gid = fh.wfs.option.UidGidMapper.FilerToLocal(localEntry.Attributes.Uid, localEntry.Attributes.Gid)
-		}
-
-		versionTsNs := ackVersionTsNs(resp)
-
-		// Two concurrent reads can both be here (the handle lock is shared;
-		// invalidation is excluded by the exclusive one). Install as one unit,
-		// and only if at least as new — an older response landing last would
-		// keep the newer version over an older entry, fencing out corrections.
-		installed := false
-		fh.remoteInstallMu.Lock()
-		switch {
-		case versionTsNs >= fh.entryVersionTsNs.Load():
-			fh.SetEntry(localEntry)
-			fh.setAuthoritativeBase(proto.Clone(localEntry).(*filer_pb.Entry))
-			fh.advanceEntryVersion(versionTsNs, resp.GetLogSignature())
-			installed = true
-		case versionTsNs == 0 && fh.GetEntry().GetEntry().IsInRemoteOnly():
-			// Unversioned response (pre-upgrade filer) and the handle still has
-			// no local chunks to read: take the content, but claim no position.
-			// A response that is merely *older* is refused instead — its content
-			// predates what the handle already reflects.
-			fh.SetEntry(localEntry)
-			fh.setAuthoritativeBase(proto.Clone(localEntry).(*filer_pb.Entry))
-		}
-		fh.remoteInstallMu.Unlock()
-
-		// Only publish state we accepted, and only when it carries a position
-		// to order it by: an unversioned event would clear the cache entry's
-		// version and let an older subscriber event roll the cache back.
-		// Async: a sync apply deadlocks against the apply loop's invalidate, which needs this read's file-handle lock.
-		if installed && versionTsNs != 0 {
-			event := resp.GetMetadataEvent()
-			if event == nil {
-				event = metadataUpdateEvent(request.Directory, resp.Entry)
-				if event != nil {
-					event.TsNs = versionTsNs
-				}
-			}
-			fh.wfs.applyLocalMetadataEventAsync(event)
-		}
-
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return fmt.Errorf("CacheRemoteObjectToLocalCluster file %s: no reply", fileFullPath)
+	}
 
-	return err
+	// Entry and base are kept in local uid/gid form like every other
+	// install path; the response carries filer ids. Without mapping, an
+	// unchanged re-delivery compares unequal and destroys dirty pages.
+	localEntry := proto.Clone(resp.Entry).(*filer_pb.Entry)
+	if localEntry.Attributes != nil && fh.wfs.option.UidGidMapper != nil {
+		localEntry.Attributes.Uid, localEntry.Attributes.Gid = fh.wfs.option.UidGidMapper.FilerToLocal(localEntry.Attributes.Uid, localEntry.Attributes.Gid)
+	}
+
+	versionTsNs := ackVersionTsNs(resp)
+
+	// Two concurrent reads can both be here (the handle lock is shared;
+	// invalidation is excluded by the exclusive one). Install as one unit,
+	// and only if at least as new — an older response landing last would
+	// keep the newer version over an older entry, fencing out corrections.
+	installed := false
+	// SetEntry closes the previous chunk group. Wait for reads and seeks
+	// using it outside the RPC callback so callFiler does not mistake the
+	// wait for a stalled RPC on cancellation.
+	fh.entryLock.Lock()
+	fh.remoteInstallMu.Lock()
+	switch {
+	case versionTsNs >= fh.entryVersionTsNs.Load():
+		fh.SetEntry(localEntry)
+		fh.setAuthoritativeBase(proto.Clone(localEntry).(*filer_pb.Entry))
+		fh.advanceEntryVersion(versionTsNs, resp.GetLogSignature())
+		installed = true
+	case versionTsNs == 0 && fh.GetEntry().GetEntry().IsInRemoteOnly():
+		// Unversioned response (pre-upgrade filer) and the handle still has
+		// no local chunks to read: take the content, but claim no position.
+		// A response that is merely *older* is refused instead — its content
+		// predates what the handle already reflects.
+		fh.SetEntry(localEntry)
+		fh.setAuthoritativeBase(proto.Clone(localEntry).(*filer_pb.Entry))
+	}
+	fh.remoteInstallMu.Unlock()
+	fh.entryLock.Unlock()
+
+	// Only publish state we accepted, and only when it carries a position
+	// to order it by: an unversioned event would clear the cache entry's
+	// version and let an older subscriber event roll the cache back.
+	// Async: a sync apply deadlocks against the apply loop's invalidate, which needs this read's file-handle lock.
+	if installed && versionTsNs != 0 {
+		event := resp.GetMetadataEvent()
+		if event == nil {
+			event = metadataUpdateEvent(dir, resp.Entry)
+			if event != nil {
+				event.TsNs = versionTsNs
+			}
+		}
+		fh.wfs.applyLocalMetadataEventAsync(event)
+	}
+
+	return nil
 }

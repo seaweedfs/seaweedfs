@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/protocol"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/schema"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -88,7 +88,11 @@ func NewServer(opts Options) *Server {
 		clientHost = "127.0.0.1:9092" // Default Kafka port
 	}
 
-	handler, err = protocol.NewSeaweedMQBrokerHandler(opts.Masters, opts.FilerGroup, clientHost)
+	if opts.DefaultPartitions > 0 {
+		handler, err = protocol.NewSeaweedMQBrokerHandlerWithDefaults(opts.Masters, opts.FilerGroup, clientHost, opts.DefaultPartitions)
+	} else {
+		handler, err = protocol.NewSeaweedMQBrokerHandler(opts.Masters, opts.FilerGroup, clientHost)
+	}
 	if err != nil {
 		glog.Fatalf("Failed to create SeaweedMQ handler with masters %s: %v", opts.Masters, err)
 	}
@@ -149,7 +153,7 @@ func (s *Server) Start() error {
 	// This is important when using port 0 (random port) for testing
 	actualListenAddr := s.ln.Addr().String()
 	host, port := s.handler.GetAdvertisedAddress(actualListenAddr)
-	gatewayAddress := fmt.Sprintf("%s:%d", host, port)
+	gatewayAddress := util.JoinHostPort(host, port)
 	glog.V(1).Infof("Kafka gateway listening on %s, advertising as %s in Metadata responses", actualListenAddr, gatewayAddress)
 
 	// Set gateway address in handler for coordinator registry

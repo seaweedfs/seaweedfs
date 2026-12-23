@@ -83,6 +83,25 @@ func TestLseekFindsDataOutsideTheChunks(t *testing.T) {
 	}
 }
 
+// Bytes whose upload failed are in no chunk, and nothing is pending for them
+// any more. Reported as a hole, a copy that skips holes would never read them
+// and never meet the error a read of them returns.
+func TestLseekFindsDataWhoseUploadFailed(t *testing.T) {
+	wfs, fh := openFailedUploadHandle(t, nil, 0)
+	// A whole chunk: it uploads at once, and the upload fails.
+	if _, status := wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh.fh), Offset: 1024, Size: 1024}, make([]byte, 1024)); status != fuse.OK {
+		t.Fatalf("write: %v", status)
+	}
+	waitForUploadSlot(wfs)
+
+	if got, status := lseek(wfs, fh, 1024, SEEK_DATA); status != fuse.OK || got != 1024 {
+		t.Errorf("SEEK_DATA from 1024 = %d, %v; want 1024, OK", got, status)
+	}
+	if got, status := lseek(wfs, fh, 1024, SEEK_HOLE); status != fuse.OK || got != 2048 {
+		t.Errorf("SEEK_HOLE from 1024 = %d, %v; want 2048, OK", got, status)
+	}
+}
+
 func TestLseekFindsTheHoleInACachedRemoteFile(t *testing.T) {
 	wfs, fh := newOpenFileHandle(t, 0)
 	fh.SetEntry(&filer_pb.Entry{
@@ -117,5 +136,32 @@ func TestLseekReadsTheSizeUnderTheEntryLock(t *testing.T) {
 		lseek(wfs, fh, 0, SEEK_HOLE)
 	}
 	close(stop)
+	<-done
+}
+
+// A queued chmod takes entryLock for writing even on an ordinary local
+// file. Checking for staged data must not take a second read lock.
+func TestLseekDuringChmod(t *testing.T) {
+	wfs, fh := newOpenFileHandle(t, 100)
+	fh.dirtyMetadata = true // keep the mode change on the open handle
+	fh.entry.Entry.Content = make([]byte, 100)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 256 {
+			in := &fuse.SetAttrIn{}
+			in.NodeId, in.Valid, in.Mode = fh.inode, fuse.FATTR_MODE, uint32(0600|i%2)
+			if status := wfs.SetAttr(nil, in, &fuse.AttrOut{}); status != fuse.OK {
+				t.Errorf("chmod: %v", status)
+				return
+			}
+		}
+	}()
+	for range 1024 {
+		if got, status := lseek(wfs, fh, 1, SEEK_DATA); status != fuse.OK || got != 1 {
+			t.Errorf("SEEK_DATA = %d, %v; want 1, OK", got, status)
+			break
+		}
+	}
 	<-done
 }
