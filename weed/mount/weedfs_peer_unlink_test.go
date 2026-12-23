@@ -1169,6 +1169,34 @@ func TestAttributeChangeAfterPeerUnlinkReachesSurvivor(t *testing.T) {
 	}
 }
 
+// While an attribute change is under way, a peer renames another open file over
+// the path. Its filer's clock is behind, so the event looks older than the
+// answer to the change, which is not for that file.
+func TestAttributeChangeAnsweredAfterPeerReplacedTheName(t *testing.T) {
+	wfs, fake, _, inode := openLinkTestFile(t)
+	other := fake.store(&filer_pb.Entry{
+		Name:       "other",
+		Chunks:     []*filer_pb.FileChunk{linkHandleChunk(7, 0), linkHandleChunk(8, 100)},
+		Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 200, Crtime: 1, Mtime: 1, Ctime: 1},
+	})
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, wfs.inodeToPath.Lookup("/other", 1, false, false, 43, true), other, other.CommitTsNs, 0)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.RememberPath("/other")
+	fake.beforeUpdate = func() {
+		fake.beforeUpdate = nil
+		applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp - 1, EventNotification: &filer_pb.EventNotification{
+			OldEntry: other, NewEntry: &filer_pb.Entry{Name: "tmp", Chunks: other.Chunks, Attributes: other.Attributes}, NewParentPath: "/"}})
+	}
+	header := fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
+	chmod := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: header, Valid: fuse.FATTR_MODE, Mode: 0o640}}
+	if code := wfs.SetAttr(make(chan struct{}), chmod, &fuse.AttrOut{}); code != fuse.OK {
+		t.Fatalf("chmod: %v", code)
+	}
+	if held := fh.GetEntry().GetEntry(); fh.FullPath() != "/tmp" || held.Attributes.Inode != 43 || len(held.Chunks) != 2 {
+		t.Fatalf("the other file is open at %s with inode %d and %d chunks", fh.FullPath(), held.Attributes.Inode, len(held.Chunks))
+	}
+}
+
 // The surviving name was found by a lookup, not linked by this mount.
 func TestPeerUnlinkedAliasKeepsLookedUpSurvivor(t *testing.T) {
 	wfs, fake, fh, inode := openLinkTestFile(t)

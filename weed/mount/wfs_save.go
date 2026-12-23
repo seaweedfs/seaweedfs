@@ -79,7 +79,8 @@ func (wfs *WFS) applySavedEntry(path util.FullPath, entry *filer_pb.Entry, resp 
 	// returns no event but still carries the log position it confirmed.
 	ackVersion := ackVersionTsNs(resp)
 	if inode, found := wfs.inodeToPath.GetInode(path); found {
-		if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound {
+		// A peer's rename may have given path to another open file meanwhile.
+		if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound && fh.holdsFileOf(entry) {
 			ackedEntry := proto.Clone(entry).(*filer_pb.Entry)
 			wfs.mapPbIdFromFilerToLocal(ackedEntry)
 			fh.installAckedEntry(ackedEntry, ackVersion, resp.GetLogSignature())

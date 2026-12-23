@@ -228,6 +228,15 @@ func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 	fh.entry.SetEntry(entry)
 }
 
+// holdsFileOf reports whether entry can be a state of the handle's file: only
+// two known, differing inode numbers tell that it is not.
+func (fh *FileHandle) holdsFileOf(entry *filer_pb.Entry) bool {
+	fh.entry.RLock()
+	defer fh.entry.RUnlock()
+	held, other := fh.entry.Entry.GetAttributes().GetInode(), entry.GetAttributes().GetInode()
+	return held == 0 || other == 0 || held == other
+}
+
 // installAckedEntry installs filer-acknowledged state under the handle lock
 // when it outranks the handle. A version never advances without its value:
 // stamping alone would fence out the events carrying what the handle lacks.
