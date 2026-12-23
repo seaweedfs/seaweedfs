@@ -1971,13 +1971,11 @@ func startMiniService(name string, fn func(), port int) {
 func waitForServiceReady(name string, port int, bindIp string) {
 	address := "http://" + util.JoinHostPort(bindIp, port)
 	healthAddr := getHealthCheckAddr(address)
-	maxAttempts := 30 // 30 * 200ms = 6 seconds max wait
-	attempt := 0
 	client := &http.Client{
 		Timeout: 200 * time.Millisecond,
 	}
 
-	for attempt < maxAttempts {
+	for deadline := time.Now().Add(6 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		resp, err := client.Get(healthAddr)
 		if err == nil {
 			resp.Body.Close()
@@ -1986,8 +1984,6 @@ func waitForServiceReady(name string, port int, bindIp string) {
 			}
 			return
 		}
-		attempt++
-		time.Sleep(200 * time.Millisecond)
 	}
 
 	// Service failed to become ready, log warning but don't fail startup
