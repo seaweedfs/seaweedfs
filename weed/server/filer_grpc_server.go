@@ -846,9 +846,9 @@ func failedMutation(i int, err error) *filer_pb.ObjectTransactionResponse {
 // or DELETE under the request's condition, or a PATCH_EXTENDED with or without
 // one. It returns nil otherwise. checked is the entry the condition held on.
 // A delete of a directory lists or deletes its children, and one of a
-// remote-backed file or under a remote mount deletes the remote object, so those
-// keep their path, as does a patch under a remote mount, whose lookup imports
-// the remote entry.
+// remote-backed file or under a remote mount deletes the remote object unless it
+// keeps it, so those keep their path, as does a patch under a remote mount,
+// whose lookup imports the remote entry.
 func (fs *FilerServer) transactedMutation(req *filer_pb.ObjectTransactionRequest, checked *filer.Entry) *filer_pb.ObjectMutation {
 	if req.ConditionAltKey != "" || len(req.Mutations) != 1 || (req.ConditionKey != "" && req.ConditionKey != req.LockKey) {
 		return nil
@@ -865,8 +865,8 @@ func (fs *FilerServer) transactedMutation(req *filer_pb.ObjectTransactionRequest
 		}
 	case filer_pb.ObjectMutation_DELETE:
 		if conditionIsSet(req.Condition) && util.NewFullPath(m.Directory, m.Name) == lockPath &&
-			len(m.MultipartParts) == 0 && !m.RemoveEmptyParent && (checked == nil || !checked.IsDirectory() && checked.Remote == nil) &&
-			!fs.filer.IsUnderRemoteMount(lockPath) {
+			len(m.MultipartParts) == 0 && !m.RemoveEmptyParent && (checked == nil || !checked.IsDirectory()) &&
+			(m.KeepRemoteObject || (checked == nil || checked.Remote == nil) && !fs.filer.IsUnderRemoteMount(lockPath)) {
 			return m
 		}
 	case filer_pb.ObjectMutation_PATCH_EXTENDED:
@@ -927,7 +927,8 @@ func (fs *FilerServer) putInTransaction(ctx context.Context, req *filer_pb.Objec
 // the store refuses the commit for a concurrent write, so a file another filer
 // wrote or replaced since the check fails the condition instead of being
 // deleted. Nothing there is nothing to delete, as before. The event and the
-// chunk deletion wait for the commit.
+// chunk deletion wait for the commit. A remote-backed file is deleted here only
+// when the delete keeps its remote object.
 func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest, m *filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
 	fullpath := util.NewFullPath(m.Directory, m.Name)
 	if m.KeepRemoteObject {
@@ -943,14 +944,15 @@ func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.Ob
 			return fmt.Errorf("find entry %s: %w", fullpath, err)
 		}
 		if entry != nil && writeConditionSatisfied(req.Condition, entry) {
-			if entry.IsDirectory() || entry.Remote != nil {
+			if entry.IsDirectory() || entry.Remote != nil && !m.KeepRemoteObject {
 				// Answered as an error that is not recorded: a retry finds the
 				// directory or the remote-backed file and takes its path.
 				return fmt.Errorf("%s became a directory or remote-backed after it was checked", fullpath)
 			}
 			// Its own lookup misses a file whose TTL ran out since the read
-			// above, which leaves nothing there for the condition.
-			err := fs.filer.DeleteEntryMetaAndData(filer.WithSuppressedMetadataEvents(ctx), fullpath, false, false, false, req.IsFromOtherCluster, req.Signatures, time.Time{})
+			// above, which leaves nothing there for the condition, and does not
+			// fetch from the remote inside the transaction.
+			err := fs.filer.DeleteEntryMetaAndData(filer.WithSuppressedMetadataEvents(filer.WithoutRemoteFetch(ctx)), fullpath, false, false, false, req.IsFromOtherCluster, req.Signatures, time.Time{})
 			if !errors.Is(err, filer_pb.ErrNotFound) {
 				if err == nil {
 					deleted = entry
