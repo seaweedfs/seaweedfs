@@ -242,6 +242,18 @@ func (p *partitionPredicate) Matches(spec iceberg.PartitionSpec, partition map[i
 	return true, nil
 }
 
+// matchesAll reports whether a manifest holds entries and all of them match,
+// which is when rewrite_manifests may merge it.
+func (p *partitionPredicate) matchesAll(spec iceberg.PartitionSpec, entries []iceberg.ManifestEntry) (bool, error) {
+	for _, entry := range entries {
+		match, err := p.Matches(spec, entry.DataFile().Partition())
+		if err != nil || !match {
+			return false, err
+		}
+	}
+	return len(entries) > 0, nil
+}
+
 func literalMatchesActual(raw string, actual any) (bool, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

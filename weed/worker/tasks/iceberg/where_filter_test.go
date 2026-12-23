@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -283,5 +284,328 @@ func TestCompactDataFilesWhereFilter(t *testing.T) {
 	}
 	if compactedCount != 1 {
 		t.Fatalf("expected exactly one compacted file, got %d in %v", compactedCount, liveDataPaths)
+	}
+}
+
+// euWorkOnly leaves work for compact and rewrite_manifests in partition eu only:
+// us has one data file in one manifest, eu has two in two.
+var euWorkOnly = [][]string{{"us"}, {"eu"}, {"eu"}}
+
+// populateWhereDetectionTable creates a table partitioned by name. Each element
+// of manifests is one manifest, given as the partitions of its data files.
+func populateWhereDetectionTable(t *testing.T, manifests [][]string) (*fakeFilerServer, filer_pb.SeaweedFilerClient, tableSetup) {
+	t.Helper()
+
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "tbl"}
+	partitionSpec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{2},
+		FieldID:   1000,
+		Name:      "name",
+		Transform: iceberg.IdentityTransform{},
+	})
+	var id int64
+	groups := make([][]partitionedTestFile, len(manifests))
+	for i, partitions := range manifests {
+		for _, partition := range partitions {
+			id++
+			groups[i] = append(groups[i], partitionedTestFile{
+				Name:      fmt.Sprintf("%s-%d.parquet", partition, id),
+				Partition: map[int]any{1000: partition},
+				Rows: []struct {
+					ID   int64
+					Name string
+				}{{id, partition}},
+			})
+		}
+	}
+	populatePartitionedDataTable(t, fs, setup, partitionSpec, groups)
+	return fs, client, setup
+}
+
+// addPositionDeletes adds one manifest with a position delete file for each of
+// partitions.
+func addPositionDeletes(t *testing.T, fs *fakeFilerServer, client filer_pb.SeaweedFilerClient, setup tableSetup, partitions ...string) {
+	t.Helper()
+
+	ctx := context.Background()
+	state, err := loadCurrentMetadata(ctx, client, setup.BucketName, setup.tablePath())
+	if err != nil {
+		t.Fatalf("loadCurrentMetadata: %v", err)
+	}
+	meta := state.Metadata
+	manifests, err := loadCurrentManifests(ctx, client, setup.BucketName, state.DataPath, meta)
+	if err != nil {
+		t.Fatalf("loadCurrentManifests: %v", err)
+	}
+
+	one := int64(1)
+	var entries []iceberg.ManifestEntry
+	for i, partition := range partitions {
+		file := fmt.Sprintf("data/%s-deletes-%d.parquet", partition, i)
+		content := positionDeleteParquet(t, []positionDeleteTestRow{{FilePath: "data/" + partition + ".parquet", Pos: int64(i)}})
+		putInlineFile(t, fs, setup.BucketName, state.DataPath, file, content)
+		entries = append(entries, entryWithSeq(t, meta.PartitionSpec(), iceberg.EntryContentPosDeletes, file, map[int]any{1000: partition}, 1, int64(len(content)), &one, nil))
+	}
+	deleteManifest, content := writeDeleteManifestForTest(t, "metadata/deletes.avro", meta.FormatVersion(), meta.PartitionSpec(), meta.CurrentSchema(), 1, entries)
+	putInlineFile(t, fs, setup.BucketName, state.DataPath, "metadata/deletes.avro", content)
+
+	var list bytes.Buffer
+	if err := iceberg.WriteManifestList(meta.FormatVersion(), &list, 1, nil, &one, 0, append(manifests, deleteManifest)); err != nil {
+		t.Fatalf("write manifest list: %v", err)
+	}
+	putInlineFile(t, fs, setup.BucketName, state.DataPath, "metadata/snap-1.avro", list.Bytes())
+}
+
+func whereDetectionConfig(op, where string) Config {
+	return Config{
+		TargetFileSizeBytes:   256 * 1024 * 1024,
+		MinInputFiles:         2,
+		MinManifestsToRewrite: 2,
+		MaxCommitRetries:      3,
+
+		DeleteTargetFileSizeBytes:   64 * 1024 * 1024,
+		DeleteMinInputFiles:         2,
+		DeleteMaxFileGroupSizeBytes: 128 * 1024 * 1024,
+		DeleteMaxOutputFiles:        4,
+
+		Operations: op,
+		Where:      where,
+	}
+}
+
+func detectsMaintenance(t *testing.T, client filer_pb.SeaweedFilerClient, config Config) bool {
+	t.Helper()
+
+	tables, err := NewHandler(nil).scanTablesForMaintenance(context.Background(), client, config, "", "", "", 0)
+	if err != nil {
+		t.Fatalf("scanTablesForMaintenance: %v", err)
+	}
+	return len(tables) > 0
+}
+
+// Detection must propose a table only when the operation has work left once
+// where is applied. Otherwise the job commits nothing, the snapshot stays the
+// same, and every later detection proposes the table again.
+func TestDetectionAppliesWhere(t *testing.T) {
+	for _, table := range []struct {
+		op        string
+		manifests [][]string
+		deletes   []string
+	}{
+		// compact picks files, so it also takes one in a manifest shared with us
+		{"compact", [][]string{{"us", "eu"}, {"eu"}}, nil},
+		{"rewrite_manifests", euWorkOnly, nil},
+		{"rewrite_position_delete_files", euWorkOnly, []string{"us", "eu", "eu"}},
+	} {
+		op := table.op
+		for _, tc := range []struct {
+			where    string
+			wantWork bool
+		}{
+			{"", true},
+			{"name = 'eu'", true},
+			{"name = 'us'", false},
+		} {
+			t.Run(fmt.Sprintf("%s where %q", op, tc.where), func(t *testing.T) {
+				fs, client, setup := populateWhereDetectionTable(t, table.manifests)
+				if table.deletes != nil {
+					addPositionDeletes(t, fs, client, setup, table.deletes...)
+				}
+				config := whereDetectionConfig(op, tc.where)
+
+				detected := detectsMaintenance(t, client, config)
+
+				run := NewHandler(nil).rewriteManifests
+				switch op {
+				case "rewrite_position_delete_files":
+					run = NewHandler(nil).rewritePositionDeleteFiles
+				case "compact":
+					run = func(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName, tablePath string, config Config) (string, map[string]int64, error) {
+						return NewHandler(nil).compactDataFiles(ctx, client, bucketName, tablePath, config, nil)
+					}
+				}
+				result, _, err := run(context.Background(), client, setup.BucketName, setup.tablePath(), config)
+				if err != nil {
+					t.Fatalf("%s: %v", op, err)
+				}
+				state, err := loadCurrentMetadata(context.Background(), client, setup.BucketName, setup.tablePath())
+				if err != nil {
+					t.Fatalf("loadCurrentMetadata: %v", err)
+				}
+				if committed := state.Metadata.CurrentSnapshot().SnapshotID != 1; committed != tc.wantWork {
+					t.Fatalf("%s committed = %v, want %v (%s)", op, committed, tc.wantWork, result)
+				}
+
+				if detected != tc.wantWork {
+					t.Errorf("detection proposed the table = %v, want %v: %s answered %q", detected, tc.wantWork, op, result)
+				}
+			})
+		}
+	}
+}
+
+// The planning index caches the answer per snapshot, so an answer computed for
+// one where must not be reused for another while the table is unchanged.
+func TestDetectionAfterWhereChange(t *testing.T) {
+	for _, op := range []string{"compact", "rewrite_manifests"} {
+		for _, wheres := range [][]string{
+			{"name = 'eu'", "name = 'us'"},
+			{"name = 'us'", "name = 'eu'"},
+			{"name = 'us'", ""},
+			{"", "name = 'us'"},
+		} {
+			t.Run(fmt.Sprintf("%s %q then %q", op, wheres[0], wheres[1]), func(t *testing.T) {
+				_, client, _ := populateWhereDetectionTable(t, euWorkOnly)
+				for _, where := range wheres {
+					want := where != "name = 'us'"
+					if got := detectsMaintenance(t, client, whereDetectionConfig(op, where)); got != want {
+						t.Errorf("where %s: detection proposed the table = %v, want %v", where, got, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// expectNoManifestRewrite checks that eu has too few manifests to merge, for
+// detection and for the job.
+func expectNoManifestRewrite(t *testing.T, client filer_pb.SeaweedFilerClient, setup tableSetup) {
+	t.Helper()
+
+	config := whereDetectionConfig("rewrite_manifests", "name = 'eu'")
+	if detectsMaintenance(t, client, config) {
+		t.Error("detection proposed the table")
+	}
+	result, _, err := NewHandler(nil).rewriteManifests(context.Background(), client, setup.BucketName, setup.tablePath(), config)
+	if err != nil {
+		t.Fatalf("rewriteManifests: %v", err)
+	}
+	state, err := loadCurrentMetadata(context.Background(), client, setup.BucketName, setup.tablePath())
+	if err != nil {
+		t.Fatalf("loadCurrentMetadata: %v", err)
+	}
+	if state.Metadata.CurrentSnapshot().SnapshotID != 1 {
+		t.Errorf("rewrite_manifests committed: %s", result)
+	}
+}
+
+// A manifest that also holds files outside where is left alone.
+func TestDetectionSkipsMixedManifest(t *testing.T) {
+	_, client, setup := populateWhereDetectionTable(t, [][]string{{"eu", "us"}, {"eu"}})
+	expectNoManifestRewrite(t, client, setup)
+}
+
+// Delete manifests are never merged, so one inside where does not count.
+func TestDetectionSkipsDeleteManifest(t *testing.T) {
+	fs, client, setup := populateWhereDetectionTable(t, [][]string{{"us"}, {"eu"}})
+	addPositionDeletes(t, fs, client, setup, "eu")
+	expectNoManifestRewrite(t, client, setup)
+}
+
+// A repeated scan answers from the planning index, without reading manifests.
+// The filter must be one with work: a failed read also leaves the table
+// unproposed, which for a filter without work looks like a cached answer.
+func TestDetectionReusesPlanningIndexForSameWhere(t *testing.T) {
+	for _, op := range []string{"compact", "rewrite_manifests"} {
+		t.Run(op, func(t *testing.T) {
+			fs, client, setup := populateWhereDetectionTable(t, euWorkOnly)
+			config := whereDetectionConfig(op, "name = 'eu'")
+			if !detectsMaintenance(t, client, config) {
+				t.Fatal("first scan did not propose the table")
+			}
+
+			metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
+			fs.putEntry(metaDir, "snap-1.avro", &filer_pb.Entry{Name: "snap-1.avro", Content: []byte("broken")})
+			if !detectsMaintenance(t, client, config) {
+				t.Error("second scan did not use the planning index")
+			}
+		})
+	}
+}
+
+// An index cached before where was part of its key stays valid without where.
+func TestPlanningIndexKeyWithoutWhere(t *testing.T) {
+	config := whereDetectionConfig("compact", "")
+	if hash := compactionPlanningConfigHash(config); strings.Contains(hash, "where") {
+		t.Errorf("compaction key changed for an empty where: %s", hash)
+	}
+
+	var index planningIndex
+	if err := json.Unmarshal([]byte(`{"rewriteManifests":{"threshold":2,"eligible":true}}`), &index); err != nil {
+		t.Fatalf("parse planning index: %v", err)
+	}
+	if eligible, ok := index.rewriteManifestsEligible(config); !ok || !eligible {
+		t.Errorf("rewriteManifestsEligible = %v, %v, want the cached answer", eligible, ok)
+	}
+}
+
+// rewrite_manifests merges the manifests inside where and keeps every other
+// one as it is: outside where, partly inside, or without live files.
+func TestRewriteManifestsKeepsManifestsOutsideWhere(t *testing.T) {
+	ctx := context.Background()
+	fs, client, setup := populateWhereDetectionTable(t, euWorkOnly)
+	state, err := loadCurrentMetadata(ctx, client, setup.BucketName, setup.tablePath())
+	if err != nil {
+		t.Fatalf("loadCurrentMetadata: %v", err)
+	}
+	one := int64(1)
+	entry := func(status iceberg.ManifestEntryStatus, file, partition string) iceberg.ManifestEntry {
+		added := entryWithSeq(t, state.Metadata.PartitionSpec(), iceberg.EntryContentData, file, map[int]any{1000: partition}, 1, 1, &one, nil)
+		return iceberg.NewManifestEntry(status, &one, &one, &one, added.DataFile())
+	}
+	writeCurrentSnapshotManifests(t, fs, setup, state.Metadata, [][]iceberg.ManifestEntry{
+		{entry(iceberg.EntryStatusADDED, "eu-1", "eu")},
+		{entry(iceberg.EntryStatusADDED, "eu-2", "eu")},
+		{entry(iceberg.EntryStatusADDED, "eu-3", "eu"), entry(iceberg.EntryStatusADDED, "us-1", "us")},
+		{entry(iceberg.EntryStatusADDED, "us-2", "us")},
+		{entry(iceberg.EntryStatusDELETED, "eu-4", "eu")},
+	})
+
+	if _, _, err := NewHandler(nil).rewriteManifests(ctx, client, setup.BucketName, setup.tablePath(), whereDetectionConfig("rewrite_manifests", "name = 'eu'")); err != nil {
+		t.Fatalf("rewriteManifests: %v", err)
+	}
+
+	state, err = loadCurrentMetadata(ctx, client, setup.BucketName, setup.tablePath())
+	if err != nil {
+		t.Fatalf("loadCurrentMetadata: %v", err)
+	}
+	manifests, err := loadCurrentManifests(ctx, client, setup.BucketName, state.DataPath, state.Metadata)
+	if err != nil {
+		t.Fatalf("loadCurrentManifests: %v", err)
+	}
+	var got []string
+	for _, mf := range manifests {
+		data, err := loadFileByIcebergPath(ctx, client, setup.BucketName, state.DataPath, mf.FilePath())
+		if err != nil {
+			t.Fatalf("load manifest: %v", err)
+		}
+		entries, err := iceberg.ReadManifest(mf, bytes.NewReader(data), true)
+		if err != nil {
+			t.Fatalf("read manifest: %v", err)
+		}
+		var files []string
+		for _, e := range entries {
+			files = append(files, e.DataFile().FilePath())
+		}
+		got = append(got, strings.Join(files, "+"))
+	}
+	slices.Sort(got)
+	if want := []string{"", "eu-1+eu-2", "eu-3+us-1", "us-2"}; !slices.Equal(got, want) {
+		t.Errorf("live files per manifest = %q, want %q", got, want)
+	}
+}
+
+// A value the partition type cannot hold fails the job. It is not a filter that
+// matches nothing.
+func TestRewriteManifestsFailsOnMistypedWhere(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "tbl"}
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "id", Transform: iceberg.IdentityTransform{}})
+	populatePartitionedDataTable(t, fs, setup, spec, [][]partitionedTestFile{{{Name: "1.parquet", Partition: map[int]any{1000: int64(1)}}}})
+
+	result, _, err := NewHandler(nil).rewriteManifests(context.Background(), client, setup.BucketName, setup.tablePath(), whereDetectionConfig("rewrite_manifests", "id = 'abc'"))
+	if err == nil {
+		t.Errorf("rewriteManifests answered %q, want an error", result)
 	}
 }

@@ -394,7 +394,6 @@ func (h *Handler) tableNeedsMaintenance(
 			}
 		}
 	}
-	_ = predicate // used by rewrite_position_delete_files; planning index handles compact/rewrite_manifests
 
 	// Evaluate the metadata-only expiration check first so large tables do not
 	// pay for manifest reads when snapshot expiry already makes them eligible.
@@ -430,7 +429,7 @@ func (h *Handler) tableNeedsMaintenance(
 			planningIndexErrs[op] = err
 			return nil, err
 		}
-		index, err := buildPlanningIndexFromManifests(ctx, filerClient, bucketName, dataPath, meta, config, []string{op}, manifests)
+		index, err := buildPlanningIndexFromManifests(ctx, filerClient, bucketName, dataPath, meta, config, []string{op}, manifests, predicate)
 		if err != nil {
 			planningIndexErrs[op] = err
 			return nil, err
@@ -557,6 +556,46 @@ func countDataManifests(manifests []iceberg.ManifestFile) int64 {
 		}
 	}
 	return count
+}
+
+// countDataManifestsInScope counts the data manifests rewriteManifests would
+// merge under predicate.
+func countDataManifestsInScope(
+	ctx context.Context,
+	filerClient filer_pb.SeaweedFilerClient,
+	bucketName, dataPath string,
+	manifests []iceberg.ManifestFile,
+	meta table.Metadata,
+	predicate *partitionPredicate,
+) (int64, error) {
+	specsByID := specByID(meta)
+	schema := meta.CurrentSchema()
+	var count int64
+	for _, mf := range manifests {
+		if mf.ManifestContent() != iceberg.ManifestContentData {
+			continue
+		}
+		spec, ok := specsByID[int(mf.PartitionSpecID())]
+		if !ok {
+			return 0, fmt.Errorf("partition spec %d not found in table metadata", mf.PartitionSpecID())
+		}
+		manifestData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
+		if err != nil {
+			return 0, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
+		}
+		entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, schema)
+		if err != nil {
+			return 0, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
+		}
+		inScope, err := predicate.matchesAll(spec, entries)
+		if err != nil {
+			return 0, err
+		}
+		if inScope {
+			count++
+		}
+	}
+	return count, nil
 }
 
 func loadCurrentManifests(

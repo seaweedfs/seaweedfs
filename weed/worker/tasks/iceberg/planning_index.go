@@ -34,8 +34,9 @@ type planningIndexCompaction struct {
 }
 
 type planningIndexRewriteManifests struct {
-	Threshold int64 `json:"threshold"`
-	Eligible  bool  `json:"eligible"`
+	Threshold int64  `json:"threshold"`
+	Where     string `json:"where,omitempty"`
+	Eligible  bool   `json:"eligible"`
 }
 
 type tableMetadataEnvelope struct {
@@ -169,7 +170,7 @@ func (idx *planningIndex) rewriteManifestsEligible(config Config) (bool, bool) {
 	if idx == nil || idx.RewriteManifests == nil {
 		return false, false
 	}
-	if idx.RewriteManifests.Threshold != config.MinManifestsToRewrite {
+	if idx.RewriteManifests.Threshold != config.MinManifestsToRewrite || idx.RewriteManifests.Where != config.Where {
 		return false, false
 	}
 	return idx.RewriteManifests.Eligible, true
@@ -180,10 +181,14 @@ func compactionPlanningConfigHash(config Config) string {
 	// file order), so a cached answer must not survive a change of any of them. A change of the table property
 	// seaweedfs.compaction.spatial-column is not seen here: the index is keyed on the snapshot, so that waits for the
 	// next write.
-	return fmt.Sprintf("target=%d|min=%d|delratio=%d|applydeletes=%t|strategy=%s|sortcap=%d|hold=%t|grace=%d|spatial=%t",
+	hash := fmt.Sprintf("target=%d|min=%d|delratio=%d|applydeletes=%t|strategy=%s|sortcap=%d|hold=%t|grace=%d|spatial=%t",
 		config.TargetFileSizeBytes, config.MinInputFiles, config.DeleteRatioThresholdPercent, config.ApplyDeletes,
 		config.RewriteStrategy, config.SortMaxInputBytes,
 		config.SpatialHoldOpenPartitions, int64(config.SpatialOpenPartitionGrace/time.Second), config.SpatialClustering)
+	if config.Where != "" {
+		hash += "|where=" + config.Where
+	}
+	return hash
 }
 
 func operationRequested(ops []string, wanted string) bool {
@@ -221,6 +226,7 @@ func buildPlanningIndexFromManifests(
 	config Config,
 	ops []string,
 	manifests []iceberg.ManifestFile,
+	predicate *partitionPredicate,
 ) (*planningIndex, error) {
 	currentSnap := meta.CurrentSnapshot()
 	if currentSnap == nil || currentSnap.ManifestList == "" {
@@ -235,7 +241,7 @@ func buildPlanningIndexFromManifests(
 	}
 
 	if operationRequested(ops, "compact") {
-		eligible, release, err := compactionEligibility(ctx, filerClient, bucketName, dataPath, manifests, config, meta, nil)
+		eligible, release, err := compactionEligibility(ctx, filerClient, bucketName, dataPath, manifests, config, meta, predicate)
 		if err != nil {
 			return nil, err
 		}
@@ -249,9 +255,18 @@ func buildPlanningIndexFromManifests(
 	}
 
 	if operationRequested(ops, "rewrite_manifests") {
+		eligible := index.DataManifestCount >= config.MinManifestsToRewrite
+		if eligible && predicate != nil {
+			inScope, err := countDataManifestsInScope(ctx, filerClient, bucketName, dataPath, manifests, meta, predicate)
+			if err != nil {
+				return nil, err
+			}
+			eligible = inScope >= config.MinManifestsToRewrite
+		}
 		index.RewriteManifests = &planningIndexRewriteManifests{
 			Threshold: config.MinManifestsToRewrite,
-			Eligible:  index.DataManifestCount >= config.MinManifestsToRewrite,
+			Where:     config.Where,
+			Eligible:  eligible,
 		}
 	}
 
