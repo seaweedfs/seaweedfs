@@ -355,6 +355,9 @@ func downloadDatFromRemoteTier(grpcDialOption grpc.DialOption, writer io.Writer,
 			KeepRemoteDatFile: keepRemote,
 			Concurrency:       int32(concurrency),
 		})
+		if downloadErr != nil {
+			return downloadErr
+		}
 
 		var lastProcessed int64
 		for {
@@ -372,9 +375,6 @@ func downloadDatFromRemoteTier(grpcDialOption grpc.DialOption, writer io.Writer,
 			fmt.Fprintf(writer, "downloaded %.2f%%, %d bytes, %.2fMB/s\n", resp.ProcessedPercentage, resp.Processed, processingSpeed)
 
 			lastProcessed = resp.Processed
-		}
-		if downloadErr != nil {
-			return downloadErr
 		}
 
 		return remountVolume(volumeServerClient, volumeId)

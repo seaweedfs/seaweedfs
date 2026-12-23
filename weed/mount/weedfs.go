@@ -979,6 +979,10 @@ func (wfs *WFS) lookupRebuildWaitTime() time.Duration {
 func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer.Entry, entryVersion, fuse.Status) {
 	dir, name := fullpath.DirAndName()
 	dirPath := util.FullPath(dir)
+	// Set when the cached directory has no entry at the name only because an
+	// event removed one: the filer is asked, and a miss there is recorded.
+	var removedTsNs int64
+	removalToConfirm := false
 
 	// The kernel can serve a directory listing from its page cache past
 	// cacheMetaTtlSec, so ReadDir never runs and EnsureVisited is not called.
@@ -1040,7 +1044,10 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 			}
 		}
 		if wfs.metaCache.IsNameFresh(fullpath) {
-			cachedEntry, cachedVersionTsNs, cacheErr := wfs.metaCache.FindEntry(ctx, fullpath)
+			// One read answers both what is cached at the name and, if nothing
+			// is, whether only an event says so: an event applied after it
+			// cannot turn a miss into an ENOENT below.
+			cachedEntry, cachedVersionTsNs, tombstoneTsNs, tombstoneToConfirm, cacheErr := wfs.metaCache.FindEntryOrRemoval(ctx, fullpath)
 			if cacheErr != nil && cacheErr != filer_pb.ErrNotFound {
 				glog.Errorf("lookupEntry: cache lookup for %s failed: %v", fullpath, cacheErr)
 				return nil, entryVersion{}, fuse.EIO
@@ -1059,10 +1066,19 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 				// disagree; trust the filer over the local cache (the
 				// filer-ErrNotFound branch below logs the confirmed drift).
 				if _, inodeFound := wfs.inodeToPath.GetInode(fullpath); !inodeFound {
-					glog.V(4).Infof("lookupEntry cache miss (dir cached) %s", fullpath)
-					return nil, entryVersion{}, fuse.ENOENT
+					// Nor when an event took the entry away and nothing has
+					// shown the name gone since: the removal may be the first
+					// of the two events of a rename over this name, which the
+					// filer holds throughout (see FindEntryOrRemoval).
+					if !tombstoneToConfirm {
+						glog.V(4).Infof("lookupEntry cache miss (dir cached) %s", fullpath)
+						return nil, entryVersion{}, fuse.ENOENT
+					}
+					removedTsNs, removalToConfirm = tombstoneTsNs, true
+					glog.V(4).Infof("lookupEntry: %s removed by an event, consulting filer", fullpath)
+				} else {
+					glog.V(2).Infof("lookupEntry: %s missing from cache while parent %s is cached; inode tracked, consulting filer", fullpath, dirPath)
 				}
-				glog.V(2).Infof("lookupEntry: %s missing from cache while parent %s is cached; inode tracked, consulting filer", fullpath, dirPath)
 			}
 		}
 	}
@@ -1181,6 +1197,11 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 					fullpath, inode, hasDirtyHandle, hasPendingFlush, localPresent, wfs.metaCache.IsDirectoryCached(dirPath))
 			} else {
 				glog.V(4).Infof("lookupEntry not found %s", fullpath)
+			}
+			if removalToConfirm {
+				// The name is gone, not being replaced: the cache answers for
+				// it until an event changes it again.
+				wfs.metaCache.ConfirmRemoval(ctx, fullpath, removedTsNs)
 			}
 			return nil, entryVersion{}, fuse.ENOENT
 		}

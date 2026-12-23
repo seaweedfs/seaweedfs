@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"sync/atomic"
@@ -822,6 +823,27 @@ func TestDeleteOneVolumeRechecksSurvivorsBeforeDelete(t *testing.T) {
 				t.Fatalf("deleted=%d VolumeDelete calls=%d, want %d", deleted, doomed.deletes.Load(), tc.wantDeleted)
 			}
 		})
+	}
+}
+
+// The dry run lists the trim of every volume, as -apply does one per volume.
+func TestDeleteOneVolumeDryRunListsEveryVolume(t *testing.T) {
+	replicas := func(vid uint32) []*VolumeReplica {
+		return []*VolumeReplica{
+			{location: &location{dataNode: &master_pb.DataNodeInfo{Id: "a"}}, info: &master_pb.VolumeInformationMessage{Id: vid}},
+			{location: &location{dataNode: &master_pb.DataNodeInfo{Id: "b"}}, info: &master_pb.VolumeInformationMessage{Id: vid}},
+		}
+	}
+	pickFirst := func(r []*VolumeReplica, _ *super_block.ReplicaPlacement) []*VolumeReplica { return r[:1] }
+
+	var out bytes.Buffer
+	c := &commandVolumeFixReplication{}
+	deleted, err := c.deleteOneVolume(&CommandEnv{}, &out, false, true, []uint32{1, 2}, map[uint32][]*VolumeReplica{1: replicas(1), 2: replicas(2)}, pickFirst)
+	if err != nil || deleted != 0 {
+		t.Fatalf("deleted=%d err=%v", deleted, err)
+	}
+	if want := "deleting volume 1 from a ...\ndeleting volume 2 from a ...\n"; out.String() != want {
+		t.Errorf("dry run lists %q, want %q", out.String(), want)
 	}
 }
 

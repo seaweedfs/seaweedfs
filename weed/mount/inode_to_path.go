@@ -656,6 +656,11 @@ func (i *InodeToPath) ShouldReadDirectoryDirect(fullpath util.FullPath) bool {
 	return d.readDirDirect
 }
 
+// MarkDirectoryRefreshed ends the read-through mode of a directory whose
+// listing was read from the filer to its end, so the next listing tries to
+// cache it again. It leaves the expiry alone: a listing the local store
+// refused to hold is read through as well, and that says nothing about the
+// expired listing the directory may still carry.
 func (i *InodeToPath) MarkDirectoryRefreshed(fullpath util.FullPath, now time.Time) {
 	i.Lock()
 	defer i.Unlock()
@@ -666,9 +671,6 @@ func (i *InodeToPath) MarkDirectoryRefreshed(fullpath util.FullPath, now time.Ti
 	d.lastRefresh = now
 	d.lastAccess = now
 	d.readDirDirect = false
-	if i.cacheMetaTtlSec > 0 {
-		d.cachedExpiresTime = now.Add(i.cacheMetaTtlSec)
-	}
 }
 
 func (i *InodeToPath) CollectEvictableDirs(now time.Time, idle time.Duration) []util.FullPath {

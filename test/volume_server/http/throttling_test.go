@@ -69,7 +69,7 @@ func TestUploadLimitTimeoutAndReplicateBypass(t *testing.T) {
 	const volumeID = uint32(98)
 	framework.AllocateVolume(t, grpcClient, volumeID, "")
 
-	const blockedUploadSize = 2 * 1024 * 1024 // over 1MB P8 upload limit
+	const blockedUploadSize = 1024 * 1024 // fills the 1MB P8 upload limit; a forward is refused only above it
 
 	unblockFirstUpload := make(chan struct{})
 	firstUploadDone := make(chan error, 1)
@@ -98,22 +98,6 @@ func TestUploadLimitTimeoutAndReplicateBypass(t *testing.T) {
 	// Give the first upload time to pass limit checks and block in body processing.
 	time.Sleep(300 * time.Millisecond)
 
-	replicateFID := framework.NewFileID(volumeID, 880002, 0x5E6F7A8B)
-	replicateReq, err := http.NewRequest(http.MethodPost, clusterHarness.VolumeAdminURL()+"/"+replicateFID+"?type=replicate", bytes.NewReader([]byte("replicate")))
-	if err != nil {
-		t.Fatalf("create replicate request: %v", err)
-	}
-	replicateReq.Header.Set("Content-Type", "application/octet-stream")
-	replicateReq.ContentLength = int64(len("replicate"))
-	replicateResp, err := framework.NewHTTPClient().Do(replicateReq)
-	if err != nil {
-		t.Fatalf("replicate request failed: %v", err)
-	}
-	_ = framework.ReadAllAndClose(t, replicateResp)
-	if replicateResp.StatusCode != http.StatusCreated {
-		t.Fatalf("replicate request expected 201 bypassing limit, got %d", replicateResp.StatusCode)
-	}
-
 	normalFID := framework.NewFileID(volumeID, 880003, 0x9C0D1E2F)
 	normalReq, err := http.NewRequest(http.MethodPost, clusterHarness.VolumeAdminURL()+"/"+normalFID, bytes.NewReader([]byte("normal")))
 	if err != nil {
@@ -133,6 +117,22 @@ func TestUploadLimitTimeoutAndReplicateBypass(t *testing.T) {
 	}
 	if got := normalResp.Header.Get("Retry-After"); got == "" {
 		t.Fatalf("normal upload 503 expected a Retry-After header")
+	}
+
+	replicateFID := framework.NewFileID(volumeID, 880002, 0x5E6F7A8B)
+	replicateReq, err := http.NewRequest(http.MethodPost, clusterHarness.VolumeAdminURL()+"/"+replicateFID+"?type=replicate", bytes.NewReader([]byte("replicate")))
+	if err != nil {
+		t.Fatalf("create replicate request: %v", err)
+	}
+	replicateReq.Header.Set("Content-Type", "application/octet-stream")
+	replicateReq.ContentLength = int64(len("replicate"))
+	replicateResp, err := framework.NewHTTPClient().Do(replicateReq)
+	if err != nil {
+		t.Fatalf("replicate request failed: %v", err)
+	}
+	_ = framework.ReadAllAndClose(t, replicateResp)
+	if replicateResp.StatusCode != http.StatusCreated {
+		t.Fatalf("replicate request expected 201 bypassing limit, got %d", replicateResp.StatusCode)
 	}
 
 	close(unblockFirstUpload)

@@ -684,15 +684,16 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 
 	// add to new directory
 	newEntry := &filer.Entry{
-		FullPath:        newPath,
-		Attr:            entry.Attr,
-		Chunks:          entry.GetChunks(),
-		Extended:        entry.Extended,
-		Content:         entry.Content,
-		HardLinkCounter: entry.HardLinkCounter,
-		HardLinkId:      entry.HardLinkId,
-		Remote:          remoteEntry,
-		Quota:           entry.Quota,
+		FullPath:           newPath,
+		Attr:               entry.Attr,
+		Chunks:             entry.GetChunks(),
+		Extended:           entry.Extended,
+		Content:            entry.Content,
+		HardLinkCounter:    entry.HardLinkCounter,
+		HardLinkId:         entry.HardLinkId,
+		Remote:             remoteEntry,
+		Quota:              entry.Quota,
+		WORMEnforcedAtTsNs: entry.WORMEnforcedAtTsNs,
 	}
 	defer func() {
 		// On failure no covering event adopts the insert's stamp.

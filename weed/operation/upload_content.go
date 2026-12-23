@@ -288,7 +288,8 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 		if genUrl == nil {
 			genUrl = func(host, fileId string) string { return fmt.Sprintf("http://%s/%s", host, fileId) }
 		}
-		uploadOption.UploadUrl = genUrl(host, fileId)
+		chunkUrl := genUrl(host, fileId)
+		uploadOption.UploadUrl = chunkUrl
 		if fsync {
 			uploadOption.UploadUrl = util_http.AppendQueryParameter(uploadOption.UploadUrl, "fsync", "true")
 		}
@@ -301,6 +302,22 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 		}
 
 		uploadResult, err = uploader.retriedUploadData(context.Background(), prepared, uploadOption)
+		var statusErr *uploadStatusError
+		if err != nil && !(errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized) {
+			// The primary writes its own copy while it forwards the write, so a
+			// failed upload can still leave one, whatever its last attempt says.
+			// The next attempt gets another file id and a failed upload returns
+			// none, so no entry will name this one, and an unreferenced needle
+			// is not garbage vacuum can find. After a 401 the token would not
+			// get the delete through either.
+			jwt := auth
+			if util_http.IsProxyChunkUrl(chunkUrl) {
+				jwt = filerWriteJwt(uploadOption)
+			}
+			pendingChunkCleanups.Go(func() {
+				uploader.deleteAbandonedChunk(chunkUrl, jwt)
+			})
+		}
 		return err
 	}
 
@@ -342,6 +359,33 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, ho
 	}
 
 	return
+}
+
+// deleteAbandonedChunk best-effort deletes the needle a failed upload may have
+// left under a file id nobody will use. The volume server passes the delete on
+// to the other replicas.
+func (uploader *Uploader) deleteAbandonedChunk(chunkUrl string, jwt security.EncodedJwt) {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupDeleteTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, chunkUrl, nil)
+	if err != nil {
+		glog.Warningf("delete abandoned chunk %s: %v", chunkUrl, err)
+		return
+	}
+	if jwt != "" {
+		req.Header.Set("Authorization", security.BearerPrefix+string(jwt))
+	}
+	resp, err := uploader.httpClient.Do(req)
+	if err != nil {
+		glog.Warningf("delete abandoned chunk %s: %v", chunkUrl, err)
+		return
+	}
+	defer util_http.CloseResponse(resp)
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusAccepted, http.StatusNoContent, http.StatusNotFound:
+	default:
+		glog.Warningf("delete abandoned chunk %s: status %d", chunkUrl, resp.StatusCode)
+	}
 }
 
 // UploadWithRetry will retry both assigning volume request and uploading content

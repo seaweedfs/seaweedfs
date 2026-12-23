@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1536,7 +1537,10 @@ type VolumeLayoutInfo struct {
 func (vl *VolumeLayout) ToInfo() (info VolumeLayoutInfo) {
 	info.Replication = vl.rp.String()
 	info.TTL = vl.ttl.String()
-	info.Writables = vl.writables
+	// Unlike CloneWritableVolumes, preserve nil for the status JSON.
+	vl.accessLock.RLock()
+	info.Writables = slices.Clone(vl.writables)
+	vl.accessLock.RUnlock()
 	info.DiskType = vl.diskType.ReadableString()
 	//m["locations"] = vl.vid2location
 	return
