@@ -13,19 +13,27 @@ The kit runs the same demonstration two ways. On an Apple silicon Mac it builds 
 everything inside it. On a Linux host with KVM it runs everything on the host itself, as root. Both ways build the
 product from the checkout this folder sits in, and use the official Firecracker v1.15.1 release.
 
+Get the checkout first, and start every command below in this folder:
+
+```
+git clone --depth 1 -b block-1.2-preview https://github.com/seaweedfs/seaweedfs
+cd seaweedfs/seaweed-block/demo/vm-life
+```
+
 ## On a Mac
 
 | Need | Why |
 |---|---|
 | Apple silicon M3 or later, macOS 15 or later | the guest runs microVMs inside it (nested virtualization) |
 | 16 GB memory | the guest takes 4 CPUs and 8 GiB while it runs |
-| 40 GB free disk in the checkout's volume | the guest's disk grows to about 20 GB; downloads and build |
+| 40 GB free disk in the checkout's volume, and 20 GB under `~/.vm-life` if that is another volume | the guest's disk grows to about 20 GB; downloads and build |
 | network during `setup.sh` only | the pinned downloads below; `demo-local.sh` needs none |
-| `git`, `curl` (both come with macOS) | the source archive; the downloads |
+| `curl` (comes with macOS), `git` (Apple's Command Line Tools; macOS offers them at the first use) | the downloads; the checkout |
 
 No sudo, nothing installed. Lima (the guest manager, if fetched), the downloads and the build inputs go into this
-folder's `.work/` (ignored by git). The guest and its disk live in `~/.vm-life` (`LIMA_HOME` to change it): a short
-path, because macOS limits the length of the guest's socket paths and a checkout's path is often too deep. Results go
+folder's `.work/` (ignored by git). The guest and its disk live in `~/.vm-life` (`KIT_HOME` to change it): a short
+path, because macOS limits the length of the guest's socket paths and a checkout's path is often too deep. This folder
+is the kit's own: a `LIMA_HOME` you use for other Lima guests is not read and not touched. Results go
 to `runs/` (ignored by git). Inside the guest everything is laid out as on a Linux host (below).
 
 ```
@@ -34,9 +42,11 @@ to `runs/` (ignored by git). Inside the guest everything is laid out as on a Lin
 ./setup.sh --remove
 ```
 
-`--remove` deletes the guest, `~/.vm-life` (its disk) and `.work/`. `runs/` (results) stays. Variables (optional):
+`--remove` deletes the guest, `~/.vm-life` (its disk) and `.work/`. It deletes the guest's folder only if `setup.sh`
+made it (marker file `.vm-life-kit`) and no other guest is in it. `runs/` (results) stays. Variables (optional):
 `LIMACTL` a limactl already on the Mac, `KIT_IMAGE` the Ubuntu image already on the Mac, `KIT_VM` the guest's name
-(default `bvdemo`; no other Lima guest is touched).
+(default `bvdemo`; no other Lima guest is touched). Give the same variables to all three
+commands. If `setup.sh` stops half way, run `./setup.sh --remove` and then `./setup.sh` again.
 
 ## On Linux with KVM
 
@@ -106,9 +116,8 @@ tools) are built only there; the leading underscore keeps them out of `go build 
   fetches of Lima and the image (written, not run); a bare-metal Linux host; any x86_64 host (not supported yet: the
   kit does not pin the x86_64 downloads, and `setup.sh` stops on one before changing anything); Ubuntu releases
   other than 24.04.
-- **The 11 hashes.** The downloaded files and the drivers must equal the reference build exactly, or `setup.sh` stops
-  The built binaries, the two tools and the root
-  file system are compared and reported: a different hash there is not an error (other source, or a rebuild; the root
+- **The 11 hashes.** The downloaded files and the drivers must equal the reference build exactly, or `setup.sh` stops.
+  The built binaries, the two tools and the root file system are compared and reported: a different hash there is not an error (other source, or a rebuild; the root
   file system's creation stamps a fresh id and time). This install's own hashes become its pins
   (`/srv/vm/local/pins.txt`), checked before every demo run.
 - **Names inside.** The demo's NVMe targets are named `nqn.2026-12.lab.local:*`, a placeholder domain for test targets

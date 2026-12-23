@@ -48,7 +48,7 @@ if [ "$(uname -s)" = Linux ]; then
 fi
 
 # ---------------- Mac path ----------------
-export LIMA_HOME="${LIMA_HOME:-$HOME/.vm-life}"
+export LIMA_HOME="${KIT_HOME:-$HOME/.vm-life}"   # the kit's own folder, never the caller's LIMA_HOME
 LC="${LIMACTL:-$HERE/.work/lima-dist/bin/limactl}"
 VM="${KIT_VM:-bvdemo}"
 G() { "$LC" shell --workdir / "$VM" -- sudo "$@" < /dev/null; }

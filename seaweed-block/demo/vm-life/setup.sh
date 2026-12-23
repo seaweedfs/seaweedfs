@@ -11,12 +11,13 @@
 # Variables, Mac only (optional): LIMACTL   a limactl already on this Mac (else Lima 2.3.1 is fetched into .work/lima-dist)
 #                       KIT_IMAGE the Ubuntu 24.04 arm64 cloud image already on this Mac (else fetched into .work/images)
 #                       KIT_VM    the guest's name (default bvdemo)
-#                       LIMA_HOME where the guest lives (default ~/.vm-life: short, because macOS limits the length of
-#                                 the guest's socket paths; a deep checkout path is too long)
+#                       KIT_HOME  where the guest lives, a folder of the kit's own (default ~/.vm-life: short, because macOS
+#                                 limits the length of the guest's socket paths). A LIMA_HOME of yours is not used.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 W="$HERE/.work"
-export LIMA_HOME="${LIMA_HOME:-$HOME/.vm-life}"
+export LIMA_HOME="${KIT_HOME:-$HOME/.vm-life}"   # the kit's own folder, never the caller's LIMA_HOME
+MARK="$LIMA_HOME/.vm-life-kit"                    # written by setup; --remove deletes the folder only with it
 VM="${KIT_VM:-bvdemo}"
 LIMA_URL=https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-arm64.tar.gz
 LIMA_SHA=79d2b6c357cfd1c4a93ead440d7f545c5b5e159d1c2090c4a2b418cfa4198bc1
@@ -97,11 +98,21 @@ fi
 
 # ---------------- Mac path ----------------
 
+case "$LIMA_HOME" in /*) ;; *) die "KIT_HOME must be a full path (this is $LIMA_HOME)";; esac
 if [ "${1:-}" = --remove ]; then
-  if [ -x "$LC" ] && [ -n "$("$LC" list --format '{{.Name}}' "$VM" 2>/dev/null)" ]; then
-    "$LC" stop --force "$VM" > /dev/null 2>&1; "$LC" delete --force "$VM" > /dev/null 2>&1 && say "guest $VM deleted"
+  if [ ! -e "$LIMA_HOME" ]; then say "no $LIMA_HOME: no guest to remove"
+  elif [ ! -f "$MARK" ]; then say "$LIMA_HOME has no $(basename "$MARK") marker, so this kit did not make it: left as it is"
+  else
+    [ ! -e "$LIMA_HOME/$VM" ] || [ -x "$LC" ] || die "no limactl at $LC to stop the guest with: give the same LIMACTL as for setup; nothing removed"
+    if [ -x "$LC" ] && [ -n "$("$LC" list --format '{{.Name}}' "$VM" 2>/dev/null)" ]; then
+      "$LC" stop --force "$VM" > /dev/null 2>&1
+      "$LC" delete --force "$VM" > /dev/null 2>&1 || die "the guest $VM could not be deleted; nothing else removed"
+      say "guest $VM deleted"
+    fi
+    others=$(ls -A "$LIMA_HOME" | grep -v '^_' | grep -vxF -e "$VM" -e "$(basename "$MARK")" -e .DS_Store)
+    if [ -n "$others" ]; then say "$LIMA_HOME holds something else too ($(echo $others)): left as it is"
+    else rm -rf "${LIMA_HOME:?}" && say "removed $LIMA_HOME (the guest's home and disk)"; fi
   fi
-  [ -e "$LIMA_HOME" ] && rm -rf "${LIMA_HOME:?}" && say "removed $LIMA_HOME (the guest's home and disk)"
   [ -e "$W" ] && rm -rf "${W:?}" && say "removed .work/ (Lima and downloads if fetched, the build inputs)"
   say "removed. runs/ (results of earlier runs) is kept."
   exit 0
@@ -124,6 +135,11 @@ if head=$(git -C "$SRC" rev-parse HEAD 2>/dev/null); then
 else HEADS="not a git checkout (an exported tree): no head to print"; fi
 say "Mac: $chip, macOS $(sw_vers -productVersion), $mem GB memory, $free GB free"
 say "source: $SRC, $HEADS"
+# the guest's folder: new, empty, or made by an earlier run of this kit
+if [ -e "$LIMA_HOME" ] && [ ! -f "$MARK" ] && [ -n "$(ls -A "$LIMA_HOME")" ]; then
+  die "$LIMA_HOME is not empty and not this kit's: move it away, or set KIT_HOME to another folder"; fi
+mkdir -p "$LIMA_HOME" && touch "$MARK" || die "cannot make $LIMA_HOME"
+free=$(df -g "$LIMA_HOME" | awk 'NR==2{print $4}'); [ "$free" -ge 20 ] || die "20 GB free disk needed for the guest under $LIMA_HOME ($free GB free)"
 lap "check" $T
 
 # 1. Lima (a pinned release into ./lima-dist, unless LIMACTL names one)
@@ -143,7 +159,7 @@ T=$(date +%s)
 IMG="${KIT_IMAGE:-$W/images/ubuntu-24.04-server-cloudimg-arm64-20261017.img}"
 if [ ! -f "$IMG" ]; then
   say "fetching the Ubuntu 24.04 cloud image (about 600 MB) into .work/images"
-  mkdir -p "$W/images" && curl -fsSLo "$IMG" "$IMG_URL" || die "image download"
+  mkdir -p "$W/images" && curl -fsSLo "$IMG.part" "$IMG_URL" && mv "$IMG.part" "$IMG" || die "image download: run ./setup.sh again"
 fi
 [ "$(shasum -a 256 "$IMG" | cut -d' ' -f1)" = "$IMG_SHA" ] || die "the image does not match its sha256"
 say "image: checked"
@@ -152,7 +168,7 @@ lap "image" $T
 # 3. the guest
 T=$(date +%s)
 n=$(printf '%s/%s/ssh.sock.1234567890123456' "$LIMA_HOME" "$VM" | wc -c)
-[ "$n" -le 100 ] || die "LIMA_HOME is too deep for the guest's socket paths ($n characters, at most 100): set LIMA_HOME to a shorter folder"
+[ "$n" -le 100 ] || die "$LIMA_HOME is too deep for the guest's socket paths ($n characters, at most 100): set KIT_HOME to a shorter folder"
 [ -z "$("$LC" list --format '{{.Name}}' "$VM" 2>/dev/null)" ] || die "a guest named $VM already exists: ./setup.sh --remove first"
 sed "s|@IMAGE@|$IMG|" "$HERE/guest/guest.yaml.in" > "$W/state/guest.yaml"
 "$LC" create --name "$VM" --tty=false "$W/state/guest.yaml" > "$W/state/create.log" 2>&1 || { tail -3 "$W/state/create.log"; die "guest create"; }
