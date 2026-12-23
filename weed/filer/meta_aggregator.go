@@ -63,9 +63,9 @@ type MetaAggregator struct {
 	// peerSharesStore marks followed peers whose store signature matched this
 	// filer's when their subscription last connected. Guarded by peerChansLock.
 	peerSharesStore map[pb.ServerAddress]bool
-	// leftSharedStore marks removed peers that shared this filer's store until
-	// then (RanOnThisStore). Guarded by peerChansLock.
-	leftSharedStore map[pb.ServerAddress]bool
+	// leftSharedStore holds when removed peers that shared this filer's store
+	// left (RanOnThisStore), for peerResumeRetention. Guarded by peerChansLock.
+	leftSharedStore map[pb.ServerAddress]int64
 	// storeShared stays set once any followed peer has shared this store.
 	storeShared atomic.Bool
 	// lowWatermarkTsNs and lowFlushWatermarkTsNs are the last minima signalled
@@ -134,7 +134,7 @@ func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
-		leftSharedStore:        make(map[pb.ServerAddress]bool),
+		leftSharedStore:        make(map[pb.ServerAddress]int64),
 	}
 	t.peerSubscribeLoop = t.loopSubscribeToOneFiler
 	t.peerLogDirLister = t.readPeerLogDir
@@ -194,8 +194,14 @@ func (ma *MetaAggregator) removePeerLocked(address pb.ServerAddress) {
 		delete(ma.peerChans, address)
 	}
 	delete(ma.peerUnreachableSinceNs, address)
+	now := time.Now().UnixNano()
+	for peer, leftAtNs := range ma.leftSharedStore {
+		if now-leftAtNs > int64(peerResumeRetention) {
+			delete(ma.leftSharedStore, peer)
+		}
+	}
 	if ma.peerSharesStore[address] {
-		ma.leftSharedStore[address] = true
+		ma.leftSharedStore[address] = now
 	}
 	delete(ma.peerSharesStore, address)
 	// Only mark: dropping the watermarks at once would let subscribers
@@ -351,7 +357,8 @@ func (ma *MetaAggregator) SharesStore(peer pb.ServerAddress) bool {
 func (ma *MetaAggregator) RanOnThisStore(peer pb.ServerAddress) bool {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
-	return ma.peerSharesStore[peer] || ma.leftSharedStore[peer]
+	_, left := ma.leftSharedStore[peer]
+	return ma.peerSharesStore[peer] || left
 }
 
 // PeerOnOtherStore returns a followed peer not known to run on this filer's
