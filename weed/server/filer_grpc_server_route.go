@@ -106,8 +106,9 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 // appendOnOwner sends the append to the owner. This filer has found the
 // append's conditions met on its own copy, and a plain create applies on the
 // filer that takes it, so an owner that refuses them may not have replayed
-// that create yet: a refused condition stores nothing, so it is sent again for
-// up to notWriteOwnerRetrySlack.
+// that create yet: a refused condition stores nothing, so it is sent again
+// while notWriteOwnerRetrySlack has not passed. That bounds when an attempt
+// starts; each attempt runs under the caller's context.
 func appendOnOwner(ctx context.Context, client filer_pb.SeaweedFilerClient, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
 	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
 	deadline := time.Now().Add(notWriteOwnerRetrySlack)
