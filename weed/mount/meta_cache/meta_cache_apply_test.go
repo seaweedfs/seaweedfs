@@ -682,7 +682,7 @@ func TestUnversionedWriteClearsEntryVersion(t *testing.T) {
 		t.Fatalf("versioned entry = ts %d, %v; want 1000", versionTsNs, err)
 	}
 
-	if err := mc.UpdateEntry(context.Background(), &filer.Entry{
+	if err := mc.InsertEntry(context.Background(), &filer.Entry{
 		FullPath: "/dir/file.txt",
 		Attr: filer.Attr{
 			Crtime:   time.Unix(1, 0),
