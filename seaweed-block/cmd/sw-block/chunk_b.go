@@ -204,9 +204,6 @@ type SnapshotEntry struct {
 	Name       string   `json:"name"`
 	Root       string   `json:"root"`
 	Dependents []string `json:"dependents,omitempty"`
-	// Gen is a named volume's snapshot's own publishing generation, the one
-	// a delete by name and generation names; absent for an unnamed volume.
-	Gen uint64 `json:"gen,omitempty"`
 }
 
 // chunkSnapshots lists a volume's named snapshots, in name order.
@@ -231,9 +228,6 @@ func chunkSnapshots(args []string, stdout, stderr io.Writer) int {
 				continue
 			}
 			e := SnapshotEntry{Name: n, Root: s.Root.String()}
-			if ref.IsNamed() { // this command resolves unnamed volumes only
-				e.Gen = s.Gen
-			}
 			for _, d := range s.Dependents {
 				e.Dependents = append(e.Dependents, layout.VolumeDir(d.Target, d.TargetID))
 			}
