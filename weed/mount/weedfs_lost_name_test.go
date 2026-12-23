@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
 	"syscall"
@@ -32,6 +33,7 @@ type lostNameRun struct {
 func newLostNameRun(t *testing.T) *lostNameRun {
 	wfs, fake, fh, inode := openLinkTestFile(t)
 	wfs.openMtimeCache = map[uint64][2]int64{}
+	wfs.option.MountMode = os.ModeDir | 0o777
 	wfs.ReleaseHandle(fh.fh)
 	r := &lostNameRun{T: t, wfs: wfs, fake: fake, inode: inode}
 	wfs.inodeToPath.MarkChildrenCached("/")
@@ -668,21 +670,80 @@ func TestPeerTakesTheNameOfARenumberedFile(t *testing.T) {
 	r.open(1, os.O_WRONLY, staleHandle)
 }
 
-// The event of a delete comes after a new file was made at the name here. The
-// kernel is not told to look that one up again.
-func TestLateDeleteEventLeavesTheNewFileAlone(t *testing.T) {
+// The event comes after a new file was made at the name here. The kernel is not
+// told to look that one up again.
+func TestLateEventLeavesTheNewFileAlone(t *testing.T) {
 	for _, linked := range []bool{false, true} {
-		r := newLostNameRun(t)
-		if linked {
+		for what, take := range map[string]func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse{
+			"delete": func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse { return peerDelete(r.T, r.fake, "tmp") },
+			"rename": func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse { return r.renameOnFiler("tmp", "tmp.2", 77) },
+		} {
+			t.Run(fmt.Sprintf("%s, linked %v", what, linked), func(t *testing.T) {
+				r := newLostNameRun(t)
+				if linked {
+					linkInRoot(t, r.wfs, r.inode, "final")
+				}
+				event := take(r)
+				r.wfs.inodeToPath.InvalidateChildrenCache("/")
+				r.wfs.inodeToPath.RemovePathOf(r.inode, "/tmp")
+				r.create(1, 1, "tmp", fuse.OK)
+				r.inode, _ = r.wfs.inodeToPath.GetInode("/tmp")
+				deliverPeerDelete(t, r.wfs, event)
+				if r.wfs.resolvedLostName(&fuse.InHeader{NodeId: r.inode, Caller: fuse.Caller{Pid: 1}}) {
+					t.Fatal("told to look the new file up again")
+				}
+			})
+		}
+	}
+}
+
+// Another mount removed a name, and a request here finds that out before the
+// event comes. An open that was on its way by that name does not reach the file
+// by the one it has left. A thread told so is not told twice.
+func TestNameFoundGoneAheadOfTheEvent(t *testing.T) {
+	for _, tc := range []struct {
+		what string
+		find func(r *lostNameRun)
+	}{
+		{"open for writing", func(r *lostNameRun) { r.open(1, os.O_WRONLY, staleHandle) }},
+		{"open for reading", func(r *lostNameRun) {
+			r.wfs.inodeToPath.InvalidateChildrenCache("/")
+			r.open(2, os.O_RDONLY, staleHandle)
+			r.open(1, os.O_WRONLY, staleHandle)
+		}},
+		{"create", func(r *lostNameRun) {
+			r.wfs.inodeToPath.InvalidateChildrenCache("/")
+			r.create(2, 1, "tmp", fuse.OK)
+			r.open(1, os.O_WRONLY, staleHandle)
+		}},
+		{"lookup of another file", func(r *lostNameRun) {
+			r.putNew()
+			r.renameOnFiler("new", "tmp", 77)
+			r.wfs.inodeToPath.InvalidateChildrenCache("/")
+			if got := lookupInRoot(r.T, r.wfs, "tmp"); got == r.inode {
+				r.Fatal("the other file goes by the inode of the first")
+			}
+			r.open(1, os.O_WRONLY, staleHandle)
+		}},
+		{"link", func(r *lostNameRun) {
+			in := &fuse.LinkIn{InHeader: r.header(2), Oldnodeid: r.inode}
+			in.NodeId = 1
+			if code := r.wfs.Link(make(chan struct{}), in, "third", &fuse.EntryOut{}); code != staleHandle {
+				r.Fatalf("link: %v", code)
+			}
+			r.open(1, os.O_WRONLY, staleHandle)
+		}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			r := newLostNameRun(t)
 			linkInRoot(t, r.wfs, r.inode, "final")
-		}
-		event := peerDelete(t, r.fake, "tmp")
-		r.wfs.inodeToPath.RemovePathOf(r.inode, "/tmp")
-		r.inode = r.wfs.inodeToPath.Lookup("/tmp", 2, false, false, 43, true)
-		deliverPeerDelete(t, r.wfs, event)
-		if r.wfs.resolvedLostName(&fuse.InHeader{NodeId: r.inode, Caller: fuse.Caller{Pid: 1}}) {
-			t.Fatalf("told to look the new file up again; the removed one had two names: %v", linked)
-		}
+			peerDelete(t, r.fake, "tmp")
+			tc.find(r)
+			r.open(3, os.O_WRONLY, staleHandle)
+			r.open(1, os.O_WRONLY, fuse.OK)
+			r.open(3, os.O_WRONLY, fuse.OK)
+			wantStored(t, r.fake, "final", 1, 1)
+		})
 	}
 }
 

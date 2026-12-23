@@ -755,7 +755,7 @@ func (i *InodeToPath) AddAlias(inode uint64, path util.FullPath) bool {
 // RemovePathOf takes path away from inode when the path is still the inode's,
 // and reports whether it was. Checked and removed under one lock: a rename on
 // this mount may have given the path to another inode since the caller looked,
-// and that mapping is not the caller's to drop.
+// and that mapping is not the caller's to drop. Another client took the name.
 func (i *InodeToPath) RemovePathOf(inode uint64, path util.FullPath) bool {
 	i.Lock()
 	defer i.Unlock()
@@ -765,6 +765,7 @@ func (i *InodeToPath) RemovePathOf(inode uint64, path util.FullPath) bool {
 	delete(i.path2inode, path)
 	i.dropDirPath(inode)
 	i.removePathFromInode2Path(inode, path)
+	i.loseName(inode)
 	return true
 }
 
@@ -775,6 +776,11 @@ func (i *InodeToPath) LoseName(inodes ...uint64) {
 	}
 	i.Lock()
 	defer i.Unlock()
+	i.loseName(inodes...)
+}
+
+// loseName requires the table lock.
+func (i *InodeToPath) loseName(inodes ...uint64) {
 	now := time.Now()
 	if now.Sub(i.lostNamesSwept) > lostNameWait {
 		maps.DeleteFunc(i.lostNames, func(_ uint64, lost lostName) bool { return now.Sub(lost.at) > lostNameWait })
@@ -788,6 +794,13 @@ func (i *InodeToPath) LoseName(inodes ...uint64) {
 		// a thread already told is not told again
 		i.lostNames[inode] = lostName{now, lost.refused}
 	}
+}
+
+// KeepName takes the note off the inode that has path.
+func (i *InodeToPath) KeepName(path util.FullPath) {
+	i.Lock()
+	defer i.Unlock()
+	delete(i.lostNames, i.path2inode[path])
 }
 
 // LostNameSince reports whether path is not the inode's, or the inode lost a
@@ -891,6 +904,7 @@ func (i *InodeToPath) RemoveAliasOf(inode uint64, path util.FullPath) (util.Full
 }
 
 // removeAlias requires the table lock and a path that belongs to inode.
+// Another client took the name.
 func (i *InodeToPath) removeAlias(inode uint64, path util.FullPath) (util.FullPath, bool) {
 	ie := i.inode2path[inode]
 	if ie == nil {
@@ -905,6 +919,7 @@ func (i *InodeToPath) removeAlias(inode uint64, path util.FullPath) (util.FullPa
 	}
 	delete(i.path2inode, path)
 	ie.removeOnePath(path)
+	i.loseName(inode)
 	return ie.path, true
 }
 

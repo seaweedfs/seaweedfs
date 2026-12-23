@@ -1372,6 +1372,10 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// And again: a lookup in between still found the file by its old name, and
 	// took the note away.
 	wfs.inodeToPath.LoseName(losing...)
+	if invalidation.RenamedTo != "" {
+		// What still has the old name took it after the rename.
+		wfs.inodeToPath.KeepName(invalidation.Path)
+	}
 	// The kernel holds a lookup of an inode without a handle as well.
 	detached = detached || len(losing) > 0 && invalidation.RenamedTo != ""
 	// A rename over an existing file destroys it, so its handle must not flush
@@ -1852,7 +1856,6 @@ func (wfs *WFS) followSurvivingLink(fh *FileHandle, owner uint64, removed util.F
 	if ok {
 		fh.RememberPath(survivor)
 		wfs.readAuth.TrackHandle(survivor, fh)
-		wfs.inodeToPath.LoseName(owner)
 	}
 	return ok
 }
