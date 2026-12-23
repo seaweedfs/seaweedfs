@@ -285,10 +285,11 @@ func TestFsMetaLoadRemoteOnly(t *testing.T) {
 		mounts *remote_pb.RemoteStorageMapping
 		held   bool // this filer holds the files with chunks of its own
 		want   map[string]int
+		files  uint64
 	}{
-		{mounts: nil, want: map[string]int{"synced": 1, "dirty": 1, "local": 1, "moved": 1}},
-		{mounts: mounts, want: map[string]int{"synced": 0, "dirty": 1, "local": 1, "moved": 1}},
-		{mounts: mounts, held: true, want: map[string]int{}},
+		{mounts: nil, want: map[string]int{"synced": 1, "dirty": 1, "local": 1, "moved": 1}, files: 7},
+		{mounts: mounts, want: map[string]int{"synced": 0, "dirty": 1, "local": 1, "moved": 1}, files: 4},
+		{mounts: mounts, held: true, want: map[string]int{}, files: 0},
 	} {
 		var mu sync.Mutex
 		got := map[string]*filer_pb.Entry{}
@@ -307,8 +308,12 @@ func TestFsMetaLoadRemoteOnly(t *testing.T) {
 		}}
 		c := &commandFsMetaLoad{}
 		var out bytes.Buffer
-		if _, _, err := c.loadEntries(bytes.NewReader(dump.Bytes()), client, "", 1, false, tc.mounts, &out); err != nil {
+		_, files, err := c.loadEntries(bytes.NewReader(dump.Bytes()), client, "", 1, false, tc.mounts, &out)
+		if err != nil {
 			t.Fatal(err)
+		}
+		if files != tc.files {
+			t.Errorf("mounts=%v held=%v: counted %d files, want %d", tc.mounts, tc.held, files, tc.files)
 		}
 		for _, name := range []string{"synced", "dirty", "local", "moved"} {
 			if _, loaded := got[name]; tc.held && (loaded || !strings.Contains(out.String(), "/"+name+": it holds chunks on this filer")) {

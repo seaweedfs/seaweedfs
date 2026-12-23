@@ -238,10 +238,12 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 				})
 				if condition != nil && errors.Is(errEntry, filer_pb.ErrPreconditionFailed) {
 					printf("keep %s: it holds chunks on this filer\n", util.FullPath(entry.Dir).Child(entry.Entry.Name))
-					errEntry = nil
-				}
-				if errEntry != nil {
+				} else if errEntry != nil {
 					setErr(errEntry)
+				} else {
+					mu.Lock()
+					fileCount++
+					mu.Unlock()
 				}
 				defer wg.Done()
 				<-waitChan
@@ -250,7 +252,6 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 				wg.Wait()
 				return dirCount, fileCount, loadErr
 			}
-			fileCount++
 		}
 	}
 }
