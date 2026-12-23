@@ -69,3 +69,26 @@ func TestP1_ISCSI_LargeRead_SplitsDataInByMaxRecvSegment(t *testing.T) {
 		}
 	}
 }
+
+// An initiator that does not declare MaxRecvDataSegmentLength receives no
+// more than 8192 bytes in a PDU (RFC 7143 §13.12).
+func TestP1_ISCSI_LargeRead_SplitsDataInByDefaultSegment(t *testing.T) {
+	const blocks = 64 // 32 KiB at 512-byte SCSI blocks.
+	totalBytes := blocks * int(iscsi.DefaultBlockSize)
+
+	tg, addr, _ := startP2Target(t)
+	defer tg.Close()
+	cli := dialAndLoginOpts(t, addr, loginOptions{OmitMaxRecvDataSegmentLength: true})
+	defer cli.logout(t)
+
+	status, got, _, dataInTraces := cli.scsiCmdFullWithTrace(t, readCDB10(0, blocks), nil, nil, totalBytes)
+	expectGood(t, status, "large READ(10)")
+	if len(got) != totalBytes {
+		t.Fatalf("large READ returned %d bytes want %d", len(got), totalBytes)
+	}
+	for i, tr := range dataInTraces {
+		if tr.Length > 8192 {
+			t.Fatalf("Data-In[%d] length=%d exceeds the default of 8192", i, tr.Length)
+		}
+	}
+}

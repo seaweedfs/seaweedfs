@@ -165,13 +165,17 @@ type LoginNegotiator struct {
 	chapOK        bool
 }
 
+// rfcMaxRecvDataSegmentLength is the longest data segment an initiator
+// receives when it does not declare the key (RFC 7143 §13.12).
+const rfcMaxRecvDataSegmentLength = 8192
+
 // NewLoginNegotiator constructs a fresh negotiator using the
 // given negotiation profile.
 func NewLoginNegotiator(cfg NegotiableConfig) *LoginNegotiator {
 	return &LoginNegotiator{
 		config:               cfg,
 		phase:                LoginPhaseStart,
-		NegMaxRecvDataSegLen: cfg.MaxRecvDataSegmentLength,
+		NegMaxRecvDataSegLen: min(cfg.MaxRecvDataSegmentLength, rfcMaxRecvDataSegmentLength),
 		NegMaxBurstLength:    cfg.MaxBurstLength,
 		NegFirstBurstLength:  cfg.FirstBurstLength,
 		NegInitialR2T:        cfg.InitialR2T,
