@@ -19,6 +19,9 @@ import (
 const BufferSize = 8 * 1024 * 1024
 const PreviousBufferCount = 4
 
+// minSnapshotSize is what the first read of a window allocates at least.
+const minSnapshotSize = 64 * 1024
+
 // EvictionGatedOffset is a sentinel cursor offset (-2..-6 are taken by other
 // sentinels) that reads like the plain -2 sentinel except below the eviction
 // watermark: there ReadFromBuffer refuses with ResumeFromDiskError instead of
@@ -941,7 +944,15 @@ func (logBuffer *LogBuffer) copyToFlushInternal(withCallback bool) *dataToFlush 
 				logBuffer.lastEvictedOriginalTsNs.Store(ts)
 			}
 		}
-		logBuffer.buf = logBuffer.prevBuffers.SealBuffer(logBuffer.startTime, logBuffer.stopTime, logBuffer.buf, logBuffer.pos, logBuffer.bufferStartOffset, lastOffsetInBuffer)
+		// Hand a fully extended prefix snapshot to the sealed slot so sealed
+		// readers reuse it instead of re-copying the window; reset for the next
+		// window either way (holders keep their immutable prefix slices).
+		var snapshot []byte
+		if len(logBuffer.curSnap) == logBuffer.pos {
+			snapshot = logBuffer.curSnap[:logBuffer.pos:logBuffer.pos]
+		}
+		logBuffer.curSnap = nil
+		logBuffer.buf = logBuffer.prevBuffers.SealBuffer(logBuffer.startTime, logBuffer.stopTime, logBuffer.buf, logBuffer.pos, logBuffer.bufferStartOffset, lastOffsetInBuffer, snapshot)
 		logBuffer.prevBuffers.buffers[len(logBuffer.prevBuffers.buffers)-1].maxOriginalTsNs = logBuffer.curWindowMaxOriginalTsNs
 		logBuffer.curWindowMaxOriginalTsNs = 0
 		// SealBuffer hands back the oldest window array to reuse. An entry larger
@@ -952,13 +963,6 @@ func (logBuffer *LogBuffer) copyToFlushInternal(withCallback bool) *dataToFlush 
 		if len(logBuffer.buf) > BufferSize {
 			logBuffer.buf = make([]byte, BufferSize)
 		}
-		// Hand a fully extended prefix snapshot to the sealed slot so sealed
-		// readers reuse it instead of re-copying the window; reset for the next
-		// window either way (holders keep their immutable prefix slices).
-		if len(logBuffer.curSnap) == logBuffer.pos {
-			logBuffer.prevBuffers.buffers[len(logBuffer.prevBuffers.buffers)-1].snapshot = logBuffer.curSnap[:logBuffer.pos:logBuffer.pos]
-		}
-		logBuffer.curSnap = nil
 		// Use zero time (time.Time{}) not epoch time (time.Unix(0,0))
 		// Epoch time (1970) breaks time-based reads after flush
 		logBuffer.startTime = time.Time{}
@@ -1371,9 +1375,9 @@ func sharedBufferView(mb *MemBuffer, pos int) *bytes.Buffer {
 func (logBuffer *LogBuffer) currentSnapshotView(from, to int) *bytes.Buffer {
 	logBuffer.curSnapMu.Lock()
 	if cap(logBuffer.curSnap) < to {
-		// First use in this window (or the rare window whose array outgrew the
-		// previous one): size to the window array so extensions never reallocate.
-		grown := make([]byte, len(logBuffer.curSnap), len(logBuffer.buf))
+		// Grow by doubling, up to the window array. Starting at its size would
+		// allocate BufferSize for every window that is read, however small.
+		grown := make([]byte, len(logBuffer.curSnap), max(to, min(max(2*to, minSnapshotSize), len(logBuffer.buf))))
 		copy(grown, logBuffer.curSnap)
 		logBuffer.curSnap = grown
 	}
