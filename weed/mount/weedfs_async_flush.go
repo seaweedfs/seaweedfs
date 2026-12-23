@@ -75,13 +75,15 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 		// lock instead: a retry at the filer may still settle it.
 		if wfs.handleDeleted(fh) {
 			glog.V(3).Infof("completeAsyncFlush inode %d: file was unlinked, skipping metadata flush", fh.inode)
-		} else if savedInode, found := wfs.inodeToPath.GetInode(util.FullPath(fh.savedDir).Child(fh.savedName)); !fh.unpublishedCreate() && (!found || savedInode != fh.inode) {
+		} else if savedInode, found := wfs.inodeToPath.GetInode(util.FullPath(fh.savedDir).Child(fh.savedName)); !fh.unpublishedCreate() && (!found || savedInode != fh.inode) &&
+			!wfs.refreshLinkedHandle(fh, fh.baseEntry.Load().GetHardLinkId()) {
 			// The saved path no longer maps to this inode — the file was
 			// renamed (or deleted and recreated). Flushing metadata under
 			// the old path would re-insert a stale entry into the meta
 			// cache, breaking git's lock file protocol. An unpublished
 			// create has no stored entry to go stale: its flush creates the
 			// entry only if the name is free, or is refused and retained.
+			// A hard-linked file goes on under a name its inode still has.
 			glog.V(3).Infof("completeAsyncFlush inode %d: saved path %s/%s no longer maps to this inode, skipping metadata flush",
 				fh.inode, fh.savedDir, fh.savedName)
 		} else {
