@@ -63,8 +63,11 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 			base = entry
 			filerUid, filerGid = base.GetAttributes().GetUid(), base.GetAttributes().GetGid()
 			wfs.mapPbIdFromFilerToLocal(base)
-			// A file without an inode number is told by its link id, if it has one.
-			if inode != 0 && base.GetAttributes().GetInode() != inode || len(linkId) > 0 && !bytes.Equal(base.HardLinkId, linkId) {
+			// A file without an inode number is told by its link id, if it has
+			// one. A peer's event that moved another file onto the path gave the
+			// path another node.
+			now, _ := wfs.inodeToPath.GetInode(path)
+			if inode != 0 && base.GetAttributes().GetInode() != inode || len(linkId) > 0 && !bytes.Equal(base.HardLinkId, linkId) || node != 0 && now != node {
 				return nil, fuse.Status(syscall.ESTALE)
 			}
 		}

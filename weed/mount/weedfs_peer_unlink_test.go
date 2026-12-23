@@ -1267,6 +1267,55 @@ func TestAttributeChangeSparesFileThatTookTheLastName(t *testing.T) {
 	}
 }
 
+// A file another client wrote has neither an inode number nor a link id. A
+// peer renames another file over its name while a chmod is under way, and the
+// mount has the event before it retries.
+func TestAttributeChangeSparesFileRenamedOverAnUnnumberedOne(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		t.Run(fmt.Sprintf("other file known %v", known), func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.option.FilerMountRootPath = "/"
+			fake := &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}
+			startFakeFiler(t, wfs, fake)
+			stored := fake.store(&filer_pb.Entry{
+				Name:       "tmp",
+				Chunks:     []*filer_pb.FileChunk{linkHandleChunk(1, 0)},
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 1, Mtime: 1, Ctime: 1},
+			})
+			inode := wfs.inodeToPath.Lookup("/tmp", 1, false, false, 0, true)
+			wfs.mapPbIdFromFilerToLocal(stored)
+			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, stored, stored.CommitTsNs, 0)
+			t.Cleanup(func() { fh.dirtyPages.Destroy() })
+			fh.RememberPath("/tmp")
+			other := fake.store(&filer_pb.Entry{
+				Name:       "other",
+				Chunks:     []*filer_pb.FileChunk{linkHandleChunk(7, 0), linkHandleChunk(8, 100)},
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 200, Crtime: 2, Mtime: 2, Ctime: 2},
+			})
+			if known {
+				wfs.inodeToPath.Lookup("/other", 2, false, false, 0, true)
+			}
+			fake.beforeUpdate = func() {
+				fake.beforeUpdate = nil
+				delete(fake.records, "other")
+				moved := proto.Clone(other).(*filer_pb.Entry)
+				moved.Name = "tmp"
+				fake.store(moved)
+				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp, EventNotification: &filer_pb.EventNotification{
+					OldEntry: other, NewEntry: moved, NewParentPath: "/", Signatures: []int32{5}}})
+			}
+			header := fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
+			chmod := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: header, Valid: fuse.FATTR_MODE, Mode: 0o640}}
+			if code := wfs.SetAttr(make(chan struct{}), chmod, &fuse.AttrOut{}); code != fuse.Status(syscall.ESTALE) {
+				t.Fatalf("chmod: %v, want ESTALE", code)
+			}
+			if mode := fake.stored("tmp").Attributes.FileMode & 0o777; mode != 0o600 {
+				t.Fatalf("the file renamed over the name has mode %o", mode)
+			}
+		})
+	}
+}
+
 // The surviving name was found by a lookup, not linked by this mount.
 func TestPeerUnlinkedAliasKeepsLookedUpSurvivor(t *testing.T) {
 	wfs, fake, fh, inode := openLinkTestFile(t)
