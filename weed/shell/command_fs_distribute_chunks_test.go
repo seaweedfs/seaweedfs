@@ -44,8 +44,10 @@ func TestShortName(t *testing.T) {
 		want  string
 	}{
 		{"nodeA.example.com", "nodeA"},
+		{"nodeA.example.com:8080", "nodeA"},
 		{"nodeA", "nodeA"},
-		{"10.0.0.1", "10"},
+		{"10.0.0.1:8080", "10.0.0.1:8080"},
+		{"10.0.0.1", "10.0.0.1"},
 		{"", ""},
 	}
 	for _, tt := range tests {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net"
 	"net/http"
 	"slices"
 	"sort"
@@ -648,8 +649,16 @@ func chunkVolumeId(chunk *filer_pb.FileChunk) (uint32, error) {
 	return uint32(fileId.VolumeId), nil
 }
 
-// shortName returns the hostname portion (before the first ".") of a node ID.
+// shortName returns the hostname portion (before the first ".") of a node ID,
+// or the whole ID of a node that goes by its IP address.
 func shortName(nodeID string) string {
+	host, _, err := net.SplitHostPort(nodeID)
+	if err != nil {
+		host = nodeID
+	}
+	if net.ParseIP(host) != nil {
+		return nodeID
+	}
 	return strings.Split(nodeID, ".")[0]
 }
 
