@@ -831,6 +831,39 @@ with the same request id, again.
 One snapshot delete per volume at a time: a second delete answers `layout_busy` (`layout: another transaction is
 open`, retryable, exit 1) until the first one's cleaning pass (up to `--chunk-maintenance-interval`, 1 h). Keep retrying it with the same request id.
 
+**Delete a named volume's snapshot.** The holder lists a named volume's snapshots. Each entry's `headGen` is the value
+that `--gen` takes:
+
+```sh
+curl -s "http://STATUS_ADDR/chunk/snapshots?volume=NAME"
+```
+
+The answer looks like this (the names and numbers are an example):
+
+```json
+{"volumeID":"n1","snapshots":[{"class":"scheduled","name":"sched-20261223T175330Z","headGen":4,"state":"active", ...}],"next":""}
+```
+
+Pass that entry's `name` and `headGen`, and the incarnation from the holder's start line (`incarnation ID,EPOCH`):
+
+```sh
+sw-block ops chunk snapshot-delete --volume NAME --name SNAP --gen HEADGEN \
+  --status-addr STATUS_ADDR --at ID,EPOCH
+```
+
+The answer is `{"volumeID":"NAME","name":"SNAP","state":"deleted"}` with exit 0. The list then no longer shows the
+snapshot.
+
+The schedule takes no snapshot on a volume that has had no write since it opened. To get one at once (with
+`--chunk-control-endpoint`), ask the schedule for an attempt:
+
+```sh
+curl -s -H 'Content-Type: application/json' \
+  -d '{"volumeID":"NAME","at":"ID,EPOCH"}' http://STATUS_ADDR/chunk/schedule/now
+```
+
+It answers `queued`. That promises no snapshot, so read the list for the result.
+
 ## 6. Delete a volume
 
 A deleted name is never created again. To delete the restored volume `v2`:
@@ -870,7 +903,7 @@ A deleted name is never created again. To delete the restored volume `v2`:
        serving holder still holds the lease. Do steps 1 and 2 first, then run the same command again.
    - The delete removes the volume's data and snapshots. A small tombstone stays (`HEAD`, `VOLUME` and empty
      directories under `/swblock/chunks/v2-<id8>/`). Do not remove it. In v1.1.x a deleted volume's id is not
-     reusable: create the replacement under a new name. Name reuse is planned for v1.2.
+     reusable: create the replacement under a new name. Name reuse is not in v1.2 either: a deleted name stays taken.
    - In v1.1.0, blockmaster keeps the deleted volume's authority record. After step 4, cluster status stays
      `degraded` for it (`observed_replicas_below_desired`), and `ops workspace show --volume v2` answers
      `workspace: volume is being deleted`, and `cluster.check` keeps failing the deleted volume's holder checks
@@ -1308,6 +1341,7 @@ Holder process exits from v1.1.3 also attempt a [last-exit JSON record](holder-e
 | `REPLICATION_FACTOR_MISMATCH` | the CreateVolume RPC's gRPC error detail (`ErrorInfo` reason), for a volume with more than one replica | Its replica count differs from blockmaster's `--expected-slots-per-volume`: one replicated factor per cluster. | Create it with the cluster's replica count. |
 | `RESTORE_SOURCE_NOT_READY` | `ops chunk restore` (JSON `reason`) | The restore's source volume is unknown, or its store is not created yet (not store-ready). | Retry after the source is store-ready. |
 | `RESTORE_REPLICATED_UNSUPPORTED` | `ops chunk restore` (JSON `reason`) | The source or the target has more than one replica: restore supports single-replica volumes only. | Restore from, and into, a single-replica volume. |
+| `bad_request` naming the unexpected arguments (exit 2, from 1.2) | every `ops chunk` command | A word that is not a flag was given. Before 1.2 the flags after such a word were dropped in silence and the command ran without them (for example on the default `--chunk-path`, or a detach without `--frozen`). Now nothing is read or sent. | Remove the word, or quote the value it belongs to. |
 | `deadline_exceeded` (retryable) | verify and others | The window or deadline passed: a verify pass stopped without progress. | Retry. If it repeats, look for a slow filer or a starved disk. |
 | `remote_unavailable` (retryable) | holder calls; from v1.1.1 every `ops chunk` command that contacts a filer or master | Proven unsent failure, or a definite server answer that permits retry: exit 75. A possibly admitted failure is `outcome_unknown`, exit 3 (incomplete verify: 1); a non-retryable typed `remote_unavailable` exits 1. | Restore connectivity. For an unknown answer, replay the original request id or poll/read the original operation; never start another non-idempotent operation. |
 | `internal` | `ops chunk` commands with `--chunk-filer` | v1.1.0 only: also what an unreachable filer gives, and `ops chunk verify` and `ops chunk snapshot-delete` instead answer `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 30-60 s. From v1.1.1 these are `remote_unavailable`. | Check the filer address and that the filer runs, then retry. |
