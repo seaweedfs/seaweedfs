@@ -172,7 +172,7 @@ func (c *bCommand) operationContext() context.Context {
 // run parses args, resolves the refs, opens the catalog and calls do.
 func (c *bCommand) run(args []string, writes bool, refs func() error, do func(context.Context, *chunkstore.BCatalog) (any, error)) int {
 	name := chunkName(c.fs)
-	if err := c.fs.Parse(args); err != nil {
+	if err := parseChunkFlags(c.fs, args); err != nil {
 		return chunkFail(name, c.stdout, c.stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if err := refs(); err != nil {
@@ -324,12 +324,6 @@ func chunkSnapshotDelete(args []string, stdout, stderr io.Writer) int {
 	bindSnapshotDelete(c, &vol, &name, &requestID, &pin, &noWait)
 	var ref chunkstore.VolumeRef
 	return c.run(args, true, func() (err error) {
-		// Flags after a word that is not one (or after --) are not read:
-		// the request they describe is not this one. Refused before any
-		// resolution or dial.
-		if c.fs.NArg() != 0 {
-			return fmt.Errorf("unexpected arguments %q: every flag must come before them", c.fs.Args())
-		}
 		if name == "" {
 			return errors.New("--name is required")
 		}
@@ -389,7 +383,10 @@ func chunkSnapshotDeleteAtHolder(args []string, stdout, stderr io.Writer) int {
 	at := fs.String("at", "", "a named volume only: the incarnation the request is aimed at, <id>,<epoch> as its process's start line prints it (\"incarnation ...\"); the holder refuses any other")
 	addr := fs.String("status-addr", "", "the holder's status address")
 	timeout := fs.Duration("timeout", 30*time.Second, "bound for the request")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *volume == "" || *name == "" || *addr == "" || *gen == 0 || *timeout <= 0 {
+	if err := parseChunkFlags(fs, args); err != nil {
+		return chunkFail("snapshot-delete", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
+	}
+	if *volume == "" || *name == "" || *addr == "" || *gen == 0 || *timeout <= 0 {
 		return chunkFail("snapshot-delete", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume, --name, --gen (>= 1) and --status-addr are required", false)
 	}
 	// A plain POST: the route takes exactly volumeID, name and gen (the
@@ -482,7 +479,7 @@ func chunkRestore(args []string, stdout, stderr io.Writer) int {
 	c.fs.StringVar(&target, "target", "", "new volume name")
 	c.fs.StringVar(&snapshot, "snapshot", "", "source snapshot name")
 	c.fs.StringVar(&requestID, "request-id", "", "stable identity for retries of this restore")
-	if err := c.fs.Parse(args); err != nil {
+	if err := parseChunkFlags(c.fs, args); err != nil {
 		return chunkFail("restore", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if source == "" || target == "" || snapshot == "" || c.master == "" || source == target {
