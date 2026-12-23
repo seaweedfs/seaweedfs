@@ -26,10 +26,11 @@ import (
 func newMergeCmd(limitMB uint64, vols ...*master_pb.VolumeInformationMessage) *commandFsMergeVolumes {
 	c := &commandFsMergeVolumes{
 		volumes:         make(map[needle.VolumeId]*master_pb.VolumeInformationMessage),
+		replicas:        make(map[needle.VolumeId][]vidReplica),
 		volumeSizeLimit: limitMB * 1024 * 1024,
 	}
 	for _, v := range vols {
-		c.volumes[needle.VolumeId(v.Id)] = v
+		c.addReplica("", v)
 	}
 	return c
 }
@@ -699,6 +700,19 @@ func TestCreateMergePlan_ReadonlyCanDeleteSource(t *testing.T) {
 	c = newMergeCmd(250000, tiered, target)
 	if _, err = c.createMergePlan("*", []needle.VolumeId{83}, 87); err == nil || !strings.Contains(err.Error(), "volume 87 is readonly") {
 		t.Fatalf("tiered source: expected readonly error, got %v", err)
+	}
+
+	for _, first := range []*master_pb.VolumeInformationMessage{marked, {Id: 87, Size: 100}} {
+		c = newMergeCmd(250000, first, target)
+		c.addReplica("", &master_pb.VolumeInformationMessage{Id: 87, Size: 100, ReadOnly: true})
+		if _, err = c.createMergePlan("*", []needle.VolumeId{83}, 87); err == nil || !strings.Contains(err.Error(), "volume 87 is readonly") {
+			t.Fatalf("a replica refusing deletes after %v: expected readonly error, got %v", first, err)
+		}
+	}
+	c = newMergeCmd(250000, &master_pb.VolumeInformationMessage{Id: 87, Size: 100}, target)
+	c.addReplica("", marked)
+	if _, err = c.createMergePlan("*", []needle.VolumeId{83}, 87); err != nil {
+		t.Fatalf("writable and marked replicas: %v", err)
 	}
 }
 

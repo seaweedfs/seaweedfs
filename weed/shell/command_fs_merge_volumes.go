@@ -596,20 +596,26 @@ func (c *commandFsMergeVolumes) reloadVolumesInfo(masterClient *wdclient.MasterC
 				for _, node := range rack.DataNodeInfos {
 					for _, disk := range node.DiskInfos {
 						for _, volume := range disk.VolumeInfos {
-							vid := needle.VolumeId(volume.Id)
-							if found := c.volumes[vid]; found == nil {
-								c.volumes[vid] = volume
-							}
-							c.replicas[vid] = append(c.replicas[vid], vidReplica{
-								server:   pb.NewServerAddressFromDataNode(node),
-								readOnly: volume.ReadOnly,
-							})
+							c.addReplica(pb.NewServerAddressFromDataNode(node), volume)
 						}
 					}
 				}
 			}
 		}
 		return nil
+	})
+}
+
+// addReplica records one replica; volumes keeps the first one found.
+func (c *commandFsMergeVolumes) addReplica(server pb.ServerAddress, volume *master_pb.VolumeInformationMessage) {
+	vid := needle.VolumeId(volume.Id)
+	if c.volumes[vid] == nil {
+		c.volumes[vid] = volume
+	}
+	c.replicas[vid] = append(c.replicas[vid], vidReplica{
+		server:    server,
+		readOnly:  volume.ReadOnly,
+		canDelete: volume.ReadOnly && volume.ReadOnlyCanDelete && volume.RemoteStorageName == "",
 	})
 }
 
@@ -631,10 +637,19 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 	return nil
 }
 
-// refusesMerge: a source is only read and has its moved needles deleted, which
-// a readonlyCanDelete mark, such as the one -apply leaves, still allows.
-func refusesMerge(volume *master_pb.VolumeInformationMessage, asSource bool) bool {
-	return volume.GetReadOnly() && !(asSource && volume.GetReadOnlyCanDelete() && volume.GetRemoteStorageName() == "")
+// refusesMerge: a named source is only read and has its moved needles
+// deleted, which a readonlyCanDelete mark, such as the one -apply leaves,
+// still allows, as long as every replica takes those deletes.
+func (c *commandFsMergeVolumes) refusesMerge(vid needle.VolumeId, namedSource bool) bool {
+	if !namedSource {
+		return c.volumes[vid].GetReadOnly()
+	}
+	for _, r := range c.replicas[vid] {
+		if r.readOnly && !r.canDelete {
+			return true
+		}
+	}
+	return false
 }
 
 // mergePlan maps each source volume to candidate targets: a single-target
@@ -760,7 +775,7 @@ func (c *commandFsMergeVolumes) createMergePlan(collection string, toVolumeIds [
 	l := len(volumeIds)
 	for i := 0; i < l; i++ {
 		volume := c.volumes[volumeIds[i]]
-		readOnly := refusesMerge(volume, fromVolumeId != 0 && volumeIds[i] == fromVolumeId)
+		readOnly := c.refusesMerge(volumeIds[i], fromVolumeId != 0 && volumeIds[i] == fromVolumeId)
 		if readOnly || c.getVolumeSize(volume) == 0 || !collectionMatcher.Matches(volume.GetCollection()) {
 
 			if fromVolumeId != 0 && volumeIds[i] == fromVolumeId || slices.Contains(toVolumeIds, volumeIds[i]) {
@@ -828,7 +843,7 @@ func (c *commandFsMergeVolumes) createDirectedMergePlan(collectionMatcher *wildc
 		if err != nil {
 			return nil, err
 		}
-		if refusesMerge(volume, vid == from) {
+		if c.refusesMerge(vid, vid == from) {
 			return nil, fmt.Errorf("volume %d is readonly", vid)
 		}
 		if !collectionMatcher.Matches(volume.GetCollection()) {
