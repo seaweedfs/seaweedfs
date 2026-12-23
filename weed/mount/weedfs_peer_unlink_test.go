@@ -1171,7 +1171,8 @@ func TestAttributeChangeAfterPeerUnlinkReachesSurvivor(t *testing.T) {
 
 // While an attribute change is under way, a peer renames another open file over
 // the path. Its filer's clock is behind, so the event looks older than the
-// answer to the change, which is not for that file. A file another client wrote
+// answer to the change, which is not for that file, nor for the name in the
+// cache. A file another client wrote
 // carries no inode number. When both files are written meanwhile, the change is
 // kept for the next flush of the file it was made to.
 func TestAttributeChangeAnsweredAfterPeerReplacedTheName(t *testing.T) {
@@ -1191,6 +1192,12 @@ func TestAttributeChangeAnsweredAfterPeerReplacedTheName(t *testing.T) {
 			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, wfs.inodeToPath.Lookup("/other", 1, false, false, otherInode, true), other, other.CommitTsNs, 0)
 			t.Cleanup(func() { fh.dirtyPages.Destroy() })
 			fh.RememberPath("/other")
+			wfs.inodeToPath.MarkChildrenCached("/")
+			for _, name := range []string{"tmp", "final", "other"} {
+				if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored(name)), 0); err != nil {
+					t.Fatalf("cache %s: %v", name, err)
+				}
+			}
 			changed.entryVersionSignature.Store(7)
 			replaced := fake.stored("tmp")
 			fake.beforeUpdate = func() {
@@ -1214,6 +1221,9 @@ func TestAttributeChangeAnsweredAfterPeerReplacedTheName(t *testing.T) {
 			}
 			if mode := changed.GetEntry().GetEntry().Attributes.FileMode & 0o777; tc.written && mode != 0o640 {
 				t.Fatalf("the changed file would be stored with mode %o", mode)
+			}
+			if cached, _, err := wfs.metaCache.FindEntry(context.Background(), "/tmp"); err != nil || len(cached.GetChunks()) != 2 || cached.Attr.Mode&0o777 != 0o600 {
+				t.Fatalf("the cache has at /tmp %+v, %v; want the other file", cached, err)
 			}
 		})
 	}
