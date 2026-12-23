@@ -1525,7 +1525,9 @@ func (*GetFilerConfigurationRequest) Descriptor() ([]byte, []int) {
 type GetFilerConfigurationResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Masters       []string               `protobuf:"bytes,1,rep,name=masters,proto3" json:"masters,omitempty"`
+	Signature     int32                  `protobuf:"varint,8,opt,name=signature,proto3" json:"signature,omitempty"` // the id of the filer's store: equal on filers that share it
 	FilerGroup    string                 `protobuf:"bytes,13,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
+	Capabilities  []string               `protobuf:"bytes,17,rep,name=capabilities,proto3" json:"capabilities,omitempty"` // guarantees a caller may require of the filer
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1567,11 +1569,25 @@ func (x *GetFilerConfigurationResponse) GetMasters() []string {
 	return nil
 }
 
+func (x *GetFilerConfigurationResponse) GetSignature() int32 {
+	if x != nil {
+		return x.Signature
+	}
+	return 0
+}
+
 func (x *GetFilerConfigurationResponse) GetFilerGroup() string {
 	if x != nil {
 		return x.FilerGroup
 	}
 	return ""
+}
+
+func (x *GetFilerConfigurationResponse) GetCapabilities() []string {
+	if x != nil {
+		return x.Capabilities
+	}
+	return nil
 }
 
 type WriteCondition_Clause struct {
@@ -1765,11 +1781,13 @@ const file_filer_subset_proto_rawDesc = "" +
 	"\x11LocationsMapEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12)\n" +
 	"\x05value\x18\x02 \x01(\v2\x13.filer_pb.LocationsR\x05value:\x028\x01\"\x1e\n" +
-	"\x1cGetFilerConfigurationRequest\"Z\n" +
+	"\x1cGetFilerConfigurationRequest\"\x9c\x01\n" +
 	"\x1dGetFilerConfigurationResponse\x12\x18\n" +
-	"\amasters\x18\x01 \x03(\tR\amasters\x12\x1f\n" +
+	"\amasters\x18\x01 \x03(\tR\amasters\x12\x1c\n" +
+	"\tsignature\x18\b \x01(\x05R\tsignature\x12\x1f\n" +
 	"\vfiler_group\x18\r \x01(\tR\n" +
-	"filerGroup*\xb4\x01\n" +
+	"filerGroup\x12\"\n" +
+	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities*\xb4\x01\n" +
 	"\n" +
 	"FilerError\x12\x06\n" +
 	"\x02OK\x10\x00\x12\x17\n" +

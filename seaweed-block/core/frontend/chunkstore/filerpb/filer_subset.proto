@@ -194,5 +194,7 @@ message GetFilerConfigurationRequest {
 // Only the fields the single-filer startup check reads.
 message GetFilerConfigurationResponse {
     repeated string masters = 1;
+    int32 signature = 8; // the id of the filer's store: equal on filers that share it
     string filer_group = 13;
+    repeated string capabilities = 17; // guarantees a caller may require of the filer
 }

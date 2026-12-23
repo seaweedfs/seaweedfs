@@ -42,7 +42,8 @@ func TestCheckSingleFilerOverTLS(t *testing.T) {
 		_, port, _ := net.SplitHostPort(lis.Addr().String())
 		return port
 	}
-	f := &configFiler{group: "g1"}
+	f := onStore(7)
+	f.group = "g1"
 	filerPort := serve(func(s *grpc.Server) { filerpb.RegisterSeaweedFilerServer(s, f) })
 	m := &nodesMaster{filers: []string{"127.0.0.1:8888." + filerPort}}
 	master := "127.0.0.1:9333." + serve(func(s *grpc.Server) { masterpb.RegisterSeaweedServer(s, m) })
@@ -65,6 +66,14 @@ func TestCheckSingleFilerOverTLS(t *testing.T) {
 	if m.callCount() == 0 {
 		t.Fatal("the master's filer list was not read")
 	}
+	second := onStore(7)
+	port := serve(func(s *grpc.Server) { filerpb.RegisterSeaweedFilerServer(s, second) })
+	m.mu.Lock()
+	m.filers = append(m.filers, "127.0.0.1:8888."+port)
+	m.mu.Unlock()
+	if err := c.CheckSingleFiler(context.Background()); err != nil || second.calls == 0 {
+		t.Fatalf("census of two filers over TLS: %v after %d calls to the second", err, second.calls)
+	}
 	if _, err := DialSWFS(SWFSConfig{FilerGRPC: filer, TLS: link.TLSFiles{Cert: cliCert, Key: cliKey}}); err == nil {
 		t.Fatal("a certificate and key without a CA were accepted")
 	}
@@ -74,6 +83,16 @@ func TestCheckSingleFilerOverTLS(t *testing.T) {
 // the census answers not_authorized at once instead of retrying the whole
 // window and reporting the masters as unavailable.
 func TestCheckSingleFilerRefusesAMasterFromAnotherCA(t *testing.T) {
+	refusesAServerFromAnotherCA(t, "master")
+}
+
+// So is another filer of the group.
+func TestCheckSingleFilerRefusesAListedFilerFromAnotherCA(t *testing.T) {
+	refusesAServerFromAnotherCA(t, "filer")
+}
+
+func refusesAServerFromAnotherCA(t *testing.T, role string) {
+	t.Helper()
 	shortBounds(t)
 	singleFilerWait, singleFilerAttempt = 10*time.Second, 2*time.Second
 	ca := authtest.NewCA(t, "seaweedfs-ca")
@@ -83,7 +102,13 @@ func TestCheckSingleFilerRefusesAMasterFromAnotherCA(t *testing.T) {
 	cliCert, cliKey := ca.Issue(t, "sw-block", time.Now().Add(time.Hour)).WriteFiles(t, dir, "client")
 	other := authtest.NewCA(t, "other-ca")
 	odir := t.TempDir()
-	otherCert, otherKey := other.Issue(t, "master", time.Now().Add(time.Hour)).WriteFiles(t, odir, "master")
+	otherCert, otherKey := other.Issue(t, role, time.Now().Add(time.Hour)).WriteFiles(t, odir, role)
+	files := func(of string) link.TLSFiles {
+		if of == role {
+			return link.TLSFiles{Cert: otherCert, Key: otherKey, CA: caPath}
+		}
+		return link.TLSFiles{Cert: srvCert, Key: srvKey, CA: caPath}
+	}
 	serve := func(files link.TLSFiles, register func(*grpc.Server)) string {
 		creds, err := link.ServerCredentials(files)
 		if err != nil {
@@ -100,10 +125,12 @@ func TestCheckSingleFilerRefusesAMasterFromAnotherCA(t *testing.T) {
 		_, port, _ := net.SplitHostPort(lis.Addr().String())
 		return port
 	}
-	f := &configFiler{group: "g1"}
-	filerPort := serve(link.TLSFiles{Cert: srvCert, Key: srvKey, CA: caPath}, func(s *grpc.Server) { filerpb.RegisterSeaweedFilerServer(s, f) })
-	m := &nodesMaster{filers: []string{"127.0.0.1:8888." + filerPort}}
-	master := "127.0.0.1:9333." + serve(link.TLSFiles{Cert: otherCert, Key: otherKey, CA: caPath}, func(s *grpc.Server) { masterpb.RegisterSeaweedServer(s, m) })
+	f := onStore(7)
+	f.group = "g1"
+	filerPort := serve(files("configured filer"), func(s *grpc.Server) { filerpb.RegisterSeaweedFilerServer(s, f) })
+	listedPort := serve(files("filer"), func(s *grpc.Server) { filerpb.RegisterSeaweedFilerServer(s, onStore(7)) })
+	m := &nodesMaster{filers: []string{"127.0.0.1:8888." + filerPort, "127.0.0.1:8888." + listedPort}}
+	master := "127.0.0.1:9333." + serve(files("master"), func(s *grpc.Server) { masterpb.RegisterSeaweedServer(s, m) })
 	m.mu.Lock()
 	m.leader = master
 	m.mu.Unlock()

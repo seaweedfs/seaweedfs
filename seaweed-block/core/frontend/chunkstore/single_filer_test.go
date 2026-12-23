@@ -23,27 +23,33 @@ import (
 
 type configFiler struct {
 	filerpb.UnimplementedSeaweedFilerServer
-	mu      sync.Mutex
-	masters []string
-	group   string
-	err     error
+	mu           sync.Mutex
+	masters      []string
+	group        string
+	signature    int32
+	capabilities []string
+	err          error
+	errN         int // only the first errN calls answer err (0: every call)
+	calls        int
 }
 
 func (f *configFiler) GetFilerConfiguration(context.Context, *filerpb.GetFilerConfigurationRequest) (*filerpb.GetFilerConfigurationResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.err != nil {
+	f.calls++
+	if f.err != nil && (f.errN == 0 || f.calls <= f.errN) {
 		return nil, f.err
 	}
-	return &filerpb.GetFilerConfigurationResponse{Masters: f.masters, FilerGroup: f.group}, nil
+	return &filerpb.GetFilerConfigurationResponse{Masters: f.masters, FilerGroup: f.group, Signature: f.signature, Capabilities: f.capabilities}, nil
 }
 
 type nodesMaster struct {
 	masterpb.UnimplementedSeaweedServer
 	mu     sync.Mutex
 	filers []string
-	emptyN int  // the first emptyN calls list no filer (not registered yet)
-	stall  bool // never answers (until the caller's deadline)
+	emptyN int      // the first emptyN calls list only others (the target is not registered yet)
+	others []string // nil: no filer
+	stall  bool     // never answers (until the caller's deadline)
 	// early, with stall: answers DeadlineExceeded this long BEFORE its own
 	// deadline, as a gRPC server whose deadline (from the client's
 	// grpc-timeout) runs out ahead of the client's context does.
@@ -97,7 +103,7 @@ func (m *nodesMaster) ListClusterNodes(ctx context.Context, r *masterpb.ListClus
 	}
 	resp := &masterpb.ListClusterNodesResponse{}
 	if calls <= m.emptyN {
-		return resp, nil
+		filers = m.others
 	}
 	for _, a := range filers {
 		resp.ClusterNodes = append(resp.ClusterNodes, &masterpb.ListClusterNodesResponse_ClusterNode{Address: a})
@@ -340,6 +346,116 @@ func TestCheckSingleFilerRefusesAnotherOrSeveralFilers(t *testing.T) {
 	ms[0].leader = leader
 	ms[0].mu.Unlock()
 	refusedAtOnce(t, "second master is the leader and lists two", c, "10.0.0.2:8888")
+}
+
+// onStore is a filer whose store, named by id, checks conditional writes.
+func onStore(id int32) *configFiler {
+	return &configFiler{signature: id, capabilities: []string{"append-conditions", "store-checks-conditions"}}
+}
+
+// filerGroup serves the filers, which one master lists as one group. It
+// returns a client of the first, the filers' listed addresses and the master.
+func filerGroup(t *testing.T, filers ...*configFiler) (c *SWFS, listed []string, m *nodesMaster) {
+	t.Helper()
+	m = &nodesMaster{}
+	masters := []string{startMaster(t, m)}
+	for _, f := range filers {
+		f.masters, f.group = masters, "g1"
+		cl, addr := startConfigFiler(t, f)
+		if c == nil {
+			c = cl
+		}
+		listed = append(listed, addr)
+	}
+	m.mu.Lock()
+	m.filers = slices.Clone(listed)
+	m.mu.Unlock()
+	return c, listed, m
+}
+
+// Several filers stand in for one when each of them reports the same store
+// and that this store checks conditional writes. A listed filer that does not
+// answer yet is asked again, and a configured one that is not listed yet, as
+// after a restart, is waited for.
+func TestCheckSingleFilerPassesSeveralFilersOnOneStore(t *testing.T) {
+	shortBounds(t)
+	c, _, _ := filerGroup(t, onStore(7), onStore(7), onStore(7))
+	if err := c.CheckSingleFiler(context.Background()); err != nil {
+		t.Fatalf("three filers on one store: %v", err)
+	}
+	starting := onStore(7)
+	starting.err, starting.errN = status.Error(codes.Unavailable, "starting"), 3
+	c, _, _ = filerGroup(t, onStore(7), starting)
+	if err := c.CheckSingleFiler(context.Background()); err != nil || starting.calls != 4 {
+		t.Fatalf("a filer that answers in the 4th round: %v after %d calls; want a pass", err, starting.calls)
+	}
+	for others := 1; others <= 2; others++ {
+		c, listed, m := filerGroup(t, onStore(7), onStore(7), onStore(7))
+		m.mu.Lock()
+		m.emptyN, m.others = 3, listed[1:1+others]
+		m.mu.Unlock()
+		if err := c.CheckSingleFiler(context.Background()); err != nil || m.callCount() != 4 {
+			t.Fatalf("target registered on the 4th round, %d others before: %v after %d calls; want a pass", others, err, m.callCount())
+		}
+	}
+}
+
+// Every listed filer has to answer for itself: one that reports another store,
+// or no store that checks conditional writes (another kind of store, or an
+// older filer), refuses the group at once whichever filer is configured, also
+// while that one is not listed. A filer that does not answer, or a configured
+// one that never gets listed, refuses the group at the bound, by name.
+func TestCheckSingleFilerRefusesSeveralFilersWithoutOneStore(t *testing.T) {
+	shortBounds(t)
+	other := &configFiler{signature: 7, capabilities: []string{"append-conditions"}}
+	c, _, _ := filerGroup(t, other, onStore(7))
+	refusedAtOnce(t, "the configured filer reports no such store", c, c.cfg.FilerGRPC+" does not report such a store")
+
+	reports := func(listed, what string) string {
+		addr, err := grpcAddress(listed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return addr + what
+	}
+	c, listed, _ := filerGroup(t, onStore(7), onStore(7), &configFiler{signature: 7})
+	refusedAtOnce(t, "the last filer reports no such store", c, reports(listed[2], " does not report such a store"))
+	c, listed, _ = filerGroup(t, onStore(7), onStore(7), onStore(8))
+	refusedAtOnce(t, "the last filer is on another store", c, reports(listed[2], " is on another store (id 8) than "+c.cfg.FilerGRPC+" (id 7)"))
+
+	c, listed, m := filerGroup(t, onStore(7), onStore(8))
+	m.mu.Lock()
+	m.filers = m.filers[1:]
+	m.mu.Unlock()
+	refusedAtOnce(t, "only a filer on another store is listed", c, reports(listed[1], " is on another store (id 8) than "+c.cfg.FilerGRPC+" (id 7)"))
+	c, _, m = filerGroup(t, onStore(7), onStore(7))
+	m.mu.Lock()
+	m.filers = append(m.filers, "f3:8888.notaport")
+	m.mu.Unlock()
+	refusedAtOnce(t, "a listed address does not parse", c, "f3:8888.notaport")
+
+	c, _, m = filerGroup(t, onStore(7), onStore(7))
+	down := deadAddress(t)
+	m.mu.Lock()
+	m.filers = append(m.filers, down)
+	m.mu.Unlock()
+	refusedAtBound(t, "a listed filer is down", c)
+	if err := c.CheckSingleFiler(context.Background()); !strings.Contains(err.Error(), "filer "+reports(down, ":")) {
+		t.Fatalf("a listed filer is down: %v; want a refusal naming it", err)
+	}
+	c, listed, m = filerGroup(t, onStore(7), onStore(8))
+	m.mu.Lock()
+	m.filers = []string{listed[0], down, listed[1]}
+	m.mu.Unlock()
+	refusedAtOnce(t, "a filer that is down is listed before one on another store", c, reports(listed[1], " is on another store"))
+	c, listed, m = filerGroup(t, onStore(7), onStore(7))
+	m.mu.Lock()
+	m.filers = m.filers[1:]
+	m.mu.Unlock()
+	refusedAtBound(t, "the configured filer is not listed", c)
+	if err := c.CheckSingleFiler(context.Background()); !strings.Contains(err.Error(), "["+listed[1]+`] in group "g1", not `+c.cfg.FilerGRPC+" yet") {
+		t.Fatalf("the configured filer is not listed: %v; want a refusal naming it", err)
+	}
 }
 
 // Distinct scoped IPv6 addresses are different filers; the zone counts, and
