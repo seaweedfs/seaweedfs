@@ -183,6 +183,7 @@ func TestFileStoreDummyBcryptCompare(t *testing.T) {
 		{Username: "bob", Password: "plain"},
 		{Username: "keyonly"},
 		{Username: "broken", Password: string(low[:59])},
+		{Username: "badsalt", Password: "$2a$06$" + strings.Repeat("!", 53)},
 	}
 	mixed := newTestStore(append([]*User{
 		{Username: "alice", Password: string(low)},
@@ -201,6 +202,7 @@ func TestFileStoreDummyBcryptCompare(t *testing.T) {
 		{"key-only user", "keyonly", "wrong", mixed, false, true},
 		{"plaintext user, wrong password", "bob", "wrong", mixed, false, true},
 		{"malformed hash", "broken", "hunter2", mixed, false, true},
+		{"malformed salt", "badsalt", "hunter2", mixed, false, true},
 		{"bcrypt user, wrong password", "alice", "wrong", mixed, false, false},
 		{"bcrypt user, right password", "alice", "hunter2", mixed, true, false},
 		{"plaintext user, right password", "bob", "plain", mixed, true, false},
@@ -216,6 +218,45 @@ func TestFileStoreDummyBcryptCompare(t *testing.T) {
 		}
 		if !c.wantDummy && len(costs) != 0 {
 			t.Errorf("%s: dummy ran at %v, want none", c.name, costs)
+		}
+	}
+}
+
+func TestBcryptCost(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("hunter2"), 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := string(hash)
+	for _, c := range []struct {
+		name, stored string
+		want         int
+	}{
+		{"valid", valid, 5},
+		{"valid $2y$", "$2y$" + valid[4:], 5},
+		{"plaintext", "plain", 0},
+		{"empty", "", 0},
+		{"truncated", valid[:59], 0},
+		{"trailing newline", valid + "\n", 0},
+		{"cost out of range", "$2a$99$" + valid[7:], 0},
+		{"bad separator after cost", valid[:6] + "X" + valid[7:], 0},
+		{"signed cost", "$2a$+5$" + valid[7:], 0},
+		{"bad character first in salt", valid[:7] + "!" + valid[8:], 0},
+		{"bad character inside salt", valid[:15] + "!" + valid[16:], 0},
+		{"newline inside salt", valid[:15] + "\n" + valid[16:], 0},
+		{"bad character inside digest", valid[:40] + "!" + valid[41:], 0},
+	} {
+		if got := bcryptCost(c.stored); got != c.want {
+			t.Errorf("%s: bcryptCost = %d, want %d", c.name, got, c.want)
+		}
+		if got := CheckPassword(c.stored, []byte("hunter2")); got != (c.want > 0) {
+			t.Errorf("%s: CheckPassword = %v, want %v", c.name, got, c.want > 0)
+		}
+	}
+	// a broken dummy hash would fail at once and give the timing away
+	for _, cost := range []int{4, 10, 31} {
+		if got := bcryptCost(dummyBcryptHash(cost)); got != cost {
+			t.Errorf("bcryptCost(dummyBcryptHash(%d)) = %d", cost, got)
 		}
 	}
 }
