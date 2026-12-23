@@ -371,14 +371,16 @@ func TestBlock12NamedAttack_SecondProcessAndSecondHostOverALiveRecord(t *testing
 // shortest the process accepts; no test build with a shorter floor exists)
 // and no master: after a guest write, with NO cut command and no schedule,
 // the record shows a COMMITTED cut past the write within the interval plus
-// a margin. The seconds from the write are printed. (The attach's own first
-// cut has already been committed when the guest writes: this is the timer's.)
+// a margin. The seconds from the write are printed. (A first guest write and
+// an explicit cut commit the first cut before the measured write: the quiet
+// opening writes no record until a guest write; the measured cut is the timer's.)
 func TestBlock12Named_TheTimerCutsWithNoMaster(t *testing.T) {
 	const interval, margin = 5 * time.Minute, 90 * time.Second
 	p := newNamedProc(t)
 	a := p.own()
 	vol := p.h.start(t, "named-timer", p.h.volume, p.args("s1", p.base, a, "--chunk-capture-interval", "5m")...)
 	c := p.serve(t, vol, a.nvme)
+	guestWriteAndCut(t, p, vol, c, a.status, 22)
 	var attached layout.Head
 	poll(t, 60*time.Second, "the attach's own first cut never appeared in the record", func() bool {
 		attached = p.record(t)

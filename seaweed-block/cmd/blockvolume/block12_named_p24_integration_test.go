@@ -180,6 +180,18 @@ const (
 	namedP24TriggerBlocks = 2 * namedP24TriggerBytes / 4096
 )
 
+// guestWriteAndCut makes one guest write and one explicit cut: a named
+// volume's quiet opening writes no record before a guest write, so a row
+// that needs a committed cut makes the first itself.
+func guestWriteAndCut(t *testing.T, p *namedProc, vol *daemon, c *nvmeInitiator, status string, lba uint64) {
+	t.Helper()
+	c.write(t, lba, bytes.Repeat([]byte("first-guest-wr!!"), 4096/16))
+	c.flush(t)
+	if out, errOut, code := p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", status, "--at", startIncarnation(t, vol), "--timeout", "60s"); code != 0 {
+		t.Fatalf("the explicit first cut: exit %d: %s %s", code, out, errOut)
+	}
+}
+
 // firstCommitted waits for the named volume's first committed cut.
 func firstCommitted(t *testing.T, p *namedProc) layout.Head {
 	t.Helper()
@@ -210,6 +222,7 @@ func TestBlock12Named_P24_StoreAwayPastTheTimer(t *testing.T) {
 	vol := p.h.start(t, "named-p24", p.h.volume, p.args("s1", p.base, a, "--chunk-capture-interval", "5m")...)
 	pid := vol.proc.Pid
 	c := p.serve(t, vol, a.nvme)
+	guestWriteAndCut(t, p, vol, c, a.status, 1)
 	committed := firstCommitted(t, p)
 	acked := map[uint64][]byte{}
 	base := guestPhase(t, c, "p24-base", 64, 20*time.Second, 100*time.Millisecond, acked)
@@ -283,6 +296,7 @@ func TestBlock12Named_P24_HeldCutControl(t *testing.T) {
 	a := p.own()
 	vol := p.h.start(t, "named-p24-held", p.h.volume, p.args("s1", p.base, a, "--chunk-capture-interval", "5m", "--chunk-cut-distance-bytes", strconv.Itoa(namedP24TriggerBytes))...)
 	c := p.serve(t, vol, a.nvme)
+	guestWriteAndCut(t, p, vol, c, a.status, 1)
 	firstCommitted(t, p)
 	acked := map[uint64][]byte{}
 	base := guestPhase(t, c, "p24-base", 64, 20*time.Second, 100*time.Millisecond, acked)

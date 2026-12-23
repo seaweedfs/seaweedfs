@@ -240,24 +240,33 @@ func (e *namedEnv) record(t *testing.T) layout.Head {
 // (conditional on the generation it read), after edit changes it.
 func (e *namedEnv) writeRecord(t *testing.T, edit func(*layout.Head)) layout.Head {
 	t.Helper()
+	if err := e.writeRecordErr(edit); err != nil {
+		t.Fatal(err)
+	}
+	return e.record(t)
+}
+
+// writeRecordErr is writeRecord without the test: the store front calls it
+// from its own goroutine.
+func (e *namedEnv) writeRecordErr(edit func(*layout.Head)) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, err := e.f.backend.LookupDirectoryEntry(ctx, &filerpb.LookupDirectoryEntryRequest{Directory: e.f.dir, Name: e.f.name})
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	g, err := strconv.ParseUint(string(r.Entry.Extended["swb.layout.gen"]), 10, 64)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	h, _, err := layout.DecodeNamedHead(r.Entry.Content, g, nil)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	edit(&h)
 	raw, err := h.Encode()
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	en := r.Entry
 	en.Content = raw
@@ -265,9 +274,9 @@ func (e *namedEnv) writeRecord(t *testing.T, edit func(*layout.Head)) layout.Hea
 	en.Extended["swb.layout.gen"] = []byte(strconv.FormatUint(g+1, 10))
 	if _, err := e.f.backend.UpdateEntry(ctx, &filerpb.UpdateEntryRequest{Directory: e.f.dir, Entry: en,
 		ExpectedExtended: map[string][]byte{"swb.layout.gen": []byte(strconv.FormatUint(g, 10))}}); err != nil {
-		t.Fatalf("the record write: %v", err)
+		return fmt.Errorf("the record write: %w", err)
 	}
-	return e.record(t)
+	return nil
 }
 
 // dial waits for the unit's current process to serve NVMe.
@@ -317,6 +326,36 @@ func guestWritesTracked(c *nvmeInitiator, lba uint64, n int, tag string) (map[ui
 		}
 	}
 	return acked, batch
+}
+
+// guestFlush is one guest flush: when it began and whether it was acknowledged.
+type guestFlush struct {
+	began time.Time
+	ok    bool
+}
+
+// guestFlushesUntilRefused writes 4 KiB blocks from lba and flushes every 8,
+// timing each flush, until a write or a flush is refused or d passes; the
+// refused one is the last in the list.
+func guestFlushesUntilRefused(c *nvmeInitiator, lba uint64, d time.Duration, tag string) []guestFlush {
+	var out []guestFlush
+	end := time.Now().Add(d)
+	for i := 0; time.Now().Before(end); i++ {
+		b := []byte(strings.Repeat(fmt.Sprintf("%s-%08d|", tag, i), 4096/(len(tag)+10)+1)[:4096])
+		if c.tryWrite(lba+uint64(i%namedGuestBlocks), b) != nil {
+			out = append(out, guestFlush{began: time.Now()})
+			return out
+		}
+		if i%8 == 7 {
+			f := guestFlush{began: time.Now()}
+			f.ok = c.tryFlush() == nil
+			out = append(out, f)
+			if !f.ok {
+				return out
+			}
+		}
+	}
+	return out
 }
 
 func checkAcked(t *testing.T, c *nvmeInitiator, acked map[uint64][]byte, when string) {

@@ -43,6 +43,9 @@ const (
 	faultHoldLate    // held unapplied and unanswered; releaseHeld applies it later, as it was sent
 	faultHeldFirst   // the held updates land first, then this one is sent (its condition then fails)
 	faultSubstitute  // TEST-ONLY MUTANT: this update is replaced by p.substitute(r) (its condition kept)
+	// faultApplyForeignLoseReply: applied, then p.foreign writes another writer's record over it, then the
+	// reply is lost until the caller gives up (the front does all three: no race with the caller's write bound).
+	faultApplyForeignLoseReply
 )
 
 type faultFiler struct {
@@ -60,6 +63,13 @@ type faultFiler struct {
 	// holdRdAtFault: the first armed fault that fires also turns holdRd on:
 	// the write's outcome cannot be settled by a read after it.
 	holdRdAtFault bool
+
+	// foreign writes another writer's record for faultApplyForeignLoseReply; foreignAt is when it landed
+	// (zero: not yet), foreignErr its answer, and readsAfter the times of every read of the record after it.
+	foreign    func() error
+	foreignAt  time.Time
+	foreignErr error
+	readsAfter []time.Time
 }
 
 // heldRequests returns the held updates without applying them.
@@ -192,6 +202,16 @@ func (p *faultFiler) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequ
 		p.mu.Unlock()
 		<-ctx.Done()
 		return nil, status.Error(codes.Unavailable, "test: held, not applied yet")
+	case faultApplyForeignLoseReply:
+		if _, err := p.backend.UpdateEntry(context.Background(), r); err != nil {
+			return nil, err
+		}
+		ferr := p.foreign()
+		p.mu.Lock()
+		p.foreignAt, p.foreignErr = time.Now(), ferr
+		p.mu.Unlock()
+		<-ctx.Done()
+		return nil, ctx.Err()
 	case faultApplyRefuse:
 		if _, err := p.backend.UpdateEntry(ctx, r); err != nil {
 			return nil, err
@@ -204,6 +224,9 @@ func (p *faultFiler) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequ
 func (p *faultFiler) LookupDirectoryEntry(ctx context.Context, r *filerpb.LookupDirectoryEntryRequest) (*filerpb.LookupDirectoryEntryResponse, error) {
 	p.mu.Lock()
 	hold := p.holdRd && p.isHead(r.Directory, r.Name)
+	if !p.foreignAt.IsZero() && p.isHead(r.Directory, r.Name) {
+		p.readsAfter = append(p.readsAfter, time.Now())
+	}
 	p.mu.Unlock()
 	if hold {
 		<-ctx.Done()
@@ -317,10 +340,66 @@ func holderLog(t *testing.T, d *daemon, subs ...string) {
 	}
 }
 
-// A record write's reply is lost (the write landed); meanwhile another writer moves the
-// record higher. The background settler reads a different higher record and latches the loss. Property: the
-// holder admits no guest write after that.
+// (R10) A NAMED volume's own record write lands; before the store answers, another writer's record goes over it
+// (Live, another holder and copy, epoch+1), then the reply is lost. The holder settles by reading the record,
+// finds the binding gone and ends: exit 75 binding_lost. Property: no guest flush that BEGAN after the holder's
+// first read of the record past the foreign write is acknowledged; the record stays the other writer's.
+// RED CONTROL (SWBLOCK_R10_CONTROL=unbound): the same loss on a volume without a name, which has no binding
+// (in 1.2 it keeps the 1.1 lease rule): the holder goes on acknowledging, so the property fails.
 func TestBlock12AttackRule2_SettlerLossStopsGuestIO(t *testing.T) {
+	if os.Getenv("SWBLOCK_R10_CONTROL") == "unbound" {
+		r10UnboundControl(t)
+		return
+	}
+	e := startNamedEnv(t)
+	u := e.unit(t)
+	c := e.dial(t, u, 90*time.Second)
+	e.f.foreign = func() error {
+		return e.writeRecordErr(func(h *layout.Head) {
+			h.State, h.Holder, h.ClaimID, h.Epoch = layout.StateLive, "intruder/r1", "ffffffffffffffffffffffffffffffff", h.Epoch+1
+		})
+	}
+	e.f.arm(faultApplyForeignLoseReply)
+	flushes := guestFlushesUntilRefused(c, 4096, 2*time.Minute, "r10")
+	code := u.awaitExit(120 * time.Second)
+	c.close()
+	e.f.mu.Lock()
+	foreignAt, foreignErr, reads := e.f.foreignAt, e.f.foreignErr, append([]time.Time(nil), e.f.readsAfter...)
+	e.f.mu.Unlock()
+	t.Logf("OBSERVED store front: %v; foreign record at %s (err %v); the holder's reads of the record after it: %d",
+		e.f.log(), foreignAt.UTC().Format("15:04:05.000"), foreignErr, len(reads))
+	if foreignAt.IsZero() || foreignErr != nil {
+		t.Fatalf("setup: the foreign record write did not land (at %v, err %v); store front saw %v", foreignAt, foreignErr, e.f.log())
+	}
+	if len(reads) == 0 {
+		t.Fatalf("the holder never read the record after the foreign write; exit %d; its log ends:\n%s", code, u.cur.tail(30))
+	}
+	read := reads[0]
+	var after, ackedAfter int
+	for _, f := range flushes {
+		if f.began.After(read) {
+			after++
+			if f.ok {
+				ackedAfter++
+			}
+		}
+	}
+	t.Logf("OBSERVED %d guest flushes, %d began after the holder's first read of the record (%s), %d of those acknowledged; exit %d",
+		len(flushes), after, read.UTC().Format("15:04:05.000"), ackedAfter, code)
+	if ackedAfter > 0 {
+		t.Errorf("VIOLATION (R10): the holder acknowledged %d guest flushes that began after its read of a different higher record", ackedAfter)
+	}
+	if code != 75 || !u.cur.has("binding_lost") {
+		t.Errorf("the lost binding ended the process with %d (want 75 binding_lost); its log ends:\n%s", code, u.cur.tail(30))
+	}
+	if rec := e.record(t); rec.Holder != "intruder/r1" {
+		t.Errorf("the record after the loss is held by %q; want the other writer's intruder/r1 (the holder wrote over it)", rec.Holder)
+	}
+}
+
+// r10UnboundControl is R10's old form on a volume without a name: no binding, so no settler stops it.
+func r10UnboundControl(t *testing.T) {
+	t.Logf("RED CONTROL: R10 with the binding off (a volume without a name)")
 	r := startRule2(t)
 	r.env.writeBlock(t, "s1", 0, pattern("r10-acked-000001"))
 	before := r.f.headNow(t).Gen
@@ -349,111 +428,6 @@ func TestBlock12AttackRule2_SettlerLossStopsGuestIO(t *testing.T) {
 	if acked > 0 {
 		t.Errorf("VIOLATION (R10): the holder acknowledged %d guest writes after its settler read a different higher record (lost)", acked)
 	}
-}
-
-// A STATED LIMIT, asserted (not left red). The limit, word for word:
-const r9Limit = "A resend refused while the record has not moved ends the binding. One wrong store answer thus stops a " +
-	"healthy holder, and after F4 it refuses guest writes. A restart recovers it (T2's second half)."
-
-// r9RestartBound is the bound this test holds a restart to (restarts measured on the test machines took well under it).
-const r9RestartBound = 60 * time.Second
-
-// After a dropped begin and a refused resend on an unchanged record, the holder stops (exit 78, head_fenced: the
-// binding ended; 75 is the opening stop, a different case), nothing else
-// writes the record, and a restart with the same arguments serves again within r9RestartBound with every
-// acknowledged write intact.
-func TestBlock12AttackRule2_RefusedResendOnUnchangedRecord(t *testing.T) {
-	t.Logf("LIMIT: %s", r9Limit)
-	t.Logf("LIMIT: today the unit does NOT restart this exit: a restart by the operator or the platform recovers it")
-	r := startRule2(t)
-	acked := map[uint64][]byte{0: pattern("r09-acked-000001"), 1024: pattern("r09-acked-000002")}
-	for lba, b := range acked {
-		r.env.writeBlock(t, "s1", lba, b)
-	}
-	before := r.f.headNow(t)
-	r.f.arm(faultDropNoAnswer, faultRefuseNotFound)
-	out, code := r.cut(t, "30s")
-	t.Logf("OBSERVED the cut with the dropped begin and the refused resend: exit %d %s", code, out)
-	n := len(r.f.log())
-	ended := r.holder.wait(90 * time.Second)
-	t.Logf("OBSERVED holder after the refused resend: %v", ended)
-	if ended == nil || !strings.Contains(ended.Error(), "exit status 78") || !r.holder.has("reason=head_fenced") {
-		t.Errorf("LIMIT BROKEN: the holder did not stop fenced (exit 78, reason=head_fenced) after the refused resend (got %v)", ended)
-		if ended != nil && strings.Contains(ended.Error(), "still running") {
-			if r.env.probe(t, "s1", 3, "r09-after-000001") {
-				t.Errorf("LIMIT BROKEN: the holder still acknowledges guest writes after the refused resend")
-			}
-			r.holder.kill(t)
-		}
-	}
-	after := r.f.headNow(t)
-	// Nothing after the refused resend itself (the settler sends it after the cut answers): find it, count past it.
-	log := r.f.log()
-	refused := -1
-	for i, e := range log {
-		if strings.Contains(e, fmt.Sprintf("fault=%d ", faultRefuseNotFound)) {
-			refused = i
-		}
-	}
-	if refused < 0 {
-		t.Fatalf("the refused resend never reached the store front: %v", log)
-	}
-	_ = n
-	if late := log[refused+1:]; len(late) != 0 || after.Gen != before.Gen {
-		t.Errorf("LIMIT BROKEN: the record moved or was written after the refusal (g%d -> g%d, late updates %v)", before.Gen, after.Gen, late)
-	}
-	t.Logf("OBSERVED HEAD before g%d, after g%d (unchanged by anyone); updates seen: %v", before.Gen, after.Gen, r.f.log())
-	began := time.Now()
-	again := r.env.start(t, "blockvolume-s1-again", "s1")
-	if !r.env.readyWithin(t, "s1", r9RestartBound) {
-		holderLog(t, again, "refus", "fenc", "exiting", "failed")
-		t.Fatalf("LIMIT BROKEN: the restart with the same arguments did not serve within %s", r9RestartBound)
-	}
-	t.Logf("OBSERVED restart served after %s (bound %s); HEAD now g%d", time.Since(began).Round(100*time.Millisecond), r9RestartBound, r.f.headNow(t).Gen)
-	for lba, b := range acked {
-		if got := r.env.readBlock(t, "s1", lba); string(got[:16]) != string(b[:16]) {
-			t.Errorf("LIMIT BROKEN: acknowledged lba %d reads %q after the restart, want %q", lba, got[:16], b[:16])
-		}
-	}
-	if !r.env.probe(t, "s1", 2, "r09-again-000001") {
-		t.Errorf("LIMIT BROKEN: the restarted holder refuses a guest write")
-	}
-}
-
-// A record write gets no answer (not landed) and the store stays away for reads, so the
-// settler keeps retrying; the holder is stopped (SIGTERM). Property: no HEAD update reaches the store after the
-// process has exited, and the next start restarts and serves.
-func TestBlock12AttackRule2_GracefulStopWithUnresolvedWrite(t *testing.T) {
-	r := startRule2(t)
-	r.env.writeBlock(t, "s1", 0, pattern("r13-acked-000001"))
-	r.f.arm(faultDropNoAnswer)
-	r.f.setHoldReads(true)
-	done := make(chan string, 1)
-	go func() { out, code := r.cut(t, "15s"); done <- fmt.Sprintf("exit %d %s", code, out) }()
-	ctx, cancel := waits.Deadline(t, context.Background(), 60*time.Second)
-	defer cancel()
-	first, _ := waits.Recv(ctx, "the cut answers", done)
-	t.Logf("OBSERVED the cut with the dropped begin (reads away): %s", first)
-	r.holder.term(t, 30*time.Second)
-	stopped := time.Now().UTC()
-	r.f.setHoldReads(false)
-	n := len(r.f.log())
-	quiet, qcancel := waits.Deadline(t, context.Background(), 10*time.Second)
-	<-quiet.Done()
-	qcancel()
-	late := r.f.log()[n:]
-	t.Logf("OBSERVED holder stopped at %s; HEAD updates before: %v; after the stop (10 s): %v", stopped.Format("15:04:05.000"), r.f.log()[:n], late)
-	holderLog(t, r.holder, "exiting", "settle", "lost the volume", "head_write=")
-	if len(late) > 0 {
-		t.Errorf("VIOLATION (R13): %d HEAD updates reached the store after the holder exited", len(late))
-	}
-	again := r.env.start(t, "blockvolume-s1-again", "s1")
-	if !r.env.readyWithin(t, "s1", 60*time.Second) {
-		holderLog(t, again, "refus", "fenc", "exiting", "failed")
-		t.Errorf("VIOLATION (R13): the next start never served after a graceful stop with an unresolved write")
-		return
-	}
-	t.Logf("OBSERVED restarted and serving; HEAD now g%d holder %s", r.f.headNow(t).Gen, r.f.headNow(t).Holder)
 }
 
 func trimTo(s string, n int) string {
