@@ -13,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // reclaimNamed claims a Detached named record at its exact version, as the
@@ -126,5 +127,74 @@ func TestBlock12NamedDetachRepeatReadsTheRecordAndMatchesItsEpoch(t *testing.T) 
 	reclaimNamed(t, store, v, "k3")
 	if code, out = detach(3); code != 0 || asked.Load() != 1 {
 		t.Fatalf("live at the token: %d %s, process asked %d times; want the request sent once", code, out, asked.Load())
+	}
+}
+
+// A named detach's flags are checked before its record is read: a command
+// line the holder would refuse is refused as well when the record already
+// shows the seal, never answered ALREADY_DETACHED with exit 0.
+func TestBlock12NamedDetachChecksItsFlagsBeforeTheRecord(t *testing.T) {
+	store := newMemChunkStore()
+	useMemChunkStore(t, store)
+	v := cliNamedVolume(t, store, "n")
+	at := v.ID.String() + ",1"
+	for _, extra := range [][]string{{"--frozen"}, {"--allow-over-budget"}, {"--freeze-started-at-ns", "1"}, {"--plain", "--timeout", "0s"}, {"--plain", "--frozen"}} {
+		args := append([]string{"detach", "--volume", "n", "--named-volume", "n", "--at", at, "--chunk-filer", "filer:18888", "--status-addr", "127.0.0.1:1"}, extra...)
+		code, out, errOut := runChunkWithin(t, 30*time.Second, args...)
+		if code == 0 || strings.Contains(out, "ALREADY_DETACHED") || !strings.Contains(out+errOut, codeBadRequestCLI) {
+			t.Fatalf("%v: exit %d %s %s; want the bad-request refusal, no seal answered", extra, code, out, errOut)
+		}
+	}
+}
+
+// A named holder serves the volume by its name, so a named detach whose
+// --volume is another name is refused before the record is read: never
+// another volume's seal answered under the --volume given.
+func TestBlock12NamedDetachRefusesAnotherVolumeName(t *testing.T) {
+	store := newMemChunkStore()
+	useMemChunkStore(t, store)
+	v := cliNamedVolume(t, store, "n")
+	code, out, errOut := runChunkWithin(t, 30*time.Second, "detach", "--volume", "other", "--named-volume", "n", "--at", v.ID.String()+",1",
+		"--chunk-filer", "filer:18888", "--status-addr", "127.0.0.1:1", "--timeout", "2s")
+	if code == 0 || strings.Contains(out, "ALREADY_DETACHED") || !strings.Contains(out+errOut, codeBadRequestCLI) {
+		t.Fatalf("exit %d %s %s; want the bad-request refusal, no seal answered", code, out, errOut)
+	}
+}
+
+// A named detach with --frozen is refused before its record is read, with
+// the holder's own reason frozen_detach_unsupported: the record already
+// shows the seal, and a frozen detach is never answered ALREADY_DETACHED.
+// Both a past and a future freeze origin are refused; no filer is dialed
+// and the process is never asked.
+func TestBlock12NamedFrozenDetachIsRefusedBeforeTheRecord(t *testing.T) {
+	store := newMemChunkStore()
+	useMemChunkStore(t, store)
+	v := cliNamedVolume(t, store, "n") // claimed at epoch 1, detached
+	var dials atomic.Int64
+	prevDial := dialChunkFiler
+	dialChunkFiler = func(addr string, tls link.TLSFiles) (chunkstore.Filer, func() error, error) {
+		dials.Add(1)
+		return prevDial(addr, tls)
+	}
+	t.Cleanup(func() { dialChunkFiler = prevDial })
+	var asked atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { asked.Add(1) }))
+	defer srv.Close()
+	for _, o := range []struct {
+		name   string
+		origin time.Time
+	}{{"past origin", time.Now().Add(-time.Minute)}, {"future origin", time.Now().Add(time.Hour)}} {
+		t.Run(o.name, func(t *testing.T) {
+			before, beforeAsked := dials.Load(), asked.Load()
+			code, out, errOut := runChunkWithin(t, 30*time.Second, "detach", "--volume", "n", "--named-volume", "n", "--at", v.ID.String()+",1",
+				"--frozen", "--freeze-started-at-ns", strconv.FormatInt(o.origin.UnixNano(), 10),
+				"--chunk-filer", "filer:18888", "--status-addr", srv.URL, "--timeout", "2s")
+			if code == 0 || strings.Contains(out, "ALREADY_DETACHED") || !strings.Contains(out+errOut, "frozen_detach_unsupported") {
+				t.Errorf("exit %d %s %s; want frozen_detach_unsupported, no seal answered", code, out, errOut)
+			}
+			if d, a := dials.Load()-before, asked.Load()-beforeAsked; d != 0 || a != 0 {
+				t.Errorf("the filer was dialed %d times and the process asked %d times; want neither", d, a)
+			}
+		})
 	}
 }
