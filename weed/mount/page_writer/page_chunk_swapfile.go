@@ -238,6 +238,7 @@ func (sc *SwapFileChunk) SaveContent(saveFn SaveToStorageFunc) {
 		return
 	}
 	// println(sc.logicChunkIndex, "|", "save")
+	var failed error
 	for t := sc.usage.head.next; t != sc.usage.tail; t = t.next {
 		startOffset := t.StartOffset
 		stopOffset := t.stopOffset
@@ -248,13 +249,21 @@ func (sc *SwapFileChunk) SaveContent(saveFn SaveToStorageFunc) {
 			tsNs = max(tsNs, t.TsNs)
 		}
 
+		if failed != nil {
+			// Not uploaded either: report it failed like the interval before, so
+			// the handle knows these bytes are dropped with the chunk.
+			saveFn(&failedReader{err: failed}, int64(sc.logicChunkIndex)*sc.swapfile.chunkSize+startOffset, stopOffset-startOffset, tsNs, func() {
+			})
+			continue
+		}
 		data := mem.Allocate(int(stopOffset - startOffset))
 		n, err := sc.swapfile.file.ReadAt(data, startOffset+int64(sc.actualChunkIndex)*sc.swapfile.chunkSize)
 		if n < len(data) {
 			// The bytes were acknowledged to the writer, so uploading less than
 			// the interval or skipping it would publish a hole. Hand the upload a
 			// reader that fails, which records the failure on the handle like a
-			// failed chunk upload, and stop: the handle cannot flush cleanly.
+			// failed chunk upload, and upload no more of the chunk: the handle
+			// cannot flush cleanly.
 			if err == nil || err == io.EOF {
 				err = io.ErrUnexpectedEOF
 			}
@@ -263,7 +272,8 @@ func (sc *SwapFileChunk) SaveContent(saveFn SaveToStorageFunc) {
 			saveFn(&failedReader{err: err}, int64(sc.logicChunkIndex)*sc.swapfile.chunkSize+startOffset, int64(len(data)), tsNs, func() {
 			})
 			mem.Free(data)
-			return
+			failed = err
+			continue
 		}
 		reader := util.NewBytesReader(data)
 		saveFn(reader, int64(sc.logicChunkIndex)*sc.swapfile.chunkSize+startOffset, int64(len(data)), tsNs, func() {
