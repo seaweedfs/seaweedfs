@@ -255,13 +255,20 @@ func TestMonitorRampGoesOnWhenReadingsFail(t *testing.T) {
 	used, readErr = 690, nil
 	m.Sample()
 	readErr = failed
-	for size := rampFirst; size <= rampLast; size *= 2 {
+	admitted := func() (n int) {
 		m.Sample()
-	}
-	for n := range 2 * rampLast {
-		if !m.Admit() {
-			t.Fatalf("request %d refused after the ramp", n)
+		for n < 2*rampLast && m.Admit() {
+			n++
 		}
+		return n
+	}
+	for want := 2 * rampFirst; want <= rampLast; want *= 2 {
+		if n := admitted(); n != want {
+			t.Fatalf("%d requests admitted, want %d", n, want)
+		}
+	}
+	if n := admitted(); n != 2*rampLast {
+		t.Fatalf("%d requests admitted after the ramp, want all", n)
 	}
 }
 
