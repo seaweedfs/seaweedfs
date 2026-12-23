@@ -602,10 +602,9 @@ func (f *Filer) touchLedgerIndex(ctx context.Context, key string) {
 		payload, _ := json.Marshal(append(keys, key))
 		if err := f.Store.KvPut(ctx, []byte(KvKeyDeletionLedgerIndex), payload); err != nil {
 			glog.V(1).Infof("failed to update deletion ledger index: %v", err)
-			return
 		}
 	}
-	glog.V(1).Infof("deletion ledger index lost %q to a concurrent update; retrying on the next snapshot", key)
+	glog.V(1).Infof("deletion ledger index may still lack %q; the next write of the ledger tries again", key)
 }
 
 func (f *Filer) readLedgerIndex(ctx context.Context) ([]string, error) {

@@ -197,6 +197,12 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		return resp, replaced, nil
 	}
 
+	// Each partition takes a range of the ring, so the ring bounds the count.
+	// Only a new layout is checked: an update keeping a stored count still saves.
+	if request.PartitionCount < 1 || request.PartitionCount > pub_balancer.MaxPartitionCount {
+		return nil, nil, status.Errorf(codes.InvalidArgument, "partition count %d is not between 1 and %d", request.PartitionCount, pub_balancer.MaxPartitionCount)
+	}
+
 	// Capture the prior retention before we overwrite resp so partition-count
 	// changes (or first-time creates that hit this path after a partial
 	// readErr) don't accidentally clear an existing retention configuration

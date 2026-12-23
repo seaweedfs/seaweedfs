@@ -54,6 +54,11 @@ func NewBrokerClientWithFilerAccessor(brokers *brokerDirectory, filerClientAcces
 			Time:    pb.GrpcKeepAliveTime,
 			Timeout: pb.GrpcKeepAliveTimeout,
 		}),
+		// as large as the broker accepts: gRPC's 4 MB default fails every fetch of a larger message
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallSendMsgSize(pb.Max_Message_Size),
+			grpc.MaxCallRecvMsgSize(pb.Max_Message_Size),
+		),
 	)
 	if err != nil {
 		cancel()

@@ -61,6 +61,7 @@ func (c *commandGrow) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 		DataCenter:          *dataCenter,
 		Rack:                *rack,
 		DataNode:            *dataNode,
+		DiskType:            *diskType,
 		WritableVolumeCount: uint32(*growCount),
 	}
 
@@ -81,15 +82,19 @@ func (c *commandGrow) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 				if dn.Id == *dataNode {
 					dataNodeFound = true
 				}
+				// the master answers success for a location without such a disk
+				atLocation := (*dataCenter == "" || dc.Id == *dataCenter) && (*rack == "" || r.Id == *rack) && (*dataNode == "" || dn.Id == *dataNode)
 				for _, di := range dn.DiskInfos {
-					if !diskTypeFound && di.Type == types.ToDiskType(*diskType).String() {
+					if atLocation && di.Type == types.ToDiskType(*diskType).String() {
 						diskTypeFound = true
 					}
 					for _, vi := range di.VolumeInfos {
 						if !collectionFound && vi.Collection == *collection {
 							replicaPlacement, _ := super_block.NewReplicaPlacementFromByte(byte(vi.ReplicaPlacement))
 							volumeGrowRequest.Ttl = needle.LoadTTLFromUint32(vi.Ttl).String()
-							volumeGrowRequest.DiskType = vi.DiskType
+							if *diskType == "" {
+								volumeGrowRequest.DiskType = vi.DiskType
+							}
 							volumeGrowRequest.Replication = replicaPlacement.String()
 							collectionFound = true
 						}

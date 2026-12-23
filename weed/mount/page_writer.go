@@ -61,6 +61,10 @@ func (pw *PageWriter) HasPendingUploads() bool {
 	return pw.randomWriter.HasPendingUploads()
 }
 
+func (pw *PageWriter) HasLostUploads() bool {
+	return pw.randomWriter.HasLostUploads()
+}
+
 func (pw *PageWriter) ReadDirtyDataAt(data []byte, offset int64, tsNs int64) (maxStop int64, err error) {
 	glog.V(4).Infof("ReadDirtyDataAt %v [%d, %d)", pw.fh.inode, offset, offset+int64(len(data)))
 
