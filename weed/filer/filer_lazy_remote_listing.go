@@ -285,6 +285,7 @@ func HasLocalChangeToSync(entry *Entry) bool {
 	if syncedTsNs <= 0 {
 		return true
 	}
-	// A cached copy has the mtime of the remote, whose clock can be ahead.
-	return syncedTsNs < entry.Mtime.UnixNano() && entry.Mtime.Unix() != entry.Remote.RemoteMtime
+	// A cached copy has the whole-second mtime of the remote, whose clock can
+	// be ahead; a local write keeps its nanoseconds.
+	return syncedTsNs < entry.Mtime.UnixNano() && !entry.Mtime.Equal(time.Unix(entry.Remote.RemoteMtime, 0))
 }
