@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -404,6 +405,29 @@ func TestGrowQueuedByAnAssignStaysOutOfARecreatedCollection(t *testing.T) {
 
 	if _, err := NewDefaultVolumeGrowth().GrowByCountAndType(nil, 1, option, topo); err == nil || !strings.Contains(err.Error(), "being deleted") {
 		t.Errorf("grow the assign queued before the delete ran in the recreated collection: %v", err)
+	}
+}
+
+// An assign retries with the option it built, so a pick that fails keeps the
+// collection it saw for a retry that asks for growth after the name's delete.
+func TestAssignRetryKeepsTheCollectionItSaw(t *testing.T) {
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":4096, "replication":"000"}], "limit":10}}}}`, 30*1024*1024)
+	option := &VolumeGrowOption{ReplicaPlacement: vl.rp, Ttl: needle.EMPTY_TTL, DiskType: types.HardDriveType}
+	if _, _, _, _, err := topo.PickForWrite(math.MaxUint32+1, option, vl, 0); err == nil {
+		t.Fatal("a pick handed out more file ids than it may")
+	}
+	vl.removeFromWritable(1)
+	_, finish, _ := topo.FenceGrowth("")
+	finish(true)
+
+	if _, _, _, shouldGrow, _ := topo.PickForWrite(1, option, vl, 0); !shouldGrow {
+		t.Fatal("a retry from the emptied layout asked for no growth")
+	}
+	if _, fenced := topo.GrowRequestLayout(option); !fenced {
+		t.Error("a grow the retry queued after the name's delete is not fenced")
+	}
+	if _, found := topo.FindCollection(""); found {
+		t.Error("a grow the retry queued after the name's delete published the collection again")
 	}
 }
 

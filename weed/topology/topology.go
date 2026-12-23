@@ -984,17 +984,20 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	if found && c.isDeleting() {
 		return "", 0, nil, false, fmt.Errorf("collection %q is being deleted", option.Collection)
 	}
-	// nor into one recreated under the name once the delete is done
+	// nor into one recreated under the name once the delete is done; an assign
+	// retries a failed pick with this option
 	bound := func() bool {
 		if found && option.collection == nil && c.hasLayout(volumeLayout) {
 			option.collection, option.deletesSeen = c, deletes
 		}
 		return option.collection != nil
 	}
-	if err != nil {
-		if shouldGrow {
+	defer func() {
+		if err != nil {
 			bound()
 		}
+	}()
+	if err != nil {
 		return "", 0, nil, shouldGrow, fmt.Errorf("failed to find writable volumes for collection:%s replication:%s ttl:%s error: %v", option.Collection, option.ReplicaPlacement.String(), option.Ttl.String(), err)
 	}
 	if volumeLocationList == nil || volumeLocationList.Length() == 0 {
