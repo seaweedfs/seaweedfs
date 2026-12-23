@@ -295,6 +295,8 @@ func TestFsMetaLoadRemoteOnly(t *testing.T) {
 		client := &stubMetaLoadClient{createEntry: func(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 			if conditional := req.Condition != nil; conditional != (tc.mounts != nil && !req.Entry.IsDirectory) {
 				t.Errorf("%s created with condition %v", req.Entry.Name, req.Condition)
+			} else if cl := req.Condition.GetClauses(); conditional && (len(cl) != 1 || cl[0].Kind != filer_pb.WriteCondition_IF_CHUNKS_EQUAL || len(cl[0].Fids) != 0) {
+				t.Errorf("%s created with condition %v, want one IF_CHUNKS_EQUAL with no fids", req.Entry.Name, req.Condition)
 			} else if conditional && tc.held {
 				return &filer_pb.CreateEntryResponse{ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
 			}
