@@ -1518,6 +1518,9 @@ async fn get_or_head_handler_inner(
     )
     .await
     {
+        if resp.headers().contains_key(header::CONNECTION) {
+            hold_unread_body(request);
+        }
         return resp;
     }
 
@@ -8777,6 +8780,43 @@ pub(crate) mod tests {
         assert_eq!(start.elapsed(), std::time::Duration::from_millis(150));
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         lifter.await.unwrap();
+    }
+
+    /// A read refused with a body it did not read holds that body for
+    /// RST_AVOIDANCE_DELAY before its connection closes, as a refused write
+    /// does.
+    #[tokio::test(start_paused = true)]
+    async fn memory_pressure_read_refusal_holds_its_unread_body() {
+        use std::sync::atomic::AtomicBool;
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let state = streaming_test_state();
+        let _lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(dropped.clone());
+        let body = futures::stream::once(async move {
+            let _guard = guard;
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"abcd"))
+        });
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/1,0123456789abcdef")
+            .header(header::CONTENT_LENGTH, "4")
+            .body(Body::from_stream(body))
+            .unwrap();
+        let resp = get_or_head_handler_from_request(State(state.clone()), request).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get(header::CONNECTION).unwrap(), "close");
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "the body was dropped with the reply"
+        );
+        tokio::time::sleep(RST_AVOIDANCE_DELAY + std::time::Duration::from_millis(1)).await;
+        assert!(dropped.load(Ordering::SeqCst), "the body was never dropped");
     }
 
     /// A write's JWT is checked before the memory pressure, as in Go: a write
