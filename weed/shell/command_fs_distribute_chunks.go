@@ -55,7 +55,11 @@ func (c *commandFsDistributeChunks) Help() string {
 	               chunk[2]->C, ...). Best mode for sequential read performance — ensures
 	               consecutive chunks are on different nodes for I/O pipelining.
 	               Recommended for replication environments as it does not depend on
-	               ownership calculation.
+	               ownership calculation. Each disk type has its own rotation, so
+	               neighboring chunks on different disk types can share a node.
+
+	A moved chunk stays on its disk type: the chunks on each disk type are spread
+	over the nodes that have a disk of that type.
 
 	Files using chunk manifests (very large files) are handled by resolving manifests
 	to the underlying data chunks, redistributing those, then re-manifestizing before
