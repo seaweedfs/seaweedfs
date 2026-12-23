@@ -335,3 +335,47 @@ func TestMountEcShards_ConcurrentHeartbeat(t *testing.T) {
 		t.Errorf("heartbeat disk type = %q, want nvme", msg.DiskType)
 	}
 }
+
+// The regular heartbeat builds deletion messages after its initial EC scan.
+// Race those snapshots against a retry changing the reported disk type.
+func TestMountEcShards_ConcurrentDeletionHeartbeat(t *testing.T) {
+	for _, reason := range []string{"expiry", "quarantine"} {
+		t.Run(reason, func(t *testing.T) {
+			store, _, vid, collection, plant := setupECStoreWithMixedDisks(t)
+			loc := store.Locations[0]
+			for range 20 {
+				plant()
+				if reason == "expiry" {
+					vif := erasure_coding.EcShardFileName(collection, loc.Directory, int(vid)) + ".vif"
+					info, _, found, err := volume_info.MaybeLoadVolumeInfo(vif)
+					if err != nil || !found {
+						t.Fatalf("load %s: found=%v err=%v", vif, found, err)
+					}
+					info.ExpireAtSec = 1
+					if err := volume_info.SaveVolumeInfo(vif, info); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := store.MountEcShards(collection, vid, 0, "ssd"); err != nil {
+					t.Fatal(err)
+				}
+				if reason == "quarantine" {
+					ev, _ := loc.FindEcVolume(vid)
+					quarantineEcVolume(ev)
+				}
+
+				var wg sync.WaitGroup
+				var hb *master_pb.Heartbeat
+				wg.Go(func() { hb = store.CollectHeartbeat() })
+				// The retry can fail if the heartbeat deletes or quarantines first.
+				_ = store.MountEcShards(collection, vid, 0, "nvme")
+				wg.Wait()
+				deleted := ecShardMessagesFor(hb.DeletedEcShards, vid)
+				if len(deleted) != 1 || (deleted[0].DiskType != "ssd" && deleted[0].DiskType != "nvme") {
+					t.Fatalf("expected one deletion with either mount's disk type, got %v", deleted)
+				}
+				loc.DestroyEcVolume(vid)
+			}
+		})
+	}
+}
