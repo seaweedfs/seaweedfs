@@ -281,6 +281,46 @@ func TestMergedCopyKeepsItsOrderThroughALaterPeerWrite(t *testing.T) {
 	}
 }
 
+// The filer evicted the cached object after the write, a read cached it
+// again, and a peer wrote another range, which cleared the copy's sync
+// stamp: the copy's chunks cannot be told from the peer's, and they are
+// newer than the handle's write. A merging flush stored the copy over it.
+func TestMergingFlushRefusesACopyAPeerWroteInto(t *testing.T) {
+	for _, event := range []bool{false, true} {
+		t.Run(fmt.Sprintf("event=%v", event), func(t *testing.T) {
+			w, handle, peer := openRemoteOnlyFile(t)
+			w.option.ConcurrentWriteMerge = true
+			writeInlineFile(t, w, handle, 3, "AB")
+			peer.mu.Lock()
+			peer.evict()
+			peer.mu.Unlock()
+			if _, err := peer.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{Directory: "/dir", Name: "file"}); err != nil {
+				t.Fatalf("cache again: %v", err)
+			}
+			wrote := peer.peerWriteBeside(8, "P")
+			fh := w.GetHandle(FileHandleId(handle))
+			base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
+			if event {
+				w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: "/dir/file", Entry: wrote, TsNs: wrote.CommitTsNs})
+				if !proto.Equal(fh.baseEntry.Load(), base) {
+					t.Fatalf("the handle merged a copy it cannot order: base %v", fh.baseEntry.Load())
+				}
+			}
+			if code := w.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle}); code != fuse.EIO {
+				t.Fatalf("flush over the copy: %v, want EIO", code)
+			}
+			peer.mu.Lock()
+			defer peer.mu.Unlock()
+			if peer.rejected == 0 {
+				t.Fatal("the flush failed before its conditional create")
+			}
+			if !proto.Equal(peer.entry, wrote) {
+				t.Fatalf("the peer's entry became %v", peer.entry)
+			}
+		})
+	}
+}
+
 func TestFallocateOfRemoteOnlyFileKeepsItsContent(t *testing.T) {
 	w, handle, peer := openRemoteOnlyFile(t)
 	if code := w.Fallocate(nil, &fuse.FallocateIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: 0, Length: 16}); code != fuse.OK {

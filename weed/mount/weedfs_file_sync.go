@@ -1009,28 +1009,88 @@ func (wfs *WFS) mergeOwnContent(stored, base, local, sent *filer_pb.Entry, mark 
 	if !wfs.option.ConcurrentWriteMerge && peerChangedChunks(stored, base, local) {
 		return nil, false
 	}
-	return mergeContentEntry(orderedAsBaseCopy(stored, base), base, local, sent, mark.truncatedTo, mark.rewrote)
+	stored, ok := orderedAsBaseCopy(stored, base, local)
+	if !ok {
+		return nil, false
+	}
+	return mergeContentEntry(stored, base, local, sent, mark.truncatedTo, mark.rewrote)
 }
 
 // orderedAsBaseCopy orders under the handle's writes a stored entry that
 // holds only a new copy of the remote object base held cached: the filer
 // evicted base's copy, and a read cached the object again. The filer stamps
 // a copy with the time it fetched it, and a write since base orders after
-// base's chunks only. A content write since the fetch clears its sync stamp.
-func orderedAsBaseCopy(stored, base *filer_pb.Entry) *filer_pb.Entry {
-	s, b := stored.GetRemoteEntry(), base.GetRemoteEntry()
-	if s.GetLastLocalSyncTsNs() <= 0 || b.GetLastLocalSyncTsNs() <= 0 || s.LastLocalSyncTsNs == b.LastLocalSyncTsNs || !filer.SameRemoteObject(s, b) {
-		return stored
+// base's chunks only. When the copy's stamp is gone, its chunks cannot be
+// told from a peer's, and stored is not merged if one of them would hide a
+// write of the handle's.
+func orderedAsBaseCopy(stored, base, local *filer_pb.Entry) (*filer_pb.Entry, bool) {
+	replaced, fresh := replacedBaseCopy(stored, base)
+	if !replaced {
+		return stored, true
+	}
+	if !fresh {
+		return stored, !hidesNewWrite(stored, base, local)
 	}
 	floor := filer.LatestModifiedTsNs(base.Chunks)
 	if floor <= 0 || filer.LatestModifiedTsNs(stored.Chunks) <= floor {
-		return stored
+		return stored, true
 	}
 	ordered := proto.Clone(stored).(*filer_pb.Entry)
 	for _, c := range ordered.Chunks {
 		c.ModifiedTsNs = min(c.ModifiedTsNs, floor)
 	}
-	return ordered
+	return ordered, true
+}
+
+// replacedBaseCopy reports whether stored holds none of the chunks of base,
+// a synced copy of the remote object stored still names, as after the filer
+// evicted it: only a synced copy is evicted. fresh reports that stored's own
+// sync stamp shows it holds only a new copy: a content write since the fetch
+// clears the stamp.
+func replacedBaseCopy(stored, base *filer_pb.Entry) (replaced, fresh bool) {
+	s, b := stored.GetRemoteEntry(), base.GetRemoteEntry()
+	if b.GetLastLocalSyncTsNs() <= 0 || len(base.Chunks) == 0 || !filer.SameRemoteObject(s, b) {
+		return false, false
+	}
+	baseFiles := make(map[string]bool, len(base.Chunks))
+	for _, c := range base.Chunks {
+		baseFiles[contentFileIdKey(c)] = true
+	}
+	for _, c := range stored.Chunks {
+		if baseFiles[contentFileIdKey(c)] {
+			return false, false
+		}
+	}
+	return true, s.LastLocalSyncTsNs > 0 && s.LastLocalSyncTsNs != b.LastLocalSyncTsNs
+}
+
+// hidesNewWrite reports whether a chunk of stored that local does not hold
+// is newer than a chunk local added since base over the same bytes.
+func hidesNewWrite(stored, base, local *filer_pb.Entry) bool {
+	inBase := make(map[string]bool, len(base.Chunks))
+	for _, c := range base.Chunks {
+		inBase[contentChunkKey(c)] = true
+	}
+	inLocal := make(map[string]bool, len(local.Chunks))
+	var added []*filer_pb.FileChunk
+	for _, c := range local.Chunks {
+		key := contentChunkKey(c)
+		inLocal[key] = true
+		if !inBase[key] {
+			added = append(added, c)
+		}
+	}
+	for _, s := range stored.Chunks {
+		if inLocal[contentChunkKey(s)] {
+			continue
+		}
+		for _, c := range added {
+			if s.ModifiedTsNs > c.ModifiedTsNs && s.Offset < c.Offset+int64(c.Size) && c.Offset < s.Offset+int64(s.Size) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // peerChangedChunks reports a chunk change in stored that is neither base's

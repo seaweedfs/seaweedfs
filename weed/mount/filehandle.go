@@ -394,6 +394,11 @@ func (fh *FileHandle) refreshChunkView() {
 // mergePeerContent folds a peer's change into a dirty handle, so its own
 // writes stay on top of the peer's instead of being discarded.
 func (fh *FileHandle) mergePeerContent(peer, base *filer_pb.Entry) bool {
+	// Writes still buffered are not chunks yet: a copy that cannot be
+	// ordered under them waits for the flush.
+	if replaced, fresh := replacedBaseCopy(peer, base); replaced && !fresh {
+		return false
+	}
 	var local *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		local = proto.Clone(e).(*filer_pb.Entry)
