@@ -363,6 +363,10 @@ func TestOpenForWriteBesideANameAPeerReplaced(t *testing.T) {
 			if got := lookupInRoot(t, wfs, "tmp"); got == inode || got == 0 {
 				t.Fatalf("the new file at tmp looked up as inode %d, the old file's is %d", got, inode)
 			}
+			// An open by the other name is told to look it up first.
+			if got := lookupInRoot(t, wfs, "final"); got != inode {
+				t.Fatalf("final looked up as inode %d, want %d", got, inode)
+			}
 			reopened, code := openInode(t, wfs, inode, uint32(os.O_WRONLY))
 			if code != fuse.OK {
 				t.Fatalf("open by the name that is left: %v", code)

@@ -52,6 +52,7 @@ type FileHandle struct {
 	// _MTIME, and pendingXattr) made while the handle was dirty, which its
 	// flush still publishes. An append flush publishes them after the append.
 	pendingAttrs          uint32
+	attrChanges           uint64 // attribute changes made through the handle
 	writebackContentError *atomic.Bool
 	dirtyMetadata         bool
 	dirtyContent          bool

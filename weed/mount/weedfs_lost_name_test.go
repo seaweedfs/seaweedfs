@@ -1,0 +1,763 @@
+//go:build linux
+
+package mount
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"slices"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// lostNameRun is /tmp, looked up here and with no handle open, in a directory
+// this mount has listed.
+type lostNameRun struct {
+	*testing.T
+	wfs   *WFS
+	fake  *hardLinkFiler
+	inode uint64
+}
+
+func newLostNameRun(t *testing.T) *lostNameRun {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.openMtimeCache = map[uint64][2]int64{}
+	wfs.option.MountMode = os.ModeDir | 0o777
+	wfs.ReleaseHandle(fh.fh)
+	r := &lostNameRun{T: t, wfs: wfs, fake: fake, inode: inode}
+	wfs.inodeToPath.MarkChildrenCached("/")
+	r.cache("tmp")
+	return r
+}
+
+// cache puts what the filer has at name into this mount's listing.
+func (r *lostNameRun) cache(name string) {
+	r.Helper()
+	entry := r.fake.stored(name)
+	r.wfs.mapPbIdFromFilerToLocal(entry)
+	if err := r.wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", entry), entry.CommitTsNs); err != nil {
+		r.Fatal(err)
+	}
+}
+
+// rename moves from to to on the filer and delivers the event, signed by the
+// mount that did it.
+func (r *lostNameRun) rename(from, to string, signature int32) {
+	r.Helper()
+	deliverPeerDelete(r.T, r.wfs, r.renameOnFiler(from, to, signature))
+}
+
+// renameOnFiler returns the event, which this mount has not received yet.
+func (r *lostNameRun) renameOnFiler(from, to string, signature int32) *filer_pb.SubscribeMetadataResponse {
+	r.fake.mu.Lock()
+	defer r.fake.mu.Unlock()
+	entry := r.fake.resolve(from)
+	delete(r.fake.records, from)
+	moved := r.fake.store(&filer_pb.Entry{Name: to, Chunks: entry.Chunks, Attributes: entry.Attributes, HardLinkId: entry.HardLinkId, HardLinkCounter: entry.HardLinkCounter})
+	return &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: r.fake.stamp, EventNotification: &filer_pb.EventNotification{
+		OldEntry: entry, NewEntry: moved, NewParentPath: "/", Signatures: []int32{signature},
+	}}
+}
+
+// putNew stores another file at the name new, which this mount has looked up.
+func (r *lostNameRun) putNew() {
+	r.fake.mu.Lock()
+	r.fake.store(&filer_pb.Entry{Name: "new", Chunks: []*filer_pb.FileChunk{linkHandleChunk(7, 0), linkHandleChunk(8, 100)}, Attributes: &filer_pb.FuseAttributes{Inode: 43, FileSize: 200, Crtime: 2}})
+	r.fake.mu.Unlock()
+	r.cache("new")
+	r.wfs.inodeToPath.Lookup("/new", 2, false, false, 43, true)
+}
+
+func (r *lostNameRun) header(pid uint32) fuse.InHeader {
+	return fuse.InHeader{NodeId: r.inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}, Pid: pid}}
+}
+
+func (r *lostNameRun) open(pid uint32, flags int, want fuse.Status) FileHandleId {
+	r.Helper()
+	out := &fuse.OpenOut{}
+	if code := r.wfs.Open(make(chan struct{}), &fuse.OpenIn{InHeader: r.header(pid), Flags: uint32(flags)}, out); code != want {
+		r.Fatalf("open by thread %d: %v, want %v", pid, code, want)
+	}
+	if want == fuse.OK {
+		r.Cleanup(func() { r.wfs.ReleaseHandle(FileHandleId(out.Fh)) })
+	}
+	return FileHandleId(out.Fh)
+}
+
+// truncate cuts the file to nothing and sets its mtime, as the kernel's does.
+func (r *lostNameRun) truncate(pid uint32, fh FileHandleId, want fuse.Status) {
+	r.Helper()
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: r.header(pid), Valid: fuse.FATTR_SIZE | fuse.FATTR_MTIME, Mtime: 1}}
+	if fh != 0 {
+		in.Valid |= fuse.FATTR_FH
+		in.Fh = uint64(fh)
+	}
+	if code := r.wfs.SetAttr(make(chan struct{}), in, &fuse.AttrOut{}); code != want {
+		r.Fatalf("truncate by thread %d: %v, want %v", pid, code, want)
+	}
+}
+
+const staleHandle = fuse.Status(syscall.ESTALE)
+
+// Another mount renames tmp to final. The kernel here still has tmp's inode
+// from a lookup, and what a caller writes to a new tmp must not reach final:
+// the kernel drops that lookup, and an open that had used it before is told to
+// look the name up again.
+func TestPeerRenameKeepsWritesToTheOldNameOffTheFile(t *testing.T) {
+	r := newLostNameRun(t)
+	dropped := recordKernelDrops(t, r.wfs)
+	r.rename("tmp", "final", 77)
+	if !slices.Contains(dropped(), "tmp") {
+		t.Fatalf("kernel lookups dropped: %v, want tmp", dropped())
+	}
+	r.open(1, os.O_WRONLY, staleHandle)
+	r.open(2, os.O_RDWR, staleHandle)
+	if _, open := r.wfs.fhMap.FindFileHandle(r.inode); open {
+		t.Fatal("a refused open left its handle")
+	}
+	// The names moved after the truncate had asked for a note.
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: r.header(1), Valid: fuse.FATTR_SIZE}}
+	if code := r.wfs.setAttr(make(chan struct{}), in, &fuse.AttrOut{}, "/tmp"); code != nameLost {
+		t.Fatalf("truncate of /tmp, which leads to /final by now: %v", code)
+	}
+	r.open(3, os.O_RDONLY, fuse.OK)
+	r.truncate(4, 0, staleHandle)
+	wantStored(t, r.fake, "final", 1, 0)
+
+	// A lookup of the file's new name leads to it.
+	r.wfs.inodeToPath.Lookup("/final", 1, false, false, 42, true)
+	r.open(1, os.O_WRONLY, fuse.OK)
+	r.open(5, os.O_WRONLY, fuse.OK)
+}
+
+// The rename comes between an open with O_TRUNC and the truncate the kernel
+// sends for it. A truncate through an open file goes to the file.
+func TestPeerRenameBetweenAnOpenAndItsTruncate(t *testing.T) {
+	r := newLostNameRun(t)
+	fh := r.open(1, os.O_WRONLY, fuse.OK)
+	r.rename("tmp", "final", 77)
+	r.truncate(1, 0, staleHandle)
+	wantStored(t, r.fake, "final", 1, 0)
+	r.truncate(2, fh, fuse.OK)
+	wantStored(t, r.fake, "final", 0, 0)
+
+	r = newLostNameRun(t)
+	r.putNew()
+	r.open(1, os.O_WRONLY, fuse.OK)
+	r.rename("new", "tmp", 77)
+	r.truncate(1, 0, staleHandle)
+	wantStored(t, r.fake, "tmp", 2, 0)
+}
+
+// Another mount took the name, and this one has not heard of it when a truncate
+// by path arrives. The truncate is told to look the path up again once the
+// event is here, and leaves the file alone: a handle still shows its content
+// and its close stores nothing.
+func TestTruncateOfANameTheFilerGaveAway(t *testing.T) {
+	for _, tc := range []struct {
+		what   string
+		take   func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse
+		stored string // where the file is afterwards
+	}{
+		{"rename", func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse { return r.renameOnFiler("tmp", "final", 77) }, "final"},
+		{"unlink", func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse { return peerDelete(r.T, r.fake, "tmp") }, ""},
+		{"rename over it", func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse {
+			r.putNew()
+			return r.renameOnFiler("new", "tmp", 77)
+		}, ""},
+		{"unlink of one of two names", func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse {
+			linkInRoot(r.T, r.wfs, r.inode, "final")
+			return peerDelete(r.T, r.fake, "tmp")
+		}, "final"},
+	} {
+		for _, open := range []bool{true, false} {
+			t.Run(tc.what+map[bool]string{true: ", open", false: ""}[open], func(t *testing.T) {
+				r := newLostNameRun(t)
+				var fh *FileHandle
+				if open {
+					fh = r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+				}
+				event := tc.take(r)
+				links := int32(0)
+				if tc.stored != "" {
+					links = r.fake.stored(tc.stored).HardLinkCounter
+				}
+				start, delivered := time.Now(), make(chan struct{})
+				time.AfterFunc(50*time.Millisecond, func() {
+					defer close(delivered)
+					deliverPeerDelete(t, r.wfs, event)
+				})
+				r.truncate(1, 0, staleHandle)
+				if !r.wfs.inodeToPath.LostNameSince(r.inode, "/tmp", start) {
+					t.Fatal("told to look the path up before the event was here")
+				}
+				<-delivered
+				if open {
+					if size := fh.GetEntry().GetEntry().Attributes.FileSize; size != 100 || fh.dirtyMetadata {
+						t.Fatalf("the handle shows %d bytes, unstored changes %v; want the file's 100 and none", size, fh.dirtyMetadata)
+					}
+					if code := r.wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
+						t.Fatalf("flush on close: %v", code)
+					}
+				}
+				if tc.stored != "" {
+					wantStored(t, r.fake, tc.stored, 1, links)
+				}
+				if tc.what == "rename over it" {
+					wantStored(t, r.fake, "tmp", 2, 0)
+				} else if r.fake.stored("tmp") != nil {
+					t.Fatal("tmp is back")
+				}
+			})
+		}
+	}
+}
+
+// The event reaches the handle after it was cut and before the cut is stored.
+// A write or a chmod that comes in meanwhile keeps the cut with it.
+func TestPeerRenameBetweenATruncateAndItsFlush(t *testing.T) {
+	for _, change := range []string{"", "write", "chmod", "touch"} {
+		written := change != ""
+		r := newLostNameRun(t)
+		fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+		event := r.renameOnFiler("tmp", "final", 77)
+		unlock := r.wfs.lockMetadataPublication("/tmp") // the flush waits for it
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.truncate(1, 0, staleHandle)
+		}()
+		for size := uint64(100); size != 0; time.Sleep(time.Millisecond) {
+			fh.entry.RLock()
+			size = fh.entry.Attributes.FileSize
+			fh.entry.RUnlock()
+		}
+		switch change {
+		case "write":
+			fh.pageWrites.Add(1)
+		case "chmod", "touch":
+			bit := uint32(fuse.FATTR_MODE)
+			if change == "touch" {
+				bit = fuse.FATTR_MTIME // the truncate set it too
+			}
+			lock := r.wfs.fhLockTable.AcquireLock(change, fh.fh, util.ExclusiveLock)
+			fh.entryLock.Lock()
+			fh.pendingAttrs |= bit
+			fh.attrChanges++
+			fh.entryLock.Unlock()
+			r.wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+		}
+		deliverPeerDelete(t, r.wfs, event)
+		unlock()
+		<-done
+		wantStored(t, r.fake, "final", 1, 0)
+		if fh.dirtyMetadata != written {
+			t.Fatalf("%q came after the cut, and the handle has something to store: %v", change, fh.dirtyMetadata)
+		}
+		if name := fh.GetEntry().GetEntry().Name; name != "final" {
+			t.Fatalf("the handle's entry goes by %s", name)
+		}
+		if written {
+			continue
+		}
+		if code := appendAndFlush(t, r.wfs, fh, 2); code != fuse.OK {
+			t.Fatalf("flush of a later write: %v", code)
+		}
+		wantStored(t, r.fake, "final", 2, 0)
+	}
+
+	r := newLostNameRun(t)
+	fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+	fh.dirtyMetadata, fh.isDeleted = true, true
+	if code := r.wfs.doFlush(withFlushName(context.Background(), "/tmp", nil), fh, 1000, 20, false, 0); code != nameLost {
+		t.Fatalf("flush to the name of a removed file: %v", code)
+	}
+}
+
+// The filer refuses the cut and then cannot say why. It is undone all the
+// same, and does not go to a name the file has besides.
+func TestTruncateOfALostNameTheFilerCannotLookUp(t *testing.T) {
+	r := newLostNameRun(t)
+	linkInRoot(t, r.wfs, r.inode, "final")
+	fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+	peerDelete(t, r.fake, "tmp")
+	lookups := 0
+	r.fake.onLookup(func(_ context.Context, name string) {
+		if name != "tmp" {
+			return
+		}
+		if lookups++; lookups == 2 {
+			r.fake.mu.Lock()
+			r.fake.failName, r.fake.failLookups = name, 1
+			r.fake.mu.Unlock()
+		}
+	})
+	r.truncate(1, 0, staleHandle)
+	if lookups != 2 || fh.dirtyMetadata {
+		t.Fatalf("%d lookups of the name, and unstored changes: %v; want 2 and none", lookups, fh.dirtyMetadata)
+	}
+	wantStored(t, r.fake, "final", 1, 1)
+}
+
+// A send stores the cut and its answer is lost, then the rename takes the name
+// and the next send is refused. The renamed file may have the cut, so the
+// handle keeps it.
+func TestTruncateOfALostNameWhoseAnswerWasLost(t *testing.T) {
+	r := newLostNameRun(t)
+	fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+	r.fake.afterCreate = func() error {
+		r.fake.records["final"] = r.fake.records["tmp"]
+		delete(r.fake.records, "tmp")
+		return status.Error(codes.Unavailable, "the answer was lost")
+	}
+	r.truncate(1, 0, fuse.EIO)
+	if !fh.dirtyMetadata {
+		t.Fatal("the handle dropped a cut the filer may have stored")
+	}
+
+	// The rename comes between the flush's attempts.
+	r = newLostNameRun(t)
+	fh = r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+	r.fake.afterCreate = func() error { return status.Error(codes.Internal, "the answer was lost") }
+	sleep := metadataFlushSleep
+	t.Cleanup(func() { metadataFlushSleep = sleep })
+	metadataFlushSleep = func(context.Context, time.Duration) {
+		metadataFlushSleep = func(context.Context, time.Duration) {}
+		r.rename("tmp", "final", 77)
+	}
+	r.truncate(1, 0, fuse.EIO)
+	if !fh.dirtyMetadata {
+		t.Fatal("the handle dropped a cut the filer may have stored before the rename")
+	}
+	wantStored(t, r.fake, "final", 0, 0)
+}
+
+// writeUnstored leaves the handle with one more chunk and not flushed.
+func writeUnstored(fh *FileHandle) {
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
+		e.Attributes.FileSize = 200
+	})
+	fh.dirtyMetadata = true
+}
+
+// What a handle still has to store is not lost with the truncate: it goes to
+// the file once the event is here.
+func TestTruncateOfALostNameKeepsAnUnstoredWrite(t *testing.T) {
+	r := newLostNameRun(t)
+	fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+	writeUnstored(fh)
+	event := r.renameOnFiler("tmp", "final", 77)
+	time.AfterFunc(50*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, event) })
+	r.truncate(1, 0, staleHandle)
+	if code := r.wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
+		t.Fatalf("flush on close: %v", code)
+	}
+	wantStored(t, r.fake, "final", 2, 0)
+
+	// A write comes in after the handle was flushed for the truncate, and the
+	// rename after that: the truncate stays with the write.
+	r = newLostNameRun(t)
+	fh = r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+	writeUnstored(fh)
+	r.fake.beforeCreate = func() {
+		fh.pageWrites.Add(1)
+		r.fake.beforeCreate = func() {
+			r.fake.records["final"] = r.fake.records["tmp"]
+			delete(r.fake.records, "tmp")
+		}
+	}
+	r.truncate(1, 0, fuse.EIO)
+	if !fh.dirtyMetadata {
+		t.Fatal("the handle has nothing left to store")
+	}
+}
+
+// The unstored write is an append, which goes through the filer. Another client
+// took the name: the handle keeps the write for the file's new name.
+func TestTruncateOfALostNameKeepsAnUnstoredAppend(t *testing.T) {
+	for what, there := range map[string]*filer_pb.Entry{
+		"no file":      nil,
+		"another file": {Name: "file", Attributes: &filer_pb.FuseAttributes{Inode: appendFileInode + 1}},
+	} {
+		t.Run(what, func(t *testing.T) {
+			wfs, fh, fake := newAppendFlush(t, true)
+			swap := func(entry *filer_pb.Entry) (was *filer_pb.Entry) {
+				fake.mu.Lock()
+				defer fake.mu.Unlock()
+				was, fake.stored = fake.stored, entry
+				return was
+			}
+			moved := swap(there)
+			if code := wfs.doFlush(withFlushName(context.Background(), "/dir/file", nil), fh, 0, 0, false, metadataFlushTimeout); code != nameLost {
+				t.Fatalf("flush before the truncate: %v", code)
+			}
+			swap(moved)
+			if code := flushAppendHandle(wfs, fh); code != fuse.OK {
+				t.Fatalf("flush on close: %v", code)
+			}
+			wantFileOfThreeRecords(t, fh, fake)
+		})
+	}
+}
+
+// The caller looks the path up as soon as it is told to: not before the names
+// have moved here.
+func TestLostNameWaitsForTheTable(t *testing.T) {
+	for _, call := range []string{"truncate", "open", "open after an unlink"} {
+		t.Run(call, func(t *testing.T) {
+			r := newLostNameRun(t)
+			fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+			var event *filer_pb.SubscribeMetadataResponse
+			if call == "open after an unlink" {
+				event = peerDelete(t, r.fake, "tmp")
+				event.EventNotification.OldEntry.Attributes.Inode = 0 // stored without a number
+			} else {
+				event = r.renameOnFiler("tmp", "final", 77)
+			}
+			done := make(chan struct{})
+			told := func(ask func()) {
+				defer close(done)
+				ask()
+			}
+			if call == "truncate" {
+				go told(func() { r.truncate(1, 0, staleHandle) })
+				time.Sleep(50 * time.Millisecond)
+			}
+			lock := r.wfs.fhLockTable.AcquireLock("test", fh.fh, util.ExclusiveLock) // the event waits for it
+			if err := r.wfs.metaCache.ApplyMetadataResponse(context.Background(), event, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Fatal(err)
+			}
+			if call != "truncate" {
+				for !r.wfs.inodeToPath.LostNameSince(r.inode, "/tmp", time.Time{}) {
+					time.Sleep(time.Millisecond)
+				}
+				go told(func() { r.open(2, os.O_WRONLY, staleHandle) })
+			}
+			select {
+			case <-done:
+				t.Error("told to look the path up while it leads to the same file")
+			case <-time.After(50 * time.Millisecond):
+			}
+			r.wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+			<-done
+			if _, found := r.wfs.inodeToPath.GetInode("/tmp"); found {
+				t.Error("the path still leads to the file")
+			}
+			if call == "open" {
+				r.open(2, os.O_WRONLY, fuse.OK) // told once: a reopen through /proc
+			}
+		})
+	}
+}
+
+// The event does not come. The path is looked up again all the same: in a
+// directory that is not cached the filer tells what it leads to.
+func TestTruncateOfALostNameWithoutTheEvent(t *testing.T) {
+	r := newLostNameRun(t)
+	r.renameOnFiler("tmp", "final", 77)
+	r.open(1, os.O_WRONLY, fuse.OK)
+	r.truncate(1, 0, staleHandle)
+	wantStored(t, r.fake, "final", 1, 0)
+}
+
+// A thread that comes back without a lookup has no path to look up: it reopens
+// a file it has open, through /proc. One in another pid namespace cannot be
+// told, and waits until no open by the old name can be on its way.
+func TestReopenOfARenamedFileThroughProc(t *testing.T) {
+	r := newLostNameRun(t)
+	r.rename("tmp", "final", 77)
+	r.open(1, os.O_WRONLY, staleHandle)
+	r.open(1, os.O_WRONLY, fuse.OK)
+	r.open(0, os.O_WRONLY, staleHandle)
+	r.open(0, os.O_WRONLY, staleHandle)
+	lost := r.wfs.inodeToPath.lostNames[r.inode]
+	lost.at = lost.at.Add(-2 * lostNameWait)
+	r.wfs.inodeToPath.lostNames[r.inode] = lost
+	r.open(0, os.O_WRONLY, fuse.OK)
+
+	// Told by a truncate that waited for the event.
+	r = newLostNameRun(t)
+	event := r.renameOnFiler("tmp", "final", 77)
+	time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, event) })
+	r.truncate(1, 0, staleHandle)
+	r.open(1, os.O_WRONLY, fuse.OK)
+}
+
+// create makes name in the directory dir.
+func (r *lostNameRun) create(pid uint32, dir uint64, name string, want fuse.Status) {
+	r.Helper()
+	header := r.header(pid)
+	header.NodeId = dir
+	out := &fuse.CreateOut{}
+	if code := r.wfs.Create(make(chan struct{}), &fuse.CreateIn{InHeader: header, Flags: uint32(os.O_WRONLY | os.O_CREATE), Mode: 0o644}, name, out); code != want {
+		r.Fatalf("create of %s by thread %d: %v, want %v", name, pid, code, want)
+	}
+	if want == fuse.OK {
+		r.Cleanup(func() { r.wfs.ReleaseHandle(FileHandleId(out.Fh)) })
+	}
+}
+
+// Another mount renames the directory dir to dir.old. A walk that had come to
+// it by the old name goes on in it, and finds or makes files of dir.old. The
+// thread is told to look its path up again, once: if it comes back, the
+// directory is its current one. One in another pid namespace is told once for
+// each name.
+func TestPeerRenamesTheDirectoryOfAFile(t *testing.T) {
+	r := newLostNameRun(t)
+	dropped := recordKernelDrops(t, r.wfs)
+	table := r.wfs.inodeToPath
+	dir := table.Lookup("/dir", 1, true, false, 50, true)
+	table.MovePath("/tmp", "/dir/tmp", 0)
+	attributes := &filer_pb.FuseAttributes{Inode: dir, FileMode: uint32(os.ModeDir | 0o777), Crtime: 1}
+	deliverPeerDelete(t, r.wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: 1, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: attributes},
+		NewEntry: &filer_pb.Entry{Name: "dir.old", IsDirectory: true, Attributes: attributes}, NewParentPath: "/", Signatures: []int32{77},
+	}})
+	if !slices.Contains(dropped(), "dir") {
+		t.Fatalf("kernel lookups dropped: %v, want dir", dropped())
+	}
+	table.MovePath("/dir/tmp", "/dir.old/tmp", 0)
+	for _, pid := range []uint32{1, 0} {
+		r.open(pid, os.O_WRONLY, staleHandle)
+		r.open(pid, os.O_WRONLY, fuse.OK)
+	}
+	r.truncate(2, 0, staleHandle)
+	r.create(2, dir, "a", fuse.OK)
+	r.create(3, dir, "b", staleHandle)
+	r.create(3, dir, "b", fuse.OK)
+	r.create(0, dir, "c", staleHandle)
+	r.create(0, dir, "c", fuse.OK)
+
+	// Both names are new to the thread, and it is told once.
+	table.LoseName(dir, r.inode)
+	r.open(4, os.O_WRONLY, staleHandle)
+	table.Lookup("/dir.old/tmp", 1, false, false, 42, true)
+	r.open(4, os.O_WRONLY, fuse.OK)
+}
+
+// The kernel looks the file up while the event waits for a handle. That lookup
+// still finds it by the name it is about to lose, so it settles nothing.
+func TestLookupBeforeThePeersEventIsApplied(t *testing.T) {
+	for _, tc := range []struct {
+		what, looked string
+		take         func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse
+	}{
+		{"rename", "/tmp", func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse { return r.renameOnFiler("tmp", "final", 77) }},
+		{"unlink", "/tmp", func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse { return peerDelete(r.T, r.fake, "tmp") }},
+		{"unlink of one of two names", "/final", func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse {
+			linkInRoot(r.T, r.wfs, r.inode, "final")
+			return peerDelete(r.T, r.fake, "tmp")
+		}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			r := newLostNameRun(t)
+			fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+			event := tc.take(r)
+			lock := r.wfs.fhLockTable.AcquireLock("test", fh.fh, util.ExclusiveLock)
+			if err := r.wfs.metaCache.ApplyMetadataResponse(context.Background(), event, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Fatal(err)
+			}
+			for !r.wfs.inodeToPath.LostNameSince(r.inode, "/tmp", time.Time{}) {
+				time.Sleep(time.Millisecond)
+			}
+			r.wfs.inodeToPath.Lookup(util.FullPath(tc.looked), 1, false, false, 42, true)
+			r.wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+			r.wfs.metaCache.WaitForEntryInvalidations()
+			r.truncate(1, 0, staleHandle)
+		})
+	}
+}
+
+// The kernel follows a rename made on this mount itself. An NFS server opens
+// files by their handles.
+func TestLostNameIsAnotherClients(t *testing.T) {
+	r := newLostNameRun(t)
+	dropped := recordKernelDrops(t, r.wfs)
+	r.rename("tmp", "final", r.wfs.signature)
+	if names := dropped(); len(names) != 0 {
+		t.Fatalf("kernel lookups dropped after this mount's own rename: %v", names)
+	}
+	r.open(1, os.O_WRONLY, fuse.OK)
+
+	// Another client that writes to the file takes no name from it.
+	r = newLostNameRun(t)
+	r.fake.mu.Lock()
+	old := r.fake.resolve("tmp")
+	written := r.fake.store(&filer_pb.Entry{Name: "tmp", Chunks: append(old.Chunks, linkHandleChunk(2, 100)), Attributes: old.Attributes})
+	r.fake.mu.Unlock()
+	deliverPeerDelete(t, r.wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: r.fake.stamp, EventNotification: &filer_pb.EventNotification{
+		OldEntry: old, NewEntry: written, NewParentPath: "/", Signatures: []int32{77},
+	}})
+	r.open(1, os.O_WRONLY, fuse.OK)
+
+	r = newLostNameRun(t)
+	r.wfs.exportedHandles = newExportedHandlesForTest(&fakeKv{values: map[string][]byte{}}, 1, time.Minute)
+	dir := r.wfs.inodeToPath.Lookup("/dir", 1, true, false, 50, true)
+	r.rename("tmp", "final", 77)
+	r.wfs.inodeToPath.LoseName(dir)
+	r.open(1, os.O_WRONLY, fuse.OK)
+	if header := r.header(1); r.wfs.resolvedLostDir(&fuse.InHeader{NodeId: dir, Caller: header.Caller}, "a") {
+		t.Fatal("told to look the directory up again")
+	}
+}
+
+// A removed name of a hard-linked file, and one another file was renamed over.
+func TestPeerTakesANameOfAHardLink(t *testing.T) {
+	for _, tc := range []struct {
+		what string
+		take func(r *lostNameRun)
+	}{
+		{"unlink", func(r *lostNameRun) { peerUnlink(r.T, r.wfs, r.fake, "tmp") }},
+		{"rename over it", func(r *lostNameRun) {
+			r.putNew()
+			r.rename("new", "tmp", 77)
+		}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			r := newLostNameRun(t)
+			linkInRoot(t, r.wfs, r.inode, "final")
+			tc.take(r)
+			r.open(1, os.O_WRONLY, staleHandle)
+			r.open(2, os.O_WRONLY, staleHandle)
+			r.wfs.inodeToPath.Lookup("/final", 1, false, true, 42, true)
+			r.open(1, os.O_WRONLY, fuse.OK)
+		})
+	}
+
+	// A flush finds the name gone before the event comes.
+	r := newLostNameRun(t)
+	linkInRoot(t, r.wfs, r.inode, "final")
+	fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
+	peerDelete(t, r.fake, "tmp")
+	if code := appendAndFlush(t, r.wfs, fh, 2); code != fuse.OK {
+		t.Fatalf("flush: %v", code)
+	}
+	r.open(1, os.O_WRONLY, staleHandle)
+	r.open(1, os.O_WRONLY, fuse.OK)
+}
+
+// The file is known here by another number than it is stored with, as when that
+// one was taken.
+func TestPeerTakesTheNameOfARenumberedFile(t *testing.T) {
+	r := newLostNameRun(t)
+	event := r.renameOnFiler("tmp", "final", 77)
+	event.EventNotification.OldEntry.Attributes.Inode = 4242
+	deliverPeerDelete(t, r.wfs, event)
+	r.open(1, os.O_WRONLY, staleHandle)
+
+	r = newLostNameRun(t)
+	linkInRoot(t, r.wfs, r.inode, "final")
+	event = peerDelete(t, r.fake, "tmp")
+	event.EventNotification.OldEntry.Attributes.Inode = 4242
+	deliverPeerDelete(t, r.wfs, event)
+	r.open(1, os.O_WRONLY, staleHandle)
+}
+
+// The event comes after a new file was made at the name here. The kernel is not
+// told to look that one up again.
+func TestLateEventLeavesTheNewFileAlone(t *testing.T) {
+	for _, linked := range []bool{false, true} {
+		for what, take := range map[string]func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse{
+			"delete": func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse { return peerDelete(r.T, r.fake, "tmp") },
+			"rename": func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse { return r.renameOnFiler("tmp", "tmp.2", 77) },
+		} {
+			t.Run(fmt.Sprintf("%s, linked %v", what, linked), func(t *testing.T) {
+				r := newLostNameRun(t)
+				if linked {
+					linkInRoot(t, r.wfs, r.inode, "final")
+				}
+				event := take(r)
+				r.wfs.inodeToPath.InvalidateChildrenCache("/")
+				r.wfs.inodeToPath.RemovePathOf(r.inode, "/tmp")
+				r.create(1, 1, "tmp", fuse.OK)
+				r.inode, _ = r.wfs.inodeToPath.GetInode("/tmp")
+				deliverPeerDelete(t, r.wfs, event)
+				if r.wfs.resolvedLostName(&fuse.InHeader{NodeId: r.inode, Caller: fuse.Caller{Pid: 1}}) {
+					t.Fatal("told to look the new file up again")
+				}
+			})
+		}
+	}
+}
+
+// Another mount removed a name, and a request here finds that out before the
+// event comes. An open that was on its way by that name does not reach the file
+// by the one it has left. A thread told so is not told twice.
+func TestNameFoundGoneAheadOfTheEvent(t *testing.T) {
+	for _, tc := range []struct {
+		what string
+		find func(r *lostNameRun)
+	}{
+		{"open for writing", func(r *lostNameRun) { r.open(1, os.O_WRONLY, staleHandle) }},
+		{"open for reading", func(r *lostNameRun) {
+			r.wfs.inodeToPath.InvalidateChildrenCache("/")
+			r.open(2, os.O_RDONLY, staleHandle)
+			r.open(1, os.O_WRONLY, staleHandle)
+		}},
+		{"create", func(r *lostNameRun) {
+			r.wfs.inodeToPath.InvalidateChildrenCache("/")
+			r.create(2, 1, "tmp", fuse.OK)
+			r.open(1, os.O_WRONLY, staleHandle)
+		}},
+		{"link", func(r *lostNameRun) {
+			in := &fuse.LinkIn{InHeader: r.header(2), Oldnodeid: r.inode}
+			in.NodeId = 1
+			if code := r.wfs.Link(make(chan struct{}), in, "third", &fuse.EntryOut{}); code != staleHandle {
+				r.Fatalf("link: %v", code)
+			}
+			r.open(1, os.O_WRONLY, staleHandle)
+		}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			r := newLostNameRun(t)
+			linkInRoot(t, r.wfs, r.inode, "final")
+			peerDelete(t, r.fake, "tmp")
+			tc.find(r)
+			r.open(3, os.O_WRONLY, staleHandle)
+			r.open(1, os.O_WRONLY, fuse.OK)
+			r.open(3, os.O_WRONLY, fuse.OK)
+			wantStored(t, r.fake, "final", 1, 1)
+		})
+	}
+}
+
+// What was noted goes once it can matter no more.
+func TestLostNamesAreForgotten(t *testing.T) {
+	table := NewInodeToPath("/", 0)
+	a := table.Lookup("/a", 1, false, false, 0, true)
+	b := table.Lookup("/b", 1, false, false, 0, true)
+	c := table.Lookup("/c", 1, false, false, 0, true)
+	table.LoseName(a, b)
+	table.Forget(b, 1, nil, nil)
+	if len(table.lostNames) != 1 {
+		t.Fatalf("%d inodes noted, want only /a's", len(table.lostNames))
+	}
+	table.lostNames[a] = lostName{at: time.Now().Add(-2 * lostNameWait)}
+	table.lostNamesSwept = time.Time{}
+	table.LoseName(c)
+	if _, noted := table.lostNames[c]; !noted || len(table.lostNames) != 1 {
+		t.Fatalf("noted %v, want only /c's inode %d", table.lostNames, c)
+	}
+
+	// It had lost /c before, not since. Then it goes by another name, and is
+	// looked up by that one.
+	if table.LostNameSince(c, "/c", time.Now().Add(time.Second)) {
+		t.Fatal("/c lost since a time to come")
+	}
+	table.MovePath("/c", "/d", 0)
+	table.Lookup("/d", 1, false, false, 0, true)
+	if !table.LostNameSince(c, "/c", time.Now()) {
+		t.Fatal("/c is still the file's")
+	}
+}
