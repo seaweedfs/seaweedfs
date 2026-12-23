@@ -2,19 +2,22 @@ package nvme_test
 
 import (
 	"fmt"
+	"net"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/nvme"
 	"github.com/seaweedfs/seaweed-block/core/frontend/testback"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 func TestTransferAboveMDTSIsRefused(t *testing.T) {
 	for _, limit := range []uint32{0, 64 * 1024} {
 		t.Run(fmt.Sprintf("limit-%d", limit), func(t *testing.T) {
 			rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"})
+			ln := waits.Listen(t)
 			tg := nvme.NewTarget(nvme.TargetConfig{
-				Listen:           "127.0.0.1:0",
+				ListenerFactory:  func(nvme.Transport, string) (net.Listener, error) { return ln, nil },
 				SubsysNQN:        "nqn.2026-04.example.v3:subsys",
 				VolumeID:         "v1",
 				Provider:         testback.NewStaticProvider(rec),
