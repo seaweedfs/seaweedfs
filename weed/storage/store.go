@@ -365,7 +365,7 @@ func (s *Store) FindFreeLocation(filterFn func(location *DiskLocation) bool, rep
 		if location.isDiskSpaceLow.Load() || location.readOnlyMount {
 			continue
 		}
-		currentFreeCount := location.MaxVolumeCount - int32(location.VolumesLen())
+		currentFreeCount := atomic.LoadInt32(&location.MaxVolumeCount) - int32(location.VolumesLen())
 		if replace != 0 {
 			if _, found := location.FindVolume(replace); found {
 				currentFreeCount++
@@ -560,12 +560,13 @@ func (s *Store) hasFreeDiskLocation(location *DiskLocation) bool {
 	}
 
 	// If MaxVolumeCount is 0, it means unlimited volumes are allowed
-	if location.MaxVolumeCount == 0 {
+	maxVolumeCount := atomic.LoadInt32(&location.MaxVolumeCount)
+	if maxVolumeCount == 0 {
 		return true
 	}
 
 	// Check if current volume count is below the maximum
-	return int64(location.VolumesLen()) < int64(location.MaxVolumeCount)
+	return int64(location.VolumesLen()) < int64(maxVolumeCount)
 }
 
 func (s *Store) VolumeInfos() (allStats []*VolumeInfo) {
