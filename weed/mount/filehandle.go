@@ -634,6 +634,13 @@ func (fh *FileHandle) holdsAnotherFileThan(inv meta_cache.EntryInvalidation) boo
 	return anotherFile(inv, heldInode, heldHardLink)
 }
 
+// holdsFileOf reports whether the handle holds the file the event is about, by
+// the inode number and the creation time its entry records.
+func (fh *FileHandle) holdsFileOf(inv meta_cache.EntryInvalidation) bool {
+	heldInode, heldCrtime, _ := fh.fileIdentity()
+	return heldInode == inv.Inode && heldCrtime == inv.Crtime && heldCrtime != 0
+}
+
 // holdsLaterFileThan reports whether the event is about an earlier file of
 // the name than the one the handle holds: another file, created before it.
 func (fh *FileHandle) holdsLaterFileThan(inv meta_cache.EntryInvalidation) bool {

@@ -1333,6 +1333,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 			wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
 		}
 	}
+	// The new name was opened here since the rename, once the filer or the
+	// cache had the file there, under the inode the name had. It keeps it.
+	handled = handled || wfs.holdsFileAt(invalidation.RenamedTo, invalidation)
 	if !handled && invalidation.RenamedTo != "" {
 		// Only the file this mount's own rename moved: a later file at the old
 		// name stays. A peer's rename names a file by a number another file
@@ -1358,7 +1361,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// the old content back over what took the name. Marked from here, holding
 	// no other handle's lock.
 	if replacedInode != 0 {
-		wfs.markHandleReplaced(replacedInode)
+		wfs.markHandleReplaced(replacedInode, invalidation)
 	}
 	// The kernel still resolves the name to the inode whose handle just lost
 	// it, for as long as it trusts its lookup. With that lookup dropped, a

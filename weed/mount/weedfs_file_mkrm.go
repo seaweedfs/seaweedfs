@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -784,8 +785,9 @@ func (wfs *WFS) lockHandleForDelete(inode uint64) (mark func() uint64, unlock fu
 // filer, so the rename replaced nothing of it: its handle keeps its writes,
 // but the name is no longer its own. Its publication is refused, so the
 // writes are reported or retained instead of landing later at a name that
-// was unlinked or whose directory moved since.
-func (wfs *WFS) markHandleReplaced(inode uint64) {
+// was unlinked or whose directory moved since. A handle that already holds the
+// file the rename moved was opened at the name after it.
+func (wfs *WFS) markHandleReplaced(inode uint64, rename meta_cache.EntryInvalidation) {
 	fh, found := wfs.fhMap.FindFileHandle(inode)
 	if !found {
 		return
@@ -796,9 +798,23 @@ func (wfs *WFS) markHandleReplaced(inode uint64) {
 		fh.nameTaken = true
 		return
 	}
+	if fh.holdsFileOf(rename) {
+		return
+	}
 	fh.isDeleted = true
 	fh.deleteEpoch++
 	wfs.dropNameLease(fh)
+}
+
+// holdsFileAt reports whether the inode at path has an open handle on the file
+// the event is about.
+func (wfs *WFS) holdsFileAt(path util.FullPath, event meta_cache.EntryInvalidation) bool {
+	inode, found := wfs.inodeToPath.GetInode(path)
+	if !found {
+		return false
+	}
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	return open && fh.holdsFileOf(event)
 }
 
 // dropNameLease gives up the distributed lock of a handle whose name is gone,

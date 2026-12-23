@@ -3,10 +3,13 @@ package mount
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -152,6 +155,63 @@ func TestPeerRenameOntoUnpublishedCreateDoesNotMarkItDeleted(t *testing.T) {
 	})
 
 	requireWritesKept(t, fh, pages, []byte("BBBB"))
+}
+
+// Another mount renames /dir/other over /dir/file, which is open here with the
+// attributes held. The renamed file may be open by its old name as well.
+func peerRenameOntoOpenFile(t *testing.T, held, renamed *filer_pb.FuseAttributes, sourceOpen bool) (*WFS, *FileHandle) {
+	t.Helper()
+	wfs := newInvalidateTestWFS(t)
+	target := wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 42, true)
+	source := wfs.inodeToPath.Lookup("/dir/other", 2, false, false, 43, true)
+	if sourceOpen {
+		wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: proto.Clone(renamed).(*filer_pb.FuseAttributes)}, 0, 0)
+	}
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, target, &filer_pb.Entry{Name: "file", Attributes: held}, 0, 0)
+	fh.RememberPath("/dir/file")
+	fh.dirtyMetadata = true
+	applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{
+		Directory: "/dir",
+		TsNs:      1500,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "other", Attributes: renamed},
+			NewEntry:      &filer_pb.Entry{Name: "file", Attributes: renamed},
+			NewParentPath: "/dir",
+		},
+	})
+	return wfs, fh
+}
+
+// The name was opened here after the rename and before its event: the cache or
+// the filer had the renamed file there already, and it was opened under the
+// inode of the file before it. The handle goes on with it.
+func TestPeerRenameOntoANameOpenedSince(t *testing.T) {
+	for _, number := range []uint64{43, 0} {
+		for _, sourceOpen := range []bool{false, true} {
+			t.Run(fmt.Sprintf("number %d, source open %v", number, sourceOpen), func(t *testing.T) {
+				wfs, fh := peerRenameOntoOpenFile(t, &filer_pb.FuseAttributes{Inode: number, Crtime: 2}, &filer_pb.FuseAttributes{Inode: number, Crtime: 2}, sourceOpen)
+				if fh.isDeleted {
+					t.Fatal("the handle of the renamed file was marked deleted: its writes are dropped")
+				}
+				if got := fh.FullPath(); got != "/dir/file" {
+					t.Fatalf("the handle publishes at %q, want /dir/file", got)
+				}
+				if inode, _ := wfs.inodeToPath.GetInode("/dir/file"); !sourceOpen && inode != fh.inode {
+					t.Fatalf("/dir/file goes by inode %d, want the open one, %d", inode, fh.inode)
+				}
+			})
+		}
+	}
+}
+
+// Control: the file that was there before is destroyed, also when it has the
+// number or the creation time of the renamed one.
+func TestPeerRenameOntoAFileOpenedBefore(t *testing.T) {
+	for _, held := range []*filer_pb.FuseAttributes{{Inode: 43, Crtime: 1}, {Inode: 42, Crtime: 2}} {
+		if _, fh := peerRenameOntoOpenFile(t, held, &filer_pb.FuseAttributes{Inode: 43, Crtime: 2}, false); !fh.isDeleted {
+			t.Errorf("the handle of the replaced file %v was not marked deleted", held)
+		}
+	}
 }
 
 // Control: a file the filer has is destroyed by a rename over it, and its
