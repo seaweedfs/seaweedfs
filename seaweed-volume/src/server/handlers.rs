@@ -3374,7 +3374,7 @@ async fn refuse_for_memory_pressure(
     kind: &'static str,
 ) -> Option<Response> {
     let pressure = &state.memory_pressure;
-    if method == Method::HEAD || !pressure.refusing() {
+    if method == Method::HEAD || pressure.admit() {
         return None;
     }
     if kind == memory_pressure::KIND_READ

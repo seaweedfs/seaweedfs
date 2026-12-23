@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use crate::metrics;
@@ -41,6 +41,15 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 /// Spaces the heap trims: at most one per this many samples (2 s) while usage
 /// is at the refuse mark or refusals are on.
 const RECLAIM_EVERY_SAMPLES: u32 = 20;
+
+/// When refusals end, everything that waited or was told to retry comes back
+/// at once, and a busy server takes in more than the hysteresis leaves before
+/// the next reading. So requests are let in gradually: RAMP_FIRST of them until
+/// the next sample, then twice as many at each sample, and all of them once
+/// that passes RAMP_LAST (about a second). Reaching the mark again ends the
+/// ramp.
+const RAMP_FIRST: i64 = 4;
+const RAMP_LAST: i64 = 1024;
 
 /// The cgroup v2 hierarchy, as mounted in a container.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -109,14 +118,29 @@ pub struct MemoryPressure {
     /// Set once a monitor publishes to it: from then on refusals can start
     /// at any moment.
     monitored: AtomicBool,
-    /// Woken when refusals end.
+    /// Set from the end of a refusal until every request is admitted again;
+    /// meanwhile `ramp_left` is how many more are until the next sample.
+    ramping: AtomicBool,
+    ramp_left: AtomicI64,
+    /// Woken when more requests are admitted: refusals end, or the ramp after
+    /// them moves on.
     lifted: tokio::sync::Notify,
 }
 
 impl MemoryPressure {
-    /// Whether new data-carrying requests should be refused.
+    /// Whether the container is near its memory limit. Requests ask
+    /// [`MemoryPressure::admit`] instead.
     pub fn refusing(&self) -> bool {
         self.refusing.load(Ordering::Acquire)
+    }
+
+    /// Whether to let a new data-carrying request in. Counts it against the
+    /// ramp that follows a refusal.
+    pub fn admit(&self) -> bool {
+        if self.refusing() {
+            return false;
+        }
+        !self.ramping.load(Ordering::Acquire) || self.ramp_left.fetch_sub(1, Ordering::AcqRel) > 0
     }
 
     /// Whether a monitor publishes to this state, so that refusals can start
@@ -125,17 +149,18 @@ impl MemoryPressure {
         self.monitored.load(Ordering::Acquire)
     }
 
-    /// Waits up to `wait` for refusals to end and reports whether they did.
+    /// Waits up to `wait` for the request to be admitted and reports whether it
+    /// was.
     pub async fn wait_until_admitting(&self, wait: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             // Created before the check, so a lift in between still wakes it.
             let lifted = self.lifted.notified();
-            if !self.refusing() {
+            if self.admit() {
                 return true;
             }
             if tokio::time::timeout_at(deadline, lifted).await.is_err() {
-                return !self.refusing();
+                return self.admit();
             }
         }
     }
@@ -164,12 +189,13 @@ pub struct MemoryMonitor {
     /// little for glibc to give that heap back on its own.
     reclaim: Option<Box<dyn FnMut() + Send>>,
     samples_since_reclaim: u32,
+    ramp_size: i64,
 }
 
 impl MemoryMonitor {
     /// Refuses at `refuse_percent` of the limit and admits again below
-    /// `refuse_percent - 10`, publishing the decision to `pressure`. `read`
-    /// supplies the readings.
+    /// `refuse_percent - 10`, a few requests at first (see RAMP_FIRST),
+    /// publishing the decision to `pressure`. `read` supplies the readings.
     pub fn new(
         refuse_percent: i32,
         pressure: Arc<MemoryPressure>,
@@ -185,6 +211,7 @@ impl MemoryMonitor {
             reclaim: None,
             // The first reading at the mark is reclaimed before it is judged.
             samples_since_reclaim: RECLAIM_EVERY_SAMPLES,
+            ramp_size: 0,
         })
     }
 
@@ -198,6 +225,31 @@ impl MemoryMonitor {
         u128::from(usage.used) * 100 >= u128::from(usage.limit) * u128::from(percent)
     }
 
+    /// Comes before `refusing` is cleared, so no request slips in between.
+    fn start_ramp(&mut self) {
+        self.ramp_size = RAMP_FIRST;
+        self.pressure
+            .ramp_left
+            .store(self.ramp_size, Ordering::Release);
+        self.pressure.ramping.store(true, Ordering::Release);
+    }
+
+    /// Called at every sample, before it is judged.
+    fn advance_ramp(&mut self) {
+        if !self.pressure.ramping.load(Ordering::Acquire) || self.pressure.refusing() {
+            return;
+        }
+        self.ramp_size *= 2;
+        if self.ramp_size > RAMP_LAST {
+            self.pressure.ramping.store(false, Ordering::Release);
+        } else {
+            self.pressure
+                .ramp_left
+                .store(self.ramp_size, Ordering::Release);
+        }
+        self.pressure.lifted.notify_waiters();
+    }
+
     /// Takes one reading and updates the decision. A reading that fails leaves
     /// the decision as it was. A reading that finds no limit any more ends the
     /// refusals: there is nothing left to protect the server from, and a
@@ -206,6 +258,7 @@ impl MemoryMonitor {
         let mut usage = match (self.read)() {
             Ok(usage) if usage.limit != 0 => usage,
             Err(CgroupError::NoLimit) => {
+                self.pressure.ramping.store(false, Ordering::Release);
                 if self.pressure.refusing.swap(false, Ordering::AcqRel) {
                     metrics::MEMORY_PRESSURE_REFUSING.set(0);
                     self.pressure.lifted.notify_waiters();
@@ -230,6 +283,7 @@ impl MemoryMonitor {
                 usage = again;
             }
         }
+        self.advance_ramp();
         metrics::MEMORY_PRESSURE_USED_BYTES.set(i64::try_from(usage.used).unwrap_or(i64::MAX));
         metrics::MEMORY_PRESSURE_LIMIT_BYTES.set(i64::try_from(usage.limit).unwrap_or(i64::MAX));
         if Self::at_or_above(usage, self.refuse_at) {
@@ -242,9 +296,9 @@ impl MemoryMonitor {
                     self.refuse_at
                 );
             }
-        } else if !Self::at_or_above(usage, self.admit_at)
-            && self.pressure.refusing.swap(false, Ordering::AcqRel)
-        {
+        } else if !Self::at_or_above(usage, self.admit_at) && self.pressure.refusing() {
+            self.start_ramp();
+            self.pressure.refusing.store(false, Ordering::Release);
             metrics::MEMORY_PRESSURE_REFUSING.set(0);
             self.pressure.lifted.notify_waiters();
             tracing::info!(
@@ -644,6 +698,63 @@ mod tests {
             monitor.sample();
         }
         assert_eq!(reclaim_count(), 2, "a healthy server was reclaimed");
+    }
+
+    /// After a refusal requests come in a few at a time, twice as many at each
+    /// sample, until all are admitted; reaching the mark again closes the door.
+    #[test]
+    fn monitor_admits_gradually_after_a_refusal() {
+        const ALL: i64 = 2 * RAMP_LAST;
+        let reading = Arc::new(Mutex::new(Reading::Used(0)));
+        let (mut monitor, pressure) = monitor_reading(80, &reading);
+        let mut sample = |used: u64| {
+            *reading.lock().unwrap() = Reading::Used(used);
+            monitor.sample();
+            (0..ALL).take_while(|_| pressure.admit()).count() as i64
+        };
+
+        assert_eq!(sample(500), ALL, "a server that never refused");
+        for round in 0..2 {
+            assert_eq!(sample(850), 0, "round {round}: at the mark");
+            assert_eq!(sample(750), 0, "round {round}: between the marks, refusing");
+            assert_eq!(sample(690), RAMP_FIRST, "round {round}: first");
+            assert!(!pressure.refusing(), "the ramp counts as refusing");
+            // Between the marks on the way up.
+            assert_eq!(sample(750), 2 * RAMP_FIRST, "round {round}: next");
+        }
+        let mut want = 4 * RAMP_FIRST;
+        while want <= RAMP_LAST {
+            assert_eq!(sample(500), want);
+            want *= 2;
+        }
+        assert_eq!(sample(500), ALL, "after the ramp");
+    }
+
+    /// More requests wait than the first step lets in: the rest follow at the
+    /// next samples, without a new refusal ending.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_requests_are_admitted_as_the_ramp_moves_on() {
+        let reading = Arc::new(Mutex::new(Reading::Used(950)));
+        let (mut monitor, pressure) = monitor_reading(80, &reading);
+        monitor.sample();
+        let waiting: Vec<_> = (0..3 * RAMP_FIRST)
+            .map(|_| {
+                let pressure = pressure.clone();
+                tokio::spawn(
+                    async move { pressure.wait_until_admitting(Duration::from_secs(5)).await },
+                )
+            })
+            .collect();
+        tokio::time::sleep(SAMPLE_INTERVAL).await;
+        *reading.lock().unwrap() = Reading::Used(100);
+        monitor.sample();
+        tokio::time::sleep(SAMPLE_INTERVAL).await;
+        let admitted = waiting.iter().filter(|w| w.is_finished()).count() as i64;
+        assert_eq!(admitted, RAMP_FIRST);
+        monitor.sample();
+        for w in waiting {
+            assert!(w.await.unwrap());
+        }
     }
 
     #[test]
