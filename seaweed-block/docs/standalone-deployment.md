@@ -452,20 +452,52 @@ volume or prove frontend readiness.
 The `--chunk-*` and `--workspace-lease` flags are refused unless
 `--durable-impl=walstore-chunk`; leave them at their defaults otherwise.
 
-`--chunk-filer` must name the only filer of its filer group. At startup
+`--chunk-filer` must name the only filer of its filer group, or one of
+[several on one store](#several-filers). At startup
 blockvolume asks that filer for its masters, then requires every configured
 master to answer and name the same leader. Only that leader's list decides:
-it must contain exactly the configured filer, and the selected master must
-confirm its leadership again after listing. A follower's empty list is
-not evidence for or against admission. A leader listing another filer or
-several refuses at once. Missing master answers, disagreement about the
-leader, or an empty leader list retry every second within 60 s, then refuse.
+it must contain the configured filer, alone or with others on its store, and
+the selected master must confirm its leadership again after listing. A
+follower's empty list is not evidence for or against admission. A leader
+listing a filer that does not share the configured one's store refuses at once.
+Missing master answers, disagreement about the leader, or a leader list without
+the configured filer retry every second within 60 s, then refuse.
 The check does not detect a second filer started within about 15 seconds
 before the volume, or at any time after it starts, because the leader's
 registration list can lag: do not add filers to the group while volumes run.
 SeaweedFS 4.53 provides the typed `GetMasterConfiguration.leader` report
 (verified against that release's protocol and implementation); other versions
 are not qualified here, and a master lacking the report is refused at the bound.
+
+### Several filers
+
+A filer group may have several filers when all of them keep their entries in one
+TiKV or FoundationDB store. Every change of a HEAD is a conditional write. A
+filer on such a store checks the condition and writes in one transaction, which
+the store refuses once another filer has changed the entry, so any of the filers
+can take the write. On another shared store (Redis, for example) a filer guards
+the check with locks of its own, which do not stop a second filer: a group of
+several filers is refused there, as it is when each filer has a local store.
+
+At startup every filer that the leader lists has to answer that its store checks
+conditional writes, and with the same store id as the filer of `--chunk-filer`.
+An answer without this refuses at once; a filer that does not answer is asked
+again within the 60 s. SeaweedFS 4.59 and older do not report it, so their
+groups of several filers are refused on any store.
+
+Processes may be given different filers of the group. A process that is given
+one filer's address stops cutting while that filer is down. Given a host name
+that resolves to all of them (with one gRPC port), it goes on with another filer.
+After a filer is lost, the others refuse the writes that it would have decided
+as unavailable until the master has dropped it, which takes some seconds when
+its process has ended; repeat a command that says so.
+
+A filer that joins the group later is not checked: it has to be on the same
+store. Give all of them the same store settings. The store id is kept in the
+store, so a restored copy of the store has the same id, and so have filers that
+differ only in the `keyPrefix` of one TiKV cluster: the check does not tell them
+apart. Keep the chunk path outside of the directories that `remote.mount` maps to
+remote storage, where a filer decides a delete by its own locks.
 
 ## Notes
 

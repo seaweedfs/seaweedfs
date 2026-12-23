@@ -675,7 +675,8 @@ and the volume does not serve. A monitor that only watches for failed units does
 
 ## Limits
 
-- **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves.
+- **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves, unless
+  [several filers share one store](standalone-deployment.md#several-filers).
 - **No guest freeze.** Snapshots and seals are crash-consistent only.
 - **Setup:** a `--topology`-only setup cannot move a volume at all. The cluster spec with a lifecycle store is
   required.

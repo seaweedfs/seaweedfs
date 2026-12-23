@@ -37,12 +37,17 @@ const host = "127.0.0.1"
 // cluster's directory ("" for none), and Ready, which reports whether the
 // started cluster serves (nil: its filer's gRPC port listens). Volumes, when
 // set, replaces the one volume server with one per element, each in its
-// data center and rack with its own -max.
+// data center and rack with its own -max. Filers, when set, replaces the one
+// filer with one per element, each in the filer group the element names (a
+// name within this cluster); they need a FilerStore, the contents of a
+// filer.toml in the cluster's directory, that several filers can share.
 type Options struct {
 	SizeMB, Max int
 	Security    string
 	Ready       func(filerGRPC string) error
 	Volumes     []Volume
+	Filers      []string
+	FilerStore  string
 }
 
 // Volume is one volume server of a cluster with a topology.
@@ -59,6 +64,9 @@ type Cluster struct {
 	// VolumeURLs are the volume servers' host:port, in Options.Volumes
 	// order (one element without a topology).
 	VolumeURLs []string
+	// FilerGRPCs are the filers' gRPC host:port, in Options.Filers order;
+	// FilerHTTP and FilerGRPC are the first filer's.
+	FilerGRPCs []string
 	procs      []*proc
 	volumes    []*proc
 }
@@ -113,8 +121,11 @@ func startOnce(t testing.TB, weed, dir string, o Options) (*Cluster, error) {
 			t.Fatal(err)
 		}
 	}
-	if o.Security != "" {
-		if err := os.WriteFile(filepath.Join(dir, "security.toml"), []byte(o.Security), 0o600); err != nil {
+	for name, text := range map[string]string{"security.toml": o.Security, "filer.toml": o.FilerStore} {
+		if text == "" {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -141,14 +152,27 @@ func startOnce(t testing.TB, weed, dir string, o Options) (*Cluster, error) {
 		c.volumes = append(c.volumes, c.start(t, weed, role, args...))
 		c.VolumeURLs = append(c.VolumeURLs, fmt.Sprintf("%s:%d", host, vp))
 	}
-	fp := PickPair(t, used, "filer")
-	c.FilerHTTP = fmt.Sprintf("%s:%d", host, fp)
-	c.FilerGRPC = fmt.Sprintf("%s:%d", host, fp+10000)
+	filers := o.Filers
+	if len(filers) == 0 {
+		filers = []string{""}
+	}
 	// Its own filer group: another cluster's filer that reaches this master
 	// (a port pair picked alike) is not counted by this cluster's census.
-	f := c.start(t, weed, "filer", "filer", "-ip="+host, fmt.Sprintf("-port=%d", fp), "-master="+c.Master, "-defaultStoreDir="+filepath.Join(dir, "f"), fmt.Sprintf("-filerGroup=swt%016x", rand.Uint64()))
-	if err := c.listening(f, c.FilerGRPC, 30*time.Second); err != nil {
-		return c, err
+	group := fmt.Sprintf("swt%016x", rand.Uint64())
+	for i, name := range filers {
+		fp := PickPair(t, used, "filer")
+		role := "filer"
+		if i > 0 {
+			role = fmt.Sprintf("filer%d", i)
+		} else {
+			c.FilerHTTP = fmt.Sprintf("%s:%d", host, fp)
+			c.FilerGRPC = fmt.Sprintf("%s:%d", host, fp+10000)
+		}
+		c.FilerGRPCs = append(c.FilerGRPCs, fmt.Sprintf("%s:%d", host, fp+10000))
+		f := c.start(t, weed, role, "filer", "-ip="+host, fmt.Sprintf("-port=%d", fp), "-master="+c.Master, "-defaultStoreDir="+filepath.Join(dir, "f"), "-filerGroup="+group+name)
+		if err := c.listening(f, c.FilerGRPCs[i], 30*time.Second); err != nil {
+			return c, err
+		}
 	}
 	if o.Ready != nil {
 		deadline := time.Now().Add(60 * time.Second)

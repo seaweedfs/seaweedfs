@@ -57,15 +57,15 @@ blockmaster did not report its version: it is older than v1.0.1, so upgrade it f
 
 ## filer.single
 
-sw-block needs exactly one filer in its filer group: remove the other filers of the group or give the block store
-its own group, then restart the volume hosts.
+sw-block needs one filer in its filer group, or several on one TiKV or FoundationDB store: remove the other filers
+of the group or give the block store its own group, then restart the volume hosts.
 
 **What you see:** the group and the filers found, for example
-`filer group "" has 2 filers [...]`. The check can wait up to 60 s for an answer, and it reports the filers at
-this moment only.
+`filer group "" has 2 filers [...]`, and which filer has no such store or another one. The check can wait up to 60 s
+for an answer, and it reports the filers at this moment only.
 
-**Fix:** run one filer for the block store's group. A volume host checks this at start, so restart the volume hosts
-after the change.
+**Fix:** run one filer for the block store's group, or [several on one store](standalone-deployment.md#several-filers).
+A volume host checks this at start, so restart the volume hosts after the change.
 
 **With SeaweedFS gRPC TLS:** the check also fails when sw-block's TLS files do not fit the cluster, and the message
 names the handshake error: `x509: certificate signed by unknown authority` (`--chunk-ca` is not the cluster's

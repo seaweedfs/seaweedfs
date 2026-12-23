@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,23 +178,47 @@ type deadlineProxy struct {
 	applied time.Time // when the last armed mutation's upstream call returned
 }
 
-func startDeadlineProxy(t *testing.T, filerGRPC string) *deadlineProxy {
+// startDeadlineProxy fronts one filer, or several in turn.
+func startDeadlineProxy(t *testing.T, filerGRPCs ...string) *deadlineProxy {
 	t.Helper()
-	conn, err := link.Dial(filerGRPC, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20), grpc.MaxCallSendMsgSize(64<<20)))
-	if err != nil {
-		t.Fatal(err)
+	up := &inTurn{}
+	for _, filerGRPC := range filerGRPCs {
+		conn, err := link.Dial(filerGRPC, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20), grpc.MaxCallSendMsgSize(64<<20)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		up.conns = append(up.conns, conn)
 	}
-	t.Cleanup(func() { _ = conn.Close() })
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &deadlineProxy{addr: lis.Addr().String(), up: filerpb.NewSeaweedFilerClient(conn)}
+	p := &deadlineProxy{addr: lis.Addr().String(), up: filerpb.NewSeaweedFilerClient(up)}
 	srv := grpc.NewServer(grpc.MaxRecvMsgSize(64<<20), grpc.MaxSendMsgSize(64<<20))
 	filerpb.RegisterSeaweedFilerServer(srv, p)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 	return p
+}
+
+// inTurn sends each call to the next of several filers, so the filer that
+// answers a call is never the one that took the call before it.
+type inTurn struct {
+	conns []grpc.ClientConnInterface
+	calls atomic.Uint64
+}
+
+func (c *inTurn) next() grpc.ClientConnInterface {
+	return c.conns[c.calls.Add(1)%uint64(len(c.conns))]
+}
+
+func (c *inTurn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	return c.next().Invoke(ctx, method, args, reply, opts...)
+}
+
+func (c *inTurn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	return c.next().NewStream(ctx, desc, method, opts...)
 }
 
 // arm makes the next n mutations apply with their reply held.

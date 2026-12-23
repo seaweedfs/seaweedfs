@@ -293,7 +293,7 @@ Four kinds of process take part. Which ones a volume uses depends on its mode (b
 |---|---|---|
 | `blockvolume` | Serves one volume to its guest, or holds one replica of it, from a write-ahead log and a data file on local disk. | On the guest's host: one process per volume (and per replica) |
 | `blockmaster` | The control plane: which process may serve each volume, placement and failover. | One host per cluster, with its state directory on its own filesystem |
-| SeaweedFS (`weed master`, `weed volume`, `weed filer`) | Stores the checkpointed chunks and the records that name each volume's current image. | Your SeaweedFS cluster, with exactly one filer |
+| SeaweedFS (`weed master`, `weed volume`, `weed filer`) | Stores the checkpointed chunks and the records that name each volume's current image. | Your SeaweedFS cluster, with one filer or [several on one store](docs/standalone-deployment.md#several-filers) |
 | `sw-block` | The operator CLI: start and stop volumes, checkpoints, snapshots, restore, moves, checks. | Wherever you work |
 
 ### Checkpointed mode
@@ -459,7 +459,8 @@ Seaweed Block v1.1.x is a **Beta**. "Supported" means the configuration this Bet
 - **SeaweedFS full or down:** guest I/O continues from the local disk, but checkpoints fail and the recovery point
   stops advancing until SeaweedFS is back. `blockmaster` cannot start while its filer is down; if it restarts then,
   volumes stop when their leases run out.
-- **One filer, one blockmaster:** the filer is a single point of availability for checkpoints, snapshots and moves.
+- **One filer, one blockmaster:** the filer is a single point of availability for checkpoints, snapshots and moves,
+  unless [several filers share one store](docs/standalone-deployment.md#several-filers).
   `blockmaster` is a single instance with no high availability; with the default lease, a volume keeps serving for
   about 20 s after its last renewal, then stops I/O and exits; its unit restarts it, and it serves again once
   `blockmaster` is back and its start barrier has passed (at least 50 s after a restart).

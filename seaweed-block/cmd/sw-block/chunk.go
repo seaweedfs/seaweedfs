@@ -76,8 +76,8 @@ var dialChunkFiler = func(addr string, tls link.TLSFiles) (chunkstore.Filer, fun
 }
 
 // checkSingleFiler is the start check of a command that writes chunk
-// metadata: block metadata goes through exactly one filer, the
-// same rule blockvolume enforces at start. Tests replace it.
+// metadata: block metadata goes through one filer, or several on one store,
+// the same rule blockvolume enforces at start. Tests replace it.
 var checkSingleFiler = func(ctx context.Context, f chunkstore.Filer) error {
 	if s, ok := f.(*chunkstore.SWFS); ok && s != nil {
 		return s.CheckSingleFiler(ctx)

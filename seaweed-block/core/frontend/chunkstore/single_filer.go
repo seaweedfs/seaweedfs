@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,13 +21,21 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
-// ErrNotSingleFiler: block metadata needs exactly one filer behind the
-// configured address. Several filers in one group each serve the namespace
-// from their own metadata store and catch up on each other's changes
-// asynchronously, so a compare-and-swap on one filer does not exclude a
-// concurrent writer on another. This is a startup census, not an ongoing
-// fence: a filer added to the group later is not detected.
-var ErrNotSingleFiler = errors.New("chunkstore: block metadata needs exactly one filer")
+// ErrNotSingleFiler: block metadata needs one place that decides a
+// compare-and-swap. Filers with a store of their own each serve the namespace
+// from it and catch up on each other's changes asynchronously, and a filer's
+// own locks do not hold on another, so a compare-and-swap on one filer does
+// not exclude a concurrent writer on another. One filer is such a place, and
+// so is a store that several filers share and that decides their conditional
+// writes itself (storeChecksConditions). This is a startup census, not an
+// ongoing fence: a filer added to the group later is not detected.
+var ErrNotSingleFiler = errors.New("chunkstore: block metadata needs exactly one filer, or several on one store that checks conditional writes")
+
+// storeChecksConditions is SeaweedFS's
+// filer_pb.CapabilityStoreChecksConditions: the filer checks a conditional
+// create, update or delete and applies it in one transaction of its store,
+// which refuses it once another filer has changed the entry.
+const storeChecksConditions = "store-checks-conditions"
 
 // ErrSingleFilerWindowExpired labels an internal startup/progress budget.
 // Callers must not use it for their own cancellation or absolute deadline.
@@ -34,7 +43,8 @@ var ErrSingleFilerWindowExpired = errors.New("chunkstore: single-filer internal 
 
 // singleFilerWait bounds the whole check; singleFilerRetry spaces the
 // rounds and the filer's configuration reads; singleFilerAttempt bounds one
-// master call within the remaining time (vars for tests). A filer registers with the master only some
+// call of a round, to a master or a listed filer, within the remaining time
+// (vars for tests). A filer registers with the master only some
 // seconds after it serves (14 s measured with a fresh filer), so "the
 // target is not listed yet" is retried until the bound.
 var (
@@ -45,9 +55,10 @@ var (
 
 // CheckSingleFiler asks the filer for its masters and filer group, then
 // requires every master to report the same leader. Only that leader's
-// ListClusterNodes answer decides the census. Missing answers, leader
-// disagreement and an empty leader listing retry within the startup bound.
-// The leader listing another filer or several refuses immediately.
+// ListClusterNodes answer decides the census. The leader listing another
+// filer refuses immediately, unless that one shares the target's store
+// (sharedStore). Missing answers, leader disagreement and a leader listing
+// without the target retry within the startup bound.
 func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 	ctx, cancel := context.WithTimeoutCause(ctx, singleFilerWait, ErrSingleFilerWindowExpired)
 	defer cancel()
@@ -92,7 +103,7 @@ func (c *SWFS) checkSingleFiler(ctx context.Context) error {
 			if len(unanswered) > 0 {
 				missing = "; every master must answer, these did not: " + strings.Join(unanswered, ", ") + " (rerun when they answer)"
 			}
-			failure := fmt.Errorf("%w: could not confirm filer %s as the only filer within %s: %s%s", ErrNotSingleFiler, c.cfg.FilerGRPC, singleFilerWait, strings.Join(tried, "; "), missing)
+			failure := fmt.Errorf("%w: could not confirm filer %s within %s: %s%s", ErrNotSingleFiler, c.cfg.FilerGRPC, singleFilerWait, strings.Join(tried, "; "), missing)
 			if observationErr != nil {
 				return fmt.Errorf("%w: %w", failure, observationErr)
 			}
@@ -225,16 +236,62 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 		return false, nil
 	}
 	switch {
-	case len(nodes) > 1:
-		return false, fmt.Errorf("%w: filer group %q has %d filers %v (leader %s)", ErrNotSingleFiler, cfg.GetFilerGroup(), len(nodes), nodes, leader)
-	case len(nodes) == 1 && !c.isTarget(ctx, nodes[0]):
-		return false, fmt.Errorf("%w: leader %s lists filer %s in group %q, not the configured %s", ErrNotSingleFiler, leader, nodes[0], cfg.GetFilerGroup(), c.cfg.FilerGRPC)
-	case len(nodes) == 1:
+	case len(nodes) == 1 && c.isTarget(ctx, nodes[0]):
 		return ctx.Err() == nil, nil
+	case len(nodes) == 1 && !slices.Contains(cfg.GetCapabilities(), storeChecksConditions):
+		return false, fmt.Errorf("%w: leader %s lists filer %s in group %q, not the configured %s", ErrNotSingleFiler, leader, nodes[0], cfg.GetFilerGroup(), c.cfg.FilerGRPC)
+	case len(nodes) > 0:
+		return c.sharedStore(ctx, cfg, leader, nodes, tried, observationErr)
 	default:
 		*tried = append(*tried, leader+": lists no filer in group "+strconv.Quote(cfg.GetFilerGroup())+" yet")
 		return false, nil
 	}
+}
+
+// sharedStore decides a group with other filers than the target. They can
+// stand in for one when they all keep their entries in one store, which each
+// names by its id (signature), and that store decides their conditional
+// writes. Every listed filer answers for itself. One that has another store or
+// leaves the decision to its own locks refuses at once; one that does not
+// answer leaves the round unconfirmed, as a master does. So does a list
+// without the target, which registers again some seconds after a restart.
+func (c *SWFS) sharedStore(ctx context.Context, cfg *filerpb.GetFilerConfigurationResponse, leader string, nodes []string, tried *[]string, observationErr *error) (bool, error) {
+	refuse := func(format string, args ...any) error {
+		return fmt.Errorf("%w: filer group %q has %d filers %v (leader %s), and %w", ErrNotSingleFiler, cfg.GetFilerGroup(), len(nodes), nodes, leader, fmt.Errorf(format, args...))
+	}
+	if !slices.Contains(cfg.GetCapabilities(), storeChecksConditions) {
+		return false, refuse("%s does not report such a store", c.cfg.FilerGRPC)
+	}
+	complete := true
+	for _, node := range nodes {
+		addr, err := grpcAddress(node)
+		if err != nil {
+			return false, refuse("one cannot be asked: %w", err)
+		}
+		actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
+		own, err := readFilerConfiguration(actx, addr, c.tls)
+		cancel()
+		switch {
+		case certificateFailure(err):
+			return false, refuse("%s cannot be asked: %w", addr, err)
+		case err != nil:
+			*observationErr = err
+			*tried = append(*tried, fmt.Sprintf("filer %s: %v", addr, err))
+			complete = false
+		case !slices.Contains(own.GetCapabilities(), storeChecksConditions):
+			return false, refuse("%s does not report such a store", addr)
+		case own.GetSignature() != cfg.GetSignature():
+			return false, refuse("%s is on another store (id %d) than %s (id %d)", addr, own.GetSignature(), c.cfg.FilerGRPC, cfg.GetSignature())
+		}
+	}
+	if !complete {
+		return false, nil
+	}
+	if !slices.ContainsFunc(nodes, func(node string) bool { return c.isTarget(ctx, node) }) {
+		*tried = append(*tried, fmt.Sprintf("leader %s lists %v in group %q, not %s yet", leader, nodes, cfg.GetFilerGroup(), c.cfg.FilerGRPC))
+		return false, nil
+	}
+	return ctx.Err() == nil, nil
 }
 
 // certificateFailure reports a TLS refusal (the master's certificate, or

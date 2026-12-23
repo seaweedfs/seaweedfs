@@ -427,7 +427,7 @@ func (o *inspectionObservation) filer() checkFinding {
 	if o.filerErr != nil {
 		return checkFail(o.filerErr.Error())
 	}
-	return checkOK("one filer in its group at this moment")
+	return checkOK("one filer in its group, or several on one store, at this moment")
 }
 func (o *inspectionObservation) heartbeat() checkFinding {
 	return o.each(false, func(v inspectedVolume) checkFinding {

@@ -242,8 +242,9 @@ type ProviderConfig struct {
 	// harnesses (blockvolume --volume-lock-dir-test-only); the one-process-
 	// per-host guarantee then holds only among processes sharing it.
 	VolumeLockDirTestOnly string
-	// Zero uses immediate HEAD confirmation for the supported single-filer
-	// topology. Nonzero cooling is reserved for explicit topology experiments.
+	// Zero uses immediate HEAD confirmation for the supported topologies, one
+	// filer or several on one store (chunkstore.CheckSingleFiler). Nonzero
+	// cooling is reserved for explicit topology experiments.
 	ChunkHeadCoolingWindow time.Duration
 	// ChunkReadMissTimeout bounds one remote fetch of an absent block.
 	// Zero: the storage default.

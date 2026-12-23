@@ -289,7 +289,7 @@ an expired attempt only under matching version/HEAD generation. Automatic GC is
 opt-in until the 50/200-volume metadata/RSS qualification accepts its full-catalog
 scan cost. Scoped GC changes candidates, not the catalog root domain; each volume
 has independent persisted mark coverage. CLI catalog mutations also check the
-single-filer deployment constraint before mutation.
+filer group (one filer, or several on one store) before mutation.
 
 ```mermaid
 stateDiagram-v2
@@ -438,9 +438,10 @@ Not done yet:
 
 - Contract tests C1–C11 for the chunk layer (`core/storage/chunk_layer_contract_test.go`, `chunk_layer_c11_test.go`), with a fake remote that can hold a CAS or create and complete it after the caller gave up.
 - Real SeaweedFS (build tag `chunkstore_integration`, real master, volume and filer processes): `TestIntegration_HeadConditionalWritesRefusedByAStockFiler` (`core/frontend/chunkstore/layout_head_cas_integration_test.go`), `TestIntegration_ObjectMarkAndConditionalDelete` and `TestIntegration_CatalogRestoreAndDelete` (`core/frontend/chunkstore/layout_objects_integration_test.go`), `TestCutoverWriteSnapshotKillRestartRestore` (`cmd/blockvolume/cutover_end_to_end_integration_test.go`), and `TestIntegration_ConcurrentConditionalWritesOneWinner` (`core/frontend/chunkstore/layout_concurrent_cas_integration_test.go`), which releases 16 writers with the same condition together and checks that the real filer's `expected_extended` check lets exactly one through.
+- Three real filers on one TiKV store (the same build tag, and `CHUNKSTORE_TIKV_PD`, which CI does not set): `TestIntegration_SeveralFilersOnOneStoreKeepTheContract` sends each call to another filer than the call before it, and `TestIntegration_ConcurrentConditionalWritesOnSeveralFilersOneWinner` spreads the 16 writers over the three (`core/frontend/chunkstore/shared_store_weed_integration_test.go`).
 - Binary tests with real `blockvolume` and `blockmaster`, for example `TestBinaryWorkspaceLeaseOptInOwnsCLEANShutdown` (`cmd/blockvolume/workspace_lease_binary_test.go`).
 - Two-host lab lifecycle with Firecracker microVMs (§13).
-- Not covered: several filers sharing a store, a filer that predates `expected_extended`, and power loss on the local host (see [core §2.2](block-design.md#22-what-is-not-covered)).
+- Not covered: several filers on one FoundationDB store, a filer that predates `expected_extended`, and power loss on the local host (see [core §2.2](block-design.md#22-what-is-not-covered)).
 
 ## 11. Review directions
 
@@ -487,7 +488,7 @@ These are tracked for fixes. Gaps that apply to the whole codebase (authenticati
 - **The master is a single point of failure.** A master outage longer than the lease stops I/O on every workspace: each holder exits when its lease runs out. Once blockmaster is back, the same recorded holder restarted by its unit can resume from its local data as soon as its lease is renewed or re-granted. Renewal may be immediate; an expired lease at blockmaster must wait for the applicable re-grant barrier. If a revocation or move was pending, see [after a crash](../volume-lifecycle.md#after-a-crash). A forced move instead can lose writes after the last published HEAD.
 - **Cut cost.** The barrier pause includes copying every non-staged candidate chunk (up to the dirty threshold, 512 chunks by default), held in RAM until upload. A 4 KiB write re-uploads its 4 MiB chunk, and a read miss after a move fetches the whole chunk with no request coalescing. **Proposed:** copy-before-write takes the copy out of the barrier (§5); it does not change the upload volume.
 - **GC is manual.** Needles uploaded without a persisted key binding are never reclaimed. An intent stamped by a host clock running ahead of the GC runner fails the whole pass (liveness, not safety).
-- **Filer conditional update: multi-filer and old-filer cases.** Reading the open-source SeaweedFS filer: `UpdateEntry` takes an exclusive lock on the path before it validates `expected_extended`. The concurrent case against one pinned filer is tested (#163). Not tested: several filers sharing a store, and a filer that predates the field (there is no capability probe). **Planned:** a multi-filer test and a probe.
+- **Filer conditional update: multi-filer and old-filer cases.** Reading the open-source SeaweedFS filer: `UpdateEntry` takes an exclusive lock on the path before it validates `expected_extended`. The concurrent case against one pinned filer is tested (#163). That lock holds on one filer only, so several filers are admitted only on a store that checks the condition and writes in one transaction (TiKV, FoundationDB), which each filer reports as the capability `store-checks-conditions`; tested with three filers on TiKV. Not tested: FoundationDB, and a filer that predates the field (there is no capability probe). **Planned:** a probe.
 - **No multi-replica workspaces with chunk snapshots**, and no crash-restart recovery of a ublk server (a crashed server fails closed).
 
 Native pre-copy streams logical reads directly to remote while remaining candidate bytes exceed half the COW spill cap and staging shrinks that remainder. Completed uploads retain their intents across refused points; reuse requires unchanged chunk mutation version and HEAD generation. Recovery invalidates the chunk versions. No changed-set payload file is created.

@@ -166,7 +166,7 @@ type chunkWiring struct {
 }
 
 // newChunkWiring dials the filer and refuses unless it is the only filer of
-// its group (chunkstore.CheckSingleFiler).
+// its group, or shares one store with the others (chunkstore.CheckSingleFiler).
 func newChunkWiring(c chunkFlags, masterTLS grpc.DialOption, master ...string) (chunkWiring, error) {
 	bcat, client, err := chunkstore.DialBCatalog(context.Background(), chunkstore.SWFSConfig{
 		FilerGRPC:   c.filer,

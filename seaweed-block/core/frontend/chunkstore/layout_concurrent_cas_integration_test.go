@@ -106,7 +106,8 @@ func raceRoundLag(t *testing.T, c *weedCluster, root string, id layout.VolumeID,
 
 // racers are casWriters gated writers, each on its own real filer
 // connection, kept across rounds (many rounds would otherwise open a
-// connection per writer per round).
+// connection per writer per round). With several filers, the writers take
+// them in turn.
 type racers struct {
 	gates  []*writeGate
 	stores []*LayoutStore
@@ -116,7 +117,7 @@ func newRacers(t *testing.T, c *weedCluster, root string, id layout.VolumeID) *r
 	t.Helper()
 	r := &racers{}
 	for i := 0; i < casWriters; i++ {
-		cl := c.client(t, root+"/")
+		cl := clientOf(t, c.FilerGRPCs[i%len(c.FilerGRPCs)], root+"/")
 		g := &writeGate{SeaweedFilerClient: cl.fc, index: i}
 		cl.fc = g
 		s, err := NewLayoutStore(cl, cl, root, id)
@@ -226,7 +227,10 @@ func logWeedBinary(t *testing.T) {
 // one object entry, for conditional deletes of it, and for a delete raced
 // by reuses of the same marked entry.
 func TestIntegration_ConcurrentConditionalWritesOneWinner(t *testing.T) {
-	c := startWeed(t)
+	concurrentConditionalWritesHaveOneWinner(t, startWeed(t))
+}
+
+func concurrentConditionalWritesHaveOneWinner(t *testing.T, c *weedCluster) {
 	logWeedBinary(t)
 	rn := layout.RootName{Hash: layout.Sum([]byte("root"))}
 	at := func(vol layout.VolumeID, pos uint64) layout.Head {

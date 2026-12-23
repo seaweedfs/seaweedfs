@@ -50,7 +50,7 @@ func startWeedOptions(t *testing.T, replication string, o weedtest.Options) *wee
 		t.Skip("CHUNKSTORE_WEED not set")
 	}
 	c := weedtest.Start(t, weed, t.TempDir(), weedtest.Options{
-		SizeMB: o.SizeMB, Max: o.Max, Security: o.Security, Volumes: o.Volumes,
+		SizeMB: o.SizeMB, Max: o.Max, Security: o.Security, Volumes: o.Volumes, Filers: o.Filers, FilerStore: o.FilerStore,
 		// Ready once an assign succeeds (volume registered, volumes growable).
 		Ready: func(filerGRPC string) error {
 			cl, err := DialSWFS(SWFSConfig{FilerGRPC: filerGRPC, Collection: "swblock", Replication: replication, AssignPath: "/swblock/vols/probe"})
@@ -69,7 +69,12 @@ func startWeedOptions(t *testing.T, replication string, o weedtest.Options) *wee
 
 func (c *weedCluster) client(t *testing.T, assignPath string) *SWFS {
 	t.Helper()
-	cl, err := DialSWFS(SWFSConfig{FilerGRPC: c.filerGRPC, Collection: "swblock", AssignPath: assignPath})
+	return clientOf(t, c.filerGRPC, assignPath)
+}
+
+func clientOf(t *testing.T, filerGRPC, assignPath string) *SWFS {
+	t.Helper()
+	cl, err := DialSWFS(SWFSConfig{FilerGRPC: filerGRPC, Collection: "swblock", AssignPath: assignPath})
 	if err != nil {
 		t.Fatal(err)
 	}
