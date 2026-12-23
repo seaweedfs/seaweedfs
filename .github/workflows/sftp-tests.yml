@@ -4,6 +4,7 @@ on:
   push:
     branches: [ master, main ]
     paths:
+      - 'weed/security/user/**'
       - 'weed/sftpd/**'
       - 'weed/command/sftp.go'
       - 'test/sftp/**'
@@ -11,6 +12,7 @@ on:
   pull_request:
     branches: [ master, main ]
     paths:
+      - 'weed/security/user/**'
       - 'weed/sftpd/**'
       - 'weed/command/sftp.go'
       - 'test/sftp/**'
