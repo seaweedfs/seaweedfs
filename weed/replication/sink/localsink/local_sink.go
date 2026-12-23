@@ -222,40 +222,6 @@ func (localsink *LocalSink) CreateRenameTarget(key string, sourcePath util.FullP
 	return localsink.createEntry(key, entry, sourcePath)
 }
 
-// RenameTargetSuperseded applies the same replay guard as createEntry without
-// creating directories or a placeholder for an uncached remote file.
-func (localsink *LocalSink) RenameTargetSuperseded(key string, sourcePath util.FullPath, entry *filer_pb.Entry) (bool, error) {
-	key = sanitizeFsKey(key)
-	if sourcePath == "" || localsink.isIncremental || localsink.filerSource == nil || localsink.isMultiPartEntry(key) {
-		return false, nil
-	}
-	rel, ok := localsink.isInsideDir(key)
-	if !ok {
-		return false, nil
-	}
-	root, err := os.OpenRoot(localsink.Dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	defer root.Close()
-	name := util.ToShortFileName(localsink.resolveInsideDir(rel))
-	return localsink.newerRenameTarget(root, name, sourcePath, entry)
-}
-
-func (localsink *LocalSink) newerRenameTarget(root *os.Root, name string, sourcePath util.FullPath, entry *filer_pb.Entry) (bool, error) {
-	info, err := root.Lstat(name)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil || !info.Mode().IsRegular() {
-		return false, err
-	}
-	return localsink.sourceNewer(sourcePath, entry, 0)
-}
-
 func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renameSource util.FullPath) error {
 	key = sanitizeFsKey(key)
 	if entry.IsDirectory || localsink.isMultiPartEntry(key) {
@@ -289,8 +255,12 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 	// Only check existing targets, before resolving potentially stale chunks.
 	// A newer live version may belong to a different incremental date.
 	if renameSource != "" && !localsink.isIncremental && localsink.filerSource != nil {
-		if newer, err := localsink.newerRenameTarget(root, shortFileName, renameSource, entry); err != nil || newer {
-			return err
+		if info, statErr := root.Lstat(shortFileName); statErr == nil && info.Mode().IsRegular() {
+			if newer, err := localsink.sourceNewer(renameSource, entry, 0); err != nil || newer {
+				return err
+			}
+		} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+			return statErr
 		}
 	}
 

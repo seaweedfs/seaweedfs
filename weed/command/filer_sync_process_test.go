@@ -170,65 +170,33 @@ func TestGenProcessFunctionRenameCreatesThenDeletes(t *testing.T) {
 }
 
 func TestGenProcessFunctionRemoteOnlyRenameKeepsOldBackup(t *testing.T) {
-	// The snapshot can contain a newer target before replay reaches the rename.
-	src := startLiveEntriesFiler(t, map[string]*filer_pb.Entry{
-		"/src/newer":     {Name: "newer", CommitTsNs: 300},
-		"/src/same":      {Name: "same", CommitTsNs: 200},
-		"/src/recreated": {Name: "recreated", CommitTsNs: 350},
+	dir := t.TempDir()
+	old := filepath.Join(dir, "old")
+	if err := os.WriteFile(old, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dst := &localsink.LocalSink{Dir: dir}
+	process := genProcessFunction("/src", dir, nil, nil, nil, nil, dst, true, false)
+	err := process(&filer_pb.SubscribeMetadataResponse{
+		Directory: "/src",
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: "old"},
+			NewEntry: &filer_pb.Entry{
+				Name:        "new",
+				Attributes:  &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 4},
+				RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4},
+			},
+			NewParentPath: "/src",
+		},
 	})
-	for _, tc := range []struct {
-		name, old, target      string
-		seedTarget, wantDelete bool
-	}{
-		{"no local copy", "old", "newer", false, false},
-		{"existing file alone is insufficient", "old", "same", true, false},
-		{"source target missing", "old", "gone", true, false},
-		{"snapshot already covered newer target", "old", "newer", true, true},
-		{"source recreated old path", "recreated", "newer", true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dst := &localsink.LocalSink{Dir: t.TempDir()}
-			dst.SetSourceFiler(src)
-			old, target := filepath.Join(dst.Dir, tc.old), filepath.Join(dst.Dir, tc.target)
-			if err := os.WriteFile(old, []byte("keep"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if tc.seedTarget {
-				if err := os.WriteFile(target, []byte("snapshot"), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			process := genProcessFunction("/src", dst.Dir, nil, nil, nil, nil, dst, true, false)
-			err := process(&filer_pb.SubscribeMetadataResponse{
-				Directory: "/src", MutationTsNs: 200, TsNs: 400,
-				EventNotification: &filer_pb.EventNotification{
-					OldEntry: &filer_pb.Entry{Name: tc.old, CommitTsNs: 100},
-					NewEntry: &filer_pb.Entry{
-						Name: tc.target, CommitTsNs: 200,
-						Attributes:  &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 4},
-						RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4},
-					},
-					NewParentPath: "/src",
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got, err := os.ReadFile(old); tc.wantDelete {
-				if !os.IsNotExist(err) {
-					t.Fatalf("old backup still present: %q, %v", got, err)
-				}
-			} else if err != nil || string(got) != "keep" {
-				t.Fatalf("old backup = %q, %v, want keep", got, err)
-			}
-			if got, err := os.ReadFile(target); tc.seedTarget {
-				if err != nil || string(got) != "snapshot" {
-					t.Fatalf("target = %q, %v, want snapshot", got, err)
-				}
-			} else if !os.IsNotExist(err) {
-				t.Fatalf("expected no placeholder at new name, got %v", err)
-			}
-		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(old); err != nil || string(got) != "keep" {
+		t.Fatalf("old backup = %q, %v, want keep", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "new")); !os.IsNotExist(err) {
+		t.Fatalf("expected no placeholder at new name, got %v", err)
 	}
 }
 
