@@ -1005,7 +1005,7 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	}
 	nextFileId, err := t.nextFileId(requestedCount)
 	if err != nil {
-		if found && option.collection == nil && volumeLayout.isDropped() {
+		if !bound() && found && volumeLayout.isDropped() {
 			// the picked volume left, and the layout with it, while the ids were recorded
 			option.collection, option.deletesSeen = c, deletes
 		}
