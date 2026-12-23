@@ -180,7 +180,7 @@ func (fh *FileHandle) refreshEntryForRead(ctx context.Context) bool {
 	// keeps answering under the reused name. Only an entry that still carries
 	// the handle's inode is its own content; zero means unverifiable, not
 	// different.
-	if !fh.holdsFileOf(fetched) {
+	if !fh.mayHoldEntry(fetched) {
 		return false
 	}
 	fetched = proto.Clone(fetched).(*filer_pb.Entry)

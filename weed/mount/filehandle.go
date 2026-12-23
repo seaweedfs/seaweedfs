@@ -228,9 +228,9 @@ func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 	fh.entry.SetEntry(entry)
 }
 
-// holdsFileOf reports whether entry can be a state of the handle's file: only
+// mayHoldEntry reports whether entry can be a state of the handle's file: only
 // two known, differing inode numbers tell that it is not.
-func (fh *FileHandle) holdsFileOf(entry *filer_pb.Entry) bool {
+func (fh *FileHandle) mayHoldEntry(entry *filer_pb.Entry) bool {
 	fh.entry.RLock()
 	defer fh.entry.RUnlock()
 	held, other := fh.entry.Entry.GetAttributes().GetInode(), entry.GetAttributes().GetInode()
