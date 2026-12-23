@@ -12241,24 +12241,33 @@ pub(crate) mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let state = volume_test_state(&tmp);
         let payload = "chunk bytes from the uploader ".repeat(64);
-        let md5 = compute_md5_base64(payload.as_bytes());
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(format!("/1,6e7a0c26{TEST_COOKIE:08x}"))
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header("Content-MD5", md5.as_str())
-            .header(
-                CONTENT_CRC32C_HEADER,
-                encode_content_crc32c(crc32c::crc32c(payload.as_bytes())),
-            )
-            .body(Body::from(payload))
-            .unwrap();
-        let response = super::super::volume_server::build_admin_router(state)
-            .oneshot(request)
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        assert_eq!(response.headers()["Content-MD5"], md5.as_str());
+        let md5 = compute_md5_base64(b"other bytes");
+        for (key, crc32c) in [
+            (0x6e7a_0c26u64, None),
+            (
+                0x6e7a_0c27u64,
+                Some(encode_content_crc32c(crc32c::crc32c(payload.as_bytes()))),
+            ),
+        ] {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/1,{key:x}{TEST_COOKIE:08x}"))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header("Content-MD5", md5.as_str());
+            if let Some(crc) = &crc32c {
+                request = request.header(CONTENT_CRC32C_HEADER, crc);
+            }
+            let response = super::super::volume_server::build_admin_router(state.clone())
+                .oneshot(request.body(Body::from(payload.clone())).unwrap())
+                .await
+                .unwrap();
+            if crc32c.is_none() {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::CREATED);
+            assert_eq!(response.headers()["Content-MD5"], md5.as_str());
+        }
     }
 
     #[tokio::test]
