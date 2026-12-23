@@ -30,7 +30,8 @@ type createEntryTestServer struct {
 	lastMode      uint32
 	lastEntry     *filer_pb.Entry
 	cachedRemote  *filer_pb.Entry
-	// updateEntry and lookupEntry answer those calls when set
+	// createEntry, updateEntry and lookupEntry answer those calls when set
+	createEntry func(*filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error)
 	updateEntry func(*filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error)
 	lookupEntry func(*filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error)
 }
@@ -55,6 +56,9 @@ func (s *createEntryTestServer) CreateEntry(ctx context.Context, req *filer_pb.C
 			s.lastGID = req.GetEntry().GetAttributes().GetGid()
 			s.lastMode = req.GetEntry().GetAttributes().GetFileMode()
 		}
+	}
+	if s.createEntry != nil {
+		return s.createEntry(req)
 	}
 	return &filer_pb.CreateEntryResponse{}, nil
 }

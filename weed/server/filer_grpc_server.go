@@ -307,6 +307,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	fullpath := newEntry.FullPath
 	unlock, waited := fs.lockEntryWrite("CreateEntry", fullpath)
 	defer unlock()
+	defer fs.lockLinkWrite("CreateEntry", req.Entry.HardLinkId)()
 	// A create that waited for a write of an ancestor may find its directory
 	// renamed or deleted. It makes its parents although asked to skip them, or
 	// no listing would show the entry; one that did not wait reads nothing more.
@@ -409,7 +410,15 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	if req.Fsync {
 		ctx = filer.WithSyncWrite(ctx)
 	}
-	chunks, garbage, err2 := fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)
+	chunks, garbage, err2 := req.Entry.GetChunks(), []*filer_pb.FileChunk(nil), error(nil)
+	if req.OExcl && len(req.Entry.HardLinkId) > 0 && !req.RequireNoTtl && req.ExpectedCollection == "" {
+		// Another name for a hard-linked file. Its record keeps the chunks it
+		// has, so of those sent none is folded and none is garbage. A caller
+		// that demands something of the entry it sends has that one stored.
+		ctx = filer.WithAddedLink(ctx)
+	} else {
+		chunks, garbage, err2 = fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)
+	}
 	if errors.Is(err2, ErrReadOnly) {
 		return &filer_pb.CreateEntryResponse{Error: err2.Error(), ErrorCode: filer_pb.FilerError_READ_ONLY}, nil
 	}
@@ -534,7 +543,8 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 			if existing != nil {
 				kept = slices.Concat(kept, existing.GetChunks())
 			}
-			fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(newEntry.GetChunks(), kept))
+			// not newEntry's: a name added to a linked file has the file's chunks
+			fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(requested.GetChunks(), kept))
 		}
 		return uncertain, err
 	}
@@ -1682,6 +1692,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	lockPath := util.FullPath(fullpath)
 	unlock, _ := fs.lockEntryWrite("UpdateEntry", lockPath)
 	defer unlock()
+	defer fs.lockLinkWrite("UpdateEntry", req.Entry.HardLinkId)()
 
 	// Fence stamped under the lock: the no-change path below returns no event,
 	// but the acknowledged state still reflects everything at or below this.

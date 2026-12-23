@@ -133,6 +133,9 @@ func (fsw *FilerStoreWrapper) saveHardLink(ctx context.Context, entry *Entry, jo
 		if names, err = fsw.countLink(ctx, entry, joins); err != nil {
 			return nil, err
 		}
+		if err = fsw.keepLinkedFile(ctx, entry); err != nil {
+			return nil, err
+		}
 	}
 	return names, fsw.setHardLink(ctx, entry)
 }
@@ -144,6 +147,52 @@ type movedLinkKey struct{}
 // as a new one, as the delete of its old name (OP "MV") does not count it off.
 func WithMovedLink(ctx context.Context) context.Context {
 	return context.WithValue(ctx, movedLinkKey{}, true)
+}
+
+type addedLinkKey struct{}
+
+// WithAddedLink marks the context of the write that stores another name for a
+// hard-linked file, which changes the file as little as a rename does.
+func WithAddedLink(ctx context.Context) context.Context {
+	return context.WithValue(ctx, addedLinkKey{}, true)
+}
+
+// keepLinkedFile gives entry, a name added to a hard-linked file or moved, the
+// file as its record has it, inside the change of the record. Whoever sends the
+// name read the file earlier, and stored as sent, that would undo what another
+// client has written through another name since.
+func (fsw *FilerStoreWrapper) keepLinkedFile(ctx context.Context, entry *Entry) error {
+	moved := ctx.Value(movedLinkKey{}) != nil
+	if !moved && ctx.Value(addedLinkKey{}) == nil {
+		return nil
+	}
+	if moved && entry.Remote != nil {
+		return nil // the rename may have moved the remote object too
+	}
+	value, err := fsw.KvGet(ctx, entry.HardLinkId)
+	if errors.Is(err, ErrKvNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	sent := *entry
+	if err = entry.DecodeAttributesAndChunks(value); err != nil {
+		return err
+	}
+	// the name takes the file's lock mark, which may be newer than a rename's check
+	if err = CheckLockMark(ctx, entry, nil); err != nil {
+		*entry = sent // the caller releases the create's own commit stamp
+		return err
+	}
+	entry.HardLinkCounter, entry.CommitTsNs = sent.HardLinkCounter, sent.CommitTsNs
+	if entry.Ctime.Before(sent.Ctime) {
+		entry.Ctime = sent.Ctime
+	}
+	if entry.Inode == 0 {
+		entry.Inode = sent.Inode
+	}
+	return nil
 }
 
 // linkNames is the number of names a filer's own store counts for a
@@ -316,7 +365,7 @@ func (fsw *FilerStoreWrapper) nameStoredAnyway(ctx context.Context, entry *Entry
 // On this filer the record's lock sees to that. Another filer on the same
 // store is kept out by a transaction, where the store refuses to commit one
 // over a change made since it began (ConflictRefusingStore); change then runs
-// again, with the count the client sent. A caller that has a transaction open
+// again, with the entry the client sent. A caller that has a transaction open
 // already leaves the refusal to it. Other stores shared by several filers have
 // no such guard, nor has a change inside a transaction of a store that does
 // not refuse such commits (the SQL stores).
@@ -327,9 +376,9 @@ func (fsw *FilerStoreWrapper) changeLinkRecord(ctx context.Context, entry *Entry
 		}
 		return store(ctx)
 	}
-	sent := entry.HardLinkCounter
+	sent := *entry
 	return fsw.lockLinkRecord(ctx, entry.HardLinkId, func(ctx context.Context) error {
-		entry.HardLinkCounter = sent
+		*entry = sent
 		return change(ctx)
 	}, store)
 }
