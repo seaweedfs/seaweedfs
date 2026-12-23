@@ -73,6 +73,11 @@ type MetaCache struct {
 	// while its rebuild wipe runs; the wipe keeps them.
 	rebuildWipeInserts map[util.FullPath]map[string]struct{}
 
+	// buildLookupAnswers holds, by name, the entries the filer answered
+	// lookups with in each directory while it is being built; the build's
+	// completion stores them. See CacheLookupAnswer.
+	buildLookupAnswers map[util.FullPath]map[string]*filer_pb.Entry
+
 	// dirVersionFloors is each cached directory's listing snapshot: the
 	// version of every child the listing covered, present or absent, unless
 	// a later event gave that child its own record. One map write per build
@@ -189,6 +194,7 @@ func NewMetaCache(dbFolder string, uidGidMapper *UidGidMapper, root util.FullPat
 		listedHardLinks:      make(map[util.FullPath][]string),
 		oversizedDirs:        make(map[util.FullPath]struct{}),
 		rebuildWipeInserts:   make(map[util.FullPath]map[string]struct{}),
+		buildLookupAnswers:   make(map[util.FullPath]map[string]*filer_pb.Entry),
 	}
 	mc.invalidateWorker = util.NewAsyncBatchWorker(func(batch []EntryInvalidation) {
 		for _, invalidation := range batch {
@@ -576,6 +582,133 @@ func (mc *MetaCache) listedCommitLocked(ctx context.Context, path util.FullPath)
 		return 0
 	}
 	return row.CommitTsNs
+}
+
+// maxBuildLookupAnswers bounds the lookup answers one directory build holds
+// for its completion (see CacheLookupAnswer). Past it an answer is dropped, and
+// its name is served from the build's listing as it was before answers were
+// kept at all.
+const maxBuildLookupAnswers = 4096
+
+// CacheLookupAnswer takes the entry the filer answered a lookup of a name in
+// dirPath with, as the filer sent it (its ids not mapped), and makes the cache
+// answer no older than that from then on. When the cache holds a newer entry by
+// now, that entry is returned with its version, as FindEntry returns it, and
+// the lookup answers with it; otherwise current is nil and the lookup answers
+// with the filer's entry.
+//
+// A filer answers from its store, and the events of another filer on the same
+// store reach this mount a batch at a time, behind the store. A lookup that
+// reads through therefore gets an entry ahead of every event applied here.
+// Returned and not kept, it was followed by the older entry the batch ended
+// at, or one from a listing taken before the answer.
+//
+// So the answer is stored at the version it carries, the commit stamp of the
+// write that produced it: events and listings at or below that stamp are held
+// back (entryVersionBlocksLocked), the events after it apply. It is not stored
+// when
+//   - it carries no commit stamp (a filer from before entries had one), so
+//     nothing orders it;
+//   - it is, or the cache holds at the path, a name of a hard-linked file: the
+//     stamp is that of the content the file's names share, and does not order
+//     the name;
+//   - the path's record or its listing's floor is at or above its stamp: a
+//     removal applied since the filer read the name must not be undone;
+//   - the entry cached at the path is this mount's own and not on the filer
+//     yet: unversioned local content, or a file with a dirty handle or a
+//     flush pending (pinnedChildFn);
+//   - the directory is not cached: its entries are not served.
+//
+// All of that is checked under the lock the write is made under: the state
+// before the lookup's RPC says nothing about it.
+//
+// The store of a directory being built is wiped and filled outside the lock,
+// and its listing may have been taken before this answer, so the answer waits
+// with the build and is stored once the listing is published
+// (publishDirectoryBuild).
+func (mc *MetaCache) CacheLookupAnswer(ctx context.Context, dirPath util.FullPath, answer *filer_pb.Entry) (current *filer.Entry, currentVersionTsNs int64) {
+	if answer == nil || answer.CommitTsNs == 0 || len(answer.HardLinkId) != 0 || mc.shouldHideEntry(dirPath.Child(answer.Name)) {
+		return nil, 0
+	}
+	// A directory that reads through has nothing to keep the answer for, and
+	// its lookups must not queue for the write lock. One that starts to be
+	// built after this look lists after the answer.
+	mc.RLock()
+	_, building := mc.buildLookupAnswers[dirPath]
+	held := building || mc.isCachedFn(dirPath)
+	mc.RUnlock()
+	if !held {
+		return nil, 0
+	}
+	mc.Lock()
+	if answers, building := mc.buildLookupAnswers[dirPath]; building {
+		// The newest answer of a name stands for the earlier ones.
+		if held := answers[answer.Name]; held != nil {
+			if held.CommitTsNs < answer.CommitTsNs {
+				answers[answer.Name] = proto.Clone(answer).(*filer_pb.Entry)
+			}
+		} else if len(answers) < maxBuildLookupAnswers {
+			answers[answer.Name] = proto.Clone(answer).(*filer_pb.Entry)
+		}
+		mc.Unlock()
+		return nil, 0
+	}
+	if !mc.isCachedFn(dirPath) {
+		mc.Unlock()
+		return nil, 0
+	}
+	// The store refuses a write for a request interrupted by now. The filer has
+	// answered it, and that is no reason to drop the listing below.
+	current, currentVersionTsNs, err := mc.cacheLookupAnswerLocked(context.WithoutCancel(ctx), dirPath, answer)
+	mc.Unlock()
+	if err != nil {
+		// The store still holds what it had, older than what the lookup is
+		// about to answer with.
+		glog.V(1).Infof("cache the filer's answer for %s: %v", dirPath.Child(answer.Name), err)
+		mc.dropListingOfRefusedUpdate(dirPath.Child(answer.Name))
+	}
+	return current, currentVersionTsNs
+}
+
+// cacheLookupAnswerLocked is CacheLookupAnswer for a directory whose entries
+// the store holds, under the cache lock.
+func (mc *MetaCache) cacheLookupAnswerLocked(ctx context.Context, dirPath util.FullPath, answer *filer_pb.Entry) (current *filer.Entry, currentVersionTsNs int64, err error) {
+	fp := dirPath.Child(answer.Name)
+	tsNs := answer.CommitTsNs
+	cached, findErr := mc.localStore.FindEntry(ctx, fp)
+	if findErr != nil && findErr != filer_pb.ErrNotFound {
+		return nil, 0, findErr
+	}
+	if cached != nil && len(cached.HardLinkId) != 0 {
+		return nil, 0, nil
+	}
+	recordTsNs, tombstone, unversioned := mc.entryVersionRecordLocked(ctx, fp)
+	if findErr == nil && cached != nil && !isTtlExpired(cached) {
+		if unversioned || (mc.pinnedChildFn != nil && mc.pinnedChildFn(cached)) {
+			return nil, 0, nil
+		}
+		// By its own version, not its listing's floor: a listing that claims a
+		// later position than the answer's and yet holds an older entry is
+		// wrong about this name, and the filer's answer is the better one.
+		if cachedTsNs := max(recordTsNs, cached.CommitTsNs); cachedTsNs >= tsNs {
+			mc.mapIdFromFilerToLocal(cached)
+			return cached, mc.entryVersionFloorLocked(fp, cachedTsNs), nil
+		}
+	} else if !tombstone {
+		// As entryVersionBlocksLocked: a record without its entry says nothing.
+		recordTsNs = 0
+	}
+	if mc.entryVersionFloorLocked(fp, recordTsNs) >= tsNs {
+		return nil, 0, nil
+	}
+	// A copy: the store rewrites the chunks of what it is given, and the
+	// lookup hands the answer on.
+	entry := filer.FromPbEntry(string(dirPath), proto.Clone(answer).(*filer_pb.Entry))
+	if err := mc.localStore.InsertEntry(ctx, entry); err != nil {
+		return nil, 0, err
+	}
+	mc.setEntryVersionLocked(ctx, fp, tsNs)
+	return nil, 0, nil
 }
 
 // dropListingOfRefusedUpdate answers an update the local store could not
@@ -1827,11 +1960,47 @@ func (mc *MetaCache) beginDirectoryBuildNow(dirPath util.FullPath) error {
 		return nil
 	}
 	mc.buildingDirs[dirPath] = &directoryBuildState{}
+	// From here the lookups answered by the filer wait for the build: its
+	// listing is not taken yet. A build that failed to complete leaves its
+	// answers until its abort; they are older than this build's listing.
+	mc.Lock()
+	mc.buildLookupAnswers[dirPath] = make(map[string]*filer_pb.Entry)
+	mc.Unlock()
 	return nil
 }
 
 func (mc *MetaCache) abortDirectoryBuildNow(dirPath util.FullPath) error {
 	delete(mc.buildingDirs, dirPath)
+	mc.Lock()
+	delete(mc.buildLookupAnswers, dirPath)
+	mc.Unlock()
+	return nil
+}
+
+// publishDirectoryBuild stores the entries the filer answered lookups with
+// while a directory was being built, each through the check CacheLookupAnswer
+// makes: over the listing's floor and the replayed events, an answer newer than
+// what they left at its name replaces it. Then it marks the directory cached,
+// unless the store refused an answer. Both under one hold of the lock: a lookup
+// answered meanwhile finds the directory either building or cached, and its
+// answer kept either way.
+//
+// A listing without a snapshot does not order the answers, and they are dropped:
+// a name it does not have can have been removed since the filer answered.
+func (mc *MetaCache) publishDirectoryBuild(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64) error {
+	mc.Lock()
+	defer mc.Unlock()
+	answers := mc.buildLookupAnswers[dirPath]
+	delete(mc.buildLookupAnswers, dirPath)
+	if snapshotTsNs == 0 {
+		answers = nil
+	}
+	for _, answer := range answers {
+		if _, _, err := mc.cacheLookupAnswerLocked(ctx, dirPath, answer); err != nil {
+			return err
+		}
+	}
+	mc.markCachedFn(dirPath)
 	return nil
 }
 
@@ -1912,11 +2081,12 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		state.bufferedEvents[i] = applied
 	}
 
-	mc.markCachedFn(dirPath)
+	publishErr := mc.publishDirectoryBuild(ctx, dirPath, snapshotTsNs)
 
 	// Re-invalidate every buffered event: each ran against a mid-build store,
 	// so a handle can hold older state than the completed directory. After
 	// markCachedFn, versioned at the snapshot to outrank the mid-build install.
+	// Also when an answer could not be stored: the events are all applied.
 	for _, event := range state.bufferedEvents {
 		if event == nil {
 			continue
@@ -1926,7 +2096,7 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		}
 		mc.applyMetadataSideEffects(event, MetadataResponseApplyOptions{InvalidateEntries: true, renamedTo: state.replayOptions[event].renamedTo})
 	}
-	return nil
+	return publishErr
 }
 
 func (mc *MetaCache) routeMetadataResponse(resp *filer_pb.SubscribeMetadataResponse) ([]*filer_pb.SubscribeMetadataResponse, map[util.FullPath][]*filer_pb.SubscribeMetadataResponse) {

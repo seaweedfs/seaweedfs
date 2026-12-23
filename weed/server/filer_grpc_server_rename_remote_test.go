@@ -446,3 +446,25 @@ func TestDeletingTagsKeepsThePendingSourceMarker(t *testing.T) {
 	assert.Empty(t, x.Extended["Seaweed-Album"])
 	assert.Equal(t, "/buckets/b/src/x.jpg", string(x.Extended[filer.ExtRemoteRenameSourceKey]), "the marker is not a tag")
 }
+
+func TestRenameCachedEntryIsNoLongerSynced(t *testing.T) {
+	// the old key goes with the rename and the new one holds nothing until
+	// remote.sync uploads the local copy: remote.uncache must not drop it
+	client := copyingRenameRemoteClient{&renameRemoteClient{}}
+	server, store := newRenameRemoteTestServer(t, client)
+	entry := remoteOnlyRenameEntry("/buckets/b/src/a.jpg", 101)
+	entry.Chunks = []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 10}}
+	entry.Remote.LastLocalSyncTsNs = entry.Mtime.UnixNano() + 1
+	store.entries["/buckets/b/src/a.jpg"] = entry
+
+	require.NoError(t, renameFile(server, "/buckets/b/src/a.jpg", "/buckets/b/dst/a.jpg"))
+
+	dst, err := store.FindEntry(context.Background(), "/buckets/b/dst/a.jpg")
+	require.NoError(t, err)
+	require.NotNil(t, dst.Remote)
+	assert.Zero(t, dst.Remote.LastLocalSyncTsNs)
+	assert.Equal(t, `"orig"`, dst.Remote.RemoteETag)
+	assert.Len(t, dst.GetChunks(), 1)
+	assert.NotZero(t, entry.Remote.LastLocalSyncTsNs, "the source entry's stamp is not touched")
+	assert.Equal(t, []string{"delete origin/src/a.jpg"}, client.recorded())
+}

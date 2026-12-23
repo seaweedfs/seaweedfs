@@ -378,7 +378,7 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 func applyObjectRetention(entry *filer_pb.Entry, retention *ObjectRetention, bypassGovernance bool) error {
 	// Check if object is already under retention
 	if entry.Extended != nil {
-		if existingMode, exists := entry.Extended[s3_constants.ExtObjectLockModeKey]; exists {
+		if existingMode, exists := entry.Extended[s3_constants.ExtObjectLockModeKey]; exists && !retentionExpired(entry) {
 			// Check if attempting to change retention mode
 			if retention.Mode != "" && string(existingMode) != retention.Mode {
 				// Attempting to change retention mode
@@ -434,6 +434,13 @@ func applyObjectRetention(entry *filer_pb.Entry, retention *ObjectRetention, byp
 		entry.WormEnforcedAtTsNs = time.Now().UnixNano()
 	}
 	return nil
+}
+
+// retentionExpired reports whether the entry's retain-until date has passed: the
+// retention protects the object no more, so any other one may replace it.
+func retentionExpired(entry *filer_pb.Entry) bool {
+	timestamp, err := strconv.ParseInt(string(entry.Extended[s3_constants.ExtRetentionUntilDateKey]), 10, 64)
+	return err == nil && !time.Unix(timestamp, 0).After(time.Now())
 }
 
 // objectUpdateMiss reports an object gone before its in-place update as

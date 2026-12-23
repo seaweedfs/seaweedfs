@@ -4,7 +4,7 @@ package auth
 import (
 	"fmt"
 
-	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
+	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	"golang.org/x/crypto/ssh"
 )
 

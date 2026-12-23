@@ -27,7 +27,7 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 	// Get actual partition assignment from broker
 	actualPartition, leader, err := bc.getActualPartitionAssignment(ctx, topic, partition)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get partition assignment: %v", err)
+		return nil, leaderLost(ctx, fmt.Errorf("failed to get partition assignment: %w", err))
 	}
 
 	// Create FetchMessage request
@@ -53,7 +53,7 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 	// Call FetchMessage RPC (simple request/response)
 	resp, err := bc.fetchMessage(ctx, leader, req)
 	if err != nil {
-		return nil, fmt.Errorf("FetchMessage RPC failed: %v", err)
+		return nil, leaderLost(ctx, fmt.Errorf("FetchMessage RPC failed: %w", err))
 	}
 
 	// The caller retries at startOffset, or resets the consumer when the offset is out of range.
@@ -63,6 +63,9 @@ func (bc *BrokerClient) FetchMessagesStateless(ctx context.Context, topic string
 			return nil, fmt.Errorf("%w: broker error: %s (code=%d)", ErrKafkaStorageError, resp.Error, resp.ErrorCode)
 		case kafkaErrorCodeOffsetOutOfRange:
 			return nil, fmt.Errorf("%w: broker error: %s (code=%d, log start %d)", ErrOffsetOutOfRange, resp.Error, resp.ErrorCode, resp.LogStartOffset)
+		}
+		if resp.ErrorCode == partitionNotOnBroker {
+			return nil, fmt.Errorf("%w: broker error: %s (code=%d)", ErrNotLeaderOrFollower, resp.Error, resp.ErrorCode)
 		}
 		return nil, fmt.Errorf("broker error: %s (code=%d)", resp.Error, resp.ErrorCode)
 	}
@@ -190,8 +193,20 @@ func (bc *BrokerClient) fetchMessage(ctx context.Context, leader string, req *mq
 		resp, err = client.FetchMessage(ctx, req)
 		return err
 	})
-	if ctx.Err() == nil && (err != nil || resp.ErrorCode == 1) {
+	if ctx.Err() == nil && (err != nil || resp.ErrorCode == partitionNotOnBroker) {
 		bc.invalidatePartitionAssignment(req.Topic.GetName())
 	}
 	return resp, err
+}
+
+// partitionNotOnBroker is the FetchMessage error code of a broker that does not hold the partition.
+const partitionNotOnBroker = 1
+
+// leaderLost marks a fetch or publish whose leader could not be found or reached, so the client looks
+// the partition up again and backs off. A call that only ran out of time is left as it is.
+func leaderLost(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrNotLeaderOrFollower, err)
 }

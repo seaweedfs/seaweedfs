@@ -122,8 +122,12 @@ func (cb *CircuitBreaker) limitHandler(f func(w http.ResponseWriter, r *http.Req
 		if refuseForMemoryPressure(w, r, memoryPressureKind) {
 			return
 		}
-		// Apply upload limiting for write actions if configured
-		if action == s3_constants.ACTION_WRITE && cb.uploadLimited() {
+		// DeleteObject uploads nothing, so it takes no upload slot.
+		// AbortMultipartUpload keeps one: clients that stop together abort
+		// together, and only the slot bounds that burst on the filer's store.
+		// DeleteObjects, a POST, keeps one for the body it reads into memory.
+		deleteObject := r.Method == http.MethodDelete && !r.URL.Query().Has("uploadId")
+		if action == s3_constants.ACTION_WRITE && !deleteObject && cb.uploadLimited() {
 			charged := cb.uploadCharge(r)
 			if !cb.waitForUploadSlot(w, r, charged) {
 				return

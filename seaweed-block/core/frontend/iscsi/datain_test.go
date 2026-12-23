@@ -1,6 +1,10 @@
 package iscsi
 
-import "testing"
+import (
+	"math"
+	"strconv"
+	"testing"
+)
 
 func dataInReq(itt uint32, expected uint32) *PDU {
 	req := &PDU{}
@@ -65,11 +69,59 @@ func TestDataInWriter_OverflowResidual(t *testing.T) {
 	if len(pdus) != 1 {
 		t.Fatalf("pdus=%d want 1", len(pdus))
 	}
+	if got := string(pdus[0].DataSegment); got != "abcd" {
+		t.Fatalf("data=%q want only the 4 bytes expected", got)
+	}
 	if got := pdus[0].ResidualCount(); got != 6 {
 		t.Fatalf("residual=%d want 6", got)
 	}
 	if flags := pdus[0].OpSpecific1(); flags&FlagO == 0 || flags&FlagU != 0 {
 		t.Fatalf("flags=0x%02x want overflow only", flags)
+	}
+}
+
+func TestResidualOfFourGiBOrMoreStaysAnOverflow(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("needs a 64-bit int")
+	}
+	fourGiB := uint64(1) << 32
+	for _, tc := range []struct {
+		expected uint32
+		actual   uint64
+		residual uint32
+	}{
+		{4096, fourGiB + 100, uint32(fourGiB + 100 - 4096)},
+		{0, fourGiB, math.MaxUint32},
+		{0, 2*fourGiB + 7, math.MaxUint32},
+	} {
+		p := &PDU{}
+		setResidualFlags(p, tc.expected, int(tc.actual))
+		if flags := p.OpSpecific1(); flags&FlagO == 0 || flags&FlagU != 0 {
+			t.Errorf("expected=%d actual=%d: flags=0x%02x want overflow only", tc.expected, tc.actual, flags)
+		}
+		if got := p.ResidualCount(); got != tc.residual {
+			t.Errorf("expected=%d actual=%d: residual=%d want %d", tc.expected, tc.actual, got, tc.residual)
+		}
+	}
+}
+
+func TestDataInWriter_ReadUpToTheLargestExpectedLength(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("needs a 64-bit int")
+	}
+	const maxSeg = 262144
+	edtl := uint64(math.MaxUint32)
+	data := make([]byte, int(edtl))
+	pdus := newDataInWriter(maxSeg).build(dataInReq(15, math.MaxUint32), SCSIResult{Status: StatusGood, Data: data})
+	if want := (len(data) + maxSeg - 1) / maxSeg; len(pdus) != want {
+		t.Fatalf("pdus=%d want %d", len(pdus), want)
+	}
+	last := pdus[len(pdus)-1]
+	if got := int(last.BufferOffset()) + len(last.DataSegment); got != len(data) {
+		t.Fatalf("last PDU ends at %d want %d", got, len(data))
+	}
+	if last.OpSpecific1()&FlagS == 0 || last.OpSpecific1()&(FlagO|FlagU) != 0 {
+		t.Fatalf("last flags=0x%02x want status and no residual", last.OpSpecific1())
 	}
 }
 

@@ -11,8 +11,9 @@ type MemBuffer struct {
 	size        int
 	startTime   time.Time
 	stopTime    time.Time
-	startOffset int64 // First offset in this buffer
-	offset      int64 // Last offset in this buffer (endOffset)
+	sealedAt    time.Time // set in a buffer that retains by age only
+	startOffset int64     // First offset in this buffer
+	offset      int64     // Last offset in this buffer (endOffset)
 	// max pre-bump entry timestamp; stamped by the sealer after SealBuffer
 	maxOriginalTsNs int64
 
@@ -36,8 +37,19 @@ func (mb *MemBuffer) sharedSnapshot() []byte {
 	return mb.snapshot
 }
 
+// sealedCopyMax is the largest window kept as a copy of its own size, so that a
+// partition with little traffic does not hold BufferSize for each sealed window.
+const sealedCopyMax = BufferSize / 4
+
 type SealedBuffers struct {
-	buffers []*MemBuffer
+	buffers []*MemBuffer // oldest first
+
+	// keepFor, when set, keeps windows by age and maxBytes instead of by
+	// count, and buffers holds only windows that were sealed. See
+	// LogBuffer.RetainSealedFor.
+	keepFor  time.Duration
+	maxBytes int64
+	bytes    int64 // held by buffers
 }
 
 func newSealedBuffers(size int) *SealedBuffers {
@@ -45,15 +57,16 @@ func newSealedBuffers(size int) *SealedBuffers {
 
 	sbs.buffers = make([]*MemBuffer, size)
 	for i := 0; i < size; i++ {
-		sbs.buffers[i] = &MemBuffer{
-			buf: make([]byte, BufferSize),
-		}
+		sbs.buffers[i] = &MemBuffer{}
 	}
 
 	return sbs
 }
 
-func (sbs *SealedBuffers) SealBuffer(startTime, stopTime time.Time, buf []byte, pos int, startOffset int64, endOffset int64) (newBuf []byte) {
+// SealBuffer adds the window buf[:pos] and drops the oldest. It returns the array for
+// the next window: buf itself when a copy of the window was kept, or else the oldest one.
+// snapshot is the copy readers already have of the whole window, or nil.
+func (sbs *SealedBuffers) SealBuffer(startTime, stopTime time.Time, buf []byte, pos int, startOffset int64, endOffset int64, snapshot []byte) (newBuf []byte) {
 	oldBuf := sbs.buffers[0].buf
 	size := len(sbs.buffers)
 	for i := 0; i < size-1; i++ {
@@ -66,15 +79,45 @@ func (sbs *SealedBuffers) SealBuffer(startTime, stopTime time.Time, buf []byte, 
 		sbs.buffers[i].snapshot = sbs.buffers[i+1].snapshot // snapshot follows its window
 		sbs.buffers[i].maxOriginalTsNs = sbs.buffers[i+1].maxOriginalTsNs
 	}
+	if pos <= sealedCopyMax && len(buf) <= BufferSize {
+		// nothing writes to a snapshot, so it can stand in for the array
+		if snapshot == nil {
+			snapshot = append([]byte(nil), buf[:pos]...)
+		}
+		buf, oldBuf = snapshot, buf
+	} else if len(oldBuf) < BufferSize {
+		oldBuf = make([]byte, BufferSize)
+	}
 	sbs.buffers[size-1].buf = buf
 	sbs.buffers[size-1].size = pos
 	sbs.buffers[size-1].startTime = startTime
 	sbs.buffers[size-1].stopTime = stopTime
 	sbs.buffers[size-1].startOffset = startOffset
 	sbs.buffers[size-1].offset = endOffset
-	sbs.buffers[size-1].snapshot = nil
+	sbs.buffers[size-1].snapshot = snapshot
 	sbs.buffers[size-1].maxOriginalTsNs = 0
 	return oldBuf
+}
+
+// evictsFor reports whether the oldest window has to go before one of incoming
+// bytes is filed at now. The newest PreviousBufferCount windows always stay,
+// as they do in a buffer that keeps by count.
+func (sbs *SealedBuffers) evictsFor(incoming int64, now time.Time) bool {
+	if len(sbs.buffers) < PreviousBufferCount {
+		return false
+	}
+	return now.Sub(sbs.buffers[0].sealedAt) > sbs.keepFor || sbs.bytes+incoming > sbs.maxBytes
+}
+
+func (sbs *SealedBuffers) dropOldest() {
+	sbs.bytes -= int64(len(sbs.buffers[0].buf))
+	sbs.buffers[0] = nil // the array under the slice outlives this
+	sbs.buffers = sbs.buffers[1:]
+}
+
+func (sbs *SealedBuffers) file(sealed *MemBuffer) {
+	sbs.bytes += int64(len(sealed.buf))
+	sbs.buffers = append(sbs.buffers, sealed)
 }
 
 func (mb *MemBuffer) locateByTs(lastReadTime time.Time) (pos int, err error) {
