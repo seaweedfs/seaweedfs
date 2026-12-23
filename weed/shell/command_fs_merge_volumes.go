@@ -635,8 +635,8 @@ func (c *commandFsMergeVolumes) addReplica(server pb.ServerAddress, volume *mast
 // failed mark may still have landed, unless a mark that refuses deletes, such
 // as a scrub's, has replaced the merge's since. A replica that turned readonly
 // after the volume list was read stops the merge and keeps its mark. One that
-// already took only deletes keeps a persisted mark as it is, and otherwise,
-// e.g. on low disk space, which lifts once space is back, gets one.
+// already took only deletes is left as is: its status cannot tell low disk
+// space from a strict mark held only in memory, which a new mark would lift.
 func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOption, writer io.Writer, plan *mergePlan) (undo func(), err error) {
 	checkWritable := func(vid needle.VolumeId, server pb.ServerAddress) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -647,8 +647,6 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 		}
 		return err
 	}
-	// a mark an earlier merge persisted needs no new one, unlike low disk
-	// space or a transient mark, which lift
 	persistedCanDelete := func(vid needle.VolumeId, server pb.ServerAddress) (bool, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
@@ -692,12 +690,13 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 			}
 			if r.readOnly {
 				var persisted bool
-				if persisted, err = persistedCanDelete(src, r.server); err == nil && persisted {
-					fmt.Fprintf(writer, "volume %d on %s already readonly (can delete)\n", src, r.server)
+				if persisted, err = persistedCanDelete(src, r.server); err == nil {
+					if persisted {
+						fmt.Fprintf(writer, "volume %d on %s already readonly (can delete)\n", src, r.server)
+					} else {
+						fmt.Fprintf(writer, "volume %d on %s readonly (can delete) for now, left as is\n", src, r.server)
+					}
 					continue
-				}
-				if err == nil {
-					err = mark(src, r.server, false)
 				}
 			} else if err = checkWritable(src, r.server); err == nil {
 				marked = append(marked, markedReplica{src, r.server})

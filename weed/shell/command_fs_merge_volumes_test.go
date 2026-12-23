@@ -796,7 +796,7 @@ func TestMarkSourcesReadonly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mark: %v", err)
 	}
-	for name, s := range map[string]*mergeMarkVolumeServer{"first": first, "second": second, "can-delete": readOnly} {
+	for name, s := range map[string]*mergeMarkVolumeServer{"first": first, "second": second} {
 		if len(s.got) != 1 {
 			t.Fatalf("%s replica: expected one mark, got %d", name, len(s.got))
 		}
@@ -804,11 +804,11 @@ func TestMarkSourcesReadonly(t *testing.T) {
 			t.Fatalf("%s replica: expected a persisted can-delete mark of volume 7, got %v", name, req)
 		}
 	}
-	if len(strict.got) != 0 || len(merged.got) != 0 {
-		t.Fatalf("strict or already marked replica: expected no mark, got %v %v", strict.got, merged.got)
+	if len(readOnly.got) != 0 || len(strict.got) != 0 || len(merged.got) != 0 {
+		t.Fatalf("readonly replica: expected no mark, got %v %v %v", readOnly.got, strict.got, merged.got)
 	}
-	if got := strings.Count(out.String(), "marked readonly (can delete)"); got != 3 || !strings.Contains(out.String(), "already readonly (can delete)") {
-		t.Fatalf("expected three marked lines and one already marked, got %q", out.String())
+	if got := strings.Count(out.String(), "marked readonly (can delete)"); got != 2 || !strings.Contains(out.String(), "already readonly (can delete)") || !strings.Contains(out.String(), "left as is") {
+		t.Fatalf("expected two marked lines, one already marked and one left as is, got %q", out.String())
 	}
 	undo()
 	if !slices.Equal(first.writable, []uint32{7}) || !slices.Equal(second.writable, []uint32{7}) || first.strict || second.strict {
