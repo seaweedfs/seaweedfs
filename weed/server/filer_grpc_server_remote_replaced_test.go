@@ -24,12 +24,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// replaceableObject is an S3 store that has the same object under every key and
-// keeps to If-Match. The ETag and the mtime name its version.
+// replaceableObject is an S3 store that has the same object under every key. The
+// ETag and the mtime name its version.
 type replaceableObject struct {
 	mu       sync.Mutex
 	content  string // "" once it is deleted
 	version  int
+	noHead   bool // a HEAD is denied
 	requests map[string]int
 	after    func(method string, n int) // optional: runs after the nth request with method, under mu
 }
@@ -37,7 +38,9 @@ type replaceableObject struct {
 func (o *replaceableObject) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.content == "" {
+	if o.noHead && r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusForbidden)
+	} else if o.content == "" {
 		w.WriteHeader(http.StatusNotFound)
 	} else {
 		w.Header().Set("ETag", fmt.Sprintf(`"v%d"`, o.version))
@@ -203,7 +206,7 @@ func TestCacheRemoteObjectGivesUpOnAnObjectReplacedEachTime(t *testing.T) {
 func TestCacheRemoteObjectPrunesAnObjectDeletedMeanwhile(t *testing.T) {
 	object := &replaceableObject{content: "new", version: 2}
 	object.after = func(method string, _ int) {
-		if method == http.MethodHead { // the refused read's; the filer's own comes next
+		if method == http.MethodGet { // the refused read
 			object.content = ""
 		}
 	}
@@ -245,8 +248,8 @@ func TestCacheRemoteObjectKeepsALocalWriteMadeMeanwhile(t *testing.T) {
 	fs, store, entry := newReplacedObjectServer(t, object, &readingVolume{})
 	written := entry.ShallowClone()
 	written.Chunks = []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 10}}
-	object.after = func(method string, n int) {
-		if method == http.MethodHead && n == 2 { // the filer's own, after the refused read's
+	object.after = func(method string, _ int) {
+		if method == http.MethodHead {
 			store.mu.Lock()
 			store.entries[string(entry.FullPath)] = written
 			store.mu.Unlock()
@@ -278,6 +281,18 @@ func TestReadOfAReplacedRemoteObject(t *testing.T) {
 			require.Equal(t, `"v2"`, cached.Remote.RemoteETag, "a retry must find the new object")
 			require.EqualValues(t, len(content), cached.Size())
 		}
+	})
+
+	// The entry cannot follow the new object then. The read still must not take
+	// this for a fill that is impossible, and read whatever is there.
+	t.Run("the new object cannot be looked at", func(t *testing.T) {
+		object := &replaceableObject{content: "0123456789, and more", version: 2, noHead: true}
+		fs, store, entry := newReplacedObjectServer(t, object, &readingVolume{})
+		_, err := cacheObject(fs)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), "err: %v", err)
+		recorder := get(fs)
+		require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+		require.Same(t, entry, store.entries[string(entry.FullPath)])
 	})
 
 	// The fill does not take the place of an entry that somebody else changed. It

@@ -343,8 +343,13 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 			go fs.reclaimRemoteCacheSpace(fs.evictCtx(), entry.Remote.RemoteSize, nil)
 		}
 		if errors.Is(err, remote_storage.ErrRemoteObjectChanged) {
-			if err = fs.followRemoteObject(ctx, lockPath, entry, storageConf, remoteLocation); err == nil {
+			switch followErr := fs.followRemoteObject(ctx, lockPath, entry, storageConf, remoteLocation); {
+			case followErr == nil:
 				return nil, errRemoteEntryFollowed
+			case errors.Is(followErr, remote_storage.ErrRemoteObjectNotFound):
+				err = followErr // deleted by now
+			default:
+				err = fmt.Errorf("%w, and its entry does not follow: %v", err, followErr)
 			}
 		}
 		fs.pruneEntryMissingFromRemote(ctx, lockPath, entry, err)
@@ -489,7 +494,7 @@ func IsPermanentCacheError(err error) bool {
 // which the sync deletes only while the stamp describes it.
 func (fs *FilerServer) followRemoteObject(ctx context.Context, p util.FullPath, fetched *filer.Entry, storageConf *remote_pb.RemoteConf, remoteLocation *remote_pb.RemoteStorageLocation) error {
 	if !isPrunableRemoteEntry(fetched) || fetched.FileSize != uint64(fetched.Remote.RemoteSize) || len(fetched.Extended[filer.ExtRemoteRenameSourceKey]) > 0 {
-		return remote_storage.ErrRemoteObjectChanged
+		return errors.New("it is more than a view of the object")
 	}
 	client, err := BuildGuardedRemoteStorageClient(ctx, storageConf, fs.option.AllowUntrustedRemoteEndpoints)
 	if err != nil {

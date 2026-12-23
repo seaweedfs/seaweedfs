@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -559,44 +560,38 @@ func TestS3ReadNotFoundClassification(t *testing.T) {
 	}
 }
 
-// objectRoundTripper serves "content" as an object with etag. A GET with another
-// If-Match is refused, and with refusal set, one with any If-Match.
+// objectRoundTripper serves content with etag, if any. It does not know If-Match.
 type objectRoundTripper struct {
-	etag     string
-	refusal  int
-	requests []string
+	etag, content string
+	requests      []string
 }
 
 func (o *objectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	ifMatch := req.Header.Get("If-Match")
-	o.requests = append(o.requests, strings.TrimSpace(req.Method+" "+ifMatch))
+	o.requests = append(o.requests, req.Method)
 	rec := httptest.NewRecorder()
-	switch {
-	case ifMatch != "" && o.refusal != 0:
-		rec.WriteHeader(o.refusal)
-	default:
+	if o.etag != "" {
 		rec.Header().Set("ETag", o.etag)
-		http.ServeContent(rec, req, "", time.Unix(1700000000, 0), strings.NewReader("content"))
 	}
+	http.ServeContent(rec, req, "", time.Unix(1700000000, 0), strings.NewReader(o.content))
 	resp := rec.Result()
 	resp.Request = req
 	return resp, nil
 }
 
 func TestS3ReadIfMatch(t *testing.T) {
+	noRange := errors.New("InvalidRange")
 	tests := []struct {
-		name     string
-		ifMatch  string
-		store    objectRoundTripper
-		wantErr  error
-		requests []string
+		name    string
+		ifMatch string
+		store   objectRoundTripper
+		wantErr error
 	}{
-		{"same object", `"v1"`, objectRoundTripper{etag: `"v1"`}, nil, []string{`GET "v1"`}},
-		{"replaced object", `"v1"`, objectRoundTripper{etag: `"v2"`}, remote_storage.ErrRemoteObjectChanged, []string{`GET "v1"`, "HEAD"}},
-		{"no condition", "", objectRoundTripper{etag: `"v2"`}, nil, []string{"GET"}},
-		{"store refuses its own ETag", `"v1"`, objectRoundTripper{etag: `"v1"`, refusal: http.StatusPreconditionFailed}, nil, []string{`GET "v1"`, "HEAD", "GET"}},
-		{"store takes no condition", `"v1"`, objectRoundTripper{etag: `"v1"`, refusal: http.StatusNotImplemented}, nil, []string{`GET "v1"`, "HEAD", "GET"}},
-		{"store takes no condition, replaced object", `"v1"`, objectRoundTripper{etag: `"v2"`, refusal: http.StatusNotImplemented}, remote_storage.ErrRemoteObjectChanged, []string{`GET "v1"`, "HEAD"}},
+		{"same object", `"v1"`, objectRoundTripper{etag: `"v1"`, content: "content"}, nil},
+		{"replaced object", `"v1"`, objectRoundTripper{etag: `"v2"`, content: "content"}, remote_storage.ErrRemoteObjectChanged},
+		{"replaced object that ends before the range", `"v1"`, objectRoundTripper{etag: `"v2"`, content: "c"}, remote_storage.ErrRemoteObjectChanged},
+		{"store that names no ETag", `"v1"`, objectRoundTripper{content: "content"}, nil},
+		{"any object", "", objectRoundTripper{etag: `"v2"`, content: "content"}, nil},
+		{"any object, ends before the range", "", objectRoundTripper{etag: `"v2"`, content: "c"}, noRange},
 	}
 	for _, tt := range tests {
 		loc := &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: "/obj.bin", IfMatchEtag: tt.ifMatch}
@@ -614,11 +609,17 @@ func TestS3ReadIfMatch(t *testing.T) {
 			t.Run(tt.name+"/"+via, func(t *testing.T) {
 				store := tt.store
 				data, err := read(newS3ClientWithTransport(t, &store, false))
-				require.ErrorIs(t, err, tt.wantErr)
-				if tt.wantErr == nil {
+				switch tt.wantErr {
+				case nil:
+					require.NoError(t, err)
 					require.Equal(t, "nten", string(data))
+				case noRange:
+					require.Error(t, err)
+					require.NotErrorIs(t, err, remote_storage.ErrRemoteObjectChanged)
+				default:
+					require.ErrorIs(t, err, tt.wantErr)
 				}
-				require.Equal(t, tt.requests, store.requests)
+				require.Equal(t, []string{http.MethodGet}, store.requests, "one request is enough")
 			})
 		}
 	}

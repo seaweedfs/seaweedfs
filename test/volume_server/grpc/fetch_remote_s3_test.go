@@ -305,17 +305,19 @@ func TestFetchAndWriteNeedleTellsAnObjectThatIsGoneOrReplaced(t *testing.T) {
 
 	for i, tt := range []struct {
 		name, path, ifMatch string
+		offset              int64
 		wantCode            codes.Code
 		wantText            string
 	}{
-		{"any object", "/object", "", codes.OK, ""},
-		{"same object", "/object", `"v2"`, codes.OK, ""},
-		{"replaced object", "/object", `"v1"`, codes.FailedPrecondition, remote_storage.ErrRemoteObjectChanged.Error()},
-		{"missing object", "/gone", "", codes.NotFound, remote_storage.ErrRemoteObjectNotFound.Error()},
+		{"any object", "/object", "", 0, codes.OK, ""},
+		{"same object", "/object", `"v2"`, 0, codes.OK, ""},
+		{"replaced object", "/object", `"v1"`, 0, codes.FailedPrecondition, remote_storage.ErrRemoteObjectChanged.Error()},
+		{"replaced object that ends before the range", "/object", `"v1"`, 100, codes.FailedPrecondition, remote_storage.ErrRemoteObjectChanged.Error()},
+		{"missing object", "/gone", "", 0, codes.NotFound, remote_storage.ErrRemoteObjectNotFound.Error()},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := grpcClient.FetchAndWriteNeedle(ctx, &volume_server_pb.FetchAndWriteNeedleRequest{
-				VolumeId: volumeID, NeedleId: uint64(i + 1), Cookie: 1, Size: int64(len("content")),
+				VolumeId: volumeID, NeedleId: uint64(i + 1), Cookie: 1, Offset: tt.offset, Size: int64(len("content")),
 				RemoteConf: &remote_pb.RemoteConf{
 					Name: "test-s3-if-match", Type: "s3",
 					S3AccessKey: "admin", S3SecretKey: "admin",
