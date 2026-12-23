@@ -1,0 +1,123 @@
+package mount
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+)
+
+// resendFiler is appendFiler, dropping the chunks of an append that are in the
+// entry already, as a filer that reports the capability does. The first refuse calls fail before
+// they store anything.
+type resendFiler struct {
+	*appendFiler
+	refuse  int32
+	refused error
+}
+
+func (s *resendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+	if s.appends.Load() < s.refuse {
+		s.appends.Add(1)
+		return nil, s.refused
+	}
+	s.mu.Lock()
+	req.Chunks, _ = filer_pb.AppendRunUnlisted(req.Chunks, filer_pb.ListedFileIds(s.stored.GetChunks()))
+	s.mu.Unlock()
+	return s.appendFiler.AppendToEntry(ctx, req)
+}
+
+func newResendFlush(t *testing.T) (*WFS, *FileHandle, *resendFiler) {
+	t.Helper()
+	pause := appendResendPause
+	appendResendPause = time.Millisecond
+	t.Cleanup(func() { appendResendPause = pause })
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.capabilities = append(fake.capabilities, filer_pb.CapabilityAppendResend)
+	resend := &resendFiler{appendFiler: fake}
+	startFakeFiler(t, wfs, resend)
+	wfs.option.VolumeServerAccess = "direct"
+	wfs.filerCaps.Store(nil)
+	return wfs, fh, resend
+}
+
+// The filer stored the append and its reply was lost: the flush succeeds and
+// the record is in the file once.
+func TestAppendWhoseReplyIsLostSucceeds(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	fake.dropAppendReply = true
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK: the record is in the file", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1: the lookup shows the record", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake.appendFiler)
+}
+
+// The connection broke before the filer stored anything, as when it restarts:
+// the append is sent again.
+func TestAppendThatDidNotArriveIsSentAgain(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	fake.refuse, fake.refused = 2, status.Error(codes.Unavailable, "connection reset by peer")
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK after a resend", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake.appendFiler)
+}
+
+// Nothing answers for as long as a flush tries, while the first attempt did
+// store the record. The flush fails, the handle keeps the record, and its next
+// flush neither loses it nor stores it twice.
+func TestAppendWithoutAnAnswerIsKeptForTheNextFlush(t *testing.T) {
+	shortFilerRetry(t)
+	wfs, fh, fake := newResendFlush(t)
+	fake.dropAppendReply = true
+	fake.failLookups.Store(true)
+	timeout := metadataFlushTimeout
+	metadataFlushTimeout = 2 * time.Second
+	t.Cleanup(func() { metadataFlushTimeout = timeout })
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	if !fh.dirtyMetadata {
+		t.Fatal("the handle gave the record up")
+	}
+	fake.dropAppendReply = false
+	fake.failLookups.Store(false)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("the next fsync = %v, want OK", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake.appendFiler)
+}
+
+// A refusal is not sent again.
+func TestAppendThatIsRefusedIsNotSentAgain(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	fake.refuse, fake.refused = 100, status.Error(codes.PermissionDenied, "read only")
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("close = %v, want EIO", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	}
+}
+
+// A filer that does not report the capability would store the record twice: the
+// append is not sent again.
+func TestAppendIsNotSentAgainToAFilerThatWouldStoreItTwice(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	fake.capabilities = []string{filer_pb.CapabilityAppendConditions}
+	fake.refuse, fake.refused = 1, status.Error(codes.Unavailable, "connection reset by peer")
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("close = %v, want EIO", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	}
+}

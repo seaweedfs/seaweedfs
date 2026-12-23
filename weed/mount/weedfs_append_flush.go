@@ -54,8 +54,9 @@ import (
 // after it. It reaches the application as EIO whatever it wraps (an
 // Unavailable maps to EAGAIN elsewhere, and a writer that retries on EAGAIN
 // would take the next, empty, flush for its record's). The record may or may
-// not be in the file, and it is never sent again (AppendToEntry has no request
-// id, so a second send after a lost reply places it twice): the handle gives
+// not be in the file, and it is not sent again (AppendToEntry has no request
+// id, so with a filer that does not report CapabilityAppendResend a second send
+// after a lost reply places it twice, see append_resend.go): the handle gives
 // its appended bytes up and takes the stored entry. A reader that must tell a
 // record placed twice by a writer's own retry dedupes by the record's own id.
 // No chunk is freed here: a placed record's chunks freed would read as an
@@ -255,9 +256,11 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	// entry without an inode is checked for existence only.
 	request := &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name, Chunks: tail,
 		MustExist: true, ExpectedInode: base.GetAttributes().GetInode()}
-	callCtx, end := commit.begin(ctx)
-	resp, err := wfs.appendToEntryOnce(callCtx, request)
-	end()
+	resp, kept, err := wfs.appendResending(ctx, path, base, request, commit)
+	if kept {
+		glog.Errorf("append %s fh %d through the filer, kept for the next flush: %v", path, fh.fh, err)
+		return true, &appendRefusedError{err: err}
+	}
 	if filer_pb.IsNotWriteOwner(err) {
 		// Refused before anything was stored, while the filers' rings
 		// disagree on the entry's owner: the bytes stay for a retry.

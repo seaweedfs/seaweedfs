@@ -2164,6 +2164,22 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	} else if err := checkAppendStoredRepresentation(entry, req.GetChunks()); err != nil {
 		return &filer_pb.AppendToEntryResponse{}, err
 	}
+	if listed := entry.GetChunks(); len(req.Chunks) > 0 && slices.ContainsFunc(listed, func(c *filer_pb.FileChunk) bool {
+		return filer_pb.FileIdOf(c) == filer_pb.FileIdOf(req.Chunks[0])
+	}) {
+		// A caller that lost the reply of an append sends it again. Its chunks
+		// that are in the entry already are not added a second time: only the
+		// caller's own append lists them, as nobody else has their file ids.
+		// Chunks folded into a manifest since are not found.
+		var interleaved bool
+		req.Chunks, interleaved = filer_pb.AppendRunUnlisted(req.Chunks, filer_pb.ListedFileIds(listed))
+		if interleaved {
+			glog.WarningfCtx(ctx, "AppendToEntry %s: some chunks of this append are in the entry, but not as its leading part; appending all", fullpath)
+		}
+		if len(req.Chunks) == 0 {
+			return &filer_pb.AppendToEntryResponse{LogTsNs: fs.filer.LogFenceTsNs()}, nil
+		}
+	}
 	offset = int64(entry.Size())
 
 	for _, chunk := range req.Chunks {
