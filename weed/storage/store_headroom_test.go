@@ -1,11 +1,13 @@
 package storage
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -410,4 +412,31 @@ func TestReserveReplacedLocation(t *testing.T) {
 	if got := s.ReserveReplacedLocation(vid, types.HardDriveType, 30*testMiB); got != nil {
 		t.Errorf("no room for the .vif: location = %v, want none", got)
 	}
+}
+
+// Heartbeat adjustments can overlap reloads and volume and EC shard placement.
+func TestMaxVolumeCountConcurrentAccessRace(t *testing.T) {
+	s, loc, _ := newHeadroomStore(t, 100*testMiB, 10*testMiB)
+	s.SetVolumeSizeLimit(30 * testMiB)
+	s.MaybeAdjustVolumeMax()
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 200 {
+			s.MaybeAdjustVolumeMax()
+		}
+	})
+	wg.Go(s.LoadNewVolumes)
+	for range 200 {
+		if !s.hasFreeDiskLocation(loc) || s.FindFreeLocation(nil) != loc {
+			t.Error("expected space for a volume")
+		}
+		if got := ecFreeShardCount(loc, erasure_coding.DataShardsCount); got != 3*erasure_coding.DataShardsCount {
+			t.Errorf("free shards = %d, want three volumes of shards", got)
+		}
+		if got := s.CollectHeartbeat().MaxVolumeCounts[string(loc.DiskType)]; got != 3 {
+			t.Errorf("heartbeat reported %d slots, want 3", got)
+		}
+	}
+	wg.Wait()
 }
