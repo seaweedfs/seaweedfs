@@ -328,34 +328,25 @@ func guestWritesTracked(c *nvmeInitiator, lba uint64, n int, tag string) (map[ui
 	return acked, batch
 }
 
-// guestFlush is one guest flush: when it began and whether it was acknowledged.
-type guestFlush struct {
-	began time.Time
-	ok    bool
-}
-
-// guestFlushesUntilRefused writes 4 KiB blocks from lba and flushes every 8,
-// timing each flush, until a write or a flush is refused or d passes; the
-// refused one is the last in the list.
-func guestFlushesUntilRefused(c *nvmeInitiator, lba uint64, d time.Duration, tag string) []guestFlush {
-	var out []guestFlush
+// guestUntilRefused writes 4 KiB blocks from lba and flushes every 8 until
+// a write or a flush is refused or d passes: it returns the flushes
+// acknowledged and the refusal (nil: none within d).
+func guestUntilRefused(c *nvmeInitiator, lba uint64, d time.Duration, tag string) (int, error) {
+	acked := 0
 	end := time.Now().Add(d)
 	for i := 0; time.Now().Before(end); i++ {
 		b := []byte(strings.Repeat(fmt.Sprintf("%s-%08d|", tag, i), 4096/(len(tag)+10)+1)[:4096])
-		if c.tryWrite(lba+uint64(i%namedGuestBlocks), b) != nil {
-			out = append(out, guestFlush{began: time.Now()})
-			return out
+		if err := c.tryWrite(lba+uint64(i%namedGuestBlocks), b); err != nil {
+			return acked, fmt.Errorf("write %d refused: %w", i, err)
 		}
 		if i%8 == 7 {
-			f := guestFlush{began: time.Now()}
-			f.ok = c.tryFlush() == nil
-			out = append(out, f)
-			if !f.ok {
-				return out
+			if err := c.tryFlush(); err != nil {
+				return acked, fmt.Errorf("flush after write %d refused: %w", i, err)
 			}
+			acked++
 		}
 	}
-	return out
+	return acked, nil
 }
 
 func checkAcked(t *testing.T, c *nvmeInitiator, acked map[uint64][]byte, when string) {

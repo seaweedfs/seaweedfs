@@ -3,6 +3,7 @@
 package main_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -64,12 +65,11 @@ type faultFiler struct {
 	// the write's outcome cannot be settled by a read after it.
 	holdRdAtFault bool
 
-	// foreign writes another writer's record for faultApplyForeignLoseReply; foreignAt is when it landed
-	// (zero: not yet), foreignErr its answer, and readsAfter the times of every read of the record after it.
+	// foreign writes another writer's record for faultApplyForeignLoseReply; foreignErr is its answer and
+	// foreignRec the record read back from the store right after it (nil: not landed or not read back).
 	foreign    func() error
-	foreignAt  time.Time
 	foreignErr error
-	readsAfter []time.Time
+	foreignRec *filerpb.Entry
 }
 
 // heldRequests returns the held updates without applying them.
@@ -207,8 +207,16 @@ func (p *faultFiler) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequ
 			return nil, err
 		}
 		ferr := p.foreign()
+		var back *filerpb.Entry
+		if ferr == nil {
+			if rb, err := p.backend.LookupDirectoryEntry(context.Background(), &filerpb.LookupDirectoryEntryRequest{Directory: p.dir, Name: p.name}); err != nil { // R10 runs on a named record: p.name is set
+				ferr = fmt.Errorf("the foreign record's read-back: %w", err)
+			} else {
+				back = rb.Entry
+			}
+		}
 		p.mu.Lock()
-		p.foreignAt, p.foreignErr = time.Now(), ferr
+		p.foreignErr, p.foreignRec = ferr, back
 		p.mu.Unlock()
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -224,9 +232,6 @@ func (p *faultFiler) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequ
 func (p *faultFiler) LookupDirectoryEntry(ctx context.Context, r *filerpb.LookupDirectoryEntryRequest) (*filerpb.LookupDirectoryEntryResponse, error) {
 	p.mu.Lock()
 	hold := p.holdRd && p.isHead(r.Directory, r.Name)
-	if !p.foreignAt.IsZero() && p.isHead(r.Directory, r.Name) {
-		p.readsAfter = append(p.readsAfter, time.Now())
-	}
 	p.mu.Unlock()
 	if hold {
 		<-ctx.Done()
@@ -341,11 +346,13 @@ func holderLog(t *testing.T, d *daemon, subs ...string) {
 }
 
 // (R10) A NAMED volume's own record write lands; before the store answers, another writer's record goes over it
-// (Live, another holder and copy, epoch+1), then the reply is lost. The holder settles by reading the record,
-// finds the binding gone and ends: exit 75 binding_lost. Property: no guest flush that BEGAN after the holder's
-// first read of the record past the foreign write is acknowledged; the record stays the other writer's.
+// (Live, another holder and copy, epoch+1) and is read back from the store; then the reply is lost. The holder
+// settles by reading the record, finds the binding gone and ends. Released on four observations, none inferred from
+// timing: the foreign record read back from the store; the guest's own I/O actually refused; exit 75 binding_lost;
+// the record afterwards byte-for-byte the foreign one (the holder wrote nothing over it). The exact rule that no
+// write is admitted after the latch is the unit row's (core/frontend/durable/block12_settler_loss_guest_io_test.go), not claimed here.
 // RED CONTROL (SWBLOCK_R10_CONTROL=unbound): the same loss on a volume without a name, which has no binding
-// (in 1.2 it keeps the 1.1 lease rule): the holder goes on acknowledging, so the property fails.
+// (in 1.2 it keeps the 1.1 lease rule): no binding_lost exit, so the row fails.
 func TestBlock12AttackRule2_SettlerLossStopsGuestIO(t *testing.T) {
 	if os.Getenv("SWBLOCK_R10_CONTROL") == "unbound" {
 		r10UnboundControl(t)
@@ -360,40 +367,38 @@ func TestBlock12AttackRule2_SettlerLossStopsGuestIO(t *testing.T) {
 		})
 	}
 	e.f.arm(faultApplyForeignLoseReply)
-	flushes := guestFlushesUntilRefused(c, 4096, 2*time.Minute, "r10")
+	acked, refused := guestUntilRefused(c, 4096, 2*time.Minute, "r10")
 	code := u.awaitExit(120 * time.Second)
 	c.close()
 	e.f.mu.Lock()
-	foreignAt, foreignErr, reads := e.f.foreignAt, e.f.foreignErr, append([]time.Time(nil), e.f.readsAfter...)
+	foreignErr, foreign := e.f.foreignErr, e.f.foreignRec
 	e.f.mu.Unlock()
-	t.Logf("OBSERVED store front: %v; foreign record at %s (err %v); the holder's reads of the record after it: %d",
-		e.f.log(), foreignAt.UTC().Format("15:04:05.000"), foreignErr, len(reads))
-	if foreignAt.IsZero() || foreignErr != nil {
-		t.Fatalf("setup: the foreign record write did not land (at %v, err %v); store front saw %v", foreignAt, foreignErr, e.f.log())
+	t.Logf("OBSERVED store front: %v; foreign write err %v; guest: %d flushes acknowledged, then %v; exit %d", e.f.log(), foreignErr, acked, refused, code)
+	if foreignErr != nil || foreign == nil {
+		t.Fatalf("setup: the foreign record did not land and read back (err %v); store front saw %v", foreignErr, e.f.log())
 	}
-	if len(reads) == 0 {
-		t.Fatalf("the holder never read the record after the foreign write; exit %d; its log ends:\n%s", code, u.cur.tail(30))
+	g, err := strconv.ParseUint(string(foreign.Extended["swb.layout.gen"]), 10, 64)
+	if err != nil {
+		t.Fatalf("the foreign record's generation: %v", err)
 	}
-	read := reads[0]
-	var after, ackedAfter int
-	for _, f := range flushes {
-		if f.began.After(read) {
-			after++
-			if f.ok {
-				ackedAfter++
-			}
-		}
+	if h, _, err := layout.DecodeNamedHead(foreign.Content, g, nil); err != nil || h.Holder != "intruder/r1" {
+		t.Fatalf("the foreign record read back is not the other writer's (holder %q, err %v)", h.Holder, err)
 	}
-	t.Logf("OBSERVED %d guest flushes, %d began after the holder's first read of the record (%s), %d of those acknowledged; exit %d",
-		len(flushes), after, read.UTC().Format("15:04:05.000"), ackedAfter, code)
-	if ackedAfter > 0 {
-		t.Errorf("VIOLATION (R10): the holder acknowledged %d guest flushes that began after its read of a different higher record", ackedAfter)
+	if refused == nil {
+		t.Errorf("the guest's I/O was never refused within the bound after the binding was lost (%d flushes acknowledged)", acked)
 	}
 	if code != 75 || !u.cur.has("binding_lost") {
 		t.Errorf("the lost binding ended the process with %d (want 75 binding_lost); its log ends:\n%s", code, u.cur.tail(30))
 	}
-	if rec := e.record(t); rec.Holder != "intruder/r1" {
-		t.Errorf("the record after the loss is held by %q; want the other writer's intruder/r1 (the holder wrote over it)", rec.Holder)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	now, err := e.f.backend.LookupDirectoryEntry(ctx, &filerpb.LookupDirectoryEntryRequest{Directory: e.f.dir, Name: e.f.name})
+	if err != nil {
+		t.Fatalf("the record after the loss: %v", err)
+	}
+	if !bytes.Equal(now.Entry.Content, foreign.Content) || string(now.Entry.Extended["swb.layout.gen"]) != string(foreign.Extended["swb.layout.gen"]) {
+		t.Errorf("the record changed after the foreign write (gen %s -> %s): the holder wrote over the other writer's record",
+			foreign.Extended["swb.layout.gen"], now.Entry.Extended["swb.layout.gen"])
 	}
 }
 
