@@ -557,7 +557,7 @@ func (s3a *S3ApiServer) updateBucketEntry(bucket string, change func(entry *file
 			if err := change(entry); err != nil {
 				return err
 			}
-			err = s3a.conditionalUpdateEntry(s3a.bucketRoot(bucket), entry, expected)
+			_, err = s3a.conditionalUpdateEntry(s3a.bucketRoot(bucket), entry, expected)
 		}
 		if status.Code(err) == codes.FailedPrecondition && attempt < 3 {
 			if s3a.objectWriteLockClient != nil {
