@@ -151,18 +151,29 @@ func ReplicateRename(dst sink.ReplicationSink, oldKey, newKey string, sourcePath
 		return mover.MoveEntry(oldKey, newKey, event.OldEntry, event.NewEntry, event.Signatures)
 	}
 
-	// File sinks skip uncached remote content without an error. Skip the
-	// whole rename in that case so we keep the copy under its old name.
+	var skip bool
 	if !event.NewEntry.IsDirectory {
-		if skip, err := repl_util.SkipRemoteOnly(newKey, event.NewEntry); skip || err != nil {
+		var err error
+		skip, err = repl_util.SkipRemoteOnly(newKey, event.NewEntry)
+		if err != nil {
 			return err
 		}
 	}
-
-	// Publish the new name first so an interrupted copy leaves the old one intact.
-	glog.V(4).Infof("creating renamed %v", newKey)
-	if err := sink.CreateRenameTarget(dst, newKey, sourcePath, event.NewEntry, event.Signatures); err != nil {
-		return fmt.Errorf("create renamed entry %v: %w", newKey, err)
+	if skip {
+		// A snapshot may already have backed up a newer version at the new name.
+		checker, ok := dst.(sink.RenameTargetChecker)
+		if !ok {
+			return nil
+		}
+		if newer, err := checker.RenameTargetSuperseded(newKey, sourcePath, event.NewEntry); err != nil || !newer {
+			return err
+		}
+	} else {
+		// Publish the new name first so an interrupted copy leaves the old one intact.
+		glog.V(4).Infof("creating renamed %v", newKey)
+		if err := sink.CreateRenameTarget(dst, newKey, sourcePath, event.NewEntry, event.Signatures); err != nil {
+			return fmt.Errorf("create renamed entry %v: %w", newKey, err)
+		}
 	}
 	if err := sink.DeleteEntryVersion(dst, oldKey, event.OldEntry, mutationTsNs, false, false, event.Signatures); err != nil {
 		return fmt.Errorf("delete old entry %v: %w", oldKey, err)

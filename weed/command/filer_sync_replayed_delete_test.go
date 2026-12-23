@@ -29,18 +29,14 @@ func (s *liveEntriesFiler) LookupDirectoryEntry(ctx context.Context, req *filer_
 	return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 }
 
-func TestGenProcessFunctionLocalSinkKeepsPathTheSourceRecreated(t *testing.T) {
+func startLiveEntriesFiler(t *testing.T, entries map[string]*filer_pb.Entry) *source.FilerSource {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, &liveEntriesFiler{entries: map[string]*filer_pb.Entry{
-		"/src/dir/recreated":  {Name: "recreated", CommitTsNs: 300, Attributes: &filer_pb.FuseAttributes{}},
-		"/src/dir/renamed":    {Name: "renamed", CommitTsNs: 300, Attributes: &filer_pb.FuseAttributes{}},
-		"/src/dir/peer":       {Name: "peer", CommitTsNs: 350, Attributes: &filer_pb.FuseAttributes{}},
-		"/src/dir/concurrent": {Name: "concurrent", CommitTsNs: 200, Attributes: &filer_pb.FuseAttributes{}},
-	}})
+	filer_pb.RegisterSeaweedFilerServer(server, &liveEntriesFiler{entries: entries})
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 	filerSource := &source.FilerSource{}
@@ -48,6 +44,16 @@ func TestGenProcessFunctionLocalSinkKeepsPathTheSourceRecreated(t *testing.T) {
 		t.Fatal(err)
 	}
 	filerSource.SetGrpcDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))
+	return filerSource
+}
+
+func TestGenProcessFunctionLocalSinkKeepsPathTheSourceRecreated(t *testing.T) {
+	filerSource := startLiveEntriesFiler(t, map[string]*filer_pb.Entry{
+		"/src/dir/recreated":  {Name: "recreated", CommitTsNs: 300, Attributes: &filer_pb.FuseAttributes{}},
+		"/src/dir/renamed":    {Name: "renamed", CommitTsNs: 300, Attributes: &filer_pb.FuseAttributes{}},
+		"/src/dir/peer":       {Name: "peer", CommitTsNs: 350, Attributes: &filer_pb.FuseAttributes{}},
+		"/src/dir/concurrent": {Name: "concurrent", CommitTsNs: 200, Attributes: &filer_pb.FuseAttributes{}},
+	})
 
 	target := filepath.Join(t.TempDir(), "backup")
 	dataSink := &localsink.LocalSink{Dir: target}

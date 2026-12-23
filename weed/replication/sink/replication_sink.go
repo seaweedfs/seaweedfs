@@ -32,6 +32,13 @@ type EntryMover interface {
 	MoveEntry(oldKey, newKey string, oldEntry, newEntry *filer_pb.Entry, signatures []int32) error
 }
 
+// RenameTargetChecker can recognize a rename superseded at the destination
+// even when the event has no cached bytes to copy. Only then can the driver
+// retry the guarded delete of the old name after a skipped copy.
+type RenameTargetChecker interface {
+	RenameTargetSuperseded(key string, sourcePath util.FullPath, entry *filer_pb.Entry) (bool, error)
+}
+
 // RenameTargetWriter can guard a queued rename against a newer write at the
 // target. A retry after the old name failed to delete must still retry that
 // delete even when the target has moved on.
