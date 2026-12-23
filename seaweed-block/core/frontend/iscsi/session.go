@@ -339,6 +339,15 @@ func (s *Session) handleSCSICmd(ctx context.Context, req *PDU) error {
 	edtl := req.ExpectedDataTransferLength()
 	isWrite := req.OpSpecific1()&FlagW != 0
 
+	// The target has LUN 0 only. REPORT LUNS is answered on any LUN.
+	if req.LUN() != 0 && cdb[0] != ScsiReportLuns {
+		result := absentLUN(cdb)
+		if len(result.Data) > 0 {
+			return s.sendDataInWithStatus(req, result)
+		}
+		return s.sendSCSIResponse(req, result)
+	}
+
 	var dataOut []byte
 	if isWrite && edtl > 0 {
 		// Pre-flight EDTL vs CDB consistency check. For writes

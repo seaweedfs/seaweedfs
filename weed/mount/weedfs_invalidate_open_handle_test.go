@@ -2411,9 +2411,9 @@ func TestPeerInvalidationLeavesAnotherInodesHardLinks(t *testing.T) {
 // handle lock.
 func waitForHandleLockWaiter(t *testing.T, caller string) {
 	t.Helper()
+	buf := make([]byte, 8<<20) // the tests before leave thousands of goroutines
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		buf := make([]byte, 1<<20)
 		n := runtime.Stack(buf, true)
 		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
 			header, _, _ := strings.Cut(stack, "\n")

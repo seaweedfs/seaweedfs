@@ -138,8 +138,17 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	if writeError != nil {
 		stats.VolumeServerFileWriteFailures.Inc()
 		status := http.StatusInternalServerError
-		if errors.Is(writeError, storage.ErrorReadOnly) {
+		switch {
+		case errors.Is(writeError, storage.ErrorReadOnly):
 			status = http.StatusConflict
+		case operation.IsUploadOverloaded(writeError):
+			// A replica refused its forward for lack of upload budget. The
+			// client gets the same 503 a refusal here would give it, so it
+			// backs off and retries on a fresh assignment instead of taking a
+			// server fault. The local copy may have landed already, as it is
+			// written alongside the forwards: the outcome header stays unset.
+			status = http.StatusServiceUnavailable
+			w.Header().Set("Retry-After", "1")
 		}
 		if errors.Is(writeError, topology.ErrorWriteRefused) {
 			w.Header().Set(util_http.WriteOutcomeHeader, util_http.WriteOutcomeRefusedBeforeAppend)

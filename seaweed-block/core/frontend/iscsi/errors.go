@@ -49,6 +49,9 @@ const (
 	// ASCSavingParamsNotSupported answers a MODE SENSE for saved
 	// values: no mode page is saved (SPC-5 Annex F, 0x39/00).
 	ASCSavingParamsNotSupported uint8 = 0x39
+	// ASCLUNNotSupported answers a command for a LUN the target does not
+	// have (SPC-5 Annex F, 0x25/00).
+	ASCLUNNotSupported uint8 = 0x25
 
 	// Stale primary: 0x04 / 0x0A = "LOGICAL UNIT NOT READY,
 	// ASYMMETRIC ACCESS STATE TRANSITION" (SPC-5 Annex F). This
