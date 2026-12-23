@@ -105,3 +105,92 @@ func TestToVolumeInformationMessageAttachRemoteDatFileRace(t *testing.T) {
 		}
 	}
 }
+
+func TestAttachRemoteDatFileRollsBackFailedSave(t *testing.T) {
+	b := newLocalDirBackend(t)
+	registerTestBackend(t, b)
+	v := mountTestVolume(t, newTestStore(t, 1).Locations[0], 1, "")
+	disk := v.DataBackend.(*backend.DiskFile)
+	key, size, err := b.CopyFile(disk.File, nil, 0)
+	require.NoError(t, err)
+	bType, bId := backend.BackendNameToTypeId(testBackendName)
+	// Invalid UTF-8 fails .vif marshaling before the rename.
+	file := &volume_server_pb.RemoteFile{BackendType: bType, BackendId: bId, Key: "\xff", FileSize: uint64(size)}
+	require.ErrorContains(t, v.AttachRemoteDatFile(disk, file), "marshal")
+	name, storedKey := v.RemoteStorageNameKey()
+	require.Empty(t, name)
+	require.Empty(t, storedKey)
+	require.Same(t, disk, v.DataBackend)
+	require.False(t, v.HasRemoteFile())
+
+	// A concurrent read-only mark and the retry must both reach the .vif.
+	file.Key = key
+	marked := make(chan error, 1)
+	go func() { marked <- v.PersistReadOnly(true, true) }()
+	err = v.AttachRemoteDatFile(disk, file)
+	require.NoError(t, <-marked)
+	require.NoError(t, err)
+	require.True(t, v.HasRemoteFile())
+	onDisk, _, _, err := volume_info.MaybeLoadVolumeInfo(v.FileName(".vif"))
+	require.NoError(t, err)
+	require.True(t, onDisk.ReadOnly)
+	require.True(t, onDisk.ReadOnlyCanDelete)
+	require.Len(t, onDisk.Files, 1)
+	require.Equal(t, key, onDisk.Files[0].Key)
+}
+
+func TestRemoveRemoteFileInfoRejectsStaleDownload(t *testing.T) {
+	b := newLocalDirBackend(t)
+	registerTestBackend(t, b)
+	v, key := tierUpVolumeLive(t, t.TempDir(), 1, b)
+	defer v.Close()
+
+	require.Error(t, v.RemoveRemoteFileInfo("other.default", key))
+	require.Error(t, v.RemoveRemoteFileInfo(testBackendName, "other"))
+	name, storedKey := v.RemoteStorageNameKey()
+	require.Equal(t, testBackendName, name)
+	require.Equal(t, key, storedKey)
+	onDisk, _, _, err := volume_info.MaybeLoadVolumeInfo(v.FileName(".vif"))
+	require.NoError(t, err)
+	require.Len(t, onDisk.Files, 1)
+	require.Equal(t, key, onDisk.Files[0].Key)
+
+	require.NoError(t, v.RemoveRemoteFileInfo(testBackendName, key))
+	require.Error(t, v.RemoveRemoteFileInfo(testBackendName, key))
+}
+
+func TestRemoveRemoteFileInfoSaveFailure(t *testing.T) {
+	b := newLocalDirBackend(t)
+	registerTestBackend(t, b)
+	v, key := tierUpVolumeLive(t, t.TempDir(), 1, b)
+	defer v.Close()
+
+	// A marshal failure leaves the old .vif in place. Allow a retry.
+	replication := v.volumeInfo.Replication
+	v.volumeInfo.Replication = "\xff"
+	require.ErrorContains(t, v.RemoveRemoteFileInfo(testBackendName, key), "marshal")
+	v.volumeInfo.Replication = replication
+	onDisk, _, _, err := volume_info.MaybeLoadVolumeInfo(v.FileName(".vif"))
+	require.NoError(t, err)
+	require.Len(t, onDisk.Files, 1)
+	require.Equal(t, key, onDisk.Files[0].Key)
+	_, storedKey := v.RemoteStorageNameKey()
+	require.Equal(t, key, storedKey)
+
+	// A directory sync failure comes after the rename, so publish the change.
+	save := saveVolumeInfoFile
+	defer func() { saveVolumeInfoFile = save }()
+	saveVolumeInfoFile = func(path string, info *volume_server_pb.VolumeInfo) error {
+		if err := save(path, info); err != nil {
+			return err
+		}
+		return &volume_info.NotCrashDurableError{FileName: path, Err: syscall.EIO}
+	}
+	var ndErr *volume_info.NotCrashDurableError
+	require.ErrorAs(t, v.RemoveRemoteFileInfo(testBackendName, key), &ndErr)
+	onDisk, _, found, err := volume_info.MaybeLoadVolumeInfo(v.FileName(".vif"))
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Empty(t, onDisk.Files)
+	require.Empty(t, v.GetVolumeInfo().Files)
+}

@@ -277,6 +277,13 @@ func TestTierMoveDatFromRemote_KeepRemote_LeavesReplicaLocal(t *testing.T) {
 		t.Fatal("volume should load in remote mode before download")
 	}
 
+	// A reader may still be using the remote file when the download finishes.
+	remote := v.DataBackend
+	size, _, err := remote.GetStat()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	vs := &VolumeServer{store: store}
 	req := &volume_server_pb.VolumeTierMoveDatFromRemoteRequest{
 		VolumeId:          uint32(vid),
@@ -285,6 +292,10 @@ func TestTierMoveDatFromRemote_KeepRemote_LeavesReplicaLocal(t *testing.T) {
 	}
 	if err := vs.VolumeTierMoveDatFromRemote(req, &fakeTierStream{}); err != nil {
 		t.Fatalf("VolumeTierMoveDatFromRemote: %v", err)
+	}
+
+	if got, _, err := remote.GetStat(); err != nil || got != size {
+		t.Fatalf("remote size after download: %d, %v; want %d", got, err, size)
 	}
 
 	// keepRemote: the shared object must survive untouched.

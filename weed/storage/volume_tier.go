@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
@@ -12,8 +14,19 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 )
 
+// GetVolumeInfo returns live metadata. Callers must exclude concurrent changes.
+// Use VolumeInfoSnapshot for a mounted volume.
 func (v *Volume) GetVolumeInfo() *volume_server_pb.VolumeInfo {
+	v.superBlockAccessLock.Lock()
+	defer v.superBlockAccessLock.Unlock()
 	return v.volumeInfo
+}
+
+// VolumeInfoSnapshot returns a copy that can be marshaled after the lock is released.
+func (v *Volume) VolumeInfoSnapshot() *volume_server_pb.VolumeInfo {
+	v.volumeInfoRWLock.RLock()
+	defer v.volumeInfoRWLock.RUnlock()
+	return proto.CloneOf(v.volumeInfo)
 }
 
 func (v *Volume) maybeLoadVolumeInfo() (found bool) {
@@ -181,34 +194,75 @@ func (v *Volume) AttachRemoteDatFile(source backend.BackendStorageFile, remoteFi
 	if uint64(stat.Size()) != remoteFile.FileSize {
 		return fmt.Errorf("volume %d data file is %d bytes, the copy holds %d: written during the copy", v.Id, stat.Size(), remoteFile.FileSize)
 	}
-	files := v.volumeInfo.GetFiles()
-	v.volumeInfo.Files = append(files, remoteFile)
-	if err := v.SaveVolumeInfo(); err != nil {
-		// A NotCrashDurableError means the rename committed: the .vif names
-		// the copy, so keep the entry and serve from the copy, and still
-		// report the error so the caller keeps the local .dat. Any other
-		// failure left the old .vif in place.
-		var ndErr *volume_info.NotCrashDurableError
-		if !errors.As(err, &ndErr) {
-			v.volumeInfo.Files = files
-			return fmt.Errorf("save remote file info: %w", err)
-		}
-		if loadErr := v.loadRemoteFileLocked(); loadErr != nil {
+	// Release volumeInfoRWLock before loadRemoteFileLocked takes noWriteLock:
+	// MarkVolumeWritable holds noWriteLock while persisting the mark.
+	v.volumeInfoRWLock.Lock()
+	// Save the prospective list before publishing it to the heartbeat.
+	pending := proto.CloneOf(v.volumeInfo)
+	pending.Files = append(v.volumeInfo.GetFiles(), remoteFile)
+	err = v.saveVolumeInfoLocked(pending)
+	v.volumeInfo.ExpireAtSec = pending.ExpireAtSec
+	var ndErr *volume_info.NotCrashDurableError
+	if err != nil && !errors.As(err, &ndErr) {
+		v.volumeInfoRWLock.Unlock()
+		return fmt.Errorf("save remote file info: %w", err)
+	}
+	v.superBlockAccessLock.Lock()
+	v.volumeInfo.Files = pending.Files
+	v.superBlockAccessLock.Unlock()
+	v.volumeInfoRWLock.Unlock()
+	// A NotCrashDurableError means the rename committed: serve from the
+	// copy but report the error so the caller keeps the local .dat.
+	loadErr := v.loadRemoteFileLocked()
+	if err != nil {
+		if loadErr != nil {
 			return fmt.Errorf("save remote file info: %w; load remote file: %v", err, loadErr)
 		}
 		return fmt.Errorf("save remote file info: %w", err)
 	}
-	return v.loadRemoteFileLocked()
+	return loadErr
+}
+
+// RemoveRemoteFileInfo drops the downloaded file from the .vif. Reject a
+// stale completion rather than removing a different file.
+func (v *Volume) RemoveRemoteFileInfo(name, key string) error {
+	v.dataFileAccessLock.Lock()
+	defer v.dataFileAccessLock.Unlock()
+	v.volumeInfoRWLock.Lock()
+	defer v.volumeInfoRWLock.Unlock()
+	files := v.volumeInfo.GetFiles()
+	if len(files) == 0 || files[0].BackendName() != name || files[0].Key != key {
+		return fmt.Errorf("volume %d remote file changed during the download", v.Id)
+	}
+	// The remote backend keeps the old VolumeInfo for GetStat and ReadAt.
+	// Leave its Files intact for readers already using that backend.
+	local := proto.CloneOf(v.volumeInfo)
+	local.Files = files[1:]
+	err := v.saveVolumeInfoLocked(local)
+	var ndErr *volume_info.NotCrashDurableError
+	if err != nil && !errors.As(err, &ndErr) {
+		return err
+	}
+	v.superBlockAccessLock.Lock()
+	v.volumeInfo = local
+	v.superBlockAccessLock.Unlock()
+	return err
 }
 
 func (v *Volume) SaveVolumeInfo() error {
+	v.volumeInfoRWLock.Lock()
+	defer v.volumeInfoRWLock.Unlock()
+	return v.saveVolumeInfoLocked(v.volumeInfo)
+}
+
+func (v *Volume) saveVolumeInfoLocked(info *volume_server_pb.VolumeInfo) error {
 
 	tierFileName := v.FileName(".vif")
 	if expireAtSec := v.ExpireAtSec(); expireAtSec > 0 {
-		v.volumeInfo.ExpireAtSec = expireAtSec
+		info.ExpireAtSec = expireAtSec
 	}
 
-	return saveVolumeInfoFile(tierFileName, v.volumeInfo)
+	return saveVolumeInfoFile(tierFileName, info)
 
 }
 

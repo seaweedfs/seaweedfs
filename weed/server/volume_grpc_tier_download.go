@@ -34,11 +34,12 @@ func (vs *VolumeServer) VolumeTierMoveDatFromRemote(req *volume_server_pb.Volume
 	}
 
 	// locate the disk file
-	storageName, storageKey := v.RemoteStorageNameKey()
-	if storageName == "" || storageKey == "" {
+	files := v.VolumeInfoSnapshot().GetFiles()
+	if len(files) == 0 || files[0].GetKey() == "" {
 		return fmt.Errorf("volume %d is already on local disk", req.VolumeId)
 	}
-	remoteFileModifiedTime := v.GetVolumeInfo().GetFiles()[0].GetModifiedTime()
+	storageName, storageKey := files[0].BackendName(), files[0].Key
+	remoteFileModifiedTime := files[0].GetModifiedTime()
 
 	// check whether the local .dat already exists
 	_, ok := v.DataBackend.(*backend.DiskFile)
@@ -94,8 +95,7 @@ func (vs *VolumeServer) VolumeTierMoveDatFromRemote(req *volume_server_pb.Volume
 	// remote object, so a crash before DeleteFile merely leaks the remote object while
 	// the volume reloads its local .dat as non-remote. The volume must NEVER be left
 	// with a .vif referencing the remote object while that object is deleted.
-	v.GetVolumeInfo().Files = v.GetVolumeInfo().Files[1:]
-	if err := v.SaveVolumeInfo(); err != nil {
+	if err := v.RemoveRemoteFileInfo(storageName, storageKey); err != nil {
 		var ndErr *volume_info.NotCrashDurableError
 		if !errors.As(err, &ndErr) {
 			return fmt.Errorf("volume %d failed to save remote file info: %v", v.Id, err)

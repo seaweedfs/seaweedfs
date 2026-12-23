@@ -1218,7 +1218,7 @@ func (vs *VolumeServer) ReadVolumeFileStatus(ctx context.Context, req *volume_se
 	resp.CompactionRevision = uint32(v.CompactionRevision)
 	resp.Collection = v.Collection
 	resp.DiskType = string(v.DiskType())
-	resp.VolumeInfo = v.GetVolumeInfo()
+	resp.VolumeInfo = v.VolumeInfoSnapshot()
 	resp.Version = uint32(v.Version())
 	resp.ExpireAtSec = v.ExpireAtSec()
 	return resp, nil
