@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"syscall"
 	"unicode/utf8"
@@ -66,7 +67,7 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 			return fuse.Status(syscall.ESTALE)
 		}
 	} else {
-		inode = wfs.inodeToPath.Lookup(fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), len(localEntry.HardLinkId) > 0, localEntry.Inode, true)
+		inode = wfs.inodeToPath.Lookup(fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), len(localEntry.HardLinkId) > 0, wfs.hardLinkInode(localEntry.Inode, localEntry.HardLinkId), true)
 	}
 
 	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
@@ -90,6 +91,33 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 
 	return fuse.OK
 
+}
+
+// hardLinkInode returns the inode number a name of the hard-linked file
+// hardLinkId names goes to: the one stored with it, which all names of a file
+// share. Another hard-linked file may store the same number: while that one is
+// open here, the names go to a number derived from the file's own link id, and
+// keep going there while the table holds it or a handle on it is still draining.
+func (wfs *WFS) hardLinkInode(inode uint64, hardLinkId []byte) uint64 {
+	if len(hardLinkId) == 0 {
+		return inode
+	}
+	own := linkIdInode(hardLinkId)
+	if _, open := wfs.fhMap.FindFileHandle(own); open || wfs.inodeToPath.HasInode(own) {
+		return own
+	}
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	if !open {
+		return inode
+	}
+	if held := fh.baseEntry.Load().GetHardLinkId(); len(held) == 0 || bytes.Equal(held, hardLinkId) {
+		return inode
+	}
+	return own
+}
+
+func linkIdInode(hardLinkId []byte) uint64 {
+	return util.NormalizeInode(uint64(util.HashStringToLong(string(hardLinkId))))
 }
 
 // resolveDotName answers the lookups the kernel sends to decode a file
@@ -132,10 +160,11 @@ func (wfs *WFS) outputRootEntry(out *fuse.EntryOut) {
 }
 
 // sameFile reports whether entry, found at path, is the file inode names, and
-// not one created at that path since.
+// not one created at that path since. A hard link may have the number its link
+// id gives instead of the stored one.
 func sameFile(inode uint64, path util.FullPath, entry *filer.Entry) bool {
 	if entry.Inode != 0 {
-		return entry.Inode == inode
+		return entry.Inode == inode || len(entry.HardLinkId) > 0 && linkIdInode(entry.HardLinkId) == inode
 	}
 	return path.AsInode(entry.Crtime.Unix()) == inode
 }

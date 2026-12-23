@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -54,6 +55,9 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		return
 	}
 	oldParentPath, _ := oldEntryPath.DirAndName()
+	// Taken before the entry is read: a link of the file made meanwhile adds
+	// its name after the entry got its link id.
+	severalNames := len(wfs.inodeToPath.GetAllPaths(in.Oldnodeid)) > 1
 
 	// The new link has to be reported with the node id the kernel already holds
 	// for the source, which is what makes the two names share one file.
@@ -74,7 +78,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	}
 	oldEntry, _, status := wfs.maybeLoadEntry(ctx, oldEntryPath)
 	if status != fuse.OK {
-		return status
+		return wfs.linkSourceStatus(sourceInode, oldEntryPath, status)
 	}
 
 	// hardlink is not allowed in WORM mode
@@ -106,7 +110,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		// next counter from a stale entry.
 		fresh, _, freshStatus := wfs.maybeLoadEntry(ctx, oldEntryPath)
 		if freshStatus != fuse.OK {
-			return freshStatus
+			return wfs.linkSourceStatus(sourceInode, oldEntryPath, freshStatus)
 		}
 		oldEntry = fresh
 	}
@@ -142,31 +146,33 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			glog.V(0).Infof("Link %v: cache remote object: %v", oldEntryPath, err)
 			return fuse.EIO
 		}
-		oldEntry = cached
+		// linkSource finds another file that took the name meanwhile
+		if sameContentFile(cached, oldEntry) {
+			oldEntry = cached
+		}
 	}
 
 	// update old file to hardlink mode
-	origHardLinkId := oldEntry.HardLinkId
-	origHardLinkCounter := oldEntry.HardLinkCounter
-	if len(oldEntry.HardLinkId) == 0 {
-		oldEntry.HardLinkId = filer.NewHardLinkId()
-		oldEntry.HardLinkCounter = 1
-		glog.V(4).Infof("Link: new HardLinkId %x for %s", oldEntry.HardLinkId, oldEntryPath)
+	newEntryPath := newParentPath.Child(name)
+	prior, err := oldEntry, errLinkSourceReplaced
+	// A file with several names has a link id: an entry without one is another
+	// file's, which the cache has been told of and the inode's names have not.
+	if !oldEntry.IsDirectory && !(severalNames && len(oldEntry.HardLinkId) == 0 && oldEntry.Attributes.Inode != sourceInode) {
+		oldEntry, prior, err = wfs.linkSource(oldEntryPath, oldEntry)
 	}
-	oldEntry.HardLinkCounter++
-	glog.V(4).Infof("Link: %s -> %s/%s HardLinkId %x counter=%d",
-		oldEntryPath, newParentPath, name, oldEntry.HardLinkId, oldEntry.HardLinkCounter)
-	updateOldEntryRequest := &filer_pb.UpdateEntryRequest{
-		Directory:  oldParentPath,
-		Entry:      oldEntry,
-		Signatures: []int32{wfs.signature},
+	switch {
+	case errors.Is(err, filer_pb.ErrNotFound):
+		glog.V(0).Infof("Link %v -> %s: %v", oldEntryPath, newEntryPath, err)
+		return wfs.linkSourceStatus(sourceInode, oldEntryPath, fuse.ENOENT)
+	case errors.Is(err, errLinkSourceReplaced):
+		glog.V(0).Infof("Link %v -> %s: %v", oldEntryPath, newEntryPath, err)
+		return wfs.linkSourceStatus(sourceInode, oldEntryPath, fuse.Status(syscall.ESTALE))
+	case errors.Is(err, filer_pb.ErrPreconditionFailed):
+		glog.V(0).Infof("Link %v -> %s: the file keeps changing: %v", oldEntryPath, newEntryPath, err)
+		return fuse.Status(syscall.EAGAIN)
 	}
 
 	// CreateLink 1.2 : update new file to hardlink mode
-	// link(2) changes the file's ctime, not its mtime
-	linkNow := time.Now()
-	oldEntry.Attributes.Ctime = linkNow.Unix()
-	oldEntry.Attributes.CtimeNs = int32(linkNow.Nanosecond())
 	request := &filer_pb.CreateEntryRequest{
 		Directory: string(newParentPath),
 		Entry: &filer_pb.Entry{
@@ -189,62 +195,6 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		OExcl: true,
 	}
 
-	// apply changes to the filer, and also apply to local metaCache
-	wfs.mapPbIdFromLocalToFiler(request.Entry)
-
-	var updateResp *filer_pb.UpdateEntryResponse
-	var err error
-	if len(origHardLinkId) > 0 {
-		updateResp, err = wfs.streamUpdateEntry(context.Background(), updateOldEntryRequest)
-	} else {
-		// The file's first link, under a link id made up here. Another client
-		// may have linked the file since the entry was read, and the filer
-		// refuses the file a second id. The unary RPC carries that refusal in
-		// its status; over the stream the code is only recovered from text.
-		update := func() error {
-			var refused error
-			err := wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-				var updateErr error
-				updateResp, updateErr = client.UpdateEntry(ctx, updateOldEntryRequest)
-				switch grpcstatus.Code(updateErr) {
-				case codes.FailedPrecondition:
-					// the filer's verdict: no other filer's error replaces it
-					return errors.Join(filer_pb.ErrPreconditionFailed, updateErr)
-				case codes.PermissionDenied:
-					// every filer refuses it alike; end the walk on this answer
-					refused = updateErr
-					return nil
-				}
-				return updateErr
-			})
-			if refused != nil {
-				return refused
-			}
-			return err
-		}
-		if err = update(); errors.Is(err, filer_pb.ErrPreconditionFailed) {
-			// link under the id the file has by now
-			stored, _, _, getErr := filer_pb.GetEntry(ctx, wfs, oldEntryPath)
-			if getErr == nil && stored != nil && len(stored.HardLinkId) > 0 && stored.Attributes != nil {
-				glog.V(1).Infof("Link: %s is hard link %x already, not %x", oldEntryPath, stored.HardLinkId, oldEntry.HardLinkId)
-				// a rollback puts back what the file has now
-				origHardLinkId, origHardLinkCounter = stored.HardLinkId, stored.HardLinkCounter
-				// both writes carry the file as stored now, not as first read
-				oldEntry = stored
-				oldEntry.HardLinkCounter++
-				oldEntry.Attributes.Ctime, oldEntry.Attributes.CtimeNs = linkNow.Unix(), int32(linkNow.Nanosecond())
-				updateOldEntryRequest.Entry = oldEntry
-				request.Entry.Attributes, request.Entry.Chunks, request.Entry.Extended = oldEntry.Attributes, oldEntry.GetChunks(), oldEntry.Extended
-				request.Entry.Content, request.Entry.RemoteEntry = oldEntry.Content, oldEntry.RemoteEntry
-				request.Entry.HardLinkId, request.Entry.HardLinkCounter = oldEntry.HardLinkId, oldEntry.HardLinkCounter
-				err = update()
-			}
-		}
-	}
-	if err == nil {
-		wfs.applyLinkSourceUpdate(oldParentPath, updateOldEntryRequest.Entry, updateResp)
-	}
-	newEntryPath := newParentPath.Child(name)
 	var linkVersionTsNs int64
 	var linkSignature int32
 	var linkedEntry *filer_pb.Entry
@@ -282,7 +232,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			// The name may hold the link: the next lookup asks the filer.
 			wfs.inodeToPath.InvalidateChildrenCache(newParentPath)
 		} else {
-			wfs.rollbackLinkSource(oldParentPath, oldEntryPath, oldEntry, origHardLinkId, origHardLinkCounter)
+			wfs.rollbackLinkSource(oldParentPath, oldEntryPath, oldEntry, prior.HardLinkId, prior.HardLinkCounter)
 		}
 		if err == nil {
 			if stored := createEvent.GetEventNotification().GetNewEntry(); stored != nil {
@@ -333,6 +283,132 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	return fuse.OK
 }
 
+// errLinkSourceReplaced fails a link whose source name holds another file now.
+var errLinkSourceReplaced = errors.New("another file holds the name")
+
+// linkSourceStatus is the answer to a link whose source was not found at path,
+// or not there any more. When the file has another name here, the inode goes
+// on with that one: ESTALE has the kernel resolve the source once more, and
+// the link is then made over it.
+func (wfs *WFS) linkSourceStatus(inode uint64, path util.FullPath, status fuse.Status) fuse.Status {
+	if status == fuse.ENOENT || status == fuse.Status(syscall.ESTALE) {
+		if _, survives := wfs.inodeToPath.RemoveAliasOf(inode, path); survives {
+			return fuse.Status(syscall.ESTALE)
+		}
+	}
+	return status
+}
+
+// maxLinkSourceUpdates bounds how often a link sends its source's update while
+// other clients keep changing the file.
+const maxLinkSourceUpdates = 30
+
+// linkSource counts one more name on the file at path, under a new link id for
+// the file's first link. The update replaces the whole entry, and source may
+// be older than what the filer holds: the cache learns of another client's
+// write from an event. So the filer takes the update only over the entry it
+// was made from, and a refused one is made again from the entry stored by then,
+// under the link id the file has by then. linked is the entry as sent and
+// prior the one it replaced, in filer ids.
+func (wfs *WFS) linkSource(path util.FullPath, source *filer_pb.Entry) (linked, prior *filer_pb.Entry, err error) {
+	dir, _ := path.DirAndName()
+	hardLinkId := filer.NewHardLinkId()
+	prior = source
+	wfs.mapPbIdFromLocalToFiler(prior)
+	for attempt := 1; ; attempt++ {
+		linked = proto.Clone(prior).(*filer_pb.Entry)
+		if len(linked.HardLinkId) == 0 {
+			linked.HardLinkId, linked.HardLinkCounter = hardLinkId, 1
+		}
+		linked.HardLinkCounter++
+		// link(2) changes the file's ctime, not its mtime
+		now := time.Now()
+		linked.Attributes.Ctime, linked.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
+		glog.V(4).Infof("Link: %s HardLinkId %x counter=%d", path, linked.HardLinkId, linked.HardLinkCounter)
+
+		var resp *filer_pb.UpdateEntryResponse
+		if resp, err = wfs.updateLinkSource(dir, linked, prior); err == nil {
+			wfs.applyLinkSourceUpdate(dir, linked, resp)
+			return linked, prior, nil
+		}
+		refused := err
+		var stored *filer_pb.Entry
+		var version entryVersion
+		if errors.Is(err, filer_pb.ErrPreconditionFailed) {
+			stored, version, err = wfs.lookupOwnerEntry(context.Background(), path)
+		}
+		if errors.Is(err, filer_pb.ErrNotFound) && wfs.asyncCreates.Load() == 0 {
+			// not a file whose create is still on its way
+			wfs.cacheLostLinkSource(path, prior, nil, 0)
+		}
+		if err != nil {
+			return linked, prior, err
+		}
+		glog.V(1).Infof("Link: %s changed since it was read (attempt %d)", path, attempt)
+		// An earlier send of this update may have stored it and lost its answer.
+		// Nobody else has the id of a first link; otherwise the ctime is this
+		// link's down to the nanosecond.
+		if bytes.Equal(stored.HardLinkId, linked.HardLinkId) && (len(prior.HardLinkId) == 0 ||
+			stored.Attributes.Ctime == linked.Attributes.Ctime && stored.Attributes.CtimeNs == linked.Attributes.CtimeNs) {
+			wfs.applyLinkSourceUpdate(dir, stored, &filer_pb.UpdateEntryResponse{LogTsNs: version.tsNs, LogSignature: version.signature})
+			prior = proto.Clone(stored).(*filer_pb.Entry)
+			prior.HardLinkCounter-- // others may have linked the file since
+			return stored, prior, nil
+		}
+		if !sameContentFile(stored, prior) {
+			wfs.cacheLostLinkSource(path, prior, stored, version.tsNs)
+			return linked, prior, errLinkSourceReplaced
+		}
+		if wormEnforced, _ := wfs.wormEnforcedForEntry(path, stored); wormEnforced {
+			return linked, prior, grpcstatus.Error(codes.PermissionDenied, "write once")
+		}
+		if attempt == maxLinkSourceUpdates {
+			return linked, prior, refused
+		}
+		if stored.IsInRemoteOnly() {
+			// the next update is refused, too, and what the name holds by then
+			// is read with its version
+			if _, err = wfs.cacheRemoteOnlyEntry(context.Background(), path); err != nil {
+				return linked, prior, err
+			}
+			continue
+		}
+		prior = stored
+	}
+}
+
+// updateLinkSource stores linked over expected. The unary RPC carries a
+// refusal in its status; over the stream the code is only recovered from text.
+func (wfs *WFS) updateLinkSource(dir string, linked, expected *filer_pb.Entry) (resp *filer_pb.UpdateEntryResponse, err error) {
+	request := &filer_pb.UpdateEntryRequest{
+		Directory:  dir,
+		Entry:      linked,
+		Signatures: []int32{wfs.signature},
+		Condition:  &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}}},
+	}
+	var refused error
+	err = wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		var updateErr error
+		resp, updateErr = client.UpdateEntry(ctx, request)
+		switch grpcstatus.Code(updateErr) {
+		case codes.FailedPrecondition:
+			// the filer's verdict: no other filer's error replaces it
+			return errors.Join(filer_pb.ErrPreconditionFailed, updateErr)
+		case codes.NotFound:
+			return errors.Join(filer_pb.ErrNotFound, updateErr)
+		case codes.PermissionDenied:
+			// every filer refuses it alike; end the walk on this answer
+			refused = updateErr
+			return nil
+		}
+		return updateErr
+	})
+	if refused != nil {
+		return nil, refused
+	}
+	return resp, err
+}
+
 // applyLinkSourceUpdate applies the filer's answer to an update of a link's
 // source to the local meta cache. The subscription skips the mount's own
 // events under -writebackCache.
@@ -347,6 +423,40 @@ func (wfs *WFS) applyLinkSourceUpdate(dir string, entry *filer_pb.Entry, resp *f
 	if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
 		glog.Warningf("link %s: best-effort metadata apply failed: %v", util.NewFullPath(dir, entry.GetName()), err)
 		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
+	}
+}
+
+// cacheLostLinkSource replaces the cached entry of a name that another client
+// took from source, the file to link, with what the filer holds there: stored,
+// another file, or nothing. The old entry is removed first, by itself: another
+// one stored over it takes a name off the cached link count, which may be up to
+// date already, and at zero the file's other names could not be read. An entry
+// the cache has got since then stays.
+func (wfs *WFS) cacheLostLinkSource(path util.FullPath, source, stored *filer_pb.Entry, versionTsNs int64) {
+	dir, name := path.DirAndName()
+	if !wfs.metaCache.IsDirectoryCached(util.FullPath(dir)) {
+		return // a listing under way finds it, or gets the event
+	}
+	events, options := []*filer_pb.SubscribeMetadataResponse{metadataDeleteEvent(dir, name, false)}, meta_cache.LocalMetadataResponseApplyOptions
+	if stored == nil {
+		// there is no version to go by: only the source's own entry is removed,
+		// which may be from before the file's first link, or from after it
+		options.OldEntryIs = func(cached *filer_pb.Entry) bool {
+			return sameContentFile(cached, source) || sameContentFile(source, cached)
+		}
+	} else {
+		if versionTsNs > 0 {
+			events[0].TsNs = versionTsNs - 1 // at the version itself it would fence off stored
+		}
+		create := metadataCreateEvent(dir, stored)
+		create.TsNs = versionTsNs
+		events = append(events, create)
+	}
+	for _, event := range events {
+		if err := wfs.metaCache.ApplyMetadataResponseOwned(context.Background(), event, options); err != nil {
+			glog.Warningf("link %s: best-effort metadata apply failed: %v", path, err)
+			wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
+		}
 	}
 }
 
