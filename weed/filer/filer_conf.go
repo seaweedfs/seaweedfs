@@ -470,7 +470,10 @@ func readFilerConfSnapshot(ctx context.Context, client filer_pb.SeaweedFilerClie
 	if err = checkDataInsideFiler(resp.Entry); err != nil {
 		var buf bytes.Buffer
 		if masterClient != nil {
-			err = StreamContent(masterClient, &buf, resp.Entry.GetChunks(), 0, int64(FileSize(resp.Entry)))
+			var streamFn DoStreamContent
+			if streamFn, err = PrepareStreamContentWithThrottler(ctx, masterClient, JwtForVolumeServer, resp.Entry.GetChunks(), 0, int64(FileSize(resp.Entry)), 0); err == nil {
+				err = streamFn(&buf)
+			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("read %s/%s: %w", DirectoryEtcSeaweedFS, FilerConfName, err)
