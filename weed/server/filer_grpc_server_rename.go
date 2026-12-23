@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -137,7 +138,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 		if moveErr := fs.moveEntry(ctx, nil, oldParent, oldEntry, newParent, req.NewName, req.Signatures, false, &effects.metadataEvents, &effects.pendingChunkDeletes, &effects.pendingRemoteCopies); moveErr != nil {
 			return false, fmt.Errorf("%s/%s move error: %w", req.OldDirectory, req.OldName, moveErr)
 		}
-		return fs.filer.TransactionCovers(ctx, oldParent.Child(req.OldName), newParent.Child(req.NewName)) && retryableRename(oldEntry, effects), nil
+		return fs.transactionCoversMove(ctx, oldEntry, oldParent.Child(req.OldName), newParent.Child(req.NewName)) && retryableRename(oldEntry, effects), nil
 	})
 	if err != nil {
 		return nil, lockRefusalStatus(err)
@@ -179,13 +180,27 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 			}
 		}
 	}
+	unwrapped := stream
+	if req.FailIfTargetExists {
+		// An owner the rename is forwarded to marks its own responses, and
+		// may not check: they go out on unwrapped.
+		stream = checkedRenameStream{stream}
+	}
+	// Started before the source lookup and the path locks, which another
+	// rename may hold for long, and stopped after they are given up.
+	keptAlive := &keptAliveRenameStream{SeaweedFiler_StreamRenameEntryServer: stream, sentAt: time.Now()}
+	stream = keptAlive
+	stopKeepAlive := keptAlive.keepAlive()
+	defer stopKeepAlive()
+
 	if err := fs.filer.CanRename(ctx, oldParent, newParent, req.OldName); err != nil {
 		// Exclusive and conditional creates land on the write owner, so a
 		// source missing here may only not have replicated yet: the owner
 		// renames it. A scoped rename goes there with the caller's token, and
 		// the owner runs the scope's checks again.
 		if routed && err == filer_pb.ErrNotFound && !req.IsMoved && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
-			if handled, forwardErr := fs.forwardStreamRenameEntry(req, stream, oldPath); handled {
+			stopKeepAlive()
+			if handled, forwardErr := fs.forwardStreamRenameEntry(req, unwrapped, oldPath); handled {
 				return forwardErr
 			}
 		}
@@ -197,11 +212,6 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		return err
 	}
 	fs.filer.FetchMissingRemoteParents(ctx, newParent.Child(req.NewName))
-	if req.FailIfTargetExists {
-		// Set here, after the forward above: a rename the owner makes is
-		// marked by the owner, which may not check.
-		stream = checkedRenameStream{stream}
-	}
 
 	afterCommitCtx := context.Background()
 	if scopeKeepOnly(ctx) {
@@ -259,15 +269,14 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		}
 
 		// The client applies each response as it arrives. When the store's
-		// transaction covers the rename's writes, a file's responses wait for
-		// the commit: a rename the store refuses never reaches the client, and
-		// one that runs again sends them once. A directory sends its
-		// children's as it moves them, which keeps the client of a long rename
-		// from timing out; having sent them, it does not run again. Without
-		// such a transaction the writes show as they are made, and so do the
+		// transaction covers the rename's writes, the responses wait for the
+		// commit: a rename the store refuses never reaches the client, one that
+		// runs again sends them once, and a client that lists a directory under
+		// its new name finds everything that was moved there. Without such a
+		// transaction the writes show as they are made, and so do the
 		// responses.
 		responses := stream
-		if !oldEntry.IsDirectory() && fs.filer.TransactionCovers(ctx, oldParent.Child(req.OldName), newParent.Child(req.NewName)) {
+		if fs.transactionCoversMove(ctx, oldEntry, oldParent.Child(req.OldName), newParent.Child(req.NewName)) {
 			held = &renameResponseBuffer{SeaweedFiler_StreamRenameEntryServer: stream}
 			responses = held
 		}
@@ -278,9 +287,6 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	})
 	if err != nil {
 		return lockRefusalStatus(err)
-	}
-	if held == nil {
-		return sendForwardedRenameEnd(req, stream, fs.finishRename(afterCommitCtx, effects, req.Signatures))
 	}
 	// Committed. The held responses go out while the rename finishes what the
 	// commit leaves (events, chunk deletions, remote copies): a client that
@@ -293,7 +299,9 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		defer close(finished)
 		lastEventTsNs = fs.finishRename(afterCommitCtx, effects, req.Signatures)
 	}()
-	err = held.release()
+	if held != nil {
+		err = held.release()
+	}
 	<-finished
 	if err != nil {
 		return err
@@ -355,13 +363,22 @@ func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath string,
 	}
 }
 
+// transactionCoversMove reports whether the store transaction in ctx covers
+// every write of moving entry from oldPath to newPath, those for everything
+// below a directory included.
+func (fs *FilerServer) transactionCoversMove(ctx context.Context, entry *filer.Entry, oldPath, newPath util.FullPath) bool {
+	return fs.filer.TransactionCovers(ctx, oldPath, newPath) &&
+		(!entry.IsDirectory() || fs.filer.DefaultStoreHolds(oldPath) && fs.filer.DefaultStoreHolds(newPath))
+}
+
 // retryableRename reports whether a rename's transaction may run again after
-// the store refused its commit: a file move that did nothing outside the
-// transaction. A remote object copied or deleted on the way, for the file or
-// for the target it replaced, would stay copied or deleted. The caller also
-// checks that the transaction covers the rename's writes (TransactionCovers).
+// the store refused its commit: a move that did nothing outside the
+// transaction. A remote object copied or deleted on the way, for a moved file
+// or for the target it replaced, would stay copied or deleted. The caller also
+// checks that the transaction covers the rename's writes
+// (transactionCoversMove).
 func retryableRename(oldEntry *filer.Entry, effects *renameEffects) bool {
-	if oldEntry.IsDirectory() || oldEntry.Remote != nil || len(effects.pendingRemoteCopies) > 0 {
+	if oldEntry.Remote != nil || len(effects.pendingRemoteCopies) > 0 {
 		return false
 	}
 	for _, event := range effects.metadataEvents {
@@ -396,6 +413,66 @@ func (fs *FilerServer) finishRename(ctx context.Context, effects *renameEffects,
 	return eventSink.Last().GetTsNs()
 }
 
+// renameKeepAlive is how long a rename leaves its client without a response:
+// while it holds them, while the store reads, writes or commits, and while it
+// finishes. weed mount gives a rename up after 20 seconds of silence, and
+// moving a large directory takes longer.
+var renameKeepAlive = 5 * time.Second
+
+// sendRenameKeepAlive sends an event without entries: clients of any version
+// pass over it.
+func sendRenameKeepAlive(stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
+	return stream.Send(&filer_pb.StreamRenameEntryResponse{EventNotification: &filer_pb.EventNotification{}})
+}
+
+// keptAliveRenameStream sends a rename's responses one at a time and notes
+// when the client last heard from it.
+type keptAliveRenameStream struct {
+	filer_pb.SeaweedFiler_StreamRenameEntryServer
+	mu     sync.Mutex
+	sentAt time.Time
+}
+
+func (s *keptAliveRenameStream) Send(resp *filer_pb.StreamRenameEntryResponse) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sentAt = time.Now()
+	return s.SeaweedFiler_StreamRenameEntryServer.Send(resp)
+}
+
+// keepAlive sends a response without entries whenever the client has heard
+// nothing for renameKeepAlive, until the returned function, which waits for
+// the last one to be sent, is first called.
+func (s *keptAliveRenameStream) keepAlive() (stop func()) {
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(renameKeepAlive)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
+			s.mu.Lock()
+			var err error
+			if time.Since(s.sentAt) >= renameKeepAlive {
+				s.sentAt = time.Now()
+				err = sendRenameKeepAlive(s.SeaweedFiler_StreamRenameEntryServer)
+			}
+			s.mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return sync.OnceFunc(func() {
+		close(done)
+		<-stopped
+	})
+}
+
 // renameResponseBuffer holds a rename's responses for its client until the
 // transaction that produced them has committed.
 type renameResponseBuffer struct {
@@ -404,10 +481,14 @@ type renameResponseBuffer struct {
 }
 
 // Send keeps resp for after the commit. It fails as the stream would once the
-// client has gone away, so a rename whose client canceled is rolled back, as
-// it is when the responses go out at once, instead of committed unseen.
+// client has gone away or its scoped token has expired, so such a rename is
+// rolled back, as it is when the responses go out at once, instead of
+// committed unseen.
 func (b *renameResponseBuffer) Send(resp *filer_pb.StreamRenameEntryResponse) error {
 	if err := b.Context().Err(); err != nil {
+		return err
+	}
+	if err := checkScopeExpiry(b.Context()); err != nil {
 		return err
 	}
 	b.held = append(b.held, resp)

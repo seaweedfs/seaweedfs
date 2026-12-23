@@ -34,6 +34,16 @@ func checkScopeAncestors(ctx context.Context, m, p string) error {
 	return authority.s.checkAncestors(ctx, authority.sc, m, p)
 }
 
+// checkScopeExpiry refuses a handler's work once the scoped token its call was
+// admitted with has expired, as the token's stream refuses a message.
+func checkScopeExpiry(ctx context.Context) error {
+	authority, _ := ctx.Value(scopeWriteAuthorityKey{}).(*scopeWriteAuthority)
+	if authority == nil || authority.sc == nil || !authority.sc.expired() {
+		return nil
+	}
+	return scopeExpiredError(authority.sc)
+}
+
 // scopeKeepOnlyContextKey marks a handler call admitted for a scoped token.
 // It is deliberately unexported so callers cannot manufacture the marker
 // through a public context contract; the gRPC scope interceptor is the only
