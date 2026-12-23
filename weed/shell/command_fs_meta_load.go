@@ -3,6 +3,7 @@ package shell
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,7 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
@@ -35,6 +38,11 @@ func (c *commandFsMetaLoad) Help() string {
 	fs.meta.load -v=false <filer_host>-<port>-<time>.meta // skip printing out the verbose output
  	fs.meta.load -concurrency=1 <filer_host>-<port>-<time>.meta // number of parallel meta load to filer
 	fs.meta.load -dirPrefix=/buckets/important <filer_host>.meta // load any dirs with prefix "important"
+	fs.meta.load -remoteOnly <filer_host>.meta // files a remote mounted on this filer holds in full are loaded without their chunks, and the filer keeps its own /etc/remote
+
+	Use -remoteOnly to load into another cluster than the one the file was saved from. The chunks it names are the old
+	cluster's: here they are missing, or another file's under the same volume and key, which remote.uncache, an
+	overwrite or a delete of the entry would then delete. A file this filer already holds with chunks is kept as it is.
 
 `
 }
@@ -56,8 +64,19 @@ func (c *commandFsMetaLoad) Do(args []string, commandEnv *CommandEnv, writer io.
 	c.dirPrefix = metaLoadCommand.String("dirPrefix", "", "load entries only with directories matching prefix")
 	concurrency := metaLoadCommand.Int("concurrency", 1, "number of parallel meta load to filer")
 	verbose := metaLoadCommand.Bool("v", true, "verbose mode")
+	remoteOnly := metaLoadCommand.Bool("remoteOnly", false, "load files that a remote mount holds in full without their local chunks")
 	if err = metaLoadCommand.Parse(args[0 : len(args)-1]); err != nil {
 		return err
+	}
+
+	var mounts *remote_pb.RemoteStorageMapping
+	if *remoteOnly {
+		if mounts, err = filer.ReadMountMappings(commandEnv.option.GrpcDialOption, commandEnv.FilerAddress(), commandEnv.option.FilerTokenSource); err != nil {
+			return err
+		}
+		if len(mounts.Mappings) == 0 {
+			return fmt.Errorf("-remoteOnly: no remote is mounted on this filer")
+		}
 	}
 
 	var dst io.Reader
@@ -90,7 +109,7 @@ func (c *commandFsMetaLoad) Do(args []string, commandEnv *CommandEnv, writer io.
 
 	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var loadErr error
-		dirCount, fileCount, loadErr = c.loadEntries(dst, client, *c.dirPrefix, *concurrency, *verbose, writer)
+		dirCount, fileCount, loadErr = c.loadEntries(dst, client, *c.dirPrefix, *concurrency, *verbose, mounts, writer)
 		return loadErr
 	})
 
@@ -102,7 +121,7 @@ func (c *commandFsMetaLoad) Do(args []string, commandEnv *CommandEnv, writer io.
 	return err
 }
 
-func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFilerClient, dirPrefix string, concurrency int, verbose bool, writer io.Writer) (dirCount, fileCount uint64, err error) {
+func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFilerClient, dirPrefix string, concurrency int, verbose bool, mounts *remote_pb.RemoteStorageMapping, writer io.Writer) (dirCount, fileCount uint64, err error) {
 
 	lastLogTime := time.Now()
 	sizeBuf := make([]byte, 4)
@@ -121,6 +140,11 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 		if loadErr == nil {
 			loadErr = e
 		}
+		mu.Unlock()
+	}
+	printf := func(format string, a ...any) {
+		mu.Lock()
+		fmt.Fprintf(writer, format, a...)
 		mu.Unlock()
 	}
 
@@ -162,17 +186,22 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 		if dirPrefix != "" {
 			if !strings.HasPrefix(fullEntry.Dir, dirPrefix) {
 				if verbose {
-					fmt.Fprintf(writer, "not match dir prefix %s\n", entryFullName)
+					printf("not match dir prefix %s\n", entryFullName)
 				}
 				continue
 			}
+		}
+
+		if mounts != nil && util.IsEqualOrUnder(entryFullName, filer.DirectoryEtcRemote) {
+			printf("keep this filer's %s\n", entryFullName)
+			continue
 		}
 
 		if verbose || lastLogTime.Add(time.Second).Before(time.Now()) {
 			if !verbose {
 				lastLogTime = time.Now()
 			}
-			fmt.Fprintf(writer, "load %s\n", entryFullName)
+			printf("load %s\n", entryFullName)
 		}
 
 		fullEntry.Entry.Name = strings.ReplaceAll(fullEntry.Entry.Name, "/", "x")
@@ -189,23 +218,40 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 			}
 			dirCount++
 		} else {
+			var condition *filer_pb.WriteCondition
+			if mounts != nil {
+				// replacing an entry deletes the chunks it holds here, unchecked
+				condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL}}}
+				if mayHaveCachedToLocal(fullEntry.Entry) && isSyncedWithRemote(fullEntry.Entry) {
+					if _, _, notMounted := filer.FindMountedRemoteMapping(mounts, fullEntry.Dir); notMounted == nil {
+						dropLocalCopy(fullEntry.Entry)
+					}
+				}
+			}
 			wg.Add(1)
 			waitChan <- struct{}{}
-			go func(entry *filer_pb.FullEntry) {
-				if errEntry := filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
+			go func(entry *filer_pb.FullEntry, condition *filer_pb.WriteCondition) {
+				errEntry := filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
 					Directory: entry.Dir,
 					Entry:     entry.Entry,
-				}); errEntry != nil {
+					Condition: condition,
+				})
+				if condition != nil && errors.Is(errEntry, filer_pb.ErrPreconditionFailed) {
+					printf("keep %s: it holds chunks on this filer\n", util.FullPath(entry.Dir).Child(entry.Entry.Name))
+				} else if errEntry != nil {
 					setErr(errEntry)
+				} else {
+					mu.Lock()
+					fileCount++
+					mu.Unlock()
 				}
 				defer wg.Done()
 				<-waitChan
-			}(fullEntry)
+			}(fullEntry, condition)
 			if loadErr := getErr(); loadErr != nil {
 				wg.Wait()
 				return dirCount, fileCount, loadErr
 			}
-			fileCount++
 		}
 	}
 }
