@@ -109,9 +109,10 @@ func (cb *CircuitBreaker) Limit(f func(w http.ResponseWriter, r *http.Request), 
 	return cb.limitHandler(f, action, action == s3_constants.ACTION_WRITE)
 }
 
-// LimitDelete is Limit for a delete: a write that uploads nothing, so it takes
-// no upload slot and never waits behind the uploads that hold them. The other
-// limits apply to it as to any write.
+// LimitDelete is Limit for a delete that carries no body: it uploads nothing,
+// so it takes no upload slot and never waits behind the uploads that hold
+// them. The other limits apply to it as to any write. DeleteObjects is not one:
+// its body is read into memory, so its slot bounds how many are held at once.
 func (cb *CircuitBreaker) LimitDelete(f func(w http.ResponseWriter, r *http.Request)) (http.HandlerFunc, Action) {
 	return cb.limitHandler(f, s3_constants.ACTION_WRITE, false)
 }

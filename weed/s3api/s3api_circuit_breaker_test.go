@@ -813,17 +813,18 @@ func TestLimitUploadSlotHandsTheChargeToTheUpload(t *testing.T) {
 	}
 }
 
-// Deletes upload nothing: with every upload slot taken they go straight to the
-// other limits, while an upload waits. A write count limit of 0 answers for the
+// A delete without a body uploads nothing: with every upload slot taken it goes
+// straight to the other limits, while an upload and a DeleteObjects, whose body
+// is read into memory, wait. A write count limit of 0 answers for the
 // handlers, which would need a filer, and shows that limit still applies.
-func TestDeletesTakeNoUploadSlot(t *testing.T) {
+func TestDeletesWithoutABodyTakeNoUploadSlot(t *testing.T) {
 	const multiDelete = `<Delete><Object><Key>object</Key></Object></Delete>`
 	for _, tc := range []struct {
 		name, method, target, body string
 		waits                      bool
 	}{
 		{"DeleteObject", http.MethodDelete, "/bucket/object", "", false},
-		{"DeleteMultipleObjects", http.MethodPost, "/bucket?delete=", multiDelete, false},
+		{"DeleteMultipleObjects", http.MethodPost, "/bucket?delete=", multiDelete, true},
 		{"AbortMultipartUpload", http.MethodDelete, "/bucket/object?uploadId=1", "", false},
 		{"PutObject", http.MethodPut, "/bucket/object", "x", true},
 	} {
