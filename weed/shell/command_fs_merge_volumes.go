@@ -74,8 +74,10 @@ func (c *commandFsMergeVolumes) Help() string {
 	as volume.mark -readonlyCanDelete does, so new writes go to other volumes
 	while it is emptied. The mark stays after a completed merge: vacuum and
 	volume.deleteEmpty remove the emptied volume, and volume.mark -writable takes
-	it back into use. A source marked this way is merged again only when it is
-	named with -fromVolumeId.
+	it back into use. A source marked this way, for example by a run that
+	stopped partway, is merged again only when it is named with -fromVolumeId;
+	volume.list shows the readonly volumes. Before volume.mark -writable, check
+	that nothing else, such as low disk space or a scrub, holds it readonly.
 `
 }
 
