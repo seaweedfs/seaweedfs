@@ -59,8 +59,8 @@ type readingVolume struct {
 	mu      sync.Mutex
 	chunks  map[uint32]string
 	fetches int
-	fail    error         // optional: answers every fetch
-	release chan struct{} // optional: every fetch waits for it
+	fail    func(fetch int) error // optional: answers the fetch with that number
+	release chan struct{}         // optional: every fetch waits for it
 }
 
 func (v *readingVolume) FetchAndWriteNeedle(_ context.Context, req *volume_server_pb.FetchAndWriteNeedleRequest) (*volume_server_pb.FetchAndWriteNeedleResponse, error) {
@@ -71,7 +71,9 @@ func (v *readingVolume) FetchAndWriteNeedle(_ context.Context, req *volume_serve
 	defer v.mu.Unlock()
 	v.fetches++
 	if v.fail != nil {
-		return nil, v.fail
+		if err := v.fail(v.fetches); err != nil {
+			return nil, err
+		}
 	}
 	client, err := remote_storage.GetRemoteStorage(req.RemoteConf)
 	if err != nil {
@@ -184,6 +186,22 @@ func TestCacheRemoteObjectReplacedBetweenTwoChunks(t *testing.T) {
 	require.Len(t, cached.GetChunks(), 2)
 	require.True(t, volume.content(cached.GetChunks()) == object.content)
 	require.Equal(t, `"v2"`, cached.RemoteEntry.RemoteETag)
+}
+
+// Another chunk can fail first, for a reason of its own.
+func TestCacheRemoteObjectReplacedWhileAnotherChunkFails(t *testing.T) {
+	volume := &readingVolume{fail: func(fetch int) error {
+		if fetch == 1 {
+			return errors.New("no space left on device")
+		}
+		return nil
+	}}
+	fs, _, entry := newReplacedObjectServer(t, &replaceableObject{content: "new", version: 2}, volume)
+	entry.Remote.RemoteSize, entry.FileSize = 6*1024*1024, 6*1024*1024 // two chunks
+
+	cached, err := cacheObject(fs)
+	require.NoError(t, err)
+	require.Equal(t, "new", volume.content(cached.GetChunks()))
 }
 
 func TestCacheRemoteObjectGivesUpOnAnObjectReplacedEachTime(t *testing.T) {
@@ -336,7 +354,7 @@ func TestReadOfAReplacedRemoteObject(t *testing.T) {
 
 	// Nothing has the entry follow the object then, so a refusal would last.
 	t.Run("no room to cache", func(t *testing.T) {
-		volume := &readingVolume{fail: errors.New("no space left on device")}
+		volume := &readingVolume{fail: func(int) error { return errors.New("no space left on device") }}
 		fs, _, _ := newReplacedObjectServer(t, &replaceableObject{content: "9876543210", version: 2}, volume)
 		recorder := get(fs)
 		require.Equal(t, http.StatusOK, recorder.Code)
