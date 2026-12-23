@@ -3443,6 +3443,15 @@ async fn refuse_for_memory_pressure(
 /// that closing over unread data sends, which on Windows discards it.
 const RST_AVOIDANCE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Holds a refused request, its body unread, for RST_AVOIDANCE_DELAY before
+/// its connection closes.
+fn hold_unread_body(request: Request<Body>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(RST_AVOIDANCE_DELAY).await;
+        drop(request);
+    });
+}
+
 /// The 503 for an upload that gets no budget. Go's uploadRejectCloseThreshold:
 /// a large or unknown-length HTTP/1 body is cheaper to drop with the
 /// connection than to drain. The body is held unread for RST_AVOIDANCE_DELAY
@@ -3467,10 +3476,7 @@ fn upload_limit_exceeded(
             header::CONNECTION,
             header::HeaderValue::from_static("close"),
         );
-        tokio::spawn(async move {
-            tokio::time::sleep(RST_AVOIDANCE_DELAY).await;
-            drop(request);
-        });
+        hold_unread_body(request);
     }
     response
 }
@@ -3661,6 +3667,9 @@ pub async fn post_handler(
         )
         .await
     {
+        if resp.headers().contains_key(header::CONNECTION) {
+            hold_unread_body(request);
+        }
         return resp;
     }
 
@@ -8103,17 +8112,29 @@ pub(crate) mod tests {
         }
     }
 
-    /// A 503 that closes the connection over an unread body keeps the
-    /// connection open for RST_AVOIDANCE_DELAY after it, so the client reads
-    /// the 503 before the reset. Go's closeWriteAndWait.
     #[tokio::test]
     async fn upload_limit_refusal_closes_the_connection_after_the_delay() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let tmp = tempfile::TempDir::new().unwrap();
         let mut state = volume_test_state(&tmp);
         Arc::get_mut(&mut state).unwrap().concurrent_upload_limit = 10;
         state.inflight_upload_bytes.store(11, Ordering::Relaxed);
+        assert_refusal_closes_after_the_delay(state, "/1,0123456789abcdef?type=replicate").await;
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_refusal_closes_the_connection_after_the_delay() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let _lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        assert_refusal_closes_after_the_delay(state.clone(), "/1,0123456789abcdef").await;
+    }
+
+    /// A 503 that closes the connection over an unread body keeps the
+    /// connection open for RST_AVOIDANCE_DELAY after it, so the client reads
+    /// the 503 before the reset. Go's closeWriteAndWait.
+    async fn assert_refusal_closes_after_the_delay(state: Arc<VolumeServerState>, target: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -8128,7 +8149,8 @@ pub(crate) mod tests {
         let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
         let sent = tokio::time::Instant::now();
         conn.write_all(
-            b"POST /1,0123456789abcdef?type=replicate HTTP/1.1\r\nHost: v\r\nContent-Length: 1048576\r\n\r\n",
+            format!("POST {target} HTTP/1.1\r\nHost: v\r\nContent-Length: 1048576\r\n\r\n")
+                .as_bytes(),
         )
         .await
         .unwrap();
