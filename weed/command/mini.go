@@ -409,7 +409,7 @@ Notes:
 var (
 	miniIp                          = cmdMini.Flag.String("ip", util.DetectedHostAddress(), "ip or server name, also used as identifier")
 	miniBindIp                      = cmdMini.Flag.String("ip.bind", "0.0.0.0", "ip address to bind to. If empty, default to same as -ip option.")
-	miniStopTimeout                 = cmdMini.Flag.Duration("stopTimeout", 0, "cap on each wait of a shutdown: for the S3 gateway, admin and workers, for open requests to the volume server, and for closing them. 0 keeps the defaults (10s, 30s, 1m)")
+	miniStopTimeout                 = cmdMini.Flag.Duration("stopTimeout", 0, "cap on each wait of a shutdown: for the admin, S3 and worker clients to stop, for the S3 gateway's open requests, for running maintenance tasks, and for the volume server's open requests and their connections. 0 keeps each wait's default")
 	miniTimeout                     = cmdMini.Flag.Int("idleTimeout", 30, "connection idle seconds")
 	miniDataCenter                  = cmdMini.Flag.String("dataCenter", "", "current volume server's data center name")
 	miniRack                        = cmdMini.Flag.String("rack", "", "current volume server's rack name")
