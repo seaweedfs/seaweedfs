@@ -58,11 +58,15 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 
 	glog.V(4).InfofCtx(ctx, "LookupDirectoryEntry %s", filepath.Join(req.Directory, req.Name))
 
-	findCtx := ctx
+	findCtx, answeredBy := filer.WithAnsweredBy(filer.WithReplicaRead(ctx))
 	if req.SkipRemoteFetch {
-		findCtx = filer.WithoutRemoteFetch(ctx)
+		findCtx = filer.WithoutRemoteFetch(findCtx)
 	}
 	entry, logTsNs, err := fs.fencedFindEntry(findCtx, util.JoinPath(req.Directory, req.Name))
+	if fs.filer.ReadsReplicas(findCtx) && !answeredBy.OnlyPrimary() {
+		// a replica may lag behind the events logged before the read
+		logTsNs = 0
+	}
 
 	if err == filer_pb.ErrNotFound {
 		fs.filer.RemoveExpiredLeftover(ctx, util.JoinPath(req.Directory, req.Name))
@@ -110,7 +114,11 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	lastFileName := req.StartFromFileName
 	includeLastFile := req.InclusiveStartFrom
 	snapshotTsNs := req.SnapshotTsNs
-	if snapshotTsNs == 0 {
+	listCtx := filer.WithReplicaRead(stream.Context())
+	if fs.filer.ReadsReplicas(listCtx) {
+		// a replica may lag, so the listing is complete through no known time
+		snapshotTsNs = 0
+	} else if snapshotTsNs == 0 {
 		snapshotTsNs = fs.listSnapshotTsNs(time.Now().UnixNano())
 	}
 	sentSnapshot := false
@@ -118,7 +126,7 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	for limit > 0 {
 		// entries this page handed over, the hidden ones included
 		var seen int
-		lastFileName, listErr = fs.filer.StreamListDirectoryEntries(stream.Context(), util.FullPath(req.Directory), lastFileName, includeLastFile, int64(paginationLimit), req.Prefix, "", "", func(entry *filer.Entry) (bool, error) {
+		lastFileName, listErr = fs.filer.StreamListDirectoryEntries(listCtx, util.FullPath(req.Directory), lastFileName, includeLastFile, int64(paginationLimit), req.Prefix, "", "", func(entry *filer.Entry) (bool, error) {
 			seen++
 			if scopeHideListEntry(stream.Context(), req.Directory, entry.Name()) {
 				return true, nil
@@ -172,7 +180,9 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	// No snapshot-only response for empty directories: many consumers (Java
 	// FilerClient, S3 listing) treat any response as an entry. The trailer
 	// carries it instead; older clients ignore trailers.
-	stream.SetTrailer(metadata.Pairs(filer_pb.ListSnapshotTsNsTrailerKey, strconv.FormatInt(snapshotTsNs, 10)))
+	if snapshotTsNs != 0 {
+		stream.SetTrailer(metadata.Pairs(filer_pb.ListSnapshotTsNsTrailerKey, strconv.FormatInt(snapshotTsNs, 10)))
+	}
 
 	return nil
 }
