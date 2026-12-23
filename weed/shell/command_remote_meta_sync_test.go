@@ -303,7 +303,7 @@ func TestPullMetadataDirectoryKeepsTheCopyOfAnUploadedFile(t *testing.T) {
 			Name:        "f",
 			Attributes:  &filer_pb.FuseAttributes{Mtime: 10, FileSize: 1},
 			Chunks:      []*filer_pb.FileChunk{{FileId: "1,01", Size: 1}},
-			RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r", RemoteETag: `"e1"`, RemoteSize: 1, RemoteMtime: 10},
+			RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r", RemoteETag: `"e1"`, RemoteSize: 1, RemoteMtime: 10, LastLocalSyncTsNs: 11e9},
 		}}}
 		var out strings.Builder
 		loc := &remote_pb.RemoteStorageLocation{Name: "r", Bucket: "rb", Path: "/"}
