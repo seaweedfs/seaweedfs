@@ -128,3 +128,20 @@ func TestBlock12NamedDetachRepeatReadsTheRecordAndMatchesItsEpoch(t *testing.T) 
 		t.Fatalf("live at the token: %d %s, process asked %d times; want the request sent once", code, out, asked.Load())
 	}
 }
+
+// A named detach's flags are checked before its record is read: a command
+// line the holder would refuse is refused as well when the record already
+// shows the seal, never answered ALREADY_DETACHED with exit 0.
+func TestBlock12NamedDetachChecksItsFlagsBeforeTheRecord(t *testing.T) {
+	store := newMemChunkStore()
+	useMemChunkStore(t, store)
+	v := cliNamedVolume(t, store, "n")
+	at := v.ID.String() + ",1"
+	for _, extra := range [][]string{{"--frozen"}, {"--allow-over-budget"}, {"--freeze-started-at-ns", "1"}, {"--plain", "--timeout", "0s"}, {"--plain", "--frozen"}} {
+		args := append([]string{"detach", "--volume", "n", "--named-volume", "n", "--at", at, "--chunk-filer", "filer:18888", "--status-addr", "127.0.0.1:1"}, extra...)
+		code, out, errOut := runChunkWithin(t, 30*time.Second, args...)
+		if code == 0 || strings.Contains(out, "ALREADY_DETACHED") || !strings.Contains(out+errOut, codeBadRequestCLI) {
+			t.Fatalf("%v: exit %d %s %s; want the bad-request refusal, no seal answered", extra, code, out, errOut)
+		}
+	}
+}

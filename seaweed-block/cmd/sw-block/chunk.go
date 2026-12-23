@@ -430,11 +430,6 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	if volumeID == "" || statusAddr == "" {
 		return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume and --status-addr are required", false)
 	}
-	if named.name != "" {
-		if ask, exit := namedDetachFirst(named, *at, volumeID, timeout, stdout, stderr); !ask {
-			return exit
-		}
-	}
 	// M5 PlainStop -> Quiesce, INV-CUT-PLAIN-DETACH-001: an idle seal has
 	// its own finite caller bound and cannot encode frozen policy fields.
 	if plain && (timeout <= 0 || frozen || freezeStartedAtNs != 0 || allowOverBudget || fs.NArg() != 0) {
@@ -442,6 +437,11 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	}
 	if (frozen && freezeStartedAtNs <= 0) || (!frozen && (freezeStartedAtNs != 0 || allowOverBudget)) {
 		return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--frozen requires --freeze-started-at-ns; --allow-over-budget requires --frozen", false)
+	}
+	if named.name != "" {
+		if ask, exit := namedDetachFirst(named, *at, volumeID, timeout, stdout, stderr); !ask {
+			return exit
+		}
 	}
 	body := namedTarget(map[string]any{"volumeID": volumeID}, *at)
 	if plain {
