@@ -470,6 +470,23 @@ func TestFlushFollowsASecondRename(t *testing.T) {
 	wantStored(t, r.fake, "final", 2, 0)
 }
 
+// A flush in parallel gives the handle's pages up while the fsync waits for the
+// rename: a flush to the new name would find nothing left to store.
+func TestFlushAfterTheWaitOfPagesGivenUpMeanwhile(t *testing.T) {
+	r := newLostNameRun(t)
+	fh, flush := r.openForAWhile("fsync")
+	event := r.renameOnFiler("tmp", "final", 77)
+	time.AfterFunc(50*time.Millisecond, func() {
+		lock := r.wfs.fhLockTable.AcquireLock("test reset", fh.fh, util.ExclusiveLock)
+		fh.ResetDirtyPages()
+		r.wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+		deliverPeerDelete(t, r.wfs, event)
+	})
+	if code := flush(); code != fuse.EIO {
+		t.Fatalf("fsync: %v, want %v", code, fuse.EIO)
+	}
+}
+
 // The event of another client's chmod is here, the one of its rename is not. The
 // first does not end the wait for the second.
 func TestFlushFollowsARenameAfterAChmod(t *testing.T) {
