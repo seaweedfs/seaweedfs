@@ -173,6 +173,11 @@ func (s *Session) serve(ctx context.Context) error {
 	}()
 
 	rxErr := s.rxLoop(ctx)
+	if rxErr != nil && !errors.Is(rxErr, errDisconnect) {
+		// The connection cannot be used any more. Commands may still wait for
+		// the socket, and a host that does not read would keep them there.
+		_ = s.conn.Close()
+	}
 
 	// The old transport is gone. Unacknowledged commands held by pre-copy
 	// must stop waiting before we join them; they cannot complete this path.
@@ -269,13 +274,10 @@ func (s *Session) rxLoop(ctx context.Context) error {
 // has an answer, which can be before writeResponse has counted that answer.
 const maxOutstandingCommands = 128
 
-// receiveCommand reads a capsule, and ends the connection of a host that has
-// more commands outstanding than its queue can hold: each of them keeps memory.
-// It closes the socket itself, because the session would otherwise wait for a
-// host that does not read its answers.
+// receiveCommand reads a capsule. It is an error that ends the connection if the
+// host has more commands outstanding than its queue can hold: each keeps memory.
 func (s *Session) receiveCommand() (*Request, error) {
 	if s.outstanding.Add(1) > maxOutstandingCommands {
-		_ = s.conn.Close()
 		return nil, fmt.Errorf("the host has more than %d commands outstanding", maxOutstandingCommands)
 	}
 	return s.parseCapsule()
