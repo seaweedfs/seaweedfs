@@ -85,7 +85,7 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 		glog.V(2).InfofCtx(ctx, "AppendToEntry %s: forwarding to owner %s", key, owner)
 		req.IsMoved = true
 		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := client.AppendToEntry(withCallerAuthContext(ctx), req)
+			forwarded, e := appendOnOwner(ctx, client, req)
 			if e != nil {
 				return e
 			}
@@ -101,6 +101,29 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 		return nil, handled, err
 	}
 	return ownerResp, handled, nil
+}
+
+// appendOnOwner sends the append to the owner. This filer has found the
+// append's conditions met on its own copy, and a plain create applies on the
+// filer that takes it, so an owner that refuses them may not have replayed
+// that create yet: a refused condition stores nothing, so it is sent again for
+// up to notWriteOwnerRetrySlack.
+func appendOnOwner(ctx context.Context, client filer_pb.SeaweedFilerClient, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
+	deadline := time.Now().Add(notWriteOwnerRetrySlack)
+	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
+		resp, err := client.AppendToEntry(withCallerAuthContext(ctx), req)
+		if c := status.Code(err); !conditions || c != codes.NotFound && c != codes.FailedPrecondition || time.Now().Add(wait).After(deadline) {
+			return resp, err
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return resp, err
+		case <-timer.C:
+		}
+	}
 }
 
 // ringPeerSharesStore reports whether another member of the lock ring is known

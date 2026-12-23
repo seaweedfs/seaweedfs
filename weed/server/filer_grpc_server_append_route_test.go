@@ -104,6 +104,33 @@ func TestAppendToEntryOnNonOwnerKeepsOwnerRefusal(t *testing.T) {
 	require.Empty(t, otherStore.entries[string(p)].GetChunks())
 }
 
+// A plain create applies on the filer that takes it: an append right after it
+// is refused by an owner that has not replayed the create yet, and goes
+// through once the owner has.
+func TestAppendToEntryOnNonOwnerWaitsForOwnerToReplayCreate(t *testing.T) {
+	owner, other, ownerStore, otherStore := newOwnStoreFilers(t)
+	p := util.FullPath(ownerPath(t, owner, other))
+	dir, name := p.DirAndName()
+	ctx := context.Background()
+	created := &filer.Entry{FullPath: p, Attr: filer.Attr{Mode: 0644, Inode: 7}}
+	require.NoError(t, otherStore.InsertEntry(ctx, created))
+	replay := time.AfterFunc(200*time.Millisecond, func() { _ = ownerStore.InsertEntry(ctx, created) })
+	defer replay.Stop()
+
+	_, err := other.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{
+		Directory:     dir,
+		EntryName:     name,
+		Chunks:        []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}},
+		MustExist:     true,
+		ExpectedInode: 7,
+	})
+	require.NoError(t, err)
+	got, err := ownerStore.FindEntry(ctx, p)
+	require.NoError(t, err)
+	require.Len(t, got.GetChunks(), 1)
+	require.Equal(t, "3,02637037d6", got.GetChunks()[0].GetFileIdString())
+}
+
 // A replacement acknowledged on the receiving filer refuses an append to the
 // file it replaced, even before the owner has replayed it.
 func TestAppendToEntryOnNonOwnerChecksItsOwnCopy(t *testing.T) {
