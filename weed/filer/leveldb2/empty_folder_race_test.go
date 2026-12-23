@@ -10,7 +10,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/empty_folder_cleanup"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
-	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -72,34 +71,31 @@ func TestNonRecursiveFolderDeleteKeepsRacingChild(t *testing.T) {
 		}
 	}
 
-	if err := testFiler.DeleteEntryMetaAndData(ctx, dir, false, false, false, false, nil, time.Time{}); err != nil {
-		t.Fatalf("delete empty folder: %v", err)
+	// The two steps are not atomic, so the delete looks again after the removal:
+	// it puts the folder back and is refused, as if the entry had been there first.
+	if err := testFiler.DeleteEntryMetaAndData(ctx, dir, false, false, false, false, nil, time.Time{}); !errors.Is(err, filer.ErrNonEmptyFolder) {
+		t.Fatalf("delete of a folder written to meanwhile: %v, want it refused as not empty", err)
 	}
 
 	if _, err := testFiler.FindEntry(ctx, child); err != nil {
 		t.Errorf("entry created during the folder delete was removed: %v", err)
 	}
-
-	// The folder entry itself still goes, so the surviving entry is reachable by
-	// path but absent from listings until the folder comes back. Pinning that here
-	// keeps the remaining exposure visible; tighten it if the two steps ever become
-	// atomic.
-	if _, err := testFiler.FindEntry(ctx, dir); !errors.Is(err, filer_pb.ErrNotFound) {
-		t.Errorf("folder entry should still be removed, got %v", err)
+	if names := listNames(ctx, t, testFiler, "/buckets/testbucket/data"); len(names) != 1 || names[0] != "abc" {
+		t.Errorf("the folder should still be listed under its parent, got %v", names)
 	}
 }
 
-// TestEnsureDirectoryEntryRestoresRacingParent covers the leftover of the same
-// race: the entry survives the folder delete but its directory does not, so the
-// entry drops out of listings until the directory is put back.
+// TestEnsureDirectoryEntryRestoresRacingParent covers an entry that landed after
+// the delete looked at the folder for the last time: the entry survives but its
+// directory does not, so the entry drops out of listings until the directory is
+// put back.
 func TestEnsureDirectoryEntryRestoresRacingParent(t *testing.T) {
 	testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
 	store := &LevelDB2Store{}
 	if err := store.initialize(t.TempDir(), 2); err != nil {
 		t.Fatal(err)
 	}
-	hooked := &hookStore{FilerStore: store}
-	testFiler.SetStore(hooked)
+	testFiler.SetStore(store)
 
 	ctx := filer.WithSuppressedMetadataEvents(context.Background())
 	parent := util.FullPath("/buckets/testbucket/data")
@@ -117,15 +113,13 @@ func TestEnsureDirectoryEntryRestoresRacingParent(t *testing.T) {
 		t.Fatalf("read folder attributes: %v", err)
 	}
 
-	hooked.afterList = func() {
-		entry := &filer.Entry{FullPath: child, Attr: filer.Attr{Mode: 0640}}
-		if err := testFiler.CreateEntry(ctx, entry, nil, false, false, nil, false, testFiler.MaxFilenameLength); err != nil {
-			t.Errorf("create entry racing the folder delete: %v", err)
-		}
-	}
-
 	if err := testFiler.DeleteEntryMetaAndData(ctx, dir, false, false, false, false, nil, time.Time{}); err != nil {
 		t.Fatalf("delete empty folder: %v", err)
+	}
+	// a mount keeps the folder itself, and asks for the parent check to be skipped
+	entry := &filer.Entry{FullPath: child, Attr: filer.Attr{Mode: 0640}}
+	if err := testFiler.CreateEntry(ctx, entry, nil, false, false, nil, true, testFiler.MaxFilenameLength); err != nil {
+		t.Fatalf("create entry after the folder delete: %v", err)
 	}
 
 	if names := listNames(ctx, t, testFiler, parent); len(names) != 0 {
