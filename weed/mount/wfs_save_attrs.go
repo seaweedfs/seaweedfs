@@ -47,12 +47,21 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 	// The snapshot has local ids only. Where the id mapping is not one-to-one
 	// the filer ids derived from them can miss; the re-read supplies the real ones.
 	filerUid, filerGid := wfs.option.UidGidMapper.LocalToFiler(localUid, localGid)
+	// After a send whose answer was lost, the file that left the path may
+	// hold the change.
+	mayStore := false
+	leftPath := func(code fuse.Status) fuse.Status {
+		if mayStore {
+			return fuse.EIO
+		}
+		return code
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			// Bypass the mount cache: it supplied the snapshot just refused.
 			entry, _, err := wfs.lookupOwnerEntry(ctx, path)
 			if errors.Is(err, filer_pb.ErrNotFound) {
-				return nil, fuse.ENOENT
+				return nil, leftPath(fuse.ENOENT)
 			}
 			if err != nil {
 				return nil, grpcErrorToFuseStatus(err)
@@ -61,7 +70,7 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 			filerUid, filerGid = base.GetAttributes().GetUid(), base.GetAttributes().GetGid()
 			wfs.mapPbIdFromFilerToLocal(base)
 			if inode != 0 && base.GetAttributes().GetInode() != inode {
-				return nil, fuse.Status(syscall.ESTALE)
+				return nil, leftPath(fuse.Status(syscall.ESTALE))
 			}
 		}
 		next := proto.Clone(base).(*filer_pb.Entry)
@@ -85,17 +94,23 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 		restoreNext := mapIdsToFiler(next, toFiler)
 		req := &filer_pb.UpdateEntryRequest{Directory: dir, Entry: next, Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: base}}}, Signatures: []int32{wfs.signature}}
 		var resp *filer_pb.UpdateEntryResponse
+		sends := 0
 		// A comparison miss must stay distinguishable from an I/O failure. The
 		// unary RPC carries it as FailedPrecondition in the status itself; over
 		// the stream the code would have to be recovered from the error text.
 		err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			sends++
 			var err error
 			resp, err = client.UpdateEntry(ctx, req)
 			return err
 		})
 		restoreBase()
+		mayStore = mayStore || sends > 1
 		if status.Code(err) == codes.FailedPrecondition {
 			continue
+		}
+		if status.Code(err) == codes.NotFound {
+			return nil, leftPath(fuse.ENOENT)
 		}
 		if err != nil {
 			return nil, grpcErrorToFuseStatus(err)
