@@ -15,13 +15,12 @@ import (
 )
 
 // cutRetryingBusy runs one explicit 'sw-block ops chunk cut' (args from "ops")
-// for a Block12 process test. While the answer is the busy one that only says
-// another capture holds the lock (cutBusyCaptureHeld), it asks again after a
-// short pause, inside the caller's own --timeout; each busy answer is logged
-// with the holding capture's cut id, and the total wait. Any other answer
-// returns at once, so a refusal a test asserts is never retried into a take.
-// Still busy at the bound, the helper FAILS the test with the last holding
-// cut's id: a capture that never ends is a red by itself.
+// for a Block12 process test, through cutWithinBound: every ask runs under the
+// caller's own --timeout (one deadline for all asks, no fresh one per ask),
+// only the busy answer capture_held is asked again, and a bound that ends -
+// still busy, or an answer that came after it - fails the test with t.Errorf
+// (safe off the test goroutine, and seen even where the return is ignored),
+// naming the last holding cut and the time spent; the code returned is then -1.
 func (h *plannedHandoffHarness) cutRetryingBusy(t *testing.T, args ...string) (string, string, int) {
 	t.Helper()
 	bound := 60 * time.Second
@@ -32,30 +31,17 @@ func (h *plannedHandoffHarness) cutRetryingBusy(t *testing.T, args ...string) (s
 			}
 		}
 	}
-	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	defer cancel()
-	var out, errOut string
-	var code, busy int
-	var lastID string
-	err := waits.Poll(ctx, "a cut not answered capture_held", 250*time.Millisecond, func(context.Context) (bool, error) {
-		out, errOut, code = h.run(t, args...)
-		id, retry := cutBusyCaptureHeld(out, code)
-		if !retry {
-			return true, nil
-		}
-		busy++
-		lastID = id
-		t.Logf("CUT-BUSY: answer %d is cut_busy capture_held, held by cut %s, %s after the first ask; asking again", busy, id, time.Since(start).Round(time.Millisecond))
-		return false, nil
-	})
-	if busy > 0 {
-		t.Logf("CUT-BUSY: %d busy answers, %s waited in all; the last answer exit %d", busy, time.Since(start).Round(time.Millisecond), code)
+	a, failure := cutWithinBound(ctx, 250*time.Millisecond, func(ctx context.Context) cutAnswer {
+		out, errOut, code, err := h.runCtx(ctx, t, args...)
+		return cutAnswer{out: out, errOut: errOut, code: code, err: err}
+	}, t.Logf)
+	if failure != "" {
+		t.Errorf("CUT-BUSY: sw-block %q under its bound %s: %s", args, bound, failure)
+		return a.out, a.errOut, -1
 	}
-	if _, still := cutBusyCaptureHeld(out, code); still && err != nil {
-		t.Fatalf("CUT-BUSY: the cut was still answered capture_held at its bound %s (%d busy answers); the last holding cut %s never released the capture", bound, busy, lastID)
-	}
-	return out, errOut, code
+	return a.out, a.errOut, a.code
 }
 
 // headWriteLine is one 'layout: HEAD write level=INFO' line of a daemon log.

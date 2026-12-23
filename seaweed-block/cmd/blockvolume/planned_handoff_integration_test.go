@@ -751,6 +751,17 @@ func (h *plannedHandoffHarness) run(t *testing.T, args ...string) (string, strin
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
+	stdout, stderr, code, err := h.runCtx(ctx, t, args...)
+	if err != nil {
+		t.Fatalf("sw-block %q: %v\nstdout: %s\nstderr: %s", args, err, stdout, stderr)
+	}
+	return stdout, stderr, code
+}
+
+// runCtx is run under the caller's ctx: a failure to run sw-block at all, or
+// ctx ending first, is returned as err (code -1) instead of failing the test.
+func (h *plannedHandoffHarness) runCtx(ctx context.Context, t *testing.T, args ...string) (string, string, int, error) {
+	t.Helper()
 	cmd := exec.CommandContext(ctx, h.cli, args...)
 	cmd.Dir = h.dir
 	if len(h.cliEnv) > 0 {
@@ -764,13 +775,14 @@ func (h *plannedHandoffHarness) run(t *testing.T, args ...string) (string, strin
 	h.logCommand(args, stdout.String(), stderr.String(), err)
 	var exit *exec.ExitError
 	switch {
-	case err == nil:
-		return stdout.String(), stderr.String(), 0
-	case errors.As(err, &exit) && ctx.Err() == nil:
-		return stdout.String(), stderr.String(), exit.ExitCode()
+	case err == nil && ctx.Err() == nil:
+		return stdout.String(), stderr.String(), 0, nil
+	case err != nil && errors.As(err, &exit) && ctx.Err() == nil:
+		return stdout.String(), stderr.String(), exit.ExitCode(), nil
+	case ctx.Err() != nil:
+		return stdout.String(), stderr.String(), -1, fmt.Errorf("its deadline ended first: %w (%v)", context.Cause(ctx), err)
 	}
-	t.Fatalf("sw-block %q: %v\nstdout: %s\nstderr: %s", args, err, stdout.String(), stderr.String())
-	return "", "", -1
+	return stdout.String(), stderr.String(), -1, err
 }
 
 // logCommandCap bounds each logged stream of one sw-block command.
