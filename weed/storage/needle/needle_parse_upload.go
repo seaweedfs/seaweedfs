@@ -25,8 +25,9 @@ import (
 // rounds of bytes.Buffer.ReadFrom geometric grow on typical small uploads;
 // small enough that a misreported Content-Length or a slow/idle client can
 // only ever waste this much memory per request. Bigger uploads fall back to
-// the standard ReadFrom-grow path for the remainder.
-const maxEagerPreGrow = 4 * 1024 * 1024
+// the standard ReadFrom-grow path for the remainder. The headroom past 4 MiB
+// covers the multipart framing around a 4 MiB chunk.
+const maxEagerPreGrow = 4*1024*1024 + 128*1024
 
 // eagerPreGrow ensures bytesBuffer has at least min(contentLength, sizeLimit,
 // maxEagerPreGrow) bytes of capacity, so the reads inside parseUpload below
