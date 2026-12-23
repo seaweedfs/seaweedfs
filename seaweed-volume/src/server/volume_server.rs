@@ -91,9 +91,9 @@ pub struct VolumeServerState {
     pub master_url: String,
     /// Seed master addresses for UI rendering.
     pub master_urls: Vec<String>,
-    /// Canonical http `host:port` form of every configured seed master.
-    /// Built once at construction so Ping admission stays O(1). Mirrors
-    /// Go's `seedMasterSet` on `VolumeServer`.
+    /// gRPC `host:port` of every configured seed master. Built once at
+    /// construction so Ping admission stays O(1). Mirrors Go's
+    /// `seedMasterSet` on `VolumeServer`.
     pub seed_master_set: std::collections::HashSet<String>,
     /// Master this server takes as leader, in its announced
     /// `host:port[.grpcPort]` form — callers pick http or gRPC form per use.
@@ -107,6 +107,9 @@ pub struct VolumeServerState {
     pub self_url: String,
     /// HTTP client for proxy requests and master lookups.
     pub http_client: reqwest::Client,
+    /// `http_client` for caller-supplied replica targets: it refuses to connect
+    /// to a blocked address. Mirrors Go's `newGuardedPeerHTTPClient`.
+    pub guarded_peer_http_client: reqwest::Client,
     /// Scheme used for outgoing master and peer HTTP requests ("http" or "https").
     pub outgoing_http_scheme: String,
     /// Optional client TLS material for outgoing gRPC connections.
@@ -226,29 +229,27 @@ impl VolumeServerState {
     }
 
     /// Build the seed master set from a list of raw `host:port[.grpcPort]`
-    /// addresses, normalised the same way Go's `pb.ServerAddress.ToHttpAddress`
-    /// does (drop the `.grpcPort` suffix, preserve everything else).
+    /// addresses, keyed by the gRPC address each one is dialed at.
     pub fn build_seed_master_set(master_urls: &[String]) -> std::collections::HashSet<String> {
         master_urls
             .iter()
-            .map(|m| to_http_address(m).into_owned())
+            .filter_map(|m| super::grpc_client::parse_grpc_address(m).ok())
             .collect()
     }
 
-    /// Returns true iff `target` (normalised to canonical http `host:port`)
-    /// is a master this server already knows about. Volume servers do not
-    /// keep a peer-volume or peer-filer list, so Ping is scoped to masters.
-    /// Mirrors Go's `VolumeServer.isKnownPingTarget`.
+    /// Returns true iff `target` is a master this server already knows about,
+    /// compared by gRPC endpoint since that is what Ping dials. Volume servers
+    /// do not keep a peer-volume or peer-filer list, so Ping is scoped to
+    /// masters. Mirrors Go's `VolumeServer.isKnownPingTarget`.
     pub async fn is_known_ping_target(&self, target: &str, target_type: &str) -> bool {
         if target_type != "master" {
             return false;
         }
-        let key = to_http_address(target).into_owned();
-        if key.is_empty() {
+        let Ok(key) = super::grpc_client::parse_grpc_address(target) else {
             return false;
-        }
+        };
         let current = self.current_master_url.read().await.clone();
-        if !current.is_empty() && to_http_address(&current) == key {
+        if super::grpc_client::parse_grpc_address(&current).is_ok_and(|addr| addr == key) {
             return true;
         }
         self.seed_master_set.contains(&key)

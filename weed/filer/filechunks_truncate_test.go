@@ -114,3 +114,18 @@ func TestResetResizedDigest(t *testing.T) {
 		t.Errorf("inline content: ETag %q stored, want its MD5 derived", etag)
 	}
 }
+
+// The cut shortens a copy of the chunk it goes through: the chunks given keep
+// their sizes, as a chunk a mount handle shares with its ChunkGroup must.
+func TestCutChunksAtLeavesTheChunksGiven(t *testing.T) {
+	chunks := []*filer_pb.FileChunk{truncateTestChunk(1, 0, 100, false), truncateTestChunk(2, 100, 100, false), truncateTestChunk(3, 200, 100, false)}
+	got := CutChunksAt(chunks, 150)
+	if len(got) != 2 || got[0].Fid.FileKey != 1 || got[0].Size != 100 || got[1].Fid.FileKey != 2 || got[1].Size != 50 {
+		t.Fatalf("cut at 150 = %v", got)
+	}
+	for i, size := range []uint64{100, 100, 100} {
+		if chunks[i].Size != size {
+			t.Errorf("the cut changed chunk %d it was given to %d bytes", i, chunks[i].Size)
+		}
+	}
+}

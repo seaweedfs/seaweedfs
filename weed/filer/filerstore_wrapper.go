@@ -478,11 +478,11 @@ func (fsw *FilerStoreWrapper) ScanEntries(ctx context.Context, dirPath util.Full
 // when path-specific stores could hold part of the subtree.
 func (fsw *FilerStoreWrapper) ListRecursivePrefixedEntries(ctx context.Context, dirPath, startPath util.FullPath, prefix string, limit int64, eachEntryFunc ListEachEntryFunc) (lastPath util.FullPath, err error) {
 	if fsw.hasPathSpecificStore {
-		return "", ErrUnsupportedRecursiveListing
+		return "", ErrStoreCannotListRecursively
 	}
 	lister, ok := fsw.defaultStore.(RecursiveLister)
 	if !ok {
-		return "", ErrUnsupportedRecursiveListing
+		return "", ErrStoreCannotListRecursively
 	}
 	ctx = context.WithoutCancel(ctx)
 	stats.FilerStoreCounter.WithLabelValues(fsw.defaultStore.GetName(), "recursiveList").Inc()

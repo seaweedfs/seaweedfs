@@ -192,7 +192,7 @@ func estimatedDeleteOutputFiles(totalSize, targetSize int64) int {
 }
 
 func manifestEntrySeqNum(entry iceberg.ManifestEntry) *int64 {
-	seqNum := entry.SequenceNum()
+	seqNum := entry.DataSequenceNumber()
 	if seqNum < 0 {
 		return nil
 	}
@@ -200,7 +200,7 @@ func manifestEntrySeqNum(entry iceberg.ManifestEntry) *int64 {
 }
 
 func manifestEntryFileSeqNum(entry iceberg.ManifestEntry) *int64 {
-	if fileSeqNum := entry.FileSequenceNum(); fileSeqNum != nil {
+	if fileSeqNum := entry.FileSequenceNumber(); fileSeqNum != nil {
 		value := *fileSeqNum
 		return &value
 	}
@@ -285,7 +285,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 	// delete files must not be added to v3 tables"; v3 writes deletion
 	// vectors), and this rewrite adds new ones. Compaction still applies and
 	// removes existing position deletes.
-	if hasRowLineage(meta.Version()) {
+	if hasRowLineage(meta.FormatVersion()) {
 		return skipDeleteRewriteV3, nil, nil
 	}
 
@@ -371,7 +371,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 	}
 
 	newSnapID := time.Now().UnixMilli()
-	version := meta.Version()
+	version := meta.FormatVersion()
 	snapshotID := currentSnap.SnapshotID
 	seqNum := currentSnap.SequenceNumber + 1
 	metaDir := path.Join(s3tables.TablesPath, bucketName, dataPath, "metadata")

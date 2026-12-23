@@ -114,6 +114,9 @@ func (cb *CircuitBreaker) Limit(f func(w http.ResponseWriter, r *http.Request), 
 				return
 			}
 			defer cb.releaseUploadSlot(charged)
+			if cb.s3a.option.ConcurrentUploadLimit > 0 {
+				r = r.WithContext(util.WithUploadCharge(r.Context(), charged))
+			}
 		}
 
 		// Apply circuit breaker logic

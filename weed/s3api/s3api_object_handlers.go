@@ -297,6 +297,14 @@ func streamCanceled(ctx context.Context, err error) bool {
 	return isCanceledStreamingError(err) || ctx.Err() == context.Canceled
 }
 
+// isVolumeReadRefused reports whether a read failed because the volume servers
+// holding the data refused it for now: over their download budget (429) or
+// near their memory limit (503). The client is told to slow down and retry,
+// not that the gateway failed.
+func isVolumeReadRefused(err error) bool {
+	return errors.Is(err, util_http.ErrTooManyRequests) || errors.Is(err, util_http.ErrServiceUnavailable)
+}
+
 // writeStreamErrorResponse answers a stream failure unless the stream already
 // wrote a response. A canceled error is answered too: the idle timeout and a
 // shared lookup canceled by another request both cancel it while the client is
@@ -309,7 +317,7 @@ func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error)
 	if errors.As(err, &streamErr) && streamErr.ResponseWritten {
 		return
 	}
-	if errors.Is(err, util_http.ErrTooManyRequests) {
+	if isVolumeReadRefused(err) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrRequestBytesExceed)
 		return
 	}
@@ -641,6 +649,15 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 		}
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
+	// A marker answers with what it stores for its readers, like any object:
+	// file-system clients such as s3fs read a directory's mode, owner and times
+	// from it. The metadata of a prefix object or a promoted file belongs to the
+	// key without the slash, and the directories that hold uploads and versions
+	// are not markers. Set once the range is accepted, so an error answer
+	// carries none of them.
+	if isDirectoryMarkerEntry(entry) && !inReservedDirectory(strings.Trim(object, "/")) {
+		setStoredObjectHeaders(w, directoryMarkerHeaders(entry))
+	}
 
 	// Set last modified
 	w.Header().Set("Last-Modified", time.Unix(entry.Attributes.Mtime, 0).UTC().Format(http.TimeFormat))
@@ -1193,7 +1210,9 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 	// Return version and lock metadata only after authorizing this entry.
 	if versioningConfigured {
 		w.Header().Set("x-amz-version-id", targetVersionId)
-		s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
+		if locked, lockErr := s3a.isObjectLockEnabled(bucket); locked || lockErr != nil {
+			s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
+		}
 	}
 
 	// Handle remote storage objects: initiate background caching without blocking
@@ -1215,7 +1234,9 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-		r.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOffset, endOffset))
+		if filer.FileSize(objectEntryForSSE) > 0 {
+			r.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOffset, endOffset))
+		}
 		glog.V(3).Infof("GetObject: part %d served as bytes=%d-%d", partNumber, startOffset, endOffset)
 	}
 
@@ -1423,9 +1444,14 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				return nil
 			}
 		}
-		// Write S3-compliant XML error response
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-		return newStreamErrorWithResponse(fmt.Errorf("failed to resolve chunks: %v", err))
+		// a manifest chunk refused by its volume server is answered as a
+		// refused first read is
+		errCode := s3err.ErrInternalError
+		if isVolumeReadRefused(err) {
+			errCode = s3err.ErrRequestBytesExceed
+		}
+		s3err.WriteErrorResponse(w, r, errCode)
+		return newStreamErrorWithResponse(fmt.Errorf("failed to resolve chunks: %w", err))
 	}
 
 	// Build a ChunkReadAt backed by the server-wide ReaderCache. This mirrors
@@ -1464,8 +1490,16 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				return nil
 			}
 			glog.Errorf("streamFromVolumeServers: local read of %s/%s failed and remote mount unavailable: %v", bucket, object, probeErr)
-			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-			return newStreamErrorWithResponse(probeErr)
+			// a probe cut by its own timeout has no verdict: the download goes on,
+			// and the stream below answers its outcome
+			if !errors.Is(probeErr, context.DeadlineExceeded) || ctx.Err() != nil {
+				errCode := s3err.ErrInternalError
+				if isVolumeReadRefused(probeErr) {
+					errCode = s3err.ErrRequestBytesExceed
+				}
+				s3err.WriteErrorResponse(w, r, errCode)
+				return newStreamErrorWithResponse(probeErr)
+			}
 		}
 	}
 
@@ -1506,6 +1540,11 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 			if isCanceledStreamingError(err) {
 				glog.V(3).Infof("streamFromVolumeServers: request canceled before first byte of %s/%s: %v", bucket, object, err)
 				return err
+			}
+			if isVolumeReadRefused(err) {
+				glog.V(1).Infof("streamFromVolumeServers: first read of %s/%s refused: %v", bucket, object, err)
+				s3err.WriteErrorResponse(w, r, s3err.ErrRequestBytesExceed)
+				return newStreamErrorWithResponse(err)
 			}
 			glog.Errorf("streamFromVolumeServers: first read of %s/%s failed: %v", bucket, object, err)
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -2016,7 +2055,7 @@ func (s3a *S3ApiServer) streamDecryptedRangeFromChunks(ctx context.Context, w io
 		case s3_constants.SSETypeC:
 			decryptedChunkReader, err = s3a.decryptSSECChunkView(ctx, fileChunk, chunkView, decryptionKey.(*SSECustomerKey))
 		case s3_constants.SSETypeKMS:
-			decryptedChunkReader, err = s3a.decryptSSEKMSChunkView(ctx, fileChunk, chunkView)
+			decryptedChunkReader, err = s3a.decryptSSEKMSChunkView(ctx, fileChunk, chunkView, decryptionKey.(*SSEKMSKey))
 		case s3_constants.SSETypeS3:
 			decryptedChunkReader, err = s3a.decryptSSES3ChunkView(ctx, fileChunk, chunkView, entry)
 		default:
@@ -2173,9 +2212,9 @@ func (s3a *S3ApiServer) decryptSSECChunkView(ctx context.Context, fileChunk *fil
 //   - This ensures decryption uses the same CTR counter sequence as encryption
 //
 // This contrasts with SSE-C which uses random IVs without offset calculation.
-func (s3a *S3ApiServer) decryptSSEKMSChunkView(ctx context.Context, fileChunk *filer_pb.FileChunk, chunkView *filer.ChunkView) (io.Reader, error) {
+func (s3a *S3ApiServer) decryptSSEKMSChunkView(ctx context.Context, fileChunk *filer_pb.FileChunk, chunkView *filer.ChunkView, entryKey *SSEKMSKey) (io.Reader, error) {
 	if fileChunk.GetSseType() == filer_pb.SSEType_SSE_KMS && len(fileChunk.GetSseMetadata()) > 0 {
-		sseKMSKey, err := DeserializeSSEKMSMetadata(fileChunk.GetSseMetadata())
+		sseKMSKey, err := resolveChunkSSEKMSKey(fileChunk, entryKey)
 		if err != nil {
 			return nil, fmt.Errorf("failed to deserialize SSE-KMS metadata: %w", err)
 		}
@@ -2252,9 +2291,9 @@ func (s3a *S3ApiServer) decryptSSES3ChunkView(ctx context.Context, fileChunk *fi
 		}
 
 		// IMPORTANT: Use the stored IV directly - it's already block-aligned
-		// During encryption, CreateSSES3EncryptedReaderWithBaseIV called:
-		//   adjustedIV, skip := calculateIVWithOffset(baseIV, partOffset)
-		// and stored the adjustedIV in metadata. We use it as-is for decryption.
+		// putToFiler stored calculateIVWithOffset(partIV, chunk.Offset) for
+		// this chunk, where partIV started the part's (or object's) CTR stream.
+		// We use it as-is for decryption.
 		// No need to call calculateIVWithOffset again (unlike SSE-KMS which stores base IV).
 		iv := chunkSSES3Metadata.IV
 
@@ -2366,46 +2405,53 @@ func (s3a *S3ApiServer) readChunkRange(ctx context.Context, fileId string, offse
 		return nil, fmt.Errorf("failed to lookup chunk %s: %w", fileId, err)
 	}
 
-	// Use the first URL (already contains complete URL with fileId). The lookup returns http:// URLs; when
-	// [https.client] is configured the volume servers only speak TLS, so take the global client's scheme.
-	chunkUrl, err := util_http.NormalizeUrl(urlStrings[0])
-	if err != nil {
-		return nil, fmt.Errorf("failed to normalize chunk URL %s: %w", fileId, err)
+	var errs []error
+	for _, urlString := range util_http.ReachableFirst(urlStrings) {
+		// The lookup returns http:// URLs; when [https.client] is configured the volume servers
+		// only speak TLS, so take the global client's scheme.
+		chunkUrl, err := util_http.NormalizeUrl(urlString)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to normalize chunk URL %s: %w", fileId, err))
+			continue
+		}
+
+		req, err := http.NewRequestWithContext(ctx, "GET", chunkUrl, nil)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to create request: %w", err))
+			continue
+		}
+
+		// Set Range header to fetch only the needed portion of the chunk
+		if !isFullChunk {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+size-1))
+		}
+
+		// minted per holder: the one before may have used up most of a token's life
+		if jwt := filer.JwtForVolumeServer(fileId); jwt != "" {
+			req.Header.Set("Authorization", security.BearerPrefix+jwt)
+		}
+
+		// Use the global HTTP client: it carries the [https.client] TLS configuration (CA and client
+		// certificate) that HTTPS volume servers require; a bare http.Client cannot reach them.
+		resp, err := util_http.DoRecordingReachability(req)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to fetch chunk: %w", err))
+			if ctx.Err() != nil {
+				// the read itself was cancelled; another holder cannot help
+				break
+			}
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+			errs = append(errs, util_http.StatusError(chunkUrl, resp))
+			resp.Body.Close()
+			continue
+		}
+
+		return &rc{Reader: io.LimitReader(resp.Body, size), Closer: resp.Body}, nil
 	}
-
-	// Generate JWT for volume server authentication (uses config loaded once at startup)
-	jwt := filer.JwtForVolumeServer(fileId)
-
-	// Create request with Range header for the chunk view
-	req, err := http.NewRequestWithContext(ctx, "GET", chunkUrl, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	// Set Range header to fetch only the needed portion of the chunk
-	if !isFullChunk {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+size-1))
-	}
-
-	// Set JWT for authentication
-	if jwt != "" {
-		req.Header.Set("Authorization", security.BearerPrefix+jwt)
-	}
-
-	// Use the global HTTP client: it carries the [https.client] TLS configuration (CA and client
-	// certificate) that HTTPS volume servers require; a bare http.Client cannot reach them.
-	resp, err := util_http.GetGlobalHttpClient().Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch chunk: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		err = util_http.StatusError(chunkUrl, resp)
-		resp.Body.Close()
-		return nil, err
-	}
-
-	return &rc{Reader: io.LimitReader(resp.Body, size), Closer: resp.Body}, nil
+	return nil, errors.Join(errs...)
 }
 
 // getEncryptedStreamFromVolumes gets a raw encrypted data stream from volume
@@ -2521,6 +2567,61 @@ func objectContentType(entry *filer_pb.Entry) string {
 	return mimeType
 }
 
+// directoryMarkerHeaders keeps of a directory entry what a marker PUT or copy
+// stores for readers: the user metadata, the standard headers, the storage
+// class and the tags.
+// The entry can carry other keys, of the filer, a mount or a remote mount,
+// which are not the marker's.
+func directoryMarkerHeaders(entry *filer_pb.Entry) *filer_pb.Entry {
+	marker := &filer_pb.Entry{Extended: make(map[string][]byte)}
+	for k, v := range entry.Extended {
+		switch k {
+		case "Cache-Control", "Expires", "Content-Disposition", "Content-Language", "Content-Encoding", s3_constants.AmzStorageClass:
+			marker.Extended[k] = v
+		default:
+			if hasPrefixFold(k, s3_constants.AmzUserMetaPrefix) || strings.HasPrefix(k, s3_constants.AmzObjectTagging+"-") {
+				marker.Extended[k] = v
+			}
+		}
+	}
+	return marker
+}
+
+// setStoredObjectHeaders answers with what the object keeps in entry.Extended
+// for its readers: the user metadata, the standard headers stored with it and
+// the count of its tags.
+func setStoredObjectHeaders(w http.ResponseWriter, entry *filer_pb.Entry) {
+	if entry.Extended == nil {
+		return
+	}
+	// Use direct map assignment to preserve original header casing (matches proxy behavior)
+	extAmzPrefixLower := strings.ToLower(s3_constants.ExtAmzPrefix)
+	taggingPrefixLower := strings.ToLower(s3_constants.AmzObjectTaggingPrefix)
+	tagCount := 0
+	for k, v := range entry.Extended {
+		if strings.HasPrefix(k, s3_constants.AmzObjectTagging+"-") {
+			tagCount++
+		}
+		// Skip internal SeaweedFS headers, and the stored tag/ACL/lock
+		// metadata that belongs behind its own API (GetObjectTagging,
+		// GetObjectAcl, GetObjectRetention) instead of every reader.
+		lowerKey := strings.ToLower(k)
+		if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, extAmzPrefixLower) || strings.HasPrefix(lowerKey, taggingPrefixLower) || s3_constants.IsSeaweedFSInternalHeader(lowerKey) {
+			continue
+		}
+		// AWS sends user metadata all lowercase, and some SDKs match the
+		// x-amz-meta- prefix case-sensitively and drop anything else.
+		headerKey := k
+		if strings.HasPrefix(lowerKey, "x-amz-meta-") {
+			headerKey = lowerKey
+		}
+		w.Header()[headerKey] = []string{string(v)}
+	}
+	if tagCount > 0 {
+		w.Header().Set(s3_constants.AmzTagCount, strconv.Itoa(tagCount))
+	}
+}
+
 // setResponseHeaders sets all standard HTTP response headers from entry metadata
 func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, totalSize int64) {
 	// Safety check: entry must be valid
@@ -2553,28 +2654,7 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 
 	w.Header().Set("Content-Type", objectContentType(entry))
 
-	// Set custom headers from entry.Extended (user metadata)
-	// Use direct map assignment to preserve original header casing (matches proxy behavior)
-	if entry.Extended != nil {
-		extAmzPrefixLower := strings.ToLower(s3_constants.ExtAmzPrefix)
-		taggingPrefixLower := strings.ToLower(s3_constants.AmzObjectTaggingPrefix)
-		for k, v := range entry.Extended {
-			// Skip internal SeaweedFS headers, and the stored tag/ACL/lock
-			// metadata that belongs behind its own API (GetObjectTagging,
-			// GetObjectAcl, GetObjectRetention) instead of every reader.
-			lowerKey := strings.ToLower(k)
-			if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, extAmzPrefixLower) || strings.HasPrefix(lowerKey, taggingPrefixLower) || s3_constants.IsSeaweedFSInternalHeader(lowerKey) {
-				continue
-			}
-			// AWS sends user metadata all lowercase, and some SDKs match the
-			// x-amz-meta- prefix case-sensitively and drop anything else.
-			headerKey := k
-			if strings.HasPrefix(lowerKey, "x-amz-meta-") {
-				headerKey = lowerKey
-			}
-			w.Header()[headerKey] = []string{string(v)}
-		}
-	}
+	setStoredObjectHeaders(w, entry)
 
 	// The target goes out as user metadata, the one place AWS has for an
 	// object's own fields. It is not followed: it names a path on the client
@@ -2582,19 +2662,6 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 	// key under encoding-type=url.
 	if isSymlink {
 		w.Header()[s3_constants.AmzMetaSymlinkTarget] = []string{urlPathEscape(entry.Attributes.GetSymlinkTarget())}
-	}
-
-	// Set tag count header (matches filer logic)
-	if entry.Extended != nil {
-		tagCount := 0
-		for k := range entry.Extended {
-			if strings.HasPrefix(k, s3_constants.AmzObjectTagging+"-") {
-				tagCount++
-			}
-		}
-		if tagCount > 0 {
-			w.Header().Set(s3_constants.AmzTagCount, strconv.Itoa(tagCount))
-		}
 	}
 
 	// Set checksum header if stored in metadata, but only when:
@@ -2866,7 +2933,9 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	// Return version and lock metadata only after authorizing this entry.
 	if versioningConfigured {
 		w.Header().Set("x-amz-version-id", targetVersionId)
-		s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
+		if locked, lockErr := s3a.isObjectLockEnabled(bucket); locked || lockErr != nil {
+			s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
+		}
 	}
 
 	// Implicit Directory Handling for s3fs Compatibility
@@ -2939,8 +3008,10 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 			return
 		}
 		responseSize = endOffset - startOffset + 1
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", startOffset, endOffset, totalSize))
-		statusCode = http.StatusPartialContent
+		if totalSize > 0 {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", startOffset, endOffset, totalSize))
+			statusCode = http.StatusPartialContent
+		}
 		glog.V(3).Infof("HeadObject: part %d is bytes %d-%d/%d", partNumber, startOffset, endOffset, totalSize)
 	} else if r.Header.Get("Range") != "" {
 		// A ranged HEAD reports the range like GET does: 206 with its Content-Range and length
@@ -3216,7 +3287,7 @@ func (s3a *S3ApiServer) createMultipartSSEKMSDecryptedReaderDirect(ctx context.C
 		defer encryptedStream.Close()
 	}
 
-	return buildMultipartSSEKMSReader(entry.GetChunks(), func(chunk *filer_pb.FileChunk) (io.ReadCloser, error) {
+	return buildMultipartSSEKMSReader(entry.GetChunks(), deserializeEntrySSEKMSKey(entry.Extended), func(chunk *filer_pb.FileChunk) (io.ReadCloser, error) {
 		return s3a.createEncryptedChunkReader(ctx, chunk)
 	})
 }
@@ -3228,7 +3299,7 @@ func (s3a *S3ApiServer) createMultipartSSEKMSDecryptedReaderDirect(ctx context.C
 // volume-server HTTP body is live at a time. Exposed as a free function so
 // tests can inject a mock chunk fetcher and pin the "no fetch on bad
 // metadata" contract without spinning up an S3ApiServer.
-func buildMultipartSSEKMSReader(chunks []*filer_pb.FileChunk, fetchChunk func(*filer_pb.FileChunk) (io.ReadCloser, error)) (io.Reader, error) {
+func buildMultipartSSEKMSReader(chunks []*filer_pb.FileChunk, entryKey *SSEKMSKey, fetchChunk func(*filer_pb.FileChunk) (io.ReadCloser, error)) (io.Reader, error) {
 	sortedChunks := make([]*filer_pb.FileChunk, len(chunks))
 	copy(sortedChunks, chunks)
 	sort.Slice(sortedChunks, func(i, j int) bool {
@@ -3244,7 +3315,7 @@ func buildMultipartSSEKMSReader(chunks []*filer_pb.FileChunk, fetchChunk func(*f
 		if len(chunk.GetSseMetadata()) == 0 {
 			return nil, fmt.Errorf("SSE-KMS chunk %s missing per-chunk metadata", chunk.GetFileIdString())
 		}
-		kmsKey, err := DeserializeSSEKMSMetadata(chunk.GetSseMetadata())
+		kmsKey, err := resolveChunkSSEKMSKey(chunk, entryKey)
 		if err != nil {
 			return nil, fmt.Errorf("failed to deserialize SSE-KMS metadata for chunk %s: %v", chunk.GetFileIdString(), err)
 		}
@@ -3405,7 +3476,7 @@ func (l *lazyMultipartChunkReader) Read(p []byte) (int, error) {
 			chunkReader, err := l.fetch(pc.chunk)
 			if err != nil {
 				l.finished = true
-				return 0, fmt.Errorf("failed to create chunk reader: %v", err)
+				return 0, fmt.Errorf("failed to create chunk reader: %w", err)
 			}
 			if pc.wrap == nil {
 				// Non-SSE chunk in an otherwise SSE-multipart object: stream
@@ -3533,20 +3604,17 @@ type rc struct {
 
 // getMultipartInfo retrieves multipart metadata for a given part number
 // Returns: (partsCount, partInfo, hasBoundaries)
-// - partsCount: total number of parts in the multipart object
+// - partsCount: total number of parts in the multipart object, 0 when the entry records none
 // - partInfo: boundary information for the requested part (nil if not found or not a multipart object)
 // - hasBoundaries: the entry carries part boundaries, so a nil partInfo means the object has no such part
 func (s3a *S3ApiServer) getMultipartInfo(entry *filer_pb.Entry, partNumber int) (int, *PartBoundaryInfo, bool) {
-	if entry == nil {
-		return 0, nil, false
-	}
-	if entry.Extended == nil {
+	if entry.GetExtended() == nil {
 		// Not a multipart object or no metadata
-		return len(entry.GetChunks()), nil, false
+		return 0, nil, false
 	}
 
 	// Try to get parts count from metadata
-	partsCount := len(entry.GetChunks()) // default fallback
+	partsCount := 0
 	if partsCountBytes, exists := entry.Extended[s3_constants.SeaweedFSMultipartPartsCount]; exists {
 		if count, err := strconv.Atoi(string(partsCountBytes)); err == nil && count > 0 {
 			partsCount = count
@@ -3562,6 +3630,9 @@ func (s3a *S3ApiServer) getMultipartInfo(entry *filer_pb.Entry, partNumber int) 
 	if err := json.Unmarshal(boundariesJSON, &boundaries); err != nil {
 		glog.Warningf("getMultipartInfo: failed to unmarshal part boundaries: %v", err)
 		return partsCount, nil, false
+	}
+	if partsCount == 0 {
+		partsCount = len(boundaries)
 	}
 	for i := range boundaries {
 		if boundaries[i].PartNumber == partNumber {
@@ -3589,19 +3660,27 @@ func requestedPartNumber(r *http.Request) int {
 
 // partByteRange resolves the inclusive byte range a partNumber request reads,
 // narrowed by a client Range within the part, and sets the parts count header.
+// An empty object has no bytes to read: the range ends before it starts.
 // The object ETag is kept as is, matching AWS.
 func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, partNumber int) (startOffset, endOffset int64, errCode s3err.ErrorCode) {
 	// Part numbers need not be consecutive, so an object that records its part
 	// boundaries is asked for the part itself rather than for a count.
 	partsCount, partInfo, hasBoundaries := s3a.getMultipartInfo(entry, partNumber)
-	if partInfo == nil && (hasBoundaries || partNumber > partsCount) {
+	if partInfo == nil && (hasBoundaries || partNumber > max(partsCount, 1)) {
 		glog.Warningf("partByteRange: object has no part %d, it has %d parts", partNumber, partsCount)
 		return 0, 0, s3err.ErrInvalidPartNumber
 	}
 
-	w.Header().Set(s3_constants.AmzMpPartsCount, strconv.Itoa(partsCount))
+	if partsCount > 0 {
+		w.Header().Set(s3_constants.AmzMpPartsCount, strconv.Itoa(partsCount))
+	}
 
-	if partInfo != nil {
+	if partsCount == 0 {
+		// An object that records no parts is a single one. Its chunks do not stand
+		// in for parts: they can overlap or be out of order, and inline or remote
+		// content has none.
+		startOffset, endOffset = 0, int64(filer.FileSize(entry))-1
+	} else if partInfo != nil {
 		var ok bool
 		startOffset, endOffset, ok = partRange(partInfo, entry.Chunks)
 		if !ok {

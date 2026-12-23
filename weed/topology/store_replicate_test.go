@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -469,6 +471,51 @@ func TestReplicatedWriteFailsWhenEitherLegFails(t *testing.T) {
 	}
 }
 
+// exitingBackend ends the writing goroutine inside the append. Like a panic,
+// that runs the deferred calls without returning from the write.
+type exitingBackend struct {
+	backend.BackendStorageFile
+}
+
+func (exitingBackend) WriteAt([]byte, int64) (int, error) {
+	runtime.Goexit()
+	return 0, nil
+}
+
+// TestReplicatedWriteFailsWhenTheLocalWriteNeverReturns checks that a local
+// write that died is not acknowledged, neither to the client nor to the
+// primary that forwarded it.
+func TestReplicatedWriteFailsWhenTheLocalWriteNeverReturns(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		volumeId needle.VolumeId
+		query    string
+	}{
+		{name: "client write", volumeId: 26},
+		{name: "forwarded write", volumeId: 27, query: "?type=replicate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newReplicateTestStore(t, t.TempDir())
+			if err := store.AddVolume(tc.volumeId, "", storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+				t.Fatal(err)
+			}
+			v := store.GetVolume(tc.volumeId)
+			v.DataBackend = exitingBackend{v.DataBackend}
+
+			data := []byte("write data")
+			n := &needle.Needle{Id: 1, Data: data, Checksum: needle.NewCRC(data), Ttl: needle.EMPTY_TTL}
+			r := httptest.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:8080/%d,01637037d6%s", tc.volumeId, tc.query), nil)
+			if err := r.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := ReplicatedWrite(context.Background(), nil, nil, store, tc.volumeId, n, r, nil, "", ""); err == nil {
+				t.Fatal("acknowledged a write that never finished")
+			}
+		})
+	}
+}
+
 // TestReplicatedWriteRejectsWriteWithNoTarget verifies that a write this server
 // cannot store and has no replica to forward to fails instead of being
 // acknowledged with nothing written.
@@ -852,5 +899,59 @@ func TestReplicatedWriteStillFansOutToWritableLocalVolume(t *testing.T) {
 	}
 	if got := replicaWrites.Load(); got != 1 {
 		t.Errorf("replica received %d writes, want 1", got)
+	}
+}
+
+// TestReplicatedWriteWaitsForCancelledForwards fails one replica while the
+// other is mid-body: the write fails at once, and no forward may still be
+// sending the needle's data, which the caller reuses, when it returns.
+func TestReplicatedWriteWaitsForCancelledForwards(t *testing.T) {
+	stalledStarted := make(chan struct{}, 1)
+	release := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stalledStarted <- struct{}{}
+		<-release
+	}))
+	defer stalled.Close()
+	defer close(release)
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-stalledStarted
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failing.Close()
+
+	masterFn, dialOption := startMockMasterServer(t, &mockMasterServer{
+		locations: []*master_pb.Location{
+			{Url: "127.0.0.1:8080"},
+			{Url: strings.TrimPrefix(stalled.URL, "http://")},
+			{Url: strings.TrimPrefix(failing.URL, "http://")},
+		},
+	})
+	// No local copy of the volume: a local write could outlast the cancelled
+	// forward and hide an early return.
+	store := newReplicateTestStore(t, t.TempDir())
+	volumeId := needle.VolumeId(41)
+	operation.InvalidateVolumeIdLocationCache(volumeId.String())
+
+	data := make([]byte, 16<<20)
+	for i := 1; i <= 5; i++ {
+		n := &needle.Needle{Id: types.NeedleId(i), Data: data, Checksum: needle.NewCRC(data), Ttl: needle.EMPTY_TTL}
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/41,01637037d6", nil)
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err := ReplicatedWrite(context.Background(), masterFn, dialOption, store, volumeId, n, r, nil, "", "")
+		stacks := make([]byte, 4<<20)
+		stacks = stacks[:runtime.Stack(stacks, true)]
+		if err == nil {
+			t.Fatal("write succeeded despite a failed replica")
+		}
+		if took := time.Since(start); took > replicaRequestTimeout/2 {
+			t.Errorf("write took %v, want it to fail without waiting for the stalled replica", took)
+		}
+		if strings.Contains(string(stacks), "topology.replicateTo(") {
+			t.Fatalf("write %d returned while a forward was still sending its data", i)
+		}
 	}
 }

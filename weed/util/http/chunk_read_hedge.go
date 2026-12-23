@@ -36,51 +36,8 @@ const maxHedgesPerRead = 2
 var errNoAnswer = errors.New("no response headers before another location delivered the chunk")
 
 // Hedging is budgeted so that a cluster that is slow everywhere is not asked
-// for every chunk twice: every chunk read earns a tenth of a token, every
-// hedge spends a whole one, and at most hedgeTokenBurst tokens are saved up.
-// Hedges therefore stay below a tenth of the reads, apart from a burst of ten.
-const (
-	hedgeTokenScale = 1000 // tokens are counted in thousandths
-	hedgeTokenEarn  = hedgeTokenScale / 10
-	hedgeTokenBurst = 10 * hedgeTokenScale
-)
-
-var hedgeTokens = func() *atomic.Int64 {
-	var tokens atomic.Int64
-	tokens.Store(hedgeTokenBurst)
-	return &tokens
-}()
-
-func earnHedgeToken() {
-	for {
-		tokens := hedgeTokens.Load()
-		if tokens >= hedgeTokenBurst || hedgeTokens.CompareAndSwap(tokens, min(tokens+hedgeTokenEarn, hedgeTokenBurst)) {
-			return
-		}
-	}
-}
-
-// refundHedgeToken gives back the token of a hedge that was not sent after all.
-func refundHedgeToken() {
-	for {
-		tokens := hedgeTokens.Load()
-		if hedgeTokens.CompareAndSwap(tokens, min(tokens+hedgeTokenScale, hedgeTokenBurst)) {
-			return
-		}
-	}
-}
-
-func spendHedgeToken() bool {
-	for {
-		tokens := hedgeTokens.Load()
-		if tokens < hedgeTokenScale {
-			return false
-		}
-		if hedgeTokens.CompareAndSwap(tokens, tokens-hedgeTokenScale) {
-			return true
-		}
-	}
-}
+// for every chunk twice: hedges stay below a tenth of the chunk reads.
+var chunkReadHedges = NewHedgeBudget()
 
 // chunkProgress is what a chunk read reports while it runs: when something
 // last arrived, and whether the response headers did. A nil one ignores it.
@@ -202,7 +159,7 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 		return 0, false, false, nil
 	}
 	if !hedging.earned {
-		earnHedgeToken()
+		chunkReadHedges.Earn()
 		hedging.earned = true
 	}
 	budget := ScratchBudgetFrom(ctx)
@@ -379,13 +336,13 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			}
 			// The token comes first: room for a buffer may evict cached
 			// chunks, which is only worth it for a hedge that is sent.
-			if !spendHedgeToken() {
+			if !chunkReadHedges.Spend() {
 				hedgeOff = true
 				continue
 			}
 			dst, scratch, ok := destination()
 			if !ok {
-				refundHedgeToken()
+				chunkReadHedges.Refund()
 				hedgeOff = true // no room for another buffer
 				continue
 			}

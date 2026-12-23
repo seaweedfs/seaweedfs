@@ -4,7 +4,7 @@
 //! It coordinates volume placement, lookup, and lifecycle operations.
 //! Matches Go's storage/store.go.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -122,6 +122,9 @@ pub struct Store {
     /// The copy-claim set installed on every location by
     /// set_volume_load_guard, kept here so a later add_location gets it too.
     load_guard: Option<Arc<Mutex<HashSet<VolumeId>>>>,
+    /// The collection of each replica a VolumeCopy took out of the store and
+    /// can still put back. Mirrors Go's volumeCopyGuard.replacedCollection.
+    pub(crate) replaced_collections: Arc<Mutex<HashMap<VolumeId, String>>>,
     /// The data directory of every disk this server loads, set before the
     /// first `add_location` so a disk's EC mounts can see its siblings.
     pub store_dirs: Vec<String>,
@@ -150,6 +153,7 @@ impl Store {
             vid_stamp_dirty: std::sync::atomic::AtomicBool::new(false),
             disk_stats_of: super::disk_location::get_disk_stats,
             load_guard: None,
+            replaced_collections: Arc::default(),
             preallocate_supported: PREALLOCATE_SUPPORTED,
             store_dirs: Vec::new(),
         }
@@ -247,6 +251,21 @@ impl Store {
         self.prune_incomplete_ec_with_sibling_dat();
         self.mirror_ec_metadata_to_shard_disks();
         self.reconcile_ec_shards_across_disks();
+    }
+
+    /// Forgets what the master was told, so the next heartbeat carries the
+    /// whole list, read from the volumes: a status kept from before the
+    /// connection misses the writes that landed while no master heard from
+    /// this server, and a new leader checks the file ids of a server's first
+    /// report against what other masters recorded. Called when a heartbeat
+    /// stream starts. Mirrors Go's Store.ResetVolumeReporting.
+    pub fn reset_volume_reporting(&self) {
+        self.volume_report.reset();
+        for loc in &self.locations {
+            for (_, v) in loc.iter_volumes() {
+                v.forget_status();
+            }
+        }
     }
 
     // ---- Volume lookup ----
@@ -415,6 +434,11 @@ impl Store {
             },
             replace_vid,
         )?;
+        self.reserve_space(loc_idx, need);
+        Some(loc_idx)
+    }
+
+    fn reserve_space(&self, loc_idx: usize, need: u64) {
         let loc = &self.locations[loc_idx];
         let (all, free) = (self.disk_stats_of)(&loc.directory);
         loc.reserved_space.fetch_add(need, Ordering::Relaxed);
@@ -424,6 +448,30 @@ impl Store {
                 .saturating_sub(loc.reserved_space.load(Ordering::Relaxed)),
             Ordering::Relaxed,
         );
+    }
+
+    /// Mirrors Go's Store.ReserveReplacedLocation: reserves `need` on the
+    /// location where a remote-backed copy can replace the replica of `vid`
+    /// although reserve_free_location refuses the disk as low on space. One
+    /// .idx takes the place of another and a local .dat goes away, so the
+    /// index disk only has to hold `need` bytes until the swap, and the data
+    /// disk the .vif and the .note. The caller holds the store write lock, so
+    /// check and charge are one step.
+    pub fn reserve_replaced_location(
+        &self,
+        vid: VolumeId,
+        disk_type: &DiskType,
+        need: u64,
+    ) -> Option<usize> {
+        let loc_idx = self.locations.iter().position(|loc| {
+            loc.disk_type == *disk_type
+                && !loc.read_only_mount
+                && loc.find_volume(vid).is_some()
+                && (self.disk_stats_of)(&loc.directory).1 > VOLUME_CREATE_VIF_BYTES
+                && (self.disk_stats_of)(&loc.idx_directory).1
+                    > loc.reserved_space.load(Ordering::Relaxed) + need
+        })?;
+        self.reserve_space(loc_idx, need);
         Some(loc_idx)
     }
 
@@ -690,49 +738,43 @@ impl Store {
         false
     }
 
-    /// Mount a volume from an existing .dat file.
+    /// Mount a volume from its files on one disk: another may hold older ones.
     pub fn mount_volume(
         &mut self,
         vid: VolumeId,
         collection: &str,
-        disk_type: DiskType,
+        loc_idx: usize,
     ) -> Result<(), VolumeError> {
         if self.find_volume(vid).is_some() {
             return Err(VolumeError::AlreadyExists);
         }
-        // Find the location where the .dat file exists
-        for loc in &mut self.locations {
-            if loc.disk_type != disk_type {
-                continue;
+        let loc = &mut self.locations[loc_idx];
+        let base = crate::storage::volume::volume_file_name(&loc.directory, collection, vid);
+        let dat_path = format!("{}.dat", base);
+        let vif_path = format!("{}.vif", base);
+        if std::path::Path::new(&dat_path).exists() || std::path::Path::new(&vif_path).exists() {
+            // A persisting .note means the copy that produced these files
+            // never completed; mounting it would expose a truncated volume.
+            // Fail the mount so the caller (VolumeCopy) treats it as an error.
+            let note_path = format!("{}.note", base);
+            if std::path::Path::new(&note_path).exists() {
+                return Err(VolumeError::Io(io::Error::other(format!(
+                    "volume {} copy incomplete: .note still present",
+                    vid
+                ))));
             }
-            let base = crate::storage::volume::volume_file_name(&loc.directory, collection, vid);
-            let dat_path = format!("{}.dat", base);
-            let vif_path = format!("{}.vif", base);
-            if std::path::Path::new(&dat_path).exists() || std::path::Path::new(&vif_path).exists()
-            {
-                // A persisting .note means the copy that produced these files
-                // never completed; mounting it would expose a truncated volume.
-                // Fail the mount so the caller (VolumeCopy) treats it as an error.
-                let note_path = format!("{}.note", base);
-                if std::path::Path::new(&note_path).exists() {
-                    return Err(VolumeError::Io(io::Error::other(format!(
-                        "volume {} copy incomplete: .note still present",
-                        vid
-                    ))));
-                }
-                let result = loc.create_volume(
-                    vid,
-                    self.needle_map_kind,
-                    &VolumeSpec {
-                        collection,
-                        ..Default::default()
-                    },
-                );
-                if result.is_ok() {
-                    self.stamp_allocated_vid(vid);
-                }
-                return result;
+            let result = loc.create_volume(
+                vid,
+                self.needle_map_kind,
+                &VolumeSpec {
+                    collection,
+                    ..Default::default()
+                },
+            );
+            if result.is_ok() {
+                self.stamp_allocated_vid(vid);
             }
+            return result;
         }
         Err(VolumeError::Io(io::Error::new(
             io::ErrorKind::NotFound,
@@ -2360,6 +2402,11 @@ mod tests {
     static FAKE_FREE: AtomicU64 = AtomicU64::new(0);
     static FAKE_DISK_LOCK: Mutex<()> = Mutex::new(());
 
+    fn split_disk_stats(dir: &str) -> (u64, u64) {
+        let (all, free) = fake_disk_stats(dir);
+        (all, if dir.ends_with("idx") { 40 * MIB } else { free })
+    }
+
     fn fake_disk_stats(_: &str) -> (u64, u64) {
         (
             FAKE_ALL.load(Ordering::Relaxed),
@@ -2537,6 +2584,53 @@ mod tests {
 
         let pred = |loc: &DiskLocation| loc.disk_type == DiskType::HardDrive;
         assert_eq!(store.reserve_free_location(30 * MIB, pred, None), None);
+    }
+
+    // Mirrors Go's TestReserveReplacedLocation.
+    #[test]
+    fn test_reserve_replaced_location() {
+        let _g = FAKE_DISK_LOCK.lock().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let floor = 1000 * MIB;
+        let vid = VolumeId(1);
+        let mut store = headroom_store(dir, 2 * floor, floor);
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        FAKE_FREE.store(40 * MIB, Ordering::Relaxed);
+
+        let hdd = DiskType::HardDrive;
+        for (name, vid, disk_type, need, want) in [
+            ("more than the disk has", vid, &hdd, 50 * MIB, None),
+            ("no replica", VolumeId(2), &hdd, 30 * MIB, None),
+            ("other disk type", vid, &DiskType::Ssd, 30 * MIB, None),
+            ("under the floor", vid, &hdd, 30 * MIB, Some(0)),
+            ("already promised", vid, &hdd, 30 * MIB, None),
+        ] {
+            assert_eq!(
+                store.reserve_replaced_location(vid, disk_type, need),
+                want,
+                "{name}"
+            );
+        }
+        let reserved = || store.locations[0].reserved_space.load(Ordering::Relaxed);
+        assert_eq!(reserved(), 30 * MIB);
+        store.release_free_location(0, 30 * MIB);
+        assert_eq!(reserved(), 0);
+
+        // The .idx lands in the index directory; the data disk only gets the .vif.
+        store.locations[0].idx_directory = format!("{dir}/idx");
+        store.disk_stats_of = split_disk_stats;
+        for (free, want) in [(2 * MIB, Some(0)), (0, None)] {
+            FAKE_FREE.store(free, Ordering::Relaxed);
+            assert_eq!(
+                store.reserve_replaced_location(vid, &hdd, 30 * MIB),
+                want,
+                "{free} bytes free on the data disk"
+            );
+            store.locations[0].reserved_space.store(0, Ordering::Relaxed);
+        }
     }
 
     // Mirrors Go's TestReleaseFreeLocationRestoresReservation: a failed copy
@@ -2810,6 +2904,137 @@ mod tests {
         assert_eq!(got.data, b"hint me");
     }
 
+    /// A commit that fails after its marker leaves the volume closed. It must
+    /// not come back on the files the pending swap will replace; a mount
+    /// finishes the swap once it can.
+    #[cfg(unix)]
+    #[test]
+    fn test_pending_swap_keeps_volume_out_until_finished() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = make_test_store(&[dir]);
+        let vid = VolumeId(7);
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(0xaa),
+            data: b"kept".to_vec(),
+            data_size: 4,
+            ..Needle::default()
+        };
+        store.write_volume_needle(vid, &mut n, false).unwrap();
+        let (_, v) = store.find_volume(vid).unwrap();
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        let file = |ext: &str| v.file_name(ext);
+        let cpd = file(".cpd");
+        assert!(store.unmount_volume(vid).unwrap());
+
+        std::fs::write(file(".cpc"), b"").unwrap();
+        let lock = |ext: &str, mode| {
+            let locked = format!("{}/locked", file(ext));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        for ext in [".ldb", ".cpldb"] {
+            let locked = format!("{}/locked", file(ext));
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::write(format!("{}/f", locked), b"").unwrap();
+            lock(ext, 0o500);
+            if std::fs::remove_file(format!("{}/f", locked)).is_ok() {
+                return; // root ignores the permission
+            }
+        }
+
+        assert!(store.mount_volume_by_id(vid, None).is_err());
+        assert!(store.find_volume(vid).is_none());
+        store.locations[0]
+            .load_existing_volumes(NeedleMapKind::InMemory)
+            .unwrap();
+        assert!(store.find_volume(vid).is_none());
+        assert!(std::path::Path::new(&file(".cpc")).exists());
+
+        // a .cpldb that stays does not hold up the swap
+        lock(".ldb", 0o700);
+        store.mount_volume_by_id(vid, None).unwrap();
+        lock(".cpldb", 0o700);
+        assert!(!std::path::Path::new(&file(".cpc")).exists());
+        assert!(!std::path::Path::new(&cpd).exists());
+        let mut got = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        store.read_volume_needle(vid, &mut got).unwrap();
+        assert_eq!(got.data, b"kept");
+    }
+
+    /// An .idx beside the .dat keeps serving after --dir.idx names another
+    /// directory, so a pending swap has to finish with the .cpx next to it.
+    #[test]
+    fn test_pending_swap_follows_index_beside_data() {
+        for startup in [true, false] {
+            let (tmp, idx_tmp) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let dir = tmp.path().to_str().unwrap();
+            let mut store = make_test_store(&[dir]);
+            let vid = VolumeId(7);
+            store
+                .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            let needle = |id: u64, data: &[u8]| Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0xaa),
+                data: data.to_vec(),
+                data_size: data.len() as u32,
+                ..Needle::default()
+            };
+            store
+                .write_volume_needle(vid, &mut needle(1, b"gone"), false)
+                .unwrap();
+            store
+                .write_volume_needle(vid, &mut needle(2, b"kept"), false)
+                .unwrap();
+            store
+                .delete_volume_needle(vid, &mut needle(1, b""), false)
+                .unwrap();
+            let (_, v) = store.find_volume(vid).unwrap();
+            v.compact_by_index(0, 0, |_| true).unwrap();
+            let leftovers = [".cpc", ".cpd", ".cpx"].map(|ext| v.file_name(ext));
+            std::fs::write(&leftovers[0], b"").unwrap();
+            assert!(store.unmount_volume(vid).unwrap());
+
+            let mut store = Store::new(NeedleMapKind::InMemory);
+            store.locations.push(
+                DiskLocation::new(
+                    dir,
+                    idx_tmp.path().to_str().unwrap(),
+                    10,
+                    DiskType::HardDrive,
+                    MinFreeSpace::Percent(1.0),
+                    Vec::new(),
+                )
+                .unwrap(),
+            );
+            if startup {
+                store.locations[0]
+                    .load_existing_volumes(NeedleMapKind::InMemory)
+                    .unwrap();
+            } else {
+                store.mount_volume_by_id(vid, None).unwrap();
+            }
+
+            let mut got = needle(2, b"");
+            store
+                .read_volume_needle(vid, &mut got)
+                .unwrap_or_else(|e| panic!("startup={startup}: {e}"));
+            assert_eq!(got.data, b"kept");
+            for path in &leftovers {
+                assert!(!std::path::Path::new(path).exists(), "{path} left behind");
+            }
+        }
+    }
+
     #[test]
     fn test_mount_volume_by_id_hint_accepts_double_dot_collection() {
         // A valid collection like "foo..bar" contains ".." but is not a parent
@@ -3030,6 +3255,53 @@ mod tests {
             format!("{}.dat", base0),
             std::fs::Permissions::from_mode(0o644),
         );
+    }
+
+    /// A heartbeat stream's first report reads the volumes, not a status kept
+    /// from before the connection: writes landed while no master heard from
+    /// the server, and a new leader checks the file ids of a first report
+    /// against the ids other masters recorded.
+    #[test]
+    fn test_first_report_of_a_stream_waits_for_the_volume() {
+        use std::time::Duration;
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = make_test_store(&[dir]);
+        store
+            .add_volume(VolumeId(1), DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        let write = |store: &Store, id: u64| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0xaa),
+                data: b"written".to_vec(),
+                data_size: 7,
+                ..Needle::default()
+            };
+            store
+                .write_volume_needle(VolumeId(1), &mut n, false)
+                .unwrap();
+        };
+        let (_, v) = store.find_volume(VolumeId(1)).unwrap();
+        write(&store, 1);
+        assert_eq!(v.collect_status().file_count, 1);
+        write(&store, 2);
+
+        store.reset_volume_reporting();
+        let io = v.io_write_for_test();
+        let (reported, read) = std::sync::mpsc::channel();
+        let held = v.clone();
+        std::thread::spawn(move || {
+            let _ = reported.send(held.collect_status());
+        });
+        let waited = read.recv_timeout(Duration::from_millis(100)).is_err();
+        drop(io);
+        assert!(waited, "the first report of the stream did not wait");
+        let status = read
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first report of the stream never finished");
+        assert_eq!(status.file_count, 2);
     }
 
     #[test]
@@ -3910,7 +4182,7 @@ mod tests {
         write_test_needle(&mut store, vid, 1, b"live needle");
         let (_, stale) = store.find_volume(vid).unwrap();
         assert!(store.unmount_volume(vid).unwrap());
-        store.mount_volume(vid, "", DiskType::HardDrive).unwrap();
+        store.mount_volume(vid, "", 0).unwrap();
 
         let mut stale = Some(stale);
         let mut plan = Store::plan_on_open_handle(

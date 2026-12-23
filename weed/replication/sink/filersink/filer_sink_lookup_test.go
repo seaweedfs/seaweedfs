@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
@@ -50,7 +51,7 @@ func TestUpdateEntryRecreatesOnlyOnNotFound(t *testing.T) {
 			filer := &lookupErrFiler{err: tc.err}
 			filer_pb.RegisterSeaweedFilerServer(srv, filer)
 			go srv.Serve(lis)
-			defer srv.Stop()
+			defer func() { srv.Stop(); pb.InvalidateGrpcConnection(lis.Addr().String()) }()
 
 			fs := &FilerSink{grpcAddress: lis.Addr().String(), grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}
 			dir := &filer_pb.Entry{Name: "object.versions", IsDirectory: true}

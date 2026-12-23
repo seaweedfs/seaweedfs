@@ -2,6 +2,7 @@ package topology
 
 import (
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,9 +21,12 @@ type DataNode struct {
 	Port          int
 	GrpcPort      int
 	PublicUrl     string
-	LastSeen      int64 // unix time in seconds
-	Counter       int   // in race condition, the previous dataNode was not dead
+	LastSeen      int64        // unix time in seconds
+	Counter       atomic.Int32 // active heartbeat streams sharing this node
 	IsTerminating bool
+	// ReportLock is held from applying a report until the clients are told, so
+	// that another stream of the node cannot get in between.
+	ReportLock sync.Mutex
 	// retiredFromWarmup is set, under Topology.warmupLock, as the node is
 	// unregistered: nothing reported through it counts for a warm-up from
 	// then on, since its volumes leave the topology.
@@ -51,6 +55,8 @@ type diskMeta struct {
 	tags           []string
 	diskType       types.DiskType
 	maxVolumeCount int64
+	totalBytes     uint64
+	freeBytes      uint64
 }
 
 func NewDataNode(id string) *DataNode {
@@ -359,14 +365,28 @@ func (dn *DataNode) GetDataCenterId() string {
 }
 
 func (dn *DataNode) GetRack() *Rack {
-	return dn.Parent().(*NodeImpl).value.(*Rack)
+	rack := dn.Parent()
+	if rack == nil {
+		return nil
+	}
+	return rack.GetValue().(*Rack)
+}
+
+func (dn *DataNode) GetRackId() string {
+	if rack := dn.GetRack(); rack != nil {
+		return string(rack.Id())
+	}
+	return ""
 }
 
 func (dn *DataNode) matchesLocation(option *VolumeGrowOption) bool {
-	if option.DataCenter != "" && dn.GetDataCenter().Id() != NodeId(option.DataCenter) {
+	if dn.Parent() == nil {
 		return false
 	}
-	if option.Rack != "" && dn.GetRack().Id() != NodeId(option.Rack) {
+	if option.DataCenter != "" && dn.GetDataCenterId() != option.DataCenter {
+		return false
+	}
+	if option.Rack != "" && dn.GetRackId() != option.Rack {
 		return false
 	}
 	if option.DataNode != "" && dn.Id() != NodeId(option.DataNode) {
@@ -518,6 +538,8 @@ func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo 
 		// sending all zeros leaves the map nil and falls back.
 		diskType := types.ToDiskType(diskInfo.Type)
 		maxByDisk := make(map[uint32]int64)
+		totalBytesByDisk := make(map[uint32]uint64)
+		freeBytesByDisk := make(map[uint32]uint64)
 		anyCapacity := false
 		for diskID, meta := range metas {
 			if meta.diskType != diskType {
@@ -527,9 +549,17 @@ func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo 
 				anyCapacity = true
 			}
 			maxByDisk[diskID] = meta.maxVolumeCount
+			if meta.totalBytes > 0 {
+				totalBytesByDisk[diskID] = meta.totalBytes
+				freeBytesByDisk[diskID] = meta.freeBytes
+			}
 		}
 		if anyCapacity {
 			diskInfo.MaxVolumeCountByDisk = maxByDisk
+		}
+		if len(totalBytesByDisk) > 0 {
+			diskInfo.DiskTotalBytesByDisk = totalBytesByDisk
+			diskInfo.DiskFreeBytesByDisk = freeBytesByDisk
 		}
 	}
 	return m
@@ -550,6 +580,8 @@ func (dn *DataNode) UpdateDiskTags(tags []*master_pb.DiskTag) {
 			tags:           append([]string(nil), tagInfo.Tags...),
 			diskType:       types.ToDiskType(tagInfo.Type),
 			maxVolumeCount: tagInfo.MaxVolumeCount,
+			totalBytes:     tagInfo.TotalBytes,
+			freeBytes:      tagInfo.FreeBytes,
 		}
 	}
 	dn.Lock()

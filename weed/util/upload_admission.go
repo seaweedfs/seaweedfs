@@ -25,3 +25,20 @@ func CountedUploadSize(contentLength, unknownCharge int64) int64 {
 	}
 	return unknownCharge
 }
+
+// UploadSizeForCopies returns size charged once for each of copies, but no
+// more than the larger of size and limit. A charge at or above limit is
+// admitted only when nothing else is in flight and holds every other client
+// write back while it runs, so more would only take the room the in-flight
+// counter keeps for replica forwards. Fewer than two copies, or no limit,
+// charge size.
+func UploadSizeForCopies(size int64, copies int, limit int64) int64 {
+	if copies <= 1 || size <= 0 {
+		return size
+	}
+	ceiling := max(size, limit)
+	if size > ceiling/int64(copies) {
+		return ceiling
+	}
+	return size * int64(copies)
+}

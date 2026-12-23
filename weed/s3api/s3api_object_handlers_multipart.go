@@ -78,20 +78,19 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 		return
 	}
 
-	// Check if versioning is enabled for the bucket (needed for object lock)
-	versioningEnabled, err := s3a.isVersioningEnabled(bucket)
+	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
 			return
 		}
-		glog.Errorf("Error checking versioning status for bucket %s: %v", bucket, err)
+		glog.Errorf("Error checking object lock status for bucket %s: %v", bucket, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
 	}
 
 	// Validate object lock headers before processing
-	if err := s3a.validateObjectLockHeaders(r, bucket, object, versioningEnabled); err != nil {
+	if err := s3a.validateObjectLockHeaders(r, bucket, object, objectLockEnabled); err != nil {
 		glog.V(2).Infof("NewMultipartUploadHandler: object lock header validation failed for bucket %s, object %s: %v", bucket, object, err)
 		s3err.WriteErrorResponse(w, r, mapValidationErrorToS3Error(err))
 		return
@@ -764,43 +763,20 @@ type CompletedPart struct {
 	ChecksumResult
 }
 
-// handleSSES3MultipartHeaders handles SSE-S3 multipart upload header setup to reduce nesting complexity
+// handleSSES3MultipartHeaders hands an SSE-S3 upload's DEK to the part
+// request. The part is encrypted under it with a fresh IV of its own
+// (handleSSES3MultipartEncryption). The upload's base IV is no longer used
+// here; it stays on the upload entry for parts that older versions wrote at
+// it (completedMultipartChunk) and for older gateways in a mixed deployment.
 func (s3a *S3ApiServer) handleSSES3MultipartHeaders(r *http.Request, uploadEntry *filer_pb.Entry, uploadID string) error {
 	if encryptionTypeBytes, exists := uploadEntry.Extended[s3_constants.SeaweedFSSSES3Encryption]; exists && string(encryptionTypeBytes) == s3_constants.SSEAlgorithmAES256 {
-
-		// Set SSE-S3 headers to indicate server-side encryption
-		r.Header.Set(s3_constants.AmzServerSideEncryption, s3_constants.SSEAlgorithmAES256)
-
-		// Retrieve and set base IV for consistent multipart encryption - REQUIRED for security
-		var baseIV []byte
-		if baseIVBytes, exists := uploadEntry.Extended[s3_constants.SeaweedFSSSES3BaseIV]; exists {
-			// Decode the base64 encoded base IV
-			decodedIV, decodeErr := base64.StdEncoding.DecodeString(string(baseIVBytes))
-			if decodeErr != nil {
-				return fmt.Errorf("failed to decode base IV for SSE-S3 multipart upload %s: %v", uploadID, decodeErr)
-			}
-			if len(decodedIV) != s3_constants.AESBlockSize {
-				return fmt.Errorf("invalid base IV length for SSE-S3 multipart upload %s: expected %d bytes, got %d", uploadID, s3_constants.AESBlockSize, len(decodedIV))
-			}
-			baseIV = decodedIV
-			glog.V(4).Infof("Using stored base IV %x for SSE-S3 multipart upload %s", baseIV[:8], uploadID)
-		} else {
-			return fmt.Errorf("no base IV found for SSE-S3 multipart upload %s - required for encryption consistency", uploadID)
-		}
-
-		// Retrieve and set key data for consistent multipart encryption - REQUIRED for decryption
-		if keyDataBytes, exists := uploadEntry.Extended[s3_constants.SeaweedFSSSES3KeyData]; exists {
-			// Key data is already base64 encoded, pass it directly
-			keyDataStr := string(keyDataBytes)
-			r.Header.Set(s3_constants.SeaweedFSSSES3KeyDataHeader, keyDataStr)
-			glog.V(4).Infof("Using stored key data for SSE-S3 multipart upload %s", uploadID)
-		} else {
+		keyDataBytes, exists := uploadEntry.Extended[s3_constants.SeaweedFSSSES3KeyData]
+		if !exists {
 			return fmt.Errorf("no SSE-S3 key data found for multipart upload %s - required for encryption", uploadID)
 		}
-
-		// Pass the base IV to putToFiler via header for offset calculation
-		r.Header.Set(s3_constants.SeaweedFSSSES3BaseIVHeader, base64.StdEncoding.EncodeToString(baseIV))
-
+		r.Header.Set(s3_constants.AmzServerSideEncryption, s3_constants.SSEAlgorithmAES256)
+		// Key data is already base64 encoded, pass it directly
+		r.Header.Set(s3_constants.SeaweedFSSSES3KeyDataHeader, string(keyDataBytes))
 	}
 	return nil
 }

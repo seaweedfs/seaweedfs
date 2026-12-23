@@ -28,6 +28,7 @@ use crate::pb::{master_pb, volume_server_pb};
 use crate::storage::needle::CRC;
 use crate::storage::needle::needle::Needle;
 use crate::storage::types::*;
+use crate::storage::volume::PendingWrite;
 
 /// Slack added over the configured file-size limit when bounding the raw
 /// request body, to allow for multipart/form-data framing overhead. The exact
@@ -54,22 +55,23 @@ enum GunzipError {
 // Inflight Throttle Guard
 // ============================================================================
 
-/// RAII guard that subtracts bytes from an atomic counter and notifies waiters on drop.
-struct InflightGuard<'a> {
-    counter: &'a std::sync::atomic::AtomicI64,
+/// An upload's charge on the inflight upload bytes, given back and its
+/// waiters notified when the last holder drops it: the handler, or the write
+/// task that carries the upload's body on after the handler is gone.
+pub(crate) struct UploadCharge {
+    state: Arc<VolumeServerState>,
     bytes: i64,
-    notify: &'a tokio::sync::Notify,
-    metric: &'a prometheus::IntGauge,
 }
 
-impl<'a> Drop for InflightGuard<'a> {
+impl Drop for UploadCharge {
     fn drop(&mut self) {
         let new_val = self
-            .counter
+            .state
+            .inflight_upload_bytes
             .fetch_sub(self.bytes, Ordering::Relaxed)
             .wrapping_sub(self.bytes);
-        self.metric.set(new_val);
-        self.notify.notify_waiters();
+        metrics::INFLIGHT_UPLOAD_SIZE.set(new_val);
+        self.state.upload_notify.notify_waiters();
     }
 }
 
@@ -137,6 +139,104 @@ fn finalize_bytes_response(
         resp
     } else {
         (status, headers, data).into_response()
+    }
+}
+
+/// A read's size, reserved in the inflight download bytes when the read was
+/// admitted. Dropping it gives the bytes back and wakes the reads waiting for
+/// budget (Go's releaseDownload).
+struct DownloadReservation {
+    state: Arc<VolumeServerState>,
+    bytes: i64,
+}
+
+impl DownloadReservation {
+    /// Grows the reservation to `bytes` when the read holds more than it
+    /// reserved: the needle was rewritten with the same cookie after its size
+    /// was looked up, or a gzip-stored payload is served decoded. Go's
+    /// onReadSizeFn grows a reservation to the record it reads the same way.
+    fn charge_up_to(&mut self, bytes: i64) {
+        let excess = bytes - self.bytes;
+        if excess <= 0 {
+            return;
+        }
+        let new_val = self
+            .state
+            .inflight_download_bytes
+            .fetch_add(excess, Ordering::AcqRel)
+            + excess;
+        metrics::INFLIGHT_DOWNLOAD_SIZE.set(new_val);
+        self.bytes = bytes;
+    }
+
+    /// Holds the reservation until the reply body is dropped. Axum sends the
+    /// body after the handler has returned, so the reservation must outlive
+    /// the handler for as long as the bytes are being sent.
+    fn hold_until_body_ends(mut self, response: Response) -> Response {
+        // A buffered reply can be larger than the record: a multipart range
+        // carries headers for every part.
+        if let Some(len) = http_body::Body::size_hint(response.body()).exact() {
+            self.charge_up_to(len as i64);
+        }
+        response.map(|body| {
+            Body::new(ReservedBody {
+                body,
+                sent_data: false,
+                _reservation: self,
+            })
+        })
+    }
+}
+
+impl Drop for DownloadReservation {
+    fn drop(&mut self) {
+        let new_val = self
+            .state
+            .inflight_download_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel)
+            - self.bytes;
+        metrics::INFLIGHT_DOWNLOAD_SIZE.set(new_val);
+        self.state.download_notify.notify_waiters();
+    }
+}
+
+/// A reply body that holds its read's download reservation until it is dropped.
+struct ReservedBody {
+    body: Body,
+    /// Whether a data frame has been handed to hyper.
+    sent_data: bool,
+    _reservation: DownloadReservation,
+}
+
+impl http_body::Body for ReservedBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let frame = std::pin::Pin::new(&mut self.body).poll_frame(cx);
+        if let std::task::Poll::Ready(Some(Ok(f))) = &frame
+            && f.is_data()
+        {
+            self.sent_data = true;
+        }
+        frame
+    }
+
+    /// Once data has been handed over, the end is reported only by the next
+    /// poll returning None. Hyper drops a body that reports its end with its
+    /// last frame before that frame is flushed, which would give the
+    /// reservation back while a buffered reply is still queued for the
+    /// client; polled again, it first flushes what it cannot buffer. An empty
+    /// reply still reports its end at once. TrackedBody defers it the same way.
+    fn is_end_stream(&self) -> bool {
+        !self.sent_data && self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -1361,6 +1461,23 @@ async fn get_or_head_handler_inner(
     query: ReadQueryParams,
     request: Request<Body>,
 ) -> Response {
+    let mut reservation = None;
+    let response = read_and_respond(state, headers, query, request, &mut reservation).await;
+    match reservation {
+        Some(reservation) => reservation.hold_until_body_ends(response),
+        None => response,
+    }
+}
+
+/// Answers a GET/HEAD. A read admitted by reserving its size leaves the
+/// reservation in `reservation`, for the caller to tie to the reply body.
+async fn read_and_respond(
+    state: Arc<VolumeServerState>,
+    headers: HeaderMap,
+    query: ReadQueryParams,
+    request: Request<Body>,
+    reservation: &mut Option<DownloadReservation>,
+) -> Response {
     let path = request.uri().path().to_string();
     let method = request.method().clone();
 
@@ -1389,18 +1506,43 @@ async fn get_or_head_handler_inner(
         .await;
     }
 
-    let track_download = match check_download_limit(
-        &state,
-        request.uri(),
-        request.headers(),
-        &path,
-        vid,
-        &method,
-    )
-    .await
-    {
-        ControlFlow::Continue(track_download) => track_download,
-        ControlFlow::Break(resp) => return resp,
+    let reserved = match download_size_to_reserve(&state, vid, needle_id, &method).await {
+        Some(size) => match reserve_download(
+            &state,
+            request.uri(),
+            request.headers(),
+            &path,
+            vid,
+            &method,
+            size,
+        )
+        .await
+        {
+            ControlFlow::Continue(admitted) => {
+                *reservation = Some(admitted);
+                true
+            }
+            ControlFlow::Break(resp) => return resp,
+        },
+        None => false,
+    };
+    // A reserved read is counted already, so its reply must not count it again.
+    let mut track_download = if reserved {
+        false
+    } else {
+        match check_download_limit(
+            &state,
+            request.uri(),
+            request.headers(),
+            &path,
+            vid,
+            &method,
+        )
+        .await
+        {
+            ControlFlow::Continue(track_download) => track_download,
+            ControlFlow::Break(resp) => return resp,
+        }
     };
 
     let read_deleted = query.read_deleted.as_deref() == Some("true");
@@ -1415,7 +1557,16 @@ async fn get_or_head_handler_inner(
     let plan = if has_ec_volume && !has_volume {
         read_ec_shard_needle(&state, vid, needle_id, cookie).await
     } else {
-        read_volume_needle(&state, vid, needle_id, cookie, read_deleted, request_kind).await
+        read_volume_needle(
+            &state,
+            vid,
+            needle_id,
+            cookie,
+            read_deleted,
+            request_kind,
+            reservation,
+        )
+        .await
     };
     let ReadPlan {
         needle: n,
@@ -1424,6 +1575,11 @@ async fn get_or_head_handler_inner(
         ControlFlow::Continue(plan) => plan,
         ControlFlow::Break(resp) => return resp,
     };
+    // The read serves the record it found, which is larger than the one
+    // reserved if the needle was rewritten while the read waited for budget.
+    if let Some(reservation) = reservation.as_mut() {
+        reservation.charge_up_to(i64::from(n.size.0));
+    }
     if has_volume && method == Method::GET {
         if let Some((_, vol)) = state.store.read().unwrap().find_volume(vid) {
             vol.note_client_read();
@@ -1444,30 +1600,38 @@ async fn get_or_head_handler_inner(
     }
 
     // Chunk manifest expansion needs the full data.
-    if n.is_chunk_manifest()
-        && !request_kind.bypass_cm
-        && let Some(expanded) = try_expand_chunk_manifest(
+    if n.is_chunk_manifest() && !request_kind.bypass_cm {
+        // As in Go, the manifest's reservation is given back before its chunks
+        // are read: a chunk on a peer waits for budget there, and two manifests
+        // holding the budget each other's chunks need would both time out. The
+        // reply is counted by its tracker instead.
+        if reservation.take().is_some() {
+            track_download = true;
+        }
+        if let Some(expanded) = try_expand_chunk_manifest(
             &state,
             &n,
             &path,
             &query,
             range.as_deref().filter(|_| method == Method::GET),
             &method,
+            track_download,
         )
         .await
-    {
-        // HEAD, and a Range the manifest path did not answer, apply to the assembled object.
-        return match expanded {
-            ControlFlow::Continue((data, response_headers)) => buffered_response(
-                &state,
-                range.as_deref(),
-                &method,
-                data,
-                response_headers,
-                track_download,
-            ),
-            ControlFlow::Break(resp) => resp,
-        };
+        {
+            // HEAD, and a Range the manifest path did not answer, apply to the assembled object.
+            return match expanded {
+                ControlFlow::Continue((data, response_headers)) => buffered_response(
+                    &state,
+                    range.as_deref(),
+                    &method,
+                    data,
+                    response_headers,
+                    track_download,
+                ),
+                ControlFlow::Break(resp) => resp,
+            };
+        }
     }
     // If manifest expansion fails (invalid JSON etc.), fall through to raw data
 
@@ -1512,6 +1676,11 @@ async fn get_or_head_handler_inner(
         ControlFlow::Continue(data) => data,
         ControlFlow::Break(resp) => return resp,
     };
+    // A gzip-stored payload served decoded is held at its decoded length,
+    // which is what an unreserved reply counts.
+    if let Some(reservation) = reservation.as_mut() {
+        reservation.charge_up_to(data.len() as i64);
+    }
     buffered_response(
         &state,
         range.as_deref(),
@@ -1613,7 +1782,9 @@ fn is_proxied_query(query_string: &str) -> bool {
     query_string.split('&').any(|kv| kv == "proxied=true")
 }
 
-/// Download throttling — Go's checkDownloadLimit + waitForDownloadSlot.
+/// Download throttling — Go's checkDownloadLimit + waitForDownloadSlot. Over
+/// the limit a GET without its needle's cookie is answered 404
+/// (`read_cookie_matches`).
 /// `Continue(true)` when the reply must count toward the inflight download bytes.
 async fn check_download_limit(
     state: &Arc<VolumeServerState>,
@@ -1628,30 +1799,22 @@ async fn check_download_limit(
     }
     let timeout = state.inflight_download_data_timeout;
     let deadline = tokio::time::Instant::now() + timeout;
-    let query_string = uri.query().unwrap_or("").to_string();
 
     let current = state.inflight_download_bytes.load(Ordering::Relaxed);
     if current > state.concurrent_download_limit {
+        if method == Method::GET && !read_cookie_matches(state, uri).await {
+            return ControlFlow::Break(StatusCode::NOT_FOUND.into_response());
+        }
         metrics::HANDLER_COUNTER
             .with_label_values(&[metrics::DOWNLOAD_LIMIT_COND])
             .inc();
 
         // Go tries proxy to replica once before the wait loop
         // (checkDownloadLimit); it does not retry on each wakeup.
-        let should_try_replica = state.read_mode != ReadMode::Local
-            && !is_proxied_query(&query_string)
-            && !state.current_master().await.is_empty()
-            && {
-                let store = state.store.read().unwrap();
-                store
-                    .find_volume(vid)
-                    .is_some_and(|(_, vol)| vol.super_block().replica_placement.has_replication())
-            };
-        if should_try_replica
-            && let Some(info) =
-                build_proxy_request_info(path, request_headers, &query_string, method)
+        if let Some(resp) =
+            proxy_read_to_replica(state, uri, request_headers, path, vid, method).await
         {
-            return ControlFlow::Break(proxy_or_redirect_to_target(state, info, vid).await);
+            return ControlFlow::Break(resp);
         }
 
         // Blocking wait loop (Go's waitForDownloadSlot)
@@ -1672,6 +1835,157 @@ async fn check_download_limit(
         }
     }
     ControlFlow::Continue(true)
+}
+
+/// Go's tryProxyToReplica: a read over the download limit is sent to a
+/// replica when the read mode allows it, the request was not proxied already
+/// and the volume is replicated. `None` when the read stays here.
+async fn proxy_read_to_replica(
+    state: &Arc<VolumeServerState>,
+    uri: &axum::http::Uri,
+    request_headers: &HeaderMap,
+    path: &str,
+    vid: VolumeId,
+    method: &Method,
+) -> Option<Response> {
+    let query_string = uri.query().unwrap_or("");
+    let should_try_replica = state.read_mode != ReadMode::Local
+        && !is_proxied_query(query_string)
+        && !state.current_master().await.is_empty()
+        && {
+            let store = state.store.read().unwrap();
+            store
+                .find_volume(vid)
+                .is_some_and(|(_, vol)| vol.super_block().replica_placement.has_replication())
+        };
+    if !should_try_replica {
+        return None;
+    }
+    let info = build_proxy_request_info(path, request_headers, query_string, method)?;
+    Some(proxy_or_redirect_to_target(state, info, vid).await)
+}
+
+/// Go's downloadSizeToReserve: the needle map size a GET will hold, when it
+/// is known before the read: a download limit is set and the needle is in a
+/// local volume. Everything else (HEAD, EC volumes, a volume this server does
+/// not hold, a missing or deleted needle) takes the unreserved path, which
+/// answers it as before.
+async fn download_size_to_reserve(
+    state: &Arc<VolumeServerState>,
+    vid: VolumeId,
+    needle_id: NeedleId,
+    method: &Method,
+) -> Option<i64> {
+    if state.concurrent_download_limit <= 0 || method != Method::GET {
+        return None;
+    }
+    let (_, volume) = state.store.read().unwrap().find_volume(vid)?;
+    // The lookup takes the data file's read lock, so like the read itself it
+    // runs off the async workers.
+    let size = tokio::task::spawn_blocking(move || volume.lookup_needle(needle_id))
+        .await
+        .ok()?
+        .ok()??;
+    (size.0 > 0).then_some(i64::from(size.0))
+}
+
+/// Go's reserveDownload: adds `size` to the inflight download bytes once the
+/// budget admits it (`upload_admits`), in the same atomic update that checks
+/// it, so reads arriving together cannot all pass a check none of them is
+/// counted in yet. Over budget a read without its needle's cookie is answered
+/// 404 (`read_cookie_matches`); any other is sent to a replica once when there
+/// is one, else it waits up to -inflightDownloadDataTimeout and is answered
+/// 429, as `check_download_limit` does.
+async fn reserve_download(
+    state: &Arc<VolumeServerState>,
+    uri: &axum::http::Uri,
+    request_headers: &HeaderMap,
+    path: &str,
+    vid: VolumeId,
+    method: &Method,
+    size: i64,
+) -> ControlFlow<Response, DownloadReservation> {
+    let limit = state.concurrent_download_limit;
+    let deadline = tokio::time::Instant::now() + state.inflight_download_data_timeout;
+    let mut waited = false;
+    loop {
+        // Created before the check, so a release in between still wakes it.
+        let notified = state.download_notify.notified();
+        let mut in_flight = state.inflight_download_bytes.load(Ordering::Acquire);
+        // upload_admits admits only a sum within the limit, or any size when
+        // nothing is in flight, so the addition cannot overflow.
+        while upload_admits(in_flight, size, limit) {
+            match state.inflight_download_bytes.compare_exchange_weak(
+                in_flight,
+                in_flight + size,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    metrics::INFLIGHT_DOWNLOAD_SIZE.set(in_flight + size);
+                    return ControlFlow::Continue(DownloadReservation {
+                        state: state.clone(),
+                        bytes: size,
+                    });
+                }
+                Err(actual) => in_flight = actual,
+            }
+        }
+        metrics::INFLIGHT_DOWNLOAD_SIZE.set(in_flight);
+        if !waited {
+            waited = true;
+            if !read_cookie_matches(state, uri).await {
+                return ControlFlow::Break(StatusCode::NOT_FOUND.into_response());
+            }
+            metrics::HANDLER_COUNTER
+                .with_label_values(&[metrics::DOWNLOAD_LIMIT_COND])
+                .inc();
+            if let Some(resp) =
+                proxy_read_to_replica(state, uri, request_headers, path, vid, method).await
+            {
+                return ControlFlow::Break(resp);
+            }
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return ControlFlow::Break(json_error_with_query(
+                StatusCode::TOO_MANY_REQUESTS,
+                "download limit exceeded",
+                uri.query(),
+            ));
+        }
+    }
+}
+
+/// Go's readCookieMatches: reads the needle's header and reports whether
+/// `uri` names it with its cookie. A read the budget refuses checks this
+/// first, so a request without the cookie is answered 404 as an admitted one
+/// is, and its status does not tell it that the needle exists or whether its
+/// size fits. Only the header is read, since the payload has no room in the
+/// budget. A missing needle reports false, also a 404; a request it cannot
+/// tell, a malformed path or a volume this server does not hold, reports true.
+async fn read_cookie_matches(state: &Arc<VolumeServerState>, uri: &axum::http::Uri) -> bool {
+    let Some((vid, needle_id, cookie)) = parse_url_path(uri.path()) else {
+        return true;
+    };
+    let Some((_, volume)) = state.store.read().unwrap().find_volume(vid) else {
+        return true;
+    };
+    let read_deleted = uri
+        .query()
+        .and_then(|q| serde_urlencoded::from_str::<ReadQueryParams>(q).ok())
+        .and_then(|q| q.read_deleted)
+        .as_deref()
+        == Some("true");
+    match tokio::task::spawn_blocking(move || volume.read_needle_header(needle_id, read_deleted))
+        .await
+    {
+        Ok(Ok(n)) => n.cookie == cookie,
+        Ok(Err(
+            crate::storage::volume::VolumeError::NotFound
+            | crate::storage::volume::VolumeError::Deleted,
+        )) => false,
+        _ => true,
+    }
 }
 
 /// The URL extension, and how the reply may be served.
@@ -1740,7 +2054,8 @@ async fn read_ec_shard_needle(
 }
 
 /// Reads a regular volume's needle off the store lock, meta-only when the
-/// reply can be served from the data file.
+/// reply can be served from the data file. The read holds `reservation`
+/// until it ends, also when the client leaves first, as Go's handler does.
 async fn read_volume_needle(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
@@ -1748,22 +2063,29 @@ async fn read_volume_needle(
     cookie: Cookie,
     read_deleted: bool,
     request_kind: SourceReadRequest,
+    reservation: &mut Option<DownloadReservation>,
 ) -> ControlFlow<Response, ReadPlan> {
     let has_range = request_kind.has_range;
     let is_head = request_kind.is_head;
 
     let read_state = state.clone();
+    let held = reservation.take();
     let read = tokio::task::spawn_blocking(move || {
-        read_needle_for_get(
+        let read = read_needle_for_get(
             &read_state,
             vid,
             needle_id,
             cookie,
             read_deleted,
             request_kind,
-        )
+        );
+        (read, held)
     })
-    .await;
+    .await
+    .map(|(read, held)| {
+        *reservation = held;
+        read
+    });
     let (n, stream_info) = match read {
         Ok(Ok(Some(found))) => found,
         // Cookie mismatch
@@ -2942,12 +3264,35 @@ fn upload_admits(in_flight: i64, size: i64, limit: i64) -> bool {
     limit == 0 || in_flight == 0 || in_flight.saturating_add(size) <= limit
 }
 
-/// Go's VolumeServer.uploadCharge: a known length is charged as-is; an
-/// unknown one (chunked transfer) counts as one file, at most half the limit
-/// and at least 1 byte, so it is still admitted while half the budget is in use.
-fn upload_charge(content_length: Option<u64>, file_size_limit: i64, limit: i64) -> i64 {
+/// Go's VolumeServer.uploadCharge: a known length is charged once for each
+/// of `copies`, but no more than the larger of the length and the limit (Go's
+/// UploadSizeForCopies); an unknown one (chunked transfer) counts as one
+/// file, at most half the limit and at least 1 byte, so it is still admitted
+/// while half the budget is in use.
+///
+/// `copies` is the local volume's copy count for a client write, which this
+/// server forwards to the other copies, and 1 for anything else (Go's
+/// uploadCopies). A replica counts a forward but never refuses it, as a
+/// refused forward could leave primaries waiting on each other, so the
+/// primary reserves budget for the copies it forwards.
+fn upload_charge(
+    content_length: Option<u64>,
+    copies: u32,
+    file_size_limit: i64,
+    limit: i64,
+) -> i64 {
     if let Some(len) = content_length {
-        return i64::try_from(len).unwrap_or(i64::MAX);
+        let size = i64::try_from(len).unwrap_or(i64::MAX);
+        let copies = i64::from(copies);
+        if copies <= 1 || size <= 0 {
+            return size;
+        }
+        let ceiling = size.max(limit);
+        return if size > ceiling / copies {
+            ceiling
+        } else {
+            size * copies
+        };
     }
     let half = (limit / 2).max(1);
     match (file_size_limit > 0, limit > 0) {
@@ -2981,6 +3326,93 @@ fn upload_limit_exceeded(
         );
     }
     response
+}
+
+/// Go's maxEagerPreGrow: the most of an upload's announced length reserved
+/// before any of its data has arrived.
+const MAX_EAGER_UPLOAD_PREALLOC: usize = 4 * 1024 * 1024;
+
+/// An empty buffer for upload data announced to be `expect` bytes long (0 when
+/// it is not known), reserving up front what Go's eagerPreGrow does.
+fn upload_buffer(expect: usize) -> Vec<u8> {
+    Vec::with_capacity(expect.min(MAX_EAGER_UPLOAD_PREALLOC))
+}
+
+/// Appends `chunk` to upload data, growing the buffer as Go's util.ReadUpTo
+/// does: by doubling, but not past `expect` while the data is within it, so
+/// data as long as announced ends in a buffer of that length.
+fn extend_upload_data(data: &mut Vec<u8>, chunk: &[u8], expect: usize) {
+    let needed = data.len() + chunk.len();
+    if needed > data.capacity() {
+        let mut capacity = needed.max(data.capacity().saturating_mul(2));
+        if expect >= needed {
+            capacity = capacity.min(expect);
+        }
+        data.reserve_exact(capacity - data.len());
+    }
+    data.extend_from_slice(chunk);
+}
+
+/// Reads a write's body as it arrives into one buffer of its announced length,
+/// refusing a body over `limit` bytes. axum's to_bytes held every piece of the
+/// body until the last one came and then copied them all into a new buffer.
+async fn read_upload_body(body: Body, limit: usize, expect: usize) -> Result<Vec<u8>, String> {
+    use futures::StreamExt;
+    let mut data = upload_buffer(expect);
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if chunk.len() > limit - data.len() {
+            return Err("length limit exceeded".to_string());
+        }
+        extend_upload_data(&mut data, &chunk, expect);
+    }
+    Ok(data)
+}
+
+/// Reads the rest of a write's body without keeping it, refusing more than
+/// `limit` bytes.
+async fn discard_upload_body<S>(stream: &mut S, mut limit: usize) -> Result<(), String>
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin,
+{
+    use futures::StreamExt;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if chunk.len() > limit {
+            return Err("length limit exceeded".to_string());
+        }
+        limit -= chunk.len();
+    }
+    Ok(())
+}
+
+/// Reads one multipart part's data as it arrives, into Go's eager buffer when
+/// the part can become the needle's data.
+async fn read_upload_part(
+    field: &mut multer::Field<'_>,
+    expect: usize,
+    eager: bool,
+) -> Result<Vec<u8>, multer::Error> {
+    let mut data = if eager {
+        upload_buffer(expect)
+    } else {
+        Vec::new()
+    };
+    while let Some(chunk) = field.chunk().await? {
+        extend_upload_data(&mut data, &chunk, expect);
+    }
+    Ok(data)
+}
+
+/// The failure to read the request body inside a multipart error, as opposed
+/// to a malformed form.
+fn multipart_body_error(e: &multer::Error) -> Option<String> {
+    match e {
+        multer::Error::StreamSizeExceeded { .. } => Some("length limit exceeded".to_string()),
+        multer::Error::StreamReadFailed(e) => Some(e.to_string()),
+        _ => None,
+    }
 }
 
 /// Store an uploaded needle on the local volume — durable (fsync) uploads
@@ -3055,6 +3487,24 @@ pub async fn post_handler(
         return response;
     }
 
+    // Tracked before the upload waits for budget or its body is read, so a
+    // delete that comes in between cancels it. The copy count is read in the
+    // same lookup; a volume this server does not hold counts as one copy.
+    let (pending, local_copies) = {
+        let store = state.store.read().unwrap();
+        match store.find_volume(vid) {
+            Some((_, vol)) => (
+                Some(vol.track_incoming_write(&Needle {
+                    id: needle_id,
+                    cookie,
+                    ..Needle::default()
+                })),
+                u32::from(vol.super_block().replica_placement.get_copy_count()),
+            ),
+            None => (None, 1),
+        }
+    };
+
     // Upload throttling: check inflight bytes against limit
     let is_replicate = query_fields
         .iter()
@@ -3073,7 +3523,11 @@ pub async fn post_handler(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .or_else(|| http_body::Body::size_hint(request.body()).exact());
-    let charged = upload_charge(declared_length, state.file_size_limit_bytes, limit);
+    // A replicate write is one copy: a primary's forward is not forwarded
+    // again, and a gateway's fan-out write is sent to every holder by the
+    // gateway, so each holder charges its own copy.
+    let copies = if is_replicate { 1 } else { local_copies };
+    let charged = upload_charge(declared_length, copies, state.file_size_limit_bytes, limit);
     if !is_replica_forward && limit > 0 {
         let deadline =
             tokio::time::Instant::now() + client_upload_wait(state.inflight_upload_data_timeout);
@@ -3128,12 +3582,10 @@ pub async fn post_handler(
             .wrapping_add(charged);
         metrics::INFLIGHT_UPLOAD_SIZE.set(new_val);
     }
-    let _upload_guard = InflightGuard {
-        counter: &state.inflight_upload_bytes,
+    let upload_charge = Arc::new(UploadCharge {
+        state: state.clone(),
         bytes: charged,
-        notify: &state.upload_notify,
-        metric: &metrics::INFLIGHT_UPLOAD_SIZE,
-    };
+    });
 
     let content_type_str = headers
         .get(header::CONTENT_TYPE)
@@ -3176,22 +3628,26 @@ pub async fn post_handler(
     } else {
         usize::MAX
     };
-    let body = match axum::body::to_bytes(request.into_body(), body_limit).await {
-        Ok(b) => b,
-        Err(e) => {
-            // With a limit configured, an error here means the body exceeded it
-            // before we buffered the whole thing; report it like the size check.
-            let msg = if state.file_size_limit_bytes > 0 {
-                format!(
-                    "file over the limited {} bytes",
-                    state.file_size_limit_bytes
-                )
-            } else {
-                format!("read body: {}", e)
-            };
-            return json_error_with_query(StatusCode::BAD_REQUEST, msg, Some(&query));
-        }
+    let body_read_error = |e: String| {
+        // With a limit configured, an error here means the body exceeded it
+        // before we buffered the whole thing; report it like the size check.
+        let msg = if state.file_size_limit_bytes > 0 {
+            format!(
+                "file over the limited {} bytes",
+                state.file_size_limit_bytes
+            )
+        } else {
+            format!("read body: {}", e)
+        };
+        json_error_with_query(StatusCode::BAD_REQUEST, msg, Some(&query))
     };
+    // The data is read into a buffer that grows to the announced length but
+    // not past it, as the upload limit charges the write that length.
+    let expect = declared_length
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
+        .min(body_limit);
+    let body = request.into_body();
 
     // H5: Multipart form-data parsing
     let (
@@ -3212,21 +3668,79 @@ pub async fn post_handler(
             })
             .unwrap_or_default();
 
-        let mut multipart = multer::Multipart::new(
-            futures::stream::once(async { Ok::<_, std::io::Error>(body.clone()) }),
+        // The parts are read off the request as it arrives, so the only copy
+        // of the file data is the buffer it is read into. How much of the body
+        // they took is counted for the rest of it.
+        use futures::StreamExt;
+        let mut read = 0usize;
+        let mut stream = body.into_data_stream().fuse();
+        // multer 3.1.0 refuses a form whose first boundary comes in the same
+        // poll as the end of the body, so the end comes a poll later.
+        let end = futures::stream::once(tokio::task::yield_now())
+            .filter_map(|()| futures::future::ready(None));
+        let mut multipart = multer::Multipart::with_constraints(
+            (&mut stream)
+                .inspect(|chunk| {
+                    if let Ok(chunk) = chunk {
+                        read += chunk.len();
+                    }
+                })
+                .chain(end),
             boundary,
+            multer::Constraints::new().size_limit(
+                multer::SizeLimit::new()
+                    .whole_stream(u64::try_from(body_limit).unwrap_or(u64::MAX)),
+            ),
         );
 
         let mut file_data: Option<Vec<u8>> = None;
         let mut first_part: Option<(Vec<u8>, Option<String>, Option<String>, Option<String>)> =
             None;
+        let mut seen_part = false;
+        // Whether the last part read is the needle's data as it stands.
+        let mut last_candidate = false;
         let mut file_name: Option<String> = None;
         let mut file_content_type: Option<String> = None;
         let mut file_content_encoding: Option<String> = None;
         let mut file_content_md5: Option<String> = None;
         let mut form_fields = std::collections::HashMap::new();
 
-        while let Ok(Some(field)) = multipart.next_field().await {
+        let form_error = |e: String| {
+            json_error_with_query(
+                StatusCode::BAD_REQUEST,
+                format!("read form: {e}"),
+                Some(&query),
+            )
+        };
+        loop {
+            // A body that could not be read fails the write, as it did when the
+            // body was read first. A malformed form ends the parts, but as in
+            // Go it needs a first one.
+            let next = multipart.next_field().await;
+            if let Err(e) = &next
+                && let Some(e) = multipart_body_error(e)
+            {
+                return body_read_error(e);
+            }
+            let mut field = match next {
+                Ok(Some(field)) => field,
+                // multer ends a part at "\r\n--boundary" whatever follows it,
+                // and reports a delimiter line it cannot read on as an
+                // incomplete stream. Go takes the delimiter only before "--",
+                // white space or the end of the body, and else reads the part
+                // on: to the end of the body, where it fails, or to a later
+                // delimiter, its data then holding the bytes between. Right
+                // after the needle's data the write is refused, as the data
+                // may be cut short; Go stores it when the body ends at the
+                // delimiter or in the next part's headers. Other malformed
+                // parts end the parts, as in Go.
+                Err(e @ multer::Error::IncompleteStream) if last_candidate => {
+                    return form_error(e.to_string());
+                }
+                _ if seen_part => break,
+                Ok(None) => return form_error("no part".to_string()),
+                Err(e) => return form_error(e.to_string()),
+            };
             let field_name = field.name().map(|s| s.to_string());
             let fname = part_file_name(&field).map(|name| clean_windows_path_base(&name));
             let field_headers = field.headers().clone();
@@ -3244,26 +3758,51 @@ pub async fn post_handler(
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string());
 
-            if let Ok(data) = field.bytes().await {
-                // Go reads the first part's data unconditionally, then looks for
-                // a part with a filename. If no part has a filename, Go uses the
-                // first part's data (with empty filename) and headers.
-                if first_part.is_none() {
-                    first_part = Some((data.to_vec(), fct.clone(), fce.clone(), fmd5.clone()));
-                }
-                if file_data.is_none() && fname.is_some() {
-                    // Found a file field — use this part's data
-                    file_data = Some(data.to_vec());
-                    file_name = fname;
-                    file_content_type = fct;
-                    file_content_encoding = fce;
-                    file_content_md5 = fmd5;
-                } else if let Some(name) = field_name {
+            // Only a file part is given Go's eager buffer: a form field read
+            // before it would hold a second one.
+            let candidate = file_data.is_none() && (fname.is_some() || !seen_part);
+            last_candidate = candidate;
+            let eager = file_data.is_none() && fname.is_some();
+            let data = match read_upload_part(&mut field, expect, eager).await {
+                Ok(data) => data,
+                Err(e) => match multipart_body_error(&e) {
+                    Some(e) => return body_read_error(e),
+                    // The needle's data is cut short.
+                    None if candidate => return form_error(e.to_string()),
+                    None => continue,
+                },
+            };
+            // Go reads the first part's data unconditionally, then looks for
+            // a part with a filename. If no part has a filename, Go uses the
+            // first part's data (with empty filename) and headers.
+            if file_data.is_none() && fname.is_some() {
+                // Found a file field — use this part's data
+                first_part = None;
+                file_data = Some(data);
+                file_name = fname;
+                file_content_type = fct;
+                file_content_encoding = fce;
+                file_content_md5 = fmd5;
+            } else {
+                if let Some(name) = field_name {
                     form_fields
                         .entry(name)
                         .or_insert_with(|| String::from_utf8_lossy(&data).to_string());
                 }
+                if !seen_part {
+                    first_part = Some((data, fct, fce, fmd5));
+                }
             }
+            seen_part = true;
+        }
+        // The rest of the body, past the parts, is read without keeping or
+        // parsing it, so a body that cannot be read or runs past the limit
+        // fails the write, as it did when the body was read first. Go does not
+        // read past the parts: it stores the write and leaves the rest to the
+        // connection.
+        drop(multipart);
+        if let Err(e) = discard_upload_body(&mut stream, body_limit.saturating_sub(read)).await {
+            return body_read_error(e);
         }
 
         if let Some(data) = file_data {
@@ -3290,14 +3829,17 @@ pub async fn post_handler(
             (Vec::new(), String::new(), None, None, None, form_fields)
         }
     } else {
-        (
-            body.to_vec(),
-            String::new(),
-            None,
-            None,
-            None,
-            std::collections::HashMap::new(),
-        )
+        match read_upload_body(body, body_limit, expect).await {
+            Ok(data) => (
+                data,
+                String::new(),
+                None,
+                None,
+                None,
+                std::collections::HashMap::new(),
+            ),
+            Err(e) => return body_read_error(e),
+        }
     };
 
     let form_value = |name: &str| {
@@ -3339,9 +3881,11 @@ pub async fn post_handler(
             .unwrap_or(false)
     };
 
-    let uncompressed_data = if is_gzipped {
+    // The uncompressed bytes are only measured and checked: the data is read
+    // in place, and a gunzipped copy is dropped before the needle is written.
+    let gunzipped = if is_gzipped {
         match maybe_decompress_gzip(&body_data_raw) {
-            Ok(d) => d,
+            Ok(d) => Some(d),
             Err(GunzipError::TooLarge) => {
                 return json_error_with_query(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -3349,11 +3893,12 @@ pub async fn post_handler(
                     Some(&query),
                 );
             }
-            Err(GunzipError::Decode) => body_data_raw.clone(),
+            Err(GunzipError::Decode) => None,
         }
     } else {
-        body_data_raw.clone()
+        None
     };
+    let uncompressed_data = gunzipped.as_deref().unwrap_or(&body_data_raw);
     let original_data_size = uncompressed_data.len() as u32;
 
     // Only compute and validate Content-MD5 when the client provided one
@@ -3363,7 +3908,7 @@ pub async fn post_handler(
     let content_md5 = content_md5.or(parsed_content_md5);
     let original_content_md5 = match &content_md5 {
         Some(expected) if strict_fips_mode() => Some(expected.clone()),
-        Some(_) => Some(compute_md5_base64(&uncompressed_data)),
+        Some(_) => Some(compute_md5_base64(uncompressed_data)),
         None => None,
     };
     if let (Some(expected_md5), Some(actual_md5)) = (&content_md5, &original_content_md5)
@@ -3380,10 +3925,11 @@ pub async fn post_handler(
     }
     // Go checks the CRC32C after Content-MD5, over the same bytes.
     if let Some(expected_crc32c) = &content_crc32c
-        && let Err(msg) = check_content_crc32c(expected_crc32c, &uncompressed_data)
+        && let Err(msg) = check_content_crc32c(expected_crc32c, uncompressed_data)
     {
         return json_error_with_query(StatusCode::BAD_REQUEST, msg, Some(&query));
     }
+    drop(gunzipped);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3594,10 +4140,19 @@ pub async fn post_handler(
     };
 
     // A local volume that already refuses writes is refused before the
-    // fan-out, so no replica keeps a needle nothing references.
+    // fan-out, so no replica keeps a needle nothing references. So is a write
+    // whose needle was deleted while its body came in.
     let local_refusal = if needs_replication {
         let vol = state.store.read().unwrap().writable_volume(vid);
-        vol.and_then(|v| v.check_writable()).err()
+        vol.and_then(|v| {
+            v.check_writable()?;
+            match &pending {
+                Some(p) if p.is_cancelled() => Err(crate::storage::volume::VolumeError::Deleted),
+                Some(p) if v.tracks_pending_write(p) => Ok(()),
+                _ => Err(crate::storage::volume::VolumeError::NotFound),
+            }
+        })
+        .err()
     } else {
         None
     };
@@ -3680,11 +4235,13 @@ pub async fn post_handler(
 
     let (write_result, refused_before_append) = match local_refusal {
         Some(refused) => (Err(refused), true),
-        None => match write_upload_needle(&state, vid, n, fsync).await {
-            Ok(Ok(written)) => (Ok(written), false),
-            Ok(Err(refused)) => (Err(refused), true),
-            Err(error) => (Err(error), false),
-        },
+        None => {
+            match write_upload_needle(&state, vid, n, fsync, pending, upload_charge.clone()).await {
+                Ok(Ok(written)) => (Ok(written), false),
+                Ok(Err(refused)) => (Err(refused), true),
+                Err(error) => (Err(error), false),
+            }
+        }
     };
 
     // No leader-known gate: when the lookup cannot run, the write must fail
@@ -3765,24 +4322,37 @@ pub async fn post_handler(
         }
     };
 
-    // _upload_guard drops here, releasing inflight bytes
+    // The handler's hold on upload_charge drops here; a write task still
+    // carrying the body keeps the bytes charged until it is done.
+    drop(upload_charge);
     resp
 }
 
 /// Durable uploads use the batching worker unless the server is stopping.
-/// Only an inner error proves refusal before append.
+/// Only an inner error proves refusal before append. `pending` is None when no
+/// volume was mounted as the upload came in: a delete reaching one mounted
+/// since could not cancel it. `charge` stays held by the write for as long as
+/// it carries the body, also after the handler is gone.
 async fn write_upload_needle(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
     mut n: Needle,
     fsync: bool,
+    pending: Option<PendingWrite>,
+    charge: Arc<UploadCharge>,
 ) -> Result<
     Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
     crate::storage::volume::VolumeError,
 > {
+    let Some(pending) = pending else {
+        return Ok(Err(crate::storage::volume::VolumeError::NotFound));
+    };
     let queued = fsync && !*state.is_stopping.read().unwrap();
     if queued && let Some(wq) = state.write_queue.get() {
-        return wq.submit(vid, n, fsync).await.map(Ok);
+        return wq
+            .submit(vid, n, fsync, Some(pending), charge)
+            .await
+            .map(Ok);
     }
     let vol = {
         let store = state.store.read().unwrap();
@@ -3792,15 +4362,39 @@ async fn write_upload_needle(
         Ok(vol) => vol,
         Err(refused) => return Ok(Err(refused)),
     };
-    let pending = vol.track_pending_write(&n);
-    if fsync {
-        vol.write_pending_needles(&mut [(n, true)], &[Some(pending)])
-            .pop()
-            .unwrap_or(Err(crate::storage::volume::VolumeError::NotFound))
-            .map(Ok)
-    } else {
-        vol.write_pending_needle_unsynced(&mut n, Some(&pending))
+    // A delete reaching a remounted volume cannot cancel a write tracked on
+    // the old one.
+    if !vol.tracks_pending_write(&pending) {
+        return Ok(Err(crate::storage::volume::VolumeError::NotFound));
     }
+    // The wait for earlier writes, the comparison and the write run in a
+    // task of their own: a handler dropped during the wait (a client that
+    // disconnected while its replicas are being written) still has its write
+    // land, as it did when nothing came before the write. The write enters
+    // before the task is spawned, so a later upload of the same id that
+    // enters first still waits for it, and the task keeps the body charged.
+    let mut pending = pending;
+    pending.enter();
+    tokio::spawn(async move {
+        let _charge = charge;
+        pending.wait_for_earlier_writes().await;
+        // Inline, as the write below is: compared before the locks either way.
+        vol.check_rewrite(&n, &mut pending);
+        if fsync {
+            vol.write_pending_needles(&mut [(n, true)], &[Some(pending)])
+                .pop()
+                .unwrap_or(Err(crate::storage::volume::VolumeError::NotFound))
+                .map(Ok)
+        } else {
+            vol.write_pending_needle_unsynced(&mut n, Some(&pending))
+        }
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(crate::storage::volume::VolumeError::Io(
+            std::io::Error::other(format!("upload write task failed: {e}")),
+        ))
+    })
 }
 
 // ============================================================================
@@ -4639,6 +5233,7 @@ async fn try_expand_chunk_manifest(
     query: &ReadQueryParams,
     get_range: Option<&str>,
     method: &Method,
+    track_download: bool,
 ) -> Option<ControlFlow<Response, (Vec<u8>, HeaderMap)>> {
     let data = if n.is_compressed() {
         match maybe_decompress_gzip(&n.data) {
@@ -4816,7 +5411,7 @@ async fn try_expand_chunk_manifest(
             sum,
             read,
             response_headers,
-            None,
+            track_download.then(|| state.clone()),
         )));
     }
 
@@ -7094,6 +7689,7 @@ pub(crate) mod tests {
             current_master_url: tokio::sync::RwLock::new(String::new()),
             self_url: String::new(),
             http_client: reqwest::Client::new(),
+            guarded_peer_http_client: reqwest::Client::new(),
             outgoing_http_scheme: "http".to_string(),
             outgoing_grpc_tls: None,
             metrics_runtime: RwLock::new(RuntimeMetricsConfig::default()),
@@ -7290,13 +7886,158 @@ pub(crate) mod tests {
 
     #[test]
     fn upload_charge_matches_go() {
-        assert_eq!(upload_charge(Some(0), 8 << 20, 10), 0);
-        assert_eq!(upload_charge(Some(123), 8 << 20, 10), 123);
-        assert_eq!(upload_charge(None, 8 << 20, 100 << 20), 8 << 20);
-        assert_eq!(upload_charge(None, 8 << 20, 10 << 20), 5 << 20);
-        assert_eq!(upload_charge(None, 8 << 20, 1), 1);
-        assert_eq!(upload_charge(None, 8 << 20, 0), 8 << 20);
-        assert_eq!(upload_charge(None, 0, 10), 5);
+        assert_eq!(upload_charge(Some(0), 1, 8 << 20, 10), 0);
+        assert_eq!(upload_charge(Some(123), 1, 8 << 20, 10), 123);
+        assert_eq!(upload_charge(None, 1, 8 << 20, 100 << 20), 8 << 20);
+        assert_eq!(upload_charge(None, 1, 8 << 20, 10 << 20), 5 << 20);
+        assert_eq!(upload_charge(None, 1, 8 << 20, 1), 1);
+        assert_eq!(upload_charge(None, 1, 8 << 20, 0), 8 << 20);
+        assert_eq!(upload_charge(None, 1, 0, 10), 5);
+        // Go's UploadSizeForCopies: a known length once per copy, but no
+        // more than the larger of the length and the limit.
+        let limit: i64 = 1 << 30;
+        assert_eq!(upload_charge(Some(123), 0, 8 << 20, limit), 123);
+        assert_eq!(upload_charge(Some(123), 2, 8 << 20, limit), 246);
+        assert_eq!(upload_charge(Some(4 << 20), 3, 8 << 20, limit), 12 << 20);
+        assert_eq!(upload_charge(Some(0), 3, 8 << 20, limit), 0);
+        assert_eq!(
+            upload_charge(Some((limit / 2) as u64), 2, 8 << 20, limit),
+            limit
+        );
+        assert_eq!(upload_charge(Some(600 << 20), 2, 8 << 20, limit), limit);
+        assert_eq!(upload_charge(Some(2 << 30), 3, 8 << 20, limit), 2 << 30);
+        assert_eq!(upload_charge(Some(4 << 20), 3, 8 << 20, 0), 4 << 20);
+        let wraps = i64::MAX / 2 + 1;
+        assert_eq!(upload_charge(Some(wraps as u64), 2, 8 << 20, limit), wraps);
+        assert_eq!(upload_charge(Some(u64::MAX), 3, 8 << 20, limit), i64::MAX);
+        // An unknown length is charged once whatever the copy count.
+        assert_eq!(upload_charge(None, 2, 8 << 20, 100 << 20), 8 << 20);
+    }
+
+    /// State whose store holds volume 1 with two copies (replication 001)
+    /// and volume 2 with one (000), with an upload limit of `limit` bytes.
+    fn copy_charge_test_state(tmp: &tempfile::TempDir, limit: i64) -> Arc<VolumeServerState> {
+        use crate::storage::super_block::ReplicaPlacement;
+        use crate::storage::volume::VolumeSpec;
+
+        let mut state = volume_test_state(tmp);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.concurrent_upload_limit = limit;
+            s.inflight_upload_data_timeout = std::time::Duration::from_millis(50);
+        }
+        {
+            let mut store = state.store.write().unwrap();
+            store
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1
+                .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
+                .unwrap();
+            store
+                .add_volume(VolumeId(2), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+        }
+        state
+    }
+
+    /// A client write to a replicated volume is forwarded to the other
+    /// copies, which never refuse a forward, so it reserves its length once
+    /// per copy here. The forward itself, a gateway's fan-out write, and a
+    /// write to a single-copy volume or to a volume held elsewhere are charged
+    /// their length; whatever was reserved is given back in full. Mirrors Go's
+    /// TestUploadLimitChargesAForwardedWriteForEveryCopy.
+    #[tokio::test]
+    async fn upload_limit_charges_a_forwarded_write_for_every_copy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = copy_charge_test_state(&tmp, 12);
+        for (uri, want) in [
+            ("/1,0123456789abcdef", 8),
+            ("/1,0123456789abcdef?type=replicate", 4),
+            ("/1,0123456789abcdef?type=replicate&src=client", 4),
+            ("/2,0123456789abcdef", 4),
+            ("/3,0123456789abcdef", 4),
+        ] {
+            // The held body declares 4 bytes; admission happens before the
+            // handler reads it, so the charge is in flight once it has.
+            let (read, _release, upload) = start_held_upload(&state, uri.to_string());
+            read.await.unwrap();
+            assert_eq!(
+                state.inflight_upload_bytes.load(Ordering::Relaxed),
+                want,
+                "{uri}"
+            );
+            upload.abort();
+            assert!(upload.await.unwrap_err().is_cancelled(), "{uri}");
+            assert_eq!(
+                state.inflight_upload_bytes.load(Ordering::Relaxed),
+                0,
+                "{uri}"
+            );
+        }
+    }
+
+    /// With one write to a two-copy volume holding two thirds of the budget,
+    /// a second one waits and is refused, while a single-copy write of the
+    /// same length still fits. Mirrors Go's
+    /// TestUploadLimitHoldsASecondForwardedWriteBack.
+    #[tokio::test]
+    async fn upload_limit_holds_a_second_forwarded_write_back() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = copy_charge_test_state(&tmp, 12);
+        let (read, _release, first) = start_held_upload(&state, "/1,0123456789abcdef".to_string());
+        read.await.unwrap();
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 8);
+
+        let post = |uri: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from("abcd"))
+                .unwrap()
+        };
+        let second = post_handler(State(state.clone()), post("/1,0123456789abcdef")).await;
+        assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            second.headers().get(header::RETRY_AFTER).unwrap(),
+            &header::HeaderValue::from_static("1")
+        );
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 8);
+
+        let single = post_handler(State(state.clone()), post("/2,0123456789abcdef")).await;
+        assert_ne!(single.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 8);
+
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A client write whose copy-scaled length would pass the limit holds the
+    /// limit's worth, not more, so a replica forward that comes while it is
+    /// held is still counted, not refused. Mirrors Go's
+    /// TestUploadLimitKeepsRoomForForwardsUnderAnOversizedWrite.
+    #[tokio::test]
+    async fn upload_limit_keeps_room_for_forwards_under_an_oversized_write() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = copy_charge_test_state(&tmp, 12);
+        let huge = i64::MAX / 2 + 1;
+        let charge = upload_charge(Some(huge as u64), 2, state.file_size_limit_bytes, 12);
+        assert_eq!(charge, huge);
+        state.inflight_upload_bytes.store(charge, Ordering::Relaxed);
+
+        let (read, _release, forward) =
+            start_held_upload(&state, "/1,0123456789abcdef?type=replicate".to_string());
+        read.await.unwrap();
+        assert_eq!(
+            state.inflight_upload_bytes.load(Ordering::Relaxed),
+            charge + 4
+        );
+
+        forward.abort();
+        assert!(forward.await.unwrap_err().is_cancelled());
+        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), charge);
     }
 
     /// A chunked upload without Content-Length still reserves upload budget.
@@ -7396,6 +8137,213 @@ pub(crate) mod tests {
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 0);
     }
 
+    /// write_upload_needle for a write tracked on volume 1 and charged
+    /// `bytes` of the inflight upload bytes, as post_handler tracks and
+    /// charges it.
+    async fn write_tracked_needle(
+        state: &Arc<VolumeServerState>,
+        n: Needle,
+        fsync: bool,
+        bytes: i64,
+    ) -> Result<
+        Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
+        crate::storage::volume::VolumeError,
+    > {
+        let pending = {
+            let store = state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            vol.track_pending_write(&n)
+        };
+        state
+            .inflight_upload_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        let charge = Arc::new(UploadCharge {
+            state: state.clone(),
+            bytes,
+        });
+        write_upload_needle(state, VolumeId(1), n, fsync, Some(pending), charge).await
+    }
+
+    /// Starts an upload whose body has been sent but not ended. The first
+    /// channel fires once the handler has read the data; dropping the second
+    /// ends the body.
+    fn start_held_upload(
+        state: &Arc<VolumeServerState>,
+        uri: String,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<Response>,
+    ) {
+        use futures::StreamExt;
+        let (read_tx, read) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let body = futures::stream::once(async { Ok::<_, std::io::Error>("late") }).chain(
+            futures::stream::once(async move {
+                let _ = read_tx.send(());
+                let _ = released.await;
+                Ok("")
+            }),
+        );
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_LENGTH, "4")
+            .body(Body::from_stream(body))
+            .unwrap();
+        let upload = tokio::spawn(post_handler(State(state.clone()), request));
+        (read, release, upload)
+    }
+
+    /// A replicate delete that arrives before the write it undoes has reached
+    /// the volume finds nothing to delete, yet the write must not be stored
+    /// afterwards. Mirrors Go's TestDeleteHandlerCancelsAnUploadStillComingIn.
+    #[tokio::test]
+    async fn test_replicate_delete_cancels_an_upload_still_coming_in() {
+        use crate::server::write_queue::{SyncBatchOption, WriteQueue};
+        use std::time::{Duration, Instant};
+
+        let id = 0x6e7a_0c08u64;
+        for (name, fsync, no_budget, del_cookie, status) in [
+            ("reading the body", false, false, TEST_COOKIE, 500),
+            ("durable write", true, false, TEST_COOKIE, 500),
+            ("waiting for budget", false, true, TEST_COOKIE, 500),
+            ("volume remounted", false, false, TEST_COOKIE, 500),
+            ("durable, remounted", true, false, TEST_COOKIE, 500),
+            ("volume mounted late", false, false, TEST_COOKIE, 500),
+            ("durable, mounted late", true, false, TEST_COOKIE, 500),
+            ("other cookie", false, false, TEST_COOKIE + 1, 201),
+        ] {
+            let mounted_late = name.ends_with("mounted late");
+            let remount = mounted_late || name.ends_with("remounted");
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            if no_budget {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.concurrent_upload_limit = 10;
+                s.inflight_upload_data_timeout = Duration::from_secs(4);
+                state.inflight_upload_bytes.store(10, Ordering::Relaxed);
+            }
+            assert!(
+                state
+                    .write_queue
+                    .set(WriteQueue::new(
+                        state.clone(),
+                        128,
+                        SyncBatchOption::default()
+                    ))
+                    .is_ok()
+            );
+            let volume = || {
+                let store = state.store.read().unwrap();
+                store.find_volume(VolumeId(1)).unwrap().1
+            };
+            let path = format!("/1,{id:x}{TEST_COOKIE:08x}?fsync={fsync}");
+
+            let unmount = || {
+                let mut store = state.store.write().unwrap();
+                assert!(store.unmount_volume(VolumeId(1)).unwrap());
+            };
+            if mounted_late {
+                unmount();
+            }
+            let (read, release, upload) = start_held_upload(&state, path.clone());
+            if no_budget {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while volume().pending_writes_for_test(NeedleId(id)) == 0 {
+                    assert!(Instant::now() < deadline, "the upload never registered");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            } else {
+                read.await.unwrap();
+            }
+            if remount {
+                if !mounted_late {
+                    unmount();
+                }
+                let mut store = state.store.write().unwrap();
+                store.mount_volume_by_id(VolumeId(1), None).unwrap();
+            }
+            let delete = format!("/1,{id:x}{del_cookie:08x}?type=replicate");
+            assert_eq!(send_delete(&state, &delete).await, StatusCode::NOT_FOUND);
+            if no_budget {
+                state.inflight_upload_bytes.store(0, Ordering::Relaxed);
+                state.upload_notify.notify_waiters();
+            }
+            drop(release);
+
+            assert_eq!(upload.await.unwrap().status().as_u16(), status, "{name}");
+            assert_eq!(volume().pending_writes_for_test(NeedleId(id)), 0, "{name}");
+            let live = || {
+                volume()
+                    .read_needle(&mut Needle {
+                        id: NeedleId(id),
+                        ..Needle::default()
+                    })
+                    .is_ok()
+            };
+            assert_eq!(live(), status == 201, "{name}");
+
+            if status != 201 {
+                let (_, release, upload) = start_held_upload(&state, path);
+                drop(release);
+                let again = upload.await.unwrap().status();
+                assert_eq!(again, StatusCode::CREATED, "{name}: write after the delete");
+                assert!(live(), "{name}");
+            }
+        }
+    }
+
+    /// A write cancelled while its body came in is not forwarded: the replica
+    /// would keep a needle this server refuses.
+    #[tokio::test]
+    async fn test_cancelled_upload_is_not_forwarded() {
+        use crate::storage::super_block::ReplicaPlacement;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().self_url = "127.0.0.1:8080".to_string();
+        let peer_tmp = tempfile::TempDir::new().unwrap();
+        let peer = volume_test_state(&peer_tmp);
+        let volume_of = |state: &Arc<VolumeServerState>| {
+            let store = state.store.read().unwrap();
+            store.find_volume(VolumeId(1)).unwrap().1
+        };
+        for s in [&state, &peer] {
+            volume_of(s)
+                .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
+                .unwrap();
+        }
+        let peer_volume = volume_of(&peer);
+        let before = peer_volume.dat_file_size().unwrap();
+        let app = super::super::volume_server::build_admin_router(peer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
+
+        let path = format!("/1,{:x}{TEST_COOKIE:08x}", 0x6e7a_0c09u64);
+        for cancel in [true, false] {
+            let (read, release, upload) = start_held_upload(&state, path.clone());
+            read.await.unwrap();
+            if cancel {
+                let delete = format!("{path}?type=replicate");
+                assert_eq!(send_delete(&state, &delete).await, StatusCode::NOT_FOUND);
+            }
+            drop(release);
+            let status = upload.await.unwrap().status();
+            let after = peer_volume.dat_file_size().unwrap();
+            if cancel {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(after, before);
+            } else {
+                assert_eq!(status, StatusCode::CREATED);
+                assert!(after > before);
+            }
+        }
+        peer_server.abort();
+    }
+
     #[test]
     fn client_upload_wait_is_capped() {
         use std::time::Duration;
@@ -7437,13 +8385,13 @@ pub(crate) mod tests {
             .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
             .unwrap();
 
-        let path = "/1,0123456789abcdef";
+        let path = put_test_needle(&state, 0x6e7b_0107, b"local");
         let uri: axum::http::Uri = path.parse().unwrap();
         let flow = check_download_limit(
             &state,
             &uri,
             &HeaderMap::new(),
-            path,
+            &path,
             VolumeId(1),
             &Method::GET,
         )
@@ -7493,6 +8441,611 @@ pub(crate) mod tests {
             .expect("waiter missed the released download slot")
             .unwrap();
         assert!(matches!(flow, ControlFlow::Continue(true)));
+    }
+
+    /// The needle map size a GET of needle `id` in volume 1 reserves.
+    fn reserved_download_size(state: &VolumeServerState, id: u64) -> i64 {
+        let size = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1
+            .lookup_needle(NeedleId(id))
+            .unwrap()
+            .unwrap();
+        i64::from(size.0)
+    }
+
+    /// A GET through the public router, its reply body left unread, so the
+    /// read stays in flight until the reply is dropped.
+    async fn start_get(state: &Arc<VolumeServerState>, path: &str) -> Response {
+        use tower::ServiceExt;
+        super::super::volume_server::build_public_router(state.clone())
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn set_download_limit(
+        state: &mut Arc<VolumeServerState>,
+        limit: i64,
+        timeout: std::time::Duration,
+    ) {
+        let s = Arc::get_mut(state).unwrap();
+        s.concurrent_download_limit = limit;
+        s.inflight_download_data_timeout = timeout;
+    }
+
+    /// Reads arriving together must not all pass an admission check that
+    /// none of them is counted in yet: with room for two needles, a burst of
+    /// eight serves two and refuses six.
+    #[tokio::test]
+    async fn download_burst_is_admitted_only_up_to_the_limit() {
+        const ID: u64 = 0x6e7b_0001;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'x'; 1000];
+        let path = put_test_needle(&state, ID, &data);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(
+            &mut state,
+            2 * size + size / 2,
+            std::time::Duration::from_millis(100),
+        );
+
+        let burst: Vec<_> = (0..8)
+            .map(|_| {
+                let state = state.clone();
+                let path = path.clone();
+                tokio::spawn(async move { start_get(&state, &path).await })
+            })
+            .collect();
+        let mut served = Vec::new();
+        let mut refused = 0;
+        for get in burst {
+            let resp = get.await.unwrap();
+            match resp.status() {
+                StatusCode::OK => served.push(resp),
+                StatusCode::TOO_MANY_REQUESTS => refused += 1,
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!(served.len(), 2, "reads served at once");
+        assert_eq!(refused, 6, "reads refused over the limit");
+        assert_eq!(
+            state.inflight_download_bytes.load(Ordering::Relaxed),
+            2 * size,
+            "in flight while two reads are held"
+        );
+
+        for resp in served {
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body, data);
+        }
+        assert_eq!(
+            state.inflight_download_bytes.load(Ordering::Relaxed),
+            0,
+            "in flight after every read ended"
+        );
+    }
+
+    /// A read waiting for budget is served as soon as a running read gives
+    /// its reservation back, which it does when its reply body is dropped.
+    #[tokio::test]
+    async fn download_waiting_for_budget_is_served_when_a_read_ends() {
+        const ID: u64 = 0x6e7b_0002;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'y'; 1000];
+        let path = put_test_needle(&state, ID, &data);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, size, std::time::Duration::from_secs(5));
+
+        let first = start_get(&state, &path).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = tokio::spawn({
+            let state = state.clone();
+            let path = path.clone();
+            async move { send_read(&state, Method::GET, &path, None).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !second.is_finished(),
+            "the second read was answered while the budget was full"
+        );
+
+        drop(first);
+        let (status, _, body) = tokio::time::timeout(std::time::Duration::from_secs(3), second)
+            .await
+            .expect("the waiting read was not served after the first one ended")
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, data);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A streamed read counts what it reserved once, and holds it until its
+    /// body has been sent.
+    #[tokio::test]
+    async fn download_reservation_of_a_streamed_read_lasts_until_its_body_ends() {
+        const ID: u64 = 0x6e7b_0003;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data: Vec<u8> = (0..(STREAMING_THRESHOLD as usize + 4096))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let path = put_test_needle(&state, ID, &data);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, 4 * size, std::time::Duration::from_secs(1));
+
+        let resp = start_get(&state, &path).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            state.inflight_download_bytes.load(Ordering::Relaxed),
+            size,
+            "a streamed read is counted once, at its reserved size"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body, data);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A buffered reply keeps its read's reservation after handing over its
+    /// only frame, until a further poll ends it: hyper drops a body that
+    /// reports its end with its last frame before that frame is flushed.
+    #[tokio::test]
+    async fn download_reservation_of_a_buffered_read_lasts_until_its_body_ends() {
+        use http_body::Body as _;
+        const ID: u64 = 0x6e7b_0006;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'b'; 1000];
+        let path = put_test_needle(&state, ID, &data);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, 4 * size, std::time::Duration::from_secs(1));
+
+        let resp = start_get(&state, &path).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+            .await
+            .expect("a frame")
+            .unwrap();
+        assert_eq!(frame.into_data().unwrap(), data);
+        assert!(
+            !body.is_end_stream(),
+            "the end is reported with the last frame, before it is flushed"
+        );
+        assert_eq!(
+            state.inflight_download_bytes.load(Ordering::Relaxed),
+            size,
+            "the reservation is held while the frame may still be queued"
+        );
+        assert!(
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+                .await
+                .is_none()
+        );
+        drop(body);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A gzip-stored needle served decoded is counted at its decoded length,
+    /// far above the stored size it reserved, for as long as its reply holds it.
+    #[tokio::test]
+    async fn download_reservation_grows_to_a_decoded_payload() {
+        const ID: u64 = 0x6e7b_0007;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'z'; 256 * 1024];
+        let gz = try_gzip_data(&data).unwrap();
+        let path = put_test_needle_with(&state, ID, &gz, |n| n.set_is_compressed());
+        let size = reserved_download_size(&state, ID);
+        assert!(size < data.len() as i64);
+        set_download_limit(&mut state, 1 << 30, std::time::Duration::from_secs(1));
+
+        // No Accept-Encoding: gzip, so the reply is the decoded payload.
+        let resp = start_get(&state, &path).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            state.inflight_download_bytes.load(Ordering::Relaxed),
+            data.len() as i64,
+            "a decoded reply is counted at its decoded length"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body, data);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A manifest's reservation is given back before its chunks are read, and
+    /// its reply is counted at the assembled object it holds, once.
+    #[tokio::test]
+    async fn download_reservation_of_a_chunk_manifest_ends_before_its_chunks_are_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'c'; 1000];
+        let chunk = put_test_needle(&state, 0x6e7b_0008, &data);
+        let manifest = format!(
+            r#"{{"name":"obj.bin","size":1000,"chunks":[{{"fid":"{}","offset":0,"size":1000}}]}}"#,
+            &chunk[1..]
+        );
+        let path = put_manifest(&state, 0x6e7b_0009, &manifest);
+        set_download_limit(&mut state, 1 << 30, std::time::Duration::from_secs(1));
+
+        let resp = start_get(&state, &path).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            state.inflight_download_bytes.load(Ordering::Relaxed),
+            data.len() as i64,
+            "the assembled object is counted, the manifest no longer"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body, data);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A ranged reply of a chunk manifest, single or multipart, is counted at
+    /// the buffer it holds once the manifest's reservation is given back.
+    #[tokio::test]
+    async fn download_reservation_of_a_chunk_manifest_range_counts_its_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'r'; 1000];
+        let chunk = put_test_needle(&state, 0x6e7b_000b, &data);
+        let manifest = format!(
+            r#"{{"name":"obj.bin","size":1000,"chunks":[{{"fid":"{}","offset":0,"size":1000}}]}}"#,
+            &chunk[1..]
+        );
+        let path = put_manifest(&state, 0x6e7b_000c, &manifest);
+        set_download_limit(&mut state, 1 << 30, std::time::Duration::from_secs(1));
+
+        use tower::ServiceExt;
+        for range in ["bytes=0-999", "bytes=0-9,500-509"] {
+            let resp = super::super::volume_server::build_public_router(state.clone())
+                .oneshot(
+                    Request::get(path.as_str())
+                        .header(header::RANGE, range)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT, "{range}");
+            let held = state.inflight_download_bytes.load(Ordering::Relaxed);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(held, body.len() as i64, "{range} counted at its reply");
+            assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    /// A multipart range reply is counted at the buffer it holds, which its
+    /// part headers make larger than the needle.
+    #[tokio::test]
+    async fn download_reservation_grows_to_a_multipart_range_reply() {
+        const ID: u64 = 0x6e7b_000a;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'm'; 1000];
+        let path = put_test_needle(&state, ID, &data);
+        set_download_limit(&mut state, 1 << 30, std::time::Duration::from_secs(1));
+        let range = format!("bytes={}", vec!["0-0"; 300].join(","));
+
+        use tower::ServiceExt;
+        let resp = super::super::volume_server::build_public_router(state.clone())
+            .oneshot(
+                Request::get(path.as_str())
+                    .header(header::RANGE, range)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        let held = state.inflight_download_bytes.load(Ordering::Relaxed);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body.len() > data.len());
+        assert_eq!(held, body.len() as i64, "counted at the reply it holds");
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A reservation grows to what the read holds, never shrinks, and gives
+    /// back the grown total when dropped.
+    #[tokio::test]
+    async fn download_reservation_charges_only_what_it_does_not_hold_yet() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        state.inflight_download_bytes.store(10, Ordering::Relaxed);
+        let mut reservation = DownloadReservation {
+            state: state.clone(),
+            bytes: 10,
+        };
+        reservation.charge_up_to(4);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 10);
+        reservation.charge_up_to(25);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 25);
+        drop(reservation);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn download_size_to_reserve_covers_a_get_of_a_local_needle_only() {
+        const ID: u64 = 0x6e7b_0004;
+        const DELETED: u64 = 0x6e7b_0005;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        put_test_needle(&state, ID, b"reserved");
+        let deleted_path = put_test_needle(&state, DELETED, b"deleted");
+        assert_eq!(
+            send_delete(&state, &deleted_path).await,
+            StatusCode::ACCEPTED
+        );
+        let size = reserved_download_size(&state, ID);
+
+        assert_eq!(
+            download_size_to_reserve(&state, VolumeId(1), NeedleId(ID), &Method::GET).await,
+            None,
+            "no limit set"
+        );
+        set_download_limit(&mut state, 1 << 20, std::time::Duration::from_secs(1));
+        let cases = [
+            ("needle in a local volume", Method::GET, 1, ID, Some(size)),
+            ("head holds no data", Method::HEAD, 1, ID, None),
+            ("missing needle", Method::GET, 1, ID + 100, None),
+            ("deleted needle", Method::GET, 1, DELETED, None),
+            ("volume not on this server", Method::GET, 7, ID, None),
+        ];
+        for (name, method, vid, id, want) in cases {
+            assert_eq!(
+                download_size_to_reserve(&state, VolumeId(vid), NeedleId(id), &method).await,
+                want,
+                "{name}"
+            );
+        }
+    }
+
+    /// Over budget, a reserved read in local read mode does not go to a
+    /// replica: it waits for budget, then is refused without reserving.
+    #[tokio::test]
+    async fn download_reservation_over_budget_in_local_read_mode_waits_then_refuses() {
+        use crate::storage::super_block::ReplicaPlacement;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, 0x6e7b_0101, b"local");
+        set_download_limit(&mut state, 10, std::time::Duration::from_millis(50));
+        *state.current_master_url.write().await = "127.0.0.1:1".to_string();
+        state.inflight_download_bytes.store(1, Ordering::Relaxed);
+        state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1
+            .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
+            .unwrap();
+
+        let uri: axum::http::Uri = path.parse().unwrap();
+        let started = std::time::Instant::now();
+        let flow = reserve_download(
+            &state,
+            &uri,
+            &HeaderMap::new(),
+            &path,
+            VolumeId(1),
+            &Method::GET,
+            10,
+        )
+        .await;
+        match flow {
+            ControlFlow::Break(resp) => assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS),
+            ControlFlow::Continue(_) => panic!("a read over the budget must not be admitted"),
+        }
+        assert!(started.elapsed() >= std::time::Duration::from_millis(50));
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 1);
+    }
+
+    /// With no wait configured, a read over budget is refused at once, as
+    /// the unreserved check does.
+    #[tokio::test]
+    async fn download_reservation_with_no_wait_refuses_at_once() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, 0x6e7b_0102, b"nowait");
+        set_download_limit(&mut state, 10, std::time::Duration::ZERO);
+        state.inflight_download_bytes.store(1, Ordering::Relaxed);
+
+        let uri: axum::http::Uri = path.parse().unwrap();
+        let flow = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reserve_download(
+                &state,
+                &uri,
+                &HeaderMap::new(),
+                &path,
+                VolumeId(1),
+                &Method::GET,
+                10,
+            ),
+        )
+        .await
+        .expect("a read with no wait configured waited for budget");
+        match flow {
+            ControlFlow::Break(resp) => assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS),
+            ControlFlow::Continue(_) => panic!("a read over the budget must not be admitted"),
+        }
+    }
+
+    /// A read without the needle's cookie is answered 404 whether or not the
+    /// budget has room for the needle, so it learns neither that the needle
+    /// exists nor its size.
+    #[tokio::test]
+    async fn download_with_a_wrong_cookie_is_not_found_whether_or_not_it_fits() {
+        const ID: u64 = 0x6e7b_0103;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        put_test_needle(&state, ID, &[b'c'; 1000]);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, 3 * size, std::time::Duration::from_secs(5));
+        let wrong_cookie = format!("/1,{:x}{:08x}", ID, TEST_COOKIE ^ 1);
+        for in_flight in [0, 2 * size + 1] {
+            state
+                .inflight_download_bytes
+                .store(in_flight, Ordering::Relaxed);
+            let (status, _, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                send_read(&state, Method::GET, &wrong_cookie, None),
+            )
+            .await
+            .expect("a read with a wrong cookie waited for budget");
+            assert_eq!(status, StatusCode::NOT_FOUND, "in flight {in_flight}");
+            assert_eq!(
+                state.inflight_download_bytes.load(Ordering::Relaxed),
+                in_flight
+            );
+        }
+    }
+
+    /// Over budget, a GET of a missing or deleted needle is answered 404 as
+    /// one without the cookie is, so its status does not tell which needles
+    /// exist. A deleted needle read with readDeleted is checked by its cookie.
+    #[tokio::test]
+    async fn download_over_budget_of_a_missing_needle_is_not_found() {
+        const ID: u64 = 0x6e7b_0105;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let deleted = put_test_needle(&state, ID, b"deleted");
+        let mut n = Needle {
+            id: NeedleId(ID),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        };
+        state
+            .store
+            .write()
+            .unwrap()
+            .delete_volume_needle(VolumeId(1), &mut n, false)
+            .unwrap();
+        set_download_limit(&mut state, 1, std::time::Duration::ZERO);
+        state.inflight_download_bytes.store(2, Ordering::Relaxed);
+        for (path, want) in [
+            (
+                format!("/1,{:x}{:08x}", ID + 1, TEST_COOKIE),
+                StatusCode::NOT_FOUND,
+            ),
+            (deleted.clone(), StatusCode::NOT_FOUND),
+            (
+                format!("/1,{:x}{:08x}?readDeleted=true", ID, TEST_COOKIE ^ 1),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                format!("{deleted}?readDeleted=true"),
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+        ] {
+            let (status, _, _) = send_read(&state, Method::GET, &path, None).await;
+            assert_eq!(status, want, "{path}");
+        }
+    }
+
+    /// A read the budget refuses checks its cookie from the needle header
+    /// alone and reads none of the rest of the record, which has no room in
+    /// the budget. The metadata read it used to do loads a version 1 needle
+    /// whole.
+    #[tokio::test]
+    async fn refused_download_does_not_read_the_payload() {
+        use crate::storage::volume::needle_read_hook;
+        const ID: u64 = 0x6e7b_0104;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let path = put_test_needle_with(&state, ID, &[b'y'; 4096], |n| n.set_is_compressed());
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, size, std::time::Duration::ZERO);
+        state.inflight_download_bytes.store(1, Ordering::Relaxed);
+        let read_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _reg = {
+            let read_bytes = read_bytes.clone();
+            needle_read_hook::register(NeedleId(ID), move |len| {
+                read_bytes.fetch_add(len, Ordering::SeqCst);
+            })
+        };
+        let wrong_cookie = format!("/1,{:x}{:08x}", ID, TEST_COOKIE ^ 1);
+        for (path, want) in [
+            (wrong_cookie.as_str(), StatusCode::NOT_FOUND),
+            (path.as_str(), StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let (status, _, _) = send_read(&state, Method::GET, path, None).await;
+            assert_eq!(status, want, "{path}");
+            assert!(read_bytes.swap(0, Ordering::SeqCst) < 1024, "{path}");
+        }
+    }
+
+    /// A read whose client leaves keeps its reservation until the blocking
+    /// read ends, since the read still holds the record, as in Go.
+    #[tokio::test]
+    async fn cancelled_read_keeps_its_reservation_until_the_read_ends() {
+        use crate::storage::volume::needle_read_hook;
+        use std::sync::{Condvar, Mutex};
+        const ID: u64 = 0x6e7b_0109;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, ID, b"held");
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, size, std::time::Duration::ZERO);
+        // (read started, read released)
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let _reg = {
+            let gate = gate.clone();
+            needle_read_hook::register(NeedleId(ID), move |_| {
+                let (lock, cvar) = &*gate;
+                let mut g = lock.lock().unwrap();
+                g.0 = true;
+                cvar.notify_all();
+                let _ = cvar
+                    .wait_timeout_while(g, std::time::Duration::from_secs(10), |g| !g.1)
+                    .unwrap();
+            })
+        };
+        let in_flight = || state.inflight_download_bytes.load(Ordering::SeqCst);
+
+        let get = {
+            let state = state.clone();
+            tokio::spawn(async move { start_get(&state, &path).await })
+        };
+        for _ in 0..500 {
+            if gate.0.lock().unwrap().0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(gate.0.lock().unwrap().0, "the read started");
+        get.abort();
+        assert!(get.await.unwrap_err().is_cancelled());
+        assert_eq!(in_flight(), size, "held while the read runs");
+
+        gate.0.lock().unwrap().1 = true;
+        gate.1.notify_all();
+        for _ in 0..500 {
+            if in_flight() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(in_flight(), 0, "given back when the read ends");
     }
 
     /// Write a needle to volume 1 and return its URL path.
@@ -10465,6 +12018,420 @@ Content-Encoding: gzip\r\n\r\n"
         assert_eq!(response.status(), StatusCode::CREATED);
     }
 
+    /// Upload data grows to the length the request announced and no further,
+    /// as Go's util.ReadUpTo grows its buffer.
+    #[test]
+    fn test_extend_upload_data_follows_the_announced_length() {
+        const MIB: usize = 1 << 20;
+        // (case, body length, announced length or 0, capacity it ends in)
+        for (name, body, expect, want) in [
+            ("as announced", 3 * MIB + 17, 3 * MIB + 17, 3 * MIB + 17),
+            (
+                "past the eager buffer",
+                8 * MIB + 5,
+                8 * MIB + 5,
+                8 * MIB + 5,
+            ),
+            // A multipart part inside its request.
+            (
+                "part of the announced length",
+                3 * MIB,
+                3 * MIB + 200,
+                3 * MIB + 200,
+            ),
+            // Announced too short: the rest is still read, the buffer doubling.
+            ("longer than announced", 3 * MIB, MIB, 4 * MIB),
+            ("no announced length", 4 * MIB, 0, 4 * MIB),
+        ] {
+            let source = vec![7u8; body];
+            let mut data = upload_buffer(expect);
+            for piece in source.chunks(64 << 10) {
+                extend_upload_data(&mut data, piece, expect);
+            }
+            assert_eq!(data, source, "{name}");
+            assert_eq!(data.capacity(), want, "{name}");
+        }
+    }
+
+    fn stored_upload(state: &Arc<VolumeServerState>, id: u64) -> Result<Vec<u8>, String> {
+        let store = state.store.read().unwrap();
+        let (_, volume) = store.find_volume(VolumeId(1)).unwrap();
+        let mut stored = Needle {
+            id: NeedleId(id),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        };
+        volume
+            .read_needle(&mut stored)
+            .map(|_| stored.data)
+            .map_err(|e| e.to_string())
+    }
+
+    fn upload_form(data: &[u8]) -> Vec<u8> {
+        let mut body =
+            b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"chunk.bin\"\r\n\
+Content-Type: application/octet-stream\r\n\r\n"
+                .to_vec();
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        body
+    }
+
+    /// Posts `body` in 7 KiB pieces, announcing its length when `announced`,
+    /// and with an error in place of the last piece when `broken`.
+    async fn post_in_pieces(
+        state: &Arc<VolumeServerState>,
+        id: u64,
+        multipart: bool,
+        body: Vec<u8>,
+        announced: bool,
+        broken: bool,
+    ) -> Response {
+        use tower::ServiceExt;
+        let length = body.len();
+        let mut pieces: Vec<Result<Vec<u8>, std::io::Error>> = body
+            .chunks(7 << 10)
+            .map(|piece| Ok(piece.to_vec()))
+            .collect();
+        if broken {
+            *pieces.last_mut().unwrap() = Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "client went away",
+            ));
+        }
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+            .header(
+                header::CONTENT_TYPE,
+                if multipart {
+                    "multipart/form-data; boundary=b"
+                } else {
+                    "application/octet-stream"
+                },
+            );
+        if announced {
+            request = request.header(header::CONTENT_LENGTH, length);
+        }
+        let request = request
+            .body(Body::from_stream(futures::stream::iter(pieces)))
+            .unwrap();
+        super::super::volume_server::build_admin_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+    }
+
+    /// A body that arrives in pieces, with or without a length, is stored whole.
+    #[tokio::test]
+    async fn http_upload_reads_a_body_that_arrives_in_pieces() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut id = 0x6e7a_0d00u64;
+        for multipart in [false, true] {
+            for announced in [true, false] {
+                id += 1;
+                let body = if multipart {
+                    upload_form(&payload)
+                } else {
+                    payload.clone()
+                };
+                let response = post_in_pieces(&state, id, multipart, body, announced, false).await;
+                let case = format!("multipart {multipart}, length announced {announced}");
+                assert_eq!(response.status(), StatusCode::CREATED, "{case}");
+                assert_eq!(
+                    stored_upload(&state, id).as_deref(),
+                    Ok(&payload[..]),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A body the client stops sending fails the write, and nothing is stored,
+    /// in a multipart form too, where the parts are read as the body arrives.
+    #[tokio::test]
+    async fn http_upload_fails_when_the_body_cannot_be_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload = vec![9u8; 100_000];
+        for (id, multipart) in [(0x6e7a_0d11u64, false), (0x6e7a_0d12, true)] {
+            let body = if multipart {
+                upload_form(&payload)
+            } else {
+                payload.clone()
+            };
+            let response = post_in_pieces(&state, id, multipart, body, true, true).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "multipart {multipart}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains("read body:") && body.contains("client went away"),
+                "multipart {multipart}: {body}"
+            );
+            assert!(stored_upload(&state, id).is_err(), "multipart {multipart}");
+        }
+    }
+
+    /// A form that ends inside its file part, or holds no part, stores nothing,
+    /// as in Go. One cut after the file part has the whole file.
+    #[tokio::test]
+    async fn http_upload_refuses_a_form_without_a_whole_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload = vec![5u8; 20_000];
+        let form = upload_form(&payload);
+        let mut trailing = form[..form.len() - 4].to_vec();
+        trailing.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\ncut");
+        for (id, name, body, stored) in [
+            (
+                0x6e7a_0d31u64,
+                "cut inside the file part",
+                form[..10_000].to_vec(),
+                false,
+            ),
+            (
+                0x6e7a_0d32,
+                "cut inside the part headers",
+                form[..20].to_vec(),
+                false,
+            ),
+            (0x6e7a_0d33, "no part", b"--b--\r\n".to_vec(), false),
+            (0x6e7a_0d34, "cut inside a later field", trailing, true),
+        ] {
+            let response = post_in_pieces(&state, id, true, body, true, false).await;
+            let want = if stored {
+                StatusCode::CREATED
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(response.status(), want, "{name}");
+            let found = stored_upload(&state, id);
+            if stored {
+                assert_eq!(found.as_deref(), Ok(&payload[..]), "{name}");
+            } else {
+                assert!(found.is_err(), "{name}");
+            }
+        }
+    }
+
+    /// Posts a multipart `body` in pieces of `piece` bytes that each arrive
+    /// after a wait, with an error after the last piece when `broken`, and
+    /// returns the response's status and text.
+    async fn post_form_paced(
+        state: &Arc<VolumeServerState>,
+        id: u64,
+        body: &[u8],
+        piece: usize,
+        broken: bool,
+    ) -> (StatusCode, String) {
+        use futures::StreamExt;
+        use tower::ServiceExt;
+        let mut pieces: Vec<Result<Vec<u8>, std::io::Error>> =
+            body.chunks(piece).map(|piece| Ok(piece.to_vec())).collect();
+        if broken {
+            pieces.push(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "client went away",
+            )));
+        }
+        let pieces = futures::stream::iter(pieces).then(|piece| async move {
+            tokio::task::yield_now().await;
+            piece
+        });
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+            .body(Body::from_stream(pieces))
+            .unwrap();
+        let response = super::super::volume_server::build_admin_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&text).into_owned())
+    }
+
+    /// A delimiter line after the needle's data that multer cannot read on
+    /// refuses the write: Go takes some for no delimiter at all. A malformed
+    /// part after a whole delimiter line ends the parts, as in Go. Delivered
+    /// whole, and in pieces that split the delimiters.
+    #[tokio::test]
+    async fn http_upload_refuses_a_delimiter_line_after_the_data() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let form = upload_form(&payload);
+        let data_end = form.len() - b"\r\n--b--\r\n".len();
+        let first_part = |part: &[u8]| {
+            [
+                &b"--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n"[..],
+                part,
+            ]
+            .concat()
+        };
+        let mut id = 0x6e7a_0d40u64;
+        for piece in [7 << 10, 3] {
+            // (case, the needle's data part, what follows it, stored)
+            for (name, part, rest, stored) in [
+                ("closed", &form[..data_end], &b"\r\n--b--\r\n"[..], true),
+                (
+                    "not a delimiter",
+                    &form[..data_end],
+                    &b"\r\n--b!!"[..],
+                    false,
+                ),
+                (
+                    "not a delimiter, a later one",
+                    &form[..data_end],
+                    &b"\r\n--b!!more\r\n--b--\r\n"[..],
+                    false,
+                ),
+                (
+                    "body ends at the delimiter",
+                    &form[..data_end],
+                    &b"\r\n--b"[..],
+                    false,
+                ),
+                (
+                    "body ends in the next headers",
+                    &form[..data_end],
+                    &b"\r\n--b\r\nContent-Dispo"[..],
+                    false,
+                ),
+                (
+                    "malformed next headers",
+                    &form[..data_end],
+                    &b"\r\n--b\r\nno colon here\r\n\r\nmore"[..],
+                    true,
+                ),
+                // The first part's data stands when no part has a filename.
+                (
+                    "first part, not a delimiter",
+                    &first_part(&payload),
+                    &b"\r\n--b!!"[..],
+                    false,
+                ),
+                (
+                    "first part, closed",
+                    &first_part(&payload),
+                    &b"\r\n--b--\r\n"[..],
+                    true,
+                ),
+            ] {
+                id += 1;
+                let body = [part, rest].concat();
+                let (status, text) = post_form_paced(&state, id, &body, piece, false).await;
+                let case = format!("{name}, in pieces of {piece}: {text}");
+                let found = stored_upload(&state, id);
+                if stored {
+                    assert_eq!(status, StatusCode::CREATED, "{case}");
+                    assert_eq!(found.as_deref(), Ok(&payload[..]), "{case}");
+                } else {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+                    assert!(found.is_err(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The body past the parts is read without keeping it: one that then
+    /// fails or runs past the limit fails the write, after a closed form or a
+    /// malformed part alike; one that ends well stores the file.
+    #[tokio::test]
+    async fn http_upload_reads_the_body_past_the_parts() {
+        let payload = vec![5u8; 100];
+        let form = upload_form(&payload);
+        let malformed = [
+            &form[..form.len() - b"--\r\n".len()],
+            &b"\r\nno colon here\r\n\r\n"[..],
+        ]
+        .concat();
+        // (case, file size limit, length of the body past the form, whether
+        // the body fails at its end, the message of a refusal)
+        let cases = [
+            ("body fails", 0, 64 << 10, true, Some("client went away")),
+            (
+                "body past the limit",
+                1024,
+                1024 + UPLOAD_BODY_OVERHEAD + 1,
+                false,
+                Some("file over the limited 1024 bytes"),
+            ),
+            ("body ends well", 0, 64 << 10, false, None),
+        ];
+        let mut id = 0x6e7a_0d50u64;
+        for (form_case, form) in [("closed form", &form), ("malformed part", &malformed)] {
+            for (name, limit, tail, broken, refusal) in cases {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let mut state = volume_test_state(&tmp);
+                Arc::get_mut(&mut state).unwrap().file_size_limit_bytes = limit;
+                id += 1;
+                let mut body = form.clone();
+                body.resize(body.len() + tail, b'x');
+                let (status, text) = post_form_paced(&state, id, &body, 7 << 10, broken).await;
+                let case = format!("{form_case}, {name}: {text}");
+                match refusal {
+                    Some(refusal) => {
+                        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+                        assert!(text.contains(refusal), "{case}");
+                        assert!(stored_upload(&state, id).is_err(), "{case}");
+                    }
+                    None => {
+                        assert_eq!(status, StatusCode::CREATED, "{case}");
+                        assert_eq!(
+                            stored_upload(&state, id).as_deref(),
+                            Ok(&payload[..]),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A body past the file size limit and the allowance for multipart framing
+    /// is refused while it is read.
+    #[tokio::test]
+    async fn http_upload_over_the_body_limit_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().file_size_limit_bytes = 1024;
+        let payload = vec![3u8; 1024 + UPLOAD_BODY_OVERHEAD + 1];
+        for (id, multipart) in [(0x6e7a_0d21u64, false), (0x6e7a_0d22, true)] {
+            let body = if multipart {
+                upload_form(&payload)
+            } else {
+                payload.clone()
+            };
+            let response = post_in_pieces(&state, id, multipart, body, false, false).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "multipart {multipart}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&body).contains("file over the limited 1024 bytes"),
+                "multipart {multipart}"
+            );
+            assert!(stored_upload(&state, id).is_err(), "multipart {multipart}");
+        }
+    }
+
     /// The primary forwards the client's CRC32C so the replica checks it too.
     #[tokio::test]
     async fn http_replica_gets_the_content_crc32c() {
@@ -10812,7 +12779,7 @@ Content-Encoding: gzip\r\n\r\n"
             n.checksum = CRC::new(&n.data);
             let write = tokio::spawn({
                 let state = state.clone();
-                async move { write_upload_needle(&state, VolumeId(1), n, fsync).await }
+                async move { write_tracked_needle(&state, n, fsync, 0).await }
             });
             let deadline = Instant::now() + Duration::from_secs(10);
             while vol.pending_writes_for_test(NeedleId(id)) == 0 {
@@ -10852,6 +12819,182 @@ Content-Encoding: gzip\r\n\r\n"
         }
     }
 
+    /// An upload whose handler is dropped while it waits for an earlier write
+    /// of its id (a client that disconnected while its replicas are being
+    /// written) still lands once that write returns, inline and through the
+    /// write queue, and its tracking ends with it. The upload's charge stays
+    /// with the body until the write no longer carries it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_upload_dropped_while_waiting_for_an_earlier_write_still_lands() {
+        use crate::server::write_queue::{SyncBatchOption, WriteQueue};
+        use std::time::{Duration, Instant};
+
+        for fsync in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = volume_test_state(&tmp);
+            assert!(
+                state
+                    .write_queue
+                    .set(WriteQueue::new(
+                        state.clone(),
+                        128,
+                        SyncBatchOption::default()
+                    ))
+                    .is_ok()
+            );
+            let vol = state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1;
+            let id = NeedleId(0x6e7a_0d01);
+            let mut n = Needle {
+                id,
+                cookie: Cookie(TEST_COOKIE),
+                data: b"after the drop".to_vec(),
+                data_size: 14,
+                ..Needle::default()
+            };
+            n.checksum = CRC::new(&n.data);
+            let earlier = vol.track_pending_write(&n);
+
+            let write = tokio::spawn({
+                let state = state.clone();
+                async move { write_tracked_needle(&state, n, fsync, 14).await }
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while vol.pending_writes_for_test(id) < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "fsync={fsync}: the write never registered"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                !write.is_finished(),
+                "fsync={fsync}: the write did not wait"
+            );
+            write.abort();
+            assert!(write.await.unwrap_err().is_cancelled());
+            assert_eq!(
+                state.inflight_upload_bytes.load(Ordering::Relaxed),
+                14,
+                "fsync={fsync}: the charge left with the handler, not the body"
+            );
+            drop(earlier);
+
+            loop {
+                let mut got = Needle {
+                    id,
+                    ..Needle::default()
+                };
+                let read = vol.read_needle(&mut got);
+                if read.is_ok()
+                    && vol.pending_writes_for_test(id) == 0
+                    && state.inflight_upload_bytes.load(Ordering::Relaxed) == 0
+                {
+                    assert_eq!(got.data, b"after the drop", "fsync={fsync}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "fsync={fsync}: the dropped upload never landed: {read:?}, {} pending, {} charged",
+                    vol.pending_writes_for_test(id),
+                    state.inflight_upload_bytes.load(Ordering::Relaxed)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    /// An upload enters the volume when it is handed to its write, not when
+    /// the task carrying the write first runs: a write of the same id that
+    /// enters after the hand-off waits for the upload, inline and through
+    /// the write queue.
+    #[tokio::test]
+    async fn test_upload_enters_when_handed_to_its_write() {
+        use crate::server::write_queue::{SyncBatchOption, WriteQueue};
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        for fsync in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = volume_test_state(&tmp);
+            assert!(
+                state
+                    .write_queue
+                    .set(WriteQueue::new(
+                        state.clone(),
+                        128,
+                        SyncBatchOption::default()
+                    ))
+                    .is_ok()
+            );
+            let vol = state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1;
+            let needle = |data: &[u8]| {
+                let mut n = Needle {
+                    id: NeedleId(0x6e7a_0d02),
+                    cookie: Cookie(TEST_COOKIE),
+                    data: data.to_vec(),
+                    data_size: data.len() as u32,
+                    ..Needle::default()
+                };
+                n.checksum = CRC::new(&n.data);
+                n
+            };
+            let earlier = vol.track_pending_write(&needle(b"earlier"));
+            let upload = needle(b"the upload");
+            let incoming = vol.track_incoming_write(&upload);
+            let charge = Arc::new(UploadCharge {
+                state: state.clone(),
+                bytes: 0,
+            });
+            // Handed off but not run: this test's runtime has one thread, and
+            // nothing has yielded to the task carrying the write yet.
+            let mut write = Box::pin(write_upload_needle(
+                &state,
+                VolumeId(1),
+                upload,
+                fsync,
+                Some(incoming),
+                charge,
+            ));
+            assert!(
+                write
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            let mut later = vol.track_pending_write(&needle(b"later"));
+            drop(earlier);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                later.wait_for_earlier_writes(),
+            )
+            .await
+            .unwrap();
+            let mut got = Needle {
+                id: NeedleId(0x6e7a_0d02),
+                ..Needle::default()
+            };
+            assert!(
+                vol.read_needle(&mut got).is_ok(),
+                "fsync={fsync}: the later write did not wait for the upload"
+            );
+            assert_eq!(got.data, b"the upload", "fsync={fsync}");
+            assert!(write.await.unwrap().is_ok(), "fsync={fsync}");
+        }
+    }
+
     /// Issue #801: an fsync upload takes the per-volume worker so its sync is
     /// shared across the batch (Go's `writeNeedle2` split); a non-fsync write,
     /// or an fsync write landing while the server is stopping, takes the
@@ -10884,20 +13027,20 @@ Content-Encoding: gzip\r\n\r\n"
             n
         };
 
-        write_upload_needle(&state, VolumeId(1), needle(0x6e7a_0b01), true)
+        write_tracked_needle(&state, needle(0x6e7a_0b01), true, 0)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(queue.submits_for_test(), 1);
 
-        write_upload_needle(&state, VolumeId(1), needle(0x6e7a_0b02), false)
+        write_tracked_needle(&state, needle(0x6e7a_0b02), false, 0)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(queue.submits_for_test(), 1);
 
         *state.is_stopping.write().unwrap() = true;
-        write_upload_needle(&state, VolumeId(1), needle(0x6e7a_0b03), true)
+        write_tracked_needle(&state, needle(0x6e7a_0b03), true, 0)
             .await
             .unwrap()
             .unwrap();

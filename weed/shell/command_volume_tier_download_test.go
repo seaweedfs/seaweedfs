@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -10,8 +11,11 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -188,6 +192,7 @@ func newTierDownloadCluster(t *testing.T, states ...string) *tierDownloadCluster
 		volume_server_pb.RegisterVolumeServerServer(srv, &tierDownloadTestServer{cluster: c, addr: addr})
 		go srv.Serve(lis)
 		t.Cleanup(srv.Stop)
+		pb.InvalidateGrpcConnection(lis.Addr().String())
 		c.servers = append(c.servers, addr)
 		c.ports[addr] = port
 		c.replicas[addr] = state
@@ -427,4 +432,63 @@ func TestTierDownloadReportsSourceRestoreFailure(t *testing.T) {
 		t.Fatalf("tier download should report the failed source restore, got %v", err)
 	}
 	c.assertAllLocal(t)
+}
+
+type remountTestServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	unmountErr, mountErr error
+	mounted              bool
+}
+
+func (s *remountTestServer) VolumeUnmount(context.Context, *volume_server_pb.VolumeUnmountRequest) (*volume_server_pb.VolumeUnmountResponse, error) {
+	s.mounted = false
+	return &volume_server_pb.VolumeUnmountResponse{}, s.unmountErr
+}
+
+func (s *remountTestServer) VolumeMount(context.Context, *volume_server_pb.VolumeMountRequest) (*volume_server_pb.VolumeMountResponse, error) {
+	s.mounted = s.mountErr == nil
+	return &volume_server_pb.VolumeMountResponse{}, s.mountErr
+}
+
+func TestTierDownloadFailsWhenTheVolumeServerIsUnreachable(t *testing.T) {
+	// a server that hangs up before the gRPC handshake, on a port nobody else can take
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer lis.Close()
+	go func() {
+		for {
+			conn, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	port := lis.Addr().(*net.TCPAddr).Port
+
+	dial := grpc.WithTransportCredentials(insecure.NewCredentials())
+	err = downloadDatFromRemoteTier(dial, io.Discard, needle.VolumeId(7), "c", pb.NewServerAddress("127.0.0.1", port, port), false, 0)
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("want the call's Unavailable error, got %v", err)
+	}
+}
+
+func TestRemountVolumeDoesNotLeaveItUnmountedSilently(t *testing.T) {
+	remount := func(server *remountTestServer) error {
+		node := startConfigureReplicationTestVolumeServer(t, server, 7)
+		env, _ := configureReplicationTestEnv(node)
+		return operation.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(node), env.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+			return remountVolume(client, 7)
+		})
+	}
+
+	lostReply := &remountTestServer{unmountErr: errors.New("reply lost")}
+	if err := remount(lostReply); err == nil || !lostReply.mounted {
+		t.Errorf("unmount reply lost: err %v, mounted %v", err, lostReply.mounted)
+	}
+	if err := remount(&remountTestServer{mountErr: errors.New("disk error")}); err == nil || !strings.Contains(err.Error(), "volume.mount") {
+		t.Errorf("mount failed: want the recovery command, got %v", err)
+	}
 }

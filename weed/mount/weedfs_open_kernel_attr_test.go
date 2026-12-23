@@ -906,6 +906,211 @@ func TestOpenWhileNotifyIsOnItsWay(t *testing.T) {
 	})
 }
 
+// lookup answers a LOOKUP of the file, an attribute reply for its node id that
+// takes a lookup reference.
+func (k *kernelAttrTest) lookup() {
+	k.t.Helper()
+	out := &fuse.EntryOut{}
+	if status := k.wfs.Lookup(nil, &fuse.InHeader{NodeId: k.dirInode}, "file", out); status != fuse.OK {
+		k.t.Fatalf("Lookup: %v", status)
+	}
+	if out.NodeId != k.inode {
+		k.t.Fatalf("lookup reply node %d, want %d", out.NodeId, k.inode)
+	}
+}
+
+// readDirPlus answers a READDIRPLUS of the directory, an attribute reply for
+// the node id of each entry.
+func (k *kernelAttrTest) readDirPlus() {
+	k.t.Helper()
+	if k.wfs.dhMap == nil {
+		k.wfs.dhMap = NewDirectoryHandleToInode()
+	}
+	dhid, _ := k.wfs.AcquireDirectoryHandle()
+	defer k.wfs.ReleaseDirectoryHandle(dhid)
+	sink := &plusSink{}
+	if status := k.wfs.doReadDirectory(context.Background(), &fuse.ReadIn{
+		InHeader: fuse.InHeader{NodeId: k.dirInode},
+		Fh:       uint64(dhid),
+		Size:     1 << 20,
+	}, sink, true); status != fuse.OK {
+		k.t.Fatalf("readdirplus: %v", status)
+	}
+	// "." and "..", then the file.
+	if len(sink.inodes) != 3 || sink.inodes[2] != k.inode {
+		k.t.Fatalf("readdirplus entries %v, want the file's node id %d last of three", sink.inodes, k.inode)
+	}
+}
+
+func (k *kernelAttrTest) recorded() bool {
+	k.wfs.openMtimeMu.Lock()
+	defer k.wfs.openMtimeMu.Unlock()
+	return k.wfs.kernelAttrRecordOf(k.inode) != nil
+}
+
+// A reply that names a node id the kernel does not have yet creates the inode
+// when it arrives, with the attributes it carries. A notify sent before that
+// finds no inode and drops nothing: the kernel goes on to trust the reply, so
+// the next open has to send the notify again.
+func TestNotifyBeforeKernelHasInode(t *testing.T) {
+	const peer = 2
+	// pending leaves an attribute reply recorded and a peer's change notified
+	// to a kernel that has no such inode.
+	pending := func(t *testing.T) *kernelAttrTest {
+		k := newKernelAttrTest(t)
+		k.store(100, 1000, 0)
+		k.lookup()
+		k.notifyStatus = fuse.ENOENT
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		k.wantAttrNotify("peer event")
+		k.notifyStatus = fuse.OK
+		return k
+	}
+	for _, tc := range []struct {
+		name  string
+		reply func(k *kernelAttrTest)
+		event func() *filer_pb.SubscribeMetadataResponse
+	}{
+		{name: "lookup then update", reply: (*kernelAttrTest).lookup},
+		{name: "readdirplus then update", reply: (*kernelAttrTest).readDirPlus},
+		// A writer that replaces the file: the event names the tmp file it
+		// renamed over it, which this mount never looked up.
+		{name: "lookup then rename over it", reply: (*kernelAttrTest).lookup, event: func() *filer_pb.SubscribeMetadataResponse {
+			event := kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer)
+			event.EventNotification.OldEntry = &filer_pb.Entry{Name: "file.tmp"}
+			return event
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := newKernelAttrTest(t)
+			k.store(100, 1000, 0)
+			tc.reply(k)
+			k.wantNoNotify("attribute reply")
+
+			event := kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer)
+			if tc.event != nil {
+				event = tc.event()
+			}
+			k.notifyStatus = fuse.ENOENT
+			k.apply(event)
+			k.wantAttrNotify("peer event")
+
+			// The reply has arrived: the kernel sends OPEN for the inode it made.
+			k.notifyStatus = fuse.OK
+			k.open(syscall.O_RDONLY)
+			k.wantAttrNotify("open after a notify the kernel had no inode for")
+			k.open(syscall.O_RDONLY)
+			k.wantNoNotify("open after the notify reached the inode")
+		})
+	}
+	t.Run("next peer event", func(t *testing.T) {
+		k := pending(t)
+		k.apply(kernelAttrTestEvent(300, 1002, time.Now().UnixNano(), peer))
+		k.wantAttrNotify("peer event after a notify the kernel had no inode for")
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("open after the notify reached the inode")
+	})
+	t.Run("still no inode", func(t *testing.T) {
+		k := pending(t)
+		k.notifyStatus = fuse.ENOENT
+		k.apply(kernelAttrTestEvent(300, 1002, time.Now().UnixNano(), peer))
+		k.wantAttrNotify("second peer event")
+		k.notifyStatus = fuse.OK
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open after two notifies the kernel had no inode for")
+	})
+	// The kernel keeps the reply it applies first and drops one it asked for
+	// before that: the first reply may still be the one it trusts.
+	t.Run("differing reply", func(t *testing.T) {
+		for name, reply := range map[string]func(k *kernelAttrTest){
+			"after the notify":  func(k *kernelAttrTest) { k.readDirPlus() },
+			"during the notify": func(k *kernelAttrTest) {},
+		} {
+			t.Run(name, func(t *testing.T) {
+				k := newKernelAttrTest(t)
+				k.store(100, 1000, 0)
+				k.lookup()
+				// Refreshed from here, not by an event: the reply during the
+				// notify is then built on the test's goroutine, and in the
+				// file's notify, not in the one for the directory's listing.
+				k.store(200, 1001, 0)
+				if name == "during the notify" {
+					k.duringNotify = k.readDirPlus
+				}
+				k.notifyStatus = fuse.ENOENT
+				k.wfs.refreshKernelAttr(k.inode, kernelAttr{size: 200, mtime: 1001})
+				k.wantAttrNotify("change of the file")
+				k.notifyStatus = fuse.OK
+				reply(k)
+				k.open(syscall.O_RDONLY)
+				k.wantAttrNotify("open after a second reply that matches the entry")
+				k.open(syscall.O_RDONLY)
+				k.wantNoNotify("open after the notify reached the inode")
+			})
+		}
+	})
+	t.Run("attribute reply after the notify reached the inode", func(t *testing.T) {
+		k := pending(t)
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open after a notify the kernel had no inode for")
+		if attr := k.getAttr(); attr.Size != 200 {
+			t.Fatalf("attribute reply size %d, want 200", attr.Size)
+		}
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("open after the reply that followed the notify")
+	})
+	t.Run("expires", func(t *testing.T) {
+		k := pending(t)
+		k.advance(time.Second + kernelAttrMargin)
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open at the end of the time the kernel trusts the reply")
+
+		k = pending(t)
+		k.expire()
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("open after the kernel stopped trusting the reply")
+		if k.recorded() {
+			t.Fatal("the expired record stayed")
+		}
+	})
+	t.Run("forgotten", func(t *testing.T) {
+		k := pending(t)
+		if !k.recorded() {
+			t.Fatal("no record after a notify the kernel had no inode for")
+		}
+		k.wfs.Forget(k.inode, 2) // the lookup of the setup and the one of pending
+		if k.recorded() {
+			t.Fatal("record survived the forget of its node id")
+		}
+	})
+	t.Run("evicted", func(t *testing.T) {
+		k := pending(t)
+		k.advance(time.Millisecond)
+		next := k.fillKernelAttrs()
+		k.wfs.noteKernelAttr(next, kernelAttrTestReply)
+		if count := k.kernelAttrCount(); count != kernelAttrsMaxSize {
+			t.Fatalf("record holds %d entries, want %d", count, kernelAttrsMaxSize)
+		}
+		if k.recorded() {
+			t.Fatal("the oldest record was not the one evicted")
+		}
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open after the eviction of the record")
+	})
+	// A kernel without the notify keeps nothing to try again for.
+	t.Run("no notify support", func(t *testing.T) {
+		k := newKernelAttrTest(t)
+		k.store(100, 1000, 0)
+		k.lookup()
+		k.notifyStatus = fuse.ENOSYS
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		k.wantAttrNotify("peer event")
+		if k.recorded() {
+			t.Fatal("record kept for a kernel that takes no notify")
+		}
+	})
+}
+
 // A handler sends the notify before its reply, while the kernel waits for the
 // reply: only where the kernel was shown to take no lock that open holds.
 func TestOpenMayNotifyKernelOnLinuxOnly(t *testing.T) {

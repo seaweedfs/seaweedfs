@@ -733,7 +733,7 @@ func (p *LocalKMSProvider) encryptionContextMatches(ctx1, ctx2 map[string]string
 		return false
 	}
 	for k, v := range ctx1 {
-		if ctx2[k] != v {
+		if v2, ok := ctx2[k]; !ok || v2 != v {
 			return false
 		}
 	}

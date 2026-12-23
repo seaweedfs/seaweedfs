@@ -5,6 +5,7 @@ on:
     paths:
       - 'weed/kms/**'
       - 'weed/s3api/s3_sse_*.go'
+      - 'weed/s3api/s3_sse/**'
       - 'weed/s3api/s3api_object_handlers.go'
       - 'weed/s3api/s3api_object_handlers_put.go'
       - 'test/kms/**'
@@ -14,6 +15,7 @@ on:
     paths:
       - 'weed/kms/**'
       - 'weed/s3api/s3_sse_*.go'
+      - 'weed/s3api/s3_sse/**'
       - 'weed/s3api/s3api_object_handlers.go'
       - 'weed/s3api/s3api_object_handlers_put.go'
       - 'test/kms/**'

@@ -151,6 +151,70 @@ func TestLinkReportsKernelNodeIdWhenEntryHasPersistedInode(t *testing.T) {
 	}
 }
 
+// link(2) changes the file's ctime and leaves its mtime alone. All names share
+// the entry, so an mtime set by the link shows on every name of the file.
+func TestLinkKeepsMtime(t *testing.T) {
+	wfs, server := newCreateTestWFS(t)
+
+	// linkTestSource stores the source with mtime 1 and no ctime
+	sourcePath, sourceInode := linkTestSource(t, wfs, "dated.txt", 0)
+
+	var mu sync.Mutex
+	var updates []*filer_pb.Entry
+	server.updateEntry = func(req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		updates = append(updates, proto.Clone(req.GetEntry()).(*filer_pb.Entry))
+		return &filer_pb.UpdateEntryResponse{}, nil
+	}
+	checkTimes := func(what string, attr *filer_pb.FuseAttributes) {
+		t.Helper()
+		if attr.GetMtime() != 1 || attr.GetMtimeNs() != 0 {
+			t.Errorf("%s has mtime %d.%09d, want the file's 1.000000000", what, attr.GetMtime(), attr.GetMtimeNs())
+		}
+		if attr.GetCtime() <= 1 {
+			t.Errorf("%s has ctime %d, want the time of the link", what, attr.GetCtime())
+		}
+	}
+
+	// the first link gives the file a link id, the second goes through the
+	// update of a file that has one
+	for i, name := range []string{"link-1.txt", "link-2.txt"} {
+		out := doLink(t, wfs, sourceInode, name)
+		if out.Attr.Mtime != 1 || out.Attr.Mtimensec != 0 {
+			t.Errorf("Link %s replied with mtime %d.%09d, want the file's 1.000000000", name, out.Attr.Mtime, out.Attr.Mtimensec)
+		}
+		if out.Attr.Ctime <= 1 {
+			t.Errorf("Link %s replied with ctime %d, want the time of the link", name, out.Attr.Ctime)
+		}
+
+		mu.Lock()
+		if len(updates) != i+1 {
+			mu.Unlock()
+			t.Fatalf("the source was updated %d times after link %d", len(updates), i+1)
+		}
+		checkTimes("the source's update for "+name, updates[i].GetAttributes())
+		mu.Unlock()
+		server.mu.Lock()
+		created := server.lastEntry
+		server.mu.Unlock()
+		if created.GetName() != name {
+			t.Fatalf("the filer last stored %q, want %s", created.GetName(), name)
+		}
+		checkTimes(name, created.GetAttributes())
+
+		for _, p := range []util.FullPath{sourcePath, util.FullPath("/").Child(name)} {
+			cached := cachedLink(t, wfs, p)
+			if !cached.Attr.Mtime.Equal(time.Unix(1, 0)) {
+				t.Errorf("%s is cached with mtime %v after %s, want %v", p, cached.Attr.Mtime, name, time.Unix(1, 0))
+			}
+			if !cached.Attr.Ctime.After(time.Unix(1, 0)) {
+				t.Errorf("%s is cached with ctime %v after %s, want the time of the link", p, cached.Attr.Ctime, name)
+			}
+		}
+	}
+}
+
 // cachedLink returns what the mount would serve for path out of its own meta
 // cache, which is what a stat on that name reads before the kernel's attr
 // cache expires.
@@ -337,6 +401,86 @@ func TestSyncHardLinkSiblingFetchFailureKeepsVersion(t *testing.T) {
 	}
 }
 
+// The cache can move on while the lookup of a sibling fails, which takes seconds
+// of retries when the filer is away. The fallback then changes the link count
+// and ctime alone, and only where nothing newer than the mutation is cached.
+func TestSyncHardLinkSiblingFetchFailureKeepsNewerState(t *testing.T) {
+	type state struct {
+		size  uint64
+		links int32
+		ctime int64
+	}
+	hardLinkId := filer.HardLinkId([]byte{9, 9, 9, 9})
+	file := func(id filer.HardLinkId, s state) *filer_pb.Entry {
+		return &filer_pb.Entry{
+			Name:            "sib.txt",
+			HardLinkId:      id,
+			HardLinkCounter: s.links,
+			Attributes:      &filer_pb.FuseAttributes{Crtime: 1, Mtime: 5, Ctime: s.ctime, FileMode: 0o644, FileSize: s.size, Uid: 99, Gid: 100},
+		}
+	}
+	before := file(hardLinkId, state{12, 2, 1})
+
+	// The mutation leaves 4 links and ctime 8.
+	for name, tc := range map[string]struct {
+		mutatedAt int64 // zero when unknown
+		eventAt   int64 // zero when the lookup runs out of time instead
+		event     *filer_pb.Entry
+		want      state
+	}{
+		"written before the mutation": {9000, 8000, file(hardLinkId, state{99, 2, 6}), state{99, 4, 8}},
+		"linked again after it":       {9000, 9500, file(hardLinkId, state{99, 5, 9}), state{99, 5, 9}},
+		"written at an unknown time":  {0, 9500, file(hardLinkId, state{99, 2, 9}), state{99, 4, 9}},
+		"replaced by another file":    {9000, 9500, file(nil, state{99, 0, 6}), state{99, 0, 6}},
+		"removed":                     {9000, 9500, nil, state{}},
+		"lookup out of time":          {9000, 0, nil, state{12, 4, 8}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, server := newCreateTestWFS(t)
+			wfs.metaCache.SetDropListingFn(wfs.inodeToPath.InvalidateChildrenCache)
+			saved := metadataFlushTimeout
+			metadataFlushTimeout = 300 * time.Millisecond
+			t.Cleanup(func() { metadataFlushTimeout = saved })
+
+			ctx := context.Background()
+			if err := wfs.metaCache.InsertEntry(ctx, filer.FromPbEntry("/", before), 7000); err != nil {
+				t.Fatalf("seed sibling: %v", err)
+			}
+			inode := wfs.inodeToPath.Lookup("/sib.txt", 1, false, false, 77, true)
+			testDone := make(chan struct{})
+			t.Cleanup(func() { close(testDone) })
+			server.lookupEntry = func(*filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+				if tc.eventAt == 0 {
+					<-testDone
+				} else if err := wfs.metaCache.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+					Directory:         "/",
+					TsNs:              tc.eventAt,
+					EventNotification: &filer_pb.EventNotification{OldEntry: before, NewEntry: tc.event},
+				}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+					t.Errorf("apply the event: %v", err)
+				}
+				return nil, status.Error(codes.Internal, "store failed")
+			}
+
+			wfs.syncHardLinkSiblings(ctx, inode, file(hardLinkId, state{0, 4, 8}), tc.mutatedAt)
+
+			cached, _, err := wfs.metaCache.FindEntry(ctx, "/sib.txt")
+			if tc.want == (state{}) {
+				if err != filer_pb.ErrNotFound {
+					t.Errorf("the removed name is %+v (%v)", cached, err)
+				}
+			} else if err != nil {
+				t.Errorf("find the sibling: %v", err)
+			} else if got := (state{cached.FileSize, cached.HardLinkCounter, cached.Attr.Ctime.Unix()}); got != tc.want {
+				t.Errorf("the sibling is %+v, want %+v", got, tc.want)
+			}
+			if !wfs.inodeToPath.IsChildrenCached("/") {
+				t.Error("the listing of its directory was dropped")
+			}
+		})
+	}
+}
+
 // Two mounts link a file that has one name at the same moment. Each gives the
 // file a link id of its own, and the filer refuses the second: the file has
 // the first one's by then. The mount reads the entry again and makes its name
@@ -408,9 +552,16 @@ func testFirstLinkTakesTheLinkId(t *testing.T, wfs *WFS, server *createEntryTest
 	if updates[1].GetAttributes().GetFileMode() != 0o600 || len(updates[1].GetChunks()) != 1 || string(updates[1].GetContent()) != "inline" {
 		t.Fatalf("second update carried mode %o, %d chunks and content %q, want the stored 600, 1 and \"inline\"", updates[1].GetAttributes().GetFileMode(), len(updates[1].GetChunks()), updates[1].GetContent())
 	}
+	// the link moves the stored ctime and keeps the stored mtime
+	if a := updates[1].GetAttributes(); a.GetMtime() != 1 || a.GetMtimeNs() != 0 || a.GetCtime() <= 1 {
+		t.Fatalf("second update carried mtime %d.%09d and ctime %d, want the stored mtime 1 and the time of the link", a.GetMtime(), a.GetMtimeNs(), a.GetCtime())
+	}
 	server.mu.Lock()
 	created := server.lastEntry
 	server.mu.Unlock()
+	if a := created.GetAttributes(); a.GetMtime() != 1 || a.GetMtimeNs() != 0 || a.GetCtime() <= 1 {
+		t.Fatalf("new name has mtime %d.%09d and ctime %d, want the stored mtime 1 and the time of the link", a.GetMtime(), a.GetMtimeNs(), a.GetCtime())
+	}
 	if created.GetName() != "mine.txt" || !bytes.Equal(created.GetHardLinkId(), theirs) {
 		t.Fatalf("new name %q was made under link id %x, want %x", created.GetName(), created.GetHardLinkId(), theirs)
 	}

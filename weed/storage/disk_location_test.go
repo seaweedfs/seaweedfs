@@ -108,9 +108,6 @@ func TestResolveVolumeIDs(t *testing.T) {
 // The threshold a disk is probed against is picked from that disk's own type,
 // so a server mixing media holds each of them to its own latency.
 func TestCheckDiskSpaceProbesWithTheDiskTypeThreshold(t *testing.T) {
-	original := newDiskStatus
-	defer func() { newDiskStatus = original }()
-
 	config := stats.DiskIOProbeConfig{
 		SlowLatency: 500 * time.Millisecond,
 		SlowLatencyByDiskType: map[string]time.Duration{
@@ -128,12 +125,11 @@ func TestCheckDiskSpaceProbesWithTheDiskTypeThreshold(t *testing.T) {
 		"nvme-gen5": 500 * time.Millisecond,
 	} {
 		var probed time.Duration
-		newDiskStatus = func(path string, probeConfig stats.DiskIOProbeConfig) *volume_server_pb.DiskStatus {
+		location := &DiskLocation{Directory: t.TempDir(), DiskType: types.ToDiskType(diskType)}
+		location.newDiskStatus = func(path string, probeConfig stats.DiskIOProbeConfig) *volume_server_pb.DiskStatus {
 			probed = probeConfig.SlowLatency
 			return &volume_server_pb.DiskStatus{Dir: path}
 		}
-
-		location := &DiskLocation{Directory: t.TempDir(), DiskType: types.ToDiskType(diskType)}
 		location.CheckDiskSpace(config)
 
 		if probed != want {

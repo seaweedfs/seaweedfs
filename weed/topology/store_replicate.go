@@ -20,7 +20,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/buffer_pool"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"google.golang.org/grpc"
 )
@@ -57,6 +56,12 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 		return
 	}
 
+	if !storage.BindPendingWrite(ctx, vol, n) {
+		err = fmt.Errorf("volume %d was mounted or unmounted during the write", volumeId)
+		glog.V(0).Infoln(err)
+		return
+	}
+
 	// read fsync value
 	fsync := false
 	if r.FormValue("fsync") == "true" {
@@ -75,10 +80,15 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 	// A local volume that already refuses writes would fail the local leg while
 	// the replicas, running concurrently, kept a needle nothing references. Refuse
 	// before the fan-out starts. A replicate request is the primary's forward and
-	// goes on to the write, which refuses the same way.
+	// goes on to the write, which refuses the same way. A write whose needle was
+	// deleted while its body came in is refused here for the same reason.
 	if vol != nil && r.FormValue("type") != "replicate" {
 		start := time.Now()
-		if refusal := vol.CheckWritable(); refusal != nil {
+		refusal := vol.CheckWritable()
+		if refusal == nil {
+			refusal = vol.CheckCancelledWrite(n)
+		}
+		if refusal != nil {
 			// Counted like the local write it replaces, which observed the
 			// refusal in the request histogram and the error counter.
 			stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToLocalDisk).Observe(time.Since(start).Seconds())
@@ -133,6 +143,9 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 	var localIsUnchanged bool
 
 	if vol != nil {
+		// Stands until the write returns: a panic in it still runs wg.Done, and
+		// the answer can go out before the process dies.
+		localErr = errors.New("local write did not finish")
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -141,7 +154,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 			inFlightGauge.Inc()
 			defer inFlightGauge.Dec()
 
-			localIsUnchanged, localErr = s.WriteVolumeNeedle(volumeId, n, true, fsync)
+			localIsUnchanged, localErr = s.WriteNeedle(vol, n, true, fsync)
 			stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToLocalDisk).Observe(time.Since(start).Seconds())
 			if localErr != nil {
 				stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorWriteToLocalDisk).Inc()
@@ -160,7 +173,10 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 			inFlightGauge.Inc()
 			defer inFlightGauge.Dec()
 
+			var forwards sync.WaitGroup
+			forwards.Add(replicaCount)
 			remoteErr = DistributedOperation(ctx, remoteLocations, func(ctx context.Context, location operation.Location) error {
+				defer forwards.Done()
 				u := url.URL{
 					Scheme: "http",
 					Host:   location.Url,
@@ -181,9 +197,6 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 				}
 				u.RawQuery = q.Encode()
 
-				bytesBuffer := buffer_pool.SyncPoolGetBuffer()
-				defer buffer_pool.SyncPoolPutBuffer(bytesBuffer)
-
 				var jwt security.EncodedJwt
 				if replicaJwt != nil {
 					jwt = replicaJwt()
@@ -201,7 +214,6 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 					Jwt:               jwt,
 					Md5:               contentMd5,
 					ContentCrc32c:     contentCrc32c,
-					BytesBuffer:       bytesBuffer,
 					MaxAttempts:       1, // fail fast on a dead replica; the client write retries
 				}
 
@@ -216,6 +228,10 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 				}
 				return uploadErr
 			})
+			// The first failure cancels the other forwards without waiting for
+			// them, and each sends n.Data, which the caller reuses after the
+			// write, until it returns.
+			forwards.Wait()
 			stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToReplicas).Observe(time.Since(start).Seconds())
 			if remoteErr != nil {
 				stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorWriteToReplicas).Inc()

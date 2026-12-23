@@ -1,0 +1,76 @@
+name: "docker: FIPS image check"
+
+on:
+  pull_request:
+    paths:
+      - 'docker/Dockerfile.fips'
+      - 'docker/aws-lc-rust-bindings.sh'
+      - 'docker/entrypoint.sh'
+      - '.github/workflows/container_fips_check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Dockerfile.fips clones the commit it builds, so it must be in this repository.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af --volumes
+
+      - name: Build
+        run: |
+          docker build -f docker/Dockerfile.fips \
+            --build-arg BRANCH=${{ github.event.pull_request.head.sha || github.sha }} \
+            -t seaweedfs:fips docker
+
+      - name: Go runs on the Go Cryptographic Module in strict mode
+        run: |
+          docker run --rm seaweedfs:fips version
+          docker run -d --name mini -p 9333:9333 -e WEED_FIPS_MODE=strict seaweedfs:fips mini -dir=/data
+          for i in $(seq 1 60); do
+            curl -fsS http://localhost:9333/cluster/status && break
+            sleep 2
+          done
+          docker logs mini 2>&1 | tail -20
+          curl -fsS http://localhost:9333/cluster/status
+
+      - name: Rust binaries serve in strict mode on the validated module
+        run: |
+          rust() {
+            docker run -d --name "$1" --network container:mini \
+              -e WEED_FIPS_MODE=strict -e RUST_LOG=info seaweedfs:fips "${@:2}"
+          }
+          ready() {
+            for i in $(seq 1 60); do "$@" > /dev/null 2>&1 && return 0; sleep 2; done
+            return 1
+          }
+          rust vol volume-rust --port 8180 --port.grpc 18180 --ip.bind 0.0.0.0 --mserver localhost:9333
+          rust worker worker-rust --id fips-check --metrics-port 9327
+          rust vector vector --masters localhost:9333 --listen 127.0.0.1:8190
+          status=0
+          ready docker exec mini curl -fsS localhost:8180/status || { echo "volume-rust is not serving" >&2; status=1; }
+          ready docker exec mini curl -fsS localhost:9327/ready || { echo "worker-rust is not ready" >&2; status=1; }
+          ready sh -c 'docker logs vector 2>&1 | grep -q "serving gRPC"' || { echo "vector is not serving" >&2; status=1; }
+          for c in vol worker vector; do
+            docker logs "$c" > "$c.log" 2>&1
+            cat "$c.log"
+            grep -q "the cryptographic module is AWS-LC FIPS" "$c.log" || { echo "$c does not report the AWS-LC FIPS module" >&2; status=1; }
+          done
+          exit $status

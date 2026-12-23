@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	nethttp "net/http"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -64,7 +65,7 @@ func init() {
 	filerBackupOptions.doDeleteFiles = cmdFilerBackup.Flag.Bool("doDeleteFiles", false, "delete files on the destination")
 	filerBackupOptions.debug = cmdFilerBackup.Flag.Bool("debug", false, "debug mode to print out received files")
 	filerBackupOptions.timeAgo = cmdFilerBackup.Flag.Duration("timeAgo", 0, "start time before now. \"300ms\", \"1.5h\" or \"2h45m\". Valid time units are \"ns\", \"us\" (or \"µs\"), \"ms\", \"s\", \"m\", \"h\"")
-	filerBackupOptions.retentionDays = cmdFilerBackup.Flag.Int("retentionDays", 0, "incremental backup retention days")
+	filerBackupOptions.retentionDays = cmdFilerBackup.Flag.Int("retentionDays", 0, "incremental backup retention days (local and filer sinks only)")
 	filerBackupOptions.disableErrorRetry = cmdFilerBackup.Flag.Bool("disableErrorRetry", false, "disables errors retry, only logs will print")
 	filerBackupOptions.ignore404Error = cmdFilerBackup.Flag.Bool("ignore404Error", true, "ignore 404 errors from filer")
 	filerBackupOptions.initialSnapshot = cmdFilerBackup.Flag.Bool("initialSnapshot", false, "before subscribing to metadata updates, walk the live filer tree under -filerPath and seed the destination, then subscribe from the walk-start timestamp so concurrent changes are still captured. Runs on every start when -timeAgo is 0 and overwrites the saved checkpoint, so it also re-seeds a reinitialized destination. Remove it once the backup is caught up, otherwise it re-walks the whole tree on each restart. A fresh sync with no checkpoint walks the tree without this flag.")
@@ -445,14 +446,18 @@ func isIgnorable404(err error) bool {
 	if errors.Is(err, http.ErrNotFound) {
 		return true
 	}
-	return strings.Contains(err.Error(), ignorable404ErrString)
+	// Local filesystem errors include user-controlled paths. A name can
+	// contain the same text as an unwrapped source status or lookup error.
+	var pathErr *os.PathError
+	return !errors.As(err, &pathErr) && strings.Contains(err.Error(), ignorable404ErrString)
 }
 
 // isSourceLookupError reports whether err is a source volume-lookup failure.
 // The same strings cover a transient race and a permanently gone volume, so
 // the caller must consult the live source to pick skip or retry.
 func isSourceLookupError(err error) bool {
-	if err == nil {
+	var pathErr *os.PathError
+	if err == nil || errors.As(err, &pathErr) {
 		return false
 	}
 	errStr := err.Error()

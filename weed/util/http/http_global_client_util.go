@@ -122,14 +122,10 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 	maybeAddAuth(request, jwt)
 	request.Header.Add("Accept-Encoding", "gzip")
 
-	response, err := GetGlobalHttpClient().Do(request)
+	response, err := DoRecordingReachability(request)
 	if err != nil {
-		if ctx.Err() == nil {
-			recordUnreachable(request.URL.Host, err)
-		}
 		return nil, true, err
 	}
-	recordReachable(request.URL.Host)
 	defer CloseResponse(response)
 	progress.answer()
 
@@ -434,14 +430,10 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	}
 	request_id.InjectToRequest(ctx, req)
 
-	r, err := GetGlobalHttpClient().Do(req)
+	r, err := DoRecordingReachability(req)
 	if err != nil {
-		if ctx.Err() == nil {
-			recordUnreachable(req.URL.Host, err)
-		}
 		return true, err
 	}
-	recordReachable(req.URL.Host)
 	defer CloseResponse(r)
 	progress.answer()
 	if r.StatusCode >= 400 {
@@ -597,11 +589,36 @@ type notFoundError struct{ error }
 
 func (e notFoundError) Unwrap() []error { return []error{e.error, ErrNotFound} }
 
+// ErrServiceUnavailable marks a 503: the server is up and refused the request
+// for now, as a volume server near its memory limit does.
+var ErrServiceUnavailable = fmt.Errorf("service unavailable")
+
+// refusedError is the StatusError of a 429 or 503 that also matches
+// ErrTooManyRequests or ErrServiceUnavailable, keeping the status line and the
+// server's message as its text.
+type refusedError struct {
+	error
+	refusal error
+}
+
+func (e refusedError) Unwrap() []error { return []error{e.error, e.refusal} }
+
 // StatusError adds the message a server writes into the body of a failed
 // request, such as a volume server CRC mismatch, to the status line. It waits
 // at most unwantedBodyTimeout for that message and otherwise returns the
-// status alone.
+// status alone. A 429 or 503 is marked as a refusal.
 func StatusError(fileUrl string, r *http.Response) error {
+	err := statusText(fileUrl, r)
+	switch r.StatusCode {
+	case http.StatusTooManyRequests:
+		return refusedError{err, ErrTooManyRequests}
+	case http.StatusServiceUnavailable:
+		return refusedError{err, ErrServiceUnavailable}
+	}
+	return err
+}
+
+func statusText(fileUrl string, r *http.Response) error {
 	var body []byte
 	read := func() {
 		var reader io.Reader = r.Body
@@ -893,14 +910,10 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 	maybeAddAuth(req, jwt)
 	request_id.InjectToRequest(ctx, req)
 
-	r, err := GetGlobalHttpClient().Do(req)
+	r, err := DoRecordingReachability(req)
 	if err != nil {
-		if ctx.Err() == nil {
-			recordUnreachable(req.URL.Host, err)
-		}
 		return 0, true, err
 	}
-	recordReachable(req.URL.Host)
 	defer CloseResponse(r)
 	progress.answer()
 

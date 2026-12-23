@@ -118,17 +118,18 @@ func (df *DiskFile) fallback(r *datReader, m ReadMode, reason string, err error)
 	}
 }
 
-func (df *DiskFile) readAtMode(r *datReader, p []byte, off int64) (n int, err error) {
+// readAtMode reads f, df's file or a snapshot of it, following r's mode.
+func (df *DiskFile) readAtMode(f *os.File, r *datReader, p []byte, off int64) (n int, err error) {
 	start := time.Now()
 	m := ReadMode(r.mode.Load())
 	switch m {
 	case ReadModeDontCache:
 		var unsupported bool
-		n, unsupported, err = readDontCache(df.File, p, off)
+		n, unsupported, err = readDontCache(f, p, off)
 		if unsupported {
 			df.fallback(r, m, "unsupported", err)
 			m = ReadModeBuffered
-			n, err = df.File.ReadAt(p, off)
+			n, err = f.ReadAt(p, off)
 		}
 	case ReadModeDirect:
 		var unsupported bool
@@ -136,10 +137,10 @@ func (df *DiskFile) readAtMode(r *datReader, p []byte, off int64) (n int, err er
 		if unsupported {
 			df.fallback(r, m, "unsupported", err)
 			m = ReadModeBuffered
-			n, err = df.File.ReadAt(p, off)
+			n, err = f.ReadAt(p, off)
 		}
 	default:
-		n, err = df.File.ReadAt(p, off)
+		n, err = f.ReadAt(p, off)
 	}
 	state := "writable"
 	if r.readOnly != nil && r.readOnly() {

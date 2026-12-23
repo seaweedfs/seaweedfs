@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -141,6 +142,9 @@ type PolicyContext struct {
 	TableName       string
 	TableBucketName string
 	IdentityActions []string
+	// ActionBoundary caps a restricted service account key, whatever its parent
+	// owns or is granted; empty means no cap.
+	ActionBoundary  []string
 	RequestTags     map[string]string
 	ResourceTags    map[string]string
 	TableBucketTags map[string]string
@@ -383,9 +387,23 @@ func identityPolicyDenies(operation, resourceARN string, ctx *PolicyContext) boo
 // transports carry no action list, while an identified caller always has one
 // — possibly empty — and holds the bypass only when the identity administers
 // the operation's service: a principal that merely normalizes to the admin
-// id does not bypass policy denies.
+// id does not bypass policy denies. A restricted key needs Admin itself in its
+// boundary; a service wildcard there only grants operations.
 func adminCaller(operation string, ctx *PolicyContext) bool {
-	return ctx == nil || ctx.IdentityActions == nil || hasAdminActionFor(operation, ctx.IdentityActions)
+	if ctx == nil {
+		return true
+	}
+	if len(ctx.ActionBoundary) > 0 && !slices.Contains(ctx.ActionBoundary, s3_constants.ACTION_ADMIN) {
+		return false
+	}
+	return ctx.IdentityActions == nil || hasAdminActionFor(operation, ctx.IdentityActions)
+}
+
+// withinActionBoundary reports whether the caller's ActionBoundary, read the
+// way identity actions are, covers operation.
+func withinActionBoundary(operation string, ctx *PolicyContext) bool {
+	return ctx == nil || len(ctx.ActionBoundary) == 0 ||
+		hasIdentityPermission(operation, &PolicyContext{IdentityActions: ctx.ActionBoundary, TableBucketName: ctx.TableBucketName})
 }
 
 // matchesDenyStatement reports whether the JSON policy carries a statement
@@ -425,6 +443,9 @@ func matchesDenyStatement(operation, principal, resourcePolicy, resourceARN stri
 }
 
 func checkPermission(operation, principal, owner, resourcePolicy, resourceARN string, ctx *PolicyContext) bool {
+	if !withinActionBoundary(operation, ctx) {
+		return false
+	}
 
 	// An explicit Deny in the resource policy vetoes owner and identity
 	// grants as well as allows within the same document.

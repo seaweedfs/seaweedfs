@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/server/constants"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 
@@ -54,39 +55,67 @@ func (ms *MasterServer) heartbeatResponse() *master_pb.HeartbeatResponse {
 	}
 }
 
-func (ms *MasterServer) RegisterUuids(heartbeat *master_pb.Heartbeat) (duplicated_uuids []string, err error) {
+// RegisterUuids returns the data node of heartbeat's volume server with its
+// directories recorded, or the directories another node has already loaded.
+func (ms *MasterServer) RegisterUuids(heartbeat *master_pb.Heartbeat, rack *topology.Rack) (dn *topology.DataNode, duplicated_uuids []string, err error) {
 	ms.Topo.UuidAccessLock.Lock()
 	defer ms.Topo.UuidAccessLock.Unlock()
-	key := fmt.Sprintf("%s:%d", heartbeat.Ip, heartbeat.Port)
 	if ms.Topo.UuidMap == nil {
-		ms.Topo.UuidMap = make(map[string][]string)
+		ms.Topo.UuidMap = make(map[*topology.DataNode][][]string)
 	}
+	reconnected := reconnectedNode(heartbeat, rack)
 	// find whether new uuid exists
-	for k, v := range ms.Topo.UuidMap {
-		sort.Strings(v)
+	for node, v := range ms.Topo.UuidMap {
+		if node == reconnected {
+			continue
+		}
 		for _, id := range heartbeat.LocationUuids {
-			index := sort.SearchStrings(v, id)
-			if index < len(v) && v[index] == id {
+			if slices.ContainsFunc(v, func(uuids []string) bool { return slices.Contains(uuids, id) }) {
 				duplicated_uuids = append(duplicated_uuids, id)
-				glog.Errorf("directory of %s on %s has been loaded", id, k)
+				glog.Errorf("directory of %s on %s has been loaded", id, node.Url())
 			}
 		}
 	}
 	if len(duplicated_uuids) > 0 {
-		return duplicated_uuids, errors.New("volume: Duplicated volume directories were loaded")
+		return nil, duplicated_uuids, errors.New("volume: Duplicated volume directories were loaded")
 	}
 
-	ms.Topo.UuidMap[key] = heartbeat.LocationUuids
-	glog.V(0).Infof("found new uuid:%v %v , %v", key, heartbeat.LocationUuids, ms.Topo.UuidMap)
-	return nil, nil
+	dn = rack.GetOrCreateDataNode(heartbeat.Ip, int(heartbeat.Port), int(heartbeat.GrpcPort), heartbeat.PublicUrl, heartbeat.Id, heartbeat.MaxVolumeCounts)
+	ms.Topo.UuidMap[dn] = append(ms.Topo.UuidMap[dn], heartbeat.LocationUuids)
+	glog.V(0).Infof("found new uuid:%v %v", dn.Url(), heartbeat.LocationUuids)
+	return dn, nil, nil
 }
 
-func (ms *MasterServer) UnRegisterUuids(ip string, port int) {
+// reconnectedNode returns the data node that heartbeat registers again, or nil.
+// A server restarted under another id, address, data center or rack is not one:
+// its directories stay the old node's until that node's stream ends.
+func reconnectedNode(heartbeat *master_pb.Heartbeat, rack *topology.Rack) *topology.DataNode {
+	dn := rack.FindDataNodeById(util.GetVolumeServerId(heartbeat.Id, heartbeat.Ip, int(heartbeat.Port)))
+	if dn == nil {
+		// a node still named by its address takes on the id the server now sends
+		dn = rack.FindDataNodeById(util.JoinHostPort(heartbeat.Ip, int(heartbeat.Port)))
+	}
+	if dn == nil || !dn.MatchLocation(heartbeat.Ip, int(heartbeat.Port)) {
+		return nil
+	}
+	return dn
+}
+
+// UnRegisterUuids drops the directories one stream of dn registered. Those of
+// its other streams stay.
+func (ms *MasterServer) UnRegisterUuids(dn *topology.DataNode, uuids []string) {
 	ms.Topo.UuidAccessLock.Lock()
 	defer ms.Topo.UuidAccessLock.Unlock()
-	key := fmt.Sprintf("%s:%d", ip, port)
-	delete(ms.Topo.UuidMap, key)
-	glog.V(0).Infof("remove volume server %v, online volume server: %v", key, ms.Topo.UuidMap)
+	registered := ms.Topo.UuidMap[dn]
+	if i := slices.IndexFunc(registered, func(v []string) bool { return slices.Equal(v, uuids) }); i >= 0 {
+		registered = slices.Delete(registered, i, i+1)
+	}
+	if len(registered) > 0 {
+		ms.Topo.UuidMap[dn] = registered
+		return
+	}
+	delete(ms.Topo.UuidMap, dn)
+	glog.V(0).Infof("remove volume server %v, online volume servers: %d", dn.Url(), len(ms.Topo.UuidMap))
 }
 
 // announceVolume records vid on the broadcast message. A remote-tier volume
@@ -288,14 +317,17 @@ func heartbeatReceiver(stream master_pb.Seaweed_SendHeartbeatServer, timeout tim
 
 func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServer) error {
 	var dn *topology.DataNode
+	var uuids []string // what this stream registered for dn
 	recv, stopRecv := heartbeatReceiver(stream, volumeHeartbeatTimeout)
 	defer stopRecv()
 
 	defer func() {
 		if dn != nil {
-			dn.Counter--
-			if dn.Counter > 0 {
-				glog.V(0).Infof("disconnect phantom volume server %s:%d remaining %d", dn.Ip, dn.Port, dn.Counter)
+			ms.heartbeatRegistrationLock.Lock()
+			defer ms.heartbeatRegistrationLock.Unlock()
+			ms.UnRegisterUuids(dn, uuids)
+			if remaining := dn.Counter.Add(-1); remaining > 0 {
+				glog.V(0).Infof("disconnect phantom volume server %s:%d remaining %d", dn.Ip, dn.Port, remaining)
 				return
 			}
 
@@ -305,21 +337,18 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				PublicUrl:  dn.PublicUrl,
 				GrpcPort:   uint32(dn.GrpcPort),
 			}
-			for _, v := range dn.GetVolumes() {
-				message.DeletedVids = append(message.DeletedVids, uint32(v.Id))
-			}
-			for _, s := range dn.GetEcShards() {
-				message.DeletedEcVids = append(message.DeletedEcVids, uint32(s.VolumeId))
-			}
+			volumes, ecShards := dn.GetVolumes(), dn.GetEcShards()
 
-			// if the volume server disconnects and reconnects quickly
-			//  the unregister and register can race with each other
+			// Registration shares this lock through reference acquisition, so
+			// no reconnect can reuse this node while it is being detached.
 			ms.Topo.UnRegisterDataNode(dn)
 			glog.V(0).Infof("unregister disconnected volume server %s:%d", dn.Ip, dn.Port)
-			ms.UnRegisterUuids(dn.Ip, dn.Port)
 
-			if ms.Topo.IsLeader() && (len(message.DeletedVids) > 0 || len(message.DeletedEcVids) > 0) {
-				ms.broadcastVolumeLocation(message)
+			for _, s := range ecShards {
+				message.DeletedEcVids = append(message.DeletedEcVids, uint32(s.VolumeId))
+			}
+			if ms.Topo.IsLeader() {
+				ms.broadcastNodeChanges(message, dn, volumes)
 			}
 		}
 	}()
@@ -395,7 +424,11 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 		if dn != nil {
 			reporter = dn.Url()
 		}
-		ms.Topo.ReportMaxFileKey(reporter, heartbeat.MaxFileKey)
+		// Only a volume report tells the largest needle id. A delta, an EC list
+		// or a bare address must not count as the server's first report of it.
+		if heartbeat.MaxFileKey > 0 || heartbeat.VolumeDigest != nil || len(heartbeat.Volumes) > 0 || heartbeat.HasNoVolumes {
+			ms.Topo.ReportMaxFileKey(reporter, heartbeat.MaxFileKey)
+		}
 		ms.Topo.UpAdjustMaxVolumeId(needle.VolumeId(heartbeat.MaxVolumeIdSeen))
 		// A HasNoVolumes report still carries the reporter's LastSeenTopologyId;
 		// skipping it would let an EC-only veteran's stale id miss the mismatch
@@ -411,20 +444,26 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			dcName, rackName := ms.Topo.Configuration.Locate(heartbeat.Ip, heartbeat.DataCenter, heartbeat.Rack)
 			dc := ms.Topo.GetOrCreateDataCenter(dcName)
 			rack := dc.GetOrCreateRack(rackName)
-			dn = rack.GetOrCreateDataNode(heartbeat.Ip, int(heartbeat.Port), int(heartbeat.GrpcPort), heartbeat.PublicUrl, heartbeat.Id, heartbeat.MaxVolumeCounts)
-			glog.V(0).Infof("added volume server %d: %v (id=%s, ip=%v:%d) %v", dn.Counter, dn.Id(), heartbeat.Id, heartbeat.GetIp(), heartbeat.GetPort(), heartbeat.LocationUuids)
-			if ms.Topo.DefaultPlacementStandsOut(dcName, rackName) {
-				glog.Warningf("volume server %v registered in data center %q rack %q while other volume servers name theirs; set -dataCenter and -rack on it", dn.Id(), dcName, rackName)
-			}
-			uuidlist, err := ms.RegisterUuids(heartbeat)
+			ms.heartbeatRegistrationLock.Lock()
+			registered, uuidlist, err := ms.RegisterUuids(heartbeat, rack)
 			if err != nil {
+				ms.heartbeatRegistrationLock.Unlock()
 				if stream_err := sender.send(&master_pb.HeartbeatResponse{
 					DuplicatedUuids: uuidlist,
 				}); stream_err != nil {
-					glog.Warningf("SendHeartbeat.Send DuplicatedDirectory response to %s:%d %v", dn.Ip, dn.Port, stream_err)
+					glog.Warningf("SendHeartbeat.Send DuplicatedDirectory response to %s:%d %v", heartbeat.Ip, heartbeat.Port, stream_err)
 					return stream_err
 				}
 				return err
+			}
+			dn, uuids = registered, heartbeat.LocationUuids
+			// Own a reference before assigning any fallible stream work to the
+			// defer. A failed initial send releases only this stream's reference.
+			dn.Counter.Add(1)
+			ms.heartbeatRegistrationLock.Unlock()
+			glog.V(0).Infof("added volume server %d: %v (id=%s, ip=%v:%d) %v", dn.Counter.Load(), dn.Id(), heartbeat.Id, heartbeat.GetIp(), heartbeat.GetPort(), heartbeat.LocationUuids)
+			if ms.Topo.DefaultPlacementStandsOut(dcName, rackName) {
+				glog.Warningf("volume server %v registered in data center %q rack %q while other volume servers name theirs; set -dataCenter and -rack on it", dn.Id(), dcName, rackName)
 			}
 
 			response := ms.heartbeatResponse()
@@ -435,7 +474,6 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			}
 			echoedVid, echoedTopoId = needle.VolumeId(response.MaxVolumeId), response.TopologyId
 			stats.MasterReceivedHeartbeatCounter.WithLabelValues("dataNode").Inc()
-			dn.Counter++
 			// Without a pulse a volume server could not tell this leader from
 			// one that stopped answering (a stopped process, a hung host) until
 			// gRPC keepalive gives up on the connection, more than a minute
@@ -448,6 +486,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			})
 		}
 
+		dn.ReportLock.Lock()
 		dn.AdjustMaxVolumeCounts(heartbeat.MaxVolumeCounts)
 		dn.AdjustDiskUsageBytes(heartbeat.DiskTotalBytes, heartbeat.DiskFreeBytes)
 		dn.UpdateDiskTags(heartbeat.DiskTags)
@@ -469,6 +508,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			DataCenter: dn.GetDataCenterId(),
 			GrpcPort:   uint32(dn.GrpcPort),
 		}
+		var removed []storage.VolumeInfo
 		if len(heartbeat.NewVolumes) > 0 {
 			stats.MasterReceivedHeartbeatCounter.WithLabelValues("newVolumes").Inc()
 		}
@@ -489,7 +529,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				if !shouldBroadcastVolumeRemoval(dn, needle.VolumeId(volInfo.Id)) {
 					continue
 				}
-				message.DeletedVids = append(message.DeletedVids, volInfo.Id)
+				removed = append(removed, storage.VolumeInfo{Id: needle.VolumeId(volInfo.Id), Collection: volInfo.Collection})
 			}
 		}
 
@@ -530,7 +570,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				if !shouldBroadcastVolumeRemoval(dn, v.Id) {
 					continue
 				}
-				message.DeletedVids = append(message.DeletedVids, uint32(v.Id))
+				removed = append(removed, v)
 			}
 			ms.Topo.NoteWarmupReport(warmupTerm, dn, topology.WarmupVolumes)
 		}
@@ -553,9 +593,6 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				message.NewEcVids = append(message.NewEcVids, s.Id)
 			}
 			for _, s := range heartbeat.DeletedEcShards {
-				if dn.HasEcShards(needle.VolumeId(s.Id)) {
-					continue
-				}
 				message.DeletedEcVids = append(message.DeletedEcVids, s.Id)
 			}
 
@@ -578,9 +615,8 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			}
 			ms.Topo.NoteWarmupReport(warmupTerm, dn, topology.WarmupEcShards)
 		}
-		if len(message.NewVids) > 0 || len(message.DeletedVids) > 0 || len(message.NewEcVids) > 0 || len(message.DeletedEcVids) > 0 {
-			ms.broadcastVolumeLocation(message)
-		}
+		ms.broadcastNodeChanges(message, dn, removed)
+		dn.ReportLock.Unlock()
 
 		// Checked after everything the heartbeat carried has been applied, so a
 		// match means the master is current, not that nothing changed.
@@ -951,6 +987,28 @@ func (ms *MasterServer) broadcastWritableChanges(ctx context.Context) {
 		case <-changed:
 			ms.broadcastVolumeLocationsToClients(ms.Topo.TakeWritableChanges())
 		}
+	}
+}
+
+// broadcastNodeChanges tells the clients what changed on dn, with the removed
+// volumes and message.DeletedEcVids as the removals. Clients know locations by
+// address, so what another node serves at dn's has not gone.
+func (ms *MasterServer) broadcastNodeChanges(message *master_pb.VolumeLocation, dn *topology.DataNode, removed []storage.VolumeInfo) {
+	if len(message.NewVids) == 0 && len(removed) == 0 && len(message.NewEcVids) == 0 && len(message.DeletedEcVids) == 0 {
+		return
+	}
+	ms.nodeChangesLock.Lock()
+	defer ms.nodeChangesLock.Unlock()
+	for _, v := range removed {
+		if !ms.Topo.HasVolumeAtAddress(v.Collection, v.Id, dn) {
+			message.DeletedVids = append(message.DeletedVids, uint32(v.Id))
+		}
+	}
+	message.DeletedEcVids = slices.DeleteFunc(message.DeletedEcVids, func(vid uint32) bool {
+		return ms.Topo.HasEcShardsAtAddress(needle.VolumeId(vid), dn)
+	})
+	if len(message.NewVids) > 0 || len(message.DeletedVids) > 0 || len(message.NewEcVids) > 0 || len(message.DeletedEcVids) > 0 {
+		ms.broadcastVolumeLocation(message)
 	}
 }
 

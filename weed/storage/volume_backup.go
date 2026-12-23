@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
@@ -285,26 +286,35 @@ func (v *Volume) locateLastAppendEntry() (key NeedleId, offset Offset, size Size
 // readNeedleAt skips the data, so its checksum is not verified here.
 func (v *Volume) readNeedleAt(offset Offset) (*needle.Needle, error) {
 	actualOffset := offset.ToActualOffset()
-	n, _, bodyLength, err := needle.ReadNeedleHeader(v.DataBackend, v.SuperBlock.Version, actualOffset)
+	n, _, _, err := needle.ReadNeedleHeader(v.DataBackend, v.SuperBlock.Version, actualOffset)
 	if err != nil {
 		return nil, fmt.Errorf("ReadNeedleHeader %s [%d,%d): %v", v.DataBackend.Name(), actualOffset, actualOffset+NeedleHeaderSize, err)
 	}
-	if n.Size < 0 {
-		return nil, fmt.Errorf("needle %v at offset %d has size %d: %w", n.Id, actualOffset, n.Size, needle.ErrorCorrupted)
+	if err = readNeedleTrailer(v.DataBackend, v.SuperBlock.Version, n, actualOffset); err != nil {
+		return nil, err
 	}
-	trailer := make([]byte, bodyLength-int64(n.Size))
+	return n, nil
+}
+
+// readNeedleTrailer reads the checksum and the append time of the needle at
+// actualOffset, whose header is already in n.
+func readNeedleTrailer(datBackend backend.BackendStorageFile, version needle.Version, n *needle.Needle, actualOffset int64) error {
+	if n.Size < 0 {
+		return fmt.Errorf("needle %v at offset %d has size %d: %w", n.Id, actualOffset, n.Size, needle.ErrorCorrupted)
+	}
+	trailer := make([]byte, needle.NeedleBodyLength(n.Size, version)-int64(n.Size))
 	trailerOffset := actualOffset + NeedleHeaderSize + int64(n.Size)
-	readCount, err := v.DataBackend.ReadAt(trailer, trailerOffset)
+	readCount, err := datBackend.ReadAt(trailer, trailerOffset)
 	if err == io.EOF && readCount == len(trailer) {
 		err = nil
 	}
 	if err == nil {
-		err = n.ParseNeedleTrailer(trailer, v.SuperBlock.Version)
+		err = n.ParseNeedleTrailer(trailer, version)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("needle trailer offset %d, length %d: %v", trailerOffset, len(trailer), err)
+		return fmt.Errorf("needle trailer offset %d, length %d: %v", trailerOffset, len(trailer), err)
 	}
-	return n, nil
+	return nil
 }
 
 func (v *Volume) readAppendAtNs(offset Offset) (uint64, error) {
@@ -402,6 +412,10 @@ func (v *Volume) ResumeByLastEntry(entryCount uint64, key NeedleId, cookie uint3
 func (v *Volume) BinarySearchByAppendAtNs(sinceNs uint64) (offset Offset, isLast bool, err error) {
 	v.dataFileAccessLock.RLock()
 	defer v.dataFileAccessLock.RUnlock()
+	return v.binarySearchByAppendAtNsLocked(sinceNs)
+}
+
+func (v *Volume) binarySearchByAppendAtNsLocked(sinceNs uint64) (offset Offset, isLast bool, err error) {
 	if v.nm == nil {
 		return Offset{}, false, io.EOF
 	}
@@ -485,6 +499,143 @@ func (v *Volume) BinarySearchByAppendAtNs(sinceNs uint64) (offset Offset, isLast
 
 }
 
+// TailPosition is how much of a volume a tail has sent: the index rows it had
+// then, which count until a vacuum rewrites them.
+type TailPosition struct {
+	rows     int64
+	revision uint16
+}
+
+// TailScan is the part of the .dat that one pass of a tail sends.
+type TailScan struct {
+	datBackend  backend.BackendStorageFile
+	version     needle.Version
+	start, stop int64
+	sinceNs     uint64 // records appended up to then are skipped, 0 skips none
+	hasDeletes  bool
+}
+
+// SearchTail returns the records a tail has not sent, and moves position to
+// the end of the index. Rows added after position are new whatever their append
+// time, which is not always in order. A tail without a position, or whose rows
+// a vacuum has rewritten, starts again from the records after sinceNs.
+func (v *Volume) SearchTail(sinceNs uint64, position *TailPosition) (scan TailScan, err error) {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+	if v.nm == nil || v.DataBackend == nil {
+		return scan, io.EOF
+	}
+	scan.datBackend, scan.version = v.DataBackend, v.Version()
+	end := TailPosition{rows: int64(v.nm.IndexFileSize()) / NeedleMapEntrySize, revision: v.SuperBlock.CompactionRevision}
+	sent := int64(0)
+	if position.revision == end.revision && position.rows <= end.rows {
+		sent = position.rows
+	}
+	searched := Offset{}
+	if sent == 0 && sinceNs > 0 {
+		// A vacuum writes records in key order, so a binary search by append
+		// time can miss some. A tiered volume takes no writes, and checking
+		// each of its records would be a remote read.
+		if end.revision > 0 && !v.HasRemoteFile() {
+			scan.sinceNs = sinceNs
+		} else {
+			var isLast bool
+			if searched, isLast, err = v.binarySearchByAppendAtNsLocked(sinceNs); err != nil {
+				return scan, err
+			}
+			if isLast {
+				*position = end
+				return scan, nil
+			}
+		}
+	}
+	if scan.start, scan.stop, scan.hasDeletes, err = v.datRangeOfIndexRows(sent, end.rows); err != nil {
+		return scan, err
+	}
+	if !searched.IsZero() {
+		scan.start = searched.ToActualOffset()
+	}
+	*position = end
+	return scan, nil
+}
+
+// Version is the version the records of the scan are written in.
+func (scan TailScan) Version() needle.Version {
+	return scan.version
+}
+
+// HasDeletes tells whether the index rows of the scan include a delete. A
+// vacuum drops those, so the .dat that replaces this one cannot supply them.
+func (scan TailScan) HasDeletes() bool {
+	return scan.hasDeletes
+}
+
+// Visit passes each record of the scan to visit, in .dat order. An error from
+// proceed, which is also asked before a skipped record, ends the scan.
+func (scan TailScan) Visit(proceed func() error, visit func(n *needle.Needle, needleHeader, needleBody []byte) error) error {
+	if scan.start >= scan.stop {
+		return nil
+	}
+	scanner := &tailScanner{TailScan: scan, proceed: proceed, visit: visit, end: scan.start}
+	if err := ScanVolumeFileFrom(scan.version, scan.datBackend, scan.start, scanner); err != nil {
+		return err
+	}
+	if scanner.end < scan.stop {
+		return fmt.Errorf("%s ends at offset %d before %d: %w", scan.datBackend.Name(), scanner.end, scan.stop, io.ErrUnexpectedEOF)
+	}
+	return nil
+}
+
+// IsReplaced tells whether the volume has another .dat open than scan reads. A
+// vacuum closes the one it replaces, which fails the scan.
+func (v *Volume) IsReplaced(scan TailScan) bool {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+	return v.DataBackend != nil && v.DataBackend != scan.datBackend
+}
+
+type tailScanner struct {
+	TailScan
+	proceed func() error
+	visit   func(n *needle.Needle, needleHeader, needleBody []byte) error
+	end     int64 // of the last record visited
+}
+
+func (scanner *tailScanner) VisitSuperBlock(super_block.SuperBlock) error {
+	return nil
+}
+
+func (scanner *tailScanner) ReadNeedleBody() bool {
+	return false
+}
+
+func (scanner *tailScanner) VisitNeedle(n *needle.Needle, offset int64, needleHeader, _ []byte) error {
+	if offset >= scanner.stop {
+		return io.EOF
+	}
+	scanner.end = offset + NeedleHeaderSize + needle.NeedleBodyLength(n.Size, scanner.version)
+	if err := scanner.proceed(); err != nil {
+		return err
+	}
+	if scanner.sinceNs > 0 {
+		if err := readNeedleTrailer(scanner.datBackend, scanner.version, n, offset); err != nil {
+			return err
+		}
+		if n.AppendAtNs <= scanner.sinceNs {
+			return nil
+		}
+	}
+	if n.Size < 0 {
+		return fmt.Errorf("needle %v at offset %d has size %d: %w", n.Id, offset, n.Size, needle.ErrorCorrupted)
+	}
+	// The receiver verifies the body, but cannot tell one that was not read.
+	needleBody := make([]byte, needle.NeedleBodyLength(n.Size, scanner.version))
+	if readCount, err := scanner.datBackend.ReadAt(needleBody, offset+NeedleHeaderSize); err != nil && (err != io.EOF || readCount < len(needleBody)) {
+		return fmt.Errorf("read needle %v body in %s at offset %d: %w", n.Id, scanner.datBackend.Name(), offset, err)
+	}
+	return scanner.visit(n, needleHeader, needleBody)
+}
+
 func (v *Volume) readRightNs(m, max int64) (index int64, offset Offset, ts uint64, err error) {
 	index = m
 	for offset.IsZero() {
@@ -559,38 +710,55 @@ func (v *Volume) readOffsetFromIndexLocked(m int64) (Offset, error) {
 // they would reach the backup without their row and be appended again on the
 // next run.
 func (v *Volume) DatSizeCoveredByIndex(indexSize int64) (int64, error) {
+	_, stop, _, err := v.datRangeOfIndexRows(0, indexSize/NeedleMapEntrySize)
+	return stop, err
+}
+
+// datRangeOfIndexRows returns where in the .dat the first record named by the
+// index rows [from, to) starts and where the last one ends, or the superblock
+// size for both when no row names a record.
+func (v *Volume) datRangeOfIndexRows(from, to int64) (start, stop int64, hasDeletes bool, err error) {
+	start = int64(v.SuperBlock.BlockSize())
+	if from >= to {
+		return start, start, false, nil
+	}
 	indexFile, err := os.OpenFile(v.FileName(".idx"), os.O_RDONLY, 0644)
 	if err != nil {
-		return 0, err
+		return 0, 0, false, err
 	}
 	defer indexFile.Close()
 
-	boundRows := indexSize / NeedleMapEntrySize
-	row := int64(0)
-	maxActualOffset := int64(-1)
-	err = idx.WalkIndexFile(indexFile, 0, func(_ NeedleId, offset Offset, _ Size) error {
-		if row >= boundRows {
+	row := from
+	minActualOffset, maxActualOffset := int64(-1), int64(-1)
+	err = idx.WalkIndexFile(indexFile, uint64(from), func(_ NeedleId, offset Offset, size Size) error {
+		if row >= to {
 			return errStopIdxWalk
 		}
 		row++
+		hasDeletes = hasDeletes || size.IsDeleted()
 		if !offset.IsZero() {
-			if actualOffset := offset.ToActualOffset(); actualOffset > maxActualOffset {
-				maxActualOffset = actualOffset
+			actualOffset := offset.ToActualOffset()
+			if minActualOffset < 0 || actualOffset < minActualOffset {
+				minActualOffset = actualOffset
 			}
+			maxActualOffset = max(maxActualOffset, actualOffset)
 		}
 		return nil
 	})
 	if err != nil && !errors.Is(err, errStopIdxWalk) {
-		return 0, err
+		return 0, 0, false, err
+	}
+	if row < to {
+		return 0, 0, false, fmt.Errorf("%s ends at row %d of %d: %w", indexFile.Name(), row, to, io.ErrUnexpectedEOF)
 	}
 	if maxActualOffset < 0 {
-		return int64(v.SuperBlock.BlockSize()), nil
+		return start, start, hasDeletes, nil
 	}
 	_, _, bodyLength, err := needle.ReadNeedleHeader(v.DataBackend, v.SuperBlock.Version, maxActualOffset)
 	if err != nil {
-		return 0, err
+		return 0, 0, false, err
 	}
-	return maxActualOffset + NeedleHeaderSize + bodyLength, nil
+	return minActualOffset, maxActualOffset + NeedleHeaderSize + bodyLength, hasDeletes, nil
 }
 
 // generate the volume idx

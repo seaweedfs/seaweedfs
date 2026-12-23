@@ -192,17 +192,6 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 		return
 	}
 
-	wormEnforced, err := fs.wormEnforcedForEntry(ctx, src)
-	if err != nil {
-		writeJsonError(w, r, http.StatusInternalServerError, err)
-		return
-	} else if wormEnforced {
-		// you cannot move a worm file or directory
-		err = fmt.Errorf("cannot move write-once entry from '%s' to '%s': %s", src, dst, constants.ErrMsgOperationNotPermitted)
-		writeJsonError(w, r, http.StatusForbidden, err)
-		return
-	}
-
 	oldDir, oldName := srcPath.DirAndName()
 	newDir, newName := dstPath.DirAndName()
 	newName = util.Nvl(newName, oldName)
@@ -219,15 +208,33 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 		return
 	}
 
-	_, err = fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+	newPath := util.FullPath(newDir).Child(newName)
+	failedStatus := http.StatusBadRequest
+	_, err = fs.atomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
 		OldDirectory: oldDir,
 		OldName:      oldName,
 		NewDirectory: newDir,
 		NewName:      newName,
+	}, false, func(ctx context.Context, oldEntry *filer.Entry) error {
+		wormEnforced, err := fs.wormEnforcedForEntry(ctx, src)
+		if err == nil && !wormEnforced && oldEntry.IsDirectory() {
+			wormEnforced, err = fs.wormEnforcedUnder(ctx, srcPath)
+		}
+		if err == nil && !wormEnforced {
+			wormEnforced, err = fs.wormEnforcedForEntry(ctx, string(newPath))
+		}
+		if err != nil {
+			failedStatus = http.StatusInternalServerError
+			return err
+		} else if wormEnforced {
+			failedStatus = http.StatusForbidden
+			return errors.New(constants.ErrMsgOperationNotPermitted)
+		}
+		return nil
 	})
 	if err != nil {
 		err = fmt.Errorf("failed to move entry from '%s' to '%s', err: %s", src, dst, err)
-		writeJsonError(w, r, http.StatusBadRequest, err)
+		writeJsonError(w, r, failedStatus, err)
 		return
 	}
 
@@ -253,7 +260,17 @@ func (fs *FilerServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 		objectPath = objectPath[0 : len(objectPath)-1]
 	}
 
+	// The delete and the commit record it emits must serialize with peer
+	// replay of this path and with a rename of a directory above it, same as
+	// the gRPC DeleteEntry handler.
+	fullPath := util.FullPath(objectPath)
+	unlock, _ := fs.lockEntryWrite("DeleteHandler", fullPath)
+	defer unlock()
+
 	wormEnforced, err := fs.wormEnforcedForEntry(context.TODO(), objectPath)
+	if err == nil && !wormEnforced && isRecursive {
+		wormEnforced, err = fs.wormEnforcedUnder(r.Context(), fullPath)
+	}
 	if err != nil {
 		writeJsonError(w, r, http.StatusInternalServerError, err)
 		return
@@ -261,13 +278,6 @@ func (fs *FilerServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 		writeJsonError(w, r, http.StatusForbidden, errors.New(constants.ErrMsgOperationNotPermitted))
 		return
 	}
-
-	// The delete and the commit record it emits must serialize with peer
-	// replay of this path and with a rename of a directory above it, same as
-	// the gRPC DeleteEntry handler.
-	fullPath := util.FullPath(objectPath)
-	unlock, _ := fs.lockEntryWrite("DeleteHandler", fullPath)
-	defer unlock()
 
 	err = fs.filer.DeleteEntryMetaAndData(context.Background(), fullPath, isRecursive, ignoreRecursiveError, !skipChunkDeletion, false, nil, time.Time{})
 	if err != nil && err != filer_pb.ErrNotFound {

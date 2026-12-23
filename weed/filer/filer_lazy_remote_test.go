@@ -438,6 +438,129 @@ func TestMaybeLazyFetchFromRemote_HitsRemoteAndPersists(t *testing.T) {
 	assert.Equal(t, []byte("zstd"), stored.Extended["Content-Encoding"])
 }
 
+// writeDuringStatClient stores an entry at the path while the remote is asked,
+// as another filer on the same store does.
+type writeDuringStatClient struct {
+	stubRemoteClient
+	write func()
+}
+
+func (c *writeDuringStatClient) StatFile(*remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	c.write()
+	return c.statResult, nil
+}
+
+// An entry another filer stored while the remote was asked is newer than the
+// import: it stays, with its chunks, and answers the lookup.
+func TestMaybeLazyFetchFromRemote_KeepsEntryWrittenDuringStat(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { keepsEntryWrittenDuringStat(t, nil) })
+	t.Run("lock marked", func(t *testing.T) {
+		keepsEntryWrittenDuringStat(t, map[string][]byte{filer_pb.ExtLockRequiredKey: []byte("lock")})
+	})
+}
+
+func keepsEntryWrittenDuringStat(t *testing.T, extended map[string][]byte) {
+	t.Helper()
+	client := &writeDuringStatClient{stubRemoteClient: stubRemoteClient{
+		statResult: &filer_pb.RemoteEntry{RemoteMtime: 1700000000, RemoteSize: 1234},
+	}}
+	f, store := newPathStatFiler(t, "stub_lazy_written_during_stat", client)
+	putDirEntry(store, "/buckets")
+	putDirEntry(store, "/buckets/mybucket")
+	const path = "/buckets/mybucket/file.txt"
+	client.write = func() {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.entries[path] = &Entry{
+			FullPath: path,
+			Extended: extended,
+			Attr:     Attr{Mtime: time.Unix(1800000000, 0), Crtime: time.Unix(1800000000, 0), Mode: 0644, FileSize: 5},
+			Chunks:   []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 5}},
+		}
+	}
+
+	entry, err := f.maybeLazyFetchFromRemote(context.Background(), path)
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.Len(t, entry.GetChunks(), 1, "the lookup answers with the newer entry")
+
+	stored, err := store.FindEntry(context.Background(), path)
+	require.NoError(t, err)
+	assert.Len(t, stored.GetChunks(), 1, "the import replaced the newer entry")
+	assert.Equal(t, uint64(5), stored.FileSize)
+}
+
+// conflictThenStore has an entry at path for the create's lookup, and answers
+// the lookups after that with thenEntry and then.
+type conflictThenStore struct {
+	*stubFilerStore
+	path      util.FullPath
+	armed     bool
+	thenEntry *Entry
+	then      error
+	seen      bool
+	deletes   int
+}
+
+func (s *conflictThenStore) DeleteEntry(ctx context.Context, p util.FullPath) error {
+	if p == s.path {
+		s.deletes++
+	}
+	return s.stubFilerStore.DeleteEntry(ctx, p)
+}
+
+func (s *conflictThenStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
+	if p != s.path || !s.armed {
+		return s.stubFilerStore.FindEntry(ctx, p)
+	}
+	if s.seen {
+		return s.thenEntry, s.then
+	}
+	s.seen = true
+	return &Entry{FullPath: p, Attr: Attr{Mode: 0644}}, nil
+}
+
+// The import that lost to another filer's entry is no answer, even when that
+// entry cannot be read back. Reading it back deletes nothing: what is expired
+// then may be a newer entry by the time it is deleted.
+func TestMaybeLazyFetchFromRemote_LostImportIsNoAnswer(t *testing.T) {
+	const path = util.FullPath("/buckets/mybucket/file.txt")
+	storeDown := errors.New("store down")
+	expired := &Entry{
+		FullPath: path,
+		Attr:     Attr{Mtime: time.Unix(1700000000, 0), Crtime: time.Unix(1700000000, 0), Mode: 0644, TtlSec: 1},
+		Extended: map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")},
+	}
+	ttlPassed := &Entry{FullPath: path, Attr: expired.Attr}
+	for name, tc := range map[string]struct {
+		thenEntry  *Entry
+		then, want error
+	}{
+		"expired since":    {thenEntry: expired, want: filer_pb.ErrNotFound},
+		"ttl passed since": {thenEntry: ttlPassed, want: filer_pb.ErrNotFound},
+		"deleted again":    {then: filer_pb.ErrNotFound, want: filer_pb.ErrNotFound},
+		"store fails":      {then: storeDown, want: storeDown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := &writeDuringStatClient{stubRemoteClient: stubRemoteClient{
+				statResult: &filer_pb.RemoteEntry{RemoteMtime: 1700000000, RemoteSize: 1234},
+			}}
+			f, stub := newPathStatFiler(t, "stub_lazy_lost_import", client)
+			putDirEntry(stub, "/buckets")
+			putDirEntry(stub, "/buckets/mybucket")
+			store := &conflictThenStore{stubFilerStore: stub, path: path, thenEntry: tc.thenEntry, then: tc.then}
+			f.Store = NewFilerStoreWrapper(store)
+			client.write = func() { store.armed = true }
+
+			entry, fromStore, err := f.findEntry(context.Background(), path)
+			assert.ErrorIs(t, err, tc.want)
+			assert.Nil(t, entry)
+			assert.False(t, fromStore, "a create would skip reading the hard link it replaces")
+			assert.Zero(t, store.deletes)
+		})
+	}
+}
+
 // pathStatRemoteClient stats only the objects it holds, keyed by remote path.
 type pathStatRemoteClient struct {
 	stubRemoteClient
@@ -764,6 +887,47 @@ func TestMaybeLazyFetchFromRemote_ContextGuardPreventsRecursion(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, entry)
 	assert.Equal(t, 0, countingStub.statCalls, "guard should prevent StatFile from being called")
+}
+
+func TestFindEntry_DisableRemoteLazyFetchNeverAsksTheRemote(t *testing.T) {
+	const storageType = "stub_lazy_disabled"
+	countingStub := &countingRemoteClient{
+		stubRemoteClient: stubRemoteClient{
+			statResult: &filer_pb.RemoteEntry{RemoteMtime: 1, RemoteSize: 1},
+		},
+	}
+	defer registerStubMaker(t, storageType, countingStub)()
+
+	conf := &remote_pb.RemoteConf{Name: "solestore", Type: storageType}
+	rs := NewFilerRemoteStorage()
+	rs.storageNameToConf[conf.Name] = conf
+	rs.mapDirectoryToRemoteStorage("/buckets/mybucket", &remote_pb.RemoteStorageLocation{
+		Name:   "solestore",
+		Bucket: "mybucket",
+		Path:   "/",
+	})
+
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, rs)
+
+	// Control: with the default, the same miss is answered from the remote.
+	entry, err := f.FindEntry(context.Background(), "/buckets/mybucket/known.txt")
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	require.NotZero(t, countingStub.statCalls)
+	asked := countingStub.statCalls
+
+	f.DisableRemoteLazyFetch = true
+	entry, err = f.FindEntry(context.Background(), "/buckets/mybucket/file.txt")
+	assert.ErrorIs(t, err, filer_pb.ErrNotFound)
+	assert.Nil(t, entry)
+	assert.Equal(t, asked, countingStub.statCalls, "a lookup that misses must not reach the remote")
+
+	// An entry the filer already holds is still found.
+	entry, err = f.FindEntry(context.Background(), "/buckets/mybucket/known.txt")
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.Equal(t, asked, countingStub.statCalls)
 }
 
 func TestCreateEntry_SkipsTheLazyFetchInsideAStoreTransaction(t *testing.T) {
@@ -1441,6 +1605,42 @@ func TestMaybeLazyListFromRemote_DisabledWhenTTLZero(t *testing.T) {
 
 	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
 	assert.Equal(t, 0, stub.listDirCalls, "should not call remote when TTL is 0")
+}
+
+func TestMaybeLazyListFromRemote_DisabledWithRemoteLazyFetchOff(t *testing.T) {
+	const storageType = "stub_lazy_list_fetch_off"
+	stub := &stubRemoteClient{
+		listDirFn: func(loc *remote_pb.RemoteStorageLocation, visitFn remote_storage.VisitFunc) error {
+			return visitFn("/", "file.txt", false, &filer_pb.RemoteEntry{
+				RemoteMtime: 1700000000, RemoteSize: 10,
+			})
+		},
+	}
+	defer registerStubMaker(t, storageType, stub)()
+
+	conf := &remote_pb.RemoteConf{Name: "fetchoffstore", Type: storageType}
+	rs := NewFilerRemoteStorage()
+	rs.storageNameToConf[conf.Name] = conf
+	rs.mapDirectoryToRemoteStorage("/buckets/mybucket", &remote_pb.RemoteStorageLocation{
+		Name:                   "fetchoffstore",
+		Bucket:                 "mybucket",
+		Path:                   "/",
+		ListingCacheTtlSeconds: 300,
+	})
+
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, rs)
+
+	f.DisableRemoteLazyFetch = true
+	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+	assert.Equal(t, 0, stub.listDirCalls, "should not list the remote with the lazy fetch off")
+	assert.Nil(t, store.getEntry("/buckets/mybucket/file.txt"))
+
+	// Control: the same mount lists the remote with the default.
+	f.DisableRemoteLazyFetch = false
+	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+	assert.Equal(t, 1, stub.listDirCalls)
+	assert.NotNil(t, store.getEntry("/buckets/mybucket/file.txt"))
 }
 
 func TestMaybeLazyListFromRemote_TTLCachePreventsSecondCall(t *testing.T) {

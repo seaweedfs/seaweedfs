@@ -71,6 +71,9 @@ type DiskLocation struct {
 	// the guard already serializes it, and consulting the hook would skip it.
 	loadGuard func(vid needle.VolumeId) (release func(), skip bool)
 
+	// newDiskStatus is the probe CheckDiskSpace runs; a test can replace it.
+	newDiskStatus func(path string, config stats.DiskIOProbeConfig) *volume_server_pb.DiskStatus
+
 	isDiskSpaceLow atomic.Bool
 	// lowVerdict: last verdict from a reading with space values.
 	lowVerdict        atomic.Bool
@@ -160,6 +163,7 @@ func NewDiskLocation(dir string, maxVolumeCount int32, minFreeSpace util.MinFree
 		MinFreeSpace:           minFreeSpace,
 		readOnlyMount:          readOnlyMount,
 		syncBatch:              DefaultSyncBatchOption,
+		newDiskStatus:          stats.NewDiskStatusOnStart,
 	}
 	location.volumes = make(map[needle.VolumeId]*Volume)
 	location.ecVolumes = make(map[needle.VolumeId]*erasure_coding.EcVolume)
@@ -252,7 +256,7 @@ func vifIsEcVolume(vifPath string) bool {
 	return err == nil && vi.GetEcShardConfig() != nil
 }
 
-func (l *DiskLocation) loadExistingVolume(basename string, needleMapKind NeedleMapKind, skipIfEcVolumesExists bool, ldbTimeout int64, diskId uint32, ownLoad bool) bool {
+func (l *DiskLocation) loadExistingVolume(basename string, needleMapKind NeedleMapKind, skipIfEcVolumesExists bool, ldbTimeout int64, diskId uint32, ownLoad bool, prepare ...func(*Volume)) bool {
 	volumeName := getValidVolumeName(basename)
 	if volumeName == "" {
 		return false
@@ -336,6 +340,16 @@ func (l *DiskLocation) loadExistingVolume(basename string, needleMapKind NeedleM
 		return true
 	}
 
+	// A decided swap that is still pending would later replace the files this
+	// load takes writes on, so finish it first or refuse the load.
+	pending := &Volume{dir: l.Directory, dirIdx: l.IdxDirectory, Collection: collection, Id: vid}
+	if util.FileExists(pending.FileName(".cpc")) {
+		if err := pending.reconcileCompactState(); err != nil {
+			glog.Errorf("volume %d: not loading, its interrupted compaction cannot be finished: %v", vid, err)
+			return false
+		}
+	}
+
 	// Load existing data only; never let NewVolume create a phantom .dat. A
 	// lone .vif/.idx (e.g. an EC sidecar whose .ecx is on a sibling disk,
 	// which the same-disk hasEcxFile() guard misses) would otherwise get an
@@ -361,6 +375,9 @@ func (l *DiskLocation) loadExistingVolume(basename string, needleMapKind NeedleM
 	}
 
 	v.diskId = diskId // Set the disk ID for existing volumes
+	for _, p := range prepare {
+		p(v)
+	}
 	l.SetVolume(vid, v)
 
 	size, _, _ := v.FileStat()
@@ -591,17 +608,31 @@ func (l *DiskLocation) deleteVolumeById(vid needle.VolumeId, onlyEmpty bool, onl
 	return
 }
 
-func (l *DiskLocation) LoadVolume(diskId uint32, vid needle.VolumeId, needleMapKind NeedleMapKind, collection *string, ownLoad bool) bool {
+// deleteExpiredVolumeById deletes a volume the heartbeat found expired, if it
+// still is once no write holds it. Callers hold volumesLock for writing.
+func (l *DiskLocation) deleteExpiredVolumeById(vid needle.VolumeId, volumeSizeLimit uint64) (deleted bool, e error) {
+	v, ok := l.volumes[vid]
+	if !ok {
+		return
+	}
+	if deleted, e = v.destroyIfExpired(volumeSizeLimit); deleted {
+		delete(l.volumes, vid)
+	}
+	return
+}
+
+// LoadVolume runs prepare on a volume it loads before the volume can be found.
+func (l *DiskLocation) LoadVolume(diskId uint32, vid needle.VolumeId, needleMapKind NeedleMapKind, collection *string, ownLoad bool, prepare ...func(*Volume)) bool {
 	if collection != nil {
 		for _, ext := range []string{".vif", ".idx"} {
 			filename := VolumeFileName(l.Directory, *collection, int(vid)) + ext
 			if fi, err := os.Stat(filename); err == nil && !fi.IsDir() {
-				return l.loadExistingVolume(fi.Name(), needleMapKind, false, 0, diskId, ownLoad)
+				return l.loadExistingVolume(fi.Name(), needleMapKind, false, 0, diskId, ownLoad, prepare...)
 			}
 		}
 	}
 	if fileInfo, found := l.LocateVolume(vid); found {
-		return l.loadExistingVolume(fileInfo.Name(), needleMapKind, false, 0, diskId, ownLoad)
+		return l.loadExistingVolume(fileInfo.Name(), needleMapKind, false, 0, diskId, ownLoad, prepare...)
 	}
 	return false
 }
@@ -822,13 +853,10 @@ func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow
 	return isLow, desc
 }
 
-// newDiskStatus is a seam letting a test observe the config CheckDiskSpace probes with.
-var newDiskStatus = stats.NewDiskStatusOnStart
-
 func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 	config.SlowLatency = config.SlowLatencyFor(l.DiskType.ReadableString())
 	if dir, e := filepath.Abs(l.Directory); e == nil {
-		s := newDiskStatus(dir, config)
+		s := l.newDiskStatus(dir, config)
 		if len(s.Error) != 0 {
 			l.isDiskUnavailable.Store(true)
 			stats.VolumeServerDiskErrorGauge.WithLabelValues(l.Directory, "error").Set(1)

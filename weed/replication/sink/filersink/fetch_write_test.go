@@ -1,7 +1,9 @@
 package filersink
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +23,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -201,6 +205,80 @@ func TestValidateReplicatedChunkSize(t *testing.T) {
 			}
 			if gotErr != nil {
 				t.Fatalf("unexpected read-size error: %v", gotErr)
+			}
+		})
+	}
+}
+
+func TestValidateReplicatedEncryptedRead(t *testing.T) {
+	key := util.GenCipherKey()
+	encrypt := func(data []byte) []byte {
+		t.Helper()
+		stored, err := util.Encrypt(data, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stored
+	}
+	plain := make([]byte, 24576)
+	rand.Read(plain)
+	stored := encrypt(plain)
+	corrupt := bytes.Clone(stored)
+	corrupt[len(corrupt)/2] ^= 1
+
+	// Use the same logical size for compressible and incompressible data.
+	text := bytes.Repeat(plain[:64], len(plain)/64)
+	gz, err := util.GzipData(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed := encrypt(gz)
+	size := uint64(len(plain))
+	tag := func(data []byte) string {
+		return util.Base64Encode(util.Md5For(util.DigestSha256, data))
+	}
+	for _, tc := range []struct {
+		name       string
+		data       []byte
+		key        []byte
+		compressed bool
+		size       uint64
+		etag       string
+		wantErr    bool
+	}{
+		{"encrypted", stored, key, false, size, "", false},
+		{"compressed then encrypted", compressed, key, true, size, "", false},
+		{"gzip already decoded by HTTP", text, nil, true, size, "", false},
+		{"wrong key", stored, util.GenCipherKey(), false, size, "", true},
+		{"short ciphertext matching size", stored[:size], key, false, size, "", true},
+		{"bit flip", corrupt, key, false, size, tag(plain), true},
+		{"bit flip matching size", corrupt, key, false, uint64(len(corrupt)), "", true},
+		{"invalid gzip header", encrypt([]byte("invalid")), key, true, size, "", true},
+		{"short gzip trailer", encrypt(gz[:len(gz)-1]), key, true, size, "", true},
+		{"wrong logical size", stored, key, false, size + 1, tag(plain), true},
+		{"truncate", stored, key, false, size - 1, tag(plain), false},
+		{"truncate compressed", compressed, key, true, size - 1, tag(text), false},
+		{"truncate without ETag", stored, key, false, size - 1, "", false},
+		{"truncate compressed without ETag", compressed, key, true, size - 1, "", false},
+		{"truncate with the ETag of other bytes", stored, key, false, size - 1, tag(text), false},
+		{"truncate with wrong key", stored, util.GenCipherKey(), false, size - 1, tag(plain), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chunk := &filer_pb.FileChunk{
+				FileId: "74,047d16a94aa581", Size: tc.size, ETag: tc.etag,
+				CipherKey: tc.key, IsCompressed: tc.compressed,
+			}
+			data := bytes.Clone(tc.data)
+			err := validateReplicatedRead(chunk, data)
+			if tc.wantErr {
+				if !errors.Is(err, errChunkSizeMismatch) || isRetryableNetworkError(err) {
+					t.Fatalf("want permanent read mismatch, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(data, tc.data) {
+				t.Fatal("validation changed the bytes to upload")
 			}
 		})
 	}
@@ -468,6 +546,8 @@ type sourceFilerServer struct {
 	lookupDelay   time.Duration
 	lookupFn      func(dir, name string) (*filer_pb.Entry, error)
 	volumeLookups *atomic.Int32
+	// unanswered makes lookups fail as when the filer gets no answer from its master
+	unanswered bool
 }
 
 func (s *sourceFilerServer) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -480,7 +560,13 @@ func (s *sourceFilerServer) LookupVolume(ctx context.Context, req *filer_pb.Look
 			locationsMap[vid] = &filer_pb.Locations{
 				Locations: []*filer_pb.Location{{Url: s.volumeUrl}},
 			}
+			continue
 		}
+		// a filer fails the whole call, and gRPC drops the response
+		if s.unanswered {
+			return nil, fmt.Errorf("provider lookup failed: no answer to the volume lookup: no master available\nvolume %s not found", vid)
+		}
+		return nil, fmt.Errorf("provider lookup failed: master volume lookup errors: volume %s: volume id %s not found\nvolume %s not found", vid, vid, vid)
 	}
 	return &filer_pb.LookupVolumeResponse{LocationsMap: locationsMap}, nil
 }
@@ -526,7 +612,7 @@ func startSourceFiler(t *testing.T, mtime int64, volumeUrl string, resolvable ..
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, &sourceFilerServer{mtime: mtime, volumeUrl: volumeUrl, resolvable: resolvable})
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 
 	address := listener.Addr().String()
 	filerSrc := &source.FilerSource{}
@@ -551,7 +637,7 @@ func startSourceFilerServer(t *testing.T, impl *sourceFilerServer) *source.Filer
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, impl)
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 
 	address := listener.Addr().String()
 	filerSrc := &source.FilerSource{}
@@ -608,7 +694,7 @@ func startRecordingFiler(t *testing.T, existing *filer_pb.Entry) (*recordingFile
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, impl)
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 	return impl, listener.Addr().String()
 }
 
@@ -722,6 +808,48 @@ func TestMissingSourceChunkGate(t *testing.T) {
 	fs.sourceServed("5619,01abc")
 	if needleGate.isPermanent(needleGone) {
 		t.Fatal("a needle that serves again must restart its wait")
+	}
+}
+
+// A manifest read proves its volume is back, as a data chunk read does. A wait
+// left from an earlier outage would let the next one give up at its first lookup.
+func TestReplicateManifestClearsItsVolumeWait(t *testing.T) {
+	prevRetryWaitTime := util.RetryWaitTime
+	util.RetryWaitTime = 2 * time.Second // one retry; the loop needs more than its first wait to run
+	t.Cleanup(func() { util.RetryWaitTime = prevRetryWaitTime })
+
+	packed := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 10}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(manifest) }))
+	defer volume.Close()
+
+	live := &filer_pb.Entry{
+		Name:       "x.bin",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "6,03637037d6", Size: 10, IsChunkManifest: true}},
+	}
+	fs := &FilerSink{
+		filerSource: startSourceFilerWithEntry(t, live, strings.TrimPrefix(volume.URL, "http://"), "6"),
+		dir:         "/dst",
+		executor:    util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+	expired := time.Now().Add(-2 * sourceRecoveryGrace)
+	fs.missingVolumes.Store("6", expired)
+	fs.missingVolumes.Store("5", expired)
+
+	if _, err := fs.replicateChunks(context.Background(), live.GetChunks(), "/dst/x.bin", live, ""); err == nil {
+		t.Fatal("the manifest's data chunk has no volume, so replication must fail")
+	}
+	if _, found := fs.missingVolumes.Load("6"); found {
+		t.Error("a manifest read must clear its volume's wait")
+	}
+	if _, found := fs.missingVolumes.Load("5"); !found {
+		t.Error("a failed read must keep its volume's wait")
 	}
 }
 
@@ -1790,6 +1918,107 @@ func TestUpdateEntryShortensOriginalOfTruncatedCopy(t *testing.T) {
 	}
 }
 
+func TestCompareChunksKeepsIncomingManifestVolumeError(t *testing.T) {
+	incoming := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{
+		{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true},
+	}}
+	lookup := func(context.Context, string) ([]string, error) {
+		return nil, source.ErrVolumeNotFound
+	}
+	for name, old := range map[string]*filer_pb.Entry{
+		"only the incoming entry has it": {},
+		"both entries have it":           incoming,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := (&FilerSink{}).compareChunks(context.Background(), lookup, nil, old, incoming)
+			if !errors.Is(err, source.ErrVolumeNotFound) || errors.Is(err, errOldManifestVolumeNotFound) {
+				t.Fatalf("missing incoming volume must remain a retryable lookup error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestCompareChunksClearsWaitOfOldManifestWhenIncomingFails(t *testing.T) {
+	packed := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 20}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(manifest) }))
+	defer server.Close()
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		if strings.HasPrefix(fileId, "6,") {
+			return []string{server.URL + "/" + fileId}, nil
+		}
+		return nil, source.ErrVolumeNotFound
+	}
+
+	fs := &FilerSink{}
+	expired := time.Now().Add(-2 * sourceRecoveryGrace)
+	fs.missingVolumes.Store("6", expired)
+	fs.missingNeedles.Store("6,03637037d6", expired)
+	old := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true}}}
+	incoming := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "7,04637037d6", Size: 20, IsChunkManifest: true}}}
+	if _, _, err := fs.compareChunks(context.Background(), lookup, nil, old, incoming); !errors.Is(err, source.ErrVolumeNotFound) {
+		t.Fatalf("the incoming manifest has no volume, got %v", err)
+	}
+	_, volumeWaits := fs.missingVolumes.Load("6")
+	_, needleWaits := fs.missingNeedles.Load("6,03637037d6")
+	if volumeWaits || needleWaits {
+		t.Error("the old manifest was read, so its waits must end even though the incoming one failed")
+	}
+}
+
+func TestCompareChunksClearsWaitOfVolumeLocatedBeforeAFailure(t *testing.T) {
+	child := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 20, IsChunkManifest: true}}
+	filer_pb.BeforeEntrySerialization(child)
+	parent, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: child})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(parent) }))
+	defer server.Close()
+
+	located := &filer_pb.FileChunk{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true}
+	for name, chunks := range map[string][]*filer_pb.FileChunk{
+		"its child manifest fails": {located},
+		"a sibling manifest fails": {located, {FileId: "5,02637037d6", Offset: 20, Size: 20, IsChunkManifest: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var once sync.Once
+			found := make(chan struct{})
+			lookup := func(ctx context.Context, fileId string) ([]string, error) {
+				if strings.HasPrefix(fileId, "6,") {
+					once.Do(func() { close(found) })
+					return []string{server.URL + "/" + fileId}, nil
+				}
+				select { // fail after volume 6 is located, as a slower lookup would
+				case <-found:
+				case <-time.After(5 * time.Second):
+				}
+				return nil, source.ErrVolumeNotFound
+			}
+
+			fs := &FilerSink{}
+			expired := time.Now().Add(-2 * sourceRecoveryGrace)
+			fs.missingVolumes.Store("6", expired)
+			fs.missingVolumes.Store("5", expired)
+			old := &filer_pb.Entry{Chunks: chunks}
+			incoming := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "7,04637037d6", Size: 20}}}
+			if _, _, err := fs.compareChunks(context.Background(), lookup, nil, old, incoming); !errors.Is(err, errOldManifestVolumeNotFound) {
+				t.Fatalf("an old manifest has no volume, got %v", err)
+			}
+			if _, found := fs.missingVolumes.Load("6"); found {
+				t.Error("volume 6 was located, so its wait must end even though the resolution failed")
+			}
+			if _, found := fs.missingVolumes.Load("5"); !found {
+				t.Error("volume 5 has no location, so its wait must stay")
+			}
+		})
+	}
+}
+
 // A truncate through a manifest leaves the chunks it held in its place. They
 // are not new to the source, but the destination holds them only through its
 // copy of the manifest, which goes away: they must be copied.
@@ -1812,7 +2041,7 @@ func TestCompareChunksCopiesChunksOfTruncatedManifest(t *testing.T) {
 
 	before := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true}}}
 	after := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{held[0], {FileId: held[1].FileId, Offset: 10, Size: 3}}}
-	deleted, added, err := compareChunks(context.Background(), lookup, nil, before, after)
+	deleted, added, err := (&FilerSink{}).compareChunks(context.Background(), lookup, nil, before, after)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1920,7 +2149,7 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, &sourceFilerServer{entry: after, volumeUrl: "127.0.0.1:1", resolvable: []string{"6"}})
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 	filerSrc := &source.FilerSource{}
 	if err := filerSrc.DoInitialize(strings.TrimPrefix(sourceHttp.URL, "http://"), listener.Addr().String(), "/src", true); err != nil {
 		t.Fatal(err)
@@ -1936,12 +2165,19 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 		executor:       util.NewLimitedConcurrentExecutor(1),
 	}
 	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+	fs.missingVolumes.Store("6", time.Now().Add(-2*sourceRecoveryGrace))
+	fs.missingNeedles.Store("6,03637037d6", time.Now().Add(-2*sourceRecoveryGrace))
 
 	if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
 		t.Fatalf("the manifest is readable through the source filer: %v", err)
 	}
 	if proxied.Load() == 0 {
 		t.Error("the manifest was not read through the source filer")
+	}
+	_, volumeWaits := fs.missingVolumes.Load("6")
+	_, needleWaits := fs.missingNeedles.Load("6,03637037d6")
+	if volumeWaits || needleWaits {
+		t.Error("reading the manifest for the diff must end its missing waits")
 	}
 	updated := dst.lastUpdate.Load()
 	if updated == nil || updated.Attributes.Mtime != 200 || len(updated.GetChunks()) != 1 || updated.GetChunks()[0].FileId != "7,04637037d6" {
@@ -1953,6 +2189,16 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 // the source, so replaying it later finds them gone. The incoming entry is the
 // live one and complete: copy it whole instead of failing on every replay.
 func TestUpdateEntryCopiesWholeWhenOldManifestIsGone(t *testing.T) {
+	t.Run("manifest returns HTTP 404", func(t *testing.T) {
+		testUpdateEntryWithMissingOldManifest(t, []string{"6"})
+	})
+	t.Run("manifest volume has no location", func(t *testing.T) {
+		testUpdateEntryWithMissingOldManifest(t, nil)
+	})
+}
+
+func testUpdateEntryWithMissingOldManifest(t *testing.T, resolvableVolumeIDs []string) {
+	t.Helper()
 	prevRetryWaitTime := util.RetryWaitTime
 	util.RetryWaitTime = 2 * time.Second // one retry; the loop needs more than its first wait to run
 	t.Cleanup(func() { util.RetryWaitTime = prevRetryWaitTime })
@@ -1981,9 +2227,9 @@ func TestUpdateEntryCopiesWholeWhenOldManifestIsGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, &sourceFilerServer{entry: after, volumeUrl: "127.0.0.1:1", resolvable: []string{"6"}})
+	filer_pb.RegisterSeaweedFilerServer(server, &sourceFilerServer{entry: after, volumeUrl: "127.0.0.1:1", resolvable: resolvableVolumeIDs})
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 	filerSrc := &source.FilerSource{}
 	if err := filerSrc.DoInitialize(strings.TrimPrefix(sourceHttp.URL, "http://"), listener.Addr().String(), "/src", true); err != nil {
 		t.Fatal(err)
@@ -2003,11 +2249,75 @@ func TestUpdateEntryCopiesWholeWhenOldManifestIsGone(t *testing.T) {
 	if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
 		t.Fatalf("the incoming entry is complete without the old manifest: %v", err)
 	}
-	if proxied.Load() == 0 {
-		t.Error("the old manifest was not looked for through the source filer")
+	if got, want := proxied.Load() > 0, len(resolvableVolumeIDs) > 0; got != want {
+		t.Errorf("source filer received a manifest read: got %t, want %t", got, want)
 	}
 	updated := dst.lastUpdate.Load()
 	if updated == nil || string(updated.Content) != "rewritten" || len(updated.GetChunks()) != 0 {
 		t.Fatalf("the destination must hold the incoming entry alone, got %+v", updated)
+	}
+}
+
+// Without the old manifest the incoming entry is copied whole only when that is
+// possible and the volume is known to be missing. Otherwise the event must fail,
+// so it is retried, and leave the destination as it is.
+func TestUpdateEntryKeepsFailingOnUnreadableManifest(t *testing.T) {
+	// A whole copy gives up on the missing manifest after the grace, and skips
+	// the event because the source still serves other chunks.
+	prevRetryWaitTime, prevGrace := util.RetryWaitTime, sourceRecoveryGrace
+	util.RetryWaitTime = 2 * time.Second // one retry; the loop needs more than its first wait to run
+	sourceRecoveryGrace = 500 * time.Millisecond
+	t.Cleanup(func() { util.RetryWaitTime, sourceRecoveryGrace = prevRetryWaitTime, prevGrace })
+
+	entry := func(mtime int64, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: 20}, Chunks: chunks}
+	}
+	manifest := &filer_pb.FileChunk{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true}
+	rewritten := entry(200)
+	rewritten.Content, rewritten.Attributes.FileSize = []byte("rewritten"), 9
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "05637037d6") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write([]byte("chunk bytes"))
+	}))
+	defer volume.Close()
+
+	for _, tc := range []struct {
+		name       string
+		after      *filer_pb.Entry
+		unanswered bool
+	}{
+		{"both entries share the manifest of a missing volume", entry(200, manifest), false},
+		{"the volume lookup got no answer", rewritten, true},
+		{"no answer for the old manifest, 404 for the incoming one", entry(200, &filer_pb.FileChunk{FileId: "5,05637037d6", Size: 20, IsChunkManifest: true}), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst, dstAddr := startRecordingFiler(t, entry(100, &filer_pb.FileChunk{FileId: "7,04637037d6", SourceFileId: "6,03637037d6", Size: 20, IsChunkManifest: true}))
+			fs := &FilerSink{
+				filerSource:    startSourceFilerServer(t, &sourceFilerServer{entry: tc.after, volumeUrl: strings.TrimPrefix(volume.URL, "http://"), resolvable: []string{"5"}, unanswered: tc.unanswered}),
+				dir:            "/dst",
+				grpcAddress:    dstAddr,
+				grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				executor:       util.NewLimitedConcurrentExecutor(1),
+			}
+			fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+			fs.sourceServed("5,01637037d6")
+
+			// the sink remembers what was missing, so a replay after the grace
+			// can skip an event that failed the first time
+			for attempt := 1; attempt <= 2; attempt++ {
+				if _, err := fs.UpdateEntry("/dst/x.bin", entry(100, manifest), "", tc.after, true, nil); err == nil {
+					t.Errorf("attempt %d: the event must fail so that it is retried", attempt)
+				}
+				if attempt == 1 {
+					time.Sleep(sourceRecoveryGrace + 100*time.Millisecond)
+				}
+			}
+			if updated := dst.lastUpdate.Load(); updated != nil {
+				t.Errorf("the destination must be left as it is, got %+v", updated)
+			}
+		})
 	}
 }

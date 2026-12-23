@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,14 +18,14 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// newTraversalTestStore builds a single-location store rooted at dir.
-func newTraversalTestStore(dir string) *storage.Store {
+// newTraversalTestStore builds a store with a location in each of dirs.
+func newTraversalTestStore(dirs ...string) *storage.Store {
 	return storage.NewStore(
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		"127.0.0.1", 0, 0, "", "test-store",
-		[]string{dir}, []int32{10}, []util.MinFreeSpace{{}},
-		dir, storage.NeedleMapInMemory,
-		[]types.DiskType{types.HardDriveType}, [][]string{nil},
+		dirs, slices.Repeat([]int32{10}, len(dirs)), make([]util.MinFreeSpace, len(dirs)),
+		"", storage.NeedleMapInMemory,
+		slices.Repeat([]types.DiskType{types.HardDriveType}, len(dirs)), make([][]string, len(dirs)),
 		0, stats.DiskIOProbeConfig{},
 	)
 }

@@ -169,6 +169,47 @@ func TestGenProcessFunctionRenameCreatesThenDeletes(t *testing.T) {
 	}
 }
 
+type guardedRenameSink struct {
+	recordingSyncSink
+	sourcePath util.FullPath
+	targetKey  string
+	deletedAt  int64
+}
+
+func (s *guardedRenameSink) CreateRenameTarget(key string, sourcePath util.FullPath, entry *filer_pb.Entry, signatures []int32) error {
+	s.sourcePath, s.targetKey = sourcePath, key
+	s.ordered = append(s.ordered, "guard")
+	return nil // already superseded
+}
+
+func (s *guardedRenameSink) DeleteEntryVersion(key string, old *filer_pb.Entry, tsNs int64, deleteChunks bool, signatures []int32) error {
+	s.deletedAt = tsNs
+	return s.DeleteEntry(key, old.IsDirectory, deleteChunks, signatures)
+}
+
+func TestGenProcessFunctionRenameRetriesDeleteAfterSupersededTarget(t *testing.T) {
+	dst := &guardedRenameSink{}
+	process := genProcessFunction("/foo", "/dest", nil, nil, nil, nil, dst, true, false)
+	err := process(&filer_pb.SubscribeMetadataResponse{
+		Directory: "/foo/dir", MutationTsNs: 100, TsNs: 200,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "old"},
+			NewEntry:      &filer_pb.Entry{Name: "new"},
+			NewParentPath: "/foo/other",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dst.sourcePath != "/foo/other/new" || dst.targetKey != "/dest/other/new" {
+		t.Fatalf("guard got source %q, target %q", dst.sourcePath, dst.targetKey)
+	}
+	if !equalSyncStrings(dst.ordered, []string{"guard", "delete"}) ||
+		!equalSyncStrings(dst.deleteKeys, []string{"/dest/dir/old"}) || dst.deletedAt != 100 {
+		t.Fatalf("calls %v, deletes %v at %d", dst.ordered, dst.deleteKeys, dst.deletedAt)
+	}
+}
+
 // A sink with a native move relocates a rename via MoveEntry, not create-then-delete.
 func TestGenProcessFunctionRenameUsesMoveEntryWhenSupported(t *testing.T) {
 	dataSink := &movingSyncSink{recordingSyncSink: &recordingSyncSink{}}

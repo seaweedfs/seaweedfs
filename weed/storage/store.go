@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -405,14 +406,44 @@ func (s *Store) ReserveFreeLocation(need uint64, filterFn func(location *DiskLoc
 	if location == nil {
 		return nil
 	}
-	status := diskStatusOf(location.Directory)
-	location.ReservedSpace.Add(need)
-	if available := location.MinFreeSpace.AvailableSpace(status.Free, status.All); available > location.ReservedSpace.Load() {
-		location.AvailableSpace.Store(available - location.ReservedSpace.Load())
-	} else {
-		location.AvailableSpace.Store(0)
-	}
+	location.reserveSpace(need)
 	return location
+}
+
+func (l *DiskLocation) reserveSpace(need uint64) {
+	status := diskStatusOf(l.Directory)
+	l.ReservedSpace.Add(need)
+	if available := l.MinFreeSpace.AvailableSpace(status.Free, status.All); available > l.ReservedSpace.Load() {
+		l.AvailableSpace.Store(available - l.ReservedSpace.Load())
+	} else {
+		l.AvailableSpace.Store(0)
+	}
+}
+
+// ReserveReplacedLocation reserves need on the location where a remote-backed
+// copy can replace the replica of vid although ReserveFreeLocation refuses the
+// disk as low on space: one .idx takes the place of another and a local .dat
+// goes away, so the index disk only has to hold need bytes until the swap, and
+// the data disk the .vif and the .note.
+func (s *Store) ReserveReplacedLocation(vid needle.VolumeId, diskType DiskType, need uint64) *DiskLocation {
+	s.volumeCreateLock.Lock()
+	defer s.volumeCreateLock.Unlock()
+	for _, location := range s.Locations {
+		if location.DiskType != diskType || location.readOnlyMount || location.isDiskUnavailable.Load() {
+			continue
+		}
+		if _, found := location.FindVolume(vid); !found {
+			continue
+		}
+		if diskStatusOf(location.Directory).Free <= volumeCreateVifBytes {
+			continue
+		}
+		if diskStatusOf(location.IdxDirectory).Free > location.ReservedSpace.Load()+need {
+			location.reserveSpace(need)
+			return location
+		}
+	}
+	return nil
 }
 
 // ReleaseFreeLocation returns space ReserveFreeLocation charged when the copy
@@ -618,8 +649,11 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 	var quarantinedVolumes int
 	sendFullList, reportGeneration, reportPass := s.volumeReport.begin()
 	maxVolumeCounts := make(map[string]uint32)
-	// Per-disk effective max for DiskTag, captured alongside the per-type sum.
+	// Per-disk effective max and capacity for DiskTag, captured alongside the
+	// per-type sums.
 	diskMaxByID := make(map[int]int32)
+	diskTotalBytesByID := make(map[int]uint64)
+	diskFreeBytesByID := make(map[int]uint64)
 	diskTotalBytes := make(map[string]uint64)
 	diskFreeBytes := make(map[string]uint64)
 	var maxFileKey NeedleId
@@ -634,7 +668,7 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			continue
 		}
 		var deleteVids []needle.VolumeId
-		effectiveMaxCount := location.MaxVolumeCount
+		effectiveMaxCount := atomic.LoadInt32(&location.MaxVolumeCount)
 		if location.isDiskSpaceLow.Load() || location.readOnlyMount {
 			usedSlots := int32(location.LocalVolumesLen())
 			usedSlots += int32(erasure_coding.VolumeSlots(int64(location.EcShardCount())))
@@ -644,13 +678,13 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			effectiveMaxCount = 0
 		}
 		maxVolumeCounts[string(location.DiskType)] += uint32(effectiveMaxCount)
+		diskTotalBytesByID[diskID] = location.diskTotalBytes.Load()
+		diskFreeBytesByID[diskID] = location.diskFreeBytes.Load()
 		diskMaxByID[diskID] = effectiveMaxCount
 		// Sum physical capacity per disk type. This assumes one location per
 		// filesystem; if several -dir on one mount share a disk type, its total and
 		// free are both counted once per location, so the used ratio the balance
 		// gate relies on stays correct, but absolute capacity is over-reported.
-		// Reporting per physical disk (mirroring max_volume_count_by_disk) is the
-		// exact fix.
 		diskTotalBytes[string(location.DiskType)] += location.diskTotalBytes.Load()
 		diskFreeBytes[string(location.DiskType)] += location.diskFreeBytes.Load()
 		location.volumesLock.RLock()
@@ -691,7 +725,7 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			}
 
 			shouldDeleteVolume := false
-			if !v.expired(volumeMessage.Size, s.GetVolumeSizeLimit()) {
+			if v.beingWritten() || !v.expired(volumeMessage.Size, s.GetVolumeSizeLimit()) {
 				reportHash := reportHashOf(volumeMessage)
 				volumeDigest ^= reportHash
 				if s.volumeReport.record(volumeMessage, reportHash, reportPass) || sendFullList {
@@ -745,9 +779,9 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			// delete expired volumes.
 			location.volumesLock.Lock()
 			for _, vid := range deleteVids {
-				found, err := location.deleteVolumeById(vid, false, false, false)
+				deleted, err := location.deleteExpiredVolumeById(vid, s.GetVolumeSizeLimit())
 				if err == nil {
-					if found {
+					if deleted {
 						glog.V(0).Infof("volume %d is deleted", vid)
 					}
 				} else {
@@ -771,6 +805,8 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			DiskId:         uint32(diskID),
 			Tags:           append([]string(nil), loc.Tags...),
 			Type:           string(loc.DiskType),
+			TotalBytes:     diskTotalBytesByID[diskID],
+			FreeBytes:      diskFreeBytesByID[diskID],
 			MaxVolumeCount: int64(diskMaxByID[diskID]),
 		})
 	}
@@ -877,9 +913,20 @@ func reportHashOf(m *master_pb.VolumeInformationMessage) uint64 {
 
 // ResetVolumeReporting forgets what the master was told, so the next heartbeat
 // carries the whole list. Called when a connection is established, since a
-// reconnect may reach a master that knows nothing about this server.
+// reconnect may reach a master that knows nothing about this server. That list
+// is read from the volumes: a status kept from before the connection misses
+// the writes that landed while no master heard from this server, and a new
+// leader checks the file ids of a server's first report against what other
+// masters recorded.
 func (s *Store) ResetVolumeReporting() {
 	s.volumeReport.reset()
+	for _, location := range s.Locations {
+		location.volumesLock.RLock()
+		for _, v := range location.volumes {
+			v.forgetStatus()
+		}
+		location.volumesLock.RUnlock()
+	}
 }
 
 // AcceptVolumeChanges records that the master compares digests, so heartbeats
@@ -986,8 +1033,8 @@ func (s *Store) HasIoQuarantine() bool {
 }
 
 func (s *Store) LoadNewVolumes() {
-	for _, location := range s.Locations {
-		location.loadExistingVolumes(s.NeedleMapKind, 0)
+	for diskId, location := range s.Locations {
+		location.loadExistingVolumesWithId(s.NeedleMapKind, 0, uint32(diskId))
 	}
 }
 
@@ -1008,14 +1055,23 @@ func (s *Store) Close() {
 
 func (s *Store) WriteVolumeNeedle(i needle.VolumeId, n *needle.Needle, checkCookie bool, fsync bool) (isUnchanged bool, err error) {
 	if v := s.findVolume(i); v != nil {
-		if err = v.CheckWritable(); err != nil {
-			return
-		}
-		_, _, isUnchanged, err = v.writeNeedle2(n, checkCookie, fsync, s.isStopping.Load())
-		return
+		return s.WriteNeedle(v, n, checkCookie, fsync)
 	}
 	glog.V(0).Infoln("volume", i, "not found!")
 	err = fmt.Errorf("volume %d not found on %s:%d", i, s.Ip, s.Port)
+	return
+}
+
+// WriteNeedle writes to v itself, and fails if v no longer serves its id: it
+// was unmounted, or a copy on another disk is now found first.
+func (s *Store) WriteNeedle(v *Volume, n *needle.Needle, checkCookie bool, fsync bool) (isUnchanged bool, err error) {
+	if err = v.CheckWritable(); err != nil {
+		return
+	}
+	if s.findVolume(v.Id) != v {
+		return false, fmt.Errorf("volume %d was replaced during the write", v.Id)
+	}
+	_, _, isUnchanged, err = v.writeNeedle2(n, checkCookie, fsync, s.isStopping.Load())
 	return
 }
 
@@ -1080,6 +1136,10 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 		}
 	}
 	v.noWriteLock.Lock()
+	if v.writesStopped {
+		v.noWriteLock.Unlock()
+		return fmt.Errorf("volume %d is %w", i, ErrVolumeBeingReplaced)
+	}
 	if canDelete && !persist && v.noWriteOrDelete {
 		// a transient canDelete mark (the master's quarantine) must not
 		// relax a strict freeze, such as an encode's, that it raced
@@ -1137,6 +1197,10 @@ func (s *Store) MarkVolumeWritable(i needle.VolumeId, onlyCanDelete bool) error 
 		v.noWriteLock.Unlock()
 		return fmt.Errorf("volume %d cannot be marked writable: %w", i, v.UnavailableError())
 	}
+	if v.writesStopped {
+		v.noWriteLock.Unlock()
+		return fmt.Errorf("volume %d is %w", i, ErrVolumeBeingReplaced)
+	}
 	if onlyCanDelete && v.noWriteOrDelete {
 		v.noWriteLock.Unlock()
 		return ErrVolumeStrictReadOnly
@@ -1177,21 +1241,33 @@ func (s *Store) MarkVolumeWritable(i needle.VolumeId, onlyCanDelete bool) error 
 // succeed. A validator failure unloads the volume before returning the error,
 // so an invalid newly copied replica is never announced to the master.
 func (s *Store) MountVolume(i needle.VolumeId, collection *string, validators ...func(*Volume) error) error {
-	return s.mountVolume(i, collection, false, validators...)
+	return s.mountVolume(s.Locations, i, collection, false, nil, validators...)
 }
 
 // MountVolumeClaimed mounts a volume whose copy guard the caller already
 // holds, so the load guard does not skip the owner's own load.
 func (s *Store) MountVolumeClaimed(i needle.VolumeId, collection *string, validators ...func(*Volume) error) error {
-	return s.mountVolume(i, collection, true, validators...)
+	return s.mountVolume(s.Locations, i, collection, true, nil, validators...)
 }
 
-func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool, validators ...func(*Volume) error) error {
+// MountVolumeAt is MountVolumeClaimed for the files on one disk: another may
+// hold older files of the volume. It runs prepare before the volume can be
+// found.
+func (s *Store) MountVolumeAt(location *DiskLocation, i needle.VolumeId, collection *string, prepare func(*Volume), validators ...func(*Volume) error) error {
+	return s.mountVolume([]*DiskLocation{location}, i, collection, true, []func(*Volume){prepare}, validators...)
+}
+
+func (s *Store) mountVolume(locations []*DiskLocation, i needle.VolumeId, collection *string, ownLoad bool, prepare []func(*Volume), validators ...func(*Volume) error) error {
 	for diskId, location := range s.Locations {
-		if found := location.LoadVolume(uint32(diskId), i, s.NeedleMapKind, collection, ownLoad); found == true {
+		if !slices.Contains(locations, location) {
+			continue
+		}
+		if found := location.LoadVolume(uint32(diskId), i, s.NeedleMapKind, collection, ownLoad, prepare...); found == true {
 			glog.V(0).Infof("mount volume %d", i)
-			v := s.findVolume(i)
-			v.diskId = uint32(diskId) // Set disk ID when mounting
+			v, mounted := location.FindVolume(i)
+			if !mounted {
+				return fmt.Errorf("volume %d was deleted while it was being mounted", i)
+			}
 			for _, validator := range validators {
 				if validator == nil {
 					continue
@@ -1203,18 +1279,7 @@ func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool,
 					return err
 				}
 			}
-			readOnly, readOnlyCanDelete := v.reportedReadOnly()
-			s.NewVolumesChan <- &master_pb.VolumeShortInformationMessage{
-				Id:                uint32(v.Id),
-				Collection:        v.Collection,
-				ReplicaPlacement:  uint32(v.ReplicaPlacement.Byte()),
-				Version:           uint32(v.Version()),
-				Ttl:               v.Ttl.ToUint32(),
-				DiskType:          string(v.location.DiskType),
-				DiskId:            uint32(diskId),
-				ReadOnly:          readOnly,
-				ReadOnlyCanDelete: readOnlyCanDelete,
-			}
+			s.announceVolume(v)
 			s.UpdateMaxVolumeIdSeen(i)
 			return nil
 		}
@@ -1223,7 +1288,53 @@ func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool,
 	return fmt.Errorf("volume %d not found on disk", i)
 }
 
-func (s *Store) UnmountVolume(i needle.VolumeId) error {
+func (s *Store) announceVolume(v *Volume) {
+	readOnly, readOnlyCanDelete := v.reportedReadOnly()
+	s.NewVolumesChan <- &master_pb.VolumeShortInformationMessage{
+		Id:                uint32(v.Id),
+		Collection:        v.Collection,
+		ReplicaPlacement:  uint32(v.ReplicaPlacement.Byte()),
+		Version:           uint32(v.Version()),
+		Ttl:               v.Ttl.ToUint32(),
+		DiskType:          string(v.location.DiskType),
+		DiskId:            v.diskId,
+		ReadOnly:          readOnly,
+		ReadOnlyCanDelete: readOnlyCanDelete,
+	}
+}
+
+// ResumeVolumeWrites resumes a volume that was mounted with its writes stopped,
+// and so announced as read-only. One deleted since then is not announced again.
+func (s *Store) ResumeVolumeWrites(v *Volume) {
+	v.ResumeWrites()
+	if mounted, _ := v.location.FindVolume(v.Id); mounted == v {
+		s.announceVolume(v)
+	}
+}
+
+// DropUnreportedVolumes drops queued announcements of volumes that the full
+// heartbeat leaves out: removed since, on an unavailable disk, closed or without
+// its .dat, expired, or quarantined. A removal is queued once the volume is
+// gone, so the master hears of it after the announcement of a volume that is
+// still here.
+func (s *Store) DropUnreportedVolumes(announced []*master_pb.VolumeShortInformationMessage) []*master_pb.VolumeShortInformationMessage {
+	return slices.DeleteFunc(announced, func(m *master_pb.VolumeShortInformationMessage) bool {
+		location := s.Locations[m.DiskId]
+		v, found := location.FindVolume(needle.VolumeId(m.Id))
+		if !found || location.isDiskUnavailable.Load() {
+			return true
+		}
+		_, reported := v.ToVolumeInformationMessage(nil)
+		if reported == nil || (!v.beingWritten() && v.expired(reported.Size, s.GetVolumeSizeLimit())) {
+			return true
+		}
+		ioErr, ioCount, quarantined := v.getIoErrorState()
+		return quarantined || (ioErr != nil && ioCount >= IoErrorTolerance)
+	})
+}
+
+// UnmountVolume unloads every copy of the volume, or only the given ones.
+func (s *Store) UnmountVolume(i needle.VolumeId, only ...*Volume) error {
 	// A volume id can be mounted on more than one disk of this server (e.g. a stale
 	// twin re-attached after a disk repair, since NewStore has no cross-disk
 	// duplicate guard). Unmount every copy, not just the first match, so a stale
@@ -1232,7 +1343,7 @@ func (s *Store) UnmountVolume(i needle.VolumeId) error {
 	var errs []error
 	for _, location := range s.Locations {
 		v, found := location.FindVolume(i)
-		if !found {
+		if !found || (len(only) > 0 && !slices.Contains(only, v)) {
 			continue
 		}
 		readOnly, readOnlyCanDelete := v.reportedReadOnly()

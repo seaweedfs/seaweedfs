@@ -63,6 +63,49 @@ func (v *Volume) Destroy(onlyEmpty bool, onlyGarbage bool, keepRemoteData bool) 
 	return v.destroyLocked(onlyEmpty, onlyGarbage, keepRemoteData)
 }
 
+// destroyIfExpired is Destroy for a TTL volume the heartbeat found expired and
+// past its removal delay. The heartbeat decides from the status last read,
+// which does not wait for a write in progress, and from the modified time,
+// which that write renews only once it is done. So the volume is checked
+// again here, under the locks a write holds until it is done: a write that
+// landed first keeps the volume, and none can land after. A write still in
+// progress keeps the volume for this heartbeat instead of being waited for,
+// since the caller holds the location's volumesLock for writing; the next
+// heartbeat decides with the time that write renews. destroyed is false when
+// the volume is kept.
+func (v *Volume) destroyIfExpired(volumeSizeLimit uint64) (destroyed bool, err error) {
+	// Claimed and locked as Destroy does.
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return false, v.compactingError()
+	}
+	if !v.dataFileSyncLock.TryLock() {
+		v.isCompactionInProgress.Store(false)
+		glog.V(0).Infof("volume %d is expired but being written, keeping it for now", v.Id)
+		return false, nil
+	}
+	defer v.dataFileSyncLock.Unlock()
+	v.dataFileAccessLock.Lock()
+	defer v.dataFileAccessLock.Unlock()
+	v.isCompactionInProgress.Store(false)
+
+	// The live size, read directly: a status read would wait on the lock
+	// held here, or report the status read before.
+	var contentSize uint64
+	if v.DataBackend != nil {
+		if datFileSize, _, e := v.DataBackend.GetStat(); e == nil {
+			contentSize = uint64(datFileSize)
+		}
+	}
+	if !v.expired(contentSize, volumeSizeLimit) || !v.expiredLongEnough(MAX_TTL_VOLUME_REMOVAL_DELAY) {
+		glog.V(0).Infof("volume %d was written since it expired, keeping it", v.Id)
+		return false, nil
+	}
+	if err = v.destroyLocked(false, false, false); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // destroyLocked is Destroy for callers already holding dataFileAccessLock,
 // e.g. a guarded multi-copy delete that pins every copy under one lock span
 // so validation and removal cannot be split by a write.
@@ -338,7 +381,9 @@ func (v *Volume) writeNeedle2(n *needle.Needle, checkCookie bool, fsync bool, is
 		return 0, 0, false, err
 	}
 
-	defer v.untrackPendingWrite(v.trackPendingWrite(n))
+	pending := v.trackVolumeWrite(n)
+	defer pending.Untrack()
+	v.noteRewrite(pending, v.checkRewrite(n, pending))
 
 	if n.Ttl == needle.EMPTY_TTL && v.Ttl != needle.EMPTY_TTL {
 		n.SetHasTtl()
@@ -383,22 +428,35 @@ func (v *Volume) appendWriteRequest(n *needle.Needle, checkCookie bool, fsync bo
 	}
 	// A write cancelled before it got here must not append: its delete may
 	// already be durable, and an unsynced row could outlive its tombstone.
-	if v.isCancelledWrite(n) {
-		return 0, 0, false, fmt.Errorf("needle %s: %w", needle.NewFileIdFromNeedle(v.Id, n), ErrorDeleted)
+	if err := v.CheckCancelledWrite(n); err != nil {
+		return 0, 0, false, err
 	}
-	if v.isFileUnchanged(n) {
+	nv, ok := v.nm.Get(n.Id)
+	rewrite := v.rewriteFor(n, nv, ok)
+	if rewrite != nil {
+		// isFileUnchanged's rule: a needle with a TTL is always rewritten.
+		if rewrite.same && v.Ttl.String() == "" && !n.HasTtl() && !rewrite.header.HasTtl() {
+			n.DataSize = uint32(len(n.Data))
+			size = Size(n.DataSize)
+			isUnchanged = true
+			return
+		}
+	} else if v.isFileUnchanged(n) {
 		size = Size(n.DataSize)
 		isUnchanged = true
 		return
 	}
 
 	// check whether existing needle cookie matches
-	nv, ok := v.nm.Get(n.Id)
 	if ok && !nv.Offset.IsZero() {
-		existingNeedle, _, _, existingNeedleReadErr := needle.ReadNeedleHeader(v.DataBackend, v.Version(), nv.Offset.ToActualOffset())
-		if existingNeedleReadErr != nil {
-			err = fmt.Errorf("reading existing needle: %w", existingNeedleReadErr)
-			return
+		existingNeedle := rewrite.storedHeader()
+		if existingNeedle == nil {
+			var existingNeedleReadErr error
+			existingNeedle, _, _, existingNeedleReadErr = needle.ReadNeedleHeader(v.DataBackend, v.Version(), nv.Offset.ToActualOffset())
+			if existingNeedleReadErr != nil {
+				err = fmt.Errorf("reading existing needle: %w", existingNeedleReadErr)
+				return
+			}
 		}
 		if existingNeedle.Id != n.Id && existingNeedle.Size != nv.Size &&
 			OffsetSize == 4 && nv.Offset.ToActualOffset() < int64(MaxPossibleVolumeSize) {
@@ -480,6 +538,16 @@ func (v *Volume) publishWriteRequest(n *needle.Needle, offset uint64, fsync bool
 	return
 }
 
+func (v *Volume) checkDeletable() error {
+	if err := v.UnavailableError(); err != nil {
+		return err
+	}
+	if _, noWriteOrDelete, _, _ := v.ReadOnlyReasons(); noWriteOrDelete {
+		return fmt.Errorf("volume %d is read only", v.Id)
+	}
+	return nil
+}
+
 func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 	// glog.V(4).Infof("delete needle %s", needle.NewFileIdFromNeedle(v.Id, n).String())
 	v.dataFileSyncLock.Lock()
@@ -487,11 +555,8 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
 
-	if err := v.UnavailableError(); err != nil {
+	if err := v.checkDeletable(); err != nil {
 		return 0, err
-	}
-	if _, noWriteOrDelete, _, _ := v.ReadOnlyReasons(); noWriteOrDelete {
-		return 0, fmt.Errorf("volume %d is read only", v.Id)
 	}
 
 	if v.nm == nil {
@@ -544,6 +609,10 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 // deleteNeedle2 acknowledges a durable delete only once its tombstone and .idx
 // row are on disk, through the batch worker like a durable write.
 func (v *Volume) deleteNeedle2(n *needle.Needle, fsync bool) (Size, error) {
+	// A refused delete must not cancel a write that can still land.
+	if err := v.checkDeletable(); err != nil {
+		return 0, err
+	}
 	v.CancelPendingWrites(n.Id, n.Cookie)
 
 	if !fsync {
@@ -692,10 +761,8 @@ func (v *Volume) processBatchRun(run []*needle.AsyncRequest) {
 				run[i].UpdateResult(offset, uint64(size), isUnchanged, err)
 			}
 		} else {
-			if unavailableErr := v.UnavailableError(); unavailableErr != nil {
-				run[i].UpdateResult(0, 0, false, unavailableErr)
-			} else if _, noWriteOrDelete, _, _ := v.ReadOnlyReasons(); noWriteOrDelete {
-				run[i].UpdateResult(0, 0, false, fmt.Errorf("volume %d is read only", v.Id))
+			if refusedErr := v.checkDeletable(); refusedErr != nil {
+				run[i].UpdateResult(0, 0, false, refusedErr)
 			} else {
 				size, offset, tombstoned, err := v.appendDeleteRequest(run[i].N)
 				if err == nil {

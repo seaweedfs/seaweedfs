@@ -213,20 +213,13 @@ func (ms *MasterServer) isKnownPingTarget(ctx context.Context, target string, ta
 		}
 		return false
 	case cluster.MasterType:
-		if ms.option != nil && ms.option.Master.Equals(addr) {
-			return true
-		}
-		if ms.MasterClient != nil {
-			_, ok := ms.MasterClient.ListMasterSet()[addr.ToHttpAddress()]
-			return ok
-		}
-		return false
+		return ms.isConfiguredMaster(addr)
 	}
 	return false
 }
 
 // isConfiguredMaster reports whether addr is this master or one of -peers,
-// compared by gRPC endpoint since that is what raft admission dials.
+// compared by gRPC endpoint since that is what raft admission and Ping dial.
 func (ms *MasterServer) isConfiguredMaster(addr pb.ServerAddress) bool {
 	grpcAddress := addr.ToGrpcAddress()
 	if ms.option != nil && ms.option.Master.ToGrpcAddress() == grpcAddress {
@@ -248,9 +241,17 @@ func (ms *MasterServer) Ping(ctx context.Context, req *master_pb.PingRequest) (r
 		StartTimeNs: time.Now().UnixNano(),
 	}
 	// Empty target is a self-liveness probe and stays unauthenticated.
-	if req.Target != "" && !ms.isKnownPingTarget(ctx, req.Target, req.TargetType) {
-		resp.StopTimeNs = time.Now().UnixNano()
-		return resp, status.Errorf(codes.InvalidArgument, "unknown ping target %s of type %s", req.Target, req.TargetType)
+	if req.Target != "" {
+		// Master targets are configured; the others register their own address.
+		if req.TargetType != cluster.MasterType {
+			if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+				return nil, err
+			}
+		}
+		if !ms.isKnownPingTarget(ctx, req.Target, req.TargetType) {
+			resp.StopTimeNs = time.Now().UnixNano()
+			return resp, status.Errorf(codes.InvalidArgument, "unknown ping target %s of type %s", req.Target, req.TargetType)
+		}
 	}
 	if req.TargetType == cluster.FilerType {
 		pingErr = pb.WithFilerClient(false, 0, pb.ServerAddress(req.Target), ms.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {

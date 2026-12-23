@@ -469,12 +469,123 @@ impl Needle {
         Ok(())
     }
 
+    // ---- Comparison with a stored record ----
+
+    /// Reads only the header (cookie, id and size) of the record of `size`
+    /// at `offset`, for a write that is appended whatever the record holds
+    /// but still checks its cookie against it. `NotComparable`, as from
+    /// `compare_stored`, when the offset holds another record or the read
+    /// fails. Mirrors Go's Needle.StoredHeader.
+    pub fn stored_header(
+        &self,
+        mut read_at: impl FnMut(&mut [u8], u64) -> std::io::Result<()>,
+        offset: u64,
+        size: Size,
+    ) -> Result<Needle, NotComparable> {
+        let mut head = [0u8; NEEDLE_HEADER_SIZE];
+        read_at(&mut head, offset).map_err(|_| NotComparable)?;
+        self.parse_stored_header(&head, size)
+    }
+
+    /// The header at the start of `head`, which must be this needle's record
+    /// of `size`.
+    fn parse_stored_header(&self, head: &[u8], size: Size) -> Result<Needle, NotComparable> {
+        let mut stored = Needle::default();
+        stored.read_header(head);
+        if stored.id != self.id || stored.size != size {
+            return Err(NotComparable);
+        }
+        Ok(stored)
+    }
+
+    /// Reports whether the record of `size` at `offset`, read through
+    /// `read_at`, holds this needle's cookie, checksum and data: the answer
+    /// of reading it with `read_bytes` and comparing cookie, checksum and
+    /// data, as a write of an existing file id does, while holding at most
+    /// `buf.len()` bytes of the data at a time. It also returns the stored
+    /// header (cookie, id and size) for the write's cookie check and, when
+    /// the record could be read to its end, its flags (whether it has a TTL).
+    /// A record with another cookie is not the same, and its data is not read.
+    ///
+    /// A record that fails `read_bytes`' checks (sizes out of range, a CRC
+    /// that does not match its data) is reported as not the same, as
+    /// `read_bytes`' error is. `NotComparable` when the offset holds another
+    /// record, the read fails or the record is version 1: the caller then
+    /// compares the way it would without this.
+    pub fn compare_stored(
+        &self,
+        mut read_at: impl FnMut(&mut [u8], u64) -> std::io::Result<()>,
+        offset: u64,
+        size: Size,
+        version: Version,
+        buf: &mut [u8],
+    ) -> Result<(Needle, bool), NotComparable> {
+        if version == VERSION_1 || size.0 < DATA_SIZE_SIZE as i32 || buf.is_empty() {
+            return Err(NotComparable);
+        }
+        let mut head = [0u8; NEEDLE_HEADER_SIZE + DATA_SIZE_SIZE];
+        read_at(&mut head, offset).map_err(|_| NotComparable)?;
+        let mut stored = self.parse_stored_header(&head, size)?;
+        if stored.cookie != self.cookie {
+            return Ok((stored, false));
+        }
+        let data_size = u32::from_be_bytes([
+            head[NEEDLE_HEADER_SIZE],
+            head[NEEDLE_HEADER_SIZE + 1],
+            head[NEEDLE_HEADER_SIZE + 2],
+            head[NEEDLE_HEADER_SIZE + 3],
+        ]);
+        if u64::from(data_size) + DATA_SIZE_SIZE as u64 > size.0 as u64
+            || data_size as usize != self.data.len()
+        {
+            return Ok((stored, false));
+        }
+        let data_size = data_size as usize;
+
+        let mut crc = CRC(0);
+        let data_start = offset + head.len() as u64;
+        let mut done = 0;
+        while done < data_size {
+            let len = buf.len().min(data_size - done);
+            let chunk = &mut buf[..len];
+            read_at(chunk, data_start + done as u64).map_err(|_| NotComparable)?;
+            if chunk[..] != self.data[done..done + len] {
+                return Ok((stored, false));
+            }
+            crc = crc.update(chunk);
+            done += len;
+        }
+
+        // The fields after the data, then the checksum and the rest of the
+        // record's tail, which read_bytes requires too.
+        let body_rest = size.0 as usize - DATA_SIZE_SIZE - data_size;
+        let tail_len = get_actual_size(size, version) as usize - head.len() - data_size;
+        let mut tail = vec![0u8; tail_len];
+        read_at(&mut tail, data_start + data_size as u64).map_err(|_| NotComparable)?;
+        if stored.read_body_v2_non_data(&tail[..body_rest]).is_err() {
+            return Ok((stored, false));
+        }
+        let mut checksum = CRC(u32::from_be_bytes([
+            tail[body_rest],
+            tail[body_rest + 1],
+            tail[body_rest + 2],
+            tail[body_rest + 3],
+        ]));
+        if data_size > 0 {
+            if checksum != crc && checksum.0 != crc.legacy_value() {
+                return Ok((stored, false));
+            }
+            checksum = crc;
+        }
+        stored.checksum = checksum;
+        let same = stored.cookie == self.cookie && checksum == self.checksum;
+        Ok((stored, same))
+    }
+
     // ---- Write (serialize) ----
 
     /// Serialize the needle to bytes for writing to a .dat file (Version 2/3).
     pub fn write_bytes(&mut self, version: Version) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(256);
-
         // Compute sizes (matching Go writeNeedleCommon)
         if self.name.len() >= 255 {
             self.name_size = 255;
@@ -506,6 +617,10 @@ impl Needle {
         } else {
             self.size = Size(0);
         }
+
+        // The record is built in a buffer of its own length: one that grew as
+        // the fields were appended doubled once the data had filled it.
+        let mut buf = Vec::with_capacity(get_actual_size(self.size, version) as usize);
 
         // Header: Cookie(4) + NeedleId(8) + Size(4) = 16 bytes
         let mut header = [0u8; NEEDLE_HEADER_SIZE];
@@ -849,6 +964,11 @@ pub fn parse_needle_id_cookie(s: &str) -> Result<(NeedleId, Cookie), String> {
 // Errors
 // ============================================================================
 
+/// `Needle::compare_stored` could not tell: the offset holds another record,
+/// the read failed or the record is version 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotComparable;
+
 #[derive(Debug, thiserror::Error)]
 pub enum NeedleError {
     #[error(
@@ -996,6 +1116,31 @@ mod tests {
     }
 
     #[test]
+    fn test_write_bytes_buffer_is_the_record_length() {
+        for version in [VERSION_2, VERSION_3] {
+            let mut n = Needle {
+                cookie: Cookie(1),
+                id: NeedleId(2),
+                data: vec![7u8; 1 << 20],
+                ..Needle::default()
+            };
+            n.set_has_name();
+            n.name = b"chunk.bin".to_vec();
+            n.set_has_last_modified_date();
+
+            let bytes = n.write_bytes(version);
+            assert_eq!(bytes.len() as i64, get_actual_size(n.size, version));
+            assert_eq!(
+                bytes.capacity(),
+                bytes.len(),
+                "a {} byte record in a buffer of {} bytes",
+                bytes.len(),
+                bytes.capacity()
+            );
+        }
+    }
+
+    #[test]
     fn test_read_bytes_meta_only_handles_tombstone_v3() {
         let mut tombstone = Needle {
             cookie: Cookie(0x1234abcd),
@@ -1132,5 +1277,344 @@ mod tests {
         assert!(validate_wire_size(Size(1 << 30)).is_ok());
         assert!(validate_wire_size(Size((1 << 30) + 1)).is_err());
         assert!(validate_wire_size(Size(i32::MAX)).is_err());
+    }
+
+    /// A small deterministic generator, so a failing case can be replayed.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            (0..len).map(|_| self.next() as u8).collect()
+        }
+    }
+
+    fn read_from(file: &[u8]) -> impl FnMut(&mut [u8], u64) -> std::io::Result<()> + '_ {
+        |buf, at| {
+            let at = at as usize;
+            match file.get(at..at + buf.len()) {
+                Some(src) => {
+                    buf.copy_from_slice(src);
+                    Ok(())
+                }
+                None => Err(std::io::ErrorKind::UnexpectedEof.into()),
+            }
+        }
+    }
+
+    /// The comparison a write of an existing file id makes without
+    /// compare_stored: the whole record through read_bytes.
+    fn same_as_stored_by_read_bytes(
+        n: &Needle,
+        file: &[u8],
+        offset: usize,
+        size: Size,
+        version: Version,
+    ) -> bool {
+        let Some(record) = file.get(offset..offset + get_actual_size(size, version) as usize)
+        else {
+            return false;
+        };
+        let mut old = Needle::default();
+        old.read_bytes(record, offset as i64, size, version).is_ok()
+            && old.cookie == n.cookie
+            && old.checksum == n.checksum
+            && old.data == n.data
+    }
+
+    fn stored_needle(rnd: &mut Lcg, id: u64, data_size: usize) -> Needle {
+        let mut n = Needle {
+            id: NeedleId(id),
+            cookie: Cookie(rnd.next() as u32),
+            data: rnd.bytes(data_size),
+            ..Needle::default()
+        };
+        if rnd.below(2) == 0 {
+            n.name = format!("file-{id}.bin").into_bytes();
+            n.set_has_name();
+        }
+        if rnd.below(2) == 0 {
+            n.mime = b"application/octet-stream".to_vec();
+            n.set_has_mime();
+        }
+        if rnd.below(2) == 0 {
+            n.last_modified = 1_700_000_000 + id;
+            n.set_has_last_modified_date();
+        }
+        if rnd.below(2) == 0 {
+            n.ttl = Some(TTL::read("3d").unwrap());
+            n.set_has_ttl();
+        }
+        if rnd.below(2) == 0 {
+            n.pairs = br#"{"k":"v"}"#.to_vec();
+            n.pairs_size = n.pairs.len() as u16;
+            n.set_has_pairs();
+        }
+        n
+    }
+
+    /// The write that arrives: same id, and the same or another cookie and data.
+    fn arriving_needle(rnd: &mut Lcg, stored: &Needle, variant: usize) -> Needle {
+        let mut n = Needle {
+            id: stored.id,
+            cookie: stored.cookie,
+            data: stored.data.clone(),
+            ..Needle::default()
+        };
+        match variant {
+            1 => n.cookie = Cookie(n.cookie.0.wrapping_add(1)),
+            2 if !n.data.is_empty() => {
+                let i = rnd.below(n.data.len());
+                n.data[i] ^= 0x40;
+            }
+            3 => n.data.push(b'x'),
+            4 => {
+                n.data.pop();
+            }
+            _ => {}
+        }
+        n.checksum = CRC::new(&n.data);
+        n
+    }
+
+    /// compare_stored answers as the read_bytes comparison does for every
+    /// record shape and every kind of difference, including stored records
+    /// whose data, checksum or trailing fields are damaged or whose end is
+    /// cut off, while reading the data through a buffer smaller than it.
+    #[test]
+    fn test_compare_stored_answers_as_read_bytes() {
+        let mut rnd = Lcg(1);
+        for version in [VERSION_2, VERSION_3] {
+            let mut file = vec![0u8; 8];
+            let mut records = Vec::new();
+            for i in 0..400u64 {
+                let sizes = [0, 1, 999, 1000, 1001, 5000];
+                let mut stored = stored_needle(&mut rnd, i + 1, sizes[i as usize % sizes.len()]);
+                stored.append_at_ns = 1_700_000_000_000_000_000 + i;
+                let offset = file.len();
+                file.extend_from_slice(&stored.write_bytes(version));
+                records.push((stored, offset));
+            }
+            // The last record's tail is cut off, as a torn append leaves it.
+            let last = records.last().unwrap().1;
+            let torn = file.len() - 3;
+            for (i, (stored, offset)) in records.iter().enumerate() {
+                let size = stored.size; // the record's size, as the needle map holds it
+                let data_at = offset + NEEDLE_HEADER_SIZE + DATA_SIZE_SIZE;
+                let damage = i % 7;
+                match damage {
+                    1 if !stored.data.is_empty() => {
+                        let at = data_at + rnd.below(stored.data.len());
+                        file[at] ^= 0xff;
+                    }
+                    2 => file[offset + NEEDLE_HEADER_SIZE + size.0 as usize] ^= 0xff,
+                    // the flags after the data, which can make the trailing fields overrun
+                    3 => file[data_at + stored.data.len()] ^= 0xff,
+                    _ => {}
+                }
+            }
+            file.truncate(torn);
+
+            let mut buf = vec![0u8; 1000];
+            for (i, (stored, offset)) in records.iter().enumerate() {
+                let size = stored.size;
+                for variant in 0..=4 {
+                    let n = arriving_needle(&mut rnd, stored, variant);
+                    let want = same_as_stored_by_read_bytes(&n, &file, *offset, size, version);
+                    let got =
+                        n.compare_stored(read_from(&file), *offset as u64, size, version, &mut buf);
+                    if size.0 < DATA_SIZE_SIZE as i32 {
+                        // an empty record holds no data size to read
+                        assert_eq!(got.unwrap_err(), NotComparable, "v{} record {i}", version.0);
+                        continue;
+                    }
+                    if *offset == last && variant == 0 {
+                        // The torn record cannot be read whole: no answer.
+                        assert_eq!(
+                            got.unwrap_err(),
+                            NotComparable,
+                            "v{} torn record",
+                            version.0
+                        );
+                        continue;
+                    }
+                    let (header, same) = match got {
+                        Ok(got) => got,
+                        // a torn record that differs early is answered; one
+                        // that matches up to the cut is not
+                        Err(NotComparable) if *offset == last => continue,
+                        Err(e) => panic!("v{} record {i} variant {variant}: {e:?}", version.0),
+                    };
+                    assert_eq!(
+                        same,
+                        want,
+                        "v{} record {i} ({} bytes) damage {} variant {variant}",
+                        version.0,
+                        stored.data.len(),
+                        i % 7
+                    );
+                    assert_eq!(
+                        (header.id, header.size, header.cookie),
+                        (stored.id, size, stored.cookie),
+                        "v{} record {i}: stored header",
+                        version.0
+                    );
+                    if same && i % 7 != 3 {
+                        assert_eq!(
+                            header.has_ttl(),
+                            stored.has_ttl(),
+                            "record {i}: stored flags"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where the offset holds another record, or the record cannot be read,
+    /// the caller has to decide: compare_stored says so instead of answering.
+    #[test]
+    fn test_compare_stored_refuses_what_it_cannot_compare() {
+        let mut rnd = Lcg(2);
+        let mut stored = stored_needle(&mut rnd, 7, 300);
+        let mut file = vec![0u8; 8];
+        file.extend_from_slice(&stored.write_bytes(VERSION_3));
+        let (offset, size) = (8u64, stored.size);
+        let n = arriving_needle(&mut rnd, &stored, 0);
+        let other = Needle {
+            id: NeedleId(8),
+            ..n.clone()
+        };
+        let mut buf = vec![0u8; 64];
+
+        let cases = [
+            (
+                "another id",
+                other.compare_stored(read_from(&file), offset, size, VERSION_3, &mut buf),
+            ),
+            (
+                "another size",
+                n.compare_stored(
+                    read_from(&file),
+                    offset,
+                    Size(size.0 + 1),
+                    VERSION_3,
+                    &mut buf,
+                ),
+            ),
+            (
+                "version 1",
+                n.compare_stored(read_from(&file), offset, size, VERSION_1, &mut buf),
+            ),
+            (
+                "past the end",
+                n.compare_stored(
+                    read_from(&file),
+                    offset + (1 << 20),
+                    size,
+                    VERSION_3,
+                    &mut buf,
+                ),
+            ),
+            (
+                "no buffer",
+                n.compare_stored(read_from(&file), offset, size, VERSION_3, &mut []),
+            ),
+            (
+                "a failing read",
+                n.compare_stored(
+                    |_: &mut [u8], _| Err(std::io::Error::other("closed")),
+                    offset,
+                    size,
+                    VERSION_3,
+                    &mut buf,
+                ),
+            ),
+        ];
+        for (name, got) in cases {
+            assert_eq!(got.err(), Some(NotComparable), "{name}");
+        }
+        let (_, same) = n
+            .compare_stored(read_from(&file), offset, size, VERSION_3, &mut buf)
+            .unwrap();
+        assert!(same, "the record itself");
+
+        // stored_header, for a write that is appended whatever the record
+        // holds, refuses the same records and reads only the header of this
+        // one.
+        let headers = [
+            (
+                "another id",
+                other.stored_header(read_from(&file), offset, size),
+            ),
+            (
+                "another size",
+                n.stored_header(read_from(&file), offset, Size(size.0 + 1)),
+            ),
+            (
+                "past the end",
+                n.stored_header(read_from(&file), offset + (1 << 20), size),
+            ),
+            (
+                "a failing read",
+                n.stored_header(
+                    |_: &mut [u8], _| Err(std::io::Error::other("closed")),
+                    offset,
+                    size,
+                ),
+            ),
+        ];
+        for (name, got) in headers {
+            assert_eq!(got.err(), Some(NotComparable), "{name} header");
+        }
+        let header = n.stored_header(read_from(&file), offset, size).unwrap();
+        assert_eq!(
+            (header.cookie, header.id, header.size),
+            (stored.cookie, stored.id, size),
+            "the record's header"
+        );
+    }
+
+    /// A write with another cookie is refused under the locks whatever the
+    /// record holds, so only the record's header is read for it.
+    #[test]
+    fn test_compare_stored_reads_only_the_header_for_another_cookie() {
+        let mut rnd = Lcg(3);
+        let mut stored = stored_needle(&mut rnd, 9, 4096);
+        let mut file = vec![0u8; 8];
+        file.extend_from_slice(&stored.write_bytes(VERSION_3));
+        let n = arriving_needle(&mut rnd, &stored, 1);
+        let mut reads = Vec::new();
+        let mut read = read_from(&file);
+        let (header, same) = n
+            .compare_stored(
+                |buf: &mut [u8], at| {
+                    reads.push((at, buf.len()));
+                    read(buf, at)
+                },
+                8,
+                stored.size,
+                VERSION_3,
+                &mut [0u8; 1024],
+            )
+            .unwrap();
+        assert!(!same);
+        assert_eq!(header.cookie, stored.cookie);
+        assert_eq!(
+            reads,
+            [(8, NEEDLE_HEADER_SIZE + DATA_SIZE_SIZE)],
+            "reads of a record with another cookie"
+        );
     }
 }

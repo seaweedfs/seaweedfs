@@ -197,6 +197,59 @@ func TestParseRequest(t *testing.T) {
 			},
 		},
 		{
+			name: "preflight request with empty header names",
+			req: &http.Request{
+				Method: "OPTIONS",
+				Header: http.Header{
+					"Origin":                         []string{"http://example.com"},
+					"Access-Control-Request-Method":  []string{"PUT"},
+					"Access-Control-Request-Headers": []string{" , Content-Type,, "},
+				},
+			},
+			want: &CORSRequest{
+				Origin:                      "http://example.com",
+				Method:                      "OPTIONS",
+				IsPreflightRequest:          true,
+				AccessControlRequestMethod:  "PUT",
+				AccessControlRequestHeaders: []string{"Content-Type"},
+			},
+		},
+		{
+			name: "preflight request with only empty header names",
+			req: &http.Request{
+				Method: "OPTIONS",
+				Header: http.Header{
+					"Origin":                         []string{"http://example.com"},
+					"Access-Control-Request-Method":  []string{"PUT"},
+					"Access-Control-Request-Headers": []string{","},
+				},
+			},
+			want: &CORSRequest{
+				Origin:                     "http://example.com",
+				Method:                     "OPTIONS",
+				IsPreflightRequest:         true,
+				AccessControlRequestMethod: "PUT",
+			},
+		},
+		{
+			name: "preflight request with repeated header fields",
+			req: &http.Request{
+				Method: "OPTIONS",
+				Header: http.Header{
+					"Origin":                         []string{"http://example.com"},
+					"Access-Control-Request-Method":  []string{"PUT"},
+					"Access-Control-Request-Headers": []string{"", "Content-Type", "x-amz-meta-a, x-amz-meta-b"},
+				},
+			},
+			want: &CORSRequest{
+				Origin:                      "http://example.com",
+				Method:                      "OPTIONS",
+				IsPreflightRequest:          true,
+				AccessControlRequestMethod:  "PUT",
+				AccessControlRequestHeaders: []string{"Content-Type", "x-amz-meta-a", "x-amz-meta-b"},
+			},
+		},
+		{
 			name: "request without origin",
 			req: &http.Request{
 				Method: "GET",
@@ -329,7 +382,7 @@ func TestMatchesHeader(t *testing.T) {
 			name:           "empty allowed headers",
 			allowedHeaders: []string{},
 			header:         "Content-Type",
-			want:           true,
+			want:           false,
 		},
 		{
 			name:           "wildcard match",
@@ -468,9 +521,55 @@ func TestEvaluateRequest(t *testing.T) {
 				AccessControlRequestMethod:  "POST",
 				AccessControlRequestHeaders: []string{"Authorization"},
 			},
+			want:    nil,
+			wantErr: true,
+		},
+		{
+			name:   "preflight request falls through to later rule matching method",
+			config: config,
+			corsReq: &CORSRequest{
+				Origin:                     "http://example.com",
+				Method:                     "OPTIONS",
+				IsPreflightRequest:         true,
+				AccessControlRequestMethod: "PUT",
+			},
 			want: &CORSResponse{
-				AllowOrigin: "http://example.com",
-				// No AllowMethods, AllowHeaders, or AllowCredentials because the requested header is forbidden
+				AllowOrigin:      "http://example.com",
+				AllowMethods:     "PUT",
+				AllowCredentials: true,
+			},
+			wantErr: false,
+		},
+		{
+			name: "preflight request falls through to later rule matching requested headers",
+			config: &CORSConfiguration{
+				CORSRules: []CORSRule{
+					{
+						AllowedOrigins: []string{"http://example.com"},
+						AllowedMethods: []string{"POST"},
+						AllowedHeaders: []string{"Content-Type"},
+					},
+					{
+						AllowedOrigins: []string{"*"},
+						AllowedMethods: []string{"POST"},
+						AllowedHeaders: []string{"Authorization"},
+						MaxAgeSeconds:  intPtr(600),
+					},
+				},
+			},
+			corsReq: &CORSRequest{
+				Origin:                      "http://example.com",
+				Method:                      "OPTIONS",
+				IsPreflightRequest:          true,
+				AccessControlRequestMethod:  "POST",
+				AccessControlRequestHeaders: []string{"Authorization"},
+			},
+			want: &CORSResponse{
+				AllowOrigin:      "http://example.com",
+				AllowMethods:     "POST",
+				AllowHeaders:     "Authorization",
+				MaxAge:           "600",
+				AllowCredentials: true,
 			},
 			wantErr: false,
 		},

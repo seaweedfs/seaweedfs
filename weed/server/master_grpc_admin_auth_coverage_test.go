@@ -19,7 +19,6 @@ var ungatedMasterRPCs = map[string]string{
 	"VacuumVolume":           "filer remote-cache eviction vacuums the volumes it emptied",
 	"VolumeMarkReadonly":     "volume servers report their own read-only state",
 	"GetMasterConfiguration": "volume servers, filers and gateways load cluster settings at startup",
-	"Ping":                   "liveness probe; targets are limited to known peers",
 
 	"Statistics":             "read-only usage, the filer's statfs",
 	"CollectionList":         "read-only, filers and S3 gateways list collections",

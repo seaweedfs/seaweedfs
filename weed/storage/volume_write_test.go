@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,6 +65,116 @@ func TestSearchVolumesWithDeletedNeedles(t *testing.T) {
 	}
 	fmt.Printf("offset: %v, isLast: %v\n", offset.ToActualOffset(), isLast)
 
+}
+
+// Records are not always in the order of their append times: a vacuum writes
+// them in key order, and a repair copies them with their original time. A tail
+// sends each one it has not covered, and nothing again before a vacuum.
+func TestSearchTail(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.Version3, 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	write := func(id uint64) uint64 {
+		t.Helper()
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+			t.Fatalf("write needle %d: %v", id, err)
+		}
+		return v.lastAppendAtNs
+	}
+	vacuum := func() {
+		t.Helper()
+		if err := v.CompactByIndex(nil); err != nil {
+			t.Fatalf("compact: %v", err)
+		}
+		if err := v.CommitCompact(); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+	}
+	search := func(sinceNs uint64, position *TailPosition) TailScan {
+		t.Helper()
+		scan, err := v.SearchTail(sinceNs, position)
+		if err != nil {
+			t.Fatalf("search: %v", err)
+		}
+		return scan
+	}
+	expect := func(step string, scan TailScan, want ...types.NeedleId) {
+		t.Helper()
+		var got []types.NeedleId
+		if err := scan.Visit(func() error { return nil }, func(n *needle.Needle, _, _ []byte) error {
+			got = append(got, n.Id)
+			return nil
+		}); err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: sent %v, err %v, want %v", step, got, err, want)
+		}
+	}
+
+	var position TailPosition
+	write(1)
+	since := write(2)
+	write(3)
+	expect("append order", search(since, &position), 3)
+	expect("nothing new", search(since, &position))
+
+	since = write(2)
+	nv, _ := v.nm.Get(1)
+	oldRecord, err := v.ReadNeedleBlob(nv.Offset.ToActualOffset(), nv.Size)
+	if err != nil {
+		t.Fatalf("read the first record: %v", err)
+	}
+	write(1)
+	expect("overwrites", search(since, &position), 2, 1)
+	if err := v.WriteNeedleBlob(1, oldRecord, nv.Size); err != nil {
+		t.Fatalf("write the old record back: %v", err)
+	}
+	expect("a record with an old append time", search(since, &position), 1)
+
+	since = write(4)
+	write(2)
+	write(5)
+	vacuum()
+	expect("the first pass after a vacuum", search(since, &TailPosition{}), 2, 5)
+	expect("a tail from before the vacuum", search(since, &position), 2, 5)
+	expect("nothing new after it", search(since, &position))
+	write(6)
+	scan := search(since, &position)
+	write(7)
+	expect("only what was there at the search", scan, 6)
+	expect("a write during the pass", search(since, &position), 7)
+}
+
+// A .dat cut at a record boundary reads like one that ends there.
+func TestTailScanFailsOnShortDat(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.Version3, 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	for id := uint64(1); id <= 2; id++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+			t.Fatalf("write needle %d: %v", id, err)
+		}
+	}
+	scan, err := v.SearchTail(0, &TailPosition{})
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	nv, _ := v.nm.Get(2)
+	if err := os.Truncate(v.FileName(".dat"), nv.Offset.ToActualOffset()); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	visited := 0
+	err = scan.Visit(func() error { return nil }, func(*needle.Needle, []byte, []byte) error {
+		visited++
+		return nil
+	})
+	if visited != 1 || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("visited %d records, err %v, want 1 and an unexpected EOF", visited, err)
+	}
 }
 
 func isFileExist(path string) (bool, error) {

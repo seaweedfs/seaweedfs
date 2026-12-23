@@ -757,6 +757,7 @@ func newRealOwnerCompleteTestServer(t *testing.T, versioning string) (*S3ApiServ
 		masterSrv.Stop()
 		masterLis.Close()
 	})
+	pb.InvalidateGrpcConnection(masterLis.Addr().String())
 	masterPort := masterLis.Addr().(*net.TCPAddr).Port
 	masterAddr := pb.NewServerAddress("127.0.0.1", masterPort, masterPort)
 
@@ -764,6 +765,7 @@ func newRealOwnerCompleteTestServer(t *testing.T, versioning string) (*S3ApiServ
 	if err != nil {
 		t.Fatalf("listen real filer: %v", err)
 	}
+	pb.InvalidateGrpcConnection(filerLis.Addr().String())
 	filerPort := filerLis.Addr().(*net.TCPAddr).Port
 	filerAddr := pb.NewServerAddress("127.0.0.1", filerPort, filerPort)
 

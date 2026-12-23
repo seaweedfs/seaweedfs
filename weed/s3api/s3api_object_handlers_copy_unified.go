@@ -51,7 +51,7 @@ func (s3a *S3ApiServer) executeUnifiedCopyStrategy(entry *filer_pb.Entry, r *htt
 	// Execute strategy
 	switch strategy {
 	case CopyStrategyDirect:
-		chunks, err := s3a.copyChunks(entry, dstPath)
+		chunks, err := s3a.copyChunks(r.Context(), entry, dstPath)
 		return chunks, nil, err
 
 	case CopyStrategyKeyRotation, CopyStrategyReencrypt:
@@ -74,6 +74,10 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 		return s3err.ErrNone
 	}
 
+	if errors.Is(err, errCopyAbandoned) {
+		return s3err.ErrClientDisconnected
+	}
+
 	// Check for read-only errors (quota enforcement)
 	// Uses errors.Is() to properly detect wrapped errors
 	if errors.Is(err, weed_server.ErrReadOnly) {
@@ -88,6 +92,16 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 	// streamed copy's POST carries the volume's refusal in its own error.
 	var copyErr *copyUploadError
 	if operation.IsUploadOverloaded(err) || errors.Is(err, operation.ErrUploadStalled) || errors.As(err, &copyErr) && copyErr.overloaded() {
+		return s3err.ErrTooManyRequest
+	}
+	// So is a source the volume servers refused to read for load: a streamed
+	// copy marks it itself, a buffered one (encrypted or rewritten chunks)
+	// carries the volume servers' 429 or 503.
+	if errors.Is(err, errCopySourceOverloaded) || isVolumeReadRefused(err) {
+		return s3err.ErrTooManyRequest
+	}
+	// So is a cluster with no writable volume to offer the copy in time.
+	if isAssignOutOfCapacity(err) {
 		return s3err.ErrTooManyRequest
 	}
 

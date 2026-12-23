@@ -13,7 +13,7 @@ func TestRespelledSourceChunkIsNeitherCopiedNorLeftBehind(t *testing.T) {
 	suffix := &filer_pb.FileChunk{FileId: "3,0c00000003_1", Offset: 0, Size: 4}
 	structured := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 13, Cookie: 3}, Offset: 0, Size: 4}
 
-	deleted, added, err := compareChunks(context.Background(), nil, nil,
+	deleted, added, err := (&FilerSink{}).compareChunks(context.Background(), nil, nil,
 		&filer_pb.Entry{Chunks: []*filer_pb.FileChunk{suffix}},
 		&filer_pb.Entry{Chunks: []*filer_pb.FileChunk{structured}})
 	if err != nil {

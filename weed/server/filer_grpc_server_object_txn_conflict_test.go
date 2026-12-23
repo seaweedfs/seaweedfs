@@ -910,6 +910,36 @@ func TestObjectPatchOfNothingThereIsNothingToPatch(t *testing.T) {
 	}
 }
 
+// A patch whose entry another filer deleted after the patch read it runs
+// again, finds nothing to patch and announces nothing: the patch its refused
+// attempt made is not the one stored.
+func TestObjectPatchOfAnEntryDeletedMeanwhileAnnouncesNothing(t *testing.T) {
+	for _, stores := range conflictStores {
+		t.Run(stores.name, func(t *testing.T) {
+			a, b, store, queue := stores.filers(t)
+			store.entries["/ckpt/run/f"] = fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+			meanwhile(store, "/ckpt/run/f", 1, func() {
+				if resp, err := b.ObjectTransaction(context.Background(), deleteOfF("b", ifExists())); err != nil || resp.Error != "" {
+					t.Errorf("b's delete: %v %v", err, resp)
+				}
+			})
+
+			resp, err := a.ObjectTransaction(context.Background(), patchOfF("a", nil, "tag", "a"))
+
+			checkApplied(t, resp, err)
+			if conflicts := store.conflicts.Load(); conflicts != 1 {
+				t.Fatalf("the store refused %d writes or commits, want 1", conflicts)
+			}
+			checkNotStored(t, store, "/ckpt/run/f")
+			checkEvents(t, queue, "/ckpt/run/f")
+			if event := queue.snapshot()[0].notification; event.OldEntry == nil || event.NewEntry != nil {
+				t.Fatalf("the event is %v, want b's delete", event)
+			}
+			checkNoStampInFlight(t, a, b)
+		})
+	}
+}
+
 // Conditional PUTs, DELETEs and patches of one object race through two
 // filers, each held to the entry all of them read: one of them goes through.
 func TestConditionalObjectWritesRacingThroughTwoFilersLetOneThrough(t *testing.T) {
@@ -1108,21 +1138,29 @@ func TestConditionalObjectDeleteOfAFileADirectoryReplacedRunsAgain(t *testing.T)
 // remote object, which a refused commit would not bring back, and the patch's
 // lookup imports a remote entry the store does not hold yet. So does a DELETE
 // of a remote-backed file outside a mount, which deletes the remote object once
-// a mount covers it again.
+// a mount covers it again. So does a DELETE of a local file under a mount, one
+// not on the remote yet: the delete notes the path for lazy remote reads to
+// skip, which a refused commit would not take back.
 func TestObjectDeleteOrPatchUnderARemoteMountKeepsItsPath(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		m    *filer_pb.ObjectMutation
-		call string
+		name  string
+		m     *filer_pb.ObjectMutation
+		call  string
+		local bool
 	}{
-		{"DELETE", &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: "/data/m", Name: "obj.csv", IsDeleteData: true}, "delete origin/m/obj.csv"},
-		{"PATCH", &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/data/m", Name: "obj.csv", SetExtended: map[string][]byte{"tag": []byte("a")}}, ""},
-		{"DELETE of a remote-backed file outside a mount", &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: "/data", Name: "obj.csv", IsDeleteData: true}, ""},
+		{"DELETE", &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: "/data/m", Name: "obj.csv", IsDeleteData: true}, "delete origin/m/obj.csv", false},
+		{"PATCH", &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/data/m", Name: "obj.csv", SetExtended: map[string][]byte{"tag": []byte("a")}}, "", false},
+		{"DELETE of a remote-backed file outside a mount", &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: "/data", Name: "obj.csv", IsDeleteData: true}, "", false},
+		{"DELETE of a local file under a mount", &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: "/data/m", Name: "new.csv", IsDeleteData: true}, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, base, client := remoteMountServer(t, nil)
 			p := util.NewFullPath(tc.m.Directory, tc.m.Name)
-			base.entries[string(p)] = remoteOnlyRenameEntry(string(p), 170)
+			entry := remoteOnlyRenameEntry(string(p), 170)
+			if tc.local {
+				entry = fileEntryWithChunk(string(p), 170, storedChunk)
+			}
+			base.entries[string(p)] = entry
 
 			resp, err := server.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
 				LockKey:   string(p),
@@ -1136,6 +1174,17 @@ func TestObjectDeleteOrPatchUnderARemoteMountKeepsItsPath(t *testing.T) {
 			}
 			if tc.call != "" && !slices.Contains(client.recorded(), tc.call) {
 				t.Fatalf("remote calls %v, want %q", client.recorded(), tc.call)
+			}
+			if tc.local {
+				base.mu.Lock()
+				_, stored := base.entries[string(p)]
+				base.mu.Unlock()
+				if stored {
+					t.Fatalf("%s is still stored", p)
+				}
+				if slices.Contains(client.recorded(), "delete origin/m/new.csv") {
+					t.Fatalf("remote calls %v, want no remote delete", client.recorded())
+				}
 			}
 		})
 	}

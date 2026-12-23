@@ -19,13 +19,7 @@ import (
 
 func newMultipartInitiateSSETestServer(t *testing.T, bucketEncryption *s3_pb.EncryptionConfiguration) (*S3ApiServer, *ambiguousPutFiler) {
 	t.Helper()
-	km := GetSSES3KeyManager()
-	oldSuperKey := km.superKey
-	km.superKey = make([]byte, 32)
-	for i := range km.superKey {
-		km.superKey[i] = byte(i + 1)
-	}
-	t.Cleanup(func() { km.superKey = oldSuperKey })
+	setSSES3SuperKeyForTest(t, testSuperKey(1))
 
 	f := &ambiguousPutFiler{volume: startFakeVolumeServer(t), apply: true, entries: map[string]*filer_pb.Entry{}}
 	f.entries["/buckets/b"] = &filer_pb.Entry{Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
@@ -350,4 +344,15 @@ func TestBuildRequestEncryptionContextKeepsDerivedARN(t *testing.T) {
 	encryptionContext, err = buildRequestEncryptionContext("b", "o", true, header)
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"aws:s3:arn": "arn:aws:s3:::b", "team": "a"}, encryptionContext)
+}
+
+func TestNewMultipartUploadLockHeadersNeedObjectLock(t *testing.T) {
+	s3a, f := newMultipartInitiateSSETestServer(t, nil)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+
+	rr := initiateMultipartWithHeaders(s3a, map[string]string{s3_constants.AmzObjectLockLegalHold: s3_constants.LegalHoldOn})
+	require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
+	for path := range f.entries {
+		require.NotContains(t, path, s3_constants.MultipartUploadsFolder)
+	}
 }

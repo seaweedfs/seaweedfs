@@ -125,6 +125,19 @@ func (v *AdapterProjectionView) projectionWithSupersede() (frontend.Projection, 
 	return result, superseded
 }
 
+// Without this method the backend's check at completion would not be made.
+var _ frontend.LeaseView = (*AdapterProjectionView)(nil)
+
+// LeaseLapsed is the part of the lease that a backend asks again before it
+// acknowledges an admitted operation (frontend.LeaseView).
+func (v *AdapterProjectionView) LeaseLapsed() bool {
+	if !v.workspaceRequired {
+		return false
+	}
+	g := v.workspaceGuard.Load()
+	return g != nil && g.Lapsed()
+}
+
 // workspaceLeaseNotHeld: a workspace primary whose lease guard is not
 // installed yet, or does not hold a granted lease now (the guard decides).
 func (v *AdapterProjectionView) workspaceLeaseNotHeld() bool {

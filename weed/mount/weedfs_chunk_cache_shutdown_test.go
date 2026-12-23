@@ -20,7 +20,7 @@ func TestClearCacheDirStopsTheChunkCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache := chunk_cache.NewTieredChunkCache(256, wfs.option.getUniqueCacheDirForRead(), 64, 1024*1024, floor)
+	cache := chunk_cache.NewTieredChunkCache(256<<20, wfs.option.getUniqueCacheDirForRead(), 64, 1024*1024, floor)
 	// Stop the cache before t.TempDir is removed, on every way out of the
 	// test. A second Shutdown after ClearCacheDir does nothing.
 	t.Cleanup(cache.Shutdown)

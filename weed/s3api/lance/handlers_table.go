@@ -429,7 +429,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 		}
 		if recordErr != nil {
 			// a register of a new name needs an existing dataset; authorize before probing the location
-			if authErr := s.manager(r).AuthorizeCreateTable(r.Context(), s.filerClient, &s3tables.CreateTableRequest{
+			if _, authErr := s.manager(r).AuthorizeCreateTable(r.Context(), s.filerClient, &s3tables.CreateTableRequest{
 				TableBucketARN: bucketARN(bucket), Namespace: ns, Name: name, Format: s3tables.FormatLance,
 				MetadataLocation: location,
 			}, s3_constants.GetIdentityNameFromContext(r)); authErr != nil {

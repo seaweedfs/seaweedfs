@@ -144,6 +144,11 @@ func (store *TarantoolStore) InsertEntry(ctx context.Context, entry *filer.Entry
 	var operations = []crud.Operation{
 		{
 			Operator: crud.Assign,
+			Field:    "expire_at",
+			Value:    ttl,
+		},
+		{
+			Operator: crud.Assign,
 			Field:    "data",
 			Value:    string(meta),
 		},
@@ -171,10 +176,9 @@ func (store *TarantoolStore) FindEntry(ctx context.Context, fullpath weed_util.F
 	dir, name := fullpath.DirAndName()
 
 	findEntryGetOpts := crud.GetOpts{
-		Fields:        option.SomeAny([]interface{}{"data"}),
-		Mode:          option.SomeString("read"),
-		PreferReplica: option.SomeBool(true),
-		Balance:       option.SomeBool(true),
+		Fields: option.SomeAny([]interface{}{"data"}),
+		// read from the leader, a replica can miss the latest writes
+		Mode: option.SomeString("write"),
 	}
 
 	req := crud.NewGetRequest(tarantoolSpaceName).

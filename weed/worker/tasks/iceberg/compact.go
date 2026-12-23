@@ -249,7 +249,7 @@ func (h *Handler) compactDataFiles(
 	// Build a lookup from spec ID to PartitionSpec for per-bin manifest writing.
 	specLookup := specsByID
 
-	version := meta.Version()
+	version := meta.FormatVersion()
 	snapshotID := currentSnap.SnapshotID
 	// v3 row lineage: the snapshot starts at the table's next-row-id, and the
 	// merged files carry every row's _row_id and _last_updated_sequence_number
@@ -273,7 +273,7 @@ func (h *Handler) compactDataFiles(
 	spatialBins, spatialFallbackBins := 0, 0
 
 	entrySeqNum := func(entry iceberg.ManifestEntry) *int64 {
-		seqNum := entry.SequenceNum()
+		seqNum := entry.DataSequenceNumber()
 		if seqNum < 0 {
 			return nil
 		}
@@ -281,7 +281,7 @@ func (h *Handler) compactDataFiles(
 	}
 
 	entryFileSeqNum := func(entry iceberg.ManifestEntry) *int64 {
-		if fileSeqNum := entry.FileSequenceNum(); fileSeqNum != nil {
+		if fileSeqNum := entry.FileSequenceNumber(); fileSeqNum != nil {
 			value := *fileSeqNum
 			return &value
 		}
@@ -1041,7 +1041,7 @@ func collectEqualityDeletes(
 			continue
 		}
 
-		seq := entry.SequenceNum()
+		seq := entry.DataSequenceNumber()
 		if seq < 0 {
 			return nil, fmt.Errorf("equality delete file %s has no data sequence number", entry.DataFile().FilePath())
 		}
@@ -1515,7 +1515,7 @@ type resolvedEqDeleteGroup struct {
 // The groups are already the bin's (eqDeleteGroupsForBin). A data file without
 // one, when deletes may apply to it, is an error rather than a guess.
 func equalityDeletesFor(groups []resolvedEqDeleteGroup, entry iceberg.ManifestEntry) ([]resolvedEqDeleteGroup, int64, error) {
-	dataSeq := entry.SequenceNum()
+	dataSeq := entry.DataSequenceNumber()
 	if len(groups) > 0 && dataSeq < 0 {
 		return nil, 0, fmt.Errorf("data file %s has no data sequence number to order its equality deletes against", entry.DataFile().FilePath())
 	}

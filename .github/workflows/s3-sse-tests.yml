@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'weed/s3api/s3_sse_*.go'
+      - 'weed/s3api/s3_sse/**'
       - 'weed/s3api/s3api_object_handlers.go'
       - 'weed/s3api/s3api_object_handlers_put.go'
       - 'weed/s3api/s3api_object_handlers_copy*.go'
@@ -15,6 +16,7 @@ on:
     branches: [ master, main ]
     paths:
       - 'weed/s3api/s3_sse_*.go'
+      - 'weed/s3api/s3_sse/**'
       - 'weed/s3api/s3api_object_handlers.go'
       - 'weed/s3api/s3api_object_handlers_put.go'
       - 'weed/s3api/s3api_object_handlers_copy*.go'

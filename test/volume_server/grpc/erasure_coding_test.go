@@ -337,6 +337,18 @@ func TestEcShardReadAndBlobDeleteLifecycle(t *testing.T) {
 		t.Fatalf("VolumeEcShardRead expected non-empty data chunk before deletion")
 	}
 
+	negativeStream, err := grpcClient.VolumeEcShardRead(ctx, &volume_server_pb.VolumeEcShardReadRequest{
+		VolumeId: volumeID,
+		ShardId:  0,
+		Size:     -1,
+	})
+	if err == nil {
+		_, err = negativeStream.Recv()
+	}
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("VolumeEcShardRead with a negative size = %v, want InvalidArgument", err)
+	}
+
 	_, err = grpcClient.VolumeEcBlobDelete(ctx, &volume_server_pb.VolumeEcBlobDeleteRequest{
 		VolumeId:   volumeID,
 		Collection: "",

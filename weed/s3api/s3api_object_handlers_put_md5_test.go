@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
@@ -25,10 +26,7 @@ func TestPutToFilerETagAndContentMd5(t *testing.T) {
 	if util.DigestIsSha256() {
 		t.Skip("the ETag is not an MD5 under digest sha256")
 	}
-	km := GetSSES3KeyManager()
-	oldSuperKey := km.superKey
-	km.superKey = bytes.Repeat([]byte{7}, 32)
-	t.Cleanup(func() { km.superKey = oldSuperKey })
+	setSSES3SuperKeyForTest(t, bytes.Repeat([]byte{7}, 32))
 
 	// Three chunks at the 1 MB chunk size set below.
 	body := make([]byte, 2*1024*1024+4321)
@@ -92,6 +90,7 @@ func TestPutToFilerETagAndContentMd5(t *testing.T) {
 				if etag != "" || entry != nil {
 					t.Errorf("a rejected body left etag %q, entry %v", etag, entry != nil)
 				}
+				s3a.orphanCleanups.Wait(time.Minute)
 				if deleted := volume.deleted(); len(deleted) != 3 {
 					t.Errorf("a rejected body left chunks behind: %d of 3 deleted", len(deleted))
 				}
@@ -118,6 +117,7 @@ func TestPutToFilerETagAndContentMd5(t *testing.T) {
 			if c.bucketSSE != (sseMeta.SSEType == s3_constants.SSETypeS3) {
 				t.Errorf("SSE type %q, bucket encryption %v", sseMeta.SSEType, c.bucketSSE)
 			}
+			s3a.orphanCleanups.Wait(time.Minute)
 			if deleted := volume.deleted(); len(deleted) != 0 {
 				t.Errorf("chunks of a stored object were deleted: %v", deleted)
 			}

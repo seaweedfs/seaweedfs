@@ -58,7 +58,11 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 
 	glog.V(4).InfofCtx(ctx, "LookupDirectoryEntry %s", filepath.Join(req.Directory, req.Name))
 
-	entry, logTsNs, err := fs.fencedFindEntry(ctx, util.JoinPath(req.Directory, req.Name))
+	findCtx := ctx
+	if req.SkipRemoteFetch {
+		findCtx = filer.WithoutRemoteFetch(ctx)
+	}
+	entry, logTsNs, err := fs.fencedFindEntry(findCtx, util.JoinPath(req.Directory, req.Name))
 
 	if err == filer_pb.ErrNotFound {
 		fs.filer.RemoveExpiredLeftover(ctx, util.JoinPath(req.Directory, req.Name))
@@ -356,6 +360,21 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		}
 		existing = current
 	}
+	// Another filer may rename the file this create replaces before the write
+	// lands: read and write in one transaction, so the chunks retired are
+	// those of the entry actually replaced.
+	if !routed && fs.filer.RefusesConflictingCommits(ctx, fullpath) {
+		current := existing
+		if !scopeKeepOnly(ctx) {
+			var findErr error
+			if current, findErr = fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+				return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry %s: %w", fullpath, findErr)
+			}
+		}
+		if current != nil && !current.IsDirectory() && len(current.GetChunks()) > 0 {
+			transactional, existing = true, current
+		}
+	}
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return &filer_pb.CreateEntryResponse{}, err
 	}
@@ -621,9 +640,11 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			cleanup()
 		}
 	}()
-	// Lock the upload and object together in path order. CreateEntry takes
-	// the upload lock shared as an ancestor of each part, so a late retry
-	// cannot land between listing and deleting the children.
+	// Lock the upload, the object and the entry the condition is checked on
+	// together in path order. CreateEntry takes the upload lock shared as an
+	// ancestor of each part, so a late retry cannot land between listing and
+	// deleting the children; a write of the condition's entry cannot land
+	// between its check and the mutations.
 	var uploadPath util.FullPath
 	for _, m := range req.Mutations {
 		if len(m.GetMultipartParts()) != 0 && m.Type == filer_pb.ObjectMutation_DELETE && m.IsRecursive && !m.IsDeleteData {
@@ -634,7 +655,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		}
 	}
 	lockPath := util.FullPath(req.LockKey)
-	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath)
+	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath, util.FullPath(req.ConditionKey))
 	defer unlock()
 
 	// Under the same lock the first application committed with, a failover

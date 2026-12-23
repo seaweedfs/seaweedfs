@@ -335,11 +335,14 @@ func (ObjectMutation_Type) EnumDescriptor() ([]byte, []int) {
 }
 
 type LookupDirectoryEntryRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Directory     string                 `protobuf:"bytes,1,opt,name=directory,proto3" json:"directory,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Directory string                 `protobuf:"bytes,1,opt,name=directory,proto3" json:"directory,omitempty"`
+	Name      string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// answer from the filer's own metadata: a miss under a remote mount does
+	// not ask the remote for the object
+	SkipRemoteFetch bool `protobuf:"varint,3,opt,name=skip_remote_fetch,json=skipRemoteFetch,proto3" json:"skip_remote_fetch,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *LookupDirectoryEntryRequest) Reset() {
@@ -384,6 +387,13 @@ func (x *LookupDirectoryEntryRequest) GetName() string {
 		return x.Name
 	}
 	return ""
+}
+
+func (x *LookupDirectoryEntryRequest) GetSkipRemoteFetch() bool {
+	if x != nil {
+		return x.SkipRemoteFetch
+	}
+	return false
 }
 
 type LookupDirectoryEntryResponse struct {
@@ -7808,10 +7818,11 @@ var File_filer_proto protoreflect.FileDescriptor
 
 const file_filer_proto_rawDesc = "" +
 	"\n" +
-	"\vfiler.proto\x12\bfiler_pb\"O\n" +
+	"\vfiler.proto\x12\bfiler_pb\"{\n" +
 	"\x1bLookupDirectoryEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\x86\x01\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12*\n" +
+	"\x11skip_remote_fetch\x18\x03 \x01(\bR\x0fskipRemoteFetch\"\x86\x01\n" +
 	"\x1cLookupDirectoryEntryResponse\x12%\n" +
 	"\x05entry\x18\x01 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x12\x1a\n" +
 	"\tlog_ts_ns\x18\x02 \x01(\x03R\alogTsNs\x12#\n" +

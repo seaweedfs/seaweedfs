@@ -1,8 +1,12 @@
 package storage
 
 import (
+	"os"
+	"slices"
 	"testing"
+	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
@@ -101,5 +105,73 @@ func TestCollectHeartbeatDigestFollowsVolumeChanges(t *testing.T) {
 	mountTestVolume(t, store.Locations[0], 2, "")
 	if grown := store.CollectHeartbeat().GetVolumeDigest(); grown == first {
 		t.Error("mounting a volume left the digest unchanged")
+	}
+}
+
+// The master must not hear of a volume as new when the full heartbeat leaves it
+// out.
+func TestDropUnreportedVolumesKeepsWhatTheHeartbeatReports(t *testing.T) {
+	store := newTestStore(t, 2)
+	store.SetVolumeSizeLimit(30 << 30)
+	const reported, quarantined, expired, withoutDat, onUnavailableDisk, removed = 1, 2, 3, 4, 5, 6
+	var announced []*master_pb.VolumeShortInformationMessage
+	for vid := needle.VolumeId(reported); vid <= removed; vid++ {
+		diskId := uint32(0)
+		if vid == onUnavailableDisk {
+			diskId = 1
+		}
+		announced = append(announced, &master_pb.VolumeShortInformationMessage{Id: uint32(vid), DiskId: diskId})
+		if vid == removed {
+			continue
+		}
+		v := mountTestVolume(t, store.Locations[diskId], vid, "")
+		fillTestVolume(t, v)
+		switch vid {
+		case quarantined:
+			v.MarkUnavailable("failed recovery")
+		case expired:
+			v.Ttl = &needle.TTL{Count: 1, Unit: needle.Minute}
+			v.lastModifiedTsSeconds = uint64(time.Now().Add(-3 * time.Minute).Unix())
+		case withoutDat:
+			if err := os.Remove(v.FileName(".dat")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	store.Locations[1].isDiskUnavailable.Store(true)
+
+	var kept, inHeartbeat []uint32
+	for _, m := range store.DropUnreportedVolumes(announced) {
+		kept = append(kept, m.Id)
+	}
+	for _, m := range store.CollectHeartbeat().Volumes {
+		inHeartbeat = append(inHeartbeat, m.Id)
+	}
+	if want := []uint32{reported}; !slices.Equal(kept, want) || !slices.Equal(inHeartbeat, want) {
+		t.Errorf("announced %v, the heartbeat reports %v, want %v", kept, inHeartbeat, want)
+	}
+}
+
+func TestCollectHeartbeatReportsBytesPerDisk(t *testing.T) {
+	store := newTestStore(t, 3)
+	for i, free := range []uint64{10, 1000, 500} {
+		store.Locations[i].diskTotalBytes.Store(1000)
+		store.Locations[i].diskFreeBytes.Store(free)
+	}
+	store.Locations[2].isDiskUnavailable.Store(true)
+
+	heartbeat := store.CollectHeartbeat()
+	if len(heartbeat.DiskTags) != 3 {
+		t.Fatalf("want a tag for each of the 3 disks, got %d", len(heartbeat.DiskTags))
+	}
+	want := []struct{ total, free uint64 }{{1000, 10}, {1000, 1000}, {0, 0}}
+	for i, tag := range heartbeat.DiskTags {
+		if tag.DiskId != uint32(i) || tag.TotalBytes != want[i].total || tag.FreeBytes != want[i].free {
+			t.Errorf("disk %d: want %d total / %d free, got %v", i, want[i].total, want[i].free, tag)
+		}
+	}
+	diskType := string(store.Locations[0].DiskType)
+	if total, free := heartbeat.DiskTotalBytes[diskType], heartbeat.DiskFreeBytes[diskType]; total != 2000 || free != 1010 {
+		t.Errorf("per type: want 2000 total / 1010 free, got %d / %d", total, free)
 	}
 }

@@ -2,9 +2,12 @@ package localsink
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -13,7 +16,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 )
 
@@ -46,7 +51,8 @@ func startLiveSourceFiler(t *testing.T, impl *liveSourceFiler) *source.FilerSour
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, impl)
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	// A later filer can get the same port, and must not be asked over this one's connection.
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 
 	address := listener.Addr().String()
 	filerSource := &source.FilerSource{}
@@ -140,5 +146,131 @@ func TestDeleteEntryVersionSkipsLookupWhenDestinationIsGone(t *testing.T) {
 	}
 	if n := sourceFiler.lookups.Load(); n != 0 {
 		t.Fatalf("duplicate delete looked up the source %d times", n)
+	}
+}
+
+func TestDeleteEntryVersionLocalErrors(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "file")
+	if err := os.WriteFile(blocker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	deleted := stampedEntry("x", 100, 10, false)
+	// A regular file in place of the root prevents OpenRoot even as root.
+	sink := &LocalSink{Dir: blocker}
+	key := filepath.Join(blocker, "x")
+	if err := sink.DeleteEntryVersion(key, deleted, 200, true, nil); err == nil {
+		t.Fatal("acknowledged delete after failing to open the sink root")
+	}
+	// Unix reports ENOTDIR for a file in place of a parent. Windows
+	// may report a missing path, which is an idempotent delete.
+	if runtime.GOOS != "windows" {
+		sink.Dir = dir
+		if err := sink.DeleteEntryVersion(key, deleted, 200, true, nil); err == nil {
+			t.Fatal("acknowledged delete after failing to remove a file")
+		}
+	}
+	if err := localDeleteError(key, deleted, os.ErrPermission); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("permission failure not preserved: %v", err)
+	}
+	missing := &LocalSink{Dir: filepath.Join(dir, "missing")}
+	if err := missing.DeleteEntryVersion(filepath.Join(missing.Dir, "x"), deleted, 200, true, nil); err != nil {
+		t.Fatalf("delete under absent root: %v", err)
+	}
+}
+
+func TestDeleteEntryVersionKeepsNonEmptyDirectory(t *testing.T) {
+	sink := &LocalSink{Dir: t.TempDir()}
+	dir := filepath.Join(sink.Dir, "sub")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(dir, "child")
+	if err := os.WriteFile(child, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.DeleteEntryVersion(dir, stampedEntry("sub", 100, 10, true), 200, true, nil); err != nil {
+		t.Fatalf("non-empty directory would block replay: %v", err)
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRedeliveredRenamePreservesNewerLocalFile(t *testing.T) {
+	renamed := stampedEntry("new", 100, 10, false)
+	renamed.Content = []byte("old")
+	renamed.Attributes.FileSize = uint64(len(renamed.Content))
+	for _, tc := range []struct {
+		name   string
+		live   *filer_pb.Entry
+		lookup error
+		want   string
+	}{
+		{"newer commit with preserved mtime", stampedEntry("new", 200, 10, false), nil, "newer"},
+		{"same version", renamed, nil, "old"},
+		{"source behind", stampedEntry("new", 50, 10, false), nil, "old"},
+		{"lookup failed", nil, status.Error(codes.Unavailable, "down"), "newer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &liveSourceFiler{live: tc.live, err: tc.lookup}
+			dst := &LocalSink{Dir: t.TempDir()}
+			dst.SetSourceFiler(startLiveSourceFiler(t, src))
+			key := filepath.Join(dst.Dir, "new")
+			if err := os.WriteFile(key, []byte("newer"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := sink.CreateRenameTarget(dst, key, "/src/new", renamed, nil)
+			if (err != nil) != (tc.lookup != nil) {
+				t.Fatalf("create rename target: %v", err)
+			}
+			if got, err := os.ReadFile(key); err != nil || string(got) != tc.want {
+				t.Fatalf("target = %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestIncrementalRenameWritesDatedVersion(t *testing.T) {
+	// Tomorrow's live file belongs to a different directory. Today's
+	// rename must still replace today's earlier copy.
+	src := &liveSourceFiler{live: stampedEntry("new", 200, 86410, false)}
+	dst := &LocalSink{Dir: t.TempDir(), isIncremental: true}
+	dst.SetSourceFiler(startLiveSourceFiler(t, src))
+	key := filepath.Join(dst.Dir, "1970-01-01", "new")
+	if err := os.MkdirAll(filepath.Dir(key), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key, []byte("v0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	renamed := stampedEntry("new", 100, 10, false)
+	renamed.Content = []byte("v1")
+	renamed.Attributes.FileSize = uint64(len(renamed.Content))
+	if err := sink.CreateRenameTarget(dst, key, "/src/new", renamed, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(key); err != nil || string(got) != "v1" {
+		t.Fatalf("dated target = %q, %v, want v1", got, err)
+	}
+	if n := src.lookups.Load(); n != 0 {
+		t.Fatalf("incremental rename made %d live lookups", n)
+	}
+}
+
+func TestDeleteEntryVersionRemovesShortenedLongName(t *testing.T) {
+	dst := &LocalSink{Dir: t.TempDir()}
+	entry := stampedEntry(strings.Repeat("n", 300)+".txt", 100, 10, false)
+	entry.Content = []byte("data")
+	entry.Attributes.FileSize = uint64(len(entry.Content))
+	key := filepath.Join(dst.Dir, "sub", entry.Name)
+	if err := dst.CreateEntry(key, entry, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.DeleteEntryVersion(key, entry, 200, true, nil); err != nil {
+		t.Fatalf("delete long name: %v", err)
+	}
+	if names, err := os.ReadDir(filepath.Join(dst.Dir, "sub")); err != nil || len(names) != 0 {
+		t.Fatalf("left %v, %v", names, err)
 	}
 }

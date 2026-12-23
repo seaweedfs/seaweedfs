@@ -70,6 +70,20 @@ fn packed_to_needle_value(bytes: &[u8]) -> Option<NeedleValue> {
     Some(unpack_needle_value(&arr))
 }
 
+/// The entry left for a deleted needle: its offset, with the size negated.
+/// Size 0 can't be marked deleted by negating, so it becomes a tombstone.
+fn deleted_needle_value(old: &NeedleValue) -> NeedleValue {
+    let size = if old.size.0 == 0 {
+        TOMBSTONE_FILE_SIZE
+    } else {
+        Size(-old.size.0)
+    };
+    NeedleValue {
+        offset: old.offset,
+        size,
+    }
+}
+
 // ============================================================================
 // NeedleMapMetric
 // ============================================================================
@@ -490,11 +504,10 @@ impl CompactNeedleMap {
             .open(path)?;
 
         self.map.ascending_visit(|id, nv| {
-            if nv.size.is_valid() {
-                idx::write_index_entry(&mut file, id, nv.offset, nv.size)
-            } else {
-                Ok(())
+            if nv.offset.is_zero() || nv.size.is_deleted() {
+                return Ok(());
             }
+            idx::write_index_entry(&mut file, id, nv.offset, nv.size)
         })?;
         file.sync_all()?;
         Ok(())
@@ -977,13 +990,10 @@ impl RedbNeedleMap {
                     if offset.is_zero() || size.is_deleted() {
                         // Delete: store a tombstone (negative size, original
                         // offset) over a live value; already deleted is a no-op.
-                        if let Ok(Some(old)) = nm.get_via_table(&table, key_u64)
-                            && old.size.is_valid()
+                        if let Some(old) = nm.get_via_table(&table, key_u64)?
+                            && !old.size.is_deleted()
                         {
-                            let deleted_nv = NeedleValue {
-                                offset: old.offset,
-                                size: Size(-(old.size.0)),
-                            };
+                            let deleted_nv = deleted_needle_value(&old);
                             let packed = pack_needle_value(&deleted_nv);
                             table
                                 .insert(key_u64, packed.as_slice())
@@ -1062,7 +1072,14 @@ impl RedbNeedleMap {
             let mut entries: BTreeMap<NeedleId, NeedleValue> = BTreeMap::new();
             idx::walk_index_file(reader, 0, |key, offset, size| {
                 if offset.is_zero() || size.is_deleted() {
-                    entries.remove(&key);
+                    // like delete, keep where the needle was for readDeleted
+                    match entries.get_mut(&key) {
+                        Some(nv) if nv.size.is_valid() => nv.size = Size(-nv.size.0),
+                        Some(nv) if nv.size.is_deleted() => {}
+                        _ => {
+                            entries.remove(&key);
+                        }
+                    }
                 } else {
                     entries.insert(key, NeedleValue { offset, size });
                 }
@@ -1285,17 +1302,14 @@ impl RedbNeedleMap {
                 return Err(io::Error::other(format!("redb get: {}", e)));
             }
         };
-        let Some(old) = old.filter(|nv| nv.size.is_valid()) else {
+        let Some(old) = old.filter(|nv| !nv.size.is_deleted()) else {
             drop(table);
             return Ok(None);
         };
 
         self.append_to_index_file(key, offset, TOMBSTONE_FILE_SIZE)?;
 
-        let deleted_nv = NeedleValue {
-            offset: old.offset,
-            size: Size(-(old.size.0)),
-        };
+        let deleted_nv = deleted_needle_value(&old);
         let packed = pack_needle_value(&deleted_nv);
         let insert_res = table.insert(key_u64, packed.as_slice()).map(|_| ());
         drop(table);
@@ -1498,7 +1512,8 @@ impl RedbNeedleMap {
             let key_u64: u64 = key_guard.value();
             let bytes: &[u8] = val_guard.value();
             if let Some(nv) = packed_to_needle_value(bytes)
-                && nv.size.is_valid()
+                && !nv.offset.is_zero()
+                && !nv.size.is_deleted()
             {
                 idx::write_index_entry(&mut file, NeedleId(key_u64), nv.offset, nv.size)?;
             }
@@ -2107,7 +2122,10 @@ mod tests {
         let v1 = nm.get(NeedleId(1)).unwrap().unwrap();
         assert_eq!(v1.size, Size(200));
         assert_eq!(v1.offset, Offset::from_actual_offset(200));
-        assert!(nm.get(NeedleId(5)).unwrap().is_none());
+        // deleted, but readDeleted still needs where it was
+        let v5 = nm.get(NeedleId(5)).unwrap().unwrap();
+        assert_eq!(v5.size, Size(-75));
+        assert_eq!(v5.offset, Offset::from_actual_offset(384));
     }
 
     #[test]
@@ -2192,7 +2210,7 @@ mod tests {
         let v1 = nm.get(NeedleId(1)).unwrap().unwrap();
         assert_eq!(v1.size, Size(200));
         assert_eq!(v1.offset, Offset::from_actual_offset(200));
-        assert!(nm.get(NeedleId(2)).unwrap().is_none());
+        assert!(nm.get(NeedleId(2)).unwrap().unwrap().size.is_deleted());
         let v_n = nm.get(NeedleId(N)).unwrap().unwrap();
         assert_eq!(v_n.size, Size(N as i32));
         let v3 = nm.get(NeedleId(3)).unwrap().unwrap();
@@ -2200,8 +2218,8 @@ mod tests {
         assert_eq!(v3.offset, Offset::from_actual_offset(24));
 
         let mut live = 0u64;
-        nm.ascending_visit(|_, _| {
-            live += 1;
+        nm.ascending_visit(|_, nv| {
+            live += nv.size.is_valid() as u64;
             Ok::<(), String>(())
         })
         .unwrap();
@@ -2348,7 +2366,7 @@ mod tests {
         .unwrap();
 
         assert!(nm.get(NeedleId(1)).unwrap().is_some());
-        assert!(nm.get(NeedleId(2)).unwrap().is_none()); // deleted and removed
+        assert!(nm.get(NeedleId(2)).unwrap().unwrap().size == Size(-200));
         assert!(nm.get(NeedleId(3)).unwrap().is_some());
         // Same history as test_needle_map_load_from_idx: the counters must
         // match what the in-memory map (and a live volume) accumulates.
@@ -2451,6 +2469,72 @@ mod tests {
         assert!(loaded.get(NeedleId(1)).is_some());
         assert!(loaded.get(NeedleId(2)).is_none()); // deleted, not saved
         assert!(loaded.get(NeedleId(3)).is_some());
+    }
+
+    #[test]
+    fn test_save_to_idx_keeps_empty_needles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+
+        let mut source = CompactNeedleMap::new();
+        source.set_idx_file(Box::new(std::fs::File::create(path("1.idx")).unwrap()), 0);
+        let mut redb = RedbNeedleMap::new(&path("1.rdb"), redb_test_cache()).unwrap();
+        for (id, size) in [(1, 0), (2, 100), (3, 0), (4, 0)] {
+            let offset = Offset::from_actual_offset(id as i64 * 8);
+            source.put(NeedleId(id), offset, Size(size)).unwrap();
+            redb.put(NeedleId(id), offset, Size(size)).unwrap();
+        }
+        source
+            .delete(NeedleId(3), Offset::from_actual_offset(40))
+            .unwrap();
+        redb.delete(NeedleId(3), Offset::from_actual_offset(40))
+            .unwrap();
+        source.sync().unwrap();
+        let sorted = SortedFileNeedleMap::open(&path("1"), Version::current()).unwrap();
+
+        for (name, nm) in [
+            ("memory", NeedleMap::InMemory(source)),
+            ("redb", NeedleMap::Redb(redb)),
+            ("sorted", NeedleMap::SortedFile(sorted)),
+        ] {
+            nm.save_to_idx(&path(name)).unwrap();
+            let mut rows = Vec::new();
+            let mut saved = std::fs::File::open(path(name)).unwrap();
+            idx::walk_index_file(&mut saved, 0, |key, _, size| {
+                rows.push((key.0, size.0));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(rows, [(1, 0), (2, 100), (4, 0)], "{name}");
+        }
+    }
+
+    #[test]
+    fn test_redb_replay_deletes_empty_needle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("1.rdb");
+        let db_path = db_path.to_str().unwrap();
+        let mut rows = Vec::new();
+        let load = |rows: &Vec<u8>| {
+            RedbNeedleMap::load_from_idx(
+                db_path,
+                &mut Cursor::new(rows.clone()),
+                Version::current(),
+                redb_test_cache(),
+            )
+            .unwrap()
+        };
+
+        let offset = Offset::from_actual_offset(8);
+        idx::write_index_entry(&mut rows, NeedleId(1), offset, Size(0)).unwrap();
+        idx::write_index_entry(&mut rows, NeedleId(2), offset, Size(100)).unwrap();
+        drop(load(&rows));
+
+        idx::write_index_entry(&mut rows, NeedleId(1), offset, TOMBSTONE_FILE_SIZE).unwrap();
+        let nm = load(&rows);
+        let deleted = nm.get(NeedleId(1)).unwrap();
+        assert!(deleted.is_none_or(|nv| nv.size.is_deleted()), "{deleted:?}");
+        assert!(nm.get(NeedleId(2)).unwrap().unwrap().size.is_valid());
     }
 
     #[test]

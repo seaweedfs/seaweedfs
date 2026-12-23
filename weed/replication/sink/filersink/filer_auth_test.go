@@ -96,6 +96,7 @@ func startAdapterAuthFiler(t *testing.T, filer *adapterAuthFiler) pb.ServerAddre
 	t.Cleanup(func() {
 		server.Stop()
 		_ = listener.Close()
+		pb.InvalidateGrpcConnection(listener.Addr().String())
 	})
 	port := listener.Addr().(*net.TCPAddr).Port
 	return pb.NewServerAddressWithGrpcPort(listener.Addr().String(), port)

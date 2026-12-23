@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -602,6 +603,11 @@ func (vl *VolumeLayout) adjustActiveVolumeCount(vid needle.VolumeId, delta int64
 const maxDrainWait = 30 * time.Second
 const pendingSizeThreshold uint64 = 2 * 1024 * 1024 // 2 MB
 
+// drainQuietPeriod is two volume server pulses: a write shows up in the
+// reported size within one, so pending bytes left after two without growth
+// belong to file ids nobody is writing, such as a batch a filer dropped.
+const drainQuietPeriod = 10 * time.Second
+
 // GetPendingSize returns the estimated in-flight bytes for a volume:
 // the gap between the effective tracked size and the last heartbeat-reported size.
 func (vl *VolumeLayout) GetPendingSize(vid needle.VolumeId) uint64 {
@@ -614,13 +620,23 @@ func (vl *VolumeLayout) GetPendingSize(vid needle.VolumeId) uint64 {
 }
 
 // waitForPendingDrain polls until pending bytes for the volume decay below
-// the threshold, the timeout expires, or the context is cancelled. Since the
-// volume is already removed from the writable list, no new assigns accumulate
-// — pending only decreases via heartbeat decay.
-func (vl *VolumeLayout) waitForPendingDrain(ctx context.Context, vid needle.VolumeId) {
-	deadline := time.Now().Add(maxDrainWait)
+// the threshold, its reported size holds still for quietPeriod, the timeout
+// expires, or the context is cancelled. Since the volume is already removed
+// from the writable list, no new assigns accumulate — pending only decreases
+// via heartbeat decay.
+func (vl *VolumeLayout) waitForPendingDrain(ctx context.Context, vid needle.VolumeId, quietPeriod time.Duration) {
+	quietSince := time.Now()
+	deadline := quietSince.Add(maxDrainWait)
+	lastReported := vl.getReportedSize(vid)
 	for time.Now().Before(deadline) {
-		if vl.GetPendingSize(vid) <= pendingSizeThreshold {
+		pending := vl.GetPendingSize(vid)
+		if pending <= pendingSizeThreshold {
+			return
+		}
+		if reported := vl.getReportedSize(vid); reported != lastReported {
+			lastReported, quietSince = reported, time.Now()
+		} else if time.Since(quietSince) >= quietPeriod {
+			glog.V(1).Infof("volume %d: no writes for %v, ignoring %d pending bytes", vid, quietPeriod, pending)
 			return
 		}
 		select {
@@ -632,6 +648,15 @@ func (vl *VolumeLayout) waitForPendingDrain(ctx context.Context, vid needle.Volu
 	glog.Warningf("volume %d: %d pending bytes remain after drain timeout", vid, vl.GetPendingSize(vid))
 }
 
+func (vl *VolumeLayout) getReportedSize(vid needle.VolumeId) uint64 {
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+	if st := vl.sizeTracking[vid]; st != nil {
+		return st.reportedSize
+	}
+	return 0
+}
+
 // DrainAndRemoveFromWritable removes the volume from the writable list
 // immediately, then waits for pending assigned bytes to decay.
 // Used by vacuum before compaction.
@@ -639,19 +664,20 @@ func (vl *VolumeLayout) DrainAndRemoveFromWritable(vid needle.VolumeId) {
 	vl.accessLock.Lock()
 	vl.removeFromWritable(vid)
 	vl.accessLock.Unlock()
-	vl.waitForPendingDrain(context.Background(), vid)
+	vl.waitForPendingDrain(context.Background(), vid, drainQuietPeriod)
 }
 
 // MarkDeleting pins a volume out of the writable list for the duration of a
 // sweep delete. DrainAndRemoveFromWritable alone is not enough here: unlike a
 // compaction the volume disappears, so a heartbeat landing mid-delete must not
 // re-add it and let a write reach a replica whose siblings are already gone.
+// For the same reason a quiet volume still gets the whole wait.
 func (vl *VolumeLayout) MarkDeleting(vid needle.VolumeId) {
 	vl.accessLock.Lock()
 	vl.deletingVolumes[vid] = struct{}{}
 	vl.removeFromWritable(vid)
 	vl.accessLock.Unlock()
-	vl.waitForPendingDrain(context.Background(), vid)
+	vl.waitForPendingDrain(context.Background(), vid, maxDrainWait)
 }
 
 func (vl *VolumeLayout) IsMarkedDeleting(vid needle.VolumeId) bool {
@@ -678,6 +704,19 @@ func (vl *VolumeLayout) isEmpty() bool {
 	defer vl.accessLock.RUnlock()
 
 	return len(vl.vid2location) == 0
+}
+
+// dropIfEmpty closes an empty layout to registrations, and reports whether this
+// call did.
+func (vl *VolumeLayout) dropIfEmpty() bool {
+	vl.accessLock.Lock()
+	defer vl.accessLock.Unlock()
+
+	if vl.dropped || len(vl.vid2location) > 0 {
+		return false
+	}
+	vl.dropped = true
+	return true
 }
 
 func (vl *VolumeLayout) ListVids() (vids []needle.VolumeId) {
@@ -964,10 +1003,10 @@ func (vl *VolumeLayout) ShouldGrowVolumesByDcAndRack(writables *[]needle.VolumeI
 	checkDcOnly := vl.rp.DiffRackCount > 0
 	for _, v := range *writables {
 		for _, dn := range vl.Lookup(v) {
-			if dn.GetDataCenter().Id() != dcId {
+			if dn.GetDataCenterId() != string(dcId) {
 				continue
 			}
-			if !checkDcOnly && dn.GetRack().Id() != rackId {
+			if !checkDcOnly && dn.GetRackId() != string(rackId) {
 				continue
 			}
 			if _, err := dn.GetVolumesById(v); err == nil {
@@ -1151,6 +1190,70 @@ func (vl *VolumeLayout) CountUnderReplicatedVolumes() int {
 		}
 	}
 	return count
+}
+
+// CountVolumesMissingCopies returns how many volumes are out of the writable
+// list only because a server holding one of their copies is gone: the copies
+// still registered take writes and the volume has room, so it is writable
+// again as soon as the missing copy registers, where EnsureCorrectWritables
+// applies the same tests. No volume growth is needed for that, only the
+// server's heartbeat, e.g. after a restart.
+//
+// A location in option narrows the count to the volumes with a registered
+// copy inside it, as PickForWrite matches them. Where the missing copy was is
+// not remembered, so a volume whose only copy in that location is the missing
+// one is not counted, and neither is a volume with no copy left: its entry
+// goes with its last location.
+func (vl *VolumeLayout) CountVolumesMissingCopies(option *VolumeGrowOption) (count int) {
+	located := option != nil && (option.DataCenter != "" || option.Rack != "" || option.DataNode != "")
+
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+
+	for vid, location := range vl.vid2location {
+		if !vl.missesOnlyCopies(vid, location) {
+			continue
+		}
+		if located {
+			matched := false
+			for _, dn := range location.list {
+				if dn.matchesLocation(option) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		count++
+	}
+	return count
+}
+
+// missesOnlyCopies reports whether vid lacks a copy and nothing else keeps it
+// out of the writable list. The cheap tests come first: on a full cluster
+// every volume has its copies and is turned away by the first one. It only
+// reads, so the read lock is enough: a remembered oversized verdict counts
+// without the expiry isMarkedOversized applies, which only errs towards not
+// counting a volume. Callers hold accessLock.
+func (vl *VolumeLayout) missesOnlyCopies(vid needle.VolumeId, location *VolumeLocationList) bool {
+	if location.Length() >= vl.rp.GetCopyCount() || vl.degradedWritable(vid) {
+		return false
+	}
+	if _, deleting := vl.deletingVolumes[vid]; deleting {
+		return false
+	}
+	// Full, or just removed for capacity: ensureCorrectWritables leaves both
+	// out when the copy is back.
+	if st := vl.sizeTracking[vid]; st != nil && (st.effectiveSize >= vl.volumeSizeLimit ||
+		(!st.fullSince.IsZero() && time.Since(st.fullSince) < capacityRecoveryDelay)) {
+		return false
+	}
+	if len(vl.oversizedVolumes[vid]) > 0 || location.AnyOversized() {
+		return false
+	}
+	return vl.isAllWritable(vid)
 }
 
 type WritableDisk struct {
@@ -1434,7 +1537,10 @@ type VolumeLayoutInfo struct {
 func (vl *VolumeLayout) ToInfo() (info VolumeLayoutInfo) {
 	info.Replication = vl.rp.String()
 	info.TTL = vl.ttl.String()
-	info.Writables = vl.writables
+	// Unlike CloneWritableVolumes, preserve nil for the status JSON.
+	vl.accessLock.RLock()
+	info.Writables = slices.Clone(vl.writables)
+	vl.accessLock.RUnlock()
 	info.DiskType = vl.diskType.ReadableString()
 	//m["locations"] = vl.vid2location
 	return

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -59,6 +60,7 @@ func startFakeDiscoveryMaster(t *testing.T, srv master_pb.SeaweedServer) string 
 	go func() { _ = grpcServer.Serve(lis) }()
 	t.Cleanup(grpcServer.GracefulStop)
 
+	pb.InvalidateGrpcConnection(lis.Addr().String())
 	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	return fmt.Sprintf("127.0.0.1:0.%s", port)
 }

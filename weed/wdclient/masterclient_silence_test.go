@@ -371,8 +371,8 @@ func TestTryAllMastersFollowsAHintToAnotherGrpcPortOfAFailedMaster(t *testing.T)
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
+	defer closed.Close()
 	closedPort := closed.Addr().(*net.TCPAddr).Port
-	closed.Close()
 	if closedPort <= 10000 {
 		t.Skipf("test setup: port %d leaves no http port 10000 below it", closedPort)
 	}
@@ -380,6 +380,8 @@ func TestTryAllMastersFollowsAHintToAnotherGrpcPortOfAFailedMaster(t *testing.T)
 	listed := pb.ServerAddress(fmt.Sprintf("127.0.0.1:%d", closedPort-10000))
 	hinted := pb.ServerAddress(fmt.Sprintf("127.0.0.1:%d.%d", closedPort-10000, grpcPort))
 	followerAddr := withHttpPort(startFakeMasterServer(t, &redirectingMaster{leader: hinted}), 1)
+	// Closed only now, or the follower could be given the same port.
+	closed.Close()
 
 	newTestMasterClient(listed, followerAddr).tryAllMasters(context.Background())
 

@@ -11,7 +11,8 @@ func (v *VolumeLocation) IsEmptyUrl() bool {
 // entry, so this rebuilds the per-disk view. MaxVolumeCountByDisk, when present,
 // is the authoritative set (empty disks included) and gives each disk its exact
 // max; otherwise the set is the DiskIds seen on records with aggregate Max/Free
-// split evenly.
+// split evenly. Disk bytes likewise come from DiskTotalBytesByDisk and
+// DiskFreeBytesByDisk when present, and are split evenly otherwise.
 func (d *DiskInfo) SplitByPhysicalDisk() []*DiskInfo {
 	if d == nil {
 		return nil
@@ -71,14 +72,18 @@ func (d *DiskInfo) SplitByPhysicalDisk() []*DiskInfo {
 	for diskID := range d.MaxVolumeCountByDisk {
 		diskIDs[diskID] = struct{}{}
 	}
+	exactBytes := len(d.DiskTotalBytesByDisk) > 0
+	for diskID := range d.DiskTotalBytesByDisk {
+		diskIDs[diskID] = struct{}{}
+	}
 
 	if len(diskIDs) == 0 {
 		diskIDs[d.DiskId] = struct{}{}
 	}
 
-	// A lone disk equal to the aggregate needs no reconstruction; exactMax disks
-	// always reconstruct so they report their own max.
-	if !exactMax && len(diskIDs) == 1 {
+	// A lone disk equal to the aggregate needs no reconstruction; exactMax and
+	// exactBytes disks always reconstruct so they report their own numbers.
+	if !exactMax && !exactBytes && len(diskIDs) == 1 {
 		for diskID := range diskIDs {
 			if diskID == d.DiskId {
 				return []*DiskInfo{d}
@@ -132,6 +137,12 @@ func (d *DiskInfo) SplitByPhysicalDisk() []*DiskInfo {
 				freeVolumeCount = 0
 			}
 		}
+		totalBytes := uint64(share(int64(d.DiskTotalBytes), i))
+		freeBytes := uint64(share(int64(d.DiskFreeBytes), i))
+		if exactBytes {
+			totalBytes = d.DiskTotalBytesByDisk[diskID]
+			freeBytes = d.DiskFreeBytesByDisk[diskID]
+		}
 		result = append(result, &DiskInfo{
 			Type:              d.Type,
 			MaxVolumeCount:    maxVolumeCount,
@@ -143,8 +154,8 @@ func (d *DiskInfo) SplitByPhysicalDisk() []*DiskInfo {
 			EcShardInfos:      perDiskShards[diskID],
 			DiskId:            diskID,
 			Tags:              append([]string(nil), d.Tags...),
-			DiskTotalBytes:    uint64(share(int64(d.DiskTotalBytes), i)),
-			DiskFreeBytes:     uint64(share(int64(d.DiskFreeBytes), i)),
+			DiskTotalBytes:    totalBytes,
+			DiskFreeBytes:     freeBytes,
 		})
 	}
 	return result

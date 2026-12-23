@@ -116,6 +116,7 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 			stats.FilerInFlightUploadBytesGauge.Set(float64(newSize))
 			fs.inFlightDataLimitCond.Broadcast()
 		}()
+		r = fs.withUploadCharge(r, charged)
 
 		if r.Method == http.MethodPut {
 			if _, ok := r.URL.Query()["tagging"]; ok {
@@ -169,6 +170,16 @@ func (fs *FilerServer) uploadCharge(r *http.Request) int64 {
 		return limit
 	}
 	return util.GatewayUploadCharge(r.ContentLength, chunk, limit)
+}
+
+// withUploadCharge records charged on r's context when the upload budget is
+// enforced, so the chunked upload holds no more chunk buffers than the budget
+// counts for it (util.ChunkBuffers). Without a budget it keeps all of them.
+func (fs *FilerServer) withUploadCharge(r *http.Request, charged int64) *http.Request {
+	if fs.option.ConcurrentUploadLimit <= 0 {
+		return r
+	}
+	return r.WithContext(util.WithUploadCharge(r.Context(), charged))
 }
 
 // waitForUploadSlot reserves charged bytes and one upload slot, or writes the

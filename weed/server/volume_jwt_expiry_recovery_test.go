@@ -453,10 +453,13 @@ func TestVolumeJwtExpiryFanoutRollback(t *testing.T) {
 	require.Len(t, result.FileChunks, 1)
 	require.Equal(t, "1,0000000200001234", result.FileChunks[0].FileId)
 	for _, vs := range []*VolumeServer{primary, replica} {
-		_, err := vs.store.ReadVolumeNeedle(1, &needle.Needle{Id: 1, Cookie: 0x1234}, nil, nil)
-		require.Error(t, err)
+		// the upload does not wait for the rollback of its first attempt
+		require.Eventually(t, func() bool {
+			_, err := vs.store.ReadVolumeNeedle(1, &needle.Needle{Id: 1, Cookie: 0x1234}, nil, nil)
+			return err != nil
+		}, 10*time.Second, 10*time.Millisecond)
 		n := &needle.Needle{Id: 2, Cookie: 0x1234}
-		_, err = vs.store.ReadVolumeNeedle(1, n, nil, nil)
+		_, err := vs.store.ReadVolumeNeedle(1, n, nil, nil)
 		require.NoError(t, err)
 		data := n.Data
 		if result.FileChunks[0].IsCompressed {

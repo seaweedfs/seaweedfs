@@ -20,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/server/constants"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -412,6 +413,42 @@ func (vs *VolumeServer) StopHeartbeat() (isAlreadyStopping bool) {
 // errMasterSilent ends a heartbeat stream whose master stopped answering.
 var errMasterSilent = errors.New("master stopped answering heartbeats")
 
+// heartbeatCollectLimit is how long a heartbeat held up by a slow disk still
+// counts as a live server. Past it the server goes silent, so the master drops
+// one whose disk answers nothing.
+const heartbeatCollectLimit = 2 * time.Minute
+
+// collectKeptAlive runs collect, which waits on volume and disk locks, and
+// calls keepalive every period until it returns or limit has passed: the
+// master drops a server it has not heard from for three pulses.
+func collectKeptAlive(period, limit time.Duration, state *storage.State, keepalive func() error, collect func() *master_pb.Heartbeat) (*master_pb.Heartbeat, error) {
+	collected := make(chan *master_pb.Heartbeat, 1)
+	go func() { collected <- collect() }()
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+	expired := time.NewTimer(limit)
+	defer expired.Stop()
+	ticks := ticker.C
+	var err error
+	for {
+		select {
+		case heartbeat := <-collected:
+			// Read again, so as not to undo what a keepalive told meanwhile.
+			if heartbeat.GetState() != nil {
+				heartbeat.State = state.Proto()
+			}
+			return heartbeat, err
+		case <-ticks:
+			if err = keepalive(); err != nil {
+				ticks = nil
+			}
+		case <-expired.C:
+			glog.Warningf("heartbeat still being collected after %v, going silent until it is", limit)
+			ticks = nil
+		}
+	}
+}
+
 func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grpcDialOption grpc.DialOption, sleepInterval time.Duration, duplicateRetryCount int) (newLeader pb.ServerAddress, err error) {
 
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -458,7 +495,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 	// since a gRPC stream allows only one sender at a time.
 	resendChan := make(chan struct{}, 1)
 
-	var registered atomic.Bool
+	var registered, redirected atomic.Bool
 	recvDone := make(chan struct{})
 	defer func() {
 		cancel(nil)
@@ -495,6 +532,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 				// reconnects.
 				leader := pb.ServerAddress(in.GetLeader())
 				if !masterAddress.Equals(leader) {
+					redirected.Store(true)
 					glog.V(0).Infof("Volume Server found a new master newLeader: %v instead of %v", leader, masterAddress)
 					// A follower that has not seen the election yet can still
 					// name the master just left for silence; the loop asks
@@ -583,7 +621,37 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 		return "", err
 	}
 
-	if err = stream.Send(vs.store.CollectErasureCodingHeartbeat()); err != nil {
+	dataCenter := vs.store.GetDataCenter()
+	rack := vs.store.GetRack()
+	ip := vs.store.Ip
+	port := uint32(vs.store.Port)
+	sendCollected := func(collect func() *master_pb.Heartbeat) error {
+		heartbeat, err := collectKeptAlive(sleepInterval, heartbeatCollectLimit, vs.store.State, func() error {
+			// A master that named another leader can win the election next, and
+			// must not register the server from a heartbeat without its id or
+			// gRPC port.
+			if !registered.Load() || redirected.Load() {
+				return nil
+			}
+			select {
+			case <-vs.stopChan: // leaving, so let the master drop the server
+				return nil
+			default:
+			}
+			return stream.Send(&master_pb.Heartbeat{
+				Ip:         ip,
+				Port:       port,
+				DataCenter: dataCenter,
+				Rack:       rack,
+				State:      vs.store.State.Proto(),
+			})
+		}, collect)
+		if err != nil {
+			return err
+		}
+		return stream.Send(heartbeat)
+	}
+	if err = sendCollected(vs.store.CollectErasureCodingHeartbeat); err != nil {
 		glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 		return "", err
 	}
@@ -592,13 +660,29 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 	defer volumeTickChan.Stop()
 	ecShardTickChan := time.NewTicker(17 * sleepInterval)
 	defer ecShardTickChan.Stop()
-	dataCenter := vs.store.GetDataCenter()
-	rack := vs.store.GetRack()
-	ip := vs.store.Ip
-	port := uint32(vs.store.Port)
+	sendDeletedVolumes := func(first *master_pb.VolumeShortInformationMessage) error {
+		volumes := util.DrainChannel(vs.store.DeletedVolumesChan, first)
+		deltaBeat := &master_pb.Heartbeat{
+			Ip:             ip,
+			Port:           port,
+			DataCenter:     dataCenter,
+			Rack:           rack,
+			DeletedVolumes: volumes,
+		}
+		for _, v := range volumes {
+			glog.V(0).Infof("volume server %s:%d deletes volume %d", vs.store.Ip, vs.store.Port, v.Id)
+		}
+		if err := stream.Send(deltaBeat); err != nil {
+			glog.V(0).Infof("Volume Server Failed to update to master %s: %v", masterAddress, err)
+			return err
+		}
+		return nil
+	}
 	for {
 		select {
-		case stateMessage := <-vs.store.StateUpdateChan:
+		case <-vs.store.StateUpdateChan:
+			// The queued state can be older than what a keepalive told.
+			stateMessage := vs.store.State.Proto()
 			stateBeat := &master_pb.Heartbeat{
 				Ip:         ip,
 				Port:       port,
@@ -613,6 +697,19 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 			}
 		case first := <-vs.store.NewVolumesChan:
 			volumes := util.DrainChannel(vs.store.NewVolumesChan, first)
+			// The master removes by volume id, so the removal of a replaced volume,
+			// queued before its replacement, must not arrive after it.
+			select {
+			case deleted := <-vs.store.DeletedVolumesChan:
+				if err = sendDeletedVolumes(deleted); err != nil {
+					return "", err
+				}
+			default:
+			}
+			volumes = vs.store.DropUnreportedVolumes(volumes)
+			if len(volumes) == 0 {
+				continue
+			}
 			deltaBeat := &master_pb.Heartbeat{
 				Ip:         ip,
 				Port:       port,
@@ -645,19 +742,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 				return "", err
 			}
 		case first := <-vs.store.DeletedVolumesChan:
-			volumes := util.DrainChannel(vs.store.DeletedVolumesChan, first)
-			deltaBeat := &master_pb.Heartbeat{
-				Ip:             ip,
-				Port:           port,
-				DataCenter:     dataCenter,
-				Rack:           rack,
-				DeletedVolumes: volumes,
-			}
-			for _, v := range volumes {
-				glog.V(0).Infof("volume server %s:%d deletes volume %d", vs.store.Ip, vs.store.Port, v.Id)
-			}
-			if err = stream.Send(deltaBeat); err != nil {
-				glog.V(0).Infof("Volume Server Failed to update to master %s: %v", masterAddress, err)
+			if err = sendDeletedVolumes(first); err != nil {
 				return "", err
 			}
 		case first := <-vs.store.DeletedEcShardsChan:
@@ -678,14 +763,16 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 				return "", err
 			}
 		case <-resendChan:
-			if err = stream.Send(vs.store.CollectHeartbeat()); err != nil {
+			if err = sendCollected(vs.store.CollectHeartbeat); err != nil {
 				glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 				return "", err
 			}
 		case <-volumeTickChan.C:
 			glog.V(4).Infof("volume server %s:%d heartbeat", vs.store.Ip, vs.store.Port)
-			vs.store.MaybeAdjustVolumeMax()
-			if err = stream.Send(vs.store.CollectHeartbeat()); err != nil {
+			if err = sendCollected(func() *master_pb.Heartbeat {
+				vs.store.MaybeAdjustVolumeMax()
+				return vs.store.CollectHeartbeat()
+			}); err != nil {
 				glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 				return "", err
 			}
@@ -697,7 +784,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 					vs.store.CheckMountedEcShards()
 				}()
 			}
-			if err = stream.Send(vs.store.CollectErasureCodingHeartbeat()); err != nil {
+			if err = sendCollected(vs.store.CollectErasureCodingHeartbeat); err != nil {
 				glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 				return "", err
 			}

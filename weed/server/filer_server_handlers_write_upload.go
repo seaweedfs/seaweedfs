@@ -105,8 +105,7 @@ func (fs *FilerServer) uploadReaderToChunks(ctx context.Context, r *http.Request
 	var partReader = io.NopCloser(io.TeeReader(reader, md5Hash))
 
 	var wg sync.WaitGroup
-	var bytesBufferCounter int64 = 4
-	bytesBufferLimitChan := make(chan struct{}, bytesBufferCounter)
+	bytesBufferLimitChan := make(chan struct{}, util.ChunkBuffers(ctx, int64(chunkSize)))
 	var fileChunksLock sync.Mutex
 	var uploadErrLock sync.Mutex
 	for {
@@ -126,13 +125,7 @@ func (fs *FilerServer) uploadReaderToChunks(ctx context.Context, r *http.Request
 
 		bytesBuffer := bufPool.Get().(*bytes.Buffer)
 
-		limitedReader := io.LimitReader(partReader, int64(chunkSize))
-
-		bytesBuffer.Reset()
-
-		dataSize, err := bytesBuffer.ReadFrom(limitedReader)
-
-		// data, err := io.ReadAll(limitedReader)
+		dataSize, err := util.ReadChunk(bytesBuffer, partReader, int(chunkSize))
 		if err != nil || dataSize == 0 {
 			bufPool.Put(bytesBuffer)
 			<-bytesBufferLimitChan

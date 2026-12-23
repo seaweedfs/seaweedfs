@@ -318,6 +318,11 @@ impl DiskLocation {
                 continue;
             }
 
+            if let Err(e) = self.finish_pending_swap(&collection, vid) {
+                warn!(volume_id = vid.0, error = %e, "not loading, its interrupted compaction cannot be finished");
+                continue;
+            }
+
             // Load existing data only; never create a phantom `.dat`. A lone
             // `.vif`/`.idx` (e.g. an EC sidecar whose `.ecx` is on a sibling
             // disk) would otherwise have Volume::new write an 8-byte stub that
@@ -517,6 +522,17 @@ impl DiskLocation {
                 warn!(volume_id = vid.0, error = %e, "reconcile interrupted compaction failed");
             }
         }
+    }
+
+    /// A decided swap that is still pending would later replace the files a load
+    /// takes writes on, so finish it first or refuse the load.
+    fn finish_pending_swap(&self, collection: &str, vid: VolumeId) -> Result<(), VolumeError> {
+        let marker = format!("{}.cpc", volume_file_name(&self.directory, collection, vid));
+        if !std::path::Path::new(&marker).exists() {
+            return Ok(());
+        }
+        Volume::new_unloaded(&self.directory, &self.idx_directory, collection, vid)
+            .reconcile_compact_state()
     }
 
     /// Reports whether the EC files for (collection, vid) on this disk may be
@@ -810,6 +826,7 @@ impl DiskLocation {
         needle_map_kind: NeedleMapKind,
         spec: &VolumeSpec<'_>,
     ) -> Result<(), VolumeError> {
+        self.finish_pending_swap(spec.collection, vid)?;
         let mut v = Volume::new(
             &self.directory,
             &self.idx_directory,
@@ -879,6 +896,29 @@ impl DiskLocation {
         } else {
             Err(VolumeError::NotFound)
         }
+    }
+
+    /// Deletes a volume the heartbeat found expired, if it still is once no
+    /// write holds it. Ok(false) leaves it mounted. Mirrors Go's
+    /// deleteExpiredVolumeById.
+    pub fn delete_expired_volume(
+        &mut self,
+        vid: VolumeId,
+        volume_size_limit: u64,
+        max_delay_minutes: u32,
+    ) -> Result<bool, VolumeError> {
+        let Some(v) = self.volumes.get(&vid) else {
+            return Err(VolumeError::NotFound);
+        };
+        if !v.destroy_if_expired(volume_size_limit, max_delay_minutes)? {
+            return Ok(false);
+        }
+        if let Some(v) = self.volumes.remove(&vid) {
+            crate::metrics::VOLUME_GAUGE
+                .with_label_values(&[&v.collection, "volume"])
+                .dec();
+        }
+        Ok(true)
     }
 
     /// Delete all volumes in a collection.
@@ -957,9 +997,9 @@ impl DiskLocation {
         ids
     }
 
-    /// Iterate over all volumes.
-    pub fn iter_volumes(&self) -> impl Iterator<Item = (&VolumeId, &Volume)> {
-        self.volumes.iter().map(|(k, v)| (k, v.as_ref()))
+    /// Iterate over all volumes, as the shared handles status reads take.
+    pub fn iter_volumes(&self) -> impl Iterator<Item = (&VolumeId, &Arc<Volume>)> {
+        self.volumes.iter()
     }
 
     /// Number of free volume slots.
@@ -1014,6 +1054,8 @@ impl DiskLocation {
     /// Check disk space against min_free_space and update is_disk_space_low.
     pub fn check_disk_space(&self) {
         let (total, free) = get_disk_stats(&self.directory);
+        self.disk_total_bytes.store(total, Ordering::Relaxed);
+        self.disk_free_bytes.store(free, Ordering::Relaxed);
         if total == 0 {
             return;
         }
@@ -1027,8 +1069,6 @@ impl DiskLocation {
                 .saturating_sub(self.reserved_space.load(Ordering::Relaxed)),
             Ordering::Relaxed,
         );
-        self.disk_total_bytes.store(total, Ordering::Relaxed);
-        self.disk_free_bytes.store(free, Ordering::Relaxed);
 
         // Update resource gauges
         crate::metrics::RESOURCE_GAUGE
@@ -2015,6 +2055,29 @@ mod tests {
         .unwrap();
         loc.check_disk_space();
         assert_eq!(loc.available_space.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_check_disk_space_reports_no_bytes_after_a_failed_stat() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let dir = dir.to_str().unwrap();
+        let loc = DiskLocation::new(
+            dir,
+            dir,
+            0,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(1.0),
+            Vec::new(),
+        )
+        .unwrap();
+        loc.check_disk_space();
+        assert!(loc.disk_total_bytes.load(Ordering::Relaxed) > 0);
+
+        std::fs::remove_dir_all(dir).unwrap();
+        loc.check_disk_space();
+        assert_eq!(loc.disk_total_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(loc.disk_free_bytes.load(Ordering::Relaxed), 0);
     }
 
     // Mirrors Go's TestDiskSpaceLowStaysUntilFreeSpaceIsClearlyBack: a

@@ -35,9 +35,9 @@ type VolumeServer struct {
 	readBufferSizeMB              int
 
 	SeedMasterNodes []pb.ServerAddress
-	// seedMasterSet mirrors SeedMasterNodes keyed by the canonical http
-	// form. It is computed once in NewVolumeServer so admission paths can
-	// answer is-this-a-seed-master in O(1).
+	// seedMasterSet mirrors SeedMasterNodes keyed by gRPC address. It is
+	// computed once in NewVolumeServer so admission paths can answer
+	// is-this-a-seed-master in O(1).
 	seedMasterSet     map[string]struct{}
 	whiteList         []string
 	currentMaster     pb.ServerAddress
@@ -89,6 +89,9 @@ type VolumeServer struct {
 	// the claim and refuse. Entries are never removed: a guard handed out
 	// while one side waits must stay the same mutex.
 	volumeCopyGuards sync.Map
+	// replacedLock is held for reading by a collection delete, and for writing
+	// to change a volumeCopyGuard's replacedCollection.
+	replacedLock sync.RWMutex
 }
 
 func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
@@ -164,7 +167,7 @@ func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
 	vs.SeedMasterNodes = seedMasters
 	vs.seedMasterSet = make(map[string]struct{}, len(seedMasters))
 	for _, m := range seedMasters {
-		vs.seedMasterSet[m.ToHttpAddress()] = struct{}{}
+		vs.seedMasterSet[m.ToGrpcAddress()] = struct{}{}
 	}
 
 	vs.checkWithMaster()

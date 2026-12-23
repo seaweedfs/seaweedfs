@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
@@ -338,5 +339,41 @@ func TestPutVectorBucketPolicyWithTagConditions(t *testing.T) {
 	}
 	if code := c.getIndex("reader", "vec-bucket", "test-idx"); code != http.StatusForbidden {
 		t.Fatalf("GetIndex on an untagged index: %d, want 403", code)
+	}
+}
+
+func TestIndexNameStaysInsideTheBucket(t *testing.T) {
+	s, c := newTagClient(t)
+	c.setup("vec-bucket", "idx")
+	c.setup("other-bucket", "secret")
+	mustStatus(t, "tag other bucket", tagCode(c, s.vectorBucketArn("other-bucket"), map[string]string{"project": "alpha"}), "", http.StatusOK)
+	mustStatus(t, "tag other index", tagCode(c, s.indexArn("other-bucket", "secret"), map[string]string{"project": "alpha"}), "", http.StatusOK)
+	bucketArn := s.vectorBucketArn("vec-bucket")
+	c.storePolicy("vec-bucket", policyOf(
+		statement("Allow", `["s3vectors:GetIndex","s3vectors:ListTagsForResource"]`, bucketArn+"/index/*", `{"StringEquals":{"aws:ResourceTag/project":"alpha"}}`),
+	))
+	bucketDir, _ := splitEntryPath(s3tables.GetTableBucketPath("vec-bucket"))
+	var outside []string
+	c.fs.OnLookup = func(dir, name string) {
+		if p := dir + "/" + name; p != bucketDir+"/vec-bucket" && !strings.HasPrefix(p, bucketDir+"/vec-bucket/") {
+			outside = append(outside, p)
+		}
+	}
+	defer func() { c.fs.OnLookup = nil }()
+
+	escape := "../../other-bucket/" + indexNamespace + "/"
+	for _, name := range []string{escape + "secret", escape + "absent", "../../other-bucket", "..", "."} {
+		code, body := c.op("reader", "GetIndex", &GetIndexRequest{VectorBucketName: "vec-bucket", IndexName: name})
+		mustStatus(t, "GetIndex "+name, code, body, http.StatusBadRequest)
+	}
+	for _, name := range []string{"..", "."} {
+		arn := bucketArn + "/index/" + name
+		code, body := c.op("reader", "GetIndex", &GetIndexRequest{IndexArn: arn})
+		mustStatus(t, "GetIndex "+arn, code, body, http.StatusBadRequest)
+		code, body = c.op("reader", "ListTagsForResource", &ListTagsForResourceRequest{ResourceArn: arn})
+		mustStatus(t, "ListTagsForResource "+arn, code, body, http.StatusBadRequest)
+	}
+	if len(outside) > 0 {
+		t.Fatalf("lookups left the named bucket: %v", outside)
 	}
 }

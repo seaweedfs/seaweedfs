@@ -300,7 +300,7 @@ impl SortedFileNeedleMap {
             read_exact_at(&file, bytes, done * NEEDLE_MAP_ENTRY_SIZE as u64)?;
             for entry in bytes.as_chunks::<NEEDLE_MAP_ENTRY_SIZE>().0 {
                 let (key, offset, size) = idx_entry_from_bytes(entry);
-                if !size.is_valid() || pending.contains_key(&key) {
+                if offset.is_zero() || size.is_deleted() || pending.contains_key(&key) {
                     continue; // deleted in place, or still awaiting that mark
                 }
                 f(key, &NeedleValue { offset, size })?;

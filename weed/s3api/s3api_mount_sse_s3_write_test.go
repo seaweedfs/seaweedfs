@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
@@ -314,15 +315,7 @@ func (f *mountSSES3CollectionFiler) CreateEntry(_ context.Context, _ *filer_pb.C
 }
 
 func TestMountSSES3ZeroByteVerifiesCollection(t *testing.T) {
-	prevKeyManager := globalSSES3KeyManager
-	globalSSES3KeyManager = NewSSES3KeyManager()
-	globalSSES3KeyManager.superKey = make([]byte, 32)
-	for i := range globalSSES3KeyManager.superKey {
-		globalSSES3KeyManager.superKey[i] = byte(i + 1)
-	}
-	t.Cleanup(func() {
-		globalSSES3KeyManager = prevKeyManager
-	})
+	useSSES3KeyManagerForTest(t, testSuperKey(1))
 
 	for _, tc := range []struct {
 		name               string
@@ -609,15 +602,7 @@ func responseETag(h http.Header) string {
 }
 
 func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
-	prevKeyManager := globalSSES3KeyManager
-	globalSSES3KeyManager = NewSSES3KeyManager()
-	globalSSES3KeyManager.superKey = make([]byte, 32)
-	for i := range globalSSES3KeyManager.superKey {
-		globalSSES3KeyManager.superKey[i] = byte(i + 7)
-	}
-	t.Cleanup(func() {
-		globalSSES3KeyManager = prevKeyManager
-	})
+	useSSES3KeyManagerForTest(t, testSuperKey(7))
 
 	vol := startSSES3RoundTripVolume(t)
 	fakeFiler := newSSES3RoundTripFiler(vol, "tenant-a")
@@ -934,10 +919,13 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			first := fakeFiler.nextKey + 1
 			fakeFiler.wrongCollectionAt = first + 1
 			fakeFiler.mu.Unlock()
+			s3a.orphanCleanups.Wait(time.Minute)
 			before := len(deletes.deleted())
 			if got := post(old, packed, wire); got.Code != http.StatusForbidden {
 				t.Fatalf("second range refusal: %d", got.Code)
 			}
+			// a failed upload's chunks are deleted after the answer
+			s3a.orphanCleanups.Wait(time.Minute)
 			removed := deletes.deleted()[before:]
 			fid := fmt.Sprintf("3,%08x01", first)
 			if len(vol.stored(fid)) != mb || len(removed) != 1 || removed[0] != fid {
@@ -996,15 +984,15 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		if err != nil || !bytes.Equal(digest.Sum(nil), want[:]) || response.Header.Get(s3_constants.MountSSES3LayoutKey) != "" {
 			t.Fatalf("invalid GET over HTTP: %v", err)
 		}
-		originalKey, err := DeserializeSSES3Metadata(old.Chunks[1].SseMetadata, globalSSES3KeyManager)
+		originalKey, err := DeserializeSSES3Metadata(old.Chunks[1].SseMetadata, GetSSES3KeyManager())
 		if err != nil {
 			t.Fatal(err)
 		}
-		freshKey, err := DeserializeSSES3Metadata(patched.Chunks[1].SseMetadata, globalSSES3KeyManager)
+		freshKey, err := DeserializeSSES3Metadata(patched.Chunks[1].SseMetadata, GetSSES3KeyManager())
 		if err != nil || bytes.Equal(originalKey.Key, freshKey.Key) {
 			t.Fatal("no fresh data key")
 		}
-		second, err := DeserializeSSES3Metadata(patched.Chunks[3].SseMetadata, globalSSES3KeyManager)
+		second, err := DeserializeSSES3Metadata(patched.Chunks[3].SseMetadata, GetSSES3KeyManager())
 		if err != nil || bytes.Equal(freshKey.IV, second.IV) {
 			t.Fatal("overlapping replacement IVs")
 		}
@@ -1053,12 +1041,14 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		})
 		fakeFiler.mu.Lock()
 		firstRejected := fakeFiler.nextKey + 1
+		s3a.orphanCleanups.Wait(time.Minute)
 		beforeDeletes := len(deletes.deleted())
 		fakeFiler.beforeCommit = func(e *filer_pb.Entry) { e.CommitTsNs++; e.Attributes.Ctime++ }
 		fakeFiler.mu.Unlock()
 		if conflict := post(appended, packed, wire); conflict.Code != 412 {
 			t.Fatalf("CAS conflict: %d", conflict.Code)
 		}
+		s3a.orphanCleanups.Wait(time.Minute)
 		reclaimed := deletes.deleted()[beforeDeletes:]
 		if len(reclaimed) != 2 {
 			t.Fatalf("got %d orphan deletes, want 2", len(reclaimed))
@@ -1110,11 +1100,13 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			fakeFiler.ttlAtCommit = atCommit
 			fresh := fmt.Sprintf("3,%08x01", fakeFiler.nextKey+1)
 			fakeFiler.mu.Unlock()
+			s3a.orphanCleanups.Wait(time.Minute)
 			beforeDeletes := len(deletes.deleted())
 			rec := post(base, data[:1<<20], fmt.Sprintf("0-%d", 1<<20))
 			if rec.Code != http.StatusPreconditionFailed || !bytes.Contains(rec.Body.Bytes(), []byte("<Code>MountFullUploadRequired</Code>")) {
 				t.Errorf("TTL at commit=%t: expected a definite full-upload refusal, got HTTP %d", atCommit, rec.Code)
 			}
+			s3a.orphanCleanups.Wait(time.Minute)
 			got := deletes.deleted()[beforeDeletes:]
 			if atCommit {
 				if len(got) != 1 || got[0] != fresh {

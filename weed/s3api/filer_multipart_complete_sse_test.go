@@ -20,13 +20,7 @@ import (
 
 func TestCompleteMultipartUploadReturnsSSEHeaders(t *testing.T) {
 	util_http.InitGlobalHttpClient()
-	km := GetSSES3KeyManager()
-	oldSuperKey := km.superKey
-	km.superKey = make([]byte, 32)
-	for i := range km.superKey {
-		km.superKey[i] = byte(i + 1)
-	}
-	t.Cleanup(func() { km.superKey = oldSuperKey })
+	setSSES3SuperKeyForTest(t, testSuperKey(1))
 	kmsKey := SetupTestKMS(t)
 	t.Cleanup(kmsKey.Cleanup)
 

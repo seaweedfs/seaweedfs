@@ -154,6 +154,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	if maxChunkSize < chunkSize {
 		maxChunkSize = chunkSize
 	}
+	maxChunkSize = min(maxChunkSize, needle.MaxNeedleDataSize)
 	targetChunks := int64(32)
 	if entry.Remote.RemoteSize/targetChunks > chunkSize {
 		chunkSize = entry.Remote.RemoteSize / targetChunks
@@ -161,9 +162,10 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 			chunkSize = maxChunkSize
 		}
 	}
-	// final safety check: ensure no more than 1000 chunks
+	// final safety check: no more than 1000 chunks, unless a needle cannot hold
+	// a thousandth of the object
 	if (entry.Remote.RemoteSize+chunkSize-1)/chunkSize > 1000 {
-		chunkSize = (entry.Remote.RemoteSize + 999) / 1000
+		chunkSize = min((entry.Remote.RemoteSize+999)/1000, needle.MaxNeedleDataSize)
 	}
 
 	// Now that chunkSize is known, hint it to the master so per-chunk
@@ -174,7 +176,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 		altRequest.ExpectedDataSize = uint64(chunkSize)
 	}
 
-	var chunks []*filer_pb.FileChunk
+	var chunks, failedChunks []*filer_pb.FileChunk
 	var chunksMu sync.Mutex
 	var fetchAndWriteErr error
 	var wg sync.WaitGroup
@@ -269,6 +271,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 				if fetchAndWriteErr == nil {
 					fetchAndWriteErr = err
 				}
+				failedChunks = append(failedChunks, &filer_pb.FileChunk{FileId: assignResult.Fid})
 				chunksMu.Unlock()
 				return
 			}
@@ -301,12 +304,15 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	})
 	chunksMu.Unlock()
 	if err != nil {
-		// Clean up any chunks that were successfully written before the error.
-		// Without this, partial downloads leave orphaned needles in volume servers
-		// that accumulate across retry cycles and cannot be reclaimed by vacuum.
-		if len(chunks) > 0 {
-			fs.filer.DeleteUncommittedChunks(ctx, chunks)
+		// Clean up every chunk sent to a volume server: a failed write can still
+		// have stored some of its copies. Without this, partial downloads leave
+		// orphaned needles in volume servers that accumulate across retry cycles
+		// and cannot be reclaimed by vacuum.
+		if attempted := append(failedChunks, chunks...); len(attempted) > 0 {
+			fs.filer.DeleteUncommittedChunks(ctx, attempted)
 		}
+		// Compact only for chunks known to be stored: the master compacts a
+		// requested volume even when it has no garbage.
 		if fs.option.RemoteCacheEvictThreshold > 0 && isRemoteCacheCapacityError(err) {
 			fileIds := make([]string, 0, len(chunks))
 			for _, chunk := range chunks {

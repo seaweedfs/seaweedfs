@@ -20,15 +20,7 @@ import (
 // -s3.encryptVolumeData (s3a.cipher) is enabled, matching explicit SSE headers.
 func TestPutObjectAppliesBucketDefaultEncryptionWithVolumeCipher(t *testing.T) {
 	// Configure test key manager with a super key for SSE-S3 encryption.
-	km := GetSSES3KeyManager()
-	oldSuperKey := km.superKey
-	km.superKey = make([]byte, 32)
-	for i := range km.superKey {
-		km.superKey[i] = byte(i + 1)
-	}
-	t.Cleanup(func() {
-		km.superKey = oldSuperKey
-	})
+	setSSES3SuperKeyForTest(t, testSuperKey(1))
 
 	testCases := []struct {
 		name         string
@@ -165,19 +157,11 @@ func TestPutObjectPartSkipsBucketDefaultEncryption(t *testing.T) {
 }
 
 // An ordinary PutObject whose key happens to look like a staged part path
-// (.uploads/...part) is still a top-level object write and must get the
+// (<dir>/.uploads/...part) is still a top-level object write and must get the
 // bucket's default encryption; only calls explicitly marked as part writes
 // skip it.
 func TestPutObjectUnderUploadsFolderKeepsBucketDefaultEncryption(t *testing.T) {
-	km := GetSSES3KeyManager()
-	oldSuperKey := km.superKey
-	km.superKey = make([]byte, 32)
-	for i := range km.superKey {
-		km.superKey[i] = byte(i + 1)
-	}
-	t.Cleanup(func() {
-		km.superKey = oldSuperKey
-	})
+	setSSES3SuperKeyForTest(t, testSuperKey(1))
 
 	volume := startFakeVolumeServer(t)
 	filerImpl := &ambiguousPutFiler{
@@ -194,9 +178,9 @@ func TestPutObjectUnderUploadsFolderKeepsBucketDefaultEncryption(t *testing.T) {
 		},
 	})
 
-	filePath := "/buckets/b/.uploads/notes.part"
-	r := httptest.NewRequest(http.MethodPut, "/b/.uploads/notes.part", nil)
-	etag, code, sseMeta := s3a.putToFiler(r, filePath, strings.NewReader("ordinary object body"), "b", ".uploads/notes.part", 1, 0, nil, false, "")
+	filePath := "/buckets/b/docs/.uploads/notes.part"
+	r := httptest.NewRequest(http.MethodPut, "/b/docs/.uploads/notes.part", nil)
+	etag, code, sseMeta := s3a.putToFiler(r, filePath, strings.NewReader("ordinary object body"), "b", "docs/.uploads/notes.part", 1, 0, nil, false, "")
 	if code != s3err.ErrNone {
 		t.Fatalf("putToFiler = %v, want %v", code, s3err.ErrNone)
 	}
@@ -225,15 +209,7 @@ func TestPutObjectUnderUploadsFolderKeepsBucketDefaultEncryption(t *testing.T) {
 // the bucket's default encryption. An ICEBERG bucket's declaration is not
 // applied, because its catalog reads client manifests straight from the filer.
 func TestPutObjectAppliesTableBucketDeclaredEncryption(t *testing.T) {
-	km := GetSSES3KeyManager()
-	oldSuperKey := km.superKey
-	km.superKey = make([]byte, 32)
-	for i := range km.superKey {
-		km.superKey[i] = byte(i + 1)
-	}
-	t.Cleanup(func() {
-		km.superKey = oldSuperKey
-	})
+	setSSES3SuperKeyForTest(t, testSuperKey(1))
 
 	volume := startFakeVolumeServer(t)
 	filerImpl := &ambiguousPutFiler{

@@ -206,16 +206,17 @@ func renameSourceCandidates(r *http.Request, bucket string) ([]string, s3err.Err
 		return nil, s3err.ErrInvalidRenameSource
 	}
 
-	candidates := []string{source}
-	if qualified := strings.TrimPrefix(source, bucket+"/"); qualified != source && qualified != "" {
+	// `.`/`..` segments are collapsed by the filer's path join, so a reading
+	// carrying them is dropped as the request URL's own key is refused.
+	var candidates []string
+	if s3_constants.IsValidObjectKey(source) {
+		candidates = append(candidates, source)
+	}
+	if qualified := strings.TrimPrefix(source, bucket+"/"); qualified != source && qualified != "" && s3_constants.IsValidObjectKey(qualified) {
 		candidates = append(candidates, qualified)
 	}
-	// `.`/`..` segments are collapsed by the filer's path join, so reject them
-	// here as the request URL's own key already is.
-	for _, candidate := range candidates {
-		if !s3_constants.IsValidObjectKey(candidate) {
-			return nil, s3err.ErrInvalidRenameSource
-		}
+	if len(candidates) == 0 {
+		return nil, s3err.ErrInvalidRenameSource
 	}
 	return candidates, s3err.ErrNone
 }
@@ -479,7 +480,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	dstPath := util.FullPath(s3a.toFilerPath(bucket, dstObject))
 	dstDir, dstName := dstPath.DirAndName()
 
-	chunks, err := s3a.copyChunks(srcEntry, string(dstPath))
+	chunks, err := s3a.copyChunks(context.Background(), srcEntry, string(dstPath))
 	if err != nil {
 		glog.Errorf("RenameObject %s: copy chunks of %s: %v", bucket, srcObject, err)
 		return s3err.ErrInternalError

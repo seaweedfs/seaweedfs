@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
-	"github.com/valyala/bytebufferpool"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -633,10 +632,7 @@ func (uploader *Uploader) doUploadData(ctx context.Context, prepared *preparedUp
 
 	if prepared.cipherKey != nil {
 		// upload data
-		uploadResult, err = uploader.upload_content(ctx, func(w io.Writer) (err error) {
-			_, err = w.Write(prepared.data)
-			return
-		}, len(prepared.data), &UploadOption{
+		uploadResult, err = uploader.upload_content(ctx, prepared.data, &UploadOption{
 			UploadUrl:             option.UploadUrl,
 			Filename:              "",
 			Cipher:                false,
@@ -665,10 +661,7 @@ func (uploader *Uploader) doUploadData(ctx context.Context, prepared *preparedUp
 		}
 	} else {
 		// upload data
-		uploadResult, err = uploader.upload_content(ctx, func(w io.Writer) (err error) {
-			_, err = w.Write(prepared.data)
-			return
-		}, len(prepared.data), &UploadOption{
+		uploadResult, err = uploader.upload_content(ctx, prepared.data, &UploadOption{
 			UploadUrl:             option.UploadUrl,
 			Filename:              option.Filename,
 			Cipher:                false,
@@ -696,18 +689,19 @@ func (uploader *Uploader) doUploadData(ctx context.Context, prepared *preparedUp
 	return uploadResult, err
 }
 
-func (uploader *Uploader) upload_content(ctx context.Context, fillBufferFunction func(w io.Writer) error, originalDataSize int, option *UploadOption) (*UploadResult, error) {
-	var body_writer *multipart.Writer
-	var reqReader *bytes.Reader
-	var buf *bytebufferpool.ByteBuffer
+// upload_content POSTs data to option.UploadUrl as the one file of a
+// multipart/form-data body. Only the framing is built in a buffer; data is sent
+// from the caller's slice, so an upload in flight holds no second copy of it.
+func (uploader *Uploader) upload_content(ctx context.Context, data []byte, option *UploadOption) (*UploadResult, error) {
+	originalDataSize := len(data)
+	var framing *bytes.Buffer
 	if option.BytesBuffer == nil {
-		buf = GetBuffer()
-		defer PutBuffer(buf)
-		body_writer = multipart.NewWriter(buf)
+		framing = new(bytes.Buffer)
 	} else {
 		option.BytesBuffer.Reset()
-		body_writer = multipart.NewWriter(option.BytesBuffer)
+		framing = option.BytesBuffer
 	}
+	body_writer := multipart.NewWriter(framing)
 	h := make(textproto.MIMEHeader)
 	// Use mime.FormatMediaType for RFC 6266 compliant Content-Disposition,
 	// properly handling non-ASCII characters and special characters
@@ -726,37 +720,41 @@ func (uploader *Uploader) upload_content(ctx context.Context, fillBufferFunction
 		h.Set("Content-MD5", option.Md5)
 	}
 
-	file_writer, cp_err := body_writer.CreatePart(h)
-	if cp_err != nil {
+	if _, cp_err := body_writer.CreatePart(h); cp_err != nil {
 		glog.V(0).InfolnCtx(ctx, "error creating form file", cp_err.Error())
 		return nil, cp_err
 	}
-	if err := fillBufferFunction(file_writer); err != nil {
-		glog.V(0).InfolnCtx(ctx, "error copying data", err)
-		return nil, err
-	}
+	headLen := framing.Len()
 	content_type := body_writer.FormDataContentType()
 	if err := body_writer.Close(); err != nil {
 		glog.V(0).InfolnCtx(ctx, "error closing body", err)
 		return nil, err
 	}
-	if option.BytesBuffer == nil {
-		reqReader = bytes.NewReader(buf.Bytes())
-	} else {
-		reqReader = bytes.NewReader(option.BytesBuffer.Bytes())
+	// framing now holds the part's headers, then the closing boundary that
+	// follows the data.
+	head, tail := framing.Bytes()[:headLen], framing.Bytes()[headLen:]
+	gate := &bodyGate{}
+	defer gate.close()
+	newBody := func() io.Reader {
+		return &gatedBody{Reader: io.MultiReader(bytes.NewReader(head), bytes.NewReader(data), bytes.NewReader(tail)), gate: gate}
 	}
+
 	// bodySize is what the conn must move: originalDataSize counts bytes
 	// before compression, which would inflate both the recorded rate and the
 	// stall budget for a pre-compressed body.
-	bodySize := int64(reqReader.Len())
+	bodySize := int64(len(head) + len(data) + len(tail))
 	reqCtx, cancelUpload := context.WithCancel(ctx)
 	defer cancelUpload()
 
-	req, postErr := http.NewRequestWithContext(reqCtx, http.MethodPost, option.UploadUrl, reqReader)
+	req, postErr := http.NewRequestWithContext(reqCtx, http.MethodPost, option.UploadUrl, newBody())
 	if postErr != nil {
 		glog.V(1).InfofCtx(ctx, "create upload request %s: %v", option.UploadUrl, postErr)
 		return nil, fmt.Errorf("create upload request %s: %v", option.UploadUrl, postErr)
 	}
+	// As NewRequest does for a bytes.Reader body: the length is known, and the
+	// transport can send the body again on a fresh connection.
+	req.ContentLength = bodySize
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(newBody()), nil }
 	req.Header.Set("Content-Type", content_type)
 	for k, v := range option.PairMap {
 		req.Header.Set(k, v)
@@ -949,8 +947,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, fillBufferFunction
 			// The first attempt already consumed (or partially consumed) the
 			// body, so retrying with the same *http.Request would send 0 bytes
 			// and Go's transport would surface "ContentLength=N with Body
-			// length 0". http.NewRequestWithContext sets GetBody for
-			// *bytes.Reader bodies; use it to attach a fresh body for retry.
+			// length 0". GetBody attaches a fresh body for the retry.
 			// If we can't rewind, skip the inner retry and let the outer
 			// retriedUploadData loop reissue the request with a fresh body —
 			// retrying here with a consumed body would mask the original
@@ -1140,6 +1137,34 @@ var uploadClock = time.Now()
 // stands for no progress yet.
 func uploadClockNow() int64 {
 	return int64(time.Since(uploadClock)) + 1
+}
+
+// bodyGate stops the transport's reads of the caller's data once the upload
+// returns: Do can return while the body is still being sent, as when the
+// server answers early, and the caller may reuse its slice by then.
+type bodyGate struct {
+	sync.Mutex
+	closed bool
+}
+
+func (g *bodyGate) close() {
+	g.Lock()
+	g.closed = true
+	g.Unlock()
+}
+
+type gatedBody struct {
+	io.Reader
+	gate *bodyGate
+}
+
+func (b *gatedBody) Read(p []byte) (int, error) {
+	b.gate.Lock()
+	defer b.gate.Unlock()
+	if b.gate.closed {
+		return 0, io.ErrClosedPipe
+	}
+	return b.Reader.Read(p)
 }
 
 // watchdogBody records when the transport drains the request body: before that

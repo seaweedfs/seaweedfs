@@ -148,7 +148,7 @@ func (b *providerBackend) Read(ctx context.Context, offset int64, p []byte) (int
 		return 0, err
 	}
 	n, err := backend.Read(ctx, offset, p)
-	if n != 0 || !errors.Is(err, frontend.ErrStalePrimary) {
+	if n != 0 || !refusedBeforeEffect(err) {
 		return n, err
 	}
 	backend, err = b.reopen(readinessCtx, generation)
@@ -166,7 +166,7 @@ func (b *providerBackend) Write(ctx context.Context, offset int64, p []byte) (in
 		return 0, err
 	}
 	n, err := backend.Write(ctx, offset, p)
-	if n != 0 || !errors.Is(err, frontend.ErrStalePrimary) {
+	if n != 0 || !refusedBeforeEffect(err) {
 		return n, err
 	}
 	backend, err = b.reopen(readinessCtx, generation)
@@ -184,7 +184,7 @@ func (b *providerBackend) Sync(ctx context.Context) error {
 		return err
 	}
 	err = backend.Sync(ctx)
-	if !errors.Is(err, frontend.ErrStalePrimary) {
+	if !refusedBeforeEffect(err) {
 		return err
 	}
 	backend, err = b.reopen(readinessCtx, generation)
@@ -192,6 +192,11 @@ func (b *providerBackend) Sync(ctx context.Context) error {
 		return err
 	}
 	return backend.Sync(ctx)
+}
+
+// refusedBeforeEffect: only then may the operation run again on another handle.
+func refusedBeforeEffect(err error) bool {
+	return errors.Is(err, frontend.ErrStalePrimary) && !errors.Is(err, frontend.ErrEffectUncertain)
 }
 
 // Stale-primary is a pre-effect lineage refusal. Retry once through Provider's

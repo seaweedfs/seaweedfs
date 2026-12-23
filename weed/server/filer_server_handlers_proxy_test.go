@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -138,6 +139,66 @@ func TestProxyWriteDropsCallerJwtQueryParam(t *testing.T) {
 		security.EncodedJwt(volume.seenEffectiveJwt()), claims); err != nil {
 		t.Fatalf("volume server would evaluate %q, which does not validate against the write key: %v",
 			volume.seenEffectiveJwt(), err)
+	}
+}
+
+// A volume server admits an upload by its Content-Length, so the one the caller
+// declared has to survive the proxy hop.
+func TestProxyForwardsContentLength(t *testing.T) {
+	payload := strings.Repeat("x", 300<<10)
+	for _, tc := range []struct {
+		name       string
+		method     string
+		body       io.Reader
+		wantLength int64
+		wantBody   string
+	}{
+		{"upload of known length", http.MethodPost, strings.NewReader(payload), int64(len(payload)), payload},
+		{"upload of unknown length", http.MethodPost, io.MultiReader(strings.NewReader(payload)), -1, payload},
+		{"empty upload", http.MethodPost, nil, 0, ""},
+		{"read", http.MethodGet, nil, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type received struct {
+				length int64
+				body   string
+				err    error
+			}
+			got := make(chan received, 1)
+			volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				got <- received{r.ContentLength, string(body), err}
+			}))
+			defer volume.Close()
+			fs := &FilerServer{volumeGuard: security.NewGuard([]string{}, "", 0, "", 0, "", "")}
+			filer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fs.proxyToVolumeServerURL(w, r, proxyTestFileId, volume.URL+"/"+proxyTestFileId)
+			}))
+			defer filer.Close()
+
+			req, err := http.NewRequest(tc.method, filer.URL, tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := filer.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("proxied request answered %d", resp.StatusCode)
+			}
+			v := <-got
+			if v.err != nil {
+				t.Fatalf("volume server could not read the body: %v", v.err)
+			}
+			if v.length != tc.wantLength {
+				t.Errorf("volume server saw Content-Length %d, want %d", v.length, tc.wantLength)
+			}
+			if v.body != tc.wantBody {
+				t.Errorf("volume server read %d bytes that differ from the %d sent", len(v.body), len(tc.wantBody))
+			}
+		})
 	}
 }
 

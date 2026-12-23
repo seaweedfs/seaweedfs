@@ -149,7 +149,7 @@ func (r *handoverRig) takeover(dir string) (*WFS, *Takeover, error) {
 func (r *handoverRig) waitIdle() {
 	r.t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
-	for r.svc.busy.Load() && !r.svc.Committed() {
+	for r.svc.busy.Load() {
 		if time.Now().After(deadline) {
 			r.t.Fatal("the handover did not end")
 		}

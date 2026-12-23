@@ -234,3 +234,26 @@ func TestHealStalePointerKeepsEmptyDirWhenLiveEntryWasJustStored(t *testing.T) {
 		t.Fatalf("deletes = %d, want the expired empty .versions removed", len(f.deletes))
 	}
 }
+
+// filer.sync can store the .versions directory before its first version file
+// and before the pointer: an empty entry without a pointer is not residue yet.
+func TestHealPointerlessKeepsEmptyDirWhenJustStored(t *testing.T) {
+	stored := committedAt(&filer_pb.Entry{}, time.Now())
+	s3a, f := newHealPointerServer(t, stored, "")
+	snapshot := proto.Clone(stored).(*filer_pb.Entry)
+
+	if _, err := s3a.healStaleLatestVersionPointer("b", "k", snapshot, ""); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("healStaleLatestVersionPointer = %v, want not found", err)
+	}
+	if len(f.deletes) != 0 || len(f.updates) != 0 {
+		t.Fatalf("deletes = %d, updates = %d, want the new .versions entry left alone", len(f.deletes), len(f.updates))
+	}
+
+	stored.CommitTsNs = time.Now().Add(-2 * staleVersionPointerGrace).UnixNano()
+	if _, err := s3a.healStaleLatestVersionPointer("b", "k", snapshot, ""); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("healStaleLatestVersionPointer = %v, want not found", err)
+	}
+	if len(f.deletes) != 1 {
+		t.Fatalf("deletes = %d, want the expired empty .versions removed", len(f.deletes))
+	}
+}
