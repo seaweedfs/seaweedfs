@@ -452,6 +452,7 @@ func TestResolveEntryDataChunksCutsAShortenedManifest(t *testing.T) {
 
 // ssd1 and ssd2 have ssd disks, hdd1 and hdd2 have hdd ones, and all has both.
 // Volume 1 is on the ssd of ssd1, volume 2 on hdd1, and volume 3 on the only nvme.
+// Volume 5 is on hdd1, with a replica on the ssd of ssd2, which owns its chunks.
 func TestFsDistributeChunksPlansWithinTheDiskType(t *testing.T) {
 	disks := func(types ...string) map[string]*master_pb.DiskInfo {
 		infos := make(map[string]*master_pb.DiskInfo)
@@ -468,8 +469,9 @@ func TestFsDistributeChunksPlansWithinTheDiskType(t *testing.T) {
 		{Id: "ssd2", DiskInfos: disks("ssd")},
 	}
 	nodes[3].DiskInfos["ssd"].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 1, DiskType: "ssd"}}
-	nodes[1].DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 2}}
+	nodes[1].DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 2}, {Id: 5}}
 	nodes[3].DiskInfos["nvme"].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 3, DiskType: "nvme"}}
+	nodes[4].DiskInfos["ssd"].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 5, DiskType: "ssd"}}
 
 	for _, tc := range []struct {
 		name    string
@@ -482,6 +484,7 @@ func TestFsDistributeChunksPlansWithinTheDiskType(t *testing.T) {
 		{name: "ssd", volumes: []uint32{1, 1, 1, 1, 1, 1}, want: []string{"all 0 -> 2", "ssd1 6 -> 2", "ssd2 0 -> 2"}},
 		{name: "ssd and hdd", volumes: []uint32{1, 1, 1, 2, 2, 2}, want: []string{"all 0 -> 1", "hdd1 3 -> 1", "hdd2 0 -> 1", "all 0 -> 1", "ssd1 3 -> 1", "ssd2 0 -> 1"}},
 		{name: "a disk type on one node only", volumes: []uint32{3, 2, 2, 2}, want: []string{"all 0 -> 1", "hdd1 3 -> 1", "hdd2 0 -> 1"}, wantOut: "1 chunk(s) cannot move"},
+		{name: "a replica on another disk type", volumes: []uint32{5, 5, 5}, want: []string{"all 0 -> 1", "hdd1 0 -> 1", "hdd2 0 -> 1", "ssd2 3 -> 0"}},
 		{name: "no other node has the disk type", volumes: []uint32{3, 3}, wantErr: "need at least 2 volume nodes"},
 		{name: "more nodes than have the disk type", volumes: []uint32{1, 1}, nodes: "4", wantErr: "exceeds available nodes with ssd disks (3)"},
 		{name: "a volume that is gone", volumes: []uint32{1, 9}, wantErr: "volume 9 not found"},

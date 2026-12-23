@@ -201,9 +201,12 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 	if err != nil {
 		return err
 	}
+	var failedMoves error
+	if movedCount < len(moves) {
+		failedMoves = fmt.Errorf("%d of %d moves failed", len(moves)-movedCount, len(moves))
+	}
 	if movedCount == 0 {
-		fmt.Fprintf(writer, "\nNo chunks were moved successfully.\n")
-		return nil
+		return failedMoves
 	}
 
 	finalChunks := chunks
@@ -254,7 +257,7 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 	fmt.Fprintf(writer, "Filer metadata updated successfully.\n")
 
 	fmt.Fprintf(writer, "\nRedistribution complete. %d chunks moved.\n", movedCount)
-	return nil
+	return failedMoves
 }
 
 // planMoves prints how the chunks on one disk type are distributed, and plans the
@@ -280,6 +283,15 @@ func planMoves(
 	}
 
 	activeNodeList, activeSet := selectActiveNodes(nodeList, ownerCount, targetNodeCount)
+
+	// a replica can be on another disk type: its node gives chunks away, and gets none
+	nodeList = slices.Clone(nodeList)
+	for node := range ownerCount {
+		if !slices.Contains(nodeList, node) {
+			nodeList = append(nodeList, node)
+		}
+	}
+	sort.Strings(nodeList)
 
 	totalChunks := len(chunks)
 	totalNodes := len(activeNodeList)

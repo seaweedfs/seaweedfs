@@ -1,10 +1,12 @@
 package shell
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,7 +50,27 @@ func (s *placementMaster) Assign(_ context.Context, req *master_pb.AssignRequest
 	return &master_pb.AssignResponse{Fid: "9,0100000001", Count: 1, Location: &master_pb.Location{Url: s.volumeServer}}, nil
 }
 
-func TestFsDistributeChunksKeepsVolumePlacement(t *testing.T) {
+// fullNodeMaster has no room on the node "full".
+type fullNodeMaster struct {
+	placementMaster
+	nodes []*master_pb.DataNodeInfo
+}
+
+func (s *fullNodeMaster) VolumeList(context.Context, *master_pb.VolumeListRequest) (*master_pb.VolumeListResponse, error) {
+	return &master_pb.VolumeListResponse{TopologyInfo: &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: s.nodes}},
+	}}}}, nil
+}
+
+func (s *fullNodeMaster) Assign(ctx context.Context, req *master_pb.AssignRequest) (*master_pb.AssignResponse, error) {
+	if req.DataNode == "full" {
+		return &master_pb.AssignResponse{Error: "no writable volumes"}, nil
+	}
+	return s.placementMaster.Assign(ctx, req)
+}
+
+// placementVolumeServer serves any chunk and takes any upload.
+func placementVolumeServer(t *testing.T) (address string) {
 	volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			w.Write([]byte("data"))
@@ -56,16 +79,64 @@ func TestFsDistributeChunksKeepsVolumePlacement(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		w.Write([]byte(`{"size":4}`))
 	}))
-	defer volumeServer.Close()
+	t.Cleanup(volumeServer.Close)
 	util_http.InitGlobalHttpClient()
+	return strings.TrimPrefix(volumeServer.URL, "http://")
+}
 
-	master := &placementMaster{volumeServer: strings.TrimPrefix(volumeServer.URL, "http://")}
+func placementEnv(t *testing.T, master master_pb.SeaweedServer) *CommandEnv {
 	commandEnv, cancel := discoveryEnv(startFakeDiscoveryMaster(t, master), 10*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	require.Eventually(t, func() bool {
 		_, err := commandEnv.MasterClient.LookupVolumeServerUrl("3")
 		return err == nil
 	}, 10*time.Second, 10*time.Millisecond)
+	return commandEnv
+}
+
+// What was moved is saved, but the command does not succeed.
+func TestFsDistributeChunksReportsFailedMoves(t *testing.T) {
+	node := func(id string, volumes ...*master_pb.VolumeInformationMessage) *master_pb.DataNodeInfo {
+		return &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{"": {VolumeInfos: volumes}}}
+	}
+	source := node("a", &master_pb.VolumeInformationMessage{Id: 3})
+	for _, tt := range []struct {
+		name    string
+		nodes   []*master_pb.DataNodeInfo
+		wantErr string
+		want    []string
+	}{
+		{"none", []*master_pb.DataNodeInfo{source, node("b"), node("c")}, "", []string{"3", "9", "9"}},
+		{"some", []*master_pb.DataNodeInfo{source, node("b"), node("full")}, "1 of 2 moves failed", []string{"3", "3", "9"}},
+		{"all", []*master_pb.DataNodeInfo{source, node("full")}, "1 of 1 moves failed", []string{"3", "3", "3"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{makeChunk(3, 1, 0), makeChunk(3, 2, 4), makeChunk(3, 3, 8)}}
+			files := &mountFiler{entries: map[util.FullPath]*filer_pb.Entry{"/f": file}}
+			commandEnv := placementEnv(t, &fullNodeMaster{placementMaster: placementMaster{volumeServer: placementVolumeServer(t)}, nodes: tt.nodes})
+			commandEnv.option.FilerAddress = newFsDuTestCommandEnv(t, files).FilerAddress()
+
+			var out bytes.Buffer
+			err := (&commandFsDistributeChunks{}).Do([]string{"-path=/f", "-apply"}, commandEnv, &out)
+			if tt.wantErr == "" {
+				require.NoError(t, err, out.String())
+			} else {
+				require.ErrorContains(t, err, tt.wantErr, out.String())
+			}
+			var volumes []string
+			for _, chunk := range files.entries["/f"].Chunks {
+				volume, _, _ := strings.Cut(chunk.GetFileIdString(), ",")
+				volumes = append(volumes, volume)
+			}
+			sort.Strings(volumes)
+			assert.Equal(t, tt.want, volumes, out.String())
+		})
+	}
+}
+
+func TestFsDistributeChunksKeepsVolumePlacement(t *testing.T) {
+	master := &placementMaster{volumeServer: placementVolumeServer(t)}
+	commandEnv := placementEnv(t, master)
 
 	for _, tt := range []struct {
 		name string
