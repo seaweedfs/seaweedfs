@@ -558,8 +558,8 @@ func countDataManifests(manifests []iceberg.ManifestFile) int64 {
 	return count
 }
 
-// countDataManifestsInScope counts the data manifests rewriteManifests would
-// merge under predicate.
+// countDataManifestsInScope counts, up to limit, the data manifests
+// rewriteManifests would merge under predicate.
 func countDataManifestsInScope(
 	ctx context.Context,
 	filerClient filer_pb.SeaweedFilerClient,
@@ -567,6 +567,7 @@ func countDataManifestsInScope(
 	manifests []iceberg.ManifestFile,
 	meta table.Metadata,
 	predicate *partitionPredicate,
+	limit int64,
 ) (int64, error) {
 	specsByID := specByID(meta)
 	schema := meta.CurrentSchema()
@@ -592,7 +593,9 @@ func countDataManifestsInScope(
 			return 0, err
 		}
 		if inScope {
-			count++
+			if count++; count >= limit {
+				break
+			}
 		}
 	}
 	return count, nil

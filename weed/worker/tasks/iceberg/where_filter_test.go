@@ -503,6 +503,16 @@ func TestDetectionSkipsDeleteManifest(t *testing.T) {
 	expectNoManifestRewrite(t, client, setup)
 }
 
+// Detection stops reading manifests once enough lie inside where.
+func TestDetectionStopsAtManifestThreshold(t *testing.T) {
+	fs, client, setup := populateWhereDetectionTable(t, [][]string{{"eu"}, {"eu"}, {"us"}})
+	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
+	fs.putEntry(metaDir, "where-manifest-3.avro", &filer_pb.Entry{Name: "where-manifest-3.avro", Content: []byte("broken")})
+	if !detectsMaintenance(t, client, whereDetectionConfig("rewrite_manifests", "name = 'eu'")) {
+		t.Error("detection read past the manifests it needed")
+	}
+}
+
 // A repeated scan answers from the planning index, without reading manifests.
 // The filter must be one with work: a failed read also leaves the table
 // unproposed, which for a filter without work looks like a cached answer.

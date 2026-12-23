@@ -257,7 +257,7 @@ func buildPlanningIndexFromManifests(
 	if operationRequested(ops, "rewrite_manifests") {
 		eligible := index.DataManifestCount >= config.MinManifestsToRewrite
 		if eligible && predicate != nil {
-			inScope, err := countDataManifestsInScope(ctx, filerClient, bucketName, dataPath, manifests, meta, predicate)
+			inScope, err := countDataManifestsInScope(ctx, filerClient, bucketName, dataPath, manifests, meta, predicate, config.MinManifestsToRewrite)
 			if err != nil {
 				return nil, err
 			}
