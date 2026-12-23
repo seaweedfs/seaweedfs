@@ -313,7 +313,7 @@ func chunkCut(args []string, stdout, stderr io.Writer) int {
 	at := fs.String("at", "", "a named volume only: the incarnation the request is aimed at, <id>,<epoch> as its process's start line prints it (\"incarnation ...\"); the holder refuses any other")
 	fs.DurationVar(&timeout, "timeout", 60*time.Second, "no-progress window for this cut; answered polls alone do not renew it")
 	fs.StringVar(&deadlineText, "deadline", "", "optional absolute RFC3339 deadline")
-	if err := fs.Parse(args); err != nil {
+	if err := parseChunkFlags(fs, args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if volumeID == "" || statusAddr == "" {
@@ -353,7 +353,7 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&noWait, "no-wait", false, "return the durable snapshot operation handle without observing completion")
 	fs.Var(labels, "label", "key=value label (repeatable)")
 	fs.DurationVar(&timeout, "timeout", 60*time.Second, "admission and individual observation request bound; asynchronous observation has no overall deadline; interrupt or --no-wait preserves the operation ID for resume")
-	if err := fs.Parse(args); err != nil {
+	if err := parseChunkFlags(fs, args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if volumeID == "" || statusAddr == "" {
@@ -416,7 +416,7 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	at := fs.String("at", "", "a named volume only: the incarnation the request is aimed at, <id>,<epoch> as its process's start line prints it (\"incarnation ...\"); the holder refuses any other")
 	var named namedDetachFlags
 	named.register(fs)
-	if err := fs.Parse(args); err != nil {
+	if err := parseChunkFlags(fs, args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	var deadline time.Time
@@ -430,18 +430,26 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	if volumeID == "" || statusAddr == "" {
 		return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume and --status-addr are required", false)
 	}
-	if named.name != "" {
-		if ask, exit := namedDetachFirst(named, *at, volumeID, timeout, stdout, stderr); !ask {
-			return exit
-		}
-	}
 	// M5 PlainStop -> Quiesce, INV-CUT-PLAIN-DETACH-001: an idle seal has
 	// its own finite caller bound and cannot encode frozen policy fields.
-	if plain && (timeout <= 0 || frozen || freezeStartedAtNs != 0 || allowOverBudget || fs.NArg() != 0) {
-		return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--plain requires positive --timeout, no extra arguments and no frozen options", false)
+	if plain && (timeout <= 0 || frozen || freezeStartedAtNs != 0 || allowOverBudget) {
+		return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--plain requires positive --timeout and no frozen options", false)
 	}
 	if (frozen && freezeStartedAtNs <= 0) || (!frozen && (freezeStartedAtNs != 0 || allowOverBudget)) {
 		return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--frozen requires --freeze-started-at-ns; --allow-over-budget requires --frozen", false)
+	}
+	if named.name != "" {
+		if named.name != volumeID { // a named holder serves the volume by its name
+			return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume must be the --named-volume name "+named.name, false)
+		}
+		if frozen { // the holder refuses a frozen detach; its record is not read for one
+			const msg = "frozen detach is not supported in this release; stop the guest and send a plain detach"
+			policy, _ := answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, answer.Domain("frozen_detach_unsupported", false, msg)))
+			return chunkWriteFailure("detach", stdout, stderr, policy.Exit, "frozen_detach_unsupported", msg, false)
+		}
+		if ask, exit := namedDetachFirst(named, *at, volumeID, timeout, stdout, stderr); !ask {
+			return exit
+		}
 	}
 	body := namedTarget(map[string]any{"volumeID": volumeID}, *at)
 	if plain {
@@ -456,6 +464,21 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return chunkPostLoop("detach", statusAddr, "/chunk/detach", timeout, body, stdout, stderr)
+}
+
+// parseChunkFlags parses a chunk command's flags and refuses a word left
+// after them: the parser stops at the first word that is not a flag, so the
+// flags after it would be dropped in silence and the command would act on
+// what was not asked (a later --chunk-path or --frozen, say). It runs before
+// anything is resolved, read or sent.
+func parseChunkFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected arguments %q: every flag must come before them", fs.Args())
+	}
+	return nil
 }
 
 // chunkResult prints v as JSON, or err as "<code>: <message>".
