@@ -286,7 +286,17 @@ func (r *raceRound) link(ctx context.Context, fs *FilerServer, src, dst string) 
 	if err := r.update(ctx, fs, entry); err != nil {
 		return err
 	}
-	err = r.create(ctx, fs, &filer_pb.CreateEntryRequest{
+	if err = r.addName(ctx, fs, entry, dst); err != nil {
+		entry.HardLinkId, entry.HardLinkCounter = origId, origCount
+		r.update(ctx, fs, entry)
+	}
+	return err
+}
+
+// addName is the second half of link: it creates dst with the source as it was
+// read before the first half.
+func (r *raceRound) addName(ctx context.Context, fs *FilerServer, entry *filer_pb.Entry, dst string) error {
+	return r.create(ctx, fs, &filer_pb.CreateEntryRequest{
 		Entry: &filer_pb.Entry{
 			Name: dst, Attributes: entry.Attributes, Chunks: entry.GetChunks(),
 			HardLinkId: entry.HardLinkId, HardLinkCounter: entry.HardLinkCounter,
@@ -294,11 +304,6 @@ func (r *raceRound) link(ctx context.Context, fs *FilerServer, src, dst string) 
 		SkipCheckParentDirectory: true,
 		OExcl:                    true,
 	})
-	if err != nil {
-		entry.HardLinkId, entry.HardLinkCounter = origId, origCount
-		r.update(ctx, fs, entry)
-	}
-	return err
 }
 
 // flush is the mount's flush of a file it wrote: a create over the entry as the
@@ -425,6 +430,18 @@ func (rc *filerRace) schedule() string {
 	return fmt.Sprintf("b held at its write to %s while a runs", rc.pauseAt)
 }
 
+// flushedThrough checks that a's flush, if it succeeded, is what name reads.
+func flushedThrough(name string) func(r *raceRound, names map[string]*filer.Entry, errA, errB error) []string {
+	return func(r *raceRound, names map[string]*filer.Entry, errA, errB error) (lost []string) {
+		if names[name] == nil {
+			lost = append(lost, name+", which nobody unlinked, is gone")
+		} else if errA == nil && !readsChunk(names[name], r.c2) {
+			lost = append(lost, fmt.Sprintf("the flush of %s succeeded and %s reads %v", r.c2, name, names[name].GetChunks()))
+		}
+		return lost
+	}
+}
+
 var twoFilerRaces = []filerRace{
 	{
 		name:    "rename-rename",
@@ -487,14 +504,30 @@ var twoFilerRaces = []filerRace{
 		a:        func(ctx context.Context, r *raceRound, fs *FilerServer) error { return r.flush(ctx, fs, "x", r.c2) },
 		b:        func(ctx context.Context, r *raceRound, fs *FilerServer) error { return r.unlink(ctx, fs, "x") },
 		atRecord: true, caught: true,
-		check: func(r *raceRound, names map[string]*filer.Entry, errA, errB error) (lost []string) {
-			if names["y"] == nil {
-				lost = append(lost, "y, which nobody unlinked, is gone")
-			} else if errA == nil && !readsChunk(names["y"], r.c2) {
-				lost = append(lost, fmt.Sprintf("the flush of %s succeeded and y reads %v", r.c2, names["y"].GetChunks()))
+		check: flushedThrough("y"),
+	},
+	{
+		// the rename stores the file under its new name as it read it
+		name: "linked-flush-rename", linked: true,
+		a:        func(ctx context.Context, r *raceRound, fs *FilerServer) error { return r.flush(ctx, fs, "x", r.c2) },
+		b:        func(ctx context.Context, r *raceRound, fs *FilerServer) error { return r.rename(ctx, fs, "y", "z") },
+		atRecord: true, caught: true,
+		check: flushedThrough("x"),
+	},
+	{
+		// the flush comes between the two halves of a link
+		name: "linked-flush-link", linked: true,
+		a: func(ctx context.Context, r *raceRound, fs *FilerServer) error { return r.flush(ctx, fs, "x", r.c2) },
+		b: func(ctx context.Context, r *raceRound, fs *FilerServer) error {
+			entry, err := r.lookup(fs, "y")
+			if err != nil {
+				return err
 			}
-			return lost
+			entry.HardLinkCounter++
+			return r.addName(ctx, fs, entry, "b")
 		},
+		atRecord: true, caught: true,
+		check: flushedThrough("x"),
 	},
 	{
 		name: "link-link", linked: true,

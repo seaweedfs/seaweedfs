@@ -215,6 +215,39 @@ func TestLinkKeepsMtime(t *testing.T) {
 	}
 }
 
+// The filer stores a name added to a hard-linked file with the file as its
+// record has it, which may be newer than what the mount sent: here another
+// client changed the mode through another name in between.
+func TestLinkRepliesWithTheFileTheFilerStored(t *testing.T) {
+	wfs, server := newCreateTestWFS(t)
+	_, sourceInode := linkTestSource(t, wfs, "shared.txt", 0)
+
+	server.createEntry = func(req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+		stored := proto.Clone(req.GetEntry()).(*filer_pb.Entry)
+		stored.Attributes.FileMode = 0o600
+		stored.Attributes.FileSize = 20
+		return &filer_pb.CreateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+			Directory:         req.GetDirectory(),
+			EventNotification: &filer_pb.EventNotification{NewEntry: stored, NewParentPath: req.GetDirectory()},
+			TsNs:              time.Now().UnixNano(),
+		}}, nil
+	}
+
+	out := doLink(t, wfs, sourceInode, "other.txt")
+	if mode := out.Attr.Mode & 0o777; mode != 0o600 {
+		t.Errorf("Link replied with mode %o, want the stored %o", mode, 0o600)
+	}
+	if out.Attr.Size != 20 {
+		t.Errorf("Link replied with size %d, want the stored 20", out.Attr.Size)
+	}
+	if out.Attr.Uid != 99 || out.Attr.Gid != 100 {
+		t.Errorf("Link replied with owner %d:%d, want 99:100", out.Attr.Uid, out.Attr.Gid)
+	}
+	if out.NodeId != sourceInode {
+		t.Errorf("Link NodeId = %d, want %d", out.NodeId, sourceInode)
+	}
+}
+
 // cachedLink returns what the mount would serve for path out of its own meta
 // cache, which is what a stat on that name reads before the kernel's attr
 // cache expires.
