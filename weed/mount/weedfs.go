@@ -1514,6 +1514,7 @@ func (wfs *WFS) ownEvent(invalidation meta_cache.EntryInvalidation) bool {
 // Called with the handle's lock and entryLock held.
 func (wfs *WFS) followRename(fh *FileHandle, to util.FullPath, tsNs int64) {
 	fh.followedRename = followedRename{to: to, tsNs: tsNs}
+	fh.takenName.Store(util.FullPath(""))
 	fh.RememberPath(to)
 	// The inode moved with the same contents. Keep If-Match pinned
 	// to the original revision while following its new name.
@@ -1755,6 +1756,11 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		if sameContentFile(candidate, base) && fh.mergePeerContent(candidate, base) {
 			fh.adoptPeerBase(proto.Clone(candidate).(*filer_pb.Entry))
 			fh.advanceEntryVersion(candidateTsNs, 0)
+		}
+		if replacedByAnotherFile(candidate, base) {
+			fh.takenName.Store(filePath)
+		} else {
+			fh.takenName.Store(util.FullPath(""))
 		}
 		return
 	}

@@ -383,6 +383,309 @@ func TestTruncateOfALostNameKeepsAnUnstoredWrite(t *testing.T) {
 	}
 }
 
+// Another mount took the name of a file open for a while, and this one has not
+// heard of it at an fsync or a close. These wait for the event and store what was
+// written where the file is by then, or nowhere when it is gone.
+func TestFlushOfANameAPeerTook(t *testing.T) {
+	for _, tc := range []struct {
+		what   string
+		take   func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse
+		stored string // where the file is afterwards
+	}{
+		{"rename", func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse { return r.renameOnFiler("tmp", "final", 77) }, "final"},
+		{"unlink", func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse { return peerDelete(r.T, r.fake, "tmp") }, ""},
+		{"rename over it", func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse {
+			r.putNew()
+			return r.renameOnFiler("new", "tmp", 77)
+		}, ""},
+	} {
+		for _, call := range []string{"fsync", "close"} {
+			t.Run(tc.what+", "+call, func(t *testing.T) {
+				r := newLostNameRun(t)
+				fh, flush := r.openForAWhile(call)
+				event := tc.take(r)
+				delivered := make(chan struct{})
+				time.AfterFunc(50*time.Millisecond, func() {
+					defer close(delivered)
+					deliverPeerDelete(t, r.wfs, event)
+				})
+				if code := flush(); code != fuse.OK {
+					t.Fatalf("%s: %v", call, code)
+				}
+				<-delivered
+				if tc.stored != "" {
+					if size := fh.GetEntry().GetEntry().Attributes.FileSize; size != 200 || fh.dirtyMetadata {
+						t.Fatalf("the handle shows %d bytes, unstored changes %v; want 200 and none", size, fh.dirtyMetadata)
+					}
+					wantStored(t, r.fake, tc.stored, 2, 0)
+				}
+				if tc.what == "rename over it" {
+					wantStored(t, r.fake, "tmp", 2, 0)
+					if inode := r.fake.stored("tmp").Attributes.Inode; inode != 43 {
+						t.Fatalf("tmp has the file of inode %d, want the one renamed over it", inode)
+					}
+				} else if r.fake.stored("tmp") != nil {
+					t.Fatal("tmp is back")
+				}
+			})
+		}
+	}
+}
+
+// openForAWhile opens tmp for writing as if a while ago, leaves a write in the
+// handle and returns the call that stores it.
+func (r *lostNameRun) openForAWhile(call string) (*FileHandle, func() fuse.Status) {
+	id := r.open(1, os.O_WRONLY, fuse.OK)
+	fh := r.wfs.GetHandle(id)
+	fh.openedToWrite.Store(time.Now().Add(-2 * lostNameWait).UnixNano())
+	writeUnstored(fh)
+	return fh, func() fuse.Status {
+		if call == "close" {
+			return r.wfs.Flush(nil, &fuse.FlushIn{InHeader: r.header(1), Fh: uint64(id)})
+		}
+		return r.wfs.Fsync(nil, &fuse.FsyncIn{InHeader: r.header(1), Fh: uint64(id)})
+	}
+}
+
+// replaceOnFiler puts a file this mount does not know at tmp. It returns the
+// event.
+func (r *lostNameRun) replaceOnFiler() *filer_pb.SubscribeMetadataResponse {
+	r.fake.mu.Lock()
+	r.fake.store(&filer_pb.Entry{Name: "unknown here", Chunks: []*filer_pb.FileChunk{linkHandleChunk(7, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: 43, FileSize: 100, Crtime: 2}})
+	r.fake.mu.Unlock()
+	return r.renameOnFiler("unknown here", "tmp", 77)
+}
+
+// The file moves on while the flush waits: it follows once more.
+func TestFlushFollowsASecondRename(t *testing.T) {
+	r := newLostNameRun(t)
+	_, flush := r.openForAWhile("fsync")
+	first := r.renameOnFiler("tmp", "next", 77)
+	second := r.renameOnFiler("next", "final", 77)
+	time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, first) })
+	time.AfterFunc(80*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, second) })
+	if code := flush(); code != fuse.OK {
+		t.Fatalf("fsync: %v", code)
+	}
+	wantStored(t, r.fake, "final", 2, 0)
+}
+
+// The file comes back to the name another file took from it, then moves on:
+// the name taken before does not end the wait.
+func TestFlushFollowsTheFileBackToANameTakenBefore(t *testing.T) {
+	r := newLostNameRun(t)
+	fh, flush := r.openForAWhile("fsync")
+	away := r.renameOnFiler("tmp", "final", 77)
+	deliverPeerDelete(t, r.wfs, r.replaceOnFiler())
+	deliverPeerDelete(t, r.wfs, away)
+	if code := flush(); code != fuse.OK {
+		t.Fatalf("fsync: %v", code)
+	}
+	deliverPeerDelete(t, r.wfs, r.renameOnFiler("final", "tmp", 77))
+	if name := fh.FullPath(); name != "/tmp" {
+		t.Fatalf("the handle is at %s, want /tmp", name)
+	}
+	fh.dirtyMetadata = true
+	on := r.renameOnFiler("tmp", "last", 77)
+	time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, on) })
+	if code := flush(); code != fuse.OK || r.fake.stored("last") == nil {
+		t.Fatalf("fsync after the file moved on: %v", code)
+	}
+}
+
+// A flush in parallel gives the handle's pages up while the fsync waits for the
+// rename: a flush to the new name would find nothing left to store.
+func TestFlushAfterTheWaitOfPagesGivenUpMeanwhile(t *testing.T) {
+	r := newLostNameRun(t)
+	fh, flush := r.openForAWhile("fsync")
+	event := r.renameOnFiler("tmp", "final", 77)
+	time.AfterFunc(50*time.Millisecond, func() {
+		lock := r.wfs.fhLockTable.AcquireLock("test reset", fh.fh, util.ExclusiveLock)
+		fh.givenUp.Add(1)
+		fh.ResetDirtyPages()
+		r.wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+		deliverPeerDelete(t, r.wfs, event)
+	})
+	if code := flush(); code != fuse.EIO {
+		t.Fatalf("fsync: %v, want %v", code, fuse.EIO)
+	}
+}
+
+// The event of another client's chmod is here, the one of its rename is not. The
+// first does not end the wait for the second.
+func TestFlushFollowsARenameAfterAChmod(t *testing.T) {
+	r := newLostNameRun(t)
+	_, flush := r.openForAWhile("fsync")
+	r.fake.mu.Lock()
+	old := r.fake.resolve("tmp")
+	changed := r.fake.resolve("tmp")
+	changed.Attributes.FileMode = 0o640
+	changed = r.fake.store(changed)
+	r.fake.mu.Unlock()
+	deliverPeerDelete(t, r.wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: r.fake.stamp, EventNotification: &filer_pb.EventNotification{
+		OldEntry: old, NewEntry: changed, NewParentPath: "/", Signatures: []int32{77},
+	}})
+	away := r.renameOnFiler("tmp", "final", 77)
+	time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, away) })
+	if code := flush(); code != fuse.OK {
+		t.Fatalf("fsync: %v", code)
+	}
+	wantStored(t, r.fake, "final", 2, 0)
+	if mode := r.fake.stored("final").Attributes.FileMode; mode != 0o640 {
+		t.Fatalf("final has mode %o, want the other client's 0640", mode)
+	}
+}
+
+// The event of the file that took the name is here before the one of the
+// rename away. The handle still goes where its file went, and from there on.
+func TestFlushFollowsARenameHeardOfLate(t *testing.T) {
+	r := newLostNameRun(t)
+	fh, flush := r.openForAWhile("fsync")
+	away := r.renameOnFiler("tmp", "final", 77)
+	deliverPeerDelete(t, r.wfs, r.replaceOnFiler())
+	deliverPeerDelete(t, r.wfs, away)
+	if code := flush(); code != fuse.OK {
+		t.Fatalf("fsync: %v", code)
+	}
+	wantStored(t, r.fake, "final", 2, 0)
+	wantStored(t, r.fake, "tmp", 1, 0)
+	fh.dirtyMetadata = true
+	on := r.renameOnFiler("final", "last", 77)
+	time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, on) })
+	if code := flush(); code != fuse.OK || r.fake.stored("last") == nil {
+		t.Fatalf("fsync after the second rename: %v", code)
+	}
+}
+
+// A hard-linked file loses the one name known here. The flush follows a rename.
+// After a removal the file lives on under its other name, so the flush must not
+// pass for one of a file that is gone.
+func TestFlushOfALinkNameAPeerTook(t *testing.T) {
+	for _, removed := range []bool{false, true} {
+		r := newLostNameRun(t)
+		r.fake.mu.Lock()
+		for _, name := range []string{"other", "tmp"} {
+			linked := r.fake.resolve("tmp")
+			linked.Name, linked.HardLinkId, linked.HardLinkCounter = name, []byte("id of a hard link"), 2
+			r.fake.store(linked)
+		}
+		r.fake.mu.Unlock()
+		r.cache("tmp")
+		_, flush := r.openForAWhile("fsync")
+		var event *filer_pb.SubscribeMetadataResponse
+		want, chunks, links := fuse.OK, 2, int32(2)
+		if removed {
+			event = peerDelete(t, r.fake, "tmp")
+			want, chunks, links = fuse.EIO, 1, 1
+		} else {
+			event = r.renameOnFiler("tmp", "final", 77)
+		}
+		time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, event) })
+		if code := flush(); code != want {
+			t.Fatalf("fsync, name removed %v: %v, want %v", removed, code, want)
+		}
+		wantStored(t, r.fake, "other", chunks, links)
+	}
+}
+
+// Controls: the flush fails as before, and at once unless an event may explain
+// it. What was written stays in the handle.
+func TestFlushThatHasNoEventToWaitFor(t *testing.T) {
+	const atOnce = lostNameWait / 2
+	for _, tc := range []struct {
+		what    string
+		prepare func(r *lostNameRun)
+		waits   bool
+	}{
+		{"the event does not come", func(r *lostNameRun) { r.renameOnFiler("tmp", "final", 77) }, true},
+		{"opened again a moment ago", func(r *lostNameRun) {
+			r.open(2, os.O_WRONLY, fuse.OK)
+			r.renameOnFiler("tmp", "final", 77)
+		}, false},
+		{"opened again by a create a moment ago", func(r *lostNameRun) {
+			r.create(2, 1, "tmp", fuse.OK)
+			r.renameOnFiler("tmp", "final", 77)
+		}, false},
+		{"another file came to the name", func(r *lostNameRun) {
+			event := r.replaceOnFiler()
+			time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(r.T, r.wfs, event) })
+		}, false},
+		{"another client wrote to the file", func(r *lostNameRun) {
+			r.fake.mu.Lock()
+			defer r.fake.mu.Unlock()
+			old := r.fake.resolve("tmp")
+			r.fake.store(&filer_pb.Entry{Name: "tmp", Chunks: append(old.Chunks, linkHandleChunk(9, 100)), Attributes: old.Attributes})
+		}, false},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			r := newLostNameRun(t)
+			fh, flush := r.openForAWhile("fsync")
+			tc.prepare(r)
+			for range 2 {
+				start := time.Now()
+				if code := flush(); code != fuse.EIO {
+					t.Fatalf("fsync: %v, want EIO", code)
+				}
+				if took := time.Since(start); tc.waits != (took > atOnce) || took > 3*lostNameWait {
+					t.Fatalf("fsync took %v", took)
+				}
+				if !fh.dirtyMetadata {
+					t.Fatal("the handle has nothing left to store")
+				}
+			}
+		})
+	}
+}
+
+// A filer that does not answer delays the failure by no more than the event may.
+func TestAwaitTakenNameOfASilentFiler(t *testing.T) {
+	r := newLostNameRun(t)
+	fh, _ := r.openForAWhile("fsync")
+	r.fake.onLookup(func(ctx context.Context, _ string) { <-ctx.Done() })
+	start := time.Now()
+	if r.wfs.awaitTakenName(fh, "/tmp") || time.Since(start) > 3*lostNameWait {
+		t.Fatalf("the event came, or it took %v", time.Since(start))
+	}
+}
+
+// The table shows the name moved late in the wait, and the event's change to
+// the handle is held up: the wait still ends within lostNameWait.
+func TestAwaitTakenNameOfAHeldUpEvent(t *testing.T) {
+	r := newLostNameRun(t)
+	fh, _ := r.openForAWhile("fsync")
+	r.renameOnFiler("tmp", "final", 77)
+	// The event of another open file waits for that handle's lock.
+	r.fake.mu.Lock()
+	r.fake.store(&filer_pb.Entry{Name: "other", Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o644, Crtime: 2}})
+	r.fake.mu.Unlock()
+	r.cache("other")
+	header := r.header(2)
+	header.NodeId = r.wfs.inodeToPath.Lookup("/other", 2, false, false, 43, true)
+	out := &fuse.OpenOut{}
+	if code := r.wfs.Open(make(chan struct{}), &fuse.OpenIn{InHeader: header, Flags: uint32(os.O_RDONLY)}, out); code != fuse.OK {
+		t.Fatalf("open other: %v", code)
+	}
+	other := r.wfs.GetHandle(FileHandleId(out.Fh))
+	held := r.wfs.fhLockTable.AcquireLock("test", other.fh, util.ExclusiveLock)
+	t.Cleanup(func() {
+		r.wfs.fhLockTable.ReleaseLock(other.fh, held)
+		r.wfs.metaCache.WaitForEntryInvalidations()
+		r.wfs.ReleaseHandle(FileHandleId(out.Fh))
+	})
+	if err := r.wfs.metaCache.ApplyMetadataResponse(context.Background(), peerDelete(t, r.fake, "other"), meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatal(err)
+	}
+	moved := time.AfterFunc(lostNameWait*7/10, func() { r.wfs.inodeToPath.MovePath("/tmp", "/final", r.inode) })
+	defer moved.Stop()
+	start := time.Now()
+	if r.wfs.awaitTakenName(fh, "/tmp") {
+		t.Fatal("the event came")
+	}
+	if took := time.Since(start); took > lostNameWait*13/10 {
+		t.Fatalf("the wait took %v", took)
+	}
+}
+
 // The unstored write is an append, which goes through the filer. Another client
 // took the name: the handle keeps the write for the file's new name.
 func TestTruncateOfALostNameKeepsAnUnstoredAppend(t *testing.T) {

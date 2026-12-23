@@ -87,9 +87,17 @@ type FileHandle struct {
 	// name. The event's other half, for that name, brings the handle its own
 	// file.
 	followedRename followedRename
+	// takenName is the name another client's file took from this one, which
+	// had unflushed writes: the handle keeps it, and its flushes fail.
+	takenName atomic.Value // util.FullPath
+	// openedToWrite is the time of the last open for writing, in Unix
+	// nanoseconds: see awaitTakenName.
+	openedToWrite atomic.Int64
 
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64
+	// givenUp counts the appends that gave their bytes up unstored, before they do.
+	givenUp atomic.Uint64
 
 	// writeAfterTsNs is the latest chunk or write time the handle has seen,
 	// which a write of its own orders after.

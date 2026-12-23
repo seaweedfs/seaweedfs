@@ -46,6 +46,9 @@ type appendFiler struct {
 	replaceAfterAppend bool
 	// linkAfterAppend: a peer makes a hard link of the file once an append is stored
 	linkAfterAppend bool
+	// afterLookup and afterAppend, when set, run once: after a lookup read the
+	// entry, after an append is stored
+	afterLookup, afterAppend func()
 	// notOwnerFor: this many appends are refused as NOT_WRITE_OWNER
 	notOwnerFor atomic.Int32
 }
@@ -75,6 +78,10 @@ func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.Lo
 		return nil, ctx.Err()
 	}
 	entry := s.entry()
+	if s.afterLookup != nil {
+		s.afterLookup()
+		s.afterLookup = nil
+	}
 	if entry == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
@@ -128,6 +135,10 @@ func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 		s.stored.HardLinkId, s.stored.HardLinkCounter = []byte(appendHardLinkId), 2
 	}
 	s.mu.Unlock()
+	if s.afterAppend != nil {
+		s.afterAppend()
+		s.afterAppend = nil
+	}
 	if s.dropAppendReply {
 		return nil, status.Error(codes.Unavailable, "connection reset after the request was sent")
 	}
@@ -980,5 +991,65 @@ func TestAppendFlushFillsSizePublishedAheadOfItsChunk(t *testing.T) {
 	size := uint64(len(firstRecord) + len(ownRecord))
 	if stored.Attributes.FileSize != size || len(stored.Chunks) != 2 || stored.Chunks[1].Offset != int64(len(firstRecord)) {
 		t.Fatalf("stored size %d chunks %v, want the record at %d and size %d", stored.Attributes.FileSize, stored.Chunks, len(firstRecord), size)
+	}
+}
+
+// Another mount renames the file to /dir/moved. The event of that comes a little
+// later, and the returned channel is closed then.
+func (s *appendFiler) renameAway(t *testing.T, wfs *WFS) <-chan struct{} {
+	old := s.entry()
+	moved := proto.Clone(old).(*filer_pb.Entry)
+	moved.Name = "moved"
+	s.mu.Lock()
+	s.stored = nil
+	s.mu.Unlock()
+	delivered := make(chan struct{})
+	time.AfterFunc(50*time.Millisecond, func() {
+		defer close(delivered)
+		s.mu.Lock()
+		s.stored = moved
+		s.mu.Unlock()
+		deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 6000, EventNotification: &filer_pb.EventNotification{
+			OldEntry: old, NewEntry: moved, NewParentPath: "/dir", Signatures: []int32{77},
+		}})
+	})
+	return delivered
+}
+
+// Another mount renames the file around an append. The close waits for the event
+// of that. It succeeds with the record in the file, placed before the rename or
+// after it: told of an error, the writer would write the record again. Bytes
+// given up fail the close, although a flush to the new name would find nothing
+// left to store.
+func TestAppendAcrossARename(t *testing.T) {
+	for _, c := range []struct {
+		when string
+		hook func(fh *FileHandle, fake *appendFiler, rename func())
+		want fuse.Status
+	}{
+		{"before the append", func(_ *FileHandle, _ *appendFiler, rename func()) { rename() }, fuse.OK},
+		{"before the append is read back", func(_ *FileHandle, fake *appendFiler, rename func()) {
+			fake.afterAppend = rename
+		}, fuse.OK},
+		{"after an append without an answer", func(_ *FileHandle, fake *appendFiler, rename func()) {
+			fake.dropAppendReply, fake.afterLookup = true, rename
+		}, fuse.EIO},
+		{"after bytes written since such an append", func(fh *FileHandle, fake *appendFiler, rename func()) {
+			fh.appendUnsettled, fake.afterLookup = true, rename
+		}, fuse.EIO},
+	} {
+		t.Run(c.when, func(t *testing.T) {
+			wfs, fh, fake := newAppendFlush(t, true)
+			var delivered <-chan struct{}
+			c.hook(fh, fake, func() { delivered = fake.renameAway(t, wfs) })
+			code := flushAppendHandle(wfs, fh)
+			<-delivered
+			if name := fh.FullPath(); code != c.want || name != "/dir/moved" || fh.dirtyMetadata {
+				t.Fatalf("close: %v, want %v; the handle is at %s, with unstored changes %v", code, c.want, name, fh.dirtyMetadata)
+			}
+			if c.want == fuse.OK {
+				wantFileOfThreeRecords(t, fh, fake)
+			}
+		})
 	}
 }

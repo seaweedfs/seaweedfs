@@ -288,11 +288,12 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	// other error is an unknown outcome. The bytes
 	// are given up whatever happens below, or a later flush would publish
 	// them again. The chunks of a record that was never placed are orphans.
-	fh.ResetDirtyPages()
-	wfs.dropKernelFileCache(fh.inode)
 	if err != nil {
 		glog.Errorf("append %s fh %d through the filer, outcome unknown: %v", path, fh.fh, err)
+		fh.givenUp.Add(1)
 	}
+	fh.ResetDirtyPages()
+	wfs.dropKernelFileCache(fh.inode)
 	lookupCtx, end := commit.begin(ctx)
 	stored, version, lookupErr := wfs.lookupAppendedEntry(lookupCtx, path, base)
 	end()
@@ -416,6 +417,9 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 	fh.UpdateEntry(func(e *filer_pb.Entry) { wanted = proto.Clone(e).(*filer_pb.Entry) })
 	pending := fh.pendingAttrs
 	wrote := fh.dirtyContent || fh.nonAppendWrite
+	if wrote {
+		fh.givenUp.Add(1)
+	}
 	fh.ResetDirtyPages()
 	wfs.dropKernelFileCache(fh.inode)
 	wfs.adoptAppendedEntry(fh, path, stored, version)
