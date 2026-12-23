@@ -36,11 +36,11 @@ pub const KIND_WRITE: &str = "write";
 pub const KIND_COMPACT: &str = "compact";
 
 /// How often [`start`]'s sampler reads the cgroup.
-pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Spaces the heap trims: at most one per this many samples (2 s) while usage
 /// is at the refuse mark or refusals are on.
-const RECLAIM_EVERY_SAMPLES: u32 = 4;
+const RECLAIM_EVERY_SAMPLES: u32 = 20;
 
 /// The cgroup v2 hierarchy, as mounted in a container.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
