@@ -272,6 +272,11 @@ func (s *bucketScan) evaluate(ctx context.Context, nsName string, tableEntry *fi
 	}
 
 	tablePath := path.Join(nsName, tblName)
+	// Every commit to a claimed record is refused, so its work would be lost.
+	if err := requireUnclaimedRecord(tableEntry, ""); err != nil {
+		glog.V(1).Infof("iceberg maintenance: skipping %s/%s: %v", bucketName, tablePath, err)
+		return nil
+	}
 	state, err := parseTableMetadataEnvelope(metadataBytes, bucketName, tablePath)
 	if err != nil {
 		if errors.Is(err, errForeignFormat) {

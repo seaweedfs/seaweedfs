@@ -354,6 +354,10 @@ func (r *rowIngest) commit(ctx context.Context, t rowchannel.Table, w *tableAppe
 	}
 	defer lock.Stop()
 	w.held = lock
+	// A rename claims the table only once its rows are committed, so rows
+	// pending under its claim came after it stopped, and running it again
+	// waits for them.
+	w.pastClaim = renameClaim
 	schemaID, specID := w.schema.ID, w.spec.ID()
 	properties := map[string]string{
 		rowIngestSequencesProperty:   fmt.Sprintf("%d-%d", first, next.Sequence),

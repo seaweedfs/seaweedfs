@@ -285,6 +285,9 @@ func persistPlanningIndex(
 
 	tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
 	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, nil, func(entry *filer_pb.Entry) error {
+		if err := requireUnclaimedRecord(entry, ""); err != nil {
+			return err
+		}
 		existingXattr, ok := entry.Extended[s3tables.ExtendedKeyMetadata]
 		if !ok || len(existingXattr) == 0 {
 			return fmt.Errorf("no metadata xattr on table entry")
