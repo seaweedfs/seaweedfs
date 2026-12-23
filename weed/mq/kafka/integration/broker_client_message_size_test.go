@@ -26,7 +26,7 @@ func TestBrokerClientFetchesMessageAboveGrpcDefault(t *testing.T) {
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 
-	bc, err := NewBrokerClientWithFilerAccessor(listener.Addr().String(), nil)
+	bc, err := NewBrokerClientWithFilerAccessor(newBrokerDirectory([]string{listener.Addr().String()}), nil)
 	if err != nil {
 		t.Fatalf("broker client: %v", err)
 	}

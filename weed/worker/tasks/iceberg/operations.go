@@ -491,18 +491,11 @@ func (h *Handler) rewriteManifests(
 		}
 
 		if predicate != nil {
-			allMatch := len(entries) > 0
-			for _, entry := range entries {
-				match, err := predicate.Matches(spec, entry.DataFile().Partition())
-				if err != nil {
-					return "", nil, err
-				}
-				if !match {
-					allMatch = false
-					break
-				}
+			inScope, err := predicate.matchesAll(spec, entries)
+			if err != nil {
+				return "", nil, err
 			}
-			if !allMatch {
+			if !inScope {
 				carriedDataManifests = append(carriedDataManifests, mf)
 				continue
 			}

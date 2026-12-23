@@ -399,16 +399,24 @@ func (f *racingBucketEntryFiler) UpdateEntry(ctx context.Context, req *filer_pb.
 	return f.ambiguousPutFiler.UpdateEntry(ctx, req)
 }
 
+// bucketRequestOverRace changes the bucket's entry with race right before the
+// filer applies the first update the request sends.
+func bucketRequestOverRace(t *testing.T, entry *filer_pb.Entry, method, body string, handler func(*S3ApiServer) http.HandlerFunc, race func(*filer_pb.Entry)) (*httptest.ResponseRecorder, *filer_pb.Entry) {
+	t.Helper()
+	key := "/buckets/" + entry.Name
+	filerImpl := &racingBucketEntryFiler{race: race, ambiguousPutFiler: &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{key: entry}}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	r := mux.SetURLVars(httptest.NewRequest(method, "/"+entry.Name, strings.NewReader(body)), map[string]string{"bucket": entry.Name})
+	rr := httptest.NewRecorder()
+	handler(s3a)(rr, r)
+	return rr, filerImpl.entries[key]
+}
+
 func putPolicyOverRace(t *testing.T, bucket, policy string, race func(*filer_pb.Entry)) (*httptest.ResponseRecorder, map[string][]byte) {
 	t.Helper()
-	filerImpl := &racingBucketEntryFiler{race: race, ambiguousPutFiler: &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{
-		"/buckets/" + bucket: {Name: bucket, IsDirectory: true, Extended: map[string][]byte{}},
-	}}}
-	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
-	r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/"+bucket+"?policy", strings.NewReader(policy)), map[string]string{"bucket": bucket})
-	rr := httptest.NewRecorder()
-	s3a.PutBucketPolicyHandler(rr, r)
-	return rr, filerImpl.entries["/buckets/"+bucket].Extended
+	rr, stored := bucketRequestOverRace(t, &filer_pb.Entry{Name: bucket, IsDirectory: true, Extended: map[string][]byte{}}, http.MethodPut, policy,
+		func(s3a *S3ApiServer) http.HandlerFunc { return s3a.PutBucketPolicyHandler }, race)
+	return rr, stored.Extended
 }
 
 func TestPutBucketPolicyKeepsConcurrentPublicAccessBlock(t *testing.T) {
@@ -431,4 +439,17 @@ func TestPutBucketPolicyKeepsConcurrentBucketSetting(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, rr.Code, rr.Body.String())
 	require.Contains(t, stored, BUCKET_POLICY_METADATA_KEY)
 	require.Equal(t, s3_constants.VersioningEnabled, string(stored[s3_constants.ExtVersioningKey]))
+}
+
+func TestDeleteBucketPolicyKeepsConcurrentBucketSetting(t *testing.T) {
+	entry := &filer_pb.Entry{Name: "policy-delete-race", IsDirectory: true,
+		Extended: map[string][]byte{BUCKET_POLICY_METADATA_KEY: []byte(testPolicyBody("policy-delete-race"))}}
+	rr, stored := bucketRequestOverRace(t, entry, http.MethodDelete, "",
+		func(s3a *S3ApiServer) http.HandlerFunc { return s3a.DeleteBucketPolicyHandler },
+		func(e *filer_pb.Entry) {
+			e.Extended[s3_constants.ExtVersioningKey] = []byte(s3_constants.VersioningEnabled)
+		})
+	require.Equal(t, http.StatusNoContent, rr.Code, rr.Body.String())
+	require.NotContains(t, stored.Extended, BUCKET_POLICY_METADATA_KEY)
+	require.Equal(t, s3_constants.VersioningEnabled, string(stored.Extended[s3_constants.ExtVersioningKey]))
 }

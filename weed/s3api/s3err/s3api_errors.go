@@ -78,6 +78,7 @@ const (
 	ErrInvalidPartNumberMarker
 	ErrInvalidPart
 	ErrInvalidPartNumber
+	ErrInvalidRangePartNumber
 	ErrInvalidPartOrder
 	ErrInvalidRange
 	ErrInternalError
@@ -387,6 +388,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Code:           "InvalidPartNumber",
 		Description:    "The requested partnumber is not satisfiable.",
 		HTTPStatusCode: http.StatusRequestedRangeNotSatisfiable,
+	},
+	ErrInvalidRangePartNumber: {
+		Code:           "InvalidRequest",
+		Description:    "Cannot specify both Range header and partNumber query parameter",
+		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrInvalidPartOrder: {
 		Code:           "InvalidPartOrder",

@@ -267,6 +267,25 @@ func (i *InodeToPath) EnsurePath(path util.FullPath, isDirectory bool) bool {
 func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool) uint64 {
 	i.Lock()
 	defer i.Unlock()
+	if inode, found := i.path2inode[path]; found && isLookup && !isHardlink && possibleInode != inode {
+		// An inode with other names is a hard-linked file, and this entry is
+		// not: another file has the name now.
+		i.removeAlias(inode, path)
+	}
+	return i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup)
+}
+
+// LookupListed takes the lookup reference of a listed entry. A listing hands
+// out entries it read earlier, maybe from before the name was linked here, so
+// the name stays with the inode that has it.
+func (i *InodeToPath) LookupListed(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64) uint64 {
+	i.Lock()
+	defer i.Unlock()
+	return i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, true)
+}
+
+// lookup requires the table lock.
+func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory bool, isHardlink bool, possibleInode uint64, isLookup bool) uint64 {
 	inode, found := i.path2inode[path]
 	if isLookup {
 		defer func() { delete(i.lostNames, inode) }()
@@ -372,13 +391,18 @@ func (i *InodeToPath) InodeForListing(path util.FullPath, unixTime int64, possib
 	return path.AsInode(unixTime)
 }
 
-func (i *InodeToPath) AllocateInode(path util.FullPath, unixTime int64) uint64 {
+// AllocateInode picks the inode number of a file about to be created at path.
+// It is stored with the file, and mounts tell files apart by it, so createdNs
+// is the time in nanoseconds: a number that came from the second would be given
+// again to a file created at the path within that second, on another mount or
+// once this one no longer holds the first.
+func (i *InodeToPath) AllocateInode(path util.FullPath, createdNs int64) uint64 {
 	if path == "/" {
 		return 1
 	}
 	i.Lock()
 	defer i.Unlock()
-	inode := path.AsInode(unixTime)
+	inode := path.AsInode(createdNs)
 	for _, found := i.inode2path[inode]; found; inode++ {
 		_, found = i.inode2path[inode+1]
 	}
@@ -723,11 +747,19 @@ func (i *InodeToPath) CollectEvictableDirs(now time.Time, idle time.Duration) []
 func (i *InodeToPath) AddPath(inode uint64, path util.FullPath) {
 	i.Lock()
 	defer i.Unlock()
+	current, mapped := i.path2inode[path]
+	held := mapped && current == inode
+	if mapped && !held {
+		// The table still has a file there that another client removed.
+		i.dropMovedOver(path)
+	}
 	i.path2inode[path] = inode
 
 	ie, found := i.inode2path[inode]
 	if found {
-		ie.addPath(path)
+		if !held {
+			ie.addPath(path)
+		}
 		ie.nlookup++
 	} else {
 		i.inode2path[inode] = &InodeEntry{

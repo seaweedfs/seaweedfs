@@ -62,7 +62,7 @@ import (
 func (fh *FileHandle) handoverBlocker() string {
 	name := fh.FullPath()
 	switch {
-	case fh.counter <= 0 || fh.asyncFlushPending:
+	case fh.counter <= 0 || fh.asyncFlushPending.Load():
 		return fmt.Sprintf("%s: close flush still deferred", name)
 	case fh.dlmLock != nil:
 		return fmt.Sprintf("%s: holds a distributed lock", name)

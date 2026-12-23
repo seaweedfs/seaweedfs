@@ -232,7 +232,7 @@ func pullMetadataDirectory(ctx context.Context, client filer_pb.SeaweedFilerClie
 			needsStat := existingEntry == nil
 			if existingEntry != nil && existingEntry.RemoteEntry != nil {
 				needsStat = existingEntry.RemoteEntry.RemoteContentEncoding == nil ||
-					existingEntry.RemoteEntry.RemoteETag != child.remoteEntry.RemoteETag ||
+					!remote_storage.SameETag(existingEntry.RemoteEntry.RemoteETag, child.remoteEntry.RemoteETag) ||
 					existingEntry.RemoteEntry.RemoteMtime != child.remoteEntry.RemoteMtime ||
 					existingEntry.RemoteEntry.RemoteSize != child.remoteEntry.RemoteSize
 			}
@@ -262,7 +262,7 @@ func pullMetadataDirectory(ctx context.Context, client filer_pb.SeaweedFilerClie
 			if existingEntry.RemoteEntry == nil {
 				// a local change that should not be overwritten
 				fmt.Fprintf(writer, "%s (skip)\n", localPath)
-			} else if existingEntry.RemoteEntry.RemoteETag != child.remoteEntry.RemoteETag ||
+			} else if !remote_storage.SameETag(existingEntry.RemoteEntry.RemoteETag, child.remoteEntry.RemoteETag) ||
 				existingEntry.RemoteEntry.RemoteMtime != child.remoteEntry.RemoteMtime ||
 				existingEntry.RemoteEntry.RemoteSize != child.remoteEntry.RemoteSize ||
 				(child.remoteEntry.RemoteContentEncoding != nil &&

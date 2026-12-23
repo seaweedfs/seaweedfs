@@ -421,7 +421,7 @@ func TestHandoverExportRefusals(t *testing.T) {
 			return func() { fh.sseCreate = nil }
 		}, "SSE-S3 create awaiting first publication or close"},
 		{"deferred close flush", func(t *testing.T, wfs *WFS) func() {
-			open(wfs, "/closed").asyncFlushPending = true
+			open(wfs, "/closed").asyncFlushPending.Store(true)
 			return func() {}
 		}, "close flush still deferred"},
 		{"operation in flight", func(t *testing.T, wfs *WFS) func() {

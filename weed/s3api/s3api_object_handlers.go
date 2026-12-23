@@ -818,11 +818,15 @@ func newListEntry(s3a *S3ApiServer, entry *filer_pb.Entry, key string, dir strin
 	}
 	// Determine ETag: prioritize ExtETagKey for versioned objects (supports multipart ETags),
 	// then fall back to filer.ETag() which uses Md5 attribute or calculates from chunks
-	etag := s3a.getObjectETag(entry)
-	size := int64(filer.FileSize(entry))
+	body := entry
+	if isDirectory && !isDirectoryMarkerEntry(entry) {
+		body = bareDirectoryView(entry)
+	}
+	etag := s3a.getObjectETag(body)
+	size := int64(filer.FileSize(body))
 	if isDirectory && size == 0 {
 		// A trailing-slash key keeps its body inline in the directory entry, with no FileSize.
-		size = int64(len(entry.Content))
+		size = int64(len(body.Content))
 	}
 	listEntry = ListEntry{
 		Key:          key,
@@ -975,6 +979,11 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 	glog.V(3).Infof("GetObjectHandler %s %s", bucket, object)
 	if _, err := s3a.validateTableBucketObjectPathOrVerify(bucket, object); err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+		return
+	}
+
+	if rangeWithPartNumber(r) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRangePartNumber)
 		return
 	}
 
@@ -1229,7 +1238,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 
 	// If PartNumber is specified, turn the request into a ranged read of that part
 	if partNumber := requestedPartNumber(r); partNumber > 0 {
-		startOffset, endOffset, errCode := s3a.partByteRange(w, r, objectEntryForSSE, partNumber)
+		startOffset, endOffset, errCode := s3a.partByteRange(w, objectEntryForSSE, partNumber)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
@@ -2735,6 +2744,11 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if rangeWithPartNumber(r) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRangePartNumber)
+		return
+	}
+
 	// Check for SOSAPI virtual objects (system.xml, capacity.xml)
 	// These are dynamically generated and don't exist on disk
 	if s3a.handleSOSAPIHeadObject(w, r, bucket, object) {
@@ -3002,7 +3016,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 
 	// A partNumber HEAD is a ranged HEAD of that part: report the part's size and range
 	if partNumber := requestedPartNumber(r); partNumber > 0 {
-		startOffset, endOffset, errCode := s3a.partByteRange(w, r, objectEntryForSSE, partNumber)
+		startOffset, endOffset, errCode := s3a.partByteRange(w, objectEntryForSSE, partNumber)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
@@ -3658,11 +3672,16 @@ func requestedPartNumber(r *http.Request) int {
 	return partNumber
 }
 
-// partByteRange resolves the inclusive byte range a partNumber request reads,
-// narrowed by a client Range within the part, and sets the parts count header.
-// An empty object has no bytes to read: the range ends before it starts.
-// The object ETag is kept as is, matching AWS.
-func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, partNumber int) (startOffset, endOffset int64, errCode s3err.ErrorCode) {
+// rangeWithPartNumber reports a request that names both a Range and a
+// partNumber, which S3 refuses.
+func rangeWithPartNumber(r *http.Request) bool {
+	return r.Header.Get("Range") != "" && requestedPartNumber(r) > 0
+}
+
+// partByteRange resolves the inclusive byte range a partNumber request reads
+// and sets the parts count header. An empty object has no bytes to read: the
+// range ends before it starts. The object ETag is kept as is, matching AWS.
+func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, entry *filer_pb.Entry, partNumber int) (startOffset, endOffset int64, errCode s3err.ErrorCode) {
 	// Part numbers need not be consecutive, so an object that records its part
 	// boundaries is asked for the part itself rather than for a count.
 	partsCount, partInfo, hasBoundaries := s3a.getMultipartInfo(entry, partNumber)
@@ -3696,16 +3715,6 @@ func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, r *http.Request, en
 		}
 		partChunk := entry.Chunks[chunkIndex]
 		startOffset, endOffset = partChunk.Offset, partChunk.Offset+int64(partChunk.Size)-1
-	}
-
-	// S3 allows both partNumber and Range together, where Range applies within the selected part
-	if clientRangeHeader := r.Header.Get("Range"); clientRangeHeader != "" {
-		adjustedStart, adjustedEnd, rangeErr := adjustRangeForPart(startOffset, endOffset, clientRangeHeader)
-		if rangeErr != nil {
-			glog.Warningf("partByteRange: invalid Range for part %d: %v", partNumber, rangeErr)
-			return 0, 0, s3err.ErrInvalidRange
-		}
-		startOffset, endOffset = adjustedStart, adjustedEnd
 	}
 
 	return startOffset, endOffset, s3err.ErrNone
@@ -3782,7 +3791,7 @@ func (s3a *S3ApiServer) openRemoteStream(ctx context.Context, bucket, object str
 		if statErr != nil {
 			return nil, statErr
 		}
-		if current.GetRemoteSize() != cached.GetRemoteSize() || current.GetRemoteETag() != cached.GetRemoteETag() || current.GetRemoteMtime() != cached.GetRemoteMtime() {
+		if current.GetRemoteSize() != cached.GetRemoteSize() || !remote_storage.SameETag(current.GetRemoteETag(), cached.GetRemoteETag()) || current.GetRemoteMtime() != cached.GetRemoteMtime() {
 			return nil, fmt.Errorf("remote %s/%s changed since it was cached", bucket, object)
 		}
 	}
@@ -3858,7 +3867,7 @@ func sameRemoteObject(src, cached *filer_pb.Entry) bool {
 	if srcRemote == nil || cachedRemote == nil {
 		return srcRemote == cachedRemote
 	}
-	return srcRemote.RemoteETag == cachedRemote.RemoteETag &&
+	return remote_storage.SameETag(srcRemote.RemoteETag, cachedRemote.RemoteETag) &&
 		srcRemote.RemoteMtime == cachedRemote.RemoteMtime &&
 		srcRemote.RemoteSize == cachedRemote.RemoteSize
 }

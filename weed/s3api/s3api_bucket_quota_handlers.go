@@ -107,37 +107,21 @@ func (s3a *S3ApiServer) PutBucketQuotaHandler(w http.ResponseWriter, r *http.Req
 		quota = 0
 	}
 
-	err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		lookupResp, err := client.LookupDirectoryEntry(r.Context(), &filer_pb.LookupDirectoryEntryRequest{
-			Directory: s3a.option.BucketsPath,
-			Name:      bucket,
-		})
-		if err != nil {
-			if errors.Is(err, filer_pb.ErrNotFound) {
-				return filer_pb.ErrNotFound
-			}
-			return fmt.Errorf("failed to look up bucket: %w", err)
-		}
-		bucketEntry := lookupResp.Entry
-		bucketEntry.Quota = quota
-
-		_, err = client.UpdateEntry(r.Context(), &filer_pb.UpdateEntryRequest{
-			Directory: s3a.option.BucketsPath,
-			Entry:     bucketEntry,
-		})
-		if err != nil {
-			return fmt.Errorf("failed to update bucket quota: %w", err)
-		}
-
-		if quota <= 0 {
+	// The request stays revocable until each write is sent.
+	err = s3a.updateBucketEntry(r.Context(), bucket, func(entry *filer_pb.Entry) error {
+		entry.Quota = quota
+		return nil
+	})
+	if err == nil && quota <= 0 {
+		err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			if _, err := filer.ClearBucketReadOnly(r.Context(), client, s3a.option.BucketsPath, bucket); err != nil {
 				return fmt.Errorf("failed to clear bucket read-only flag: %w", err)
 			}
-		}
-		return nil
-	})
+			return nil
+		})
+	}
 	if err != nil {
-		if errors.Is(err, filer_pb.ErrNotFound) {
+		if errors.Is(err, ErrBucketNotFound) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
 			return
 		}
@@ -162,8 +146,13 @@ func (s3a *S3ApiServer) GetBucketQuotaHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	entry, err := s3a.getBucketEntry(bucket)
-	if err != nil {
+	if errors.Is(err, filer_pb.ErrNotFound) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchBucket)
+		return
+	}
+	if err != nil {
+		glog.Errorf("GetBucketQuotaHandler %s: %v", bucket, err)
+		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
 	}
 

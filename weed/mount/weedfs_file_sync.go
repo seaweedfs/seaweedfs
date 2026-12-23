@@ -191,7 +191,7 @@ func (wfs *WFS) flushAndFollow(fh *FileHandle, uid, gid uint32, allowAsync bool)
 // them took. 0 sets no overall bound, leaving only the per-call filer
 // timeouts. ctx should carry no deadline of its own: it would run through the
 // uploads as well.
-func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, allowAsync bool, metadataTimeout time.Duration) fuse.Status {
+func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, allowAsync bool, metadataTimeout time.Duration) (code fuse.Status) {
 	if wfs.option.SSES3CSIWrite {
 		if status := wfs.flushCSIEncryptedFile(ctx, fh); status != fuse.OK {
 			return status
@@ -220,7 +220,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		if wfs.IsOverQuotaWithUncommitted() {
 			return fuse.Status(syscall.ENOSPC)
 		}
-		fh.asyncFlushPending = true
+		fh.asyncFlushPending.Store(true)
 		fh.asyncFlushUid = uid
 		fh.asyncFlushGid = gid
 		glog.V(3).Infof("doFlush async deferred %s fh %d", fileFullPath, fh.fh)
@@ -229,9 +229,15 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 
 	// Synchronous flush path (normal mode, fsync, or no dirty data). Once the
 	// shutdown flush starts, a close's deferral stays, so the last release
-	// waits for the drain instead of tearing down pages still uploading.
-	if !wfs.shuttingDown.Load() {
-		fh.asyncFlushPending = false
+	// waits for the drain instead of tearing down pages still uploading. A
+	// close was told its flush would happen: if this one fails, the drain
+	// still owes it.
+	if !wfs.shuttingDown.Load() && fh.asyncFlushPending.Swap(false) {
+		defer func() {
+			if code != fuse.OK {
+				fh.asyncFlushPending.Store(true)
+			}
+		}()
 	}
 	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load()}
 
@@ -501,9 +507,18 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	if fh.linkRefresh != nil {
 		linkCtx, end := commit.begin(ctx)
 		err := wfs.adoptStoredLink(linkCtx, fh, util.NewFullPath(dir, name), fh.linkRefresh)
+		nameless := err == nil && fh.nameless()
+		if nameless {
+			err = wfs.lastLinkGone(linkCtx, fh.linkRefresh)
+		}
 		end()
 		if err != nil {
 			return err
+		}
+		if nameless {
+			fh.isDeleted = true
+			fh.deleteEpoch++
+			return refused
 		}
 	}
 	if handled, err := wfs.flushAppendToFiler(ctx, fh, dir, name, commit, publication); handled {
@@ -907,13 +922,14 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // over. unfolded is sent with the handle's own manifests expanded, as stored
 // comes.
 //
-// Another file has the same inode and creation time only if it was created at
-// the same path in the same second (see AllocateInode). A create stamps its
-// modification time to the nanosecond (createStampNs), so another create's
-// entry differs from it there; one made without the stamp holds the same
-// attributes and content only if it is empty and made by the same user: the
-// state a create without O_EXCL leaves anyway. An exclusive create takes
-// only an entry with its stamp for its own (ownExclusiveCreate).
+// Another file has the same inode and creation time only if the filer or an
+// earlier mount created it at the same path in the same second (see
+// AllocateInode). A create stamps its modification time to the nanosecond
+// (createStampNs), so another create's entry differs from it there; one made
+// without the stamp holds the same attributes and content only if it is empty
+// and made by the same user: the state a create without O_EXCL leaves anyway.
+// An exclusive create takes only an entry with its stamp for its own
+// (ownExclusiveCreate).
 func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 	if !storedAttributesBySend(stored, sent, unfolded) {
 		return false

@@ -34,6 +34,8 @@ type loginOptions struct {
 	SessionType   string // "" → "Normal"
 	TargetName    string // "" → "iqn.2026-04.example.v3:v1"
 	InitiatorName string // "" → "iqn.2026-04.example.host:test"
+
+	OmitMaxRecvDataSegmentLength bool // false → 262144 is declared
 }
 
 func dialAndLogin(t *testing.T, addr string) *testClient {
@@ -82,7 +84,9 @@ func dialAndLoginOpts(t *testing.T, addr string, opts loginOptions) *testClient 
 	}
 	params.Set("HeaderDigest", "None")
 	params.Set("DataDigest", "None")
-	params.Set("MaxRecvDataSegmentLength", "262144")
+	if !opts.OmitMaxRecvDataSegmentLength {
+		params.Set("MaxRecvDataSegmentLength", "262144")
+	}
 	params.Set("InitialR2T", "Yes")
 	params.Set("ImmediateData", "Yes")
 	req.DataSegment = params.Encode()
@@ -104,7 +108,6 @@ func dialAndLoginOpts(t *testing.T, addr string, opts loginOptions) *testClient 
 		t.Fatalf("login resp did not grant transit")
 	}
 	c.tsih = resp.TSIH()
-	c.cmdSN++
 	c.statSN = resp.StatSN()
 	return c
 }

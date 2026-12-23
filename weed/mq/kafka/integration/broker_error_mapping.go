@@ -22,11 +22,11 @@ const (
 	kafkaErrorCodeTopicAlreadyExists      int16 = 36
 	kafkaErrorCodeInvalidPartitions       int16 = 37
 	kafkaErrorCodeInvalidConfig           int16 = 40
-	kafkaErrorCodeInvalidRecord           int16 = 42
+	kafkaErrorCodeInvalidRecord           int16 = 87
 	kafkaErrorCodeKafkaStorageError       int16 = 56
 )
 
-// ErrNotLeaderOrFollower marks a publish that lost its partition leader or could not reach it.
+// ErrNotLeaderOrFollower marks a publish or fetch that lost its partition leader or could not reach it.
 // The Kafka client should refresh its metadata and retry.
 var ErrNotLeaderOrFollower = errors.New("not leader or follower")
 

@@ -227,6 +227,11 @@ type FilerServer struct {
 	// the table stays bounded.
 	entryLockTable *util.LockTable[util.FullPath]
 
+	// linkLockTable serializes the writes that go through the names of one
+	// hard-linked file, by its link id. See lockLinkWrite.
+	linkLockTable *util.LockTable[string]
+	linkLockOnce  sync.Once
+
 	// posixLocks is the in-memory authority for cross-mount POSIX advisory locks
 	// on inodes this filer owns (per the route-by-key ring). Lock state is kept
 	// here rather than in replicated metadata: it is transient coordination, so

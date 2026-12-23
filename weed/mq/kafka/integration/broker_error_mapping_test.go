@@ -22,7 +22,7 @@ func TestMapBrokerErrorToKafka(t *testing.T) {
 		{"Message too large", 10, kafkaErrorCodeMessageTooLarge},
 		{"Network exception", 13, kafkaErrorCodeNetworkException},
 		{"Offset load in progress", 14, kafkaErrorCodeOffsetLoadInProgress},
-		{"Invalid record", 42, kafkaErrorCodeInvalidRecord},
+		{"Invalid record", 42, 87},
 		{"Topic already exists", 36, kafkaErrorCodeTopicAlreadyExists},
 		{"Invalid partitions", 37, kafkaErrorCodeInvalidPartitions},
 		{"Invalid config", 40, kafkaErrorCodeInvalidConfig},

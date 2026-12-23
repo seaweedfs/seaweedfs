@@ -1341,6 +1341,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// on addressing a moved inode by nodeid whether or not anything holds it
 	// open.
 	handled, replacedInode, detached := wfs.invalidateOpenFileHandle(invalidation)
+	if len(invalidation.LiveHardLinkId) > 0 && !wfs.ownEvent(invalidation) {
+		wfs.hardLinkLostName(invalidation)
+	}
 	// A peer changed a file no handle holds: the kernel asks for its
 	// attributes again, where a stat showed the previous ones for attrValidSec.
 	if entry := invalidation.Entry; !handled && entry != nil && !entry.IsDirectory && !wfs.ownEvent(invalidation) {
@@ -1362,11 +1365,21 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		if !wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) && !wfs.laterFileAt(invalidation) {
 			_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo, fileInode)
 		}
-	} else if !handled && invalidation.Deleted && len(invalidation.LiveHardLinkId) > 0 {
-		// Otherwise the next open by nodeid resolves to the deleted name. A
-		// newer stored entry means something has taken the name since.
-		if _, _, newer := wfs.cachedEntrySince(invalidation.Path, invalidation.TsNs); !newer {
-			wfs.inodeToPath.RemoveAlias(invalidation.Path)
+	} else if !handled && len(invalidation.LiveHardLinkId) > 0 {
+		// Otherwise the next open by nodeid resolves to the deleted name. It
+		// stays if a newer stored entry shows the file has it again.
+		// Another hard link there may have the name under an inode of its own.
+		cached, _, newer := wfs.cachedEntrySince(invalidation.Path, invalidation.TsNs)
+		if !newer {
+			// A lookup may have put the hard link the event wrote there at the
+			// name already, under its own inode.
+			taker := invalidation.Entry
+			if inode, found := wfs.inodeToPath.GetInode(invalidation.Path); found &&
+				(len(taker.GetHardLinkId()) == 0 || taker.GetAttributes().GetInode() != inode) {
+				wfs.inodeToPath.RemoveAliasOf(inode, invalidation.Path)
+			}
+		} else if !bytes.Equal(cached.HardLinkId, invalidation.LiveHardLinkId) {
+			wfs.removeAliasOfHardLink(invalidation.Path, invalidation.LiveHardLinkId, len(cached.HardLinkId) > 0)
 		}
 	}
 	// And again: a lookup in between still found the file by its old name, and
@@ -1389,7 +1402,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// call by path reaches the file that has the name now, or none. A removed
 	// name of a hard-linked file goes too: a flush or an open here may have
 	// moved the inode off it before this event, which then detaches nothing.
-	if detached || (invalidation.Deleted && len(invalidation.LiveHardLinkId) > 0) ||
+	if detached || len(invalidation.LiveHardLinkId) > 0 ||
 		(invalidation.RenamedTo != "" && len(invalidation.HardLinkId) > 0) {
 		wfs.invalidateKernelEntry(invalidation.Path)
 	}
@@ -1533,8 +1546,8 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// flush publishing under the wrong name or not at all. A rename or a
 	// delete names the file it moved or removed; any other event is skipped
 	// only when it is this mount's own and about an earlier file (another
-	// inode number, created before the one held), so a file a peer put at the
-	// name still reaches the handle.
+	// inode number, created no later than the one held), so a file a peer put
+	// at the name still reaches the handle.
 	if invalidation.RenamedTo != "" || invalidation.Deleted {
 		if fh.holdsAnotherFileThan(invalidation) {
 			return
@@ -1643,6 +1656,18 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			candidate.Attributes.Uid, candidate.Attributes.Gid = wfs.option.UidGidMapper.FilerToLocal(candidate.Attributes.Uid, candidate.Attributes.Gid)
 		}
 	}
+	// The event took the name from the hard-linked file, and nothing has given
+	// it back: the handle goes on under another name this mount knows. The next
+	// flush reads that name's stored entry before publishing, so the version
+	// stays where it was.
+	// A handle on another file the cache shows at the name stays.
+	if id := invalidation.LiveHardLinkId; len(id) > 0 && !bytes.Equal(candidate.GetHardLinkId(), id) &&
+		(candidate == nil || bytes.Equal(fh.baseEntry.Load().GetHardLinkId(), id)) &&
+		wfs.followSurvivingLink(fh, inode, filePath) {
+		detached = true
+		fh.linkRefresh = id
+		return
+	}
 	if candidate == nil {
 		// Path vacated. A rename left the file alive at its new name, so the
 		// handle follows it — an open fd tracks the inode, and leaving it on
@@ -1651,13 +1676,6 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		// so no flush recreates the unlinked name. Either way the entry and
 		// dirty pages stay, so the open fd still reads its buffered writes.
 		if invalidation.Deleted {
-			// The next flush reads the survivor's stored entry before
-			// publishing, so the version stays where it was.
-			if len(invalidation.LiveHardLinkId) > 0 && wfs.followSurvivingLink(fh, inode, filePath) {
-				detached = true
-				fh.linkRefresh = invalidation.LiveHardLinkId
-				return
-			}
 			// No name left here: the inode gives this one up, as after a
 			// local unlink. A file created at the name later is another
 			// file, and gets an inode and a handle of its own.
@@ -1669,7 +1687,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			// this mount moves it: the delete is then of a name the handle
 			// has left, and the file it publishes is not the one removed.
 			// Marked deleted, its flushes would be skipped and acknowledged.
-			if detached = wfs.inodeToPath.RemovePathOf(inode, filePath); !detached {
+			if detached = wfs.inodeToPath.RemovePathOf(inode, filePath); !detached || wfs.leaveLastName(fh, invalidation.LiveHardLinkId) {
 				return
 			}
 			fh.isDeleted = true
@@ -1757,8 +1775,11 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		if !wfs.inodeToPath.RemovePathOf(inode, filePath) {
 			return
 		}
-		// No name left here: the handle's file is gone, as after a delete.
 		detached = true
+		if wfs.leaveLastName(fh, base.HardLinkId) {
+			return
+		}
+		// No name left here: the handle's file is gone, as after a delete.
 		fh.isDeleted = true
 		fh.deleteEpoch++
 		wfs.dropNameLease(fh)
@@ -1789,9 +1810,9 @@ func replacedByAnotherFile(stored, base *filer_pb.Entry) bool {
 
 // tookTheNameWithTheSameInode reports another file at the name that
 // replacedByAnotherFile cannot tell from base, because it stores the same inode
-// number. A mount numbers a new file by its path and the second it is created
-// in, and moves on only past numbers it holds, so a writer that renames tmp
-// files into place several times a second gives every other one the same
+// number. Earlier mounts numbered a new file by its path and the second it was
+// created in, and moved on only past numbers they held, so a writer that renames
+// tmp files into place several times a second gave every other one the same
 // number, and the same creation time. The entries then differ in nothing an
 // update in place could not have changed, so the event has to say that the
 // name changed hands: it removed the file at the name, or renamed one onto
@@ -1864,6 +1885,55 @@ func (wfs *WFS) followSurvivingLink(fh *FileHandle, owner uint64, removed util.F
 		wfs.readAuth.TrackHandle(survivor, fh)
 	}
 	return ok
+}
+
+// hardLinkLostName tells the open handles of the hard-linked file an event took
+// a name from, but not one the name still leads to: a lookup or a create here
+// can have given the name to the file that holds it now, ahead of the event.
+func (wfs *WFS) hardLinkLostName(invalidation meta_cache.EntryInvalidation) {
+	inode, _ := wfs.inodeToPath.GetInode(invalidation.Path)
+	for _, fh := range wfs.fhMap.FindHardLink(invalidation.LiveHardLinkId, inode) {
+		if fh.inode != inode {
+			wfs.refreshLinkedHandle(fh, invalidation.LiveHardLinkId)
+		}
+	}
+}
+
+// refreshLinkedHandle makes fh remember a name its inode still has, and its
+// next flush read what the filer stores of the file under hardLinkId. It
+// reports whether there is such a name.
+func (wfs *WFS) refreshLinkedHandle(fh *FileHandle, hardLinkId []byte) bool {
+	lock := wfs.fhLockTable.AcquireLock("hardLinkLostName", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	survivor, status := wfs.inodeToPath.GetPath(fh.inode)
+	if len(hardLinkId) == 0 || status != fuse.OK || fh.isDeleted {
+		return false
+	}
+	fh.RememberPath(survivor)
+	wfs.readAuth.TrackHandle(survivor, fh)
+	fh.linkRefresh = hardLinkId
+	return true
+}
+
+// removeAliasOfHardLink drops path from its inode when the inode is the file
+// hardLinkId names: always when what holds the name now is no hard link, else
+// only if the cache shows another name of the inode with that id.
+func (wfs *WFS) removeAliasOfHardLink(path util.FullPath, hardLinkId []byte, check bool) {
+	inode, found := wfs.inodeToPath.GetInode(path)
+	if !found {
+		return
+	}
+	for _, other := range wfs.inodeToPath.GetAllPaths(inode) {
+		if !check {
+			break
+		}
+		if entry, _, err := wfs.metaCache.FindEntry(context.Background(), other); other != path && err == nil && entry != nil {
+			check = !bytes.Equal(entry.HardLinkId, hardLinkId)
+		}
+	}
+	if !check {
+		wfs.inodeToPath.RemoveAliasOf(inode, path)
+	}
 }
 
 // holdsHardLinkAt reports whether the inode at path has an open handle on the
