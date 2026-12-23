@@ -35,8 +35,9 @@ type hardLinkFiler struct {
 	failDeletes bool
 	// noDeleteEvents answers a delete without its event.
 	noDeleteEvents bool
-	// failKvGets refuses to read a hard link's record.
-	failKvGets bool
+	// failKvGets refuses to read a hard link's record, denyKvGets does it the
+	// way the filer refuses a scoped token.
+	failKvGets, denyKvGets bool
 	// deleteEntered, when set, is closed as a delete arrives, which then
 	// waits for deleteRelease.
 	deleteEntered, deleteRelease chan struct{}
@@ -232,6 +233,9 @@ func (s *hardLinkFiler) DeleteEntry(ctx context.Context, r *filer_pb.DeleteEntry
 func (s *hardLinkFiler) KvGet(ctx context.Context, r *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.denyKvGets {
+		return nil, status.Error(codes.PermissionDenied, "not allowed to a scoped token")
+	}
 	if s.failKvGets {
 		return &filer_pb.KvGetResponse{Error: "store read failed"}, nil
 	}
@@ -717,6 +721,32 @@ func TestRemovedOnlyNameStopsTheHandle(t *testing.T) {
 				wantStored(t, fake, "final", 2, 1)
 			})
 		}
+	}
+}
+
+// Another mount makes the file's first link just before the only name known here
+// goes. The event of that link then names the open file.
+func TestEventNamesAFileLinkedJustBeforeItsNameWent(t *testing.T) {
+	for op, remove := range map[string]func(t *testing.T, wfs *WFS, fake *hardLinkFiler){
+		"rename over": func(t *testing.T, wfs *WFS, fake *hardLinkFiler) { renameNewOver(t, wfs, fake, "tmp") },
+		"unlink":      func(t *testing.T, wfs *WFS, _ *hardLinkFiler) { unlinkInRoot(t, wfs, "tmp") },
+	} {
+		t.Run(op, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			events := linkByPeer(fake, "tmp", "final")
+			remove(t, wfs, fake)
+			if code := appendAndFlush(t, wfs, fh, 3); code != fuse.EIO {
+				t.Fatalf("flush before the events: %v, want %v", code, fuse.EIO)
+			}
+			for _, event := range events {
+				applyPeerEvent(t, wfs, event)
+			}
+			wantInodeAt(t, wfs, "/final", inode)
+			if code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
+				t.Fatalf("flush after the events: %v", code)
+			}
+			wantStored(t, fake, "final", 2, 1)
+		})
 	}
 }
 

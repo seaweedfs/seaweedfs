@@ -11,6 +11,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -765,15 +767,26 @@ func (wfs *WFS) leaveLastName(fh *FileHandle, hardLinkId []byte) bool {
 		return false
 	}
 	fh.linkRefresh = hardLinkId
+	if base := fh.baseEntry.Load(); base != nil && len(base.HardLinkId) == 0 {
+		// A peer has just made the file's first link. The event that names the
+		// file finds the handle by the link id of its base (FindHardLink).
+		linked := proto.Clone(base).(*filer_pb.Entry)
+		linked.HardLinkId = hardLinkId
+		fh.adoptPeerBase(linked)
+	}
 	wfs.dropNameLease(fh)
 	return true
 }
 
 // lastLinkGone returns nil if the filer holds no name of the hard-linked file
 // any more. It keeps the content under the link id until the last one is gone.
+// A mount with -filer.tokenFile may not read that: the file may live on then.
 func (wfs *WFS) lastLinkGone(ctx context.Context, hardLinkId []byte) error {
 	return wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.KvGet(ctx, &filer_pb.KvGetRequest{Key: hardLinkId})
+		if grpcstatus.Code(err) == codes.PermissionDenied {
+			return fmt.Errorf("the file may live on under a hard link name not known here: %v: %w", err, filer_pb.ErrPreconditionFailed)
+		}
 		if err != nil {
 			return err
 		}
