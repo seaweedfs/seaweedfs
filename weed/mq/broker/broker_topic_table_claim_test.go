@@ -286,8 +286,9 @@ func TestFailedTopicTableChangeGivesUpOnAStuckClaim(t *testing.T) {
 			answer := make(chan struct{})
 			var claimed map[string][]byte
 			var reads atomic.Int32
-			begin := time.Now()
+			var begin time.Time
 			failMove(t, b, tables, func() {
+				begin = time.Now()
 				claimed = tables.attributes("events")
 				claimed[s3tables.ExtendedKeyDeleting] = []byte("rename")
 				tables.filer.Put(topicTableRecords, "events", maps.Clone(claimed))
@@ -299,8 +300,8 @@ func TestFailedTopicTableChangeGivesUpOnAStuckClaim(t *testing.T) {
 			})
 			waited := time.Since(begin)
 			close(answer)
-			if waited > topicConfTimeout/2 {
-				t.Errorf("the configure took %v, want it to give up after %v", waited, topicTableClaimWait)
+			if waited > topicTableClaimWait+time.Second {
+				t.Errorf("the configure waited %v for the claim, want it to give up after %v", waited, topicTableClaimWait)
 			}
 			if reads.Load() < 2 {
 				t.Error("precondition: the configure did not wait for the claim")
