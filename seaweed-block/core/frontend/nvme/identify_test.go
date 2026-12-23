@@ -72,13 +72,13 @@ func TestNVMeIdentifyController_ANAFieldsZeroWithoutProvider(t *testing.T) {
 	defer tg.Close()
 	defer cli.close()
 	_, data := cli.adminIdentify(t, 0x01, 0)
-	// D2: CMIC (76) + ANACAP (341) + ANAGRPMAX (344-347) +
+	// D2: CMIC (76) + ANATT (342) + ANACAP (343) + ANAGRPMAX (344-347) +
 	// NANAGRPID (348-351) all must be 0 in 11a/11b.
 	if data[76] != 0 {
 		t.Fatalf("CMIC=0x%02x want 0 (ANA not implemented in 11a/11b)", data[76])
 	}
-	if data[341] != 0 {
-		t.Fatalf("ANACAP=0x%02x want 0", data[341])
+	if data[342] != 0 || data[343] != 0 {
+		t.Fatalf("ANATT=%d ANACAP=0x%02x want 0", data[342], data[343])
 	}
 	if got := binary.LittleEndian.Uint32(data[344:348]); got != 0 {
 		t.Fatalf("ANAGRPMAX=%d want 0", got)
@@ -99,7 +99,14 @@ func TestNVMeIdentifyController_ANAFieldsAdvertisedWithProvider(t *testing.T) {
 	if got := data[76]; got != 0x0a {
 		t.Fatalf("CMIC=0x%02x want 0x0a (multi-controller + ANA reporting)", got)
 	}
-	if got := data[341]; got != 0x17 {
+	// ENDGIDMAX ends where ANATT begins.
+	if got := binary.LittleEndian.Uint16(data[340:342]); got != 0 {
+		t.Fatalf("ENDGIDMAX=0x%04x want 0", got)
+	}
+	if got := data[342]; got != 10 {
+		t.Fatalf("ANATT=%d want 10", got)
+	}
+	if got := data[343]; got != 0x17 {
 		t.Fatalf("ANACAP=0x%02x want 0x17 (optimized/non-optimized/inaccessible/change)", got)
 	}
 	if got := binary.LittleEndian.Uint32(data[344:348]); got != 1 {

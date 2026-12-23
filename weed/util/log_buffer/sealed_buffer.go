@@ -36,6 +36,10 @@ func (mb *MemBuffer) sharedSnapshot() []byte {
 	return mb.snapshot
 }
 
+// sealedCopyMax is the largest window kept as a copy of its own size, so that a
+// partition with little traffic does not hold BufferSize for each sealed window.
+const sealedCopyMax = BufferSize / 4
+
 type SealedBuffers struct {
 	buffers []*MemBuffer
 }
@@ -45,15 +49,16 @@ func newSealedBuffers(size int) *SealedBuffers {
 
 	sbs.buffers = make([]*MemBuffer, size)
 	for i := 0; i < size; i++ {
-		sbs.buffers[i] = &MemBuffer{
-			buf: make([]byte, BufferSize),
-		}
+		sbs.buffers[i] = &MemBuffer{}
 	}
 
 	return sbs
 }
 
-func (sbs *SealedBuffers) SealBuffer(startTime, stopTime time.Time, buf []byte, pos int, startOffset int64, endOffset int64) (newBuf []byte) {
+// SealBuffer adds the window buf[:pos] and drops the oldest. It returns the array for
+// the next window: buf itself when a copy of the window was kept, or else the oldest one.
+// snapshot is the copy readers already have of the whole window, or nil.
+func (sbs *SealedBuffers) SealBuffer(startTime, stopTime time.Time, buf []byte, pos int, startOffset int64, endOffset int64, snapshot []byte) (newBuf []byte) {
 	oldBuf := sbs.buffers[0].buf
 	size := len(sbs.buffers)
 	for i := 0; i < size-1; i++ {
@@ -66,13 +71,22 @@ func (sbs *SealedBuffers) SealBuffer(startTime, stopTime time.Time, buf []byte, 
 		sbs.buffers[i].snapshot = sbs.buffers[i+1].snapshot // snapshot follows its window
 		sbs.buffers[i].maxOriginalTsNs = sbs.buffers[i+1].maxOriginalTsNs
 	}
+	if pos <= sealedCopyMax && len(buf) <= BufferSize {
+		// nothing writes to a snapshot, so it can stand in for the array
+		if snapshot == nil {
+			snapshot = append([]byte(nil), buf[:pos]...)
+		}
+		buf, oldBuf = snapshot, buf
+	} else if len(oldBuf) < BufferSize {
+		oldBuf = make([]byte, BufferSize)
+	}
 	sbs.buffers[size-1].buf = buf
 	sbs.buffers[size-1].size = pos
 	sbs.buffers[size-1].startTime = startTime
 	sbs.buffers[size-1].stopTime = stopTime
 	sbs.buffers[size-1].startOffset = startOffset
 	sbs.buffers[size-1].offset = endOffset
-	sbs.buffers[size-1].snapshot = nil
+	sbs.buffers[size-1].snapshot = snapshot
 	sbs.buffers[size-1].maxOriginalTsNs = 0
 	return oldBuf
 }

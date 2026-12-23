@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
@@ -27,7 +28,11 @@ func (fs *FilerServer) PutTaggingHandler(w http.ResponseWriter, r *http.Request)
 	defer unlock()
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err != nil {
-		writeJsonError(w, r, http.StatusNotFound, err)
+		status := http.StatusInternalServerError
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJsonError(w, r, status, err)
 		return
 	}
 	if existingEntry == nil {
@@ -76,7 +81,11 @@ func (fs *FilerServer) DeleteTaggingHandler(w http.ResponseWriter, r *http.Reque
 	defer unlock()
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err != nil {
-		writeJsonError(w, r, http.StatusNotFound, err)
+		status := http.StatusInternalServerError
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJsonError(w, r, status, err)
 		return
 	}
 	if existingEntry == nil {
