@@ -32,7 +32,7 @@ func (s *exclusiveCreateFiler) CreateEntry(_ context.Context, req *filer_pb.Crea
 func TestDoSaveRemoteEntryIsConditionedOnTheListedEntry(t *testing.T) {
 	listed := &filer_pb.Entry{
 		Name:        "f",
-		Attributes:  &filer_pb.FuseAttributes{FileSize: 3, Mtime: 10},
+		Attributes:  &filer_pb.FuseAttributes{FileSize: 3, Mtime: 10, MtimeNs: 5e8},
 		Chunks:      []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 1, Cookie: 7}}},
 		RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r", RemoteETag: "old", RemoteSize: 3, RemoteMtime: 10},
 	}
@@ -58,7 +58,8 @@ func TestDoSaveRemoteEntryIsConditionedOnTheListedEntry(t *testing.T) {
 				t.Fatalf("condition %v must expect the listed entry", fake.req.GetCondition())
 			}
 			written := fake.req.Entry
-			if len(written.Chunks) != 0 || !proto.Equal(written.RemoteEntry, remote) || written.Attributes.FileSize != 5 {
+			if len(written.Chunks) != 0 || !proto.Equal(written.RemoteEntry, remote) || written.Attributes.FileSize != 5 ||
+				written.Attributes.Mtime != 20 || written.Attributes.MtimeNs != 0 {
 				t.Fatalf("written entry %v must point at the new remote copy", written)
 			}
 		})
