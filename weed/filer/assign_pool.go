@@ -441,6 +441,8 @@ func (p *assignPool) takeAnyClassLocked(shape assignShape, size uint64) *operati
 		}
 		if other.sizeClass = shape.sizeClass; other == shape {
 			if pooled := p.takeLocked(sp, now, size); pooled != nil {
+				// the sweep keeps a lender while it lends
+				sp.lastUsed = now
 				return pooled
 			}
 		}

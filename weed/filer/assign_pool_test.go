@@ -768,6 +768,27 @@ func TestAssignPoolLendsAnotherSizeClassWhileTheMasterFails(t *testing.T) {
 	}
 }
 
+// The sweep keeps a size class while it lends to another one, even when its
+// own uploads stopped before its batch was drawn.
+func TestAssignPoolKeepsALenderWhileItLends(t *testing.T) {
+	p := newTestAssignPool(1)
+	p.master.onAssign = func() { p.clock = p.clock.Add(30 * time.Second) }
+	large := uploadRequest()
+	large.ExpectedDataSize = 4 << 20
+	if _, err := p.Assign(context.Background(), nil, large, nil); err != nil {
+		t.Fatal(err)
+	}
+	p.master.err = errors.New("master is warming up")
+	small := uploadRequest()
+	small.ExpectedDataSize = 4 << 10
+	for _, at := range []time.Duration{110 * time.Second, 130 * time.Second} {
+		p.clock = time.Unix(1_700_000_000, 0).Add(at)
+		if _, err := p.Assign(context.Background(), nil, small, nil); err != nil {
+			t.Fatalf("an upload of 4 KiB %v after the 4 MiB one, while its batch is still usable: %v", at, err)
+		}
+	}
+}
+
 // A reload of the signing key retires the batches drawn under the old one and
 // lets a filer that now has the master's key draw batches again.
 func TestAssignPoolFollowsASigningKeyReload(t *testing.T) {
