@@ -679,7 +679,7 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 	undo = func() {
 		for _, m := range marked {
 			if wErr := mark(m.vid, m.server, true); wErr != nil {
-				fmt.Fprintf(writer, "volume %d on %s may stay readonly: %v\n", m.vid, m.server, wErr)
+				fmt.Fprintf(writer, "volume %d on %s may stay readonly, volume.mark -writable takes it back: %v\n", m.vid, m.server, wErr)
 			}
 		}
 	}
