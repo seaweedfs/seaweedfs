@@ -126,41 +126,46 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 	localFiles := make(map[string]*filer_pb.Entry)
 	remoteFiles := make(map[string]*filer_pb.RemoteEntry)
 	isFile := isRemoteBackedFile(fileEntry)
+	var statErr error
 	if isFile {
 		localFiles[string(fileToSync)] = fileEntry
-		remoteEntry, statErr := remoteStorage.StatFile(remote)
-		if statErr != nil {
-			return fmt.Errorf("failed to stat %s on the remote: %w", fileToSync, statErr)
+		remoteEntry, err := remoteStorage.StatFile(remote)
+		if err != nil {
+			return fmt.Errorf("failed to stat %s on the remote: %w", fileToSync, err)
 		}
 		remoteFiles[string(fileToSync)] = remoteEntry
 	} else if fileEntry == nil && remote.Path != "" {
 		// a dry run, or a filer with -remoteLazyFetch=false, imports nothing on lookup;
 		// the root of a bucket is a directory
-		remoteEntry, statErr := remoteStorage.StatFile(remote)
-		if statErr != nil && !errors.Is(statErr, remote_storage.ErrRemoteObjectNotFound) && !errors.Is(statErr, yandex.ErrDirectory) {
-			return fmt.Errorf("failed to stat %s on the remote: %w", fileToSync, statErr)
-		}
-		if statErr == nil && remoteEntry != nil {
+		remoteEntry, err := remoteStorage.StatFile(remote)
+		if err == nil && remoteEntry != nil {
 			remoteFiles[string(fileToSync)] = remoteEntry
 			isFile = true
+		} else if err != nil && !errors.Is(err, remote_storage.ErrRemoteObjectNotFound) && !errors.Is(err, yandex.ErrDirectory) {
+			statErr = err // a remote may deny the stat and still allow the listing
 		}
 	}
-	// listing a file as a directory makes a -listingCacheTTL mount stamp it
 	if !isFile && (fileEntry == nil || fileEntry.IsDirectory) {
-		err = recursivelyTraverseDirectory(commandEnv, dirToSync, func(dir util.FullPath, entry *filer_pb.Entry) bool {
-			if isRemoteBackedFile(entry) { // only consider files that are part of remote mount
-				fullPath := string(dir.Child(entry.Name))
-				localFiles[fullPath] = entry
+		// a path below the root that the filer does not know has nothing to list, and
+		// listing it makes a -listingCacheTTL mount create a directory there
+		if fileEntry != nil || remote.Path == "" {
+			err = recursivelyTraverseDirectory(commandEnv, dirToSync, func(dir util.FullPath, entry *filer_pb.Entry) bool {
+				if isRemoteBackedFile(entry) { // only consider files that are part of remote mount
+					fullPath := string(dir.Child(entry.Name))
+					localFiles[fullPath] = entry
+				}
+				return true
+			})
+			if err != nil {
+				return fmt.Errorf("failed to traverse local directory: %w", err)
 			}
-			return true
-		})
-		if err != nil {
-			return fmt.Errorf("failed to traverse local directory: %w", err)
 		}
 
+		listed := false
 		// Traverse lists by key prefix: without the slash, /dir also finds /dir2/file
 		remote.Path += "/"
 		err = remoteStorage.Traverse(remote, func(remoteDir, name string, isDirectory bool, remoteEntry *filer_pb.RemoteEntry) error {
+			listed = true
 			if name == "" {
 				return nil // the marker object of a directory
 			}
@@ -171,6 +176,9 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 		})
 		if err != nil {
 			return fmt.Errorf("failed to traverse remote storage: %w", err)
+		}
+		if !listed && statErr != nil {
+			return fmt.Errorf("failed to stat %s on the remote: %w", fileToSync, statErr)
 		}
 	}
 
