@@ -126,8 +126,8 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			return fmt.Errorf("failed to stat %s on the remote: %w", fileToSync, statErr)
 		}
 		remoteFiles[string(fileToSync)] = remoteEntry
-	} else if fileEntry == nil && dryRun {
-		// the lookup of a dry run does not import a file only the remote has
+	} else if fileEntry == nil {
+		// a dry run, or a filer with -remoteLazyFetch=false, imports nothing on lookup
 		if remoteEntry, statErr := remoteStorage.StatFile(remote); statErr == nil && remoteEntry != nil {
 			remoteFiles[string(fileToSync)] = remoteEntry
 			isFile = true

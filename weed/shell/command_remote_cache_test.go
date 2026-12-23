@@ -282,15 +282,23 @@ func TestRemoteCacheSyncsAFile(t *testing.T) {
 	}
 }
 
-func TestRemoteCacheDryRunOfAFileOnlyTheRemoteHas(t *testing.T) {
+// The fake filer imports nothing on lookup, as -remoteLazyFetch=false does.
+func TestRemoteCacheOfAFileOnlyTheRemoteHas(t *testing.T) {
 	for _, deleteLocalExtra := range []bool{true, false} {
-		fake, output, err := runRemoteCache(t, nil, map[string]string{"/f": "v1", "/f2": "v1"}, "/mnt/f", deleteLocalExtra, true)
-		require.NoError(t, err, output)
-		require.Contains(t, output, "UPDATE: /mnt/f\n")
-		require.NotContains(t, output, "/mnt/f2", output)
-		require.Empty(t, fake.fetches, output)
-		require.Empty(t, fake.lists, output)
-		require.Equal(t, "none", fake.see("/mnt/f"), output)
+		for _, dryRun := range []bool{true, false} {
+			fake, output, err := runRemoteCache(t, nil, map[string]string{"/f": "v1", "/f2": "v1"}, "/mnt/f", deleteLocalExtra, dryRun)
+			require.NoError(t, err, output)
+			require.NotContains(t, output, "/mnt/f2", output)
+			require.Empty(t, fake.lists, output)
+			require.Equal(t, "none", fake.see("/mnt/f2"), output)
+			if dryRun {
+				require.Contains(t, output, "UPDATE: /mnt/f\n")
+				require.Empty(t, fake.fetches, output)
+				require.Equal(t, "none", fake.see("/mnt/f"), output)
+			} else {
+				require.Equal(t, "v1 []", fake.see("/mnt/f"), output)
+			}
+		}
 	}
 }
 
