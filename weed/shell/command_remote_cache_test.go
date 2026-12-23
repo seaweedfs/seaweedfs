@@ -243,6 +243,9 @@ func TestRemoteCacheSyncsAMount(t *testing.T) {
 }
 
 func TestRemoteCacheSyncsAFile(t *testing.T) {
+	localOnly := mountedFile("", "written")
+	localOnly.RemoteEntry = nil
+
 	for _, tc := range []struct {
 		name       string
 		local      *filer_pb.Entry
@@ -255,6 +258,7 @@ func TestRemoteCacheSyncsAFile(t *testing.T) {
 		{name: "written locally, not uploaded yet", local: mountedFile("v1", "written"), remoteETag: "v1", want: "v1 [written]"},
 		{name: "changed on the remote", local: mountedFile("v1", "cached v1"), remoteETag: "v2", want: "v2 []"},
 		{name: "gone from the remote", local: mountedFile("v1", "cached v1"), want: "v1 [cached v1]", wantErr: "remote object not found"},
+		{name: "a local file with the name of a remote one", local: localOnly, remoteETag: "v1", want: " [written]"},
 	} {
 		for dir, deleteLocalExtra := range map[string]bool{"/mnt/sub/f": true, "/mnt/sub/f/": false} {
 			t.Run(fmt.Sprintf("%s/deleteLocalExtra=%v", tc.name, deleteLocalExtra), func(t *testing.T) {

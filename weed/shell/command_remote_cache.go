@@ -133,7 +133,8 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			isFile = true
 		}
 	}
-	if !isFile {
+	isDirectory := !isFile && (fileEntry == nil || fileEntry.IsDirectory)
+	if isDirectory {
 		// Traverse lists by key prefix: without the slash, /dir also finds /dir2/file
 		remote.Path += "/"
 		err = remoteStorage.Traverse(remote, func(remoteDir, name string, isDirectory bool, remoteEntry *filer_pb.RemoteEntry) error {
@@ -159,7 +160,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			localFiles[string(fileToSync)] = fileEntry
 		}
 		// listing a file as a directory makes a -listingCacheTTL mount stamp it
-		if !isFile {
+		if isDirectory {
 			err = recursivelyTraverseDirectory(commandEnv, dirToSync, func(dir util.FullPath, entry *filer_pb.Entry) bool {
 				if isRemoteBackedFile(entry) { // only consider files that are part of remote mount
 					fullPath := string(dir.Child(entry.Name))
