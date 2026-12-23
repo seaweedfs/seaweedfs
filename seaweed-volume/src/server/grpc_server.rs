@@ -17586,11 +17586,12 @@ mod tests {
         generate_and_mount_ec_1(&service, vec![0]).await;
         quarantine_ec_1(&service);
 
-        let mount = |shard_id: u32| {
+        let mount = |shard_id: u32, source_disk_type: &str| {
             service.volume_ec_shards_mount(Request::new(
                 volume_server_pb::VolumeEcShardsMountRequest {
                     volume_id: 1,
                     shard_ids: vec![shard_id],
+                    source_disk_type: source_disk_type.to_string(),
                     ..Default::default()
                 },
             ))
@@ -17604,16 +17605,28 @@ mod tests {
                 .find_ec_volume_with_shard(VolumeId(1), shard_id)
                 .is_some()
         };
+        let disk_types = || {
+            let store = service.state.store.read().unwrap();
+            let ecv = store.find_ec_volume(VolumeId(1)).unwrap();
+            let shard = ecv.shards[0].as_ref().unwrap();
+            (ecv.disk_type.clone(), shard.disk_type.clone())
+        };
+        let before = disk_types();
 
-        let err = mount(1).await.unwrap_err();
+        let err = mount(1, "").await.unwrap_err();
         assert!(err.message().contains("quarantined"), "{err}");
         assert!(!shard_mounted(1), "the refused shard stayed mounted");
 
-        let err = mount(0).await.unwrap_err();
+        let err = mount(0, "nvme").await.unwrap_err();
         assert!(err.message().contains("quarantined"), "{err}");
         assert!(
             shard_mounted(0),
             "a refused remount unmounted a shard that was already mounted"
+        );
+        assert_eq!(
+            disk_types(),
+            before,
+            "a refused remount changed the disk type"
         );
     }
 

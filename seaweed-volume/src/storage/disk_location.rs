@@ -1211,10 +1211,13 @@ impl DiskLocation {
         // we only default to this location's disk type for a fresh EC
         // volume; otherwise we leave whatever a prior RPC mount set in
         // place, so empty-source reloads don't reintroduce the drift.
-        if !source_disk_type.is_empty() {
-            ec_vol.set_disk_type(DiskType::from_string(source_disk_type));
-        } else if ec_vol.shard_count() == 0 {
-            ec_vol.set_disk_type(self.disk_type.clone());
+        // A quarantined volume refuses the mount, so it keeps its disk type.
+        if !ec_vol.get_io_error_state().2 {
+            if !source_disk_type.is_empty() {
+                ec_vol.set_disk_type(DiskType::from_string(source_disk_type));
+            } else if ec_vol.shard_count() == 0 {
+                ec_vol.set_disk_type(self.disk_type.clone());
+            }
         }
 
         for &shard_id in shard_ids {
