@@ -1149,6 +1149,26 @@ func TestPeerUnlinkedAliasKeepsOpenHandlePublishing(t *testing.T) {
 	}
 }
 
+// The entry of an open file still has the name the file was opened by, which
+// another mount removed. An attribute change goes to the name that is left.
+func TestAttributeChangeAfterPeerUnlinkReachesSurvivor(t *testing.T) {
+	wfs, fake, _, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	peerUnlink(t, wfs, fake, "tmp")
+	header := fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
+	chmod := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: header, Valid: fuse.FATTR_MODE, Mode: 0o640}}
+	if code := wfs.SetAttr(make(chan struct{}), chmod, &fuse.AttrOut{}); code != fuse.OK {
+		t.Fatalf("chmod: %v", code)
+	}
+	if code := wfs.SetXAttr(make(chan struct{}), &fuse.SetXAttrIn{InHeader: header}, "user.test", []byte("v")); code != fuse.OK {
+		t.Fatalf("setxattr: %v", code)
+	}
+	stored := fake.stored("final")
+	if mode := stored.Attributes.FileMode & 0o777; mode != 0o640 || string(stored.Extended[XATTR_PREFIX+"user.test"]) != "v" {
+		t.Fatalf("final has mode %o and attributes %v", mode, stored.Extended)
+	}
+}
+
 // The surviving name was found by a lookup, not linked by this mount.
 func TestPeerUnlinkedAliasKeepsLookedUpSurvivor(t *testing.T) {
 	wfs, fake, fh, inode := openLinkTestFile(t)

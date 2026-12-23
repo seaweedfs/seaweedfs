@@ -41,7 +41,8 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 	// may already have applied the update the caller would be told failed.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metadataFlushTimeout)
 	defer cancel()
-	dir, _ := path.DirAndName()
+	dir, name := path.DirAndName()
+	base.Name = name // an open file's entry may have another of its names
 	inode := base.GetAttributes().GetInode()
 	localUid, localGid := base.GetAttributes().GetUid(), base.GetAttributes().GetGid()
 	// The snapshot has local ids only. Where the id mapping is not one-to-one
