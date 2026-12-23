@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"encoding/binary"
+	"hash/crc32"
 	"testing"
 )
 
@@ -88,5 +89,44 @@ func TestProduceRefusesRecordSetShorterThanBatchHeader(t *testing.T) {
 		if code := produceErrorCodeAt(t, h, 7, recordSet); code != ErrorCodeInvalidRecord {
 			t.Fatalf("%d-byte record set: error code %d, want INVALID_RECORD", len(recordSet), code)
 		}
+	}
+}
+
+// oneRecordBatch is a magic 2 batch holding one record with a null key and the value "hello".
+func oneRecordBatch() []byte {
+	record := []byte{0, 0, 0, 1, 10, 'h', 'e', 'l', 'l', 'o', 0}
+	batch := binary.BigEndian.AppendUint64(nil, 0)
+	batch = binary.BigEndian.AppendUint32(batch, uint32(49+1+len(record)))
+	batch = append(batch, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	batch = append(batch, make([]byte, 16)...)
+	batch = append(batch, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
+	batch = binary.BigEndian.AppendUint32(batch, 1)
+	batch = append(batch, byte(len(record)<<1))
+	batch = append(batch, record...)
+	binary.BigEndian.PutUint32(batch[17:], crc32.Checksum(batch[21:], crc32.MakeTable(crc32.Castagnoli)))
+	return batch
+}
+
+type storingTopicHandler struct {
+	FastMockHandler
+	values []string
+}
+
+func (h *storingTopicHandler) TopicExists(string) bool { return true }
+
+func (h *storingTopicHandler) ProduceRecord(_ context.Context, _ string, _ int32, _, value []byte) (int64, error) {
+	h.values = append(h.values, string(value))
+	return 0, nil
+}
+
+func TestProduceRefusesRecordBatchWithWrongCRC(t *testing.T) {
+	stored := &storingTopicHandler{}
+	if code := produceErrorCodeAt(t, &Handler{seaweedMQHandler: stored}, 7, oneRecordBatch()); code != 0 || len(stored.values) != 1 || stored.values[0] != "hello" {
+		t.Fatalf("valid batch: error code %d, stored %q", code, stored.values)
+	}
+	corrupted := oneRecordBatch()
+	corrupted[len(corrupted)-2] ^= 0xFF
+	if code := produceErrorCodeAt(t, &Handler{seaweedMQHandler: &noStoreTopicHandler{t: t}}, 7, corrupted); code != ErrorCodeInvalidRecord {
+		t.Fatalf("batch with a wrong CRC: error code %d, want INVALID_RECORD", code)
 	}
 }

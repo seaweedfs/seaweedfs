@@ -44,14 +44,9 @@ func produceErrorCode(err error) uint16 {
 func (h *Handler) parseRecordSet(recordSetData []byte) (recordCount int32, totalSize int32, err error) {
 	parser := NewRecordBatchParser()
 
-	// Parse the record batch with CRC validation
 	batch, err := parser.ParseRecordBatchWithValidation(recordSetData, true)
 	if err != nil {
-		// If CRC validation fails, try without validation for backward compatibility
-		batch, err = parser.ParseRecordBatch(recordSetData)
-		if err != nil {
-			return 0, 0, fmt.Errorf("failed to parse record batch: %w", err)
-		}
+		return 0, 0, fmt.Errorf("failed to parse record batch: %w", err)
 	}
 
 	return batch.RecordCount, int32(len(recordSetData)), nil
