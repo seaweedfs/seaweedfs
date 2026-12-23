@@ -394,7 +394,9 @@ func TestSubscribeLoop_AggregatedNewPeerHistoryReadFromDisk(t *testing.T) {
 
 // appliedByChunkClient replays a stream the way a client that reads log files
 // itself does: it collects references until another message comes, reads the
-// files from its position on, and takes later events as they are.
+// files from its position on, and takes later events as they are. The last file
+// may hold events past its minute, which the stream then sends again from
+// memory: the client drops those, as a mount does.
 func (h *subscribeHarness) appliedByChunkClient(sinceNs int64, msgs []*filer_pb.SubscribeMetadataResponse) (applied []int64) {
 	h.t.Helper()
 	last := sinceNs
@@ -419,7 +421,7 @@ func (h *subscribeHarness) appliedByChunkClient(sinceNs int64, msgs []*filer_pb.
 			}
 			refs = nil
 		}
-		if m.EventNotification != nil && m.EventNotification.NewEntry != nil && m.TsNs > last {
+		if m.EventNotification != nil && m.EventNotification.NewEntry != nil {
 			applied, last = append(applied, m.TsNs), m.TsNs
 		}
 	}
