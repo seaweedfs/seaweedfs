@@ -12,12 +12,12 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"os"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
