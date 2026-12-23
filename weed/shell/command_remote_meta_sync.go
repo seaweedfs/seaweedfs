@@ -14,7 +14,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
@@ -373,7 +372,7 @@ func deleteLocalEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, w
 	localPath := localDir.Child(entry.Name)
 	resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
 		LockKey:  string(localPath),
-		RouteKey: s3_constants.ObjectWriteRouteKeyPrefix + string(localPath),
+		RouteKey: objectRouteKey(string(localPath)),
 		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 			Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: entry,
 		}}},
