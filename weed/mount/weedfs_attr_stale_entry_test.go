@@ -305,6 +305,38 @@ func TestTruncateByPathWhoseAnswerWasLostBeforeTheFileLeft(t *testing.T) {
 	}
 }
 
+// With two filers, a refusal or a missing entry is sent to both. Neither
+// stored the change, so the file that left the path is reported as such.
+func TestAttributeChangeRefusedByTwoFilersKeepsTheMissingEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		left func(*attributeCASFiler)
+		want fuse.Status
+	}{
+		{"renamed away", func(s *attributeCASFiler) { s.missing = true }, fuse.ENOENT},
+		{"resend finds no entry", func(s *attributeCASFiler) { s.updateErr = status.Error(codes.NotFound, "renamed away") }, fuse.ENOENT},
+		{"replaced", func(s *attributeCASFiler) { s.entry.Attributes.Inode = 99 }, fuse.Status(syscall.ESTALE)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fake := staleEntryMount(t, attributeAppendEntry(1), otherFileEntry(1))
+			wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, wfs.option.FilerAddresses[0])
+			fake.mu.Lock()
+			tc.left(fake)
+			fake.mu.Unlock()
+			in := &fuse.SetAttrIn{}
+			in.NodeId, in.Valid, in.Mode = 42, fuse.FATTR_MODE, 0600
+			if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != tc.want {
+				t.Fatalf("chmod: %v, want %v", code, tc.want)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if fake.updates < 2 {
+				t.Fatalf("%d updates, want one to each filer", fake.updates)
+			}
+		})
+	}
+}
+
 // A truncate up whose stored update lost its answer, and whose reread then
 // failed, still charges the growth the filer may hold.
 func TestTruncateByPathChargesGrowthWhenRecoveryFails(t *testing.T) {
