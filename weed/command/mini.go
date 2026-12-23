@@ -435,16 +435,16 @@ var (
 )
 
 // getBindIp determines the bind IP address based on miniIp and miniBindIp flags
-func miniStopTimeout() time.Duration {
-	return time.Duration(*miniStopTimeoutSeconds) * time.Second
-}
-
 // Returns miniBindIp if set (non-empty), otherwise returns miniIp
 func getBindIp() string {
 	if *miniBindIp != "" {
 		return *miniBindIp
 	}
 	return *miniIp
+}
+
+func miniStopTimeout() time.Duration {
+	return time.Duration(*miniStopTimeoutSeconds) * time.Second
 }
 
 // initMiniCommonFlags initializes common mini flags
