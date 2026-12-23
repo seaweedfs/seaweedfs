@@ -41,9 +41,16 @@ type hardLinkFiler struct {
 	// beforeCreate, when set, runs once as the next create arrives, under the
 	// lock: another client's change that lands just before it.
 	beforeCreate func()
-	// beforeUpdate, when set, runs once as the next update arrives, under the
-	// lock.
+	// beforeUpdate, when set, runs as each update arrives, under the lock.
 	beforeUpdate func()
+	// loseUpdateAnswer has the next update stored without its answer reaching
+	// the mount.
+	loseUpdateAnswer bool
+	// beforeCache, when set, runs as a request to cache a remote object
+	// arrives, under the lock.
+	beforeCache func()
+	// updates, creates and lookups count the requests that arrived.
+	updates, creates, lookups int
 	// beforeRename runs once as the next rename arrives, the same way.
 	beforeRename func()
 	// lookupEntered, when set, runs as a lookup of the name arrives, before
@@ -109,6 +116,7 @@ func (s *hardLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.Lo
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.lookups++
 	if s.deleted && r.Name == s.failName && s.failLookups > 0 {
 		s.failLookups--
 		return nil, status.Error(codes.Internal, "store read failed")
@@ -117,12 +125,13 @@ func (s *hardLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.Lo
 	if entry == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry, LogTsNs: s.stamp}, nil
 }
 
 func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.creates++
 	if before := s.beforeCreate; before != nil {
 		s.beforeCreate = nil
 		before()
@@ -145,9 +154,9 @@ func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 func (s *hardLinkFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if before := s.beforeUpdate; before != nil {
-		s.beforeUpdate = nil
-		before()
+	s.updates++
+	if s.beforeUpdate != nil {
+		s.beforeUpdate()
 	}
 	current := s.resolve(r.Entry.Name)
 	if current == nil {
@@ -157,6 +166,10 @@ func (s *hardLinkFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntry
 		return nil, status.Error(codes.FailedPrecondition, filer_pb.ErrPreconditionFailed.Error())
 	}
 	stored := s.store(r.Entry)
+	if s.loseUpdateAnswer {
+		s.loseUpdateAnswer = false
+		return nil, status.Error(codes.Unavailable, "connection lost")
+	}
 	return &filer_pb.UpdateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 		Directory:         r.Directory,
 		TsNs:              stored.CommitTsNs,
@@ -388,8 +401,8 @@ func TestLinkOfAFileReplacedOnceStored(t *testing.T) {
 		}
 	})
 	in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
-	if code := wfs.Link(make(chan struct{}), in, "final", &fuse.EntryOut{}); code != fuse.ENOENT {
-		t.Fatalf("link of a replaced file: %v, want ENOENT", code)
+	if code := wfs.Link(make(chan struct{}), in, "final", &fuse.EntryOut{}); code != fuse.Status(syscall.ESTALE) {
+		t.Fatalf("link of a replaced file: %v, want ESTALE", code)
 	}
 	if fake.stored("final") != nil {
 		t.Fatal("the link named the peer's file")
@@ -431,10 +444,10 @@ func TestLinkOfAFileChangedOnceStored(t *testing.T) {
 		{"replaced by a hard link", func(inode uint64, _ *filer_pb.Entry) *filer_pb.Entry {
 			return &filer_pb.Entry{Name: "tmp", HardLinkId: filer.NewHardLinkId(), HardLinkCounter: 2,
 				Attributes: &filer_pb.FuseAttributes{Inode: inode + 1, FileMode: 0o640, Crtime: 2, Mtime: 2}}
-		}, fuse.ENOENT, 0o640, 2},
+		}, fuse.Status(syscall.ESTALE), 0o640, 2},
 		{"replaced by a file", func(inode uint64, _ *filer_pb.Entry) *filer_pb.Entry {
 			return &filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: inode + 1, FileMode: 0o640, Crtime: 2, Mtime: 2}}
-		}, fuse.ENOENT, 0o640, 0},
+		}, fuse.Status(syscall.ESTALE), 0o640, 0},
 		{"changed", func(_ uint64, current *filer_pb.Entry) *filer_pb.Entry {
 			current.Attributes.FileMode = 0o640
 			return current
@@ -485,6 +498,7 @@ func TestLinkOfAFileLinkedAndChangedOnceStored(t *testing.T) {
 		fake.store(stored)
 		fake.records["peer"] = &filer_pb.Entry{Name: "peer", HardLinkId: stored.HardLinkId}
 		fake.beforeUpdate = func() {
+			fake.beforeUpdate = nil
 			blob := fake.blobs[string(stored.HardLinkId)]
 			blob.Attributes.FileMode, blob.Attributes.Ctime = 0o640, blob.Attributes.Ctime+1
 		}
@@ -542,14 +556,14 @@ func TestLinkWhoseSourceUpdateAnswerWasLost(t *testing.T) {
 			fake.afterLoss = func() { chmod(fake.blobs[string(fake.records["tmp"].HardLinkId)]) }
 		}, 0o640, []string{"tmp", "final"}},
 		{"send after a peer's chmod", func(fake *answerLostFiler, _ uint64) {
-			fake.beforeUpdate = func() { chmod(fake.records["tmp"]) }
+			fake.beforeUpdate = func() { fake.beforeUpdate = nil; chmod(fake.records["tmp"]) }
 		}, 0o640, []string{"tmp", "final"}},
 		{"send after a peer's link and chmod", func(fake *answerLostFiler, _ uint64) {
 			stored := fake.resolve("tmp")
 			stored.HardLinkId, stored.HardLinkCounter = filer.NewHardLinkId(), 2
 			fake.store(stored)
 			fake.records["peer"] = &filer_pb.Entry{Name: "peer", HardLinkId: stored.HardLinkId}
-			fake.beforeUpdate = func() { chmod(fake.blobs[string(stored.HardLinkId)]) }
+			fake.beforeUpdate = func() { fake.beforeUpdate = nil; chmod(fake.blobs[string(stored.HardLinkId)]) }
 		}, 0o640, []string{"tmp", "peer", "final"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -617,7 +631,7 @@ func TestFailedLinkKeepsAPeerLinkOfItsLostUpdate(t *testing.T) {
 		t.Fatal("no update answer was lost")
 	}
 	for _, name := range []string{"tmp", "peer"} {
-		wantStored(t, fake.hardLinkFiler, name, 0, 3)
+		wantStored(t, fake.hardLinkFiler, name, 0, 2)
 	}
 	if !bytes.Equal(fake.records["tmp"].HardLinkId, fake.records["peer"].HardLinkId) {
 		t.Fatal("tmp no longer shares the file with peer")
@@ -1415,6 +1429,9 @@ func TestAdoptLinkChangeSkipsOlderVersion(t *testing.T) {
 func (s *hardLinkFiler) CacheRemoteObjectToLocalCluster(ctx context.Context, r *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.beforeCache != nil {
+		s.beforeCache()
+	}
 	entry := s.resolve(r.Name)
 	if entry == nil {
 		return nil, status.Error(codes.NotFound, r.Name)

@@ -1216,9 +1216,10 @@ func fuseTime(sec int64, nsec int32) time.Time {
 
 // sameContentFile reports whether stored is still the regular file base was:
 // the same inode, or for an entry without one, the same creation time. A
-// synthesized base with neither cannot tell.
+// synthesized base with neither cannot tell. A file gets a link id with its
+// first hard link and keeps that one.
 func sameContentFile(stored, base *filer_pb.Entry) bool {
-	if stored == nil || base == nil || stored.IsDirectory || !bytes.Equal(stored.HardLinkId, base.HardLinkId) {
+	if stored == nil || base == nil || stored.IsDirectory || len(base.HardLinkId) > 0 && !bytes.Equal(stored.HardLinkId, base.HardLinkId) {
 		return false
 	}
 	if inode := base.GetAttributes().GetInode(); inode != 0 {
