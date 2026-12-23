@@ -237,13 +237,14 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	}
 
 	// Skip metadata flush if the file was unlinked while open.
-	// The filer entry is already gone; flushing would recreate it.
-	if fh.isDeleted {
+	// The filer entry is already gone; flushing would recreate it. One kept
+	// to a name fails under the flush's locks.
+	if fh.isDeleted && flushNameFrom(ctx).path == "" {
 		glog.V(3).Infof("doFlush %s fh %d: file was unlinked, skipping metadata flush", fileFullPath, fh.fh)
 		return fuse.OK
 	}
 
-	if isOverQuota {
+	if isOverQuota && !fh.isDeleted {
 		return fuse.Status(syscall.ENOSPC)
 	}
 
@@ -261,6 +262,10 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d/%d) after %v: %v",
 			fileFullPath, fh.fh, nextAttempt, totalAttempts, backoff, err)
 	}); err != nil {
+		if errors.Is(err, errNameLost) {
+			glog.V(1).Infof("%v fh %d flush: %v", fileFullPath, fh.fh, err)
+			return nameLost
+		}
 		if fh.dirtyContent {
 			publication.retire(err)
 		}
@@ -335,7 +340,7 @@ func flushErrorToFuseStatus(err error) fuse.Status {
 	if errors.As(err, &upload) {
 		return writeErrorToFuseStatus(upload.err)
 	}
-	if isAppendOutcomeError(err) || isAppendRefusedError(err) {
+	if isAppendOutcomeError(err) || isAppendRefusedError(err) || errors.Is(err, filer_pb.ErrPreconditionFailed) {
 		return fuse.EIO
 	}
 	return grpcErrorToFuseStatus(err)
@@ -416,7 +421,7 @@ func (wfs *WFS) followRemovedLink(ctx context.Context, fh *FileHandle, path util
 // flushMetadataThrough is one attempt of flushMetadataToFiler, through the
 // name the handle has when it holds its locks. refused is the refusal of the
 // attempt before, at a name the handle then left; nil for the first attempt.
-func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, name string, uid, gid uint32, commit *commitBudget, refused error, publications ...*contentPublication) error {
+func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, name string, uid, gid uint32, commit *commitBudget, refused error, publications ...*contentPublication) (err error) {
 	publication := &contentPublication{writes: fh.pageWrites.Load()}
 	if len(publications) > 0 {
 		publication = publications[0]
@@ -429,6 +434,21 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 
 	glog.V(4).Infof("flushMetadataToFiler %s/%s inode %d fh %d", dir, name, fh.inode, fh.fh)
 
+	only := flushNameFrom(ctx)
+	if only.path != "" {
+		defer func() {
+			if errors.Is(err, errNameLost) {
+				fh.undoTruncate(only.cut)
+			}
+		}()
+		if fh.isDeleted || fileFullPath != only.path {
+			if publication.mayStore {
+				// an attempt before may have stored the cut at the name
+				return fmt.Errorf("fh flush %s: the file left %s after a send whose answer was lost: %w", fileFullPath, only.path, filer_pb.ErrPreconditionFailed)
+			}
+			return errNameLost
+		}
+	}
 	// Re-check under the lock: Unlink sets the flag under it, so a flush that
 	// was already past the earlier check cannot write the entry back after
 	// the delete removed it.
@@ -466,9 +486,18 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	if fh.linkRefresh != nil {
 		linkCtx, end := commit.begin(ctx)
 		err := wfs.adoptStoredLink(linkCtx, fh, util.NewFullPath(dir, name), fh.linkRefresh)
+		nameless := err == nil && fh.nameless()
+		if nameless {
+			err = wfs.lastLinkGone(linkCtx, fh.linkRefresh)
+		}
 		end()
 		if err != nil {
 			return err
+		}
+		if nameless {
+			fh.isDeleted = true
+			fh.deleteEpoch++
+			return refused
 		}
 	}
 	if handled, err := wfs.flushAppendToFiler(ctx, fh, dir, name, commit, publication); handled {
@@ -589,7 +618,10 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	if err != nil {
 		fold.revert(fh)
 		refusal := &contentPublicationError{cause: fmt.Errorf("fh flush create %s: %w", fileFullPath, err), request: proto.Clone(request).(*filer_pb.CreateEntryRequest)}
-		if errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.followRemovedLink(ctx, fh, util.NewFullPath(dir, name), commit) {
+		if only.path != "" && !publication.mayStore && errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.lostNameOnFiler(ctx, fh, only.path, commit) {
+			return errNameLost
+		}
+		if only.path == "" && errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.followRemovedLink(ctx, fh, util.NewFullPath(dir, name), commit) {
 			glog.V(0).Infof("fh flush create %s: the name is gone from the filer, publishing through %s", fileFullPath, fh.FullPath())
 			// The refusal was over the removed name, not over the file's content.
 			publication.refused = false
@@ -702,6 +734,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if err == nil || !mayStore {
 			return
 		}
+		publication.mayStore = true
 		kept := fold
 		if foldSends == 1 && foldRefused {
 			kept = nil
@@ -868,13 +901,14 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // over. unfolded is sent with the handle's own manifests expanded, as stored
 // comes.
 //
-// Another file has the same inode and creation time only if it was created at
-// the same path in the same second (see AllocateInode). A create stamps its
-// modification time to the nanosecond (createStampNs), so another create's
-// entry differs from it there; one made without the stamp holds the same
-// attributes and content only if it is empty and made by the same user: the
-// state a create without O_EXCL leaves anyway. An exclusive create takes
-// only an entry with its stamp for its own (ownExclusiveCreate).
+// Another file has the same inode and creation time only if the filer or an
+// earlier mount created it at the same path in the same second (see
+// AllocateInode). A create stamps its modification time to the nanosecond
+// (createStampNs), so another create's entry differs from it there; one made
+// without the stamp holds the same attributes and content only if it is empty
+// and made by the same user: the state a create without O_EXCL leaves anyway.
+// An exclusive create takes only an entry with its stamp for its own
+// (ownExclusiveCreate).
 func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 	if !storedAttributesBySend(stored, sent, unfolded) {
 		return false

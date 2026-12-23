@@ -3791,7 +3791,7 @@ func (s3a *S3ApiServer) openRemoteStream(ctx context.Context, bucket, object str
 		if statErr != nil {
 			return nil, statErr
 		}
-		if current.GetRemoteSize() != cached.GetRemoteSize() || current.GetRemoteETag() != cached.GetRemoteETag() || current.GetRemoteMtime() != cached.GetRemoteMtime() {
+		if current.GetRemoteSize() != cached.GetRemoteSize() || !remote_storage.SameETag(current.GetRemoteETag(), cached.GetRemoteETag()) || current.GetRemoteMtime() != cached.GetRemoteMtime() {
 			return nil, fmt.Errorf("remote %s/%s changed since it was cached", bucket, object)
 		}
 	}
@@ -3867,7 +3867,7 @@ func sameRemoteObject(src, cached *filer_pb.Entry) bool {
 	if srcRemote == nil || cachedRemote == nil {
 		return srcRemote == cachedRemote
 	}
-	return srcRemote.RemoteETag == cachedRemote.RemoteETag &&
+	return remote_storage.SameETag(srcRemote.RemoteETag, cachedRemote.RemoteETag) &&
 		srcRemote.RemoteMtime == cachedRemote.RemoteMtime &&
 		srcRemote.RemoteSize == cachedRemote.RemoteSize
 }

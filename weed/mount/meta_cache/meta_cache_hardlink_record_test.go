@@ -118,6 +118,34 @@ func TestRebuildShowsTheListedHardLinkContent(t *testing.T) {
 	}
 }
 
+// TestWriteThroughANameNotCached: the names in cached directories show what
+// was written through one whose directory is not cached. An append through them
+// would otherwise start at the old end, over the bytes that were added.
+func TestWriteThroughANameNotCached(t *testing.T) {
+	mc, expire := newLinkedFile(t)
+	expire("/d2")
+
+	applyLinkedWrite(t, mc, 200, "/d2/f", 24)
+	wantLinkedSize(t, mc, "after a write through /d2/f", 24, "/d1/f")
+	applyLinkedWrite(t, mc, 150, "/d2/f", 16)
+	wantLinkedSize(t, mc, "after an older event", 24, "/d1/f")
+	applyLinkedWrite(t, mc, 0, "/d2/f", 32)
+	wantLinkedSize(t, mc, "after a write without a position", 32, "/d1/f")
+	applyLinkedWrite(t, mc, 210, "/d1/f", 40)
+	wantLinkedSize(t, mc, "after a write through /d1/f", 40, "/d1/f")
+
+	// Nothing is kept for a file none of whose names is cached.
+	other := linkedName("/d2/other", filer.HardLinkId{5, 6, 7, 8}, 8, 2)
+	if err := mc.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+		Directory: "/d2", TsNs: 300, EventNotification: &filer_pb.EventNotification{NewEntry: other.ToProtoEntry()},
+	}, SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatal(err)
+	}
+	if record, err := mc.localStore.KvGet(context.Background(), other.HardLinkId); !errors.Is(err, filer.ErrKvNotFound) {
+		t.Errorf("record of a file with no cached name: %d bytes, %v", len(record), err)
+	}
+}
+
 // TestRebuildShowsTheListedLinkCount: a removal does not lower the count in
 // the record, the next listing does.
 func TestRebuildShowsTheListedLinkCount(t *testing.T) {

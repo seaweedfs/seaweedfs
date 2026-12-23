@@ -312,6 +312,16 @@ func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPa
 			}
 			mc.setEntryVersionLocked(ctx, newEntry.FullPath, versionTsNs)
 			mc.noteHardLinkVersionLocked(ctx, newEntry.HardLinkId, versionTsNs)
+		} else if len(newEntry.HardLinkId) != 0 {
+			// The file's names in cached directories read its content from the
+			// shared record. Without a record, none of them is cached.
+			if _, err := mc.localStore.KvGet(ctx, newEntry.HardLinkId); err == nil {
+				if err := mc.refreshHardLinkRecordLocked(ctx, newEntry, versionTsNs); err != nil {
+					return err
+				}
+			} else if !errors.Is(err, filer.ErrKvNotFound) {
+				return err
+			}
 		}
 	}
 	return nil
@@ -913,18 +923,18 @@ func (mc *MetaCache) noteHardLinkVersionLocked(ctx context.Context, hardLinkId f
 	return err
 }
 
-// refreshHardLinkRecordLocked stores the content of entry, listed at
-// snapshotTsNs, in the shared record of its hard link. A newer record stays.
+// refreshHardLinkRecordLocked stores the content of entry, listed or written
+// at tsNs, in the shared record of its hard link. A newer record stays.
 //
 // Without a record one is made. Each name would read its own entry, and an
 // older event for another cached name would make its older copy the record;
 // with the record, such an event finds the listed content to give the name.
-func (mc *MetaCache) refreshHardLinkRecordLocked(ctx context.Context, entry *filer.Entry, snapshotTsNs int64) error {
+func (mc *MetaCache) refreshHardLinkRecordLocked(ctx context.Context, entry *filer.Entry, tsNs int64) error {
 	if len(entry.HardLinkId) == 0 {
 		return nil
 	}
 	// The content can be newer than the snapshot.
-	versionTsNs := max(snapshotTsNs, entry.CommitTsNs)
+	versionTsNs := max(tsNs, entry.CommitTsNs)
 	if versionTsNs != 0 && mc.hardLinkVersionFloorLocked(ctx, entry.HardLinkId) > versionTsNs {
 		return nil
 	}

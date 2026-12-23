@@ -2,9 +2,13 @@ package shell
 
 import (
 	"bytes"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -44,8 +48,13 @@ func TestShortName(t *testing.T) {
 		want  string
 	}{
 		{"nodeA.example.com", "nodeA"},
+		{"nodeA.example.com:8080", "nodeA:8080"},
+		{"nodeA.example.com:8081", "nodeA:8081"},
+		{"localhost:8080", "localhost:8080"},
 		{"nodeA", "nodeA"},
-		{"10.0.0.1", "10"},
+		{"10.0.0.1:8080", "10.0.0.1:8080"},
+		{"10.0.0.1", "10.0.0.1"},
+		{"[fe80::1%eth0.100]:8080", "[fe80::1%eth0.100]:8080"},
 		{"", ""},
 	}
 	for _, tt := range tests {
@@ -442,4 +451,88 @@ func TestResolveEntryDataChunksCutsAShortenedManifest(t *testing.T) {
 	require.Len(t, dataChunks, 2)
 	assert.Equal(t, [2]int64{0, 100}, [2]int64{dataChunks[0].Offset, dataChunks[0].Offset + int64(dataChunks[0].Size)})
 	assert.Equal(t, [2]int64{100, 150}, [2]int64{dataChunks[1].Offset, dataChunks[1].Offset + int64(dataChunks[1].Size)})
+}
+
+// ── disk types ───────────────────────────────────────────────────────────────
+
+// ssd1 and ssd2 have ssd disks, hdd1 and hdd2 have hdd ones, and all has both.
+// hdd2 spells its disk type out.
+// Volume 1 is on the ssd of ssd1, volume 2 on hdd1, and volume 3 on the only nvme.
+// Volume 5 is on hdd1, with a replica on the ssd of ssd2, which owns its chunks.
+// Volume 6 is on the hdd of all.
+func TestFsDistributeChunksPlansWithinTheDiskType(t *testing.T) {
+	disks := func(types ...string) map[string]*master_pb.DiskInfo {
+		infos := make(map[string]*master_pb.DiskInfo)
+		for _, diskType := range types {
+			infos[diskType] = &master_pb.DiskInfo{Type: diskType}
+		}
+		return infos
+	}
+	nodes := []*master_pb.DataNodeInfo{
+		{Id: "all", DiskInfos: disks("", "ssd")},
+		{Id: "hdd1", DiskInfos: disks("")},
+		{Id: "hdd2", DiskInfos: disks("hdd")},
+		{Id: "ssd1", DiskInfos: disks("ssd", "nvme")},
+		{Id: "ssd2", DiskInfos: disks("ssd")},
+	}
+	nodes[3].DiskInfos["ssd"].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 1, DiskType: "ssd"}}
+	nodes[1].DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 2}, {Id: 5}}
+	nodes[3].DiskInfos["nvme"].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 3, DiskType: "nvme"}}
+	nodes[4].DiskInfos["ssd"].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 5, DiskType: "ssd"}}
+	nodes[0].DiskInfos[""].VolumeInfos = []*master_pb.VolumeInformationMessage{{Id: 6}}
+
+	for _, tc := range []struct {
+		name    string
+		volumes []uint32 // of the chunks
+		nodes   string
+		want    []string // chunks per node, before and after
+		wantOut string
+		wantErr string
+	}{
+		{name: "ssd", volumes: []uint32{1, 1, 1, 1, 1, 1}, want: []string{"all 0 -> 2", "ssd1 6 -> 2", "ssd2 0 -> 2"}},
+		{name: "ssd and hdd", volumes: []uint32{1, 1, 1, 2, 2, 2}, want: []string{"all 0 -> 1", "hdd1 3 -> 1", "hdd2 0 -> 1", "all 0 -> 1", "ssd1 3 -> 1", "ssd2 0 -> 1"}},
+		{name: "a disk type on one node only", volumes: []uint32{3, 2, 2, 2}, want: []string{"all 0 -> 1", "hdd1 3 -> 1", "hdd2 0 -> 1"}, wantOut: "1 chunk(s) cannot move"},
+		{name: "a replica on another disk type", volumes: []uint32{5, 5, 5}, want: []string{"all 0 -> 1", "hdd1 0 -> 1", "hdd2 0 -> 1", "ssd2 3 -> 0"}},
+		{name: "no other node has the disk type", volumes: []uint32{3, 3}, wantErr: "need at least 2 volume nodes", wantOut: "2 chunk(s) cannot move"},
+		{name: "fewer nodes, the same for both disk types", volumes: []uint32{6, 6, 6, 1, 1}, nodes: "1", want: []string{"all 0 -> 2", "ssd1 2 -> 0"}},
+		{name: "more nodes than have the disk type", volumes: []uint32{1, 1}, nodes: "4", wantErr: "exceeds available nodes with ssd disks (3)"},
+		{name: "a volume that is gone", volumes: []uint32{1, 9}, wantErr: "volume 9 not found"},
+	} {
+		for _, mode := range []string{"primary", "replica", "round-robin"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				file := &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}}
+				for i, vid := range tc.volumes {
+					file.Chunks = append(file.Chunks, makeChunk(vid, uint64(i+1), int64(i)))
+				}
+				master := &fsckIndexMaster{topology: &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+					RackInfos: []*master_pb.RackInfo{{DataNodeInfos: nodes}},
+				}}}}
+				master.leader = startFakeDiscoveryMaster(t, master)
+				env, cancel := discoveryEnv(master.leader, 10*time.Second)
+				defer cancel()
+				env.option.FilerAddress = newFsDuTestCommandEnv(t, &mountFiler{entries: map[util.FullPath]*filer_pb.Entry{"/f": file}}).FilerAddress()
+
+				args := []string{"-path=/f", "-mode=" + mode}
+				if tc.nodes != "" {
+					args = append(args, "-nodes="+tc.nodes)
+				}
+				var out bytes.Buffer
+				err := (&commandFsDistributeChunks{}).Do(args, env, &out)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr, out.String())
+					assert.Contains(t, out.String(), tc.wantOut)
+					return
+				}
+				require.NoError(t, err)
+				var plan []string
+				for _, line := range strings.Split(out.String(), "\n") {
+					if before, _, found := strings.Cut(line, "  ("); found && strings.Contains(before, "->") {
+						plan = append(plan, strings.Join(strings.Fields(before), " "))
+					}
+				}
+				assert.Equal(t, tc.want, plan, out.String())
+				assert.Contains(t, out.String(), tc.wantOut)
+			})
+		}
+	}
 }

@@ -435,7 +435,7 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 
 	// unlock before submitting the uploading jobs
 	up.chunksLock.Unlock()
-	up.uploaders.Execute(func() {
+	upload := func() {
 		// first add to the file chunks
 		sealedChunk.chunk.SaveContent(up.saveToStorageFn)
 
@@ -460,7 +460,12 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 		up.unindexLocked(logicChunkIndex, sealedChunk)
 		sealedChunk.FreeReference(fmt.Sprintf("%s finished uploading chunk %d", up.filepath, logicChunkIndex))
 
-	})
+	}
+	if up.uploaders == nil { // no limit
+		go upload()
+	} else {
+		up.uploaders.Execute(upload)
+	}
 	up.chunksLock.Lock()
 }
 

@@ -360,6 +360,17 @@ func TestWebDavLocalContentNotDownloaded(t *testing.T) {
 	}
 }
 
+// A listing may leave out the quotes of an ETag.
+func TestSameRemoteObjectWithoutQuotes(t *testing.T) {
+	listed, stated := remoteOnlyEntry("a"), remoteOnlyEntry("a")
+	for etag, want := range map[string]bool{`"etag-1"`: true, `"etag-2"`: false} {
+		stated.RemoteEntry.RemoteETag = etag
+		if got := sameRemoteObject(listed, stated); got != want {
+			t.Errorf("%s and %s: same object %v, want %v", listed.RemoteEntry.RemoteETag, etag, got, want)
+		}
+	}
+}
+
 // Content only a remote store holds is tagged by its remote object: without
 // chunks or content every such file shared one ETag, so a sync client
 // comparing ETags missed a newer remote object.

@@ -22,6 +22,7 @@ import (
 //	                                        listing reloads from the filer.
 //	dirPaths                                rebuilt from dirStates and the primary path.
 //	wasCachedDirs, wasCachedOrder, wasCachedGen dropped: a hint for rebuilding dropped listings.
+//	lostNames, lostNamesSwept               dropped: what is noted there matters for a second.
 //	forgotten, forgottenInodes              cross when the importer retains them (-nfsExport):
 //	                                        a handle the NFS server holds resolves through them.
 //	nextInodeId                             unused: inodes are derived from the path hash and

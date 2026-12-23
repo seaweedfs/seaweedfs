@@ -19,12 +19,18 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // ErrTruncatedBody tags a source read that ended before the expected bytes
 // arrived, so callers can tell a truncated input (client abort, reverse-proxy
 // timeout) apart from a volume-server upload fault.
 var ErrTruncatedBody = errors.New("truncated request body")
+
+// ErrChunkTimedOut tags a chunk whose assigns and writes did not finish within
+// ChunkedUploadOption.ChunkTimeout.
+var ErrChunkTimedOut = errors.New("chunk upload timed out")
 
 // ChunkedUploadResult contains the result of a chunked upload
 type ChunkedUploadResult struct {
@@ -64,6 +70,15 @@ type ChunkedUploadOption struct {
 	// BodyDeadline opts every chunk write (relay and fan-out) into the body
 	// deadline; see UploadOption.BodyDeadline.
 	BodyDeadline bool
+
+	// ChunkTimeout, when set, bounds everything one chunk does after it is
+	// read: its volume assigns, its writes and their retries share this one
+	// deadline. A caller whose client waits for the answer sets it, so the
+	// waits of one chunk (an assign, a refused write, a second assign) cannot
+	// add up past what that client will wait. A chunk too large for its write
+	// to fit at the slowest rate the body deadline allows is not bounded
+	// (chunkBounded). Zero means no bound.
+	ChunkTimeout time.Duration
 }
 
 var chunkBufferPool = sync.Pool{
@@ -200,6 +215,12 @@ uploadLoop:
 				wg.Done()
 			}()
 
+			chunkCtx, cancelChunk := ctx, context.CancelFunc(func() {})
+			if chunkBounded(opt.ChunkTimeout, size) {
+				chunkCtx, cancelChunk = context.WithTimeout(ctx, opt.ChunkTimeout)
+			}
+			defer cancelChunk()
+
 			// Hash and prepare only this bounded chunk before minting its volume JWT.
 			chunkMd5 := util.Md5For(opt.Digest, buf.Bytes())
 			chunkMd5B64 := base64.StdEncoding.EncodeToString(chunkMd5[:])
@@ -218,11 +239,12 @@ uploadLoop:
 			}
 
 			// Assign volume for this chunk
-			_, assignResult, assignErr := opt.AssignFunc(ctx, 1, uint64(size))
+			_, assignResult, assignErr := opt.AssignFunc(chunkCtx, 1, uint64(size))
 			if assignErr != nil {
+				assignErr = tagChunkTimeout(fmt.Errorf("assign volume: %w", assignErr), chunkTimedOut(ctx, chunkCtx, assignErr))
 				uploadErrLock.Lock()
 				if uploadErr == nil {
-					uploadErr = fmt.Errorf("assign volume: %w", assignErr)
+					uploadErr = assignErr
 				}
 				uploadErrLock.Unlock()
 				return
@@ -246,17 +268,28 @@ uploadLoop:
 			// or link rate is not helped by being asked again while this chunk
 			// holds its buffer, and the client is told to slow down instead.
 			backpressureReassigned := false
+			// timedOut is judged on the step that failed last, as soon as it
+			// returns: set for a write or a reassign the chunk deadline cut,
+			// never for a failure a volume server answered, however close to
+			// the deadline it came back.
+			timedOut := false
 			for attempt := 1; ; attempt++ {
-				uploadResult, uploadResultErr = uploadChunk(ctx, assignResult, buf.Bytes(), prepared, jwt, chunkMd5B64, opt)
+				uploadResult, uploadResultErr = uploadChunk(chunkCtx, assignResult, buf.Bytes(), prepared, jwt, chunkMd5B64, opt)
 				if uploadResultErr == nil {
 					break
 				}
+				timedOut = chunkTimedOut(ctx, chunkCtx, uploadResultErr)
 				// The volume server commits the needle before replicating, so a
 				// failed write can still leave a copy behind. No chunk will name
 				// this fid whether we retry or give up here, and an unreferenced
 				// needle is not garbage vacuum can find, so drop it either way.
 				cleanUpChunk(chunkHolders(assignResult), assignResult.Fid, jwt, opt)
 				if attempt == chunkAssignAttempts || !ShouldReassignUpload(uploadResultErr) || objectFailed() {
+					break
+				}
+				// The chunk's time is up: a reassign could only fail with the
+				// deadline and hide what the volume server answered.
+				if ctx.Err() == nil && chunkCtx.Err() != nil {
 					break
 				}
 				if IsUploadBackpressure(uploadResultErr) {
@@ -266,8 +299,9 @@ uploadLoop:
 					backpressureReassigned = true
 				}
 				glog.V(2).Infof("re-assigning chunk at offset %d after attempt %d/%d: %v", offset, attempt, chunkAssignAttempts, uploadResultErr)
-				_, assignResult, assignErr = opt.AssignFunc(ctx, 1, uint64(size))
+				_, assignResult, assignErr = opt.AssignFunc(chunkCtx, 1, uint64(size))
 				if assignErr != nil {
+					timedOut = chunkTimedOut(ctx, chunkCtx, assignErr)
 					uploadResultErr = fmt.Errorf("reassign volume after %w: %w", uploadResultErr, assignErr)
 					break
 				}
@@ -278,9 +312,10 @@ uploadLoop:
 			}
 
 			if uploadResultErr != nil {
+				uploadResultErr = tagChunkTimeout(fmt.Errorf("upload chunk: %w", uploadResultErr), timedOut)
 				uploadErrLock.Lock()
 				if uploadErr == nil {
-					uploadErr = fmt.Errorf("upload chunk: %w", uploadResultErr)
+					uploadErr = uploadResultErr
 				}
 				uploadErrLock.Unlock()
 				return
@@ -342,6 +377,45 @@ uploadLoop:
 		TotalSize:    chunkOffset,
 		SmallContent: nil,
 	}, nil
+}
+
+// chunkBounded reports whether a chunk of size bytes runs under a
+// ChunkTimeout of timeout. A chunk whose write alone may take that long at the
+// slowest rate the body deadline allows (uploadBodyDeadline) cannot be answered
+// within it anyway, so it keeps only the bounds of its own steps, as without a
+// ChunkTimeout: a chunk-wide bound would cut such a write after a slow assign
+// even though its body deadline still allows it.
+func chunkBounded(timeout time.Duration, size int64) bool {
+	return timeout > 0 && uploadBodyDeadline(size) < timeout
+}
+
+// chunkTimedOut reports whether the chunk's own deadline ended the step that
+// failed with err: that deadline has passed, the caller's context has not
+// ended, and err is the deadline cutting the step (cutByDeadline) rather than
+// an answer that came back before it.
+func chunkTimedOut(ctx, chunkCtx context.Context, err error) bool {
+	return ctx.Err() == nil && errors.Is(chunkCtx.Err(), context.DeadlineExceeded) && cutByDeadline(err)
+}
+
+// cutByDeadline reports whether a write or an assign failed because its
+// context's deadline passed: the context's own error, or the DeadlineExceeded
+// status the assign RPC returns for it. A failure status the volume server
+// answered is that server's verdict, also when the deadline passed before it
+// was read.
+func cutByDeadline(err error) bool {
+	if answeredFailure(err) {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded
+}
+
+// tagChunkTimeout tags err with ErrChunkTimedOut when the chunk's deadline
+// ended the step that failed last.
+func tagChunkTimeout(err error, timedOut bool) error {
+	if timedOut {
+		return fmt.Errorf("%w: %w", ErrChunkTimedOut, err)
+	}
+	return err
 }
 
 // chunkAssignAttempts bounds how many volumes one chunk may be offered to
