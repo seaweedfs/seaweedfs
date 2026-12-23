@@ -1,0 +1,266 @@
+package shell
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// mountFiler keeps the entries of a remote mount by path, and answers a lookup
+// that misses without asking the remote, as -remoteLazyFetch=false does.
+type mountFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu      sync.Mutex
+	entries map[util.FullPath]*filer_pb.Entry
+	fetches []string // the misses -remoteLazyFetch would have asked the remote for
+}
+
+func (f *mountFiler) children(dir string) (children []*filer_pb.Entry) {
+	for path, entry := range f.entries {
+		if parent, _ := path.DirAndName(); parent == dir {
+			children = append(children, entry)
+		}
+	}
+	return
+}
+
+func (f *mountFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream grpc.ServerStreamingServer[filer_pb.ListEntriesResponse]) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if req.StartFromFileName != "" {
+		return nil
+	}
+	for _, entry := range f.children(string(util.NormalizePath(req.Directory))) {
+		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: entry}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *mountFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	path := util.JoinPath(req.Directory, req.Name)
+	entry, found := f.entries[path]
+	if !found {
+		if !req.SkipRemoteFetch {
+			f.fetches = append(f.fetches, string(path))
+		}
+		return nil, filer_pb.ErrNotFound
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
+}
+
+func (f *mountFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries[util.JoinPath(req.Directory, req.Entry.Name)] = req.Entry
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+func (f *mountFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries[util.JoinPath(req.Directory, req.Entry.Name)] = req.Entry
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (f *mountFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	path := util.JoinPath(req.Directory, req.Name)
+	if !req.IsRecursive && len(f.children(string(path))) > 0 {
+		return &filer_pb.DeleteEntryResponse{Error: "fail to delete non-empty folder: " + string(path)}, nil
+	}
+	delete(f.entries, path)
+	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
+func (f *mountFiler) CacheRemoteObjectToLocalCluster(_ context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entry := f.entries[util.JoinPath(req.Directory, req.Name)]
+	if len(entry.Chunks) == 0 {
+		entry.Chunks = []*filer_pb.FileChunk{{FileId: "cached " + entry.RemoteEntry.RemoteETag}}
+		entry.RemoteEntry.LastLocalSyncTsNs = 1
+	}
+	return &filer_pb.CacheRemoteObjectToLocalClusterResponse{Entry: entry}, nil
+}
+
+// see describes the entry at path: the version it mirrors, and its chunks.
+func (f *mountFiler) see(path util.FullPath) string {
+	entry, found := f.entries[path]
+	if !found {
+		return "none"
+	}
+	if entry.IsDirectory {
+		return "directory"
+	}
+	var chunks []string
+	for _, chunk := range entry.Chunks {
+		chunks = append(chunks, chunk.FileId)
+	}
+	return fmt.Sprintf("%s [%s]", entry.GetRemoteEntry().GetRemoteETag(), strings.Join(chunks, ","))
+}
+
+// objectRemote lists its objects as the object stores do: by key prefix, files
+// only, with the marker object of a directory as a key ending in a slash.
+type objectRemote struct {
+	remote_storage.RemoteStorageClient
+	etags map[string]string
+}
+
+func (r *objectRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return r, nil
+}
+
+func (r *objectRemote) HasBucket() bool { return true }
+
+func (r *objectRemote) Traverse(loc *remote_pb.RemoteStorageLocation, visit remote_storage.VisitFunc) error {
+	for key, etag := range r.etags {
+		if !strings.HasPrefix(key, loc.Path) {
+			continue
+		}
+		dir, name := util.FullPath(key).DirAndName()
+		if err := visit(dir, name, false, remoteStamp(etag)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func remoteStamp(etag string) *filer_pb.RemoteEntry {
+	return &filer_pb.RemoteEntry{StorageName: "r", RemoteETag: etag, RemoteMtime: 100, RemoteSize: 3}
+}
+
+// mountedFile is a file of the mount that mirrors the version etag, with the
+// given chunks. A local write takes away the stamp of the last sync.
+func mountedFile(etag string, chunks ...string) *filer_pb.Entry {
+	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Mtime: 100, FileSize: 3}, RemoteEntry: remoteStamp(etag)}
+	for _, fileId := range chunks {
+		entry.Chunks = append(entry.Chunks, &filer_pb.FileChunk{FileId: fileId})
+		if strings.HasPrefix(fileId, "cached") {
+			entry.RemoteEntry.LastLocalSyncTsNs = 1
+		}
+	}
+	return entry
+}
+
+func runRemoteCache(t *testing.T, local map[string]*filer_pb.Entry, remote map[string]string, dir string, deleteLocalExtra, dryRun bool) (*mountFiler, string, error) {
+	t.Helper()
+	fake := &mountFiler{entries: make(map[util.FullPath]*filer_pb.Entry)}
+	for path, entry := range local {
+		entry.Name = util.FullPath(path).Name()
+		fake.entries[util.FullPath(path)] = entry
+	}
+	conf := &remote_pb.RemoteConf{Name: t.Name(), Type: t.Name()}
+	remote_storage.RemoteStorageClientMakers[conf.Type] = &objectRemote{etags: remote}
+	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, conf.Type) })
+
+	var out strings.Builder
+	err := (&commandRemoteCache{}).doComprehensiveSync(newFsDuTestCommandEnv(t, fake), &out, "/mnt", &remote_pb.RemoteStorageLocation{Name: conf.Name, Bucket: "b", Path: "/"},
+		util.FullPath(dir), conf, true, deleteLocalExtra, 1, 0, 0, dryRun, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError)))
+	return fake, out.String(), err
+}
+
+func TestRemoteCacheSyncsAMount(t *testing.T) {
+	// remote.mount and remote.meta.sync mark the directories they create
+	directory := func() *filer_pb.Entry {
+		return &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 100}, RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r"}}
+	}
+	localOnly := mountedFile("", "written")
+	localOnly.RemoteEntry = nil
+
+	for _, tc := range []struct {
+		name         string
+		local        *filer_pb.Entry
+		remoteETag   string
+		want         string
+		wantIfDelete string
+	}{
+		{name: "cached", local: mountedFile("v1", "cached v1"), remoteETag: "v1", want: "v1 [cached v1]"},
+		{name: "not cached yet", local: mountedFile("v1"), remoteETag: "v1", want: "v1 [cached v1]"},
+		{name: "written locally, not uploaded yet", local: mountedFile("v1", "written"), remoteETag: "v1", want: "v1 [written]"},
+		{name: "changed on the remote", local: mountedFile("v1", "cached v1"), remoteETag: "v2", want: "v2 []"},
+		{name: "new on the remote", remoteETag: "v1", want: "v1 []"},
+		{name: "a local file with the name of a remote one", local: localOnly, remoteETag: "v1", want: " [written]"},
+		{name: "gone from the remote", local: mountedFile("v1", "cached v1"), want: "v1 [cached v1]", wantIfDelete: "none"},
+		{name: "a directory with the name of a remote file", local: directory(), remoteETag: "v1", want: "directory"},
+	} {
+		for _, deleteLocalExtra := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/deleteLocalExtra=%v", tc.name, deleteLocalExtra), func(t *testing.T) {
+				local := map[string]*filer_pb.Entry{
+					"/mnt/sub":       directory(),
+					"/mnt/sub/other": mountedFile("v1", "cached v1"),
+					"/mnt/empty":     directory(),
+				}
+				remote := map[string]string{"/sub/": "marker", "/sub/other": "v1", "/empty/": "marker", "/new/": "marker"}
+				if tc.local != nil {
+					local["/mnt/sub/f"] = proto.Clone(tc.local).(*filer_pb.Entry)
+				}
+				if tc.remoteETag != "" {
+					remote["/sub/f"] = tc.remoteETag
+				}
+
+				fake, output, err := runRemoteCache(t, local, remote, "/mnt", deleteLocalExtra, false)
+				require.NoError(t, err, output)
+
+				want := tc.want
+				if deleteLocalExtra && tc.wantIfDelete != "" {
+					want = tc.wantIfDelete
+				}
+				require.Equal(t, want, fake.see("/mnt/sub/f"), output)
+				require.Equal(t, "v1 [cached v1]", fake.see("/mnt/sub/other"), output)
+				require.Equal(t, "directory", fake.see("/mnt/sub"), output)
+				require.Equal(t, "directory", fake.see("/mnt/empty"), output)
+				require.Equal(t, "none", fake.see("/mnt/new"), output)
+			})
+		}
+	}
+}
+
+// The directory next to the one given has a name that starts with its name.
+func TestRemoteCacheStaysInTheDirectory(t *testing.T) {
+	for _, deleteLocalExtra := range []bool{true, false} {
+		for _, dir := range []string{"/mnt/sub", "/mnt/sub/"} {
+			fake, output, err := runRemoteCache(t, map[string]*filer_pb.Entry{
+				"/mnt/sub/f":  mountedFile("v1"),
+				"/mnt/sub2/f": mountedFile("v1", "written"),
+			}, map[string]string{"/sub/f": "v1", "/sub2/f": "v2"}, dir, deleteLocalExtra, false)
+			require.NoError(t, err, output)
+			require.Equal(t, "v1 [cached v1]", fake.see("/mnt/sub/f"), output)
+			require.Equal(t, "v1 [written]", fake.see("/mnt/sub2/f"), output)
+		}
+	}
+}
+
+// A lookup that misses makes the filer import the file from the remote, which is
+// a change a dry run must not cause.
+func TestRemoteCacheDryRunChangesNothing(t *testing.T) {
+	for _, deleteLocalExtra := range []bool{true, false} {
+		fake, output, err := runRemoteCache(t, map[string]*filer_pb.Entry{
+			"/mnt/changed": mountedFile("v1", "cached v1"),
+			"/mnt/gone":    mountedFile("v1", "cached v1"),
+		}, map[string]string{"/changed": "v2", "/new": "v1"}, "/mnt", deleteLocalExtra, true)
+		require.NoError(t, err, output)
+		require.Contains(t, output, "/mnt/new")
+		require.Equal(t, "v1 [cached v1]", fake.see("/mnt/changed"), output)
+		require.Equal(t, "v1 [cached v1]", fake.see("/mnt/gone"), output)
+		require.Equal(t, "none", fake.see("/mnt/new"), output)
+		require.Empty(t, fake.fetches, output)
+	}
+}
