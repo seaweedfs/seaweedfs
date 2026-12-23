@@ -138,6 +138,17 @@ func TestUpdateEntryInvalidatesStaleSyncStamp(t *testing.T) {
 		assert.Zero(t, syncStamp(f))
 	})
 
+	t.Run("local inline content change clears stamp", func(t *testing.T) {
+		f := newTestFiler(t, newStubFilerStore(), NewFilerRemoteStorage())
+		cached := remoteCachedEntry(path, synced, mtime, 1)
+		cached.Chunks, cached.Content = nil, []byte("cached")
+		require.NoError(t, f.CreateEntry(context.Background(), cached, nil, false, false, nil, false, 255))
+		update := remoteCachedEntry(path, synced, mtime, 1)
+		update.Chunks, update.Content = nil, []byte("local!")
+		require.NoError(t, f.CreateEntry(context.Background(), update, nil, false, false, nil, false, 255))
+		assert.Zero(t, syncStamp(f))
+	})
+
 	t.Run("metadata-only update keeps stamp", func(t *testing.T) {
 		f := newFiler()
 		update := remoteCachedEntry(path, synced, mtime, 1)

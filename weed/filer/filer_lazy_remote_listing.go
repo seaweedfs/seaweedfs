@@ -134,7 +134,7 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 			if existingEntry != nil {
 				var staleCopy *Entry
 				if !isDirectory && remoteEntry != nil {
-					if hasLocalChangeToSync(existingEntry) {
+					if HasLocalChangeToSync(existingEntry) {
 						return nil
 					}
 					if SameRemoteObject(existingEntry.Remote, remoteEntry) {
@@ -277,12 +277,17 @@ func (f *Filer) updateDirectoryListingSyncedAt(ctx context.Context, p util.FullP
 	f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
 }
 
-// hasLocalChangeToSync reports a remote-backed file holding a local write,
+// HasLocalChangeToSync reports a remote-backed file holding a local write,
 // or a truncate, that filer.remote.sync has not uploaded yet.
-func hasLocalChangeToSync(entry *Entry) bool {
+func HasLocalChangeToSync(entry *Entry) bool {
 	if len(entry.GetChunks()) == 0 && len(entry.Content) == 0 {
 		return entry.FileSize != uint64(entry.Remote.RemoteSize)
 	}
 	syncedTsNs := entry.Remote.LastLocalSyncTsNs
-	return syncedTsNs <= 0 || syncedTsNs < entry.Mtime.UnixNano()
+	if syncedTsNs <= 0 {
+		return true
+	}
+	// A cached copy has the whole-second mtime of the remote, whose clock can
+	// be ahead; a local write keeps its nanoseconds.
+	return syncedTsNs < entry.Mtime.UnixNano() && !entry.Mtime.Equal(time.Unix(entry.Remote.RemoteMtime, 0))
 }

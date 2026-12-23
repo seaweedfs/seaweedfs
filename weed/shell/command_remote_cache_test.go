@@ -5,12 +5,17 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/stretchr/testify/require"
@@ -28,9 +33,10 @@ type mountFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	mu      sync.Mutex
 	entries map[util.FullPath]*filer_pb.Entry
+	remote  *objectRemote
 	fetches []string // the misses -remoteLazyFetch would have asked the remote for
 	lists   []string
-	refused []string // the names of files whose create and update fail
+	refused []string // the names of files whose create, update and delete fail
 }
 
 func (f *mountFiler) children(dir string) (children []*filer_pb.Entry) {
@@ -77,7 +83,11 @@ func (f *mountFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryReq
 	if slices.Contains(f.refused, req.Entry.Name) {
 		return nil, errors.New("read-only store")
 	}
-	f.entries[util.JoinPath(req.Directory, req.Entry.Name)] = req.Entry
+	path := util.JoinPath(req.Directory, req.Entry.Name)
+	if f.entries[path] != nil && req.OExcl {
+		return &filer_pb.CreateEntryResponse{Error: "exists", ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
+	}
+	f.entries[path] = req.Entry
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
@@ -87,19 +97,38 @@ func (f *mountFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryReq
 	if slices.Contains(f.refused, req.Entry.Name) {
 		return nil, errors.New("read-only store")
 	}
-	f.entries[util.JoinPath(req.Directory, req.Entry.Name)] = req.Entry
+	path := util.JoinPath(req.Directory, req.Entry.Name)
+	for _, clause := range req.GetCondition().GetClauses() {
+		if !proto.Equal(clause.ExpectedEntry, f.entries[path]) {
+			return nil, status.Error(codes.FailedPrecondition, "precondition failed")
+		}
+	}
+	f.entries[path] = req.Entry
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
-func (f *mountFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+// ObjectTransaction deletes an entry on which the condition holds.
+func (f *mountFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	path := util.JoinPath(req.Directory, req.Name)
-	if !req.IsRecursive && len(f.children(string(path))) > 0 {
-		return &filer_pb.DeleteEntryResponse{Error: "fail to delete non-empty folder: " + string(path)}, nil
+	deletion := req.Mutations[0]
+	path := util.JoinPath(deletion.Directory, deletion.Name)
+	for _, clause := range req.GetCondition().GetClauses() {
+		if !proto.Equal(clause.ExpectedEntry, f.entries[path]) {
+			return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
+	}
+	if slices.Contains(f.refused, deletion.Name) {
+		return &filer_pb.ObjectTransactionResponse{Error: "mutation 0: read-only store"}, nil
+	}
+	if !deletion.IsRecursive && len(f.children(string(path))) > 0 {
+		return &filer_pb.ObjectTransactionResponse{Error: "mutation 0: fail to delete non-empty folder: " + string(path)}, nil
 	}
 	delete(f.entries, path)
-	return &filer_pb.DeleteEntryResponse{}, nil
+	if !deletion.KeepRemoteObject {
+		delete(f.remote.etags, strings.TrimPrefix(string(path), "/mnt"))
+	}
+	return &filer_pb.ObjectTransactionResponse{}, nil
 }
 
 func (f *mountFiler) CacheRemoteObjectToLocalCluster(_ context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
@@ -136,6 +165,8 @@ type objectRemote struct {
 	remote_storage.RemoteStorageClient
 	etags   map[string]string
 	statErr error
+	// what happens before a listing, and between its read and the visits
+	beforeListing, duringListing func()
 }
 
 func (r *objectRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
@@ -155,7 +186,14 @@ func (r *objectRemote) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb
 }
 
 func (r *objectRemote) Traverse(loc *remote_pb.RemoteStorageLocation, visit remote_storage.VisitFunc) error {
-	for key, etag := range r.etags {
+	if r.beforeListing != nil {
+		r.beforeListing()
+	}
+	listed := maps.Clone(r.etags)
+	if r.duringListing != nil {
+		r.duringListing()
+	}
+	for key, etag := range listed {
 		if !strings.HasPrefix(key, loc.Path) {
 			continue
 		}
@@ -165,6 +203,11 @@ func (r *objectRemote) Traverse(loc *remote_pb.RemoteStorageLocation, visit remo
 		}
 	}
 	return nil
+}
+
+// ListDirectory serves a bucket without directories.
+func (r *objectRemote) ListDirectory(_ context.Context, loc *remote_pb.RemoteStorageLocation, visit remote_storage.VisitFunc) error {
+	return r.Traverse(loc, visit)
 }
 
 func remoteStamp(etag string) *filer_pb.RemoteEntry {
@@ -184,20 +227,43 @@ func mountedFile(etag string, chunks ...string) *filer_pb.Entry {
 	return entry
 }
 
+var mountFilers atomic.Int64
+
+func newMountFiler(t *testing.T, local map[string]*filer_pb.Entry, remote map[string]string) (*mountFiler, *remote_pb.RemoteConf, *remote_pb.RemoteStorageLocation) {
+	t.Helper()
+	fake := &mountFiler{entries: make(map[util.FullPath]*filer_pb.Entry), remote: &objectRemote{etags: remote}}
+	for path, entry := range local {
+		fake.write(path, entry)
+	}
+	// clients are cached by their configuration, so each run of a test needs its own
+	conf := &remote_pb.RemoteConf{Name: fmt.Sprintf("%s-%d", t.Name(), mountFilers.Add(1)), Type: t.Name()}
+	remote_storage.RemoteStorageClientMakers[conf.Type] = fake.remote
+	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, conf.Type) })
+	return fake, conf, &remote_pb.RemoteStorageLocation{Name: conf.Name, Bucket: "b", Path: "/"}
+}
+
+// write puts the entry at path, or nothing if it is nil.
+func (f *mountFiler) write(path string, entry *filer_pb.Entry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if entry == nil {
+		delete(f.entries, util.FullPath(path))
+		return
+	}
+	entry.Name = util.FullPath(path).Name()
+	f.entries[util.FullPath(path)] = entry
+}
+
+func syncRemoteCache(env *CommandEnv, out io.Writer, loc *remote_pb.RemoteStorageLocation, dir string, conf *remote_pb.RemoteConf, deleteLocalExtra, dryRun bool) error {
+	return (&commandRemoteCache{}).doComprehensiveSync(env, out, "/mnt", loc, util.FullPath(dir), conf, true, deleteLocalExtra, 1, 0, 0, dryRun, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError)))
+}
+
 func runRemoteCache(t *testing.T, local map[string]*filer_pb.Entry, remote map[string]string, dir string, deleteLocalExtra, dryRun bool, refused ...string) (*mountFiler, string, error) {
 	t.Helper()
-	fake := &mountFiler{entries: make(map[util.FullPath]*filer_pb.Entry), refused: refused}
-	for path, entry := range local {
-		entry.Name = util.FullPath(path).Name()
-		fake.entries[util.FullPath(path)] = entry
-	}
-	conf := &remote_pb.RemoteConf{Name: t.Name(), Type: t.Name()}
-	remote_storage.RemoteStorageClientMakers[conf.Type] = &objectRemote{etags: remote}
-	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, conf.Type) })
-
+	fake, conf, loc := newMountFiler(t, local, remote)
+	fake.refused = refused
 	var out strings.Builder
-	err := (&commandRemoteCache{}).doComprehensiveSync(newFsDuTestCommandEnv(t, fake), &out, "/mnt", &remote_pb.RemoteStorageLocation{Name: conf.Name, Bucket: "b", Path: "/"},
-		util.FullPath(dir), conf, true, deleteLocalExtra, 1, 0, 0, dryRun, newFileFilter(flag.NewFlagSet("remote.cache", flag.ContinueOnError)))
+	err := syncRemoteCache(newFsDuTestCommandEnv(t, fake), &out, loc, dir, conf, deleteLocalExtra, dryRun)
 	return fake, out.String(), err
 }
 
@@ -449,5 +515,140 @@ func TestRemoteCacheDryRunChangesNothing(t *testing.T) {
 		require.Equal(t, "v1 [cached v1]", fake.see("/mnt/gone"), output)
 		require.Equal(t, "none", fake.see("/mnt/new"), output)
 		require.Empty(t, fake.fetches, output)
+	}
+}
+
+// mountSyncs are the commands that bring a mount in line with its remote.
+var mountSyncs = map[string]func(env *CommandEnv, out io.Writer, loc *remote_pb.RemoteStorageLocation, conf *remote_pb.RemoteConf, deleteGone bool) error{
+	"remote.cache": func(env *CommandEnv, out io.Writer, loc *remote_pb.RemoteStorageLocation, conf *remote_pb.RemoteConf, deleteGone bool) error {
+		return syncRemoteCache(env, out, loc, "/mnt", conf, deleteGone, false)
+	},
+	"remote.meta.sync": func(env *CommandEnv, out io.Writer, loc *remote_pb.RemoteStorageLocation, conf *remote_pb.RemoteConf, deleteGone bool) error {
+		return pullMetadata(env, out, "/mnt", loc, "/mnt", conf, deleteGone, false)
+	},
+}
+
+// What is written to the mount and uploaded, or deleted in both places, while a
+// command lists the remote is newer than that listing.
+func TestSyncKeepsWhatIsUploadedMeanwhile(t *testing.T) {
+	for command, run := range mountSyncs {
+		for _, deleteGone := range []bool{true, false} {
+			for _, listed := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/delete=%v/uploads in the listing=%v", command, deleteGone, listed), func(t *testing.T) {
+					fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{
+						"/mnt/changed":   mountedFile("v1", "cached v1"),
+						"/mnt/rewritten": mountedFile("v1", "cached v1"),
+						"/mnt/deleted":   mountedFile("v1", "cached v1"),
+					}, map[string]string{"/changed": "v1", "/deleted": "v2"})
+					meanwhile := func() {
+						for _, name := range []string{"/new", "/changed", "/rewritten"} {
+							uploaded := mountedFile("v2", "written")
+							uploaded.Attributes.Mtime = 200
+							uploaded.RemoteEntry.LastLocalSyncTsNs = 201e9
+							fake.write("/mnt"+name, uploaded)
+							fake.remote.etags[name] = "v2"
+						}
+						fake.write("/mnt/deleted", nil)
+						delete(fake.remote.etags, "/deleted")
+					}
+					if listed {
+						fake.remote.beforeListing = meanwhile
+					} else {
+						fake.remote.duringListing = meanwhile
+					}
+
+					var out strings.Builder
+					require.NoError(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf, deleteGone), out.String())
+
+					require.Equal(t, "v2 [written]", fake.see("/mnt/new"), out.String())
+					require.Equal(t, "v2 [written]", fake.see("/mnt/changed"), out.String())
+					require.Equal(t, "v2 [written]", fake.see("/mnt/rewritten"), out.String())
+					require.Equal(t, "none", fake.see("/mnt/deleted"), out.String())
+					require.Equal(t, map[string]string{"/new": "v2", "/changed": "v2", "/rewritten": "v2"}, fake.remote.etags, out.String())
+				})
+			}
+		}
+	}
+}
+
+// A file goes from the mount because the listing of the remote has none. What
+// another client puts there since is not deleted along with it.
+func TestSyncKeepsWhatIsPutOnTheRemoteMeanwhile(t *testing.T) {
+	for command, run := range mountSyncs {
+		t.Run(command, func(t *testing.T) {
+			fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{"/mnt/f": mountedFile("v1", "cached v1")}, map[string]string{})
+			fake.remote.duringListing = func() { fake.remote.etags["/f"] = "v2" }
+			var out strings.Builder
+			require.NoError(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf, true), out.String())
+			require.Equal(t, "none", fake.see("/mnt/f"), out.String())
+			require.Equal(t, map[string]string{"/f": "v2"}, fake.remote.etags, out.String())
+		})
+	}
+}
+
+// A file that is moved to the place of a listed entry keeps its mtime, so it can
+// be the older of the two. It is not deleted in the place of the other.
+func TestSyncKeepsAnOlderFileThatIsMovedThereMeanwhile(t *testing.T) {
+	for command, run := range mountSyncs {
+		t.Run(command, func(t *testing.T) {
+			fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{
+				"/mnt/f": mountedFile("v1", "cached v1"),
+				"/mnt/d": {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 100}, RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r"}},
+			}, map[string]string{})
+			fake.remote.duringListing = func() {
+				for _, path := range []string{"/mnt/f", "/mnt/d"} {
+					moved := mountedFile("", "written")
+					moved.RemoteEntry, moved.Attributes.Mtime = nil, 50
+					fake.write(path, moved)
+				}
+			}
+			var out strings.Builder
+			require.NoError(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf, true), out.String())
+			require.Equal(t, " [written]", fake.see("/mnt/f"), out.String())
+			require.Equal(t, " [written]", fake.see("/mnt/d"), out.String())
+			require.Contains(t, out.String(), "changed since", out.String())
+		})
+	}
+}
+
+func TestSyncReportsAFileThatIsNotDeleted(t *testing.T) {
+	for command, run := range mountSyncs {
+		t.Run(command, func(t *testing.T) {
+			fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{"/mnt/f": mountedFile("v1", "cached v1")}, map[string]string{})
+			fake.refused = []string{"f"}
+			var out strings.Builder
+			require.ErrorContains(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf, true), "delete /mnt/f: mutation 0: read-only store", out.String())
+			require.Equal(t, "v1 [cached v1]", fake.see("/mnt/f"), out.String())
+		})
+	}
+}
+
+// A local write that is not uploaded yet is nowhere else: neither a newer object
+// on the remote nor a missing one replaces it.
+func TestSyncKeepsWhatIsNotUploadedYet(t *testing.T) {
+	writtenAgain := mountedFile("v1", "cached v1", "written")
+	writtenAgain.Attributes.Mtime = 200
+	cut := mountedFile("v1")
+	cut.Attributes.FileSize, cut.Attributes.Mtime = 0, 200
+	cut.MarkRemoteCut()
+
+	for command, run := range mountSyncs {
+		for name, tc := range map[string]struct {
+			local *filer_pb.Entry
+			want  string
+		}{
+			"written or renamed":     {mountedFile("v1", "written"), "v1 [written]"},
+			"written since the sync": {writtenAgain, "v1 [cached v1,written]"},
+			"cut":                    {cut, "v1 []"},
+		} {
+			for _, remote := range []map[string]string{{"/f": "v2"}, {}} {
+				t.Run(fmt.Sprintf("%s/%s/remote=%v", command, name, remote), func(t *testing.T) {
+					fake, conf, loc := newMountFiler(t, map[string]*filer_pb.Entry{"/mnt/f": proto.Clone(tc.local).(*filer_pb.Entry)}, remote)
+					var out strings.Builder
+					require.NoError(t, run(newFsDuTestCommandEnv(t, fake), &out, loc, conf, true), out.String())
+					require.Equal(t, tc.want, fake.see("/mnt/f"), out.String())
+				})
+			}
+		}
 	}
 }

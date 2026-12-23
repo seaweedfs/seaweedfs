@@ -1924,6 +1924,13 @@ func TestMaybeLazyListFromRemote_KeepsPendingLocalChanges(t *testing.T) {
 	syncedInline.FileSize = 6
 	hardLinked := cachedRemoteEntry([]*filer_pb.FileChunk{{FileId: "1,abc123", Size: 100}}, time.Unix(1700000050, 0).UnixNano())
 	hardLinked.HardLinkId = HardLinkId("link-1")
+	writtenSinceSync := cachedRemoteEntry([]*filer_pb.FileChunk{{FileId: "1,abc123", Size: 100}}, time.Unix(1700000050, 0).UnixNano())
+	writtenSinceSync.Mtime = time.Unix(1700000060, 0)
+	cachedBeforeItsMtime := cachedRemoteEntry([]*filer_pb.FileChunk{{FileId: "1,abc123", Size: 100}}, time.Unix(1699999990, 0).UnixNano())
+	rewrittenInRemoteSecond := cachedRemoteEntry(nil, time.Unix(1700000000, 1e8).UnixNano())
+	rewrittenInRemoteSecond.Content = []byte("inline")
+	rewrittenInRemoteSecond.FileSize = 6
+	rewrittenInRemoteSecond.Mtime = time.Unix(1700000000, 6e8)
 
 	for name, tc := range map[string]struct {
 		listed   *filer_pb.RemoteEntry
@@ -1935,6 +1942,9 @@ func TestMaybeLazyListFromRemote_KeepsPendingLocalChanges(t *testing.T) {
 		"unsynced write, encoding known": {sameWithEncoding, unsyncedWrite, 30, "old-etag"},
 		"synced inline, remote changed":  {changed, syncedInline, 200, "new-etag"},
 		"hard-linked cache":              {changed, hardLinked, 100, "old-etag"},
+		"written since the sync":         {changed, writtenSinceSync, 100, "old-etag"},
+		"remote's clock ahead of ours":   {changed, cachedBeforeItsMtime, 200, "new-etag"},
+		"rewritten in the remote second": {changed, rewrittenInRemoteSecond, 6, "old-etag"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, store, _ := newListMergeFiler(t, "stub_lazy_list_pending_"+strings.ReplaceAll(name, " ", "_"), tc.listed, tc.existing)

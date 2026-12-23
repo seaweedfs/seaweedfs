@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1176,7 +1177,7 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 		// Replicated updates carry the writer's authoritative stamp.
 		if !isFromOtherCluster && oldEntry.Remote != nil && entry.Remote != nil &&
 			oldEntry.Remote.LastLocalSyncTsNs == entry.Remote.LastLocalSyncTsNs &&
-			!chunksEqual(oldEntry.Chunks, entry.Chunks) {
+			(!chunksEqual(oldEntry.Chunks, entry.Chunks) || !bytes.Equal(oldEntry.Content, entry.Content)) {
 			entry.Remote = proto.Clone(entry.Remote).(*filer_pb.RemoteEntry)
 			entry.Remote.LastLocalSyncTsNs = 0
 		}
