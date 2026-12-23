@@ -101,9 +101,10 @@ func (r *lostNameRun) open(pid uint32, flags int, want fuse.Status) FileHandleId
 	return FileHandleId(out.Fh)
 }
 
+// truncate cuts the file to nothing and sets its mtime, as the kernel's does.
 func (r *lostNameRun) truncate(pid uint32, fh FileHandleId, want fuse.Status) {
 	r.Helper()
-	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: r.header(pid), Valid: fuse.FATTR_SIZE}}
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: r.header(pid), Valid: fuse.FATTR_SIZE | fuse.FATTR_MTIME, Mtime: 1}}
 	if fh != 0 {
 		in.Valid |= fuse.FATTR_FH
 		in.Fh = uint64(fh)
@@ -231,7 +232,7 @@ func TestTruncateOfANameTheFilerGaveAway(t *testing.T) {
 // The event reaches the handle after it was cut and before the cut is stored.
 // A write or a chmod that comes in meanwhile keeps the cut with it.
 func TestPeerRenameBetweenATruncateAndItsFlush(t *testing.T) {
-	for _, change := range []string{"", "write", "chmod"} {
+	for _, change := range []string{"", "write", "chmod", "touch"} {
 		written := change != ""
 		r := newLostNameRun(t)
 		fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
@@ -250,9 +251,16 @@ func TestPeerRenameBetweenATruncateAndItsFlush(t *testing.T) {
 		switch change {
 		case "write":
 			fh.pageWrites.Add(1)
-		case "chmod":
-			lock := r.wfs.fhLockTable.AcquireLock("chmod", fh.fh, util.ExclusiveLock)
-			fh.pendingAttrs |= fuse.FATTR_MODE
+		case "chmod", "touch":
+			bit := uint32(fuse.FATTR_MODE)
+			if change == "touch" {
+				bit = fuse.FATTR_MTIME // the truncate set it too
+			}
+			lock := r.wfs.fhLockTable.AcquireLock(change, fh.fh, util.ExclusiveLock)
+			fh.entryLock.Lock()
+			fh.pendingAttrs |= bit
+			fh.attrChanges++
+			fh.entryLock.Unlock()
 			r.wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 		}
 		deliverPeerDelete(t, r.wfs, event)

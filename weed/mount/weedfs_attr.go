@@ -341,6 +341,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	if fh != nil {
 		fh.pendingAttrs |= input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME)
+		fh.attrChanges++
 		if entry.GetAttributes().GetFileMode() != modeBefore {
 			// a chown that cleared the set-id bits
 			fh.pendingAttrs |= fuse.FATTR_MODE
@@ -352,7 +353,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				quotaCut.writes, quotaCut.size = fh.pageWrites.Load(), size
 			}
 		}
-		cut.attrs = fh.pendingAttrs
+		cut.attrs = fh.attrChanges
 		return fuse.OK
 	}
 	// A directory removed while open: an entry with a name and no handle was
