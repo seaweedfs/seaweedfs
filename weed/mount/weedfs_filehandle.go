@@ -118,6 +118,13 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			// install only state that provably improves on what it holds.
 			fileHandle.installAckedEntry(entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature)
 		}
+		// A peer's rename may have taken the name off the inode since it was
+		// read, when a handle at the new name keeps the file: the kernel looks
+		// the name up again.
+		if _, pathStatus = wfs.inodeToPath.GetPath(inode); pathStatus != fuse.OK {
+			wfs.ReleaseHandle(openFh)
+			return nil, 0, wfs.pathlessInodeStatus(inode, pathStatus)
+		}
 		break
 	}
 

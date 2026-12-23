@@ -1359,10 +1359,15 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		if wfs.ownEvent(invalidation) {
 			fileInode = invalidation.FileInode()
 		}
-		// A handle at the target already holds the hard-linked file the
-		// rename moved: a flush or an open here moved it off the source name
-		// before this event, and a lookup may have put another file there.
-		if !wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) && !wfs.laterFileAt(invalidation) {
+		if wfs.holdsFileAt(invalidation.RenamedTo, invalidation) {
+			// The new name was opened here since the rename, once the filer or
+			// the cache had the file there, under the inode the name had. It
+			// keeps it, and the vacated name no longer leads to the inode it had.
+			detached = !wfs.laterFileAt(invalidation) && wfs.dropVacatedName(invalidation, fileInode)
+		} else if !wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) && !wfs.laterFileAt(invalidation) {
+			// A handle at the target already holds the hard-linked file the
+			// rename moved: a flush or an open here moved it off the source name
+			// before this event, and a lookup may have put another file there.
 			_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo, fileInode)
 		}
 	} else if !handled && len(invalidation.LiveHardLinkId) > 0 {
@@ -1395,7 +1400,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// the old content back over what took the name. Marked from here, holding
 	// no other handle's lock.
 	if replacedInode != 0 {
-		wfs.markHandleReplaced(replacedInode)
+		wfs.markHandleReplaced(replacedInode, invalidation)
 	}
 	// The kernel still resolves the name to the inode whose handle just lost
 	// it, for as long as it trusts its lookup. With that lookup dropped, a
@@ -1505,6 +1510,28 @@ func (wfs *WFS) ownEvent(invalidation meta_cache.EntryInvalidation) bool {
 	return slices.Contains(invalidation.Signatures, wfs.signature)
 }
 
+// followRename moves an open handle to the name its file was renamed to.
+// Called with the handle's lock and entryLock held.
+func (wfs *WFS) followRename(fh *FileHandle, to util.FullPath, tsNs int64) {
+	fh.followedRename = followedRename{to: to, tsNs: tsNs}
+	fh.RememberPath(to)
+	// The inode moved with the same contents. Keep If-Match pinned
+	// to the original revision while following its new name.
+	if stage := fh.sseStage; stage != nil && stage.partial != nil {
+		stage.partial.path = string(to)
+	}
+	if _, newName := to.DirAndName(); newName != "" {
+		fh.UpdateEntry(func(entry *filer_pb.Entry) {
+			if entry != nil {
+				entry.Name = newName
+			}
+		})
+	}
+	// A read-only handle never reaches SetEntry, AddChunks, or truncate
+	// again, so its token refreshes must look up the new name.
+	wfs.readAuth.TrackHandle(to, fh)
+}
+
 // invalidateOpenFileHandle applies one event to the handle that has the entry
 // open, reporting whether it found one: a handle owns its inode's rename
 // bookkeeping, and the caller moves the table only for inodes without one. Any
@@ -1571,26 +1598,10 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	if invalidation.RenamedTo != "" {
 		if sourceInode, replaced := wfs.inodeToPath.MovePath(filePath, invalidation.RenamedTo, inode); sourceInode != 0 {
 			moved = true
-			fh.followedRename = followedRename{to: invalidation.RenamedTo, tsNs: eventTsNs}
 			if replaced != inode {
 				replacedInode = replaced
 			}
-			fh.RememberPath(invalidation.RenamedTo)
-			// The inode moved with the same contents. Keep If-Match pinned
-			// to the original revision while following its new name.
-			if stage := fh.sseStage; stage != nil && stage.partial != nil {
-				stage.partial.path = string(invalidation.RenamedTo)
-			}
-			if _, newName := invalidation.RenamedTo.DirAndName(); newName != "" {
-				fh.UpdateEntry(func(entry *filer_pb.Entry) {
-					if entry != nil {
-						entry.Name = newName
-					}
-				})
-			}
-			// A read-only handle never reaches SetEntry, AddChunks, or truncate
-			// again, so its token refreshes must look up the new name.
-			wfs.readAuth.TrackHandle(invalidation.RenamedTo, fh)
+			wfs.followRename(fh, invalidation.RenamedTo, eventTsNs)
 		}
 	}
 
@@ -1933,15 +1944,12 @@ func (wfs *WFS) removeAliasOfHardLink(path util.FullPath, hardLinkId []byte, che
 // holdsHardLinkAt reports whether the inode at path has an open handle on the
 // hard-linked file hardLinkId names.
 func (wfs *WFS) holdsHardLinkAt(path util.FullPath, hardLinkId []byte) bool {
-	if len(hardLinkId) == 0 {
-		return false
-	}
 	inode, found := wfs.inodeToPath.GetInode(path)
 	if !found {
 		return false
 	}
 	fh, open := wfs.fhMap.FindFileHandle(inode)
-	return open && bytes.Equal(fh.baseEntry.Load().GetHardLinkId(), hardLinkId)
+	return open && fh.holdsHardLink(hardLinkId)
 }
 
 // laterFileAt reports whether the inode at the event's path is that of a file
