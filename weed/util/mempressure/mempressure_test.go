@@ -107,6 +107,9 @@ func TestNoLimitOnNamesTheCgroupAndTheParentCase(t *testing.T) {
 }
 
 func TestMonitorRefusesAtTheMarkAndAdmitsTenPointsLower(t *testing.T) {
+	gauge := testutil.ToFloat64(stats.MemoryPressureRefusing)
+	stats.MemoryPressureRefusing.Set(0)
+	t.Cleanup(func() { stats.MemoryPressureRefusing.Set(gauge) })
 	var used uint64
 	var readErr error
 	m, err := NewMonitor(80, func() (Usage, error) { return Usage{Used: used, Limit: 1000}, readErr })
@@ -229,6 +232,28 @@ func TestMonitorAdmitsGraduallyAfterARefusal(t *testing.T) {
 	}
 	if n := sample(500); n != 2*rampLast {
 		t.Fatalf("%d requests admitted after the ramp, want all", n)
+	}
+}
+
+// The sample that starts a refusal must not let more in first, least of all
+// everything at the last step.
+func TestMonitorDoesNotAdvanceTheRampAtTheMark(t *testing.T) {
+	var used uint64
+	m, err := NewMonitor(80, func() (Usage, error) { return Usage{Used: used, Limit: 1000}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, used = range []uint64{850, 690} {
+		m.Sample()
+	}
+	for m.rampSize < rampLast {
+		m.Sample()
+	}
+	m.rampLeft.Store(0)
+	used = 850
+	m.Sample()
+	if !m.ramping.Load() || m.rampLeft.Load() != 0 {
+		t.Fatalf("the sample at the mark moved the ramp on: ramping = %v, %d left", m.ramping.Load(), m.rampLeft.Load())
 	}
 }
 

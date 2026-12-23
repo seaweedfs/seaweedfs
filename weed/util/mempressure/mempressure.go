@@ -137,7 +137,6 @@ func (m *Monitor) Sample() {
 			u = again
 		}
 	}
-	m.advanceRamp()
 	stats.MemoryPressureUsedBytes.Set(float64(u.Used))
 	stats.MemoryPressureLimitBytes.Set(float64(u.Limit))
 	switch {
@@ -146,13 +145,13 @@ func (m *Monitor) Sample() {
 			stats.MemoryPressureRefusing.Set(1)
 			glog.Warningf("memory pressure: %d of %d MiB in use (>= %d%%); refusing new data requests", u.Used>>20, u.Limit>>20, m.refuseAt)
 		}
+	case !m.refusing.Load():
+		m.advanceRamp()
 	case u.Used*100 < u.Limit*m.admitAt:
-		if m.refusing.Load() {
-			m.startRamp()
-			m.refusing.Store(false)
-			stats.MemoryPressureRefusing.Set(0)
-			glog.Infof("memory pressure: %d of %d MiB in use (< %d%%); admitting data requests again", u.Used>>20, u.Limit>>20, m.admitAt)
-		}
+		m.startRamp()
+		m.refusing.Store(false)
+		stats.MemoryPressureRefusing.Set(0)
+		glog.Infof("memory pressure: %d of %d MiB in use (< %d%%); admitting data requests again", u.Used>>20, u.Limit>>20, m.admitAt)
 	}
 }
 
@@ -163,9 +162,10 @@ func (m *Monitor) startRamp() {
 	m.ramping.Store(true)
 }
 
-// advanceRamp is called at every sample, before it is judged.
+// advanceRamp is called at every sample below the mark: one at the mark must
+// not let more in just before it refuses.
 func (m *Monitor) advanceRamp() {
-	if !m.ramping.Load() || m.refusing.Load() {
+	if !m.ramping.Load() {
 		return
 	}
 	if m.rampSize *= 2; m.rampSize > rampLast {
