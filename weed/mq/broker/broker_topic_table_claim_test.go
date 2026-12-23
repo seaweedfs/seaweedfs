@@ -1,9 +1,13 @@
 package broker
 
 import (
+	"bytes"
 	"maps"
 	"path"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
@@ -158,5 +162,142 @@ func TestTopicTableChangeAfterTheClaimIsLifted(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// failMove moves a topic off table events onto one that cannot be created, so
+// the configure fails with events marked as left. marked runs once events is
+// marked, and unmarking each time the configure then reads its record.
+func failMove(t *testing.T, b *MessageQueueBroker, tables *testTables, marked, unmarking func()) {
+	t.Helper()
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
+		t.Fatal(err)
+	}
+	other := testTopicTable(t, "other")
+	other.Namespace = "missing"
+	var once sync.Once
+	var failing atomic.Bool
+	tables.filer.OnLookup = func(_, name string) {
+		if name == "missing" && tables.leftMark("events") != nil {
+			once.Do(func() {
+				marked()
+				failing.Store(true)
+			})
+		}
+		if name == "events" && failing.Load() {
+			unmarking()
+		}
+	}
+	_, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: other})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("configure: %v, want FailedPrecondition", err)
+	}
+	if !failing.Load() {
+		t.Fatal("precondition: the configure did not mark the table")
+	}
+}
+
+// A configure that fails after it marked the table its topic was leaving
+// waits for a rename that claimed the table since, then takes the mark off:
+// the topic stays on the table, and the mark would keep its copier away.
+func TestFailedTopicTableChangeWaitsForARename(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		backsOut bool
+	}{{"rename backs out", true}, {"rename goes through", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, b := newBalancer(t, "127.0.0.1:18888")
+			tables := withTableBucket(t, b)
+			configure := func(name string) error {
+				_, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, name)})
+				return err
+			}
+
+			claimed, refused, renamed := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			var claimOnce, refuseOnce sync.Once
+			release := func() { refuseOnce.Do(func() { close(refused) }) }
+			tables.filer.OnUpdate = func(_, name string) {
+				if name == "renamed" && tables.claim("events") == "rename" {
+					claimOnce.Do(func() {
+						if tc.backsOut {
+							tables.filer.Put(topicTableRecords, "renamed", tables.attributes("events"))
+						}
+						close(claimed)
+						<-refused
+					})
+				}
+			}
+			var reads atomic.Int32
+			failMove(t, b, tables, func() {
+				go func() {
+					renamed <- tables.admin.Execute(t.Context(), tables.client, "RenameTable", &s3tables.RenameTableRequest{TableBucketARN: testTableBucketARN(t),
+						SourceNamespace: []string{testTableNamespace}, SourceName: "events", DestNamespace: []string{testTableNamespace}, DestName: "renamed"}, nil, "")
+				}()
+				<-claimed
+			}, func() {
+				// the first read met the claim, so the rename may end
+				if reads.Add(1) == 2 {
+					release()
+				}
+			})
+			release()
+			if err := <-renamed; (err != nil) != tc.backsOut {
+				t.Errorf("RenameTable: %v", err)
+			}
+			tables.filer.OnUpdate, tables.filer.OnLookup = nil, nil
+
+			if stored := f.topicConf(t).Table; !topictable.SameTable(stored, testTopicTable(t, "events")) {
+				t.Errorf("the topic names %v, want events", stored)
+			}
+			if claim := tables.claim("events"); claim != "" {
+				t.Errorf("events stays claimed as %q", claim)
+			}
+			if mark := tables.leftMark("events"); mark != nil {
+				t.Errorf("events stays marked as left: %q", mark)
+			}
+			if tc.backsOut {
+				return
+			}
+			// the mark went to the new name, and goes once the topic names it
+			if err := configure("renamed"); err != nil {
+				t.Errorf("configure with the renamed table: %v", err)
+			}
+			if mark := tables.leftMark("renamed"); mark != nil {
+				t.Errorf("the renamed table stays marked as left: %q", mark)
+			}
+		})
+	}
+}
+
+// The wait for a claim nobody lifts ends, with the claimed record left alone.
+// Naming the table again once it is lifted takes the mark off.
+func TestFailedTopicTableChangeGivesUpOnAStuckClaim(t *testing.T) {
+	saved := topicTableClaimWait
+	topicTableClaimWait = 200 * time.Millisecond
+	t.Cleanup(func() { topicTableClaimWait = saved })
+	_, b := newBalancer(t, "127.0.0.1:18888")
+	tables := withTableBucket(t, b)
+	var claimed map[string][]byte
+	begin := time.Now()
+	failMove(t, b, tables, func() {
+		claimed = tables.attributes("events")
+		claimed[s3tables.ExtendedKeyDeleting] = []byte("rename")
+		tables.filer.Put(topicTableRecords, "events", maps.Clone(claimed))
+	}, func() {})
+	if waited := time.Since(begin); waited > topicConfTimeout/2 {
+		t.Errorf("the configure took %v, want it to give up after %v", waited, topicTableClaimWait)
+	}
+	tables.filer.OnLookup = nil
+	if got := tables.attributes("events"); !maps.EqualFunc(got, claimed, bytes.Equal) {
+		t.Errorf("the claimed record changed: %v, want %v", got, claimed)
+	}
+
+	delete(claimed, s3tables.ExtendedKeyDeleting)
+	tables.filer.Put(topicTableRecords, "events", claimed)
+	if _, err := configureTopic(t, b, &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: testTopicTable(t, "events")}); err != nil {
+		t.Fatalf("configure once the claim is lifted: %v", err)
+	}
+	if mark := tables.leftMark("events"); mark != nil {
+		t.Errorf("events stays marked as left: %q", mark)
 	}
 }

@@ -422,6 +422,13 @@ func (b *MessageQueueBroker) unmarkTopicTable(ctx context.Context, bucket string
 	return err
 }
 
+// topicTableClaimWait bounds how long a failed configure waits, holding
+// topicConfLock, for a rename or delete to end before it takes its mark off
+// the table. The table is empty, so either is short.
+var topicTableClaimWait = 2 * time.Second
+
+const topicTableClaimPoll = 50 * time.Millisecond
+
 // keepTopicTableIfNamed takes mark off tt, the table a configure that failed
 // after releaseTopicTable was leaving, while topic.conf still names it. A
 // mark written since, by a configure that left tt in turn or onto a table
@@ -436,6 +443,10 @@ func (b *MessageQueueBroker) keepTopicTableIfNamed(ctx context.Context, t topic.
 	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
 	if err == nil {
 		err = b.unmarkTopicTable(ctx, bucket, tt, mark)
+		for giveUp := time.Now().Add(topicTableClaimWait); errors.Is(err, s3tables.ErrConcurrentUpdate) && time.Now().Before(giveUp); {
+			time.Sleep(topicTableClaimPoll)
+			err = b.unmarkTopicTable(ctx, bucket, tt, mark)
+		}
 	}
 	if err != nil {
 		glog.Warningf("topic %s stays on table %s.%s, still marked as left: %v", t, tt.Namespace, tt.Name, err)
