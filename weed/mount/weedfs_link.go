@@ -215,13 +215,14 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 
 	var updateResp *filer_pb.UpdateEntryResponse
 	var err error
-	if len(origHardLinkId) > 0 {
+	if len(origHardLinkId) > 0 && sourceCondition == nil {
 		updateResp, err = wfs.streamUpdateEntry(context.Background(), updateOldEntryRequest)
 	} else {
-		// The file's first link, under a link id made up here. Another client
-		// may have linked the file since the entry was read, and the filer
-		// refuses the file a second id. The unary RPC carries that refusal in
-		// its status; over the stream the code is only recovered from text.
+		// The file's first link, under a link id made up here, or a link of a
+		// file stored here. Another client may have linked or changed the file
+		// since the entry was read, and the filer refuses the file a second id
+		// or a stale entry. The unary RPC carries that refusal in its status;
+		// over the stream the code is only recovered from text.
 		updateOldEntryRequest.Condition = sourceCondition
 		update := func() error {
 			var refused error

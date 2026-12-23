@@ -39,6 +39,9 @@ type hardLinkFiler struct {
 	// beforeCreate, when set, runs once as the next create arrives, under the
 	// lock: another client's change that lands just before it.
 	beforeCreate func()
+	// beforeUpdate, when set, runs once as the next update arrives, under the
+	// lock.
+	beforeUpdate func()
 	// lookupEntered, when set, runs as a lookup of the name arrives, before
 	// it takes the store's lock.
 	lookupEntered func(ctx context.Context, name string)
@@ -138,6 +141,10 @@ func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 func (s *hardLinkFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if before := s.beforeUpdate; before != nil {
+		s.beforeUpdate = nil
+		before()
+	}
 	current := s.resolve(r.Entry.Name)
 	if current == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
@@ -427,6 +434,42 @@ func TestLinkOfAFileChangedOnceStored(t *testing.T) {
 				t.Fatalf("final holds %v after a link that returned %v", final, tc.wantCode)
 			}
 		})
+	}
+}
+
+// A peer that links a file stored here before the link reads it, and then
+// changes it before the link's update, keeps its change.
+func TestLinkOfAFileLinkedAndChangedOnceStored(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.FilerMountRootPath = "/"
+	fake := &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}
+	startFakeFiler(t, wfs, fake)
+	fh, inode := openUnpublishedCreate(t, wfs, "/tmp", nil)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fake.onLookup(func(ctx context.Context, name string) {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		stored := fake.resolve(name)
+		if name != "tmp" || stored.GetAttributes().GetInode() != inode || len(stored.HardLinkId) > 0 {
+			return
+		}
+		stored.HardLinkId, stored.HardLinkCounter = filer.NewHardLinkId(), 2
+		fake.store(stored)
+		fake.records["peer"] = &filer_pb.Entry{Name: "peer", HardLinkId: stored.HardLinkId}
+		fake.beforeUpdate = func() {
+			blob := fake.blobs[string(stored.HardLinkId)]
+			blob.Attributes.FileMode, blob.Attributes.Ctime = 0o640, blob.Attributes.Ctime+1
+		}
+	})
+	in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}, Oldnodeid: inode}
+	if code := wfs.Link(make(chan struct{}), in, "final", &fuse.EntryOut{}); code != fuse.OK {
+		t.Fatalf("link: %v", code)
+	}
+	for _, name := range []string{"tmp", "peer", "final"} {
+		wantStored(t, fake, name, 0, 3)
+		if mode := fake.stored(name).Attributes.FileMode; mode != 0o640 {
+			t.Fatalf("%s has mode %o, want the peer's 0640", name, mode)
+		}
 	}
 }
 
