@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"syscall"
@@ -41,8 +42,10 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 	// may already have applied the update the caller would be told failed.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metadataFlushTimeout)
 	defer cancel()
-	dir, _ := path.DirAndName()
-	inode := base.GetAttributes().GetInode()
+	dir, name := path.DirAndName()
+	base.Name = name // an open file's entry may have another of its names
+	inode, linkId := base.GetAttributes().GetInode(), base.HardLinkId
+	node, _ := wfs.inodeToPath.GetInode(path)
 	localUid, localGid := base.GetAttributes().GetUid(), base.GetAttributes().GetGid()
 	// The snapshot has local ids only. Where the id mapping is not one-to-one
 	// the filer ids derived from them can miss; the re-read supplies the real ones.
@@ -69,7 +72,11 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 			base = entry
 			filerUid, filerGid = base.GetAttributes().GetUid(), base.GetAttributes().GetGid()
 			wfs.mapPbIdFromFilerToLocal(base)
-			if inode != 0 && base.GetAttributes().GetInode() != inode {
+			// A file without an inode number is told by its link id, if it has
+			// one. A peer's event that moved another file onto the path gave the
+			// path another node.
+			now, _ := wfs.inodeToPath.GetInode(path)
+			if inode != 0 && base.GetAttributes().GetInode() != inode || len(linkId) > 0 && !bytes.Equal(base.HardLinkId, linkId) || node != 0 && now != node {
 				return nil, leftPath(fuse.Status(syscall.ESTALE))
 			}
 		}
@@ -116,13 +123,13 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 		if err != nil {
 			return nil, grpcErrorToFuseStatus(err)
 		}
-		wfs.applySavedEntry(path, next, resp)
+		wfs.applySavedEntry(path, node, next, resp)
 		restoreNext()
 		committed := next.CommitTsNs
 		if stored := resp.GetMetadataEvent().GetEventNotification().GetNewEntry(); stored != nil {
 			committed = stored.CommitTsNs
 		}
-		wfs.retainAcknowledgedAttributes(path, next, committed, retain)
+		wfs.retainAcknowledgedAttributes(node, next, committed, retain)
 		return next, fuse.OK
 	}
 	return nil, fuse.Status(syscall.EAGAIN)
@@ -145,12 +152,10 @@ func mapIdsToFiler(entry *filer_pb.Entry, toFiler func(uid, gid uint32) (uint32,
 // only the acknowledged attribute delta there, so the next content flush
 // cannot undo a successful syscall. Do not recheck CREATE/REPLACE or WORM:
 // those preconditions were already validated by the acknowledged mutation.
+// inode is the node the change was made for: a peer's rename may have given its
+// path to another open file meanwhile.
 // committed is the revision the filer stored, which acked does not carry.
-func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb.Entry, committed int64, retain func(live, acked *filer_pb.Entry)) {
-	inode, found := wfs.inodeToPath.GetInode(path)
-	if !found {
-		return
-	}
+func (wfs *WFS) retainAcknowledgedAttributes(inode uint64, acked *filer_pb.Entry, committed int64, retain func(live, acked *filer_pb.Entry)) {
 	fh, found := wfs.fhMap.FindFileHandle(inode)
 	if !found {
 		return
