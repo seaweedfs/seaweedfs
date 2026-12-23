@@ -18,38 +18,11 @@ import (
 	awss3 "github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
-
-func TestS3SinkUploaderPartSizeKey(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		keys map[string]int
-		want int
-	}{
-		{name: "default", want: 8},
-		{name: "uploader_part_size_mb", keys: map[string]int{"uploader_part_size_mb": 64}, want: 64},
-		{name: "uploader_part_size", keys: map[string]int{"uploader_part_size": 16}, want: 16},
-		{name: "both", keys: map[string]int{"uploader_part_size": 16, "uploader_part_size_mb": 64}, want: 16},
-		{name: "below the minimum", keys: map[string]int{"uploader_part_size_mb": 1}, want: 5},
-		{name: "zero", keys: map[string]int{"uploader_part_size_mb": 0}, want: 5},
-		{name: "above the maximum", keys: map[string]int{"uploader_part_size_mb": 100000}, want: 5120},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			config := viper.New()
-			for k, v := range tc.keys {
-				config.Set("sink.s3."+k, v)
-			}
-			s := &S3Sink{}
-			require.NoError(t, s.Initialize(config, "sink.s3."))
-			require.Equal(t, tc.want, s.uploaderPartSizeMb)
-		})
-	}
-}
 
 type lookupFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
@@ -76,7 +49,7 @@ func (multipartOnlyTransport) RoundTrip(req *http.Request) (*http.Response, erro
 }
 
 func TestS3SinkKeepPartSize(t *testing.T) {
-	const minimum, chunkSize = 5 << 20, 8 << 20
+	const minimum, chunkSize = 5 << 20, 10 << 20
 	chunk := func(i int) *filer_pb.FileChunk {
 		return &filer_pb.FileChunk{FileId: "1,02", Offset: int64(i) * chunkSize, Size: chunkSize, ModifiedTsNs: 1}
 	}
@@ -117,7 +90,7 @@ func TestS3SinkKeepPartSize(t *testing.T) {
 		{name: "data chunks", chunks: []*filer_pb.FileChunk{chunk(0), chunk(1)}, want: chunkSize},
 		{name: "manifest and a data chunk", chunks: []*filer_pb.FileChunk{manifest, chunk(3)}, want: chunkSize},
 		{name: "one manifest", chunks: []*filer_pb.FileChunk{manifest}, want: chunkSize},
-		{name: "manifest the sizing read cannot get", chunks: []*filer_pb.FileChunk{readOnceManifest, chunk(3)}, want: 6 << 20},
+		{name: "manifest the sizing read cannot get", chunks: []*filer_pb.FileChunk{readOnceManifest, chunk(3)}, want: uploadPartSize},
 		{name: "data chunks of the minimum size", chunks: []*filer_pb.FileChunk{
 			{FileId: "1,02", Size: minimum, ModifiedTsNs: 1},
 			{FileId: "1,02", Offset: minimum, Size: minimum, ModifiedTsNs: 1},
@@ -148,7 +121,6 @@ func TestS3SinkKeepPartSize(t *testing.T) {
 				filerSource:            filerSource,
 				bucket:                 "bucket",
 				keepPartSize:           true,
-				uploaderPartSizeMb:     6,
 				uploaderConcurrency:    1,
 				uploaderMaxUploadParts: 1000,
 				sourceDigestIsMd5:      func() bool { return false },
