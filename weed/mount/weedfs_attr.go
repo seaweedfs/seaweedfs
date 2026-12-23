@@ -121,7 +121,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			if stamp, ok := input.GetMTime(); ok && input.Valid&fuse.FATTR_MTIME_NOW == 0 {
 				mtime = stamp.UTC().Format(time.RFC3339Nano)
 			}
-			if status := wfs.resizeCSIAtRevision(ctx, fh, size, nil, mtime); status != fuse.OK {
+			if status := wfs.resizeCSIAtRevision(withFlushName(ctx, name, nil), fh, size, nil, mtime); status != fuse.OK {
 				return status
 			}
 			sseResized = true

@@ -836,6 +836,51 @@ func TestCSISSES3SetAttrTruncateModeMtimeAndCancel(t *testing.T) {
 	}
 }
 
+// A peer renames the file between a truncate by path and the resize's locks:
+// the renamed file keeps its content.
+func TestCSISSES3TruncateOfALostName(t *testing.T) {
+	wfs, fakeFiler, gw := newCSISSES3TestMount(t)
+
+	var createOut fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "tmp", &createOut); code != fuse.OK {
+		t.Fatalf("Create = %v", code)
+	}
+	defer wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+	if _, code := wfs.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+		Fh:       createOut.Fh,
+	}, []byte("0123456789")); code != fuse.OK {
+		t.Fatalf("Write = %v", code)
+	}
+	if code := wfs.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh}); code != fuse.OK {
+		t.Fatalf("Flush = %v", code)
+	}
+
+	const tmp, final = util.FullPath("/buckets/b/pvc1/tmp"), util.FullPath("/buckets/b/pvc1/final")
+	moved := fakeFiler.stored(tmp)
+	moved.Name = "final"
+	fakeFiler.put(final, moved)
+	fakeFiler.mu.Lock()
+	delete(fakeFiler.entries, tmp)
+	fakeFiler.mu.Unlock()
+	gw.mu.Lock()
+	gw.objects["/b/pvc1/final"] = gw.objects["/b/pvc1/tmp"]
+	delete(gw.objects, "/b/pvc1/tmp")
+	gw.mu.Unlock()
+	wfs.inodeToPath.MovePath(tmp, final, createOut.NodeId)
+
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}},
+		Valid:    fuse.FATTR_SIZE,
+	}}
+	if code := wfs.setAttr(nil, in, &fuse.AttrOut{}, tmp); code != nameLost {
+		t.Fatalf("truncate of tmp = %v, want %v", code, nameLost)
+	}
+	if size := fakeFiler.stored(final).GetAttributes().GetFileSize(); size != 10 {
+		t.Fatalf("final has size %d, want 10", size)
+	}
+}
+
 // A peer's chmod can reach the filer before its event reaches this handle.
 // The resize publishes on the filer's entry, so the requested mode has to be
 // compared with what the publication left, not with the stale handle entry.

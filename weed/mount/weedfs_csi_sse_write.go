@@ -856,6 +856,9 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 		return fuse.EIO
 	}
 	defer unlock()
+	if only := flushNameFrom(ctx).path; only != "" && (fh.isDeleted || path != only) {
+		return nameLost
+	}
 	if fh.sseWriteErr != fuse.OK {
 		return fh.sseWriteErr
 	}
