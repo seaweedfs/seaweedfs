@@ -127,6 +127,7 @@ Right after "weed filer.remote.sync", the entry.RemoteEntry will be
 
 If entry does not exist, need to pull meta
 If entry.RemoteEntry == nil, this is a new local change and should not be overwritten
+If the content was written locally and is not uploaded yet, it should not be overwritten either
 
 	If entry.RemoteEntry.RemoteTag != remoteEntry.RemoteTag {
 	  the remote version is updated, need to pull meta
@@ -174,6 +175,13 @@ func pullMetadata(commandEnv *CommandEnv, writer io.Writer, localMountedDir util
 // files.
 func pullMetadataDirectory(ctx context.Context, client filer_pb.SeaweedFilerClient, writer io.Writer, remoteStorage remote_storage.RemoteStorageClient, localDir util.FullPath, remoteLoc *remote_pb.RemoteStorageLocation, deleteStale bool, statFiles bool) error {
 
+	// the filer first: a file that is uploaded in between would look gone from
+	// the remote otherwise, or have the older version there
+	localChildren, err := listLocalDirectory(ctx, client, localDir)
+	if err != nil {
+		return err
+	}
+
 	remoteChildren := make(map[string]*remoteChild)
 	if err := remoteStorage.ListDirectory(ctx, remoteLoc, func(dir, name string, isDirectory bool, remoteEntry *filer_pb.RemoteEntry) error {
 		remoteChildren[name] = &remoteChild{isDirectory: isDirectory, remoteEntry: remoteEntry}
@@ -182,17 +190,12 @@ func pullMetadataDirectory(ctx context.Context, client filer_pb.SeaweedFilerClie
 		return err
 	}
 
-	localChildren, err := listLocalDirectory(ctx, client, localDir)
-	if err != nil {
-		return err
-	}
-
 	for name, child := range remoteChildren {
 		localPath := localDir.Child(name)
 		existingEntry := localChildren[name]
 
 		if existingEntry != nil && existingEntry.IsDirectory != child.isDirectory {
-			if existingEntry.RemoteEntry == nil {
+			if hasLocalChange(existingEntry) {
 				// a local change conflicts with a changed remote type; keep local
 				fmt.Fprintf(writer, "%s (skip)\n", localPath)
 				continue
@@ -259,7 +262,7 @@ func pullMetadataDirectory(ctx context.Context, client filer_pb.SeaweedFilerClie
 				}
 			}
 		} else if !child.isDirectory {
-			if existingEntry.RemoteEntry == nil {
+			if hasLocalChange(existingEntry) {
 				// a local change that should not be overwritten
 				fmt.Fprintf(writer, "%s (skip)\n", localPath)
 			} else if existingEntry.RemoteEntry.RemoteETag != child.remoteEntry.RemoteETag ||
@@ -304,16 +307,22 @@ func pullMetadataDirectory(ctx context.Context, client filer_pb.SeaweedFilerClie
 	return nil
 }
 
+// hasLocalChange reports an entry that the remote does not have as it is here:
+// it was created in the mount, or written since the last sync.
+func hasLocalChange(entry *filer_pb.Entry) bool {
+	return entry.RemoteEntry == nil || !entry.IsDirectory && filer.HasLocalChangeToSync(filer.FromPbEntry("", entry))
+}
+
 // deleteRemoteBackedEntry removes a local entry whose remote source is gone. A
 // file is deleted; a directory is descended into locally so its remote-backed
 // children are cleaned, and the directory itself is removed only when it was
-// remote-backed and holds no remaining local-only entries. Entries without a
-// RemoteEntry are local changes and are never touched.
+// remote-backed and holds no remaining local-only entries. Local changes are
+// never touched.
 func deleteRemoteBackedEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, writer io.Writer, localDir util.FullPath, name string, existingEntry *filer_pb.Entry) error {
 	localPath := localDir.Child(name)
 
 	if !existingEntry.IsDirectory {
-		if existingEntry.RemoteEntry == nil {
+		if hasLocalChange(existingEntry) {
 			return nil
 		}
 		_, err := deleteLocalEntry(ctx, client, writer, localDir, existingEntry)
@@ -345,9 +354,10 @@ func deleteRemoteBackedEntry(ctx context.Context, client filer_pb.SeaweedFilerCl
 
 // deleteLocalEntry removes the entry as it was listed; the filer keeps an entry
 // whose mtime a local write has moved past the listed one, reported as kept.
-// An entry listed without an mtime is kept once a write sets one.
+// An entry listed without an mtime is kept once a write sets one. What is on the
+// remote by now is newer than the listing, so that object stays.
 func deleteLocalEntry(ctx context.Context, client filer_pb.SeaweedFilerClient, writer io.Writer, localDir util.FullPath, entry *filer_pb.Entry) (kept bool, err error) {
-	req := &filer_pb.DeleteEntryRequest{Directory: string(localDir), Name: entry.Name, IsDeleteData: true}
+	req := &filer_pb.DeleteEntryRequest{Directory: string(localDir), Name: entry.Name, IsDeleteData: true, KeepRemoteObject: true}
 	var ok bool
 	req.IfNotModifiedAfter, req.IfNotModifiedAfterNs, ok = deleteEntryCutoff(entry.Attributes.GetMtime(), entry.Attributes.GetMtimeNs())
 	if !ok {
