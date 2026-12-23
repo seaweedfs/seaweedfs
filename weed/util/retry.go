@@ -84,11 +84,12 @@ func suggestedRetryDelay(err error) time.Duration {
 // RetryTotalTime set, the wait grows the same way up to RetryWaitTime and is
 // then raised to what the server asked for, even past RetryWaitTime; Next
 // refuses the wait that would start the next attempt past the budget, and
-// Retrying refuses an attempt once the budget is spent.
+// Retrying refuses another attempt once the budget is spent.
 type RetryBackoff struct {
-	start  time.Time
-	wait   time.Duration
-	budget time.Duration
+	start   time.Time
+	wait    time.Duration
+	budget  time.Duration
+	started bool
 }
 
 func NewRetryBackoff() *RetryBackoff {
@@ -98,8 +99,13 @@ func NewRetryBackoff() *RetryBackoff {
 // Retrying reports whether the loop may make another attempt. A time budget
 // mostly stops in Next, but an attempt a loop makes without a wait, such as
 // one on freshly looked-up locations, or one after a wait that overran, must
-// not start once the budget is spent either.
+// not start once the budget is spent either. The first attempt is always
+// allowed: a loop that made none would have no error to return.
 func (b *RetryBackoff) Retrying() bool {
+	if !b.started {
+		b.started = true
+		return true
+	}
 	if b.budget > 0 {
 		return retryNow().Sub(b.start) < b.budget
 	}

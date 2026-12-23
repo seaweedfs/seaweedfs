@@ -52,7 +52,8 @@ func sum(ds []time.Duration) (total time.Duration) {
 }
 
 // Without a time budget the loops make the attempts they always made, wait
-// what they always waited, and ignore a Retry-After.
+// what they always waited, and ignore a Retry-After. At a RetryWaitTime of 1s
+// or less they used to make none.
 func TestBoundedRetryWithoutBudgetKeepsAttemptCount(t *testing.T) {
 	ms := func(f float64) time.Duration { return time.Duration(f * float64(time.Millisecond)) }
 	for _, c := range []struct {
@@ -61,7 +62,7 @@ func TestBoundedRetryWithoutBudgetKeepsAttemptCount(t *testing.T) {
 	}{
 		{6 * time.Second, []time.Duration{ms(1000), ms(1500), ms(2250), ms(3375), ms(5062.5)}},
 		{2 * time.Second, []time.Duration{ms(1000), ms(1500)}},
-		{time.Second, nil},
+		{time.Second, []time.Duration{ms(1000)}},
 	} {
 		for name, loop := range boundedLoops {
 			t.Run(fmt.Sprintf("%s/wait=%v", name, c.waitTime), func(t *testing.T) {
@@ -258,6 +259,38 @@ func TestParseRetryAfter(t *testing.T) {
 	} {
 		if got := ParseRetryAfter(value); got != want {
 			t.Errorf("ParseRetryAfter(%q) = %v, want %v", value, got, want)
+		}
+	}
+}
+
+// However short the limits, the job runs once: a loop that made no attempt
+// would report success for work it never did.
+func TestBoundedRetryAlwaysMakesOneAttempt(t *testing.T) {
+	refused := hintedErr{}
+	for _, c := range []struct {
+		name                string
+		waitTime, totalTime time.Duration
+	}{
+		{"budget", 6 * time.Second, time.Nanosecond},
+		{"attempt count", time.Second, 0},
+	} {
+		for name, retry := range boundedLoops {
+			t.Run(c.name+"/"+name, func(t *testing.T) {
+				useFakeRetryClock(t, c.waitTime, c.totalTime)
+				// The clock passes the budget between the start of the loop
+				// and its first attempt.
+				clock := retryNow
+				retryNow = func() time.Time {
+					now := clock()
+					retrySleep(time.Second)
+					return now
+				}
+				calls := 0
+				err := retry(func() error { calls++; return refused })
+				if calls != 1 || err != refused {
+					t.Fatalf("%d attempts, err %v, want one attempt and its error", calls, err)
+				}
+			})
 		}
 	}
 }

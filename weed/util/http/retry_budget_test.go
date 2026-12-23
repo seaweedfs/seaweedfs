@@ -121,6 +121,35 @@ func TestRetriedFetchChunkDataBudgetSpent(t *testing.T) {
 	})
 }
 
+// A budget too short for the first pass to start in still makes that pass: a
+// read of no bytes without an error would pass for the chunk's content.
+func TestRetriedFetchChunkDataAlwaysMakesOnePass(t *testing.T) {
+	InitGlobalHttpClient()
+	for _, c := range []struct {
+		name                string
+		waitTime, totalTime time.Duration
+	}{
+		{"budget", 6 * time.Second, time.Nanosecond},
+		{"attempt count", time.Second, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			forEachReadPath(t, func(t *testing.T, isFullChunk bool) {
+				setRetryBudget(t, c.waitTime, c.totalTime)
+				server, calls := refusingServer(t, http.StatusServiceUnavailable, "", 1)
+				read := func() (int, error) {
+					return RetriedFetchChunkData(context.Background(), make([]byte, 3), []string{server.URL + "/3,abc"}, nil, false, isFullChunk, 0, "3,abc", nil)
+				}
+				if n, err := read(); !errors.Is(err, ErrServiceUnavailable) || calls.Load() != 1 {
+					t.Fatalf("refused read: %d bytes, err %v after %d requests, want ErrServiceUnavailable after 1", n, err, calls.Load())
+				}
+				if n, err := read(); err != nil || n != 3 {
+					t.Fatalf("served read: %d bytes, err %v, want 3", n, err)
+				}
+			})
+		})
+	}
+}
+
 // A 429 or 503 read refusal carries the server's Retry-After for the retry
 // loop and still matches its sentinel.
 func TestReadRefusalCarriesRetryAfter(t *testing.T) {
