@@ -176,6 +176,22 @@ func TestS3CachedReadFallsBackToRemote(t *testing.T) {
 		assert.Equal(t, int64(4), client.gotSize)
 	})
 
+	t.Run("a remote overwritten since caching is not served as the cached object", func(t *testing.T) {
+		client := &fakeStreamRemoteClient{data: []byte("a new object, and longer"), stat: &filer_pb.RemoteEntry{RemoteETag: "v2"}}
+		remote_storage.RemoteStorageClientMakers["faketest"] = &fakeStreamRemoteMaker{client: client}
+		s3a := newLocalReadFallbackServer(t, startStreamThroughFiler(t, "faketest-cachedreplaced", nil))
+		cached := cachedEntry(content)
+		cached.RemoteEntry.RemoteETag = "v1"
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/mybucket/dir/obj.bin", nil)
+
+		err := s3a.streamFromVolumeServers(w, r, cached, "", "mybucket", "dir/obj.bin", "")
+
+		require.Error(t, err)
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+		assert.Contains(t, w.Body.String(), "InternalError")
+	})
+
 	t.Run("a local-only object gets a clean 500, not a broken 200 body", func(t *testing.T) {
 		client := &fakeStreamRemoteClient{data: content}
 		remote_storage.RemoteStorageClientMakers["faketest"] = &fakeStreamRemoteMaker{client: client}

@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
@@ -554,6 +556,71 @@ func TestS3ReadNotFoundClassification(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, tt.notFound, err == remote_storage.ErrRemoteObjectNotFound, "ReadFileAsStream: %v", err)
 		})
+	}
+}
+
+// objectRoundTripper serves "content" as an object with etag. A GET with another
+// If-Match is refused, and with refusal set, one with any If-Match.
+type objectRoundTripper struct {
+	etag     string
+	refusal  int
+	requests []string
+}
+
+func (o *objectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	ifMatch := req.Header.Get("If-Match")
+	o.requests = append(o.requests, strings.TrimSpace(req.Method+" "+ifMatch))
+	rec := httptest.NewRecorder()
+	switch {
+	case ifMatch != "" && o.refusal != 0:
+		rec.WriteHeader(o.refusal)
+	default:
+		rec.Header().Set("ETag", o.etag)
+		http.ServeContent(rec, req, "", time.Unix(1700000000, 0), strings.NewReader("content"))
+	}
+	resp := rec.Result()
+	resp.Request = req
+	return resp, nil
+}
+
+func TestS3ReadIfMatch(t *testing.T) {
+	tests := []struct {
+		name     string
+		ifMatch  string
+		store    objectRoundTripper
+		wantErr  error
+		requests []string
+	}{
+		{"same object", `"v1"`, objectRoundTripper{etag: `"v1"`}, nil, []string{`GET "v1"`}},
+		{"replaced object", `"v1"`, objectRoundTripper{etag: `"v2"`}, remote_storage.ErrRemoteObjectChanged, []string{`GET "v1"`, "HEAD"}},
+		{"no condition", "", objectRoundTripper{etag: `"v2"`}, nil, []string{"GET"}},
+		{"store refuses its own ETag", `"v1"`, objectRoundTripper{etag: `"v1"`, refusal: http.StatusPreconditionFailed}, nil, []string{`GET "v1"`, "HEAD", "GET"}},
+		{"store takes no condition", `"v1"`, objectRoundTripper{etag: `"v1"`, refusal: http.StatusNotImplemented}, nil, []string{`GET "v1"`, "HEAD", "GET"}},
+		{"store takes no condition, replaced object", `"v1"`, objectRoundTripper{etag: `"v2"`, refusal: http.StatusNotImplemented}, remote_storage.ErrRemoteObjectChanged, []string{`GET "v1"`, "HEAD"}},
+	}
+	for _, tt := range tests {
+		loc := &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: "/obj.bin", IfMatchEtag: tt.ifMatch}
+		for via, read := range map[string]func(client *s3RemoteStorageClient) ([]byte, error){
+			"ReadFile": func(client *s3RemoteStorageClient) ([]byte, error) { return client.ReadFile(loc, 2, 4) },
+			"ReadFileAsStream": func(client *s3RemoteStorageClient) ([]byte, error) {
+				reader, err := client.ReadFileAsStream(context.Background(), loc, 2, 4)
+				if err != nil {
+					return nil, err
+				}
+				defer reader.Close()
+				return io.ReadAll(reader)
+			},
+		} {
+			t.Run(tt.name+"/"+via, func(t *testing.T) {
+				store := tt.store
+				data, err := read(newS3ClientWithTransport(t, &store, false))
+				require.ErrorIs(t, err, tt.wantErr)
+				if tt.wantErr == nil {
+					require.Equal(t, "nten", string(data))
+				}
+				require.Equal(t, tt.requests, store.requests)
+			})
+		}
 	}
 }
 

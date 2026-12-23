@@ -301,7 +301,7 @@ func (y *yandexRemoteStorageClient) ReadFile(loc *remote_pb.RemoteStorageLocatio
 
 func (y *yandexRemoteStorageClient) readFile(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) ([]byte, error) {
 	path := y.resourcePath(loc)
-	resp, err := y.api.openRange(ctx, path, offset, size)
+	resp, err := y.openRange(ctx, loc, offset, size)
 	if err != nil {
 		if isNotFound(err) {
 			return nil, y.missingObjectError(ctx, loc, path)
@@ -331,7 +331,7 @@ func (y *yandexRemoteStorageClient) readFile(ctx context.Context, loc *remote_pb
 
 func (y *yandexRemoteStorageClient) ReadFileAsStream(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (io.ReadCloser, error) {
 	path := y.resourcePath(loc)
-	resp, err := y.api.openRange(ctx, path, offset, size)
+	resp, err := y.openRange(ctx, loc, offset, size)
 	if err != nil {
 		if isNotFound(err) {
 			return nil, y.missingObjectError(ctx, loc, path)
@@ -339,6 +339,21 @@ func (y *yandexRemoteStorageClient) ReadFileAsStream(ctx context.Context, loc *r
 		return nil, fmt.Errorf("open yandex %s: %w", path, err)
 	}
 	return resp.Body, nil
+}
+
+// openRange looks at the ETag of the object first where loc asks for one: a read
+// takes no condition here.
+func (y *yandexRemoteStorageClient) openRange(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (*http.Response, error) {
+	if loc.IfMatchEtag != "" {
+		live, err := y.statFile(ctx, loc)
+		if err != nil {
+			return nil, err
+		}
+		if live.RemoteETag != loc.IfMatchEtag {
+			return nil, remote_storage.ErrRemoteObjectChanged
+		}
+	}
+	return y.api.openRange(ctx, y.resourcePath(loc), offset, size)
 }
 
 func (y *yandexRemoteStorageClient) WriteDirectory(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry) error {

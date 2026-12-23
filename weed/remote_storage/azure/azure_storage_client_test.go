@@ -2,9 +2,11 @@ package azure
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -480,6 +482,64 @@ func TestAzureReadNotFoundClassification(t *testing.T) {
 			_, err = rs.ReadFile(loc, 0, tt.size)
 			require.Error(t, err)
 			require.Equal(t, tt.notFound, err == remote_storage.ErrRemoteObjectNotFound, "err: %v", err)
+		})
+	}
+}
+
+// blobRoundTripper serves "content" as a blob with the ETag 0x2.
+type blobRoundTripper struct{ ifMatch string }
+
+func (b *blobRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	b.ifMatch = req.Header.Get("If-Match")
+	if b.ifMatch != "" && b.ifMatch != `"0x2"` {
+		return (&azureErrorRoundTripper{statusCode: http.StatusPreconditionFailed, code: "ConditionNotMet"}).RoundTrip(req)
+	}
+	req.Header["Range"] = req.Header["x-ms-range"]
+	rec := httptest.NewRecorder()
+	rec.Header().Set("ETag", `"0x2"`)
+	http.ServeContent(rec, req, "", time.Unix(1700000000, 0), strings.NewReader("content"))
+	resp := rec.Result()
+	resp.Request = req
+	return resp, nil
+}
+
+func TestAzureReadIfMatch(t *testing.T) {
+	tests := []struct {
+		name    string
+		ifMatch string
+		sent    string
+		wantErr error
+	}{
+		{"ETag of a listing", `0x2`, `"0x2"`, nil},
+		{"ETag of a stat", `"0x2"`, `"0x2"`, nil},
+		{"replaced blob", `0x1`, `"0x1"`, remote_storage.ErrRemoteObjectChanged},
+		{"no condition", "", "", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			loc := &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "container", Path: "/obj.bin", IfMatchEtag: tt.ifMatch}
+			conf := &remote_pb.RemoteConf{Name: "test", AzureAccountName: "testaccount", AzureAccountKey: "dGVzdGtleQ=="}
+			blob := &blobRoundTripper{}
+			client, err := MakeWithHTTPClient(conf, &http.Client{Transport: blob})
+			require.NoError(t, err)
+
+			data, err := client.ReadFile(loc, 2, 4)
+			require.ErrorIs(t, err, tt.wantErr)
+			require.Equal(t, tt.sent, blob.ifMatch)
+			if tt.wantErr == nil {
+				require.Equal(t, "nten", string(data))
+			}
+
+			blob.ifMatch = ""
+			reader, err := client.(remote_storage.RemoteStorageStreamReader).ReadFileAsStream(context.Background(), loc, 2, 4)
+			require.ErrorIs(t, err, tt.wantErr)
+			require.Equal(t, tt.sent, blob.ifMatch)
+			if tt.wantErr == nil {
+				defer reader.Close()
+				data, err = io.ReadAll(reader)
+				require.NoError(t, err)
+				require.Equal(t, "nten", string(data))
+			}
 		})
 	}
 }

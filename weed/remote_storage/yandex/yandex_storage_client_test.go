@@ -397,6 +397,47 @@ func TestReadFileAsStream(t *testing.T) {
 	}
 }
 
+func TestReadFileIfMatch(t *testing.T) {
+	disk := newFakeDisk(t)
+	disk.put("/root/bucket/a.txt", &fakeNode{data: []byte("hello world")})
+	client, _ := newTestClient(t, disk)
+	stamp, err := client.StatFile(testLocation("bucket", "/a.txt"))
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+
+	reads := map[string]func(loc *remote_pb.RemoteStorageLocation) (string, error){
+		"ReadFile": func(loc *remote_pb.RemoteStorageLocation) (string, error) {
+			data, err := client.ReadFile(loc, 0, 5)
+			return string(data), err
+		},
+		"ReadFileAsStream": func(loc *remote_pb.RemoteStorageLocation) (string, error) {
+			reader, err := client.ReadFileAsStream(context.Background(), loc, 0, 5)
+			if err != nil {
+				return "", err
+			}
+			defer reader.Close()
+			data, err := io.ReadAll(reader)
+			return string(data), err
+		},
+	}
+	check := func(ifMatch, want string, wantErr error) {
+		t.Helper()
+		loc := testLocation("bucket", "/a.txt")
+		loc.IfMatchEtag = ifMatch
+		for name, read := range reads {
+			if data, err := read(loc); data != want || !errors.Is(err, wantErr) {
+				t.Errorf("%s with ETag %q = %q, %v, want %q, %v", name, ifMatch, data, err, want, wantErr)
+			}
+		}
+	}
+
+	check(stamp.RemoteETag, "hello", nil)
+	disk.put("/root/bucket/a.txt", &fakeNode{data: []byte("replaced")})
+	check(stamp.RemoteETag, "", remote_storage.ErrRemoteObjectChanged)
+	check("", "repla", nil)
+}
+
 func TestCopyFileKeepsTheSourceStamp(t *testing.T) {
 	disk := newFakeDisk(t)
 	mtime := "2024-01-02T03:04:05Z"

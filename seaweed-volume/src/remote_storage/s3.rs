@@ -93,7 +93,24 @@ impl RemoteStorageClient for S3RemoteStorageClient {
             req = req.range(format!("bytes={}-", offset));
         }
 
-        let resp = req.send().await.map_err(|e| match e {
+        let if_match = Some(&loc.if_match_etag).filter(|etag| !etag.is_empty());
+        let mut result = req.clone().set_if_match(if_match.cloned()).send().await;
+        // A store that refuses the ETag it reports itself, or that takes no
+        // condition, is read without one.
+        if if_match.is_some()
+            && let Err(SdkError::ServiceError(se)) = &result
+            && matches!(se.raw().status().as_u16(), 412 | 501)
+        {
+            if self.stat_file(loc).await?.e_tag != loc.if_match_etag {
+                return Err(RemoteStorageError::ObjectChanged(format!(
+                    "{}/{}",
+                    loc.bucket, key
+                )));
+            }
+            result = req.send().await;
+        }
+
+        let resp = result.map_err(|e| match e {
             // Go compares `aerr.Code()` to NoSuchKey on GET
             // (s3_storage_client.go:436): a bare 404 maps to "NotFound"
             // and stays a generic error, as it does here.
@@ -351,6 +368,49 @@ pub(crate) mod tests {
             matches!(&err, RemoteStorageError::ObjectNotFound(path) if path == "bucket/dir/missing"),
             "expected ObjectNotFound, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_with_an_etag_refuses_another_object() {
+        // (the store's ETag, its answer to any If-Match, whether "v1" is read)
+        for (etag, refusal, ok) in [
+            ("\"v1\"", None, true),
+            ("\"v2\"", None, false),
+            ("\"v1\"", Some(412), true),
+            ("\"v1\"", Some(501), true),
+            ("\"v2\"", Some(501), false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let http = tokio::spawn(async move {
+                let app = axum::Router::new().fallback(
+                    move |headers: axum::http::HeaderMap| async move {
+                        let status = match headers.get("if-match") {
+                            Some(tag) => refusal.unwrap_or(if tag == etag { 200 } else { 412 }),
+                            None => 200,
+                        };
+                        let status = axum::http::StatusCode::from_u16(status).unwrap();
+                        (status, [("etag", etag)], "content")
+                    },
+                );
+                axum::serve(listener, app).await.unwrap();
+            });
+            let mut conf = s3_conf(endpoint);
+            conf.s3_force_path_style = true;
+            let client = super::super::make_remote_storage_client(&conf, true).unwrap();
+            let mut loc = location();
+            loc.if_match_etag = "\"v1\"".to_string();
+            let read = client.read_file(&loc, 0, 7).await;
+            if ok {
+                assert_eq!(read.unwrap(), b"content", "{etag} {refusal:?}");
+            } else {
+                assert!(
+                    matches!(&read, Err(RemoteStorageError::ObjectChanged(path)) if path == "bucket/dir/missing"),
+                    "{etag} {refusal:?}: {read:?}"
+                );
+            }
+            http.abort();
+        }
     }
 
     #[tokio::test]

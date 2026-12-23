@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,12 +17,15 @@ import (
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/s3"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/test/testutil"
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
 	"github.com/seaweedfs/seaweedfs/test/volume_server/matrix"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 )
 
 // findAvailablePort finds a free TCP port on localhost.
@@ -268,4 +273,61 @@ func TestFetchAndWriteNeedleS3NotFound(t *testing.T) {
 		t.Fatalf("expected 'read from remote' error, got: %v", err)
 	}
 	t.Logf("correctly got error for non-existent object: %v", err)
+}
+
+// TestFetchAndWriteNeedleTellsAnObjectThatIsGoneOrReplaced pins the codes and
+// texts by which the filer tells the two from a read that failed.
+func TestFetchAndWriteNeedleTellsAnObjectThatIsGoneOrReplaced(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/bucket/object" {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `<Error><Code>NoSuchKey</Code></Error>`)
+			return
+		}
+		w.Header().Set("ETag", `"v2"`)
+		http.ServeContent(w, r, "", time.Unix(1700000000, 0), strings.NewReader("content"))
+	}))
+	defer origin.Close()
+
+	clusterHarness := framework.StartVolumeCluster(t, matrix.P1())
+	conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress())
+	defer conn.Close()
+
+	const volumeID = uint32(96)
+	framework.AllocateVolume(t, grpcClient, volumeID, "")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for i, tt := range []struct {
+		name, path, ifMatch string
+		wantCode            codes.Code
+		wantText            string
+	}{
+		{"any object", "/object", "", codes.OK, ""},
+		{"same object", "/object", `"v2"`, codes.OK, ""},
+		{"replaced object", "/object", `"v1"`, codes.FailedPrecondition, remote_storage.ErrRemoteObjectChanged.Error()},
+		{"missing object", "/gone", "", codes.NotFound, remote_storage.ErrRemoteObjectNotFound.Error()},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := grpcClient.FetchAndWriteNeedle(ctx, &volume_server_pb.FetchAndWriteNeedleRequest{
+				VolumeId: volumeID, NeedleId: uint64(i + 1), Cookie: 1, Size: int64(len("content")),
+				RemoteConf: &remote_pb.RemoteConf{
+					Name: "test-s3-if-match", Type: "s3",
+					S3AccessKey: "admin", S3SecretKey: "admin",
+					S3Region: "us-east-1", S3Endpoint: origin.URL, S3ForcePathStyle: true,
+				},
+				RemoteLocation: &remote_pb.RemoteStorageLocation{
+					Name: "test-s3-if-match", Bucket: "bucket", Path: tt.path, IfMatchEtag: tt.ifMatch,
+				},
+			})
+			if status.Code(err) != tt.wantCode || !strings.Contains(status.Convert(err).Message(), tt.wantText) {
+				t.Fatalf("want %v with %q, got: %v", tt.wantCode, tt.wantText, err)
+			}
+		})
+	}
 }

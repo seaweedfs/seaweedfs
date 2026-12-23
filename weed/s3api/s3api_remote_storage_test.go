@@ -737,6 +737,9 @@ func (c *fakeStreamRemoteClient) ReadFileAsStream(ctx context.Context, loc *remo
 	if c.openErr != nil {
 		return nil, c.openErr
 	}
+	if c.stat != nil && loc.IfMatchEtag != "" && loc.IfMatchEtag != c.stat.RemoteETag {
+		return nil, remote_storage.ErrRemoteObjectChanged
+	}
 	end := min(offset+size, int64(len(c.data)))
 	return io.NopCloser(bytes.NewReader(c.data[offset:end])), nil
 }
@@ -751,6 +754,12 @@ func (m *fakeStreamRemoteMaker) HasBucket() bool { return true }
 // startStreamThroughFiler serves a filer whose cache RPC always fails with
 // cacheErr and whose /etc/remote mounts /buckets/mybucket on a fake origin.
 func startStreamThroughFiler(t *testing.T, remoteName string, cacheErr error, mountOpts ...func(*remote_pb.RemoteStorageLocation)) pb.ServerAddress {
+	return startMountedCacheFiler(t, remoteName, nil, cacheErr, mountOpts...)
+}
+
+// startMountedCacheFiler is startStreamThroughFiler with a cache RPC that answers
+// with cached unless it fails.
+func startMountedCacheFiler(t *testing.T, remoteName string, cached *filer_pb.Entry, cacheErr error, mountOpts ...func(*remote_pb.RemoteStorageLocation)) pb.ServerAddress {
 	mount := &remote_pb.RemoteStorageLocation{Name: remoteName, Bucket: "origin-bucket", Path: "/data"}
 	for _, opt := range mountOpts {
 		opt(mount)
@@ -765,7 +774,7 @@ func startStreamThroughFiler(t *testing.T, remoteName string, cacheErr error, mo
 	require.NoError(t, err)
 	return startFakeCacheFiler(t, &fakeCacheFiler{
 		cache: func(ctx context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
-			return nil, cacheErr
+			return &filer_pb.CacheRemoteObjectToLocalClusterResponse{Entry: cached}, cacheErr
 		},
 		entries: map[string][]byte{
 			"/etc/remote/mount.mapping":           mappingBytes,
@@ -974,6 +983,63 @@ func TestS3ReadOfObjectGoneFromRemote(t *testing.T) {
 
 			require.Error(t, s3a.streamFromVolumeServers(w, r, entry, "", "mybucket", "dir/obj.bin", ""))
 			assert.Equal(t, tt.wantStatus, w.Code)
+		})
+	}
+}
+
+// TestS3ReadOfObjectReplacedOnRemote pins that a GET never answers with another
+// object than the one its headers describe: the client retries, and finds the
+// entry that the cache fill had follow the remote.
+func TestS3ReadOfObjectReplacedOnRemote(t *testing.T) {
+	const old, replaced = "0123456789", "a new object, and longer"
+	entry := func(content, etag string) *filer_pb.Entry {
+		return &filer_pb.Entry{
+			Name:        "obj.bin",
+			Attributes:  &filer_pb.FuseAttributes{FileSize: uint64(len(content))},
+			RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: int64(len(content)), RemoteETag: etag},
+		}
+	}
+	filled := entry(replaced, "v2")
+	filled.Chunks = []*filer_pb.FileChunk{{FileId: "1,0123456789ab", Size: uint64(len(replaced))}}
+	noWait := func(loc *remote_pb.RemoteStorageLocation) { loc.CacheWaitMs = proto.Int32(0) }
+
+	tests := []struct {
+		name       string
+		cached     *filer_pb.Entry
+		cacheErr   error
+		mountOpts  []func(*remote_pb.RemoteStorageLocation)
+		remote     *filer_pb.Entry
+		remoteData string
+		wantStatus int
+		wantBody   string
+	}{
+		{"cache still filling", nil, stillCachingErr, nil, filled, replaced, http.StatusServiceUnavailable, ""},
+		{"cache filled with the new object", filled, nil, nil, filled, replaced, http.StatusServiceUnavailable, ""},
+		{"replaced again during the fill", nil, status.Error(codes.FailedPrecondition, "remote object changed"), nil, filled, replaced, http.StatusServiceUnavailable, ""},
+		{"not replaced", nil, stillCachingErr, nil, entry(old, "v1"), old, http.StatusOK, old},
+		// Nothing has the entry follow the remote then, so a refusal would last.
+		{"no room to cache", nil, status.Error(codes.Internal, "assign: no free volumes"), nil, filled, replaced, http.StatusOK, replaced[:len(old)]},
+		{"zero cache wait", nil, nil, []func(*remote_pb.RemoteStorageLocation){noWait}, filled, replaced, http.StatusOK, replaced[:len(old)]},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prev := remote_storage.RemoteStorageClientMakers["faketest"]
+			remote_storage.RemoteStorageClientMakers["faketest"] = &fakeStreamRemoteMaker{client: &fakeStreamRemoteClient{data: []byte(tt.remoteData), stat: tt.remote.RemoteEntry}}
+			t.Cleanup(func() { remote_storage.RemoteStorageClientMakers["faketest"] = prev })
+			s3a := newRemoteCacheTestServer(startMountedCacheFiler(t, fmt.Sprintf("faketest-replaced-%d", i), tt.cached, tt.cacheErr, tt.mountOpts...))
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "/mybucket/dir/obj.bin", nil)
+
+			err := s3a.streamFromVolumeServers(w, r, entry(old, "v1"), "", "mybucket", "dir/obj.bin", "")
+
+			require.Equal(t, tt.wantStatus, w.Code, w.Body.String())
+			if tt.wantStatus == http.StatusOK {
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantBody, w.Body.String())
+			} else {
+				require.Error(t, err)
+				assert.Equal(t, "2", w.Header().Get("Retry-After"))
+			}
 		})
 	}
 }

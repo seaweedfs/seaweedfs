@@ -249,14 +249,8 @@ func (gcs *gcsRemoteStorageClient) StatFile(loc *remote_pb.RemoteStorageLocation
 
 func (gcs *gcsRemoteStorageClient) ReadFile(loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (data []byte, err error) {
 
-	key := loc.Path[1:]
-	// read the stored bytes: decompressive transcoding of gzip-encoded objects
-	// breaks range reads and returns sizes that disagree with RemoteSize
-	rangeReader, readErr := gcs.client.Bucket(loc.Bucket).Object(key).ReadCompressed(true).NewRangeReader(context.Background(), offset, size)
+	rangeReader, readErr := gcs.ReadFileAsStream(context.Background(), loc, offset, size)
 	if readErr != nil {
-		if errors.Is(readErr, storage.ErrObjectNotExist) {
-			return nil, gcs.missingObjectError(context.Background(), loc)
-		}
 		return nil, readErr
 	}
 	data, err = io.ReadAll(rangeReader)
@@ -270,10 +264,29 @@ func (gcs *gcsRemoteStorageClient) ReadFile(loc *remote_pb.RemoteStorageLocation
 
 func (gcs *gcsRemoteStorageClient) ReadFileAsStream(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (reader io.ReadCloser, err error) {
 	key := loc.Path[1:]
-	reader, err = gcs.client.Bucket(loc.Bucket).Object(key).ReadCompressed(true).NewRangeReader(ctx, offset, size)
+	object := gcs.client.Bucket(loc.Bucket).Object(key)
+	if loc.IfMatchEtag != "" {
+		// a read takes the generation as its condition, not the ETag
+		var attr *storage.ObjectAttrs
+		if attr, err = object.Attrs(ctx); err == nil {
+			if attr.Etag != loc.IfMatchEtag {
+				return nil, remote_storage.ErrRemoteObjectChanged
+			}
+			object = object.If(storage.Conditions{GenerationMatch: attr.Generation})
+		}
+	}
+	if err == nil {
+		// read the stored bytes: decompressive transcoding of gzip-encoded objects
+		// breaks range reads and returns sizes that disagree with RemoteSize
+		reader, err = object.ReadCompressed(true).NewRangeReader(ctx, offset, size)
+	}
 	if err != nil {
 		if errors.Is(err, storage.ErrObjectNotExist) {
 			return nil, gcs.missingObjectError(ctx, loc)
+		}
+		var gerr *googleapi.Error
+		if errors.As(err, &gerr) && gerr.Code == http.StatusPreconditionFailed {
+			return nil, remote_storage.ErrRemoteObjectChanged
 		}
 		return nil, fmt.Errorf("failed to open stream for %s%s: %w", loc.Bucket, loc.Path, err)
 	}

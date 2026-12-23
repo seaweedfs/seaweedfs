@@ -494,16 +494,21 @@ func (s *s3RemoteStorageClient) ReadFileWithConcurrency(loc *remote_pb.RemoteSto
 	dataSlice := make([]byte, int(size))
 	writerAt := aws.NewWriteAtBuffer(dataSlice)
 
-	n, err := downloader.Download(writerAt, &s3.GetObjectInput{
-		Bucket: aws.String(loc.Bucket),
-		Key:    aws.String(loc.Path[1:]),
-		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+size-1)),
+	var n int64
+	err = s.readIfMatch(loc, func(ifMatch *string) (err error) {
+		n, err = downloader.Download(writerAt, &s3.GetObjectInput{
+			Bucket:  aws.String(loc.Bucket),
+			Key:     aws.String(loc.Path[1:]),
+			Range:   aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+size-1)),
+			IfMatch: ifMatch,
+		})
+		return err
 	})
 	if err != nil {
 		if isNoSuchKey(err) {
 			return nil, remote_storage.ErrRemoteObjectNotFound
 		}
-		return nil, fmt.Errorf("failed to download file %s%s: %v", loc.Bucket, loc.Path, err)
+		return nil, fmt.Errorf("failed to download file %s%s: %w", loc.Bucket, loc.Path, err)
 	}
 	// The buffer is pre-sized to size, so a short read leaves the tail
 	// zero-padded and would be cached as valid-looking but corrupt content.
@@ -516,18 +521,44 @@ func (s *s3RemoteStorageClient) ReadFileWithConcurrency(loc *remote_pb.RemoteSto
 }
 
 func (s *s3RemoteStorageClient) ReadFileAsStream(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (reader io.ReadCloser, err error) {
-	output, err := s.conn.GetObjectWithContext(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(loc.Bucket),
-		Key:    aws.String(loc.Path[1:]),
-		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+size-1)),
+	var output *s3.GetObjectOutput
+	err = s.readIfMatch(loc, func(ifMatch *string) (err error) {
+		output, err = s.conn.GetObjectWithContext(ctx, &s3.GetObjectInput{
+			Bucket:  aws.String(loc.Bucket),
+			Key:     aws.String(loc.Path[1:]),
+			Range:   aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+size-1)),
+			IfMatch: ifMatch,
+		})
+		return err
 	})
 	if err != nil {
 		if isNoSuchKey(err) {
 			return nil, remote_storage.ErrRemoteObjectNotFound
 		}
-		return nil, fmt.Errorf("failed to open stream for %s%s: %v", loc.Bucket, loc.Path, err)
+		return nil, fmt.Errorf("failed to open stream for %s%s: %w", loc.Bucket, loc.Path, err)
 	}
 	return output.Body, nil
+}
+
+// readIfMatch runs read with the ETag that loc asks for. A store that refuses
+// the ETag it reports itself, or that takes no condition, is read without one.
+func (s *s3RemoteStorageClient) readIfMatch(loc *remote_pb.RemoteStorageLocation, read func(ifMatch *string) error) error {
+	if loc.IfMatchEtag == "" {
+		return read(nil)
+	}
+	err := read(aws.String(loc.IfMatchEtag))
+	var reqErr awserr.RequestFailure
+	if !errors.As(err, &reqErr) || (reqErr.StatusCode() != http.StatusPreconditionFailed && reqErr.StatusCode() != http.StatusNotImplemented) {
+		return err
+	}
+	live, err := s.StatFile(loc)
+	if err != nil {
+		return err
+	}
+	if live.RemoteETag != loc.IfMatchEtag {
+		return remote_storage.ErrRemoteObjectChanged
+	}
+	return read(nil)
 }
 
 // isNoSuchKey matches only a missing key: a missing bucket is also a 404 but
