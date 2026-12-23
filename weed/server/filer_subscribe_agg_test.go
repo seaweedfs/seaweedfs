@@ -421,7 +421,7 @@ func (h *subscribeHarness) appliedByChunkClient(sinceNs int64, msgs []*filer_pb.
 			}
 			refs = nil
 		}
-		if m.EventNotification != nil && m.EventNotification.NewEntry != nil {
+		if m.EventNotification != nil && m.EventNotification.NewEntry != nil && m.TsNs > last {
 			applied, last = append(applied, m.TsNs), m.TsNs
 		}
 	}
