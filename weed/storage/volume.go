@@ -229,10 +229,10 @@ func (v *Volume) UpdateReplicaPlacement(rp *super_block.ReplicaPlacement) error 
 	defer v.dataFileSyncLock.Unlock()
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
-	v.volumeInfoRWLock.Lock()
-	defer v.volumeInfoRWLock.Unlock()
 	v.superBlockAccessLock.Lock()
 	defer v.superBlockAccessLock.Unlock()
+	v.volumeInfoRWLock.Lock()
+	defer v.volumeInfoRWLock.Unlock()
 
 	v.SuperBlock.ReplicaPlacement = rp
 	if v.volumeInfo != nil {
