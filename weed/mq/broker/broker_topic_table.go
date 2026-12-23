@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -443,7 +444,9 @@ func (b *MessageQueueBroker) keepTopicTableIfNamed(ctx context.Context, t topic.
 
 // withTopicTableEntry reads tt's catalog record and, when change reports
 // one, writes it back through s3tables.MutateCatalogEntry, which runs change
-// again on the record as it is then whenever the write finds it changed.
+// again on the record as it is then whenever the write finds it changed. A
+// record a delete or rename has claimed is not written: that operation
+// finishes, or lifts its claim, only while the record is as it claimed it.
 func (b *MessageQueueBroker) withTopicTableEntry(ctx context.Context, bucket string, tt *mq_pb.TopicTable, change func(*filer_pb.Entry) (bool, error)) error {
 	tablePath := s3tables.GetTablePath(bucket, tt.Namespace, tt.Name)
 	return b.tableFilers.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -451,6 +454,9 @@ func (b *MessageQueueBroker) withTopicTableEntry(ctx context.Context, bucket str
 			changed, err := change(entry)
 			if err == nil && !changed {
 				return errTopicTableUnchanged
+			}
+			if claim, claimed := entry.Extended[s3tables.ExtendedKeyDeleting]; claimed && err == nil {
+				return fmt.Errorf("%w: table is claimed by a %s", s3tables.ErrConcurrentUpdate, claim)
 			}
 			return err
 		})

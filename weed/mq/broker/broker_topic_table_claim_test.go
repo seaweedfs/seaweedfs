@@ -1,0 +1,162 @@
+package broker
+
+import (
+	"maps"
+	"path"
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+var topicTableRecords = path.Join(s3tables.TablesPath, testTableBucket, testTableNamespace)
+
+func (tables *testTables) attributes(name string) map[string][]byte {
+	return maps.Clone(tables.filer.Get(topicTableRecords, name).GetExtended())
+}
+
+func (tables *testTables) claim(name string) string {
+	return string(tables.attributes(name)[s3tables.ExtendedKeyDeleting])
+}
+
+// topicTableChanges are the changes of a topic's table that write the record
+// of table events, each with the table the topic names before and after.
+var topicTableChanges = []struct {
+	name          string
+	before, after string
+}{
+	{"leaves", "events", ""},
+	{"moves to another table", "events", "other"},
+	{"takes it back", "", "events"},
+}
+
+// startTopicTableChange creates table events for a topic and returns the
+// configure that changes the topic's table from before to after.
+func startTopicTableChange(t *testing.T, b *MessageQueueBroker, before, after string) (change func() error) {
+	t.Helper()
+	configure := func(name string) error {
+		request := &mq_pb.ConfigureTopicRequest{MessageRecordType: testRecordType, Table: &mq_pb.TopicTable{}}
+		if name != "" {
+			request.Table = testTopicTable(t, name)
+		}
+		_, err := configureTopic(t, b, request)
+		return err
+	}
+	for _, name := range []string{"events", before} {
+		if err := configure(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return func() error { return configure(after) }
+}
+
+// A delete or rename claims the table's record and finishes only if the
+// record still is as it claimed it. A topic whose table changes meanwhile
+// leaves the record alone and is told to try again.
+func TestTopicTableChangeDuringRenameOrDelete(t *testing.T) {
+	for _, change := range topicTableChanges {
+		t.Run("rename/"+change.name, func(t *testing.T) {
+			_, b := newBalancer(t, "127.0.0.1:18888")
+			tables := withTableBucket(t, b)
+			configure := startTopicTableChange(t, b, change.before, change.after)
+			mark := string(tables.leftMark("events"))
+
+			var changed bool
+			var changeErr error
+			tables.filer.OnUpdate = func(_, name string) {
+				if name == "renamed" && tables.claim("events") == "rename" && !changed {
+					changed = true
+					changeErr = configure()
+				}
+			}
+			err := tables.admin.Execute(t.Context(), tables.client, "RenameTable", &s3tables.RenameTableRequest{TableBucketARN: testTableBucketARN(t),
+				SourceNamespace: []string{testTableNamespace}, SourceName: "events", DestNamespace: []string{testTableNamespace}, DestName: "renamed"}, nil, "")
+			tables.filer.OnUpdate = nil
+
+			if !changed {
+				t.Fatal("precondition: the topic did not change its table under the claim")
+			}
+			if err != nil {
+				t.Errorf("RenameTable: %v", err)
+			}
+			if status.Code(changeErr) != codes.Unavailable {
+				t.Errorf("configure: %v, want Unavailable", changeErr)
+			}
+			for _, name := range []string{"events", "renamed"} {
+				if claim := tables.claim(name); claim != "" {
+					t.Errorf("%s stays claimed as %q", name, claim)
+				}
+			}
+			if got := string(tables.leftMark("renamed")); got != mark {
+				t.Errorf("the renamed table is marked %q, want %q as before", got, mark)
+			}
+		})
+		t.Run("delete/"+change.name, func(t *testing.T) {
+			_, b := newBalancer(t, "127.0.0.1:18888")
+			tables := withTableBucket(t, b)
+			configure := startTopicTableChange(t, b, change.before, change.after)
+
+			var changeErr error
+			tables.filer.BeforeDelete = func() {
+				if claim := tables.claim("events"); claim != "delete" {
+					t.Errorf("precondition: the record is claimed as %q, want delete", claim)
+				}
+				changeErr = configure()
+			}
+			if err := tables.admin.Execute(t.Context(), tables.client, "DeleteTable", &s3tables.DeleteTableRequest{TableBucketARN: testTableBucketARN(t),
+				Namespace: []string{testTableNamespace}, Name: "events"}, nil, ""); err != nil {
+				t.Errorf("DeleteTable: %v", err)
+			}
+			if status.Code(changeErr) != codes.Unavailable {
+				t.Errorf("configure: %v, want Unavailable", changeErr)
+			}
+			if left := tables.attributes("events"); len(left) != 0 {
+				t.Errorf("the record is left behind, claimed as %q", tables.claim("events"))
+			}
+		})
+	}
+}
+
+// A rename or delete that backed out lifts its claim, and the configure it
+// turned away then goes through. Until it does the topic keeps its table,
+// and a table it takes back stays marked, so no copier publishes to it.
+func TestTopicTableChangeAfterTheClaimIsLifted(t *testing.T) {
+	for _, change := range topicTableChanges {
+		for _, claim := range []string{"rename", "delete"} {
+			t.Run(claim+"/"+change.name, func(t *testing.T) {
+				f, b := newBalancer(t, "127.0.0.1:18888")
+				tables := withTableBucket(t, b)
+				configure := startTopicTableChange(t, b, change.before, change.after)
+
+				claimed := tables.attributes("events")
+				claimed[s3tables.ExtendedKeyDeleting] = []byte(claim)
+				tables.filer.Put(topicTableRecords, "events", maps.Clone(claimed))
+				if err := configure(); status.Code(err) != codes.Unavailable {
+					t.Errorf("configure under the claim: %v, want Unavailable", err)
+				}
+				if got := tables.attributes("events"); !maps.EqualFunc(got, claimed, func(a, b []byte) bool { return string(a) == string(b) }) {
+					t.Errorf("the claimed record changed: %v, want %v", got, claimed)
+				}
+				if stored := f.topicConf(t).Table; !topictable.SameTable(stored, testTopicTable(t, "events")) {
+					t.Errorf("the topic names %v under the claim, want events", stored)
+				}
+
+				delete(claimed, s3tables.ExtendedKeyDeleting)
+				tables.filer.Put(topicTableRecords, "events", claimed)
+				if err := configure(); err != nil {
+					t.Fatalf("configure once the claim is lifted: %v", err)
+				}
+				if marked := tables.leftMark("events") != nil; marked != (change.after != "events") {
+					t.Errorf("the table is marked as left = %v", marked)
+				}
+				if stored := f.topicConf(t).Table; change.after == "" && stored != nil ||
+					change.after != "" && !topictable.SameTable(stored, testTopicTable(t, change.after)) {
+					t.Errorf("the topic names %v, want %q", stored, change.after)
+				}
+			})
+		}
+	}
+}
