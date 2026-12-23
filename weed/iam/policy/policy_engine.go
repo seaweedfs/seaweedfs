@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
 
@@ -156,6 +157,17 @@ type EvaluationContext struct {
 
 	// RequestContext contains additional request information
 	RequestContext map[string]interface{} `json:"requestContext,omitempty"`
+}
+
+// contextValue returns the value of a condition key. The spelling that the
+// server stores it under goes before the one in the policy, which an identity
+// claim could have.
+func (c *EvaluationContext) contextValue(key string) (interface{}, bool) {
+	if value, exists := c.RequestContext[policy_engine.CanonicalConditionKey(key)]; exists {
+		return value, true
+	}
+	value, exists := c.RequestContext[key]
+	return value, exists
 }
 
 // EvaluationResult contains the result of policy evaluation
@@ -887,7 +899,7 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 // evaluateIPCondition evaluates IP address conditions
 func (e *PolicyEngine) evaluateIPCondition(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, forAllValues bool) bool {
 	for conditionKey, conditionValue := range block {
-		contextValue, exists := evalCtx.RequestContext[conditionKey]
+		contextValue, exists := evalCtx.contextValue(conditionKey)
 		if !exists {
 			// If missing key: fails positive match, skips negative match
 			if shouldMatch {
@@ -1024,7 +1036,7 @@ func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, eva
 	// Iterate through all condition keys in the block
 	for conditionKey, conditionValue := range block {
 		// Get the context values for this condition key
-		contextValues, exists := evalCtx.RequestContext[conditionKey]
+		contextValues, exists := evalCtx.contextValue(conditionKey)
 		if !exists {
 			// If the context key doesn't exist, condition fails for positive match
 			if shouldMatch {
@@ -1250,7 +1262,7 @@ func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
 	// Use pre-compiled regexp for efficient single-pass substitution
 	result := policyVariablePattern.ReplaceAllStringFunc(pattern, func(match string) string {
 		// Extract variable name from ${variable}
-		variable := match[2 : len(match)-1]
+		variable := policy_engine.CanonicalConditionKey(match[2 : len(match)-1])
 
 		// Only substitute if the variable is in the allowlist or is a dynamic
 		// identity-claim variable (jwt:/saml:/oidc:)
@@ -1326,7 +1338,7 @@ func stringifyClaimValue(value interface{}) (string, bool) {
 // evaluateStringConditionIgnoreCase evaluates string conditions with case insensitivity
 func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, useWildcard bool, forAllValues bool) bool {
 	for key, expectedValues := range block {
-		contextValue, exists := evalCtx.RequestContext[key]
+		contextValue, exists := evalCtx.contextValue(key)
 		if !exists {
 			if !shouldMatch {
 				continue // For NotEquals, missing key is OK
@@ -1483,7 +1495,7 @@ func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interf
 // evaluateNumericCondition evaluates numeric conditions
 func (e *PolicyEngine) evaluateNumericCondition(block map[string]interface{}, evalCtx *EvaluationContext, operator string, forAllValues bool) bool {
 	for key, expectedValues := range block {
-		contextValue, exists := evalCtx.RequestContext[key]
+		contextValue, exists := evalCtx.contextValue(key)
 		if !exists {
 			return false
 		}
@@ -1643,7 +1655,7 @@ func (e *PolicyEngine) evaluateNumericCondition(block map[string]interface{}, ev
 // evaluateDateCondition evaluates date conditions
 func (e *PolicyEngine) evaluateDateCondition(block map[string]interface{}, evalCtx *EvaluationContext, operator string, forAllValues bool) bool {
 	for key, expectedValues := range block {
-		contextValue, exists := evalCtx.RequestContext[key]
+		contextValue, exists := evalCtx.contextValue(key)
 		if !exists {
 			return false
 		}
@@ -1788,7 +1800,7 @@ func (e *PolicyEngine) evaluateDateCondition(block map[string]interface{}, evalC
 // evaluateBoolCondition evaluates boolean conditions
 func (e *PolicyEngine) evaluateBoolCondition(block map[string]interface{}, evalCtx *EvaluationContext, forAllValues bool) bool {
 	for key, expectedValues := range block {
-		contextValue, exists := evalCtx.RequestContext[key]
+		contextValue, exists := evalCtx.contextValue(key)
 		if !exists {
 			return false
 		}
@@ -1907,7 +1919,7 @@ func (e *PolicyEngine) evaluateBoolCondition(block map[string]interface{}, evalC
 // evaluateNullCondition evaluates null conditions
 func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalCtx *EvaluationContext) bool {
 	for key, expectedValues := range block {
-		_, exists := evalCtx.RequestContext[key]
+		_, exists := evalCtx.contextValue(key)
 
 		expectedNull := false
 		switch v := expectedValues.(type) {
