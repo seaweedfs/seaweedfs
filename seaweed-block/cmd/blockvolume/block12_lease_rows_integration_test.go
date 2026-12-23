@@ -52,7 +52,9 @@ func TestBlock12LeaseForcedMoveFromALivePartitionedHolder(t *testing.T) {
 	e := env.adopt(t, old, "s1")
 	cut := pattern("lease-row-cut-01")
 	env.writeBlock(t, "s1", 0, cut)
-	env.h.command(t, "ops", "chunk", "cut", "--volume", "v1", "--status-addr", env.hosts["s1"].status, "--timeout", "120s")
+	if out, errOut, code := env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "v1", "--status-addr", env.hosts["s1"].status, "--timeout", "120s"); code != 0 {
+		t.Fatalf("the cut: exit %d: %s %s", code, out, errOut)
+	}
 	env.requireHeadHolder(t, e, "s1")
 
 	type attempt struct {

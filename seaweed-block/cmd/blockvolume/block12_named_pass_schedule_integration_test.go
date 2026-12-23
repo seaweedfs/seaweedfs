@@ -165,7 +165,7 @@ func TestBlock12Named_ShortSessionsAreCleanedThroughTheProcess(t *testing.T) {
 		c.write(t, 7, block(s))
 		c.flush(t)
 		token := startIncarnation(t, vol)
-		if out, errOut, code := p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", token, "--timeout", "60s"); code != 0 {
+		if out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", token, "--timeout", "60s"); code != 0 {
 			t.Fatalf("session %d: the cut: exit %d: %s %s", s, code, out, errOut)
 		}
 		var line string

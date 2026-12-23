@@ -209,7 +209,9 @@ func TestBlock12Attack_ForcedMoveOverLiveRecord(t *testing.T) {
 	e := env.adopt(t, first, "s1")
 	env.writeBlock(t, "s1", 0, pattern("atk3-acked-00001"))
 	// A confirmed cut before the stop: the acknowledged write is in the record the target opens.
-	env.h.command(t, "ops", "chunk", "cut", "--volume", "v1", "--status-addr", env.hosts["s1"].status, "--timeout", "120s")
+	if out, errOut, code := env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "v1", "--status-addr", env.hosts["s1"].status, "--timeout", "120s"); code != 0 {
+		t.Fatalf("the cut: exit %d: %s %s", code, out, errOut)
+	}
 	env.requireHeadHolder(t, e, "s1")
 	if err := first.proc.Signal(syscall.SIGSTOP); err != nil {
 		t.Fatal(err)

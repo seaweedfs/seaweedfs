@@ -175,7 +175,7 @@ func TestBlock12Named_StoreSyncRefusedThenRestored(t *testing.T) {
 	token := startIncarnation(t, vol)
 	cut := func() (string, string, int) {
 		t.Helper()
-		return p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", token, "--timeout", "30s")
+		return p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", token, "--timeout", "30s")
 	}
 	block := func(s string) []byte { return bytes.Repeat([]byte(s), 4096/len(s)) }
 

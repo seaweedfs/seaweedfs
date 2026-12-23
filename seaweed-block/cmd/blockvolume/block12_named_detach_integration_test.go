@@ -189,7 +189,7 @@ func TestBlock12NamedDetach_TheReplayOfAnOldTokenHasNoEffect(t *testing.T) {
 		default:
 		}
 	}
-	out, errOut, code = env.h.run(t, "ops", "chunk", "cut", "--volume", "n2", "--status-addr", h.statusAddr, "--at", newToken, "--timeout", "120s")
+	out, errOut, code = env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n2", "--status-addr", h.statusAddr, "--at", newToken, "--timeout", "120s")
 	if code != 0 {
 		t.Fatalf("the cut with the current token: exit %d: %s %s", code, out, errOut)
 	}

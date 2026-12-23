@@ -91,7 +91,7 @@ func TestBlock12Named_TheCostOfAClaimOnAFreshRoot(t *testing.T) {
 	writeSecs := time.Since(wrote).Seconds()
 	token := startIncarnation(t, first)
 	cut := time.Now()
-	if out, errOut, code := p.env.h.run(t, "ops", "chunk", "cut", "--volume", "big", "--status-addr", a.status, "--at", token, "--timeout", "140s"); code != 0 {
+	if out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "big", "--status-addr", a.status, "--at", token, "--timeout", "140s"); code != 0 {
 		t.Fatalf("the cut of big: exit %d: %s %s", code, out, errOut)
 	}
 	cutSecs := time.Since(cut).Seconds()

@@ -824,7 +824,7 @@ func TestBlock12NamedAttack_TwoIncarnationsOfOneCopy(t *testing.T) {
 
 	// The older incarnation's record write: a cut through ITS entry, with its token.
 	record := p.recordBytes(t)
-	out, errOut, code := p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", token, "--timeout", "60s")
+	out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", token, "--timeout", "60s")
 	if code == 0 {
 		t.Fatalf("the older incarnation's cut after the newer one's restart write was TAKEN: %s %s", out, errOut)
 	}
@@ -886,7 +886,7 @@ func TestBlock12Named_TheEntryBeforeTheOpeningIsAcceptedRefuses(t *testing.T) {
 		}
 		answers = append(answers, fmt.Sprintf("%s: exit %d %s", what, code, trimTo(out+" "+errOut, 120)))
 	}
-	out, errOut, code := p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", would, "--timeout", "10s")
+	out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", would, "--timeout", "10s")
 	note("cut", out, errOut, code)
 	out, errOut, code = p.env.h.run(t, "ops", "chunk", "snapshot", "--volume", "n1", "--status-addr", a.status, "--at", would, "--name", "s1", "--timeout", "10s")
 	note("snapshot", out, errOut, code)
@@ -1000,7 +1000,7 @@ func TestBlock12Named_MaintenanceRefusalsThroughTheProcess(t *testing.T) {
 			g.write(t, 97, block)
 			g.flush(t)
 			token := startIncarnation(t, vol)
-			if out, errOut, code := p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", token, "--timeout", "60s"); code != 0 {
+			if out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", token, "--timeout", "60s"); code != 0 {
 				t.Fatalf("the cut that puts the block's objects in the store: exit %d: %s %s", code, out, errOut)
 			}
 			// passes returns the named-clean lines and retention's refusal

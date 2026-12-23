@@ -162,7 +162,7 @@ func TestBlock12Named_QuietRestartOverAStaleSessionClosesItThenWritesNothing(t *
 	f.arm(held...)
 	token := startIncarnation(t, first)
 	go func() { // the command waits on its held write; it ends with the kill
-		_, _, _ = p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", token, "--timeout", "30s")
+		_, _, _ = p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", token, "--timeout", "30s")
 	}()
 	poll(t, 30*time.Second, "the cut's session never opened on the record", func() bool { return p.record(t).Activity.Session != "" })
 	first.kill(t)
@@ -203,7 +203,7 @@ func TestBlock12Named_QuietUnknownCommandWriteLanded(t *testing.T) {
 	opened := quietLife(t, p, again, a.status, "the quiet restart", stopped.Gen+1, true)
 	seen := len(f.log())
 	f.arm(faultApplyLoseReply) // the cut's first record write lands; its reply is lost
-	out, errOut, code := p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", startIncarnation(t, again), "--timeout", "30s")
+	out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", startIncarnation(t, again), "--timeout", "30s")
 	if code != 3 || !strings.Contains(out+errOut, "outcome_unknown") {
 		t.Fatalf("the explicit cut with its first write's reply lost answered exit %d %s; want exit 3 outcome_unknown", code, trimTo(out+" "+errOut, 200))
 	}

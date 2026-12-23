@@ -311,7 +311,7 @@ func startRule2(t *testing.T) *rule2Env {
 }
 
 func (r *rule2Env) cut(t *testing.T, timeout string) (string, int) {
-	out, errOut, code := r.env.h.run(t, "ops", "chunk", "cut", "--volume", "v1", "--status-addr", r.env.hosts["s1"].status, "--timeout", timeout)
+	out, errOut, code := r.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "v1", "--status-addr", r.env.hosts["s1"].status, "--timeout", timeout)
 	return trimTo(out+" | "+errOut, 400), code
 }
 

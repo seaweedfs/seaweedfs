@@ -236,11 +236,11 @@ func TestBlock12NamedStart_ServesWithNoMaster(t *testing.T) {
 	if status, body := now(stale); status != http.StatusConflict || !strings.Contains(body, "named_incarnation_mismatch") || !strings.Contains(body, token) {
 		t.Fatalf("the schedule's now with another incarnation's token: %d %s; want 409 named_incarnation_mismatch naming the current incarnation %s", status, body, token)
 	}
-	out, errOut, code = env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", h.statusAddr, "--timeout", "120s")
+	out, errOut, code = env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", h.statusAddr, "--timeout", "120s")
 	if code == 0 || !strings.Contains(out+errOut, "named_request_unchecked") {
 		t.Fatalf("the cut command with no token: exit %d: %s %s; want refused, named_request_unchecked", code, out, errOut)
 	}
-	out, errOut, code = env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", h.statusAddr, "--at", stale, "--timeout", "120s")
+	out, errOut, code = env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", h.statusAddr, "--at", stale, "--timeout", "120s")
 	if code == 0 || !strings.Contains(out+errOut, "named_incarnation_mismatch") {
 		t.Fatalf("the cut command with another incarnation's token: exit %d: %s %s; want refused, named_incarnation_mismatch", code, out, errOut)
 	}
@@ -280,7 +280,7 @@ func TestBlock12NamedStart_ServesWithNoMaster(t *testing.T) {
 	if err != nil || len(chunk) < 8*4096 || !bytes.Equal(chunk[7*4096:8*4096], block) {
 		t.Fatalf("a cold read of the second snapshot's image: %d bytes, %v; want the guest's block at block 7", len(chunk), err)
 	}
-	out, errOut, code = env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", h.statusAddr, "--at", token, "--timeout", "120s")
+	out, errOut, code = env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", h.statusAddr, "--at", token, "--timeout", "120s")
 	if code != 0 {
 		t.Fatalf("the cut command with this incarnation's token: exit %d: %s %s", code, out, errOut)
 	}
@@ -312,7 +312,7 @@ func TestBlock12NamedStart_ServesWithNoMaster(t *testing.T) {
 	if again := startIncarnation(t, vol2); again != token {
 		t.Fatalf("after the restart of the same copy the start line prints incarnation %s; want the same %s", again, token)
 	}
-	out, errOut, code = env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", h.statusAddr, "--at", token, "--timeout", "120s")
+	out, errOut, code = env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", h.statusAddr, "--at", token, "--timeout", "120s")
 	if code != 0 {
 		t.Fatalf("after the restart of the same copy, the cut command with the same token: exit %d: %s %s; want it taken", code, out, errOut)
 	}

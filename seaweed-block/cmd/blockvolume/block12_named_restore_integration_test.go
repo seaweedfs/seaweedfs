@@ -92,7 +92,7 @@ func TestBlock12Named_TheRestoreOfAVolumeWhoseHolderIsGone(t *testing.T) {
 	c.write(t, 5, kept)
 	c.flush(t)
 	tokenA := startIncarnation(t, volA)
-	if out, errOut, code := p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", tokenA, "--timeout", "120s"); code != 0 {
+	if out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", tokenA, "--timeout", "120s"); code != 0 {
 		t.Fatalf("A's cut: exit %d: %s %s", code, out, errOut)
 	}
 	c.write(t, 6, lost)
@@ -187,7 +187,7 @@ func TestBlock12Named_TheRestoreOfAVolumeWhoseHolderIsGone(t *testing.T) {
 	}
 
 	// A's old token at T's entry.
-	if out, errOut, code := p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", tAddrs.status, "--at", tokenA, "--timeout", "60s"); code == 0 || !strings.Contains(out+errOut, "named_incarnation_mismatch") {
+	if out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", tAddrs.status, "--at", tokenA, "--timeout", "60s"); code == 0 || !strings.Contains(out+errOut, "named_incarnation_mismatch") {
 		t.Fatalf("a cut with the dead holder's token at the restored holder's entry: exit %d: %s %s; want refused, named_incarnation_mismatch", code, out, errOut)
 	}
 
@@ -195,7 +195,7 @@ func TestBlock12Named_TheRestoreOfAVolumeWhoseHolderIsGone(t *testing.T) {
 	more := bytes.Repeat([]byte("the-restored-one"), 4096/16)
 	c.write(t, 7, more)
 	c.flush(t)
-	if out, errOut, code := p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", tAddrs.status, "--at", tokenT, "--timeout", "120s"); code != 0 {
+	if out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", tAddrs.status, "--at", tokenT, "--timeout", "120s"); code != 0 {
 		t.Fatalf("the restored holder's cut: exit %d: %s %s", code, out, errOut)
 	}
 	held := p.recordBytes(t)

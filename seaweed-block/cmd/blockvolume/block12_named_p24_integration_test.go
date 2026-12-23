@@ -187,7 +187,7 @@ func guestWriteAndCut(t *testing.T, p *namedProc, vol *daemon, c *nvmeInitiator,
 	t.Helper()
 	c.write(t, lba, bytes.Repeat([]byte("first-guest-wr!!"), 4096/16))
 	c.flush(t)
-	if out, errOut, code := p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", status, "--at", startIncarnation(t, vol), "--timeout", "60s"); code != 0 {
+	if out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", status, "--at", startIncarnation(t, vol), "--timeout", "60s"); code != 0 {
 		t.Fatalf("the explicit first cut: exit %d: %s %s", code, out, errOut)
 	}
 }

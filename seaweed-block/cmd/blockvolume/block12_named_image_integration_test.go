@@ -230,7 +230,7 @@ func TestBlock12Named_AVolumeStartedFromAnImageThroughTheProcess(t *testing.T) {
 	c.flush(t)
 	c.close()
 	token2 := startIncarnation(t, vol2)
-	if out, errOut, code := p.env.h.run(t, "ops", "chunk", "cut", "--volume", "n2", "--status-addr", a.status, "--at", token2, "--timeout", "120s"); code != 0 {
+	if out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n2", "--status-addr", a.status, "--at", token2, "--timeout", "120s"); code != 0 {
 		t.Fatalf("the first cut of the started volume: exit %d: %s %s", code, out, errOut)
 	}
 	want := append([]byte(nil), imageWhole...)

@@ -1037,7 +1037,7 @@ func TestBlock12Named8c_TheNextCommitIsTheLocalCopyAtItsBarrier(t *testing.T) {
 		return next.Gen > down.Gen && next.Activity.Session == "" && next.Current != nil && (restartedCurrent == nil || *next.Current != *restartedCurrent)
 	}
 	if !committed() {
-		if out, errOut, code := e.h.run(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", e.h.statusAddr, "--at", u.incarnation(), "--timeout", "60s"); code != 0 {
+		if out, errOut, code := e.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", e.h.statusAddr, "--at", u.incarnation(), "--timeout", "60s"); code != 0 {
 			t.Fatalf("the explicit cut: exit %d %s %s", code, out, errOut)
 		}
 		poll(t, 60*time.Second, "no commit after the restart", committed)
