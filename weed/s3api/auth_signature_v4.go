@@ -647,6 +647,16 @@ func extractV4AuthInfo(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) {
 	return extractV4AuthInfoFromHeader(r)
 }
 
+// checkClockSkew refuses a request signed more than 15 minutes away from the
+// server's time, so that a captured one cannot be replayed later.
+func checkClockSkew(signedAt time.Time) s3err.ErrorCode {
+	const maxSkew = 15 * time.Minute
+	if skew := time.Since(signedAt); skew > maxSkew || skew < -maxSkew {
+		return s3err.ErrRequestTimeTooSkewed
+	}
+	return s3err.ErrNone
+}
+
 func extractV4AuthInfoFromHeader(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) {
 	authHeader := r.Header.Get("Authorization")
 	signV4Values, errCode := parseSignV4(authHeader)
@@ -673,11 +683,8 @@ func extractV4AuthInfoFromHeader(r *http.Request) (*v4AuthInfo, s3err.ErrorCode)
 		t = parsed.UTC()
 	}
 
-	// Validate clock skew: requests cannot be older than 15 minutes from server time to prevent replay attacks
-	const maxSkew = 15 * time.Minute
-	now := time.Now().UTC()
-	if now.Sub(t) > maxSkew || t.Sub(now) > maxSkew {
-		return nil, s3err.ErrRequestTimeTooSkewed
+	if errCode := checkClockSkew(t); errCode != s3err.ErrNone {
+		return nil, errCode
 	}
 
 	hashedPayload := getContentSha256Cksum(r)
