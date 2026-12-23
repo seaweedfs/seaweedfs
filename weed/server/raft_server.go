@@ -215,7 +215,7 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 	}
 
 	// Peers go in before Start: a server resuming its log campaigns early
-	// only with the peers it has by then.
+	// only when they include every peer of its last run.
 	if err := s.raftServer.Init(); err != nil {
 		return nil, err
 	}
