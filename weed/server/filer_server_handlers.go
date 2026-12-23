@@ -103,7 +103,11 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 			fs.DeleteHandler(w, r)
 		}
 	case http.MethodPost, http.MethodPut:
-		if fs.refuseUploadForMemoryPressure(w, r) {
+		// A tagging change keeps its tags in headers: a body does not make it
+		// an upload.
+		_, tagging := r.URL.Query()["tagging"]
+		tagging = tagging && r.Method == http.MethodPut
+		if !tagging && fs.refuseUploadForMemoryPressure(w, r) {
 			return
 		}
 		// wait until in flight data is less than the limit
@@ -125,13 +129,9 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 		}()
 		r = fs.withUploadCharge(r, charged)
 
-		if r.Method == http.MethodPut {
-			if _, ok := r.URL.Query()["tagging"]; ok {
-				fs.PutTaggingHandler(w, r)
-			} else {
-				fs.PostHandler(w, r, contentLength)
-			}
-		} else { // method == "POST"
+		if tagging {
+			fs.PutTaggingHandler(w, r)
+		} else {
 			fs.PostHandler(w, r, contentLength)
 		}
 	default:

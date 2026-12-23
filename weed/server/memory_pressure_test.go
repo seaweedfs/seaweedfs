@@ -5,11 +5,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 	"github.com/stretchr/testify/require"
 )
@@ -234,6 +236,32 @@ func TestFilerRefusesProxiedChunkUploadsUnderMemoryPressure(t *testing.T) {
 		if tt.want == http.StatusServiceUnavailable {
 			require.Equal(t, mempressure.RetryAfterSeconds, w.Header().Get("Retry-After"), tt.method)
 		}
+	}
+}
+
+// A tagging PUT is metadata even when a client sends a body with it; a POST
+// with the same query is an upload.
+func TestFilerDoesNotRefuseTaggingUnderMemoryPressure(t *testing.T) {
+	store := newRenameTestStore()
+	fs := &FilerServer{
+		filer:                 newRenameTestFiler(t, store),
+		option:                &FilerOption{},
+		filerGuard:            security.NewGuard(nil, "", 0, "", 0, "", ""),
+		entryLockTable:        util.NewLockTable[util.FullPath](),
+		inFlightDataLimitCond: sync.NewCond(new(sync.Mutex)),
+	}
+	underMemoryPressure(t)
+	for _, tt := range []struct {
+		method, target string
+		want           int
+	}{
+		{http.MethodPut, "/buckets/b/missing?tagging", http.StatusNotFound}, // reached the handler
+		{http.MethodPut, "/buckets/b/missing", http.StatusServiceUnavailable},
+		{http.MethodPost, "/buckets/b/missing?tagging", http.StatusServiceUnavailable},
+	} {
+		w := httptest.NewRecorder()
+		fs.filerHandler(w, httptest.NewRequest(tt.method, "http://filer:8888"+tt.target, strings.NewReader("body")))
+		require.Equal(t, tt.want, w.Code, tt.method+" "+tt.target)
 	}
 }
 
