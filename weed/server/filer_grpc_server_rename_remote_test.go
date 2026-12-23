@@ -75,6 +75,14 @@ func newRenameRemoteTestServer(t *testing.T, client remote_storage.RemoteStorage
 	t.Helper()
 	store := newRenameTestStore()
 	f := newRenameTestFiler(t, store)
+	mountTestRemote(t, f, store, client)
+	return &FilerServer{filer: f, option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}, store
+}
+
+// mountTestRemote mounts /buckets/b, /buckets/c and /data/m of f, a filer on
+// store, on r1, through client.
+func mountTestRemote(t *testing.T, f *filer.Filer, store *renameTestStore, client remote_storage.RemoteStorageClient) {
+	t.Helper()
 	f.BuildGuardedRemoteClient = func(context.Context, *remote_pb.RemoteConf, bool) (remote_storage.RemoteStorageClient, error) {
 		return client, nil
 	}
@@ -95,7 +103,6 @@ func newRenameRemoteTestServer(t *testing.T, client remote_storage.RemoteStorage
 	for _, dir := range []string{"/buckets", "/buckets/b", "/buckets/b/src", "/buckets/b/dst", "/buckets/c", "/data", "/data/m"} {
 		store.entries[dir] = newDirectoryEntry(dir, 2)
 	}
-	return &FilerServer{filer: f, option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}, store
 }
 
 func remoteOnlyRenameEntry(path string, inode uint64) *filer.Entry {
