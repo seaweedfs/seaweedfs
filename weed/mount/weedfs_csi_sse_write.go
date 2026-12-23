@@ -251,10 +251,10 @@ func sseCSIBaseETag(base *filer_pb.Entry, oldSize uint64) string {
 }
 
 func (wfs *WFS) validateCSIEncryptedBase(path util.FullPath, fh *FileHandle, base *filer_pb.Entry) (uint64, int64, fuse.Status) {
-	inode, crtime, linked := fh.fileIdentity()
+	inode, crtime, link := fh.fileIdentity()
 	a := base.GetAttributes()
 	if a == nil || !os.FileMode(a.GetFileMode()).IsRegular() || base.GetIsDirectory() || inode == 0 || a.GetInode() != inode || a.GetCrtime() != crtime ||
-		linked || len(base.GetHardLinkId()) != 0 || a.GetSymlinkTarget() != "" || base.GetRemoteEntry() != nil ||
+		len(link) != 0 || len(base.GetHardLinkId()) != 0 || a.GetSymlinkTarget() != "" || base.GetRemoteEntry() != nil ||
 		(a.GetFileMode()&syscall.S_IFMT != 0 && a.GetFileMode()&syscall.S_IFMT != syscall.S_IFREG) {
 		return 0, 0, fuse.ENOTSUP
 	}

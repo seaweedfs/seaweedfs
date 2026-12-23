@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -449,7 +450,9 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		glog.V(0).Infof("remove %s: %v", entryFullPath, err)
 		return fuse.EIO
 	}
-	deleteEpoch = markDeleted()
+	if !isHardLink || !wfs.keepOtherName(openHandle, entryFullPath, entry.HardLinkId) {
+		deleteEpoch = markDeleted()
+	}
 	unlockHandle()
 	// A queued close that was waiting for the answer sees the mark; let it
 	// finish before the name is given up.
@@ -468,46 +471,16 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	wfs.inodeToPath.TouchDirectory(dirFullPath)
 	wfs.touchDirMtimeCtimeBest(dirFullPath)
 
-	// For hard-linked files, the filer's DeleteHardLink decremented the
-	// shared blob, but the sibling link entries in the local metacache
-	// still carry the pre-unlink HardLinkCounter, and the kernel has
-	// cached attrs on the shared inode. Resolve the shared inode before
-	// removing the path from inodeToPath, then propagate the decrement
-	// to every sibling cache entry and invalidate the kernel attr cache
-	// so subsequent lstats on other links see the new nlink — pjdfstest
-	// link/00.t asserts this after `unlink n0` leaves n1/n2 behind.
-	var sharedInode uint64
-	if isHardLink {
-		sharedInode = entry.Attributes.Inode
-		if sharedInode == 0 {
-			if resolved, found := wfs.inodeToPath.GetInode(entryFullPath); found {
-				sharedInode = resolved
-			}
-		}
-	}
-
 	wfs.inodeToPath.RemovePath(entryFullPath, nil)
 
-	if isHardLink && sharedInode != 0 {
-		decremented := proto.Clone(entry).(*filer_pb.Entry)
-		decremented.HardLinkCounter = entry.HardLinkCounter - 1
-		now := time.Now()
-		decremented.Attributes.Ctime = now.Unix()
-		decremented.Attributes.CtimeNs = int32(now.Nanosecond())
-		wfs.syncHardLinkSiblings(ctx, sharedInode, decremented, event.GetTsNs(), entryFullPath)
-	}
-
-	// Another link still names the inode, so its open handle keeps flushing
-	// through that name, over the count and ctime the filer stored there.
 	if isHardLink && markedInode != 0 {
-		if survivor, status := wfs.inodeToPath.GetPath(markedInode); status == fuse.OK {
-			if fh, found := wfs.fhMap.FindFileHandle(markedInode); found {
-				lock := wfs.fhLockTable.AcquireLock("Unlink", fh.fh, util.ExclusiveLock)
-				if err := wfs.adoptStoredLink(ctx, fh, survivor, entry.HardLinkId); err != nil {
-					glog.V(1).Infof("unlink %s: read %s again at the next flush: %v", entryFullPath, survivor, err)
-				}
-				wfs.fhLockTable.ReleaseLock(fh.fh, lock)
-			}
+		// Another client can have put another file at the name: its count says
+		// nothing about this one.
+		old := event.GetEventNotification().GetOldEntry()
+		last := old.GetHardLinkCounter() == 1 && bytes.Equal(old.GetHardLinkId(), entry.HardLinkId)
+		wfs.refreshOtherNames(ctx, markedInode, entry, event.GetTsNs(), entryFullPath, last)
+		// A name looked up meanwhile keeps the handle publishing as well.
+		if _, status := wfs.inodeToPath.GetPath(markedInode); status == fuse.OK {
 			wfs.clearHandleDeleted(markedInode, deleteEpoch)
 		}
 	}
@@ -750,6 +723,76 @@ func (fh *FileHandle) materializeBeforeDelete(ctx context.Context) error {
 		fh.entryLock.Unlock()
 	}
 	return load()
+}
+
+// keepOtherName moves an open handle off path, a name of its file that an
+// unlink or a rename here has just removed, to another one this mount knows: a
+// hard-linked file lives on there. Marked deleted even for a moment, a close
+// would drop its writes. The next flush reads the entry stored at the other
+// name first. It reports whether there is one. The caller holds the handle's
+// lock.
+func (wfs *WFS) keepOtherName(fh *FileHandle, path util.FullPath, hardLinkId []byte) bool {
+	if fh == nil || fh.isDeleted {
+		return false
+	}
+	if !wfs.followSurvivingLink(fh, fh.inode, path) {
+		// The rename has taken path off the inode already.
+		survivor, status := wfs.inodeToPath.GetPath(fh.inode)
+		if status != fuse.OK || survivor == path {
+			return false
+		}
+		fh.RememberPath(survivor)
+		wfs.readAuth.TrackHandle(survivor, fh)
+	}
+	fh.linkRefresh = hardLinkId
+	return true
+}
+
+// refreshOtherNames brings what this mount holds of a hard-linked file to the
+// link count and ctime the filer left when an unlink or a rename here removed
+// path: the cached entries of its other names, which carry the count from
+// before, and an open handle. An lstat of another name then shows the new count
+// (pjdfstest link/00.t). removed is the entry path had, and last says that it
+// was the file's last name by the filer's count.
+func (wfs *WFS) refreshOtherNames(ctx context.Context, inode uint64, removed *filer_pb.Entry, tsNs int64, path util.FullPath, last bool) {
+	decremented := proto.Clone(removed).(*filer_pb.Entry)
+	decremented.HardLinkCounter = removed.HardLinkCounter - 1
+	now := time.Now()
+	decremented.Attributes.Ctime = now.Unix()
+	decremented.Attributes.CtimeNs = int32(now.Nanosecond())
+	wfs.syncHardLinkSiblings(ctx, inode, decremented, tsNs, path)
+
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	if !open {
+		return
+	}
+	lock := wfs.fhLockTable.AcquireLock("refreshOtherNames", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	survivor, status := wfs.inodeToPath.GetPath(inode)
+	if status != fuse.OK {
+		return
+	}
+	for {
+		if err := wfs.adoptStoredLink(ctx, fh, survivor, removed.HardLinkId); err != nil {
+			glog.V(1).Infof("%s removed: read %s again at the next flush: %v", path, survivor, err)
+			return
+		}
+		if fh.linkRefresh == nil || fh.isDeleted {
+			return
+		}
+		// A peer took that name too, and this mount has not heard yet.
+		if !wfs.followSurvivingLink(fh, inode, survivor) {
+			// If it was renamed, the file lives on: until the event tells, a
+			// flush has to fail and not be skipped as one of a deleted file.
+			if last {
+				fh.isDeleted = true
+				fh.deleteEpoch++
+				wfs.dropNameLease(fh)
+			}
+			return
+		}
+		survivor = fh.FullPath()
+	}
 }
 
 // handleDeleted reads the unlink mark under the handle's lock, which Unlink

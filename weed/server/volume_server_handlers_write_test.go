@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/fips140"
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"image"
@@ -35,6 +36,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
 )
 
@@ -623,6 +625,84 @@ func TestPostHandlerForwardsAContentMd5TheReplicaAccepts(t *testing.T) {
 			require.Equal(t, stored(vs.store), replicaData)
 			require.Equal(t, tc.rewritten, !bytes.Equal(replicaData, tc.data))
 			require.Equal(t, needle.ContentCrc32c(replicaData), forwardedCrc32c)
+		})
+	}
+}
+
+// A replica that refuses its forward for lack of upload budget fails the
+// primary's write with 503 and Retry-After, as a refusal on the primary would,
+// so the client backs off and retries on a fresh assignment instead of taking
+// a 500. The local copy is written alongside the forward and lands anyway, so
+// the primary does not say the write was refused before append. A body over
+// the replica's close threshold, which it answers without reading and closes
+// the connection on, still brings the 503 back. A replica that fails the
+// forward otherwise still makes it a 500.
+func TestPostHandlerAnswers503WhenAReplicaRefusesItsForward(t *testing.T) {
+	vid := needle.VolumeId(849300203)
+	allocate := func(vs *VolumeServer) {
+		vs.store = newTraversalTestStore(t.TempDir())
+		t.Cleanup(vs.store.Close)
+		_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: uint32(vid), Replication: "001", Version: uint32(needle.GetCurrentVersion())})
+		require.NoError(t, err)
+		vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+		vs.fileSizeLimitBytes = 1 << 20
+	}
+	const replicaLimit = 1 << 20
+	replicaVs := newUploadLimitVolumeServer(replicaLimit, 0, 5*time.Second)
+	allocate(replicaVs)
+	var failReplica atomic.Bool
+	replica := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failReplica.Load() {
+			writeJsonError(w, r, http.StatusInternalServerError, errors.New("replica disk failed"))
+			return
+		}
+		replicaVs.handleUploadRequest(w, r)
+	}))
+
+	primary := &master_pb.Location{}
+	vs := newProxyTestVolumeServer(t, vid.String(), []*master_pb.Location{primary, {Url: strings.TrimPrefix(replica.URL, "http://")}}, nil)
+	allocate(vs)
+	primary.Url = util.JoinHostPort(vs.store.Ip, vs.store.Port)
+
+	stored := func(s *storage.Store, fid *needle.FileId) bool {
+		_, err := s.ReadVolumeNeedle(vid, &needle.Needle{Id: fid.Key, Cookie: fid.Cookie}, nil, nil)
+		return err == nil
+	}
+	const large = uploadRejectCloseThreshold + 1
+	for i, tc := range []struct {
+		name       string
+		size       int
+		inFlight   int64
+		fail       bool
+		code       int
+		retryAfter string
+	}{
+		{name: "replica has budget", size: 16, code: http.StatusCreated},
+		{name: "replica over its upload limit", size: 16, inFlight: replicaLimit + 1, code: http.StatusServiceUnavailable, retryAfter: "1"},
+		{name: "large body, replica has budget", size: large, code: http.StatusCreated},
+		{name: "large body, replica over its upload limit", size: large, inFlight: replicaLimit + 1, code: http.StatusServiceUnavailable, retryAfter: "1"},
+		{name: "replica fails the write", size: 16, fail: true, code: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			atomic.StoreInt64(&replicaVs.inFlightUploadDataSize, tc.inFlight)
+			failReplica.Store(tc.fail)
+			fid := needle.NewFileId(vid, uint64(i+1), 0x1234)
+			// Random, so the volume server does not compress it below the
+			// close threshold.
+			data := make([]byte, tc.size)
+			_, _ = rand.Read(data)
+			req := httptest.NewRequest(http.MethodPost, "/"+fid.String(), bytes.NewReader(data))
+			req.Header.Set("Content-Type", "application/octet-stream")
+			resp := httptest.NewRecorder()
+
+			vs.PostHandler(resp, req)
+
+			require.Equal(t, tc.code, resp.Code, resp.Body.String())
+			require.Equal(t, tc.retryAfter, resp.Header().Get("Retry-After"))
+			require.Empty(t, resp.Header().Get(util_http.WriteOutcomeHeader))
+			require.True(t, stored(vs.store, fid), "the local copy is written alongside the forward")
+			require.Equal(t, tc.code == http.StatusCreated, stored(replicaVs.store, fid))
+			require.Equal(t, tc.inFlight, atomic.LoadInt64(&replicaVs.inFlightUploadDataSize))
 		})
 	}
 }
