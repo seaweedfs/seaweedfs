@@ -94,6 +94,7 @@ type Filer struct {
 	BuildGuardedRemoteClient      RemoteStorageClientBuilder
 	AllowUntrustedRemoteEndpoints bool
 	DisableRemoteLazyFetch        bool // nothing is imported from a remote on access: no stat on a lookup that misses, no lazy listing
+	SkipEmptyMembershipConfirm    bool // the leader's first empty peer list is final: this filer is the only member its cluster can have yet
 	webhooks                      managedWebhooks
 	lazyFetchGroup                singleflight.Group
 	lazyListGroup                 singleflight.Group
@@ -407,7 +408,8 @@ const peerLookupTimeout = 10 * time.Second
 // re-polled: a freshly elected leader may not yet have the filers' reconnects,
 // so an immediate empty answer can just mean membership has not migrated yet.
 // It must stay below the health window a fresh filer gets to start serving
-// (weed mini allows 6s) — a filerless cluster pays the whole window per start.
+// (weed mini allows 6s) — a filerless cluster pays the whole window per start,
+// unless the filer is the only member its cluster can have yet.
 const leaderSettleTimeout = 3 * time.Second
 const leaderSettleInterval = time.Second
 
@@ -440,7 +442,10 @@ func (f *Filer) ListExistingPeerUpdates(ctx context.Context) (existingNodes []*m
 		}
 	}
 	if leader != "" {
-		settleDeadline := time.Now().Add(leaderSettleTimeout)
+		settleDeadline := time.Now()
+		if !f.SkipEmptyMembershipConfirm {
+			settleDeadline = settleDeadline.Add(leaderSettleTimeout)
+		}
 		for {
 			lookupCtx, cancel := context.WithTimeout(ctx, peerLookupTimeout)
 			nodes, listErr := cluster.ListExistingPeerUpdates(lookupCtx, leader, f.masterGrpcDialOption(), f.MasterClient.FilerGroup, cluster.FilerType)
