@@ -214,6 +214,17 @@ func TestReplicateRemoteOnlyRenameKeepsOldBackup(t *testing.T) {
 	if !equalStrings(s.ordered, []string{"move"}) {
 		t.Fatalf("native rename called %v, want move", s.ordered)
 	}
+
+	// Once the bytes are cached, a copy-based sink can publish the new name.
+	r.sink = s
+	s.ordered = nil
+	event.NewEntry.Chunks = []*filer_pb.FileChunk{{FileId: "1,aa", Size: 4}}
+	if err := r.Replicate(t.Context(), "/source/old", event); err != nil {
+		t.Fatal(err)
+	}
+	if !equalStrings(s.ordered, []string{"create", "delete"}) {
+		t.Fatalf("cached rename called %v, want create then delete", s.ordered)
+	}
 }
 
 // A sink with a native move (the filer) relocates a rename via MoveEntry — never

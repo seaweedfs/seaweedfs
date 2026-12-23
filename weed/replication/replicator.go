@@ -126,19 +126,7 @@ func (r *Replicator) Replicate(ctx context.Context, key string, message *filer_p
 	}
 
 	if oldSinkKey != newSinkKey {
-		// A real move: the path changed. UpdateEntry cannot move an entry.
-		if mover, ok := r.sink.(sink.EntryMover); ok {
-			glog.V(4).Infof("moving %v => %v", oldSinkKey, newSinkKey)
-			return mover.MoveEntry(oldSinkKey, newSinkKey, oldEntry, newEntry, message.Signatures)
-		}
-		// Sinks without a native move: create at the new key first, then delete the
-		// old, so a crash between the two leaves the entry visible under both names
-		// rather than gone.
-		glog.V(4).Infof("creating renamed %v", newSinkKey)
-		if err := sink.CreateRenameTarget(r.sink, newSinkKey, util.FullPath(newFullPath), newEntry, message.Signatures); err != nil {
-			return fmt.Errorf("create renamed entry %v: %w", newSinkKey, err)
-		}
-		return sink.DeleteEntryVersion(r.sink, oldSinkKey, oldEntry, 0, false, false, message.Signatures)
+		return ReplicateRename(r.sink, oldSinkKey, newSinkKey, util.FullPath(newFullPath), message, 0)
 	}
 
 	// oldSinkKey == newSinkKey: pure in-place update (same path, content/attrs changed).
@@ -153,6 +141,33 @@ func (r *Replicator) Replicate(ctx context.Context, key string, message *filer_p
 	}
 	glog.V(4).Infof("creating missing %v", newSinkKey)
 	return r.sink.CreateEntry(newSinkKey, newEntry, message.Signatures)
+}
+
+// ReplicateRename moves a watched entry when the sink should remove the old name.
+// Pass zero for mutationTsNs when the notification has no timestamp.
+func ReplicateRename(dst sink.ReplicationSink, oldKey, newKey string, sourcePath util.FullPath, event *filer_pb.EventNotification, mutationTsNs int64) error {
+	if mover, ok := dst.(sink.EntryMover); ok {
+		glog.V(4).Infof("moving %v => %v", oldKey, newKey)
+		return mover.MoveEntry(oldKey, newKey, event.OldEntry, event.NewEntry, event.Signatures)
+	}
+
+	// File sinks skip uncached remote content without an error. Skip the
+	// whole rename in that case so we keep the copy under its old name.
+	if !event.NewEntry.IsDirectory {
+		if skip, err := repl_util.SkipRemoteOnly(newKey, event.NewEntry); skip || err != nil {
+			return err
+		}
+	}
+
+	// Publish the new name first so an interrupted copy leaves the old one intact.
+	glog.V(4).Infof("creating renamed %v", newKey)
+	if err := sink.CreateRenameTarget(dst, newKey, sourcePath, event.NewEntry, event.Signatures); err != nil {
+		return fmt.Errorf("create renamed entry %v: %w", newKey, err)
+	}
+	if err := sink.DeleteEntryVersion(dst, oldKey, event.OldEntry, mutationTsNs, false, false, event.Signatures); err != nil {
+		return fmt.Errorf("delete old entry %v: %w", oldKey, err)
+	}
+	return nil
 }
 
 func (r *Replicator) isExcluded(path string) bool {
