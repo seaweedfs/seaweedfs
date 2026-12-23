@@ -126,7 +126,7 @@ func (wfs *WFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
 	// into EIO. The deadline still keeps close() from hanging forever against an
 	// overwhelmed filer without failing benign flushes. doFlush charges it only
 	// for the commit's filer calls, so a slow upload cannot use it up.
-	status := wfs.doFlush(context.Background(), fh, in.Uid, in.Gid, allowAsync, metadataFlushTimeout)
+	status := wfs.flushAndFollow(fh, in.Uid, in.Gid, allowAsync)
 	if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner) {
 		wfs.forgetLockOwner(in.NodeId, in.LockOwner)
 	}
@@ -160,8 +160,22 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 	}
 
 	// Fsync is an explicit sync request — always flush synchronously
-	return wfs.doFlush(context.Background(), fh, in.Uid, in.Gid, false, metadataFlushTimeout)
+	return wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
 
+}
+
+// flushAndFollow is doFlush for a close or an fsync. After another client has
+// renamed, removed or replaced the file, the filer refuses the flush until the
+// event of that is here. From then on the handle publishes under the file's new
+// name, or nowhere when the file is gone. So it waits for the event.
+func (wfs *WFS) flushAndFollow(fh *FileHandle, uid, gid uint32, allowAsync bool) fuse.Status {
+	for moves := 0; ; moves++ {
+		name := fh.FullPath()
+		code := wfs.doFlush(context.Background(), fh, uid, gid, allowAsync, metadataFlushTimeout)
+		if code != fuse.EIO || moves == maxContentFlushMerges || !wfs.awaitTakenName(fh, name) {
+			return code
+		}
+	}
 }
 
 // doFlush uploads the handle's dirty data, then commits its metadata to the

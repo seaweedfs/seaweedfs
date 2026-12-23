@@ -88,6 +88,41 @@ func (wfs *WFS) awaitLostName(header *fuse.InHeader, name util.FullPath, since t
 	return fuse.Status(syscall.ESTALE)
 }
 
+// awaitTakenName reports whether the event comes, within lostNameWait, of
+// another client's change that took name from the handle's file. It does not
+// wait when the filer has the file there, nor for a file opened for writing as
+// shortly before: the name may have been gone by then, and the open was meant
+// for what has it now.
+func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), lostNameWait)
+	defer cancel()
+	if start.Sub(time.Unix(0, fh.openedToWrite.Load())) < lostNameWait || !wfs.lostNameOnFiler(ctx, fh, name, nil) {
+		return false
+	}
+	for ; time.Since(start) < lostNameWait && !wfs.keepsTakenName(fh, name); time.Sleep(5 * time.Millisecond) {
+		if inode, found := wfs.inodeToPath.GetInode(name); !found || inode != fh.inode {
+			// The table is changed first, then the handle.
+			if !wfs.metaCache.WaitForEntryInvalidationsWithin(lostNameWait) {
+				return false
+			}
+			// A hard-linked file without a name here may have one elsewhere:
+			// a flush of it is not that of a removed file.
+			_, named := wfs.inodeToPath.GetPath(fh.inode)
+			return named == fuse.OK || len(fh.baseEntry.Load().GetHardLinkId()) == 0
+		}
+	}
+	return false
+}
+
+// keepsTakenName reports whether the event came and left the handle at name,
+// which another client's file has.
+func (wfs *WFS) keepsTakenName(fh *FileHandle, name util.FullPath) bool {
+	lock := wfs.fhLockTable.AcquireLock("keepsTakenName", fh.fh, util.SharedLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	return fh.takenName == name
+}
+
 type flushNameKey struct{}
 
 // flushName keeps a flush to path: if the file lost it, the flush fails with

@@ -1727,6 +1727,9 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			fh.adoptPeerBase(proto.Clone(candidate).(*filer_pb.Entry))
 			fh.advanceEntryVersion(candidateTsNs, 0)
 		}
+		if fh.takenName = ""; replacedByAnotherFile(candidate, base) {
+			fh.takenName = filePath
+		}
 		return
 	}
 	// Another file has the name: a peer renamed it over the one this handle
