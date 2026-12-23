@@ -7,7 +7,7 @@ import (
 	"os"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
+	"github.com/seaweedfs/seaweedfs/weed/security/user"
 )
 
 // StdioUser picks the account for an SFTP session on stdin/stdout, where
@@ -62,6 +62,7 @@ func ServeStdio(options *SFTPServiceOptions, u *user.User, rw io.ReadWriteCloser
 		options.BucketsDir,
 	)
 	fs.downloads = newDownloads(options)
+	fs.sseKeyManager = options.SSEKeyManager
 	if u.HomeDir != "/" {
 		if err := fs.EnsureHomeDirectory(); err != nil {
 			glog.Errorf("Failed to ensure home directory for user %s: %v", u.Username, err)

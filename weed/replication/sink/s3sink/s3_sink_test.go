@@ -90,7 +90,6 @@ func newCapturingS3Sink(t *testing.T) (*S3Sink, *capturePutRoundTripper) {
 		conn:                awss3.New(sess),
 		bucket:              "bucket",
 		uploaderConcurrency: 1,
-		uploaderPartSizeMb:  5,
 	}
 	return s, rt
 }

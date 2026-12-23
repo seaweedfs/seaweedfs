@@ -69,6 +69,9 @@ type Session struct {
 
 	// StatSN advances per SCSI Response the target sends.
 	statSN uint32
+	// expCmdSN is the CmdSN expected of the next non-immediate request.
+	// Every PDU that carries ExpCmdSN and MaxCmdSN takes them from here.
+	expCmdSN uint32
 
 	// Negotiator drives multi-round login parameter exchange.
 	// negCfg + resolver + lister are injected by Target at
@@ -215,7 +218,12 @@ func (s *Session) loginPhase() error {
 			return fmt.Errorf("%w: expected Login-Request, got %s",
 				ErrLoginInvalidRequest, OpcodeName(pdu.Opcode()))
 		}
+		// Numbering starts at the leading login, which is immediate.
+		s.expCmdSN = pdu.CmdSN()
 		resp := neg.HandleLoginPDU(pdu, s.resolver)
+		if resp.LoginStatusClass() == LoginStatusSuccess {
+			s.setCmdWindow(resp)
+		}
 		if err := WritePDU(s.conn, resp); err != nil {
 			return err
 		}
@@ -265,7 +273,27 @@ func (s *Session) nextPDU() (*PDU, error) {
 	return ReadPDU(s.conn)
 }
 
+// countCmdSN moves expCmdSN past a non-immediate request. An immediate one
+// does not advance CmdSN (RFC 7143 4.2.2.1), and Data-Out carries none.
+func (s *Session) countCmdSN(req *PDU) {
+	switch req.Opcode() {
+	case OpSCSICmd, OpSCSITaskMgmt, OpTextReq, OpLogoutReq, OpNOPOut:
+		if !req.Immediate() {
+			s.expCmdSN = req.CmdSN() + 1
+		}
+	}
+}
+
+// cmdSNWindow is the number of commands the initiator may have in flight.
+const cmdSNWindow = 32
+
+func (s *Session) setCmdWindow(resp *PDU) {
+	resp.SetExpCmdSN(s.expCmdSN)
+	resp.SetMaxCmdSN(s.expCmdSN + cmdSNWindow - 1)
+}
+
 func (s *Session) dispatch(ctx context.Context, pdu *PDU) error {
+	s.countCmdSN(pdu)
 	switch pdu.Opcode() {
 	case OpSCSICmd:
 		// Discovery sessions reject SCSI commands per RFC 7143
@@ -278,6 +306,11 @@ func (s *Session) dispatch(ctx context.Context, pdu *PDU) error {
 			return fmt.Errorf("SCSI handler not configured for this session")
 		}
 		return s.handleSCSICmd(ctx, pdu)
+	case OpSCSITaskMgmt:
+		if s.negResult.SessionType == SessionTypeDiscovery {
+			return fmt.Errorf("task management request in Discovery session")
+		}
+		return s.handleTaskMgmt(pdu)
 	case OpSCSIDataOut:
 		// In the minimal session, SCSI-Cmd carries immediate data
 		// for all writes (see handleSCSICmd). A stray Data-Out
@@ -308,8 +341,7 @@ func (s *Session) handleTextReq(req *PDU) error {
 	// Text-Response advances StatSN like a SCSI-Response would.
 	s.statSN++
 	resp.SetStatSN(s.statSN)
-	resp.SetExpCmdSN(req.CmdSN() + 1)
-	resp.SetMaxCmdSN(req.CmdSN() + 32)
+	s.setCmdWindow(resp)
 	return WritePDU(s.conn, resp)
 }
 
@@ -338,6 +370,15 @@ func (s *Session) handleSCSICmd(ctx context.Context, req *PDU) error {
 	cdb := req.CDB()
 	edtl := req.ExpectedDataTransferLength()
 	isWrite := req.OpSpecific1()&FlagW != 0
+
+	// The target has LUN 0 only. REPORT LUNS is answered on any LUN.
+	if req.LUN() != 0 && cdb[0] != ScsiReportLuns {
+		result := absentLUN(cdb)
+		if len(result.Data) > 0 {
+			return s.sendDataInWithStatus(req, result)
+		}
+		return s.sendSCSIResponse(req, result)
+	}
 
 	var dataOut []byte
 	if isWrite && edtl > 0 {
@@ -457,8 +498,7 @@ func (s *Session) collectWriteData(req *PDU, edtl uint32) ([]byte, error) {
 		// StatSN on R2T is a snapshot of the current StatSN (no
 		// increment — R2T doesn't carry status).
 		r2t.SetStatSN(s.statSN)
-		r2t.SetExpCmdSN(req.CmdSN() + 1)
-		r2t.SetMaxCmdSN(req.CmdSN() + 32)
+		s.setCmdWindow(r2t)
 		r2t.SetR2TSN(r2tsn)
 		r2t.SetBufferOffset(received)
 		r2t.SetDesiredDataLength(desired)
@@ -500,6 +540,10 @@ func (s *Session) collectWriteData(req *PDU, edtl uint32) ([]byte, error) {
 }
 
 func (s *Session) sendDataInWithStatus(req *PDU, r SCSIResult) error {
+	// Nothing may be transferred: the status and residual go in a response.
+	if req.ExpectedDataTransferLength() == 0 {
+		return s.sendSCSIResponse(req, r)
+	}
 	writer := newDataInWriter(s.negResult.MaxRecvDataSegLen)
 	pdus := writer.build(req, r)
 	for _, p := range pdus {
@@ -508,8 +552,7 @@ func (s *Session) sendDataInWithStatus(req *PDU, r SCSIResult) error {
 			s.statSN++
 			p.SetStatSN(s.statSN)
 		}
-		p.SetExpCmdSN(req.CmdSN() + 1)
-		p.SetMaxCmdSN(req.CmdSN() + 32)
+		s.setCmdWindow(p)
 		if err := WritePDU(s.conn, p); err != nil {
 			return err
 		}
@@ -524,12 +567,16 @@ func (s *Session) sendSCSIResponse(req *PDU, r SCSIResult) error {
 	p.BHS[1] = FlagF
 	p.SetSCSIResponse(ISCSIRespCompleted)
 	p.SetSCSIStatusByte(r.Status)
+	// A write has taken all it expected. For any other command, report how
+	// the data it had differs from what the initiator expected.
+	if r.Status == StatusGood && req.OpSpecific1()&FlagW == 0 {
+		setResidualFlags(p, req.ExpectedDataTransferLength(), len(r.Data))
+	}
 	p.SetLUN(req.LUN())
 	p.SetInitiatorTaskTag(req.InitiatorTaskTag())
 	s.statSN++
 	p.SetStatSN(s.statSN)
-	p.SetExpCmdSN(req.CmdSN() + 1)
-	p.SetMaxCmdSN(req.CmdSN() + 32)
+	s.setCmdWindow(p)
 	// iSCSI SCSI Response data segment carries a two-byte
 	// SenseLength followed by fixed-format sense data (RFC 7143
 	// §10.4.7). REQUEST SENSE still returns raw SPC sense bytes;
@@ -556,8 +603,7 @@ func (s *Session) handleLogout(req *PDU) error {
 	resp.SetInitiatorTaskTag(req.InitiatorTaskTag())
 	s.statSN++
 	resp.SetStatSN(s.statSN)
-	resp.SetExpCmdSN(req.CmdSN() + 1)
-	resp.SetMaxCmdSN(req.CmdSN() + 32)
+	s.setCmdWindow(resp)
 	// Response code 0 = "connection/session closed successfully".
 	if err := WritePDU(s.conn, resp); err != nil {
 		return err
@@ -567,6 +613,10 @@ func (s *Session) handleLogout(req *PDU) error {
 }
 
 func (s *Session) handleNOPOut(req *PDU) error {
+	// A NOP-Out without a task tag asks for no answer (RFC 7143 11.18.1).
+	if req.InitiatorTaskTag() == 0xFFFFFFFF {
+		return nil
+	}
 	// Echo back as NOP-In, preserving the initiator's ITT.
 	resp := &PDU{}
 	resp.SetOpcode(OpNOPIn)
@@ -575,10 +625,14 @@ func (s *Session) handleNOPOut(req *PDU) error {
 	resp.SetInitiatorTaskTag(req.InitiatorTaskTag())
 	// Target Transfer Tag = 0xFFFFFFFF for unsolicited NOP-In.
 	resp.SetTargetTransferTag(0xFFFFFFFF)
+	// The ping data comes back, cut at what the initiator receives (11.19).
+	resp.DataSegment = req.DataSegment
+	if limit := s.negResult.MaxRecvDataSegLen; limit > 0 && len(resp.DataSegment) > limit {
+		resp.DataSegment = resp.DataSegment[:limit]
+	}
 	s.statSN++
 	resp.SetStatSN(s.statSN)
-	resp.SetExpCmdSN(req.CmdSN() + 1)
-	resp.SetMaxCmdSN(req.CmdSN() + 32)
+	s.setCmdWindow(resp)
 	return WritePDU(s.conn, resp)
 }
 

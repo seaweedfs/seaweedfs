@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // acquireRenamePathLocks holds both paths across commit and notification so a
@@ -32,6 +33,20 @@ func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unl
 	return filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
 }
 
+// lockLinkWrite takes the lock of a hard-linked file, after the path lock of the
+// name a write goes through. The names have path locks of their own and share
+// one record: writes through two of them would both find the file as they
+// expect it, and the later one would undo the other.
+func (fs *FilerServer) lockLinkWrite(intention string, hardLinkId []byte) (unlock func()) {
+	if len(hardLinkId) == 0 {
+		return func() {}
+	}
+	fs.linkLockOnce.Do(func() { fs.linkLockTable = util.NewLockTable[string]() })
+	id := string(hardLinkId)
+	lock := fs.linkLockTable.AcquireLock(intention, id, util.ExclusiveLock)
+	return func() { fs.linkLockTable.ReleaseLock(id, lock) }
+}
+
 func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
 
 	glog.V(1).Infof("AtomicRenameEntry %v", req)
@@ -45,16 +60,24 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 }
 
 // atomicRenameEntry renames on this filer. A routed rename may be forwarded
-// to, or have been forwarded from, its source's write owner. check, if any, may
-// refuse the rename under its path locks; a forwarded rename does not run it.
+// to, or have been forwarded from, the write owner of its source or of its
+// target (renameRoutePath). check, if any, may refuse the rename under its path
+// locks; a forwarded rename does not run it.
 func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest, routed bool, check func(ctx context.Context, oldEntry *filer.Entry) error) (*filer_pb.AtomicRenameEntryResponse, error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
 
 	oldPath := oldParent.Child(req.OldName)
-	if routed && req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, entryRouteKey(oldPath)); err != nil {
-			return nil, err
+	if routed {
+		routePath, byTarget := fs.renameRoutePath(ctx, req.FailIfTargetExists, oldPath, newParent.Child(req.NewName))
+		if req.IsMoved {
+			if err := fs.checkForwardedWrite(ctx, entryRouteKey(routePath)); err != nil {
+				return nil, err
+			}
+		} else if byTarget {
+			if resp, handled, forwardErr := fs.forwardAtomicRenameEntry(ctx, req, routePath); handled {
+				return resp, forwardErr
+			}
 		}
 	}
 	if err := fs.filer.CanRename(ctx, oldParent, newParent, req.OldName); err != nil {
@@ -102,6 +125,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 
 		// The check runs under the rename path locks, which CreateEntry on the same
 		// filer also takes, so a target created concurrently cannot slip through.
+		// Across filers on one store, renameRoutePath has them meet on one.
 		if req.FailIfTargetExists && newParent.Child(req.NewName) != oldParent.Child(req.OldName) {
 			if _, findErr := fs.filer.FindEntry(ctx, newParent.Child(req.NewName)); findErr == nil {
 				return false, fmt.Errorf("%s/%s: %w", req.NewDirectory, req.NewName, filer_pb.ErrEntryAlreadyExists)
@@ -143,9 +167,16 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
 
 	oldPath := oldParent.Child(req.OldName)
-	if routed && req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, entryRouteKey(oldPath)); err != nil {
-			return err
+	if routed {
+		routePath, byTarget := fs.renameRoutePath(ctx, req.FailIfTargetExists, oldPath, newParent.Child(req.NewName))
+		if req.IsMoved {
+			if err := fs.checkForwardedWrite(ctx, entryRouteKey(routePath)); err != nil {
+				return err
+			}
+		} else if byTarget {
+			if handled, forwardErr := fs.forwardStreamRenameEntry(req, stream, routePath); handled {
+				return forwardErr
+			}
 		}
 	}
 	if err := fs.filer.CanRename(ctx, oldParent, newParent, req.OldName); err != nil {
@@ -189,7 +220,8 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		if req.FailIfTargetExists {
 			// Under the rename's path locks and inside its transaction, so no
 			// create of the target on this filer lands between the check and
-			// the move.
+			// the move. Across filers on one store, renameRoutePath has them
+			// meet on one.
 			target := newParent.Child(req.NewName)
 			if _, err := fs.filer.FindEntry(ctx, target); err == nil {
 				return false, status.Errorf(codes.AlreadyExists, "%s: %v", target, filer_pb.ErrEntryAlreadyExists)
@@ -350,6 +382,11 @@ func (fs *FilerServer) finishRename(ctx context.Context, effects *renameEffects,
 	if len(effects.pendingChunkDeletes) > 0 {
 		fs.filer.DeleteChunksNotRecursive(effects.pendingChunkDeletes)
 	}
+	for _, event := range effects.metadataEvents {
+		if event.checkParents {
+			fs.ensureParentsAfterCommit(ctx, event.newEntry, false)
+		}
+	}
 	fs.finishRemoteCopies(ctx, effects.pendingRemoteCopies)
 	applyRemoteCopies(effects.metadataEvents, effects.pendingRemoteCopies)
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
@@ -393,6 +430,9 @@ type metadataEvent struct {
 	// The old entry's remote object is deleted once the rename has committed:
 	// it was copied to the new key, or belonged to an overwritten target.
 	deleteOldRemote bool
+	// The new entry's parents were looked up inside the transaction only
+	// (ensureParentsAfterCommit).
+	checkParents bool
 }
 
 // releaseMetadataEventStamps drops the commit stamps queued events would
@@ -589,7 +629,19 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			return fmt.Errorf("%s: %w", existingTarget.FullPath, filer_pb.ErrExistingIsFile)
 		}
 	}
-	if err := filer.CheckLockMark(ctx, sourceEntry, nil); err != nil {
+	checked := sourceEntry
+	if len(entry.HardLinkId) > 0 && !fs.filer.TransactionCovers(ctx, oldPath, newPath) {
+		// The moved name takes the file's record, which a write through another
+		// name may have marked since. The store would refuse it after the target
+		// is gone, and no transaction brings that back: check the record now, and
+		// no write here marks it until the move is stored.
+		defer fs.lockLinkWrite("AtomicRenameEntry", entry.HardLinkId)()
+		var err error
+		if checked, err = fs.filer.FindEntry(ctx, oldPath); err != nil {
+			return err
+		}
+	}
+	if err := filer.CheckLockMark(ctx, checked, nil); err != nil {
 		return err
 	}
 	if err := filer.CheckLockMark(ctx, existingTarget, entry); err != nil {
@@ -621,6 +673,10 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	remoteEntry := entry.Remote
 	if copiedRemote != nil {
 		remoteEntry = copiedRemote
+	} else if !deferredCopy && remoteEntry.GetLastLocalSyncTsNs() > 0 && len(entry.GetChunks()) > 0 {
+		// no remote key holds the local copy until remote.sync uploads it to the new one
+		remoteEntry = proto.Clone(remoteEntry).(*filer_pb.RemoteEntry)
+		remoteEntry.LastLocalSyncTsNs = 0
 	}
 
 	// A file renamed over a file is written over the target with one store
@@ -667,15 +723,16 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 
 	// add to new directory
 	newEntry := &filer.Entry{
-		FullPath:        newPath,
-		Attr:            entry.Attr,
-		Chunks:          entry.GetChunks(),
-		Extended:        entry.Extended,
-		Content:         entry.Content,
-		HardLinkCounter: entry.HardLinkCounter,
-		HardLinkId:      entry.HardLinkId,
-		Remote:          remoteEntry,
-		Quota:           entry.Quota,
+		FullPath:           newPath,
+		Attr:               entry.Attr,
+		Chunks:             entry.GetChunks(),
+		Extended:           entry.Extended,
+		Content:            entry.Content,
+		HardLinkCounter:    entry.HardLinkCounter,
+		HardLinkId:         entry.HardLinkId,
+		Remote:             remoteEntry,
+		Quota:              entry.Quota,
+		WORMEnforcedAtTsNs: entry.WORMEnforcedAtTsNs,
 	}
 	defer func() {
 		// On failure no covering event adopts the insert's stamp.
@@ -726,7 +783,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		// Peers replay events into their own store, so a new parent only
 		// reaches them through its own create event, published before the move.
 		for _, parent := range createdParents {
-			*metadataEvents = append(*metadataEvents, metadataEvent{newEntry: parent})
+			*metadataEvents = append(*metadataEvents, metadataEvent{newEntry: parent, checkParents: fs.filer.TransactionCovers(ctx, parent.FullPath)})
 		}
 		if createErr != nil {
 			return createErr
@@ -785,6 +842,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		oldEntry:        sourceEntry,
 		newEntry:        newEntry,
 		deleteOldRemote: copiedRemote != nil || deferredCopy,
+		checkParents:    !skipTargetLookup && fs.filer.TransactionCovers(ctx, newPath),
 	})
 	selfEvent := len(*metadataEvents) - 1
 	keepOldRemote := copiedRemote != nil || deferredCopy

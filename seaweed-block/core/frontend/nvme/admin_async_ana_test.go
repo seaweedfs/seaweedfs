@@ -9,6 +9,8 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/nvme"
 )
 
+const anaLogPage = 0x0C
+
 type mutableANAEventProvider struct {
 	state       atomic.Uint32
 	changeCount atomic.Uint64
@@ -53,10 +55,82 @@ func TestNVMeAER_CompletesOnANAChangeNotice(t *testing.T) {
 	_, cli := newANAHarness(t, ana)
 
 	aerCID := cli.adminAER(t)
-	_ = cli.admin.(*net.TCPConn).SetReadDeadline(time.Now().Add(2 * time.Second))
-	waitForANAChangeCountRead(t, ana)
+	expectNoANANotice(t, cli, ana)
 	ana.changeCount.Store(8)
+	expectANANotice(t, cli, aerCID)
+}
 
+// A path whose replica becomes healthy keeps its epoch, so its change count.
+func TestNVMeAER_CompletesOnANAStateChange(t *testing.T) {
+	ana := newMutableANAEventProvider(nvme.ANAInaccessible, 7)
+	_, cli := newANAHarness(t, ana)
+
+	aerCID := cli.adminAER(t)
+	expectNoANANotice(t, cli, ana)
+	ana.state.Store(uint32(nvme.ANAOptimized))
+	expectANANotice(t, cli, aerCID)
+}
+
+// The path changed while no request was parked: the next one completes. The
+// notice after it waits until the host has read the log page.
+func TestNVMeAER_OneNoticeUntilTheHostReadsTheANALogPage(t *testing.T) {
+	ana := newMutableANAEventProvider(nvme.ANAInaccessible, 7)
+	_, cli := newANAHarness(t, ana)
+
+	ana.state.Store(uint32(nvme.ANAChange))
+	expectANANotice(t, cli, cli.adminAER(t))
+
+	ana.state.Store(uint32(nvme.ANANonOptimized))
+	aerCID := cli.adminAER(t)
+	expectNoANANotice(t, cli, ana)
+
+	status, _ := cli.adminGetLogPage(t, anaLogPage, 12)
+	expectStatusSuccess(t, status, "GetLogPage(ANA)")
+	expectNoANANotice(t, cli, ana)
+	ana.state.Store(uint32(nvme.ANAOptimized))
+	expectANANotice(t, cli, aerCID)
+}
+
+// The host is optimized at Connect, then reads the log page while the path is
+// inaccessible: that is what it knows from then on, unless the read failed or
+// retained the event.
+func TestNVMeAER_FollowsTheANALogPageTheHostRead(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset uint32
+		retain bool
+		now    nvme.ANAState
+		notice bool
+	}{
+		{"the state read is over", 0, false, nvme.ANAOptimized, true},
+		{"the state read is current", 0, false, nvme.ANAInaccessible, false},
+		{"the read retained the event", 0, true, nvme.ANAInaccessible, true},
+		{"the read failed", 4096, false, nvme.ANAInaccessible, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ana := newMutableANAEventProvider(nvme.ANAOptimized, 7)
+			_, cli := newANAHarness(t, ana)
+
+			ana.state.Store(uint32(nvme.ANAInaccessible))
+			status, _ := cli.adminGetLogPageAt(t, anaLogPage, 12, tc.offset, tc.retain)
+			if failed := status != 0; failed != (tc.offset > 0) {
+				t.Fatalf("GetLogPage(ANA) at offset %d: status 0x%04x", tc.offset, status)
+			}
+			ana.state.Store(uint32(tc.now))
+
+			aerCID := cli.adminAER(t)
+			if !tc.notice {
+				expectNoANANotice(t, cli, ana)
+				return
+			}
+			expectANANotice(t, cli, aerCID)
+		})
+	}
+}
+
+func expectANANotice(t *testing.T, cli *nvmeClient, aerCID uint16) {
+	t.Helper()
+	_ = cli.admin.(*net.TCPConn).SetReadDeadline(time.Now().Add(2 * time.Second))
 	resp := recvCapsuleResp(t, cli.adminR)
 	if resp.CID != aerCID {
 		t.Fatalf("AER completion CID=%d want %d", resp.CID, aerCID)
@@ -70,14 +144,25 @@ func TestNVMeAER_CompletesOnANAChangeNotice(t *testing.T) {
 	_ = cli.admin.(*net.TCPConn).SetReadDeadline(time.Time{})
 }
 
-func waitForANAChangeCountRead(t *testing.T, ana *mutableANAEventProvider) {
+// expectNoANANotice lets the target look at the path a few times. The next
+// answer on the queue must then be the Keep Alive's, not the parked AER's.
+func expectNoANANotice(t *testing.T, cli *nvmeClient, ana *mutableANAEventProvider) {
 	t.Helper()
+	waitForANAChangeCountRead(t, ana, 3)
+	expectStatusSuccess(t, cli.adminKeepAlive(t), "Keep Alive with a parked AER")
+}
+
+// waitForANAChangeCountRead waits until the target has read the change count
+// reads more times.
+func waitForANAChangeCountRead(t *testing.T, ana *mutableANAEventProvider, reads uint32) {
+	t.Helper()
+	want := ana.calls.Load() + reads
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if ana.calls.Load() > 0 {
+		if ana.calls.Load() >= want {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("server did not read ANA change count baseline")
+	t.Fatal("server did not read ANA change count")
 }

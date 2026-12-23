@@ -105,9 +105,13 @@ func (s *sseCSIStage) publicationSize() uint64 {
 
 func (fh *FileHandle) hasDirtySSEStage() bool {
 	fh.entryLock.RLock()
-	dirty := fh.sseStage != nil && (fh.sseStage.dirty || fh.sseStage.resize != nil)
+	dirty := fh.hasDirtySSEStageLocked()
 	fh.entryLock.RUnlock()
 	return dirty
+}
+
+func (fh *FileHandle) hasDirtySSEStageLocked() bool {
+	return fh.sseStage != nil && (fh.sseStage.dirty || fh.sseStage.resize != nil)
 }
 
 // A new open can share this handle before the failed writer's Release.
@@ -251,10 +255,10 @@ func sseCSIBaseETag(base *filer_pb.Entry, oldSize uint64) string {
 }
 
 func (wfs *WFS) validateCSIEncryptedBase(path util.FullPath, fh *FileHandle, base *filer_pb.Entry) (uint64, int64, fuse.Status) {
-	inode, crtime, linked := fh.fileIdentity()
+	inode, crtime, link := fh.fileIdentity()
 	a := base.GetAttributes()
 	if a == nil || !os.FileMode(a.GetFileMode()).IsRegular() || base.GetIsDirectory() || inode == 0 || a.GetInode() != inode || a.GetCrtime() != crtime ||
-		linked || len(base.GetHardLinkId()) != 0 || a.GetSymlinkTarget() != "" || base.GetRemoteEntry() != nil ||
+		len(link) != 0 || len(base.GetHardLinkId()) != 0 || a.GetSymlinkTarget() != "" || base.GetRemoteEntry() != nil ||
 		(a.GetFileMode()&syscall.S_IFMT != 0 && a.GetFileMode()&syscall.S_IFMT != syscall.S_IFREG) {
 		return 0, 0, fuse.ENOTSUP
 	}
@@ -856,6 +860,9 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 		return fuse.EIO
 	}
 	defer unlock()
+	if only := flushNameFrom(ctx).path; only != "" && (fh.isDeleted || path != only) {
+		return nameLost
+	}
 	if fh.sseWriteErr != fuse.OK {
 		return fh.sseWriteErr
 	}

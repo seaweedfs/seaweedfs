@@ -506,3 +506,71 @@ func TestAzureDeleteBucketOfAMissingContainerSucceeds(t *testing.T) {
 		})
 	}
 }
+
+// oneBlobContainer answers for a container with one blob as Azure does: the ETag
+// of a listing has no quotes, that of a response header has.
+type oneBlobContainer struct {
+	etag    string
+	deleted bool
+}
+
+func (c *oneBlobContainer) RoundTrip(req *http.Request) (*http.Response, error) {
+	const modified = "Mon, 02 Nov 2026 10:00:00 GMT"
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: req}
+	switch {
+	case req.URL.Query().Get("comp") == "list":
+		resp.Header.Set("Content-Type", "application/xml")
+		resp.Body = io.NopCloser(strings.NewReader(`<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>dir/blob</Name><Properties>` +
+			`<Last-Modified>` + modified + `</Last-Modified><Etag>` + c.etag + `</Etag><Content-Length>7</Content-Length><BlobType>BlockBlob</BlobType>` +
+			`</Properties></Blob></Blobs><NextMarker/></EnumerationResults>`))
+	case req.Method == http.MethodHead:
+		resp.Header.Set("Last-Modified", modified)
+		resp.Header.Set("ETag", `"`+c.etag+`"`)
+		resp.Header.Set("Content-Length", "7")
+		resp.ContentLength = 7
+	case req.Method == http.MethodDelete && req.Header.Get("If-Match") == `"`+c.etag+`"`:
+		c.deleted = true
+		resp.StatusCode = http.StatusAccepted
+	default:
+		resp.StatusCode = http.StatusPreconditionFailed
+		resp.Header.Set("X-Ms-Error-Code", string(bloberror.ConditionNotMet))
+	}
+	return resp, nil
+}
+
+// The stamp of a file that was imported comes from a listing.
+func TestAzureDeletesABlobStampedByAListing(t *testing.T) {
+	loc := &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "container", Path: "/dir/blob"}
+	for name, list := range map[string]func(rs remote_storage.RemoteStorageClient, visit remote_storage.VisitFunc) error{
+		"Traverse": func(rs remote_storage.RemoteStorageClient, visit remote_storage.VisitFunc) error {
+			return rs.Traverse(&remote_pb.RemoteStorageLocation{Name: "test", Bucket: "container", Path: "/"}, visit)
+		},
+		"ListDirectory": func(rs remote_storage.RemoteStorageClient, visit remote_storage.VisitFunc) error {
+			return rs.ListDirectory(t.Context(), &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "container", Path: "/dir"}, visit)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			blob := &oneBlobContainer{etag: "0x8CBFF45D8A29A19"}
+			conf := &remote_pb.RemoteConf{Name: "test", AzureAccountName: "testaccount", AzureAccountKey: "dGVzdGtleQ=="}
+			rs, err := MakeWithHTTPClient(conf, &http.Client{Transport: blob})
+			require.NoError(t, err)
+
+			var stamp *filer_pb.RemoteEntry
+			require.NoError(t, list(rs, func(dir, name string, isDirectory bool, remoteEntry *filer_pb.RemoteEntry) error {
+				require.Equal(t, "/dir blob", dir+" "+name)
+				stamp = remoteEntry
+				return nil
+			}))
+
+			blob.etag = "0x8CBFF45D911FADF"
+			deleted, err := rs.(remote_storage.RemoteStorageConditionalDeleter).DeleteFileIfUnchanged(loc, stamp)
+			require.NoError(t, err)
+			require.False(t, deleted || blob.deleted, "a blob that was replaced stays")
+
+			blob.etag = stamp.RemoteETag
+			deleted, err = rs.(remote_storage.RemoteStorageConditionalDeleter).DeleteFileIfUnchanged(loc, stamp)
+			require.NoError(t, err)
+			require.True(t, deleted && blob.deleted, "the blob that was listed is deleted")
+		})
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -509,6 +510,38 @@ func (f *Filer) SetStore(store FilerStore) (isFresh bool) {
 	return isFresh
 }
 
+// localStores keep their data in this filer's own files, so that no other filer
+// can start on the same one.
+var localStores = []string{"leveldb", "leveldb2", "leveldb3", "rocksdb", "sqlite"}
+
+// storeSignatureSettleTime is how long a filer that starts on an empty store
+// waits before it reads the store's id again. Every id is written by a filer that
+// looked for one before the first was there, so by then the last one is.
+const storeSignatureSettleTime = time.Second
+
+// settleFilerStoreSignature makes filers that start together on one empty store
+// use one id. Those that find none each write their own, and only the last one
+// stays. A filer that went on with another would take its peers for filers with
+// a store of their own, and replay their changes into the store it shares with
+// them. A store with entries got its id before them, and is not waited for.
+func (f *Filer) settleFilerStoreSignature(store FilerStore, isFresh bool) {
+	if slices.Contains(localStores, store.GetName()) {
+		return
+	}
+	if !isFresh {
+		inUse := false
+		_, err := f.Store.ListDirectoryEntries(context.Background(), "/", "", false, 1, func(*Entry) (bool, error) {
+			inUse = true
+			return false, nil
+		})
+		if err == nil && inUse {
+			return
+		}
+	}
+	time.Sleep(storeSignatureSettleTime)
+	f.setOrLoadFilerStoreSignature(store)
+}
+
 func (f *Filer) setOrLoadFilerStoreSignature(store FilerStore) (isFresh bool) {
 	storeIdBytes, err := store.KvGet(context.Background(), []byte(FilerStoreId))
 	if err == ErrKvNotFound || err == nil && len(storeIdBytes) == 0 {
@@ -865,6 +898,13 @@ func (f *Filer) lockDirectoryCreate(ctx context.Context, p util.FullPath) (unloc
 	return sync.OnceFunc(func() { f.directoryCreateLock.ReleaseLock(p, lock) })
 }
 
+// EnsureParentDirectories creates the directories missing above entry.
+func (f *Filer) EnsureParentDirectories(ctx context.Context, entry *Entry, isFromOtherCluster bool) error {
+	ctx = f.syncWriteContext(ctx, entry.FullPath)
+	dirParts := strings.Split(string(entry.FullPath), "/")
+	return f.ensureParentDirectoryEntry(ctx, entry, dirParts, len(dirParts)-1, isFromOtherCluster)
+}
+
 func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, dirParts []string, level int, isFromOtherCluster bool) (err error) {
 
 	if level == 0 {
@@ -962,6 +1002,11 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 			// No event adopts this stamp: a suppressing caller covers only its
 			// own entry, unless it collects the parents created on the way.
 			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
+		}
+		if !f.TransactionCovers(ctx, dirEntry.FullPath) {
+			// Its parent was looked up before this directory was stored, so
+			// another filer can have found that one empty and deleted it.
+			return f.ensureParentDirectoryEntry(ctx, entry, dirParts, level-1, isFromOtherCluster)
 		}
 
 	} else if !dirEntry.IsDirectory() {
@@ -1383,7 +1428,11 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 		if dirEntry.IsDirectoryKeyObject() {
 			return
 		}
-		if delErr := f.doDeleteEntryMetaAndData(f.emptyFolderDeleteContext(ctx, dirPath), dirEntry, false, false, nil); delErr == nil {
+		delErr := f.doDeleteEntryMetaAndData(f.emptyFolderDeleteContext(ctx, dirPath), dirEntry, false, false, nil)
+		if delErr == nil {
+			delErr = f.keepFolderWrittenTo(ctx, dirEntry, false)
+		}
+		if delErr == nil {
 			// Successfully deleted, continue checking upwards
 			f.DeleteEmptyParentDirectories(ctx, util.FullPath(parentDir), stopAtPath)
 		} else {

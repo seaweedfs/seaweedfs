@@ -34,6 +34,9 @@ func (s3a *S3ApiServer) LifecycleDelete(ctx context.Context, req *s3_lifecycle_p
 	if req.ActionKind == s3_lifecycle_pb.ActionKind_ABORT_MPU {
 		return s3a.lifecycleAbortMPU(ctx, req)
 	}
+	if !s3_constants.IsValidObjectKey(req.ObjectPath) {
+		return noopResolved("INVALID_KEY"), nil
+	}
 
 	entry, err := s3a.getObjectEntry(req.Bucket, req.ObjectPath, req.VersionId)
 	if err != nil {

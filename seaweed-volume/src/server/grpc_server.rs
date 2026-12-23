@@ -4759,6 +4759,13 @@ impl VolumeServer for VolumeGrpcService {
                 .ok_or_else(|| {
                     Status::not_found(format!("ec volume {} not found", req.volume_id))
                 })?;
+            // The index and journal stay ec_vol's: deletes collected from other
+            // servers were merged there. The shard layout comes from a disk
+            // that records it.
+            let (layout, vif_dat_file_size) = store
+                .ec_layout_volume(vid)
+                .map_err(Status::internal)?
+                .unwrap_or((ec_vol, ec_vol.dat_file_size));
 
             if ec_vol.collection != req.collection {
                 return Err(Status::internal(format!(
@@ -4768,7 +4775,7 @@ impl VolumeServer for VolumeGrpcService {
             }
 
             // Use EC context data shard count from the volume
-            let data_shards = ec_vol.data_shards as usize;
+            let data_shards = layout.data_shards as usize;
 
             // Validate data shard count range (matches Go's VolumeEcShardsToVolume)
             if data_shards == 0 || data_shards > max_shard_count {
@@ -4800,9 +4807,9 @@ impl VolumeServer for VolumeGrpcService {
                 ecx_dir: ec_vol.ecx_actual_dir().to_string(),
                 idx_dir: ec_vol.dir_idx.clone(),
                 collection: ec_vol.collection.clone(),
-                vif_dat_file_size: ec_vol.dat_file_size,
-                large_block_size: ec_vol.large_block_size() as usize,
-                small_block_size: ec_vol.small_block_size() as usize,
+                vif_dat_file_size,
+                large_block_size: layout.large_block_size() as usize,
+                small_block_size: layout.small_block_size() as usize,
                 shard_dirs: shard_dirs[..data_shards]
                     .iter()
                     .map(|d| d.clone().unwrap())
@@ -7526,8 +7533,11 @@ struct VolumeCopyJob {
     source_status_before: Option<volume_server_pb::VolumeStatusResponse>,
     dest: CopyDestination,
     preallocate_size: i64,
-    tx: tokio::sync::mpsc::Sender<Result<volume_server_pb::VolumeCopyResponse, Status>>,
+    // Declared before `tx`, so it is dropped first: the caller takes the end
+    // of the stream as the end of the copy and may copy the volume again at
+    // once, which the claim would still refuse as "already in progress".
     _copy_claim: VolumeCopyClaim,
+    tx: tokio::sync::mpsc::Sender<Result<volume_server_pb::VolumeCopyResponse, Status>>,
 }
 
 impl VolumeCopyJob {
@@ -13889,6 +13899,76 @@ mod tests {
         delete().await.unwrap();
         assert!(!mounted());
         assert_eq!(sorted_dir_names(copying.to_str().unwrap()), others);
+    }
+
+    // The caller takes the end of the stream as the end of the copy and may
+    // copy the volume again at once, so the claim must be released before the
+    // stream closes, or that copy is refused as "already in progress".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_copy_job_releases_its_claim_before_closing_the_stream() {
+        let vid = VolumeId(1);
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        for loc in &service.state.store.read().unwrap().locations {
+            loc.check_disk_space();
+        }
+        let mut client = service
+            .connect_to_copy_source(vid, &format!("127.0.0.1:1.{port}"))
+            .await
+            .unwrap();
+        let source = SourceVolumeStatus::fetch(&mut client, 1).await.unwrap();
+        let req = volume_server_pb::VolumeCopyRequest {
+            volume_id: 1,
+            ..Default::default()
+        };
+        let dest = service
+            .plan_copy_destination(&req, vid, &source, true, 0)
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let job = VolumeCopyJob {
+            state: service.state.clone(),
+            req,
+            vid,
+            source,
+            source_status_before: None,
+            dest,
+            preallocate_size: 0,
+            tx,
+            _copy_claim: VolumeCopyClaim::try_new(&service.state, vid).unwrap(),
+        };
+
+        // The sender's drop wakes the receiver synchronously, so the waker
+        // sees the claim as it stands the moment the stream closes.
+        struct ClaimAtClose {
+            in_flight: Arc<std::sync::Mutex<std::collections::HashSet<VolumeId>>>,
+            vid: VolumeId,
+            held: std::sync::Mutex<Option<bool>>,
+        }
+        impl std::task::Wake for ClaimAtClose {
+            fn wake(self: Arc<Self>) {
+                let held = self.in_flight.lock().unwrap().contains(&self.vid);
+                *self.held.lock().unwrap() = Some(held);
+            }
+        }
+        let in_flight = service.state.volume_copies_in_flight.clone();
+        let probe = Arc::new(ClaimAtClose {
+            in_flight: in_flight.clone(),
+            vid,
+            held: std::sync::Mutex::new(None),
+        });
+        let waker = std::task::Waker::from(probe.clone());
+        assert!(
+            rx.poll_recv(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(job);
+        assert_eq!(
+            *probe.held.lock().unwrap(),
+            Some(false),
+            "the stream closed while the copy still held its claim"
+        );
+        assert!(!in_flight.lock().unwrap().contains(&vid));
     }
 
     // A copy whose reply fails is discarded with every mark and write it took,

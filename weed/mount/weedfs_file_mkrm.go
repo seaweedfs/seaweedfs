@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -35,6 +38,9 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	var s fuse.Status
 	if name, s = checkName(name); s != fuse.OK {
 		return s
+	}
+	if wfs.resolvedLostDir(&in.InHeader, name) {
+		return fuse.Status(syscall.ESTALE)
 	}
 
 	// An exclusive create goes to the filer at open, so a name another mount
@@ -258,7 +264,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		return fuse.Status(syscall.EEXIST)
 	}
 
-	inode := wfs.inodeToPath.Lookup(entryFullPath, entry.Attributes.Crtime, false, len(entry.HardLinkId) > 0, entry.Attributes.Inode, true)
+	inode := wfs.inodeToPath.Lookup(entryFullPath, entry.Attributes.Crtime, false, len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Attributes.Inode, entry.HardLinkId), true)
 	defer func() {
 		// The kernel gets no entry with an error, so it never forgets this lookup.
 		if code != fuse.OK {
@@ -448,7 +454,16 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		glog.V(0).Infof("remove %s: %v", entryFullPath, err)
 		return fuse.EIO
 	}
-	deleteEpoch = markDeleted()
+	if !isHardLink || !wfs.keepOtherName(openHandle, entryFullPath, entry.HardLinkId) {
+		// By the filer's count, not the cached one: a peer may have linked the
+		// file since.
+		old := resp.GetMetadataEvent().GetEventNotification().GetOldEntry()
+		link := openHandle.hardLinkIdIn(old)
+		last := bytes.Equal(old.GetHardLinkId(), link) && old.GetHardLinkCounter() <= 1
+		if last || !wfs.leaveLastName(openHandle, link) {
+			deleteEpoch = markDeleted()
+		}
+	}
 	unlockHandle()
 	// A queued close that was waiting for the answer sees the mark; let it
 	// finish before the name is given up.
@@ -467,46 +482,16 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	wfs.inodeToPath.TouchDirectory(dirFullPath)
 	wfs.touchDirMtimeCtimeBest(dirFullPath)
 
-	// For hard-linked files, the filer's DeleteHardLink decremented the
-	// shared blob, but the sibling link entries in the local metacache
-	// still carry the pre-unlink HardLinkCounter, and the kernel has
-	// cached attrs on the shared inode. Resolve the shared inode before
-	// removing the path from inodeToPath, then propagate the decrement
-	// to every sibling cache entry and invalidate the kernel attr cache
-	// so subsequent lstats on other links see the new nlink — pjdfstest
-	// link/00.t asserts this after `unlink n0` leaves n1/n2 behind.
-	var sharedInode uint64
-	if isHardLink {
-		sharedInode = entry.Attributes.Inode
-		if sharedInode == 0 {
-			if resolved, found := wfs.inodeToPath.GetInode(entryFullPath); found {
-				sharedInode = resolved
-			}
-		}
-	}
-
 	wfs.inodeToPath.RemovePath(entryFullPath, nil)
 
-	if isHardLink && sharedInode != 0 {
-		decremented := proto.Clone(entry).(*filer_pb.Entry)
-		decremented.HardLinkCounter = entry.HardLinkCounter - 1
-		now := time.Now()
-		decremented.Attributes.Ctime = now.Unix()
-		decremented.Attributes.CtimeNs = int32(now.Nanosecond())
-		wfs.syncHardLinkSiblings(ctx, sharedInode, decremented, event.GetTsNs(), entryFullPath)
-	}
-
-	// Another link still names the inode, so its open handle keeps flushing
-	// through that name, over the count and ctime the filer stored there.
 	if isHardLink && markedInode != 0 {
-		if survivor, status := wfs.inodeToPath.GetPath(markedInode); status == fuse.OK {
-			if fh, found := wfs.fhMap.FindFileHandle(markedInode); found {
-				lock := wfs.fhLockTable.AcquireLock("Unlink", fh.fh, util.ExclusiveLock)
-				if err := wfs.adoptStoredLink(ctx, fh, survivor, entry.HardLinkId); err != nil {
-					glog.V(1).Infof("unlink %s: read %s again at the next flush: %v", entryFullPath, survivor, err)
-				}
-				wfs.fhLockTable.ReleaseLock(fh.fh, lock)
-			}
+		// Another client can have put another file at the name: its count says
+		// nothing about this one.
+		old := event.GetEventNotification().GetOldEntry()
+		last := old.GetHardLinkCounter() == 1 && bytes.Equal(old.GetHardLinkId(), entry.HardLinkId)
+		wfs.refreshOtherNames(ctx, markedInode, entry, event.GetTsNs(), entryFullPath, last)
+		// A name looked up meanwhile keeps the handle publishing as well.
+		if _, status := wfs.inodeToPath.GetPath(markedInode); status == fuse.OK {
 			wfs.clearHandleDeleted(markedInode, deleteEpoch)
 		}
 	}
@@ -548,7 +533,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	fileMode := toOsFileMode(mode)
 	createTime := time.Now()
 	now, nowNs := createTime.Unix(), createStampNs(createTime)
-	inode = wfs.inodeToPath.AllocateInode(entryFullPath, now)
+	inode = wfs.inodeToPath.AllocateInode(entryFullPath, createTime.UnixNano())
 
 	newEntry = &filer_pb.Entry{
 		Name:        name,
@@ -649,11 +634,11 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 
 // createStampNs is the nanoseconds of a create's time, never 0, which the
 // create stamps on its entry's modification and change times. Another create
-// of the same path in the same second gets the same inode and creation time
-// (AllocateInode), but its own nanoseconds, so a create whose answer was lost
-// can tell its own entry from that one (ownExclusiveCreate). A clock that
-// does not resolve nanoseconds leaves two such creates apart only by as much
-// as it resolves.
+// of the same path in the same second gets the same creation time, and from an
+// earlier mount the same inode (AllocateInode), but its own nanoseconds, so a
+// create whose answer was lost can tell its own entry from that one
+// (ownExclusiveCreate). A clock that does not resolve nanoseconds leaves two
+// such creates apart only by as much as it resolves.
 func createStampNs(t time.Time) int32 {
 	if ns := int32(t.Nanosecond()); ns != 0 {
 		return ns
@@ -751,6 +736,120 @@ func (fh *FileHandle) materializeBeforeDelete(ctx context.Context) error {
 	return load()
 }
 
+// keepOtherName moves an open handle off path, a name of its file that an
+// unlink or a rename here has just removed, to another one this mount knows: a
+// hard-linked file lives on there. Marked deleted even for a moment, a close
+// would drop its writes. The next flush reads the entry stored at the other
+// name first. It reports whether there is one. The caller holds the handle's
+// lock.
+func (wfs *WFS) keepOtherName(fh *FileHandle, path util.FullPath, hardLinkId []byte) bool {
+	if fh == nil || fh.isDeleted {
+		return false
+	}
+	if !wfs.followSurvivingLink(fh, fh.inode, path) {
+		// The rename has taken path off the inode already.
+		survivor, status := wfs.inodeToPath.GetPath(fh.inode)
+		if status != fuse.OK || survivor == path {
+			return false
+		}
+		fh.RememberPath(survivor)
+		wfs.readAuth.TrackHandle(survivor, fh)
+	}
+	fh.linkRefresh = hardLinkId
+	return true
+}
+
+// leaveLastName is for an open file that lost the last name this mount knows of
+// it. A file with hard links may live on under a name this mount does not know,
+// and a handle marked deleted acknowledges writes it never stores. So the handle
+// is not marked: its next flush asks the filer, or publishes if another name has
+// been found by then. It reports false for a file without hard links, which is
+// gone. The caller holds the handle's lock.
+func (wfs *WFS) leaveLastName(fh *FileHandle, hardLinkId []byte) bool {
+	if len(hardLinkId) == 0 {
+		return false
+	}
+	fh.linkRefresh = hardLinkId
+	if base := fh.baseEntry.Load(); base != nil && len(base.HardLinkId) == 0 {
+		// A peer has just made the file's first link. The event that names the
+		// file finds the handle by the link id of its base (FindHardLink).
+		linked := proto.Clone(base).(*filer_pb.Entry)
+		linked.HardLinkId = hardLinkId
+		fh.adoptPeerBase(linked)
+	}
+	wfs.dropNameLease(fh)
+	return true
+}
+
+// lastLinkGone returns nil if the filer holds no name of the hard-linked file
+// any more. It keeps the content under the link id until the last one is gone.
+// A mount with -filer.tokenFile may not read that: the file may live on then.
+func (wfs *WFS) lastLinkGone(ctx context.Context, hardLinkId []byte) error {
+	return wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.KvGet(ctx, &filer_pb.KvGetRequest{Key: hardLinkId})
+		if grpcstatus.Code(err) == codes.PermissionDenied {
+			return fmt.Errorf("the file may live on under a hard link name not known here: %v: %w", err, filer_pb.ErrPreconditionFailed)
+		}
+		if err != nil {
+			return err
+		}
+		if resp.Error != "" {
+			return errors.New(resp.Error)
+		}
+		if len(resp.Value) > 0 {
+			return fmt.Errorf("the file lives on under a hard link name not known here: %w", filer_pb.ErrPreconditionFailed)
+		}
+		return nil
+	})
+}
+
+// refreshOtherNames brings what this mount holds of a hard-linked file to the
+// link count and ctime the filer left when an unlink or a rename here removed
+// path: the cached entries of its other names, which carry the count from
+// before, and an open handle. An lstat of another name then shows the new count
+// (pjdfstest link/00.t). removed is the entry path had, and last says that it
+// was the file's last name by the filer's count.
+func (wfs *WFS) refreshOtherNames(ctx context.Context, inode uint64, removed *filer_pb.Entry, tsNs int64, path util.FullPath, last bool) {
+	decremented := proto.Clone(removed).(*filer_pb.Entry)
+	decremented.HardLinkCounter = removed.HardLinkCounter - 1
+	now := time.Now()
+	decremented.Attributes.Ctime = now.Unix()
+	decremented.Attributes.CtimeNs = int32(now.Nanosecond())
+	wfs.syncHardLinkSiblings(ctx, inode, decremented, tsNs, path)
+
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	if !open {
+		return
+	}
+	lock := wfs.fhLockTable.AcquireLock("refreshOtherNames", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	survivor, status := wfs.inodeToPath.GetPath(inode)
+	if status != fuse.OK {
+		return
+	}
+	for {
+		if err := wfs.adoptStoredLink(ctx, fh, survivor, removed.HardLinkId); err != nil {
+			glog.V(1).Infof("%s removed: read %s again at the next flush: %v", path, survivor, err)
+			return
+		}
+		if fh.linkRefresh == nil || fh.isDeleted {
+			return
+		}
+		// A peer took that name too, and this mount has not heard yet.
+		if !wfs.followSurvivingLink(fh, inode, survivor) {
+			// If it was renamed, the file lives on: until the event tells, a
+			// flush has to fail and not be skipped as one of a deleted file.
+			if last {
+				fh.isDeleted = true
+				fh.deleteEpoch++
+				wfs.dropNameLease(fh)
+			}
+			return
+		}
+		survivor = fh.FullPath()
+	}
+}
+
 // handleDeleted reads the unlink mark under the handle's lock, which Unlink
 // sets it under while the delete is in flight.
 func (wfs *WFS) handleDeleted(fh *FileHandle) bool {
@@ -794,6 +893,9 @@ func (wfs *WFS) markHandleReplaced(inode uint64) {
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	if fh.unpublishedCreate() {
 		fh.nameTaken = true
+		return
+	}
+	if wfs.leaveLastName(fh, fh.baseEntry.Load().GetHardLinkId()) {
 		return
 	}
 	fh.isDeleted = true

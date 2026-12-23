@@ -378,7 +378,7 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 func applyObjectRetention(entry *filer_pb.Entry, retention *ObjectRetention, bypassGovernance bool) error {
 	// Check if object is already under retention
 	if entry.Extended != nil {
-		if existingMode, exists := entry.Extended[s3_constants.ExtObjectLockModeKey]; exists {
+		if existingMode, exists := entry.Extended[s3_constants.ExtObjectLockModeKey]; exists && !retentionExpired(entry) {
 			// Check if attempting to change retention mode
 			if retention.Mode != "" && string(existingMode) != retention.Mode {
 				// Attempting to change retention mode
@@ -434,6 +434,13 @@ func applyObjectRetention(entry *filer_pb.Entry, retention *ObjectRetention, byp
 		entry.WormEnforcedAtTsNs = time.Now().UnixNano()
 	}
 	return nil
+}
+
+// retentionExpired reports whether the entry's retain-until date has passed: the
+// retention protects the object no more, so any other one may replace it.
+func retentionExpired(entry *filer_pb.Entry) bool {
+	timestamp, err := strconv.ParseInt(string(entry.Extended[s3_constants.ExtRetentionUntilDateKey]), 10, 64)
+	return err == nil && !time.Unix(timestamp, 0).After(time.Now())
 }
 
 // objectUpdateMiss reports an object gone before its in-place update as
@@ -721,15 +728,21 @@ func (s3a *S3ApiServer) isObjectLockAvailable(bucket string) error {
 
 // handleObjectLockAvailabilityCheck handles object lock availability checks for API endpoints
 func (s3a *S3ApiServer) handleObjectLockAvailabilityCheck(w http.ResponseWriter, request *http.Request, bucket, handlerName string) bool {
-	if err := s3a.isObjectLockAvailable(bucket); err != nil {
-		glog.Errorf("%s: object lock not available for bucket %s: %v", handlerName, bucket, err)
-		if errors.Is(err, ErrBucketNotFound) {
+	// Versioning alone is not enough: deletes only honor retention and legal
+	// hold on buckets with an Object Lock configuration, which implies versioning.
+	enabled, err := s3a.isObjectLockEnabled(bucket)
+	if err != nil {
+		glog.Errorf("%s: failed to check object lock for bucket %s: %v", handlerName, bucket, err)
+		if errors.Is(err, filer_pb.ErrNotFound) {
 			s3err.WriteErrorResponse(w, request, s3err.ErrNoSuchBucket)
 		} else {
-			// Return InvalidRequest for object lock operations on buckets without object lock enabled
-			// This matches AWS S3 behavior and s3-tests expectations (400 Bad Request)
-			s3err.WriteErrorResponse(w, request, s3err.ErrInvalidRequest)
+			s3err.WriteErrorResponse(w, request, s3err.ErrInternalError)
 		}
+		return false
+	}
+	if !enabled {
+		glog.V(2).Infof("%s: bucket %s has no Object Lock configuration", handlerName, bucket)
+		s3err.WriteErrorResponseWithMessage(w, request, s3err.ErrInvalidRequest, "Bucket is missing Object Lock Configuration")
 		return false
 	}
 	return true

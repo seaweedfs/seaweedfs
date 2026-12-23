@@ -423,7 +423,7 @@ func populateTable(t testing.TB, fs *fakeFilerServer, setup tableSetup) table.Me
 	// Write manifest files for each snapshot that has a ManifestList
 	schema := meta.CurrentSchema()
 	spec := meta.PartitionSpec()
-	version := meta.Version()
+	version := meta.FormatVersion()
 
 	for _, snap := range setup.Snapshots {
 		if snap.ManifestList == "" {
@@ -512,7 +512,7 @@ func writeCurrentSnapshotManifests(t *testing.T, fs *fakeFilerServer, setup tabl
 	}
 
 	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
-	version := meta.Version()
+	version := meta.FormatVersion()
 	schema := meta.CurrentSchema()
 	spec := meta.PartitionSpec()
 
@@ -648,7 +648,7 @@ func TestExpireSnapshotsKeepsTaggedSnapshot(t *testing.T) {
 			{SnapshotID: 3, TimestampMs: now + 2, ManifestList: "metadata/snap-3.avro"},
 		},
 		Refs: map[string]table.SnapshotRef{
-			"release": {SnapshotID: 1, SnapshotRefType: table.TagRef},
+			"release": {SnapshotID: 1, Type: table.TagRef},
 		},
 	}
 	populateTable(t, fs, setup)
@@ -724,7 +724,7 @@ func TestExpireSnapshotsHonorsBranchRetention(t *testing.T) {
 			{SnapshotID: 4, TimestampMs: now + 3*stepMs, ManifestList: "metadata/snap-4.avro", SequenceNumber: 4},
 		},
 		Refs: map[string]table.SnapshotRef{
-			"audit": {SnapshotID: 3, SnapshotRefType: table.BranchRef, MinSnapshotsToKeep: &minKeep},
+			"audit": {SnapshotID: 3, Type: table.BranchRef, MinSnapshotsToKeep: &minKeep},
 		},
 		Age: 5 * time.Hour,
 	}
@@ -767,7 +767,7 @@ func TestExpireSnapshotsHonorsBranchMaxSnapshotAge(t *testing.T) {
 			{SnapshotID: 4, TimestampMs: now + 3*stepMs, ManifestList: "metadata/snap-4.avro", SequenceNumber: 4},
 		},
 		Refs: map[string]table.SnapshotRef{
-			"audit": {SnapshotID: 3, SnapshotRefType: table.BranchRef, MaxSnapshotAgeMs: &maxAgeMs},
+			"audit": {SnapshotID: 3, Type: table.BranchRef, MaxSnapshotAgeMs: &maxAgeMs},
 		},
 		Age: 5 * time.Hour,
 	}
@@ -837,7 +837,7 @@ func TestExpireSnapshotsRejectsPlanWhenARefAppears(t *testing.T) {
 	// re-reading it, which is the window the guard closes.
 	tagged := setup
 	tagged.Refs = map[string]table.SnapshotRef{
-		"release": {SnapshotID: 1, SnapshotRefType: table.TagRef},
+		"release": {SnapshotID: 1, Type: table.TagRef},
 	}
 	lookups := 0
 	fs.beforeLookup = func(f *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
@@ -1274,7 +1274,7 @@ func populateSmallManifests(t *testing.T, fs *fakeFilerServer) tableSetup {
 	meta := populateTable(t, fs, setup)
 	schema := meta.CurrentSchema()
 	spec := meta.PartitionSpec()
-	version := meta.Version()
+	version := meta.FormatVersion()
 
 	// Build 5 small manifests and write them + a manifest list pointing to all of them
 	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
@@ -1731,7 +1731,7 @@ func TestDetectSchedulesCompactionWithDeleteManifestPresent(t *testing.T) {
 	}
 
 	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
-	version := meta.Version()
+	version := meta.FormatVersion()
 	schema := meta.CurrentSchema()
 	spec := meta.PartitionSpec()
 
@@ -1764,14 +1764,14 @@ func TestDetectSchedulesCompactionWithDeleteManifestPresent(t *testing.T) {
 		Content: dataManifestBuf.Bytes(),
 	})
 
-	deleteManifest := iceberg.NewManifestFile(
+	deleteManifest := iceberg.NewManifestBuilder(
 		version,
 		path.Join("metadata", "detect-delete-manifest.avro"),
 		0,
 		int32(spec.ID()),
 		currentSnap.SnapshotID,
 	).Content(iceberg.ManifestContentDeletes).
-		SequenceNum(currentSnap.SequenceNumber, currentSnap.SequenceNumber).
+		SequenceNumber(currentSnap.SequenceNumber, currentSnap.SequenceNumber).
 		DeletedFiles(1).
 		DeletedRows(1).
 		Build()
@@ -2315,7 +2315,7 @@ func TestDetectDoesNotScheduleManifestRewriteFromDeleteManifestsOnly(t *testing.
 	}
 
 	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
-	version := meta.Version()
+	version := meta.FormatVersion()
 	schema := meta.CurrentSchema()
 	spec := meta.PartitionSpec()
 
@@ -2348,14 +2348,14 @@ func TestDetectDoesNotScheduleManifestRewriteFromDeleteManifestsOnly(t *testing.
 
 	manifests := []iceberg.ManifestFile{dataManifest}
 	for i := 0; i < 4; i++ {
-		deleteManifest := iceberg.NewManifestFile(
+		deleteManifest := iceberg.NewManifestBuilder(
 			version,
 			path.Join("metadata", fmt.Sprintf("detect-delete-%d.avro", i)),
 			0,
 			int32(spec.ID()),
 			currentSnap.SnapshotID,
 		).Content(iceberg.ManifestContentDeletes).
-			SequenceNum(currentSnap.SequenceNumber, currentSnap.SequenceNumber).
+			SequenceNumber(currentSnap.SequenceNumber, currentSnap.SequenceNumber).
 			DeletedFiles(1).
 			DeletedRows(1).
 			Build()
@@ -2807,7 +2807,7 @@ func populateTableWithDeleteFilesAndSortOrder(
 	metaDir := path.Join(tableFilerPath, "metadata")
 	dataDir := path.Join(tableFilerPath, "data")
 
-	version := meta.Version()
+	version := meta.FormatVersion()
 
 	// Write data files
 	var dataManifestEntries []iceberg.ManifestEntry
@@ -3065,7 +3065,7 @@ func rewriteDeleteManifestsAsMixed(
 	}
 
 	spec := *iceberg.UnpartitionedSpec
-	version := state.Metadata.Version()
+	version := state.Metadata.FormatVersion()
 	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
 	manifestName := "mixed-delete-manifest-1.avro"
 	manifestPath := path.Join("metadata", manifestName)
@@ -4621,7 +4621,7 @@ func TestRemoveOrphansKeepsPercentEscapedReferences(t *testing.T) {
 	var manifestBuf bytes.Buffer
 	if _, err := iceberg.WriteManifest(
 		setup.fileRef("metadata", "manifest-1.avro"), &manifestBuf,
-		meta.Version(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
+		meta.FormatVersion(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
 		[]iceberg.ManifestEntry{iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfBuilder.Build())},
 	); err != nil {
 		t.Fatalf("write manifest: %v", err)
@@ -4753,7 +4753,7 @@ func TestExpireSnapshotsDeletesEscapedReferenceAtExistingKey(t *testing.T) {
 	var manifestBuf bytes.Buffer
 	if _, err := iceberg.WriteManifest(
 		setup.fileRef("metadata", "manifest-1.avro"), &manifestBuf,
-		meta.Version(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
+		meta.FormatVersion(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
 		[]iceberg.ManifestEntry{iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfBuilder.Build())},
 	); err != nil {
 		t.Fatalf("write manifest: %v", err)
@@ -4828,7 +4828,7 @@ func TestExpireSnapshotsDeletesLiteralPercentKey(t *testing.T) {
 	var manifestBuf bytes.Buffer
 	if _, err := iceberg.WriteManifest(
 		setup.fileRef("metadata", "manifest-1.avro"), &manifestBuf,
-		meta.Version(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
+		meta.FormatVersion(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
 		[]iceberg.ManifestEntry{iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfBuilder.Build())},
 	); err != nil {
 		t.Fatalf("write manifest: %v", err)
@@ -4903,7 +4903,7 @@ func TestExpireSnapshotsKeepsDoublyEscapedKeptReference(t *testing.T) {
 		var manifestBuf bytes.Buffer
 		if _, err := iceberg.WriteManifest(
 			setup.fileRef("metadata", fileName), &manifestBuf,
-			meta.Version(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
+			meta.FormatVersion(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
 			[]iceberg.ManifestEntry{iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfBuilder.Build())},
 		); err != nil {
 			t.Fatalf("write manifest: %v", err)
@@ -4978,7 +4978,7 @@ func TestExpireSnapshotsKeepsDecodedParentReference(t *testing.T) {
 		var manifestBuf bytes.Buffer
 		if _, err := iceberg.WriteManifest(
 			setup.fileRef("metadata", fileName), &manifestBuf,
-			meta.Version(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
+			meta.FormatVersion(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
 			[]iceberg.ManifestEntry{iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfBuilder.Build())},
 		); err != nil {
 			t.Fatalf("write manifest: %v", err)

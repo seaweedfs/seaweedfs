@@ -1,9 +1,14 @@
 name: "helm: release"
 
 on:
-  push:
-    tags:
-      - '*'
+  # The chart's default image is chrislusf/seaweedfs:<appVersion>, which the
+  # release container build pushes. Started by the tag push itself, the chart
+  # went out alongside that build, naming an image that did not exist until
+  # the build had waited for its runners: installs failed to pull it, and
+  # Artifact Hub reported the image as not found.
+  workflow_run:
+    workflows: ["docker: build all release containers (unified)"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -13,11 +18,44 @@ permissions:
 
 jobs:
   helm-release:
+    # A tag's own container build, however it ended: the image check below
+    # decides. A manual rebuild of one variant does not publish the chart again.
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          # the tagged commit the container build ran for
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.18.4
+
+      # Every image the chart names with its default values must be published
+      # before the chart is. A container build that failed before pushing it
+      # leaves the chart unpublished; run this workflow again once it is.
+      - name: Check the chart's images are published
+        run: |
+          set -euo pipefail
+          images=$(helm template release k8s/charts/seaweedfs \
+            | sed -n 's/^[[:space:]]*image:[[:space:]]*"\{0,1\}\([^"[:space:]]*\)"\{0,1\}[[:space:]]*$/\1/p' | sort -u)
+          if [ -z "$images" ]; then
+            echo "::error::the chart names no image"
+            exit 1
+          fi
+          missing=0
+          for image in $images; do
+            if docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
+              echo "published: $image"
+            else
+              echo "::error::$image is not published, so the chart is not released"
+              missing=1
+            fi
+          done
+          exit "$missing"
 
       - name: Publish Helm charts to github pages
         uses: stefanprodan/helm-gh-pages@v1.7.0

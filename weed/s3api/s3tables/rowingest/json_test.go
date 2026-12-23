@@ -157,8 +157,8 @@ func TestJSONNumbers(t *testing.T) {
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "i", Type: iceberg.PrimitiveTypes.Int32},
 		iceberg.NestedField{ID: 2, Name: "l", Type: iceberg.PrimitiveTypes.Int64},
-		iceberg.NestedField{ID: 3, Name: "dec", Type: iceberg.DecimalTypeOf(4, 2)},
-		iceberg.NestedField{ID: 4, Name: "big", Type: iceberg.DecimalTypeOf(38, 0)},
+		iceberg.NestedField{ID: 3, Name: "dec", Type: iceberg.MustDecimalTypeOf(4, 2)},
+		iceberg.NestedField{ID: 4, Name: "big", Type: iceberg.MustDecimalTypeOf(38, 0)},
 		iceberg.NestedField{ID: 5, Name: "f", Type: iceberg.PrimitiveTypes.Float32},
 		iceberg.NestedField{ID: 6, Name: "d", Type: iceberg.PrimitiveTypes.Float64},
 	)

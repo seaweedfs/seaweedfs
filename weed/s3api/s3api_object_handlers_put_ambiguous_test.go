@@ -241,6 +241,9 @@ type ambiguousPutFiler struct {
 	updateErr     error
 	updateFailKey string
 	nextKey       uint64
+	// assignBudgets is the time each assign had left on its deadline when it
+	// reached the filer.
+	assignBudgets []time.Duration
 	// supersede, once, swaps in a concurrent write's entry as the routed
 	// transaction commits — issue 11631's client retry. txnNoApply models a
 	// transaction that failed before applying (e.g. its forward was refused).
@@ -268,9 +271,12 @@ type ambiguousPutFiler struct {
 	updateConds  []*filer_pb.WriteCondition
 }
 
-func (f *ambiguousPutFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+func (f *ambiguousPutFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if deadline, ok := ctx.Deadline(); ok {
+		f.assignBudgets = append(f.assignBudgets, time.Until(deadline))
+	}
 	if f.beforeAssign != nil {
 		f.beforeAssign()
 	}
@@ -637,7 +643,10 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 		if rc.MtimeToKey != "" && chosen.Attributes != nil {
 			pointer.Extended[rc.MtimeToKey] = []byte(strconv.FormatInt(chosen.Attributes.Mtime, 10))
 		}
-		if rc.DemoteKey != "" && priorName != "" && priorName != chosen.Name {
+		if rc.DemoteKey != "" {
+			delete(chosen.Extended, rc.DemoteKey)
+		}
+		if rc.DemoteKey != "" && priorName != "" && priorName != chosen.Name && priorName != rc.ExcludeName {
 			if prior := f.entries[rc.ScanDir+"/"+priorName]; prior != nil {
 				if prior.Extended == nil {
 					prior.Extended = make(map[string][]byte)
@@ -1651,6 +1660,7 @@ func TestMapChunkedUploadErrorOverloadIsSlowDown(t *testing.T) {
 		{"volume 503", overloadedUploadError(t, http.StatusServiceUnavailable), s3err.ErrTooManyRequest},
 		{"volume 429", overloadedUploadError(t, http.StatusTooManyRequests), s3err.ErrTooManyRequest},
 		{"exhausted stall", fmt.Errorf("upload chunk: %w", operation.ErrUploadStalled), s3err.ErrTooManyRequest},
+		{"chunk out of time", fmt.Errorf("%w: upload chunk: %w", operation.ErrChunkTimedOut, context.DeadlineExceeded), s3err.ErrTooManyRequest},
 		{"volume 500", overloadedUploadError(t, http.StatusInternalServerError), s3err.ErrInternalError},
 		{"dial failure", fmt.Errorf("upload chunk: %w", dialErr), s3err.ErrInternalError},
 		{"plain error", errors.New("upload chunk: 503 service unavailable"), s3err.ErrInternalError},

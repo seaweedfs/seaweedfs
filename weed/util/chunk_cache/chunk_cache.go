@@ -59,16 +59,16 @@ var diskLayerNames = [3]string{"c0_2", "c1_3", "c2_2"}
 // whether the disk holding it went under it. A test may shorten it.
 var giveBackInterval = 5 * time.Second
 
-// NewTieredChunkCache keeps chunks in memory and in up to
+// NewTieredChunkCache keeps up to memoryBytes of chunks in memory and up to
 // diskSizeInUnit*unitSize bytes of files in dir. A non-nil minFreeSpace also
 // keeps that much of the disk holding dir free: the disk cache shrinks to fit
 // above it, possibly to nothing, takes new disk space only while the space
 // above it covers the write, and gives back its oldest chunks while the disk
 // is under it.
-func NewTieredChunkCache(maxEntries int64, dir string, diskSizeInUnit int64, unitSize int64, minFreeSpace *util.MinFreeSpace) *TieredChunkCache {
+func NewTieredChunkCache(memoryBytes int64, dir string, diskSizeInUnit int64, unitSize int64, minFreeSpace *util.MinFreeSpace) *TieredChunkCache {
 
 	c := &TieredChunkCache{
-		memCache:  NewChunkCacheInMemory(maxEntries),
+		memCache:  NewChunkCacheInMemory(memoryBytes),
 		diskSpace: newDiskSpaceGuard(dir, minFreeSpace),
 	}
 	diskSizeInUnit = c.diskSpace.capacity(diskSizeInUnit*unitSize) / unitSize
@@ -214,8 +214,7 @@ func (c *TieredChunkCache) IsInCache(fileId string, lockNeeded bool) (answer boo
 		defer c.RUnlock()
 	}
 
-	item := c.memCache.cache.Get(fileId)
-	if item != nil {
+	if c.memCache.IsInCache(fileId, false) {
 		glog.V(4).Infof("fileId %s is in memcache", fileId)
 		return true
 	}

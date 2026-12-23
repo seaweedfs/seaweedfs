@@ -2400,8 +2400,11 @@ func TestPeerInvalidationLeavesAnotherInodesHardLinks(t *testing.T) {
 			if paths := wfs.inodeToPath.GetAllPaths(other); len(paths) != 2 {
 				t.Errorf("other inode's paths %v, want both hard links", paths)
 			}
-			if fh.savedDir != "/dir" || fh.savedName != "renamed" || len(fh.linkRefresh) != 0 {
-				t.Errorf("handle followed another inode's alias: saved path %s/%s, linkRefresh %v", fh.savedDir, fh.savedName, fh.linkRefresh)
+			if fh.savedDir != "/dir" || fh.savedName != "renamed" {
+				t.Errorf("handle followed another inode's alias: saved path %s/%s", fh.savedDir, fh.savedName)
+			}
+			if string(fh.linkRefresh) != string(base.HardLinkId) {
+				t.Errorf("linkRefresh %v, want %v: a peer took a name from the handle's file", fh.linkRefresh, base.HardLinkId)
 			}
 		})
 	}
@@ -2411,9 +2414,9 @@ func TestPeerInvalidationLeavesAnotherInodesHardLinks(t *testing.T) {
 // handle lock.
 func waitForHandleLockWaiter(t *testing.T, caller string) {
 	t.Helper()
+	buf := make([]byte, 8<<20) // the tests before leave thousands of goroutines
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		buf := make([]byte, 1<<20)
 		n := runtime.Stack(buf, true)
 		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
 			header, _, _ := strings.Cut(stack, "\n")

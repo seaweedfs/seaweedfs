@@ -37,7 +37,7 @@ func resolveCompactionOrder(meta table.Metadata, entries []iceberg.ManifestEntry
 			if _, ok := sortField.Transform.(iceberg.IdentityTransform); !ok {
 				continue
 			}
-			field, ok := schema.FindFieldByID(sortField.SourceID())
+			field, ok := schema.FindFieldByID(sortField.FirstSourceID())
 			if !ok {
 				continue
 			}

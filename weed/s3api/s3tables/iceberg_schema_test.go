@@ -39,13 +39,13 @@ func TestCreateTableKeepsSchema(t *testing.T) {
 
 	assert.Equal(t, got.Metadata.Iceberg.TableUUID, metadata.TableUUID().String())
 	assert.Equal(t, got.WarehouseLocation, metadata.Location())
-	assert.Equal(t, 2, metadata.Version())
+	assert.Equal(t, 2, metadata.FormatVersion())
 	assert.Equal(t, 4, metadata.LastColumnID())
 	assert.True(t, metadata.PartitionSpec().IsUnpartitioned())
 	assert.Equal(t, []iceberg.NestedField{
 		{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
-		{ID: 3, Name: "price", Type: iceberg.DecimalTypeOf(10, 2)},
+		{ID: 3, Name: "price", Type: iceberg.MustDecimalTypeOf(10, 2)},
 		{ID: 4, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz},
 	}, metadata.CurrentSchema().Fields())
 }

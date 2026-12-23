@@ -1,5 +1,7 @@
 package iscsi
 
+import "math"
+
 type dataInWriter struct {
 	maxSegment uint32
 }
@@ -11,13 +13,17 @@ func newDataInWriter(maxSegment int) *dataInWriter {
 	return &dataInWriter{maxSegment: uint32(maxSegment)}
 }
 
+// build splits result.Data into Data-In PDUs. No more than the expected
+// data transfer length is sent; the residual count reports the rest
+// (RFC 7143 §11.4.5).
 func (w *dataInWriter) build(req *PDU, result SCSIResult) []*PDU {
-	data := result.Data
+	expected := req.ExpectedDataTransferLength()
+	data := result.Data[:min(uint64(len(result.Data)), uint64(expected))]
 	if len(data) == 0 {
 		p := w.basePDU(req)
 		p.BHS[1] = FlagF | FlagS
 		p.SetSCSIStatusByte(result.Status)
-		setResidualFlags(p, req.ExpectedDataTransferLength(), 0)
+		setResidualFlags(p, expected, 0)
 		return []*PDU{p}
 	}
 
@@ -26,12 +32,12 @@ func (w *dataInWriter) build(req *PDU, result SCSIResult) []*PDU {
 		maxSeg = uint32(len(data))
 	}
 
-	pdus := make([]*PDU, 0, (uint32(len(data))+maxSeg-1)/maxSeg)
+	pdus := make([]*PDU, 0, (len(data)+int(maxSeg)-1)/int(maxSeg))
 	var offset uint32
 	var dataSN uint32
 	for offset < uint32(len(data)) {
 		segLen := maxSeg
-		if offset+segLen > uint32(len(data)) {
+		if segLen > uint32(len(data))-offset {
 			segLen = uint32(len(data)) - offset
 		}
 		final := offset+segLen == uint32(len(data))
@@ -43,7 +49,7 @@ func (w *dataInWriter) build(req *PDU, result SCSIResult) []*PDU {
 		if final {
 			p.BHS[1] = FlagF | FlagS
 			p.SetSCSIStatusByte(result.Status)
-			setResidualFlags(p, req.ExpectedDataTransferLength(), uint32(len(data)))
+			setResidualFlags(p, expected, len(result.Data))
 		}
 		pdus = append(pdus, p)
 
@@ -62,14 +68,15 @@ func (w *dataInWriter) basePDU(req *PDU) *PDU {
 	return p
 }
 
-func setResidualFlags(p *PDU, expected, actual uint32) {
-	if expected > actual {
+// setResidualFlags saturates an overflow the 32-bit residual count cannot hold.
+func setResidualFlags(p *PDU, expected uint32, actual int) {
+	if uint64(expected) > uint64(actual) {
 		p.BHS[1] |= FlagU
-		p.SetResidualCount(expected - actual)
+		p.SetResidualCount(expected - uint32(actual))
 		return
 	}
-	if actual > expected {
+	if uint64(actual) > uint64(expected) {
 		p.BHS[1] |= FlagO
-		p.SetResidualCount(actual - expected)
+		p.SetResidualCount(uint32(min(uint64(actual)-uint64(expected), math.MaxUint32)))
 	}
 }

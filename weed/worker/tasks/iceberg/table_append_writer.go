@@ -245,7 +245,7 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 		}
 		snapshotID := newAppendSnapshotID(current)
 		attemptSnapshotID = snapshotID
-		version := current.Version()
+		version := current.FormatVersion()
 		suffix := compactRandomSuffix()
 		var summary snapshotSummary
 		if len(kept) > 0 {

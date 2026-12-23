@@ -314,6 +314,15 @@ func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string,
 		}
 	}
 
+	// the body of an error status is not the file
+	if response.StatusCode >= http.StatusBadRequest {
+		CloseResponse(response)
+		if response.StatusCode == http.StatusNotFound {
+			return "", nil, nil, fmt.Errorf("%s: %s: %w", fileUrl, response.Status, ErrNotFound)
+		}
+		return "", nil, nil, fmt.Errorf("%s: %s", fileUrl, response.Status)
+	}
+
 	header = response.Header
 	contentDisposition := response.Header["Content-Disposition"]
 	if len(contentDisposition) > 0 {

@@ -313,11 +313,11 @@ func (wfs *WFS) renameOutcome(ctx context.Context, request *filer_pb.StreamRenam
 // sameRenamedFile reports whether moved, found at a rename's destination, is
 // the file source was. A rename keeps an entry's attributes whole. The stored
 // inode and creation time tell the file apart from one put there by anyone
-// else, but for one created at the same path in the same second, which gets
-// the same two; its own write time, to the nanosecond, and size tell that one
-// apart. A symlink is stamped to the second only, so its target does. A
-// destination written since the move fails the test as well, and the rename
-// keeps its failure. An entry stored without an inode proves nothing:
+// else, but for one an earlier mount created at the same path in the same
+// second, which got the same two; its own write time, to the nanosecond, and
+// size tell that one apart. A symlink is stamped to the second only, so its
+// target does. A destination written since the move fails the test as well, and
+// the rename keeps its failure. An entry stored without an inode proves nothing:
 // its creation time has one-second steps, and small files of one job, empty
 // markers above all, share their content.
 func sameRenamedFile(source, moved *filer_pb.Entry) bool {
@@ -544,18 +544,50 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			return newStatus
 		}
 	}
+	// Replacing a hard link lowers its count, as Unlink does: take the same
+	// lock, and the count again under it. A name that holds another hard link
+	// by then takes that one's lock, a few times at most: a name that keeps
+	// changing goes on without it, and its count is then not known.
+	firstEntry, linkLocked := newEntry, false
+	for pass := 0; pass < 3 && len(newEntry.GetHardLinkId()) > 0; pass++ {
+		hlKey := string(newEntry.HardLinkId)
+		lock := wfs.hardLinkLockTable.AcquireLock("rename", hlKey, util.ExclusiveLock)
+		fresh, _, freshCode := wfs.maybeLoadEntry(ctx, newPath)
+		if freshCode != fuse.OK && freshCode != fuse.ENOENT {
+			wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
+			return freshCode
+		}
+		if freshCode == fuse.ENOENT {
+			fresh = nil
+		}
+		if string(fresh.GetHardLinkId()) == hlKey {
+			defer wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
+			newEntry = fresh
+			linkLocked = true
+			break
+		}
+		wfs.hardLinkLockTable.ReleaseLock(hlKey, lock)
+		newEntry = fresh
+	}
 
-	// POSIX: enforce sticky bit on the destination directory when replacing an existing entry.
-	if newEntry != nil {
+	// POSIX: enforce sticky bit on the destination directory when replacing an
+	// existing entry, also the one the name held at the first read: a reread
+	// that finds the name empty does not mean the filer will.
+	if firstEntry != nil || newEntry != nil {
 		if newDirEntry, _, dirCode := wfs.maybeLoadEntry(ctx, newDir); dirCode != fuse.OK {
 			return dirCode
 		} else if newDirEntry != nil && newDirEntry.Attributes != nil {
-			targetUid := uint32(0)
-			if newEntry.Attributes != nil {
-				targetUid = newEntry.Attributes.Uid
-			}
-			if code := checkStickyBit(newDirEntry.Attributes.FileMode, newDirEntry.Attributes.Uid, targetUid, in.Uid); code != fuse.OK {
-				return code
+			for _, target := range []*filer_pb.Entry{firstEntry, newEntry} {
+				if target == nil {
+					continue
+				}
+				targetUid := uint32(0)
+				if target.Attributes != nil {
+					targetUid = target.Attributes.Uid
+				}
+				if code := checkStickyBit(newDirEntry.Attributes.FileMode, newDirEntry.Attributes.Uid, targetUid, in.Uid); code != fuse.OK {
+					return code
+				}
 			}
 		}
 	}
@@ -752,6 +784,10 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			replacedInode = targetInode
 		}
 	}
+	// A replaced hard link lives on under its other names. Read without its
+	// lock, a count of one may have grown since.
+	countUnknown := len(newEntry.GetHardLinkId()) > 0 && !linkLocked
+	replacedLink := replacedInode != 0 && newEntry.GetAttributes() != nil && (newEntry.HardLinkCounter > 1 || countUnknown)
 
 	// update remote filer
 	request := &filer_pb.StreamRenameEntryRequest{
@@ -784,9 +820,15 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		err := wfs.doRename(context.Background(), request, oldPath, newPath, source, mappedSourceInode, &newPathLock)
 		if err == nil && replacedInode != 0 {
 			// Under the publication locks: a flush of the destination that
-			// waited for the rename sees the mark and leaves the new content
-			// alone; after a refused rename it publishes.
-			wfs.markHandleDeleted(replacedInode)
+			// waited for the rename sees the mark, or its new name, and leaves
+			// the new content alone; after a refused rename it publishes.
+			_, unlock, replaced := wfs.lockHandleForDelete(replacedInode)
+			livesOn := replacedLink && wfs.keepOtherName(replaced, newPath, newEntry.HardLinkId) ||
+				wfs.leaveLastName(replaced, replaced.hardLinkIdIn(newEntry))
+			unlock()
+			if !livesOn {
+				wfs.markHandleDeleted(replacedInode)
+			}
 		}
 		// Also under the locks, so a flush of the source that waited for
 		// them reads the mark this rename left. A refusal moved nothing and
@@ -804,6 +846,15 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	}
 	if err != nil && !errors.Is(err, errRenameNotChecked) {
 		return failed
+	}
+	if replacedLink {
+		removed := newEntry
+		if countUnknown {
+			// The other names are read again, not counted down.
+			removed = proto.Clone(newEntry).(*filer_pb.Entry)
+			removed.HardLinkCounter = 0
+		}
+		wfs.refreshOtherNames(ctx, replacedInode, removed, 0, newPath, false)
 	}
 	wfs.inodeToPath.TouchDirectory(oldDir)
 	wfs.inodeToPath.TouchDirectory(newDir)
@@ -897,29 +948,30 @@ func (wfs *WFS) publishHandlesBelow(dir util.FullPath) ([]util.FullPath, fuse.St
 			continue
 		}
 		below = append(below, path)
-		// A file the filer already holds moves with the directory. A handle
-		// closed meanwhile is left to its queued flush, waited for below. The
-		// handle is held open across the flush, so a release meanwhile leaves
-		// it, or its drain, to this one.
+		// A file the filer already holds moves with the directory.
 		if wfs.deferredCreatePending(fh) || fh.hasDirtySSEStage() {
-			if held, open := wfs.fhMap.hold(fh); open {
-				glog.V(4).Infof("dir Rename %s: publishing %s before rename", dir, path)
-				closed := fh.asyncFlushPending
-				flushStatus := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, 0)
-				if flushStatus != fuse.OK && closed {
-					// The close was told its flush would happen: leave it to the drain.
-					fh.asyncFlushPending = true
-				}
-				wfs.ReleaseHandle(held)
-				if flushStatus != fuse.OK {
-					glog.Warningf("dir Rename %s: flush of %s before rename failed: %v", dir, path, flushStatus)
-					return nil, flushStatus
-				}
+			glog.V(4).Infof("dir Rename %s: publishing %s before rename", dir, path)
+			if flushStatus := wfs.publishHeld(fh, 0); flushStatus != fuse.OK {
+				glog.Warningf("dir Rename %s: flush of %s before rename failed: %v", dir, path, flushStatus)
+				return nil, flushStatus
 			}
 		}
 		wfs.waitForPendingAsyncFlush(context.Background(), fh.inode)
 	}
 	return below, fuse.OK
+}
+
+// publishHeld flushes fh for an operation that needs the file on the filer,
+// and leaves its owner as it is. The handle is held open across the flush, so
+// a release meanwhile leaves it, or its drain, to this one. A handle closed
+// before that is left to its queued flush, for the caller to wait for.
+func (wfs *WFS) publishHeld(fh *FileHandle, metadataTimeout time.Duration) fuse.Status {
+	held, open := wfs.fhMap.hold(fh)
+	if !open {
+		return fuse.OK
+	}
+	defer wfs.ReleaseHandle(held)
+	return wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataTimeout)
 }
 
 // lockDirRename holds dir against creates below it until the returned func:

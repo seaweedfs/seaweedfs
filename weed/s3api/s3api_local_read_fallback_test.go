@@ -219,7 +219,7 @@ func TestS3LocalReadCommitsStatusOnFirstWrite(t *testing.T) {
 	content := []byte("0123456789")
 	newLocalServer := func(t *testing.T, name string) *S3ApiServer {
 		s3a := newLocalReadFallbackServer(t, startStreamThroughFiler(t, name, nil))
-		cache := chunk_cache.NewChunkCacheInMemory(16)
+		cache := chunk_cache.NewChunkCacheInMemory(1 << 20)
 		cache.SetChunk("1,0123456789ab", content)
 		s3a.readerCache = filer.NewReaderCache(8, cache, s3a.filerClient.GetLookupFileIdFunction(), s3a.filerClient)
 		return s3a
@@ -347,6 +347,21 @@ func TestStreamRangeToClientFinishesFromRemote(t *testing.T) {
 		assert.Nil(t, client.gotLoc, "must not read a remote that no longer matches what was cached")
 	})
 
+	t.Run("the ETag of a listing without quotes is that of the remote", func(t *testing.T) {
+		s3a, client := newServer(t, "faketest-midstreamquotes")
+		client.stat = &filer_pb.RemoteEntry{RemoteSize: size, RemoteETag: `"e1"`}
+		cached := cachedEntry(content)
+		cached.RemoteEntry.RemoteETag = "e1"
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/mybucket/dir/obj.bin", nil)
+		local := truncatedReaderAt{data: content, breakAt: 4, err: errors.New("volume: connection refused")}
+
+		_, err := s3a.streamRangeToClient(w, r, local, cached, "mybucket", "dir/obj.bin", 0, size, size, "")
+
+		require.NoError(t, err)
+		assert.Equal(t, content, w.Body.Bytes())
+	})
+
 	t.Run("a local-only object keeps the mid-stream error", func(t *testing.T) {
 		s3a, client := newServer(t, "faketest-midstreamlocal")
 		local := cachedEntry(content)
@@ -379,7 +394,7 @@ func TestS3ReadFailingAfterCommitCountsAbortedRead(t *testing.T) {
 	const bucket = "abortedreadbkt"
 	content := []byte("0123456789")
 	s3a := newLocalReadFallbackServer(t, startStreamThroughFiler(t, "faketest-abortedread", nil))
-	cache := chunk_cache.NewChunkCacheInMemory(16)
+	cache := chunk_cache.NewChunkCacheInMemory(1 << 20)
 	cache.SetChunk("1,0123456789ab", content[:5])
 	s3a.readerCache = filer.NewReaderCache(8, cache, s3a.filerClient.GetLookupFileIdFunction(), s3a.filerClient)
 	entry := &filer_pb.Entry{

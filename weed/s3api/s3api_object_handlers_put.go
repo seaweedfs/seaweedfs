@@ -194,6 +194,11 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		s3a.extractZipObject(w, r, bucket, object, dataReader)
 		return
 	}
+	// The mount publishes through this handler too, and sends its POST once: a
+	// SlowDown would fail the application's write instead of costing a retry.
+	if mountSSES3Collection(r.Context()) == "" {
+		r = withPutChunkTimeout(r)
+	}
 
 	objectContentType := r.Header.Get("Content-Type")
 	var eventETag, eventVersionID string
@@ -334,6 +339,10 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 					for key, value := range tagSet {
 						entry.Extended[S3TAG_PREFIX+key] = []byte(value)
 					}
+					// A marker keeps its user metadata like any object: file-system
+					// clients such as s3fs store a directory's mode, owner and
+					// times there.
+					storeObjectHeaders(entry.Extended, r.Header)
 
 					storeSSEMetadata(entry, sseResult)
 
@@ -593,7 +602,13 @@ type putFinalize struct {
 	// version orders after every write committed during its upload or lock
 	// wait. It renames entry and returns the new write path.
 	newVersion func(entry *filer_pb.Entry) string
+	// latestGuard reads the .versions entry before the id is minted and
+	// returns the condition the routed version PUT carries on it: a version
+	// committed in between may order after the new id, so the PUT re-mints.
+	latestGuard func() (string, *filer_pb.WriteCondition)
 }
+
+const maxLatestGuardAttempts = 3
 
 const (
 	// defaultUploadChunkSizeMB applies when the filer reports no -maxMB.
@@ -679,7 +694,8 @@ func (s3a *S3ApiServer) newPutChunkedUploadOption(r *http.Request, bucket, objec
 		// SlowDown, so the gateway does not hold chunk buffers on it.
 		BodyDeadline: true,
 		// putToFiler hashes the body itself, before any SSE encryption.
-		SkipMd5Hash: true,
+		SkipMd5Hash:  true,
+		ChunkTimeout: putChunkTimeout(r),
 	}
 }
 
@@ -1170,29 +1186,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		entry.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
 	}
 
-	// Copy user metadata and standard headers. An empty user metadata value is
-	// kept, as S3 does and as CreateMultipartUpload and CopyObject already do.
-	for k, v := range r.Header {
-		if len(v) > 0 && (len(v[0]) > 0 || strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix)) {
-			if strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix) {
-				// Go's HTTP server canonicalizes headers (e.g., x-amz-meta-foo → X-Amz-Meta-Foo)
-				// We store them as they come in (after canonicalization) to preserve the user's intent
-				entry.Extended[k] = []byte(v[0])
-			} else {
-				switch k {
-				case "Cache-Control", "Expires", "Content-Disposition", "Content-Language":
-					entry.Extended[k] = []byte(v[0])
-				case "Content-Encoding":
-					if ce := storedContentEncoding(v); ce != "" {
-						entry.Extended[k] = []byte(ce)
-					}
-				}
-			}
-			if k == "Response-Content-Disposition" {
-				entry.Extended["Content-Disposition"] = []byte(v[0])
-			}
-		}
-	}
+	storeObjectHeaders(entry.Extended, r.Header)
 
 	// Store the storage class validated before the chunk upload
 	if storageClass != "" {
@@ -1344,8 +1338,19 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				lockKey, finalizeMutations = finalize.lockKey, finalize.mutations()
 			}
 			routeKey := s3a.objectRouteKey(bucket, object)
-			remintVersion()
-			resp, err := s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, "", condAltKey, false, nil, "", finalizeMutations)
+			var resp *filer_pb.ObjectTransactionResponse
+			var err error
+			for attempt := 0; ; attempt++ {
+				guardKey, guard := "", (*filer_pb.WriteCondition)(nil)
+				if finalize != nil && finalize.latestGuard != nil && attempt < maxLatestGuardAttempts {
+					guardKey, guard = finalize.latestGuard()
+				}
+				remintVersion()
+				resp, err = s3a.routedPut(owner, routeKey, lockKey, filePath, entry, cond, "", condAltKey, false, guard, guardKey, finalizeMutations)
+				if guard == nil || err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED || resp.FailedMutation == nil || *resp.FailedMutation != 0 {
+					break
+				}
+			}
 			if err == nil && resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && condAltKey != "" {
 				// A filer that ignores condition_alt_key evaluated the empty
 				// null slot alone; resend the transaction against the entry the
@@ -2111,6 +2116,47 @@ func filerErrorToS3Error(err error) s3err.ErrorCode {
 // unexported assignVolumeTimeout.
 const s3AssignVolumeTimeout = 30 * time.Second
 
+// s3ChunkTimeout bounds what one chunk of a PUT does after it is read: its
+// assigns, writes and retries together. S3 clients wait about 60s for response
+// headers once they have sent the body (minio-go, rclone, boto3's read
+// timeout). The body is read only as chunk buffers free up, so after the
+// client's last byte the gateway can still wait for one chunk to finish before
+// it reads the last one, and then for that last chunk: two chunks' time, which
+// this bound keeps under a minute. A chunk that needs longer is answered as
+// SlowDown, which those clients retry with backoff, instead of a request the
+// client gives up on and sends again while the first one is still writing.
+// With a filer -maxMB of 15 or more one chunk's write alone may need the whole
+// bound at the slowest rate the body deadline allows; such a chunk keeps only the
+// bounds of its own steps, as before (see operation.ChunkedUploadOption.ChunkTimeout).
+//
+// Only PutObject and UploadPart set it (withPutChunkTimeout): their clients
+// stream the body, wait for the headers and retry SlowDown. The other writes
+// through putToFiler keep no chunk bound: a form POST mostly answers a
+// browser, which does not retry SlowDown; a mount's SSE-S3 publication is sent
+// once and never replayed; an archive extraction answers once
+// for all its members and cannot retry one of them; a streamed UploadPartCopy
+// reads its bytes from the cluster and answers under the copy keep-alive
+// unless it returns SSE headers.
+const s3ChunkTimeout = 25 * time.Second
+
+// putChunkTimeoutContextKey marks a putToFiler request as one s3ChunkTimeout
+// bounds.
+type putChunkTimeoutContextKey struct{}
+
+// withPutChunkTimeout puts the chunks of r's upload under s3ChunkTimeout.
+func withPutChunkTimeout(r *http.Request) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), putChunkTimeoutContextKey{}, true))
+}
+
+// putChunkTimeout is the chunk bound of r's upload: s3ChunkTimeout when
+// withPutChunkTimeout marked it, none otherwise.
+func putChunkTimeout(r *http.Request) time.Duration {
+	if marked, _ := r.Context().Value(putChunkTimeoutContextKey{}).(bool); marked {
+		return s3ChunkTimeout
+	}
+	return 0
+}
+
 // assignUploadVolume asks a filer for a volume for one upload chunk. ctx follows
 // the client, so the call is bounded by s3AssignVolumeTimeout too, and the filer
 // walk gets the same context: a client that went away is not evidence against
@@ -2174,9 +2220,10 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		return s3err.ErrIncompleteBody
 	case errors.Is(err, errDecodedLengthExceeded), errors.Is(err, errTrailerTooLong):
 		return s3err.ErrInvalidRequest
-	case operation.IsUploadOverloaded(err), errors.Is(err, operation.ErrUploadStalled):
-		// The volumes are short of upload budget, or a stalled write used up
-		// its retries: load the client should back off from, not a fault.
+	case operation.IsUploadOverloaded(err), errors.Is(err, operation.ErrUploadStalled), errors.Is(err, operation.ErrChunkTimedOut):
+		// The volumes are short of upload budget, a stalled write used up its
+		// retries, or a chunk's assigns and writes ran out of time: load the
+		// client should back off from, not a fault.
 		return s3err.ErrTooManyRequest
 	case isVolumeReadRefused(err):
 		// A part copy's source volumes refused the read for load.
@@ -3608,4 +3655,32 @@ func (s3a *S3ApiServer) getStorageClassFromExtended(extended map[string][]byte) 
 		}
 	}
 	return "STANDARD"
+}
+
+// storeObjectHeaders keeps what a PUT stores with an object from its request
+// headers: the user metadata and the standard headers S3 returns on GET and
+// HEAD. An empty user metadata value is kept, as S3 does and as
+// CreateMultipartUpload and CopyObject already do.
+func storeObjectHeaders(extended map[string][]byte, h http.Header) {
+	for k, v := range h {
+		if len(v) > 0 && (len(v[0]) > 0 || strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix)) {
+			if strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix) {
+				// Go's HTTP server canonicalizes headers (e.g., x-amz-meta-foo → X-Amz-Meta-Foo)
+				// We store them as they come in (after canonicalization) to preserve the user's intent
+				extended[k] = []byte(v[0])
+			} else {
+				switch k {
+				case "Cache-Control", "Expires", "Content-Disposition", "Content-Language":
+					extended[k] = []byte(v[0])
+				case "Content-Encoding":
+					if ce := storedContentEncoding(v); ce != "" {
+						extended[k] = []byte(ce)
+					}
+				}
+			}
+			if k == "Response-Content-Disposition" {
+				extended["Content-Disposition"] = []byte(v[0])
+			}
+		}
+	}
 }

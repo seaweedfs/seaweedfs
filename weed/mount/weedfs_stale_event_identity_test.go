@@ -203,6 +203,35 @@ func TestDelayedCreateOfEarlierFileDoesNotBecomeTheNextOnesBase(t *testing.T) {
 	}
 }
 
+// Round k+1 can create its tmp file within the second of round k's: the
+// delayed create of round k's file has the creation time of the one open.
+func TestDelayedCreateOfEarlierFileInTheSameSecondLeavesTheNextOneBe(t *testing.T) {
+	wfs, fh := staleRenameRound(t, true)
+	fh.entry.Lock()
+	fh.entry.Entry.Attributes.Crtime = staleEarlierCrt
+	fh.entry.Unlock()
+	fh.baseEntry.Load().Attributes.Crtime = staleEarlierCrt
+
+	applySubscribed(t, wfs, &filer_pb.SubscribeMetadataResponse{
+		Directory: "/dir",
+		TsNs:      1796392775117988000,
+		EventNotification: &filer_pb.EventNotification{
+			NewEntry:      staleEntry("0100.json.tmp-7", staleEarlierInode, staleEarlierCrt, 218686, "3,earlier"),
+			NewParentPath: "/dir",
+			Signatures:    []int32{1, -1390797052},
+		},
+	})
+	if fh.isDeleted {
+		t.Fatal("handle marked deleted by the earlier file's create; its flushes would be dropped")
+	}
+	if got := fh.GetEntry().GetEntry(); got.GetAttributes().GetInode() != staleLaterInode || got.Chunks[0].FileId != "3,later" {
+		t.Fatalf("handle entry = %v, want the later file's own", got)
+	}
+	if got, _ := wfs.inodeToPath.GetPath(staleLaterInode); got != "/dir/0100.json.tmp-7" {
+		t.Fatalf("later file answers to %q, want the tmp name", got)
+	}
+}
+
 // A later file another client put at the name is not filtered out as an
 // earlier one: it reaches the handle, which gives the name up to it, as for a
 // peer's rename over the file it has open (replacedByAnotherFile).
@@ -369,5 +398,83 @@ func TestPeerDeleteOfEarlierFileKeepsTheHandle(t *testing.T) {
 	}
 	if got, _ := wfs.inodeToPath.GetPath(staleLaterInode); got != "/dir/0100.json.tmp-7" {
 		t.Fatalf("held file answers to %q, want the tmp name", got)
+	}
+}
+
+// A peer renamed a name of an open hard-linked file to /dir/u, and a lookup
+// here gave /dir/u to the open file before the events arrived. The first of
+// them takes the file that was there off the name.
+func TestEventAboutAnotherFileLeavesOpenHardLinkAlone(t *testing.T) {
+	const held, other = uint64(42), uint64(7)
+	entry := func(name string, inode uint64, link string, names int32) *filer_pb.Entry {
+		e := staleEntry(name, inode, staleLaterCrt, 100, "3,"+name)
+		if link != "" {
+			e.HardLinkId, e.HardLinkCounter = []byte(link), names
+		}
+		return e
+	}
+	for _, tc := range []struct {
+		name    string
+		was     *filer_pb.Entry
+		movedTo string
+	}{
+		{"a file with one name removed", entry("u", other, "", 0), ""},
+		{"the last name of a linked file removed", entry("u", other, "other", 1), ""},
+		{"one of two names of a linked file removed", entry("u", other, "other", 2), ""},
+		{"a linked file of the same number removed", entry("u", held, "other", 1), ""},
+		{"a file with one name renamed", entry("u", other, "", 0), "v"},
+		{"a name of a linked file renamed", entry("u", other, "other", 2), "v"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			for _, name := range []util.FullPath{"/dir/x", "/dir/u"} {
+				wfs.inodeToPath.Lookup(name, staleLaterCrt, false, true, held, true)
+			}
+			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, held, entry("x", held, "held", 2), staleLaterTsNs, staleOtherFiler)
+			fh.RememberPath("/dir/x")
+
+			event := &filer_pb.EventNotification{OldEntry: tc.was, Signatures: []int32{5}}
+			if tc.movedTo != "" {
+				event.NewEntry, event.NewParentPath = proto.Clone(tc.was).(*filer_pb.Entry), "/dir"
+				event.NewEntry.Name = tc.movedTo
+			}
+			applySubscribed(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: staleLaterTsNs + 1, EventNotification: event})
+
+			if fh.isDeleted || fh.linkRefresh != nil {
+				t.Fatalf("the event reached the open file: deleted=%v, link to read again %q", fh.isDeleted, fh.linkRefresh)
+			}
+			if got, _ := wfs.inodeToPath.GetInode("/dir/u"); got != held {
+				t.Fatalf("/dir/u answers to %d, want the open file %d", got, held)
+			}
+			if got, found := wfs.inodeToPath.GetInode("/dir/v"); found && got == held {
+				t.Fatal("the open file got the name the other file was renamed to")
+			}
+		})
+	}
+}
+
+func TestAnotherFileByLinkIdOrNumber(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		eventInode          uint64
+		eventLink, heldLink string
+		heldInode           uint64
+		want                bool
+	}{
+		{"one file", 42, "", "", 42, false},
+		{"two files", 7, "", "", 42, true},
+		{"event without a number", 0, "", "", 42, false},
+		{"held file without a number", 7, "", "", 0, false},
+		{"linked since the event", 42, "", "a", 42, false},
+		{"linked, not known here yet", 42, "a", "", 42, false},
+		{"a file with one name, a linked one held", 7, "", "a", 42, true},
+		{"a linked file, one with one name held", 7, "a", "", 42, true},
+		{"two names of one file", 7, "a", "a", 42, false},
+		{"two linked files of one number", 42, "a", "b", 42, true},
+	} {
+		inv := meta_cache.EntryInvalidation{Inode: tc.eventInode, HardLinkId: []byte(tc.eventLink)}
+		if got := anotherFile(inv, tc.heldInode, []byte(tc.heldLink)); got != tc.want {
+			t.Errorf("%s: another file = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

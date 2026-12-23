@@ -381,11 +381,12 @@ func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
 	flushCtx, flushCancel := context.WithCancel(context.Background())
 	t.Cleanup(flushCancel)
 	b := &MessageQueueBroker{
-		option:         &MessageQueueBrokerOption{Ip: "127.0.0.1", Port: 17777},
-		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
-		currentFiler:   pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port),
-		flushCtx:       flushCtx,
-		topicCache:     map[string]*topicCacheEntry{},
+		option:            &MessageQueueBrokerOption{Ip: "127.0.0.1", Port: 17777},
+		grpcDialOption:    grpc.WithTransportCredentials(insecure.NewCredentials()),
+		currentFiler:      pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port),
+		flushCtx:          flushCtx,
+		topicCache:        map[string]*topicCacheEntry{},
+		localTopicManager: topic.NewLocalTopicManager(),
 	}
 	b.fca = &filer_client.FilerClientAccessor{
 		GetGrpcDialOption: b.GetGrpcDialOption,

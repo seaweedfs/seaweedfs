@@ -194,8 +194,10 @@ const (
 //
 // Per QA constraint #1: first AER parks (return nil, no
 // enqueueResponse). Subsequent AER while slot is full → enqueue
-// AsyncEventRequestLimitExceeded. With an ANA provider, a change in the ANA
-// change count completes the pending AER with a Notice / ANA Change event.
+// AsyncEventRequestLimitExceeded. With an ANA provider, an ANA report that the
+// host does not have completes the pending AER with a Notice / ANA Change
+// event, also when it changed before the AER arrived. The next notice waits
+// until the host has read the ANA log page.
 func (s *Session) handleAsyncEventRequest(req *Request) error {
 	cmd := &req.capsule
 	if s.ctrl == nil {
@@ -214,31 +216,28 @@ func (s *Session) handleAsyncEventRequest(req *Request) error {
 	}
 	ana := s.handler.ANAProvider()
 	if ana != nil {
-		go s.watchANAChangeNotice(ana, ana.ANAChangeCount())
+		go s.watchANAChangeNotice(ana)
 	}
 	if s.logger != nil {
 		if ana == nil {
 			s.logger.Printf("nvme: AER parked cid=%d (no async event sources)", cmd.CID)
 		} else {
-			s.logger.Printf("nvme: AER parked cid=%d (watching ANA change count)", cmd.CID)
+			s.logger.Printf("nvme: AER parked cid=%d (watching ANA state and change count)", cmd.CID)
 		}
 	}
 	// No CapsuleResp. Session loop continues reading next PDU.
 	return nil
 }
 
-func (s *Session) watchANAChangeNotice(ana ANAProvider, baseline uint64) {
+func (s *Session) watchANAChangeNotice(ana ANAProvider) {
 	ticker := time.NewTicker(asyncEventPollInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			if ana.ANAChangeCount() == baseline {
-				continue
-			}
-			cid, ok := s.ctrl.completePendingAER()
+			cid, ok := s.ctrl.completeAERForANA(ana)
 			if !ok {
-				return
+				continue
 			}
 			if s.logger != nil {
 				s.logger.Printf("nvme: AER completing cid=%d event=ana_change", cid)

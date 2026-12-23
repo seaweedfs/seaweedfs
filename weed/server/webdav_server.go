@@ -30,6 +30,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -56,6 +57,10 @@ type WebDavOption struct {
 	CacheSizeMB    int64
 	MaxMB          int
 	BasicAuth      *security.BasicAuth
+	// SSEKeyManager serves the plaintext of SSE-S3 objects when non-nil and
+	// configured. It is private to this gateway; SSE-KMS and SSE-C objects
+	// stay refused, and so does a COPY of any encrypted object.
+	SSEKeyManager *s3_sse.SSES3KeyManager
 }
 
 type WebDavServer struct {
@@ -86,7 +91,8 @@ func NewWebDavServer(option *WebDavOption) (ws *WebDavServer, err error) {
 
 	var handler http.Handler = listedEntriesHandler{
 		next: copyMoveGuardHandler{
-			fs: fs,
+			fs:  fs,
+			sse: option.SSEKeyManager != nil && option.SSEKeyManager.IsConfigured(),
 			next: &webdav.Handler{
 				FileSystem: fs,
 				LockSystem: webdav.NewMemLS(),
@@ -226,6 +232,7 @@ func (w *putOutcomeWriter) Write(b []byte) (int, error) {
 // PROPFIND Depth as 1, and fixes up PUT and MOVE defaults.
 type copyMoveGuardHandler struct {
 	fs   webdav.FileSystem
+	sse  bool // true when WebDavOption.SSEKeyManager is configured
 	next http.Handler
 }
 
@@ -584,8 +591,8 @@ type FileInfo struct {
 	md5          []byte // content MD5 when the filer has it
 	mimeType     string // Content-Type stored by S3 or filer uploads
 	isDirectory  bool
-	encrypted    bool // an S3 server-side encrypted file: the stored bytes are ciphertext
-	remoteOnly   bool // only a remote store holds the content; a read downloads it
+	sseType      filer_pb.SSEType // how S3 encrypted the file: its stored bytes are ciphertext
+	remoteOnly   bool             // only a remote store holds the content; a read downloads it
 }
 
 func (fi *FileInfo) Name() string       { return fi.name }
@@ -634,6 +641,7 @@ type WebDavFile struct {
 	entry            *filer_pb.Entry
 	visibleIntervals *filer.IntervalList[*filer.VisibleInterval]
 	reader           *filer.ChunkReadAt
+	plain            *s3_sse.ReaderAt // decrypts an SSE-S3 file, reading through reader
 	bufWriter        *buffered_writer.BufferedWriteCloser
 	ctx              context.Context
 	info             *FileInfo       // what OpenFile found, for DeadProps; nil for created files
@@ -662,7 +670,7 @@ func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
 	cacheDir := path.Join(option.CacheDir, cacheUniqueId)
 
 	os.MkdirAll(cacheDir, os.FileMode(0755))
-	chunkCache := chunk_cache.NewTieredChunkCache(256, cacheDir, option.CacheSizeMB, 1024*1024, nil)
+	chunkCache := chunk_cache.NewTieredChunkCache(256<<20, cacheDir, option.CacheSizeMB, 1024*1024, nil)
 	t := &WebDavFileSystem{
 		option:     option,
 		chunkCache: chunkCache,
@@ -1153,7 +1161,7 @@ func toFileInfo(fullpath util.FullPath, entry *filer_pb.Entry) *FileInfo {
 		md5:          contentMd5(entry),
 		mimeType:     entry.Attributes.Mime,
 		isDirectory:  entry.IsDirectory,
-		encrypted:    !entry.IsDirectory && entry.SSEType() != filer_pb.SSEType_NONE,
+		sseType:      sseTypeOf(entry),
 		remoteOnly:   !entry.IsDirectory && isDroppedLocalCopy(entry),
 	}
 
@@ -1509,6 +1517,10 @@ func (f *WebDavFile) Read(p []byte) (readSize int, err error) {
 	if f.off >= fileSize {
 		return 0, io.EOF
 	}
+	// loadEntry refused every other encrypted file
+	if f.entry.SSEType() == filer_pb.SSEType_SSE_S3 {
+		return f.readDecrypted(p)
+	}
 	// Inline content is the file's first bytes, up to its size (a size-only
 	// shrink leaves the content); a larger size reads as zeros after it, from
 	// the chunk reader below.
@@ -1548,8 +1560,8 @@ func (f *WebDavFile) Read(p []byte) (readSize int, err error) {
 
 }
 
-// loadEntry looks up the entry a read serves, refusing an encrypted one, and
-// has the filer cache content only a remote store holds.
+// loadEntry looks up the entry a read serves, refusing an encrypted one it
+// may not decrypt, and has the filer cache content only a remote store holds.
 func (f *WebDavFile) loadEntry() (err error) {
 	if f.entry == nil {
 		f.entry, _, _, err = filer_pb.GetEntry(context.Background(), f.fs, util.FullPath(f.name))
@@ -1560,17 +1572,78 @@ func (f *WebDavFile) loadEntry() (err error) {
 	if err != nil {
 		return err
 	}
-	if f.entry.SSEType() != filer_pb.SSEType_NONE {
-		return errEncryptedContent
+	if err := f.checkReadable(f.entry); err != nil {
+		return err
 	}
 	if isDroppedLocalCopy(f.entry) {
 		cached, err := f.fs.cacheRemoteContent(f.requestContext(), f.name, f.entry)
 		if err != nil {
 			return err
 		}
+		if err := f.checkReadable(cached); err != nil {
+			return err
+		}
 		f.entry = cached
 	}
 	return nil
+}
+
+// checkReadable refuses an encrypted file, except an SSE-S3 one when SSE-S3
+// is enabled from [s3.sse]. A COPY reads no encrypted file at all, even one
+// S3 wrote after the COPY checked its source: it would store the plaintext as
+// the copy.
+func (f *WebDavFile) checkReadable(entry *filer_pb.Entry) error {
+	t := sseTypeOf(entry)
+	if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok && outcome.copying && t != filer_pb.SSEType_NONE {
+		return errEncryptedContent
+	}
+	if !sseReadable(t, f.fs.sseEnabled()) {
+		return errEncryptedContent
+	}
+	return nil
+}
+
+// readDecrypted reads the plaintext of an SSE-S3 file. The stored bytes come
+// through the shared reader cache like any file's; each read decrypts only
+// the range it returns, so a Range GET starts where it asks.
+func (f *WebDavFile) readDecrypted(p []byte) (int, error) {
+	if f.plain == nil {
+		ctx := f.requestContext()
+		var chunks []*filer_pb.FileChunk
+		var reader *filer.ChunkReadAt
+		var stored io.ReaderAt
+		if len(f.entry.GetChunks()) > 0 {
+			lookup := f.fs.filerClient.GetLookupFileIdFunction()
+			var err error
+			if chunks, _, err = filer.ResolveChunkManifest(ctx, lookup, f.entry.GetChunks(), 0, math.MaxInt64, f.fs.filerClient, true); err != nil {
+				return 0, err
+			}
+			fileSize := int64(filer.FileSize(f.entry))
+			visibles, err := filer.NonOverlappingVisibleIntervals(ctx, lookup, chunks, 0, fileSize)
+			if err != nil {
+				return 0, err
+			}
+			reader = filer.NewChunkReaderAtFromClient(ctx, f.fs.readerCache, filer.ViewFromVisibleIntervals(visibles, 0, fileSize), fileSize, filer.DefaultPrefetchCount)
+			// only ReadAt: closing the reader would destroy the shared
+			// cache; Close releases its stream instead
+			stored = struct{ io.ReaderAt }{reader}
+		}
+		plain, err := s3_sse.NewReaderAt(f.entry, chunks, stored, f.fs.option.SSEKeyManager)
+		if err != nil {
+			if reader != nil {
+				reader.ReleaseStream()
+			}
+			return 0, err
+		}
+		f.reader = reader
+		f.plain = plain
+	}
+	n, err := f.plain.ReadAt(p, f.off)
+	f.off += int64(n)
+	if err != nil && err != io.EOF {
+		glog.Errorf("file read %s: %v", f.name, err)
+	}
+	return n, err
 }
 
 func (f *WebDavFile) Readdir(count int) (ret []os.FileInfo, err error) {

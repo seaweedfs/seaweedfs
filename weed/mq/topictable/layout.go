@@ -166,7 +166,7 @@ func mapScalar(scalar schema_pb.ScalarType) (iceberg.Type, error) {
 	case schema_pb.ScalarType_TIME:
 		return iceberg.PrimitiveTypes.Time, nil
 	case schema_pb.ScalarType_DECIMAL:
-		return iceberg.DecimalTypeOf(DecimalPrecision, DecimalScale), nil
+		return iceberg.MustDecimalTypeOf(DecimalPrecision, DecimalScale), nil
 	}
 	return nil, fmt.Errorf("unsupported scalar type %v", scalar)
 }

@@ -3,6 +3,8 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -384,6 +386,192 @@ func TestAssignFailsFastWhenOutOfSpace(t *testing.T) {
 	assert.Less(t, elapsed, 2*time.Second)
 }
 
+// fullSlotCluster is a leader master over two racks with one volume server
+// each, whose "010" volumes take every volume slot: no volume can grow.
+type fullSlotCluster struct {
+	ms      *MasterServer
+	nodes   [2]*topology.DataNode
+	volumes []*master_pb.VolumeInformationMessage
+}
+
+func newFullSlotCluster(t *testing.T, volumes ...*master_pb.VolumeInformationMessage) *fullSlotCluster {
+	t.Helper()
+	rp, err := super_block.NewReplicaPlacementFromString("010")
+	require.NoError(t, err)
+	for _, v := range volumes {
+		v.Collection, v.ReplicaPlacement, v.Version = "c", uint32(rp.Byte()), uint32(needle.GetCurrentVersion())
+	}
+	c := &fullSlotCluster{ms: newLeaderMaster(), volumes: volumes}
+	// Room for the per-assign size estimate, as in newAssignTestCluster.
+	c.ms.Topo = topology.NewTopology("test", sequence.NewMemorySequencer(), assignTestVolumeSizeLimit, 5, false)
+	c.ms.Topo.RaftServer = leaderRaftServer{}
+	for rack := range c.nodes {
+		c.heartbeat(rack)
+	}
+	require.Zero(t, c.ms.Topo.AvailableSpaceFor(&topology.VolumeGrowOption{}), "every slot must be taken")
+	return c
+}
+
+// heartbeat registers the volume server of a rack with its copy of every
+// volume, as the first heartbeat of a started server does.
+func (c *fullSlotCluster) heartbeat(rack int) {
+	c.nodes[rack] = c.ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack(fmt.Sprintf("rack%d", rack)).
+		GetOrCreateDataNode("127.0.0.1", 8080+rack, 18080+rack, "127.0.0.1", fmt.Sprintf("dn%d", rack), map[string]uint32{"": uint32(len(c.volumes))})
+	c.ms.Topo.SyncDataNodeRegistration(c.volumes, c.nodes[rack])
+}
+
+// stop drops the volume server of a rack, as its broken heartbeat stream does.
+func (c *fullSlotCluster) stop(rack int) {
+	c.ms.Topo.UnRegisterDataNode(c.nodes[rack])
+}
+
+func (c *fullSlotCluster) assign(dataCenter, rack string) (*master_pb.AssignResponse, time.Duration, error) {
+	start := time.Now()
+	resp, err := c.ms.Assign(context.Background(), &master_pb.AssignRequest{
+		Count: 1, Collection: "c", Replication: "010", DataCenter: dataCenter, Rack: rack,
+	})
+	return resp, time.Since(start), err
+}
+
+// A volume server that stops takes one copy of every "010" volume with it. On
+// a cluster with every slot used nothing can grow either, but that is not a
+// full cluster: the volumes are writable again with the server's next
+// heartbeat. Assign must shed retryably until then, as it does while a volume
+// grows, instead of failing the write with "no free volumes left", which a
+// mount reports as ENOSPC.
+func TestAssignShedsRetryablyWhileVolumesWaitForACopy(t *testing.T) {
+	c := newFullSlotCluster(t,
+		&master_pb.VolumeInformationMessage{Id: 1, Size: 1 << 20},
+		&master_pb.VolumeInformationMessage{Id: 2, Size: 1 << 20},
+		&master_pb.VolumeInformationMessage{Id: 3, Size: 1 << 20},
+	)
+	resp, _, err := c.assign("", "")
+	require.NoError(t, err)
+	require.NotEmpty(t, resp.Fid)
+
+	c.stop(1)
+
+	// The first assign starts a growth that cannot place a volume, the later
+	// ones find it in flight; a data center or a rack does not change what the
+	// volumes wait for.
+	for _, tc := range []struct{ name, dataCenter, rack string }{
+		{name: "growth initiator"},
+		{name: "growth in flight"},
+		{name: "data center", dataCenter: "dc1"},
+		{name: "rack", rack: "rack0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, elapsed, err := c.assign(tc.dataCenter, tc.rack)
+			require.Error(t, err)
+			require.Nil(t, resp)
+			st, ok := status.FromError(err)
+			require.True(t, ok, "want a gRPC status, got %v", err)
+			assert.Equal(t, codes.ResourceExhausted, st.Code())
+			assert.Contains(t, st.Message(), "3 volumes are waiting for a missing copy")
+			assert.NotContains(t, st.Message(), "no free volumes")
+			assert.Less(t, elapsed, 2*time.Second)
+		})
+	}
+	t.Run("http", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c.ms.dirAssignHandler(w, httptest.NewRequest(http.MethodGet, "/dir/assign?collection=c&replication=010", nil))
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+		assert.Equal(t, "1", w.Header().Get("Retry-After"))
+		assert.Contains(t, w.Body.String(), "3 volumes are waiting for a missing copy")
+	})
+
+	// The server is back: its heartbeat alone makes the volumes writable.
+	c.heartbeat(1)
+	for _, tc := range []struct{ dataCenter, rack string }{{}, {dataCenter: "dc1"}, {rack: "rack1"}} {
+		resp, _, err := c.assign(tc.dataCenter, tc.rack)
+		require.NoError(t, err)
+		assert.NotEmpty(t, resp.Fid)
+	}
+}
+
+// A cluster that is really full still fails fast with the real error: every
+// slot is taken and every volume is at the size limit or read-only, so the
+// copies a stopped server took with it are not what the volumes wait for.
+func TestAssignFailsFastWhenFullVolumesMissACopy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		leave bool
+	}{
+		{name: "all copies registered"},
+		{name: "a volume server is gone", leave: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newFullSlotCluster(t,
+				&master_pb.VolumeInformationMessage{Id: 1, Size: assignTestVolumeSizeLimit},
+				&master_pb.VolumeInformationMessage{Id: 2, Size: 1 << 20, ReadOnly: true},
+				&master_pb.VolumeInformationMessage{Id: 3, Size: assignTestVolumeSizeLimit + 1},
+			)
+			if tc.leave {
+				c.stop(1)
+			}
+			for _, constraint := range []struct{ dataCenter, rack string }{{}, {dataCenter: "dc1"}, {rack: "rack0"}} {
+				resp, elapsed, err := c.assign(constraint.dataCenter, constraint.rack)
+				require.Error(t, err)
+				require.Nil(t, resp)
+				if st, ok := status.FromError(err); ok {
+					assert.NotEqual(t, codes.Unavailable, st.Code())
+					assert.NotEqual(t, codes.ResourceExhausted, st.Code())
+				}
+				assert.Contains(t, err.Error(), topology.NoWritableVolumes)
+				if constraint.dataCenter == "" && constraint.rack == "" {
+					// the first assign, which starts the growth
+					assert.Contains(t, err.Error(), "no free volumes left")
+				}
+				assert.Less(t, elapsed, 2*time.Second)
+			}
+			w := httptest.NewRecorder()
+			c.ms.dirAssignHandler(w, httptest.NewRequest(http.MethodGet, "/dir/assign?collection=c&replication=010", nil))
+			assert.Equal(t, http.StatusNotAcceptable, w.Code, w.Body.String())
+		})
+	}
+}
+
+// A filer's default data center comes with a fallback request without it,
+// and both share one retry budget. While another data center can take the
+// write, the volumes waiting for a copy in the preferred one must not turn
+// its refusal retryable: the retries would use up the budget of the fallback.
+func TestAssignFailsFastForALocationWhileAnotherCanServe(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		volumes []*master_pb.VolumeInformationMessage
+		slots   uint32
+	}{
+		{name: "writable volume", volumes: []*master_pb.VolumeInformationMessage{{Id: 4, Size: 1 << 20}}, slots: 1},
+		{name: "free slots", slots: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newFullSlotCluster(t,
+				&master_pb.VolumeInformationMessage{Id: 1, Size: 1 << 20},
+				&master_pb.VolumeInformationMessage{Id: 2, Size: 1 << 20},
+			)
+			rp, err := super_block.NewReplicaPlacementFromString("010")
+			require.NoError(t, err)
+			for _, v := range tc.volumes {
+				v.Collection, v.ReplicaPlacement, v.Version = "c", uint32(rp.Byte()), uint32(needle.GetCurrentVersion())
+			}
+			for rack := 0; rack < 2; rack++ {
+				dn := c.ms.Topo.GetOrCreateDataCenter("dc2").GetOrCreateRack(fmt.Sprintf("rack%d", rack)).
+					GetOrCreateDataNode("127.0.0.2", 8080+rack, 18080+rack, "127.0.0.2", fmt.Sprintf("dc2dn%d", rack), map[string]uint32{"": tc.slots})
+				c.ms.Topo.SyncDataNodeRegistration(tc.volumes, dn)
+			}
+			c.stop(1)
+
+			resp, elapsed, err := c.assign("dc1", "")
+			require.Error(t, err)
+			require.Nil(t, resp)
+			if st, ok := status.FromError(err); ok {
+				assert.NotEqual(t, codes.ResourceExhausted, st.Code(), st.Message())
+			}
+			assert.Less(t, elapsed, 2*time.Second)
+		})
+	}
+}
+
 // A topology with no registered capacity is a cluster whose volume servers have
 // not heartbeated yet, not one that is full: the first write to a fresh bucket
 // races the volume server registration at startup, so Assign must shed with a
@@ -533,4 +721,55 @@ func TestAssignRefusesADataCenterThatDoesNotExist(t *testing.T) {
 	if n := len(ms.volumeGrowthRequestChan); n != 0 {
 		t.Fatalf("assign to a data center that does not exist queued %d volume growths", n)
 	}
+}
+
+// The assign that crowds the last volume asks for growth with its file id in
+// hand, so a full growth queue must not hold up its answer, nor keep the
+// layout's claim that later assigns need to ask again.
+func TestAssignDoesNotWaitOnAFullGrowthQueue(t *testing.T) {
+	ms := newLeaderMaster()
+	ms.volumeGrowthRequestChan = make(chan *topology.VolumeGrowRequest)
+	dn := ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("127.0.0.1", 8080, 18080, "127.0.0.1", "dn1", map[string]uint32{"": 100})
+	rp, err := super_block.NewReplicaPlacementFromString("000")
+	require.NoError(t, err)
+	v := storage.VolumeInfo{
+		Id:               needle.VolumeId(1),
+		Size:             900 << 10,
+		Version:          needle.GetCurrentVersion(),
+		ReplicaPlacement: rp,
+		Ttl:              needle.EMPTY_TTL,
+	}
+	dn.UpdateVolumes([]storage.VolumeInfo{v})
+	ms.Topo.RegisterVolumeLayout(v, dn)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := ms.Assign(context.Background(), &master_pb.AssignRequest{Count: 1, Replication: "000", ExpectedDataSize: 100 << 10})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("an assign with its file id waited on the full growth queue")
+	}
+	vl := ms.Topo.GetVolumeLayout("", rp, needle.EMPTY_TTL, types.HardDriveType)
+	assert.False(t, vl.HasGrowRequest(), "the growth claim outlived the request the queue had no room for")
+}
+
+// volume.grow waits for the growth it asks for, so a grow that growth refused
+// must reach the caller instead of reporting success with no volume.
+func TestVolumeGrowReportsARefusedGrow(t *testing.T) {
+	ms := newLeaderMaster()
+	ms.vg = topology.NewDefaultVolumeGrowth()
+	ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("127.0.0.1", 8080, 18080, "127.0.0.1", "dn1", map[string]uint32{"": 100})
+	_, finish, found := ms.Topo.FenceGrowth("c1")
+	require.True(t, found)
+	defer finish(false)
+
+	_, err := ms.VolumeGrow(context.Background(), &master_pb.VolumeGrowRequest{Collection: "c1", Replication: "000", WritableVolumeCount: 1})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "being deleted")
 }

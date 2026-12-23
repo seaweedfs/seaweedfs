@@ -75,7 +75,7 @@ func TestDownloadReadsLogicalContent(t *testing.T) {
 func TestDownloadEOFPastTheEnd(t *testing.T) {
 	rw := newRWTest(t, PermAll)
 	rw.fs.downloads = newDownloads(&SFTPServiceOptions{Filer: rw.fs.filerAddr, GrpcDialOption: rw.fs.grpcDialOption})
-	ra, err := rw.fs.newFileReaderAt(context.Background(), "/f", chunkedEntry(30, fileChunk("3,01", 0, 10)))
+	ra, _, err := rw.fs.newFileReaderAt(context.Background(), "/f", chunkedEntry(30, fileChunk("3,01", 0, 10)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestDownloadAcrossSections(t *testing.T) {
 	rw.fake.mu.Unlock()
 	rw.fs.downloads = newDownloads(&SFTPServiceOptions{Filer: rw.fs.filerAddr, GrpcDialOption: rw.fs.grpcDialOption})
 	const boundary = filer.SectionSize * 2 // the first two sections hold no chunk
-	ra, err := rw.fs.newFileReaderAt(context.Background(), "/f", chunkedEntry(boundary+15, fileChunk("3,01", boundary-10, 10), fileChunk("3,02", boundary, 10)))
+	ra, _, err := rw.fs.newFileReaderAt(context.Background(), "/f", chunkedEntry(boundary+15, fileChunk("3,01", boundary-10, 10), fileChunk("3,02", boundary, 10)))
 	if err != nil {
 		t.Fatal(err)
 	}

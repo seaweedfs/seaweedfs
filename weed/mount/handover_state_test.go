@@ -418,7 +418,7 @@ func TestHandoverExportRefusals(t *testing.T) {
 			return func() { fh.sseCreate = nil }
 		}, "SSE-S3 create awaiting first publication or close"},
 		{"deferred close flush", func(t *testing.T, wfs *WFS) func() {
-			open(wfs, "/closed").asyncFlushPending = true
+			open(wfs, "/closed").asyncFlushPending.Store(true)
 			return func() {}
 		}, "close flush still deferred"},
 		{"operation in flight", func(t *testing.T, wfs *WFS) func() {
@@ -787,7 +787,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
 			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
-			"nameTaken": "crosses", "linkRefresh": "crosses", "pageWrites": "rebuilt", "entryVersionTsNs": "crosses",
+			"nameTaken": "crosses", "linkRefresh": "crosses", "followedRename": "dropped", "pageWrites": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
 			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt",
 		},
@@ -795,6 +795,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"RWMutex": "rebuilt", "nextInodeId": "unused", "forgotten": "crosses", "forgottenInodes": "crosses",
 			"cacheMetaTtlSec": "config", "inode2path": "crosses", "path2inode": "rebuilt", "dirStates": "crosses",
 			"dirPaths": "rebuilt", "wasCachedDirs": "dropped", "wasCachedOrder": "dropped", "wasCachedGen": "dropped",
+			"lostNames": "dropped", "lostNamesSwept": "dropped",
 		},
 		"InodeEntry": {"path": "crosses", "nlookup": "crosses", "extraPaths": "crosses"},
 		"dirState": {

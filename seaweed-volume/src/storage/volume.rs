@@ -497,6 +497,9 @@ impl VifVolumeInfo {
 struct DataFileAccessState {
     readers: usize,
     writer_active: bool,
+    writers_waiting: usize,
+    queued_readers: usize,
+    queued_admitted: u64,
 }
 
 #[derive(Default)]
@@ -514,6 +517,8 @@ pub struct DataFileWriteLease {
 }
 
 impl DataFileAccessControl {
+    /// Read lease for callers that may hold the store or other volume locks:
+    /// it waits only for an active writer.
     pub fn read_lock(self: &Arc<Self>) -> DataFileReadLease {
         let mut state = self.state.lock().unwrap();
         while state.writer_active {
@@ -526,11 +531,35 @@ impl DataFileAccessControl {
         }
     }
 
+    /// Read lease that queues behind a waiting writer, as Go's sync.RWMutex
+    /// does, and gets in when that writer is done, before the next one. Only
+    /// for callers that hold no other lock (per-chunk streaming reads): their
+    /// leases overlap so densely that the readers never drain otherwise.
+    pub fn read_lock_queued(self: &Arc<Self>) -> DataFileReadLease {
+        let mut state = self.state.lock().unwrap();
+        let admitted = state.queued_admitted;
+        state.queued_readers += 1;
+        while state.queued_admitted == admitted {
+            if !state.writer_active && state.writers_waiting == 0 {
+                state.queued_readers -= 1;
+                state.readers += 1;
+                break;
+            }
+            state = self.condvar.wait(state).unwrap();
+        }
+        drop(state);
+        DataFileReadLease {
+            control: self.clone(),
+        }
+    }
+
     pub fn write_lock(self: &Arc<Self>) -> DataFileWriteLease {
         let mut state = self.state.lock().unwrap();
+        state.writers_waiting += 1;
         while state.writer_active || state.readers > 0 {
             state = self.condvar.wait(state).unwrap();
         }
+        state.writers_waiting -= 1;
         state.writer_active = true;
         drop(state);
         DataFileWriteLease {
@@ -573,6 +602,11 @@ impl Drop for DataFileWriteLease {
     fn drop(&mut self) {
         let mut state = self.control.state.lock().unwrap();
         state.writer_active = false;
+        if state.queued_readers > 0 {
+            state.readers += state.queued_readers;
+            state.queued_readers = 0;
+            state.queued_admitted += 1;
+        }
         self.control.condvar.notify_all();
     }
 }
@@ -8784,6 +8818,87 @@ mod tests {
         assert!(acquired.load(std::sync::atomic::Ordering::Relaxed));
     }
 
+    fn wait_for_access_state(
+        control: &DataFileAccessControl,
+        ready: impl Fn(&DataFileAccessState) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready(&control.state.lock().unwrap()) {
+            assert!(Instant::now() < deadline, "lease waiters never queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn take_lease_on_a_thread(
+        control: &Arc<DataFileAccessControl>,
+        write: bool,
+        order: &Arc<Mutex<Vec<&'static str>>>,
+    ) -> std::thread::JoinHandle<()> {
+        let (control, order) = (control.clone(), order.clone());
+        std::thread::spawn(move || {
+            if write {
+                let _lease = control.write_lock();
+                order.lock().unwrap().push("write");
+            } else {
+                let _lease = control.read_lock_queued();
+                order.lock().unwrap().push("read");
+            }
+        })
+    }
+
+    /// Streaming reads take a lease per chunk; with hundreds of them in
+    /// flight the reader count rarely drops to zero, so a write that let new
+    /// readers pass waited for a lull that did not come.
+    #[test]
+    fn test_data_file_access_control_waiting_writer_holds_off_new_readers() {
+        let control = Arc::new(DataFileAccessControl::default());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let read_lease = control.read_lock();
+
+        let writer = take_lease_on_a_thread(&control, true, &order);
+        wait_for_access_state(&control, |s| s.writers_waiting == 1);
+        let reader = take_lease_on_a_thread(&control, false, &order);
+        wait_for_access_state(&control, |s| s.queued_readers == 1);
+
+        drop(read_lease);
+        writer.join().unwrap();
+        reader.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["write", "read"]);
+    }
+
+    #[test]
+    fn test_data_file_access_control_plain_read_passes_a_waiting_writer() {
+        let control = Arc::new(DataFileAccessControl::default());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let read_lease = control.read_lock();
+        let writer = take_lease_on_a_thread(&control, true, &order);
+        wait_for_access_state(&control, |s| s.writers_waiting == 1);
+
+        drop(control.read_lock());
+        drop(read_lease);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn test_data_file_access_control_admits_queued_readers_before_the_next_writer() {
+        let control = Arc::new(DataFileAccessControl::default());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let read_lease = control.read_lock();
+
+        let first_writer = take_lease_on_a_thread(&control, true, &order);
+        wait_for_access_state(&control, |s| s.writers_waiting == 1);
+        let reader = take_lease_on_a_thread(&control, false, &order);
+        wait_for_access_state(&control, |s| s.queued_readers == 1);
+        let second_writer = take_lease_on_a_thread(&control, true, &order);
+        wait_for_access_state(&control, |s| s.writers_waiting == 2);
+
+        drop(read_lease);
+        for t in [first_writer, reader, second_writer] {
+            t.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), vec!["write", "read", "write"]);
+    }
+
     fn status_test_needle(id: u64) -> Needle {
         Needle {
             id: NeedleId(id),
@@ -8823,7 +8938,7 @@ mod tests {
         let sync_guard = v.sync_lock_for_test();
         let lease = v.data_file_access_control.write_lock();
         let mut io = v.io_write_for_test();
-        v.do_write_request(&mut io, &mut status_test_needle(4), true, false)
+        v.do_write_request(&mut io, &mut status_test_needle(4), true, false, None)
             .unwrap();
         let during = read_status_on_a_thread(&v)
             .recv_timeout(Duration::from_secs(5))

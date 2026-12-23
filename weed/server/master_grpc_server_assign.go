@@ -128,11 +128,11 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 			if err != nil && ms.Topo.AvailableSpaceFor(option) <= 0 && ms.Topo.CapacityFor(option) > 0 {
 				err = fmt.Errorf("%s and no free volumes left for %s", err.Error(), option.String())
 			}
-			ms.volumeGrowthRequestChan <- &topology.VolumeGrowRequest{
+			ms.queueGrowRequest(vl, &topology.VolumeGrowRequest{
 				Option: option,
 				Count:  req.WritableVolumeCount,
 				Reason: "grpc assign",
-			}
+			}, err == nil)
 		}
 		if err != nil {
 			glog.V(1).Infof("assign %v %v: %v", req, option.String(), err)
@@ -167,6 +167,11 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 						}
 						continue
 					}
+					// No growth can help, but none is needed for a volume in
+					// this location that only waits for a missing copy.
+					if waiting := ms.waitingForCopyMessage(vl, option); waiting != "" {
+						return nil, ms.warmingUpOr(status.Error(codes.ResourceExhausted, waiting))
+					}
 					glog.V(0).Infof("assign %v %v: %v", req, option.String(), err)
 					return nil, ms.warmingUpOr(growBlocker)
 				}
@@ -180,7 +185,8 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 					// only while nothing at all has registered, a just-started
 					// cluster whose volume servers have not heartbeated, so
 					// the first write rides out the startup window instead of
-					// failing outright.
+					// failing outright, or while volumes only wait for a
+					// missing copy (see waitingForCopyMessage).
 					if ms.Topo.CapacityForAnyDisk() > 0 {
 						// Wrapped here, not beside the "no free volumes left"
 						// wrap above, so followers and growth-disabled
@@ -190,6 +196,8 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 							lastErr = unserved
 							assignUnservedLayoutWarning.Do(option.String(), lastErr)
 							unservedLayoutLogged = true
+						} else if waiting := ms.waitingForCopyMessage(vl, option); waiting != "" {
+							return nil, ms.warmingUpOr(status.Error(codes.ResourceExhausted, waiting))
 						}
 						break // surface the real error, not a retryable shed (but see warmingUpOr)
 					}
@@ -249,6 +257,24 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 	return nil, ms.warmingUpOr(lastErr)
 }
 
+// queueGrowRequest hands a grow request to the growth loop. An assign that
+// already has its file id does not wait for room in the queue: it drops the
+// request and the layout's claim, so a later assign asks again. The request
+// gets its own copy of the option, which the assign goes on picking with.
+func (ms *MasterServer) queueGrowRequest(vl *topology.VolumeLayout, req *topology.VolumeGrowRequest, picked bool) {
+	option := *req.Option
+	req.Option = &option
+	if !picked {
+		ms.volumeGrowthRequestChan <- req
+		return
+	}
+	select {
+	case ms.volumeGrowthRequestChan <- req:
+	default:
+		vl.DoneGrowRequest()
+	}
+}
+
 // warmingUpOr returns err, or the warming-up error while the warm-up window
 // lasts. A warm-up that ended early waited only for the servers the previous
 // leader knew to hold volumes, so until the window ends a lack of room or of
@@ -262,6 +288,32 @@ func (ms *MasterServer) warmingUpOr(err error) error {
 		return warmingUpError(remaining)
 	}
 	return err
+}
+
+// waitingForCopyMessage refuses an assign that found no writable volume and
+// no room to grow one while volumes of its layout are unwritable only for
+// lack of a copy: a volume server that holds one is gone, typically being
+// restarted, and its next heartbeat makes them writable again. That is not a
+// full cluster, so the refusal is sent as retryable (ResourceExhausted, 503
+// over HTTP) and clients retry within their own deadline, as they do while a
+// volume grows. Empty when no volume is in that state. The layout is walked
+// only here, once nothing is writable and nothing can grow.
+//
+// Also empty for an assign bound to a location while the layout can still
+// take the write elsewhere: a filer's default data center is sent with a
+// fallback without it, and retrying the bound request would spend the retry
+// budget the two share.
+func (ms *MasterServer) waitingForCopyMessage(vl *topology.VolumeLayout, option *topology.VolumeGrowOption) string {
+	if option.DataCenter != "" || option.Rack != "" || option.DataNode != "" {
+		if writable, _ := vl.GetWritableVolumeCount(); writable > 0 || ms.Topo.AvailableSpaceFor(option) > 0 {
+			return ""
+		}
+	}
+	waiting := vl.CountVolumesMissingCopies(option)
+	if waiting == 0 {
+		return ""
+	}
+	return fmt.Sprintf("no writable volumes for %s, %d volumes are waiting for a missing copy", option.String(), waiting)
 }
 
 func assignResponse(fid string, count uint64, dnList *topology.VolumeLocationList, guard *security.Guard) *master_pb.AssignResponse {

@@ -170,7 +170,7 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 // them took. 0 sets no overall bound, leaving only the per-call filer
 // timeouts. ctx should carry no deadline of its own: it would run through the
 // uploads as well.
-func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, allowAsync bool, metadataTimeout time.Duration) fuse.Status {
+func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, allowAsync bool, metadataTimeout time.Duration) (code fuse.Status) {
 	if wfs.option.SSES3CSIWrite {
 		if status := wfs.flushCSIEncryptedFile(ctx, fh); status != fuse.OK {
 			return status
@@ -199,7 +199,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		if wfs.IsOverQuotaWithUncommitted() {
 			return fuse.Status(syscall.ENOSPC)
 		}
-		fh.asyncFlushPending = true
+		fh.asyncFlushPending.Store(true)
 		fh.asyncFlushUid = uid
 		fh.asyncFlushGid = gid
 		glog.V(3).Infof("doFlush async deferred %s fh %d", fileFullPath, fh.fh)
@@ -208,9 +208,15 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 
 	// Synchronous flush path (normal mode, fsync, or no dirty data). Once the
 	// shutdown flush starts, a close's deferral stays, so the last release
-	// waits for the drain instead of tearing down pages still uploading.
-	if !wfs.shuttingDown.Load() {
-		fh.asyncFlushPending = false
+	// waits for the drain instead of tearing down pages still uploading. A
+	// close was told its flush would happen: if this one fails, the drain
+	// still owes it.
+	if !wfs.shuttingDown.Load() && fh.asyncFlushPending.Swap(false) {
+		defer func() {
+			if code != fuse.OK {
+				fh.asyncFlushPending.Store(true)
+			}
+		}()
 	}
 	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load()}
 
@@ -231,13 +237,14 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	}
 
 	// Skip metadata flush if the file was unlinked while open.
-	// The filer entry is already gone; flushing would recreate it.
-	if fh.isDeleted {
+	// The filer entry is already gone; flushing would recreate it. One kept
+	// to a name fails under the flush's locks.
+	if fh.isDeleted && flushNameFrom(ctx).path == "" {
 		glog.V(3).Infof("doFlush %s fh %d: file was unlinked, skipping metadata flush", fileFullPath, fh.fh)
 		return fuse.OK
 	}
 
-	if isOverQuota {
+	if isOverQuota && !fh.isDeleted {
 		return fuse.Status(syscall.ENOSPC)
 	}
 
@@ -255,6 +262,10 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d/%d) after %v: %v",
 			fileFullPath, fh.fh, nextAttempt, totalAttempts, backoff, err)
 	}); err != nil {
+		if errors.Is(err, errNameLost) {
+			glog.V(1).Infof("%v fh %d flush: %v", fileFullPath, fh.fh, err)
+			return nameLost
+		}
 		if fh.dirtyContent {
 			publication.retire(err)
 		}
@@ -329,7 +340,7 @@ func flushErrorToFuseStatus(err error) fuse.Status {
 	if errors.As(err, &upload) {
 		return writeErrorToFuseStatus(upload.err)
 	}
-	if isAppendOutcomeError(err) || isAppendRefusedError(err) {
+	if isAppendOutcomeError(err) || isAppendRefusedError(err) || errors.Is(err, filer_pb.ErrPreconditionFailed) {
 		return fuse.EIO
 	}
 	return grpcErrorToFuseStatus(err)
@@ -345,6 +356,72 @@ func flushErrorToFuseStatus(err error) fuse.Status {
 // commit bounds the filer calls made here, over all attempts of one flush; nil
 // leaves them to the per-call filer timeouts.
 func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, name string, uid, gid uint32, commit *commitBudget, publications ...*contentPublication) error {
+	err := wfs.flushMetadataThrough(ctx, fh, dir, name, uid, gid, commit, nil, publications...)
+	// The handle has moved to another name of its file, which the next
+	// attempt resolves; each one gives up a name this mount knew. With the
+	// budget spent, a later flush publishes through that name.
+	var moved *linkNameRemovedError
+	for attempt := 0; attempt < maxContentFlushMerges && errors.As(err, &moved) && !commit.spent(); attempt++ {
+		err = wfs.flushMetadataThrough(ctx, fh, dir, name, uid, gid, commit, moved.refused, publications...)
+	}
+	return err
+}
+
+// linkNameRemovedError ends one attempt of a flush whose name another client
+// removed while the hard-linked file lives on: the handle has moved to another
+// name of the file, and the flush publishes through that one. refused is the
+// refusal at the removed name. It stands when no attempt stores the entry: the
+// flush that ends here returns it wrapped, and an attempt that finds the
+// handle unlinked returns it as it is.
+type linkNameRemovedError struct{ refused error }
+
+func (e *linkNameRemovedError) Error() string {
+	return "the hard link name of the flush was removed: " + e.refused.Error()
+}
+func (e *linkNameRemovedError) Unwrap() error { return e.refused }
+
+// followRemovedLink moves the handle off path, the name its flush was refused
+// at, when the filer no longer holds the handle's hard-linked file there and
+// this mount knows another name of it. Another client removed the name, and
+// the flush ran before the delete's event arrived: the event would have moved
+// the handle the same way (followSurvivingLink). The write went through a name
+// that may still exist, so it is not failed over the one that is gone. With no
+// other name known here the refusal stands. The caller holds the handle's lock.
+func (wfs *WFS) followRemovedLink(ctx context.Context, fh *FileHandle, path util.FullPath, commit *commitBudget) bool {
+	hardLinkId := fh.baseEntry.Load().GetHardLinkId()
+	if len(hardLinkId) == 0 {
+		return false
+	}
+	// Charged while the budget lasts; once it is spent the handle still moves,
+	// for a later flush to publish through the surviving name.
+	if !commit.spent() {
+		var end func()
+		ctx, end = commit.begin(ctx)
+		defer end()
+	}
+	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
+	defer cancel()
+	stored, _, _, err := filer_pb.GetEntry(ctx, wfs, path)
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return false
+	}
+	if stored != nil && bytes.Equal(stored.GetHardLinkId(), hardLinkId) {
+		// still a name of the file: refused over something else
+		return false
+	}
+	if !wfs.followSurvivingLink(fh, fh.inode, path) {
+		return false
+	}
+	wfs.invalidateKernelEntrySoon(path)
+	// The next attempt reads the survivor's stored entry before it publishes.
+	fh.linkRefresh = hardLinkId
+	return true
+}
+
+// flushMetadataThrough is one attempt of flushMetadataToFiler, through the
+// name the handle has when it holds its locks. refused is the refusal of the
+// attempt before, at a name the handle then left; nil for the first attempt.
+func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, name string, uid, gid uint32, commit *commitBudget, refused error, publications ...*contentPublication) (err error) {
 	publication := &contentPublication{writes: fh.pageWrites.Load()}
 	if len(publications) > 0 {
 		publication = publications[0]
@@ -357,10 +434,32 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 
 	glog.V(4).Infof("flushMetadataToFiler %s/%s inode %d fh %d", dir, name, fh.inode, fh.fh)
 
+	only := flushNameFrom(ctx)
+	if only.path != "" {
+		defer func() {
+			if errors.Is(err, errNameLost) {
+				fh.undoTruncate(only.cut)
+			}
+		}()
+		if fh.isDeleted || fileFullPath != only.path {
+			if publication.mayStore {
+				// an attempt before may have stored the cut at the name
+				return fmt.Errorf("fh flush %s: the file left %s after a send whose answer was lost: %w", fileFullPath, only.path, filer_pb.ErrPreconditionFailed)
+			}
+			return errNameLost
+		}
+	}
 	// Re-check under the lock: Unlink sets the flag under it, so a flush that
 	// was already past the earlier check cannot write the entry back after
 	// the delete removed it.
 	if fh.isDeleted {
+		if refused != nil {
+			// The file lost its last name known here between the refusal at
+			// the removed one and this attempt. Nothing was stored, so the
+			// flush that was refused is not acknowledged.
+			glog.V(0).Infof("flushMetadataToFiler %s fh %d: unlinked after its flush was refused, not stored", fileFullPath, fh.fh)
+			return refused
+		}
 		glog.V(3).Infof("flushMetadataToFiler %s fh %d: file was unlinked, skipping", fileFullPath, fh.fh)
 		return nil
 	}
@@ -387,9 +486,18 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	if fh.linkRefresh != nil {
 		linkCtx, end := commit.begin(ctx)
 		err := wfs.adoptStoredLink(linkCtx, fh, util.NewFullPath(dir, name), fh.linkRefresh)
+		nameless := err == nil && fh.nameless()
+		if nameless {
+			err = wfs.lastLinkGone(linkCtx, fh.linkRefresh)
+		}
 		end()
 		if err != nil {
 			return err
+		}
+		if nameless {
+			fh.isDeleted = true
+			fh.deleteEpoch++
+			return refused
 		}
 	}
 	if handled, err := wfs.flushAppendToFiler(ctx, fh, dir, name, commit, publication); handled {
@@ -509,8 +617,18 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	end()
 	if err != nil {
 		fold.revert(fh)
+		refusal := &contentPublicationError{cause: fmt.Errorf("fh flush create %s: %w", fileFullPath, err), request: proto.Clone(request).(*filer_pb.CreateEntryRequest)}
+		if only.path != "" && !publication.mayStore && errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.lostNameOnFiler(ctx, fh, only.path, commit) {
+			return errNameLost
+		}
+		if only.path == "" && errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.followRemovedLink(ctx, fh, util.NewFullPath(dir, name), commit) {
+			glog.V(0).Infof("fh flush create %s: the name is gone from the filer, publishing through %s", fileFullPath, fh.FullPath())
+			// The refusal was over the removed name, not over the file's content.
+			publication.refused = false
+			return &linkNameRemovedError{refused: refusal}
+		}
 		glog.Errorf("fh flush create %s: %v", fileFullPath, err)
-		return &contentPublicationError{cause: fmt.Errorf("fh flush create %s: %w", fileFullPath, err), request: proto.Clone(request).(*filer_pb.CreateEntryRequest)}
+		return refusal
 	}
 	if merged != nil {
 		// Install what the filer stored, which becomes the base: it may have
@@ -616,6 +734,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if err == nil || !mayStore {
 			return
 		}
+		publication.mayStore = true
 		kept := fold
 		if foldSends == 1 && foldRefused {
 			kept = nil
@@ -782,13 +901,14 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // over. unfolded is sent with the handle's own manifests expanded, as stored
 // comes.
 //
-// Another file has the same inode and creation time only if it was created at
-// the same path in the same second (see AllocateInode). A create stamps its
-// modification time to the nanosecond (createStampNs), so another create's
-// entry differs from it there; one made without the stamp holds the same
-// attributes and content only if it is empty and made by the same user: the
-// state a create without O_EXCL leaves anyway. An exclusive create takes
-// only an entry with its stamp for its own (ownExclusiveCreate).
+// Another file has the same inode and creation time only if the filer or an
+// earlier mount created it at the same path in the same second (see
+// AllocateInode). A create stamps its modification time to the nanosecond
+// (createStampNs), so another create's entry differs from it there; one made
+// without the stamp holds the same attributes and content only if it is empty
+// and made by the same user: the state a create without O_EXCL leaves anyway.
+// An exclusive create takes only an entry with its stamp for its own
+// (ownExclusiveCreate).
 func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 	if !storedAttributesBySend(stored, sent, unfolded) {
 		return false
@@ -1130,9 +1250,10 @@ func fuseTime(sec int64, nsec int32) time.Time {
 
 // sameContentFile reports whether stored is still the regular file base was:
 // the same inode, or for an entry without one, the same creation time. A
-// synthesized base with neither cannot tell.
+// synthesized base with neither cannot tell. A file gets a link id with its
+// first hard link and keeps that one.
 func sameContentFile(stored, base *filer_pb.Entry) bool {
-	if stored == nil || base == nil || stored.IsDirectory || !bytes.Equal(stored.HardLinkId, base.HardLinkId) {
+	if stored == nil || base == nil || stored.IsDirectory || len(base.HardLinkId) > 0 && !bytes.Equal(stored.HardLinkId, base.HardLinkId) {
 		return false
 	}
 	if inode := base.GetAttributes().GetInode(); inode != 0 {

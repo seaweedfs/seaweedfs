@@ -165,13 +165,17 @@ type LoginNegotiator struct {
 	chapOK        bool
 }
 
+// rfcMaxRecvDataSegmentLength is the longest data segment an initiator
+// receives when it does not declare the key (RFC 7143 §13.12).
+const rfcMaxRecvDataSegmentLength = 8192
+
 // NewLoginNegotiator constructs a fresh negotiator using the
 // given negotiation profile.
 func NewLoginNegotiator(cfg NegotiableConfig) *LoginNegotiator {
 	return &LoginNegotiator{
 		config:               cfg,
 		phase:                LoginPhaseStart,
-		NegMaxRecvDataSegLen: cfg.MaxRecvDataSegmentLength,
+		NegMaxRecvDataSegLen: min(cfg.MaxRecvDataSegmentLength, rfcMaxRecvDataSegmentLength),
 		NegMaxBurstLength:    cfg.MaxBurstLength,
 		NegFirstBurstLength:  cfg.FirstBurstLength,
 		NegInitialR2T:        cfg.InitialR2T,
@@ -256,13 +260,14 @@ func (ln *LoginNegotiator) HandleLoginPDU(req *PDU, resolver TargetResolver) *PD
 			if !ln.captureSessionIdentity(params, resolver, resp) {
 				return resp
 			}
-			if ln.chapRequiredForSession() {
-				setLoginReject(resp, LoginStatusInitiatorErr, LoginDetailAuthFailed)
-				return resp
-			}
 			ln.isid = req.ISID()
 		} else if ln.phase != LoginPhaseSecurity && ln.phase != LoginPhaseOperational {
 			setLoginReject(resp, LoginStatusInitiatorErr, LoginDetailInitiatorError)
+			return resp
+		}
+		// However the login got here, CHAP comes before the operational stage.
+		if ln.chapRequiredForSession() && !ln.chapOK {
+			setLoginReject(resp, LoginStatusInitiatorErr, LoginDetailAuthFailed)
 			return resp
 		}
 		ln.phase = LoginPhaseOperational

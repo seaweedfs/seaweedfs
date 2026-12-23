@@ -215,7 +215,7 @@ func protectedSnapshots(meta table.Metadata, nowMs int64) map[int64]struct{} {
 
 	for _, ref := range meta.Refs() {
 		protected[ref.SnapshotID] = struct{}{}
-		if ref.SnapshotRefType != table.BranchRef {
+		if ref.Type != table.BranchRef {
 			continue
 		}
 		// Without overrides the branch keeps only its head here; the ancestors
@@ -491,18 +491,11 @@ func (h *Handler) rewriteManifests(
 		}
 
 		if predicate != nil {
-			allMatch := len(entries) > 0
-			for _, entry := range entries {
-				match, err := predicate.Matches(spec, entry.DataFile().Partition())
-				if err != nil {
-					return "", nil, err
-				}
-				if !match {
-					allMatch = false
-					break
-				}
+			inScope, err := predicate.matchesAll(spec, entries)
+			if err != nil {
+				return "", nil, err
 			}
-			if !allMatch {
+			if !inScope {
 				carriedDataManifests = append(carriedDataManifests, mf)
 				continue
 			}
@@ -525,7 +518,7 @@ func (h *Handler) rewriteManifests(
 		return "no data entries to rewrite", nil, nil
 	}
 
-	version := meta.Version()
+	version := meta.FormatVersion()
 	snapshotID := currentSnap.SnapshotID
 	newSnapshotID := time.Now().UnixMilli()
 	newSeqNum := currentSnap.SequenceNumber + 1

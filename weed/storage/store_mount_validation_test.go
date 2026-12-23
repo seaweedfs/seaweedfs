@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -45,4 +46,33 @@ func TestMountVolumeValidatorAnnouncesOnlyAfterValidation(t *testing.T) {
 		t.Fatalf("volume was announced after validation failed: %+v", message)
 	default:
 	}
+}
+
+func TestMountVolumeAfterReload(t *testing.T) {
+	store := newTestStore(t, 2)
+	const vid = needle.VolumeId(17)
+	dir := store.Locations[1].Directory
+	volume, err := NewVolume(dir, dir, "", vid, NeedleMapInMemory,
+		&super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	require.NoError(t, err)
+	volume.Close()
+
+	store.LoadNewVolumes()
+	infos := store.VolumeInfos()
+	require.Len(t, infos, 1)
+	if got := infos[0].DiskId; got != 1 {
+		t.Errorf("status after reload reports disk %d, want 1", got)
+	}
+	heartbeat := store.CollectHeartbeat()
+	require.Len(t, heartbeat.Volumes, 1)
+	if got := heartbeat.Volumes[0].DiskId; got != 1 {
+		t.Errorf("heartbeat after reload reports disk %d, want 1", got)
+	}
+
+	var readers sync.WaitGroup
+	readers.Go(func() { store.VolumeInfos() })
+	readers.Go(func() { store.CollectHeartbeat() })
+	err = store.MountVolumeClaimed(vid, nil)
+	readers.Wait()
+	require.NoError(t, err)
 }

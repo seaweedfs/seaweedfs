@@ -1,4 +1,4 @@
-// Package user provides user management functionality for the SFTP server
+// Package user provides user management and permission matching for SeaweedFS gateways.
 package user
 
 import (
@@ -6,7 +6,7 @@ import (
 	"path"
 )
 
-// User represents an SFTP user with authentication and permission details
+// User represents a gateway user with authentication and permission details.
 type User struct {
 	Username    string              // Username for authentication
 	Password    string              // Plaintext password

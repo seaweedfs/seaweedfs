@@ -649,6 +649,15 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 		}
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
+	// A marker answers with what it stores for its readers, like any object:
+	// file-system clients such as s3fs read a directory's mode, owner and times
+	// from it. The metadata of a prefix object or a promoted file belongs to the
+	// key without the slash, and the directories that hold uploads and versions
+	// are not markers. Set once the range is accepted, so an error answer
+	// carries none of them.
+	if isDirectoryMarkerEntry(entry) && !inReservedDirectory(strings.Trim(object, "/")) {
+		setStoredObjectHeaders(w, directoryMarkerHeaders(entry))
+	}
 
 	// Set last modified
 	w.Header().Set("Last-Modified", time.Unix(entry.Attributes.Mtime, 0).UTC().Format(http.TimeFormat))
@@ -809,11 +818,15 @@ func newListEntry(s3a *S3ApiServer, entry *filer_pb.Entry, key string, dir strin
 	}
 	// Determine ETag: prioritize ExtETagKey for versioned objects (supports multipart ETags),
 	// then fall back to filer.ETag() which uses Md5 attribute or calculates from chunks
-	etag := s3a.getObjectETag(entry)
-	size := int64(filer.FileSize(entry))
+	body := entry
+	if isDirectory && !isDirectoryMarkerEntry(entry) {
+		body = bareDirectoryView(entry)
+	}
+	etag := s3a.getObjectETag(body)
+	size := int64(filer.FileSize(body))
 	if isDirectory && size == 0 {
 		// A trailing-slash key keeps its body inline in the directory entry, with no FileSize.
-		size = int64(len(entry.Content))
+		size = int64(len(body.Content))
 	}
 	listEntry = ListEntry{
 		Key:          key,
@@ -966,6 +979,11 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 	glog.V(3).Infof("GetObjectHandler %s %s", bucket, object)
 	if _, err := s3a.validateTableBucketObjectPathOrVerify(bucket, object); err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+		return
+	}
+
+	if rangeWithPartNumber(r) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRangePartNumber)
 		return
 	}
 
@@ -1201,7 +1219,9 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 	// Return version and lock metadata only after authorizing this entry.
 	if versioningConfigured {
 		w.Header().Set("x-amz-version-id", targetVersionId)
-		s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
+		if locked, lockErr := s3a.isObjectLockEnabled(bucket); locked || lockErr != nil {
+			s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
+		}
 	}
 
 	// Handle remote storage objects: initiate background caching without blocking
@@ -1218,12 +1238,14 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 
 	// If PartNumber is specified, turn the request into a ranged read of that part
 	if partNumber := requestedPartNumber(r); partNumber > 0 {
-		startOffset, endOffset, errCode := s3a.partByteRange(w, r, objectEntryForSSE, partNumber)
+		startOffset, endOffset, errCode := s3a.partByteRange(w, objectEntryForSSE, partNumber)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-		r.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOffset, endOffset))
+		if filer.FileSize(objectEntryForSSE) > 0 {
+			r.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startOffset, endOffset))
+		}
 		glog.V(3).Infof("GetObject: part %d served as bytes=%d-%d", partNumber, startOffset, endOffset)
 	}
 
@@ -2554,6 +2576,61 @@ func objectContentType(entry *filer_pb.Entry) string {
 	return mimeType
 }
 
+// directoryMarkerHeaders keeps of a directory entry what a marker PUT or copy
+// stores for readers: the user metadata, the standard headers, the storage
+// class and the tags.
+// The entry can carry other keys, of the filer, a mount or a remote mount,
+// which are not the marker's.
+func directoryMarkerHeaders(entry *filer_pb.Entry) *filer_pb.Entry {
+	marker := &filer_pb.Entry{Extended: make(map[string][]byte)}
+	for k, v := range entry.Extended {
+		switch k {
+		case "Cache-Control", "Expires", "Content-Disposition", "Content-Language", "Content-Encoding", s3_constants.AmzStorageClass:
+			marker.Extended[k] = v
+		default:
+			if hasPrefixFold(k, s3_constants.AmzUserMetaPrefix) || strings.HasPrefix(k, s3_constants.AmzObjectTagging+"-") {
+				marker.Extended[k] = v
+			}
+		}
+	}
+	return marker
+}
+
+// setStoredObjectHeaders answers with what the object keeps in entry.Extended
+// for its readers: the user metadata, the standard headers stored with it and
+// the count of its tags.
+func setStoredObjectHeaders(w http.ResponseWriter, entry *filer_pb.Entry) {
+	if entry.Extended == nil {
+		return
+	}
+	// Use direct map assignment to preserve original header casing (matches proxy behavior)
+	extAmzPrefixLower := strings.ToLower(s3_constants.ExtAmzPrefix)
+	taggingPrefixLower := strings.ToLower(s3_constants.AmzObjectTaggingPrefix)
+	tagCount := 0
+	for k, v := range entry.Extended {
+		if strings.HasPrefix(k, s3_constants.AmzObjectTagging+"-") {
+			tagCount++
+		}
+		// Skip internal SeaweedFS headers, and the stored tag/ACL/lock
+		// metadata that belongs behind its own API (GetObjectTagging,
+		// GetObjectAcl, GetObjectRetention) instead of every reader.
+		lowerKey := strings.ToLower(k)
+		if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, extAmzPrefixLower) || strings.HasPrefix(lowerKey, taggingPrefixLower) || s3_constants.IsSeaweedFSInternalHeader(lowerKey) {
+			continue
+		}
+		// AWS sends user metadata all lowercase, and some SDKs match the
+		// x-amz-meta- prefix case-sensitively and drop anything else.
+		headerKey := k
+		if strings.HasPrefix(lowerKey, "x-amz-meta-") {
+			headerKey = lowerKey
+		}
+		w.Header()[headerKey] = []string{string(v)}
+	}
+	if tagCount > 0 {
+		w.Header().Set(s3_constants.AmzTagCount, strconv.Itoa(tagCount))
+	}
+}
+
 // setResponseHeaders sets all standard HTTP response headers from entry metadata
 func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, totalSize int64) {
 	// Safety check: entry must be valid
@@ -2586,28 +2663,7 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 
 	w.Header().Set("Content-Type", objectContentType(entry))
 
-	// Set custom headers from entry.Extended (user metadata)
-	// Use direct map assignment to preserve original header casing (matches proxy behavior)
-	if entry.Extended != nil {
-		extAmzPrefixLower := strings.ToLower(s3_constants.ExtAmzPrefix)
-		taggingPrefixLower := strings.ToLower(s3_constants.AmzObjectTaggingPrefix)
-		for k, v := range entry.Extended {
-			// Skip internal SeaweedFS headers, and the stored tag/ACL/lock
-			// metadata that belongs behind its own API (GetObjectTagging,
-			// GetObjectAcl, GetObjectRetention) instead of every reader.
-			lowerKey := strings.ToLower(k)
-			if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, extAmzPrefixLower) || strings.HasPrefix(lowerKey, taggingPrefixLower) || s3_constants.IsSeaweedFSInternalHeader(lowerKey) {
-				continue
-			}
-			// AWS sends user metadata all lowercase, and some SDKs match the
-			// x-amz-meta- prefix case-sensitively and drop anything else.
-			headerKey := k
-			if strings.HasPrefix(lowerKey, "x-amz-meta-") {
-				headerKey = lowerKey
-			}
-			w.Header()[headerKey] = []string{string(v)}
-		}
-	}
+	setStoredObjectHeaders(w, entry)
 
 	// The target goes out as user metadata, the one place AWS has for an
 	// object's own fields. It is not followed: it names a path on the client
@@ -2615,19 +2671,6 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 	// key under encoding-type=url.
 	if isSymlink {
 		w.Header()[s3_constants.AmzMetaSymlinkTarget] = []string{urlPathEscape(entry.Attributes.GetSymlinkTarget())}
-	}
-
-	// Set tag count header (matches filer logic)
-	if entry.Extended != nil {
-		tagCount := 0
-		for k := range entry.Extended {
-			if strings.HasPrefix(k, s3_constants.AmzObjectTagging+"-") {
-				tagCount++
-			}
-		}
-		if tagCount > 0 {
-			w.Header().Set(s3_constants.AmzTagCount, strconv.Itoa(tagCount))
-		}
 	}
 
 	// Set checksum header if stored in metadata, but only when:
@@ -2698,6 +2741,11 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	glog.V(3).Infof("HeadObjectHandler %s %s", bucket, object)
 	if _, err := s3a.validateTableBucketObjectPathOrVerify(bucket, object); err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+		return
+	}
+
+	if rangeWithPartNumber(r) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRangePartNumber)
 		return
 	}
 
@@ -2899,7 +2947,9 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	// Return version and lock metadata only after authorizing this entry.
 	if versioningConfigured {
 		w.Header().Set("x-amz-version-id", targetVersionId)
-		s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
+		if locked, lockErr := s3a.isObjectLockEnabled(bucket); locked || lockErr != nil {
+			s3a.addObjectLockHeadersToResponse(w, objectEntryForSSE)
+		}
 	}
 
 	// Implicit Directory Handling for s3fs Compatibility
@@ -2966,14 +3016,16 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 
 	// A partNumber HEAD is a ranged HEAD of that part: report the part's size and range
 	if partNumber := requestedPartNumber(r); partNumber > 0 {
-		startOffset, endOffset, errCode := s3a.partByteRange(w, r, objectEntryForSSE, partNumber)
+		startOffset, endOffset, errCode := s3a.partByteRange(w, objectEntryForSSE, partNumber)
 		if errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
 		responseSize = endOffset - startOffset + 1
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", startOffset, endOffset, totalSize))
-		statusCode = http.StatusPartialContent
+		if totalSize > 0 {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", startOffset, endOffset, totalSize))
+			statusCode = http.StatusPartialContent
+		}
 		glog.V(3).Infof("HeadObject: part %d is bytes %d-%d/%d", partNumber, startOffset, endOffset, totalSize)
 	} else if r.Header.Get("Range") != "" {
 		// A ranged HEAD reports the range like GET does: 206 with its Content-Range and length
@@ -3566,20 +3618,17 @@ type rc struct {
 
 // getMultipartInfo retrieves multipart metadata for a given part number
 // Returns: (partsCount, partInfo, hasBoundaries)
-// - partsCount: total number of parts in the multipart object
+// - partsCount: total number of parts in the multipart object, 0 when the entry records none
 // - partInfo: boundary information for the requested part (nil if not found or not a multipart object)
 // - hasBoundaries: the entry carries part boundaries, so a nil partInfo means the object has no such part
 func (s3a *S3ApiServer) getMultipartInfo(entry *filer_pb.Entry, partNumber int) (int, *PartBoundaryInfo, bool) {
-	if entry == nil {
-		return 0, nil, false
-	}
-	if entry.Extended == nil {
+	if entry.GetExtended() == nil {
 		// Not a multipart object or no metadata
-		return len(entry.GetChunks()), nil, false
+		return 0, nil, false
 	}
 
 	// Try to get parts count from metadata
-	partsCount := len(entry.GetChunks()) // default fallback
+	partsCount := 0
 	if partsCountBytes, exists := entry.Extended[s3_constants.SeaweedFSMultipartPartsCount]; exists {
 		if count, err := strconv.Atoi(string(partsCountBytes)); err == nil && count > 0 {
 			partsCount = count
@@ -3595,6 +3644,9 @@ func (s3a *S3ApiServer) getMultipartInfo(entry *filer_pb.Entry, partNumber int) 
 	if err := json.Unmarshal(boundariesJSON, &boundaries); err != nil {
 		glog.Warningf("getMultipartInfo: failed to unmarshal part boundaries: %v", err)
 		return partsCount, nil, false
+	}
+	if partsCount == 0 {
+		partsCount = len(boundaries)
 	}
 	for i := range boundaries {
 		if boundaries[i].PartNumber == partNumber {
@@ -3620,21 +3672,34 @@ func requestedPartNumber(r *http.Request) int {
 	return partNumber
 }
 
-// partByteRange resolves the inclusive byte range a partNumber request reads,
-// narrowed by a client Range within the part, and sets the parts count header.
-// The object ETag is kept as is, matching AWS.
-func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, partNumber int) (startOffset, endOffset int64, errCode s3err.ErrorCode) {
+// rangeWithPartNumber reports a request that names both a Range and a
+// partNumber, which S3 refuses.
+func rangeWithPartNumber(r *http.Request) bool {
+	return r.Header.Get("Range") != "" && requestedPartNumber(r) > 0
+}
+
+// partByteRange resolves the inclusive byte range a partNumber request reads
+// and sets the parts count header. An empty object has no bytes to read: the
+// range ends before it starts. The object ETag is kept as is, matching AWS.
+func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, entry *filer_pb.Entry, partNumber int) (startOffset, endOffset int64, errCode s3err.ErrorCode) {
 	// Part numbers need not be consecutive, so an object that records its part
 	// boundaries is asked for the part itself rather than for a count.
 	partsCount, partInfo, hasBoundaries := s3a.getMultipartInfo(entry, partNumber)
-	if partInfo == nil && (hasBoundaries || partNumber > partsCount) {
+	if partInfo == nil && (hasBoundaries || partNumber > max(partsCount, 1)) {
 		glog.Warningf("partByteRange: object has no part %d, it has %d parts", partNumber, partsCount)
 		return 0, 0, s3err.ErrInvalidPartNumber
 	}
 
-	w.Header().Set(s3_constants.AmzMpPartsCount, strconv.Itoa(partsCount))
+	if partsCount > 0 {
+		w.Header().Set(s3_constants.AmzMpPartsCount, strconv.Itoa(partsCount))
+	}
 
-	if partInfo != nil {
+	if partsCount == 0 {
+		// An object that records no parts is a single one. Its chunks do not stand
+		// in for parts: they can overlap or be out of order, and inline or remote
+		// content has none.
+		startOffset, endOffset = 0, int64(filer.FileSize(entry))-1
+	} else if partInfo != nil {
 		var ok bool
 		startOffset, endOffset, ok = partRange(partInfo, entry.Chunks)
 		if !ok {
@@ -3650,16 +3715,6 @@ func (s3a *S3ApiServer) partByteRange(w http.ResponseWriter, r *http.Request, en
 		}
 		partChunk := entry.Chunks[chunkIndex]
 		startOffset, endOffset = partChunk.Offset, partChunk.Offset+int64(partChunk.Size)-1
-	}
-
-	// S3 allows both partNumber and Range together, where Range applies within the selected part
-	if clientRangeHeader := r.Header.Get("Range"); clientRangeHeader != "" {
-		adjustedStart, adjustedEnd, rangeErr := adjustRangeForPart(startOffset, endOffset, clientRangeHeader)
-		if rangeErr != nil {
-			glog.Warningf("partByteRange: invalid Range for part %d: %v", partNumber, rangeErr)
-			return 0, 0, s3err.ErrInvalidRange
-		}
-		startOffset, endOffset = adjustedStart, adjustedEnd
 	}
 
 	return startOffset, endOffset, s3err.ErrNone
@@ -3736,7 +3791,7 @@ func (s3a *S3ApiServer) openRemoteStream(ctx context.Context, bucket, object str
 		if statErr != nil {
 			return nil, statErr
 		}
-		if current.GetRemoteSize() != cached.GetRemoteSize() || current.GetRemoteETag() != cached.GetRemoteETag() || current.GetRemoteMtime() != cached.GetRemoteMtime() {
+		if current.GetRemoteSize() != cached.GetRemoteSize() || !remote_storage.SameETag(current.GetRemoteETag(), cached.GetRemoteETag()) || current.GetRemoteMtime() != cached.GetRemoteMtime() {
 			return nil, fmt.Errorf("remote %s/%s changed since it was cached", bucket, object)
 		}
 	}
@@ -3812,7 +3867,7 @@ func sameRemoteObject(src, cached *filer_pb.Entry) bool {
 	if srcRemote == nil || cachedRemote == nil {
 		return srcRemote == cachedRemote
 	}
-	return srcRemote.RemoteETag == cachedRemote.RemoteETag &&
+	return remote_storage.SameETag(srcRemote.RemoteETag, cachedRemote.RemoteETag) &&
 		srcRemote.RemoteMtime == cachedRemote.RemoteMtime &&
 		srcRemote.RemoteSize == cachedRemote.RemoteSize
 }

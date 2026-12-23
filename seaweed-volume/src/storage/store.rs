@@ -1622,6 +1622,18 @@ impl Store {
         found_vol.map(|v| (v, dirs))
     }
 
+    /// The EcVolume of `vid` whose layout the shards on this server are read
+    /// with, and the encode-time dat size; see `prefer_recorded_layout`.
+    /// Mirrors Go's `Store.EcLayoutVolume`.
+    pub fn ec_layout_volume(&self, vid: VolumeId) -> Result<Option<(&EcVolume, i64)>, String> {
+        let evs: Vec<&EcVolume> = self
+            .locations
+            .iter()
+            .filter_map(|loc| loc.find_ec_volume(vid))
+            .collect();
+        crate::storage::erasure_coding::ec_volume::prefer_recorded_layout(&evs)
+    }
+
     #[cfg(test)]
     pub fn delete_expired_ec_volumes(
         &mut self,

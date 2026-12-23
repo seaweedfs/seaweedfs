@@ -1,8 +1,11 @@
 package mount
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"runtime"
 	"syscall"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -16,6 +19,7 @@ import (
 // value — the id handed to the kernel and seen again at RELEASE.
 func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid uint32) (fileHandle *FileHandle, openFh FileHandleId, status fuse.Status) {
 	var path util.FullPath
+	aliased := false
 	for {
 		// If there is an in-flight async flush for this inode, wait for it to
 		// complete before reopening.  Otherwise the new handle would be built
@@ -38,6 +42,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		// version — they did not come from this lookup.
 		var entry *filer_pb.Entry
 		var entryVersionTsNs entryVersion
+		var heldLinkId []byte
 		freshLookup := false
 		existingFh, found := wfs.fhMap.FindFileHandle(inode)
 		if found {
@@ -47,9 +52,18 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 				}
 			})
 			entryVersionTsNs = entryVersion{tsNs: existingFh.entryVersionTsNs.Load(), signature: existingFh.entryVersionSignature.Load()}
+			heldLinkId = existingFh.baseEntry.Load().GetHardLinkId()
 		} else {
 			entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
 			if status == fuse.ENOENT {
+				// Another client removed this name of a hard-linked file, and
+				// its event has not arrived: the inode goes on with another
+				// of its names, which the event would leave.
+				if _, survives := wfs.inodeToPath.RemoveAliasOf(inode, path); survives {
+					wfs.invalidateKernelEntrySoon(path)
+					aliased = true
+					continue
+				}
 				// The name the kernel resolved is gone from the filer: ESTALE
 				// has the open look it up again (with O_CREAT, create it),
 				// where ENOENT failed it.
@@ -58,7 +72,19 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			if status != fuse.OK {
 				return nil, 0, status
 			}
+			// The other name may hold another file by now. An inode has other
+			// names only as a hard link, so that name must still be one, of the
+			// file the inode stands for; one that cannot show that is looked up again.
+			if aliased && (len(entry.GetHardLinkId()) == 0 || entry.GetAttributes().GetInode() != inode && linkIdInode(entry.GetHardLinkId()) != inode) {
+				return nil, 0, wfs.pathlessInodeStatus(inode, fuse.ENOENT)
+			}
 			freshLookup = true
+		}
+		// An open gives the inode, not the name the caller resolved, and a name
+		// of this file is gone. If it was that one, the caller means another
+		// file or a new one: Linux walks the path again and tells.
+		if runtime.GOOS == "linux" && (aliased || flags&fuse.O_ANYWRITE != 0 && wfs.dropRemovedNames(ctx, inode, heldLinkId, entry.GetHardLinkId())) {
+			return nil, 0, wfs.pathlessInodeStatus(inode, fuse.ENOENT)
 		}
 		if wormEnforced, _ := wfs.wormEnforcedForEntry(path, entry); wormEnforced && flags&fuse.O_ANYWRITE != 0 {
 			return nil, 0, fuse.EPERM
@@ -126,6 +152,63 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 	return fileHandle, openFh, fuse.OK
 }
 
+// dropRemovedNames asks the filer for every name this mount knows of a
+// hard-linked file about to be opened for writing: another client may have
+// removed one, with the event still to come, and what a caller writes to that
+// name must not reach the file through the names it has left. The names the
+// file no longer has are taken off the inode. It reports whether there were
+// any. heldLinkId is the link id of the file open here. Without one there is
+// readLinkId, of the entry the caller found, maybe of another file that took
+// one of the names.
+func (wfs *WFS) dropRemovedNames(ctx context.Context, inode uint64, heldLinkId, readLinkId []byte) (dropped bool) {
+	names := wfs.inodeToPath.GetAllPaths(inode)
+	if len(names) < 2 && len(heldLinkId) == 0 && len(readLinkId) == 0 {
+		return false
+	}
+	stored := make([]*filer_pb.Entry, len(names))
+	hardLinkId, ambiguous := heldLinkId, false
+	for i, name := range names {
+		entry, _, err := wfs.lookupOwnerEntry(ctx, name)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			// Nothing to go by: the open goes on with the names it has.
+			glog.V(0).Infof("open inode %d: look up %s: %v", inode, name, err)
+			return false
+		}
+		stored[i] = entry
+		id := entry.GetHardLinkId()
+		if len(heldLinkId) > 0 || len(id) == 0 || entry.GetAttributes().GetInode() != inode {
+			continue
+		}
+		// Two files can store one inode number, and nothing here tells which
+		// of them the inode is.
+		ambiguous = ambiguous || len(hardLinkId) > 0 && !bytes.Equal(hardLinkId, id)
+		hardLinkId = id
+	}
+	if len(hardLinkId) == 0 {
+		hardLinkId = readLinkId
+	}
+	if len(hardLinkId) == 0 {
+		return false
+	}
+	for i, name := range names {
+		// With two such files every name goes: the walk brings one back.
+		if !ambiguous && bytes.Equal(stored[i].GetHardLinkId(), hardLinkId) {
+			continue
+		}
+		dropped = true
+		// A listing that still shows the name would bring it back.
+		dir, _ := name.DirAndName()
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
+		// A rename made here holds this lock until the table has followed it.
+		unlock := wfs.lockMetadataPublication(name)
+		if wfs.inodeToPath.RemovePathOf(inode, name) {
+			wfs.invalidateKernelEntrySoon(name)
+		}
+		unlock()
+	}
+	return dropped
+}
+
 // lookupFilerEntry reads path from the filer, bypassing the local cache, in
 // local ids and with the log position the answer reflects.
 func (wfs *WFS) lookupFilerEntry(ctx context.Context, path util.FullPath) (*filer_pb.Entry, entryVersion, error) {
@@ -182,13 +265,13 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 	if fhToRelease != nil {
 		wfs.exportedHandles.ReleaseHandle(fhToRelease.inode)
 	}
-	if fhToRelease != nil && (fhToRelease.asyncFlushPending || wfs.option.SSES3CSIWrite) {
+	if fhToRelease != nil && (fhToRelease.asyncFlushPending.Load() || wfs.option.SSES3CSIWrite) {
 		done := make(chan struct{})
 		if wfs.pendingAsyncFlush == nil {
 			wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
 		}
 		wfs.pendingAsyncFlush[fhToRelease.inode] = done
-		if !fhToRelease.asyncFlushPending {
+		if !fhToRelease.asyncFlushPending.Load() {
 			// Rollback can perform a Filer RPC. Fence only this inode, without
 			// holding the map mutex or delaying unrelated opens. The
 			// deletion itself joins the shutdown drain before its RPC.

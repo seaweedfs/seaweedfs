@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	chunkCache = chunk_cache.NewChunkCacheInMemory(256) // 256 entries, 8MB max per entry
+	chunkCache = chunk_cache.NewChunkCacheInMemory(256 * 8 << 20)
 )
 
 // IsControlEntry reports a publisher's close marker as older brokers logged
