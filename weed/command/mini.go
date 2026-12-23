@@ -2345,6 +2345,7 @@ func startMiniWorker(workerDir string) {
 		TaskRequestInterval: 5 * time.Second,
 		BaseWorkingDir:      workerDir,
 		GrpcDialOption:      grpcDialOption,
+		StopTimeout:         *miniStopTimeout,
 	}
 
 	// Create worker instance
