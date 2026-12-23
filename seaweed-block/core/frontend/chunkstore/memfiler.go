@@ -514,9 +514,17 @@ func (m *MemFiler) ListEntries(_ context.Context, dir, prefix, startAfter string
 	if len(dir) > 1 {
 		dir = strings.TrimSuffix(dir, "/")
 	}
+	// As a filer does, a directory that holds entries lists as a child of
+	// its parent even when no entry was created for it.
+	seen := map[string]bool{}
 	var names []string
 	for p := range m.e {
-		if name := path.Base(p); path.Dir(p) == dir && strings.HasPrefix(name, prefix) && name > startAfter {
+		name := memChildOf(dir, p)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		if strings.HasPrefix(name, prefix) && name > startAfter {
 			names = append(names, name)
 		}
 	}
@@ -526,9 +534,27 @@ func (m *MemFiler) ListEntries(_ context.Context, dir, prefix, startAfter string
 	}
 	out := make([]*filerpb.Entry, 0, len(names))
 	for _, n := range names {
-		out = append(out, proto.Clone(m.e[path.Join(dir, n)]).(*filerpb.Entry))
+		if e, ok := m.e[path.Join(dir, n)]; ok {
+			out = append(out, proto.Clone(e).(*filerpb.Entry))
+		} else {
+			out = append(out, &filerpb.Entry{Name: n, IsDirectory: true})
+		}
 	}
 	return out, nil
+}
+
+// memChildOf returns the child of dir on the way to p ("" when p is not
+// under dir): p's own name when p is directly in dir, else the directory
+// between.
+func memChildOf(dir, p string) string {
+	rest, ok := strings.CutPrefix(p, strings.TrimSuffix(dir, "/")+"/")
+	if !ok || rest == "" {
+		return ""
+	}
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		return rest[:i]
+	}
+	return rest
 }
 
 // DeleteEntry follows Filer: an unconditional delete of a missing entry

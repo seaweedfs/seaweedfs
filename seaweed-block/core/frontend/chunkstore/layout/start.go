@@ -36,8 +36,13 @@ const MissingLocalRootCure = "check for a wrong or unmounted data directory; if 
 // refused as an old copy.
 type LocalRoot struct {
 	Geometry
-	ClaimID  string
-	Fresh    bool
+	ClaimID string
+	Fresh   bool
+	// Claimed: the local root already carries a landed claim (its store was
+	// marked at that claim's attach), whether or not it served. A named
+	// opening never claims with it again: its local coverage is that first
+	// claim's, older than any record another copy wrote since.
+	Claimed  bool
 	Position uint64 // the position the local root holds synced
 	// CanStartFrom answers, before the claim, whether the step the local
 	// root takes after it (seed at HEAD's position, attach a completed
@@ -76,68 +81,135 @@ type CleanStop struct {
 	Gen      uint64
 }
 
+// errHeadMoved: HEAD changed between Start's validated read and its claim.
+// It concludes nothing (it may be a write of a previous process of this very
+// host and copy, never this process's own); Start reads again and decides
+// afresh, so the record naming this copy leads to RunRestart's own write.
+var errHeadMoved = errors.New("layout: HEAD moved since Start read it")
+
+// ErrWriteUnknown: a record write was sent and its answer is unknown (it may
+// have landed). For an OPENING write (claim, restart) the process stops: it
+// sends nothing more and serves nothing; the next process opens by its own
+// write (rule 2).
+var ErrWriteUnknown = errors.New("layout: a record write was sent and its answer is unknown")
+
+// ErrNotOpened: Start made no opening within its attempts (each one's record
+// moved under it); nothing was written by this process and nothing is bound.
+// Try later.
+var ErrNotOpened = errors.New("layout: the volume was not opened: its record kept moving under the opening; try later")
+
+// checkStartVolume: VOLUME is present, names HEAD's volume, and its geometry
+// is valid and the local root's. A named record carries its geometry (its
+// birth) and has no VOLUME; its store checked its identity when it read it.
+func checkStartVolume(ctx context.Context, st StartStore, h Head, local LocalRoot) error {
+	if g, named := h.Birth(); named {
+		if local.Geometry != g {
+			return fmt.Errorf("%w: local %+v differs from the record's birth %+v", ErrGeometryMismatch, local.Geometry, g)
+		}
+		return nil
+	}
+	v, present, err := st.ReadVolumeRecord(ctx)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return ErrMissing
+	}
+	if v.ID != h.VolumeID {
+		return ErrIdentity
+	}
+	if err := v.Geometry.Check(); err != nil {
+		return err
+	}
+	if local.Geometry != v.Geometry {
+		return fmt.Errorf("%w: local %+v differs from VOLUME %+v", ErrGeometryMismatch, local.Geometry, v.Geometry)
+	}
+	return nil
+}
+
+// startAttempts bounds Start's fresh decisions; each retry needs another
+// writer's accepted write in between.
+const startAttempts = 8
+
+// endpointFor is the endpoint an opening write publishes on h: an unnamed
+// record has no endpoint field, so none there.
+func endpointFor(h Head, e Endpoint) Endpoint {
+	if _, named := h.Birth(); !named {
+		return Endpoint{}
+	}
+	return e
+}
+
+// ErrNamedNeedsStartAt refuses Start on a record with a birth: a named volume
+// opens only through StartAt (at its exact version), never by this path.
+var ErrNamedNeedsStartAt = errors.New("layout: a named record opens only through StartAt")
+
 func Start(ctx context.Context, st StartStore, lease LeaseWait, line HolderID, local LocalRoot) (Head, error) {
 	if local.ClaimID == "" {
 		return Head{}, errors.New("layout: start needs the local root's claim id")
 	}
-	h, found, err := st.ReadHead(ctx)
-	if err != nil {
-		return Head{}, err
-	}
-	if !found {
-		return Head{}, ErrHeadAbsent
-	}
-	v, present, err := st.ReadVolumeRecord(ctx)
-	if err != nil {
-		return Head{}, err
-	}
-	if !present {
-		return Head{}, ErrMissing
-	}
-	if v.ID != h.VolumeID {
-		return Head{}, ErrIdentity
-	}
-	if err := v.Geometry.Check(); err != nil {
-		return Head{}, err
-	}
-	if local.Geometry != v.Geometry {
-		return Head{}, fmt.Errorf("%w: local %+v differs from VOLUME %+v", ErrGeometryMismatch, local.Geometry, v.Geometry)
-	}
-	if err := startCheck(h, line, local); err != nil {
-		return Head{}, err
-	}
-	if h.Epoch == line.Epoch && h.Holder == line.Holder && h.State == StateLive {
-		// HEAD holds this root's claim id: it continues, after ending the
-		// transaction the previous process of this claim left open (never a
-		// new one beside it): its session is rolled back, its cleaning ended.
-		me := HolderID{Epoch: line.Epoch, Holder: line.Holder, ClaimID: local.ClaimID}
-		switch h.Activity.Kind {
-		case ActSnap:
-			return RunAbort(ctx, st, me, h.Activity.Session, CauseStartRollbackSnap)
-		case ActClean:
-			return RunEndClean(ctx, st, me, h.Activity.Session, CauseStartRollbackClean)
+	for attempt := 1; ; attempt++ { // each attempt is one decision from a fresh read
+		h, found, err := st.ReadHead(ctx)
+		if err != nil {
+			return Head{}, err
 		}
-		return h, nil
-	}
-	// The claim re-checks the local root against the very HEAD it updates:
-	// another lineage's claim or a higher published position after the
-	// read above refuses, never writes over the newer HEAD.
-	me := HolderID{Epoch: line.Epoch, Holder: line.Holder, ClaimID: local.ClaimID}
-	// The clean stop is judged on the very HEAD the claim's update is built
-	// on, never on the read above: each attempt reports its own, so the
-	// committing attempt's report is the last.
-	return RunClaim(ctx, st, lease, me, func(h Head) error {
-		if local.ReportCleanStop != nil {
-			local.ReportCleanStop(nil)
+		if !found {
+			return Head{}, ErrHeadAbsent
+		}
+		if _, born := h.Birth(); born { // the birth decides the path
+			return Head{}, ErrNamedNeedsStartAt
+		}
+		if err := checkStartVolume(ctx, st, h, local); err != nil {
+			return Head{}, err
 		}
 		if err := startCheck(h, line, local); err != nil {
-			return err
+			return Head{}, err
 		}
-		if local.ReportCleanStop != nil {
-			local.ReportCleanStop(cleanStopOf(h, local.ClaimID))
+		sameCopy := h.Epoch < line.Epoch && h.ClaimID == local.ClaimID // the master re-numbered this copy
+		if (h.Epoch == line.Epoch || sameCopy) && h.Holder == line.Holder && h.State == StateLive {
+			// HEAD holds this root's claim id: it continues by ONE write of its
+			// own on the generation it validated, ending in that write whatever
+			// the previous process of this claim left open. Its re-read is
+			// validated again (rule 4) before the write; success is only this
+			// process's own accepted write, never a HEAD that merely looks idle.
+			me := line
+			me.Endpoint = endpointFor(h, line.Endpoint)
+			me.ClaimID = local.ClaimID
+			return RunRestart(ctx, st, me, func(h Head) error { return startCheck(h, line, local) })
 		}
-		return nil
-	})
+		// The claim re-checks the local root against the very HEAD it updates:
+		// another lineage's claim or a higher published position after the
+		// read above refuses, never writes over the newer HEAD.
+		me := line
+		me.Endpoint = endpointFor(h, line.Endpoint)
+		me.ClaimID = local.ClaimID
+		// The clean stop is judged on the very HEAD the claim's update is built
+		// on, never on the read above: each attempt reports its own, so the
+		// committing attempt's report is the last.
+		claimed, err := RunClaim(ctx, st, lease, me, func(h Head) error {
+			if local.ReportCleanStop != nil {
+				local.ReportCleanStop(nil)
+			}
+			if h.State == StateLive && h.Holder == me.Holder && h.ClaimID == me.ClaimID && h.Epoch <= me.Epoch {
+				return errHeadMoved // names this copy: a previous process's write, never ours
+			} // at a newer epoch the claim refuses it as stale (ErrStaleEpoch), so the provider fences
+			if err := startCheck(h, line, local); err != nil {
+				return err
+			}
+			if local.ReportCleanStop != nil {
+				local.ReportCleanStop(cleanStopOf(h, local.ClaimID))
+			}
+			return nil
+		})
+		if errors.Is(err, errHeadMoved) {
+			if attempt < startAttempts {
+				continue
+			}
+			// The bound: no opening made, nothing written, nothing bound.
+			return Head{}, fmt.Errorf("%w (%d attempts): %w", ErrNotOpened, startAttempts, err)
+		}
+		return claimed, err
+	}
 }
 
 // cleanStopOf is the clean stop h proves for the lineage claimID: h is a
@@ -154,6 +226,11 @@ func cleanStopOf(h Head, claimID string) *CleanStop {
 // and server a root without HEAD's claim id, and above HEAD's epoch a
 // non-fresh root of another lineage.
 func startCheck(h Head, line HolderID, local LocalRoot) error {
+	if h.State == StatePublished {
+		// A published image is opened by no holder: refused as final before
+		// any write, like a deleting record.
+		return fmt.Errorf("%w: a published image is opened by no holder", ErrPublished)
+	}
 	if err := func() error {
 		if h.State == StateDetached && line.Epoch == h.Epoch {
 			return ErrDetached

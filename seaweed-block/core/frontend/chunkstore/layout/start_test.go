@@ -48,11 +48,12 @@ func TestStart_OwnEpochFreshRootRefusedBeforeClaim(t *testing.T) {
 }
 
 // The same root restarting at its own epoch continues: its marker is the
-// claim id HEAD holds. No claim is written.
+// claim id HEAD holds. No claim is written; the restart makes its one write
+// on the observed generation (Block 1.2), holder unchanged.
 func TestStart_OwnEpochSameRootContinues(t *testing.T) {
 	st, got, err := start(t, startHead(3, "s1/r1", "k3"), HolderID{Epoch: 3, Holder: "s1/r1"}, LocalRoot{Geometry: Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}, ClaimID: "k3"})
-	if err != nil || st.updates != 0 || got.ClaimID != "k3" {
-		t.Fatalf("same-root restart: %+v %v (%d writes); want continue without a write", got, err, st.updates)
+	if err != nil || st.updates != 1 || got.ClaimID != "k3" || got.Gen != 8 {
+		t.Fatalf("same-root restart: %+v %v (%d writes); want continue with one restart write", got, err, st.updates)
 	}
 }
 
@@ -61,8 +62,8 @@ func TestStart_OwnEpochSameRootContinues(t *testing.T) {
 // continues.
 func TestStart_LostClaimReplyContinues(t *testing.T) {
 	st, got, err := start(t, startHead(5, "s1/r1", "k5"), HolderID{Epoch: 5, Holder: "s1/r1"}, LocalRoot{Geometry: Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}, ClaimID: "k5", Fresh: true, CanStartFrom: anyStart})
-	if err != nil || st.updates != 0 || got.Epoch != 5 {
-		t.Fatalf("restart after a lost claim reply: %+v %v (%d writes)", got, err, st.updates)
+	if err != nil || st.updates != 1 || got.Epoch != 5 || got.ClaimID != "k5" {
+		t.Fatalf("restart after a lost claim reply: %+v %v (%d writes); want the one restart write", got, err, st.updates)
 	}
 }
 
@@ -128,9 +129,15 @@ func TestStart_HigherEpochRefusesAnOlderLineage(t *testing.T) {
 	if st.updates != 0 || st.h.ClaimID != "k4" || st.h.Epoch != 4 || *st.h.Current != rn {
 		t.Fatalf("refused start changed HEAD: %+v (%d writes)", st.h, st.updates)
 	}
-	// The continuing lineage (the root HEAD's claim id names) claims at the
-	// higher epoch, keeping its data.
-	st2, got, err := start(t, h, HolderID{Epoch: 5, Holder: "s1/r1"}, LocalRoot{Geometry: Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}, ClaimID: "k4"})
+	// The continuing lineage (the root HEAD's claim id names) at the higher
+	// epoch: over its live HEAD it is the same-disk restart (one write, the
+	// new epoch, no lease wait); over its detached HEAD it claims.
+	lease := &fakeLease{}
+	stR := &memHead{h: func() *Head { c := h.clone(); return &c }()}
+	if got, err := Start(context.Background(), stR, lease, HolderID{Epoch: 5, Holder: "s1/r1"}, LocalRoot{Geometry: Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}, ClaimID: "k4"}); err != nil || stR.updates != 1 || got.Epoch != 5 || got.ClaimID != "k4" || len(lease.calls) != 0 {
+		t.Fatalf("continuing lineage over its live HEAD at epoch 5: %+v %v (%d writes, lease calls %v); want one restart write", got, err, stR.updates, lease.calls)
+	}
+	st2, got, err := start(t, detachedOf(h), HolderID{Epoch: 5, Holder: "s1/r1"}, LocalRoot{Geometry: Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}, ClaimID: "k4"})
 	if err != nil || st2.updates != 1 || got.Epoch != 5 || got.ClaimID != "k4" {
 		t.Fatalf("continuing lineage at epoch 5: %+v %v (%d writes)", got, err, st2.updates)
 	}

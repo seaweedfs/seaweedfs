@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"path"
 	"sort"
 	"sync"
+	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
@@ -17,10 +20,51 @@ import (
 type VolumeRef struct {
 	Name string
 	ID   layout.VolumeID
+	// named, geo: a named volume's ref (Block 1.2), set only by reading its
+	// record at names/<name> (OpenNamed): the identity that open fixed.
+	named bool
+	geo   layout.Geometry
+	base  layout.VolumeID // the image a volume was started from (its birth's base), else zero
 }
 
-// Dir is the volume's directory name under the store's base.
-func (v VolumeRef) Dir() string { return layout.VolumeDir(v.Name, v.ID) }
+// IsNamed reports whether v is a named volume's ref.
+func (v VolumeRef) IsNamed() bool { return v.named }
+
+// Base is the id of the published image the volume was started from (its
+// birth's base); zero for a plain volume.
+func (v VolumeRef) Base() layout.VolumeID { return v.base }
+
+// OpenNamed reads the record of the named volume name, by name alone, at
+// names/<name>: the record's id is the only source of the volume's id. A
+// name without a record there is layout.ErrHeadAbsent; the unnamed namespace
+// is not searched.
+func (c *BCatalog) OpenNamed(ctx context.Context, name string) (VolumeRef, layout.Head, error) {
+	headName, err := layout.NamedRecordEntry(name)
+	if err != nil {
+		return VolumeRef{}, layout.Head{}, err
+	}
+	e, err := c.f.LookupEntry(ctx, path.Join(c.base, layout.NamedRecordDir), headName)
+	if errors.Is(err, ErrNotFound) {
+		return VolumeRef{}, layout.Head{}, fmt.Errorf("%w: no named volume %q", layout.ErrHeadAbsent, name)
+	}
+	if err != nil {
+		return VolumeRef{}, layout.Head{}, err
+	}
+	h, opened, err := decodeNamedHeadEntry(e, nil)
+	if err != nil {
+		return VolumeRef{}, layout.Head{}, err
+	}
+	return VolumeRef{Name: name, ID: opened.ID, named: true, geo: opened.Geometry, base: opened.Base}, h, nil
+}
+
+// Dir is the directory of the volume's objects under the store's base: for a
+// named volume ids/<full id>, else name-id8.
+func (v VolumeRef) Dir() string {
+	if v.named {
+		return path.Join(layout.NamedObjectsDir, v.ID.String())
+	}
+	return layout.VolumeDir(v.Name, v.ID)
+}
 
 // BCatalog is the volume catalog on the content-named layout: every
 // operation is a layout kernel step over the volume's filer store.
@@ -34,7 +78,57 @@ type BCatalog struct {
 	// chunkGuard: the startup probe saw the filer refuse a mismatched
 	// IF_CHUNKS_EQUAL update; every store it opens sends the condition.
 	chunkGuard bool
+	// bindings: volume directory -> this process's *layout.Binding (Block 1.2
+	// rule 1); every store of that volume opened here reads and writes HEAD
+	// through it, so the process's own writers go through the holder.
+	bindings sync.Map
+	// liveGuard: set by RefuseLiveWritesOfOthers.
+	liveGuard bool
 }
+
+// RefuseLiveWritesOfOthers marks this catalog as one of a process that is
+// never a volume's holder (the CLI, the master): every store it opens
+// refuses, at the conditional write itself, any HEAD write that leaves a
+// named volume's Live, held record (one carrying a birth): only its holder
+// writes that. A non-holder write never changes holder or state. Detached,
+// unclaimed and birthless records (a leased holder stops at its end) pass.
+func (c *BCatalog) RefuseLiveWritesOfOthers() { c.liveGuard = true }
+
+// BindVolume binds this process to v's record at h, the HEAD its own accepted
+// write produced; unbind releases it.
+func (c *BCatalog) BindVolume(v VolumeRef, h layout.Head) (unbind func()) {
+	release, _ := c.BindVolumeLost(v, h)
+	return func() { release() }
+}
+
+// BindVolumeLost is BindVolume that also returns that very binding's loss
+// (nil while it holds the volume), read from the binding itself, never
+// looked up again: a caller that admits work on it reads the loss the
+// binding recorded, whoever observed it.
+//
+// The release stops the binding (no record write is sent from then on) and
+// joins its settlement BEFORE the binding is forgotten; it returns once the
+// settlement has ended, or after bindingStopBound without hanging. ended
+// closes when the settlement has ended: a caller holding a lock that
+// excludes another process of this copy releases it only then.
+func (c *BCatalog) BindVolumeLost(v VolumeRef, h layout.Head) (release func() (ended <-chan struct{}), lost func() error) {
+	b := layout.NewBinding(h)
+	c.bindings.Store(v.Dir(), b)
+	return func() <-chan struct{} {
+		ended, joined := b.Release(bindingStopBound)
+		forget := func() { c.bindings.CompareAndDelete(v.Dir(), b) }
+		if joined {
+			forget()
+		} else {
+			log.Printf("level=WARN chunkstore: volume %s: a settlement of the released binding has not ended after %s; it sends nothing more, and the binding is forgotten when it ends", v.Dir(), bindingStopBound)
+			go func() { <-ended; forget() }()
+		}
+		return ended
+	}, b.Lost
+}
+
+// bindingStopBound bounds how long a release waits for its settlement to end.
+var bindingStopBound = settleReadTimeout + 5*time.Second
 
 // NewBCatalog returns the catalog of the volumes under base.
 func NewBCatalog(f Filer, b Blobs, base string) (*BCatalog, error) {
@@ -50,9 +144,20 @@ func (c *BCatalog) Store(v VolumeRef) (*LayoutStore, error) {
 	if err != nil {
 		return nil, err
 	}
+	if v.named { // the record is at names/<name>, checked against the opened identity
+		s.rec = &namedRecord{dir: path.Join(c.base, layout.NamedRecordDir), name: v.Name, opened: layout.NamedIdentity{ID: v.ID, Geometry: v.geo, Base: v.base}}
+	}
 	counts, _ := c.headWrites.LoadOrStore(v.Dir(), s.headWrites)
 	s.headWrites = counts.(*headWriteCounters)
 	s.chunkGuard = c.chunkGuard
+	s.liveGuard = c.liveGuard
+	dir := v.Dir()
+	s.bind = func() *layout.Binding {
+		if b, ok := c.bindings.Load(dir); ok {
+			return b.(*layout.Binding)
+		}
+		return nil
+	}
 	return s, nil
 }
 
@@ -80,6 +185,10 @@ func (c *BCatalog) open(v VolumeRef) (*LayoutStore, *layout.Reader, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if v.named {
+		r, err := layout.NewNamedReader(path.Join(c.base, layout.NamedObjectsDir), v.ID, s.Fetch)
+		return s, r, err
+	}
 	r, err := layout.NewReader(c.base, v.Dir(), s.Fetch)
 	return s, r, err
 }
@@ -91,6 +200,37 @@ func (c *BCatalog) CreateVolume(ctx context.Context, v VolumeRef, geometry layou
 		return layout.Head{}, err
 	}
 	return layout.CreateVolume(ctx, s, layout.Volume{ID: v.ID, Name: v.Name, Format: layout.VolumeFormat, Geometry: geometry})
+}
+
+// ErrNamedVolume: the operation does not read an object-named volume's form
+// and refuses it before any write.
+var ErrNamedVolume = errors.New("chunkstore: the operation does not support an object-named volume")
+
+// RefuseOldNamedLayout refuses a volume object of the old named layout
+// (format 2): a named volume has no volume object, and its record is under
+// names/ (Block 1.2). Volumes of that layout were trial volumes; they are not
+// migrated.
+func RefuseOldNamedLayout(v layout.Volume) error {
+	if !v.Named() {
+		return nil
+	}
+	return fmt.Errorf("%w: volume %s holds a volume object of the old named layout", ErrNamedVolume, v.Name)
+}
+
+// refuseNamed is the first step of every operation that does not read an
+// object-named volume's form: it reads VOLUME and refuses a named one.
+func refuseNamed(ctx context.Context, s *LayoutStore) error {
+	if s.rec != nil { // the path is the mark: no VOLUME is read
+		return fmt.Errorf("%w: %s", ErrNamedVolume, s.rec.name)
+	}
+	v, found, err := s.ReadVolumeRecord(ctx)
+	if err != nil {
+		return err
+	}
+	if found && v.Named() {
+		return fmt.Errorf("%w: %s", ErrNamedVolume, s.root)
+	}
+	return nil
 }
 
 // ReadVolume returns the source's immutable VOLUME record; a restore takes
@@ -145,6 +285,9 @@ func (c *BCatalog) DeleteSnapshot(ctx context.Context, v VolumeRef, name string)
 	if err != nil {
 		return layout.Head{}, err
 	}
+	if err := refuseNamed(ctx, s); err != nil {
+		return layout.Head{}, err
+	}
 	return layout.RunDeleteSnapshot(ctx, s, name)
 }
 
@@ -153,8 +296,17 @@ func (c *BCatalog) DeleteSnapshot(ctx context.Context, v VolumeRef, name string)
 // are copied into the target's directory, then the target is created with
 // that root as its current image.
 func (c *BCatalog) Restore(ctx context.Context, src VolumeRef, snapshot string, target VolumeRef) (layout.Head, error) {
+	// The restore registers its target as a dependent in the source's record
+	// and writes the target's VOLUME and first record: an unnamed volume's
+	// tool. A named source or target is refused before anything is read.
+	if src.named || target.named {
+		return layout.Head{}, fmt.Errorf("%w: the restore does not act on a named volume", ErrNamedVolume)
+	}
 	ss, sr, err := c.open(src)
 	if err != nil {
+		return layout.Head{}, err
+	}
+	if err := refuseNamed(ctx, ss); err != nil {
 		return layout.Head{}, err
 	}
 	ts, err := c.Store(target)
@@ -211,6 +363,11 @@ func (c *BCatalog) fetchVerified(ctx context.Context, s *LayoutStore, v VolumeRe
 // target is deleted or no longer names the source's chunks (the operator's
 // remove-dependent; a target without HEAD is tombstoned first).
 func (c *BCatalog) ReleaseTarget(ctx context.Context, src, target VolumeRef) (layout.Head, error) {
+	// The operator's release is an unnamed volume's tool: pointed at a named
+	// volume it is refused before anything is read or written.
+	if src.named || target.named {
+		return layout.Head{}, fmt.Errorf("%w: the release does not act on a named volume", ErrNamedVolume)
+	}
 	ss, err := c.Store(src)
 	if err != nil {
 		return layout.Head{}, err
@@ -234,6 +391,9 @@ func (c *BCatalog) ReleaseTarget(ctx context.Context, src, target VolumeRef) (la
 func (c *BCatalog) DeleteVolume(ctx context.Context, v VolumeRef, auth layout.DeleteAuthority, progress ...func(layout.DeleteProgress)) ([]layout.RootName, error) {
 	s, r, err := c.open(v)
 	if err != nil {
+		return nil, err
+	}
+	if err := refuseNamed(ctx, s); err != nil {
 		return nil, err
 	}
 	h, found, err := s.ReadHead(ctx)
@@ -393,8 +553,21 @@ func (c *BCatalog) listAll(ctx context.Context, dir string) ([]string, error) {
 		if len(es) < 1000 {
 			return out, nil
 		}
-		after = es[len(es)-1].Name
+		if after, err = nextPageAfter(dir, after, es); err != nil {
+			return nil, err
+		}
 	}
+}
+
+// nextPageAfter is the name a paged listing of dir continues after: the
+// last name of a full page es. A page whose last name does not sort after
+// the previous one (a store repeating a page) is refused, so a listing never
+// reads the same page again.
+func nextPageAfter(dir, after string, es []*filerpb.Entry) (string, error) {
+	if next := es[len(es)-1].Name; next > after {
+		return next, nil
+	}
+	return "", fmt.Errorf("chunkstore: listing %s did not advance at %q", dir, after)
 }
 
 // Usage is what a volume's HEAD holds: its snapshots, their dependents, and
@@ -416,6 +589,9 @@ type Usage struct {
 func (c *BCatalog) Usage(ctx context.Context, v VolumeRef) (Usage, error) {
 	s, r, err := c.open(v)
 	if err != nil {
+		return Usage{}, err
+	}
+	if err := refuseNamed(ctx, s); err != nil {
 		return Usage{}, err
 	}
 	h, found, err := s.ReadHead(ctx)

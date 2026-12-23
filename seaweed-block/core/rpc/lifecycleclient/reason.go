@@ -53,6 +53,9 @@ const (
 	// ReasonRestoreReplicatedUnsupported: a restore was refused because the
 	// source or the target has more than one replica.
 	ReasonRestoreReplicatedUnsupported = "RESTORE_REPLICATED_UNSUPPORTED"
+	// ReasonRestoreSourceNamed: a restore (or fork) was refused because its
+	// source is an object-named volume, whose snapshots restore does not read.
+	ReasonRestoreSourceNamed = "RESTORE_SOURCE_NAMED"
 )
 
 // WithReason returns st with an ErrorInfo detail carrying reason in
