@@ -145,3 +145,17 @@ func TestBlock12NamedDetachChecksItsFlagsBeforeTheRecord(t *testing.T) {
 		}
 	}
 }
+
+// A named holder serves the volume by its name, so a named detach whose
+// --volume is another name is refused before the record is read: never
+// another volume's seal answered under the --volume given.
+func TestBlock12NamedDetachRefusesAnotherVolumeName(t *testing.T) {
+	store := newMemChunkStore()
+	useMemChunkStore(t, store)
+	v := cliNamedVolume(t, store, "n")
+	code, out, errOut := runChunkWithin(t, 30*time.Second, "detach", "--volume", "other", "--named-volume", "n", "--at", v.ID.String()+",1",
+		"--chunk-filer", "filer:18888", "--status-addr", "127.0.0.1:1", "--timeout", "2s")
+	if code == 0 || strings.Contains(out, "ALREADY_DETACHED") || !strings.Contains(out+errOut, codeBadRequestCLI) {
+		t.Fatalf("exit %d %s %s; want the bad-request refusal, no seal answered", code, out, errOut)
+	}
+}

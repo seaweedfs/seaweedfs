@@ -439,6 +439,9 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 		return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--frozen requires --freeze-started-at-ns; --allow-over-budget requires --frozen", false)
 	}
 	if named.name != "" {
+		if named.name != volumeID { // a named holder serves the volume by its name
+			return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume must be the --named-volume name "+named.name, false)
+		}
 		if ask, exit := namedDetachFirst(named, *at, volumeID, timeout, stdout, stderr); !ask {
 			return exit
 		}
