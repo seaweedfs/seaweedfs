@@ -1009,7 +1009,28 @@ func (wfs *WFS) mergeOwnContent(stored, base, local, sent *filer_pb.Entry, mark 
 	if !wfs.option.ConcurrentWriteMerge && peerChangedChunks(stored, base, local) {
 		return nil, false
 	}
-	return mergeContentEntry(stored, base, local, sent, mark.truncatedTo, mark.rewrote)
+	return mergeContentEntry(orderedAsBaseCopy(stored, base), base, local, sent, mark.truncatedTo, mark.rewrote)
+}
+
+// orderedAsBaseCopy orders under the handle's writes a stored entry that
+// holds only a new copy of the remote object base held cached: the filer
+// evicted base's copy, and a read cached the object again. The filer stamps
+// a copy with the time it fetched it, and a write since base orders after
+// base's chunks only. A content write since the fetch clears its sync stamp.
+func orderedAsBaseCopy(stored, base *filer_pb.Entry) *filer_pb.Entry {
+	s, b := stored.GetRemoteEntry(), base.GetRemoteEntry()
+	if s.GetLastLocalSyncTsNs() <= 0 || b.GetLastLocalSyncTsNs() <= 0 || s.LastLocalSyncTsNs == b.LastLocalSyncTsNs || !filer.SameRemoteObject(s, b) {
+		return stored
+	}
+	floor := filer.LatestModifiedTsNs(base.Chunks)
+	if floor <= 0 || filer.LatestModifiedTsNs(stored.Chunks) <= floor {
+		return stored
+	}
+	ordered := proto.Clone(stored).(*filer_pb.Entry)
+	for _, c := range ordered.Chunks {
+		c.ModifiedTsNs = min(c.ModifiedTsNs, floor)
+	}
+	return ordered
 }
 
 // peerChangedChunks reports a chunk change in stored that is neither base's

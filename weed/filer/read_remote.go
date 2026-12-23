@@ -17,9 +17,9 @@ func (entry *Entry) IsInlineFile() bool {
 	return len(entry.Content) > 0 && len(entry.GetChunks()) == 0 && !entry.IsInRemoteOnly()
 }
 
-// sameRemoteObject reports whether two stamps describe the same generation of
+// SameRemoteObject reports whether two stamps describe the same generation of
 // a remote object.
-func sameRemoteObject(a, b *filer_pb.RemoteEntry) bool {
+func SameRemoteObject(a, b *filer_pb.RemoteEntry) bool {
 	return a != nil && b != nil && a.RemoteETag == b.RemoteETag &&
 		a.RemoteMtime == b.RemoteMtime && a.RemoteSize == b.RemoteSize
 }

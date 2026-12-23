@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/mount/page_writer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -43,19 +44,27 @@ func (s *remoteCachePeer) CacheRemoteObjectToLocalCluster(_ context.Context, r *
 		if object == "" {
 			object = inlineTestContent
 		}
-		chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 1, Cookie: 1}, Size: uint64(len(object)), ModifiedTsNs: time.Now().Add(s.clockAhead).UnixNano(), SseType: s.sseType}
+		now := time.Now().Add(s.clockAhead).UnixNano()
+		chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: uint64(s.caches), Cookie: 1}, Size: uint64(len(object)), ModifiedTsNs: now, SseType: s.sseType}
 		s.blobs[chunk.GetFileIdString()] = []byte(object)
 		s.entry.Chunks = []*filer_pb.FileChunk{chunk}
+		s.entry.RemoteEntry.LastLocalSyncTsNs = now
 		s.clock = max(max(s.clock, s.entry.CommitTsNs), 10000) + 1
 		s.entry.CommitTsNs = s.clock
 	}
 	resp := &filer_pb.CacheRemoteObjectToLocalClusterResponse{Entry: proto.Clone(s.entry).(*filer_pb.Entry), LogTsNs: s.entry.CommitTsNs}
 	if s.evictAfterCache {
-		s.entry.Chunks = nil
-		s.clock++
-		s.entry.CommitTsNs = s.clock
+		s.evict()
 	}
 	return resp, nil
+}
+
+// evict drops the cached copy, as the filer does under capacity pressure.
+func (s *remoteCachePeer) evict() {
+	s.entry.Chunks = nil
+	s.entry.RemoteEntry.LastLocalSyncTsNs = 0
+	s.clock++
+	s.entry.CommitTsNs = s.clock
 }
 
 func openRemoteOnlyFile(t *testing.T) (*WFS, uint64, *remoteCachePeer) {
@@ -186,9 +195,7 @@ func TestFlushRefusesAnObjectUncachedAfterTheWrite(t *testing.T) {
 			w.option.ConcurrentWriteMerge = merge
 			writeInlineFile(t, w, handle, 3, "AB")
 			peer.mu.Lock()
-			peer.entry.Chunks = nil
-			peer.clock++
-			peer.entry.CommitTsNs = peer.clock
+			peer.evict()
 			uncached := proto.Clone(peer.entry).(*filer_pb.Entry)
 			peer.mu.Unlock()
 			if code := w.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle}); code != fuse.EIO {
@@ -201,6 +208,35 @@ func TestFlushRefusesAnObjectUncachedAfterTheWrite(t *testing.T) {
 			}
 			if !proto.Equal(peer.entry, uncached) {
 				t.Fatalf("the uncached entry became %v", peer.entry)
+			}
+		})
+	}
+}
+
+// The filer evicted the cached object after the write and a read cached it
+// again, stamping the copy with the time of that fetch: a merging flush kept
+// those times, and the copy hid the write.
+func TestMergingFlushKeepsTheWriteOverAnObjectCachedAgain(t *testing.T) {
+	for _, event := range []bool{false, true} {
+		t.Run(fmt.Sprintf("event=%v", event), func(t *testing.T) {
+			w, handle, peer := openRemoteOnlyFile(t)
+			w.option.ConcurrentWriteMerge = true
+			writeInlineFile(t, w, handle, 3, "AB")
+			peer.mu.Lock()
+			peer.evict()
+			peer.mu.Unlock()
+			resp, err := peer.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{Directory: "/dir", Name: "file"})
+			if err != nil {
+				t.Fatalf("cache again: %v", err)
+			}
+			if event {
+				w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: "/dir/file", Entry: resp.Entry, TsNs: resp.LogTsNs})
+				if base := w.GetHandle(FileHandleId(handle)).baseEntry.Load(); base.GetRemoteEntry().GetLastLocalSyncTsNs() != resp.Entry.RemoteEntry.LastLocalSyncTsNs {
+					t.Fatalf("the handle did not merge the new copy: base %v", base)
+				}
+			}
+			if got, want := storedInlineFile(t, w, handle, peer.g6ConditionalPeer), "012AB56789"; string(got) != want {
+				t.Fatalf("stored %q, want %q", got, want)
 			}
 		})
 	}
