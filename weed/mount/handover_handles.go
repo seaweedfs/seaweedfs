@@ -53,7 +53,7 @@ import (
 //	                            rebuilt: read state.
 //	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,
 //	                            which crosses on its own (set flags only).
-//	wfs, entryLock, remoteInstallMu, pageWrites, pageResets, attrChanges, mirrorFile
+//	wfs, entryLock, remoteInstallMu, pageWrites, givenUp, attrChanges, mirrorFile
 //	                            rebuilt: process-local; the counters only compare against themselves.
 //	openedToWrite               rebuilt: as if opened now, when a flush does not follow a rename.
 

@@ -501,6 +501,7 @@ func TestFlushAfterTheWaitOfPagesGivenUpMeanwhile(t *testing.T) {
 	event := r.renameOnFiler("tmp", "final", 77)
 	time.AfterFunc(50*time.Millisecond, func() {
 		lock := r.wfs.fhLockTable.AcquireLock("test reset", fh.fh, util.ExclusiveLock)
+		fh.givenUp.Add(1)
 		fh.ResetDirtyPages()
 		r.wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 		deliverPeerDelete(t, r.wfs, event)

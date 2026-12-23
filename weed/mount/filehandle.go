@@ -96,8 +96,8 @@ type FileHandle struct {
 
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64
-	// pageResets counts the times the handle gave its unstored pages up.
-	pageResets atomic.Uint64
+	// givenUp counts the appends that gave their bytes up unstored, before they do.
+	givenUp atomic.Uint64
 
 	// entryVersionTsNs is the filer log position the handle's entry reflects.
 	// State at or below it must not replace the entry — that rolls it back.
@@ -694,7 +694,6 @@ func (fh *FileHandle) advanceEntryVersion(tsNs int64, signature int32) {
 }
 
 func (fh *FileHandle) ResetDirtyPages() {
-	fh.pageResets.Add(1)
 	fh.dirtyPages.Destroy()
 	fh.dirtyPages = newPageWriter(fh, fh.wfs.option.ChunkSizeLimit)
 	fh.dirtyMetadata = false
