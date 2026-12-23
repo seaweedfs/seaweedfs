@@ -161,6 +161,11 @@ func (s *lostRenameFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.
 
 const lostRenameInode = 777
 
+// replayLookupTimeout bounds the filer calls of a test whose lookup answer
+// waits for another client's events to be written to the local store, which a
+// busy disk can hold up past the 200 ms the others use.
+const replayLookupTimeout = time.Second
+
 func lostRenameFile(name string, inode uint64) *filer_pb.Entry {
 	return &filer_pb.Entry{
 		Name:    name,
@@ -1195,6 +1200,7 @@ func TestRenameReplayFollowsTheFileThroughLaterRenames(t *testing.T) {
 			source := lostRenameFile("tmp", lostRenameInode)
 			source.CommitTsNs = 5000
 			wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+			wfs.filerCallTimeout = replayLookupTimeout
 			wireLostRenameView(t, wfs, nil, source)
 			inode, _ := wfs.inodeToPath.GetInode("/tmp")
 			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, proto.Clone(source).(*filer_pb.Entry), 0, 0)
@@ -1268,6 +1274,7 @@ func TestRenameReplayMovesAnInodeWithNoHandleAfterItsFile(t *testing.T) {
 	source := lostRenameFile("tmp", lostRenameInode)
 	source.CommitTsNs = 5000
 	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.filerCallTimeout = replayLookupTimeout
 	wireLostRenameView(t, wfs, nil, source)
 	inode, _ := wfs.inodeToPath.GetInode("/tmp")
 	var once sync.Once
@@ -1316,6 +1323,7 @@ func TestRenameReplayDoesNotMoveAnInodeAfterAnotherFile(t *testing.T) {
 	source := lostRenameFile("tmp", lostRenameInode)
 	source.CommitTsNs = 5000
 	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.filerCallTimeout = replayLookupTimeout
 	wireLostRenameView(t, wfs, nil, source)
 	inode, _ := wfs.inodeToPath.GetInode("/tmp")
 	var once sync.Once
