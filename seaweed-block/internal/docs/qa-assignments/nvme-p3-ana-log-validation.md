@@ -23,7 +23,7 @@ ANA log page.
 - `nvme-cli` must support:
 
 ```bash
-nvme get-log /dev/<device> -i 0x0c -l 40 -b
+nvme get-log /dev/<device> -i 0x0c -l 52 -b
 ```
 
 ## Test 1: Basic ANA Log Capture
@@ -48,7 +48,7 @@ Expected final line:
 - `run.log` contains:
   - `collect_ana=1`,
   - the final PASS line.
-- `nvme-ana-log.iter1.bin` exists and is 40 bytes.
+- `nvme-ana-log.iter1.bin` exists and is 52 bytes.
 - `nvme-ana-log.iter1.summary` exists and contains:
   - `ana_group_count=1`,
   - `ana_group_id=1`,

@@ -251,8 +251,8 @@ import sys
 path = sys.argv[1]
 want_nsid = int(sys.argv[2], 0)
 data = open(path, "rb").read()
-if len(data) < 40:
-    raise SystemExit(f"ANA log too short: {len(data)} bytes, want at least 40")
+if len(data) < 52:
+    raise SystemExit(f"ANA log too short: {len(data)} bytes, want at least 52")
 state_names = {
     0x01: "optimized",
     0x02: "non_optimized",
@@ -266,7 +266,7 @@ group_id = struct.unpack_from("<I", data, 16)[0]
 nsid_count = struct.unpack_from("<I", data, 20)[0]
 group_change_count = struct.unpack_from("<Q", data, 24)[0]
 state = data[32]
-nsid = struct.unpack_from("<I", data, 36)[0]
+nsid = struct.unpack_from("<I", data, 48)[0]
 print(f"ana_change_count={change_count}")
 print(f"ana_group_count={group_count}")
 print(f"ana_group_id={group_id}")
@@ -475,7 +475,7 @@ while IFS= read -r dev; do
   log "capture identity and ANA for ${dev}"
   sudo nvme id-ctrl "$dev" >"$ARTIFACT_DIR/nvme-id-ctrl.dev${idx}.txt" 2>&1
   sudo nvme id-ns "$dev" >"$ARTIFACT_DIR/nvme-id-ns.dev${idx}.txt" 2>&1
-  sudo nvme get-log "$dev" -i 0x0c -l 40 -b \
+  sudo nvme get-log "$dev" -i 0x0c -l 52 -b \
     >"$ARTIFACT_DIR/nvme-ana-log.dev${idx}.bin" \
     2>"$ARTIFACT_DIR/nvme-ana-log.dev${idx}.stderr"
   summarize_ana_log "$ARTIFACT_DIR/nvme-ana-log.dev${idx}.bin" "$ARTIFACT_DIR/nvme-ana-log.dev${idx}.summary"

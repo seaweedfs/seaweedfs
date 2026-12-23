@@ -5,9 +5,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -49,8 +51,8 @@ func (c *commandFsMetaChangeVolumeId) Do(args []string, commandEnv *CommandEnv, 
 	fsMetaChangeVolumeIdCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
 	dir := fsMetaChangeVolumeIdCommand.String("dir", "/", "fix all metadata under this folder")
 	mappingFileName := fsMetaChangeVolumeIdCommand.String("mapping", "", "a file with multiple volume id changes, with each line as x=>y")
-	fromVolumeId := fsMetaChangeVolumeIdCommand.Uint("fromVolumeId", 0, "change metadata with this volume id")
-	toVolumeId := fsMetaChangeVolumeIdCommand.Uint("toVolumeId", 0, "change metadata to this volume id")
+	fromVolumeId := fsMetaChangeVolumeIdCommand.Uint64("fromVolumeId", 0, "change metadata with this volume id")
+	toVolumeId := fsMetaChangeVolumeIdCommand.Uint64("toVolumeId", 0, "change metadata to this volume id")
 	applyChanges := fsMetaChangeVolumeIdCommand.Bool("apply", false, "apply the metadata changes")
 	// TODO: remove this alias
 	applyChangesAlias := fsMetaChangeVolumeIdCommand.Bool("force", false, "apply the metadata changes (alias for -apply)")
@@ -64,7 +66,9 @@ func (c *commandFsMetaChangeVolumeId) Do(args []string, commandEnv *CommandEnv, 
 	// load the mapping
 	mapping := make(map[needle.VolumeId]needle.VolumeId)
 	if *mappingFileName != "" {
-		readMappingFromFile(util.ResolvePath(*mappingFileName), mapping)
+		if err = readMappingFromFile(util.ResolvePath(*mappingFileName), mapping); err != nil {
+			return err
+		}
 	} else {
 		if *fromVolumeId == *toVolumeId {
 			return fmt.Errorf("no volume id changes")
@@ -72,10 +76,15 @@ func (c *commandFsMetaChangeVolumeId) Do(args []string, commandEnv *CommandEnv, 
 		if *fromVolumeId == 0 || *toVolumeId == 0 {
 			return fmt.Errorf("volume id can not be zero")
 		}
+		if *fromVolumeId > math.MaxUint32 || *toVolumeId > math.MaxUint32 {
+			return fmt.Errorf("volume id can not be above %d", uint32(math.MaxUint32))
+		}
 		mapping[needle.VolumeId(*fromVolumeId)] = needle.VolumeId(*toVolumeId)
 	}
 
-	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	// the callback runs on several directories at once
+	var failedCount atomic.Int64
+	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return filer_pb.TraverseBfs(context.Background(), commandEnv, util.FullPath(*dir), func(parentPath util.FullPath, entry *filer_pb.Entry) error {
 			if !entry.IsDirectory {
 				var hasChanges bool
@@ -101,6 +110,7 @@ func (c *commandFsMetaChangeVolumeId) Do(args []string, commandEnv *CommandEnv, 
 						if stale, updateErr := updateEntryIfUnchanged(context.Background(), client, string(parentPath), entry, readEntry); stale {
 							fmt.Printf("skip %s/%s: changed since it was read\n", parentPath, entry.Name)
 						} else if updateErr != nil {
+							failedCount.Add(1)
 							fmt.Printf("failed to update %s/%s: %v\n", parentPath, entry.Name, updateErr)
 						}
 					}
@@ -109,6 +119,10 @@ func (c *commandFsMetaChangeVolumeId) Do(args []string, commandEnv *CommandEnv, 
 			return nil
 		})
 	})
+	if n := failedCount.Load(); err == nil && n > 0 {
+		err = fmt.Errorf("failed to update %d entries", n)
+	}
+	return err
 }
 
 func readMappingFromFile(filename string, mapping map[needle.VolumeId]needle.VolumeId) error {
@@ -127,13 +141,16 @@ func readMappingFromFile(filename string, mapping map[needle.VolumeId]needle.Vol
 			println("unrecognized line:", line)
 			continue
 		}
-		x, errX := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 64)
+		x, errX := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
 		if errX != nil {
 			return errX
 		}
-		y, errY := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 64)
+		y, errY := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 32)
 		if errY != nil {
 			return errY
+		}
+		if x == 0 || y == 0 {
+			return fmt.Errorf("volume id can not be zero: %s", line)
 		}
 		mapping[needle.VolumeId(x)] = needle.VolumeId(y)
 	}

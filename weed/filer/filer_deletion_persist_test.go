@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -513,6 +514,39 @@ func TestDeletionLedgerUnreadableForeignBlocks(t *testing.T) {
 	}
 	if _, ok := readPersistedLedger(t, f); ok {
 		t.Fatalf("no scoped ledger may be written while a claim source is unreadable")
+	}
+}
+
+// refusedOnceStore refuses the first write of a key, as a SQL database that gave
+// up waiting for a lock does.
+type refusedOnceStore struct {
+	*stubFilerStore
+	key string
+}
+
+func (s *refusedOnceStore) KvPut(ctx context.Context, key []byte, value []byte) error {
+	if string(key) == s.key {
+		s.key = ""
+		return errors.New("lock wait timeout exceeded")
+	}
+	return s.stubFilerStore.KvPut(ctx, key, value)
+}
+
+// The index is what leads a filer that restarts under a new address to the
+// ledger, so a refused write of it is tried again, over what a peer may have
+// written in between.
+func TestDeletionLedgerIndexWriteIsTriedAgain(t *testing.T) {
+	withPersistedConfig(t, true)
+	store := &refusedOnceStore{stubFilerStore: newStubFilerStore(), key: KvKeyDeletionLedgerIndex}
+	f := newLedgerTestFiler(store)
+	f.Dlm = lock_manager.NewDistributedLockManager("filer-a:8888")
+
+	f.queueDeletions(false, "1,01")
+	f.snapshotDeletionLedger()
+
+	keys, err := f.readLedgerIndex(context.Background())
+	if err != nil || !slices.Equal(keys, []string{KvKeyDeletionLedger + ".filer-a:8888"}) {
+		t.Fatalf("index = %v, %v, want this filer's ledger", keys, err)
 	}
 }
 

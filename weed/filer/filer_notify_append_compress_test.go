@@ -43,10 +43,11 @@ func (m *assignMaster) Assign(ctx context.Context, req *master_pb.AssignRequest)
 
 type receivedPiece struct {
 	contentEncoding string
+	fsync           string
 	body            []byte
 }
 
-func uploadMetaLogPiece(t *testing.T, data []byte) (*master_pb.AssignRequest, receivedPiece, *filer_pb.FileChunk) {
+func uploadMetaLogPiece(t *testing.T, data []byte, rules ...*filer_pb.FilerConf_PathConf) (*master_pb.AssignRequest, receivedPiece, *filer_pb.FileChunk) {
 	t.Helper()
 	received := make(chan receivedPiece, 1)
 	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +57,7 @@ func uploadMetaLogPiece(t *testing.T, data []byte) (*master_pb.AssignRequest, re
 		require.NoError(t, err)
 		body, err := io.ReadAll(p)
 		require.NoError(t, err)
-		received <- receivedPiece{contentEncoding: p.Header.Get("Content-Encoding"), body: body}
+		received <- receivedPiece{contentEncoding: p.Header.Get("Content-Encoding"), fsync: r.URL.Query().Get("fsync"), body: body}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(operation.UploadResult{Size: uint32(len(body))})
 	}))
@@ -69,6 +70,10 @@ func uploadMetaLogPiece(t *testing.T, data []byte) (*master_pb.AssignRequest, re
 	}
 	f, _ := newFilerWithMaster(t, master)
 	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+
+	for _, rule := range rules {
+		require.NoError(t, f.FilerConf.SetLocationConf(rule))
+	}
 
 	chunk, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), data)
 	require.NoError(t, err)
@@ -324,4 +329,14 @@ func TestMetaLogAssignWithoutOwnCollection(t *testing.T) {
 	requests, _ = f.metaLogAssignRequests(string(appendTestLog), 1)
 	require.Len(t, requests, 1)
 	assert.Equal(t, uint32(2), requests[0].WritableVolumeCount)
+}
+
+func TestMetaLogPieceUploadHonorsThePathFsyncRule(t *testing.T) {
+	data := metaLogRecords(t, 1)
+
+	_, piece, _ := uploadMetaLogPiece(t, data, &filer_pb.FilerConf_PathConf{LocationPrefix: "/topics/", Fsync: proto.Bool(true)})
+	assert.Equal(t, "true", piece.fsync)
+
+	_, piece, _ = uploadMetaLogPiece(t, data, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/", Fsync: proto.Bool(true)})
+	assert.Empty(t, piece.fsync, "a rule on another path must not sync the log")
 }

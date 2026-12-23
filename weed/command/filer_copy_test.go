@@ -192,7 +192,15 @@ func TestFilerCopyCleansUpInflightChunks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	volume := &copyTestVolume{}
+	var refused, abandoned []string // file ids, guarded by volume.mu
 	httpVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			volume.mu.Lock()
+			abandoned = append(abandoned, strings.TrimPrefix(r.URL.Path, "/"))
+			volume.mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		file, header, err := r.FormFile("file")
 		if err != nil {
 			t.Error(err)
@@ -217,6 +225,9 @@ func TestFilerCopyCleansUpInflightChunks(t *testing.T) {
 				t.Error("chunk 2 never started")
 				return
 			}
+			volume.mu.Lock()
+			refused = append(refused, strings.TrimPrefix(r.URL.Path, "/"))
+			volume.mu.Unlock()
 			w.WriteHeader(http.StatusConflict)
 			fmt.Fprint(w, `{"error":"chunk refused"}`)
 			if err := http.NewResponseController(w).Flush(); err != nil {
@@ -278,6 +289,10 @@ func TestFilerCopyCleansUpInflightChunks(t *testing.T) {
 	slices.Sort(volume.deleted)
 	if !slices.Equal(volume.deleted, volume.uploaded) {
 		t.Errorf("deleted file IDs = %v, want %v", volume.deleted, volume.uploaded)
+	}
+	// The failed upload deletes its own chunk, and the command waits for that.
+	if len(refused) != 1 || !slices.Equal(abandoned, refused) {
+		t.Errorf("abandoned file IDs deleted = %v, want %v", abandoned, refused)
 	}
 }
 
