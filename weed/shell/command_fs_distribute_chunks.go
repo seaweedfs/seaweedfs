@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -656,7 +657,7 @@ func shortName(nodeID string) string {
 	if err != nil {
 		host = nodeID
 	}
-	if net.ParseIP(host) != nil {
+	if _, err := netip.ParseAddr(host); err == nil {
 		return nodeID
 	}
 	return strings.Split(nodeID, ".")[0]
