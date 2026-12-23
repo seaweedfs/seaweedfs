@@ -1177,13 +1177,13 @@ async fn do_replicated_request(
                     // volumes are refused before anything is appended.
                     if let Some(excess) = r
                         .headers()
-                        .get(upload_pace::UPLOAD_QUEUE_EXCESS_HEADER)
+                        .get(upload_pace::REPLICA_STATE_HEADER)
                         .and_then(|v| v.to_str().ok())
                     {
                         upload_pace::note_replica_queue(
                             &loc.url,
                             std::time::Instant::now(),
-                            upload_pace::parse_upload_queue_excess(excess),
+                            upload_pace::parse_replica_behind(excess),
                         );
                     }
                     Ok(())
@@ -3688,11 +3688,11 @@ pub async fn post_handler(
     };
     if !queue_excess.is_zero()
         && let Ok(value) =
-            header::HeaderValue::from_str(&upload_pace::format_upload_queue_excess(queue_excess))
+            header::HeaderValue::from_str(&upload_pace::format_replica_behind(queue_excess))
     {
         response
             .headers_mut()
-            .insert(upload_pace::UPLOAD_QUEUE_EXCESS_HEADER, value);
+            .insert(upload_pace::REPLICA_STATE_HEADER, value);
     }
     response
 }
@@ -3872,7 +3872,7 @@ async fn store_upload(
                     return upload_queue_refused(
                         pace,
                         &query,
-                        request.version(),
+                        request,
                         declared_length,
                         held,
                         charged,
@@ -9385,9 +9385,9 @@ pub(crate) mod tests {
         // 1500 held at 100 B/s is 15 s, 5 s beyond the target.
         assert_eq!(
             resp.headers()
-                .get(upload_pace::UPLOAD_QUEUE_EXCESS_HEADER)
+                .get(upload_pace::REPLICA_STATE_HEADER)
                 .unwrap(),
-            "5.000"
+            "behind;wait=5.000"
         );
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 1500);
     }
@@ -9432,9 +9432,9 @@ pub(crate) mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         assert_eq!(
             resp.headers()
-                .get(upload_pace::UPLOAD_QUEUE_EXCESS_HEADER)
+                .get(upload_pace::REPLICA_STATE_HEADER)
                 .unwrap(),
-            "2.000"
+            "behind;wait=2.000"
         );
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 1200);
     }
@@ -9500,7 +9500,7 @@ pub(crate) mod tests {
             assert_eq!(resp.status(), StatusCode::CREATED, "{name}");
             assert!(
                 resp.headers()
-                    .get(upload_pace::UPLOAD_QUEUE_EXCESS_HEADER)
+                    .get(upload_pace::REPLICA_STATE_HEADER)
                     .is_none(),
                 "{name}"
             );
@@ -9538,10 +9538,9 @@ pub(crate) mod tests {
                     *answered.lock().unwrap() = Some(std::time::Instant::now());
                     let mut response = (StatusCode::CREATED, r#"{"size":1}"#).into_response();
                     if !excess.is_empty() {
-                        response.headers_mut().insert(
-                            upload_pace::UPLOAD_QUEUE_EXCESS_HEADER,
-                            excess.parse().unwrap(),
-                        );
+                        response
+                            .headers_mut()
+                            .insert(upload_pace::REPLICA_STATE_HEADER, excess.parse().unwrap());
                     }
                     response
                 }
@@ -9581,7 +9580,7 @@ pub(crate) mod tests {
         }
         assert_eq!(forwards.load(Ordering::SeqCst), 2);
 
-        *excess.lock().unwrap() = "60.000".to_string();
+        *excess.lock().unwrap() = "behind;wait=60.000".to_string();
         *delay.lock().unwrap() = std::time::Duration::from_millis(50);
         assert_eq!(write(3).await.unwrap().status(), StatusCode::CREATED);
         assert_eq!(forwards.load(Ordering::SeqCst), 3);

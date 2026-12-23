@@ -19,16 +19,21 @@ const UPLOAD_PACE_WEIGHT: f64 = 0.25;
 /// Caps the Retry-After a time refusal suggests. Go's uploadRetryAfterMax.
 const UPLOAD_RETRY_AFTER_MAX: Duration = Duration::from_secs(30);
 
-/// Set by a volume server on its answer to a primary's replica forward when
-/// the uploads it holds as it answers take longer than its -uploadQueueTime:
-/// the value is that excess in seconds. The primary refuses client writes for
-/// volumes replicated to that server until the excess has passed since the
-/// answer came, instead of forwarding more than the replica finishes in time.
-pub const UPLOAD_QUEUE_EXCESS_HEADER: &str = "x-seaweed-upload-queue-excess";
+/// Set by a volume server on its answer to a primary's replica forward to say
+/// what state it is in, as a state name with parameters after semicolons. The
+/// one state so far is `behind;wait=2.350`: the uploads the server holds as it
+/// answers take longer than its -uploadQueueTime, by that many seconds. The
+/// primary refuses client writes for volumes replicated to that server until
+/// the wait has passed since the answer came, instead of forwarding more than
+/// the replica finishes in time. States and parameters a server does not know
+/// are ignored, so later versions can add some. Go's ReplicaStateHeader.
+pub const REPLICA_STATE_HEADER: &str = "x-seaweed-replica-state";
+
+const REPLICA_STATE_BEHIND: &str = "behind";
 
 /// Bounds how long one answer stops a primary's writes: after it, the next
-/// forward measures the replica again. Go's uploadQueueExcessMax.
-const UPLOAD_QUEUE_EXCESS_MAX: Duration = Duration::from_secs(120);
+/// forward measures the replica again. Go's replicaBehindMax.
+const REPLICA_BEHIND_MAX: Duration = Duration::from_secs(120);
 
 /// Measures how fast a volume server finishes the uploads it holds and, from
 /// that, how long the uploads it holds now will take (-uploadQueueTime).
@@ -179,21 +184,30 @@ pub fn retry_after_seconds(wait: Duration) -> u64 {
     wait.as_secs_f64().ceil() as u64
 }
 
-/// Writes an excess as seconds with millisecond precision.
-pub fn format_upload_queue_excess(excess: Duration) -> String {
-    format!("{:.3}", excess.as_secs_f64())
+/// The header value of a replica that is behind by `wait`, written as seconds
+/// with millisecond precision. Go's FormatReplicaBehind.
+pub fn format_replica_behind(wait: Duration) -> String {
+    format!("{};wait={:.3}", REPLICA_STATE_BEHIND, wait.as_secs_f64())
 }
 
-/// Reads a value written by format_upload_queue_excess; a missing, malformed
-/// or non-positive value is none, and a value above UPLOAD_QUEUE_EXCESS_MAX
-/// counts as that much.
-pub fn parse_upload_queue_excess(value: &str) -> Duration {
-    let seconds = match value.parse::<f64>() {
-        Ok(seconds) if seconds > 0.0 => seconds,
+/// How long the replica that sent this header value is behind. A missing
+/// value, another state, and a missing, malformed or non-positive wait are
+/// none, and a wait above REPLICA_BEHIND_MAX counts as that much. Go's
+/// ParseReplicaBehind.
+pub fn parse_replica_behind(value: &str) -> Duration {
+    let mut parts = value.split(';').map(str::trim);
+    if parts.next() != Some(REPLICA_STATE_BEHIND) {
+        return Duration::ZERO;
+    }
+    let seconds = match parts
+        .find_map(|param| param.strip_prefix("wait="))
+        .map(str::parse::<f64>)
+    {
+        Some(Ok(seconds)) if seconds > 0.0 => seconds,
         _ => return Duration::ZERO,
     };
-    if seconds >= UPLOAD_QUEUE_EXCESS_MAX.as_secs_f64() {
-        return UPLOAD_QUEUE_EXCESS_MAX;
+    if seconds >= REPLICA_BEHIND_MAX.as_secs_f64() {
+        return REPLICA_BEHIND_MAX;
     }
     // Nanoseconds rounded the way Go's time.Duration(seconds * 1e9) does.
     Duration::from_nanos((seconds * 1e9) as u64)
@@ -452,33 +466,49 @@ mod tests {
     }
 
     #[test]
-    fn parse_upload_queue_excess_matches_go() {
+    fn parse_replica_behind_matches_go() {
         for (value, want) in [
             ("", Duration::ZERO),
-            ("soon", Duration::ZERO),
-            ("-1", Duration::ZERO),
-            ("0", Duration::ZERO),
-            ("NaN", Duration::ZERO),
-            ("1.500", Duration::from_millis(1500)),
-            ("119.999", Duration::from_millis(119_999)),
-            ("1e9", UPLOAD_QUEUE_EXCESS_MAX),
-            ("+Inf", UPLOAD_QUEUE_EXCESS_MAX),
-            ("6.000000", Duration::from_secs(6)),
+            ("behind", Duration::ZERO),
+            ("behind;wait", Duration::ZERO),
+            ("behind;wait=", Duration::ZERO),
+            ("behind;wait=soon", Duration::ZERO),
+            ("behind;wait=-1", Duration::ZERO),
+            ("behind;wait=0", Duration::ZERO),
+            ("behind;wait=NaN", Duration::ZERO),
+            ("1.500", Duration::ZERO),
+            ("failed", Duration::ZERO),
+            ("failed;wait=3", Duration::ZERO),
+            ("behindhand;wait=3", Duration::ZERO),
+            ("behind;await=3", Duration::ZERO),
+            ("behind;wait=1.500", Duration::from_millis(1500)),
+            ("behind; wait=1.500", Duration::from_millis(1500)),
+            ("behind;disk=/data1;wait=2.350", Duration::from_millis(2350)),
+            (
+                "behind;wait=2.350;later;other=xx",
+                Duration::from_millis(2350),
+            ),
+            ("behind;wait=119.999", Duration::from_millis(119_999)),
+            ("behind;wait=1e9", REPLICA_BEHIND_MAX),
+            ("behind;wait=+Inf", REPLICA_BEHIND_MAX),
         ] {
-            assert_eq!(parse_upload_queue_excess(value), want, "{value:?}");
+            assert_eq!(parse_replica_behind(value), want, "{value:?}");
         }
     }
 
     #[test]
-    fn upload_queue_excess_round_trip() {
+    fn replica_behind_round_trip() {
         for d in [
             Duration::from_millis(1),
             Duration::from_millis(2500),
             Duration::from_secs(90),
         ] {
-            assert_eq!(parse_upload_queue_excess(&format_upload_queue_excess(d)), d);
+            assert_eq!(parse_replica_behind(&format_replica_behind(d)), d);
         }
-        assert_eq!(format_upload_queue_excess(Duration::from_secs(6)), "6.000");
+        assert_eq!(
+            format_replica_behind(Duration::from_millis(2350)),
+            "behind;wait=2.350"
+        );
     }
 
     #[test]
