@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -154,29 +155,23 @@ func TestRemoteReadDuringUpload(t *testing.T) {
 	}
 }
 
-// At the minimum readRetryTime, RetryOnError can return without calling
-// the filer. There is no reply to install on the handle, and no bytes to
-// read.
-func TestRemoteReadWithoutCacheAttempt(t *testing.T) {
-	fh := openRemoteReadHandle(t, func() { t.Error("unexpected cache request") })
+// At the minimum readRetryTime the backoff allows no retry, but the first
+// attempt is still made: the reads ask the filer and get the bytes.
+func TestRemoteReadAtMinimumRetryTime(t *testing.T) {
+	var asked atomic.Int32
+	fh := openRemoteReadHandle(t, func() { asked.Add(1) })
 	prev := util.RetryWaitTime
 	util.RetryWaitTime = time.Second
 	defer func() { util.RetryWaitTime = prev }()
 	var reads sync.WaitGroup
-	for _, off := range []uint64{0, 20} {
-		reads.Go(func() {
-			in := &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: fh.inode}, Fh: uint64(fh.fh), Offset: off, Size: 20}
-			result, code := fh.wfs.Read(nil, in, make([]byte, in.Size))
-			if result != nil {
-				result.Done()
-			}
-			if code == fuse.OK {
-				t.Errorf("Read at %d returned OK without the remote object", off)
-			}
-		})
+	for _, off := range []int{0, 20} {
+		reads.Go(func() { readRemoteRange(t, fh, off) })
 	}
 	reads.Wait()
-	if !fh.GetEntry().GetEntry().IsInRemoteOnly() {
-		t.Error("installed a local entry without a cache reply")
+	if asked.Load() == 0 {
+		t.Error("no cache request")
+	}
+	if fh.GetEntry().GetEntry().IsInRemoteOnly() {
+		t.Error("the cached entry was not installed")
 	}
 }

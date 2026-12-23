@@ -147,14 +147,19 @@ type uploadStatusError struct {
 	StatusCode          int
 	refusedBeforeAppend bool
 	expiredBeforeAppend bool
-	stalled             bool // the stall watchdog or the body deadline cancelled this attempt's request
-	deadlineCut         bool // the body deadline, not the watchdog, made that cut
-	noProgress          bool // the no-progress bound cancelled this attempt's request: the holder stopped taking the body
+	stalled             bool          // the stall watchdog or the body deadline cancelled this attempt's request
+	deadlineCut         bool          // the body deadline, not the watchdog, made that cut
+	noProgress          bool          // the no-progress bound cancelled this attempt's request: the holder stopped taking the body
+	retryAfter          time.Duration // the delay the response's Retry-After asked for
 	err                 error
 }
 
 func (e *uploadStatusError) Error() string { return e.err.Error() }
 func (e *uploadStatusError) Unwrap() error { return e.err }
+
+// RetryAfter lets the retry loop wait as long as a refusing volume server
+// asked (util.RetryAfterError).
+func (e *uploadStatusError) RetryAfter() time.Duration { return e.retryAfter }
 
 // Is matches ErrUploadStalled for a request the stall watchdog or the body
 // deadline cancelled before any response came back.
@@ -1073,25 +1078,26 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	}
 	refusedBeforeAppend := resp.StatusCode == http.StatusConflict && resp.Header.Get(util_http.WriteOutcomeHeader) == util_http.WriteOutcomeRefusedBeforeAppend
 	expiredBeforeAppend := resp.StatusCode == http.StatusUnauthorized && resp.Header.Get(util_http.WriteOutcomeHeader) == util_http.WriteOutcomeExpiredJwtBeforeAppend
+	retryAfter := util.ParseRetryAfter(resp.Header.Get("Retry-After"))
 	resp_body, ra_err := io.ReadAll(resp.Body)
 	uploadDone.Store(true)
 	if ra_err != nil {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}
 	}
 
 	unmarshal_err := json.Unmarshal(resp_body, &ret)
 	if unmarshal_err != nil {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
 		glog.ErrorfCtx(ctx, "unmarshal %s: %v", option.UploadUrl, string(resp_body))
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, err: fmt.Errorf("unmarshal %v: %w", option.UploadUrl, unmarshal_err)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, err: fmt.Errorf("unmarshal %v: %w", option.UploadUrl, unmarshal_err)}
 	}
 	if (resp.StatusCode == http.StatusConflict || expiredBeforeAppend) && ret.Error == "" {
 		ret.Error = http.StatusText(resp.StatusCode)
 	}
 	if ret.Error != "" {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
 	}
 	if bps := uploadObservedBps(bodySize, movedIn); bps > 0 {
 		uploader.fastUploadHosts.Store(req.URL.Host, fastHostMark{at: time.Now().UnixNano(), bps: bps})
