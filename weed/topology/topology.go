@@ -1020,7 +1020,7 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	}
 	// Writes that use up the last uncrowded volume start growth while they
 	// still fit, so how fast volumes fill decides how often new ones come.
-	if !shouldGrow && option.collection != nil && !volumeLayout.HasGrowRequest() && volumeLayout.usedUpBy(vid, option) {
+	if !shouldGrow && option.collection != nil && !volumeLayout.HasGrowRequest() && volumeLayout.usedUpBy(vid, option, time.Duration(t.pulse)*time.Second) {
 		shouldGrow = t.GrowthBlocker(option) == nil
 	}
 	fileId = needle.NewFileId(vid, nextFileId, rand.Uint32()).String()
