@@ -1465,6 +1465,28 @@ func (wfs *WFS) ownEvent(invalidation meta_cache.EntryInvalidation) bool {
 	return slices.Contains(invalidation.Signatures, wfs.signature)
 }
 
+// followRename moves an open handle to the name its file was renamed to.
+// Called with the handle's lock and entryLock held.
+func (wfs *WFS) followRename(fh *FileHandle, to util.FullPath, tsNs int64) {
+	fh.followedRename = followedRename{to: to, tsNs: tsNs}
+	fh.RememberPath(to)
+	// The inode moved with the same contents. Keep If-Match pinned
+	// to the original revision while following its new name.
+	if stage := fh.sseStage; stage != nil && stage.partial != nil {
+		stage.partial.path = string(to)
+	}
+	if _, newName := to.DirAndName(); newName != "" {
+		fh.UpdateEntry(func(entry *filer_pb.Entry) {
+			if entry != nil {
+				entry.Name = newName
+			}
+		})
+	}
+	// A read-only handle never reaches SetEntry, AddChunks, or truncate
+	// again, so its token refreshes must look up the new name.
+	wfs.readAuth.TrackHandle(to, fh)
+}
+
 // invalidateOpenFileHandle applies one event to the handle that has the entry
 // open, reporting whether it found one: a handle owns its inode's rename
 // bookkeeping, and the caller moves the table only for inodes without one. Any
@@ -1531,26 +1553,10 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	if invalidation.RenamedTo != "" {
 		if sourceInode, replaced := wfs.inodeToPath.MovePath(filePath, invalidation.RenamedTo, inode); sourceInode != 0 {
 			moved = true
-			fh.followedRename = followedRename{to: invalidation.RenamedTo, tsNs: eventTsNs}
 			if replaced != inode {
 				replacedInode = replaced
 			}
-			fh.RememberPath(invalidation.RenamedTo)
-			// The inode moved with the same contents. Keep If-Match pinned
-			// to the original revision while following its new name.
-			if stage := fh.sseStage; stage != nil && stage.partial != nil {
-				stage.partial.path = string(invalidation.RenamedTo)
-			}
-			if _, newName := invalidation.RenamedTo.DirAndName(); newName != "" {
-				fh.UpdateEntry(func(entry *filer_pb.Entry) {
-					if entry != nil {
-						entry.Name = newName
-					}
-				})
-			}
-			// A read-only handle never reaches SetEntry, AddChunks, or truncate
-			// again, so its token refreshes must look up the new name.
-			wfs.readAuth.TrackHandle(invalidation.RenamedTo, fh)
+			wfs.followRename(fh, invalidation.RenamedTo, eventTsNs)
 		}
 	}
 
