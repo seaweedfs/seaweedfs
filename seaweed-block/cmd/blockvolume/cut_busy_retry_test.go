@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -149,5 +150,103 @@ func TestCutWithinBoundRetriesOnlyCaptureHeldInsideItsBound(t *testing.T) {
 	}
 	if _, failure := run(10*time.Second, failed); !strings.Contains(failure, "the ask failed") {
 		t.Errorf("an ask that could not be made: failure %q; want it named", failure)
+	}
+}
+
+// headWriteLine is one 'layout: HEAD write level=INFO' line of a daemon log
+// (core/frontend/chunkstore/layout_head_log.go); its session is
+// layout.HeadWriteSession: the record's own, or the one it replaced.
+var headWriteLine = regexp.MustCompile(`^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d+) layout: HEAD write level=INFO .* head_write=(\S+) session="([^"]*)" .* activity=(\S+) .* snapshots=(\d+)`)
+
+// captureSession is one capture session of a daemon log: its begin and the
+// end that names the same session.
+type captureSession struct {
+	id, end                 string
+	snapsBefore, snapsAfter string
+	began, ended            time.Time
+}
+
+// captureSessions reads a daemon log's HEAD writes. Clean is: at least one
+// session-begin; every begin with a non-empty session id not already open;
+// every end (commit, stop-abort, session-rollback) naming a non-empty id that
+// is open, which it closes; no session left open; the last HEAD write activity
+// idle. Anything else is the problem returned.
+func captureSessions(log string) ([]captureSession, string) {
+	var sessions []captureSession
+	open := map[string]int{}
+	last := ""
+	for _, line := range strings.Split(log, "\n") {
+		m := headWriteLine.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		at, err := time.ParseInLocation("2006/01/02 15:04:05.000000", m[1], time.Local)
+		if err != nil {
+			return sessions, "an unreadable time: " + m[1]
+		}
+		kind, id, activity, snaps := m[2], m[3], m[4], m[5]
+		last = activity
+		switch kind {
+		case "session-begin":
+			if id == "" {
+				return sessions, "a session-begin at " + m[1] + " names no session"
+			}
+			if _, dup := open[id]; dup {
+				return sessions, "session " + id + " begun twice"
+			}
+			open[id] = len(sessions)
+			sessions = append(sessions, captureSession{id: id, began: at, snapsBefore: snaps})
+		case "commit", "stop-abort", "session-rollback":
+			if id == "" {
+				return sessions, "a " + kind + " at " + m[1] + " names no session: its end is not evidence of any begin"
+			}
+			i, ok := open[id]
+			if !ok {
+				return sessions, "a " + kind + " at " + m[1] + " ends session " + id + ", which no open begin names"
+			}
+			delete(open, id)
+			sessions[i].end, sessions[i].ended, sessions[i].snapsAfter = kind, at, snaps
+		}
+	}
+	if len(sessions) == 0 {
+		return nil, "no capture session began"
+	}
+	for _, s := range sessions {
+		if s.end == "" {
+			return sessions, "session " + s.id + " begun at " + s.began.Format("15:04:05.000") + " has no end naming it"
+		}
+	}
+	if last != "idle" {
+		return sessions, "the last HEAD write has activity " + last
+	}
+	return sessions, ""
+}
+
+func TestCaptureSessionsPairsEachEndWithItsBegin(t *testing.T) {
+	w := func(at, kind, session, activity, snaps string) string {
+		return "2026/12/23 23:23:" + at + " layout: HEAD write level=INFO volume=\"v\" volume_id=v gen=1->2 head_write=" + kind + " session=\"" + session + "\" epoch=1 holder=\"s1/r1\" claim=\"c\" activity=" + activity + " state= current=\"\" position=0 snapshots=" + snaps + " dependents=0 took_ms=1.0"
+	}
+	claim := w("45.911879", "claim", "", "idle", "0")
+	beginA := w("46.685567", "session-begin", "s-3", "snap", "0")
+	for _, c := range []struct {
+		name  string
+		lines []string
+		want  string // "" clean, else a substring of the problem
+	}{
+		{"begin, its own commit, idle", []string{claim, beginA, w("47.000000", "commit", "s-3", "idle", "1")}, ""},
+		{"two sessions in turn", []string{beginA, w("47.000000", "commit", "s-3", "idle", "1"), w("48.000000", "session-begin", "s-4", "cut", "1"), w("49.000000", "session-rollback", "s-4", "idle", "1")}, ""},
+		{"begin A, commit B", []string{beginA, w("47.000000", "commit", "s-9", "idle", "1")}, "which no open begin names"},
+		{"a lone idle claim", []string{claim}, "no capture session began"},
+		{"an end naming no session", []string{beginA, w("47.000000", "commit", "", "idle", "1")}, "names no session"},
+		{"a begin never ended", []string{claim, beginA}, "has no end naming it"},
+		{"ended, then busy again", []string{beginA, w("47.000000", "commit", "s-3", "idle", "1"), w("48.000000", "update", "", "snap", "1")}, "activity snap"},
+	} {
+		sessions, problem := captureSessions(strings.Join(c.lines, "\n") + "\n")
+		if c.want == "" && problem != "" || c.want != "" && !strings.Contains(problem, c.want) {
+			t.Errorf("%s: problem %q; want %q", c.name, problem, c.want)
+		}
+		if c.want == "" && c.name == "begin, its own commit, idle" && (len(sessions) != 1 || sessions[0].snapsAfter != "1" || sessions[0].ended.Sub(sessions[0].began) != 314433*time.Microsecond) {
+			t.Errorf("%s: sessions %+v; want s-3 with its duration and snapshots 0->1", c.name, sessions)
+		}
 	}
 }
