@@ -2,6 +2,7 @@ package policy
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -41,6 +42,16 @@ func TestConditionKeyNamesIgnoreCase(t *testing.T) {
 		}
 		if got := NewPolicyEngine().matchesConditions(condition, evalCtx); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.condition, got, tc.want)
+		}
+	}
+}
+
+// Each variable that a policy may use is found whatever the case of its name.
+func TestPolicyVariableNamesIgnoreCase(t *testing.T) {
+	for name := range safePolicyVariables {
+		evalCtx := &EvaluationContext{RequestContext: map[string]interface{}{name: "value"}}
+		if got := expandPolicyVariables("${"+strings.ToUpper(name)+"}", evalCtx); got != "value" {
+			t.Errorf("%s in capitals became %q", name, got)
 		}
 	}
 }

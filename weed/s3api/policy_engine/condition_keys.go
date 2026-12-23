@@ -12,6 +12,7 @@ func init() {
 		"aws:FederatedProvider",
 		"aws:PrincipalAccount",
 		"aws:PrincipalArn",
+		"aws:PrincipalServiceName",
 		"aws:PrincipalTag/",
 		"aws:principaltype",
 		"aws:Referer",
