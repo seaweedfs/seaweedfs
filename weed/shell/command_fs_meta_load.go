@@ -219,11 +219,13 @@ func (c *commandFsMetaLoad) loadEntries(dst io.Reader, client filer_pb.SeaweedFi
 			dirCount++
 		} else {
 			var condition *filer_pb.WriteCondition
-			if mounts != nil && mayHaveCachedToLocal(fullEntry.Entry) && isSyncedWithRemote(fullEntry.Entry) {
-				if _, _, notMounted := filer.FindMountedRemoteMapping(mounts, fullEntry.Dir); notMounted == nil {
-					dropLocalCopy(fullEntry.Entry)
-					// replacing an entry deletes the chunks it holds here, unchecked
-					condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL}}}
+			if mounts != nil {
+				// replacing an entry deletes the chunks it holds here, unchecked
+				condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL}}}
+				if mayHaveCachedToLocal(fullEntry.Entry) && isSyncedWithRemote(fullEntry.Entry) {
+					if _, _, notMounted := filer.FindMountedRemoteMapping(mounts, fullEntry.Dir); notMounted == nil {
+						dropLocalCopy(fullEntry.Entry)
+					}
 				}
 			}
 			wg.Add(1)

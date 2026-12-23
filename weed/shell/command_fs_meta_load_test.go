@@ -288,12 +288,12 @@ func TestFsMetaLoadRemoteOnly(t *testing.T) {
 	}{
 		{mounts: nil, want: map[string]int{"synced": 1, "dirty": 1, "local": 1, "moved": 1}},
 		{mounts: mounts, want: map[string]int{"synced": 0, "dirty": 1, "local": 1, "moved": 1}},
-		{mounts: mounts, held: true, want: map[string]int{"dirty": 1, "local": 1, "moved": 1}},
+		{mounts: mounts, held: true, want: map[string]int{}},
 	} {
 		var mu sync.Mutex
 		got := map[string]*filer_pb.Entry{}
 		client := &stubMetaLoadClient{createEntry: func(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
-			if conditional := req.Condition != nil; conditional != (len(req.Entry.Chunks) == 0 && req.Entry.RemoteEntry != nil) {
+			if conditional := req.Condition != nil; conditional != (tc.mounts != nil && !req.Entry.IsDirectory) {
 				t.Errorf("%s created with condition %v", req.Entry.Name, req.Condition)
 			} else if conditional && tc.held {
 				return &filer_pb.CreateEntryResponse{ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
@@ -308,8 +308,10 @@ func TestFsMetaLoadRemoteOnly(t *testing.T) {
 		if _, _, err := c.loadEntries(bytes.NewReader(dump.Bytes()), client, "", 1, false, tc.mounts, &out); err != nil {
 			t.Fatal(err)
 		}
-		if _, loaded := got["synced"]; tc.held && (loaded || !strings.Contains(out.String(), "keep /buckets/b/synced")) {
-			t.Errorf("synced held here: loaded=%v, output %q", loaded, out.String())
+		for _, name := range []string{"synced", "dirty", "local", "moved"} {
+			if _, loaded := got[name]; tc.held && (loaded || !strings.Contains(out.String(), "/"+name+": it holds chunks on this filer")) {
+				t.Errorf("%s held here: loaded=%v, output %q", name, loaded, out.String())
+			}
 		}
 		for name, n := range tc.want {
 			if e := got[name]; e == nil || len(e.Chunks) != n {
