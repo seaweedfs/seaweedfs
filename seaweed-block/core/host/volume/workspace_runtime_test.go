@@ -219,6 +219,8 @@ func runtimeDone(t *testing.T, ch <-chan error) error {
 func TestWorkspaceHostLeaseExpiryAndRevokeCloseRealProvider(t *testing.T) {
 	for _, kind := range []string{"expiry-stalled-renewal", "detach-then-revoke", "cancel"} {
 		t.Run(kind, func(t *testing.T) {
+			if kind == "expiry-stalled-renewal" {
+			}
 			var stopped atomic.Bool
 			// A 3 s lease while the volume is set up (#227: a 300 ms lease could
 			// expire under load before the detach/cut steps ran); the expiry case

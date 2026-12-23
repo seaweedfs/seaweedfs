@@ -268,6 +268,11 @@ func (s *Session) parseCapsule() (*Request, error) {
 	}
 	var payload []byte
 	if n := s.wire.Length(); n > 0 {
+		// In-capsule data beyond the size this target advertises
+		// (IOCCSZ) is refused before it is allocated or read.
+		if limit := ioccszForMaxH2CDataLength(s.maxH2CDataLength())*16 - capsuleCmdSize; n > limit {
+			return nil, fmt.Errorf("%w: %d bytes, advertised %d", ErrInCapsuleData, n, limit)
+		}
 		payload = make([]byte, n)
 		if err := s.wire.ReceiveData(payload); err != nil {
 			return nil, err

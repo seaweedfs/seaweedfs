@@ -144,20 +144,20 @@ func TestCutPolicy_ExplicitSuccessClearsFailedAutoBackoff(t *testing.T) {
 
 // dueNR is due for a layer that is not reconciling.
 func (pol cutPolicy) dueNR(s cutSchedule, now time.Time) (string, bool) {
-	return pol.due(s, now, false)
+	return pol.due(s, now, false, false)
 }
 
 func TestCutPolicy_NothingDueWhileReconciling(t *testing.T) {
 	pol := testPolicy()
 	s := cutSchedule{lastSuccess: t0}
-	if r, ok := pol.due(s, at(time.Hour), true); ok {
+	if r, ok := pol.due(s, at(time.Hour), true, false); ok {
 		t.Fatalf("due (%s) while reconciling", r)
 	}
 	// The skipped tick is not a failure: no backoff once reconciled.
 	if s.backoff != 0 || !s.retryAt.IsZero() {
 		t.Fatalf("schedule changed by a skipped tick: %+v", s)
 	}
-	if r, ok := pol.due(s, at(time.Hour), false); !ok || r != "periodic" {
+	if r, ok := pol.due(s, at(time.Hour), false, false); !ok || r != "periodic" {
 		t.Fatalf("after reconciliation: %q %v; want an immediate periodic cut", r, ok)
 	}
 }

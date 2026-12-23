@@ -24,6 +24,13 @@ func (h *Host) observeForeignHolder(f *control.AssignmentFact) {
 	if h.view == nil {
 		return
 	}
+	if bound := h.recordBound.Load(); bound != nil && (*bound)() {
+		// Block 1.2: a superseding assignment is the directory speaking, not one
+		// of the three things that stop a bound process (its own refused record
+		// write, an explicit detach or revoke addressed to it, a local fault).
+		h.log.Printf("blockvolume: volume %s superseding assignment server=%q replica=%q recorded; bound by its own record write, serving on", h.cfg.VolumeID, f.ServerId, f.ReplicaId)
+		return
+	}
 	own := h.view.EngineProjection()
 	if !h.IsSuperseded(h.cfg.ReplicaID, own.Epoch, own.EndpointVersion) {
 		h.log.Printf("blockvolume: volume %s foreign assignment server=%q replica=%q recorded, not adopted; waiting for own current line", h.cfg.VolumeID, f.ServerId, f.ReplicaId)
