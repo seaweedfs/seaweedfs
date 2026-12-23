@@ -980,8 +980,12 @@ func TestQueuedCloseWhoseNameALookupGaveAway(t *testing.T) {
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		e.Chunks, e.Attributes.FileSize = append(e.Chunks, linkHandleChunk(2, 100)), 200
 	})
-	fh.dirtyMetadata, fh.asyncFlushPending = true, true
+	fh.dirtyMetadata, fh.writebackContentError = true, new(atomic.Bool)
+	wfs.option.WritebackCache = true
 	wfs.pendingAsyncFlush, wfs.asyncFlushCh = map[uint64]chan struct{}{}, make(chan *asyncFlushItem, 1)
+	if code := wfs.doFlush(context.Background(), fh, 1000, 20, true, 0); code != fuse.OK {
+		t.Fatalf("close: %v", code)
+	}
 
 	peerOverwrite(t, fake, "tmp")
 	var found fuse.EntryOut
