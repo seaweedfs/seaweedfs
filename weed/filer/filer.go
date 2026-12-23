@@ -408,7 +408,7 @@ const peerLookupTimeout = 10 * time.Second
 // so an immediate empty answer can just mean membership has not migrated yet.
 // It must stay below the health window a fresh filer gets to start serving
 // (weed mini allows 6s) — a filerless cluster pays the whole window per start.
-const leaderSettleTimeout = 3 * time.Second
+const leaderSettleTimeout = 0
 const leaderSettleInterval = time.Second
 
 // ListExistingPeerUpdates returns the peer list to bootstrap from. The
