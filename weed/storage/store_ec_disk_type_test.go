@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -377,5 +378,36 @@ func TestMountEcShards_ConcurrentDeletionHeartbeat(t *testing.T) {
 				loc.DestroyEcVolume(vid)
 			}
 		})
+	}
+}
+
+// Even the first heartbeat that sees a new mount must report the source
+// disk type, not the HDD location's default.
+func TestMountEcShards_FirstHeartbeat(t *testing.T) {
+	store, _, vid, collection, plant := setupECStoreWithMixedDisks(t)
+	plant()
+	for range 20 {
+		var mounted atomic.Bool
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for !mounted.Load() {
+				for _, msg := range store.CollectErasureCodingHeartbeat().EcShards {
+					if msg.DiskType != "ssd" {
+						t.Errorf("heartbeat during mount reported disk type %q, want ssd", msg.DiskType)
+						return
+					}
+				}
+			}
+		})
+		err := store.MountEcShards(collection, vid, 0, "ssd")
+		mounted.Store(true)
+		wg.Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msg := findHeartbeatShard(t, store.CollectErasureCodingHeartbeat(), vid); msg.DiskType != "ssd" {
+			t.Fatalf("heartbeat after mount reported disk type %q, want ssd", msg.DiskType)
+		}
+		store.Locations[0].UnloadEcVolume(vid)
 	}
 }
