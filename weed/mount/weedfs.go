@@ -149,6 +149,10 @@ type Option struct {
 	// When true, Flush() returns immediately and data upload + metadata flush happen in background.
 	WritebackCache bool
 
+	// AppendDirectIO opens files for appending with FOPEN_DIRECT_IO, so that
+	// each record reaches the mount whole. See append_direct_io.go.
+	AppendDirectIO bool
+
 	// NfsExport keeps the paths of recently forgotten inodes so the kernel
 	// can decode file handles after evicting them.
 	NfsExport bool

@@ -111,6 +111,10 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	// is reported as a short write, or as an error to kernel writeback,
 	// which ignores the count.
 	offset := int64(in.Offset)
+	if wfs.isDirectAppend(in) {
+		// The kernel's idea of the end may be behind another mount's records.
+		offset = int64(entry.Attributes.FileSize)
+	}
 	buffered, err := fh.dirtyPages.AddPage(offset, data, fh.dirtyPages.writerPattern.IsSequentialMode(), tsNs)
 	if err != nil {
 		glog.Errorf("AddPage error: %v", err)
@@ -125,9 +129,9 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		fh.nonAppendWrite = true
 	}
 	// Only an append past all locally owned bytes needs the stored EOF guard.
-	if in.Offset > entry.Attributes.FileSize && wfs.isAppendWrite(in) {
-		if !fh.pendingAppend || in.Offset < fh.pendingAppendOffset {
-			fh.pendingAppendOffset = in.Offset
+	if offset > int64(entry.Attributes.FileSize) && wfs.isAppendWrite(in) {
+		if !fh.pendingAppend || uint64(offset) < fh.pendingAppendOffset {
+			fh.pendingAppendOffset = uint64(offset)
 		}
 		fh.pendingAppend = true
 	}

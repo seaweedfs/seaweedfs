@@ -1,0 +1,42 @@
+package mount
+
+import (
+	"syscall"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+)
+
+// An append that goes through the kernel's page cache loses what makes it one.
+// One write(2) can arrive as two WRITE requests, cut where a page ends, and a
+// record of another mount then lands in the middle. An attribute reply with a
+// new size can zero the end of the page the kernel is filling. With the
+// writeback cache the kernel places the record at the size it has of the file,
+// behind the records of other mounts, and sends whole pages later without
+// saying that they were appended.
+//
+// An open with O_APPEND therefore bypasses the page cache (FOPEN_DIRECT_IO):
+// each write(2) up to the request size arrives whole, at once and marked as an
+// append, and is placed at the end of the file here.
+//
+// The price is that such an open cannot be mapped with MAP_SHARED, and that the
+// kernel does not cache its reads. A mount that is the only writer of its files
+// (Option.WritebackCache) has none of these problems and keeps the page cache.
+
+// appendDirectIOFlag is FOPEN_DIRECT_IO for an open for appending.
+func (wfs *WFS) appendDirectIOFlag(flags uint32) uint32 {
+	if wfs.appendsBypassPageCache() && flags&syscall.O_APPEND != 0 && flags&o_ACCMODE != syscall.O_RDONLY {
+		return fuse.FOPEN_DIRECT_IO
+	}
+	return 0
+}
+
+func (wfs *WFS) appendsBypassPageCache() bool {
+	return wfs.option.AppendDirectIO && !wfs.option.WritebackCache && !wfs.option.IsMacOs
+}
+
+// isDirectAppend reports whether a write is a record as the application wrote
+// it, rather than pages of the kernel's cache.
+func (wfs *WFS) isDirectAppend(in *fuse.WriteIn) bool {
+	return wfs.appendsBypassPageCache() && in.WriteFlags&fuse.WRITE_CACHE == 0 &&
+		in.Flags&syscall.O_APPEND != 0 && wfs.fhMap.isAppendHandle(FileHandleId(in.Fh))
+}

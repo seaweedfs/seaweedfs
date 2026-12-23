@@ -101,6 +101,7 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 			}
 		}
 		out.Fh = uint64(openFh)
+		openFlags |= wfs.appendDirectIOFlag(in.Flags)
 		out.OpenFlags = openFlags
 		wfs.reportOpen(in.Flags, in.NodeId, fileHandle.GetEntry().GetEntry())
 

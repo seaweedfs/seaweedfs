@@ -349,6 +349,7 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		EnableDistributedLock:       option.distributedLock != nil && *option.distributedLock,
 		ConcurrentWriteMerge:        option.concurrentWriteMerge != nil && *option.concurrentWriteMerge,
 		WritebackCache:              option.writebackCache != nil && *option.writebackCache,
+		AppendDirectIO:              option.appendDirectIO == nil || *option.appendDirectIO,
 		NfsExport:                   option.nfsExport != nil && *option.nfsExport,
 		EagerFilerCreate:            p.eagerFilerCreate || (option.nfsExport != nil && *option.nfsExport && (option.writebackCache == nil || !*option.writebackCache)),
 		PosixDirNlink:               option.posixDirNlink != nil && *option.posixDirNlink,
