@@ -244,24 +244,32 @@ func TestPartitionPredicateMatchesDate(t *testing.T) {
 // not match a literal of the current type, and do not fail the run.
 func TestPartitionPredicateMatchesOlderSpec(t *testing.T) {
 	for _, tc := range []struct {
-		where     string
-		transform iceberg.Transform
-		actual    any
+		where       string
+		currentDate bool
+		transform   iceberg.Transform
+		actual      any
+		want        bool
 	}{
-		{"dt = 'us'", iceberg.IdentityTransform{}, iceberg.Date(20527)},
-		{"dt = '2026-03-15'", iceberg.MonthTransform{}, int32(674)},
-		{"dt = '2026-03-15'", iceberg.IdentityTransform{}, int64(20527)},
+		{"dt = 'us'", false, iceberg.IdentityTransform{}, iceberg.Date(20527), false},
+		{"dt = '2026-03-15'", false, iceberg.DayTransform{}, iceberg.Date(20527), false},
+		{"dt = '2026-03-15'", true, iceberg.MonthTransform{}, int32(674), false},
+		{"dt = '2026-03-15'", true, iceberg.IdentityTransform{}, int64(20527), false},
+		{"dt = '2026-03-15'", true, iceberg.IdentityTransform{}, "2026-03-15", false},
+		{"dt = 20527", true, iceberg.IdentityTransform{}, int32(20527), false},
+		{"dt = '2026-03-15'", true, iceberg.DayTransform{}, iceberg.Date(20527), true},
+		{"dt = '2026-03-15'", true, iceberg.DayTransform{}, int32(20527), true},
 	} {
-		t.Run(fmt.Sprintf("%s on %s %T", tc.where, tc.transform, tc.actual), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s on %s %T, current date %v", tc.where, tc.transform, tc.actual, tc.currentDate), func(t *testing.T) {
 			clause, err := parseWhereClause(tc.where)
 			if err != nil {
 				t.Fatalf("parseWhereClause: %v", err)
 			}
+			clause.Date = tc.currentDate
 			older := iceberg.NewPartitionSpecID(0, iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1000, Name: "dt", Transform: tc.transform})
 			predicate := &partitionPredicate{Clauses: []whereClause{clause}, SpecID: 1}
 			got, err := predicate.Matches(older, map[int]any{1000: tc.actual})
-			if got || err != nil {
-				t.Errorf("Matches = %v, %v, want false, nil", got, err)
+			if got != tc.want || err != nil {
+				t.Errorf("Matches = %v, %v, want %v, nil", got, err, tc.want)
 			}
 		})
 	}

@@ -23,6 +23,7 @@ var errInvalidWhereLiteral = errors.New("invalid where value")
 type whereClause struct {
 	Field    string
 	Literals []string
+	Date     bool
 }
 
 type partitionPredicate struct {
@@ -85,18 +86,20 @@ func parsePartitionPredicate(where string, meta table.Metadata) (*partitionPredi
 	return &partitionPredicate{Clauses: clauses, SpecID: currentSpec.ID()}, nil
 }
 
+// validateDateLiterals marks the clauses on date fields and checks their values.
 func validateDateLiterals(clauses []whereClause, partitionType *iceberg.StructType) error {
 	for _, field := range partitionType.FieldList {
 		if _, isDate := field.Type.(iceberg.DateType); !isDate {
 			continue
 		}
-		for _, clause := range clauses {
-			if clause.Field != field.Name {
+		for i := range clauses {
+			if clauses[i].Field != field.Name {
 				continue
 			}
-			for _, literal := range clause.Literals {
+			clauses[i].Date = true
+			for _, literal := range clauses[i].Literals {
 				if _, err := parseDateLiteral(literal); err != nil {
-					return fmt.Errorf("where field %q: %w", clause.Field, err)
+					return fmt.Errorf("where field %q: %w", field.Name, err)
 				}
 			}
 		}
@@ -249,6 +252,8 @@ func (p *partitionPredicate) Matches(spec iceberg.PartitionSpec, partition map[i
 		}
 	}
 
+	// An older spec may have used a field's name for another type.
+	olderSpec := spec.ID() != p.SpecID
 	for _, clause := range p.Clauses {
 		actual, ok := valuesByName[clause.Field]
 		if !ok {
@@ -256,11 +261,13 @@ func (p *partitionPredicate) Matches(spec iceberg.PartitionSpec, partition map[i
 			// evolution). Skip this entry rather than erroring.
 			return false, nil
 		}
+		if _, isDate := actual.(iceberg.Date); olderSpec && isDate != clause.Date {
+			return false, nil
+		}
 		matched := false
 		for _, literal := range clause.Literals {
 			ok, err := literalMatchesActual(literal, actual)
-			// An older spec may have used the field's name for another type.
-			if err != nil && spec.ID() == p.SpecID {
+			if err != nil && !olderSpec {
 				return false, fmt.Errorf("where field %q: %w", clause.Field, err)
 			}
 			if ok {
