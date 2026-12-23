@@ -663,15 +663,13 @@ func (c *commandFsMergeVolumes) markSourcesReadonly(grpcDialOption grpc.DialOpti
 	return nil
 }
 
-// refusesMerge: a named source is only read and has its moved needles
+// refusesMerge: a volume with a readonly replica is neither filled nor
+// emptied, except a named source. That is only read and has its moved needles
 // deleted, which a readonlyCanDelete mark, such as the one -apply leaves,
 // still allows, as long as every replica takes those deletes.
 func (c *commandFsMergeVolumes) refusesMerge(vid needle.VolumeId, namedSource bool) bool {
-	if !namedSource {
-		return c.volumes[vid].GetReadOnly()
-	}
 	for _, r := range c.replicas[vid] {
-		if r.readOnly && !r.canDelete {
+		if r.readOnly && (!namedSource || !r.canDelete) {
 			return true
 		}
 	}

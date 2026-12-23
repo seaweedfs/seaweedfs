@@ -716,6 +716,28 @@ func TestCreateMergePlan_ReadonlyCanDeleteSource(t *testing.T) {
 	}
 }
 
+// A volume with any readonly replica is not picked without being named, so
+// -apply never marks part of a source that a later run would skip.
+func TestCreateMergePlan_ReadonlyReplicaKeepsVolumeOut(t *testing.T) {
+	for _, sibling := range []*master_pb.VolumeInformationMessage{
+		{Id: 87, Size: 100, ReadOnly: true},
+		{Id: 87, Size: 100, ReadOnly: true, ReadOnlyCanDelete: true},
+	} {
+		c := newMergeCmd(250000, &master_pb.VolumeInformationMessage{Id: 87, Size: 100}, &master_pb.VolumeInformationMessage{Id: 83, Size: 200})
+		c.addReplica("", sibling)
+		plan, err := c.createMergePlan("*", nil, 0)
+		if err != nil {
+			t.Fatalf("sibling %v: %v", sibling, err)
+		}
+		if len(plan.targets) != 0 {
+			t.Fatalf("sibling %v: expected no plan, got %v", sibling, plan.targets)
+		}
+		if _, err = c.createMergePlan("*", []needle.VolumeId{87}, 83); err == nil || !strings.Contains(err.Error(), "volume 87 is readonly") {
+			t.Fatalf("sibling %v as target: expected readonly error, got %v", sibling, err)
+		}
+	}
+}
+
 type mergeMarkVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
 	fail     string
