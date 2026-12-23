@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -240,6 +241,34 @@ func TestPeerRenameOntoANameOpenedSinceMovesASourceOpenedMeanwhile(t *testing.T)
 	}
 	if got := targetFh.FullPath(); got != "/dir/file" {
 		t.Fatalf("the handle at the new name publishes at %q, want /dir/file", got)
+	}
+}
+
+// With the writeback cache, the handle opened by the old name meanwhile
+// publishes its change at the new name after close, though the handle there
+// keeps the name's inode.
+func TestPeerRenameOntoANameOpenedSincePublishesASourceOpenedMeanwhile(t *testing.T) {
+	wfs, fake, _ := newNoReplaceRename(t)
+	fake.mu.Lock()
+	moved := fake.entries["/checkpoints/a"]
+	delete(fake.entries, "/checkpoints/a")
+	moved.Name = "b"
+	fake.entries["/checkpoints/b"] = moved
+	fake.mu.Unlock()
+	openWritebackHandle(t, wfs, fake, "/checkpoints/b", 42)
+	opened := fake.stored("/checkpoints/b")
+	opened.Name = "a"
+	wfs.inodeToPath.Lookup("/checkpoints/a", time.Now().Unix(), false, false, 43, true)
+	sourceFh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, 43, opened, 0, 0)
+	sourceFh.RememberPath("/checkpoints/a")
+	sourceFh.writebackContentError = new(atomic.Bool)
+	rename := meta_cache.EntryInvalidation{Path: "/checkpoints/a", RenamedTo: "/checkpoints/b", Inode: 11, Crtime: 1, TsNs: 1500}
+	if !wfs.holdsFileAt(rename.RenamedTo, rename) || !wfs.dropVacatedName(rename, 0) {
+		t.Fatal("the vacated /checkpoints/a was not dropped")
+	}
+	changeAndClose(wfs, sourceFh)
+	if b := fake.stored("/checkpoints/b"); b.GetAttributes().GetFileMode() != 0o600 {
+		t.Fatalf("b at the filer after the deferred flush = %v, want mode 0600", b.GetAttributes())
 	}
 }
 

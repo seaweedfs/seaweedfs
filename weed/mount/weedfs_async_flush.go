@@ -75,7 +75,7 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 		// lock instead: a retry at the filer may still settle it.
 		if wfs.handleDeleted(fh) {
 			glog.V(3).Infof("completeAsyncFlush inode %d: file was unlinked, skipping metadata flush", fh.inode)
-		} else if savedInode, found := wfs.inodeToPath.GetInode(util.FullPath(fh.savedDir).Child(fh.savedName)); !fh.unpublishedCreate() && (!found || savedInode != fh.inode) {
+		} else if savedPath := util.FullPath(fh.savedDir).Child(fh.savedName); !fh.unpublishedCreate() && !wfs.savedPathOwned(fh, savedPath) {
 			// The saved path no longer maps to this inode — the file was
 			// renamed (or deleted and recreated). Flushing metadata under
 			// the old path would re-insert a stale entry into the meta
@@ -125,6 +125,25 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 
 	// Phase 3: Destroy the upload pipeline and free resources.
 	fh.ReleaseHandle()
+}
+
+// savedPathOwned reports whether a deferred flush may publish at the handle's
+// saved path: the path maps to its inode, or the handle followed a rename there
+// while its inode lost its name, as when another inode keeps the new name (see
+// dropVacatedName). The publication's condition on the handle's base then
+// tells the file there from another.
+func (wfs *WFS) savedPathOwned(fh *FileHandle, savedPath util.FullPath) bool {
+	if inode, found := wfs.inodeToPath.GetInode(savedPath); found && inode == fh.inode {
+		return true
+	}
+	fhActiveLock := wfs.fhLockTable.AcquireLock("savedPathOwned", fh.fh, util.SharedLock)
+	followed := fh.followedRename.to
+	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if followed != savedPath {
+		return false
+	}
+	_, status := wfs.inodeToPath.GetPath(fh.inode)
+	return status != fuse.OK
 }
 
 // isFilerUnreachable reports a filer call that failed without the filer
