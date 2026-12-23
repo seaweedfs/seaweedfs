@@ -5685,7 +5685,18 @@ impl VolumeServer for VolumeGrpcService {
             .read_file(remote_location, req.offset, req.size)
             .await
             .map_err(|e| {
-                Status::internal(format!("read from remote {:?}: {}", remote_location, e))
+                use crate::remote_storage::RemoteStorageError;
+                // The filer tells a missing and a replaced object by the code
+                // and the text. Mirrors Go's volumeRemoteReadError.
+                let code = match e {
+                    RemoteStorageError::ObjectNotFound(_) => tonic::Code::NotFound,
+                    RemoteStorageError::ObjectChanged(_) => tonic::Code::FailedPrecondition,
+                    _ => tonic::Code::Internal,
+                };
+                Status::new(
+                    code,
+                    format!("read from remote {:?}: {}", remote_location, e),
+                )
             })?;
         // The chunk is recorded with the requested size, so a short or long
         // read would cache silently corrupt content.

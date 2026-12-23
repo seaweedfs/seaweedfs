@@ -374,12 +374,16 @@ func (az *azureRemoteStorageClient) ReadFileWithConcurrency(loc *remote_pb.Remot
 			Offset: offset,
 			Count:  size,
 		},
-		BlockSize:   defaultBlockSize,
-		Concurrency: uint16(concurrency),
+		BlockSize:        defaultBlockSize,
+		Concurrency:      uint16(concurrency),
+		AccessConditions: ifMatch(loc),
 	})
 	if err != nil {
 		if bloberror.HasCode(err, bloberror.BlobNotFound) {
 			return nil, remote_storage.ErrRemoteObjectNotFound
+		}
+		if bloberror.HasCode(err, bloberror.ConditionNotMet) {
+			return nil, remote_storage.ErrRemoteObjectChanged
 		}
 		return nil, fmt.Errorf("failed to download file %s%s: %w", loc.Bucket, loc.Path, err)
 	}
@@ -401,14 +405,30 @@ func (az *azureRemoteStorageClient) ReadFileAsStream(ctx context.Context, loc *r
 			Offset: offset,
 			Count:  size,
 		},
+		AccessConditions: ifMatch(loc),
 	})
 	if err != nil {
 		if bloberror.HasCode(err, bloberror.BlobNotFound) {
 			return nil, remote_storage.ErrRemoteObjectNotFound
 		}
+		if bloberror.HasCode(err, bloberror.ConditionNotMet) {
+			return nil, remote_storage.ErrRemoteObjectChanged
+		}
 		return nil, fmt.Errorf("failed to open stream for %s%s: %v", loc.Bucket, loc.Path, err)
 	}
 	return downloadResponse.Body, nil
+}
+
+// ifMatch quotes the ETag for the header: a listing gives it without quotes.
+func ifMatch(loc *remote_pb.RemoteStorageLocation) *blob.AccessConditions {
+	if loc.IfMatchEtag == "" {
+		return nil
+	}
+	return &blob.AccessConditions{
+		ModifiedAccessConditions: &blob.ModifiedAccessConditions{
+			IfMatch: to.Ptr(azcore.ETag(`"` + strings.Trim(loc.IfMatchEtag, `"`) + `"`)),
+		},
+	}
 }
 
 func (az *azureRemoteStorageClient) WriteDirectory(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry) (err error) {
