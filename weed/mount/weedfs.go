@@ -1334,8 +1334,14 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		}
 	}
 	// The new name was opened here since the rename, once the filer or the
-	// cache had the file there, under the inode the name had. It keeps it.
-	handled = handled || wfs.holdsFileAt(invalidation.RenamedTo, invalidation)
+	// cache had the file there, under the inode the name had. It keeps it, and
+	// the vacated name no longer leads to the inode it had.
+	if !handled && invalidation.RenamedTo != "" && wfs.holdsFileAt(invalidation.RenamedTo, invalidation) {
+		handled = true
+		if inode, found := wfs.inodeToPath.GetInode(invalidation.Path); found && wfs.inodeToPath.RemovePathOf(inode, invalidation.Path) {
+			detached = true
+		}
+	}
 	if !handled && invalidation.RenamedTo != "" {
 		// Only the file this mount's own rename moved: a later file at the old
 		// name stays. A peer's rename names a file by a number another file

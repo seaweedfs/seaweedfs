@@ -198,6 +198,9 @@ func TestPeerRenameOntoANameOpenedSince(t *testing.T) {
 			if inode, _ := wfs.inodeToPath.GetInode("/dir/file"); !sourceOpen && inode != fh.inode {
 				t.Fatalf("/dir/file goes by inode %d, want the open one, %d", inode, fh.inode)
 			}
+			if inode, found := wfs.inodeToPath.GetInode("/dir/other"); found {
+				t.Fatalf("the vacated /dir/other still goes by inode %d", inode)
+			}
 		})
 	}
 }
