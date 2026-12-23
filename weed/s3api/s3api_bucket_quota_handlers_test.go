@@ -252,11 +252,13 @@ func TestPutBucketQuotaStoresNothingOnceAborted(t *testing.T) {
 	r.Header.Set(s3_constants.AmzAuthType, "SigV4")
 	r = r.WithContext(s3_constants.SetAccessKeyIdInContext(r.Context(), revokeKeyB))
 	s3a.iam.abortWhenRevoked(func(w http.ResponseWriter, r *http.Request) {
-		s3a.iam.revalidateBucketInFlight(bucket)
-		select {
-		case <-r.Context().Done():
-		case <-time.After(5 * time.Second):
-			t.Fatal("the denied request was not aborted")
+		filerImpl.beforeLookup = func(string) {
+			s3a.iam.revalidateBucketInFlight(bucket)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+				t.Error("a request denied during its lookup was not aborted")
+			}
 		}
 		s3a.PutBucketQuotaHandler(w, r)
 	}, s3a.iam.lookupByIdentityName("bob"), s3_constants.ACTION_PUT_BUCKET_QUOTA, s3a.iam.inFlightGeneration())(httptest.NewRecorder(), r)
