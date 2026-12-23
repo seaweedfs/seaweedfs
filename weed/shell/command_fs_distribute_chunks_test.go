@@ -451,6 +451,7 @@ func TestResolveEntryDataChunksCutsAShortenedManifest(t *testing.T) {
 // ── disk types ───────────────────────────────────────────────────────────────
 
 // ssd1 and ssd2 have ssd disks, hdd1 and hdd2 have hdd ones, and all has both.
+// hdd2 spells its disk type out.
 // Volume 1 is on the ssd of ssd1, volume 2 on hdd1, and volume 3 on the only nvme.
 // Volume 5 is on hdd1, with a replica on the ssd of ssd2, which owns its chunks.
 // Volume 6 is on the hdd of all.
@@ -465,7 +466,7 @@ func TestFsDistributeChunksPlansWithinTheDiskType(t *testing.T) {
 	nodes := []*master_pb.DataNodeInfo{
 		{Id: "all", DiskInfos: disks("", "ssd")},
 		{Id: "hdd1", DiskInfos: disks("")},
-		{Id: "hdd2", DiskInfos: disks("")},
+		{Id: "hdd2", DiskInfos: disks("hdd")},
 		{Id: "ssd1", DiskInfos: disks("ssd", "nvme")},
 		{Id: "ssd2", DiskInfos: disks("ssd")},
 	}

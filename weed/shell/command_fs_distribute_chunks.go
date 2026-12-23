@@ -155,11 +155,12 @@ func (c *commandFsDistributeChunks) Do(args []string, commandEnv *CommandEnv, wr
 		if !found {
 			return fmt.Errorf("volume %d not found in topology", vid)
 		}
-		if len(diskNodes[info.GetDiskType()]) < 2 {
+		diskType := string(types.ToDiskType(info.GetDiskType()))
+		if len(diskNodes[diskType]) < 2 {
 			stuck++
 			continue
 		}
-		diskChunks[info.GetDiskType()] = append(diskChunks[info.GetDiskType()], chunk)
+		diskChunks[diskType] = append(diskChunks[diskType], chunk)
 	}
 
 	fmt.Fprintf(writer, "\nFile: %s\n", path)
@@ -389,7 +390,10 @@ func collectVolumeTopology(commandEnv *CommandEnv) (
 			for _, dn := range rack.GetDataNodeInfos() {
 				nodeId := dn.GetId()
 				for diskType, disk := range dn.GetDiskInfos() {
-					diskNodes[diskType] = append(diskNodes[diskType], nodeId)
+					diskType = string(types.ToDiskType(diskType))
+					if !slices.Contains(diskNodes[diskType], nodeId) {
+						diskNodes[diskType] = append(diskNodes[diskType], nodeId)
+					}
 					for _, vol := range disk.GetVolumeInfos() {
 						volumeNodesList[vol.GetId()] = append(volumeNodesList[vol.GetId()], nodeId)
 						if _, exists := volumeInfoMap[vol.GetId()]; !exists {
