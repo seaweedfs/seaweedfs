@@ -25,13 +25,22 @@ func TestAttachRemoteDatFileKeepsACommittedVifEntry(t *testing.T) {
 	registerTestBackend(t, b)
 
 	dir := t.TempDir()
-	v, err := NewVolume(dir, dir, "", 86, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	ttl, err := needle.ReadTTL("5m")
+	require.NoError(t, err)
+	v, err := NewVolume(dir, dir, "", 86, NeedleMapInMemory, &super_block.ReplicaPlacement{}, ttl, 0, needle.GetCurrentVersion(), 0, 0)
 	require.NoError(t, err)
 	defer v.Close()
+	// Advance the last write past the timestamp saved at volume creation.
+	lastWrite := uint64(time.Now().Unix())
 	for i := 1; i <= 5; i++ {
-		_, _, _, err := v.writeNeedle2(newRandomNeedle(uint64(i)), true, false, false)
+		n := newRandomNeedle(uint64(i))
+		lastWrite++
+		n.LastModified = lastWrite
+		_, _, _, err := v.writeNeedle2(n, true, false, false)
 		require.NoError(t, err)
 	}
+	wantExpiry := lastWrite + ttl.ToSeconds()
+	require.NotEqual(t, wantExpiry, v.GetVolumeInfo().ExpireAtSec)
 	diskFile, ok := v.DataBackend.(*backend.DiskFile)
 	require.True(t, ok)
 	key, size, err := b.CopyFile(diskFile.File, nil, 0)
@@ -56,6 +65,8 @@ func TestAttachRemoteDatFileKeepsACommittedVifEntry(t *testing.T) {
 
 	onDisk, _, _, err := volume_info.MaybeLoadVolumeInfo(v.FileName(".vif"))
 	require.NoError(t, err)
+	require.Equal(t, wantExpiry, onDisk.ExpireAtSec)
+	require.Equal(t, wantExpiry, v.GetVolumeInfo().ExpireAtSec)
 	require.Len(t, onDisk.GetFiles(), 1)
 	require.Equal(t, key, onDisk.GetFiles()[0].Key)
 	require.Len(t, v.GetVolumeInfo().GetFiles(), 1, "the in-memory entry was rolled back while the .vif names the copy")

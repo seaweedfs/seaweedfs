@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -247,6 +248,26 @@ func tierUpVolumeOnDisk(t *testing.T, dir string, vid needle.VolumeId, b *tierTe
 	return key, localDat
 }
 
+func TestTierMoveDatFromRemote_LocalTTLVolumeDuringSave(t *testing.T) {
+	store := newTierTestStore(t, t.TempDir())
+	if err := store.AddVolume(1, "", storage.NeedleMapInMemory, "000", "5m", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatal(err)
+	}
+	v := store.GetVolume(1)
+	vs := &VolumeServer{store: store}
+
+	// Even the already-local check snapshots the expiry that SaveVolumeInfo writes.
+	done := make(chan error, 1)
+	go func() { done <- v.SaveVolumeInfo() }()
+	err := vs.VolumeTierMoveDatFromRemote(&volume_server_pb.VolumeTierMoveDatFromRemoteRequest{VolumeId: 1}, &fakeTierStream{})
+	if e := <-done; e != nil {
+		t.Fatal(e)
+	}
+	if err == nil || !strings.Contains(err.Error(), "already on local") {
+		t.Fatalf("expected already on local disk, got %v", err)
+	}
+}
+
 // TestTierMoveDatFromRemote_KeepRemote_LeavesReplicaLocal reproduces the
 // multi-replica tier-download data loss: when KeepRemoteDatFile=true (every
 // replica except the last), the replica must end up served from its local .dat
@@ -290,7 +311,14 @@ func TestTierMoveDatFromRemote_KeepRemote_LeavesReplicaLocal(t *testing.T) {
 		Collection:        "",
 		KeepRemoteDatFile: true,
 	}
-	if err := vs.VolumeTierMoveDatFromRemote(req, &fakeTierStream{}); err != nil {
+	// Only look up the pointer while the download replaces the metadata.
+	lookedUp := make(chan bool, 1)
+	go func() { lookedUp <- v.GetVolumeInfo() != nil }()
+	err = vs.VolumeTierMoveDatFromRemote(req, &fakeTierStream{})
+	if !<-lookedUp {
+		t.Fatal("missing volume info during download")
+	}
+	if err != nil {
 		t.Fatalf("VolumeTierMoveDatFromRemote: %v", err)
 	}
 
