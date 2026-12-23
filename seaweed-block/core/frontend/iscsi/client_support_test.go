@@ -104,7 +104,6 @@ func dialAndLoginOpts(t *testing.T, addr string, opts loginOptions) *testClient 
 		t.Fatalf("login resp did not grant transit")
 	}
 	c.tsih = resp.TSIH()
-	c.cmdSN++
 	c.statSN = resp.StatSN()
 	return c
 }
