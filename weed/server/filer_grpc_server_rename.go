@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // acquireRenamePathLocks holds both paths across commit and notification so a
@@ -638,6 +639,10 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	remoteEntry := entry.Remote
 	if copiedRemote != nil {
 		remoteEntry = copiedRemote
+	} else if !deferredCopy && remoteEntry.GetLastLocalSyncTsNs() > 0 && len(entry.GetChunks()) > 0 {
+		// no remote key holds the local copy until remote.sync uploads it to the new one
+		remoteEntry = proto.Clone(remoteEntry).(*filer_pb.RemoteEntry)
+		remoteEntry.LastLocalSyncTsNs = 0
 	}
 
 	// A file renamed over a file is written over the target with one store
