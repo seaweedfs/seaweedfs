@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -20,6 +22,10 @@ type ChunkedDirtyPages struct {
 	writeWaitGroup sync.WaitGroup
 	lastErrLock    sync.Mutex
 	lastErr        error
+	// lostRanges holds the ranges whose upload failed, sorted and merged. Their
+	// bytes are in no buffer and no chunk, so a read of them has to fail.
+	// Guarded by lastErrLock.
+	lostRanges     []lostRange
 	collection     string
 	replication    string
 	uploadPipeline *page_writer.UploadPipeline
@@ -102,11 +108,68 @@ func (pages *ChunkedDirtyPages) setLastError(err error) {
 	}
 }
 
+// lostRange is a range of file offsets, [start, stop).
+type lostRange struct {
+	start, stop int64
+}
+
+// maxLostRanges bounds the lost ranges a handle keeps apart. Past it they
+// become one range that spans them all, and the bytes between them.
+const maxLostRanges = 1024
+
+// addLostRange records that the bytes written to [start, stop) were dropped by
+// a failed upload. Discarded pages record nothing: a truncate or newer content
+// replaced them, so nothing is lost.
+func (pages *ChunkedDirtyPages) addLostRange(start, stop int64) {
+	pages.lastErrLock.Lock()
+	defer pages.lastErrLock.Unlock()
+	if pages.destroyed.Load() {
+		return
+	}
+	// Merge with the ranges it overlaps or touches.
+	first := sort.Search(len(pages.lostRanges), func(i int) bool { return pages.lostRanges[i].stop >= start })
+	last := first
+	for ; last < len(pages.lostRanges) && pages.lostRanges[last].start <= stop; last++ {
+		start = min(start, pages.lostRanges[last].start)
+		stop = max(stop, pages.lostRanges[last].stop)
+	}
+	pages.lostRanges = slices.Replace(pages.lostRanges, first, last, lostRange{start, stop})
+	if n := len(pages.lostRanges); n > maxLostRanges {
+		pages.lostRanges = []lostRange{{pages.lostRanges[0].start, pages.lostRanges[n-1].stop}}
+	}
+}
+
+// HasLostUploads reports whether a failed upload dropped written data.
+func (pages *ChunkedDirtyPages) HasLostUploads() bool {
+	pages.lastErrLock.Lock()
+	defer pages.lastErrLock.Unlock()
+	return len(pages.lostRanges) > 0
+}
+
+// lostDataError returns the error for a read of [start, stop) when the range
+// holds bytes a failed upload dropped, or nil.
+func (pages *ChunkedDirtyPages) lostDataError(start, stop int64) error {
+	pages.lastErrLock.Lock()
+	defer pages.lastErrLock.Unlock()
+	i := sort.Search(len(pages.lostRanges), func(i int) bool { return pages.lostRanges[i].stop > start })
+	if i == len(pages.lostRanges) || pages.lostRanges[i].start >= stop {
+		return nil
+	}
+	lost := pages.lostRanges[i]
+	return fmt.Errorf("%w: the upload of [%d,%d) failed: %w", page_writer.ErrDirtyDataUnreadable, lost.start, lost.stop, pages.lastErr)
+}
+
 func (pages *ChunkedDirtyPages) ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64, err error) {
 	if !pages.hasWrites {
 		return
 	}
-	return pages.uploadPipeline.MaybeReadDataAt(data, startOffset, tsNs)
+	if maxStop, err = pages.uploadPipeline.MaybeReadDataAt(data, startOffset, tsNs); err != nil {
+		return maxStop, err
+	}
+	// Checked after the buffers: a failed upload records its range before its
+	// chunk leaves them. A range written again meanwhile fails too; the handle
+	// cannot flush cleanly anyway.
+	return maxStop, pages.lostDataError(startOffset, startOffset+int64(len(data)))
 }
 
 func (pages *ChunkedDirtyPages) saveChunkedFileIntervalToStorage(reader io.Reader, offset int64, size int64, modifiedTsNs int64, cleanupFn func()) {
@@ -142,6 +205,8 @@ func (pages *ChunkedDirtyPages) saveChunkedFileIntervalToStorage(reader io.Reade
 	if err != nil {
 		glog.V(0).Infof("%v saveToStorage [%d,%d): %v", fileFullPath, offset, offset+size, err)
 		pages.setLastError(err)
+		// The pipeline drops the chunk once this returns, uploaded or not.
+		pages.addLostRange(offset, offset+size)
 		return
 	}
 	// Truncation or newer content replaced these pages while they uploaded.
@@ -172,6 +237,9 @@ func (pages *ChunkedDirtyPages) Destroy() {
 	pages.attachLock.Lock()
 	pages.destroyed.Store(true)
 	pages.attachLock.Unlock()
+	pages.lastErrLock.Lock()
+	pages.lostRanges = nil
+	pages.lastErrLock.Unlock()
 	pages.uploadPipeline.Shutdown()
 }
 

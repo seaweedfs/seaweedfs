@@ -898,26 +898,14 @@ func (s *Server) handleTableExists(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	bucketName := getBucketFromPrefix(r)
-	bucketARN := buildTableBucketARN(bucketName)
-
-	// Extract identity from context
 	identityName := s3_constants.GetIdentityNameFromContext(r)
-
-	getReq := &s3tables.GetTableRequest{
-		TableBucketARN: bucketARN,
-		Namespace:      namespace,
-		Name:           tableName,
-	}
-	var getResp s3tables.GetTableResponse
-
-	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(r.Context(), mgrClient, "GetTable", getReq, &getResp, identityName)
-	})
-
-	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
+	if _, err := s.getTable(r.Context(), getBucketFromPrefix(r), namespace, tableName, identityName); err != nil {
+		if isS3TablesNotFound(err) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		glog.V(1).Infof("Iceberg: TableExists error: %v", err)
+		writeManagerError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
