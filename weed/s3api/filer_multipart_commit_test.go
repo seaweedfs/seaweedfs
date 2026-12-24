@@ -444,6 +444,7 @@ func TestCompleteMultipartUploadChecksObjectSize(t *testing.T) {
 		code       s3err.ErrorCode
 	}{
 		{"matching", "11", s3err.ErrNone},
+		{"matching, with a leading zero", "011", s3err.ErrNone},
 		{"too large", "12", s3err.ErrInvalidRequest},
 		{"not a number", "eleven", s3err.ErrInvalidRequest},
 	} {
