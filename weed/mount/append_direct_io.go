@@ -45,7 +45,8 @@ func (wfs *WFS) isDirectAppend(in *fuse.WriteIn) bool {
 // by O_SYNC or O_DSYNC on its open or RWF_SYNC or RWF_DSYNC on the write
 // (Linux's O_SYNC holds the O_DSYNC bit). The kernel syncs such a write only
 // when it goes through the page cache, so Write syncs it before replying.
+// Every open of a CSI-encrypting mount is direct.
 func (wfs *WFS) isSyncDirectWrite(in *fuse.WriteIn) bool {
-	return wfs.appendsBypassPageCache() && in.Flags&syscall.O_SYNC != 0 &&
-		wfs.fhMap.isAppendHandle(FileHandleId(in.Fh))
+	return in.Flags&syscall.O_SYNC != 0 && (wfs.option.SSES3CSIWrite ||
+		wfs.appendsBypassPageCache() && wfs.fhMap.isAppendHandle(FileHandleId(in.Fh)))
 }

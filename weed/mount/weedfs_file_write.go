@@ -46,8 +46,17 @@ func (wfs *WFS) isAppendWrite(in *fuse.WriteIn) bool {
  * @param fi file information
  */
 func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (written uint32, code fuse.Status) {
+	fh := wfs.GetHandle(FileHandleId(in.Fh))
+	if fh != nil && wfs.isSyncDirectWrite(in) {
+		// After the handle's lock is released: the flush takes it.
+		defer func() {
+			if code == fuse.OK {
+				code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+			}
+		}()
+	}
+
 	if wfs.option.SSES3CSIWrite {
-		fh := wfs.GetHandle(FileHandleId(in.Fh))
 		if fh == nil {
 			return 0, fuse.EBADF
 		}
@@ -64,21 +73,11 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		return 0, fuse.Status(syscall.ENOSPC)
 	}
 
-	fh := wfs.GetHandle(FileHandleId(in.Fh))
 	if fh == nil {
 		return 0, fuse.ENOENT
 	}
 
 	fh.dirtyPages.writerPattern.MonitorWriteAt(int64(in.Offset), int(in.Size))
-
-	if wfs.isSyncDirectWrite(in) {
-		// After the handle's lock is released: the flush takes it.
-		defer func() {
-			if code == fuse.OK {
-				code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
-			}
-		}()
-	}
 
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
