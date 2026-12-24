@@ -1,6 +1,8 @@
 package consumer
 
 import (
+	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -393,5 +395,22 @@ func TestGroupCoordinator_EvictExpiredMembersLocked_ZeroSessionTimeout(t *testin
 	}
 	if _, exists := group.Members[pristine.ID]; !exists {
 		t.Errorf("pristine member should remain in group")
+	}
+}
+
+func TestGroupCoordinator_ListGroupsSorted(t *testing.T) {
+	gc := NewGroupCoordinator()
+	defer gc.Close()
+
+	for i := 0; i < 200; i++ {
+		gc.GetOrCreateGroup(fmt.Sprintf("group-%x", i*7919))
+	}
+
+	groups := gc.ListGroups()
+	if len(groups) != 200 {
+		t.Fatalf("ListGroups returned %d groups, want 200", len(groups))
+	}
+	if !sort.StringsAreSorted(groups) {
+		t.Fatalf("ListGroups is not sorted: %v", groups[:10])
 	}
 }

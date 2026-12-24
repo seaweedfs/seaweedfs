@@ -162,9 +162,7 @@ func (h *Handler) debugKnownGroups() []string {
 		return nil
 	}
 
-	groupIDs := h.groupCoordinator.ListGroups()
-	sort.Strings(groupIDs)
-	return groupIDs
+	return h.groupCoordinator.ListGroups()
 }
 
 func ageMillis(now, then time.Time) int64 {
