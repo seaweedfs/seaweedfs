@@ -628,14 +628,7 @@ func storesRequestObjectTags(r *http.Request) bool {
 	if r.Header.Get("X-Amz-Copy-Source") != "" {
 		return r.Header.Get(s3_constants.AmzObjectTaggingDirective) == "REPLACE"
 	}
-	if query.Has("partNumber") || query.Has("uploadId") {
-		return false
-	}
-	// An explicit directory-marker PUT stores no tags.
-	if strings.HasSuffix(r.URL.Path, "/") && r.ContentLength <= 1024 {
-		return false
-	}
-	return true
+	return !query.Has("partNumber") && !query.Has("uploadId")
 }
 
 // isDigits reports whether s is non-empty and all ASCII digits, matching the
