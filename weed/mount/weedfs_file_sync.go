@@ -198,7 +198,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		}
 		// Ordinary metadata-only changes still need the normal filer commit.
 		lock := wfs.fhLockTable.AcquireLock("sseMetadata", fh.fh, util.SharedLock)
-		dirty := fh.dirtyMetadata
+		dirty := fh.dirtyMetadata.Load()
 		wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 		if !dirty {
 			return fuse.OK
@@ -216,7 +216,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	// defer the expensive data upload + metadata flush to a background goroutine.
 	// This allows the calling process (e.g., rsync) to proceed to the next file immediately.
 	// POSIX does not require close() to wait for delayed I/O to complete.
-	if allowAsync && wfs.option.WritebackCache && fh.dirtyMetadata {
+	if allowAsync && wfs.option.WritebackCache && fh.dirtyMetadata.Load() {
 		if wfs.IsOverQuotaWithUncommitted() {
 			return fuse.Status(syscall.ENOSPC)
 		}
@@ -253,7 +253,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		}
 	}
 
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		return fuse.OK
 	}
 
@@ -287,9 +287,11 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 			glog.V(1).Infof("%v fh %d flush: %v", fileFullPath, fh.fh, err)
 			return nameLost
 		}
+		lock := wfs.fhLockTable.AcquireLock("doFlush", fh.fh, util.SharedLock)
 		if fh.dirtyContent {
 			publication.retire(err)
 		}
+		wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 		glog.Errorf("%v fh %d flush: %v", fileFullPath, fh.fh, err)
 		return flushErrorToFuseStatus(err)
 	}
@@ -488,7 +490,7 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	// flush queued behind another one finds its changes already published.
 	// Sending the entry again would rewrite the stored copy for nothing, and
 	// a rename moving the file at that moment fails on that write.
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		return nil
 	}
 	// A cut stored over quota stores no write that came after it: that is
@@ -681,7 +683,7 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	if err == nil && fh.pageWrites.Load() == publication.writes {
 		fh.pendingAppend = false
 		fh.pendingAttrs = 0
-		fh.dirtyMetadata = false
+		fh.dirtyMetadata.Store(false)
 		fh.dirtyContent = false
 	}
 

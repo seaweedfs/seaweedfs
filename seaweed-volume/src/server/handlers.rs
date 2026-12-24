@@ -3230,6 +3230,16 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
 
     let mode = query.mode.as_deref().unwrap_or("");
     let resized = match mode {
+        // One side makes no box to fit or fill: the other is left free, and
+        // scales with it.
+        _ if width == 0 || height == 0 => {
+            let free = |side: u32| if side == 0 { u32::MAX } else { side };
+            img.resize(
+                free(width),
+                free(height),
+                image::imageops::FilterType::Lanczos3,
+            )
+        }
         "fit" => img.resize(width, height, image::imageops::FilterType::Lanczos3),
         "fill" => img.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3),
         _ => {
@@ -6385,6 +6395,35 @@ fn parse_content_disposition_filename(value: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn test_resize_image_by_one_side_keeps_the_ratio() {
+        let mut src = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(200, 100)
+            .write_to(&mut src, image::ImageFormat::Png)
+            .unwrap();
+        for (width, height, want) in [
+            (Some(50), None, (50, 25)),
+            (None, Some(50), (100, 50)),
+            (Some(300), None, (200, 100)),
+        ] {
+            for mode in [None, Some("fit"), Some("fill")] {
+                let query = ReadQueryParams {
+                    width,
+                    height,
+                    mode: mode.map(str::to_string),
+                    ..Default::default()
+                };
+                let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+                let img = image::load_from_memory(&resized).unwrap();
+                assert_eq!(
+                    (img.width(), img.height()),
+                    want,
+                    "width={width:?} height={height:?} mode={mode:?}"
+                );
+            }
+        }
+    }
 
     /// A replica that reads the forward and never answers. Each request's
     /// first line is sent on the returned channel.

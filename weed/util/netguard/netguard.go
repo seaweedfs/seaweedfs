@@ -42,7 +42,8 @@ var blockedIMDSHosts = map[string]struct{}{
 
 // IsMetadataHost reports whether host names a cloud instance metadata service.
 func IsMetadataHost(host string) bool {
-	_, ok := blockedIMDSHosts[strings.ToLower(host)]
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	_, ok := blockedIMDSHosts[host]
 	return ok
 }
 

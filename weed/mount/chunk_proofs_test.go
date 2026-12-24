@@ -260,7 +260,7 @@ func openDirtyFile(t *testing.T, wfs *WFS, cluster *proofCluster, stored ...*fil
 	if _, err := fh.dirtyPages.AddPage(offset, data, true, time.Now().UnixNano()); err != nil {
 		t.Fatalf("AddPage: %v", err)
 	}
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	return fh
 }
 

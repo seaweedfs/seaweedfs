@@ -17,43 +17,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-func TestRecentWritesAreKeptForAWhile(t *testing.T) {
-	now := time.Unix(1000, 0)
-	r := newRecentWrites()
-	r.now, r.turned = func() time.Time { return now }, now
-	r.note("a")
-	now = now.Add(recentWritesKept - time.Second)
-	r.note("b")
-	now = now.Add(2 * time.Second)
-	r.note("c")
-	if !r.has("a") || !r.has("b") || !r.has("c") || r.has("d") {
-		t.Fatal("a write of a moment ago is forgotten, or one never made is there")
-	}
-	now = now.Add(recentWritesKept - 3*time.Second)
-	if !r.has("b") {
-		t.Fatalf("b is forgotten before %v", recentWritesKept)
-	}
-	now = now.Add(3 * recentWritesKept)
-	for _, key := range []string{"a", "b", "c"} {
-		if r.has(key) {
-			t.Fatalf("%s is still there", key)
-		}
-	}
-	r.note("d")
-	if r.has("c") || !r.has("d") {
-		t.Fatal("the turn after a quiet time")
-	}
-	if len(r.current) != 1 || len(r.previous) != 0 {
-		t.Fatalf("%d and %d writes held", len(r.current), len(r.previous))
-	}
-
-	var none *recentWrites
-	none.note("a")
-	if none.has("a") {
-		t.Fatal("a store without replicas notes writes")
-	}
-}
-
 // newRedisStore is a store on a redis-server of its own.
 func newRedisStore(t *testing.T) *UniversalRedis3Store {
 	t.Helper()
@@ -90,7 +53,7 @@ func newRedisStore(t *testing.T) *UniversalRedis3Store {
 func TestReplicaDoesNotAnswerForRecentWrites(t *testing.T) {
 	store := newRedisStore(t)
 	replica := newRedisStore(t)
-	store.replicaClient, store.recent = replica.Client, newRecentWrites()
+	store.replicaClient, store.recent = replica.Client, filer.NewRecentWrites()
 
 	ctx := context.Background()
 	entry := func(path util.FullPath, mime string) *filer.Entry {
@@ -102,7 +65,7 @@ func TestReplicaDoesNotAnswerForRecentWrites(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	forget := func() { store.recent = newRecentWrites() }
+	forget := func() { store.recent = filer.NewRecentWrites() }
 	// find says what a lookup that may ask the replica finds, and whether it
 	// claims to have read the primary only.
 	find := func(path util.FullPath) (mime string, primary bool) {
@@ -139,7 +102,7 @@ func TestReplicaDoesNotAnswerForRecentWrites(t *testing.T) {
 	if mime, primary := find("/drive/a"); mime != "new" || !primary {
 		t.Fatalf("a lookup after the write found %s, primary %v", mime, primary)
 	}
-	store.recent = newRecentWrites()
+	store.recent = filer.NewRecentWrites()
 	if err := store.UpdateEntry(ctx, entry("/drive/a", "updated")); err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +118,7 @@ func TestReplicaDoesNotAnswerForRecentWrites(t *testing.T) {
 
 	// A peer's write is known once its event is.
 	peer := *store
-	peer.recent = newRecentWrites()
+	peer.recent = filer.NewRecentWrites()
 	insert(&peer, "/drive/peer", "new")
 	if mime, _ := find("/drive/peer"); mime != "old" {
 		t.Fatalf("found %s: the test's replica is not behind", mime)
@@ -184,7 +147,7 @@ func TestReplicaDoesNotAnswerForRecentWrites(t *testing.T) {
 	if err := store.Client.Set(ctx, "/drive/expired", mustEncode(t, expiredNow(expired)), 0).Err(); err != nil {
 		t.Fatal(err)
 	}
-	store.recent = newRecentWrites()
+	store.recent = filer.NewRecentWrites()
 	if !store.deleteExpiredEntry(ctx, "/drive/expired") {
 		t.Fatal("the expired entry was not deleted")
 	}
@@ -247,22 +210,21 @@ func TestWriteDuringAReplicaRead(t *testing.T) {
 	}
 	write(store, "old")
 	write(replica, "old")
-	store.recent = newRecentWrites()
+	store.recent = filer.NewRecentWrites()
 	store.replicaClient = writeOnRead{replica.Client, func() { write(store, mime) }}
 
 	mime = "first"
 	if found, err := store.FindEntry(filer.WithReplicaRead(ctx), "/drive/a"); err != nil || found.Mime != mime {
 		t.Fatalf("found %+v, %v", found, err)
 	}
-	store.recent = newRecentWrites()
+	store.recent = filer.NewRecentWrites()
 	mime = "second"
+	var listed []string
 	if _, err := store.ListDirectoryEntries(filer.WithReplicaRead(ctx), "/drive", "", true, 10, func(e *filer.Entry) (bool, error) {
-		if e.Mime != mime {
-			t.Errorf("listed %s", e.Mime)
-		}
+		listed = append(listed, e.Mime)
 		return true, nil
-	}); err != nil {
-		t.Fatal(err)
+	}); err != nil || !slices.Equal(listed, []string{mime}) {
+		t.Fatalf("listed %v, %v", listed, err)
 	}
 }
 
@@ -276,7 +238,7 @@ func TestListingOffAReplicaWithoutTheMaster(t *testing.T) {
 	}
 	gone := redis.NewClient(&redis.Options{Network: "unix", Addr: filepath.Join(t.TempDir(), "gone"), MaxRetries: -1})
 	t.Cleanup(func() { gone.Close() })
-	store := &UniversalRedis3Store{Client: gone, replicaClient: replica.Client, recent: newRecentWrites()}
+	store := &UniversalRedis3Store{Client: gone, replicaClient: replica.Client, recent: filer.NewRecentWrites()}
 	list := func(ctx context.Context) ([]string, error) {
 		var names []string
 		_, err := store.ListDirectoryEntries(ctx, "/drive", "", true, 10, func(e *filer.Entry) (bool, error) {

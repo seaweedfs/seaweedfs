@@ -228,7 +228,7 @@ func TestFlushMergeAfterFoldLeavesThePeersRewrite(t *testing.T) {
 	t.Cleanup(func() { fh.dirtyPages.Destroy() })
 	fh.baseEntry.Store(observed)
 	fh.RememberPath(util.FullPath("/dir/file"))
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 
 	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
 	require.NotZero(t, fake.assigns.Load(), "the flush folded and stored a manifest")
@@ -309,7 +309,7 @@ func testFlushRetryAfterLostAnswer(t *testing.T, failLookups int32) {
 	fh.baseEntry.Store(observed)
 	fh.noteTruncate(0)
 	fh.RememberPath(util.FullPath("/dir/file"))
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 
 	fake.failLookups.Store(failLookups)
 	if failLookups > 0 {
@@ -391,7 +391,7 @@ func testFlushAfterLostAnswerTakesItsOwnTruncate(t *testing.T, n int, filerFolds
 	t.Cleanup(func() { fh.dirtyPages.Destroy() })
 	fh.baseEntry.Store(observed)
 	fh.RememberPath(util.FullPath("/dir/file"))
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	if foldsFull {
 		oldSleep := metadataFlushSleep
 		metadataFlushSleep = func(context.Context, time.Duration) {}
@@ -471,7 +471,7 @@ func TestFailedFlushesKeepBoundedFolds(t *testing.T) {
 	t.Cleanup(func() { fh.dirtyPages.Destroy() })
 	fh.baseEntry.Store(observed)
 	fh.RememberPath(util.FullPath("/dir/file"))
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 
 	oldSleep := metadataFlushSleep
 	metadataFlushSleep = func(context.Context, time.Duration) {}
@@ -547,7 +547,7 @@ func TestFlushMergeInstallsTheEntryTheFilerStored(t *testing.T) {
 	t.Cleanup(func() { fh.dirtyPages.Destroy() })
 	fh.baseEntry.Store(observed)
 	fh.RememberPath(util.FullPath("/dir/file"))
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 
 	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
 
@@ -600,7 +600,7 @@ func TestFlushInstallsTheChunksTheFilerFolded(t *testing.T) {
 	t.Cleanup(func() { fh.dirtyPages.Destroy() })
 	fh.baseEntry.Store(observed)
 	fh.RememberPath(util.FullPath("/dir/file"))
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 
 	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
 

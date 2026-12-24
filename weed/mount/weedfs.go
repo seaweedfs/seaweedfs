@@ -265,7 +265,7 @@ type WFS struct {
 	dirRenameOnce  sync.Once
 	dirRenameLocks *util.LockTable[util.FullPath]
 
-	// openMtimeCache maps inode -> [mtime_sec, mtime_ns] from the last Open.
+	// openMtimeCache maps inode -> [mtime_ns, contentHash] from the last Open.
 	// Used to decide whether to set FOPEN_KEEP_CACHE on subsequent opens.
 	// Bounded to openMtimeCacheMaxSize entries; when full a random entry is
 	// evicted. This trades a small amount of cache-miss overhead for
@@ -913,7 +913,7 @@ func (wfs *WFS) isLocalOnlyEntry(entry *filer.Entry) bool {
 		return false
 	}
 	inode := entry.Attr.Inode
-	if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound && fh.dirtyMetadata {
+	if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound && fh.dirtyMetadata.Load() {
 		return true
 	}
 	wfs.pendingAsyncFlushMu.Lock()
@@ -1151,7 +1151,7 @@ func (wfs *WFS) lookupEntry(ctx context.Context, fullpath util.FullPath) (*filer
 			hasDirtyHandle := false
 			hasPendingFlush := false
 			if inodeFound {
-				if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound && fh.dirtyMetadata {
+				if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound && fh.dirtyMetadata.Load() {
 					hasDirtyHandle = true
 				}
 				wfs.pendingAsyncFlushMu.Lock()
@@ -1708,7 +1708,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			fh.deleteEpoch++
 			wfs.dropNameLease(fh)
 		}
-		if !fh.dirtyMetadata {
+		if !fh.dirtyMetadata.Load() {
 			fh.dirtyPages.Destroy()
 			fh.dirtyPages = newPageWriter(fh, wfs.option.ChunkSizeLimit)
 		}
@@ -1755,7 +1755,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		}
 		return
 	}
-	if fh.dirtyMetadata && base != nil {
+	if fh.dirtyMetadata.Load() && base != nil {
 		if sameContentFile(candidate, base) && fh.mergePeerContent(candidate, base) {
 			fh.adoptPeerBase(proto.Clone(candidate).(*filer_pb.Entry))
 			fh.advanceEntryVersion(candidateTsNs, 0)

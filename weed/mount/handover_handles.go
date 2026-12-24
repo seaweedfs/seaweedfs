@@ -81,7 +81,7 @@ func (fh *FileHandle) handoverBlocker() string {
 		// Never published again; its dirty flags cross as they are.
 	case fh.unpublishedCreate():
 		return fmt.Sprintf("%s: unpublished create", name)
-	case fh.dirtyMetadata || fh.dirtyContent || fh.pendingAppend:
+	case fh.dirtyMetadata.Load() || fh.dirtyContent || fh.pendingAppend:
 		return fmt.Sprintf("%s: unflushed changes", name)
 	}
 	if m := fh.sinceBase.Load(); m != nil && m.base == fh.baseEntry.Load() {
@@ -176,7 +176,7 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 			NameTaken:           fh.nameTaken,
 			LinkRefresh:         fh.linkRefresh,
 			ContentType:         fh.contentType,
-			DirtyMetadata:       fh.dirtyMetadata,
+			DirtyMetadata:       fh.dirtyMetadata.Load(),
 			DirtyContent:        fh.dirtyContent,
 			PendingAppend:       fh.pendingAppend,
 			PendingAppendOffset: fh.pendingAppendOffset,
@@ -339,7 +339,8 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	fh.nameTaken = rec.NameTaken
 	fh.linkRefresh = rec.LinkRefresh
 	fh.contentType = rec.ContentType
-	fh.dirtyMetadata, fh.dirtyContent = rec.DirtyMetadata, rec.DirtyContent
+	fh.dirtyMetadata.Store(rec.DirtyMetadata)
+	fh.dirtyContent = rec.DirtyContent
 	fh.pendingAppend, fh.pendingAppendOffset = rec.PendingAppend, rec.PendingAppendOffset
 	// Only a positive word keeps the append path: a record without it does
 	// not say which writes were appends.

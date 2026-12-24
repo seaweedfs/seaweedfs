@@ -480,7 +480,7 @@ func TestMergeParquetFilesEqualityDeleteAddedColumn(t *testing.T) {
 	eqGroups := func(keys ...parquet.Value) []equalityDeleteGroup {
 		set := make(map[string]int64, len(keys))
 		for _, k := range keys {
-			set[buildEqualityKey(parquet.Row{k}, []int{0})] = 2 // committed after the data files (sequence number 1)
+			set[buildEqualityKey(parquet.Row{k}, []int{0}, []iceberg.Type{iceberg.PrimitiveTypes.String})] = 2 // committed after the data files (sequence number 1)
 		}
 		return []equalityDeleteGroup{{FieldIDs: []int{3}, Keys: set, Scope: deleteScope{global: true}}}
 	}

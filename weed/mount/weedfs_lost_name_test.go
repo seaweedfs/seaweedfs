@@ -203,8 +203,8 @@ func TestTruncateOfANameTheFilerGaveAway(t *testing.T) {
 				}
 				<-delivered
 				if open {
-					if size := fh.GetEntry().GetEntry().Attributes.FileSize; size != 100 || fh.dirtyMetadata {
-						t.Fatalf("the handle shows %d bytes, unstored changes %v; want the file's 100 and none", size, fh.dirtyMetadata)
+					if size := fh.GetEntry().GetEntry().Attributes.FileSize; size != 100 || fh.dirtyMetadata.Load() {
+						t.Fatalf("the handle shows %d bytes, unstored changes %v; want the file's 100 and none", size, fh.dirtyMetadata.Load())
 					}
 					if code := r.wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
 						t.Fatalf("flush on close: %v", code)
@@ -261,8 +261,8 @@ func TestPeerRenameBetweenATruncateAndItsFlush(t *testing.T) {
 		unlock()
 		<-done
 		wantStored(t, r.fake, "final", 1, 0)
-		if fh.dirtyMetadata != written {
-			t.Fatalf("%q came after the cut, and the handle has something to store: %v", change, fh.dirtyMetadata)
+		if fh.dirtyMetadata.Load() != written {
+			t.Fatalf("%q came after the cut, and the handle has something to store: %v", change, fh.dirtyMetadata.Load())
 		}
 		if name := fh.GetEntry().GetEntry().Name; name != "final" {
 			t.Fatalf("the handle's entry goes by %s", name)
@@ -278,7 +278,8 @@ func TestPeerRenameBetweenATruncateAndItsFlush(t *testing.T) {
 
 	r := newLostNameRun(t)
 	fh := r.wfs.GetHandle(r.open(1, os.O_WRONLY, fuse.OK))
-	fh.dirtyMetadata, fh.isDeleted = true, true
+	fh.dirtyMetadata.Store(true)
+	fh.isDeleted = true
 	if code := r.wfs.doFlush(withFlushName(context.Background(), "/tmp", nil), fh, 1000, 20, false, 0); code != nameLost {
 		t.Fatalf("flush to the name of a removed file: %v", code)
 	}
@@ -306,7 +307,7 @@ func TestPeerUnlinkBetweenATruncateAndItsFlush(t *testing.T) {
 	deliverPeerDelete(t, r.wfs, event)
 	unlock()
 	<-done
-	if fh.dirtyMetadata {
+	if fh.dirtyMetadata.Load() {
 		t.Error("the handle still has the truncate to store")
 	}
 	r.wfs.inodeToPath.InvalidateChildrenCache("/")
@@ -338,8 +339,8 @@ func TestTruncateOfALostNameTheFilerCannotLookUp(t *testing.T) {
 		}
 	})
 	r.truncate(1, 0, staleHandle)
-	if lookups != 2 || fh.dirtyMetadata {
-		t.Fatalf("%d lookups of the name, and unstored changes: %v; want 2 and none", lookups, fh.dirtyMetadata)
+	if lookups != 2 || fh.dirtyMetadata.Load() {
+		t.Fatalf("%d lookups of the name, and unstored changes: %v; want 2 and none", lookups, fh.dirtyMetadata.Load())
 	}
 	wantStored(t, r.fake, "final", 1, 1)
 }
@@ -356,7 +357,7 @@ func TestTruncateOfALostNameWhoseAnswerWasLost(t *testing.T) {
 		return status.Error(codes.Unavailable, "the answer was lost")
 	}
 	r.truncate(1, 0, fuse.EIO)
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle dropped a cut the filer may have stored")
 	}
 
@@ -371,7 +372,7 @@ func TestTruncateOfALostNameWhoseAnswerWasLost(t *testing.T) {
 		r.rename("tmp", "final", 77)
 	}
 	r.truncate(1, 0, fuse.EIO)
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle dropped a cut the filer may have stored before the rename")
 	}
 	wantStored(t, r.fake, "final", 0, 0)
@@ -383,7 +384,7 @@ func writeUnstored(fh *FileHandle) {
 		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 		e.Attributes.FileSize = 200
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 }
 
 // What a handle still has to store is not lost with the truncate: it goes to
@@ -413,7 +414,7 @@ func TestTruncateOfALostNameKeepsAnUnstoredWrite(t *testing.T) {
 		}
 	}
 	r.truncate(1, 0, fuse.EIO)
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle has nothing left to store")
 	}
 }
@@ -449,8 +450,8 @@ func TestFlushOfANameAPeerTook(t *testing.T) {
 				}
 				<-delivered
 				if tc.stored != "" {
-					if size := fh.GetEntry().GetEntry().Attributes.FileSize; size != 200 || fh.dirtyMetadata {
-						t.Fatalf("the handle shows %d bytes, unstored changes %v; want 200 and none", size, fh.dirtyMetadata)
+					if size := fh.GetEntry().GetEntry().Attributes.FileSize; size != 200 || fh.dirtyMetadata.Load() {
+						t.Fatalf("the handle shows %d bytes, unstored changes %v; want 200 and none", size, fh.dirtyMetadata.Load())
 					}
 					wantStored(t, r.fake, tc.stored, 2, 0)
 				}
@@ -520,7 +521,7 @@ func TestFlushFollowsTheFileBackToANameTakenBefore(t *testing.T) {
 	if name := fh.FullPath(); name != "/tmp" {
 		t.Fatalf("the handle is at %s, want /tmp", name)
 	}
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	on := r.renameOnFiler("tmp", "last", 77)
 	time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, on) })
 	if code := flush(); code != fuse.OK || r.fake.stored("last") == nil {
@@ -584,7 +585,7 @@ func TestFlushFollowsARenameHeardOfLate(t *testing.T) {
 	}
 	wantStored(t, r.fake, "final", 2, 0)
 	wantStored(t, r.fake, "tmp", 1, 0)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	on := r.renameOnFiler("final", "last", 77)
 	time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, on) })
 	if code := flush(); code != fuse.OK || r.fake.stored("last") == nil {
@@ -664,7 +665,7 @@ func TestFlushThatHasNoEventToWaitFor(t *testing.T) {
 				if took := time.Since(start); tc.waits != (took > atOnce) || took > 3*lostNameWait {
 					t.Fatalf("fsync took %v", took)
 				}
-				if !fh.dirtyMetadata {
+				if !fh.dirtyMetadata.Load() {
 					t.Fatal("the handle has nothing left to store")
 				}
 			}

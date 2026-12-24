@@ -326,7 +326,7 @@ func appendAndFlush(t *testing.T, wfs *WFS, fh *FileHandle, key uint64) fuse.Sta
 		e.Chunks = append(e.Chunks, linkHandleChunk(key, int64(len(e.Chunks))*100))
 		e.Attributes.FileSize = uint64(len(e.Chunks)) * 100
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	return wfs.doFlush(context.Background(), fh, 1000, 20, false, 0)
 }
 
@@ -745,8 +745,8 @@ func TestLinkLeavesAClosedFileItsQueuedFlush(t *testing.T) {
 			}
 			select {
 			case item := <-wfs.asyncFlushCh:
-				if item.fh != fh || !fh.dirtyMetadata {
-					t.Fatalf("queued handle %d, dirty %v, want %d with its writes", item.fh.fh, item.fh.dirtyMetadata, fh.fh)
+				if item.fh != fh || !fh.dirtyMetadata.Load() {
+					t.Fatalf("queued handle %d, dirty %v, want %d with its writes", item.fh.fh, item.fh.dirtyMetadata.Load(), fh.fh)
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("the flush the close was promised is not queued")
@@ -853,7 +853,8 @@ func TestLinkReplyHasTheSizeOfTheOpenHandle(t *testing.T) {
 			wfs, fake, fh, inode := openLinkTestFile(t)
 			if tc.change != nil {
 				fh.UpdateEntry(tc.change)
-				fh.dirtyMetadata, fh.pendingAttrs = true, tc.pending
+				fh.dirtyMetadata.Store(true)
+				fh.pendingAttrs = tc.pending
 			}
 			if tc.peer != nil {
 				entry := fake.stored("tmp")
@@ -890,7 +891,7 @@ func TestUnlinkedAliasKeepsOpenHandlePublishing(t *testing.T) {
 					e.Chunks = append(e.Chunks, linkHandleChunk(9, 100))
 					e.Attributes.FileSize = 200
 				})
-				fh.dirtyMetadata = true
+				fh.dirtyMetadata.Store(true)
 			}
 			unlinkInRoot(t, wfs, "tmp")
 			if fh.isDeleted {
@@ -953,7 +954,7 @@ func TestFlushResolvedBeforeAliasUnlinkReachesSurvivor(t *testing.T) {
 		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 		e.Attributes.FileSize = 200
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	if err := wfs.flushMetadataToFiler(context.Background(), fh, "/", "tmp", 1000, 20, nil); err != nil {
 		t.Fatalf("flush resolved before the unlink: %v", err)
 	}
@@ -972,7 +973,7 @@ func TestFlushWaitingThroughAliasUnlinkReachesSurvivor(t *testing.T) {
 		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 		e.Attributes.FileSize = 200
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	table := wfs.metadataPublicationTable()
 	held := table.AcquireLock("test", "/tmp", util.SharedLock)
 	done := make(chan error, 1)
@@ -1000,7 +1001,7 @@ func TestFlushWhoseNameKeepsChangingRetries(t *testing.T) {
 		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 		e.Attributes.FileSize = 200
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	table := wfs.metadataPublicationTable()
 	current := util.FullPath("/tmp")
 	held := table.AcquireLock("test", current, util.SharedLock)
@@ -1065,7 +1066,7 @@ func TestCloseDuringAliasUnlinkPublishes(t *testing.T) {
 				e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 				e.Attributes.FileSize = 200
 			})
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			unlinked := make(chan struct{})
 			go func() {
 				defer close(unlinked)
@@ -1127,7 +1128,7 @@ func TestRenameOverAliasKeepsOpenHandlePublishing(t *testing.T) {
 						e.Chunks = append(e.Chunks, linkHandleChunk(9, 100))
 						e.Attributes.FileSize = 200
 					})
-					fh.dirtyMetadata = true
+					fh.dirtyMetadata.Store(true)
 					chunks = 3
 				}
 				renameNewOver(t, wfs, fake, name)
@@ -1394,7 +1395,7 @@ func TestUnlinkedAliasPublishesQueuedClose(t *testing.T) {
 		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 		e.Attributes.FileSize = 200
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	queueClose(wfs, fh)
 	unlinkInRoot(t, wfs, "tmp")
 	wantStored(t, fake, "final", 2, 1)
@@ -1419,7 +1420,7 @@ func TestLinkWaitsForQueuedClose(t *testing.T) {
 		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 		e.Attributes.FileSize = 200
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	queueClose(wfs, fh)
 	linkInRoot(t, wfs, inode, "final")
 	wantStored(t, fake, "tmp", 2, 2)
@@ -1566,7 +1567,7 @@ func TestFailedUnlinkPublishesQueuedClose(t *testing.T) {
 		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 		e.Attributes.FileSize = 200
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	queueClose(wfs, fh)
 	header := &fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
 	if code := wfs.Unlink(make(chan struct{}), header, "tmp"); code == fuse.OK {
@@ -1587,7 +1588,7 @@ func TestCloseDuringFailedUnlinkPublishes(t *testing.T) {
 		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 		e.Attributes.FileSize = 200
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	unlinked := make(chan fuse.Status, 1)
 	go func() {
 		header := &fuse.InHeader{NodeId: 1, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
@@ -1625,7 +1626,7 @@ func TestQueuedCloseDuringUnlinkStaysUnlinked(t *testing.T) {
 		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 		e.Attributes.FileSize = 200
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	fh.asyncFlushPending.Store(true)
 	wfs.pendingAsyncFlush = map[uint64]chan struct{}{}
 	wfs.asyncFlushCh = make(chan *asyncFlushItem, 1)

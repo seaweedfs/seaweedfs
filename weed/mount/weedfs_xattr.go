@@ -182,7 +182,7 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	if fh != nil {
 		fh.pendingAttrs |= pendingXattr
 		fh.attrChanges++
-		fh.dirtyMetadata = true
+		fh.dirtyMetadata.Store(true)
 		return fuse.OK
 	}
 	// A directory removed while open: an entry with a name and no handle was
@@ -292,7 +292,7 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 	if fh != nil {
 		fh.pendingAttrs |= pendingXattr
 		fh.attrChanges++
-		fh.dirtyMetadata = true
+		fh.dirtyMetadata.Store(true)
 		return fuse.OK
 	}
 	// A directory removed while open: an entry with a name and no handle was

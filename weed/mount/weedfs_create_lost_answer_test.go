@@ -157,7 +157,7 @@ func requirePublished(t *testing.T, wfs *WFS, fake *lostCreateFiler, fh *FileHan
 	if base := fh.baseEntry.Load(); base == nil || base.Attributes.FileSize != size {
 		t.Fatalf("handle base %v, want the published entry", base)
 	}
-	if fh.dirtyMetadata {
+	if fh.dirtyMetadata.Load() {
 		t.Fatal("the handle is still dirty")
 	}
 	local, _, err := wfs.metaCache.FindEntry(context.Background(), util.FullPath("/file"))
@@ -254,7 +254,7 @@ func TestCreateWhoseAnswerWasLostInAnEarlierFlushSucceeds(t *testing.T) {
 				})
 			}
 			size := fh.GetEntry().GetEntry().Attributes.FileSize
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 
 			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
 				t.Fatalf("second flush = %v, want OK: the first flush stored the create", code)
@@ -321,7 +321,7 @@ func TestCreateWhoseAnswerWasLostAmongFailedFlushesSucceeds(t *testing.T) {
 						e.Chunks = chunks
 						e.Attributes.FileSize = filer.TotalSize(chunks)
 					})
-					fh.dirtyMetadata = true
+					fh.dirtyMetadata.Store(true)
 				}
 				if flush == tc.storedBy {
 					fake.lose.Store(1)
@@ -332,7 +332,7 @@ func TestCreateWhoseAnswerWasLostAmongFailedFlushesSucceeds(t *testing.T) {
 				}
 			}
 			fake.stalled.Store(false)
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 
 			code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
 			if tc.refused {
@@ -521,7 +521,7 @@ func testCreateWhoseAnswerWasLostPastTheFoldCap(t *testing.T, moved bool) {
 		t.Fatal("the stored send is not among those kept without chunks")
 	}
 	fake.put(stored)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 
 	code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
 	if moved {

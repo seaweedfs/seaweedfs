@@ -60,13 +60,13 @@ func TestTruncateWithOpenHandleIsStored(t *testing.T) {
 			defer fake.mu.Unlock()
 			if !tc.stored {
 				require.Equal(t, uint64(768), fake.entry.Attributes.FileSize)
-				require.True(t, fh.dirtyMetadata, "the size is left for the handle's flush")
+				require.True(t, fh.dirtyMetadata.Load(), "the size is left for the handle's flush")
 				return
 			}
 			require.Equal(t, tc.size, fake.entry.Attributes.FileSize)
 			require.Len(t, fake.entry.Chunks, tc.wantChunks)
 			require.Equal(t, tc.size, filer.FileSize(fake.entry))
-			require.False(t, fh.dirtyMetadata)
+			require.False(t, fh.dirtyMetadata.Load())
 		})
 	}
 }

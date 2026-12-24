@@ -24,6 +24,10 @@ func Resized(ext string, read io.ReadSeeker, width, height int, mode string) (re
 		bounds := srcImage.Bounds()
 		var dstImage *image.NRGBA
 		if bounds.Dx() > width && width != 0 || bounds.Dy() > height && height != 0 {
+			if width == 0 || height == 0 {
+				// one side makes no box to fit or fill, and Resize scales the other
+				mode = ""
+			}
 			switch mode {
 			case "fit":
 				dstImage = imaging.Fit(srcImage, width, height, imaging.Lanczos)

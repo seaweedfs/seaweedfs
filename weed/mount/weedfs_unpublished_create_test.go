@@ -27,7 +27,7 @@ func openUnpublishedCreate(t *testing.T, wfs *WFS, path util.FullPath, data []by
 		Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Inode: inode, Crtime: 1, Mtime: 1},
 	}, 0, 0)
 	fh.RememberPath(path)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	fh.baseEntry.Store(nil)
 	if len(data) > 0 {
 		if _, err := fh.dirtyPages.AddPage(0, data, true, time.Now().UnixNano()); err != nil {
@@ -171,7 +171,7 @@ func peerRenameOntoOpenFile(t *testing.T, held, renamed *filer_pb.FuseAttributes
 	}
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, target, &filer_pb.Entry{Name: "file", Attributes: held, HardLinkId: link}, 0, 0)
 	fh.RememberPath("/dir/file")
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{
 		Directory: "/dir",
 		TsNs:      1500,
@@ -340,7 +340,7 @@ func TestPeerRenameOntoPublishedFileMarksItDeleted(t *testing.T) {
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200, Inode: inode},
 	}, 0, 0)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), false, false, 0, true)
 
 	applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{

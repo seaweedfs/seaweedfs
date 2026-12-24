@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -34,6 +35,7 @@ type VolumeServer struct {
 	inflightDownloadDataTimeout   time.Duration
 	uploadIntakesLock             sync.Mutex
 	uploadIntakes                 map[needle.VolumeId]*uploadIntake
+	uploadPace                    *uploadPace // nil without a concurrentUploadLimit
 	hasSlowRead                   bool
 	readBufferSizeMB              int
 
@@ -161,6 +163,10 @@ func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
 		whiteList:                     whiteList,
 		AllowUntrustedRemoteEndpoints: allowUntrustedRemoteEndpoints,
 	}
+	if concurrentUploadLimit > 0 {
+		vs.uploadPace = &uploadPace{}
+	}
+	topology.MarkSilentReplicas(concurrentUploadLimit > 0)
 	if maxParallelVacuumCommits > 0 {
 		vs.vacuumCommitSlots = make(chan struct{}, maxParallelVacuumCommits)
 	}

@@ -54,7 +54,7 @@ func masterAssertPeerMergeOutcome(t *testing.T, periodic, merge bool) {
 			t.Cleanup(fh.dirtyPages.Destroy)
 			fh.RememberPath("/dir/file")
 			fh.baseEntry.Store(base)
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			code := fuse.OK
 			if periodic {
 				if err := w.flushFileMetadata(fh); err != nil {

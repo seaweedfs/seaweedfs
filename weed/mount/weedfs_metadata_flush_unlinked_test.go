@@ -21,7 +21,7 @@ func TestPeriodicFlushSkipsUnlinkedHandle(t *testing.T) {
 		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 		e.Attributes.FileSize = 200
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	if err := wfs.flushFileMetadata(fh); err != nil {
 		t.Fatalf("periodic flush: %v", err)
 	}

@@ -157,7 +157,7 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		fh.contentType = http.DetectContentType(data)
 	}
 
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	fh.dirtyContent = true
 
 	// Invalidate the mtime cache so the next Open will not set FOPEN_KEEP_CACHE.

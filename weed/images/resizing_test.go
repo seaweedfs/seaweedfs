@@ -2,6 +2,9 @@ package images
 
 import (
 	"bytes"
+	"fmt"
+	"image"
+	"image/png"
 	"os"
 	"testing"
 
@@ -21,4 +24,30 @@ func TestResizing(t *testing.T) {
 
 	os.Remove("resized1.png")
 
+}
+
+// A width or a height alone scales the other side with it, whatever the mode.
+func TestResizedByOneSide(t *testing.T) {
+	var src bytes.Buffer
+	if err := png.Encode(&src, image.NewNRGBA(image.Rect(0, 0, 200, 100))); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ width, height, wantWidth, wantHeight int }{
+		{50, 0, 50, 25},
+		{0, 50, 100, 50},
+		{300, 0, 200, 100},
+	} {
+		for _, mode := range []string{"", "fit", "fill"} {
+			t.Run(fmt.Sprintf("width=%d,height=%d,mode=%s", tc.width, tc.height, mode), func(t *testing.T) {
+				resized, w, h := Resized(".png", bytes.NewReader(src.Bytes()), tc.width, tc.height, mode)
+				config, err := png.DecodeConfig(resized)
+				if err != nil {
+					t.Fatalf("not an image: %v", err)
+				}
+				if config.Width != tc.wantWidth || config.Height != tc.wantHeight || w != config.Width || h != config.Height {
+					t.Errorf("got a %dx%d image, reported as %dx%d, want %dx%d", config.Width, config.Height, w, h, tc.wantWidth, tc.wantHeight)
+				}
+			})
+		}
+	}
 }

@@ -48,7 +48,7 @@ func TestFallocateWithinFile(t *testing.T) {
 	if got := fh.GetEntry().GetEntry().GetAttributes().GetFileSize(); got != 10 {
 		t.Fatalf("file size: got %d, want 10", got)
 	}
-	if fh.dirtyMetadata {
+	if fh.dirtyMetadata.Load() {
 		t.Fatal("Fallocate inside the file marked the handle dirty")
 	}
 }
@@ -63,7 +63,7 @@ func TestFallocateGrowsFile(t *testing.T) {
 	if got := fh.GetEntry().GetEntry().GetAttributes().GetFileSize(); got != 8192 {
 		t.Fatalf("file size: got %d, want 8192", got)
 	}
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("Fallocate past the end did not mark the handle dirty")
 	}
 }

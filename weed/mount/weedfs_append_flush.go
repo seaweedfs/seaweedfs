@@ -334,7 +334,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 		// handle stays dirty so that the next flush, with or without writes
 		// since, gets there.
 		fh.appendUnsettled = true
-		fh.dirtyMetadata = true
+		fh.dirtyMetadata.Store(true)
 		fh.pendingAttrs = pending
 		if err == nil {
 			err = lookupErr
@@ -403,7 +403,7 @@ func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending u
 		}
 	})
 	fh.pendingAttrs = pending
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 }
 
 // settleAppend reads the stored entry for a handle whose last append's outcome

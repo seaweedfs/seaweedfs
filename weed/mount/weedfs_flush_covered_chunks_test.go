@@ -66,7 +66,7 @@ func TestFlushSendsUnpublishedCoveredChunks(t *testing.T) {
 			fh := newFileHandle(wfs, 1, 42, live)
 			t.Cleanup(func() { fh.dirtyPages.Destroy() })
 			fh.baseEntry.Store(observed)
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			fh.RememberPath(util.FullPath("/dir/file"))
 			if name == "close" {
 				if code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {

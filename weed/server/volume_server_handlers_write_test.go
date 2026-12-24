@@ -202,7 +202,7 @@ func TestDeleteHandlerCancelsAnUploadStillComingIn(t *testing.T) {
 			vs.DeleteHandler(resp, httptest.NewRequest(http.MethodDelete, "/"+tc.delete+"?type=replicate", nil))
 			require.Equal(t, http.StatusNotFound, resp.Code)
 			if tc.noBudget {
-				vs.releaseUploadSlot(10)
+				vs.releaseUploadSlot(10, 10)
 			}
 			close(body.release)
 
@@ -638,36 +638,7 @@ func TestPostHandlerForwardsAContentMd5TheReplicaAccepts(t *testing.T) {
 // the connection on, still brings the 503 back. A replica that fails the
 // forward otherwise still makes it a 500.
 func TestPostHandlerAnswers503WhenAReplicaRefusesItsForward(t *testing.T) {
-	vid := needle.VolumeId(849300203)
-	allocate := func(vs *VolumeServer) {
-		vs.store = newTraversalTestStore(t.TempDir())
-		t.Cleanup(vs.store.Close)
-		_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: uint32(vid), Replication: "001", Version: uint32(needle.GetCurrentVersion())})
-		require.NoError(t, err)
-		vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
-		vs.fileSizeLimitBytes = 1 << 20
-	}
 	const replicaLimit = 1 << 20
-	replicaVs := newUploadLimitVolumeServer(replicaLimit, 0, 5*time.Second)
-	allocate(replicaVs)
-	var failReplica atomic.Bool
-	replica := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if failReplica.Load() {
-			writeJsonError(w, r, http.StatusInternalServerError, errors.New("replica disk failed"))
-			return
-		}
-		replicaVs.handleUploadRequest(w, r)
-	}))
-
-	primary := &master_pb.Location{}
-	vs := newProxyTestVolumeServer(t, vid.String(), []*master_pb.Location{primary, {Url: strings.TrimPrefix(replica.URL, "http://")}}, nil)
-	allocate(vs)
-	primary.Url = util.JoinHostPort(vs.store.Ip, vs.store.Port)
-
-	stored := func(s *storage.Store, fid *needle.FileId) bool {
-		_, err := s.ReadVolumeNeedle(vid, &needle.Needle{Id: fid.Key, Cookie: fid.Cookie}, nil, nil)
-		return err == nil
-	}
 	const large = uploadRejectCloseThreshold + 1
 	for i, tc := range []struct {
 		name       string
@@ -684,6 +655,38 @@ func TestPostHandlerAnswers503WhenAReplicaRefusesItsForward(t *testing.T) {
 		{name: "replica fails the write", size: 16, fail: true, code: http.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Each case has its own replica: a primary remembers one that refused
+			// a forward.
+			vid := needle.VolumeId(849300230 + i)
+			allocate := func(vs *VolumeServer) {
+				vs.store = newTraversalTestStore(t.TempDir())
+				t.Cleanup(vs.store.Close)
+				_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: uint32(vid), Replication: "001", Version: uint32(needle.GetCurrentVersion())})
+				require.NoError(t, err)
+				vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+				vs.fileSizeLimitBytes = 1 << 20
+			}
+			replicaVs := newUploadLimitVolumeServer(replicaLimit, 0, 5*time.Second)
+			allocate(replicaVs)
+			var failReplica atomic.Bool
+			replica := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if failReplica.Load() {
+					writeJsonError(w, r, http.StatusInternalServerError, errors.New("replica disk failed"))
+					return
+				}
+				replicaVs.handleUploadRequest(w, r)
+			}))
+
+			primary := &master_pb.Location{}
+			vs := newProxyTestVolumeServer(t, vid.String(), []*master_pb.Location{primary, {Url: strings.TrimPrefix(replica.URL, "http://")}}, nil)
+			allocate(vs)
+			primary.Url = util.JoinHostPort(vs.store.Ip, vs.store.Port)
+
+			stored := func(s *storage.Store, fid *needle.FileId) bool {
+				_, err := s.ReadVolumeNeedle(vid, &needle.Needle{Id: fid.Key, Cookie: fid.Cookie}, nil, nil)
+				return err == nil
+			}
+
 			atomic.StoreInt64(&replicaVs.inFlightUploadDataSize, tc.inFlight)
 			failReplica.Store(tc.fail)
 			fid := needle.NewFileId(vid, uint64(i+1), 0x1234)

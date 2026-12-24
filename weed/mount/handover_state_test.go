@@ -118,7 +118,8 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	fhU, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, fx.unlinked, testEntry("tmp", fx.unlinked), 222, 6, false)
 	fhU.RememberPath("/a/tmp")
 	fhU.isDeleted, fhU.deleteEpoch = true, 1
-	fhU.dirtyMetadata, fhU.dirtyContent = true, true
+	fhU.dirtyMetadata.Store(true)
+	fhU.dirtyContent = true
 	fhU.pendingAppend, fhU.pendingAppendOffset = true, 9
 	state, _ := wfs.writebackContentErrors.Load(fx.unlinked)
 	state.(*atomic.Bool).Store(true)
@@ -239,7 +240,7 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 		if got.savedDir != want.savedDir || got.savedName != want.savedName || got.contentType != want.contentType ||
 			got.isDeleted != want.isDeleted || got.deleteEpoch != want.deleteEpoch || got.isRenamed.Load() != want.isRenamed.Load() ||
 			got.nameTaken != want.nameTaken || !bytes.Equal(got.linkRefresh, want.linkRefresh) ||
-			got.dirtyMetadata != want.dirtyMetadata || got.dirtyContent != want.dirtyContent ||
+			got.dirtyMetadata.Load() != want.dirtyMetadata.Load() || got.dirtyContent != want.dirtyContent ||
 			got.pendingAppend != want.pendingAppend || got.pendingAppendOffset != want.pendingAppendOffset ||
 			got.nonAppendWrite != want.nonAppendWrite {
 			t.Fatalf("inode %d: flags differ:\n got %+v\nwant %+v", inode, got, want)
@@ -409,12 +410,12 @@ func TestHandoverExportRefusals(t *testing.T) {
 			return func() { fh.dirtyPages.Destroy() }
 		}, "dirty pages or uploads"},
 		{"dirty metadata", func(t *testing.T, wfs *WFS) func() {
-			open(wfs, "/meta").dirtyMetadata = true
+			open(wfs, "/meta").dirtyMetadata.Store(true)
 			return func() {}
 		}, "unflushed changes"},
 		{"unpublished create", func(t *testing.T, wfs *WFS) func() {
 			fh := open(wfs, "/created")
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			fh.baseEntry.Store(nil)
 			return func() {}
 		}, "unpublished create"},
@@ -655,7 +656,8 @@ func TestHandoverExportCarriesUnlinkedDirtyHandle(t *testing.T) {
 	wfs := newHandoverWFS(t)
 	inode := wfs.inodeToPath.Lookup("/u", time.Now().Unix(), false, false, 0, true)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, testEntry("u", inode), 1, 1, false)
-	fh.isDeleted, fh.dirtyMetadata = true, true
+	fh.isDeleted = true
+	fh.dirtyMetadata.Store(true)
 	exportToBytes(t, wfs)
 }
 

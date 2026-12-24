@@ -57,7 +57,7 @@ type FileHandle struct {
 	pendingAttrs          uint32
 	attrChanges           uint64 // attribute changes made through the handle
 	writebackContentError *atomic.Bool
-	dirtyMetadata         bool
+	dirtyMetadata         atomic.Bool // also read without the handle lock by cache rebuilds, lookup and rename
 	dirtyContent          bool
 	dirtyPages            *PageWriter
 	sseStage              *sseCSIStage
@@ -264,7 +264,7 @@ func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 func (fh *FileHandle) installAckedEntry(entry *filer_pb.Entry, versionTsNs int64, signature int32) {
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("installAckedEntry", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-	if versionTsNs == 0 || fh.dirtyMetadata || fh.hasDirtySSEStage() || fh.isDeleted || fh.nameless() || entry == fh.GetEntry().GetEntry() {
+	if versionTsNs == 0 || fh.dirtyMetadata.Load() || fh.hasDirtySSEStage() || fh.isDeleted || fh.nameless() || entry == fh.GetEntry().GetEntry() {
 		return
 	}
 	// Refuse only what is provably older. Two known, differing filer
@@ -640,7 +640,7 @@ func (fh *FileHandle) setAuthoritativeBase(base *filer_pb.Entry) {
 // handle yet.
 func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool) {
 	fh.sseCreate = nil
-	fh.dirtyMetadata = deferred
+	fh.dirtyMetadata.Store(deferred)
 	if deferred {
 		// A local placeholder, not an acknowledged filer base.
 		fh.baseEntry.Store(nil)
@@ -729,7 +729,7 @@ func (fh *FileHandle) nameless() bool {
 // of the file, so an event at its name from another mount is about another
 // file. The caller holds the handle's lock.
 func (fh *FileHandle) unpublishedCreate() bool {
-	return fh.dirtyMetadata && fh.baseEntry.Load() == nil
+	return fh.dirtyMetadata.Load() && fh.baseEntry.Load() == nil
 }
 
 // advanceEntryVersion raises the entry version, never regresses it, and
@@ -756,7 +756,7 @@ func (fh *FileHandle) advanceEntryVersion(tsNs int64, signature int32) {
 func (fh *FileHandle) ResetDirtyPages() {
 	fh.dirtyPages.Destroy()
 	fh.dirtyPages = newPageWriter(fh, fh.wfs.option.ChunkSizeLimit)
-	fh.dirtyMetadata = false
+	fh.dirtyMetadata.Store(false)
 	fh.dirtyContent = false
 	fh.pendingAppend = false
 	fh.pendingAttrs = 0
