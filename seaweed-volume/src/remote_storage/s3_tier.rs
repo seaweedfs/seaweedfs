@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -168,6 +169,62 @@ pub enum TierError {
     /// The progress callback asked to stop.
     #[error("{0}")]
     Aborted(String),
+}
+
+/// Runs one transfer part once a permit is free. A part that gets its permit
+/// after another part failed skips its work, as Go's s3manager stops handing
+/// out chunks after the first error.
+fn spawn_part<T, F>(
+    semaphore: Arc<Semaphore>,
+    failed: Arc<AtomicBool>,
+    part: F,
+) -> tokio::task::JoinHandle<Result<Option<T>, TierError>>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, TierError>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let _permit = semaphore
+            .acquire()
+            .await
+            .map_err(|e| TierError::Io(format!("semaphore error: {}", e)))?;
+        if failed.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let result = part.await;
+        if result.is_err() {
+            failed.store(true, Ordering::Relaxed);
+        }
+        result.map(Some)
+    })
+}
+
+/// Waits for every part before returning the first failure, so no part still
+/// touches the file once the caller cleans up or a retry starts.
+async fn join_parts<T>(
+    handles: Vec<tokio::task::JoinHandle<Result<Option<T>, TierError>>>,
+    failed: &AtomicBool,
+    what: &str,
+) -> Result<Vec<T>, TierError> {
+    let mut parts = Vec::with_capacity(handles.len());
+    let mut first_err = None;
+    for handle in handles {
+        match handle
+            .await
+            .unwrap_or_else(|e| Err(TierError::Io(format!("{} task panicked: {}", what, e))))
+        {
+            Ok(Some(part)) => parts.push(part),
+            Ok(None) => {}
+            Err(e) => {
+                failed.store(true, Ordering::Relaxed);
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(parts),
+    }
 }
 
 // Not-found rules as in remote_storage/s3.rs: HEAD by the raw 404 status,
@@ -338,10 +395,10 @@ impl S3TierBackend {
         let bucket = &self.bucket;
         let file_path_owned = file_path.to_string();
         let progress = Arc::new(std::sync::Mutex::new((0u64, progress_fn)));
+        let failed = Arc::new(AtomicBool::new(false));
 
         let mut handles = Vec::with_capacity(parts_plan.len());
         for (pn, off, size) in parts_plan {
-            let sem = semaphore.clone();
             let client = client.clone();
             let bucket = bucket.clone();
             let key = key.clone();
@@ -349,12 +406,7 @@ impl S3TierBackend {
             let fp = file_path_owned.clone();
             let progress = progress.clone();
 
-            handles.push(tokio::spawn(async move {
-                let _permit = sem
-                    .acquire()
-                    .await
-                    .map_err(|e| TierError::Io(format!("semaphore error: {}", e)))?;
-
+            handles.push(spawn_part(semaphore.clone(), failed.clone(), async move {
                 // Read this part's data from the file at the correct offset
                 let mut file = tokio::fs::File::open(&fp)
                     .await
@@ -415,14 +467,7 @@ impl S3TierBackend {
         }
 
         let finish = async {
-            // Collect results, preserving part order
-            let mut completed_parts = Vec::with_capacity(handles.len());
-            for handle in handles {
-                let part = handle
-                    .await
-                    .map_err(|e| TierError::Io(format!("upload task panicked: {}", e)))??;
-                completed_parts.push(part);
-            }
+            let completed_parts = join_parts(handles, &failed, "upload").await?;
 
             // Complete multipart upload
             let completed_upload = CompletedMultipartUpload::builder()
@@ -538,22 +583,17 @@ impl S3TierBackend {
         let dest_path_owned = dest_path.to_string();
         let key_owned = key.to_string();
         let progress = Arc::new(std::sync::Mutex::new((0u64, progress_fn)));
+        let failed = Arc::new(AtomicBool::new(false));
 
         let mut handles = Vec::with_capacity(parts_plan.len());
         for (off, size) in parts_plan {
-            let sem = semaphore.clone();
             let client = client.clone();
             let bucket = bucket.clone();
             let key = key_owned.clone();
             let dp = dest_path_owned.clone();
             let progress = progress.clone();
 
-            handles.push(tokio::spawn(async move {
-                let _permit = sem
-                    .acquire()
-                    .await
-                    .map_err(|e| TierError::Io(format!("semaphore error: {}", e)))?;
-
+            handles.push(spawn_part(semaphore.clone(), failed.clone(), async move {
                 let end = off + size - 1;
                 let range = format!("bytes={}-{}", off, end);
 
@@ -610,12 +650,7 @@ impl S3TierBackend {
             }));
         }
 
-        // Wait for all download tasks
-        for handle in handles {
-            handle
-                .await
-                .map_err(|e| TierError::Io(format!("download task panicked: {}", e)))??;
-        }
+        join_parts(handles, &failed, "download").await?;
 
         // fsync the file so its content is durable before the caller trims the .vif
         // and deletes the remote object (matches Go's DownloadFile f.Sync()).
@@ -1035,6 +1070,99 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TierError::Io(_)), "{err:?}");
+    }
+
+    const SECOND_PART: u64 = 64 * 1024 * 1024;
+
+    /// A two-part object whose first range GET is refused at once and whose
+    /// second answers after `late`.
+    #[derive(Debug, Clone)]
+    struct FirstPartRefused {
+        late: Duration,
+    }
+
+    impl HttpConnector for FirstPartRefused {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let late = self.late;
+            let head = request.method() == "HEAD";
+            let first = request
+                .headers()
+                .get("range")
+                .is_some_and(|r| r.starts_with("bytes=0-"));
+            HttpConnectorFuture::new(async move {
+                let response = if head {
+                    let mut r =
+                        HttpResponse::new(StatusCode::try_from(200).unwrap(), SdkBody::empty());
+                    r.headers_mut()
+                        .insert("Content-Length", (SECOND_PART + 8).to_string());
+                    r
+                } else if first {
+                    HttpResponse::new(StatusCode::try_from(403).unwrap(), SdkBody::empty())
+                } else {
+                    tokio::time::sleep(late).await;
+                    let mut r = HttpResponse::new(
+                        StatusCode::try_from(206).unwrap(),
+                        SdkBody::from(vec![0xAB; 8]),
+                    );
+                    r.headers_mut().insert("Content-Length", "8");
+                    r
+                };
+                Ok(response)
+            })
+        }
+    }
+
+    impl HttpClient for FirstPartRefused {
+        fn http_connector(
+            &self,
+            _settings: &HttpConnectorSettings,
+            _components: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn download_failure_waits_for_the_other_parts() {
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("AKIATEST", "secret", None, None, "test"))
+            .endpoint_url("http://127.0.0.1:1")
+            .force_path_style(true)
+            .http_client(FirstPartRefused {
+                late: Duration::from_millis(300),
+            })
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+            .build();
+        let backend = S3TierBackend {
+            client: Client::from_conf(config),
+            bucket: "bucket".to_string(),
+            storage_class: "STANDARD".to_string(),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("1.dat");
+        let err = backend
+            .download_file(dest.to_str().unwrap(), "key", |_, _| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TierError::Io(_)), "{err:?}");
+
+        // What a retry's download starts from: a fresh file at the same path.
+        std::fs::remove_file(&dest).unwrap();
+        std::fs::File::create(&dest)
+            .unwrap()
+            .set_len(SECOND_PART + 8)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut tail = [0u8; 8];
+        let mut file = std::fs::File::open(&dest).unwrap();
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(SECOND_PART)).unwrap();
+        std::io::Read::read_exact(&mut file, &mut tail).unwrap();
+        assert_eq!(
+            tail, [0u8; 8],
+            "a part of the failed download wrote after it returned"
+        );
     }
 
     #[tokio::test]
