@@ -62,7 +62,7 @@ func (store *RedisCluster3Store) initialize(addresses []string, username string,
 		replicaOptions := *options
 		replicaOptions.ReadOnly, replicaOptions.RouteByLatency = readOnly, routeByLatency
 		store.replicaClient = redis.NewClusterClient(&replicaOptions)
-		store.recent = newRecentWrites()
+		store.recent = filer.NewRecentWrites()
 	}
 	store.redsync = redsync.New(goredis.NewPool(store.Client))
 	store.keyPrefix = keyPrefix

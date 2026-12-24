@@ -25,7 +25,7 @@ type UniversalRedis3Store struct {
 	// replicaClient, when set, serves the reads that may see a replica that
 	// is behind the master.
 	replicaClient redis.UniversalClient
-	recent        *recentWrites
+	recent        *filer.RecentWrites
 	redsync       *redsync.Redsync
 	keyPrefix     string
 }
@@ -117,8 +117,8 @@ func (store *UniversalRedis3Store) doInsertEntry(ctx context.Context, entry *fil
 	}
 
 	key := store.getKey(string(entry.FullPath))
-	store.recent.note(key)
-	defer store.recent.note(key)
+	store.recent.Note(key)
+	defer store.recent.Note(key)
 	if err = store.Client.Set(ctx, key, value, time.Duration(entry.TtlSec)*time.Second).Err(); err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
@@ -134,8 +134,8 @@ func (store *UniversalRedis3Store) UpdateEntry(ctx context.Context, entry *filer
 	// Set leaves out a TTL below zero, SetXX sends it and redis refuses the write
 	ttl := time.Duration(max(entry.TtlSec, 0)) * time.Second
 	key := store.getKey(string(entry.FullPath))
-	store.recent.note(key)
-	defer store.recent.note(key)
+	store.recent.Note(key)
+	defer store.recent.Note(key)
 	updated, err := store.Client.SetXX(ctx, key, value, ttl).Result()
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
@@ -161,14 +161,15 @@ func (store *UniversalRedis3Store) FindEntry(ctx context.Context, fullpath util.
 
 	client := store.readClient(ctx)
 	key := store.getKey(string(fullpath))
-	if store.recent.has(key) {
+	asked := time.Now()
+	if store.recent.Has(key, asked) {
 		client = store.Client
 	}
 	data, err := client.Get(ctx, key).Result()
 	// A replica is never the final word on a miss: it may lag, or not know its
 	// master's slot is migrating and answer nil instead of ASK. Nor on a key
 	// written while it was asked.
-	if client != store.Client && (err != nil || store.recent.has(key)) {
+	if client != store.Client && (err != nil || store.recent.Has(key, asked)) {
 		client = store.Client
 		data, err = client.Get(ctx, key).Result()
 	}
@@ -199,9 +200,9 @@ func (store *UniversalRedis3Store) DeleteEntry(ctx context.Context, fullpath uti
 	// arrived after the caller judged this directory empty, and nothing else
 	// records that the entry is there.
 	key := store.getKey(string(fullpath))
-	store.recent.note(key)
+	store.recent.Note(key)
 	_, err = store.Client.Del(ctx, key).Result()
-	store.recent.note(key)
+	store.recent.Note(key)
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
@@ -230,9 +231,9 @@ func (store *UniversalRedis3Store) DeleteFolderChildren(ctx context.Context, ful
 	if err = removeChildren(ctx, store, dirListKey, func(name string) error {
 		path := util.NewFullPath(string(fullpath), name)
 		key := store.getKey(string(path))
-		store.recent.note(key)
+		store.recent.Note(key)
 		_, err = store.Client.Del(ctx, key).Result()
-		store.recent.note(key)
+		store.recent.Note(key)
 		if err != nil {
 			return fmt.Errorf("DeleteFolderChildren %s in parent dir: %v", fullpath, err)
 		}
@@ -402,8 +403,8 @@ func (store *UniversalRedis3Store) deleteExpiredEntry(ctx context.Context, path 
 	if err := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); err != nil || !isLogicallyExpired(entry) {
 		return false
 	}
-	store.recent.note(valueKey)
-	defer store.recent.note(valueKey)
+	store.recent.Note(valueKey)
+	defer store.recent.Note(valueKey)
 	deleted, err := store.Client.Eval(ctx, deleteIfUnchangedScript, []string{valueKey}, data).Int()
 	return err == nil && deleted != 0
 }
@@ -417,4 +418,10 @@ func (store *UniversalRedis3Store) Shutdown() {
 		store.replicaClient.Close()
 	}
 	store.Client.Close()
+}
+
+// NotePeerWrite tells the store that another filer has written the entry at
+// path, before anyone hears of it from this one.
+func (store *UniversalRedis3Store) NotePeerWrite(path util.FullPath) {
+	store.recent.Note(store.getKey(string(path)))
 }

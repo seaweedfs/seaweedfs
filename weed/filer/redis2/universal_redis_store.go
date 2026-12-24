@@ -23,9 +23,35 @@ const (
 )
 
 type UniversalRedis2Store struct {
-	Client                  redis.UniversalClient
+	// Client reads every key from its master: what a write is decided on must
+	// not come from a replica that lags.
+	Client redis.UniversalClient
+	// replicaClient, when set, serves the reads that may see a replica that
+	// is behind the master.
+	replicaClient           redis.UniversalClient
+	recent                  *filer.RecentWrites
 	keyPrefix               string
 	superLargeDirectoryHash map[string]bool
+}
+
+// readClient is the client for a lookup or listing: the replicas when they
+// are configured and ctx allows it (filer.WithReplicaRead), else the master.
+func (store *UniversalRedis2Store) readClient(ctx context.Context) redis.UniversalClient {
+	if store.replicaClient != nil && filer.IsReplicaRead(ctx) {
+		return store.replicaClient
+	}
+	return store.Client
+}
+
+// ReadsReplicas reports whether some reads may see a replica.
+func (store *UniversalRedis2Store) ReadsReplicas() bool {
+	return store.replicaClient != nil
+}
+
+// NotePeerWrite tells the store that another filer has written the entry at
+// path, before anyone hears of it from this one.
+func (store *UniversalRedis2Store) NotePeerWrite(path util.FullPath) {
+	store.recent.Note(store.getKey(string(path)))
 }
 
 func (store *UniversalRedis2Store) isSuperLargeDirectory(dir string) (isSuperLargeDirectory bool) {
@@ -105,7 +131,10 @@ func (store *UniversalRedis2Store) doInsertEntry(ctx context.Context, entry *fil
 		return err
 	}
 
-	if err = store.Client.Set(ctx, store.getKey(string(entry.FullPath)), value, time.Duration(entry.TtlSec)*time.Second).Err(); err != nil {
+	key := store.getKey(string(entry.FullPath))
+	store.recent.Note(key)
+	defer store.recent.Note(key)
+	if err = store.Client.Set(ctx, key, value, time.Duration(entry.TtlSec)*time.Second).Err(); err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
 	return nil
@@ -119,7 +148,10 @@ func (store *UniversalRedis2Store) UpdateEntry(ctx context.Context, entry *filer
 	}
 	// Set leaves out a TTL below zero, SetXX sends it and redis refuses the write
 	ttl := time.Duration(max(entry.TtlSec, 0)) * time.Second
-	updated, err := store.Client.SetXX(ctx, store.getKey(string(entry.FullPath)), value, ttl).Result()
+	key := store.getKey(string(entry.FullPath))
+	store.recent.Note(key)
+	defer store.recent.Note(key)
+	updated, err := store.Client.SetXX(ctx, key, value, ttl).Result()
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
@@ -143,7 +175,22 @@ func (store *UniversalRedis2Store) UpdateEntry(ctx context.Context, entry *filer
 
 func (store *UniversalRedis2Store) FindEntry(ctx context.Context, fullpath util.FullPath) (entry *filer.Entry, err error) {
 
-	return decodeEntry(fullpath, store.Client.Get(ctx, store.getKey(string(fullpath))))
+	client := store.readClient(ctx)
+	key := store.getKey(string(fullpath))
+	asked := time.Now()
+	if store.recent.Has(key, asked) {
+		client = store.Client
+	}
+	get := client.Get(ctx, key)
+	// A replica is never the final word on a miss: it may lag, or not know its
+	// master's slot is migrating and answer nil instead of ASK. Nor on a key
+	// written while it was asked.
+	if client != store.Client && (get.Err() != nil || store.recent.Has(key, asked)) {
+		client = store.Client
+		get = client.Get(ctx, key)
+	}
+	filer.NoteAnsweredBy(ctx, client != store.Client)
+	return decodeEntry(fullpath, get)
 }
 
 func decodeEntry(fullpath util.FullPath, get *redis.StringCmd) (entry *filer.Entry, err error) {
@@ -174,7 +221,10 @@ func (store *UniversalRedis2Store) DeleteEntry(ctx context.Context, fullpath uti
 	// children it describes. Dropping it here would also discard an entry that
 	// arrived after the caller judged this directory empty, and nothing else
 	// records that the entry is there.
-	_, err = store.Client.Del(ctx, store.getKey(string(fullpath))).Result()
+	key := store.getKey(string(fullpath))
+	store.recent.Note(key)
+	_, err = store.Client.Del(ctx, key).Result()
+	store.recent.Note(key)
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
@@ -216,7 +266,10 @@ func (store *UniversalRedis2Store) DeleteFolderChildren(ctx context.Context, ful
 
 	for _, fileName := range members {
 		path := util.NewFullPath(string(fullpath), fileName)
-		_, err = store.Client.Del(ctx, store.getKey(string(path))).Result()
+		key := store.getKey(string(path))
+		store.recent.Note(key)
+		_, err = store.Client.Del(ctx, key).Result()
+		store.recent.Note(key)
 		if err != nil {
 			return fmt.Errorf("DeleteFolderChildren %s in parent dir: %v", fullpath, err)
 		}
@@ -251,12 +304,17 @@ func (store *UniversalRedis2Store) ListDirectoryEntries(ctx context.Context, dir
 	var count int64
 	for count < limit {
 		pageLimit := limit - count
-		members, err := store.Client.ZRangeByLex(ctx, dirListKey, &redis.ZRangeBy{
+		page := &redis.ZRangeBy{
 			Min:    min,
 			Max:    "+",
 			Offset: 0,
 			Count:  pageLimit,
-		}).Result()
+		}
+		members, err := store.Client.ZRangeByLex(ctx, dirListKey, page).Result()
+		if err != nil && store.replicaClient != nil && filer.IsReplicaRead(ctx) {
+			// a listing that may lag is still served while the master is unreachable
+			members, err = store.replicaClient.ZRangeByLex(ctx, dirListKey, page).Result()
+		}
 		if err != nil {
 			return lastFileName, fmt.Errorf("list %s : %v", dirPath, err)
 		}
@@ -304,19 +362,59 @@ func (store *UniversalRedis2Store) ListDirectoryEntries(ctx context.Context, dir
 
 // getEntries pipelines the GETs for up to listFetchBatchSize of members. Each
 // command keeps its own error, so a missing value still reads as redis.Nil and
-// fails only that member.
+// fails only that member. Which are read from a replica is decided as in
+// FindEntry.
 func (store *UniversalRedis2Store) getEntries(ctx context.Context, dirPath util.FullPath, members []string) []*redis.StringCmd {
 	if len(members) > listFetchBatchSize {
 		members = members[:listFetchBatchSize]
 	}
-	gets := make([]*redis.StringCmd, len(members))
-	store.Client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		for i, fileName := range members {
-			gets[i] = pipe.Get(ctx, store.getKey(string(util.NewFullPath(string(dirPath), fileName))))
+	keys := make([]string, len(members))
+	for i, fileName := range members {
+		keys[i] = store.getKey(string(util.NewFullPath(string(dirPath), fileName)))
+	}
+	gets := make([]*redis.StringCmd, len(keys))
+	client := store.readClient(ctx)
+	asked := time.Now()
+	var first, onMaster []int
+	for i, key := range keys {
+		if client != store.Client && store.recent.Has(key, asked) {
+			onMaster = append(onMaster, i)
+		} else {
+			first = append(first, i)
+		}
+	}
+	pipelineGets(ctx, client, keys, first, gets)
+	if client == store.Client {
+		filer.NoteAnsweredBy(ctx, false)
+		return gets
+	}
+	answered := len(first)
+	for _, i := range first {
+		if gets[i].Err() != nil || store.recent.Has(keys[i], asked) {
+			onMaster = append(onMaster, i)
+			answered--
+		}
+	}
+	pipelineGets(ctx, store.Client, keys, onMaster, gets)
+	if answered > 0 {
+		filer.NoteAnsweredBy(ctx, true)
+	}
+	if len(onMaster) > 0 {
+		filer.NoteAnsweredBy(ctx, false)
+	}
+	return gets
+}
+
+func pipelineGets(ctx context.Context, client redis.UniversalClient, keys []string, which []int, gets []*redis.StringCmd) {
+	if len(which) == 0 {
+		return
+	}
+	client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		for _, i := range which {
+			gets[i] = pipe.Get(ctx, keys[i])
 		}
 		return nil
 	})
-	return gets
 }
 
 // RemoveExpiredLeftover removes the directory list member of an entry whose
@@ -391,11 +489,6 @@ func (store *UniversalRedis2Store) restoreDirectoryListMember(ctx context.Contex
 	return nil
 }
 
-const (
-	existsScript     = `return redis.call('EXISTS', KEYS[1])`
-	existsScriptSHA1 = "36470718001cbf79c047c6e440069970b40bb3b4"
-)
-
 // runScript runs a Lua script by its digest with EVALSHA and falls back to EVAL
 // when Redis does not have it cached, as redis.Script.Run does. The digest is a
 // constant pinned by TestScriptDigests rather than computed in Go, so no SHA-1
@@ -409,11 +502,10 @@ func runScript(ctx context.Context, c redis.Scripter, src, sha1Hex string, keys 
 	return r
 }
 
-// replica-routed clients (useReadOnly, routeByLatency) would run a plain EXISTS on a lagging
-// replica and misread a live value as absent, turning the repair destructive; a script always
-// runs on the key's master
+// existsOnMaster checks the key's master: a lagging replica can misread a live
+// value as absent.
 func (store *UniversalRedis2Store) existsOnMaster(ctx context.Context, key string) (int64, error) {
-	return runScript(ctx, store.Client, existsScript, existsScriptSHA1, []string{key}).Int64()
+	return store.Client.Exists(ctx, key).Result()
 }
 
 // isLogicallyExpired applies the filer's own rule, since a listing removes what it finds expired.
@@ -463,7 +555,9 @@ func (store *UniversalRedis2Store) deleteExpiredEntry(ctx context.Context, dirPa
 
 	// 0 means a concurrent recreate changed the value: keep it. -1 means the redis
 	// TTL won after the re-read: the member still needs the not-found repair.
+	store.recent.Note(valueKey)
 	deleted, err := runScript(ctx, store.Client, deleteIfUnchangedScript, deleteIfUnchangedScriptSHA1, []string{valueKey}, data).Int()
+	store.recent.Note(valueKey)
 	if err != nil || deleted == 0 {
 		return
 	}
@@ -475,5 +569,8 @@ func genDirectoryListKey(dir string) (dirList string) {
 }
 
 func (store *UniversalRedis2Store) Shutdown() {
+	if store.replicaClient != nil {
+		store.replicaClient.Close()
+	}
 	store.Client.Close()
 }

@@ -1,24 +1,22 @@
-package redis3
+package filer
 
 import (
 	"hash/maphash"
 	"sync"
 	"time"
-
-	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // recentWritesKept is how long a key written on the primary is not read from a
 // replica. It only has to be longer than a replica in service falls behind.
 const recentWritesKept = 10 * time.Second
 
-// recentWrites are the keys written on the primary a moment ago, by this filer
-// or by a peer whose event this filer has seen. A replica that is behind still
-// has the value from before, and a mount that takes it keeps it: the event that
-// would correct it has passed. These keys are read from the primary.
+// RecentWrites are the keys a store wrote on its primary a moment ago, by this
+// filer or by a peer whose event this filer has seen. A replica that is behind
+// still has the value from before, and a mount that takes it keeps it: the
+// event that would correct it has passed. These keys are read from the primary.
 //
-// A nil *recentWrites, of a store without replicas, notes nothing.
-type recentWrites struct {
+// A nil *RecentWrites, of a store without replicas, notes nothing.
+type RecentWrites struct {
 	seed maphash.Seed
 	now  func() time.Time
 
@@ -28,12 +26,13 @@ type recentWrites struct {
 	previous map[uint64]struct{} // in the recentWritesKept before
 }
 
-func newRecentWrites() *recentWrites {
-	return &recentWrites{seed: maphash.MakeSeed(), now: time.Now, turned: time.Now(), current: make(map[uint64]struct{})}
+func NewRecentWrites() *RecentWrites {
+	return &RecentWrites{seed: maphash.MakeSeed(), now: time.Now, turned: time.Now(), current: make(map[uint64]struct{})}
 }
 
-// note is called before a write, so that no reader finds it half noted.
-func (r *recentWrites) note(keys ...string) {
+// Note is called before a write, so that no reader finds it half noted, and
+// again once it returns.
+func (r *RecentWrites) Note(keys ...string) {
 	if r == nil {
 		return
 	}
@@ -46,7 +45,7 @@ func (r *recentWrites) note(keys ...string) {
 	}
 }
 
-func (r *recentWrites) turn(now time.Time) {
+func (r *RecentWrites) turn(now time.Time) {
 	since := now.Sub(r.turned)
 	if since < recentWritesKept {
 		return
@@ -58,13 +57,20 @@ func (r *recentWrites) turn(now time.Time) {
 	r.current, r.turned = make(map[uint64]struct{}), now
 }
 
-func (r *recentWrites) has(key string) bool {
+// Has reports whether a replica may answer a read of key asked at asked with
+// the value from before a write: the key was written a moment ago, or the read
+// has been out so long that a write made meanwhile may be forgotten.
+func (r *RecentWrites) Has(key string, asked time.Time) bool {
 	if r == nil {
 		return false
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	since := r.now().Sub(r.turned)
+	now := r.now()
+	if now.Sub(asked) >= recentWritesKept {
+		return true
+	}
+	since := now.Sub(r.turned)
 	if since >= 2*recentWritesKept {
 		return false
 	}
@@ -77,10 +83,4 @@ func (r *recentWrites) has(key string) bool {
 	}
 	_, found := r.previous[hash]
 	return found
-}
-
-// NotePeerWrite tells the store that another filer has written the entry at
-// path, before anyone hears of it from this one.
-func (store *UniversalRedis3Store) NotePeerWrite(path util.FullPath) {
-	store.recent.note(store.getKey(string(path)))
 }
