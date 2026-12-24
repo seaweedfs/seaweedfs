@@ -53,6 +53,42 @@ func TestResizedByOneSide(t *testing.T) {
 	}
 }
 
+// Both sides make a box, and no side comes out longer than the source's longer side.
+func TestResizedByBothSides(t *testing.T) {
+	var src bytes.Buffer
+	if err := png.Encode(&src, image.NewNRGBA(image.Rect(0, 0, 200, 100))); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		width, height         int
+		mode                  string
+		wantWidth, wantHeight int
+	}{
+		{150, 150, "", 150, 150},
+		{150, 150, "fill", 150, 150},
+		{150, 150, "fit", 150, 75},
+		{100, 80, "", 100, 80},
+		{100, 80, "fill", 100, 80},
+		{100, 80, "fit", 100, 50},
+		{100000, 99, "", 200, 99},
+		{100000, 99, "fill", 200, 99},
+		{100000, 99, "fit", 198, 99},
+		{99, 100000, "", 99, 200},
+		{99, 100000, "fill", 99, 200},
+	} {
+		t.Run(fmt.Sprintf("width=%d,height=%d,mode=%s", tc.width, tc.height, tc.mode), func(t *testing.T) {
+			resized, w, h := Resized(".png", bytes.NewReader(src.Bytes()), tc.width, tc.height, tc.mode)
+			config, err := png.DecodeConfig(resized)
+			if err != nil {
+				t.Fatalf("not an image: %v", err)
+			}
+			if config.Width != tc.wantWidth || config.Height != tc.wantHeight || w != config.Width || h != config.Height {
+				t.Errorf("got a %dx%d image, reported as %dx%d, want %dx%d", config.Width, config.Height, w, h, tc.wantWidth, tc.wantHeight)
+			}
+		})
+	}
+}
+
 // Filling a box from a narrow source crops before it scales, instead of first
 // scaling the whole source to cover the box.
 func TestResizedFillCropsFirst(t *testing.T) {

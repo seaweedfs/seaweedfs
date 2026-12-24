@@ -3325,6 +3325,8 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
     if (width == 0 || src_w <= width) && (height == 0 || src_h <= height) {
         return data.to_vec();
     }
+    let longer = src_w.max(src_h);
+    let (width, height) = (width.min(longer), height.min(longer));
 
     let mode = query.mode.as_deref().unwrap_or("");
     let resized = match mode {
@@ -6743,6 +6745,38 @@ pub(crate) mod tests {
                     "width={width:?} height={height:?} mode={mode:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_resize_image_by_both_sides_stays_within_the_source() {
+        let mut src = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(200, 100)
+            .write_to(&mut src, image::ImageFormat::Png)
+            .unwrap();
+        for (width, height, mode, want) in [
+            (150, 150, None, (150, 150)),
+            (150, 150, Some("fill"), (150, 150)),
+            (150, 150, Some("fit"), (150, 75)),
+            (100, 80, Some("fill"), (100, 80)),
+            (100, 80, Some("fit"), (100, 50)),
+            (100000, 99, Some("fill"), (200, 99)),
+            (100000, 99, Some("fit"), (198, 99)),
+            (99, 100000, Some("fill"), (99, 200)),
+        ] {
+            let query = ReadQueryParams {
+                width: Some(width),
+                height: Some(height),
+                mode: mode.map(str::to_string),
+                ..Default::default()
+            };
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let img = image::load_from_memory(&resized).unwrap();
+            assert_eq!(
+                (img.width(), img.height()),
+                want,
+                "width={width} height={height} mode={mode:?}"
+            );
         }
     }
 

@@ -28,6 +28,8 @@ func Resized(ext string, read io.ReadSeeker, width, height int, mode string) (re
 				// one side makes no box to fit or fill, and Resize scales the other
 				mode = ""
 			}
+			longer := max(bounds.Dx(), bounds.Dy())
+			width, height = min(width, longer), min(height, longer)
 			switch mode {
 			case "fit":
 				dstImage = imaging.Fit(srcImage, width, height, imaging.Lanczos)
