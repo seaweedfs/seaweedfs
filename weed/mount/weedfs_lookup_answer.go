@@ -76,7 +76,7 @@ func (a *lookupAnswers) slot(inode uint64) *atomic.Pointer[lookupAnswer] {
 // keep has a filer's answer to a lookup serve the open that follows it.
 func (a *lookupAnswers) keep(answer *lookupAnswer) {
 	answer.at = lookupAnswerNow()
-	if len(answer.entry.GetChunks()) > lookupAnswerMaxChunks || len(answer.entry.Content) > lookupAnswerMaxContent {
+	if len(answer.entry.GetChunks()) > lookupAnswerMaxChunks || inlineBytes(answer.entry) > lookupAnswerMaxContent {
 		return
 	}
 	// A hard-linked file changes in the directories of its other names as well.
@@ -84,6 +84,15 @@ func (a *lookupAnswers) keep(answer *lookupAnswer) {
 		return
 	}
 	a.slot(answer.inode).Store(answer)
+}
+
+// inlineBytes counts the content and the extended attributes an entry holds.
+func inlineBytes(entry *filer.Entry) int {
+	n := len(entry.Content)
+	for k, v := range entry.Extended {
+		n += len(k) + len(v)
+	}
+	return n
 }
 
 // take returns the answer to the lookup that an open of inode, at path,

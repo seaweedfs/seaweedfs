@@ -310,6 +310,10 @@ func TestLookupAnswersKept(t *testing.T) {
 		{"too many chunks", lookupAnswerMaxChunks + 1, nil, 1},
 		{"most content", 0, inline(lookupAnswerMaxContent), 0},
 		{"too much content", 0, inline(lookupAnswerMaxContent + 1), 1},
+		{"large extended attributes", 1, func(k *lookupAnswerTest, entry *filer_pb.Entry) {
+			entry.Extended = map[string][]byte{"user.a": make([]byte, lookupAnswerMaxContent)}
+			k.store(entry)
+		}, 1},
 		{"hard link", 1, func(k *lookupAnswerTest, entry *filer_pb.Entry) {
 			entry.HardLinkId, entry.HardLinkCounter = []byte("0123456789abcdef\x01"), 2
 			k.store(entry)
