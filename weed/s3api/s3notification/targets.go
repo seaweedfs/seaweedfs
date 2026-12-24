@@ -125,6 +125,9 @@ func (t *Target) validate() error {
 		if t.SqsQueueName == "" {
 			return missing("sqs_queue_name")
 		}
+		if (t.AwsAccessKeyID == "") != (t.AwsSecretAccessKey == "") {
+			return fmt.Errorf("target %s: aws_access_key_id and aws_secret_access_key are set together", t.Name)
+		}
 		if t.Endpoint != "" {
 			return t.validateEndpoint()
 		}
