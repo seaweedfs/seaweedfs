@@ -17,6 +17,7 @@ var inProcessListeners sync.Map // address -> *inProcessListener
 type inProcessListener struct {
 	address string
 	addr    *net.TCPAddr
+	named   bool
 	// unbound is where a TCP dial to addr that leaves its source to the OS
 	// comes from, or nil when that is not known.
 	unbound *net.TCPAddr
@@ -34,12 +35,16 @@ type inProcessListener struct {
 // connection whose server end waits to read or write with no activity for
 // that long is closed, as a Listener's connection would time out. When the
 // host of address does not resolve to exactly one IP, which IP a TCP dial
-// reaches is not known, and the listener serves no dials.
+// reaches is not known, and the listener serves no dials; a host name is
+// resolved again at each dial, which goes to the network once the name no
+// longer resolves to the listener's IP alone.
 func NewInProcessListener(address string, timeout time.Duration, admits func(host string) bool) net.Listener {
-	addr, resolved := inProcessAddr(address)
+	addr, resolved := inProcessAddr(context.Background(), address)
+	host, _, _ := net.SplitHostPort(address)
 	l := &inProcessListener{
 		address: address,
 		addr:    addr,
+		named:   net.ParseIP(host) == nil,
 		timeout: timeout,
 		admits:  admits,
 		conns:   make(chan *inProcessConn),
@@ -90,6 +95,11 @@ func DialInProcess(ctx context.Context, address string, from *net.TCPAddr) (conn
 		return nil, true, err
 	}
 	l := v.(*inProcessListener)
+	if l.named {
+		if addr, resolved := inProcessAddr(ctx, address); !resolved || !addr.IP.Equal(l.addr.IP) {
+			return nil, false, nil
+		}
+	}
 	source := l.unbound
 	if from != nil {
 		source = &net.TCPAddr{IP: from.IP, Port: l.addr.Port}
@@ -239,12 +249,12 @@ func (w *idleWatch) stop() {
 
 var lookupInProcessIP = net.DefaultResolver.LookupIP
 
-func inProcessAddr(address string) (addr *net.TCPAddr, resolved bool) {
+func inProcessAddr(ctx context.Context, address string) (addr *net.TCPAddr, resolved bool) {
 	host, port, _ := net.SplitHostPort(address)
 	p, _ := strconv.Atoi(port)
 	ip := net.ParseIP(host)
 	if ip == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
 		ips, err := lookupInProcessIP(ctx, "ip", host)
 		if err != nil || len(ips) != 1 {

@@ -300,11 +300,39 @@ func TestInProcessAddrServesAHostWithOneIP(t *testing.T) {
 		"both": {net.ParseIP("fd00::7"), net.ParseIP("10.0.0.7")},
 	}
 	lookupInProcessIP = func(_ context.Context, _, host string) ([]net.IP, error) { return answers[host], nil }
-	if got, resolved := inProcessAddr("one:8080"); !resolved || got.String() != "10.0.0.7:8080" {
+	if got, resolved := inProcessAddr(context.Background(), "one:8080"); !resolved || got.String() != "10.0.0.7:8080" {
 		t.Fatalf("inProcessAddr(one:8080) = %v, %v", got, resolved)
 	}
-	if got, resolved := inProcessAddr("both:8080"); resolved {
+	if got, resolved := inProcessAddr(context.Background(), "both:8080"); resolved {
 		t.Fatalf("inProcessAddr(both:8080) = %v for a host whose TCP dial may reach either IP", got)
+	}
+}
+
+func TestDialInProcessFollowsTheHostToItsCurrentIP(t *testing.T) {
+	defer func(lookup func(context.Context, string, string) ([]net.IP, error)) { lookupInProcessIP = lookup }(lookupInProcessIP)
+	answer := []net.IP{net.ParseIP("127.0.0.1")}
+	lookupInProcessIP = func(context.Context, string, string) ([]net.IP, error) { return answer, nil }
+	const address = "moved:10"
+	l := NewInProcessListener(address, 0, nil)
+	defer l.Close()
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			c.Close()
+		}
+	}()
+	c, ok, err := DialInProcess(context.Background(), address, nil)
+	if !ok || err != nil {
+		t.Fatalf("ok=%v err=%v while the host resolves to the listener's IP", ok, err)
+	}
+	c.Close()
+	for _, ips := range [][]net.IP{{net.ParseIP("10.0.0.8")}, {net.ParseIP("127.0.0.1"), net.ParseIP("10.0.0.8")}, nil} {
+		answer = ips
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, ok, err := DialInProcess(ctx, address, nil)
+		cancel()
+		if ok || err != nil {
+			t.Fatalf("ok=%v err=%v with the host resolving to %v, want the network dialed", ok, err, ips)
+		}
 	}
 }
 
