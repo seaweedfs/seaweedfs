@@ -97,11 +97,14 @@ func (s3a *S3ApiServer) onIamConfigChange(dir string, oldEntry *filer_pb.Entry, 
 	// reload per event: independently-refreshing credentials can rewrite several
 	// files within the same second.
 
-	// 1. Handle traditional single identity.json file
+	// 1. Handle the single files: identity.json, and policies.json with the inline policies.
+	// A group's inline policies change without a write to the group's own file.
 	if dir == filer.IamConfigDirectory {
-		if (oldEntry != nil && oldEntry.Name == filer.IamIdentityFile) ||
-			(newEntry != nil && newEntry.Name == filer.IamIdentityFile) {
-			s3a.iam.scheduleReload(dir + "/" + filer.IamIdentityFile)
+		for _, entry := range []*filer_pb.Entry{oldEntry, newEntry} {
+			if entry != nil && (entry.Name == filer.IamIdentityFile || entry.Name == filer.IamPoliciesFile) {
+				s3a.iam.scheduleReload(dir + "/" + entry.Name)
+				break
+			}
 		}
 		return nil
 	}
