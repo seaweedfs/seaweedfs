@@ -66,10 +66,6 @@ func (wfs *WFS) appendResending(ctx context.Context, path util.FullPath, base *f
 				glog.V(0).Infof("append %s: the reply was lost, the record is in the file", path)
 				return &filer_pb.AppendToEntryResponse{ConditionsChecked: true}, false, nil
 			}
-			if hasNewManifest(base, stored) {
-				// The record may be inside it, where the filer does not look.
-				return nil, false, err
-			}
 			if !util.IsTransientError(err) {
 				// A refusal: nothing was placed.
 				return nil, true, err
@@ -84,14 +80,4 @@ func (wfs *WFS) appendResending(ctx context.Context, path util.FullPath, base *f
 			pause = 20 * appendResendPause
 		}
 	}
-}
-
-func hasNewManifest(base, stored *filer_pb.Entry) bool {
-	known := filer_pb.ListedFileIds(base.GetChunks())
-	for _, c := range stored.GetChunks() {
-		if _, found := known[filer_pb.FileIdOf(c)]; !found && c.GetIsChunkManifest() {
-			return true
-		}
-	}
-	return false
 }
