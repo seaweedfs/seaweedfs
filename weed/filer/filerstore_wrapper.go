@@ -8,13 +8,11 @@ import (
 	"math"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/viant/ptrie"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -191,11 +189,7 @@ func (fsw *FilerStoreWrapper) insertEntry(ctx context.Context, entry *Entry, exi
 	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(entry.FullPath)
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "insert").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "insert").Observe(time.Since(start).Seconds())
-	}()
+	defer insertRequests.begin(actualStore).end()
 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
@@ -225,11 +219,7 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(entry.FullPath)
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "insert").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "insert").Observe(time.Since(start).Seconds())
-	}()
+	defer insertRequests.begin(actualStore).end()
 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
@@ -279,11 +269,7 @@ func (fsw *FilerStoreWrapper) updateEntry(ctx context.Context, entry *Entry, exi
 	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(entry.FullPath)
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "update").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "update").Observe(time.Since(start).Seconds())
-	}()
+	defer updateRequests.begin(actualStore).end()
 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
@@ -314,11 +300,7 @@ func normalizeEntryMimeForStore(entry *Entry) {
 func (fsw *FilerStoreWrapper) FindEntry(ctx context.Context, fp util.FullPath) (entry *Entry, err error) {
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(fp)
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "find").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "find").Observe(time.Since(start).Seconds())
-	}()
+	defer findRequests.begin(actualStore).end()
 
 	entry, err = actualStore.FindEntry(ctx, fp)
 	// glog.V(4).Infof("FindEntry %s: %v", fp, err)
@@ -346,11 +328,7 @@ func (fsw *FilerStoreWrapper) DeleteEntry(ctx context.Context, fp util.FullPath)
 	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(fp)
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "delete").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "delete").Observe(time.Since(start).Seconds())
-	}()
+	defer deleteRequests.begin(actualStore).end()
 
 	existingEntry, findErr := fsw.FindEntry(ctx, fp)
 	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
@@ -375,11 +353,7 @@ func (fsw *FilerStoreWrapper) DeleteOneEntry(ctx context.Context, existingEntry 
 	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(existingEntry.FullPath)
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "delete").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "delete").Observe(time.Since(start).Seconds())
-	}()
+	defer deleteRequests.begin(actualStore).end()
 
 	if err := actualStore.DeleteEntry(ctx, existingEntry.FullPath); err != nil {
 		return err
@@ -397,11 +371,7 @@ func (fsw *FilerStoreWrapper) DeleteFolderChildren(ctx context.Context, fp util.
 	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(fp + "/")
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "deleteFolderChildren").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "deleteFolderChildren").Observe(time.Since(start).Seconds())
-	}()
+	defer deleteFolderChildrenRequests.begin(actualStore).end()
 
 	return actualStore.DeleteFolderChildren(ctx, fp)
 }
@@ -413,11 +383,7 @@ type listNamesKey struct{}
 func (fsw *FilerStoreWrapper) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc ListEachEntryFunc) (lastFileName string, err error) {
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(dirPath + "/")
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "list").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "list").Observe(time.Since(start).Seconds())
-	}()
+	defer listRequests.begin(actualStore).end()
 	if ctx.Value(listNamesKey{}) != nil {
 		return actualStore.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, eachEntryFunc)
 	}
@@ -436,11 +402,7 @@ func (fsw *FilerStoreWrapper) ListDirectoryEntries(ctx context.Context, dirPath 
 func (fsw *FilerStoreWrapper) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc ListEachEntryFunc) (lastFileName string, err error) {
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(dirPath + "/")
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "prefixList").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "prefixList").Observe(time.Since(start).Seconds())
-	}()
+	defer prefixListRequests.begin(actualStore).end()
 	if limit > math.MaxInt32-1 {
 		limit = math.MaxInt32 - 1
 	}
@@ -472,11 +434,7 @@ func (fsw *FilerStoreWrapper) ScanEntries(ctx context.Context, dirPath util.Full
 	if !ok {
 		return ErrUnsupportedEntryScan
 	}
-	stats.FilerStoreCounter.WithLabelValues(fsw.defaultStore.GetName(), "scan").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(fsw.defaultStore.GetName(), "scan").Observe(time.Since(start).Seconds())
-	}()
+	defer scanRequests.begin(fsw.defaultStore).end()
 	return scanner.ScanEntries(ctx, dirPath, func(scanCtx context.Context, entry *Entry) error {
 		if err := fsw.maybeReadHardLink(scanCtx, entry); err != nil && !errors.Is(err, ErrKvNotFound) {
 			return fmt.Errorf("resolve hard link of %s: %w", entry.FullPath, err)
@@ -497,11 +455,7 @@ func (fsw *FilerStoreWrapper) ListRecursivePrefixedEntries(ctx context.Context, 
 		return "", ErrStoreCannotListRecursively
 	}
 	ctx = context.WithoutCancel(ctx)
-	stats.FilerStoreCounter.WithLabelValues(fsw.defaultStore.GetName(), "recursiveList").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(fsw.defaultStore.GetName(), "recursiveList").Observe(time.Since(start).Seconds())
-	}()
+	defer recursiveListRequests.begin(fsw.defaultStore).end()
 	listing := fsw.newHardLinkListing(ctx, eachEntryFunc)
 	listing.byPath = true
 	defer func() {
@@ -642,35 +596,25 @@ func (fsw *FilerStoreWrapper) Shutdown() {
 	fsw.getDefaultStore().Shutdown()
 }
 
-// kvRequest counts a KV request to the default store; done records its duration.
-func (fsw *FilerStoreWrapper) kvRequest(requestType string) (store FilerStore, done func()) {
-	store = fsw.getDefaultStore()
-	stats.FilerStoreCounter.WithLabelValues(store.GetName(), requestType).Inc()
-	start := time.Now()
-	return store, func() {
-		stats.FilerStoreHistogram.WithLabelValues(store.GetName(), requestType).Observe(time.Since(start).Seconds())
-	}
-}
-
 func (fsw *FilerStoreWrapper) KvPut(ctx context.Context, key []byte, value []byte) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
-	store, done := fsw.kvRequest("kvPut")
-	defer done()
+	store := fsw.getDefaultStore()
+	defer kvPutRequests.begin(store).end()
 	return store.KvPut(ctx, key, value)
 }
 func (fsw *FilerStoreWrapper) KvGet(ctx context.Context, key []byte) (value []byte, err error) {
 	ctx = context.WithoutCancel(ctx)
-	store, done := fsw.kvRequest("kvGet")
-	defer done()
+	store := fsw.getDefaultStore()
+	defer kvGetRequests.begin(store).end()
 	return store.KvGet(ctx, key)
 }
 func (fsw *FilerStoreWrapper) KvBatchGet(ctx context.Context, keys [][]byte) (values map[string][]byte, err error) {
 	ctx = context.WithoutCancel(ctx)
-	store, done := fsw.kvRequest("kvBatchGet")
-	defer done()
+	store := fsw.getDefaultStore()
+	defer kvBatchGetRequests.begin(store).end()
 	return store.KvBatchGet(ctx, keys)
 }
 func (fsw *FilerStoreWrapper) KvDelete(ctx context.Context, key []byte) (err error) {
@@ -678,8 +622,8 @@ func (fsw *FilerStoreWrapper) KvDelete(ctx context.Context, key []byte) (err err
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
-	store, done := fsw.kvRequest("kvDelete")
-	defer done()
+	store := fsw.getDefaultStore()
+	defer kvDeleteRequests.begin(store).end()
 	return store.KvDelete(ctx, key)
 }
 
