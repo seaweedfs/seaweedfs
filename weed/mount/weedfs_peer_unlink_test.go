@@ -2137,3 +2137,36 @@ func TestLateRenameLeavesTheNextDirectoryAtTheName(t *testing.T) {
 		})
 	}
 }
+
+// A peer removes the directory and makes another at the name, which this mount
+// has from a listing only. Which one has the name is not known then, and the
+// event of the new one's rename moves the inode, also within a second of the
+// lookup. A late removal of another directory leaves the number of the one here.
+func TestRenameAfterThePathLostItsDirectory(t *testing.T) {
+	const earlier, next = 41, 71
+	out, old := util.FullPath("/dir/out"), util.FullPath("/dir/old")
+	for name, tc := range map[string]struct {
+		lookup, removed, renamed uint64
+		moves                    bool
+	}{
+		"the directory at the name removed": {earlier, earlier, next, true},
+		"a late removal of another":         {next, 7, earlier, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, true)
+			inode := wfs.inodeToPath.Lookup(out, 1, true, false, tc.lookup, true)
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, Deleted: true, WasDirectory: true, Inode: tc.removed, TsNs: time.Now().UnixNano()})
+			wfs.inodeToPath.LookupListed(out, 1, true, false, next)
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, RenamedTo: old, WasDirectory: true, Inode: tc.renamed, TsNs: time.Now().Add(100 * time.Millisecond).UnixNano()})
+
+			want := out
+			if tc.moves {
+				want = old
+			}
+			if got, _ := wfs.inodeToPath.GetPath(inode); got != want {
+				t.Errorf("the inode leads to %s, want %s", got, want)
+			}
+		})
+	}
+}

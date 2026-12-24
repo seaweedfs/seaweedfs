@@ -1332,6 +1332,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if listener != nil {
 		listener(invalidation)
 	}
+	if invalidation.Deleted && invalidation.WasDirectory {
+		wfs.inodeToPath.ForgetFileInode(invalidation.Path, invalidation.Inode)
+	}
 	// Noted before the names move, so that no request finds them moved and
 	// nothing noted.
 	losing := wfs.losingName(invalidation)

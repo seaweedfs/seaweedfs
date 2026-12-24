@@ -475,6 +475,16 @@ func (i *InodeToPath) dirStateOf(fullpath util.FullPath) *dirState {
 	return i.dirPaths[fullpath]
 }
 
+// ForgetFileInode notes that the directory stored with the number fileInode
+// left path: which one has the name next, the next lookup tells.
+func (i *InodeToPath) ForgetFileInode(path util.FullPath, fileInode uint64) {
+	i.Lock()
+	defer i.Unlock()
+	if d := i.dirStateOf(path); d != nil && d.fileInode == fileInode {
+		d.fileInode = 0
+	}
+}
+
 func (i *InodeToPath) HasPath(path util.FullPath) bool {
 	i.RLock()
 	defer i.RUnlock()
