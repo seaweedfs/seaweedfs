@@ -33,22 +33,33 @@ pub struct UploadIntakes {
 impl UploadIntakes {
     /// `held` tells the volumes this server still holds: as a volume gets its
     /// first gated upload, the idle intakes of the others are dropped, so the
-    /// intakes stay as many as the volumes held.
+    /// intakes stay as many as the volumes held. `held` is asked without the
+    /// lock, as a volume being closed or deleted holds the store.
     pub async fn enter(
         &self,
         vid: VolumeId,
         held: impl Fn(VolumeId) -> bool,
     ) -> UploadIntakeTicket {
-        let intake = {
+        let (intake, others) = {
             let mut volumes = self.volumes.lock().unwrap();
-            if !volumes.contains_key(&vid) {
-                volumes.retain(|v, intake| held(*v) || Arc::strong_count(intake) > 1);
-            }
-            volumes
+            let others: Vec<VolumeId> = if volumes.contains_key(&vid) {
+                Vec::new()
+            } else {
+                volumes.keys().copied().collect()
+            };
+            let intake = volumes
                 .entry(vid)
                 .or_insert_with(|| Arc::new(UploadIntake::new()))
-                .clone()
+                .clone();
+            (intake, others)
         };
+        let gone: Vec<VolumeId> = others.into_iter().filter(|v| !held(*v)).collect();
+        if !gone.is_empty() {
+            self.volumes
+                .lock()
+                .unwrap()
+                .retain(|v, intake| !gone.contains(v) || Arc::strong_count(intake) > 1);
+        }
         intake.enter(UPLOAD_INTAKE_MAX_WAIT).await
     }
 
@@ -330,5 +341,53 @@ mod tests {
         held.sort();
         assert_eq!(held, vec![2, 3, 4]);
         drop((busy, entering));
+    }
+
+    /// A volume check that waits, as on a store whose volume is being closed,
+    /// holds up only the upload that asked it, not the intakes of other volumes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn looks_up_an_intake_while_another_volume_check_waits() {
+        let intakes = Arc::new(UploadIntakes::default());
+        drop(intakes.enter(VolumeId(1), |_| true).await);
+        let (checking, checked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let pruning = tokio::spawn({
+            let intakes = intakes.clone();
+            async move {
+                let held = move |_| {
+                    checking.send(()).unwrap();
+                    released.recv().unwrap();
+                    false
+                };
+                drop(intakes.enter(VolumeId(2), held).await);
+            }
+        });
+        tokio::task::spawn_blocking(move || checked.recv().unwrap())
+            .await
+            .unwrap();
+
+        let (looked, looked_up) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let intakes = intakes.clone();
+            move || {
+                let ticket = futures::executor::block_on(intakes.enter(VolumeId(1), |_| true));
+                let _ = looked.send(ticket);
+            }
+        });
+        let ticket = looked_up
+            .recv_timeout(Duration::from_secs(5))
+            .expect("looking up a volume's intake waited for another volume's check");
+        drop(ticket);
+        release.send(()).unwrap();
+        pruning.await.unwrap();
+
+        let held: Vec<u32> = intakes
+            .volumes
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|v| v.0)
+            .collect();
+        assert_eq!(held, vec![2]);
     }
 }
