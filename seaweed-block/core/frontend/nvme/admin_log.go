@@ -69,8 +69,8 @@ func (s *Session) handleSMARTLogPage(req *Request, length uint32, offset uint64)
 
 func (s *Session) handleFirmwareSlotLogPage(req *Request, length uint32, offset uint64) error {
 	buf := make([]byte, firmwareSlotLogSize)
-	buf[0] = 1                             // AFI: slot 1 is active
-	copyPaddedWithSpace(buf[8:16], "0001") // FRS1: Identify's firmware revision
+	buf[0] = 1                                       // AFI: slot 1 is active
+	copyPaddedWithSpace(buf[8:16], firmwareRevision) // FRS1
 	s.enqueueLogPageResponse(req, buf, length, offset)
 	return nil
 }
