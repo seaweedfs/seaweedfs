@@ -56,7 +56,7 @@ func ServeStdio(options *SFTPServiceOptions, u *user.User, rw io.ReadWriteCloser
 		options.GrpcDialOption,
 		options.DataCenter,
 		options.FilerGroup,
-		u,
+		user.NewPrincipal(u),
 		options.FilerSigningKey,
 		options.FilerSigningExpiresAfter,
 		options.BucketsDir,

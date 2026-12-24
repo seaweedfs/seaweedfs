@@ -45,23 +45,8 @@ type SftpServer struct {
 	uploads   map[string][]*SeaweedSftpFileWriter
 }
 
-// NewSftpServer constructs the server for a concrete User.
-func NewSftpServer(filerAddr pb.ServerAddress, grpcDialOption grpc.DialOption, dataCenter, filerGroup string, u *user.User, filerSigningKey []byte, filerSigningExpiresAfter int, bucketsDir string) SftpServer {
-	return SftpServer{
-		filerAddr:                filerAddr,
-		grpcDialOption:           grpcDialOption,
-		dataCenter:               dataCenter,
-		filerGroup:               filerGroup,
-		user:                     u,
-		principal:                user.NewPrincipal(u),
-		filerSigningKey:          filerSigningKey,
-		filerSigningExpiresAfter: filerSigningExpiresAfter,
-		bucketsDir:               bucketsDir,
-	}
-}
-
-// NewSftpServerForPrincipal constructs the server for an authenticated Principal.
-func NewSftpServerForPrincipal(filerAddr pb.ServerAddress, grpcDialOption grpc.DialOption, dataCenter, filerGroup string, principal user.Principal, filerSigningKey []byte, filerSigningExpiresAfter int, bucketsDir string) SftpServer {
+// NewSftpServer constructs the server for an authenticated Principal.
+func NewSftpServer(filerAddr pb.ServerAddress, grpcDialOption grpc.DialOption, dataCenter, filerGroup string, principal user.Principal, filerSigningKey []byte, filerSigningExpiresAfter int, bucketsDir string) SftpServer {
 	return SftpServer{
 		filerAddr:                filerAddr,
 		grpcDialOption:           grpcDialOption,

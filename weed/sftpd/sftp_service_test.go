@@ -17,8 +17,8 @@ import (
 )
 
 // TestHandleSSHConnectionUsesPrincipal drives the real network login path
-// (SFTPService.handleSSHConnection -> NewSftpServerForPrincipal, where fs.user
-// is nil) with both an SFTP Stat and an md5sum exec request.
+// (SFTPService.handleSSHConnection -> NewSftpServer, where fs.user is nil)
+// with both an SFTP Stat and an md5sum exec request.
 func TestHandleSSHConnectionUsesPrincipal(t *testing.T) {
 	base := newExecTestServer(t)
 

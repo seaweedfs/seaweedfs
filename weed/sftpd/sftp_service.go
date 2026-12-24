@@ -222,7 +222,7 @@ func (s *SFTPService) handleSSHConnection(conn net.Conn, config *ssh.ServerConfi
 		sshConn.RemoteAddr(), sshConn.ClientVersion(), username)
 
 	// Create user-specific filesystem
-	userFs := NewSftpServerForPrincipal(
+	userFs := NewSftpServer(
 		s.options.Filer,
 		s.options.GrpcDialOption,
 		s.options.DataCenter,
