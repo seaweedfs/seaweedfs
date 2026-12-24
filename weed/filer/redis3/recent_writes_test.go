@@ -219,13 +219,12 @@ func TestWriteDuringAReplicaRead(t *testing.T) {
 	}
 	store.recent = filer.NewRecentWrites()
 	mime = "second"
+	var listed []string
 	if _, err := store.ListDirectoryEntries(filer.WithReplicaRead(ctx), "/drive", "", true, 10, func(e *filer.Entry) (bool, error) {
-		if e.Mime != mime {
-			t.Errorf("listed %s", e.Mime)
-		}
+		listed = append(listed, e.Mime)
 		return true, nil
-	}); err != nil {
-		t.Fatal(err)
+	}); err != nil || !slices.Equal(listed, []string{mime}) {
+		t.Fatalf("listed %v, %v", listed, err)
 	}
 }
 
