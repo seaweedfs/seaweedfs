@@ -2,11 +2,13 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
 	"os"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	"golang.org/x/crypto/ssh"
 )
@@ -20,10 +22,10 @@ import (
 // keys are rejected. The SSH login username must appear in the cert's
 // ValidPrincipals list and must resolve to an existing user in the store.
 type CertificateAuthenticator struct {
-	userStore  user.Store
-	enabled    bool
-	trustedCAs []ssh.PublicKey
-	checker    *ssh.CertChecker
+	lookupStore user.LookupStore
+	enabled     bool
+	trustedCAs  []ssh.PublicKey
+	checker     *ssh.CertChecker
 }
 
 // NewCertificateAuthenticator constructs a CertificateAuthenticator.
@@ -31,13 +33,18 @@ type CertificateAuthenticator struct {
 // more CA public keys in OpenSSH authorized_keys format (one per line).
 func NewCertificateAuthenticator(userStore user.Store, enabled bool, caKeysFile string) (*CertificateAuthenticator, error) {
 	a := &CertificateAuthenticator{
-		userStore: userStore,
-		enabled:   enabled,
+		enabled: enabled,
 	}
 
 	if !enabled {
 		return a, nil
 	}
+
+	lookupStore, ok := userStore.(user.LookupStore)
+	if !ok {
+		return nil, fmt.Errorf("certificate auth requires a user store that supports username lookup")
+	}
+	a.lookupStore = lookupStore
 
 	if caKeysFile == "" {
 		return nil, fmt.Errorf("certificate auth enabled but no trustedUserCAKeysFile provided")
@@ -107,22 +114,20 @@ func (a *CertificateAuthenticator) Authenticate(conn ssh.ConnMetadata, key ssh.P
 	}
 
 	// The SSH login user must exist in the SeaweedFS user store.
-	if _, err := a.userStore.GetUser(username); err != nil {
+	principal, err := a.lookupStore.Lookup(context.Background(), username)
+	if err != nil {
 		var notFound *user.UserNotFoundError
 		if errors.As(err, &notFound) {
 			return nil, fmt.Errorf("user %q not found", username)
 		}
+		glog.Errorf("sftp certificate auth store error for %q: %v", username, err)
 		return nil, fmt.Errorf("lookup user %q: %w", username, err)
 	}
+	if principal == nil {
+		return nil, fmt.Errorf("user %q not found", username)
+	}
 
-	if perms == nil {
-		perms = &ssh.Permissions{}
-	}
-	if perms.Extensions == nil {
-		perms.Extensions = map[string]string{}
-	}
-	perms.Extensions["username"] = username
-	return perms, nil
+	return withPrincipal(perms, principal), nil
 }
 
 // loadAuthorizedKeysFile parses an authorized_keys-style file and returns
