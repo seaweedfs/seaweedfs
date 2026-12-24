@@ -45,9 +45,10 @@ func (wfs *WFS) isDirectAppend(in *fuse.WriteIn) bool {
 // by O_SYNC or O_DSYNC on its open or RWF_SYNC or RWF_DSYNC on the write
 // (Linux's O_SYNC holds the O_DSYNC bit). The kernel syncs such a write only
 // when it goes through the page cache, so Write syncs it before replying.
-// Every open of a CSI-encrypting mount is direct. An append handle may be
-// direct whatever this mount's options, from the mount it took over from.
-func (wfs *WFS) isSyncDirectWrite(in *fuse.WriteIn) bool {
-	return in.Flags&syscall.O_SYNC != 0 &&
-		(wfs.option.SSES3CSIWrite || wfs.fhMap.isAppendHandle(FileHandleId(in.Fh)))
+// Every open of a CSI-encrypting mount is direct. A cached write is left to the
+// kernel, which syncs it once all of its requests are in. An append handle a
+// handover brought may be direct whatever this mount's options.
+func (wfs *WFS) isSyncDirectWrite(fh *FileHandle, in *fuse.WriteIn) bool {
+	return in.Flags&syscall.O_SYNC != 0 && (wfs.option.SSES3CSIWrite ||
+		(wfs.appendsBypassPageCache() || fh.takenOver) && wfs.fhMap.isAppendHandle(FileHandleId(in.Fh)))
 }

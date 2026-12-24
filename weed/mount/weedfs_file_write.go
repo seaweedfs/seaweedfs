@@ -48,7 +48,7 @@ func (wfs *WFS) isAppendWrite(in *fuse.WriteIn) bool {
 func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (written uint32, code fuse.Status) {
 	fh := wfs.GetHandle(FileHandleId(in.Fh))
 	var givenUp uint64
-	if fh != nil && wfs.isSyncDirectWrite(in) {
+	if fh != nil && wfs.isSyncDirectWrite(fh, in) {
 		givenUp = fh.givenUp.Load()
 		// After the handle's lock is released: the flush takes it.
 		defer func() {
