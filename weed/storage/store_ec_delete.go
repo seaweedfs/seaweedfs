@@ -17,7 +17,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
-func (s *Store) DeleteEcShardNeedle(ecVolume *erasure_coding.EcVolume, n *needle.Needle, cookie types.Cookie) (int64, error) {
+// DeleteEcShardNeedle reads the needle into n and deletes it. check, when not
+// nil, sees the needle before it is deleted and can refuse the delete.
+func (s *Store) DeleteEcShardNeedle(ecVolume *erasure_coding.EcVolume, n *needle.Needle, check func() error) (int64, error) {
 
 	needleId := n.Id
 	count, err := s.ReadEcShardNeedle(ecVolume.VolumeId, n, nil)
@@ -35,9 +37,10 @@ func (s *Store) DeleteEcShardNeedle(ecVolume *erasure_coding.EcVolume, n *needle
 		return 0, err
 	}
 
-	// cookie == 0 indicates SkipCookieCheck was requested (e.g., orphan cleanup)
-	if cookie != 0 && cookie != n.Cookie {
-		return 0, fmt.Errorf("unexpected cookie %x", cookie)
+	if check != nil {
+		if err = check(); err != nil {
+			return 0, err
+		}
 	}
 
 	if err = s.doDeleteNeedleFromAtLeastOneRemoteEcShards(ecVolume, n.Id); err != nil {
