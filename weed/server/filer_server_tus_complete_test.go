@@ -165,9 +165,10 @@ func TestFilerServer_tusCreateHandler_EmptyUpload(t *testing.T) {
 	for name, tc := range map[string]struct {
 		headers map[string]string
 		created bool
+		offset  string
 	}{
 		"creation":             {headers: nil, created: true},
-		"creation with upload": {headers: map[string]string{"Content-Type": "application/offset+octet-stream"}, created: true},
+		"creation with upload": {headers: map[string]string{"Content-Type": "application/offset+octet-stream"}, created: true, offset: "0"},
 		"partial":              {headers: map[string]string{"Upload-Concat": TusConcatPartial}, created: false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -179,6 +180,9 @@ func TestFilerServer_tusCreateHandler_EmptyUpload(t *testing.T) {
 			fs.tusHandler(rec, req)
 			if rec.Code != http.StatusCreated {
 				t.Fatalf("POST = %d %s, want %d", rec.Code, rec.Body, http.StatusCreated)
+			}
+			if got := rec.Header().Get("Upload-Offset"); got != tc.offset {
+				t.Fatalf("Upload-Offset = %q, want %q", got, tc.offset)
 			}
 
 			entry, err := store.FindEntry(context.Background(), "/buckets/data/empty.txt")

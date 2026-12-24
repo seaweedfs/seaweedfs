@@ -293,11 +293,8 @@ func (fs *FilerServer) tusCreateHandler(w http.ResponseWriter, r *http.Request, 
 				http.Error(w, "Failed to write data", http.StatusInternalServerError)
 				return
 			}
-
-			// Update offset in response header
-			w.Header().Set("Upload-Offset", strconv.FormatInt(bytesWritten, 10))
 		}
-		// ContentLength == 0 is allowed, just proceed to respond
+		w.Header().Set("Upload-Offset", strconv.FormatInt(bytesWritten, 10))
 	}
 
 	// Check if upload is complete, as an empty one is with no PATCH to follow; a
