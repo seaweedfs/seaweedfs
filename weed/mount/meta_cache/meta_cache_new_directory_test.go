@@ -289,3 +289,48 @@ func TestNewDirectoryListingDoesNotPublishWithoutItsRows(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The floor and child versions an earlier directory's listing left must not
+// filter the event of a file made in the new one by a filer whose clock is behind.
+func TestNewDirectoryLeavesTheVersionsOfAnEarlierOne(t *testing.T) {
+	ctx, dir := context.Background(), util.FullPath("/dir")
+	event := func(tsNs int64, old, new *filer_pb.Entry) *filer_pb.SubscribeMetadataResponse {
+		change := &filer_pb.EventNotification{OldEntry: old, NewEntry: new}
+		if new != nil {
+			change.NewParentPath = string(dir)
+		}
+		return &filer_pb.SubscribeMetadataResponse{Directory: string(dir), TsNs: tsNs, EventNotification: change}
+	}
+	for _, name := range []string{"f", "gone"} {
+		t.Run(name, func(t *testing.T) {
+			mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
+			defer mc.Shutdown()
+			mc.SetUncacheFn(func(dir util.FullPath) { cached[dir] = false })
+			if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := mc.CompleteDirectoryBuild(ctx, dir, 1500, nil); err != nil {
+				t.Fatal(err)
+			}
+			for _, resp := range []*filer_pb.SubscribeMetadataResponse{
+				event(1550, nil, fileEntry("gone", 1)),
+				event(1600, fileEntry("gone", 1), nil),
+			} {
+				if err := mc.ApplyMetadataResponse(ctx, resp, SubscriberMetadataResponseApplyOptions); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mc.BeginNewDirectory(dir)
+			mc.PublishNewDirectory(ctx, dir, 7, 2000, true)
+			if !mc.IsDirectoryCached(dir) {
+				t.Fatal("the new directory is not cached")
+			}
+			if err := mc.ApplyMetadataResponse(ctx, event(1400, nil, fileEntry(name, 1)), SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := mc.FindEntry(ctx, dir.Child(name)); err != nil && mc.IsDirectoryCached(dir) {
+				t.Errorf("cached without the file made in it: %v", err)
+			}
+		})
+	}
+}

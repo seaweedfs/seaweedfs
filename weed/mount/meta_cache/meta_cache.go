@@ -391,6 +391,10 @@ func (mc *MetaCache) PublishNewDirectory(ctx context.Context, dirPath util.FullP
 		mc.uncacheLocked(dirPath)
 		return
 	}
+	// The versions an earlier directory's listing left are not of its entries.
+	delete(mc.dirVersionFloors, dirPath)
+	delete(mc.dirSections, dirPath)
+	mc.deleteChildVersionRecordsLocked(ctx, dirPath)
 	mc.markCachedFn(dirPath)
 	mc.madeDirs[dirPath] = madeDirectory{inode, tsNs}
 }
