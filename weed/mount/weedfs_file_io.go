@@ -112,7 +112,7 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		// An encrypted file bypasses the page cache (encryptedOpenFlags).
 		if openFlags == 0 && in.Flags&fuse.O_ANYWRITE == 0 {
 			if entry := fileHandle.GetEntry(); entry != nil && entry.Attributes != nil {
-				wfs.applyKeepCacheFlag(in.NodeId, entry, out)
+				wfs.applyKeepCacheFlag(in.NodeId, entry, contentHash(fileHandle.baseEntry.Load()), out)
 			}
 		}
 		// OPEN carries no attributes: the kernel reads this entry under the
@@ -152,13 +152,10 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
  */
 const openMtimeCacheMaxSize = 8192
 
-// applyKeepCacheFlag compares the entry's mtime and content against the
-// last-seen ones and sets FOPEN_KEEP_CACHE when unchanged.
-func (wfs *WFS) applyKeepCacheFlag(inode uint64, entry *LockedEntry, out *fuse.OpenOut) {
-	entry.Lock()
-	attributes := entry.GetAttributes()
-	current := [2]int64{attributes.GetMtime()*int64(time.Second) + int64(attributes.GetMtimeNs()), contentHash(entry.Entry)}
-	entry.Unlock()
+// applyKeepCacheFlag compares the entry's mtime and the hash of its content
+// against the last-seen ones and sets FOPEN_KEEP_CACHE when unchanged.
+func (wfs *WFS) applyKeepCacheFlag(inode uint64, entry *LockedEntry, content int64, out *fuse.OpenOut) {
+	current := [2]int64{entry.Attributes.Mtime*int64(time.Second) + int64(entry.Attributes.MtimeNs), content}
 	wfs.openMtimeMu.Lock()
 	prev, loaded := wfs.openMtimeCache[inode]
 	if loaded && prev == current {
@@ -178,11 +175,12 @@ func (wfs *WFS) applyKeepCacheFlag(inode uint64, entry *LockedEntry, out *fuse.O
 var contentHashSeed = maphash.MakeSeed()
 
 // contentHash tells the content of an entry from another one: a file can be
-// written over and get its old mtime back, as cp -p does.
+// written over and get its old mtime back, as cp -p does. An open takes it of
+// the handle's base, which is not changed in place as the entry is by writes.
 func contentHash(entry *filer_pb.Entry) int64 {
 	var hash maphash.Hash
 	hash.SetSeed(contentHashSeed)
-	hash.Write(entry.Content)
+	hash.Write(entry.GetContent())
 	var extent [16]byte
 	for _, chunk := range entry.GetChunks() {
 		hash.WriteString(chunk.GetFileIdString())
