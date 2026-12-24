@@ -47,11 +47,17 @@ func (wfs *WFS) isAppendWrite(in *fuse.WriteIn) bool {
  */
 func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (written uint32, code fuse.Status) {
 	fh := wfs.GetHandle(FileHandleId(in.Fh))
+	var givenUp uint64
 	if fh != nil && wfs.isSyncDirectWrite(in) {
+		givenUp = fh.givenUp.Load()
 		// After the handle's lock is released: the flush takes it.
 		defer func() {
 			if code == fuse.OK {
 				code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+				// A flush in parallel may have given these bytes up first.
+				if code == fuse.OK && fh.givenUp.Load() != givenUp {
+					code = fuse.EIO
+				}
 			}
 		}()
 	}
@@ -81,6 +87,8 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	// Bytes are given up under this lock, so none of these yet.
+	givenUp = fh.givenUp.Load()
 	if wfs.shuttingDown.Load() {
 		return 0, fuse.EIO
 	}
