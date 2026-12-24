@@ -391,9 +391,13 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 		// Kept, as unknown, until the kernel has the notify: an open that
 		// comes before that sends one too, where no record would send none.
 		// With lateAttrReplies it finds this one's reason in the record, and
-		// unknown would tell it that the reply does not count any more.
+		// unknown would tell it that the reply does not count any more. Of
+		// the replies that carried something else than current only lateAt
+		// counts: one that carries current, during the notify, is no mix.
 		if covered = record.reply; !wfs.lateAttrReplies {
 			record.unknown = stale
+		} else {
+			record.kernelAttr, record.mixed = current, false
 		}
 	} else {
 		wfs.dropKernelAttr(inode)
@@ -429,9 +433,8 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 		return
 	}
 	// This kernel may still apply one from before it: the record stays, for a
-	// later change to be compared with. Of the replies that carried something
-	// else than current only lateAt counts.
-	record.kernelAttr, record.mixed, record.unknown = current, false, false
+	// later change to be compared with.
+	record.unknown = false
 }
 
 func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {

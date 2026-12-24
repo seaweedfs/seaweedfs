@@ -1210,6 +1210,18 @@ func TestNotifyBeforeLateAttrReply(t *testing.T) {
 		k.wantAttrNotify("open of the changed entry")
 		pollUntil(k, k.wfs.kernelAttrLifetime())
 	})
+	// A reply that carries current does not move the end of the late one.
+	t.Run("later reply during the notify", func(t *testing.T) {
+		k := start(t)
+		k.store(200, 1001, 0)
+		k.duringNotify = func() {
+			k.advance(time.Second)
+			k.getAttr()
+		}
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open of the changed entry")
+		pollUntil(k, k.wfs.kernelAttrLifetime()-time.Second)
+	})
 	t.Run("kernel without the inode at first", func(t *testing.T) {
 		k := start(t)
 		k.notifyStatus = fuse.ENOENT
