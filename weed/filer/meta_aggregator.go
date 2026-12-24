@@ -356,8 +356,16 @@ func (ma *MetaAggregator) notePeerStore(peer pb.ServerAddress, stopChan <-chan s
 func (ma *MetaAggregator) SharesStore(peer pb.ServerAddress) bool {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
-	for followed, shares := range ma.peerSharesStore {
-		if shares && followed.Equals(peer) {
+	return ma.peerSharesStore[peer]
+}
+
+// followsWriter reports whether the filer that a log file names as its writer is
+// followed and runs on this filer's store. Its gRPC port may be another one now.
+func (ma *MetaAggregator) followsWriter(writer pb.ServerAddress) bool {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	for peer, shares := range ma.peerSharesStore {
+		if shares && peer.Equals(writer) {
 			return true
 		}
 	}

@@ -407,7 +407,7 @@ func (f *Filer) skipsLogFile(ctx context.Context, logFile *Entry, fileTsNs int64
 	if writer == "" || writer.Equals(f.Dlm.Host) {
 		return false
 	}
-	return !followingSelf || f.MetaAggregator.SharesStore(writer)
+	return !followingSelf || f.MetaAggregator.followsWriter(writer)
 }
 
 // BoundLogFileEnd bounds the position that a read under WithOwnLogFiles takes
