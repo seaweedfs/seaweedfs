@@ -861,8 +861,9 @@ func TestPresignedQueryHeaders(t *testing.T) {
 	}
 
 	const query = "x-amz-meta-foo=bar&x-amz-tagging=k%3Dv&x-amz-storage-class=STANDARD_IA&x-amz-server-side-encryption=AES256"
-	for _, method := range []string{http.MethodPut, http.MethodPost} {
-		r := presign(method, query, nil)
+	for _, prefix := range []string{http.MethodPut + " ", http.MethodPost + " uploads&"} {
+		method, uploads, _ := strings.Cut(prefix, " ")
+		r := presign(method, uploads+query, nil)
 		require.Equal(t, s3err.ErrNone, verify(r), method)
 		assert.Equal(t, "bar", r.Header.Get("X-Amz-Meta-Foo"), method)
 		assert.Equal(t, "k=v", r.Header.Get(s3_constants.AmzObjectTagging), method)
@@ -887,6 +888,14 @@ func TestPresignedQueryHeaders(t *testing.T) {
 		r = presign(method, "partNumber=1&uploadId=u&"+query, nil)
 		require.Equal(t, s3err.ErrNone, verify(r), method)
 		assert.Empty(t, r.Header.Get(s3_constants.AmzServerSideEncryption), method)
+	}
+
+	// Subresources and other object POSTs store none of these settings.
+	for _, target := range []string{"PUT renameObject", "PUT tagging", "POST restore"} {
+		method, subresource, _ := strings.Cut(target, " ")
+		r = presign(method, subresource+"&"+query, nil)
+		require.Equal(t, s3err.ErrNone, verify(r), target)
+		assert.Empty(t, r.Header.Get(s3_constants.AmzServerSideEncryption), target)
 	}
 
 	// A request with no object, such as an STS call, takes no upload settings.
