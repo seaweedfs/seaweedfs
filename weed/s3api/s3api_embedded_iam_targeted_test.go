@@ -367,8 +367,8 @@ func mustParseIamTargetedTestPolicy(t *testing.T) (doc policy_engine.PolicyDocum
 // reads each time it is told of a group: the group's inline policies.
 type groupStore struct {
 	*memory.MemoryStore
-	refusePolicy, refuseDelete bool
-	told                       []string
+	refusePolicy, refuseDelete, refusePolicyDelete bool
+	told                                           []string
 }
 
 func (s *groupStore) tell(group string) {
@@ -399,6 +399,13 @@ func (s *groupStore) PutGroupInlinePolicy(ctx context.Context, groupName, policy
 		return errors.New("write refused")
 	}
 	return s.MemoryStore.PutGroupInlinePolicy(ctx, groupName, policyName, doc)
+}
+
+func (s *groupStore) DeleteGroupInlinePolicy(ctx context.Context, groupName, policyName string) error {
+	if s.refusePolicyDelete {
+		return errors.New("delete refused")
+	}
+	return s.MemoryStore.DeleteGroupInlinePolicy(ctx, groupName, policyName)
 }
 
 // groups returns what the store has of the groups devs and eng: their inline
@@ -459,6 +466,28 @@ func TestEmbeddedIamGroupRenameFailureKeepsOldGroup(t *testing.T) {
 	_, iamErr = api.ExecuteAction(context.Background(), rename, false, "")
 	require.NotNil(t, iamErr)
 	assert.Equal(t, map[string][]string{"devs": {"guard"}, "eng": {"guard"}}, store.groups(t))
+}
+
+func TestEmbeddedIamGroupNameIsReusedWithoutItsOldPolicies(t *testing.T) {
+	api, store := newGroupWithInlinePolicy(t)
+	store.refusePolicyDelete = true
+	executeAction(t, api, url.Values{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"eng"}})
+	require.Equal(t, map[string][]string{"devs": {"guard"}, "eng": {"guard"}}, store.groups(t))
+
+	create := url.Values{"Action": {"CreateGroup"}, "GroupName": {"devs"}}
+	_, iamErr := api.ExecuteAction(context.Background(), create, false, "")
+	require.NotNil(t, iamErr, "the new group would have the policy of the old one")
+
+	store.refusePolicyDelete = false
+	executeAction(t, api, create)
+	assert.Equal(t, []string{"guard"}, store.groups(t)["eng"])
+	assert.Empty(t, store.groups(t)["devs"])
+
+	// A rename does not add to what is left under the new name either.
+	api, store = newGroupWithInlinePolicy(t)
+	require.NoError(t, store.PutGroupInlinePolicy(context.Background(), "eng", "old", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+	executeAction(t, api, url.Values{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"eng"}})
+	assert.Equal(t, map[string][]string{"eng": {"guard"}}, store.groups(t))
 }
 
 func TestEmbeddedIamDeleteGroupWithInlinePolicy(t *testing.T) {
