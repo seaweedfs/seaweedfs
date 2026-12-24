@@ -73,7 +73,7 @@ func (p *peerClock) claim(claimTsNs int64, now time.Time) {
 			p.warned = now
 			glog.Warningf("the clock of filer %s is %v ahead, too far to follow: changes made on this filer can be dropped as older ones until the clocks are set right", p.peer, time.Duration(leadNs))
 		}
-		return
+		leadNs = 0 // counts as not ahead, and what it showed before runs out
 	}
 	p.lead.note(leadNs, now)
 	p.inflight.followClock(leadNs, now)

@@ -93,6 +93,13 @@ func TestClockLeadWhileAPeerIsBehind(t *testing.T) {
 		fast.event(at)
 		expect(time.Millisecond, "while it is behind again, two windows after its clock was set back")
 	})
+	everySecondFor(2*clockLeadWindow, func() { claim(&fast, time.Second) })
+	everySecondFor(10*time.Minute, func() {
+		fast.event(at)
+		expect(0, "while it is behind, two windows after its clock went too far ahead")
+	})
+	claim(&fast, 5*time.Millisecond)
+	expect(5*time.Millisecond, "after its clock was set right")
 	everySecondFor(2*clockLeadWindow, func() { other.event(at) })
 	expect(0, "two windows after the fast peer is gone")
 }
