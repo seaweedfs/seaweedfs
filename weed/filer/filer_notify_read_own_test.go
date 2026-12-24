@@ -203,6 +203,15 @@ func TestLocalLogReadAfterRestartKeepsToOwnFiles(t *testing.T) {
 	if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background(), false)); !equalStrings(got, want) {
 		t.Errorf("local refs = %v with a filer on a host of the same name that wrote since the start, want %v", got, want)
 	}
+
+	// Nor can one named since the start, also for this filer.
+	addSharedLogTestFile(t, f, peerId, f.startedTsNs+int64(70*time.Second))
+	named33 := entries[string(util.NewFullPath(string(peerTestLogDay("2026-10-25").FullPath), "12-33.0000beef"))]
+	named33.Extended = map[string][]byte{ExtLogWriterKey: []byte(peer), ExtLogWriterHostKey: []byte(f.logWriterHost())}
+	named33.Chunks[0].ModifiedTsNs = f.startedTsNs + int64(71*time.Second)
+	if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background(), true)); !equalStrings(got, allFiles) {
+		t.Errorf("refs for this filer = %v with a filer on a host of the same name that named a file since the start, want %v", got, allFiles)
+	}
 }
 
 // TestLocalLogReadKeepsFilesFromBeforeStart: a file from before this process

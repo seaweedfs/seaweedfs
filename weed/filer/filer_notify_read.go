@@ -408,19 +408,18 @@ func (f *Filer) skipsLogFile(ctx context.Context, logFile *Entry, fileTsNs int64
 		// filer still has in memory, and must not come before them.
 		return true
 	}
+	shared := f.MetaAggregator != nil && f.MetaAggregator.storeShared.Load()
+	if shared && fileTsNs >= f.startedTsNs {
+		// Named since this start, so not by an earlier run.
+		return true
+	}
 	followed := writer != "" && f.MetaAggregator != nil && f.MetaAggregator.followsWriter(writer)
 	if host != "" && host == f.logWriterHost() && !followed {
 		// Written by an earlier run at another address. A filer that is
 		// followed is another one, even if its host has the same name.
 		return false
 	}
-	if f.MetaAggregator == nil || !f.MetaAggregator.storeShared.Load() {
-		return false
-	}
-	if fileTsNs >= f.startedTsNs {
-		return true
-	}
-	return writer != "" && (!followingSelf || followed)
+	return shared && writer != "" && (!followingSelf || followed)
 }
 
 // BoundLogFileEnd bounds the position that a read under WithOwnLogFiles takes
