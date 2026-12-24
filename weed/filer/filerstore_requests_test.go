@@ -140,6 +140,10 @@ func TestStoreRequestsKeepTheMetrics(t *testing.T) {
 		&namedStubStore{newStubFilerStore(), "requests-kept-1"},
 		&namedStubStore{newStubFilerStore(), "requests-kept-2"},
 	}
+	var counted, timed [2]int
+	for i, store := range stores {
+		counted[i], timed[i] = storeRequestsMade(t, store.GetName(), "find")
+	}
 	const goroutines, rounds = 8, 500
 	var wg sync.WaitGroup
 	for range goroutines {
@@ -150,9 +154,10 @@ func TestStoreRequestsKeepTheMetrics(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	for _, store := range stores {
-		if counted, timed := storeRequestsMade(t, store.GetName(), "find"); counted != goroutines*rounds/2 || timed != counted {
-			t.Errorf("%s: %d counted and %d timed, want %d each", store.GetName(), counted, timed, goroutines*rounds/2)
+	for i, store := range stores {
+		c, d := storeRequestsMade(t, store.GetName(), "find")
+		if c, d = c-counted[i], d-timed[i]; c != goroutines*rounds/2 || d != c {
+			t.Errorf("%s: %d counted and %d timed, want %d each", store.GetName(), c, d, goroutines*rounds/2)
 		}
 	}
 	if first, second := requests.of("requests-kept-1"), requests.of("requests-kept-2"); first != requests.of("requests-kept-1") || second != requests.of("requests-kept-2") {
