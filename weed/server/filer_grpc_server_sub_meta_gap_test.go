@@ -97,6 +97,24 @@ func TestResolveGapResume(t *testing.T) {
 			wantAdvance:     true,
 		},
 		{
+			// A log marked evicted before its first entry came: memory refuses
+			// the position below that entry, so the resume went nowhere.
+			name:            "earliest on the eviction mark must NOT skip below the mark",
+			currentTsNs:     ago(40 * time.Second),
+			earliestMemTsNs: ago(30 * time.Second),
+			flushedTsNs:     ago(10 * time.Second),
+			lastEvictedTsNs: ago(30 * time.Second),
+			wantAdvance:     false,
+		},
+		{
+			name:            "earliest right after the eviction mark skips to the mark",
+			currentTsNs:     ago(40 * time.Second),
+			earliestMemTsNs: ago(30*time.Second) + 1,
+			flushedTsNs:     ago(10 * time.Second),
+			lastEvictedTsNs: ago(30 * time.Second),
+			wantAdvance:     true,
+		},
+		{
 			name:            "memory not ahead of current must NOT skip",
 			currentTsNs:     ago(20 * time.Second),
 			earliestMemTsNs: ago(40 * time.Second),

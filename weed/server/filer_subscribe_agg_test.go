@@ -16,6 +16,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -502,6 +503,57 @@ func TestSubscribeLoop_AggregatedChunkClientReachesMemory(t *testing.T) {
 			h.appendAggregated(live)
 			reportPeersAt(ma, live, flushed)
 			waitForEventsAtLeastOnce(t, r, []int64{live}, 3*time.Second)
+		})
+	}
+}
+
+// appendAggregatedMarker files the empty event with which a peer ends its log
+// files, as the aggregator does.
+func (h *subscribeHarness) appendAggregatedMarker(tsNs int64) {
+	h.t.Helper()
+	data, err := proto.Marshal(&filer_pb.SubscribeMetadataResponse{EventNotification: &filer_pb.EventNotification{}, TsNs: tsNs})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if err := h.f.MetaAggregator.MetaLogBuffer.AddDataToBuffer(nil, data, tsNs); err != nil {
+		h.t.Fatalf("append aggregated marker: %v", err)
+	}
+}
+
+// TestSubscribeLoop_AggregatedCrossesTheStartMark: a filer that starts reads
+// its peers' logs from a minute before on, and marks the aggregated log as
+// evicted up to there. A peer that has log files from around then ends them
+// with an empty event at the position it was asked for, so that the first entry
+// in memory is on the mark, or below it for a peer read from further back. A
+// subscriber from before was sent right below that first entry, where memory
+// refuses it, and tried again at once, for as long as no new log file came.
+func TestSubscribeLoop_AggregatedCrossesTheStartMark(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		firstEntry time.Duration // from the mark
+		readsFiles bool          // the client reads the log files itself
+	}{
+		{name: "first entry on the mark"},
+		{name: "first entry on the mark, client reads log files", readsFiles: true},
+		{name: "first entry below the mark", firstEntry: -30 * time.Second},
+		{name: "first entry below the mark, client reads log files", firstEntry: -30 * time.Second, readsFiles: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSubscribeHarness(t)
+			ma := h.startAggregator()
+
+			now := time.Now()
+			mark := now.Add(-4 * time.Minute)
+			ma.MetaLogBuffer.MarkEvictedThrough(mark.UnixNano())
+			h.appendAggregatedMarker(mark.Add(tc.firstEntry).UnixNano())
+			live := now.Add(-time.Second).UnixNano()
+			h.appendAggregated(live)
+			reportPeers(ma, now.UnixNano())
+
+			r := h.subscribeAggregated(mark.Add(-time.Minute).UnixNano(), func(req *filer_pb.SubscribeMetadataRequest) {
+				req.ClientSupportsMetadataChunks = tc.readsFiles
+			})
+			waitForEvents(t, r, []int64{live}, 3*time.Second)
 		})
 	}
 }
