@@ -1128,7 +1128,7 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 		}
 		if isPresigned {
 			// A header repeating a signed query value adds nothing.
-			if values, ok := queryHeaders[name]; ok && slices.Equal(values, r.Header[name]) {
+			if values, ok := queryHeaders[name]; ok && slices.Equal(values, slices.Sorted(slices.Values(r.Header[name]))) {
 				continue
 			}
 			if _, exempt := presignedSigV4ProtocolHeaders[lower]; exempt {

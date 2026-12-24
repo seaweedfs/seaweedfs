@@ -922,6 +922,10 @@ func TestPresignedQueryHeaders(t *testing.T) {
 	r.Header.Set("X-Amz-Meta-Foo", "other")
 	assert.Equal(t, s3err.ErrSignatureDoesNotMatch, verify(r))
 
+	r = presign(http.MethodPut, "x-amz-meta-foo=b&x-amz-meta-foo=a", nil)
+	r.Header["X-Amz-Meta-Foo"] = []string{"b", "a"}
+	assert.Equal(t, s3err.ErrNone, verify(r))
+
 	// Only a request that takes the query value may repeat it as a header.
 	for _, subresource := range []string{"", "renameObject&"} {
 		r = presign(http.MethodPut, subresource+"x-amz-server-side-encryption=AES256", nil)
