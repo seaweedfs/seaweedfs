@@ -437,3 +437,33 @@ func TestCompleteMultipartUploadRejectsInvalidResends(t *testing.T) {
 		}
 	}
 }
+
+func TestCompleteMultipartUploadChecksObjectSize(t *testing.T) {
+	for _, tc := range []struct {
+		name, size string
+		code       s3err.ErrorCode
+	}{
+		{"matching", "11", s3err.ErrNone},
+		{"too large", "12", s3err.ErrInvalidRequest},
+		{"not a number", "eleven", s3err.ErrInvalidRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+			s3a := newCompleteTestServer(t, f)
+			r := httptest.NewRequest("POST", "/b/a.bin?uploadId=u1", nil)
+			r.Header.Set(s3_constants.AmzMpObjectSize, tc.size)
+			input := &s3.CompleteMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("a.bin"), UploadId: aws.String("u1")}
+			parts := &CompleteMultipartUpload{Parts: []CompletedPart{{PartNumber: 1, ETag: `"5eb63bbbe01eeed093cb22bb8f5acdc3"`}}}
+
+			if _, code := s3a.completeMultipartUpload(r, input, parts); code != tc.code {
+				t.Fatalf("code = %v, want %v", s3err.GetAPIError(code).Code, s3err.GetAPIError(tc.code).Code)
+			}
+			if committed := f.entries[s3a.bucketDir("b")]["a.bin"] != nil; committed != (tc.code == s3err.ErrNone) {
+				t.Errorf("object committed = %v", committed)
+			}
+			if _, kept := f.entries[s3a.genUploadsFolder("b")]["u1"]; kept == (tc.code == s3err.ErrNone) {
+				t.Errorf("upload kept = %v", kept)
+			}
+		})
+	}
+}
