@@ -3793,6 +3793,24 @@ pub async fn post_handler(
     } else {
         None
     };
+    // Memory may have run short while the upload waited.
+    if intake.is_some()
+        && !is_replica_forward
+        && let Some(resp) = refuse_for_memory_pressure(
+            &state,
+            &method,
+            request.version(),
+            declared_length,
+            Some(&query),
+            memory_pressure::KIND_WRITE,
+        )
+        .await
+    {
+        if resp.headers().contains_key(header::CONNECTION) {
+            hold_unread_body(request);
+        }
+        return resp;
+    }
 
     let content_type_str = headers
         .get(header::CONTENT_TYPE)
@@ -12663,6 +12681,39 @@ pub(crate) mod tests {
         for response in futures::future::join_all(uploads).await {
             assert_eq!(response.unwrap().status(), StatusCode::CREATED);
         }
+    }
+
+    #[tokio::test]
+    async fn http_upload_that_waited_into_memory_pressure_is_refused() {
+        use crate::server::upload_intake::UPLOAD_INTAKE_MIN_WINDOW;
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let mut held = Vec::new();
+        for _ in 0..UPLOAD_INTAKE_MIN_WINDOW {
+            held.push(state.upload_intakes.enter(VolumeId(1)).await);
+        }
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{:x}{TEST_COOKIE:08x}", 0x7e7a_0d00u64))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::EXPECT, "100-continue")
+            .body(Body::from(vec![7u8; 64 * 1024]))
+            .unwrap();
+        let upload = tokio::spawn(
+            super::super::volume_server::build_admin_router(state.clone()).oneshot(request),
+        );
+        for _ in 0..5000 {
+            if state.upload_intakes.waiters(VolumeId(1)) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(state.upload_intakes.waiters(VolumeId(1)), 1);
+        let _lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        drop(held);
+        let response = upload.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

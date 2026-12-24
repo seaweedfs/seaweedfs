@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use crate::storage::types::VolumeId;
 
 pub const UPLOAD_INTAKE_MAX_WAIT: Duration = Duration::from_secs(1);
-const UPLOAD_INTAKE_MIN_WINDOW: usize = 2;
+pub(crate) const UPLOAD_INTAKE_MIN_WINDOW: usize = 2;
 const UPLOAD_INTAKE_MAX_WINDOW: usize = 64;
 
 #[derive(Default)]
@@ -40,6 +40,15 @@ impl UploadIntakes {
             .or_insert_with(|| Arc::new(UploadIntake::new()))
             .clone();
         intake.enter(UPLOAD_INTAKE_MAX_WAIT).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiters(&self, vid: VolumeId) -> usize {
+        self.volumes
+            .lock()
+            .unwrap()
+            .get(&vid)
+            .map_or(0, |intake| intake.state.lock().unwrap().waiters.len())
     }
 }
 

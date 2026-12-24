@@ -4,8 +4,15 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/stretchr/testify/require"
 )
 
 func enterAsync(in *uploadIntake, ctx context.Context) <-chan *uploadIntakeTicket {
@@ -131,4 +138,38 @@ func TestUploadIntakeOnlyGatesClientsThatWait(t *testing.T) {
 	if (&VolumeServer{concurrentUploadLimit: 1 << 20}).enterUploadIntake(context.Background(), r, 1) != nil {
 		t.Fatal("an upload was gated under an upload limit")
 	}
+}
+
+func newIntakeTestVolumeServer(t *testing.T, vid needle.VolumeId) *VolumeServer {
+	vs := &VolumeServer{fileSizeLimitBytes: 1 << 20, guard: security.NewGuard(nil, "", 0, "", 0, "", "")}
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	require.NoError(t, vs.store.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+	return vs
+}
+
+func TestUploadIntakeRefusesAnUploadThatWaitedIntoMemoryPressure(t *testing.T) {
+	vid := needle.VolumeId(849300301)
+	vs := newIntakeTestVolumeServer(t, vid)
+	in, tickets := fullIntake(t)
+	vs.uploadIntakes.Store(vid, in)
+
+	resp := httptest.NewRecorder()
+	handled := make(chan struct{})
+	go func() {
+		defer close(handled)
+		req := httptest.NewRequest(http.MethodPost, "/"+needle.NewFileId(vid, 1, 0x1234).String(), strings.NewReader("body"))
+		req.Header.Set("Expect", "100-continue")
+		vs.PostHandler(resp, req)
+	}()
+	waitForWaiters(t, in, 1)
+	underMemoryPressure(t)
+	for _, tk := range tickets {
+		tk.done()
+	}
+	<-handled
+	require.Equal(t, http.StatusServiceUnavailable, resp.Code, resp.Body.String())
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	require.Zero(t, in.admitted)
 }
