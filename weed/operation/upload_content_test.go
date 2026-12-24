@@ -1886,7 +1886,7 @@ func TestIsUploadUnanswered(t *testing.T) {
 }
 
 // What the headers of an answer said is kept when ctx ends while its body is
-// read, and the failure is still ctx's.
+// read, counted from the answer, and the failure is still ctx's.
 func TestUploadKeepsAnAnswerCutInItsBody(t *testing.T) {
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1901,7 +1901,7 @@ func TestUploadKeepsAnAnswerCutInItsBody(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	_, err := newUploader(&http.Client{}).UploadData(ctx, []byte("data"), &UploadOption{UploadUrl: server.URL + "/1,deadbeef", MaxAttempts: 1})
-	if !errors.Is(err, context.DeadlineExceeded) || !IsUploadAnswered(err) || ReplicaBehind(err) != 3*time.Second {
-		t.Errorf("err = %v (answered %v, behind %v), want the deadline with the answer's 3s", err, IsUploadAnswered(err), ReplicaBehind(err))
+	if !errors.Is(err, context.DeadlineExceeded) || !IsUploadAnswered(err) || ReplicaBehind(err) <= 0 || ReplicaBehind(err) > 2900*time.Millisecond {
+		t.Errorf("err = %v (answered %v, behind %v), want the deadline with what is left of the answer's 3s", err, IsUploadAnswered(err), ReplicaBehind(err))
 	}
 }

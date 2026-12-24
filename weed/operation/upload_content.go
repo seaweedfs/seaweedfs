@@ -1108,6 +1108,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 
 	var ret UploadResult
 	etag := getEtag(resp)
+	answeredAt := time.Now()
 	replicaBehind := util_http.ParseReplicaBehind(resp.Header.Get(util_http.ReplicaStateHeader))
 	if resp.StatusCode == http.StatusNoContent {
 		if bps := uploadObservedBps(bodySize, movedIn); bps > 0 {
@@ -1131,6 +1132,8 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	retryAfter := util.ParseRetryAfter(resp.Header.Get("Retry-After"))
 	resp_body, ra_err := io.ReadAll(resp.Body)
 	uploadDone.Store(true)
+	// The report counts from the answer, however long its body took.
+	replicaBehind = max(replicaBehind-time.Since(answeredAt), 0)
 	if ra_err != nil {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
 		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, replicaBehind: replicaBehind, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}

@@ -371,8 +371,15 @@ func TestUploadBodyFinished(t *testing.T) {
 	require.Zero(t, (&uploadBody{}).finished(200))
 }
 
-// Neither a client that gives up on a large upload nor a body that goes on after
-// the upload in it raises the measured rate.
+type byteCounter int64
+
+func (c *byteCounter) Write(p []byte) (int, error) {
+	*c += byteCounter(len(p))
+	return len(p), nil
+}
+
+// Neither a client that gives up on a large upload, nor a body that goes on after
+// the upload in it, nor a form too large to parse, raises the measured rate.
 func TestHandleUploadRequestCountsWhatCameOfABody(t *testing.T) {
 	var form bytes.Buffer
 	mw := multipart.NewWriter(&form)
@@ -380,15 +387,18 @@ func TestHandleUploadRequestCountsWhatCameOfABody(t *testing.T) {
 	require.NoError(t, err)
 	_, _ = part.Write([]byte("data"))
 	require.NoError(t, mw.Close())
+	const size = 11 << 20
 	for _, tc := range []struct {
 		name        string
 		contentType string
 		body        io.Reader
 		status      int
-		most        int64
+		unread      int64
 	}{
-		{"broken off", "", io.MultiReader(io.LimitReader(zeroReader{}, 1000), iotest.ErrReader(io.ErrUnexpectedEOF)), http.StatusBadRequest, 1000},
-		{"left unread", mw.FormDataContentType(), io.MultiReader(bytes.NewReader(form.Bytes()), io.LimitReader(zeroReader{}, 1<<20-int64(form.Len()))), http.StatusCreated, 1 << 16},
+		{"broken off", "", io.MultiReader(io.LimitReader(zeroReader{}, 1000), iotest.ErrReader(io.ErrUnexpectedEOF)), http.StatusBadRequest, size - 1000},
+		{"left unread", mw.FormDataContentType(), io.MultiReader(bytes.NewReader(form.Bytes()), io.LimitReader(zeroReader{}, size-int64(form.Len()))), http.StatusCreated, -1},
+		// net/http reads at most 10 MiB and one byte of such a form.
+		{"form too large", "application/x-www-form-urlencoded", io.LimitReader(zeroReader{}, size), http.StatusBadRequest, size - 10<<20 - 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vs := newPacedVolumeServer(0, 0, 100)
@@ -398,16 +408,21 @@ func TestHandleUploadRequestCountsWhatCameOfABody(t *testing.T) {
 			require.NoError(t, err)
 			vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
 			vs.fileSizeLimitBytes = 1 << 30
-			r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", 1<<20)
+			r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", size)
 			if tc.contentType != "" {
 				r.Header.Set("Content-Type", tc.contentType)
 			}
-			r.Body = io.NopCloser(tc.body)
+			var came byteCounter
+			r.Body = io.NopCloser(io.TeeReader(tc.body, &came))
 			w := httptest.NewRecorder()
 			vs.handleUploadRequest(w, r)
 			require.Equal(t, tc.status, w.Code, w.Body.String())
-			require.Positive(t, vs.uploadPace.windowBytes)
-			require.LessOrEqual(t, vs.uploadPace.windowBytes, tc.most)
+			require.Equal(t, int64(came), vs.uploadPace.windowBytes)
+			if tc.unread >= 0 {
+				require.Equal(t, size-tc.unread, int64(came))
+			} else {
+				require.Less(t, int64(came), int64(size), "the parser stopped early")
+			}
 			require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
 		})
 	}
