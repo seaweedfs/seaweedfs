@@ -2212,7 +2212,7 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 
 	writeCtx, eventSink := filer.WithMetadataEventSink(context.Background())
-	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, nil, false, fs.filer.MaxFilenameLength)
+	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
 
 	return &filer_pb.AppendToEntryResponse{LogTsNs: eventSink.Last().GetTsNs()}, err
 }
