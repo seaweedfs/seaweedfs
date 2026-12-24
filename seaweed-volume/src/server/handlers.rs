@@ -11180,9 +11180,9 @@ pub(crate) mod tests {
         let (status, headers, body) =
             send_read(&state, Method::GET, &path, Some(b"bytes=0-7,0-7")).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.is_empty());
+        assert_eq!(body, b"0123456789");
         assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
-        assert_eq!(taken(&reads), vec![0]);
+        assert_eq!(taken(&reads), vec![1]);
     }
 
     /// A negative suffix makes the whole header invalid, so the read is

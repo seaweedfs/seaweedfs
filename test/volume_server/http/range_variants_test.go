@@ -68,7 +68,7 @@ func TestOversizedCombinedRangesAreIgnored(t *testing.T) {
 		t.Fatalf("upload expected 201, got %d", uploadResp.StatusCode)
 	}
 
-	// Range bytes sum is 22 (> payload size 16), which exercises the oversized-range guard path.
+	// Range bytes sum is 22 (> payload size 16): the Range is ignored and the whole content served.
 	oversizedRangeReq := mustNewRequest(t, http.MethodGet, clusterHarness.VolumeAdminURL()+"/"+fid)
 	oversizedRangeReq.Header.Set("Range", "bytes=0-10,5-15")
 	oversizedRangeResp := framework.DoRequest(t, client, oversizedRangeReq)
@@ -76,7 +76,7 @@ func TestOversizedCombinedRangesAreIgnored(t *testing.T) {
 	if oversizedRangeResp.StatusCode != http.StatusOK {
 		t.Fatalf("oversized combined range expected 200, got %d", oversizedRangeResp.StatusCode)
 	}
-	if len(oversizedRangeBody) != 0 {
-		t.Fatalf("oversized combined range expected empty body, got %d bytes", len(oversizedRangeBody))
+	if string(oversizedRangeBody) != string(payload) {
+		t.Fatalf("oversized combined range expected the whole content, got %q", oversizedRangeBody)
 	}
 }
