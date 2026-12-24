@@ -987,14 +987,13 @@ struct ReplicaJwt {
     file_id: String,
 }
 
-/// `query` without its `jwt` fields, which replicas read before the
-/// Authorization header (Go's `GetJwt` decodes the name first).
-fn without_query_jwt(query: &str) -> String {
+/// `query` without its `removed` fields. Go decodes a name before it compares.
+fn without_query_field(query: &str, removed: &str) -> String {
     query
         .split('&')
         .filter(|field| {
             !serde_urlencoded::from_str::<Vec<(String, String)>>(field)
-                .is_ok_and(|decoded| decoded.iter().any(|(name, _)| name == "jwt"))
+                .is_ok_and(|decoded| decoded.iter().any(|(name, _)| name == removed))
         })
         .collect::<Vec<_>>()
         .join("&")
@@ -1301,12 +1300,11 @@ fn hop_by_hop_names(headers: &HeaderMap, extra: &[&str]) -> std::collections::Ha
 /// params the client sent, so a stale proxied=false cannot outrank the marker
 /// this hop adds.
 fn proxied_query(original_query: &str) -> String {
-    original_query
-        .split('&')
-        .filter(|kv| !kv.is_empty() && kv.split('=').next() != Some("proxied"))
-        .chain(["proxied=true"])
-        .collect::<Vec<_>>()
-        .join("&")
+    let mut query = without_query_field(original_query, "proxied");
+    if !query.is_empty() {
+        query.push('&');
+    }
+    query + "proxied=true"
 }
 
 /// Proxy the request to the target volume server.
@@ -4383,7 +4381,8 @@ pub async fn post_handler(
         let state_clone = state.clone();
         let path_clone = path.clone();
         let query_clone = match replica_jwt {
-            Some(_) => without_query_jwt(&query),
+            // Replicas read a query jwt before the Authorization header.
+            Some(_) => without_query_field(&query, "jwt"),
             None => query.clone(),
         };
         let mut overrides = vec![("ts", n.last_modified.to_string())];
@@ -6535,7 +6534,7 @@ pub(crate) mod tests {
         assert_eq!(claims.fid.as_deref(), Some("1,01ab"));
         assert!(claims.exp.is_some());
         assert_eq!(
-            without_query_jwt("jwt=stale&%6Awt=x&ts=1&xjwt=y"),
+            without_query_field("jwt=stale&%6Awt=x&ts=1&xjwt=y", "jwt"),
             "ts=1&xjwt=y"
         );
     }
@@ -7331,6 +7330,11 @@ pub(crate) mod tests {
                 "/3/01637037d6/my%20photo.jpg",
                 "dl=true",
                 "/3/01637037d6/my%20photo.jpg?dl=true&proxied=true",
+            ),
+            (
+                "/3,01637037d6",
+                "%70roxied=false&w%69dth=50",
+                "/3,01637037d6?w%69dth=50&proxied=true",
             ),
         ] {
             let info = build_proxy_request_info(path, &HeaderMap::new(), query, &Method::GET)
