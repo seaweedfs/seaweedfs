@@ -3,6 +3,7 @@ package meta_cache
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -232,7 +233,7 @@ func TestNewDirectoryDiscardsAListingInFlight(t *testing.T) {
 
 // A listing of the path that published while this mount made the directory can
 // be of the earlier one, or hold what another mount put in the new one: the
-// wipe of the new directory must not leave it cached without that.
+// new directory must not be cached without that.
 func TestNewDirectoryAfterAListingPublishedMeanwhile(t *testing.T) {
 	ctx, dir := context.Background(), util.FullPath("/dir")
 	mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
@@ -251,5 +252,40 @@ func TestNewDirectoryAfterAListingPublishedMeanwhile(t *testing.T) {
 	mc.PublishNewDirectory(ctx, dir, 7, 1000, true)
 	if _, _, err := mc.FindEntry(ctx, dir.Child("f")); err != nil && mc.IsDirectoryCached(dir) {
 		t.Errorf("cached without the file the listing took: %v", err)
+	}
+}
+
+// A listing of the path in flight while the directory is made must not publish
+// without what it inserted: its reader would list a directory missing them.
+func TestNewDirectoryListingDoesNotPublishWithoutItsRows(t *testing.T) {
+	ctx, dir := context.Background(), util.FullPath("/dir")
+	mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
+	defer mc.Shutdown()
+	mc.SetUncacheFn(func(dir util.FullPath) { cached[dir] = false })
+	if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	const n = 8 * rebuildWipeBatchSize // a wipe of them takes several holds of the lock
+	fillRebuildWipeDir(t, mc, dir, n)
+	mc.BeginNewDirectory(dir)
+	completed := make(chan error, 1)
+	var started sync.Once
+	complete := func() {
+		started.Do(func() {
+			go func() { completed <- mc.CompleteDirectoryBuild(ctx, dir, 1100, nil) }()
+		})
+	}
+	mc.SetPinnedChildFn(func(*filer.Entry) bool {
+		complete()
+		return false
+	})
+	mc.PublishNewDirectory(ctx, dir, 7, 1000, true)
+	complete()
+	if err := <-completed; err == nil {
+		if got := len(cachedChildNames(t, mc, dir)); got != n {
+			t.Errorf("the listing published with %d of its %d entries", got, n)
+		}
+	} else if !errors.Is(err, ErrDirectoryBuildDiscarded) {
+		t.Fatal(err)
 	}
 }

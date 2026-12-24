@@ -365,8 +365,9 @@ type madeDirectory struct {
 }
 
 // PublishNewDirectory marks a directory this mount made at tsNs as cached: it
-// is empty. What the cache still has of an earlier directory of the name goes,
-// the events of its removal may not be here yet.
+// is empty. Entries the cache still has at the path, of an earlier directory of
+// the name whose removal is not here yet, or of a listing in flight, leave it
+// not cached: the next listing replaces them.
 //
 // An event can also be of an entry that another mount was quick to make in the
 // new directory. If one came before the directory was made here, or one comes
@@ -378,10 +379,9 @@ type madeDirectory struct {
 // be of the earlier directory. The directory is then not cached either, and
 // the listing in flight starts over.
 func (mc *MetaCache) PublishNewDirectory(ctx context.Context, dirPath util.FullPath, inode uint64, tsNs int64, empty bool) {
-	err := mc.deleteFolderChildrenForRebuild(ctx, dirPath)
 	mc.Lock()
 	defer mc.Unlock()
-	unsure := err != nil || !empty || mc.newDirs[dirPath]
+	unsure := !empty || mc.newDirs[dirPath] || mc.holdsChildrenLocked(ctx, dirPath)
 	delete(mc.newDirs, dirPath)
 	if _, building := mc.buildLookupAnswers[dirPath]; building {
 		mc.distrustedBuilds[dirPath] = struct{}{}
@@ -393,6 +393,15 @@ func (mc *MetaCache) PublishNewDirectory(ctx context.Context, dirPath util.FullP
 	}
 	mc.markCachedFn(dirPath)
 	mc.madeDirs[dirPath] = madeDirectory{inode, tsNs}
+}
+
+func (mc *MetaCache) holdsChildrenLocked(ctx context.Context, dirPath util.FullPath) bool {
+	held := false
+	_, err := mc.localStore.ListDirectoryEntries(ctx, dirPath, "", false, 1, func(*filer.Entry) (bool, error) {
+		held = true
+		return false, nil
+	})
+	return held || err != nil
 }
 
 func (mc *MetaCache) uncacheLocked(dirPath util.FullPath) {
