@@ -2,10 +2,18 @@ package weed_server
 
 import (
 	"context"
+	"net"
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
 // A mount sends an append again when its reply was lost. The filer may have
@@ -46,6 +54,40 @@ func TestAppendThatIsSentAgainIsStoredOnce(t *testing.T) {
 		if resp.GetLogTsNs() == 0 {
 			t.Fatalf("%s: the reply has no log position", step.name)
 		}
+	}
+}
+
+// The first send completed a run of small chunks, which the filer folded into a
+// manifest, and its reply was lost: the resend finds its chunk in the manifest.
+func TestAppendSentAgainAfterAFoldIsStoredOnce(t *testing.T) {
+	store := newRenameTestStore()
+	fs, _ := newReuseManifestServer(t, store)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
+	withRing(fs, addr, addr)
+	srv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(srv, fs)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+
+	n := filer.SmallChunkManifestBatch - 1
+	entry := newFileEntry(appendLockTestPath, 5)
+	entry.Chunks = scopeFoldChunks(n)
+	entry.FileSize = uint64(n) * 10
+	store.entries[appendLockTestPath] = entry
+	record := &filer_pb.FileChunk{FileId: needle.NewFileId(3, uint64(n+1), 0x5eed).String(), Size: 10, ModifiedTsNs: int64(n + 1)}
+	for _, attempt := range []string{"the first send", "the resend"} {
+		_, err := fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "app.log",
+			Chunks: []*filer_pb.FileChunk{proto.Clone(record).(*filer_pb.FileChunk)}, MustExist: true, ExpectedInode: 5})
+		require.NoError(t, err, attempt)
+		stored, err := store.FindEntry(context.Background(), appendLockTestPath)
+		require.NoError(t, err)
+		require.True(t, slices.ContainsFunc(stored.GetChunks(), (*filer_pb.FileChunk).GetIsChunkManifest), "%s: nothing folded", attempt)
+		data, _, err := filer.ResolveChunkManifest(context.Background(), fs.lookupFileId, stored.GetChunks(), 0, 1<<62, nil, false)
+		require.NoError(t, err)
+		require.Equal(t, n+1, len(data), attempt)
+		require.Equal(t, uint64(n+1)*10, stored.Size(), attempt)
 	}
 }
 

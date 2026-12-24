@@ -2164,15 +2164,16 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	} else if err := checkAppendStoredRepresentation(entry, req.GetChunks()); err != nil {
 		return &filer_pb.AppendToEntryResponse{}, err
 	}
-	if listed := entry.GetChunks(); len(req.Chunks) > 0 && slices.ContainsFunc(listed, func(c *filer_pb.FileChunk) bool {
-		return filer_pb.FileIdOf(c) == filer_pb.FileIdOf(req.Chunks[0])
-	}) {
+	listed, resend, err := fs.appendResendListed(ctx, entry.GetChunks(), req.Chunks)
+	if err != nil {
+		return &filer_pb.AppendToEntryResponse{}, fmt.Errorf("read the manifests of %s for a resend: %w", fullpath, err)
+	}
+	if resend {
 		// A caller that lost the reply of an append sends it again. Its chunks
 		// that are in the entry already are not added a second time: only the
 		// caller's own append lists them, as nobody else has their file ids.
-		// Chunks folded into a manifest since are not found.
 		var interleaved bool
-		req.Chunks, interleaved = filer_pb.AppendRunUnlisted(req.Chunks, filer_pb.ListedFileIds(listed))
+		req.Chunks, interleaved = filer_pb.AppendRunUnlisted(req.Chunks, listed)
 		if interleaved {
 			glog.WarningfCtx(ctx, "AppendToEntry %s: some chunks of this append are in the entry, but not as its leading part; appending all", fullpath)
 		}
@@ -2224,6 +2225,39 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, nil, false, fs.filer.MaxFilenameLength)
 
 	return &filer_pb.AppendToEntryResponse{LogTsNs: eventSink.Last().GetTsNs()}, err
+}
+
+// appendResendListed returns the file ids of entryChunks that a resend of
+// chunks may find there: the top-level ones, and those of the manifests folded
+// since chunks[0] was written. A fold gives its manifest the latest time of the
+// chunks it takes, so an older manifest cannot hold chunks[0], and a first
+// send, with nothing folded since its chunks were written, reads none. resend
+// is true when chunks[0] is among them.
+func (fs *FilerServer) appendResendListed(ctx context.Context, entryChunks, chunks []*filer_pb.FileChunk) (listed map[string]struct{}, resend bool, err error) {
+	listed = filer_pb.ListedFileIds(entryChunks)
+	if len(chunks) == 0 {
+		return listed, false, nil
+	}
+	first := filer_pb.FileIdOf(chunks[0])
+	if _, found := listed[first]; found || chunks[0].GetModifiedTsNs() <= 0 {
+		return listed, found, nil
+	}
+	var folded []*filer_pb.FileChunk
+	for _, c := range entryChunks {
+		if c.GetIsChunkManifest() && c.GetModifiedTsNs() >= chunks[0].GetModifiedTsNs() {
+			folded = append(folded, c)
+		}
+	}
+	if len(folded) == 0 {
+		return listed, false, nil
+	}
+	data, _, err := filer.ResolveChunkManifest(ctx, fs.lookupFileId, folded, 0, math.MaxInt64, fs.filer.MasterClient, false)
+	if err != nil {
+		return nil, false, err
+	}
+	maps.Copy(listed, filer_pb.ListedFileIds(data))
+	_, resend = listed[first]
+	return listed, resend, nil
 }
 
 // appendConditionRefusal refuses an append whose must_exist or expected_inode
