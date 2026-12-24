@@ -138,6 +138,11 @@ pub struct VolumeServerState {
     /// same volume files.
     pub ec_decodes_in_flight:
         std::sync::Mutex<std::collections::HashSet<crate::storage::types::VolumeId>>,
+    /// Volumes with a tier move in flight. A second move would rewrite the
+    /// .dat the first one is installing or already serving. Mirrors Go's
+    /// tierMovesInFlight.
+    pub tier_moves_in_flight:
+        std::sync::Mutex<std::collections::HashSet<crate::storage::types::VolumeId>>,
     /// Volumes whose EC decode is in its publishing tail (journal catch-up,
     /// .idx write, compaction). Local .ecj appenders wait on
     /// `ec_decode_tail_notify` while their vid is listed, so no committed

@@ -1017,6 +1017,44 @@ impl VolumeGrpcService {
     }
 }
 
+/// Keeps `vid` in `tier_moves_in_flight` for one tier move, including the
+/// transfer the handler spawns. Dropping releases the claim.
+struct TierMoveClaim {
+    state: Arc<VolumeServerState>,
+    vid: VolumeId,
+}
+
+impl TierMoveClaim {
+    fn try_new(state: &Arc<VolumeServerState>, vid: VolumeId) -> Result<Self, Status> {
+        if state
+            .tier_moves_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(vid)
+        {
+            Ok(Self {
+                state: state.clone(),
+                vid,
+            })
+        } else {
+            Err(Status::unavailable(format!(
+                "volume {} tier move already in progress",
+                vid
+            )))
+        }
+    }
+}
+
+impl Drop for TierMoveClaim {
+    fn drop(&mut self) {
+        self.state
+            .tier_moves_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.vid);
+    }
+}
+
 struct EcDecodeClaim<'a>(&'a VolumeServerState, VolumeId);
 
 impl Drop for EcDecodeClaim<'_> {
@@ -4947,6 +4985,7 @@ impl VolumeServer for VolumeGrpcService {
         self.state.check_maintenance()?;
         let req = request.into_inner();
         let vid = VolumeId(req.volume_id);
+        let claim = TierMoveClaim::try_new(&self.state, vid)?;
 
         // Validate volume exists and collection matches
         let (dat_path, instance, compaction_revision) = {
@@ -5043,6 +5082,7 @@ impl VolumeServer for VolumeGrpcService {
         let dest_backend_name = req.destination_backend_name.clone();
 
         tokio::spawn(async move {
+            let _claim = claim;
             let result: Result<(), Status> = async {
                 // Nothing below is worth doing for a caller that has already
                 // gone: the upload would spend bandwidth and S3 storage on a
@@ -5227,6 +5267,7 @@ impl VolumeServer for VolumeGrpcService {
         // Note: Go does NOT check maintenance mode for TierMoveDatFromRemote
         let req = request.into_inner();
         let vid = VolumeId(req.volume_id);
+        let claim = TierMoveClaim::try_new(&self.state, vid)?;
 
         // Validate volume and get remote storage info
         let (dat_path, storage_name, storage_key, remote_modified_secs) = {
@@ -5290,6 +5331,7 @@ impl VolumeServer for VolumeGrpcService {
         let keep_remote = req.keep_remote_dat_file;
 
         tokio::spawn(async move {
+            let _claim = claim;
             let result: Result<(), Status> = async {
                 // Nothing below is worth doing for a caller that has already
                 // gone, and the download would overwrite a .dat path the volume
@@ -9840,6 +9882,7 @@ mod tests {
             state_file_path: String::new(),
             ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            tier_moves_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
@@ -10022,6 +10065,7 @@ mod tests {
             state_file_path: String::new(),
             ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            tier_moves_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
@@ -10454,6 +10498,47 @@ mod tests {
             .write()
             .unwrap()
             .remove("s3.incr_copy_idx");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_tier_move_from_remote_refuses_concurrent_move() {
+        let (service, tmp, shutdown_tx, _dat_bytes, _super_block_size, _delete_count) =
+            make_remote_only_service("tier_down_concurrent");
+        let dat_path = format!("{}/1.dat", tmp.path().to_str().unwrap());
+        let request = || {
+            Request::new(volume_server_pb::VolumeTierMoveDatFromRemoteRequest {
+                volume_id: 1,
+                collection: String::new(),
+                keep_remote_dat_file: false,
+            })
+        };
+
+        let claim = TierMoveClaim::try_new(&service.state, VolumeId(1)).unwrap();
+        let err = match service.volume_tier_move_dat_from_remote(request()).await {
+            Ok(_) => panic!("a second tier move was accepted"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(!std::path::Path::new(&dat_path).exists());
+        drop(claim);
+
+        let mut stream = service
+            .volume_tier_move_dat_from_remote(request())
+            .await
+            .unwrap()
+            .into_inner();
+        while let Some(message) = stream.next().await {
+            message.unwrap();
+        }
+        assert!(std::path::Path::new(&dat_path).exists());
+        let claims = service.state.tier_moves_in_flight.lock().unwrap().len();
+        assert_eq!(claims, 0);
+
+        let _ = shutdown_tx.send(());
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.tier_down_concurrent");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15880,6 +15965,7 @@ mod tests {
             state_file_path: String::new(),
             ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            tier_moves_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
@@ -18986,6 +19072,7 @@ mod tests {
             state_file_path: String::new(),
             ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            tier_moves_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
