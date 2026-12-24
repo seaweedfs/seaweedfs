@@ -153,6 +153,7 @@ func killStates(ws []killWrite) string {
 // killRound is one kill's evidence, taken under the writer's lock AT THE
 // SIGNAL (not after the reap), and what the read after the restart showed.
 type killRound struct {
+	kase          string // the command the attempt chose to kill at: "write" or "flush"
 	flushedAcks   int    // this round's writes a flush covered before the signal
 	unflushedAcks int    // this round's answered writes no flush covered at the signal
 	open          string // the command outstanding at the signal: "write" or "flush"
@@ -185,14 +186,16 @@ func killJudge(r killRound) (judged bool, why string, err error) {
 		return false, "no write of this round was flushed and answered before the kill", nil
 	case r.unflushedAcks == 0:
 		return false, "no answered, unflushed write of this round at the kill", nil
-	case r.open != "write":
-		return false, fmt.Sprintf("the command outstanding at the kill was %q, not a write", r.open), nil
+	case r.kase != "write" && r.kase != "flush":
+		return false, fmt.Sprintf("no chosen command (%q)", r.kase), nil
+	case r.open != r.kase:
+		return false, fmt.Sprintf("the command outstanding at the kill was %q, not the chosen %s", r.open, r.kase), nil
 	case !r.openLeft:
-		return false, "the outstanding write had not wholly left before the kill", nil
+		return false, "the outstanding " + r.kase + " had not wholly left before the kill", nil
 	case r.ambiguous != "":
 		return false, "a command ended ambiguously: " + r.ambiguous, nil
 	case !r.openLost:
-		return false, "the outstanding write did not end by a connection lost after the kill", nil
+		return false, "the outstanding " + r.kase + " did not end by a connection lost after the kill", nil
 	case r.sentAfter > 0:
 		return false, fmt.Sprintf("%d request(s) finished leaving after the kill", r.sentAfter), nil
 	case r.answeredAfter > 0:
@@ -324,9 +327,14 @@ func TestKillCheckRule(t *testing.T) {
 // TestKillJudge is the red control of the kill's evidence: each attempt
 // listed here is NOT JUDGED or failed, never a pass.
 func TestKillJudge(t *testing.T) {
-	good := killRound{flushedAcks: 8, unflushedAcks: 2, open: "write", openLeft: true, openLost: true, sigkill: true, checked: 2}
+	good := killRound{kase: "write", flushedAcks: 8, unflushedAcks: 2, open: "write", openLeft: true, openLost: true, sigkill: true, checked: 2}
 	if ok, why, err := killJudge(good); !ok || err != nil {
 		t.Fatalf("a good kill: judged %t (%s, %v)", ok, why, err)
+	}
+	flush := good
+	flush.kase, flush.open = "flush", "flush"
+	if ok, why, err := killJudge(flush); !ok || err != nil {
+		t.Fatalf("a good kill at a flush: judged %t (%s, %v)", ok, why, err)
 	}
 	for _, c := range []struct {
 		name string
@@ -337,7 +345,9 @@ func TestKillJudge(t *testing.T) {
 		{"zero answers (nothing unflushed)", func(r *killRound) { r.unflushedAcks = 0 }, false},
 		{"a write that failed before it left", func(r *killRound) { r.errBefore = errors.New("send header") }, true},
 		{"a write not wholly sent at the kill", func(r *killRound) { r.openLeft = false }, false},
-		{"only a flush outstanding", func(r *killRound) { r.open = "flush" }, false},
+		{"only a flush outstanding at a chosen write", func(r *killRound) { r.open = "flush" }, false},
+		{"a write outstanding at a chosen flush", func(r *killRound) { r.kase = "flush" }, false},
+		{"no chosen command", func(r *killRound) { r.kase = "" }, false},
 		{"nothing outstanding", func(r *killRound) { r.open = "" }, false},
 		{"a request sent after the kill", func(r *killRound) { r.sentAfter = 1 }, false},
 		{"an answer after the kill", func(r *killRound) { r.answeredAfter = 1 }, false},

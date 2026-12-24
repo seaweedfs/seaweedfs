@@ -3,7 +3,6 @@
 package main_test
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -14,8 +13,6 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/nvme"
-
-	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // THE KILL WITH GUEST WRITES IN FLIGHT, ON A NAMED VOLUME, with the real
@@ -36,26 +33,36 @@ import (
 //   - a write sent and not answered may read as the content before it or as
 //     the sent one, per 4 KiB block, never a mix, never an older content.
 //
-// Its red controls are TestKillCheckRule (the read back) and TestKillJudge
-// (the kill's evidence). Each kill's evidence is taken under the writer's
-// lock AT THE SIGNAL: a write counts as in flight only once its request has
-// wholly left (header and data) and while its answer has not come; the
-// process must die by SIGKILL; a failed command before the signal fails the
-// row. An attempt without fresh flushed and unflushed answers, without such
-// a write, with a request leaving or an answer arriving after the signal,
-// or with no unflushed block read back is NOT JUDGED (killJudge): it is
-// still read back and checked, but it does not count. Five judged kills
-// are needed, in at most 20 attempts.
+// WHERE IT KILLS. Each attempt PRESELECTS one guest command, at random, and
+// the writer itself sends SIGKILL the moment that command's request has
+// wholly left (header and data), bracketing the call under its lock, then
+// reads the command's REAL answer (the connection is not closed here):
+//   - a WRITE after at least one completed flush and at least one later
+//     answered write (an answered, unflushed write is in flight with it);
+//   - a FLUSH (every 4 writes) after at least one completed flush, covering
+//     four answered writes: "flush sent, not answered" is the other place a
+//     promise can go wrong. Counted on its own, never toward the writes.
+//
+// The answer read after the signal decides: a lost connection that
+// returned after the bracket qualifies; a success came too early (still
+// bound by the read back, the attempt NOT JUDGED); a failed completion is
+// red. Its red controls are TestKillCheckRule (the read back),
+// TestKillAnswerEnd and TestKillJudge (the kill's evidence). Every attempt
+// is read back and checked. A run needs 5 judged write kills and 2 judged
+// flush kills, in at most 30 attempts (every third aims at a flush). This
+// samples two guest-visible boundaries, not a rate at random times, and no
+// stage inside the volume's log.
 //
 // WHAT THIS ROW SHOWS NOTHING ABOUT: power loss. A killed process leaves
 // what it handed the kernel in the page cache; the power-loss rows
 // (block12_named_powerloss_integration_test.go) are the ones that drop it.
 func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 	const (
-		want     = 5   // judged kills
-		attempts = 20  // at most
-		region   = 256 // blocks the writer picks from: most are written more than once
-		every    = 4   // a flush after this many writes
+		want      = 5   // judged kills at a write
+		wantFlush = 2   // judged kills at a flush, counted apart
+		attempts  = 30  // at most
+		region    = 256 // blocks the writer picks from: most are written more than once
+		every     = 4   // a flush after this many writes
 	)
 	p := newNamedProc(t)
 	a := p.own()
@@ -64,9 +71,18 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 	rnd := rand.New(rand.NewSource(seed))
 	t.Logf("seed %d", seed)
 	h := killHistory{}
-	judged, flushedAll, unflushedAll, checkedAll := 0, 0, 0, 0
+	judged, judgedFlush, flushedAll, unflushedAll, checkedAll := 0, 0, 0, 0, 0
 	vol := p.h.start(t, "named-kill-0", p.h.volume, args...)
-	for n := 1; n <= attempts && judged < want; n++ {
+	for n := 1; n <= attempts && (judged < want || judgedFlush < wantFlush); n++ {
+		// The command this attempt kills at: write number 4f+p (f >= 1 flushes
+		// done, p >= 1 answered writes after the last), or flush number g >= 2.
+		kase, wf, wp, fg := "write", 1+rnd.Intn(200), 1+rnd.Intn(every-1), 0
+		if n%3 == 0 || (judged >= want && judgedFlush < wantFlush) {
+			kase, fg = "flush", 2+rnd.Intn(200)
+		}
+		if judgedFlush >= wantFlush && judged < want {
+			kase = "write"
+		}
 		c := p.serve(t, vol, a.nvme)
 		before := p.record(t)
 		var (
@@ -74,7 +90,8 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 			killing bool
 			sigFrom time.Time // just before the signal is sent
 			sigTo   time.Time // its call returned
-			r       killRound
+			r       = killRound{kase: kase}
+			flushes int // completed this attempt
 			cur     struct {
 				op   string
 				left bool
@@ -85,7 +102,8 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 		wr := rand.New(rand.NewSource(rnd.Int63()))
 		// step runs one command: submit (the request wholly leaves), then its
 		// answer. It returns false when the writer is to stop.
-		step := func(op string, submit func() error, answer func() error, onAnswer func()) bool {
+		var serr error
+		step := func(op string, target bool, submit func() error, answer func() error, onAnswer func()) bool {
 			mu.Lock()
 			if killing {
 				mu.Unlock()
@@ -112,6 +130,14 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 			} else {
 				cur.left = true
 			}
+			if target && !killing {
+				// The chosen command has wholly left: the evidence, then the
+				// signal, bracketed, at once; its real answer is read below.
+				r.unflushedAcks, r.open, r.openLeft = answeredOpen, cur.op, cur.left
+				killing, sigFrom = true, time.Now()
+				serr = vol.proc.Signal(syscall.SIGKILL)
+				sigTo = time.Now()
+			}
 			mu.Unlock()
 			err = answer()
 			ret = time.Now()
@@ -125,7 +151,7 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 				r.completion = fmt.Errorf("%s: %w", op, err)
 				return false
 			case "lost":
-				if op == "write" && cur.left {
+				if op == kase && cur.left {
 					r.openLost = true
 				}
 				return false
@@ -152,16 +178,19 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 				h.sent(lba, b) // may reach the disk from here on
 				mu.Unlock()
 				var cmd nvme.CapsuleCommand
-				if !step("write", func() error { cmd = c.ioCmd(0x01, lba, 1); return killSubmitWrite(c, cmd, b) },
+				target := kase == "write" && seq == every*wf+wp
+				if !step("write", target, func() error { cmd = c.ioCmd(0x01, lba, 1); return killSubmitWrite(c, cmd, b) },
 					func() error { return c.tryStatus("Write") },
 					func() { h.answered(lba); answeredOpen++ }) {
 					return
 				}
 				if (seq+1)%every == 0 {
-					if !step("flush", func() error { fc := c.ioCmd(0x00, 0, 0); return c.w.SendHeaderOnly(0x4, &fc, 64) },
+					target := kase == "flush" && flushes+1 == fg
+					if !step("flush", target, func() error { fc := c.ioCmd(0x00, 0, 0); return c.w.SendHeaderOnly(0x4, &fc, 64) },
 						func() error { return c.tryStatus("Flush") },
 						func() {
 							h.flushed()
+							flushes++
 							if !killing {
 								r.flushedAcks += answeredOpen
 							}
@@ -172,17 +201,21 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 				}
 			}
 		}()
-		// A random point, 300 ms to 2.3 s into the round; the evidence is taken
-		// and the signal sent under the writer's lock.
-		ctx, cancel := waits.Deadline(t, context.Background(), time.Duration(300+rnd.Intn(2000))*time.Millisecond)
-		<-ctx.Done()
-		cancel()
+		select {
+		case <-done: // the writer killed at its chosen command, or failed before it
+		case <-time.After(5 * time.Minute):
+			t.Fatalf("attempt %d: the writer did not reach its chosen %s within 5 min", n, kase)
+		}
 		mu.Lock()
-		r.unflushedAcks, r.open, r.openLeft = answeredOpen, cur.op, cur.left
-		killing, sigFrom = true, time.Now()
-		serr := vol.proc.Signal(syscall.SIGKILL)
-		sigTo = time.Now() // the bracket: an end returned inside it is unknown
+		killed := killing
 		mu.Unlock()
+		if !killed {
+			if r.errBefore == nil && r.completion == nil {
+				t.Fatalf("attempt %d: the writer ended before its chosen %s with no error (%+v)", n, kase, r)
+			}
+			_, _, ferr := killJudge(r)
+			t.Fatalf("attempt %d: %v", n, ferr)
+		}
 		if serr != nil {
 			t.Fatalf("attempt %d: SIGKILL: %v", n, serr)
 		}
@@ -195,11 +228,6 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 		if errors.As(vol.err, &exit) {
 			ws, ok := exit.Sys().(syscall.WaitStatus)
 			r.sigkill = ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL
-		}
-		select {
-		case <-done: // the death ends the writer: its outstanding command fails
-		case <-time.After(60 * time.Second):
-			t.Fatalf("attempt %d: the guest writer did not end within 60 s of the kill", n)
 		}
 		c.close()
 		if after := p.record(t); (before.Current == nil) != (after.Current == nil) || (before.Current != nil && *before.Current != *after.Current) {
@@ -228,27 +256,30 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 		if ferr != nil {
 			t.Fatalf("attempt %d: %v (evidence %+v)", n, ferr, r)
 		}
-		verdict := "JUDGED"
-		if ok {
+		verdict := "JUDGED at a " + kase
+		switch {
+		case ok && kase == "flush":
+			judgedFlush++
+		case ok:
 			judged++
 			flushedAll, unflushedAll, checkedAll = flushedAll+r.flushedAcks, unflushedAll+r.unflushedAcks, checkedAll+got.total()
-		} else {
-			verdict = "NOT JUDGED: " + why
+		default:
+			verdict = "NOT JUDGED (at a " + kase + "): " + why
 		}
 		t.Logf("attempt %d: %s. AT THE SIGNAL: %d writes of this round flushed and answered, %d answered not flushed, outstanding %q (wholly sent %t, its answer lost to the kill %t); after it: %d requests left, %d answers came; SIGKILL %t. After the restart %d of %d blocks compared equal: %d last answered and flushed, %d last answered and NOT flushed, %d last sent and not answered",
 			n, verdict, r.flushedAcks, r.unflushedAcks, r.open, r.openLeft, r.openLost, r.sentAfter, r.answeredAfter, r.sigkill, got.total(), len(h), got.flushed, got.answeredUnflushed, got.unanswered)
 		h.settle(seen) // what the restarted process serves is what the next attempt builds on
 	}
-	if judged < want {
-		t.Fatalf("NOT JUDGED: %d judged kills of %d wanted in %d attempts", judged, want, attempts)
+	if judged < want || judgedFlush < wantFlush {
+		t.Fatalf("NOT JUDGED: %d judged kills at a write of %d wanted, %d at a flush of %d, in %d attempts", judged, want, judgedFlush, wantFlush, attempts)
 	}
 	vol.term(t, 60*time.Second)
 	if vol.err != nil {
 		t.Fatalf("the polite stop ended with %v; want exit 0; its log ends:\n%s", vol.err, vol.tail(30))
 	}
 	p.noMaster(t)
-	t.Logf("NAMED KILL WITH WRITES IN FLIGHT: %d judged kills by SIGKILL, each with a write wholly sent and unanswered at the signal; %d answered and flushed and %d answered NOT flushed at the signals, none covered by a checkpoint; %d blocks compared after those restarts, each its last answered content or a later sent one; polite stop exit 0. Not a power-loss row.",
-		judged, flushedAll, unflushedAll, checkedAll)
+	t.Logf("NAMED KILL WITH WRITES IN FLIGHT: %d judged kills by SIGKILL at a write wholly sent and unanswered, %d at a flush wholly sent and unanswered; %d answered and flushed and %d answered NOT flushed at the signals, none covered by a checkpoint; %d blocks compared after those restarts, each its last answered content or a later sent one; polite stop exit 0. Not a power-loss row.",
+		judged, judgedFlush, flushedAll, unflushedAll, checkedAll)
 }
 
 // killSubmitWrite sends a one-block write's request whole: the command, and
