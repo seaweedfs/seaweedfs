@@ -5,8 +5,9 @@ became the page of Block 1.2. It covers what 1.2's front page does not: the two 
 local block, and the replicated network block preview), volumes that are started with a `blockmaster`, iSCSI,
 the Kubernetes CSI driver, restoring a snapshot into new volumes, and the `sw-block mini` trial.
 
-Volumes created before 1.2 keep their own way and start with the `blockmaster` as before; named volumes of 1.2
-have their own. The command's words choose, and there is no fallback from one to the other. For 1.2 see the
+Existing volumes still start through blockmaster. A fresh retry after a failed checkpoint can upload everything
+again. Named volumes of 1.2 have their own way. The command's words choose, and there is no fallback from one to
+the other. For 1.2 see the
 [front page](../../README.md).
 
 **Beta:** v1.1.x is a test release. Do not use it for data you cannot lose.

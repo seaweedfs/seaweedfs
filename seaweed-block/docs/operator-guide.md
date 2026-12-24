@@ -452,9 +452,10 @@ other volumes' cuts; retry with the same request id. With many volumes on a host
 measured up to 15 s at 32 volumes with the default 3 slots.
 
 A snapshot can answer `head_conflict` (HTTP 409, retryable): another write to the volume's HEAD, such as a snapshot
-delete, landed during its commit. Retry it with the same name: that retry names the snapshot
-(`TestSnapshotRetryAfterAGenuineConflictNamesTheSnapshotWithItsData`). The snapshot name exists only after a request
-for it succeeded (check with `sw-block ops chunk snapshots`).
+delete, landed during its commit. Retry it with the same name: a retry that succeeds names the snapshot
+(`TestSnapshotRetryAfterAGenuineConflictNamesTheSnapshotWithItsData`). A retry can meet another conflict; retry
+again. The snapshot name exists only after a request for it succeeded. If an answer never arrived, the snapshot may
+or may not exist: check with `sw-block ops chunk snapshots`.
 
 A snapshot delete can answer `head_conflict` (HTTP 409, retryable) too: another write to the volume's HEAD, such as the
 holder's cleaning beginning, landed between the delete's read of HEAD and its write. Nothing of the delete applied;
@@ -462,7 +463,8 @@ retry it (`TestSnapshotDeleteRacedByACleanBeginIsAHeadConflict`).
 
 On development builds with snapshot operations, the CLI prints an operation ID before admission. Keep that ID and pass `--request-id` on retries, including after interruption; `--no-wait` returns the typed handle without polling. After asynchronous admission, `--timeout` bounds individual calls, not total observation time. Interrupting observation does not cancel server-owned work. A retained operation answers its original outcome even after the snapshot name is removed or reused. The intended retention contract is: idempotent for the volume's most recent 4096 snapshot operations; a stalled operation is kept until it settles. The bound counts all receipt states. At capacity, admission retires the oldest terminal receipt; if every retained receipt is pending, it refuses retryably. Handles bind an immutable operation instance and sequence. Retired handles answer operation_retired (HTTP 410), including after the client ID is reused. Receipt retirement is implemented on the compact filer index; its native qualification and asynchronous delete remain under development, so this is not a release-branch guarantee. See [the index design and resource costs](design/snapshot-operation-index.md).
 
-The following request-timeout behavior describes released synchronous servers.
+The following request-timeout behavior describes released synchronous servers. Under 1.2 a retry differs: see
+[Coming from v1.1.x](../README.md#coming-from-v11x).
 
 A snapshot's time grows with the data changed since the volume's last cut. `sw-block ops chunk snapshot` waits 60 s by default, so pass `--timeout` above the expected time; the
 server bounds one request at 5 minutes whatever `--timeout` says. A request that runs
@@ -625,6 +627,9 @@ What the guest sees:
   measured above; not run).
 - **Too short** (`--ctrl-loss-tmo` or `--fast_io_fail_tmo` below the wait): I/O errors reach the filesystem before
   the target serves again; ext4 mounted with `errors=remount-ro` turns read-only and must be remounted.
+- **A named volume of 1.2, its process restarted** (these values): measured on one machine, 3 kills and 3 polite
+  stops of the volume process under four writers on ext4, the process started again on the same directory each
+  time: the guest's writes waited about 4.6 s, then went on, with no error and no remount.
 
 A blockmaster outage longer than the lease stops the holders: a holder keeps serving until its lease ends (up to
 20 s after its last renewal) and serves again at least 50 s after blockmaster is back

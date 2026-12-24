@@ -76,8 +76,10 @@ systemd and root access.
    chronyd while leases are live.
 
 2. **A SeaweedFS 4.53 cluster with exactly one filer.** A volume keeps its chunks in SeaweedFS, through the filer's
-   gRPC port (18888 by default). You need one master and one filer; a second filer is refused. For a single-host
-   trial, install `weed` and run it as a systemd unit:
+   gRPC port (18888 by default). You need one master and one filer; a second filer is refused. **Named volumes of
+   1.2 need SeaweedFS 4.57 or later on every node** ([what you accept with 1.2](../README.md#what-you-accept-with-12)):
+   for them take that release in the lines below; 4.53 is what volumes started with a `blockmaster` were tested
+   with. For a single-host trial, install `weed` and run it as a systemd unit:
 
    ```sh
    curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/4.53/linux_amd64.tar.gz
@@ -1313,6 +1315,29 @@ later one uploads again, a known fault. Measured once: after a checkpoint failed
 `DirtyChunks` 0 while `UnprotectedBytes` was 6,472,994,816 and `UnprotectedSinceNs` was ten minutes old; the
 successful checkpoint after adding capacity and restarting uploaded 4,294,967,296 bytes.
 
+### Room in the store
+
+A checkpoint of a volume that is being overwritten fast can send the same chunk more than once, and one checkpoint
+has no limit on the total it sends. Allow the store more than one full copy of such a volume, plus what failed
+uploads leave. This is advice, not a guarantee of size. What a failed attempt left can stay until a later cleaning
+pass that succeeds after the attempt's session has ended, not necessarily the next pass.
+
+When the store is full, a serving volume can go on locally. Check `Chunk.Stats.LastCutFailure.Code` (`remote_full`;
+see [What is not yet in the store](#what-is-not-yet-in-the-store)) and add capacity. The timer tries again where it
+is on (every 5 minutes by default); a checkpoint started by hand does not: start it again.
+
+### Room on the host
+
+A full host disk stalls every volume on it. If it stays full for some minutes, the guest gets I/O errors and its
+file system can go read-only (seen once with a named volume and ext4, after about 2.5 to 3 minutes, which is not a
+deadline; the writes that had been acknowledged were kept).
+
+If a write or sync of the local store failed or may have failed, follow
+[after a local write or sync error](#after-a-local-write-or-sync-error) first, and do not open the volume again in
+this host boot. That no failure was reported does not clear it: guest I/O errors are a warning sign of that case
+too, and a failure while serving can come without an `io_error` status. Only when the cause is lack of space alone:
+free space on the host, and mount the guest's file system again if it went read-only.
+
 ## 10. Typed errors and what to do
 
 **A local write or sync failure overrides every restart advice in this section, exit 75 included.** If a write or
@@ -1918,12 +1943,13 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
 
 ## Appendix A. Build from source
 
-Build in the clone from section 1, step 1. Use the Go version that `go.mod` names (`go 1.25` for v1.1.x): take the
-newest 1.25.x Linux archive from https://go.dev/dl/ and check its sha256 against the one that page lists.
+Build in the clone from section 1, step 1. Use the Go version that `go.mod`'s `toolchain` line names (`go1.27.5`);
+its `go` line (`go 1.26.0`) is the oldest Go that builds it. Take that Linux archive from https://go.dev/dl/ and
+check its sha256 against the one that page lists.
 
 ```sh
-grep '^go ' go.mod                                   # go 1.25
-GOVER=1.25.X                                         # the newest 1.25 patch listed on https://go.dev/dl/
+grep -E '^(go|toolchain) ' go.mod                    # go 1.26.0 and toolchain go1.27.5
+GOVER=1.27.5                                         # the version of the toolchain line
 curl -fsSLO https://go.dev/dl/go$GOVER.linux-amd64.tar.gz
 sha256sum go$GOVER.linux-amd64.tar.gz                # must equal the sha256 shown on https://go.dev/dl/
 mkdir -p "$HOME/go$GOVER" && tar -C "$HOME/go$GOVER" -xzf go$GOVER.linux-amd64.tar.gz   # leaves any other Go alone

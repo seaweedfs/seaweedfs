@@ -22,7 +22,8 @@ and it has one life, from create to delete. Nothing is chosen between modes. Wha
 volumes started with a `blockmaster`, are on [the page of the v1.1.x line](docs/v1.1/README.md).
 
 **Get a version from the [Releases page](https://github.com/seaweedfs/seaweedfs/releases)** (the entries named
-Seaweed Block): a name with `-rc` is a candidate. This is the first version of the 1.2 line: read
+Seaweed Block): take a name that starts with `v1.2`; one with `-rc` is a candidate. This is the first version of
+the 1.2 line: read
 [the limits](#what-you-accept-with-12) first. Do not use it for data you cannot lose.
 
 [Why](#why-seaweed-block) · [One system, four ideas](#one-system-four-ideas) · [The life cycle](#the-life-cycle) ·
@@ -350,6 +351,12 @@ root and segments, and shares the chunks.
 - **No authorization of initiators.** The NVMe/TCP listener and the status listener carry no authentication and
   bind loopback unless you say otherwise. Expose neither beyond the host.
 - **A full host disk stalls every volume on it.** Nothing is reserved per volume: a volume is thin on the host.
+  If the disk stays full for some minutes, the guest gets I/O errors and its file system can go read-only (seen once
+  with a named volume and ext4, after about 2.5 to 3 minutes, which is not a deadline; the writes that had been
+  acknowledged were kept). If a write or sync of the local store failed or may have failed, follow
+  [after a local write or sync error](docs/operations-manual.md#after-a-local-write-or-sync-error) first, and do not
+  open the volume again in this host boot; that no failure was reported does not clear it. Only when the cause is
+  lack of space alone: free space on the host, and mount the guest's file system again if it went read-only.
 - **Nothing restarts a volume.** 1.2 ships no service unit for a named volume: your platform starts it by name,
   at boot and after an exit.
 - **A deleted name stays taken, and an image cannot be deleted** in 1.2.
