@@ -136,3 +136,107 @@ func TestFilerAdvertisesAppendResend(t *testing.T) {
 		t.Fatalf("capabilities %v lack %q", resp.GetCapabilities(), filer_pb.CapabilityAppendResend)
 	}
 }
+
+func resendAppend(fs *FilerServer, base []string, ids ...string) (*filer_pb.AppendToEntryResponse, error) {
+	var chunks []*filer_pb.FileChunk
+	for i, id := range ids {
+		chunks = append(chunks, &filer_pb.FileChunk{FileId: id, Offset: int64(i) * 10, Size: 10})
+	}
+	return fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "app.log",
+		ResendChunks: chunks, ResendBaseFileIds: base, MustExist: true, ExpectedInode: 5})
+}
+
+// A resend is checked against the entry under the filer's locks: the record is
+// placed once, and not again over an entry that no longer lists its base.
+func TestAppendResendIsCheckedAgainstItsBase(t *testing.T) {
+	fs, store := newAppendConditionServer(t, false)
+	const a, b, c = "3,01637037d6", "3,02637037d6", "3,03637037d6"
+	base := []string{"2,0b02"}
+	for _, step := range []struct {
+		name string
+		send []string
+		want []string
+	}{
+		{"a resend whose first send was lost", []string{a}, []string{"2,0b02", a}},
+		{"a resend whose first send landed", []string{a}, []string{"2,0b02", a}},
+		{"a resend of a record that grew", []string{a, b}, []string{"2,0b02", a, b}},
+	} {
+		resp, err := resendAppend(fs, base, step.send...)
+		require.NoError(t, err, step.name)
+		require.True(t, resp.GetResendChecked(), step.name)
+		require.True(t, resp.GetConditionsChecked(), step.name)
+		require.NotZero(t, resp.GetLogTsNs(), step.name)
+		require.Equal(t, step.want, storedChunks(t, store), step.name)
+	}
+
+	// A peer rewrote the file under new ids since the base.
+	entry, err := store.renameTestStore.FindEntry(context.Background(), appendLockTestPath)
+	require.NoError(t, err)
+	for i, chunk := range entry.Chunks {
+		chunk.FileId, chunk.Fid = needle.NewFileId(7, uint64(i+1), 0x5eed).String(), nil
+	}
+	require.NoError(t, store.renameTestStore.UpdateEntry(context.Background(), entry))
+	rewritten := storedChunks(t, store)
+	_, err = resendAppend(fs, base, c)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	require.Equal(t, rewritten, storedChunks(t, store))
+
+	// With an empty base, only the record's own chunks may be there.
+	_, err = resendAppend(fs, nil, c)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	require.Equal(t, rewritten, storedChunks(t, store))
+
+	_, err = fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "app.log",
+		Chunks: []*filer_pb.FileChunk{{FileId: c, Size: 10}}, ResendChunks: []*filer_pb.FileChunk{{FileId: c, Size: 10}}, MustExist: true, ExpectedInode: 5})
+	require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+	require.Equal(t, rewritten, storedChunks(t, store))
+}
+
+// A resend finds its record, and its base, in a manifest folded since.
+func TestAppendResendLooksIntoManifests(t *testing.T) {
+	store := newRenameTestStore()
+	fs, _ := newReuseManifestServer(t, store)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
+	withRing(fs, addr, addr)
+	srv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(srv, fs)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+
+	n := filer.SmallChunkManifestBatch - 1
+	entry := newFileEntry(appendLockTestPath, 5)
+	entry.Chunks = scopeFoldChunks(n)
+	entry.FileSize = uint64(n) * 10
+	store.entries[appendLockTestPath] = entry
+	var base []string
+	for _, c := range entry.Chunks {
+		base = append(base, c.FileId)
+	}
+	record := &filer_pb.FileChunk{FileId: needle.NewFileId(3, uint64(n+1), 0x5eed).String(), Size: 10, ModifiedTsNs: int64(n + 1)}
+	_, err = fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "app.log",
+		Chunks: []*filer_pb.FileChunk{proto.Clone(record).(*filer_pb.FileChunk)}, MustExist: true, ExpectedInode: 5})
+	require.NoError(t, err)
+
+	held := func() int {
+		stored, err := store.FindEntry(context.Background(), appendLockTestPath)
+		require.NoError(t, err)
+		require.True(t, slices.ContainsFunc(stored.GetChunks(), (*filer_pb.FileChunk).GetIsChunkManifest), "nothing folded")
+		data, _, err := filer.ResolveChunkManifest(context.Background(), fs.lookupFileId, stored.GetChunks(), 0, 1<<62, nil, false)
+		require.NoError(t, err)
+		return len(data)
+	}
+	resend := func(c *filer_pb.FileChunk) *filer_pb.AppendToEntryResponse {
+		resp, err := fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "app.log",
+			ResendChunks: []*filer_pb.FileChunk{proto.Clone(c).(*filer_pb.FileChunk)}, ResendBaseFileIds: base, MustExist: true, ExpectedInode: 5})
+		require.NoError(t, err)
+		require.True(t, resp.GetResendChecked())
+		return resp
+	}
+	resend(record)
+	require.Equal(t, n+1, held(), "the record was placed again")
+	next := &filer_pb.FileChunk{FileId: needle.NewFileId(3, uint64(n+2), 0x5eed).String(), Size: 10, ModifiedTsNs: int64(n + 2)}
+	resend(next)
+	require.Equal(t, n+2, held(), "a resend over a folded base was refused")
+}

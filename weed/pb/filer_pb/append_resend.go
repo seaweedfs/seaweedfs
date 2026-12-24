@@ -1,10 +1,12 @@
 package filer_pb
 
 // CapabilityAppendResend is the capability a filer reports when AppendToEntry
-// drops the chunks of an append that are in the entry already. A mount that
-// lost the reply of one may then send it again, and the record lands once.
-// A fold since is searched by the chunks' write time (ModifiedTsNs): chunks
-// without one are looked for at top level only.
+// takes resend_chunks (see AppendResendMissing) and drops the chunks of an
+// ordinary append that are in the entry already, as for a first send that
+// arrives after its resend. There a fold since is searched by the chunks'
+// write time (ModifiedTsNs): chunks without one are looked for at top level
+// only. Only resend_checked in a reply says that the filer that stored it
+// checked a resend.
 const CapabilityAppendResend = "append-resend"
 
 // FileIdOf returns c's file id without filling it in: c may be shared with a
@@ -53,4 +55,29 @@ func AppendRunUnlisted(run []*FileChunk, listed map[string]struct{}) (unlisted [
 		}
 	}
 	return run[landed:], false
+}
+
+// AppendResendMissing returns the part of a resent run that listed, every file
+// id of the entry at top level or in a manifest, does not hold. rewritten is
+// true when the record may be in the entry under other ids: listed lacks an id
+// of base, the top-level chunks of the entry the run was first sent over, or
+// holds ids other than the run's when base is empty, or a listed chunk of the
+// run follows an unlisted one. A rewritten resend is not stored.
+func AppendResendMissing(run []*FileChunk, base []string, listed map[string]struct{}) (missing []*FileChunk, rewritten bool) {
+	missing, interleaved := AppendRunUnlisted(run, listed)
+	if len(missing) == 0 {
+		return nil, false
+	}
+	if interleaved {
+		return nil, true
+	}
+	for _, id := range base {
+		if _, ok := listed[id]; !ok {
+			return nil, true
+		}
+	}
+	if len(base) == 0 && len(listed) > len(run)-len(missing) {
+		return nil, true
+	}
+	return missing, false
 }
