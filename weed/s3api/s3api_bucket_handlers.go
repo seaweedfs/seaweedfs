@@ -1379,6 +1379,9 @@ func validateLifecycleRules(rules []lifecycle_xml.Rule) s3err.ErrorCode {
 		if expiration.DeleteMarker.Val() && (hasDays || hasDate) {
 			return s3err.ErrInvalidArgument
 		}
+		if hasDate && !expiration.Date.Equal(expiration.Date.UTC().Truncate(24*time.Hour)) {
+			return s3err.ErrInvalidArgument
+		}
 		if hasDays && expiration.Days <= 0 || expiration.Set() && !hasDays && !hasDate && !hasMarker {
 			return s3err.ErrInvalidArgument
 		}

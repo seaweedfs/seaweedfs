@@ -140,6 +140,8 @@ func TestValidateLifecycleRules(t *testing.T) {
 		{"zero days", enabled(`<Expiration><Days>0</Days></Expiration>`), s3err.ErrInvalidArgument},
 		{"negative days", enabled(`<Expiration><Days>-1</Days></Expiration>`), s3err.ErrInvalidArgument},
 		{"zero days with a delete marker", enabled(`<Expiration><Days>0</Days><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>`), s3err.ErrInvalidArgument},
+		{"date not at midnight", enabled(`<Expiration><Date>2030-01-01T12:00:00Z</Date></Expiration>`), s3err.ErrInvalidArgument},
+		{"date at midnight in another zone", enabled(`<Expiration><Date>2030-01-01T00:00:00+08:00</Date></Expiration>`), s3err.ErrInvalidArgument},
 		{"days with a delete marker", enabled(`<Expiration><Days>1</Days><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>`), s3err.ErrInvalidArgument},
 		{"date with a delete marker", enabled(`<Expiration><Date>2030-01-01T00:00:00Z</Date><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>`), s3err.ErrInvalidArgument},
 		{"days with a false delete marker", enabled(`<Expiration><Days>1</Days><ExpiredObjectDeleteMarker>false</ExpiredObjectDeleteMarker></Expiration>`), s3err.ErrNone},
