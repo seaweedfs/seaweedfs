@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/require"
 )
@@ -54,4 +55,28 @@ func TestPutObjectTaggingHonorsRequestObjectTagDeny(t *testing.T) {
 			require.Equal(t, "internal", classification())
 		})
 	}
+}
+
+// The caller's own policies saw no request tags when the request was admitted,
+// so their s3:RequestObjectTag denies are applied once the body is parsed.
+func TestPutObjectTaggingHonorsIdentityRequestObjectTagDeny(t *testing.T) {
+	s3a, filer, _ := newHeaderTestServer(t, "")
+	s3a.iam.iamPolicyEngine = policy_engine.NewPolicyEngine()
+	require.NoError(t, s3a.iam.iamPolicyEngine.SetBucketPolicy("no-public", `{"Version": "2012-10-17", "Statement": [
+		{"Effect": "Allow", "Action": "s3:*", "Resource": "arn:aws:s3:::b/*"},
+		{"Effect": "Deny", "Action": "s3:PutObjectTagging", "Resource": "arn:aws:s3:::b/*",
+			"Condition": {"StringEquals": {"s3:RequestObjectTag/classification": "public"}}}]}`))
+	filer.mu.Lock()
+	filer.entries["/buckets/b/o"] = objectWithData("3,0100000001", "e1", "owner")
+	filer.mu.Unlock()
+	identity := &Identity{Name: "tagger", PrincipalArn: "arn:aws:iam::123456789012:user/tagger", PolicyNames: []string{"no-public"}}
+	put := func(body string) int {
+		return sendInBucketB(s3a, identity, http.MethodPut, "/b/o?tagging", body, nil, (*S3ApiServer).PutObjectTaggingHandler).Code
+	}
+
+	require.Equal(t, http.StatusForbidden, put(tagSetBody("classification", "public")))
+	filer.mu.Lock()
+	require.NotContains(t, filer.entries["/buckets/b/o"].Extended, S3TAG_PREFIX+"classification")
+	filer.mu.Unlock()
+	require.Equal(t, http.StatusOK, put(tagSetBody("classification", "internal")))
 }

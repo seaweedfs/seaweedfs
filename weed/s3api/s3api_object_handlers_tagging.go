@@ -160,6 +160,10 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 	r = r.WithContext(policy_engine.WithRequestObjectTags(r.Context(), tags))
+	if identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity); s3a.iam != nil && s3a.iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, s3_constants.ACTION_TAGGING, bucket, object) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+		return
+	}
 
 	// Check for specific version ID in query parameters
 	versionId := r.URL.Query().Get("versionId")
