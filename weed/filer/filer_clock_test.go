@@ -40,16 +40,61 @@ func TestClockLead(t *testing.T) {
 		{"a clock far off is not followed", []claim{{0, 501}, {0, 5}}, 0, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var lead clockLead
+			var inflight metaLogInflight
+			peer := peerClock{peer: "peer:8888", inflight: &inflight}
 			for _, c := range tc.claims {
 				now := start.Add(c.at)
-				lead.note("peer:8888", now.UnixNano()+c.leadMs*ms, now)
+				peer.claim(now.UnixNano()+c.leadMs*ms, now)
 			}
-			if got := lead.ns(start.Add(tc.at)); got != tc.want*ms {
+			if got := inflight.lead.ns(start.Add(tc.at)); got != tc.want*ms {
 				t.Fatalf("lead = %v, want %dms", time.Duration(got), tc.want)
 			}
 		})
 	}
+}
+
+// While a peer's stream is behind, it brings events but no claims.
+func TestClockLeadWhileAPeerIsBehind(t *testing.T) {
+	var inflight metaLogInflight
+	fast := peerClock{peer: "fast:8888", inflight: &inflight}
+	other := peerClock{peer: "other:8888", inflight: &inflight}
+	at := time.Now()
+	claim := func(p *peerClock, lead time.Duration) { p.claim(at.Add(lead).UnixNano(), at) }
+	everySecondFor := func(d time.Duration, do func()) {
+		for end := at.Add(d); at.Before(end); at = at.Add(time.Second) {
+			do()
+		}
+	}
+	expect := func(want time.Duration, when string) {
+		t.Helper()
+		if got := time.Duration(inflight.lead.ns(at)); got != want {
+			t.Fatalf("lead = %v %s, want %v", got, when, want)
+		}
+	}
+
+	// The window is well under way when the fast peer sends its last claims.
+	everySecondFor(45*time.Second, func() { claim(&other, -3*time.Millisecond) })
+	claim(&fast, 5*time.Millisecond)
+	claim(&fast, -time.Second) // was held up on the way
+	everySecondFor(10*time.Minute, func() {
+		fast.event(at)
+		claim(&other, -3*time.Millisecond)
+		expect(5*time.Millisecond, "while the fast peer is behind")
+	})
+	everySecondFor(time.Minute, func() {
+		fast.event(at)
+		claim(&fast, 5*time.Millisecond)
+	})
+	everySecondFor(2*clockLeadWindow, func() {
+		fast.event(at)
+		claim(&fast, time.Millisecond)
+	})
+	everySecondFor(10*time.Minute, func() {
+		fast.event(at)
+		expect(time.Millisecond, "while it is behind again, two windows after its clock was set back")
+	})
+	everySecondFor(2*clockLeadWindow, func() { other.event(at) })
+	expect(0, "two windows after the fast peer is gone")
 }
 
 // storeWithDeleteHook runs during while an entry is being deleted.
@@ -69,7 +114,7 @@ func (s *storeWithDeleteHook) DeleteEntry(ctx context.Context, p util.FullPath) 
 func TestRemoteDeletionIsNewerThanTheCreateBeforeIt(t *testing.T) {
 	f, store := newMountedTestFiler(t, "stub_tomb_clock", nil, 0)
 	now := time.Now()
-	f.metaLogInflight.followClock("peer:8888", now.Add(300*time.Millisecond).UnixNano(), now)
+	f.metaLogInflight.followClock(int64(300*time.Millisecond), now)
 
 	file := &Entry{FullPath: "/buckets/mybucket/a.txt"}
 	f.releaseEntryCommitTsNs(f.stampEntryCommitTsNs(file))
@@ -87,11 +132,13 @@ func TestRemoteDeletionIsNewerThanTheCreateBeforeIt(t *testing.T) {
 }
 
 // fastPeer is a filer with a store of its own whose clock is ahead. It has just
-// written a file, claims its time, and ends the subscription.
+// written a file, claims its time, and ends the subscription. One whose stream is
+// behind claims its time first, and then brings older writes of the file, on and on.
 type fastPeer struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	lead      time.Duration
 	batched   bool
+	behind    time.Duration
 	writtenAt int64
 }
 
@@ -104,6 +151,16 @@ func (p *fastPeer) TraverseBfsMetadata(*filer_pb.TraverseBfsMetadataRequest, fil
 }
 
 func (p *fastPeer) SubscribeLocalMetadata(_ *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeLocalMetadataServer) error {
+	if p.behind > 0 {
+		if err := stream.Send(&filer_pb.SubscribeMetadataResponse{TsNs: time.Now().Add(p.lead).UnixNano()}); err != nil {
+			return err
+		}
+		for ; ; time.Sleep(time.Millisecond) {
+			if err := stream.Send(overwriteEvent("/dir", "file", time.Now().Add(p.lead-p.behind).UnixNano(), "written on the fast filer")); err != nil {
+				return err
+			}
+		}
+	}
 	p.writtenAt = time.Now().Add(p.lead).UnixNano()
 	write := overwriteEvent("/dir", "file", p.writtenAt, "written on the fast filer")
 	claim := &filer_pb.SubscribeMetadataResponse{TsNs: time.Now().Add(p.lead).UnixNano()}
@@ -118,29 +175,38 @@ func (p *fastPeer) SubscribeLocalMetadata(_ *filer_pb.SubscribeMetadataRequest, 
 	return status.Error(codes.Unavailable, "the test peer stops here")
 }
 
+// follow returns a filer with a store of its own, and its subscription to p.
+func (p *fastPeer) follow(t *testing.T) (f *Filer, subscribe func(stop chan struct{}) error) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, p)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	address := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
+
+	f = newReplayTestFiler(newStubFilerStore())
+	ma := newTestAggregator()
+	ma.filer = f
+	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	ma.MetaLogBuffer = log_buffer.NewLogBuffer("aggregated", time.Minute, nil, nil, nil)
+	t.Cleanup(ma.MetaLogBuffer.ShutdownLogBuffer)
+	return f, func(stop chan struct{}) error {
+		_, err := ma.doSubscribeToOneFiler(f, "self:8888", address, 0, stop)
+		return err
+	}
+}
+
 // A file is written on a filer whose clock is ahead, and then on this one. The
 // peer keeps the version with the higher stamp, so this one's must be higher.
 func TestChangeAfterAFasterFilersIsTheNewerOne(t *testing.T) {
 	for name, batched := range map[string]bool{"single claim": false, "claim in a batch": true} {
 		t.Run(name, func(t *testing.T) {
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("listen: %v", err)
-			}
 			peer := &fastPeer{lead: 300 * time.Millisecond, batched: batched}
-			server := grpc.NewServer()
-			filer_pb.RegisterSeaweedFilerServer(server, peer)
-			go server.Serve(listener)
-			t.Cleanup(server.Stop)
-			address := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
-
-			f := newReplayTestFiler(newStubFilerStore())
-			ma := newTestAggregator()
-			ma.filer = f
-			ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
-			ma.MetaLogBuffer = log_buffer.NewLogBuffer("aggregated", time.Minute, nil, nil, nil)
-			t.Cleanup(ma.MetaLogBuffer.ShutdownLogBuffer)
-			if _, err := ma.doSubscribeToOneFiler(f, "self:8888", address, 0, make(chan struct{})); err == nil {
+			f, subscribe := peer.follow(t)
+			if err := subscribe(make(chan struct{})); err == nil {
 				t.Fatal("the subscription did not end")
 			}
 			path := util.FullPath("/dir/file")
@@ -162,5 +228,35 @@ func TestChangeAfterAFasterFilersIsTheNewerOne(t *testing.T) {
 				t.Fatalf("the fast filer keeps %q (%v), stamped %v after the write here", kept.Content, err, time.Duration(peer.writtenAt-next.CommitTsNs))
 			}
 		})
+	}
+}
+
+// The same with a peer whose stream is behind, for longer than a claim counts.
+func TestChangeAfterAFasterFilersThatIsBehindIsTheNewerOne(t *testing.T) {
+	window := clockLeadWindow
+	clockLeadWindow = 50 * time.Millisecond
+	f, subscribe := (&fastPeer{lead: 400 * time.Millisecond, behind: 200 * time.Millisecond}).follow(t)
+	stop, ended := make(chan struct{}), make(chan error, 1)
+	go func() { ended <- subscribe(stop) }()
+	defer func() {
+		close(stop)
+		<-ended
+		clockLeadWindow = window
+	}()
+
+	path := util.FullPath("/dir/file")
+	deadline := time.Now().Add(10 * time.Second)
+	for claimed := false; ; time.Sleep(3 * clockLeadWindow) {
+		replicated, err := f.Store.FindEntry(context.Background(), path)
+		next := &Entry{FullPath: path}
+		f.releaseEntryCommitTsNs(f.stampEntryCommitTsNs(next))
+		if claimed && err == nil && next.CommitTsNs > replicated.CommitTsNs {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a change made here never is the newer one: the peer's is %+v, %v", replicated, err)
+		}
+		// The file came after the claim, which by the next round is out of date.
+		claimed = claimed || err == nil
 	}
 }

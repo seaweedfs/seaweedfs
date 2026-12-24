@@ -145,12 +145,12 @@ func (t *metaLogInflight) nextLocked() int64 {
 	return tsNs
 }
 
-// followClock takes a delivery claim of peer that arrived at now: while the
-// peer's clock is ahead of this filer's, stamps and fences keep up with it.
-func (t *metaLogInflight) followClock(peer pb.ServerAddress, claimTsNs int64, now time.Time) {
+// followClock takes the lead of a peer's clock, measured at now: while the clock
+// is ahead of this filer's, stamps and fences keep up with it.
+func (t *metaLogInflight) followClock(leadNs int64, now time.Time) {
 	t.Lock()
 	defer t.Unlock()
-	t.lead.note(peer, claimTsNs, now)
+	t.lead.note(leadNs, now)
 }
 
 // delivered keeps later stamps and fences above a position the buffer
