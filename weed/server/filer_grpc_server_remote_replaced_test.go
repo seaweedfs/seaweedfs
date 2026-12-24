@@ -359,5 +359,47 @@ func TestReadOfAReplacedRemoteObject(t *testing.T) {
 		recorder := get(fs)
 		require.Equal(t, http.StatusOK, recorder.Code)
 		require.Equal(t, "9876543210", recorder.Body.String())
+		require.Empty(t, recorder.Header().Get("ETag"), "the entry's ETag does not name these bytes")
+
+		fs, _, _ = newReplacedObjectServer(t, &replaceableObject{content: "9876543210", version: 2}, volume)
+		recorder = httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodGet, "/buckets/b/obj.bin", nil)
+		request.Header.Set("Range", "bytes=0-9,0-9")
+		fs.GetOrHeadHandler(recorder, request)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		require.Equal(t, "9876543210", recorder.Body.String())
+		require.Empty(t, recorder.Header().Get("ETag"))
+
+		fs, _, _ = newReplacedObjectServer(t, &replaceableObject{content: "0123456789", version: 1}, volume)
+		recorder = get(fs)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		require.Equal(t, "0123456789", recorder.Body.String())
+		require.NotEmpty(t, recorder.Header().Get("ETag"), "the entry names the object it has")
+	})
+
+	// The headers of the entry cannot describe it, nor can a version asked for.
+	t.Run("no room to cache, another object", func(t *testing.T) {
+		volume := &readingVolume{fail: func(int) error { return errors.New("no space left on device") }}
+		fs, _, _ := newReplacedObjectServer(t, &replaceableObject{content: "0123456789, and more", version: 2}, volume)
+		recorder := get(fs)
+		require.Equal(t, http.StatusServiceUnavailable, recorder.Code, "a longer object was cut to the entry's size")
+		require.NotEmpty(t, recorder.Header().Get("Retry-After"))
+
+		for _, header := range []string{"If-Match", "If-Unmodified-Since", "If-Range"} {
+			fs, _, _ = newReplacedObjectServer(t, &replaceableObject{content: "9876543210", version: 2}, volume)
+			head := httptest.NewRecorder()
+			fs.GetOrHeadHandler(head, httptest.NewRequest(http.MethodHead, "/buckets/b/obj.bin", nil))
+			recorder = httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, "/buckets/b/obj.bin", nil)
+			request.Header.Set(header, head.Header().Get("ETag"))
+			if header == "If-Unmodified-Since" {
+				request.Header.Set(header, time.Now().Add(time.Hour).UTC().Format(http.TimeFormat))
+			}
+			if header == "If-Range" {
+				request.Header.Set("Range", "bytes=0-4")
+			}
+			fs.GetOrHeadHandler(recorder, request)
+			require.Equal(t, http.StatusServiceUnavailable, recorder.Code, "%s: %s", header, recorder.Body.String())
+		}
 	})
 }
