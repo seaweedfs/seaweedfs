@@ -93,6 +93,10 @@ type MetaCache struct {
 	// PublishNewDirectory.
 	madeDirs map[util.FullPath]madeDirectory
 
+	// distrustedBuilds are the directories whose listing in flight must not
+	// publish: it may be of an earlier directory of the name.
+	distrustedBuilds map[util.FullPath]struct{}
+
 	// dirSections is each cached directory's listing split into name-range
 	// sections, so a churn burst invalidates one section instead of the
 	// whole listing. See meta_cache_sections.go.
@@ -201,6 +205,7 @@ func NewMetaCache(dbFolder string, uidGidMapper *UidGidMapper, root util.FullPat
 		dirVersionFloors:     make(map[util.FullPath]int64),
 		newDirs:              make(map[util.FullPath]bool),
 		madeDirs:             make(map[util.FullPath]madeDirectory),
+		distrustedBuilds:     make(map[util.FullPath]struct{}),
 		dirSections:          make(map[util.FullPath]*sectionList),
 		listedHardLinks:      make(map[util.FullPath][]string),
 		oversizedDirs:        make(map[util.FullPath]struct{}),
@@ -369,22 +374,18 @@ type madeDirectory struct {
 // sends too, the cache cannot tell the two apart. The directory is then not
 // cached, and lookups in it ask the filer.
 //
-// A listing of the directory in flight took its entries from the filer: they
-// stay, and the listing publishes the directory.
+// A listing of the path that published meanwhile, or is still in flight, can
+// be of the earlier directory. The directory is then not cached either, and
+// the listing in flight starts over.
 func (mc *MetaCache) PublishNewDirectory(ctx context.Context, dirPath util.FullPath, inode uint64, tsNs int64, empty bool) {
-	mc.Lock()
-	_, listing := mc.buildLookupAnswers[dirPath]
-	mc.Unlock()
-	var err error
-	if !listing {
-		err = mc.deleteFolderChildrenForRebuild(ctx, dirPath)
-	}
+	err := mc.deleteFolderChildrenForRebuild(ctx, dirPath)
 	mc.Lock()
 	defer mc.Unlock()
 	unsure := err != nil || !empty || mc.newDirs[dirPath]
 	delete(mc.newDirs, dirPath)
-	if _, building := mc.buildLookupAnswers[dirPath]; listing || building {
-		return
+	if _, building := mc.buildLookupAnswers[dirPath]; building {
+		mc.distrustedBuilds[dirPath] = struct{}{}
+		unsure = true
 	}
 	if unsure {
 		mc.uncacheLocked(dirPath)
@@ -2147,6 +2148,7 @@ func (mc *MetaCache) abortDirectoryBuildNow(dirPath util.FullPath) error {
 	delete(mc.buildingDirs, dirPath)
 	mc.Lock()
 	delete(mc.buildLookupAnswers, dirPath)
+	delete(mc.distrustedBuilds, dirPath)
 	mc.Unlock()
 	return nil
 }
@@ -2166,6 +2168,13 @@ func (mc *MetaCache) publishDirectoryBuild(ctx context.Context, dirPath util.Ful
 	defer mc.Unlock()
 	answers := mc.buildLookupAnswers[dirPath]
 	delete(mc.buildLookupAnswers, dirPath)
+	if _, making := mc.newDirs[dirPath]; making {
+		mc.newDirs[dirPath] = true // it can be of the earlier directory
+	}
+	if _, distrusted := mc.distrustedBuilds[dirPath]; distrusted {
+		delete(mc.distrustedBuilds, dirPath)
+		return ErrDirectoryBuildDiscarded
+	}
 	if snapshotTsNs == 0 {
 		answers = nil
 	}

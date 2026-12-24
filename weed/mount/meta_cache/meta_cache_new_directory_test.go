@@ -191,9 +191,45 @@ func TestNewDirectoryEventUnderAnEarlierVersion(t *testing.T) {
 	}
 }
 
-// A listing of the directory runs while this mount makes it: what the listing
-// took from the filer stays, and the listing publishes the directory.
-func TestNewDirectoryLeavesAListingInFlight(t *testing.T) {
+// A listing of the path in flight when this mount made the directory can be of
+// the earlier one: it starts over, and the directory is not cached before.
+func TestNewDirectoryDiscardsAListingInFlight(t *testing.T) {
+	ctx, dir := context.Background(), util.FullPath("/dir")
+	mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
+	defer mc.Shutdown()
+	mc.SetUncacheFn(func(dir util.FullPath) { cached[dir] = false })
+	if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := mc.InsertEntry(ctx, filer.FromPbEntry(string(dir), fileEntry("old", 1)), 900); err != nil {
+		t.Fatal(err)
+	}
+	mc.BeginNewDirectory(dir)
+	mc.PublishNewDirectory(ctx, dir, 7, 1000, true)
+	if err := mc.CompleteDirectoryBuild(ctx, dir, 950, nil); !errors.Is(err, ErrDirectoryBuildDiscarded) {
+		t.Fatalf("completing the listing in flight: %v", err)
+	}
+	if mc.IsDirectoryCached(dir) {
+		t.Fatal("cached with what the earlier directory held")
+	}
+	if err := mc.AbortDirectoryBuild(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := mc.CompleteDirectoryBuild(ctx, dir, 1200, nil); err != nil {
+		t.Fatalf("the listing that started over: %v", err)
+	}
+	if !mc.IsDirectoryCached(dir) {
+		t.Error("not cached after the listing that started over")
+	}
+}
+
+// A listing of the path that published while this mount made the directory can
+// be of the earlier one, or hold what another mount put in the new one: the
+// wipe of the new directory must not leave it cached without that.
+func TestNewDirectoryAfterAListingPublishedMeanwhile(t *testing.T) {
 	ctx, dir := context.Background(), util.FullPath("/dir")
 	mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
 	defer mc.Shutdown()
@@ -205,14 +241,11 @@ func TestNewDirectoryLeavesAListingInFlight(t *testing.T) {
 	if err := mc.InsertEntry(ctx, filer.FromPbEntry(string(dir), fileEntry("f", 1)), 1100); err != nil {
 		t.Fatal(err)
 	}
-	mc.PublishNewDirectory(ctx, dir, 7, 1000, true)
 	if err := mc.CompleteDirectoryBuild(ctx, dir, 1200, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := mc.FindEntry(ctx, dir.Child("f")); err != nil {
-		t.Errorf("the file the listing took: %v", err)
-	}
-	if !mc.IsDirectoryCached(dir) {
-		t.Error("not cached after the listing")
+	mc.PublishNewDirectory(ctx, dir, 7, 1000, true)
+	if _, _, err := mc.FindEntry(ctx, dir.Child("f")); err != nil && mc.IsDirectoryCached(dir) {
+		t.Errorf("cached without the file the listing took: %v", err)
 	}
 }
