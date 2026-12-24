@@ -77,10 +77,10 @@ func TestInProcessServerEndsAResponseNobodyReads(t *testing.T) {
 		l := NewInProcessListener(address, timeout, nil)
 		defer l.Close()
 		written := make(chan error, 1)
-		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := &http.Server{Handler: PauseIdleTimeoutWhileHandling(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, err := w.Write(make([]byte, 8<<20))
 			written <- err
-		})}
+		})), ConnContext: ConnContext}
 		go server.Serve(l)
 		defer server.Close()
 
@@ -112,6 +112,47 @@ func TestInProcessServerEndsAResponseNobodyReads(t *testing.T) {
 			}
 		default:
 			t.Fatal("a response nobody reads still waits after the idle timeout")
+		}
+	})
+}
+
+func TestInProcessServerAnswersAHandlerSlowerThanTheTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const address = "127.0.0.1:9"
+		const timeout = time.Second
+		l := NewInProcessListener(address, timeout, nil)
+		defer l.Close()
+		server := &http.Server{Handler: PauseIdleTimeoutWhileHandling(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			time.Sleep(3 * timeout)
+			_, _ = io.WriteString(w, "done")
+		})), ConnContext: ConnContext}
+		go server.Serve(l)
+		defer server.Close()
+
+		c, ok, err := DialInProcess(context.Background(), address, nil)
+		if !ok || err != nil {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+		defer c.Close()
+		if _, err := io.WriteString(c, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello"); err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(c)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("a handler slower than the idle timeout lost its connection: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || string(body) != "done" {
+			t.Fatalf("body = %q, err = %v", body, err)
+		}
+
+		time.Sleep(2 * timeout)
+		synctest.Wait()
+		if _, err := br.ReadByte(); err != io.EOF {
+			t.Fatalf("idle connection read %v after the handler returned, want io.EOF", err)
 		}
 	})
 }

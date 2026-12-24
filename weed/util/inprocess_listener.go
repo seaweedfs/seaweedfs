@@ -137,8 +137,8 @@ func (c *inProcessConn) Read(b []byte) (int, error) {
 		c.idle.touch()
 		return n, err
 	}
-	c.idle.wait(1)
-	defer c.idle.wait(-1)
+	c.idle.wait(&c.idle.reading, 1)
+	defer c.idle.wait(&c.idle.reading, -1)
 	return c.Conn.Read(b)
 }
 
@@ -146,9 +146,25 @@ func (c *inProcessConn) Write(b []byte) (int, error) {
 	if c.idle == nil || !c.server {
 		return c.Conn.Write(b)
 	}
-	c.idle.wait(1)
-	defer c.idle.wait(-1)
+	c.idle.wait(&c.idle.writing, 1)
+	defer c.idle.wait(&c.idle.writing, -1)
 	return c.Conn.Write(b)
+}
+
+func (c *inProcessConn) idleTimeout() time.Duration {
+	if c.idle == nil || !c.server {
+		return 0
+	}
+	return c.idle.timeout
+}
+
+func (c *inProcessConn) pauseIdleTimeout() {
+	c.idle.handling.Add(1)
+}
+
+func (c *inProcessConn) resumeIdleTimeout() {
+	c.idle.touch()
+	c.idle.handling.Add(-1)
 }
 
 func (c *inProcessConn) Close() error {
@@ -161,13 +177,14 @@ func (c *inProcessConn) Close() error {
 // idleWatch closes a connection once its server end has waited to read or
 // write for timeout with no activity, which the client end reading also is:
 // the rule a Conn keeps with deadlines over TCP, checked by one timer instead
-// of a deadline set for each read and write.
+// of a deadline set for each read and write. While a handler works on a
+// request it has read in full, reading does not count (see pauseIdleTimeout).
 type idleWatch struct {
-	timeout time.Duration
-	start   time.Time
-	conn    net.Conn
-	waiting atomic.Int32
-	active  atomic.Int64 // time since start at the last activity
+	timeout                    time.Duration
+	start                      time.Time
+	conn                       net.Conn
+	reading, writing, handling atomic.Int32
+	active                     atomic.Int64 // time since start at the last activity
 
 	mu      sync.Mutex
 	timer   *time.Timer
@@ -178,9 +195,9 @@ func (w *idleWatch) touch() {
 	w.active.Store(int64(time.Since(w.start)))
 }
 
-func (w *idleWatch) wait(delta int32) {
+func (w *idleWatch) wait(n *atomic.Int32, delta int32) {
 	w.touch()
-	w.waiting.Add(delta)
+	n.Add(delta)
 }
 
 func (w *idleWatch) begin() {
@@ -197,7 +214,7 @@ func (w *idleWatch) check() {
 	if w.stopped {
 		return
 	}
-	waiting := w.waiting.Load() > 0
+	waiting := w.writing.Load() > 0 || (w.reading.Load() > 0 && w.handling.Load() == 0)
 	idle := time.Since(w.start) - time.Duration(w.active.Load())
 	if idle < w.timeout {
 		w.timer.Reset(w.timeout - idle)
