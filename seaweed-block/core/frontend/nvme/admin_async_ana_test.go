@@ -128,6 +128,34 @@ func TestNVMeAER_FollowsTheANALogPageTheHostRead(t *testing.T) {
 	}
 }
 
+// A host that switched the ANA change notice off gets none, and gets it once it
+// switches it on again.
+func TestNVMeAER_NoNoticeWhileDisabled(t *testing.T) {
+	ana := newMutableANAEventProvider(nvme.ANAOptimized, 7)
+	_, cli := newANAHarness(t, ana)
+
+	status, _ := cli.adminSetFeatures(t, 0x0B, 0)
+	expectStatusSuccess(t, status, "Set Features: no events")
+	aerCID := cli.adminAER(t)
+	ana.changeCount.Store(8)
+	expectNoANANotice(t, cli, ana)
+
+	cid := uint16(cli.cid.Add(1))
+	cmd := nvme.CapsuleCommand{OpCode: 0x09, CID: cid, D10: 0x0B, D11: 1 << 11}
+	if err := cli.adminW.SendHeaderOnly(0x4, &cmd, 64); err != nil {
+		t.Fatalf("send SetFeatures: %v", err)
+	}
+	// The answer and the notice are sent in either order.
+	got := map[uint16]bool{}
+	for range 2 {
+		_ = cli.admin.(*net.TCPConn).SetReadDeadline(time.Now().Add(2 * time.Second))
+		got[recvCapsuleResp(t, cli.adminR).CID] = true
+	}
+	if !got[cid] || !got[aerCID] {
+		t.Fatalf("answered %v, want SetFeatures %d and AER %d", got, cid, aerCID)
+	}
+}
+
 func expectANANotice(t *testing.T, cli *nvmeClient, aerCID uint16) {
 	t.Helper()
 	_ = cli.admin.(*net.TCPConn).SetReadDeadline(time.Now().Add(2 * time.Second))
