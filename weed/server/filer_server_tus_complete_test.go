@@ -155,3 +155,41 @@ func TestFilerServer_completeTusUpload_ReadOnlyTarget(t *testing.T) {
 		t.Fatalf("session consumed = %v (err %v), want false", consumed, checkErr)
 	}
 }
+
+// TestFilerServer_tusCreateHandler_EmptyUpload verifies an upload of no bytes is
+// complete once it is created: a client sends no PATCH for it.
+func TestFilerServer_tusCreateHandler_EmptyUpload(t *testing.T) {
+	for name, tc := range map[string]struct {
+		headers map[string]string
+		created bool
+	}{
+		"creation":             {headers: nil, created: true},
+		"creation with upload": {headers: map[string]string{"Content-Type": "application/offset+octet-stream"}, created: true},
+		"partial":              {headers: map[string]string{"Upload-Concat": TusConcatPartial}, created: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs, store := newTusTestServer(t, nil)
+			req := tusRequest(http.MethodPost, "/.tus/buckets/data/empty.txt", tc.headers, "")
+			req.Header.Set("Authorization", "Bearer "+signFilerToken(t, tusTestWriteKey, nil, nil))
+			req.Header.Set("Upload-Length", "0")
+			rec := httptest.NewRecorder()
+			fs.tusHandler(rec, req)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("POST = %d %s, want %d", rec.Code, rec.Body, http.StatusCreated)
+			}
+
+			entry, err := store.FindEntry(context.Background(), "/buckets/data/empty.txt")
+			if created := err == nil; created != tc.created {
+				t.Fatalf("file created = %v (%v), want %v", created, err, tc.created)
+			}
+			if tc.created && (entry.Size() != 0 || len(entry.GetChunks()) != 0) {
+				t.Fatalf("file has size %d and %d chunks, want an empty one", entry.Size(), len(entry.GetChunks()))
+			}
+			uploadID := strings.TrimPrefix(rec.Header().Get("Location"), "/.tus/.uploads/")
+			_, err = store.FindEntry(context.Background(), util.FullPath(fs.tusSessionInfoPath(uploadID)))
+			if kept := err == nil; kept == tc.created {
+				t.Fatalf("session kept = %v (%v), want %v", kept, err, !tc.created)
+			}
+		})
+	}
+}
