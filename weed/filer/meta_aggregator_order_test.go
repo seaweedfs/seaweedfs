@@ -142,6 +142,31 @@ func TestPeerEventWaitsNoLongerThanTheSubscribers(t *testing.T) {
 	expectAppended(t, ma, "when the other one is as old", old, aging)
 }
 
+// The events that wait take only so much memory. Past that, the earliest wait no
+// longer.
+func TestWaitingEventsTakeLimitedMemory(t *testing.T) {
+	a, silent := pb.ServerAddress("a:8888"), pb.ServerAddress("silent:8888")
+	ma := newOrderTestAggregator(t, a, silent)
+	const others = waitingEventsMaxBytes - 10
+	ma.waitingBytes = others
+	at := time.Now().UnixNano()
+	for i, want := range [][]int64{nil, {at}, {at, at + 1}} {
+		if _, err := ma.addPeerEvent(deleteEvent("/dir", "file", at+int64(i)), make([]byte, 10)); err != nil {
+			t.Fatalf("add the event: %v", err)
+		}
+		ma.advancePeerWatermark(a, at+int64(i))
+		expectAppended(t, ma, "while one peer is silent", want...)
+	}
+	if waiting, through := ma.FirstWaitingEventTsNs(), ma.PeerLowWatermarkTsNs(); waiting != at+2 || through != 0 {
+		t.Fatalf("the first waiting event is of %d and the log complete through %d, want %d and 0", waiting, through, at+2)
+	}
+	ma.advancePeerWatermark(silent, at+2)
+	expectAppended(t, ma, "after the peer got there", at, at+1, at+2)
+	if ma.waitingBytes != others {
+		t.Fatalf("%d bytes count as waiting, want %d", ma.waitingBytes, others)
+	}
+}
+
 // An event that is late, because its peer was silent for too long, still comes to
 // the subscribers.
 func TestLatePeerEventIsAppendedAtTheEnd(t *testing.T) {

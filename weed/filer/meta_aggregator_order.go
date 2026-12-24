@@ -38,6 +38,12 @@ func (w *waitingPeerEvents) Pop() any {
 // for a peer either (see peerWatermarkRemovalGrace).
 const waitingEventsMaxAge = peerWatermarkRemovalGrace
 
+// waitingEventsMaxBytes bounds the memory of the waiting events. Past it the
+// earliest are appended without waiting for the peers that are behind, whose
+// events then come after them. Two minutes of waiting need all of it from
+// 4.5 MB/s of metadata log on.
+const waitingEventsMaxBytes = aggregatedLogMaxBytes / 2
+
 // waitingEventsBatch is how many events are appended under one hold of the
 // lock. A peer that was away for a minute can have held back that many events of
 // the others, and every listing needs the lock for its snapshot.
@@ -66,11 +72,13 @@ func (ma *MetaAggregator) addPeerEvent(event *filer_pb.SubscribeMetadataResponse
 		return ma.appendPeerEvent(waiting)
 	}
 	heap.Push(&ma.waitingEvents, waiting)
+	ma.waitingBytes += int64(len(data))
 	return waiting.tsNs, nil
 }
 
 // appendWaitingEvents appends, in the order of their time, the waiting events
-// that no peer can deliver an earlier one than, or that waited long enough.
+// that no peer can deliver an earlier one than, that waited long enough, or that
+// take too much memory.
 func (ma *MetaAggregator) appendWaitingEvents() {
 	for ma.appendWaitingEventsBatch() {
 	}
@@ -81,12 +89,13 @@ func (ma *MetaAggregator) appendWaitingEventsBatch() (more bool) {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	through := max(lowWatermarkOf(ma.peerWatermarks), time.Now().Add(-waitingEventsMaxAge).UnixNano())
-	for i := 0; len(ma.waitingEvents) > 0 && ma.waitingEvents[0].tsNs <= through; i++ {
+	for i := 0; len(ma.waitingEvents) > 0 && (ma.waitingEvents[0].tsNs <= through || ma.waitingBytes > waitingEventsMaxBytes); i++ {
 		if i == waitingEventsBatch {
 			more = true
 			break
 		}
 		waiting := heap.Pop(&ma.waitingEvents).(waitingPeerEvent)
+		ma.waitingBytes -= int64(len(waiting.data))
 		if _, err := ma.appendPeerEvent(waiting); err != nil {
 			glog.Errorf("failed to add data to log buffer for %s: %v", waiting.dir, err)
 		}

@@ -95,7 +95,9 @@ type MetaAggregator struct {
 	newPeerStartTsNs int64
 	// waitingEvents holds the received events that are not in MetaLogBuffer
 	// yet, because a peer may still deliver an earlier one; see addPeerEvent.
-	waitingEvents      waitingPeerEvents
+	waitingEvents waitingPeerEvents
+	// waitingBytes is the size of the data of waitingEvents.
+	waitingBytes       int64
 	peerWatermarksLock sync.Mutex
 	peerWg             sync.WaitGroup
 	// peerSubscribeLoop is replaceable so a test can observe the subscribe

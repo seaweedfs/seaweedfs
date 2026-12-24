@@ -55,6 +55,39 @@ func TestSubscribeLoop_AggregatedReadWithAnEndGetsWaitingEvents(t *testing.T) {
 	waitForEvents(t, r, []int64{start + 1}, 3*time.Second)
 }
 
+// The same for an event that comes to wait while the read goes on.
+func TestSubscribeLoop_AggregatedReadWithAnEndGetsEventsThatComeMeanwhile(t *testing.T) {
+	h := newSubscribeHarness(t)
+	ma := h.startAggregator()
+	start := time.Now().Add(-500 * time.Millisecond).UnixNano()
+	reportPeers(ma, start)
+	const events = 1500 // more than the sender takes from the read while the client receives nothing
+	var want []int64
+	for i := range int64(events) {
+		want = append(want, start+1+i)
+		h.appendAggregated(start + 1 + i)
+	}
+
+	r := h.subscribeAggregated(start, func(req *filer_pb.SubscribeMetadataRequest) { req.UntilNs = time.Now().UnixNano() })
+	r.stream.mu.Lock()
+	reportPeers(ma, start+events)
+	time.Sleep(200 * time.Millisecond)
+	h.deliverFrom(testPeerAddress, start+events+1)
+	r.stream.mu.Unlock()
+	select {
+	case <-r.finished:
+		t.Fatal("ended without the event that waits")
+	case <-time.After(200 * time.Millisecond):
+	}
+	reportPeers(ma, start+events+1)
+	waitForEvents(t, r, append(want, start+events+1), 3*time.Second)
+	select {
+	case <-r.finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("still waiting")
+	}
+}
+
 // An idle heartbeat tells a subscriber that it is up to date.
 func TestNoIdleHeartbeatWhileAnEventWaits(t *testing.T) {
 	h := newSubscribeHarness(t)

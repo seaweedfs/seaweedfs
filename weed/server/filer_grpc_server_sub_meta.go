@@ -1167,9 +1167,13 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 			if diskReprobeDue {
 				continue
 			}
+			if waitingTsNs == 0 || waitingTsNs > req.UntilNs {
+				waitingTsNs = fs.filer.MetaAggregator.FirstWaitingEventTsNs()
+			}
 			if waitingTsNs != 0 && waitingTsNs <= req.UntilNs {
 				// A read with an end stops at the end of the buffer, but an event
-				// it asks for was still waiting to be appended.
+				// it asks for was still waiting to be appended, or came to wait
+				// while it read.
 				heldAtTsNs = waitingTsNs
 				if !waitHeld("memory", deliveryChan) {
 					return nil
