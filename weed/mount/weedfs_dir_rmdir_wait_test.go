@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,6 +54,8 @@ func TestRmdirWaitsForTheSaveOfTheDirectoryTimes(t *testing.T) {
 	fake := lateUpdateFiler{newExclusiveCreateFiler(), make(chan struct{}), make(chan struct{}), make(chan struct{})}
 	wfs, _ := newCreateTestWFS(t)
 	startFakeFiler(t, wfs, fake)
+	release := sync.OnceFunc(func() { close(fake.release) })
+	t.Cleanup(release)
 	wfs.dirTimes = newDirTimes(wfs.saveDirTimes, time.Hour)
 	if code := wfs.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: 1}, Mode: 0o755}, "dir", &fuse.EntryOut{}); code != fuse.OK {
 		t.Fatalf("Mkdir = %v", code)
@@ -69,7 +72,7 @@ func TestRmdirWaitsForTheSaveOfTheDirectoryTimes(t *testing.T) {
 	removed := make(chan fuse.Status, 1)
 	go func() { removed <- wfs.Rmdir(nil, &fuse.InHeader{NodeId: 1}, "dir") }()
 	waitAttributeReadFrame(t, ".Rmdir(", ".lockMetadataPublication(")
-	close(fake.release)
+	release()
 	if code := <-removed; code != fuse.OK {
 		t.Fatalf("Rmdir = %v", code)
 	}
