@@ -5,7 +5,7 @@
 //! `weed/topology/replica_queue.go` and `weed/util/http/replica_state.go`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,8 @@ pub struct UploadPace {
     /// -uploadQueueTime; zero disables the time limit.
     target: Duration,
     window: Mutex<PaceWindow>,
+    /// Held while the queue-time gauge is set (record_queue).
+    gauge: Mutex<()>,
 }
 
 #[derive(Debug, Default)]
@@ -79,6 +81,7 @@ impl UploadPace {
         Self {
             target,
             window: Mutex::default(),
+            gauge: Mutex::default(),
         }
     }
 
@@ -176,9 +179,13 @@ impl UploadPace {
         self.queue_time(held).saturating_sub(self.target)
     }
 
-    /// Sets the queue-time gauge for `held` bytes; nothing when disabled.
-    pub fn record_queue(&self, held: i64) {
+    /// Sets the queue-time gauge for the bytes `in_flight` counts; nothing when
+    /// disabled. One caller at a time reads the counter and sets the gauge, so
+    /// the last one leaves it at what is held.
+    pub fn record_queue(&self, in_flight: &AtomicI64) {
         if self.enabled() {
+            let _one = self.gauge.lock().unwrap();
+            let held = in_flight.load(Ordering::Relaxed);
             crate::metrics::UPLOAD_QUEUE_SECONDS.set(self.queue_time(held).as_secs_f64());
         }
     }

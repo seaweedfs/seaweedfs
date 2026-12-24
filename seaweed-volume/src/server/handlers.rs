@@ -80,7 +80,7 @@ impl Drop for UploadCharge {
         let pace = &self.state.upload_pace;
         let finished = self.received.finished(self.bytes);
         pace.finished(std::time::Instant::now(), finished, new_val);
-        pace.record_queue(new_val);
+        pace.record_queue(&self.state.inflight_upload_bytes);
         self.state.upload_notify.notify_waiters();
     }
 }
@@ -3928,7 +3928,7 @@ async fn store_upload(
             );
             if let Ok(prev) = admitted {
                 metrics::INFLIGHT_UPLOAD_SIZE.set(prev + charged);
-                pace.record_queue(prev + charged);
+                pace.record_queue(&state.inflight_upload_bytes);
                 break;
             }
             if !waited {
@@ -3990,7 +3990,7 @@ async fn store_upload(
         match reserved {
             Ok(prev) => {
                 metrics::INFLIGHT_UPLOAD_SIZE.set(prev + charged);
-                pace.record_queue(prev + charged);
+                pace.record_queue(&state.inflight_upload_bytes);
                 *forward_admitted = pace.enabled();
             }
             Err(in_flight) => {
