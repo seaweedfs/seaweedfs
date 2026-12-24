@@ -27,6 +27,21 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 	// Set common TUS response headers
 	w.Header().Set("Tus-Resumable", TusVersion)
 
+	if origin := r.Header.Get("Origin"); origin != "" {
+		allowOrigin, allowed := fs.corsAllowOrigin(origin)
+		if !allowed {
+			writeJsonError(w, r, http.StatusForbidden, errors.New("origin not allowed"))
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Set("Access-Control-Allow-Methods", "POST, HEAD, PATCH, DELETE, OPTIONS")
+		// "*" never covers Authorization, and is taken literally for credentialed
+		// requests, so the headers are named.
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Tus-Resumable, Upload-Concat, Upload-Defer-Length, Upload-Length, Upload-Metadata, Upload-Offset, X-HTTP-Method-Override, X-Request-ID, *")
+		w.Header().Set("Access-Control-Expose-Headers", "Location, Upload-Offset, Upload-Length, Upload-Metadata, Upload-Concat, Tus-Resumable, Tus-Version, Tus-Extension, Tus-Max-Size")
+	}
+
 	// OPTIONS is capability discovery only and carries no data, so it is left
 	// unauthenticated like the main filer OPTIONS handler. Every other TUS method
 	// authenticates the credential first, then authorizes the server-stored
@@ -44,6 +59,12 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 			fs.writeUnauthorized(w, r)
 			return
 		}
+	}
+
+	// A browser preflights every URL it is about to use, upload URLs included.
+	if r.Method == http.MethodOptions {
+		fs.tusOptionsHandler(w, r)
+		return
 	}
 
 	// Route based on method and path
@@ -121,8 +142,6 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Handle creation endpoints (POST to /.tus/{path})
 	switch r.Method {
-	case http.MethodOptions:
-		fs.tusOptionsHandler(w, r)
 	case http.MethodPost:
 		if !authorizeFilerJwtPaths(r, claims, []string{fs.tusTargetPath(r)}) {
 			writeJsonError(w, r, http.StatusUnauthorized, errors.New("wrong jwt"))

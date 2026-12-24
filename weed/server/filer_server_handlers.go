@@ -24,6 +24,15 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 )
 
+// corsAllowOrigin returns the Access-Control-Allow-Origin value for a request
+// from origin, and false if cors.allowed_origins does not list it.
+func (fs *FilerServer) corsAllowOrigin(origin string) (string, bool) {
+	if len(fs.option.AllowedOrigins) == 0 || fs.option.AllowedOrigins[0] == "*" {
+		return "*", true
+	}
+	return origin, slices.Contains(fs.option.AllowedOrigins, origin)
+}
+
 func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
@@ -35,19 +44,10 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 	w = statusRecorder
 	origin := r.Header.Get("Origin")
 	if origin != "" {
-		if fs.option.AllowedOrigins == nil || len(fs.option.AllowedOrigins) == 0 || fs.option.AllowedOrigins[0] == "*" {
-			origin = "*"
-		} else {
-			originFound := false
-			for _, allowedOrigin := range fs.option.AllowedOrigins {
-				if origin == allowedOrigin {
-					originFound = true
-				}
-			}
-			if !originFound {
-				writeJsonError(w, r, http.StatusForbidden, errors.New("origin not allowed"))
-				return
-			}
+		var allowed bool
+		if origin, allowed = fs.corsAllowOrigin(origin); !allowed {
+			writeJsonError(w, r, http.StatusForbidden, errors.New("origin not allowed"))
+			return
 		}
 
 		w.Header().Set("Access-Control-Allow-Origin", origin)
@@ -246,19 +246,10 @@ func (fs *FilerServer) readonlyFilerHandler(w http.ResponseWriter, r *http.Reque
 
 	origin := r.Header.Get("Origin")
 	if origin != "" {
-		if fs.option.AllowedOrigins == nil || len(fs.option.AllowedOrigins) == 0 || fs.option.AllowedOrigins[0] == "*" {
-			origin = "*"
-		} else {
-			originFound := false
-			for _, allowedOrigin := range fs.option.AllowedOrigins {
-				if origin == allowedOrigin {
-					originFound = true
-				}
-			}
-			if !originFound {
-				writeJsonError(w, r, http.StatusForbidden, errors.New("origin not allowed"))
-				return
-			}
+		var allowed bool
+		if origin, allowed = fs.corsAllowOrigin(origin); !allowed {
+			writeJsonError(w, r, http.StatusForbidden, errors.New("origin not allowed"))
+			return
 		}
 
 		w.Header().Set("Access-Control-Allow-Origin", origin)
