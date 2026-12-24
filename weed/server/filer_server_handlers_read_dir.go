@@ -37,7 +37,7 @@ func (fs *FilerServer) listDirectoryHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	limit, limitErr := strconv.Atoi(r.FormValue("limit"))
-	if limitErr != nil {
+	if limitErr != nil || limit <= 0 {
 		limit = fs.option.DirListingLimit
 	}
 
