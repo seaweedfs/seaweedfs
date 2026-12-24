@@ -46,7 +46,9 @@ type uploadIntakeTicket struct {
 // for 100 Continue and the write stays on this server, and returns the ticket
 // to report the body read and the write done; nil means no gate applies.
 func (vs *VolumeServer) enterUploadIntake(ctx context.Context, r *http.Request, vid needle.VolumeId) *uploadIntakeTicket {
-	if !strings.EqualFold(r.Header.Get("Expect"), "100-continue") {
+	// An upload limit already bounds the bodies held, and a body waiting here
+	// would keep its share of the limit from other uploads.
+	if !strings.EqualFold(r.Header.Get("Expect"), "100-continue") || vs.concurrentUploadLimit > 0 {
 		return nil
 	}
 	v := vs.store.GetVolume(vid)

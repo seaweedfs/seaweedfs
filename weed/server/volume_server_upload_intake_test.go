@@ -127,4 +127,8 @@ func TestUploadIntakeOnlyGatesClientsThatWait(t *testing.T) {
 	if (&VolumeServer{}).enterUploadIntake(context.Background(), r, 1) != nil {
 		t.Fatal("an upload that sends its body at once was gated")
 	}
+	r.Header.Set("Expect", "100-continue")
+	if (&VolumeServer{concurrentUploadLimit: 1 << 20}).enterUploadIntake(context.Background(), r, 1) != nil {
+		t.Fatal("an upload was gated under an upload limit")
+	}
 }

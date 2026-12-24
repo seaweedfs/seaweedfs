@@ -3780,11 +3780,14 @@ pub async fn post_handler(
     });
 
     // A primary that forwards to replicas writes for as long as its slowest
-    // replica takes, which says nothing about its own append.
+    // replica takes, which says nothing about its own append. An upload limit
+    // already bounds the bodies held, and a body waiting at the gate would
+    // keep its share of the limit from other uploads.
     let expects_continue = headers
         .get(header::EXPECT)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
-    let gated = expects_continue && pending.is_some() && (is_replicate || local_copies == 1);
+    let gated =
+        expects_continue && limit == 0 && pending.is_some() && (is_replicate || local_copies == 1);
     let mut intake = if gated {
         Some(state.upload_intakes.enter(vid).await)
     } else {
