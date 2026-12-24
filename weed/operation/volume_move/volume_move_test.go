@@ -1077,6 +1077,99 @@ func TestLiveMoveVolumeReadonlyMarkFailureRestores(t *testing.T) {
 	}
 }
 
+func TestLiveMoveVolumeReportsASourceWithoutTheVolume(t *testing.T) {
+	// A caller that planned many moves from one topology reads this for a volume
+	// deleted since, and must be able to tell it from a move that went wrong.
+	cluster := newFakeCluster()
+	cluster.dropVolume(srcAddr)
+
+	var out strings.Builder
+	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{Writer: &out})
+	if !errors.Is(err, ErrSourceGone) {
+		t.Fatalf("error does not say that the source has no such volume: %v", err)
+	}
+	assertCalls(t, cluster.callList(), []string{"src:8080 VolumeStatus", "src:8080 ReadVolumeFileStatus"})
+	if out.Len() != 0 {
+		t.Errorf("advice given about a volume that does not exist: %s", out.String())
+	}
+}
+
+func TestLiveMoveVolumeReportsAVolumeDeletedDuringTheMove(t *testing.T) {
+	// Deleting a collection deletes the source and the mounted copy alike.
+	// Neither is left to be reconciled, so nothing is kept readonly.
+	for _, diskType := range []string{"", "ssd"} {
+		for _, deletedAt := range []string{"dst:8080 VolumeCopy", "dst:8080 VolumeTailReceiver"} {
+			t.Run(fmt.Sprintf("diskType=%q %s", diskType, deletedAt), func(t *testing.T) {
+				cluster := copyOnAnotherDisk(withEntries(), withEntries())
+				cluster.onCall[deletedAt] = func() {
+					cluster.dropVolume(srcAddr)
+					cluster.dropVolume(dstAddr)
+					cluster.errs[deletedAt] = status.Error(codes.Unknown, "not found volume id 7")
+				}
+
+				var out strings.Builder
+				err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: diskType, Writer: &out})
+				if !errors.Is(err, ErrSourceGone) {
+					t.Errorf("error does not say that the source has no such volume: %v", err)
+				}
+				if errors.Is(err, ErrSourceKeptReadonly) || strings.Contains(out.String(), "is left readonly") {
+					t.Errorf("a deleted source reported as kept readonly: %v\n%s", err, out.String())
+				}
+			})
+		}
+	}
+}
+
+func TestLiveMoveVolumeRestoresTheSourceWhenOnlyTheCopyIsDeleted(t *testing.T) {
+	for _, diskType := range []string{"", "ssd"} {
+		t.Run(fmt.Sprintf("diskType=%q", diskType), func(t *testing.T) {
+			cluster := copyOnAnotherDisk(withEntries(), withEntries())
+			cluster.onCall["dst:8080 VolumeTailReceiver"] = func() { cluster.dropVolume(dstAddr) }
+
+			err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: diskType})
+			if err == nil || errors.Is(err, ErrSourceKeptReadonly) || errors.Is(err, ErrSourceGone) {
+				t.Errorf("expected an ordinary failure, got: %v", err)
+			}
+			calls := cluster.callList()
+			if calls[len(calls)-1] != "src:8080 VolumeMarkWritable" {
+				t.Errorf("the only copy left was not reopened: %v", calls)
+			}
+		})
+	}
+}
+
+func TestLiveMoveVolumeDoesNotTakeAFailingSourceForOneWithoutTheVolume(t *testing.T) {
+	unreachable := status.Error(codes.Unavailable, "connection refused")
+	for name, prepare := range map[string]func(*fakeCluster){
+		"unreachable": func(c *fakeCluster) {
+			c.errs["src:8080 VolumeStatus"] = unreachable
+			c.errs["src:8080 ReadVolumeFileStatus"] = unreachable
+		},
+		"mark refused": func(c *fakeCluster) {
+			c.errs["src:8080 VolumeMarkReadonly"] = errors.New("master unreachable")
+		},
+		"mark refused, readonly before": func(c *fakeCluster) {
+			c.readonly[string(srcAddr)] = true
+			c.errs["src:8080 VolumeMarkReadonly"] = errors.New("master unreachable")
+		},
+		"copy failed, reopening refused": func(c *fakeCluster) {
+			c.errs["dst:8080 VolumeCopy"] = errors.New("no space left")
+			c.errs["src:8080 VolumeMarkWritable"] = errors.New("master unreachable")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster := newFakeCluster()
+			cluster.status[string(srcAddr)] = volumeStatus(1000, 100, 10)
+			prepare(cluster)
+
+			err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{})
+			if err == nil || errors.Is(err, ErrSourceGone) {
+				t.Errorf("expected a failure of a volume that still exists, got: %v", err)
+			}
+		})
+	}
+}
+
 func TestReplicateVolumePropagatesThroughput(t *testing.T) {
 	cluster := newFakeCluster()
 

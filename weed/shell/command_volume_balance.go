@@ -3,6 +3,7 @@ package shell
 import (
 	"cmp"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -45,6 +46,9 @@ type commandVolumeBalance struct {
 	movedCount         int
 	byDiskUsage        bool
 	balanceMu          sync.Mutex
+	// volumesGone is set once a move found its volume deleted, until the ideal
+	// ratio is taken again without it.
+	volumesGone bool
 
 	// diskUsageHighWaterPercent skips a move target whose physical disk used%
 	// is at or above this mark. 0 or >=100 disables the gate.
@@ -718,6 +722,14 @@ func (c *commandVolumeBalance) balanceSelectedVolume(diskType types.DiskType, vo
 		if err := c.executeBalanceMoves(maxParallelization, moves, volumeReplicas, failedTargets); err != nil {
 			return err
 		}
+		if c.volumesGone {
+			// The ideal counted them, and is too high for the rest.
+			c.volumesGone = false
+			nodesWithCapacity, capacityFunc, idealVolumeRatio, volumeSizeLimitMb, ok = c.planBalance(diskType, nodes)
+			if !ok {
+				return nil
+			}
+		}
 	}
 }
 
@@ -774,6 +786,14 @@ func (c *commandVolumeBalance) failBalanceMove(move volumeBalanceMove, volumeRep
 
 	rollbackBalanceMove(move, volumeReplicas)
 	c.movedCount--
+	if errors.Is(err, volume_move.ErrSourceGone) {
+		// Deleted since the topology was read, such as with its collection:
+		// there is nothing left to move, and the other volumes still are.
+		fmt.Fprintf(os.Stdout, "  skipping volume %d: it is no longer on %s\n", move.volume.Id, move.source.info.Id)
+		forgetVolume(move.source, move.volume)
+		c.volumesGone = true
+		return nil
+	}
 	if strings.Contains(err.Error(), util.ErrVolumeNoSpaceLeft) {
 		failedTargets[move.target.info.Id] = struct{}{}
 		return nil
@@ -805,6 +825,17 @@ func rollbackBalanceMove(move volumeBalanceMove, volumeReplicas map[uint32][]*Vo
 			addDiskFreeBytes(sourceDisk, -int64(move.volume.Size))
 		}
 		return
+	}
+}
+
+// forgetVolume takes a volume that node no longer has out of the plan, so that
+// it is not picked again and does not count as data of the node.
+func forgetVolume(node *Node, v *master_pb.VolumeInformationMessage) {
+	delete(node.selectedVolumes, v.Id)
+	if diskInfo, found := node.info.DiskInfos[v.DiskType]; found {
+		removeVolumeInfo(diskInfo, v.Id)
+		addVolumeCount(diskInfo, -1)
+		addDiskFreeBytes(diskInfo, int64(v.Size))
 	}
 }
 

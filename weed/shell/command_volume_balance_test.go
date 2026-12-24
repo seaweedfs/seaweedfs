@@ -1,13 +1,17 @@
 package shell
 
 import (
+	"context"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 )
 
@@ -773,6 +777,12 @@ func mkByteVolumes(start, n uint32, sizeMb uint64) []*master_pb.VolumeInformatio
 
 func runBalance(t *testing.T, c *commandVolumeBalance, nodes []*Node) {
 	t.Helper()
+	if err := balanceNodes(c, nodes); err != nil {
+		t.Fatalf("balanceSelectedVolume: %v", err)
+	}
+}
+
+func balanceNodes(c *commandVolumeBalance, nodes []*Node) error {
 	volumeReplicas := map[uint32][]*VolumeReplica{}
 	for _, n := range nodes {
 		for _, v := range n.info.DiskInfos[""].VolumeInfos {
@@ -781,12 +791,180 @@ func runBalance(t *testing.T, c *commandVolumeBalance, nodes []*Node) {
 		}
 		n.selectVolumes(func(v *master_pb.VolumeInformationMessage) bool { return true })
 	}
-	if err := c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes, sortWritableVolumes); err != nil {
-		t.Fatalf("balanceSelectedVolume: %v", err)
-	}
+	return c.balanceSelectedVolume(types.HardDriveType, volumeReplicas, nodes, sortWritableVolumes)
 }
 
 func volCount(n *Node) int { return len(n.info.DiskInfos[""].VolumeInfos) }
+
+// balanceTestVolumeServer answers the RPCs of a volume move for the volumes it
+// has. Copying to it gives it the volume.
+type balanceTestVolumeServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	copyFailure string
+
+	mu      sync.Mutex
+	volumes map[uint32]bool
+}
+
+func (s *balanceTestVolumeServer) find(volumeId uint32) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.volumes[volumeId] {
+		return fmt.Errorf("not found volume id %d", volumeId)
+	}
+	return nil
+}
+
+func (s *balanceTestVolumeServer) set(volumeId uint32, exists bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.volumes[volumeId] = exists
+}
+
+func (s *balanceTestVolumeServer) VolumeStatus(_ context.Context, req *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	return &volume_server_pb.VolumeStatusResponse{}, s.find(req.VolumeId)
+}
+
+func (s *balanceTestVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+	return &volume_server_pb.VolumeMarkReadonlyResponse{}, s.find(req.VolumeId)
+}
+
+func (s *balanceTestVolumeServer) VolumeMarkWritable(_ context.Context, req *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	return &volume_server_pb.VolumeMarkWritableResponse{}, s.find(req.VolumeId)
+}
+
+func (s *balanceTestVolumeServer) ReadVolumeFileStatus(_ context.Context, req *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeId: req.VolumeId}, s.find(req.VolumeId)
+}
+
+func (s *balanceTestVolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stream volume_server_pb.VolumeServer_VolumeCopyServer) error {
+	if s.copyFailure != "" {
+		return fmt.Errorf("%s", s.copyFailure)
+	}
+	s.set(req.VolumeId, true)
+	return stream.Send(&volume_server_pb.VolumeCopyResponse{LastAppendAtNs: 1})
+}
+
+func (s *balanceTestVolumeServer) VolumeTailReceiver(_ context.Context, req *volume_server_pb.VolumeTailReceiverRequest) (*volume_server_pb.VolumeTailReceiverResponse, error) {
+	return &volume_server_pb.VolumeTailReceiverResponse{}, s.find(req.VolumeId)
+}
+
+func (s *balanceTestVolumeServer) VolumeDelete(_ context.Context, req *volume_server_pb.VolumeDeleteRequest) (*volume_server_pb.VolumeDeleteResponse, error) {
+	err := s.find(req.VolumeId)
+	s.set(req.VolumeId, false)
+	return &volume_server_pb.VolumeDeleteResponse{}, err
+}
+
+// balanceTestNodes starts a server with the volumes 1 to 8 in the topology, of
+// which it has lost some, and an empty one. A balance picks the smallest volume
+// first, which is the one with the lowest id.
+func balanceTestNodes(t *testing.T, lost ...uint32) (source, target *balanceTestVolumeServer, nodes []*Node) {
+	source = &balanceTestVolumeServer{volumes: map[uint32]bool{}}
+	target = &balanceTestVolumeServer{volumes: map[uint32]bool{}}
+	volumes := mkByteVolumes(1, 8, 100)
+	for _, v := range volumes {
+		v.Size -= uint64(10-v.Id) * 1024 * 1024
+		source.volumes[v.Id] = true
+	}
+	for _, id := range lost {
+		source.volumes[id] = false
+	}
+	for i, server := range []*balanceTestVolumeServer{source, target} {
+		node := makeByteNode("", 10, 0, 0, nil)
+		started := startConfigureReplicationTestVolumeServer(t, server)
+		node.info.Id, node.info.GrpcPort = started.Id, started.GrpcPort
+		if i == 0 {
+			node.info.DiskInfos[""].VolumeInfos = volumes
+			node.info.DiskInfos[""].VolumeCount = int64(len(volumes))
+		}
+		nodes = append(nodes, node)
+	}
+	return source, target, nodes
+}
+
+func balanceTestCommand(volumesPerExec, maxParallelization int) *commandVolumeBalance {
+	commandEnv, _ := configureReplicationTestEnv()
+	commandEnv.noLock = true
+	return &commandVolumeBalance{
+		commandEnv:         commandEnv,
+		applyBalancing:     true,
+		volumeSizeLimitMb:  100,
+		volumesPerExec:     volumesPerExec,
+		maxParallelization: maxParallelization,
+	}
+}
+
+// A balance runs for long, and collections are deleted while it does. The
+// volumes gone since the topology was read must not keep the others in place.
+func TestBalanceSkipsVolumesDeletedMeanwhile(t *testing.T) {
+	for _, maxParallelization := range []int{1, 4} {
+		t.Run(fmt.Sprintf("maxParallelization=%d", maxParallelization), func(t *testing.T) {
+			// With half of its volumes gone the source is at the ideal ratio of
+			// the topology as it was read, though it has all of the others.
+			source, target, nodes := balanceTestNodes(t, 1, 2, 3, 4)
+			c := balanceTestCommand(0, maxParallelization)
+			if err := balanceNodes(c, nodes); err != nil {
+				t.Fatalf("a deleted volume stopped the balance: %v", err)
+			}
+
+			moved := 0
+			for id := uint32(1); id <= 8; id++ {
+				onSource, onTarget := source.find(id) == nil, target.find(id) == nil
+				if id <= 4 && (onSource || onTarget) {
+					t.Errorf("volume %d exists again", id)
+				}
+				if id > 4 && onSource == onTarget {
+					t.Errorf("volume %d: on source %v, on target %v, want it on one", id, onSource, onTarget)
+				}
+				if onTarget {
+					moved++
+				}
+			}
+			if moved != 2 {
+				t.Errorf("moved %d of the 4 volumes left, want 2", moved)
+			}
+			if c.movedCount != moved {
+				t.Errorf("counted %d moves, want %d", c.movedCount, moved)
+			}
+			// The deleted ones count as data of neither server.
+			for i, want := range []int{4 - moved, moved} {
+				disk := nodes[i].info.DiskInfos[""]
+				if len(disk.VolumeInfos) != want || disk.VolumeCount != int64(want) {
+					t.Errorf("server %d: %d volumes and a count of %d in the plan, want %d", i, len(disk.VolumeInfos), disk.VolumeCount, want)
+				}
+			}
+		})
+	}
+}
+
+func TestBalanceDoesNotCountDeletedVolumesAsMoves(t *testing.T) {
+	_, target, nodes := balanceTestNodes(t, 1, 2)
+	c := balanceTestCommand(2, 1)
+	if err := balanceNodes(c, nodes); err != nil {
+		t.Fatalf("balanceSelectedVolume: %v", err)
+	}
+	moved := 0
+	for id := uint32(1); id <= 8; id++ {
+		if target.find(id) == nil {
+			moved++
+		}
+	}
+	if moved != 2 {
+		t.Errorf("moved %d volumes with volumesPerExec=2", moved)
+	}
+}
+
+func TestBalanceStopsAtAnotherFailure(t *testing.T) {
+	_, target, nodes := balanceTestNodes(t)
+	target.copyFailure = "disk error"
+	err := balanceNodes(balanceTestCommand(0, 1), nodes)
+	if err == nil || !strings.Contains(err.Error(), "disk error") {
+		t.Fatalf("expected the copy failure, got: %v", err)
+	}
+	if got := volCount(nodes[0]); got != 8 {
+		t.Errorf("%d volumes left in the plan of the source, want all 8", got)
+	}
+}
 
 // Issue #10160 root-cause guard: a server whose physical disk is near full must
 // not be chosen as a move target, even when an over-configured maxVolumeCount

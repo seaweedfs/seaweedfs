@@ -33,6 +33,12 @@ var copyCheckTimeout = 10 * time.Minute
 // must not thaw it on this error.
 var ErrSourceKeptReadonly = errors.New("the source volume is deliberately kept readonly")
 
+// ErrSourceGone marks a move that failed because the source answers that it no
+// longer has the volume, such as one deleted with its collection, or unmounted,
+// after the caller planned the move. The move leaves no copy of it on the
+// target.
+var ErrSourceGone = errors.New("the source no longer has the volume")
+
 // VolumeMoveOptions control LiveMoveVolume.
 type VolumeMoveOptions struct {
 	// DiskType changes the volume's disk type on the target ("" keeps it).
@@ -138,7 +144,9 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 				checkCancel()
 				stepCtx, stepCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 				defer stepCancel()
-				if keepErr != nil {
+				// A copy deleted meanwhile, such as with its collection, is
+				// neither kept nor in the way of the source.
+				if keepErr != nil && !m.volumeGone(ctx, volumeId, target) {
 					// The two copies may each hold what the other lacks, so the
 					// source stays frozen across restarts too, even where the
 					// move only added to a readonly status.
@@ -150,7 +158,7 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 					err = fmt.Errorf("%w: %v: %w", ErrSourceKeptReadonly, keepErr, err)
 					return
 				}
-				if dErr := m.DeleteVolume(stepCtx, volumeId, target, false, false, true); dErr != nil {
+				if dErr := m.DeleteVolume(stepCtx, volumeId, target, false, false, true); dErr != nil && !m.volumeGone(ctx, volumeId, target) {
 					// Restoring the source while the stale target stays mounted
 					// risks divergent replicas; keep the source readonly. A
 					// re-run refuses while the copy exists, so name the fix.
@@ -160,9 +168,11 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 					return
 				}
 			}
-			if sourceWasWritable {
-				m.restoreVolumeWritable(volumeId, source)
-			} else {
+			switch {
+			case sourceWasWritable && m.restoreVolumeWritable(volumeId, source):
+			case m.volumeGone(ctx, volumeId, source):
+				err = fmt.Errorf("%w: %w", ErrSourceGone, err)
+			case !sourceWasWritable:
 				// The hard freeze added on top of a readonly-reporting status is
 				// kept: it is indistinguishable from an operator's mark. Only a
 				// freeze of a writable volume is persisted, so a volume server
@@ -387,6 +397,15 @@ func (m *Mover) probeVolume(ctx context.Context, volumeId needle.VolumeId, serve
 		return false, true
 	}
 	return false, false
+}
+
+// volumeGone reports whether server answers that it does not have the volume.
+// It runs on its own deadline, as the cleanup steps of a failed move do.
+func (m *Mover) volumeGone(ctx context.Context, volumeId needle.VolumeId, server pb.ServerAddress) bool {
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	exists, known := m.probeVolume(probeCtx, volumeId, server)
+	return known && !exists
 }
 
 // checkCopyTookNoWrites fails unless the copy on target is shown to hold no
@@ -648,13 +667,16 @@ func (m *Mover) readNeedleMeta(ctx context.Context, volumeId needle.VolumeId, se
 // restoreVolumeWritable undoes a readonly mark after a failed move, including
 // a persisted one: the volume servers always persist a writable mark. It runs on
 // its own deadline so an abort via cancelled context still restores the source,
-// and only logs a failure — the caller is already returning the move error.
-func (m *Mover) restoreVolumeWritable(volumeId needle.VolumeId, server pb.ServerAddress) {
+// and only logs a failure — the caller is already returning the move error — and
+// reports whether it succeeded.
+func (m *Mover) restoreVolumeWritable(volumeId needle.VolumeId, server pb.ServerAddress) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := m.MarkVolumeWritable(ctx, volumeId, server, true, false); err != nil {
 		glog.Warningf("restore volume %d writable on %s: %v", volumeId, server, err)
+		return false
 	}
+	return true
 }
 
 // copyVolumeData streams a VolumeCopy on the target, which pulls the volume
