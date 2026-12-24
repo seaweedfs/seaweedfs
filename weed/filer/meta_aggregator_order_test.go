@@ -142,6 +142,21 @@ func TestPeerEventWaitsNoLongerThanTheSubscribers(t *testing.T) {
 	expectAppended(t, ma, "when the other one is as old", old, aging)
 }
 
+// An event that waited long enough is appended also when no peer reports
+// anything after it came.
+func TestAgedPeerEventIsAppendedWithoutAPeerReport(t *testing.T) {
+	a, silent := pb.ServerAddress("a:8888"), pb.ServerAddress("silent:8888")
+	ma := newOrderTestAggregator(t, a, silent)
+	aging := time.Now().Add(-waitingEventsMaxAge + 100*time.Millisecond).UnixNano()
+
+	deliver(t, ma, a, aging)
+	expectAppended(t, ma, "before it waited long enough")
+	for deadline := time.Now().Add(5 * time.Second); len(appended(t, ma)) == 0 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	expectAppended(t, ma, "once it waited long enough", aging)
+}
+
 // The events that wait take only so much memory. Past that, the earliest wait no
 // longer.
 func TestWaitingEventsTakeLimitedMemory(t *testing.T) {

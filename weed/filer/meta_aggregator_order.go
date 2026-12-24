@@ -73,6 +73,7 @@ func (ma *MetaAggregator) addPeerEvent(event *filer_pb.SubscribeMetadataResponse
 	}
 	heap.Push(&ma.waitingEvents, waiting)
 	ma.waitingBytes += int64(len(data))
+	ma.armWaitingReleaseLocked()
 	return waiting.tsNs, nil
 }
 
@@ -100,8 +101,38 @@ func (ma *MetaAggregator) appendWaitingEventsBatch() (more bool) {
 			glog.Errorf("failed to add data to log buffer for %s: %v", waiting.dir, err)
 		}
 	}
+	ma.armWaitingReleaseLocked()
 	ma.noteLowWatermarksLocked()
 	return more
+}
+
+// armWaitingReleaseLocked has the earliest waiting event appended once it
+// waited waitingEventsMaxAge, also when no peer reports anything by then.
+// Caller must hold peerWatermarksLock.
+func (ma *MetaAggregator) armWaitingReleaseLocked() {
+	if len(ma.waitingEvents) == 0 {
+		return
+	}
+	at := ma.waitingEvents[0].tsNs + int64(waitingEventsMaxAge)
+	if ma.waitingReleaseAt != 0 && ma.waitingReleaseAt <= at {
+		return
+	}
+	ma.waitingReleaseAt = at
+	delay := time.Until(time.Unix(0, at))
+	if ma.waitingReleaseTimer == nil {
+		ma.waitingReleaseTimer = time.AfterFunc(delay, ma.releaseAgedWaitingEvents)
+		return
+	}
+	ma.waitingReleaseTimer.Reset(delay)
+}
+
+func (ma *MetaAggregator) releaseAgedWaitingEvents() {
+	ma.peerWatermarksLock.Lock()
+	ma.waitingReleaseAt = 0
+	ma.peerWatermarksLock.Unlock()
+	if !ma.MetaLogBuffer.IsStopping() {
+		ma.appendWaitingEvents()
+	}
 }
 
 // FirstWaitingEventTsNs returns the time of the earliest event that a peer has

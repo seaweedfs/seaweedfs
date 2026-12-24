@@ -97,9 +97,13 @@ type MetaAggregator struct {
 	// yet, because a peer may still deliver an earlier one; see addPeerEvent.
 	waitingEvents waitingPeerEvents
 	// waitingBytes is the size of the data of waitingEvents.
-	waitingBytes       int64
-	peerWatermarksLock sync.Mutex
-	peerWg             sync.WaitGroup
+	waitingBytes int64
+	// waitingReleaseTimer appends the waiting events that waited long enough at
+	// waitingReleaseAt, or is not set when that is 0.
+	waitingReleaseAt    int64
+	waitingReleaseTimer *time.Timer
+	peerWatermarksLock  sync.Mutex
+	peerWg              sync.WaitGroup
 	// peerSubscribeLoop is replaceable so a test can observe the subscribe
 	// start without a live peer.
 	peerSubscribeLoop func(f *Filer, self, peer pb.ServerAddress, startFrom time.Time, stopChan chan struct{})
