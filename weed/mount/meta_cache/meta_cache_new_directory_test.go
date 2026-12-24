@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -337,6 +338,76 @@ func TestNewDirectoryLeavesTheVersionsOfAnEarlierOne(t *testing.T) {
 			}
 			if _, _, err := mc.FindEntry(ctx, dir.Child(tt.file)); err != nil && mc.IsDirectoryCached(dir) {
 				t.Errorf("cached without the file made in it: %v", err)
+			}
+		})
+	}
+}
+
+// recordKeepingStore fails to delete a version record while keep is set.
+type recordKeepingStore struct {
+	filer.VirtualFilerStore
+	keep atomic.Bool
+}
+
+func (s *recordKeepingStore) KvDelete(ctx context.Context, key []byte) error {
+	if s.keep.Load() {
+		return errCacheDiskFull
+	}
+	return s.VirtualFilerStore.KvDelete(ctx, key)
+}
+
+// A version record the store failed to delete filters the event of its child,
+// so the directory is not cached over it.
+func TestVersionRecordsThatStayLeaveTheDirectoryUncached(t *testing.T) {
+	ctx, dir := context.Background(), util.FullPath("/dir")
+	event := func(tsNs int64, old, new *filer_pb.Entry) *filer_pb.SubscribeMetadataResponse {
+		change := &filer_pb.EventNotification{OldEntry: old, NewEntry: new}
+		if new != nil {
+			change.NewParentPath = string(dir)
+		}
+		return &filer_pb.SubscribeMetadataResponse{Directory: string(dir), TsNs: tsNs, EventNotification: change}
+	}
+	for _, tt := range []struct {
+		name  string
+		cache func(*testing.T, *MetaCache)
+	}{
+		{"a listing without a snapshot", func(t *testing.T, mc *MetaCache) {
+			if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := mc.CompleteDirectoryBuild(ctx, dir, 0, nil); err == nil {
+				t.Error("the listing published")
+			}
+		}},
+		{"a new directory", func(t *testing.T, mc *MetaCache) {
+			mc.BeginNewDirectory(dir)
+			mc.PublishNewDirectory(ctx, dir, 7, 2000, true)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
+			defer mc.Shutdown()
+			mc.SetUncacheFn(func(dir util.FullPath) { cached[dir] = false })
+			store := &recordKeepingStore{VirtualFilerStore: mc.localStore}
+			mc.localStore = store
+			buildSectionedDir(t, mc, dir, 1000, nil)
+			for _, resp := range []*filer_pb.SubscribeMetadataResponse{
+				event(1550, nil, fileEntry("gone", 1)),
+				event(1600, fileEntry("gone", 1), nil),
+			} {
+				if err := mc.ApplyMetadataResponse(ctx, resp, SubscriberMetadataResponseApplyOptions); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cached[dir] = false
+			store.keep.Store(true)
+			tt.cache(t, mc)
+			store.keep.Store(false)
+			if err := mc.ApplyMetadataResponse(ctx, event(1500, nil, fileEntry("gone", 1)), SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := mc.FindEntry(ctx, dir.Child("gone")); err != nil && mc.IsDirectoryCached(dir) {
+				t.Errorf("cached without the file: %v", err)
 			}
 		})
 	}

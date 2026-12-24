@@ -2248,7 +2248,11 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		mc.restoreTombstonesLocked(ctx, dirPath, snapshotTsNs, state.bufferedEvents)
 	} else {
 		delete(mc.dirVersionFloors, dirPath)
-		mc.deleteChildVersionRecordsLocked(ctx, dirPath)
+		if !mc.deleteChildVersionRecordsLocked(ctx, dirPath) {
+			// A record that stays would filter the events of its child.
+			mc.Unlock()
+			return fmt.Errorf("delete version records of %s", dirPath)
+		}
 	}
 	mc.Unlock()
 	if err := mc.refreshListedHardLinks(ctx, dirPath, snapshotTsNs); err != nil {
