@@ -147,21 +147,23 @@ func TestLocalLogReadAfterRestartKeepsToOwnFiles(t *testing.T) {
 	ownFiles := []string{"12-29.0000abcd", "12-30.0000abcd", "12-31.0000abcd"}
 	allFiles := append([]string{"12-29.0000beef", "12-30.0000beef", "12-31.0000beef"}, ownFiles...)
 	sort.Strings(allFiles)
+	peer := sharedLogTestHost(peerId)
 
 	for _, tc := range []struct {
 		name          string
 		followingSelf bool
-		peerFollowed  bool
+		followed      map[pb.ServerAddress]bool
 		wantFiles     []string
 		wantEvents    int
 	}{
-		{"for a peer", false, true, ownFiles, len(written[ownId])},
-		{"for a peer, while another filer is away", false, false, ownFiles, len(written[ownId])},
-		{"for this filer", true, true, ownFiles, len(written[ownId])},
-		{"for this filer, after another one left", true, false, allFiles, len(written[ownId]) + len(written[peerId])},
+		{"for a peer", false, map[pb.ServerAddress]bool{peer: true}, ownFiles, len(written[ownId])},
+		{"for a peer, while another filer is away", false, nil, ownFiles, len(written[ownId])},
+		{"for this filer", true, map[pb.ServerAddress]bool{peer: true}, ownFiles, len(written[ownId])},
+		{"for this filer, after another one got a new gRPC port", true, map[pb.ServerAddress]bool{peer + ".28888": true}, ownFiles, len(written[ownId])},
+		{"for this filer, after another one left", true, nil, allFiles, len(written[ownId]) + len(written[peerId])},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f.MetaAggregator.peerSharesStore = map[pb.ServerAddress]bool{sharedLogTestHost(peerId): tc.peerFollowed}
+			f.MetaAggregator.peerSharesStore = tc.followed
 			ctx := WithOwnLogFiles(context.Background(), tc.followingSelf)
 			if got := collectedRefNames(t, f, ctx); !equalStrings(got, tc.wantFiles) {
 				t.Errorf("local refs = %v, want %v", got, tc.wantFiles)

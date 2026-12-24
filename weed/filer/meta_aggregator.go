@@ -356,7 +356,12 @@ func (ma *MetaAggregator) notePeerStore(peer pb.ServerAddress, stopChan <-chan s
 func (ma *MetaAggregator) SharesStore(peer pb.ServerAddress) bool {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
-	return ma.peerSharesStore[peer]
+	for followed, shares := range ma.peerSharesStore {
+		if shares && followed.Equals(peer) {
+			return true
+		}
+	}
+	return false
 }
 
 // PeerHasCapability reports whether peer is followed and reported capability,
