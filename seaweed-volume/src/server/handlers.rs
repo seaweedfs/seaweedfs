@@ -58,10 +58,12 @@ enum GunzipError {
 
 /// An upload's charge on the inflight upload bytes, given back and its
 /// waiters notified when the last holder drops it: the handler, or the write
-/// task that carries the upload's body on after the handler is gone.
+/// task that carries the upload's body on after the handler is gone. The
+/// upload's intake ticket is held the same way.
 pub(crate) struct UploadCharge {
     state: Arc<VolumeServerState>,
     bytes: i64,
+    intake: std::sync::OnceLock<crate::server::upload_intake::UploadIntakeTicket>,
 }
 
 impl Drop for UploadCharge {
@@ -3777,6 +3779,7 @@ pub async fn post_handler(
     let upload_charge = Arc::new(UploadCharge {
         state: state.clone(),
         bytes: charged,
+        intake: Default::default(),
     });
 
     // A primary that forwards to replicas writes for as long as its slowest
@@ -3788,18 +3791,15 @@ pub async fn post_handler(
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
     let gated =
         expects_continue && limit == 0 && pending.is_some() && (is_replicate || local_copies == 1);
-    let mut intake = if gated {
-        Some(
-            state
-                .upload_intakes
-                .enter(vid, |v| state.store.read().unwrap().has_volume(v))
-                .await,
-        )
-    } else {
-        None
-    };
+    if gated {
+        let ticket = state
+            .upload_intakes
+            .enter(vid, |v| state.store.read().unwrap().has_volume(v))
+            .await;
+        let _ = upload_charge.intake.set(ticket);
+    }
     // Memory may have run short while the upload waited.
-    if intake.is_some()
+    if gated
         && !is_replica_forward
         && let Some(resp) = refuse_for_memory_pressure(
             &state,
@@ -4072,7 +4072,7 @@ pub async fn post_handler(
         }
     };
 
-    if let Some(intake) = intake.as_mut() {
+    if let Some(intake) = upload_charge.intake.get() {
         intake.body_read();
     }
 
@@ -8560,6 +8560,7 @@ pub(crate) mod tests {
         let charge = Arc::new(UploadCharge {
             state: state.clone(),
             bytes,
+            intake: Default::default(),
         });
         write_upload_needle(state, VolumeId(1), n, fsync, Some(pending), charge).await
     }
@@ -13777,6 +13778,82 @@ Content-Type: application/octet-stream\r\n\r\n"
         }
     }
 
+    /// A handler dropped after it handed its body to the write keeps the
+    /// upload's place in the intake until the write is done.
+    #[tokio::test]
+    async fn test_dropped_upload_keeps_its_intake_place_until_written() {
+        use crate::server::upload_intake::UPLOAD_INTAKE_MIN_WINDOW;
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let vol = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1;
+        let needle = |data: &[u8]| {
+            let mut n = Needle {
+                id: NeedleId(0x6e7a_0d10),
+                cookie: Cookie(TEST_COOKIE),
+                data: data.to_vec(),
+                data_size: data.len() as u32,
+                ..Needle::default()
+            };
+            n.checksum = CRC::new(&n.data);
+            n
+        };
+        let earlier = vol.track_pending_write(&needle(b"earlier"));
+        let upload = needle(b"the upload");
+        let incoming = vol.track_incoming_write(&upload);
+        let charge = Arc::new(UploadCharge {
+            state: state.clone(),
+            bytes: 0,
+            intake: Default::default(),
+        });
+        let ticket = state.upload_intakes.enter(VolumeId(1), |_| true).await;
+        ticket.body_read();
+        let _ = charge.intake.set(ticket);
+        let mut others = Vec::new();
+        for _ in 1..UPLOAD_INTAKE_MIN_WINDOW {
+            others.push(state.upload_intakes.enter(VolumeId(1), |_| true).await);
+        }
+        let mut write = Box::pin(write_upload_needle(
+            &state,
+            VolumeId(1),
+            upload,
+            false,
+            Some(incoming),
+            charge,
+        ));
+        assert!(
+            write
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        drop(write);
+
+        let waiting = state.clone();
+        let next =
+            tokio::spawn(async move { waiting.upload_intakes.enter(VolumeId(1), |_| true).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(state.upload_intakes.waiters(VolumeId(1)), 1);
+        assert!(!next.is_finished());
+        drop(earlier);
+        drop(
+            tokio::time::timeout(Duration::from_secs(10), next)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        drop(others);
+    }
+
     /// An upload enters the volume when it is handed to its write, not when
     /// the task carrying the write first runs: a write of the same id that
     /// enters after the hand-off waits for the upload, inline and through
@@ -13824,6 +13901,7 @@ Content-Type: application/octet-stream\r\n\r\n"
             let charge = Arc::new(UploadCharge {
                 state: state.clone(),
                 bytes: 0,
+                intake: Default::default(),
             });
             // Handed off but not run: this test's runtime has one thread, and
             // nothing has yielded to the task carrying the write yet.

@@ -14,7 +14,7 @@
 //! arrival order, and none waits longer than `UPLOAD_INTAKE_MAX_WAIT`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -169,7 +169,7 @@ impl UploadIntake {
 pub struct UploadIntakeTicket {
     intake: Arc<UploadIntake>,
     admitted_at: Instant,
-    read_at: Option<Instant>,
+    read_at: OnceLock<Instant>,
 }
 
 impl UploadIntakeTicket {
@@ -177,25 +177,23 @@ impl UploadIntakeTicket {
         UploadIntakeTicket {
             intake,
             admitted_at: Instant::now(),
-            read_at: None,
+            read_at: OnceLock::new(),
         }
     }
 
     /// Marks the body read and the write starting.
-    pub fn body_read(&mut self) {
-        if self.read_at.is_some() {
-            return;
-        }
+    pub fn body_read(&self) {
         let mut s = self.intake.state.lock().unwrap();
-        self.read_at = Some(Instant::now());
-        s.writing += 1;
+        if self.read_at.set(Instant::now()).is_ok() {
+            s.writing += 1;
+        }
     }
 }
 
 impl Drop for UploadIntakeTicket {
     fn drop(&mut self) {
         let mut s = self.intake.state.lock().unwrap();
-        if let Some(read_at) = self.read_at {
+        if let Some(&read_at) = self.read_at.get() {
             s.writing -= 1;
             if read_at.elapsed() > 2 * read_at.duration_since(self.admitted_at) {
                 if s.window > UPLOAD_INTAKE_MIN_WINDOW {
@@ -279,7 +277,7 @@ mod tests {
         let mut ticket = intake.clone().enter(UPLOAD_INTAKE_MAX_WAIT).await;
         ticket.body_read();
         let long_ago = Instant::now() - Duration::from_secs(1);
-        ticket.read_at = Some(long_ago);
+        ticket.read_at = OnceLock::from(long_ago);
         ticket.admitted_at = long_ago;
         drop(ticket);
         assert_eq!(snapshot(&intake).0, 3);
