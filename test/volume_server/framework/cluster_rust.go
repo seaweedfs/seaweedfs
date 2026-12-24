@@ -214,9 +214,6 @@ func rustVolumeArgs(
 	if profile.InflightDownloadTimeout > 0 {
 		args = append(args, "--inflightDownloadDataTimeout", profile.InflightDownloadTimeout.String())
 	}
-	if profile.UploadQueueTime > 0 {
-		args = append(args, "--uploadQueueTime", profile.UploadQueueTime.String())
-	}
 	return args
 }
 

@@ -19,7 +19,6 @@ type Profile struct {
 	ConcurrentDownloadLimitMB int
 	InflightUploadTimeout     time.Duration
 	InflightDownloadTimeout   time.Duration
-	UploadQueueTime           time.Duration
 
 	ReplicatedLayout bool
 	HasErasureCoding bool

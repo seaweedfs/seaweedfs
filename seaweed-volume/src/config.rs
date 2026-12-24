@@ -154,7 +154,11 @@ pub struct Cli {
     #[arg(long = "fileSizeLimitMB", default_value_t = 256)]
     pub file_size_limit_mb: u32,
 
-    /// Limit total concurrent upload size in MB, 0 means unlimited.
+    /// Limit total concurrent upload size in MB, 0 means unlimited; with a
+    /// limit, client uploads are also refused with 503 and Retry-After while
+    /// the uploads held would take longer than 10s to finish at the measured
+    /// rate, and client writes for a volume while a replica of it has stopped
+    /// answering.
     #[arg(long = "concurrentUploadLimitMB", default_value_t = 0)]
     pub concurrent_upload_limit_mb: u32,
 
@@ -217,26 +221,6 @@ pub struct Cli {
     /// of its limit, and admit them again 10 points lower; 0 disables.
     #[arg(long = "memoryRefusePercent", default_value_t = 0)]
     pub memory_refuse_percent: i32,
-    /// Refuse a client upload with 503 and Retry-After (after the client-write
-    /// wait of -inflightUploadDataTimeout, or at once when the wait cannot bring
-    /// it within the limit) while the uploads this server holds, replica
-    /// forwards included, would take longer than this to finish at the rate the
-    /// server has shown with a backlog; answers to replica forwards say how far
-    /// beyond it this server is, and the primary, whatever its own setting,
-    /// then refuses client writes for volumes replicated here until that has
-    /// passed. With it set, this server as a primary also refuses client writes
-    /// for volumes whose replica let a forward time out, until that replica
-    /// answers again, sending it one write every 30s to find out. Keep it well
-    /// below the 30s a SeaweedFS client waits for an answer; 0 disables the
-    /// limit and the reports.
-    /// Go `time.Duration` syntax.
-    #[arg(
-        long = "uploadQueueTime",
-        default_value = "0",
-        value_parser = parse_go_duration
-    )]
-    pub upload_queue_time: std::time::Duration,
-
     /// Inflight download data wait timeout of volume servers.
     /// Go `time.Duration` syntax: `300ms`, `1.5h`, `2h45m`; a bare number other than `0` is rejected.
     #[arg(
@@ -343,8 +327,6 @@ pub struct VolumeServerConfig {
     /// Refuse new data requests at this percent of the container memory
     /// limit; 0 disables.
     pub memory_refuse_percent: i32,
-    /// -uploadQueueTime; zero disables it.
-    pub upload_queue_time: std::time::Duration,
     pub inflight_download_data_timeout: std::time::Duration,
     pub has_slow_read: bool,
     pub read_buffer_size_mb: u32,
@@ -1084,7 +1066,6 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         concurrent_download_limit: cli.concurrent_download_limit_mb as i64 * 1024 * 1024,
         inflight_upload_data_timeout: cli.inflight_upload_data_timeout,
         memory_refuse_percent: cli.memory_refuse_percent,
-        upload_queue_time: cli.upload_queue_time,
         inflight_download_data_timeout: cli.inflight_download_data_timeout,
         fsync_min_batch_bytes: cli.fsync_min_batch_bytes,
         fsync_min_batch_requests: cli.fsync_min_batch_requests,
@@ -1769,19 +1750,6 @@ mod tests {
             cli.inflight_download_data_timeout,
             std::time::Duration::from_secs(60)
         );
-    }
-
-    /// -uploadQueueTime is off unless set, and takes Go durations.
-    #[test]
-    fn test_upload_queue_time_flag() {
-        let cli = Cli::parse_from(["bin"]);
-        assert_eq!(cli.upload_queue_time, std::time::Duration::ZERO);
-        let cli = Cli::parse_from(["bin", "--uploadQueueTime=2.5s"]);
-        assert_eq!(
-            cli.upload_queue_time,
-            std::time::Duration::from_millis(2500)
-        );
-        assert!(Cli::try_parse_from(["bin", "--uploadQueueTime", "10"]).is_err());
     }
 
     #[test]

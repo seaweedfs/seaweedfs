@@ -3466,24 +3466,6 @@ fn upload_charge(
     }
 }
 
-/// What an unknown length counts as for -uploadQueueTime when no limit gives
-/// it a size: one file of the default -fileSizeLimitMB, as Go charges it at
-/// default settings.
-const UNKNOWN_LENGTH_PACE_CHARGE: i64 = 256 * 1024 * 1024;
-
-/// The charge for an upload with -uploadQueueTime: `charge` (upload_charge),
-/// except that an unknown length with neither -fileSizeLimitMB nor
-/// -concurrentUploadLimitMB, which upload_charge counts as nothing, counts
-/// as UNKNOWN_LENGTH_PACE_CHARGE, so the pace sees it held and finished. Go
-/// never meets that case: at -fileSizeLimitMB=0 it refuses every upload with
-/// a body.
-fn paced_upload_charge(charge: i64, content_length: Option<u64>, paced: bool) -> i64 {
-    if paced && charge == 0 && content_length.is_none() {
-        return UNKNOWN_LENGTH_PACE_CHARGE;
-    }
-    charge
-}
-
 /// The request body's length: Content-Length, or the body's exact size hint;
 /// `None` when it is unknown (chunked transfer).
 fn declared_body_length(request: &Request<Body>) -> Option<u64> {
@@ -3591,7 +3573,7 @@ fn upload_limit_exceeded(
     )
 }
 
-/// The 503 for a client upload that would finish beyond -uploadQueueTime
+/// The 503 for a client upload that would finish beyond UPLOAD_QUEUE_TARGET
 /// behind the `held` bytes: Retry-After is how far beyond it the upload would
 /// have finished.
 fn upload_queue_refused(
@@ -3607,11 +3589,11 @@ fn upload_queue_refused(
         .inc();
     let total = held.saturating_add(charged);
     let message = format!(
-        "reject because inflight upload data {} + {} takes {:.3}s, beyond -uploadQueueTime {:?}",
+        "reject because inflight upload data {} + {} takes {:.3}s at the measured rate, beyond {:?}",
         held,
         charged,
         pace.queue_time(total).as_secs_f64(),
-        pace.target()
+        upload_pace::UPLOAD_QUEUE_TARGET
     );
     tracing::debug!("too many requests: {}", message);
     let retry_after = upload_pace::retry_after_seconds(pace.excess(total));
@@ -3738,7 +3720,7 @@ pub async fn post_handler(
     let mut forward_admitted = false;
     let mut response = store_upload(state.clone(), request, &mut forward_admitted).await;
     // Go's uploadQueueMarker: a replica tells the primary that forwarded the
-    // write how far it is beyond -uploadQueueTime, whatever the answer. It is
+    // write how far it is beyond UPLOAD_QUEUE_TARGET, whatever the answer. It is
     // measured now, with what the server holds besides the forward (whose
     // charge the handler has dropped): the uploads held when the forward was
     // admitted were written while it waited, and the primary dates the report
@@ -3765,7 +3747,7 @@ fn mark_replica_behind(response: &mut Response, wait: std::time::Duration) {
 }
 
 /// post_handler after the arguments are taken apart; sets `forward_admitted`
-/// for a replica forward admitted while -uploadQueueTime is set.
+/// for a replica forward admitted while the upload pace is enabled.
 async fn store_upload(
     state: Arc<VolumeServerState>,
     request: Request<Body>,
@@ -3895,12 +3877,8 @@ async fn store_upload(
     // again, and a gateway's fan-out write is sent to every holder by the
     // gateway, so each holder charges its own copy.
     let copies = if is_replicate { 1 } else { local_copies };
-    let charged = paced_upload_charge(
-        upload_charge(declared_length, copies, state.file_size_limit_bytes, limit),
-        declared_length,
-        pace.enabled(),
-    );
-    if !is_replica_forward && (limit > 0 || pace.enabled()) {
+    let charged = upload_charge(declared_length, copies, state.file_size_limit_bytes, limit);
+    if !is_replica_forward && limit > 0 {
         let wait = client_upload_wait(state.inflight_upload_data_timeout);
         let deadline = tokio::time::Instant::now() + wait;
         let mut waited = false;
@@ -3908,7 +3886,7 @@ async fn store_upload(
             // Created before the check, so a release in between still wakes it.
             let notified = state.upload_notify.notified();
             // What the check saw: the bytes held, and whether the upload
-            // would finish within -uploadQueueTime behind them.
+            // would finish within UPLOAD_QUEUE_TARGET behind them.
             let mut held = 0;
             let mut on_time = true;
             // try_update needs 1.95; rust-version is 1.91.1.
@@ -3933,8 +3911,9 @@ async fn store_upload(
             }
             if !waited {
                 // When the queue can drain neither far enough nor empty, when
-                // anything is admitted, within the wait, answer now, so the client goes elsewhere instead of holding
-                // its request (and a gateway's upload slot) here for nothing.
+                // anything is admitted, within the wait, answer now, so the
+                // client goes elsewhere instead of holding its request (and a
+                // gateway's upload slot) here for nothing.
                 if !on_time
                     && pace.excess(held.saturating_add(charged)) > wait
                     && pace.queue_time(held) > wait
@@ -3967,7 +3946,7 @@ async fn store_upload(
                 return upload_limit_exceeded(&query, request, declared_length);
             }
         }
-    } else if limit > 0 || pace.enabled() {
+    } else if limit > 0 {
         // A forward never waits, as a forward that waited could leave
         // primaries waiting on each other. It is admitted while the uploads in
         // flight are within the limit, even when its own size takes them past
@@ -3980,7 +3959,7 @@ async fn store_upload(
             Ordering::AcqRel,
             Ordering::Acquire,
             |in_flight| {
-                if limit > 0 && in_flight > limit {
+                if in_flight > limit {
                     None
                 } else {
                     in_flight.checked_add(charged)
@@ -3995,7 +3974,7 @@ async fn store_upload(
             }
             Err(in_flight) => {
                 let mut refused = upload_limit_exceeded(&query, request, declared_length);
-                if limit > 0 && in_flight > limit {
+                if in_flight > limit {
                     metrics::HANDLER_COUNTER
                         .with_label_values(&[metrics::UPLOAD_LIMIT_COND])
                         .inc();
@@ -4619,7 +4598,7 @@ async fn store_upload(
     // A local volume that already refuses writes is refused before the
     // fan-out, so no replica keeps a needle nothing references. So is a write
     // whose needle was deleted while its body came in.
-    let local_refusal = if needs_replication {
+    let refused_locally = || {
         let vol = state.store.read().unwrap().writable_volume(vid);
         vol.and_then(|v| {
             v.check_writable()?;
@@ -4630,18 +4609,17 @@ async fn store_upload(
             }
         })
         .err()
-    } else {
-        None
     };
+    let mut local_refusal = needs_replication.then(&refused_locally).flatten();
 
     // A replica that is behind would hold this write past the client's own
     // deadline: refuse it before anything is appended, like Go's
     // admitToReplicas. A replica decides itself when it reports being behind,
     // so this holds whatever this server's own flags; it marks a silent replica
-    // only with its own -uploadQueueTime. The fan-out looks its replicas up
-    // concurrently with the local write, so they are looked up ahead of it only
-    // while a replica is behind; the write then goes to those it was admitted
-    // to, and one that cannot look them up fails before it is stored.
+    // only with its own -concurrentUploadLimitMB. The fan-out looks its replicas
+    // up concurrently with the local write, so they are looked up ahead of it
+    // only while a replica is behind; the write then goes to those it was
+    // admitted to, and one that cannot look them up fails before it is stored.
     let mut admitted = None;
     if needs_replication
         && local_refusal.is_none()
@@ -4663,6 +4641,8 @@ async fn store_upload(
             Ok(probes) => probes,
             Err((replica, wait)) => return replica_queue_refused(&query, vid, replica, wait),
         };
+        // The volume can have stopped taking writes during the lookup.
+        local_refusal = refused_locally();
         admitted = Some(AdmittedReplicas { locations, probes });
     }
 
@@ -6910,7 +6890,7 @@ pub(crate) mod tests {
         assert_eq!(
             upload_pace::replica_wait(&peer.to_string(), std::time::Instant::now()),
             std::time::Duration::ZERO,
-            "without -uploadQueueTime a silent replica is not marked"
+            "without an upload limit a silent replica is not marked"
         );
     }
 
@@ -9343,8 +9323,8 @@ pub(crate) mod tests {
     }
 
     /// volume_test_state holding `in_flight` upload bytes, with a byte limit
-    /// of `limit`, a client-write wait of `wait`, and -uploadQueueTime 10s at a
-    /// measured rate of `rate` bytes per second.
+    /// of `limit`, a client-write wait of `wait`, and a measured rate of `rate`
+    /// bytes per second.
     fn paced_test_state(
         tmp: &tempfile::TempDir,
         limit: i64,
@@ -9357,7 +9337,7 @@ pub(crate) mod tests {
             let s = Arc::get_mut(&mut state).unwrap();
             s.concurrent_upload_limit = limit;
             s.inflight_upload_data_timeout = wait;
-            s.upload_pace = UploadPace::measured(std::time::Duration::from_secs(10), rate);
+            s.upload_pace = UploadPace::measured(rate);
         }
         state
             .inflight_upload_bytes
@@ -9374,22 +9354,21 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    /// A client upload that would finish beyond -uploadQueueTime is refused
+    /// A client upload that would finish beyond the target is refused
     /// with how far beyond it would have finished. When that is more than the
     /// upload may wait, the queue cannot get within the limit in time and the
     /// refusal comes at once; otherwise it waits first, like a byte-limit
-    /// refusal. The byte limit plays no part: it is 0 (unlimited) in one case.
+    /// refusal. The byte limit is far away.
     #[tokio::test]
     async fn upload_queue_time_refuses_a_client_upload_that_would_finish_late() {
         let wait = std::time::Duration::from_millis(500);
-        for (name, limit, charged, want_retry, want_wait) in [
-            ("far beyond, no byte limit", 0, 250, "3", false),
-            ("far beyond, byte limit", 1 << 30, 250, "3", false),
-            ("within the wait", 0, 20, "1", true),
+        for (name, charged, want_retry, want_wait) in [
+            ("far beyond", 250, "3", false),
+            ("within the wait", 20, "1", true),
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
             // 10 s held.
-            let state = paced_test_state(&tmp, limit, 1000, 100.0, wait);
+            let state = paced_test_state(&tmp, 1 << 30, 1000, 100.0, wait);
             let refused = metrics::HANDLER_COUNTER
                 .with_label_values(&[metrics::UPLOAD_QUEUE_REFUSED])
                 .get();
@@ -9423,7 +9402,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let body = String::from_utf8_lossy(&body);
-            assert!(body.contains("-uploadQueueTime"), "{name}: {body}");
+            assert!(body.contains("beyond 10s"), "{name}: {body}");
             assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 1000);
             // Other tests running beside this one count refusals too.
             let counter =
@@ -9439,7 +9418,7 @@ pub(crate) mod tests {
     async fn upload_queue_time_waits_for_an_idle_server() {
         let tmp = tempfile::TempDir::new().unwrap();
         let wait = std::time::Duration::from_secs(5);
-        let state = paced_test_state(&tmp, 0, 10, 100.0, wait);
+        let state = paced_test_state(&tmp, 1 << 30, 10, 100.0, wait);
         let upload = tokio::spawn(post_handler(
             State(state.clone()),
             upload_of("/1,0123456789abcdef", 2000),
@@ -9477,17 +9456,14 @@ pub(crate) mod tests {
         assert_eq!(finished(Some(50), true).await, 8);
     }
 
-    /// A form of unknown length counts its whole charge, as in Go: what follows
+    /// A form of unknown length counts its whole charge, half the byte limit
+    /// here, as in Go: what follows
     /// its parts is read to the end of the body before the write is done.
     #[tokio::test]
     async fn upload_queue_time_counts_a_form_of_unknown_length_whole() {
         let form = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\ndata\r\n--b--\r\n";
         for (rest, status, counted) in [
-            (
-                Ok("after the form"),
-                StatusCode::CREATED,
-                UNKNOWN_LENGTH_PACE_CHARGE,
-            ),
+            (Ok("after the form"), StatusCode::CREATED, 500),
             (
                 Err(std::io::Error::other("client gone")),
                 StatusCode::BAD_REQUEST,
@@ -9495,7 +9471,8 @@ pub(crate) mod tests {
             ),
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
-            let state = paced_test_state(&tmp, 0, 0, 100.0, std::time::Duration::from_millis(50));
+            let state =
+                paced_test_state(&tmp, 1000, 0, 100.0, std::time::Duration::from_millis(50));
             let request = Request::builder()
                 .method(Method::POST)
                 .uri("/1,0123456789abcdef")
@@ -9514,7 +9491,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn upload_queue_time_admits_within_the_target() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let state = paced_test_state(&tmp, 0, 500, 100.0, std::time::Duration::from_millis(50));
+        let state = paced_test_state(
+            &tmp,
+            1 << 30,
+            500,
+            100.0,
+            std::time::Duration::from_millis(50),
+        );
 
         let resp = post_handler(State(state.clone()), upload_of("/1,0123456789abcdef", 500)).await;
 
@@ -9527,7 +9510,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn upload_queue_time_admits_once_the_queue_drains() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let state = paced_test_state(&tmp, 0, 1000, 100.0, std::time::Duration::from_secs(5));
+        let state = paced_test_state(
+            &tmp,
+            1 << 30,
+            1000,
+            100.0,
+            std::time::Duration::from_secs(5),
+        );
 
         let waiter = tokio::spawn(post_handler(
             State(state.clone()),
@@ -9553,7 +9542,13 @@ pub(crate) mod tests {
     async fn upload_queue_time_admits_and_marks_primary_forwards() {
         let tmp = tempfile::TempDir::new().unwrap();
         // 15 s held.
-        let state = paced_test_state(&tmp, 0, 1500, 100.0, std::time::Duration::from_millis(50));
+        let state = paced_test_state(
+            &tmp,
+            1 << 30,
+            1500,
+            100.0,
+            std::time::Duration::from_millis(50),
+        );
 
         let resp = post_handler(
             State(state.clone()),
@@ -9579,7 +9574,13 @@ pub(crate) mod tests {
     async fn upload_queue_time_marks_a_forward_when_it_answers() {
         let tmp = tempfile::TempDir::new().unwrap();
         // 30 s held when the forward is admitted.
-        let state = paced_test_state(&tmp, 0, 3000, 100.0, std::time::Duration::from_millis(50));
+        let state = paced_test_state(
+            &tmp,
+            1 << 30,
+            3000,
+            100.0,
+            std::time::Duration::from_millis(50),
+        );
         let (body_tx, body_rx) =
             futures::channel::mpsc::unbounded::<Result<bytes::Bytes, std::io::Error>>();
         let request = Request::builder()
@@ -9619,54 +9620,19 @@ pub(crate) mod tests {
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 1200);
     }
 
-    /// With neither a file-size nor a byte limit an upload of unknown length
-    /// still counts for -uploadQueueTime: on a server far behind it is refused
-    /// at once instead of admitted as if it held nothing.
-    #[tokio::test]
-    async fn upload_queue_time_counts_an_unknown_length_upload_without_limits() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        // No -fileSizeLimitMB (0 in the test state) and no byte limit.
-        let state = paced_test_state(&tmp, 0, 1, 100.0, std::time::Duration::from_millis(50));
-        let body = Body::from_stream(futures::stream::iter(vec![Ok::<_, std::io::Error>(
-            bytes::Bytes::from_static(b"abcd"),
-        )]));
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/1,0123456789abcdef")
-            .body(body)
-            .unwrap();
-
-        let resp = post_handler(State(state.clone()), request).await;
-
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "30");
-        assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn paced_upload_charge_sizes_only_an_unsized_unknown_length() {
-        assert_eq!(
-            paced_upload_charge(0, None, true),
-            UNKNOWN_LENGTH_PACE_CHARGE
-        );
-        assert_eq!(paced_upload_charge(0, None, false), 0, "not paced");
-        assert_eq!(paced_upload_charge(0, Some(0), true), 0, "an empty body");
-        assert_eq!(paced_upload_charge(5, None, true), 5, "sized by a limit");
-    }
-
     #[tokio::test]
     async fn upload_queue_time_marks_nothing_within_the_target() {
         for (name, in_flight, pace) in [
-            (
-                "within the target",
-                100,
-                UploadPace::measured(std::time::Duration::from_secs(10), 100.0),
-            ),
-            ("disabled", 1 << 30, UploadPace::default()),
+            ("within the target", 100, UploadPace::measured(100.0)),
+            ("no byte limit", 1 << 30, UploadPace::default()),
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
             let mut state = volume_test_state(&tmp);
-            Arc::get_mut(&mut state).unwrap().upload_pace = pace;
+            {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.concurrent_upload_limit = if pace.enabled() { 1 << 30 } else { 0 };
+                s.upload_pace = pace;
+            }
             state
                 .inflight_upload_bytes
                 .store(in_flight, Ordering::Relaxed);
@@ -9794,7 +9760,7 @@ pub(crate) mod tests {
         peer_server.abort();
     }
 
-    /// With -uploadQueueTime set, a replica that lets a forward time out counts
+    /// With an upload limit, a replica that lets a forward time out counts
     /// as behind: client writes are refused before anything is appended or
     /// forwarded. Once a probe is due one write goes through, and an answer to
     /// it, even a failure, ends the refusals.
@@ -9824,7 +9790,7 @@ pub(crate) mod tests {
         let peer_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let pace = UploadPace::new(std::time::Duration::from_secs(10));
+        let pace = UploadPace::new(true);
         let state = replicated_test_state(&tmp, peer, pace).await;
         let volume = test_volume(&state);
         let write = |id| replicated_write(&state, id);
@@ -9910,7 +9876,7 @@ pub(crate) mod tests {
         let peer = listener.local_addr().unwrap();
         drop(listener);
         let tmp = tempfile::TempDir::new().unwrap();
-        let pace = UploadPace::new(std::time::Duration::from_secs(10));
+        let pace = UploadPace::new(true);
         let state = replicated_test_state(&tmp, peer, pace).await;
         let url = peer.to_string();
 
@@ -9953,6 +9919,56 @@ pub(crate) mod tests {
         upload_pace::forget_replica(behind);
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(volume.dat_file_size().unwrap(), before, "nothing is stored");
+    }
+
+    /// A volume that turns read-only while the replicas are looked up refuses
+    /// the write before it is forwarded, so no replica keeps a needle the
+    /// primary does not have.
+    #[tokio::test]
+    async fn http_replicated_write_is_not_forwarded_once_the_volume_is_read_only() {
+        let forwards = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = {
+            let forwards = forwards.clone();
+            axum::Router::new().fallback(move || {
+                forwards.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::CREATED }
+            })
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = replicated_test_state(&tmp, peer, UploadPace::default()).await;
+        let volume = test_volume(&state);
+        let location = |url: String| master_pb::Location {
+            url,
+            ..Default::default()
+        };
+        *state.current_master_url.write().await = spawn_lookup_master({
+            let volume = volume.clone();
+            move |vid| {
+                volume.set_read_only().unwrap();
+                let locations = vec![
+                    location("127.0.0.1:8080".to_string()),
+                    location(peer.to_string()),
+                ];
+                Ok(lookup_answer(vid, locations, ""))
+            }
+        })
+        .await;
+        // Replicas are looked up ahead of the fan-out while one is behind.
+        let behind = "replica-read-only-test:8080";
+        let now = std::time::Instant::now();
+        upload_pace::note_replica_answer(behind, now, std::time::Duration::from_secs(60));
+
+        let before = volume.dat_file_size().unwrap();
+        let response = replicated_write(&state, 1).await;
+        upload_pace::forget_replica(behind);
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(forwards.load(Ordering::SeqCst), 0, "no forward");
+        assert_eq!(volume.dat_file_size().unwrap(), before);
+        peer_server.abort();
     }
 
     /// The forwards hold the body, so the upload stays charged until they are

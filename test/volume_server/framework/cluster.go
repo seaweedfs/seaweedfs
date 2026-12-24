@@ -288,9 +288,6 @@ func (c *Cluster) startVolume(dataDirs []string) error {
 	if c.profile.InflightDownloadTimeout > 0 {
 		args = append(args, "-inflightDownloadDataTimeout="+c.profile.InflightDownloadTimeout.String())
 	}
-	if c.profile.UploadQueueTime > 0 {
-		args = append(args, "-uploadQueueTime="+c.profile.UploadQueueTime.String())
-	}
 
 	c.volumeCmd = exec.Command(c.weedBinary, args...)
 	c.volumeCmd.Dir = c.baseDir

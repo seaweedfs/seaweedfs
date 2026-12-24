@@ -55,9 +55,8 @@ pub struct VolumeServerState {
     /// Notify waiters when inflight bytes decrease.
     pub upload_notify: tokio::sync::Notify,
     pub upload_intakes: crate::server::upload_intake::UploadIntakes,
-    /// -uploadQueueTime: how fast uploads finish, and whether a client upload
-    /// still finishes in time. Disabled (the default) leaves the byte limit
-    /// alone. Mirrors Go's `VolumeServer.uploadPace`.
+    /// How fast uploads finish, and whether a client upload still finishes in
+    /// time. Disabled without a `concurrent_upload_limit`. Mirrors Go's `VolumeServer.uploadPace`.
     pub upload_pace: super::upload_pace::UploadPace,
     pub download_notify: tokio::sync::Notify,
     /// Data center name from config.

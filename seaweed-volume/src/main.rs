@@ -555,7 +555,7 @@ async fn run(
         inflight_download_bytes: std::sync::atomic::AtomicI64::new(0),
         upload_notify: tokio::sync::Notify::new(),
         upload_intakes: Default::default(),
-        upload_pace: UploadPace::new(config.upload_queue_time),
+        upload_pace: UploadPace::new(config.concurrent_upload_limit > 0),
         download_notify: tokio::sync::Notify::new(),
         data_center: config.data_center.clone(),
         rack: config.rack.clone(),

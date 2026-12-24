@@ -16,20 +16,21 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
-// TestUploadQueueTimeRefusesAndMarksTheReplica runs two volume servers with
-// -uploadQueueTime. Node 1 holds a large upload open while two small ones
-// finish more than a measuring window apart, so it measures a rate of a few
-// bytes a second with megabytes held: far beyond its limit. A client write to
-// it is refused at once. A primary's forward to it is not refused, and its
-// answer says how far beyond its limit node 1 is; the primary then refuses
-// client writes for the volume they share before appending anything.
+// TestUploadQueueTimeRefusesAndMarksTheReplica runs two volume servers with a
+// -concurrentUploadLimitMB far above what the test uploads. Node 1 holds a
+// large upload open while two small ones finish more than a measuring window
+// apart, so it measures a rate of a few bytes a second with megabytes held: far
+// more than it finishes in 10 s. A client write to it is refused at once. A
+// primary's forward to it is not refused, and its answer says how far beyond
+// those 10 s node 1 is; the primary then refuses client writes for the volume
+// they share before appending anything.
 func TestUploadQueueTimeRefusesAndMarksTheReplica(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
 
 	profile := matrix.P1()
-	profile.UploadQueueTime = 2 * time.Second
+	profile.ConcurrentUploadLimitMB = 64
 	clusterHarness := framework.StartDualVolumeCluster(t, profile)
 
 	conn0, grpc0 := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress(0))
@@ -143,8 +144,8 @@ func TestUploadQueueTimeRefusesAndMarksTheReplica(t *testing.T) {
 	if got := refused.Header.Get("Retry-After"); got != "30" {
 		t.Errorf("Retry-After = %q, want 30", got)
 	}
-	if !strings.Contains(body, "-uploadQueueTime") {
-		t.Errorf("refusal body %q does not name -uploadQueueTime", body)
+	if !strings.Contains(body, "beyond 10s") {
+		t.Errorf("refusal body %q does not say the uploads held take too long", body)
 	}
 
 	// Node 0 forwards to node 1, which takes the forward and reports how far

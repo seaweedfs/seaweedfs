@@ -426,7 +426,6 @@ mod tests {
             concurrent_download_limit: 0,
             inflight_upload_data_timeout: std::time::Duration::from_secs(0),
             memory_refuse_percent: 0,
-            upload_queue_time: std::time::Duration::ZERO,
             inflight_download_data_timeout: std::time::Duration::from_secs(0),
             has_slow_read: false,
             read_buffer_size_mb: 0,

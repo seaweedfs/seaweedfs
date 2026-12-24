@@ -1,4 +1,4 @@
-//! -uploadQueueTime: admit a client upload only while what the server holds
+//! With -concurrentUploadLimitMB: admit a client upload only while what the server holds
 //! finishes in time, and remember which replicas reported being behind.
 //!
 //! Mirrors Go's `weed/server/volume_server_upload_pace.go`,
@@ -8,6 +8,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+
+/// How long the uploads a volume server holds may take to finish: with more
+/// held, client writes are refused and answers to replica forwards report the
+/// excess. It is well below the 30s a SeaweedFS client waits for an answer.
+/// Go's uploadQueueTarget.
+pub const UPLOAD_QUEUE_TARGET: Duration = Duration::from_secs(10);
 
 /// How long a volume server watches finished uploads before it takes one
 /// sample of its write rate. Go's uploadPaceWindow.
@@ -26,7 +32,7 @@ const UPLOAD_RETRY_AFTER_MAX: Duration = Duration::from_secs(30);
 /// what state it is in: a list of states, each a name with parameters after
 /// semicolons, as in RFC 8941. The one state so far is `behind;wait=2.350`: the
 /// server is behind on writes for that many more seconds, because the uploads
-/// it holds as it answers take longer than its -uploadQueueTime, or because it
+/// it holds as it answers take longer than 10s to finish, or because it
 /// refused the forward as they are over its -concurrentUploadLimitMB. The
 /// primary refuses client writes for volumes replicated to that server until
 /// the wait has passed since the answer came, instead of forwarding more than
@@ -42,25 +48,26 @@ const REPLICA_STATE_BEHIND: &str = "behind";
 const REPLICA_BEHIND_MAX: Duration = Duration::from_secs(120);
 
 /// Measures how fast a volume server finishes the uploads it holds and, from
-/// that, how long the uploads it holds now will take (-uploadQueueTime).
+/// that, how long the uploads it holds now will take. Enabled on a
+/// server with a -concurrentUploadLimitMB; disabled, it limits and reports
+/// nothing.
 ///
 /// The rate is sampled in windows where the server had a backlog all along: it
 /// never ran out of uploads, and still held at least as much as the window
 /// finished (`backlog_needed`). Such a window finished uploads as fast as the
-/// server can, not as fast as clients happened to send. A window without a backlog proves only
-/// that the server is at least that fast, so it counts when it raises the
-/// rate: after a stall, admission keeps too little held for a backlog, and
-/// without those windows the low rate would go on refusing uploads. Charges are
-/// the unit on both sides (what is held and what was finished), so an upload of
-/// unknown length counts the same in both. An upload whose body broke off counts
-/// as finished only for the bytes that came.
+/// server can, not as fast as clients happened to send. A window without a
+/// backlog proves only that the server is at least that fast, so it counts when
+/// it raises the rate: after a stall, admission keeps too little held for a
+/// backlog, and without those windows the low rate would go on refusing
+/// uploads. Charges are the unit on both sides (what is held and what was
+/// finished), so an upload of unknown length counts the same in both. An upload
+/// whose body broke off counts as finished only for the bytes that came.
 ///
 /// The time the held uploads take is held / rate (Little's law). A server that
 /// has not had a backlog yet has no rate and is not limited by time.
 #[derive(Debug, Default)]
 pub struct UploadPace {
-    /// -uploadQueueTime; zero disables the time limit.
-    target: Duration,
+    enabled: bool,
     window: Mutex<PaceWindow>,
     /// Held while the queue-time gauge is set (record_queue).
     gauge: Mutex<()>,
@@ -77,9 +84,9 @@ struct PaceWindow {
 }
 
 impl UploadPace {
-    pub fn new(target: Duration) -> Self {
+    pub fn new(enabled: bool) -> Self {
         Self {
-            target,
+            enabled,
             window: Mutex::default(),
             gauge: Mutex::default(),
         }
@@ -87,24 +94,20 @@ impl UploadPace {
 
     /// A pace that has already measured `rate` bytes per second.
     #[cfg(test)]
-    pub(crate) fn measured(target: Duration, rate: f64) -> Self {
-        let pace = Self::new(target);
+    pub(crate) fn measured(rate: f64) -> Self {
+        let pace = Self::new(true);
         pace.window.lock().unwrap().rate = rate;
         pace
     }
 
     pub fn enabled(&self) -> bool {
-        !self.target.is_zero()
+        self.enabled
     }
 
     /// What the uploads that ended in the window under way count for.
     #[cfg(test)]
     pub(crate) fn window_bytes(&self) -> i64 {
         self.window.lock().unwrap().bytes
-    }
-
-    pub fn target(&self) -> Duration {
-        self.target
     }
 
     /// Records that an upload ended which the server finished `bytes` of
@@ -124,7 +127,7 @@ impl UploadPace {
             return;
         }
         let sample = w.bytes as f64 / elapsed.as_secs_f64();
-        let backlog = !w.idle && in_flight >= self.backlog_needed(w.bytes, elapsed);
+        let backlog = !w.idle && in_flight >= Self::backlog_needed(w.bytes, elapsed);
         if backlog || (w.rate > 0.0 && sample > w.rate) {
             if w.rate == 0.0 {
                 w.rate = sample;
@@ -140,16 +143,16 @@ impl UploadPace {
 
     /// What the server must still hold at the end of a window of `elapsed`
     /// that finished `bytes` for the window to count as a backlog: `bytes`,
-    /// or with a target shorter than the window what it finished in the
-    /// target's time. Admission keeps about a target's worth held, so a
-    /// target shorter than the window could never hold a whole window's
-    /// worth, and a disk that slowed down would never be measured again.
-    /// Go's uploadPace.backlogNeeded.
-    fn backlog_needed(&self, bytes: i64, elapsed: Duration) -> i64 {
-        if self.target >= elapsed {
+    /// or with a window longer than UPLOAD_QUEUE_TARGET, as when no upload
+    /// finished for a while, what it finished in the target's time. Admission
+    /// keeps about a target's worth held, so a longer window could never end
+    /// holding all it finished, and a disk that slowed down would not be
+    /// measured. Go's uploadPace.backlogNeeded.
+    fn backlog_needed(bytes: i64, elapsed: Duration) -> i64 {
+        if elapsed <= UPLOAD_QUEUE_TARGET {
             return bytes;
         }
-        (bytes as f64 * self.target.as_secs_f64() / elapsed.as_secs_f64()) as i64
+        (bytes as f64 * UPLOAD_QUEUE_TARGET.as_secs_f64() / elapsed.as_secs_f64()) as i64
     }
 
     /// How long the server takes to finish `held` bytes at its measured rate,
@@ -168,21 +171,18 @@ impl UploadPace {
     }
 
     /// Whether a client upload of `charged` bytes, joining `in_flight` held
-    /// bytes, finishes within the target. An idle server admits anything, as
-    /// the byte limit does.
+    /// bytes, finishes within UPLOAD_QUEUE_TARGET. An idle server admits
+    /// anything, as the byte limit does.
     pub fn admits(&self, in_flight: i64, charged: i64) -> bool {
         if !self.enabled() || in_flight <= 0 {
             return true;
         }
-        self.queue_time(in_flight.saturating_add(charged)) <= self.target
+        self.queue_time(in_flight.saturating_add(charged)) <= UPLOAD_QUEUE_TARGET
     }
 
-    /// How far beyond the target `held` bytes take, zero within it.
+    /// How far beyond UPLOAD_QUEUE_TARGET `held` bytes take, zero within it.
     pub fn excess(&self, held: i64) -> Duration {
-        if !self.enabled() {
-            return Duration::ZERO;
-        }
-        self.queue_time(held).saturating_sub(self.target)
+        self.queue_time(held).saturating_sub(UPLOAD_QUEUE_TARGET)
     }
 
     /// Sets the queue-time gauge for the bytes `in_flight` counts; nothing when
@@ -508,7 +508,7 @@ mod tests {
                 0.0,
             ),
         ] {
-            let pace = UploadPace::new(s(10));
+            let pace = UploadPace::new(true);
             for (at, charged, in_flight) in finishes {
                 pace.finished(t0 + at, charged, in_flight);
             }
@@ -524,7 +524,7 @@ mod tests {
     fn upload_pace_recovers_after_a_stall_without_a_backlog() {
         let t0 = Instant::now();
         let s = Duration::from_secs;
-        let pace = UploadPace::new(s(10));
+        let pace = UploadPace::new(true);
         let rate = |pace: &UploadPace| pace.window.lock().unwrap().rate;
         pace.finished(t0, 0, 1000);
         pace.finished(t0 + s(2), 20, 1000); // 10 B/s
@@ -540,25 +540,23 @@ mod tests {
         assert_eq!(rate(&pace), recovered);
     }
 
-    /// With a target shorter than the window, admission keeps less held than
-    /// a window finishes. A window still counts when the server held at least
-    /// what it finished in the target's time, so a disk that slowed down is
-    /// followed.
+    /// When no upload finishes for longer than UPLOAD_QUEUE_TARGET, the window
+    /// ends with less held than it finished, as admission keeps a target's
+    /// worth. It counts when the server held at least what it finished in the
+    /// target's time, so a disk that slowed down is followed.
     #[test]
-    fn upload_pace_follows_a_slower_disk_with_a_short_target() {
+    fn upload_pace_follows_a_slower_disk_over_a_long_window() {
         let t0 = Instant::now();
-        let s = Duration::from_secs;
-        // 16 bytes in 2 s is 8 B/s; the window must end holding 8, what it
-        // finished in the 1 s target. The 10 held is what admission keeps at
-        // the 10 B/s measured before.
+        // 160 bytes in 20 s is 8 B/s; the window must end holding 80, what it
+        // finished in 10 s. The 100 held is what admission keeps at the 10 B/s
+        // measured before.
         for (name, held, want_rate) in [
-            ("held a target's worth", 10, 9.5),
-            ("held less than a target's worth", 7, 10.0),
+            ("held a target's worth", 100, 9.5),
+            ("held less than a target's worth", 79, 10.0),
         ] {
-            let pace = UploadPace::measured(s(1), 10.0);
+            let pace = paced(10.0);
             pace.finished(t0, 0, held);
-            pace.finished(t0 + s(1), 8, held);
-            pace.finished(t0 + s(2), 8, held);
+            pace.finished(t0 + Duration::from_secs(20), 160, held);
             let rate = pace.window.lock().unwrap().rate;
             assert!((rate - want_rate).abs() < 0.001, "{name}: rate {rate}");
         }
@@ -569,7 +567,7 @@ mod tests {
     #[test]
     fn upload_pace_follows_a_slower_disk() {
         let t0 = Instant::now();
-        let pace = UploadPace::new(Duration::from_secs(10));
+        let pace = UploadPace::new(true);
         let rate = |pace: &UploadPace| pace.window.lock().unwrap().rate;
         pace.finished(t0, 0, 1000);
         pace.finished(t0 + Duration::from_secs(2), 400, 1000); // 200 B/s
@@ -583,7 +581,7 @@ mod tests {
     }
 
     fn paced(rate: f64) -> UploadPace {
-        UploadPace::measured(Duration::from_secs(10), rate)
+        UploadPace::measured(rate)
     }
 
     #[test]
@@ -601,7 +599,7 @@ mod tests {
             Duration::from_nanos(u64::MAX)
         );
 
-        let unmeasured = UploadPace::new(Duration::from_secs(10));
+        let unmeasured = UploadPace::new(true);
         assert!(
             unmeasured.admits(1 << 40, 1 << 40),
             "no rate yet: no time limit"

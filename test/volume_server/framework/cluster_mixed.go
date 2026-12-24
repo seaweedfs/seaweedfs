@@ -266,9 +266,6 @@ func (c *MixedVolumeCluster) startGoVolume(index int, dataDir string) error {
 	if c.profile.InflightDownloadTimeout > 0 {
 		args = append(args, "-inflightDownloadDataTimeout="+c.profile.InflightDownloadTimeout.String())
 	}
-	if c.profile.UploadQueueTime > 0 {
-		args = append(args, "-uploadQueueTime="+c.profile.UploadQueueTime.String())
-	}
 
 	cmd := exec.Command(c.weedBinary, args...)
 	cmd.Dir = c.baseDir

@@ -311,20 +311,20 @@ pub static INFLIGHT_UPLOAD_SIZE: LazyLock<IntGauge> = LazyLock::new(|| {
     .expect("metric can be created")
 });
 
-/// Upload bytes per second finished with a backlog (-uploadQueueTime).
+/// Upload bytes per second finished with a backlog.
 pub static UPLOAD_RATE_BYTES: LazyLock<Gauge> = LazyLock::new(|| {
     Gauge::new(
         "SeaweedFS_volumeServer_upload_rate_bytes",
-        "Upload bytes per second the volume server finished while it had a backlog; set only with -uploadQueueTime, 0 until measured.",
+        "Upload bytes per second the volume server finished while it had a backlog; set only with -concurrentUploadLimitMB, 0 until measured.",
     )
     .expect("metric can be created")
 });
 
-/// Time the held uploads take at the measured rate (-uploadQueueTime).
+/// Time the held uploads take at the measured rate.
 pub static UPLOAD_QUEUE_SECONDS: LazyLock<Gauge> = LazyLock::new(|| {
     Gauge::new(
         "SeaweedFS_volumeServer_upload_queue_seconds",
-        "How long the uploads the volume server holds take to finish at its measured rate; set only with -uploadQueueTime.",
+        "How long the uploads the volume server holds take to finish at its measured rate; set only with -concurrentUploadLimitMB.",
     )
     .expect("metric can be created")
 });
@@ -541,7 +541,7 @@ pub const WRITE_TO_REPLICAS: &str = "writeToReplicas";
 pub const DOWNLOAD_LIMIT_COND: &str = "downloadLimitCondition";
 pub const UPLOAD_LIMIT_COND: &str = "uploadLimitCondition";
 /// Client uploads refused because the uploads held would not finish within
-/// -uploadQueueTime; REPLICA_QUEUE_REFUSED those refused because a replica
+/// 10s; REPLICA_QUEUE_REFUSED those refused because a replica
 /// reported being beyond its own.
 pub const UPLOAD_QUEUE_REFUSED: &str = "uploadQueueRefused";
 pub const REPLICA_QUEUE_REFUSED: &str = "replicaQueueRefused";
