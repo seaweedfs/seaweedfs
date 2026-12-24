@@ -19,6 +19,7 @@ func newTestAggregator() *MetaAggregator {
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
 		leftSharedStore:        make(map[pb.ServerAddress]int64),
+		peerCapabilities:       make(map[pb.ServerAddress][]string),
 	}
 	ma.peerSubscribeLoop = ma.loopSubscribeToOneFiler
 	return ma
@@ -356,19 +357,22 @@ func TestSharesStoreFollowsTheConnectedSubscription(t *testing.T) {
 		t.Fatal("a peer that has not connected yet must not count as sharing the store")
 	}
 	stopShared := ma.peerChans[shared]
-	ma.notePeerStore(shared, stopShared, true)
-	ma.notePeerStore(separate, ma.peerChans[separate], false)
+	ma.notePeerStore(shared, stopShared, true, []string{"one", "two"})
+	ma.notePeerStore(separate, ma.peerChans[separate], false, nil)
 	if !ma.SharesStore(shared) || ma.SharesStore(separate) {
 		t.Fatalf("shared=%v separate=%v, want true false", ma.SharesStore(shared), ma.SharesStore(separate))
+	}
+	if !ma.PeerHasCapability(shared, "two") || ma.PeerHasCapability(shared, "three") || ma.PeerHasCapability(separate, "two") {
+		t.Fatal("a followed peer must have the capabilities it reported, and no other")
 	}
 	if !ma.RanOnThisStore(shared) || ma.RanOnThisStore(separate) {
 		t.Fatal("a followed peer must answer as SharesStore does")
 	}
 
 	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(shared), IsAdd: false}, time.Now())
-	ma.notePeerStore(shared, stopShared, true)
-	if ma.SharesStore(shared) {
-		t.Fatal("a removed peer, or its exiting subscription, must not keep the shared mark")
+	ma.notePeerStore(shared, stopShared, true, []string{"one", "two"})
+	if ma.SharesStore(shared) || ma.PeerHasCapability(shared, "two") {
+		t.Fatal("a removed peer, or its exiting subscription, must not keep the shared mark or the capabilities")
 	}
 	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(separate), IsAdd: false}, time.Now())
 	if !ma.RanOnThisStore(shared) || ma.RanOnThisStore(separate) {
@@ -387,7 +391,7 @@ func TestRanOnThisStoreForgetsPeersRemovedLongAgo(t *testing.T) {
 	old, recent := pb.ServerAddress("10.0.0.1:8888"), pb.ServerAddress("10.0.0.2:8888")
 	for _, peer := range []pb.ServerAddress{old, recent} {
 		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer), IsAdd: true}, time.Now())
-		ma.notePeerStore(peer, ma.peerChans[peer], true)
+		ma.notePeerStore(peer, ma.peerChans[peer], true, nil)
 	}
 	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(old)}, time.Now())
 	ma.leftSharedStore[old] = time.Now().Add(-2 * peerResumeRetention).UnixNano()
