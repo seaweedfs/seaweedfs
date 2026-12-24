@@ -239,8 +239,10 @@ func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- 
 		if err != nil {
 			reportError(err)
 		}
+		// Not filepath.Join: cleaning link/.. would skip the symlink the kernel follows.
+		childPrefix := strings.TrimRight(fileOrDir, string(filepath.Separator)) + string(filepath.Separator)
 		for _, subFileOrDir := range files {
-			genFileCopyTask(filepath.Join(fileOrDir, subFileOrDir.Name()), childDestPath, fileCopyTaskChan, reportError)
+			genFileCopyTask(childPrefix+subFileOrDir.Name(), childDestPath, fileCopyTaskChan, reportError)
 		}
 	}
 }

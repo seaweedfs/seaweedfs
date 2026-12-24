@@ -490,3 +490,30 @@ func TestGenFileCopyTaskDestinations(t *testing.T) {
 		})
 	}
 }
+
+func TestGenFileCopyTaskDotDotThroughSymlink(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "real", "inner"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "real", "c.txt"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("real", "inner"), filepath.Join(root, "link")); err != nil {
+		t.Skip(err)
+	}
+	t.Chdir(root)
+
+	// The kernel resolves link/.. to real, not to the current folder.
+	tasks := make(chan FileCopyTask, 10)
+	genFileCopyTask("link"+string(filepath.Separator)+"..", "/dest/", tasks, func(err error) { t.Error(err) })
+	close(tasks)
+	var got []string
+	for task := range tasks {
+		got = append(got, task.destinationUrlPath+filepath.Base(task.sourceLocation))
+	}
+	slices.Sort(got)
+	if want := []string{"/dest/c.txt", "/dest/inner"}; !slices.Equal(got, want) {
+		t.Errorf("copy link/.. creates %q, want %q", got, want)
+	}
+}
