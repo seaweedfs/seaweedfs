@@ -305,6 +305,36 @@ func TestMatchesOrigin(t *testing.T) {
 			want:           true,
 		},
 		{
+			name:           "wildcard port",
+			allowedOrigins: []string{"http://localhost:*"},
+			origin:         "http://localhost:3000",
+			want:           true,
+		},
+		{
+			name:           "wildcard inside host",
+			allowedOrigins: []string{"https://app-*.example.com"},
+			origin:         "https://app-1.example.com",
+			want:           true,
+		},
+		{
+			name:           "wildcard port other host",
+			allowedOrigins: []string{"http://localhost:*"},
+			origin:         "http://localhost.evil.com",
+			want:           false,
+		},
+		{
+			name:           "wildcard parts must not overlap",
+			allowedOrigins: []string{"http://ab*ba"},
+			origin:         "http://aba",
+			want:           false,
+		},
+		{
+			name:           "wildcard without scheme",
+			allowedOrigins: []string{"*.example.com"},
+			origin:         "http://api.example.com",
+			want:           false,
+		},
+		{
 			name:           "wildcard subdomain no match",
 			allowedOrigins: []string{"http://*.example.com"},
 			origin:         "http://example.com",

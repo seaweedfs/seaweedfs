@@ -346,16 +346,12 @@ func matchesOrigin(allowedOrigins []string, origin string) bool {
 
 // matchWildcard performs wildcard matching for origins
 func matchWildcard(pattern, text string) bool {
-	// Simple wildcard matching - only supports single * at the beginning
-	if strings.HasPrefix(pattern, "http://*") {
-		suffix := pattern[8:] // Remove "http://*"
-		return strings.HasPrefix(text, "http://") && strings.HasSuffix(text, suffix)
+	// Only supports a single *, anywhere after the scheme
+	if !strings.HasPrefix(pattern, "http://") && !strings.HasPrefix(pattern, "https://") {
+		return false
 	}
-	if strings.HasPrefix(pattern, "https://*") {
-		suffix := pattern[9:] // Remove "https://*"
-		return strings.HasPrefix(text, "https://") && strings.HasSuffix(text, suffix)
-	}
-	return false
+	prefix, suffix, found := strings.Cut(pattern, "*")
+	return found && len(text) >= len(prefix)+len(suffix) && strings.HasPrefix(text, prefix) && strings.HasSuffix(text, suffix)
 }
 
 // matchesHeader checks if a header is allowed
