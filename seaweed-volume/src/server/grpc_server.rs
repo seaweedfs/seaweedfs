@@ -1018,7 +1018,8 @@ impl VolumeGrpcService {
 }
 
 /// Keeps `vid` in `tier_moves_in_flight` for one tier move, including the
-/// transfer the handler spawns. Dropping releases the claim.
+/// transfer the handler spawns. Dropping releases the claim; the handlers drop
+/// it before sending the result, which can wait on a slow reader.
 struct TierMoveClaim {
     state: Arc<VolumeServerState>,
     vid: VolumeId,
@@ -5082,7 +5083,6 @@ impl VolumeServer for VolumeGrpcService {
         let dest_backend_name = req.destination_backend_name.clone();
 
         tokio::spawn(async move {
-            let _claim = claim;
             let result: Result<(), Status> = async {
                 // Nothing below is worth doing for a caller that has already
                 // gone: the upload would spend bandwidth and S3 storage on a
@@ -5239,6 +5239,7 @@ impl VolumeServer for VolumeGrpcService {
             }
             .await;
 
+            drop(claim);
             if let Err(e) = result {
                 // The error otherwise goes to a channel nobody is
                 // reading, leaving an abandoned tier move with no trace.
@@ -5331,7 +5332,6 @@ impl VolumeServer for VolumeGrpcService {
         let keep_remote = req.keep_remote_dat_file;
 
         tokio::spawn(async move {
-            let _claim = claim;
             let result: Result<(), Status> = async {
                 // Nothing below is worth doing for a caller that has already
                 // gone, and the download would overwrite a .dat path the volume
@@ -5573,6 +5573,7 @@ impl VolumeServer for VolumeGrpcService {
             }
             .await;
 
+            drop(claim);
             if let Err(e) = result {
                 // The error otherwise goes to a channel nobody is
                 // reading, leaving an abandoned tier move with no trace.
@@ -10659,6 +10660,8 @@ mod tests {
             "the message must keep its context: {err:?}"
         );
         assert!(!std::path::Path::new(&dat_path).exists());
+        let claims = service.state.tier_moves_in_flight.lock().unwrap().len();
+        assert_eq!(claims, 0, "the failed move still holds its claim");
 
         let _ = shutdown_tx.send(());
         let _ = missing_shutdown_tx.send(());
