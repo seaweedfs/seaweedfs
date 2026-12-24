@@ -6,9 +6,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // The rule of the kill-with-writes-in-flight row
@@ -154,6 +158,9 @@ type killRound struct {
 	open          string // the command outstanding at the signal: "write" or "flush"
 	openLeft      bool   // its request had wholly left (header and data sent) before the signal
 	errBefore     error  // a command failed before the signal
+	completion    error  // the volume answered a command with a failed completion
+	openLost      bool   // the outstanding write's answer was lost to a closed connection AFTER the signal
+	ambiguous     string // a command ended in a way that says nothing (a timeout, a malformed answer)
 	sentAfter     int    // requests that finished leaving after the signal
 	answeredAfter int    // answers that arrived after the signal (answered before the death, or not: ambiguous)
 	sigkill       bool   // the process's exit status says SIGKILL
@@ -168,6 +175,8 @@ type killRound struct {
 // read back; any other attempt is NOT JUDGED (why), never a pass.
 func killJudge(r killRound) (judged bool, why string, err error) {
 	switch {
+	case r.completion != nil:
+		return false, "", fmt.Errorf("the volume answered with a failed completion: %w", r.completion)
 	case r.errBefore != nil:
 		return false, "", fmt.Errorf("a guest command failed before the kill: %w", r.errBefore)
 	case !r.sigkill:
@@ -180,6 +189,10 @@ func killJudge(r killRound) (judged bool, why string, err error) {
 		return false, fmt.Sprintf("the command outstanding at the kill was %q, not a write", r.open), nil
 	case !r.openLeft:
 		return false, "the outstanding write had not wholly left before the kill", nil
+	case r.ambiguous != "":
+		return false, "a command ended ambiguously: " + r.ambiguous, nil
+	case !r.openLost:
+		return false, "the outstanding write did not end by a connection lost after the kill", nil
 	case r.sentAfter > 0:
 		return false, fmt.Sprintf("%d request(s) finished leaving after the kill", r.sentAfter), nil
 	case r.answeredAfter > 0:
@@ -188,6 +201,35 @@ func killJudge(r killRound) (judged bool, why string, err error) {
 		return false, "no answered, unflushed block was read back after the restart", nil
 	}
 	return true, "", nil
+}
+
+// The end of one command's answer, classified from the time it RETURNED
+// (taken before the writer relocks) and the signal's time:
+//   - "answered": success;
+//   - "completion": the volume answered with a failed status (completion
+//     says so): a failure of the row whatever the lock order;
+//   - "lost": the connection closed (EOF, reset, broken pipe, closed) and
+//     the answer returned after the signal: the kill's doing;
+//   - "before": any other end that returned before the signal: a failure;
+//   - "ambiguous": a timeout or a malformed answer after the signal.
+func killAnswerEnd(err error, completion bool, returned, signal time.Time, signaled bool) string {
+	switch {
+	case err == nil:
+		return "answered"
+	case completion:
+		return "completion"
+	case !signaled || !returned.After(signal):
+		return "before"
+	}
+	var ne net.Error
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed) {
+		if errors.As(err, &ne) && ne.Timeout() {
+			return "ambiguous"
+		}
+		return "lost"
+	}
+	return "ambiguous"
 }
 
 // killBlock is a block no other write repeats: every 512-byte sector
@@ -275,7 +317,7 @@ func TestKillCheckRule(t *testing.T) {
 // TestKillJudge is the red control of the kill's evidence: each attempt
 // listed here is NOT JUDGED or failed, never a pass.
 func TestKillJudge(t *testing.T) {
-	good := killRound{flushedAcks: 8, unflushedAcks: 2, open: "write", openLeft: true, sigkill: true, checked: 2}
+	good := killRound{flushedAcks: 8, unflushedAcks: 2, open: "write", openLeft: true, openLost: true, sigkill: true, checked: 2}
 	if ok, why, err := killJudge(good); !ok || err != nil {
 		t.Fatalf("a good kill: judged %t (%s, %v)", ok, why, err)
 	}
@@ -294,6 +336,9 @@ func TestKillJudge(t *testing.T) {
 		{"an answer after the kill", func(r *killRound) { r.answeredAfter = 1 }, false},
 		{"not killed by SIGKILL", func(r *killRound) { r.sigkill = false }, true},
 		{"no unflushed block read back", func(r *killRound) { r.checked = 0 }, false},
+		{"a failed completion", func(r *killRound) { r.completion = errors.New("status 0x6") }, true},
+		{"an ambiguous end", func(r *killRound) { r.ambiguous = "timeout" }, false},
+		{"the outstanding write not lost to the kill", func(r *killRound) { r.openLost = false }, false},
 	} {
 		r := good
 		c.mod(&r)
@@ -303,3 +348,42 @@ func TestKillJudge(t *testing.T) {
 		}
 	}
 }
+
+// TestKillAnswerEnd is the red control of the answer's end: a failed
+// completion that returned before the signal but waited on the writer's
+// lock until after it is still a failure; a lost connection counts only
+// when it returned after the signal; a timeout is not judged.
+func TestKillAnswerEnd(t *testing.T) {
+	sig := time.Unix(100, 0)
+	before, after := sig.Add(-time.Millisecond), sig.Add(time.Millisecond)
+	reset := fmt.Errorf("nvme Write response: %w", &net.OpError{Op: "read", Err: syscall.ECONNRESET})
+	timeout := fmt.Errorf("nvme Write response: %w", &net.OpError{Op: "read", Err: timeoutErr{}})
+	for _, c := range []struct {
+		name       string
+		err        error
+		completion bool
+		returned   time.Time
+		signaled   bool
+		want       string
+	}{
+		{"success", nil, false, after, true, "answered"},
+		{"a failed completion returned before the signal, waiting on the lock", errors.New("status 0x6"), true, before, true, "completion"},
+		{"a failed completion after the signal", errors.New("status 0x6"), true, after, true, "completion"},
+		{"EOF after the signal", fmt.Errorf("x: %w", io.EOF), false, after, true, "lost"},
+		{"a reset after the signal", reset, false, after, true, "lost"},
+		{"a reset returned before the signal, waiting on the lock", reset, false, before, true, "before"},
+		{"EOF with no signal", fmt.Errorf("x: %w", io.EOF), false, after, false, "before"},
+		{"a timeout after the signal", timeout, false, after, true, "ambiguous"},
+		{"a malformed answer after the signal", errors.New("nvme Write response: type 7"), false, after, true, "ambiguous"},
+	} {
+		if got := killAnswerEnd(c.err, c.completion, c.returned, sig, c.signaled); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+type timeoutErr struct{}
+
+func (timeoutErr) Error() string   { return "i/o timeout" }
+func (timeoutErr) Timeout() bool   { return true }
+func (timeoutErr) Temporary() bool { return true }

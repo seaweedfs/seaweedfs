@@ -72,6 +72,7 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 		var (
 			mu      sync.Mutex // the writer's state, the history and the signal
 			killing bool
+			sigAt   time.Time
 			r       killRound
 			cur     struct {
 				op   string
@@ -92,28 +93,46 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 			cur.op, cur.left = op, false
 			mu.Unlock()
 			err := submit()
+			ret := time.Now() // before the lock: a return that waits on it keeps its time
 			mu.Lock()
-			switch {
-			case err != nil && !killing:
-				r.errBefore = fmt.Errorf("%s request: %w", op, err)
-			case err != nil:
-			case killing:
+			if err != nil {
+				switch end := killAnswerEnd(err, false, ret, sigAt, killing); end {
+				case "lost": // a request cut off by the kill: it never wholly left
+				case "before":
+					r.errBefore = fmt.Errorf("%s request: %w", op, err)
+				default:
+					r.ambiguous = fmt.Sprintf("%s request: %v", op, err)
+				}
+				mu.Unlock()
+				return false
+			}
+			if killing {
 				r.sentAfter++
-			default:
+			} else {
 				cur.left = true
 			}
 			mu.Unlock()
-			if err != nil {
-				return false
-			}
 			err = answer()
+			ret = time.Now()
+			var se *nvmeStatusError
+			completion := errors.As(err, &se)
 			mu.Lock()
 			defer mu.Unlock()
-			switch {
-			case err != nil && !killing:
+			switch end := killAnswerEnd(err, completion, ret, sigAt, killing); end {
+			case "answered":
+			case "completion":
+				r.completion = fmt.Errorf("%s: %w", op, err)
+				return false
+			case "lost":
+				if op == "write" && cur.left && ret.After(sigAt) {
+					r.openLost = true
+				}
+				return false
+			case "before":
 				r.errBefore = fmt.Errorf("%s answer: %w", op, err)
 				return false
-			case err != nil:
+			default:
+				r.ambiguous = fmt.Sprintf("%s answer: %v", op, err)
 				return false
 			}
 			if killing {
@@ -158,7 +177,7 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 		<-ctx.Done()
 		cancel()
 		mu.Lock()
-		killing = true
+		killing, sigAt = true, time.Now()
 		r.unflushedAcks, r.open, r.openLeft = answeredOpen, cur.op, cur.left
 		serr := vol.proc.Signal(syscall.SIGKILL)
 		mu.Unlock()
@@ -214,8 +233,8 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 		} else {
 			verdict = "NOT JUDGED: " + why
 		}
-		t.Logf("attempt %d: %s. AT THE SIGNAL: %d writes of this round flushed and answered, %d answered not flushed, outstanding %q (wholly sent %t); after it: %d requests left, %d answers came; SIGKILL %t. After the restart %d of %d blocks compared equal: %d last answered and flushed, %d last answered and NOT flushed, %d last sent and not answered",
-			n, verdict, r.flushedAcks, r.unflushedAcks, r.open, r.openLeft, r.sentAfter, r.answeredAfter, r.sigkill, got.total(), len(h), got.flushed, got.answeredUnflushed, got.unanswered)
+		t.Logf("attempt %d: %s. AT THE SIGNAL: %d writes of this round flushed and answered, %d answered not flushed, outstanding %q (wholly sent %t, its answer lost to the kill %t); after it: %d requests left, %d answers came; SIGKILL %t. After the restart %d of %d blocks compared equal: %d last answered and flushed, %d last answered and NOT flushed, %d last sent and not answered",
+			n, verdict, r.flushedAcks, r.unflushedAcks, r.open, r.openLeft, r.openLost, r.sentAfter, r.answeredAfter, r.sigkill, got.total(), len(h), got.flushed, got.answeredUnflushed, got.unanswered)
 		h.settle(seen) // what the restarted process serves is what the next attempt builds on
 	}
 	if judged < want {
