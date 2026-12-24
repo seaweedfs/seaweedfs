@@ -92,12 +92,14 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	}
 
 	glog.V(1).Infof("mkdir: %v", request)
+	wfs.metaCache.BeginNewDirectory(entryFullPath)
 	var answerLost atomic.Bool
 	resp, err := wfs.streamCreateEntry(context.Background(), request, &answerLost)
 	// A directory this mkdir stored before its answer was lost may hold what
 	// others put in it since: S3 and the filer's HTTP API create children
 	// without touching its times. It is not taken for empty below.
 	ownLost := false
+	var madeTsNs int64
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
 		if stored, tsNs := wfs.ownExclusiveCreate(dirFullPath, newEntry); stored != nil {
 			glog.V(0).Infof("mkdir %s: %v, but the directory is this mkdir's own: its answer was lost", entryFullPath, err)
@@ -105,12 +107,14 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		}
 	}
 	if err != nil {
+		wfs.metaCache.AbortNewDirectory(entryFullPath)
 		glog.V(0).Infof("mkdir %s: %v", entryFullPath, err)
 	} else {
 		event := resp.GetMetadataEvent()
 		if event == nil {
 			event = metadataCreateEvent(string(dirFullPath), newEntry)
 		}
+		madeTsNs = event.TsNs
 		if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
 			glog.Warningf("mkdir %s: best-effort metadata apply failed: %v", entryFullPath, applyErr)
 			wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
@@ -142,12 +146,9 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 
 	inode = wfs.inodeToPath.Lookup(entryFullPath, newEntry.Attributes.Crtime, true, false, inode, true)
 
-	// The newly created directory is guaranteed to be empty, so mark it as
-	// cached immediately to avoid a needless filer round-trip on the first
-	// Lookup or ReadDir inside this directory.
-	if !ownLost {
-		wfs.inodeToPath.MarkChildrenCached(entryFullPath)
-	}
+	// A new directory is empty, so it is cached right away: the first Lookup
+	// or ReadDir inside it needs no filer round-trip.
+	wfs.metaCache.PublishNewDirectory(context.Background(), entryFullPath, madeTsNs, !ownLost)
 
 	wfs.outputPbEntry(out, inode, newEntry)
 

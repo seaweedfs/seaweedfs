@@ -636,6 +636,17 @@ func (i *InodeToPath) InvalidateChildrenCache(fullpath util.FullPath) {
 	}
 }
 
+// UncacheChildren drops a directory's cached listing as if it had never been
+// cached: a lookup does not rebuild it, which lists its parents as well.
+func (i *InodeToPath) UncacheChildren(fullpath util.FullPath) {
+	i.Lock()
+	defer i.Unlock()
+	delete(i.wasCachedDirs, fullpath)
+	if d := i.dirStateOf(fullpath); d != nil {
+		d.resetCacheState()
+	}
+}
+
 // AdjustSubdirCount adjusts the subdirectory count for a directory inode.
 // delta is typically +1 (mkdir) or -1 (rmdir).
 func (i *InodeToPath) AdjustSubdirCount(dirPath util.FullPath, delta int32) {

@@ -468,6 +468,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		}, wfs.onEntryInvalidation, nil)
 	wfs.metaCache.SetPinnedChildFn(wfs.isLocalOnlyEntry)
 	wfs.metaCache.SetDropListingFn(wfs.inodeToPath.InvalidateChildrenCache)
+	wfs.metaCache.SetUncacheFn(wfs.inodeToPath.UncacheChildren)
 	grace.OnInterrupt(func() {
 		// grace calls os.Exit(0) after all hooks, so WaitForAsyncFlush
 		// after server.Serve() would never execute.  Drain here first.
