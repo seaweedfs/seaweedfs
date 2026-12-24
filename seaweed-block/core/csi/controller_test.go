@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -726,6 +727,58 @@ func TestG15c_ControllerCreateVolume_RejectsMissingCapacity(t *testing.T) {
 	st, _ := status.FromError(err)
 	if st.Code() != codes.InvalidArgument {
 		t.Fatalf("code=%v want InvalidArgument", st.Code())
+	}
+}
+
+func TestControllerCreateVolume_CapacityInWholeBlocks(t *testing.T) {
+	for _, c := range []struct {
+		name            string
+		required, limit int64
+		want            int64
+		code            codes.Code
+	}{
+		{name: "1G", required: 1_000_000_000, want: 1_000_001_536},
+		{name: "one byte", required: 1, want: 4096},
+		{name: "exact", required: 1 << 30, limit: 1 << 30, want: 1 << 30},
+		{name: "rounded within limit", required: 4097, limit: 8192, want: 8192},
+		{name: "limit only", limit: 1_000_000_000, want: 999_997_440},
+		{name: "rounded past limit", required: 4097, limit: 8191, code: codes.OutOfRange},
+		{name: "required past limit", required: 8192, limit: 4096, code: codes.OutOfRange},
+		{name: "limit under one block", limit: 4095, code: codes.OutOfRange},
+		{name: "largest int64", required: math.MaxInt64, code: codes.OutOfRange},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			prov := &stubProvisioner{}
+			s := NewControllerServerWithProvisioner(&stubLookup{}, prov)
+			req := &csipb.CreateVolumeRequest{
+				Name:               "pvc-a",
+				CapacityRange:      &csipb.CapacityRange{RequiredBytes: c.required, LimitBytes: c.limit},
+				VolumeCapabilities: []*csipb.VolumeCapability{testVolumeCapability()},
+			}
+			resp, err := s.CreateVolume(context.Background(), req)
+			if status.Code(err) != c.code {
+				t.Fatalf("err=%v want code %v", err, c.code)
+			}
+			if c.code != codes.OK {
+				if len(prov.calls) != 0 {
+					t.Fatalf("provisioner called: %+v", prov.calls)
+				}
+				return
+			}
+			if got := resp.GetVolume().GetCapacityBytes(); got != c.want {
+				t.Fatalf("capacity=%d want %d", got, c.want)
+			}
+			again, err := s.CreateVolume(context.Background(), req)
+			if err != nil {
+				t.Fatalf("repeat: %v", err)
+			}
+			if got := again.GetVolume().GetCapacityBytes(); got != c.want {
+				t.Fatalf("repeat capacity=%d want %d", got, c.want)
+			}
+			if prov.calls[1].SizeBytes != prov.calls[0].SizeBytes {
+				t.Fatalf("repeat asked for %d, first for %d", prov.calls[1].SizeBytes, prov.calls[0].SizeBytes)
+			}
+		})
 	}
 }
 
