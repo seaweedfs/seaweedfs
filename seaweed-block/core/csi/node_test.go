@@ -103,16 +103,17 @@ func (m *mockISCSIUtil) IsLoggedIn(_ context.Context, iqn, portal string) (bool,
 func (m *mockISCSIUtil) RescanDevice(context.Context, string) error { return nil }
 
 type mockMountUtil struct {
-	formatAndMountErr error
-	bindMountErr      error
-	unmountErr        error
-	isMountedErr      error
-	mounted           map[string]bool
-	deviceMounts      map[string][]string // device -> where it is already mounted
-	deviceMountsErr   error
-	mountedTargets    map[string][2]string // mount target -> {transport, IQN or NQN}
-	mountedTargetErr  error
-	calls             []string
+	formatAndMountHook func(ctx context.Context) // runs first in FormatAndMount (a slow check)
+	formatAndMountErr  error
+	bindMountErr       error
+	unmountErr         error
+	isMountedErr       error
+	mounted            map[string]bool
+	deviceMounts       map[string][]string // device -> where it is already mounted
+	deviceMountsErr    error
+	mountedTargets     map[string][2]string // mount target -> {transport, IQN or NQN}
+	mountedTargetErr   error
+	calls              []string
 }
 
 type mockNVMeUtil struct {
@@ -279,7 +280,10 @@ func newMockMountUtil() *mockMountUtil {
 	return &mockMountUtil{mounted: map[string]bool{}}
 }
 
-func (m *mockMountUtil) FormatAndMount(_ context.Context, device, target, fsType string) error {
+func (m *mockMountUtil) FormatAndMount(ctx context.Context, device, target, fsType string) error {
+	if h := m.formatAndMountHook; h != nil {
+		h(ctx)
+	}
 	m.calls = append(m.calls, "formatandmount:"+device+":"+target+":"+fsType)
 	if m.formatAndMountErr != nil {
 		return m.formatAndMountErr

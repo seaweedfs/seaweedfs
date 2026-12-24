@@ -797,16 +797,26 @@ func nvmeNamespaceDevices(sysRoot, nqn string) ([]string, error) {
 type realMountUtil struct{}
 
 func (r *realMountUtil) FormatAndMount(ctx context.Context, device, target, fsType string) error {
-	formatted, err := r.isFormatted(ctx, device)
+	existing, blank, err := detectFilesystem(ctx, device)
 	if err != nil {
 		return err
 	}
-	if !formatted {
+	switch {
+	case blank:
 		cmd := exec.CommandContext(ctx, "mkfs."+fsType, device)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("mkfs.%s: %s: %w", fsType, string(out), err)
 		}
+	case existing != fsType:
+		return fmt.Errorf("%s holds a %s filesystem, not the requested %s: not mounted", device, existing, fsType)
+	default:
+		if err := r.checkExistingFilesystem(ctx, device, fsType); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("mount of %s not started: the request ended: %w", device, err)
 	}
 	cmd := exec.CommandContext(ctx, "mount", "-t", fsType, device, target)
 	out, err := cmd.CombinedOutput()
@@ -814,6 +824,54 @@ func (r *realMountUtil) FormatAndMount(ctx context.Context, device, target, fsTy
 		return fmt.Errorf("mount: %s: %w", string(out), err)
 	}
 	return nil
+}
+
+// fsck exit statuses that allow the mount: 0 (no errors) and 1 (errors
+// corrected). 2 (a reboot is advised), any combination with it, and 4 or more
+// (errors left uncorrected) refuse it.
+const fsckErrorsCorrected = 1
+
+// checkExistingFilesystem preens an existing ext2/3/4 filesystem before it is
+// mounted (fsck.<type> -p <device>). It first requires positive evidence
+// that the device is mounted nowhere: a repair must never modify a mounted
+// filesystem, and a lookup that fails refuses. Only exit 0 or 1 mounts; any
+// other status, or a checker that cannot run (stricter than Kubernetes
+// SafeFormatAndMount, which warns and mounts), refuses. Other types mount
+// unchecked: XFS replays its log at mount, and xfs_repair is never run.
+func (r *realMountUtil) checkExistingFilesystem(ctx context.Context, device, fsType string) error {
+	switch fsType {
+	case "ext2", "ext3", "ext4":
+	default:
+		return nil
+	}
+	points, err := deviceMountPointsForCheck(ctx, r, device)
+	if err != nil {
+		return fmt.Errorf("find where %s is mounted before checking it: %w (not checked, not mounted)", device, err)
+	}
+	if len(points) > 0 {
+		return fmt.Errorf("%s is mounted at %s: not checked, not mounted", device, strings.Join(points, ", "))
+	}
+	// The preen is a repair: it is started only on a live request and, once
+	// started, waited for to its own exit, never killed by the request's
+	// deadline (kubelet's stage deadline is 2 min; Kubernetes mount-utils
+	// runs fsck without a context too). The stage holds the volume's lock
+	// meanwhile, so a retried stage or an unstage of the volume waits.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("check of %s not started: the request ended: %w (not mounted)", device, err)
+	}
+	cmd := exec.Command("fsck."+fsType, "-p", device)
+	out, err := cmd.CombinedOutput()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("check of %s finished after the request ended (%v): %w (not mounted; the next stage checks again)", device, err, ctxErr)
+	}
+	if err == nil {
+		return nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == fsckErrorsCorrected {
+		return nil
+	}
+	return fmt.Errorf("fsck.%s -p %s before mount: %s: %w (not mounted)", fsType, device, strings.TrimSpace(string(out)), err)
 }
 
 func (r *realMountUtil) BindMount(ctx context.Context, source, target string, readOnly bool) error {
@@ -848,16 +906,33 @@ func (r *realMountUtil) IsMounted(ctx context.Context, target string) (bool, err
 	return mountedAt("/proc/self/mountinfo", target)
 }
 
-func (r *realMountUtil) isFormatted(ctx context.Context, device string) (bool, error) {
-	cmd := exec.CommandContext(ctx, "blkid", "-p", device)
-	out, err := cmd.CombinedOutput()
+// detectFilesystem reads the device's signature exactly (blkid -p -o
+// export). A device with no signature at all (blkid exit 2) is blank. A
+// filesystem returns its TYPE. A partition table, a signature without a
+// filesystem type, or anything blkid cannot settle is an error: never blank,
+// so it is never formatted, and never a filesystem to check.
+func detectFilesystem(ctx context.Context, device string) (fsType string, blank bool, err error) {
+	cmd := exec.CommandContext(ctx, "blkid", "-p", "-o", "export", device)
+	out, err := cmd.Output()
 	if err != nil {
 		if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 2 {
-			return false, nil
+			return "", true, nil
 		}
-		return false, fmt.Errorf("blkid: %s: %w", string(out), err)
+		return "", false, fmt.Errorf("blkid -p %s: %w (not mounted)", device, err)
 	}
-	return strings.Contains(string(out), "TYPE="), nil
+	keys := map[string]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+			keys[k] = v
+		}
+	}
+	switch {
+	case keys["PTTYPE"] != "":
+		return "", false, fmt.Errorf("%s holds a %s partition table, not a filesystem: not mounted", device, keys["PTTYPE"])
+	case keys["TYPE"] == "":
+		return "", false, fmt.Errorf("%s has a signature without a filesystem type (%s): not mounted", device, strings.TrimSpace(string(out)))
+	}
+	return keys["TYPE"], false, nil
 }
 
 // mountedAt reports whether target is a mount point per the mountinfo file:
@@ -953,4 +1028,10 @@ func deviceMountPoints(sysBlock, name, mountinfo string) ([]string, error) {
 		}
 	}
 	return points, nil
+}
+
+// deviceMountPointsForCheck is the mount-point lookup used before a repair;
+// tests replace it.
+var deviceMountPointsForCheck = func(ctx context.Context, r *realMountUtil, device string) ([]string, error) {
+	return r.DeviceMountPoints(ctx, device)
 }
