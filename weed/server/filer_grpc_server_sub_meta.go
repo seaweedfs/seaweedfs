@@ -1627,10 +1627,6 @@ func (fs *FilerServer) maybeSendIdleHeartbeat(req *filer_pb.SubscribeMetadataReq
 		return lastHeartbeatNs
 	}
 	isLocalStream := fs.filer != nil && logBuffer == fs.filer.LocalMetaLogBuffer
-	if !isLocalStream && fs.filer != nil && fs.filer.MetaAggregator != nil && fs.filer.MetaAggregator.FirstWaitingEventTsNs() != 0 {
-		// the same, only that the data is not in the buffer yet
-		return lastHeartbeatNs
-	}
 	interval := idleHeartbeatInterval
 	if isLocalStream && fs.filer.MetaAggregator != nil && fs.filer.MetaAggregator.HasRemotePeers() {
 		interval = peerDeliveryClaimInterval
@@ -1654,6 +1650,11 @@ func (fs *FilerServer) maybeSendIdleHeartbeat(req *filer_pb.SubscribeMetadataReq
 		if logBuffer.LastTsNs.Load() > floorTsNs {
 			return lastHeartbeatNs
 		}
+	} else if fs.filer != nil && fs.filer.MetaAggregator != nil &&
+		(fs.filer.MetaAggregator.FirstWaitingEventTsNs() != 0 || logBuffer.LastTsNs.Load() > floorTsNs) {
+		// An event on its way to the subscriber still waits, or was appended
+		// since the check above. In this order none slips through between them.
+		return lastHeartbeatNs
 	}
 	if err := sender.Send(heartbeat); err != nil {
 		glog.V(0).Infof("=> idle heartbeat to %s: %v", req.ClientName, err)

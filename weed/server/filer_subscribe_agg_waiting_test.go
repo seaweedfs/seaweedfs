@@ -107,3 +107,31 @@ func TestNoIdleHeartbeatWhileAnEventWaits(t *testing.T) {
 	reportPeers(ma, at)
 	expectHeartbeats(1, "after the event")
 }
+
+// The same while the event moves from the waiting ones to the log.
+func TestNoIdleHeartbeatWhileAnEventIsAppended(t *testing.T) {
+	h := newSubscribeHarness(t)
+	ma := h.startAggregator()
+	start := time.Now().UnixNano()
+	for i := range int64(2000) {
+		at := start + i
+		h.deliverFrom(testPeerAddress, at)
+		appended := make(chan struct{})
+		go func() {
+			reportPeers(ma, at)
+			close(appended)
+		}()
+		s := &collectingStream{}
+		for waiting := true; waiting; {
+			select {
+			case <-appended:
+				waiting = false
+			default:
+			}
+			h.fs.maybeSendIdleHeartbeat(&filer_pb.SubscribeMetadataRequest{ClientSupportsIdleHeartbeat: true}, s, ma.MetaLogBuffer, at-1, at-1, 0)
+		}
+		if len(s.messages) != 0 {
+			t.Fatalf("a heartbeat although the subscriber has not got event %d", i)
+		}
+	}
+}
