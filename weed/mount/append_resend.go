@@ -31,17 +31,39 @@ const appendResendAttempts = 8
 
 var appendResendPause = 100 * time.Millisecond // doubles up to 20 times this
 
+// keptAppend is a record a flush kept with its outcome unknown: the base it was
+// first sent over, its first chunk, and the error of its last send.
+type keptAppend struct {
+	base  *filer_pb.Entry
+	first string
+	err   error
+}
+
 // appendResending sends request until its outcome is known. kept is true when
 // err says it is not, and the handle is to keep the record for a later flush.
 // After an attempt whose outcome is unknown, the next goes out only once a look
-// at the entry finds the record missing and the base still there.
-func (wfs *WFS) appendResending(ctx context.Context, path util.FullPath, base *filer_pb.Entry, request *filer_pb.AppendToEntryRequest, commit *commitBudget) (resp *filer_pb.AppendToEntryResponse, kept bool, err error) {
+// at the entry finds the record missing and the base still there. A record
+// kept by an earlier flush waits for that look first, against the base it was
+// first sent over: a peer's rewrite since may have moved the handle's base.
+func (wfs *WFS) appendResending(ctx context.Context, fh *FileHandle, path util.FullPath, base *filer_pb.Entry, request *filer_pb.AppendToEntryRequest, commit *commitBudget) (resp *filer_pb.AppendToEntryResponse, kept bool, err error) {
+	first := filer_pb.FileIdOf(request.Chunks[0])
+	sendable := true
+	if k := fh.appendKept; k != nil && k.first == first {
+		base, err, sendable = k.base, k.err, false
+	}
+	fh.appendKept = nil
+	cause := err
+	defer func() {
+		if kept {
+			fh.appendKept = &keptAppend{base: base, first: first, err: cause}
+		}
+	}()
 	send := func() {
 		callCtx, end := commit.begin(ctx)
 		defer end()
 		resp, err = wfs.appendToEntryOnce(callCtx, proto.Clone(request).(*filer_pb.AppendToEntryRequest))
+		cause = err
 	}
-	sendable := true
 	pause := appendResendPause
 	for attempt := 1; ; attempt++ {
 		sent := sendable
@@ -96,6 +118,9 @@ func (wfs *WFS) appendResending(ctx context.Context, path util.FullPath, base *f
 		}
 		if attempt == appendResendAttempts || commit.spent() || ctx.Err() != nil {
 			return nil, true, fmt.Errorf("no answer after %d attempts: %w", attempt, err)
+		}
+		if !sent && sendable {
+			continue
 		}
 		glog.V(0).Infof("append %s: trying again after %v: %v", path, pause, err)
 		time.Sleep(pause)

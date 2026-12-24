@@ -795,7 +795,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
 			"nameTaken": "crosses", "linkRefresh": "crosses", "followedRename": "dropped", "takenName": "dropped", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
-			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "writeAfterTsNs": "rebuilt",
+			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "writeAfterTsNs": "rebuilt",
 		},
 		"InodeToPath": {
 			"RWMutex": "rebuilt", "nextInodeId": "unused", "forgotten": "crosses", "forgottenInodes": "crosses",

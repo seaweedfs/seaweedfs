@@ -256,7 +256,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	// entry without an inode is checked for existence only.
 	request := &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name, Chunks: tail,
 		MustExist: true, ExpectedInode: base.GetAttributes().GetInode()}
-	resp, kept, err := wfs.appendResending(ctx, path, base, request, commit)
+	resp, kept, err := wfs.appendResending(ctx, fh, path, base, request, commit)
 	if kept {
 		glog.Errorf("append %s fh %d through the filer, kept for the next flush: %v", path, fh.fh, err)
 		return true, &appendRefusedError{err: err}

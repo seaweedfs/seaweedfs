@@ -48,6 +48,9 @@ type FileHandle struct {
 	// appendUnsettled: an append went out and the entry after it could not be
 	// read; until one is adopted, no flush appends the handle's chunks again.
 	appendUnsettled bool
+	// appendKept: the record a failed flush kept with its outcome unknown,
+	// which the next append flush sends only after a look at the entry.
+	appendKept *keptAppend
 	// pendingAttrs: the attribute changes (fuse.FATTR_MODE, _UID, _GID,
 	// _MTIME, and pendingXattr) made while the handle was dirty, which its
 	// flush still publishes. An append flush publishes them after the append.

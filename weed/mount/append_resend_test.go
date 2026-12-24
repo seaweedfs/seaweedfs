@@ -186,6 +186,15 @@ func TestAppendIsNotSentAgainWithoutALookAtTheEntry(t *testing.T) {
 	if !fh.dirtyMetadata {
 		t.Fatal("the handle gave the record up")
 	}
+	// The next flush reads the entry, merged since the record was first sent.
+	fake.dropAppendReply = false
+	fake.failLookups.Store(false)
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("the next fsync = %v, want EIO: the outcome cannot be told", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1: the kept record was sent over the merge", got)
+	}
 }
 
 // The base cannot be told to be in the file, as when a manifest of it cannot
