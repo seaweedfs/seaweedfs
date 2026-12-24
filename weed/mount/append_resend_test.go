@@ -87,7 +87,7 @@ func TestAppendWithoutAnAnswerIsKeptForTheNextFlush(t *testing.T) {
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("fsync = %v, want EIO", got)
 	}
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle gave the record up")
 	}
 	fake.dropAppendReply = false
@@ -158,7 +158,7 @@ func TestAppendIsNotSentAgainOverAPeersRewrite(t *testing.T) {
 	if got := fake.appends.Load(); got != 1 {
 		t.Fatalf("AppendToEntry calls = %d, want 1: a resend would place the record twice", got)
 	}
-	if fh.dirtyMetadata {
+	if fh.dirtyMetadata.Load() {
 		t.Fatal("the handle kept the record, its next flush would send it")
 	}
 	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
@@ -192,7 +192,7 @@ func TestAppendIsNotSentAgainWithoutALookAtTheEntry(t *testing.T) {
 	if got := fake.appends.Load(); got != 1 {
 		t.Fatalf("AppendToEntry calls = %d, want 1: a resend would place the record twice", got)
 	}
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle gave the record up")
 	}
 	// The next flush reads the entry, merged since the record was first sent.
@@ -222,7 +222,7 @@ func TestAppendIsKeptWhileItsBaseCannotBeChecked(t *testing.T) {
 	if got := fake.appends.Load(); got != 1 {
 		t.Fatalf("AppendToEntry calls = %d, want 1", got)
 	}
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle gave the record up")
 	}
 }
