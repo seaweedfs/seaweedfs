@@ -115,10 +115,11 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	includeLastFile := req.InclusiveStartFrom
 	snapshotTsNs := req.SnapshotTsNs
 	listCtx := filer.WithReplicaRead(stream.Context())
-	if fs.filer.ReadsReplicas(listCtx, util.FullPath(req.Directory)+"/") {
-		// a replica may lag, so the listing is complete through no known time
-		snapshotTsNs = 0
-	} else if snapshotTsNs == 0 {
+	if snapshotTsNs != 0 {
+		// a later page of a listing a filer gave a position: it must hold here too
+		listCtx = filer.WithPrimaryRead(listCtx)
+	} else if !fs.filer.ReadsReplicas(listCtx, util.FullPath(req.Directory)+"/") {
+		// a listing off a replica, which may lag, gets no position
 		snapshotTsNs = fs.listSnapshotTsNs(time.Now().UnixNano())
 	}
 	sentSnapshot := false

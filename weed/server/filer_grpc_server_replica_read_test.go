@@ -19,6 +19,13 @@ type replicaRenameTestStore struct {
 	replicas bool
 	// answers, when set, has the store say where it read: on a replica or not.
 	answers *bool
+	// listedOnReplica is whether the last listing was allowed to read a replica.
+	listedOnReplica bool
+}
+
+func (s *replicaRenameTestStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (string, error) {
+	s.listedOnReplica = filer.IsReplicaRead(ctx)
+	return s.renameTestStore.ListDirectoryPrefixedEntries(ctx, dirPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
 }
 
 func (s *replicaRenameTestStore) FindEntry(ctx context.Context, path util.FullPath) (*filer.Entry, error) {
@@ -98,6 +105,33 @@ func TestLookupOnThePrimaryClaimsItsLogPosition(t *testing.T) {
 		}
 		if claimed := lookup.LogTsNs != 0; claimed == onReplica {
 			t.Errorf("read on a replica %v: the lookup claims position %d", onReplica, lookup.LogTsNs)
+		}
+	}
+}
+
+// A later page of a listing asks for the position a filer gave its first page.
+// The page is read from the primary, so that the position holds for it too.
+func TestListingPageAtAPositionReadsThePrimary(t *testing.T) {
+	store := &replicaRenameTestStore{renameTestStore: newRenameTestStore(), replicas: true}
+	if err := store.InsertEntry(t.Context(), newFileEntry("/dir/f", 1)); err != nil {
+		t.Fatal(err)
+	}
+	f := newRenameTestFiler(t, store)
+	f.LocalMetaLogBuffer = log_buffer.NewLogBuffer("local", time.Minute, nil, nil, nil)
+	fs := &FilerServer{filer: f, option: &FilerOption{DirListingLimit: 10}, entryLockTable: util.NewLockTable[util.FullPath]()}
+	for _, position := range []int64{0, 42} {
+		stream := &listStream{}
+		if err := fs.ListEntries(&filer_pb.ListEntriesRequest{Directory: "/dir", SnapshotTsNs: position}, stream); err != nil {
+			t.Fatal(err)
+		}
+		if len(stream.sent) == 0 {
+			t.Fatalf("position %d: listed nothing", position)
+		}
+		if store.listedOnReplica != (position == 0) {
+			t.Errorf("position %d: read a replica %v", position, store.listedOnReplica)
+		}
+		if got := stream.sent[0].SnapshotTsNs; got != position {
+			t.Errorf("position %d: the page claims %d", position, got)
 		}
 	}
 }
