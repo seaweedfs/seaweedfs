@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -175,6 +176,12 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 	}
 	entryFullPath := dirFullPath.Child(name)
 
+	// A save of the directory's times that is under way ends first: the filer
+	// it went to may be another than the one that takes the delete, and would
+	// then store the removed directory again. A later save finds it removed.
+	// The entry is checked after the wait.
+	unlock := sync.OnceFunc(wfs.lockMetadataPublication(entryFullPath))
+	defer unlock()
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
 	targetEntry, _, targetCode := wfs.maybeLoadEntry(ctx, entryFullPath)
@@ -248,6 +255,7 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 			wfs.rememberRemovedDir(inode, targetEntry)
 		}
 	})
+	unlock()
 	wfs.inodeToPath.TouchDirectory(dirFullPath)
 	wfs.touchDirMtimeCtimeBest(dirFullPath)
 	wfs.inodeToPath.AdjustSubdirCount(dirFullPath, -1)
