@@ -512,14 +512,20 @@ func rootRefs(ctx context.Context, r *layout.Reader, rn layout.RootName) ([]layo
 
 // listObjects lists the volume's pool, segment, root and immutable list entries.
 func (c *BCatalog) listObjects(ctx context.Context, v VolumeRef) ([]string, error) {
+	return c.listObjectsPaged(ctx, v, nil)
+}
+
+// listObjectsPaged is listObjects; page, when set, is called after each
+// listing page is read.
+func (c *BCatalog) listObjectsPaged(ctx context.Context, v VolumeRef, page func()) ([]string, error) {
 	dir := path.Join(c.base, v.Dir())
 	var out []string
-	buckets, err := c.listAll(ctx, path.Join(dir, layout.PoolDir))
+	buckets, err := c.listAllPaged(ctx, path.Join(dir, layout.PoolDir), page)
 	if err != nil {
 		return nil, err
 	}
 	for _, b := range buckets {
-		names, err := c.listAll(ctx, path.Join(dir, layout.PoolDir, b))
+		names, err := c.listAllPaged(ctx, path.Join(dir, layout.PoolDir, b), page)
 		if err != nil {
 			return nil, err
 		}
@@ -528,7 +534,7 @@ func (c *BCatalog) listObjects(ctx context.Context, v VolumeRef) ([]string, erro
 		}
 	}
 	for _, sub := range []string{layout.SegDir, layout.RootDir, layout.ListDir} {
-		names, err := c.listAll(ctx, path.Join(dir, sub))
+		names, err := c.listAllPaged(ctx, path.Join(dir, sub), page)
 		if err != nil {
 			return nil, err
 		}
@@ -540,12 +546,19 @@ func (c *BCatalog) listObjects(ctx context.Context, v VolumeRef) ([]string, erro
 }
 
 func (c *BCatalog) listAll(ctx context.Context, dir string) ([]string, error) {
+	return c.listAllPaged(ctx, dir, nil)
+}
+
+func (c *BCatalog) listAllPaged(ctx context.Context, dir string, page func()) ([]string, error) {
 	var out []string
 	after := ""
 	for {
 		es, err := c.f.ListEntries(ctx, dir, "", after, 1000)
 		if err != nil {
 			return nil, err
+		}
+		if page != nil {
+			page()
 		}
 		for _, e := range es {
 			out = append(out, e.Name)

@@ -75,7 +75,10 @@ func (c *BCatalog) CleanNamed(ctx context.Context, v VolumeRef) (NamedCleanResul
 
 // CleanNamedOn is CleanNamed on a record ALREADY READ AND DECIDED: the
 // holder's maintenance pass reads its record once (HeldRecord) and hands it
-// here; nothing reads the record again.
+// here; nothing reads the record again. Under a maintenance pass it reports
+// each completed step of its finite work, in the sweep phase, at strictly
+// rising positions: stage 1 each root or segment read, stage 2 each listing
+// page, stage 3 each delete done. A request that fails reports nothing.
 func (c *BCatalog) CleanNamedOn(ctx context.Context, v VolumeRef, r layout.Head) (NamedCleanResult, error) {
 	if !v.named {
 		return NamedCleanResult{}, ErrCleanNotNamed
@@ -99,6 +102,8 @@ func (c *BCatalog) CleanNamedOn(ctx context.Context, v VolumeRef, r layout.Head)
 		}
 		open = g
 	}
+	ctx = layout.WithMaintenancePhase(ctx, layout.MaintenanceSweep)
+	var reads, pages uint64
 	named := map[string]bool{} // every pool, segment and root name a root of R names
 	for _, rn := range layout.HeadRoots(r) {
 		named[path.Join(layout.RootDir, rn.String())] = true
@@ -106,12 +111,16 @@ func (c *BCatalog) CleanNamedOn(ctx context.Context, v VolumeRef, r layout.Head)
 		if err != nil {
 			return res, fmt.Errorf("%w: root %s: %w", ErrCleanUnreadable, rn, err)
 		}
+		reads++
+		layout.ReportMaintenanceStep(ctx, 1, reads)
 		for sh, sn := range img.Root().Segments {
 			named[sn.Path()] = true
 			seg, _, err := img.Segment(ctx, sh)
 			if err != nil {
 				return res, fmt.Errorf("%w: segment %s: %w", ErrCleanUnreadable, sn, err)
 			}
+			reads++
+			layout.ReportMaintenanceStep(ctx, 1, reads)
 			for _, ref := range seg.Chunks {
 				if ref.OwnerID == v.ID {
 					named[ref.Chunk.Path()] = true
@@ -122,7 +131,7 @@ func (c *BCatalog) CleanNamedOn(ctx context.Context, v VolumeRef, r layout.Head)
 	if h := cleanNamedAfterReadHook; h != nil {
 		h()
 	}
-	listed, err := c.listObjects(ctx, v)
+	listed, err := c.listObjectsPaged(ctx, v, func() { pages++; layout.ReportMaintenanceStep(ctx, 2, pages) })
 	if err != nil {
 		return res, err
 	}
@@ -139,12 +148,13 @@ func (c *BCatalog) CleanNamedOn(ctx context.Context, v VolumeRef, r layout.Head)
 		}
 	}
 	base := path.Join(c.base, v.Dir())
-	for _, rel := range garbage {
+	for i, rel := range garbage {
 		dir, name := path.Split(rel)
 		if err := s.f.DeleteEntry(ctx, path.Join(base, dir), name, nil); err != nil && !errors.Is(err, ErrNotFound) {
 			return res, err
 		}
 		res.Deleted = append(res.Deleted, rel)
+		layout.ReportMaintenanceStep(ctx, 3, uint64(i+1))
 	}
 	return res, nil
 }
