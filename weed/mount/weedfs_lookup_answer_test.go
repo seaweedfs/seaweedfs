@@ -250,8 +250,12 @@ func TestOpenDoesNotTakeAnOldAnswer(t *testing.T) {
 		k.wfs.lookupAnswers.slot(k.inode).Load().at = lookupAnswerNow()
 		in := &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: k.inode}, Flags: syscall.O_RDONLY}
 		in.Uid, in.Gid = 3000, 30
+		before := k.lookups()
 		if status := k.wfs.Open(nil, in, &fuse.OpenOut{}); status != fuse.EACCES {
 			t.Errorf("open: %v, want %v", status, fuse.EACCES)
+		}
+		if got := k.lookups() - before; got != 0 {
+			t.Errorf("the open asked the filer %d times, want 0", got)
 		}
 		k.wfs.ReleaseHandle(other)
 	})
