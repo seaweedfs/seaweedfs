@@ -38,6 +38,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/net/http/httpguts"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	weed_iam "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
@@ -1070,6 +1072,8 @@ func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
 	for name := range headers {
 		if _, sent := r.Header[name]; sent {
 			delete(headers, name)
+		} else if !httpguts.ValidHeaderFieldName(name) {
+			return s3err.ErrInvalidRequest
 		}
 	}
 	if !validHeaderValues(headers) {
