@@ -394,7 +394,10 @@ func (mc *MetaCache) PublishNewDirectory(ctx context.Context, dirPath util.FullP
 	// The versions an earlier directory's listing left are not of its entries.
 	delete(mc.dirVersionFloors, dirPath)
 	delete(mc.dirSections, dirPath)
-	mc.deleteChildVersionRecordsLocked(ctx, dirPath)
+	if !mc.deleteChildVersionRecordsLocked(ctx, dirPath) {
+		mc.uncacheLocked(dirPath)
+		return
+	}
 	mc.markCachedFn(dirPath)
 	mc.madeDirs[dirPath] = madeDirectory{inode, tsNs}
 }
@@ -1349,21 +1352,25 @@ func (mc *MetaCache) restoreTombstonesLocked(ctx context.Context, dirPath util.F
 // deleteChildVersionRecordsLocked drops a directory's direct-child version
 // records when it is evicted. An uncached directory reads through to the filer
 // and gates its own inserts, so its records fence nothing — keeping them only
-// grows the store. A rebuild re-derives the floor and tombstones.
-func (mc *MetaCache) deleteChildVersionRecordsLocked(ctx context.Context, dirPath util.FullPath) {
+// grows the store. A rebuild re-derives the floor and tombstones. It reports
+// whether every record went.
+func (mc *MetaCache) deleteChildVersionRecordsLocked(ctx context.Context, dirPath util.FullPath) bool {
 	var keys [][]byte
 	if err := mc.leveldbStore.VisitKvPrefix(ctx, entryVersionChildPrefix(dirPath), func(key, value []byte) error {
 		keys = append(keys, key)
 		return nil
 	}); err != nil {
 		glog.V(1).Infof("collect version records %s: %v", dirPath, err)
-		return
+		return false
 	}
+	deleted := true
 	for _, key := range keys {
 		if err := mc.localStore.KvDelete(ctx, key); err != nil {
 			glog.V(1).Infof("delete version record %s: %v", string(key), err)
+			deleted = false
 		}
 	}
+	return deleted
 }
 
 func (mc *MetaCache) DeleteEntry(ctx context.Context, fp util.FullPath) (err error) {
