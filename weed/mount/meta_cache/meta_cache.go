@@ -415,13 +415,15 @@ func (mc *MetaCache) noteEntryOfNewDirectoryLocked(dirPath util.FullPath, tsNs i
 // it is not cached, does not tell whether the event is late and the directory
 // there a new one. One this mount made is told by its number, and stays. Else,
 // if the event is not newer than the cached listing, which a filer whose clock
-// is behind sends too, the listing is dropped: the next one asks the filer.
+// is behind sends too, or the listing has no stamp, the listing is dropped: the
+// next one asks the filer.
 func (mc *MetaCache) dropDirectoryLocked(ctx context.Context, dirPath util.FullPath, old *filer_pb.Entry, tsNs int64) {
 	made := mc.madeDirs[dirPath]
 	if inode := old.GetAttributes().GetInode(); made.inode != 0 && inode != 0 && inode != made.inode {
 		return
 	}
-	unsure := tsNs != 0 && tsNs <= max(made.tsNs, mc.dirVersionFloors[dirPath])
+	listedTsNs := max(made.tsNs, mc.dirVersionFloors[dirPath])
+	unsure := listedTsNs == 0 || tsNs != 0 && tsNs <= listedTsNs
 	delete(mc.dirVersionFloors, dirPath)
 	delete(mc.madeDirs, dirPath)
 	delete(mc.dirSections, dirPath)

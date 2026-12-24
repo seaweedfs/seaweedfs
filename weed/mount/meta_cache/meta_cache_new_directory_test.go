@@ -63,14 +63,17 @@ func TestNewDirectoryStaysCached(t *testing.T) {
 func TestRemovalOfADirectoryOfTheName(t *testing.T) {
 	ctx, dir := context.Background(), util.FullPath("/dir")
 	made := func(mc *MetaCache) { mc.PublishNewDirectory(ctx, dir, 7, 1000, true) }
-	listed := func(mc *MetaCache) {
-		if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
-			t.Fatal(err)
-		}
-		if err := mc.CompleteDirectoryBuild(ctx, dir, 1000, nil); err != nil {
-			t.Fatal(err)
+	listedAt := func(snapshotTsNs int64) func(*MetaCache) {
+		return func(mc *MetaCache) {
+			if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := mc.CompleteDirectoryBuild(ctx, dir, snapshotTsNs, nil); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
+	listed := listedAt(1000)
 	for _, tt := range []struct {
 		name   string
 		have   func(*MetaCache)
@@ -87,6 +90,7 @@ func TestRemovalOfADirectoryOfTheName(t *testing.T) {
 		{"one without a number, after the mkdir", made, 0, 2000, false, true},
 		{"before the listing", listed, 6, 500, false, false},
 		{"after the listing", listed, 6, 2000, false, true},
+		{"a listing without a stamp", listedAt(0), 6, 500, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{})
