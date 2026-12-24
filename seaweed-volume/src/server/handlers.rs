@@ -1195,8 +1195,6 @@ struct ProxyRequestInfo {
     original_headers: HeaderMap,
     original_query: String,
     path: String,
-    vid_str: String,
-    fid_str: String,
 }
 
 fn build_proxy_request_info(
@@ -1205,17 +1203,13 @@ fn build_proxy_request_info(
     query_string: &str,
     method: &Method,
 ) -> Option<ProxyRequestInfo> {
-    // Go redirects to "vid,fid" built from parseURLPath, so the extension must
-    // already be off the fid here (volume_server_handlers_read.go:128-137).
-    let parsed = parse_needle_path(path)?;
+    parse_needle_path(path)?;
 
     Some(ProxyRequestInfo {
         method: method.clone(),
         original_headers: headers.clone(),
         original_query: query_string.to_string(),
         path: path.to_string(),
-        vid_str: parsed.vid.to_string(),
-        fid_str: parsed.fid.to_string(),
     })
 }
 
@@ -1303,30 +1297,34 @@ fn hop_by_hop_names(headers: &HeaderMap, extra: &[&str]) -> std::collections::Ha
     names
 }
 
+/// The client's query marked proxied=true. Go's query.Set replaces any proxied
+/// params the client sent, so a stale proxied=false cannot outrank the marker
+/// this hop adds.
+fn proxied_query(original_query: &str) -> String {
+    original_query
+        .split('&')
+        .filter(|kv| !kv.is_empty() && kv.split('=').next() != Some("proxied"))
+        .chain(["proxied=true"])
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// Proxy the request to the target volume server.
 async fn proxy_request(
     state: &VolumeServerState,
     info: &ProxyRequestInfo,
     target: &VolumeLocation,
 ) -> Response {
-    // Build target URL, adding proxied=true query param. Go's query.Set
-    // replaces any proxied params the client sent, so a stale proxied=false
-    // cannot outrank the marker this hop adds.
     let path = info.path.trim_start_matches('/');
     // Defensively strip a `.grpcPort` suffix in case target.url carries it.
     let target_http = to_http_address(&target.url);
 
-    let forwarded_query = info
-        .original_query
-        .split('&')
-        .filter(|kv| kv.split('=').next() != Some("proxied"))
-        .collect::<Vec<_>>()
-        .join("&");
-    let raw_target = if forwarded_query.is_empty() {
-        format!("{}/{}?proxied=true", target_http, path)
-    } else {
-        format!("{}/{}?{}&proxied=true", target_http, path, forwarded_query)
-    };
+    let raw_target = format!(
+        "{}/{}?{}",
+        target_http,
+        path,
+        proxied_query(&info.original_query)
+    );
     let target_url = match normalize_outgoing_http_url(&state.outgoing_http_scheme, &raw_target) {
         Ok(url) => url,
         Err(e) => {
@@ -1387,26 +1385,14 @@ async fn proxy_request(
 
 /// Return a redirect response to the target volume server.
 fn redirect_request(info: &ProxyRequestInfo, target: &VolumeLocation, scheme: &str) -> Response {
-    // Build query string: preserve collection, add proxied=true, drop readDeleted (Go parity)
-    let mut query_params = Vec::new();
-    if !info.original_query.is_empty() {
-        for param in info.original_query.split('&') {
-            if let Some((key, value)) = param.split_once('=')
-                && key == "collection"
-            {
-                query_params.push(format!("collection={}", value));
-            }
-            // Intentionally drop readDeleted and other params (Go parity)
-        }
-    }
-    query_params.push("proxied=true".to_string());
-    let query = query_params.join("&");
-
     // Defensively strip a `.grpcPort` suffix in case target.url carries it.
     let target_http = to_http_address(&target.url);
+    // The client keeps its path and query, jwt and resizing included.
     let raw_target = format!(
-        "{}/{},{}?{}",
-        target_http, info.vid_str, info.fid_str, query
+        "{}/{}?{}",
+        target_http,
+        info.path.trim_start_matches('/'),
+        proxied_query(&info.original_query)
     );
     let location = match normalize_outgoing_http_url(scheme, &raw_target) {
         Ok(url) => url,
@@ -1833,7 +1819,6 @@ async fn proxy_missing_volume(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    // For redirect, fid must be stripped of extension (Go parity: parseURLPath returns raw fid).
     let info = match build_proxy_request_info(path, request_headers, &query_string, method) {
         Some(info) => info,
         None => return StatusCode::NOT_FOUND.into_response(),
@@ -7281,8 +7266,6 @@ pub(crate) mod tests {
             original_headers: HeaderMap::new(),
             original_query: "collection=photos&readDeleted=true".to_string(),
             path: "/3,01637037d6".to_string(),
-            vid_str: "3".to_string(),
-            fid_str: "01637037d6".to_string(),
         };
         let target = VolumeLocation {
             url: "volume.internal:8080".to_string(),
@@ -7296,7 +7279,7 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
         assert_eq!(
             response.headers().get(header::LOCATION).unwrap(),
-            "https://volume.internal:8080/3,01637037d6?collection=photos&proxied=true"
+            "https://volume.internal:8080/3,01637037d6?collection=photos&readDeleted=true&proxied=true"
         );
     }
 
@@ -7310,8 +7293,6 @@ pub(crate) mod tests {
             original_headers: HeaderMap::new(),
             original_query: String::new(),
             path: "/3,01637037d6".to_string(),
-            vid_str: "3".to_string(),
-            fid_str: "01637037d6".to_string(),
         };
         let target = VolumeLocation {
             url: "volume.internal:8080.18080".to_string(),
@@ -7329,20 +7310,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// Go redirects to `vid,fid` with the extension already stripped: its
-    /// `parseURLPath` case 2 splits `.jpg` off the fid and
-    /// `proxyReqToTargetServer` formats `"%s/%s,%s"` from what is left
-    /// (common.go:224-233, volume_server_handlers_read.go:128-137). Built from
-    /// the real `build_proxy_request_info` so the parse and the Location header
-    /// are covered together.
+    /// Go's TestRedirectKeepsPathAndQuery: the redirect asks the holder for
+    /// what the client asked, proxied=true stopping a second hop.
     #[test]
-    fn test_redirect_location_drops_extension_for_slash_form() {
-        let info =
-            build_proxy_request_info("/3/01637037d6.jpg", &HeaderMap::new(), "", &Method::GET)
-                .expect("parses");
-        assert_eq!(info.vid_str, "3");
-        assert_eq!(info.fid_str, "01637037d6");
-
+    fn test_redirect_location_keeps_path_and_query() {
         let target = VolumeLocation {
             url: "volume.internal:8080".to_string(),
             public_url: "volume.public:8080".to_string(),
@@ -7350,12 +7321,27 @@ pub(crate) mod tests {
             read_only: false,
             read_only_can_delete: false,
         };
-        let response = redirect_request(&info, &target, "http");
-        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
-        assert_eq!(
-            response.headers().get(header::LOCATION).unwrap(),
-            "http://volume.internal:8080/3,01637037d6?proxied=true"
-        );
+        for (path, query, location) in [
+            (
+                "/3,01637037d6.jpg",
+                "jwt=a.b.c&width=50&proxied=false",
+                "/3,01637037d6.jpg?jwt=a.b.c&width=50&proxied=true",
+            ),
+            (
+                "/3/01637037d6/my%20photo.jpg",
+                "dl=true",
+                "/3/01637037d6/my%20photo.jpg?dl=true&proxied=true",
+            ),
+        ] {
+            let info = build_proxy_request_info(path, &HeaderMap::new(), query, &Method::GET)
+                .expect("parses");
+            let response = redirect_request(&info, &target, "http");
+            assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+            assert_eq!(
+                response.headers().get(header::LOCATION).unwrap(),
+                &format!("http://volume.internal:8080{location}")
+            );
+        }
     }
 
     type LookupAnswer =
@@ -7602,8 +7588,6 @@ pub(crate) mod tests {
             original_headers: HeaderMap::new(),
             original_query: String::new(),
             path: "/3,01637037d6".to_string(),
-            vid_str: "3".to_string(),
-            fid_str: "01637037d6".to_string(),
         };
         let target = VolumeLocation {
             url: addr.to_string(),
@@ -7680,8 +7664,6 @@ pub(crate) mod tests {
                 original_headers: HeaderMap::new(),
                 original_query: String::new(),
                 path: "/3,01637037d6".to_string(),
-                vid_str: "3".to_string(),
-                fid_str: "01637037d6".to_string(),
             };
             let response = proxy_request(&state, &info, &target).await;
             assert_eq!(response.status(), StatusCode::OK);
@@ -7735,8 +7717,6 @@ pub(crate) mod tests {
             original_headers: HeaderMap::new(),
             original_query: "proxied=false&collection=photos&proxied".to_string(),
             path: "/3,01637037d6".to_string(),
-            vid_str: "3".to_string(),
-            fid_str: "01637037d6".to_string(),
         };
         let response = proxy_request(&state, &info, &target).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -7835,8 +7815,6 @@ pub(crate) mod tests {
             original_headers,
             original_query: String::new(),
             path: "/3,01637037d6".to_string(),
-            vid_str: "3".to_string(),
-            fid_str: "01637037d6".to_string(),
         };
         let response = proxy_request(&streaming_test_state(), &info, &target).await;
         assert_eq!(response.status(), StatusCode::OK);

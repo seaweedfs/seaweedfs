@@ -79,7 +79,7 @@ func hopByHopHeaders(h http.Header, extra ...string) map[string]bool {
 }
 
 func (vs *VolumeServer) proxyReqToTargetServer(w http.ResponseWriter, r *http.Request) {
-	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
+	vid, _, _, _, _ := parseURLPath(r.URL.Path)
 	volumeId, err := needle.NewVolumeId(vid)
 	if err != nil {
 		glog.V(2).Infof("parsing vid %s: %v", r.URL.Path, err)
@@ -180,13 +180,11 @@ func (vs *VolumeServer) proxyReqToTargetServer(w http.ResponseWriter, r *http.Re
 	} else {
 		// redirect
 		stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReadRedirectReq).Inc()
-		targetUrl.Path = fmt.Sprintf("%s/%s,%s", targetUrl.Path, vid, fid)
-		arg := url.Values{}
-		if c := r.FormValue("collection"); c != "" {
-			arg.Set("collection", c)
-		}
-		arg.Set(reqIsProxied, "true")
-		targetUrl.RawQuery = arg.Encode()
+		// the client keeps its path and query, jwt and resizing included
+		targetUrl.Path += r.URL.Path
+		query := r.URL.Query()
+		query.Set(reqIsProxied, "true")
+		targetUrl.RawQuery = query.Encode()
 		http.Redirect(w, r, targetUrl.String(), http.StatusMovedPermanently)
 		return
 	}
