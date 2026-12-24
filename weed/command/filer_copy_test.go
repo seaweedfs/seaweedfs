@@ -493,6 +493,9 @@ func TestGenFileCopyTaskDestinations(t *testing.T) {
 }
 
 func TestGenFileCopyTaskDotDotThroughSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows collapses .. before following links")
+	}
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "real", "inner"), 0755); err != nil {
 		t.Fatal(err)
