@@ -439,6 +439,33 @@ func TestTierMoveDatFromRemote_RefusesConcurrentMove(t *testing.T) {
 	}
 }
 
+// A tier move and a copy of the same volume would both write its .dat, and a
+// failed tier-down removes it.
+func TestTierMoveAndVolumeCopyExcludeEachOther(t *testing.T) {
+	vs := &VolumeServer{AllowUntrustedRemoteEndpoints: true}
+	const vid = 74
+	release, err := vs.claimTierMove(vid)
+	if err != nil {
+		t.Fatalf("claim tier move: %v", err)
+	}
+	req := &volume_server_pb.VolumeCopyRequest{VolumeId: vid, SourceDataNode: "127.0.0.1:1"}
+	if err := vs.VolumeCopy(req, &fakeVolumeCopyStream{}); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "tier move") {
+		t.Fatalf("copy during a tier move: got %v, want Unavailable", err)
+	}
+	release()
+
+	guard := vs.volumeCopyGuard(vid)
+	guard.Lock()
+	guard.copying = true
+	guard.Unlock()
+	if _, err := vs.claimTierMove(vid); status.Code(err) != codes.Unavailable {
+		t.Fatalf("tier move during a copy: got %v, want Unavailable", err)
+	}
+	if _, moving := vs.tierMovesInFlight.Load(uint32(vid)); moving {
+		t.Fatal("refused tier move left its claim behind")
+	}
+}
+
 // TestTierMoveConcurrencyPlumbing verifies the -concurrency value travels the
 // whole tier-move path to CopyFile and DownloadFile.
 func TestTierMoveConcurrencyPlumbing(t *testing.T) {

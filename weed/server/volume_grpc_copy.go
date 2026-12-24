@@ -116,6 +116,10 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		guard.Unlock()
 		return status.Errorf(codes.Unavailable, "volume %d is already being copied", req.VolumeId)
 	}
+	if _, moving := vs.tierMovesInFlight.Load(req.VolumeId); moving {
+		guard.Unlock()
+		return status.Errorf(codes.Unavailable, "volume %d tier move in progress", req.VolumeId)
+	}
 	guard.copying = true
 	guard.Unlock()
 	defer func() {

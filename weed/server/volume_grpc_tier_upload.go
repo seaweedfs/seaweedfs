@@ -29,7 +29,15 @@ func clampTierConcurrency(n int) int {
 	return n
 }
 
+// claimTierMove also refuses while a copy replaces the volume's files. It runs
+// under the copy guard, so a copy either holds the guard first or sees the claim.
 func (vs *VolumeServer) claimTierMove(vid uint32) (release func(), err error) {
+	guard := vs.volumeCopyGuard(vid)
+	guard.Lock()
+	defer guard.Unlock()
+	if guard.copying {
+		return nil, status.Errorf(codes.Unavailable, "volume %d is being copied", vid)
+	}
 	if _, loaded := vs.tierMovesInFlight.LoadOrStore(vid, struct{}{}); loaded {
 		return nil, status.Errorf(codes.Unavailable, "volume %d tier move already in progress", vid)
 	}
