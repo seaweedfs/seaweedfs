@@ -160,30 +160,6 @@ func TestAttributeSnapshotReadLockOrder(t *testing.T) {
 	}
 }
 
-// Stack frames are arrival/blocked witnesses, not an elapsed-time performance
-// assertion. Channel/lock gates define the order; timeout only refuses a broken
-// test arrangement. No sleep is used to make either handler win a race.
-func waitAttributeReadFrame(t *testing.T, caller string, blocked ...string) {
-	t.Helper()
-	buf := make([]byte, 8<<20) // the tests before leave thousands of goroutines
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		n := runtime.Stack(buf, true)
-		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
-			if !strings.Contains(stack, caller) {
-				continue
-			}
-			for _, frame := range blocked {
-				if strings.Contains(stack, frame) {
-					return
-				}
-			}
-		}
-		runtime.Gosched()
-	}
-	t.Fatalf("did not observe %s blocked at %v", caller, blocked)
-}
-
 // FATTR_SIZE bypasses the attribute publication fence but must not reverse
 // the handle locks while an acknowledged chmod is retaining its local delta.
 func TestAttributeTruncateRetainLockOrder(t *testing.T) {
