@@ -61,6 +61,9 @@ func DialInProcess(ctx context.Context, address string) (conn net.Conn, ok bool,
 	if !found {
 		return nil, false, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
 	l := v.(*inProcessListener)
 	server, client := net.Pipe()
 	select {

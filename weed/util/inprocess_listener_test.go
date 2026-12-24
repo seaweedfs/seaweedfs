@@ -3,6 +3,7 @@ package util
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -49,9 +50,23 @@ func TestDialInProcessHonorsContext(t *testing.T) {
 	const address = "127.0.0.1:3"
 	l := NewInProcessListener(address)
 	defer l.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, ok, err := DialInProcess(ctx, address); !ok || err == nil {
-		t.Fatalf("ok=%v err=%v, want the context's error", ok, err)
+	for range 100 {
+		if _, ok, err := DialInProcess(ctx, address); !ok || err == nil {
+			t.Fatalf("ok=%v err=%v, want the context's error", ok, err)
+		}
+	}
+	select {
+	case c := <-accepted:
+		c.Close()
+		t.Fatal("a cancelled dial delivered a connection")
+	default:
 	}
 }
