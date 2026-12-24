@@ -99,6 +99,7 @@ const (
 	ErrMalformedDate
 	ErrMalformedPresignedDate
 	ErrMalformedCredentialDate
+	ErrAuthorizationHeaderMalformedCredentialDate
 	ErrMalformedPolicy
 	ErrInvalidPolicyDocument
 	ErrPolicyTooLarge
@@ -505,6 +506,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrMalformedCredentialDate: {
 		Code:           "AuthorizationQueryParametersError",
 		Description:    "Error parsing the X-Amz-Credential parameter; incorrect date format. This date in the credential must be in the format \"yyyyMMdd\".",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrAuthorizationHeaderMalformedCredentialDate: {
+		Code:           "AuthorizationHeaderMalformed",
+		Description:    "The authorization header is malformed; incorrect date format. This date in the credential must be in the format \"yyyyMMdd\".",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrMalformedDate: {

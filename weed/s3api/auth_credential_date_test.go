@@ -16,28 +16,31 @@ import (
 // anyone can send one. The answer is a 400, not a dropped connection.
 func TestMalformedCredentialDateIsABadRequest(t *testing.T) {
 	const credential = "AKIA/notadate/us-east-1/s3/aws4_request"
-	requests := map[string]func(r *http.Request){
-		"authorization header": func(r *http.Request) {
+	requests := map[string]struct {
+		sign func(r *http.Request)
+		code string
+	}{
+		"authorization header": {func(r *http.Request) {
 			r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+credential+", SignedHeaders=host, Signature=00")
-		},
-		"presigned URL": func(r *http.Request) {
+		}, "AuthorizationHeaderMalformed"},
+		"presigned URL": {func(r *http.Request) {
 			r.URL.RawQuery = url.Values{
 				"X-Amz-Algorithm": {"AWS4-HMAC-SHA256"}, "X-Amz-Credential": {credential}, "X-Amz-Date": {"20260101T000000Z"},
 				"X-Amz-Expires": {"60"}, "X-Amz-SignedHeaders": {"host"}, "X-Amz-Signature": {"00"},
 			}.Encode()
-		},
+		}, "AuthorizationQueryParametersError"},
 	}
-	for name, sign := range requests {
+	for name, tc := range requests {
 		t.Run(name, func(t *testing.T) {
 			iam := setupTestIAMForV2Auth()
 			iam.isAuthEnabled = true
 			handler := iam.Auth(func(http.ResponseWriter, *http.Request) { t.Error("the request was let in") }, s3_constants.ACTION_READ)
 			r := httptest.NewRequest(http.MethodGet, "/bucket/object", nil)
-			sign(r)
+			tc.sign(r)
 			rec := httptest.NewRecorder()
 			require.NotPanics(t, func() { handler(rec, r) })
 			assert.Equal(t, http.StatusBadRequest, rec.Code)
-			assert.True(t, strings.Contains(rec.Body.String(), "<Code>AuthorizationQueryParametersError</Code>"), rec.Body.String())
+			assert.True(t, strings.Contains(rec.Body.String(), "<Code>"+tc.code+"</Code>"), rec.Body.String())
 		})
 	}
 }
