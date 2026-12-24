@@ -117,10 +117,10 @@ func TestP6ALUA_ReportTargetPortGroupsStates(t *testing.T) {
 }
 
 func TestP6ALUA_NonActiveStatesRejectDataPath(t *testing.T) {
-	for _, state := range []iscsi.ALUAState{
-		iscsi.ALUAStandby,
-		iscsi.ALUAUnavailable,
-		iscsi.ALUATransitioning,
+	for state, ascq := range map[iscsi.ALUAState]uint8{
+		iscsi.ALUAStandby:       0x0b,
+		iscsi.ALUAUnavailable:   0x0c,
+		iscsi.ALUATransitioning: 0x0a,
 	} {
 		t.Run(state.String(), func(t *testing.T) {
 			rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1"})
@@ -135,9 +135,9 @@ func TestP6ALUA_NonActiveStatesRejectDataPath(t *testing.T) {
 			if read.Status != iscsi.StatusCheckCondition {
 				t.Fatalf("READ status=0x%02x want CheckCondition", read.Status)
 			}
-			if read.SenseKey != iscsi.SenseNotReady || read.ASC != iscsi.ASCNotReady || read.ASCQ != iscsi.ASCQTargetPortStandby {
-				t.Fatalf("READ sense=%02x/%02x/%02x want NotReady/04/0B",
-					read.SenseKey, read.ASC, read.ASCQ)
+			if read.SenseKey != 0x02 || read.ASC != 0x04 || read.ASCQ != ascq {
+				t.Fatalf("READ sense=%02x/%02x/%02x want 02/04/%02x",
+					read.SenseKey, read.ASC, read.ASCQ, ascq)
 			}
 			if rec.ReadCount() != 0 {
 				t.Fatalf("READ reached backend %d times", rec.ReadCount())
@@ -147,14 +147,21 @@ func TestP6ALUA_NonActiveStatesRejectDataPath(t *testing.T) {
 			if write.Status != iscsi.StatusCheckCondition {
 				t.Fatalf("WRITE status=0x%02x want CheckCondition", write.Status)
 			}
-			if write.SenseKey != iscsi.SenseNotReady || write.ASC != iscsi.ASCNotReady || write.ASCQ != iscsi.ASCQTargetPortStandby {
-				t.Fatalf("WRITE sense=%02x/%02x/%02x want NotReady/04/0B",
-					write.SenseKey, write.ASC, write.ASCQ)
+			if write.SenseKey != 0x02 || write.ASC != 0x04 || write.ASCQ != ascq {
+				t.Fatalf("WRITE sense=%02x/%02x/%02x want 02/04/%02x",
+					write.SenseKey, write.ASC, write.ASCQ, ascq)
+			}
+			if rec.WriteCount() != 1 {
+				t.Fatalf("WRITE reached backend: %d writes, want only the seed", rec.WriteCount())
 			}
 
 			sync := h.HandleCommand(context.Background(), syncCache10CDB(), nil)
 			if sync.Status != iscsi.StatusCheckCondition {
 				t.Fatalf("SYNC status=0x%02x want CheckCondition", sync.Status)
+			}
+			if sync.SenseKey != 0x02 || sync.ASC != 0x04 || sync.ASCQ != ascq {
+				t.Fatalf("SYNC sense=%02x/%02x/%02x want 02/04/%02x",
+					sync.SenseKey, sync.ASC, sync.ASCQ, ascq)
 			}
 			if rec.SyncCount() != 0 {
 				t.Fatalf("SYNC reached backend %d times", rec.SyncCount())
