@@ -608,6 +608,12 @@ func resolveGapResume(currentTsNs, currentOffset, earliestMemTsNs, flushedTsNs, 
 	if target < currentTsNs {
 		return 0, false
 	}
+	if target < lastEvictedTsNs {
+		// The aggregated log is marked evicted through the point its peers are
+		// read from before it has any entry, so its first entry can sit on the
+		// mark or below it. Memory refuses a cursor below the mark.
+		return 0, false
+	}
 	if target == currentTsNs && currentOffset <= 0 {
 		// The sentinel resume would be the position we already hold.
 		return 0, false
