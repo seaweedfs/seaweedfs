@@ -814,7 +814,9 @@ func TestGetRedirectPostRawQueryKeepsRedirectQuery(t *testing.T) {
 
 func TestPostPolicyBucketHandlerSuccessLocation(t *testing.T) {
 	s3a, _, _ := newHeaderTestServer(t, "")
-	s3a.option.DomainName = "s3.example.com"
+	router := mux.NewRouter().SkipClean(true)
+	router.Host("{bucket:.+}.s3.example.com").Subrouter().Methods(http.MethodPost).HandlerFunc(s3a.PostPolicyBucketHandler)
+	router.PathPrefix("/{bucket}").Subrouter().Methods(http.MethodPost).HandlerFunc(s3a.PostPolicyBucketHandler)
 
 	for _, tc := range []struct {
 		name, target, key, status, proto, want string
@@ -822,6 +824,7 @@ func TestPostPolicyBucketHandlerSuccessLocation(t *testing.T) {
 		{"path style", "http://s3.example.com/b", "dir/a b.txt", "201", "", "http://s3.example.com/b/dir/a%20b.txt"},
 		{"virtual host", "http://b.s3.example.com/", "dir/a b.txt", "201", "", "http://b.s3.example.com/dir/a%20b.txt"},
 		{"virtual host path naming the bucket", "http://b.s3.example.com/b", "o", "201", "", "http://b.s3.example.com/o"},
+		{"host not matching the domain case", "http://b.S3.EXAMPLE.COM/b", "o", "201", "", "http://b.S3.EXAMPLE.COM/b/o"},
 		{"no status", "http://s3.example.com/b", "dir/a b.txt", "", "", "http://s3.example.com/b/dir/a%20b.txt"},
 		{"escaped key", "http://s3.example.com/b", "a+b/100%/é", "201", "", "http://s3.example.com/b/a%2Bb/100%25/%C3%A9"},
 		{"longer path", "http://s3.example.com/b/upload/", "o", "201", "", "http://s3.example.com/b/o"},
@@ -848,7 +851,7 @@ func TestPostPolicyBucketHandlerSuccessLocation(t *testing.T) {
 				req.Header.Set("X-Forwarded-Proto", tc.proto)
 			}
 			rec := httptest.NewRecorder()
-			s3a.PostPolicyBucketHandler(rec, mux.SetURLVars(req, map[string]string{"bucket": "b"}))
+			router.ServeHTTP(rec, req)
 
 			assert.Equal(t, tc.want, rec.Header().Get("Location"))
 			if tc.status == "201" {

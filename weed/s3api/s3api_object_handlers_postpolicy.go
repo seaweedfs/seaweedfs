@@ -269,7 +269,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	s3a.setSSEResponseHeaders(w, r, sseMetadata)
 
 	location := fmt.Sprintf("%s://%s/", getRequestScheme(r), r.Host)
-	if _, virtualHost := bucketFromVirtualHost(r.Host, s3a.option.DomainName); !virtualHost {
+	if !routedByVirtualHost(r) {
 		location += url.PathEscape(bucket) + "/"
 	}
 	location += urlPathEscape(object)
@@ -294,6 +294,16 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		s3err.WriteEmptyResponse(w, r, http.StatusNoContent)
 	}
 
+}
+
+// routedByVirtualHost reports whether the router took the bucket from the host.
+func routedByVirtualHost(r *http.Request) bool {
+	route := mux.CurrentRoute(r)
+	if route == nil {
+		return false
+	}
+	host, err := route.GetHostTemplate()
+	return err == nil && strings.Contains(host, "{bucket")
 }
 
 // postPolicyReservedFormFields are multipart form fields that are part of the
