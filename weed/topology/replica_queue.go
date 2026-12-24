@@ -25,11 +25,14 @@ var replicaQueues = struct {
 }{marks: make(map[string]replicaMark)}
 
 type replicaMark struct {
+	// until is when the time the replica reported ends, zero without a report.
 	until time.Time
 	// silent marks a replica whose forward timed out. It counts as fully
 	// behind until it answers one. As nothing would be sent to it while its
-	// writes are refused, one write goes through as a probe at until.
-	silent bool
+	// writes are refused, one write goes through as a probe at probeAt, once
+	// its report has ended as well.
+	silent  bool
+	probeAt time.Time
 	// probe is the write out to a silent replica, nil when there is none.
 	// The others are refused until it ends, however long that takes.
 	probe *replicaProbe
@@ -57,17 +60,19 @@ func MarkSilentReplicas(on bool) { markSilentReplicas.Store(on) }
 func noteReplicaAnswer(url string, received time.Time, wait time.Duration) {
 	replicaQueues.Lock()
 	defer replicaQueues.Unlock()
-	mark, marked := replicaQueues.marks[url]
-	if marked && mark.silent {
-		delete(replicaQueues.marks, url)
-		marked = false
+	mark := replicaMark{until: replicaQueues.marks[url].until}
+	if until := received.Add(wait); until.After(mark.until) {
+		mark.until = until
 	}
-	if until := received.Add(wait); wait > 0 && (!marked || until.After(mark.until)) {
-		replicaQueues.marks[url] = replicaMark{until: until}
+	if mark.until.After(received) {
+		replicaQueues.marks[url] = mark
+	} else {
+		delete(replicaQueues.marks, url)
 	}
 }
 
-// noteReplicaSilent records that a forward to the replica at url timed out.
+// noteReplicaSilent records that a forward to the replica at url timed out. The
+// time the replica reported before still counts.
 // probe is set when that forward was the probe; another one, sent before the
 // replica was marked, does not end a probe that is still out.
 func noteReplicaSilent(url string, now time.Time, probe *replicaProbe) {
@@ -76,19 +81,24 @@ func noteReplicaSilent(url string, now time.Time, probe *replicaProbe) {
 	}
 	replicaQueues.Lock()
 	defer replicaQueues.Unlock()
-	if out := replicaQueues.marks[url].probe; out != nil && out != probe {
+	mark := replicaQueues.marks[url]
+	if mark.probe != nil && mark.probe != probe {
 		return
 	}
-	replicaQueues.marks[url] = replicaMark{until: now.Add(replicaProbeInterval), silent: true}
+	replicaQueues.marks[url] = replicaMark{until: mark.until, silent: true, probeAt: now.Add(replicaProbeInterval)}
 }
 
 // wait is how much longer writes are refused. A probe can be out for longer
 // than replicaProbeInterval, as a large write gets a longer bound.
 func (m replicaMark) wait(now time.Time) time.Duration {
-	if m.probe != nil {
-		return max(m.until.Sub(now), time.Second)
+	wait := max(m.until.Sub(now), 0)
+	if m.silent {
+		wait = max(wait, m.probeAt.Sub(now))
 	}
-	return max(m.until.Sub(now), 0)
+	if m.probe != nil {
+		wait = max(wait, time.Second)
+	}
+	return wait
 }
 
 // admitToReplicas refuses a client write whose volume has a replica that is
@@ -120,7 +130,7 @@ func admitToReplicas(locations []operation.Location, now time.Time) (probes map[
 		}
 		probe := &replicaProbe{url: location.Url}
 		probes[location.Url] = probe
-		replicaQueues.marks[location.Url] = replicaMark{until: now.Add(replicaProbeInterval), silent: true, probe: probe}
+		replicaQueues.marks[location.Url] = replicaMark{silent: true, probeAt: now.Add(replicaProbeInterval), probe: probe}
 	}
 	return probes, nil
 }
@@ -131,7 +141,7 @@ func (p *replicaProbe) end(now time.Time) {
 	replicaQueues.Lock()
 	defer replicaQueues.Unlock()
 	if mark := replicaQueues.marks[p.url]; mark.probe == p {
-		replicaQueues.marks[p.url] = replicaMark{until: now, silent: true}
+		replicaQueues.marks[p.url] = replicaMark{silent: true, probeAt: now}
 	}
 }
 

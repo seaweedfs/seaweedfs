@@ -1,6 +1,7 @@
 package http
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -53,7 +54,7 @@ func parseReplicaWait(value string) time.Duration {
 		return 0
 	}
 	seconds, err := strconv.ParseFloat(value, 64)
-	if err != nil {
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
 		return 0
 	}
 	if seconds >= replicaBehindMax.Seconds() {

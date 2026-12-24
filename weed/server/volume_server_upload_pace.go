@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -37,7 +38,8 @@ const (
 // after a stall, admission keeps too little held for a backlog, and without
 // those windows the low rate would go on refusing uploads. Charges are the
 // unit on both sides (what is held and what was finished), so an upload of
-// unknown length counts the same in both.
+// unknown length counts the same in both. An upload whose body broke off counts
+// as finished only for the bytes that came.
 //
 // The time the held uploads take is held / rate (Little's law). A server that
 // has not had a backlog yet has no rate and is not limited by time.
@@ -53,9 +55,9 @@ type uploadPace struct {
 
 func (p *uploadPace) enabled() bool { return p != nil && p.target > 0 }
 
-// finished records that an upload charged charged bytes ended, leaving
-// inFlight bytes held.
-func (p *uploadPace) finished(now time.Time, charged, inFlight int64) {
+// finished records that an upload ended which the server finished bytes of
+// (uploadBody.finished), leaving inFlight bytes held.
+func (p *uploadPace) finished(now time.Time, bytes, inFlight int64) {
 	if !p.enabled() {
 		return
 	}
@@ -64,7 +66,7 @@ func (p *uploadPace) finished(now time.Time, charged, inFlight int64) {
 	if p.windowStart.IsZero() {
 		p.windowStart = now
 	}
-	p.windowBytes += charged
+	p.windowBytes += bytes
 	if inFlight <= 0 {
 		p.idle = true
 	}
@@ -153,6 +155,33 @@ func retryAfterSeconds(wait time.Duration) string {
 		wait = uploadRetryAfterMax
 	}
 	return strconv.FormatInt(int64(math.Ceil(wait.Seconds())), 10)
+}
+
+// uploadBody is an upload's body that remembers how much of it came.
+type uploadBody struct {
+	io.ReadCloser
+	read   int64
+	broken bool // a read failed: the client went away, or stopped short
+}
+
+func (b *uploadBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read += int64(n)
+	if err != nil && err != io.EOF {
+		b.broken = true
+	}
+	return n, err
+}
+
+// finished is how much of an upload charged charged bytes the server worked
+// off: all of it, or the bytes that came when the body broke off or was not
+// read at all. Counting the charge of an upload that was given up would show a
+// rate the server does not have, just when it is slow and clients give up.
+func (b *uploadBody) finished(charged int64) int64 {
+	if b.broken || b.read == 0 {
+		return min(charged, b.read)
+	}
+	return charged
 }
 
 // markUploadQueue tells the primary that forwarded a write how far this

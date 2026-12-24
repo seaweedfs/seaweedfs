@@ -202,7 +202,7 @@ func TestDeleteHandlerCancelsAnUploadStillComingIn(t *testing.T) {
 			vs.DeleteHandler(resp, httptest.NewRequest(http.MethodDelete, "/"+tc.delete+"?type=replicate", nil))
 			require.Equal(t, http.StatusNotFound, resp.Code)
 			if tc.noBudget {
-				vs.releaseUploadSlot(10)
+				vs.releaseUploadSlot(10, 10)
 			}
 			close(body.release)
 

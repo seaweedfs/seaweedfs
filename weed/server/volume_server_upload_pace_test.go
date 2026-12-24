@@ -4,16 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/topology"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
@@ -231,7 +235,7 @@ func TestUploadQueueTimeAdmitsWithinTheTarget(t *testing.T) {
 
 	require.True(t, ok)
 	require.Equal(t, int64(1000), atomic.LoadInt64(&vs.inFlightUploadDataSize))
-	vs.releaseUploadSlot(charged)
+	vs.releaseUploadSlot(charged, charged)
 	require.Equal(t, int64(500), atomic.LoadInt64(&vs.inFlightUploadDataSize))
 }
 
@@ -245,7 +249,7 @@ func TestUploadQueueTimeAdmitsOnceTheQueueDrains(t *testing.T) {
 
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		vs.releaseUploadSlot(500)
+		vs.releaseUploadSlot(500, 500)
 	}()
 	ok, _ := admitUpload(vs, w, r)
 
@@ -330,4 +334,53 @@ func TestReplicatedWriteFailureStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An upload larger than the target itself is admitted by an idle server only.
+// When the uploads held finish within the wait it waits for that, although the
+// server would be far beyond the target with it.
+func TestUploadQueueTimeWaitsForAnIdleServer(t *testing.T) {
+	vs := newPacedVolumeServer(0, 10, 100) // 0.1 s held
+	vs.inflightUploadDataTimeout = 5 * time.Second
+	r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", 2000)
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		vs.releaseUploadSlot(10, 10)
+	}()
+	w := httptest.NewRecorder()
+	ok, _ := admitUpload(vs, w, r)
+	require.True(t, ok, w.Body.String())
+}
+
+// An upload whose body broke off, or was not read, counts as finished for the
+// bytes that came, not for its whole charge.
+func TestUploadBodyFinished(t *testing.T) {
+	read := func(r io.Reader) *uploadBody {
+		b := &uploadBody{ReadCloser: io.NopCloser(r)}
+		_, _ = io.Copy(io.Discard, b)
+		return b
+	}
+	whole := io.LimitReader(zeroReader{}, 100)
+	require.Equal(t, int64(200), read(whole).finished(200), "two copies of a whole body")
+	cut := io.MultiReader(io.LimitReader(zeroReader{}, 30), iotest.ErrReader(io.ErrUnexpectedEOF))
+	require.Equal(t, int64(30), read(cut).finished(200))
+	require.Zero(t, (&uploadBody{}).finished(200))
+}
+
+// A client that gives up on a large upload does not raise the measured rate.
+func TestHandleUploadRequestCountsWhatCameOfABrokenBody(t *testing.T) {
+	vs := newPacedVolumeServer(0, 0, 100)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+	vs.fileSizeLimitBytes = 1 << 30
+	r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", 1<<20)
+	r.Body = io.NopCloser(io.MultiReader(io.LimitReader(zeroReader{}, 1000), iotest.ErrReader(io.ErrUnexpectedEOF)))
+	w := httptest.NewRecorder()
+	vs.handleUploadRequest(w, r)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	require.Equal(t, int64(1000), vs.uploadPace.windowBytes)
+	require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
 }

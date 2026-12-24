@@ -1,6 +1,7 @@
 package http
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -27,9 +28,10 @@ func TestParseReplicaBehind(t *testing.T) {
 		"behind;wait=119.999":              119999 * time.Millisecond,
 		"behind;wait=1000000000":           replicaBehindMax,
 		"behind;wait=1e9":                  0,
-		"behind;wait=+Inf":                 0,
-		"behind;wait=0x10":                 0,
-		`failed;node="10.0.0.1:8080"`:      0,
+		"behind;wait=" + strings.Repeat("9", 400):        replicaBehindMax,
+		"behind;wait=+Inf":                               0,
+		"behind;wait=0x10":                               0,
+		`failed;node="10.0.0.1:8080"`:                    0,
 		`failed;node="10.0.0.1:8080", behind;wait=2.350`: 2350 * time.Millisecond,
 		`behind;wait=2.350,failed;node="10.0.0.1:8080"`:  2350 * time.Millisecond,
 		`failed;node="a,behind;wait=9"`:                  0,

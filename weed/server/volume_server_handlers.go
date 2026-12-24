@@ -312,8 +312,9 @@ func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request
 		}
 		if !admits() {
 			wait := vs.clientUploadWait()
-			if !onTime && vs.uploadPace.excess(inFlight+charged) > wait {
-				// The queue cannot drain far enough within the wait: answer
+			if !onTime && vs.uploadPace.excess(inFlight+charged) > wait && vs.uploadPace.queueTime(inFlight) > wait {
+				// The queue can drain neither far enough nor empty, when
+				// anything is admitted, within the wait: answer
 				// now, so the client goes elsewhere instead of holding its
 				// request (and a gateway's upload slot) here for nothing.
 				err = errUploadLate
@@ -388,9 +389,10 @@ func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request
 	return false
 }
 
-// releaseUploadSlot gives back charged bytes reserved by waitForUploadSlot
-// and wakes the uploads waiting for budget.
-func (vs *VolumeServer) releaseUploadSlot(charged int64) {
+// releaseUploadSlot gives back charged bytes reserved by waitForUploadSlot,
+// of which the server finished finished bytes, and wakes the uploads waiting
+// for budget.
+func (vs *VolumeServer) releaseUploadSlot(charged, finished int64) {
 	if vs.concurrentUploadLimit == 0 && !vs.uploadPace.enabled() {
 		inFlight := atomic.AddInt64(&vs.inFlightUploadDataSize, -charged)
 		stats.VolumeServerInFlightUploadSize.Set(float64(inFlight))
@@ -399,7 +401,7 @@ func (vs *VolumeServer) releaseUploadSlot(charged int64) {
 	vs.inFlightUploadDataLimitCond.L.Lock()
 	inFlight := atomic.AddInt64(&vs.inFlightUploadDataSize, -charged)
 	stats.VolumeServerInFlightUploadSize.Set(float64(inFlight))
-	vs.uploadPace.finished(time.Now(), charged, inFlight)
+	vs.uploadPace.finished(time.Now(), finished, inFlight)
 	if vs.uploadPace.enabled() {
 		stats.VolumeServerUploadQueueSeconds.Set(vs.uploadPace.queueTime(inFlight).Seconds())
 	}
@@ -485,7 +487,9 @@ func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Reque
 	if !vs.waitForUploadSlot(w, r, charged) {
 		return
 	}
-	defer vs.releaseUploadSlot(charged)
+	body := &uploadBody{ReadCloser: r.Body}
+	r.Body = body
+	defer func() { vs.releaseUploadSlot(charged, body.finished(charged)) }()
 	if vs.uploadPace.enabled() && operation.IsReplicaForward(r.URL.Query()) {
 		// What the server still holds besides this forward, which is
 		// written by the time it is answered.

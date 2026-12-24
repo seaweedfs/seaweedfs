@@ -257,7 +257,7 @@ func TestReplicatedWriteProbesAReplicaThatTimedOut(t *testing.T) {
 	t.Cleanup(func() { MarkSilentReplicas(false) })
 	tc := newReplicaQueueTest(t, 34)
 	due := func() {
-		setReplicaMark(tc.replicaUrl, replicaMark{until: time.Now().Add(-time.Millisecond), silent: true})
+		setReplicaMark(tc.replicaUrl, replicaMark{probeAt: time.Now().Add(-time.Millisecond), silent: true})
 	}
 
 	tc.delay.Store(int64(300 * time.Millisecond))
@@ -326,11 +326,11 @@ func TestReplicatedWriteDoesNotMarkARefusedConnection(t *testing.T) {
 	}
 
 	// Neither does it end a silence: the next write is a probe again.
-	setReplicaMark(tc.replicaUrl, replicaMark{until: time.Now().Add(-time.Millisecond), silent: true})
+	setReplicaMark(tc.replicaUrl, replicaMark{probeAt: time.Now().Add(-time.Millisecond), silent: true})
 	if err := tc.write(t, 2); err == nil || errors.Is(err, ErrorWriteRefused) {
 		t.Fatalf("probe = %v, want a connection failure", err)
 	}
-	if mark, _ := replicaMarkOf(tc.replicaUrl); !mark.silent || mark.probe != nil || mark.until.After(time.Now()) {
+	if mark, _ := replicaMarkOf(tc.replicaUrl); !mark.silent || mark.probe != nil || mark.probeAt.After(time.Now()) {
 		t.Errorf("mark after the failed probe = %+v, want it silent and due a probe", mark)
 	}
 }
@@ -367,15 +367,37 @@ func TestNoteReplicaAnswerEndsASilence(t *testing.T) {
 	const url = "replica-answer-test:8080"
 	cleanReplicaMark(t, url)
 	now := time.Now()
-	setReplicaMark(url, replicaMark{until: now.Add(replicaProbeInterval), silent: true})
+	setReplicaMark(url, replicaMark{probeAt: now.Add(replicaProbeInterval), silent: true})
 	noteReplicaAnswer(url, now, time.Second)
 	if mark, _ := replicaMarkOf(url); mark != (replicaMark{until: now.Add(time.Second)}) {
 		t.Errorf("mark after an answer that says behind = %+v, want behind for 1s", mark)
 	}
-	setReplicaMark(url, replicaMark{until: now.Add(replicaProbeInterval), silent: true})
+	setReplicaMark(url, replicaMark{probeAt: now.Add(replicaProbeInterval), silent: true})
 	noteReplicaAnswer(url, now, 0)
 	if mark, ok := replicaMarkOf(url); ok {
 		t.Errorf("mark after an answer = %+v, want none", mark)
+	}
+}
+
+// A forward that times out does not shorten what the replica reported, nor
+// does the answer that ends the silence.
+func TestNoteReplicaSilentKeepsTheReport(t *testing.T) {
+	const url = "replica-silent-report-test:8080"
+	cleanReplicaMark(t, url)
+	MarkSilentReplicas(true)
+	t.Cleanup(func() { MarkSilentReplicas(false) })
+	now := time.Now()
+	noteReplicaAnswer(url, now, time.Minute)
+	noteReplicaSilent(url, now.Add(10*time.Second), nil)
+	if got := replicaWait(t, url, now.Add(45*time.Second)); got != 15*time.Second {
+		t.Errorf("wait once the silence is due a probe = %v, want the 15s left of the report", got)
+	}
+	noteReplicaAnswer(url, now.Add(45*time.Second), time.Second)
+	if got := replicaWait(t, url, now.Add(50*time.Second)); got != 10*time.Second {
+		t.Errorf("wait after an answer = %v, want the 10s left of the report", got)
+	}
+	if got := replicaWait(t, url, now.Add(time.Minute)); got != 0 {
+		t.Errorf("wait after the report = %v, want 0", got)
 	}
 }
 
@@ -431,7 +453,7 @@ func TestAdmitToReplicasClaimsNoProbeForARefusedWrite(t *testing.T) {
 	cleanReplicaMark(t, silent)
 	cleanReplicaMark(t, behind)
 	now := time.Now()
-	setReplicaMark(silent, replicaMark{until: now, silent: true})
+	setReplicaMark(silent, replicaMark{probeAt: now, silent: true})
 	noteReplicaAnswer(behind, now, time.Second)
 	locations := []operation.Location{{Url: silent}, {Url: behind}}
 

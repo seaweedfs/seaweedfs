@@ -166,7 +166,7 @@ func TestUploadLimitAdmitsWhenSlotFrees(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	vs.releaseUploadSlot(10)
+	vs.releaseUploadSlot(10, 10)
 
 	select {
 	case ok := <-got:
@@ -306,7 +306,7 @@ func TestUploadLimitChargesAForwardedWriteForEveryCopy(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, tc.want, charged)
 			require.Equal(t, tc.want, atomic.LoadInt64(&vs.inFlightUploadDataSize))
-			vs.releaseUploadSlot(charged)
+			vs.releaseUploadSlot(charged, charged)
 			require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
 		})
 	}
@@ -338,8 +338,8 @@ func TestUploadLimitHoldsASecondForwardedWriteBack(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, int64(3*size), atomic.LoadInt64(&vs.inFlightUploadDataSize))
 
-	vs.releaseUploadSlot(singleCharge)
-	vs.releaseUploadSlot(firstCharge)
+	vs.releaseUploadSlot(singleCharge, singleCharge)
+	vs.releaseUploadSlot(firstCharge, firstCharge)
 	require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
 }
 
@@ -372,8 +372,8 @@ func TestUploadLimitKeepsRoomForForwardsUnderAnOversizedWrite(t *testing.T) {
 	require.Zero(t, body.read.Load())
 	require.Equal(t, int64(4*size), atomic.LoadInt64(&vs.inFlightUploadDataSize))
 
-	vs.releaseUploadSlot(forwardCharge)
-	vs.releaseUploadSlot(oversizedCharge)
+	vs.releaseUploadSlot(forwardCharge, forwardCharge)
+	vs.releaseUploadSlot(oversizedCharge, oversizedCharge)
 	require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
 }
 
@@ -435,7 +435,7 @@ func TestUploadLimitZeroCountsWithoutWaiting(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, int64(1<<40+4), atomic.LoadInt64(&vs.inFlightUploadDataSize))
 
-	vs.releaseUploadSlot(charged)
+	vs.releaseUploadSlot(charged, charged)
 	require.Equal(t, int64(1<<40), atomic.LoadInt64(&vs.inFlightUploadDataSize))
 }
 
@@ -513,7 +513,7 @@ func TestUploadLimitAnswersAWithheldSmallBodyAtOnce(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w = stats.NewStatusResponseWriter(w)
 		if ok, charged := admitUpload(vs, w, r); ok {
-			vs.releaseUploadSlot(charged)
+			vs.releaseUploadSlot(charged, charged)
 			w.WriteHeader(http.StatusCreated)
 		}
 	}))

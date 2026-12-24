@@ -298,7 +298,7 @@ func replicateTo(ctx context.Context, uploader *operation.Uploader, replica stri
 		noteReplicaAnswer(replica, time.Now(), result.ReplicaBehind)
 	case operation.IsUploadAnswered(err):
 		noteReplicaAnswer(replica, time.Now(), operation.ReplicaBehind(err))
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), operation.IsUploadUnanswered(err):
 		noteReplicaSilent(replica, time.Now(), probe)
 	}
 	return replicaDeadlineError(ctx, bound, err)
