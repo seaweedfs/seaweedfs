@@ -12,7 +12,9 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // resendFiler is appendFiler checking a resend as a filer that reports the
@@ -259,5 +261,44 @@ func TestAppendIsKeptWhileItsBaseCannotBeChecked(t *testing.T) {
 	}
 	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle gave the record up")
+	}
+}
+
+// A record kept with its outcome unknown is in the file, and a peer's event
+// brings the stored entry, which lists it after the peer's records, into the
+// dirty handle. The handle takes the record where the filer placed it: its
+// next flush succeeds, and a write since goes after it.
+func TestKeptAppendAPeerEventShowsStoredTakesTheFilersOffset(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	wfs.option.ConcurrentWriteMerge = true
+	fake.dropReplies = appendResendAttempts
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	peerAppendsRecord(fake.appendFiler, "6,01637037d6", peerRecord)
+	handled, _, _ := wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: util.FullPath("/dir/file"), Entry: fake.entry(), TsNs: 6000})
+	if !handled {
+		t.Fatal("the peer's event did not reach the dirty handle")
+	}
+	if fh.appendKept != nil {
+		t.Fatal("the handle still keeps a record the filer's entry lists")
+	}
+	end := int64(fh.GetEntry().GetEntry().GetAttributes().GetFileSize())
+	if want := int64(fake.entry().Attributes.FileSize); end != want {
+		t.Fatalf("the handle's end is %d, want the stored %d", end, want)
+	}
+	writeRecordAt(t, fh, end, laterRecord)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("the next fsync = %v, want OK", got)
+	}
+	stored := fake.entry()
+	if got := len(stored.Chunks); got != 5 {
+		t.Fatalf("stored chunks = %v, want 5: first, peer, own, peer, later", stored.Chunks)
+	}
+	if got, want := stored.Attributes.FileSize, uint64(len(firstRecord)+2*len(peerRecord)+len(ownRecord)+len(laterRecord)); got != want {
+		t.Fatalf("stored size = %d, want %d", got, want)
+	}
+	if !sameChunkIds(fh.GetEntry().GetEntry(), stored) || fh.dirtyMetadata.Load() {
+		t.Fatalf("handle holds %v (dirty %v), the filer %v", fh.GetEntry().GetEntry().GetChunks(), fh.dirtyMetadata.Load(), stored.Chunks)
 	}
 }

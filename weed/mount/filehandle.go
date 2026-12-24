@@ -416,12 +416,55 @@ func (fh *FileHandle) mergePeerContent(peer, base *filer_pb.Entry) bool {
 		local = proto.Clone(e).(*filer_pb.Entry)
 	})
 	mark := fh.markSince(base)
-	merged, ok := fh.wfs.mergeOwnContent(peer, base, local, local, mark)
+	own := local
+	placed := fh.appendKept != nil && withoutPlacedOwnChunks(peer, base, local, &own)
+	merged, ok := fh.wfs.mergeOwnContent(peer, base, own, own, mark)
 	ok = ok && mergeKeepsBuffered(merged, local)
 	if ok {
 		fh.rebaseEntry(merged, local)
+		if placed {
+			fh.appendKept = nil
+		}
 	}
 	return ok
+}
+
+// withoutPlacedOwnChunks sets *own to local without the chunks of its own
+// (those base lacks) that stored lists, and reports whether there were any.
+// Only an append the handle kept with its outcome unknown puts them there,
+// at the offsets the filer chose: the handle takes those, as its next flush
+// would otherwise find the record twice.
+func withoutPlacedOwnChunks(stored, base, local *filer_pb.Entry, own **filer_pb.Entry) bool {
+	inBase := make(map[string]bool, len(base.GetChunks()))
+	for _, c := range base.GetChunks() {
+		inBase[contentFileIdKey(c)] = true
+	}
+	inStored := make(map[string]bool, len(stored.GetChunks()))
+	for _, c := range stored.GetChunks() {
+		inStored[contentFileIdKey(c)] = true
+	}
+	var chunks []*filer_pb.FileChunk
+	end := filer.FileSize(base)
+	for _, c := range local.GetChunks() {
+		key := contentFileIdKey(c)
+		if !inBase[key] {
+			if inStored[key] {
+				continue
+			}
+			if e := uint64(c.Offset) + c.Size; e > end {
+				end = e
+			}
+		}
+		chunks = append(chunks, c)
+	}
+	if len(chunks) == len(local.GetChunks()) {
+		return false
+	}
+	stripped := proto.Clone(local).(*filer_pb.Entry)
+	stripped.Chunks = chunks
+	stripped.Attributes.FileSize = end
+	*own = stripped
+	return true
 }
 
 // mergeKeepsBuffered reports whether merged leaves room for writes still
