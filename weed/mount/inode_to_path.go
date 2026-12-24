@@ -80,10 +80,12 @@ type InodeEntry struct {
 
 type dirState struct {
 	path util.FullPath
-	// fileInode is the number the directory is stored with, zero if unknown.
-	// Its inode here can be another: that stays when a new directory takes the
-	// name, and a number in use here is not given twice.
+	// fileInode is the number the directory is stored with, as a lookup or
+	// mkdir gave it at fileInodeNs, zero if unknown. Its inode here can be
+	// another: that stays when a new directory takes the name, and a number in
+	// use here is not given twice.
 	fileInode          uint64
+	fileInodeNs        int64
 	isChildrenCached   bool
 	readDirDirect      bool
 	cachedExpiresTime  time.Time
@@ -278,7 +280,7 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 	}
 	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup)
 	if d := i.dirStates[inode]; d != nil && isLookup {
-		d.fileInode = possibleInode
+		d.fileInode, d.fileInodeNs = possibleInode, time.Now().UnixNano()
 	}
 	return inode
 }
@@ -330,7 +332,7 @@ func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory boo
 			nlookup: nlookup,
 		}
 		if isDirectory {
-			i.setDirState(inode, &dirState{path: path, fileInode: possibleInode})
+			i.setDirState(inode, &dirState{path: path, fileInode: possibleInode, fileInodeNs: time.Now().UnixNano()})
 		}
 		if i.forgotten != nil {
 			i.forgotten.Remove(inode)
@@ -471,15 +473,6 @@ func (i *InodeToPath) dropDirPath(inode uint64) {
 
 func (i *InodeToPath) dirStateOf(fullpath util.FullPath) *dirState {
 	return i.dirPaths[fullpath]
-}
-
-// HoldsAnotherDirectory reports whether the directory at path is known not to
-// be the one stored with the number fileInode.
-func (i *InodeToPath) HoldsAnotherDirectory(path util.FullPath, fileInode uint64) bool {
-	i.RLock()
-	defer i.RUnlock()
-	d := i.dirStateOf(path)
-	return d != nil && d.fileInode != 0 && fileInode != 0 && d.fileInode != fileInode
 }
 
 func (i *InodeToPath) HasPath(path util.FullPath) bool {
@@ -1020,6 +1013,30 @@ func (i *InodeToPath) removePathFromInode2Path(inode uint64, path util.FullPath)
 func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath, fileInode uint64) (sourceInode, targetInode uint64) {
 	i.Lock()
 	defer i.Unlock()
+	return i.movePath(sourcePath, targetPath, fileInode)
+}
+
+// clockSlack is how far apart the clocks of a filer and a mount may be for the
+// mount to tell a late event.
+const clockSlack = time.Second
+
+// MoveDirectory is MovePath for a directory another mount renamed at tsNs, one
+// stored with the number fileInode. If another was seen at sourcePath since,
+// that one stays, and moved is false. One seen long before tells nothing: the
+// name can have changed hands without a lookup here.
+func (i *InodeToPath) MoveDirectory(sourcePath, targetPath util.FullPath, fileInode uint64, tsNs int64) (moved bool) {
+	i.Lock()
+	defer i.Unlock()
+	if d := i.dirStateOf(sourcePath); d != nil && d.fileInode != 0 && fileInode != 0 && d.fileInode != fileInode &&
+		tsNs < d.fileInodeNs+int64(clockSlack) {
+		return false
+	}
+	i.movePath(sourcePath, targetPath, 0)
+	return true
+}
+
+// movePath requires the table lock.
+func (i *InodeToPath) movePath(sourcePath, targetPath util.FullPath, fileInode uint64) (sourceInode, targetInode uint64) {
 	sourceInode, sourceFound := i.path2inode[sourcePath]
 	if sourceFound && fileInode != 0 && sourceInode != fileInode {
 		return 0, 0

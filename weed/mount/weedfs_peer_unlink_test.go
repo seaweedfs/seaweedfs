@@ -2089,21 +2089,26 @@ func (s *interruptedSink) AddEntryPlus(entry fuse.DirEntry) *fuse.EntryOut {
 func TestLateRenameLeavesTheNextDirectoryAtTheName(t *testing.T) {
 	const earlier, next = 41, 71
 	out, old := util.FullPath("/dir/out"), util.FullPath("/dir/old")
+	late, soon, later := -100*time.Millisecond, 100*time.Millisecond, 5*time.Second
 	for name, tc := range map[string]struct {
 		lookups []uint64 // the numbers the directories at the name are stored with, in turn
 		listed  bool     // the kernel has it from a listing
 		renamed uint64
+		at      time.Duration // the stamp of the rename, from now
 		moves   bool
 	}{
-		"another directory":                      {[]uint64{next}, false, earlier, false},
-		"another one, listed":                    {[]uint64{next}, true, earlier, false},
-		"another one, under the earlier inode":   {[]uint64{earlier, next}, false, earlier, false},
-		"the directory itself":                   {[]uint64{next}, false, next, true},
-		"itself, under the earlier inode":        {[]uint64{earlier, next}, false, next, true},
-		"itself, its number in use elsewhere":    {[]uint64{1}, false, 1, true},
-		"itself, listed, its number in use":      {[]uint64{1}, true, 1, true},
-		"no number known here":                   {[]uint64{0}, false, earlier, true},
-		"an event that does not tell the number": {[]uint64{next}, false, 0, true},
+		"another directory":                       {[]uint64{next}, false, earlier, late, false},
+		"another one, listed":                     {[]uint64{next}, true, earlier, late, false},
+		"another one, under the earlier inode":    {[]uint64{earlier, next}, false, earlier, late, false},
+		"another one, a filer's clock is ahead":   {[]uint64{next}, false, earlier, soon, false},
+		"the directory itself":                    {[]uint64{next}, false, next, late, true},
+		"itself, under the earlier inode":         {[]uint64{earlier, next}, false, next, late, true},
+		"itself, its number in use elsewhere":     {[]uint64{1}, false, 1, late, true},
+		"itself, listed, its number in use":       {[]uint64{1}, true, 1, late, true},
+		"itself, not looked up since it is there": {[]uint64{earlier}, false, next, later, true},
+		"itself, only listed since it is there":   {[]uint64{earlier, next}, true, next, later, true},
+		"no number known here":                    {[]uint64{0}, false, earlier, late, true},
+		"an event that does not tell the number":  {[]uint64{next}, false, 0, late, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
@@ -2117,7 +2122,7 @@ func TestLateRenameLeavesTheNextDirectoryAtTheName(t *testing.T) {
 					inode = wfs.inodeToPath.Lookup(out, 1, true, false, number, true)
 				}
 			}
-			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, RenamedTo: old, WasDirectory: true, Inode: tc.renamed, TsNs: 1000})
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, RenamedTo: old, WasDirectory: true, Inode: tc.renamed, TsNs: time.Now().Add(tc.at).UnixNano()})
 
 			want := out
 			if tc.moves {

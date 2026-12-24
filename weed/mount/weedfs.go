@@ -1332,7 +1332,6 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if listener != nil {
 		listener(invalidation)
 	}
-	laterDirectory := wfs.laterDirectoryAt(invalidation)
 	// Noted before the names move, so that no request finds them moved and
 	// nothing noted.
 	losing := wfs.losingName(invalidation)
@@ -1356,9 +1355,8 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 			wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
 		}
 	}
-	if laterDirectory {
-		// It stays: a program working in it goes by its inode alone.
-	} else if !handled && invalidation.RenamedTo != "" {
+	laterDirectory := false
+	if !handled && invalidation.RenamedTo != "" {
 		// Only the file this mount's own rename moved: a later file at the old
 		// name stays. A peer's rename names a file by a number another file
 		// here may hold, so it moves the source as before.
@@ -1366,7 +1364,12 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		if wfs.ownEvent(invalidation) {
 			fileInode = invalidation.FileInode()
 		}
-		if wfs.holdsFileAt(invalidation.RenamedTo, invalidation) {
+		if fileInode == 0 && invalidation.WasDirectory {
+			// A later directory at the old name stays as well: a program working
+			// in it goes by its inode alone.
+			laterDirectory = wfs.laterFileAt(invalidation) ||
+				!wfs.inodeToPath.MoveDirectory(invalidation.Path, invalidation.RenamedTo, invalidation.Inode, invalidation.TsNs)
+		} else if wfs.holdsFileAt(invalidation.RenamedTo, invalidation) {
 			// The new name was opened here since the rename, once the filer or
 			// the cache had the file there, under the inode the name had. It
 			// keeps it, and the vacated name no longer leads to the inode it had.
@@ -1975,12 +1978,6 @@ func (wfs *WFS) laterFileAt(event meta_cache.EntryInvalidation) bool {
 	}
 	inode, found := wfs.inodeToPath.GetInode(event.Path)
 	return found && inode == entry.Inode
-}
-
-// laterDirectoryAt is laterFileAt for a directory. The number each is stored
-// with tells them apart whether or not the listing is cached.
-func (wfs *WFS) laterDirectoryAt(event meta_cache.EntryInvalidation) bool {
-	return event.WasDirectory && wfs.inodeToPath.HoldsAnotherDirectory(event.Path, event.Inode)
 }
 
 // nameOpenHardLink gives a hard-linked file that is open here the name a peer's

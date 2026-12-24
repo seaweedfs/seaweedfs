@@ -20,7 +20,7 @@ import (
 //	dirStates.isChildrenCached, readDirDirect, cachedExpiresTime, lastAccess, lastRefresh,
 //	lastRebuildAttempt, lastSectionAttempts dropped: the meta cache starts empty, so every
 //	                                        listing reloads from the filer.
-//	dirStates.fileInode                     dropped: the next lookup of the directory tells it.
+//	dirStates.fileInode, fileInodeNs        dropped: the next lookup of the directory tells it.
 //	dirPaths                                rebuilt from dirStates and the primary path.
 //	wasCachedDirs, wasCachedOrder, wasCachedGen dropped: a hint for rebuilding dropped listings.
 //	lostNames, lostNamesSwept               dropped: what is noted there matters for a second.
