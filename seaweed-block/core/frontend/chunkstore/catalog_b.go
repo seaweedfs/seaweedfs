@@ -516,7 +516,7 @@ func (c *BCatalog) listObjects(ctx context.Context, v VolumeRef) ([]string, erro
 }
 
 // listObjectsPaged is listObjects; page, when set, is called after each
-// listing page is read.
+// listing page is read and, if full, known to advance.
 func (c *BCatalog) listObjectsPaged(ctx context.Context, v VolumeRef, page func()) ([]string, error) {
 	dir := path.Join(c.base, v.Dir())
 	var out []string
@@ -557,17 +557,20 @@ func (c *BCatalog) listAllPaged(ctx context.Context, dir string, page func()) ([
 		if err != nil {
 			return nil, err
 		}
-		if page != nil {
-			page()
-		}
 		for _, e := range es {
 			out = append(out, e.Name)
 		}
 		if len(es) < 1000 {
+			if page != nil {
+				page()
+			}
 			return out, nil
 		}
 		if after, err = nextPageAfter(dir, after, es); err != nil {
 			return nil, err
+		}
+		if page != nil { // a full page counts once its advance is checked
+			page()
 		}
 	}
 }

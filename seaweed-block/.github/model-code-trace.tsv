@@ -92,7 +92,7 @@ core/frontend/chunkstore/clean_intent_b.go	NONE: old-form-unreachable: the unnam
 core/frontend/chunkstore/clean_named.go	Block12.CDel
 core/frontend/chunkstore/clean_named.go	Block12.CDone
 core/frontend/chunkstore/clean_named.go	Block12.CRead
-core/frontend/chunkstore/clean_named.go	NONE: text-and-tests: CleanNamedOn is CRead and CDel (its delete is a direct DeleteEntry, :144), run by the maintenance pass only in production: TestBlock12MaintenanceRoutesANamedVolumeToCleanNamed, TestCleanNamedLateCreatesNeverReachable
+core/frontend/chunkstore/clean_named.go	NONE: text-and-tests: CleanNamedOn is CRead and CDel (its delete is a direct DeleteEntry, :153), run by the maintenance pass only in production: TestBlock12MaintenanceRoutesANamedVolumeToCleanNamed, TestCleanNamedLateCreatesNeverReachable
 core/frontend/chunkstore/control_types.go	NONE: outside-model-scope: the control plane's error codes and their typed error (CatalogError), store_not_synced among them; names an outcome, writes nothing
 core/frontend/chunkstore/cut_verification_window.go	CutTime.Complete
 core/frontend/chunkstore/cut_verification_window.go	CutWindow.CallTimeout
