@@ -84,9 +84,11 @@ type adminController struct {
 }
 
 const (
-	ccSHNMask        uint32 = 0x3 << 14 // CC.SHN, Shutdown Notification
-	cstsSHSTMask     uint32 = 0x3 << 2  // CSTS.SHST, Shutdown Status
-	cstsSHSTComplete uint32 = 0x2 << 2
+	ccSHNMask          uint32 = 0x3 << 14 // CC.SHN, Shutdown Notification
+	ccSHNNormal        uint32 = 0x1 << 14
+	cstsSHSTMask       uint32 = 0x3 << 2 // CSTS.SHST, Shutdown Status
+	cstsSHSTProcessing uint32 = 0x1 << 2
+	cstsSHSTComplete   uint32 = 0x2 << 2
 )
 
 // newAdminController constructs a controller in its boot state:
@@ -196,13 +198,28 @@ func (c *adminController) setCC(newCC uint32) uint32 {
 		c.csts &^= 0x01 // clear RDY
 		c.acre = false
 	}
-	// Nothing is held back in the controller, so a shutdown the host asks
-	// for (CC.SHN, normal or abrupt) is complete at once. The status stays
-	// until a reset (§7.6.2).
-	if newCC&ccSHNMask != 0 {
+	// An abrupt shutdown is complete at once. A normal one stays in
+	// processing until completeShutdown, after the backend Sync (VWC=1).
+	switch newCC & ccSHNMask {
+	case 0:
+		if prevEN == 0 || newEN == 0 {
+			c.csts &^= cstsSHSTMask
+		}
+	case ccSHNNormal:
+		c.csts = c.csts&^cstsSHSTMask | cstsSHSTProcessing
+	default:
 		c.csts = c.csts&^cstsSHSTMask | cstsSHSTComplete
-	} else if prevEN == 0 || newEN == 0 {
-		c.csts &^= cstsSHSTMask
+	}
+	return c.csts
+}
+
+// completeShutdown reports a normal shutdown complete if the host still asks
+// for one.
+func (c *adminController) completeShutdown() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cc&ccSHNMask == ccSHNNormal {
+		c.csts = c.csts&^cstsSHSTMask | cstsSHSTComplete
 	}
 	return c.csts
 }

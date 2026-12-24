@@ -14,7 +14,10 @@ package nvme
 //   0x14 CC    (4 bytes, writable)
 //   0x1C CSTS  (4 bytes, read-only, derived from CC)
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+)
 
 // Property register offsets (NVMe 1.3 §3.1.1+).
 const (
@@ -55,7 +58,7 @@ func (s *Session) handlePropertyGet(req *Request) error {
 
 // handlePropertySet services Fabric PropertySet. Only CC is writable;
 // CC writes trigger synchronous CSTS.RDY update via setCC (QA #3).
-func (s *Session) handlePropertySet(req *Request) error {
+func (s *Session) handlePropertySet(ctx context.Context, req *Request) error {
 	cmd := &req.capsule
 	if s.ctrl == nil {
 		req.resp.Status = MakeStatusField(SCTCommandSpecific,
@@ -80,6 +83,9 @@ func (s *Session) handlePropertySet(req *Request) error {
 			return nil
 		}
 		newCSTS := s.ctrl.setCC(uint32(val))
+		if uint32(val)&ccSHNMask == ccSHNNormal && s.syncBeforeShutdown(ctx) {
+			newCSTS = s.ctrl.completeShutdown()
+		}
 		if s.logger != nil {
 			s.logger.Printf("nvme: PropertySet(CC)=0x%08x → CSTS=0x%08x (RDY=%d)",
 				uint32(val), newCSTS, newCSTS&0x01)
@@ -98,6 +104,22 @@ func (s *Session) handlePropertySet(req *Request) error {
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	}
+}
+
+// syncBeforeShutdown makes the writes acknowledged so far durable, so a
+// normal shutdown is reported complete only after them. A path that does not
+// take writes has nothing to sync.
+func (s *Session) syncBeforeShutdown(ctx context.Context) bool {
+	if s.handler == nil || s.handler.backend == nil || s.handler.metadataOnlyReject("flush") != nil {
+		return true
+	}
+	if err := s.handler.backend.Sync(ctx); err != nil {
+		if s.logger != nil {
+			s.logger.Printf("nvme: Sync for a normal shutdown failed: %v", err)
+		}
+		return false
+	}
+	return true
 }
 
 // getPropertyValue returns (dw0, dw1) for a given offset + size.

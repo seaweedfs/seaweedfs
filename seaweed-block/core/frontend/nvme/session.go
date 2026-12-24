@@ -336,7 +336,7 @@ func (s *Session) advanceSQHD() {
 func (s *Session) dispatchFromRx(ctx context.Context, req *Request) error {
 	cmd := &req.capsule
 	if cmd.OpCode == adminFabric {
-		return s.handleFabric(req)
+		return s.handleFabric(ctx, req)
 	}
 	if !s.connected.Load() {
 		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidOpcode, true)
@@ -677,13 +677,13 @@ func (s *Session) handleWrite(ctx context.Context, req *Request) {
 
 // ---------- Fabric ----------
 
-func (s *Session) handleFabric(req *Request) error {
+func (s *Session) handleFabric(ctx context.Context, req *Request) error {
 	cmd := &req.capsule
 	switch cmd.FCType {
 	case fcPropertyGet:
 		return s.handlePropertyGet(req)
 	case fcPropertySet:
-		return s.handlePropertySet(req)
+		return s.handlePropertySet(ctx, req)
 	case fcDisconnect:
 		return s.handleDisconnect(req) // BUG-002
 	}
