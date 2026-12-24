@@ -1218,6 +1218,23 @@ func TestNotifyBeforeLateAttrReply(t *testing.T) {
 		k.notifyStatus = fuse.OK
 		pollUntil(k, k.wfs.kernelAttrLifetime())
 	})
+	// The record that replaces an evicted one knows nothing of the late reply.
+	t.Run("record evicted", func(t *testing.T) {
+		k := start(t)
+		k.wfs.noteKernelAttr(k.fillKernelAttrs(), kernelAttrTestReply)
+		if k.recorded() {
+			t.Fatal("the record was not evicted")
+		}
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		k.wantAttrNotify("peer event")
+		k.getAttr()
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open before the late reply expires")
+		k.expire()
+		k.getAttr()
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("open after the late reply expired")
+	})
 	// What has no late reply costs no more than with a newer kernel.
 	t.Run("unchanged entry", func(t *testing.T) {
 		k := start(t)

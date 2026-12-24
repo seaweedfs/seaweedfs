@@ -386,7 +386,8 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 		if differs && wfs.lateAttrReplies {
 			record.lateAt = record.at
 		}
-		stale = differs || record.unknown || wfs.kernelAttrTrusted(record.lateAt, now)
+		// An evicted record may have been of such a reply for this inode too.
+		stale = differs || record.unknown || wfs.kernelAttrTrusted(record.lateAt, now) || stale && wfs.lateAttrReplies
 		// Kept, as unknown, until the kernel has the notify: an open that
 		// comes before that sends one too, where no record would send none.
 		record.unknown, covered = stale, record.reply
