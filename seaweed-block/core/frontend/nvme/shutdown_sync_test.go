@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ func TestNormalShutdownCompletesOnlyAfterTheBackendSync(t *testing.T) {
 		respCh:  make(chan *response, 8),
 		done:    make(chan struct{}),
 	}
+	s.ctrl.noteWrite()
 	setCC := func(cc uint32) uint32 {
 		req := &Request{}
 		req.capsule.D11 = propCC
@@ -92,6 +94,7 @@ func TestShutdownSyncLeavesTheReceiveLoopFree(t *testing.T) {
 		respCh:  make(chan *response, 8),
 		done:    make(chan struct{}),
 	}
+	s.ctrl.noteWrite()
 	ctx, disconnect := context.WithCancel(context.Background())
 	for _, cc := range []uint32{enabled, enabled | normal} {
 		answered := make(chan error, 1)
@@ -119,5 +122,69 @@ func TestShutdownSyncLeavesTheReceiveLoopFree(t *testing.T) {
 	s.cmdWg.Wait()
 	if csts := s.ctrl.getCSTS(); csts != 0x5 {
 		t.Fatalf("Sync stopped by a disconnect: CSTS=0x%x want 0x5 (processing)", csts)
+	}
+}
+
+type syncCountingBackend struct {
+	frontend.Backend
+	syncs atomic.Int32
+}
+
+func (b *syncCountingBackend) Sync(ctx context.Context) error {
+	b.syncs.Add(1)
+	return b.Backend.Sync(ctx)
+}
+
+type standbyANA struct{}
+
+func (standbyANA) ANAState() ANAState     { return ANANonOptimized }
+func (standbyANA) ANAGroupID() uint32     { return 1 }
+func (standbyANA) ANAChangeCount() uint64 { return 0 }
+
+func TestShutdownSyncCoversTheWritesOfEveryQueue(t *testing.T) {
+	const enabled, normal = 0x00460001, 1 << 14
+	b := &syncCountingBackend{Backend: testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"})}
+	ctrl := newAdminController(1, "nqn.test", "nqn.host", "v1")
+	session := func(cfg HandlerConfig, qid uint16) *Session {
+		cfg.Backend = b
+		return &Session{ctrl: ctrl, handler: NewIOHandler(cfg), qid: qid, respCh: make(chan *response, 8), done: make(chan struct{})}
+	}
+	io := session(HandlerConfig{}, 1)
+	admin := session(HandlerConfig{ANA: standbyANA{}, MetadataOnly: true}, 0)
+	expectSuccess := func(s *Session, what string) {
+		if status := (<-s.respCh).resp.Status; status != 0 {
+			t.Fatalf("%s status=%#x", what, status)
+		}
+	}
+	write := func() {
+		io.handleWrite(context.Background(), &Request{payload: make([]byte, 512), receivedAt: time.Now(), capsule: CapsuleCommand{OpCode: ioWrite, NSID: 1}})
+		expectSuccess(io, "Write")
+	}
+	shutdown := func() uint32 {
+		for _, cc := range []uint32{0, enabled, enabled | normal} {
+			req := &Request{}
+			req.capsule.D11 = propCC
+			req.capsule.D12 = cc
+			if err := admin.handlePropertySet(context.Background(), req); err != nil {
+				t.Fatalf("PropertySet(CC=0x%x): %v", cc, err)
+			}
+			admin.cmdWg.Wait()
+			expectSuccess(admin, "PropertySet")
+		}
+		return ctrl.getCSTS()
+	}
+
+	write()
+	if csts, syncs := shutdown(), b.syncs.Load(); csts != 0x9 || syncs != 1 {
+		t.Fatalf("shutdown on a standby path after a write on an IO queue: CSTS=0x%x Syncs=%d, want 0x9 after one Sync", csts, syncs)
+	}
+	if csts, syncs := shutdown(), b.syncs.Load(); csts != 0x9 || syncs != 1 {
+		t.Fatalf("shutdown with every write synced: CSTS=0x%x Syncs=%d, want 0x9 and no other Sync", csts, syncs)
+	}
+	write()
+	io.dispatchIO(context.Background(), &Request{capsule: CapsuleCommand{OpCode: ioFlush, NSID: 1}})
+	expectSuccess(io, "Flush")
+	if csts, syncs := shutdown(), b.syncs.Load(); csts != 0x9 || syncs != 2 {
+		t.Fatalf("shutdown after a Flush: CSTS=0x%x Syncs=%d, want 0x9 and no Sync after the Flush", csts, syncs)
 	}
 }

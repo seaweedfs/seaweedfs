@@ -106,12 +106,12 @@ func (s *Session) handlePropertySet(ctx context.Context, req *Request) error {
 	}
 }
 
-// syncBeforeShutdown completes a normal shutdown once the writes acknowledged
-// so far are durable. The Sync runs off the receive loop, so the host can poll
-// CSTS meanwhile and a disconnect cancels it. A path that does not take writes
-// has nothing to sync.
+// syncBeforeShutdown completes a normal shutdown once the writes the
+// controller acknowledged are durable. The Sync runs off the receive loop, so
+// the host can poll CSTS meanwhile and a disconnect cancels it.
 func (s *Session) syncBeforeShutdown(ctx context.Context, ccWrite uint64) uint32 {
-	if s.handler == nil || s.handler.backend == nil || s.handler.metadataOnlyReject("flush") != nil {
+	acked, unsynced := s.ctrl.unsyncedWrites()
+	if !unsynced || s.handler == nil || s.handler.backend == nil {
 		return s.ctrl.completeShutdown(ccWrite)
 	}
 	s.cmdWg.Add(1)
@@ -123,6 +123,7 @@ func (s *Session) syncBeforeShutdown(ctx context.Context, ccWrite uint64) uint32
 			}
 			return
 		}
+		s.ctrl.noteSynced(acked)
 		s.ctrl.completeShutdown(ccWrite)
 	}()
 	return s.ctrl.getCSTS()

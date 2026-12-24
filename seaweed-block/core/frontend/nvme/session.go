@@ -514,6 +514,7 @@ func (s *Session) dispatchIO(ctx context.Context, req *Request) {
 		s.handleWrite(ctx, req)
 	case ioFlush:
 		s.recordFlushCommand()
+		acked, _ := s.ctrl.unsyncedWrites()
 		// T3b wire: dispatch to IOHandler.Handle which calls
 		// Backend.Sync(ctx) — error propagates to CapsuleResp
 		// status instead of silent Success.
@@ -521,7 +522,9 @@ func (s *Session) dispatchIO(ctx context.Context, req *Request) {
 			Opcode: req.capsule.OpCode,
 			NSID:   req.capsule.NSID,
 		})
-		if res.AsError() != nil {
+		if res.AsError() == nil {
+			s.ctrl.noteSynced(acked)
+		} else {
 			// CQEs carry status, not the backend's diagnostic. Keep the reason
 			// at the real session boundary so host fsync EIO can be attributed.
 			if s.logger != nil {
@@ -671,6 +674,8 @@ func (s *Session) handleWrite(ctx context.Context, req *Request) {
 			s.logger.Printf("nvme: Write failed qid=%d nsid=%d lba=%d blocks=%d sct=%#x sc=%#x elapsed=%s reason=%q", s.qid, req.capsule.NSID, req.capsule.Lba(), req.capsule.LbaLength(), res.SCT, res.SC, time.Since(arrival), res.Reason)
 		}
 		req.resp.Status = s.completionStatus(res)
+	} else {
+		s.ctrl.noteWrite()
 	}
 	s.enqueueResponse(&response{resp: req.resp, writeCompletion: true, queuedAt: time.Now()})
 }

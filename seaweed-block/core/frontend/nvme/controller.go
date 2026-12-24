@@ -33,6 +33,7 @@ package nvme
 
 import (
 	"sync"
+	"sync/atomic"
 )
 
 // adminController is the per-(admin-queue-Connect) state
@@ -85,6 +86,11 @@ type adminController struct {
 	// ccWrites counts CC writes, so a Sync completes only the shutdown it
 	// began for.
 	ccWrites uint64
+
+	// writesAcked counts the writes the controller acknowledged on any of its
+	// queues; writesSynced is how many of them a successful Sync covers.
+	writesAcked  atomic.Uint64
+	writesSynced atomic.Uint64
 }
 
 const (
@@ -227,6 +233,36 @@ func (c *adminController) completeShutdown(ccWrite uint64) uint32 {
 		c.csts = c.csts&^cstsSHSTMask | cstsSHSTComplete
 	}
 	return c.csts
+}
+
+// noteWrite counts a write the controller acknowledged.
+func (c *adminController) noteWrite() {
+	if c != nil {
+		c.writesAcked.Add(1)
+	}
+}
+
+// unsyncedWrites returns the count of acknowledged writes, and whether a Sync
+// has yet to cover some of them.
+func (c *adminController) unsyncedWrites() (uint64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	acked := c.writesAcked.Load()
+	return acked, c.writesSynced.Load() < acked
+}
+
+// noteSynced records that a Sync covered the first acked writes.
+func (c *adminController) noteSynced(acked uint64) {
+	if c == nil {
+		return
+	}
+	for {
+		synced := c.writesSynced.Load()
+		if acked <= synced || c.writesSynced.CompareAndSwap(synced, acked) {
+			return
+		}
+	}
 }
 
 // setNumQueues records the granted IO queue count for Get
