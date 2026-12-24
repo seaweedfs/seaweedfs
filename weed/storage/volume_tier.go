@@ -22,8 +22,11 @@ func (v *Volume) GetVolumeInfo() *volume_server_pb.VolumeInfo {
 	return v.volumeInfo
 }
 
-// VolumeInfoSnapshot returns a copy that can be marshaled after the lock is released.
+// VolumeInfoSnapshot returns a copy that can be marshaled after the locks are
+// released. dataFileAccessLock excludes a compaction or relocation reload.
 func (v *Volume) VolumeInfoSnapshot() *volume_server_pb.VolumeInfo {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
 	v.volumeInfoRWLock.RLock()
 	defer v.volumeInfoRWLock.RUnlock()
 	return proto.CloneOf(v.volumeInfo)

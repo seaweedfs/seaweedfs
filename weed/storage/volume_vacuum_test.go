@@ -1592,3 +1592,45 @@ func TestCompactingVolumeIsNotTakenForPhantom(t *testing.T) {
 		t.Fatal("a volume whose .dat is missing was reported")
 	}
 }
+
+func TestVolumeInfoSnapshotDuringCommitCompact(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	for i := uint64(1); i <= 5; i++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	v.CompactByIndex(nil)
+
+	// The reload replaces volumeInfo; a file-status read must not clone it
+	// mid-replacement.
+	done := make(chan struct{})
+	snapshots := make(chan int)
+	go func() {
+		n := 0
+		for {
+			select {
+			case <-done:
+				snapshots <- n
+				return
+			default:
+			}
+			if v.VolumeInfoSnapshot().GetVersion() == 0 {
+				t.Error("snapshot has no version")
+			}
+			n++
+		}
+	}()
+	if err := v.CommitCompact(); err != nil {
+		t.Fatalf("commit compact: %v", err)
+	}
+	close(done)
+	if n := <-snapshots; n == 0 {
+		t.Fatal("no snapshot overlapped the commit")
+	}
+}
