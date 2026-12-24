@@ -318,7 +318,7 @@ func (mc *MetaCache) refreshSection(ctx context.Context, client filer_pb.FilerCl
 // section-sized batches.
 func (mc *MetaCache) listFilerRange(ctx context.Context, client filer_pb.FilerClient, dirPath util.FullPath, lo, hi string) (entries []*filer.Entry, snapshotTsNs int64, err error) {
 	startFrom, includeStart := lo, lo != ""
-	for {
+	for firstPage := true; ; firstPage = false {
 		var page []*filer.Entry
 		var pageCount int
 		var last string
@@ -344,7 +344,8 @@ func (mc *MetaCache) listFilerRange(ctx context.Context, client filer_pb.FilerCl
 			if listErr != nil {
 				return listErr
 			}
-			if snapshotTsNs == 0 {
+			// a later page's position says nothing of the pages before it
+			if firstPage {
 				snapshotTsNs = ts
 			}
 			return nil
