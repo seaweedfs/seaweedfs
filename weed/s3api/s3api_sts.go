@@ -765,10 +765,10 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 		WithRoleInfo(identity.PrincipalArn, federatedUserId, federatedUserArn)
 
 	// Embed the caller's effective policies into the token.
-	// Merge identity.PolicyNames (from SigV4 identity) with policies resolved
-	// from the IAM manager (which may include group-attached policies).
+	// Merge the policies of the SigV4 identity and its groups with those the
+	// IAM manager has for the user.
 	policySet := make(map[string]struct{})
-	for _, p := range identity.PolicyNames {
+	for _, p := range h.iam.attachedPolicyNames(identity) {
 		policySet[p] = struct{}{}
 	}
 

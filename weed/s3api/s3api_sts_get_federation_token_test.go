@@ -221,6 +221,33 @@ func TestGetFederationToken_VendedStaticCredential(t *testing.T) {
 	assert.Contains(t, rr.Body.String(), "GetFederationTokenResponse")
 }
 
+func TestGetFederationToken_EmbedsGroupPolicies(t *testing.T) {
+	stsService, _ := setupTestSTSService(t)
+	iam := newTestIAMWithCreds()
+	caller, _, found := iam.lookupByAccessKey("access_key_1")
+	require.True(t, found)
+	caller.PolicyNames = []string{"own"}
+	iam.groups = map[string]*iam_pb.Group{
+		"nosecret": {Name: "nosecret", PolicyNames: []string{"deny-secret"}},
+		"off":      {Name: "off", PolicyNames: []string{"unused"}, Disabled: true},
+	}
+	iam.userGroups = map[string][]string{caller.Name: {"nosecret", "off"}}
+
+	form := url.Values{"Action": {"GetFederationToken"}, "Name": {"app"}, "Version": {"2011-06-15"}}.Encode()
+	req := mustNewRequest(http.MethodPost, "http://sts.amazonaws.com/", int64(len(form)), strings.NewReader(form), t)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	require.NoError(t, signRequestV4(req, "access_key_1", "secret_key_1"))
+	rr := httptest.NewRecorder()
+	NewSTSHandlers(stsService, iam).HandleSTSRequest(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	var response GetFederationTokenResponse
+	require.NoError(t, xml.Unmarshal(rr.Body.Bytes(), &response))
+	session, err := stsService.ValidateSessionToken(context.Background(), response.Result.Credentials.SessionToken)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"own", "deny-secret"}, session.Policies)
+}
+
 // TestGetFederationToken_MissingName tests that a missing Name parameter returns an error
 func TestGetFederationToken_MissingName(t *testing.T) {
 	stsService, _ := setupTestSTSService(t)
