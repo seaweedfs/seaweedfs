@@ -255,7 +255,8 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	// the handle read (a delete and create at the name gets a new one). An
 	// entry without an inode is checked for existence only.
 	request := &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name, Chunks: tail,
-		MustExist: true, ExpectedInode: base.GetAttributes().GetInode()}
+		MustExist: true, ExpectedInode: base.GetAttributes().GetInode(),
+		Signatures: []int32{wfs.signature}}
 	resp, kept, err := wfs.appendResending(ctx, fh, path, base, request, commit)
 	if kept {
 		glog.Errorf("append %s fh %d through the filer, kept for the next flush: %v", path, fh.fh, err)
@@ -326,6 +327,9 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 			e.Attributes.FileSize = base.GetAttributes().GetFileSize()
 		})
 		fh.chunkViewStale.Store(true)
+		// The append's event carries this mount's signature, so the
+		// subscription does not bring the record to the cache either.
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
 		// Every flush reads the stored entry first until one is adopted. The
 		// handle stays dirty so that the next flush, with or without writes
 		// since, gets there.
@@ -461,7 +465,8 @@ func (wfs *WFS) lookupAppendedEntry(ctx context.Context, path util.FullPath, bas
 }
 
 // adoptAppendedEntry installs the entry the filer holds after an append as
-// the handle's entry and base.
+// the handle's entry and base, and applies it to the metadata cache as the
+// ordinary flush does: the append's own event refreshes no kernel attributes.
 func (wfs *WFS) adoptAppendedEntry(fh *FileHandle, path util.FullPath, stored *filer_pb.Entry, version entryVersion) {
 	filer_pb.AfterEntryDeserialization(stored.Chunks)
 	wfs.readAuth.Track(path, stored.Chunks)
@@ -477,6 +482,20 @@ func (wfs *WFS) adoptAppendedEntry(fh *FileHandle, path util.FullPath, stored *f
 	fh.setAuthoritativeBase(proto.Clone(stored).(*filer_pb.Entry))
 	fh.advanceEntryVersion(version.tsNs, version.signature)
 	fh.appendUnsettled = false
+
+	dir, _ := path.DirAndName()
+	if version.tsNs == 0 {
+		// Without the lookup's log position the apply has no version fence.
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
+		return
+	}
+	event := metadataUpdateEvent(dir, stored)
+	event.TsNs = version.tsNs
+	wfs.mapPbIdFromLocalToFiler(event.EventNotification.NewEntry)
+	if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
+		glog.Warningf("append %s: best-effort metadata apply failed: %v", path, err)
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
+	}
 }
 
 // appendToEntryOnce sends request to one filer, once: withFilerClient retries

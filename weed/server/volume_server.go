@@ -224,6 +224,11 @@ func (vs *VolumeServer) Shutdown() {
 	glog.V(0).Infoln("Shut down successfully!")
 }
 
+// IsWhiteListed reports whether the whitelist in effect admits host.
+func (vs *VolumeServer) IsWhiteListed(host string) bool {
+	return vs.guard.IsWhiteListed(host)
+}
+
 func (vs *VolumeServer) Reload() {
 	glog.V(0).Infoln("Reload volume server...")
 

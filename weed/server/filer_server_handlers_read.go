@@ -88,6 +88,7 @@ func checkPreconditions(w http.ResponseWriter, r *http.Request, entry *filer.Ent
 }
 
 func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(filer.WithReplicaRead(r.Context()))
 	ctx := r.Context()
 	path := r.URL.Path
 	isForDirectory := strings.HasSuffix(path, "/")
@@ -255,7 +256,7 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 			// serve straight from the origin once the wait expires while the
 			// detached cache keeps filling for later reads.
 			cacheCtx, cancelCache := context.WithTimeout(ctx, cacheWait)
-			resp, err := fs.CacheRemoteObjectToLocalCluster(cacheCtx, &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+			resp, err := fs.CacheRemoteObjectToLocalCluster(filer.WithPrimaryRead(cacheCtx), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
 				Directory: dir,
 				Name:      name,
 			})

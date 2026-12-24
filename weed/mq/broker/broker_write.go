@@ -126,7 +126,7 @@ func (b *MessageQueueBroker) assignAndUpload(ctx context.Context, targetFile str
 	if b.option.VolumeServerAccess == "filerProxy" {
 		// The current filer can change on failover, so read it per attempt.
 		uploadOption.GenUploadUrl = func(host, fileId string) string {
-			return util_http.ProxyChunkUrl(string(b.GetFiler()), fileId)
+			return util_http.ProxyChunkUrl(b.GetFiler().ToHttpAddress(), fileId)
 		}
 	}
 

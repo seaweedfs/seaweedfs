@@ -59,7 +59,11 @@ func listenFiler(t *testing.T, fake filer_pb.SeaweedFilerServer) pb.ServerAddres
 	filer_pb.RegisterSeaweedFilerServer(server, fake)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
-	return pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
+	address := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
+	// An earlier test's server can have had this port, and the connection
+	// cached for it can be waiting out a reconnect backoff, failing every call.
+	pb.InvalidateGrpcConnection(address.ToGrpcAddress())
+	return address
 }
 
 // A wedged filer must not hold the walk hostage: the call is bounded and the

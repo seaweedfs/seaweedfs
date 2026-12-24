@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
@@ -188,17 +189,39 @@ func TestVolumeTierMoveDatPreservesModifiedTime(t *testing.T) {
 	volume.DataBackend = backend.NewDiskFile(reopened)
 
 	volumeServer := &VolumeServer{store: store}
-	if err := volumeServer.VolumeTierMoveDatToRemote(
+	// gRPC may still be marshaling the old response when the upload attaches.
+	status := &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: uint32(volumeId)}
+	before, err := volumeServer.ReadVolumeFileStatus(t.Context(), status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marshaled := make(chan error, 1)
+	go func() {
+		_, err := proto.Marshal(before)
+		marshaled <- err
+	}()
+	err = volumeServer.VolumeTierMoveDatToRemote(
 		&volume_server_pb.VolumeTierMoveDatToRemoteRequest{
 			VolumeId:               uint32(volumeId),
 			DestinationBackendName: tierTimestampTestBackendName,
 		},
 		&discardServerStream[volume_server_pb.VolumeTierMoveDatToRemoteResponse]{},
-	); err != nil {
+	)
+	if marshalErr := <-marshaled; marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	if err != nil {
 		t.Fatalf("move data to remote: %v", err)
 	}
 
-	remoteFiles := volume.GetVolumeInfo().GetFiles()
+	if len(before.VolumeInfo.Files) != 0 {
+		t.Fatal("upload changed the earlier status response")
+	}
+	after, err := volumeServer.ReadVolumeFileStatus(t.Context(), status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteFiles := after.VolumeInfo.GetFiles()
 	if len(remoteFiles) != 1 {
 		t.Fatalf("remote file count = %d, want 1", len(remoteFiles))
 	}

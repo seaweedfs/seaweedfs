@@ -579,6 +579,9 @@ message AppendToEntryRequest {
     bool must_exist = 5;
     uint64 expected_inode = 6;
     bool is_moved = 7;             // set on a forwarded request so the owner applies it locally
+    // Carried into the append's metadata event, as for the other mutations, so
+    // that a mount recognizes its own append when the subscription returns it.
+    repeated int32 signatures = 8;
 }
 message AppendToEntryResponse {
     // Set when the filer checked must_exist and expected_inode.

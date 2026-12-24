@@ -253,7 +253,9 @@ type sectionFilerServer struct {
 	mu       sync.Mutex
 	names    []string // sorted; all under one directory
 	snapshot int64
-	requests []*filer_pb.ListEntriesRequest
+	// snapshots are what the listings in turn claim, before snapshot
+	snapshots []int64
+	requests  []*filer_pb.ListEntriesRequest
 }
 
 func (s *sectionFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -261,6 +263,9 @@ func (s *sectionFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, strea
 	s.requests = append(s.requests, req)
 	names := s.names
 	snapshot := s.snapshot
+	if n := len(s.requests); n <= len(s.snapshots) {
+		snapshot = s.snapshots[n-1]
+	}
 	s.mu.Unlock()
 
 	sent := uint32(0)
@@ -380,6 +385,33 @@ func TestEnsureListingFreshRefreshesFromFiler(t *testing.T) {
 	}
 	if got := len(server.listRequests()); got != len(requests) {
 		t.Fatalf("fresh section still listed the filer: %d requests, was %d", got, len(requests))
+	}
+}
+
+// A range whose first page came with no position does not take a later page's:
+// that one says nothing of the names before it.
+func TestFilerRangeClaimsTheFirstPagesPosition(t *testing.T) {
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{
+		"/":    true,
+		"/dir": true,
+	})
+	defer mc.Shutdown()
+
+	server := &sectionFilerServer{snapshot: 5000, snapshots: []int64{0}}
+	for i := 0; i < 1500; i++ {
+		server.names = append(server.names, fmt.Sprintf("b-%04d", i))
+	}
+	client := startSectionFilerServer(t, server)
+
+	entries, snapshotTsNs, err := mc.listFilerRange(context.Background(), client, util.FullPath("/dir"), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(server.names) || len(server.listRequests()) < 2 {
+		t.Fatalf("listed %d entries in %d pages", len(entries), len(server.listRequests()))
+	}
+	if snapshotTsNs != 0 {
+		t.Errorf("the range claims position %d", snapshotTsNs)
 	}
 }
 

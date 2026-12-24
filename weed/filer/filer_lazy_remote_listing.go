@@ -104,7 +104,8 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 
 		// Decouple from the caller's cancellation/deadline while preserving
 		// trace/span values for distributed tracing.
-		persistCtx := context.WithValue(context.WithoutCancel(ctx), lazyListContextKey{}, true)
+		// What it writes is decided on these reads, so none goes to a replica.
+		persistCtx := context.WithValue(WithPrimaryRead(context.WithoutCancel(ctx)), lazyListContextKey{}, true)
 		persistCtx = context.WithValue(persistCtx, lazyFetchContextKey{}, true)
 
 		// Entries listed under p must stay reachable by a walk from the mount

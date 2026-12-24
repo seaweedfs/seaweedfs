@@ -134,8 +134,11 @@ func doListWithSnapshot(ctx context.Context, filerClient FilerClient, fullDirPat
 	}
 	err = filerClient.WithFilerClient(false, func(client SeaweedFilerClient) error {
 		remaining := limit
+		// what was taken came with no position, and one for the rest covers none of it
+		takenUnplaced := false
 		if taken > 0 {
 			snapshotTsNs = actualSnapshotTsNs
+			takenUnplaced = snapshotTsNs == 0
 			if limit != 0 {
 				if remaining -= taken; remaining == 0 {
 					return nil
@@ -143,6 +146,9 @@ func doListWithSnapshot(ctx context.Context, filerClient FilerClient, fullDirPat
 			}
 		}
 		actualSnapshotTsNs, err = DoSeaweedListWithSnapshot(ctx, client, fullDirPath, prefix, take, startFrom, inclusive, remaining, snapshotTsNs)
+		if takenUnplaced {
+			actualSnapshotTsNs = 0
+		}
 		return err
 	})
 	return actualSnapshotTsNs, err

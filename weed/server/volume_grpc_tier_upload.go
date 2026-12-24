@@ -75,7 +75,7 @@ func (vs *VolumeServer) VolumeTierMoveDatToRemote(req *volume_server_pb.VolumeTi
 	// check whether the existing backend storage is the same as requested
 	// if same, skip
 	backendType, backendId := backend.BackendNameToTypeId(req.DestinationBackendName)
-	for _, remoteFile := range v.GetVolumeInfo().GetFiles() {
+	for _, remoteFile := range v.VolumeInfoSnapshot().GetFiles() {
 		if remoteFile.BackendType == backendType && remoteFile.BackendId == backendId {
 			return fmt.Errorf("destination %s already exists", req.DestinationBackendName)
 		}
@@ -113,7 +113,7 @@ func (vs *VolumeServer) VolumeTierMoveDatToRemote(req *volume_server_pb.VolumeTi
 	}); err != nil {
 		// Remove the copy unless the .vif already names it.
 		recorded := false
-		for _, f := range v.GetVolumeInfo().GetFiles() {
+		for _, f := range v.VolumeInfoSnapshot().GetFiles() {
 			if f.Key == key && f.BackendType == backendType && f.BackendId == backendId {
 				recorded = true
 			}

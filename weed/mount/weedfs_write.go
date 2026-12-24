@@ -69,7 +69,7 @@ func (wfs *WFS) saveDataAsChunk(fullPath util.FullPath) filer.SaveDataAsChunkFun
 		if wfs.option.VolumeServerAccess == "filerProxy" {
 			// getCurrentFiler() can change on failover, so read it per attempt.
 			uploadOption.GenUploadUrl = func(host, fileId string) string {
-				return util_http.ProxyChunkUrl(string(wfs.getCurrentFiler()), fileId)
+				return util_http.ProxyChunkUrl(wfs.getCurrentFiler().ToHttpAddress(), fileId)
 			}
 		}
 
