@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/hostlimit"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // THE NAMED CLEANING PROGRESSES PAST ITS WINDOW (INV-MAINTENANCE-NO-PROGRESS-001
@@ -41,9 +42,10 @@ type slowNamedStore struct {
 	list      time.Duration // each listing page
 	del       time.Duration // each object delete
 	hangAt    int           // the delete with this number (from 1) waits until its caller gives up
-	stopped   bool          // set by the test once the pass is stopped
+	stopped   bool          // set by the test the moment the stop or detach returns
+	sent      int           // deletes sent to the store
+	lateSent  int           // deletes sent after stopped
 	deletes   int           // deletes done
-	lateDel   int           // deletes done after stopped
 	first     time.Time     // the first delete's start
 	firstDone time.Time     // the first delete done
 	lastDone  time.Time     // the last delete done
@@ -90,6 +92,10 @@ func (s *slowNamedStore) DeleteEntry(ctx context.Context, dir, name string, expe
 		return s.MemFiler.DeleteEntry(ctx, dir, name, expected)
 	}
 	s.mu.Lock()
+	s.sent++
+	if s.stopped {
+		s.lateSent++
+	}
 	if s.first.IsZero() {
 		s.first = time.Now()
 	}
@@ -106,9 +112,6 @@ func (s *slowNamedStore) DeleteEntry(ctx context.Context, dir, name string, expe
 	if err == nil {
 		s.mu.Lock()
 		s.deletes++
-		if s.stopped {
-			s.lateDel++
-		}
 		if s.firstDone.IsZero() {
 			s.firstDone = time.Now()
 		}
@@ -256,10 +259,21 @@ func (np *namedProgress) recv(t *testing.T, pass *namedPass, what string) error 
 	t.Helper()
 	select {
 	case err := <-pass.ends:
+		synctest.Wait() // the provider records the pass's status after the step returns
 		return err
 	case <-time.After(30 * time.Minute):
 		t.Fatalf("%s: not within 30 min", what)
 		return nil
+	}
+}
+
+// until waits, in steps of a second of bubble time, for cond; at most 10 min.
+func until(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	if err := waits.Poll(ctx, what, time.Second, func(context.Context) (bool, error) { return cond(), nil }); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -400,11 +414,11 @@ func TestBlock12NamedCleanNoStepForAWindowEndsNoProgress(t *testing.T) {
 	})
 }
 
-// (4) A stop and a detach during a long pass (past the window, deletes
-// still running) return promptly; the pass is joined before they return;
-// no delete is made after.
+// (4) A stop, a detach and a plain detach during a long pass (past the
+// window, deletes still running) return promptly; the pass is joined before
+// they return; no delete is sent after.
 func TestBlock12NamedCleanStopAndDetachDuringALongPass(t *testing.T) {
-	for _, how := range []string{"stop", "detach"} {
+	for _, how := range []string{"stop", "detach", "detach-plain"} {
 		t.Run(how, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				np := newNamedProgress(t, 25)
@@ -416,12 +430,10 @@ func TestBlock12NamedCleanStopAndDetachDuringALongPass(t *testing.T) {
 						p.Close()
 					}
 				}()
-				for {
-					if start, _ := pass.started(); !start.IsZero() && time.Since(start) >= 70*time.Second {
-						break
-					}
-					time.Sleep(time.Second)
-				}
+				until(t, "70 s into the pass", func() bool {
+					start, _ := pass.started()
+					return !start.IsZero() && time.Since(start) >= 70*time.Second
+				})
 				select {
 				case err := <-pass.ends:
 					t.Fatalf("the pass ended (%v) before %s: it was not long", err, how)
@@ -437,8 +449,15 @@ func TestBlock12NamedCleanStopAndDetachDuringALongPass(t *testing.T) {
 					if _, _, err := p.DetachVolume(np.ctx, np.id); err != nil {
 						t.Fatalf("detach: %v", err)
 					}
+				case "detach-plain":
+					if _, _, err := p.DetachVolumePlain(np.ctx, np.id); err != nil {
+						t.Fatalf("plain detach: %v", err)
+					}
 				}
 				took := time.Since(t0)
+				slow.mu.Lock()
+				slow.stopped = true
+				slow.mu.Unlock()
 				var passErr error
 				select {
 				case passErr = <-pass.ends:
@@ -446,19 +465,22 @@ func TestBlock12NamedCleanStopAndDetachDuringALongPass(t *testing.T) {
 					t.Fatalf("%s returned while the pass was still running: it was not joined", how)
 				}
 				slow.mu.Lock()
-				slow.stopped = true
 				made := slow.deletes
 				slow.mu.Unlock()
 				closed = true
 				if err := p.Close(); err != nil {
 					t.Fatalf("close: %v", err)
 				}
-				time.Sleep(2 * time.Minute)
+				// Close joined the loop: with every goroutine of the bubble at rest, nothing is left to send a delete.
 				synctest.Wait()
+				lateSent := func() bool { slow.mu.Lock(); defer slow.mu.Unlock(); return slow.lateSent > 0 }
+				if err := waits.Absent(np.ctx, "a delete sent after "+how, waits.MaxAbsent, lateSent); err != nil {
+					t.Fatal(err)
+				}
 				slow.mu.Lock()
-				late := slow.lateDel
+				late := slow.lateSent
 				slow.mu.Unlock()
-				t.Logf("%s during the pass: %v; the pass ended with %v after %d deletes; %d deletes after", how, took, passErr, made, late)
+				t.Logf("%s during the pass: %v; the pass ended with %v after %d deletes; %d deletes sent after", how, took, passErr, made, late)
 				if took > namedStopLimit {
 					t.Fatalf("%s took %v with a pass running; its bound is %v", how, took, namedStopLimit)
 				}
@@ -466,7 +488,7 @@ func TestBlock12NamedCleanStopAndDetachDuringALongPass(t *testing.T) {
 					t.Fatalf("the pass %s cancelled returned success", how)
 				}
 				if late != 0 {
-					t.Fatalf("%d deletes were made after %s returned", late, how)
+					t.Fatalf("%d deletes were sent after %s returned", late, how)
 				}
 			})
 		})
@@ -482,15 +504,11 @@ func TestBlock12NamedCleanACutDuringALongPassKeepsItsObjects(t *testing.T) {
 		slow := &slowNamedStore{MemFiler: np.mf, objects: np.objects, on: true, del: 2 * time.Second}
 		p, pass := np.start(t, slow, 1)
 		defer p.Close()
-		for {
+		until(t, "70 s into the deletes", func() bool {
 			slow.mu.Lock()
-			first := slow.first
-			slow.mu.Unlock()
-			if !first.IsZero() && time.Since(first) >= 70*time.Second {
-				break
-			}
-			time.Sleep(time.Second)
-		}
+			defer slow.mu.Unlock()
+			return !slow.first.IsZero() && time.Since(slow.first) >= 70*time.Second
+		})
 		select {
 		case err := <-pass.ends:
 			t.Fatalf("the pass ended (%v) before the cut: it was not long", err)
