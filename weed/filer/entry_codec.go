@@ -83,7 +83,7 @@ func EntryAttributeToPb(entry *Entry) *filer_pb.FuseAttributes {
 		Crtime:        entry.Attr.Crtime.Unix(),
 		Mtime:         entry.Attr.Mtime.Unix(),
 		MtimeNs:       int32(entry.Attr.Mtime.Nanosecond()),
-		Ctime:         entry.Attr.Ctime.Unix(),
+		Ctime:         ctimeSecondsForPb(entry.Attr),
 		CtimeNs:       int32(entry.Attr.Ctime.Nanosecond()),
 		Atime:         atimeSecondsForPb(entry.Attr),
 		AtimeNs:       atimeNanosForPb(entry.Attr),
@@ -100,6 +100,15 @@ func EntryAttributeToPb(entry *Entry) *filer_pb.FuseAttributes {
 		Rdev:          entry.Attr.Rdev,
 		Inode:         entry.Attr.Inode,
 	}
+}
+
+// ctimeSecondsForPb is 0 for an entry without a ctime, which readers replace
+// with its mtime. The zero time itself is year 1, long before the Unix epoch.
+func ctimeSecondsForPb(attr Attr) int64 {
+	if attr.Ctime.IsZero() {
+		return 0
+	}
+	return attr.Ctime.Unix()
 }
 
 func atimeSecondsForPb(attr Attr) int64 {
@@ -125,7 +134,7 @@ func EntryAttributeToExistingPb(entry *Entry, attr *filer_pb.FuseAttributes) {
 	attr.Crtime = entry.Attr.Crtime.Unix()
 	attr.Mtime = entry.Attr.Mtime.Unix()
 	attr.MtimeNs = int32(entry.Attr.Mtime.Nanosecond())
-	attr.Ctime = entry.Attr.Ctime.Unix()
+	attr.Ctime = ctimeSecondsForPb(entry.Attr)
 	attr.CtimeNs = int32(entry.Attr.Ctime.Nanosecond())
 	attr.Atime = atimeSecondsForPb(entry.Attr)
 	attr.AtimeNs = atimeNanosForPb(entry.Attr)
@@ -153,9 +162,8 @@ func PbToEntryAttribute(attr *filer_pb.FuseAttributes) Attr {
 
 	t.Crtime = time.Unix(attr.Crtime, 0)
 	t.Mtime = time.Unix(attr.Mtime, int64(attr.MtimeNs))
-	if attr.Ctime != 0 {
-		t.Ctime = time.Unix(attr.Ctime, int64(attr.CtimeNs))
-	} else {
+	// Entries without a ctime were stored with the Unix time of the zero time.
+	if t.Ctime = time.Unix(attr.Ctime, int64(attr.CtimeNs)); attr.Ctime == 0 || t.Ctime.IsZero() {
 		t.Ctime = t.Mtime
 	}
 	if attr.Atime != 0 || attr.AtimeNs != 0 {
