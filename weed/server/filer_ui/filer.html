@@ -425,7 +425,8 @@
             return;
         }
         var url = basePath + encodeURIComponent(newName);
-        var originPath = basePath + originName;
+        // basePath is URL-escaped for use in url; mv.from is encoded as a whole.
+        var originPath = decodeURIComponent(basePath) + originName;
         url += '?mv.from=' + encodeURIComponent(originPath);
         var xhr = new XMLHttpRequest();
         xhr.open('POST', url, false);
