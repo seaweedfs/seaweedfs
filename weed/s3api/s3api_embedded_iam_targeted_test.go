@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"testing"
 
@@ -362,69 +363,114 @@ func mustParseIamTargetedTestPolicy(t *testing.T) (doc policy_engine.PolicyDocum
 	return doc
 }
 
-type failingGroupPolicyStore struct {
+// groupStore refuses the writes it is told to, and keeps what another gateway
+// reads each time it is told of a group: the group's inline policies.
+type groupStore struct {
 	*memory.MemoryStore
+	refusePolicy, refuseDelete bool
+	told                       []string
 }
 
-func (failingGroupPolicyStore) PutGroupInlinePolicy(context.Context, string, string, policy_engine.PolicyDocument) error {
-	return errors.New("write refused")
+func (s *groupStore) tell(group string) {
+	names, _ := s.ListGroupInlinePolicies(context.Background(), group)
+	s.told = append(s.told, fmt.Sprintf("%s %v", group, names))
 }
 
-func newGroupWithInlinePolicy(t *testing.T) *EmbeddedIamApiForTest {
+func (s *groupStore) CreateGroup(ctx context.Context, group *iam_pb.Group) error {
+	defer s.tell(group.Name)
+	return s.MemoryStore.CreateGroup(ctx, group)
+}
+
+func (s *groupStore) UpdateGroup(ctx context.Context, group *iam_pb.Group) error {
+	defer s.tell(group.Name)
+	return s.MemoryStore.UpdateGroup(ctx, group)
+}
+
+func (s *groupStore) DeleteGroup(ctx context.Context, groupName string) error {
+	if s.refuseDelete {
+		return errors.New("delete refused")
+	}
+	s.told = append(s.told, "no "+groupName)
+	return s.MemoryStore.DeleteGroup(ctx, groupName)
+}
+
+func (s *groupStore) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, doc policy_engine.PolicyDocument) error {
+	if s.refusePolicy {
+		return errors.New("write refused")
+	}
+	return s.MemoryStore.PutGroupInlinePolicy(ctx, groupName, policyName, doc)
+}
+
+// groups returns what the store has of the groups devs and eng: their inline
+// policies, also when the group itself is gone.
+func (s *groupStore) groups(t *testing.T) map[string][]string {
+	t.Helper()
+	groups := make(map[string][]string)
+	for _, name := range []string{"devs", "eng"} {
+		policies, err := s.ListGroupInlinePolicies(context.Background(), name)
+		require.NoError(t, err)
+		if _, err := s.GetGroup(context.Background(), name); err == nil || len(policies) > 0 {
+			groups[name] = policies
+		}
+	}
+	return groups
+}
+
+// newGroupWithInlinePolicy holds the group devs, with the member alice and the
+// inline policy guard.
+func newGroupWithInlinePolicy(t *testing.T) (*EmbeddedIamApiForTest, *groupStore) {
 	t.Helper()
 	api := NewEmbeddedIamApiForTest()
 	api.mockConfig = nil
+	store := &groupStore{MemoryStore: api.credentialManager.Store.(*memory.MemoryStore)}
+	api.credentialManager.Store = store
 	ctx := context.Background()
-	require.NoError(t, api.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
-	require.NoError(t, api.credentialManager.PutGroupInlinePolicy(ctx, "devs", "guard", policy_engine.PolicyDocument{Version: "2012-10-17"}))
-	return api
+	require.NoError(t, store.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+	require.NoError(t, store.PutGroupInlinePolicy(ctx, "devs", "guard", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+	store.told = nil
+	return api, store
 }
 
 func TestEmbeddedIamGroupRenameCarriesInlinePolicies(t *testing.T) {
-	api := newGroupWithInlinePolicy(t)
-	ctx := context.Background()
+	api, store := newGroupWithInlinePolicy(t)
 
 	executeAction(t, api, url.Values{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"eng"}})
 
-	names, err := api.credentialManager.ListGroupInlinePolicies(ctx, "eng")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"guard"}, names)
-	names, err = api.credentialManager.ListGroupInlinePolicies(ctx, "devs")
-	require.NoError(t, err)
-	assert.Empty(t, names)
-	groups, err := api.credentialManager.ListGroups(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, []string{"eng"}, groups)
-	group, err := api.credentialManager.GetGroup(ctx, "eng")
+	assert.Equal(t, map[string][]string{"eng": {"guard"}}, store.groups(t))
+	group, err := store.GetGroup(context.Background(), "eng")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"alice"}, group.Members)
+	// Another gateway knows the policies of eng before it forgets devs.
+	assert.Equal(t, []string{"eng []", "eng [guard]", "no devs"}, store.told)
 }
 
 func TestEmbeddedIamGroupRenameFailureKeepsOldGroup(t *testing.T) {
-	api := newGroupWithInlinePolicy(t)
-	ctx := context.Background()
-	api.credentialManager.Store = failingGroupPolicyStore{api.credentialManager.Store.(*memory.MemoryStore)}
+	rename := url.Values{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"eng"}}
 
-	_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"eng"}}, false, "")
+	api, store := newGroupWithInlinePolicy(t)
+	store.refusePolicy = true
+	_, iamErr := api.ExecuteAction(context.Background(), rename, false, "")
 	require.NotNil(t, iamErr)
+	assert.Equal(t, map[string][]string{"devs": {"guard"}}, store.groups(t))
 
-	groups, err := api.credentialManager.ListGroups(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, []string{"devs"}, groups)
-	names, err := api.credentialManager.ListGroupInlinePolicies(ctx, "devs")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"guard"}, names)
+	// With both groups complete, their members may do what they could before.
+	api, store = newGroupWithInlinePolicy(t)
+	store.refuseDelete = true
+	_, iamErr = api.ExecuteAction(context.Background(), rename, false, "")
+	require.NotNil(t, iamErr)
+	assert.Equal(t, map[string][]string{"devs": {"guard"}, "eng": {"guard"}}, store.groups(t))
 }
 
 func TestEmbeddedIamDeleteGroupWithInlinePolicy(t *testing.T) {
-	api := newGroupWithInlinePolicy(t)
-	ctx := context.Background()
-	require.NoError(t, api.credentialManager.UpdateGroup(ctx, &iam_pb.Group{Name: "devs"}))
+	api, store := newGroupWithInlinePolicy(t)
+	require.NoError(t, store.UpdateGroup(context.Background(), &iam_pb.Group{Name: "devs"}))
 
-	_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"DeleteGroup"}, "GroupName": {"devs"}}, false, "")
+	_, iamErr := api.ExecuteAction(context.Background(), url.Values{"Action": {"DeleteGroup"}, "GroupName": {"devs"}}, false, "")
 	require.NotNil(t, iamErr)
 	assert.Equal(t, "DeleteConflict", iamErr.Code)
+	assert.Equal(t, map[string][]string{"devs": {"guard"}}, store.groups(t))
 
 	executeAction(t, api, url.Values{"Action": {"DeleteGroupPolicy"}, "GroupName": {"devs"}, "PolicyName": {"guard"}})
 	executeAction(t, api, url.Values{"Action": {"DeleteGroup"}, "GroupName": {"devs"}})
+	assert.Empty(t, store.groups(t))
 }
