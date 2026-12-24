@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -27,6 +28,7 @@ const testPeerFilerIdSuffix = "0000beef"
 func newSharedStoreHarness(t *testing.T, start func(*subscribeHarness) *filer.MetaAggregator) (h *subscribeHarness, ownFlushed, ownTail, peerFlushed []int64) {
 	h = newSubscribeHarness(t)
 	h.f.UniqueFilerId = 0xabcd // testFilerIdSuffix
+	h.f.Dlm.Host = testSelfAddress
 	start(h)
 	h.f.ShareStoreForTesting(h.base - int64(time.Hour))
 
@@ -78,6 +80,31 @@ func TestSubscribeLoop_SharedStoreLocalStreamServesOwnLog(t *testing.T) {
 	all := append(append([]int64(nil), ownFlushed...), peerFlushed...)
 	sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
 	waitForEvents(t, h.subscribeAggregated(0), all, 5*time.Second)
+}
+
+// TestSubscribeLoop_SharedStoreRestartedFilerServesOwnLog: after a restart the
+// local stream serves what this filer's earlier run logged, and no file of a
+// peer from before the start. Only this filer itself, following its own stream,
+// still gets the files of a peer that has left: no other stream carries them.
+func TestSubscribeLoop_SharedStoreRestartedFilerServesOwnLog(t *testing.T) {
+	h, ownFlushed, ownTail, peerFlushed := newSharedStoreHarness(t, (*subscribeHarness).startAggregator)
+	h.f.LocalMetaLogBuffer.ForceFlush()
+	waitForFlushedFiles(t, h, ownTail[len(ownTail)-1])
+	h.f.UniqueFilerId = 0xcafe
+	h.f.ShareStoreForTesting(time.Now().UnixNano())
+
+	own := append(append([]int64(nil), ownFlushed...), ownTail...)
+	all := append(append([]int64(nil), own...), peerFlushed...)
+	sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
+	follower := func(clientId int32, epoch int64) func(*filer_pb.SubscribeMetadataRequest) {
+		return func(req *filer_pb.SubscribeMetadataRequest) { req.ClientId, req.ClientEpoch = clientId, epoch }
+	}
+	waitForEvents(t, h.subscribe(0, follower(0xbeef, 1)), own, 5*time.Second)
+	waitForEvents(t, h.subscribe(0, follower(h.f.UniqueFilerId, 1)), own, 5*time.Second)
+
+	h.f.MetaAggregator.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(testPeerAddress)}, time.Now())
+	waitForEvents(t, h.subscribe(0, follower(0xbeef, 2)), own, 5*time.Second)
+	waitForEvents(t, h.subscribe(0, follower(h.f.UniqueFilerId, 2)), all, 5*time.Second)
 }
 
 // TestSubscribeLoop_SharedStoreDelegatedStreamServesEveryLog: once the peer
@@ -145,5 +172,62 @@ func TestSubscribeLoop_SharedStoreLocalRefsAreOwnFiles(t *testing.T) {
 	}
 	if fmt.Sprint(inline) != fmt.Sprint(ownTail) {
 		t.Errorf("follower got %v after the refs, want the filer's unflushed %v", inline, ownTail)
+	}
+}
+
+// TestSubscribeLoop_FirstEventsAfterAStartReachAPeer: the local stream of a
+// filer that has just started can refer to a peer's log file that ends after
+// events of this filer that are only in memory. It must not go on from there.
+func TestSubscribeLoop_FirstEventsAfterAStartReachAPeer(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		storeShared, named bool
+	}{
+		{"the peer is not known to share the store yet", false, true},
+		{"the file names no writer", true, false},
+		{"the file is left out", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSubscribeHarness(t)
+			h.f.UniqueFilerId = 0xabcd // testFilerIdSuffix
+			h.startAggregator()
+			minute := time.Unix(0, h.base).Truncate(time.Minute).UnixNano()
+			at := func(second int) int64 { return minute + int64(second)*int64(time.Second) }
+			h.f.ShareStoreForTesting(at(10))
+			if !tc.storeShared {
+				h.f.MetaAggregator = nil
+				h.startAggregator()
+			}
+
+			var peerLog []byte
+			for second := range 20 {
+				data, err := proto.Marshal(testEvent(at(second)+1, "peer"))
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				size := make([]byte, 4)
+				util.Uint32toBytes(size, uint32(len(data)))
+				peerLog = append(append(peerLog, size...), data...)
+			}
+			h.appendLogFile(testPeerFilerIdSuffix, time.Unix(0, at(0)), peerLog)
+			if !tc.named {
+				path := util.FullPath(filer.SystemLogDir + time.Unix(0, at(0)).UTC().Format("/2006-01-02/15-04.") + testPeerFilerIdSuffix)
+				entry, err := h.f.FindEntry(context.Background(), path)
+				if err != nil {
+					t.Fatalf("find %s: %v", path, err)
+				}
+				entry.Extended = nil
+				if err := h.f.Store.UpdateEntry(context.Background(), entry); err != nil {
+					t.Fatalf("update %s: %v", path, err)
+				}
+			}
+			own := []int64{at(11), at(12), at(18), at(25)}
+			for _, tsNs := range own {
+				h.append(tsNs)
+			}
+
+			r := h.subscribe(at(5), func(req *filer_pb.SubscribeMetadataRequest) { req.ClientSupportsMetadataChunks = true })
+			waitForEvents(t, r, own, 5*time.Second)
+		})
 	}
 }

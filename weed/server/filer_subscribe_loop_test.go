@@ -302,6 +302,11 @@ func (h *subscribeHarness) appendLogFile(filerId string, startTime time.Time, bu
 			FullPath: fullpath,
 			Attr:     filer.Attr{Crtime: time.Now(), Mtime: time.Now(), Mode: 0644},
 		}
+		writer := testPeerAddress
+		if filerId == testFilerIdSuffix {
+			writer = testSelfAddress
+		}
+		entry.Extended = map[string][]byte{filer.ExtLogWriterKey: []byte(writer)}
 	} else if err != nil {
 		h.t.Errorf("find %s: %v", targetFile, err)
 		return

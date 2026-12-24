@@ -1271,7 +1271,7 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 	if upgradeOnRemotePeer == nil {
 		// A delegated SubscribeMetadata keeps reading every filer's log files:
 		// it stands in for the aggregated stream.
-		ctx = filer.WithOwnLogFiles(ctx)
+		ctx = filer.WithOwnLogFiles(ctx, req.ClientId == fs.filer.UniqueFilerId)
 	}
 
 	// use negative client id to differentiate from addClient()/deleteClient() used in SubscribeMetadata()
@@ -1695,8 +1695,8 @@ func (fs *FilerServer) chunkDiskPass(ctx context.Context, sender metadataStreamS
 	}
 	for filerId, filerRefs := range refsPerFiler {
 		tailTsNs, answeredFileTsNs, ok, complete := fs.filer.LastShippedLogEntryTsNsForFiler(filerRefs)
-		if ok && tailTsNs > cursorTsNs {
-			cursorTsNs = tailTsNs
+		if ok {
+			cursorTsNs = max(cursorTsNs, fs.filer.BoundLogFileEnd(ctx, filerId, tailTsNs))
 		}
 		// Refs the cursor did not reach must re-ship on a later pass: their
 		// content sits above the marker, and sent-state that outlives a

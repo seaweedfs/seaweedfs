@@ -7,12 +7,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 )
 
 var sharedLogTestFilerIds = []int32{0xabcd, 0xbeef}
+
+// sharedLogTestHost is the address of the filer with id.
+func sharedLogTestHost(id int32) pb.ServerAddress {
+	return pb.ServerAddress(fmt.Sprintf("%08x:8888", id))
+}
 
 // newSharedLogTestFilers returns two filers on one store. Each wrote a log
 // file for the minutes 12-29 to 12-31, with one event before and one after the
@@ -38,6 +45,7 @@ func newSharedLogTestFilers(t *testing.T) (filers []*Filer, written map[int32][]
 			file := &Entry{
 				FullPath: util.NewFullPath(string(day.FullPath), fmt.Sprintf("12-%02d.%08x", minute, id)),
 				Chunks:   []*filer_pb.FileChunk{{FileId: fileId, Size: 10}},
+				Extended: map[string][]byte{ExtLogWriterKey: []byte(sharedLogTestHost(id))},
 			}
 			store.entries[string(file.FullPath)] = file
 		}
@@ -51,6 +59,7 @@ func newSharedLogTestFilers(t *testing.T) (filers []*Filer, written map[int32][]
 	for _, id := range sharedLogTestFilerIds {
 		f := newReplayTestFiler(store)
 		f.UniqueFilerId = id
+		f.Dlm = lock_manager.NewDistributedLockManager(sharedLogTestHost(id))
 		f.persistedLogCache = newPersistedLogCache(1 << 20)
 		f.MetaAggregator = &MetaAggregator{}
 		f.MetaAggregator.storeShared.Store(true)
@@ -87,7 +96,7 @@ func collectedRefNames(t *testing.T, f *Filer, ctx context.Context) []string {
 // so a follower of both local streams gets each event once, not once per filer.
 func TestLocalLogReadOnSharedStoreKeepsToOwnFiles(t *testing.T) {
 	filers, written := newSharedLogTestFilers(t)
-	local := WithOwnLogFiles(context.Background())
+	local := WithOwnLogFiles(context.Background(), false)
 
 	delivered := 0
 	for _, f := range filers {
@@ -125,16 +134,58 @@ func TestAggregatedLogReadOnSharedStoreKeepsAllFiles(t *testing.T) {
 	}
 }
 
-// TestLocalLogReadKeepsFilesFromBeforeStart: the id in a log file's name is
-// new on every start, so a file named before this process started may be its
-// earlier run's and stays in the local read.
+// TestLocalLogReadAfterRestartKeepsToOwnFiles: a peer resumes the stream of a
+// restarted filer where the earlier run's ended. It is owed what that run
+// logged, under another id. What the other filers logged meanwhile it already
+// has from their own streams, and would deliver a second time as news.
+func TestLocalLogReadAfterRestartKeepsToOwnFiles(t *testing.T) {
+	filers, written := newSharedLogTestFilers(t)
+	f := filers[0]
+	ownId, peerId := sharedLogTestFilerIds[0], sharedLogTestFilerIds[1]
+	f.UniqueFilerId = 0xcafe
+	f.startedTsNs = time.Date(2026, 10, 25, 12, 32, 0, 0, time.UTC).UnixNano()
+	ownFiles := []string{"12-29.0000abcd", "12-30.0000abcd", "12-31.0000abcd"}
+	allFiles := append([]string{"12-29.0000beef", "12-30.0000beef", "12-31.0000beef"}, ownFiles...)
+	sort.Strings(allFiles)
+
+	for _, tc := range []struct {
+		name          string
+		followingSelf bool
+		peerFollowed  bool
+		wantFiles     []string
+		wantEvents    int
+	}{
+		{"for a peer", false, true, ownFiles, len(written[ownId])},
+		{"for a peer, while another filer is away", false, false, ownFiles, len(written[ownId])},
+		{"for this filer", true, true, ownFiles, len(written[ownId])},
+		{"for this filer, after another one left", true, false, allFiles, len(written[ownId]) + len(written[peerId])},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.MetaAggregator.peerSharesStore = map[pb.ServerAddress]bool{sharedLogTestHost(peerId): tc.peerFollowed}
+			ctx := WithOwnLogFiles(context.Background(), tc.followingSelf)
+			if got := collectedRefNames(t, f, ctx); !equalStrings(got, tc.wantFiles) {
+				t.Errorf("local refs = %v, want %v", got, tc.wantFiles)
+			}
+			if got := readPersistedLogTsNs(t, f, ctx); len(got) != tc.wantEvents {
+				t.Errorf("local read delivered %d events %v, want %d", len(got), got, tc.wantEvents)
+			}
+		})
+	}
+}
+
+// TestLocalLogReadKeepsFilesFromBeforeStart: a file named before this process
+// started that does not name its writer may be the earlier run's, and stays in
+// the local read.
 func TestLocalLogReadKeepsFilesFromBeforeStart(t *testing.T) {
 	filers, _ := newSharedLogTestFilers(t)
 	f := filers[0]
 	f.startedTsNs = time.Date(2026, 10, 25, 12, 30, 50, 0, time.UTC).UnixNano()
+	for _, entry := range f.Store.(*FilerStoreWrapper).defaultStore.(*stubFilerStore).entries {
+		entry.Extended = nil
+	}
 
 	want := []string{"12-29.0000abcd", "12-29.0000beef", "12-30.0000abcd", "12-30.0000beef", "12-31.0000abcd"}
-	if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background())); !equalStrings(got, want) {
+	if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background(), false)); !equalStrings(got, want) {
 		t.Fatalf("local refs = %v, want %v", got, want)
 	}
 }
@@ -146,11 +197,11 @@ func TestLocalLogReadOnOwnStoreKeepsAllFiles(t *testing.T) {
 	f := filers[0]
 	f.MetaAggregator.storeShared.Store(false)
 
-	if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background())); len(got) != 3*len(filers) {
+	if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background(), false)); len(got) != 3*len(filers) {
 		t.Fatalf("local refs = %v, want all %d files", got, 3*len(filers))
 	}
 	f.MetaAggregator = nil
-	if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background())); len(got) != 3*len(filers) {
+	if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background(), false)); len(got) != 3*len(filers) {
 		t.Fatalf("local refs without an aggregator = %v, want all %d files", got, 3*len(filers))
 	}
 }
@@ -191,7 +242,7 @@ func TestLocalLogReadCrossesADayOfOtherFilersFiles(t *testing.T) {
 	nextDayTsNs := time.Date(2026, 10, 26, 0, 5, 10, 0, time.UTC).UnixNano()
 	addSharedLogTestFile(t, f, f.UniqueFilerId, nextDayTsNs)
 
-	if got := readPersistedLogTsNs(t, f, WithOwnLogFiles(context.Background())); fmt.Sprint(got) != fmt.Sprint([]int64{nextDayTsNs}) {
+	if got := readPersistedLogTsNs(t, f, WithOwnLogFiles(context.Background(), false)); fmt.Sprint(got) != fmt.Sprint([]int64{nextDayTsNs}) {
 		t.Fatalf("local read delivered %v, want the next day's own event %d", got, nextDayTsNs)
 	}
 }

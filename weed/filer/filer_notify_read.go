@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
@@ -214,7 +215,7 @@ func (f *Filer) CollectLogFileRefs(ctx context.Context, startPosition log_buffer
 				continue
 			}
 			filerId := getFilerId(hmEntry.Name())
-			if filerId == "" || f.skipsLogFile(ctx, filerId, t.UnixNano()) {
+			if filerId == "" || f.skipsLogFile(ctx, hmEntry, t.UnixNano()) {
 				continue
 			}
 
@@ -388,13 +389,36 @@ func getFilerId(name string) string {
 }
 
 // skipsLogFile reports whether a read under WithOwnLogFiles leaves a log file
-// out: one another filer wrote to a store this filer shares with a peer. Files
-// named before this process started stay: an earlier run may have written them.
-func (f *Filer) skipsLogFile(ctx context.Context, filerId string, fileTsNs int64) bool {
-	if !readsOwnLogFiles(ctx) || f.MetaAggregator == nil || !f.MetaAggregator.storeShared.Load() {
+// out: one another filer wrote to a store this filer shares with a peer. An
+// earlier run of this filer had another id, so the writer named on the file
+// decides for files from before this start. One that names none stays.
+func (f *Filer) skipsLogFile(ctx context.Context, logFile *Entry, fileTsNs int64) bool {
+	own, followingSelf := readsOwnLogFiles(ctx)
+	if !own || f.MetaAggregator == nil || !f.MetaAggregator.storeShared.Load() {
 		return false
 	}
-	return fileTsNs >= f.startedTsNs && filerId != fmt.Sprintf("%08x", f.UniqueFilerId)
+	if getFilerId(logFile.Name()) == fmt.Sprintf("%08x", f.UniqueFilerId) {
+		return false
+	}
+	if fileTsNs >= f.startedTsNs {
+		return true
+	}
+	writer := pb.ServerAddress(logFile.Extended[ExtLogWriterKey])
+	if writer == "" || writer.Equals(f.Dlm.Host) {
+		return false
+	}
+	return !followingSelf || f.MetaAggregator.SharesStore(writer)
+}
+
+// BoundLogFileEnd bounds the position that a read under WithOwnLogFiles takes
+// from the end of a log file. One with another id than this process has can be a
+// peer's, and end after events of this filer that are only in memory. Going on
+// from there would skip those.
+func (f *Filer) BoundLogFileEnd(ctx context.Context, filerId string, endTsNs int64) int64 {
+	if own, _ := readsOwnLogFiles(ctx); own && f.startedTsNs != 0 && filerId != fmt.Sprintf("%08x", f.UniqueFilerId) {
+		return min(endTsNs, f.startedTsNs)
+	}
+	return endTsNs
 }
 
 // logDayListStart returns where a pass lists the log directory of day from.
@@ -501,7 +525,7 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 			glog.Warningf("Invalid log file name format: %s", hourMinuteEntry.Name())
 			continue // Skip files with invalid format
 		}
-		if c.f.skipsLogFile(c.ctx, filerId, t.UnixNano()) {
+		if c.f.skipsLogFile(c.ctx, hourMinuteEntry, t.UnixNano()) {
 			continue
 		}
 		iter, found := v.perFilerIteratorMap[filerId]

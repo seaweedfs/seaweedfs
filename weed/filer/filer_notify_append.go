@@ -31,6 +31,10 @@ func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte
 	return f.commitAppendedChunk(ctx, util.FullPath(targetFile), chunk, ttlSec)
 }
 
+// ExtLogWriterKey names, on a metadata log file, the filer that wrote it. The id
+// in the file's name does not: every start of a filer draws a new one.
+const ExtLogWriterKey = "Seaweed-X-Log-Writer"
+
 // commitAppendedChunk appends an uploaded chunk to the file, releasing the
 // chunk when it cannot be committed: the flush retries with a new upload.
 func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath, chunk *filer_pb.FileChunk, ttlSec int32) error {
@@ -54,6 +58,9 @@ func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath,
 				Gid:    OS_GID,
 				TtlSec: ttlSec,
 			},
+		}
+		if f.Dlm != nil && f.Dlm.Host != "" {
+			entry.Extended = map[string][]byte{ExtLogWriterKey: []byte(f.Dlm.Host)}
 		}
 		if ttlSec > 0 && entry.Crtime.Add(time.Duration(ttlSec)*time.Second).Before(time.Now()) {
 			f.DeleteUncommittedChunks(ctx, []*filer_pb.FileChunk{chunk})
