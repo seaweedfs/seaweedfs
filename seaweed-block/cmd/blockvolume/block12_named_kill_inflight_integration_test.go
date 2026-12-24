@@ -72,7 +72,8 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 		var (
 			mu      sync.Mutex // the writer's state, the history and the signal
 			killing bool
-			sigAt   time.Time
+			sigFrom time.Time // just before the signal is sent
+			sigTo   time.Time // its call returned
 			r       killRound
 			cur     struct {
 				op   string
@@ -96,7 +97,7 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 			ret := time.Now() // before the lock: a return that waits on it keeps its time
 			mu.Lock()
 			if err != nil {
-				switch end := killAnswerEnd(err, false, ret, sigAt, killing); end {
+				switch end := killAnswerEnd(err, false, ret, sigFrom, sigTo, killing); end {
 				case "lost": // a request cut off by the kill: it never wholly left
 				case "before":
 					r.errBefore = fmt.Errorf("%s request: %w", op, err)
@@ -118,13 +119,13 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 			completion := errors.As(err, &se)
 			mu.Lock()
 			defer mu.Unlock()
-			switch end := killAnswerEnd(err, completion, ret, sigAt, killing); end {
+			switch end := killAnswerEnd(err, completion, ret, sigFrom, sigTo, killing); end {
 			case "answered":
 			case "completion":
 				r.completion = fmt.Errorf("%s: %w", op, err)
 				return false
 			case "lost":
-				if op == "write" && cur.left && ret.After(sigAt) {
+				if op == "write" && cur.left {
 					r.openLost = true
 				}
 				return false
@@ -177,9 +178,10 @@ func TestBlock12Named_KillWithWritesInFlight(t *testing.T) {
 		<-ctx.Done()
 		cancel()
 		mu.Lock()
-		killing, sigAt = true, time.Now()
 		r.unflushedAcks, r.open, r.openLeft = answeredOpen, cur.op, cur.left
+		killing, sigFrom = true, time.Now()
 		serr := vol.proc.Signal(syscall.SIGKILL)
+		sigTo = time.Now() // the bracket: an end returned inside it is unknown
 		mu.Unlock()
 		if serr != nil {
 			t.Fatalf("attempt %d: SIGKILL: %v", n, serr)

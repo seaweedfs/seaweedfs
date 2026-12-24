@@ -204,22 +204,29 @@ func killJudge(r killRound) (judged bool, why string, err error) {
 }
 
 // The end of one command's answer, classified from the time it RETURNED
-// (taken before the writer relocks) and the signal's time:
+// (taken before the writer relocks) and the SIGNAL'S BRACKET: the time just
+// before the signal was sent and the time its call returned, both under the
+// writer's lock (the lock cannot stop a socket read inside it):
 //   - "answered": success;
 //   - "completion": the volume answered with a failed status (completion
 //     says so): a failure of the row whatever the lock order;
 //   - "lost": the connection closed (EOF, reset, broken pipe, closed) and
-//     the answer returned after the signal: the kill's doing;
-//   - "before": any other end that returned before the signal: a failure;
-//   - "ambiguous": a timeout or a malformed answer after the signal.
-func killAnswerEnd(err error, completion bool, returned, signal time.Time, signaled bool) string {
+//     the end returned STRICTLY AFTER the signal's call returned: the
+//     kill's doing;
+//   - "before": any other end that returned before the signal was sent: a
+//     failure;
+//   - "ambiguous": an end that returned inside the bracket (unknown, never
+//     an answer), a timeout or a malformed answer after it.
+func killAnswerEnd(err error, completion bool, returned, sigFrom, sigTo time.Time, signaled bool) string {
 	switch {
 	case err == nil:
 		return "answered"
 	case completion:
 		return "completion"
-	case !signaled || !returned.After(signal):
+	case !signaled || !returned.After(sigFrom):
 		return "before"
+	case !returned.After(sigTo):
+		return "ambiguous"
 	}
 	var ne net.Error
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
@@ -352,10 +359,11 @@ func TestKillJudge(t *testing.T) {
 // TestKillAnswerEnd is the red control of the answer's end: a failed
 // completion that returned before the signal but waited on the writer's
 // lock until after it is still a failure; a lost connection counts only
-// when it returned after the signal; a timeout is not judged.
+// when it returned after the signal's call returned (inside the bracket it
+// is unknown); a timeout is not judged.
 func TestKillAnswerEnd(t *testing.T) {
-	sig := time.Unix(100, 0)
-	before, after := sig.Add(-time.Millisecond), sig.Add(time.Millisecond)
+	from, to := time.Unix(100, 0), time.Unix(100, 0).Add(2*time.Millisecond) // the signal's bracket
+	before, inside, after := from.Add(-time.Millisecond), from.Add(time.Millisecond), to.Add(time.Millisecond)
 	reset := fmt.Errorf("nvme Write response: %w", &net.OpError{Op: "read", Err: syscall.ECONNRESET})
 	timeout := fmt.Errorf("nvme Write response: %w", &net.OpError{Op: "read", Err: timeoutErr{}})
 	for _, c := range []struct {
@@ -373,10 +381,13 @@ func TestKillAnswerEnd(t *testing.T) {
 		{"a reset after the signal", reset, false, after, true, "lost"},
 		{"a reset returned before the signal, waiting on the lock", reset, false, before, true, "before"},
 		{"EOF with no signal", fmt.Errorf("x: %w", io.EOF), false, after, false, "before"},
+		{"a reset returned inside the signal's bracket", reset, false, inside, true, "ambiguous"},
+		{"a reset returned at the bracket's end", reset, false, to, true, "ambiguous"},
+		{"a failed completion inside the bracket", errors.New("status 0x6"), true, inside, true, "completion"},
 		{"a timeout after the signal", timeout, false, after, true, "ambiguous"},
 		{"a malformed answer after the signal", errors.New("nvme Write response: type 7"), false, after, true, "ambiguous"},
 	} {
-		if got := killAnswerEnd(c.err, c.completion, c.returned, sig, c.signaled); got != c.want {
+		if got := killAnswerEnd(c.err, c.completion, c.returned, from, to, c.signaled); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
