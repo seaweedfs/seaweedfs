@@ -26,6 +26,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/test/testutil"
 )
 
 // TestMasterHTTPSCertRotation boots `weed master` with HTTPS, confirms
@@ -65,7 +67,8 @@ func TestMasterHTTPSCertRotation(t *testing.T) {
 
 	// Master auto-derives gRPC port as port+10000 when -port.grpc is
 	// unset, so both must fit in uint16. Pin both explicitly.
-	port, grpcPort := getFreeTCPPort(t), getFreeTCPPort(t)
+	ports := testutil.MustAllocatePorts(t, 2)
+	port, grpcPort := ports[0], ports[1]
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -179,7 +182,8 @@ func TestMasterHTTPSCertRotationOnSIGHUP(t *testing.T) {
 		t.Fatalf("write security.toml: %v", err)
 	}
 
-	port, grpcPort := getFreeTCPPort(t), getFreeTCPPort(t)
+	ports := testutil.MustAllocatePorts(t, 2)
+	port, grpcPort := ports[0], ports[1]
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
@@ -288,17 +292,6 @@ func peekServerCert(addr string, caPool *x509.CertPool) (*x509.Certificate, erro
 		return nil, fmt.Errorf("handshake returned empty peer chain")
 	}
 	return state.PeerCertificates[0], nil
-}
-
-func getFreeTCPPort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen ephemeral: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
 }
 
 func findWeedBinary(t *testing.T) string {

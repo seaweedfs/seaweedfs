@@ -21,6 +21,9 @@ func TestNewHttpClientSetsResponseTimeouts(t *testing.T) {
 	if got := c.Transport.IdleConnTimeout; got != idleConnTimeout {
 		t.Errorf("IdleConnTimeout = %v, want %v", got, idleConnTimeout)
 	}
+	if got := c.Transport.ExpectContinueTimeout; got != expectContinueTimeout {
+		t.Errorf("ExpectContinueTimeout = %v, want %v", got, expectContinueTimeout)
+	}
 	// AddDialContext must keep the response timeouts intact.
 	c2, err := NewHttpClient(Client, AddDialContext)
 	if err != nil {
@@ -47,6 +50,9 @@ func TestNewHttpClientSetsResponseTimeouts(t *testing.T) {
 	}
 	if got := cTLS.Transport.IdleConnTimeout; got != idleConnTimeout {
 		t.Errorf("NewHttpClientWithTLS IdleConnTimeout = %v, want %v", got, idleConnTimeout)
+	}
+	if got := cTLS.Transport.ExpectContinueTimeout; got != expectContinueTimeout {
+		t.Errorf("NewHttpClientWithTLS ExpectContinueTimeout = %v, want %v", got, expectContinueTimeout)
 	}
 }
 

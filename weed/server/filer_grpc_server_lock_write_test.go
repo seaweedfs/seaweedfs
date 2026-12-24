@@ -63,7 +63,8 @@ func (c *twoFilers) create(addr pb.ServerAddress, req *filer_pb.CreateEntryReque
 }
 
 // noteStores gives each filer a metadata aggregator that has seen the other
-// filer's store signature, matching its own or not.
+// filer's store signature, matching its own or not, and that it takes renames
+// by their target.
 func (c *twoFilers) noteStores(t *testing.T, shared bool) {
 	t.Helper()
 	for _, pair := range []struct {
@@ -77,7 +78,7 @@ func (c *twoFilers) noteStores(t *testing.T, shared bool) {
 			pair.fs.filer.MetaAggregator = ma
 			t.Cleanup(ma.Shutdown)
 		}
-		ma.NotePeerStoreForTesting(pair.peer, shared)
+		ma.NotePeerStoreForTesting(pair.peer, shared, filer_pb.CapabilityRenameByTarget)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const tierTestBackendName = "tier_test_local_dir.default"
@@ -36,6 +39,8 @@ type tierTestBackend struct {
 
 	lastUploadConcurrency   int
 	lastDownloadConcurrency int
+
+	onDownload func()
 }
 
 func (b *tierTestBackend) ToProperties() map[string]string { return map[string]string{"root": b.root} }
@@ -68,7 +73,11 @@ func (b *tierTestBackend) CopyFile(f *os.File, fn func(progressed int64, percent
 func (b *tierTestBackend) DownloadFile(fileName string, key string, fn func(progressed int64, percentage float32) error, concurrency int) (size int64, err error) {
 	b.mu.Lock()
 	b.lastDownloadConcurrency = concurrency
+	onDownload := b.onDownload
 	b.mu.Unlock()
+	if onDownload != nil {
+		onDownload()
+	}
 	in, err := os.Open(filepath.Join(b.root, key))
 	if err != nil {
 		return 0, err
@@ -378,6 +387,82 @@ func TestTierMoveDatFromRemote_KeepRemote_LeavesReplicaLocal(t *testing.T) {
 	}
 	if !bytes.Equal(gotDat, localDat) {
 		t.Fatalf("local .dat content mismatch: got %d bytes, want %d", len(gotDat), len(localDat))
+	}
+}
+
+// A second tier-down of the same volume must not rewrite the .dat the first
+// one is about to serve.
+func TestTierMoveDatFromRemote_RefusesConcurrentMove(t *testing.T) {
+	b := &tierTestBackend{root: t.TempDir()}
+	backend.BackendStorages[tierTestBackendName] = b
+	t.Cleanup(func() { delete(backend.BackendStorages, tierTestBackendName) })
+
+	dir := t.TempDir()
+	const vid = needle.VolumeId(73)
+	key, localDat := tierUpVolumeOnDisk(t, dir, vid, b)
+	store := newTierTestStore(t, dir)
+	v := store.GetVolume(vid)
+	if v == nil {
+		t.Fatal("tiered volume not loaded by store")
+	}
+
+	started, release := make(chan struct{}), make(chan struct{})
+	var downloads atomic.Int32
+	b.onDownload = func() {
+		if downloads.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+	}
+	vs := &VolumeServer{store: store}
+	req := &volume_server_pb.VolumeTierMoveDatFromRemoteRequest{VolumeId: uint32(vid)}
+	first := make(chan error, 1)
+	go func() { first <- vs.VolumeTierMoveDatFromRemote(req, &fakeTierStream{}) }()
+	<-started
+
+	err := vs.VolumeTierMoveDatFromRemote(req, &fakeTierStream{})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("second tier-down: got %v, want Unavailable", err)
+	}
+	if _, statErr := os.Stat(v.FileName(".dat")); !os.IsNotExist(statErr) {
+		t.Fatalf("the refused tier-down wrote the .dat: %v", statErr)
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatalf("first tier-down: %v", err)
+	}
+	if b.objectExists(key) {
+		t.Fatal("remote object kept after the tier-down")
+	}
+	if got, err := os.ReadFile(v.FileName(".dat")); err != nil || !bytes.Equal(got, localDat) {
+		t.Fatalf("local .dat after tier-down: %d bytes, %v; want %d bytes", len(got), err, len(localDat))
+	}
+}
+
+// A tier move and a copy of the same volume would both write its .dat, and a
+// failed tier-down removes it.
+func TestTierMoveAndVolumeCopyExcludeEachOther(t *testing.T) {
+	vs := &VolumeServer{AllowUntrustedRemoteEndpoints: true}
+	const vid = 74
+	release, err := vs.claimTierMove(vid)
+	if err != nil {
+		t.Fatalf("claim tier move: %v", err)
+	}
+	req := &volume_server_pb.VolumeCopyRequest{VolumeId: vid, SourceDataNode: "127.0.0.1:1"}
+	if err := vs.VolumeCopy(req, &fakeVolumeCopyStream{}); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "tier move") {
+		t.Fatalf("copy during a tier move: got %v, want Unavailable", err)
+	}
+	release()
+
+	guard := vs.volumeCopyGuard(vid)
+	guard.Lock()
+	guard.copying = true
+	guard.Unlock()
+	if _, err := vs.claimTierMove(vid); status.Code(err) != codes.Unavailable {
+		t.Fatalf("tier move during a copy: got %v, want Unavailable", err)
+	}
+	if _, moving := vs.tierMovesInFlight.Load(uint32(vid)); moving {
+		t.Fatal("refused tier move left its claim behind")
 	}
 }
 

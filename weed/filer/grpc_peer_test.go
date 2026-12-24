@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,7 +36,7 @@ func (s *authenticatedPeerServer) authenticate(ctx context.Context, method strin
 }
 
 func (s *authenticatedPeerServer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{Signature: 7}, nil
+	return &filer_pb.GetFilerConfigurationResponse{Signature: 7, Capabilities: []string{"one"}}, nil
 }
 
 func (s *authenticatedPeerServer) TraverseBfsMetadata(*filer_pb.TraverseBfsMetadataRequest, filer_pb.SeaweedFiler_TraverseBfsMetadataServer) error {
@@ -103,8 +104,8 @@ func TestPeerMetadataAuthenticationOnEachAttempt(t *testing.T) {
 		if err := ma.traversePeerMetadata(ctx, f, address); err != nil {
 			t.Fatal(err)
 		}
-		if sig, digest, err := ma.readFilerStoreSignature(ctx, address); err != nil || sig != 7 || digest != "" {
-			t.Fatalf("configuration lookup: signature=%d digest=%q err=%v", sig, digest, err)
+		if sig, digest, capabilities, err := ma.readFilerStoreSignature(ctx, address); err != nil || sig != 7 || digest != "" || !slices.Equal(capabilities, []string{"one"}) {
+			t.Fatalf("configuration lookup: signature=%d digest=%q capabilities=%v err=%v", sig, digest, capabilities, err)
 		}
 		stop := make(chan struct{})
 		_, err := ma.doSubscribeToOneFiler(f, "127.0.0.1:1", address, 1, stop)

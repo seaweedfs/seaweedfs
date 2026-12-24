@@ -58,10 +58,12 @@ enum GunzipError {
 
 /// An upload's charge on the inflight upload bytes, given back and its
 /// waiters notified when the last holder drops it: the handler, or the write
-/// task that carries the upload's body on after the handler is gone.
+/// task that carries the upload's body on after the handler is gone. The
+/// upload's intake ticket is held the same way.
 pub(crate) struct UploadCharge {
     state: Arc<VolumeServerState>,
     bytes: i64,
+    intake: std::sync::OnceLock<crate::server::upload_intake::UploadIntakeTicket>,
 }
 
 impl Drop for UploadCharge {
@@ -3777,7 +3779,43 @@ pub async fn post_handler(
     let upload_charge = Arc::new(UploadCharge {
         state: state.clone(),
         bytes: charged,
+        intake: Default::default(),
     });
+
+    // A primary that forwards to replicas writes for as long as its slowest
+    // replica takes, which says nothing about its own append. An upload limit
+    // already bounds the bodies held, and a body waiting at the gate would
+    // keep its share of the limit from other uploads.
+    let expects_continue = headers
+        .get(header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let gated =
+        expects_continue && limit == 0 && pending.is_some() && (is_replicate || local_copies == 1);
+    if gated {
+        let ticket = state
+            .upload_intakes
+            .enter(vid, |v| state.store.read().unwrap().has_volume(v))
+            .await;
+        let _ = upload_charge.intake.set(ticket);
+    }
+    // Memory may have run short while the upload waited.
+    if gated
+        && !is_replica_forward
+        && let Some(resp) = refuse_for_memory_pressure(
+            &state,
+            &method,
+            request.version(),
+            declared_length,
+            Some(&query),
+            memory_pressure::KIND_WRITE,
+        )
+        .await
+    {
+        if resp.headers().contains_key(header::CONNECTION) {
+            hold_unread_body(request);
+        }
+        return resp;
+    }
 
     let content_type_str = headers
         .get(header::CONTENT_TYPE)
@@ -4033,6 +4071,10 @@ pub async fn post_handler(
             Err(e) => return body_read_error(e),
         }
     };
+
+    if let Some(intake) = upload_charge.intake.get() {
+        intake.body_read();
+    }
 
     let form_value = |name: &str| {
         query_fields
@@ -7874,6 +7916,7 @@ pub(crate) mod tests {
             inflight_upload_bytes: AtomicI64::new(0),
             inflight_download_bytes: AtomicI64::new(0),
             upload_notify: tokio::sync::Notify::new(),
+            upload_intakes: Default::default(),
             download_notify: tokio::sync::Notify::new(),
             data_center: String::new(),
             rack: String::new(),
@@ -7907,6 +7950,7 @@ pub(crate) mod tests {
             state_file_path: String::new(),
             ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            tier_moves_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
@@ -8517,6 +8561,7 @@ pub(crate) mod tests {
         let charge = Arc::new(UploadCharge {
             state: state.clone(),
             bytes,
+            intake: Default::default(),
         });
         write_upload_needle(state, VolumeId(1), n, fsync, Some(pending), charge).await
     }
@@ -12626,6 +12671,59 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn http_uploads_waiting_for_continue_are_written() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let uploads = (0..6u64).map(|i| {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/1,{:x}{TEST_COOKIE:08x}", 0x7e7a_0c00u64 + i))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::EXPECT, "100-continue")
+                .body(Body::from(vec![i as u8; 64 * 1024]))
+                .unwrap();
+            super::super::volume_server::build_admin_router(state.clone()).oneshot(request)
+        });
+        for response in futures::future::join_all(uploads).await {
+            assert_eq!(response.unwrap().status(), StatusCode::CREATED);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_upload_that_waited_into_memory_pressure_is_refused() {
+        use crate::server::upload_intake::UPLOAD_INTAKE_MIN_WINDOW;
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let mut held = Vec::new();
+        for _ in 0..UPLOAD_INTAKE_MIN_WINDOW {
+            held.push(state.upload_intakes.enter(VolumeId(1), |_| true).await);
+        }
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{:x}{TEST_COOKIE:08x}", 0x7e7a_0d00u64))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::EXPECT, "100-continue")
+            .body(Body::from(vec![7u8; 64 * 1024]))
+            .unwrap();
+        let upload = tokio::spawn(
+            super::super::volume_server::build_admin_router(state.clone()).oneshot(request),
+        );
+        for _ in 0..5000 {
+            if state.upload_intakes.waiters(VolumeId(1)) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(state.upload_intakes.waiters(VolumeId(1)), 1);
+        let _lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        drop(held);
+        let response = upload.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
     async fn http_upload_echoes_the_content_md5_with_a_crc32c() {
         use tower::ServiceExt;
         let tmp = tempfile::TempDir::new().unwrap();
@@ -13681,6 +13779,134 @@ Content-Type: application/octet-stream\r\n\r\n"
         }
     }
 
+    /// A handler dropped after it handed its body to the write keeps the
+    /// upload's place in the intake until the write is done, inline and
+    /// through the write queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_dropped_upload_keeps_its_intake_place_until_written() {
+        use crate::server::upload_intake::UPLOAD_INTAKE_MIN_WINDOW;
+        use crate::server::write_queue::{SyncBatchOption, WriteQueue};
+        use crate::storage::volume::needle_write_hook;
+        use std::future::Future;
+        use std::sync::Barrier;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+
+        for (fsync, id) in [(false, 0x6e7a_0d10u64), (true, 0x6e7a_0d13)] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = volume_test_state(&tmp);
+            assert!(
+                state
+                    .write_queue
+                    .set(WriteQueue::new(
+                        state.clone(),
+                        128,
+                        SyncBatchOption::default()
+                    ))
+                    .is_ok()
+            );
+            let vol = state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1;
+            let needle = |data: &[u8]| {
+                let mut n = Needle {
+                    id: NeedleId(id),
+                    cookie: Cookie(TEST_COOKIE),
+                    data: data.to_vec(),
+                    data_size: data.len() as u32,
+                    ..Needle::default()
+                };
+                n.checksum = CRC::new(&n.data);
+                n
+            };
+            let in_append = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let _hook = needle_write_hook::register(NeedleId(id), {
+                let in_append = in_append.clone();
+                let release = release.clone();
+                move |_| {
+                    in_append.wait();
+                    release.wait();
+                }
+            });
+            let earlier = vol.track_pending_write(&needle(b"earlier"));
+            let upload = needle(b"the upload");
+            let incoming = vol.track_incoming_write(&upload);
+            let charge = Arc::new(UploadCharge {
+                state: state.clone(),
+                bytes: 0,
+                intake: Default::default(),
+            });
+            let ticket = state.upload_intakes.enter(VolumeId(1), |_| true).await;
+            ticket.body_read();
+            let _ = charge.intake.set(ticket);
+            let mut others = Vec::new();
+            for _ in 1..UPLOAD_INTAKE_MIN_WINDOW {
+                others.push(state.upload_intakes.enter(VolumeId(1), |_| true).await);
+            }
+            let mut write = Box::pin(write_upload_needle(
+                &state,
+                VolumeId(1),
+                upload,
+                fsync,
+                Some(incoming),
+                charge,
+            ));
+            assert!(
+                write
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(write);
+
+            let waiting = state.clone();
+            let next =
+                tokio::spawn(
+                    async move { waiting.upload_intakes.enter(VolumeId(1), |_| true).await },
+                );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(state.upload_intakes.waiters(VolumeId(1)), 1);
+            drop(earlier);
+            let barrier = in_append.clone();
+            tokio::task::spawn_blocking(move || barrier.wait())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let let_in_during_write = next.is_finished();
+            let barrier = release.clone();
+            tokio::task::spawn_blocking(move || barrier.wait())
+                .await
+                .unwrap();
+            assert!(
+                !let_in_during_write,
+                "fsync={fsync}: let in during the write"
+            );
+            let next = tokio::time::timeout(Duration::from_secs(10), next)
+                .await
+                .unwrap()
+                .unwrap();
+            // A slow fsync can outlast the next upload's wait, which then lets
+            // it in past the window until the write gives its place back.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while state.upload_intakes.admitted(VolumeId(1)) != UPLOAD_INTAKE_MIN_WINDOW
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                state.upload_intakes.admitted(VolumeId(1)),
+                UPLOAD_INTAKE_MIN_WINDOW,
+                "fsync={fsync}: the write kept its place after it was done"
+            );
+            drop((next, others));
+        }
+    }
+
     /// An upload enters the volume when it is handed to its write, not when
     /// the task carrying the write first runs: a write of the same id that
     /// enters after the hand-off waits for the upload, inline and through
@@ -13728,6 +13954,7 @@ Content-Type: application/octet-stream\r\n\r\n"
             let charge = Arc::new(UploadCharge {
                 state: state.clone(),
                 bytes: 0,
+                intake: Default::default(),
             });
             // Handed off but not run: this test's runtime has one thread, and
             // nothing has yielded to the task carrying the write yet.

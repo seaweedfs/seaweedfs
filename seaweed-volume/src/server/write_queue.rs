@@ -45,6 +45,8 @@ pub struct WriteRequest {
     pub queue_permit: Option<OwnedSemaphorePermit>,
     /// Tracked from submission, so a delete cancels the write while it waits.
     pub pending: Option<PendingWrite>,
+    /// Kept until the write is done: an upload's charge for the body.
+    pub hold: Option<Box<dyn Send>>,
 }
 
 /// Maximum number of write requests to batch together.
@@ -169,9 +171,8 @@ impl WriteQueue {
     ///
     /// Returns `Err` if the worker has shut down or the response channel was dropped.
     /// `pending` is the upload's tracking from before its body was read.
-    /// `hold` is kept until the write is handed to its worker or given up,
-    /// also after the caller is gone: an upload's charge for the body the
-    /// write carries.
+    /// `hold` is kept until the write is done or given up, also after the
+    /// caller is gone: an upload's charge for the body the write carries.
     pub async fn submit(
         &self,
         volume_id: VolumeId,
@@ -205,12 +206,15 @@ impl WriteQueue {
         pending.enter();
         let (response_tx, response_rx) = oneshot::channel();
         let queue = self.clone();
-        tokio::spawn(async move {
-            let _hold = hold;
-            queue
-                .enqueue(vol, volume_id, needle, fsync, pending, response_tx)
-                .await;
-        });
+        tokio::spawn(queue.enqueue(
+            vol,
+            volume_id,
+            needle,
+            fsync,
+            pending,
+            response_tx,
+            Box::new(hold),
+        ));
 
         // Wait for the worker to process our request.
         match response_rx.await {
@@ -229,6 +233,7 @@ impl WriteQueue {
         fsync: bool,
         mut pending: PendingWrite,
         mut response_tx: oneshot::Sender<WriteResult>,
+        hold: Box<dyn Send>,
     ) {
         // Compare a rewrite with the record it replaces before the worker
         // takes the volume locks for it, off the async threads: the read
@@ -264,6 +269,7 @@ impl WriteQueue {
             response_tx,
             queue_permit: Some(queue_permit),
             pending: Some(pending),
+            hold: Some(hold),
         };
 
         // A send fails only against a retiring worker's closed channel; the
@@ -413,8 +419,10 @@ fn process_batch(state: Arc<VolumeServerState>, batch: Vec<WriteRequest>) {
     // We use a Vec of (VolumeId, Vec<(Needle, Sender)>) to preserve order
     // and avoid requiring Hash on VolumeId.
     let mut groups: Vec<(VolumeId, VolumeBatch)> = Vec::new();
+    let mut holds = Vec::with_capacity(batch.len());
 
     for req in batch {
+        holds.push(req.hold);
         let vid = req.volume_id;
         let entry = (req.needle, req.fsync, req.response_tx, req.pending);
         if let Some(group) = groups.iter_mut().find(|(v, _)| *v == vid) {
@@ -467,6 +475,7 @@ fn process_batch(state: Arc<VolumeServerState>, batch: Vec<WriteRequest>) {
             let _ = response_tx.send(result);
         }
     }
+    drop(holds);
 }
 
 #[cfg(test)]
@@ -499,6 +508,7 @@ mod tests {
             inflight_upload_bytes: AtomicI64::new(0),
             inflight_download_bytes: AtomicI64::new(0),
             upload_notify: tokio::sync::Notify::new(),
+            upload_intakes: Default::default(),
             download_notify: tokio::sync::Notify::new(),
             data_center: String::new(),
             rack: String::new(),
@@ -532,6 +542,7 @@ mod tests {
             state_file_path: String::new(),
             ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            tier_moves_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
@@ -669,6 +680,7 @@ mod tests {
                     response_tx,
                     queue_permit: None,
                     pending: None,
+                    hold: None,
                 }
             })
             .collect();
@@ -762,6 +774,7 @@ mod tests {
             response_tx,
             queue_permit: None,
             pending: None,
+            hold: None,
         }];
         let writer = {
             let state = state.clone();
