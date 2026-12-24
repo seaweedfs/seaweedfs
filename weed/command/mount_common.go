@@ -50,6 +50,7 @@ func runMount(cmd *Command, args []string) bool {
 		*mountReadRetryTime = time.Second
 	}
 	util.RetryWaitTime = *mountReadRetryTime
+	util.RetryTotalTime = max(*mountRetryTimeLimit, 0)
 
 	// 32 bits, not 64: os.FileMode is uint32, so a wider parse would let a
 	// nonsense umask truncate silently instead of being rejected here.

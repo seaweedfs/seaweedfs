@@ -245,6 +245,12 @@ func (fh *FileHandle) downloadRemoteEntry(ctx context.Context, entry *LockedEntr
 	// wait for a stalled RPC on cancellation.
 	fh.entryLock.Lock()
 	fh.remoteInstallMu.Lock()
+	if base := fh.baseEntry.Load(); base != nil && !sameContentFile(localEntry, base) {
+		// Another file took the name: the handle keeps its own.
+		fh.remoteInstallMu.Unlock()
+		fh.entryLock.Unlock()
+		return fmt.Errorf("%s names another file now", fileFullPath)
+	}
 	switch {
 	case versionTsNs >= fh.entryVersionTsNs.Load():
 		fh.SetEntry(localEntry)

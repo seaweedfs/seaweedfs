@@ -95,6 +95,9 @@ type Volume struct {
 	lastReadAtSecond  atomic.Int64
 	readsCountedSince atomic.Int64
 
+	// Serializes tier changes with .vif saves made through Volume methods.
+	// Tier moves also take superBlockAccessLock to publish the file list to
+	// heartbeats.
 	volumeInfoRWLock sync.RWMutex
 	volumeInfo       *volume_server_pb.VolumeInfo
 	location         *DiskLocation
@@ -776,13 +779,15 @@ func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMes
 }
 
 func (v *Volume) RemoteStorageNameKey() (storageName, storageKey string) {
-	if v.volumeInfo == nil {
+	// Like Version, the heartbeat reads the live value even when status is
+	// pinned. Don't wait on volumeInfoRWLock across a vacuum's .vif I/O.
+	v.superBlockAccessLock.Lock()
+	defer v.superBlockAccessLock.Unlock()
+	files := v.volumeInfo.GetFiles()
+	if len(files) == 0 {
 		return
 	}
-	if len(v.volumeInfo.GetFiles()) == 0 {
-		return
-	}
-	return v.volumeInfo.GetFiles()[0].BackendName(), v.volumeInfo.GetFiles()[0].GetKey()
+	return files[0].BackendName(), files[0].GetKey()
 }
 
 func (v *Volume) IsReadOnly() bool {
@@ -963,7 +968,7 @@ func (v *Volume) PersistReadOnly(readOnly bool, canDelete bool) error {
 	prevReadOnlyCanDelete := v.volumeInfo.ReadOnlyCanDelete
 	v.volumeInfo.ReadOnly = readOnly
 	v.volumeInfo.ReadOnlyCanDelete = readOnly && canDelete
-	if err := v.SaveVolumeInfo(); err != nil {
+	if err := v.saveVolumeInfoLocked(v.volumeInfo); err != nil {
 		// A pre-commit failure (write/sync/close/rename) leaves the old
 		// .vif intact, so roll back in-memory state to match it. A
 		// NotCrashDurableError means the rename already committed the

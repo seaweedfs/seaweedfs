@@ -180,8 +180,8 @@ func compactionPlanningConfigHash(config Config) string {
 	// The open-partition hold and grace change which bins are eligible, and so does the spatial plan (its sort cap and
 	// file order), so a cached answer must not survive a change of any of them. A change of the table property
 	// seaweedfs.compaction.spatial-column is not seen here: the index is keyed on the snapshot, so that waits for the
-	// next write.
-	hash := fmt.Sprintf("target=%d|min=%d|delratio=%d|applydeletes=%t|strategy=%s|sortcap=%d|hold=%t|grace=%d|spatial=%t",
+	// next write. v2: older versions answered no for every table with files of several partition specs.
+	hash := fmt.Sprintf("v2|target=%d|min=%d|delratio=%d|applydeletes=%t|strategy=%s|sortcap=%d|hold=%t|grace=%d|spatial=%t",
 		config.TargetFileSizeBytes, config.MinInputFiles, config.DeleteRatioThresholdPercent, config.ApplyDeletes,
 		config.RewriteStrategy, config.SortMaxInputBytes,
 		config.SpatialHoldOpenPartitions, int64(config.SpatialOpenPartitionGrace/time.Second), config.SpatialClustering)
@@ -285,6 +285,9 @@ func persistPlanningIndex(
 
 	tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
 	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, nil, func(entry *filer_pb.Entry) error {
+		if err := requireUnclaimedRecord(entry, ""); err != nil {
+			return err
+		}
 		existingXattr, ok := entry.Extended[s3tables.ExtendedKeyMetadata]
 		if !ok || len(existingXattr) == 0 {
 			return fmt.Errorf("no metadata xattr on table entry")

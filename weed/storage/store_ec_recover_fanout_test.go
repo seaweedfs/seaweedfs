@@ -400,7 +400,7 @@ func TestDeleteEcShardNeedleForwardsWhenReadSaysDeleted(t *testing.T) {
 
 	got := new(needle.Needle)
 	got.Id = n.Id
-	if _, err := store.DeleteEcShardNeedle(ecVolume, got, n.Cookie); err != ErrorDeleted {
+	if _, err := store.DeleteEcShardNeedle(ecVolume, got, nil); err != ErrorDeleted {
 		t.Fatalf("delete of a needle read as deleted returned %v, want %v", err, ErrorDeleted)
 	}
 	if peer.deletes.Load() != 1 {
@@ -467,7 +467,7 @@ func TestDeleteEcShardNeedleForwardsToTheHolderReadingDeleted(t *testing.T) {
 
 	got := new(needle.Needle)
 	got.Id = n.Id
-	if _, err := store.DeleteEcShardNeedle(ecVolume, got, n.Cookie); err != ErrorDeleted {
+	if _, err := store.DeleteEcShardNeedle(ecVolume, got, nil); err != ErrorDeleted {
 		t.Fatalf("delete of a needle read as deleted returned %v, want %v", err, ErrorDeleted)
 	}
 	if reporter.deletes.Load() != 1 {
@@ -508,7 +508,7 @@ func TestDeleteEcShardNeedleProbeSkipsAStalledHolder(t *testing.T) {
 	go func() {
 		got := new(needle.Needle)
 		got.Id = n.Id
-		_, err := store.DeleteEcShardNeedle(ecVolume, got, n.Cookie)
+		_, err := store.DeleteEcShardNeedle(ecVolume, got, nil)
 		done <- err
 	}()
 	select {
@@ -565,7 +565,7 @@ func TestDeleteEcShardNeedleRetrySkipsAStalledDelete(t *testing.T) {
 	go func() {
 		got := new(needle.Needle)
 		got.Id = n.Id
-		_, err := store.DeleteEcShardNeedle(ecVolume, got, n.Cookie)
+		_, err := store.DeleteEcShardNeedle(ecVolume, got, nil)
 		done <- err
 	}()
 	select {

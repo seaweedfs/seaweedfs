@@ -138,7 +138,7 @@ func TestExclusiveCreateFailsOnNameAnotherMountCreated(t *testing.T) {
 	if fake.stored("/lock") == nil {
 		t.Fatal("an exclusive create should be stored at open")
 	}
-	if fh := a.GetHandle(FileHandleId(outA.Fh)); fh == nil || fh.dirtyMetadata || fh.baseEntry.Load() == nil {
+	if fh := a.GetHandle(FileHandleId(outA.Fh)); fh == nil || fh.dirtyMetadata.Load() || fh.baseEntry.Load() == nil {
 		t.Fatal("the stored create should leave a clean handle over the stored entry")
 	}
 	if st := b.Create(make(chan struct{}), createIn(excl), "lock", &fuse.CreateOut{}); st != fuse.Status(syscall.EEXIST) {

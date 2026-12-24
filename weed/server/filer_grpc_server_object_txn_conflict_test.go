@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -1187,6 +1188,147 @@ func TestObjectDeleteOrPatchUnderARemoteMountKeepsItsPath(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// keepingDeleteOf is a DELETE of entry that keeps its remote object, as one
+// ObjectTransaction that holds only while entry is still what is stored, as
+// remote.cache and remote.meta.sync send.
+func keepingDeleteOf(entry *filer.Entry) *filer_pb.ObjectTransactionRequest {
+	dir, name := entry.FullPath.DirAndName()
+	return &filer_pb.ObjectTransactionRequest{
+		LockKey:   string(entry.FullPath),
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{ifEntryEqual(entry)}},
+		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, KeepRemoteObject: true}},
+	}
+}
+
+// statRecordingRemoteClient records its stats among the calls.
+type statRecordingRemoteClient struct {
+	*renameRemoteClient
+}
+
+func (c statRecordingRemoteClient) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	c.record("stat " + loc.Bucket + loc.Path)
+	return c.renameRemoteClient.StatFile(loc)
+}
+
+// twoFilersOnARemoteMount are two filers on one store, both with /data/m
+// mounted on r1 through client.
+func twoFilersOnARemoteMount(t *testing.T, filers func(t *testing.T) (a, b *FilerServer, store *versionedTxnStore, queue *captureQueue)) (a, b *FilerServer, store *versionedTxnStore, queue *captureQueue, client *renameRemoteClient) {
+	t.Helper()
+	a, b, store, queue = filers(t)
+	client = &renameRemoteClient{}
+	mountTestRemote(t, a.filer, store.renameTestStore, statRecordingRemoteClient{client})
+	mountTestRemote(t, b.filer, store.renameTestStore, statRecordingRemoteClient{client})
+	return a, b, store, queue, client
+}
+
+// A DELETE that keeps the remote object calls no remote, so under a remote
+// mount, or of a remote-backed file, it runs in a store transaction like any
+// other conditional DELETE, and its event still tells filer.remote.sync to
+// leave the remote object alone.
+func TestObjectDeleteKeepingTheRemoteObjectRunsInAStoreTransaction(t *testing.T) {
+	cached := func(p string) *filer.Entry {
+		entry := fileEntryWithChunk(p, 101, storedChunk)
+		entry.Remote = &filer_pb.RemoteEntry{StorageName: "r1", RemoteSize: 4, RemoteMtime: 1700000000}
+		return entry
+	}
+	for _, tc := range []struct {
+		name      string
+		entry     *filer.Entry
+		deletions []string
+	}{
+		{"a cached file under a mount", cached("/data/m/f"), []string{storedChunk}},
+		{"a remote-only file under a mount", remoteOnlyRenameEntry("/data/m/f", 101), nil},
+		{"a local file under a mount", fileEntryWithChunk("/data/m/f", 101, storedChunk), []string{storedChunk}},
+		{"a remote-backed file outside a mount", cached("/ckpt/run/f"), []string{storedChunk}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, store, queue, client := twoFilersOnARemoteMount(t, twoFilersOnOneStore)
+			store.entries[string(tc.entry.FullPath)] = tc.entry
+
+			resp, err := a.ObjectTransaction(context.Background(), keepingDeleteOf(tc.entry))
+
+			checkApplied(t, resp, err)
+			if commits := store.commitCount(); commits != 1 {
+				t.Fatalf("%d store transactions committed, want 1", commits)
+			}
+			checkNotStored(t, store, string(tc.entry.FullPath))
+			checkDeletions(t, a.filer, tc.deletions...)
+			checkEvents(t, queue, string(tc.entry.FullPath))
+			if old := queue.snapshot()[0].notification.GetOldEntry(); !filer.IsMetadataOnlyDelete(old) {
+				t.Fatalf("the delete event's entry %v is not marked metadata-only", old)
+			}
+			if calls := client.recorded(); len(calls) != 0 {
+				t.Fatalf("remote calls %v, want none", calls)
+			}
+			checkNoStampInFlight(t, a)
+		})
+	}
+}
+
+// A conditional DELETE keeping the remote object of a cached file under a
+// remote mount through one filer while a plain write of the file commits
+// through another: the DELETE fails its condition instead of deleting what was
+// written, wherever the write lands between its lookups. A file the other filer
+// deletes meanwhile, keeping the remote object too, is not looked for on the
+// remote inside the transaction.
+func TestConditionalDeleteKeepingTheRemoteObjectKeepsWhatAnotherFilerWroteMeanwhile(t *testing.T) {
+	for _, stores := range conflictStores {
+		for _, tc := range []struct {
+			name      string
+			nth       int32 // the lookup of f by the deleting filer after which the other filer's write commits
+			deletes   bool  // the other filer deletes f instead of writing it
+			conflicts int32 // writes or commits the store refuses
+		}{
+			{"write after the check before the transaction", 1, false, 0},
+			{"write after the lookup in the transaction", 2, false, 1},
+			{"write after the delete's own lookup", 3, false, 1},
+			{"delete after the lookup in the transaction", 2, true, 0},
+		} {
+			t.Run(stores.name+"/"+tc.name, func(t *testing.T) {
+				a, b, store, queue, client := twoFilersOnARemoteMount(t, stores.filers)
+				cached := fileEntryWithChunk("/data/m/f", 101, storedChunk)
+				cached.Remote = &filer_pb.RemoteEntry{StorageName: "r1", RemoteSize: 4, RemoteMtime: 1700000000}
+				store.entries["/data/m/f"] = cached
+				meanwhile(store, "/data/m/f", tc.nth, func() {
+					if tc.deletes {
+						resp, err := b.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/data/m", Name: "f", IsDeleteData: true, KeepRemoteObject: true})
+						if err != nil || resp.Error != "" {
+							t.Errorf("b's delete: %v %v", err, resp)
+						}
+						return
+					}
+					resp, err := b.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/data/m", Entry: &filer_pb.Entry{
+						Name:       "f",
+						Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: 0644, FileSize: 4},
+						Chunks:     []*filer_pb.FileChunk{written(otherChunk, 2)},
+					}})
+					if err != nil || resp.Error != "" {
+						t.Errorf("b's write: %v %v", err, resp)
+					}
+				})
+
+				resp, err := a.ObjectTransaction(context.Background(), keepingDeleteOf(cached))
+
+				checkRefusedCondition(t, resp, err)
+				if conflicts := store.conflicts.Load(); conflicts != tc.conflicts {
+					t.Fatalf("the store refused %d writes or commits, want %d", conflicts, tc.conflicts)
+				}
+				if tc.deletes {
+					checkNotStored(t, store, "/data/m/f")
+				} else {
+					checkChunk(t, store.txnRenameStore, "/data/m/f", otherChunk)
+				}
+				checkDeletions(t, a.filer)
+				checkEvents(t, queue, "/data/m/f")
+				if calls := client.recorded(); len(calls) != 0 {
+					t.Fatalf("remote calls %v, want none", calls)
+				}
+				checkNoStampInFlight(t, a, b)
+			})
+		}
 	}
 }
 

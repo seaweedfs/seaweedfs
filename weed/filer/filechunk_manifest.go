@@ -432,13 +432,25 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 		glog.ErrorfCtx(ctx, "operation LookupFileId %s failed, err: %v", fileId, err)
 		return err
 	}
-	var jwt string
-	if filerJwtFn != nil && len(urlStrings) > 0 && util_http.IsProxyChunkUrl(urlStrings[0]) {
-		jwt = string(filerJwtFn(false))
-	} else {
-		jwt = ChunkReadJwt(urlStrings, fileId)
+	proxy := filerJwtFn != nil && len(urlStrings) > 0 && util_http.IsProxyChunkUrl(urlStrings[0])
+	selectJwt := func() string {
+		if proxy {
+			return string(filerJwtFn(false))
+		}
+		return ChunkReadJwt(urlStrings, fileId)
 	}
-	if _, err = retriedStreamFetchChunkData(ctx, bytesBuffer, urlStrings, jwt, cipherKey, isGzipped, true, 0, 0, refreshUrls(ctx, invalidator, lookupFileIdFn, fileId)); err == nil {
+	refresh := refreshUrls(ctx, invalidator, lookupFileIdFn, fileId)
+	if lookup := refresh; lookup != nil {
+		// the fallback below must not refetch from servers this read moved to
+		refresh = func() []string {
+			fresh := lookup()
+			if len(fresh) > 0 {
+				urlStrings = fresh
+			}
+			return fresh
+		}
+	}
+	if _, err = retriedStreamFetchChunkData(ctx, bytesBuffer, urlStrings, selectJwt, cipherKey, isGzipped, true, 0, 0, refresh); err == nil {
 		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -449,7 +461,7 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 	return retryFetchWithFreshLocations(ctx, invalidator, lookupFileIdFn, fileId, urlStrings, err, func(newUrls []string) error {
 		// the failed attempt may have streamed a partial prefix into the buffer
 		bytesBuffer.Reset()
-		_, retryErr := retriedStreamFetchChunkData(ctx, bytesBuffer, newUrls, jwt, cipherKey, isGzipped, true, 0, 0, nil)
+		_, retryErr := retriedStreamFetchChunkData(ctx, bytesBuffer, newUrls, selectJwt, cipherKey, isGzipped, true, 0, 0, nil)
 		return retryErr
 	})
 }
@@ -457,12 +469,14 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 // retriedStreamFetchChunkData streams a chunk from the first location that
 // answers. refreshUrls may be nil; when a location failed and a later one
 // answered, it is called so the reads that follow start from a fresh list.
-func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrings []string, jwt string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, size int, refreshUrls util_http.RefreshUrlsFunc) (written int64, err error) {
+// selectJwt is called for every request, so a read that waits out an overload
+// does not carry a token that expired meanwhile.
+func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrings []string, selectJwt func() string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, size int, refreshUrls util_http.RefreshUrlsFunc) (written int64, err error) {
 
 	var shouldRetry bool
 	var totalWritten int
 
-	for waitTime := time.Second; waitTime < util.RetryWaitTime; waitTime += waitTime / 2 {
+	for backoff := util.NewRetryBackoff(); backoff.Retrying(); {
 		// Check for context cancellation before starting retry loop
 		select {
 		case <-ctx.Done():
@@ -484,7 +498,7 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 			retriedCnt++
 			var localProcessed int
 			var writeErr error
-			shouldRetry, err = util_http.ReadUrlAsStream(ctx, util_http.AppendQueryParameter(urlString, "readDeleted", "true"), jwt, cipherKey, isGzipped, isFullChunk, offset, size, func(data []byte) {
+			shouldRetry, err = util_http.ReadUrlAsStream(ctx, util_http.AppendQueryParameter(urlString, "readDeleted", "true"), selectJwt(), cipherKey, isGzipped, isFullChunk, offset, size, func(data []byte) {
 				// Check for context cancellation during data processing
 				select {
 				case <-ctx.Done():
@@ -528,11 +542,26 @@ func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrin
 		if err == nil && failed && refreshUrls != nil {
 			refreshUrls()
 		}
-		// all nodes have tried it
-		if retriedCnt == len(urlStrings) {
+		// all nodes have tried it; only a mount's retry time budget waits
+		// for an overloaded one
+		if retriedCnt == len(urlStrings) && (util.RetryTotalTime <= 0 || errors.Is(err, util_http.ErrNotFound)) {
 			break
 		}
 		if err != nil && shouldRetry {
+			if util.RetryTotalTime > 0 && refreshUrls != nil {
+				// a stale list is not an overload to wait out
+				fresh := refreshUrls()
+				refreshUrls = nil
+				if len(fresh) > 0 && !util_http.SameUrls(urlStrings, fresh) {
+					urlStrings = fresh
+					continue
+				}
+			}
+			// after the lookup, so the time it took counts against the budget
+			waitTime, ok := backoff.Next(err)
+			if !ok {
+				break
+			}
 			glog.V(0).InfofCtx(ctx, "retry reading in %v", waitTime)
 			// Sleep with proper context cancellation and timer cleanup
 			timer := time.NewTimer(waitTime)

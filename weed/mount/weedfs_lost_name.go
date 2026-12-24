@@ -88,6 +88,45 @@ func (wfs *WFS) awaitLostName(header *fuse.InHeader, name util.FullPath, since t
 	return fuse.Status(syscall.ESTALE)
 }
 
+// awaitTakenName reports whether the event comes, within lostNameWait, of
+// another client's change that took name from the handle's file. It does not
+// wait when the filer has the file there, nor for a file opened for writing as
+// shortly before: the name may have been gone by then, and the open was meant
+// for what has it now.
+func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
+	start := time.Now()
+	deadline := start.Add(lostNameWait)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	if start.Sub(time.Unix(0, fh.openedToWrite.Load())) < lostNameWait || !wfs.lostNameOnFiler(ctx, fh, name, nil) {
+		return false
+	}
+	// It ends as well when the event leaves the handle at a name which another
+	// client's file has.
+	const poll = 5 * time.Millisecond
+	for fh.takenName.Load() != name {
+		if inode, found := wfs.inodeToPath.GetInode(name); !found || inode != fh.inode {
+			// The table is changed first, then the handle.
+			wait := time.Until(deadline)
+			if wait < poll {
+				wait = poll
+			}
+			if !wfs.metaCache.WaitForEntryInvalidationsWithin(wait) {
+				return false
+			}
+			// A hard-linked file without a name here may have one elsewhere:
+			// a flush of it is not that of a removed file.
+			_, named := wfs.inodeToPath.GetPath(fh.inode)
+			return named == fuse.OK || len(fh.baseEntry.Load().GetHardLinkId()) == 0
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(poll)
+	}
+	return false
+}
+
 type flushNameKey struct{}
 
 // flushName keeps a flush to path: if the file lost it, the flush fails with
@@ -143,5 +182,6 @@ func (fh *FileHandle) undoTruncate(cut *truncateMark) {
 	entry.Name = fh.GetEntry().GetEntry().GetName()
 	fh.SetEntry(entry)
 	fh.sinceBase.Store(nil)
-	fh.dirtyMetadata, fh.dirtyContent, fh.pendingAttrs = false, false, 0
+	fh.dirtyMetadata.Store(false)
+	fh.dirtyContent, fh.pendingAttrs = false, 0
 }

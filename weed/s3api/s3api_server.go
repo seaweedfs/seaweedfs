@@ -3,6 +3,7 @@ package s3api
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1180,17 +1181,17 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) {
 		}, ACTION_READ), "GET"))
 
 		// GetObject, but directory listing is not supported
-		bucket.Methods(http.MethodGet).Path(objectPath).HandlerFunc(track(s3a.AuthWithPublicRead(func(w http.ResponseWriter, r *http.Request) {
+		bucket.Methods(http.MethodGet).Path(objectPath).HandlerFunc(track(s3a.AuthWithPublicRead(refuseObjectSubresource(func(w http.ResponseWriter, r *http.Request) {
 			limitedHandler, _ := s3a.cb.LimitObjectData(s3a.GetObjectHandler, ACTION_READ, memoryPressureRead)
 			limitedHandler(w, r)
-		}, ACTION_READ), "GET"))
+		}), ACTION_READ), "GET"))
 
 		// CopyObject
-		bucket.Methods(http.MethodPut).Path(objectPath).HeadersRegexp("X-Amz-Copy-Source", `(?i).*?(\/|%2F).*?`).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitObjectData(s3a.CopyObjectHandler, ACTION_WRITE, memoryPressureWrite)), "COPY"))
+		bucket.Methods(http.MethodPut).Path(objectPath).HeadersRegexp("X-Amz-Copy-Source", `(?i).*?(\/|%2F).*?`).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitObjectData(refuseObjectSubresource(s3a.CopyObjectHandler), ACTION_WRITE, memoryPressureWrite)), "COPY"))
 		// PutObject
-		bucket.Methods(http.MethodPut).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitObjectData(s3a.PutObjectHandler, ACTION_WRITE, memoryPressureWrite)), "PUT"))
+		bucket.Methods(http.MethodPut).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitObjectData(refuseObjectSubresource(s3a.PutObjectHandler), ACTION_WRITE, memoryPressureWrite)), "PUT"))
 		// DeleteObject
-		bucket.Methods(http.MethodDelete).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.DeleteObjectHandler, ACTION_WRITE)), "DELETE"))
+		bucket.Methods(http.MethodDelete).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(refuseObjectSubresource(s3a.DeleteObjectHandler), ACTION_WRITE)), "DELETE"))
 
 		// raw objects
 
@@ -1682,7 +1683,7 @@ func (s3a *S3ApiServer) ValidateS3Credential(accessKey, secretKey string) (strin
 	if !found {
 		return "", nil, fmt.Errorf("access key not found")
 	}
-	if cred.SecretKey != secretKey {
+	if subtle.ConstantTimeCompare([]byte(cred.SecretKey), []byte(secretKey)) != 1 {
 		return "", nil, fmt.Errorf("invalid secret key")
 	}
 	if identity.Disabled {

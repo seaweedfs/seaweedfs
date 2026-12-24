@@ -96,14 +96,16 @@ type ownLogFilesKey struct{}
 // WithOwnLogFiles makes persisted-log reads under ctx skip the log files other
 // filers wrote to a shared store. The local stream needs it: a peer follows
 // every filer's local stream, and each already carries its own filer's files.
-func WithOwnLogFiles(ctx context.Context) context.Context {
-	return context.WithValue(ctx, ownLogFilesKey{}, true)
+// A filer following itself still reads those of filers it does not follow, such
+// as one that has left: no stream carries them.
+func WithOwnLogFiles(ctx context.Context, followingSelf bool) context.Context {
+	return context.WithValue(ctx, ownLogFilesKey{}, followingSelf)
 }
 
-func readsOwnLogFiles(ctx context.Context) bool {
+func readsOwnLogFiles(ctx context.Context) (own, followingSelf bool) {
 	if ctx == nil {
-		return false
+		return false, false
 	}
-	own, _ := ctx.Value(ownLogFilesKey{}).(bool)
-	return own
+	followingSelf, own = ctx.Value(ownLogFilesKey{}).(bool)
+	return own, followingSelf
 }

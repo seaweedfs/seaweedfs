@@ -6,19 +6,24 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"google.golang.org/grpc/codes"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // streamCreateEntry routes a CreateEntryRequest through the streaming mux
-// if available, falling back to a unary gRPC call on transport errors.
+// if available, falling back to a unary gRPC call on transport errors, and
+// when the filer could not reach the entry's write owner (writeOwnerDown).
 // answerLost, when not nil, is set when a send ended without the filer's
 // answer, or with one the attempt's deadline dropped: the filer may have
-// stored the entry all the same.
+// stored the entry all the same. So may a write owner that went away.
 func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest, answerLost *atomic.Bool) (*filer_pb.CreateEntryResponse, error) {
+	defer wfs.lookupAnswers.change(util.NewFullPath(req.Directory, req.Entry.Name))()
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.CreateEntry(ctx, req)
-		if err == nil || !errors.Is(err, ErrStreamTransport) {
+		if err == nil || !errors.Is(err, ErrStreamTransport) && !writeOwnerDown(err) {
 			return resp, err // success or application error — don't retry
 		}
 		if answerLost != nil {
@@ -40,9 +45,21 @@ func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntry
 	return resp, err
 }
 
+// writeOwnerDown reports an answer over the stream that passes on a failure to
+// reach the entry's write owner. The filer answers so until the lock ring has
+// given the entry another owner, some seconds later, which the retries of the
+// unary call wait out. An error without a status is no answer of the filer: a
+// reply lost near the token's expiry must not be sent again (lostReply). Any
+// other status is a refusal, whatever words its message has.
+func writeOwnerDown(err error) bool {
+	st, answered := util.ServerStatus(err)
+	return answered && (st.Code() == codes.Unavailable || st.Code() == codes.Canceled) && isRetryableFilerCall(err)
+}
+
 // streamUpdateEntry routes an UpdateEntryRequest through the streaming mux
 // if available, falling back to a unary gRPC call on transport errors.
 func (wfs *WFS) streamUpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	defer wfs.lookupAnswers.change(util.NewFullPath(req.Directory, req.Entry.Name))()
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.UpdateEntry(ctx, req)
 		if err == nil || !errors.Is(err, ErrStreamTransport) {
@@ -62,6 +79,7 @@ func (wfs *WFS) streamUpdateEntry(ctx context.Context, req *filer_pb.UpdateEntry
 // streamDeleteEntry routes a DeleteEntryRequest through the streaming mux
 // if available, falling back to a unary gRPC call on transport errors.
 func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	defer wfs.lookupAnswers.change(util.NewFullPath(req.Directory, req.Name))()
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.DeleteEntry(ctx, req)
 		if err == nil || !errors.Is(err, ErrStreamTransport) {

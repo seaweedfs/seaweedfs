@@ -3,6 +3,8 @@ package mount
 import (
 	"container/list"
 	"context"
+	"encoding/binary"
+	"hash/maphash"
 	"runtime"
 	"syscall"
 	"time"
@@ -77,14 +79,18 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
 	fileHandle, openFh, status = wfs.AcquireHandle(ctx, in.NodeId, in.Flags, in.Uid, in.Gid)
+	writes := in.Flags&fuse.O_ANYWRITE != 0
 	// An open told so by AcquireHandle has the thread told as well.
-	if (status == fuse.OK || status == fuse.Status(syscall.ESTALE)) && in.Flags&fuse.O_ANYWRITE != 0 && wfs.resolvedLostName(&in.InHeader) {
+	if (status == fuse.OK || status == fuse.Status(syscall.ESTALE)) && writes && wfs.resolvedLostName(&in.InHeader) {
 		if status == fuse.OK {
 			wfs.ReleaseHandle(openFh)
 		}
 		return fuse.Status(syscall.ESTALE)
 	}
 	if status == fuse.OK {
+		if writes {
+			fileHandle.openedToWrite.Store(time.Now().UnixNano())
+		}
 		openFlags, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
 		if sseStatus != fuse.OK {
 			wfs.ReleaseHandle(openFh)
@@ -106,7 +112,7 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		// An encrypted file bypasses the page cache (encryptedOpenFlags).
 		if openFlags == 0 && in.Flags&fuse.O_ANYWRITE == 0 {
 			if entry := fileHandle.GetEntry(); entry != nil && entry.Attributes != nil {
-				wfs.applyKeepCacheFlag(in.NodeId, entry, out)
+				wfs.applyKeepCacheFlag(in.NodeId, entry, contentHash(fileHandle.baseEntry.Load()), out)
 			}
 		}
 		// OPEN carries no attributes: the kernel reads this entry under the
@@ -144,15 +150,19 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
  * @param ino the inode number
  * @param fi file information
  */
-const openMtimeCacheMaxSize = 8192
 
-// applyKeepCacheFlag compares the entry's mtime (seconds + nanoseconds) against
-// the last-seen value and sets FOPEN_KEEP_CACHE when unchanged.
-func (wfs *WFS) applyKeepCacheFlag(inode uint64, entry *LockedEntry, out *fuse.OpenOut) {
-	currentMtime := [2]int64{entry.Attributes.Mtime, int64(entry.Attributes.MtimeNs)}
+// openMtimeCacheMaxSize bounds openMtimeCache to some 56 MB, which the map
+// keeps once grown. The kernel drops the pages of a file opened again that has
+// no record, so there should be one for every file whose pages it still holds.
+const openMtimeCacheMaxSize = 1 << 20
+
+// applyKeepCacheFlag compares the entry's mtime and the hash of its content
+// against the last-seen ones and sets FOPEN_KEEP_CACHE when unchanged.
+func (wfs *WFS) applyKeepCacheFlag(inode uint64, entry *LockedEntry, content int64, out *fuse.OpenOut) {
+	current := [2]int64{entry.Attributes.Mtime*int64(time.Second) + int64(entry.Attributes.MtimeNs), content}
 	wfs.openMtimeMu.Lock()
 	prev, loaded := wfs.openMtimeCache[inode]
-	if loaded && prev == currentMtime {
+	if loaded && prev == current {
 		out.OpenFlags |= fuse.FOPEN_KEEP_CACHE
 	} else {
 		if len(wfs.openMtimeCache) >= openMtimeCacheMaxSize {
@@ -161,9 +171,28 @@ func (wfs *WFS) applyKeepCacheFlag(inode uint64, entry *LockedEntry, out *fuse.O
 				break
 			}
 		}
-		wfs.openMtimeCache[inode] = currentMtime
+		wfs.openMtimeCache[inode] = current
 	}
 	wfs.openMtimeMu.Unlock()
+}
+
+var contentHashSeed = maphash.MakeSeed()
+
+// contentHash tells the content of an entry from another one: a file can be
+// written over and get its old mtime back, as cp -p does. An open takes it of
+// the handle's base, which is not changed in place as the entry is by writes.
+func contentHash(entry *filer_pb.Entry) int64 {
+	var hash maphash.Hash
+	hash.SetSeed(contentHashSeed)
+	hash.Write(entry.GetContent())
+	var extent [16]byte
+	for _, chunk := range entry.GetChunks() {
+		hash.WriteString(chunk.GetFileIdString())
+		binary.LittleEndian.PutUint64(extent[:8], uint64(chunk.Offset))
+		binary.LittleEndian.PutUint64(extent[8:], chunk.Size)
+		hash.Write(extent[:])
+	}
+	return int64(hash.Sum64())
 }
 
 // invalidateOpenMtimeCache removes an inode's cached mtime so the next Open
@@ -195,6 +224,14 @@ func openMayNotifyKernel(goos string) bool {
 	return goos == "linux"
 }
 
+// kernelTakesLateAttrReply reports whether a kernel that speaks FUSE 7.minor
+// may apply, and trust, an attribute reply after a notify when it had asked for
+// it before. Linux drops such a reply since 5.8 (5ddd9ced9aef), which did not
+// come with a protocol version of its own: 5.2 to 5.9 all speak 7.31.
+func kernelTakesLateAttrReply(minor uint32) bool {
+	return minor < 32
+}
+
 const kernelAttrsMaxSize = 8192
 
 // kernelAttrMargin is added to attrValidSec for the time a reply takes to
@@ -222,13 +259,18 @@ type kernelAttrRecord struct {
 	reply uint64
 	// mixed: two replies differed. The kernel keeps the one it applies first
 	// and drops one it asked for before that, so it may hold either. Also set
-	// when a notify found the kernel without the inode: a reply on its way
-	// creates it, and no later reply tells which of them the kernel keeps.
+	// when a notify found the kernel without the inode (lateAt with
+	// lateAttrReplies): a reply on its way creates it, and no later reply
+	// tells which of them the kernel keeps.
 	mixed bool
 	// unknown: this mount changed the file since, or a notify for it is on
-	// its way. The kernel may hold its attributes all the same, so an open
-	// refreshes; a reply starts over.
+	// its way (not with lateAttrReplies). The kernel may hold its attributes
+	// all the same, so an open refreshes; a reply starts over.
 	unknown bool
+	// lateAt is when the last reply was sent that a notify was meant to retire
+	// and need not have (lateAttrReplies). While the kernel may trust it, an
+	// open sends the notify again, whatever was replied since.
+	lateAt time.Time
 }
 
 // kernelAttrOf is the size and mtime setAttrByPbEntry reports for a regular
@@ -288,7 +330,7 @@ func (wfs *WFS) noteKernelAttr(inode uint64, out *fuse.Attr) {
 		// this mount, does not make the record of a differing one mixed.
 		record := element.Value.(*kernelAttrRecord)
 		mixed := !record.unknown && wfs.kernelAttrTrusted(record.at, now) && (record.mixed || record.kernelAttr != sent)
-		*record = kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: wfs.kernelAttrReplies, mixed: mixed}
+		*record = kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: wfs.kernelAttrReplies, mixed: mixed, lateAt: record.lateAt}
 		wfs.kernelAttrOrder.MoveToBack(element)
 		return
 	}
@@ -340,10 +382,12 @@ func (wfs *WFS) dropKernelAttr(inode uint64) {
 	}
 }
 
-// forgetKernelAttr drops the record of a node id the kernel forgot.
+// forgetKernelAttr drops the records of a node id the kernel forgot, and with
+// it the attributes and the pages they are about.
 func (wfs *WFS) forgetKernelAttr(inode uint64) {
 	wfs.openMtimeMu.Lock()
 	wfs.dropKernelAttr(inode)
+	delete(wfs.openMtimeCache, inode)
 	wfs.openMtimeMu.Unlock()
 }
 
@@ -362,12 +406,27 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	// With no reply it trusts the kernel asks by itself, unless the record of
 	// one it does trust had to be evicted.
 	stale := wfs.kernelAttrTrusted(wfs.kernelAttrsEvictedAt, now)
-	covered := uint64(0)
+	covered, coveredAt := uint64(0), time.Time{}
 	if trusted {
-		stale = record.mixed || record.unknown || record.kernelAttr != current
+		// After a change through this mount the kernel drops the replies from
+		// before it by itself: such a record is unknown and not late.
+		differs := record.mixed || !record.unknown && record.kernelAttr != current
+		if differs && wfs.lateAttrReplies {
+			record.lateAt = record.at
+		}
+		// An evicted record may have been of such a reply for this inode too.
+		stale = differs || record.unknown || wfs.kernelAttrTrusted(record.lateAt, now) || stale && wfs.lateAttrReplies
 		// Kept, as unknown, until the kernel has the notify: an open that
 		// comes before that sends one too, where no record would send none.
-		record.unknown, covered = stale, record.reply
+		// With lateAttrReplies it finds this one's reason in the record, and
+		// unknown would tell it that the reply does not count any more. Of
+		// the replies that carried something else than current only lateAt
+		// counts: one that carries current, during the notify, is no mix.
+		if covered, coveredAt = record.reply, record.at; !wfs.lateAttrReplies {
+			record.unknown = stale
+		} else {
+			record.kernelAttr, record.mixed = current, false
+		}
 	} else {
 		wfs.dropKernelAttr(inode)
 	}
@@ -378,7 +437,7 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	status := kernelInodeNotify(server, inode, -1, 0)
 	if status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
 		glog.V(4).Infof("invalidate kernel attributes of inode %d: %v", inode, status)
-		return // the record stays unknown: the next open tries again
+		return // the record stays: the next open tries again
 	}
 	wfs.openMtimeMu.Lock()
 	defer wfs.openMtimeMu.Unlock()
@@ -389,14 +448,28 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	if status == fuse.ENOENT {
 		// A recorded reply on its way may still create the inode. Mixed, not
 		// unknown, which a later reply clears: the kernel may keep this one.
-		record.mixed, record.unknown = true, false
+		// With lateAttrReplies that reply is late, and one since is compared
+		// with current.
+		if !wfs.lateAttrReplies {
+			record.mixed = true
+		} else if coveredAt.After(record.lateAt) {
+			record.lateAt = coveredAt
+		}
+		record.unknown = false
 		return
 	}
 	// The kernel trusts no reply from before the notify. A reply recorded
 	// since may reach it after the notify, so the record it renewed stays.
-	if record.reply == covered {
-		wfs.dropKernelAttr(inode)
+	if record.reply != covered {
+		return
 	}
+	if !wfs.lateAttrReplies {
+		wfs.dropKernelAttr(inode)
+		return
+	}
+	// This kernel may still apply one from before it: the record stays, for a
+	// later change to be compared with.
+	record.unknown = false
 }
 
 func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {

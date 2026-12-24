@@ -28,10 +28,15 @@ type recursiveFakeFiler struct {
 	lookupCalls    atomic.Int32
 	// lookups that let a remote mount answer a miss
 	remoteLookups atomic.Int32
+	// listings that ask for the files' chunks
+	chunkListings atomic.Int32
 }
 
 func (f *recursiveFakeFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.directoryCalls.Add(1)
+	if !req.ChunksAsEtag && !req.OmitChunks {
+		f.chunkListings.Add(1)
+	}
 	return f.fakeBucketDeleteFiler.ListEntries(req, stream)
 }
 
@@ -48,6 +53,9 @@ func (f *recursiveFakeFiler) LookupDirectoryEntry(ctx context.Context, req *file
 
 func (f *recursiveFakeFiler) ListEntriesRecursive(req *filer_pb.ListEntriesRecursiveRequest, stream filer_pb.SeaweedFiler_ListEntriesRecursiveServer) error {
 	f.recursiveCalls.Add(1)
+	if !req.ChunksAsEtag {
+		f.chunkListings.Add(1)
+	}
 	if f.never {
 		return filer_pb.RecursiveListingNeverError("not any directory")
 	}
@@ -309,6 +317,8 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 		require.Equal(t, want, got)
 		require.Greater(t, filer.directoryCalls.Load(), dirCalls, "the walk listed the page")
 	})
+
+	require.Zero(t, filer.chunkListings.Load(), "no listing needs the files' chunks")
 }
 
 func TestListingSkipsTheUploadsFolder(t *testing.T) {

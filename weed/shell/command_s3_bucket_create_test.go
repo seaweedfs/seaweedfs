@@ -92,6 +92,7 @@ func newBucketCreateTestCommandEnv(t *testing.T, filerServer filer_pb.SeaweedFil
 
 	grpcPort := 48000 + os.Getpid()%1000
 	pb.RegisterLocalGrpcSocket("127.0.0.1", grpcPort, socketPath)
+	pb.InvalidateGrpcConnection(fmt.Sprintf("127.0.0.1:%d", grpcPort))
 
 	cleanup := func() {
 		grpcServer.Stop()

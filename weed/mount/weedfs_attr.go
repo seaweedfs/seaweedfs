@@ -180,6 +180,20 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			}
 		}
 	}
+	// A size other than zero keeps bytes of the remote object, which a later
+	// cache would otherwise install over the new size.
+	if size, ok := input.GetSize(); ok && size != 0 && fh == nil && path != "" && entry.IsInRemoteOnly() {
+		cached, err := wfs.cacheRemoteOnlyEntry(ctx, path)
+		if err != nil {
+			glog.Errorf("setattr %v size=%v: %v", path, size, err)
+			return fuse.EIO
+		}
+		if !sameContentFile(cached, entry) {
+			glog.Errorf("setattr %v size=%v: the name holds another file now", path, size)
+			return fuse.EIO
+		}
+		entry = cached
+	}
 	// Without an open handle a size change is saved like the other attributes:
 	// the remembered entry may be one the filer no longer holds.
 	_, sizeSet := input.GetSize()
@@ -205,6 +219,10 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			if size, ok := input.GetSize(); ok && (size == 0 || !isSSEAtSize(nil, next, size)) {
 				if wormEnforced, _ := wfs.wormEnforcedForEntry(path, next); wormEnforced {
 					return fuse.EPERM
+				}
+				// The filer uncached the object after the cache above.
+				if size != 0 && next.IsInRemoteOnly() {
+					return fuse.Status(syscall.EAGAIN)
 				}
 				g, code := wfs.resizeEntry(ctx, input.NodeId, path, nil, next, size)
 				if code != fuse.OK {
@@ -236,7 +254,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
 		return fuse.OK
 	}
-	if size, ok := input.GetSize(); ok && fh != nil && (fh.dirtyPages.HasWrites() && size < filer.FileSize(entry) || name != "" && fh.dirtyMetadata && !wfs.option.WritebackCache) {
+	if size, ok := input.GetSize(); ok && fh != nil && (fh.dirtyPages.HasWrites() && size < filer.FileSize(entry) || name != "" && fh.dirtyMetadata.Load() && !wfs.option.WritebackCache) {
 		// The truncation below trims chunks; dirty pages it cannot see. Left
 		// alone, pages beyond the new size come back with the next flush and
 		// grow the file again, so turn them into chunks first. Runs before
@@ -267,7 +285,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			// Deferred ahead of the unlocks below so it runs after them: the
 			// flush takes these locks itself.
 			defer func() {
-				if code == fuse.OK && (quotaCut != nil || !wfs.option.WritebackCache || wfs.option.NfsExport) {
+				if _, ok := input.GetSize(); ok && code == fuse.OK && (quotaCut != nil || !wfs.option.WritebackCache || wfs.option.NfsExport) {
 					code = wfs.doFlush(withFlushName(withOverQuotaCut(context.Background(), quotaCut), name, &cut), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
 				}
 			}()
@@ -276,6 +294,14 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		defer wfs.fhLockTable.ReleaseLock(fh.fh, active)
 		if wfs.shuttingDown.Load() {
 			return fuse.EIO
+		}
+		// A size other than zero keeps bytes of the remote object, which a
+		// later cache would otherwise install over the new size.
+		if size, ok := input.GetSize(); ok && size != 0 {
+			if err := fh.cacheRemoteOnlyEntry(cancel); err != nil {
+				glog.Errorf("setattr %v size=%v: %v", path, size, err)
+				return fuse.EIO
+			}
 		}
 		fh.entryLock.Lock()
 		defer fh.entryLock.Unlock()
@@ -288,8 +314,13 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		fh.entry.Lock()
 		defer fh.entry.Unlock()
 		entry = fh.entry.Entry
-		if cut.writes = fh.pageWrites.Load(); fh.dirtyMetadata {
+		if cut.writes = fh.pageWrites.Load(); fh.dirtyMetadata.Load() {
 			name = "" // written to since: goes where the file goes
+		}
+		// The cache may show the object encrypted at the size asked for:
+		// nothing to change, as when that showed before it.
+		if size, ok := input.GetSize(); ok && size != 0 && isSSEAtSize(nil, entry, size) {
+			input.Valid &^= fuse.FATTR_SIZE
 		}
 	}
 
@@ -300,7 +331,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if _, ok := input.GetSize(); ok && fh != nil && path != "" && wfs.IsOverQuotaWithUncommitted() {
 		// Over quota, the flush stores a cut but not the handle's other
 		// unstored changes: refused before anything is cut.
-		if fh.dirtyMetadata || fh.dirtyPages.HasPendingUploads() {
+		if fh.dirtyMetadata.Load() || fh.dirtyPages.HasPendingUploads() {
 			return fuse.Status(syscall.ENOSPC)
 		}
 		quotaCut = &overQuotaCut{}
@@ -347,7 +378,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			// a chown that cleared the set-id bits
 			fh.pendingAttrs |= fuse.FATTR_MODE
 		}
-		fh.dirtyMetadata = true
+		fh.dirtyMetadata.Store(true)
 		if includeSize {
 			fh.dirtyContent = true
 			if quotaCut != nil {

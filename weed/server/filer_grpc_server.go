@@ -58,11 +58,15 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 
 	glog.V(4).InfofCtx(ctx, "LookupDirectoryEntry %s", filepath.Join(req.Directory, req.Name))
 
-	findCtx := ctx
+	findCtx, answeredBy := filer.WithAnsweredBy(filer.WithReplicaRead(ctx))
 	if req.SkipRemoteFetch {
-		findCtx = filer.WithoutRemoteFetch(ctx)
+		findCtx = filer.WithoutRemoteFetch(findCtx)
 	}
 	entry, logTsNs, err := fs.fencedFindEntry(findCtx, util.JoinPath(req.Directory, req.Name))
+	if fs.filer.ReadsReplicas(findCtx, util.JoinPath(req.Directory, req.Name)) && !answeredBy.OnlyPrimary() {
+		// a replica may lag behind the events logged before the read
+		logTsNs = 0
+	}
 
 	if err == filer_pb.ErrNotFound {
 		fs.filer.RemoveExpiredLeftover(ctx, util.JoinPath(req.Directory, req.Name))
@@ -110,7 +114,12 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	lastFileName := req.StartFromFileName
 	includeLastFile := req.InclusiveStartFrom
 	snapshotTsNs := req.SnapshotTsNs
-	if snapshotTsNs == 0 {
+	listCtx := filer.WithReplicaRead(stream.Context())
+	if snapshotTsNs != 0 {
+		// a later page of a listing a filer gave a position: it must hold here too
+		listCtx = filer.WithPrimaryRead(listCtx)
+	} else if !fs.filer.ReadsReplicas(listCtx, util.FullPath(req.Directory)+"/") {
+		// a listing off a replica, which may lag, gets no position
 		snapshotTsNs = fs.listSnapshotTsNs(time.Now().UnixNano())
 	}
 	sentSnapshot := false
@@ -118,7 +127,7 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	for limit > 0 {
 		// entries this page handed over, the hidden ones included
 		var seen int
-		lastFileName, listErr = fs.filer.StreamListDirectoryEntries(stream.Context(), util.FullPath(req.Directory), lastFileName, includeLastFile, int64(paginationLimit), req.Prefix, "", "", func(entry *filer.Entry) (bool, error) {
+		lastFileName, listErr = fs.filer.StreamListDirectoryEntries(listCtx, util.FullPath(req.Directory), lastFileName, includeLastFile, int64(paginationLimit), req.Prefix, "", "", func(entry *filer.Entry) (bool, error) {
 			seen++
 			if scopeHideListEntry(stream.Context(), req.Directory, entry.Name()) {
 				return true, nil
@@ -135,6 +144,8 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 					pbEntry.Attributes.FileSize = filer.FileSize(pbEntry)
 				}
 				pbEntry.Chunks = nil
+			} else if req.ChunksAsEtag {
+				filer.ChunksToETag(pbEntry)
 			}
 			resp := &filer_pb.ListEntriesResponse{
 				Entry: pbEntry,
@@ -172,7 +183,9 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	// No snapshot-only response for empty directories: many consumers (Java
 	// FilerClient, S3 listing) treat any response as an entry. The trailer
 	// carries it instead; older clients ignore trailers.
-	stream.SetTrailer(metadata.Pairs(filer_pb.ListSnapshotTsNsTrailerKey, strconv.FormatInt(snapshotTsNs, 10)))
+	if snapshotTsNs != 0 {
+		stream.SetTrailer(metadata.Pairs(filer_pb.ListSnapshotTsNsTrailerKey, strconv.FormatInt(snapshotTsNs, 10)))
+	}
 
 	return nil
 }
@@ -846,9 +859,9 @@ func failedMutation(i int, err error) *filer_pb.ObjectTransactionResponse {
 // or DELETE under the request's condition, or a PATCH_EXTENDED with or without
 // one. It returns nil otherwise. checked is the entry the condition held on.
 // A delete of a directory lists or deletes its children, and one of a
-// remote-backed file or under a remote mount deletes the remote object, so those
-// keep their path, as does a patch under a remote mount, whose lookup imports
-// the remote entry.
+// remote-backed file or under a remote mount deletes the remote object unless it
+// keeps it, so those keep their path, as does a patch under a remote mount,
+// whose lookup imports the remote entry.
 func (fs *FilerServer) transactedMutation(req *filer_pb.ObjectTransactionRequest, checked *filer.Entry) *filer_pb.ObjectMutation {
 	if req.ConditionAltKey != "" || len(req.Mutations) != 1 || (req.ConditionKey != "" && req.ConditionKey != req.LockKey) {
 		return nil
@@ -865,8 +878,8 @@ func (fs *FilerServer) transactedMutation(req *filer_pb.ObjectTransactionRequest
 		}
 	case filer_pb.ObjectMutation_DELETE:
 		if conditionIsSet(req.Condition) && util.NewFullPath(m.Directory, m.Name) == lockPath &&
-			len(m.MultipartParts) == 0 && !m.RemoveEmptyParent && (checked == nil || !checked.IsDirectory() && checked.Remote == nil) &&
-			!fs.filer.IsUnderRemoteMount(lockPath) {
+			len(m.MultipartParts) == 0 && !m.RemoveEmptyParent && (checked == nil || !checked.IsDirectory()) &&
+			(m.KeepRemoteObject || (checked == nil || checked.Remote == nil) && !fs.filer.IsUnderRemoteMount(lockPath)) {
 			return m
 		}
 	case filer_pb.ObjectMutation_PATCH_EXTENDED:
@@ -927,7 +940,8 @@ func (fs *FilerServer) putInTransaction(ctx context.Context, req *filer_pb.Objec
 // the store refuses the commit for a concurrent write, so a file another filer
 // wrote or replaced since the check fails the condition instead of being
 // deleted. Nothing there is nothing to delete, as before. The event and the
-// chunk deletion wait for the commit.
+// chunk deletion wait for the commit. A remote-backed file is deleted here only
+// when the delete keeps its remote object.
 func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest, m *filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
 	fullpath := util.NewFullPath(m.Directory, m.Name)
 	if m.KeepRemoteObject {
@@ -943,14 +957,15 @@ func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.Ob
 			return fmt.Errorf("find entry %s: %w", fullpath, err)
 		}
 		if entry != nil && writeConditionSatisfied(req.Condition, entry) {
-			if entry.IsDirectory() || entry.Remote != nil {
+			if entry.IsDirectory() || entry.Remote != nil && !m.KeepRemoteObject {
 				// Answered as an error that is not recorded: a retry finds the
 				// directory or the remote-backed file and takes its path.
 				return fmt.Errorf("%s became a directory or remote-backed after it was checked", fullpath)
 			}
 			// Its own lookup misses a file whose TTL ran out since the read
-			// above, which leaves nothing there for the condition.
-			err := fs.filer.DeleteEntryMetaAndData(filer.WithSuppressedMetadataEvents(ctx), fullpath, false, false, false, req.IsFromOtherCluster, req.Signatures, time.Time{})
+			// above, which leaves nothing there for the condition, and does not
+			// fetch from the remote inside the transaction.
+			err := fs.filer.DeleteEntryMetaAndData(filer.WithSuppressedMetadataEvents(filer.WithoutRemoteFetch(ctx)), fullpath, false, false, false, req.IsFromOtherCluster, req.Signatures, time.Time{})
 			if !errors.Is(err, filer_pb.ErrNotFound) {
 				if err == nil {
 					deleted = entry
@@ -1470,22 +1485,29 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		priorName = string(pointer.Extended[rc.NameToKey])
 	}
 
-	// The store streams entries ascending by name. For the lowest-name pick we
-	// only need the first entry, so cap the listing at one; for the highest-name
-	// pick we must scan all and keep the last (the store has no reverse order).
-	// With exclude_name set the first child may be the excluded one, so the cap
-	// is lifted to find the first non-excluded entry.
+	// Only a name-ordered listing can stop at the first eligible child.
+	// With an exclusion, the first child may have to be skipped.
+	dir := util.FullPath(rc.ScanDir)
+	ordered := fs.filer.ListsInNameOrder(dir)
 	limit := int64(math.MaxInt32)
-	if !rc.Descending && rc.ExcludeName == "" {
+	if ordered && !rc.Descending && rc.ExcludeName == "" {
 		limit = 1
 	}
 	var chosen *filer.Entry
-	_, listErr := fs.filer.StreamListDirectoryEntries(ctx, util.FullPath(rc.ScanDir), "", false, limit, "", "", "", func(entry *filer.Entry) (bool, error) {
+	_, listErr := fs.filer.StreamListDirectoryEntries(ctx, dir, "", false, limit, "", "", "", func(entry *filer.Entry) (bool, error) {
 		if rc.ExcludeName != "" && entry.Name() == rc.ExcludeName {
 			return true, nil
 		}
-		chosen = entry
-		return rc.Descending, nil
+		if ordered {
+			chosen = entry
+			return rc.Descending, nil
+		}
+		// Elasticsearch lists by path hash, so either extreme can be anywhere.
+		if chosen == nil || (rc.Descending && entry.Name() > chosen.Name()) ||
+			(!rc.Descending && entry.Name() < chosen.Name()) {
+			chosen = entry
+		}
+		return true, nil
 	})
 	if listErr != nil {
 		return nil, listErr
@@ -2203,7 +2225,7 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 
 	writeCtx, eventSink := filer.WithMetadataEventSink(context.Background())
-	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, nil, false, fs.filer.MaxFilenameLength)
+	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
 
 	return &filer_pb.AppendToEntryResponse{LogTsNs: eventSink.Last().GetTsNs()}, err
 }

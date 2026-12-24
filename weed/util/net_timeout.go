@@ -120,6 +120,18 @@ func (c *Conn) extendDeadline() error {
 	return nil
 }
 
+// idleTimeoutPauser is a connection that can take reading out of its
+// activity timeout while a handler works: a Conn or an in-process connection.
+type idleTimeoutPauser interface {
+	idleTimeout() time.Duration
+	pauseIdleTimeout()
+	resumeIdleTimeout()
+}
+
+func (c *Conn) idleTimeout() time.Duration {
+	return c.Timeout
+}
+
 // pauseIdleTimeout takes reading out of the activity timeout while a handler
 // works on a request it has read in full, and lifts the deadline that the
 // read already waiting (net/http's background read) got from it.
@@ -185,8 +197,8 @@ func ConnContext(ctx context.Context, c net.Conn) context.Context {
 	if tlsConn, ok := c.(interface{ NetConn() net.Conn }); ok {
 		c = tlsConn.NetConn()
 	}
-	if tc, ok := c.(*Conn); ok {
-		return context.WithValue(ctx, connContextKey{}, tc)
+	if pc, ok := c.(idleTimeoutPauser); ok {
+		return context.WithValue(ctx, connContextKey{}, pc)
 	}
 	return ctx
 }
@@ -210,10 +222,10 @@ func ConnFromContext(ctx context.Context) net.Conn {
 }
 
 // PauseIdleTimeoutWhileHandling wraps the handler of an http.Server that
-// serves a Listener and has ConnContext as its ConnContext hook. From the
-// moment a request's body has been read to its end (at once when it has
-// none) until its handler returns, the connection's activity timeout no
-// longer applies to reading: the client is waiting for the answer, so a
+// serves a Listener or an in-process listener and has ConnContext as its
+// ConnContext hook. From the moment a request's body has been read to its
+// end (at once when it has none) until its handler returns, the
+// connection's activity timeout no longer applies to reading: the client is waiting for the answer, so a
 // connection that carries nothing means the server is still at work, not
 // that the client is idle. Reading a body, writing an answer and waiting
 // for the next request stay under the timeout.
@@ -235,8 +247,8 @@ func ConnFromContext(ctx context.Context) net.Conn {
 // paused one answers.
 func PauseIdleTimeoutWhileHandling(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tc, _ := r.Context().Value(connContextKey{}).(*Conn)
-		if tc == nil || tc.Timeout <= 0 || (r.ProtoMajor != 1 && r.ProtoMajor != 2) {
+		tc, _ := r.Context().Value(connContextKey{}).(idleTimeoutPauser)
+		if tc == nil || tc.idleTimeout() <= 0 || (r.ProtoMajor != 1 && r.ProtoMajor != 2) {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -274,7 +286,7 @@ func PauseIdleTimeoutWhileHandling(h http.Handler) http.Handler {
 // idleTimeoutPause holds a connection's activity timeout off reading for
 // one request, from begin until end, at most once.
 type idleTimeoutPause struct {
-	conn *Conn
+	conn idleTimeoutPauser
 
 	mu     sync.Mutex
 	paused bool

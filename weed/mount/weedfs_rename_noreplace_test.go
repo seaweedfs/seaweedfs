@@ -180,7 +180,7 @@ func TestRefusedNoReplaceRenameKeepsWritebackFlush(t *testing.T) {
 	}
 	// Changed after the refusal: the rename's own flush did not carry it.
 	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 })
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	wfs.completeAsyncFlush(fh)
 	if a := fake.stored("/checkpoints/a"); a.GetAttributes().GetFileMode() != 0o600 {
 		t.Fatalf("a at the filer after the deferred flush = %v, want mode 0600: the flush after the refused rename published nothing", a.GetAttributes())
@@ -203,7 +203,7 @@ func TestRenamedOpenHandleKeepsWritebackFlush(t *testing.T) {
 		t.Fatalf("rename a to c = %v, want OK", got)
 	}
 	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 })
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	wfs.completeAsyncFlush(fh)
 	if c := fake.stored("/checkpoints/c"); c.GetAttributes().GetFileMode() != 0o600 {
 		t.Fatalf("c at the filer after the deferred flush = %v, want mode 0600: the flush after the rename published nothing", c.GetAttributes())
@@ -276,7 +276,7 @@ func openWritebackHandle(t *testing.T, wfs *WFS, fake *renameRaceFiler, p util.F
 // close.
 func changeAndClose(wfs *WFS, fh *FileHandle) {
 	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 })
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	wfs.completeAsyncFlush(fh)
 }
 

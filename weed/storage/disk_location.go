@@ -35,7 +35,7 @@ type DiskLocation struct {
 	IdxDirectory           string
 	DiskType               types.DiskType
 	Tags                   []string
-	MaxVolumeCount         int32
+	MaxVolumeCount         int32 // Access atomically after initialization; MaybeAdjustVolumeMax updates it.
 	OriginalMaxVolumeCount int32
 	MinFreeSpace           util.MinFreeSpace
 	AvailableSpace         atomic.Uint64
@@ -459,10 +459,10 @@ func (l *DiskLocation) loadExistingVolumesWithId(needleMapKind NeedleMapKind, ld
 	l.reconcileCompactStates()
 
 	l.concurrentLoadingVolumes(needleMapKind, workerNum, ldbTimeout, diskId)
-	glog.V(2).Infof("Store started on dir: %s with %d volumes max %d (disk ID: %d)", l.Directory, len(l.volumes), l.MaxVolumeCount, diskId)
+	glog.V(2).Infof("Store started on dir: %s with %d volumes max %d (disk ID: %d)", l.Directory, l.VolumesLen(), atomic.LoadInt32(&l.MaxVolumeCount), diskId)
 
 	l.loadAllEcShards(l.ecShardNotifyHandler)
-	glog.V(2).Infof("Store started on dir: %s with %d ec shards (disk ID: %d)", l.Directory, len(l.ecVolumes), diskId)
+	glog.V(2).Infof("Store started on dir: %s with %d ec shards (disk ID: %d)", l.Directory, l.EcShardCount(), diskId)
 
 }
 

@@ -1,10 +1,13 @@
 package auth
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	"golang.org/x/crypto/ssh"
 )
@@ -28,7 +31,7 @@ func (a *PasswordAuthenticator) Enabled() bool {
 	return a.enabled
 }
 
-// Authenticate validates a password for a user
+// Authenticate validates a password for a user.
 func (a *PasswordAuthenticator) Authenticate(conn ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
 	username := conn.User()
 
@@ -39,12 +42,19 @@ func (a *PasswordAuthenticator) Authenticate(conn ssh.ConnMetadata, password []b
 
 	// An empty password is never valid; skip the store so a store without its
 	// own empty-secret check cannot match on zero-length input.
-	if len(password) != 0 && a.userStore.ValidatePassword(username, password) {
-		return &ssh.Permissions{
-			Extensions: map[string]string{
-				"username": username,
-			},
-		}, nil
+	if len(password) != 0 {
+		principal, err := a.userStore.Authenticate(
+			context.Background(),
+			username,
+			user.Credential{Kind: user.CredentialPassword, Password: password},
+			clientIP(conn),
+		)
+		if err == nil && principal != nil {
+			return withPrincipal(nil, principal), nil
+		}
+		if err != nil && !errors.Is(err, user.ErrAuthFailed) {
+			glog.Errorf("sftp password auth store error for %q: %v", username, err)
+		}
 	}
 
 	// Add delay to prevent brute force attacks

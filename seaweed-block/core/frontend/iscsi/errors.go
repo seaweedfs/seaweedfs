@@ -37,6 +37,10 @@ const (
 	ASCNotReady           uint8 = 0x04
 	ASCNotReadyManualIntv uint8 = 0x03
 	ASCQTargetPortStandby uint8 = 0x0B
+
+	ASCQTargetPortUnavailable uint8 = 0x0C
+	ASCQAccessStateTransition uint8 = 0x0A
+
 	// ASCWriteError — T3b: SYNC_CACHE backend-sync failure maps
 	// here per SPC-5 §D.2.14 ("WRITE ERROR" 0x0C/00).
 	ASCWriteError uint8 = 0x0C

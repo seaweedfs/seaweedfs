@@ -1,6 +1,7 @@
 package user
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -13,36 +14,12 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// FileStore implements Store using a JSON file
+// FileStore implements Store and LookupStore using a JSON file.
 type FileStore struct {
 	filePath      string
 	users         map[string]*User
 	maxBcryptCost int // highest cost among the users' hashes, 0 without any
 	mu            sync.RWMutex
-}
-
-// Store defines the interface for user storage and retrieval
-type Store interface {
-	// GetUser retrieves a user by username
-	GetUser(username string) (*User, error)
-
-	// ValidatePassword checks if the password is valid for the user
-	ValidatePassword(username string, password []byte) bool
-
-	// ValidatePublicKey checks if the public key is valid for the user
-	ValidatePublicKey(username string, keyData string) bool
-
-	// GetUserPermissions returns the permissions for a user on a path
-	GetUserPermissions(username string, path string) []string
-
-	// SaveUser saves or updates a user
-	SaveUser(user *User) error
-
-	// DeleteUser removes a user
-	DeleteUser(username string) error
-
-	// ListUsers returns all usernames
-	ListUsers() ([]string, error)
 }
 
 // UserNotFoundError is returned when a user is not found
@@ -189,6 +166,58 @@ func (s *FileStore) saveUsers() error {
 	return nil
 }
 
+// Authenticate verifies cred for username and returns the corresponding Principal.
+func (s *FileStore) Authenticate(ctx context.Context, username string, cred Credential, _ string) (Principal, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	s.mu.RLock()
+	u, ok := s.users[username]
+	maxCost := s.maxBcryptCost
+	s.mu.RUnlock()
+
+	switch cred.Kind {
+	case CredentialPassword:
+		if len(cred.Password) == 0 {
+			return nil, ErrAuthFailed
+		}
+		if ok && CheckPassword(u.Password, cred.Password) {
+			return NewPrincipal(u), nil
+		}
+		// Once the store has bcrypt hashes, a failed login that did not run bcrypt
+		// (unknown, key-only or plaintext user) must not stand out by being faster.
+		if maxCost > 0 && (!ok || bcryptCost(u.Password) == 0) {
+			dummyBcryptCompare(maxCost, cred.Password)
+		}
+		return nil, ErrAuthFailed
+	case CredentialPublicKey:
+		if !ok || len(cred.PublicKey) == 0 {
+			return nil, ErrAuthFailed
+		}
+		for _, key := range u.PublicKeys {
+			if subtle.ConstantTimeCompare([]byte(key), []byte(cred.PublicKey)) == 1 {
+				return NewPrincipal(u), nil
+			}
+		}
+		return nil, ErrAuthFailed
+	default:
+		return nil, ErrAuthFailed
+	}
+}
+
+// Lookup resolves a Principal by username without verifying a credential.
+func (s *FileStore) Lookup(ctx context.Context, username string) (Principal, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	u, err := s.GetUser(username)
+	if err != nil {
+		return nil, err
+	}
+	return NewPrincipal(u), nil
+}
+
 // GetUser returns a user by username
 func (s *FileStore) GetUser(username string) (*User, error) {
 	s.mu.RLock()
@@ -200,69 +229,6 @@ func (s *FileStore) GetUser(username string) (*User, error) {
 	}
 
 	return user, nil
-}
-
-// ValidatePassword checks if the password is valid for the user
-func (s *FileStore) ValidatePassword(username string, password []byte) bool {
-	s.mu.RLock()
-	user, ok := s.users[username]
-	maxCost := s.maxBcryptCost
-	s.mu.RUnlock()
-
-	if len(password) == 0 {
-		return false
-	}
-	if ok && CheckPassword(user.Password, password) {
-		return true
-	}
-	// Once the store has bcrypt hashes, a failed login that did not run bcrypt
-	// (unknown, key-only or plaintext user) must not stand out by being faster.
-	if maxCost > 0 && (!ok || bcryptCost(user.Password) == 0) {
-		dummyBcryptCompare(maxCost, password)
-	}
-	return false
-}
-
-// ValidatePublicKey checks if the public key is valid for the user
-func (s *FileStore) ValidatePublicKey(username string, keyData string) bool {
-	user, err := s.GetUser(username)
-	if err != nil {
-		return false
-	}
-
-	for _, key := range user.PublicKeys {
-		if subtle.ConstantTimeCompare([]byte(key), []byte(keyData)) == 1 {
-			return true
-		}
-	}
-
-	return false
-}
-
-// GetUserPermissions returns the permissions for a user on a path
-func (s *FileStore) GetUserPermissions(username string, path string) []string {
-	user, err := s.GetUser(username)
-	if err != nil {
-		return nil
-	}
-
-	// Check exact path match first
-	if perms, ok := user.Permissions[path]; ok {
-		return perms
-	}
-
-	// Check parent directories
-	var bestMatch string
-	var bestPerms []string
-
-	for p, perms := range user.Permissions {
-		if len(p) > len(bestMatch) && os.IsPathSeparator(p[len(p)-1]) && path[:len(p)] == p {
-			bestMatch = p
-			bestPerms = perms
-		}
-	}
-
-	return bestPerms
 }
 
 // SaveUser saves or updates a user

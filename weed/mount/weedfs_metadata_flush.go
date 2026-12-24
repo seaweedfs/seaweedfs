@@ -67,7 +67,7 @@ func (wfs *WFS) flushOpenFiles() bool {
 	var failed atomic.Bool
 	wfs.forEachOpenHandle(false, func(fh *FileHandle) {
 		lock := wfs.fhLockTable.AcquireLock("flushOpenFiles", fh.fh, util.ExclusiveLock)
-		dirty := fh.dirtyMetadata || fh.sseStage != nil || fh.sseWriteErr != fuse.OK
+		dirty := fh.dirtyMetadata.Load() || fh.sseStage != nil || fh.sseWriteErr != fuse.OK
 		wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 		if !dirty {
 			return
@@ -84,7 +84,7 @@ func (wfs *WFS) forEachOpenHandle(dirtyOnly bool, fn func(fh *FileHandle)) {
 	var handles []*FileHandle
 	wfs.fhMap.RLock()
 	for _, fh := range wfs.fhMap.inode2fh {
-		if !dirtyOnly || fh.dirtyMetadata {
+		if !dirtyOnly || fh.dirtyMetadata.Load() {
 			handles = append(handles, fh)
 		}
 	}
@@ -133,7 +133,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	defer release()
 
 	// Double-check dirty flag under lock
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		return nil
 	}
 	// Unlink marks under this lock; publishing would recreate the name.

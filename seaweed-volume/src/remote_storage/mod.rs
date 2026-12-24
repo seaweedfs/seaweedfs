@@ -23,6 +23,8 @@ pub enum RemoteStorageError {
     TypeNotFound(String),
     #[error("remote object not found: {0}")]
     ObjectNotFound(String),
+    #[error("remote object changed: {0}")]
+    ObjectChanged(String),
     #[error("remote storage error: {0}")]
     Other(String),
     #[error("io error: {0}")]

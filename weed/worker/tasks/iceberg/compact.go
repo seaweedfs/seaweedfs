@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1102,6 +1104,8 @@ func readEqualityDeleteFile(
 		return nil, fmt.Errorf("resolve columns in %s: %w", filePath, err)
 	}
 
+	types := equalityKeyTypes(fieldIDs, icebergSchema)
+
 	result := make(map[string]struct{})
 	rows := make([]parquet.Row, 256)
 	for {
@@ -1112,7 +1116,7 @@ func readEqualityDeleteFile(
 		}
 		n, readErr := reader.ReadRows(rows)
 		for i := 0; i < n; i++ {
-			key := buildEqualityKey(rows[i], colIndices)
+			key := buildEqualityKey(rows[i], colIndices, types)
 			result[key] = struct{}{}
 		}
 		if readErr != nil {
@@ -1126,23 +1130,84 @@ func readEqualityDeleteFile(
 }
 
 // buildEqualityKey builds a composite string key from specific column values
-// in a row. Each value is serialized as "kind:length:value" to avoid ambiguity
-// between types (e.g., int 123 vs string "123") and to prevent collisions from
-// values containing separator characters. A negative column index is a field
-// the file lacks: the value there is null.
-func buildEqualityKey(row parquet.Row, colIndices []int) string {
-	if len(colIndices) == 1 {
-		v := equalityKeyValue(row, colIndices[0])
-		s := v.String()
-		return fmt.Sprintf("%d:%d:%s", v.Kind(), len(s), s)
-	}
+// in a row, one per entry of types, the columns' Iceberg types. Each value is
+// serialized with its length, to prevent collisions from values containing
+// separator characters. A negative column index is a field the file lacks: the
+// value there is null.
+func buildEqualityKey(row parquet.Row, colIndices []int, types []iceberg.Type) string {
 	var b strings.Builder
-	for _, idx := range colIndices {
-		v := equalityKeyValue(row, idx)
-		s := v.String()
-		fmt.Fprintf(&b, "%d:%d:%s", v.Kind(), len(s), s)
+	for i, idx := range colIndices {
+		s := equalityKeyString(equalityKeyValue(row, idx), types[i])
+		b.WriteString(strconv.Itoa(len(s)))
+		b.WriteByte(':')
+		b.WriteString(s)
 	}
 	return b.String()
+}
+
+// equalityKeyString renders a value so that two values of one column are equal
+// as strings exactly when Iceberg holds them equal, whatever Parquet type each
+// file stores the column in: a file written before the column's type was
+// widened keeps the narrower one, and writers store one decimal differently.
+func equalityKeyString(v parquet.Value, typ iceberg.Type) string {
+	kind := v.Kind()
+	switch typ.(type) {
+	case iceberg.Int32Type, iceberg.Int64Type:
+		if kind == parquet.Int32 || kind == parquet.Int64 {
+			return "i" + v.String()
+		}
+	case iceberg.Float32Type, iceberg.Float64Type:
+		// a float is compared as the double it widens to
+		switch kind {
+		case parquet.Float:
+			return "f" + strconv.FormatFloat(float64(v.Float()), 'g', -1, 64)
+		case parquet.Double:
+			return "f" + v.String()
+		}
+	case iceberg.TimestampType, iceberg.TimestampNsType:
+		// a v3 table may turn a date, counted in days, into a timestamp
+		if kind == parquet.Int32 {
+			perDay := 24 * time.Hour.Microseconds()
+			if _, ok := typ.(iceberg.TimestampNsType); ok {
+				perDay = 24 * time.Hour.Nanoseconds()
+			}
+			// one beyond the timestamp's range equals none, and stays a date
+			if days := int64(v.Int32()); days*perDay/perDay == days {
+				return strconv.Itoa(int(parquet.Int64)) + ":" + strconv.FormatInt(days*perDay, 10)
+			}
+		}
+	case iceberg.DecimalType:
+		// the scale is the column's, so the unscaled values decide
+		switch kind {
+		case parquet.Int32, parquet.Int64:
+			return "d" + v.String()
+		case parquet.ByteArray, parquet.FixedLenByteArray:
+			return "d" + unscaledDecimal(v.ByteArray()).String()
+		}
+	}
+	// any other column is stored in one way, and a null has its own kind
+	return strconv.Itoa(int(kind)) + ":" + v.String()
+}
+
+// unscaledDecimal reads a decimal's big-endian two's complement bytes.
+func unscaledDecimal(raw []byte) *big.Int {
+	n := new(big.Int).SetBytes(raw)
+	if len(raw) > 0 && raw[0]&0x80 != 0 {
+		n.Sub(n, new(big.Int).Lsh(big.NewInt(1), uint(8*len(raw))))
+	}
+	return n
+}
+
+// equalityKeyTypes returns the Iceberg types of an equality delete's columns,
+// which resolveEqualityColIndices has found in the schema.
+func equalityKeyTypes(fieldIDs []int, icebergSchema *iceberg.Schema) []iceberg.Type {
+	types := make([]iceberg.Type, len(fieldIDs))
+	for i, id := range fieldIDs {
+		if field, ok := icebergSchema.FindFieldByID(id); ok {
+			types[i] = field.Type
+		}
+	}
+	return types
 }
 
 func equalityKeyValue(row parquet.Row, idx int) parquet.Value {
@@ -1507,6 +1572,7 @@ func mergeParquetFilesInto(
 
 type resolvedEqDeleteGroup struct {
 	colIndices []int
+	types      []iceberg.Type
 	keys       map[string]int64 // key -> highest data sequence number of a delete carrying it
 }
 
@@ -1537,7 +1603,7 @@ func resolveEqualityDeleteGroupsForSchema(
 		if err != nil {
 			return nil, err
 		}
-		resolved = append(resolved, resolvedEqDeleteGroup{colIndices: indices, keys: g.Keys})
+		resolved = append(resolved, resolvedEqDeleteGroup{colIndices: indices, types: equalityKeyTypes(g.FieldIDs, icebergSchema), keys: g.Keys})
 	}
 	return resolved, nil
 }
@@ -1598,7 +1664,7 @@ func visitFilteredParquetRows(
 
 				deleted := false
 				for _, g := range resolvedEqGroups {
-					key := buildEqualityKey(rows[i], g.colIndices)
+					key := buildEqualityKey(rows[i], g.colIndices, g.types)
 					if deleteSeq, ok := g.keys[key]; ok && deleteSeq > dataSeq {
 						deleted = true
 						break

@@ -204,7 +204,7 @@ func TestAppendFlushAfterPeerAttributeChange(t *testing.T) {
 				e.Chunks = append(e.Chunks, appended)
 				e.Attributes.FileSize = 512
 			})
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 
 			peer.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
 			peer.inodeToPath.Lookup(path, 1, false, false, 42, true)

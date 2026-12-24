@@ -20,8 +20,8 @@ func TestCSICreateVolumeCapacityCapBeforeProvision(t *testing.T) {
 	p.calls = nil
 	req.CapacityRange.RequiredBytes = capBytes + 4096
 	_, err := s.CreateVolume(context.Background(), req)
-	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "16 TiB - 4 KiB") {
-		t.Fatalf("want clear InvalidArgument, got %v", err)
+	if status.Code(err) != codes.OutOfRange || !strings.Contains(err.Error(), "16 TiB - 4 KiB") {
+		t.Fatalf("want clear OutOfRange, got %v", err)
 	}
 	if len(p.calls) != 0 {
 		t.Fatal("oversized request reached provisioner")

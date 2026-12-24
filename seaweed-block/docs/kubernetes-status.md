@@ -105,6 +105,7 @@ These are narrow alpha claims tied to documented gates. See
 - Automatic cleanup execution, host repair, or PVC/PV/workload deletion.
   Delete-safety uses externally supplied cleanup evidence.
 - Backup, snapshot, or restore.
+- Raw block volumes (`volumeMode: Block`); only file system volumes are provisioned.
 - Returned-replica rebuild traffic, frontend publication after failback, or
   automatic deployed failback. The failback runtime path is explicit, opt-in,
   and source-gated until a release smoke validates it on published images.

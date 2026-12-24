@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/util/mem"
@@ -542,9 +543,9 @@ func (s *SingleChunkCacher) startCaching() {
 
 	// not a request's context: other readers may wait on this download via s.done
 	// and it is cancelled only when removeConsumedLocked drops the cacher
-	data, fetchErr := s.fetchChunkData(s.ctx, urlStrings)
+	data, triedUrls, fetchErr := s.fetchChunkData(s.ctx, urlStrings)
 	if fetchErr != nil {
-		data, fetchErr = s.retryFetchAfterCacheInvalidation(s.ctx, urlStrings, fetchErr)
+		data, fetchErr = s.retryFetchAfterCacheInvalidation(s.ctx, triedUrls, fetchErr)
 	}
 	// a cancelled fetch can return a partly filled buffer without an error
 	if fetchErr == nil && s.ctx.Err() != nil {
@@ -582,7 +583,10 @@ func (s *SingleChunkCacher) hasCompletedError() bool {
 	return s.err != nil
 }
 
-func (s *SingleChunkCacher) fetchChunkData(ctx context.Context, urlStrings []string) ([]byte, error) {
+// fetchChunkData also returns the locations the read ended on: under a time
+// budget the fallback must not give servers it moved to a second budget.
+// Without one, the fallback keeps its own pass over them, as it always did.
+func (s *SingleChunkCacher) fetchChunkData(ctx context.Context, urlStrings []string) ([]byte, []string, error) {
 	// Allocate buffer and download without holding the lock.
 	// This allows multiple downloads to proceed in parallel.
 	data := mem.Allocate(s.chunkSize)
@@ -590,19 +594,29 @@ func (s *SingleChunkCacher) fetchChunkData(ctx context.Context, urlStrings []str
 		// the buffers of hedged requests count against the budget too
 		ctx = util_http.WithScratchBudget(ctx, s.parent.budget)
 	}
-	_, fetchErr := s.parent.fetchChunkDataFn(ctx, data, urlStrings, s.cipherKey, s.isGzipped, true, 0, s.chunkFileId, refreshUrls(ctx, s.parent.cacheInvalidator, s.lookupFileId, s.chunkFileId))
+	refresh := refreshUrls(ctx, s.parent.cacheInvalidator, s.lookupFileId, s.chunkFileId)
+	if lookup := refresh; lookup != nil && util.RetryTotalTime > 0 {
+		refresh = func() []string {
+			fresh := lookup()
+			if len(fresh) > 0 {
+				urlStrings = fresh
+			}
+			return fresh
+		}
+	}
+	_, fetchErr := s.parent.fetchChunkDataFn(ctx, data, urlStrings, s.cipherKey, s.isGzipped, true, 0, s.chunkFileId, refresh)
 	if fetchErr != nil {
 		mem.Free(data)
-		return nil, fetchErr
+		return nil, urlStrings, fetchErr
 	}
-	return data, nil
+	return data, urlStrings, nil
 }
 
 func (s *SingleChunkCacher) retryFetchAfterCacheInvalidation(ctx context.Context, oldUrlStrings []string, originalErr error) ([]byte, error) {
 	var data []byte
 	err := retryFetchWithFreshLocations(ctx, s.parent.cacheInvalidator, s.lookupFileId, s.chunkFileId, oldUrlStrings, originalErr, func(newUrls []string) error {
 		var fetchErr error
-		data, fetchErr = s.fetchChunkData(ctx, newUrls)
+		data, _, fetchErr = s.fetchChunkData(ctx, newUrls)
 		return fetchErr
 	})
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 
@@ -156,6 +157,11 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 	if err != nil {
 		glog.Errorf("PutObjectTaggingHandler ValidateTags error %s: %v", r.URL, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidTag)
+		return
+	}
+	r = r.WithContext(policy_engine.WithRequestObjectTags(r.Context(), tags))
+	if identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity); s3a.iam != nil && s3a.iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, s3_constants.ACTION_TAGGING, bucket, object) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 		return
 	}
 

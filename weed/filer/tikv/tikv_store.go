@@ -8,6 +8,7 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"strings"
 	"time"
@@ -107,18 +108,7 @@ func (store *TikvStore) FindEntry(ctx context.Context, path util.FullPath) (*fil
 	dir, name := path.DirAndName()
 	key := store.generateKey(dir, name)
 
-	txn, err := store.getTxn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var value []byte = nil
-	err = txn.RunInTxn(ctx, func(*txnkv.KVTxn) error {
-		val, err := txn.get(ctx, key)
-		if err == nil {
-			value = val
-		}
-		return err
-	})
+	value, err := store.get(ctx, key)
 
 	// A failed read must not look like a missing entry: value is nil after any
 	// error, and a lookup that answers "not found" while TiKV is unreachable
@@ -456,14 +446,18 @@ func (w *TxnWrapper) RunInTxn(ctx context.Context, f func(txn *txnkv.KVTxn) erro
 	return err
 }
 
-// get reads key in the transaction. In a caller's transaction it reads a batch
-// of one: the client keeps batch-get answers, misses included, with the
-// transaction's snapshot, so a later read of the key does not ask TiKV again.
-func (w *TxnWrapper) get(ctx context.Context, key []byte) ([]byte, error) {
-	if !w.inContext {
-		return w.KVTxn.Get(ctx, key)
+// get reads key in the transaction ctx carries. It reads a batch of one: the
+// client keeps batch-get answers, misses included, with the transaction's
+// snapshot, so a later read of the key does not ask TiKV again.
+//
+// Without a transaction it reads the newest value committed. For one key TiKV
+// takes the highest version for that, which saves asking PD for a timestamp.
+func (store *TikvStore) get(ctx context.Context, key []byte) ([]byte, error) {
+	txn, ok := ctx.Value("tx").(*txnkv.KVTxn)
+	if !ok {
+		return store.client.GetSnapshot(math.MaxUint64).Get(ctx, key)
 	}
-	values, err := w.KVTxn.BatchGet(ctx, [][]byte{key})
+	values, err := txn.BatchGet(ctx, [][]byte{key})
 	if err != nil {
 		return nil, err
 	}

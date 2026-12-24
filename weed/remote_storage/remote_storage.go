@@ -115,6 +115,9 @@ type Bucket struct {
 // ErrRemoteObjectNotFound is returned by StatFile and the ReadFile variants when the object does not exist in the remote storage backend.
 var ErrRemoteObjectNotFound = errors.New("remote object not found")
 
+// ErrRemoteObjectChanged is returned by the ReadFile variants when the object no longer has the ETag of IfMatchEtag in the location.
+var ErrRemoteObjectChanged = errors.New("remote object changed")
+
 type RemoteStorageClient interface {
 	Traverse(loc *remote_pb.RemoteStorageLocation, visitFn VisitFunc) error
 	ListDirectory(ctx context.Context, loc *remote_pb.RemoteStorageLocation, visitFn VisitFunc) error

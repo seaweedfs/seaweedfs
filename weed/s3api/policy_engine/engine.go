@@ -479,6 +479,14 @@ func WithExistingObjectTags(ctx context.Context, extended map[string][]byte) con
 	return context.WithValue(ctx, existingObjectTagsKey{}, extended)
 }
 
+type requestObjectTagsKey struct{}
+
+// WithRequestObjectTags makes RequestConditionValues report tags as the ones
+// the request sets, for an operation that carries them in its body.
+func WithRequestObjectTags(ctx context.Context, tags map[string]string) context.Context {
+	return context.WithValue(ctx, requestObjectTagsKey{}, tags)
+}
+
 // RequestConditionValues returns the condition keys read from the request
 // itself, leaving out aws:SourceIp and the bucket-listing keys, which depend
 // on the caller's proxy and listing handling.
@@ -569,6 +577,9 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 // attached to a read or to a write that never stores it would satisfy a
 // tag-conditioned policy the object cannot meet.
 func requestObjectTags(r *http.Request) map[string]string {
+	if tags, ok := r.Context().Value(requestObjectTagsKey{}).(map[string]string); ok {
+		return tags
+	}
 	tagging := r.Header.Get(s3_constants.AmzObjectTagging)
 	if tagging == "" {
 		return nil

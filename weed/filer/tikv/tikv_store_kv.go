@@ -16,20 +16,9 @@ func (store *TikvStore) KvPut(ctx context.Context, key []byte, value []byte) err
 }
 
 func (store *TikvStore) KvGet(ctx context.Context, key []byte) ([]byte, error) {
-	tw, err := store.getTxn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var data []byte = nil
-	err = tw.RunInTxn(ctx, func(*txnkv.KVTxn) error {
-		val, err := tw.get(ctx, key)
-		if err == nil {
-			data = val
-		}
-		return err
-	})
+	data, err := store.get(ctx, key)
 	if isNotExists(err) {
-		return data, filer.ErrKvNotFound
+		return nil, filer.ErrKvNotFound
 	}
 	return data, err
 }

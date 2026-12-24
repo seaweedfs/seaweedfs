@@ -67,7 +67,7 @@ func testEntry(name string, inode uint64) *filer_pb.Entry {
 			FileMode: 0o644, FileSize: 10, Inode: inode, Mtime: 5, Uid: 1000, Gid: 1000,
 		},
 		Chunks: []*filer_pb.FileChunk{
-			{FileId: "3,0102", Offset: 0, Size: 5},
+			{FileId: "3,0102", Offset: 0, Size: 5, ModifiedTsNs: 7},
 			{FileId: "3,0203", Offset: 5, Size: 5, IsChunkManifest: true},
 		},
 		Extended: map[string][]byte{"k": []byte("v")},
@@ -118,7 +118,8 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	fhU, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, fx.unlinked, testEntry("tmp", fx.unlinked), 222, 6, false)
 	fhU.RememberPath("/a/tmp")
 	fhU.isDeleted, fhU.deleteEpoch = true, 1
-	fhU.dirtyMetadata, fhU.dirtyContent = true, true
+	fhU.dirtyMetadata.Store(true)
+	fhU.dirtyContent = true
 	fhU.pendingAppend, fhU.pendingAppendOffset = true, 9
 	state, _ := wfs.writebackContentErrors.Load(fx.unlinked)
 	state.(*atomic.Bool).Store(true)
@@ -239,10 +240,13 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 		if got.savedDir != want.savedDir || got.savedName != want.savedName || got.contentType != want.contentType ||
 			got.isDeleted != want.isDeleted || got.deleteEpoch != want.deleteEpoch || got.isRenamed.Load() != want.isRenamed.Load() ||
 			got.nameTaken != want.nameTaken || !bytes.Equal(got.linkRefresh, want.linkRefresh) ||
-			got.dirtyMetadata != want.dirtyMetadata || got.dirtyContent != want.dirtyContent ||
+			got.dirtyMetadata.Load() != want.dirtyMetadata.Load() || got.dirtyContent != want.dirtyContent ||
 			got.pendingAppend != want.pendingAppend || got.pendingAppendOffset != want.pendingAppendOffset ||
 			got.nonAppendWrite != want.nonAppendWrite {
 			t.Fatalf("inode %d: flags differ:\n got %+v\nwant %+v", inode, got, want)
+		}
+		if opened := time.Unix(0, got.openedToWrite.Load()); time.Since(opened) > time.Minute {
+			t.Fatalf("inode %d: counts as opened at %v, want the time of the import", inode, opened)
 		}
 		gm, wm := got.sinceBase.Load(), want.sinceBase.Load()
 		if (gm == nil) != (wm == nil) || gm != nil && (gm.truncatedTo != wm.truncatedTo || gm.rewrote != wm.rewrote || gm.base != got.baseEntry.Load()) {
@@ -258,6 +262,9 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 		}
 		if got.chunkViewStale.Load() != hasManifest {
 			t.Fatalf("inode %d: chunkViewStale %v, manifest %v", inode, got.chunkViewStale.Load(), hasManifest)
+		}
+		if after := filer.LatestModifiedTsNs(want.entry.Entry.Chunks); got.writeAfterTsNs.Load() != after {
+			t.Fatalf("inode %d: writes order after %d, want %d", inode, got.writeAfterTsNs.Load(), after)
 		}
 	}
 }
@@ -403,12 +410,12 @@ func TestHandoverExportRefusals(t *testing.T) {
 			return func() { fh.dirtyPages.Destroy() }
 		}, "dirty pages or uploads"},
 		{"dirty metadata", func(t *testing.T, wfs *WFS) func() {
-			open(wfs, "/meta").dirtyMetadata = true
+			open(wfs, "/meta").dirtyMetadata.Store(true)
 			return func() {}
 		}, "unflushed changes"},
 		{"unpublished create", func(t *testing.T, wfs *WFS) func() {
 			fh := open(wfs, "/created")
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			fh.baseEntry.Store(nil)
 			return func() {}
 		}, "unpublished create"},
@@ -649,7 +656,8 @@ func TestHandoverExportCarriesUnlinkedDirtyHandle(t *testing.T) {
 	wfs := newHandoverWFS(t)
 	inode := wfs.inodeToPath.Lookup("/u", time.Now().Unix(), false, false, 0, true)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, testEntry("u", inode), 1, 1, false)
-	fh.isDeleted, fh.dirtyMetadata = true, true
+	fh.isDeleted = true
+	fh.dirtyMetadata.Store(true)
 	exportToBytes(t, wfs)
 }
 
@@ -787,9 +795,9 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
 			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
-			"nameTaken": "crosses", "linkRefresh": "crosses", "followedRename": "dropped", "pageWrites": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
+			"nameTaken": "crosses", "linkRefresh": "crosses", "followedRename": "dropped", "takenName": "dropped", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
-			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt",
+			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "writeAfterTsNs": "rebuilt",
 		},
 		"InodeToPath": {
 			"RWMutex": "rebuilt", "nextInodeId": "unused", "forgotten": "crosses", "forgottenInodes": "crosses",

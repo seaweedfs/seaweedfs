@@ -296,9 +296,9 @@ func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclien
 			}
 			urlStrings := fileId2Url[chunkView.FileId]
 			start := time.Now()
-			jwt := jwtFunc(chunkView.FileId)
+			selectJwt := func() string { return jwtFunc(chunkView.FileId) }
 			invalidator, _ := masterClient.(CacheInvalidator)
-			written, err := retriedStreamFetchChunkData(ctx, writer, urlStrings, jwt, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), refreshUrls(ctx, invalidator, masterClient.GetLookupFileIdFunction(), chunkView.FileId))
+			written, err := retriedStreamFetchChunkData(ctx, writer, urlStrings, selectJwt, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), refreshUrls(ctx, invalidator, masterClient.GetLookupFileIdFunction(), chunkView.FileId))
 
 			if err != nil && ctx.Err() != nil {
 				return ctx.Err()
@@ -307,7 +307,7 @@ func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclien
 			// If read failed, try to invalidate cache and re-lookup
 			if err != nil && written == 0 {
 				err = retryFetchWithFreshLocations(ctx, invalidator, masterClient.GetLookupFileIdFunction(), chunkView.FileId, urlStrings, err, func(newUrls []string) error {
-					_, refetchErr := retriedStreamFetchChunkData(ctx, writer, newUrls, jwt, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), nil)
+					_, refetchErr := retriedStreamFetchChunkData(ctx, writer, newUrls, selectJwt, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), nil)
 					if refetchErr == nil {
 						// Update the map so subsequent references use fresh URLs
 						fileId2Url[chunkView.FileId] = newUrls

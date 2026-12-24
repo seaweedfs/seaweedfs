@@ -73,7 +73,7 @@ func TestFlushMetadataWithRetryStopsOnFilerRefusal(t *testing.T) {
 			if got := fake.calls.Load(); got != metadataFlushRetries+1 {
 				t.Fatalf("CreateEntry calls = %d, want the bounded %d", got, metadataFlushRetries+1)
 			}
-			if !fh.dirtyMetadata {
+			if !fh.dirtyMetadata.Load() {
 				t.Fatal("refused flush cleared dirtyMetadata")
 			}
 		})
@@ -111,7 +111,7 @@ func TestAbandonedWritebackFlushFencesInode(t *testing.T) {
 		}
 		wfs.option.WritebackCache = true
 		fh.writebackContentError = new(atomic.Bool)
-		fh.dirtyMetadata = true
+		fh.dirtyMetadata.Store(true)
 		fh.dirtyContent = content
 
 		if err := wfs.flushMetadataWithRetry(fh, "/", name, util.FullPath("/").Child(name)); err == nil {
@@ -170,7 +170,7 @@ func TestFailedFlockReleaseFencesInode(t *testing.T) {
 			wfs.option.WritebackCache = true
 			fenced := new(atomic.Bool)
 			fh.writebackContentError = fenced
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			fh.dirtyContent = c.content
 			if c.truncate {
 				if code := wfs.SetAttr(make(chan struct{}), &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{
@@ -204,7 +204,7 @@ func TestReleaseFencesBeforeReopenSeesInode(t *testing.T) {
 	const inode = 42
 	entry := &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}}
 	fh, id, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, entry, 1, 0)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	fh.dirtyContent = true
 
 	released := wfs.fhMap.ReleaseByHandle(id)

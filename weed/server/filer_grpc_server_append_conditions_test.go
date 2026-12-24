@@ -129,3 +129,23 @@ func TestFilerAdvertisesAppendConditions(t *testing.T) {
 		t.Fatalf("capabilities %v lack %q", resp.GetCapabilities(), filer_pb.CapabilityAppendConditions)
 	}
 }
+
+// An append's event carries the caller's signatures, as the other mutations'
+// do, so the mount that made it knows it for its own.
+func TestAppendEventCarriesSignatures(t *testing.T) {
+	queue := &captureQueue{}
+	swapNotificationQueue(t, queue)
+	fs, _ := newAppendConditionServer(t, false)
+	if _, err := fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{
+		Directory:  "/data",
+		EntryName:  "app.log",
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 10}},
+		Signatures: []int32{42},
+	}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	events := queue.snapshot()
+	if len(events) != 1 || !slices.Contains(events[0].notification.GetSignatures(), 42) {
+		t.Fatalf("append events = %v, want one carrying signature 42", events)
+	}
+}

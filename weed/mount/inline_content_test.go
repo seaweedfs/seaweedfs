@@ -35,14 +35,21 @@ func openInlineFile(t *testing.T) (*WFS, uint64, *g6ConditionalPeer) {
 		CommitTsNs: 100,
 	}
 	peer := &g6ConditionalPeer{entry: proto.Clone(base).(*filer_pb.Entry), blobs: make(map[string][]byte)}
+	w, handle := openPeerFile(t, base, peer, peer)
+	return w, handle, peer
+}
 
+// openPeerFile opens /dir/file, stored as base, on a mount of server, which
+// keeps the file in peer.
+func openPeerFile(t *testing.T, base *filer_pb.Entry, peer *g6ConditionalPeer, server filer_pb.SeaweedFilerServer) (*WFS, uint64) {
+	t.Helper()
 	w := newInvalidateTestWFS(t)
 	w.option.CacheDirForWrite = t.TempDir()
 	w.option.DefaultPermissions = true
 	w.posixLocks = NewPosixLockTable()
 	w.option.ConcurrentWriters = 1
 	w.concurrentWriters = util.NewLimitedConcurrentExecutor(1)
-	startFakeFiler(t, w, peer)
+	startFakeFiler(t, w, server)
 	w.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
 	w.inodeToPath.Lookup("/dir/file", 1, false, false, 42, true)
 	w.inodeToPath.MarkChildrenCached("/dir")
@@ -54,7 +61,7 @@ func openInlineFile(t *testing.T) (*WFS, uint64, *g6ConditionalPeer) {
 		t.Fatalf("open: %v", code)
 	}
 	g6AppendUploader(t, w.GetHandle(FileHandleId(out.Fh)), 100, peer)
-	return w, out.Fh, peer
+	return w, out.Fh
 }
 
 // storedInlineFile flushes the handle and returns the file as the filer has

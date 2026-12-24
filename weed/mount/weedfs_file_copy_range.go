@@ -138,12 +138,9 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	}
 
 	// We want to stream the copy operation to avoid allocating massive buffers.
-	nowUnixNano := time.Now().UnixNano()
-	// The destination's bytes inside its entry, as a write before the copy.
-	if err := fhOut.bufferInlineContent(fhOut.entry.Entry, nowUnixNano); err != nil {
-		glog.Errorf("%v", err)
-		return 0, writeErrorToFuseStatus(err)
-	}
+	// The destination is readied for it before the first write, which a copy
+	// from the source's end never makes.
+	nowUnixNano := int64(0)
 	totalCopied := int64(0)
 	buff := wfs.copyBufferPool.Get().([]byte)
 	defer wfs.copyBufferPool.Put(buff)
@@ -171,17 +168,37 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		numBytesRead, err := readDataByFileHandle(
 			buff[:readLen], fhIn, offsetIn)
 		if err != nil {
+			glog.Warningf("file handle read %s %d (total %d): %v",
+				fhIn.FullPath(), numBytesRead, totalCopied, err)
+			if totalCopied > 0 {
+				break
+			}
 			if err == errNativeSSERead {
 				return 0, fuse.ENOTSUP
 			}
-			glog.Warningf("file handle read %s %d (total %d): %v",
-				fhIn.FullPath(), numBytesRead, totalCopied, err)
 			return 0, fuse.EIO
 		}
 
 		// Break if we're done copying (no more bytes to read)
 		if numBytesRead == 0 {
 			break
+		}
+
+		if nowUnixNano == 0 {
+			if err := fhOut.cacheRemoteOnlyEntry(cancel); err != nil {
+				glog.Errorf("copy into %s: %v", fhOut.FullPath(), err)
+				return 0, fuse.EIO
+			}
+			// The cache may have installed a newer entry of the file, encrypted since.
+			if fhOut.entry.sseType() != filer_pb.SSEType_NONE {
+				return 0, fuse.ENOTSUP
+			}
+			nowUnixNano = fhOut.writeTsNs(time.Now().UnixNano())
+			// The destination's bytes inside its entry, as a write before the copy.
+			if err := fhOut.bufferInlineContent(fhOut.entry.Entry, nowUnixNano); err != nil {
+				glog.Errorf("%v", err)
+				return 0, writeErrorToFuseStatus(err)
+			}
 		}
 
 		offsetOut := int64(in.OffOut) + totalCopied
@@ -226,7 +243,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		totalCopied+int64(in.OffOut),
 		int64(fhOut.entry.Attributes.FileSize),
 	))
-	fhOut.dirtyMetadata = true
+	fhOut.dirtyMetadata.Store(true)
 
 	written = uint32(totalCopied)
 	return written, fuse.OK
@@ -310,7 +327,7 @@ func (wfs *WFS) applyServerSideWholeFileCopyResult(fhIn, fhOut *FileHandle, dstP
 	if entry.Attributes != nil {
 		fhOut.contentType = entry.Attributes.Mime
 	}
-	fhOut.dirtyMetadata = false
+	fhOut.dirtyMetadata.Store(false)
 	fhOut.dirtyContent = false
 	wfs.updateServerSideWholeFileCopyMetaCache(dstPath, entry)
 	// Note: we intentionally skip fuseServer.InodeNotify/EntryNotify here.
@@ -372,8 +389,8 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 		glog.V(4).Infof("server-side copy: skipped (same file handle)")
 		return wholeFileServerCopyRequest{}, false
 	}
-	if fhIn.sseStage != nil || fhOut.sseStage != nil || fhIn.dirtyMetadata || fhIn.dirtyContent || fhOut.dirtyMetadata || fhOut.dirtyContent {
-		glog.V(4).Infof("server-side copy: skipped (dirty handle: in=%v/%v out=%v/%v)", fhIn.dirtyMetadata, fhIn.dirtyContent, fhOut.dirtyMetadata, fhOut.dirtyContent)
+	if fhIn.sseStage != nil || fhOut.sseStage != nil || fhIn.dirtyMetadata.Load() || fhIn.dirtyContent || fhOut.dirtyMetadata.Load() || fhOut.dirtyContent {
+		glog.V(4).Infof("server-side copy: skipped (dirty handle: in=%v/%v out=%v/%v)", fhIn.dirtyMetadata.Load(), fhIn.dirtyContent, fhOut.dirtyMetadata.Load(), fhOut.dirtyContent)
 		return wholeFileServerCopyRequest{}, false
 	}
 	if in.OffIn != 0 || in.OffOut != 0 {
@@ -441,6 +458,7 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 }
 
 func (wfs *WFS) copyEntryViaFiler(cancel <-chan struct{}, copyRequest wholeFileServerCopyRequest) (*filer_pb.Entry, entryVersion, serverSideWholeFileCopyOutcome, error) {
+	defer wfs.lookupAnswers.change(copyRequest.dstPath)()
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	defer baseCancel()
 

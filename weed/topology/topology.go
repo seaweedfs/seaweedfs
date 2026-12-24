@@ -984,10 +984,20 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	if found && c.isDeleting() {
 		return "", 0, nil, false, fmt.Errorf("collection %q is being deleted", option.Collection)
 	}
-	if found && option.collection == nil && c.hasLayout(volumeLayout) {
-		// nor into one recreated under the name once the delete is done
-		option.collection, option.deletesSeen = c, deletes
+	// nor into one recreated under the name once the delete is done; an assign
+	// retries a failed pick with this option. A layout dropped during the pick
+	// still names the collection that made it.
+	bound := func() bool {
+		if found && option.collection == nil && volumeLayout.owner == c {
+			option.collection, option.deletesSeen = c, deletes
+		}
+		return option.collection != nil
 	}
+	defer func() {
+		if err != nil {
+			bound()
+		}
+	}()
 	if err != nil {
 		return "", 0, nil, shouldGrow, fmt.Errorf("failed to find writable volumes for collection:%s replication:%s ttl:%s error: %v", option.Collection, option.ReplicaPlacement.String(), option.Ttl.String(), err)
 	}
@@ -1020,7 +1030,7 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	}
 	// Writes that use up the last uncrowded volume start growth while they
 	// still fit, so how fast volumes fill decides how often new ones come.
-	if !shouldGrow && option.collection != nil && !volumeLayout.HasGrowRequest() && volumeLayout.usedUpBy(vid, option) {
+	if !shouldGrow && !volumeLayout.HasGrowRequest() && volumeLayout.usedUpBy(vid, option, time.Duration(t.pulse)*time.Second) && bound() {
 		shouldGrow = t.GrowthBlocker(option) == nil
 	}
 	fileId = needle.NewFileId(vid, nextFileId, rand.Uint32()).String()

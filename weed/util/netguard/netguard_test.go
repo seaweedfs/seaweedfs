@@ -34,3 +34,30 @@ func TestCheckIPByPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestIsMetadataHost(t *testing.T) {
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"metadata.google.internal", true},
+		{"metadata.google.internal.", true},
+		{"METADATA.GOOGLE.INTERNAL", true},
+		{"METADATA.GOOGLE.INTERNAL.", true},
+		{"metadata", true},
+		{"metadata.", true},
+		{"Metadata.", true},
+		{"metadata.google.internal..", false},
+		{"example.com", false},
+		{"example.com.", false},
+		{"not-metadata", false},
+		{"metadata.example.com", false},
+		{"", false},
+		{".", false},
+	}
+	for _, c := range cases {
+		if got := IsMetadataHost(c.host); got != c.want {
+			t.Errorf("IsMetadataHost(%q) = %v, want %v", c.host, got, c.want)
+		}
+	}
+}

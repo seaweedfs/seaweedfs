@@ -40,7 +40,7 @@ func rewriteAndFlush(t *testing.T, wfs *WFS, fh *FileHandle, key uint64) fuse.St
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		e.Chunks, e.Attributes.FileSize = []*filer_pb.FileChunk{linkHandleChunk(key, 0)}, 100
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	return wfs.doFlush(context.Background(), fh, 1000, 20, false, 0)
 }
 
@@ -700,4 +700,19 @@ func TestLateLinkEventOnAnotherClock(t *testing.T) {
 			wantChunks(t, "the handle", fh.GetEntry().GetEntry(), chunkFileKeys(written)...)
 		})
 	}
+}
+
+// Another mount renamed /other over /file, the new name was opened here, and a
+// later file at /other is in the listing here already: that file keeps its
+// inode.
+func TestPeerRenameOntoANameOpenedSinceKeepsALaterSource(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	moved := wfs.inodeToPath.Lookup("/file", 2, false, false, 43, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, moved, &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Inode: 43, Crtime: 2}}, 0, 0)
+	fh.RememberPath("/file")
+	later := wfs.inodeToPath.Lookup("/other", 3, false, false, 50, true)
+	cacheInRoot(t, wfs, &filer_pb.Entry{Name: "other", Attributes: &filer_pb.FuseAttributes{Inode: 50, Crtime: 3}})
+	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/other", RenamedTo: "/file", Inode: 43, Crtime: 2})
+	wantInodeAt(t, wfs, "/other", later)
+	wantInodeAt(t, wfs, "/file", moved)
 }

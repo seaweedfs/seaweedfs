@@ -41,13 +41,14 @@ func (fs *FilerServer) writeOwner(key string) pb.ServerAddress {
 }
 
 // ownerKeepsOwnStore reports whether key's write owner is another filer that
-// is not known to run on this filer's store.
+// is not known to run on this filer's store, or to have run on it before it
+// left: a write sent to an owner that is gone fails.
 func (fs *FilerServer) ownerKeepsOwnStore(key string) bool {
 	owner := fs.writeOwner(key)
 	if owner == "" {
 		return false
 	}
-	return fs.filer.MetaAggregator == nil || !fs.filer.MetaAggregator.SharesStore(owner)
+	return fs.filer.MetaAggregator == nil || !fs.filer.MetaAggregator.RanOnThisStore(owner)
 }
 
 // forwardDeleteEntry sends the delete to its write owner. handled=false means
@@ -178,7 +179,7 @@ func (fs *FilerServer) forwardAtomicRenameEntry(ctx context.Context, req *filer_
 	oldPath := util.FullPath(filepath.ToSlash(req.OldDirectory)).Child(req.OldName)
 	newPath := util.FullPath(filepath.ToSlash(req.NewDirectory)).Child(req.NewName)
 	handled, err := fs.forwardToWriteOwner(ctx, entryRouteKey(routePath), func(owner pb.ServerAddress) error {
-		if err := fs.checkTargetOwnerStore(oldPath, routePath, owner); err != nil {
+		if err := fs.checkTargetOwner(oldPath, routePath, owner); err != nil {
 			return err
 		}
 		// The source's owner checks the target against its own store, which
@@ -203,7 +204,7 @@ func (fs *FilerServer) forwardAtomicRenameEntry(ctx context.Context, req *filer_
 			return nil
 		})
 	})
-	if errors.Is(err, errTargetOwnerOnOtherStore) {
+	if errors.Is(err, errTargetOwnerUnfit) {
 		// an earlier owner may have refused it after it was marked
 		req.IsMoved = false
 		return nil, false, nil
@@ -221,33 +222,37 @@ func (fs *FilerServer) forwardStreamRenameEntry(req *filer_pb.StreamRenameEntryR
 	ctx := stream.Context()
 	oldPath := util.FullPath(filepath.ToSlash(req.OldDirectory)).Child(req.OldName)
 	handled, err := fs.forwardToWriteOwner(ctx, entryRouteKey(routePath), func(owner pb.ServerAddress) error {
-		if err := fs.checkTargetOwnerStore(oldPath, routePath, owner); err != nil {
+		if err := fs.checkTargetOwner(oldPath, routePath, owner); err != nil {
 			return err
 		}
 		glog.V(2).InfofCtx(ctx, "StreamRenameEntry %s/%s: forwarding to %s, owner of %s", req.OldDirectory, req.OldName, owner, routePath)
 		return fs.relayStreamRenameEntry(ctx, req, stream, owner)
 	})
-	if errors.Is(err, errTargetOwnerOnOtherStore) {
+	if errors.Is(err, errTargetOwnerUnfit) {
 		req.IsMoved = false
 		return false, nil
 	}
 	return handled, err
 }
 
-// errTargetOwnerOnOtherStore stops a rename routed by its target at an owner
-// not known to run on this filer's store, which may not have the source.
-var errTargetOwnerOnOtherStore = errors.New("the target's write owner is not known to share this filer's store")
+// errTargetOwnerUnfit stops a rename routed by its target at an owner not known
+// to run on this filer's store, which may not have the source, or not known to
+// take a rename as the target's owner.
+var errTargetOwnerUnfit = errors.New("the target's write owner is not known to share this filer's store and to take renames by their target")
 
-// checkTargetOwnerStore refuses owner for a rename routed by its target
-// (routePath is not oldPath) unless owner is known to run on this filer's
-// store. forwardToWriteOwner picks the owner again after a refusal, so every
-// owner it picks is checked, and on a refusal the rename is made here.
-func (fs *FilerServer) checkTargetOwnerStore(oldPath, routePath util.FullPath, owner pb.ServerAddress) error {
+// checkTargetOwner refuses owner for a rename routed by its target (routePath
+// is not oldPath) unless owner is known to run on this filer's store and to
+// take such a rename. While filers are upgraded one by one, an older one may
+// own the target: it refuses a rename whose source is not its own, and may
+// replace the target of one whose source is. forwardToWriteOwner picks the
+// owner again after a refusal, so every owner it picks is checked, and on a
+// refusal the rename is made here.
+func (fs *FilerServer) checkTargetOwner(oldPath, routePath util.FullPath, owner pb.ServerAddress) error {
 	if routePath == oldPath {
 		return nil
 	}
-	if ma := fs.filer.MetaAggregator; ma == nil || !ma.SharesStore(owner) {
-		return errTargetOwnerOnOtherStore
+	if ma := fs.filer.MetaAggregator; ma == nil || !ma.SharesStore(owner) || !ma.PeerHasCapability(owner, filer_pb.CapabilityRenameByTarget) {
+		return errTargetOwnerUnfit
 	}
 	return nil
 }

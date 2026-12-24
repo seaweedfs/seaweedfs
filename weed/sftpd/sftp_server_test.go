@@ -1,6 +1,7 @@
 package sftpd
 
 import (
+	"os"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/security/user"
@@ -100,4 +101,10 @@ func TestToAbsolutePath(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestToAbsolutePathNilPrincipalDenied(t *testing.T) {
+	fs := &SftpServer{}
+	_, err := fs.toAbsolutePath("/etc/passwd")
+	assert.ErrorIs(t, err, os.ErrPermission)
 }

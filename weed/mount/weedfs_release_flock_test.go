@@ -24,7 +24,7 @@ func TestReleaseDropsFlockWhileFlushBlocked(t *testing.T) {
 		Name:       "f",
 		Attributes: &filer_pb.FuseAttributes{},
 	}, 0, 0)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 
 	const owner = uint64(42)
 	if st := wfs.posixLocks.SetLk(inode, lockRange{Start: 0, End: math.MaxUint64, Typ: f_WRLCK, Owner: owner, IsFlock: true}); st != fuse.OK {

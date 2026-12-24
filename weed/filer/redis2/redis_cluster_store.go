@@ -47,15 +47,19 @@ func (store *RedisCluster2Store) Initialize(configuration util.Configuration, pr
 
 func (store *RedisCluster2Store) initialize(addresses []string, username string, password string, keyPrefix string, readOnly, routeByLatency bool, superLargeDirectories []string, tlsConfig *tls.Config, settings redis_conf.Settings) (err error) {
 	options := &redis.ClusterOptions{
-		Addrs:          addresses,
-		Username:       username,
-		Password:       password,
-		ReadOnly:       readOnly,
-		RouteByLatency: routeByLatency,
-		TLSConfig:      tlsConfig,
+		Addrs:     addresses,
+		Username:  username,
+		Password:  password,
+		TLSConfig: tlsConfig,
 	}
 	settings.ApplyToCluster(options)
 	store.Client = redis.NewClusterClient(options)
+	if readOnly || routeByLatency {
+		replicaOptions := *options
+		replicaOptions.ReadOnly, replicaOptions.RouteByLatency = readOnly, routeByLatency
+		store.replicaClient = redis.NewClusterClient(&replicaOptions)
+		store.recent = filer.NewRecentWrites()
+	}
 	store.keyPrefix = keyPrefix
 	store.loadSuperLargeDirectories(superLargeDirectories)
 	return

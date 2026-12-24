@@ -44,12 +44,12 @@ func TestFlushFileMetadataPreservesUserMtime(t *testing.T) {
 		},
 	}
 	fh := &FileHandle{
-		fh:            FileHandleId(1),
-		inode:         inode,
-		wfs:           wfs,
-		entry:         &LockedEntry{Entry: entry},
-		dirtyMetadata: true,
+		fh:    FileHandleId(1),
+		inode: inode,
+		wfs:   wfs,
+		entry: &LockedEntry{Entry: entry},
 	}
+	fh.dirtyMetadata.Store(true)
 
 	if err := wfs.flushFileMetadata(fh); err != nil {
 		t.Fatalf("flushFileMetadata returned error: %v", err)

@@ -43,6 +43,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		var entry *filer_pb.Entry
 		var entryVersionTsNs entryVersion
 		var heldLinkId []byte
+		var prepare func(fh *FileHandle) bool
 		freshLookup := false
 		existingFh, found := wfs.fhMap.FindFileHandle(inode)
 		if found {
@@ -54,7 +55,18 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			entryVersionTsNs = entryVersion{tsNs: existingFh.entryVersionTsNs.Load(), signature: existingFh.entryVersionSignature.Load()}
 			heldLinkId = existingFh.baseEntry.Load().GetHardLinkId()
 		} else {
-			entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
+			var answer *lookupAnswer
+			if flags&fuse.O_ANYWRITE == 0 {
+				answer = wfs.lookupAnswers.take(path, inode)
+			}
+			if answer != nil {
+				entry, entryVersionTsNs, status = answer.entry.ToProtoEntry(), answer.version, fuse.OK
+				// A change that ended the answer found no handle to go to, and
+				// a slow permission check may have outlived it.
+				prepare = func(*FileHandle) bool { return wfs.lookupAnswers.serves(answer) }
+			} else {
+				entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
+			}
 			if status == fuse.ENOENT {
 				// Another client removed this name of a hard-linked file, and
 				// its event has not arrived: the inode goes on with another
@@ -94,12 +106,17 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		// open, so the check (and its supplementary-group lookup) is redundant.
 		if !wfs.option.DefaultPermissions && entry != nil && entry.Attributes != nil {
 			if mask := openFlagsToAccessMask(flags); mask != 0 && !hasAccess(uid, gid, entry.Attributes.Uid, entry.Attributes.Gid, entry.Attributes.FileMode, mask) {
+				if prepare != nil {
+					// The answer may have ended during the check: a refusal
+					// goes by what the filer has now.
+					continue
+				}
 				return nil, 0, fuse.EACCES
 			}
 		}
 		// need to AcquireFileHandle again to ensure correct handle counter
 		var existed, draining bool
-		fileHandle, openFh, existed, draining = wfs.fhMap.acquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0, existingFh, nil)
+		fileHandle, openFh, existed, draining = wfs.fhMap.acquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0, existingFh, prepare)
 		if draining {
 			// A RELEASE slipped between waitForPendingAsyncFlush and this
 			// attach: the handle's last open closed and its deferred flush
@@ -107,6 +124,12 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			// same mutex that dropped the counter, so the next iteration
 			// blocks on the drain (or finds the handle already removed)
 			// and rebuilds state from post-flush metadata.
+			continue
+		}
+		if existed && prepare != nil {
+			// Another open made the handle meanwhile: this one goes by the
+			// handle's entry, which has the events since.
+			wfs.ReleaseHandle(openFh)
 			continue
 		}
 		fileHandle.RememberPath(path)
@@ -117,6 +140,13 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			// Another opener created the handle while our lookup was in flight;
 			// install only state that provably improves on what it holds.
 			fileHandle.installAckedEntry(entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature)
+		}
+		// A peer's rename may have taken the name off the inode since it was
+		// read, when a handle at the new name keeps the file: the kernel looks
+		// the name up again.
+		if _, pathStatus = wfs.inodeToPath.GetPath(inode); pathStatus != fuse.OK {
+			wfs.ReleaseHandle(openFh)
+			return nil, 0, wfs.pathlessInodeStatus(inode, pathStatus)
 		}
 		break
 	}

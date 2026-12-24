@@ -173,7 +173,7 @@ func createDeferredFile(t *testing.T, wfs *WFS, dirInode uint64, name string) *f
 		t.Fatalf("Create %s = %v, want OK", name, st)
 	}
 	fh := wfs.GetHandle(FileHandleId(out.Fh))
-	if fh == nil || !fh.dirtyMetadata {
+	if fh == nil || !fh.dirtyMetadata.Load() {
 		t.Fatalf("Create %s should leave a dirty handle holding a deferred create", name)
 	}
 	return out
@@ -207,7 +207,7 @@ func lookupWhilePublishing(t *testing.T, wfs *WFS, fake *publishRaceFiler, out *
 		release()
 		t.Fatalf("Flush = %v, want OK", st)
 	}
-	if fh := wfs.GetHandle(FileHandleId(out.Fh)); fh == nil || fh.dirtyMetadata {
+	if fh := wfs.GetHandle(FileHandleId(out.Fh)); fh == nil || fh.dirtyMetadata.Load() {
 		release()
 		t.Fatal("the flush should publish the deferred create and leave the handle clean")
 	}
@@ -292,7 +292,7 @@ func TestLookupReportsFileRemovedAfterPublishWhileHandleDirty(t *testing.T) {
 	if n, st := wfs.Write(nil, in, payload); st != fuse.OK || n != uint32(len(payload)) {
 		t.Fatalf("Write = %d %v", n, st)
 	}
-	if fh := wfs.GetHandle(FileHandleId(out.Fh)); fh == nil || !fh.dirtyMetadata {
+	if fh := wfs.GetHandle(FileHandleId(out.Fh)); fh == nil || !fh.dirtyMetadata.Load() {
 		t.Fatal("the write should leave the handle dirty")
 	}
 	release()
@@ -516,5 +516,26 @@ func TestLookupPlaceholderKeepsLocalOwnerUnderIdMap(t *testing.T) {
 	}
 	if entry.Attr.Uid != 123 || entry.Attr.Gid != 456 {
 		t.Fatalf("snapshot owner = %d:%d, want the caller's local 123:456", entry.Attr.Uid, entry.Attr.Gid)
+	}
+}
+
+func TestIsLocalOnlyEntryDirtyMetadataRace(t *testing.T) {
+	wfs, _, dir, dirInode := newPublishRaceWFS(t)
+	out := createDeferredFile(t, wfs, dirInode, "local")
+	entry := &filer.Entry{FullPath: dir.Child("local"), Attr: filer.Attr{Inode: out.NodeId}}
+
+	// A directory rebuild checks the pin while chmod marks the handle dirty.
+	// The deferred create must stay pinned until flush publishes it.
+	pinned := make(chan bool)
+	go func() { pinned <- wfs.isLocalOnlyEntry(entry) }()
+	var in fuse.SetAttrIn
+	in.NodeId, in.Caller.Uid, in.Caller.Gid = out.NodeId, 123, 456
+	in.Valid, in.Mode = fuse.FATTR_MODE, 0o644
+	st := wfs.SetAttr(nil, &in, &fuse.AttrOut{})
+	if !<-pinned || st != fuse.OK {
+		t.Fatalf("expected pinned file and successful chmod, SetAttr = %v", st)
+	}
+	if st := flushHandle(wfs, out); st != fuse.OK || wfs.isLocalOnlyEntry(entry) {
+		t.Fatalf("expected unpinned file after publication, Flush = %v", st)
 	}
 }

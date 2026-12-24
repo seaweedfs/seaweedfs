@@ -45,7 +45,33 @@ func (fh *FileHandle) bufferInlineContent(entry *filer_pb.Entry, tsNs int64) err
 		fh.pageWrites.Add(1)
 	}
 	entry.Content = nil
-	fh.dirtyMetadata, fh.dirtyContent = true, true
+	fh.dirtyMetadata.Store(true)
+	fh.dirtyContent = true
+	return nil
+}
+
+// cacheRemoteOnlyEntry has the filer cache the object of a file that is only
+// in remote storage before the handle changes its data: the flush stores the
+// handle's chunks, and the written ones alone would hide the rest of the
+// object. The caller holds the handle's lock for writing.
+func (fh *FileHandle) cacheRemoteOnlyEntry(cancel <-chan struct{}) error {
+	entry := fh.GetEntry()
+	entry.RLock()
+	remoteOnly := entry.Entry.IsInRemoteOnly()
+	entry.RUnlock()
+	if !remoteOnly {
+		return nil
+	}
+	ctx, cancelFunc := ctxFromCancel(cancel)
+	defer cancelFunc()
+	if err := fh.downloadRemoteEntry(ctx, entry); err != nil {
+		return err
+	}
+	entry.RLock()
+	defer entry.RUnlock()
+	if entry.Entry.IsInRemoteOnly() {
+		return fmt.Errorf("remote object of %s is not cached", fh.FullPath())
+	}
 	return nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"math/bits"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -94,8 +95,11 @@ func (f *Filer) SetVolumeGuard(guard *security.Guard) {
 	}
 }
 
-// assignShape is what the master picks a volume by.
+// assignShape is what the master picks a volume by, and the size class of the
+// uploads: the master counts each id of a batch as pending by the batch's
+// upload size, so small uploads do not draw from batches sized for large ones.
 type assignShape struct {
+	sizeClass           int
 	collection          string
 	replication         string
 	diskType            string
@@ -107,6 +111,7 @@ type assignShape struct {
 
 func shapeOf(r *operation.VolumeAssignRequest) assignShape {
 	return assignShape{
+		sizeClass:           (bits.Len64(uploadSizeOf(r)) + 1) / 2,
 		collection:          r.Collection,
 		replication:         r.Replication,
 		diskType:            r.DiskType,
@@ -343,11 +348,12 @@ func (p *assignPool) pooled(r *operation.VolumeAssignRequest) bool {
 	return r != nil && r.Count <= 1 && r.Ttl == "" && uploadSizeOf(r) <= p.batchBytes()/assignPoolMinBatch
 }
 
-// Assign hands out one file id of the kind primary asks for from a batch, and
-// draws a batch from the master when none has an id left. The batch is drawn
-// for primary only: alternative, the location primary falls back to, serves
-// the one upload that needs it and is not pooled. A refill reaches the master
-// with the grpcDialOption of the assignment that started it.
+// Assign hands out one file id of the kind primary asks for from a batch of its
+// size class, or else of another size class of the kind while its own draws in
+// the background, and draws a batch from the master when none has an id left.
+// The batch is drawn for primary only: alternative, the location primary falls
+// back to, serves the one upload that needs it and is not pooled. A refill
+// reaches the master with the grpcDialOption of the assignment that started it.
 func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption, primary, alternative *operation.VolumeAssignRequest) (*operation.AssignResult, error) {
 	if !p.pooled(primary) {
 		return p.assign(ctx, grpcDialOption, primary, alternative)
@@ -367,7 +373,7 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 	if size > sp.uploadSize {
 		sp.uploadSize = size
 	}
-	if result := p.takeLocked(sp, now, size); result != nil {
+	if result := p.takeAnyClassLocked(shape, size); result != nil {
 		p.refillLocked(shape, sp, grpcDialOption, primary)
 		p.mu.Unlock()
 		return result, nil
@@ -398,11 +404,10 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 		sp.refilling = false
 	}
 	if err != nil {
-		// another upload's batch may have come in while the master failed
-		if sp := p.shapes[shape]; sp != nil {
-			if pooled := p.takeLocked(sp, p.now(), size); pooled != nil {
-				return pooled, nil
-			}
+		// another upload's batch, of this size class or another one, may have
+		// come in while the master failed
+		if pooled := p.takeAnyClassLocked(shape, size); pooled != nil {
+			return pooled, nil
 		}
 		return result, err
 	}
@@ -420,6 +425,36 @@ func (p *assignPool) Assign(ctx context.Context, grpcDialOption grpc.DialOption,
 		sp.batches = append(sp.batches, b)
 	}
 	return first, nil
+}
+
+// takeAnyClassLocked hands out an id from the batches of shape, or else from
+// those of another size class of the same kind with size bytes left.
+func (p *assignPool) takeAnyClassLocked(shape assignShape, size uint64) *operation.AssignResult {
+	now := p.now()
+	if sp := p.shapes[shape]; sp != nil {
+		if pooled := p.takeLocked(sp, now, size); pooled != nil {
+			return pooled
+		}
+	}
+	for other, sp := range p.shapes {
+		if otherClassOf(other, shape) {
+			if pooled := p.takeLocked(sp, now, size); pooled != nil {
+				// the sweep keeps a lender while it lends
+				sp.lastUsed = now
+				return pooled
+			}
+		}
+	}
+	return nil
+}
+
+// otherClassOf tells whether other is another size class of the kind of shape.
+func otherClassOf(other, shape assignShape) bool {
+	if other.sizeClass == shape.sizeClass {
+		return false
+	}
+	other.sizeClass = shape.sizeClass
+	return other == shape
 }
 
 func (p *assignPool) shapeLocked(shape assignShape, now time.Time) *assignShapePool {

@@ -143,7 +143,7 @@ func TestLseekReadsTheSizeUnderTheEntryLock(t *testing.T) {
 // file. Checking for staged data must not take a second read lock.
 func TestLseekDuringChmod(t *testing.T) {
 	wfs, fh := newOpenFileHandle(t, 100)
-	fh.dirtyMetadata = true // keep the mode change on the open handle
+	fh.dirtyMetadata.Store(true) // keep the mode change on the open handle
 	fh.entry.Entry.Content = make([]byte, 100)
 	done := make(chan struct{})
 	go func() {

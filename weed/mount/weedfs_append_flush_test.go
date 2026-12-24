@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -39,6 +40,7 @@ type appendFiler struct {
 	failLookups     atomic.Bool // lookups fail as a lost connection
 	hangLookups     atomic.Bool // lookups answer only when their caller gives up
 	failConfig      atomic.Bool // GetFilerConfiguration fails
+	noLogPosition   bool        // lookups answer without a log position, as an older filer
 	capabilities    []string
 	uncheckedReply  bool
 	lastAppend      *filer_pb.AppendToEntryRequest
@@ -46,6 +48,9 @@ type appendFiler struct {
 	replaceAfterAppend bool
 	// linkAfterAppend: a peer makes a hard link of the file once an append is stored
 	linkAfterAppend bool
+	// afterLookup and afterAppend, when set, run once: after a lookup read the
+	// entry, after an append is stored
+	afterLookup, afterAppend func()
 	// notOwnerFor: this many appends are refused as NOT_WRITE_OWNER
 	notOwnerFor atomic.Int32
 }
@@ -75,8 +80,15 @@ func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.Lo
 		return nil, ctx.Err()
 	}
 	entry := s.entry()
+	if s.afterLookup != nil {
+		s.afterLookup()
+		s.afterLookup = nil
+	}
 	if entry == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	if s.noLogPosition {
+		return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
 	}
 	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry, LogTsNs: 5000}, nil
 }
@@ -128,6 +140,10 @@ func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 		s.stored.HardLinkId, s.stored.HardLinkCounter = []byte(appendHardLinkId), 2
 	}
 	s.mu.Unlock()
+	if s.afterAppend != nil {
+		s.afterAppend()
+		s.afterAppend = nil
+	}
 	if s.dropAppendReply {
 		return nil, status.Error(codes.Unavailable, "connection reset after the request was sent")
 	}
@@ -232,7 +248,8 @@ func writeOwnRecord(t *testing.T, fh *FileHandle) {
 		t.Fatalf("AddPage: %v", err)
 	}
 	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileSize = uint64(offset) + uint64(len(ownRecord)) })
-	fh.dirtyMetadata, fh.dirtyContent = true, true
+	fh.dirtyMetadata.Store(true)
+	fh.dirtyContent = true
 }
 
 // shortFilerRetry has a failed filer call tried once, after a one-second
@@ -272,7 +289,7 @@ func wantFileOfThreeRecords(t *testing.T, fh *FileHandle, fake *appendFiler) {
 	if !sameChunkIds(held, stored) || held.GetAttributes().GetFileSize() != size {
 		t.Fatalf("handle holds %v (size %d), the filer %v", held.GetChunks(), held.GetAttributes().GetFileSize(), stored.Chunks)
 	}
-	if fh.dirtyMetadata {
+	if fh.dirtyMetadata.Load() {
 		t.Fatal("handle still dirty: a later flush would append the record again")
 	}
 }
@@ -304,6 +321,14 @@ func deliverPeerEvent(t *testing.T, wfs *WFS, fake *appendFiler) {
 	if !handled {
 		t.Fatal("the peer's event did not reach the open handle")
 	}
+}
+
+func deliverPeerDelete(t *testing.T, wfs *WFS, event *filer_pb.SubscribeMetadataResponse) {
+	t.Helper()
+	if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), event, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatalf("apply peer event: %v", err)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
 }
 
 // newMovedBaseAppend opens /dir/file holding firstRecord with O_APPEND, lets
@@ -359,7 +384,8 @@ func writeRecordAt(t *testing.T, fh *FileHandle, offset int64, rec []byte) {
 			e.Attributes.FileSize = end
 		}
 	})
-	fh.dirtyMetadata, fh.dirtyContent = true, true
+	fh.dirtyMetadata.Store(true)
+	fh.dirtyContent = true
 }
 
 // peerAppendsRecord lets another mount append rec, stored under fid.
@@ -433,7 +459,7 @@ func TestAppendThatCannotBePlacedFailsInsteadOfOverwriting(t *testing.T) {
 	if got := fake.appends.Load(); got != 0 {
 		t.Fatalf("AppendToEntry calls = %d, want 0", got)
 	}
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle gave its bytes up")
 	}
 }
@@ -599,7 +625,7 @@ func TestAppendAlwaysRefusedAsNotWriteOwnerKeepsTheRecord(t *testing.T) {
 	if got := flushAppendHandle(wfs, fh); got == fuse.OK {
 		t.Fatal("fsync = OK, want an error")
 	}
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle gave its bytes up")
 	}
 	fake.notOwnerFor.Store(0)
@@ -697,7 +723,8 @@ func TestUnsettledAppendNeverPublishesBelowStoredEnd(t *testing.T) {
 	if _, err := fh.dirtyPages.AddPage(offset, laterRecord, true, time.Now().UnixNano()); err != nil {
 		t.Fatalf("AddPage: %v", err)
 	}
-	fh.dirtyMetadata, fh.dirtyContent = true, true
+	fh.dirtyMetadata.Store(true)
+	fh.dirtyContent = true
 
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("flush after the unknown outcome = %v, want EIO: the bytes written since are given up", got)
@@ -731,7 +758,8 @@ func TestUnsettledAppendFailsWhileEntryUnreadable(t *testing.T) {
 	if _, err := fh.dirtyPages.AddPage(int64(len(firstRecord)), laterRecord, true, time.Now().UnixNano()); err != nil {
 		t.Fatalf("AddPage: %v", err)
 	}
-	fh.dirtyMetadata, fh.dirtyContent = true, true
+	fh.dirtyMetadata.Store(true)
+	fh.dirtyContent = true
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("flush with the entry unreadable = %v, want EIO", got)
 	}
@@ -980,5 +1008,197 @@ func TestAppendFlushFillsSizePublishedAheadOfItsChunk(t *testing.T) {
 	size := uint64(len(firstRecord) + len(ownRecord))
 	if stored.Attributes.FileSize != size || len(stored.Chunks) != 2 || stored.Chunks[1].Offset != int64(len(firstRecord)) {
 		t.Fatalf("stored size %d chunks %v, want the record at %d and size %d", stored.Attributes.FileSize, stored.Chunks, len(firstRecord), size)
+	}
+}
+
+// Another mount renames the file to /dir/moved. The event of that comes a little
+// later, and the returned channel is closed then.
+func (s *appendFiler) renameAway(t *testing.T, wfs *WFS) <-chan struct{} {
+	old := s.entry()
+	moved := proto.Clone(old).(*filer_pb.Entry)
+	moved.Name = "moved"
+	s.mu.Lock()
+	s.stored = nil
+	s.mu.Unlock()
+	delivered := make(chan struct{})
+	time.AfterFunc(50*time.Millisecond, func() {
+		defer close(delivered)
+		s.mu.Lock()
+		s.stored = moved
+		s.mu.Unlock()
+		deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 6000, EventNotification: &filer_pb.EventNotification{
+			OldEntry: old, NewEntry: moved, NewParentPath: "/dir", Signatures: []int32{77},
+		}})
+	})
+	return delivered
+}
+
+// Another mount renames the file around an append. The close waits for the event
+// of that. It succeeds with the record in the file, placed before the rename or
+// after it: told of an error, the writer would write the record again. Bytes
+// given up fail the close, although a flush to the new name would find nothing
+// left to store.
+func TestAppendAcrossARename(t *testing.T) {
+	for _, c := range []struct {
+		when string
+		hook func(fh *FileHandle, fake *appendFiler, rename func())
+		want fuse.Status
+	}{
+		{"before the append", func(_ *FileHandle, _ *appendFiler, rename func()) { rename() }, fuse.OK},
+		{"before the append is read back", func(_ *FileHandle, fake *appendFiler, rename func()) {
+			fake.afterAppend = rename
+		}, fuse.OK},
+		{"after an append without an answer", func(_ *FileHandle, fake *appendFiler, rename func()) {
+			fake.dropAppendReply, fake.afterLookup = true, rename
+		}, fuse.EIO},
+		{"after bytes written since such an append", func(fh *FileHandle, fake *appendFiler, rename func()) {
+			fh.appendUnsettled, fake.afterLookup = true, rename
+		}, fuse.EIO},
+	} {
+		t.Run(c.when, func(t *testing.T) {
+			wfs, fh, fake := newAppendFlush(t, true)
+			var delivered <-chan struct{}
+			c.hook(fh, fake, func() { delivered = fake.renameAway(t, wfs) })
+			code := flushAppendHandle(wfs, fh)
+			<-delivered
+			if name := fh.FullPath(); code != c.want || name != "/dir/moved" || fh.dirtyMetadata.Load() {
+				t.Fatalf("close: %v, want %v; the handle is at %s, with unstored changes %v", code, c.want, name, fh.dirtyMetadata.Load())
+			}
+			if c.want == fuse.OK {
+				wantFileOfThreeRecords(t, fh, fake)
+			}
+		})
+	}
+}
+
+// appendEvent is the metadata event of the last append fake stored, logged by
+// a filer at tsNs with the signatures the request brought.
+func appendEvent(fake *appendFiler, tsNs int64) *filer_pb.SubscribeMetadataResponse {
+	fake.mu.Lock()
+	signatures := append(slices.Clone(fake.lastAppend.GetSignatures()), 99)
+	fake.mu.Unlock()
+	return &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "file"}, NewEntry: fake.entry(), NewParentPath: "/dir", Signatures: signatures}}
+}
+
+// A log is appended to, rotated away and created again, and the append's event
+// arrives only then, from a filer other than the one behind the new file's
+// version. Taken for a peer's, it marked the new file's handle deleted, and
+// what was written to it after was dropped with close returning success.
+func TestDelayedOwnAppendEventLeavesTheNextFileAtItsName(t *testing.T) {
+	const crtime = int64(1796392775)
+	wfs := newInvalidateTestWFS(t)
+	fake := attachAppendFiler(t, wfs)
+	path := util.FullPath("/dir/file")
+	open := func(entry *filer_pb.Entry, version entryVersion) *FileHandle {
+		inode := wfs.inodeToPath.Lookup(path, entry.Attributes.Crtime, false, false, entry.Attributes.Inode, true)
+		fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, entry, version.tsNs, version.signature, true)
+		fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
+		fh.RememberPath(path)
+		return fh
+	}
+
+	rotated := appendBaseEntry()
+	rotated.Attributes.Crtime = crtime
+	fake.stored = proto.Clone(rotated).(*filer_pb.Entry)
+	fh := open(rotated, entryVersion{tsNs: 4000})
+	writeOwnRecord(t, fh)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("append to the first file = %v, want OK", got)
+	}
+	delayed := appendEvent(fake, 4900)
+	wfs.ReleaseHandle(fh.fh)
+	wfs.inodeToPath.MovePath(path, "/dir/file.1", 0)
+
+	next := appendBaseEntry()
+	next.Attributes.Inode, next.Attributes.Crtime = appendFileInode+1, crtime+3
+	next.Chunks[0].FileId = "6,01637037d6"
+	fake.mu.Lock()
+	fake.stored = proto.Clone(next).(*filer_pb.Entry)
+	fake.mu.Unlock()
+	fh = open(next, entryVersion{tsNs: 6000, signature: 7})
+	defer wfs.ReleaseHandle(fh.fh)
+	applySubscribed(t, wfs, delayed)
+
+	writeOwnRecord(t, fh)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("append to the next file = %v, want OK", got)
+	}
+	if got := len(fake.entry().Chunks); got != 2 {
+		t.Fatalf("the next file holds %d chunks, want 2: its record was dropped (handle deleted=%v)", got, fh.isDeleted)
+	}
+}
+
+// Once an append is closed, a stat answers with the size the filer stored,
+// before the append's event and after it: the event is this mount's own and
+// refreshes no kernel attributes.
+func TestStatAfterAppendShowsStoredSize(t *testing.T) {
+	k := newKernelAttrTest(t)
+	fake := attachAppendFiler(t, k.wfs)
+	if err := k.wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", appendBaseEntry()), 4000); err != nil {
+		t.Fatalf("store entry: %v", err)
+	}
+	fh, _, _, _ := k.wfs.fhMap.AcquireFileHandle(k.wfs, k.inode, appendBaseEntry(), 4000, 0, true)
+	fh.setAuthoritativeBase(appendBaseEntry())
+	peerAppends(fake)
+	writeOwnRecord(t, fh)
+	if got := flushAppendHandle(k.wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	k.wfs.ReleaseHandle(fh.fh)
+
+	want := fake.entry().Attributes.FileSize
+	if got := k.getAttr().Size; got != want {
+		t.Fatalf("size before the append's event = %d, want %d", got, want)
+	}
+	k.apply(appendEvent(fake, 4900))
+	if got := k.getAttr().Size; got != want {
+		t.Fatalf("size after the append's event = %d, want %d", got, want)
+	}
+}
+
+// A lookup without a log position gives the adopted entry no version fence:
+// the directory's cache is invalidated instead of overwritten.
+func TestAppendLookupWithoutLogPositionInvalidatesCache(t *testing.T) {
+	k := newKernelAttrTest(t)
+	fake := attachAppendFiler(t, k.wfs)
+	fake.noLogPosition = true
+	if err := k.wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", appendBaseEntry()), 4000); err != nil {
+		t.Fatalf("store entry: %v", err)
+	}
+	fh, _, _, _ := k.wfs.fhMap.AcquireFileHandle(k.wfs, k.inode, appendBaseEntry(), 4000, 0, true)
+	defer k.wfs.ReleaseHandle(fh.fh)
+	fh.setAuthoritativeBase(appendBaseEntry())
+	writeOwnRecord(t, fh)
+	if got := flushAppendHandle(k.wfs, fh); got != fuse.OK {
+		t.Fatalf("flush = %v, want OK", got)
+	}
+	if k.wfs.inodeToPath.IsChildrenCached(util.FullPath("/dir")) {
+		t.Fatalf("/dir still cached after an append adopted without a log position")
+	}
+}
+
+// An append placed with the lookup after it failing leaves the cache to the
+// next lookup: its own event does not reach this mount's subscription.
+func TestAppendWithFailedLookupInvalidatesCache(t *testing.T) {
+	shortFilerRetry(t)
+	k := newKernelAttrTest(t)
+	fake := attachAppendFiler(t, k.wfs)
+	fake.failLookups.Store(true)
+	if err := k.wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", appendBaseEntry()), 4000); err != nil {
+		t.Fatalf("store entry: %v", err)
+	}
+	fh, _, _, _ := k.wfs.fhMap.AcquireFileHandle(k.wfs, k.inode, appendBaseEntry(), 4000, 0, true)
+	defer k.wfs.ReleaseHandle(fh.fh)
+	fh.setAuthoritativeBase(appendBaseEntry())
+	writeOwnRecord(t, fh)
+	if got := flushAppendHandle(k.wfs, fh); got != fuse.EIO {
+		t.Fatalf("flush = %v, want EIO", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("appends = %d, want 1", got)
+	}
+	if k.wfs.inodeToPath.IsChildrenCached(util.FullPath("/dir")) {
+		t.Fatalf("/dir still cached after an append whose stored entry was not read")
 	}
 }

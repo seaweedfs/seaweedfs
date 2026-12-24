@@ -54,6 +54,10 @@ pub struct VolumeServerState {
     pub inflight_download_bytes: AtomicI64,
     /// Notify waiters when inflight bytes decrease.
     pub upload_notify: tokio::sync::Notify,
+    pub upload_intakes: crate::server::upload_intake::UploadIntakes,
+    /// How fast uploads finish, and whether a client upload still finishes in
+    /// time. Disabled without a `concurrent_upload_limit`. Mirrors Go's `VolumeServer.uploadPace`.
+    pub upload_pace: super::upload_pace::UploadPace,
     pub download_notify: tokio::sync::Notify,
     /// Data center name from config.
     pub data_center: String,
@@ -137,6 +141,11 @@ pub struct VolumeServerState {
     /// blocking job running; this keeps a retry from racing it on the
     /// same volume files.
     pub ec_decodes_in_flight:
+        std::sync::Mutex<std::collections::HashSet<crate::storage::types::VolumeId>>,
+    /// Volumes with a tier move in flight. A second move would rewrite the
+    /// .dat the first one is installing or already serving. Mirrors Go's
+    /// tierMovesInFlight.
+    pub tier_moves_in_flight:
         std::sync::Mutex<std::collections::HashSet<crate::storage::types::VolumeId>>,
     /// Volumes whose EC decode is in its publishing tail (journal catch-up,
     /// .idx write, compaction). Local .ecj appenders wait on

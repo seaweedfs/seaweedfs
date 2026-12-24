@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage/yandex"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -46,11 +47,14 @@ func (c *commandRemoteCache) Help() string {
 	remote.cache -dir=/xxx -include=*.pdf                 # only sync PDF files
 	remote.cache -dir=/xxx -exclude=*.tmp                 # exclude temporary files
 	remote.cache -dir=/xxx -dryRun=true                   # show what would be done without making changes
+	remote.cache -dir=/xxx/some/file                      # only this file
 
 	This command will:
 	1. Synchronize metadata from remote storage
 	2. Cache file content from remote by default
 	3. Remove local files that no longer exist on remote by default (use -deleteLocalExtra=false to disable)
+
+	Files that were written locally and are not uploaded yet stay as they are.
 
 	This is designed to run regularly. So you can add it to some cronjob.
 
@@ -65,7 +69,7 @@ func (c *commandRemoteCache) Do(args []string, commandEnv *CommandEnv, writer io
 
 	remoteCacheCommand := flag.NewFlagSet(c.Name(), flag.ContinueOnError)
 
-	dir := remoteCacheCommand.String("dir", "", "a directory in filer")
+	dir := remoteCacheCommand.String("dir", "", "a directory or a file in filer")
 	cache := remoteCacheCommand.Bool("cacheContent", true, "cache file content from remote")
 	deleteLocalExtra := remoteCacheCommand.Bool("deleteLocalExtra", true, "delete local files that no longer exist on remote")
 	concurrency := remoteCacheCommand.Int("concurrent", 16, "concurrent file operations")
@@ -106,54 +110,90 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 		return err
 	}
 
-	remote := filer.MapFullPathToRemoteStorageLocation(localMountedDir, remoteMountedLocation, dirToSync)
-	// Traverse lists by key prefix: without the slash, /dir also finds /dir2/file
-	remote.Path = strings.TrimSuffix(remote.Path, "/") + "/"
-
-	// Step 1: Collect all remote files
-	remoteFiles := make(map[string]*filer_pb.RemoteEntry)
-	err = remoteStorage.Traverse(remote, func(remoteDir, name string, isDirectory bool, remoteEntry *filer_pb.RemoteEntry) error {
-		if name == "" {
-			return nil // the marker object of a directory
-		}
-		localDir := filer.MapRemoteStorageLocationPathToFullPath(localMountedDir, remoteMountedLocation, remoteDir)
-		fullPath := string(localDir.Child(name))
-		remoteFiles[fullPath] = remoteEntry
-		return nil
-	})
+	// dirToSync can be a file, which the filer imports if only the remote has it
+	fileToSync := util.NormalizePath(string(dirToSync))
+	fileEntry, err := lookupLocalEntry(commandEnv, fileToSync, dryRun)
 	if err != nil {
-		return fmt.Errorf("failed to traverse remote storage: %w", err)
+		return fmt.Errorf("failed to lookup %s: %w", fileToSync, err)
+	}
+
+	remote := filer.MapFullPathToRemoteStorageLocation(localMountedDir, remoteMountedLocation, dirToSync)
+	remote.Path = strings.TrimSuffix(remote.Path, "/")
+
+	// Step 1: Collect all local files, then all remote files. In the other order, a
+	// file that is written and uploaded in between looks gone from the remote, or
+	// has an older version there.
+	localFiles := make(map[string]*filer_pb.Entry)
+	remoteFiles := make(map[string]*filer_pb.RemoteEntry)
+	isFile := isRemoteBackedFile(fileEntry)
+	var statErr error
+	if isFile {
+		localFiles[string(fileToSync)] = fileEntry
+		remoteEntry, err := remoteStorage.StatFile(remote)
+		if err != nil {
+			return fmt.Errorf("failed to stat %s on the remote: %w", fileToSync, err)
+		}
+		remoteFiles[string(fileToSync)] = remoteEntry
+	} else if fileEntry == nil && remote.Path != "" {
+		// a dry run, or a filer with -remoteLazyFetch=false, imports nothing on lookup;
+		// the root of a bucket is a directory
+		remoteEntry, err := remoteStorage.StatFile(remote)
+		if err == nil && remoteEntry != nil {
+			remoteFiles[string(fileToSync)] = remoteEntry
+			isFile = true
+		} else if err != nil && !errors.Is(err, remote_storage.ErrRemoteObjectNotFound) && !errors.Is(err, yandex.ErrDirectory) {
+			statErr = err // a remote may deny the stat and still allow the listing
+		}
+	}
+	if !isFile && (fileEntry == nil || fileEntry.IsDirectory) {
+		// a path below the root that the filer does not know has nothing to list, and
+		// listing it makes a -listingCacheTTL mount create a directory there
+		if fileEntry != nil || remote.Path == "" {
+			err = recursivelyTraverseDirectory(commandEnv, dirToSync, func(dir util.FullPath, entry *filer_pb.Entry) bool {
+				if isRemoteBackedFile(entry) { // only consider files that are part of remote mount
+					fullPath := string(dir.Child(entry.Name))
+					localFiles[fullPath] = entry
+				}
+				return true
+			})
+			if err != nil {
+				return fmt.Errorf("failed to traverse local directory: %w", err)
+			}
+		}
+
+		listed := false
+		// Traverse lists by key prefix: without the slash, /dir also finds /dir2/file
+		remote.Path += "/"
+		err = remoteStorage.Traverse(remote, func(remoteDir, name string, isDirectory bool, remoteEntry *filer_pb.RemoteEntry) error {
+			listed = true
+			if name == "" {
+				return nil // the marker object of a directory
+			}
+			localDir := filer.MapRemoteStorageLocationPathToFullPath(localMountedDir, remoteMountedLocation, remoteDir)
+			fullPath := string(localDir.Child(name))
+			remoteFiles[fullPath] = remoteEntry
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("failed to traverse remote storage: %w", err)
+		}
+		if !listed && statErr != nil {
+			return fmt.Errorf("failed to stat %s on the remote: %w", fileToSync, statErr)
+		}
 	}
 
 	fmt.Fprintf(writer, "Found %d files/directories in remote storage\n", len(remoteFiles))
+	fmt.Fprintf(writer, "Found %d files/directories in local storage\n", len(localFiles))
 
-	// Step 2: Collect all local files (only if we need to delete local extra files)
-	localFiles := make(map[string]*filer_pb.Entry)
-	if deleteLocalExtra {
-		err = recursivelyTraverseDirectory(commandEnv, dirToSync, func(dir util.FullPath, entry *filer_pb.Entry) bool {
-			if isRemoteBackedFile(entry) { // only consider files that are part of remote mount
-				fullPath := string(dir.Child(entry.Name))
-				localFiles[fullPath] = entry
-			}
-			return true
-		})
-		if err != nil {
-			return fmt.Errorf("failed to traverse local directory: %w", err)
-		}
-		fmt.Fprintf(writer, "Found %d files/directories in local storage\n", len(localFiles))
-	} else {
-		fmt.Fprintf(writer, "Skipping local file collection (deleteLocalExtra=false)\n")
-	}
-
-	// Step 3: Determine actions needed
+	// Step 2: Determine actions needed
 	var filesToDelete []string
 	var filesToUpdate []string
 	var filesToCache []string
 
 	// Find files to delete (exist locally but not remotely) - only if deleteLocalExtra is enabled
 	if deleteLocalExtra {
-		for localPath := range localFiles {
-			if _, exists := remoteFiles[localPath]; !exists {
+		for localPath, localEntry := range localFiles {
+			if _, exists := remoteFiles[localPath]; !exists && !hasLocalChange(localEntry) {
 				filesToDelete = append(filesToDelete, localPath)
 			}
 		}
@@ -161,43 +201,29 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 
 	// Find files to update/cache (exist remotely)
 	for remotePath, remoteEntry := range remoteFiles {
-		if !deleteLocalExtra {
-			// localFiles was not collected, look up this file as it is: a dry run
-			// must not make the filer import a missing one
-			var localEntry *filer_pb.Entry
-			localDir, name := util.FullPath(remotePath).DirAndName()
-			lookupErr := commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-				resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
-					Directory:       localDir,
-					Name:            name,
-					SkipRemoteFetch: true,
-				})
-				localEntry = resp.GetEntry()
-				return err
-			})
-			if lookupErr != nil && !errors.Is(lookupErr, filer_pb.ErrNotFound) {
-				fmt.Fprintf(writer, "Warning: skipping %s, failed to lookup local file: %v\n", remotePath, lookupErr)
-				continue
-			}
-			if isRemoteBackedFile(localEntry) {
-				localFiles[remotePath] = localEntry
+		localEntry, exists := localFiles[remotePath]
+		if exists && hasLocalChange(localEntry) {
+			continue
+		}
+		if !exists ||
+			!remote_storage.SameETag(localEntry.RemoteEntry.RemoteETag, remoteEntry.RemoteETag) ||
+			localEntry.RemoteEntry.RemoteMtime < remoteEntry.RemoteMtime ||
+			(remoteEntry.RemoteContentEncoding != nil &&
+				localEntry.RemoteEntry.GetRemoteContentEncoding() != remoteEntry.GetRemoteContentEncoding()) {
+			filesToUpdate = append(filesToUpdate, remotePath)
+			// the entry as the update leaves it: no content cached
+			localEntry = &filer_pb.Entry{
+				Name: util.FullPath(remotePath).Name(),
+				Attributes: &filer_pb.FuseAttributes{
+					FileSize: uint64(remoteEntry.RemoteSize),
+					Mtime:    remoteEntry.RemoteMtime,
+					Crtime:   localEntry.GetAttributes().GetCrtime(),
+				},
+				RemoteEntry: remoteEntry,
 			}
 		}
-		if localEntry, exists := localFiles[remotePath]; exists {
-			// File exists locally, check if it needs updating
-			if !remote_storage.SameETag(localEntry.RemoteEntry.RemoteETag, remoteEntry.RemoteETag) ||
-				localEntry.RemoteEntry.RemoteMtime < remoteEntry.RemoteMtime ||
-				(remoteEntry.RemoteContentEncoding != nil &&
-					localEntry.RemoteEntry.GetRemoteContentEncoding() != remoteEntry.GetRemoteContentEncoding()) {
-				filesToUpdate = append(filesToUpdate, remotePath)
-			}
-			// Check if it needs caching
-			if shouldCache && shouldCacheToLocal(localEntry) && fileFilter.matches(localEntry) {
-				filesToCache = append(filesToCache, remotePath)
-			}
-		} else {
-			// File doesn't exist locally, needs to be created
-			filesToUpdate = append(filesToUpdate, remotePath)
+		if shouldCache && shouldCacheToLocal(localEntry) && fileFilter.matches(localEntry) {
+			filesToCache = append(filesToCache, remotePath)
 		}
 	}
 
@@ -218,7 +244,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 		return nil
 	}
 
-	// Step 4: Execute actions
+	// Step 3: Execute actions
 	return commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		ctx := context.Background()
 
@@ -227,22 +253,52 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			for _, pathToDelete := range filesToDelete {
 				fmt.Fprintf(writer, "Deleting %s... ", pathToDelete)
 
-				dir, name := util.FullPath(pathToDelete).DirAndName()
-				err := filer_pb.DoRemove(ctx, client, dir, name, true, false, false, false, nil)
+				dir, _ := util.FullPath(pathToDelete).DirAndName()
+				kept, err := deleteLocalEntry(ctx, client, io.Discard, util.FullPath(dir), localFiles[pathToDelete])
 				if err != nil {
 					fmt.Fprintf(writer, "failed: %v\n", err)
 					return err
+				}
+				if kept {
+					fmt.Fprintf(writer, "skipped (changed since it was listed)\n")
+					continue
 				}
 				fmt.Fprintf(writer, "done\n")
 			}
 		}
 
-		// Update metadata for files that exist on remote
+		// Update metadata for files that exist on remote. A file that fails does
+		// not stop the others, but it fails the run.
+		notUpdated := make(map[string]bool)
+		var firstErr error
+		failed := func(path, what string, err error) {
+			fmt.Fprintf(writer, "failed to %s: %v\n", what, err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("failed to %s %s: %w", what, path, err)
+			}
+		}
 		for _, pathToUpdate := range filesToUpdate {
+			notUpdated[pathToUpdate] = true
 			remoteEntry := remoteFiles[pathToUpdate]
 			localDir, name := util.FullPath(pathToUpdate).DirAndName()
 
 			fmt.Fprintf(writer, "Updating metadata for %s... ", pathToUpdate)
+
+			if listedEntry, listed := localFiles[pathToUpdate]; listed {
+				// What replaced the listed entry since can be newer than remoteEntry
+				stale, updateErr := doSaveRemoteEntry(client, string(localDir), listedEntry, remoteEntry)
+				if stale {
+					fmt.Fprintf(writer, "skipped (changed since it was listed)\n")
+					continue
+				}
+				if updateErr != nil {
+					failed(pathToUpdate, "update", updateErr)
+					continue
+				}
+				delete(notUpdated, pathToUpdate)
+				fmt.Fprintf(writer, "done\n")
+				continue
+			}
 
 			// Check if file exists locally
 			lookupResp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
@@ -251,7 +307,7 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			})
 
 			if lookupErr != nil && !errors.Is(lookupErr, filer_pb.ErrNotFound) {
-				fmt.Fprintf(writer, "failed to lookup: %v\n", lookupErr)
+				failed(pathToUpdate, "lookup", lookupErr)
 				continue
 			}
 
@@ -278,11 +334,10 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 					continue
 				}
 				if createErr != nil {
-					fmt.Fprintf(writer, "failed to create: %v\n", createErr)
+					failed(pathToUpdate, "create", createErr)
 					continue
 				}
 			} else {
-				// Update existing entry
 				existingEntry := lookupResp.Entry
 				if !isRemoteBackedFile(existingEntry) {
 					// This is a local file or a directory, skip to avoid overwriting
@@ -290,16 +345,13 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 					continue
 				}
 
-				stale, updateErr := doSaveRemoteEntry(client, string(localDir), existingEntry, remoteEntry)
-				if stale {
-					fmt.Fprintf(writer, "skipped (changed since it was looked up)\n")
-					continue
-				}
-				if updateErr != nil {
-					fmt.Fprintf(writer, "failed to update: %v\n", updateErr)
+				if !remote_storage.Describes(existingEntry.RemoteEntry, remoteEntry) {
+					// Not what the lookup imports, but uploaded since the listing
+					fmt.Fprintf(writer, "skipped (created since the listing)\n")
 					continue
 				}
 			}
+			delete(notUpdated, pathToUpdate)
 			fmt.Fprintf(writer, "done\n")
 		}
 
@@ -313,17 +365,19 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			var execErrMu sync.Mutex
 
 			for _, pathToCache := range filesToCache {
+				if notUpdated[pathToCache] {
+					continue
+				}
 				wg.Add(1)
 				pathToCacheCopy := pathToCache // Capture for closure
 				limitedConcurrentExecutor.Execute(func() {
 					defer wg.Done()
 
-					localEntry := localFiles[pathToCacheCopy]
-					dir, _ := util.FullPath(pathToCacheCopy).DirAndName()
+					dir, name := util.FullPath(pathToCacheCopy).DirAndName()
 
 					fmt.Fprintf(writer, "Caching %s... ", pathToCacheCopy)
 
-					if _, err := filer.CacheRemoteObjectToLocalCluster(commandEnv, util.FullPath(dir), localEntry, chunkConcurrency, downloadConcurrency); err != nil {
+					if _, err := filer.CacheRemoteObjectToLocalCluster(commandEnv, util.FullPath(dir), &filer_pb.Entry{Name: name}, chunkConcurrency, downloadConcurrency); err != nil {
 						fmt.Fprintf(writer, "failed: %v\n", err)
 						execErrMu.Lock()
 						if executionErr == nil {
@@ -342,8 +396,26 @@ func (c *commandRemoteCache) doComprehensiveSync(commandEnv *CommandEnv, writer 
 			}
 		}
 
-		return nil
+		return firstErr
 	})
+}
+
+// lookupLocalEntry returns the entry at path, or nil if there is none.
+func lookupLocalEntry(commandEnv *CommandEnv, path util.FullPath, skipRemoteFetch bool) (entry *filer_pb.Entry, err error) {
+	dir, name := path.DirAndName()
+	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
+			Directory:       dir,
+			Name:            name,
+			SkipRemoteFetch: skipRemoteFetch,
+		})
+		entry = resp.GetEntry()
+		return err
+	})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, nil
+	}
+	return entry, err
 }
 
 func recursivelyTraverseDirectory(filerClient filer_pb.FilerClient, dirPath util.FullPath, visitEntry func(dir util.FullPath, entry *filer_pb.Entry) bool) (err error) {

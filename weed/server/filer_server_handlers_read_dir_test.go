@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func TestListDirectoryWriteControlsFollowPort(t *testing.T) {
@@ -78,5 +80,33 @@ func TestListDirectoryFailsWhereARecordWasNotRead(t *testing.T) {
 	server.listDirectoryHandler(rec, httptest.NewRequest(http.MethodGet, "/dir/", nil))
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+}
+
+func TestListDirectoryNonPositiveLimitUsesDefault(t *testing.T) {
+	store := newRenameTestStore()
+	for _, name := range []string{"/docs/a", "/docs/b", "/docs/c"} {
+		store.entries[name] = &filer.Entry{FullPath: util.FullPath(name), Attr: filer.Attr{Mode: 0644}}
+	}
+	fs := &FilerServer{
+		filer:  newRenameTestFiler(t, store),
+		option: &FilerOption{ExposeDirectoryData: true, DirListingLimit: 2},
+	}
+
+	for _, limit := range []string{"0", "-1", "-5"} {
+		req := httptest.NewRequest(http.MethodGet, "/docs/?limit="+limit, nil)
+		req.Header.Set("Accept", "application/json")
+		rec := httptest.NewRecorder()
+		fs.listDirectoryHandler(rec, req)
+		var got struct {
+			Entries []struct{ FullPath string }
+			Limit   int
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("limit=%s: status %d: %v", limit, rec.Code, err)
+		}
+		if got.Limit != 2 || len(got.Entries) != 2 {
+			t.Errorf("limit=%s: Limit %d with %d entries, want the default of 2", limit, got.Limit, len(got.Entries))
+		}
 	}
 }

@@ -628,7 +628,7 @@ func TestLinkOverAPeerWriteLeavesTheOpenHandleItsBase(t *testing.T) {
 						e.Chunks = append(e.Chunks, linkHandleChunk(key, int64(key)*100))
 						e.Attributes.FileSize = key*100 + 100
 					})
-					fh.dirtyMetadata = true
+					fh.dirtyMetadata.Store(true)
 				}
 				if dirty {
 					write(2)

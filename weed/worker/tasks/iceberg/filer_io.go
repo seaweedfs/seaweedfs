@@ -617,6 +617,20 @@ func deleteFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 	return filer_pb.DoRemove(ctx, client, dir, fileName, true, false, true, false, nil)
 }
 
+// renameClaim is the claim a rename holds on the table it moves.
+const renameClaim = "rename"
+
+// requireUnclaimedRecord refuses a write to a record that a create, delete or
+// rename has claimed, unless the claim is except. The operation finishes, or
+// lifts its claim, only while the record is as it claimed it.
+func requireUnclaimedRecord(entry *filer_pb.Entry, except string) error {
+	claim, claimed := entry.Extended[s3tables.ExtendedKeyDeleting]
+	if !claimed || (except != "" && string(claim) == except) {
+		return nil
+	}
+	return fmt.Errorf("%w: table is claimed by a %s", s3tables.ErrConcurrentUpdate, claim)
+}
+
 // updateTableMetadataXattr updates the table entry's metadata xattr with
 // the new Iceberg metadata through the catalog's one mutation. The stored
 // metadataVersion must still be expectedVersion; a concurrent writer fails
@@ -624,7 +638,8 @@ func deleteFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 // newMetadataLocation is the absolute location of the new metadata file
 // (e.g. "s3://bucket/ns/table/metadata/v3.metadata.json"), matching the form
 // the S3 Tables catalog stores. A table entry carrying fence, when set, is
-// refused, and so is one gaining it before the update lands.
+// refused, and so is one gaining it before the update lands. One that an
+// operation has claimed is a conflict too.
 func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation, fence string) error {
 	return updateTableMetadataXattrWith(ctx, client, tableDir, expectedVersion, newFullMetadata, newMetadataLocation, commitOptions{fence: fence})
 }
@@ -641,6 +656,9 @@ func updateTableMetadataXattrWith(ctx context.Context, client filer_pb.SeaweedFi
 		if _, fenced := entry.Extended[fence]; fence != "" && fenced {
 			mutateErr = fmt.Errorf("table %s carries %s: %w", tableDir, fence, errTopicTableMarkedLeft)
 			return mutateErr
+		}
+		if err := requireUnclaimedRecord(entry, opts.pastClaim); err != nil {
+			return err
 		}
 		mutateErr = setTableMetadata(entry, expectedVersion, newFullMetadata, newMetadataLocation)
 		if mutateErr == nil && opts.catalog != nil {

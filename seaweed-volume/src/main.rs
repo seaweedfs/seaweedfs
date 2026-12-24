@@ -21,6 +21,7 @@ use seaweed_volume::server::grpc_server::VolumeGrpcService;
 #[cfg(unix)]
 use seaweed_volume::server::profiling::CpuProfileSession;
 use seaweed_volume::server::request_id::GrpcRequestIdLayer;
+use seaweed_volume::server::upload_pace::UploadPace;
 use seaweed_volume::server::volume_server::{
     RuntimeMetricsConfig, VolumeServerState, build_metrics_router,
 };
@@ -553,6 +554,8 @@ async fn run(
         inflight_upload_bytes: std::sync::atomic::AtomicI64::new(0),
         inflight_download_bytes: std::sync::atomic::AtomicI64::new(0),
         upload_notify: tokio::sync::Notify::new(),
+        upload_intakes: Default::default(),
+        upload_pace: UploadPace::new(config.concurrent_upload_limit > 0),
         download_notify: tokio::sync::Notify::new(),
         data_center: config.data_center.clone(),
         rack: config.rack.clone(),
@@ -600,6 +603,7 @@ async fn run(
         },
         ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
         ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+        tier_moves_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
         volume_copies_in_flight,
         ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
         ec_decode_tail_notify: tokio::sync::Notify::new(),

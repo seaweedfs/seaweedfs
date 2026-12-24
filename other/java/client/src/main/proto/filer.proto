@@ -151,6 +151,12 @@ message ListEntriesRequest {
     // still carry the file size, so a listing that only reads attributes can
     // ask for this and skip the largest part of the payload.
     bool omit_chunks = 7;
+    // For a listing that takes a file's size and ETag from its chunks and
+    // nothing else, as S3's does: leave the chunks out, with the size in the
+    // attributes and, if the file stores no ETag or MD5, the ETag the chunks
+    // give under the extended attribute Seaweed-X-Amz-ETag. Directories and
+    // files with a remote entry keep their chunks.
+    bool chunks_as_etag = 8;
 }
 
 message ListEntriesResponse {
@@ -165,6 +171,8 @@ message ListEntriesRecursiveRequest {
     // a full path; the entries after it are listed
     string start_from = 3;
     uint32 limit = 4;
+    // as in ListEntriesRequest
+    bool chunks_as_etag = 5;
 }
 
 message ListEntriesRecursiveResponse {
@@ -579,6 +587,9 @@ message AppendToEntryRequest {
     bool must_exist = 5;
     uint64 expected_inode = 6;
     bool is_moved = 7;             // set on a forwarded request so the owner applies it locally
+    // Carried into the append's metadata event, as for the other mutations, so
+    // that a mount recognizes its own append when the subscription returns it.
+    repeated int32 signatures = 8;
 }
 message AppendToEntryResponse {
     // Set when the filer checked must_exist and expected_inode.

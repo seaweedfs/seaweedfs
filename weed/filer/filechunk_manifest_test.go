@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -797,7 +799,7 @@ func TestRetriedStreamFetchChunkDataReportsWriteError(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	written, err := retriedStreamFetchChunkData(context.Background(), &failOnWrite{}, []string{srv.URL + "/5,abc"}, "", nil, false, true, 0, 0, nil)
+	written, err := retriedStreamFetchChunkData(context.Background(), &failOnWrite{}, []string{srv.URL + "/5,abc"}, func() string { return "" }, nil, false, true, 0, 0, nil)
 	assert.Error(t, err)
 	assert.Zero(t, written)
 }
@@ -978,4 +980,213 @@ func TestMaybeManifestizeKeepsOrderBelowSmallBatch(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, store.nextID)
 	assertEqualChunks(t, chunks, packed)
+}
+
+func withRetryTimes(t *testing.T, waitTime, totalTime time.Duration) {
+	oldWait, oldTotal := util.RetryWaitTime, util.RetryTotalTime
+	util.RetryWaitTime, util.RetryTotalTime = waitTime, totalTime
+	t.Cleanup(func() { util.RetryWaitTime, util.RetryTotalTime = oldWait, oldTotal })
+}
+
+// refusingManifestServer answers the first refusals reads with 429, then serves
+// the manifest.
+func refusingManifestServer(t *testing.T, manifestBytes []byte, refusals int32) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) <= refusals {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(manifestBytes)))
+		w.Write(manifestBytes)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &calls
+}
+
+// A mount with a retry time budget reads a manifest the way it reads data
+// chunks: a volume server refusing reads is waited out.
+func TestFetchWholeChunkWaitsOutRefusalWithinBudget(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 30*time.Second)
+	manifestBytes, err := proto.Marshal(&filer_pb.FileChunkManifest{
+		Chunks: []*filer_pb.FileChunk{{FileId: "100,abc", Offset: 0, Size: 8}},
+	})
+	require.NoError(t, err)
+	srv, calls := refusingManifestServer(t, manifestBytes, 1)
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{srv.URL + "/5,abc"}, nil
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	require.NoError(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, nil, nil))
+	assert.Equal(t, int32(2), calls.Load())
+	assert.Equal(t, manifestBytes, bytesBuffer.Bytes())
+}
+
+// Without a budget the manifest read keeps its single pass.
+func TestFetchWholeChunkRefusalWithoutBudgetFailsAtOnce(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 0)
+	srv, calls := refusingManifestServer(t, []byte("unused"), 3)
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{srv.URL + "/5,abc"}, nil
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	assert.ErrorIs(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, nil, nil), util_http.ErrTooManyRequests)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+// A manifest no location has is not waited for under a budget either.
+func TestFetchWholeChunkNotFoundWithinBudgetFailsAtOnce(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 30*time.Second)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{srv.URL + "/5,abc"}, nil
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	assert.ErrorIs(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, nil, nil), util_http.ErrNotFound)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+// At a -readRetryTime of 1s the manifest read still makes its pass instead of
+// returning an empty manifest it never fetched.
+func TestFetchWholeChunkAlwaysMakesOnePass(t *testing.T) {
+	withRetryTimes(t, time.Second, 0)
+	manifestBytes, err := proto.Marshal(&filer_pb.FileChunkManifest{
+		Chunks: []*filer_pb.FileChunk{{FileId: "100,abc", Offset: 0, Size: 8}},
+	})
+	require.NoError(t, err)
+	srv, calls := refusingManifestServer(t, manifestBytes, 0)
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{srv.URL + "/5,abc"}, nil
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	require.NoError(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, nil, nil))
+	assert.Equal(t, int32(1), calls.Load())
+	assert.Equal(t, manifestBytes, bytesBuffer.Bytes())
+}
+
+// Under a budget a manifest whose cached location is stale moves to the fresh
+// one at once instead of retrying the stale server until the budget is spent.
+func TestFetchWholeChunkWithinBudgetRefreshesBeforeWaiting(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 30*time.Second)
+	manifestBytes, err := proto.Marshal(&filer_pb.FileChunkManifest{
+		Chunks: []*filer_pb.FileChunk{{FileId: "100,abc", Offset: 0, Size: 8}},
+	})
+	require.NoError(t, err)
+	var staleCalls atomic.Int32
+	staleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		staleCalls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(staleSrv.Close)
+	lookup := &stagedLookup{
+		staleUrls: []string{staleSrv.URL + "/5,abc"},
+		freshUrls: []string{manifestServer(t, manifestBytes).URL + "/5,abc"},
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	start := time.Now()
+	require.NoError(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup.lookup, "5,abc", nil, false, &countingInvalidator{}, nil))
+	assert.Less(t, time.Since(start), time.Second)
+	assert.Equal(t, int32(1), staleCalls.Load())
+	assert.Equal(t, manifestBytes, bytesBuffer.Bytes())
+}
+
+// Under a budget every request asks for the read token again, so a wait that
+// outlasts a token's life does not end in a rejected credential.
+func TestFetchWholeChunkWithinBudgetSelectsTokenPerRequest(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 30*time.Second)
+	var issued atomic.Int32
+	security.SetVolumeReadTokenProvider(func(ctx context.Context, fileId string) string {
+		return "tok-" + strconv.Itoa(int(issued.Add(1)))
+	})
+	t.Cleanup(func() { security.SetVolumeReadTokenProvider(nil) })
+	manifestBytes, err := proto.Marshal(&filer_pb.FileChunkManifest{
+		Chunks: []*filer_pb.FileChunk{{FileId: "100,abc", Offset: 0, Size: 8}},
+	})
+	require.NoError(t, err)
+	var calls atomic.Int32
+	seen := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		seen <- auth
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		if auth != security.BearerPrefix+"tok-"+strconv.Itoa(int(issued.Load())) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(manifestBytes)))
+		w.Write(manifestBytes)
+	}))
+	t.Cleanup(srv.Close)
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{srv.URL + "/5,abc"}, nil
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	require.NoError(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, nil, nil))
+	assert.Equal(t, security.BearerPrefix+"tok-1", <-seen)
+	assert.Equal(t, security.BearerPrefix+"tok-2", <-seen)
+	assert.Equal(t, manifestBytes, bytesBuffer.Bytes())
+}
+
+// The wait under a budget is chosen after the location lookup, so a slow lookup
+// that returns the same list does not leave room for a wait past the budget.
+func TestFetchWholeChunkWithinBudgetWaitsAfterLookup(t *testing.T) {
+	withRetryTimes(t, time.Second, 1500*time.Millisecond)
+	srv, calls := refusingManifestServer(t, []byte("unused"), 10)
+	var lookups atomic.Int32
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		if lookups.Add(1) == 2 {
+			time.Sleep(time.Second)
+		}
+		return []string{srv.URL + "/5,abc"}, nil
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	start := time.Now()
+	assert.ErrorIs(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup, "5,abc", nil, false, &countingInvalidator{}, nil), util_http.ErrTooManyRequests)
+	assert.Less(t, time.Since(start), 1800*time.Millisecond)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+// A manifest read that moved to fresh locations under a budget and failed there
+// is not fetched from them again by the fallback, under a second budget.
+func TestFetchWholeChunkWithinBudgetFallbackSkipsTriedLocations(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 30*time.Second)
+	refusing := func(calls *atomic.Int32, retryAfter string) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if retryAfter != "" {
+				w.Header().Set("Retry-After", retryAfter)
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	var staleCalls, freshCalls atomic.Int32
+	lookup := &stagedLookup{
+		staleUrls: []string{refusing(&staleCalls, "").URL + "/5,abc"},
+		freshUrls: []string{refusing(&freshCalls, "120").URL + "/5,abc"},
+	}
+
+	bytesBuffer := fetchManifestBuffer(t)
+	start := time.Now()
+	assert.Error(t, fetchWholeChunk(context.Background(), bytesBuffer, lookup.lookup, "5,abc", nil, false, &countingInvalidator{}, nil))
+	assert.Less(t, time.Since(start), time.Second)
+	assert.Equal(t, int32(1), staleCalls.Load())
+	assert.Equal(t, int32(1), freshCalls.Load())
 }

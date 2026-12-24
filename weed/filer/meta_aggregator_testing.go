@@ -3,7 +3,10 @@ package filer
 import (
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 // TrackPeerForTesting registers a peer as if the master had announced it, but
@@ -35,9 +38,22 @@ func (ma *MetaAggregator) ReportPeerWatermarksForTesting(peer pb.ServerAddress, 
 }
 
 // NotePeerStoreForTesting records whether a tracked peer runs on this filer's
-// store, as its stream does once connected. Test support only.
-func (ma *MetaAggregator) NotePeerStoreForTesting(peer pb.ServerAddress, sharesStore bool) {
+// store, and the capabilities it reported, as its stream does once connected.
+// Test support only.
+func (ma *MetaAggregator) NotePeerStoreForTesting(peer pb.ServerAddress, sharesStore bool, capabilities ...string) {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
 	ma.peerSharesStore[peer] = sharesStore
+	ma.peerCapabilities[peer] = capabilities
+}
+
+// DeliverPeerEventForTesting stands in for a peer's stream that brings an event.
+// Test support only.
+func (ma *MetaAggregator) DeliverPeerEventForTesting(peer pb.ServerAddress, event *filer_pb.SubscribeMetadataResponse) error {
+	data, err := proto.Marshal(event)
+	if err == nil {
+		_, err = ma.addPeerEvent(event, data)
+	}
+	ma.advancePeerWatermark(peer, event.TsNs)
+	return err
 }

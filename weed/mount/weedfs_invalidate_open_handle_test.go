@@ -939,7 +939,7 @@ func TestSlowerOpenRejectedWhenHandleDirtyOrLookupUnversioned(t *testing.T) {
 	if status != fuse.OK {
 		t.Fatalf("fast AcquireHandle status = %v, want OK", status)
 	}
-	fastFh.dirtyMetadata = true
+	fastFh.dirtyMetadata.Store(true)
 
 	close(fake.lookupGate)
 	result := <-slow
@@ -950,7 +950,7 @@ func TestSlowerOpenRejectedWhenHandleDirtyOrLookupUnversioned(t *testing.T) {
 	if size := fastFh.GetEntry().GetEntry().Attributes.FileSize; size != 200 {
 		t.Fatalf("open handle file size = %d, want 200 (install on a dirty handle must be rejected)", size)
 	}
-	if !fastFh.dirtyMetadata {
+	if !fastFh.dirtyMetadata.Load() {
 		t.Fatal("dirtyMetadata was cleared by the rejected install")
 	}
 }
@@ -1012,7 +1012,7 @@ func TestAlreadyReflectedEventPreservesDirtyWrites(t *testing.T) {
 	fh.UpdateEntry(func(entry *filer_pb.Entry) {
 		entry.Attributes.FileSize = 205
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	pagesBefore := fh.dirtyPages
 
 	// The delayed event re-delivers the base the handle was opened with.
@@ -1097,7 +1097,7 @@ func TestServerSideCopyInstallEnrollsInBase(t *testing.T) {
 	fh.UpdateEntry(func(entry *filer_pb.Entry) {
 		entry.Attributes.FileSize = 205
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	pagesBefore := fh.dirtyPages
 
 	// The copy's own event carries the copied state — a no-op for this base.
@@ -1215,7 +1215,7 @@ func TestCommittedCopyWithFailedReadbackAdoptsItsEvent(t *testing.T) {
 	fh.UpdateEntry(func(entry *filer_pb.Entry) {
 		entry.Attributes.FileSize = 205
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	pagesBefore := fh.dirtyPages
 
 	// The real copy event differs from the synthesized base in timestamps.
@@ -1329,7 +1329,7 @@ func TestFlushAckCancelsPendingCopyEventAdoption(t *testing.T) {
 	wfs.applyServerSideWholeFileCopyResult(fh, fh, util.FullPath("/dir/file"), nil, entryVersion{}, 200)
 
 	// A local flush lands: the ack at 3000 becomes the authoritative base.
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	if status := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); status != fuse.OK {
 		t.Fatalf("doFlush status = %v, want OK", status)
 	}
@@ -1391,7 +1391,7 @@ func TestAckedSaveInstallsIntoRacingOpenHandle(t *testing.T) {
 		Name:       "dirty",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 88},
 	}, 0, 0)
-	dirtyFh.dirtyMetadata = true
+	dirtyFh.dirtyMetadata.Store(true)
 	if code := wfs.saveEntry(util.FullPath("/dir/dirty"), &filer_pb.Entry{
 		Name:       "dirty",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200},
@@ -1447,7 +1447,7 @@ func TestVacateEventPreservesDirtyPages(t *testing.T) {
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200},
 	}, 0, 0)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	pagesBefore := fh.dirtyPages
 
 	deleteResp := &filer_pb.SubscribeMetadataResponse{
@@ -1524,7 +1524,7 @@ func TestRemoteDownloadBaseMappedToLocal(t *testing.T) {
 	}
 
 	// The user writes to the handle (dirty pages, not flushed).
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	pagesBefore := fh.dirtyPages
 
 	// A re-delivery of the same content (local-form candidate, uid 2000 in the
@@ -1558,7 +1558,7 @@ func TestForeignDeleteMarksHandleDeleted(t *testing.T) {
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200},
 	}, 0, 0)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 
 	del := &filer_pb.SubscribeMetadataResponse{
 		Directory:         "/dir",
@@ -1710,7 +1710,7 @@ func TestForeignRenameDoesNotMarkHandleDeleted(t *testing.T) {
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200},
 	}, 0, 0)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 
 	rename := &filer_pb.SubscribeMetadataResponse{
 		Directory: "/dir",
@@ -1878,7 +1878,7 @@ func TestTouchBeforeCopyEventKeepsPostCopyWrites(t *testing.T) {
 	wfs.applyServerSideWholeFileCopyResult(fh, fh, util.FullPath("/dir/file"), nil, entryVersion{}, 200)
 
 	// Post-copy writes.
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	pagesBefore := fh.dirtyPages
 
 	// A foreign touch arrives first: same content, new mtime.
@@ -1994,7 +1994,7 @@ func TestForeignChmodPreservesDirtyPages(t *testing.T) {
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 200, FileMode: 0100644},
 	}, 0, 0)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	pagesBefore := fh.dirtyPages
 
 	chmod := &filer_pb.SubscribeMetadataResponse{
@@ -2031,7 +2031,7 @@ func TestRenameOverExistingMarksReplacedHandleDeleted(t *testing.T) {
 		Name:       "dst",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 900},
 	}, 0, 0)
-	dstFh.dirtyMetadata = true
+	dstFh.dirtyMetadata.Store(true)
 
 	rename := &filer_pb.SubscribeMetadataResponse{
 		Directory: "/dir",
@@ -2102,7 +2102,7 @@ func assertPeerAppendIntoDirtyHandle(t *testing.T, merge bool) {
 	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, flushConditionEntry(1), 0, 0)
 	fh.AddChunks([]*filer_pb.FileChunk{{FileId: "1,0300000001", Offset: 2, Size: 1, ModifiedTsNs: 3}})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	pagesBefore := fh.dirtyPages
 
 	peer := flushConditionEntry(1, 2)
@@ -2152,7 +2152,7 @@ func TestUnmergeablePeerChangeKeepsDirtyHandle(t *testing.T) {
 	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, flushConditionEntry(1), 0, 0)
 	fh.AddChunks([]*filer_pb.FileChunk{{FileId: "1,0300000001", Offset: 2, Size: 1, ModifiedTsNs: 3}})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	pagesBefore := fh.dirtyPages
 
 	peer := flushConditionEntry()
@@ -2190,7 +2190,7 @@ func TestPeerEventKeepsPendingTruncate(t *testing.T) {
 
 	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, flushConditionEntry(1, 2), 0, 0)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	fh.noteTruncate(1)
 	fh.noteRewrite()
 
@@ -2226,7 +2226,7 @@ func TestPeerTruncateWaitsForBufferedWrites(t *testing.T) {
 
 	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, flushConditionEntry(1, 2), 0, 0)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	pagesBefore := fh.dirtyPages
 
 	peer := flushConditionEntry(1)
@@ -2567,6 +2567,34 @@ func TestRemovePathOfLeavesAnotherInodesName(t *testing.T) {
 	}
 }
 
+// RestorePathOf puts back a name RemovePathOf took, but not over another inode
+// that has the name by now.
+func TestRestorePathOfLeavesAnotherInodesName(t *testing.T) {
+	table := NewInodeToPath(util.FullPath("/"), 0)
+	path := util.FullPath("/dir/file")
+	inode := table.Lookup(path, time.Now().Unix(), false, false, 0, true)
+
+	table.RemovePathOf(inode, path)
+	if !table.RestorePathOf(inode, path) {
+		t.Fatal("did not put the name back")
+	}
+	if got, found := table.GetInode(path); !found || got != inode {
+		t.Fatalf("the name answers to %d (found %v), want %d", got, found, inode)
+	}
+	if got, status := table.GetPath(inode); status != fuse.OK || got != path {
+		t.Fatalf("the inode's path is %q (%v), want %q", got, status, path)
+	}
+
+	table.RemovePathOf(inode, path)
+	other := table.Lookup(path, time.Now().Unix(), false, false, inode+100, true)
+	if table.RestorePathOf(inode, path) {
+		t.Fatal("took the name back from another inode")
+	}
+	if got, _ := table.GetInode(path); got != other {
+		t.Fatalf("the name answers to %d, want %d", got, other)
+	}
+}
+
 // An update in place keeps the file's inode, and an entry without an inode
 // cannot tell which file it is: a clean handle installs both, as before.
 func TestPeerUpdateOfTheSameFileStillInstalls(t *testing.T) {
@@ -2637,7 +2665,7 @@ func TestPeerReplacementKeepsDirtyHandle(t *testing.T) {
 			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, base, 0, 0)
 			t.Cleanup(func() { fh.dirtyPages.Destroy() })
 			fh.AddChunks([]*filer_pb.FileChunk{{FileId: "1,0300000001", Offset: 2, Size: 1, ModifiedTsNs: 3}})
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			pagesBefore := fh.dirtyPages
 
 			resp := &filer_pb.SubscribeMetadataResponse{
@@ -2672,7 +2700,7 @@ func TestPeerReplacementKeepsDirtyHandle(t *testing.T) {
 			if !proto.Equal(fake.entry, replacement) {
 				t.Fatalf("replacement changed: %v", fake.entry)
 			}
-			if !fh.dirtyMetadata {
+			if !fh.dirtyMetadata.Load() {
 				t.Fatal("refused flush lost dirty metadata")
 			}
 		})
@@ -2695,7 +2723,7 @@ func TestPeerChmodReachesDirtyHandle(t *testing.T) {
 				fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0640 })
 				want = 0640
 			}
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			pagesBefore := fh.dirtyPages
 
 			peer := flushConditionEntry(1)
@@ -2741,7 +2769,7 @@ func TestPeerInlineContentWaitsForBufferedWrite(t *testing.T) {
 	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, empty(), 0, 0)
 	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileSize = 4 })
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 
 	peer := empty()
 	peer.Content, peer.Attributes.FileSize = []byte("peer"), 4

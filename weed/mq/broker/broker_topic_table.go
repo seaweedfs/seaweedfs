@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -421,6 +422,13 @@ func (b *MessageQueueBroker) unmarkTopicTable(ctx context.Context, bucket string
 	return err
 }
 
+// topicTableClaimWait bounds how long a failed configure waits, holding
+// topicConfLock, for a rename or delete to end before it takes its mark off
+// the table. The table is empty, so either is short.
+var topicTableClaimWait = 2 * time.Second
+
+const topicTableClaimPoll = 50 * time.Millisecond
+
 // keepTopicTableIfNamed takes mark off tt, the table a configure that failed
 // after releaseTopicTable was leaving, while topic.conf still names it. A
 // mark written since, by a configure that left tt in turn or onto a table
@@ -435,6 +443,15 @@ func (b *MessageQueueBroker) keepTopicTableIfNamed(ctx context.Context, t topic.
 	bucket, err := s3tables.ParseBucketNameFromARN(tt.TableBucketArn)
 	if err == nil {
 		err = b.unmarkTopicTable(ctx, bucket, tt, mark)
+		claimCtx, giveUp := context.WithTimeout(ctx, topicTableClaimWait)
+		defer giveUp()
+		for errors.Is(err, s3tables.ErrConcurrentUpdate) && claimCtx.Err() == nil {
+			select {
+			case <-claimCtx.Done():
+			case <-time.After(topicTableClaimPoll):
+				err = b.unmarkTopicTable(claimCtx, bucket, tt, mark)
+			}
+		}
 	}
 	if err != nil {
 		glog.Warningf("topic %s stays on table %s.%s, still marked as left: %v", t, tt.Namespace, tt.Name, err)
@@ -443,7 +460,9 @@ func (b *MessageQueueBroker) keepTopicTableIfNamed(ctx context.Context, t topic.
 
 // withTopicTableEntry reads tt's catalog record and, when change reports
 // one, writes it back through s3tables.MutateCatalogEntry, which runs change
-// again on the record as it is then whenever the write finds it changed.
+// again on the record as it is then whenever the write finds it changed. A
+// record a delete or rename has claimed is not written: that operation
+// finishes, or lifts its claim, only while the record is as it claimed it.
 func (b *MessageQueueBroker) withTopicTableEntry(ctx context.Context, bucket string, tt *mq_pb.TopicTable, change func(*filer_pb.Entry) (bool, error)) error {
 	tablePath := s3tables.GetTablePath(bucket, tt.Namespace, tt.Name)
 	return b.tableFilers.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -451,6 +470,9 @@ func (b *MessageQueueBroker) withTopicTableEntry(ctx context.Context, bucket str
 			changed, err := change(entry)
 			if err == nil && !changed {
 				return errTopicTableUnchanged
+			}
+			if claim, claimed := entry.Extended[s3tables.ExtendedKeyDeleting]; claimed && err == nil {
+				return fmt.Errorf("%w: table is claimed by a %s", s3tables.ErrConcurrentUpdate, claim)
 			}
 			return err
 		})
