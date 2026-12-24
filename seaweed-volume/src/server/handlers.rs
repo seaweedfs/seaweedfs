@@ -3246,7 +3246,7 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
             if width > 0 && height > 0 && width == height && src_w != src_h {
                 img.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3)
             } else {
-                img.resize(width, height, image::imageops::FilterType::Lanczos3)
+                img.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
             }
         }
     };
@@ -6422,6 +6422,35 @@ pub(crate) mod tests {
                     "width={width:?} height={height:?} mode={mode:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_resize_image_by_both_sides() {
+        let mut src = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(200, 100)
+            .write_to(&mut src, image::ImageFormat::Png)
+            .unwrap();
+        for (width, height, mode, want) in [
+            (100, 80, None, (100, 80)),
+            (100, 80, Some("fit"), (100, 50)),
+            (100, 80, Some("fill"), (100, 80)),
+            (60, 60, None, (60, 60)),
+            (60, 60, Some("fit"), (60, 30)),
+        ] {
+            let query = ReadQueryParams {
+                width: Some(width),
+                height: Some(height),
+                mode: mode.map(str::to_string),
+                ..Default::default()
+            };
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let img = image::load_from_memory(&resized).unwrap();
+            assert_eq!(
+                (img.width(), img.height()),
+                want,
+                "width={width} height={height} mode={mode:?}"
+            );
         }
     }
 
