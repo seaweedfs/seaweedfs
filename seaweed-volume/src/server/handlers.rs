@@ -1169,6 +1169,7 @@ async fn do_replicated_request(
 
     let new_query = override_query_fields(query, &[("type", "replicate".to_string())], &["src"])?;
 
+    let mut errors = Vec::new();
     let mut futures = Vec::new();
     for loc in remote_locations {
         // Defensively strip a `.grpcPort` suffix in case loc.url carries it
@@ -1178,6 +1179,18 @@ async fn do_replicated_request(
             &state.outgoing_http_scheme,
             &format!("{}{}?{}", peer_http, path, new_query),
         )?;
+        // The client's own JWT goes only over HTTPS, which this client always
+        // verifies (Go checks IsTLSVerified as well).
+        if allow_delete
+            && headers.contains_key(header::AUTHORIZATION)
+            && !url.starts_with("https://")
+        {
+            errors.push(format!(
+                "refusing to forward delete authorization to {} without HTTPS",
+                loc.url
+            ));
+            continue;
+        }
         let client = state.http_client.clone();
 
         let body_len = body.as_ref().map_or(0, |b| b.len());
@@ -1268,7 +1281,6 @@ async fn do_replicated_request(
     }
 
     let results = futures::future::join_all(futures).await;
-    let mut errors = Vec::new();
     let mut overloaded = false;
     for res in results {
         if let Err((e, refused)) = res {
@@ -7796,6 +7808,50 @@ pub(crate) mod tests {
     }
 
     /// A master that places every volume on this server and `peer`.
+    /// Serves `app` over TLS, and returns its address and a client that
+    /// accepts the test certificate.
+    async fn spawn_https(app: axum::Router) -> (std::net::SocketAddr, reqwest::Client) {
+        use crate::server::grpc_client::tests::{TEST_CERT_PEM, TEST_KEY_PEM};
+        struct TlsListener(tokio::net::TcpListener, tokio_rustls::TlsAcceptor);
+        impl axum::serve::Listener for TlsListener {
+            type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+            type Addr = std::net::SocketAddr;
+            async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+                loop {
+                    if let Ok((tcp, addr)) = self.0.accept().await
+                        && let Ok(tls) = self.1.accept(tcp).await
+                    {
+                        return (tls, addr);
+                    }
+                }
+            }
+            fn local_addr(&self) -> std::io::Result<Self::Addr> {
+                self.0.local_addr()
+            }
+        }
+        crate::security::tls::install_default_crypto_provider();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                rustls_pemfile::certs(&mut TEST_CERT_PEM.as_bytes())
+                    .map(Result::unwrap)
+                    .collect(),
+                rustls_pemfile::private_key(&mut TEST_KEY_PEM.as_bytes())
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tls = TlsListener(listener, tokio_rustls::TlsAcceptor::from(Arc::new(config)));
+        tokio::spawn(async move { axum::serve(tls, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        (addr, client)
+    }
+
     async fn spawn_replica_master(peer: std::net::SocketAddr) -> String {
         spawn_lookup_master(move |vid| {
             let location = |url: String| master_pb::Location {
@@ -13526,9 +13582,10 @@ pub(crate) mod tests {
                 async move { next.run(request).await }
             },
         ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer_addr = listener.local_addr().unwrap();
-        let peer_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (peer_addr, client) = spawn_https(app).await;
+        let s = Arc::get_mut(&mut state).unwrap();
+        s.http_client = client;
+        s.outgoing_http_scheme = "https".to_string();
         *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
         let id = 0x6e7a_0c05u64;
         let fid = format!("1,{id:x}{TEST_COOKIE:08x}");
@@ -13586,7 +13643,6 @@ pub(crate) mod tests {
             *queries.lock().unwrap(),
             [expected_write_query, expected_query]
         );
-        peer_server.abort();
     }
 
     #[tokio::test]
