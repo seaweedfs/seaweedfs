@@ -2114,6 +2114,7 @@ func TestLateRenameLeavesTheNextDirectoryAtTheName(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
 			wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, true)
 			dropped := recordKernelDrops(t, wfs)
+			seen := time.Now() // the lookups below note a time no earlier
 			var inode uint64
 			for _, number := range tc.lookups {
 				if tc.listed {
@@ -2122,7 +2123,7 @@ func TestLateRenameLeavesTheNextDirectoryAtTheName(t *testing.T) {
 					inode = wfs.inodeToPath.Lookup(out, 1, true, false, number, true)
 				}
 			}
-			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, RenamedTo: old, WasDirectory: true, Inode: tc.renamed, TsNs: time.Now().Add(tc.at).UnixNano()})
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, RenamedTo: old, WasDirectory: true, Inode: tc.renamed, TsNs: seen.Add(tc.at).UnixNano()})
 
 			want := out
 			if tc.moves {
@@ -2155,10 +2156,11 @@ func TestRenameAfterThePathLostItsDirectory(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
 			wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, true)
+			seen := time.Now()
 			inode := wfs.inodeToPath.Lookup(out, 1, true, false, tc.lookup, true)
-			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, Deleted: true, WasDirectory: true, Inode: tc.removed, TsNs: time.Now().UnixNano()})
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, Deleted: true, WasDirectory: true, Inode: tc.removed, TsNs: seen.UnixNano()})
 			wfs.inodeToPath.LookupListed(out, 1, true, false, next)
-			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, RenamedTo: old, WasDirectory: true, Inode: tc.renamed, TsNs: time.Now().Add(100 * time.Millisecond).UnixNano()})
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, RenamedTo: old, WasDirectory: true, Inode: tc.renamed, TsNs: seen.Add(100 * time.Millisecond).UnixNano()})
 
 			want := out
 			if tc.moves {
