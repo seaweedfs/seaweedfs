@@ -182,5 +182,6 @@ func (fh *FileHandle) undoTruncate(cut *truncateMark) {
 	entry.Name = fh.GetEntry().GetEntry().GetName()
 	fh.SetEntry(entry)
 	fh.sinceBase.Store(nil)
-	fh.dirtyMetadata, fh.dirtyContent, fh.pendingAttrs = false, false, 0
+	fh.dirtyMetadata.Store(false)
+	fh.dirtyContent, fh.pendingAttrs = false, 0
 }

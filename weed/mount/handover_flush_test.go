@@ -31,8 +31,8 @@ func TestFlushForHandoverPublishesDeferredCreate(t *testing.T) {
 	if err := wfs.FlushForHandover(ctx); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
-	if fh.dirtyMetadata || fh.baseEntry.Load() == nil || fh.dirtyPages.HasPendingUploads() {
-		t.Fatalf("handle still dirty: metadata %v, base %v", fh.dirtyMetadata, fh.baseEntry.Load())
+	if fh.dirtyMetadata.Load() || fh.baseEntry.Load() == nil || fh.dirtyPages.HasPendingUploads() {
+		t.Fatalf("handle still dirty: metadata %v, base %v", fh.dirtyMetadata.Load(), fh.baseEntry.Load())
 	}
 	data := exportToBytes(t, wfs)
 
@@ -42,7 +42,7 @@ func TestFlushForHandoverPublishesDeferredCreate(t *testing.T) {
 		t.Fatalf("import: %v", err)
 	}
 	got := dst.fhMap.inode2fh[fh.inode]
-	if got == nil || got.dirtyMetadata || got.baseEntry.Load() == nil {
+	if got == nil || got.dirtyMetadata.Load() || got.baseEntry.Load() == nil {
 		t.Fatalf("restored handle: %+v", got)
 	}
 }
@@ -150,8 +150,10 @@ func TestFlushForHandoverAlongsideWritesAndCloses(t *testing.T) {
 		for {
 			for _, fh := range written {
 				lock := wfs.fhLockTable.AcquireLock("write", fh.fh, util.ExclusiveLock)
-				fh.dirtyMetadata, fh.dirtyContent = true, true
-				fh.dirtyMetadata, fh.dirtyContent = false, false
+				fh.dirtyMetadata.Store(true)
+				fh.dirtyContent = true
+				fh.dirtyMetadata.Store(false)
+				fh.dirtyContent = false
 				wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 			}
 			select {
@@ -184,8 +186,8 @@ func TestFlushForHandoverAlongsideWritesAndCloses(t *testing.T) {
 	close(stop)
 	wg.Wait()
 	for _, fh := range written {
-		if fh.counter != 1 || fh.dirtyMetadata {
-			t.Fatalf("%s: counter %d, dirty %v", fh.FullPath(), fh.counter, fh.dirtyMetadata)
+		if fh.counter != 1 || fh.dirtyMetadata.Load() {
+			t.Fatalf("%s: counter %d, dirty %v", fh.FullPath(), fh.counter, fh.dirtyMetadata.Load())
 		}
 	}
 }

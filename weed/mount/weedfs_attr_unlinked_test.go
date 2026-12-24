@@ -75,7 +75,7 @@ func TestSetAttrOnUnlinkedOpenFile(t *testing.T) {
 	if got := fh.GetEntry().GetEntry().Attributes.FileSize; got != 128 {
 		t.Fatalf("handle entry FileSize: got %d, want 128", got)
 	}
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("SetAttr did not mark the handle dirty")
 	}
 	// The kernel caches what this reply carries, so it has to agree with fstat.

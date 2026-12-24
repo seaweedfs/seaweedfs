@@ -149,8 +149,8 @@ func TestCSISSEFailedStagingIOPreservesCommittedFile(t *testing.T) {
 func TestCSISSEMetadataOnlyFlush(t *testing.T) {
 	w, f, _, fh, in := newSSEHandle(t)
 	fh.entry.Entry.Attributes.FileMode = 0600
-	fh.dirtyMetadata = true
-	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK || fh.dirtyMetadata || f.stored(fh.FullPath()).Attributes.FileMode != 0600 {
+	fh.dirtyMetadata.Store(true)
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK || fh.dirtyMetadata.Load() || f.stored(fh.FullPath()).Attributes.FileMode != 0600 {
 		t.Fatalf("metadata not persisted: %v", st)
 	}
 }

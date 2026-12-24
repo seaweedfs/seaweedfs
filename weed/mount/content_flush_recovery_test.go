@@ -55,7 +55,7 @@ func committedContentHandle(t *testing.T, peer bool) (*WFS, *FileHandle, *commit
 	w.mapPbIdFromFilerToLocal(base)
 	fh := newFileHandle(w, 1, 42, base)
 	fh.RememberPath(util.FullPath("/dir/file"))
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	t.Cleanup(fh.dirtyPages.Destroy)
 	return w, fh, s
 }

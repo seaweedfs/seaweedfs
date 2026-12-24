@@ -302,7 +302,7 @@ func TestCSISSEStageFallocate(t *testing.T) {
 	if code := w.Fallocate(nil, &fuse.FallocateIn{Fh: in.Fh, Length: 3}); code != fuse.OK {
 		t.Errorf("in-size allocation = %v, want OK", code)
 	}
-	if fh.dirtyMetadata || fh.GetEntry().Attributes.FileSize != 3 || fh.sseStage.data.size != 3 {
+	if fh.dirtyMetadata.Load() || fh.GetEntry().Attributes.FileSize != 3 || fh.sseStage.data.size != 3 {
 		t.Fatal("fallocate changed the staged size or dirtied metadata")
 	}
 	in.Offset = 3

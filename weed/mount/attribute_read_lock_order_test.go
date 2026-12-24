@@ -76,7 +76,7 @@ func attributeReadLockScenario(t *testing.T) {
 	// Model the background WRITE which makes retention necessary after the owner
 	// has committed. No unprotected flag write overlaps a running handler.
 	active := w.fhLockTable.AcquireLock("test background write", fh.fh, util.ExclusiveLock)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	w.fhLockTable.ReleaseLock(fh.fh, active)
 	// Hold a reader on entryLock until retention is demonstrably waiting for its
 	// writer lock. The old path has no active lock; the fix already owns it.
@@ -235,7 +235,7 @@ func attributeTruncateLockScenario(t *testing.T) {
 		t.Fatal("chmod did not reach owner commit hook")
 	}
 	active := w.fhLockTable.AcquireLock("test pending content", fh.fh, util.ExclusiveLock)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	w.fhLockTable.ReleaseLock(fh.fh, active)
 	fh.entryLock.RLock()
 	truncateDone := make(chan fuse.Status, 1)

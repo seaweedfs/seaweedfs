@@ -228,7 +228,7 @@ func TestG6AppendFsyncAfterPeerAttribute(t *testing.T) {
 			writer.fhMap.inode2fh[42], writer.fhMap.fh2inode[1] = fh, 42
 			pending := attributeAppendEntry(2).Chunks[1]
 			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Chunks = append(e.Chunks, pending); e.Attributes.FileSize = 512 })
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			attr.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
 			attr.inodeToPath.Lookup(path, 1, false, false, 42, true)
 			attr.inodeToPath.MarkChildrenCached("/dir")
@@ -295,7 +295,7 @@ func TestAppendCompatibleCommittedPrefix(t *testing.T) {
 	t.Cleanup(fh.dirtyPages.Destroy)
 	fh.RememberPath("/dir/file")
 	fh.baseEntry.Store(base)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	if code := w.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
 		t.Fatal(code)
 	}

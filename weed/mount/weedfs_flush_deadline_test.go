@@ -124,7 +124,7 @@ func newSlowDataFlush(t *testing.T, assignDelay, deadline time.Duration, stuckCo
 	if _, err := fh.dirtyPages.AddPage(offset, data, true, time.Now().UnixNano()); err != nil {
 		t.Fatalf("AddPage: %v", err)
 	}
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	return wfs, fh, fake
 }
 
@@ -157,7 +157,7 @@ func checkCommitted(t *testing.T, fh *FileHandle, fake *slowDataFiler, uploads i
 	if got := fake.committedChunks.Load(); got != 1 {
 		t.Fatalf("committed chunks = %d, want 1", got)
 	}
-	if fh.dirtyMetadata {
+	if fh.dirtyMetadata.Load() {
 		t.Fatal("handle still dirty after the commit")
 	}
 }
@@ -246,7 +246,7 @@ func TestFlushCommitDeadlineStillBoundsAStuckFiler(t *testing.T) {
 	if got := fake.commits.Load(); got != 1 {
 		t.Fatalf("CreateEntry calls = %d, want 1: no retry once the deadline passed", got)
 	}
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("handle marked clean after a failed commit")
 	}
 }
