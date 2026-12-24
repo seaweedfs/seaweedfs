@@ -1049,15 +1049,16 @@ fn without_query_jwt(query: &str) -> String {
 
 /// The headers and query of a delete forward, as Go's `ReplicatedDelete` sends
 /// them: the JWT the delete was authorized with is the bearer, also when the
-/// client sent it in the query or the `AT` cookie.
+/// client sent it in the query or the `AT` cookie, and replaces the query's.
 fn delete_forward(headers: &HeaderMap, query: &str, jwt: Option<&str>) -> (HeaderMap, String) {
     let mut forward = headers.clone();
     forward.remove(header::AUTHORIZATION);
-    if let Some(value) =
+    let Some(value) =
         jwt.and_then(|jwt| header::HeaderValue::from_str(&format!("Bearer {jwt}")).ok())
-    {
-        forward.insert(header::AUTHORIZATION, value);
-    }
+    else {
+        return (forward, query.to_string());
+    };
+    forward.insert(header::AUTHORIZATION, value);
     (forward, without_query_jwt(query))
 }
 
@@ -13653,6 +13654,20 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(*queries.lock().unwrap(), [expected_query, expected_query]);
+    }
+
+    /// A query jwt this server did not read stays in the forward rather than
+    /// being dropped without a bearer to replace it.
+    #[test]
+    fn test_delete_forward_replaces_only_a_found_jwt() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Basic dTpw".parse().unwrap());
+        let (forward, query) = delete_forward(&headers, "%6Awt=t&ts=1", None);
+        assert!(forward.get(header::AUTHORIZATION).is_none());
+        assert_eq!(query, "%6Awt=t&ts=1");
+        let (forward, query) = delete_forward(&headers, "%6Awt=t&ts=1", Some("t"));
+        assert_eq!(forward[header::AUTHORIZATION], "Bearer t");
+        assert_eq!(query, "ts=1");
     }
 
     /// A delete authorized by the AT cookie alone forwards that JWT as the
