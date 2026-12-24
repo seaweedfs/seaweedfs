@@ -13889,6 +13889,14 @@ Content-Type: application/octet-stream\r\n\r\n"
                 .await
                 .unwrap()
                 .unwrap();
+            // A slow fsync can outlast the next upload's wait, which then lets
+            // it in past the window until the write gives its place back.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while state.upload_intakes.admitted(VolumeId(1)) != UPLOAD_INTAKE_MIN_WINDOW
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             assert_eq!(
                 state.upload_intakes.admitted(VolumeId(1)),
                 UPLOAD_INTAKE_MIN_WINDOW,
