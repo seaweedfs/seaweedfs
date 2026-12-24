@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 
 	"google.golang.org/grpc"
@@ -31,7 +32,8 @@ type VolumeServer struct {
 	inFlightDownloadDataLimitCond *sync.Cond
 	inflightUploadDataTimeout     time.Duration
 	inflightDownloadDataTimeout   time.Duration
-	uploadIntakes                 sync.Map // needle.VolumeId -> *uploadIntake
+	uploadIntakesLock             sync.Mutex
+	uploadIntakes                 map[needle.VolumeId]*uploadIntake
 	hasSlowRead                   bool
 	readBufferSizeMB              int
 

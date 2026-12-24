@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -34,6 +35,7 @@ type uploadIntake struct {
 	admitted int
 	writing  int
 	waiters  []chan struct{}
+	entering atomic.Int32
 }
 
 type uploadIntakeTicket struct {
@@ -60,30 +62,39 @@ func (vs *VolumeServer) enterUploadIntake(ctx context.Context, r *http.Request, 
 	if r.FormValue("type") != "replicate" && (v.ReplicaPlacement == nil || v.ReplicaPlacement.HasReplication()) {
 		return nil
 	}
-	in, ok := vs.uploadIntakes.Load(vid)
-	if !ok {
-		vs.pruneUploadIntakes()
-		in, _ = vs.uploadIntakes.LoadOrStore(vid, newUploadIntake())
-	}
-	return in.(*uploadIntake).enter(ctx, uploadIntakeMaxWait)
+	in := vs.lookUpUploadIntake(vid)
+	defer in.entering.Add(-1)
+	return in.enter(ctx, uploadIntakeMaxWait)
 }
 
-// pruneUploadIntakes drops the idle intakes of volumes this server no longer
-// holds. It runs as a volume gets its first gated upload, so the intakes stay
-// as many as the volumes held.
-func (vs *VolumeServer) pruneUploadIntakes() {
-	vs.uploadIntakes.Range(func(vid, in any) bool {
-		if !vs.store.HasVolume(vid.(needle.VolumeId)) && in.(*uploadIntake).idle() {
-			vs.uploadIntakes.Delete(vid)
+// lookUpUploadIntake counts the caller as entering the volume's intake, so a
+// prune does not drop it before the caller is let in. As a volume gets its
+// first gated upload, the idle intakes of volumes this server no longer holds
+// are dropped, so the intakes stay as many as the volumes held.
+func (vs *VolumeServer) lookUpUploadIntake(vid needle.VolumeId) *uploadIntake {
+	vs.uploadIntakesLock.Lock()
+	defer vs.uploadIntakesLock.Unlock()
+	in, ok := vs.uploadIntakes[vid]
+	if !ok {
+		for v, other := range vs.uploadIntakes {
+			if !vs.store.HasVolume(v) && other.idle() {
+				delete(vs.uploadIntakes, v)
+			}
 		}
-		return true
-	})
+		if vs.uploadIntakes == nil {
+			vs.uploadIntakes = make(map[needle.VolumeId]*uploadIntake)
+		}
+		in = newUploadIntake()
+		vs.uploadIntakes[vid] = in
+	}
+	in.entering.Add(1)
+	return in
 }
 
 func (in *uploadIntake) idle() bool {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	return in.admitted == 0 && len(in.waiters) == 0
+	return in.admitted == 0 && len(in.waiters) == 0 && in.entering.Load() == 0
 }
 
 func newUploadIntake() *uploadIntake {

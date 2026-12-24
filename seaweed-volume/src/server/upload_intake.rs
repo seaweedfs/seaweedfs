@@ -42,7 +42,7 @@ impl UploadIntakes {
         let intake = {
             let mut volumes = self.volumes.lock().unwrap();
             if !volumes.contains_key(&vid) {
-                volumes.retain(|v, intake| held(*v) || !intake.idle());
+                volumes.retain(|v, intake| held(*v) || Arc::strong_count(intake) > 1);
             }
             volumes
                 .entry(vid)
@@ -59,6 +59,15 @@ impl UploadIntakes {
             .unwrap()
             .get(&vid)
             .map_or(0, |intake| intake.state.lock().unwrap().waiters.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admitted(&self, vid: VolumeId) -> usize {
+        self.volumes
+            .lock()
+            .unwrap()
+            .get(&vid)
+            .map_or(0, |intake| intake.state.lock().unwrap().admitted)
     }
 }
 
@@ -118,11 +127,6 @@ impl Drop for Waiting<'_> {
 }
 
 impl UploadIntake {
-    fn idle(&self) -> bool {
-        let s = self.state.lock().unwrap();
-        s.admitted == 0 && s.waiters.is_empty()
-    }
-
     fn new() -> Self {
         UploadIntake {
             state: Mutex::new(IntakeState {
@@ -313,6 +317,8 @@ mod tests {
         let intakes = UploadIntakes::default();
         drop(intakes.enter(VolumeId(1), |_| true).await);
         let busy = intakes.enter(VolumeId(2), |_| true).await;
+        drop(intakes.enter(VolumeId(4), |_| true).await);
+        let entering = intakes.volumes.lock().unwrap()[&VolumeId(4)].clone();
         drop(intakes.enter(VolumeId(3), |v| v == VolumeId(3)).await);
         let mut held: Vec<u32> = intakes
             .volumes
@@ -322,7 +328,7 @@ mod tests {
             .map(|v| v.0)
             .collect();
         held.sort();
-        assert_eq!(held, vec![2, 3]);
-        drop(busy);
+        assert_eq!(held, vec![2, 3, 4]);
+        drop((busy, entering));
     }
 }

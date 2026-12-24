@@ -152,7 +152,7 @@ func TestUploadIntakeRefusesAnUploadThatWaitedIntoMemoryPressure(t *testing.T) {
 	vid := needle.VolumeId(849300301)
 	vs := newIntakeTestVolumeServer(t, vid)
 	in, tickets := fullIntake(t)
-	vs.uploadIntakes.Store(vid, in)
+	vs.uploadIntakes = map[needle.VolumeId]*uploadIntake{vid: in}
 
 	resp := httptest.NewRecorder()
 	handled := make(chan struct{})
@@ -178,18 +178,19 @@ func TestUploadIntakeDropsTheIntakesOfVolumesGone(t *testing.T) {
 	vid := needle.VolumeId(849300302)
 	vs := newIntakeTestVolumeServer(t, vid)
 	busy, tickets := fullIntake(t)
-	vs.uploadIntakes.Store(needle.VolumeId(1), newUploadIntake())
-	vs.uploadIntakes.Store(needle.VolumeId(2), busy)
+	entering := newUploadIntake()
+	vs.uploadIntakes = map[needle.VolumeId]*uploadIntake{1: newUploadIntake(), 2: busy, 4: entering}
+	require.Same(t, entering, vs.lookUpUploadIntake(4))
 	r := httptest.NewRequest(http.MethodPost, "/"+needle.NewFileId(vid, 1, 0x1234).String(), nil)
 	r.Header.Set("Expect", "100-continue")
 	vs.enterUploadIntake(context.Background(), r, vid).done()
 
 	var held []needle.VolumeId
-	vs.uploadIntakes.Range(func(k, _ any) bool {
-		held = append(held, k.(needle.VolumeId))
-		return true
-	})
-	require.ElementsMatch(t, []needle.VolumeId{2, vid}, held)
+	for k := range vs.uploadIntakes {
+		held = append(held, k)
+	}
+	require.ElementsMatch(t, []needle.VolumeId{2, 4, vid}, held)
+	entering.entering.Add(-1)
 	for _, tk := range tickets {
 		tk.done()
 	}
