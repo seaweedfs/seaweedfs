@@ -6047,15 +6047,15 @@ fn json_result_with_query<T: Serialize>(status: StatusCode, body: &T, query: &st
 /// Extract JWT token from query param, Authorization header, or Cookie.
 /// Query param takes precedence over header, header over cookie.
 fn extract_jwt(headers: &HeaderMap, uri: &axum::http::Uri) -> Option<String> {
-    // 1. Check ?jwt= query parameter
-    if let Some(query) = uri.query() {
-        for pair in query.split('&') {
-            if let Some(value) = pair.strip_prefix("jwt=")
-                && !value.is_empty()
-            {
-                return Some(value.to_string());
-            }
-        }
+    // 1. Go's r.URL.Query().Get("jwt"): the first jwt field, name decoded
+    if let Some(value) = uri
+        .query()
+        .and_then(|query| serde_urlencoded::from_str::<Vec<(String, String)>>(query).ok())
+        .and_then(|fields| fields.into_iter().find(|(name, _)| name == "jwt"))
+        .map(|(_, value)| value)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(value);
     }
 
     // 2. Check Authorization: Bearer <token> (case-insensitive prefix)
@@ -6984,6 +6984,20 @@ pub(crate) mod tests {
         );
         let uri: axum::http::Uri = "/test?jwt=query_token".parse().unwrap();
         assert_eq!(extract_jwt(&headers, &uri), Some("query_token".to_string()));
+        // a redirect keeps the client's query, and Go's holder decodes names
+        // and takes the first jwt value
+        for (query, want) in [
+            ("%6Awt=stale", "stale"),
+            ("jwt=first&jwt=second", "first"),
+            ("jwt=&jwt=second", "header_token"),
+        ] {
+            let uri: axum::http::Uri = format!("/test?{query}").parse().unwrap();
+            assert_eq!(
+                extract_jwt(&headers, &uri).as_deref(),
+                Some(want),
+                "{query}"
+            );
+        }
     }
 
     #[test]
