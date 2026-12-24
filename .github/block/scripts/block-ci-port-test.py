@@ -169,8 +169,13 @@ class PortTests(unittest.TestCase):
         self.assertIn('sw-block-${version}-linux-amd64.tar.gz', text)
         self.assertNotIn("go build", text)
         self.assertLess(text.index("bash seaweed-block/.github/scripts/release-notes-check.sh"), text.index("docker/build-push-action"))
+        # One toolchain, named in one place: go.mod's toolchain line. CI reads it there, and each release
+        # Dockerfile must name the image of exactly that version, by digest.
+        toolchain = re.search(r"(?m)^toolchain go(\d+\.\d+\.\d+)$", (ROOT / "seaweed-block/go.mod").read_text())
+        self.assertIsNotNone(toolchain, "seaweed-block/go.mod names no toolchain")
         for name in ("sw-block", "blockcsi"):
             recipe = (ROOT / (".github/dockerfiles/block-" + name + ".Dockerfile")).read_text()
+            self.assertRegex(recipe, r"(?m)^FROM golang:" + re.escape(toolchain.group(1)) + r"-bookworm@sha256:[0-9a-f]{64} AS build$")
             self.assertIn("WORKDIR /src/seaweed-block", recipe)
             self.assertIn("COPY . /src", recipe)
             self.assertGreater(recipe.index("RUN bash scripts/refuse-lab-binary.sh"), recipe.rindex("go build"))
