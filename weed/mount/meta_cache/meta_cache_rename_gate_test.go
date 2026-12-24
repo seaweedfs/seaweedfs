@@ -305,6 +305,7 @@ func TestSecondRemovalKeepsWhereTheFileWent(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name      string
+		moved     *filer_pb.Entry
 		removed   *filer_pb.Entry
 		tsNs      int64
 		renamedTo util.FullPath
@@ -314,15 +315,20 @@ func TestSecondRemovalKeepsWhereTheFileWent(t *testing.T) {
 		{name: "by name, later", removed: &filer_pb.Entry{Name: "a"}, tsNs: 300, renamedTo: "/dst/b", inode: 77},
 		{name: "another file", removed: file("a", 88), tsNs: 300, inode: 88},
 		{name: "a hard link", removed: &filer_pb.Entry{Name: "a", HardLinkId: []byte("link")}, tsNs: 300},
+		{name: "a hard link moved, by name later", moved: &filer_pb.Entry{Name: "b", HardLinkId: []byte("link"), Attributes: &filer_pb.FuseAttributes{Inode: 77, Crtime: 1, FileMode: 0100644}}, removed: &filer_pb.Entry{Name: "a"}, tsNs: 300, renamedTo: "/dst/b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/src": true, "/dst": true})
 			defer mc.Shutdown()
 			ctx := context.Background()
+			moved := tc.moved
+			if moved == nil {
+				moved = file("b", 77)
+			}
 			for _, event := range []*filer_pb.SubscribeMetadataResponse{
 				{Directory: "/src", TsNs: 100, EventNotification: &filer_pb.EventNotification{NewEntry: file("a", 77)}},
 				{Directory: "/src", TsNs: 200, EventNotification: &filer_pb.EventNotification{
-					OldEntry: &filer_pb.Entry{Name: "a"}, NewEntry: file("b", 77), NewParentPath: "/dst",
+					OldEntry: &filer_pb.Entry{Name: "a"}, NewEntry: moved, NewParentPath: "/dst",
 				}},
 				{Directory: "/src", TsNs: tc.tsNs, EventNotification: &filer_pb.EventNotification{OldEntry: tc.removed}},
 			} {
