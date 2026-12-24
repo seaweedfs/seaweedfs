@@ -173,3 +173,24 @@ func TestUploadIntakeRefusesAnUploadThatWaitedIntoMemoryPressure(t *testing.T) {
 	defer in.mu.Unlock()
 	require.Zero(t, in.admitted)
 }
+
+func TestUploadIntakeDropsTheIntakesOfVolumesGone(t *testing.T) {
+	vid := needle.VolumeId(849300302)
+	vs := newIntakeTestVolumeServer(t, vid)
+	busy, tickets := fullIntake(t)
+	vs.uploadIntakes.Store(needle.VolumeId(1), newUploadIntake())
+	vs.uploadIntakes.Store(needle.VolumeId(2), busy)
+	r := httptest.NewRequest(http.MethodPost, "/"+needle.NewFileId(vid, 1, 0x1234).String(), nil)
+	r.Header.Set("Expect", "100-continue")
+	vs.enterUploadIntake(context.Background(), r, vid).done()
+
+	var held []needle.VolumeId
+	vs.uploadIntakes.Range(func(k, _ any) bool {
+		held = append(held, k.(needle.VolumeId))
+		return true
+	})
+	require.ElementsMatch(t, []needle.VolumeId{2, vid}, held)
+	for _, tk := range tickets {
+		tk.done()
+	}
+}

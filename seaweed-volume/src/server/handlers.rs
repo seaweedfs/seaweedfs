@@ -3789,7 +3789,12 @@ pub async fn post_handler(
     let gated =
         expects_continue && limit == 0 && pending.is_some() && (is_replicate || local_copies == 1);
     let mut intake = if gated {
-        Some(state.upload_intakes.enter(vid).await)
+        Some(
+            state
+                .upload_intakes
+                .enter(vid, |v| state.store.read().unwrap().has_volume(v))
+                .await,
+        )
     } else {
         None
     };
@@ -12691,7 +12696,7 @@ pub(crate) mod tests {
         let state = volume_test_state(&tmp);
         let mut held = Vec::new();
         for _ in 0..UPLOAD_INTAKE_MIN_WINDOW {
-            held.push(state.upload_intakes.enter(VolumeId(1)).await);
+            held.push(state.upload_intakes.enter(VolumeId(1), |_| true).await);
         }
         let request = Request::builder()
             .method(Method::POST)

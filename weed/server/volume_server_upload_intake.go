@@ -62,9 +62,28 @@ func (vs *VolumeServer) enterUploadIntake(ctx context.Context, r *http.Request, 
 	}
 	in, ok := vs.uploadIntakes.Load(vid)
 	if !ok {
+		vs.pruneUploadIntakes()
 		in, _ = vs.uploadIntakes.LoadOrStore(vid, newUploadIntake())
 	}
 	return in.(*uploadIntake).enter(ctx, uploadIntakeMaxWait)
+}
+
+// pruneUploadIntakes drops the idle intakes of volumes this server no longer
+// holds. It runs as a volume gets its first gated upload, so the intakes stay
+// as many as the volumes held.
+func (vs *VolumeServer) pruneUploadIntakes() {
+	vs.uploadIntakes.Range(func(vid, in any) bool {
+		if !vs.store.HasVolume(vid.(needle.VolumeId)) && in.(*uploadIntake).idle() {
+			vs.uploadIntakes.Delete(vid)
+		}
+		return true
+	})
+}
+
+func (in *uploadIntake) idle() bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.admitted == 0 && len(in.waiters) == 0
 }
 
 func newUploadIntake() *uploadIntake {

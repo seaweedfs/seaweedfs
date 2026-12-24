@@ -31,14 +31,24 @@ pub struct UploadIntakes {
 }
 
 impl UploadIntakes {
-    pub async fn enter(&self, vid: VolumeId) -> UploadIntakeTicket {
-        let intake = self
-            .volumes
-            .lock()
-            .unwrap()
-            .entry(vid)
-            .or_insert_with(|| Arc::new(UploadIntake::new()))
-            .clone();
+    /// `held` tells the volumes this server still holds: as a volume gets its
+    /// first gated upload, the idle intakes of the others are dropped, so the
+    /// intakes stay as many as the volumes held.
+    pub async fn enter(
+        &self,
+        vid: VolumeId,
+        held: impl Fn(VolumeId) -> bool,
+    ) -> UploadIntakeTicket {
+        let intake = {
+            let mut volumes = self.volumes.lock().unwrap();
+            if !volumes.contains_key(&vid) {
+                volumes.retain(|v, intake| held(*v) || !intake.idle());
+            }
+            volumes
+                .entry(vid)
+                .or_insert_with(|| Arc::new(UploadIntake::new()))
+                .clone()
+        };
         intake.enter(UPLOAD_INTAKE_MAX_WAIT).await
     }
 
@@ -108,6 +118,11 @@ impl Drop for Waiting<'_> {
 }
 
 impl UploadIntake {
+    fn idle(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.admitted == 0 && s.waiters.is_empty()
+    }
+
     fn new() -> Self {
         UploadIntake {
             state: Mutex::new(IntakeState {
@@ -293,5 +308,23 @@ mod tests {
         );
         drop(tickets.remove(0));
         assert_eq!(snapshot(&intake).1, UPLOAD_INTAKE_MIN_WINDOW - 1);
+    }
+
+    #[tokio::test]
+    async fn drops_the_intakes_of_volumes_gone() {
+        let intakes = UploadIntakes::default();
+        drop(intakes.enter(VolumeId(1), |_| true).await);
+        let busy = intakes.enter(VolumeId(2), |_| true).await;
+        drop(intakes.enter(VolumeId(3), |v| v == VolumeId(3)).await);
+        let mut held: Vec<u32> = intakes
+            .volumes
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|v| v.0)
+            .collect();
+        held.sort();
+        assert_eq!(held, vec![2, 3]);
+        drop(busy);
     }
 }
