@@ -106,16 +106,18 @@ func (vs *VolumeServer) VolumeTierMoveDatFromRemote(req *volume_server_pb.Volume
 		glog.Warningf("volume %d saved remote file info but not crash-durable: %v", v.Id, err)
 	}
 
-	// fsync the directory again so the rewritten .vif is durable.
-	if err := fsyncDir(filepath.Dir(datFileName)); err != nil {
-		return fmt.Errorf("volume %d fsync dir after saving volume info: %v", v.Id, err)
-	}
-
 	// Swap the data backend from the remote storage to the now-local .dat on BOTH
 	// paths, so a KeepRemoteDatFile=true download still leaves the replica serving
 	// from local disk (hasRemoteFile=false) rather than the shared remote object.
 	if err := swapToLocalDatBackend(v, datFileName); err != nil {
 		return fmt.Errorf("volume %d failed to open local dat file %s: %v", v.Id, datFileName, err)
+	}
+
+	// fsync the directory again so the rewritten .vif is durable before the
+	// remote object is removed. The swap comes first: the .vif no longer names
+	// the remote object, so a failed sync must not leave the volume on it.
+	if err := fsyncDir(filepath.Dir(datFileName)); err != nil {
+		return fmt.Errorf("volume %d fsync dir after saving volume info: %v", v.Id, err)
 	}
 
 	if req.KeepRemoteDatFile {
