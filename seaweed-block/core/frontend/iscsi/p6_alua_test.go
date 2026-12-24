@@ -93,10 +93,10 @@ func TestP6ALUA_NoProviderDoesNotAdvertiseALUA(t *testing.T) {
 }
 
 func TestP6ALUA_NonActiveStatesRejectDataPath(t *testing.T) {
-	for _, state := range []iscsi.ALUAState{
-		iscsi.ALUAStandby,
-		iscsi.ALUAUnavailable,
-		iscsi.ALUATransitioning,
+	for state, ascq := range map[iscsi.ALUAState]uint8{
+		iscsi.ALUAStandby:       iscsi.ASCQTargetPortStandby,
+		iscsi.ALUAUnavailable:   iscsi.ASCQTargetPortUnavailable,
+		iscsi.ALUATransitioning: iscsi.ASCQAccessStateTransition,
 	} {
 		t.Run(state.String(), func(t *testing.T) {
 			rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1"})
@@ -111,9 +111,9 @@ func TestP6ALUA_NonActiveStatesRejectDataPath(t *testing.T) {
 			if read.Status != iscsi.StatusCheckCondition {
 				t.Fatalf("READ status=0x%02x want CheckCondition", read.Status)
 			}
-			if read.SenseKey != iscsi.SenseNotReady || read.ASC != iscsi.ASCNotReady || read.ASCQ != iscsi.ASCQTargetPortStandby {
-				t.Fatalf("READ sense=%02x/%02x/%02x want NotReady/04/0B",
-					read.SenseKey, read.ASC, read.ASCQ)
+			if read.SenseKey != iscsi.SenseNotReady || read.ASC != iscsi.ASCNotReady || read.ASCQ != ascq {
+				t.Fatalf("READ sense=%02x/%02x/%02x want NotReady/04/%02x",
+					read.SenseKey, read.ASC, read.ASCQ, ascq)
 			}
 			if rec.ReadCount() != 0 {
 				t.Fatalf("READ reached backend %d times", rec.ReadCount())
@@ -123,9 +123,9 @@ func TestP6ALUA_NonActiveStatesRejectDataPath(t *testing.T) {
 			if write.Status != iscsi.StatusCheckCondition {
 				t.Fatalf("WRITE status=0x%02x want CheckCondition", write.Status)
 			}
-			if write.SenseKey != iscsi.SenseNotReady || write.ASC != iscsi.ASCNotReady || write.ASCQ != iscsi.ASCQTargetPortStandby {
-				t.Fatalf("WRITE sense=%02x/%02x/%02x want NotReady/04/0B",
-					write.SenseKey, write.ASC, write.ASCQ)
+			if write.SenseKey != iscsi.SenseNotReady || write.ASC != iscsi.ASCNotReady || write.ASCQ != ascq {
+				t.Fatalf("WRITE sense=%02x/%02x/%02x want NotReady/04/%02x",
+					write.SenseKey, write.ASC, write.ASCQ, ascq)
 			}
 
 			sync := h.HandleCommand(context.Background(), syncCache10CDB(), nil)

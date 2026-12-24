@@ -44,18 +44,21 @@ func (h *SCSIHandler) aluaDataReject(op string) *SCSIResult {
 	if h.alua == nil {
 		return nil
 	}
+	ascq := ASCQTargetPortStandby
 	switch h.alua.ALUAState() {
 	case ALUAActiveOptimized, ALUAActiveNonOptimized:
 		return nil
-	default:
-		r := SCSIResult{
-			Status:   StatusCheckCondition,
-			SenseKey: SenseNotReady,
-			ASC:      ASCNotReady,
-			ASCQ:     ASCQTargetPortStandby,
-			Reason:   "ALUA path is not active for " + op,
-		}
-		return &r
+	case ALUAUnavailable:
+		ascq = ASCQTargetPortUnavailable
+	case ALUATransitioning:
+		ascq = ASCQAccessStateTransition
+	}
+	return &SCSIResult{
+		Status:   StatusCheckCondition,
+		SenseKey: SenseNotReady,
+		ASC:      ASCNotReady,
+		ASCQ:     ascq,
+		Reason:   "ALUA path is not active for " + op,
 	}
 }
 
