@@ -26,6 +26,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -1061,14 +1062,15 @@ func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
 		return s3err.ErrNone
 	}
 	headers := presignedQueryHeaders(r)
+	for name := range headers {
+		if _, sent := r.Header[name]; sent {
+			delete(headers, name)
+		}
+	}
 	if !validHeaderValues(headers) {
 		return s3err.ErrInvalidRequest
 	}
-	for name, values := range headers {
-		if _, sent := r.Header[name]; !sent {
-			r.Header[name] = values
-		}
-	}
+	maps.Copy(r.Header, headers)
 	return s3err.ErrNone
 }
 

@@ -871,11 +871,13 @@ func TestPresignedQueryHeaders(t *testing.T) {
 		assert.Equal(t, s3err.ErrNone, verify(r.Clone(r.Context())), method)
 	}
 
-	r := presign(http.MethodPut, "x-amz-meta-foo=query", http.Header{"X-Amz-Meta-Foo": {"header"}})
-	require.Equal(t, s3err.ErrNone, verify(r))
-	assert.Equal(t, []string{"header"}, r.Header.Values("X-Amz-Meta-Foo"))
+	for _, shadowed := range []string{"query", "a%0D%0Ab"} {
+		r := presign(http.MethodPut, "x-amz-meta-foo="+shadowed, http.Header{"X-Amz-Meta-Foo": {"header"}})
+		require.Equal(t, s3err.ErrNone, verify(r), shadowed)
+		assert.Equal(t, []string{"header"}, r.Header.Values("X-Amz-Meta-Foo"), shadowed)
+	}
 
-	r = presign(http.MethodGet, query, nil)
+	r := presign(http.MethodGet, query, nil)
 	require.Equal(t, s3err.ErrNone, verify(r))
 	assert.Empty(t, r.Header.Get("X-Amz-Meta-Foo"))
 
