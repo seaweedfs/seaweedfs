@@ -2,9 +2,10 @@
 //! finishes in time, and remember which replicas reported being behind.
 //!
 //! Mirrors Go's `weed/server/volume_server_upload_pace.go`,
-//! `weed/topology/replica_queue.go` and `weed/util/http/upload_queue.go`.
+//! `weed/topology/replica_queue.go` and `weed/util/http/replica_state.go`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,17 +17,22 @@ const UPLOAD_PACE_WINDOW: Duration = Duration::from_secs(2);
 /// follow a disk that slowed down and one odd window does not.
 const UPLOAD_PACE_WEIGHT: f64 = 0.25;
 
-/// Caps the Retry-After a time refusal suggests. Go's uploadRetryAfterMax.
+/// Bound the Retry-After a time refusal suggests. A refusal on bytes always
+/// suggests the minimum. Go's uploadRetryAfterMin and uploadRetryAfterMax.
+pub const UPLOAD_RETRY_AFTER_MIN: Duration = Duration::from_secs(1);
 const UPLOAD_RETRY_AFTER_MAX: Duration = Duration::from_secs(30);
 
 /// Set by a volume server on its answer to a primary's replica forward to say
-/// what state it is in, as a state name with parameters after semicolons. The
-/// one state so far is `behind;wait=2.350`: the uploads the server holds as it
-/// answers take longer than its -uploadQueueTime, by that many seconds. The
+/// what state it is in: a list of states, each a name with parameters after
+/// semicolons, as in RFC 8941. The one state so far is `behind;wait=2.350`: the
+/// server is behind on writes for that many more seconds, because the uploads
+/// it holds as it answers take longer than its -uploadQueueTime, or because it
+/// refused the forward as they are over its -concurrentUploadLimitMB. The
 /// primary refuses client writes for volumes replicated to that server until
 /// the wait has passed since the answer came, instead of forwarding more than
 /// the replica finishes in time. States and parameters a server does not know
-/// are ignored, so later versions can add some. Go's ReplicaStateHeader.
+/// are ignored, so later versions can add some, also with quoted values. Go's
+/// ReplicaStateHeader.
 pub const REPLICA_STATE_HEADER: &str = "x-seaweed-replica-state";
 
 const REPLICA_STATE_BEHIND: &str = "behind";
@@ -180,7 +186,7 @@ impl UploadPace {
 /// The Retry-After for a wait: whole seconds rounded up, at least 1 and at
 /// most UPLOAD_RETRY_AFTER_MAX. Go's retryAfterSeconds.
 pub fn retry_after_seconds(wait: Duration) -> u64 {
-    let wait = wait.clamp(Duration::from_secs(1), UPLOAD_RETRY_AFTER_MAX);
+    let wait = wait.clamp(UPLOAD_RETRY_AFTER_MIN, UPLOAD_RETRY_AFTER_MAX);
     wait.as_secs_f64().ceil() as u64
 }
 
@@ -191,20 +197,29 @@ pub fn format_replica_behind(wait: Duration) -> String {
 }
 
 /// How long the replica that sent this header value is behind. A missing
-/// value, another state, and a missing, malformed or non-positive wait are
-/// none, and a wait above REPLICA_BEHIND_MAX counts as that much. Go's
-/// ParseReplicaBehind.
+/// value, other states, and a missing, malformed or zero wait are none, and a
+/// wait above REPLICA_BEHIND_MAX counts as that much. Go's ParseReplicaBehind.
 pub fn parse_replica_behind(value: &str) -> Duration {
-    let mut parts = value.split(';').map(str::trim);
-    if parts.next() != Some(REPLICA_STATE_BEHIND) {
+    let mut behind = Duration::ZERO;
+    for item in split_unquoted(value, b',') {
+        let mut parts = split_unquoted(item, b';').into_iter().map(str::trim);
+        if parts.next() != Some(REPLICA_STATE_BEHIND) {
+            continue;
+        }
+        for wait in parts.filter_map(|param| param.strip_prefix("wait=")) {
+            behind = behind.max(parse_replica_wait(wait));
+        }
+    }
+    behind
+}
+
+/// Reads a wait in decimal seconds, zero when it is not one.
+fn parse_replica_wait(value: &str) -> Duration {
+    if !value.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return Duration::ZERO;
     }
-    let seconds = match parts
-        .find_map(|param| param.strip_prefix("wait="))
-        .map(str::parse::<f64>)
-    {
-        Some(Ok(seconds)) if seconds > 0.0 => seconds,
-        _ => return Duration::ZERO,
+    let Ok(seconds) = value.parse::<f64>() else {
+        return Duration::ZERO;
     };
     if seconds >= REPLICA_BEHIND_MAX.as_secs_f64() {
         return REPLICA_BEHIND_MAX;
@@ -213,96 +228,188 @@ pub fn parse_replica_behind(value: &str) -> Duration {
     Duration::from_nanos((seconds * 1e9) as u64)
 }
 
+/// Splits `value` at each `sep` outside a quoted string, in which a backslash
+/// takes the next character as it is.
+fn split_unquoted(value: &str, sep: u8) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (i, b) in value.bytes().enumerate() {
+        match b {
+            _ if escaped => escaped = false,
+            b'"' => quoted = !quoted,
+            b'\\' if quoted => escaped = true,
+            _ if b == sep && !quoted => {
+                parts.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
 /// Per replica server (its location URL), until when that server is behind on
-/// writes: it reported holding more uploads than it finishes within its
-/// -uploadQueueTime, or it let a forward time out. A primary forwards every
-/// write it accepted, and a replica refuses a forward only once it is over its
-/// byte limit, so without this a replica on a slower disk than its primaries is
-/// sent more than it can write and every write through it ends at the forward's
-/// deadline. With it, the primary refuses new client writes for that replica's
-/// volumes, before appending anything, until the replica has caught up.
-/// Process-wide like Go's replicaQueues.
+/// writes: it reported that it is (REPLICA_STATE_HEADER), or it let a forward
+/// time out. A primary forwards every write it accepted, and a replica refuses
+/// a forward only once it is over its byte limit, so without this a replica on
+/// a slower disk than its primaries is sent more than it can write and every
+/// write through it ends at the forward's deadline. With it, the primary
+/// refuses new client writes for that replica's volumes, before appending
+/// anything, until the replica has caught up. Process-wide like Go's
+/// replicaQueues.
 static REPLICA_QUEUES: LazyLock<Mutex<HashMap<String, ReplicaMark>>> =
     LazyLock::new(Default::default);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct ReplicaMark {
     until: Instant,
     /// A forward to the replica timed out. It counts as fully behind until it
     /// answers one. As nothing would be sent to it while its writes are
     /// refused, one write goes through as a probe at `until`.
     silent: bool,
+    /// The id of the probe out to a silent replica. The other writes are
+    /// refused until it ends, however long that takes.
+    probe: Option<u64>,
+}
+
+impl ReplicaMark {
+    fn silent(until: Instant, probe: Option<u64>) -> Self {
+        Self {
+            until,
+            silent: true,
+            probe,
+        }
+    }
+
+    /// How much longer writes are refused. A probe can be out for longer than
+    /// REPLICA_PROBE_INTERVAL, as a large write gets a longer bound.
+    fn wait(&self, now: Instant) -> Duration {
+        let wait = self.until.saturating_duration_since(now);
+        match self.probe {
+            Some(_) => wait.max(Duration::from_secs(1)),
+            None => wait,
+        }
+    }
+}
+
+/// The one write let through to a silent replica. Dropped when the write is
+/// over: if that ended without an answer or a timeout, as when the connection
+/// failed, the replica is due another probe. Go's replicaProbe.
+#[derive(Debug)]
+pub struct ReplicaProbe {
+    url: String,
+    id: u64,
+}
+
+impl ReplicaProbe {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Drop for ReplicaProbe {
+    fn drop(&mut self) {
+        let mut queues = REPLICA_QUEUES.lock().unwrap();
+        if let Some(mark) = queues.get_mut(&self.url)
+            && mark.probe == Some(self.id)
+        {
+            *mark = ReplicaMark::silent(Instant::now(), None);
+        }
+    }
 }
 
 /// How long writes to a silent replica are refused before one goes through as
 /// a probe. Go's replicaProbeInterval.
 pub const REPLICA_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Records that the replica at `url`, in an answer received at `received`,
-/// reported being `excess` beyond its target: it is behind until received +
-/// excess. The replica measures when it answers, so the time the forward spent
-/// on the way and in the replica's queue does not count against the report. An
-/// earlier, later-reaching report does not shorten a later one.
-pub fn note_replica_queue(url: &str, received: Instant, excess: Duration) {
-    if excess.is_zero() {
+/// Records that the replica at `url` answered a forward at `received`, with
+/// success or not, and reported being behind by `wait`, zero when it did not.
+/// Any answer ends a silence. The replica measures when it answers, so the time
+/// the forward spent on the way and in the replica's queue does not count
+/// against the report. An earlier report that reaches further stays.
+pub fn note_replica_answer(url: &str, received: Instant, wait: Duration) {
+    let mut queues = REPLICA_QUEUES.lock().unwrap();
+    if queues.get(url).is_some_and(|mark| mark.silent) {
+        queues.remove(url);
+    }
+    if wait.is_zero() {
         return;
     }
     let mark = ReplicaMark {
-        until: received + excess,
+        until: received + wait,
         silent: false,
+        probe: None,
     };
-    let mut queues = REPLICA_QUEUES.lock().unwrap();
     let known = queues.entry(url.to_string()).or_insert(mark);
     if mark.until > known.until {
         *known = mark;
     }
 }
 
-/// Records that a forward to the replica at `url` timed out.
-pub fn note_replica_silent(url: &str, now: Instant) {
-    let mark = ReplicaMark {
-        until: now + REPLICA_PROBE_INTERVAL,
-        silent: true,
-    };
-    REPLICA_QUEUES.lock().unwrap().insert(url.to_string(), mark);
+/// Records that a forward to the replica at `url` timed out. `probe` is set
+/// when that forward was the probe; another one, sent before the replica was
+/// marked, does not end a probe that is still out.
+pub fn note_replica_silent(url: &str, now: Instant, probe: Option<&ReplicaProbe>) {
+    let mut queues = REPLICA_QUEUES.lock().unwrap();
+    let out = queues.get(url).and_then(|mark| mark.probe);
+    if out.is_some() && out != probe.map(|p| p.id) {
+        return;
+    }
+    let mark = ReplicaMark::silent(now + REPLICA_PROBE_INTERVAL, None);
+    queues.insert(url.to_string(), mark);
 }
 
-/// Records that the replica at `url` answered a forward, with success or not:
-/// it is no longer silent.
-pub fn note_replica_answer(url: &str) {
+/// Refuses a client write whose volume has a replica that is behind, with that
+/// replica and how much longer it is. A write it admits is the probe of each of
+/// those replicas that is silent and due one. Go's admitToReplicas.
+pub fn admit_to_replicas<'a>(
+    urls: impl Iterator<Item = &'a str> + Clone,
+    now: Instant,
+) -> Result<Vec<ReplicaProbe>, (&'a str, Duration)> {
+    static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
+
     let mut queues = REPLICA_QUEUES.lock().unwrap();
-    if queues.get(url).is_some_and(|mark| mark.silent) {
-        queues.remove(url);
+    // All are checked before any probe is claimed, so that a write refused for
+    // one replica does not use up another's.
+    for url in urls.clone() {
+        let Some(mark) = queues.get(url) else {
+            continue;
+        };
+        let wait = mark.wait(now);
+        if !wait.is_zero() {
+            return Err((url, wait));
+        }
+        if !mark.silent {
+            queues.remove(url);
+        }
     }
+    let mut probes = Vec::new();
+    for url in urls {
+        if let Some(mark) = queues.get_mut(url) {
+            let id = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
+            *mark = ReplicaMark::silent(now + REPLICA_PROBE_INTERVAL, Some(id));
+            probes.push(ReplicaProbe {
+                url: url.to_string(),
+                id,
+            });
+        }
+    }
+    Ok(probes)
 }
 
-/// How much longer the replica at `url` is behind, zero when it is not, or
-/// when a silent one is due a probe. An ended report is forgotten.
-pub fn replica_queue_wait(url: &str, now: Instant) -> Duration {
-    let mut queues = REPLICA_QUEUES.lock().unwrap();
-    let Some(mark) = queues.get(url).copied() else {
-        return Duration::ZERO;
-    };
-    let wait = mark.until.saturating_duration_since(now);
-    if wait.is_zero() && !mark.silent {
-        queues.remove(url);
-    }
-    wait
+/// How long a write to a volume replicated to `url` is refused, zero when it is
+/// admitted. It gives back the probe it was.
+#[cfg(test)]
+pub fn replica_wait(url: &str, now: Instant) -> Duration {
+    let admitted = admit_to_replicas(std::iter::once(url), now);
+    admitted.map_or_else(|(_, wait)| wait, |_| Duration::ZERO)
 }
 
-/// Called for a write about to be forwarded to the replica at `url`. When that
-/// replica is silent and due a probe, the first caller gets zero and is the
-/// probe, and the others get the wait until the next one.
-pub fn claim_replica_probe(url: &str, now: Instant) -> Duration {
-    let mut queues = REPLICA_QUEUES.lock().unwrap();
-    let Some(mark) = queues.get_mut(url).filter(|mark| mark.silent) else {
-        return Duration::ZERO;
-    };
-    let wait = mark.until.saturating_duration_since(now);
-    if wait.is_zero() {
-        mark.until = now + REPLICA_PROBE_INTERVAL;
-    }
-    wait
+/// Forgets what is known about the replica at `url`.
+#[cfg(test)]
+pub fn forget_replica(url: &str) {
+    REPLICA_QUEUES.lock().unwrap().remove(url);
 }
 
 /// Whether any replica is behind now, or silent. Ended reports are forgotten.
@@ -489,8 +596,26 @@ mod tests {
                 Duration::from_millis(2350),
             ),
             ("behind;wait=119.999", Duration::from_millis(119_999)),
-            ("behind;wait=1e9", REPLICA_BEHIND_MAX),
-            ("behind;wait=+Inf", REPLICA_BEHIND_MAX),
+            ("behind;wait=1000000000", REPLICA_BEHIND_MAX),
+            ("behind;wait=1e9", Duration::ZERO),
+            ("behind;wait=+Inf", Duration::ZERO),
+            ("behind;wait=0x10", Duration::ZERO),
+            (r#"failed;node="10.0.0.1:8080""#, Duration::ZERO),
+            (
+                r#"failed;node="10.0.0.1:8080", behind;wait=2.350"#,
+                Duration::from_millis(2350),
+            ),
+            (
+                r#"behind;wait=2.350,failed;node="10.0.0.1:8080""#,
+                Duration::from_millis(2350),
+            ),
+            (r#"failed;node="a,behind;wait=9""#, Duration::ZERO),
+            (r#"failed;node="a\",behind;wait=9""#, Duration::ZERO),
+            (r#"behind;why="a;wait=9";wait=3"#, Duration::from_secs(3)),
+            (
+                r#"failed;node="unterminated, behind;wait=9"#,
+                Duration::ZERO,
+            ),
         ] {
             assert_eq!(parse_replica_behind(value), want, "{value:?}");
         }
@@ -512,62 +637,92 @@ mod tests {
     }
 
     #[test]
-    fn note_replica_queue_keeps_the_later_report() {
+    fn note_replica_answer_keeps_the_later_report() {
         let url = "replica-queue-test:8080";
         let now = Instant::now();
+        let s = Duration::from_secs;
 
-        note_replica_queue(url, now, Duration::from_secs(10));
-        note_replica_queue(url, now, Duration::from_secs(1));
-        assert_eq!(
-            replica_queue_wait(url, now),
-            Duration::from_secs(10),
-            "the longer report is kept"
-        );
-        note_replica_queue(url, now, Duration::from_secs(20));
-        assert_eq!(replica_queue_wait(url, now), Duration::from_secs(20));
-        note_replica_queue("replica-queue-other:8080", now, Duration::ZERO);
-        assert_eq!(
-            replica_queue_wait("replica-queue-other:8080", now),
-            Duration::ZERO,
-            "a report within the target is not recorded"
-        );
-        assert_eq!(
-            replica_queue_wait(url, now + Duration::from_secs(21)),
-            Duration::ZERO
-        );
-        assert!(
-            !REPLICA_QUEUES.lock().unwrap().contains_key(url),
-            "an ended report is forgotten"
-        );
+        note_replica_answer(url, now, s(10));
+        note_replica_answer(url, now, s(1));
+        note_replica_answer(url, now, Duration::ZERO);
+        assert_eq!(replica_wait(url, now), s(10), "the longer report is kept");
+        note_replica_answer(url, now, s(20));
+        assert_eq!(replica_wait(url, now), s(20));
+        assert_eq!(replica_wait(url, now + s(21)), Duration::ZERO);
+        let known = |url: &str| REPLICA_QUEUES.lock().unwrap().contains_key(url);
+        assert!(!known(url), "an ended report is forgotten");
+        note_replica_answer(url, now, Duration::ZERO);
+        assert!(!known(url), "an answer that does not say behind");
     }
 
-    /// A silent replica is refused for the interval, then one write is let
-    /// through as a probe, until the replica answers.
+    /// Any answer ends a silence, a refusal too, unless it says the replica is
+    /// behind: then it is behind for as long as it said.
     #[test]
-    fn claim_replica_probe_lets_one_write_through() {
+    fn note_replica_answer_ends_a_silence() {
+        let url = "replica-answer-test:8080";
+        let now = Instant::now();
+        note_replica_silent(url, now, None);
+        note_replica_answer(url, now, Duration::from_secs(1));
+        assert_eq!(replica_wait(url, now), Duration::from_secs(1));
+        note_replica_silent(url, now, None);
+        note_replica_answer(url, now, Duration::ZERO);
+        assert!(!REPLICA_QUEUES.lock().unwrap().contains_key(url));
+    }
+
+    /// A silent replica is refused for the interval, then one write at a time
+    /// is let through as a probe, until the replica answers.
+    #[test]
+    fn admit_to_replicas_lets_one_probe_through() {
         let url = "replica-probe-test:8080";
         let now = Instant::now();
-        assert_eq!(claim_replica_probe(url, now), Duration::ZERO, "unmarked");
+        let admit = |at| admit_to_replicas(std::iter::once(url), at);
+        assert!(admit(now).unwrap().is_empty(), "unmarked");
 
-        note_replica_silent(url, now);
-        assert_eq!(replica_queue_wait(url, now), REPLICA_PROBE_INTERVAL);
+        note_replica_silent(url, now, None);
+        assert_eq!(replica_wait(url, now), REPLICA_PROBE_INTERVAL);
         let due = now + REPLICA_PROBE_INTERVAL;
-        assert_eq!(replica_queue_wait(url, due), Duration::ZERO);
         assert!(replicas_behind(due), "a silent replica stays marked");
-        assert_eq!(claim_replica_probe(url, due), Duration::ZERO, "the probe");
-        assert_eq!(claim_replica_probe(url, due), REPLICA_PROBE_INTERVAL);
+        let probe = admit(due).unwrap().pop().expect("the probe");
+        assert_eq!(replica_wait(url, due), REPLICA_PROBE_INTERVAL);
 
-        note_replica_answer(url);
-        assert_eq!(replica_queue_wait(url, due), Duration::ZERO);
-        assert_eq!(claim_replica_probe(url, due), Duration::ZERO);
+        // A large write can be out for longer than the interval: still no other.
+        let late = due + 2 * REPLICA_PROBE_INTERVAL;
+        assert_eq!(replica_wait(url, late), Duration::from_secs(1));
+        // Nor when a forward sent before the replica was marked times out.
+        note_replica_silent(url, late, None);
+        assert_eq!(replica_wait(url, late), Duration::from_secs(1));
 
-        note_replica_queue(url, now, Duration::from_secs(10));
-        note_replica_answer(url);
-        assert_eq!(
-            replica_queue_wait(url, now),
-            Duration::from_secs(10),
-            "an answer does not end a report"
-        );
-        REPLICA_QUEUES.lock().unwrap().remove(url);
+        // The probe's own timeout starts the interval again.
+        note_replica_silent(url, late, Some(&probe));
+        drop(probe);
+        assert_eq!(replica_wait(url, late), REPLICA_PROBE_INTERVAL);
+
+        // One that ends without an answer or a timeout is due again.
+        let late = late + REPLICA_PROBE_INTERVAL;
+        drop(admit(late).unwrap());
+        assert_eq!(admit(late).unwrap().len(), 1);
+
+        note_replica_answer(url, late, Duration::ZERO);
+        assert!(admit(late).unwrap().is_empty());
+    }
+
+    /// A write refused for one replica does not use up another's probe.
+    #[test]
+    fn admit_to_replicas_claims_no_probe_for_a_refused_write() {
+        let (silent, behind) = ("replica-silent-test:8080", "replica-behind-test:8080");
+        let now = Instant::now();
+        let due = now + REPLICA_PROBE_INTERVAL;
+        note_replica_silent(silent, now, None);
+        note_replica_answer(behind, due, Duration::from_secs(1));
+        let urls = [silent, behind];
+        let admit = |at| admit_to_replicas(urls.into_iter(), at);
+
+        assert_eq!(admit(due).unwrap_err(), (behind, Duration::from_secs(1)));
+        assert_eq!(REPLICA_QUEUES.lock().unwrap()[silent].probe, None);
+        let probes = admit(due + Duration::from_secs(1)).unwrap();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].url(), silent);
+        drop(probes);
+        forget_replica(silent);
     }
 }
