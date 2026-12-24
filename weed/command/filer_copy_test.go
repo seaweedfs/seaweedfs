@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -515,5 +516,30 @@ func TestGenFileCopyTaskDotDotThroughSymlink(t *testing.T) {
 	slices.Sort(got)
 	if want := []string{"/dest/c.txt", "/dest/inner"}; !slices.Equal(got, want) {
 		t.Errorf("copy link/.. creates %q, want %q", got, want)
+	}
+}
+
+func TestGenFileCopyTaskBareDrive(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("drive-relative paths exist only on Windows")
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+
+	drive := filepath.VolumeName(root)
+	tasks := make(chan FileCopyTask, 10)
+	genFileCopyTask(drive, "/dest/", tasks, func(err error) { t.Error(err) })
+	close(tasks)
+	var got []string
+	for task := range tasks {
+		if !task.fileMode.IsDir() {
+			got = append(got, task.sourceLocation)
+		}
+	}
+	if want := []string{drive + "a.txt"}; !slices.Equal(got, want) {
+		t.Errorf("copy %s reads %q, want %q", drive, got, want)
 	}
 }

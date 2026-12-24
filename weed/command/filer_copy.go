@@ -240,7 +240,12 @@ func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- 
 			reportError(err)
 		}
 		// Not filepath.Join: cleaning link/.. would skip the symlink the kernel follows.
-		childPrefix := strings.TrimRight(fileOrDir, string(filepath.Separator)) + string(filepath.Separator)
+		childPrefix := fileOrDir
+		// A bare drive such as C: lists its current folder, and C:name stays in it.
+		bareDrive := strings.HasSuffix(fileOrDir, ":") && filepath.VolumeName(fileOrDir) == fileOrDir
+		if !bareDrive && !os.IsPathSeparator(fileOrDir[len(fileOrDir)-1]) {
+			childPrefix += string(filepath.Separator)
+		}
 		for _, subFileOrDir := range files {
 			genFileCopyTask(childPrefix+subFileOrDir.Name(), childDestPath, fileCopyTaskChan, reportError)
 		}
