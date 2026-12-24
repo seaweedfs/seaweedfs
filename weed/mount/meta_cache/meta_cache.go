@@ -424,27 +424,20 @@ func (mc *MetaCache) noteEntryOfNewDirectoryLocked(dirPath util.FullPath, tsNs i
 }
 
 // dropDirectoryLocked takes out of the cache what it has of the directory old,
-// which an event at tsNs removed or renamed away from dirPath. The parent, if
-// it is not cached, does not tell whether the event is late and the directory
-// there a new one. One this mount made is told by its number, and stays. Else,
-// if the event is not newer than the cached listing, which a filer whose clock
-// is behind sends too, or the listing has no stamp, the listing is dropped: the
-// next one asks the filer.
-func (mc *MetaCache) dropDirectoryLocked(ctx context.Context, dirPath util.FullPath, old *filer_pb.Entry, tsNs int64) {
+// which an event removed or renamed away from dirPath. The event can be late,
+// with another directory there by now. One this mount made is told by its
+// number, and stays. Any other is not cached from here on: what is dropped can
+// be of the directory there now, and the next listing asks the filer.
+func (mc *MetaCache) dropDirectoryLocked(ctx context.Context, dirPath util.FullPath, old *filer_pb.Entry) {
 	made := mc.madeDirs[dirPath]
 	if inode := old.GetAttributes().GetInode(); made.inode != 0 && inode != 0 && inode != made.inode {
 		return
 	}
-	listedTsNs := max(made.tsNs, mc.dirVersionFloors[dirPath])
-	unsure := listedTsNs == 0 || tsNs != 0 && tsNs <= listedTsNs
+	mc.uncacheLocked(dirPath)
 	delete(mc.dirVersionFloors, dirPath)
-	delete(mc.madeDirs, dirPath)
 	delete(mc.dirSections, dirPath)
 	if err := mc.localStore.DeleteFolderChildren(ctx, dirPath); err != nil {
 		glog.V(2).Infof("delete descendants of %s: %v", dirPath, err)
-	}
-	if unsure {
-		mc.uncacheLocked(dirPath)
 	}
 	if state := mc.buildingDirs[dirPath]; state != nil {
 		state.discarded = true // it has lost what it inserted so far
@@ -2135,7 +2128,7 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 		isDelete := message.NewEntry == nil
 		isMove := message.NewEntry != nil && (message.NewParentPath != resp.Directory || message.NewEntry.Name != message.OldEntry.Name)
 		if isDelete || isMove {
-			mc.dropDirectoryLocked(ctx, oldPath, message.OldEntry, resp.TsNs)
+			mc.dropDirectoryLocked(ctx, oldPath, message.OldEntry)
 		}
 	}
 	mc.Unlock()
@@ -2198,6 +2191,7 @@ func (mc *MetaCache) publishDirectoryBuild(ctx context.Context, dirPath util.Ful
 			return err
 		}
 	}
+	delete(mc.madeDirs, dirPath) // the directory listed can be a later one
 	mc.markCachedFn(dirPath)
 	return nil
 }

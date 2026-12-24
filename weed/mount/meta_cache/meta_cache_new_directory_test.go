@@ -85,13 +85,14 @@ func TestRemovalOfADirectoryOfTheName(t *testing.T) {
 	}{
 		{"another than the one made here", made, 6, 500, true, true},
 		{"another, by a filer whose clock is ahead", made, 6, 2000, true, true},
-		{"the one made here", made, 7, 2000, false, true},
+		{"the one made here", made, 7, 2000, false, false},
 		{"the one made here, by a filer whose clock is behind", made, 7, 500, false, false},
 		{"one without a number, before the mkdir", made, 0, 500, false, false},
-		{"one without a number, after the mkdir", made, 0, 2000, false, true},
+		{"one without a number, after the mkdir", made, 0, 2000, false, false},
 		{"before the listing", listed, 6, 500, false, false},
-		{"after the listing", listed, 6, 2000, false, true},
+		{"after the listing", listed, 6, 2000, false, false},
 		{"a listing without a stamp", listedAt(0), 6, 500, false, false},
+		{"another than the one made here, listed since", func(mc *MetaCache) { made(mc); listedAt(1500)(mc) }, 6, 2000, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{})
