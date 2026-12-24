@@ -391,9 +391,7 @@ func isViewNotFound(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "not found")
 }
 
-// writeViewAlreadyExists answers a create for a name that holds a view with the
-// REST spec's 409, as for tables: a client given the stored definition with 200
-// takes it for the one it sent.
+// writeViewAlreadyExists answers with the REST spec's 409, as table creates do.
 func writeViewAlreadyExists(w http.ResponseWriter, namespace []string, viewName string) {
 	writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("View already exists: %s.%s", strings.Join(namespace, "."), viewName))
 }
