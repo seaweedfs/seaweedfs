@@ -276,7 +276,8 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 				// A multipart Range prepares every part before writing any, which
 				// would hold one open origin connection per part and leak them
 				// when a later prepare fails; keep those on the 503 retry path.
-				if !strings.Contains(r.Header.Get("Range"), ",") {
+				// Every part is shorter than the content, so a whole read is not one.
+				if !strings.Contains(r.Header.Get("Range"), ",") || size == totalSize {
 					glog.V(1).InfofCtx(ctx, "stream %s from remote while caching: %v", entry.FullPath, err)
 					etag := entry.Remote.RemoteETag
 					if IsPermanentCacheError(err) {
