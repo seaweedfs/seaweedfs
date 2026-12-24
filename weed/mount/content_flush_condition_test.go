@@ -124,7 +124,7 @@ func TestContentFlushPreservesPeerChunks(t *testing.T) {
 			fh := newFileHandle(wfs, 1, 42, live)
 			t.Cleanup(func() { fh.dirtyPages.Destroy() })
 			fh.baseEntry.Store(observed)
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			fh.RememberPath(util.FullPath("/dir/file"))
 			before := proto.Clone(current)
 			code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0)
@@ -137,7 +137,7 @@ func TestContentFlushPreservesPeerChunks(t *testing.T) {
 				if !proto.Equal(fake.entry, before) {
 					t.Fatalf("peer entry changed: %v", fake.entry)
 				}
-				if !fh.dirtyMetadata {
+				if !fh.dirtyMetadata.Load() {
 					t.Fatal("refused flush lost dirty metadata")
 				}
 				if len(fh.entry.Entry.Chunks) != 2 || fh.entry.Entry.Chunks[1].GetFileIdString() != live.Chunks[1].GetFileIdString() {
@@ -147,7 +147,7 @@ func TestContentFlushPreservesPeerChunks(t *testing.T) {
 				if code != fuse.OK {
 					t.Fatal(code)
 				}
-				if fh.dirtyMetadata {
+				if fh.dirtyMetadata.Load() {
 					t.Fatal("successful flush remains dirty")
 				}
 				want := []uint64{1, 3}
@@ -186,7 +186,7 @@ func TestContentFlushRepeatsOnOneHandle(t *testing.T) {
 			e.Chunks = append(e.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: i, Cookie: 1}, Offset: int64(i - 1), Size: 1, ModifiedTsNs: int64(i)})
 			e.Attributes.FileSize = i
 		})
-		fh.dirtyMetadata = true
+		fh.dirtyMetadata.Store(true)
 		if code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
 			t.Fatalf("flush %d: %v", i-1, code)
 		}
@@ -225,15 +225,15 @@ func TestContentFlushRefusalWithStalledLookup(t *testing.T) {
 	fh := newFileHandle(wfs, 1, 42, live)
 	t.Cleanup(func() { fh.dirtyPages.Destroy() })
 	fh.baseEntry.Store(observed)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	fh.RememberPath(util.FullPath("/dir/file"))
 	start := time.Now()
 	code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0)
 	elapsed := time.Since(start)
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
-	if code == fuse.OK || !fh.dirtyMetadata {
-		t.Fatalf("refused flush reported %v, dirty=%v", code, fh.dirtyMetadata)
+	if code == fuse.OK || !fh.dirtyMetadata.Load() {
+		t.Fatalf("refused flush reported %v, dirty=%v", code, fh.dirtyMetadata.Load())
 	}
 	if fake.calls != 1 || elapsed > 2*time.Second {
 		t.Fatalf("refused create sent %d times over %v", fake.calls, elapsed)
@@ -266,7 +266,7 @@ func TestPeriodicMetadataFlushPreservesPeerChunks(t *testing.T) {
 	fh := newFileHandle(wfs, 1, 42, live)
 	t.Cleanup(func() { fh.dirtyPages.Destroy() })
 	fh.baseEntry.Store(observed)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	fh.RememberPath(util.FullPath("/dir/file"))
 	if err := wfs.flushFileMetadata(fh); err != nil {
 		t.Fatal(err)
@@ -279,7 +279,7 @@ func TestPeriodicMetadataFlushPreservesPeerChunks(t *testing.T) {
 	if got := chunkFileKeys(fh.GetEntry().GetEntry()); !slices.Equal(got, []uint64{1, 2, 3}) {
 		t.Fatalf("handle chunks %v", got)
 	}
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("periodic flush cleared dirty metadata")
 	}
 }
@@ -301,7 +301,7 @@ func TestContentFlushMergeThenRepeat(t *testing.T) {
 	fh.baseEntry.Store(observed)
 	fh.RememberPath(util.FullPath("/dir/file"))
 	for i := uint64(4); i <= 5; i++ {
-		fh.dirtyMetadata = true
+		fh.dirtyMetadata.Store(true)
 		if code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
 			t.Fatalf("flush before chunk %d: %v", i, code)
 		}
@@ -310,7 +310,7 @@ func TestContentFlushMergeThenRepeat(t *testing.T) {
 			e.Attributes.FileSize = i
 		})
 	}
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	if code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
 		t.Fatal(code)
 	}
@@ -621,7 +621,7 @@ func TestContentFlushRepublishesUnchangedEntry(t *testing.T) {
 			fh := newFileHandle(wfs, 1, 42, live)
 			t.Cleanup(func() { fh.dirtyPages.Destroy() })
 			fh.baseEntry.Store(observed)
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			fh.RememberPath(path)
 			if code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
 				t.Fatal(code)

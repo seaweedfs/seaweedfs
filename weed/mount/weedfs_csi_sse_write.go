@@ -422,7 +422,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	if ctx.Err() != nil {
 		return fuse.EINTR
 	}
-	if fh.isDeleted || fh.dirtyMetadata {
+	if fh.isDeleted || fh.dirtyMetadata.Load() {
 		return fuse.Status(syscall.ESTALE)
 	}
 
@@ -872,7 +872,7 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 	if fh.sseStage != nil && fh.sseStage.failedWrite[1] > 0 && size > fh.sseStage.failedWrite[0] {
 		return fuse.EIO
 	}
-	if fh.isDeleted || fh.dirtyMetadata || wfs.shuttingDown.Load() {
+	if fh.isDeleted || fh.dirtyMetadata.Load() || wfs.shuttingDown.Load() {
 		return fuse.Status(syscall.ESTALE)
 	}
 

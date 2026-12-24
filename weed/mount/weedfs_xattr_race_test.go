@@ -35,7 +35,7 @@ func openXAttrRaceHandle(t *testing.T, content []byte) (*WFS, *FileHandle) {
 		},
 	}, 0, 0)
 	t.Cleanup(fh.dirtyPages.Destroy)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	return wfs, fh
 }
 

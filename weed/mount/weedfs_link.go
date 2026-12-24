@@ -134,7 +134,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		// An open handle publishes its buffered writes, then caches as a read
 		// does, so its base moves with the stored entry.
 		if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok {
-			if fh.dirtyMetadata || fh.dirtyPages.HasWrites() {
+			if fh.dirtyMetadata.Load() || fh.dirtyPages.HasWrites() {
 				if flushStatus := wfs.doFlush(context.Background(), fh, in.Uid, in.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
 					return flushStatus
 				}
@@ -621,7 +621,7 @@ func (fh *FileHandle) adoptLinkChangeLocked(stored *filer_pb.Entry, versionTsNs 
 	linked := proto.Clone(stored).(*filer_pb.Entry)
 	filer_pb.AfterEntryDeserialization(linked.Chunks)
 	fh.wfs.mapPbIdFromFilerToLocal(linked)
-	if fh.dirtyMetadata {
+	if fh.dirtyMetadata.Load() {
 		fh.UpdateEntry(func(entry *filer_pb.Entry) {
 			entry.Name = linked.Name
 			entry.HardLinkId, entry.HardLinkCounter = linked.HardLinkId, linked.HardLinkCounter

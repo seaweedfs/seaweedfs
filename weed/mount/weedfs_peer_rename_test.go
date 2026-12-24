@@ -40,7 +40,7 @@ func rewriteAndFlush(t *testing.T, wfs *WFS, fh *FileHandle, key uint64) fuse.St
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		e.Chunks, e.Attributes.FileSize = []*filer_pb.FileChunk{linkHandleChunk(key, 0)}, 100
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	return wfs.doFlush(context.Background(), fh, 1000, 20, false, 0)
 }
 

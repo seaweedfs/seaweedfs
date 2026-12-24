@@ -243,7 +243,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		totalCopied+int64(in.OffOut),
 		int64(fhOut.entry.Attributes.FileSize),
 	))
-	fhOut.dirtyMetadata = true
+	fhOut.dirtyMetadata.Store(true)
 
 	written = uint32(totalCopied)
 	return written, fuse.OK
@@ -327,7 +327,7 @@ func (wfs *WFS) applyServerSideWholeFileCopyResult(fhIn, fhOut *FileHandle, dstP
 	if entry.Attributes != nil {
 		fhOut.contentType = entry.Attributes.Mime
 	}
-	fhOut.dirtyMetadata = false
+	fhOut.dirtyMetadata.Store(false)
 	fhOut.dirtyContent = false
 	wfs.updateServerSideWholeFileCopyMetaCache(dstPath, entry)
 	// Note: we intentionally skip fuseServer.InodeNotify/EntryNotify here.
@@ -389,8 +389,8 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 		glog.V(4).Infof("server-side copy: skipped (same file handle)")
 		return wholeFileServerCopyRequest{}, false
 	}
-	if fhIn.sseStage != nil || fhOut.sseStage != nil || fhIn.dirtyMetadata || fhIn.dirtyContent || fhOut.dirtyMetadata || fhOut.dirtyContent {
-		glog.V(4).Infof("server-side copy: skipped (dirty handle: in=%v/%v out=%v/%v)", fhIn.dirtyMetadata, fhIn.dirtyContent, fhOut.dirtyMetadata, fhOut.dirtyContent)
+	if fhIn.sseStage != nil || fhOut.sseStage != nil || fhIn.dirtyMetadata.Load() || fhIn.dirtyContent || fhOut.dirtyMetadata.Load() || fhOut.dirtyContent {
+		glog.V(4).Infof("server-side copy: skipped (dirty handle: in=%v/%v out=%v/%v)", fhIn.dirtyMetadata.Load(), fhIn.dirtyContent, fhOut.dirtyMetadata.Load(), fhOut.dirtyContent)
 		return wholeFileServerCopyRequest{}, false
 	}
 	if in.OffIn != 0 || in.OffOut != 0 {

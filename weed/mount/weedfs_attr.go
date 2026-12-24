@@ -254,7 +254,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
 		return fuse.OK
 	}
-	if size, ok := input.GetSize(); ok && fh != nil && (fh.dirtyPages.HasWrites() && size < filer.FileSize(entry) || name != "" && fh.dirtyMetadata && !wfs.option.WritebackCache) {
+	if size, ok := input.GetSize(); ok && fh != nil && (fh.dirtyPages.HasWrites() && size < filer.FileSize(entry) || name != "" && fh.dirtyMetadata.Load() && !wfs.option.WritebackCache) {
 		// The truncation below trims chunks; dirty pages it cannot see. Left
 		// alone, pages beyond the new size come back with the next flush and
 		// grow the file again, so turn them into chunks first. Runs before
@@ -314,7 +314,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		fh.entry.Lock()
 		defer fh.entry.Unlock()
 		entry = fh.entry.Entry
-		if cut.writes = fh.pageWrites.Load(); fh.dirtyMetadata {
+		if cut.writes = fh.pageWrites.Load(); fh.dirtyMetadata.Load() {
 			name = "" // written to since: goes where the file goes
 		}
 		// The cache may show the object encrypted at the size asked for:
@@ -331,7 +331,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if _, ok := input.GetSize(); ok && fh != nil && path != "" && wfs.IsOverQuotaWithUncommitted() {
 		// Over quota, the flush stores a cut but not the handle's other
 		// unstored changes: refused before anything is cut.
-		if fh.dirtyMetadata || fh.dirtyPages.HasPendingUploads() {
+		if fh.dirtyMetadata.Load() || fh.dirtyPages.HasPendingUploads() {
 			return fuse.Status(syscall.ENOSPC)
 		}
 		quotaCut = &overQuotaCut{}
@@ -378,7 +378,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			// a chown that cleared the set-id bits
 			fh.pendingAttrs |= fuse.FATTR_MODE
 		}
-		fh.dirtyMetadata = true
+		fh.dirtyMetadata.Store(true)
 		if includeSize {
 			fh.dirtyContent = true
 			if quotaCut != nil {

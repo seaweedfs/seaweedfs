@@ -519,7 +519,7 @@ func createUnflushed(t *testing.T, wfs *WFS, dir util.FullPath, name string) {
 		t.Fatalf("insert placeholder %s: %v", path, err)
 	}
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, entry, 0, 0)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	t.Cleanup(fh.dirtyPages.Destroy)
 }
 

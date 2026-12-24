@@ -260,7 +260,7 @@ func TestFlushMergeThroughChunkProxy(t *testing.T) {
 	flush := func(t *testing.T, w *WFS, fh *FileHandle, publication *contentPublication) {
 		t.Helper()
 		lock := w.fhLockTable.AcquireLock("test flush", fh.fh, util.ExclusiveLock)
-		fh.dirtyMetadata = true
+		fh.dirtyMetadata.Store(true)
 		w.fhLockTable.ReleaseLock(fh.fh, lock)
 		if err := w.flushMetadataToFiler(context.Background(), fh, "/dir", "file", 0, 0, nil, publication); err != nil {
 			t.Fatalf("flush: %v", err)
@@ -417,7 +417,7 @@ func TestFlushMergeRacesWithWritesAndReads(t *testing.T) {
 			return err
 		}
 		lock := w.fhLockTable.AcquireLock("test flush", fh.fh, util.SharedLock)
-		dirty := fh.dirtyMetadata
+		dirty := fh.dirtyMetadata.Load()
 		w.fhLockTable.ReleaseLock(fh.fh, lock)
 		if !dirty {
 			return nil
@@ -575,7 +575,7 @@ func TestFlushMergeKeepsDataPastAHole(t *testing.T) {
 
 	w, fh, _ := openProxyHandle(t, vol, base, vol)
 	lock := w.fhLockTable.AcquireLock("test flush", fh.fh, util.ExclusiveLock)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	w.fhLockTable.ReleaseLock(fh.fh, lock)
 	if err := w.flushMetadataToFiler(context.Background(), fh, "/dir", "file", 0, 0, nil, &contentPublication{writes: fh.pageWrites.Load()}); err != nil {
 		t.Fatalf("flush: %v", err)

@@ -1134,7 +1134,7 @@ func TestPeerUnlinkedAliasKeepsOpenHandlePublishing(t *testing.T) {
 						e.Chunks = append(e.Chunks, linkHandleChunk(9, 100))
 						e.Attributes.FileSize = 200
 					})
-					fh.dirtyMetadata = true
+					fh.dirtyMetadata.Store(true)
 					chunks = 3
 				}
 				survivor := map[string]string{"tmp": "final", "final": "tmp"}[removed]
@@ -1211,7 +1211,8 @@ func TestAttributeChangeAnsweredAfterPeerReplacedTheName(t *testing.T) {
 			replaced := fake.stored("tmp")
 			fake.beforeUpdate = func() {
 				fake.beforeUpdate = nil
-				changed.dirtyMetadata, fh.dirtyMetadata = tc.written, tc.written
+				changed.dirtyMetadata.Store(tc.written)
+				fh.dirtyMetadata.Store(tc.written)
 				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp - 2, EventNotification: &filer_pb.EventNotification{
 					OldEntry: replaced, Signatures: []int32{5}}})
 				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp - 1, EventNotification: &filer_pb.EventNotification{
@@ -1546,7 +1547,7 @@ func TestDeferredFlushOfAFileWithoutAKnownName(t *testing.T) {
 				e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 				e.Attributes.FileSize = 200
 			})
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			wfs.completeAsyncFlush(fh)
 			if records, err := globFailedContent(t, wfs); err != nil || len(records) != c.records {
 				t.Fatalf("recovery records %v, want %d: %v", records, c.records, err)
@@ -1700,7 +1701,7 @@ func TestPeerUnlinkedAliasKeepsPeriodicFlushPublishing(t *testing.T) {
 		e.Chunks = append(e.Chunks, linkHandleChunk(2, 100))
 		e.Attributes.FileSize = 200
 	})
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	if err := wfs.flushFileMetadata(fh); err != nil {
 		t.Fatalf("periodic flush after the peer unlink: %v", err)
 	}
@@ -1883,7 +1884,7 @@ func TestPeerOverwrittenAliasKeepsOpenHandlePublishing(t *testing.T) {
 					e.Chunks = append(e.Chunks, linkHandleChunk(9, 100))
 					e.Attributes.FileSize = 200
 				})
-				fh.dirtyMetadata = true
+				fh.dirtyMetadata.Store(true)
 				chunks = 3
 			}
 			deliverPeerDelete(t, wfs, peerOverwrite(t, fake, "tmp"))
@@ -1988,7 +1989,8 @@ func TestQueuedCloseWhoseNameALookupGaveAway(t *testing.T) {
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		e.Chunks, e.Attributes.FileSize = append(e.Chunks, linkHandleChunk(2, 100)), 200
 	})
-	fh.dirtyMetadata, fh.writebackContentError = true, new(atomic.Bool)
+	fh.dirtyMetadata.Store(true)
+	fh.writebackContentError = new(atomic.Bool)
 	wfs.option.WritebackCache = true
 	wfs.pendingAsyncFlush, wfs.asyncFlushCh = map[uint64]chan struct{}{}, make(chan *asyncFlushItem, 1)
 	if code := wfs.doFlush(context.Background(), fh, 1000, 20, true, 0); code != fuse.OK {

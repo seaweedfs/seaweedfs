@@ -173,7 +173,7 @@ func createDeferredFile(t *testing.T, wfs *WFS, dirInode uint64, name string) *f
 		t.Fatalf("Create %s = %v, want OK", name, st)
 	}
 	fh := wfs.GetHandle(FileHandleId(out.Fh))
-	if fh == nil || !fh.dirtyMetadata {
+	if fh == nil || !fh.dirtyMetadata.Load() {
 		t.Fatalf("Create %s should leave a dirty handle holding a deferred create", name)
 	}
 	return out
@@ -207,7 +207,7 @@ func lookupWhilePublishing(t *testing.T, wfs *WFS, fake *publishRaceFiler, out *
 		release()
 		t.Fatalf("Flush = %v, want OK", st)
 	}
-	if fh := wfs.GetHandle(FileHandleId(out.Fh)); fh == nil || fh.dirtyMetadata {
+	if fh := wfs.GetHandle(FileHandleId(out.Fh)); fh == nil || fh.dirtyMetadata.Load() {
 		release()
 		t.Fatal("the flush should publish the deferred create and leave the handle clean")
 	}
@@ -292,7 +292,7 @@ func TestLookupReportsFileRemovedAfterPublishWhileHandleDirty(t *testing.T) {
 	if n, st := wfs.Write(nil, in, payload); st != fuse.OK || n != uint32(len(payload)) {
 		t.Fatalf("Write = %d %v", n, st)
 	}
-	if fh := wfs.GetHandle(FileHandleId(out.Fh)); fh == nil || !fh.dirtyMetadata {
+	if fh := wfs.GetHandle(FileHandleId(out.Fh)); fh == nil || !fh.dirtyMetadata.Load() {
 		t.Fatal("the write should leave the handle dirty")
 	}
 	release()

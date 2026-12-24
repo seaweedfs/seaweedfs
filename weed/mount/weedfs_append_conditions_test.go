@@ -41,7 +41,7 @@ func TestAppendToDeletedFileIsRefusedNotRecreated(t *testing.T) {
 		if fake.entry() != nil {
 			t.Fatalf("flush %d created the deleted file again: %v", i, fake.entry())
 		}
-		if !fh.dirtyMetadata {
+		if !fh.dirtyMetadata.Load() {
 			t.Fatalf("flush %d gave the bytes up, but nothing was placed", i)
 		}
 	}
@@ -65,7 +65,7 @@ func TestAppendToReplacedFileIsRefused(t *testing.T) {
 	if !sameChunkIds(fake.entry(), before) {
 		t.Fatalf("the replacing file changed: %v, was %v", fake.entry().Chunks, before.Chunks)
 	}
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the bytes were given up, but nothing was placed")
 	}
 }

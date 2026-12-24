@@ -107,7 +107,7 @@ func TestSetAttrOverQuotaStoresShrink(t *testing.T) {
 		for _, writeback := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/writeback=%t", tc.name, writeback), func(t *testing.T) {
 				wfs, fh, fake := overQuotaHandle(t, writeback, attributeAppendEntry(3)) // 768 bytes
-				fh.dirtyMetadata = tc.dirty
+				fh.dirtyMetadata.Store(tc.dirty)
 				fh.dirtyPages.randomWriter.(*ChunkedDirtyPages).hasWrites = tc.written
 				in := &fuse.SetAttrIn{}
 				in.NodeId, in.Valid, in.Size, in.Mode = 42, tc.valid, tc.size, 0100600
@@ -119,8 +119,8 @@ func TestSetAttrOverQuotaStoresShrink(t *testing.T) {
 					t.Fatalf("stored size %d mode %o, want size %d", stored.FileSize, stored.FileMode, tc.stored)
 				}
 				// stored before the reply, and a refused call leaves the handle as it was
-				if got := fh.GetEntry().GetEntry().Attributes.FileSize; got != tc.stored || tc.want == fuse.OK && fh.dirtyMetadata {
-					t.Fatalf("handle size %d, dirty %t", got, fh.dirtyMetadata)
+				if got := fh.GetEntry().GetEntry().Attributes.FileSize; got != tc.stored || tc.want == fuse.OK && fh.dirtyMetadata.Load() {
+					t.Fatalf("handle size %d, dirty %t", got, fh.dirtyMetadata.Load())
 				}
 			})
 		}
@@ -166,7 +166,8 @@ func TestOverQuotaCutFlushStoresOnlyTheCut(t *testing.T) {
 			before.Attributes.FileSize++
 			wfs, fh, fake := overQuotaHandle(t, true, before)
 			fh.SetEntry(proto.Clone(tc.entry).(*filer_pb.Entry))
-			fh.dirtyMetadata, fh.dirtyContent = true, true
+			fh.dirtyMetadata.Store(true)
+			fh.dirtyContent = true
 			cut := &overQuotaCut{writes: fh.pageWrites.Load(), size: filer.FileSize(tc.entry)}
 			tc.change(wfs, fh)
 			start := time.Now()

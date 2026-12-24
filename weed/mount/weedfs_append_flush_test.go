@@ -243,7 +243,8 @@ func writeOwnRecord(t *testing.T, fh *FileHandle) {
 		t.Fatalf("AddPage: %v", err)
 	}
 	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileSize = uint64(offset) + uint64(len(ownRecord)) })
-	fh.dirtyMetadata, fh.dirtyContent = true, true
+	fh.dirtyMetadata.Store(true)
+	fh.dirtyContent = true
 }
 
 // shortFilerRetry has a failed filer call tried once, after a one-second
@@ -283,7 +284,7 @@ func wantFileOfThreeRecords(t *testing.T, fh *FileHandle, fake *appendFiler) {
 	if !sameChunkIds(held, stored) || held.GetAttributes().GetFileSize() != size {
 		t.Fatalf("handle holds %v (size %d), the filer %v", held.GetChunks(), held.GetAttributes().GetFileSize(), stored.Chunks)
 	}
-	if fh.dirtyMetadata {
+	if fh.dirtyMetadata.Load() {
 		t.Fatal("handle still dirty: a later flush would append the record again")
 	}
 }
@@ -378,7 +379,8 @@ func writeRecordAt(t *testing.T, fh *FileHandle, offset int64, rec []byte) {
 			e.Attributes.FileSize = end
 		}
 	})
-	fh.dirtyMetadata, fh.dirtyContent = true, true
+	fh.dirtyMetadata.Store(true)
+	fh.dirtyContent = true
 }
 
 // peerAppendsRecord lets another mount append rec, stored under fid.
@@ -452,7 +454,7 @@ func TestAppendThatCannotBePlacedFailsInsteadOfOverwriting(t *testing.T) {
 	if got := fake.appends.Load(); got != 0 {
 		t.Fatalf("AppendToEntry calls = %d, want 0", got)
 	}
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle gave its bytes up")
 	}
 }
@@ -618,7 +620,7 @@ func TestAppendAlwaysRefusedAsNotWriteOwnerKeepsTheRecord(t *testing.T) {
 	if got := flushAppendHandle(wfs, fh); got == fuse.OK {
 		t.Fatal("fsync = OK, want an error")
 	}
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle gave its bytes up")
 	}
 	fake.notOwnerFor.Store(0)
@@ -716,7 +718,8 @@ func TestUnsettledAppendNeverPublishesBelowStoredEnd(t *testing.T) {
 	if _, err := fh.dirtyPages.AddPage(offset, laterRecord, true, time.Now().UnixNano()); err != nil {
 		t.Fatalf("AddPage: %v", err)
 	}
-	fh.dirtyMetadata, fh.dirtyContent = true, true
+	fh.dirtyMetadata.Store(true)
+	fh.dirtyContent = true
 
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("flush after the unknown outcome = %v, want EIO: the bytes written since are given up", got)
@@ -750,7 +753,8 @@ func TestUnsettledAppendFailsWhileEntryUnreadable(t *testing.T) {
 	if _, err := fh.dirtyPages.AddPage(int64(len(firstRecord)), laterRecord, true, time.Now().UnixNano()); err != nil {
 		t.Fatalf("AddPage: %v", err)
 	}
-	fh.dirtyMetadata, fh.dirtyContent = true, true
+	fh.dirtyMetadata.Store(true)
+	fh.dirtyContent = true
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("flush with the entry unreadable = %v, want EIO", got)
 	}
@@ -1052,8 +1056,8 @@ func TestAppendAcrossARename(t *testing.T) {
 			c.hook(fh, fake, func() { delivered = fake.renameAway(t, wfs) })
 			code := flushAppendHandle(wfs, fh)
 			<-delivered
-			if name := fh.FullPath(); code != c.want || name != "/dir/moved" || fh.dirtyMetadata {
-				t.Fatalf("close: %v, want %v; the handle is at %s, with unstored changes %v", code, c.want, name, fh.dirtyMetadata)
+			if name := fh.FullPath(); code != c.want || name != "/dir/moved" || fh.dirtyMetadata.Load() {
+				t.Fatalf("close: %v, want %v; the handle is at %s, with unstored changes %v", code, c.want, name, fh.dirtyMetadata.Load())
 			}
 			if c.want == fuse.OK {
 				wantFileOfThreeRecords(t, fh, fake)

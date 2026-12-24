@@ -54,7 +54,7 @@ func (wfs *WFS) processAsyncFlushItem(item *asyncFlushItem) {
 // while the actual I/O happens concurrently in the background.
 func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 	glog.V(4).Infof("completeAsyncFlush inode %d fh %d saved=%s/%s dirtyMetadata=%v isRenamed=%v",
-		fh.inode, fh.fh, fh.savedDir, fh.savedName, fh.dirtyMetadata, fh.isRenamed.Load())
+		fh.inode, fh.fh, fh.savedDir, fh.savedName, fh.dirtyMetadata.Load(), fh.isRenamed.Load())
 
 	// Phase 1: Flush dirty pages — seals writable chunks, uploads to volume servers, and waits.
 	// Writeback uploads retry transient errors until they succeed, so a failure here
@@ -63,7 +63,7 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 		glog.Errorf("completeAsyncFlush inode %d: data flush failed: %v", fh.inode, err)
 		(&contentPublication{failure: fh.writebackContentError}).abandon()
 		// Data is lost at this point. Proceed to cleanup to avoid resource leaks and unmount hangs.
-	} else if fh.dirtyMetadata {
+	} else if fh.dirtyMetadata.Load() {
 		// Phase 2: Flush metadata unless the file was explicitly unlinked.
 		//
 		// isDeleted is set by the Unlink handler when it finds a draining

@@ -448,7 +448,7 @@ func markWritten(wfs *WFS, out *fuse.CreateOut, size uint64) {
 	lock := wfs.fhLockTable.AcquireLock("test write", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	fh.UpdateEntry(func(entry *filer_pb.Entry) { entry.Attributes.FileSize = size })
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 }
 
 // A close that publishes new content while a rename of the file is in flight

@@ -45,7 +45,8 @@ func (fh *FileHandle) bufferInlineContent(entry *filer_pb.Entry, tsNs int64) err
 		fh.pageWrites.Add(1)
 	}
 	entry.Content = nil
-	fh.dirtyMetadata, fh.dirtyContent = true, true
+	fh.dirtyMetadata.Store(true)
+	fh.dirtyContent = true
 	return nil
 }
 

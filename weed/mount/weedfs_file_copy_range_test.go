@@ -76,11 +76,11 @@ func TestWholeFileServerCopyCandidate(t *testing.T) {
 		t.Fatalf("expected inode preconditions, got src=%d dst=%d", copyRequest.srcInode, copyRequest.dstInode)
 	}
 
-	srcHandle.dirtyMetadata = true
+	srcHandle.dirtyMetadata.Store(true)
 	if _, ok := wholeFileServerCopyCandidate(srcHandle, dstHandle, in); ok {
 		t.Fatal("dirty source handle should disable whole-file server copy")
 	}
-	srcHandle.dirtyMetadata = false
+	srcHandle.dirtyMetadata.Store(false)
 
 	for _, h := range []*FileHandle{srcHandle, dstHandle} {
 		h.dirtyContent = true
@@ -176,7 +176,7 @@ func TestCopyFileRangeUsesServerSideWholeFileCopy(t *testing.T) {
 	if string(gotEntry.Content) != "hello" {
 		t.Fatalf("destination content = %q, want %q", string(gotEntry.Content), "hello")
 	}
-	if dstHandle.dirtyMetadata {
+	if dstHandle.dirtyMetadata.Load() {
 		t.Fatal("server-side whole-file copy should leave destination handle clean")
 	}
 }
@@ -236,7 +236,7 @@ func TestCopyFileRangeDoesNotFallbackAfterCommittedServerCopyRefreshFailure(t *t
 	if written != 5 {
 		t.Fatalf("CopyFileRange wrote %d bytes, want 5", written)
 	}
-	if dstHandle.dirtyMetadata {
+	if dstHandle.dirtyMetadata.Load() {
 		t.Fatal("committed server-side copy should not fall back to dirty-page copy")
 	}
 
@@ -316,7 +316,7 @@ func TestCopyFileRangeReturnsEIOForAmbiguousServerSideCopy(t *testing.T) {
 	if written != 0 {
 		t.Fatalf("CopyFileRange wrote %d bytes, want 0", written)
 	}
-	if dstHandle.dirtyMetadata {
+	if dstHandle.dirtyMetadata.Load() {
 		t.Fatal("ambiguous server-side copy should not fall back to dirty-page copy")
 	}
 	if dstHandle.GetEntry().GetEntry().GetAttributes().GetFileSize() != 0 {
@@ -451,7 +451,7 @@ func TestStreamingCopyReportsPartlyBufferedCopy(t *testing.T) {
 	if size := dstHandle.GetEntry().GetEntry().GetAttributes().GetFileSize(); size != 1024 {
 		t.Fatalf("destination size = %d, want 1024", size)
 	}
-	if !dstHandle.dirtyContent || !dstHandle.dirtyMetadata {
+	if !dstHandle.dirtyContent || !dstHandle.dirtyMetadata.Load() {
 		t.Fatal("the buffered prefix must leave the destination dirty")
 	}
 }

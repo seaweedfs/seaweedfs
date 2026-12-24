@@ -21,7 +21,7 @@ func TestFlushOpenFilesUploadsBufferedWrites(t *testing.T) {
 	if chunks := cluster.entry("/dir/file").GetChunks(); len(chunks) != 1 {
 		t.Fatalf("stored chunks = %v, want the buffered write uploaded", chunks)
 	}
-	if fh.dirtyMetadata {
+	if fh.dirtyMetadata.Load() {
 		t.Fatal("handle still dirty after the shutdown flush")
 	}
 	wfs.copyBufferPool.New = func() any { return make([]byte, 1024) }
@@ -46,7 +46,7 @@ func TestFlushOpenFilesUploadsBufferedWrites(t *testing.T) {
 			t.Errorf("%s after the shutdown flush = %v, want EIO", name, code)
 		}
 	}
-	if fh.dirtyMetadata {
+	if fh.dirtyMetadata.Load() {
 		t.Fatal("a refused change left the handle dirty")
 	}
 }
