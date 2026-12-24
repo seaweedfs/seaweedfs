@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -51,6 +52,9 @@ func TestCreateMakesADirectoryAnotherFilerDeleted(t *testing.T) {
 				}
 				if made := resp.GetMetadataEvent().GetEventNotification().GetNewEntry(); made.GetName() != "f" {
 					t.Errorf("the answer is the event of %q, want that of the entry", made.GetName())
+				}
+				if resp.GetLogTsNs() <= resp.GetMetadataEvent().GetTsNs() {
+					t.Error("the answer's log position is from before the directory was made")
 				}
 				if !raceTestHas(rows, "/D/run/rank1/f") {
 					t.Error("the entry is not stored")
@@ -100,5 +104,21 @@ func TestScopedCreateDoesNotMakeADeletedDirectoryOutsideItsGrant(t *testing.T) {
 				t.Errorf("/data/proj made = %v, want %v", made, tt.makes)
 			}
 		})
+	}
+}
+
+// Nor does the check of the grant bring it in from a remote mount.
+func TestScopedCreateLeavesARemoteDirectoryOutsideItsGrant(t *testing.T) {
+	server, store, _ := remoteMountServer(t, map[string]*filer_pb.RemoteEntry{
+		"/m/proj/ws": {StorageName: "r1", RemoteSize: 10, RemoteMtime: 1700000000, RemoteETag: `"ws"`},
+	})
+	scope := newFilerGrpcScope(scopeConfig{
+		signingKey: func() security.SigningKey { return security.SigningKey(scopeTestKey) },
+	}, server)
+	if err := scopedCreate(t, server, scope, "/data/m/proj/ws", raceTestCreateRequest("/data/m/proj/ws/x", true)); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if !raceTestHas(store, "/data/m/proj/ws/x") || raceTestHas(store, "/data/m/proj") {
+		t.Errorf("entry stored = %v, want it; /data/m/proj made = %v", raceTestHas(store, "/data/m/proj/ws/x"), raceTestHas(store, "/data/m/proj"))
 	}
 }

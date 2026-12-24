@@ -459,8 +459,11 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 
 	if createErr == nil {
 		resp.MetadataEvent = eventSink.Last()
-		if directoryMissing != nil && directoryMissing() && checkScopeAncestors(ctx, "CreateEntry", string(fullpath)) == nil {
+		// The scope is checked on what the store has: a lookup on a remote mount
+		// would make the directories before the grant is known to cover them.
+		if directoryMissing != nil && directoryMissing() && checkScopeAncestors(filer.WithoutRemoteFetch(ctx), "CreateEntry", string(fullpath)) == nil {
 			fs.ensureParentsAfterCommit(ctx, newEntry, req.IsFromOtherCluster)
+			resp.LogTsNs = fs.filer.LogFenceTsNs() // the answer reflects the directory too
 		}
 		// garbage holds chunks the request's own list covers; when the
 		// create replaced one name of a hard-linked file, the ones the file
