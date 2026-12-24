@@ -127,10 +127,17 @@ func TestP6ALUA_NonActiveStatesRejectDataPath(t *testing.T) {
 				t.Fatalf("WRITE sense=%02x/%02x/%02x want NotReady/04/%02x",
 					write.SenseKey, write.ASC, write.ASCQ, ascq)
 			}
+			if rec.WriteCount() != 1 {
+				t.Fatalf("WRITE reached backend: %d writes, want only the seed", rec.WriteCount())
+			}
 
 			sync := h.HandleCommand(context.Background(), syncCache10CDB(), nil)
 			if sync.Status != iscsi.StatusCheckCondition {
 				t.Fatalf("SYNC status=0x%02x want CheckCondition", sync.Status)
+			}
+			if sync.SenseKey != iscsi.SenseNotReady || sync.ASC != iscsi.ASCNotReady || sync.ASCQ != ascq {
+				t.Fatalf("SYNC sense=%02x/%02x/%02x want NotReady/04/%02x",
+					sync.SenseKey, sync.ASC, sync.ASCQ, ascq)
 			}
 			if rec.SyncCount() != 0 {
 				t.Fatalf("SYNC reached backend %d times", rec.SyncCount())
