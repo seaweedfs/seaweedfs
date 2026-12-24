@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -145,6 +146,57 @@ func TestStreamRenameResponsesStampAboveEarlierEvents(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// positionCheckedStream compares each response, as it is sent, with the last
+// log position handed out while the rename was under way.
+type positionCheckedStream struct {
+	renameTestStream
+	t       *testing.T
+	claimed *int64
+}
+
+func (s *positionCheckedStream) Send(resp *filer_pb.StreamRenameEntryResponse) error {
+	if *s.claimed == 0 || resp.TsNs <= *s.claimed {
+		s.t.Errorf("response (%s -> %s) at %d, not above %d, claimed before its write showed",
+			resp.EventNotification.GetOldEntry().GetName(), resp.EventNotification.GetNewEntry().GetName(), resp.TsNs, *s.claimed)
+	}
+	return s.renameTestStream.Send(resp)
+}
+
+// The log goes on while a rename writes and commits. A listing through another
+// filer claims a position past the stamps the rename drew for its entries and
+// does not have it: its client must not take the responses for the older change.
+func TestStreamRenameResponsesStampAboveClaimsDuringTheRename(t *testing.T) {
+	for _, oldName := range []string{"file", "dir"} {
+		for _, committed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, responses held for a commit %v", oldName, committed), func(t *testing.T) {
+				store := newTxnRenameStore()
+				store.entries["/ckpt/file"] = newFileEntry("/ckpt/file", 101)
+				store.entries["/ckpt/dir"] = newDirectoryEntry("/ckpt/dir", 102)
+				store.entries["/ckpt/dir/x"] = newFileEntry("/ckpt/dir/x", 103)
+				server := &FilerServer{entryLockTable: util.NewLockTable[util.FullPath]()}
+				var claimed int64
+				claim := func() { claimed = server.filer.LogFenceTsNs() }
+				if committed {
+					server.filer = newRenameTestFiler(t, store)
+					store.refuse = func(int) error { claim(); return nil }
+				} else {
+					server.filer = newRenameTestFiler(t, store.renameTestStore)
+					store.afterOp = func(string, util.FullPath) { claim() }
+				}
+				stream := &positionCheckedStream{t: t, claimed: &claimed}
+				if err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+					OldDirectory: "/ckpt", OldName: oldName, NewDirectory: "/ckpt", NewName: "new",
+				}, stream); err != nil {
+					t.Fatalf("StreamRenameEntry: %v", err)
+				}
+				if want := map[string]int{"file": 2, "dir": 4}[oldName]; len(stream.sent) != want {
+					t.Fatalf("%d responses, want %d", len(stream.sent), want)
+				}
+			})
+		}
 	}
 }
 

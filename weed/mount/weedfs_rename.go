@@ -186,9 +186,8 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 		return false
 	}
 	// The destination half of the filer's rename events, at the commit stamp
-	// of the entry it moves, as the filer's own carry it: a write to the
-	// destination that reached this mount since the lookup keeps its newer
-	// version.
+	// of the entry it moves: a write to the destination that reached this
+	// mount since the lookup keeps its newer version.
 	if err := wfs.applyLocalMetadataEvent(ctx, &filer_pb.SubscribeMetadataResponse{
 		Directory: request.NewDirectory,
 		EventNotification: &filer_pb.EventNotification{
