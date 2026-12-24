@@ -191,6 +191,18 @@ func TestLocalLogReadAfterRestartKeepsToOwnFiles(t *testing.T) {
 	if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background(), false)); !equalStrings(got, ownFiles) {
 		t.Errorf("local refs = %v with a followed filer on a host of the same name, want %v", got, ownFiles)
 	}
+
+	// Not followed yet, its files from before the start pass for an earlier
+	// run's. One written to since then cannot be.
+	f.MetaAggregator.peerSharesStore = nil
+	entries := f.Store.(*FilerStoreWrapper).defaultStore.(*stubFilerStore).entries
+	written31 := entries[string(util.NewFullPath(string(peerTestLogDay("2026-10-25").FullPath), "12-31.0000beef"))].GetChunks()[0]
+	written31.ModifiedTsNs = f.startedTsNs + int64(time.Second)
+	want := append([]string{"12-29.0000beef", "12-30.0000beef"}, ownFiles...)
+	sort.Strings(want)
+	if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background(), false)); !equalStrings(got, want) {
+		t.Errorf("local refs = %v with a filer on a host of the same name that wrote since the start, want %v", got, want)
+	}
 }
 
 // TestLocalLogReadKeepsFilesFromBeforeStart: a file from before this process
