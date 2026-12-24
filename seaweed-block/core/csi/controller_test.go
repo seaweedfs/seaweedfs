@@ -745,7 +745,7 @@ func TestControllerCreateVolume_CapacityInWholeBlocks(t *testing.T) {
 		{name: "rounded past limit", required: 4097, limit: 8191, code: codes.OutOfRange},
 		{name: "required past limit", required: 8192, limit: 4096, code: codes.OutOfRange},
 		{name: "limit under one block", limit: 4095, code: codes.OutOfRange},
-		{name: "largest int64", required: math.MaxInt64, code: codes.InvalidArgument},
+		{name: "largest int64", required: math.MaxInt64, code: codes.OutOfRange},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			prov := &stubProvisioner{}

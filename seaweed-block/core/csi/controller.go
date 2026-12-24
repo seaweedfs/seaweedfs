@@ -330,7 +330,7 @@ func capacityFromRange(r *csipb.CapacityRange) (uint64, error) {
 		return 0, status.Errorf(codes.OutOfRange, "no multiple of %d bytes satisfies required_bytes %d and limit_bytes %d", block, required, limit)
 	}
 	if err := geometry.ValidateVolumeSize(rounded); err != nil {
-		return 0, status.Error(codes.InvalidArgument, err.Error())
+		return 0, status.Error(codes.OutOfRange, err.Error())
 	}
 	return rounded, nil
 }
