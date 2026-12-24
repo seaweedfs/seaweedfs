@@ -227,6 +227,50 @@ func TestOpenKeepCache_WriteOpenSkipped(t *testing.T) {
 	}
 }
 
+// A pass over a data set opens every file of it once: the next pass finds the
+// pages of all of them still in the kernel.
+func TestOpenKeepCache_ManyFiles(t *testing.T) {
+	wfs := newTestWFS()
+	entry := &LockedEntry{Entry: &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Mtime: 1000}}}
+	const files = 100_000
+	for pass := 1; pass <= 2; pass++ {
+		kept := 0
+		for inode := uint64(1); inode <= files; inode++ {
+			var out fuse.OpenOut
+			wfs.applyKeepCacheFlag(inode, entry, 0, &out)
+			if out.OpenFlags&fuse.FOPEN_KEEP_CACHE != 0 {
+				kept++
+			}
+		}
+		if want := (pass - 1) * files; kept != want {
+			t.Errorf("pass %d keeps the pages of %d files, want %d", pass, kept, want)
+		}
+	}
+}
+
+// The record of an opened file goes with the inode, which had the pages.
+func TestOpenKeepCache_Forget(t *testing.T) {
+	k := newKernelAttrTest(t)
+	k.store(100, 1000, 0)
+	k.open(syscall.O_RDONLY)
+	k.getAttr()
+	recorded := func() bool {
+		k.wfs.openMtimeMu.Lock()
+		defer k.wfs.openMtimeMu.Unlock()
+		_, found := k.wfs.openMtimeCache[k.inode]
+		return found
+	}
+	k.wfs.inodeToPath.IncrementNlookup(k.inode)
+	k.wfs.Forget(k.inode, 1)
+	if !recorded() || k.open(syscall.O_RDONLY)&fuse.FOPEN_KEEP_CACHE == 0 {
+		t.Fatal("the kernel still knows the inode, and an open drops its pages")
+	}
+	k.wfs.Forget(k.inode, 1)
+	if recorded() {
+		t.Error("the kernel forgot the inode, and the record of its last open stays")
+	}
+}
+
 func TestOpenKeepCache_BoundedEviction(t *testing.T) {
 	// Verify the cache doesn't grow beyond openMtimeCacheMaxSize.
 	wfs := newTestWFS()

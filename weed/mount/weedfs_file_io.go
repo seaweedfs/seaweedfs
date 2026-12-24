@@ -150,7 +150,11 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
  * @param ino the inode number
  * @param fi file information
  */
-const openMtimeCacheMaxSize = 8192
+
+// openMtimeCacheMaxSize bounds openMtimeCache to some 56 MB, which the map
+// keeps once grown. The kernel drops the pages of a file opened again that has
+// no record, so there should be one for every file whose pages it still holds.
+const openMtimeCacheMaxSize = 1 << 20
 
 // applyKeepCacheFlag compares the entry's mtime and the hash of its content
 // against the last-seen ones and sets FOPEN_KEEP_CACHE when unchanged.
@@ -378,10 +382,12 @@ func (wfs *WFS) dropKernelAttr(inode uint64) {
 	}
 }
 
-// forgetKernelAttr drops the record of a node id the kernel forgot.
+// forgetKernelAttr drops the records of a node id the kernel forgot, and with
+// it the attributes and the pages they are about.
 func (wfs *WFS) forgetKernelAttr(inode uint64) {
 	wfs.openMtimeMu.Lock()
 	wfs.dropKernelAttr(inode)
+	delete(wfs.openMtimeCache, inode)
 	wfs.openMtimeMu.Unlock()
 }
 
