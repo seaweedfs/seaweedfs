@@ -117,6 +117,14 @@ func TestAppendWhoseManifestCannotBeReadIsTransient(t *testing.T) {
 	stored, err := store.FindEntry(context.Background(), appendLockTestPath)
 	require.NoError(t, err)
 	require.Len(t, stored.GetChunks(), 1)
+
+	// Chunks without a write time are looked for at top level only.
+	_, err = fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "app.log",
+		Chunks: []*filer_pb.FileChunk{{FileId: needle.NewFileId(3, 2, 0x5eed).String(), Size: 10}}, MustExist: true, ExpectedInode: 5})
+	require.NoError(t, err)
+	stored, err = store.FindEntry(context.Background(), appendLockTestPath)
+	require.NoError(t, err)
+	require.Len(t, stored.GetChunks(), 2)
 }
 
 func TestFilerAdvertisesAppendResend(t *testing.T) {

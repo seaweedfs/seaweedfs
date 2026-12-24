@@ -3,6 +3,8 @@ package filer_pb
 // CapabilityAppendResend is the capability a filer reports when AppendToEntry
 // drops the chunks of an append that are in the entry already. A mount that
 // lost the reply of one may then send it again, and the record lands once.
+// A fold since is searched by the chunks' write time (ModifiedTsNs): chunks
+// without one are looked for at top level only.
 const CapabilityAppendResend = "append-resend"
 
 // FileIdOf returns c's file id without filling it in: c may be shared with a
