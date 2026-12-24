@@ -23,7 +23,15 @@ func TestShellServiceAccountLifecycle(t *testing.T) {
 
 	userName := uniqueName("sauser")
 	execShell(t, weedCmd, master, filer, fmt.Sprintf("s3.user.create -name %s", userName))
-	defer execShell(t, weedCmd, master, filer, fmt.Sprintf("s3.user.delete -name %s", userName))
+	defer func() {
+		// The user can only be deleted once their service accounts are gone.
+		for _, line := range splitLines(execShell(t, weedCmd, master, filer, fmt.Sprintf("s3.serviceaccount.list -user %s", userName))) {
+			if fields := fieldsOf(line); len(fields) >= 2 && fields[1] == userName {
+				execShell(t, weedCmd, master, filer, fmt.Sprintf("s3.serviceaccount.delete -id %s", fields[0]))
+			}
+		}
+		execShell(t, weedCmd, master, filer, fmt.Sprintf("s3.user.delete -name %s", userName))
+	}()
 
 	var saID string
 
