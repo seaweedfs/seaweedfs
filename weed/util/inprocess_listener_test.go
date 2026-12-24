@@ -2,10 +2,13 @@ package util
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -103,7 +106,7 @@ func TestInProcessServerEndsAResponseNobodyReads(t *testing.T) {
 				t.Fatalf("a slow reader that keeps reading was cut off: %v", err)
 			}
 		}
-		time.Sleep(2 * timeout)
+		time.Sleep(3 * timeout)
 		synctest.Wait()
 		select {
 		case err := <-written:
@@ -112,6 +115,140 @@ func TestInProcessServerEndsAResponseNobodyReads(t *testing.T) {
 			}
 		default:
 			t.Fatal("a response nobody reads still waits after the idle timeout")
+		}
+	})
+}
+
+func TestInProcessServerFinishesAResponseItsClientReadsLater(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const address = "127.0.0.1:11"
+		const timeout = time.Second
+		l := NewInProcessListener(address, timeout, nil)
+		defer l.Close()
+		want := make([]byte, 3<<20)
+		for i := range want {
+			want[i] = byte(i % 251)
+		}
+		written := make(chan error, 1)
+		server := &http.Server{Handler: PauseIdleTimeoutWhileHandling(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, err := w.Write(want)
+			written <- err
+		})), ConnContext: ConnContext}
+		go server.Serve(l)
+		defer server.Close()
+
+		c, ok, err := DialInProcess(context.Background(), address, nil)
+		if !ok || err != nil {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+		defer c.Close()
+		if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * timeout)
+		synctest.Wait()
+		select {
+		case err := <-written:
+			if err != nil {
+				t.Fatalf("the response write failed while its client had not read it yet: %v", err)
+			}
+		default:
+			t.Fatal("a response that TCP buffers would hold still waits for its client")
+		}
+		got, err := io.ReadAll(resp.Body)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("read %d bytes, err %v, want the %d bytes written", len(got), err, len(want))
+		}
+	})
+}
+
+func TestInProcessSpilledConnectionDeliversMoreThanItsBuffer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const address = "127.0.0.1:13"
+		const timeout = time.Second
+		l := NewInProcessListener(address, timeout, nil)
+		defer l.Close()
+		want := make([]byte, spillLimit+spillLimit/2+12345)
+		for i := range want {
+			want[i] = byte(i % 251)
+		}
+		written := make(chan error, 1)
+		go func() {
+			c, err := l.Accept()
+			if err != nil {
+				written <- err
+				return
+			}
+			defer c.Close()
+			_, err = c.Write(want)
+			written <- err
+		}()
+		c, ok, err := DialInProcess(context.Background(), address, nil)
+		if !ok || err != nil {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+		defer c.Close()
+		time.Sleep(timeout + timeout/2)
+		synctest.Wait()
+		got := make([]byte, 0, len(want))
+		buf := make([]byte, 100<<10)
+		for len(got) < len(want) {
+			n, err := c.Read(buf)
+			got = append(got, buf[:n]...)
+			if err != nil {
+				break
+			}
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("read %d bytes, want the %d written, in order", len(got), len(want))
+		}
+		if err := <-written; err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	})
+}
+
+func TestInProcessSpilledConnectionKeepsItsReadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const address = "127.0.0.1:12"
+		const timeout = time.Second
+		l := NewInProcessListener(address, timeout, nil)
+		defer l.Close()
+		release := make(chan struct{})
+		defer close(release)
+		go func() {
+			if c, err := l.Accept(); err == nil {
+				_, _ = c.Write([]byte("spilled"))
+				<-release
+				c.Close()
+			}
+		}()
+		c, ok, err := DialInProcess(context.Background(), address, nil)
+		if !ok || err != nil {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+		defer c.Close()
+		time.Sleep(2 * timeout)
+		synctest.Wait()
+		_ = c.SetReadDeadline(time.Now().Add(-time.Second))
+		if _, err := c.Read(make([]byte, 7)); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("read past the deadline: %v, want os.ErrDeadlineExceeded", err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(timeout))
+		got := make([]byte, 7)
+		if _, err := io.ReadFull(c, got); err != nil || string(got) != "spilled" {
+			t.Fatalf("read %q, %v after extending the deadline", got, err)
+		}
+		if _, err := c.Read(got); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("waiting past the deadline: %v, want os.ErrDeadlineExceeded", err)
+		}
+		c.Close()
+		if _, err := c.Read(got); err != io.ErrClosedPipe {
+			t.Fatalf("read after Close: %v, want io.ErrClosedPipe", err)
 		}
 	})
 }

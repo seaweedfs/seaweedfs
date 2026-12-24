@@ -2,7 +2,9 @@ package util
 
 import (
 	"context"
+	"io"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -112,6 +114,8 @@ func DialInProcess(ctx context.Context, address string, from *net.TCPAddr) (conn
 	cc := &inProcessConn{Conn: client, local: source, remote: l.addr}
 	if l.timeout > 0 {
 		sc.idle = &idleWatch{timeout: l.timeout, start: time.Now(), conn: server}
+		sc.idle.spill.pipe = client
+		sc.idle.spill.cond.L = &sc.idle.spill.mu
 		cc.idle = sc.idle
 	}
 	select {
@@ -143,9 +147,7 @@ func (c *inProcessConn) Read(b []byte) (int, error) {
 		return c.Conn.Read(b)
 	}
 	if !c.server {
-		n, err := c.Conn.Read(b)
-		c.idle.touch()
-		return n, err
+		return c.idle.spill.read(b, c.idle.touch)
 	}
 	c.idle.wait(&c.idle.reading, 1)
 	defer c.idle.wait(&c.idle.reading, -1)
@@ -177,9 +179,29 @@ func (c *inProcessConn) resumeIdleTimeout() {
 	c.idle.handling.Add(-1)
 }
 
+func (c *inProcessConn) SetDeadline(t time.Time) error {
+	if c.idle == nil || c.server {
+		return c.Conn.SetDeadline(t)
+	}
+	c.idle.spill.setReadDeadline(t)
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *inProcessConn) SetReadDeadline(t time.Time) error {
+	if c.idle == nil || c.server {
+		return c.Conn.SetReadDeadline(t)
+	}
+	c.idle.spill.setReadDeadline(t)
+	return nil
+}
+
 func (c *inProcessConn) Close() error {
-	if c.idle != nil && c.server {
-		c.idle.stop()
+	if c.idle != nil {
+		if c.server {
+			c.idle.stop()
+		} else {
+			c.idle.spill.close()
+		}
 	}
 	return c.Conn.Close()
 }
@@ -189,6 +211,9 @@ func (c *inProcessConn) Close() error {
 // the rule a Conn keeps with deadlines over TCP, checked by one timer instead
 // of a deadline set for each read and write. While a handler works on a
 // request it has read in full, reading does not count (see pauseIdleTimeout).
+// A write that waits that long first gets the buffer a TCP connection would
+// have had (see spill), and only a write that still waits that long once the
+// buffer is full ends the connection.
 type idleWatch struct {
 	timeout                    time.Duration
 	start                      time.Time
@@ -199,6 +224,7 @@ type idleWatch struct {
 	mu      sync.Mutex
 	timer   *time.Timer
 	stopped bool
+	spill   spill
 }
 
 func (w *idleWatch) touch() {
@@ -230,7 +256,7 @@ func (w *idleWatch) check() {
 		w.timer.Reset(w.timeout - idle)
 		return
 	}
-	if !waiting {
+	if !waiting || (w.writing.Load() > 0 && w.spill.start(w.touch)) {
 		w.timer.Reset(w.timeout)
 		return
 	}
@@ -245,6 +271,152 @@ func (w *idleWatch) stop() {
 	if w.timer != nil {
 		w.timer.Stop()
 	}
+}
+
+// spillLimit is about as much of a response as loopback TCP holds while its
+// client does not read.
+const spillLimit = 4 << 20
+
+// spill reads the client end of a connection for its client once the server
+// end has waited to write for the idle timeout, into a buffer of up to
+// spillLimit, so the server can finish a response that its client reads
+// later, such as a chunk fetched ahead of its turn, as it could over TCP.
+type spill struct {
+	pipe     net.Conn
+	mu       sync.Mutex
+	cond     sync.Cond
+	reading  int // client Reads on the pipe
+	started  bool
+	ring     []byte
+	head, n  int // n bytes buffered from ring[head], wrapping around
+	err      error
+	deadline time.Time
+	timer    *time.Timer
+}
+
+func (s *spill) read(b []byte, touch func()) (int, error) {
+	s.mu.Lock()
+	if !s.started {
+		s.reading++
+		s.mu.Unlock()
+		n, err := s.pipe.Read(b)
+		touch()
+		s.mu.Lock()
+		s.reading--
+		s.mu.Unlock()
+		return n, err
+	}
+	defer s.mu.Unlock()
+	for {
+		if s.err == io.ErrClosedPipe {
+			return 0, s.err
+		}
+		if !s.deadline.IsZero() && !time.Now().Before(s.deadline) {
+			return 0, os.ErrDeadlineExceeded
+		}
+		if s.n > 0 {
+			break
+		}
+		if s.err != nil {
+			return 0, s.err
+		}
+		s.cond.Wait()
+	}
+	k := copy(b, s.ring[s.head:min(s.head+s.n, len(s.ring))])
+	s.head = (s.head + k) % len(s.ring)
+	s.n -= k
+	s.cond.Broadcast()
+	return k, nil
+}
+
+// start begins spilling, unless it has begun already. It reports whether a
+// waiting write may keep waiting: spilling just began, or the client is
+// reading.
+func (s *spill) start(touch func()) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reading > 0 {
+		return true
+	}
+	if s.started || s.err != nil {
+		return false
+	}
+	s.started = true
+	s.ring = make([]byte, spillLimit)
+	_ = s.pipe.SetReadDeadline(time.Time{})
+	s.armDeadline()
+	go s.fill(touch)
+	return true
+}
+
+// fill reads the pipe into the free part of the ring that follows the
+// buffered bytes, which a client Read leaves alone.
+func (s *spill) fill(touch func()) {
+	for {
+		s.mu.Lock()
+		for s.n == len(s.ring) && s.err == nil {
+			s.cond.Wait()
+		}
+		if s.err != nil {
+			s.mu.Unlock()
+			return
+		}
+		if s.n == 0 {
+			s.head = 0
+		}
+		tail, end := (s.head+s.n)%len(s.ring), len(s.ring)
+		if tail < s.head {
+			end = s.head
+		}
+		s.mu.Unlock()
+		k, err := s.pipe.Read(s.ring[tail:end])
+		touch()
+		s.mu.Lock()
+		s.n += k
+		if err != nil && s.err == nil {
+			s.err = err
+		}
+		s.cond.Broadcast()
+		s.mu.Unlock()
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (s *spill) setReadDeadline(t time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deadline = t
+	if !s.started {
+		_ = s.pipe.SetReadDeadline(t)
+		return
+	}
+	s.armDeadline()
+}
+
+func (s *spill) armDeadline() {
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.cond.Broadcast()
+	if !s.deadline.IsZero() {
+		s.timer = time.AfterFunc(time.Until(s.deadline), func() {
+			s.mu.Lock()
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		})
+	}
+}
+
+func (s *spill) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.err = io.ErrClosedPipe
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.cond.Broadcast()
 }
 
 var lookupInProcessIP = net.DefaultResolver.LookupIP
