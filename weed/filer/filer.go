@@ -1259,6 +1259,10 @@ func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, f
 	// A directory is deleted here one row at a time, which would strand whatever is
 	// under it, so a TTL an older build left on one is not acted on.
 	if entry != nil && entry.TtlSec > 0 && !entry.IsDirectory() {
+		if IsReplicaRead(ctx) && listingExpired(entry) {
+			// A replica may lag: decide the delete on the primary's entry.
+			return f.findEntry(WithPrimaryRead(ctx), p)
+		}
 		if entry.IsExpireS3Enabled() {
 			if entry.GetS3ExpireTime().Before(time.Now()) && !entry.IsS3Versioning() {
 				// Its remote delete and event would outlive a refused commit, so a
@@ -1354,15 +1358,18 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 
 	// Delete expired entries after iteration completes to avoid DB connection deadlock
 	if len(expiredEntries) > 0 {
+		// A replica may lag: each delete is decided on the primary's entry.
+		primaryCtx := WithPrimaryRead(ctx)
 		for _, entry := range expiredEntries {
-			if delErr := f.deleteExpiredEntry(ctx, entry.FullPath); delErr != nil {
+			if delErr := f.deleteExpiredEntry(primaryCtx, entry.FullPath); delErr != nil {
 				glog.ErrorfCtx(ctx, "doListDirectoryEntries delete expired %s failed: %v", entry.FullPath, delErr)
 			}
 		}
 
 		// After expiring entries, the directory might be empty.
 		// Attempt to clean it up and any empty parent directories.
-		if !hasValidEntries && p != "/" && startFileName == "" {
+		// A replica page says nothing about the directory being empty.
+		if !hasValidEntries && p != "/" && startFileName == "" && !f.ReadsReplicas(ctx, p+"/") {
 			stopAtPath := util.FullPath(f.DirBucketsPath)
 			f.DeleteEmptyParentDirectories(ctx, p, stopAtPath)
 		}

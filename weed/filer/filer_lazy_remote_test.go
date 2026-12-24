@@ -45,6 +45,7 @@ type stubFilerStore struct {
 	updateErr       error
 	deleteFolderErr error
 	finds           int // FindEntry calls, for tests counting what a write reads
+	replicaFinds    []string
 }
 
 // findCount is how many times the store was read, since the last reset.
@@ -223,10 +224,13 @@ func (s *stubFilerStore) UpdateEntry(_ context.Context, entry *Entry) error {
 	return nil
 }
 
-func (s *stubFilerStore) FindEntry(_ context.Context, p util.FullPath) (*Entry, error) {
+func (s *stubFilerStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.finds++
+	if IsReplicaRead(ctx) {
+		s.replicaFinds = append(s.replicaFinds, string(p))
+	}
 	if s.findErr != nil {
 		return nil, s.findErr
 	}
@@ -702,6 +706,27 @@ func TestMaybeLazyListFromRemote_PersistsParentDirectories(t *testing.T) {
 	evictable := f.ListEvictableRemoteEntries(context.Background(), []util.FullPath{"/buckets/listmount"}, 0)
 	require.Len(t, evictable, 1)
 	assert.Equal(t, util.FullPath("/buckets/listmount/a/b/file.bin"), evictable[0].FullPath)
+}
+
+func TestMaybeLazyListFromRemote_ReadsParentsFromThePrimary(t *testing.T) {
+	stub := &pathStatRemoteClient{objects: map[string]*filer_pb.RemoteEntry{}}
+	stub.listDirFn = func(loc *remote_pb.RemoteStorageLocation, visitFn remote_storage.VisitFunc) error {
+		return visitFn("/", "file.bin", false, &filer_pb.RemoteEntry{RemoteMtime: 1700000000, RemoteSize: 1234})
+	}
+	f, store := newPathStatFiler(t, "stub_lazy_list_parents_primary", stub)
+	f.RemoteStorage.mapDirectoryToRemoteStorage("/buckets/listmount", &remote_pb.RemoteStorageLocation{
+		Name:                   "mystore",
+		Bucket:                 "listmount",
+		Path:                   "/",
+		ListingCacheTtlSeconds: 300,
+	})
+
+	f.maybeLazyListFromRemote(WithReplicaRead(context.Background()), util.FullPath("/buckets/listmount/a/b"))
+
+	require.NotNil(t, store.getEntry("/buckets/listmount/a/b/file.bin"))
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	assert.Equal(t, []string{"/buckets/listmount/a/b"}, store.replicaFinds, "only the listing's staleness check may read a replica")
 }
 
 func TestDeleteEntryMetaAndData_EmptyFolderUnderMountKeepsRemotePrefix(t *testing.T) {

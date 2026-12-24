@@ -925,6 +925,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			// so Replay must keep ordering by it after TsNs is restamped.
 			event.MutationTsNs = peerTsNs
 		}
+		f.notePeerWrites(event)
 		tsNs, err := ma.MetaLogBuffer.AddDataToBufferAndGetTs([]byte(dir), data, event.TsNs)
 		if err != nil {
 			glog.Errorf("failed to add data to log buffer for %s: %v", dir, err)
