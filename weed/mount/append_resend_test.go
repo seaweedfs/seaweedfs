@@ -11,16 +11,20 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
-// resendFiler is appendFiler, dropping the chunks of an append that are in the
-// entry already, as a filer that reports the capability does. The first refuse calls fail before
-// they store anything.
+// resendFiler is appendFiler checking a resend as a filer that reports the
+// capability does, unless old is set: then it is an older filer, which reads
+// only chunks. The first refuse calls fail before they store anything, and the
+// next dropReplies replies are lost after the append is stored.
 type resendFiler struct {
 	*appendFiler
-	refuse  int32
-	refused error
+	refuse      int32
+	refused     error
+	dropReplies int
+	old         bool
 }
 
 func (s *resendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
@@ -28,10 +32,39 @@ func (s *resendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 		s.appends.Add(1)
 		return nil, s.refused
 	}
-	s.mu.Lock()
-	req.Chunks, _ = filer_pb.AppendRunUnlisted(req.Chunks, filer_pb.ListedFileIds(s.stored.GetChunks()))
-	s.mu.Unlock()
-	return s.appendFiler.AppendToEntry(ctx, req)
+	resend := len(req.ResendChunks) > 0 && !s.old
+	req = proto.Clone(req).(*filer_pb.AppendToEntryRequest)
+	if !s.old {
+		s.mu.Lock()
+		stored := s.stored.GetChunks()
+		listed := filer_pb.ListedFileIds(stored)
+		if resend {
+			if filer.HasChunkManifest(stored) {
+				s.mu.Unlock()
+				s.appends.Add(1)
+				return nil, status.Error(codes.Unavailable, "the manifest cannot be read")
+			}
+			missing, rewritten := filer_pb.AppendResendMissing(req.ResendChunks, req.ResendBaseFileIds, listed)
+			if rewritten {
+				s.mu.Unlock()
+				s.appends.Add(1)
+				return nil, status.Error(codes.FailedPrecondition, "changed since the first send")
+			}
+			req.Chunks, req.ResendChunks = missing, nil
+		} else {
+			req.Chunks, _ = filer_pb.AppendRunUnlisted(req.Chunks, listed)
+		}
+		s.mu.Unlock()
+	}
+	resp, err := s.appendFiler.AppendToEntry(ctx, req)
+	if err == nil && s.dropReplies > 0 {
+		s.dropReplies--
+		return nil, status.Error(codes.Unavailable, "connection reset after the request was sent")
+	}
+	if err == nil {
+		resp.ResendChecked = resend
+	}
+	return resp, err
 }
 
 func newResendFlush(t *testing.T) (*WFS, *FileHandle, *resendFiler) {
@@ -48,28 +81,47 @@ func newResendFlush(t *testing.T) (*WFS, *FileHandle, *resendFiler) {
 	return wfs, fh, resend
 }
 
-// The filer stored the append and its reply was lost: the flush succeeds and
-// the record is in the file once.
+// renameStoredChunks rewrites the stored file under new ids, as a peer's merge
+// of a bloated file does.
+func renameStoredChunks(fake *resendFiler) {
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	for i, c := range fake.stored.Chunks {
+		c.FileId = fmt.Sprintf("7,%02x0123abcd", i+1)
+	}
+}
+
+func wantAppends(t *testing.T, fake *resendFiler, want int32) {
+	t.Helper()
+	if got := fake.appends.Load(); got != want {
+		t.Fatalf("AppendToEntry calls = %d, want %d", got, want)
+	}
+}
+
+// The filer stored the append and its reply was lost: the resend finds the
+// record, the flush succeeds, and the record is in the file once.
 func TestAppendWhoseReplyIsLostSucceeds(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
-	fake.dropAppendReply = true
+	fake.dropReplies = 1
 	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
 		t.Fatalf("close = %v, want OK: the record is in the file", got)
 	}
-	if got := fake.appends.Load(); got != 1 {
-		t.Fatalf("AppendToEntry calls = %d, want 1: the lookup shows the record", got)
+	wantAppends(t, fake, 2)
+	if got := fake.lastAppend; len(got.GetChunks()) != 0 || len(got.GetResendChunks()) != 0 {
+		t.Fatalf("the resend added %v to the file", got.GetChunks())
 	}
 	wantFileOfThreeRecords(t, fh, fake.appendFiler)
 }
 
 // The connection broke before the filer stored anything, as when it restarts:
-// the append is sent again.
+// the append is sent again, with the base it was first sent over.
 func TestAppendThatDidNotArriveIsSentAgain(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
 	fake.refuse, fake.refused = 2, status.Error(codes.Unavailable, "connection reset by peer")
 	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
 		t.Fatalf("close = %v, want OK after a resend", got)
 	}
+	wantAppends(t, fake, 3)
 	wantFileOfThreeRecords(t, fh, fake.appendFiler)
 }
 
@@ -77,23 +129,19 @@ func TestAppendThatDidNotArriveIsSentAgain(t *testing.T) {
 // store the record. The flush fails, the handle keeps the record, and its next
 // flush neither loses it nor stores it twice.
 func TestAppendWithoutAnAnswerIsKeptForTheNextFlush(t *testing.T) {
-	shortFilerRetry(t)
 	wfs, fh, fake := newResendFlush(t)
-	fake.dropAppendReply = true
-	fake.failLookups.Store(true)
-	timeout := metadataFlushTimeout
-	metadataFlushTimeout = 2 * time.Second
-	t.Cleanup(func() { metadataFlushTimeout = timeout })
+	fake.dropReplies = appendResendAttempts
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("fsync = %v, want EIO", got)
 	}
 	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle gave the record up")
 	}
-	fake.dropAppendReply = false
-	fake.failLookups.Store(false)
 	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
 		t.Fatalf("the next fsync = %v, want OK", got)
+	}
+	if len(fake.lastAppend.GetChunks()) != 0 {
+		t.Fatalf("the kept record went out as a new append: %v", fake.lastAppend)
 	}
 	wantFileOfThreeRecords(t, fh, fake.appendFiler)
 }
@@ -105,23 +153,35 @@ func TestAppendThatIsRefusedIsNotSentAgain(t *testing.T) {
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("close = %v, want EIO", got)
 	}
-	if got := fake.appends.Load(); got != 1 {
-		t.Fatalf("AppendToEntry calls = %d, want 1", got)
-	}
+	wantAppends(t, fake, 1)
 }
 
-// A filer that does not report the capability would store the record twice: the
-// append is not sent again.
-func TestAppendIsNotSentAgainToAFilerThatWouldStoreItTwice(t *testing.T) {
+// A filer that never reported the capability is not sent a resend.
+func TestAppendIsNotSentAgainToAFilerWithoutTheCapability(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
 	fake.capabilities = []string{filer_pb.CapabilityAppendConditions}
 	fake.refuse, fake.refused = 1, status.Error(codes.Unavailable, "connection reset by peer")
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("close = %v, want EIO", got)
 	}
-	if got := fake.appends.Load(); got != 1 {
-		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	wantAppends(t, fake, 1)
+}
+
+// The filer that takes the resend is an older one, as after a failover or a
+// downgrade since the capability was read: it stores nothing, the reply does
+// not say it checked the resend, and the record is given up, not stored twice.
+func TestAppendResendToAnOlderFilerStoresNothing(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	fake.dropReplies = 1
+	fake.old = true
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("close = %v, want EIO: the outcome cannot be told", got)
 	}
+	wantAppends(t, fake, 2)
+	if fh.dirtyMetadata.Load() {
+		t.Fatal("the handle kept the record, its next flush would send it")
+	}
+	wantFileOfThreeRecords(t, fh, fake.appendFiler)
 }
 
 // An entry read without an inode cannot be told from a file created at the
@@ -135,28 +195,22 @@ func TestAppendToAnEntryWithoutAnInodeIsNotSentAgain(t *testing.T) {
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("close = %v, want EIO", got)
 	}
-	if got := fake.appends.Load(); got != 1 {
-		t.Fatalf("AppendToEntry calls = %d, want 1", got)
-	}
+	wantAppends(t, fake, 1)
 }
 
 // A peer merged the bloated file after the append landed and lost its reply:
-// the record's bytes are in the file under new ids, so it is not sent again.
+// the record's bytes are in the file under new ids, so the filer refuses the
+// resend and the record is given up.
 func TestAppendIsNotSentAgainOverAPeersRewrite(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
-	fake.dropAppendReply = true
-	fake.afterAppend = func() {
-		fake.mu.Lock()
-		defer fake.mu.Unlock()
-		for i, c := range fake.stored.Chunks {
-			c.FileId = fmt.Sprintf("7,%02x0123abcd", i+1)
-		}
-	}
+	fake.dropReplies = 1
+	fake.afterAppend = func() { renameStoredChunks(fake) }
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("close = %v, want EIO: the outcome cannot be told", got)
 	}
-	if got := fake.appends.Load(); got != 1 {
-		t.Fatalf("AppendToEntry calls = %d, want 1: a resend would place the record twice", got)
+	wantAppends(t, fake, 2)
+	if got := len(fake.entry().Chunks); got != 3 {
+		t.Fatalf("stored chunks = %d, want 3: the record was placed twice", got)
 	}
 	if fh.dirtyMetadata.Load() {
 		t.Fatal("the handle kept the record, its next flush would send it")
@@ -164,53 +218,34 @@ func TestAppendIsNotSentAgainOverAPeersRewrite(t *testing.T) {
 	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
 		t.Fatalf("the next close = %v, want OK", got)
 	}
-	if got := fake.appends.Load(); got != 1 {
-		t.Fatalf("AppendToEntry calls = %d, want 1 after the next flush", got)
-	}
+	wantAppends(t, fake, 2)
 }
 
-// The append landed and lost its reply, a peer merged the file, and the entry
-// cannot be read: without a look at it the record is not sent again.
-func TestAppendIsNotSentAgainWithoutALookAtTheEntry(t *testing.T) {
-	shortFilerRetry(t)
+// A record kept by a flush, whose file a peer merged since: the next flush's
+// resend is refused, and the record is not placed twice.
+func TestKeptAppendIsNotSentAgainOverAPeersRewrite(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
-	fake.dropAppendReply = true
-	fake.failLookups.Store(true)
-	fake.afterAppend = func() {
-		fake.mu.Lock()
-		defer fake.mu.Unlock()
-		for i, c := range fake.stored.Chunks {
-			c.FileId = fmt.Sprintf("7,%02x0123abcd", i+1)
-		}
-	}
-	timeout := metadataFlushTimeout
-	metadataFlushTimeout = 2 * time.Second
-	t.Cleanup(func() { metadataFlushTimeout = timeout })
+	fake.dropReplies = appendResendAttempts
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("fsync = %v, want EIO", got)
-	}
-	if got := fake.appends.Load(); got != 1 {
-		t.Fatalf("AppendToEntry calls = %d, want 1: a resend would place the record twice", got)
 	}
 	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle gave the record up")
 	}
-	// The next flush reads the entry, merged since the record was first sent.
-	fake.dropAppendReply = false
-	fake.failLookups.Store(false)
+	renameStoredChunks(fake)
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("the next fsync = %v, want EIO: the outcome cannot be told", got)
 	}
-	if got := fake.appends.Load(); got != 1 {
-		t.Fatalf("AppendToEntry calls = %d, want 1: the kept record was sent over the merge", got)
+	if got := len(fake.entry().Chunks); got != 3 {
+		t.Fatalf("stored chunks = %d, want 3: the record was placed twice", got)
 	}
 }
 
-// The base cannot be told to be in the file, as when a manifest of it cannot
+// The entry cannot be checked for the record, as when a manifest of it cannot
 // be read: the record is kept, not given up.
 func TestAppendIsKeptWhileItsBaseCannotBeChecked(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
-	fake.dropAppendReply = true
+	fake.dropReplies = 1
 	fake.afterAppend = func() {
 		fake.mu.Lock()
 		defer fake.mu.Unlock()
@@ -219,8 +254,8 @@ func TestAppendIsKeptWhileItsBaseCannotBeChecked(t *testing.T) {
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("fsync = %v, want EIO", got)
 	}
-	if got := fake.appends.Load(); got != 1 {
-		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	if got := len(fake.entry().Chunks); got != 1 {
+		t.Fatalf("stored chunks = %d, want the manifest only", got)
 	}
 	if !fh.dirtyMetadata.Load() {
 		t.Fatal("the handle gave the record up")

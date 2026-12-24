@@ -55,8 +55,8 @@ import (
 // Unavailable maps to EAGAIN elsewhere, and a writer that retries on EAGAIN
 // would take the next, empty, flush for its record's). The record may or may
 // not be in the file, and it is not sent again (AppendToEntry has no request
-// id, so with a filer that does not report CapabilityAppendResend a second send
-// after a lost reply places it twice, see append_resend.go): the handle gives
+// id: only a filer that checks resend_chunks places it once, see
+// append_resend.go, and it was refused or not checked): the handle gives
 // its appended bytes up and takes the stored entry. A reader that must tell a
 // record placed twice by a writer's own retry dedupes by the record's own id.
 // No chunk is freed here: a placed record's chunks freed would read as an
