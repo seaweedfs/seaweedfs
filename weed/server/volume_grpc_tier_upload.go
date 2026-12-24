@@ -11,6 +11,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // clampTierConcurrency bounds a per-request transfer concurrency so a direct
@@ -27,6 +29,13 @@ func clampTierConcurrency(n int) int {
 	return n
 }
 
+func (vs *VolumeServer) claimTierMove(vid uint32) (release func(), err error) {
+	if _, loaded := vs.tierMovesInFlight.LoadOrStore(vid, struct{}{}); loaded {
+		return nil, status.Errorf(codes.Unavailable, "volume %d tier move already in progress", vid)
+	}
+	return func() { vs.tierMovesInFlight.Delete(vid) }, nil
+}
+
 // VolumeTierMoveDatToRemote copy dat file to a remote tier
 func (vs *VolumeServer) VolumeTierMoveDatToRemote(req *volume_server_pb.VolumeTierMoveDatToRemoteRequest, stream volume_server_pb.VolumeServer_VolumeTierMoveDatToRemoteServer) error {
 	if err := vs.checkGrpcAdminAuth(stream.Context()); err != nil {
@@ -35,6 +44,11 @@ func (vs *VolumeServer) VolumeTierMoveDatToRemote(req *volume_server_pb.VolumeTi
 	if err := vs.CheckMaintenanceMode(); err != nil {
 		return err
 	}
+	release, err := vs.claimTierMove(req.VolumeId)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	// find existing volume
 	v := vs.store.GetVolume(needle.VolumeId(req.VolumeId))

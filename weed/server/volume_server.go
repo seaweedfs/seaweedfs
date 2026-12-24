@@ -84,6 +84,9 @@ type VolumeServer struct {
 	// stop the handler; this keeps a retry from racing it on the same
 	// volume files.
 	ecDecodesInFlight sync.Map
+	// Volumes with a tier move in flight. A second move would rewrite the
+	// .dat the first one is installing or already serving.
+	tierMovesInFlight sync.Map
 	// A copy claims its volume's guard, so mounts and configures either
 	// register before the copy's registration recheck (and abort it) or see
 	// the claim and refuse. Entries are never removed: a guard handed out

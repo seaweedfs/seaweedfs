@@ -21,6 +21,11 @@ func (vs *VolumeServer) VolumeTierMoveDatFromRemote(req *volume_server_pb.Volume
 	if err := vs.checkGrpcAdminAuth(stream.Context()); err != nil {
 		return err
 	}
+	release, err := vs.claimTierMove(req.VolumeId)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	// find existing volume
 	v := vs.store.GetVolume(needle.VolumeId(req.VolumeId))
@@ -71,7 +76,7 @@ func (vs *VolumeServer) VolumeTierMoveDatFromRemote(req *volume_server_pb.Volume
 	}
 	// copy the data file (DownloadFile opens, fsyncs, and closes the .dat internally)
 	datFileName := v.FileName(".dat")
-	_, err := backendStorage.DownloadFile(datFileName, storageKey, fn, clampTierConcurrency(int(req.Concurrency)))
+	_, err = backendStorage.DownloadFile(datFileName, storageKey, fn, clampTierConcurrency(int(req.Concurrency)))
 	if err != nil {
 		return fmt.Errorf("backend %s copy file %s: %v", storageName, datFileName, err)
 	}
