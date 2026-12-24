@@ -35,7 +35,7 @@ func TestUpdateOversizedStateKeepsOversizedVolumeUnwritable(t *testing.T) {
 	_, vl := setupPickTest(t, layout, 10000)
 
 	// Grow the volume past the limit, as RecordAssign would see it.
-	if !vl.RecordAssign(1, 9000) {
+	if _, full := vl.RecordAssign(1, 9000); !full {
 		t.Fatalf("RecordAssign should report the volume reached capacity")
 	}
 	if w, _ := vl.GetWritableVolumeCount(); w != 0 {
@@ -126,7 +126,7 @@ func TestEnsureCorrectWritablesHonorsRecoveryCooldown(t *testing.T) {
 	_, vl := setupPickTest(t, layout, 10000)
 
 	// Remove the volume for capacity, as RecordAssign would.
-	if !vl.RecordAssign(1, 9000) {
+	if _, full := vl.RecordAssign(1, 9000); !full {
 		t.Fatalf("RecordAssign should report the volume reached capacity")
 	}
 	if w, _ := vl.GetWritableVolumeCount(); w != 0 {
@@ -184,7 +184,7 @@ func TestEnsureCorrectWritablesDoesNotRestoreVolumeStillAtLimit(t *testing.T) {
 	// Remove the volume for capacity, as RecordAssign would. effectiveSize
 	// lands at 13000, past the limit (10000); after the decay against a
 	// reported size of 8000 it stays at 10500, still past the limit.
-	if !vl.RecordAssign(1, 5000) {
+	if _, full := vl.RecordAssign(1, 5000); !full {
 		t.Fatalf("RecordAssign should report the volume reached capacity")
 	}
 	if w, _ := vl.GetWritableVolumeCount(); w != 0 {

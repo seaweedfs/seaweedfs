@@ -1025,7 +1025,11 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 		}
 	}
 	pendingBytes := min(uint64(count)*sizePerFile, uint64(math.MaxInt64))
-	if volumeLayout.RecordAssign(vid, int64(pendingBytes)) {
+	recorded, reachedCapacity := volumeLayout.RecordAssign(vid, int64(pendingBytes))
+	if !recorded {
+		return t.PickForWrite(requestedCount, option, volumeLayout, expectedDataSize)
+	}
+	if reachedCapacity {
 		volumeLayout.AdjustActiveVolumeCountForFull(vid)
 	}
 	// Writes that use up the last uncrowded volume start growth while they
