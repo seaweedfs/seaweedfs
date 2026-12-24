@@ -1102,6 +1102,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		preMemDeliveryLowTsNs := fs.filer.MetaAggregator.PeerLowWatermarkTsNs()
 		// Before the read too: this event is not in the buffer it reads.
 		waitingTsNs := fs.filer.MetaAggregator.FirstWaitingEventTsNs()
+		ringHeadTsNs := aggBuffer.LastTsNs.Load()
 
 		diskReprobeDue := false
 		lastReadTime, isDone, readInMemoryLogErr = fs.filer.MetaAggregator.MetaLogBuffer.LoopProcessLogData(aggReaderName, lastReadTime, req.UntilNs, func() bool {
@@ -1178,6 +1179,11 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 				if !waitHeld("memory", deliveryChan) {
 					return nil
 				}
+				continue
+			}
+			if ringHeadTsNs < req.UntilNs && aggBuffer.LastTsNs.Load() > ringHeadTsNs && ctx.Err() == nil {
+				// An event that waited during the read can have been appended
+				// after the read saw the end, and before the look above.
 				continue
 			}
 			return nil
