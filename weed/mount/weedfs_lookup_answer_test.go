@@ -201,6 +201,21 @@ func TestOpenDoesNotTakeAnOldAnswer(t *testing.T) {
 		k.hear(k.peerWrites(2))
 		k.open(syscall.O_RDONLY, 200, 1)
 	})
+	t.Run("a peer gave access during the open", func(t *testing.T) {
+		k := newLookupAnswerTest(t)
+		k.mode = 0o600
+		k.peerWrites(1)
+		k.lookup()
+		clearSupplementaryGroupCache()
+		groups := lookupSupplementaryGroupIDs
+		t.Cleanup(func() { lookupSupplementaryGroupIDs = groups })
+		lookupSupplementaryGroupIDs = func(uint32) ([]string, error) {
+			k.mode = 0o644
+			k.hear(k.peerWrites(2))
+			return nil, nil
+		}
+		k.open(syscall.O_RDONLY, 200, 1)
+	})
 	t.Run("a peer's change during the open", func(t *testing.T) {
 		k := newLookupAnswerTest(t)
 		k.lookup()

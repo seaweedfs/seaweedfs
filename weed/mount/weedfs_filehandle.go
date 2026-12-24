@@ -105,6 +105,11 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		// open, so the check (and its supplementary-group lookup) is redundant.
 		if !wfs.option.DefaultPermissions && entry != nil && entry.Attributes != nil {
 			if mask := openFlagsToAccessMask(flags); mask != 0 && !hasAccess(uid, gid, entry.Attributes.Uid, entry.Attributes.Gid, entry.Attributes.FileMode, mask) {
+				if prepare != nil {
+					// The answer may have ended during the check: a refusal
+					// goes by what the filer has now.
+					continue
+				}
 				return nil, 0, fuse.EACCES
 			}
 		}
