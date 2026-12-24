@@ -43,6 +43,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		var entry *filer_pb.Entry
 		var entryVersionTsNs entryVersion
 		var heldLinkId []byte
+		var answer *lookupAnswer
 		freshLookup := false
 		existingFh, found := wfs.fhMap.FindFileHandle(inode)
 		if found {
@@ -54,7 +55,14 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			entryVersionTsNs = entryVersion{tsNs: existingFh.entryVersionTsNs.Load(), signature: existingFh.entryVersionSignature.Load()}
 			heldLinkId = existingFh.baseEntry.Load().GetHardLinkId()
 		} else {
-			entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
+			if flags&fuse.O_ANYWRITE == 0 {
+				answer = wfs.lookupAnswers.take(path, inode)
+			}
+			if answer != nil {
+				entry, entryVersionTsNs, status = answer.entry.ToProtoEntry(), answer.version, fuse.OK
+			} else {
+				entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
+			}
 			if status == fuse.ENOENT {
 				// Another client removed this name of a hard-linked file, and
 				// its event has not arrived: the inode goes on with another
@@ -112,6 +120,10 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		fileHandle.RememberPath(path)
 		if !existed {
 			wfs.exportedHandles.AcquireHandle(inode, path)
+		}
+		if answer != nil && !wfs.lookupAnswers.quiet(answer) {
+			wfs.ReleaseHandle(openFh)
+			continue
 		}
 		if existed && freshLookup {
 			// Another opener created the handle while our lookup was in flight;

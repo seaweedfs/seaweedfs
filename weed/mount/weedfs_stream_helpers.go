@@ -20,6 +20,7 @@ import (
 // answer, or with one the attempt's deadline dropped: the filer may have
 // stored the entry all the same. So may a write owner that went away.
 func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest, answerLost *atomic.Bool) (*filer_pb.CreateEntryResponse, error) {
+	defer wfs.lookupAnswers.change(util.NewFullPath(req.Directory, req.Entry.Name))()
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.CreateEntry(ctx, req)
 		if err == nil || !errors.Is(err, ErrStreamTransport) && !writeOwnerDown(err) {
@@ -58,6 +59,7 @@ func writeOwnerDown(err error) bool {
 // streamUpdateEntry routes an UpdateEntryRequest through the streaming mux
 // if available, falling back to a unary gRPC call on transport errors.
 func (wfs *WFS) streamUpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	defer wfs.lookupAnswers.change(util.NewFullPath(req.Directory, req.Entry.Name))()
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.UpdateEntry(ctx, req)
 		if err == nil || !errors.Is(err, ErrStreamTransport) {
@@ -77,6 +79,7 @@ func (wfs *WFS) streamUpdateEntry(ctx context.Context, req *filer_pb.UpdateEntry
 // streamDeleteEntry routes a DeleteEntryRequest through the streaming mux
 // if available, falling back to a unary gRPC call on transport errors.
 func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	defer wfs.lookupAnswers.change(util.NewFullPath(req.Directory, req.Name))()
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.DeleteEntry(ctx, req)
 		if err == nil || !errors.Is(err, ErrStreamTransport) {

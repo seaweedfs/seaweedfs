@@ -66,6 +66,8 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 // refusal keeps that failure in its error: the earlier attempt may have moved
 // the entry the retry finds gone.
 func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, answerLost *atomic.Bool, handle func(*filer_pb.StreamRenameEntryResponse) error) error {
+	defer wfs.lookupAnswers.change(oldPath)()
+	defer wfs.lookupAnswers.change(newPath)()
 	var streamErr error
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		err := wfs.streamMutate.Rename(ctx, request, handle)

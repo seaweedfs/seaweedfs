@@ -42,6 +42,7 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 	// may already have applied the update the caller would be told failed.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metadataFlushTimeout)
 	defer cancel()
+	defer wfs.lookupAnswers.change(path)()
 	dir, name := path.DirAndName()
 	base.Name = name // an open file's entry may have another of its names
 	inode, linkId := base.GetAttributes().GetInode(), base.HardLinkId

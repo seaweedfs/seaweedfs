@@ -458,6 +458,7 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 }
 
 func (wfs *WFS) copyEntryViaFiler(cancel <-chan struct{}, copyRequest wholeFileServerCopyRequest) (*filer_pb.Entry, entryVersion, serverSideWholeFileCopyOutcome, error) {
+	defer wfs.lookupAnswers.change(copyRequest.dstPath)()
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	defer baseCancel()
 
