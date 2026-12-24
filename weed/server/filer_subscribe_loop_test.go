@@ -194,6 +194,7 @@ func newSubscribeHarness(t *testing.T) *subscribeHarness {
 	})
 
 	f := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
+	f.UniqueFilerId = 0xabcd // testFilerIdSuffix
 	store := &leveldb.LevelDBStore{}
 	if err := store.Initialize(testConfig{"test.dir": t.TempDir()}, "test."); err != nil {
 		t.Fatalf("init store: %v", err)
@@ -302,6 +303,11 @@ func (h *subscribeHarness) appendLogFile(filerId string, startTime time.Time, bu
 			FullPath: fullpath,
 			Attr:     filer.Attr{Crtime: time.Now(), Mtime: time.Now(), Mode: 0644},
 		}
+		writer := testPeerAddress
+		if filerId == testFilerIdSuffix {
+			writer = testSelfAddress
+		}
+		entry.Extended = map[string][]byte{filer.ExtLogWriterKey: []byte(writer)}
 	} else if err != nil {
 		h.t.Errorf("find %s: %v", targetFile, err)
 		return

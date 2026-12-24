@@ -1271,7 +1271,7 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 	if upgradeOnRemotePeer == nil {
 		// A delegated SubscribeMetadata keeps reading every filer's log files:
 		// it stands in for the aggregated stream.
-		ctx = filer.WithOwnLogFiles(ctx)
+		ctx = filer.WithOwnLogFiles(ctx, req.ClientId == fs.filer.UniqueFilerId)
 	}
 
 	// use negative client id to differentiate from addClient()/deleteClient() used in SubscribeMetadata()

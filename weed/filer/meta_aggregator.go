@@ -359,6 +359,19 @@ func (ma *MetaAggregator) SharesStore(peer pb.ServerAddress) bool {
 	return ma.peerSharesStore[peer]
 }
 
+// followsWriter reports whether the filer that a log file names as its writer is
+// followed and runs on this filer's store. Its gRPC port may be another one now.
+func (ma *MetaAggregator) followsWriter(writer pb.ServerAddress) bool {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	for peer, shares := range ma.peerSharesStore {
+		if shares && peer.Equals(writer) {
+			return true
+		}
+	}
+	return false
+}
+
 // PeerHasCapability reports whether peer is followed and reported capability,
 // which a filer that predates it does not.
 func (ma *MetaAggregator) PeerHasCapability(peer pb.ServerAddress, capability string) bool {

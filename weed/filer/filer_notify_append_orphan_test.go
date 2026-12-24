@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -82,6 +83,23 @@ func TestCommitAppendedChunkAppendsAfterExistingChunks(t *testing.T) {
 	assert.Equal(t, int64(5), stored.Chunks[1].Offset)
 	assert.False(t, queuedForDeletion(f, "7,0abc"))
 	assert.False(t, queuedForDeletion(f, "7,0abd"))
+}
+
+func TestCommitAppendedChunkNamesTheWriter(t *testing.T) {
+	const host = pb.ServerAddress("10.0.0.1:8888.18888")
+	store := newStubFilerStore()
+	f := NewFiler(pb.ServerDiscovery{}, nil, host, "", "", "", "", 255, nil)
+	f.Store = NewFilerStoreWrapper(store)
+
+	for _, fid := range []string{"7,0abc", "7,0abd"} {
+		require.NoError(t, f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: fid, Size: 5, ModifiedTsNs: time.Now().UnixNano()}, 0))
+		stored, err := store.FindEntry(context.Background(), appendTestLog)
+		require.NoError(t, err)
+		assert.Equal(t, string(host), string(stored.Extended[ExtLogWriterKey]))
+		hostname, err := os.Hostname()
+		require.NoError(t, err)
+		assert.Equal(t, hostname+":8888", string(stored.Extended[ExtLogWriterHostKey]))
+	}
 }
 
 func TestCommitAppendedChunkReleasesChunkWhenTheNewFileWouldExpire(t *testing.T) {
