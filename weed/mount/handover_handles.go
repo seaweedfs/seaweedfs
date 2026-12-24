@@ -327,11 +327,12 @@ func (wfs *WFS) installFileHandles(records []*hpb.FileHandle) {
 // built it at open. It is not yet in the maps, and makes no RPC.
 func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	fh := newFileHandle(wfs, FileHandleId(rec.Fh), rec.Inode, nil)
-	fh.takenOver = true
 	fh.counter = rec.Counter
 	fh.fhs = make(map[FileHandleId]bool, len(rec.Opens))
+	fh.takenOver = make(map[FileHandleId]bool, len(rec.Opens))
 	for _, o := range rec.Opens {
 		fh.fhs[FileHandleId(o.Fh)] = o.Append
+		fh.takenOver[FileHandleId(o.Fh)] = true
 	}
 	fh.savedDir, fh.savedName = rec.SavedDir, rec.SavedName
 	fh.isDeleted, fh.deleteEpoch = rec.IsDeleted, rec.DeleteEpoch

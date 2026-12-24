@@ -110,29 +110,48 @@ func TestSynchronousDirectAppendIsStored(t *testing.T) {
 }
 
 // The kernel syncs a cached write once all of its requests are in, and syncing
-// each one would publish a record it split in pieces. A handle a handover
+// each one would publish a record it split in pieces. An open a handover
 // brought may be direct, as the mount before opened it, so its write is synced.
+// An open of this mount joining that handle is cached and left to the kernel.
 func TestSynchronousAppendWithoutTheOption(t *testing.T) {
-	for _, takenOver := range []bool{false, true} {
+	for _, tc := range []struct {
+		name               string
+		takenOver, ownOpen bool
+	}{
+		{"own open", false, false},
+		{"open a handover brought", true, false},
+		{"own open on a handle a handover brought", true, true},
+	} {
 		wfs, fh, fake := newAppendFlush(t, true)
 		if got := flushAppendHandle(wfs, fh); got != fuse.OK {
-			t.Fatalf("close = %v", got)
+			t.Fatalf("%s: close = %v", tc.name, got)
 		}
-		fh.takenOver = takenOver
+		if tc.takenOver {
+			fh.takenOver = map[FileHandleId]bool{fh.fh: true}
+		}
+		openFh := fh.fh
+		if tc.ownOpen {
+			var joined bool
+			_, openFh, joined, _ = wfs.fhMap.AcquireFileHandle(wfs, fh.inode, appendBaseEntry(), 4000, 0, true)
+			if !joined {
+				t.Fatalf("%s: the open did not join the handle", tc.name)
+			}
+			t.Cleanup(func() { wfs.ReleaseHandle(openFh) })
+		}
 
 		const record = "synced\n"
 		before := len(firstRecord) + len(peerRecord) + len(ownRecord)
-		in := &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: fh.inode}, Fh: uint64(fh.fh), Flags: syscall.O_WRONLY | syscall.O_APPEND | syscall.O_SYNC,
+		in := &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: fh.inode}, Fh: uint64(openFh), Flags: syscall.O_WRONLY | syscall.O_APPEND | syscall.O_SYNC,
 			Offset: uint64(before), Size: uint32(len(record))}
 		if n, code := wfs.Write(nil, in, []byte(record)); code != fuse.OK || int(n) != len(record) {
-			t.Fatalf("write = %d %v", n, code)
+			t.Fatalf("%s: write = %d %v", tc.name, n, code)
 		}
 		want := uint64(before)
-		if takenOver {
+		if tc.takenOver && !tc.ownOpen {
 			want += uint64(len(record))
 		}
 		if got := fake.entry().Attributes.FileSize; got != want {
-			t.Fatalf("taken over %v: stored %d bytes before the reply, want %d", takenOver, got, want)
+			t.Fatalf("%s: stored %d bytes before the reply, want %d", tc.name, got, want)
 		}
 	}
 }

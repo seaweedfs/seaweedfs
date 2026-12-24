@@ -1196,8 +1196,8 @@ func TestHandoverRecordWithoutAppendWordTakesOrdinaryFlush(t *testing.T) {
 	if !fh.nonAppendWrite {
 		t.Fatal("a record without appends_only restored on the append path")
 	}
-	if !fh.takenOver {
-		t.Fatal("a restored handle is not marked as taken over")
+	if !fh.takenOver[7] {
+		t.Fatal("a restored open is not marked as taken over")
 	}
 }
 
