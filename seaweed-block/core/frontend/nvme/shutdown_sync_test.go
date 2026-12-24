@@ -53,3 +53,19 @@ func TestNormalShutdownCompletesOnlyAfterTheBackendSync(t *testing.T) {
 		t.Fatalf("abrupt shutdown: CSTS=0x%x want 0x9 (complete without a Sync)", csts)
 	}
 }
+
+func TestShutdownSyncCompletesOnlyTheShutdownItBeganFor(t *testing.T) {
+	const enabled, normal = 0x00460001, 1 << 14
+	c := newAdminController(1, "nqn.test", "nqn.host", "v1")
+	c.setCC(enabled)
+	_, first := c.setCC(enabled | normal)
+	c.setCC(0)
+	c.setCC(enabled)
+	_, second := c.setCC(enabled | normal)
+	if csts := c.completeShutdown(first); csts != 0x5 {
+		t.Fatalf("Sync of an earlier shutdown: CSTS=0x%x want 0x5 (processing)", csts)
+	}
+	if csts := c.completeShutdown(second); csts != 0x9 {
+		t.Fatalf("Sync of the current shutdown: CSTS=0x%x want 0x9 (complete)", csts)
+	}
+}

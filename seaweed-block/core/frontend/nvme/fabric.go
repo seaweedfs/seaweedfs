@@ -82,9 +82,9 @@ func (s *Session) handlePropertySet(ctx context.Context, req *Request) error {
 			s.enqueueResponse(&response{resp: req.resp})
 			return nil
 		}
-		newCSTS := s.ctrl.setCC(uint32(val))
+		newCSTS, ccWrite := s.ctrl.setCC(uint32(val))
 		if uint32(val)&ccSHNMask == ccSHNNormal && s.syncBeforeShutdown(ctx) {
-			newCSTS = s.ctrl.completeShutdown()
+			newCSTS = s.ctrl.completeShutdown(ccWrite)
 		}
 		if s.logger != nil {
 			s.logger.Printf("nvme: PropertySet(CC)=0x%08x → CSTS=0x%08x (RDY=%d)",

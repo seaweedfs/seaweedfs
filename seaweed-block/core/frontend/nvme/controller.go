@@ -81,6 +81,10 @@ type adminController struct {
 	// until such a read (NVMe 1.3 §5.2).
 	anaTold   anaReport
 	anaMasked bool
+
+	// ccWrites counts CC writes, so a Sync completes only the shutdown it
+	// began for.
+	ccWrites uint64
 }
 
 const (
@@ -177,13 +181,14 @@ func (c *adminController) getCSTS() uint32 {
 // loopback or any reasonable network.
 //
 // Returns the new CSTS for tests that want to assert the
-// derivation.
-func (c *adminController) setCC(newCC uint32) uint32 {
+// derivation, and the count of this CC write for completeShutdown.
+func (c *adminController) setCC(newCC uint32) (uint32, uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	prevEN := c.cc & 0x01
 	newEN := newCC & 0x01
 	c.cc = newCC
+	c.ccWrites++
 
 	// CSTS layout per NVMe 1.3 §3.1.6:
 	//   bit 0  RDY — Ready
@@ -210,15 +215,15 @@ func (c *adminController) setCC(newCC uint32) uint32 {
 	default:
 		c.csts = c.csts&^cstsSHSTMask | cstsSHSTComplete
 	}
-	return c.csts
+	return c.csts, c.ccWrites
 }
 
-// completeShutdown reports a normal shutdown complete if the host still asks
-// for one.
-func (c *adminController) completeShutdown() uint32 {
+// completeShutdown reports a normal shutdown complete if ccWrite is still the
+// last CC write.
+func (c *adminController) completeShutdown(ccWrite uint64) uint32 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.cc&ccSHNMask == ccSHNNormal {
+	if c.ccWrites == ccWrite && c.cc&ccSHNMask == ccSHNNormal {
 		c.csts = c.csts&^cstsSHSTMask | cstsSHSTComplete
 	}
 	return c.csts
