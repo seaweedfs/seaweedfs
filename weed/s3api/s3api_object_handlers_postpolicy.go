@@ -340,6 +340,8 @@ func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) s3err.E
 		switch {
 		case k == "Acl":
 			r.Header.Set(s3_constants.AmzCannedAcl, formValues.Get(k))
+		case strings.HasPrefix(k, "X-Amz-Copy-Source"):
+			// A POST stores the file field and never copies, so policies must not see a copy.
 		case slices.Contains(postObjectHeaders, k), strings.HasPrefix(k, "X-Amz-"):
 			r.Header.Set(k, formValues.Get(k))
 		}

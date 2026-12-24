@@ -199,15 +199,17 @@ func TestPostPolicyBucketHandlerHonorsBucketPolicyDeny(t *testing.T) {
 
 func TestPostPolicyBucketHandlerHonorsTagConditionedDeny(t *testing.T) {
 	s3a := newPostAuthzServer(t)
+	xmlTags := "<Tagging><TagSet><Tag><Key>classification</Key><Value>secret</Value></Tag></TagSet></Tagging>"
 	for _, key := range []string{"reports/q1.txt", "reports/"} {
-		for field, value := range map[string]string{
-			"tagging":       "<Tagging><TagSet><Tag><Key>classification</Key><Value>secret</Value></Tag></TagSet></Tagging>",
-			"x-amz-tagging": "classification=secret",
+		for name, fields := range map[string]map[string]string{
+			"tagging":                 {"tagging": xmlTags},
+			"x-amz-tagging":           {"x-amz-tagging": "classification=secret"},
+			"tagging and copy source": {"tagging": xmlTags, "x-amz-copy-source": postAuthzBucket + "/reports/q1.txt"},
 		} {
 			rec := httptest.NewRecorder()
 			s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key,
-				postAuthzAccessKey, postAuthzSecretKey, map[string]string{field: value}))
-			assert.Equal(t, http.StatusForbidden, rec.Code, "%s with %s, body: %s", key, field, rec.Body.String())
+				postAuthzAccessKey, postAuthzSecretKey, fields))
+			assert.Equal(t, http.StatusForbidden, rec.Code, "%s with %s, body: %s", key, name, rec.Body.String())
 		}
 	}
 }
