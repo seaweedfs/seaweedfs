@@ -800,9 +800,12 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	}, nil, s3err.ErrNone
 }
 
-// resolveMultipartFileMode returns the file mode for a finalized multipart object.
-// It honors the mode resolved at CreateMultipartUpload time (which captures any
-// canned ACL) and falls back to the server's configured DefaultFileMode or 0660.
+// isUploadOnlyKey reports whether an upload entry key stays off the completed object.
+func isUploadOnlyKey(k string) bool {
+	return k == s3_constants.ExtMultipartObjectKey || k == s3_constants.ExtMultipartCommitTarget || k == s3_constants.ExtMultipartFileMode
+}
+
+// resolveMultipartFileMode prefers the mode CreateMultipartUpload resolved, so its canned ACL applies.
 func (s3a *S3ApiServer) resolveMultipartFileMode(pentry *filer_pb.Entry) uint32 {
 	if pentry != nil {
 		if raw := pentry.Extended[s3_constants.ExtMultipartFileMode]; len(raw) > 0 {
@@ -924,7 +927,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				}
 
 				for k, v := range completionState.pentry.Extended {
-					if k != s3_constants.ExtMultipartObjectKey && k != s3_constants.ExtMultipartCommitTarget && k != s3_constants.ExtMultipartFileMode {
+					if !isUploadOnlyKey(k) {
 						versionEntry.Extended[k] = v
 					}
 				}
@@ -1071,7 +1074,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				}
 
 				for k, v := range completionState.pentry.Extended {
-					if k != s3_constants.ExtMultipartObjectKey && k != s3_constants.ExtMultipartCommitTarget && k != s3_constants.ExtMultipartFileMode {
+					if !isUploadOnlyKey(k) {
 						entry.Extended[k] = v
 					}
 				}
@@ -1174,7 +1177,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 
 			for k, v := range completionState.pentry.Extended {
-				if k != s3_constants.ExtMultipartObjectKey && k != s3_constants.ExtMultipartCommitTarget && k != s3_constants.ExtMultipartFileMode {
+				if !isUploadOnlyKey(k) {
 					entry.Extended[k] = v
 				}
 			}
