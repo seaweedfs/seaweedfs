@@ -48,6 +48,10 @@ func (wfs *WFS) appendResending(ctx context.Context, path util.FullPath, base *f
 			return resp, false, err
 		}
 		if attempt == 1 {
+			if base.GetAttributes().GetInode() == 0 {
+				// A file created at the name since cannot be told from this one.
+				return nil, false, err
+			}
 			capCtx, end := commit.begin(ctx)
 			canResend, capErr := wfs.filerHasCapability(capCtx, filer_pb.CapabilityAppendResend)
 			end()

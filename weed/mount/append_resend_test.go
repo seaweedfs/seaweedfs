@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
@@ -113,6 +114,22 @@ func TestAppendThatIsRefusedIsNotSentAgain(t *testing.T) {
 func TestAppendIsNotSentAgainToAFilerThatWouldStoreItTwice(t *testing.T) {
 	wfs, fh, fake := newResendFlush(t)
 	fake.capabilities = []string{filer_pb.CapabilityAppendConditions}
+	fake.refuse, fake.refused = 1, status.Error(codes.Unavailable, "connection reset by peer")
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("close = %v, want EIO", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	}
+}
+
+// An entry read without an inode cannot be told from a file created at the
+// name since, which the resend would extend: it is not sent again.
+func TestAppendToAnEntryWithoutAnInodeIsNotSentAgain(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
+	base.Attributes.Inode = 0
+	fh.setAuthoritativeBase(base)
 	fake.refuse, fake.refused = 1, status.Error(codes.Unavailable, "connection reset by peer")
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("close = %v, want EIO", got)
