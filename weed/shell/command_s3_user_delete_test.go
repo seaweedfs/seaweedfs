@@ -85,6 +85,9 @@ func newUserDeleteTestCommandEnv(t *testing.T, iamServer iam_pb.SeaweedIdentityA
 
 	grpcPort := 46000 + int(userDeleteTestPort.Add(1))
 	pb.RegisterLocalGrpcSocket("127.0.0.1", grpcPort, socketPath)
+	// An earlier test's TCP server can have had this port and left a dead
+	// connection cached for it.
+	pb.InvalidateGrpcConnection(fmt.Sprintf("127.0.0.1:%d", grpcPort))
 
 	return &CommandEnv{
 		option: &ShellOptions{
