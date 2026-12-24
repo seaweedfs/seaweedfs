@@ -216,6 +216,22 @@ func TestOpenDoesNotTakeAnOldAnswer(t *testing.T) {
 		}
 		k.open(syscall.O_RDONLY, 200, 1)
 	})
+	t.Run("a handle another open made meanwhile", func(t *testing.T) {
+		k := newLookupAnswerTest(t)
+		k.lookup()
+		event := k.peerWrites(2)
+		clearSupplementaryGroupCache()
+		groups := lookupSupplementaryGroupIDs
+		t.Cleanup(func() { lookupSupplementaryGroupIDs = groups })
+		var other FileHandleId
+		lookupSupplementaryGroupIDs = func(uint32) ([]string, error) {
+			// from a filer with another signature, whose versions do not compare
+			_, other, _, _ = k.wfs.fhMap.AcquireFileHandle(k.wfs, k.inode, k.fake.stored("f"), event.TsNs, 9)
+			return nil, nil
+		}
+		k.open(syscall.O_RDONLY, 200, 0)
+		k.wfs.ReleaseHandle(other)
+	})
 	t.Run("a peer's change during the open", func(t *testing.T) {
 		k := newLookupAnswerTest(t)
 		k.lookup()
