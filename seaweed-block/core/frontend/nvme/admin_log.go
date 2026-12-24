@@ -6,6 +6,9 @@ const (
 	// 16-byte header, one 32-byte group descriptor, one namespace id.
 	anaLogSize   = 52
 	smartLogSize = 512
+	// One entry, as Identify's ELPE says.
+	errorLogSize        = 64
+	firmwareSlotLogSize = 512
 )
 
 // retainAsyncEvent is RAE, bit 15 of Get Log Page's CDW10: this read does not
@@ -28,6 +31,12 @@ func (s *Session) handleGetLogPage(req *Request) error {
 	lpo := uint64(cmd.D12) | uint64(cmd.D13)<<32
 
 	switch lid {
+	case logPageError:
+		// No errors are recorded: an entry of zeros is an unused one.
+		s.enqueueLogPageResponse(req, make([]byte, errorLogSize), length, lpo)
+		return nil
+	case logPageFirmwareSlot:
+		return s.handleFirmwareSlotLogPage(req, length, lpo)
 	case logPageSMART:
 		return s.handleSMARTLogPage(req, length, lpo)
 	case logPageANA:
@@ -54,6 +63,14 @@ func (s *Session) handleSMARTLogPage(req *Request, length uint32, offset uint64)
 	binary.LittleEndian.PutUint16(buf[1:], 300) // temperature: 300 K
 	buf[3] = 100                                // available spare
 	buf[4] = 10                                 // available spare threshold
+	s.enqueueLogPageResponse(req, buf, length, offset)
+	return nil
+}
+
+func (s *Session) handleFirmwareSlotLogPage(req *Request, length uint32, offset uint64) error {
+	buf := make([]byte, firmwareSlotLogSize)
+	buf[0] = 1                             // AFI: slot 1 is active
+	copyPaddedWithSpace(buf[8:16], "0001") // FRS1: Identify's firmware revision
 	s.enqueueLogPageResponse(req, buf, length, offset)
 	return nil
 }
