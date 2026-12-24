@@ -2693,6 +2693,15 @@ func iamRequiresSelfTarget(action string) bool {
 	return iamSelfTargetActions[action]
 }
 
+func iamRequestNamesTags(values url.Values) bool {
+	for name := range values {
+		if strings.HasPrefix(name, "Tags.member.") {
+			return true
+		}
+	}
+	return false
+}
+
 // iamTargetUserName returns the request's target identity for authorization.
 // Most IAM actions target UserName; CreateServiceAccount targets ParentUser.
 // Both IAM dispatch surfaces (AuthIamManagement and UnifiedPostHandler) use
@@ -2724,6 +2733,12 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	// action it names would run against someone else's.
 	if identity == nil || identity.Name == s3_constants.AccountAnonymousId {
 		return s3err.ErrAccessDenied
+	}
+	// AWS also requires iam:TagUser to create a user with tags.
+	if action == "CreateUser" && iamRequestNamesTags(r.PostForm) {
+		if errCode := iam.AuthorizeIamAction(r, identity, "TagUser", targetUserName); errCode != s3err.ErrNone {
+			return errCode
+		}
 	}
 	// Self-target actions authorize against the target identity's ARN. The
 	// account segment stays empty so existing arn:aws:iam:::* wildcard

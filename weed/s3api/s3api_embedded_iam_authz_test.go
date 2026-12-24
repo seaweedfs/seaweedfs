@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
@@ -330,4 +332,29 @@ func TestAuthorizeIamActionSelfServiceHonorsIAMManagerDeny(t *testing.T) {
 			assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), owner, "ListAccessKeys", ""))
 		})
 	}
+}
+
+func TestAuthorizeIamActionTaggedCreateUserNeedsTagUser(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("CreateUserOnly", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:CreateUser"],"Resource":["*"]}]}`))
+	require.NoError(t, iam.PutPolicy("CreateAndTagUser", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:CreateUser","iam:TagUser"],"Resource":["*"]}]}`))
+	createOnly := &Identity{Name: "creator", PolicyNames: []string{"CreateUserOnly"}}
+	createAndTag := &Identity{Name: "tagger", PolicyNames: []string{"CreateAndTagUser"}}
+	admin := &Identity{Name: "admin", Actions: []Action{s3_constants.ACTION_ADMIN}}
+	createUser := func(tagged bool) *http.Request {
+		form := url.Values{"Action": {"CreateUser"}, "UserName": {"carol"}}
+		if tagged {
+			form.Set("Tags.member.1.Key", "team")
+			form.Set("Tags.member.1.Value", "storage")
+		}
+		r := httptest.NewRequest(http.MethodPost, "http://s3.example.com/", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		require.NoError(t, r.ParseForm())
+		return r
+	}
+
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(createUser(false), createOnly, "CreateUser", "carol"))
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(createUser(true), createOnly, "CreateUser", "carol"))
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(createUser(true), createAndTag, "CreateUser", "carol"))
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(createUser(true), admin, "CreateUser", "carol"))
 }
