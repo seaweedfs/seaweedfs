@@ -149,14 +149,6 @@ func validateOrigin(origin string) error {
 		return fmt.Errorf("origin can contain at most one wildcard")
 	}
 
-	// If there's a wildcard, it should be in a valid position
-	if wildcardCount == 1 {
-		// Must be in the format: http://*.example.com or https://*.example.com
-		if !strings.HasPrefix(origin, "http://") && !strings.HasPrefix(origin, "https://") {
-			return fmt.Errorf("origin with wildcard must start with http:// or https://")
-		}
-	}
-
 	return nil
 }
 
@@ -344,12 +336,8 @@ func matchesOrigin(allowedOrigins []string, origin string) bool {
 	return false
 }
 
-// matchWildcard performs wildcard matching for origins
+// matchWildcard matches an origin against a pattern with a single *
 func matchWildcard(pattern, text string) bool {
-	// Only supports a single *, anywhere after the scheme
-	if !strings.HasPrefix(pattern, "http://") && !strings.HasPrefix(pattern, "https://") {
-		return false
-	}
 	prefix, suffix, found := strings.Cut(pattern, "*")
 	return found && len(text) >= len(prefix)+len(suffix) && strings.HasPrefix(text, prefix) && strings.HasSuffix(text, suffix)
 }

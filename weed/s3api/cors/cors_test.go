@@ -137,9 +137,9 @@ func TestValidateOrigin(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "invalid wildcard origin",
+			name:    "wildcard origin without scheme",
 			origin:  "*.example.com",
-			wantErr: true,
+			wantErr: false,
 		},
 		{
 			name:    "multiple wildcards",
@@ -332,7 +332,31 @@ func TestMatchesOrigin(t *testing.T) {
 			name:           "wildcard without scheme",
 			allowedOrigins: []string{"*.example.com"},
 			origin:         "http://api.example.com",
+			want:           true,
+		},
+		{
+			name:           "wildcard suffix only",
+			allowedOrigins: []string{"*suffix"},
+			origin:         "foo.suffix.get",
 			want:           false,
+		},
+		{
+			name:           "wildcard matches empty middle",
+			allowedOrigins: []string{"start*end"},
+			origin:         "startend",
+			want:           true,
+		},
+		{
+			name:           "wildcard prefix must match from the start",
+			allowedOrigins: []string{"start*end"},
+			origin:         "0start12end",
+			want:           false,
+		},
+		{
+			name:           "trailing wildcard",
+			allowedOrigins: []string{"prefix*"},
+			origin:         "prefix",
+			want:           true,
 		},
 		{
 			name:           "wildcard subdomain no match",
