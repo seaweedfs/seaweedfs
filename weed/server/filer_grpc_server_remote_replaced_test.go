@@ -359,5 +359,15 @@ func TestReadOfAReplacedRemoteObject(t *testing.T) {
 		recorder := get(fs)
 		require.Equal(t, http.StatusOK, recorder.Code)
 		require.Equal(t, "9876543210", recorder.Body.String())
+		require.Empty(t, recorder.Header().Get("ETag"), "the entry's ETag does not name these bytes")
+
+		fs, _, _ = newReplacedObjectServer(t, &replaceableObject{content: "9876543210", version: 2}, volume)
+		recorder = httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodGet, "/buckets/b/obj.bin", nil)
+		request.Header.Set("Range", "bytes=0-9,0-9")
+		fs.GetOrHeadHandler(recorder, request)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		require.Equal(t, "9876543210", recorder.Body.String())
+		require.Empty(t, recorder.Header().Get("ETag"))
 	})
 }

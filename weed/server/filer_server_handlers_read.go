@@ -284,6 +284,9 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 						etag = "" // without a fill nothing has the entry follow a replaced object
 					}
 					if streamFn, remoteErr := fs.streamFromRemote(ctx, readDir, readName, etag, offset, size); remoteErr == nil {
+						if etag == "" {
+							w.Header().Del("ETag")
+						}
 						return streamFn, nil
 					} else {
 						glog.WarningfCtx(ctx, "stream %s from remote: %v", entry.FullPath, remoteErr)
