@@ -2082,3 +2082,53 @@ func (s *interruptedSink) AddEntryPlus(entry fuse.DirEntry) *fuse.EntryOut {
 	s.onAdd(entry.Name)
 	return s.benchSink.AddEntryPlus(entry)
 }
+
+// The event of a peer's rename comes when the old name has another directory
+// already. A program that works in that one has nothing but its inode, and
+// creates its files where the inode leads.
+func TestLateRenameLeavesTheNextDirectoryAtTheName(t *testing.T) {
+	const earlier, next = 41, 71
+	out, old := util.FullPath("/dir/out"), util.FullPath("/dir/old")
+	for name, tc := range map[string]struct {
+		lookups []uint64 // the numbers the directories at the name are stored with, in turn
+		listed  bool     // the kernel has it from a listing
+		renamed uint64
+		moves   bool
+	}{
+		"another directory":                      {[]uint64{next}, false, earlier, false},
+		"another one, listed":                    {[]uint64{next}, true, earlier, false},
+		"another one, under the earlier inode":   {[]uint64{earlier, next}, false, earlier, false},
+		"the directory itself":                   {[]uint64{next}, false, next, true},
+		"itself, under the earlier inode":        {[]uint64{earlier, next}, false, next, true},
+		"itself, its number in use elsewhere":    {[]uint64{1}, false, 1, true},
+		"itself, listed, its number in use":      {[]uint64{1}, true, 1, true},
+		"no number known here":                   {[]uint64{0}, false, earlier, true},
+		"an event that does not tell the number": {[]uint64{next}, false, 0, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, true)
+			dropped := recordKernelDrops(t, wfs)
+			var inode uint64
+			for _, number := range tc.lookups {
+				if tc.listed {
+					inode = wfs.inodeToPath.LookupListed(out, 1, true, false, number)
+				} else {
+					inode = wfs.inodeToPath.Lookup(out, 1, true, false, number, true)
+				}
+			}
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, RenamedTo: old, WasDirectory: true, Inode: tc.renamed, TsNs: 1000})
+
+			want := out
+			if tc.moves {
+				want = old
+			}
+			if got, _ := wfs.inodeToPath.GetPath(inode); got != want {
+				t.Errorf("the inode leads to %s, want %s", got, want)
+			}
+			if names := dropped(); !tc.moves && len(names) > 0 {
+				t.Errorf("the kernel is told to drop %v, where a program can be working", names)
+			}
+		})
+	}
+}

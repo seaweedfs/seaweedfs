@@ -1332,6 +1332,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if listener != nil {
 		listener(invalidation)
 	}
+	laterDirectory := wfs.laterDirectoryAt(invalidation)
 	// Noted before the names move, so that no request finds them moved and
 	// nothing noted.
 	losing := wfs.losingName(invalidation)
@@ -1355,7 +1356,9 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 			wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
 		}
 	}
-	if !handled && invalidation.RenamedTo != "" {
+	if laterDirectory {
+		// It stays: a program working in it goes by its inode alone.
+	} else if !handled && invalidation.RenamedTo != "" {
 		// Only the file this mount's own rename moved: a later file at the old
 		// name stays. A peer's rename names a file by a number another file
 		// here may hold, so it moves the source as before.
@@ -1399,7 +1402,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		wfs.inodeToPath.KeepName(invalidation.Path)
 	}
 	// The kernel holds a lookup of an inode without a handle as well.
-	detached = detached || len(losing) > 0 && invalidation.RenamedTo != ""
+	detached = detached || len(losing) > 0 && invalidation.RenamedTo != "" && !laterDirectory
 	// A rename over an existing file destroys it, so its handle must not flush
 	// the old content back over what took the name. Marked from here, holding
 	// no other handle's lock.
@@ -1972,6 +1975,12 @@ func (wfs *WFS) laterFileAt(event meta_cache.EntryInvalidation) bool {
 	}
 	inode, found := wfs.inodeToPath.GetInode(event.Path)
 	return found && inode == entry.Inode
+}
+
+// laterDirectoryAt is laterFileAt for a directory. The number each is stored
+// with tells them apart whether or not the listing is cached.
+func (wfs *WFS) laterDirectoryAt(event meta_cache.EntryInvalidation) bool {
+	return event.WasDirectory && wfs.inodeToPath.HoldsAnotherDirectory(event.Path, event.Inode)
 }
 
 // nameOpenHardLink gives a hard-linked file that is open here the name a peer's

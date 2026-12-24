@@ -79,7 +79,11 @@ type InodeEntry struct {
 }
 
 type dirState struct {
-	path               util.FullPath
+	path util.FullPath
+	// fileInode is the number the directory is stored with, zero if unknown.
+	// Its inode here can be another: that stays when a new directory takes the
+	// name, and a number in use here is not given twice.
+	fileInode          uint64
 	isChildrenCached   bool
 	readDirDirect      bool
 	cachedExpiresTime  time.Time
@@ -272,7 +276,11 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 		// not: another file has the name now.
 		i.removeAlias(inode, path)
 	}
-	return i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup)
+	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup)
+	if d := i.dirStates[inode]; d != nil && isLookup {
+		d.fileInode = possibleInode
+	}
+	return inode
 }
 
 // LookupListed takes the lookup reference of a listed entry. A listing hands
@@ -322,7 +330,7 @@ func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory boo
 			nlookup: nlookup,
 		}
 		if isDirectory {
-			i.setDirState(inode, &dirState{path: path})
+			i.setDirState(inode, &dirState{path: path, fileInode: possibleInode})
 		}
 		if i.forgotten != nil {
 			i.forgotten.Remove(inode)
@@ -463,6 +471,15 @@ func (i *InodeToPath) dropDirPath(inode uint64) {
 
 func (i *InodeToPath) dirStateOf(fullpath util.FullPath) *dirState {
 	return i.dirPaths[fullpath]
+}
+
+// HoldsAnotherDirectory reports whether the directory at path is known not to
+// be the one stored with the number fileInode.
+func (i *InodeToPath) HoldsAnotherDirectory(path util.FullPath, fileInode uint64) bool {
+	i.RLock()
+	defer i.RUnlock()
+	d := i.dirStateOf(path)
+	return d != nil && d.fileInode != 0 && fileInode != 0 && d.fileInode != fileInode
 }
 
 func (i *InodeToPath) HasPath(path util.FullPath) bool {
