@@ -471,7 +471,13 @@ type ListEntriesRequest struct {
 	// Leave the chunk list out of every entry in the response. The attributes
 	// still carry the file size, so a listing that only reads attributes can
 	// ask for this and skip the largest part of the payload.
-	OmitChunks    bool `protobuf:"varint,7,opt,name=omit_chunks,json=omitChunks,proto3" json:"omit_chunks,omitempty"`
+	OmitChunks bool `protobuf:"varint,7,opt,name=omit_chunks,json=omitChunks,proto3" json:"omit_chunks,omitempty"`
+	// For a listing that takes a file's size and ETag from its chunks and
+	// nothing else, as S3's does: leave the chunks out, with the size in the
+	// attributes and, if the file stores no ETag or MD5, the ETag the chunks
+	// give under the extended attribute Seaweed-X-Amz-ETag. Directories and
+	// files with a remote entry keep their chunks.
+	ChunksAsEtag  bool `protobuf:"varint,8,opt,name=chunks_as_etag,json=chunksAsEtag,proto3" json:"chunks_as_etag,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -555,6 +561,13 @@ func (x *ListEntriesRequest) GetOmitChunks() bool {
 	return false
 }
 
+func (x *ListEntriesRequest) GetChunksAsEtag() bool {
+	if x != nil {
+		return x.ChunksAsEtag
+	}
+	return false
+}
+
 type ListEntriesResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Entry         *Entry                 `protobuf:"bytes,1,opt,name=entry,proto3" json:"entry,omitempty"`
@@ -613,8 +626,10 @@ type ListEntriesRecursiveRequest struct {
 	// a path prefix below the directory, which may hold "/"
 	Prefix string `protobuf:"bytes,2,opt,name=prefix,proto3" json:"prefix,omitempty"`
 	// a full path; the entries after it are listed
-	StartFrom     string `protobuf:"bytes,3,opt,name=start_from,json=startFrom,proto3" json:"start_from,omitempty"`
-	Limit         uint32 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	StartFrom string `protobuf:"bytes,3,opt,name=start_from,json=startFrom,proto3" json:"start_from,omitempty"`
+	Limit     uint32 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	// as in ListEntriesRequest
+	ChunksAsEtag  bool `protobuf:"varint,5,opt,name=chunks_as_etag,json=chunksAsEtag,proto3" json:"chunks_as_etag,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -675,6 +690,13 @@ func (x *ListEntriesRecursiveRequest) GetLimit() uint32 {
 		return x.Limit
 	}
 	return 0
+}
+
+func (x *ListEntriesRecursiveRequest) GetChunksAsEtag() bool {
+	if x != nil {
+		return x.ChunksAsEtag
+	}
+	return false
 }
 
 type ListEntriesRecursiveResponse struct {
@@ -7852,7 +7874,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x1cLookupDirectoryEntryResponse\x12%\n" +
 	"\x05entry\x18\x01 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x12\x1a\n" +
 	"\tlog_ts_ns\x18\x02 \x01(\x03R\alogTsNs\x12#\n" +
-	"\rlog_signature\x18\x03 \x01(\x05R\flogSignature\"\x85\x02\n" +
+	"\rlog_signature\x18\x03 \x01(\x05R\flogSignature\"\xab\x02\n" +
 	"\x12ListEntriesRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x16\n" +
 	"\x06prefix\x18\x02 \x01(\tR\x06prefix\x12,\n" +
@@ -7861,16 +7883,18 @@ const file_filer_proto_rawDesc = "" +
 	"\x05limit\x18\x05 \x01(\rR\x05limit\x12$\n" +
 	"\x0esnapshot_ts_ns\x18\x06 \x01(\x03R\fsnapshotTsNs\x12\x1f\n" +
 	"\vomit_chunks\x18\a \x01(\bR\n" +
-	"omitChunks\"b\n" +
+	"omitChunks\x12$\n" +
+	"\x0echunks_as_etag\x18\b \x01(\bR\fchunksAsEtag\"b\n" +
 	"\x13ListEntriesResponse\x12%\n" +
 	"\x05entry\x18\x01 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x12$\n" +
-	"\x0esnapshot_ts_ns\x18\x02 \x01(\x03R\fsnapshotTsNs\"\x88\x01\n" +
+	"\x0esnapshot_ts_ns\x18\x02 \x01(\x03R\fsnapshotTsNs\"\xae\x01\n" +
 	"\x1bListEntriesRecursiveRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x16\n" +
 	"\x06prefix\x18\x02 \x01(\tR\x06prefix\x12\x1d\n" +
 	"\n" +
 	"start_from\x18\x03 \x01(\tR\tstartFrom\x12\x14\n" +
-	"\x05limit\x18\x04 \x01(\rR\x05limit\"c\n" +
+	"\x05limit\x18\x04 \x01(\rR\x05limit\x12$\n" +
+	"\x0echunks_as_etag\x18\x05 \x01(\bR\fchunksAsEtag\"c\n" +
 	"\x1cListEntriesRecursiveResponse\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12%\n" +
 	"\x05entry\x18\x02 \x01(\v2\x0f.filer_pb.EntryR\x05entry\"\xa1\x02\n" +

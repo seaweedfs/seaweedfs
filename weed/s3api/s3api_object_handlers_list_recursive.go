@@ -89,7 +89,7 @@ func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer
 	for !page.done() {
 		listCtx, cancel := context.WithCancel(ctx)
 		stream, listErr := client.ListEntriesRecursive(listCtx, &filer_pb.ListEntriesRecursiveRequest{
-			Directory: bucketDir, Prefix: prefix, StartFrom: startFrom, Limit: recursiveListWindow,
+			Directory: bucketDir, Prefix: prefix, StartFrom: startFrom, Limit: recursiveListWindow, ChunksAsEtag: true,
 		})
 		received, inUploads := 0, false
 		for listErr == nil && !page.done() {
