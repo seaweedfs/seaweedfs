@@ -148,6 +148,8 @@ func TestValidateLifecycleRules(t *testing.T) {
 		{"days and date", enabled(`<Expiration><Days>1</Days><Date>2030-01-01T00:00:00Z</Date></Expiration>`), s3err.ErrMalformedXML},
 		{"zero noncurrent days", enabled(`<NoncurrentVersionExpiration><NoncurrentDays>0</NoncurrentDays></NoncurrentVersionExpiration>`), s3err.ErrInvalidArgument},
 		{"noncurrent versions to keep", enabled(`<NoncurrentVersionExpiration><NewerNoncurrentVersions>1</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), s3err.ErrNone},
+		{"most noncurrent versions to keep", enabled(`<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays><NewerNoncurrentVersions>100</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), s3err.ErrNone},
+		{"too many noncurrent versions to keep", enabled(`<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays><NewerNoncurrentVersions>101</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), s3err.ErrInvalidArgument},
 		{"negative noncurrent versions to keep", enabled(`<NoncurrentVersionExpiration><NewerNoncurrentVersions>-1</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), s3err.ErrInvalidArgument},
 		{"zero days after initiation", enabled(`<AbortIncompleteMultipartUpload><DaysAfterInitiation>0</DaysAfterInitiation></AbortIncompleteMultipartUpload>`), s3err.ErrInvalidArgument},
 	} {

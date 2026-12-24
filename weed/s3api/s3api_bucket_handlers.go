@@ -1386,7 +1386,7 @@ func validateLifecycleRules(rules []lifecycle_xml.Rule) s3err.ErrorCode {
 			return s3err.ErrInvalidArgument
 		}
 		days, versions := noncurrent.NoncurrentDays, noncurrent.NewerNoncurrentVersions
-		if noncurrent.Set() && (days < 0 || versions < 0 || days == 0 && versions == 0) {
+		if noncurrent.Set() && (days < 0 || versions < 0 || versions > 100 || days == 0 && versions == 0) {
 			return s3err.ErrInvalidArgument
 		}
 		if abort.Set() && abort.DaysAfterInitiation <= 0 {
