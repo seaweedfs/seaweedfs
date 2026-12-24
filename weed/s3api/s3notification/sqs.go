@@ -59,10 +59,13 @@ func (s *sqsDestination) Send(ctx context.Context, records []*schema_pb.RecordVa
 		if err != nil {
 			return fmt.Errorf("send to sqs queue %s: %w", s.target.SqsQueueName, err)
 		}
-		if len(out.Failed) > 0 {
-			refused := out.Failed[0]
-			return fmt.Errorf("sqs queue %s refused %d of %d messages, the first with %s: %s", s.target.SqsQueueName,
-				len(out.Failed), len(batch), aws.StringValue(refused.Code), aws.StringValue(refused.Message))
+		if len(out.Successful) != len(batch) {
+			err := fmt.Errorf("sqs queue %s took %d of %d messages", s.target.SqsQueueName, len(out.Successful), len(batch))
+			if len(out.Failed) > 0 {
+				refused := out.Failed[0]
+				err = fmt.Errorf("%w, the first refused with %s: %s", err, aws.StringValue(refused.Code), aws.StringValue(refused.Message))
+			}
+			return err
 		}
 	}
 	return nil

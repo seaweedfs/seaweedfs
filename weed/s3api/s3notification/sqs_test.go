@@ -23,6 +23,7 @@ type sqsServer struct {
 	mu      sync.Mutex
 	missing bool   // the queue is not created yet
 	refuse  string // the body of a message to refuse holds this
+	empty   bool   // answer {} to every batch
 	lookups int
 	batches [][]string
 }
@@ -52,6 +53,10 @@ func newSqsServer(t *testing.T) *sqsServer {
 		case "AmazonSQS.SendMessageBatch":
 			if in.QueueUrl != s.URL+"/1/events" || len(in.Entries) > 10 {
 				t.Errorf("batch of %d messages for %s", len(in.Entries), in.QueueUrl)
+			}
+			if s.empty {
+				fmt.Fprint(w, `{}`)
+				return
 			}
 			var batch, taken, refused []string
 			for _, e := range in.Entries {
@@ -135,12 +140,19 @@ func TestSqsReportsUnrenderableRecordsAndSendsNothing(t *testing.T) {
 }
 
 // SQS answers 200 to a batch it took in part.
-func TestSqsReturnsRefusedMessages(t *testing.T) {
+func TestSqsReturnsMessagesNotTaken(t *testing.T) {
 	server := newSqsServer(t)
+	dest := server.destination(t)
+	records := []*schema_pb.RecordValue{namedRecord("a"), namedRecord("b")}
 	server.refuse = `"key":"b"`
-	err := server.destination(t).Send(context.Background(), []*schema_pb.RecordValue{namedRecord("a"), namedRecord("b")})
-	if err == nil || !strings.Contains(err.Error(), "refused 1 of 2 messages, the first with InternalError: try again") {
+	err := dest.Send(context.Background(), records)
+	if err == nil || !strings.Contains(err.Error(), "took 1 of 2 messages, the first refused with InternalError: try again") {
 		t.Fatalf("Send = %v, want the refusal", err)
+	}
+	server.empty = true
+	err = dest.Send(context.Background(), records)
+	if err == nil || !strings.Contains(err.Error(), "took 0 of 2 messages") {
+		t.Fatalf("Send = %v, want no message taken", err)
 	}
 }
 
