@@ -79,13 +79,20 @@ func newPostAuthzServer(t *testing.T) *S3ApiServer {
 			"Action": ["s3:PutObject"],
 			"Resource": ["arn:aws:s3:::%s/denied/*"]
 		}, {
+			"Sid": "DenySecretTag",
+			"Effect": "Deny",
+			"Principal": "*",
+			"Action": ["s3:PutObject"],
+			"Resource": ["arn:aws:s3:::%s/*"],
+			"Condition": {"StringEquals": {"s3:RequestObjectTag/classification": "secret"}}
+		}, {
 			"Sid": "DenyAclWriterAclPrefix",
 			"Effect": "Deny",
 			"Principal": {"AWS": "%s"},
 			"Action": ["s3:PutObjectAcl"],
 			"Resource": ["arn:aws:s3:::%s/acl-denied/*"]
 		}]
-	}`, postAuthzPrincipal, postAuthzBucket, postAclPrincipal, postAuthzBucket))
+	}`, postAuthzPrincipal, postAuthzBucket, postAuthzBucket, postAclPrincipal, postAuthzBucket))
 	require.NoError(t, err)
 	iam.policyEngine = policyEngine
 
@@ -188,6 +195,21 @@ func TestPostPolicyBucketHandlerHonorsBucketPolicyDeny(t *testing.T) {
 		"POST Object into a bucket-policy-denied key must be rejected, body: %s", rec.Body.String())
 	assert.Contains(t, rec.Body.String(), "AccessDenied",
 		"response should identify AccessDenied, body: %s", rec.Body.String())
+}
+
+func TestPostPolicyBucketHandlerHonorsTagConditionedDeny(t *testing.T) {
+	s3a := newPostAuthzServer(t)
+	for _, key := range []string{"reports/q1.txt", "reports/"} {
+		for field, value := range map[string]string{
+			"tagging":       "<Tagging><TagSet><Tag><Key>classification</Key><Value>secret</Value></Tag></TagSet></Tagging>",
+			"x-amz-tagging": "classification=secret",
+		} {
+			rec := httptest.NewRecorder()
+			s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, key,
+				postAuthzAccessKey, postAuthzSecretKey, map[string]string{field: value}))
+			assert.Equal(t, http.StatusForbidden, rec.Code, "%s with %s, body: %s", key, field, rec.Body.String())
+		}
+	}
 }
 
 // TestAuthorizeObjectWrite covers the write-authorization decision the POST
