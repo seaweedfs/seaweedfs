@@ -62,24 +62,23 @@ func (vs *VolumeServer) enterUploadIntake(ctx context.Context, r *http.Request, 
 	if r.FormValue("type") != "replicate" && (v.ReplicaPlacement == nil || v.ReplicaPlacement.HasReplication()) {
 		return nil
 	}
-	in := vs.lookUpUploadIntake(vid)
+	in := vs.lookUpUploadIntake(vid, vs.store.HasVolume)
 	defer in.entering.Add(-1)
 	return in.enter(ctx, uploadIntakeMaxWait)
 }
 
 // lookUpUploadIntake counts the caller as entering the volume's intake, so a
 // prune does not drop it before the caller is let in. As a volume gets its
-// first gated upload, the idle intakes of volumes this server no longer holds
-// are dropped, so the intakes stay as many as the volumes held.
-func (vs *VolumeServer) lookUpUploadIntake(vid needle.VolumeId) *uploadIntake {
+// first gated upload, the idle intakes of volumes held reports gone are
+// dropped, so the intakes stay as many as the volumes held. held is asked
+// without uploadIntakesLock: a volume being closed or deleted holds its disk.
+func (vs *VolumeServer) lookUpUploadIntake(vid needle.VolumeId, held func(needle.VolumeId) bool) *uploadIntake {
 	vs.uploadIntakesLock.Lock()
-	defer vs.uploadIntakesLock.Unlock()
 	in, ok := vs.uploadIntakes[vid]
+	var others []needle.VolumeId
 	if !ok {
-		for v, other := range vs.uploadIntakes {
-			if !vs.store.HasVolume(v) && other.idle() {
-				delete(vs.uploadIntakes, v)
-			}
+		for v := range vs.uploadIntakes {
+			others = append(others, v)
 		}
 		if vs.uploadIntakes == nil {
 			vs.uploadIntakes = make(map[needle.VolumeId]*uploadIntake)
@@ -88,6 +87,23 @@ func (vs *VolumeServer) lookUpUploadIntake(vid needle.VolumeId) *uploadIntake {
 		vs.uploadIntakes[vid] = in
 	}
 	in.entering.Add(1)
+	vs.uploadIntakesLock.Unlock()
+
+	var gone []needle.VolumeId
+	for _, v := range others {
+		if !held(v) {
+			gone = append(gone, v)
+		}
+	}
+	if len(gone) > 0 {
+		vs.uploadIntakesLock.Lock()
+		for _, v := range gone {
+			if other, ok := vs.uploadIntakes[v]; ok && other.idle() {
+				delete(vs.uploadIntakes, v)
+			}
+		}
+		vs.uploadIntakesLock.Unlock()
+	}
 	return in
 }
 

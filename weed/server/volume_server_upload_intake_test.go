@@ -180,7 +180,7 @@ func TestUploadIntakeDropsTheIntakesOfVolumesGone(t *testing.T) {
 	busy, tickets := fullIntake(t)
 	entering := newUploadIntake()
 	vs.uploadIntakes = map[needle.VolumeId]*uploadIntake{1: newUploadIntake(), 2: busy, 4: entering}
-	require.Same(t, entering, vs.lookUpUploadIntake(4))
+	require.Same(t, entering, vs.lookUpUploadIntake(4, vs.store.HasVolume))
 	r := httptest.NewRequest(http.MethodPost, "/"+needle.NewFileId(vid, 1, 0x1234).String(), nil)
 	r.Header.Set("Expect", "100-continue")
 	vs.enterUploadIntake(context.Background(), r, vid).done()
@@ -194,4 +194,36 @@ func TestUploadIntakeDropsTheIntakesOfVolumesGone(t *testing.T) {
 	for _, tk := range tickets {
 		tk.done()
 	}
+}
+
+// A volume check that waits, as on a disk whose volume is being closed, holds
+// up only the upload that asked it, not the intakes of other volumes.
+func TestUploadIntakeLookUpDoesNotWaitForAnotherVolumesCheck(t *testing.T) {
+	vs := &VolumeServer{uploadIntakes: map[needle.VolumeId]*uploadIntake{1: newUploadIntake()}}
+	checking, release := make(chan struct{}), make(chan struct{})
+	pruned := make(chan *uploadIntake)
+	go func() {
+		pruned <- vs.lookUpUploadIntake(2, func(needle.VolumeId) bool {
+			close(checking)
+			<-release
+			return false
+		})
+	}()
+	<-checking
+
+	looked := make(chan *uploadIntake, 1)
+	go func() { looked <- vs.lookUpUploadIntake(1, func(needle.VolumeId) bool { return true }) }()
+	select {
+	case in := <-looked:
+		in.entering.Add(-1)
+	case <-time.After(5 * time.Second):
+		t.Fatal("looking up a volume's intake waited for another volume's check")
+	}
+	close(release)
+	(<-pruned).entering.Add(-1)
+
+	vs.uploadIntakesLock.Lock()
+	defer vs.uploadIntakesLock.Unlock()
+	require.NotContains(t, vs.uploadIntakes, needle.VolumeId(1))
+	require.Contains(t, vs.uploadIntakes, needle.VolumeId(2))
 }
