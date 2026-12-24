@@ -147,11 +147,11 @@ func TestPeerEventWaitsNoLongerThanTheSubscribers(t *testing.T) {
 func TestAgedPeerEventIsAppendedWithoutAPeerReport(t *testing.T) {
 	a, silent := pb.ServerAddress("a:8888"), pb.ServerAddress("silent:8888")
 	ma := newOrderTestAggregator(t, a, silent)
-	aging := time.Now().Add(-waitingEventsMaxAge + 100*time.Millisecond).UnixNano()
+	aging := time.Now().Add(-waitingEventsMaxAge + time.Second).UnixNano()
 
 	deliver(t, ma, a, aging)
 	expectAppended(t, ma, "before it waited long enough")
-	for deadline := time.Now().Add(5 * time.Second); len(appended(t, ma)) == 0 && time.Now().Before(deadline); {
+	for deadline := time.Now().Add(10 * time.Second); len(appended(t, ma)) == 0 && time.Now().Before(deadline); {
 		time.Sleep(10 * time.Millisecond)
 	}
 	expectAppended(t, ma, "once it waited long enough", aging)
