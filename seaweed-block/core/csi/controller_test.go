@@ -755,6 +755,17 @@ func TestValidateVolumeCapabilities_ConfirmsExistingTarget(t *testing.T) {
 	}
 }
 
+func TestValidateVolumeCapabilities_NotFoundWithoutPublishTarget(t *testing.T) {
+	s := NewControllerServer(&stubLookup{err: ErrPublishTargetNotFound})
+	_, err := s.ValidateVolumeCapabilities(context.Background(), &csipb.ValidateVolumeCapabilitiesRequest{
+		VolumeId:           "v1",
+		VolumeCapabilities: []*csipb.VolumeCapability{testVolumeCapability()},
+	})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("err=%v want NotFound", err)
+	}
+}
+
 func TestValidateVolumeCapabilities_DoesNotConfirmWhatCreateRefuses(t *testing.T) {
 	s := NewControllerServer(&stubLookup{target: PublishTarget{VolumeID: "v1", ISCSIAddr: "127.0.0.1:3260", IQN: "iqn.x:v1"}})
 	multiWriter := testVolumeCapability()
