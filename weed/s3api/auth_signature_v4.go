@@ -1056,28 +1056,33 @@ func presignedQueryHeaders(r *http.Request) http.Header {
 	return headers
 }
 
-// applyPresignedQueryHeaders adds a verified presigned upload's query headers
-// to the request, so policies and handlers see them as if sent as headers. A
-// header the client sent wins. Only PutObject, CopyObject and
-// CreateMultipartUpload take them: a part upload or completion uses the
+// takesPresignedQueryHeaders reports whether the request is a PutObject,
+// CopyObject or CreateMultipartUpload. A part upload or completion uses the
 // settings of its upload, and subresource, STS or bucket requests store none.
-func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
+func takesPresignedQueryHeaders(r *http.Request) bool {
 	query := r.URL.Query()
 	if _, object := s3_constants.GetBucketAndObject(r); object == "" || query.Has("uploadId") {
-		return s3err.ErrNone
+		return false
 	}
 	switch r.Method {
 	case http.MethodPost:
-		if !query.Has("uploads") {
-			return s3err.ErrNone
-		}
+		return query.Has("uploads")
 	case http.MethodPut:
 		for _, subresource := range []string{"tagging", "renameObject", "acl", "retention", "legal-hold"} {
 			if query.Has(subresource) {
-				return s3err.ErrNone
+				return false
 			}
 		}
-	default:
+		return true
+	}
+	return false
+}
+
+// applyPresignedQueryHeaders adds a verified presigned upload's query headers
+// to the request, so policies and handlers see them as if sent as headers. A
+// header the client sent wins.
+func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
+	if !takesPresignedQueryHeaders(r) {
 		return s3err.ErrNone
 	}
 	headers := presignedQueryHeaders(r)
@@ -1107,7 +1112,7 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 		signedSet[strings.ToLower(h)] = struct{}{}
 	}
 	var queryHeaders http.Header
-	if isPresigned {
+	if isPresigned && takesPresignedQueryHeaders(r) {
 		queryHeaders = presignedQueryHeaders(r)
 	}
 	for name := range r.Header {
