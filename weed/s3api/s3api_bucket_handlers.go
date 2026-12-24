@@ -1249,8 +1249,13 @@ func (s3a *S3ApiServer) GetBucketLifecycleConfigurationHandler(w http.ResponseWr
 		if !found {
 			continue
 		}
+		id := prefix
+		if utf8.RuneCountInString(id) > 255 {
+			// so the document can be PUT back
+			id = ""
+		}
 		response.Rules = append(response.Rules, lifecycle_xml.Rule{
-			ID:         prefix,
+			ID:         id,
 			Status:     lifecycle_xml.Enabled,
 			Prefix:     lifecycle_xml.NewPrefix(prefix),
 			Expiration: lifecycle_xml.NewExpirationDays(days),
