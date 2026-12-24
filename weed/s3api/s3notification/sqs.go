@@ -1,0 +1,98 @@
+package s3notification
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go/aws/session"
+	"github.com/aws/aws-sdk-go/service/sqs"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
+)
+
+const (
+	sqsTimeout = 30 * time.Second
+	// sqsBatchMessages is the most messages SQS takes in one request.
+	sqsBatchMessages = 10
+)
+
+// sqsDestination sends each record as its own message, the {"Records":[...]}
+// body AWS puts in a queue for one event.
+type sqsDestination struct {
+	target *Target
+	render func(records ...*schema_pb.RecordValue) ([]byte, error)
+
+	mu       sync.Mutex
+	client   *sqs.SQS
+	queueURL *string
+}
+
+func newSqs(t *Target) *sqsDestination {
+	return &sqsDestination{target: t, render: Render}
+}
+
+func (s *sqsDestination) Send(ctx context.Context, records []*schema_pb.RecordValue) error {
+	bodies, err := renderEach(s.render, records)
+	if err != nil {
+		return err
+	}
+	entries := make([]*sqs.SendMessageBatchRequestEntry, len(bodies))
+	for i, body := range bodies {
+		entries[i] = &sqs.SendMessageBatchRequestEntry{
+			Id:          aws.String(strconv.Itoa(i)),
+			MessageBody: aws.String(string(body)),
+		}
+	}
+	client, queueURL, err := s.queue(ctx)
+	if err != nil {
+		return err
+	}
+	for batch := range slices.Chunk(entries, sqsBatchMessages) {
+		out, err := client.SendMessageBatchWithContext(ctx, &sqs.SendMessageBatchInput{QueueUrl: queueURL, Entries: batch})
+		if err != nil {
+			return fmt.Errorf("send to sqs queue %s: %w", s.target.SqsQueueName, err)
+		}
+		if len(out.Failed) > 0 {
+			refused := out.Failed[0]
+			return fmt.Errorf("sqs queue %s refused %d of %d messages, the first with %s: %s", s.target.SqsQueueName,
+				len(out.Failed), len(batch), aws.StringValue(refused.Code), aws.StringValue(refused.Message))
+		}
+	}
+	return nil
+}
+
+// queue looks the queue up on first use, so a service that is down, or a queue
+// not created yet, is retried like a failed send.
+func (s *sqsDestination) queue(ctx context.Context) (*sqs.SQS, *string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.queueURL != nil {
+		return s.client, s.queueURL, nil
+	}
+	t := s.target
+	config := &aws.Config{Region: aws.String(t.Region), HTTPClient: &http.Client{Timeout: sqsTimeout}}
+	if t.Endpoint != "" {
+		config.Endpoint = aws.String(t.Endpoint)
+	}
+	if t.AwsAccessKeyID != "" && t.AwsSecretAccessKey != "" {
+		config.Credentials = credentials.NewStaticCredentials(t.AwsAccessKeyID, t.AwsSecretAccessKey, "")
+	}
+	sess, err := session.NewSession(config)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create aws session: %w", err)
+	}
+	client := sqs.New(sess)
+	out, err := client.GetQueueUrlWithContext(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(t.SqsQueueName)})
+	if err != nil {
+		return nil, nil, fmt.Errorf("find sqs queue %s: %w", t.SqsQueueName, err)
+	}
+	s.client, s.queueURL = client, out.QueueUrl
+	return s.client, s.queueURL, nil
+}

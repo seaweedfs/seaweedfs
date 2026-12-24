@@ -95,6 +95,7 @@ func TestParseTargetsRejects(t *testing.T) {
 		"kafka cert no key":   `{"targets":[{"name":"a","type":"kafka","hosts":["h"],"topic":"t","tls_enabled":true,"tls_client_cert":"/c.pem"}]}`,
 		"sqs no region":       `{"targets":[{"name":"a","type":"aws_sqs","sqs_queue_name":"q"}]}`,
 		"sqs no queue":        `{"targets":[{"name":"a","type":"aws_sqs","region":"r"}]}`,
+		"sqs bad endpoint":    `{"targets":[{"name":"a","type":"aws_sqs","region":"r","sqs_queue_name":"q","endpoint":"mq:9324"}]}`,
 		"gcp no project":      `{"targets":[{"name":"a","type":"google_pub_sub","topic":"t"}]}`,
 		"gcp no topic":        `{"targets":[{"name":"a","type":"google_pub_sub","project_id":"p"}]}`,
 		"pubsub no url":       `{"targets":[{"name":"a","type":"pubsub"}]}`,

@@ -147,6 +147,24 @@ func (e *unrenderableError) Error() string {
 
 func (e *unrenderableError) Unwrap() error { return e.err }
 
+// renderEach renders each record as its own body, or names the ones it cannot
+// render in an *unrenderableError.
+func renderEach(render func(records ...*schema_pb.RecordValue) ([]byte, error), records []*schema_pb.RecordValue) ([][]byte, error) {
+	bodies := make([][]byte, len(records))
+	unrenderable := &unrenderableError{}
+	for i, r := range records {
+		var err error
+		if bodies[i], err = render(r); err != nil {
+			unrenderable.indexes = append(unrenderable.indexes, i)
+			unrenderable.err = err
+		}
+	}
+	if len(unrenderable.indexes) > 0 {
+		return nil, unrenderable
+	}
+	return bodies, nil
+}
+
 func (w *webhook) post(ctx context.Context, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.endpoint, bytes.NewReader(body))
 	if err != nil {
