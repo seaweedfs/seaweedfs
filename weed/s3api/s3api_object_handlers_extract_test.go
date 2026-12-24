@@ -120,6 +120,30 @@ func TestExtractZipPutObject(t *testing.T) {
 	}
 }
 
+func TestExtractZipMembersStoreTags(t *testing.T) {
+	s3a, filerImpl := newExtractTestServer(t)
+
+	body := makeZipArchive(t, map[string]string{"sub/": "", "sub/b.txt": "world!"})
+	r := httptest.NewRequest(http.MethodPut, "/b/dir/archive.zip", bytes.NewReader(body))
+	r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true")
+	r.Header.Set(s3_constants.AmzObjectTagging, "env=prod")
+	rec := httptest.NewRecorder()
+	s3a.extractZipObject(rec, r, "b", "dir/archive.zip", r.Body)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	}
+	for _, want := range []string{"/buckets/b/dir/sub", "/buckets/b/dir/sub/b.txt"} {
+		entry, ok := filerImpl.entries[want]
+		if !ok {
+			t.Fatalf("member %s was not created; entries: %v", want, filerImpl.entries)
+		}
+		if got := string(entry.Extended[S3TAG_PREFIX+"env"]); got != "prod" {
+			t.Fatalf("member %s tag env = %q, want prod", want, got)
+		}
+	}
+}
+
 func TestExtractZipPutObjectArchiveChecksum(t *testing.T) {
 	s3a, filerImpl := newExtractTestServer(t)
 

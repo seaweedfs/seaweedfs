@@ -60,6 +60,11 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 		return
 	}
+	tagSet, tagCode := validatePutHeaders(r)
+	if tagCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, tagCode)
+		return
+	}
 
 	versioningState, err := s3a.getVersioningState(bucket)
 	if err != nil {
@@ -266,11 +271,15 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			var sent []*filer_pb.Entry
 			mkErr := s3a.mkdirIf(dirName, entryName, s3a.directoryMarkerCondition(r, bucket, memberKey, objectLockEnabled), func(entry *filer_pb.Entry) {
 				entry.Attributes.Mime = s3_constants.FolderMimeType
+				if entry.Extended == nil {
+					entry.Extended = make(map[string][]byte)
+				}
 				if storageClass != "" {
-					if entry.Extended == nil {
-						entry.Extended = make(map[string][]byte)
-					}
 					entry.Extended[s3_constants.AmzStorageClass] = []byte(storageClass)
+				}
+				// Members are authorized with the archive's tags, so a directory keeps them as a file member does.
+				for key, value := range tagSet {
+					entry.Extended[S3TAG_PREFIX+key] = []byte(value)
 				}
 				s3a.setObjectOwnerFromRequest(r, bucket, entry)
 				applyPutObjectACL(r, entry)
