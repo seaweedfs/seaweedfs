@@ -272,6 +272,7 @@ type WFS struct {
 	// predictable memory usage on mounts that touch many files.
 	openMtimeMu    sync.Mutex
 	openMtimeCache map[uint64][2]int64
+	lookupAnswers  lookupAnswers
 	// kernelAttrs maps the inode of a regular file -> what the attribute
 	// replies the kernel may still trust carried, under openMtimeMu. An open
 	// compares it with the entry it serves. At most kernelAttrsMaxSize records.
@@ -1325,6 +1326,7 @@ func (wfs *WFS) SetEntryChangeListener(fn func(meta_cache.EntryInvalidation)) {
 // onEntryInvalidation runs for every applied event, whether or not the path is
 // open here, so a listener sees changes made anywhere in the cluster.
 func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
+	wfs.lookupAnswers.changed(invalidation.Path)
 	wfs.entryChangeMu.RLock()
 	listener := wfs.entryChanged
 	wfs.entryChangeMu.RUnlock()
