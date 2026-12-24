@@ -11,3 +11,10 @@ const CapabilityAppendConditions = "append-conditions"
 // fail_if_target_exists and says so in fail_if_target_exists_checked. An older
 // filer omits it, and replaces the target.
 const CapabilityRenameNoReplace = "rename-noreplace"
+
+// CapabilityRenameByTarget is the capability a filer reports in
+// GetFilerConfigurationResponse.capabilities when it takes a no-replace rename
+// that another filer on its store forwards to it as the write owner of the
+// target. A filer that only has CapabilityRenameNoReplace takes a forwarded
+// rename as the write owner of the source, and refuses this one otherwise.
+const CapabilityRenameByTarget = "rename-by-target"

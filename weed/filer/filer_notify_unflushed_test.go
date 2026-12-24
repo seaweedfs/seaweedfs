@@ -46,11 +46,12 @@ func restartOnStore(t *testing.T, store FilerStore, host pb.ServerAddress) (*Fil
 func followSelf(f *Filer, self pb.ServerAddress) {
 	stop := make(chan struct{})
 	f.MetaAggregator = &MetaAggregator{
-		self:            self,
-		peerChans:       map[pb.ServerAddress]chan struct{}{self: stop},
-		peerSharesStore: map[pb.ServerAddress]bool{},
+		self:             self,
+		peerChans:        map[pb.ServerAddress]chan struct{}{self: stop},
+		peerSharesStore:  map[pb.ServerAddress]bool{},
+		peerCapabilities: map[pb.ServerAddress][]string{},
 	}
-	f.MetaAggregator.notePeerStore(self, stop, true)
+	f.MetaAggregator.notePeerStore(self, stop, true, nil)
 }
 
 func keptMetaLogKeys(store *stubFilerStore) (keys []string) {
