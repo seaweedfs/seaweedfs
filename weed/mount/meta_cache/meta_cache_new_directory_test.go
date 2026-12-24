@@ -2,6 +2,7 @@ package meta_cache
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -38,7 +39,7 @@ func TestNewDirectoryStaysCached(t *testing.T) {
 			defer mc.Shutdown()
 			mc.SetUncacheFn(func(dir util.FullPath) { cached[dir] = false })
 			mc.BeginNewDirectory(dir)
-			mc.PublishNewDirectory(ctx, dir, 1000, true)
+			mc.PublishNewDirectory(ctx, dir, 7, 1000, true)
 			if tt.listed {
 				if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
 					t.Fatal(err)
@@ -58,10 +59,10 @@ func TestNewDirectoryStaysCached(t *testing.T) {
 }
 
 // The parent of a directory is not cached, and cannot tell that the event of a
-// removal is of an earlier directory. The listing of the later one stays.
-func TestRemovalTakesTheListingOfItsOwnDirectoryOnly(t *testing.T) {
+// removal is late and of an earlier directory.
+func TestRemovalOfADirectoryOfTheName(t *testing.T) {
 	ctx, dir := context.Background(), util.FullPath("/dir")
-	made := func(mc *MetaCache) { mc.PublishNewDirectory(ctx, dir, 1000, true) }
+	made := func(mc *MetaCache) { mc.PublishNewDirectory(ctx, dir, 7, 1000, true) }
 	listed := func(mc *MetaCache) {
 		if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
 			t.Fatal(err)
@@ -72,30 +73,66 @@ func TestRemovalTakesTheListingOfItsOwnDirectoryOnly(t *testing.T) {
 	}
 	for _, tt := range []struct {
 		name   string
-		cached func(*MetaCache)
+		have   func(*MetaCache)
+		inode  uint64
 		tsNs   int64
-		stays  bool
+		stays  bool // what the cache has of the directory
+		cached bool
 	}{
-		{"removed before it was made", made, 500, true},
-		{"removed before it was listed", listed, 500, true},
-		{"removed after it was made", made, 2000, false},
-		{"removed after it was listed", listed, 2000, false},
+		{"another than the one made here", made, 6, 500, true, true},
+		{"another, by a filer whose clock is ahead", made, 6, 2000, true, true},
+		{"the one made here", made, 7, 2000, false, true},
+		{"the one made here, by a filer whose clock is behind", made, 7, 500, false, false},
+		{"one without a number, before the mkdir", made, 0, 500, false, false},
+		{"one without a number, after the mkdir", made, 0, 2000, false, true},
+		{"before the listing", listed, 6, 500, false, false},
+		{"after the listing", listed, 6, 2000, false, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{})
+			mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{})
 			defer mc.Shutdown()
-			tt.cached(mc)
+			mc.SetUncacheFn(func(dir util.FullPath) { cached[dir] = false })
+			tt.have(mc)
 			if err := mc.InsertEntry(ctx, filer.FromPbEntry(string(dir), fileEntry("f", 1)), 1500); err != nil {
 				t.Fatal(err)
 			}
+			removed := dirEntry("dir")
+			removed.Attributes.Inode = tt.inode
 			if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: tt.tsNs,
-				EventNotification: &filer_pb.EventNotification{OldEntry: dirEntry("dir")}}, SubscriberMetadataResponseApplyOptions); err != nil {
+				EventNotification: &filer_pb.EventNotification{OldEntry: removed}}, SubscriberMetadataResponseApplyOptions); err != nil {
 				t.Fatal(err)
 			}
 			if _, _, err := mc.FindEntry(ctx, dir.Child("f")); (err == nil) != tt.stays {
 				t.Errorf("the file in it: %v, stays = %v", err, tt.stays)
 			}
+			if got := mc.IsDirectoryCached(dir); got != tt.cached {
+				t.Errorf("cached = %v, want %v", got, tt.cached)
+			}
 		})
+	}
+}
+
+// The event of a removal takes away what a listing of the directory inserted so
+// far. The listing is not published without it.
+func TestRemovalDuringAListingOfTheDirectory(t *testing.T) {
+	ctx, dir := context.Background(), util.FullPath("/dir")
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{})
+	defer mc.Shutdown()
+	if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := mc.InsertEntry(ctx, filer.FromPbEntry(string(dir), fileEntry("f", 1)), 1500); err != nil {
+		t.Fatal(err)
+	}
+	if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: 500,
+		EventNotification: &filer_pb.EventNotification{OldEntry: dirEntry("dir")}}, SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatal(err)
+	}
+	if err := mc.CompleteDirectoryBuild(ctx, dir, 1000, nil); !errors.Is(err, ErrDirectoryBuildDiscarded) {
+		t.Errorf("the listing ends with %v, want %v", err, ErrDirectoryBuildDiscarded)
+	}
+	if mc.IsDirectoryCached(dir) {
+		t.Error("cached without the file")
 	}
 }
 
@@ -118,7 +155,7 @@ func TestNewDirectoryIsForgotten(t *testing.T) {
 			mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
 			defer mc.Shutdown()
 			if name != "not made" {
-				mc.PublishNewDirectory(ctx, dir, 1000, true)
+				mc.PublishNewDirectory(ctx, dir, 7, 1000, true)
 			}
 			end(mc)
 			if err := mc.BeginDirectoryBuild(ctx, "/other"); err != nil { // after what the apply loop had to do
@@ -148,7 +185,7 @@ func TestNewDirectoryEventUnderAnEarlierVersion(t *testing.T) {
 		EventNotification: &filer_pb.EventNotification{NewEntry: fileEntry("f", 1), NewParentPath: string(dir)}}, SubscriberMetadataResponseApplyOptions); err != nil {
 		t.Fatal(err)
 	}
-	mc.PublishNewDirectory(ctx, dir, 1000, true)
+	mc.PublishNewDirectory(ctx, dir, 7, 1000, true)
 	if mc.IsDirectoryCached(dir) {
 		t.Error("cached without the file another mount made in it")
 	}
@@ -168,7 +205,7 @@ func TestNewDirectoryLeavesAListingInFlight(t *testing.T) {
 	if err := mc.InsertEntry(ctx, filer.FromPbEntry(string(dir), fileEntry("f", 1)), 1100); err != nil {
 		t.Fatal(err)
 	}
-	mc.PublishNewDirectory(ctx, dir, 1000, true)
+	mc.PublishNewDirectory(ctx, dir, 7, 1000, true)
 	if err := mc.CompleteDirectoryBuild(ctx, dir, 1200, nil); err != nil {
 		t.Fatal(err)
 	}

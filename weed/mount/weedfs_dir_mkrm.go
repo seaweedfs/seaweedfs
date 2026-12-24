@@ -148,7 +148,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 
 	// A new directory is empty, so it is cached right away: the first Lookup
 	// or ReadDir inside it needs no filer round-trip.
-	wfs.metaCache.PublishNewDirectory(context.Background(), entryFullPath, madeTsNs, !ownLost)
+	wfs.metaCache.PublishNewDirectory(context.Background(), entryFullPath, newEntry.Attributes.Inode, madeTsNs, !ownLost)
 
 	wfs.outputPbEntry(out, inode, newEntry)
 

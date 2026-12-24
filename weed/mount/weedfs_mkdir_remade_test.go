@@ -36,9 +36,12 @@ func (s *stampingFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 func (s *stampingFiler) remove(p util.FullPath) *filer_pb.SubscribeMetadataResponse {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.entries, p)
 	dir, name := p.DirAndName()
 	event := metadataDeleteEvent(dir, name, true)
+	if stored := s.entries[p]; stored != nil {
+		event.EventNotification.OldEntry = stored
+	}
+	delete(s.entries, p)
 	event.TsNs = s.tsNs.Add(1000)
 	return event
 }
@@ -86,9 +89,12 @@ func TestMkdirAfterPeerRemovedTheDirectoryStartsEmpty(t *testing.T) {
 // filled the new one. The parent is not cached and has no record of either.
 func TestMkdirOutlivesTheRemovalOfAnEarlierDirectory(t *testing.T) {
 	fake := &stampingFiler{exclusiveCreateFiler: newExclusiveCreateFiler()}
+	peer, _ := newCreateTestWFS(t)
+	startFakeFiler(t, peer, fake)
 	wfs, _ := newCreateTestWFS(t)
 	startFakeFiler(t, wfs, fake)
 	wfs.inodeToPath.UncacheChildren("/")
+	mkdirAt(t, peer, 1, "dir")
 	late := fake.remove("/dir")
 
 	mkdirAt(t, wfs, mkdirAt(t, wfs, 1, "dir"), "sub")

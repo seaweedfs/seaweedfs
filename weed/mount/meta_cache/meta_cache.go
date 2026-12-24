@@ -89,9 +89,9 @@ type MetaCache struct {
 	// event of an entry in it came meanwhile.
 	newDirs map[util.FullPath]bool
 
-	// madeDirs holds the stamp of the mkdir for each directory this mount made
-	// and has cached. See PublishNewDirectory.
-	madeDirs map[util.FullPath]int64
+	// madeDirs are the directories this mount made and has cached since. See
+	// PublishNewDirectory.
+	madeDirs map[util.FullPath]madeDirectory
 
 	// dirSections is each cached directory's listing split into name-range
 	// sections, so a churn burst invalidates one section instead of the
@@ -200,7 +200,7 @@ func NewMetaCache(dbFolder string, uidGidMapper *UidGidMapper, root util.FullPat
 		dedupRing:            newDedupRingBuffer(),
 		dirVersionFloors:     make(map[util.FullPath]int64),
 		newDirs:              make(map[util.FullPath]bool),
-		madeDirs:             make(map[util.FullPath]int64),
+		madeDirs:             make(map[util.FullPath]madeDirectory),
 		dirSections:          make(map[util.FullPath]*sectionList),
 		listedHardLinks:      make(map[util.FullPath][]string),
 		oversizedDirs:        make(map[util.FullPath]struct{}),
@@ -352,6 +352,13 @@ func (mc *MetaCache) AbortNewDirectory(dirPath util.FullPath) {
 	delete(mc.newDirs, dirPath)
 }
 
+// madeDirectory is the number a directory was stored with, and the stamp of the
+// mkdir.
+type madeDirectory struct {
+	inode uint64
+	tsNs  int64
+}
+
 // PublishNewDirectory marks a directory this mount made at tsNs as cached: it
 // is empty. What the cache still has of an earlier directory of the name goes,
 // the events of its removal may not be here yet.
@@ -364,7 +371,7 @@ func (mc *MetaCache) AbortNewDirectory(dirPath util.FullPath) {
 //
 // A listing of the directory in flight took its entries from the filer: they
 // stay, and the listing publishes the directory.
-func (mc *MetaCache) PublishNewDirectory(ctx context.Context, dirPath util.FullPath, tsNs int64, empty bool) {
+func (mc *MetaCache) PublishNewDirectory(ctx context.Context, dirPath util.FullPath, inode uint64, tsNs int64, empty bool) {
 	mc.Lock()
 	_, listing := mc.buildLookupAnswers[dirPath]
 	mc.Unlock()
@@ -384,7 +391,7 @@ func (mc *MetaCache) PublishNewDirectory(ctx context.Context, dirPath util.FullP
 		return
 	}
 	mc.markCachedFn(dirPath)
-	mc.madeDirs[dirPath] = tsNs
+	mc.madeDirs[dirPath] = madeDirectory{inode, tsNs}
 }
 
 func (mc *MetaCache) uncacheLocked(dirPath util.FullPath) {
@@ -397,16 +404,35 @@ func (mc *MetaCache) uncacheLocked(dirPath util.FullPath) {
 // noteEntryOfNewDirectoryLocked looks at the event of an entry of dirPath for
 // PublishNewDirectory.
 func (mc *MetaCache) noteEntryOfNewDirectoryLocked(dirPath util.FullPath, tsNs int64) {
-	if madeTsNs, made := mc.madeDirs[dirPath]; made && tsNs != 0 && tsNs <= madeTsNs {
+	if made, found := mc.madeDirs[dirPath]; found && tsNs != 0 && tsNs <= made.tsNs {
 		mc.uncacheLocked(dirPath)
 	}
 }
 
-// directoryIsLaterLocked reports whether the directory cached at dirPath was
-// made or listed after tsNs. An event that takes the name away at tsNs is then
-// of an earlier directory: the parent, if it is not cached, does not tell.
-func (mc *MetaCache) directoryIsLaterLocked(dirPath util.FullPath, tsNs int64) bool {
-	return tsNs != 0 && max(mc.madeDirs[dirPath], mc.dirVersionFloors[dirPath]) > tsNs
+// dropDirectoryLocked takes out of the cache what it has of the directory old,
+// which an event at tsNs removed or renamed away from dirPath. The parent, if
+// it is not cached, does not tell whether the event is late and the directory
+// there a new one. One this mount made is told by its number, and stays. Else,
+// if the event is not newer than the cached listing, which a filer whose clock
+// is behind sends too, the listing is dropped: the next one asks the filer.
+func (mc *MetaCache) dropDirectoryLocked(ctx context.Context, dirPath util.FullPath, old *filer_pb.Entry, tsNs int64) {
+	made := mc.madeDirs[dirPath]
+	if inode := old.GetAttributes().GetInode(); made.inode != 0 && inode != 0 && inode != made.inode {
+		return
+	}
+	unsure := tsNs != 0 && tsNs <= max(made.tsNs, mc.dirVersionFloors[dirPath])
+	delete(mc.dirVersionFloors, dirPath)
+	delete(mc.madeDirs, dirPath)
+	delete(mc.dirSections, dirPath)
+	if err := mc.localStore.DeleteFolderChildren(ctx, dirPath); err != nil {
+		glog.V(2).Infof("delete descendants of %s: %v", dirPath, err)
+	}
+	if unsure {
+		mc.uncacheLocked(dirPath)
+	}
+	if state := mc.buildingDirs[dirPath]; state != nil {
+		state.discarded = true // it has lost what it inserted so far
+	}
 }
 
 // replaceEntryLocked stores entry, which is at its name as of tsNs. The insert
@@ -2092,13 +2118,8 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 	if err == nil && oldPath != "" && message.OldEntry != nil && message.OldEntry.IsDirectory {
 		isDelete := message.NewEntry == nil
 		isMove := message.NewEntry != nil && (message.NewParentPath != resp.Directory || message.NewEntry.Name != message.OldEntry.Name)
-		if (isDelete || isMove) && !mc.directoryIsLaterLocked(oldPath, resp.TsNs) {
-			delete(mc.dirVersionFloors, oldPath)
-			delete(mc.madeDirs, oldPath)
-			delete(mc.dirSections, oldPath)
-			if deleteErr := mc.localStore.DeleteFolderChildren(ctx, oldPath); deleteErr != nil {
-				glog.V(2).Infof("delete descendants of %s: %v", oldPath, deleteErr)
-			}
+		if isDelete || isMove {
+			mc.dropDirectoryLocked(ctx, oldPath, message.OldEntry, resp.TsNs)
 		}
 	}
 	mc.Unlock()
