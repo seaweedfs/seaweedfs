@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -89,6 +91,32 @@ func TestAppendSentAgainAfterAFoldIsStoredOnce(t *testing.T) {
 		require.Equal(t, n+1, len(data), attempt)
 		require.Equal(t, uint64(n+1)*10, stored.Size(), attempt)
 	}
+}
+
+// A manifest folded since the append's chunks were written cannot be read:
+// nothing is stored, and the error says the append may be sent again.
+func TestAppendWhoseManifestCannotBeReadIsTransient(t *testing.T) {
+	store := newRenameTestStore()
+	fs, _ := newReuseManifestServer(t, store)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
+	withRing(fs, addr, addr)
+	srv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(srv, fs)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+
+	entry := newFileEntry(appendLockTestPath, 5)
+	entry.Chunks = []*filer_pb.FileChunk{{FileId: needle.NewFileId(3, 1, 0x5eed).String(), Size: 10, ModifiedTsNs: 9, IsChunkManifest: true}}
+	entry.FileSize = 10
+	store.entries[appendLockTestPath] = entry
+	_, err = fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "app.log",
+		Chunks: []*filer_pb.FileChunk{{FileId: needle.NewFileId(3, 2, 0x5eed).String(), Size: 10, ModifiedTsNs: 5}}, MustExist: true, ExpectedInode: 5})
+	require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+	stored, err := store.FindEntry(context.Background(), appendLockTestPath)
+	require.NoError(t, err)
+	require.Len(t, stored.GetChunks(), 1)
 }
 
 func TestFilerAdvertisesAppendResend(t *testing.T) {

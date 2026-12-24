@@ -2166,7 +2166,8 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	}
 	listed, resend, err := fs.appendResendListed(ctx, entry.GetChunks(), req.Chunks)
 	if err != nil {
-		return &filer_pb.AppendToEntryResponse{}, fmt.Errorf("read the manifests of %s for a resend: %w", fullpath, err)
+		// Nothing is stored: the caller may send it again.
+		return &filer_pb.AppendToEntryResponse{}, status.Errorf(codes.Unavailable, "read the manifests of %s for a resend: %v", fullpath, err)
 	}
 	if resend {
 		// A caller that lost the reply of an append sends it again. Its chunks
