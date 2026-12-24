@@ -80,8 +80,8 @@ func (wfs *WFS) appendResending(ctx context.Context, path util.FullPath, base *f
 		}
 		glog.V(0).Infof("append %s: sending it again after %v: %v", path, pause, err)
 		time.Sleep(pause)
-		if pause < 20*appendResendPause {
-			pause *= 2
+		if pause *= 2; pause > 20*appendResendPause {
+			pause = 20 * appendResendPause
 		}
 	}
 }
