@@ -13791,7 +13791,7 @@ Content-Type: application/octet-stream\r\n\r\n"
         use std::task::{Context, Waker};
         use std::time::Duration;
 
-        for (fsync, id) in [(false, 0x6e7a_0d10u64), (true, 0x6e7a_0d11)] {
+        for (fsync, id) in [(false, 0x6e7a_0d10u64), (true, 0x6e7a_0d13)] {
             let tmp = tempfile::TempDir::new().unwrap();
             let state = volume_test_state(&tmp);
             assert!(
