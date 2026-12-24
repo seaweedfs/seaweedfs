@@ -828,6 +828,8 @@ func TestPostPolicyBucketHandlerSuccessLocation(t *testing.T) {
 		{"IPv6 address", "http://[2001:db8::10]:8333/b/", "o", "201", "", "http://[2001:db8::10]:8333/b/o"},
 		{"behind a TLS proxy", "http://s3.example.com/b", "o", "201", "https", "https://s3.example.com/b/o"},
 		{"behind two proxies", "http://s3.example.com/b", "o", "201", "https, http", "https://s3.example.com/b/o"},
+		{"proxies listed with spaces", "http://s3.example.com/b", "o", "201", " HTTPS , http", "https://s3.example.com/b/o"},
+		{"unknown forwarded scheme", "http://s3.example.com/b", "o", "201", "javascript", "http://s3.example.com/b/o"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
