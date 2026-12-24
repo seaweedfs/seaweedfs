@@ -83,6 +83,12 @@ type adminController struct {
 	anaMasked bool
 }
 
+const (
+	ccSHNMask        uint32 = 0x3 << 14 // CC.SHN, Shutdown Notification
+	cstsSHSTMask     uint32 = 0x3 << 2  // CSTS.SHST, Shutdown Status
+	cstsSHSTComplete uint32 = 0x2 << 2
+)
+
 // newAdminController constructs a controller in its boot state:
 // CC=0, CSTS=0, CAP/VS set to the T2-advertised values.
 func newAdminController(id uint16, subNQN, hostNQN, volumeID string) *adminController {
@@ -183,19 +189,21 @@ func (c *adminController) setCC(newCC uint32) uint32 {
 	//   bits 2:3 SHST — Shutdown Status
 	//   bits 4-  reserved
 	//
-	// T2 flips RDY in lockstep with CC.EN. Shutdown handling
-	// (SHST) is not in 11b scope — CC.SHN triggers a clean
-	// quiesce in V2 but T2 just clears RDY and leaves SHST=0.
-	// That's enough for Linux's 1s RDY poll + clean disconnect;
-	// a real shutdown sequence can be folded in later if m01
-	// exposes a need (Discovery Bridge).
+	// T2 flips RDY in lockstep with CC.EN.
 	if newEN == 1 {
 		c.csts |= 0x01 // set RDY
 	} else {
 		c.csts &^= 0x01 // clear RDY
 		c.acre = false
 	}
-	_ = prevEN // kept for future state-transition logging
+	// Nothing is held back in the controller, so a shutdown the host asks
+	// for (CC.SHN, normal or abrupt) is complete at once. The status stays
+	// until a reset (§7.6.2).
+	if newCC&ccSHNMask != 0 {
+		c.csts = c.csts&^cstsSHSTMask | cstsSHSTComplete
+	} else if prevEN == 0 || newEN == 0 {
+		c.csts &^= cstsSHSTMask
+	}
 	return c.csts
 }
 
