@@ -112,3 +112,21 @@ func TestPeersEventIsNotedBeforeItIsPassedOn(t *testing.T) {
 		t.Error("the store was told after the event was passed on")
 	}
 }
+
+// A store mounted at a path hears of the peer writes under it, under the path
+// it gives them, and its replicas decide whether a read there may lag.
+func TestPeerWriteIsNotedOnTheStoreOfItsPath(t *testing.T) {
+	mapped := &notedStore{stubFilerStore: newStubFilerStore(), noted: map[util.FullPath]bool{}, passedOn: func() bool { return false }}
+	fsw := NewFilerStoreWrapper(newStubFilerStore())
+	fsw.AddPathSpecificStore("/mapped/", "mapped", mapped)
+	f := &Filer{Store: fsw}
+
+	f.notePeerWrite("/mapped/dir/a")
+	f.notePeerWrite("/other/b")
+	if !mapped.knows("/dir/a") {
+		t.Errorf("the mapped store was not told of /dir/a: %v", mapped.noted)
+	}
+	if mapped.knows("/other/b") || mapped.knows("/b") {
+		t.Errorf("the mapped store was told of a path outside it: %v", mapped.noted)
+	}
+}

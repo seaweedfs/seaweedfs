@@ -28,17 +28,27 @@ type ReplicaReadingStore interface {
 	ReadsReplicas() bool
 }
 
-// ReadsReplicas reports whether a read with ctx may see a replica that lags.
-func (f *Filer) ReadsReplicas(ctx context.Context) bool {
+// ReadsReplicas reports whether a read of p with ctx may see a replica that
+// lags. A listing passes its directory with a trailing slash.
+func (f *Filer) ReadsReplicas(ctx context.Context, p util.FullPath) bool {
 	if !IsReplicaRead(ctx) {
 		return false
 	}
-	var store FilerStore = f.Store
-	if fsw, ok := store.(*FilerStoreWrapper); ok {
-		store = fsw.defaultStore
-	}
+	store, _ := f.storeAt(p)
 	replicas, ok := store.(ReplicaReadingStore)
 	return ok && replicas.ReadsReplicas()
+}
+
+// storeAt is the store that holds p, and p as that store names it.
+func (f *Filer) storeAt(p util.FullPath) (FilerStore, util.FullPath) {
+	var store FilerStore = f.Store
+	if fsw, ok := store.(*FilerStoreWrapper); ok {
+		store = fsw.getActualStore(p)
+	}
+	if t, ok := store.(*FilerStorePathTranslator); ok {
+		return t.actualStore, t.translatePath(p)
+	}
+	return store, p
 }
 
 // IsReplicaRead reports whether ctx was marked by WithReplicaRead.
@@ -88,18 +98,17 @@ type peerWriteNoter interface {
 // notePeerWrites tells the store which entries a peer's event is about. It
 // comes before the event goes to anyone who may look them up for it.
 func (f *Filer) notePeerWrites(event *filer_pb.SubscribeMetadataResponse) {
-	var store FilerStore = f.Store
-	if fsw, ok := store.(*FilerStoreWrapper); ok {
-		store = fsw.defaultStore
-	}
-	noter, ok := store.(peerWriteNoter)
-	if !ok {
-		return
-	}
 	if event.GetEventNotification().GetOldEntry() != nil {
-		noter.NotePeerWrite(util.FullPath(filer_pb.MetadataEventSourceFullPath(event)))
+		f.notePeerWrite(util.FullPath(filer_pb.MetadataEventSourceFullPath(event)))
 	}
 	if event.GetEventNotification().GetNewEntry() != nil {
-		noter.NotePeerWrite(util.FullPath(filer_pb.MetadataEventTargetFullPath(event)))
+		f.notePeerWrite(util.FullPath(filer_pb.MetadataEventTargetFullPath(event)))
+	}
+}
+
+func (f *Filer) notePeerWrite(p util.FullPath) {
+	store, storePath := f.storeAt(p)
+	if noter, ok := store.(peerWriteNoter); ok {
+		noter.NotePeerWrite(storePath)
 	}
 }

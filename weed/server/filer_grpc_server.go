@@ -63,7 +63,7 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 		findCtx = filer.WithoutRemoteFetch(findCtx)
 	}
 	entry, logTsNs, err := fs.fencedFindEntry(findCtx, util.JoinPath(req.Directory, req.Name))
-	if fs.filer.ReadsReplicas(findCtx) && !answeredBy.OnlyPrimary() {
+	if fs.filer.ReadsReplicas(findCtx, util.JoinPath(req.Directory, req.Name)) && !answeredBy.OnlyPrimary() {
 		// a replica may lag behind the events logged before the read
 		logTsNs = 0
 	}
@@ -115,7 +115,7 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	includeLastFile := req.InclusiveStartFrom
 	snapshotTsNs := req.SnapshotTsNs
 	listCtx := filer.WithReplicaRead(stream.Context())
-	if fs.filer.ReadsReplicas(listCtx) {
+	if fs.filer.ReadsReplicas(listCtx, util.FullPath(req.Directory)+"/") {
 		// a replica may lag, so the listing is complete through no known time
 		snapshotTsNs = 0
 	} else if snapshotTsNs == 0 {
