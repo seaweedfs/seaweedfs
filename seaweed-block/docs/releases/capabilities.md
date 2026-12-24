@@ -17,3 +17,8 @@ What each release line supports, and under which conditions. The release notes (
 
 Not claimed in any release: production readiness, SLOs, or a published performance, RTO or RPO claim; see
 [what you should not expect yet](../kubernetes-status.md#what-you-should-not-expect-yet) for Kubernetes.
+
+v1.2.x has no column here. The rows above describe volumes started with a `blockmaster`, which keep their own way
+under 1.2. What 1.2 supports, named volumes on NVMe/TCP, and what you accept with it, are in the
+[README](../../README.md#status) and in the [v1.2.0 notes](v1.2.0.md). The Kubernetes and CSI path was not tested on
+1.2: Kubernetes users stay on the v1.1 line (v1.1.4 today).

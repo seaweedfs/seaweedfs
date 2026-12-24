@@ -1299,6 +1299,20 @@ without it the answer is HTTP 400 `missing volume query param`. Every field is i
 **Logs:** `journalctl -u sw-blockmaster` and `journalctl -u sw-blockvolume@<volume>`
 ([logs and verbosity](operator-guide.md#logs-and-verbosity)).
 
+### What is not yet in the store
+
+Two fields of `GET /status/durable?volume=NAME` say it, both under `Volumes[].Chunk.Stats`:
+
+- `UnprotectedBytes`: the bytes written after the point at which the last successful checkpoint fixed its contents.
+  A block written twice is counted twice.
+- `UnprotectedSinceNs`: the time of that point, not the time the checkpoint finished. 0 means unknown.
+
+Neither is the size of the next upload. `LastCutFailure`, when present, describes the latest failed checkpoint since
+the last one that succeeded. Do not read `DirtyChunks` for this: it can read 0 after a failed checkpoint although a
+later one uploads again, a known fault. Measured once: after a checkpoint failed on a full store the status showed
+`DirtyChunks` 0 while `UnprotectedBytes` was 6,472,994,816 and `UnprotectedSinceNs` was ten minutes old; the
+successful checkpoint after adding capacity and restarting uploaded 4,294,967,296 bytes.
+
 ## 10. Typed errors and what to do
 
 **A local write or sync failure overrides every restart advice in this section, exit 75 included.** If a write or
@@ -1322,7 +1336,7 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `opening_stopped` (exit 75) | This process's opening write (its claim or restart) was refused or its answer is unknown, so it stopped without serving. | A volume with a unit: nothing to do, the unit starts it again, and the next process opens by its own write. A named volume: 1.2 ships no unit for it; your platform starts it again by name, and spaces and bounds its own attempts. If it repeats, check the store and the record (section 8). |
 | `named_record_absent` (exit 75) | A named volume's process started again on this host (its local copy is here) read its record ABSENT: an unknown, not a refusal. Nothing was created, seeded or claimed. | 1.2 ships no unit for a named volume: your platform starts it again by name, and spaces and bounds its own attempts. Nothing else to do if the store comes back: the next start reads again, and the last exit names the last read. A first opening (no local copy) with an absent record is `named_open_refused` instead.
 | `binding_lost` (exit 75) | A named volume's process lost its binding while it ran (a store answer refused its write, or the record was taken). | 1.2 ships no unit for a named volume: your platform starts it again by name, and spaces and bounds its own attempts. The opening serves only where the record still names this host and copy and the local copy is not behind, else it ends with `opening_refused`. If it repeats, read the last exit's reason (section 8).
-| `stop_not_committed`, `stop_outcome_unknown` (exit 75) | A named volume's polite stop (TERM): its final cut has 20 s from the signal and did not commit everything it acknowledged (not committed), or its answer is unknown. The acknowledged writes are in the local log. | Start it again by name on this disk, unless a write or sync of its local store has failed or may have: a polite stop after such a failure can end this way too, and then nothing is started in this host boot ([After a local write or sync error](#after-a-local-write-or-sync-error)). Never discard the disk after an exit that is not 0. With much unpublished data, cut first (`sw-block ops chunk cut`), then stop. |
+| `stop_not_committed`, `stop_outcome_unknown` (exit 75) | A named volume's polite stop (TERM): its final cut has 20 s from the signal and did not commit everything it acknowledged (not committed), or its answer is unknown. A successful Flush covers prior writes; successful FUA covers that write. | Start it again by name on this disk, unless a write or sync of its local store has failed or may have: a polite stop after such a failure can end this way too, and then nothing is started in this host boot ([After a local write or sync error](#after-a-local-write-or-sync-error)). Never discard the disk after an exit that is not 0. With much unpublished data, cut first (`sw-block ops chunk cut`), then stop. What is not yet in the store: see [What is not yet in the store](#what-is-not-yet-in-the-store). |
 | `opening_refused` (exit 78) | A named volume's opening is refused for good: the record is not at the version this start names, or it names another copy of this host (a replaced disk). | The unit does not restart it. Start it again with the version the record holds now (a fresh authorization); a record naming another host or another copy means the volume is held there: leave it there, or pause it where it is held and start it with the paused version. **Another holder alone never justifies a restore**: a restore is only for a holder that is gone and fenced ("A named volume whose holder is gone: the restore", below). A root that IS the record's copy under another host name is told so and is started by name as the record's host; a published image never opens. |
 
 Holder process exits from v1.1.3 also attempt a [last-exit JSON record](holder-exit-record.md) in the resolved state directory, with the same fields on the unit's final journal line. It is best effort within one second, never fsynced, and never used by startup; a missing or stale record gives no reason for the current invocation.
@@ -1349,7 +1363,7 @@ Holder process exits from v1.1.3 also attempt a [last-exit JSON record](holder-e
 | `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. In v1.1.1 the answer's `retryable` field says which case applies: `true` (exit 75) means the delete is admitted and waits for its final lease barrier; `false` (exit 1, "stop the volume first") means a serving holder still holds the lease, so the delete was not admitted. | `true`: repeat with the same request id after that time. `false`: stop the holder (section 6, steps 1 and 2), then repeat (section 6). |
 | `outcome_unknown` (retryable, exit 3; v1.1.2) | snapshot admission; non-plain detach | `HTTP 409 body is unusable`: the answer was cut off, unreadable, malformed or too large to relay. HTTP 409 alone cannot establish non-admission or that nothing was applied. | Snapshot: keep the same request id and original parameters, including absolute expiry; see below. Non-plain detach has no request id or handle: keep the writer stopped and inspect the original holder's HEAD/logs for a confirmed seal or abort; unresolved evidence requires investigation. |
 | `unsupported_api_version` (non-retryable, exit 3) | initial cut or plain-detach observer reply | A readable malformed or unsupported-version answer does not establish the operation's outcome. | If a handle was already printed, query that handle. Without one, cut can be repeated for a later durable point (not proof of the original cut); for detach, keep the writer stopped and establish the original seal or abort from HEAD/logs before proceeding. |
-| `remote_full` | cuts, snapshots | The chunk store has no space, including when the cut also exhausts its progress window. | Add capacity, then retry. |
+| `remote_full` | cuts, snapshots | The chunk store has no space, including when the cut also exhausts its progress window. | Add capacity, then retry. What is not yet in the store: see [What is not yet in the store](#what-is-not-yet-in-the-store). |
 | `cut_stalled` | cuts | The progress window expired without a full-store cause. A full store is reported as `remote_full` instead. | Check store reachability and progress; for a full store, follow `remote_full` above. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
 | `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | A v1.1.1 holder adopts the finalized level at its next lease renewal; restart a v1.1.0 holder (section 7). |
@@ -1442,6 +1456,110 @@ local copy are intact, start the volume by name there instead:** it restarts on 
    retry on it (step 5). Fence that host the same way, show the record
    again, and restore once more from a fresh root with what the record shows now. This path is covered by tests,
    not by the checked model, which checks one restore per run.
+
+### A memory image and its volume: the pairing rule
+
+A platform that puts a VM to sleep keeps the guest's memory image; the product holds none. The pairing rule says when
+that image may be used again with its volume: **the guest's view of the disk equals the disk at the moment the guest
+is given it.** The rule is the platform's. The product does not enforce it. Anything the table below does not allow is
+a **cold boot**. Every check is made BEFORE the guest gets the device.
+
+**For a volume that keeps running, the label takes the head position from the status after the device path is
+closed, never the position in the record, which can lag behind a guest write.**
+
+**The pause, in this order:**
+
+1. Only when the volume's process will be kept running: BEFORE the freeze, record the serving process and its own
+   opening (the rows "the same process as before the freeze" and "the record is this process's own opening").
+2. The guest is frozen from inside, and the memory image is taken.
+3. The hypervisor closes the device; the host's device is synced; only then the host's initiator disconnects.
+4. A polite stop or a detach, confirmed by its answer; or the volume's process is left running.
+5. The record is read. After a detach it must be detached and match the detach's seal: the id and the generation of
+   the `sealed` field of the detach's answer.
+6. The label is written, as one line, from the places the table names. No label, no resume.
+
+In every one of the four ways, every other writer is excluded from BEFORE the freeze until the device is handed to
+the vCPUs.
+
+**The resume, in this order:** connect first, on a NEW connection, never the old path (the host's cache is part of the
+disk); the full check after the connect and before the device is handed to the hypervisor; the memory image is
+loaded; the same full check AGAIN on the verified new device, before the vCPUs run. Every other writer is excluded
+throughout. A term that cannot be read is false.
+
+**The terms, and where each is read.** Four places:
+
+- `SHOW`: the answer of `sw-block ops chunk named-restore-show --name NAME --chunk-filer FILER`.
+- `STATUS`: the answer of `GET /status/durable?volume=NAME` of the volume's process.
+- `START-FROM`: the answer of `sw-block ops chunk named-start-from --name NEW --image IMAGE --chunk-filer FILER`.
+- `LOG`: the volume process's own log, a record-write line at level INFO:
+  `layout: HEAD write level=INFO ... volume_id=ID gen=A->B head_write=CAUSE ... epoch=N holder="..." claim="..."`.
+  Only a line at level INFO is an acknowledged write. A write whose outcome is unknown is logged too, at level WARN:
+  it is evidence of nothing.
+
+A read counts only under these conditions, and a read that does not count makes its terms false:
+
+- `SHOW` of the volume being paired: its `outcome` is SHOWN. Its `state` is live for the label after a polite stop
+  and at every resume, and detached, matching the detach's seal, for the label after a detach. Its numbers are
+  present, and `id`, `holder`, `copy_id` and `root` are present and not empty. The label's own holder and copy must
+  be known, also when a claim is to replace them.
+- For a clone, both `SHOW` answers must name the requested objects. The separate source image `SHOW` must be SHOWN,
+  published, with nonempty id and root; the live/holder/copy checks do not apply to that image.
+- `STATUS`: it counts one volume and lists one (`VolumeCount` 1, one entry in `Volumes`), and both its outer and its
+  inner `VolumeID` are the name that was asked for.
+
+"Label" in a cell is the value the label took, from the same place unless the cell says otherwise. The label of a
+volume started from an image is the SOURCE volume's label, written before the publish.
+
+| Term | The volume kept running | A polite stop, then a start on the same copy | A detach, then a claim | Started from an image |
+|---|---|---|---|---|
+| image hash | the platform's own hash of the image files, at the label and again at the resume: equal | the same | the same | the same |
+| id | `SHOW`: `id`, equal to the label's, which is the id of the process's own opening | `SHOW`: `id`, equal to the label's | `SHOW`: `id`, equal to the label's | NOT COMPARED: a new volume; see "new id" |
+| generation | NOT COMPARED: the holder's own checkpoints move it | `SHOW`: `gen`, exactly the label's plus one | `SHOW`: `gen`, exactly the label's plus one | NOT COMPARED: a new record; see "first opening" |
+| history | `SHOW`: `history`, equal to the label's | `SHOW`: `history`, equal to the label's | `SHOW`: `history`, equal to the label's | NOT COMPARED: a new record |
+| root | NOT COMPARED: the holder's own checkpoints change it | `SHOW`: `root`, equal to the label's | `SHOW`: `root`, equal to the label's | NOT COMPARED here; see "birth" |
+| holder and copy | NOT COMPARED under this name; see "epoch, holder and copy" | `SHOW`: `holder` and `copy_id`, both equal to the label's | `SHOW`: `holder` is the intended claimant, and `copy_id` is the copy its claim took and is not the label's. That copy is read from the claimant's `LOG`: exactly one line with `head_write=claim` for this id, from the sealed generation to the next, by the intended holder, with a `claim` that is not empty | NOT COMPARED: a new record |
+| attached, unfenced, frontier known | `STATUS`: `Volumes[].Chunk.Attached` true, `Volumes[].Chunk.Fenced` false, `Volumes[].FrontierKnown` true | the same | the same | the same, of the new volume |
+| position | NOT COMPARED: see "head position" | `STATUS`: `Volumes[].HeadLSN` and `Volumes[].Chunk.RemoteLSN`, both equal to the label's `position` from `SHOW` | the same | `STATUS` of the new volume: both equal to the label's `position` |
+| connection | the host's own listing of its initiator's devices: the guest's connection is a new one, and none from before the label is alive | the same | the same | the same |
+| same process | `STATUS`: `ProcessID`, with the operating system's pid and start time of that process: all three equal to the label's | NOT COMPARED: a new process | NOT COMPARED: a new process | NOT COMPARED: a new process |
+| epoch, holder and copy | `SHOW`: `state` live, and `epoch`, `holder`, `copy_id` equal to the label's | NOT COMPARED: see "generation" and "holder and copy" | NOT COMPARED: see "generation" and "holder and copy" | NOT COMPARED: a new record |
+| head position | `STATUS`: `Volumes[].HeadLSN`, equal to the label's, which was read from `STATUS` after the device path was closed | NOT COMPARED: see "position" | NOT COMPARED: see "position" | NOT COMPARED: see "position" |
+| the same process as before the freeze (at the label) | `STATUS`: `ProcessID`, with the operating system's pid and start time: all three equal to those recorded before the freeze | NOT COMPARED: the process has stopped | NOT COMPARED: the process has stopped | NOT COMPARED: the label is the source's |
+| the record is this process's own opening (at the label) | `SHOW`: `state` live, and `id`, `epoch`, `holder`, `copy_id` equal to those of the process's own opening, which was read before the freeze from its `LOG`: the line with `head_write=claim`, `start-restart` or `recover` | NOT COMPARED: the label is the record as the stop left it | NOT COMPARED: the label is the record as the detach left it | NOT COMPARED: the label is the source's |
+| nothing missing (at the label) | the image's hash, `STATUS` and `SHOW` were all read | NOT COMPARED as a term: a missing label is refused before any term | the same | the same |
+| new id | NOT COMPARED: the same volume | NOT COMPARED: the same volume | NOT COMPARED: the same volume | `SHOW` of the new volume: `id`, equal to `START-FROM`'s `id` and not the label's |
+| birth | NOT COMPARED: the same volume | NOT COMPARED: the same volume | NOT COMPARED: the same volume | `START-FROM`: `image_id`, equal to the label's id. `SHOW` of the image, by the image's name: `id` equal to the label's, `state` published, `root` equal to the label's |
+| size and block size | NOT COMPARED: the same volume keeps them | NOT COMPARED: the same volume keeps them | NOT COMPARED: the same volume keeps them | `START-FROM`: `size_bytes` and `block_size`, equal to the label's |
+| first opening | NOT COMPARED: no opening since the label | NOT COMPARED: see "generation" | NOT COMPARED: see "generation" | `START-FROM`: `outcome` CREATED, `state` detached, `gen` 1. `SHOW` of the new volume: `state` live, `gen` 2 |
+
+The worked example is in this module, `internal/testutil/vmpair`: `pair.go` decides after a stop or a detach,
+`kept_label.go` and `kept.go` make the label and decide for a volume kept running, `clone.go` decides for a volume
+started from an image.
+
+**Three limits of 1.2.** No command prints all the terms.
+
+- Size and block size are shown only at a volume's birth, in the answer of `named-create` or `named-start-from`
+  (`size_bytes`, `block_size`): keep them then for the label. `named-images` shows them for a published image.
+  `SHOW` and `STATUS` show neither.
+- The copy a claim took, and the opening of a process that is kept running, are shown only by the `LOG` line. No
+  command answer and no status field carries them. The start line prints the incarnation and the epoch, not the copy.
+- Two live guests started from one published image share a guest identity. That is the platform's matter.
+
+**Always a cold boot:**
+
+- after a restore, though the content would match;
+- after an unclean end, or for a guest that was not frozen from inside;
+- after a stop and a start on the same local copy, when that start found a scheduled snapshot due and took it: the
+  generation and the root moved, so the check refuses. With `--chunk-snapshot-schedule=off`, recommended for named
+  volumes, no take is due.
+
+**Why before access.** Leaving out one term can corrupt the guest with no detector firing afterwards. In controls,
+with the second read left out, a foreign block went unseen by the file-system check and by the file hashes; with the
+position left out, the damage showed only as a file-system error, the file hashes equal. A foreign write between the
+pause and the label would be taken into the label and pass both checks against a stale memory image; one after the
+last check makes memory and disk disagree; nothing detects either. Keeping other writers out is the platform's: the
+connect counters of `GET /status/nvme` show a connect only after the fact, and the target keeps no list of allowed
+hosts. No check after the fact replaces the checks before the guest's first I/O.
 
 ### After a local write or sync error
 

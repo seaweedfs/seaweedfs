@@ -2,7 +2,7 @@
 
 [![Go](https://img.shields.io/github/go-mod/go-version/seaweedfs/seaweedfs?filename=seaweed-block%2Fgo.mod)](go.mod)
 [![License](https://img.shields.io/github/license/seaweedfs/seaweedfs)](LICENSE)
-[![Status: pre-release](https://img.shields.io/badge/status-pre--release-orange)](#status)
+[![Status: first version of the 1.2 line](https://img.shields.io/badge/status-first%20version%20of%201.2-orange)](#status)
 
 **Local-first block storage for AI agents and their VMs, on your SeaweedFS.**
 
@@ -21,7 +21,9 @@ This page describes **Block 1.2: one system**. A volume is one process on one ho
 and it has one life, from create to delete. Nothing is chosen between modes. What v1.1.x called modes, and the
 volumes started with a `blockmaster`, are on [the page of the v1.1.x line](docs/v1.1/README.md).
 
-**1.2 is a pre-release: it is not released.** Do not use it for data you cannot lose.
+**Get a version from the [Releases page](https://github.com/seaweedfs/seaweedfs/releases)** (the entries named
+Seaweed Block): a name with `-rc` is a candidate. This is the first version of the 1.2 line: read
+[the limits](#what-you-accept-with-12) first. Do not use it for data you cannot lose.
 
 [Why](#why-seaweed-block) · [One system, four ideas](#one-system-four-ideas) · [The life cycle](#the-life-cycle) ·
 [A VM on the volume](#a-vm-on-the-volume) · **[Quick start](#quick-start)** · [How it works](#how-it-works) ·
@@ -90,7 +92,7 @@ filer's gRPC address: by default the filer's HTTP port plus 10000, unless `weed 
 | Create | `sw-block ops chunk named-create --name N --size-bytes BYTES --chunk-filer F` | One exclusive create of the volume's record: detached, no holder, generation 1. The size is fixed from here. | 3.39 s from the create to a device on the host (through the start and the attach; a 2 GiB volume). Most of it is the store's FIRST write after its start: the first create took 3.1 s and 7.2 s in two runs, a later create answered in under 0.1 s, and a start by name served in about 0.3 s |
 | Start | `blockvolume --named-volume N --at ID,GEN`, with the flags of the [quick start](#quick-start) | The process claims the record (a first start, or a start after a detach) or restarts on its own local copy, and serves the guest over NVMe/TCP. | a microVM's boot to its first write on the volume: 3.14 s |
 | Checkpoint | `sw-block ops chunk cut --volume N --status-addr HOST:PORT --at ID,EPOCH` | The changed 4 MiB chunks are uploaded; one conditional write switches the record to the new image. | after 100 files: 41,943,040 bytes uploaded (10 chunks); after a small change: 20,971,520 bytes (5 chunks) |
-| Stop | a polite stop (TERM) of the volume's process | Guest admission closes, one final checkpoint runs, and the process exits 0 (`stop_covered`) only when everything it acknowledged is in the store. The final checkpoint has 20 s from the signal: if it does not fit, the process exits 75 and says not committed (`stop_not_committed`) or outcome unknown (`stop_outcome_unknown`); the acknowledged writes are in the local log and the next start is on this disk. With much unpublished data, cut first, then stop; never discard the disk after an exit that is not 0. The record stays live on this host; start it again by name on the same disk. | started again on the same host: 2.85 s from the start line to reading the file back |
+| Stop | a polite stop (TERM) of the volume's process | Guest admission closes, one final checkpoint runs, and the process exits 0 (`stop_covered`) only when everything it acknowledged is in the store. The final checkpoint has 20 s from the signal: if it does not fit, the process exits 75 and says not committed (`stop_not_committed`) or outcome unknown (`stop_outcome_unknown`). A successful Flush covers prior writes; successful FUA covers that write. If a write or sync of the local store failed or may have, nothing is started for the volume in this host boot ([the manual](docs/operations-manual.md#after-a-local-write-or-sync-error)). With much unpublished data, cut first, then stop; never discard the disk after an exit that is not 0. The record stays live on this host. If the local store did not fail, start it again by name on the same disk. | started again on the same host: 2.85 s from the start line to reading the file back |
 | Detach | `sw-block ops chunk detach --volume N --status-addr HOST:PORT --at ID,EPOCH` | A final checkpoint seals the record: detached. The answer carries the seal, `"sealed":"ID,GEN"`. | with the claim below |
 | Claim | the start line again with `--at` the seal, another `--server-id`, a fresh `--durable-root` and its own addresses, on any host | A new local copy, filled from the store on demand: the volume has moved. | a move with the memory image (detach, claim elsewhere, wake): 1.141 s to the guest's first I/O |
 | Restore | `sw-block ops chunk named-restore-show --name N --chunk-filer F`, then `blockvolume --named-volume N --restore ID,GEN,HISTORY --restore-from OLD --restore-fenced off\|links` on a fresh `--durable-root` | For a volume whose host is lost, and only after the old host is fenced. The volume comes back from its last checkpoint; writes after it are lost; the guest cold boots. | host killed and its directory gone: 2.873 s to the first read elsewhere; every synced file before the last checkpoint equal, the ten files after it gone |
@@ -117,10 +119,6 @@ Four things about `--at` and the store's path, as the run showed them:
 <p align="center">
   <img src="docs/assets/block12-who-holds-the-volume.svg" alt="Who holds the volume: the states of the volume's record in the store. Created: detached, no holder. A start claims it: live on host A at a generation, with one holder and one copy; a restart on the same copy and its checkpoints leave it live on host A. A detach seals it at its last checkpoint: detached. A start elsewhere claims it: live on host B, a new copy, and the old one is void. If host A is lost and fenced, the operator's restore makes it live on host B from the last checkpoint, and later writes are lost. A detached volume can be published as an image, read-only and permanent in 1.2, from which a new volume with its own id starts, sharing the chunks; or deleted, and the name stays taken. Every change of a record is decided by conditional writes on it (a delete marks twice), and a start from an image creates a new record. A stale holder, the old process after the record moved, has its next record write refused by the store. No control process and no clock decide; a restore also rests on the operator's statement that the old host is fenced, which nothing can check. A snapshot is an entry in the record, not a state." width="100%">
 </p>
-
-> **To fill after the 24-hour run:** the measured-results figure: guest write latency, a checkpoint's time, wake
-> time, upload per byte written, each measured once, no promise. The numbers of v1.1.x are on
-> [its page](docs/v1.1/README.md#performance).
 
 ## A VM on the volume
 
@@ -150,8 +148,10 @@ The hypervisor **must pass the guest's flush to the device**. Under a drive cach
 flush to the guest, a guest `fsync` never reaches the volume. Verify the setting at the start and again after a
 memory image is loaded.
 
-> **To fill:** the link to the 1.2 operator's page (the pairing rule in full, and the three ways), once that page
-> is in the repository.
+The operations manual has the pairing rule in full, check by check:
+[a memory image and its volume](docs/operations-manual.md#a-memory-image-and-its-volume-the-pairing-rule). It also
+has the restore, with the statement that the old host is fenced:
+[the restore](docs/operations-manual.md#a-named-volume-whose-holder-is-gone-the-restore).
 
 ## Quick start
 
@@ -361,7 +361,7 @@ The operations manual has the restore of a named volume whose host is lost, step
 
 | | |
 |---|---|
-| **1.2: pre-release, not released** | Named volumes on NVMe/TCP: create, start by name, checkpoint, stop, detach, claim on another host, restore after a lost host, publish an image, start from an image, delete. Scheduled snapshots as retained points (list and delete; not readable). The three ways to sleep a VM, with the pairing rule as the platform's check. |
+| **1.2: the first version of the line** | Named volumes on NVMe/TCP: create, start by name, checkpoint, stop, detach, claim on another host, restore after a lost host, publish an image, start from an image, delete. Scheduled snapshots as retained points (list and delete; not readable). The three ways to sleep a VM, with the pairing rule as the platform's check. |
 | **iSCSI** | Present, not validated in 1.2. |
 | **Planned for 1.3, not promised** | A reader for snapshots; an interface per host; observability; release of an idle volume. |
 | **Later** | Resize. |
