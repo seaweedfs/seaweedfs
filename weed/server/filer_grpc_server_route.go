@@ -41,13 +41,14 @@ func (fs *FilerServer) writeOwner(key string) pb.ServerAddress {
 }
 
 // ownerKeepsOwnStore reports whether key's write owner is another filer that
-// is not known to run on this filer's store.
+// is not known to run on this filer's store, or to have run on it before it
+// left: a write sent to an owner that is gone fails.
 func (fs *FilerServer) ownerKeepsOwnStore(key string) bool {
 	owner := fs.writeOwner(key)
 	if owner == "" {
 		return false
 	}
-	return fs.filer.MetaAggregator == nil || !fs.filer.MetaAggregator.SharesStore(owner)
+	return fs.filer.MetaAggregator == nil || !fs.filer.MetaAggregator.RanOnThisStore(owner)
 }
 
 // forwardDeleteEntry sends the delete to its write owner. handled=false means

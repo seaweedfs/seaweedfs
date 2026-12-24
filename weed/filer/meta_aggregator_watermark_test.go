@@ -18,6 +18,7 @@ func newTestAggregator() *MetaAggregator {
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
+		leftSharedStore:        make(map[pb.ServerAddress]int64),
 	}
 	ma.peerSubscribeLoop = ma.loopSubscribeToOneFiler
 	return ma
@@ -360,10 +361,42 @@ func TestSharesStoreFollowsTheConnectedSubscription(t *testing.T) {
 	if !ma.SharesStore(shared) || ma.SharesStore(separate) {
 		t.Fatalf("shared=%v separate=%v, want true false", ma.SharesStore(shared), ma.SharesStore(separate))
 	}
+	if !ma.RanOnThisStore(shared) || ma.RanOnThisStore(separate) {
+		t.Fatal("a followed peer must answer as SharesStore does")
+	}
 
 	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(shared), IsAdd: false}, time.Now())
 	ma.notePeerStore(shared, stopShared, true)
 	if ma.SharesStore(shared) {
 		t.Fatal("a removed peer, or its exiting subscription, must not keep the shared mark")
+	}
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(separate), IsAdd: false}, time.Now())
+	if !ma.RanOnThisStore(shared) || ma.RanOnThisStore(separate) {
+		t.Fatal("what was known of a removed peer's store must stay known")
+	}
+
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(shared), IsAdd: true}, time.Now())
+	if ma.SharesStore(shared) || ma.RanOnThisStore(shared) {
+		t.Fatal("a peer that came back must not count as sharing the store before it has connected")
+	}
+}
+
+func TestRanOnThisStoreForgetsPeersRemovedLongAgo(t *testing.T) {
+	ma := newTestAggregator()
+	ma.peerSubscribeLoop = func(_ *Filer, _, _ pb.ServerAddress, _ time.Time, _ chan struct{}) {}
+	old, recent := pb.ServerAddress("10.0.0.1:8888"), pb.ServerAddress("10.0.0.2:8888")
+	for _, peer := range []pb.ServerAddress{old, recent} {
+		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer), IsAdd: true}, time.Now())
+		ma.notePeerStore(peer, ma.peerChans[peer], true)
+	}
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(old)}, time.Now())
+	ma.leftSharedStore[old] = time.Now().Add(-2 * peerResumeRetention).UnixNano()
+
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(recent)}, time.Now())
+	if ma.RanOnThisStore(old) || !ma.RanOnThisStore(recent) {
+		t.Fatalf("old=%v recent=%v, want false true", ma.RanOnThisStore(old), ma.RanOnThisStore(recent))
+	}
+	if len(ma.leftSharedStore) != 1 {
+		t.Fatalf("leftSharedStore has %d peers, want 1", len(ma.leftSharedStore))
 	}
 }
