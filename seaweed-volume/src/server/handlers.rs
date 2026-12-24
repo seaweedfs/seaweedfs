@@ -4666,6 +4666,58 @@ pub(crate) fn delete_read_option() -> ReadOption {
     }
 }
 
+/// Delete the chunks of a chunk manifest needle and return the file size it
+/// records, or `None` for any other needle. `Err` is the response to answer.
+async fn delete_manifest_chunks(
+    state: &Arc<VolumeServerState>,
+    n: &Needle,
+    del_query: &str,
+) -> Result<Option<i64>, Response> {
+    if !n.is_chunk_manifest() {
+        return Ok(None);
+    }
+    let manifest_data = if n.is_compressed() {
+        match maybe_decompress_gzip(&n.data) {
+            Ok(d) => d,
+            Err(GunzipError::TooLarge) => {
+                return Err(json_error_with_query(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "compressed manifest exceeds decompression limit",
+                    Some(del_query),
+                ));
+            }
+            Err(GunzipError::Decode) => n.data.clone(),
+        }
+    } else {
+        n.data.clone()
+    };
+
+    let manifest = match serde_json::from_slice::<ChunkManifest>(&manifest_data) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            return Err(json_error_with_query(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Load chunks manifest error: {}", e),
+                Some(del_query),
+            ));
+        }
+    };
+
+    let child_fids: Vec<String> = manifest
+        .chunks
+        .iter()
+        .map(|chunk| chunk.fid.clone())
+        .collect();
+    if let Err(e) = batch_delete_file_ids(state, &child_fids).await {
+        return Err(json_error_with_query(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Delete chunks error: {}", e),
+            Some(del_query),
+        ));
+    }
+    Ok(Some(manifest.size as i64))
+}
+
 pub async fn delete_handler(
     State(state): State<Arc<VolumeServerState>>,
     request: Request<Body>,
@@ -4700,8 +4752,8 @@ pub async fn delete_handler(
     }
 
     // Check for EC volume first (Go checks hasEcVolume before regular volume in DeleteHandler).
-    // Go's flow: FindEcVolume -> DeleteEcShardNeedle(ecVolume, n, cookie) -> writeDeleteResult
-    // DeleteEcShardNeedle: reads needle (for size + cookie validation), validates cookie, journals delete.
+    // Go's flow: FindEcVolume -> DeleteEcShardNeedle -> writeDeleteResult
+    // DeleteEcShardNeedle: reads needle, checks cookie and manifest, journals delete.
     {
         let has_ec = state.store.read().unwrap().has_ec_volume(vid);
         if has_ec {
@@ -4722,15 +4774,18 @@ pub async fn delete_handler(
                     .await;
             match ec_read_result {
                 Ok(Some(ec_needle)) => {
-                    // Step 2: Validate cookie (Go: cookie != 0 && cookie != n.Cookie)
-                    if cookie.0 != 0 && ec_needle.cookie != cookie {
+                    // Step 2: check the cookie, and delete a manifest's chunks.
+                    if ec_needle.cookie != cookie {
                         return json_error_with_query(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("Deletion Failed: unexpected cookie {:x}", cookie.0),
+                            StatusCode::BAD_REQUEST,
+                            "File Random Cookie does not match.",
                             Some(&del_query),
                         );
                     }
-                    let count = ec_needle.data_size as i64;
+                    let count = match delete_manifest_chunks(&state, &ec_needle, &del_query).await {
+                        Ok(manifest_size) => manifest_size.unwrap_or(ec_needle.size.0 as i64),
+                        Err(response) => return response,
+                    };
                     // Step 3: Journal the delete on a holder of the needle's
                     // primary data shard — Go's DeleteEcShardNeedle forwards a
                     // VolumeEcBlobDelete there rather than journaling locally,
@@ -4926,51 +4981,11 @@ pub async fn delete_handler(
     n.last_modified = del_last_modified;
     n.set_has_last_modified_date();
 
-    let mut delete_size_override = None;
-
     // If this is a chunk manifest, delete child chunks first
-    if n.is_chunk_manifest() {
-        let manifest_data = if n.is_compressed() {
-            match maybe_decompress_gzip(&n.data) {
-                Ok(d) => d,
-                Err(GunzipError::TooLarge) => {
-                    return json_error_with_query(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "compressed manifest exceeds decompression limit",
-                        Some(&del_query),
-                    );
-                }
-                Err(GunzipError::Decode) => n.data.clone(),
-            }
-        } else {
-            n.data.clone()
-        };
-
-        let manifest = match serde_json::from_slice::<ChunkManifest>(&manifest_data) {
-            Ok(manifest) => manifest,
-            Err(e) => {
-                return json_error_with_query(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Load chunks manifest error: {}", e),
-                    Some(&del_query),
-                );
-            }
-        };
-
-        let child_fids: Vec<String> = manifest
-            .chunks
-            .iter()
-            .map(|chunk| chunk.fid.clone())
-            .collect();
-        if let Err(e) = batch_delete_file_ids(&state, &child_fids).await {
-            return json_error_with_query(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Delete chunks error: {}", e),
-                Some(&del_query),
-            );
-        }
-        delete_size_override = Some(manifest.size as i64);
-    }
+    let delete_size_override = match delete_manifest_chunks(&state, &n, &del_query).await {
+        Ok(manifest_size) => manifest_size,
+        Err(response) => return response,
+    };
 
     let delete_result = {
         let vol = {
