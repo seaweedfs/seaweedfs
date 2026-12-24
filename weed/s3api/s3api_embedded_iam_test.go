@@ -3130,3 +3130,21 @@ func TestIamAuthErrorCode(t *testing.T) {
 	assert.Equal(t, "InvalidInput", iamAuthErrorCode(s3err.ErrEntityTooLarge))
 	assert.Equal(t, "IncompleteSignature", iamAuthErrorCode(s3err.ErrMissingFields))
 }
+
+// CreatePolicyVersion takes the documents CreatePolicy takes.
+func TestEmbeddedIamCreatePolicyVersionAcceptsCreatePolicyDocuments(t *testing.T) {
+	for name, document := range map[string]string{
+		"deny statement":   `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`,
+		"no s3 action":     `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:ListUsers","Resource":"*"}]}`,
+		"unlisted actions": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:RestoreObject","Resource":"arn:aws:s3:::b/*"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := NewEmbeddedIamApiForTest()
+			ctx := context.Background()
+			_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicy"}, "PolicyName": {"p"}, "PolicyDocument": {document}}, false, "")
+			require.Nil(t, iamErr)
+			_, iamErr = api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicyVersion"}, "PolicyArn": {"arn:aws:iam:::policy/p"}, "PolicyDocument": {document}, "SetAsDefault": {"true"}}, false, "")
+			require.Nil(t, iamErr)
+		})
+	}
+}
