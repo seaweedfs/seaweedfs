@@ -94,6 +94,31 @@ func TestRunFuseSetsFilerTokenFile(t *testing.T) {
 	})
 }
 
+func TestRunFuseSetsAppendDirectIO(t *testing.T) {
+	oldAppendDirectIO := mountOptions.appendDirectIO
+	oldConcurrentReaders := mountOptions.concurrentReaders
+	oldDir := mountOptions.dir
+	defer func() {
+		got := mountOptions.appendDirectIO
+		mountOptions.appendDirectIO = oldAppendDirectIO
+		mountOptions.concurrentReaders = oldConcurrentReaders
+		mountOptions.dir = oldDir
+
+		if recover() == nil {
+			t.Fatal("expected invalid concurrentReaders option to be parsed")
+		}
+		if got == nil || !*got {
+			t.Fatalf("-o appendDirectIO=true did not set mountOptions.appendDirectIO, got %v", got)
+		}
+	}()
+
+	runFuse(cmdMount, []string{
+		"/mnt",
+		"-o",
+		"appendDirectIO=true,concurrentReaders=bad",
+	})
+}
+
 func TestWaitForMountChild(t *testing.T) {
 	start := func(t *testing.T, script string) *os.Process {
 		t.Helper()

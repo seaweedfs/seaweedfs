@@ -98,6 +98,10 @@ type FileHandle struct {
 	pageWrites atomic.Uint64
 	// givenUp counts the appends that gave their bytes up unstored, before they do.
 	givenUp atomic.Uint64
+	// takenOver holds the opens a handover brought: the kernel keeps the page
+	// cache mode the mount before gave them. It is filled before the handle is
+	// in the maps and only read after.
+	takenOver map[FileHandleId]bool
 
 	// writeAfterTsNs is the latest chunk or write time the handle has seen,
 	// which a write of its own orders after.

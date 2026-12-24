@@ -186,7 +186,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
 	}
 	out.Fh = uint64(openFh)
-	out.OpenFlags = 0
+	out.OpenFlags = wfs.appendDirectIOFlag(in.Flags)
 	if wfs.option.SSES3CSIWrite {
 		out.OpenFlags = fuse.FOPEN_DIRECT_IO
 	}
@@ -302,7 +302,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		return sseStatus
 	}
 	out.Fh = uint64(openFh)
-	out.OpenFlags = openFlags
+	out.OpenFlags = openFlags | wfs.appendDirectIOFlag(in.Flags)
 	wfs.reportOpenPath(in.Flags, entryFullPath, entry)
 	return fuse.OK
 }

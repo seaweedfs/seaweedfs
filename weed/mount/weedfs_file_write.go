@@ -46,8 +46,23 @@ func (wfs *WFS) isAppendWrite(in *fuse.WriteIn) bool {
  * @param fi file information
  */
 func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (written uint32, code fuse.Status) {
+	fh := wfs.GetHandle(FileHandleId(in.Fh))
+	var givenUp uint64
+	if fh != nil && wfs.isSyncDirectWrite(fh, in) {
+		givenUp = fh.givenUp.Load()
+		// After the handle's lock is released: the flush takes it.
+		defer func() {
+			if code == fuse.OK {
+				code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+				// A flush in parallel may have given these bytes up first.
+				if code == fuse.OK && fh.givenUp.Load() != givenUp {
+					code = fuse.EIO
+				}
+			}
+		}()
+	}
+
 	if wfs.option.SSES3CSIWrite {
-		fh := wfs.GetHandle(FileHandleId(in.Fh))
 		if fh == nil {
 			return 0, fuse.EBADF
 		}
@@ -64,7 +79,6 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		return 0, fuse.Status(syscall.ENOSPC)
 	}
 
-	fh := wfs.GetHandle(FileHandleId(in.Fh))
 	if fh == nil {
 		return 0, fuse.ENOENT
 	}
@@ -73,6 +87,8 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	// Bytes are given up under this lock, so none of these yet.
+	givenUp = fh.givenUp.Load()
 	if wfs.shuttingDown.Load() {
 		return 0, fuse.EIO
 	}
@@ -111,6 +127,10 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	// is reported as a short write, or as an error to kernel writeback,
 	// which ignores the count.
 	offset := int64(in.Offset)
+	if wfs.isDirectAppend(in) {
+		// The kernel's idea of the end may be behind another mount's records.
+		offset = int64(entry.Attributes.FileSize)
+	}
 	buffered, err := fh.dirtyPages.AddPage(offset, data, fh.dirtyPages.writerPattern.IsSequentialMode(), tsNs)
 	if err != nil {
 		glog.Errorf("AddPage error: %v", err)
@@ -125,9 +145,9 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		fh.nonAppendWrite = true
 	}
 	// Only an append past all locally owned bytes needs the stored EOF guard.
-	if in.Offset > entry.Attributes.FileSize && wfs.isAppendWrite(in) {
-		if !fh.pendingAppend || in.Offset < fh.pendingAppendOffset {
-			fh.pendingAppendOffset = in.Offset
+	if offset > int64(entry.Attributes.FileSize) && wfs.isAppendWrite(in) {
+		if !fh.pendingAppend || uint64(offset) < fh.pendingAppendOffset {
+			fh.pendingAppendOffset = uint64(offset)
 		}
 		fh.pendingAppend = true
 	}
