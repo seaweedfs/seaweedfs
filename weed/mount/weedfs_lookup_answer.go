@@ -38,8 +38,11 @@ const lookupAnswerLife = 2 * time.Millisecond
 
 const lookupAnswerQuiet = time.Minute
 
-// lookupAnswerMaxChunks bounds the memory of the answers no open came for.
-const lookupAnswerMaxChunks = 100
+// These bound the memory of the answers no open came for.
+const (
+	lookupAnswerMaxChunks  = 100
+	lookupAnswerMaxContent = 16 << 10
+)
 
 var (
 	lookupAnswerSeed  = maphash.MakeSeed()
@@ -73,23 +76,25 @@ func (a *lookupAnswers) slot(inode uint64) *atomic.Pointer[lookupAnswer] {
 // keep has a filer's answer to a lookup serve the open that follows it.
 func (a *lookupAnswers) keep(answer *lookupAnswer) {
 	answer.at = lookupAnswerNow()
+	if len(answer.entry.GetChunks()) > lookupAnswerMaxChunks || len(answer.entry.Content) > lookupAnswerMaxContent {
+		return
+	}
 	// A hard-linked file changes in the directories of its other names as well.
-	if !a.quiet(answer) || len(answer.entry.HardLinkId) > 0 || len(answer.entry.GetChunks()) > lookupAnswerMaxChunks {
+	if !a.quiet(answer) || len(answer.entry.HardLinkId) > 0 {
 		return
 	}
 	a.slot(answer.inode).Store(answer)
 }
 
 // take returns the answer to the lookup that an open of inode, at path,
-// follows, or nil. The open checks that it is still quiet once its handle is in
-// place: a change before that had no handle to go to.
+// follows, or nil.
 func (a *lookupAnswers) take(path util.FullPath, inode uint64) *lookupAnswer {
 	slot := a.slot(inode)
 	answer := slot.Load()
 	if answer == nil || answer.inode != inode || !slot.CompareAndSwap(answer, nil) {
 		return nil
 	}
-	if answer.path != path || lookupAnswerNow()-answer.at > int64(lookupAnswerLife) {
+	if answer.path != path || lookupAnswerNow()-answer.at > int64(lookupAnswerLife) || !a.quiet(answer) {
 		return nil
 	}
 	return answer

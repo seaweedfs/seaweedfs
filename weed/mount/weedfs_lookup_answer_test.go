@@ -55,12 +55,13 @@ type lookupAnswerTest struct {
 	wfs   *WFS
 	fake  *lookupAnswerFiler
 	inode uint64
+	mode  uint32
 }
 
 // newLookupAnswerTest has the file f of 100 bytes on a filer, in a directory
 // that the mount does not cache and where nothing changed for an hour.
 func newLookupAnswerTest(t *testing.T) *lookupAnswerTest {
-	k := &lookupAnswerTest{T: t, wfs: newInvalidateTestWFS(t), inode: 42}
+	k := &lookupAnswerTest{T: t, wfs: newInvalidateTestWFS(t), inode: 42, mode: 0o644}
 	k.fake = &lookupAnswerFiler{hardLinkFiler: &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}}
 	k.wfs.option.FilerMountRootPath = "/"
 	k.wfs.openMtimeCache = make(map[uint64][2]int64)
@@ -78,7 +79,7 @@ func (k *lookupAnswerTest) lastChange(d time.Duration) {
 // peerWrites has another client store f with that many chunks of 100 bytes,
 // and returns the event.
 func (k *lookupAnswerTest) peerWrites(chunks int) *filer_pb.SubscribeMetadataResponse {
-	entry := &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{Inode: k.inode, FileMode: 0o644, Uid: 2000, Gid: 20, Crtime: 1, Mtime: int64(chunks)}}
+	entry := &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{Inode: k.inode, FileMode: k.mode, Uid: 2000, Gid: 20, Crtime: 1, Mtime: int64(chunks)}}
 	for i := 0; i < chunks; i++ {
 		entry.Chunks = append(entry.Chunks, linkHandleChunk(uint64(i+1), int64(i)*100))
 	}
@@ -88,6 +89,13 @@ func (k *lookupAnswerTest) peerWrites(chunks int) *filer_pb.SubscribeMetadataRes
 	old := k.fake.resolve("f")
 	stored := k.fake.store(entry)
 	return &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: stored.CommitTsNs, EventNotification: &filer_pb.EventNotification{OldEntry: old, NewEntry: stored, NewParentPath: "/"}}
+}
+
+// store has the filer store entry as it is.
+func (k *lookupAnswerTest) store(entry *filer_pb.Entry) {
+	k.fake.mu.Lock()
+	defer k.fake.mu.Unlock()
+	k.fake.store(entry)
 }
 
 func (k *lookupAnswerTest) hear(event *filer_pb.SubscribeMetadataResponse) {
@@ -184,6 +192,15 @@ func TestOpenDoesNotTakeAnOldAnswer(t *testing.T) {
 		k.hear(k.peerWrites(2))
 		k.open(syscall.O_RDONLY, 200, 1)
 	})
+	t.Run("after a peer gave access", func(t *testing.T) {
+		k := newLookupAnswerTest(t)
+		k.mode = 0o600
+		k.peerWrites(1)
+		k.lookup()
+		k.mode = 0o644
+		k.hear(k.peerWrites(2))
+		k.open(syscall.O_RDONLY, 200, 1)
+	})
 	t.Run("a peer's change during the open", func(t *testing.T) {
 		k := newLookupAnswerTest(t)
 		k.lookup()
@@ -262,6 +279,12 @@ func TestOpenDoesNotTakeAnOldAnswer(t *testing.T) {
 // A lookup leaves only answers behind that are small and that a change of the
 // file is sure to end.
 func TestLookupAnswersKept(t *testing.T) {
+	inline := func(size int) func(k *lookupAnswerTest, entry *filer_pb.Entry) {
+		return func(k *lookupAnswerTest, entry *filer_pb.Entry) {
+			entry.Content, entry.Attributes.FileSize = make([]byte, size), uint64(size)
+			k.store(entry)
+		}
+	}
 	for _, tc := range []struct {
 		name    string
 		chunks  int
@@ -270,11 +293,11 @@ func TestLookupAnswersKept(t *testing.T) {
 	}{
 		{"most chunks", lookupAnswerMaxChunks, nil, 0},
 		{"too many chunks", lookupAnswerMaxChunks + 1, nil, 1},
+		{"most content", 0, inline(lookupAnswerMaxContent), 0},
+		{"too much content", 0, inline(lookupAnswerMaxContent + 1), 1},
 		{"hard link", 1, func(k *lookupAnswerTest, entry *filer_pb.Entry) {
 			entry.HardLinkId, entry.HardLinkCounter = []byte("0123456789abcdef\x01"), 2
-			k.fake.mu.Lock()
-			defer k.fake.mu.Unlock()
-			k.fake.store(entry)
+			k.store(entry)
 		}, 1},
 		{"no filer's signature", 1, func(k *lookupAnswerTest, entry *filer_pb.Entry) { k.fake.unsigned = true }, 1},
 		{"writes through the gateway", 1, func(k *lookupAnswerTest, entry *filer_pb.Entry) { k.wfs.option.SSES3CSIWrite = true }, 1},
@@ -286,7 +309,7 @@ func TestLookupAnswersKept(t *testing.T) {
 				tc.prepare(k, event.EventNotification.NewEntry)
 			}
 			k.lookup()
-			k.open(syscall.O_RDONLY, uint64(tc.chunks)*100, tc.asks)
+			k.open(syscall.O_RDONLY, filer.FileSize(k.fake.stored("f")), tc.asks)
 		})
 	}
 	t.Run("open file", func(t *testing.T) {
@@ -310,6 +333,18 @@ func TestLookupAnswersKept(t *testing.T) {
 			t.Error("the answer serves an open of another path")
 		}
 	})
+}
+
+// A handle whose entry is out of date is never there for another open to find.
+func TestHandleNotPreparedIsNotInTheMap(t *testing.T) {
+	k := newLookupAnswerTest(t)
+	fh, _, existed, again := k.wfs.fhMap.acquireFileHandle(k.wfs, k.inode, k.fake.stored("f"), 1, 7, false, nil, func(*FileHandle) bool { return false })
+	if fh != nil || existed || !again {
+		t.Errorf("got the handle %v, existed %v, again %v", fh, existed, again)
+	}
+	if _, found := k.wfs.fhMap.FindFileHandle(k.inode); found {
+		t.Error("the handle is in the map")
+	}
 }
 
 // Every request that changes an entry ends the answer for it, whether or not

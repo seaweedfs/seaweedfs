@@ -43,7 +43,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		var entry *filer_pb.Entry
 		var entryVersionTsNs entryVersion
 		var heldLinkId []byte
-		var answer *lookupAnswer
+		var prepare func(fh *FileHandle) bool
 		freshLookup := false
 		existingFh, found := wfs.fhMap.FindFileHandle(inode)
 		if found {
@@ -55,11 +55,14 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			entryVersionTsNs = entryVersion{tsNs: existingFh.entryVersionTsNs.Load(), signature: existingFh.entryVersionSignature.Load()}
 			heldLinkId = existingFh.baseEntry.Load().GetHardLinkId()
 		} else {
+			var answer *lookupAnswer
 			if flags&fuse.O_ANYWRITE == 0 {
 				answer = wfs.lookupAnswers.take(path, inode)
 			}
 			if answer != nil {
 				entry, entryVersionTsNs, status = answer.entry.ToProtoEntry(), answer.version, fuse.OK
+				// A change that ended the answer found no handle to go to.
+				prepare = func(*FileHandle) bool { return wfs.lookupAnswers.quiet(answer) }
 			} else {
 				entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
 			}
@@ -107,7 +110,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		}
 		// need to AcquireFileHandle again to ensure correct handle counter
 		var existed, draining bool
-		fileHandle, openFh, existed, draining = wfs.fhMap.acquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0, existingFh, nil)
+		fileHandle, openFh, existed, draining = wfs.fhMap.acquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0, existingFh, prepare)
 		if draining {
 			// A RELEASE slipped between waitForPendingAsyncFlush and this
 			// attach: the handle's last open closed and its deferred flush
@@ -120,10 +123,6 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		fileHandle.RememberPath(path)
 		if !existed {
 			wfs.exportedHandles.AcquireHandle(inode, path)
-		}
-		if answer != nil && !wfs.lookupAnswers.quiet(answer) {
-			wfs.ReleaseHandle(openFh)
-			continue
 		}
 		if existed && freshLookup {
 			// Another opener created the handle while our lookup was in flight;
