@@ -329,7 +329,7 @@ func (c *nvmeInitiator) tryRead(lba uint64, n int) ([]byte, error) {
 // rewritten and a second cut starts; the holder is SIGKILLed after a delay.
 // The kill counts as mid-upload only if (cutKillOutcome) the HEAD's current
 // root did not move, the HEAD holds this cut's open session, and chunk
-// objects of it reached the filer (a cut's session-begin also writes the HEAD,
+// objects of it (pool files of v1, not segments or roots) reached the filer (a cut's session-begin also writes the HEAD,
 // so its generation is no sign of a commit); else the
 // delay is adapted (shorter if the cut had committed, longer if nothing was
 // uploaded) and the step repeats with a new image, up to cutCrashAttempts
@@ -394,6 +394,23 @@ func TestProcedureCrashDuringACut(t *testing.T) {
 		}
 		return h
 	}
+	shown, _ := env.h.command(t, env.chunkShow()...)
+	volDir, err := shownVolumeDir(shown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// chunks is the set of v1's chunk objects in the store: pool/<shard>/<chunk>
+	// files of its own directory only (cutChunkObject).
+	chunks := func() map[string]bool {
+		got := map[string]bool{}
+		f1FilerCount(t, env, func(full string, dir bool) bool {
+			if cutChunkObject(env.chunkPath, volDir, full, dir) {
+				got[full] = true
+			}
+			return false
+		})
+		return got
+	}
 
 	env.writeCutCrashImage(t, 'A')
 	cutStart := time.Now()
@@ -403,7 +420,7 @@ func TestProcedureCrashDuringACut(t *testing.T) {
 	for attempt := 1; attempt <= cutCrashAttempts && !landed; attempt++ {
 		img++
 		env.writeCutCrashImage(t, img)
-		before, chunks := head(), f1SegObjects(t, env)
+		before, had := head(), chunks()
 		done := make(chan int, 1)
 		go func() {
 			_, _, code := env.h.run(t, cut...)
@@ -414,7 +431,7 @@ func TestProcedureCrashDuringACut(t *testing.T) {
 		code := <-done
 		after := head()
 		r := cutKillReading{currentBefore: string(before.Current), currentAfter: string(after.Current),
-			sessionBefore: before.Activity.Session, sessionAfter: after.Activity.Session, newChunks: f1SegObjects(t, env) - chunks}
+			sessionBefore: before.Activity.Session, sessionAfter: after.Activity.Session, newChunks: newIn(chunks(), had)}
 		outcome := cutKillOutcome(r)
 		t.Logf("attempt %d: killed at %s: %s (current %s -> %s, session %q -> %q, %d new chunk objects, HEAD gen %d -> %d, CLI exit %d)",
 			attempt, delay, outcome, r.currentBefore, r.currentAfter, r.sessionBefore, r.sessionAfter, r.newChunks, before.Gen, after.Gen, code)

@@ -1,6 +1,62 @@
 package main_test
 
-import "testing"
+import (
+	"encoding/json"
+	"fmt"
+	"path"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+)
+
+// shownVolumeDir is the volume's directory under the chunk path, from the
+// "volume" record of ops chunk show: ids/<id> for an object-named volume,
+// else <name>-<id[:8]>.
+func shownVolumeDir(out string) (string, error) {
+	var shown struct {
+		Volume *layout.Volume `json:"volume"`
+	}
+	if err := json.Unmarshal([]byte(out), &shown); err != nil || shown.Volume == nil || shown.Volume.ID == (layout.VolumeID{}) {
+		return "", fmt.Errorf("chunk show stdout has no volume record: %v: %q", err, out)
+	}
+	if shown.Volume.Format == layout.VolumeFormatNamed {
+		return path.Join(layout.NamedObjectsDir, shown.Volume.ID.String()), nil
+	}
+	return layout.VolumeDir(shown.Volume.Name, shown.Volume.ID), nil
+}
+
+// cutChunkObject reports whether the filer entry full is a chunk object of
+// the volume in volDir: a file at <chunkPath>/<volDir>/pool/<shard>/<name>
+// whose name parses as a chunk of that shard. Segments, roots, records,
+// directories and other volumes' objects are not.
+func cutChunkObject(chunkPath, volDir, full string, dir bool) bool {
+	if dir {
+		return false
+	}
+	rel, ok := strings.CutPrefix(full, path.Join(chunkPath, volDir, layout.PoolDir)+"/")
+	if !ok {
+		return false
+	}
+	shard, name, ok := strings.Cut(rel, "/")
+	if !ok || strings.Contains(name, "/") {
+		return false
+	}
+	c, err := layout.ParseChunkName(name)
+	return err == nil && strconv.FormatUint(layout.Shard(c.Index), 10) == shard
+}
+
+// newIn counts the keys of after that before does not hold.
+func newIn(after, before map[string]bool) int {
+	n := 0
+	for k := range after {
+		if !before[k] {
+			n++
+		}
+	}
+	return n
+}
 
 // cutKillReading is what one kill-during-a-cut attempt observed: the HEAD's
 // current root and open session before the cut and after the kill (before any
@@ -61,5 +117,85 @@ func TestCutKillOutcomeReadsTheRootNotTheGeneration(t *testing.T) {
 		if got := cutKillOutcome(c.r); got != c.want {
 			t.Errorf("%s: %s; want %s", c.name, got, c.want)
 		}
+	}
+}
+
+// The chunk witness counts pool files of the volume and nothing else: a cut
+// that uploaded ten chunks before any segment counts ten; one that wrote only
+// segment metadata, roots, records or another volume's chunks counts zero.
+func TestCutChunkObjectCountsOnlyTheVolumesPoolFiles(t *testing.T) {
+	const base, vol, other = "/buckets/chunks", "v1-0123abcd", "v2-89abcdef"
+	hash := strings.Repeat("ab", 32)
+	chunk := func(vol string, idx uint64, g string) string {
+		return path.Join(base, vol, layout.PoolDir, strconv.FormatUint(layout.Shard(idx), 10), strconv.FormatUint(idx, 10)+"-"+hash+g)
+	}
+	type entry struct {
+		full string
+		dir  bool
+	}
+	count := func(es []entry) int {
+		n := 0
+		for _, e := range es {
+			if cutChunkObject(base, vol, e.full, e.dir) {
+				n++
+			}
+		}
+		return n
+	}
+	var poolOnly []entry
+	for i := uint64(0); i < 10; i++ {
+		poolOnly = append(poolOnly, entry{chunk(vol, i, "-g8"), false})
+	}
+	poolOnly = append(poolOnly, entry{path.Join(base, vol, layout.PoolDir), true}, entry{path.Join(base, vol, layout.PoolDir, "0"), true})
+	segOnly := []entry{
+		{path.Join(base, vol, layout.SegDir, "0-"+hash+"-g8"), false},
+		{path.Join(base, vol, layout.SegDir), true},
+		{path.Join(base, vol, layout.RootDir, hash+"-g8"), false},
+		{path.Join(base, vol, "HEAD"), false},
+		{path.Join(base, vol, "VOLUME"), false},
+	}
+	stray := []entry{
+		{chunk(other, 3, "-g8"), false},                                             // another volume's chunk
+		{path.Join(base, vol, layout.PoolDir, "1", "3-"+hash+"-g8"), false},         // wrong shard for index 3
+		{path.Join(base, vol, layout.PoolDir, "0", "not-a-chunk"), false},           // not a chunk name
+		{path.Join(base, vol, layout.PoolDir, "0", "x", "3-"+hash), false},          // nested below a shard
+		{path.Join(base, vol+"x", layout.PoolDir, "0", "3-"+hash), false},           // a volume dir sharing the prefix
+		{path.Join(base, vol, layout.PoolDir, "0", strconv.Itoa(3)+"-"+hash), true}, // a directory with a chunk name
+	}
+	if got := count(poolOnly); got != 10 {
+		t.Errorf("pool-only (ten chunks, no segment): %d; want 10", got)
+	}
+	if got := count(segOnly); got != 0 {
+		t.Errorf("seg-only (segment, root, records): %d; want 0", got)
+	}
+	if got := count(stray); got != 0 {
+		t.Errorf("stray entries: %d; want 0", got)
+	}
+	if got := count([]entry{{chunk(vol, 12345, ""), false}}); got != 1 {
+		t.Errorf("a chunk with no session part in shard 1: %d; want 1", got)
+	}
+	before := map[string]bool{chunk(vol, 0, "-g8"): true}
+	after := map[string]bool{chunk(vol, 0, "-g8"): true, chunk(vol, 1, "-g9"): true}
+	if n := newIn(after, before); n != 1 {
+		t.Errorf("newIn: %d; want 1", n)
+	}
+}
+
+func TestShownVolumeDir(t *testing.T) {
+	id := layout.VolumeID{0x01, 0x23, 0xab, 0xcd, 5: 9}
+	for _, c := range []struct {
+		v    layout.Volume
+		want string
+	}{
+		{layout.Volume{ID: id, Name: "v1", Format: layout.VolumeFormat}, "v1-0123abcd"},
+		{layout.Volume{ID: id, Name: "v1", Format: layout.VolumeFormatNamed}, path.Join(layout.NamedObjectsDir, id.String())},
+	} {
+		b, _ := json.Marshal(map[string]any{"volume": c.v})
+		if got, err := shownVolumeDir(string(b)); err != nil || got != c.want {
+			t.Errorf("format %d: %q %v; want %q", c.v.Format, got, err, c.want)
+		}
+	}
+	if _, err := shownVolumeDir(`{"head":{}}`); err == nil {
+		t.Error("no volume record: no error")
 	}
 }
