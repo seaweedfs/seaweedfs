@@ -110,7 +110,7 @@ func (ma *MetaAggregator) appendWaitingEventsBatch() (more bool) {
 // waited waitingEventsMaxAge, also when no peer reports anything by then.
 // Caller must hold peerWatermarksLock.
 func (ma *MetaAggregator) armWaitingReleaseLocked() {
-	if len(ma.waitingEvents) == 0 {
+	if len(ma.waitingEvents) == 0 || ma.MetaLogBuffer.IsStopping() {
 		return
 	}
 	at := ma.waitingEvents[0].tsNs + int64(waitingEventsMaxAge)

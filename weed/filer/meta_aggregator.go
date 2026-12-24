@@ -768,6 +768,11 @@ func (ma *MetaAggregator) Shutdown() {
 			// aggregator instead of outliving it.
 			if ma.MetaLogBuffer != nil {
 				ma.MetaLogBuffer.ShutdownLogBuffer()
+				ma.peerWatermarksLock.Lock()
+				if ma.waitingReleaseTimer != nil {
+					ma.waitingReleaseTimer.Stop()
+				}
+				ma.peerWatermarksLock.Unlock()
 				ma.MetaLogBuffer.WaitForShutdown()
 			}
 			return

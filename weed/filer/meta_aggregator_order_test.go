@@ -168,6 +168,17 @@ func TestAgedPeerEventIsAppendedWithoutAPeerReport(t *testing.T) {
 	expectAppended(t, ma, "once it waited long enough", aging)
 }
 
+// The shutdown leaves no release timer behind.
+func TestShutdownStopsTheWaitingRelease(t *testing.T) {
+	a, silent := pb.ServerAddress("a:8888"), pb.ServerAddress("silent:8888")
+	ma := newOrderTestAggregator(t, a, silent)
+	deliver(t, ma, a, time.Now().UnixNano())
+	ma.Shutdown()
+	if ma.waitingReleaseTimer.Stop() {
+		t.Fatal("the release timer is still set after the shutdown")
+	}
+}
+
 // The events that wait take only so much memory. Past that, the earliest wait no
 // longer.
 func TestWaitingEventsTakeLimitedMemory(t *testing.T) {
