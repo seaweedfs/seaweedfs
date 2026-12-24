@@ -14,9 +14,9 @@ import (
 // behind the records of other mounts, and sends whole pages later without
 // saying that they were appended.
 //
-// An open with O_APPEND therefore bypasses the page cache (FOPEN_DIRECT_IO):
-// each write(2) up to the request size arrives whole, at once and marked as an
-// append, and is placed at the end of the file here.
+// With Option.AppendDirectIO an open with O_APPEND therefore bypasses the page
+// cache (FOPEN_DIRECT_IO): each write(2) up to the request size arrives whole,
+// at once and marked as an append, and is placed at the end of the file here.
 //
 // The price is that such an open cannot be mapped with MAP_SHARED, and that the
 // kernel does not cache its reads. A mount that is the only writer of its files
