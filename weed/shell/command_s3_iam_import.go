@@ -73,7 +73,7 @@ func (c *commandS3IAMImport) Do(args []string, commandEnv *CommandEnv, writer io
 			return err
 		})
 		if err != nil {
-			return fmt.Errorf("put policy %s: %w", policy.Name, err)
+			return fmt.Errorf("put policy %s: %w; the users, service accounts and groups were not imported", policy.Name, err)
 		}
 	}
 
