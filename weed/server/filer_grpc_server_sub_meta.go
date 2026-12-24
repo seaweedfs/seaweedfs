@@ -1100,6 +1100,8 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		// Sampled before the read: a contiguous (unrefused) read delivers
 		// every event whose original timestamp is at or below this.
 		preMemDeliveryLowTsNs := fs.filer.MetaAggregator.PeerLowWatermarkTsNs()
+		// Before the read too: this event is not in the buffer it reads.
+		waitingTsNs := fs.filer.MetaAggregator.FirstWaitingEventTsNs()
 
 		diskReprobeDue := false
 		lastReadTime, isDone, readInMemoryLogErr = fs.filer.MetaAggregator.MetaLogBuffer.LoopProcessLogData(aggReaderName, lastReadTime, req.UntilNs, func() bool {
@@ -1163,6 +1165,15 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		}
 		if isDone {
 			if diskReprobeDue {
+				continue
+			}
+			if waitingTsNs != 0 && waitingTsNs <= req.UntilNs {
+				// A read with an end stops at the end of the buffer, but an event
+				// it asks for was still waiting to be appended.
+				heldAtTsNs = waitingTsNs
+				if !waitHeld("memory", deliveryChan) {
+					return nil
+				}
 				continue
 			}
 			return nil
@@ -1612,6 +1623,10 @@ func (fs *FilerServer) maybeSendIdleHeartbeat(req *filer_pb.SubscribeMetadataReq
 		return lastHeartbeatNs
 	}
 	isLocalStream := fs.filer != nil && logBuffer == fs.filer.LocalMetaLogBuffer
+	if !isLocalStream && fs.filer != nil && fs.filer.MetaAggregator != nil && fs.filer.MetaAggregator.FirstWaitingEventTsNs() != 0 {
+		// the same, only that the data is not in the buffer yet
+		return lastHeartbeatNs
+	}
 	interval := idleHeartbeatInterval
 	if isLocalStream && fs.filer.MetaAggregator != nil && fs.filer.MetaAggregator.HasRemotePeers() {
 		interval = peerDeliveryClaimInterval
