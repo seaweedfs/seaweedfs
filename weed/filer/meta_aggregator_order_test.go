@@ -70,6 +70,17 @@ func expectAppended(t *testing.T, ma *MetaAggregator, when string, want ...int64
 	}
 }
 
+// expectAppendedWhileWaiting is expectAppended for as long as the event of
+// waitingTsNs is younger than waitingEventsMaxAge: once it is not, the release
+// timer may have appended it.
+func expectAppendedWhileWaiting(t *testing.T, ma *MetaAggregator, waitingTsNs int64, want ...int64) {
+	t.Helper()
+	got := appended(t, ma)
+	if time.Now().Before(time.Unix(0, waitingTsNs).Add(waitingEventsMaxAge)) && !slices.Equal(got, want) {
+		t.Fatalf("the aggregated log has %v while the event of %d waits, want %v", got, waitingTsNs, want)
+	}
+}
+
 // deliver does what the stream of a peer does with an event.
 func deliver(t *testing.T, ma *MetaAggregator, peer pb.ServerAddress, tsNs int64) int64 {
 	t.Helper()
@@ -136,7 +147,7 @@ func TestPeerEventWaitsNoLongerThanTheSubscribers(t *testing.T) {
 
 	deliver(t, ma, a, old)
 	deliver(t, ma, a, aging)
-	expectAppended(t, ma, "with one event that is old enough", old)
+	expectAppendedWhileWaiting(t, ma, aging, old)
 	time.Sleep(time.Until(time.Unix(0, aging).Add(waitingEventsMaxAge + time.Millisecond)))
 	ma.advancePeerWatermark(a, aging) // says nothing new
 	expectAppended(t, ma, "when the other one is as old", old, aging)
@@ -150,7 +161,7 @@ func TestAgedPeerEventIsAppendedWithoutAPeerReport(t *testing.T) {
 	aging := time.Now().Add(-waitingEventsMaxAge + time.Second).UnixNano()
 
 	deliver(t, ma, a, aging)
-	expectAppended(t, ma, "before it waited long enough")
+	expectAppendedWhileWaiting(t, ma, aging)
 	for deadline := time.Now().Add(10 * time.Second); len(appended(t, ma)) == 0 && time.Now().Before(deadline); {
 		time.Sleep(10 * time.Millisecond)
 	}
