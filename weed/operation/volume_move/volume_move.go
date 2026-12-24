@@ -34,8 +34,9 @@ var copyCheckTimeout = 10 * time.Minute
 var ErrSourceKeptReadonly = errors.New("the source volume is deliberately kept readonly")
 
 // ErrSourceGone marks a move that failed because the source answers that it no
-// longer has the volume, such as one deleted with its collection after the
-// caller planned the move. The move leaves no copy of it on the target.
+// longer has the volume, such as one deleted with its collection, or unmounted,
+// after the caller planned the move. The move leaves no copy of it on the
+// target.
 var ErrSourceGone = errors.New("the source no longer has the volume")
 
 // VolumeMoveOptions control LiveMoveVolume.

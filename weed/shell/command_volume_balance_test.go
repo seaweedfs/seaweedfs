@@ -899,7 +899,9 @@ func balanceTestCommand(volumesPerExec, maxParallelization int) *commandVolumeBa
 func TestBalanceSkipsVolumesDeletedMeanwhile(t *testing.T) {
 	for _, maxParallelization := range []int{1, 4} {
 		t.Run(fmt.Sprintf("maxParallelization=%d", maxParallelization), func(t *testing.T) {
-			source, target, nodes := balanceTestNodes(t, 1, 2)
+			// With half of its volumes gone the source is at the ideal ratio of
+			// the topology as it was read, though it has all of the others.
+			source, target, nodes := balanceTestNodes(t, 1, 2, 3, 4)
 			c := balanceTestCommand(0, maxParallelization)
 			if err := balanceNodes(c, nodes); err != nil {
 				t.Fatalf("a deleted volume stopped the balance: %v", err)
@@ -908,24 +910,24 @@ func TestBalanceSkipsVolumesDeletedMeanwhile(t *testing.T) {
 			moved := 0
 			for id := uint32(1); id <= 8; id++ {
 				onSource, onTarget := source.find(id) == nil, target.find(id) == nil
-				if id <= 2 && (onSource || onTarget) {
+				if id <= 4 && (onSource || onTarget) {
 					t.Errorf("volume %d exists again", id)
 				}
-				if id > 2 && onSource == onTarget {
+				if id > 4 && onSource == onTarget {
 					t.Errorf("volume %d: on source %v, on target %v, want it on one", id, onSource, onTarget)
 				}
 				if onTarget {
 					moved++
 				}
 			}
-			if moved == 0 {
-				t.Error("no volume was moved")
+			if moved != 2 {
+				t.Errorf("moved %d of the 4 volumes left, want 2", moved)
 			}
 			if c.movedCount != moved {
 				t.Errorf("counted %d moves, want %d", c.movedCount, moved)
 			}
 			// The deleted ones count as data of neither server.
-			for i, want := range []int{6 - moved, moved} {
+			for i, want := range []int{4 - moved, moved} {
 				disk := nodes[i].info.DiskInfos[""]
 				if len(disk.VolumeInfos) != want || disk.VolumeCount != int64(want) {
 					t.Errorf("server %d: %d volumes and a count of %d in the plan, want %d", i, len(disk.VolumeInfos), disk.VolumeCount, want)

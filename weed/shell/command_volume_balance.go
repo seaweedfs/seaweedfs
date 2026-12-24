@@ -46,6 +46,9 @@ type commandVolumeBalance struct {
 	movedCount         int
 	byDiskUsage        bool
 	balanceMu          sync.Mutex
+	// volumesGone is set once a move found its volume deleted, until the ideal
+	// ratio is taken again without it.
+	volumesGone bool
 
 	// diskUsageHighWaterPercent skips a move target whose physical disk used%
 	// is at or above this mark. 0 or >=100 disables the gate.
@@ -719,6 +722,14 @@ func (c *commandVolumeBalance) balanceSelectedVolume(diskType types.DiskType, vo
 		if err := c.executeBalanceMoves(maxParallelization, moves, volumeReplicas, failedTargets); err != nil {
 			return err
 		}
+		if c.volumesGone {
+			// The ideal counted them, and is too high for the rest.
+			c.volumesGone = false
+			nodesWithCapacity, capacityFunc, idealVolumeRatio, volumeSizeLimitMb, ok = c.planBalance(diskType, nodes)
+			if !ok {
+				return nil
+			}
+		}
 	}
 }
 
@@ -780,6 +791,7 @@ func (c *commandVolumeBalance) failBalanceMove(move volumeBalanceMove, volumeRep
 		// there is nothing left to move, and the other volumes still are.
 		fmt.Fprintf(os.Stdout, "  skipping volume %d: it is no longer on %s\n", move.volume.Id, move.source.info.Id)
 		forgetVolume(move.source, move.volume)
+		c.volumesGone = true
 		return nil
 	}
 	if strings.Contains(err.Error(), util.ErrVolumeNoSpaceLeft) {
