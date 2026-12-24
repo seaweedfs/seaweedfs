@@ -44,6 +44,7 @@ import (
 //	                            the chunk list its uploads built, exists only in the handle.
 //	dirtyPages                  empty: unflushed data cannot be carried; a new page writer is built.
 //	appendUnsettled             empty: an append of unknown outcome is settled by this process first.
+//	appendKept                  dropped: it names the record of a dirty handle, which does not cross.
 //	nonAppendWrite              crosses as appends_only, its negation, so an absent word (an older
 //	                            sender) reads as set: not known, the ordinary flush.
 //	pendingAttrs                empty: only an unlinked file's handle crosses dirty, and it never flushes.
