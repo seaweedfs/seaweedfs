@@ -334,6 +334,7 @@ core/host/volume/status_server.go	NONE: outside-model-scope: Status reporting is
 core/host/volume/workspace_lease.go	NONE: outside-model-scope: Master lease scheduling and revoke RPC/ACK are outside the signed holder model.
 core/host/volume/workspace_runtime.go	FormatGate.Renew
 core/host/volume/workspace_startup.go	FormatGate.Renew
+core/launcher/k8s_client.go	NONE: outside-model-scope: the launcher's Kubernetes API client; no record read or write
 core/lifecycle/store.go	NONE: outside-model-scope: Lifecycle metadata is a separate store and no signed record action writes it.
 core/replication/peer.go	Promotion.Ship1
 core/replication/peer.go	Promotion.Ship2

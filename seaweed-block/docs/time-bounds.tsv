@@ -268,8 +268,8 @@ core/hostlimit/limiter.go	lockGuard	time.Now().Add	1	per-call	NONE: no model row
 core/hostlimit/limiter.go	Limiter.Admit	time.AfterFunc	1	no-progress-window	NONE: no model row maps this file yet	an upload slot expires only after NoProgress without progress
 core/hostlimit/limiter.go	Limiter.WaitUpload	time.NewTimer	1	per-call	NONE: no model row maps this file yet	one bounded wait
 core/hostlimit/pending.go	holdSharedBounded	time.Now().Add	1	per-call	NONE: no model row maps this file yet	one bounded shared hold
-core/launcher/k8s_client.go	NewKubernetesDeploymentClient	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
-core/launcher/k8s_client.go	NewInClusterDeploymentClient	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
+core/launcher/k8s_client.go	NewKubernetesDeploymentClient	http.Client.Timeout	1	per-call	NONE: outside-model-scope: A request of the launcher's Kubernetes API client; outside the signed Block12 transitions.	one HTTP request
+core/launcher/k8s_client.go	NewInClusterDeploymentClient	http.Client.Timeout	1	per-call	NONE: outside-model-scope: A request of the launcher's Kubernetes API client; outside the signed Block12 transitions.	one HTTP request
 core/ops/authority_rebuild_runtime_http.go	NewHTTPAuthorityRebuildRuntime	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/authority_rebuild_runtime_http.go	HTTPAuthorityRebuildRuntime.ExecuteRebuild	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/failback_runtime_http.go	NewHTTPFailbackRuntime	http.Client.Timeout	1	per-call	NONE: no model row maps this file yet	one HTTP request

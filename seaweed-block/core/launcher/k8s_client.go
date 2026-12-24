@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,6 +34,7 @@ type KubernetesDeploymentClientConfig struct {
 
 type KubernetesDeploymentClient struct {
 	baseURL      string
+	base         *url.URL // baseURL parsed once; never nil
 	token        string
 	fieldManager string
 	httpClient   *http.Client
@@ -64,8 +66,20 @@ func NewKubernetesDeploymentClient(cfg KubernetesDeploymentClientConfig) *Kubern
 		}
 		cfg.HTTPClient = &http.Client{Transport: transport, Timeout: 10 * time.Second}
 	}
+	baseURL := strings.TrimRight(cfg.BaseURL, "/")
+	// The base URL is parsed here, once. One that does not parse is kept as
+	// a configuration error, as a bad CA file is: every call returns it and
+	// sends nothing.
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		base = &url.URL{}
+		if configErr == nil {
+			configErr = fmt.Errorf("launcher: parse Kubernetes base URL: %w", err)
+		}
+	}
 	return &KubernetesDeploymentClient{
-		baseURL:      strings.TrimRight(cfg.BaseURL, "/"),
+		baseURL:      baseURL,
+		base:         base,
 		token:        cfg.Token,
 		fieldManager: cfg.FieldManager,
 		httpClient:   cfg.HTTPClient,
@@ -97,7 +111,7 @@ func NewInClusterDeploymentClient() (*KubernetesDeploymentClient, error) {
 		}
 	}
 	return NewKubernetesDeploymentClient(KubernetesDeploymentClientConfig{
-		BaseURL:    "https://" + host + ":" + port,
+		BaseURL:    "https://" + net.JoinHostPort(host, port), // brackets for an IPv6 host
 		Token:      strings.TrimSpace(string(tokenRaw)),
 		HTTPClient: &http.Client{Transport: transport, Timeout: 10 * time.Second},
 	}), nil
@@ -167,9 +181,9 @@ func (c *KubernetesDeploymentClient) DeleteDeployment(ctx context.Context, ident
 }
 
 func (c *KubernetesDeploymentClient) apiPath(namespace, resource string) *url.URL {
-	u, _ := url.Parse(c.baseURL)
+	u := *c.base
 	u.Path = "/apis/apps/v1/namespaces/" + url.PathEscape(namespace) + "/" + resource
-	return u
+	return &u
 }
 
 func (c *KubernetesDeploymentClient) doJSON(req *http.Request, want int, out any) error {
