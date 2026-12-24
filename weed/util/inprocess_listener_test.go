@@ -14,7 +14,7 @@ import (
 
 func TestInProcessListenerServesDialsToItsAddress(t *testing.T) {
 	const address = "127.0.0.1:1"
-	l := NewInProcessListener(address, nil)
+	l := NewInProcessListener(address, 0, nil)
 	var remote string
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		remote = r.RemoteAddr
@@ -45,8 +45,8 @@ func TestInProcessListenerServesDialsToItsAddress(t *testing.T) {
 
 func TestInProcessServerClosesIdleConnections(t *testing.T) {
 	const address = "127.0.0.1:6"
-	l := NewInProcessListener(address, nil)
-	server := &http.Server{Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), IdleTimeout: 50 * time.Millisecond}
+	l := NewInProcessListener(address, 50*time.Millisecond, nil)
+	server := &http.Server{Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})}
 	go server.Serve(l)
 	defer server.Close()
 
@@ -70,6 +70,52 @@ func TestInProcessServerClosesIdleConnections(t *testing.T) {
 	}
 }
 
+func TestInProcessServerEndsAResponseNobodyReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const address = "127.0.0.1:8"
+		const timeout = time.Second
+		l := NewInProcessListener(address, timeout, nil)
+		defer l.Close()
+		written := make(chan error, 1)
+		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, err := w.Write(make([]byte, 8<<20))
+			written <- err
+		})}
+		go server.Serve(l)
+		defer server.Close()
+
+		c, ok, err := DialInProcess(context.Background(), address, nil)
+		if !ok || err != nil {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+		defer c.Close()
+		if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 4<<10)
+		for range 12 {
+			time.Sleep(timeout / 4)
+			if _, err := io.ReadFull(resp.Body, buf); err != nil {
+				t.Fatalf("a slow reader that keeps reading was cut off: %v", err)
+			}
+		}
+		time.Sleep(2 * timeout)
+		synctest.Wait()
+		select {
+		case err := <-written:
+			if err == nil {
+				t.Fatal("the response write succeeded with nobody reading it")
+			}
+		default:
+			t.Fatal("a response nobody reads still waits after the idle timeout")
+		}
+	})
+}
+
 func TestDialInProcessWithoutListener(t *testing.T) {
 	if _, ok, err := DialInProcess(context.Background(), "127.0.0.1:2", nil); ok || err != nil {
 		t.Fatalf("ok=%v err=%v, want no in-process listener", ok, err)
@@ -79,7 +125,7 @@ func TestDialInProcessWithoutListener(t *testing.T) {
 func TestDialInProcessHonorsContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const address = "127.0.0.1:3"
-		l := NewInProcessListener(address, nil)
+		l := NewInProcessListener(address, 0, nil)
 		defer l.Close()
 		accepted := make(chan net.Conn, 1)
 		go func() {
@@ -108,7 +154,7 @@ func TestDialInProcessAsksWhetherTheHostIsAdmitted(t *testing.T) {
 	const address = "127.0.0.1:4"
 	admitted := false
 	var asked string
-	l := NewInProcessListener(address, func(host string) bool {
+	l := NewInProcessListener(address, 0, func(host string) bool {
 		asked = host
 		return admitted
 	})
@@ -136,7 +182,7 @@ func TestDialInProcessComesFromTheBindAddress(t *testing.T) {
 	t.Cleanup(resetOutbound)
 	SetOutboundLocalIP("10.0.0.2")
 	const address = "10.0.0.1:5"
-	l := NewInProcessListener(address, func(host string) bool { return host == "10.0.0.2" })
+	l := NewInProcessListener(address, 0, func(host string) bool { return host == "10.0.0.2" })
 	defer l.Close()
 	if _, ok, _ := DialInProcess(context.Background(), address, nil); ok {
 		t.Fatal("a dial that leaves its source to the OS does not come from the admitted 10.0.0.2")
@@ -186,7 +232,7 @@ func TestDialInProcessComesFromWhereATCPDialDoes(t *testing.T) {
 		c.Close()
 		tcp.Close()
 
-		l := NewInProcessListener(address, nil)
+		l := NewInProcessListener(address, 0, nil)
 		go func() {
 			if c, err := l.Accept(); err == nil {
 				accepted <- c
@@ -214,7 +260,7 @@ func TestInProcessAddrResolvesAHostname(t *testing.T) {
 
 func TestInProcessListenerForAnUnresolvedHostServesNoDials(t *testing.T) {
 	const address = "no-such-host.invalid:8080"
-	l := NewInProcessListener(address, nil)
+	l := NewInProcessListener(address, 0, nil)
 	defer l.Close()
 	if _, ok, err := DialInProcess(context.Background(), address, nil); ok || err != nil {
 		t.Fatalf("ok=%v err=%v, want the network dialed for a host that does not resolve", ok, err)

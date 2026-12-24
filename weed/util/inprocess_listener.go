@@ -5,6 +5,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,8 +20,9 @@ type inProcessListener struct {
 	// unbound is where a TCP dial to addr that leaves its source to the OS
 	// comes from, or nil when that is not known.
 	unbound *net.TCPAddr
+	timeout time.Duration
 	admits  func(host string) bool
-	conns   chan net.Conn
+	conns   chan *inProcessConn
 	done    chan struct{}
 	once    sync.Once
 }
@@ -28,16 +30,19 @@ type inProcessListener struct {
 // NewInProcessListener returns a listener that serves the dials this process
 // makes to address, until it is closed. Each connection reports the host a TCP
 // connection of the same dial would come from, and admits, if set, is asked at
-// each dial whether a client from that host may connect. When the host of
-// address does not resolve, that host is unknown and the listener serves no
-// dials.
-func NewInProcessListener(address string, admits func(host string) bool) net.Listener {
+// each dial whether a client from that host may connect. With a timeout, a
+// connection whose server end waits to read or write with no activity for
+// that long is closed, as a Listener's connection would time out. When the
+// host of address does not resolve, that host is unknown and the listener
+// serves no dials.
+func NewInProcessListener(address string, timeout time.Duration, admits func(host string) bool) net.Listener {
 	addr, resolved := inProcessAddr(address)
 	l := &inProcessListener{
 		address: address,
 		addr:    addr,
+		timeout: timeout,
 		admits:  admits,
-		conns:   make(chan net.Conn),
+		conns:   make(chan *inProcessConn),
 		done:    make(chan struct{}),
 	}
 	if resolved {
@@ -50,6 +55,9 @@ func NewInProcessListener(address string, admits func(host string) bool) net.Lis
 func (l *inProcessListener) Accept() (net.Conn, error) {
 	select {
 	case c := <-l.conns:
+		if c.idle != nil {
+			c.idle.begin()
+		}
 		return c, nil
 	case <-l.done:
 		return nil, net.ErrClosed
@@ -90,9 +98,15 @@ func DialInProcess(ctx context.Context, address string, from *net.TCPAddr) (conn
 		return nil, false, nil
 	}
 	server, client := net.Pipe()
+	sc := &inProcessConn{Conn: server, local: l.addr, remote: source, server: true}
+	cc := &inProcessConn{Conn: client, local: source, remote: l.addr}
+	if l.timeout > 0 {
+		sc.idle = &idleWatch{timeout: l.timeout, start: time.Now(), conn: server}
+		cc.idle = sc.idle
+	}
 	select {
-	case l.conns <- &inProcessConn{Conn: server, local: l.addr, remote: source}:
-		return &inProcessConn{Conn: client, local: source, remote: l.addr}, true, nil
+	case l.conns <- sc:
+		return cc, true, nil
 	case <-l.done:
 		server.Close()
 		client.Close()
@@ -107,10 +121,104 @@ func DialInProcess(ctx context.Context, address string, from *net.TCPAddr) (conn
 type inProcessConn struct {
 	net.Conn
 	local, remote *net.TCPAddr
+	server        bool
+	idle          *idleWatch
 }
 
 func (c *inProcessConn) LocalAddr() net.Addr  { return c.local }
 func (c *inProcessConn) RemoteAddr() net.Addr { return c.remote }
+
+func (c *inProcessConn) Read(b []byte) (int, error) {
+	if c.idle == nil {
+		return c.Conn.Read(b)
+	}
+	if !c.server {
+		n, err := c.Conn.Read(b)
+		c.idle.touch()
+		return n, err
+	}
+	c.idle.wait(1)
+	defer c.idle.wait(-1)
+	return c.Conn.Read(b)
+}
+
+func (c *inProcessConn) Write(b []byte) (int, error) {
+	if c.idle == nil || !c.server {
+		return c.Conn.Write(b)
+	}
+	c.idle.wait(1)
+	defer c.idle.wait(-1)
+	return c.Conn.Write(b)
+}
+
+func (c *inProcessConn) Close() error {
+	if c.idle != nil && c.server {
+		c.idle.stop()
+	}
+	return c.Conn.Close()
+}
+
+// idleWatch closes a connection once its server end has waited to read or
+// write for timeout with no activity, which the client end reading also is:
+// the rule a Conn keeps with deadlines over TCP, checked by one timer instead
+// of a deadline set for each read and write.
+type idleWatch struct {
+	timeout time.Duration
+	start   time.Time
+	conn    net.Conn
+	waiting atomic.Int32
+	active  atomic.Int64 // time since start at the last activity
+
+	mu      sync.Mutex
+	timer   *time.Timer
+	stopped bool
+}
+
+func (w *idleWatch) touch() {
+	w.active.Store(int64(time.Since(w.start)))
+}
+
+func (w *idleWatch) wait(delta int32) {
+	w.touch()
+	w.waiting.Add(delta)
+}
+
+func (w *idleWatch) begin() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.stopped {
+		w.timer = time.AfterFunc(w.timeout, w.check)
+	}
+}
+
+func (w *idleWatch) check() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return
+	}
+	waiting := w.waiting.Load() > 0
+	idle := time.Since(w.start) - time.Duration(w.active.Load())
+	if idle < w.timeout {
+		w.timer.Reset(w.timeout - idle)
+		return
+	}
+	if !waiting {
+		w.timer.Reset(w.timeout)
+		return
+	}
+	w.stopped = true
+	_ = w.conn.Close()
+}
+
+func (w *idleWatch) stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.stopped = true
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+}
 
 func inProcessAddr(address string) (addr *net.TCPAddr, resolved bool) {
 	host, port, _ := net.SplitHostPort(address)
