@@ -411,7 +411,6 @@ core/transport/replica.go	FencingRound.Recv
 core/transport/replica.go	ReplicationPeer.CatchUp
 core/transport/replica.go	ReplicationPeer.Rebuild
 core/transport/replica.go	ReplicationPeer.Ship
-internal/testutil/block12/block12.go	NONE: outside-model-scope: skip reasons for tests only; no production code imports it
 internal/testutil/vmpair/clone.go	NONE: outside-model-scope: a test harness's decision over a clone's printed record and status; only test code imports it
 internal/testutil/vmpair/clone_readers.go	NONE: outside-model-scope: decodes the commands' answers about a clone for a test harness; only test code imports it
 internal/testutil/vmpair/kept.go	NONE: outside-model-scope: a test harness's decision when the volume's process kept running; only test code imports it

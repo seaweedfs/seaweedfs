@@ -15,8 +15,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
-
-	"github.com/seaweedfs/seaweed-block/internal/testutil/block12"
 )
 
 type progressingPreparationFiler struct {
@@ -81,12 +79,10 @@ func (f *progressingPreparationFiler) DeleteEntry(ctx context.Context, dir, name
 
 // A real callback, catalog sweep and provider status cross the old total bound.
 func TestRealMaintenanceProgressingPastOneMinuteCompletes(t *testing.T) {
-	t.Skip(block12.NotHolderWriterSkip)
 	testRealMaintenanceProgress(t, 0)
 }
 
 func TestRealMaintenancePreparationAndRemovalEachOutliveWindow(t *testing.T) {
-	t.Skip(block12.NotHolderWriterSkip)
 	testRealMaintenanceProgress(t, 500*time.Millisecond)
 }
 

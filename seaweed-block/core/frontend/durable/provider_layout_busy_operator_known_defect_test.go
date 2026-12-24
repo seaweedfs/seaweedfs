@@ -16,8 +16,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/storage"
-
-	"github.com/seaweedfs/seaweed-block/internal/testutil/block12"
 )
 
 // busyOperatorFiler is the holder's filer: while armed, before each HEAD
@@ -65,7 +63,6 @@ func (f *busyOperatorFiler) UpdateEntry(ctx context.Context, dir string, e *file
 // today's behaviour: when 1.0.1 makes the immediate retry name the snapshot,
 // it fails here and is turned around.
 func TestKnownDefectSnapshotRetryAfterAGenuineConflictCommitsTheDataUnnamed(t *testing.T) {
-	t.Skip(block12.NotHolderWriterSkip)
 	ctx := context.Background()
 	mem := chunkstore.NewMemFiler()
 	blobs := &layoutProviderBlobs{blobs: map[string][]byte{}}

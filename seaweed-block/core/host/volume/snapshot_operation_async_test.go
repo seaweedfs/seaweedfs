@@ -15,8 +15,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/seaweedfs/seaweed-block/internal/testutil/block12"
 )
 
 func TestSnapshotOperationChangedIntentHTTPConflictBeforeWrite(t *testing.T) {
@@ -131,7 +129,6 @@ func TestSnapshotOperationAsyncAdmissionOwnsWorkerAndPollIsReadOnly(t *testing.T
 }
 
 func TestSnapshotOperationAsyncMissingHeadRefuses(t *testing.T) {
-	t.Skip(block12.NotHolderWriterSkip)
 	ctx := context.Background()
 	dp, f, _, _ := limitVolume(t)
 	if err := f.Filer.DeleteEntry(ctx, "/provider-test/"+f.Ref.Dir(), layout.HeadName, nil); err != nil {
