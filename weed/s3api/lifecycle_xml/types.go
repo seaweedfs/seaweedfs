@@ -110,6 +110,12 @@ func (n NoncurrentVersionTransition) Set() bool { return n.set }
 // Set reports whether the Expiration element was present.
 func (e Expiration) Set() bool { return e.set }
 
+// Set reports whether the NoncurrentVersionExpiration element was present.
+func (n NoncurrentVersionExpiration) Set() bool { return n.set }
+
+// Set reports whether the AbortIncompleteMultipartUpload element was present.
+func (a AbortIncompleteMultipartUpload) Set() bool { return a.set }
+
 // MarshalXML encodes Prefix field into an XML form.
 func (p Prefix) MarshalXML(e *xml.Encoder, startElement xml.StartElement) error {
 	if !p.set {

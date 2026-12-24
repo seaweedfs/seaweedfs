@@ -1291,6 +1291,10 @@ func (s3a *S3ApiServer) PutBucketLifecycleConfigurationHandler(w http.ResponseWr
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
 		return
 	}
+	if errCode := validateLifecycleRules(lifeCycleConfig.Rules); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 
 	// Reject Transition rules — they require storage class migration
 	// infrastructure that does not exist yet. Validate before touching
@@ -1344,6 +1348,39 @@ func (s3a *S3ApiServer) PutBucketLifecycleConfigurationHandler(w http.ResponseWr
 	}
 
 	writeSuccessResponseEmpty(w, r)
+}
+
+// validateLifecycleRules refuses the configurations S3 refuses.
+func validateLifecycleRules(rules []lifecycle_xml.Rule) s3err.ErrorCode {
+	if len(rules) == 0 {
+		return s3err.ErrMalformedXML
+	}
+	ids := make(map[string]bool, len(rules))
+	for _, rule := range rules {
+		if rule.Status != lifecycle_xml.Enabled && rule.Status != lifecycle_xml.Disabled {
+			return s3err.ErrMalformedXML
+		}
+		if len(rule.ID) > 255 || ids[rule.ID] {
+			return s3err.ErrInvalidArgument
+		}
+		// S3 gives a rule without an ID one of its own
+		ids[rule.ID] = rule.ID != ""
+
+		expiration, noncurrent, abort := rule.Expiration, rule.NoncurrentVersionExpiration, rule.AbortIncompleteMultipartUpload
+		if !expiration.Set() && !noncurrent.Set() && !abort.Set() && !rule.Transition.Set() && !rule.NoncurrentVersionTransition.Set() {
+			return s3err.ErrInvalidRequest
+		}
+		if expiration.Set() && (expiration.Days < 0 || expiration.Days == 0 && expiration.Date.IsZero() && expiration.DeleteMarker == (lifecycle_xml.ExpireDeleteMarker{})) {
+			return s3err.ErrInvalidArgument
+		}
+		if noncurrent.Set() && (noncurrent.NoncurrentDays < 0 || noncurrent.NoncurrentDays == 0 && noncurrent.NewerNoncurrentVersions == 0) {
+			return s3err.ErrInvalidArgument
+		}
+		if abort.Set() && abort.DaysAfterInitiation <= 0 {
+			return s3err.ErrInvalidArgument
+		}
+	}
+	return s3err.ErrNone
 }
 
 // DeleteBucketLifecycleHandler Delete Bucket Lifecycle
