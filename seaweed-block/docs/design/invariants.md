@@ -902,7 +902,7 @@ filesystem; nothing is read from inside a volume.
 
 | Transition | Guard | Enforced in | Rows |
 |---|---|---|---|
-| none -> retained (stage) | An NVMe stage first passes two checks: several portals only with native multipath, then exactly one block device for the NQN. The record is written atomically after the mount and before the stage reports success; if it cannot be, the stage undoes its own mount, and keeps every session and path when that unmount fails. | `core/csi/node_state.go` `commitStageRecord`; `core/csi/node.go` `stageISCSI`, `stageNVMe`; `core/csi/linux_util.go` `realNVMeUtil.GetDeviceByNQN` | `INV-CSI-NODE-RECORD-DURABLE-001`, `INV-CSI-RECORD-WRITE-FAILURE-KEEPS-PATHS-001`, `INV-CSI-NVME-PORTALS-NEED-MULTIPATH-001`, `INV-CSI-NVME-DEVICE-UNIQUE-001`, `INV-CSI-NVME-MODE-AFTER-LOAD-001`, `INV-CSI-NVME-UNREADABLE-IS-NOT-ABSENT-001` |
+| none -> retained (stage) | A raw block capability is refused before anything is attached. An NVMe stage first passes two checks: several portals only with native multipath, then exactly one block device for the NQN. The record is written atomically after the mount and before the stage reports success; if it cannot be, the stage undoes its own mount, and keeps every session and path when that unmount fails. | `core/csi/node_state.go` `commitStageRecord`; `core/csi/node.go` `stageISCSI`, `stageNVMe`; `core/csi/linux_util.go` `realNVMeUtil.GetDeviceByNQN` | `INV-CSI-RAW-BLOCK-REFUSED-001`, `INV-CSI-NODE-RECORD-DURABLE-001`, `INV-CSI-RECORD-WRITE-FAILURE-KEEPS-PATHS-001`, `INV-CSI-NVME-PORTALS-NEED-MULTIPATH-001`, `INV-CSI-NVME-DEVICE-UNIQUE-001`, `INV-CSI-NVME-MODE-AFTER-LOAD-001`, `INV-CSI-NVME-UNREADABLE-IS-NOT-ABSENT-001` |
 | retained -> retained (mounted stage retry in the same process) | A single-replica NVMe retry without native multipath changes no path: the one requested portal must be the volume's sole live path, otherwise refused. The mode is read once. | `core/csi/node.go` `reconcileMountedNVMePaths` | `INV-CSI-NVME-MOUNTED-PATH-FIXED-001`, `INV-CSI-NVME-MODE-READ-ONCE-001` |
 | retained -> recorded | The plugin process restarts; the record stays. | `core/csi/node.go` `NewNodeServer` | `INV-CSI-NODE-STATE-OUTSIDE-VOLUME-001` |
 | recorded -> recorded (mounted stage retry, publish) | The kernel shows the recorded target mounted at the recorded staging path, and the record is durable (the directory is synced first); otherwise refused with nothing changed. A single-replica NVMe stage retry without native multipath changes no path. | `core/csi/node_state.go` `mountedIdentity`; `core/csi/node.go` `reconcileMountedNVMePaths` | `INV-CSI-RECORD-NEEDS-KERNEL-MATCH-001`, `INV-CSI-RECORD-SETTLED-BEFORE-USE-001`, `INV-CSI-PUBLISH-NEEDS-MOUNTED-STAGING-001`, `INV-CSI-NVME-MOUNTED-PATH-FIXED-001`, `INV-CSI-NVME-MODE-READ-ONCE-001` |
@@ -914,7 +914,7 @@ filesystem; nothing is read from inside a volume.
 ```mermaid
 stateDiagram-v2
     [*] --> none
-    none --> retained: stage, records usable, path held by no other volume, several NVMe portals only with native multipath, one NVMe device, record written
+    none --> retained: stage, mount access type, records usable, path held by no other volume, several NVMe portals only with native multipath, one NVMe device, record written
     retained --> retained: mounted retry, paths admitted
     retained --> recorded: plugin restart
     recorded --> recorded: mounted retry or publish, kernel match, record durable, paths admitted
