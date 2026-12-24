@@ -898,8 +898,8 @@ func TestPresignedQueryHeaders(t *testing.T) {
 		assert.Empty(t, r.Header.Get(s3_constants.AmzServerSideEncryption), target)
 	}
 
-	// A request with no object, such as an STS call, takes no upload settings.
-	r = presign(http.MethodPost, query, nil)
+	// A request with no object takes no upload settings.
+	r = presign(http.MethodPost, "uploads&"+query, nil)
 	r = mux.SetURLVars(r, map[string]string{})
 	require.Equal(t, s3err.ErrNone, verify(r))
 	assert.Empty(t, r.Header.Get("X-Amz-Meta-Foo"))
