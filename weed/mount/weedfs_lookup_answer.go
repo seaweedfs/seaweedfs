@@ -103,10 +103,15 @@ func (a *lookupAnswers) take(path util.FullPath, inode uint64) *lookupAnswer {
 	if answer == nil || answer.inode != inode || !slot.CompareAndSwap(answer, nil) {
 		return nil
 	}
-	if answer.path != path || lookupAnswerNow()-answer.at > int64(lookupAnswerLife) || !a.quiet(answer) {
+	if answer.path != path || !a.serves(answer) {
 		return nil
 	}
 	return answer
+}
+
+// serves reports whether the answer may still be what an open has of the file.
+func (a *lookupAnswers) serves(answer *lookupAnswer) bool {
+	return lookupAnswerNow()-answer.at <= int64(lookupAnswerLife) && a.quiet(answer)
 }
 
 // quiet reports whether nothing changed in the directory for lookupAnswerQuiet

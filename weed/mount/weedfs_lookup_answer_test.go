@@ -255,6 +255,19 @@ func TestOpenDoesNotTakeAnOldAnswer(t *testing.T) {
 		}
 		k.wfs.ReleaseHandle(other)
 	})
+	t.Run("a check that outlived the answer", func(t *testing.T) {
+		k := newLookupAnswerTest(t)
+		k.lookup()
+		k.peerWrites(2)
+		clearSupplementaryGroupCache()
+		groups := lookupSupplementaryGroupIDs
+		t.Cleanup(func() { lookupSupplementaryGroupIDs = groups })
+		lookupSupplementaryGroupIDs = func(uint32) ([]string, error) {
+			time.Sleep(lookupAnswerLife + time.Millisecond)
+			return nil, nil
+		}
+		k.open(syscall.O_RDONLY, 200, 1)
+	})
 	t.Run("a peer's change during the open", func(t *testing.T) {
 		k := newLookupAnswerTest(t)
 		k.lookup()

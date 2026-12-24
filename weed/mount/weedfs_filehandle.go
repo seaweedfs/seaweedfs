@@ -61,8 +61,9 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			}
 			if answer != nil {
 				entry, entryVersionTsNs, status = answer.entry.ToProtoEntry(), answer.version, fuse.OK
-				// A change that ended the answer found no handle to go to.
-				prepare = func(*FileHandle) bool { return wfs.lookupAnswers.quiet(answer) }
+				// A change that ended the answer found no handle to go to, and
+				// a slow permission check may have outlived it.
+				prepare = func(*FileHandle) bool { return wfs.lookupAnswers.serves(answer) }
 			} else {
 				entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
 			}
