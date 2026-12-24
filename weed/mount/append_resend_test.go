@@ -158,6 +158,15 @@ func TestAppendIsNotSentAgainOverAPeersRewrite(t *testing.T) {
 	if got := fake.appends.Load(); got != 1 {
 		t.Fatalf("AppendToEntry calls = %d, want 1: a resend would place the record twice", got)
 	}
+	if fh.dirtyMetadata {
+		t.Fatal("the handle kept the record, its next flush would send it")
+	}
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("the next close = %v, want OK", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1 after the next flush", got)
+	}
 }
 
 // The append landed and lost its reply, a peer merged the file, and the entry
