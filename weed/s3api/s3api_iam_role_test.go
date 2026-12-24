@@ -223,6 +223,71 @@ func TestDeletePolicyAttachedToARoleIsAConflict(t *testing.T) {
 	assert.Nil(t, iamErr, "a detached policy could not be deleted")
 }
 
+func TestListEntitiesForPolicy(t *testing.T) {
+	api, _ := newRoleTestAPI(t)
+	api.mockConfig.Policies = append(api.mockConfig.Policies, &iam_pb.Policy{
+		Name:    "read-bucket",
+		Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"]}]}`,
+	})
+	const arn = "arn:aws:iam:::policy/read-bucket"
+	list := func(params map[string]string) (users, groups, roles []string) {
+		t.Helper()
+		params["Action"], params["PolicyArn"] = "ListEntitiesForPolicy", arn
+		response, iamErr := roleAction(t, api, params)
+		require.Nil(t, iamErr)
+		result := response.(*iamListEntitiesForPolicyResponse).ListEntitiesForPolicyResult
+		for _, u := range result.PolicyUsers {
+			users = append(users, *u.UserName)
+		}
+		for _, g := range result.PolicyGroups {
+			groups = append(groups, *g.GroupName)
+		}
+		for _, r := range result.PolicyRoles {
+			roles = append(roles, *r.RoleName)
+		}
+		return
+	}
+
+	users, groups, roles := list(map[string]string{})
+	assert.Empty(t, users)
+	assert.Empty(t, groups)
+	assert.Empty(t, roles)
+
+	for _, params := range []map[string]string{
+		{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy},
+		{"Action": actionAttachRolePolicy, "RoleName": "app", "PolicyArn": arn},
+	} {
+		_, iamErr := roleAction(t, api, params)
+		require.Nil(t, iamErr, params["Action"])
+	}
+	require.NoError(t, api.credentialManager.CreateUser(context.Background(), &iam_pb.Identity{Name: "alice", PolicyNames: []string{"read-bucket"}}))
+	require.NoError(t, api.credentialManager.CreateGroup(context.Background(), &iam_pb.Group{Name: "devs", PolicyNames: []string{"read-bucket"}}))
+
+	users, groups, roles = list(map[string]string{})
+	assert.Equal(t, []string{"alice"}, users)
+	assert.Equal(t, []string{"devs"}, groups)
+	assert.Equal(t, []string{"app"}, roles)
+
+	users, groups, roles = list(map[string]string{"EntityFilter": "Group"})
+	assert.Empty(t, users)
+	assert.Equal(t, []string{"devs"}, groups)
+	assert.Empty(t, roles)
+
+	users, groups, roles = list(map[string]string{"PolicyUsageFilter": "PermissionsBoundary"})
+	assert.Empty(t, users)
+	assert.Empty(t, groups)
+	assert.Empty(t, roles)
+
+	_, iamErr := roleAction(t, api, map[string]string{"Action": "ListEntitiesForPolicy", "PolicyArn": arn, "EntityFilter": "Nobody"})
+	requireIamCode(t, iamErr, iam.ErrCodeInvalidInputException)
+	_, iamErr = roleAction(t, api, map[string]string{"Action": "ListEntitiesForPolicy", "PolicyArn": "arn:aws:iam:::policy/absent"})
+	requireIamCode(t, iamErr, iam.ErrCodeNoSuchEntityException)
+
+	api.readOnly = true
+	users, _, _ = list(map[string]string{})
+	assert.Equal(t, []string{"alice"}, users)
+}
+
 func TestAttachRolePolicyStopsAtTheRoleQuota(t *testing.T) {
 	api, _ := newRoleTestAPI(t)
 	_, iamErr := roleAction(t, api, map[string]string{"Action": actionCreateRole, "RoleName": "app", "AssumeRolePolicyDocument": spiffeTrustPolicy})

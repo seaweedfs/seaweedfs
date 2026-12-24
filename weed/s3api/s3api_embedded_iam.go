@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -224,6 +225,7 @@ type (
 	iamCreatePolicyResponse             = iamlib.CreatePolicyResponse
 	iamDeletePolicyResponse             = iamlib.DeletePolicyResponse
 	iamListPoliciesResponse             = iamlib.ListPoliciesResponse
+	iamListEntitiesForPolicyResponse    = iamlib.ListEntitiesForPolicyResponse
 	iamGetPolicyResponse                = iamlib.GetPolicyResponse
 	iamListPolicyVersionsResponse       = iamlib.ListPolicyVersionsResponse
 	iamGetPolicyVersionResponse         = iamlib.GetPolicyVersionResponse
@@ -792,28 +794,49 @@ func (e *EmbeddedIamApi) DeletePolicy(ctx context.Context, values url.Values) (*
 	if policy == nil {
 		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found", policyName)}
 	}
-	users, err := e.credentialManager.ListUsers(ctx)
+	users, groups, roles, err := e.policyEntities(ctx, policyName)
 	if err != nil {
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 	}
-	for _, user := range users {
+	var attachedTo string
+	switch {
+	case len(users) > 0:
+		attachedTo = "user " + users[0]
+	case len(groups) > 0:
+		attachedTo = "group " + groups[0]
+	case len(roles) > 0:
+		attachedTo = "role " + roles[0]
+	}
+	if attachedTo != "" {
+		return resp, &iamError{
+			Code:  iam.ErrCodeDeleteConflictException,
+			Error: fmt.Errorf("policy %s is attached to %s", policyName, attachedTo),
+		}
+	}
+	if err := e.credentialManager.DeletePolicy(ctx, policyName); err != nil {
+		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+	}
+	return resp, nil
+}
+
+// policyEntities returns the users, groups and roles a managed policy is attached to.
+func (e *EmbeddedIamApi) policyEntities(ctx context.Context, policyName string) (users, groups, roles []string, err error) {
+	userNames, err := e.credentialManager.ListUsers(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for _, user := range userNames {
 		attachedPolicies, err := e.credentialManager.ListAttachedUserPolicies(ctx, user)
 		if err != nil {
-			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+			return nil, nil, nil, err
 		}
-		for _, attached := range attachedPolicies {
-			if attached == policyName {
-				return resp, &iamError{
-					Code:  iam.ErrCodeDeleteConflictException,
-					Error: fmt.Errorf("policy %s is attached to user %s", policyName, user),
-				}
-			}
+		if slices.Contains(attachedPolicies, policyName) {
+			users = append(users, user)
 		}
 	}
-	// Check if policy is attached to any group
 	groupNames, err := e.credentialManager.ListGroups(ctx)
 	if err != nil {
-		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		return nil, nil, nil, err
 	}
 	for _, gn := range groupNames {
 		g, err := e.credentialManager.GetGroup(ctx, gn)
@@ -821,33 +844,70 @@ func (e *EmbeddedIamApi) DeletePolicy(ctx context.Context, values url.Values) (*
 			if errors.Is(err, credential.ErrGroupNotFound) {
 				continue
 			}
-			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("failed to get group %s: %w", gn, err)}
+			return nil, nil, nil, fmt.Errorf("failed to get group %s: %w", gn, err)
 		}
-		for _, pn := range g.PolicyNames {
-			if pn == policyName {
-				return resp, &iamError{
-					Code:  iam.ErrCodeDeleteConflictException,
-					Error: fmt.Errorf("policy %s is attached to group %s", policyName, gn),
-				}
-			}
+		if slices.Contains(g.PolicyNames, policyName) {
+			groups = append(groups, gn)
 		}
 	}
 	// Roles attach policies by name too; see integration.RolesAttachingPolicy,
 	// including why a role only in a peer's IAM config file is not seen here.
 	if mgr := e.oidcIAMManager(); mgr != nil && mgr.GetRoleStore() != nil {
-		roles, err := integration.RolesAttachingPolicy(ctx, mgr.GetRoleStore(), policyName)
-		if err != nil {
-			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
-		}
-		if len(roles) > 0 {
-			return resp, &iamError{
-				Code:  iam.ErrCodeDeleteConflictException,
-				Error: fmt.Errorf("policy %s is attached to role %s", policyName, roles[0]),
-			}
+		if roles, err = integration.RolesAttachingPolicy(ctx, mgr.GetRoleStore(), policyName); err != nil {
+			return nil, nil, nil, err
 		}
 	}
-	if err := e.credentialManager.DeletePolicy(ctx, policyName); err != nil {
+	return users, groups, roles, nil
+}
+
+// ListEntitiesForPolicy lists the users, groups and roles a managed policy is attached to.
+func (e *EmbeddedIamApi) ListEntitiesForPolicy(ctx context.Context, values url.Values) (*iamListEntitiesForPolicyResponse, *iamError) {
+	resp := &iamListEntitiesForPolicyResponse{}
+	policyName, err := iamPolicyNameFromArn(values.Get("PolicyArn"))
+	if err != nil {
+		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+	}
+	filter := values.Get("EntityFilter")
+	switch filter {
+	case "", iam.EntityTypeUser, iam.EntityTypeGroup, iam.EntityTypeRole, iam.EntityTypeLocalManagedPolicy, iam.EntityTypeAwsmanagedPolicy:
+	default:
+		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("invalid EntityFilter %q", filter)}
+	}
+	if e.credentialManager == nil {
+		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("credential manager not configured")}
+	}
+	policy, err := e.credentialManager.GetPolicy(ctx, policyName)
+	if err != nil {
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+	}
+	if policy == nil {
+		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found", policyName)}
+	}
+	// Nothing is used as a permissions boundary.
+	if values.Get("PolicyUsageFilter") == iam.PolicyUsageTypePermissionsBoundary {
+		return resp, nil
+	}
+	users, groups, roles, err := e.policyEntities(ctx, policyName)
+	if err != nil {
+		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+	}
+	if filter == iam.EntityTypeGroup || filter == iam.EntityTypeRole {
+		users = nil
+	}
+	if filter == iam.EntityTypeUser || filter == iam.EntityTypeRole {
+		groups = nil
+	}
+	if filter == iam.EntityTypeUser || filter == iam.EntityTypeGroup {
+		roles = nil
+	}
+	for _, name := range users {
+		resp.ListEntitiesForPolicyResult.PolicyUsers = append(resp.ListEntitiesForPolicyResult.PolicyUsers, &iam.PolicyUser{UserName: &name})
+	}
+	for _, name := range groups {
+		resp.ListEntitiesForPolicyResult.PolicyGroups = append(resp.ListEntitiesForPolicyResult.PolicyGroups, &iam.PolicyGroup{GroupName: &name})
+	}
+	for _, name := range roles {
+		resp.ListEntitiesForPolicyResult.PolicyRoles = append(resp.ListEntitiesForPolicyResult.PolicyRoles, &iam.PolicyRole{RoleName: &name})
 	}
 	return resp, nil
 }
@@ -2821,7 +2881,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	action := values.Get("Action")
 	if e.readOnly {
 		switch action {
-		case "ListUsers", "ListAccessKeys", "GetAccessKeyLastUsed", "GetUser", "GetUserPolicy", "ListUserPolicies", "ListAttachedUserPolicies", "ListPolicies", "GetPolicy", "ListPolicyVersions", "GetPolicyVersion", "ListServiceAccounts", "GetServiceAccount",
+		case "ListUsers", "ListAccessKeys", "GetAccessKeyLastUsed", "GetUser", "GetUserPolicy", "ListUserPolicies", "ListAttachedUserPolicies", "ListPolicies", "GetPolicy", "ListEntitiesForPolicy", "ListPolicyVersions", "GetPolicyVersion", "ListServiceAccounts", "GetServiceAccount",
 			"GetGroup", "ListGroups", "ListAttachedGroupPolicies", "GetGroupPolicy", "ListGroupPolicies", "ListGroupsForUser",
 			"ListUserTags",
 			actionListOpenIDConnectProviders, actionGetOpenIDConnectProvider,
@@ -3084,6 +3144,13 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	case "GetPolicy":
 		var iamErr *iamError
 		response, iamErr = e.GetPolicy(ctx, values)
+		if iamErr != nil {
+			return nil, iamErr
+		}
+		changed = false
+	case "ListEntitiesForPolicy":
+		var iamErr *iamError
+		response, iamErr = e.ListEntitiesForPolicy(ctx, values)
 		if iamErr != nil {
 			return nil, iamErr
 		}
