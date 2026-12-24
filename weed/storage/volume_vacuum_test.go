@@ -1609,28 +1609,27 @@ func TestVolumeInfoSnapshotDuringCommitCompact(t *testing.T) {
 
 	// The reload replaces volumeInfo; a file-status read must not clone it
 	// mid-replacement.
-	done := make(chan struct{})
-	snapshots := make(chan int)
+	started, done, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
-		n := 0
-		for {
-			select {
-			case <-done:
-				snapshots <- n
-				return
-			default:
-			}
+		defer close(finished)
+		for i := 0; ; i++ {
 			if v.VolumeInfoSnapshot().GetVersion() == 0 {
 				t.Error("snapshot has no version")
 			}
-			n++
+			if i == 0 {
+				close(started)
+			}
+			select {
+			case <-done:
+				return
+			default:
+			}
 		}
 	}()
+	<-started
 	if err := v.CommitCompact(); err != nil {
 		t.Fatalf("commit compact: %v", err)
 	}
 	close(done)
-	if n := <-snapshots; n == 0 {
-		t.Fatal("no snapshot overlapped the commit")
-	}
+	<-finished
 }
