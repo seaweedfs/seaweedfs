@@ -151,9 +151,9 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
  * @param fi file information
  */
 
-// openMtimeCacheMaxSize bounds openMtimeCache to some 40 MB. The kernel drops
-// the pages of a file opened again that has no record, so there should be one
-// for every file whose pages it still holds.
+// openMtimeCacheMaxSize bounds openMtimeCache to some 56 MB, which the map
+// keeps once grown. The kernel drops the pages of a file opened again that has
+// no record, so there should be one for every file whose pages it still holds.
 const openMtimeCacheMaxSize = 1 << 20
 
 // applyKeepCacheFlag compares the entry's mtime and the hash of its content
