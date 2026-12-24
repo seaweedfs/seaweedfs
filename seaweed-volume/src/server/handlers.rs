@@ -9477,6 +9477,40 @@ pub(crate) mod tests {
         assert_eq!(finished(Some(50), true).await, 8);
     }
 
+    /// A form of unknown length counts its whole charge, as in Go: what follows
+    /// its parts is read to the end of the body before the write is done.
+    #[tokio::test]
+    async fn upload_queue_time_counts_a_form_of_unknown_length_whole() {
+        let form = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\ndata\r\n--b--\r\n";
+        for (rest, status, counted) in [
+            (
+                Ok("after the form"),
+                StatusCode::CREATED,
+                UNKNOWN_LENGTH_PACE_CHARGE,
+            ),
+            (
+                Err(std::io::Error::other("client gone")),
+                StatusCode::BAD_REQUEST,
+                form.len() as i64,
+            ),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = paced_test_state(&tmp, 0, 0, 100.0, std::time::Duration::from_millis(50));
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/1,0123456789abcdef")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+                .body(Body::from_stream(futures::stream::iter([Ok(form), rest])))
+                .unwrap();
+
+            let resp = post_handler(State(state.clone()), request).await;
+
+            assert_eq!(resp.status(), status);
+            assert_eq!(state.upload_pace.window_bytes(), counted, "{status}");
+            assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 0);
+        }
+    }
+
     #[tokio::test]
     async fn upload_queue_time_admits_within_the_target() {
         let tmp = tempfile::TempDir::new().unwrap();

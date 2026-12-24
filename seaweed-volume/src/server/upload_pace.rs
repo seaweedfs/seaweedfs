@@ -97,6 +97,12 @@ impl UploadPace {
         !self.target.is_zero()
     }
 
+    /// What the uploads that ended in the window under way count for.
+    #[cfg(test)]
+    pub(crate) fn window_bytes(&self) -> i64 {
+        self.window.lock().unwrap().bytes
+    }
+
     pub fn target(&self) -> Duration {
         self.target
     }
