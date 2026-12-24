@@ -184,6 +184,49 @@ func (e *EmbeddedIamApi) deleteIdentity(ctx context.Context, userName string, gr
 	return nil
 }
 
+// persistRenamedGroup moves a group to its new name through the credential manager. The new
+// group and its inline policies are written before the old ones are removed, so a failure leaves
+// the old group as it was.
+func (e *EmbeddedIamApi) persistRenamedGroup(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, oldName, newName string) error {
+	policyNames, err := e.credentialManager.ListGroupInlinePolicies(ctx, oldName)
+	if err != nil {
+		return fmt.Errorf("list inline policies for group %s: %w", oldName, err)
+	}
+	for _, g := range s3cfg.Groups {
+		if g.Name == newName {
+			if err := e.credentialManager.CreateGroup(ctx, g); err != nil {
+				return fmt.Errorf("create group %s: %w", newName, err)
+			}
+		}
+	}
+	for _, policyName := range policyNames {
+		doc, err := e.credentialManager.GetGroupInlinePolicy(ctx, oldName, policyName)
+		if err == nil && doc != nil {
+			err = e.credentialManager.PutGroupInlinePolicy(ctx, newName, policyName, *doc)
+		}
+		if err != nil {
+			if cleanupErr := e.removeGroup(ctx, newName, policyNames); cleanupErr != nil {
+				glog.Warningf("remove group %s after a failed rename: %v", newName, cleanupErr)
+			}
+			return fmt.Errorf("copy inline policy %s to group %s: %w", policyName, newName, err)
+		}
+	}
+	return e.removeGroup(ctx, oldName, policyNames)
+}
+
+// removeGroup deletes a group's inline policies and then its record.
+func (e *EmbeddedIamApi) removeGroup(ctx context.Context, groupName string, policyNames []string) error {
+	for _, policyName := range policyNames {
+		if err := e.credentialManager.DeleteGroupInlinePolicy(ctx, groupName, policyName); err != nil {
+			return fmt.Errorf("remove inline policy %s from group %s: %w", policyName, groupName, err)
+		}
+	}
+	if err := e.credentialManager.DeleteGroup(ctx, groupName); err != nil {
+		return fmt.Errorf("delete group %s: %w", groupName, err)
+	}
+	return nil
+}
+
 // reloadsAfterTargetedWrite names the actions that persist through the credential manager
 // rather than SaveConfiguration; the in-memory identity maps are refreshed after them the way
 // they are after a full save.
@@ -191,7 +234,7 @@ func reloadsAfterTargetedWrite(action string) bool {
 	switch action {
 	case "AttachUserPolicy", "DetachUserPolicy", "CreatePolicy", "CreatePolicyVersion", "DeletePolicy",
 		"CreateUser", "UpdateUser", "DeleteUser", "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey",
-		"SetUserStatus", "PutUserPolicy", "DeleteUserPolicy", "PutGroupPolicy", "DeleteGroupPolicy":
+		"SetUserStatus", "PutUserPolicy", "DeleteUserPolicy", "UpdateGroup", "PutGroupPolicy", "DeleteGroupPolicy":
 		return true
 	}
 	return false
@@ -2276,6 +2319,15 @@ func (e *EmbeddedIamApi) DeleteGroup(s3cfg *iam_pb.S3ApiConfiguration, values ur
 			if len(g.PolicyNames) > 0 {
 				return resp, &iamError{Code: iam.ErrCodeDeleteConflictException, Error: fmt.Errorf("cannot delete group %s: group has %d attached policy(ies). Detach all policies first", groupName, len(g.PolicyNames))}
 			}
+			if e.credentialManager != nil {
+				inline, err := e.credentialManager.ListGroupInlinePolicies(context.Background(), groupName)
+				if err != nil {
+					return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+				}
+				if len(inline) > 0 {
+					return resp, &iamError{Code: iam.ErrCodeDeleteConflictException, Error: fmt.Errorf("cannot delete group %s: group has %d inline policy(ies). Delete all inline policies first", groupName, len(inline))}
+				}
+			}
 			s3cfg.Groups = append(s3cfg.Groups[:i], s3cfg.Groups[i+1:]...)
 			return resp, nil
 		}
@@ -3191,6 +3243,14 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		response, iamErr = e.UpdateGroup(s3cfg, values)
 		if iamErr != nil {
 			return nil, iamErr
+		}
+		// A rename moves the group's inline policies too, which a full save does not.
+		groupName, newGroupName := values.Get("GroupName"), values.Get("NewGroupName")
+		if newGroupName != "" && newGroupName != groupName && e.credentialManager != nil && !skipPersist {
+			if err := e.persistRenamedGroup(ctx, s3cfg, groupName, newGroupName); err != nil {
+				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+			}
+			changed = false
 		}
 	case "GetGroup":
 		var iamErr *iamError

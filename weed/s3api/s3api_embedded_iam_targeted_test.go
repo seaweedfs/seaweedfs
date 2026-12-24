@@ -7,6 +7,7 @@ package s3api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"testing"
 
@@ -359,4 +360,71 @@ func mustParseIamTargetedTestPolicy(t *testing.T) (doc policy_engine.PolicyDocum
 	t.Helper()
 	require.NoError(t, json.Unmarshal([]byte(iamTargetedTestPolicy), &doc))
 	return doc
+}
+
+type failingGroupPolicyStore struct {
+	*memory.MemoryStore
+}
+
+func (failingGroupPolicyStore) PutGroupInlinePolicy(context.Context, string, string, policy_engine.PolicyDocument) error {
+	return errors.New("write refused")
+}
+
+func newGroupWithInlinePolicy(t *testing.T) *EmbeddedIamApiForTest {
+	t.Helper()
+	api := NewEmbeddedIamApiForTest()
+	api.mockConfig = nil
+	ctx := context.Background()
+	require.NoError(t, api.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+	require.NoError(t, api.credentialManager.PutGroupInlinePolicy(ctx, "devs", "guard", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+	return api
+}
+
+func TestEmbeddedIamGroupRenameCarriesInlinePolicies(t *testing.T) {
+	api := newGroupWithInlinePolicy(t)
+	ctx := context.Background()
+
+	executeAction(t, api, url.Values{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"eng"}})
+
+	names, err := api.credentialManager.ListGroupInlinePolicies(ctx, "eng")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"guard"}, names)
+	names, err = api.credentialManager.ListGroupInlinePolicies(ctx, "devs")
+	require.NoError(t, err)
+	assert.Empty(t, names)
+	groups, err := api.credentialManager.ListGroups(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"eng"}, groups)
+	group, err := api.credentialManager.GetGroup(ctx, "eng")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice"}, group.Members)
+}
+
+func TestEmbeddedIamGroupRenameFailureKeepsOldGroup(t *testing.T) {
+	api := newGroupWithInlinePolicy(t)
+	ctx := context.Background()
+	api.credentialManager.Store = failingGroupPolicyStore{api.credentialManager.Store.(*memory.MemoryStore)}
+
+	_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"eng"}}, false, "")
+	require.NotNil(t, iamErr)
+
+	groups, err := api.credentialManager.ListGroups(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"devs"}, groups)
+	names, err := api.credentialManager.ListGroupInlinePolicies(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"guard"}, names)
+}
+
+func TestEmbeddedIamDeleteGroupWithInlinePolicy(t *testing.T) {
+	api := newGroupWithInlinePolicy(t)
+	ctx := context.Background()
+	require.NoError(t, api.credentialManager.UpdateGroup(ctx, &iam_pb.Group{Name: "devs"}))
+
+	_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"DeleteGroup"}, "GroupName": {"devs"}}, false, "")
+	require.NotNil(t, iamErr)
+	assert.Equal(t, "DeleteConflict", iamErr.Code)
+
+	executeAction(t, api, url.Values{"Action": {"DeleteGroupPolicy"}, "GroupName": {"devs"}, "PolicyName": {"guard"}})
+	executeAction(t, api, url.Values{"Action": {"DeleteGroup"}, "GroupName": {"devs"}})
 }
