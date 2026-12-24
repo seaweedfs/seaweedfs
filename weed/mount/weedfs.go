@@ -831,7 +831,7 @@ func (wfs *WFS) String() string {
 
 func (wfs *WFS) Init(server *fuse.Server) {
 	wfs.fuseServer = server
-	wfs.lateAttrReplies = kernelTakesLateAttrReply(server.KernelSettings().Minor)
+	wfs.lateAttrReplies = serverTakesLateAttrReply(server)
 }
 
 // ctxFromCancel bridges a FUSE request's interrupt channel into a context so

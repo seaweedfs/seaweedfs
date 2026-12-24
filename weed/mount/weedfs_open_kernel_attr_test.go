@@ -1270,8 +1270,8 @@ func TestKernelTakesLateAttrReply(t *testing.T) {
 	}
 	wfs := &WFS{}
 	wfs.Init(&fuse.Server{}) // answers with version 7.0
-	if !wfs.lateAttrReplies {
-		t.Error("Init did not take over the kernel's version")
+	if want := runtime.GOOS != "windows"; wfs.lateAttrReplies != want {
+		t.Errorf("Init set lateAttrReplies %t, want %t", wfs.lateAttrReplies, want)
 	}
 }
 
