@@ -176,9 +176,9 @@ func TestSubscribeLoop_SharedStoreLocalRefsAreOwnFiles(t *testing.T) {
 
 // TestSubscribeLoop_FirstEventsAfterAStartReachAPeer: when a filer has just
 // started, a peer can write a log file that ends after events of this filer that
-// are only in memory. The local stream must not go on from there. A peer does not
-// get such a file at all, whether it reads chunks or not: it has a stream of the
-// one that wrote it, and the later events must not come before the earlier ones.
+// are only in memory. The local stream must not go on from there, nor carry that
+// file: the later events must not come before the earlier ones, and whoever
+// follows this filer has them from the one that wrote the file.
 func TestSubscribeLoop_FirstEventsAfterAStartReachAPeer(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
@@ -241,7 +241,7 @@ func TestSubscribeLoop_FirstEventsAfterAStartReachAPeer(t *testing.T) {
 					})
 					waitForEvents(t, r, own, 5*time.Second)
 					for _, msg := range r.stream.snapshot() {
-						if len(msg.LogFileRefs) > 0 && follower.clientId != h.f.UniqueFilerId {
+						if len(msg.LogFileRefs) > 0 {
 							t.Fatalf("got the log file of another filer: %v", msg.LogFileRefs)
 						}
 					}

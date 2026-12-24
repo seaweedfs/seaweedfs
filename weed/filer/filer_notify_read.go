@@ -402,7 +402,7 @@ func (f *Filer) skipsLogFile(ctx context.Context, logFile *Entry, fileTsNs int64
 		// Written by an earlier run.
 		return false
 	}
-	if chunks := logFile.GetChunks(); !followingSelf && f.startedTsNs != 0 && len(chunks) > 0 && chunks[len(chunks)-1].ModifiedTsNs >= f.startedTsNs {
+	if chunks := logFile.GetChunks(); f.startedTsNs != 0 && len(chunks) > 0 && chunks[len(chunks)-1].ModifiedTsNs >= f.startedTsNs {
 		// Written to since this start, so by a filer that has run since then
 		// and has a stream of its own. Its events can be later than those this
 		// filer still has in memory, and must not come before them.
@@ -420,17 +420,6 @@ func (f *Filer) skipsLogFile(ctx context.Context, logFile *Entry, fileTsNs int64
 		return false
 	}
 	return shared && writer != "" && (!followingSelf || followed)
-}
-
-// BoundLogFileEnd bounds the position that a read under WithOwnLogFiles takes
-// from the end of a log file. A filer that follows itself also reads the files of
-// filers it does not follow yet, and one can end after events of this filer that
-// are only in memory. Going on from there would skip those.
-func (f *Filer) BoundLogFileEnd(ctx context.Context, filerId string, endTsNs int64) int64 {
-	if own, _ := readsOwnLogFiles(ctx); own && f.startedTsNs != 0 && filerId != fmt.Sprintf("%08x", f.UniqueFilerId) {
-		return min(endTsNs, f.startedTsNs)
-	}
-	return endTsNs
 }
 
 // logDayListStart returns where a pass lists the log directory of day from.

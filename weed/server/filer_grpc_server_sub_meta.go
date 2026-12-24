@@ -1695,8 +1695,8 @@ func (fs *FilerServer) chunkDiskPass(ctx context.Context, sender metadataStreamS
 	}
 	for filerId, filerRefs := range refsPerFiler {
 		tailTsNs, answeredFileTsNs, ok, complete := fs.filer.LastShippedLogEntryTsNsForFiler(filerRefs)
-		if ok {
-			cursorTsNs = max(cursorTsNs, fs.filer.BoundLogFileEnd(ctx, filerId, tailTsNs))
+		if ok && tailTsNs > cursorTsNs {
+			cursorTsNs = tailTsNs
 		}
 		// Refs the cursor did not reach must re-ship on a later pass: their
 		// content sits above the marker, and sent-state that outlives a
