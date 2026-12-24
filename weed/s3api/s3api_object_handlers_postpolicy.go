@@ -268,6 +268,15 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	// Include SSE response headers (important for bucket-default encryption)
 	s3a.setSSEResponseHeaders(w, r, sseMetadata)
 
+	// The request path already names the bucket, or omits it for a virtual host.
+	host := r.Host
+	if r.Header.Get("X-Forwarded-Host") != "" {
+		host = extractHostHeader(r, "")
+	}
+	scheme, _, _ := strings.Cut(getRequestScheme(r), ",")
+	location := fmt.Sprintf("%s://%s%s/%s", scheme, host, strings.TrimSuffix(r.URL.EscapedPath(), "/"), urlPathEscape(object))
+	w.Header().Set("Location", location)
+
 	// Decide what http response to send depending on success_action_status parameter
 	switch successStatus {
 	case "201":
@@ -275,7 +284,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 			Bucket:   bucket,
 			Key:      object,
 			ETag:     `"` + etag + `"`,
-			Location: w.Header().Get("Location"),
+			Location: location,
 		}
 		s3err.WriteXMLResponse(w, r, http.StatusCreated, resp)
 		s3err.PostLog(r, http.StatusCreated, s3err.ErrNone)

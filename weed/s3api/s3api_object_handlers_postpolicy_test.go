@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestPostPolicyKeyNormalization tests that object keys from presigned POST
@@ -809,4 +810,53 @@ func TestGetRedirectPostRawQueryKeepsRedirectQuery(t *testing.T) {
 		"the original query must come first, unchanged: %s", redirectURL.RawQuery)
 
 	assert.Equal(t, "bucket=b&etag=%22e%22&key=k", getRedirectPostRawQuery("", "b", "k", "e"))
+}
+
+func TestPostPolicyBucketHandlerSuccessLocation(t *testing.T) {
+	s3a, _, _ := newHeaderTestServer(t, "")
+
+	for _, tc := range []struct {
+		name, target, key, status string
+		headers                   map[string]string
+		want                      string
+	}{
+		{"path style", "http://s3.example.com/b", "dir/a b.txt", "201", nil, "http://s3.example.com/b/dir/a%20b.txt"},
+		{"virtual host", "http://b.s3.example.com/", "dir/a b.txt", "201", nil, "http://b.s3.example.com/dir/a%20b.txt"},
+		{"no status", "http://s3.example.com/b", "dir/a b.txt", "", nil, "http://s3.example.com/b/dir/a%20b.txt"},
+		{"escaped key", "http://s3.example.com/b", "a+b/100%/é", "201", nil, "http://s3.example.com/b/a%2Bb/100%25/%C3%A9"},
+		{"behind a proxy", "http://10.0.0.1:8333/b", "o", "201",
+			map[string]string{"X-Forwarded-Proto": "https", "X-Forwarded-Host": "files.example.com"},
+			"https://files.example.com/b/o"},
+		{"behind two proxies", "http://10.0.0.1:8333/b", "o", "201",
+			map[string]string{"X-Forwarded-Proto": "https, http", "X-Forwarded-Host": "files.example.com:8443, inner"},
+			"https://files.example.com:8443/b/o"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			writer := multipart.NewWriter(&buf)
+			require.NoError(t, writer.WriteField("key", tc.key))
+			require.NoError(t, writer.WriteField("success_action_status", tc.status))
+			filePart, err := writer.CreateFormFile("file", "a.txt")
+			require.NoError(t, err)
+			_, err = filePart.Write([]byte("payload"))
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+
+			req := httptest.NewRequest(http.MethodPost, tc.target, &buf)
+			req.Header.Set("Content-Type", writer.FormDataContentType())
+			for name, value := range tc.headers {
+				req.Header.Set(name, value)
+			}
+			rec := httptest.NewRecorder()
+			s3a.PostPolicyBucketHandler(rec, mux.SetURLVars(req, map[string]string{"bucket": "b"}))
+
+			assert.Equal(t, tc.want, rec.Header().Get("Location"))
+			if tc.status == "201" {
+				assert.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
+				assert.Contains(t, rec.Body.String(), "<Location>"+tc.want+"</Location>")
+			} else {
+				assert.Equal(t, http.StatusNoContent, rec.Code, "body: %s", rec.Body.String())
+			}
+		})
+	}
 }
