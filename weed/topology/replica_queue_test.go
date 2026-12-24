@@ -295,8 +295,8 @@ func TestReplicatedWriteProbesAReplicaThatTimedOut(t *testing.T) {
 	}
 }
 
-// Without -uploadQueueTime a timed-out forward changes nothing for the next
-// write.
+// Without a -concurrentUploadLimitMB a timed-out forward changes nothing for
+// the next write.
 func TestReplicatedWriteDoesNotMarkSilentReplicasByDefault(t *testing.T) {
 	defer func(d time.Duration) { replicaRequestTimeout = d }(replicaRequestTimeout)
 	replicaRequestTimeout = 100 * time.Millisecond

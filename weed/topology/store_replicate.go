@@ -103,7 +103,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 	// deadline; refuse it before anything is appended (replicaQueues). Only a
 	// primary has remote locations. A replica decides itself when it reports
 	// being behind, so this holds whatever this server's own flags; it marks a
-	// silent replica only with its own -uploadQueueTime.
+	// silent replica only with its own -concurrentUploadLimitMB.
 	probes, refusal := admitToReplicas(remoteLocations, time.Now())
 	if refusal != nil {
 		stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReplicaQueueRefused).Inc()

@@ -14,8 +14,8 @@ import (
 //	behind;wait=2.350
 //
 // the server is behind on writes for that many more seconds: the uploads it
-// holds as it answers take longer than its -uploadQueueTime, or it refused the
-// forward because they are over its -concurrentUploadLimitMB. The primary
+// holds as it answers take longer than 10s to finish, or it refused the forward
+// because they are over its -concurrentUploadLimitMB. The primary
 // refuses client writes for volumes replicated to that server until the wait
 // has passed since the answer came, instead of forwarding more than the
 // replica finishes in time. States and parameters a server does not know are

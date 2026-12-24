@@ -14,7 +14,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
-	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
@@ -165,7 +164,7 @@ const volumeClientUploadWaitCap = 5 * time.Second
 const uploadRejectCloseThreshold = 256 << 10
 
 // errUploadLate refuses a client upload at once: the uploads held would take
-// longer beyond -uploadQueueTime than the upload may wait.
+// longer beyond uploadQueueTarget than the upload may wait.
 var errUploadLate = errors.New("upload would finish too late")
 
 // errUploadUncountable refuses even a replica forward: its size would wrap
@@ -236,24 +235,6 @@ func (vs *VolumeServer) clientUploadWait() time.Duration {
 	return volumeClientUploadWaitCap
 }
 
-// SetUploadQueueTime limits client uploads by time as well as bytes
-// (-uploadQueueTime): a client upload is admitted only while the uploads the
-// server holds, replica forwards included, finish within d at the rate the
-// server has shown with a backlog, and the server's answers to replica
-// forwards say how far beyond d it is. A primary refuses client writes for
-// volumes replicated to a server that said so, whatever the primary's own
-// setting (topology.ReplicatedWrite): the server that is behind decides, so
-// setting it on a slow server alone protects that server. 0 disables the
-// limit and the reports. Call it before the server takes requests.
-func (vs *VolumeServer) SetUploadQueueTime(d time.Duration) {
-	topology.MarkSilentReplicas(d > 0)
-	if d <= 0 {
-		vs.uploadPace = nil
-		return
-	}
-	vs.uploadPace = &uploadPace{target: d}
-}
-
 // waitForUploadSlot reserves charged bytes of upload budget for r.
 //
 // Returns:
@@ -262,8 +243,7 @@ func (vs *VolumeServer) SetUploadQueueTime(d time.Duration) {
 //   - false: nothing was reserved and the response was already written.
 //
 // Admission:
-//   - concurrentUploadLimit == 0 and no -uploadQueueTime: counted without a
-//     lock, never refused.
+//   - concurrentUploadLimit == 0: counted without a lock, never refused.
 //   - Primary-to-replica forwards (operation.IsReplicaForward): never wait.
 //     A forward is admitted while the uploads in flight are within the limit,
 //     even when its own size takes them past it, and refused at once when
@@ -271,13 +251,13 @@ func (vs *VolumeServer) SetUploadQueueTime(d time.Duration) {
 //     waiting on each other; one refused at once fails its primary's write
 //     with 503 (see PostHandler), which the client retries elsewhere. Client
 //     writes, which must also fit their own size, are held back before
-//     forwards are. With concurrentUploadLimit == 0 a forward is only counted:
-//     -uploadQueueTime refuses client writes, never forwards.
+//     forwards are. The time limit below refuses client writes, never
+//     forwards.
 //   - Everything else, including a gateway's ?type=replicate&src=client
-//     fan-out: waits up to clientUploadWait until util.UploadAdmits and, with
-//     -uploadQueueTime, until the held uploads finish within that time, then
-//     reserves before the lock is released. When they would finish later
-//     beyond that time than the wait lasts, it is refused at once.
+//     fan-out: waits up to clientUploadWait until util.UploadAdmits and until
+//     the held uploads finish within uploadQueueTarget, then reserves before
+//     the lock is released. When they would finish later beyond that than
+//     the wait lasts, it is refused at once.
 //
 // HTTP Status Codes:
 //   - 503 Service Unavailable with Retry-After: no budget within the wait, or
@@ -287,7 +267,7 @@ func (vs *VolumeServer) SetUploadQueueTime(d time.Duration) {
 //     closed rather than drained.
 //   - 499 Client Closed Request: the client went away while waiting.
 func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request, charged int64) bool {
-	if vs.concurrentUploadLimit == 0 && !vs.uploadPace.enabled() {
+	if vs.concurrentUploadLimit == 0 {
 		inFlight := atomic.AddInt64(&vs.inFlightUploadDataSize, charged)
 		stats.VolumeServerInFlightUploadSize.Set(float64(inFlight))
 		return true
@@ -300,7 +280,7 @@ func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request
 	onTime := true
 	vs.inFlightUploadDataLimitCond.L.Lock()
 	if forward {
-		if inFlight = atomic.LoadInt64(&vs.inFlightUploadDataSize); limit > 0 && inFlight > limit {
+		if inFlight = atomic.LoadInt64(&vs.inFlightUploadDataSize); inFlight > limit {
 			stats.VolumeServerHandlerCounter.WithLabelValues(stats.UploadLimitCond).Inc()
 			err = errReplicaForwardOverLimit
 		}
@@ -336,9 +316,7 @@ func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request
 	// Set under the lock, so a concurrent release cannot leave the gauge on
 	// an older value than the counter.
 	stats.VolumeServerInFlightUploadSize.Set(float64(inFlight))
-	if vs.uploadPace.enabled() {
-		stats.VolumeServerUploadQueueSeconds.Set(vs.uploadPace.queueTime(inFlight).Seconds())
-	}
+	stats.VolumeServerUploadQueueSeconds.Set(vs.uploadPace.queueTime(inFlight).Seconds())
 	vs.inFlightUploadDataLimitCond.L.Unlock()
 
 	if err == nil {
@@ -378,8 +356,8 @@ func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request
 		w.Header().Set(util_http.ReplicaStateHeader, util_http.FormatReplicaBehind(uploadRetryAfterMin))
 		err = fmt.Errorf("refuse replica forward because inflight upload data %d > %d", inFlight, limit)
 	case !onTime:
-		err = fmt.Errorf("reject because inflight upload data %d + %d takes %v, beyond -uploadQueueTime %v",
-			inFlight, charged, vs.uploadPace.queueTime(inFlight+charged).Round(time.Millisecond), vs.uploadPace.target)
+		err = fmt.Errorf("reject because inflight upload data %d + %d takes %v at the measured rate, beyond %v",
+			inFlight, charged, vs.uploadPace.queueTime(inFlight+charged).Round(time.Millisecond), uploadQueueTarget)
 	default:
 		err = fmt.Errorf("reject because inflight upload data %d + %d > %d, and wait timeout",
 			inFlight, charged, limit)
@@ -393,7 +371,7 @@ func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request
 // of which the server finished finished bytes, and wakes the uploads waiting
 // for budget.
 func (vs *VolumeServer) releaseUploadSlot(charged, finished int64) {
-	if vs.concurrentUploadLimit == 0 && !vs.uploadPace.enabled() {
+	if vs.concurrentUploadLimit == 0 {
 		inFlight := atomic.AddInt64(&vs.inFlightUploadDataSize, -charged)
 		stats.VolumeServerInFlightUploadSize.Set(float64(inFlight))
 		return
@@ -402,9 +380,7 @@ func (vs *VolumeServer) releaseUploadSlot(charged, finished int64) {
 	inFlight := atomic.AddInt64(&vs.inFlightUploadDataSize, -charged)
 	stats.VolumeServerInFlightUploadSize.Set(float64(inFlight))
 	vs.uploadPace.finished(time.Now(), finished, inFlight)
-	if vs.uploadPace.enabled() {
-		stats.VolumeServerUploadQueueSeconds.Set(vs.uploadPace.queueTime(inFlight).Seconds())
-	}
+	stats.VolumeServerUploadQueueSeconds.Set(vs.uploadPace.queueTime(inFlight).Seconds())
 	vs.inFlightUploadDataLimitCond.Broadcast()
 	vs.inFlightUploadDataLimitCond.L.Unlock()
 }
@@ -490,7 +466,7 @@ func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Reque
 	body := &uploadBody{ReadCloser: r.Body, length: r.ContentLength}
 	r.Body = body
 	defer func() { vs.releaseUploadSlot(charged, body.finished(charged)) }()
-	if vs.uploadPace.enabled() && operation.IsReplicaForward(r.URL.Query()) {
+	if vs.uploadPace != nil && operation.IsReplicaForward(r.URL.Query()) {
 		// What the server still holds besides this forward, which is
 		// written by the time it is answered.
 		w = &uploadQueueMarker{ResponseWriter: w, pace: vs.uploadPace, held: func() int64 {

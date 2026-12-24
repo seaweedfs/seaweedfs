@@ -76,7 +76,6 @@ type VolumeServerOptions struct {
 	// pulseSeconds          *int
 	inflightUploadDataTimeout     *time.Duration
 	memoryRefusePercent           *int
-	uploadQueueTime               *time.Duration
 	inflightDownloadDataTimeout   *time.Duration
 	hasSlowRead                   *bool
 	readBufferSizeMB              *int
@@ -249,14 +248,13 @@ func init() {
 	v.maxParallelVacuumCommits = cmdVolume.Flag.Int("compactionMaxParallelCommits", 0, "limit how many vacuum commits run at once on this server; queued commits hold no volume lock. 0 means unlimited")
 	v.fileSizeLimitMB = cmdVolume.Flag.Int("fileSizeLimitMB", 256, "limit file size to avoid out of memory")
 	v.ldbTimeout = cmdVolume.Flag.Int64("index.leveldbTimeout", 0, "alive time for leveldb (default to 0). If leveldb of volume is not accessed in ldbTimeout hours, it will be off loaded to reduce opened files and memory consumption.")
-	v.concurrentUploadLimitMB = cmdVolume.Flag.Int("concurrentUploadLimitMB", 0, "limit total concurrent upload size, 0 means unlimited")
+	v.concurrentUploadLimitMB = cmdVolume.Flag.Int("concurrentUploadLimitMB", 0, "limit total concurrent upload size, 0 means unlimited; with a limit, client uploads are also refused with 503 and Retry-After while the uploads held would take longer than 10s to finish at the measured rate, and client writes for a volume while a replica of it has stopped answering")
 	v.concurrentDownloadLimitMB = cmdVolume.Flag.Int("concurrentDownloadLimitMB", 0, "limit total concurrent download size, 0 means unlimited; reads over the limit are sent to a replica unless readMode is local")
 	v.pprof = cmdVolume.Flag.Bool("pprof", false, "enable pprof http handlers. precludes -memprofile and -cpuprofile")
 	v.metricsHttpPort = cmdVolume.Flag.Int("metricsPort", 0, "Prometheus metrics listen port")
 	v.metricsHttpIp = cmdVolume.Flag.String("metricsIp", "", "metrics listen ip. If empty, default to same as -ip.bind option.")
 	v.idxFolder = cmdVolume.Flag.String("dir.idx", "", "directory to store .idx files")
 	v.inflightUploadDataTimeout = cmdVolume.Flag.Duration("inflightUploadDataTimeout", 60*time.Second, "how long a client upload waits for room under -concurrentUploadLimitMB before it is rejected with 503 and Retry-After; client writes wait at most 5s, and 0 means that 5s cap; primary-to-replica forwards never wait and are refused only while uploads in flight are over the limit")
-	v.uploadQueueTime = cmdVolume.Flag.Duration("uploadQueueTime", 0, "refuse a client upload with 503 and Retry-After (after the client-write wait of -inflightUploadDataTimeout, or at once when the wait cannot bring it within the limit) while the uploads this server holds, replica forwards included, would take longer than this to finish at the rate the server has shown with a backlog; answers to replica forwards say how far beyond it this server is, and the primary, whatever its own setting, then refuses client writes for volumes replicated here until that has passed; with it set, this server as a primary also refuses client writes for volumes whose replica let a forward time out, until that replica answers again, sending it one write every 30s to find out; keep it well below the 30s a SeaweedFS client waits for an answer; 0 disables the limit and the reports")
 	v.memoryRefusePercent = cmdVolume.Flag.Int("memoryRefusePercent", 0, "refuse new reads and uploads with 503 while the container's memory in use (cgroup v2, clean file cache excluded) is at or above this percent of its limit, and admit them again 10 points lower; 0 disables")
 	v.inflightDownloadDataTimeout = cmdVolume.Flag.Duration("inflightDownloadDataTimeout", 60*time.Second, "inflight download data wait timeout of volume servers")
 	v.hasSlowRead = cmdVolume.Flag.Bool("hasSlowRead", true, "<experimental> if true, this prevents slow reads from blocking other requests, but large file read P99 latency will increase.")
@@ -512,9 +510,6 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 		diskProbeConfig,
 		v.syncBatchOption(),
 	)
-	if v.uploadQueueTime != nil {
-		volumeServer.SetUploadQueueTime(*v.uploadQueueTime)
-	}
 	// starting grpc server
 	grpcS := v.startGrpcService(volumeServer, listenOnLocalhost)
 
