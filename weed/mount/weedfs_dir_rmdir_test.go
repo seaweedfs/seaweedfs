@@ -103,11 +103,12 @@ func TestRmdirDropsTheDirectoryTimesOfTheDirectory(t *testing.T) {
 	}
 }
 
-// lateUpdateFiler stores an update some time after it found the entry there. A
-// delete meanwhile does not stop it: the two went to filers that share no lock.
+// lateUpdateFiler stores an update it found the entry for once the test lets
+// it go. A delete meanwhile does not stop it: the two went to filers that
+// share no lock.
 type lateUpdateFiler struct {
 	*exclusiveCreateFiler
-	updating, deleted chan struct{}
+	updating, deleted, release chan struct{}
 }
 
 func (f lateUpdateFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
@@ -118,7 +119,7 @@ func (f lateUpdateFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntryR
 	close(f.updating)
 	select {
 	case <-f.deleted:
-	case <-time.After(200 * time.Millisecond):
+	case <-f.release:
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -137,7 +138,7 @@ func (f lateUpdateFiler) DeleteEntry(_ context.Context, r *filer_pb.DeleteEntryR
 // A directory is removed while its times are being saved. The save does not
 // bring it back.
 func TestRmdirWaitsForTheSaveOfTheDirectoryTimes(t *testing.T) {
-	fake := lateUpdateFiler{newExclusiveCreateFiler(), make(chan struct{}), make(chan struct{})}
+	fake := lateUpdateFiler{newExclusiveCreateFiler(), make(chan struct{}), make(chan struct{}), make(chan struct{})}
 	wfs, _ := newCreateTestWFS(t)
 	startFakeFiler(t, wfs, fake)
 	wfs.dirTimes = newDirTimes(wfs.saveDirTimes, time.Hour)
@@ -153,7 +154,11 @@ func TestRmdirWaitsForTheSaveOfTheDirectoryTimes(t *testing.T) {
 		t.Fatalf("the times were not sent to the filer: %v", err)
 	}
 
-	if code := wfs.Rmdir(nil, &fuse.InHeader{NodeId: 1}, "dir"); code != fuse.OK {
+	removed := make(chan fuse.Status, 1)
+	go func() { removed <- wfs.Rmdir(nil, &fuse.InHeader{NodeId: 1}, "dir") }()
+	waitAttributeReadFrame(t, ".Rmdir(", ".lockMetadataPublication(")
+	close(fake.release)
+	if code := <-removed; code != fuse.OK {
 		t.Fatalf("Rmdir = %v", code)
 	}
 	if err := <-saved; err != nil {
