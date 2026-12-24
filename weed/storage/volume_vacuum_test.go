@@ -1618,6 +1618,7 @@ func TestVolumeInfoSnapshotDuringCommitCompact(t *testing.T) {
 			}
 			if i == 0 {
 				close(started)
+				continue
 			}
 			select {
 			case <-done:
