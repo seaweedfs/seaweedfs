@@ -48,14 +48,6 @@ func peerDelete(t *testing.T, fake *hardLinkFiler, name string) *filer_pb.Subscr
 	return &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: ts, EventNotification: &filer_pb.EventNotification{OldEntry: old}}
 }
 
-func deliverPeerDelete(t *testing.T, wfs *WFS, event *filer_pb.SubscribeMetadataResponse) {
-	t.Helper()
-	if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), event, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
-		t.Fatalf("apply peer event: %v", err)
-	}
-	wfs.metaCache.WaitForEntryInvalidations()
-}
-
 // Another mount removes the name the open handle publishes through, and the
 // handle is flushed before the delete's event arrives. The file still has its
 // other name: the write reaches it instead of failing over the name that is
