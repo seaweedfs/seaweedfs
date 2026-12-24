@@ -126,7 +126,7 @@ func (engine *PolicyEngine) HasExistingObjectTagDeny(bucketName string) bool {
 		}
 		for _, conditionMap := range stmt.Statement.Condition {
 			for key := range conditionMap {
-				if strings.HasPrefix(key, ExistingObjectTagPrefix) {
+				if strings.HasPrefix(CanonicalConditionKey(key), ExistingObjectTagPrefix) {
 					return true
 				}
 			}
@@ -310,7 +310,7 @@ func SubstituteVariables(pattern string, context map[string][]string, claims map
 		variable := match[2 : len(match)-1]
 
 		// Check standard context first
-		if values, ok := context[variable]; ok && len(values) > 0 {
+		if values, ok := context[CanonicalConditionKey(variable)]; ok && len(values) > 0 {
 			return values[0]
 		}
 

@@ -32,6 +32,7 @@ import (
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
+	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 )
 
@@ -144,6 +145,7 @@ type FilerOptions struct {
 	concurrentUploadLimitMB   *int
 	concurrentFileUploadLimit *int
 	inflightUploadDataTimeout *time.Duration
+	memoryRefusePercent       *int
 	debug                     *bool
 	debugPort                 *int
 	localSocket               *string
@@ -205,6 +207,7 @@ func init() {
 	f.defaultLevelDbDirectory = cmdFiler.Flag.String("defaultStoreDir", ".", "if filer.toml is empty, use an embedded filer store in the directory")
 	f.concurrentUploadLimitMB = cmdFiler.Flag.Int("concurrentUploadLimitMB", 0, "limit total concurrent upload size, 0 means unlimited")
 	f.concurrentFileUploadLimit = cmdFiler.Flag.Int("concurrentFileUploadLimit", 0, "limit number of concurrent file uploads, 0 means unlimited")
+	f.memoryRefusePercent = cmdFiler.Flag.Int("memoryRefusePercent", 0, "refuse new uploads with 503 while the container's memory in use (cgroup v2, clean file cache excluded) is at or above this percent of its limit, and admit them again 10 points lower; 0 disables")
 	f.inflightUploadDataTimeout = cmdFiler.Flag.Duration("inflightUploadDataTimeout", 60*time.Second, "how long an upload waits for a slot under the concurrent upload limits before it is rejected with 503 and Retry-After, 0 means no limit")
 	f.debug = cmdFiler.Flag.Bool("debug", false, "serves runtime profiling data, e.g., http://localhost:<debug.port>/debug/pprof/goroutine?debug=2")
 	f.debugPort = cmdFiler.Flag.Int("debug.port", 6060, "http port for debugging")
@@ -459,6 +462,9 @@ func runFiler(cmd *Command, args []string) bool {
 }
 
 func (fo *FilerOptions) startFiler() {
+	if fo.memoryRefusePercent != nil {
+		mempressure.Start(*fo.memoryRefusePercent)
+	}
 	applyFilerDigest(*fo.digest)
 
 	defaultMux := http.NewServeMux()

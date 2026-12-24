@@ -28,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 	"github.com/seaweedfs/seaweedfs/weed/util/httpdown"
+	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 )
 
@@ -74,6 +75,7 @@ type VolumeServerOptions struct {
 	metricsHttpIp             *string
 	// pulseSeconds          *int
 	inflightUploadDataTimeout     *time.Duration
+	memoryRefusePercent           *int
 	inflightDownloadDataTimeout   *time.Duration
 	hasSlowRead                   *bool
 	readBufferSizeMB              *int
@@ -249,6 +251,7 @@ func init() {
 	v.metricsHttpIp = cmdVolume.Flag.String("metricsIp", "", "metrics listen ip. If empty, default to same as -ip.bind option.")
 	v.idxFolder = cmdVolume.Flag.String("dir.idx", "", "directory to store .idx files")
 	v.inflightUploadDataTimeout = cmdVolume.Flag.Duration("inflightUploadDataTimeout", 60*time.Second, "how long a client upload waits for room under -concurrentUploadLimitMB before it is rejected with 503 and Retry-After; client writes wait at most 5s, and 0 means that 5s cap; primary-to-replica forwards never wait and are refused only while uploads in flight are over the limit")
+	v.memoryRefusePercent = cmdVolume.Flag.Int("memoryRefusePercent", 0, "refuse new reads and uploads with 503 while the container's memory in use (cgroup v2, clean file cache excluded) is at or above this percent of its limit, and admit them again 10 points lower; 0 disables")
 	v.inflightDownloadDataTimeout = cmdVolume.Flag.Duration("inflightDownloadDataTimeout", 60*time.Second, "inflight download data wait timeout of volume servers")
 	v.hasSlowRead = cmdVolume.Flag.Bool("hasSlowRead", true, "<experimental> if true, this prevents slow reads from blocking other requests, but large file read P99 latency will increase.")
 	v.readBufferSizeMB = cmdVolume.Flag.Int("readBufferSizeMB", 4, "<experimental> larger values can optimize query performance but will increase some memory usage,Use with hasSlowRead normally.")
@@ -317,6 +320,9 @@ func runVolume(cmd *Command, args []string) bool {
 }
 
 func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, volumeWhiteListOption string, minFreeSpaces []util.MinFreeSpace) {
+	if v.memoryRefusePercent != nil {
+		mempressure.Start(*v.memoryRefusePercent)
+	}
 	v.setDiskIOProbeDefaults()
 	if v.datReadMode != nil {
 		if err := backend.SetDatReadMode(*v.datReadMode); err != nil {

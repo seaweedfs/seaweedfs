@@ -369,11 +369,23 @@ func (c *nvmeClient) adminIdentify(t *testing.T, cns uint8, nsid uint32) (uint16
 // numd is the zero-based DWORD count encoded into CDW10/11.
 func (c *nvmeClient) adminGetLogPage(t *testing.T, lid uint8, numd uint32) (uint16, []byte) {
 	t.Helper()
+	return c.adminGetLogPageAt(t, lid, numd, 0, false)
+}
+
+// adminGetLogPageAt reads from a byte offset. retain sets RAE: the read does not
+// clear the page's asynchronous event.
+func (c *nvmeClient) adminGetLogPageAt(t *testing.T, lid uint8, numd, offset uint32, retain bool) (uint16, []byte) {
+	t.Helper()
+	var rae uint32
+	if retain {
+		rae = 1 << 15
+	}
 	cid := uint16(c.cid.Add(1))
 	cmd := nvme.CapsuleCommand{
 		OpCode: 0x02, // adminGetLogPage
 		CID:    cid,
-		D10:    uint32(lid) | ((numd & 0xFFFF) << 16),
+		D10:    uint32(lid) | rae | ((numd & 0xFFFF) << 16),
+		D12:    offset,
 		D11:    (numd >> 16) & 0xFFFF,
 	}
 	if err := c.adminW.SendHeaderOnly(0x4, &cmd, 64); err != nil {

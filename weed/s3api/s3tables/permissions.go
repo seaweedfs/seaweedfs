@@ -806,6 +806,7 @@ func matchesConditionOperator(operator string, conditionValues map[string]interf
 
 // tableConditionKey reports whether getConditionContextValues supplies key.
 func tableConditionKey(key string) bool {
+	key = policy_engine.CanonicalConditionKey(key)
 	switch key {
 	case "s3tables:namespace", "s3tables:tableName", "s3tables:tableBucketName",
 		"s3tables:SSEAlgorithm", "s3tables:KMSKeyArn", "s3tables:StorageClass", "aws:TagKeys":
@@ -820,6 +821,7 @@ func tableConditionKey(key string) bool {
 }
 
 func getConditionContextValues(key string, ctx *PolicyContext) []string {
+	key = policy_engine.CanonicalConditionKey(key)
 	switch key {
 	case "s3tables:namespace":
 		return []string{ctx.Namespace}

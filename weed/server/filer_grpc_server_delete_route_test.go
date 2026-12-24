@@ -184,7 +184,7 @@ func TestForwardedDeleteEntryRefusedByNonOwner(t *testing.T) {
 
 	dir, name := p.DirAndName()
 	_, err := c.fsA.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: dir, Name: name})
-	if !isNotWriteOwner(err) {
+	if !filer_pb.IsNotWriteOwner(err) {
 		t.Fatalf("B applied or failed otherwise a delete its ring gives to A: %v", err)
 	}
 	if _, err := storeB.FindEntry(context.Background(), p); err != nil {

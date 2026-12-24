@@ -18,16 +18,16 @@ func capsuleWithData(n uint32) []byte {
 }
 
 // In-capsule data above the advertised in-capsule
-// size (IOCCSZ*16-64) is refused BEFORE it is allocated or read, on a queue
-// that has not connected (qid 0, no controller). The bound itself is
-// admitted.
+// size (IOCCSZ*16-64) is refused BEFORE it is allocated or read, with the
+// typed error, on an I/O queue (qid 1, no controller). The bound itself is
+// admitted. The admin queue's own limit is TestParseCapsuleDataBounds'.
 func TestNVMeCapsuleDataAboveIOCCSZIsRefused(t *testing.T) {
 	bound := ioccszForMaxH2CDataLength(DefaultMaxH2CDataLength)*16 - capsuleCmdSize
 	if bound != DefaultMaxH2CDataLength {
 		t.Fatalf("the advertised in-capsule size is %d; want %d", bound, DefaultMaxH2CDataLength)
 	}
 	parse := func(raw []byte) (*Request, error) {
-		s := &Session{wire: newTCPPDUTransport(struct {
+		s := &Session{qid: 1, wire: newTCPPDUTransport(struct {
 			io.Reader
 			io.Writer
 		}{bytes.NewReader(raw), io.Discard})}

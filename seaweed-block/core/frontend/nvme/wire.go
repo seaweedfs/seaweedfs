@@ -93,9 +93,9 @@ func (r *Reader) Dequeue() (*CommonHeader, error) {
 var ErrHeaderLength = errors.New("nvme: header length does not match the PDU type")
 
 // ErrInCapsuleData is a command capsule carrying more in-capsule data than
-// the target advertises (IOCCSZ). Nothing of it is read; its connection is
-// ended.
-var ErrInCapsuleData = errors.New("nvme: in-capsule data above the advertised size")
+// its queue allows (INV-NVME-CAPSULE-DATA-001). Nothing of it is read; its
+// connection is ended.
+var ErrInCapsuleData = errors.New("nvme: in-capsule data above the limit of its queue")
 
 // Receive reads the PDU-specific header (HeaderLength - 8 bytes)
 // and unmarshals it into pdu. Skips any padding before data.

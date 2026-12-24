@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
 // maxPoliciesForEvaluation defines an upper bound on the number of policies that
@@ -1809,6 +1810,11 @@ func setPrincipalContext(requestContext map[string]interface{}, principal string
 	}
 	if arnInfo.AccountID != "" {
 		requestContext["aws:PrincipalAccount"] = arnInfo.AccountID
+	}
+	if types := policy_engine.ExtractPrincipalVariables(principal)["aws:principaltype"]; len(types) == 1 {
+		requestContext["aws:principaltype"] = types[0]
+	} else {
+		delete(requestContext, "aws:principaltype")
 	}
 }
 

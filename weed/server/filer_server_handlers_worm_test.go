@@ -216,3 +216,18 @@ func TestWriteOnceCheckKeepsExpiredEntries(t *testing.T) {
 		}
 	}
 }
+
+func TestWormCheckKeepsRulesAcrossReload(t *testing.T) {
+	server, store := newWormTreeServer(t, time.Now(), 0)
+	ctx := context.Background()
+	const path = "/b/keep/sub/locked.txt"
+	store.afterList = func(util.FullPath) {
+		server.filer.LoadFilerConf() // no filer.conf in the store
+	}
+	if enforced, err := server.wormEnforcedUnder(ctx, "/b/keep/sub"); err != nil || !enforced {
+		t.Fatalf("wormEnforcedUnder = %v, %v", enforced, err)
+	}
+	if enforced, err := server.wormEnforcedForEntry(ctx, path); err != nil || enforced {
+		t.Fatalf("after reload, wormEnforcedForEntry = %v, %v", enforced, err)
+	}
+}
