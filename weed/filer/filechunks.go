@@ -103,10 +103,15 @@ func ChunksToETag(entry *filer_pb.Entry) {
 		return
 	}
 	if len(entry.Extended[s3_constants.ExtETagKey]) == 0 && len(entry.Attributes.Md5) == 0 {
+		etag := ETagChunks(entry.Chunks)
+		if etag == "" {
+			// an empty stored ETag reads as none, so only the chunks can tell it
+			return
+		}
 		// the store's entry may share the map
 		extended := make(map[string][]byte, len(entry.Extended)+1)
 		maps.Copy(extended, entry.Extended)
-		extended[s3_constants.ExtETagKey] = []byte(ETagChunks(entry.Chunks))
+		extended[s3_constants.ExtETagKey] = []byte(etag)
 		entry.Extended = extended
 	}
 	entry.Attributes.FileSize = FileSize(entry)

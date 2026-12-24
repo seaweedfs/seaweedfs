@@ -37,6 +37,8 @@ func TestListEntryIsTheSameWithoutChunks(t *testing.T) {
 		{"file extended past its chunks", &filer_pb.Entry{Chunks: one, Attributes: &filer_pb.FuseAttributes{FileSize: 100}}, false},
 		{"empty stored ETag", &filer_pb.Entry{Chunks: two, Attributes: &filer_pb.FuseAttributes{},
 			Extended: map[string][]byte{s3_constants.ExtETagKey: {}}}, false},
+		{"chunk without an ETag", &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "3,0144b2c8a1", Size: 4}},
+			Attributes: &filer_pb.FuseAttributes{FileSize: 4}}, true},
 		{"empty file", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}, false},
 		{"inline content", &filer_pb.Entry{Content: []byte("abcd"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}, false},
 		{"cached remote object", &filer_pb.Entry{Chunks: one, Attributes: &filer_pb.FuseAttributes{FileSize: 4},
