@@ -106,6 +106,7 @@ fn test_state(dir: &std::path::Path) -> Arc<VolumeServerState> {
         inflight_upload_bytes: std::sync::atomic::AtomicI64::new(0),
         inflight_download_bytes: std::sync::atomic::AtomicI64::new(0),
         upload_notify: tokio::sync::Notify::new(),
+        upload_intakes: Default::default(),
         memory_pressure: Default::default(),
         download_notify: tokio::sync::Notify::new(),
         data_center: String::new(),
