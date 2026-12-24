@@ -2,6 +2,8 @@ module github.com/seaweedfs/seaweed-block
 
 go 1.25.0
 
+toolchain go1.27.5
+
 require (
 	github.com/container-storage-interface/spec v1.12.0
 	golang.org/x/sys v0.47.0
