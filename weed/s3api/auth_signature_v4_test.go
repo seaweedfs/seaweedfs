@@ -2,16 +2,23 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsv4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -824,4 +831,64 @@ func TestCalculateAndVerifySignatureTrimVariants(t *testing.T) {
 	if _, errCode := calculateAndVerifySignature(secret, http.MethodPut, "/bucket/key", "", headers, authInfo); errCode != s3err.ErrSignatureDoesNotMatch {
 		t.Fatalf("wrong signature: got %v, want ErrSignatureDoesNotMatch", errCode)
 	}
+}
+
+// A presigner may put x-amz-* headers in the signed query string. A verified
+// presigned upload takes them as headers, a header the client sent winning.
+func TestPresignedQueryHeaders(t *testing.T) {
+	iam := newTestIAM()
+	presign := func(method, query string, header http.Header) *http.Request {
+		req := httptest.NewRequest(method, "http://s3.example.com/bucket/key?X-Amz-Expires=600&"+query, nil)
+		for name, values := range header {
+			req.Header[name] = values
+		}
+		signed, signedHeader, err := awsv4.NewSigner().PresignHTTP(context.Background(),
+			aws.Credentials{AccessKeyID: regionTestAccessKey, SecretAccessKey: regionTestSecretKey},
+			req, unsignedPayload, "s3", "us-east-1", time.Now())
+		require.NoError(t, err)
+		out := httptest.NewRequest(method, signed, nil)
+		for name, values := range signedHeader {
+			if name != "Host" {
+				out.Header[http.CanonicalHeaderKey(name)] = values
+			}
+		}
+		return out
+	}
+	verify := func(r *http.Request) s3err.ErrorCode {
+		_, _, _, _, errCode := iam.verifyV4Signature(r, false)
+		return errCode
+	}
+
+	const query = "x-amz-meta-foo=bar&x-amz-tagging=k%3Dv&x-amz-storage-class=STANDARD_IA&x-amz-server-side-encryption=AES256"
+	for _, method := range []string{http.MethodPut, http.MethodPost} {
+		r := presign(method, query, nil)
+		require.Equal(t, s3err.ErrNone, verify(r), method)
+		assert.Equal(t, "bar", r.Header.Get("X-Amz-Meta-Foo"), method)
+		assert.Equal(t, "k=v", r.Header.Get(s3_constants.AmzObjectTagging), method)
+		assert.Equal(t, "STANDARD_IA", r.Header.Get(s3_constants.AmzStorageClass), method)
+		assert.Equal(t, "AES256", r.Header.Get(s3_constants.AmzServerSideEncryption), method)
+		// Upload ACL checks verify the same request again.
+		assert.Equal(t, s3err.ErrNone, verify(r.Clone(r.Context())), method)
+	}
+
+	r := presign(http.MethodPut, "x-amz-meta-foo=query", http.Header{"X-Amz-Meta-Foo": {"header"}})
+	require.Equal(t, s3err.ErrNone, verify(r))
+	assert.Equal(t, []string{"header"}, r.Header.Values("X-Amz-Meta-Foo"))
+
+	r = presign(http.MethodGet, query, nil)
+	require.Equal(t, s3err.ErrNone, verify(r))
+	assert.Empty(t, r.Header.Get("X-Amz-Meta-Foo"))
+
+	// A query parameter on a header-signed request is not a header.
+	r = httptest.NewRequest(http.MethodPut, "http://s3.example.com/bucket/key?"+query, nil)
+	require.NoError(t, signRawHTTPRequest(context.Background(), r, regionTestAccessKey, regionTestSecretKey, "us-east-1"))
+	require.Equal(t, s3err.ErrNone, verify(r))
+	assert.Empty(t, r.Header.Get("X-Amz-Meta-Foo"))
+
+	r = presign(http.MethodPut, "x-amz-meta-foo=a%0D%0Ab", nil)
+	assert.Equal(t, s3err.ErrInvalidRequest, verify(r))
+
+	r = presign(http.MethodPut, "x-amz-meta-foo=bar", nil)
+	r.Header.Set("X-Amz-Meta-Foo", "other")
+	assert.Equal(t, s3err.ErrSignatureDoesNotMatch, verify(r))
 }

@@ -423,6 +423,11 @@ hostCandidates:
 				return nil, nil, "", nil, s3err.ErrAccessDenied
 			}
 		}
+		if authInfo.IsPresigned {
+			if errCode = applyPresignedQueryHeaders(r); errCode != s3err.ErrNone {
+				return nil, nil, "", nil, errCode
+			}
+		}
 		return identity, cred, calculatedSignature, authInfo, s3err.ErrNone
 	}
 
@@ -1015,6 +1020,58 @@ var presignedUnsignedSSECHeaders = map[string]struct{}{
 	strings.ToLower(s3_constants.AmzCopySourceServerSideEncryptionCustomerKeyMD5): {},
 }
 
+// presignedQueryHeaderNames are the headers, besides x-amz-meta-*, that a
+// presigner may put in the signed query string instead. ACL and grant values
+// are not listed: preparePutObjectACL reads them from the query itself.
+var presignedQueryHeaderNames = map[string]bool{
+	s3_constants.AmzObjectTagging:                        true,
+	s3_constants.AmzStorageClass:                         true,
+	"X-Amz-Website-Redirect-Location":                    true,
+	s3_constants.AmzServerSideEncryption:                 true,
+	s3_constants.AmzServerSideEncryptionAwsKmsKeyId:      true,
+	s3_constants.AmzServerSideEncryptionContext:          true,
+	s3_constants.AmzServerSideEncryptionBucketKeyEnabled: true,
+	s3_constants.AmzObjectLockMode:                       true,
+	s3_constants.AmzObjectLockRetainUntilDate:            true,
+	s3_constants.AmzObjectLockLegalHold:                  true,
+}
+
+// presignedQueryHeaders returns the request headers carried by a presigned
+// URL's query string.
+func presignedQueryHeaders(r *http.Request) http.Header {
+	headers := make(http.Header)
+	for key, values := range parseRequestQuery(r) {
+		name := http.CanonicalHeaderKey(key)
+		if presignedQueryHeaderNames[name] || strings.HasPrefix(name, s3_constants.AmzUserMetaPrefix) {
+			headers[name] = append(headers[name], values...)
+		}
+	}
+	// The signature covers the values in sorted order only.
+	for _, values := range headers {
+		slices.Sort(values)
+	}
+	return headers
+}
+
+// applyPresignedQueryHeaders adds a verified presigned upload's query headers
+// to the request, so policies and handlers see them as if sent as headers. A
+// header the client sent wins.
+func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		return s3err.ErrNone
+	}
+	headers := presignedQueryHeaders(r)
+	if !validHeaderValues(headers) {
+		return s3err.ErrInvalidRequest
+	}
+	for name, values := range headers {
+		if _, sent := r.Header[name]; !sent {
+			r.Header[name] = values
+		}
+	}
+	return s3err.ErrNone
+}
+
 // verifySignedHeadersCoverage checks x-amz-* headers and the vector search
 // mode header against SignedHeaders. AWS SigV4 requires every x-amz-* header
 // present in the request to be covered by the signature; without this check a
@@ -1025,6 +1082,10 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 	signedSet := make(map[string]struct{}, len(signedHeaders))
 	for _, h := range signedHeaders {
 		signedSet[strings.ToLower(h)] = struct{}{}
+	}
+	var queryHeaders http.Header
+	if isPresigned {
+		queryHeaders = presignedQueryHeaders(r)
 	}
 	for name := range r.Header {
 		lower := strings.ToLower(name)
@@ -1038,6 +1099,10 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 			continue
 		}
 		if isPresigned {
+			// A header repeating a signed query value adds nothing.
+			if values, ok := queryHeaders[name]; ok && slices.Equal(values, r.Header[name]) {
+				continue
+			}
 			if _, exempt := presignedSigV4ProtocolHeaders[lower]; exempt {
 				continue
 			}
