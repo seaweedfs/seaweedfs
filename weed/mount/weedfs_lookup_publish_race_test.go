@@ -518,3 +518,24 @@ func TestLookupPlaceholderKeepsLocalOwnerUnderIdMap(t *testing.T) {
 		t.Fatalf("snapshot owner = %d:%d, want the caller's local 123:456", entry.Attr.Uid, entry.Attr.Gid)
 	}
 }
+
+func TestIsLocalOnlyEntryDirtyMetadataRace(t *testing.T) {
+	wfs, _, dir, dirInode := newPublishRaceWFS(t)
+	out := createDeferredFile(t, wfs, dirInode, "local")
+	entry := &filer.Entry{FullPath: dir.Child("local"), Attr: filer.Attr{Inode: out.NodeId}}
+
+	// A directory rebuild checks the pin while chmod marks the handle dirty.
+	// The deferred create must stay pinned until flush publishes it.
+	pinned := make(chan bool)
+	go func() { pinned <- wfs.isLocalOnlyEntry(entry) }()
+	var in fuse.SetAttrIn
+	in.NodeId, in.Caller.Uid, in.Caller.Gid = out.NodeId, 123, 456
+	in.Valid, in.Mode = fuse.FATTR_MODE, 0o644
+	st := wfs.SetAttr(nil, &in, &fuse.AttrOut{})
+	if !<-pinned || st != fuse.OK {
+		t.Fatalf("expected pinned file and successful chmod, SetAttr = %v", st)
+	}
+	if st := flushHandle(wfs, out); st != fuse.OK || wfs.isLocalOnlyEntry(entry) {
+		t.Fatalf("expected unpinned file after publication, Flush = %v", st)
+	}
+}
