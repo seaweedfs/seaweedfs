@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestPostPolicyKeyNormalization tests that object keys from presigned POST
@@ -783,6 +784,65 @@ func TestPostPolicyBucketHandler_RejectsControlCharsInHeaderFields(t *testing.T)
 
 			assert.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
 			assert.Contains(t, rec.Body.String(), "MalformedPOSTRequest")
+		})
+	}
+}
+
+func TestPostPolicyBucketHandlerTaggingField(t *testing.T) {
+	tagSet := func(tags ...string) string {
+		return "<Tagging><TagSet>" + strings.Join(tags, "") + "</TagSet></Tagging>"
+	}
+	tag := func(key, value string) string {
+		return "<Tag><Key>" + key + "</Key><Value>" + value + "</Value></Tag>"
+	}
+
+	for _, tc := range []struct {
+		name, tagging string
+		status        int
+		code          string
+		stored        map[string]string
+	}{
+		{"stored", tagSet(tag("env", "prod"), tag("team", "a b+c")), http.StatusNoContent, "",
+			map[string]string{"env": "prod", "team": "a b+c"}},
+		{"duplicate key", tagSet(tag("env", "a"), tag("env", "b")), http.StatusBadRequest, "InvalidTag", nil},
+		{"empty key", tagSet(tag("", "a")), http.StatusBadRequest, "InvalidTag", nil},
+		{"11 tags", tagSet(tag("0", ""), tag("1", ""), tag("2", ""), tag("3", ""), tag("4", ""), tag("5", ""),
+			tag("6", ""), tag("7", ""), tag("8", ""), tag("9", ""), tag("10", "")), http.StatusBadRequest, "InvalidTag", nil},
+		{"key too long", tagSet(tag(strings.Repeat("k", 129), "")), http.StatusBadRequest, "InvalidTag", nil},
+		{"value too long", tagSet(tag("k", strings.Repeat("v", 257))), http.StatusBadRequest, "InvalidTag", nil},
+		{"not xml", "env=prod", http.StatusBadRequest, "MalformedXML", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filer, _ := newHeaderTestServer(t, "")
+			var buf bytes.Buffer
+			writer := multipart.NewWriter(&buf)
+			require.NoError(t, writer.WriteField("key", "o"))
+			require.NoError(t, writer.WriteField("tagging", tc.tagging))
+			filePart, err := writer.CreateFormFile("file", "a.txt")
+			require.NoError(t, err)
+			_, err = filePart.Write([]byte("payload"))
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+
+			req := httptest.NewRequest(http.MethodPost, "/b", &buf)
+			req.Header.Set("Content-Type", writer.FormDataContentType())
+			rec := httptest.NewRecorder()
+			s3a.PostPolicyBucketHandler(rec, mux.SetURLVars(req, map[string]string{"bucket": "b"}))
+
+			assert.Equal(t, tc.status, rec.Code, "body: %s", rec.Body.String())
+			assert.Contains(t, rec.Body.String(), tc.code)
+
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			entry := filer.entries["/buckets/b/o"]
+			if tc.stored == nil {
+				assert.Nil(t, entry)
+				return
+			}
+			require.NotNil(t, entry)
+			for key, value := range tc.stored {
+				assert.Equal(t, value, string(entry.Extended[s3_constants.AmzObjectTagging+"-"+key]))
+			}
 		})
 	}
 }

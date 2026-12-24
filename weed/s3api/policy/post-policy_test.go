@@ -369,3 +369,25 @@ func TestCheckPostPolicy_AclFieldNeedsCondition(t *testing.T) {
 		t.Fatalf("expected a mismatched $acl condition to fail")
 	}
 }
+
+func TestCheckPostPolicy_TaggingAndContentLanguageFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, condition, field, value string
+		wantErr                       bool
+	}{
+		{"tagging condition", `["eq","$tagging","<Tagging/>"]`, "Tagging", "<Tagging/>", false},
+		{"tagging prefix", `["starts-with","$tagging","<Tagging>"]`, "Tagging", "<Tagging></Tagging>", false},
+		{"tagging mismatch", `["eq","$tagging","<Tagging/>"]`, "Tagging", "<Tagging></Tagging>", true},
+		{"tagging without condition", `["eq","$bucket",""]`, "Tagging", "<Tagging/>", true},
+		{"content-language", `["starts-with","$content-language",""]`, "Content-Language", "en", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			form := http.Header{}
+			form.Set(tc.field, tc.value)
+			err := CheckPostPolicy(form, buildParsedPolicy(t, tc.condition))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("CheckPostPolicy error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
