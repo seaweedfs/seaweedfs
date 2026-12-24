@@ -132,3 +132,24 @@ func TestNewDirectoryIsForgotten(t *testing.T) {
 		})
 	}
 }
+
+// The cache still has a file of an earlier directory, at a version above the
+// event of the file another mount makes in the new one while it is made here.
+func TestNewDirectoryEventUnderAnEarlierVersion(t *testing.T) {
+	ctx, dir := context.Background(), util.FullPath("/dir")
+	mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
+	defer mc.Shutdown()
+	mc.SetUncacheFn(func(dir util.FullPath) { cached[dir] = false })
+	if err := mc.InsertEntry(ctx, filer.FromPbEntry(string(dir), fileEntry("f", 1)), 900); err != nil {
+		t.Fatal(err)
+	}
+	mc.BeginNewDirectory(dir)
+	if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{Directory: string(dir), TsNs: 800,
+		EventNotification: &filer_pb.EventNotification{NewEntry: fileEntry("f", 1), NewParentPath: string(dir)}}, SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatal(err)
+	}
+	mc.PublishNewDirectory(ctx, dir, 1000, true)
+	if mc.IsDirectoryCached(dir) {
+		t.Error("cached without the file another mount made in it")
+	}
+}

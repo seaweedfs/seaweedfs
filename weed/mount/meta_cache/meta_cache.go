@@ -385,9 +385,7 @@ func (mc *MetaCache) uncacheLocked(dirPath util.FullPath) {
 // noteEntryOfNewDirectoryLocked looks at the event of an entry of dirPath for
 // PublishNewDirectory.
 func (mc *MetaCache) noteEntryOfNewDirectoryLocked(dirPath util.FullPath, tsNs int64) {
-	if _, making := mc.newDirs[dirPath]; making {
-		mc.newDirs[dirPath] = true
-	} else if madeTsNs, made := mc.madeDirs[dirPath]; made && tsNs != 0 && tsNs <= madeTsNs {
+	if madeTsNs, made := mc.madeDirs[dirPath]; made && tsNs != 0 && tsNs <= madeTsNs {
 		mc.uncacheLocked(dirPath)
 	}
 }
@@ -2011,6 +2009,12 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 	}
 
 	mc.Lock()
+	if options.InvalidateEntries && newEntry != nil {
+		dir, _ := newEntry.DirAndName()
+		if _, making := mc.newDirs[util.FullPath(dir)]; making {
+			mc.newDirs[util.FullPath(dir)] = true
+		}
+	}
 	// Last-writer-wins per entry: an event at or below an entry's version is
 	// already reflected in it, and applying it would roll the entry back while
 	// the version keeps the newer claim. Each half is gated independently,
