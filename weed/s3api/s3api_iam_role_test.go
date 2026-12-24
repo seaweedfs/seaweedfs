@@ -262,9 +262,10 @@ func TestListEntitiesForPolicy(t *testing.T) {
 	}
 	require.NoError(t, api.credentialManager.CreateUser(context.Background(), &iam_pb.Identity{Name: "alice", PolicyNames: []string{"read-bucket"}}))
 	require.NoError(t, api.credentialManager.CreateGroup(context.Background(), &iam_pb.Group{Name: "devs", PolicyNames: []string{"read-bucket"}}))
+	api.credentialManager.SetStaticIdentities([]*iam_pb.Identity{{Name: "backup", PolicyNames: []string{"read-bucket"}}, {Name: "root"}})
 
 	users, groups, roles = list(map[string]string{})
-	assert.Equal(t, []string{"alice"}, users)
+	assert.ElementsMatch(t, []string{"alice", "backup"}, users)
 	assert.Equal(t, []string{"devs"}, groups)
 	assert.Equal(t, []string{"app"}, roles)
 
@@ -278,14 +279,21 @@ func TestListEntitiesForPolicy(t *testing.T) {
 	assert.Empty(t, groups)
 	assert.Empty(t, roles)
 
-	_, iamErr := roleAction(t, api, map[string]string{"Action": "ListEntitiesForPolicy", "PolicyArn": arn, "EntityFilter": "Nobody"})
-	requireIamCode(t, iamErr, iam.ErrCodeInvalidInputException)
-	_, iamErr = roleAction(t, api, map[string]string{"Action": "ListEntitiesForPolicy", "PolicyArn": "arn:aws:iam:::policy/absent"})
-	requireIamCode(t, iamErr, iam.ErrCodeNoSuchEntityException)
+	for _, refused := range []struct{ param, value, code string }{
+		{"EntityFilter", "Nobody", iam.ErrCodeInvalidInputException},
+		{"PolicyUsageFilter", "PermissionsBoundry", iam.ErrCodeInvalidInputException},
+		{"PathPrefix", "/team/", "NotImplemented"},
+		{"PolicyArn", "arn:aws:iam:::policy/absent", iam.ErrCodeNoSuchEntityException},
+	} {
+		params := map[string]string{"Action": "ListEntitiesForPolicy", "PolicyArn": arn}
+		params[refused.param] = refused.value
+		_, iamErr := roleAction(t, api, params)
+		requireIamCode(t, iamErr, refused.code)
+	}
 
 	api.readOnly = true
-	users, _, _ = list(map[string]string{})
-	assert.Equal(t, []string{"alice"}, users)
+	_, groups, _ = list(map[string]string{})
+	assert.Equal(t, []string{"devs"}, groups)
 }
 
 func TestAttachRolePolicyStopsAtTheRoleQuota(t *testing.T) {
