@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -448,5 +449,120 @@ func TestDeleteChunksGivesUpOnStalledVolumeServer(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("cleanup still waiting on a stalled volume server")
+	}
+}
+
+func TestGenFileCopyTaskDestinations(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.txt", filepath.Join("sub", "b.txt")} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	contents := []string{"/dest/a.txt", "/dest/sub", "/dest/sub/b.txt"}
+	subFolder := []string{"/dest/sub", "/dest/sub/b.txt"}
+
+	for _, tc := range []struct {
+		cwd, source string
+		want        []string
+	}{
+		{".", ".", contents},
+		{".", "./", contents},
+		{"sub", "..", contents},
+		{".", "./sub", subFolder},
+		{".", "sub/", subFolder},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			t.Chdir(filepath.Join(root, tc.cwd))
+			tasks := make(chan FileCopyTask, 10)
+			genFileCopyTask(tc.source, "/dest/", tasks, func(err error) { t.Error(err) })
+			close(tasks)
+			var got []string
+			for task := range tasks {
+				got = append(got, task.destinationUrlPath+filepath.Base(task.sourceLocation))
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("copy %q creates %q, want %q", tc.source, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGenFileCopyTaskDotDotThroughSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows collapses .. before following links")
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "real", "inner"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "real", "c.txt"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("real", "inner"), filepath.Join(root, "link")); err != nil {
+		t.Skip(err)
+	}
+	t.Chdir(root)
+
+	// The kernel resolves link/.. to real, not to the current folder.
+	tasks := make(chan FileCopyTask, 10)
+	genFileCopyTask("link"+string(filepath.Separator)+"..", "/dest/", tasks, func(err error) { t.Error(err) })
+	close(tasks)
+	var got []string
+	for task := range tasks {
+		got = append(got, task.destinationUrlPath+filepath.Base(task.sourceLocation))
+	}
+	slices.Sort(got)
+	if want := []string{"/dest/c.txt", "/dest/inner"}; !slices.Equal(got, want) {
+		t.Errorf("copy link/.. creates %q, want %q", got, want)
+	}
+}
+
+func TestGenFileCopyTaskBareDrive(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("drive-relative paths exist only on Windows")
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+
+	drive := filepath.VolumeName(root)
+	tasks := make(chan FileCopyTask, 10)
+	genFileCopyTask(drive, "/dest/", tasks, func(err error) { t.Error(err) })
+	close(tasks)
+	var got []string
+	for task := range tasks {
+		if !task.fileMode.IsDir() {
+			got = append(got, task.sourceLocation)
+		}
+	}
+	if want := []string{drive + "a.txt"}; !slices.Equal(got, want) {
+		t.Errorf("copy %s reads %q, want %q", drive, got, want)
+	}
+}
+
+func TestGenFileCopyTaskCleansRedundantSourceComponents(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(filepath.Separator)
+	tasks := make(chan FileCopyTask, 10)
+	genFileCopyTask(root+sep+"."+sep+sep, "/dest/", tasks, func(err error) { t.Error(err) })
+	close(tasks)
+	var got []string
+	for task := range tasks {
+		if !task.fileMode.IsDir() {
+			got = append(got, task.sourceLocation)
+		}
+	}
+	if want := []string{filepath.Join(root, "a.txt")}; !slices.Equal(got, want) {
+		t.Errorf("children read from %q, want %q", got, want)
 	}
 }
