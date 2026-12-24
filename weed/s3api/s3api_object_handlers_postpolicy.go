@@ -354,6 +354,12 @@ func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) s3err.E
 		for _, tag := range tagging.TagSet.Tag {
 			tags.Add(tag.Key, tag.Value)
 		}
+		// tagging and x-amz-tagging both set the tags; differing sets are ambiguous.
+		if header := r.Header.Get(s3_constants.AmzObjectTagging); header != "" {
+			if headerTags, err := url.ParseQuery(header); err != nil || headerTags.Encode() != tags.Encode() {
+				return s3err.ErrInvalidRequest
+			}
+		}
 		r.Header.Set(s3_constants.AmzObjectTagging, tags.Encode())
 	}
 	return s3err.ErrNone
