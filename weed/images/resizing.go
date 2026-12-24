@@ -28,8 +28,6 @@ func Resized(ext string, read io.ReadSeeker, width, height int, mode string) (re
 				// one side makes no box to fit or fill, and Resize scales the other
 				mode = ""
 			}
-			longer := max(bounds.Dx(), bounds.Dy())
-			width, height = min(width, longer), min(height, longer)
 			switch mode {
 			case "fit":
 				dstImage = imaging.Fit(srcImage, width, height, imaging.Lanczos)
@@ -39,7 +37,7 @@ func Resized(ext string, read io.ReadSeeker, width, height int, mode string) (re
 				if width == height && bounds.Dx() != bounds.Dy() {
 					dstImage = fillImage(srcImage, width, height)
 				} else {
-					dstImage = imaging.Resize(srcImage, width, height, imaging.Lanczos)
+					dstImage = imaging.Resize(srcImage, min(width, bounds.Dx()), min(height, bounds.Dy()), imaging.Lanczos)
 				}
 			}
 		} else {
@@ -65,8 +63,8 @@ func Resized(ext string, read io.ReadSeeker, width, height int, mode string) (re
 	return read, 0, 0
 }
 
-// fillImage crops the center of src to the box's aspect ratio before scaling,
-// so no step is larger than the source or the box.
+// fillImage crops the center of src to the box's aspect ratio and scales the
+// crop down to the box, never up, so no step is larger than the source.
 func fillImage(src image.Image, width, height int) *image.NRGBA {
 	srcW, srcH := src.Bounds().Dx(), src.Bounds().Dy()
 	cropW, cropH := srcW, srcH
@@ -75,5 +73,9 @@ func fillImage(src image.Image, width, height int) *image.NRGBA {
 	} else {
 		cropW = max(1, int(float64(srcH)*float64(width)/float64(height)+0.5))
 	}
-	return imaging.Resize(imaging.CropCenter(src, cropW, cropH), width, height, imaging.Lanczos)
+	cropped := imaging.CropCenter(src, cropW, cropH)
+	if cropW <= width && cropH <= height {
+		return cropped
+	}
+	return imaging.Resize(cropped, width, height, imaging.Lanczos)
 }

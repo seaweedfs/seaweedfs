@@ -53,7 +53,7 @@ func TestResizedByOneSide(t *testing.T) {
 	}
 }
 
-// Both sides make a box, and no side comes out longer than the source's longer side.
+// Both sides make a box, and the result is never larger than the source along either side.
 func TestResizedByBothSides(t *testing.T) {
 	var src bytes.Buffer
 	if err := png.Encode(&src, image.NewNRGBA(image.Rect(0, 0, 200, 100))); err != nil {
@@ -64,17 +64,18 @@ func TestResizedByBothSides(t *testing.T) {
 		mode                  string
 		wantWidth, wantHeight int
 	}{
-		{150, 150, "", 150, 150},
-		{150, 150, "fill", 150, 150},
+		{150, 150, "", 100, 100},
+		{150, 150, "fill", 100, 100},
 		{150, 150, "fit", 150, 75},
 		{100, 80, "", 100, 80},
 		{100, 80, "fill", 100, 80},
 		{100, 80, "fit", 100, 50},
+		{199, 200, "", 199, 100},
 		{100000, 99, "", 200, 99},
-		{100000, 99, "fill", 200, 99},
+		{100000, 99, "fill", 200, 1},
 		{100000, 99, "fit", 198, 99},
-		{99, 100000, "", 99, 200},
-		{99, 100000, "fill", 99, 200},
+		{99, 100000, "", 99, 100},
+		{99, 100000, "fill", 1, 100},
 	} {
 		t.Run(fmt.Sprintf("width=%d,height=%d,mode=%s", tc.width, tc.height, tc.mode), func(t *testing.T) {
 			resized, w, h := Resized(".png", bytes.NewReader(src.Bytes()), tc.width, tc.height, tc.mode)
@@ -89,21 +90,32 @@ func TestResizedByBothSides(t *testing.T) {
 	}
 }
 
-// Filling a box from a narrow source crops before it scales, instead of first
-// scaling the whole source to cover the box.
-func TestResizedFillCropsFirst(t *testing.T) {
+// A narrow source is neither scaled whole to cover a fill box nor stretched
+// along its short side.
+func TestResizedFromANarrowSource(t *testing.T) {
 	var src bytes.Buffer
 	if err := png.Encode(&src, image.NewNRGBA(image.Rect(0, 0, 10000, 10))); err != nil {
 		t.Fatal(err)
 	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	_, w, h := Resized(".png", bytes.NewReader(src.Bytes()), 100, 100, "fill")
-	runtime.ReadMemStats(&after)
-	if w != 100 || h != 100 {
-		t.Errorf("got %dx%d, want 100x100", w, h)
-	}
-	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 16<<20 {
-		t.Errorf("allocated %d bytes for a 100x100 fill of a 10000x10 source", allocated)
+	for _, tc := range []struct {
+		width, height         int
+		mode                  string
+		wantWidth, wantHeight int
+	}{
+		{100, 100, "fill", 10, 10},
+		{9999, 10000, "", 9999, 10},
+	} {
+		t.Run(fmt.Sprintf("width=%d,height=%d,mode=%s", tc.width, tc.height, tc.mode), func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, w, h := Resized(".png", bytes.NewReader(src.Bytes()), tc.width, tc.height, tc.mode)
+			runtime.ReadMemStats(&after)
+			if w != tc.wantWidth || h != tc.wantHeight {
+				t.Errorf("got %dx%d, want %dx%d", w, h, tc.wantWidth, tc.wantHeight)
+			}
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 16<<20 {
+				t.Errorf("allocated %d bytes for a %dx%d image", allocated, w, h)
+			}
+		})
 	}
 }

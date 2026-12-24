@@ -3325,8 +3325,6 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
     if (width == 0 || src_w <= width) && (height == 0 || src_h <= height) {
         return data.to_vec();
     }
-    let longer = src_w.max(src_h);
-    let (width, height) = (width.min(longer), height.min(longer));
 
     let mode = query.mode.as_deref().unwrap_or("");
     let resized = match mode {
@@ -3346,7 +3344,11 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
             if width > 0 && height > 0 && width == height && src_w != src_h {
                 fill_image(&img, width, height)
             } else {
-                img.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
+                img.resize_exact(
+                    width.min(src_w),
+                    height.min(src_h),
+                    image::imageops::FilterType::Lanczos3,
+                )
             }
         }
     };
@@ -3354,8 +3356,8 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
     encode_image(&resized, ext).unwrap_or_else(|| data.to_vec())
 }
 
-/// Crops the center of `img` to the box's aspect ratio before scaling, so no
-/// step is larger than the source or the box.
+/// Crops the center of `img` to the box's aspect ratio and scales the crop down
+/// to the box, never up, so no step is larger than the source.
 fn fill_image(img: &image::DynamicImage, width: u32, height: u32) -> image::DynamicImage {
     let (src_w, src_h) = (img.width(), img.height());
     let (mut crop_w, mut crop_h) = (src_w, src_h);
@@ -3364,8 +3366,11 @@ fn fill_image(img: &image::DynamicImage, width: u32, height: u32) -> image::Dyna
     } else {
         crop_w = ((f64::from(src_h) * f64::from(width) / f64::from(height)).round() as u32).max(1);
     }
-    img.crop_imm((src_w - crop_w) / 2, (src_h - crop_h) / 2, crop_w, crop_h)
-        .resize_exact(width, height, image::imageops::FilterType::Lanczos3)
+    let cropped = img.crop_imm((src_w - crop_w) / 2, (src_h - crop_h) / 2, crop_w, crop_h);
+    if crop_w <= width && crop_h <= height {
+        return cropped;
+    }
+    cropped.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
 }
 
 fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
@@ -6755,17 +6760,44 @@ pub(crate) mod tests {
             .write_to(&mut src, image::ImageFormat::Png)
             .unwrap();
         for (width, height, mode, want) in [
-            (150, 150, None, (150, 150)),
-            (150, 150, Some("fill"), (150, 150)),
+            (150, 150, None, (100, 100)),
+            (150, 150, Some("fill"), (100, 100)),
             (150, 150, Some("fit"), (150, 75)),
             (100, 80, None, (100, 80)),
             (100, 80, Some("fill"), (100, 80)),
             (100, 80, Some("fit"), (100, 50)),
+            (199, 200, None, (199, 100)),
             (100000, 99, None, (200, 99)),
-            (100000, 99, Some("fill"), (200, 99)),
+            (100000, 99, Some("fill"), (200, 1)),
             (100000, 99, Some("fit"), (198, 99)),
-            (99, 100000, None, (99, 200)),
-            (99, 100000, Some("fill"), (99, 200)),
+            (99, 100000, None, (99, 100)),
+            (99, 100000, Some("fill"), (1, 100)),
+        ] {
+            let query = ReadQueryParams {
+                width: Some(width),
+                height: Some(height),
+                mode: mode.map(str::to_string),
+                ..Default::default()
+            };
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let img = image::load_from_memory(&resized).unwrap();
+            assert_eq!(
+                (img.width(), img.height()),
+                want,
+                "width={width} height={height} mode={mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resize_image_from_a_narrow_source() {
+        let mut src = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(10000, 10)
+            .write_to(&mut src, image::ImageFormat::Png)
+            .unwrap();
+        for (width, height, mode, want) in [
+            (100, 100, Some("fill"), (10, 10)),
+            (9999, 10000, None, (9999, 10)),
         ] {
             let query = ReadQueryParams {
                 width: Some(width),
