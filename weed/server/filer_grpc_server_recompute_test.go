@@ -486,3 +486,62 @@ func runRetryAfterRelease(t *testing.T, retry func(), release func()) {
 		t.Fatal("retry did not finish after the version lock was released")
 	}
 }
+
+// Like Elasticsearch, this store returns children in an order unrelated to
+// their names. Neither end of the listing is a name extremum.
+type unorderedVersionStore struct{ *renameTestStore }
+
+func (*unorderedVersionStore) ListsUnordered() bool { return true }
+
+func (*unorderedVersionStore) ListDirectoryPrefixedEntries(_ context.Context, dir util.FullPath, _ string, _ bool, limit int64, _ string, each filer.ListEachEntryFunc) (string, error) {
+	var last string
+	for i, name := range []string{"v_c", "v_a", "v_d", "v_b"} {
+		if int64(i) >= limit {
+			break
+		}
+		entry := newFileEntry(string(dir.Child(name)), uint64(i+1))
+		entry.Extended = map[string][]byte{"vid": []byte(name[2:])}
+		more, err := each(entry)
+		if err != nil || !more {
+			return name, err
+		}
+		last = name
+	}
+	return last, nil
+}
+
+func TestRecomputeLatestOnUnorderedStore(t *testing.T) {
+	const dir = "/buckets/b/obj.versions"
+	store := newRenameTestStore()
+	store.entries[dir] = newDirectoryEntry(dir, 10)
+	fs := &FilerServer{filer: newRenameTestFiler(t, store)}
+	// Only the children are on the unordered store. The pointer itself is on
+	// the ordered default store.
+	fs.filer.Store.AddPathSpecificStore(dir+"/", "versions", &unorderedVersionStore{newRenameTestStore()})
+
+	for _, tc := range []struct {
+		descending bool
+		exclude    string
+		want       string
+	}{
+		{false, "", "a"},
+		{true, "", "d"},
+		{false, "v_a", "b"},
+		{true, "v_d", "c"},
+	} {
+		m := &filer_pb.ObjectMutation{
+			Type: filer_pb.ObjectMutation_RECOMPUTE_LATEST, Directory: "/buckets/b", Name: "obj.versions",
+			Recompute: &filer_pb.Recompute{
+				ScanDir: dir, Descending: tc.descending, ExcludeName: tc.exclude,
+				NameToKey: "file", CopyExtended: map[string]string{"latest": "vid"},
+			},
+		}
+		if _, err := fs.applyObjectMutation(t.Context(), m, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		got := findTestEntry(t, store, dir).Extended
+		if string(got["file"]) != "v_"+tc.want || string(got["latest"]) != tc.want {
+			t.Errorf("descending=%t exclude=%q: got file %q, id %q, want v_%s and %s", tc.descending, tc.exclude, got["file"], got["latest"], tc.want, tc.want)
+		}
+	}
+}

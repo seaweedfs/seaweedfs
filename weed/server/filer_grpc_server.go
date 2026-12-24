@@ -1472,22 +1472,29 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		priorName = string(pointer.Extended[rc.NameToKey])
 	}
 
-	// The store streams entries ascending by name. For the lowest-name pick we
-	// only need the first entry, so cap the listing at one; for the highest-name
-	// pick we must scan all and keep the last (the store has no reverse order).
-	// With exclude_name set the first child may be the excluded one, so the cap
-	// is lifted to find the first non-excluded entry.
+	// Only a name-ordered listing can stop at the first eligible child.
+	// With an exclusion, the first child may have to be skipped.
+	dir := util.FullPath(rc.ScanDir)
+	ordered := fs.filer.ListsInNameOrder(dir)
 	limit := int64(math.MaxInt32)
-	if !rc.Descending && rc.ExcludeName == "" {
+	if ordered && !rc.Descending && rc.ExcludeName == "" {
 		limit = 1
 	}
 	var chosen *filer.Entry
-	_, listErr := fs.filer.StreamListDirectoryEntries(ctx, util.FullPath(rc.ScanDir), "", false, limit, "", "", "", func(entry *filer.Entry) (bool, error) {
+	_, listErr := fs.filer.StreamListDirectoryEntries(ctx, dir, "", false, limit, "", "", "", func(entry *filer.Entry) (bool, error) {
 		if rc.ExcludeName != "" && entry.Name() == rc.ExcludeName {
 			return true, nil
 		}
-		chosen = entry
-		return rc.Descending, nil
+		if ordered {
+			chosen = entry
+			return rc.Descending, nil
+		}
+		// Elasticsearch lists by path hash, so either extreme can be anywhere.
+		if chosen == nil || (rc.Descending && entry.Name() > chosen.Name()) ||
+			(!rc.Descending && entry.Name() < chosen.Name()) {
+			chosen = entry
+		}
+		return true, nil
 	})
 	if listErr != nil {
 		return nil, listErr
