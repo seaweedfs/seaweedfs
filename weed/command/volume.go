@@ -767,7 +767,10 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, liste
 	// A whitelist checks the client's address, which a connection within the
 	// process does not have.
 	if httpS.TLSConfig == nil && len(v.whiteList) == 0 {
-		inProcessListener := util.NewInProcessListener(util.JoinHostPort(*v.ip, *v.port))
+		inProcessListener := &util.Listener{
+			Listener: util.NewInProcessListener(util.JoinHostPort(*v.ip, *v.port)),
+			Timeout:  idleTimeoutSeconds(v.idleConnectionTimeout),
+		}
 		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(&http.Server{Handler: handler}, inProcessListener))
 	}
 	go func() {
