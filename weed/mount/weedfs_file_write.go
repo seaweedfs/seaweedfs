@@ -71,6 +71,15 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 
 	fh.dirtyPages.writerPattern.MonitorWriteAt(int64(in.Offset), int(in.Size))
 
+	if wfs.isSyncDirectWrite(in) {
+		// After the handle's lock is released: the flush takes it.
+		defer func() {
+			if code == fuse.OK {
+				code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+			}
+		}()
+	}
+
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	if wfs.shuttingDown.Load() {

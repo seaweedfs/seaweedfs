@@ -21,7 +21,7 @@ func TestAppendsBypassThePageCache(t *testing.T) {
 		{"read and append", Option{AppendDirectIO: true}, syscall.O_RDWR | syscall.O_APPEND, fuse.FOPEN_DIRECT_IO},
 		{"write", Option{AppendDirectIO: true}, syscall.O_WRONLY, 0},
 		{"read", Option{AppendDirectIO: true}, syscall.O_RDONLY | syscall.O_APPEND, 0},
-		{"synchronous append", Option{AppendDirectIO: true}, appending | syscall.O_SYNC, 0},
+		{"synchronous append", Option{AppendDirectIO: true}, appending | syscall.O_SYNC, fuse.FOPEN_DIRECT_IO},
 		{"off", Option{}, appending, 0},
 		{"single writer", Option{AppendDirectIO: true, WritebackCache: true}, appending, 0},
 		{"macOS", Option{AppendDirectIO: true, IsMacOs: true}, appending, 0},
@@ -80,5 +80,31 @@ func TestDirectAppendGoesToTheEnd(t *testing.T) {
 	}
 	if last := stored.Chunks[3]; last.Offset != int64(before) || int(last.Size) != len(record) {
 		t.Fatalf("the record is at %d, %d bytes: %s", last.Offset, last.Size, strings.TrimSpace(record))
+	}
+}
+
+// The kernel does not sync a direct write that asks for it, so Write stores
+// the record before replying, at the end of the file.
+func TestSynchronousDirectAppendIsStored(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	wfs.option.AppendDirectIO = true
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v", got)
+	}
+
+	const record = "synced\n"
+	// RWF_SYNC on an open without O_SYNC.
+	in := &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: fh.inode}, Fh: uint64(fh.fh), Flags: syscall.O_WRONLY | syscall.O_APPEND | syscall.O_SYNC,
+		Offset: uint64(len(firstRecord)), Size: uint32(len(record))}
+	if n, code := wfs.Write(nil, in, []byte(record)); code != fuse.OK || int(n) != len(record) {
+		t.Fatalf("write = %d %v", n, code)
+	}
+	before := len(firstRecord) + len(peerRecord) + len(ownRecord)
+	stored := fake.entry()
+	if got, want := stored.Attributes.FileSize, uint64(before+len(record)); got != want || len(stored.Chunks) != 4 {
+		t.Fatalf("stored %d bytes in %d chunks, want %d in 4", got, len(stored.Chunks), want)
+	}
+	if last := stored.Chunks[3]; last.Offset != int64(before) || int(last.Size) != len(record) {
+		t.Fatalf("the record is at %d, %d bytes", last.Offset, last.Size)
 	}
 }
