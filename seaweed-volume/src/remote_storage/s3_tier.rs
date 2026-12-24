@@ -1079,16 +1079,18 @@ mod tests {
 
     const SECOND_PART: u64 = 64 * 1024 * 1024;
 
-    /// A two-part object whose first range GET is refused at once and whose
-    /// second answers after `late`.
+    /// A two-part object whose first range GET is refused once the second
+    /// has started, and whose second answers after `late`.
     #[derive(Debug, Clone)]
     struct FirstPartRefused {
         late: Duration,
+        second_started: Arc<tokio::sync::Notify>,
     }
 
     impl HttpConnector for FirstPartRefused {
         fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
             let late = self.late;
+            let second_started = self.second_started.clone();
             let head = request.method() == "HEAD";
             let first = request
                 .headers()
@@ -1102,8 +1104,10 @@ mod tests {
                         .insert("Content-Length", (SECOND_PART + 8).to_string());
                     r
                 } else if first {
+                    second_started.notified().await;
                     HttpResponse::new(StatusCode::try_from(403).unwrap(), SdkBody::empty())
                 } else {
+                    second_started.notify_one();
                     tokio::time::sleep(late).await;
                     let mut r = HttpResponse::new(
                         StatusCode::try_from(206).unwrap(),
@@ -1137,6 +1141,7 @@ mod tests {
             .force_path_style(true)
             .http_client(FirstPartRefused {
                 late: Duration::from_millis(300),
+                second_started: Arc::new(tokio::sync::Notify::new()),
             })
             .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
             .build();
