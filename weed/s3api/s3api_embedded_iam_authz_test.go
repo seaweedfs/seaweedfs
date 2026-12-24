@@ -358,3 +358,23 @@ func TestAuthorizeIamActionTaggedCreateUserNeedsTagUser(t *testing.T) {
 	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(createUser(true), createAndTag, "CreateUser", "carol"))
 	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(createUser(true), admin, "CreateUser", "carol"))
 }
+
+func TestAuthorizeIamActionTagUserMatchesUserScopedDeny(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("TagAllButCarol", `{"Version":"2012-10-17","Statement":[`+
+		`{"Effect":"Allow","Action":["iam:CreateUser","iam:TagUser"],"Resource":["*"]},`+
+		`{"Effect":"Deny","Action":["iam:TagUser"],"Resource":["arn:aws:iam:::user/carol"]}]}`))
+	identity := &Identity{Name: "tagger", PolicyNames: []string{"TagAllButCarol"}}
+	createTagged := func(userName string) *http.Request {
+		form := url.Values{"Action": {"CreateUser"}, "UserName": {userName}, "Tags.member.1.Key": {"team"}, "Tags.member.1.Value": {"storage"}}
+		r := httptest.NewRequest(http.MethodPost, "http://s3.example.com/", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		require.NoError(t, r.ParseForm())
+		return r
+	}
+
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(createTagged("carol"), identity, "CreateUser", "carol"))
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), identity, "TagUser", "carol"))
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(createTagged("dave"), identity, "CreateUser", "dave"))
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), identity, "TagUser", "dave"))
+}

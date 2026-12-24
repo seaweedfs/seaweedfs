@@ -2687,6 +2687,7 @@ func iamRequiresAdminForOthers(action string) bool {
 // CreateServiceAccount).
 var iamSelfTargetActions = map[string]bool{
 	"CreateServiceAccount": true,
+	"TagUser":              true,
 }
 
 func iamRequiresSelfTarget(action string) bool {
