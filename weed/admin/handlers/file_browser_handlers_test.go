@@ -271,3 +271,25 @@ func TestUploadFile_FolderRelativePaths(t *testing.T) {
 		t.Errorf("expected both paths rejected before upload, got %s", w.Body.String())
 	}
 }
+
+func TestDownloadDisposition_InlinesOnlyScriptFreeTypes(t *testing.T) {
+	for _, tc := range []struct {
+		contentType string
+		inline      bool
+		want        string
+	}{
+		{"image/png", true, "inline"},
+		{"image/jpeg", true, "inline"},
+		{"application/pdf", true, "inline"},
+		{"image/png", false, "attachment"},
+		{"image/svg+xml", true, "attachment"},
+		{"image/foo+xml", true, "attachment"},
+		{"text/html", true, "attachment"},
+		{"application/xhtml+xml", true, "attachment"},
+		{"application/octet-stream", true, "attachment"},
+	} {
+		if got := downloadDisposition(tc.contentType, tc.inline); got != tc.want {
+			t.Errorf("downloadDisposition(%q, %v) = %q, want %q", tc.contentType, tc.inline, got, tc.want)
+		}
+	}
+}
