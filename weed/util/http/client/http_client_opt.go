@@ -1,8 +1,11 @@
 package client
 
 import (
+	"context"
 	"net"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 type HttpClientOpt = func(clientCfg *HTTPClient)
@@ -13,7 +16,12 @@ func AddDialContext(httpClient *HTTPClient) {
 		KeepAlive: 10 * time.Second,
 	}).DialContext
 
-	httpClient.Transport.DialContext = dialContext
+	httpClient.Transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if conn, ok, err := util.DialInProcess(ctx, address, nil); ok {
+			return conn, err
+		}
+		return dialContext(ctx, network, address)
+	}
 	httpClient.Client.Transport = httpClient.Transport
 }
 

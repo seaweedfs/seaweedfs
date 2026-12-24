@@ -523,7 +523,7 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 	}
 
 	// starting the cluster http server
-	clusterHttpServer, closeCert := v.startClusterHttpService(volumeMux, listenOnLocalhost)
+	clusterHttpServer, closeCert := v.startClusterHttpService(volumeMux, volumeServer.IsWhiteListed, listenOnLocalhost)
 
 	grace.OnReload(volumeServer.LoadNewVolumes)
 	grace.OnReload(volumeServer.Reload)
@@ -719,7 +719,7 @@ func (v VolumeServerOptions) newHttpDown(stopTimeout, killTimeout time.Duration)
 // for invoking the close func on every shutdown path — both the
 // SIGTERM/grace.OnInterrupt path and the shutdownCtx path used by
 // mini/integration tests.
-func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, listenOnLocalhost bool) (httpdown.Server, func()) {
+func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, isWhiteListed func(host string) bool, listenOnLocalhost bool) (httpdown.Server, func()) {
 	var (
 		certFile, keyFile string
 	)
@@ -763,6 +763,11 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, liste
 	if localListener != nil {
 		localHttpS := &http.Server{Handler: handler, TLSConfig: httpS.TLSConfig}
 		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(localHttpS, localListener))
+	}
+	if httpS.TLSConfig == nil {
+		inProcessListener := util.NewInProcessListener(util.JoinHostPort(*v.ip, *v.port), idleTimeoutSeconds(v.idleConnectionTimeout), isWhiteListed)
+		inProcessHttpS := &http.Server{Handler: util.PauseIdleTimeoutWhileHandling(handler), ConnContext: util.ConnContext}
+		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(inProcessHttpS, inProcessListener))
 	}
 	go func() {
 		if e := clusterHttpServers.Wait(); e != nil {
