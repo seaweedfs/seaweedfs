@@ -1173,3 +1173,28 @@ func TestAppendLookupWithoutLogPositionInvalidatesCache(t *testing.T) {
 		t.Fatalf("/dir still cached after an append adopted without a log position")
 	}
 }
+
+// An append placed with the lookup after it failing leaves the cache to the
+// next lookup: its own event does not reach this mount's subscription.
+func TestAppendWithFailedLookupInvalidatesCache(t *testing.T) {
+	shortFilerRetry(t)
+	k := newKernelAttrTest(t)
+	fake := attachAppendFiler(t, k.wfs)
+	fake.failLookups.Store(true)
+	if err := k.wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", appendBaseEntry()), 4000); err != nil {
+		t.Fatalf("store entry: %v", err)
+	}
+	fh, _, _, _ := k.wfs.fhMap.AcquireFileHandle(k.wfs, k.inode, appendBaseEntry(), 4000, 0, true)
+	defer k.wfs.ReleaseHandle(fh.fh)
+	fh.setAuthoritativeBase(appendBaseEntry())
+	writeOwnRecord(t, fh)
+	if got := flushAppendHandle(k.wfs, fh); got != fuse.EIO {
+		t.Fatalf("flush = %v, want EIO", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("appends = %d, want 1", got)
+	}
+	if k.wfs.inodeToPath.IsChildrenCached(util.FullPath("/dir")) {
+		t.Fatalf("/dir still cached after an append whose stored entry was not read")
+	}
+}

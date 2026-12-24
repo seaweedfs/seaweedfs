@@ -324,6 +324,9 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 			e.Attributes.FileSize = base.GetAttributes().GetFileSize()
 		})
 		fh.chunkViewStale.Store(true)
+		// The append's event carries this mount's signature, so the
+		// subscription does not bring the record to the cache either.
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
 		// Every flush reads the stored entry first until one is adopted. The
 		// handle stays dirty so that the next flush, with or without writes
 		// since, gets there.
