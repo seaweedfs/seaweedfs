@@ -187,12 +187,13 @@ func TestBlock12Named_StoreSyncRefusedThenRestored(t *testing.T) {
 	if out, errOut, code := cut(); code != 0 {
 		t.Fatalf("a cut under the store's sync rule: exit %d %s %s", code, trimTo(out, 300), trimTo(errOut, 300))
 	}
-	// The cut may first be answered cut_busy capture_held. The holder seen is
+	// The cut may first be answered cut_busy capture_held. A likely holder is
 	// the first SCHEDULED snapshot, due at once on a volume with no scheduled
 	// history (core/frontend/durable/chunk_snapshot_schedule.go,
-	// snapshotScheduleFromHead): its session s-3 commits 270-304 ms after it
-	// begins, snapshots 0->1, before this cut's own session. The helper waits it
-	// out; then every capture session this process began must have ended.
+	// snapshotScheduleFromHead): a capture session (s-3, snapshots 0->1) does
+	// commit before this cut's own, but no busy answer has yet named its id, so
+	// the cause stays a hypothesis. The helper waits a busy answer out; then
+	// every capture session this process began must have ended.
 	requireCaptureSessionsClosed(t, vol, 60*time.Second)
 	committed := p.record(t)
 	volumeID := committed.VolumeID.String()
