@@ -162,9 +162,8 @@ func PbToEntryAttribute(attr *filer_pb.FuseAttributes) Attr {
 
 	t.Crtime = time.Unix(attr.Crtime, 0)
 	t.Mtime = time.Unix(attr.Mtime, int64(attr.MtimeNs))
-	if attr.Ctime != 0 {
-		t.Ctime = time.Unix(attr.Ctime, int64(attr.CtimeNs))
-	} else {
+	// Entries without a ctime were stored with the Unix time of the zero time.
+	if t.Ctime = time.Unix(attr.Ctime, int64(attr.CtimeNs)); attr.Ctime == 0 || t.Ctime.IsZero() {
 		t.Ctime = t.Mtime
 	}
 	if attr.Atime != 0 || attr.AtimeNs != 0 {
