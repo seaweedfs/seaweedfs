@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/gorilla/mux"
@@ -316,4 +317,36 @@ func TestEmbeddedIamTagUserNotFound(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, rr.Code)
 	code, _ := extractEmbeddedIamErrorCodeAndMessage(rr)
 	assert.Equal(t, iam.ErrCodeNoSuchEntityException, code)
+}
+
+func TestEmbeddedIamCreateUserStoresTags(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	server := httptest.NewServer(http.HandlerFunc(api.DoActions))
+	defer server.Close()
+	svc := iam.New(session.Must(session.NewSession(&aws.Config{
+		Endpoint: aws.String(server.URL), Region: aws.String("us-east-1"), Credentials: credentials.AnonymousCredentials,
+	})))
+	tags := []*iam.Tag{
+		{Key: aws.String("env"), Value: aws.String("prod")},
+		{Key: aws.String("team"), Value: aws.String("storage")},
+	}
+
+	created, err := svc.CreateUser(&iam.CreateUserInput{UserName: aws.String("carol"), Tags: tags})
+	require.NoError(t, err)
+	assert.Equal(t, tags, created.User.Tags)
+	got, err := svc.GetUser(&iam.GetUserInput{UserName: aws.String("carol")})
+	require.NoError(t, err)
+	assert.Equal(t, "carol", *got.User.UserName)
+	assert.Equal(t, tags, got.User.Tags)
+
+	_, err = svc.CreateUser(&iam.CreateUserInput{UserName: aws.String("dave"), Tags: []*iam.Tag{tags[0], tags[0]}})
+	assert.ErrorContains(t, err, iam.ErrCodeInvalidInputException)
+	_, err = svc.GetUser(&iam.GetUserInput{UserName: aws.String("dave")})
+	assert.ErrorContains(t, err, iam.ErrCodeNoSuchEntityException)
+
+	_, err = svc.CreateUser(&iam.CreateUserInput{UserName: aws.String("dave")})
+	require.NoError(t, err)
+	got, err = svc.GetUser(&iam.GetUserInput{UserName: aws.String("dave")})
+	require.NoError(t, err)
+	assert.Empty(t, got.User.Tags)
 }

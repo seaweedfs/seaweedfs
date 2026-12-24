@@ -19,6 +19,13 @@ type IAMTag struct {
 	Value string `xml:"Value"`
 }
 
+// IAMUser is the User element of CreateUser and GetUser. The actions that list
+// users return them without their tags, as AWS does.
+type IAMUser struct {
+	iam.User
+	Tags []*IAMTag `xml:"Tags>member"`
+}
+
 // OpenIDConnectProviderListEntry is one element of ListOpenIDConnectProviders.
 type OpenIDConnectProviderListEntry struct {
 	Arn string `xml:"Arn"`
@@ -202,7 +209,7 @@ type DeletePolicyVersionResponse struct {
 type CreateUserResponse struct {
 	XMLName          xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ CreateUserResponse"`
 	CreateUserResult struct {
-		User iam.User `xml:"User"`
+		User IAMUser `xml:"User"`
 	} `xml:"CreateUserResult"`
 	CommonResponse
 }
@@ -217,7 +224,7 @@ type DeleteUserResponse struct {
 type GetUserResponse struct {
 	XMLName       xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ GetUserResponse"`
 	GetUserResult struct {
-		User iam.User `xml:"User"`
+		User IAMUser `xml:"User"`
 	} `xml:"GetUserResult"`
 	CommonResponse
 }

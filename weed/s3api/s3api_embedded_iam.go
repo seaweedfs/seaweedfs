@@ -496,8 +496,16 @@ func (e *EmbeddedIamApi) CreateUser(s3cfg *iam_pb.S3ApiConfiguration, values url
 		}
 	}
 
-	resp.CreateUserResult.User = iamlib.NewUser(userName)
-	s3cfg.Identities = append(s3cfg.Identities, &iam_pb.Identity{Name: userName}) // Disabled defaults to false (enabled)
+	tags, iamErr := parseTagListParams(values)
+	if iamErr != nil {
+		return resp, iamErr
+	}
+	if len(tags) > MaxUserTags {
+		return resp, &iamError{Code: iam.ErrCodeLimitExceededException, Error: fmt.Errorf("cannot exceed %d tags per user", MaxUserTags)}
+	}
+
+	resp.CreateUserResult.User = iamlib.IAMUser{User: iamlib.NewUser(userName), Tags: userTags(tags)}
+	s3cfg.Identities = append(s3cfg.Identities, &iam_pb.Identity{Name: userName, Tags: tags}) // Disabled defaults to false (enabled)
 	return resp, nil
 }
 
@@ -543,7 +551,7 @@ func (e *EmbeddedIamApi) GetUser(s3cfg *iam_pb.S3ApiConfiguration, userName stri
 	resp := &iamGetUserResponse{}
 	for _, ident := range s3cfg.Identities {
 		if userName == ident.Name {
-			resp.GetUserResult.User = iamlib.NewUser(ident.Name)
+			resp.GetUserResult.User = iamlib.IAMUser{User: iamlib.NewUser(ident.Name), Tags: userTags(ident.Tags)}
 			return resp, nil
 		}
 	}
@@ -1515,6 +1523,7 @@ func parseTagListParams(values url.Values) ([]*iam_pb.UserTag, *iamError) {
 	}
 	sort.Ints(keys)
 	tags := make([]*iam_pb.UserTag, 0, len(keys))
+	seen := make(map[string]bool, len(keys))
 	for _, k := range keys {
 		t := indexes[k]
 		if t.key == "" {
@@ -1526,6 +1535,11 @@ func parseTagListParams(values url.Values) ([]*iam_pb.UserTag, *iamError) {
 		if len(t.value) > MaxUserTagValueLength {
 			return nil, &iamError{Code: "ValidationError", Error: fmt.Errorf("tag value for key %q exceeds %d characters", t.key, MaxUserTagValueLength)}
 		}
+		// AWS refuses a request that names a tag key twice.
+		if seen[t.key] {
+			return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("duplicate tag key %q", t.key)}
+		}
+		seen[t.key] = true
 		tags = append(tags, &iam_pb.UserTag{Key: t.key, Value: t.value})
 	}
 	return tags, nil
@@ -1600,14 +1614,6 @@ func (e *EmbeddedIamApi) TagUser(s3cfg *iam_pb.S3ApiConfiguration, values url.Va
 	if len(incoming) == 0 {
 		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("at least one tag is required")}
 	}
-	// Reject duplicate keys within the same request to match AWS semantics.
-	seen := make(map[string]bool, len(incoming))
-	for _, t := range incoming {
-		if seen[t.Key] {
-			return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("duplicate tag key %q", t.Key)}
-		}
-		seen[t.Key] = true
-	}
 	for _, ident := range s3cfg.Identities {
 		if ident.Name != userName {
 			continue
@@ -1661,6 +1667,15 @@ func (e *EmbeddedIamApi) UntagUser(s3cfg *iam_pb.S3ApiConfiguration, values url.
 	return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(iamUserDoesNotExist, userName)}
 }
 
+// userTags converts stored tags to the element of a response.
+func userTags(stored []*iam_pb.UserTag) []*iamTag {
+	tags := make([]*iamTag, 0, len(stored))
+	for _, t := range stored {
+		tags = append(tags, &iamTag{Key: t.Key, Value: t.Value})
+	}
+	return tags
+}
+
 // ListUserTags returns the tags attached to an IAM user.
 // https://docs.aws.amazon.com/IAM/latest/APIReference/API_ListUserTags.html
 // Pagination is not implemented: tag counts are bounded by MaxUserTags so the
@@ -1675,11 +1690,7 @@ func (e *EmbeddedIamApi) ListUserTags(s3cfg *iam_pb.S3ApiConfiguration, values u
 		if ident.Name != userName {
 			continue
 		}
-		tags := make([]*iamTag, 0, len(ident.Tags))
-		for _, t := range ident.Tags {
-			tags = append(tags, &iamTag{Key: t.Key, Value: t.Value})
-		}
-		resp.ListUserTagsResult.Tags = tags
+		resp.ListUserTagsResult.Tags = userTags(ident.Tags)
 		resp.ListUserTagsResult.IsTruncated = false
 		return resp, nil
 	}
@@ -2888,7 +2899,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		// suppress persistence the same way it does for every other action.
 		if e.credentialManager != nil && !skipPersist {
 			userName := values.Get("UserName")
-			if err := e.credentialManager.CreateUser(ctx, &iam_pb.Identity{Name: userName}); err != nil {
+			if err := e.credentialManager.CreateUser(ctx, findIdentityByName(s3cfg, userName)); err != nil {
 				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 			}
 			changed = false
