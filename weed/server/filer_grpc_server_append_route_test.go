@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -317,4 +318,49 @@ func TestAppendToEntryMovedDuringLockWaitChecksThisCopy(t *testing.T) {
 	got, err := storeB.FindEntry(ctx, p)
 	require.NoError(t, err)
 	require.Empty(t, got.GetChunks(), "B appended to the file A replaced")
+}
+
+// The master removes a filer that crashed from this filer's peers at once,
+// while the lock ring names it as a write owner until its cooling-off window
+// ends. An append in between is made here when that filer ran on this filer's
+// store. Sent there it would fail, and a mount gives the bytes of such an
+// append up.
+func TestAppendToEntryWhoseOwnerLeftStaysOnTheSharedStore(t *testing.T) {
+	c := newTwoFilers(t)
+	c.fsA.filer.Signature = 41
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(srv, &fakeOwner{signature: c.fsA.filer.Signature})
+	go srv.Serve(lis)
+	gone := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
+	t.Cleanup(func() {
+		srv.Stop()
+		pb.InvalidateGrpcConnection(gone.ToGrpcAddress())
+	})
+	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
+	c.fsA.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(gone), IsAdd: true}, time.Now())
+	require.Eventually(t, func() bool { return ma.SharesStore(gone) }, 10*time.Second, 10*time.Millisecond)
+
+	srv.Stop()
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(gone)}, time.Now())
+	setRing(c.fsA, time.Minute, []pb.ServerAddress{c.addrA, gone}, []pb.ServerAddress{c.addrA})
+	setRing(c.fsB, 0, []pb.ServerAddress{c.addrB})
+	p := c.keyOwnedBy(t, gone, c.addrB)
+	c.seed(t, p)
+	dir, name := p.DirAndName()
+	_, err = c.fsA.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{
+		Directory: dir,
+		EntryName: name,
+		Chunks:    []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}},
+		MustExist: true,
+	})
+	require.NoError(t, err)
+	got, err := c.store.FindEntry(context.Background(), p)
+	require.NoError(t, err)
+	chunks := got.GetChunks()
+	require.NotEmpty(t, chunks)
+	require.Equal(t, "3,02637037d6", chunks[len(chunks)-1].GetFileIdString())
 }

@@ -3,6 +3,7 @@ package s3api
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1682,7 +1683,7 @@ func (s3a *S3ApiServer) ValidateS3Credential(accessKey, secretKey string) (strin
 	if !found {
 		return "", nil, fmt.Errorf("access key not found")
 	}
-	if cred.SecretKey != secretKey {
+	if subtle.ConstantTimeCompare([]byte(cred.SecretKey), []byte(secretKey)) != 1 {
 		return "", nil, fmt.Errorf("invalid secret key")
 	}
 	if identity.Disabled {

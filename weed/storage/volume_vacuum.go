@@ -414,7 +414,7 @@ func (v *Volume) recordVacuumedMaxFileKey(maxKey uint64, revision uint32) {
 	}
 	v.volumeInfo.VacuumedMaxFileKey = maxKey
 	v.volumeInfo.VacuumedCompactionRevision = revision
-	if err := v.SaveVolumeInfo(); err != nil {
+	if err := v.saveVolumeInfoLocked(v.volumeInfo); err != nil {
 		glog.Warningf("volume %d: record the needle ids its vacuums could have erased: %v", v.Id, err)
 	}
 }

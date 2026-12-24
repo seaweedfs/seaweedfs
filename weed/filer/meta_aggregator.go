@@ -63,6 +63,9 @@ type MetaAggregator struct {
 	// peerSharesStore marks followed peers whose store signature matched this
 	// filer's when their subscription last connected. Guarded by peerChansLock.
 	peerSharesStore map[pb.ServerAddress]bool
+	// leftSharedStore holds when removed peers that shared this filer's store
+	// left (RanOnThisStore), for peerResumeRetention. Guarded by peerChansLock.
+	leftSharedStore map[pb.ServerAddress]int64
 	// storeShared stays set once any followed peer has shared this store.
 	storeShared atomic.Bool
 	// lowWatermarkTsNs and lowFlushWatermarkTsNs are the last minima signalled
@@ -131,6 +134,7 @@ func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
+		leftSharedStore:        make(map[pb.ServerAddress]int64),
 	}
 	t.peerSubscribeLoop = t.loopSubscribeToOneFiler
 	t.peerLogDirLister = t.readPeerLogDir
@@ -165,6 +169,7 @@ func (ma *MetaAggregator) OnPeerUpdate(update *master_pb.ClusterNodeUpdate, star
 		}
 		stopChan := make(chan struct{})
 		ma.peerChans[address] = stopChan
+		delete(ma.leftSharedStore, address)
 		if address != ma.self {
 			ma.noteRemotePeerArrivalLocked()
 		}
@@ -189,6 +194,15 @@ func (ma *MetaAggregator) removePeerLocked(address pb.ServerAddress) {
 		delete(ma.peerChans, address)
 	}
 	delete(ma.peerUnreachableSinceNs, address)
+	now := time.Now().UnixNano()
+	for peer, leftAtNs := range ma.leftSharedStore {
+		if now-leftAtNs > int64(peerResumeRetention) {
+			delete(ma.leftSharedStore, peer)
+		}
+	}
+	if ma.peerSharesStore[address] {
+		ma.leftSharedStore[address] = now
+	}
 	delete(ma.peerSharesStore, address)
 	// Only mark: dropping the watermarks at once would let subscribers
 	// advance past a flapping peer's unflushed events (see peerRemovedAtNs).
@@ -335,6 +349,16 @@ func (ma *MetaAggregator) SharesStore(peer pb.ServerAddress) bool {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
 	return ma.peerSharesStore[peer]
+}
+
+// RanOnThisStore is SharesStore that keeps its answer for a removed peer. The
+// master removes a filer that crashed at once, while the lock ring names it as
+// a write owner until its cooling-off window ends.
+func (ma *MetaAggregator) RanOnThisStore(peer pb.ServerAddress) bool {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	_, left := ma.leftSharedStore[peer]
+	return ma.peerSharesStore[peer] || left
 }
 
 // PeerOnOtherStore returns a followed peer not known to run on this filer's
@@ -949,6 +973,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			return fmt.Errorf("subscribe: %w", err)
 		}
 
+		clock := peerClock{peer: peer, inflight: &f.metaLogInflight}
 		processOne := func(event *filer_pb.SubscribeMetadataResponse) error {
 			// Bail promptly on stop; a cancelled stream may still deliver
 			// queued events while unwinding, and replaying them now only
@@ -966,6 +991,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			f.onMetadataChangeEvent(event)
 			lastTsNs = peerTsNs
 			ma.advancePeerWatermark(peer, peerTsNs)
+			clock.event(time.Now())
 			return nil
 		}
 
@@ -1022,6 +1048,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 				if batchedEvent.EventNotification == nil {
 					if batchedEvent.TsNs > 0 {
 						ma.advancePeerWatermark(peer, batchedEvent.TsNs)
+						clock.claim(batchedEvent.TsNs, time.Now())
 					}
 					continue
 				}
@@ -1035,6 +1062,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			// last real event.
 			if resp.EventNotification == nil && len(resp.Events) == 0 && resp.TsNs > 0 {
 				ma.advancePeerWatermark(peer, resp.TsNs)
+				clock.claim(resp.TsNs, time.Now())
 			}
 			if resp.FlushedTsNs > 0 {
 				ma.advancePeerFlushWatermark(peer, resp.FlushedTsNs)

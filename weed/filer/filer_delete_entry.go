@@ -438,7 +438,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 		// Tombstone the directory before its children: when the store drops
 		// the subtree without listing it, or a child error aborts the walk,
 		// the ancestor tombstone still covers every descendant.
-		dirTombstoneTs = time.Now().UnixNano()
+		dirTombstoneTs = f.LogFenceTsNs()
 		f.noteRemoteDeletion(entry.FullPath, true, dirTombstoneTs)
 	}
 
@@ -471,7 +471,7 @@ func (f *Filer) doBatchDeleteFolderMetaAndData(ctx context.Context, entry *Entry
 			for _, sub := range entries {
 				_, lastFileName = path.Split(string(sub.FullPath))
 				if !keepsRemoteObject(ctx) {
-					f.noteRemoteDeletion(sub.FullPath, sub.IsDirectory(), time.Now().UnixNano())
+					f.noteRemoteDeletion(sub.FullPath, sub.IsDirectory(), f.LogFenceTsNs())
 				}
 				if sub.IsDirectory() {
 					subIsDeletingBucket := f.IsBucket(sub)
@@ -566,7 +566,7 @@ func (f *Filer) doDeleteEntryMetaAndData(ctx context.Context, entry *Entry, shou
 
 	// A metadata-only delete owes the remote nothing, so lazy reads stay open.
 	if !keepsRemoteObject(ctx) {
-		f.noteRemoteDeletion(entry.FullPath, entry.IsDirectory(), time.Now().UnixNano())
+		f.noteRemoteDeletion(entry.FullPath, entry.IsDirectory(), f.LogFenceTsNs())
 	}
 
 	if storeDeletionErr := f.deleteStoredEntry(ctx, entry); storeDeletionErr != nil {

@@ -617,6 +617,13 @@ func (f *Filer) DefaultStoreHolds(path util.FullPath) bool {
 	return !ok || fsw.defaultStoreHoldsTree(path)
 }
 
+// ListsInNameOrder reports whether the store serving dir lists its children
+// in ascending name order.
+func (f *Filer) ListsInNameOrder(dir util.FullPath) bool {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	return ok && fsw.listsInNameOrder(dir)
+}
+
 // OverwritesAtOnce reports whether an entry inserted at path replaces what is
 // stored there at once and whole: the default store says that its inserts do,
 // and it holds the entry.

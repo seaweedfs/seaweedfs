@@ -317,6 +317,14 @@ func deliverPeerEvent(t *testing.T, wfs *WFS, fake *appendFiler) {
 	}
 }
 
+func deliverPeerDelete(t *testing.T, wfs *WFS, event *filer_pb.SubscribeMetadataResponse) {
+	t.Helper()
+	if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), event, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatalf("apply peer event: %v", err)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
+}
+
 // newMovedBaseAppend opens /dir/file holding firstRecord with O_APPEND, lets
 // another mount append peerRecord and delivers its event while the handle is
 // clean: the handle takes the peer's entry as its entry and base. The kernel
