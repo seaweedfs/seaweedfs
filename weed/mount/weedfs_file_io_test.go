@@ -122,6 +122,47 @@ func TestOpenKeepCache_NanosecondPrecision(t *testing.T) {
 	}
 }
 
+// A file that was written over and given its old mtime back has other pages.
+func TestOpenKeepCache_SameMtimeOtherContent(t *testing.T) {
+	chunk := func(fileId string, offset int64, size uint64) *filer_pb.FileChunk {
+		return &filer_pb.FileChunk{FileId: fileId, Offset: offset, Size: size}
+	}
+	entry := func(content string, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Content: []byte(content), Chunks: chunks, Attributes: &filer_pb.FuseAttributes{Mtime: 1000, MtimeNs: 123}}
+	}
+	first, second := chunk("3,0a00000001", 0, 100), chunk("3,0b00000001", 100, 50)
+	for _, tc := range []struct {
+		name        string
+		before, now *filer_pb.Entry
+		keep        bool
+	}{
+		{"same", entry("", first, second), entry("", first, second), true},
+		{"chunk known by its parts", entry("", first, second), entry("", &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 10, Cookie: 1}, Size: 100}, second), true},
+		{"another chunk", entry("", first, second), entry("", first, chunk("3,0c00000001", 100, 50)), false},
+		{"chunk moved", entry("", first, second), entry("", first, chunk("3,0b00000001", 90, 50)), false},
+		{"chunk cut", entry("", first, second), entry("", first, chunk("3,0b00000001", 100, 40)), false},
+		{"chunk gone", entry("", first, second), entry("", first), false},
+		{"same inline", entry("old"), entry("old"), true},
+		{"other inline", entry("old"), entry("new"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newTestWFS()
+			open := func(entry *filer_pb.Entry) (kept bool) {
+				var out fuse.OpenOut
+				wfs.applyKeepCacheFlag(42, &LockedEntry{Entry: entry}, &out)
+				return out.OpenFlags&fuse.FOPEN_KEEP_CACHE != 0
+			}
+			open(tc.before)
+			if kept := open(tc.now); kept != tc.keep {
+				t.Errorf("the open keeps the pages: %v, want %v", kept, tc.keep)
+			}
+			if !open(tc.now) {
+				t.Error("the next open drops the pages")
+			}
+		})
+	}
+}
+
 func TestOpenKeepCache_WriteInvalidation(t *testing.T) {
 	// After a write invalidates the mtime cache, the next open should NOT
 	// set FOPEN_KEEP_CACHE.

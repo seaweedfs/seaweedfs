@@ -3,6 +3,8 @@ package mount
 import (
 	"container/list"
 	"context"
+	"encoding/binary"
+	"hash/maphash"
 	"runtime"
 	"syscall"
 	"time"
@@ -150,13 +152,16 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
  */
 const openMtimeCacheMaxSize = 8192
 
-// applyKeepCacheFlag compares the entry's mtime (seconds + nanoseconds) against
-// the last-seen value and sets FOPEN_KEEP_CACHE when unchanged.
+// applyKeepCacheFlag compares the entry's mtime and content against the
+// last-seen ones and sets FOPEN_KEEP_CACHE when unchanged.
 func (wfs *WFS) applyKeepCacheFlag(inode uint64, entry *LockedEntry, out *fuse.OpenOut) {
-	currentMtime := [2]int64{entry.Attributes.Mtime, int64(entry.Attributes.MtimeNs)}
+	entry.Lock()
+	attributes := entry.GetAttributes()
+	current := [2]int64{attributes.GetMtime()*int64(time.Second) + int64(attributes.GetMtimeNs()), contentHash(entry.Entry)}
+	entry.Unlock()
 	wfs.openMtimeMu.Lock()
 	prev, loaded := wfs.openMtimeCache[inode]
-	if loaded && prev == currentMtime {
+	if loaded && prev == current {
 		out.OpenFlags |= fuse.FOPEN_KEEP_CACHE
 	} else {
 		if len(wfs.openMtimeCache) >= openMtimeCacheMaxSize {
@@ -165,9 +170,27 @@ func (wfs *WFS) applyKeepCacheFlag(inode uint64, entry *LockedEntry, out *fuse.O
 				break
 			}
 		}
-		wfs.openMtimeCache[inode] = currentMtime
+		wfs.openMtimeCache[inode] = current
 	}
 	wfs.openMtimeMu.Unlock()
+}
+
+var contentHashSeed = maphash.MakeSeed()
+
+// contentHash tells the content of an entry from another one: a file can be
+// written over and get its old mtime back, as cp -p does.
+func contentHash(entry *filer_pb.Entry) int64 {
+	var hash maphash.Hash
+	hash.SetSeed(contentHashSeed)
+	hash.Write(entry.Content)
+	var extent [16]byte
+	for _, chunk := range entry.GetChunks() {
+		hash.WriteString(chunk.GetFileIdString())
+		binary.LittleEndian.PutUint64(extent[:8], uint64(chunk.Offset))
+		binary.LittleEndian.PutUint64(extent[8:], chunk.Size)
+		hash.Write(extent[:])
+	}
+	return int64(hash.Sum64())
 }
 
 // invalidateOpenMtimeCache removes an inode's cached mtime so the next Open
