@@ -54,7 +54,7 @@ func OutboundLocalAddr() *net.TCPAddr {
 // in-process listener serves is reached through memory.
 func OutboundDialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	if strings.HasPrefix(network, "tcp") {
-		if conn, ok, err := DialInProcess(ctx, address); ok {
+		if conn, ok, err := DialInProcess(ctx, address, outboundLocalAddrForDial(network, address)); ok {
 			return conn, err
 		}
 	}

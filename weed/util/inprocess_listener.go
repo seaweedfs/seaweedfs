@@ -23,9 +23,9 @@ type inProcessListener struct {
 }
 
 // NewInProcessListener returns a listener that serves the dials this process
-// makes to address, until it is closed. Its connections report the host a
-// loopback connection to address would come from, and admits, if set, is
-// asked at each dial whether a client from that host may connect this way.
+// makes to address, until it is closed. Each connection reports the host a TCP
+// connection of the same dial would come from, and admits, if set, is asked at
+// each dial whether a client from that host may connect.
 func NewInProcessListener(address string, admits func(host string) bool) net.Listener {
 	l := &inProcessListener{
 		address: address,
@@ -59,9 +59,12 @@ func (l *inProcessListener) Addr() net.Addr {
 	return l.addr
 }
 
-// DialInProcess connects to the in-process listener serving address. ok is
-// false when there is none, and the caller dials the network instead.
-func DialInProcess(ctx context.Context, address string) (conn net.Conn, ok bool, err error) {
+// DialInProcess connects to the in-process listener serving address. from is
+// the source address the dial would bind over TCP, or nil when it leaves that
+// to the OS, which picks the listener's own IP for a local address. ok is
+// false when there is no listener or it does not admit that host, and the
+// caller dials the network instead.
+func DialInProcess(ctx context.Context, address string, from *net.TCPAddr) (conn net.Conn, ok bool, err error) {
 	v, found := inProcessListeners.Load(address)
 	if !found {
 		return nil, false, nil
@@ -70,13 +73,17 @@ func DialInProcess(ctx context.Context, address string) (conn net.Conn, ok bool,
 		return nil, true, err
 	}
 	l := v.(*inProcessListener)
-	if l.admits != nil && !l.admits(l.addr.IP.String()) {
+	source := l.addr
+	if from != nil {
+		source = &net.TCPAddr{IP: from.IP, Port: l.addr.Port}
+	}
+	if l.admits != nil && !l.admits(source.IP.String()) {
 		return nil, false, nil
 	}
 	server, client := net.Pipe()
 	select {
-	case l.conns <- &inProcessConn{Conn: server, addr: l.addr}:
-		return &inProcessConn{Conn: client, addr: l.addr}, true, nil
+	case l.conns <- &inProcessConn{Conn: server, local: l.addr, remote: source}:
+		return &inProcessConn{Conn: client, local: source, remote: l.addr}, true, nil
 	case <-l.done:
 		server.Close()
 		client.Close()
@@ -88,15 +95,13 @@ func DialInProcess(ctx context.Context, address string) (conn net.Conn, ok bool,
 	}
 }
 
-// inProcessConn reports the listener's address for both ends, as a loopback
-// connection to it would show the same host on both.
 type inProcessConn struct {
 	net.Conn
-	addr *net.TCPAddr
+	local, remote *net.TCPAddr
 }
 
-func (c *inProcessConn) LocalAddr() net.Addr  { return c.addr }
-func (c *inProcessConn) RemoteAddr() net.Addr { return c.addr }
+func (c *inProcessConn) LocalAddr() net.Addr  { return c.local }
+func (c *inProcessConn) RemoteAddr() net.Addr { return c.remote }
 
 func inProcessAddr(address string) *net.TCPAddr {
 	host, port, _ := net.SplitHostPort(address)

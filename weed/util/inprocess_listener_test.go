@@ -35,13 +35,13 @@ func TestInProcessListenerServesDialsToItsAddress(t *testing.T) {
 	}
 
 	l.Close()
-	if _, ok, _ := DialInProcess(context.Background(), address); ok {
+	if _, ok, _ := DialInProcess(context.Background(), address, nil); ok {
 		t.Fatal("a closed listener still took dials")
 	}
 }
 
 func TestDialInProcessWithoutListener(t *testing.T) {
-	if _, ok, err := DialInProcess(context.Background(), "127.0.0.1:2"); ok || err != nil {
+	if _, ok, err := DialInProcess(context.Background(), "127.0.0.1:2", nil); ok || err != nil {
 		t.Fatalf("ok=%v err=%v, want no in-process listener", ok, err)
 	}
 }
@@ -59,7 +59,7 @@ func TestDialInProcessHonorsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for range 100 {
-		if _, ok, err := DialInProcess(ctx, address); !ok || err == nil {
+		if _, ok, err := DialInProcess(ctx, address, nil); !ok || err == nil {
 			t.Fatalf("ok=%v err=%v, want the context's error", ok, err)
 		}
 	}
@@ -80,7 +80,7 @@ func TestDialInProcessAsksWhetherTheHostIsAdmitted(t *testing.T) {
 		return admitted
 	})
 	defer l.Close()
-	if _, ok, _ := DialInProcess(context.Background(), address); ok {
+	if _, ok, _ := DialInProcess(context.Background(), address, nil); ok {
 		t.Fatal("dialed in process for a host the listener does not admit")
 	}
 	if asked != "127.0.0.1" {
@@ -92,11 +92,41 @@ func TestDialInProcessAsksWhetherTheHostIsAdmitted(t *testing.T) {
 			c.Close()
 		}
 	}()
-	c, ok, err := DialInProcess(context.Background(), address)
+	c, ok, err := DialInProcess(context.Background(), address, nil)
 	if !ok || err != nil {
 		t.Fatalf("ok=%v err=%v once the host is admitted", ok, err)
 	}
 	c.Close()
+}
+
+func TestDialInProcessComesFromTheBindAddress(t *testing.T) {
+	t.Cleanup(resetOutbound)
+	SetOutboundLocalIP("10.0.0.2")
+	const address = "10.0.0.1:5"
+	l := NewInProcessListener(address, func(host string) bool { return host == "10.0.0.2" })
+	defer l.Close()
+	if _, ok, _ := DialInProcess(context.Background(), address, nil); ok {
+		t.Fatal("a dial that leaves its source to the OS comes from 10.0.0.1, which is not admitted")
+	}
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+	c, ok, err := DialInProcess(context.Background(), address, outboundLocalAddrForDial("tcp", address))
+	if !ok || err != nil {
+		t.Fatalf("ok=%v err=%v for a dial bound to the admitted 10.0.0.2", ok, err)
+	}
+	defer c.Close()
+	server := <-accepted
+	defer server.Close()
+	if got := server.RemoteAddr().(*net.TCPAddr).IP.String(); got != "10.0.0.2" {
+		t.Fatalf("server sees the client at %s, want the bind address 10.0.0.2", got)
+	}
+	if got := c.LocalAddr().(*net.TCPAddr).IP.String(); got != "10.0.0.2" {
+		t.Fatalf("client is at %s, want the bind address 10.0.0.2", got)
+	}
 }
 
 func TestInProcessAddrResolvesAHostname(t *testing.T) {

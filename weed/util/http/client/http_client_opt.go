@@ -17,7 +17,7 @@ func AddDialContext(httpClient *HTTPClient) {
 	}).DialContext
 
 	httpClient.Transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		if conn, ok, err := util.DialInProcess(ctx, address); ok {
+		if conn, ok, err := util.DialInProcess(ctx, address, nil); ok {
 			return conn, err
 		}
 		return dialContext(ctx, network, address)
