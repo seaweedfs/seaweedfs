@@ -10,7 +10,7 @@ const (
 	ALUAActiveOptimized    ALUAState = 0x00
 	ALUAActiveNonOptimized ALUAState = 0x01
 	ALUAStandby            ALUAState = 0x02
-	ALUAUnavailable        ALUAState = 0x0e
+	ALUAUnavailable        ALUAState = 0x03
 	ALUATransitioning      ALUAState = 0x0f
 )
 
