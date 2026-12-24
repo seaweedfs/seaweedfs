@@ -145,23 +145,7 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	isUnchanged, writeError := topology.ReplicatedWrite(context.WithoutCancel(ctx), vs.GetMaster, vs.grpcDialOption, vs.store, volumeId, reqNeedle, r, vs.replicaJwt(r, vid, fid, writeSigningKey), vs.replicaContentMd5(reqNeedle, contentMd5), vs.replicaContentCrc32c(reqNeedle, r.Header.Get(needle.ContentCrc32cHeader)))
 	if writeError != nil {
 		stats.VolumeServerFileWriteFailures.Inc()
-		status := http.StatusInternalServerError
-		switch {
-		case errors.Is(writeError, storage.ErrorReadOnly):
-			status = http.StatusConflict
-		case operation.IsUploadOverloaded(writeError):
-			// A replica refused its forward for lack of upload budget. The
-			// client gets the same 503 a refusal here would give it, so it
-			// backs off and retries on a fresh assignment instead of taking a
-			// server fault. The local copy may have landed already, as it is
-			// written alongside the forwards: the outcome header stays unset.
-			status = http.StatusServiceUnavailable
-			w.Header().Set("Retry-After", "1")
-		}
-		if errors.Is(writeError, topology.ErrorWriteRefused) {
-			w.Header().Set(util_http.WriteOutcomeHeader, util_http.WriteOutcomeRefusedBeforeAppend)
-		}
-		writeJsonError(w, r, status, writeError)
+		writeJsonError(w, r, replicatedWriteFailure(w, writeError), writeError)
 		return
 	}
 
@@ -319,4 +303,33 @@ func SetEtag(w http.ResponseWriter, etag string) {
 			w.Header().Set("ETag", "\""+etag+"\"")
 		}
 	}
+}
+
+// replicatedWriteFailure sets the headers for a failed ReplicatedWrite and
+// returns its status: 409 for a read-only volume, 503 with Retry-After for a
+// replica that is behind or refused its forward, 500 otherwise; a refusal before anything was
+// appended also says so (util_http.WriteOutcomeHeader).
+func replicatedWriteFailure(w http.ResponseWriter, writeError error) int {
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(writeError, storage.ErrorReadOnly):
+		status = http.StatusConflict
+	case operation.IsUploadOverloaded(writeError):
+		// A replica refused its forward for lack of upload budget. The
+		// client gets the same 503 a refusal here would give it, so it
+		// backs off and retries on a fresh assignment instead of taking a
+		// server fault. The local copy may have landed already, as it is
+		// written alongside the forwards: the outcome header stays unset.
+		status = http.StatusServiceUnavailable
+		w.Header().Set("Retry-After", "1")
+	}
+	if errors.Is(writeError, topology.ErrorWriteRefused) {
+		w.Header().Set(util_http.WriteOutcomeHeader, util_http.WriteOutcomeRefusedBeforeAppend)
+	}
+	var behind *topology.ReplicaQueueError
+	if errors.As(writeError, &behind) {
+		status = http.StatusServiceUnavailable
+		w.Header().Set("Retry-After", retryAfterSeconds(behind.Wait))
+	}
+	return status
 }

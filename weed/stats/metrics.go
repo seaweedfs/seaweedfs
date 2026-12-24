@@ -728,6 +728,22 @@ var (
 			Help:      "In flight total upload size.",
 		})
 
+	VolumeServerUploadRate = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "upload_rate_bytes",
+			Help:      "Upload bytes per second the volume server finished while it had a backlog; set only with -concurrentUploadLimitMB, 0 until measured.",
+		})
+
+	VolumeServerUploadQueueSeconds = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "upload_queue_seconds",
+			Help:      "How long the uploads the volume server holds take to finish at its measured rate; set only with -concurrentUploadLimitMB.",
+		})
+
 	MemoryPressureUsedBytes = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -1414,6 +1430,8 @@ func init() {
 	Gather.MustRegister(VolumeServerConcurrentUploadLimit)
 	Gather.MustRegister(VolumeServerInFlightDownloadSize)
 	Gather.MustRegister(VolumeServerInFlightUploadSize)
+	Gather.MustRegister(VolumeServerUploadRate)
+	Gather.MustRegister(VolumeServerUploadQueueSeconds)
 	Gather.MustRegister(MemoryPressureUsedBytes)
 	Gather.MustRegister(MemoryPressureLimitBytes)
 	Gather.MustRegister(MemoryPressureRefusing)

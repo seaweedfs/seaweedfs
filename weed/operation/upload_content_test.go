@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"google.golang.org/grpc"
 )
 
@@ -1848,5 +1850,58 @@ func TestUploadWithRetryReturnsProofOfFinalAssignment(t *testing.T) {
 				t.Fatalf("assignment proof = %q, want %q", result.AssignAuth, tc.secondProof)
 			}
 		})
+	}
+}
+
+// A server that takes the whole body and does not answer within the transport's
+// response header timeout is told apart from one that could not be reached.
+func TestIsUploadUnanswered(t *testing.T) {
+	release := make(chan struct{})
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-release
+	}))
+	defer silent.Close()
+	defer close(release)
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	upload := func(url string) error {
+		uploader := newUploader(&http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 50 * time.Millisecond}})
+		_, err := uploader.UploadData(context.Background(), []byte("data"), &UploadOption{UploadUrl: url + "/1,deadbeef", MaxAttempts: 1})
+		return err
+	}
+	if err := upload(silent.URL); !IsUploadUnanswered(err) || IsUploadAnswered(err) {
+		t.Errorf("silent server: %v, want it unanswered", err)
+	}
+	if err := upload(gone.URL); err == nil || IsUploadUnanswered(err) {
+		t.Errorf("refused connection: %v, want it not to count as unanswered", err)
+	}
+	unreachable := newUploader(&http.Client{Transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	}}})
+	_, err := unreachable.UploadData(context.Background(), []byte("data"), &UploadOption{UploadUrl: gone.URL + "/1,deadbeef", MaxAttempts: 1})
+	if err == nil || IsUploadUnanswered(err) {
+		t.Errorf("connection that timed out: %v, want it not to count as unanswered", err)
+	}
+}
+
+// What the headers of an answer said is kept when ctx ends while its body is
+// read, counted from the answer, and the failure is still ctx's.
+func TestUploadKeepsAnAnswerCutInItsBody(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(util_http.ReplicaStateHeader, "behind;wait=3")
+		w.WriteHeader(http.StatusCreated)
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := newUploader(&http.Client{}).UploadData(ctx, []byte("data"), &UploadOption{UploadUrl: server.URL + "/1,deadbeef", MaxAttempts: 1})
+	if !errors.Is(err, context.DeadlineExceeded) || !IsUploadAnswered(err) || ReplicaBehind(err) <= 0 || ReplicaBehind(err) >= 3*time.Second {
+		t.Errorf("err = %v (answered %v, behind %v), want the deadline with what is left of the answer's 3s", err, IsUploadAnswered(err), ReplicaBehind(err))
 	}
 }

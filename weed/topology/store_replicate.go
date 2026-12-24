@@ -99,6 +99,19 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 		}
 	}
 
+	// A replica that is behind would hold this write past the client's own
+	// deadline; refuse it before anything is appended (replicaQueues). Only a
+	// primary has remote locations. A replica decides itself when it reports
+	// being behind, so this holds whatever this server's own flags; it marks a
+	// silent replica only with its own -concurrentUploadLimitMB.
+	probes, refusal := admitToReplicas(remoteLocations, time.Now())
+	if refusal != nil {
+		stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReplicaQueueRefused).Inc()
+		glog.V(1).Infof("refuse write to volume %d: %v", volumeId, refusal)
+		return false, refusal
+	}
+	defer endProbes(probes)
+
 	replicaCount := len(remoteLocations)
 
 	if replicaCount > 0 {
@@ -222,7 +235,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 					glog.Errorf("replication-UploadData, err:%v, url:%s", uploaderErr, u.String())
 					return uploaderErr
 				}
-				uploadErr := replicateTo(ctx, uploader, replicaData, uploadOption)
+				uploadErr := replicateTo(ctx, uploader, location.Url, probes[location.Url], replicaData, uploadOption)
 				if uploadErr != nil {
 					glog.Errorf("replication-UploadData, err:%v, url:%s", uploadErr, u.String())
 				}
@@ -272,11 +285,22 @@ func replicaRequestBound(size int) time.Duration {
 	return replicaRequestTimeout + time.Duration(int64(size)*1000/replicaMinBytesPerSec)*time.Millisecond
 }
 
-func replicateTo(ctx context.Context, uploader *operation.Uploader, data []byte, option *operation.UploadOption) error {
+// replicateTo forwards data to the replica at replica within its bound, and
+// remembers how far behind the replica said it is, or that it did not answer
+// (replicaQueues). probe is set when the write is the replica's probe.
+func replicateTo(ctx context.Context, uploader *operation.Uploader, replica string, probe *replicaProbe, data []byte, option *operation.UploadOption) error {
 	bound := replicaRequestBound(len(data))
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
-	_, err := uploader.UploadData(ctx, data, option)
+	result, err := uploader.UploadData(ctx, data, option)
+	switch {
+	case err == nil:
+		noteReplicaAnswer(replica, time.Now(), result.ReplicaBehind)
+	case operation.IsUploadAnswered(err):
+		noteReplicaAnswer(replica, time.Now(), operation.ReplicaBehind(err))
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), operation.IsUploadUnanswered(err):
+		noteReplicaSilent(replica, time.Now(), probe)
+	}
 	return replicaDeadlineError(ctx, bound, err)
 }
 
