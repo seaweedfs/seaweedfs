@@ -1045,7 +1045,7 @@ func presignedQueryHeaders(r *http.Request) http.Header {
 	headers := make(http.Header)
 	for key, values := range parseRequestQuery(r) {
 		name := http.CanonicalHeaderKey(key)
-		if presignedQueryHeaderNames[name] || strings.HasPrefix(name, s3_constants.AmzUserMetaPrefix) {
+		if presignedQueryHeaderNames[name] || hasPrefixFold(name, s3_constants.AmzUserMetaPrefix) {
 			headers[name] = append(headers[name], values...)
 		}
 	}

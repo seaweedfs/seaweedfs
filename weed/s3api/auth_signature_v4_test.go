@@ -904,8 +904,10 @@ func TestPresignedQueryHeaders(t *testing.T) {
 	r = presign(http.MethodPut, "x-amz-meta-foo=a%0D%0Ab", nil)
 	assert.Equal(t, s3err.ErrInvalidRequest, verify(r))
 
-	r = presign(http.MethodPut, "X-Amz-Meta-Foo%20Bar=v", nil)
-	assert.Equal(t, s3err.ErrInvalidRequest, verify(r))
+	for _, name := range []string{"X-Amz-Meta-Foo%20Bar", "x-amz-meta-foo%20bar"} {
+		r = presign(http.MethodPut, name+"=v", nil)
+		assert.Equal(t, s3err.ErrInvalidRequest, verify(r), name)
+	}
 
 	r = presign(http.MethodPut, "x-amz-meta-foo=bar", nil)
 	r.Header.Set("X-Amz-Meta-Foo", "other")
