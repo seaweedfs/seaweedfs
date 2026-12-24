@@ -629,6 +629,11 @@ impl S3TierBackend {
                 file.write_all(&bytes)
                     .await
                     .map_err(|e| TierError::Io(format!("failed to write to {}: {}", dp, e)))?;
+                // tokio's write_all returns with its last write still queued;
+                // flush waits for it and surfaces its error.
+                file.flush()
+                    .await
+                    .map_err(|e| TierError::Io(format!("failed to write to {}: {}", dp, e)))?;
 
                 // Report progress. The lock is released before the result is
                 // propagated so an aborting callback cannot poison the mutex
