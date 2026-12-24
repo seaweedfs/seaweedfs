@@ -999,6 +999,25 @@ fn without_query_field(query: &str, removed: &str) -> String {
         .join("&")
 }
 
+/// Go's url.Values.Get: the first `name` field, decoded. Go's ParseQuery skips
+/// a field holding a ';' or a bad % escape.
+fn first_query_value(query: &str, name: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter(|field| {
+            !field.contains(';')
+                && field.split('%').skip(1).all(|escape| {
+                    escape
+                        .as_bytes()
+                        .get(..2)
+                        .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                })
+        })
+        .filter_map(|field| serde_urlencoded::from_str::<Vec<(String, String)>>(field).ok())
+        .flatten()
+        .find_map(|(key, value)| (key == name).then_some(value))
+}
+
 /// Why a replicated request failed: the peers' errors, and whether a peer
 /// refused its forward for lack of upload budget (429 or 503, Go's
 /// operation.IsUploadOverloaded), which a write answers with 503.
@@ -6047,12 +6066,10 @@ fn json_result_with_query<T: Serialize>(status: StatusCode, body: &T, query: &st
 /// Extract JWT token from query param, Authorization header, or Cookie.
 /// Query param takes precedence over header, header over cookie.
 fn extract_jwt(headers: &HeaderMap, uri: &axum::http::Uri) -> Option<String> {
-    // 1. Go's r.URL.Query().Get("jwt"): the first jwt field, name decoded
+    // 1. Go's r.URL.Query().Get("jwt"); an empty value falls through
     if let Some(value) = uri
         .query()
-        .and_then(|query| serde_urlencoded::from_str::<Vec<(String, String)>>(query).ok())
-        .and_then(|fields| fields.into_iter().find(|(name, _)| name == "jwt"))
-        .map(|(_, value)| value)
+        .and_then(|query| first_query_value(query, "jwt"))
         .filter(|value| !value.is_empty())
     {
         return Some(value);
@@ -6990,6 +7007,8 @@ pub(crate) mod tests {
             ("%6Awt=stale", "stale"),
             ("jwt=first&jwt=second", "first"),
             ("jwt=&jwt=second", "header_token"),
+            ("%6Awt=bad;field&jwt=second", "second"),
+            ("jwt=bad%zz&jwt=second", "second"),
         ] {
             let uri: axum::http::Uri = format!("/test?{query}").parse().unwrap();
             assert_eq!(
