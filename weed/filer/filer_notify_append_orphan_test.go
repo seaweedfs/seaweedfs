@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -95,6 +96,9 @@ func TestCommitAppendedChunkNamesTheWriter(t *testing.T) {
 		stored, err := store.FindEntry(context.Background(), appendTestLog)
 		require.NoError(t, err)
 		assert.Equal(t, string(host), string(stored.Extended[ExtLogWriterKey]))
+		hostname, err := os.Hostname()
+		require.NoError(t, err)
+		assert.Equal(t, hostname+":8888", string(stored.Extended[ExtLogWriterHostKey]))
 	}
 }
 

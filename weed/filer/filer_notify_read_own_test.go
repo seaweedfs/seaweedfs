@@ -44,8 +44,8 @@ func newSharedLogTestFilers(t *testing.T) (filers []*Filer, written map[int32][]
 			}
 			file := &Entry{
 				FullPath: util.NewFullPath(string(day.FullPath), fmt.Sprintf("12-%02d.%08x", minute, id)),
-				Chunks:   []*filer_pb.FileChunk{{FileId: fileId, Size: 10}},
-				Extended: map[string][]byte{ExtLogWriterKey: []byte(sharedLogTestHost(id))},
+				Chunks:   []*filer_pb.FileChunk{{FileId: fileId, Size: 10, ModifiedTsNs: time.Date(2026, 10, 25, 12, minute, 59, 0, time.UTC).UnixNano()}},
+				Extended: map[string][]byte{ExtLogWriterKey: []byte(sharedLogTestHost(id)), ExtLogWriterHostKey: fmt.Appendf(nil, "filer-%d:8888", k)},
 			}
 			store.entries[string(file.FullPath)] = file
 		}
@@ -147,7 +147,16 @@ func TestLocalLogReadAfterRestartKeepsToOwnFiles(t *testing.T) {
 	ownFiles := []string{"12-29.0000abcd", "12-30.0000abcd", "12-31.0000abcd"}
 	allFiles := append([]string{"12-29.0000beef", "12-30.0000beef", "12-31.0000beef"}, ownFiles...)
 	sort.Strings(allFiles)
-	peer := sharedLogTestHost(peerId)
+	own, peer := sharedLogTestHost(ownId), sharedLogTestHost(peerId)
+	// The host of the test has to be the one that is named as the writer's.
+	nameHost := func(id int32, host string) {
+		for name, entry := range f.Store.(*FilerStoreWrapper).defaultStore.(*stubFilerStore).entries {
+			if getFilerId(name) == fmt.Sprintf("%08x", id) {
+				entry.Extended[ExtLogWriterHostKey] = []byte(host)
+			}
+		}
+	}
+	nameHost(ownId, f.logWriterHost())
 
 	for _, tc := range []struct {
 		name          string
@@ -162,22 +171,32 @@ func TestLocalLogReadAfterRestartKeepsToOwnFiles(t *testing.T) {
 		{"for this filer, after another one got a new gRPC port", true, map[pb.ServerAddress]bool{peer + ".28888": true}, ownFiles, len(written[ownId])},
 		{"for this filer, after another one left", true, nil, allFiles, len(written[ownId]) + len(written[peerId])},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f.MetaAggregator.peerSharesStore = tc.followed
-			ctx := WithOwnLogFiles(context.Background(), tc.followingSelf)
-			if got := collectedRefNames(t, f, ctx); !equalStrings(got, tc.wantFiles) {
-				t.Errorf("local refs = %v, want %v", got, tc.wantFiles)
-			}
-			if got := readPersistedLogTsNs(t, f, ctx); len(got) != tc.wantEvents {
-				t.Errorf("local read delivered %d events %v, want %d", len(got), got, tc.wantEvents)
-			}
-		})
+		for _, address := range []pb.ServerAddress{own, "10.0.0.9:8888"} {
+			t.Run(tc.name+", now at "+string(address), func(t *testing.T) {
+				f.Dlm.Host = address
+				f.MetaAggregator.peerSharesStore = tc.followed
+				ctx := WithOwnLogFiles(context.Background(), tc.followingSelf)
+				if got := collectedRefNames(t, f, ctx); !equalStrings(got, tc.wantFiles) {
+					t.Errorf("local refs = %v, want %v", got, tc.wantFiles)
+				}
+				if got := readPersistedLogTsNs(t, f, ctx); len(got) != tc.wantEvents {
+					t.Errorf("local read delivered %d events %v, want %d", len(got), got, tc.wantEvents)
+				}
+			})
+		}
+	}
+
+	nameHost(peerId, f.logWriterHost())
+	f.MetaAggregator.peerSharesStore = map[pb.ServerAddress]bool{peer: true}
+	if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background(), false)); !equalStrings(got, ownFiles) {
+		t.Errorf("local refs = %v with a followed filer on a host of the same name, want %v", got, ownFiles)
 	}
 }
 
-// TestLocalLogReadKeepsFilesFromBeforeStart: a file named before this process
+// TestLocalLogReadKeepsFilesFromBeforeStart: a file from before this process
 // started that does not name its writer may be the earlier run's, and stays in
-// the local read.
+// the local read. One written to since then is another filer's. A peer has it
+// from that one, whether or not that is known to be on the store.
 func TestLocalLogReadKeepsFilesFromBeforeStart(t *testing.T) {
 	filers, _ := newSharedLogTestFilers(t)
 	f := filers[0]
@@ -186,9 +205,27 @@ func TestLocalLogReadKeepsFilesFromBeforeStart(t *testing.T) {
 		entry.Extended = nil
 	}
 
-	want := []string{"12-29.0000abcd", "12-29.0000beef", "12-30.0000abcd", "12-30.0000beef", "12-31.0000abcd"}
-	if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background(), false)); !equalStrings(got, want) {
-		t.Fatalf("local refs = %v, want %v", got, want)
+	forPeer := []string{"12-29.0000abcd", "12-29.0000beef", "12-30.0000abcd", "12-31.0000abcd"}
+	forSelf := append([]string{"12-30.0000beef"}, forPeer...)
+	sort.Strings(forSelf)
+	all := append([]string{"12-31.0000beef"}, forSelf...)
+	sort.Strings(all)
+	for _, tc := range []struct {
+		name                       string
+		followingSelf, storeShared bool
+		want                       []string
+	}{
+		{"for a peer", false, true, forPeer},
+		{"for a peer, with no other filer known on the store", false, false, forPeer},
+		{"for this filer", true, true, forSelf},
+		{"for this filer, with no other filer known on the store", true, false, all},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.MetaAggregator.storeShared.Store(tc.storeShared)
+			if got := collectedRefNames(t, f, WithOwnLogFiles(context.Background(), tc.followingSelf)); !equalStrings(got, tc.want) {
+				t.Fatalf("local refs = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

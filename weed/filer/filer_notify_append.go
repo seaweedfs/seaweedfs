@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"slices"
 	"time"
@@ -31,9 +32,23 @@ func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte
 	return f.commitAppendedChunk(ctx, util.FullPath(targetFile), chunk, ttlSec)
 }
 
-// ExtLogWriterKey names, on a metadata log file, the filer that wrote it. The id
-// in the file's name does not: every start of a filer draws a new one.
-const ExtLogWriterKey = "Seaweed-X-Log-Writer"
+// These name, on a metadata log file, the filer that wrote it. The id in the
+// file's name does not: every start of a filer draws a new one.
+const (
+	ExtLogWriterKey     = "Seaweed-X-Log-Writer"      // its address
+	ExtLogWriterHostKey = "Seaweed-X-Log-Writer-Host" // see logWriterHost
+)
+
+// logWriterHost is the host name and port of this filer. A pod that is started
+// again often has another address, but still this name.
+func (f *Filer) logWriterHost() string {
+	hostname, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	_, port, _ := net.SplitHostPort(f.Dlm.Host.ToHttpAddress())
+	return net.JoinHostPort(hostname, port)
+}
 
 // commitAppendedChunk appends an uploaded chunk to the file, releasing the
 // chunk when it cannot be committed: the flush retries with a new upload.
@@ -60,7 +75,7 @@ func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath,
 			},
 		}
 		if f.Dlm != nil && f.Dlm.Host != "" {
-			entry.Extended = map[string][]byte{ExtLogWriterKey: []byte(f.Dlm.Host)}
+			entry.Extended = map[string][]byte{ExtLogWriterKey: []byte(f.Dlm.Host), ExtLogWriterHostKey: []byte(f.logWriterHost())}
 		}
 		if ttlSec > 0 && entry.Crtime.Add(time.Duration(ttlSec)*time.Second).Before(time.Now()) {
 			f.DeleteUncommittedChunks(ctx, []*filer_pb.FileChunk{chunk})

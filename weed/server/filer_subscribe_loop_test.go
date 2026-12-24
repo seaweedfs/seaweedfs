@@ -194,6 +194,7 @@ func newSubscribeHarness(t *testing.T) *subscribeHarness {
 	})
 
 	f := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
+	f.UniqueFilerId = 0xabcd // testFilerIdSuffix
 	store := &leveldb.LevelDBStore{}
 	if err := store.Initialize(testConfig{"test.dir": t.TempDir()}, "test."); err != nil {
 		t.Fatalf("init store: %v", err)

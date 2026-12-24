@@ -394,26 +394,35 @@ func getFilerId(name string) string {
 // decides for files from before this start. One that names none stays.
 func (f *Filer) skipsLogFile(ctx context.Context, logFile *Entry, fileTsNs int64) bool {
 	own, followingSelf := readsOwnLogFiles(ctx)
-	if !own || f.MetaAggregator == nil || !f.MetaAggregator.storeShared.Load() {
+	if !own || getFilerId(logFile.Name()) == fmt.Sprintf("%08x", f.UniqueFilerId) {
 		return false
 	}
-	if getFilerId(logFile.Name()) == fmt.Sprintf("%08x", f.UniqueFilerId) {
+	writer, host := pb.ServerAddress(logFile.Extended[ExtLogWriterKey]), string(logFile.Extended[ExtLogWriterHostKey])
+	followed := writer != "" && f.MetaAggregator != nil && f.MetaAggregator.followsWriter(writer)
+	if writer != "" && writer.Equals(f.Dlm.Host) || host != "" && host == f.logWriterHost() && !followed {
+		// Written by an earlier run, the second at another address. A filer
+		// that is followed is another one, even if its host has the same name.
+		return false
+	}
+	if chunks := logFile.GetChunks(); !followingSelf && f.startedTsNs != 0 && len(chunks) > 0 && chunks[len(chunks)-1].ModifiedTsNs >= f.startedTsNs {
+		// Written to since this start, so by a filer that has run since then
+		// and has a stream of its own. Its events can be later than those this
+		// filer still has in memory, and must not come before them.
+		return true
+	}
+	if f.MetaAggregator == nil || !f.MetaAggregator.storeShared.Load() {
 		return false
 	}
 	if fileTsNs >= f.startedTsNs {
 		return true
 	}
-	writer := pb.ServerAddress(logFile.Extended[ExtLogWriterKey])
-	if writer == "" || writer.Equals(f.Dlm.Host) {
-		return false
-	}
-	return !followingSelf || f.MetaAggregator.followsWriter(writer)
+	return writer != "" && (!followingSelf || followed)
 }
 
 // BoundLogFileEnd bounds the position that a read under WithOwnLogFiles takes
-// from the end of a log file. One with another id than this process has can be a
-// peer's, and end after events of this filer that are only in memory. Going on
-// from there would skip those.
+// from the end of a log file. A filer that follows itself also reads the files of
+// filers it does not follow yet, and one can end after events of this filer that
+// are only in memory. Going on from there would skip those.
 func (f *Filer) BoundLogFileEnd(ctx context.Context, filerId string, endTsNs int64) int64 {
 	if own, _ := readsOwnLogFiles(ctx); own && f.startedTsNs != 0 && filerId != fmt.Sprintf("%08x", f.UniqueFilerId) {
 		return min(endTsNs, f.startedTsNs)

@@ -27,7 +27,6 @@ const testPeerFilerIdSuffix = "0000beef"
 // file ends after ownTail starts: three of this filer's events still in memory.
 func newSharedStoreHarness(t *testing.T, start func(*subscribeHarness) *filer.MetaAggregator) (h *subscribeHarness, ownFlushed, ownTail, peerFlushed []int64) {
 	h = newSubscribeHarness(t)
-	h.f.UniqueFilerId = 0xabcd // testFilerIdSuffix
 	h.f.Dlm.Host = testSelfAddress
 	start(h)
 	h.f.ShareStoreForTesting(h.base - int64(time.Hour))
@@ -175,9 +174,11 @@ func TestSubscribeLoop_SharedStoreLocalRefsAreOwnFiles(t *testing.T) {
 	}
 }
 
-// TestSubscribeLoop_FirstEventsAfterAStartReachAPeer: the local stream of a
-// filer that has just started can refer to a peer's log file that ends after
-// events of this filer that are only in memory. It must not go on from there.
+// TestSubscribeLoop_FirstEventsAfterAStartReachAPeer: when a filer has just
+// started, a peer can write a log file that ends after events of this filer that
+// are only in memory. The local stream must not go on from there. A peer does not
+// get such a file at all, whether it reads chunks or not: it has a stream of the
+// one that wrote it, and the later events must not come before the earlier ones.
 func TestSubscribeLoop_FirstEventsAfterAStartReachAPeer(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
@@ -185,11 +186,10 @@ func TestSubscribeLoop_FirstEventsAfterAStartReachAPeer(t *testing.T) {
 	}{
 		{"the peer is not known to share the store yet", false, true},
 		{"the file names no writer", true, false},
-		{"the file is left out", true, true},
+		{"the file names a filer on the store", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newSubscribeHarness(t)
-			h.f.UniqueFilerId = 0xabcd // testFilerIdSuffix
 			h.startAggregator()
 			minute := time.Unix(0, h.base).Truncate(time.Minute).UnixNano()
 			at := func(second int) int64 { return minute + int64(second)*int64(time.Second) }
@@ -226,8 +226,27 @@ func TestSubscribeLoop_FirstEventsAfterAStartReachAPeer(t *testing.T) {
 				h.append(tsNs)
 			}
 
-			r := h.subscribe(at(5), func(req *filer_pb.SubscribeMetadataRequest) { req.ClientSupportsMetadataChunks = true })
-			waitForEvents(t, r, own, 5*time.Second)
+			for _, follower := range []struct {
+				name     string
+				clientId int32
+				chunks   bool
+			}{
+				{"a peer", 0xbeef, true},
+				{"a peer that does not read chunks", 0xbeef + 1, false},
+				{"this filer", h.f.UniqueFilerId, true},
+			} {
+				t.Run(follower.name, func(t *testing.T) {
+					r := h.subscribe(at(5), func(req *filer_pb.SubscribeMetadataRequest) {
+						req.ClientId, req.ClientSupportsMetadataChunks = follower.clientId, follower.chunks
+					})
+					waitForEvents(t, r, own, 5*time.Second)
+					for _, msg := range r.stream.snapshot() {
+						if len(msg.LogFileRefs) > 0 && follower.clientId != h.f.UniqueFilerId {
+							t.Fatalf("got the log file of another filer: %v", msg.LogFileRefs)
+						}
+					}
+				})
+			}
 		})
 	}
 }
