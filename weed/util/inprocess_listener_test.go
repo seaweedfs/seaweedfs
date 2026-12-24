@@ -139,7 +139,7 @@ func TestDialInProcessComesFromTheBindAddress(t *testing.T) {
 	l := NewInProcessListener(address, func(host string) bool { return host == "10.0.0.2" })
 	defer l.Close()
 	if _, ok, _ := DialInProcess(context.Background(), address, nil); ok {
-		t.Fatal("a dial that leaves its source to the OS comes from 10.0.0.1, which is not admitted")
+		t.Fatal("a dial that leaves its source to the OS does not come from the admitted 10.0.0.2")
 	}
 	accepted := make(chan net.Conn, 1)
 	go func() {
@@ -159,6 +159,50 @@ func TestDialInProcessComesFromTheBindAddress(t *testing.T) {
 	}
 	if got := c.LocalAddr().(*net.TCPAddr).IP.String(); got != "10.0.0.2" {
 		t.Fatalf("client is at %s, want the bind address 10.0.0.2", got)
+	}
+}
+
+func TestDialInProcessComesFromWhereATCPDialDoes(t *testing.T) {
+	for _, ip := range []string{"127.0.0.1", "127.0.0.2"} {
+		tcp, err := net.Listen("tcp", ip+":0")
+		if err != nil {
+			t.Logf("listen on %s: %v", ip, err)
+			continue
+		}
+		address := tcp.Addr().String()
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			if c, err := tcp.Accept(); err == nil {
+				accepted <- c
+			}
+		}()
+		c, err := net.Dial("tcp", address)
+		if err != nil {
+			t.Fatalf("dial %s: %v", address, err)
+		}
+		server := <-accepted
+		want := server.RemoteAddr().(*net.TCPAddr).IP.String()
+		server.Close()
+		c.Close()
+		tcp.Close()
+
+		l := NewInProcessListener(address, nil)
+		go func() {
+			if c, err := l.Accept(); err == nil {
+				accepted <- c
+			}
+		}()
+		c, ok, err := DialInProcess(context.Background(), address, nil)
+		if !ok || err != nil {
+			t.Fatalf("dial %s in process: ok=%v err=%v", address, ok, err)
+		}
+		server = <-accepted
+		if got := server.RemoteAddr().(*net.TCPAddr).IP.String(); got != want {
+			t.Errorf("in process, the server at %s sees the client at %s; over TCP at %s", address, got, want)
+		}
+		server.Close()
+		c.Close()
+		l.Close()
 	}
 }
 

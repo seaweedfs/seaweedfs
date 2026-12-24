@@ -16,6 +16,9 @@ var inProcessListeners sync.Map // address -> *inProcessListener
 type inProcessListener struct {
 	address string
 	addr    *net.TCPAddr
+	// unbound is where a TCP dial to addr that leaves its source to the OS
+	// comes from, or nil when that is not known.
+	unbound *net.TCPAddr
 	admits  func(host string) bool
 	conns   chan net.Conn
 	done    chan struct{}
@@ -38,6 +41,7 @@ func NewInProcessListener(address string, admits func(host string) bool) net.Lis
 		done:    make(chan struct{}),
 	}
 	if resolved {
+		l.unbound = unboundSource(addr)
 		inProcessListeners.Store(address, l)
 	}
 	return l
@@ -66,9 +70,9 @@ func (l *inProcessListener) Addr() net.Addr {
 
 // DialInProcess connects to the in-process listener serving address. from is
 // the source address the dial would bind over TCP, or nil when it leaves that
-// to the OS, which picks the listener's own IP for a local address. ok is
-// false when there is no listener or it does not admit that host, and the
-// caller dials the network instead.
+// to the OS, and then the source is the one the OS picks for address. ok is
+// false when there is no listener, the source is not known or the listener
+// does not admit it, and the caller dials the network instead.
 func DialInProcess(ctx context.Context, address string, from *net.TCPAddr) (conn net.Conn, ok bool, err error) {
 	v, found := inProcessListeners.Load(address)
 	if !found {
@@ -78,11 +82,11 @@ func DialInProcess(ctx context.Context, address string, from *net.TCPAddr) (conn
 		return nil, true, err
 	}
 	l := v.(*inProcessListener)
-	source := l.addr
+	source := l.unbound
 	if from != nil {
 		source = &net.TCPAddr{IP: from.IP, Port: l.addr.Port}
 	}
-	if l.admits != nil && !l.admits(source.IP.String()) {
+	if source == nil || (l.admits != nil && !l.admits(source.IP.String())) {
 		return nil, false, nil
 	}
 	server, client := net.Pipe()
@@ -122,4 +126,15 @@ func inProcessAddr(address string) (addr *net.TCPAddr, resolved bool) {
 		ip = ips[0]
 	}
 	return &net.TCPAddr{IP: ip, Port: p}, true
+}
+
+// unboundSource asks the OS which source address it gives a dial to addr. A
+// UDP connect makes the same route lookup as a TCP one, without sending.
+func unboundSource(addr *net.TCPAddr) *net.TCPAddr {
+	c, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: addr.IP, Port: addr.Port})
+	if err != nil {
+		return nil
+	}
+	defer c.Close()
+	return &net.TCPAddr{IP: c.LocalAddr().(*net.UDPAddr).IP, Port: addr.Port}
 }
