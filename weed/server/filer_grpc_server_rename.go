@@ -885,6 +885,15 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			return createErr
 		}
 	}
+	// Drawn after the write, not the stamp the entry got before it: a listing
+	// through another filer can claim a position past that stamp and not have
+	// the move. Drawn before the target's chunks are resolved, which can take
+	// lookups, so a write that lands meanwhile stays above it. Not the wall
+	// clock, which can trail the log's stamps.
+	var movedTsNs int64
+	if stream != nil {
+		movedTsNs = fs.filer.LogFenceTsNs()
+	}
 	if existingTarget != nil {
 		toDelete, err := filer.MinusChunks(ctx, fs.filer.MasterClient.GetLookupFileIdFunction(), existingTarget.GetChunks(), newEntry.GetChunks(), fs.filer.MasterClient)
 		if err != nil {
@@ -919,11 +928,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 				IsFromOtherCluster: false,
 				Signatures:         nil,
 			},
-			// Drawn after the write, not the stamp the entry got before it: a
-			// listing through another filer can claim a position past that
-			// stamp and not have the move. Not the wall clock, which can trail
-			// the log's stamps.
-			TsNs: fs.filer.LogFenceTsNs(),
+			TsNs: movedTsNs,
 		}); err != nil {
 			return err
 		}

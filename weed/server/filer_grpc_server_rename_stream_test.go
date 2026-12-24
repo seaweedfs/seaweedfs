@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -197,6 +198,54 @@ func TestStreamRenameResponsesStampAboveClaimsDuringTheRename(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// kvGetHookStore runs afterKvGet after each KvGet.
+type kvGetHookStore struct {
+	*renameTestStore
+	afterKvGet func()
+}
+
+func (s *kvGetHookStore) KvGet(ctx context.Context, key []byte) ([]byte, error) {
+	value, err := s.renameTestStore.KvGet(ctx, key)
+	s.afterKvGet()
+	return value, err
+}
+
+// A rename over a hard link reads the file's record, to keep the chunks its
+// other names read, after it writes the destination. A write that lands
+// meanwhile is newer than the move, and its client must not take the move's
+// response for the later change.
+func TestStreamRenameResponseStampsBeforeTheTargetsChunks(t *testing.T) {
+	store := newRenameTestStore()
+	store.entries["/dir"] = newDirectoryEntry("/dir", 100)
+	hardLinkedTarget(t, store, 2)
+	store.entries["/dir/src.txt"] = fileEntryWithChunk("/dir/src.txt", 202, writtenChunk)
+	server := &FilerServer{entryLockTable: util.NewLockTable[util.FullPath]()}
+	var inserted atomic.Bool
+	var writtenTsNs atomic.Int64
+	store.afterOp = func(op string, p util.FullPath) {
+		if op == "insert" && p == "/dir/dst.txt" {
+			inserted.Store(true)
+		}
+	}
+	server.filer = newRenameTestFiler(t, &kvGetHookStore{renameTestStore: store, afterKvGet: func() {
+		if inserted.Load() && writtenTsNs.Load() == 0 {
+			writtenTsNs.Store(server.filer.LogFenceTsNs())
+		}
+	}})
+	stream := &renameTestStream{}
+	if err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+		OldDirectory: "/dir", OldName: "src.txt", NewDirectory: "/dir", NewName: "dst.txt",
+	}, stream); err != nil {
+		t.Fatalf("StreamRenameEntry: %v", err)
+	}
+	if writtenTsNs.Load() == 0 {
+		t.Fatal("the file's record was not read after the destination was written")
+	}
+	if len(stream.sent) == 0 || stream.sent[0].TsNs >= writtenTsNs.Load() {
+		t.Fatalf("responses %v, want the move below %d", stream.sent, writtenTsNs.Load())
 	}
 }
 
