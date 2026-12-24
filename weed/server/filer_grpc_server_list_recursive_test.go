@@ -38,13 +38,15 @@ func (s recursiveListStore) ListRecursivePrefixedEntries(ctx context.Context, di
 
 type captureRecursiveStream struct {
 	grpc.ServerStream
-	paths []string
+	paths   []string
+	entries []*filer_pb.Entry
 }
 
 func (s *captureRecursiveStream) Context() context.Context { return context.Background() }
 
 func (s *captureRecursiveStream) Send(resp *filer_pb.ListEntriesRecursiveResponse) error {
 	s.paths = append(s.paths, string(util.NewFullPath(resp.Directory, resp.Entry.Name)))
+	s.entries = append(s.entries, resp.Entry)
 	return nil
 }
 

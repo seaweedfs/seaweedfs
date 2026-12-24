@@ -1258,7 +1258,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 	hasEntries := func(path string) bool {
 		probeCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		stream, lerr := client.ListEntries(probeCtx, &filer_pb.ListEntriesRequest{Directory: path, Limit: 1})
+		stream, lerr := client.ListEntries(probeCtx, &filer_pb.ListEntriesRequest{Directory: path, Limit: 1, OmitChunks: true})
 		if lerr != nil {
 			return true
 		}
@@ -1412,6 +1412,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 			Limit:              uint32(cursor.maxKeys) + 2, // bucket root directory needs to skip additional s3_constants.MultipartUploadsFolder folder
 			StartFromFileName:  startName,
 			InclusiveStartFrom: inclusiveStartFrom,
+			ChunksAsEtag:       true,
 		}
 
 		var stream listEntriesStream
@@ -1708,6 +1709,7 @@ func (s3a *S3ApiServer) dirHoldsOnlyHiddenEntriesInner(ctx context.Context, clie
 			Directory:         dir,
 			StartFromFileName: startFrom,
 			Limit:             hiddenProbePageSize,
+			ChunksAsEtag:      true,
 		}
 		stream, listErr := client.ListEntries(ctx, request)
 		if listErr != nil {

@@ -204,7 +204,7 @@ func (p *listPrefetcher) read(dir string, w *prefetchedWindow) {
 	defer close(w.done)
 	ctx, cancel := context.WithCancel(p.ctx)
 	defer cancel()
-	stream, err := p.client.ListEntries(ctx, &filer_pb.ListEntriesRequest{Directory: dir, Limit: p.window})
+	stream, err := p.client.ListEntries(ctx, &filer_pb.ListEntriesRequest{Directory: dir, Limit: p.window, ChunksAsEtag: true})
 	if err != nil {
 		w.err = err
 		return

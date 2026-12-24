@@ -456,7 +456,7 @@ func (s3a *S3ApiServer) probeChildren(ctx context.Context, bucket, prefix string
 	// The caller's request context is propagated so the probe is cancelled if the
 	// client disconnects.
 	found := false
-	err := filer_pb.List(ctx, s3a, fullPath, "", func(*filer_pb.Entry, bool) error {
+	err := filer_pb.List(filer_pb.WithChunksOmitted(ctx), s3a, fullPath, "", func(*filer_pb.Entry, bool) error {
 		found = true
 		return nil
 	}, "", true, 1)
