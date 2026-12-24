@@ -150,6 +150,33 @@ func TestAttachRemoteDatFileRollsBackFailedSave(t *testing.T) {
 	require.Equal(t, key, onDisk.Files[0].Key)
 }
 
+func TestAttachRemoteDatFileFailedSaveKeepsExpiry(t *testing.T) {
+	b := newLocalDirBackend(t)
+	registerTestBackend(t, b)
+
+	dir := t.TempDir()
+	ttl, err := needle.ReadTTL("5m")
+	require.NoError(t, err)
+	v, err := NewVolume(dir, dir, "", 87, NeedleMapInMemory, &super_block.ReplicaPlacement{}, ttl, 0, needle.GetCurrentVersion(), 0, 0)
+	require.NoError(t, err)
+	defer v.Close()
+	n := newRandomNeedle(1)
+	n.LastModified = uint64(time.Now().Unix()) + 1
+	_, _, _, err = v.writeNeedle2(n, true, false, false)
+	require.NoError(t, err)
+	before := v.GetVolumeInfo().ExpireAtSec
+	require.NotEqual(t, n.LastModified+ttl.ToSeconds(), before)
+
+	disk := v.DataBackend.(*backend.DiskFile)
+	_, size, err := b.CopyFile(disk.File, nil, 0)
+	require.NoError(t, err)
+	bType, bId := backend.BackendNameToTypeId(testBackendName)
+	// Invalid UTF-8 fails .vif marshaling before the rename.
+	file := &volume_server_pb.RemoteFile{BackendType: bType, BackendId: bId, Key: "\xff", FileSize: uint64(size)}
+	require.ErrorContains(t, v.AttachRemoteDatFile(disk, file), "marshal")
+	require.Equal(t, before, v.GetVolumeInfo().ExpireAtSec)
+}
+
 func TestRemoveRemoteFileInfoRejectsStaleDownload(t *testing.T) {
 	b := newLocalDirBackend(t)
 	registerTestBackend(t, b)

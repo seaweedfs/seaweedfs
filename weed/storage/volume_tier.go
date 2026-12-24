@@ -201,13 +201,13 @@ func (v *Volume) AttachRemoteDatFile(source backend.BackendStorageFile, remoteFi
 	pending := proto.CloneOf(v.volumeInfo)
 	pending.Files = append(v.volumeInfo.GetFiles(), remoteFile)
 	err = v.saveVolumeInfoLocked(pending)
-	if pending.ExpireAtSec != v.volumeInfo.ExpireAtSec {
-		v.volumeInfo.ExpireAtSec = pending.ExpireAtSec
-	}
 	var ndErr *volume_info.NotCrashDurableError
 	if err != nil && !errors.As(err, &ndErr) {
 		v.volumeInfoRWLock.Unlock()
 		return fmt.Errorf("save remote file info: %w", err)
+	}
+	if pending.ExpireAtSec != v.volumeInfo.ExpireAtSec {
+		v.volumeInfo.ExpireAtSec = pending.ExpireAtSec
 	}
 	v.superBlockAccessLock.Lock()
 	v.volumeInfo.Files = pending.Files
