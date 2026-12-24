@@ -487,7 +487,7 @@ func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Reque
 	if !vs.waitForUploadSlot(w, r, charged) {
 		return
 	}
-	body := &uploadBody{ReadCloser: r.Body}
+	body := &uploadBody{ReadCloser: r.Body, length: r.ContentLength}
 	r.Body = body
 	defer func() { vs.releaseUploadSlot(charged, body.finished(charged)) }()
 	if vs.uploadPace.enabled() && operation.IsReplicaForward(r.URL.Query()) {

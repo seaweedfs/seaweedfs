@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"path/filepath"
 	"strconv"
@@ -154,7 +155,7 @@ type uploadStatusError struct {
 	stalled             bool          // the stall watchdog or the body deadline cancelled this attempt's request
 	deadlineCut         bool          // the body deadline, not the watchdog, made that cut
 	noProgress          bool          // the no-progress bound cancelled this attempt's request: the holder stopped taking the body
-	unanswered          bool          // the body was sent, and no answer came within the transport's response header timeout
+	unanswered          bool          // the request was sent, and no answer came within the transport's response header timeout
 	retryAfter          time.Duration // the delay the response's Retry-After asked for
 	replicaBehind       time.Duration // how long the response said the server is behind on writes
 	err                 error
@@ -870,6 +871,13 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 
 	var uploadDone atomic.Bool
 	defer uploadDone.Store(true)
+	// requestSent is whether the whole request went out on the connection. The
+	// body alone does not show it, as a failed connection closes that too.
+	var requestSent atomic.Bool
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GetConn:      func(string) { requestSent.Store(false) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) { requestSent.Store(info.Err == nil) },
+	}))
 	// bodySentAt marks when the transport finished draining the request body;
 	// past it the wait is server-side commit, which the transport's response
 	// header timeout already bounds — the stall watchdog only blames a conn
@@ -1086,7 +1094,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 		cut := reqCtx.Err() != nil && ctx.Err() == nil
 		noProgress := cut && cutForNoProgress.Load()
 		var netErr net.Error
-		unanswered := reqCtx.Err() == nil && bodySentAt.Load() != 0 && errors.As(post_err, &netErr) && netErr.Timeout()
+		unanswered := reqCtx.Err() == nil && requestSent.Load() && errors.As(post_err, &netErr) && netErr.Timeout()
 		return nil, &uploadStatusError{StatusCode: 0, stalled: cut && !noProgress, deadlineCut: cut && cutByBodyDeadline.Load(), noProgress: noProgress, unanswered: unanswered, err: fmt.Errorf("upload %s %d bytes to %v: %v", option.Filename, originalDataSize, option.UploadUrl, post_err)}
 	}
 	// Rate is bounded by elapsed-to-response: the server cannot answer before

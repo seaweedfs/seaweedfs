@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1874,6 +1875,13 @@ func TestIsUploadUnanswered(t *testing.T) {
 	}
 	if err := upload(gone.URL); err == nil || IsUploadUnanswered(err) {
 		t.Errorf("refused connection: %v, want it not to count as unanswered", err)
+	}
+	unreachable := newUploader(&http.Client{Transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	}}})
+	_, err := unreachable.UploadData(context.Background(), []byte("data"), &UploadOption{UploadUrl: gone.URL + "/1,deadbeef", MaxAttempts: 1})
+	if err == nil || IsUploadUnanswered(err) {
+		t.Errorf("connection that timed out: %v, want it not to count as unanswered", err)
 	}
 }
 

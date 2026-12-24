@@ -1,10 +1,12 @@
 package weed_server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -355,32 +357,58 @@ func TestUploadQueueTimeWaitsForAnIdleServer(t *testing.T) {
 // An upload whose body broke off, or was not read, counts as finished for the
 // bytes that came, not for its whole charge.
 func TestUploadBodyFinished(t *testing.T) {
-	read := func(r io.Reader) *uploadBody {
-		b := &uploadBody{ReadCloser: io.NopCloser(r)}
+	read := func(r io.Reader, length int64) *uploadBody {
+		b := &uploadBody{ReadCloser: io.NopCloser(r), length: length}
 		_, _ = io.Copy(io.Discard, b)
 		return b
 	}
-	whole := io.LimitReader(zeroReader{}, 100)
-	require.Equal(t, int64(200), read(whole).finished(200), "two copies of a whole body")
-	cut := io.MultiReader(io.LimitReader(zeroReader{}, 30), iotest.ErrReader(io.ErrUnexpectedEOF))
-	require.Equal(t, int64(30), read(cut).finished(200))
+	part := func(n int64) io.Reader { return io.LimitReader(zeroReader{}, n) }
+	require.Equal(t, int64(200), read(part(100), 100).finished(200), "two copies of a whole body")
+	require.Equal(t, int64(200), read(part(100), -1).finished(200), "a whole body of unknown length")
+	require.Equal(t, int64(30), read(part(30), 100).finished(200), "the reader stopped early")
+	cut := io.MultiReader(part(30), iotest.ErrReader(io.ErrUnexpectedEOF))
+	require.Equal(t, int64(30), read(cut, -1).finished(200))
 	require.Zero(t, (&uploadBody{}).finished(200))
 }
 
-// A client that gives up on a large upload does not raise the measured rate.
-func TestHandleUploadRequestCountsWhatCameOfABrokenBody(t *testing.T) {
-	vs := newPacedVolumeServer(0, 0, 100)
-	vs.store = newTraversalTestStore(t.TempDir())
-	t.Cleanup(vs.store.Close)
-	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+// Neither a client that gives up on a large upload nor a body that goes on after
+// the upload in it raises the measured rate.
+func TestHandleUploadRequestCountsWhatCameOfABody(t *testing.T) {
+	var form bytes.Buffer
+	mw := multipart.NewWriter(&form)
+	part, err := mw.CreateFormFile("file", "a.bin")
 	require.NoError(t, err)
-	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
-	vs.fileSizeLimitBytes = 1 << 30
-	r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", 1<<20)
-	r.Body = io.NopCloser(io.MultiReader(io.LimitReader(zeroReader{}, 1000), iotest.ErrReader(io.ErrUnexpectedEOF)))
-	w := httptest.NewRecorder()
-	vs.handleUploadRequest(w, r)
-	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-	require.Equal(t, int64(1000), vs.uploadPace.windowBytes)
-	require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
+	_, _ = part.Write([]byte("data"))
+	require.NoError(t, mw.Close())
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        io.Reader
+		status      int
+		most        int64
+	}{
+		{"broken off", "", io.MultiReader(io.LimitReader(zeroReader{}, 1000), iotest.ErrReader(io.ErrUnexpectedEOF)), http.StatusBadRequest, 1000},
+		{"left unread", mw.FormDataContentType(), io.MultiReader(bytes.NewReader(form.Bytes()), io.LimitReader(zeroReader{}, 1<<20-int64(form.Len()))), http.StatusCreated, 1 << 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := newPacedVolumeServer(0, 0, 100)
+			vs.store = newTraversalTestStore(t.TempDir())
+			t.Cleanup(vs.store.Close)
+			_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+			require.NoError(t, err)
+			vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+			vs.fileSizeLimitBytes = 1 << 30
+			r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", 1<<20)
+			if tc.contentType != "" {
+				r.Header.Set("Content-Type", tc.contentType)
+			}
+			r.Body = io.NopCloser(tc.body)
+			w := httptest.NewRecorder()
+			vs.handleUploadRequest(w, r)
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			require.Positive(t, vs.uploadPace.windowBytes)
+			require.LessOrEqual(t, vs.uploadPace.windowBytes, tc.most)
+			require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
+		})
+	}
 }

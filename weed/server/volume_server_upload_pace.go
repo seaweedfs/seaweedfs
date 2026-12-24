@@ -160,6 +160,7 @@ func retryAfterSeconds(wait time.Duration) string {
 // uploadBody is an upload's body that remembers how much of it came.
 type uploadBody struct {
 	io.ReadCloser
+	length int64 // the declared length, -1 when unknown
 	read   int64
 	broken bool // a read failed: the client went away, or stopped short
 }
@@ -175,10 +176,10 @@ func (b *uploadBody) Read(p []byte) (int, error) {
 
 // finished is how much of an upload charged charged bytes the server worked
 // off: all of it, or the bytes that came when the body broke off or was not
-// read at all. Counting the charge of an upload that was given up would show a
+// read to its declared length, as with a form too large to parse. Counting the charge of an upload that was given up would show a
 // rate the server does not have, just when it is slow and clients give up.
 func (b *uploadBody) finished(charged int64) int64 {
-	if b.broken || b.read == 0 {
+	if b.broken || b.read == 0 || b.read < b.length {
 		return min(charged, b.read)
 	}
 	return charged
