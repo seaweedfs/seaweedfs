@@ -133,6 +133,13 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	dstBucket, dstObject := s3_constants.GetBucketAndObject(r)
 
+	// As in PutObjectHandler, a partNumber/uploadId pair that did not satisfy
+	// the UploadPartCopy route must not replace the object.
+	if r.URL.Query().Has("partNumber") || r.URL.Query().Has("uploadId") {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidArgument)
+		return
+	}
+
 	// Copy source path.
 	rawCopySource := r.Header.Get("X-Amz-Copy-Source")
 	// Use PathUnescape (not QueryUnescape) because the copy source is a path,

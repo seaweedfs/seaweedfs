@@ -73,6 +73,17 @@ func TestRouting_UnroutedObjectSubresource(t *testing.T) {
 	s3a.bucketConfigCache.Set("bucket", &BucketConfig{Name: "bucket"})
 	router := mux.NewRouter()
 	s3a.registerRouter(router)
+	send := func(method, query, copySource string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://localhost:8333/bucket/key?"+query, strings.NewReader(""))
+		if copySource != "" {
+			req.Header.Set("X-Amz-Copy-Source", copySource)
+		}
+		_, err := v4.NewSigner(credentials.NewStaticCredentials("KEY", "secret", "")).Sign(req, strings.NewReader(""), "s3", "us-east-1", time.Now())
+		require.NoError(t, err)
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		return rr
+	}
 
 	for _, tc := range []struct {
 		method, query, copySource string
@@ -94,14 +105,13 @@ func TestRouting_UnroutedObjectSubresource(t *testing.T) {
 		{method: http.MethodPut, query: "x-id=PutObject&nocache=1"},
 		{method: http.MethodDelete, query: "x-id=DeleteObject"},
 	} {
-		req := httptest.NewRequest(tc.method, "http://localhost:8333/bucket/key?"+tc.query, strings.NewReader(""))
-		if tc.copySource != "" {
-			req.Header.Set("X-Amz-Copy-Source", tc.copySource)
-		}
-		_, err := v4.NewSigner(credentials.NewStaticCredentials("KEY", "secret", "")).Sign(req, strings.NewReader(""), "s3", "us-east-1", time.Now())
-		require.NoError(t, err)
-		rr := httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
+		rr := send(tc.method, tc.query, tc.copySource)
 		assert.Equal(t, tc.refused, rr.Code == http.StatusNotImplemented, "%s ?%s: %d %s", tc.method, tc.query, rr.Code, rr.Body.String())
+	}
+
+	// a part copy without its part number or its upload is not a copy of the object
+	for _, query := range []string{"uploadId=u", "partNumber=1"} {
+		rr := send(http.MethodPut, query, "bucket/other")
+		assert.Equal(t, http.StatusBadRequest, rr.Code, "copy ?%s: %s", query, rr.Body.String())
 	}
 }
