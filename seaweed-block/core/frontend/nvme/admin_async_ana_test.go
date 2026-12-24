@@ -146,15 +146,20 @@ func TestNVMeAER_NoNoticeWhileDisabled(t *testing.T) {
 		t.Fatalf("send SetFeatures: %v", err)
 	}
 	// The answer and the notice are sent in either order.
-	got := map[uint16]bool{}
+	got := map[uint16]uint32{}
 	for range 2 {
 		_ = cli.admin.(*net.TCPConn).SetReadDeadline(time.Now().Add(2 * time.Second))
-		got[recvCapsuleResp(t, cli.adminR).CID] = true
+		resp := recvCapsuleResp(t, cli.adminR)
+		expectStatusSuccess(t, resp.Status, "Set Features with the notice on, and the notice")
+		got[resp.CID] = resp.DW0
 	}
-	if !got[cid] || !got[aerCID] {
-		t.Fatalf("answered %v, want SetFeatures %d and AER %d", got, cid, aerCID)
+	if _, answered := got[cid]; !answered || got[aerCID] != anaNoticeDW0 {
+		t.Fatalf("answered (CID: DW0) %v, want SetFeatures %d and AER %d with DW0 %d", got, cid, aerCID, anaNoticeDW0)
 	}
 }
+
+// anaNoticeDW0 is Notice, ANA Change, ANA log page.
+const anaNoticeDW0 = uint32(0x02) | uint32(0x03)<<8 | uint32(0x0c)<<16
 
 func expectANANotice(t *testing.T, cli *nvmeClient, aerCID uint16) {
 	t.Helper()
@@ -165,9 +170,8 @@ func expectANANotice(t *testing.T, cli *nvmeClient, aerCID uint16) {
 	}
 	expectStatusSuccess(t, resp.Status, "AER ANA Change Notice")
 
-	const wantDW0 = uint32(0x02) | uint32(0x03)<<8 | uint32(0x0c)<<16
-	if resp.DW0 != wantDW0 {
-		t.Fatalf("AER DW0=0x%08x want Notice/ANAChange/ANALogPage 0x%08x", resp.DW0, wantDW0)
+	if resp.DW0 != anaNoticeDW0 {
+		t.Fatalf("AER DW0=0x%08x want Notice/ANAChange/ANALogPage 0x%08x", resp.DW0, anaNoticeDW0)
 	}
 	_ = cli.admin.(*net.TCPConn).SetReadDeadline(time.Time{})
 }
