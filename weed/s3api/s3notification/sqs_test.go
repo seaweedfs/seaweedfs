@@ -156,6 +156,23 @@ func TestSqsReturnsMessagesNotTaken(t *testing.T) {
 	}
 }
 
+func TestSqsFollowsNoRedirectToAnotherHost(t *testing.T) {
+	server := newSqsServer(t)
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, server.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer front.Close()
+	target, _ := server.registry(t).Lookup("q")
+	target.Endpoint = front.URL
+	err := newSqs(target).Send(context.Background(), []*schema_pb.RecordValue{namedRecord("a")})
+	if err == nil || !strings.Contains(err.Error(), "refusing redirect") {
+		t.Fatalf("Send = %v, want the redirect refused", err)
+	}
+	if server.lookups != 0 {
+		t.Fatalf("the redirect reached the other host %d times", server.lookups)
+	}
+}
+
 func TestForwarderDeliversAnSqsTargetOnceItsQueueExists(t *testing.T) {
 	s := newForwarderSetup(t)
 	s.broker.appendRecords("a", "b", "c")

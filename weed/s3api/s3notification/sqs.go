@@ -80,10 +80,7 @@ func (s *sqsDestination) queue(ctx context.Context) (*sqs.SQS, *string, error) {
 		return s.client, s.queueURL, nil
 	}
 	t := s.target
-	config := &aws.Config{Region: aws.String(t.Region), HTTPClient: &http.Client{Timeout: sqsTimeout}}
-	if t.Endpoint != "" {
-		config.Endpoint = aws.String(t.Endpoint)
-	}
+	config := &aws.Config{Region: aws.String(t.Region)}
 	if t.AwsAccessKeyID != "" && t.AwsSecretAccessKey != "" {
 		config.Credentials = credentials.NewStaticCredentials(t.AwsAccessKeyID, t.AwsSecretAccessKey, "")
 	}
@@ -91,7 +88,17 @@ func (s *sqsDestination) queue(ctx context.Context) (*sqs.SQS, *string, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("create aws session: %w", err)
 	}
-	client := sqs.New(sess)
+	// Only the queue's own client: the session reads instance credentials
+	// from the metadata service, which the endpoint's guard refuses.
+	clientConfig := &aws.Config{HTTPClient: &http.Client{Timeout: sqsTimeout}}
+	if t.Endpoint != "" {
+		if err := checkEndpointHost(t.Endpoint); err != nil {
+			return nil, nil, err
+		}
+		clientConfig.Endpoint = aws.String(t.Endpoint)
+		clientConfig.HTTPClient = endpointClient(t.Endpoint, sqsTimeout)
+	}
+	client := sqs.New(sess, clientConfig)
 	out, err := client.GetQueueUrlWithContext(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(t.SqsQueueName)})
 	if err != nil {
 		return nil, nil, fmt.Errorf("find sqs queue %s: %w", t.SqsQueueName, err)
