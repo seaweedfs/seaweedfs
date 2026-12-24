@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -145,6 +146,50 @@ func killStates(ws []killWrite) string {
 	return strings.Join(parts, " ")
 }
 
+// killRound is one kill's evidence, taken under the writer's lock AT THE
+// SIGNAL (not after the reap), and what the read after the restart showed.
+type killRound struct {
+	flushedAcks   int    // this round's writes a flush covered before the signal
+	unflushedAcks int    // this round's answered writes no flush covered at the signal
+	open          string // the command outstanding at the signal: "write" or "flush"
+	openLeft      bool   // its request had wholly left (header and data sent) before the signal
+	errBefore     error  // a command failed before the signal
+	sentAfter     int    // requests that finished leaving after the signal
+	answeredAfter int    // answers that arrived after the signal (answered before the death, or not: ambiguous)
+	sigkill       bool   // the process's exit status says SIGKILL
+	checked       int    // blocks compared after the restart whose last answered write is this round's, unflushed
+}
+
+// killJudge: a failed command before the signal or a death by anything but
+// SIGKILL is a FAILURE of the attempt (err). Otherwise the kill is JUDGED
+// only with fresh flushed and unflushed answers this round, a WRITE whose
+// request wholly left before the signal and was still unanswered at it, no
+// request leaving and no answer arriving after it, and an unflushed block
+// read back; any other attempt is NOT JUDGED (why), never a pass.
+func killJudge(r killRound) (judged bool, why string, err error) {
+	switch {
+	case r.errBefore != nil:
+		return false, "", fmt.Errorf("a guest command failed before the kill: %w", r.errBefore)
+	case !r.sigkill:
+		return false, "", errors.New("the process did not die by SIGKILL")
+	case r.flushedAcks == 0:
+		return false, "no write of this round was flushed and answered before the kill", nil
+	case r.unflushedAcks == 0:
+		return false, "no answered, unflushed write of this round at the kill", nil
+	case r.open != "write":
+		return false, fmt.Sprintf("the command outstanding at the kill was %q, not a write", r.open), nil
+	case !r.openLeft:
+		return false, "the outstanding write had not wholly left before the kill", nil
+	case r.sentAfter > 0:
+		return false, fmt.Sprintf("%d request(s) finished leaving after the kill", r.sentAfter), nil
+	case r.answeredAfter > 0:
+		return false, fmt.Sprintf("%d answer(s) arrived after the kill: the timing is ambiguous", r.answeredAfter), nil
+	case r.checked == 0:
+		return false, "no answered, unflushed block was read back after the restart", nil
+	}
+	return true, "", nil
+}
+
 // killBlock is a block no other write repeats: every 512-byte sector
 // carries the round, the sequence number and the block, so a block made of
 // sectors of two writes equals neither.
@@ -223,6 +268,38 @@ func TestKillCheckRule(t *testing.T) {
 		c.plant(disk)
 		if _, err := killCheck(h, read(disk)); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: got %v; want an error containing %q", c.name, err, c.want)
+		}
+	}
+}
+
+// TestKillJudge is the red control of the kill's evidence: each attempt
+// listed here is NOT JUDGED or failed, never a pass.
+func TestKillJudge(t *testing.T) {
+	good := killRound{flushedAcks: 8, unflushedAcks: 2, open: "write", openLeft: true, sigkill: true, checked: 2}
+	if ok, why, err := killJudge(good); !ok || err != nil {
+		t.Fatalf("a good kill: judged %t (%s, %v)", ok, why, err)
+	}
+	for _, c := range []struct {
+		name string
+		mod  func(r *killRound)
+		fail bool
+	}{
+		{"zero answers (nothing flushed)", func(r *killRound) { r.flushedAcks = 0 }, false},
+		{"zero answers (nothing unflushed)", func(r *killRound) { r.unflushedAcks = 0 }, false},
+		{"a write that failed before it left", func(r *killRound) { r.errBefore = errors.New("send header") }, true},
+		{"a write not wholly sent at the kill", func(r *killRound) { r.openLeft = false }, false},
+		{"only a flush outstanding", func(r *killRound) { r.open = "flush" }, false},
+		{"nothing outstanding", func(r *killRound) { r.open = "" }, false},
+		{"a request sent after the kill", func(r *killRound) { r.sentAfter = 1 }, false},
+		{"an answer after the kill", func(r *killRound) { r.answeredAfter = 1 }, false},
+		{"not killed by SIGKILL", func(r *killRound) { r.sigkill = false }, true},
+		{"no unflushed block read back", func(r *killRound) { r.checked = 0 }, false},
+	} {
+		r := good
+		c.mod(&r)
+		ok, why, err := killJudge(r)
+		if ok || (err != nil) != c.fail || (!c.fail && why == "") {
+			t.Errorf("%s: judged %t, why %q, err %v; want not judged (fail %t)", c.name, ok, why, err, c.fail)
 		}
 	}
 }
