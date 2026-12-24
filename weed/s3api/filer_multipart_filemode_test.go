@@ -147,3 +147,13 @@ func TestCompleteMultipartUploadFileMode(t *testing.T) {
 		})
 	}
 }
+
+func TestMultipartFileModeKeyHiddenFromObjectHeaders(t *testing.T) {
+	w := httptest.NewRecorder()
+	setStoredObjectHeaders(w, &filer_pb.Entry{Extended: map[string][]byte{
+		s3_constants.ExtMultipartFileMode: []byte("660"),
+	}})
+	if got := w.Header().Get(s3_constants.ExtMultipartFileMode); got != "" {
+		t.Errorf("%s answered as a response header: %q", s3_constants.ExtMultipartFileMode, got)
+	}
+}
