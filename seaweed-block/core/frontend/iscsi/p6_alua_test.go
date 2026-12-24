@@ -92,6 +92,26 @@ func TestP6ALUA_NoProviderDoesNotAdvertiseALUA(t *testing.T) {
 	}
 }
 
+// The supported-states byte names the states the target can report: T_SUP 80h,
+// U_SUP 08h, S_SUP 04h, AN_SUP 02h, AO_SUP 01h. O_SUP 40h and LBD_SUP 10h are
+// for states it never reports.
+func TestP6ALUA_ReportTargetPortGroupsSupportedStates(t *testing.T) {
+	rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1"})
+	for _, state := range []iscsi.ALUAState{
+		iscsi.ALUAActiveOptimized, iscsi.ALUAActiveNonOptimized, iscsi.ALUAStandby,
+		iscsi.ALUAUnavailable, iscsi.ALUATransitioning,
+	} {
+		h := iscsi.NewSCSIHandler(iscsi.HandlerConfig{Backend: rec, ALUA: aluaTestProvider(state)})
+		r := h.HandleCommand(context.Background(), reportTPGCDB(64), nil)
+		if r.Status != iscsi.StatusGood {
+			t.Fatalf("%s: REPORT TARGET PORT GROUPS: %v", state, r.AsError())
+		}
+		if got := r.Data[5]; got != 0x8f {
+			t.Errorf("%s: supported states=0x%02x want 0x8f", state, got)
+		}
+	}
+}
+
 func TestP6ALUA_NonActiveStatesRejectDataPath(t *testing.T) {
 	for _, state := range []iscsi.ALUAState{
 		iscsi.ALUAStandby,
