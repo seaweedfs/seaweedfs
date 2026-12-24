@@ -1,10 +1,11 @@
 package util
 
 import (
-	"compress/gzip"
 	"fmt"
 	"io"
 	"sync"
+
+	"github.com/klauspost/compress/gzip"
 )
 
 var (
