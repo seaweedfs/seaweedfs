@@ -60,6 +60,8 @@ type InitiateMultipartUploadResult struct {
 func getRequestScheme(r *http.Request) string {
 	// Check X-Forwarded-Proto header for proxied requests
 	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
+		// Several proxies may each have added theirs, the first is the client's.
+		proto, _, _ = strings.Cut(proto, ",")
 		return proto
 	}
 	// Check if connection is TLS

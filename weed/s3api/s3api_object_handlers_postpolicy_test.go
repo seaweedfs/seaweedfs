@@ -816,20 +816,16 @@ func TestPostPolicyBucketHandlerSuccessLocation(t *testing.T) {
 	s3a, _, _ := newHeaderTestServer(t, "")
 
 	for _, tc := range []struct {
-		name, target, key, status string
-		headers                   map[string]string
-		want                      string
+		name, target, key, status, proto, want string
 	}{
-		{"path style", "http://s3.example.com/b", "dir/a b.txt", "201", nil, "http://s3.example.com/b/dir/a%20b.txt"},
-		{"virtual host", "http://b.s3.example.com/", "dir/a b.txt", "201", nil, "http://b.s3.example.com/dir/a%20b.txt"},
-		{"no status", "http://s3.example.com/b", "dir/a b.txt", "", nil, "http://s3.example.com/b/dir/a%20b.txt"},
-		{"escaped key", "http://s3.example.com/b", "a+b/100%/é", "201", nil, "http://s3.example.com/b/a%2Bb/100%25/%C3%A9"},
-		{"behind a proxy", "http://10.0.0.1:8333/b", "o", "201",
-			map[string]string{"X-Forwarded-Proto": "https", "X-Forwarded-Host": "files.example.com"},
-			"https://files.example.com/b/o"},
-		{"behind two proxies", "http://10.0.0.1:8333/b", "o", "201",
-			map[string]string{"X-Forwarded-Proto": "https, http", "X-Forwarded-Host": "files.example.com:8443, inner"},
-			"https://files.example.com:8443/b/o"},
+		{"path style", "http://s3.example.com/b", "dir/a b.txt", "201", "", "http://s3.example.com/b/dir/a%20b.txt"},
+		{"virtual host", "http://b.s3.example.com/", "dir/a b.txt", "201", "", "http://b.s3.example.com/dir/a%20b.txt"},
+		{"no status", "http://s3.example.com/b", "dir/a b.txt", "", "", "http://s3.example.com/b/dir/a%20b.txt"},
+		{"escaped key", "http://s3.example.com/b", "a+b/100%/é", "201", "", "http://s3.example.com/b/a%2Bb/100%25/%C3%A9"},
+		{"longer path", "http://s3.example.com/b/upload/", "o", "201", "", "http://s3.example.com/b/o"},
+		{"IPv6 address", "http://[2001:db8::10]:8333/b/", "o", "201", "", "http://[2001:db8::10]:8333/b/o"},
+		{"behind a TLS proxy", "http://s3.example.com/b", "o", "201", "https", "https://s3.example.com/b/o"},
+		{"behind two proxies", "http://s3.example.com/b", "o", "201", "https, http", "https://s3.example.com/b/o"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
@@ -844,8 +840,8 @@ func TestPostPolicyBucketHandlerSuccessLocation(t *testing.T) {
 
 			req := httptest.NewRequest(http.MethodPost, tc.target, &buf)
 			req.Header.Set("Content-Type", writer.FormDataContentType())
-			for name, value := range tc.headers {
-				req.Header.Set(name, value)
+			if tc.proto != "" {
+				req.Header.Set("X-Forwarded-Proto", tc.proto)
 			}
 			rec := httptest.NewRecorder()
 			s3a.PostPolicyBucketHandler(rec, mux.SetURLVars(req, map[string]string{"bucket": "b"}))
