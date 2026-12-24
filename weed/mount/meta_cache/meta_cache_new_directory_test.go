@@ -302,16 +302,22 @@ func TestNewDirectoryLeavesTheVersionsOfAnEarlierOne(t *testing.T) {
 		}
 		return &filer_pb.SubscribeMetadataResponse{Directory: string(dir), TsNs: tsNs, EventNotification: change}
 	}
-	for _, name := range []string{"f", "gone"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tt := range []struct {
+		name, file string
+		bounds     []string
+		floorTsNs  int64
+	}{
+		{"a listing floor", "f", nil, 1500},
+		{"a tombstone", "gone", nil, 1500},
+		{"a section floor", "f", []string{"m"}, 1000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
 			defer mc.Shutdown()
 			mc.SetUncacheFn(func(dir util.FullPath) { cached[dir] = false })
-			if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
-				t.Fatal(err)
-			}
-			if err := mc.CompleteDirectoryBuild(ctx, dir, 1500, nil); err != nil {
-				t.Fatal(err)
+			buildSectionedDir(t, mc, dir, tt.floorTsNs, tt.bounds)
+			if tt.bounds != nil {
+				refreshSection(t, mc, 1500)
 			}
 			for _, resp := range []*filer_pb.SubscribeMetadataResponse{
 				event(1550, nil, fileEntry("gone", 1)),
@@ -326,10 +332,10 @@ func TestNewDirectoryLeavesTheVersionsOfAnEarlierOne(t *testing.T) {
 			if !mc.IsDirectoryCached(dir) {
 				t.Fatal("the new directory is not cached")
 			}
-			if err := mc.ApplyMetadataResponse(ctx, event(1400, nil, fileEntry(name, 1)), SubscriberMetadataResponseApplyOptions); err != nil {
+			if err := mc.ApplyMetadataResponse(ctx, event(1400, nil, fileEntry(tt.file, 1)), SubscriberMetadataResponseApplyOptions); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := mc.FindEntry(ctx, dir.Child(name)); err != nil && mc.IsDirectoryCached(dir) {
+			if _, _, err := mc.FindEntry(ctx, dir.Child(tt.file)); err != nil && mc.IsDirectoryCached(dir) {
 				t.Errorf("cached without the file made in it: %v", err)
 			}
 		})
