@@ -1222,6 +1222,19 @@ func TestNotifyBeforeLateAttrReply(t *testing.T) {
 		k.wantAttrNotify("open of the changed entry")
 		pollUntil(k, k.wfs.kernelAttrLifetime()-time.Second)
 	})
+	t.Run("later reply during a notify the kernel had no inode for", func(t *testing.T) {
+		k := start(t)
+		k.store(200, 1001, 0)
+		k.duringNotify = func() {
+			k.advance(time.Second)
+			k.readDirPlus()
+		}
+		k.notifyStatus = fuse.ENOENT
+		k.wfs.refreshKernelAttr(k.inode, kernelAttr{size: 200, mtime: 1001})
+		k.wantAttrNotify("change of the file")
+		k.notifyStatus = fuse.OK
+		pollUntil(k, k.wfs.kernelAttrLifetime()-time.Second)
+	})
 	t.Run("kernel without the inode at first", func(t *testing.T) {
 		k := start(t)
 		k.notifyStatus = fuse.ENOENT

@@ -234,8 +234,9 @@ type kernelAttrRecord struct {
 	reply uint64
 	// mixed: two replies differed. The kernel keeps the one it applies first
 	// and drops one it asked for before that, so it may hold either. Also set
-	// when a notify found the kernel without the inode: a reply on its way
-	// creates it, and no later reply tells which of them the kernel keeps.
+	// when a notify found the kernel without the inode (lateAt with
+	// lateAttrReplies): a reply on its way creates it, and no later reply
+	// tells which of them the kernel keeps.
 	mixed bool
 	// unknown: this mount changed the file since, or a notify for it is on
 	// its way (not with lateAttrReplies). The kernel may hold its attributes
@@ -378,7 +379,7 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	// With no reply it trusts the kernel asks by itself, unless the record of
 	// one it does trust had to be evicted.
 	stale := wfs.kernelAttrTrusted(wfs.kernelAttrsEvictedAt, now)
-	covered := uint64(0)
+	covered, coveredAt := uint64(0), time.Time{}
 	if trusted {
 		// After a change through this mount the kernel drops the replies from
 		// before it by itself: such a record is unknown and not late.
@@ -394,7 +395,7 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 		// unknown would tell it that the reply does not count any more. Of
 		// the replies that carried something else than current only lateAt
 		// counts: one that carries current, during the notify, is no mix.
-		if covered = record.reply; !wfs.lateAttrReplies {
+		if covered, coveredAt = record.reply, record.at; !wfs.lateAttrReplies {
 			record.unknown = stale
 		} else {
 			record.kernelAttr, record.mixed = current, false
@@ -420,7 +421,14 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	if status == fuse.ENOENT {
 		// A recorded reply on its way may still create the inode. Mixed, not
 		// unknown, which a later reply clears: the kernel may keep this one.
-		record.mixed, record.unknown = true, false
+		// With lateAttrReplies that reply is late, and one since is compared
+		// with current.
+		if !wfs.lateAttrReplies {
+			record.mixed = true
+		} else if coveredAt.After(record.lateAt) {
+			record.lateAt = coveredAt
+		}
+		record.unknown = false
 		return
 	}
 	// The kernel trusts no reply from before the notify. A reply recorded
