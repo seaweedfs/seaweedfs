@@ -11,7 +11,7 @@ import (
 
 func TestInProcessListenerServesDialsToItsAddress(t *testing.T) {
 	const address = "127.0.0.1:1"
-	l := NewInProcessListener(address)
+	l := NewInProcessListener(address, nil)
 	var remote string
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		remote = r.RemoteAddr
@@ -48,7 +48,7 @@ func TestDialInProcessWithoutListener(t *testing.T) {
 
 func TestDialInProcessHonorsContext(t *testing.T) {
 	const address = "127.0.0.1:3"
-	l := NewInProcessListener(address)
+	l := NewInProcessListener(address, nil)
 	defer l.Close()
 	accepted := make(chan net.Conn, 1)
 	go func() {
@@ -68,5 +68,39 @@ func TestDialInProcessHonorsContext(t *testing.T) {
 		c.Close()
 		t.Fatal("a cancelled dial delivered a connection")
 	default:
+	}
+}
+
+func TestDialInProcessAsksWhetherTheHostIsAdmitted(t *testing.T) {
+	const address = "127.0.0.1:4"
+	admitted := false
+	var asked string
+	l := NewInProcessListener(address, func(host string) bool {
+		asked = host
+		return admitted
+	})
+	defer l.Close()
+	if _, ok, _ := DialInProcess(context.Background(), address); ok {
+		t.Fatal("dialed in process for a host the listener does not admit")
+	}
+	if asked != "127.0.0.1" {
+		t.Fatalf("asked about %q, want 127.0.0.1", asked)
+	}
+	admitted = true
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			c.Close()
+		}
+	}()
+	c, ok, err := DialInProcess(context.Background(), address)
+	if !ok || err != nil {
+		t.Fatalf("ok=%v err=%v once the host is admitted", ok, err)
+	}
+	c.Close()
+}
+
+func TestInProcessAddrResolvesAHostname(t *testing.T) {
+	if got := inProcessAddr("localhost:8080"); !got.IP.IsLoopback() || got.Port != 8080 {
+		t.Fatalf("inProcessAddr(localhost:8080) = %v", got)
 	}
 }

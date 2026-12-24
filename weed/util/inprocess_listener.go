@@ -5,6 +5,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"time"
 )
 
 // An in-process listener lets a client in the same process reach a server
@@ -14,18 +15,22 @@ var inProcessListeners sync.Map // address -> *inProcessListener
 
 type inProcessListener struct {
 	address string
-	addr    net.Addr
+	addr    *net.TCPAddr
+	admits  func(host string) bool
 	conns   chan net.Conn
 	done    chan struct{}
 	once    sync.Once
 }
 
 // NewInProcessListener returns a listener that serves the dials this process
-// makes to address, until it is closed.
-func NewInProcessListener(address string) net.Listener {
+// makes to address, until it is closed. Its connections report the host a
+// loopback connection to address would come from, and admits, if set, is
+// asked at each dial whether a client from that host may connect this way.
+func NewInProcessListener(address string, admits func(host string) bool) net.Listener {
 	l := &inProcessListener{
 		address: address,
 		addr:    inProcessAddr(address),
+		admits:  admits,
 		conns:   make(chan net.Conn),
 		done:    make(chan struct{}),
 	}
@@ -65,6 +70,9 @@ func DialInProcess(ctx context.Context, address string) (conn net.Conn, ok bool,
 		return nil, true, err
 	}
 	l := v.(*inProcessListener)
+	if l.admits != nil && !l.admits(l.addr.IP.String()) {
+		return nil, false, nil
+	}
 	server, client := net.Pipe()
 	select {
 	case l.conns <- &inProcessConn{Conn: server, addr: l.addr}:
@@ -84,17 +92,23 @@ func DialInProcess(ctx context.Context, address string) (conn net.Conn, ok bool,
 // connection to it would show the same host on both.
 type inProcessConn struct {
 	net.Conn
-	addr net.Addr
+	addr *net.TCPAddr
 }
 
 func (c *inProcessConn) LocalAddr() net.Addr  { return c.addr }
 func (c *inProcessConn) RemoteAddr() net.Addr { return c.addr }
 
-func inProcessAddr(address string) net.Addr {
+func inProcessAddr(address string) *net.TCPAddr {
 	host, port, _ := net.SplitHostPort(address)
 	ip := net.ParseIP(host)
 	if ip == nil {
-		ip = net.IPv4(127, 0, 0, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host); err == nil && len(ips) > 0 {
+			ip = ips[0]
+		} else {
+			ip = net.IPv4(127, 0, 0, 1)
+		}
 	}
 	p, _ := strconv.Atoi(port)
 	return &net.TCPAddr{IP: ip, Port: p}

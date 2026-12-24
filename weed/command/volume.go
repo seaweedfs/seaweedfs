@@ -523,7 +523,7 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 	}
 
 	// starting the cluster http server
-	clusterHttpServer, closeCert := v.startClusterHttpService(volumeMux, listenOnLocalhost)
+	clusterHttpServer, closeCert := v.startClusterHttpService(volumeMux, volumeServer.IsWhiteListed, listenOnLocalhost)
 
 	grace.OnReload(volumeServer.LoadNewVolumes)
 	grace.OnReload(volumeServer.Reload)
@@ -719,7 +719,7 @@ func (v VolumeServerOptions) newHttpDown(stopTimeout, killTimeout time.Duration)
 // for invoking the close func on every shutdown path — both the
 // SIGTERM/grace.OnInterrupt path and the shutdownCtx path used by
 // mini/integration tests.
-func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, listenOnLocalhost bool) (httpdown.Server, func()) {
+func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, isWhiteListed func(host string) bool, listenOnLocalhost bool) (httpdown.Server, func()) {
 	var (
 		certFile, keyFile string
 	)
@@ -764,11 +764,9 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, liste
 		localHttpS := &http.Server{Handler: handler, TLSConfig: httpS.TLSConfig}
 		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(localHttpS, localListener))
 	}
-	// A whitelist checks the client's address, which a connection within the
-	// process does not have.
-	if httpS.TLSConfig == nil && len(v.whiteList) == 0 {
+	if httpS.TLSConfig == nil {
 		inProcessListener := &util.Listener{
-			Listener: util.NewInProcessListener(util.JoinHostPort(*v.ip, *v.port)),
+			Listener: util.NewInProcessListener(util.JoinHostPort(*v.ip, *v.port), isWhiteListed),
 			Timeout:  idleTimeoutSeconds(v.idleConnectionTimeout),
 		}
 		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(&http.Server{Handler: handler}, inProcessListener))
