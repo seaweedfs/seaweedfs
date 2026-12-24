@@ -1,6 +1,7 @@
 package util
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func TestInProcessListenerServesDialsToItsAddress(t *testing.T) {
@@ -38,6 +40,33 @@ func TestInProcessListenerServesDialsToItsAddress(t *testing.T) {
 	l.Close()
 	if _, ok, _ := DialInProcess(context.Background(), address, nil); ok {
 		t.Fatal("a closed listener still took dials")
+	}
+}
+
+func TestInProcessServerClosesIdleConnections(t *testing.T) {
+	const address = "127.0.0.1:6"
+	l := NewInProcessListener(address, nil)
+	server := &http.Server{Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), IdleTimeout: 50 * time.Millisecond}
+	go server.Serve(l)
+	defer server.Close()
+
+	c, ok, err := DialInProcess(context.Background(), address, nil)
+	if !ok || err != nil {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	defer c.Close()
+	if _, err := io.WriteString(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("idle connection read %v, want io.EOF once the server closed it", err)
 	}
 }
 

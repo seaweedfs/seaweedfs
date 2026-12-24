@@ -765,11 +765,9 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, isWhi
 		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(localHttpS, localListener))
 	}
 	if httpS.TLSConfig == nil {
-		inProcessListener := &util.Listener{
-			Listener: util.NewInProcessListener(util.JoinHostPort(*v.ip, *v.port), isWhiteListed),
-			Timeout:  idleTimeoutSeconds(v.idleConnectionTimeout),
-		}
-		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(&http.Server{Handler: handler}, inProcessListener))
+		inProcessListener := util.NewInProcessListener(util.JoinHostPort(*v.ip, *v.port), isWhiteListed)
+		inProcessHttpS := &http.Server{Handler: handler, IdleTimeout: idleTimeoutSeconds(v.idleConnectionTimeout)}
+		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(inProcessHttpS, inProcessListener))
 	}
 	go func() {
 		if e := clusterHttpServers.Wait(); e != nil {
