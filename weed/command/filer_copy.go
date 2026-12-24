@@ -220,13 +220,18 @@ func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- 
 		fileSize = 0
 	}
 
-	fileCopyTaskChan <- FileCopyTask{
-		sourceLocation:     fileOrDir,
-		destinationUrlPath: destPath,
-		fileSize:           fileSize,
-		fileMode:           fi.Mode(),
-		uid:                uid,
-		gid:                gid,
+	// "." and ".." are not names the filer accepts: copy what is in them into destPath.
+	childDestPath := destPath
+	if name := fi.Name(); name != "." && name != ".." {
+		childDestPath = destPath + name + "/"
+		fileCopyTaskChan <- FileCopyTask{
+			sourceLocation:     fileOrDir,
+			destinationUrlPath: destPath,
+			fileSize:           fileSize,
+			fileMode:           fi.Mode(),
+			uid:                uid,
+			gid:                gid,
+		}
 	}
 
 	if mode.IsDir() {
@@ -234,9 +239,20 @@ func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- 
 		if err != nil {
 			reportError(err)
 		}
+		// After a "..", filepath.Join would clean link/.. and skip the symlink the kernel follows.
+		childPrefix := ""
+		if slices.Contains(strings.Split(filepath.ToSlash(fileOrDir), "/"), "..") {
+			childPrefix = fileOrDir
+			if !os.IsPathSeparator(fileOrDir[len(fileOrDir)-1]) {
+				childPrefix += string(filepath.Separator)
+			}
+		}
 		for _, subFileOrDir := range files {
-			cleanedDestDirectory := destPath + fi.Name()
-			genFileCopyTask(filepath.Join(fileOrDir, subFileOrDir.Name()), cleanedDestDirectory+"/", fileCopyTaskChan, reportError)
+			child := filepath.Join(fileOrDir, subFileOrDir.Name())
+			if childPrefix != "" {
+				child = childPrefix + subFileOrDir.Name()
+			}
+			genFileCopyTask(child, childDestPath, fileCopyTaskChan, reportError)
 		}
 	}
 }

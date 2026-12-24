@@ -271,6 +271,7 @@ func (fs *FilerServer) tusCreateHandler(w http.ResponseWriter, r *http.Request, 
 
 	// Handle creation-with-upload extension
 	// TUS requires Content-Length for uploads; reject chunked encoding
+	var bytesWritten int64
 	if r.Header.Get("Content-Type") == "application/offset+octet-stream" {
 		if r.ContentLength < 0 {
 			fs.deleteTusSession(ctx, uploadID)
@@ -279,7 +280,8 @@ func (fs *FilerServer) tusCreateHandler(w http.ResponseWriter, r *http.Request, 
 		}
 		if r.ContentLength > 0 {
 			// Upload data in the creation request
-			bytesWritten, uploadErr := fs.tusWriteData(ctx, r, session, 0, r.Body, r.ContentLength)
+			var uploadErr error
+			bytesWritten, uploadErr = fs.tusWriteData(ctx, r, session, 0, r.Body, r.ContentLength)
 			if uploadErr != nil {
 				// Cleanup session on failure
 				fs.deleteTusSession(ctx, uploadID)
@@ -291,27 +293,28 @@ func (fs *FilerServer) tusCreateHandler(w http.ResponseWriter, r *http.Request, 
 				http.Error(w, "Failed to write data", http.StatusInternalServerError)
 				return
 			}
-
-			// Update offset in response header
-			w.Header().Set("Upload-Offset", strconv.FormatInt(bytesWritten, 10))
-
-			// Check if upload is complete; a partial upload keeps its chunks for
-			// a later concatenation instead of landing at the target path.
-			if bytesWritten == session.Size && !session.isPartial() {
-				// Ensure the pinned session still exists, then refresh its chunks.
-				if err = fs.refreshTusSessionChunks(ctx, session); err != nil {
-					glog.Errorf("Failed to get updated TUS session: %v", err)
-					http.Error(w, "Failed to complete upload", http.StatusInternalServerError)
-					return
-				}
-				if err := fs.completeTusUpload(ctx, session); err != nil {
-					glog.Errorf("Failed to complete TUS upload: %v", err)
-					writeTusCompleteError(w, err)
-					return
-				}
-			}
 		}
-		// ContentLength == 0 is allowed, just proceed to respond
+		w.Header().Set("Upload-Offset", strconv.FormatInt(bytesWritten, 10))
+	}
+
+	// Check if upload is complete, as an empty one is with no PATCH to follow; a
+	// partial upload keeps its chunks for a later concatenation instead of
+	// landing at the target path.
+	if bytesWritten == session.Size && !session.isPartial() {
+		// A failure is answered without a Location, so the session would be lost.
+		// Ensure the pinned session still exists, then refresh its chunks.
+		if err = fs.refreshTusSessionChunks(ctx, session); err != nil {
+			fs.deleteTusSession(ctx, uploadID)
+			glog.Errorf("Failed to get updated TUS session: %v", err)
+			http.Error(w, "Failed to complete upload", http.StatusInternalServerError)
+			return
+		}
+		if err := fs.completeTusUpload(ctx, session); err != nil {
+			fs.deleteTusSession(ctx, uploadID)
+			glog.Errorf("Failed to complete TUS upload: %v", err)
+			writeTusCompleteError(w, err)
+			return
+		}
 	}
 
 	w.Header().Set("Location", uploadLocation)

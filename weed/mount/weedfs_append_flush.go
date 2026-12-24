@@ -502,6 +502,7 @@ func (wfs *WFS) adoptAppendedEntry(fh *FileHandle, path util.FullPath, stored *f
 // a transport error and moves on to the next filer, and a lost reply would
 // place the record twice.
 func (wfs *WFS) appendToEntryOnce(ctx context.Context, request *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+	defer wfs.lookupAnswers.change(util.NewFullPath(request.Directory, request.EntryName))()
 	i := atomic.LoadInt32(&wfs.option.filerIndex)
 	address := wfs.option.FilerAddresses[int(i)%len(wfs.option.FilerAddresses)].ToGrpcAddress()
 	var resp *filer_pb.AppendToEntryResponse

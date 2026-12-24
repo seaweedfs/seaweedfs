@@ -92,9 +92,18 @@ type MetaAggregator struct {
 	peerResumeTsNs map[pb.ServerAddress]int64
 	// newPeerStartTsNs is the newest start of a peer subscription that had no
 	// resume point: the ring holds nothing that peer logged at or before it.
-	newPeerStartTsNs   int64
-	peerWatermarksLock sync.Mutex
-	peerWg             sync.WaitGroup
+	newPeerStartTsNs int64
+	// waitingEvents holds the received events that are not in MetaLogBuffer
+	// yet, because a peer may still deliver an earlier one; see addPeerEvent.
+	waitingEvents waitingPeerEvents
+	// waitingBytes is the size of the data of waitingEvents.
+	waitingBytes int64
+	// waitingReleaseTimer appends the waiting events that waited long enough at
+	// waitingReleaseAt, or is not set when that is 0.
+	waitingReleaseAt    int64
+	waitingReleaseTimer *time.Timer
+	peerWatermarksLock  sync.Mutex
+	peerWg              sync.WaitGroup
 	// peerSubscribeLoop is replaceable so a test can observe the subscribe
 	// start without a live peer.
 	peerSubscribeLoop func(f *Filer, self, peer pb.ServerAddress, startFrom time.Time, stopChan chan struct{})
@@ -359,6 +368,19 @@ func (ma *MetaAggregator) SharesStore(peer pb.ServerAddress) bool {
 	return ma.peerSharesStore[peer]
 }
 
+// followsWriter reports whether the filer that a log file names as its writer is
+// followed and runs on this filer's store. Its gRPC port may be another one now.
+func (ma *MetaAggregator) followsWriter(writer pb.ServerAddress) bool {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	for peer, shares := range ma.peerSharesStore {
+		if shares && peer.Equals(writer) {
+			return true
+		}
+	}
+	return false
+}
+
 // PeerHasCapability reports whether peer is followed and reported capability,
 // which a filer that predates it does not.
 func (ma *MetaAggregator) PeerHasCapability(peer pb.ServerAddress, capability string) bool {
@@ -494,6 +516,9 @@ func (ma *MetaAggregator) dropExpiredRemovedPeersLocked() {
 // and only for tracked peers: a dropped peer's straggler must not recreate
 // its entry and pin the low-watermark, nor revive a forgotten resume point.
 func (ma *MetaAggregator) advancePeerWatermark(peer pb.ServerAddress, tsNs int64) {
+	// This also wakes the readers. It runs whether or not the watermark rises:
+	// time alone ends the wait of an event too.
+	defer ma.appendWaitingEvents()
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	cur, found := ma.peerWatermarks[peer]
@@ -502,7 +527,6 @@ func (ma *MetaAggregator) advancePeerWatermark(peer pb.ServerAddress, tsNs int64
 	}
 	if tsNs > cur {
 		ma.peerWatermarks[peer] = tsNs
-		ma.noteLowWatermarksLocked()
 	}
 	if tsNs > ma.peerResumeTsNs[peer] {
 		ma.peerResumeTsNs[peer] = tsNs
@@ -575,7 +599,18 @@ func (ma *MetaAggregator) PeerLowWatermarkTsNs() int64 {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
 	ma.dropExpiredRemovedPeersLocked()
-	return observeLowWatermark("delivery", lowWatermarkOf(ma.peerWatermarks))
+	return observeLowWatermark("delivery", ma.deliveryLowWatermarkLocked())
+}
+
+// deliveryLowWatermarkLocked is how far MetaLogBuffer is complete: as far as
+// every peer has delivered, but not up to an event that still waits. Caller must
+// hold peerWatermarksLock.
+func (ma *MetaAggregator) deliveryLowWatermarkLocked() int64 {
+	low := lowWatermarkOf(ma.peerWatermarks)
+	if len(ma.waitingEvents) > 0 {
+		low = min(low, ma.waitingEvents[0].tsNs-1)
+	}
+	return low
 }
 
 // observeLowWatermark exports how far a low-watermark trails the clock (-1
@@ -611,7 +646,7 @@ func (ma *MetaAggregator) FlushWatermarkAdvancedChan() <-chan struct{} {
 // noteLowWatermarksLocked recomputes both minima and wakes the readers parked
 // on each one that rose. Caller must hold peerWatermarksLock.
 func (ma *MetaAggregator) noteLowWatermarksLocked() {
-	low, flushLow := lowWatermarkOf(ma.peerWatermarks), lowWatermarkOf(ma.peerFlushWatermarks)
+	low, flushLow := ma.deliveryLowWatermarkLocked(), lowWatermarkOf(ma.peerFlushWatermarks)
 	// Falls are recorded too (a joining peer sits at 0 until it signals), so
 	// the climb back out of one is seen as a rise.
 	if low > ma.lowWatermarkTsNs {
@@ -746,6 +781,11 @@ func (ma *MetaAggregator) Shutdown() {
 			// aggregator instead of outliving it.
 			if ma.MetaLogBuffer != nil {
 				ma.MetaLogBuffer.ShutdownLogBuffer()
+				ma.peerWatermarksLock.Lock()
+				if ma.waitingReleaseTimer != nil {
+					ma.waitingReleaseTimer.Stop()
+				}
+				ma.peerWatermarksLock.Unlock()
 				ma.MetaLogBuffer.WaitForShutdown()
 			}
 			return
@@ -942,13 +982,12 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			event.MutationTsNs = peerTsNs
 		}
 		f.notePeerWrites(event)
-		tsNs, err := ma.MetaLogBuffer.AddDataToBufferAndGetTs([]byte(dir), data, event.TsNs)
+		tsNs, err := ma.addPeerEvent(event, data)
 		if err != nil {
 			glog.Errorf("failed to add data to log buffer for %s: %v", dir, err)
 			return err
 		}
-		notifyRenameTarget(ma.MetaLogBuffer, event)
-		// The event now sits at tsNs in the local stream; offset tracking
+		// The event has its place at tsNs in the local stream; offset tracking
 		// still needs the peer's own position, so it is passed separately.
 		event.TsNs = tsNs
 		if maybeReplicateMetadataChange != nil {

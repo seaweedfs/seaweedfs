@@ -144,6 +144,8 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 					pbEntry.Attributes.FileSize = filer.FileSize(pbEntry)
 				}
 				pbEntry.Chunks = nil
+			} else if req.ChunksAsEtag {
+				filer.ChunksToETag(pbEntry)
 			}
 			resp := &filer_pb.ListEntriesResponse{
 				Entry: pbEntry,

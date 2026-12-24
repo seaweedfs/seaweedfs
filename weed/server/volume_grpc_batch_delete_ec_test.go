@@ -2,23 +2,31 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/peer"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -128,5 +136,115 @@ func TestDeleteHandler_AlreadyDeletedEcNeedleIsNotAWriteFailure(t *testing.T) {
 	}
 	if after := testutil.ToFloat64(stats.VolumeServerFileWriteFailures); after != before {
 		t.Fatalf("VolumeServerFileWriteFailures moved %v -> %v; a delete that found nothing to do is not a write failure", before, after)
+	}
+}
+
+// deleteRecorder is the peer an EC delete goes to: the holder of the needle's
+// shard, and the volume server with a manifest's chunks.
+type deleteRecorder struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	ecDeletes, chunks []string
+}
+
+func (d *deleteRecorder) VolumeEcBlobDelete(_ context.Context, req *volume_server_pb.VolumeEcBlobDeleteRequest) (*volume_server_pb.VolumeEcBlobDeleteResponse, error) {
+	d.ecDeletes = append(d.ecDeletes, types.NeedleId(req.FileKey).String())
+	return &volume_server_pb.VolumeEcBlobDeleteResponse{}, nil
+}
+
+func (d *deleteRecorder) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
+	d.chunks = append(d.chunks, req.FileIds...)
+	return &volume_server_pb.BatchDeleteResponse{}, nil
+}
+
+// An HTTP delete on an EC volume answers as one on a normal volume does.
+func TestDeleteHandlerOnEcVolume(t *testing.T) {
+	const vid = needle.VolumeId(44)
+	const chunkVolume, chunkFid = "849300225", "849300225,01637037d6"
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	recorder := &deleteRecorder{}
+	server := grpc.NewServer()
+	volume_server_pb.RegisterVolumeServerServer(server, recorder)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	port := listener.Addr().(*net.TCPAddr).Port
+	peerAddress := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", port)
+
+	vs := newProxyTestVolumeServer(t, chunkVolume, []*master_pb.Location{{Url: "127.0.0.1:1", GrpcPort: uint32(port)}}, nil)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+
+	dir := t.TempDir()
+	v, err := storage.NewVolume(dir, dir, "", vid, storage.NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	require.NoError(t, err)
+	v.Close()
+	store := storage.NewStore(vs.grpcDialOption, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
+		[]string{dir}, []int32{10}, []util.MinFreeSpace{{}}, "",
+		storage.NeedleMapInMemory, []types.DiskType{types.HardDriveType}, nil, 3, stats.DefaultDiskIOProbeConfig())
+	t.Cleanup(store.Close)
+	vs.store = store
+
+	plain := &needle.Needle{Id: 7, Cookie: 0x1234, Data: []byte("plain needle")}
+	manifest := &needle.Needle{Id: 8, Cookie: 0x5678, Data: []byte(`{"size":1234,"chunks":[{"fid":"` + chunkFid + `","size":1234}]}`)}
+	manifest.SetIsChunkManifest()
+	for _, n := range []*needle.Needle{plain, manifest} {
+		n.Checksum = needle.NewCRC(n.Data)
+		_, err = store.WriteVolumeNeedle(vid, n, false, true)
+		require.NoError(t, err)
+	}
+	require.NoError(t, store.UnmountVolume(vid))
+
+	base := storage.VolumeFileName(dir, "", int(vid))
+	datStat, err := os.Stat(base + ".dat")
+	require.NoError(t, err)
+	ecCtx := erasure_coding.BackgroundECContext()
+	_, err = erasure_coding.WriteEcFiles(base, ecCtx)
+	require.NoError(t, err)
+	require.NoError(t, erasure_coding.WriteSortedFileFromIdx(base, ".ecx"))
+	require.NoError(t, volume_info.SaveVolumeInfo(base+".vif", &volume_server_pb.VolumeInfo{
+		Version:     uint32(needle.GetCurrentVersion()),
+		DatFileSize: datStat.Size(),
+		EcShardConfig: &volume_server_pb.EcShardConfig{
+			DataShards:   erasure_coding.DataShardsCount,
+			ParityShards: erasure_coding.ParityShardsCount,
+			BlockSize:    ecCtx.BlockSize,
+		},
+	}))
+	require.NoError(t, os.Remove(base+".dat"))
+	require.NoError(t, os.Remove(base+".idx"))
+	for shardId := 0; shardId < erasure_coding.TotalShardsCount; shardId++ {
+		require.NoError(t, store.MountEcShards("", vid, erasure_coding.ShardId(shardId), ""))
+	}
+	ecVolume, found := store.FindEcVolume(vid)
+	require.True(t, found)
+	ecVolume.ShardLocationsLock.Lock()
+	for shardId := 0; shardId < erasure_coding.TotalShardsCount; shardId++ {
+		ecVolume.ShardLocations[erasure_coding.ShardId(shardId)] = []pb.ServerAddress{peerAddress}
+	}
+	ecVolume.ShardLocationsRefreshTime = time.Now()
+	ecVolume.ShardLocationsLock.Unlock()
+
+	for _, tc := range []struct {
+		name, fid string
+		code      int
+		body      string
+		ecDeletes int
+		chunks    int
+	}{
+		{"missing needle", "44,0900001234", http.StatusNotFound, `{"size":0}`, 0, 0},
+		{"wrong cookie", "44,0700004321", http.StatusBadRequest, `{"error":"File Random Cookie does not match."}`, 0, 0},
+		{"zero cookie", "44,0700000000", http.StatusBadRequest, `{"error":"File Random Cookie does not match."}`, 0, 0},
+		{"manifest, wrong cookie", "44,0800000000", http.StatusBadRequest, `{"error":"File Random Cookie does not match."}`, 0, 0},
+		{"plain needle", "44,0700001234", http.StatusAccepted, fmt.Sprintf(`{"size":%d}`, plain.Size), 1, 0},
+		{"manifest", "44,0800005678", http.StatusAccepted, `{"size":1234}`, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			vs.DeleteHandler(w, httptest.NewRequest(http.MethodDelete, "/"+tc.fid, nil))
+			require.Equal(t, tc.code, w.Code, w.Body.String())
+			require.JSONEq(t, tc.body, w.Body.String())
+			require.Len(t, recorder.ecDeletes, tc.ecDeletes)
+			require.Len(t, recorder.chunks, tc.chunks)
+		})
 	}
 }

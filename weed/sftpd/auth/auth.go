@@ -3,10 +3,22 @@ package auth
 
 import (
 	"fmt"
+	"net"
 
 	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	"golang.org/x/crypto/ssh"
 )
+
+func clientIP(conn ssh.ConnMetadata) string {
+	if conn == nil || conn.RemoteAddr() == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
+	if err != nil {
+		return conn.RemoteAddr().String()
+	}
+	return host
+}
 
 // Provider defines the interface for authentication providers
 type Provider interface {
@@ -62,6 +74,33 @@ func NewManager(userStore user.Store, enabledAuthMethods []string, trustedUserCA
 	return manager, nil
 }
 
+type principalKey struct{}
+
+func withPrincipal(perms *ssh.Permissions, p user.Principal) *ssh.Permissions {
+	if perms == nil {
+		perms = &ssh.Permissions{}
+	}
+	if perms.Extensions == nil {
+		perms.Extensions = map[string]string{}
+	}
+	perms.Extensions["username"] = p.Name()
+	if perms.ExtraData == nil {
+		perms.ExtraData = map[any]any{}
+	}
+	perms.ExtraData[principalKey{}] = p
+	return perms
+}
+
+// PrincipalFromPermissions extracts the authenticated Principal stored in
+// SSH connection permissions, or nil if absent.
+func PrincipalFromPermissions(perms *ssh.Permissions) user.Principal {
+	if perms == nil || perms.ExtraData == nil {
+		return nil
+	}
+	p, _ := perms.ExtraData[principalKey{}].(user.Principal)
+	return p
+}
+
 // GetSSHServerConfig returns an SSH server config with the appropriate authentication methods
 func (m *Manager) GetSSHServerConfig() *ssh.ServerConfig {
 	config := &ssh.ServerConfig{}
@@ -82,9 +121,4 @@ func (m *Manager) GetSSHServerConfig() *ssh.ServerConfig {
 	}
 
 	return config
-}
-
-// GetUser retrieves a user from the user store
-func (m *Manager) GetUser(username string) (*user.User, error) {
-	return m.userStore.GetUser(username)
 }

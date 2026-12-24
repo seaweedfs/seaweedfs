@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -89,6 +91,31 @@ func ETagChunks(chunks []*filer_pb.FileChunk) (etag string) {
 	}
 	finalETag := fmt.Sprintf("%x-%d", util.Md5(bytes.Join(md5Digests, nil)), len(chunks))
 	return finalETag
+}
+
+// ChunksToETag leaves out the chunks of a listed file for a reader that takes
+// only its size and ETag from them. The size goes to the attributes and, if the
+// file stores no ETag or MD5, the ETag of the chunks to where S3 stores one.
+// Chunks tell more of a directory, where they mark a prefix object, and of a
+// file with a remote entry, so both keep them.
+func ChunksToETag(entry *filer_pb.Entry) {
+	if len(entry.Chunks) == 0 || entry.IsDirectory || entry.RemoteEntry != nil || entry.Attributes == nil {
+		return
+	}
+	if len(entry.Extended[s3_constants.ExtETagKey]) == 0 && len(entry.Attributes.Md5) == 0 {
+		etag := ETagChunks(entry.Chunks)
+		if etag == "" {
+			// an empty stored ETag reads as none, so only the chunks can tell it
+			return
+		}
+		// the store's entry may share the map
+		extended := make(map[string][]byte, len(entry.Extended)+1)
+		maps.Copy(extended, entry.Extended)
+		extended[s3_constants.ExtETagKey] = []byte(etag)
+		entry.Extended = extended
+	}
+	entry.Attributes.FileSize = FileSize(entry)
+	entry.Chunks = nil
 }
 
 // CompactFileChunks splits chunks into those still visible and those fully

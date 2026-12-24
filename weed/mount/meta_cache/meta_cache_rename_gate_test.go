@@ -295,3 +295,51 @@ func TestBufferedRemovalRefusedAsItAppliesInvalidatesNothing(t *testing.T) {
 		}
 	}
 }
+
+// A rename's second response takes the source away again, by its name alone, at
+// a later position than the first. The cache still knows where the file went. A
+// removal that says which file it took is recorded as it is.
+func TestSecondRemovalKeepsWhereTheFileWent(t *testing.T) {
+	file := func(name string, inode uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Inode: inode, Crtime: 1, FileMode: 0100644}}
+	}
+	for _, tc := range []struct {
+		name      string
+		moved     *filer_pb.Entry
+		removed   *filer_pb.Entry
+		tsNs      int64
+		renamedTo util.FullPath
+		inode     uint64
+	}{
+		{name: "by name, at the same position", removed: &filer_pb.Entry{Name: "a"}, tsNs: 200, renamedTo: "/dst/b", inode: 77},
+		{name: "by name, later", removed: &filer_pb.Entry{Name: "a"}, tsNs: 300, renamedTo: "/dst/b", inode: 77},
+		{name: "another file", removed: file("a", 88), tsNs: 300, inode: 88},
+		{name: "a hard link", removed: &filer_pb.Entry{Name: "a", HardLinkId: []byte("link")}, tsNs: 300},
+		{name: "a hard link moved, by name later", moved: &filer_pb.Entry{Name: "b", HardLinkId: []byte("link"), Attributes: &filer_pb.FuseAttributes{Inode: 77, Crtime: 1, FileMode: 0100644}}, removed: &filer_pb.Entry{Name: "a"}, tsNs: 300, renamedTo: "/dst/b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/src": true, "/dst": true})
+			defer mc.Shutdown()
+			ctx := context.Background()
+			moved := tc.moved
+			if moved == nil {
+				moved = file("b", 77)
+			}
+			for _, event := range []*filer_pb.SubscribeMetadataResponse{
+				{Directory: "/src", TsNs: 100, EventNotification: &filer_pb.EventNotification{NewEntry: file("a", 77)}},
+				{Directory: "/src", TsNs: 200, EventNotification: &filer_pb.EventNotification{
+					OldEntry: &filer_pb.Entry{Name: "a"}, NewEntry: moved, NewParentPath: "/dst",
+				}},
+				{Directory: "/src", TsNs: tc.tsNs, EventNotification: &filer_pb.EventNotification{OldEntry: tc.removed}},
+			} {
+				if err := mc.ApplyMetadataResponse(ctx, event, LocalMetadataResponseApplyOptions); err != nil {
+					t.Fatalf("apply the event at %d: %v", event.TsNs, err)
+				}
+			}
+			removal, removed := mc.RemovedSince(ctx, "/src/a", tc.tsNs)
+			if !removed || removal.RenamedTo != tc.renamedTo || removal.FileInode() != tc.inode {
+				t.Errorf("removal at /src/a = %+v, %v, want inode %d renamed to %q", removal, removed, tc.inode, tc.renamedTo)
+			}
+		})
+	}
+}

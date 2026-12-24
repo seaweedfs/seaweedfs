@@ -154,7 +154,11 @@ pub struct Cli {
     #[arg(long = "fileSizeLimitMB", default_value_t = 256)]
     pub file_size_limit_mb: u32,
 
-    /// Limit total concurrent upload size in MB, 0 means unlimited.
+    /// Limit total concurrent upload size in MB, 0 means unlimited; with a
+    /// limit, client uploads are also refused with 503 and Retry-After while
+    /// the uploads held would take longer than 10s to finish at the measured
+    /// rate, and client writes for a volume while a replica of it has stopped
+    /// answering.
     #[arg(long = "concurrentUploadLimitMB", default_value_t = 0)]
     pub concurrent_upload_limit_mb: u32,
 
@@ -217,7 +221,6 @@ pub struct Cli {
     /// of its limit, and admit them again 10 points lower; 0 disables.
     #[arg(long = "memoryRefusePercent", default_value_t = 0)]
     pub memory_refuse_percent: i32,
-
     /// Inflight download data wait timeout of volume servers.
     /// Go `time.Duration` syntax: `300ms`, `1.5h`, `2h45m`; a bare number other than `0` is rejected.
     #[arg(

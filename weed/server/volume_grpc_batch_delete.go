@@ -136,7 +136,8 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 				)
 			}
 		} else {
-			size, err := vs.store.DeleteEcShardNeedle(ecVolume, n, n.Cookie)
+			// the cookie, unless skipped, was checked above
+			size, err := vs.store.DeleteEcShardNeedle(ecVolume, n, nil)
 			if errors.Is(err, storage.ErrorDeleted) {
 				// Already gone, which is what the caller asked for. The
 				// non-EC branch above reports that as StatusNotModified.

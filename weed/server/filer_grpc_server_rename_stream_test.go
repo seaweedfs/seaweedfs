@@ -2,7 +2,9 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -145,6 +147,105 @@ func TestStreamRenameResponsesStampAboveEarlierEvents(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// positionCheckedStream compares each response, as it is sent, with the last
+// log position handed out while the rename was under way.
+type positionCheckedStream struct {
+	renameTestStream
+	t       *testing.T
+	claimed *int64
+}
+
+func (s *positionCheckedStream) Send(resp *filer_pb.StreamRenameEntryResponse) error {
+	if *s.claimed == 0 || resp.TsNs <= *s.claimed {
+		s.t.Errorf("response (%s -> %s) at %d, not above %d, claimed before its write showed",
+			resp.EventNotification.GetOldEntry().GetName(), resp.EventNotification.GetNewEntry().GetName(), resp.TsNs, *s.claimed)
+	}
+	return s.renameTestStream.Send(resp)
+}
+
+// The log goes on while a rename writes and commits. A listing through another
+// filer claims a position past the stamps the rename drew for its entries and
+// does not have it: its client must not take the responses for the older change.
+func TestStreamRenameResponsesStampAboveClaimsDuringTheRename(t *testing.T) {
+	for _, oldName := range []string{"file", "dir"} {
+		for _, committed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, responses held for a commit %v", oldName, committed), func(t *testing.T) {
+				store := newTxnRenameStore()
+				store.entries["/ckpt/file"] = newFileEntry("/ckpt/file", 101)
+				store.entries["/ckpt/dir"] = newDirectoryEntry("/ckpt/dir", 102)
+				store.entries["/ckpt/dir/x"] = newFileEntry("/ckpt/dir/x", 103)
+				server := &FilerServer{entryLockTable: util.NewLockTable[util.FullPath]()}
+				var claimed int64
+				claim := func() { claimed = server.filer.LogFenceTsNs() }
+				if committed {
+					server.filer = newRenameTestFiler(t, store)
+					store.refuse = func(int) error { claim(); return nil }
+				} else {
+					server.filer = newRenameTestFiler(t, store.renameTestStore)
+					store.afterOp = func(string, util.FullPath) { claim() }
+				}
+				stream := &positionCheckedStream{t: t, claimed: &claimed}
+				if err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+					OldDirectory: "/ckpt", OldName: oldName, NewDirectory: "/ckpt", NewName: "new",
+				}, stream); err != nil {
+					t.Fatalf("StreamRenameEntry: %v", err)
+				}
+				if want := map[string]int{"file": 2, "dir": 4}[oldName]; len(stream.sent) != want {
+					t.Fatalf("%d responses, want %d", len(stream.sent), want)
+				}
+			})
+		}
+	}
+}
+
+// kvGetHookStore runs afterKvGet after each KvGet.
+type kvGetHookStore struct {
+	*renameTestStore
+	afterKvGet func()
+}
+
+func (s *kvGetHookStore) KvGet(ctx context.Context, key []byte) ([]byte, error) {
+	value, err := s.renameTestStore.KvGet(ctx, key)
+	s.afterKvGet()
+	return value, err
+}
+
+// A rename over a hard link reads the file's record, to keep the chunks its
+// other names read, after it writes the destination. A write that lands
+// meanwhile is newer than the move, and its client must not take the move's
+// response for the later change.
+func TestStreamRenameResponseStampsBeforeTheTargetsChunks(t *testing.T) {
+	store := newRenameTestStore()
+	store.entries["/dir"] = newDirectoryEntry("/dir", 100)
+	hardLinkedTarget(t, store, 2)
+	store.entries["/dir/src.txt"] = fileEntryWithChunk("/dir/src.txt", 202, writtenChunk)
+	server := &FilerServer{entryLockTable: util.NewLockTable[util.FullPath]()}
+	var inserted atomic.Bool
+	var writtenTsNs atomic.Int64
+	store.afterOp = func(op string, p util.FullPath) {
+		if op == "insert" && p == "/dir/dst.txt" {
+			inserted.Store(true)
+		}
+	}
+	server.filer = newRenameTestFiler(t, &kvGetHookStore{renameTestStore: store, afterKvGet: func() {
+		if inserted.Load() && writtenTsNs.Load() == 0 {
+			writtenTsNs.Store(server.filer.LogFenceTsNs())
+		}
+	}})
+	stream := &renameTestStream{}
+	if err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+		OldDirectory: "/dir", OldName: "src.txt", NewDirectory: "/dir", NewName: "dst.txt",
+	}, stream); err != nil {
+		t.Fatalf("StreamRenameEntry: %v", err)
+	}
+	if writtenTsNs.Load() == 0 {
+		t.Fatal("the file's record was not read after the destination was written")
+	}
+	if len(stream.sent) == 0 || stream.sent[0].TsNs >= writtenTsNs.Load() {
+		t.Fatalf("responses %v, want the move below %d", stream.sent, writtenTsNs.Load())
 	}
 }
 

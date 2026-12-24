@@ -59,6 +59,7 @@ import (
 //	wfs, entryLock, remoteInstallMu, pageWrites, givenUp, attrChanges, mirrorFile
 //	                            rebuilt: process-local; the counters only compare against themselves.
 //	openedToWrite               rebuilt: as if opened now, when a flush does not follow a rename.
+//	takenOver                   rebuilt: set on import.
 
 // handoverBlocker returns why fh cannot cross, or "". The caller holds fh's
 // lock.
@@ -329,8 +330,10 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	fh := newFileHandle(wfs, FileHandleId(rec.Fh), rec.Inode, nil)
 	fh.counter = rec.Counter
 	fh.fhs = make(map[FileHandleId]bool, len(rec.Opens))
+	fh.takenOver = make(map[FileHandleId]bool, len(rec.Opens))
 	for _, o := range rec.Opens {
 		fh.fhs[FileHandleId(o.Fh)] = o.Append
+		fh.takenOver[FileHandleId(o.Fh)] = true
 	}
 	fh.savedDir, fh.savedName = rec.SavedDir, rec.SavedName
 	fh.isDeleted, fh.deleteEpoch = rec.IsDeleted, rec.DeleteEpoch

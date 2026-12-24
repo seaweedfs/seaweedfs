@@ -98,7 +98,7 @@ func (s *SFTPService) handleExec(ctx context.Context, channel ssh.Channel, fs *S
 	if err := fs.execCommand(ctx, channel, command); err != nil {
 		status = 1
 		fmt.Fprintf(channel.Stderr(), "%v\n", err)
-		glog.V(1).Infof("sftp exec %q for %s: %v", command, fs.user.Username, err)
+		glog.V(1).Infof("sftp exec %q for %s: %v", command, fs.principalName(), err)
 	}
 	if _, err := channel.SendRequest("exit-status", false, ssh.Marshal(exitStatus{Status: status})); err != nil {
 		glog.V(1).Infof("sftp exec exit-status: %v", err)
@@ -183,7 +183,7 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	if fs.downloads == nil {
 		return "", errors.New("downloads are not set up")
 	}
-	release, err := fs.downloads.hashTurn(ctx, fs.user.Username)
+	release, err := fs.downloads.hashTurn(ctx, fs.principalName())
 	if err != nil {
 		return "", err
 	}

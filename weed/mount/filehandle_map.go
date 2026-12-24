@@ -100,14 +100,16 @@ func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *fil
 // file, comes back as from AcquireFileHandle; the caller installs the create
 // under its lock.
 func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, deferred, appendMode bool) (*FileHandle, FileHandleId, bool, bool) {
-	return i.acquireFileHandle(wfs, inode, entry, 0, 0, appendMode, nil, func(fh *FileHandle) {
+	return i.acquireFileHandle(wfs, inode, entry, 0, 0, appendMode, nil, func(fh *FileHandle) bool {
 		fh.installCreated(entry, deferred)
+		return true
 	})
 }
 
 // acquireFileHandle runs prepare, if given, on a new handle before the handle
-// is in the map.
-func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, versionTsNs int64, signature int32, appendMode bool, observed *FileHandle, prepare func(fh *FileHandle)) (*FileHandle, FileHandleId, bool, bool) {
+// is in the map. Where prepare returns false the handle is not used, and the
+// caller goes again as for a draining one.
+func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, versionTsNs int64, signature int32, appendMode bool, observed *FileHandle, prepare func(fh *FileHandle) bool) (*FileHandle, FileHandleId, bool, bool) {
 	// Bind before publishing the handle or queuing any async close. Capture
 	// under the inode-table lock, but release it before taking the fhMap lock.
 	var writebackError *atomic.Bool
@@ -134,8 +136,8 @@ func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *fil
 		fh.fhs[fh.fh] = appendMode
 		fh.entryVersionTsNs.Store(versionTsNs)
 		fh.entryVersionSignature.Store(signature)
-		if prepare != nil {
-			prepare(fh)
+		if prepare != nil && !prepare(fh) {
+			return nil, 0, false, true
 		}
 		i.inode2fh[inode] = fh
 		i.fh2inode[fh.fh] = inode
