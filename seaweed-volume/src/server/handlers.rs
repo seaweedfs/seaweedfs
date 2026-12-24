@@ -1711,7 +1711,8 @@ async fn read_and_respond(
             return head_from_meta_response(&info, response_headers);
         }
         ReadStrategy::RangeFromSource(info) => {
-            return match range.as_deref() {
+            let total = info.data_size as i64;
+            return match range.as_deref().filter(|r| !ignores_range(r, total)) {
                 Some(range) => {
                     range_from_source_response(
                         &state,
@@ -1722,7 +1723,7 @@ async fn read_and_respond(
                     )
                     .await
                 }
-                // If-Range dropped the range; serve the whole content.
+                // The range is dropped or ignored; serve the whole content.
                 None => stream_response(&state, info, response_headers, track_download),
             };
         }
@@ -2680,7 +2681,7 @@ fn buffered_response(
         return (StatusCode::OK, response_headers).into_response();
     }
 
-    if let Some(range) = range {
+    if let Some(range) = range.filter(|r| !ignores_range(r, data.len() as i64)) {
         return handle_range_request(
             range,
             &data,
@@ -2791,6 +2792,13 @@ fn sum_ranges_size(ranges: &[HttpRange]) -> i64 {
     })
 }
 
+/// Whether the whole content answers this Range, as in Go's ProcessRangeRequest:
+/// it names no range, or ranges with more bytes in total than the content.
+fn ignores_range(range_str: &str, total: i64) -> bool {
+    parse_range_header(range_str, total)
+        .is_ok_and(|ranges| ranges.is_empty() || sum_ranges_size(&ranges) > total)
+}
+
 fn range_content_range(r: HttpRange, total: i64) -> String {
     format!("bytes {}-{}/{}", r.start, r.start + r.length - 1, total)
 }
@@ -2825,7 +2833,8 @@ fn handle_range_request(
 }
 
 /// Range reply over an object of `total` bytes; `read` appends `[start, end)`
-/// of it and is called only for the ranges actually served.
+/// of it and is called only for the ranges actually served. The caller serves
+/// a Range that `ignores_range` itself.
 fn handle_range_request_with(
     range_str: &str,
     total: i64,
@@ -2845,15 +2854,6 @@ fn handle_range_request_with(
             return range_error_response(headers, msg);
         }
     };
-
-    // Go's ProcessRangeRequest returns nil (empty body) for empty or oversized ranges
-    if ranges.is_empty() {
-        return (StatusCode::OK, headers).into_response();
-    }
-
-    if sum_ranges_size(&ranges) > total {
-        return (StatusCode::OK, headers).into_response();
-    }
 
     if ranges.len() == 1 {
         let r = ranges[0];
@@ -2934,14 +2934,6 @@ fn handle_range_request_from_source(
             return range_error_response(headers, msg);
         }
     };
-
-    if ranges.is_empty() {
-        return (StatusCode::OK, headers).into_response();
-    }
-
-    if sum_ranges_size(&ranges) > total {
-        return (StatusCode::OK, headers).into_response();
-    }
 
     let block_crcs = if ranges.iter().any(|r| r.start != 0 || r.length != total) {
         match info.verify_checksum(chunk_size) {
@@ -5544,11 +5536,10 @@ async fn try_expand_chunk_manifest(
         if exceeds_expansion_limit(sum as u64) {
             return Some(manifest_too_large());
         }
-    } else if let Some(range) = get_range {
+    } else if let Some(range) = get_range.filter(|r| !ignores_range(r, sum)) {
         let parsed = parse_range_header(range, sum);
         let fetch = match &parsed {
             Err(_) => false,
-            Ok(ranges) if ranges.is_empty() || sum_ranges_size(ranges) > sum => false,
             Ok(ranges) => {
                 let covered = sum_ranges_size(ranges);
                 if covered > 0 && exceeds_expansion_limit(covered as u64) {
@@ -10529,7 +10520,7 @@ pub(crate) mod tests {
 
     /// Range is read as Go reads it: a byte its parseRange cannot parse is a
     /// 416, Unicode whitespace around a range is trimmed, an empty value is no
-    /// range, and HEAD ignores it.
+    /// range, nor are ranges with more bytes than the content, and HEAD ignores it.
     #[tokio::test]
     async fn test_get_range_header_is_read_as_go_reads_it() {
         const PLAIN: u64 = 0x6e7a_0501;
@@ -10562,9 +10553,13 @@ pub(crate) mod tests {
                 );
             }
 
-            let (status, _, body) = send_read(&state, Method::GET, path, Some(b"")).await;
-            assert_eq!(status, StatusCode::OK, "{path}");
-            assert_eq!(body, data, "{path}");
+            for range in ["", "bytes=", "bytes=0-,0-", "bytes=0-9,-10"] {
+                let (status, headers, body) =
+                    send_read(&state, Method::GET, path, Some(range.as_bytes())).await;
+                assert_eq!(status, StatusCode::OK, "{path} {range:?}");
+                assert_eq!(body, data, "{path} {range:?}");
+                assert_eq!(headers[header::CONTENT_LENGTH], data.len().to_string());
+            }
         }
     }
 
@@ -10689,6 +10684,10 @@ pub(crate) mod tests {
         let body = String::from_utf8(body).unwrap();
         assert!(body.contains("Content-Range: bytes 0-1/16\r\n\r\n01"));
         assert!(body.contains("Content-Range: bytes 14-15/16\r\n\r\nef"));
+
+        let (status, _, body) = send_read(&state, Method::GET, &path, Some(b"bytes=0-8,-8")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, data);
 
         let (status, headers, _) = send_read(&state, Method::GET, &path, Some(b"bytes=16-")).await;
         assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);

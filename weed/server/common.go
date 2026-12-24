@@ -365,7 +365,29 @@ func ProcessRangeRequest(r *http.Request, w http.ResponseWriter, totalSize int64
 		writePool.Put(bufferedWriter)
 	}()
 
-	if rangeReq == "" {
+	//mostly copy from src/pkg/net/http/fs.go
+	var ranges []httpRange
+	var err error
+	if rangeReq != "" {
+		ranges, err = parseRange(rangeReq, totalSize)
+		if err != nil {
+			glog.Errorf("ProcessRangeRequest headers: %+v err: %v", w.Header(), err)
+			if err == errNoOverlap {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+			}
+			http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
+			return fmt.Errorf("ProcessRangeRequest header: %w", err)
+		}
+		if sumRangesSize(ranges) > totalSize {
+			// The total number of bytes in all the ranges
+			// is larger than the size of the file by
+			// itself, so this is probably an attack, or a
+			// dumb client.  Ignore the range request.
+			ranges = nil
+		}
+	}
+
+	if len(ranges) == 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(totalSize, 10))
 		writeFn, err := prepareWriteFn(0, totalSize)
 		if err != nil {
@@ -389,26 +411,6 @@ func ProcessRangeRequest(r *http.Request, w http.ResponseWriter, totalSize int64
 	}
 
 	//the rest is dealing with partial content request
-	//mostly copy from src/pkg/net/http/fs.go
-	ranges, err := parseRange(rangeReq, totalSize)
-	if err != nil {
-		glog.Errorf("ProcessRangeRequest headers: %+v err: %v", w.Header(), err)
-		if err == errNoOverlap {
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-		}
-		http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
-		return fmt.Errorf("ProcessRangeRequest header: %w", err)
-	}
-	if sumRangesSize(ranges) > totalSize {
-		// The total number of bytes in all the ranges
-		// is larger than the size of the file by
-		// itself, so this is probably an attack, or a
-		// dumb client.  Ignore the range request.
-		return nil
-	}
-	if len(ranges) == 0 {
-		return nil
-	}
 	if len(ranges) == 1 {
 		// RFC 2616, Section 14.16:
 		// "When an HTTP message includes the content of a single
