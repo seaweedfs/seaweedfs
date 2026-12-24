@@ -119,6 +119,9 @@ func (n NoncurrentVersionExpiration) Set() bool { return n.set }
 // Set reports whether the AbortIncompleteMultipartUpload element was present.
 func (a AbortIncompleteMultipartUpload) Set() bool { return a.set }
 
+// Val reports whether ExpiredObjectDeleteMarker is true.
+func (b ExpireDeleteMarker) Val() bool { return b.val }
+
 // MarshalXML encodes Prefix field into an XML form.
 func (p Prefix) MarshalXML(e *xml.Encoder, startElement xml.StartElement) error {
 	if !p.set {
