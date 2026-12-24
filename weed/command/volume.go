@@ -102,6 +102,10 @@ type VolumeServerOptions struct {
 	// ctx is cancelled. Used by integration tests and by weed mini; nil for
 	// standalone weed volume.
 	shutdownCtx context.Context
+	// gracefulStopTimeout caps each wait of a shutdown: for the open http
+	// requests, for closing their connections, and for gRPC. 0 keeps the
+	// defaults (30s and 1m, 5m on a separate public port, no cap on gRPC).
+	gracefulStopTimeout time.Duration
 }
 
 func (v *VolumeServerOptions) setDiskIOProbeDefaults() {
@@ -519,7 +523,7 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 	}
 
 	// starting the cluster http server
-	clusterHttpServer, closeCert := v.startClusterHttpService(volumeMux, listenOnLocalhost)
+	clusterHttpServer, closeCert := v.startClusterHttpService(volumeMux, volumeServer.IsWhiteListed, listenOnLocalhost)
 
 	grace.OnReload(volumeServer.LoadNewVolumes)
 	grace.OnReload(volumeServer.Reload)
@@ -535,7 +539,7 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 			time.Sleep(time.Duration(*v.preStopSeconds) * time.Second)
 		}
 
-		shutdown(publicHttpDown, clusterHttpServer, grpcS, volumeServer)
+		shutdown(publicHttpDown, clusterHttpServer, grpcS, volumeServer, v.gracefulStopTimeout)
 		if closeCert != nil {
 			closeCert()
 		}
@@ -546,7 +550,7 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 		select {
 		case <-stopChan:
 		case <-v.shutdownCtx.Done():
-			shutdown(publicHttpDown, clusterHttpServer, grpcS, volumeServer)
+			shutdown(publicHttpDown, clusterHttpServer, grpcS, volumeServer, v.gracefulStopTimeout)
 			if closeCert != nil {
 				closeCert()
 			}
@@ -589,7 +593,7 @@ func parseVolumeTags(tagsArg string, folderCount int) [][]string {
 	return folderTags
 }
 
-func shutdown(publicHttpDown httpdown.Server, clusterHttpServer httpdown.Server, grpcS *grpc.Server, volumeServer *weed_server.VolumeServer) {
+func shutdown(publicHttpDown httpdown.Server, clusterHttpServer httpdown.Server, grpcS *grpc.Server, volumeServer *weed_server.VolumeServer, grpcTimeout time.Duration) {
 
 	// firstly, stop the public http service to prevent from receiving new user request
 	if nil != publicHttpDown {
@@ -605,8 +609,12 @@ func shutdown(publicHttpDown httpdown.Server, clusterHttpServer httpdown.Server,
 	}
 
 	glog.V(0).Infof("graceful stop gRPC ...")
-	pb.StopHealthWatches(grpcS)
-	grpcS.GracefulStop()
+	if grpcTimeout > 0 {
+		gracefulStopGrpc(grpcS, grpcTimeout)
+	} else {
+		pb.StopHealthWatches(grpcS)
+		grpcS.GracefulStop()
+	}
 
 	volumeServer.Shutdown()
 
@@ -684,7 +692,7 @@ func (v VolumeServerOptions) startPublicHttpService(handler http.Handler, listen
 		glog.Fatalf("Volume server listener error:%v", e)
 	}
 
-	pubHttp := httpdown.HTTP{StopTimeout: 5 * time.Minute, KillTimeout: 5 * time.Minute}
+	pubHttp := v.newHttpDown(5*time.Minute, 5*time.Minute)
 	publicHttpDown := multiHttpdownServer{pubHttp.Serve(&http.Server{Handler: handler}, publicListener)}
 	if publicLocalListener != nil {
 		publicHttpDown = append(publicHttpDown, pubHttp.Serve(&http.Server{Handler: handler}, publicLocalListener))
@@ -698,13 +706,20 @@ func (v VolumeServerOptions) startPublicHttpService(handler http.Handler, listen
 	return publicHttpDown
 }
 
+func (v VolumeServerOptions) newHttpDown(stopTimeout, killTimeout time.Duration) httpdown.HTTP {
+	if v.gracefulStopTimeout > 0 {
+		stopTimeout, killTimeout = v.gracefulStopTimeout, v.gracefulStopTimeout
+	}
+	return httpdown.HTTP{StopTimeout: stopTimeout, KillTimeout: killTimeout}
+}
+
 // startClusterHttpService starts the volume cluster HTTP server and
 // returns it along with a close func for the cert reloader's refresh
 // goroutine (nil when HTTPS is disabled). The caller is responsible
 // for invoking the close func on every shutdown path — both the
 // SIGTERM/grace.OnInterrupt path and the shutdownCtx path used by
 // mini/integration tests.
-func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, listenOnLocalhost bool) (httpdown.Server, func()) {
+func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, isWhiteListed func(host string) bool, listenOnLocalhost bool) (httpdown.Server, func()) {
 	var (
 		certFile, keyFile string
 	)
@@ -720,10 +735,7 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, liste
 		glog.Fatalf("Volume server listener error:%v", e)
 	}
 
-	httpDown := httpdown.HTTP{
-		KillTimeout: time.Minute,
-		StopTimeout: 30 * time.Second,
-	}
+	httpDown := v.newHttpDown(30*time.Second, time.Minute)
 	httpS := &http.Server{Handler: handler}
 
 	if viper.GetString("https.volume.ca") != "" {
@@ -751,6 +763,11 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, liste
 	if localListener != nil {
 		localHttpS := &http.Server{Handler: handler, TLSConfig: httpS.TLSConfig}
 		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(localHttpS, localListener))
+	}
+	if httpS.TLSConfig == nil {
+		inProcessListener := util.NewInProcessListener(util.JoinHostPort(*v.ip, *v.port), idleTimeoutSeconds(v.idleConnectionTimeout), isWhiteListed)
+		inProcessHttpS := &http.Server{Handler: util.PauseIdleTimeoutWhileHandling(handler), ConnContext: util.ConnContext}
+		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(inProcessHttpS, inProcessListener))
 	}
 	go func() {
 		if e := clusterHttpServers.Wait(); e != nil {

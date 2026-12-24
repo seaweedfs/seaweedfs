@@ -489,7 +489,7 @@ func (s *s3RemoteStorageClient) ReadFileWithConcurrency(loc *remote_pb.RemoteSto
 	downloader := s3manager.NewDownloaderWithClient(s.conn, func(u *s3manager.Downloader) {
 		u.PartSize = int64(4 * 1024 * 1024)
 		u.Concurrency = concurrency
-	})
+	}, s3manager.WithDownloaderRequestOptions(requireETag(loc.IfMatchEtag)))
 
 	dataSlice := make([]byte, int(size))
 	writerAt := aws.NewWriteAtBuffer(dataSlice)
@@ -503,7 +503,7 @@ func (s *s3RemoteStorageClient) ReadFileWithConcurrency(loc *remote_pb.RemoteSto
 		if isNoSuchKey(err) {
 			return nil, remote_storage.ErrRemoteObjectNotFound
 		}
-		return nil, fmt.Errorf("failed to download file %s%s: %v", loc.Bucket, loc.Path, err)
+		return nil, fmt.Errorf("failed to download file %s%s: %w", loc.Bucket, loc.Path, err)
 	}
 	// The buffer is pre-sized to size, so a short read leaves the tail
 	// zero-padded and would be cached as valid-looking but corrupt content.
@@ -520,14 +520,34 @@ func (s *s3RemoteStorageClient) ReadFileAsStream(ctx context.Context, loc *remot
 		Bucket: aws.String(loc.Bucket),
 		Key:    aws.String(loc.Path[1:]),
 		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+size-1)),
-	})
+	}, requireETag(loc.IfMatchEtag))
 	if err != nil {
 		if isNoSuchKey(err) {
 			return nil, remote_storage.ErrRemoteObjectNotFound
 		}
-		return nil, fmt.Errorf("failed to open stream for %s%s: %v", loc.Bucket, loc.Path, err)
+		return nil, fmt.Errorf("failed to open stream for %s%s: %w", loc.Bucket, loc.Path, err)
 	}
 	return output.Body, nil
+}
+
+// requireETag fails a GET that reads another object than the one with etag. It
+// goes by the ETag in the answer: not every store knows If-Match. The object with
+// etag has the range, so a store without it has another object too.
+func requireETag(etag string) request.Option {
+	return func(r *request.Request) {
+		if etag == "" {
+			return
+		}
+		check := func(r *request.Request) {
+			live := r.HTTPResponse.Header.Get("ETag")
+			if r.HTTPResponse.StatusCode == http.StatusRequestedRangeNotSatisfiable || r.Error == nil && live != "" && live != etag {
+				r.HTTPResponse.Body.Close()
+				r.Error, r.Retryable = remote_storage.ErrRemoteObjectChanged, aws.Bool(false)
+			}
+		}
+		r.Handlers.Unmarshal.PushBack(check)
+		r.Handlers.UnmarshalError.PushBack(check)
+	}
 }
 
 // isNoSuchKey matches only a missing key: a missing bucket is also a 404 but

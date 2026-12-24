@@ -311,6 +311,47 @@ pub static INFLIGHT_UPLOAD_SIZE: LazyLock<IntGauge> = LazyLock::new(|| {
     .expect("metric can be created")
 });
 
+// ---- Memory pressure (Go: MemoryPressure*) ----
+
+/// Container memory the kernel cannot reclaim at once.
+pub static MEMORY_PRESSURE_USED_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new(
+        "SeaweedFS_memory_pressure_used_bytes",
+        "Container memory the kernel cannot reclaim at once (cgroup usage minus clean file cache). Set only with -memoryRefusePercent.",
+    )
+    .expect("metric can be created")
+});
+
+/// Container memory limit the refuse mark is measured against.
+pub static MEMORY_PRESSURE_LIMIT_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new(
+        "SeaweedFS_memory_pressure_limit_bytes",
+        "Container memory limit the refuse mark is measured against.",
+    )
+    .expect("metric can be created")
+});
+
+/// 1 while new data requests are refused for memory pressure.
+pub static MEMORY_PRESSURE_REFUSING: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new(
+        "SeaweedFS_memory_pressure_refusing",
+        "1 while new data requests are refused because container memory is above -memoryRefusePercent.",
+    )
+    .expect("metric can be created")
+});
+
+/// Requests refused for memory pressure, with labels `server` and `type`.
+pub static MEMORY_PRESSURE_REFUSED_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "SeaweedFS_memory_pressure_refused_total",
+            "Requests refused because container memory was above -memoryRefusePercent.",
+        ),
+        &["server", "type"],
+    )
+    .expect("metric can be created")
+});
+
 /// Upload error counter by HTTP status code. Code "0" = transport error (no response).
 pub static UPLOAD_ERROR_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
@@ -548,6 +589,10 @@ pub fn register_metrics() {
             Box::new(CONCURRENT_UPLOAD_LIMIT.clone()),
             Box::new(INFLIGHT_DOWNLOAD_SIZE.clone()),
             Box::new(INFLIGHT_UPLOAD_SIZE.clone()),
+            Box::new(MEMORY_PRESSURE_USED_BYTES.clone()),
+            Box::new(MEMORY_PRESSURE_LIMIT_BYTES.clone()),
+            Box::new(MEMORY_PRESSURE_REFUSING.clone()),
+            Box::new(MEMORY_PRESSURE_REFUSED_COUNTER.clone()),
             Box::new(UPLOAD_ERROR_COUNTER.clone()),
             Box::new(SCRUB_LAST_TIME_SECONDS.clone()),
             Box::new(SCRUB_VOLUME_FAILURES.clone()),

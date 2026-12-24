@@ -1,6 +1,8 @@
 package topology
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -131,4 +133,53 @@ func BenchmarkPickForWriteConstrained_10Volumes(b *testing.B) {
 
 func BenchmarkPickForWriteConstrained_20Volumes(b *testing.B) {
 	benchPickForWriteConstrained(b, benchLayoutLarge, 10000)
+}
+
+// benchTopologyLayout spreads one volume of the given fill, in percent, over
+// each of racks x servers data nodes with limit volume slots.
+func benchTopologyLayout(racks, servers int, fill uint64, volumeSizeLimit uint64, limit int) string {
+	var rackList []string
+	id := 1
+	for r := 0; r < racks; r++ {
+		var serverList []string
+		for s := 0; s < servers; s++ {
+			serverList = append(serverList, fmt.Sprintf(`"server%d_%d":{"volumes":[{"id":%d, "size":%d, "replication":"000"}], "limit":%d}`, r, s, id, fill*volumeSizeLimit/100, limit))
+			id++
+		}
+		rackList = append(rackList, fmt.Sprintf(`"rack%d":{%s}`, r, strings.Join(serverList, ",")))
+	}
+	return fmt.Sprintf(`{"dc1":{%s}}`, strings.Join(rackList, ","))
+}
+
+// benchOption keeps each option on the heap, where the master's assigns have it.
+var benchOption *VolumeGrowOption
+
+// benchTopologyPickForWrite measures an assign as the master serves it, with
+// a fresh option each time and nobody claiming the growth it may ask for.
+func benchTopologyPickForWrite(b *testing.B, fill uint64, limit int) {
+	const volumeSizeLimit = 30 << 30
+	topo, vl := setupPickTest(b, benchTopologyLayout(10, 20, fill, volumeSizeLimit, limit), volumeSizeLimit)
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		option := &VolumeGrowOption{ReplicaPlacement: vl.rp}
+		benchOption = option
+		if _, _, _, _, err := topo.PickForWrite(1, option, vl, 1); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkTopologyPickForWrite(b *testing.B) {
+	benchTopologyPickForWrite(b, 20, 10)
+}
+
+// Every volume is crowded and no slot is left, so growth can never run.
+func BenchmarkTopologyPickForWriteCrowdedNoRoom(b *testing.B) {
+	benchTopologyPickForWrite(b, 95, 1)
+}
+
+// Every volume is crowded with room to grow, as with growth disabled.
+func BenchmarkTopologyPickForWriteCrowdedUnclaimed(b *testing.B) {
+	benchTopologyPickForWrite(b, 95, 10)
 }

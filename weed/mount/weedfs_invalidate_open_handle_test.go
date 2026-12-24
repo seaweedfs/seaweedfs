@@ -2567,6 +2567,34 @@ func TestRemovePathOfLeavesAnotherInodesName(t *testing.T) {
 	}
 }
 
+// RestorePathOf puts back a name RemovePathOf took, but not over another inode
+// that has the name by now.
+func TestRestorePathOfLeavesAnotherInodesName(t *testing.T) {
+	table := NewInodeToPath(util.FullPath("/"), 0)
+	path := util.FullPath("/dir/file")
+	inode := table.Lookup(path, time.Now().Unix(), false, false, 0, true)
+
+	table.RemovePathOf(inode, path)
+	if !table.RestorePathOf(inode, path) {
+		t.Fatal("did not put the name back")
+	}
+	if got, found := table.GetInode(path); !found || got != inode {
+		t.Fatalf("the name answers to %d (found %v), want %d", got, found, inode)
+	}
+	if got, status := table.GetPath(inode); status != fuse.OK || got != path {
+		t.Fatalf("the inode's path is %q (%v), want %q", got, status, path)
+	}
+
+	table.RemovePathOf(inode, path)
+	other := table.Lookup(path, time.Now().Unix(), false, false, inode+100, true)
+	if table.RestorePathOf(inode, path) {
+		t.Fatal("took the name back from another inode")
+	}
+	if got, _ := table.GetInode(path); got != other {
+		t.Fatalf("the name answers to %d, want %d", got, other)
+	}
+}
+
 // An update in place keeps the file's inode, and an entry without an inode
 // cannot tell which file it is: a clean handle installs both, as before.
 func TestPeerUpdateOfTheSameFileStillInstalls(t *testing.T) {

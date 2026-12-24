@@ -48,14 +48,6 @@ func peerDelete(t *testing.T, fake *hardLinkFiler, name string) *filer_pb.Subscr
 	return &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: ts, EventNotification: &filer_pb.EventNotification{OldEntry: old}}
 }
 
-func deliverPeerDelete(t *testing.T, wfs *WFS, event *filer_pb.SubscribeMetadataResponse) {
-	t.Helper()
-	if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), event, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
-		t.Fatalf("apply peer event: %v", err)
-	}
-	wfs.metaCache.WaitForEntryInvalidations()
-}
-
 // Another mount removes the name the open handle publishes through, and the
 // handle is flushed before the delete's event arrives. The file still has its
 // other name: the write reaches it instead of failing over the name that is
@@ -1163,6 +1155,173 @@ func TestPeerUnlinkedAliasKeepsOpenHandlePublishing(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The entry of an open file still has the name the file was opened by, which
+// another mount removed. An attribute change goes to the name that is left.
+func TestAttributeChangeAfterPeerUnlinkReachesSurvivor(t *testing.T) {
+	wfs, fake, _, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	peerUnlink(t, wfs, fake, "tmp")
+	header := fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
+	chmod := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: header, Valid: fuse.FATTR_MODE, Mode: 0o640}}
+	if code := wfs.SetAttr(make(chan struct{}), chmod, &fuse.AttrOut{}); code != fuse.OK {
+		t.Fatalf("chmod: %v", code)
+	}
+	if code := wfs.SetXAttr(make(chan struct{}), &fuse.SetXAttrIn{InHeader: header}, "user.test", []byte("v")); code != fuse.OK {
+		t.Fatalf("setxattr: %v", code)
+	}
+	stored := fake.stored("final")
+	if mode := stored.Attributes.FileMode & 0o777; mode != 0o640 || string(stored.Extended[XATTR_PREFIX+"user.test"]) != "v" {
+		t.Fatalf("final has mode %o and attributes %v", mode, stored.Extended)
+	}
+}
+
+// While an attribute change is under way, a peer renames another open file over
+// the path. Its filer's clock is behind, so the event looks older than the
+// answer to the change, which is not for that file, nor for the name in the
+// cache. A file another client wrote
+// carries no inode number. When both files are written meanwhile, the change is
+// kept for the next flush of the file it was made to.
+func TestAttributeChangeAnsweredAfterPeerReplacedTheName(t *testing.T) {
+	for _, tc := range []struct {
+		otherInode uint64
+		written    bool
+	}{{43, false}, {0, false}, {43, true}, {0, true}} {
+		otherInode := tc.otherInode
+		t.Run(fmt.Sprintf("inode %d, written %v", otherInode, tc.written), func(t *testing.T) {
+			wfs, fake, changed, inode := openLinkTestFile(t)
+			linkInRoot(t, wfs, inode, "final")
+			other := fake.store(&filer_pb.Entry{
+				Name:       "other",
+				Chunks:     []*filer_pb.FileChunk{linkHandleChunk(7, 0), linkHandleChunk(8, 100)},
+				Attributes: &filer_pb.FuseAttributes{Inode: otherInode, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 200, Crtime: 1, Mtime: 1, Ctime: 1},
+			})
+			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, wfs.inodeToPath.Lookup("/other", 1, false, false, otherInode, true), other, other.CommitTsNs, 0)
+			t.Cleanup(func() { fh.dirtyPages.Destroy() })
+			fh.RememberPath("/other")
+			wfs.inodeToPath.MarkChildrenCached("/")
+			for _, name := range []string{"tmp", "final", "other"} {
+				if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fake.stored(name)), 0); err != nil {
+					t.Fatalf("cache %s: %v", name, err)
+				}
+			}
+			changed.entryVersionSignature.Store(7)
+			replaced := fake.stored("tmp")
+			fake.beforeUpdate = func() {
+				fake.beforeUpdate = nil
+				changed.dirtyMetadata, fh.dirtyMetadata = tc.written, tc.written
+				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp - 2, EventNotification: &filer_pb.EventNotification{
+					OldEntry: replaced, Signatures: []int32{5}}})
+				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp - 1, EventNotification: &filer_pb.EventNotification{
+					OldEntry: other, NewEntry: &filer_pb.Entry{Name: "tmp", Chunks: other.Chunks, Attributes: other.Attributes}, NewParentPath: "/", Signatures: []int32{5}}})
+			}
+			header := fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
+			chmod := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: header, Valid: fuse.FATTR_MODE, Mode: 0o640}}
+			if code := wfs.SetAttr(make(chan struct{}), chmod, &fuse.AttrOut{}); code != fuse.OK {
+				t.Fatalf("chmod: %v", code)
+			}
+			if held := fh.GetEntry().GetEntry(); fh.FullPath() != "/tmp" || held.Attributes.Inode != otherInode || len(held.Chunks) != 2 {
+				t.Fatalf("the other file is open at %s with inode %d and %d chunks", fh.FullPath(), held.Attributes.Inode, len(held.Chunks))
+			}
+			if mode := fh.GetEntry().GetEntry().Attributes.FileMode & 0o777; mode != 0o600 {
+				t.Fatalf("the other file took mode %o", mode)
+			}
+			if mode := changed.GetEntry().GetEntry().Attributes.FileMode & 0o777; mode != 0o640 {
+				t.Fatalf("the changed file holds mode %o", mode)
+			}
+			if cached, _, err := wfs.metaCache.FindEntry(context.Background(), "/tmp"); err != nil || len(cached.GetChunks()) != 2 || cached.Attr.Mode&0o777 != 0o600 {
+				t.Fatalf("the cache has at /tmp %+v, %v; want the other file", cached, err)
+			}
+		})
+	}
+}
+
+// A file another client wrote, so without an inode number, is open and has a
+// second name. A peer removed the name it was opened by, and the second name
+// is given to another file while a chmod is under way.
+func TestAttributeChangeSparesFileThatTookTheLastName(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.FilerMountRootPath = "/"
+	fake := &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}
+	startFakeFiler(t, wfs, fake)
+	stored := fake.store(&filer_pb.Entry{
+		Name:       "tmp",
+		Chunks:     []*filer_pb.FileChunk{linkHandleChunk(1, 0)},
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 1, Mtime: 1, Ctime: 1},
+	})
+	inode := wfs.inodeToPath.Lookup("/tmp", 1, false, false, 0, true)
+	wfs.mapPbIdFromFilerToLocal(stored)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, stored, stored.CommitTsNs, 0)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.RememberPath("/tmp")
+	linkInRoot(t, wfs, inode, "final")
+	peerUnlink(t, wfs, fake, "tmp")
+	fake.beforeUpdate = func() {
+		fake.beforeUpdate = nil
+		fake.store(&filer_pb.Entry{
+			Name:       "final",
+			Chunks:     []*filer_pb.FileChunk{linkHandleChunk(7, 0), linkHandleChunk(8, 100)},
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 200, Crtime: 2, Mtime: 2, Ctime: 2},
+		})
+	}
+	header := fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
+	chmod := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: header, Valid: fuse.FATTR_MODE, Mode: 0o640}}
+	if code := wfs.SetAttr(make(chan struct{}), chmod, &fuse.AttrOut{}); code != fuse.Status(syscall.ESTALE) {
+		t.Fatalf("chmod: %v, want ESTALE", code)
+	}
+	if mode := fake.stored("final").Attributes.FileMode & 0o777; mode != 0o600 {
+		t.Fatalf("the file that took the name has mode %o", mode)
+	}
+}
+
+// A file another client wrote has neither an inode number nor a link id. A
+// peer renames another file over its name while a chmod is under way, and the
+// mount has the event before it retries.
+func TestAttributeChangeSparesFileRenamedOverAnUnnumberedOne(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		t.Run(fmt.Sprintf("other file known %v", known), func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.option.FilerMountRootPath = "/"
+			fake := &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}
+			startFakeFiler(t, wfs, fake)
+			stored := fake.store(&filer_pb.Entry{
+				Name:       "tmp",
+				Chunks:     []*filer_pb.FileChunk{linkHandleChunk(1, 0)},
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 1, Mtime: 1, Ctime: 1},
+			})
+			inode := wfs.inodeToPath.Lookup("/tmp", 1, false, false, 0, true)
+			wfs.mapPbIdFromFilerToLocal(stored)
+			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, stored, stored.CommitTsNs, 0)
+			t.Cleanup(func() { fh.dirtyPages.Destroy() })
+			fh.RememberPath("/tmp")
+			other := fake.store(&filer_pb.Entry{
+				Name:       "other",
+				Chunks:     []*filer_pb.FileChunk{linkHandleChunk(7, 0), linkHandleChunk(8, 100)},
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 200, Crtime: 2, Mtime: 2, Ctime: 2},
+			})
+			if known {
+				wfs.inodeToPath.Lookup("/other", 2, false, false, 0, true)
+			}
+			fake.beforeUpdate = func() {
+				fake.beforeUpdate = nil
+				delete(fake.records, "other")
+				moved := proto.Clone(other).(*filer_pb.Entry)
+				moved.Name = "tmp"
+				fake.store(moved)
+				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp, EventNotification: &filer_pb.EventNotification{
+					OldEntry: other, NewEntry: moved, NewParentPath: "/", Signatures: []int32{5}}})
+			}
+			header := fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000, Gid: 20}}}
+			chmod := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: header, Valid: fuse.FATTR_MODE, Mode: 0o640}}
+			if code := wfs.SetAttr(make(chan struct{}), chmod, &fuse.AttrOut{}); code != fuse.Status(syscall.ESTALE) {
+				t.Fatalf("chmod: %v, want ESTALE", code)
+			}
+			if mode := fake.stored("tmp").Attributes.FileMode & 0o777; mode != 0o600 {
+				t.Fatalf("the file renamed over the name has mode %o", mode)
+			}
+		})
 	}
 }
 

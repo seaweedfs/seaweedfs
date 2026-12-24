@@ -277,6 +277,10 @@ func TestNoReplaceRenameIsMadeByTheTargetsOwner(t *testing.T) {
 			c.noteStores(t, false)
 		}, true, false},
 		{"peer's store not seen yet", func(t *testing.T, c *twoFilers) {}, true, false},
+		{"owner that takes renames by their source only", func(t *testing.T, c *twoFilers) {
+			c.noteStores(t, true)
+			c.fsA.filer.MetaAggregator.NotePeerStoreForTesting(c.addrB, true, filer_pb.CapabilityRenameNoReplace)
+		}, true, false},
 	} {
 		for _, rpc := range noReplaceRenames {
 			t.Run(tc.name+"/"+rpc.name, func(t *testing.T) {
@@ -525,7 +529,7 @@ func TestForwardedNoReplaceRenameRefusedWhileRingsDisagree(t *testing.T) {
 
 			err := rpc.rename(c.fsA, source, target, false, true)
 
-			if !isNotWriteOwner(err) {
+			if !filer_pb.IsNotWriteOwner(err) {
 				t.Fatalf("a rename onto a name whose owner the rings disagree on: %v, want it refused as not the write owner's", err)
 			}
 			if !c.exists(source) || c.exists(target) {

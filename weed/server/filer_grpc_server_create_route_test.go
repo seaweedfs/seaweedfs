@@ -168,7 +168,7 @@ func TestCreateEntryMovedRefusedByNonOwner(t *testing.T) {
 	req := createReq(name, true)
 	req.IsMoved = true
 	_, err := fs.CreateEntry(ringPeerCtx(), req)
-	if !isNotWriteOwner(err) {
+	if !filer_pb.IsNotWriteOwner(err) {
 		t.Fatalf("a forwarded create on a non-owner must be refused as not the write owner, got err=%v", err)
 	}
 	if _, found := store.entries[string(util.NewFullPath("/test", name))]; found {

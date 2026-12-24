@@ -88,6 +88,7 @@ func checkPreconditions(w http.ResponseWriter, r *http.Request, entry *filer.Ent
 }
 
 func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(filer.WithReplicaRead(r.Context()))
 	ctx := r.Context()
 	path := r.URL.Path
 	isForDirectory := strings.HasSuffix(path, "/")
@@ -255,7 +256,7 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 			// serve straight from the origin once the wait expires while the
 			// detached cache keeps filling for later reads.
 			cacheCtx, cancelCache := context.WithTimeout(ctx, cacheWait)
-			resp, err := fs.CacheRemoteObjectToLocalCluster(cacheCtx, &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+			resp, err := fs.CacheRemoteObjectToLocalCluster(filer.WithPrimaryRead(cacheCtx), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
 				Directory: dir,
 				Name:      name,
 			})
@@ -277,7 +278,11 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 				// when a later prepare fails; keep those on the 503 retry path.
 				if !strings.Contains(r.Header.Get("Range"), ",") {
 					glog.V(1).InfofCtx(ctx, "stream %s from remote while caching: %v", entry.FullPath, err)
-					if streamFn, remoteErr := fs.streamFromRemote(ctx, readDir, readName, offset, size); remoteErr == nil {
+					etag := entry.Remote.RemoteETag
+					if IsPermanentCacheError(err) {
+						etag = "" // without a fill nothing has the entry follow a replaced object
+					}
+					if streamFn, remoteErr := fs.streamFromRemote(ctx, readDir, readName, etag, offset, size); remoteErr == nil {
 						return streamFn, nil
 					} else {
 						glog.WarningfCtx(ctx, "stream %s from remote: %v", entry.FullPath, remoteErr)
@@ -286,6 +291,11 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 				// Origin unreadable: tag with sentinel so caller maps to 503 + Retry-After.
 				glog.WarningfCtx(ctx, "CacheRemoteObjectToLocalCluster %s: %v", entry.FullPath, err)
 				return nil, fmt.Errorf("cache %s: %w", entry.FullPath, ErrCacheNotReady)
+			}
+			// The headers already answer with the size and ETag of the entry, and an
+			// entry that changed during the fill comes back without chunks.
+			if src := entry.ToProtoEntry(); len(resp.Entry.GetChunks()) == 0 || !sameRemoteObject(src, resp.Entry) || filer.FileSize(resp.Entry) != filer.FileSize(src) {
+				return nil, fmt.Errorf("%s changed while it was cached: %w", entry.FullPath, ErrCacheNotReady)
 			}
 			chunks = resp.Entry.GetChunks()
 		}
@@ -327,7 +337,7 @@ func (fs *FilerServer) streamFromRemoteOnly(ctx context.Context, r *http.Request
 			return nil, fs.remoteReadError(ctx, fullPath, err)
 		}
 		return func(writer io.Writer) error {
-			streamFn, remoteErr := fs.streamFromRemote(ctx, dir, name, offset, size)
+			streamFn, remoteErr := fs.streamFromRemote(ctx, dir, name, "", offset, size)
 			if remoteErr != nil {
 				stats.FilerHandlerCounter.WithLabelValues(stats.ErrorReadStream).Inc()
 				return remoteErr
@@ -335,7 +345,7 @@ func (fs *FilerServer) streamFromRemoteOnly(ctx context.Context, r *http.Request
 			return streamFn(writer)
 		}, nil
 	}
-	streamFn, remoteErr := fs.streamFromRemote(ctx, dir, name, offset, size)
+	streamFn, remoteErr := fs.streamFromRemote(ctx, dir, name, "", offset, size)
 	if remoteErr != nil {
 		return nil, fs.remoteReadError(ctx, fullPath, remoteErr)
 	}
@@ -372,12 +382,14 @@ func (fs *FilerServer) mountedRemoteClient(ctx context.Context, dir, name string
 }
 
 // streamFromRemote serves a byte range of a remote-only entry straight from the
-// mounted origin, so a first read is not blocked by the full local caching.
-func (fs *FilerServer) streamFromRemote(ctx context.Context, dir, name string, offset, size int64) (filer.DoStreamContent, error) {
+// mounted origin, so a first read is not blocked by the full local caching. With
+// an etag it serves no other object than that one.
+func (fs *FilerServer) streamFromRemote(ctx context.Context, dir, name, etag string, offset, size int64) (filer.DoStreamContent, error) {
 	client, remoteLocation, err := fs.mountedRemoteClient(ctx, dir, name)
 	if err != nil {
 		return nil, err
 	}
+	remoteLocation.IfMatchEtag = etag
 	reader, err := client.(remote_storage.RemoteStorageStreamReader).ReadFileAsStream(ctx, remoteLocation, offset, size)
 	if err != nil {
 		return nil, err

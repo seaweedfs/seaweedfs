@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 
 	"google.golang.org/grpc"
@@ -31,6 +32,8 @@ type VolumeServer struct {
 	inFlightDownloadDataLimitCond *sync.Cond
 	inflightUploadDataTimeout     time.Duration
 	inflightDownloadDataTimeout   time.Duration
+	uploadIntakesLock             sync.Mutex
+	uploadIntakes                 map[needle.VolumeId]*uploadIntake
 	hasSlowRead                   bool
 	readBufferSizeMB              int
 
@@ -84,6 +87,9 @@ type VolumeServer struct {
 	// stop the handler; this keeps a retry from racing it on the same
 	// volume files.
 	ecDecodesInFlight sync.Map
+	// Volumes with a tier move in flight. A second move would rewrite the
+	// .dat the first one is installing or already serving.
+	tierMovesInFlight sync.Map
 	// A copy claims its volume's guard, so mounts and configures either
 	// register before the copy's registration recheck (and abort it) or see
 	// the claim and refuse. Entries are never removed: a guard handed out
@@ -222,6 +228,11 @@ func (vs *VolumeServer) Shutdown() {
 	glog.V(0).Infoln("Shutting down volume server...")
 	vs.store.Close()
 	glog.V(0).Infoln("Shut down successfully!")
+}
+
+// IsWhiteListed reports whether the whitelist in effect admits host.
+func (vs *VolumeServer) IsWhiteListed(host string) bool {
+	return vs.guard.IsWhiteListed(host)
 }
 
 func (vs *VolumeServer) Reload() {

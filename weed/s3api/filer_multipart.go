@@ -126,6 +126,7 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 			entry.Attributes.Mime = *input.ContentType
 		}
 		applyPutObjectACL(r, entry)
+		entry.Extended[s3_constants.ExtMultipartFileMode] = []byte(strconv.FormatUint(uint64(s3a.resolveFileMode(r)), 8))
 		s3a.applyMultipartEncryptionConfig(entry, encryptionConfig)
 
 		// Store the requested checksum algorithm and type so CompleteMultipartUpload
@@ -799,6 +800,26 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 	}, nil, s3err.ErrNone
 }
 
+// isUploadOnlyKey reports whether an upload entry key stays off the completed object.
+func isUploadOnlyKey(k string) bool {
+	return k == s3_constants.ExtMultipartObjectKey || k == s3_constants.ExtMultipartCommitTarget || k == s3_constants.ExtMultipartFileMode
+}
+
+// resolveMultipartFileMode prefers the mode CreateMultipartUpload resolved, so its canned ACL applies.
+func (s3a *S3ApiServer) resolveMultipartFileMode(pentry *filer_pb.Entry) uint32 {
+	if pentry != nil {
+		if raw := pentry.Extended[s3_constants.ExtMultipartFileMode]; len(raw) > 0 {
+			if parsed, err := strconv.ParseUint(string(raw), 8, 32); err == nil && parsed != 0 {
+				return uint32(parsed)
+			}
+		}
+	}
+	if s3a.option.DefaultFileMode != 0 {
+		return s3a.option.DefaultFileMode
+	}
+	return defaultFileMode
+}
+
 func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.CompleteMultipartUploadInput, parts *CompleteMultipartUpload) (output *CompleteMultipartUploadResult, code s3err.ErrorCode) {
 
 	glog.V(2).Infof("completeMultipartUpload input %v", input)
@@ -906,7 +927,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				}
 
 				for k, v := range completionState.pentry.Extended {
-					if k != s3_constants.ExtMultipartObjectKey && k != s3_constants.ExtMultipartCommitTarget {
+					if !isUploadOnlyKey(k) {
 						versionEntry.Extended[k] = v
 					}
 				}
@@ -934,6 +955,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				} else if completionState.mime != "" {
 					versionEntry.Attributes.Mime = completionState.mime
 				}
+				versionEntry.Attributes.FileMode = s3a.resolveMultipartFileMode(completionState.pentry)
 				versionEntry.Attributes.FileSize = uint64(completionState.offset)
 				versionEntry.Attributes.Mtime = versionMtime
 				completedEntry = versionEntry
@@ -1052,7 +1074,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				}
 
 				for k, v := range completionState.pentry.Extended {
-					if k != s3_constants.ExtMultipartObjectKey && k != s3_constants.ExtMultipartCommitTarget {
+					if !isUploadOnlyKey(k) {
 						entry.Extended[k] = v
 					}
 				}
@@ -1079,6 +1101,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				} else if completionState.mime != "" {
 					entry.Attributes.Mime = completionState.mime
 				}
+				entry.Attributes.FileMode = s3a.resolveMultipartFileMode(completionState.pentry)
 				entry.Attributes.FileSize = uint64(completionState.offset)
 				completedEntry = entry
 			}, removal, cond, versionsDir, finalize)
@@ -1154,7 +1177,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			}
 
 			for k, v := range completionState.pentry.Extended {
-				if k != s3_constants.ExtMultipartObjectKey && k != s3_constants.ExtMultipartCommitTarget {
+				if !isUploadOnlyKey(k) {
 					entry.Extended[k] = v
 				}
 			}
@@ -1181,6 +1204,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			} else if completionState.mime != "" {
 				entry.Attributes.Mime = completionState.mime
 			}
+			entry.Attributes.FileMode = s3a.resolveMultipartFileMode(completionState.pentry)
 			entry.Attributes.FileSize = uint64(completionState.offset)
 			// Set TTL-based S3 expiry (modification time)
 			if completionState.entityWithTtl {

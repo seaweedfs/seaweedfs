@@ -367,6 +367,45 @@ func TestRowsIngestSchemaChangeHandshake(t *testing.T) {
 	}
 }
 
+// A delete that stopped after claiming the table leaves its record claimed,
+// and the channel may reopen once its fence is recovered. No commit lands on
+// that record, so a put is turned away with 503 rather than admitting rows
+// that the retried delete discards.
+func TestRowsIngestRefusesATableADeleteClaimed(t *testing.T) {
+	s3a, router, fs := newRowsTestServerOnFiler(t)
+	fs.ServeVolumes(t)
+	addRowsIdentity(s3a, "full", rowsTestPutActions...)
+	createIngestTable(t, fs.Client, "ingest")
+	ctx := context.Background()
+	if _, err := rowchannel.Enable(ctx, fs.Client, rowsIngestTablePath, rowchannel.EnableOptions{Replication: "000"}); err != nil {
+		t.Fatal(err)
+	}
+	setClaim := func(claim string) {
+		t.Helper()
+		if err := s3tables.MutateCatalogEntry(ctx, fs.Client, rowsIngestTablePath, nil, func(e *filer_pb.Entry) error {
+			if claim == "" {
+				delete(e.Extended, s3tables.ExtendedKeyDeleting)
+			} else {
+				e.Extended[s3tables.ExtendedKeyDeleting] = []byte(claim)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	query := rowsQuery(rowsIngestTableARN)
+
+	setClaim("delete")
+	requireRowsResponse(t, serveRows(router, newSignedPutRows(t, "full", query, []byte("{\"id\":1}\n"))),
+		http.StatusServiceUnavailable, s3tables.ErrCodeServiceUnavailableException, "retry later")
+
+	// a stopped rename waits for the rows it meets when run again
+	setClaim("rename")
+	if got := acceptedRows(t, serveRows(router, newSignedPutRows(t, "full", query, []byte("{\"id\":1}\n")))); got != 1 {
+		t.Fatalf("acceptedRows under a rename claim %d", got)
+	}
+}
+
 // A chunked metadata read ends with the put that asked for it, though the
 // volume server never answers.
 func TestRowsMetadataReadEndsWithRequest(t *testing.T) {

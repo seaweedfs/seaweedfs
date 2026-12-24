@@ -35,12 +35,16 @@ func (store *RedisClusterStore) Initialize(configuration util.Configuration, pre
 
 func (store *RedisClusterStore) initialize(addresses []string, password string, readOnly, routeByLatency bool, settings redis_conf.Settings) (err error) {
 	options := &redis.ClusterOptions{
-		Addrs:          addresses,
-		Password:       password,
-		ReadOnly:       readOnly,
-		RouteByLatency: routeByLatency,
+		Addrs:    addresses,
+		Password: password,
 	}
 	settings.ApplyToCluster(options)
 	store.Client = redis.NewClusterClient(options)
+	if readOnly || routeByLatency {
+		replicaOptions := *options
+		replicaOptions.ReadOnly, replicaOptions.RouteByLatency = readOnly, routeByLatency
+		store.replicaClient = redis.NewClusterClient(&replicaOptions)
+		store.recent = filer.NewRecentWrites()
+	}
 	return
 }

@@ -674,6 +674,8 @@ type commitOptions struct {
 	beforeUpdate func() error
 	// fence is an attribute of the table entry that refuses the update
 	fence string
+	// pastClaim is a claim on the table entry that does not refuse the update
+	pastClaim string
 	// held is the table lock the caller holds for the whole commit
 	held s3tables.TableLock
 	// catalog changes the catalog entry in the same write as the metadata

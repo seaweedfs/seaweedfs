@@ -93,6 +93,10 @@ impl RemoteStorageClient for S3RemoteStorageClient {
             req = req.range(format!("bytes={}-", offset));
         }
 
+        // The object with the ETag that loc asks for has the range, so a store
+        // without it has another object.
+        let changed = || RemoteStorageError::ObjectChanged(format!("{}/{}", loc.bucket, key));
+        let wants_etag = !loc.if_match_etag.is_empty();
         let resp = req.send().await.map_err(|e| match e {
             // Go compares `aerr.Code()` to NoSuchKey on GET
             // (s3_storage_client.go:436): a bare 404 maps to "NotFound"
@@ -100,8 +104,15 @@ impl RemoteStorageClient for S3RemoteStorageClient {
             SdkError::ServiceError(ref se) if se.err().is_no_such_key() => {
                 RemoteStorageError::ObjectNotFound(format!("{}/{}", loc.bucket, key))
             }
+            SdkError::ServiceError(ref se) if wants_etag && se.raw().status().as_u16() == 416 => {
+                changed()
+            }
             e => RemoteStorageError::Other(format!("s3 get object: {}", DisplayErrorContext(&e))),
         })?;
+        // By the ETag in the answer: not every store knows If-Match.
+        if wants_etag && resp.e_tag().is_some_and(|etag| etag != loc.if_match_etag) {
+            return Err(changed());
+        }
 
         let data = resp
             .body
@@ -351,6 +362,47 @@ pub(crate) mod tests {
             matches!(&err, RemoteStorageError::ObjectNotFound(path) if path == "bucket/dir/missing"),
             "expected ObjectNotFound, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_with_an_etag_refuses_another_object() {
+        // (status and ETag of the answer, whether the object with "v1" was read)
+        for (status, etag, ok) in [
+            (206, "\"v1\"", true),
+            (206, "\"v2\"", false),
+            (206, "", true),  // the store names none
+            (416, "", false), // the object ends before the range
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let http = tokio::spawn(async move {
+                let app = axum::Router::new().fallback(move || async move {
+                    let mut answer = axum::response::Response::new("content".to_string());
+                    *answer.status_mut() = axum::http::StatusCode::from_u16(status).unwrap();
+                    if !etag.is_empty() {
+                        let etag = axum::http::HeaderValue::from_static(etag);
+                        answer.headers_mut().insert("etag", etag);
+                    }
+                    answer
+                });
+                axum::serve(listener, app).await.unwrap();
+            });
+            let mut conf = s3_conf(endpoint);
+            conf.s3_force_path_style = true;
+            let client = super::super::make_remote_storage_client(&conf, true).unwrap();
+            let mut loc = location();
+            loc.if_match_etag = "\"v1\"".to_string();
+            let read = client.read_file(&loc, 0, 7).await;
+            if ok {
+                assert_eq!(read.unwrap(), b"content", "{status} {etag}");
+            } else {
+                assert!(
+                    matches!(&read, Err(RemoteStorageError::ObjectChanged(path)) if path == "bucket/dir/missing"),
+                    "{status} {etag}: {read:?}"
+                );
+            }
+            http.abort();
+        }
     }
 
     #[tokio::test]

@@ -136,7 +136,7 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 			// it does on the unencrypted read paths
 			return nil, retryable, notFoundError{StatusError(url, response)}
 		}
-		return nil, retryable, StatusError(url, response)
+		return nil, retryable, statusErrorOf(url, response)
 	}
 
 	var body io.Reader = response.Body
@@ -450,10 +450,10 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 			return true, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrNotFound)
 		}
 		if r.StatusCode == http.StatusTooManyRequests {
-			return false, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests)
+			return tooManyRequestsRetryable(), tooManyRequestsError(fileUrl, r)
 		}
 		retryable = r.StatusCode >= 499
-		return retryable, StatusError(fileUrl, r)
+		return retryable, statusErrorOf(fileUrl, r)
 	}
 
 	var raw io.Reader = r.Body
@@ -517,6 +517,10 @@ func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte
 		if errors.Is(err, ErrNotFound) {
 			// as on the plain read: another location may hold the needle
 			retryable = true
+		}
+		if errors.Is(err, ErrTooManyRequests) {
+			// as on the plain read: waited out only under a retry budget
+			retryable = tooManyRequestsRetryable()
 		}
 		return retryable, fmt.Errorf("fetch %s: %w", fileUrl, err)
 	}
@@ -611,6 +615,47 @@ type refusedError struct {
 }
 
 func (e refusedError) Unwrap() []error { return []error{e.error, e.refusal} }
+
+// statusErrorOf is StatusError carrying the Retry-After of a 429 or 503
+// refusal for the retry loop.
+func statusErrorOf(fileUrl string, r *http.Response) error {
+	err := StatusError(fileUrl, r)
+	if r.StatusCode == http.StatusServiceUnavailable || r.StatusCode == http.StatusTooManyRequests {
+		return withRetryAfter(err, r)
+	}
+	return err
+}
+
+// tooManyRequestsError is a 429 read refusal, matching ErrTooManyRequests.
+func tooManyRequestsError(fileUrl string, r *http.Response) error {
+	return withRetryAfter(fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests), r)
+}
+
+// tooManyRequestsRetryable reports whether a read refused with 429 is retried.
+// Only under a retry time budget (a mount, see util.RetryTotalTime): there it
+// is waited out like a 503. Otherwise it fails at once, so that a gateway
+// reading on a client's behalf answers that client SlowDown instead of
+// retrying for it.
+func tooManyRequestsRetryable() bool {
+	return util.RetryTotalTime > 0
+}
+
+// retryAfterError keeps the delay a refusing server's Retry-After asked for
+// (util.RetryAfterError); errors.Is still sees through it.
+type retryAfterError struct {
+	error
+	delay time.Duration
+}
+
+func (e retryAfterError) Unwrap() error             { return e.error }
+func (e retryAfterError) RetryAfter() time.Duration { return e.delay }
+
+func withRetryAfter(err error, r *http.Response) error {
+	if delay := util.ParseRetryAfter(r.Header.Get("Retry-After")); delay > 0 {
+		return retryAfterError{err, delay}
+	}
+	return err
+}
 
 // StatusError adds the message a server writes into the body of a failed
 // request, such as a volume server CRC mismatch, to the status line. It waits
@@ -811,7 +856,7 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 	var shouldRetry bool
 	hedging := &readHedges{}
 
-	for waitTime := time.Second; waitTime < util.RetryWaitTime; waitTime += waitTime / 2 {
+	for backoff := util.NewRetryBackoff(); backoff.Retrying(); {
 		// Check for context cancellation before starting retry loop
 		select {
 		case <-ctx.Done():
@@ -837,11 +882,21 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 			refreshUrls()
 		}
 		if err != nil && shouldRetry {
+			// a fresh list is tried at once, but still takes a backoff step
+			waitTime, waitOk := backoff.Next(err)
+			// A chunk no location has is not an overload to wait out: a
+			// time budget does not stretch its retries past the attempt count.
+			if errors.Is(err, ErrNotFound) && backoff.PastAttemptCount() {
+				waitOk = false
+			}
 			if fresh, ok := refreshedUrls(ctx, refreshUrls, urlStrings, fileId); ok {
 				urlStrings, refreshUrls = fresh, nil
 				continue
 			}
 			refreshUrls = nil
+			if !waitOk {
+				break
+			}
 			glog.V(0).InfofCtx(ctx, "retry reading in %v", waitTime)
 			// Sleep with proper context cancellation and timer cleanup
 			timer := time.NewTimer(waitTime)
@@ -868,7 +923,7 @@ func retriedFetchChunkDataDirect(ctx context.Context, buffer []byte, urlStrings 
 	var shouldRetry bool
 	hedging := &readHedges{}
 
-	for waitTime := time.Second; waitTime < util.RetryWaitTime; waitTime += waitTime / 2 {
+	for backoff := util.NewRetryBackoff(); backoff.Retrying(); {
 		select {
 		case <-ctx.Done():
 			return 0, ctx.Err()
@@ -888,11 +943,21 @@ func retriedFetchChunkDataDirect(ctx context.Context, buffer []byte, urlStrings 
 		}
 
 		if err != nil && shouldRetry {
+			// a fresh list is tried at once, but still takes a backoff step
+			waitTime, waitOk := backoff.Next(err)
+			// A chunk no location has is not an overload to wait out: a
+			// time budget does not stretch its retries past the attempt count.
+			if errors.Is(err, ErrNotFound) && backoff.PastAttemptCount() {
+				waitOk = false
+			}
 			if fresh, ok := refreshedUrls(ctx, refreshUrls, urlStrings, fileId); ok {
 				urlStrings, refreshUrls = fresh, nil
 				continue
 			}
 			refreshUrls = nil
+			if !waitOk {
+				break
+			}
 			glog.V(0).InfofCtx(ctx, "retry reading in %v", waitTime)
 			timer := time.NewTimer(waitTime)
 			select {
@@ -931,10 +996,10 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 			return 0, true, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrNotFound)
 		}
 		if r.StatusCode == http.StatusTooManyRequests {
-			return 0, false, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests)
+			return 0, tooManyRequestsRetryable(), tooManyRequestsError(fileUrl, r)
 		}
 		retryable = r.StatusCode >= 499
-		return 0, retryable, StatusError(fileUrl, r)
+		return 0, retryable, statusErrorOf(fileUrl, r)
 	}
 
 	// Read directly into the buffer without intermediate copying

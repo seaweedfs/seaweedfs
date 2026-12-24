@@ -66,6 +66,7 @@ func TestParseUploadContentCrc32c(t *testing.T) {
 	right := ContentCrc32c(data)
 	wrong := ContentCrc32c(append([]byte{'x'}, data[1:]...))
 	md5 := base64.StdEncoding.EncodeToString(md5sum(data))
+	otherMd5 := base64.StdEncoding.EncodeToString(md5sum([]byte("other bytes")))
 
 	cases := []struct {
 		name    string
@@ -77,11 +78,15 @@ func TestParseUploadContentCrc32c(t *testing.T) {
 	}{
 		{name: "absent", body: data},
 		{name: "match", body: data, crc: right},
+		{name: "with Content-MD5 match", body: data, md5: md5, crc: right},
+		{name: "with Content-MD5 kept as sent", body: data, md5: otherMd5, crc: right},
+		{name: "Content-MD5 mismatch without crc32c", body: data, md5: otherMd5, wantErr: "Content-MD5 did not match"},
 		{name: "mismatch", body: data, crc: wrong, wantErr: "did not match crc32c"},
 		{name: "malformed", body: data, crc: "AAAA", wantErr: "not the base64"},
 		{name: "gzipped match", body: gzipped, gzipped: true, crc: right},
 		{name: "gzipped mismatch", body: gzipped, gzipped: true, crc: wrong, wantErr: "did not match crc32c"},
 		{name: "gzipped with Content-MD5 match", body: gzipped, gzipped: true, md5: md5, crc: right},
+		{name: "gzipped with Content-MD5 kept as sent", body: gzipped, gzipped: true, md5: otherMd5, crc: right},
 		{name: "gzipped with Content-MD5 mismatch", body: gzipped, gzipped: true, md5: md5, crc: wrong, wantErr: "did not match crc32c"},
 		{name: "corrupt gzip checks raw bytes", body: gzipped[:len(gzipped)/2], gzipped: true, crc: right, wantErr: "did not match crc32c"},
 	}
@@ -94,6 +99,9 @@ func TestParseUploadContentCrc32c(t *testing.T) {
 				}
 				if pu.OriginalDataSize != len(data) {
 					t.Errorf("OriginalDataSize = %d, want %d", pu.OriginalDataSize, len(data))
+				}
+				if pu.ContentMd5 != c.md5 {
+					t.Errorf("ContentMd5 = %q, want %q", pu.ContentMd5, c.md5)
 				}
 				return
 			}

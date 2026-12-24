@@ -5,6 +5,7 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -50,10 +51,13 @@ import (
 //	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
 //	entryChunkGroup, chunkViewStale, reader
 //	                            rebuilt: read state.
+//	writeAfterTsNs              rebuilt from the entry's chunks, which hold those of the handle's
+//	                            writes: dirtyPages is empty.
 //	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,
 //	                            which crosses on its own (set flags only).
-//	wfs, entryLock, remoteInstallMu, pageWrites, attrChanges, mirrorFile
+//	wfs, entryLock, remoteInstallMu, pageWrites, givenUp, attrChanges, mirrorFile
 //	                            rebuilt: process-local; the counters only compare against themselves.
+//	openedToWrite               rebuilt: as if opened now, when a flush does not follow a rename.
 
 // handoverBlocker returns why fh cannot cross, or "". The caller holds fh's
 // lock.
@@ -330,6 +334,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	fh.savedDir, fh.savedName = rec.SavedDir, rec.SavedName
 	fh.isDeleted, fh.deleteEpoch = rec.IsDeleted, rec.DeleteEpoch
 	fh.isRenamed.Store(rec.IsRenamed)
+	fh.openedToWrite.Store(time.Now().UnixNano())
 	fh.nameTaken = rec.NameTaken
 	fh.linkRefresh = rec.LinkRefresh
 	fh.contentType = rec.ContentType
@@ -372,6 +377,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 // resolution.
 func (fh *FileHandle) restoreEntry(entry *filer_pb.Entry) {
 	filer_pb.AfterEntryDeserialization(entry.Chunks)
+	fh.writeAfterTsNs.Store(filer.LatestModifiedTsNs(entry.Chunks))
 	fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
 	plain := make([]*filer_pb.FileChunk, 0, len(entry.Chunks))
 	for _, c := range entry.Chunks {

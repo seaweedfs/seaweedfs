@@ -58,11 +58,15 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 
 	glog.V(4).InfofCtx(ctx, "LookupDirectoryEntry %s", filepath.Join(req.Directory, req.Name))
 
-	findCtx := ctx
+	findCtx, answeredBy := filer.WithAnsweredBy(filer.WithReplicaRead(ctx))
 	if req.SkipRemoteFetch {
-		findCtx = filer.WithoutRemoteFetch(ctx)
+		findCtx = filer.WithoutRemoteFetch(findCtx)
 	}
 	entry, logTsNs, err := fs.fencedFindEntry(findCtx, util.JoinPath(req.Directory, req.Name))
+	if fs.filer.ReadsReplicas(findCtx, util.JoinPath(req.Directory, req.Name)) && !answeredBy.OnlyPrimary() {
+		// a replica may lag behind the events logged before the read
+		logTsNs = 0
+	}
 
 	if err == filer_pb.ErrNotFound {
 		fs.filer.RemoveExpiredLeftover(ctx, util.JoinPath(req.Directory, req.Name))
@@ -110,7 +114,12 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	lastFileName := req.StartFromFileName
 	includeLastFile := req.InclusiveStartFrom
 	snapshotTsNs := req.SnapshotTsNs
-	if snapshotTsNs == 0 {
+	listCtx := filer.WithReplicaRead(stream.Context())
+	if snapshotTsNs != 0 {
+		// a later page of a listing a filer gave a position: it must hold here too
+		listCtx = filer.WithPrimaryRead(listCtx)
+	} else if !fs.filer.ReadsReplicas(listCtx, util.FullPath(req.Directory)+"/") {
+		// a listing off a replica, which may lag, gets no position
 		snapshotTsNs = fs.listSnapshotTsNs(time.Now().UnixNano())
 	}
 	sentSnapshot := false
@@ -118,7 +127,7 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	for limit > 0 {
 		// entries this page handed over, the hidden ones included
 		var seen int
-		lastFileName, listErr = fs.filer.StreamListDirectoryEntries(stream.Context(), util.FullPath(req.Directory), lastFileName, includeLastFile, int64(paginationLimit), req.Prefix, "", "", func(entry *filer.Entry) (bool, error) {
+		lastFileName, listErr = fs.filer.StreamListDirectoryEntries(listCtx, util.FullPath(req.Directory), lastFileName, includeLastFile, int64(paginationLimit), req.Prefix, "", "", func(entry *filer.Entry) (bool, error) {
 			seen++
 			if scopeHideListEntry(stream.Context(), req.Directory, entry.Name()) {
 				return true, nil
@@ -172,7 +181,9 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	// No snapshot-only response for empty directories: many consumers (Java
 	// FilerClient, S3 listing) treat any response as an entry. The trailer
 	// carries it instead; older clients ignore trailers.
-	stream.SetTrailer(metadata.Pairs(filer_pb.ListSnapshotTsNsTrailerKey, strconv.FormatInt(snapshotTsNs, 10)))
+	if snapshotTsNs != 0 {
+		stream.SetTrailer(metadata.Pairs(filer_pb.ListSnapshotTsNsTrailerKey, strconv.FormatInt(snapshotTsNs, 10)))
+	}
 
 	return nil
 }
@@ -619,7 +630,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	// bounds this to one hop: a forwarded transaction is applied only by the
 	// owner in this filer's ring, and refused with a status the sender retries.
 	if req.RouteKey != "" && req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, req.RouteKey); isNotWriteOwner(err) {
+		if err := fs.checkForwardedWrite(ctx, req.RouteKey); filer_pb.IsNotWriteOwner(err) {
 			return &filer_pb.ObjectTransactionResponse{}, err
 		} else if err != nil {
 			return &filer_pb.ObjectTransactionResponse{Error: err.Error()}, nil
@@ -846,9 +857,9 @@ func failedMutation(i int, err error) *filer_pb.ObjectTransactionResponse {
 // or DELETE under the request's condition, or a PATCH_EXTENDED with or without
 // one. It returns nil otherwise. checked is the entry the condition held on.
 // A delete of a directory lists or deletes its children, and one of a
-// remote-backed file or under a remote mount deletes the remote object, so those
-// keep their path, as does a patch under a remote mount, whose lookup imports
-// the remote entry.
+// remote-backed file or under a remote mount deletes the remote object unless it
+// keeps it, so those keep their path, as does a patch under a remote mount,
+// whose lookup imports the remote entry.
 func (fs *FilerServer) transactedMutation(req *filer_pb.ObjectTransactionRequest, checked *filer.Entry) *filer_pb.ObjectMutation {
 	if req.ConditionAltKey != "" || len(req.Mutations) != 1 || (req.ConditionKey != "" && req.ConditionKey != req.LockKey) {
 		return nil
@@ -865,8 +876,8 @@ func (fs *FilerServer) transactedMutation(req *filer_pb.ObjectTransactionRequest
 		}
 	case filer_pb.ObjectMutation_DELETE:
 		if conditionIsSet(req.Condition) && util.NewFullPath(m.Directory, m.Name) == lockPath &&
-			len(m.MultipartParts) == 0 && !m.RemoveEmptyParent && (checked == nil || !checked.IsDirectory() && checked.Remote == nil) &&
-			!fs.filer.IsUnderRemoteMount(lockPath) {
+			len(m.MultipartParts) == 0 && !m.RemoveEmptyParent && (checked == nil || !checked.IsDirectory()) &&
+			(m.KeepRemoteObject || (checked == nil || checked.Remote == nil) && !fs.filer.IsUnderRemoteMount(lockPath)) {
 			return m
 		}
 	case filer_pb.ObjectMutation_PATCH_EXTENDED:
@@ -927,7 +938,8 @@ func (fs *FilerServer) putInTransaction(ctx context.Context, req *filer_pb.Objec
 // the store refuses the commit for a concurrent write, so a file another filer
 // wrote or replaced since the check fails the condition instead of being
 // deleted. Nothing there is nothing to delete, as before. The event and the
-// chunk deletion wait for the commit.
+// chunk deletion wait for the commit. A remote-backed file is deleted here only
+// when the delete keeps its remote object.
 func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest, m *filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
 	fullpath := util.NewFullPath(m.Directory, m.Name)
 	if m.KeepRemoteObject {
@@ -943,14 +955,15 @@ func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.Ob
 			return fmt.Errorf("find entry %s: %w", fullpath, err)
 		}
 		if entry != nil && writeConditionSatisfied(req.Condition, entry) {
-			if entry.IsDirectory() || entry.Remote != nil {
+			if entry.IsDirectory() || entry.Remote != nil && !m.KeepRemoteObject {
 				// Answered as an error that is not recorded: a retry finds the
 				// directory or the remote-backed file and takes its path.
 				return fmt.Errorf("%s became a directory or remote-backed after it was checked", fullpath)
 			}
 			// Its own lookup misses a file whose TTL ran out since the read
-			// above, which leaves nothing there for the condition.
-			err := fs.filer.DeleteEntryMetaAndData(filer.WithSuppressedMetadataEvents(ctx), fullpath, false, false, false, req.IsFromOtherCluster, req.Signatures, time.Time{})
+			// above, which leaves nothing there for the condition, and does not
+			// fetch from the remote inside the transaction.
+			err := fs.filer.DeleteEntryMetaAndData(filer.WithSuppressedMetadataEvents(filer.WithoutRemoteFetch(ctx)), fullpath, false, false, false, req.IsFromOtherCluster, req.Signatures, time.Time{})
 			if !errors.Is(err, filer_pb.ErrNotFound) {
 				if err == nil {
 					deleted = entry
@@ -1470,22 +1483,29 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		priorName = string(pointer.Extended[rc.NameToKey])
 	}
 
-	// The store streams entries ascending by name. For the lowest-name pick we
-	// only need the first entry, so cap the listing at one; for the highest-name
-	// pick we must scan all and keep the last (the store has no reverse order).
-	// With exclude_name set the first child may be the excluded one, so the cap
-	// is lifted to find the first non-excluded entry.
+	// Only a name-ordered listing can stop at the first eligible child.
+	// With an exclusion, the first child may have to be skipped.
+	dir := util.FullPath(rc.ScanDir)
+	ordered := fs.filer.ListsInNameOrder(dir)
 	limit := int64(math.MaxInt32)
-	if !rc.Descending && rc.ExcludeName == "" {
+	if ordered && !rc.Descending && rc.ExcludeName == "" {
 		limit = 1
 	}
 	var chosen *filer.Entry
-	_, listErr := fs.filer.StreamListDirectoryEntries(ctx, util.FullPath(rc.ScanDir), "", false, limit, "", "", "", func(entry *filer.Entry) (bool, error) {
+	_, listErr := fs.filer.StreamListDirectoryEntries(ctx, dir, "", false, limit, "", "", "", func(entry *filer.Entry) (bool, error) {
 		if rc.ExcludeName != "" && entry.Name() == rc.ExcludeName {
 			return true, nil
 		}
-		chosen = entry
-		return rc.Descending, nil
+		if ordered {
+			chosen = entry
+			return rc.Descending, nil
+		}
+		// Elasticsearch lists by path hash, so either extreme can be anywhere.
+		if chosen == nil || (rc.Descending && entry.Name() > chosen.Name()) ||
+			(!rc.Descending && entry.Name() < chosen.Name()) {
+			chosen = entry
+		}
+		return true, nil
 	})
 	if listErr != nil {
 		return nil, listErr
@@ -2033,8 +2053,32 @@ func (e *appendConditionRefused) Error() string { return e.st.Message() }
 // outcome it does not know: any other error that carries one of them is
 // reported as Aborted.
 func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+	fullpath := util.NewFullPath(req.Directory, req.EntryName)
+	key := entryRouteKey(fullpath)
 	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
-	resp, err := fs.appendToEntry(ctx, req)
+	moved := req.IsMoved
+	if moved {
+		if err := fs.checkForwardedWrite(ctx, key); err != nil {
+			return nil, err
+		}
+	} else if fs.ownerKeepsOwnStore(key) {
+		if err := fs.checkAppendConditionsHere(ctx, req, fullpath); err != nil {
+			return nil, err
+		}
+		if resp, handled, err := fs.forwardAppendToEntry(ctx, req, key); handled {
+			return resp, err
+		}
+	}
+	resp, err := fs.appendToEntry(ctx, req, key)
+	if filer_pb.IsNotWriteOwner(err) && !moved {
+		if err := fs.checkAppendConditionsHere(ctx, req, fullpath); err != nil {
+			return nil, err
+		}
+		if ownerResp, handled, forwardErr := fs.forwardAppendToEntry(ctx, req, key); handled {
+			return ownerResp, forwardErr
+		}
+		resp, err = fs.appendToEntry(ctx, req, key)
+	}
 	if err == nil {
 		resp.ConditionsChecked = conditions
 		return resp, nil
@@ -2043,13 +2087,43 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	if errors.As(err, &refused) {
 		return nil, refused.st.Err()
 	}
-	if c := status.Code(err); conditions && (c == codes.NotFound || c == codes.FailedPrecondition) {
-		return nil, status.Errorf(codes.Aborted, "append to %s/%s: %v", req.GetDirectory(), req.GetEntryName(), err)
+	if conditions {
+		return nil, appendOutcomeUnknown(req, err)
 	}
 	return resp, err
 }
 
-func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+// checkAppendConditionsHere checks an append's conditions and WORM retention on
+// this filer's copy before it goes to an owner on another store: a delete,
+// replacement or retained file acknowledged here may not have reached the
+// owner yet.
+func (fs *FilerServer) checkAppendConditionsHere(ctx context.Context, req *filer_pb.AppendToEntryRequest, fullpath util.FullPath) error {
+	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
+		return err
+	}
+	if !req.GetMustExist() && req.GetExpectedInode() == 0 {
+		return nil
+	}
+	entry, findErr := fs.filer.FindEntry(ctx, fullpath)
+	if refused := appendConditionRefusal(req, fullpath, entry, findErr); refused != nil {
+		return refused.st.Err()
+	}
+	if findErr != nil && findErr != filer_pb.ErrNotFound {
+		return appendOutcomeUnknown(req, findErr)
+	}
+	return nil
+}
+
+// appendOutcomeUnknown reports an error of a conditional append that carries a
+// refused condition's code as Aborted.
+func appendOutcomeUnknown(req *filer_pb.AppendToEntryRequest, err error) error {
+	if c := status.Code(err); c == codes.NotFound || c == codes.FailedPrecondition {
+		return status.Errorf(codes.Aborted, "append to %s/%s: %v", req.GetDirectory(), req.GetEntryName(), err)
+	}
+	return err
+}
+
+func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, key string) (*filer_pb.AppendToEntryResponse, error) {
 
 	glog.V(4).InfofCtx(ctx, "AppendToEntry %s/%s", req.GetDirectory(), req.GetEntryName())
 	fullpath := util.NewFullPath(req.Directory, req.EntryName)
@@ -2067,11 +2141,16 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	// the owner filer, and its ancestors' against a rename of a directory above.
 	unlock, _ := fs.lockEntryWrite("AppendToEntry", fullpath)
 	defer unlock()
+	// The ring may have moved the entry to a filer on another store while this
+	// one waited for the locks; that filer may have extended it since.
+	if fs.ownerKeepsOwnStore(key) {
+		return nil, notWriteOwnerError(key, fs.writeOwner(key))
+	}
 
 	var offset int64 = 0
 	entry, err := fs.filer.FindEntry(ctx, fullpath)
-	if err == filer_pb.ErrNotFound && req.GetMustExist() {
-		return nil, &appendConditionRefused{status.Newf(codes.NotFound, "append to %s: no entry", fullpath)}
+	if refused := appendConditionRefusal(req, fullpath, entry, err); refused != nil {
+		return nil, refused
 	}
 	if err == filer_pb.ErrNotFound {
 		entry = &filer.Entry{
@@ -2086,9 +2165,6 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		}
 	} else if err != nil {
 		return nil, err
-	}
-	if inode := req.GetExpectedInode(); inode != 0 && entry.Attr.Inode != inode {
-		return nil, &appendConditionRefused{status.Newf(codes.FailedPrecondition, "stale inode for %s: expected %d, found %d", fullpath, inode, entry.Attr.Inode)}
 	}
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return &filer_pb.AppendToEntryResponse{}, err
@@ -2146,9 +2222,28 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		return &filer_pb.AppendToEntryResponse{}, fmt.Errorf("lost distributed lock for %s; retry the request", fullpath)
 	}
 
-	err = fs.filer.CreateEntry(context.Background(), entry, nil, false, false, nil, false, fs.filer.MaxFilenameLength)
+	writeCtx, eventSink := filer.WithMetadataEventSink(context.Background())
+	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
 
-	return &filer_pb.AppendToEntryResponse{}, err
+	return &filer_pb.AppendToEntryResponse{LogTsNs: eventSink.Last().GetTsNs()}, err
+}
+
+// appendConditionRefusal refuses an append whose must_exist or expected_inode
+// fails against entry, the lookup of fullpath that returned findErr.
+func appendConditionRefusal(req *filer_pb.AppendToEntryRequest, fullpath util.FullPath, entry *filer.Entry, findErr error) *appendConditionRefused {
+	var inode uint64
+	switch {
+	case findErr == filer_pb.ErrNotFound && req.GetMustExist():
+		return &appendConditionRefused{status.Newf(codes.NotFound, "append to %s: no entry", fullpath)}
+	case findErr == nil:
+		inode = entry.Attr.Inode
+	case findErr != filer_pb.ErrNotFound:
+		return nil
+	}
+	if want := req.GetExpectedInode(); want != 0 && inode != want {
+		return &appendConditionRefused{status.Newf(codes.FailedPrecondition, "stale inode for %s: expected %d, found %d", fullpath, want, inode)}
+	}
+	return nil
 }
 
 func scopeAppendChunkTotalFits(offset int64, chunks []*filer_pb.FileChunk) error {

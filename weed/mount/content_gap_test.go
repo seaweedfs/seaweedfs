@@ -5,6 +5,7 @@ package mount
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -612,32 +613,40 @@ func (s *g6LostLookupFiler) LookupDirectoryEntry(ctx context.Context, r *filer_p
 }
 
 func TestTruncateAfterLostTruncateFlushIsNotAConflict(t *testing.T) {
-	base := attributeAppendEntry(1)
-	peer := &g6ConditionalPeer{entry: proto.Clone(base).(*filer_pb.Entry)}
-	w, handle := g6AppendHandle(t, peer, base, 2200)
-	fake := &g6LostLookupFiler{g6LostAnswerFiler: &g6LostAnswerFiler{g6ConditionalPeer: peer}}
-	fake.lookupFails.Store(true)
-	startFakeFiler(t, w, fake)
-	truncate := func(size uint64) fuse.Status {
-		return w.SetAttr(nil, &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: 42}, Valid: fuse.FATTR_SIZE | fuse.FATTR_FH, Fh: handle, Size: size}}, &fuse.AttrOut{})
-	}
-	if code := truncate(200); code == fuse.OK {
-		t.Fatal("truncate whose answer and lookup were lost reported success")
-	}
-	peer.mu.Lock()
-	committed := peer.entry.Attributes.FileSize
-	peer.mu.Unlock()
-	if !fake.lost.Load() || committed != 200 {
-		t.Fatal("lost answer was not exercised", committed)
-	}
-	fake.lookupFails.Store(false)
-	if code := truncate(100); code != fuse.OK {
-		t.Fatal("own committed truncate reported as a conflict", code)
-	}
-	peer.mu.Lock()
-	defer peer.mu.Unlock()
-	chunks := peer.entry.Chunks
-	if peer.entry.Attributes.FileSize != 100 || len(chunks) != 1 || chunks[0].Fid.FileKey != 1 || chunks[0].Offset != 0 || chunks[0].Size != 100 {
-		t.Fatal("second truncate did not land", peer.entry.Attributes.FileSize, chunks)
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote=%v", remote), func(t *testing.T) {
+			base := attributeAppendEntry(1)
+			if remote {
+				// a cached remote object: without the handle's cut chunk the stored entry looks uncached
+				base.RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: int64(base.Attributes.FileSize), RemoteMtime: 1}
+			}
+			peer := &g6ConditionalPeer{entry: proto.Clone(base).(*filer_pb.Entry)}
+			w, handle := g6AppendHandle(t, peer, base, 2200)
+			fake := &g6LostLookupFiler{g6LostAnswerFiler: &g6LostAnswerFiler{g6ConditionalPeer: peer}}
+			fake.lookupFails.Store(true)
+			startFakeFiler(t, w, fake)
+			truncate := func(size uint64) fuse.Status {
+				return w.SetAttr(nil, &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: 42}, Valid: fuse.FATTR_SIZE | fuse.FATTR_FH, Fh: handle, Size: size}}, &fuse.AttrOut{})
+			}
+			if code := truncate(200); code == fuse.OK {
+				t.Fatal("truncate whose answer and lookup were lost reported success")
+			}
+			peer.mu.Lock()
+			committed := peer.entry.Attributes.FileSize
+			peer.mu.Unlock()
+			if !fake.lost.Load() || committed != 200 {
+				t.Fatal("lost answer was not exercised", committed)
+			}
+			fake.lookupFails.Store(false)
+			if code := truncate(100); code != fuse.OK {
+				t.Fatal("own committed truncate reported as a conflict", code)
+			}
+			peer.mu.Lock()
+			defer peer.mu.Unlock()
+			chunks := peer.entry.Chunks
+			if peer.entry.Attributes.FileSize != 100 || len(chunks) != 1 || chunks[0].Fid.FileKey != 1 || chunks[0].Offset != 0 || chunks[0].Size != 100 {
+				t.Fatal("second truncate did not land", peer.entry.Attributes.FileSize, chunks)
+			}
+		})
 	}
 }

@@ -464,7 +464,6 @@ func TestDeleteExpiredEntryKeepsRecreatedValue(t *testing.T) {
 // enforcement so it also runs under GODEBUG=fips140=only.
 func TestScriptDigests(t *testing.T) {
 	for _, s := range []struct{ name, src, sha1Hex string }{
-		{"existsScript", existsScript, existsScriptSHA1},
 		{"deleteIfUnchangedScript", deleteIfUnchangedScript, deleteIfUnchangedScriptSHA1},
 	} {
 		var sum [sha1.Size]byte

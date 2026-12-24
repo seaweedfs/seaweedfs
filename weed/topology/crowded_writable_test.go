@@ -175,3 +175,31 @@ func TestAssignAsksNoGrowthWhileOneIsPending(t *testing.T) {
 		t.Errorf("shouldGrow = %v, err = %v; want false with a grow pending", shouldGrow, err)
 	}
 }
+
+// A write that crowds the last volume asks for growth, but while growth is
+// refused or nobody claims it, the writes after it would each walk the layout
+// and the topology to ask again: a location is looked at once a pulse.
+func TestAssignAsksGrowthOncePerPulse(t *testing.T) {
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":9100, "replication":"000"}], "limit":10}}}}`, 10000)
+	pick := func(dataCenter string) bool {
+		option := &VolumeGrowOption{ReplicaPlacement: vl.rp, DataCenter: dataCenter}
+		_, _, _, shouldGrow, err := topo.PickForWrite(1, option, vl, 1)
+		if err != nil {
+			t.Fatalf("pick: %v", err)
+		}
+		return shouldGrow
+	}
+	if !pick("") {
+		t.Fatal("the write that crowded the last volume asked for no growth")
+	}
+	if pick("") {
+		t.Error("a write in the same pulse looked again at whether growth can run")
+	}
+	if !pick("dc1") {
+		t.Error("a write that crowded the data center did not ask because a write elsewhere did")
+	}
+	vl.growthChecks[growthLocation{}] = time.Now().Add(-time.Duration(topo.pulse) * time.Second)
+	if !pick("") {
+		t.Error("a write a pulse later did not ask again for the growth nobody claimed")
+	}
+}

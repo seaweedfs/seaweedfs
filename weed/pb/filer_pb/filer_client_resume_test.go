@@ -19,7 +19,9 @@ type failoverClient struct {
 	SeaweedFilerClient
 	names      []string
 	breakAfter int
-	requests   []*ListEntriesRequest
+	// positions are what the listings in turn are complete through; 7 if not given
+	positions []int64
+	requests  []*ListEntriesRequest
 }
 
 func (c *failoverClient) WithFilerClient(_ bool, fn func(SeaweedFilerClient) error) error {
@@ -34,7 +36,10 @@ func (c *failoverClient) GetDataCenter() string                 { return "" }
 
 func (c *failoverClient) ListEntries(_ context.Context, in *ListEntriesRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[ListEntriesResponse], error) {
 	c.requests = append(c.requests, in)
-	stream := &failoverStream{end: io.EOF}
+	stream := &failoverStream{end: io.EOF, position: 7}
+	if n := len(c.requests); n <= len(c.positions) {
+		stream.position = c.positions[n-1]
+	}
 	for _, name := range c.names {
 		if name > in.StartFromFileName && uint32(len(stream.names)) < in.Limit {
 			stream.names = append(stream.names, name)
@@ -48,8 +53,9 @@ func (c *failoverClient) ListEntries(_ context.Context, in *ListEntriesRequest, 
 
 type failoverStream struct {
 	grpc.ClientStream
-	names []string
-	end   error
+	names    []string
+	end      error
+	position int64
 }
 
 func (s *failoverStream) Trailer() metadata.MD { return nil }
@@ -60,7 +66,7 @@ func (s *failoverStream) Recv() (*ListEntriesResponse, error) {
 	}
 	name := s.names[0]
 	s.names = s.names[1:]
-	return &ListEntriesResponse{Entry: &Entry{Name: name}, SnapshotTsNs: 7}, nil
+	return &ListEntriesResponse{Entry: &Entry{Name: name}, SnapshotTsNs: s.position}, nil
 }
 
 // A listing that another filer takes over hands every entry out once, within
@@ -81,6 +87,23 @@ func TestListingResumesOnTheNextFiler(t *testing.T) {
 		if breakAfter == 3 && c.requests[1].SnapshotTsNs != 7 {
 			t.Errorf("resumed on snapshot %d, want 7", c.requests[1].SnapshotTsNs)
 		}
+	}
+}
+
+// Entries a filer listed with no position stay without one when a filer that
+// has a position lists the rest.
+func TestResumedListingClaimsNoPositionForWhatItTook(t *testing.T) {
+	c := &failoverClient{names: []string{"a", "b", "c"}, breakAfter: 2, positions: []int64{0, 7}}
+	var got []string
+	snapshot, err := ReadDirAllEntriesWithSnapshot(context.Background(), c, util.FullPath("/dir"), "", func(entry *Entry, _ bool) error {
+		got = append(got, entry.Name)
+		return nil
+	})
+	if err != nil || !slices.Equal(got, []string{"a", "b", "c"}) {
+		t.Fatalf("listed %v, %v; want [a b c]", got, err)
+	}
+	if snapshot != 0 {
+		t.Errorf("the listing claims position %d", snapshot)
 	}
 }
 

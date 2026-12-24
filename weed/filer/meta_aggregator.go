@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,6 +64,12 @@ type MetaAggregator struct {
 	// peerSharesStore marks followed peers whose store signature matched this
 	// filer's when their subscription last connected. Guarded by peerChansLock.
 	peerSharesStore map[pb.ServerAddress]bool
+	// peerCapabilities is what followed peers reported as their capabilities
+	// when their subscription last connected. Guarded by peerChansLock.
+	peerCapabilities map[pb.ServerAddress][]string
+	// leftSharedStore holds when removed peers that shared this filer's store
+	// left (RanOnThisStore), for peerResumeRetention. Guarded by peerChansLock.
+	leftSharedStore map[pb.ServerAddress]int64
 	// storeShared stays set once any followed peer has shared this store.
 	storeShared atomic.Bool
 	// lowWatermarkTsNs and lowFlushWatermarkTsNs are the last minima signalled
@@ -131,6 +138,8 @@ func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
+		peerCapabilities:       make(map[pb.ServerAddress][]string),
+		leftSharedStore:        make(map[pb.ServerAddress]int64),
 	}
 	t.peerSubscribeLoop = t.loopSubscribeToOneFiler
 	t.peerLogDirLister = t.readPeerLogDir
@@ -165,6 +174,7 @@ func (ma *MetaAggregator) OnPeerUpdate(update *master_pb.ClusterNodeUpdate, star
 		}
 		stopChan := make(chan struct{})
 		ma.peerChans[address] = stopChan
+		delete(ma.leftSharedStore, address)
 		if address != ma.self {
 			ma.noteRemotePeerArrivalLocked()
 		}
@@ -189,7 +199,17 @@ func (ma *MetaAggregator) removePeerLocked(address pb.ServerAddress) {
 		delete(ma.peerChans, address)
 	}
 	delete(ma.peerUnreachableSinceNs, address)
+	now := time.Now().UnixNano()
+	for peer, leftAtNs := range ma.leftSharedStore {
+		if now-leftAtNs > int64(peerResumeRetention) {
+			delete(ma.leftSharedStore, peer)
+		}
+	}
+	if ma.peerSharesStore[address] {
+		ma.leftSharedStore[address] = now
+	}
 	delete(ma.peerSharesStore, address)
+	delete(ma.peerCapabilities, address)
 	// Only mark: dropping the watermarks at once would let subscribers
 	// advance past a flapping peer's unflushed events (see peerRemovedAtNs).
 	ma.markPeerWatermarkRemoved(address)
@@ -315,13 +335,15 @@ func (ma *MetaAggregator) notePeerReachable(peer pb.ServerAddress, stopChan <-ch
 	ma.initPeerWatermark(peer)
 }
 
-// notePeerStore records whether peer runs on this filer's store. A subscription
-// the master has removed meanwhile must not record it.
-func (ma *MetaAggregator) notePeerStore(peer pb.ServerAddress, stopChan <-chan struct{}, sharesStore bool) {
+// notePeerStore records whether peer runs on this filer's store, and the
+// capabilities it reported. A subscription the master has removed meanwhile
+// must not record them.
+func (ma *MetaAggregator) notePeerStore(peer pb.ServerAddress, stopChan <-chan struct{}, sharesStore bool, capabilities []string) {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
 	if ma.peerChans[peer] == stopChan {
 		ma.peerSharesStore[peer] = sharesStore
+		ma.peerCapabilities[peer] = capabilities
 		if sharesStore && !peer.Equals(ma.self) {
 			ma.storeShared.Store(true)
 		}
@@ -335,6 +357,24 @@ func (ma *MetaAggregator) SharesStore(peer pb.ServerAddress) bool {
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
 	return ma.peerSharesStore[peer]
+}
+
+// PeerHasCapability reports whether peer is followed and reported capability,
+// which a filer that predates it does not.
+func (ma *MetaAggregator) PeerHasCapability(peer pb.ServerAddress, capability string) bool {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	return slices.Contains(ma.peerCapabilities[peer], capability)
+}
+
+// RanOnThisStore is SharesStore that keeps its answer for a removed peer. The
+// master removes a filer that crashed at once, while the lock ring names it as
+// a write owner until its cooling-off window ends.
+func (ma *MetaAggregator) RanOnThisStore(peer pb.ServerAddress) bool {
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	_, left := ma.leftSharedStore[peer]
+	return ma.peerSharesStore[peer] || left
 }
 
 // PeerOnOtherStore returns a followed peer not known to run on this filer's
@@ -798,7 +838,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		}
 	}()
 
-	peerSignature, peerDigest, err := ma.readFilerStoreSignature(ctx, peer)
+	peerSignature, peerDigest, capabilities, err := ma.readFilerStoreSignature(ctx, peer)
 	if err != nil {
 		return lastTsNs, fmt.Errorf("%w %s: %v", errPeerUnreachable, peer, err)
 	}
@@ -806,13 +846,13 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 		glog.Errorf("%v", err)
 		// A peer back at the same address may run on another store than the
 		// one recorded for it.
-		ma.notePeerStore(peer, stopChan, false)
+		ma.notePeerStore(peer, stopChan, false, capabilities)
 		// A refused peer counts as unreachable, so the loop retires it from the
 		// low watermarks instead of letting its zero hold every subscriber.
 		return lastTsNs, fmt.Errorf("%w %s: %v", errPeerUnreachable, peer, err)
 	}
 	ma.notePeerReachable(peer, stopChan)
-	ma.notePeerStore(peer, stopChan, peerSignature == f.Signature)
+	ma.notePeerStore(peer, stopChan, peerSignature == f.Signature, capabilities)
 
 	// when filer store is not shared by multiple filers
 	if peerSignature != f.Signature {
@@ -901,6 +941,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			// so Replay must keep ordering by it after TsNs is restamped.
 			event.MutationTsNs = peerTsNs
 		}
+		f.notePeerWrites(event)
 		tsNs, err := ma.MetaLogBuffer.AddDataToBufferAndGetTs([]byte(dir), data, event.TsNs)
 		if err != nil {
 			glog.Errorf("failed to add data to log buffer for %s: %v", dir, err)
@@ -949,6 +990,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			return fmt.Errorf("subscribe: %w", err)
 		}
 
+		clock := peerClock{peer: peer, inflight: &f.metaLogInflight}
 		processOne := func(event *filer_pb.SubscribeMetadataResponse) error {
 			// Bail promptly on stop; a cancelled stream may still deliver
 			// queued events while unwinding, and replaying them now only
@@ -966,6 +1008,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			f.onMetadataChangeEvent(event)
 			lastTsNs = peerTsNs
 			ma.advancePeerWatermark(peer, peerTsNs)
+			clock.event(time.Now())
 			return nil
 		}
 
@@ -1022,6 +1065,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 				if batchedEvent.EventNotification == nil {
 					if batchedEvent.TsNs > 0 {
 						ma.advancePeerWatermark(peer, batchedEvent.TsNs)
+						clock.claim(batchedEvent.TsNs, time.Now())
 					}
 					continue
 				}
@@ -1035,6 +1079,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			// last real event.
 			if resp.EventNotification == nil && len(resp.Events) == 0 && resp.TsNs > 0 {
 				ma.advancePeerWatermark(peer, resp.TsNs)
+				clock.claim(resp.TsNs, time.Now())
 			}
 			if resp.FlushedTsNs > 0 {
 				ma.advancePeerFlushWatermark(peer, resp.FlushedTsNs)
@@ -1175,9 +1220,10 @@ func (f *Filer) applyTraversedEntry(ctx context.Context, entry *Entry, peerTsNs 
 	return nil
 }
 
-// readFilerStoreSignature returns a peer filer's store signature and the
-// digest it reports, empty for a filer that predates the setting.
-func (ma *MetaAggregator) readFilerStoreSignature(ctx context.Context, peer pb.ServerAddress) (sig int32, digest string, err error) {
+// readFilerStoreSignature returns a peer filer's store signature, the digest
+// it reports, empty for a filer that predates the setting, and its
+// capabilities.
+func (ma *MetaAggregator) readFilerStoreSignature(ctx context.Context, peer pb.ServerAddress) (sig int32, digest string, capabilities []string, err error) {
 	err = pb.WithFilerClient(false, 0, peer, ma.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.GetFilerConfiguration(ma.filer.peerCallContext(ctx), &filer_pb.GetFilerConfigurationRequest{})
 		if err != nil {
@@ -1185,6 +1231,7 @@ func (ma *MetaAggregator) readFilerStoreSignature(ctx context.Context, peer pb.S
 		}
 		sig = resp.Signature
 		digest = resp.Digest
+		capabilities = resp.Capabilities
 		return nil
 	})
 	return

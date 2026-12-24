@@ -115,10 +115,18 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	intake := vs.enterUploadIntake(ctx, r, volumeId)
+	defer intake.done()
+	// Memory may have run short while the upload waited.
+	if intake != nil && vs.refuseUploadForMemoryPressure(w, r) {
+		return
+	}
+
 	bytesBuffer := buffer_pool.SyncPoolGetBuffer()
 	defer buffer_pool.SyncPoolPutBuffer(bytesBuffer)
 
 	reqNeedle, originalSize, contentMd5, ne := needle.CreateNeedleFromRequest(r, vs.FixJpgOrientation, vs.fileSizeLimitBytes, bytesBuffer)
+	intake.bodyRead()
 	if ne != nil {
 		stats.VolumeServerFileWriteFailures.Inc()
 		writeJsonError(w, r, http.StatusBadRequest, ne)

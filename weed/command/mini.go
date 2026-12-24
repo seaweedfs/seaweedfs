@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"math/bits"
 	"net"
 	"net/http"
@@ -411,6 +412,7 @@ Notes:
 var (
 	miniIp                          = cmdMini.Flag.String("ip", util.DetectedHostAddress(), "ip or server name, also used as identifier")
 	miniBindIp                      = cmdMini.Flag.String("ip.bind", "0.0.0.0", "ip address to bind to. If empty, default to same as -ip option.")
+	miniStopTimeoutSeconds          = cmdMini.Flag.Int64("stopTimeoutSeconds", 0, "cap in seconds on each wait of a shutdown: for the admin, S3 and worker clients to stop, for the S3 gateway's open requests, for running maintenance tasks, and for the volume server's open requests and their connections. 0 keeps each wait's default")
 	miniTimeout                     = cmdMini.Flag.Int("idleTimeout", 30, "connection idle seconds")
 	miniDataCenter                  = cmdMini.Flag.String("dataCenter", "", "current volume server's data center name")
 	miniRack                        = cmdMini.Flag.String("rack", "", "current volume server's rack name")
@@ -440,6 +442,17 @@ func getBindIp() string {
 		return *miniBindIp
 	}
 	return *miniIp
+}
+
+func miniStopTimeout() time.Duration {
+	seconds := *miniStopTimeoutSeconds
+	if seconds <= 0 {
+		return 0
+	}
+	if seconds > int64(math.MaxInt64/time.Second) {
+		seconds = int64(math.MaxInt64 / time.Second)
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 // initMiniCommonFlags initializes common mini flags
@@ -1735,6 +1748,8 @@ func runMini(cmd *Command, args []string) bool {
 	// gRPC graceful-stop at 1s so Ctrl+C returns quickly instead of sitting
 	// on the default 10s waiting for background subscription streams.
 	miniFilerOptions.gracefulStopTimeout = 1 * time.Second
+	miniOptions.v.gracefulStopTimeout = miniStopTimeout()
+	miniS3Options.gracefulStopTimeout = miniStopTimeout()
 
 	// Mirror weed server: fall back to -volume.disk so the filer's default
 	// disk type still tags metadata-log assigns when only -volume.disk is set.
@@ -1761,7 +1776,11 @@ func runMini(cmd *Command, args []string) bool {
 	// registered theirs. Under grace's LIFO firing, this hook runs FIRST on
 	// Ctrl+C so admin/s3/webdav drain before filer/volume/master tear down.
 	grace.OnInterrupt(func() {
-		triggerMiniClientsShutdown(10 * time.Second)
+		clients := 10 * time.Second
+		if miniStopTimeout() > 0 {
+			clients = miniStopTimeout()
+		}
+		triggerMiniClientsShutdown(clients)
 	})
 
 	// Create the requested bucket(s) (if any) before announcing readiness.
@@ -1979,13 +1998,11 @@ func startMiniService(name string, fn func(), port int) {
 func waitForServiceReady(name string, port int, bindIp string) {
 	address := "http://" + util.JoinHostPort(bindIp, port)
 	healthAddr := getHealthCheckAddr(address)
-	maxAttempts := 30 // 30 * 200ms = 6 seconds max wait
-	attempt := 0
 	client := &http.Client{
 		Timeout: 200 * time.Millisecond,
 	}
 
-	for attempt < maxAttempts {
+	for deadline := time.Now().Add(6 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		resp, err := client.Get(healthAddr)
 		if err == nil {
 			resp.Body.Close()
@@ -1994,8 +2011,6 @@ func waitForServiceReady(name string, port int, bindIp string) {
 			}
 			return
 		}
-		attempt++
-		time.Sleep(200 * time.Millisecond)
 	}
 
 	// Service failed to become ready, log warning but don't fail startup
@@ -2346,6 +2361,7 @@ func startMiniWorker(workerDir string) {
 		TaskRequestInterval: 5 * time.Second,
 		BaseWorkingDir:      workerDir,
 		GrpcDialOption:      grpcDialOption,
+		StopTimeout:         miniStopTimeout(),
 	}
 
 	// Create worker instance

@@ -132,7 +132,7 @@ func TestForwardedStreamRenameEntryRefusedByNonOwner(t *testing.T) {
 	err := c.fsA.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
 		OldDirectory: dir, OldName: name, NewDirectory: dir, NewName: name + ".renamed",
 	}, &renameTestStream{})
-	if !isNotWriteOwner(err) {
+	if !filer_pb.IsNotWriteOwner(err) {
 		t.Fatalf("B applied or failed otherwise a rename its ring gives to A: %v", err)
 	}
 	if _, err := storeB.FindEntry(context.Background(), p); err != nil {

@@ -54,6 +54,7 @@ pub struct VolumeServerState {
     pub inflight_download_bytes: AtomicI64,
     /// Notify waiters when inflight bytes decrease.
     pub upload_notify: tokio::sync::Notify,
+    pub upload_intakes: crate::server::upload_intake::UploadIntakes,
     pub download_notify: tokio::sync::Notify,
     /// Data center name from config.
     pub data_center: String,
@@ -138,6 +139,11 @@ pub struct VolumeServerState {
     /// same volume files.
     pub ec_decodes_in_flight:
         std::sync::Mutex<std::collections::HashSet<crate::storage::types::VolumeId>>,
+    /// Volumes with a tier move in flight. A second move would rewrite the
+    /// .dat the first one is installing or already serving. Mirrors Go's
+    /// tierMovesInFlight.
+    pub tier_moves_in_flight:
+        std::sync::Mutex<std::collections::HashSet<crate::storage::types::VolumeId>>,
     /// Volumes whose EC decode is in its publishing tail (journal catch-up,
     /// .idx write, compaction). Local .ecj appenders wait on
     /// `ec_decode_tail_notify` while their vid is listed, so no committed
@@ -156,6 +162,10 @@ pub struct VolumeServerState {
     pub volume_copies_in_flight: std::sync::Arc<
         std::sync::Mutex<std::collections::HashSet<crate::storage::types::VolumeId>>,
     >,
+    /// Whether new data requests are refused because the container is near
+    /// its memory limit (-memoryRefusePercent). Never refuses unless main
+    /// starts its sampler. Mirrors Go's process-wide mempressure monitor.
+    pub memory_pressure: Arc<crate::memory_pressure::MemoryPressure>,
 }
 
 impl VolumeServerState {

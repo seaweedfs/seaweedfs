@@ -30,9 +30,9 @@ func gracefulStopGrpc(grpcS *grpc.Server, timeout time.Duration) {
 }
 
 // newGracefulShutdown joins shutdown callers while gRPC and HTTP drain concurrently.
-func newGracefulShutdown(stopGrpc, closeServer func(), httpServers ...*http.Server) func() {
+func newGracefulShutdown(timeout time.Duration, stopGrpc, closeServer func(), httpServers ...*http.Server) func() {
 	return sync.OnceFunc(func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		var drained sync.WaitGroup
 		drained.Add(1)

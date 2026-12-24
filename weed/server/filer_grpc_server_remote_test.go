@@ -27,23 +27,28 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestRemoteNotFoundCrossesTheVolumeServerHop(t *testing.T) {
+func TestRemoteSentinelsCrossTheVolumeServerHop(t *testing.T) {
 	loc := &remote_pb.RemoteStorageLocation{Name: "gcs1", Bucket: "bucket", Path: "/obj.bin"}
 	tests := map[string]struct {
 		volumeErr error
 		notFound  bool
+		changed   bool
 	}{
-		"remote object gone":       {volumeRemoteReadError(loc, fmt.Errorf("read: %w", remote_storage.ErrRemoteObjectNotFound)), true},
-		"remote read failure":      {volumeRemoteReadError(loc, errors.New("googleapi: Error 403: forbidden")), false},
-		"not found for other uses": {status.Error(codes.NotFound, "volume not found"), false},
-		"deadline":                 {status.Error(codes.DeadlineExceeded, "context deadline exceeded"), false},
-		"unavailable":              {status.Error(codes.Unavailable, "connection refused"), false},
+		"remote object gone":        {volumeRemoteReadError(loc, fmt.Errorf("read: %w", remote_storage.ErrRemoteObjectNotFound)), true, false},
+		"remote object replaced":    {volumeRemoteReadError(loc, fmt.Errorf("read: %w", remote_storage.ErrRemoteObjectChanged)), false, true},
+		"remote read failure":       {volumeRemoteReadError(loc, errors.New("googleapi: Error 403: forbidden")), false, false},
+		"not found for other uses":  {status.Error(codes.NotFound, "volume not found"), false, false},
+		"precondition of other use": {status.Error(codes.FailedPrecondition, "volume is read only"), false, false},
+		"deadline":                  {status.Error(codes.DeadlineExceeded, "context deadline exceeded"), false, false},
+		"unavailable":               {status.Error(codes.Unavailable, "connection refused"), false, false},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			filerErr := fetchAndWriteError("volume:8080", loc.Path, tt.volumeErr)
 			assert.Equal(t, tt.notFound, errors.Is(filerErr, remote_storage.ErrRemoteObjectNotFound))
 			assert.Equal(t, tt.notFound, status.Code(cacheRemoteObjectError(filerErr)) == codes.NotFound)
+			assert.Equal(t, tt.changed, errors.Is(filerErr, remote_storage.ErrRemoteObjectChanged))
+			assert.Equal(t, tt.changed, status.Code(cacheRemoteObjectError(filerErr)) == codes.FailedPrecondition)
 		})
 	}
 }

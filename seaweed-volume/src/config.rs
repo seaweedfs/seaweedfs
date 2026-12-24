@@ -212,6 +212,12 @@ pub struct Cli {
     )]
     pub inflight_upload_data_timeout: std::time::Duration,
 
+    /// Refuse new reads and uploads with 503 while the container's memory in
+    /// use (cgroup v2, clean file cache excluded) is at or above this percent
+    /// of its limit, and admit them again 10 points lower; 0 disables.
+    #[arg(long = "memoryRefusePercent", default_value_t = 0)]
+    pub memory_refuse_percent: i32,
+
     /// Inflight download data wait timeout of volume servers.
     /// Go `time.Duration` syntax: `300ms`, `1.5h`, `2h45m`; a bare number other than `0` is rejected.
     #[arg(
@@ -315,6 +321,9 @@ pub struct VolumeServerConfig {
     pub concurrent_upload_limit: i64,
     pub concurrent_download_limit: i64,
     pub inflight_upload_data_timeout: std::time::Duration,
+    /// Refuse new data requests at this percent of the container memory
+    /// limit; 0 disables.
+    pub memory_refuse_percent: i32,
     pub inflight_download_data_timeout: std::time::Duration,
     pub has_slow_read: bool,
     pub read_buffer_size_mb: u32,
@@ -1003,6 +1012,8 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
     };
     let dat_read_mode =
         DatReadMode::parse(&cli.dat_read_mode).unwrap_or_else(|e| panic!("-dat.readMode: {e}"));
+    crate::memory_pressure::validate_refuse_percent(cli.memory_refuse_percent)
+        .unwrap_or_else(|e| panic!("-memoryRefusePercent: {e}"));
 
     // Parse security config from TOML file
     let sec = parse_security_config_with_env(&cli.security_file, env);
@@ -1051,6 +1062,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         concurrent_upload_limit: cli.concurrent_upload_limit_mb as i64 * 1024 * 1024,
         concurrent_download_limit: cli.concurrent_download_limit_mb as i64 * 1024 * 1024,
         inflight_upload_data_timeout: cli.inflight_upload_data_timeout,
+        memory_refuse_percent: cli.memory_refuse_percent,
         inflight_download_data_timeout: cli.inflight_download_data_timeout,
         fsync_min_batch_bytes: cli.fsync_min_batch_bytes,
         fsync_min_batch_requests: cli.fsync_min_batch_requests,
@@ -2139,6 +2151,39 @@ mod tests {
             &|_| None,
         );
         assert_eq!(cfg.dat_read_mode, DatReadMode::Direct);
+    }
+
+    /// -memoryRefusePercent is off by default, takes Go's single-dash form,
+    /// and refuses a mark the monitor cannot honour at startup, whether or not
+    /// the host has a cgroup memory limit.
+    #[test]
+    fn test_resolve_config_memory_refuse_percent() {
+        // The security-config search reads the working directory.
+        let _guard = process_state_lock();
+        let cfg = resolve_config_with_env(Cli::parse_from(["bin"]), &|_| None);
+        assert_eq!(cfg.memory_refuse_percent, 0);
+        let args = normalize_args_vec(vec!["bin".into(), "-memoryRefusePercent=85".into()]);
+        let cfg = resolve_config_with_env(Cli::parse_from(args), &|_| None);
+        assert_eq!(cfg.memory_refuse_percent, 85);
+
+        for value in ["-1", "5", "10", "101"] {
+            let cli = Cli::parse_from(["bin", &format!("--memoryRefusePercent={value}")]);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                resolve_config_with_env(cli, &|_| None).memory_refuse_percent
+            }));
+            let payload = match outcome {
+                Ok(percent) => panic!("-memoryRefusePercent={value} was accepted as {percent}"),
+                Err(payload) => payload,
+            };
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                message.contains("-memoryRefusePercent") && message.contains("between 11 and 100"),
+                "{value}: unexpected panic message {message:?}"
+            );
+        }
     }
 
     #[test]

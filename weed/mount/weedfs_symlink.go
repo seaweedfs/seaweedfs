@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -31,7 +32,7 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 	entryFullPath := dirPath.Child(name)
 
 	createTime := time.Now()
-	now := createTime.Unix()
+	now, nowNs := createTime.Unix(), createStampNs(createTime)
 	// Pre-allocate the mount's local inode so the filer stores the same
 	// object identity we report to the kernel below. Without this, the filer
 	// assigns its own inode and subsequent cached reads would disagree with
@@ -44,8 +45,10 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 			IsDirectory: false,
 			Attributes: &filer_pb.FuseAttributes{
 				Mtime:         now,
+				MtimeNs:       nowNs,
 				Crtime:        now,
 				Ctime:         now,
+				CtimeNs:       nowNs,
 				FileMode:      uint32(os.FileMode(0777) | os.ModeSymlink),
 				Uid:           header.Uid,
 				Gid:           header.Gid,
@@ -64,7 +67,14 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
 
-	resp, err := wfs.streamCreateEntry(context.Background(), request, nil)
+	var answerLost atomic.Bool
+	resp, err := wfs.streamCreateEntry(context.Background(), request, &answerLost)
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
+		if stored, tsNs := wfs.ownExclusiveCreate(dirPath, request.Entry); stored != nil {
+			glog.V(0).Infof("symlink %s: %v, but the link is this symlink's own: its answer was lost", entryFullPath, err)
+			resp, err = &filer_pb.CreateEntryResponse{MetadataEvent: ownCreateEvent(dirPath, stored, tsNs)}, nil
+		}
+	}
 	if err == nil {
 		event := resp.GetMetadataEvent()
 		if event == nil {

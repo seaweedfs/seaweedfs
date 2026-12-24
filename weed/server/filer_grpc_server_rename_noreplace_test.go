@@ -52,14 +52,18 @@ func TestStreamRenameFailIfTargetExists(t *testing.T) {
 	}
 }
 
-// The filer advertises the check, so a mount can refuse before sending.
+// The filer advertises the check, so a mount can refuse before sending, and that
+// it takes such a rename by its target, so a filer sends one only where it is
+// taken.
 func TestFilerAdvertisesRenameNoReplace(t *testing.T) {
 	fs := newCheckWithMasterFilerServer()
 	resp, err := fs.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
 	if err != nil {
 		t.Fatalf("GetFilerConfiguration: %v", err)
 	}
-	if !slices.Contains(resp.GetCapabilities(), filer_pb.CapabilityRenameNoReplace) {
-		t.Fatalf("capabilities %v lack %q", resp.GetCapabilities(), filer_pb.CapabilityRenameNoReplace)
+	for _, capability := range []string{filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityRenameByTarget} {
+		if !slices.Contains(resp.GetCapabilities(), capability) {
+			t.Fatalf("capabilities %v lack %q", resp.GetCapabilities(), capability)
+		}
 	}
 }

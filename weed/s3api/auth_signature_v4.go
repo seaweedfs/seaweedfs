@@ -191,6 +191,9 @@ func parseSignV4(v4Auth string) (sv signValues, aec s3err.ErrorCode) {
 	var err s3err.ErrorCode
 	// Save credential values.
 	signV4Values.Credential, err = parseCredentialHeader(authFields[0])
+	if err == s3err.ErrMalformedCredentialDate {
+		err = s3err.ErrAuthorizationHeaderMalformedCredentialDate
+	}
 	if err != s3err.ErrNone {
 		return sv, err
 	}

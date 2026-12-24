@@ -11,6 +11,10 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -287,21 +291,229 @@ func TestAtomicRenameRunsAgainAfterConcurrentWrite(t *testing.T) {
 	}
 }
 
+// weed mount saves the times of a directory a second after a file was made in
+// it. One below a directory being renamed, a checkpoint just written, makes
+// TiKV refuse the rename's commit like a write to a renamed file does: the
+// rename runs again, and its client hears of it once, after the commit.
+func TestRenameOfDirectoryRunsAgainAfterConcurrentWrite(t *testing.T) {
+	for _, streamed := range []bool{true, false} {
+		t.Run(map[bool]string{true: "stream", false: "atomic"}[streamed], func(t *testing.T) {
+			store := newTxnRenameStore()
+			store.entries["/ckpt/tmp"] = newDirectoryEntry("/ckpt/tmp", 101)
+			store.entries["/ckpt/tmp/model"] = newDirectoryEntry("/ckpt/tmp/model", 102)
+			store.entries["/ckpt/tmp/model/w0"] = fileEntryWithChunk("/ckpt/tmp/model/w0", 103, "1,0a01")
+			saved := newDirectoryEntry("/ckpt/tmp/model", 102)
+			saved.Mtime = saved.Mtime.Add(time.Minute)
+			flushedWhileRenaming(store, "/ckpt/tmp/model", saved)
+			queue := &captureQueue{}
+			swapNotificationQueue(t, queue)
+			server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+			stream := &commitStampedStream{store: store}
+
+			var err error
+			if streamed {
+				err = server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+					OldDirectory: "/ckpt", OldName: "tmp", NewDirectory: "/ckpt", NewName: "step-1",
+				}, stream)
+			} else {
+				_, err = server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+					OldDirectory: "/ckpt", OldName: "tmp", NewDirectory: "/ckpt", NewName: "step-1",
+				})
+			}
+			if err != nil {
+				t.Fatalf("rename: %v, want it to run again after the conflict", err)
+			}
+			if got := store.commitCount(); got != 2 {
+				t.Fatalf("commits = %d, want 2", got)
+			}
+			checkRenamedFile(t, store, "/ckpt/tmp/model/w0", "/ckpt/step-1/model/w0", "1,0a01")
+			moved, err := store.renameTestStore.FindEntry(context.Background(), "/ckpt/step-1/model")
+			if err != nil || !moved.Mtime.Equal(saved.Mtime) {
+				t.Fatalf("/ckpt/step-1/model = %+v, %v, want the times saved meanwhile", moved, err)
+			}
+			if events := queue.snapshot(); len(events) != 3 {
+				t.Fatalf("metadata events = %d, want one for each of the 3 entries moved", len(events))
+			}
+			if !streamed {
+				return
+			}
+			if len(stream.sent) != 6 {
+				t.Fatalf("client got %d responses, want the committed run's 6", len(stream.sent))
+			}
+			for i, commits := range stream.at {
+				if commits != 2 {
+					t.Fatalf("response %d went out after %d commits, want only after the rename committed", i, commits)
+				}
+			}
+		})
+	}
+}
+
+// waitedForStream notes when its client got a response without entries while
+// the store committed, and after the rename's own.
+type waitedForStream struct {
+	commitStampedStream
+	own        int
+	committing chan struct{}
+	heard      chan struct{}
+}
+
+func closeOnce(c chan struct{}) {
+	select {
+	case <-c:
+	default:
+		close(c)
+	}
+}
+
+func (s *waitedForStream) Send(resp *filer_pb.StreamRenameEntryResponse) error {
+	switch {
+	case resp.EventNotification.GetOldEntry() != nil:
+		s.own++
+	case s.own == 0 && s.store.commitCount() == 1:
+		closeOnce(s.committing)
+	case s.own == 4:
+		closeOnce(s.heard)
+	}
+	return s.commitStampedStream.Send(resp)
+}
+
+// slowQueue takes an event only once the client heard from the rename again.
+type slowQueue struct {
+	captureQueue
+	heard chan struct{}
+}
+
+func (q *slowQueue) SendMessage(key string, message proto.Message) error {
+	select {
+	case <-q.heard:
+	case <-time.After(10 * time.Second):
+		return errors.New("the client heard nothing while the rename finished")
+	}
+	return q.captureQueue.SendMessage(key, message)
+}
+
+// A client gives a rename up that it hears nothing from. One that holds its
+// responses, waits on its store, or takes long to finish, sends some without
+// entries, which move nothing there.
+func TestStreamRenameKeepsItsClientWaiting(t *testing.T) {
+	defer func(d time.Duration) { renameKeepAlive = d }(renameKeepAlive)
+	renameKeepAlive = time.Millisecond
+	store := newTxnRenameStore()
+	store.entries["/ckpt/tmp"] = newDirectoryEntry("/ckpt/tmp", 101)
+	store.entries["/ckpt/tmp/w0"] = fileEntryWithChunk("/ckpt/tmp/w0", 102, "1,0a01")
+	committing, heard := make(chan struct{}), make(chan struct{})
+	store.refuse = func(int) error {
+		select {
+		case <-committing:
+			return nil
+		case <-time.After(10 * time.Second):
+			return errors.New("the client heard nothing while the store committed")
+		}
+	}
+	queue := &slowQueue{heard: heard}
+	swapNotificationQueue(t, queue)
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	stream := &waitedForStream{commitStampedStream: commitStampedStream{store: store}, committing: committing, heard: heard}
+
+	if err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+		OldDirectory: "/ckpt", OldName: "tmp", NewDirectory: "/ckpt", NewName: "step-1",
+	}, stream); err != nil {
+		t.Fatalf("StreamRenameEntry: %v", err)
+	}
+	for i, resp := range stream.sent {
+		event := resp.EventNotification
+		if event == nil {
+			t.Fatalf("response %d has no event: older mounts read it unchecked", i)
+		}
+		if event.OldEntry != nil && stream.at[i] == 0 {
+			t.Fatalf("response %d has entries before the commit: %+v", i, event)
+		}
+	}
+	if stream.own != 4 {
+		t.Fatalf("client got %d responses of the rename, want 4", stream.own)
+	}
+	if events := queue.snapshot(); len(events) != 2 {
+		t.Fatalf("metadata events = %d, want 2: the client hears from the rename while it finishes", len(events))
+	}
+}
+
+// slowLookupStore answers its first lookup only once the client heard from
+// the rename.
+type slowLookupStore struct {
+	*txnRenameStore
+	looked bool
+	heard  chan struct{}
+}
+
+func (s *slowLookupStore) FindEntry(ctx context.Context, p util.FullPath) (*filer.Entry, error) {
+	if !s.looked {
+		s.looked = true
+		select {
+		case <-s.heard:
+		case <-time.After(10 * time.Second):
+			return nil, errors.New("the client heard nothing while the source was looked up")
+		}
+	}
+	return s.txnRenameStore.FindEntry(ctx, p)
+}
+
+// heardStream notes when its client got a response without entries.
+type heardStream struct {
+	commitStampedStream
+	heard chan struct{}
+}
+
+func (s *heardStream) Send(resp *filer_pb.StreamRenameEntryResponse) error {
+	if resp.EventNotification.GetOldEntry() == nil && resp.EventNotification.GetNewEntry() == nil {
+		closeOnce(s.heard)
+	}
+	return s.commitStampedStream.Send(resp)
+}
+
+// The source is looked up before the rename's path locks, and may take as
+// long as any other store read.
+func TestStreamRenameKeepsItsClientWaitingForTheSource(t *testing.T) {
+	defer func(d time.Duration) { renameKeepAlive = d }(renameKeepAlive)
+	renameKeepAlive = time.Millisecond
+	txnStore := newTxnRenameStore()
+	txnStore.entries["/ckpt/tmp"] = newDirectoryEntry("/ckpt/tmp", 101)
+	heard := make(chan struct{})
+	store := &slowLookupStore{txnRenameStore: txnStore, heard: heard}
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	stream := &heardStream{commitStampedStream: commitStampedStream{store: txnStore}, heard: heard}
+
+	if err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+		OldDirectory: "/ckpt", OldName: "tmp", NewDirectory: "/ckpt", NewName: "step-1",
+	}, stream); err != nil {
+		t.Fatalf("StreamRenameEntry: %v", err)
+	}
+	if _, err := txnStore.FindEntry(context.Background(), "/ckpt/step-1"); err != nil {
+		t.Fatalf("renamed directory: %v", err)
+	}
+}
+
 // A rename the store refuses for good must not reach the client: weed mount
 // applies each response as it arrives, and would hold the file under a name
 // the filer never gave it.
 func TestStreamRenameRefusedCommitSendsNothing(t *testing.T) {
+	unavailable := func(int) error { return errors.New("region is unavailable") }
 	for _, tc := range []struct {
 		name        string
+		source      string
 		refuse      func(commit int) error
 		wantCommits int
 	}{
-		{"other error", func(int) error { return errors.New("region is unavailable") }, 1},
-		{"conflicts every time", writeConflict, renameAttempts},
+		{"other error", ".tmpA", unavailable, 1},
+		{"conflicts every time", ".tmpA", writeConflict, renameAttempts},
+		{"directory, other error", "tmp", unavailable, 1},
+		{"directory, conflicts every time", "tmp", writeConflict, renameAttempts},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTxnRenameStore()
 			store.entries["/ckpt/.tmpA"] = fileEntryWithChunk("/ckpt/.tmpA", 101, "1,0a01")
+			store.entries["/ckpt/tmp"] = newDirectoryEntry("/ckpt/tmp", 102)
+			store.entries["/ckpt/tmp/w0"] = fileEntryWithChunk("/ckpt/tmp/w0", 103, "2,0b02")
 			store.refuse = tc.refuse
 			queue := &captureQueue{}
 			swapNotificationQueue(t, queue)
@@ -309,7 +521,7 @@ func TestStreamRenameRefusedCommitSendsNothing(t *testing.T) {
 			stream := &commitStampedStream{store: store}
 
 			err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
-				OldDirectory: "/ckpt", OldName: ".tmpA", NewDirectory: "/ckpt", NewName: "ema.safetensors",
+				OldDirectory: "/ckpt", OldName: tc.source, NewDirectory: "/ckpt", NewName: "ema.safetensors",
 			}, stream)
 			if err == nil || !strings.Contains(err.Error(), "move commit error") {
 				t.Fatalf("StreamRenameEntry = %v, want the commit error", err)
@@ -323,7 +535,7 @@ func TestStreamRenameRefusedCommitSendsNothing(t *testing.T) {
 			if events := queue.snapshot(); len(events) != 0 {
 				t.Fatalf("metadata events = %d for a rename that did not happen", len(events))
 			}
-			if _, err := store.renameTestStore.FindEntry(context.Background(), "/ckpt/.tmpA"); err != nil {
+			if _, err := store.renameTestStore.FindEntry(context.Background(), util.FullPath("/ckpt").Child(tc.source)); err != nil {
 				t.Fatalf("source after the refused rename: %v", err)
 			}
 			if _, err := store.renameTestStore.FindEntry(context.Background(), "/ckpt/ema.safetensors"); !errors.Is(err, filer_pb.ErrNotFound) {
@@ -333,55 +545,37 @@ func TestStreamRenameRefusedCommitSendsNothing(t *testing.T) {
 	}
 }
 
-// A directory's rename sends its children's events as it moves them, which
-// keeps its client from timing out on a long one; having sent them, it is
-// not run again.
-func TestStreamRenameOfDirectoryIsNotRunAgain(t *testing.T) {
-	store := newTxnRenameStore()
-	store.entries["/a"] = newDirectoryEntry("/a", 1)
-	store.entries["/a/f"] = fileEntryWithChunk("/a/f", 2, "1,0a01")
-	store.refuse = writeConflict
-	swapNotificationQueue(t, &captureQueue{})
-	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
-	stream := &commitStampedStream{store: store}
-
-	err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
-		OldDirectory: "/", OldName: "a", NewDirectory: "/", NewName: "b",
-	}, stream)
-	if err == nil || !strings.Contains(err.Error(), "move commit error") {
-		t.Fatalf("StreamRenameEntry = %v, want the commit error", err)
-	}
-	if got := store.commitCount(); got != 1 {
-		t.Fatalf("commits = %d, want 1: a directory rename is not run again", got)
-	}
-	if len(stream.sent) == 0 {
-		t.Fatal("a directory rename streams its events as it moves the entries")
-	}
-}
-
-// A file with a remote object is not run again: the move may have copied or
-// deleted that object, outside the store's transaction.
+// A file with a remote object is not run again, nor is a directory that holds
+// one: the move may have copied or deleted that object, outside the store's
+// transaction.
 func TestStreamRenameOfRemoteFileIsNotRunAgain(t *testing.T) {
-	store := newTxnRenameStore()
-	remote := fileEntryWithChunk("/ckpt/r.bin", 101, "1,0a01")
-	remote.Remote = &filer_pb.RemoteEntry{StorageName: "s3", RemoteSize: 10, RemoteMtime: 1}
-	store.entries["/ckpt/r.bin"] = remote
-	store.refuse = writeConflict
-	swapNotificationQueue(t, &captureQueue{})
-	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
-	stream := &commitStampedStream{store: store}
+	for _, source := range []string{"r.bin", "dir"} {
+		t.Run(source, func(t *testing.T) {
+			store := newTxnRenameStore()
+			store.entries["/ckpt/dir"] = newDirectoryEntry("/ckpt/dir", 101)
+			for i, p := range []string{"/ckpt/r.bin", "/ckpt/dir/r.bin"} {
+				remote := fileEntryWithChunk(p, uint64(102+i), "1,0a01")
+				remote.Remote = &filer_pb.RemoteEntry{StorageName: "s3", RemoteSize: 10, RemoteMtime: 1}
+				store.entries[p] = remote
+			}
+			store.refuse = writeConflict
+			swapNotificationQueue(t, &captureQueue{})
+			server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+			stream := &commitStampedStream{store: store}
 
-	err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
-		OldDirectory: "/ckpt", OldName: "r.bin", NewDirectory: "/ckpt", NewName: "s.bin",
-	}, stream)
-	if err == nil || !strings.Contains(err.Error(), "move commit error") {
-		t.Fatalf("StreamRenameEntry = %v, want the commit error", err)
-	}
-	if got := store.commitCount(); got != 1 {
-		t.Fatalf("commits = %d, want 1: a remote file's rename is not run again", got)
-	}
-	if len(stream.sent) != 0 {
-		t.Fatalf("client got %d responses for a rename that did not happen", len(stream.sent))
+			err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+				OldDirectory: "/ckpt", OldName: source, NewDirectory: "/ckpt", NewName: "s.bin",
+			}, stream)
+			if err == nil || !strings.Contains(err.Error(), "move commit error") {
+				t.Fatalf("StreamRenameEntry = %v, want the commit error", err)
+			}
+			if got := store.commitCount(); got != 1 {
+				t.Fatalf("commits = %d, want 1: a remote file's rename is not run again", got)
+			}
+			if len(stream.sent) != 0 {
+				t.Fatalf("client got %d responses for a rename that did not happen", len(stream.sent))
+			}
+		})
 	}
 }
 
@@ -434,20 +628,25 @@ func (s *renameLiveStream) Send(resp *filer_pb.StreamRenameEntryResponse) error 
 }
 
 // A path-specific store's writes bypass the default store's transaction. A
-// rename that writes there is not run again; one that stays in the default
-// store is, as without the path-specific store.
+// rename that writes there is not run again, also when only what is below the
+// renamed directory goes there; one that stays in the default store is, as
+// without the path-specific store.
 func TestRenameWithPathSpecificStore(t *testing.T) {
 	for _, tc := range []struct {
-		name, newDir string
-		wantCommits  int
+		name, source, newDir, newName string
+		wantCommits                   int
 	}{
-		{"into it", "/ckpt/archive", 1},
-		{"elsewhere", "/ckpt", 2},
+		{"into it", ".tmpP", "/ckpt/archive", "p.bin", 1},
+		{"elsewhere", ".tmpP", "/ckpt", "p.bin", 2},
+		{"directory above it", "tmp", "/ckpt", "archive", 1},
+		{"directory elsewhere", "tmp", "/ckpt", "step-1", 2},
 	} {
 		for _, stream := range []bool{true, false} {
 			t.Run(tc.name+map[bool]string{true: "/stream", false: "/atomic"}[stream], func(t *testing.T) {
 				store := newTxnRenameStore()
 				store.entries["/ckpt/.tmpP"] = fileEntryWithChunk("/ckpt/.tmpP", 101, "1,0a01")
+				store.entries["/ckpt/tmp"] = newDirectoryEntry("/ckpt/tmp", 102)
+				store.entries["/ckpt/tmp/w0"] = fileEntryWithChunk("/ckpt/tmp/w0", 103, "3,0c03")
 				if tc.wantCommits == 1 {
 					store.refuse = writeConflict
 				} else {
@@ -462,11 +661,11 @@ func TestRenameWithPathSpecificStore(t *testing.T) {
 				var err error
 				if stream {
 					err = server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
-						OldDirectory: "/ckpt", OldName: ".tmpP", NewDirectory: tc.newDir, NewName: "p.bin",
+						OldDirectory: "/ckpt", OldName: tc.source, NewDirectory: tc.newDir, NewName: tc.newName,
 					}, responses)
 				} else {
 					_, err = server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
-						OldDirectory: "/ckpt", OldName: ".tmpP", NewDirectory: tc.newDir, NewName: "p.bin",
+						OldDirectory: "/ckpt", OldName: tc.source, NewDirectory: tc.newDir, NewName: tc.newName,
 					})
 				}
 				if tc.wantCommits == 1 && (err == nil || !strings.Contains(err.Error(), "move commit error")) {
@@ -522,6 +721,47 @@ func TestStreamRenameWhoseClientCanceledIsRolledBack(t *testing.T) {
 	}
 	if _, err := store.renameTestStore.FindEntry(context.Background(), "/ckpt/.tmpC"); err != nil {
 		t.Fatalf("source after the canceled rename: %v", err)
+	}
+}
+
+// A directory rename whose scoped token expires before its responses are
+// sent is rolled back, as it is when they go out at once.
+func TestStreamRenameWhoseTokenExpiredIsRolledBack(t *testing.T) {
+	store := newRenameTestStore()
+	fs, scope := newScopeRetentionServer(t, store)
+	txn := &txnRenameStore{renameTestStore: store}
+	fs.filer = newRenameTestFiler(t, txn)
+	store.entries["/"] = newDirectoryEntry("/", 1)
+	store.entries[aliceWS] = newDirectoryEntry(aliceWS, 2)
+	store.entries[aliceWS+"/dir"] = newDirectoryEntry(aliceWS+"/dir", 3)
+	store.entries[aliceWS+"/dir/f"] = fileEntryWithChunk(aliceWS+"/dir/f", 4, "1,0a01")
+	swapNotificationQueue(t, &captureQueue{})
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+		"authorization", "Bearer "+scopedToken("rename-expiry", time.Hour, []string{aliceWS}, nil),
+	))
+	raw := &scopedWormRenameStream{ctx: ctx, req: &filer_pb.StreamRenameEntryRequest{
+		OldDirectory: aliceWS, OldName: "dir", NewDirectory: aliceWS, NewName: "moved",
+	}}
+
+	err := scope.stream(nil, raw, &grpc.StreamServerInfo{
+		FullMethod: filer_pb.SeaweedFiler_StreamRenameEntry_FullMethodName,
+	}, func(_ any, stream grpc.ServerStream) error {
+		req := &filer_pb.StreamRenameEntryRequest{}
+		if err := stream.RecvMsg(req); err != nil {
+			return err
+		}
+		authority := stream.Context().Value(scopeWriteAuthorityKey{}).(*scopeWriteAuthority)
+		authority.sc.exp = time.Now().Add(-authority.sc.leeway - time.Second)
+		return fs.StreamRenameEntry(req, &grpc.GenericServerStream[filer_pb.StreamRenameEntryRequest, filer_pb.StreamRenameEntryResponse]{ServerStream: stream})
+	})
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("StreamRenameEntry = %v, want Unauthenticated", err)
+	}
+	if got := txn.commitCount(); got != 0 {
+		t.Fatalf("commits = %d, want the rename rolled back", got)
+	}
+	if _, err := store.FindEntry(context.Background(), util.FullPath(aliceWS+"/dir/f")); err != nil {
+		t.Fatalf("source after the refused rename: %v", err)
 	}
 }
 

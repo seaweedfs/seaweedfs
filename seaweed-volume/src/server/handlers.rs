@@ -23,6 +23,7 @@ use super::grpc_client::{
 };
 use super::volume_server::{VolumeServerState, normalize_outgoing_http_url, to_http_address};
 use crate::config::ReadMode;
+use crate::memory_pressure;
 use crate::metrics;
 use crate::pb::{master_pb, volume_server_pb};
 use crate::storage::needle::CRC;
@@ -57,10 +58,12 @@ enum GunzipError {
 
 /// An upload's charge on the inflight upload bytes, given back and its
 /// waiters notified when the last holder drops it: the handler, or the write
-/// task that carries the upload's body on after the handler is gone.
+/// task that carries the upload's body on after the handler is gone. The
+/// upload's intake ticket is held the same way.
 pub(crate) struct UploadCharge {
     state: Arc<VolumeServerState>,
     bytes: i64,
+    intake: std::sync::OnceLock<crate::server::upload_intake::UploadIntakeTicket>,
 }
 
 impl Drop for UploadCharge {
@@ -1496,6 +1499,33 @@ async fn get_or_head_handler_inner(
     query: ReadQueryParams,
     request: Request<Body>,
 ) -> Response {
+    // Memory pressure may hold a read and refuse it, so the read JWT is
+    // checked before it: a request without a valid one gets the 401
+    // read_and_respond would give it, at once. It is checked whenever the
+    // monitor runs, not only while it refuses: refusals can start between
+    // this check and the one below. read_and_respond checks it again.
+    // Mirrors Go's handleGetRequest.
+    if state.memory_pressure.monitored()
+        && let Some(resp) = reject_read_jwt(&state, &headers, request.uri(), request.uri().path())
+    {
+        return resp;
+    }
+    if let Some(resp) = refuse_for_memory_pressure(
+        &state,
+        request.method(),
+        request.version(),
+        declared_body_length(&request),
+        request.uri().query(),
+        memory_pressure::KIND_READ,
+    )
+    .await
+    {
+        if resp.headers().contains_key(header::CONNECTION) {
+            hold_unread_body(request);
+        }
+        return resp;
+    }
+
     let mut reservation = None;
     let response = read_and_respond(state, headers, query, request, &mut reservation).await;
     match reservation {
@@ -3338,10 +3368,94 @@ fn upload_charge(
     }
 }
 
+/// The request body's length: Content-Length, or the body's exact size hint;
+/// `None` when it is unknown (chunked transfer).
+fn declared_body_length(request: &Request<Body>) -> Option<u64> {
+    request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| http_body::Body::size_hint(request.body()).exact())
+}
+
+/// Go's errMemoryPressure.
+const MEMORY_PRESSURE_REFUSED: &str = "refused: container memory is near its limit, retry later";
+
+/// How long a needle read waits for memory pressure to lift; Go's
+/// memoryPressureReadWait. Pressure caused by a burst of writes lifts within a
+/// few samples once new writes are refused.
+const MEMORY_PRESSURE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Go's refuseForMemoryPressure: the 503 with Retry-After for a data request
+/// while the container is near its memory limit (-memoryRefusePercent), or
+/// `None` to serve it. Only requests that carry data come here: needle reads
+/// and client writes. Deletes, status and metrics are never refused, and HEAD
+/// is let through as well: it reads no needle data.
+///
+/// The body of a refused upload is not read; as with the upload budget, an
+/// HTTP/1 connection carrying one is closed rather than drained.
+///
+/// A read waits up to MEMORY_PRESSURE_READ_WAIT for the pressure to lift
+/// before it is refused. A refused write costs its client one retry, but a
+/// refused read is often one chunk in the middle of a download that a gateway
+/// has already begun to send, and refusing it cuts that download short. A
+/// waiting read holds no needle data. A client that goes away drops the wait
+/// with the rest of the request.
+///
+/// Takes the request's parts rather than the request: a reference to its body
+/// held across the wait would keep the handler future from being Send.
+async fn refuse_for_memory_pressure(
+    state: &VolumeServerState,
+    method: &Method,
+    version: axum::http::Version,
+    declared_length: Option<u64>,
+    query: Option<&str>,
+    kind: &'static str,
+) -> Option<Response> {
+    let pressure = &state.memory_pressure;
+    if method == Method::HEAD || pressure.admit() {
+        return None;
+    }
+    if kind == memory_pressure::KIND_READ
+        && pressure
+            .wait_until_admitting(MEMORY_PRESSURE_READ_WAIT)
+            .await
+    {
+        return None;
+    }
+    memory_pressure::MemoryPressure::refused(kind);
+    let mut response = json_error_with_query(
+        StatusCode::SERVICE_UNAVAILABLE,
+        MEMORY_PRESSURE_REFUSED,
+        query,
+    );
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        header::HeaderValue::from_static(memory_pressure::RETRY_AFTER_SECONDS),
+    );
+    if version < axum::http::Version::HTTP_2 && declared_length != Some(0) {
+        response.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
+    }
+    Some(response)
+}
+
 /// Go's rstAvoidanceDelay: how long a connection closed over an unread body
 /// stays open after the reply, so the client reads the reply before the reset
 /// that closing over unread data sends, which on Windows discards it.
 const RST_AVOIDANCE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Holds a refused request, its body unread, for RST_AVOIDANCE_DELAY before
+/// its connection closes.
+fn hold_unread_body(request: Request<Body>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(RST_AVOIDANCE_DELAY).await;
+        drop(request);
+    });
+}
 
 /// The 503 for an upload that gets no budget. Go's uploadRejectCloseThreshold:
 /// a large or unknown-length HTTP/1 body is cheaper to drop with the
@@ -3367,10 +3481,7 @@ fn upload_limit_exceeded(
             header::CONNECTION,
             header::HeaderValue::from_static("close"),
         );
-        tokio::spawn(async move {
-            tokio::time::sleep(RST_AVOIDANCE_DELAY).await;
-            drop(request);
-        });
+        hold_unread_body(request);
     }
     response
 }
@@ -3485,6 +3596,17 @@ pub async fn post_handler(
         }
     };
 
+    let is_replicate = query_fields
+        .iter()
+        .find(|(name, _)| name == "type")
+        .is_some_and(|(_, value)| value == "replicate");
+    // Go's operation.IsReplicaForward: a gateway's fan-out write to each
+    // holder (src=client) is client traffic, not a primary-to-replica forward.
+    let is_replica_forward = is_replicate
+        && !query_fields
+            .iter()
+            .find(|(name, _)| name == "src")
+            .is_some_and(|(_, value)| value == "client");
     let (vid, needle_id, cookie) = match parse_url_path(&path) {
         Some(parsed) => parsed,
         None => {
@@ -3534,6 +3656,28 @@ pub async fn post_handler(
         return response;
     }
 
+    // Checked after the JWT, as in Go, so a request without a valid one gets
+    // the 401, and before the write is tracked or charged: a refused write
+    // holds nothing. A primary-to-replica forward is let through: the primary
+    // has already written, and refusing here would only fail a write that is
+    // half done.
+    if !is_replica_forward
+        && let Some(resp) = refuse_for_memory_pressure(
+            &state,
+            &method,
+            request.version(),
+            declared_body_length(&request),
+            Some(&query),
+            memory_pressure::KIND_WRITE,
+        )
+        .await
+    {
+        if resp.headers().contains_key(header::CONNECTION) {
+            hold_unread_body(request);
+        }
+        return resp;
+    }
+
     // Tracked before the upload waits for budget or its body is read, so a
     // delete that comes in between cancels it. The copy count is read in the
     // same lookup; a volume this server does not hold counts as one copy.
@@ -3553,23 +3697,8 @@ pub async fn post_handler(
     };
 
     // Upload throttling: check inflight bytes against limit
-    let is_replicate = query_fields
-        .iter()
-        .find(|(name, _)| name == "type")
-        .is_some_and(|(_, value)| value == "replicate");
-    // Go's operation.IsReplicaForward: a gateway's fan-out write to each
-    // holder (src=client) is client traffic, not a primary-to-replica forward.
-    let is_replica_forward = is_replicate
-        && !query_fields
-            .iter()
-            .find(|(name, _)| name == "src")
-            .is_some_and(|(_, value)| value == "client");
     let limit = state.concurrent_upload_limit;
-    let declared_length = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| http_body::Body::size_hint(request.body()).exact());
+    let declared_length = declared_body_length(&request);
     // A replicate write is one copy: a primary's forward is not forwarded
     // again, and a gateway's fan-out write is sent to every holder by the
     // gateway, so each holder charges its own copy.
@@ -3650,7 +3779,43 @@ pub async fn post_handler(
     let upload_charge = Arc::new(UploadCharge {
         state: state.clone(),
         bytes: charged,
+        intake: Default::default(),
     });
+
+    // A primary that forwards to replicas writes for as long as its slowest
+    // replica takes, which says nothing about its own append. An upload limit
+    // already bounds the bodies held, and a body waiting at the gate would
+    // keep its share of the limit from other uploads.
+    let expects_continue = headers
+        .get(header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let gated =
+        expects_continue && limit == 0 && pending.is_some() && (is_replicate || local_copies == 1);
+    if gated {
+        let ticket = state
+            .upload_intakes
+            .enter(vid, |v| state.store.read().unwrap().has_volume(v))
+            .await;
+        let _ = upload_charge.intake.set(ticket);
+    }
+    // Memory may have run short while the upload waited.
+    if gated
+        && !is_replica_forward
+        && let Some(resp) = refuse_for_memory_pressure(
+            &state,
+            &method,
+            request.version(),
+            declared_length,
+            Some(&query),
+            memory_pressure::KIND_WRITE,
+        )
+        .await
+    {
+        if resp.headers().contains_key(header::CONNECTION) {
+            hold_unread_body(request);
+        }
+        return resp;
+    }
 
     let content_type_str = headers
         .get(header::CONTENT_TYPE)
@@ -3907,6 +4072,10 @@ pub async fn post_handler(
         }
     };
 
+    if let Some(intake) = upload_charge.intake.get() {
+        intake.body_read();
+    }
+
     let form_value = |name: &str| {
         query_fields
             .iter()
@@ -3968,11 +4137,11 @@ pub async fn post_handler(
 
     // Only compute and validate Content-MD5 when the client provided one
     // (Go only computes MD5 when Content-MD5 header/field is present).
-    // Under fips.mode strict no MD5 is computed: the client's value is kept
-    // unchecked, as Go does under GODEBUG=fips140=only.
+    // Under fips.mode strict no MD5 is computed, and the CRC32C check below
+    // covers the same bytes: the client's value is kept unchecked, as Go does.
     let content_md5 = content_md5.or(parsed_content_md5);
     let original_content_md5 = match &content_md5 {
-        Some(expected) if strict_fips_mode() => Some(expected.clone()),
+        Some(expected) if strict_fips_mode() || content_crc32c.is_some() => Some(expected.clone()),
         Some(_) => Some(compute_md5_base64(uncompressed_data)),
         None => None,
     };
@@ -7747,6 +7916,7 @@ pub(crate) mod tests {
             inflight_upload_bytes: AtomicI64::new(0),
             inflight_download_bytes: AtomicI64::new(0),
             upload_notify: tokio::sync::Notify::new(),
+            upload_intakes: Default::default(),
             download_notify: tokio::sync::Notify::new(),
             data_center: String::new(),
             rack: String::new(),
@@ -7780,9 +7950,11 @@ pub(crate) mod tests {
             state_file_path: String::new(),
             ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            tier_moves_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
+            memory_pressure: Default::default(),
         })
     }
 
@@ -7987,17 +8159,29 @@ pub(crate) mod tests {
         }
     }
 
-    /// A 503 that closes the connection over an unread body keeps the
-    /// connection open for RST_AVOIDANCE_DELAY after it, so the client reads
-    /// the 503 before the reset. Go's closeWriteAndWait.
     #[tokio::test]
     async fn upload_limit_refusal_closes_the_connection_after_the_delay() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let tmp = tempfile::TempDir::new().unwrap();
         let mut state = volume_test_state(&tmp);
         Arc::get_mut(&mut state).unwrap().concurrent_upload_limit = 10;
         state.inflight_upload_bytes.store(11, Ordering::Relaxed);
+        assert_refusal_closes_after_the_delay(state, "/1,0123456789abcdef?type=replicate").await;
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_refusal_closes_the_connection_after_the_delay() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let _lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        assert_refusal_closes_after_the_delay(state.clone(), "/1,0123456789abcdef").await;
+    }
+
+    /// A 503 that closes the connection over an unread body keeps the
+    /// connection open for RST_AVOIDANCE_DELAY after it, so the client reads
+    /// the 503 before the reset. Go's closeWriteAndWait.
+    async fn assert_refusal_closes_after_the_delay(state: Arc<VolumeServerState>, target: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -8012,7 +8196,8 @@ pub(crate) mod tests {
         let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
         let sent = tokio::time::Instant::now();
         conn.write_all(
-            b"POST /1,0123456789abcdef?type=replicate HTTP/1.1\r\nHost: v\r\nContent-Length: 1048576\r\n\r\n",
+            format!("POST {target} HTTP/1.1\r\nHost: v\r\nContent-Length: 1048576\r\n\r\n")
+                .as_bytes(),
         )
         .await
         .unwrap();
@@ -8376,6 +8561,7 @@ pub(crate) mod tests {
         let charge = Arc::new(UploadCharge {
             state: state.clone(),
             bytes,
+            intake: Default::default(),
         });
         write_upload_needle(state, VolumeId(1), n, fsync, Some(pending), charge).await
     }
@@ -8574,6 +8760,255 @@ pub(crate) mod tests {
         assert_eq!(
             client_upload_wait(Duration::from_secs(60)),
             VOLUME_CLIENT_UPLOAD_WAIT_CAP
+        );
+    }
+
+    fn refused_counter(kind: &str) -> u64 {
+        metrics::MEMORY_PRESSURE_REFUSED_COUNTER
+            .with_label_values(&["volumeServer", kind])
+            .get()
+    }
+
+    /// A needle read under memory pressure waits up to
+    /// MEMORY_PRESSURE_READ_WAIT for it to lift, and is served if it does;
+    /// HEAD reads no needle data and is never held. The refusal comes before
+    /// the store is looked at: this store holds no volume, so a read let
+    /// through answers 404.
+    #[tokio::test(start_paused = true)]
+    async fn memory_pressure_read_waits_for_the_pressure_to_lift() {
+        let state = streaming_test_state();
+        let read = |method: Method| {
+            let request = Request::builder()
+                .method(method)
+                .uri("/1,0123456789abcdef")
+                .body(Body::empty())
+                .unwrap();
+            get_or_head_handler_from_request(State(state.clone()), request)
+        };
+
+        let resp = read(Method::GET).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "refused without pressure"
+        );
+
+        // Pressure that outlasts the wait.
+        let lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        let refused_before = refused_counter(memory_pressure::KIND_READ);
+        let start = tokio::time::Instant::now();
+        let resp = read(Method::GET).await;
+        assert_eq!(start.elapsed(), MEMORY_PRESSURE_READ_WAIT);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(header::RETRY_AFTER).unwrap(),
+            memory_pressure::RETRY_AFTER_SECONDS
+        );
+        assert!(
+            resp.headers().get(header::CONNECTION).is_none(),
+            "a read without a body keeps its connection"
+        );
+        assert!(refused_counter(memory_pressure::KIND_READ) > refused_before);
+
+        let start = tokio::time::Instant::now();
+        let resp = read(Method::HEAD).await;
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "HEAD was held");
+
+        // Pressure that lifts within the wait.
+        let lifter = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            lift();
+        });
+        let start = tokio::time::Instant::now();
+        let resp = read(Method::GET).await;
+        assert_eq!(start.elapsed(), std::time::Duration::from_millis(150));
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        lifter.await.unwrap();
+    }
+
+    /// A read refused with a body it did not read holds that body for
+    /// RST_AVOIDANCE_DELAY before its connection closes, as a refused write
+    /// does.
+    #[tokio::test(start_paused = true)]
+    async fn memory_pressure_read_refusal_holds_its_unread_body() {
+        use std::sync::atomic::AtomicBool;
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let state = streaming_test_state();
+        let _lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(dropped.clone());
+        let body = futures::stream::once(async move {
+            let _guard = guard;
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"abcd"))
+        });
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/1,0123456789abcdef")
+            .header(header::CONTENT_LENGTH, "4")
+            .body(Body::from_stream(body))
+            .unwrap();
+        let resp = get_or_head_handler_from_request(State(state.clone()), request).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get(header::CONNECTION).unwrap(), "close");
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "the body was dropped with the reply"
+        );
+        tokio::time::sleep(RST_AVOIDANCE_DELAY + std::time::Duration::from_millis(1)).await;
+        assert!(dropped.load(Ordering::SeqCst), "the body was never dropped");
+    }
+
+    /// A write's JWT is checked before the memory pressure, as in Go: a write
+    /// without a valid one gets the 401 even while writes are refused.
+    #[tokio::test]
+    async fn memory_pressure_answers_a_write_without_a_valid_jwt_with_401() {
+        use crate::security::SigningKey;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        state.guard.write().unwrap().signing_key = SigningKey(b"write-key".to_vec());
+        let _lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/1,0123456789abcdef")
+            .header(header::CONTENT_LENGTH, "4")
+            .body(Body::from("abcd"))
+            .unwrap();
+        let resp = post_handler(State(state.clone()), request).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A read's JWT is checked before the read waits out the memory pressure,
+    /// as in Go: a read without a valid one gets its 401 at once, not a 503
+    /// after MEMORY_PRESSURE_READ_WAIT.
+    ///
+    /// The check runs whenever the monitor runs, not only while it refuses: a
+    /// check made only while refusing leaves a gap for refusals that start
+    /// between it and the admission. The second case has a running monitor
+    /// that does not refuse.
+    #[tokio::test(start_paused = true)]
+    async fn memory_pressure_answers_a_read_without_a_valid_jwt_with_401() {
+        use crate::security::SigningKey;
+        let state = streaming_test_state();
+        state.guard.write().unwrap().read_signing_key = SigningKey(b"read-key".to_vec());
+        let lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        let read = || {
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("/1,0123456789abcdef")
+                .body(Body::empty())
+                .unwrap();
+            get_or_head_handler_from_request(State(state.clone()), request)
+        };
+        let start = tokio::time::Instant::now();
+        let resp = read().await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            start.elapsed(),
+            std::time::Duration::ZERO,
+            "the read waited out the pressure"
+        );
+
+        lift();
+        assert!(state.memory_pressure.monitored());
+        let resp = read().await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Under memory pressure a client write, a gateway's fan-out write
+    /// included, is refused at once with Retry-After and its body unread; a
+    /// primary-to-replica forward and a delete go on. Once the pressure lifts
+    /// a client write is stored again.
+    #[tokio::test]
+    async fn memory_pressure_refuses_client_writes_but_not_replica_forwards() {
+        use std::sync::atomic::AtomicBool;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        // A body that records whether anything read it.
+        let post = |uri: &str, body_read: &Arc<AtomicBool>| {
+            let body_read = body_read.clone();
+            let body = futures::stream::once(async move {
+                body_read.store(true, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"abcd"))
+            });
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from_stream(body))
+                .unwrap()
+        };
+
+        let lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        let refused_before = refused_counter(memory_pressure::KIND_WRITE);
+        for uri in [
+            "/1,0123456789abcdef",
+            "/1,0123456789abcdef?type=replicate&src=client",
+        ] {
+            let body_read = Arc::new(AtomicBool::new(false));
+            let start = std::time::Instant::now();
+            let resp = post_handler(State(state.clone()), post(uri, &body_read)).await;
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(1),
+                "{uri} waited"
+            );
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert_eq!(
+                resp.headers().get(header::RETRY_AFTER).unwrap(),
+                memory_pressure::RETRY_AFTER_SECONDS,
+                "{uri}"
+            );
+            assert_eq!(
+                resp.headers().get(header::CONNECTION).unwrap(),
+                "close",
+                "{uri}"
+            );
+            assert!(
+                !body_read.load(Ordering::SeqCst),
+                "{uri}: the refused body was read"
+            );
+        }
+        assert!(refused_counter(memory_pressure::KIND_WRITE) >= refused_before + 2);
+
+        let body_read = Arc::new(AtomicBool::new(false));
+        let resp = post_handler(
+            State(state.clone()),
+            post("/1,0123456789abcdef?type=replicate", &body_read),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "the replica forward was refused"
+        );
+
+        let request = Request::builder()
+            .method(Method::DELETE)
+            .uri("/1,0123456789abcdef")
+            .body(Body::empty())
+            .unwrap();
+        let resp = delete_handler(State(state.clone()), request).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::ACCEPTED,
+            "the delete was refused"
+        );
+
+        lift();
+        let resp = post_handler(
+            State(state.clone()),
+            post("/1,0123456789abcdef", &body_read),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "still refused after the pressure lifted"
         );
     }
 
@@ -12236,6 +12671,94 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn http_uploads_waiting_for_continue_are_written() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let uploads = (0..6u64).map(|i| {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/1,{:x}{TEST_COOKIE:08x}", 0x7e7a_0c00u64 + i))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::EXPECT, "100-continue")
+                .body(Body::from(vec![i as u8; 64 * 1024]))
+                .unwrap();
+            super::super::volume_server::build_admin_router(state.clone()).oneshot(request)
+        });
+        for response in futures::future::join_all(uploads).await {
+            assert_eq!(response.unwrap().status(), StatusCode::CREATED);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_upload_that_waited_into_memory_pressure_is_refused() {
+        use crate::server::upload_intake::UPLOAD_INTAKE_MIN_WINDOW;
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let mut held = Vec::new();
+        for _ in 0..UPLOAD_INTAKE_MIN_WINDOW {
+            held.push(state.upload_intakes.enter(VolumeId(1), |_| true).await);
+        }
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{:x}{TEST_COOKIE:08x}", 0x7e7a_0d00u64))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::EXPECT, "100-continue")
+            .body(Body::from(vec![7u8; 64 * 1024]))
+            .unwrap();
+        let upload = tokio::spawn(
+            super::super::volume_server::build_admin_router(state.clone()).oneshot(request),
+        );
+        for _ in 0..5000 {
+            if state.upload_intakes.waiters(VolumeId(1)) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(state.upload_intakes.waiters(VolumeId(1)), 1);
+        let _lift = crate::memory_pressure::under_memory_pressure(&state.memory_pressure);
+        drop(held);
+        let response = upload.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn http_upload_echoes_the_content_md5_with_a_crc32c() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload = "chunk bytes from the uploader ".repeat(64);
+        let md5 = compute_md5_base64(b"other bytes");
+        for (key, crc32c) in [
+            (0x6e7a_0c26u64, None),
+            (
+                0x6e7a_0c27u64,
+                Some(encode_content_crc32c(crc32c::crc32c(payload.as_bytes()))),
+            ),
+        ] {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/1,{key:x}{TEST_COOKIE:08x}"))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header("Content-MD5", md5.as_str());
+            if let Some(crc) = &crc32c {
+                request = request.header(CONTENT_CRC32C_HEADER, crc);
+            }
+            let response = super::super::volume_server::build_admin_router(state.clone())
+                .oneshot(request.body(Body::from(payload.clone())).unwrap())
+                .await
+                .unwrap();
+            if crc32c.is_none() {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::CREATED);
+            assert_eq!(response.headers()["Content-MD5"], md5.as_str());
+        }
+    }
+
+    #[tokio::test]
     async fn http_upload_with_zero_ts_uses_now() {
         use tower::ServiceExt;
         let tmp = tempfile::TempDir::new().unwrap();
@@ -13256,6 +13779,134 @@ Content-Type: application/octet-stream\r\n\r\n"
         }
     }
 
+    /// A handler dropped after it handed its body to the write keeps the
+    /// upload's place in the intake until the write is done, inline and
+    /// through the write queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_dropped_upload_keeps_its_intake_place_until_written() {
+        use crate::server::upload_intake::UPLOAD_INTAKE_MIN_WINDOW;
+        use crate::server::write_queue::{SyncBatchOption, WriteQueue};
+        use crate::storage::volume::needle_write_hook;
+        use std::future::Future;
+        use std::sync::Barrier;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+
+        for (fsync, id) in [(false, 0x6e7a_0d10u64), (true, 0x6e7a_0d13)] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = volume_test_state(&tmp);
+            assert!(
+                state
+                    .write_queue
+                    .set(WriteQueue::new(
+                        state.clone(),
+                        128,
+                        SyncBatchOption::default()
+                    ))
+                    .is_ok()
+            );
+            let vol = state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1;
+            let needle = |data: &[u8]| {
+                let mut n = Needle {
+                    id: NeedleId(id),
+                    cookie: Cookie(TEST_COOKIE),
+                    data: data.to_vec(),
+                    data_size: data.len() as u32,
+                    ..Needle::default()
+                };
+                n.checksum = CRC::new(&n.data);
+                n
+            };
+            let in_append = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let _hook = needle_write_hook::register(NeedleId(id), {
+                let in_append = in_append.clone();
+                let release = release.clone();
+                move |_| {
+                    in_append.wait();
+                    release.wait();
+                }
+            });
+            let earlier = vol.track_pending_write(&needle(b"earlier"));
+            let upload = needle(b"the upload");
+            let incoming = vol.track_incoming_write(&upload);
+            let charge = Arc::new(UploadCharge {
+                state: state.clone(),
+                bytes: 0,
+                intake: Default::default(),
+            });
+            let ticket = state.upload_intakes.enter(VolumeId(1), |_| true).await;
+            ticket.body_read();
+            let _ = charge.intake.set(ticket);
+            let mut others = Vec::new();
+            for _ in 1..UPLOAD_INTAKE_MIN_WINDOW {
+                others.push(state.upload_intakes.enter(VolumeId(1), |_| true).await);
+            }
+            let mut write = Box::pin(write_upload_needle(
+                &state,
+                VolumeId(1),
+                upload,
+                fsync,
+                Some(incoming),
+                charge,
+            ));
+            assert!(
+                write
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(write);
+
+            let waiting = state.clone();
+            let next =
+                tokio::spawn(
+                    async move { waiting.upload_intakes.enter(VolumeId(1), |_| true).await },
+                );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(state.upload_intakes.waiters(VolumeId(1)), 1);
+            drop(earlier);
+            let barrier = in_append.clone();
+            tokio::task::spawn_blocking(move || barrier.wait())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let let_in_during_write = next.is_finished();
+            let barrier = release.clone();
+            tokio::task::spawn_blocking(move || barrier.wait())
+                .await
+                .unwrap();
+            assert!(
+                !let_in_during_write,
+                "fsync={fsync}: let in during the write"
+            );
+            let next = tokio::time::timeout(Duration::from_secs(10), next)
+                .await
+                .unwrap()
+                .unwrap();
+            // A slow fsync can outlast the next upload's wait, which then lets
+            // it in past the window until the write gives its place back.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while state.upload_intakes.admitted(VolumeId(1)) != UPLOAD_INTAKE_MIN_WINDOW
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                state.upload_intakes.admitted(VolumeId(1)),
+                UPLOAD_INTAKE_MIN_WINDOW,
+                "fsync={fsync}: the write kept its place after it was done"
+            );
+            drop((next, others));
+        }
+    }
+
     /// An upload enters the volume when it is handed to its write, not when
     /// the task carrying the write first runs: a write of the same id that
     /// enters after the hand-off waits for the upload, inline and through
@@ -13303,6 +13954,7 @@ Content-Type: application/octet-stream\r\n\r\n"
             let charge = Arc::new(UploadCharge {
                 state: state.clone(),
                 bytes: 0,
+                intake: Default::default(),
             });
             // Handed off but not run: this test's runtime has one thread, and
             // nothing has yielded to the task carrying the write yet.

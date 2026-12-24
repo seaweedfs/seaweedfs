@@ -179,6 +179,11 @@ type MetadataProcessor struct {
 }
 
 func NewMetadataProcessor(fn pb.ProcessMetadataFunc, concurrency int, offsetTsNs int64) *MetadataProcessor {
+	// With a limit of 0, the first event would wait forever for a free slot.
+	if concurrency < 1 || concurrency > 1024 {
+		glog.Warningf("invalid concurrency value %d, using default: %d", concurrency, DefaultConcurrencyLimit)
+		concurrency = DefaultConcurrencyLimit
+	}
 	t := &MetadataProcessor{
 		fn:                       fn,
 		activeJobTs:              make(map[int64]int),

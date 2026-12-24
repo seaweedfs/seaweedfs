@@ -692,13 +692,16 @@ func fetchAndWriteReplica(ctx context.Context, uploader *operation.Uploader, dat
 	return err
 }
 
-// volumeRemoteReadError keeps a confirmed missing object distinguishable across
-// gRPC, where a wrapped sentinel would arrive as codes.Unknown text. The
-// sentinel's text in the message is what the filer matches, so a NotFound for
-// any other reason cannot pass for it.
+// volumeRemoteReadError keeps a confirmed missing or changed object
+// distinguishable across gRPC, where a wrapped sentinel would arrive as
+// codes.Unknown text. The sentinel's text in the message is what the filer
+// matches, so a NotFound for any other reason cannot pass for it.
 func volumeRemoteReadError(loc *remote_pb.RemoteStorageLocation, err error) error {
 	if errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {
 		return status.Errorf(codes.NotFound, "read from remote %+v: %v", loc, remote_storage.ErrRemoteObjectNotFound)
+	}
+	if errors.Is(err, remote_storage.ErrRemoteObjectChanged) {
+		return status.Errorf(codes.FailedPrecondition, "read from remote %+v: %v", loc, remote_storage.ErrRemoteObjectChanged)
 	}
 	return fmt.Errorf("read from remote %+v: %w", loc, err)
 }

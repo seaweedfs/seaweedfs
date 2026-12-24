@@ -3,6 +3,7 @@ package consumer
 import (
 	"crypto/sha256"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -186,15 +187,17 @@ func (gc *GroupCoordinator) RemoveGroup(groupID string) {
 	delete(gc.groups, groupID)
 }
 
-// ListGroups returns all current group IDs
+// ListGroups returns all current group IDs in sorted order, so the
+// listing does not expose the map's iteration order.
 func (gc *GroupCoordinator) ListGroups() []string {
 	gc.groupsMu.RLock()
-	defer gc.groupsMu.RUnlock()
-
 	groups := make([]string, 0, len(gc.groups))
 	for groupID := range gc.groups {
 		groups = append(groups, groupID)
 	}
+	gc.groupsMu.RUnlock()
+
+	sort.Strings(groups)
 	return groups
 }
 

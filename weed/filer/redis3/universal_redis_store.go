@@ -19,20 +19,29 @@ const (
 )
 
 type UniversalRedis3Store struct {
+	// Client reads every key from its master: what a write is decided on must
+	// not come from a replica that lags.
 	Client redis.UniversalClient
-	// set when Client reads from replicas
-	masterClient redis.UniversalClient
-	redsync      *redsync.Redsync
-	keyPrefix    string
+	// replicaClient, when set, serves the reads that may see a replica that
+	// is behind the master.
+	replicaClient redis.UniversalClient
+	recent        *filer.RecentWrites
+	redsync       *redsync.Redsync
+	keyPrefix     string
 }
 
-// onMaster returns a client that reads every key from its master. A list change
-// decided on a lagging replica's read can drop names the master holds.
-func (store *UniversalRedis3Store) onMaster() redis.UniversalClient {
-	if store.masterClient != nil {
-		return store.masterClient
+// readClient is the client for a lookup or listing: the replicas when they
+// are configured and ctx allows it (filer.WithReplicaRead), else the master.
+func (store *UniversalRedis3Store) readClient(ctx context.Context) redis.UniversalClient {
+	if store.replicaClient != nil && filer.IsReplicaRead(ctx) {
+		return store.replicaClient
 	}
 	return store.Client
+}
+
+// ReadsReplicas reports whether some reads may see a replica.
+func (store *UniversalRedis3Store) ReadsReplicas() bool {
+	return store.replicaClient != nil
 }
 
 func (store *UniversalRedis3Store) getKey(key string) string {
@@ -107,7 +116,10 @@ func (store *UniversalRedis3Store) doInsertEntry(ctx context.Context, entry *fil
 		return err
 	}
 
-	if err = store.Client.Set(ctx, store.getKey(string(entry.FullPath)), value, time.Duration(entry.TtlSec)*time.Second).Err(); err != nil {
+	key := store.getKey(string(entry.FullPath))
+	store.recent.Note(key)
+	defer store.recent.Note(key)
+	if err = store.Client.Set(ctx, key, value, time.Duration(entry.TtlSec)*time.Second).Err(); err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
 	return nil
@@ -121,7 +133,10 @@ func (store *UniversalRedis3Store) UpdateEntry(ctx context.Context, entry *filer
 	}
 	// Set leaves out a TTL below zero, SetXX sends it and redis refuses the write
 	ttl := time.Duration(max(entry.TtlSec, 0)) * time.Second
-	updated, err := store.Client.SetXX(ctx, store.getKey(string(entry.FullPath)), value, ttl).Result()
+	key := store.getKey(string(entry.FullPath))
+	store.recent.Note(key)
+	defer store.recent.Note(key)
+	updated, err := store.Client.SetXX(ctx, key, value, ttl).Result()
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
@@ -144,7 +159,21 @@ func (store *UniversalRedis3Store) UpdateEntry(ctx context.Context, entry *filer
 
 func (store *UniversalRedis3Store) FindEntry(ctx context.Context, fullpath util.FullPath) (entry *filer.Entry, err error) {
 
-	data, err := store.Client.Get(ctx, store.getKey(string(fullpath))).Result()
+	client := store.readClient(ctx)
+	key := store.getKey(string(fullpath))
+	asked := time.Now()
+	if store.recent.Has(key, asked) {
+		client = store.Client
+	}
+	data, err := client.Get(ctx, key).Result()
+	// A replica is never the final word on a miss: it may lag, or not know its
+	// master's slot is migrating and answer nil instead of ASK. Nor on a key
+	// written while it was asked.
+	if client != store.Client && (err != nil || store.recent.Has(key, asked)) {
+		client = store.Client
+		data, err = client.Get(ctx, key).Result()
+	}
+	filer.NoteAnsweredBy(ctx, client != store.Client)
 	if err == redis.Nil {
 		return nil, filer_pb.ErrNotFound
 	}
@@ -170,7 +199,10 @@ func (store *UniversalRedis3Store) DeleteEntry(ctx context.Context, fullpath uti
 	// children it describes. Dropping it here would also discard an entry that
 	// arrived after the caller judged this directory empty, and nothing else
 	// records that the entry is there.
-	_, err = store.Client.Del(ctx, store.getKey(string(fullpath))).Result()
+	key := store.getKey(string(fullpath))
+	store.recent.Note(key)
+	_, err = store.Client.Del(ctx, key).Result()
+	store.recent.Note(key)
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
@@ -198,7 +230,10 @@ func (store *UniversalRedis3Store) DeleteFolderChildren(ctx context.Context, ful
 	dirListKey := store.getKey(genDirectoryListKey(string(fullpath)))
 	if err = removeChildren(ctx, store, dirListKey, func(name string) error {
 		path := util.NewFullPath(string(fullpath), name)
-		_, err = store.Client.Del(ctx, store.getKey(string(path))).Result()
+		key := store.getKey(string(path))
+		store.recent.Note(key)
+		_, err = store.Client.Del(ctx, key).Result()
+		store.recent.Note(key)
 		if err != nil {
 			return fmt.Errorf("DeleteFolderChildren %s in parent dir: %v", fullpath, err)
 		}
@@ -329,7 +364,7 @@ func (store *UniversalRedis3Store) removeOrphanedDirectoryListMember(ctx context
 // existsOnMaster checks the key's master: a lagging replica can misread a live
 // value as absent.
 func (store *UniversalRedis3Store) existsOnMaster(ctx context.Context, key string) (int64, error) {
-	return store.onMaster().Exists(ctx, key).Result()
+	return store.Client.Exists(ctx, key).Result()
 }
 
 func isLogicallyExpired(entry *filer.Entry) bool {
@@ -368,6 +403,8 @@ func (store *UniversalRedis3Store) deleteExpiredEntry(ctx context.Context, path 
 	if err := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); err != nil || !isLogicallyExpired(entry) {
 		return false
 	}
+	store.recent.Note(valueKey)
+	defer store.recent.Note(valueKey)
 	deleted, err := store.Client.Eval(ctx, deleteIfUnchangedScript, []string{valueKey}, data).Int()
 	return err == nil && deleted != 0
 }
@@ -377,8 +414,14 @@ func genDirectoryListKey(dir string) (dirList string) {
 }
 
 func (store *UniversalRedis3Store) Shutdown() {
-	store.Client.Close()
-	if store.masterClient != nil {
-		store.masterClient.Close()
+	if store.replicaClient != nil {
+		store.replicaClient.Close()
 	}
+	store.Client.Close()
+}
+
+// NotePeerWrite tells the store that another filer has written the entry at
+// path, before anyone hears of it from this one.
+func (store *UniversalRedis3Store) NotePeerWrite(path util.FullPath) {
+	store.recent.Note(store.getKey(string(path)))
 }

@@ -94,8 +94,10 @@ func newFsTestCommandEnv(t *testing.T, filerServer filer_pb.SeaweedFilerServer) 
 
 	// Each env gets an address of its own: the gRPC connection to an address is
 	// cached, and one left over from an env whose server stopped would be reused.
+	// An earlier test's TCP server on the same port can have left one too.
 	grpcPort := 47000 + int(fsTestEnvs.Add(1))
 	pb.RegisterLocalGrpcSocket("127.0.0.1", grpcPort, socketPath)
+	pb.InvalidateGrpcConnection(fmt.Sprintf("127.0.0.1:%d", grpcPort))
 
 	cleanup := func() {
 		grpcServer.Stop()

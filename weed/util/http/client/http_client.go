@@ -32,6 +32,9 @@ var (
 const (
 	responseHeaderTimeout = 30 * time.Second
 	idleConnTimeout       = 90 * time.Second
+	// expectContinueTimeout stays above the volume server's upload intake
+	// wait, after which the server reads the body anyway.
+	expectContinueTimeout = 2 * time.Second
 )
 
 type HTTPClient struct {
@@ -194,6 +197,7 @@ func NewHttpClient(clientName ClientName, opts ...HttpClientOpt) (*HTTPClient, e
 		// Bind outbound HTTP to the -ip.bind source address.
 		DialContext:           util.OutboundDialContext,
 		ResponseHeaderTimeout: responseHeaderTimeout,
+		ExpectContinueTimeout: expectContinueTimeout,
 		IdleConnTimeout:       idleConnTimeout,
 	}
 	httpClient.Client = &http.Client{
@@ -313,6 +317,7 @@ func NewHttpClientWithTLS(certFile, keyFile, caFile string, insecureSkipVerify b
 		// Bind outbound HTTP to the -ip.bind source address.
 		DialContext:           util.OutboundDialContext,
 		ResponseHeaderTimeout: responseHeaderTimeout,
+		ExpectContinueTimeout: expectContinueTimeout,
 		IdleConnTimeout:       idleConnTimeout,
 	}
 	httpClient.Client = &http.Client{
