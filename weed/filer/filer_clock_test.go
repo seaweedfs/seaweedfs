@@ -182,18 +182,21 @@ func (p *fastPeer) SubscribeLocalMetadata(_ *filer_pb.SubscribeMetadataRequest, 
 	return status.Error(codes.Unavailable, "the test peer stops here")
 }
 
-// follow returns a filer with a store of its own, and its subscription to p.
-func (p *fastPeer) follow(t *testing.T) (f *Filer, subscribe func(stop chan struct{}) error) {
+func serveTestPeer(t *testing.T, peer filer_pb.SeaweedFilerServer) pb.ServerAddress {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, p)
+	filer_pb.RegisterSeaweedFilerServer(server, peer)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
-	address := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
+	return pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
+}
 
+// follow returns a filer with a store of its own, and its subscription to p.
+func (p *fastPeer) follow(t *testing.T) (f *Filer, subscribe func(stop chan struct{}) error) {
+	address := serveTestPeer(t, p)
 	f = newReplayTestFiler(newStubFilerStore())
 	ma := newTestAggregator()
 	ma.filer = f
