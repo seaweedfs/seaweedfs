@@ -51,13 +51,6 @@ func wantChunks(t *testing.T, what string, entry *filer_pb.Entry, want ...uint64
 	}
 }
 
-func wantInodeAt(t *testing.T, wfs *WFS, path util.FullPath, want uint64) {
-	t.Helper()
-	if got, _ := wfs.inodeToPath.GetInode(path); got != want {
-		t.Fatalf("%s resolves to inode %d, want %d", path, got, want)
-	}
-}
-
 // Another mount renames one of the two names of an open file. A write here is
 // stored before the rename's event arrives: refused at the old name when that
 // is the one the handle publishes through, and then stored under the other. The
@@ -518,18 +511,6 @@ func TestLateRenameEventLeavesTheFileThatTookTheName(t *testing.T) {
 				wantInodeAt(t, wfs, "/moved", wantMoved)
 			})
 		}
-	}
-}
-
-// cacheInRoot puts entry into the cached listing of the root.
-func cacheInRoot(t *testing.T, wfs *WFS, entry *filer_pb.Entry) {
-	t.Helper()
-	wfs.inodeToPath.MarkChildrenCached("/")
-	if entry.Attributes == nil {
-		entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0o600, Crtime: 5, Mtime: 5}
-	}
-	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", entry), 1<<40); err != nil {
-		t.Fatalf("cache /%s: %v", entry.Name, err)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -46,6 +47,25 @@ func applyPeerEvent(t *testing.T, wfs *WFS, resp *filer_pb.SubscribeMetadataResp
 		t.Fatalf("apply event: %v", err)
 	}
 	wfs.metaCache.WaitForEntryInvalidations()
+}
+
+// cacheInRoot puts entry into the cached listing of the root.
+func cacheInRoot(t *testing.T, wfs *WFS, entry *filer_pb.Entry) {
+	t.Helper()
+	wfs.inodeToPath.MarkChildrenCached("/")
+	if entry.Attributes == nil {
+		entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0o600, Crtime: 5, Mtime: 5}
+	}
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", entry), 1<<40); err != nil {
+		t.Fatalf("cache /%s: %v", entry.Name, err)
+	}
+}
+
+func wantInodeAt(t *testing.T, wfs *WFS, path util.FullPath, want uint64) {
+	t.Helper()
+	if got, _ := wfs.inodeToPath.GetInode(path); got != want {
+		t.Fatalf("%s resolves to inode %d, want %d", path, got, want)
+	}
 }
 
 // requireWritesKept checks the handle still holds its own unflushed writes,

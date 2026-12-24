@@ -1009,7 +1009,7 @@ func (s *appendFiler) renameAway(t *testing.T, wfs *WFS) <-chan struct{} {
 		s.mu.Lock()
 		s.stored = moved
 		s.mu.Unlock()
-		deliverPeerDelete(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 6000, EventNotification: &filer_pb.EventNotification{
+		applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 6000, EventNotification: &filer_pb.EventNotification{
 			OldEntry: old, NewEntry: moved, NewParentPath: "/dir", Signatures: []int32{77},
 		}})
 	})
