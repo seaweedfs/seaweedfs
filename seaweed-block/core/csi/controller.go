@@ -259,6 +259,9 @@ func (s *ControllerServer) ValidateVolumeCapabilities(ctx context.Context, req *
 		}
 		return nil, status.Errorf(codes.Internal, "lookup publish target: %v", err)
 	}
+	if !supportsVolumeCapabilities(req.GetVolumeCapabilities()) {
+		return &csipb.ValidateVolumeCapabilitiesResponse{Message: "unsupported volume capability"}, nil
+	}
 	return &csipb.ValidateVolumeCapabilitiesResponse{
 		Confirmed: &csipb.ValidateVolumeCapabilitiesResponse_Confirmed{
 			VolumeCapabilities: req.GetVolumeCapabilities(),
