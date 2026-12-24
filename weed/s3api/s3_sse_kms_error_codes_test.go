@@ -151,6 +151,7 @@ func TestMapCopyErrorMapsKMSAndSSECErrors(t *testing.T) {
 		// the filer's own verdict arrives as text in its response
 		{fmt.Errorf("chunk 2: assign volume: %w", assignVolumeError(errors.New("assign volume: context deadline exceeded"))), s3err.ErrTooManyRequest},
 		{fmt.Errorf("chunk 2: assign volume: %w", assignVolumeError(errors.New("assign volume: rpc error: code = ResourceExhausted desc = no writable volumes for {}, volume growth in progress"))), s3err.ErrTooManyRequest},
+		{fmt.Errorf("chunk 2: assign volume: %w", assignVolumeError(errors.New("assign volume: No writable volumes and no free volumes left for {}"))), s3err.ErrStorageFull},
 		// a copied chunk's write cut by its deadline, then a reassign failing for another reason
 		{fmt.Errorf("chunk 2: %w", fmt.Errorf("reassign volume after %w: %w", &copyUploadError{err: fmt.Errorf("POST: %w", context.DeadlineExceeded)}, assignVolumeError(errors.New("assign volume: filer store unavailable")))), s3err.ErrInternalError},
 		// every holder of the source chunk refused the read for load
