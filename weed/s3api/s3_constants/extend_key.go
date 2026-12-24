@@ -25,6 +25,7 @@ const (
 	ExtLatestVersionStorageClassKey = "Seaweed-X-Amz-Latest-Version-Storage-Class"
 	ExtMultipartObjectKey           = "key"
 	ExtMultipartCommitTarget        = "Seaweed-Multipart-Commit-Target"
+	ExtMultipartFileMode            = "Seaweed-Multipart-File-Mode"
 	// Wall-clock nanoseconds (int64 as decimal string) captured at the
 	// moment a versioned entry was demoted from current to noncurrent
 	// by a later PUT or delete marker. Read by the s3 lifecycle engine
