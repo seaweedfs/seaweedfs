@@ -6,6 +6,7 @@ import (
 
 	redsync "github.com/go-redsync/redsync/v4"
 	"github.com/redis/go-redis/v9"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -192,6 +193,11 @@ func hasChild(ctx context.Context, redisStore *UniversalRedis3Store, key string,
 func listChildren(ctx context.Context, redisStore *UniversalRedis3Store, key string, startFileName string, eachFn func(name string) bool) error {
 	client := redisStore.Client
 	data, err := client.Get(ctx, key).Result()
+	if err != nil && err != redis.Nil && redisStore.replicaClient != nil && filer.IsReplicaRead(ctx) {
+		// a listing that may lag is still served while the master is unreachable
+		client = redisStore.replicaClient
+		data, err = client.Get(ctx, key).Result()
+	}
 	if err != nil {
 		if err != redis.Nil {
 			return fmt.Errorf("read %s: %v", key, err)

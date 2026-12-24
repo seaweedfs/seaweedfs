@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -262,5 +263,32 @@ func TestWriteDuringAReplicaRead(t *testing.T) {
 		return true, nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A listing that may read a replica is served by one while the master cannot
+// be reached. One a write is decided on is not.
+func TestListingOffAReplicaWithoutTheMaster(t *testing.T) {
+	replica := newRedisStore(t)
+	ctx := context.Background()
+	if err := replica.InsertEntry(ctx, &filer.Entry{FullPath: "/drive/a", Attr: filer.Attr{Crtime: time.Now()}}); err != nil {
+		t.Fatal(err)
+	}
+	gone := redis.NewClient(&redis.Options{Network: "unix", Addr: filepath.Join(t.TempDir(), "gone"), MaxRetries: -1})
+	t.Cleanup(func() { gone.Close() })
+	store := &UniversalRedis3Store{Client: gone, replicaClient: replica.Client, recent: newRecentWrites()}
+	list := func(ctx context.Context) ([]string, error) {
+		var names []string
+		_, err := store.ListDirectoryEntries(ctx, "/drive", "", true, 10, func(e *filer.Entry) (bool, error) {
+			names = append(names, e.Name())
+			return true, nil
+		})
+		return names, err
+	}
+	if names, err := list(filer.WithReplicaRead(ctx)); err != nil || !slices.Equal(names, []string{"a"}) {
+		t.Fatalf("a listing that may lag got %v, %v", names, err)
+	}
+	if names, err := list(ctx); err == nil {
+		t.Fatalf("a listing on the master listed %v with no master", names)
 	}
 }
