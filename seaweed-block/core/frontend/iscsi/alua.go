@@ -10,7 +10,7 @@ const (
 	ALUAActiveOptimized    ALUAState = 0x00
 	ALUAActiveNonOptimized ALUAState = 0x01
 	ALUAStandby            ALUAState = 0x02
-	ALUAUnavailable        ALUAState = 0x0e
+	ALUAUnavailable        ALUAState = 0x03
 	ALUATransitioning      ALUAState = 0x0f
 )
 
@@ -82,7 +82,7 @@ func (h *SCSIHandler) reportTargetPortGroups(cdb [16]byte) SCSIResult {
 	//
 	// data[0:4] : parameter list length = 12
 	// data[4]   : descriptor byte 0 — PREF | reserved | AAS (bits 3:0)
-	// data[5]   : descriptor byte 1 — T_SUP|O_SUP|LBD_SUP|U_SUP|S_SUP|AN_SUP|AO_SUP|Reserved
+	// data[5]   : descriptor byte 1 — T_SUP|O_SUP|rsvd|LBD_SUP|U_SUP|S_SUP|AN_SUP|AO_SUP
 	// data[6:8] : descriptor bytes 2-3 — Target Port Group
 	// data[8]   : descriptor byte 4 — Reserved
 	// data[9]   : descriptor byte 5 — Status Code
@@ -93,9 +93,9 @@ func (h *SCSIHandler) reportTargetPortGroups(cdb [16]byte) SCSIResult {
 	//   data[14:16] : Relative Target Port Identifier
 	binary.BigEndian.PutUint32(data[0:4], 12)
 	data[4] = uint8(h.alua.ALUAState()) & 0x0f
-	// Support flags: T_SUP (bit 7) | U_SUP (bit 4) | S_SUP (bit 3) | AN_SUP (bit 2) | AO_SUP (bit 1).
-	// bit 0 is reserved and must be 0.
-	data[5] = 0x9e
+	// Support flags, one per ALUAState: T_SUP (bit 7) | U_SUP (bit 3) |
+	// S_SUP (bit 2) | AN_SUP (bit 1) | AO_SUP (bit 0).
+	data[5] = 0x8f
 	binary.BigEndian.PutUint16(data[6:8], h.alua.TargetPortGroupID())
 	data[11] = 0x01
 	binary.BigEndian.PutUint16(data[14:16], h.alua.RelativeTargetPortID())

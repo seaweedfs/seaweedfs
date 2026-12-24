@@ -92,6 +92,30 @@ func TestP6ALUA_NoProviderDoesNotAdvertiseALUA(t *testing.T) {
 	}
 }
 
+// The state goes out under its SPC-4 code, unavailable as 3h: Eh is offline. The
+// supported-states byte names the states the target can report: T_SUP 80h,
+// U_SUP 08h, S_SUP 04h, AN_SUP 02h, AO_SUP 01h. O_SUP 40h and LBD_SUP 10h are
+// for states it never reports.
+func TestP6ALUA_ReportTargetPortGroupsStates(t *testing.T) {
+	rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1"})
+	for state, code := range map[iscsi.ALUAState]byte{
+		iscsi.ALUAActiveOptimized: 0x0, iscsi.ALUAActiveNonOptimized: 0x1, iscsi.ALUAStandby: 0x2,
+		iscsi.ALUAUnavailable: 0x3, iscsi.ALUATransitioning: 0xf,
+	} {
+		h := iscsi.NewSCSIHandler(iscsi.HandlerConfig{Backend: rec, ALUA: aluaTestProvider(state)})
+		r := h.HandleCommand(context.Background(), reportTPGCDB(64), nil)
+		if r.Status != iscsi.StatusGood {
+			t.Fatalf("%s: REPORT TARGET PORT GROUPS: %v", state, r.AsError())
+		}
+		if got := r.Data[4]; got != code {
+			t.Errorf("%s: state=0x%x want 0x%x", state, got, code)
+		}
+		if got := r.Data[5]; got != 0x8f {
+			t.Errorf("%s: supported states=0x%02x want 0x8f", state, got)
+		}
+	}
+}
+
 func TestP6ALUA_NonActiveStatesRejectDataPath(t *testing.T) {
 	for _, state := range []iscsi.ALUAState{
 		iscsi.ALUAStandby,
