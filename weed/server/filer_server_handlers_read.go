@@ -280,18 +280,23 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 				// when a later prepare fails; keep those on the 503 retry path.
 				if !multipart {
 					glog.V(1).InfofCtx(ctx, "stream %s from remote while caching: %v", entry.FullPath, err)
-					etag := entry.Remote.RemoteETag
+					etag, replaced := entry.Remote.RemoteETag, false
+					var remoteErr error
 					if IsPermanentCacheError(err) {
-						etag = "" // without a fill nothing has the entry follow a replaced object
+						// without a fill nothing has the entry follow a replaced object
+						etag, replaced, remoteErr = fs.liveRemoteObject(ctx, r, entry, readDir, readName)
 					}
-					if streamFn, remoteErr := fs.streamFromRemote(ctx, readDir, readName, etag, offset, size); remoteErr == nil {
-						if etag == "" {
+					var streamFn filer.DoStreamContent
+					if remoteErr == nil {
+						streamFn, remoteErr = fs.streamFromRemote(ctx, readDir, readName, etag, offset, size)
+					}
+					if remoteErr == nil {
+						if replaced {
 							w.Header().Del("ETag")
 						}
 						return streamFn, nil
-					} else {
-						glog.WarningfCtx(ctx, "stream %s from remote: %v", entry.FullPath, remoteErr)
 					}
+					glog.WarningfCtx(ctx, "stream %s from remote: %v", entry.FullPath, remoteErr)
 				}
 				// Origin unreadable: tag with sentinel so caller maps to 503 + Retry-After.
 				glog.WarningfCtx(ctx, "CacheRemoteObjectToLocalCluster %s: %v", entry.FullPath, err)
@@ -367,6 +372,29 @@ func (fs *FilerServer) remoteReadError(ctx context.Context, fullPath util.FullPa
 		return filer_pb.ErrNotFound
 	}
 	return fmt.Errorf("read %s: %w", fullPath, ErrCacheNotReady)
+}
+
+// liveRemoteObject names the object that the origin has at dir/name now, to pin
+// a read that no fill vouches for. Only an object of the entry's size fits the
+// headers already set, and only the entry's own object a request conditional on
+// its version.
+func (fs *FilerServer) liveRemoteObject(ctx context.Context, r *http.Request, entry *filer.Entry, dir, name string) (etag string, replaced bool, err error) {
+	client, remoteLocation, err := fs.mountedRemoteClient(ctx, dir, name)
+	if err != nil {
+		return "", false, err
+	}
+	live, err := client.StatFile(remoteLocation)
+	if err != nil {
+		return "", false, err
+	}
+	if live.RemoteSize != entry.Remote.RemoteSize {
+		return "", false, fmt.Errorf("the origin has %d bytes, the entry %d", live.RemoteSize, entry.Remote.RemoteSize)
+	}
+	replaced = !remote_storage.StillCurrent(entry.Remote, live)
+	if replaced && (r.Header.Get("If-Match") != "" || r.Header.Get("If-Unmodified-Since") != "" || r.Header.Get("If-Range") != "") {
+		return "", false, errors.New("the origin has another object than the request is conditional on")
+	}
+	return live.RemoteETag, replaced, nil
 }
 
 // mountedRemoteClient resolves the origin of dir/name into a client that can
