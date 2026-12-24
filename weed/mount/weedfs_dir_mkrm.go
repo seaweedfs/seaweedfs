@@ -176,6 +176,12 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 	}
 	entryFullPath := dirFullPath.Child(name)
 
+	// A save of the directory's times that is under way ends first: the filer
+	// it went to may be another than the one that takes the delete, and would
+	// then store the removed directory again. A later save finds it removed.
+	// The entry is checked after the wait.
+	unlock := sync.OnceFunc(wfs.lockMetadataPublication(entryFullPath))
+	defer unlock()
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
 	targetEntry, _, targetCode := wfs.maybeLoadEntry(ctx, entryFullPath)
@@ -200,11 +206,6 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 	}
 
 	glog.V(3).Infof("remove directory: %v", entryFullPath)
-	// A save of the directory's times that is under way ends first: the filer
-	// it went to may be another than the one that takes the delete, and would
-	// then store the removed directory again. A later save finds it removed.
-	unlock := sync.OnceFunc(wfs.lockMetadataPublication(entryFullPath))
-	defer unlock()
 	deleteReq := &filer_pb.DeleteEntryRequest{
 		Directory:            string(dirFullPath),
 		Name:                 name,
