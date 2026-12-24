@@ -973,6 +973,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			return fmt.Errorf("subscribe: %w", err)
 		}
 
+		clock := peerClock{peer: peer, inflight: &f.metaLogInflight}
 		processOne := func(event *filer_pb.SubscribeMetadataResponse) error {
 			// Bail promptly on stop; a cancelled stream may still deliver
 			// queued events while unwinding, and replaying them now only
@@ -990,6 +991,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			f.onMetadataChangeEvent(event)
 			lastTsNs = peerTsNs
 			ma.advancePeerWatermark(peer, peerTsNs)
+			clock.event(time.Now())
 			return nil
 		}
 
@@ -1046,6 +1048,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 				if batchedEvent.EventNotification == nil {
 					if batchedEvent.TsNs > 0 {
 						ma.advancePeerWatermark(peer, batchedEvent.TsNs)
+						clock.claim(batchedEvent.TsNs, time.Now())
 					}
 					continue
 				}
@@ -1059,6 +1062,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			// last real event.
 			if resp.EventNotification == nil && len(resp.Events) == 0 && resp.TsNs > 0 {
 				ma.advancePeerWatermark(peer, resp.TsNs)
+				clock.claim(resp.TsNs, time.Now())
 			}
 			if resp.FlushedTsNs > 0 {
 				ma.advancePeerFlushWatermark(peer, resp.FlushedTsNs)
