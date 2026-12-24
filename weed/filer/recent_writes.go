@@ -57,13 +57,20 @@ func (r *RecentWrites) turn(now time.Time) {
 	r.current, r.turned = make(map[uint64]struct{}), now
 }
 
-func (r *RecentWrites) Has(key string) bool {
+// Has reports whether a replica may answer a read of key asked at asked with
+// the value from before a write: the key was written a moment ago, or the read
+// has been out so long that a write made meanwhile may be forgotten.
+func (r *RecentWrites) Has(key string, asked time.Time) bool {
 	if r == nil {
 		return false
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	since := r.now().Sub(r.turned)
+	now := r.now()
+	if now.Sub(asked) >= recentWritesKept {
+		return true
+	}
+	since := now.Sub(r.turned)
 	if since >= 2*recentWritesKept {
 		return false
 	}

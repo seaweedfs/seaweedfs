@@ -177,14 +177,15 @@ func (store *UniversalRedis2Store) FindEntry(ctx context.Context, fullpath util.
 
 	client := store.readClient(ctx)
 	key := store.getKey(string(fullpath))
-	if store.recent.Has(key) {
+	asked := time.Now()
+	if store.recent.Has(key, asked) {
 		client = store.Client
 	}
 	get := client.Get(ctx, key)
 	// A replica is never the final word on a miss: it may lag, or not know its
 	// master's slot is migrating and answer nil instead of ASK. Nor on a key
 	// written while it was asked.
-	if client != store.Client && (get.Err() != nil || store.recent.Has(key)) {
+	if client != store.Client && (get.Err() != nil || store.recent.Has(key, asked)) {
 		client = store.Client
 		get = client.Get(ctx, key)
 	}
@@ -373,9 +374,10 @@ func (store *UniversalRedis2Store) getEntries(ctx context.Context, dirPath util.
 	}
 	gets := make([]*redis.StringCmd, len(keys))
 	client := store.readClient(ctx)
+	asked := time.Now()
 	var first, onMaster []int
 	for i, key := range keys {
-		if client != store.Client && store.recent.Has(key) {
+		if client != store.Client && store.recent.Has(key, asked) {
 			onMaster = append(onMaster, i)
 		} else {
 			first = append(first, i)
@@ -388,7 +390,7 @@ func (store *UniversalRedis2Store) getEntries(ctx context.Context, dirPath util.
 	}
 	answered := len(first)
 	for _, i := range first {
-		if gets[i].Err() != nil || store.recent.Has(keys[i]) {
+		if gets[i].Err() != nil || store.recent.Has(keys[i], asked) {
 			onMaster = append(onMaster, i)
 			answered--
 		}

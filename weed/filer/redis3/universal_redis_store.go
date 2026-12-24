@@ -161,14 +161,15 @@ func (store *UniversalRedis3Store) FindEntry(ctx context.Context, fullpath util.
 
 	client := store.readClient(ctx)
 	key := store.getKey(string(fullpath))
-	if store.recent.Has(key) {
+	asked := time.Now()
+	if store.recent.Has(key, asked) {
 		client = store.Client
 	}
 	data, err := client.Get(ctx, key).Result()
 	// A replica is never the final word on a miss: it may lag, or not know its
 	// master's slot is migrating and answer nil instead of ASK. Nor on a key
 	// written while it was asked.
-	if client != store.Client && (err != nil || store.recent.Has(key)) {
+	if client != store.Client && (err != nil || store.recent.Has(key, asked)) {
 		client = store.Client
 		data, err = client.Get(ctx, key).Result()
 	}
