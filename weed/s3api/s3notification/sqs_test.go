@@ -125,6 +125,26 @@ func TestSqsSendsEachRecordInItsOwnMessage(t *testing.T) {
 	}
 }
 
+func TestSqsKeepsABatchUnderTheBodyLimit(t *testing.T) {
+	server := newSqsServer(t)
+	dest := server.destination(t)
+	key := strings.Repeat("k", sqsBatchBytes/3)
+	var records []*schema_pb.RecordValue
+	for _, name := range []string{"a", "b", "c", "d"} {
+		records = append(records, namedRecord(name+key))
+	}
+	if err := dest.Send(context.Background(), records); err != nil {
+		t.Fatal(err)
+	}
+	var sizes []int
+	for _, batch := range server.batches {
+		sizes = append(sizes, len(batch))
+	}
+	if !slices.Equal(sizes, []int{2, 2}) || len(server.messages()) != 4 {
+		t.Errorf("batches of %v messages, want [2 2]", sizes)
+	}
+}
+
 func TestSqsReportsUnrenderableRecordsAndSendsNothing(t *testing.T) {
 	server := newSqsServer(t)
 	dest := server.destination(t)

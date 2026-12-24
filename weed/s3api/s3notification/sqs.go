@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -19,8 +18,10 @@ import (
 
 const (
 	sqsTimeout = 30 * time.Second
-	// sqsBatchMessages is the most messages SQS takes in one request.
+	// sqsBatchMessages is the most messages SQS takes in one request, and
+	// sqsBatchBytes the most body bytes: AWS takes 1 MiB, other services less.
 	sqsBatchMessages = 10
+	sqsBatchBytes    = 256 * 1024
 )
 
 // sqsDestination sends each record as its own message, the {"Records":[...]}
@@ -54,7 +55,14 @@ func (s *sqsDestination) Send(ctx context.Context, records []*schema_pb.RecordVa
 	if err != nil {
 		return err
 	}
-	for batch := range slices.Chunk(entries, sqsBatchMessages) {
+	for len(entries) > 0 {
+		n, size := 1, len(*entries[0].MessageBody)
+		for n < len(entries) && n < sqsBatchMessages && size+len(*entries[n].MessageBody) <= sqsBatchBytes {
+			size += len(*entries[n].MessageBody)
+			n++
+		}
+		batch := entries[:n]
+		entries = entries[n:]
 		out, err := client.SendMessageBatchWithContext(ctx, &sqs.SendMessageBatchInput{QueueUrl: queueURL, Entries: batch})
 		if err != nil {
 			return fmt.Errorf("send to sqs queue %s: %w", s.target.SqsQueueName, err)
