@@ -1253,6 +1253,51 @@ func TestNotifyBeforeLateAttrReply(t *testing.T) {
 		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
 		k.wantAttrNotify("peer event while the reply before the notify may be trusted")
 	})
+	// What a notify on its way is for is not hidden from another one.
+	t.Run("two opens notified for an eviction", func(t *testing.T) {
+		k := start(t)
+		next := k.fillKernelAttrs()
+		k.getAttr()
+		k.wfs.noteKernelAttr(next, kernelAttrTestReply)
+		k.advance(time.Second)
+		k.getAttr()
+		k.duringNotify = func() { k.open(syscall.O_RDONLY) }
+		k.open(syscall.O_RDONLY)
+		if !k.recorded() {
+			t.Fatal("the record went with a notify that does not retire its reply")
+		}
+		k.advance(k.wfs.kernelAttrLifetime() - time.Second + time.Nanosecond)
+		k.notifies = nil
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		k.wantAttrNotify("peer event after the eviction window")
+	})
+	t.Run("two opens notified, a change between them", func(t *testing.T) {
+		k := start(t)
+		next := k.fillKernelAttrs()
+		k.getAttr()
+		k.wfs.noteKernelAttr(next, kernelAttrTestReply)
+		k.advance(time.Second)
+		k.getAttr()
+		sent, first, second := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		k.duringNotify = func() {
+			// The event sends none for an open file. The second open ends last.
+			k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+			k.duringNotify = func() { close(sent); <-first }
+			go func() {
+				defer close(second)
+				k.open(syscall.O_RDONLY)
+			}()
+			select {
+			case <-sent:
+			case <-second:
+			}
+		}
+		k.open(syscall.O_RDONLY)
+		close(first)
+		<-second
+		k.fileNotifies()
+		pollUntil(k, k.wfs.kernelAttrLifetime())
+	})
 	// What has no late reply costs no more than with a newer kernel.
 	t.Run("unchanged entry", func(t *testing.T) {
 		k := start(t)

@@ -238,8 +238,8 @@ type kernelAttrRecord struct {
 	// creates it, and no later reply tells which of them the kernel keeps.
 	mixed bool
 	// unknown: this mount changed the file since, or a notify for it is on
-	// its way. The kernel may hold its attributes all the same, so an open
-	// refreshes; a reply starts over.
+	// its way (not with lateAttrReplies). The kernel may hold its attributes
+	// all the same, so an open refreshes; a reply starts over.
 	unknown bool
 	// lateAt is when the last reply was sent that a notify was meant to retire
 	// and need not have (lateAttrReplies). While the kernel may trust it, an
@@ -379,7 +379,6 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	// one it does trust had to be evicted.
 	stale := wfs.kernelAttrTrusted(wfs.kernelAttrsEvictedAt, now)
 	covered := uint64(0)
-	keep := false
 	if trusted {
 		// After a change through this mount the kernel drops the replies from
 		// before it by itself: such a record is unknown and not late.
@@ -387,14 +386,15 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 		if differs && wfs.lateAttrReplies {
 			record.lateAt = record.at
 		}
-		// A reply that carried current may still reach the kernel after the
-		// notify: its record stays, for a later change to be compared with.
-		keep = wfs.lateAttrReplies && !record.unknown
 		// An evicted record may have been of such a reply for this inode too.
 		stale = differs || record.unknown || wfs.kernelAttrTrusted(record.lateAt, now) || stale && wfs.lateAttrReplies
 		// Kept, as unknown, until the kernel has the notify: an open that
 		// comes before that sends one too, where no record would send none.
-		record.unknown, covered = stale, record.reply
+		// With lateAttrReplies it finds this one's reason in the record, and
+		// unknown would tell it that the reply does not count any more.
+		if covered = record.reply; !wfs.lateAttrReplies {
+			record.unknown = stale
+		}
 	} else {
 		wfs.dropKernelAttr(inode)
 	}
@@ -405,7 +405,7 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	status := kernelInodeNotify(server, inode, -1, 0)
 	if status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
 		glog.V(4).Infof("invalidate kernel attributes of inode %d: %v", inode, status)
-		return // the record stays unknown: the next open tries again
+		return // the record stays: the next open tries again
 	}
 	wfs.openMtimeMu.Lock()
 	defer wfs.openMtimeMu.Unlock()
@@ -424,11 +424,13 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	if record.reply != covered {
 		return
 	}
-	if !keep && !wfs.kernelAttrTrusted(record.lateAt, now) {
+	if !wfs.lateAttrReplies {
 		wfs.dropKernelAttr(inode)
 		return
 	}
-	// Only lateAt still counts: a reply that carries current is no mix.
+	// This kernel may still apply one from before it: the record stays, for a
+	// later change to be compared with. Of the replies that carried something
+	// else than current only lateAt counts.
 	record.kernelAttr, record.mixed, record.unknown = current, false, false
 }
 
