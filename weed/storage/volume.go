@@ -95,8 +95,9 @@ type Volume struct {
 	lastReadAtSecond  atomic.Int64
 	readsCountedSince atomic.Int64
 
-	// Serialize tier changes with .vif saves. Tier moves also take
-	// superBlockAccessLock to publish the file list to heartbeats.
+	// Serializes tier changes with .vif saves made through Volume methods.
+	// Tier moves also take superBlockAccessLock to publish the file list to
+	// heartbeats.
 	volumeInfoRWLock sync.RWMutex
 	volumeInfo       *volume_server_pb.VolumeInfo
 	location         *DiskLocation
