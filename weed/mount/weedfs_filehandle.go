@@ -89,9 +89,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			if aliased && (len(entry.GetHardLinkId()) == 0 || entry.GetAttributes().GetInode() != inode && linkIdInode(entry.GetHardLinkId()) != inode) {
 				return nil, 0, wfs.pathlessInodeStatus(inode, fuse.ENOENT)
 			}
-			// An answer goes only into a handle of its own: one that another
-			// open made meanwhile has the events since it was made.
-			freshLookup = prepare == nil
+			freshLookup = true
 		}
 		// An open gives the inode, not the name the caller resolved, and a name
 		// of this file is gone. If it was that one, the caller means another
@@ -125,6 +123,12 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			// same mutex that dropped the counter, so the next iteration
 			// blocks on the drain (or finds the handle already removed)
 			// and rebuilds state from post-flush metadata.
+			continue
+		}
+		if existed && prepare != nil {
+			// Another open made the handle meanwhile: this one goes by the
+			// handle's entry, which has the events since.
+			wfs.ReleaseHandle(openFh)
 			continue
 		}
 		fileHandle.RememberPath(path)

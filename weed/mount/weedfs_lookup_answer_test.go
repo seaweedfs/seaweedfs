@@ -232,6 +232,29 @@ func TestOpenDoesNotTakeAnOldAnswer(t *testing.T) {
 		k.open(syscall.O_RDONLY, 200, 0)
 		k.wfs.ReleaseHandle(other)
 	})
+	t.Run("a handle another open made meanwhile, of a file the caller may not read", func(t *testing.T) {
+		k := newLookupAnswerTest(t)
+		k.lookup()
+		k.mode = 0o600
+		event := k.peerWrites(2)
+		clearSupplementaryGroupCache()
+		groups := lookupSupplementaryGroupIDs
+		t.Cleanup(func() { lookupSupplementaryGroupIDs = groups })
+		var other FileHandleId
+		lookupSupplementaryGroupIDs = func(uint32) ([]string, error) {
+			if other == 0 {
+				_, other, _, _ = k.wfs.fhMap.AcquireFileHandle(k.wfs, k.inode, k.fake.stored("f"), event.TsNs, 7)
+			}
+			return nil, nil
+		}
+		k.wfs.lookupAnswers.slot(k.inode).Load().at = lookupAnswerNow()
+		in := &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: k.inode}, Flags: syscall.O_RDONLY}
+		in.Uid, in.Gid = 3000, 30
+		if status := k.wfs.Open(nil, in, &fuse.OpenOut{}); status != fuse.EACCES {
+			t.Errorf("open: %v, want %v", status, fuse.EACCES)
+		}
+		k.wfs.ReleaseHandle(other)
+	})
 	t.Run("a peer's change during the open", func(t *testing.T) {
 		k := newLookupAnswerTest(t)
 		k.lookup()
