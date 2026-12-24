@@ -252,9 +252,18 @@ func TestDialInProcessComesFromWhereATCPDialDoes(t *testing.T) {
 	}
 }
 
-func TestInProcessAddrResolvesAHostname(t *testing.T) {
-	if got, resolved := inProcessAddr("localhost:8080"); !resolved || !got.IP.IsLoopback() || got.Port != 8080 {
-		t.Fatalf("inProcessAddr(localhost:8080) = %v, %v", got, resolved)
+func TestInProcessAddrServesAHostWithOneIP(t *testing.T) {
+	defer func(lookup func(context.Context, string, string) ([]net.IP, error)) { lookupInProcessIP = lookup }(lookupInProcessIP)
+	answers := map[string][]net.IP{
+		"one":  {net.ParseIP("10.0.0.7")},
+		"both": {net.ParseIP("fd00::7"), net.ParseIP("10.0.0.7")},
+	}
+	lookupInProcessIP = func(_ context.Context, _, host string) ([]net.IP, error) { return answers[host], nil }
+	if got, resolved := inProcessAddr("one:8080"); !resolved || got.String() != "10.0.0.7:8080" {
+		t.Fatalf("inProcessAddr(one:8080) = %v, %v", got, resolved)
+	}
+	if got, resolved := inProcessAddr("both:8080"); resolved {
+		t.Fatalf("inProcessAddr(both:8080) = %v for a host whose TCP dial may reach either IP", got)
 	}
 }
 

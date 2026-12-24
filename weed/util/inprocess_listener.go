@@ -33,8 +33,8 @@ type inProcessListener struct {
 // each dial whether a client from that host may connect. With a timeout, a
 // connection whose server end waits to read or write with no activity for
 // that long is closed, as a Listener's connection would time out. When the
-// host of address does not resolve, that host is unknown and the listener
-// serves no dials.
+// host of address does not resolve to exactly one IP, which IP a TCP dial
+// reaches is not known, and the listener serves no dials.
 func NewInProcessListener(address string, timeout time.Duration, admits func(host string) bool) net.Listener {
 	addr, resolved := inProcessAddr(address)
 	l := &inProcessListener{
@@ -220,6 +220,8 @@ func (w *idleWatch) stop() {
 	}
 }
 
+var lookupInProcessIP = net.DefaultResolver.LookupIP
+
 func inProcessAddr(address string) (addr *net.TCPAddr, resolved bool) {
 	host, port, _ := net.SplitHostPort(address)
 	p, _ := strconv.Atoi(port)
@@ -227,8 +229,8 @@ func inProcessAddr(address string) (addr *net.TCPAddr, resolved bool) {
 	if ip == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-		if err != nil || len(ips) == 0 {
+		ips, err := lookupInProcessIP(ctx, "ip", host)
+		if err != nil || len(ips) != 1 {
 			return &net.TCPAddr{Port: p}, false
 		}
 		ip = ips[0]
