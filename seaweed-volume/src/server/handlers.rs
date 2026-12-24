@@ -1047,6 +1047,20 @@ fn without_query_jwt(query: &str) -> String {
         .join("&")
 }
 
+/// The headers and query of a delete forward, as Go's `ReplicatedDelete` sends
+/// them: the JWT the delete was authorized with is the bearer, also when the
+/// client sent it in the query or the `AT` cookie.
+fn delete_forward(headers: &HeaderMap, query: &str, jwt: Option<&str>) -> (HeaderMap, String) {
+    let mut forward = headers.clone();
+    forward.remove(header::AUTHORIZATION);
+    if let Some(value) =
+        jwt.and_then(|jwt| header::HeaderValue::from_str(&format!("Bearer {jwt}")).ok())
+    {
+        forward.insert(header::AUTHORIZATION, value);
+    }
+    (forward, without_query_jwt(query))
+}
+
 /// Why a replicated request failed: the peers' errors, and whether a peer
 /// refused its forward for lack of upload budget (429 or 503, Go's
 /// operation.IsUploadOverloaded), which a write answers with 503.
@@ -5213,6 +5227,7 @@ pub async fn delete_handler(
     };
     let is_replicate = del_field("type") == Some("replicate");
     let fsync = del_field("fsync") == Some("true");
+    let (replica_headers, replica_query) = delete_forward(&headers, &del_query, token.as_deref());
     {
         let vol = {
             let store = state.store.read().unwrap();
@@ -5258,8 +5273,8 @@ pub async fn delete_handler(
                         vid.0,
                         Method::DELETE,
                         &path,
-                        &del_query,
-                        &headers,
+                        &replica_query,
+                        &replica_headers,
                         None,
                         None,
                         None,
@@ -5340,8 +5355,8 @@ pub async fn delete_handler(
                 vid.0,
                 Method::DELETE,
                 &path,
-                &del_query,
-                &headers,
+                &replica_query,
+                &replica_headers,
                 None,
                 None,
                 None,
@@ -13592,10 +13607,8 @@ pub(crate) mod tests {
         let token = gen_jwt(&key, 60, &fid).unwrap();
         let query =
             "%6Awt=expired&tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&%74ype=client&type=old";
-        let expected_query =
-            "%6Awt=expired&tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&type=replicate";
-        // A write forward carries a fresh JWT, so it drops the query token.
-        let expected_write_query = "tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&type=replicate";
+        // Forwards carry their JWT as the bearer, so they drop the query token.
+        let expected_query = "tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&type=replicate";
         let payload = b"authenticated replica bytes";
         for method in [Method::POST, Method::DELETE] {
             let response = tokio::time::timeout(
@@ -13639,10 +13652,95 @@ pub(crate) mod tests {
                 }
             }
         }
-        assert_eq!(
-            *queries.lock().unwrap(),
-            [expected_write_query, expected_query]
-        );
+        assert_eq!(*queries.lock().unwrap(), [expected_query, expected_query]);
+    }
+
+    /// A delete authorized by the AT cookie alone forwards that JWT as the
+    /// bearer, so a replica that checks it drops its copy too. Without HTTPS
+    /// the forward is refused, as Go's ReplicatedDelete refuses it.
+    #[tokio::test]
+    async fn http_replicated_delete_forwards_a_cookie_jwt() {
+        use crate::security::{SigningKey, gen_jwt};
+        use crate::storage::super_block::ReplicaPlacement;
+        use tower::ServiceExt;
+
+        let key = SigningKey(b"replication-secret".to_vec());
+        let id = 0x6e7a_0c06u64;
+        let holds = |state: &VolumeServerState| {
+            let volume = state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1;
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(TEST_COOKIE),
+                ..Needle::default()
+            };
+            volume.read_needle(&mut n).is_ok()
+        };
+        for https in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            let peer_tmp = tempfile::TempDir::new().unwrap();
+            let peer = volume_test_state(&peer_tmp);
+            let path = put_test_needle(&state, id, b"x");
+            put_test_needle(&peer, id, b"x");
+            state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1
+                .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
+                .unwrap();
+            state.guard.write().unwrap().signing_key = key.clone();
+            peer.guard.write().unwrap().signing_key = key.clone();
+
+            let app = super::super::volume_server::build_admin_router(peer.clone());
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.self_url = "127.0.0.1:8080".to_string();
+            let peer_addr = if https {
+                let (addr, client) = spawn_https(app).await;
+                s.http_client = client;
+                s.outgoing_http_scheme = "https".to_string();
+                addr
+            } else {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                addr
+            };
+            *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
+            let token = gen_jwt(&key, 60, &path[1..]).unwrap();
+            let response = super::super::volume_server::build_admin_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method(Method::DELETE)
+                        .uri(&path)
+                        .header(header::COOKIE, format!("AT={token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            if https {
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                assert!(!holds(&state) && !holds(&peer));
+            } else {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+                assert!(body.contains("without HTTPS"), "{body}");
+                assert!(holds(&peer));
+            }
+        }
     }
 
     #[tokio::test]
