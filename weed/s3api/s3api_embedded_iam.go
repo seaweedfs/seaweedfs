@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
@@ -1529,10 +1530,10 @@ func parseTagListParams(values url.Values) ([]*iam_pb.UserTag, *iamError) {
 		if t.key == "" {
 			return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("tag key cannot be empty")}
 		}
-		if len(t.key) > MaxUserTagKeyLength {
+		if utf8.RuneCountInString(t.key) > MaxUserTagKeyLength {
 			return nil, &iamError{Code: "ValidationError", Error: fmt.Errorf("tag key %q exceeds %d characters", t.key, MaxUserTagKeyLength)}
 		}
-		if len(t.value) > MaxUserTagValueLength {
+		if utf8.RuneCountInString(t.value) > MaxUserTagValueLength {
 			return nil, &iamError{Code: "ValidationError", Error: fmt.Errorf("tag value for key %q exceeds %d characters", t.key, MaxUserTagValueLength)}
 		}
 		// AWS refuses a request that names a tag key twice.
@@ -1571,7 +1572,7 @@ func parseTagKeysParams(values url.Values) ([]string, *iamError) {
 		if key == "" {
 			return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("tag key cannot be empty")}
 		}
-		if len(key) > MaxUserTagKeyLength {
+		if utf8.RuneCountInString(key) > MaxUserTagKeyLength {
 			return nil, &iamError{Code: "ValidationError", Error: fmt.Errorf("tag key %q exceeds %d characters", key, MaxUserTagKeyLength)}
 		}
 		result = append(result, key)

@@ -155,6 +155,28 @@ func TestEmbeddedIamTagUserInvalidKeyLength(t *testing.T) {
 	assert.Equal(t, "ValidationError", code)
 }
 
+func TestEmbeddedIamUserTagLimitsCountCharacters(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	api.mockConfig = &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{Name: "dave"}},
+	}
+	key, value := strings.Repeat("é", MaxUserTagKeyLength), strings.Repeat("中", MaxUserTagValueLength)
+	tag := func(key, value string) int {
+		return postTagAction(t, api, url.Values{
+			"Action": {"TagUser"}, "UserName": {"dave"}, "Tags.member.1.Key": {key}, "Tags.member.1.Value": {value},
+		}).Code
+	}
+
+	assert.Equal(t, http.StatusOK, tag(key, value))
+	require.Len(t, findIdentity(api.mockConfig, "dave").Tags, 1)
+	assert.Equal(t, http.StatusBadRequest, tag(key+"é", value))
+	assert.Equal(t, http.StatusBadRequest, tag(key, value+"中"))
+
+	rr := postTagAction(t, api, url.Values{"Action": {"UntagUser"}, "UserName": {"dave"}, "TagKeys.member.1": {key}})
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Empty(t, findIdentity(api.mockConfig, "dave").Tags)
+}
+
 func TestEmbeddedIamTagUserReplacesDuplicate(t *testing.T) {
 	api := NewEmbeddedIamApiForTest()
 	api.mockConfig = &iam_pb.S3ApiConfiguration{
