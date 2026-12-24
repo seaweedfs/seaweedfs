@@ -26,6 +26,28 @@ class PortTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", step)
         self.assertNotIn("|| true", step)
 
+    def test_pinned_store_names_its_growth_rule(self):
+        # The real-filer tests judge a rack loss by whether the pinned
+        # SeaweedFS has degraded volume growth. No release up to 4.56 has it:
+        # a pin above that must say so in the step that unpacks it, an older
+        # pin must not, and both workflow files pin the same release.
+        pins = []
+        for path in (".github/workflows/block-test.yml", "seaweed-block/.github/workflows/test.yml"):
+            text = (ROOT / path).read_text()
+            marker = "      - name: Pinned SeaweedFS\n"
+            self.assertEqual(text.count(marker), 1, path)
+            step = text.split(marker, 1)[1].split("\n      - name:", 1)[0]
+            version = re.search(r'WEED_VERSION: "(\d+)\.(\d+)"\n', step)
+            digest = re.search(r"WEED_SHA256: ([0-9a-f]{64})\n", step)
+            self.assertIsNotNone(version, path)
+            self.assertIsNotNone(digest, path)
+            pins.append((version.group(1), version.group(2), digest.group(1)))
+            says = 'echo "CHUNKSTORE_WEED_DEGRADED_GROWTH=1" >>"$GITHUB_ENV"\n' in step
+            has = (int(version.group(1)), int(version.group(2))) > (4, 56)
+            self.assertEqual(says, has, path + ": the step says the pinned release has degraded growth: %s; the release is above 4.56: %s" % (says, has))
+            self.assertEqual(text.count("CHUNKSTORE_WEED_DEGRADED_GROWTH"), 1 if has else 0, path)
+        self.assertEqual(pins[0], pins[1], "the two workflow files pin different SeaweedFS releases")
+
     def test_root_workflows_use_module_run_and_action_paths(self):
         for name in ("test", "spec-trace", "post-merge-review", "known-bugs"):
             text = (ROOT / (".github/workflows/block-" + name + ".yml")).read_text()

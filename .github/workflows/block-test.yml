@@ -267,8 +267,8 @@ jobs:
         # also when taken from the runner's cache; a mismatch fails the step.
         # Nothing else is fetched.
         env:
-          WEED_VERSION: "4.53"
-          WEED_SHA256: d1a7dec9f48d8b33895a0ea8951971defc2dc5312906dcc76fa5a5f74a6ee90d
+          WEED_VERSION: "4.58"
+          WEED_SHA256: 3cb3b788cd8fee3405599af32ac06a47f19d9087b4beed57239befe765f2b7d7
         run: |
           set -euo pipefail
           cache="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/seaweedfs-weed/$WEED_VERSION"
@@ -284,6 +284,10 @@ jobs:
           mkdir -p "$bin"
           tar -xzf "$tgz" -C "$bin" weed
           echo "CHUNKSTORE_WEED=$bin/weed" >>"$GITHUB_ENV"
+          # The pinned release has degraded volume growth (SeaweedFS #13178; no
+          # release up to 4.56 has it). The real-filer tests are told so and
+          # judge a rack loss by it. It changes with the pin above.
+          echo "CHUNKSTORE_WEED_DEGRADED_GROWTH=1" >>"$GITHUB_ENV"
 
       - name: Real-filer integration tests
         if: matrix.suite == 'process' && steps.scope.outputs.docs_only != '1'
