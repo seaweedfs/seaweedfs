@@ -768,8 +768,12 @@ func TestControllerCreateVolume_CapacityInWholeBlocks(t *testing.T) {
 			if got := resp.GetVolume().GetCapacityBytes(); got != c.want {
 				t.Fatalf("capacity=%d want %d", got, c.want)
 			}
-			if _, err := s.CreateVolume(context.Background(), req); err != nil {
+			again, err := s.CreateVolume(context.Background(), req)
+			if err != nil {
 				t.Fatalf("repeat: %v", err)
+			}
+			if got := again.GetVolume().GetCapacityBytes(); got != c.want {
+				t.Fatalf("repeat capacity=%d want %d", got, c.want)
 			}
 			if prov.calls[1].SizeBytes != prov.calls[0].SizeBytes {
 				t.Fatalf("repeat asked for %d, first for %d", prov.calls[1].SizeBytes, prov.calls[0].SizeBytes)
