@@ -379,6 +379,7 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	// one it does trust had to be evicted.
 	stale := wfs.kernelAttrTrusted(wfs.kernelAttrsEvictedAt, now)
 	covered := uint64(0)
+	keep := false
 	if trusted {
 		// After a change through this mount the kernel drops the replies from
 		// before it by itself: such a record is unknown and not late.
@@ -386,6 +387,9 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 		if differs && wfs.lateAttrReplies {
 			record.lateAt = record.at
 		}
+		// A reply that carried current may still reach the kernel after the
+		// notify: its record stays, for a later change to be compared with.
+		keep = wfs.lateAttrReplies && !record.unknown
 		// An evicted record may have been of such a reply for this inode too.
 		stale = differs || record.unknown || wfs.kernelAttrTrusted(record.lateAt, now) || stale && wfs.lateAttrReplies
 		// Kept, as unknown, until the kernel has the notify: an open that
@@ -420,7 +424,7 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	if record.reply != covered {
 		return
 	}
-	if !wfs.kernelAttrTrusted(record.lateAt, now) {
+	if !keep && !wfs.kernelAttrTrusted(record.lateAt, now) {
 		wfs.dropKernelAttr(inode)
 		return
 	}

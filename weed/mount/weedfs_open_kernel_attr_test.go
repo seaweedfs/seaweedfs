@@ -1235,6 +1235,24 @@ func TestNotifyBeforeLateAttrReply(t *testing.T) {
 		k.open(syscall.O_RDONLY)
 		k.wantNoNotify("open after the late reply expired")
 	})
+	// A notify sent only for an evicted record leaves the reply before it on
+	// its way: a later change is still compared with that reply.
+	t.Run("notified for an eviction", func(t *testing.T) {
+		k := newKernelAttrTest(t)
+		k.wfs.lateAttrReplies = true
+		k.store(100, 1000, 0)
+		k.fillKernelAttrs()
+		k.getAttr()
+		k.advance(time.Second)
+		k.getAttr()
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open while the evicted record may be trusted")
+		k.advance(k.wfs.kernelAttrLifetime() - time.Second + time.Nanosecond)
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("open after the eviction window")
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		k.wantAttrNotify("peer event while the reply before the notify may be trusted")
+	})
 	// What has no late reply costs no more than with a newer kernel.
 	t.Run("unchanged entry", func(t *testing.T) {
 		k := start(t)
