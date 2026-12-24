@@ -123,7 +123,11 @@ func (wfs *WFS) appendResending(ctx context.Context, fh *FileHandle, path util.F
 			continue
 		}
 		glog.V(0).Infof("append %s: trying again after %v: %v", path, pause, err)
-		time.Sleep(pause)
+		select {
+		case <-time.After(pause):
+		case <-ctx.Done():
+			return nil, true, fmt.Errorf("no answer after %d attempts: %w", attempt, err)
+		}
 		if pause *= 2; pause > 20*appendResendPause {
 			pause = 20 * appendResendPause
 		}
