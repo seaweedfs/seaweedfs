@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 
@@ -158,6 +159,7 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidTag)
 		return
 	}
+	r = r.WithContext(policy_engine.WithRequestObjectTags(r.Context(), tags))
 
 	// Check for specific version ID in query parameters
 	versionId := r.URL.Query().Get("versionId")
