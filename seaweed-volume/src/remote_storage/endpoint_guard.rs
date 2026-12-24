@@ -38,7 +38,11 @@ const IMDS_IPS: [IpAddr; 3] = [
 /// of how they resolve because some environments alias the IMDS address under
 /// a name.
 fn is_blocked_imds_host(host: &str) -> bool {
-    matches!(host, "metadata.google.internal" | "metadata")
+    let host = host.to_ascii_lowercase();
+    matches!(
+        host.strip_suffix('.').unwrap_or(&host),
+        "metadata.google.internal" | "metadata"
+    )
 }
 
 /// Whether `ip` is in a link-local range: IPv4 169.254.0.0/16, IPv6 fe80::/10
@@ -259,7 +263,7 @@ fn precheck_endpoint(endpoint: &str) -> Result<HostCheck, String> {
         return Err(format!("remote endpoint {:?} has no host", endpoint));
     }
 
-    if is_blocked_imds_host(&host.to_ascii_lowercase()) {
+    if is_blocked_imds_host(host) {
         return Err(format!(
             "remote endpoint {:?} targets instance metadata service",
             endpoint
@@ -355,7 +359,7 @@ pub async fn validate_replica_target(target: &str) -> Result<(), String> {
     if host.is_empty() {
         return Err(format!("replica target {:?} has no host", target));
     }
-    if is_blocked_imds_host(&host.to_ascii_lowercase()) {
+    if is_blocked_imds_host(host) {
         return Err(format!(
             "replica target {:?} targets instance metadata service",
             target
@@ -390,7 +394,7 @@ async fn guarded_lookup(
 
     let denied = |e: String| Error::new(ErrorKind::PermissionDenied, e);
 
-    if is_blocked_imds_host(&host.to_ascii_lowercase()) {
+    if is_blocked_imds_host(host) {
         return Err(denied(format!(
             "remote endpoint {:?} targets instance metadata service",
             endpoint
@@ -662,6 +666,18 @@ mod tests {
                 .unwrap_err()
                 .contains("metadata service")
         );
+        for endpoint in [
+            "http://metadata.google.internal./",
+            "http://METADATA.GOOGLE.INTERNAL./",
+            "http://metadata.:80/",
+        ] {
+            assert!(
+                precheck_endpoint(endpoint)
+                    .unwrap_err()
+                    .contains("metadata service"),
+                "{endpoint}"
+            );
+        }
     }
 
     #[test]
