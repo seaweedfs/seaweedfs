@@ -546,3 +546,23 @@ func TestGenFileCopyTaskBareDrive(t *testing.T) {
 		t.Errorf("copy %s reads %q, want %q", drive, got, want)
 	}
 }
+
+func TestGenFileCopyTaskCleansRedundantSourceComponents(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(filepath.Separator)
+	tasks := make(chan FileCopyTask, 10)
+	genFileCopyTask(root+sep+"."+sep+sep, "/dest/", tasks, func(err error) { t.Error(err) })
+	close(tasks)
+	var got []string
+	for task := range tasks {
+		if !task.fileMode.IsDir() {
+			got = append(got, task.sourceLocation)
+		}
+	}
+	if want := []string{filepath.Join(root, "a.txt")}; !slices.Equal(got, want) {
+		t.Errorf("children read from %q, want %q", got, want)
+	}
+}
