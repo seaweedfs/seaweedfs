@@ -69,6 +69,9 @@ type adminController struct {
 	numQueues uint32 // DW0 response for Feature 0x07; low 16 = NSQR, high 16 = NCQR
 	acre      bool   // negotiated Advanced Command Retry Enable (volatile)
 	kato      uint32 // Keep Alive Timeout, milliseconds
+	// aenDisabled is what Async Event Configuration switched off; none is at
+	// boot and after a reset.
+	aenDisabled uint32
 
 	// Single-slot pending AER (QA finding testing-#2, AERL=0
 	// means capacity 1). The CID is retained so an asynchronous
@@ -194,6 +197,7 @@ func (c *adminController) setCC(newCC uint32) uint32 {
 	} else {
 		c.csts &^= 0x01 // clear RDY
 		c.acre = false
+		c.aenDisabled = 0
 	}
 	_ = prevEN // kept for future state-transition logging
 	return c.csts
@@ -213,6 +217,20 @@ func (c *adminController) getNumQueues() uint32 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.numQueues
+}
+
+// setAsyncEvents records the events the host enabled (Feature 0x0B).
+func (c *adminController) setAsyncEvents(enabled uint32) {
+	c.mu.Lock()
+	c.aenDisabled = ^enabled
+	c.mu.Unlock()
+}
+
+// getDisabledAsyncEvents returns the events the host switched off.
+func (c *adminController) getDisabledAsyncEvents() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.aenDisabled
 }
 
 // setKATO records the Keep Alive Timeout (ms) the host asked
@@ -261,13 +279,14 @@ func (c *adminController) tellANA(ana ANAProvider) anaReport {
 	return c.anaTold
 }
 
-// completeAERForANA consumes the pending AER slot if the host does not have the
-// current ANA report and no notice is on its way already. It returns the CID
+// completeAERForANA consumes the pending AER slot if the host enabled the ANA
+// change notice, does not have the current ANA report and no notice is on its
+// way already. It returns the CID
 // that must be used for the asynchronous event completion.
 func (c *adminController) completeAERForANA(ana ANAProvider) (uint16, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.pendingAERHasCID || readANAReport(ana) == c.anaTold || c.anaMasked {
+	if !c.pendingAERHasCID || readANAReport(ana) == c.anaTold || c.anaMasked || c.aenDisabled&optionalAsyncEventANAChange != 0 {
 		return 0, false
 	}
 	c.anaMasked = true

@@ -190,3 +190,54 @@ func TestT2Batch11b_IdentifyController_KAS_One(t *testing.T) {
 		t.Errorf("Identify Controller KAS=%d want 1 (100ms) in 11b", kas)
 	}
 }
+
+// Async Event Configuration (NVMe 1.3d §5.21.1.11): Linux sets it on connect
+// to the notices that Identify reports in OAES.
+func TestNVMeAsyncEventConfig_SetGetAndReset(t *testing.T) {
+	const feat, ana, smart = 0x0B, 1 << 11, 0xFF
+	_, cli := newANAHarness(t, newMutableANAEventProvider(nvme.ANAOptimized, 1))
+	get := func(step string, sel uint8, want uint32) {
+		t.Helper()
+		status, got := cli.adminGetFeatures(t, feat, sel)
+		expectStatusSuccess(t, status, step)
+		if got != want {
+			t.Fatalf("%s: value=0x%x want 0x%x", step, got, want)
+		}
+	}
+	get("at boot", 0, ana|smart)
+	status, _ := cli.adminSetFeatures(t, feat, 0x1)
+	expectStatusSuccess(t, status, "Set without the ANA notice")
+	get("current", 0, 0x1)
+	get("default", 1, ana|smart)
+	get("saved, which is the default", 2, ana|smart)
+
+	status, _ = cli.adminSetFeatures(t, feat, 1<<8) // namespace notices: not in OAES
+	if want := nvme.MakeStatusField(nvme.SCTGeneric, nvme.SCInvalidField, true); status != want {
+		t.Fatalf("unsupported notice: status=0x%04x want 0x%04x", status, want)
+	}
+	status, _ = cli.adminFeature(t, nvme.CapsuleCommand{OpCode: 0x09, D10: feat | 1<<31, D11: ana})
+	if want := nvme.MakeStatusField(nvme.SCTCommandSpecific, nvme.SCFeatureNotSaveable, true); status != want {
+		t.Fatalf("save: status=0x%04x want 0x%04x", status, want)
+	}
+	status, _ = cli.adminFeature(t, nvme.CapsuleCommand{OpCode: 0x09, NSID: 1, D10: feat, D11: ana})
+	if want := nvme.MakeStatusField(nvme.SCTCommandSpecific, nvme.SCFeatureNotNamespaceSpecific, true); status != want {
+		t.Fatalf("for the namespace: status=0x%04x want 0x%04x", status, want)
+	}
+	get("after the refusals", 0, 0x1)
+
+	expectStatusSuccess(t, cli.adminPropertySet(t, regCC, false, 0), "reset")
+	get("after a reset", 0, ana|smart)
+}
+
+func TestNVMeAsyncEventConfig_WithoutANAProvider(t *testing.T) {
+	_, cli := newANAHarness(t, nil)
+	status, _ := cli.adminSetFeatures(t, 0x0B, 1<<11)
+	if want := nvme.MakeStatusField(nvme.SCTGeneric, nvme.SCInvalidField, true); status != want {
+		t.Fatalf("ANA notice without ANA: status=0x%04x want 0x%04x", status, want)
+	}
+	status, got := cli.adminGetFeatures(t, 0x0B, 0)
+	expectStatusSuccess(t, status, "Get")
+	if got != 0xFF {
+		t.Fatalf("value=0x%x want 0xff", got)
+	}
+}
