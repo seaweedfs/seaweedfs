@@ -5416,17 +5416,6 @@ impl VolumeServer for VolumeGrpcService {
                         vol
                     };
 
-                    // The volume could have been deleted/recreated or re-tiered while the
-                    // download ran. Abort rather than trim the .vif or delete a remote
-                    // object this volume no longer points at.
-                    let (current_name, current_key) = vol.remote_storage_name_key();
-                    if current_name != storage_name || current_key != storage_key {
-                        return Err(Status::failed_precondition(format!(
-                            "volume {} remote reference changed during tier-down",
-                            vid
-                        )));
-                    }
-
                     // One write lease across the reference trim, .vif save and
                     // backend swap: between clearing the remote-only write
                     // restriction and attaching the local .dat a write would
@@ -5442,6 +5431,19 @@ impl VolumeServer for VolumeGrpcService {
                     if vol.is_closed() {
                         return Err(Status::not_found(format!(
                             "volume {} was unmounted during tier-down",
+                            vid
+                        )));
+                    }
+
+                    // Check under the lease: the volume could have been
+                    // deleted/recreated or re-tiered while the download ran, or
+                    // a concurrent tier-down could have finished first. Abort
+                    // rather than trim the .vif or delete a remote object this
+                    // volume no longer points at.
+                    let (current_name, current_key) = vol.remote_storage_name_key();
+                    if current_name != storage_name || current_key != storage_key {
+                        return Err(Status::failed_precondition(format!(
+                            "volume {} remote reference changed during tier-down",
                             vid
                         )));
                     }
