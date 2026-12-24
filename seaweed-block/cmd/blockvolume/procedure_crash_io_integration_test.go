@@ -327,8 +327,10 @@ func (c *nvmeInitiator) tryRead(lba uint64, n int) ([]byte, error) {
 // Gap 2, procedure part (cells P8.7, P9.4, P11.3): kill -9 of the holder
 // during a cut's upload, with real binaries. Image A is cut; every block is
 // rewritten and a second cut starts; the holder is SIGKILLed after a delay.
-// The kill counts as mid-upload only if chunk objects of the second cut
-// reached the filer while HEAD stayed at the first cut's generation; else the
+// The kill counts as mid-upload only if (cutKillOutcome) the HEAD's current
+// root did not move, the HEAD holds this cut's open session, and chunk
+// objects of it reached the filer (a cut's session-begin also writes the HEAD,
+// so its generation is no sign of a commit); else the
 // delay is adapted (shorter if the cut had committed, longer if nothing was
 // uploaded) and the step repeats with a new image, up to cutCrashAttempts
 // times. After the mid-upload kill and a restart: HEAD verifies whole at
@@ -384,13 +386,13 @@ func TestProcedureCrashDuringACut(t *testing.T) {
 	e := env.adopt(t, holder, "s1")
 	cut := []string{"ops", "chunk", "cut", "--volume", "v1", "--status-addr", env.hosts["s1"].status}
 	verify := []string{"ops", "chunk", "verify", "--master", env.h.masterAddr, "--volume", "v1", "--chunk-filer", env.cluster.filerGRPC, "--chunk-path", env.chunkPath, "--depth", "data", "--timeout", "5m"}
-	headGen := func() uint64 {
+	head := func() layoutHeadRecord {
 		out, _ := env.h.command(t, env.chunkShow()...)
 		h, err := parseLayoutHead(out)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return h.Gen
+		return h
 	}
 
 	env.writeCutCrashImage(t, 'A')
@@ -401,7 +403,7 @@ func TestProcedureCrashDuringACut(t *testing.T) {
 	for attempt := 1; attempt <= cutCrashAttempts && !landed; attempt++ {
 		img++
 		env.writeCutCrashImage(t, img)
-		gen, entries := headGen(), f1FilerEntries(t, env)
+		before, chunks := head(), f1SegObjects(t, env)
 		done := make(chan int, 1)
 		go func() {
 			_, _, code := env.h.run(t, cut...)
@@ -410,18 +412,19 @@ func TestProcedureCrashDuringACut(t *testing.T) {
 		time.Sleep(delay)
 		holder.kill(t)
 		code := <-done
-		uploaded := f1FilerEntries(t, env) - entries
-		after := headGen()
-		switch {
-		case after != gen:
-			t.Logf("attempt %d: the cut committed before the kill at %s (HEAD gen %d -> %d, CLI exit %d); shorter", attempt, delay, gen, after, code)
+		after := head()
+		r := cutKillReading{currentBefore: string(before.Current), currentAfter: string(after.Current),
+			sessionBefore: before.Activity.Session, sessionAfter: after.Activity.Session, newChunks: f1SegObjects(t, env) - chunks}
+		outcome := cutKillOutcome(r)
+		t.Logf("attempt %d: killed at %s: %s (current %s -> %s, session %q -> %q, %d new chunk objects, HEAD gen %d -> %d, CLI exit %d)",
+			attempt, delay, outcome, r.currentBefore, r.currentAfter, r.sessionBefore, r.sessionAfter, r.newChunks, before.Gen, after.Gen, code)
+		switch outcome {
+		case "committed":
 			delay /= 2
-		case uploaded <= 0:
-			t.Logf("attempt %d: nothing was uploaded before the kill at %s; longer", attempt, delay)
-			delay *= 2
-		default:
+		case "landed":
 			landed = true
-			t.Logf("attempt %d: killed at %s mid-upload: %d new filer entries, HEAD still gen %d (CLI exit %d)", attempt, delay, uploaded, gen, code)
+		default:
+			delay *= 2
 		}
 		if out, errOut, rc := env.h.run(t, verify...); rc != 0 {
 			t.Fatalf("attempt %d: HEAD is not whole after the kill (verify exit %d):\n%s\n%s", attempt, rc, out, errOut)

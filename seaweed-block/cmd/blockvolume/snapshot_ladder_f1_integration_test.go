@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/nvme"
 	"github.com/seaweedfs/seaweed-block/core/hostlimit"
 )
@@ -689,6 +691,22 @@ func f1RSS(d *daemon) int64 {
 // chunk path, by the filer's JSON listing.
 func f1FilerEntries(t *testing.T, env *handoffEnv) int {
 	t.Helper()
+	return f1FilerCount(t, env, func(string, bool) bool { return true })
+}
+
+// f1SegObjects counts the chunk objects under the chunk path: the files of
+// a layout.SegDir directory, not roots, records, lists or directories.
+func f1SegObjects(t *testing.T, env *handoffEnv) int {
+	t.Helper()
+	return f1FilerCount(t, env, func(full string, dir bool) bool {
+		return !dir && path.Base(path.Dir(full)) == layout.SegDir
+	})
+}
+
+// f1FilerCount walks the chunk path by the filer's JSON listing and counts
+// the entries match takes.
+func f1FilerCount(t *testing.T, env *handoffEnv, match func(fullPath string, dir bool) bool) int {
+	t.Helper()
 	c := &http.Client{Timeout: 30 * time.Second}
 	var walk func(dir string) int
 	walk = func(dir string) int {
@@ -715,8 +733,11 @@ func f1FilerEntries(t *testing.T, env *handoffEnv) int {
 				t.Fatalf("filer list %s: %v", dir, err)
 			}
 			for _, e := range page.Entries {
-				n++
-				if e.Mode&uint32(os.ModeDir) != 0 {
+				dir := e.Mode&uint32(os.ModeDir) != 0
+				if match(e.FullPath, dir) {
+					n++
+				}
+				if dir {
 					n += walk(e.FullPath)
 				}
 			}
