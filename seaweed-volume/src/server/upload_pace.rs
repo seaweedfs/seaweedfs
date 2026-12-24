@@ -5,7 +5,7 @@
 //! `weed/topology/replica_queue.go` and `weed/util/http/replica_state.go`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,7 +52,8 @@ const REPLICA_BEHIND_MAX: Duration = Duration::from_secs(120);
 /// rate: after a stall, admission keeps too little held for a backlog, and
 /// without those windows the low rate would go on refusing uploads. Charges are
 /// the unit on both sides (what is held and what was finished), so an upload of
-/// unknown length counts the same in both.
+/// unknown length counts the same in both. An upload whose body broke off counts
+/// as finished only for the bytes that came.
 ///
 /// The time the held uploads take is held / rate (Little's law). A server that
 /// has not had a backlog yet has no rate and is not limited by time.
@@ -97,15 +98,15 @@ impl UploadPace {
         self.target
     }
 
-    /// Records that an upload charged `charged` bytes ended, leaving
-    /// `in_flight` bytes held.
-    pub fn finished(&self, now: Instant, charged: i64, in_flight: i64) {
+    /// Records that an upload ended which the server finished `bytes` of
+    /// (UploadReceived::finished), leaving `in_flight` bytes held.
+    pub fn finished(&self, now: Instant, bytes: i64, in_flight: i64) {
         if !self.enabled() {
             return;
         }
         let mut w = self.window.lock().unwrap();
         let start = *w.start.get_or_insert(now);
-        w.bytes = w.bytes.saturating_add(charged);
+        w.bytes = w.bytes.saturating_add(bytes);
         if in_flight <= 0 {
             w.idle = true;
         }
@@ -180,6 +181,36 @@ impl UploadPace {
         if self.enabled() {
             crate::metrics::UPLOAD_QUEUE_SECONDS.set(self.queue_time(held).as_secs_f64());
         }
+    }
+}
+
+/// How much of an upload's body came. Go's uploadBody.
+#[derive(Debug, Default)]
+pub struct UploadReceived {
+    bytes: AtomicU64,
+    whole: AtomicBool,
+}
+
+impl UploadReceived {
+    pub fn add(&self, bytes: u64) -> u64 {
+        self.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes
+    }
+
+    pub fn set_whole(&self) {
+        self.whole.store(true, Ordering::Relaxed);
+    }
+
+    /// How much of an upload charged `charged` bytes the server worked off:
+    /// all of it, or the bytes that came when the body broke off or was not
+    /// read at all. Counting the charge of an upload that was given up would
+    /// show a rate the server does not have, just when it is slow and clients
+    /// give up.
+    pub fn finished(&self, charged: i64) -> i64 {
+        if self.whole.load(Ordering::Relaxed) {
+            return charged;
+        }
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        charged.min(i64::try_from(bytes).unwrap_or(i64::MAX))
     }
 }
 
@@ -261,35 +292,42 @@ fn split_unquoted(value: &str, sep: u8) -> Vec<&str> {
 static REPLICA_QUEUES: LazyLock<Mutex<HashMap<String, ReplicaMark>>> =
     LazyLock::new(Default::default);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct ReplicaMark {
-    until: Instant,
+    /// When the time the replica reported ends.
+    until: Option<Instant>,
     /// A forward to the replica timed out. It counts as fully behind until it
-    /// answers one. As nothing would be sent to it while its writes are
-    /// refused, one write goes through as a probe at `until`.
-    silent: bool,
-    /// The id of the probe out to a silent replica. The other writes are
-    /// refused until it ends, however long that takes.
+    /// answers one.
+    silence: Option<Silence>,
+}
+
+/// As nothing would be sent to a silent replica while its writes are refused,
+/// one write goes through as a probe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Silence {
+    /// When the next probe is due, once the replica's report has ended as well.
+    probe_at: Instant,
+    /// The id of the probe that is out. The other writes are refused until it
+    /// ends, however long that takes: that can be longer than
+    /// REPLICA_PROBE_INTERVAL, as a large write gets a longer bound.
     probe: Option<u64>,
 }
 
 impl ReplicaMark {
-    fn silent(until: Instant, probe: Option<u64>) -> Self {
-        Self {
-            until,
-            silent: true,
-            probe,
-        }
+    /// How much longer writes are refused.
+    fn wait(&self, now: Instant) -> Duration {
+        let left = |end: Instant| end.saturating_duration_since(now);
+        let reported = self.until.map_or(Duration::ZERO, left);
+        let silent = self.silence.map_or(Duration::ZERO, |s| match s.probe {
+            Some(_) => left(s.probe_at).max(Duration::from_secs(1)),
+            None => left(s.probe_at),
+        });
+        reported.max(silent)
     }
 
-    /// How much longer writes are refused. A probe can be out for longer than
-    /// REPLICA_PROBE_INTERVAL, as a large write gets a longer bound.
-    fn wait(&self, now: Instant) -> Duration {
-        let wait = self.until.saturating_duration_since(now);
-        match self.probe {
-            Some(_) => wait.max(Duration::from_secs(1)),
-            None => wait,
-        }
+    /// Whether nothing is known of the replica any more.
+    fn ended(&self, now: Instant) -> bool {
+        self.silence.is_none() && self.until.is_none_or(|until| until <= now)
     }
 }
 
@@ -311,10 +349,13 @@ impl ReplicaProbe {
 impl Drop for ReplicaProbe {
     fn drop(&mut self) {
         let mut queues = REPLICA_QUEUES.lock().unwrap();
-        if let Some(mark) = queues.get_mut(&self.url)
-            && mark.probe == Some(self.id)
+        if let Some(silence) = queues.get_mut(&self.url).and_then(|m| m.silence.as_mut())
+            && silence.probe == Some(self.id)
         {
-            *mark = ReplicaMark::silent(Instant::now(), None);
+            *silence = Silence {
+                probe_at: Instant::now(),
+                probe: None,
+            };
         }
     }
 }
@@ -330,34 +371,33 @@ pub const REPLICA_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// against the report. An earlier report that reaches further stays.
 pub fn note_replica_answer(url: &str, received: Instant, wait: Duration) {
     let mut queues = REPLICA_QUEUES.lock().unwrap();
-    if queues.get(url).is_some_and(|mark| mark.silent) {
-        queues.remove(url);
-    }
-    if wait.is_zero() {
-        return;
-    }
+    let known = queues.get(url).and_then(|mark| mark.until);
     let mark = ReplicaMark {
-        until: received + wait,
-        silent: false,
-        probe: None,
+        until: known.max(Some(received + wait)),
+        silence: None,
     };
-    let known = queues.entry(url.to_string()).or_insert(mark);
-    if mark.until > known.until {
-        *known = mark;
+    if mark.ended(received) {
+        queues.remove(url);
+    } else {
+        queues.insert(url.to_string(), mark);
     }
 }
 
 /// Records that a forward to the replica at `url` timed out. `probe` is set
 /// when that forward was the probe; another one, sent before the replica was
-/// marked, does not end a probe that is still out.
+/// marked, does not end a probe that is still out. The time the replica reported
+/// before still counts.
 pub fn note_replica_silent(url: &str, now: Instant, probe: Option<&ReplicaProbe>) {
     let mut queues = REPLICA_QUEUES.lock().unwrap();
-    let out = queues.get(url).and_then(|mark| mark.probe);
+    let mark = queues.entry(url.to_string()).or_default();
+    let out = mark.silence.and_then(|silence| silence.probe);
     if out.is_some() && out != probe.map(|p| p.id) {
         return;
     }
-    let mark = ReplicaMark::silent(now + REPLICA_PROBE_INTERVAL, None);
-    queues.insert(url.to_string(), mark);
+    mark.silence = Some(Silence {
+        probe_at: now + REPLICA_PROBE_INTERVAL,
+        probe: None,
+    });
 }
 
 /// Refuses a client write whose volume has a replica that is behind, with that
@@ -380,7 +420,7 @@ pub fn admit_to_replicas<'a>(
         if !wait.is_zero() {
             return Err((url, wait));
         }
-        if !mark.silent {
+        if mark.silence.is_none() {
             queues.remove(url);
         }
     }
@@ -388,7 +428,10 @@ pub fn admit_to_replicas<'a>(
     for url in urls {
         if let Some(mark) = queues.get_mut(url) {
             let id = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
-            *mark = ReplicaMark::silent(now + REPLICA_PROBE_INTERVAL, Some(id));
+            mark.silence = Some(Silence {
+                probe_at: now + REPLICA_PROBE_INTERVAL,
+                probe: Some(id),
+            });
             probes.push(ReplicaProbe {
                 url: url.to_string(),
                 id,
@@ -415,7 +458,7 @@ pub fn forget_replica(url: &str) {
 /// Whether any replica is behind now, or silent. Ended reports are forgotten.
 pub fn replicas_behind(now: Instant) -> bool {
     let mut queues = REPLICA_QUEUES.lock().unwrap();
-    queues.retain(|_, mark| mark.silent || mark.until > now);
+    queues.retain(|_, mark| !mark.ended(now));
     !queues.is_empty()
 }
 
@@ -574,6 +617,7 @@ mod tests {
 
     #[test]
     fn parse_replica_behind_matches_go() {
+        let long_wait = format!("behind;wait={}", "9".repeat(400));
         for (value, want) in [
             ("", Duration::ZERO),
             ("behind", Duration::ZERO),
@@ -597,6 +641,7 @@ mod tests {
             ),
             ("behind;wait=119.999", Duration::from_millis(119_999)),
             ("behind;wait=1000000000", REPLICA_BEHIND_MAX),
+            (long_wait.as_str(), REPLICA_BEHIND_MAX),
             ("behind;wait=1e9", Duration::ZERO),
             ("behind;wait=+Inf", Duration::ZERO),
             ("behind;wait=0x10", Duration::ZERO),
@@ -664,9 +709,25 @@ mod tests {
         note_replica_silent(url, now, None);
         note_replica_answer(url, now, Duration::from_secs(1));
         assert_eq!(replica_wait(url, now), Duration::from_secs(1));
+        forget_replica(url);
         note_replica_silent(url, now, None);
         note_replica_answer(url, now, Duration::ZERO);
         assert!(!REPLICA_QUEUES.lock().unwrap().contains_key(url));
+    }
+
+    /// A forward that times out does not shorten what the replica reported, nor
+    /// does the answer that ends the silence.
+    #[test]
+    fn note_replica_silent_keeps_the_report() {
+        let url = "replica-silent-report-test:8080";
+        let now = Instant::now();
+        let s = Duration::from_secs;
+        note_replica_answer(url, now, s(60));
+        note_replica_silent(url, now + s(10), None);
+        assert_eq!(replica_wait(url, now + s(45)), s(15), "of the report");
+        note_replica_answer(url, now + s(45), s(1));
+        assert_eq!(replica_wait(url, now + s(50)), s(10), "of the report");
+        assert_eq!(replica_wait(url, now + s(60)), Duration::ZERO);
     }
 
     /// A silent replica is refused for the interval, then one write at a time
@@ -681,7 +742,8 @@ mod tests {
         note_replica_silent(url, now, None);
         assert_eq!(replica_wait(url, now), REPLICA_PROBE_INTERVAL);
         let due = now + REPLICA_PROBE_INTERVAL;
-        assert!(replicas_behind(due), "a silent replica stays marked");
+        let mark = REPLICA_QUEUES.lock().unwrap()[url];
+        assert!(!mark.ended(due), "a silent replica stays marked");
         let probe = admit(due).unwrap().pop().expect("the probe");
         assert_eq!(replica_wait(url, due), REPLICA_PROBE_INTERVAL);
 
@@ -718,7 +780,8 @@ mod tests {
         let admit = |at| admit_to_replicas(urls.into_iter(), at);
 
         assert_eq!(admit(due).unwrap_err(), (behind, Duration::from_secs(1)));
-        assert_eq!(REPLICA_QUEUES.lock().unwrap()[silent].probe, None);
+        let silence = REPLICA_QUEUES.lock().unwrap()[silent].silence.unwrap();
+        assert_eq!(silence.probe, None);
         let probes = admit(due + Duration::from_secs(1)).unwrap();
         assert_eq!(probes.len(), 1);
         assert_eq!(probes[0].url(), silent);

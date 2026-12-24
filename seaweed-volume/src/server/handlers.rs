@@ -21,7 +21,7 @@ use super::grpc_client::{
     GrpcDialOptions, OutgoingGrpcTlsConfig, connect_channel, master_client, parse_grpc_address,
     volume_server_client,
 };
-use super::upload_pace::{self, UploadPace};
+use super::upload_pace::{self, UploadPace, UploadReceived};
 use super::volume_server::{VolumeServerState, normalize_outgoing_http_url, to_http_address};
 use crate::config::ReadMode;
 use crate::memory_pressure;
@@ -66,6 +66,7 @@ pub(crate) struct UploadCharge {
     state: Arc<VolumeServerState>,
     bytes: i64,
     intake: std::sync::OnceLock<crate::server::upload_intake::UploadIntakeTicket>,
+    received: Arc<UploadReceived>,
 }
 
 impl Drop for UploadCharge {
@@ -77,9 +78,50 @@ impl Drop for UploadCharge {
             .wrapping_sub(self.bytes);
         metrics::INFLIGHT_UPLOAD_SIZE.set(new_val);
         let pace = &self.state.upload_pace;
-        pace.finished(std::time::Instant::now(), self.bytes, new_val);
+        let finished = self.received.finished(self.bytes);
+        pace.finished(std::time::Instant::now(), finished, new_val);
         pace.record_queue(new_val);
         self.state.upload_notify.notify_waiters();
+    }
+}
+
+/// An upload's body that records how much of it came.
+struct ReceivedBody {
+    body: Body,
+    declared: Option<u64>,
+    received: Arc<UploadReceived>,
+}
+
+impl http_body::Body for ReceivedBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let frame = std::task::ready!(std::pin::Pin::new(&mut self.body).poll_frame(cx));
+        let whole = match &frame {
+            None => true,
+            Some(Ok(frame)) => {
+                let len = frame.data_ref().map_or(0, |data| data.len() as u64);
+                let read = self.received.add(len);
+                self.body.is_end_stream() || self.declared.is_some_and(|n| read >= n)
+            }
+            Some(Err(_)) => false,
+        };
+        if whole {
+            self.received.set_whole();
+        }
+        std::task::Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -1089,8 +1131,15 @@ async fn replica_locations(
         .collect())
 }
 
-/// Helper to synchronously replicate a request to peer volume servers. `probes`
-/// are the silent replicas this write is the probe of.
+/// The replicas a write was admitted to, which are the ones it is sent to, and
+/// the probes it is of those that are silent.
+struct AdmittedReplicas {
+    locations: Vec<VolumeLocation>,
+    probes: Vec<upload_pace::ReplicaProbe>,
+}
+
+/// Helper to synchronously replicate a request to peer volume servers. They are
+/// looked up here unless the write was admitted to them already.
 async fn do_replicated_request(
     state: &VolumeServerState,
     vid: u32,
@@ -1100,10 +1149,20 @@ async fn do_replicated_request(
     headers: &axum::http::HeaderMap,
     body: Option<bytes::Bytes>,
     replica_jwt: Option<&ReplicaJwt>,
-    probes: &[upload_pace::ReplicaProbe],
+    admitted: Option<AdmittedReplicas>,
 ) -> Result<(), ReplicationError> {
     let allow_delete = method == axum::http::Method::DELETE;
-    let remote_locations = replica_locations(state, vid, allow_delete).await?;
+    let AdmittedReplicas {
+        locations: remote_locations,
+        probes,
+    } = match admitted {
+        Some(admitted) => admitted,
+        None => AdmittedReplicas {
+            locations: replica_locations(state, vid, allow_delete).await?,
+            probes: Vec::new(),
+        },
+    };
+    let probes = &probes;
     if remote_locations.is_empty() {
         return Ok(());
     }
@@ -3873,10 +3932,13 @@ async fn store_upload(
                 break;
             }
             if !waited {
-                // When the queue cannot drain far enough within the wait,
-                // answer now, so the client goes elsewhere instead of holding
+                // When the queue can drain neither far enough nor empty, when
+                // anything is admitted, within the wait, answer now, so the client goes elsewhere instead of holding
                 // its request (and a gateway's upload slot) here for nothing.
-                if !on_time && pace.excess(held.saturating_add(charged)) > wait {
+                if !on_time
+                    && pace.excess(held.saturating_add(charged)) > wait
+                    && pace.queue_time(held) > wait
+                {
                     return upload_queue_refused(
                         pace,
                         &query,
@@ -3956,6 +4018,7 @@ async fn store_upload(
         state: state.clone(),
         bytes: charged,
         intake: Default::default(),
+        received: Arc::default(),
     });
 
     // A primary that forwards to replicas writes for as long as its slowest
@@ -4053,7 +4116,11 @@ async fn store_upload(
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(0)
         .min(body_limit);
-    let body = request.into_body();
+    let body = Body::new(ReceivedBody {
+        body: request.into_body(),
+        declared: declared_length,
+        received: upload_charge.received.clone(),
+    });
 
     // H5: Multipart form-data parsing
     let (
@@ -4573,18 +4640,30 @@ async fn store_upload(
     // so this holds whatever this server's own flags; it marks a silent replica
     // only with its own -uploadQueueTime. The fan-out looks its replicas up
     // concurrently with the local write, so they are looked up ahead of it only
-    // while a replica is behind.
-    let mut probes = Vec::new();
+    // while a replica is behind; the write then goes to those it was admitted
+    // to, and one that cannot look them up fails before it is stored.
+    let mut admitted = None;
     if needs_replication
         && local_refusal.is_none()
         && upload_pace::replicas_behind(std::time::Instant::now())
-        && let Ok(replicas) = replica_locations(&state, vid.0, false).await
     {
-        let urls = replicas.iter().map(|replica| replica.url.as_str());
-        match upload_pace::admit_to_replicas(urls, std::time::Instant::now()) {
-            Ok(claimed) => probes = claimed,
+        let locations = match replica_locations(&state, vid.0, false).await {
+            Ok(locations) => locations,
+            Err(e) => {
+                tracing::error!("replicated write failed: {}", e);
+                return json_error_with_query(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("replication failed: {}", e),
+                    Some(&query),
+                );
+            }
+        };
+        let urls = locations.iter().map(|location| location.url.as_str());
+        let probes = match upload_pace::admit_to_replicas(urls, std::time::Instant::now()) {
+            Ok(probes) => probes,
             Err((replica, wait)) => return replica_queue_refused(&query, vid, replica, wait),
-        }
+        };
+        admitted = Some(AdmittedReplicas { locations, probes });
     }
 
     // The fan-out runs concurrently with the local needle write, like Go's
@@ -4646,7 +4725,11 @@ async fn store_upload(
         if let Ok(value) = header::HeaderValue::from_str(&content_type) {
             replica_headers.insert(header::CONTENT_TYPE, value);
         }
+        // The forwards hold the body until they are answered, also when the
+        // handler is gone.
+        let charge = upload_charge.clone();
         Some(tokio::spawn(async move {
+            let _charge = charge;
             do_replicated_request(
                 &state_clone,
                 vid.0,
@@ -4656,7 +4739,7 @@ async fn store_upload(
                 &replica_headers,
                 Some(replica_body),
                 replica_jwt.as_ref(),
-                &probes,
+                admitted,
             )
             .await
         }))
@@ -5122,7 +5205,7 @@ pub async fn delete_handler(
                         &headers,
                         None,
                         None,
-                        &[],
+                        None,
                     )
                     .await
                 {
@@ -5244,7 +5327,7 @@ pub async fn delete_handler(
                 &headers,
                 None,
                 None,
-                &[],
+                None,
             )
             .await
         {
@@ -6664,7 +6747,7 @@ pub(crate) mod tests {
                 &axum::http::HeaderMap::new(),
                 None,
                 None,
-                &[],
+                None,
             )
             .await;
             assert_eq!(sent.is_ok(), done, "{method}: {sent:?}");
@@ -6769,7 +6852,7 @@ pub(crate) mod tests {
                 expires_after_sec: 10,
                 file_id: "1,01ab".to_string(),
             }),
-            &[],
+            None,
         )
         .await
         .unwrap();
@@ -6806,7 +6889,7 @@ pub(crate) mod tests {
             &axum::http::HeaderMap::new(),
             Some(body),
             None,
-            &[],
+            None,
         )
         .await;
         let took = started.elapsed();
@@ -6865,7 +6948,7 @@ pub(crate) mod tests {
             &axum::http::HeaderMap::new(),
             Some(body.clone()),
             None,
-            &[],
+            None,
         )
         .await;
         sent.expect("the resend reaches the replica on a new connection");
@@ -8808,6 +8891,7 @@ pub(crate) mod tests {
             state: state.clone(),
             bytes,
             intake: Default::default(),
+            received: Arc::default(),
         });
         write_upload_needle(state, VolumeId(1), n, fsync, Some(pending), charge).await
     }
@@ -9341,14 +9425,56 @@ pub(crate) mod tests {
             let body = String::from_utf8_lossy(&body);
             assert!(body.contains("-uploadQueueTime"), "{name}: {body}");
             assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 1000);
-            assert_eq!(
-                metrics::HANDLER_COUNTER
-                    .with_label_values(&[metrics::UPLOAD_QUEUE_REFUSED])
-                    .get(),
-                refused + 1,
-                "{name}"
-            );
+            // Other tests running beside this one count refusals too.
+            let counter =
+                metrics::HANDLER_COUNTER.with_label_values(&[metrics::UPLOAD_QUEUE_REFUSED]);
+            assert!(counter.get() > refused, "{name}");
         }
+    }
+
+    /// An upload larger than the target itself is admitted by an idle server
+    /// only. When the uploads held finish within the wait it waits for that,
+    /// although the server would be far beyond the target with it.
+    #[tokio::test]
+    async fn upload_queue_time_waits_for_an_idle_server() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wait = std::time::Duration::from_secs(5);
+        let state = paced_test_state(&tmp, 0, 10, 100.0, wait);
+        let upload = tokio::spawn(post_handler(
+            State(state.clone()),
+            upload_of("/1,0123456789abcdef", 2000),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!upload.is_finished());
+        state.inflight_upload_bytes.store(0, Ordering::Relaxed);
+        state.upload_notify.notify_waiters();
+        assert_eq!(upload.await.unwrap().status(), StatusCode::CREATED);
+    }
+
+    /// An upload whose body broke off counts as finished for the bytes that
+    /// came, not for its whole charge.
+    #[tokio::test]
+    async fn received_body_tells_a_whole_body_from_a_broken_one() {
+        use futures::StreamExt;
+
+        let finished = |declared, broken: bool| async move {
+            let received = Arc::new(UploadReceived::default());
+            let end = broken.then(|| Err(std::io::Error::other("client gone")));
+            let chunks = futures::stream::iter([Ok("data"), Ok("more")].into_iter().chain(end));
+            let mut body = Body::new(ReceivedBody {
+                body: Body::from_stream(chunks),
+                declared,
+                received: received.clone(),
+            })
+            .into_data_stream();
+            assert_eq!(received.finished(100), 0, "nothing read yet");
+            while let Some(Ok(_)) = body.next().await {}
+            received.finished(100)
+        };
+        assert_eq!(finished(None, false).await, 100);
+        assert_eq!(finished(Some(8), false).await, 100);
+        assert_eq!(finished(None, true).await, 8);
+        assert_eq!(finished(Some(50), true).await, 8);
     }
 
     #[tokio::test]
@@ -9621,12 +9747,9 @@ pub(crate) mod tests {
             before,
             "nothing appended locally"
         );
-        assert_eq!(
-            metrics::HANDLER_COUNTER
-                .with_label_values(&[metrics::REPLICA_QUEUE_REFUSED])
-                .get(),
-            refused + 1
-        );
+        // Other tests running beside this one count refusals too.
+        let counter = metrics::HANDLER_COUNTER.with_label_values(&[metrics::REPLICA_QUEUE_REFUSED]);
+        assert!(counter.get() > refused);
 
         // Once the report has ended, writes go through.
         excess.lock().unwrap().clear();
@@ -9776,6 +9899,77 @@ pub(crate) mod tests {
         let admitted = upload_pace::admit_to_replicas(std::iter::once(url.as_str()), now);
         assert_eq!(admitted.unwrap().len(), 1, "still silent and due a probe");
         upload_pace::forget_replica(&url);
+    }
+
+    /// While a replica is behind, a write whose replicas cannot be looked up
+    /// fails before it is stored: it could not be checked against the report.
+    #[tokio::test]
+    async fn http_replicated_write_needs_its_replicas_while_one_is_behind() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let state = replicated_test_state(&tmp, peer, UploadPace::default()).await;
+        *state.current_master_url.write().await = "127.0.0.1:1".to_string();
+        let behind = "replica-lookup-test:8080";
+        let now = std::time::Instant::now();
+        upload_pace::note_replica_answer(behind, now, std::time::Duration::from_secs(60));
+
+        let volume = test_volume(&state);
+        let before = volume.dat_file_size().unwrap();
+        let response = replicated_write(&state, 1).await;
+        upload_pace::forget_replica(behind);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(volume.dat_file_size().unwrap(), before, "nothing is stored");
+    }
+
+    /// The forwards hold the body, so the upload stays charged until they are
+    /// answered, also when the client has gone.
+    #[tokio::test]
+    async fn http_replicated_write_stays_charged_while_it_is_forwarded() {
+        let forwarded = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = {
+            let (forwarded, release) = (forwarded.clone(), release.clone());
+            axum::Router::new().fallback(move || {
+                let (forwarded, release) = (forwarded.clone(), release.clone());
+                async move {
+                    forwarded.notify_one();
+                    release.notified().await;
+                    StatusCode::CREATED
+                }
+            })
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = replicated_test_state(&tmp, peer, UploadPace::default()).await;
+
+        let write = tokio::spawn({
+            let state = state.clone();
+            async move { replicated_write(&state, 1).await }
+        });
+        forwarded.notified().await;
+        let volume = test_volume(&state);
+        let wait = std::time::Duration::from_secs(5);
+        let stored = async {
+            while volume.file_count() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(wait, stored).await.unwrap();
+        write.abort();
+        assert!(write.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(state.inflight_upload_bytes.load(Ordering::Relaxed) > 0);
+
+        release.notify_one();
+        let released = async {
+            while state.inflight_upload_bytes.load(Ordering::Relaxed) > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(wait, released).await.unwrap();
+        peer_server.abort();
     }
 
     /// A primary whose volume 1 (replication 001) has its replica at `peer`.
@@ -14685,6 +14879,7 @@ Content-Type: application/octet-stream\r\n\r\n"
                 state: state.clone(),
                 bytes: 0,
                 intake: Default::default(),
+                received: Arc::default(),
             });
             let ticket = state.upload_intakes.enter(VolumeId(1), |_| true).await;
             ticket.body_read();
@@ -14800,6 +14995,7 @@ Content-Type: application/octet-stream\r\n\r\n"
                 state: state.clone(),
                 bytes: 0,
                 intake: Default::default(),
+                received: Arc::default(),
             });
             // Handed off but not run: this test's runtime has one thread, and
             // nothing has yielded to the task carrying the write yet.
