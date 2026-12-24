@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -136,5 +137,25 @@ func TestAppendToAnEntryWithoutAnInodeIsNotSentAgain(t *testing.T) {
 	}
 	if got := fake.appends.Load(); got != 1 {
 		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	}
+}
+
+// A peer merged the bloated file after the append landed and lost its reply:
+// the record's bytes are in the file under new ids, so it is not sent again.
+func TestAppendIsNotSentAgainOverAPeersRewrite(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	fake.dropAppendReply = true
+	fake.afterAppend = func() {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		for i, c := range fake.stored.Chunks {
+			c.FileId = fmt.Sprintf("7,%02x0123abcd", i+1)
+		}
+	}
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("close = %v, want EIO: the outcome cannot be told", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1: a resend would place the record twice", got)
 	}
 }

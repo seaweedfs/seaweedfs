@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -74,6 +76,15 @@ func (wfs *WFS) appendResending(ctx context.Context, path util.FullPath, base *f
 				// A refusal: nothing was placed.
 				return nil, true, err
 			}
+			listCtx, end := commit.begin(ctx)
+			listed, listErr := wfs.baseStillListed(listCtx, base, stored)
+			end()
+			if listErr != nil || !listed {
+				// Rewritten since the base, as a peer's merge of a bloated file
+				// does: a placed record's bytes may be there under new ids.
+				glog.V(0).Infof("append %s: the file was rewritten since it was read, not sending it again", path)
+				return nil, false, err
+			}
 		}
 		if attempt == appendResendAttempts || commit.spent() || ctx.Err() != nil {
 			return nil, true, fmt.Errorf("no answer after %d attempts: %w", attempt, err)
@@ -84,4 +95,33 @@ func (wfs *WFS) appendResending(ctx context.Context, path util.FullPath, base *f
 			pause = 20 * appendResendPause
 		}
 	}
+}
+
+// baseStillListed reports whether stored lists every chunk of base, at top
+// level or in a manifest.
+func (wfs *WFS) baseStillListed(ctx context.Context, base, stored *filer_pb.Entry) (bool, error) {
+	listed := filer_pb.ListedFileIds(stored.GetChunks())
+	all := func() bool {
+		for _, c := range base.GetChunks() {
+			if _, ok := listed[filer_pb.FileIdOf(c)]; !ok {
+				return false
+			}
+		}
+		return true
+	}
+	if all() {
+		return true, nil
+	}
+	chunks := make([]*filer_pb.FileChunk, len(stored.GetChunks()))
+	for i, c := range stored.GetChunks() {
+		chunks[i] = proto.Clone(c).(*filer_pb.FileChunk)
+	}
+	data, _, err := filer.ResolveChunkManifest(ctx, wfs.LookupFn(), chunks, 0, math.MaxInt64, wfs.CacheInvalidator(), false)
+	if err != nil {
+		return false, err
+	}
+	for id := range filer_pb.ListedFileIds(data) {
+		listed[id] = struct{}{}
+	}
+	return all(), nil
 }
