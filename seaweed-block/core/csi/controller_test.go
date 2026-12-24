@@ -397,6 +397,32 @@ func TestG15c_ControllerCreateVolume_RecordsDesiredIntentOnly(t *testing.T) {
 	}
 }
 
+func TestControllerCreateVolume_KeepsTheProvisionerStatusCode(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want codes.Code
+	}{
+		{status.Error(codes.AlreadyExists, "exists with another spec"), codes.AlreadyExists},
+		{status.Error(codes.InvalidArgument, "bad volume id"), codes.InvalidArgument},
+		{status.Error(codes.FailedPrecondition, "id reserved"), codes.FailedPrecondition},
+		{status.Error(codes.Unavailable, "store not ready; retry"), codes.Unavailable},
+		{status.Error(codes.DeadlineExceeded, "deadline"), codes.DeadlineExceeded},
+		{status.Error(codes.Unknown, "unknown"), codes.Internal},
+		{errors.New("plain error"), codes.Internal},
+		{ErrVolumeConflict, codes.AlreadyExists},
+	} {
+		s := NewControllerServerWithProvisioner(&stubLookup{}, &stubProvisioner{err: c.err})
+		_, err := s.CreateVolume(context.Background(), &csipb.CreateVolumeRequest{
+			Name:               "pvc-a",
+			CapacityRange:      &csipb.CapacityRange{RequiredBytes: 1 << 30},
+			VolumeCapabilities: []*csipb.VolumeCapability{testVolumeCapability()},
+		})
+		if status.Code(err) != c.want {
+			t.Errorf("provisioner error %v: got %v, want code %v", c.err, err, c.want)
+		}
+	}
+}
+
 func TestPhase44_ControllerCreateVolume_RegistersSwBlockVolumeObjectAfterProvisioning(t *testing.T) {
 	prov := &stubProvisioner{}
 	registrar := &stubVolumeRegistrar{}
