@@ -287,9 +287,11 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 			glog.V(1).Infof("%v fh %d flush: %v", fileFullPath, fh.fh, err)
 			return nameLost
 		}
+		lock := wfs.fhLockTable.AcquireLock("doFlush", fh.fh, util.SharedLock)
 		if fh.dirtyContent {
 			publication.retire(err)
 		}
+		wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 		glog.Errorf("%v fh %d flush: %v", fileFullPath, fh.fh, err)
 		return flushErrorToFuseStatus(err)
 	}
