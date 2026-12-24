@@ -32,11 +32,10 @@ func Resized(ext string, read io.ReadSeeker, width, height int, mode string) (re
 			case "fit":
 				dstImage = imaging.Fit(srcImage, width, height, imaging.Lanczos)
 			case "fill":
-				dstImage = imaging.Fill(srcImage, width, height, imaging.Center, imaging.Lanczos)
+				dstImage = fillImage(srcImage, width, height)
 			default:
 				if width == height && bounds.Dx() != bounds.Dy() {
-					dstImage = imaging.Thumbnail(srcImage, width, height, imaging.Lanczos)
-					w, h = width, height
+					dstImage = fillImage(srcImage, width, height)
 				} else {
 					dstImage = imaging.Resize(srcImage, width, height, imaging.Lanczos)
 				}
@@ -62,4 +61,17 @@ func Resized(ext string, read io.ReadSeeker, width, height int, mode string) (re
 		glog.Error(err)
 	}
 	return read, 0, 0
+}
+
+// fillImage crops the center of src to the box's aspect ratio before scaling,
+// so no step is larger than the source or the box.
+func fillImage(src image.Image, width, height int) *image.NRGBA {
+	srcW, srcH := src.Bounds().Dx(), src.Bounds().Dy()
+	cropW, cropH := srcW, srcH
+	if float64(srcW)*float64(height) < float64(srcH)*float64(width) {
+		cropH = max(1, int(float64(srcW)*float64(height)/float64(width)+0.5))
+	} else {
+		cropW = max(1, int(float64(srcH)*float64(width)/float64(height)+0.5))
+	}
+	return imaging.Resize(imaging.CropCenter(src, cropW, cropH), width, height, imaging.Lanczos)
 }

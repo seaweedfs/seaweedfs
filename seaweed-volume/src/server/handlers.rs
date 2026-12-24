@@ -3339,10 +3339,10 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
             )
         }
         "fit" => img.resize(width, height, image::imageops::FilterType::Lanczos3),
-        "fill" => img.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3),
+        "fill" => fill_image(&img, width, height),
         _ => {
             if width > 0 && height > 0 && width == height && src_w != src_h {
-                img.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3)
+                fill_image(&img, width, height)
             } else {
                 img.resize(width, height, image::imageops::FilterType::Lanczos3)
             }
@@ -3350,6 +3350,20 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
     };
 
     encode_image(&resized, ext).unwrap_or_else(|| data.to_vec())
+}
+
+/// Crops the center of `img` to the box's aspect ratio before scaling, so no
+/// step is larger than the source or the box.
+fn fill_image(img: &image::DynamicImage, width: u32, height: u32) -> image::DynamicImage {
+    let (src_w, src_h) = (img.width(), img.height());
+    let (mut crop_w, mut crop_h) = (src_w, src_h);
+    if f64::from(src_w) * f64::from(height) < f64::from(src_h) * f64::from(width) {
+        crop_h = ((f64::from(src_w) * f64::from(height) / f64::from(width)).round() as u32).max(1);
+    } else {
+        crop_w = ((f64::from(src_h) * f64::from(width) / f64::from(height)).round() as u32).max(1);
+    }
+    img.crop_imm((src_w - crop_w) / 2, (src_h - crop_h) / 2, crop_w, crop_h)
+        .resize_exact(width, height, image::imageops::FilterType::Lanczos3)
 }
 
 fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {

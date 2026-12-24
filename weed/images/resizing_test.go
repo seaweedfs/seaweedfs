@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/png"
 	"os"
+	"runtime"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -49,5 +50,24 @@ func TestResizedByOneSide(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Filling a box from a narrow source crops before it scales, instead of first
+// scaling the whole source to cover the box.
+func TestResizedFillCropsFirst(t *testing.T) {
+	var src bytes.Buffer
+	if err := png.Encode(&src, image.NewNRGBA(image.Rect(0, 0, 10000, 10))); err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, w, h := Resized(".png", bytes.NewReader(src.Bytes()), 100, 100, "fill")
+	runtime.ReadMemStats(&after)
+	if w != 100 || h != 100 {
+		t.Errorf("got %dx%d, want 100x100", w, h)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 16<<20 {
+		t.Errorf("allocated %d bytes for a 100x100 fill of a 10000x10 source", allocated)
 	}
 }
