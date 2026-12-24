@@ -83,8 +83,8 @@ func (s *Session) handlePropertySet(ctx context.Context, req *Request) error {
 			return nil
 		}
 		newCSTS, ccWrite := s.ctrl.setCC(uint32(val))
-		if uint32(val)&ccSHNMask == ccSHNNormal && s.syncBeforeShutdown(ctx) {
-			newCSTS = s.ctrl.completeShutdown(ccWrite)
+		if uint32(val)&ccSHNMask == ccSHNNormal {
+			newCSTS = s.syncBeforeShutdown(ctx, ccWrite)
 		}
 		if s.logger != nil {
 			s.logger.Printf("nvme: PropertySet(CC)=0x%08x → CSTS=0x%08x (RDY=%d)",
@@ -106,20 +106,26 @@ func (s *Session) handlePropertySet(ctx context.Context, req *Request) error {
 	}
 }
 
-// syncBeforeShutdown makes the writes acknowledged so far durable, so a
-// normal shutdown is reported complete only after them. A path that does not
-// take writes has nothing to sync.
-func (s *Session) syncBeforeShutdown(ctx context.Context) bool {
+// syncBeforeShutdown completes a normal shutdown once the writes acknowledged
+// so far are durable. The Sync runs off the receive loop, so the host can poll
+// CSTS meanwhile and a disconnect cancels it. A path that does not take writes
+// has nothing to sync.
+func (s *Session) syncBeforeShutdown(ctx context.Context, ccWrite uint64) uint32 {
 	if s.handler == nil || s.handler.backend == nil || s.handler.metadataOnlyReject("flush") != nil {
-		return true
+		return s.ctrl.completeShutdown(ccWrite)
 	}
-	if err := s.handler.backend.Sync(ctx); err != nil {
-		if s.logger != nil {
-			s.logger.Printf("nvme: Sync for a normal shutdown failed: %v", err)
+	s.cmdWg.Add(1)
+	go func() {
+		defer s.cmdWg.Done()
+		if err := s.handler.backend.Sync(ctx); err != nil {
+			if s.logger != nil {
+				s.logger.Printf("nvme: Sync for a normal shutdown failed: %v", err)
+			}
+			return
 		}
-		return false
-	}
-	return true
+		s.ctrl.completeShutdown(ccWrite)
+	}()
+	return s.ctrl.getCSTS()
 }
 
 // getPropertyValue returns (dw0, dw1) for a given offset + size.
