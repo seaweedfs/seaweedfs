@@ -3346,7 +3346,7 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
             if width > 0 && height > 0 && width == height && src_w != src_h {
                 fill_image(&img, width, height)
             } else {
-                img.resize(width, height, image::imageops::FilterType::Lanczos3)
+                img.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
             }
         }
     };
@@ -6758,10 +6758,13 @@ pub(crate) mod tests {
             (150, 150, None, (150, 150)),
             (150, 150, Some("fill"), (150, 150)),
             (150, 150, Some("fit"), (150, 75)),
+            (100, 80, None, (100, 80)),
             (100, 80, Some("fill"), (100, 80)),
             (100, 80, Some("fit"), (100, 50)),
+            (100000, 99, None, (200, 99)),
             (100000, 99, Some("fill"), (200, 99)),
             (100000, 99, Some("fit"), (198, 99)),
+            (99, 100000, None, (99, 200)),
             (99, 100000, Some("fill"), (99, 200)),
         ] {
             let query = ReadQueryParams {
