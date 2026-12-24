@@ -19,8 +19,12 @@ const uploadPaceWindow = 2 * time.Second
 // a few windows follow a disk that slowed down and one odd window does not.
 const uploadPaceWeight = 0.25
 
-// uploadRetryAfterMax caps the Retry-After a time refusal suggests.
-const uploadRetryAfterMax = 30 * time.Second
+// uploadRetryAfterMin and uploadRetryAfterMax bound the Retry-After a time
+// refusal suggests. A refusal on bytes always suggests the minimum.
+const (
+	uploadRetryAfterMin = time.Second
+	uploadRetryAfterMax = 30 * time.Second
+)
 
 // uploadPace measures how fast a volume server finishes the uploads it holds
 // and, from that, how long the uploads it holds now will take (-uploadQueueTime).
@@ -142,8 +146,8 @@ func (p *uploadPace) retryAfter(inFlight, charged int64) string {
 }
 
 func retryAfterSeconds(wait time.Duration) string {
-	if wait < time.Second {
-		wait = time.Second
+	if wait < uploadRetryAfterMin {
+		wait = uploadRetryAfterMin
 	}
 	if wait > uploadRetryAfterMax {
 		wait = uploadRetryAfterMax

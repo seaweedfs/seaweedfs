@@ -10,7 +10,7 @@ const (
 	UploadLimitCond   = "uploadLimitCondition"
 	// UploadQueueRefused counts client uploads refused because the uploads
 	// held would not finish within -uploadQueueTime; ReplicaQueueRefused those
-	// refused because a replica reported being beyond its own.
+	// refused because a replica is behind on writes.
 	UploadQueueRefused  = "uploadQueueRefused"
 	ReplicaQueueRefused = "replicaQueueRefused"
 	ReadProxyReq        = "readProxyRequest"

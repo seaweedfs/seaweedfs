@@ -25,8 +25,17 @@ func TestParseReplicaBehind(t *testing.T) {
 		"behind;disk=/data1;wait=2.350":    2350 * time.Millisecond,
 		"behind;wait=2.350;later;other=xx": 2350 * time.Millisecond,
 		"behind;wait=119.999":              119999 * time.Millisecond,
-		"behind;wait=1e9":                  replicaBehindMax,
-		"behind;wait=+Inf":                 replicaBehindMax,
+		"behind;wait=1000000000":           replicaBehindMax,
+		"behind;wait=1e9":                  0,
+		"behind;wait=+Inf":                 0,
+		"behind;wait=0x10":                 0,
+		`failed;node="10.0.0.1:8080"`:      0,
+		`failed;node="10.0.0.1:8080", behind;wait=2.350`: 2350 * time.Millisecond,
+		`behind;wait=2.350,failed;node="10.0.0.1:8080"`:  2350 * time.Millisecond,
+		`failed;node="a,behind;wait=9"`:                  0,
+		`failed;node="a\",behind;wait=9"`:                0,
+		`behind;why="a;wait=9";wait=3`:                   3 * time.Second,
+		`failed;node="unterminated, behind;wait=9`:       0,
 	} {
 		if got := ParseReplicaBehind(v); got != want {
 			t.Errorf("ParseReplicaBehind(%q) = %v, want %v", v, got, want)

@@ -247,6 +247,7 @@ func TestUploadLimitRefusesAForwardOverTheLimitAtOnce(t *testing.T) {
 			require.Less(t, time.Since(start), time.Second, "a forward must not wait for budget")
 			require.Equal(t, http.StatusServiceUnavailable, w.Code)
 			require.Equal(t, "1", w.Header().Get("Retry-After"))
+			require.Equal(t, "behind;wait=1.000", w.Header().Get(util_http.ReplicaStateHeader))
 			if tc.wantClose {
 				require.Equal(t, "close", w.Header().Get("Connection"))
 			} else {

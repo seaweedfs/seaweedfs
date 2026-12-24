@@ -101,21 +101,16 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 
 	// A replica that is behind would hold this write past the client's own
 	// deadline; refuse it before anything is appended (replicaQueues). Only a
-	// primary has remote locations. A replica reports being behind only when
-	// its own -uploadQueueTime is set, and this server marks a silent one only
-	// when its own is. Probes are claimed last, so that a write refused for
-	// one replica does not use up another's.
-	now := time.Now()
-	for _, behindFor := range []func(string, time.Time) time.Duration{replicaQueueWait, claimReplicaProbe} {
-		for _, location := range remoteLocations {
-			if wait := behindFor(location.Url, now); wait > 0 {
-				stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReplicaQueueRefused).Inc()
-				refusal := &ReplicaQueueError{Replica: location.Url, Wait: wait}
-				glog.V(1).Infof("refuse write to volume %d: %v", volumeId, refusal)
-				return false, refusal
-			}
-		}
+	// primary has remote locations. A replica decides itself when it reports
+	// being behind, so this holds whatever this server's own flags; it marks a
+	// silent replica only with its own -uploadQueueTime.
+	probes, refusal := admitToReplicas(remoteLocations, time.Now())
+	if refusal != nil {
+		stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReplicaQueueRefused).Inc()
+		glog.V(1).Infof("refuse write to volume %d: %v", volumeId, refusal)
+		return false, refusal
 	}
+	defer endProbes(probes)
 
 	replicaCount := len(remoteLocations)
 
@@ -240,7 +235,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 					glog.Errorf("replication-UploadData, err:%v, url:%s", uploaderErr, u.String())
 					return uploaderErr
 				}
-				uploadErr := replicateTo(ctx, uploader, location.Url, replicaData, uploadOption)
+				uploadErr := replicateTo(ctx, uploader, location.Url, probes[location.Url], replicaData, uploadOption)
 				if uploadErr != nil {
 					glog.Errorf("replication-UploadData, err:%v, url:%s", uploadErr, u.String())
 				}
@@ -292,22 +287,19 @@ func replicaRequestBound(size int) time.Duration {
 
 // replicateTo forwards data to the replica at replica within its bound, and
 // remembers how far behind the replica said it is, or that it did not answer
-// (replicaQueues).
-func replicateTo(ctx context.Context, uploader *operation.Uploader, replica string, data []byte, option *operation.UploadOption) error {
+// (replicaQueues). probe is set when the write is the replica's probe.
+func replicateTo(ctx context.Context, uploader *operation.Uploader, replica string, probe *replicaProbe, data []byte, option *operation.UploadOption) error {
 	bound := replicaRequestBound(len(data))
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	result, err := uploader.UploadData(ctx, data, option)
 	switch {
 	case err == nil:
-		noteReplicaAnswer(replica)
-		if result != nil {
-			noteReplicaQueue(replica, time.Now(), result.QueueExcess)
-		}
+		noteReplicaAnswer(replica, time.Now(), result.ReplicaBehind)
 	case operation.IsUploadAnswered(err):
-		noteReplicaAnswer(replica)
+		noteReplicaAnswer(replica, time.Now(), operation.ReplicaBehind(err))
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		noteReplicaSilent(replica, time.Now())
+		noteReplicaSilent(replica, time.Now(), probe)
 	}
 	return replicaDeadlineError(ctx, bound, err)
 }

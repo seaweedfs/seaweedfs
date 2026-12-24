@@ -95,10 +95,9 @@ type UploadResult struct {
 	// none. A filer serving a scoped token stores the chunk in an entry only
 	// when the request presents this proof in chunk_auth.
 	AssignAuth string `json:"-"`
-	// QueueExcess is how far beyond its -uploadQueueTime the answering volume
-	// server reported being (util_http.ReplicaStateHeader), 0 when it
-	// reported nothing.
-	QueueExcess time.Duration `json:"-"`
+	// ReplicaBehind is how long the answering volume server said it is behind
+	// on writes (util_http.ReplicaStateHeader), 0 when it said nothing.
+	ReplicaBehind time.Duration `json:"-"`
 }
 
 func (uploadResult *UploadResult) ToPbFileChunk(fileId string, offset int64, tsNs int64) *filer_pb.FileChunk {
@@ -155,6 +154,7 @@ type uploadStatusError struct {
 	deadlineCut         bool          // the body deadline, not the watchdog, made that cut
 	noProgress          bool          // the no-progress bound cancelled this attempt's request: the holder stopped taking the body
 	retryAfter          time.Duration // the delay the response's Retry-After asked for
+	replicaBehind       time.Duration // how long the response said the server is behind on writes
 	err                 error
 }
 
@@ -217,6 +217,16 @@ func answeredFailure(err error) bool {
 func IsUploadAnswered(err error) bool {
 	var se *uploadStatusError
 	return errors.As(err, &se) && se.StatusCode != 0
+}
+
+// ReplicaBehind is how long the volume server that failed an upload said it is
+// behind on writes (util_http.ReplicaStateHeader), 0 when it said nothing.
+func ReplicaBehind(err error) time.Duration {
+	var se *uploadStatusError
+	if errors.As(err, &se) {
+		return se.replicaBehind
+	}
+	return 0
 }
 
 // ShouldReassignUpload reports whether an upload error means the client should
@@ -1074,13 +1084,14 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 
 	var ret UploadResult
 	etag := getEtag(resp)
+	replicaBehind := util_http.ParseReplicaBehind(resp.Header.Get(util_http.ReplicaStateHeader))
 	if resp.StatusCode == http.StatusNoContent {
 		if bps := uploadObservedBps(bodySize, movedIn); bps > 0 {
 			uploader.fastUploadHosts.Store(req.URL.Host, fastHostMark{at: time.Now().UnixNano(), bps: bps})
 		}
 		ret.ETag = etag
 		ret.ContentMd5 = uploadedContentMd5(resp, option)
-		ret.QueueExcess = util_http.ParseReplicaBehind(resp.Header.Get(util_http.ReplicaStateHeader))
+		ret.ReplicaBehind = replicaBehind
 		return &ret, nil
 	}
 
@@ -1098,28 +1109,28 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	uploadDone.Store(true)
 	if ra_err != nil {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, replicaBehind: replicaBehind, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}
 	}
 
 	unmarshal_err := json.Unmarshal(resp_body, &ret)
 	if unmarshal_err != nil {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
 		glog.ErrorfCtx(ctx, "unmarshal %s: %v", option.UploadUrl, string(resp_body))
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, err: fmt.Errorf("unmarshal %v: %w", option.UploadUrl, unmarshal_err)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, replicaBehind: replicaBehind, err: fmt.Errorf("unmarshal %v: %w", option.UploadUrl, unmarshal_err)}
 	}
 	if (resp.StatusCode == http.StatusConflict || expiredBeforeAppend) && ret.Error == "" {
 		ret.Error = http.StatusText(resp.StatusCode)
 	}
 	if ret.Error != "" {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, replicaBehind: replicaBehind, err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
 	}
 	if bps := uploadObservedBps(bodySize, movedIn); bps > 0 {
 		uploader.fastUploadHosts.Store(req.URL.Host, fastHostMark{at: time.Now().UnixNano(), bps: bps})
 	}
 	ret.ETag = etag
 	ret.ContentMd5 = uploadedContentMd5(resp, option)
-	ret.QueueExcess = util_http.ParseReplicaBehind(resp.Header.Get(util_http.ReplicaStateHeader))
+	ret.ReplicaBehind = replicaBehind
 	return &ret, nil
 }
 

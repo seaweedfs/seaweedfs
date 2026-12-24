@@ -5,11 +5,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 )
 
 // replicaQueues remembers, per replica server (its location URL), until when
-// that server is behind on writes: it reported holding more uploads than it
-// finishes within its -uploadQueueTime, or it let a forward time out. A
+// that server is behind on writes: it reported that it is
+// (util_http.ReplicaStateHeader), or it let a forward time out. A
 // primary forwards every write it accepted, and a replica refuses a forward
 // only once it is over its byte limit, so without this a replica on a slower
 // disk than its primaries is sent more than it can write and every write
@@ -17,7 +19,10 @@ import (
 // client writes for that replica's volumes, before appending anything, until
 // the replica has caught up; the client retries, and its next assignment can
 // land on a volume that is not behind.
-var replicaQueues sync.Map // string -> replicaMark
+var replicaQueues = struct {
+	sync.Mutex
+	marks map[string]replicaMark
+}{marks: make(map[string]replicaMark)}
 
 type replicaMark struct {
 	until time.Time
@@ -25,7 +30,13 @@ type replicaMark struct {
 	// behind until it answers one. As nothing would be sent to it while its
 	// writes are refused, one write goes through as a probe at until.
 	silent bool
+	// probe is the write out to a silent replica, nil when there is none.
+	// The others are refused until it ends, however long that takes.
+	probe *replicaProbe
 }
+
+// replicaProbe is the one write let through to a silent replica.
+type replicaProbe struct{ url string }
 
 // replicaProbeInterval is how long writes to a silent replica are refused
 // before one goes through as a probe.
@@ -38,72 +49,96 @@ var markSilentReplicas atomic.Bool
 // replica whose forward timed out as behind on writes until it answers again.
 func MarkSilentReplicas(on bool) { markSilentReplicas.Store(on) }
 
-// noteReplicaQueue records that the replica at url, in an answer received
-// at received, reported being excess beyond its target: it is behind until
-// received+excess. The replica measures when it answers, so the time the
-// forward spent on the way and in the replica's queue does not count against
-// the report. An earlier, later-reaching report does not shorten a later one.
-func noteReplicaQueue(url string, received time.Time, excess time.Duration) {
-	if excess <= 0 {
-		return
+// noteReplicaAnswer records that the replica at url answered a forward at
+// received, with success or not, and reported being behind by wait, 0 when it
+// did not. Any answer ends a silence. The replica measures when it answers, so
+// the time the forward spent on the way and in the replica's queue does not
+// count against the report. An earlier report that reaches further stays.
+func noteReplicaAnswer(url string, received time.Time, wait time.Duration) {
+	replicaQueues.Lock()
+	defer replicaQueues.Unlock()
+	mark, marked := replicaQueues.marks[url]
+	if marked && mark.silent {
+		delete(replicaQueues.marks, url)
+		marked = false
 	}
-	mark := replicaMark{until: received.Add(excess)}
-	for {
-		prev, loaded := replicaQueues.LoadOrStore(url, mark)
-		if !loaded {
-			return
-		}
-		if !mark.until.After(prev.(replicaMark).until) || replicaQueues.CompareAndSwap(url, prev, mark) {
-			return
-		}
+	if until := received.Add(wait); wait > 0 && (!marked || until.After(mark.until)) {
+		replicaQueues.marks[url] = replicaMark{until: until}
 	}
 }
 
 // noteReplicaSilent records that a forward to the replica at url timed out.
-func noteReplicaSilent(url string, now time.Time) {
-	if markSilentReplicas.Load() {
-		replicaQueues.Store(url, replicaMark{until: now.Add(replicaProbeInterval), silent: true})
+// probe is set when that forward was the probe; another one, sent before the
+// replica was marked, does not end a probe that is still out.
+func noteReplicaSilent(url string, now time.Time, probe *replicaProbe) {
+	if !markSilentReplicas.Load() {
+		return
 	}
+	replicaQueues.Lock()
+	defer replicaQueues.Unlock()
+	if out := replicaQueues.marks[url].probe; out != nil && out != probe {
+		return
+	}
+	replicaQueues.marks[url] = replicaMark{until: now.Add(replicaProbeInterval), silent: true}
 }
 
-// noteReplicaAnswer records that the replica at url answered a forward, with
-// success or not: it is no longer silent.
-func noteReplicaAnswer(url string) {
-	if v, ok := replicaQueues.Load(url); ok && v.(replicaMark).silent {
-		replicaQueues.CompareAndDelete(url, v)
+// wait is how much longer writes are refused. A probe can be out for longer
+// than replicaProbeInterval, as a large write gets a longer bound.
+func (m replicaMark) wait(now time.Time) time.Duration {
+	if m.probe != nil {
+		return max(m.until.Sub(now), time.Second)
 	}
+	return max(m.until.Sub(now), 0)
 }
 
-// replicaQueueWait is how much longer the replica at url is behind, 0 when it
-// is not, or when a silent one is due a probe.
-func replicaQueueWait(url string, now time.Time) time.Duration {
-	v, ok := replicaQueues.Load(url)
-	if !ok {
-		return 0
-	}
-	mark := v.(replicaMark)
-	wait := mark.until.Sub(now)
-	if wait <= 0 {
-		if !mark.silent {
-			replicaQueues.CompareAndDelete(url, v)
+// admitToReplicas refuses a client write whose volume has a replica that is
+// behind. A write it admits is the probe of each of those replicas that is
+// silent and due one; the caller ends the probes when the write is over.
+func admitToReplicas(locations []operation.Location, now time.Time) (probes map[string]*replicaProbe, err error) {
+	replicaQueues.Lock()
+	defer replicaQueues.Unlock()
+	// All are checked before any probe is claimed, so that a write refused for
+	// one replica does not use up another's.
+	for _, location := range locations {
+		mark, marked := replicaQueues.marks[location.Url]
+		if !marked {
+			continue
 		}
-		return 0
+		if wait := mark.wait(now); wait > 0 {
+			return nil, &ReplicaQueueError{Replica: location.Url, Wait: wait}
+		}
+		if !mark.silent {
+			delete(replicaQueues.marks, location.Url)
+		}
 	}
-	return wait
+	for _, location := range locations {
+		if !replicaQueues.marks[location.Url].silent {
+			continue
+		}
+		if probes == nil {
+			probes = make(map[string]*replicaProbe)
+		}
+		probe := &replicaProbe{url: location.Url}
+		probes[location.Url] = probe
+		replicaQueues.marks[location.Url] = replicaMark{until: now.Add(replicaProbeInterval), silent: true, probe: probe}
+	}
+	return probes, nil
 }
 
-// claimReplicaProbe is called for a write about to be forwarded to the replica
-// at url. When that replica is silent and due a probe, the first caller gets 0
-// and is the probe, and the others get the wait until the next one.
-func claimReplicaProbe(url string, now time.Time) time.Duration {
-	v, ok := replicaQueues.Load(url)
-	if !ok || !v.(replicaMark).silent {
-		return 0
+// end makes the replica due another probe when this one ended without an
+// answer or a timeout: its connection failed, or the write did.
+func (p *replicaProbe) end(now time.Time) {
+	replicaQueues.Lock()
+	defer replicaQueues.Unlock()
+	if mark := replicaQueues.marks[p.url]; mark.probe == p {
+		replicaQueues.marks[p.url] = replicaMark{until: now, silent: true}
 	}
-	if v.(replicaMark).until.After(now) || !replicaQueues.CompareAndSwap(url, v, replicaMark{until: now.Add(replicaProbeInterval), silent: true}) {
-		return replicaQueueWait(url, now)
+}
+
+func endProbes(probes map[string]*replicaProbe) {
+	for _, probe := range probes {
+		probe.end(time.Now())
 	}
-	return 0
 }
 
 // ReplicaQueueError refuses a client write, before anything is appended,

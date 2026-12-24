@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 
@@ -349,7 +350,7 @@ func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request
 		return false
 	}
 	if onTime {
-		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Retry-After", retryAfterSeconds(uploadRetryAfterMin))
 	} else {
 		w.Header().Set("Retry-After", vs.uploadPace.retryAfter(inFlight, charged))
 		stats.VolumeServerHandlerCounter.WithLabelValues(stats.UploadQueueRefused).Inc()
@@ -370,6 +371,10 @@ func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request
 	switch {
 	case err == errUploadUncountable:
 	case err == errReplicaForwardOverLimit:
+		// The primary may have written its copy already. Told that this
+		// server is behind, it refuses the next writes for the volumes
+		// replicated here before it writes them.
+		w.Header().Set(util_http.ReplicaStateHeader, util_http.FormatReplicaBehind(uploadRetryAfterMin))
 		err = fmt.Errorf("refuse replica forward because inflight upload data %d > %d", inFlight, limit)
 	case !onTime:
 		err = fmt.Errorf("reject because inflight upload data %d + %d takes %v, beyond -uploadQueueTime %v",
