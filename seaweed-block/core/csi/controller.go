@@ -371,7 +371,6 @@ func supportsVolumeCapabilities(caps []*csipb.VolumeCapability) bool {
 		}
 		switch cap.GetAccessType().(type) {
 		case *csipb.VolumeCapability_Mount:
-		case *csipb.VolumeCapability_Block:
 		default:
 			return false
 		}

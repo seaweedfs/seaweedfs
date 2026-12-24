@@ -190,6 +190,10 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 	if req.GetVolumeCapability() == nil {
 		return nil, status.Error(codes.InvalidArgument, "volume capability is required")
 	}
+	// Staging formats the device, which a raw block volume must not be.
+	if req.GetVolumeCapability().GetBlock() != nil {
+		return nil, status.Error(codes.InvalidArgument, "raw block volumes are not supported")
+	}
 	if s.mountUtil == nil {
 		return nil, status.Error(codes.FailedPrecondition, "node attach utilities are not configured")
 	}
