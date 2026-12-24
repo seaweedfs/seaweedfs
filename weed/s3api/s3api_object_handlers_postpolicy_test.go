@@ -814,12 +814,14 @@ func TestGetRedirectPostRawQueryKeepsRedirectQuery(t *testing.T) {
 
 func TestPostPolicyBucketHandlerSuccessLocation(t *testing.T) {
 	s3a, _, _ := newHeaderTestServer(t, "")
+	s3a.option.DomainName = "s3.example.com"
 
 	for _, tc := range []struct {
 		name, target, key, status, proto, want string
 	}{
 		{"path style", "http://s3.example.com/b", "dir/a b.txt", "201", "", "http://s3.example.com/b/dir/a%20b.txt"},
 		{"virtual host", "http://b.s3.example.com/", "dir/a b.txt", "201", "", "http://b.s3.example.com/dir/a%20b.txt"},
+		{"virtual host path naming the bucket", "http://b.s3.example.com/b", "o", "201", "", "http://b.s3.example.com/o"},
 		{"no status", "http://s3.example.com/b", "dir/a b.txt", "", "", "http://s3.example.com/b/dir/a%20b.txt"},
 		{"escaped key", "http://s3.example.com/b", "a+b/100%/é", "201", "", "http://s3.example.com/b/a%2Bb/100%25/%C3%A9"},
 		{"longer path", "http://s3.example.com/b/upload/", "o", "201", "", "http://s3.example.com/b/o"},

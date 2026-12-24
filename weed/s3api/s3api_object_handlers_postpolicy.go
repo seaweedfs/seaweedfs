@@ -269,9 +269,8 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	s3a.setSSEResponseHeaders(w, r, sseMetadata)
 
 	location := fmt.Sprintf("%s://%s/", getRequestScheme(r), r.Host)
-	// A virtual host names the bucket itself.
-	if strings.HasPrefix(r.URL.Path, "/"+bucket) {
-		location += bucket + "/"
+	if _, virtualHost := bucketFromVirtualHost(r.Host, s3a.option.DomainName); !virtualHost {
+		location += url.PathEscape(bucket) + "/"
 	}
 	location += urlPathEscape(object)
 	w.Header().Set("Location", location)
