@@ -199,6 +199,14 @@ func openMayNotifyKernel(goos string) bool {
 	return goos == "linux"
 }
 
+// kernelTakesLateAttrReply reports whether a kernel that speaks FUSE 7.minor
+// may apply, and trust, an attribute reply after a notify when it had asked for
+// it before. Linux drops such a reply since 5.8 (5ddd9ced9aef), which did not
+// come with a protocol version of its own: 5.2 to 5.9 all speak 7.31.
+func kernelTakesLateAttrReply(minor uint32) bool {
+	return minor < 32
+}
+
 const kernelAttrsMaxSize = 8192
 
 // kernelAttrMargin is added to attrValidSec for the time a reply takes to
@@ -233,6 +241,10 @@ type kernelAttrRecord struct {
 	// its way. The kernel may hold its attributes all the same, so an open
 	// refreshes; a reply starts over.
 	unknown bool
+	// lateAt is when the last reply was sent that a notify was meant to retire
+	// and need not have (lateAttrReplies). While the kernel may trust it, an
+	// open sends the notify again, whatever was replied since.
+	lateAt time.Time
 }
 
 // kernelAttrOf is the size and mtime setAttrByPbEntry reports for a regular
@@ -292,7 +304,7 @@ func (wfs *WFS) noteKernelAttr(inode uint64, out *fuse.Attr) {
 		// this mount, does not make the record of a differing one mixed.
 		record := element.Value.(*kernelAttrRecord)
 		mixed := !record.unknown && wfs.kernelAttrTrusted(record.at, now) && (record.mixed || record.kernelAttr != sent)
-		*record = kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: wfs.kernelAttrReplies, mixed: mixed}
+		*record = kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: wfs.kernelAttrReplies, mixed: mixed, lateAt: record.lateAt}
 		wfs.kernelAttrOrder.MoveToBack(element)
 		return
 	}
@@ -368,7 +380,13 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	stale := wfs.kernelAttrTrusted(wfs.kernelAttrsEvictedAt, now)
 	covered := uint64(0)
 	if trusted {
-		stale = record.mixed || record.unknown || record.kernelAttr != current
+		// After a change through this mount the kernel drops the replies from
+		// before it by itself: such a record is unknown and not late.
+		differs := record.mixed || !record.unknown && record.kernelAttr != current
+		if differs && wfs.lateAttrReplies {
+			record.lateAt = record.at
+		}
+		stale = differs || record.unknown || wfs.kernelAttrTrusted(record.lateAt, now)
 		// Kept, as unknown, until the kernel has the notify: an open that
 		// comes before that sends one too, where no record would send none.
 		record.unknown, covered = stale, record.reply
@@ -398,9 +416,15 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	}
 	// The kernel trusts no reply from before the notify. A reply recorded
 	// since may reach it after the notify, so the record it renewed stays.
-	if record.reply == covered {
-		wfs.dropKernelAttr(inode)
+	if record.reply != covered {
+		return
 	}
+	if !wfs.kernelAttrTrusted(record.lateAt, now) {
+		wfs.dropKernelAttr(inode)
+		return
+	}
+	// Only lateAt still counts: a reply that carries current is no mix.
+	record.kernelAttr, record.mixed, record.unknown = current, false, false
 }
 
 func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {

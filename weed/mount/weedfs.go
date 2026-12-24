@@ -287,6 +287,8 @@ type WFS struct {
 	kernelAttrsEvictedAt time.Time
 	// kernelAttrNow replaces time.Now for the records, in tests.
 	kernelAttrNow func() time.Time
+	// lateAttrReplies: the kernel is one of kernelTakesLateAttrReply.
+	lateAttrReplies bool
 
 	// asyncFlushWg tracks pending background flush work items for writebackCache mode.
 	// Must be waited on before unmount cleanup to prevent data loss.
@@ -829,6 +831,7 @@ func (wfs *WFS) String() string {
 
 func (wfs *WFS) Init(server *fuse.Server) {
 	wfs.fuseServer = server
+	wfs.lateAttrReplies = kernelTakesLateAttrReply(server.KernelSettings().Minor)
 }
 
 // ctxFromCancel bridges a FUSE request's interrupt channel into a context so

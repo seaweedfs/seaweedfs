@@ -1111,6 +1111,153 @@ func TestNotifyBeforeKernelHasInode(t *testing.T) {
 	})
 }
 
+// A kernel before 5.8 applies an attribute reply after a notify even when it
+// had asked for it before, and trusts it for attrValidSec: until the last such
+// reply expires, one notify does not settle what an open finds.
+func TestNotifyBeforeLateAttrReply(t *testing.T) {
+	const peer = 2
+	start := func(t *testing.T) *kernelAttrTest {
+		k := newKernelAttrTest(t)
+		k.wfs.lateAttrReplies = true
+		k.store(100, 1000, 0)
+		k.getAttr()
+		return k
+	}
+	// notified leaves a reply recorded and a peer's change notified before the
+	// kernel applied it.
+	notified := func(t *testing.T) *kernelAttrTest {
+		k := start(t)
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		k.wantAttrNotify("peer event")
+		return k
+	}
+	// pollUntil has an open notify and the kernel ask again every so often
+	// until end from now, and wants the open after that quiet.
+	pollUntil := func(k *kernelAttrTest, end time.Duration) {
+		k.t.Helper()
+		const step = 300 * time.Millisecond
+		for ; end > step; end -= step {
+			k.open(syscall.O_RDONLY)
+			k.wantAttrNotify(fmt.Sprintf("open %v before the late reply expires", end))
+			k.getAttr()
+			k.advance(step)
+		}
+		k.advance(end)
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open just before the late reply expires")
+		k.getAttr()
+		k.advance(time.Nanosecond)
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("open after the late reply expired")
+	}
+
+	t.Run("no reply since", func(t *testing.T) {
+		k := notified(t)
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open after the peer event's notify")
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open after another open's notify")
+		k.expire()
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("open after the late reply expired")
+		if k.recorded() {
+			t.Error("the expired record stayed")
+		}
+	})
+	// The replies that follow carry what the open serves. They do not keep an
+	// earlier one alive: a file opened all the time gets quiet again.
+	t.Run("matching replies since", func(t *testing.T) {
+		k := notified(t)
+		pollUntil(k, k.wfs.kernelAttrLifetime())
+	})
+	t.Run("matching reply before the last notify", func(t *testing.T) {
+		k := notified(t)
+		k.advance(time.Second)
+		k.getAttr()
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open before the late reply expires")
+		k.advance(k.wfs.kernelAttrLifetime() - time.Second + time.Nanosecond)
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("open after the late reply expired")
+	})
+	t.Run("changed again", func(t *testing.T) {
+		k := notified(t)
+		k.advance(time.Second)
+		k.getAttr()
+		k.apply(kernelAttrTestEvent(300, 1002, time.Now().UnixNano(), peer))
+		k.wantAttrNotify("second peer event")
+		pollUntil(k, k.wfs.kernelAttrLifetime())
+	})
+	t.Run("changed again with no reply between", func(t *testing.T) {
+		k := notified(t)
+		k.advance(time.Second)
+		k.apply(kernelAttrTestEvent(300, 1002, time.Now().UnixNano(), peer))
+		k.wantAttrNotify("second peer event")
+		pollUntil(k, k.wfs.kernelAttrLifetime()-time.Second)
+	})
+	t.Run("two differing replies", func(t *testing.T) {
+		k := start(t)
+		k.store(200, 1001, 0)
+		k.advance(time.Second)
+		k.getAttr()
+		pollUntil(k, k.wfs.kernelAttrLifetime())
+	})
+	t.Run("reply during the notify", func(t *testing.T) {
+		k := start(t)
+		k.store(200, 1001, 0)
+		k.duringNotify = func() { k.getAttr() }
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open of the changed entry")
+		pollUntil(k, k.wfs.kernelAttrLifetime())
+	})
+	t.Run("kernel without the inode at first", func(t *testing.T) {
+		k := start(t)
+		k.notifyStatus = fuse.ENOENT
+		k.apply(kernelAttrTestEvent(200, 1001, time.Now().UnixNano(), peer))
+		k.wantAttrNotify("peer event")
+		k.notifyStatus = fuse.OK
+		pollUntil(k, k.wfs.kernelAttrLifetime())
+	})
+	// What has no late reply costs no more than with a newer kernel.
+	t.Run("unchanged entry", func(t *testing.T) {
+		k := start(t)
+		k.open(syscall.O_RDONLY)
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("opens after a matching reply")
+	})
+	t.Run("changed through this mount", func(t *testing.T) {
+		k := start(t)
+		k.wfs.invalidateOpenMtimeCache(k.inode)
+		k.store(200, 1001, 0)
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open after a local change")
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("second open after a local change")
+		k.getAttr()
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("open after the reply that followed")
+	})
+}
+
+// The kernel says which FUSE version it speaks when the mount starts.
+func TestKernelTakesLateAttrReply(t *testing.T) {
+	for minor, want := range map[uint32]bool{
+		27: true,  // Linux 4.19
+		31: true,  // 5.2 to 5.9
+		32: false, // 5.10
+		40: false,
+	} {
+		if got := kernelTakesLateAttrReply(minor); got != want {
+			t.Errorf("kernelTakesLateAttrReply(%d) = %t, want %t", minor, got, want)
+		}
+	}
+	wfs := &WFS{}
+	wfs.Init(&fuse.Server{}) // answers with version 7.0
+	if !wfs.lateAttrReplies {
+		t.Error("Init did not take over the kernel's version")
+	}
+}
+
 // A handler sends the notify before its reply, while the kernel waits for the
 // reply: only where the kernel was shown to take no lock that open holds.
 func TestOpenMayNotifyKernelOnLinuxOnly(t *testing.T) {
