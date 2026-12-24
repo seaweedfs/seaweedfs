@@ -108,3 +108,23 @@ func TestSynchronousDirectAppendIsStored(t *testing.T) {
 		t.Fatalf("the record is at %d, %d bytes", last.Offset, last.Size)
 	}
 }
+
+// A mount that took the session over from one with direct appends inherits
+// their opens, so it syncs them whatever its own option.
+func TestSynchronousAppendIsStoredWithoutTheOption(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v", got)
+	}
+
+	const record = "synced\n"
+	before := len(firstRecord) + len(peerRecord) + len(ownRecord)
+	in := &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: fh.inode}, Fh: uint64(fh.fh), Flags: syscall.O_WRONLY | syscall.O_APPEND | syscall.O_SYNC,
+		Offset: uint64(before), Size: uint32(len(record))}
+	if n, code := wfs.Write(nil, in, []byte(record)); code != fuse.OK || int(n) != len(record) {
+		t.Fatalf("write = %d %v", n, code)
+	}
+	if got, want := fake.entry().Attributes.FileSize, uint64(before+len(record)); got != want {
+		t.Fatalf("stored %d bytes before the reply, want %d", got, want)
+	}
+}
