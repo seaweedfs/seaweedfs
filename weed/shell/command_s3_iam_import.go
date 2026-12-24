@@ -29,7 +29,8 @@ func (c *commandS3IAMImport) Help() string {
 	s3.iam.import -file backup.json -apply
 
 	Replaces the entire IAM configuration (users, credentials, policies,
-	service accounts, groups) with the contents of the file.
+	service accounts, groups) with the contents of the file. Policies that the
+	file does not have are kept.
 
 	Requires -apply to confirm, since this overwrites the current configuration.
 `
@@ -62,6 +63,18 @@ func (c *commandS3IAMImport) Do(args []string, commandEnv *CommandEnv, writer io
 	config := &iam_pb.S3ApiConfiguration{}
 	if err := filer.ParseS3ConfigurationFromBytes(data, config); err != nil {
 		return fmt.Errorf("parse configuration: %w", err)
+	}
+
+	// PutConfiguration leaves the policies out. They go first, so that no user
+	// or group refers to one that is not there yet.
+	for _, policy := range config.Policies {
+		err := commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
+			_, err := client.PutPolicy(ctx, &iam_pb.PutPolicyRequest{Name: policy.Name, Content: policy.Content})
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("put policy %s: %w", policy.Name, err)
+		}
 	}
 
 	err = commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {

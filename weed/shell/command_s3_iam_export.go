@@ -46,7 +46,7 @@ func (c *commandS3IAMExport) Do(args []string, commandEnv *CommandEnv, writer io
 	}
 
 	return commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
-		resp, err := client.GetConfiguration(ctx, &iam_pb.GetConfigurationRequest{})
+		config, err := loadIamConfiguration(ctx, client)
 		if err != nil {
 			return err
 		}
@@ -62,7 +62,7 @@ func (c *commandS3IAMExport) Do(args []string, commandEnv *CommandEnv, writer io
 			out = fp
 		}
 
-		if err := filer.ProtoToText(out, resp.Configuration); err != nil {
+		if err := filer.ProtoToText(out, config); err != nil {
 			return err
 		}
 		fmt.Fprintln(out)
