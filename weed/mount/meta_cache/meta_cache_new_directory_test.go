@@ -153,3 +153,29 @@ func TestNewDirectoryEventUnderAnEarlierVersion(t *testing.T) {
 		t.Error("cached without the file another mount made in it")
 	}
 }
+
+// A listing of the directory runs while this mount makes it: what the listing
+// took from the filer stays, and the listing publishes the directory.
+func TestNewDirectoryLeavesAListingInFlight(t *testing.T) {
+	ctx, dir := context.Background(), util.FullPath("/dir")
+	mc, cached, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
+	defer mc.Shutdown()
+	mc.SetUncacheFn(func(dir util.FullPath) { cached[dir] = false })
+	mc.BeginNewDirectory(dir)
+	if err := mc.BeginDirectoryBuild(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := mc.InsertEntry(ctx, filer.FromPbEntry(string(dir), fileEntry("f", 1)), 1100); err != nil {
+		t.Fatal(err)
+	}
+	mc.PublishNewDirectory(ctx, dir, 1000, true)
+	if err := mc.CompleteDirectoryBuild(ctx, dir, 1200, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := mc.FindEntry(ctx, dir.Child("f")); err != nil {
+		t.Errorf("the file the listing took: %v", err)
+	}
+	if !mc.IsDirectoryCached(dir) {
+		t.Error("not cached after the listing")
+	}
+}

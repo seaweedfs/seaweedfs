@@ -361,12 +361,24 @@ func (mc *MetaCache) AbortNewDirectory(dirPath util.FullPath) {
 // that is not newer than the directory, which a filer whose clock is behind
 // sends too, the cache cannot tell the two apart. The directory is then not
 // cached, and lookups in it ask the filer.
+//
+// A listing of the directory in flight took its entries from the filer: they
+// stay, and the listing publishes the directory.
 func (mc *MetaCache) PublishNewDirectory(ctx context.Context, dirPath util.FullPath, tsNs int64, empty bool) {
-	err := mc.deleteFolderChildrenForRebuild(ctx, dirPath)
+	mc.Lock()
+	_, listing := mc.buildLookupAnswers[dirPath]
+	mc.Unlock()
+	var err error
+	if !listing {
+		err = mc.deleteFolderChildrenForRebuild(ctx, dirPath)
+	}
 	mc.Lock()
 	defer mc.Unlock()
 	unsure := err != nil || !empty || mc.newDirs[dirPath]
 	delete(mc.newDirs, dirPath)
+	if _, building := mc.buildLookupAnswers[dirPath]; listing || building {
+		return
+	}
 	if unsure {
 		mc.uncacheLocked(dirPath)
 		return
