@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 
@@ -54,15 +53,18 @@ func (f *busyOperatorFiler) UpdateEntry(ctx context.Context, dir string, e *file
 	return f.Filer.UpdateEntry(ctx, dir, e, expected)
 }
 
-// KNOWN DEFECT (v1, fixed in 1.0.1): a snapshot whose commit loses to a
-// genuine concurrent HEAD writer (a busy operator deleting snapshots during
-// it, more often than the commit's bounded retry) answers head_conflict; the
-// IMMEDIATE retry then commits the requeued data without the name and
-// answers "not in HEAD after its commit" (500 internal). The data is
-// committed either way; the name only on a later attempt. This test pins
-// today's behaviour: when 1.0.1 makes the immediate retry name the snapshot,
-// it fails here and is turned around.
-func TestKnownDefectSnapshotRetryAfterAGenuineConflictCommitsTheDataUnnamed(t *testing.T) {
+// A snapshot whose commit loses to a genuine concurrent HEAD writer (a busy
+// operator deleting snapshots during it, more often than the commit's
+// bounded retry) answers head_conflict and names nothing. The IMMEDIATE
+// retry is a fresh attempt: it names the snapshot, at the image that holds
+// the data written before the lost commit, and that data reads back from the
+// store alone. Asked once more, the same name is answered from HEAD without
+// another commit.
+//
+// In v1 the immediate retry committed the requeued data without the name and
+// answered "not in HEAD after its commit"; this test pinned that defect until
+// the retry named the snapshot.
+func TestSnapshotRetryAfterAGenuineConflictNamesTheSnapshotWithItsData(t *testing.T) {
 	ctx := context.Background()
 	mem := chunkstore.NewMemFiler()
 	blobs := &layoutProviderBlobs{blobs: map[string][]byte{}}
@@ -146,27 +148,96 @@ func TestKnownDefectSnapshotRetryAfterAGenuineConflictCommitsTheDataUnnamed(t *t
 		t.Fatal("the lost commit named b")
 	}
 
-	// Today's behaviour (the known defect): the immediate retry commits the
-	// requeued data, without the name, and answers internal.
-	_, err = p.SnapshotVolume(ctx, "v1", "b", layout.SnapshotMeta{CreatedNs: 3})
-	after := head()
-	if err == nil || !strings.Contains(err.Error(), `snapshot "b" of v1 is not in HEAD after its commit`) {
-		t.Fatalf("immediate retry of b: %v; want today's known defect %q (if 1.0.1 fixed it, turn this test around)", err, `snapshot "b" of v1 is not in HEAD after its commit`)
+	// The immediate retry is a fresh attempt: no error, and b is in HEAD at
+	// the current image, one position past the one before, HEAD idle.
+	hd, err := p.SnapshotVolume(ctx, "v1", "b", layout.SnapshotMeta{CreatedNs: 3})
+	if err != nil {
+		t.Fatalf("immediate retry of b: %v; want no error", err)
 	}
-	if _, named := after.Snapshots["b"]; named || after.Position <= before.Position || *after.Current == *before.Current || after.Activity.Kind != layout.ActIdle {
-		t.Fatalf("immediate retry of b: named %t, position %d -> %d, activity %s; want the data committed unnamed, HEAD idle", named, before.Position, after.Position, after.Activity.Kind)
+	after := head()
+	sn, named := after.Snapshots["b"]
+	if !named || after.Current == nil || sn.Root != *after.Current {
+		t.Fatalf("immediate retry of b: named %t at %v, current %v; want b in HEAD at the current image", named, sn.Root, after.Current)
+	}
+	if after.Position != before.Position+1 || after.Activity.Kind != layout.ActIdle {
+		t.Fatalf("immediate retry of b: position %d -> %d, activity %s; want one past the one before, HEAD idle", before.Position, after.Position, after.Activity.Kind)
+	}
+	if hb, ok := hd.Snapshots["b"]; !ok || hb.Root != sn.Root {
+		t.Fatalf("the retry's answer names b at %v, HEAD names it at %v", hb.Root, sn.Root)
+	}
+	// The other snapshots are what the operator's deletes left.
+	busy.mu.Lock()
+	left := append([]string{"s0", "b"}, busy.spares...)
+	busy.mu.Unlock()
+	if len(after.Snapshots) != len(left) {
+		t.Fatalf("after the retry HEAD holds %d snapshots, want %d: %v", len(after.Snapshots), len(left), left)
+	}
+	for _, n := range left {
+		if _, ok := after.Snapshots[n]; !ok {
+			t.Fatalf("after the retry HEAD does not hold %q; want %v", n, left)
+		}
 	}
 
-	// A further attempt names it, at the image that holds the data.
-	hd, err := p.SnapshotVolume(ctx, "v1", "b", layout.SnapshotMeta{CreatedNs: 4})
-	if err != nil {
-		t.Fatalf("third attempt of b: %v", err)
+	// The data: block 1 of the image that b names, read from the store alone.
+	// A name without its data would be worse than the old defect, and the
+	// holder's local read cannot show it.
+	if got := coldBlock(t, ctx, op, v, "/layout-test", sn.Root, 1, 4096, 4); !bytes.Equal(got, data) {
+		t.Fatalf("block 1 of the image that b names, read cold from the store: %d bytes, not the block written before the lost commit", len(got))
 	}
-	if sn, ok := hd.Snapshots["b"]; !ok || hd.Current == nil || sn.Root != *hd.Current {
-		t.Fatalf("third attempt of b: %+v", hd.Snapshots["b"])
+	if got := coldBlock(t, ctx, op, v, "/layout-test", *before.Current, 1, 4096, 4); bytes.Equal(got, data) {
+		t.Fatal("control: the image before the lost commit already holds the block, so the cold read above shows nothing")
 	}
 	if got, err := ws.Read(1); err != nil || !bytes.Equal(got, data) {
-		t.Fatalf("block 1 after the snapshots: %v", err)
+		t.Fatalf("block 1 from the holder after the snapshots: %v", err)
+	}
+
+	// The same name once more: answered from HEAD, and HEAD is not written.
+	again, err := p.SnapshotVolume(ctx, "v1", "b", layout.SnapshotMeta{CreatedNs: 4})
+	if err != nil {
+		t.Fatalf("b asked once more: %v", err)
+	}
+	if ab, ok := again.Snapshots["b"]; !ok || ab.Root != sn.Root {
+		t.Fatalf("b asked once more is answered with %+v; want the snapshot at %v", again.Snapshots["b"], sn.Root)
+	}
+	if h := head(); h.Gen != after.Gen || h.Position != after.Position || len(h.Snapshots) != len(after.Snapshots) {
+		t.Fatalf("b asked once more wrote HEAD: generation %d -> %d, position %d -> %d", after.Gen, h.Gen, after.Position, h.Position)
 	}
 	t.Logf("operator deletes during the lost commit: %d", deletes)
+}
+
+// coldBlock reads one block of the image root from the store alone: a reader
+// over the operator's catalog, nothing of the holder's.
+func coldBlock(t *testing.T, ctx context.Context, cat *chunkstore.BCatalog, v chunkstore.VolumeRef, base string, root layout.RootName, block, blockSize, chunkBlocks int) []byte {
+	t.Helper()
+	st, err := cat.Store(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd, err := layout.NewReader(base, v.Dir(), st.Fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []byte
+	var readErr error
+	if err := rd.EachRef(ctx, root, layout.AllShards, func(i uint64, r layout.Ref) bool {
+		if i != uint64(block/chunkBlocks) {
+			return true
+		}
+		c, e := rd.ReadRef(ctx, r)
+		if e != nil {
+			readErr = e
+			return false
+		}
+		off := (block % chunkBlocks) * blockSize
+		if len(c) >= off+blockSize {
+			out = c[off : off+blockSize]
+		}
+		return false
+	}); err != nil {
+		t.Fatalf("cold read of %v: %v", root, err)
+	}
+	if readErr != nil {
+		t.Fatalf("cold read of %v: %v", root, readErr)
+	}
+	return out
 }

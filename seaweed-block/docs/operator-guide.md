@@ -452,11 +452,9 @@ other volumes' cuts; retry with the same request id. With many volumes on a host
 measured up to 15 s at 32 volumes with the default 3 slots.
 
 A snapshot can answer `head_conflict` (HTTP 409, retryable): another write to the volume's HEAD, such as a snapshot
-delete, landed during its commit. Retry it with the same name. In this release, if that retry answers `internal`
-`snapshot "NAME" of VOL is not in HEAD after its commit`, retry once more. The volume's data is committed either way;
-the snapshot name exists only after a request for it succeeds (check with `sw-block ops chunk snapshots`)
-(`TestKnownDefectSnapshotRetryAfterAGenuineConflictCommitsTheDataUnnamed`). A retry that names the snapshot at once is
-planned for a later release.
+delete, landed during its commit. Retry it with the same name: that retry names the snapshot
+(`TestSnapshotRetryAfterAGenuineConflictNamesTheSnapshotWithItsData`). The snapshot name exists only after a request
+for it succeeded (check with `sw-block ops chunk snapshots`).
 
 A snapshot delete can answer `head_conflict` (HTTP 409, retryable) too: another write to the volume's HEAD, such as the
 holder's cleaning beginning, landed between the delete's read of HEAD and its write. Nothing of the delete applied;
