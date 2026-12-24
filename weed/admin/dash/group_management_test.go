@@ -9,21 +9,21 @@ import (
 )
 
 func TestDeleteGroupWithInlinePolicy(t *testing.T) {
-	ctx := context.Background()
+	ctx, group := context.Background(), t.Name()
 	s := newAdminServerWithMemoryStore(t)
-	if _, err := s.CreateGroup(ctx, "devs"); err != nil {
+	if _, err := s.CreateGroup(ctx, group); err != nil {
 		t.Fatalf("create group: %v", err)
 	}
-	if err := s.credentialManager.PutGroupInlinePolicy(ctx, "devs", "guard", samplePolicyDocument()); err != nil {
+	if err := s.credentialManager.PutGroupInlinePolicy(ctx, group, "guard", samplePolicyDocument()); err != nil {
 		t.Fatalf("put group policy: %v", err)
 	}
-	if err := s.DeleteGroup(ctx, "devs"); !errors.Is(err, credential.ErrGroupNotEmpty) {
+	if err := s.DeleteGroup(ctx, group); !errors.Is(err, credential.ErrGroupNotEmpty) {
 		t.Fatalf("delete group with an inline policy: got %v, want ErrGroupNotEmpty", err)
 	}
-	if err := s.credentialManager.DeleteGroupInlinePolicy(ctx, "devs", "guard"); err != nil {
+	if err := s.credentialManager.DeleteGroupInlinePolicy(ctx, group, "guard"); err != nil {
 		t.Fatalf("delete group policy: %v", err)
 	}
-	if err := s.DeleteGroup(ctx, "devs"); err != nil {
+	if err := s.DeleteGroup(ctx, group); err != nil {
 		t.Fatalf("delete group: %v", err)
 	}
 }
