@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -98,7 +99,9 @@ func TestCollectionInfoHandlerCountsVolumes(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	ms.collectionInfoHandler(w, httptest.NewRequest(http.MethodGet, "/collection/info?collection=photos", nil))
-	assert.Contains(t, w.Body.String(), `"VolumeCount":3`)
+	var info struct{ VolumeCount int }
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &info))
+	assert.Equal(t, 3, info.VolumeCount)
 }
 
 func addCollectionVolume(t *testing.T, ms *MasterServer, id needle.VolumeId, collection string) {
