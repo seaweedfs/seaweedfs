@@ -17,6 +17,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsv4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -846,7 +847,7 @@ func TestPresignedQueryHeaders(t *testing.T) {
 			aws.Credentials{AccessKeyID: regionTestAccessKey, SecretAccessKey: regionTestSecretKey},
 			req, unsignedPayload, "s3", "us-east-1", time.Now())
 		require.NoError(t, err)
-		out := httptest.NewRequest(method, signed, nil)
+		out := mux.SetURLVars(httptest.NewRequest(method, signed, nil), map[string]string{"bucket": "bucket", "object": "key"})
 		for name, values := range signedHeader {
 			if name != "Host" {
 				out.Header[http.CanonicalHeaderKey(name)] = values
@@ -878,6 +879,19 @@ func TestPresignedQueryHeaders(t *testing.T) {
 	}
 
 	r := presign(http.MethodGet, query, nil)
+	require.Equal(t, s3err.ErrNone, verify(r))
+	assert.Empty(t, r.Header.Get("X-Amz-Meta-Foo"))
+
+	// A part upload and completion keep the settings of their upload.
+	for _, method := range []string{http.MethodPut, http.MethodPost} {
+		r = presign(method, "partNumber=1&uploadId=u&"+query, nil)
+		require.Equal(t, s3err.ErrNone, verify(r), method)
+		assert.Empty(t, r.Header.Get(s3_constants.AmzServerSideEncryption), method)
+	}
+
+	// A request with no object, such as an STS call, takes no upload settings.
+	r = presign(http.MethodPost, query, nil)
+	r = mux.SetURLVars(r, map[string]string{})
 	require.Equal(t, s3err.ErrNone, verify(r))
 	assert.Empty(t, r.Header.Get("X-Amz-Meta-Foo"))
 

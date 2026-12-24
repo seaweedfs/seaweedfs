@@ -1056,9 +1056,14 @@ func presignedQueryHeaders(r *http.Request) http.Header {
 
 // applyPresignedQueryHeaders adds a verified presigned upload's query headers
 // to the request, so policies and handlers see them as if sent as headers. A
-// header the client sent wins.
+// header the client sent wins. Only object writes take them: a part upload or
+// completion uses the settings of its upload, and STS or bucket requests store
+// none.
 func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
 	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		return s3err.ErrNone
+	}
+	if _, object := s3_constants.GetBucketAndObject(r); object == "" || r.URL.Query().Has("uploadId") {
 		return s3err.ErrNone
 	}
 	headers := presignedQueryHeaders(r)
