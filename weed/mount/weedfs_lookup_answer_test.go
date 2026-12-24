@@ -263,10 +263,14 @@ func TestOpenDoesNotTakeAnOldAnswer(t *testing.T) {
 		k := newLookupAnswerTest(t)
 		k.lookup()
 		k.peerWrites(2)
+		asked := k.lookups()
 		clearSupplementaryGroupCache()
 		groups := lookupSupplementaryGroupIDs
 		t.Cleanup(func() { lookupSupplementaryGroupIDs = groups })
 		lookupSupplementaryGroupIDs = func(uint32) ([]string, error) {
+			if k.lookups() != asked {
+				t.Error("the open asked the filer before the check: it did not take the answer")
+			}
 			time.Sleep(lookupAnswerLife + time.Millisecond)
 			return nil, nil
 		}
