@@ -220,13 +220,18 @@ func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- 
 		fileSize = 0
 	}
 
-	fileCopyTaskChan <- FileCopyTask{
-		sourceLocation:     fileOrDir,
-		destinationUrlPath: destPath,
-		fileSize:           fileSize,
-		fileMode:           fi.Mode(),
-		uid:                uid,
-		gid:                gid,
+	// "." and ".." are not names the filer accepts: copy what is in them into destPath.
+	childDestPath := destPath
+	if name := fi.Name(); name != "." && name != ".." {
+		childDestPath = destPath + name + "/"
+		fileCopyTaskChan <- FileCopyTask{
+			sourceLocation:     fileOrDir,
+			destinationUrlPath: destPath,
+			fileSize:           fileSize,
+			fileMode:           fi.Mode(),
+			uid:                uid,
+			gid:                gid,
+		}
 	}
 
 	if mode.IsDir() {
@@ -235,8 +240,7 @@ func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- 
 			reportError(err)
 		}
 		for _, subFileOrDir := range files {
-			cleanedDestDirectory := destPath + fi.Name()
-			genFileCopyTask(filepath.Join(fileOrDir, subFileOrDir.Name()), cleanedDestDirectory+"/", fileCopyTaskChan, reportError)
+			genFileCopyTask(filepath.Join(fileOrDir, subFileOrDir.Name()), childDestPath, fileCopyTaskChan, reportError)
 		}
 	}
 }

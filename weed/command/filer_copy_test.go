@@ -450,3 +450,43 @@ func TestDeleteChunksGivesUpOnStalledVolumeServer(t *testing.T) {
 		t.Fatal("cleanup still waiting on a stalled volume server")
 	}
 }
+
+func TestGenFileCopyTaskDestinations(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.txt", filepath.Join("sub", "b.txt")} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	contents := []string{"/dest/a.txt", "/dest/sub", "/dest/sub/b.txt"}
+	subFolder := []string{"/dest/sub", "/dest/sub/b.txt"}
+
+	for _, tc := range []struct {
+		cwd, source string
+		want        []string
+	}{
+		{".", ".", contents},
+		{".", "./", contents},
+		{"sub", "..", contents},
+		{".", "./sub", subFolder},
+		{".", "sub/", subFolder},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			t.Chdir(filepath.Join(root, tc.cwd))
+			tasks := make(chan FileCopyTask, 10)
+			genFileCopyTask(tc.source, "/dest/", tasks, func(err error) { t.Error(err) })
+			close(tasks)
+			var got []string
+			for task := range tasks {
+				got = append(got, task.destinationUrlPath+filepath.Base(task.sourceLocation))
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("copy %q creates %q, want %q", tc.source, got, tc.want)
+			}
+		})
+	}
+}
