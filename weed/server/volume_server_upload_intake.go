@@ -49,13 +49,14 @@ func (vs *VolumeServer) enterUploadIntake(ctx context.Context, r *http.Request, 
 	if !strings.EqualFold(r.Header.Get("Expect"), "100-continue") {
 		return nil
 	}
+	v := vs.store.GetVolume(vid)
+	if v == nil {
+		return nil
+	}
 	// A primary that forwards to replicas writes for as long as its slowest
 	// replica takes, which says nothing about its own append.
-	if r.FormValue("type") != "replicate" {
-		v := vs.store.GetVolume(vid)
-		if v == nil || v.ReplicaPlacement == nil || v.ReplicaPlacement.HasReplication() {
-			return nil
-		}
+	if r.FormValue("type") != "replicate" && (v.ReplicaPlacement == nil || v.ReplicaPlacement.HasReplication()) {
+		return nil
 	}
 	in, ok := vs.uploadIntakes.Load(vid)
 	if !ok {

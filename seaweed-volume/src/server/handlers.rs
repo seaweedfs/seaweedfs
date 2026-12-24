@@ -3784,12 +3784,12 @@ pub async fn post_handler(
     let expects_continue = headers
         .get(header::EXPECT)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
-    let mut intake =
-        if expects_continue && (is_replicate || (pending.is_some() && local_copies == 1)) {
-            Some(state.upload_intakes.enter(vid).await)
-        } else {
-            None
-        };
+    let gated = expects_continue && pending.is_some() && (is_replicate || local_copies == 1);
+    let mut intake = if gated {
+        Some(state.upload_intakes.enter(vid).await)
+    } else {
+        None
+    };
 
     let content_type_str = headers
         .get(header::CONTENT_TYPE)
