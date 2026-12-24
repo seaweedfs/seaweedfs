@@ -3,6 +3,8 @@ package mount
 import (
 	"container/list"
 	"context"
+	"encoding/binary"
+	"hash/maphash"
 	"runtime"
 	"syscall"
 	"time"
@@ -110,7 +112,7 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		// An encrypted file bypasses the page cache (encryptedOpenFlags).
 		if openFlags == 0 && in.Flags&fuse.O_ANYWRITE == 0 {
 			if entry := fileHandle.GetEntry(); entry != nil && entry.Attributes != nil {
-				wfs.applyKeepCacheFlag(in.NodeId, entry, out)
+				wfs.applyKeepCacheFlag(in.NodeId, entry, contentHash(fileHandle.baseEntry.Load()), out)
 			}
 		}
 		// OPEN carries no attributes: the kernel reads this entry under the
@@ -150,13 +152,13 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
  */
 const openMtimeCacheMaxSize = 8192
 
-// applyKeepCacheFlag compares the entry's mtime (seconds + nanoseconds) against
-// the last-seen value and sets FOPEN_KEEP_CACHE when unchanged.
-func (wfs *WFS) applyKeepCacheFlag(inode uint64, entry *LockedEntry, out *fuse.OpenOut) {
-	currentMtime := [2]int64{entry.Attributes.Mtime, int64(entry.Attributes.MtimeNs)}
+// applyKeepCacheFlag compares the entry's mtime and the hash of its content
+// against the last-seen ones and sets FOPEN_KEEP_CACHE when unchanged.
+func (wfs *WFS) applyKeepCacheFlag(inode uint64, entry *LockedEntry, content int64, out *fuse.OpenOut) {
+	current := [2]int64{entry.Attributes.Mtime*int64(time.Second) + int64(entry.Attributes.MtimeNs), content}
 	wfs.openMtimeMu.Lock()
 	prev, loaded := wfs.openMtimeCache[inode]
-	if loaded && prev == currentMtime {
+	if loaded && prev == current {
 		out.OpenFlags |= fuse.FOPEN_KEEP_CACHE
 	} else {
 		if len(wfs.openMtimeCache) >= openMtimeCacheMaxSize {
@@ -165,9 +167,28 @@ func (wfs *WFS) applyKeepCacheFlag(inode uint64, entry *LockedEntry, out *fuse.O
 				break
 			}
 		}
-		wfs.openMtimeCache[inode] = currentMtime
+		wfs.openMtimeCache[inode] = current
 	}
 	wfs.openMtimeMu.Unlock()
+}
+
+var contentHashSeed = maphash.MakeSeed()
+
+// contentHash tells the content of an entry from another one: a file can be
+// written over and get its old mtime back, as cp -p does. An open takes it of
+// the handle's base, which is not changed in place as the entry is by writes.
+func contentHash(entry *filer_pb.Entry) int64 {
+	var hash maphash.Hash
+	hash.SetSeed(contentHashSeed)
+	hash.Write(entry.GetContent())
+	var extent [16]byte
+	for _, chunk := range entry.GetChunks() {
+		hash.WriteString(chunk.GetFileIdString())
+		binary.LittleEndian.PutUint64(extent[:8], uint64(chunk.Offset))
+		binary.LittleEndian.PutUint64(extent[8:], chunk.Size)
+		hash.Write(extent[:])
+	}
+	return int64(hash.Sum64())
 }
 
 // invalidateOpenMtimeCache removes an inode's cached mtime so the next Open
