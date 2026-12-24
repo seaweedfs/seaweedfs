@@ -755,6 +755,28 @@ func TestValidateVolumeCapabilities_ConfirmsExistingTarget(t *testing.T) {
 	}
 }
 
+func TestValidateVolumeCapabilities_DoesNotConfirmWhatCreateRefuses(t *testing.T) {
+	s := NewControllerServer(&stubLookup{target: PublishTarget{VolumeID: "v1", ISCSIAddr: "127.0.0.1:3260", IQN: "iqn.x:v1"}})
+	multiWriter := testVolumeCapability()
+	multiWriter.AccessMode.Mode = csipb.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER
+	for name, caps := range map[string][]*csipb.VolumeCapability{
+		"multi-node writer":      {multiWriter},
+		"one of two unsupported": {testVolumeCapability(), multiWriter},
+		"no access type":         {{AccessMode: testVolumeCapability().AccessMode}},
+	} {
+		resp, err := s.ValidateVolumeCapabilities(context.Background(), &csipb.ValidateVolumeCapabilitiesRequest{
+			VolumeId:           "v1",
+			VolumeCapabilities: caps,
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if resp.GetConfirmed() != nil || resp.GetMessage() == "" {
+			t.Errorf("%s: confirmed=%v message=%q", name, resp.GetConfirmed(), resp.GetMessage())
+		}
+	}
+}
+
 func authorityContextGuard(ctx map[string]string) error {
 	for _, k := range []string{"epoch", "endpointVersion", "assignment", "primary", "ready", "healthy"} {
 		if _, ok := ctx[k]; ok {
