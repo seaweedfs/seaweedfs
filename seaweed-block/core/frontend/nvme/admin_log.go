@@ -24,11 +24,14 @@ const retainAsyncEvent uint32 = 1 << 15
 func (s *Session) handleGetLogPage(req *Request) error {
 	cmd := &req.capsule
 	lid := uint8(cmd.D10 & 0xFF)
-	numdl := (cmd.D10 >> 16) & 0xFFFF
-	numdu := cmd.D11 & 0xFFFF
-	numd := (numdu << 16) | numdl
+	numd := uint64(cmd.D11&0xFFFF)<<16 | uint64(cmd.D10>>16)
 	length := (numd + 1) * 4
 	lpo := uint64(cmd.D12) | uint64(cmd.D13)<<32
+	if length > uint64(nvmeMinMemoryPageSize)<<mdtsForMaxH2CDataLength(s.maxH2CDataLength()) {
+		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
+		s.enqueueResponse(&response{resp: req.resp})
+		return nil
+	}
 
 	switch lid {
 	case logPageError:
@@ -48,14 +51,7 @@ func (s *Session) handleGetLogPage(req *Request) error {
 	}
 }
 
-func (s *Session) handleSMARTLogPage(req *Request, length uint32, offset uint64) error {
-	if length > smartLogSize {
-		length = smartLogSize
-	}
-	if length == 0 {
-		length = 4
-	}
-
+func (s *Session) handleSMARTLogPage(req *Request, length, offset uint64) error {
 	buf := make([]byte, smartLogSize)
 	// Minimal SMART / Health Information log. Linux fetches this during
 	// controller bring-up; returning success avoids a slow retry path while
@@ -67,7 +63,7 @@ func (s *Session) handleSMARTLogPage(req *Request, length uint32, offset uint64)
 	return nil
 }
 
-func (s *Session) handleFirmwareSlotLogPage(req *Request, length uint32, offset uint64) error {
+func (s *Session) handleFirmwareSlotLogPage(req *Request, length, offset uint64) error {
 	buf := make([]byte, firmwareSlotLogSize)
 	buf[0] = 1                                       // AFI: slot 1 is active
 	copyPaddedWithSpace(buf[8:16], firmwareRevision) // FRS1
@@ -75,20 +71,13 @@ func (s *Session) handleFirmwareSlotLogPage(req *Request, length uint32, offset 
 	return nil
 }
 
-func (s *Session) handleANALogPage(req *Request, length uint32, offset uint64) error {
+func (s *Session) handleANALogPage(req *Request, length, offset uint64) error {
 	prov := s.handler.ANAProvider()
 	if prov == nil {
 		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	}
-	if length > anaLogSize {
-		length = anaLogSize
-	}
-	if length == 0 {
-		length = 4
-	}
-
 	buf := make([]byte, anaLogSize)
 	report := readANAReport(prov)
 	// The read clears the event, unless it fails or retains the event.
@@ -120,15 +109,15 @@ func (s *Session) handleANALogPage(req *Request, length uint32, offset uint64) e
 	return nil
 }
 
-func (s *Session) enqueueLogPageResponse(req *Request, buf []byte, length uint32, offset uint64) {
+// enqueueLogPageResponse sends the length the host asked for: what lies past
+// the end of the page is undefined, and is sent as zeros.
+func (s *Session) enqueueLogPageResponse(req *Request, buf []byte, length, offset uint64) {
 	if offset >= uint64(len(buf)) {
 		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
 		return
 	}
-	end := offset + uint64(length)
-	if end > uint64(len(buf)) {
-		end = uint64(len(buf))
-	}
-	s.enqueueResponse(&response{resp: req.resp, c2hData: buf[offset:end]})
+	data := make([]byte, length)
+	copy(data, buf[offset:])
+	s.enqueueResponse(&response{resp: req.resp, c2hData: data})
 }

@@ -100,6 +100,29 @@ func TestNVMeErrorAndFirmwareSlotLogPages(t *testing.T) {
 	}
 }
 
+// A read past the end of a page gets the length it asked for, up to MDTS.
+func TestNVMeLogPageReadLengths(t *testing.T) {
+	_, cli := newANAHarness(t, nil)
+
+	status, errorLog := cli.adminGetLogPage(t, 0x01, 31) // 32 dwords = two entries.
+	expectStatusSuccess(t, status, "GetLogPage(Error Information, two entries)")
+	if !bytes.Equal(errorLog, make([]byte, 128)) {
+		t.Fatalf("error log=%x want 128 zero bytes", errorLog)
+	}
+
+	_, identify := cli.adminIdentify(t, 0x01, 0)
+	mdtsDwords := uint32(4096<<identify[77]) / 4
+	status, smart := cli.adminGetLogPage(t, 0x02, mdtsDwords-1)
+	expectStatusSuccess(t, status, "GetLogPage(SMART, MDTS)")
+	if len(smart) != int(mdtsDwords*4) {
+		t.Fatalf("SMART read of MDTS returned %d bytes, want %d", len(smart), mdtsDwords*4)
+	}
+	status, data := cli.adminGetLogPage(t, 0x02, mdtsDwords)
+	if sct, sc := uint8((status>>9)&0x07), uint8((status>>1)&0xFF); sct != nvme.SCTGeneric || sc != nvme.SCInvalidField || len(data) != 0 {
+		t.Fatalf("read past MDTS: status=0x%04x, %d bytes; want Invalid Field and no data", status, len(data))
+	}
+}
+
 func TestNVMeANALogPage_ReportsProviderState(t *testing.T) {
 	_, cli := newANAHarness(t, testANAProvider{
 		state:       nvme.ANANonOptimized,
