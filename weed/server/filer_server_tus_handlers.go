@@ -304,13 +304,16 @@ func (fs *FilerServer) tusCreateHandler(w http.ResponseWriter, r *http.Request, 
 	// partial upload keeps its chunks for a later concatenation instead of
 	// landing at the target path.
 	if bytesWritten == session.Size && !session.isPartial() {
+		// A failure is answered without a Location, so the session would be lost.
 		// Ensure the pinned session still exists, then refresh its chunks.
 		if err = fs.refreshTusSessionChunks(ctx, session); err != nil {
+			fs.deleteTusSession(ctx, uploadID)
 			glog.Errorf("Failed to get updated TUS session: %v", err)
 			http.Error(w, "Failed to complete upload", http.StatusInternalServerError)
 			return
 		}
 		if err := fs.completeTusUpload(ctx, session); err != nil {
+			fs.deleteTusSession(ctx, uploadID)
 			glog.Errorf("Failed to complete TUS upload: %v", err)
 			writeTusCompleteError(w, err)
 			return
