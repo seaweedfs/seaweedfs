@@ -235,19 +235,21 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 		if entry.IsInRemoteOnly() {
 			dir, name := entry.FullPath.DirAndName()
 			readDir, readName := fs.filer.RemoteReadPath(entry, dir, name)
+			// Every part is shorter than the content, so a whole read is not one.
+			multipart := strings.Contains(r.Header.Get("Range"), ",") && size != totalSize
 			var mountedLocation *remote_pb.RemoteStorageLocation
 			if fs.filer.RemoteStorage != nil {
 				_, mountedLocation = fs.filer.RemoteStorage.FindMountDirectory(entry.FullPath)
 			}
 			cacheWait := remote_storage.CacheWaitTimeout(entry.Remote.RemoteSize, mountedLocation)
 			if cacheWait <= 0 {
-				streamFn, err := fs.streamFromRemoteOnly(ctx, r, readDir, readName, offset, size, statOrigin)
+				streamFn, err := fs.streamFromRemoteOnly(ctx, multipart, readDir, readName, offset, size, statOrigin)
 				if errors.Is(err, filer_pb.ErrNotFound) && (readDir != dir || readName != name) {
 					// the pending copy finished and its source went away since
 					// the entry was read; serve what the entry names now
 					if fresh, findErr := fs.filer.FindEntry(ctx, entry.FullPath); findErr == nil {
 						freshDir, freshName := fs.filer.RemoteReadPath(fresh, dir, name)
-						return fs.streamFromRemoteOnly(ctx, r, freshDir, freshName, offset, size, statOriginAt(freshDir, freshName))
+						return fs.streamFromRemoteOnly(ctx, multipart, freshDir, freshName, offset, size, statOriginAt(freshDir, freshName))
 					}
 				}
 				return streamFn, err
@@ -276,8 +278,7 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 				// A multipart Range prepares every part before writing any, which
 				// would hold one open origin connection per part and leak them
 				// when a later prepare fails; keep those on the 503 retry path.
-				// Every part is shorter than the content, so a whole read is not one.
-				if !strings.Contains(r.Header.Get("Range"), ",") || size == totalSize {
+				if !multipart {
 					glog.V(1).InfofCtx(ctx, "stream %s from remote while caching: %v", entry.FullPath, err)
 					etag := entry.Remote.RemoteETag
 					if IsPermanentCacheError(err) {
@@ -332,9 +333,9 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 // caching, leaving the origin as its only source. A multipart Range prepares
 // every part before writing any, so those open the origin at write time instead
 // of holding one connection per part through the whole preparation.
-func (fs *FilerServer) streamFromRemoteOnly(ctx context.Context, r *http.Request, dir, name string, offset, size int64, statOrigin func() error) (filer.DoStreamContent, error) {
+func (fs *FilerServer) streamFromRemoteOnly(ctx context.Context, multipart bool, dir, name string, offset, size int64, statOrigin func() error) (filer.DoStreamContent, error) {
 	fullPath := util.FullPath(dir).Child(name)
-	if strings.Contains(r.Header.Get("Range"), ",") {
+	if multipart {
 		// Stat first so a missing or unreachable origin still picks the response
 		// status, which the multipart body would otherwise have committed.
 		if err := statOrigin(); err != nil {
