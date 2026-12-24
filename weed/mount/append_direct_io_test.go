@@ -21,6 +21,7 @@ func TestAppendsBypassThePageCache(t *testing.T) {
 		{"read and append", Option{AppendDirectIO: true}, syscall.O_RDWR | syscall.O_APPEND, fuse.FOPEN_DIRECT_IO},
 		{"write", Option{AppendDirectIO: true}, syscall.O_WRONLY, 0},
 		{"read", Option{AppendDirectIO: true}, syscall.O_RDONLY | syscall.O_APPEND, 0},
+		{"synchronous append", Option{AppendDirectIO: true}, appending | syscall.O_SYNC, 0},
 		{"off", Option{}, appending, 0},
 		{"single writer", Option{AppendDirectIO: true, WritebackCache: true}, appending, 0},
 		{"macOS", Option{AppendDirectIO: true, IsMacOs: true}, appending, 0},
