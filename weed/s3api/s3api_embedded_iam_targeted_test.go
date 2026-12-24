@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
@@ -364,25 +365,25 @@ func mustParseIamTargetedTestPolicy(t *testing.T) (doc policy_engine.PolicyDocum
 }
 
 // groupStore refuses the writes it is told to, and keeps what another gateway
-// reads each time it is told of a group: the group's inline policies.
+// has each time it is told of a group: the members and the inline policies.
 type groupStore struct {
 	*memory.MemoryStore
 	refusePolicy, refuseDelete, refusePolicyDelete bool
 	told                                           []string
 }
 
-func (s *groupStore) tell(group string) {
-	names, _ := s.ListGroupInlinePolicies(context.Background(), group)
-	s.told = append(s.told, fmt.Sprintf("%s %v", group, names))
+func (s *groupStore) tell(group *iam_pb.Group) {
+	names, _ := s.ListGroupInlinePolicies(context.Background(), group.Name)
+	s.told = append(s.told, fmt.Sprintf("%s %v %v", group.Name, group.Members, names))
 }
 
 func (s *groupStore) CreateGroup(ctx context.Context, group *iam_pb.Group) error {
-	defer s.tell(group.Name)
+	defer s.tell(group)
 	return s.MemoryStore.CreateGroup(ctx, group)
 }
 
 func (s *groupStore) UpdateGroup(ctx context.Context, group *iam_pb.Group) error {
-	defer s.tell(group.Name)
+	defer s.tell(group)
 	return s.MemoryStore.UpdateGroup(ctx, group)
 }
 
@@ -447,8 +448,8 @@ func TestEmbeddedIamGroupRenameCarriesInlinePolicies(t *testing.T) {
 	group, err := store.GetGroup(context.Background(), "eng")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"alice"}, group.Members)
-	// Another gateway knows the policies of eng before it forgets devs.
-	assert.Equal(t, []string{"eng []", "eng [guard]", "no devs"}, store.told)
+	// Another gateway knows the policies of eng when it learns its members, and only then forgets devs.
+	assert.Equal(t, []string{"eng [] []", "eng [alice] [guard]", "no devs"}, store.told)
 }
 
 func TestEmbeddedIamGroupRenameFailureKeepsOldGroup(t *testing.T) {
@@ -477,17 +478,41 @@ func TestEmbeddedIamGroupNameIsReusedWithoutItsOldPolicies(t *testing.T) {
 	create := url.Values{"Action": {"CreateGroup"}, "GroupName": {"devs"}}
 	_, iamErr := api.ExecuteAction(context.Background(), create, false, "")
 	require.NotNil(t, iamErr, "the new group would have the policy of the old one")
+	_, err := store.GetGroup(context.Background(), "devs")
+	require.ErrorIs(t, err, credential.ErrGroupNotFound)
 
 	store.refusePolicyDelete = false
 	executeAction(t, api, create)
-	assert.Equal(t, []string{"guard"}, store.groups(t)["eng"])
-	assert.Empty(t, store.groups(t)["devs"])
+	assert.Equal(t, map[string][]string{"devs": {}, "eng": {"guard"}}, store.groups(t))
 
 	// A rename does not add to what is left under the new name either.
 	api, store = newGroupWithInlinePolicy(t)
 	require.NoError(t, store.PutGroupInlinePolicy(context.Background(), "eng", "old", policy_engine.PolicyDocument{Version: "2012-10-17"}))
 	executeAction(t, api, url.Values{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"eng"}})
 	assert.Equal(t, map[string][]string{"eng": {"guard"}}, store.groups(t))
+}
+
+func TestEmbeddedIamGroupNameTakenByAnotherServer(t *testing.T) {
+	for _, form := range []url.Values{
+		{"Action": {"CreateGroup"}, "GroupName": {"eng"}},
+		{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"eng"}},
+	} {
+		api, store := newGroupWithInlinePolicy(t)
+		load := api.getS3ApiConfigurationFunc
+		api.getS3ApiConfigurationFunc = func(s3cfg *iam_pb.S3ApiConfiguration) error {
+			defer func() { // the other server creates eng right after this one has read the groups
+				assert.NoError(t, store.CreateGroup(context.Background(), &iam_pb.Group{Name: "eng"}))
+				assert.NoError(t, store.PutGroupInlinePolicy(context.Background(), "eng", "live", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+			}()
+			return load(s3cfg)
+		}
+
+		_, iamErr := api.ExecuteAction(context.Background(), form, false, "")
+		if assert.NotNil(t, iamErr, form) {
+			assert.Equal(t, iam.ErrCodeEntityAlreadyExistsException, iamErr.Code)
+		}
+		assert.Equal(t, map[string][]string{"devs": {"guard"}, "eng": {"live"}}, store.groups(t), form)
+	}
 }
 
 func TestEmbeddedIamDeleteGroupWithInlinePolicy(t *testing.T) {

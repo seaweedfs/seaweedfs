@@ -197,11 +197,8 @@ func (e *EmbeddedIamApi) persistRenamedGroup(ctx context.Context, s3cfg *iam_pb.
 			group = g
 		}
 	}
-	if err := e.clearGroupInlinePolicies(ctx, newName); err != nil {
+	if err := e.createEmptyGroup(ctx, newName); err != nil {
 		return err
-	}
-	if err := e.credentialManager.CreateGroup(ctx, group); err != nil {
-		return fmt.Errorf("create group %s: %w", newName, err)
 	}
 	for _, policyName := range policyNames {
 		var doc *policy_engine.PolicyDocument
@@ -213,38 +210,51 @@ func (e *EmbeddedIamApi) persistRenamedGroup(ctx context.Context, s3cfg *iam_pb.
 			break
 		}
 	}
-	if err == nil && len(policyNames) > 0 {
-		// Other gateways read a group's inline policies when they are told of the group.
+	if err == nil {
+		// The group gets its members last, when all of its policies are in place.
 		err = e.credentialManager.UpdateGroup(ctx, group)
 	}
 	if err != nil {
-		if cleanupErr := e.removeGroup(ctx, newName); cleanupErr != nil {
+		if cleanupErr := e.removeGroup(ctx, newName, policyNames); cleanupErr != nil {
 			glog.Warningf("remove group %s after a failed rename: %v", newName, cleanupErr)
 		}
 		return err
 	}
-	return e.removeGroup(ctx, oldName)
+	return e.removeGroup(ctx, oldName, policyNames)
+}
+
+// createEmptyGroup creates a group that has nothing yet, not even the inline policies that an
+// earlier group left under the name.
+func (e *EmbeddedIamApi) createEmptyGroup(ctx context.Context, groupName string) error {
+	if err := e.credentialManager.CreateGroup(ctx, &iam_pb.Group{Name: groupName}); err != nil {
+		return fmt.Errorf("create group %s: %w", groupName, err)
+	}
+	policyNames, err := e.credentialManager.ListGroupInlinePolicies(ctx, groupName)
+	if err == nil {
+		err = e.deleteGroupInlinePolicies(ctx, groupName, policyNames)
+	}
+	if err != nil {
+		if cleanupErr := e.credentialManager.DeleteGroup(ctx, groupName); cleanupErr != nil {
+			glog.Warningf("remove group %s after a failed creation: %v", groupName, cleanupErr)
+		}
+		return fmt.Errorf("clear the inline policies of an earlier group %s: %w", groupName, err)
+	}
+	return nil
 }
 
 // removeGroup deletes a group's record and then its inline policies, so that a group is never
-// left with only some of them. A policy that stays behind goes when its group's name is reused.
-func (e *EmbeddedIamApi) removeGroup(ctx context.Context, groupName string) error {
+// left with only some of them. A policy that stays behind goes when the name is used again.
+func (e *EmbeddedIamApi) removeGroup(ctx context.Context, groupName string, policyNames []string) error {
 	if err := e.credentialManager.DeleteGroup(ctx, groupName); err != nil {
 		return fmt.Errorf("delete group %s: %w", groupName, err)
 	}
-	if err := e.clearGroupInlinePolicies(ctx, groupName); err != nil {
+	if err := e.deleteGroupInlinePolicies(ctx, groupName, policyNames); err != nil {
 		glog.Warningf("after deleting group %s: %v", groupName, err)
 	}
 	return nil
 }
 
-// clearGroupInlinePolicies removes the inline policies stored under a name no group has, which
-// the next group with that name would get.
-func (e *EmbeddedIamApi) clearGroupInlinePolicies(ctx context.Context, groupName string) error {
-	policyNames, err := e.credentialManager.ListGroupInlinePolicies(ctx, groupName)
-	if err != nil {
-		return fmt.Errorf("list inline policies for group %s: %w", groupName, err)
-	}
+func (e *EmbeddedIamApi) deleteGroupInlinePolicies(ctx context.Context, groupName string, policyNames []string) error {
 	for _, policyName := range policyNames {
 		if err := e.credentialManager.DeleteGroupInlinePolicy(ctx, groupName, policyName); err != nil {
 			return fmt.Errorf("remove inline policy %s from group %s: %w", policyName, groupName, err)
@@ -260,7 +270,7 @@ func reloadsAfterTargetedWrite(action string) bool {
 	switch action {
 	case "AttachUserPolicy", "DetachUserPolicy", "CreatePolicy", "CreatePolicyVersion", "DeletePolicy",
 		"CreateUser", "UpdateUser", "DeleteUser", "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey",
-		"SetUserStatus", "PutUserPolicy", "DeleteUserPolicy", "UpdateGroup", "DeleteGroup", "PutGroupPolicy", "DeleteGroupPolicy":
+		"SetUserStatus", "PutUserPolicy", "DeleteUserPolicy", "CreateGroup", "UpdateGroup", "DeleteGroup", "PutGroupPolicy", "DeleteGroupPolicy":
 		return true
 	}
 	return false
@@ -3259,9 +3269,10 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 			return nil, iamErr
 		}
 		if e.credentialManager != nil && !skipPersist {
-			if err := e.clearGroupInlinePolicies(ctx, values.Get("GroupName")); err != nil {
+			if err := e.createEmptyGroup(ctx, values.Get("GroupName")); err != nil {
 				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 			}
+			changed = false
 		}
 	case "DeleteGroup":
 		var iamErr *iamError
@@ -3270,7 +3281,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 			return nil, iamErr
 		}
 		if e.credentialManager != nil && !skipPersist {
-			if err := e.removeGroup(ctx, values.Get("GroupName")); err != nil {
+			if err := e.credentialManager.DeleteGroup(ctx, values.Get("GroupName")); err != nil {
 				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 			}
 			changed = false
