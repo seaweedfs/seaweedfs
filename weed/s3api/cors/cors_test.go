@@ -137,9 +137,9 @@ func TestValidateOrigin(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "invalid wildcard origin",
+			name:    "wildcard origin without scheme",
 			origin:  "*.example.com",
-			wantErr: true,
+			wantErr: false,
 		},
 		{
 			name:    "multiple wildcards",
@@ -302,6 +302,60 @@ func TestMatchesOrigin(t *testing.T) {
 			name:           "wildcard subdomain match",
 			allowedOrigins: []string{"http://*.example.com"},
 			origin:         "http://api.example.com",
+			want:           true,
+		},
+		{
+			name:           "wildcard port",
+			allowedOrigins: []string{"http://localhost:*"},
+			origin:         "http://localhost:3000",
+			want:           true,
+		},
+		{
+			name:           "wildcard inside host",
+			allowedOrigins: []string{"https://app-*.example.com"},
+			origin:         "https://app-1.example.com",
+			want:           true,
+		},
+		{
+			name:           "wildcard port other host",
+			allowedOrigins: []string{"http://localhost:*"},
+			origin:         "http://localhost.evil.com",
+			want:           false,
+		},
+		{
+			name:           "wildcard parts must not overlap",
+			allowedOrigins: []string{"http://ab*ba"},
+			origin:         "http://aba",
+			want:           false,
+		},
+		{
+			name:           "wildcard without scheme",
+			allowedOrigins: []string{"*.example.com"},
+			origin:         "http://api.example.com",
+			want:           true,
+		},
+		{
+			name:           "wildcard suffix only",
+			allowedOrigins: []string{"*suffix"},
+			origin:         "foo.suffix.get",
+			want:           false,
+		},
+		{
+			name:           "wildcard matches empty middle",
+			allowedOrigins: []string{"start*end"},
+			origin:         "startend",
+			want:           true,
+		},
+		{
+			name:           "wildcard prefix must match from the start",
+			allowedOrigins: []string{"start*end"},
+			origin:         "0start12end",
+			want:           false,
+		},
+		{
+			name:           "trailing wildcard",
+			allowedOrigins: []string{"prefix*"},
+			origin:         "prefix",
 			want:           true,
 		},
 		{
