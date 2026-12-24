@@ -346,6 +346,13 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 		}(time.Now())
 	}
 
+	// Refused before the local delete, so a forward that cannot be sent fails
+	// the delete while every copy is still there.
+	if jwt != "" && replicaCount > 0 && !util_http.GetGlobalHttpClient().IsTLSVerified() {
+		err = fmt.Errorf("refusing to forward delete authorization to %s without HTTPS", remoteLocations[0].Url)
+		return
+	}
+
 	fsync := r.FormValue("fsync") == "true"
 	if !alreadyDeleted {
 		size, err = store.DeleteVolumeNeedle(volumeId, n, fsync)
@@ -369,9 +376,6 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 			url, normalizeErr := util_http.GetGlobalHttpClient().NormalizeHttpScheme(location.Url + r.URL.Path + query)
 			if normalizeErr != nil {
 				return normalizeErr
-			}
-			if jwt != "" && (!strings.HasPrefix(url, "https://") || !util_http.GetGlobalHttpClient().IsTLSVerified()) {
-				return fmt.Errorf("refusing to forward delete authorization to %s without HTTPS", location.Url)
 			}
 			// Bounded as a write forward is, so a peer that never answers
 			// does not hold the delete for the transport's header timeout.

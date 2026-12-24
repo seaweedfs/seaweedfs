@@ -1062,6 +1062,24 @@ fn delete_forward(headers: &HeaderMap, query: &str, jwt: Option<&str>) -> (Heade
     (forward, without_query_jwt(query))
 }
 
+/// Go's `ReplicatedDelete` sends a client's JWT to the replicas only over
+/// verified HTTPS, and this client verifies every HTTPS peer.
+fn delete_authorization_refusal(
+    state: &VolumeServerState,
+    headers: &HeaderMap,
+    replicas: &[VolumeLocation],
+) -> Option<String> {
+    let replica = replicas.first()?;
+    (headers.contains_key(header::AUTHORIZATION) && state.outgoing_http_scheme != "https").then(
+        || {
+            format!(
+                "refusing to forward delete authorization to {} without HTTPS",
+                replica.url
+            )
+        },
+    )
+}
+
 /// Why a replicated request failed: the peers' errors, and whether a peer
 /// refused its forward for lack of upload budget (429 or 503, Go's
 /// operation.IsUploadOverloaded), which a write answers with 503.
@@ -1181,10 +1199,17 @@ async fn do_replicated_request(
     if remote_locations.is_empty() {
         return Ok(());
     }
+    if allow_delete
+        && let Some(message) = delete_authorization_refusal(state, headers, &remote_locations)
+    {
+        return Err(ReplicationError {
+            message,
+            overloaded: false,
+        });
+    }
 
     let new_query = override_query_fields(query, &[("type", "replicate".to_string())], &["src"])?;
 
-    let mut errors = Vec::new();
     let mut futures = Vec::new();
     for loc in remote_locations {
         // Defensively strip a `.grpcPort` suffix in case loc.url carries it
@@ -1194,18 +1219,6 @@ async fn do_replicated_request(
             &state.outgoing_http_scheme,
             &format!("{}{}?{}", peer_http, path, new_query),
         )?;
-        // The client's own JWT goes only over HTTPS, which this client always
-        // verifies (Go checks IsTLSVerified as well).
-        if allow_delete
-            && headers.contains_key(header::AUTHORIZATION)
-            && !url.starts_with("https://")
-        {
-            errors.push(format!(
-                "refusing to forward delete authorization to {} without HTTPS",
-                loc.url
-            ));
-            continue;
-        }
         let client = state.http_client.clone();
 
         let body_len = body.as_ref().map_or(0, |b| b.len());
@@ -1296,6 +1309,7 @@ async fn do_replicated_request(
     }
 
     let results = futures::future::join_all(futures).await;
+    let mut errors = Vec::new();
     let mut overloaded = false;
     for res in results {
         if let Err((e, refused)) = res {
@@ -5316,6 +5330,35 @@ pub async fn delete_handler(
         Err(response) => return response,
     };
 
+    let needs_replication = !is_replicate && {
+        let store = state.store.read().unwrap();
+        store
+            .find_volume(vid)
+            .is_some_and(|(_, v)| v.super_block().replica_placement.get_copy_count() > 1)
+    };
+    // Looked up before the local delete, as Go's ReplicatedDelete does, so a
+    // forward that cannot be sent fails the delete while every copy is there.
+    let replicas = if needs_replication {
+        let failed = |e: String| {
+            tracing::error!("replicated delete failed: {}", e);
+            json_error_with_query(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("replication failed: {}", e),
+                Some(&del_query),
+            )
+        };
+        let locations = match replica_locations(&state, vid.0, true).await {
+            Ok(locations) => locations,
+            Err(e) => return failed(e),
+        };
+        if let Some(e) = delete_authorization_refusal(&state, &replica_headers, &locations) {
+            return failed(e);
+        }
+        Some(locations)
+    } else {
+        None
+    };
+
     let delete_result = {
         let vol = {
             let store = state.store.read().unwrap();
@@ -5343,34 +5386,30 @@ pub async fn delete_handler(
         }
     };
 
-    if !is_replicate && delete_result.is_ok() {
-        let needs_replication = {
-            let store = state.store.read().unwrap();
-            store
-                .find_volume(vid)
-                .is_some_and(|(_, v)| v.super_block().replica_placement.get_copy_count() > 1)
-        };
-        if needs_replication
-            && let Err(e) = do_replicated_request(
-                &state,
-                vid.0,
-                Method::DELETE,
-                &path,
-                &replica_query,
-                &replica_headers,
-                None,
-                None,
-                None,
-            )
-            .await
-        {
-            tracing::error!("replicated delete failed: {}", e);
-            return json_error_with_query(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("replication failed: {}", e),
-                Some(&del_query),
-            );
-        }
+    if delete_result.is_ok()
+        && let Some(locations) = replicas
+        && let Err(e) = do_replicated_request(
+            &state,
+            vid.0,
+            Method::DELETE,
+            &path,
+            &replica_query,
+            &replica_headers,
+            None,
+            None,
+            Some(AdmittedReplicas {
+                locations,
+                probes: Vec::new(),
+            }),
+        )
+        .await
+    {
+        tracing::error!("replicated delete failed: {}", e);
+        return json_error_with_query(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("replication failed: {}", e),
+            Some(&del_query),
+        );
     }
 
     match delete_result {
@@ -13672,7 +13711,7 @@ pub(crate) mod tests {
 
     /// A delete authorized by the AT cookie alone forwards that JWT as the
     /// bearer, so a replica that checks it drops its copy too. Without HTTPS
-    /// the forward is refused, as Go's ReplicatedDelete refuses it.
+    /// the delete is refused before either copy goes, as Go refuses it.
     #[tokio::test]
     async fn http_replicated_delete_forwards_a_cookie_jwt() {
         use crate::security::{SigningKey, gen_jwt};
@@ -13753,7 +13792,7 @@ pub(crate) mod tests {
             } else {
                 assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
                 assert!(body.contains("without HTTPS"), "{body}");
-                assert!(holds(&peer));
+                assert!(holds(&state) && holds(&peer));
             }
         }
     }

@@ -710,6 +710,48 @@ func TestReplicatedDeleteStillReachesAReplicaAfterAnotherFails(t *testing.T) {
 	}
 }
 
+// TestReplicatedDeleteRefusesInsecureAuthorizationBeforeTheLocalDelete: a
+// delete whose JWT may not go to the replicas over plain HTTP fails before the
+// needle is deleted here, so no copy goes on one side only.
+func TestReplicatedDeleteRefusesInsecureAuthorizationBeforeTheLocalDelete(t *testing.T) {
+	var replicaDeletes atomic.Int32
+	replica := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		replicaDeletes.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer replica.Close()
+	masterFn, dialOption := startMockMasterServer(t, &mockMasterServer{
+		locations: []*master_pb.Location{{Url: "127.0.0.1:8080"}, {Url: strings.TrimPrefix(replica.URL, "http://")}},
+	})
+	store := newReplicateTestStore(t, t.TempDir())
+	vid := needle.VolumeId(27)
+	operation.InvalidateVolumeIdLocationCache(vid.String())
+	if err := store.AddVolume(vid, "", storage.NeedleMapInMemory, "001", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("delete me")
+	stored := &needle.Needle{Id: 1, Cookie: 0x37d6, Data: data, Checksum: needle.NewCRC(data), Ttl: needle.EMPTY_TTL}
+	if _, err := store.WriteVolumeNeedle(vid, stored, false, false); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("http://127.0.0.1:8080/%d,01000037d6", vid), nil)
+	r.AddCookie(&http.Cookie{Name: "AT", Value: "token"})
+	if err := r.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := ReplicatedDelete(masterFn, dialOption, store, vid, &needle.Needle{Id: 1, Cookie: 0x37d6}, r, false)
+	if err == nil || !strings.Contains(err.Error(), "without HTTPS") {
+		t.Fatalf("ReplicatedDelete = %v, want the HTTPS refusal", err)
+	}
+	if got := replicaDeletes.Load(); got != 0 {
+		t.Errorf("replica received %d deletes", got)
+	}
+	if _, err := store.ReadVolumeNeedle(vid, &needle.Needle{Id: 1, Cookie: 0x37d6}, nil, nil); err != nil {
+		t.Errorf("the local needle is gone after a refused delete: %v", err)
+	}
+}
+
 // TestReplicatedWriteGivesALargerBodyMoreTime: a replica that answers after
 // the bodiless bound, but within the bound for its body, still acks the write.
 func TestReplicatedWriteGivesALargerBodyMoreTime(t *testing.T) {
