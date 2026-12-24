@@ -1237,6 +1237,7 @@ func (s *VolumeLayoutStats) Add(other VolumeLayoutStats) {
 	s.UsedSize += other.UsedSize
 	s.LogicalUsedSize += other.LogicalUsedSize
 	s.FileCount += other.FileCount
+	s.VolumeCount += other.VolumeCount
 }
 
 // CollectionVolumeStats aggregates stats across all volume layouts and EC

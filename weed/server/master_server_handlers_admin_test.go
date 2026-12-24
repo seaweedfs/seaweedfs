@@ -90,6 +90,17 @@ func TestCollectionToDelete(t *testing.T) {
 	}
 }
 
+// VolumeCount is the number of volumes, not of the layouts holding them.
+func TestCollectionInfoHandlerCountsVolumes(t *testing.T) {
+	ms := newLeaderMaster()
+	for id := needle.VolumeId(1); id <= 3; id++ {
+		addCollectionVolume(t, ms, id, "photos")
+	}
+	w := httptest.NewRecorder()
+	ms.collectionInfoHandler(w, httptest.NewRequest(http.MethodGet, "/collection/info?collection=photos", nil))
+	assert.Contains(t, w.Body.String(), `"VolumeCount":3`)
+}
+
 func addCollectionVolume(t *testing.T, ms *MasterServer, id needle.VolumeId, collection string) {
 	t.Helper()
 	rp, err := super_block.NewReplicaPlacementFromString("000")

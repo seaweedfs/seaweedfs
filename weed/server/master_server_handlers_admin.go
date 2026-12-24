@@ -272,7 +272,7 @@ func (ms *MasterServer) collectionInfoHandler(w http.ResponseWriter, r *http.Req
 			collectionStats["TotalSize"] = collectionStats["TotalSize"].(uint64) + volumeLayoutStats.TotalSize
 			collectionStats["FileCount"] = collectionStats["FileCount"].(uint64) + volumeLayoutStats.FileCount
 			collectionStats["UsedSize"] = collectionStats["UsedSize"].(uint64) + volumeLayoutStats.UsedSize
-			collectionStats["VolumeCount"] = collectionStats["VolumeCount"].(uint64) + 1
+			collectionStats["VolumeCount"] = collectionStats["VolumeCount"].(uint64) + volumeLayoutStats.VolumeCount
 		}
 		//write it
 		writeJsonQuiet(w, r, http.StatusOK, collectionStats)
