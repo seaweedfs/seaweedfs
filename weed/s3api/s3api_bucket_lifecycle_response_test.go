@@ -135,10 +135,15 @@ func TestValidateLifecycleRules(t *testing.T) {
 		{"duplicate id", enabled(expire) + enabled(expire), s3err.ErrInvalidArgument},
 		{"longest id", rule(strings.Repeat("a", 255), "Enabled", expire), s3err.ErrNone},
 		{"id too long", rule(strings.Repeat("a", 256), "Enabled", expire), s3err.ErrInvalidArgument},
+		{"longest id of two-byte characters", rule(strings.Repeat("é", 255), "Enabled", expire), s3err.ErrNone},
 		{"no action", enabled(""), s3err.ErrInvalidRequest},
 		{"zero days", enabled(`<Expiration><Days>0</Days></Expiration>`), s3err.ErrInvalidArgument},
 		{"negative days", enabled(`<Expiration><Days>-1</Days></Expiration>`), s3err.ErrInvalidArgument},
+		{"zero days with a delete marker", enabled(`<Expiration><Days>0</Days><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>`), s3err.ErrInvalidArgument},
+		{"days and date", enabled(`<Expiration><Days>1</Days><Date>2030-01-01T00:00:00Z</Date></Expiration>`), s3err.ErrMalformedXML},
 		{"zero noncurrent days", enabled(`<NoncurrentVersionExpiration><NoncurrentDays>0</NoncurrentDays></NoncurrentVersionExpiration>`), s3err.ErrInvalidArgument},
+		{"noncurrent versions to keep", enabled(`<NoncurrentVersionExpiration><NewerNoncurrentVersions>1</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), s3err.ErrNone},
+		{"negative noncurrent versions to keep", enabled(`<NoncurrentVersionExpiration><NewerNoncurrentVersions>-1</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), s3err.ErrInvalidArgument},
 		{"zero days after initiation", enabled(`<AbortIncompleteMultipartUpload><DaysAfterInitiation>0</DaysAfterInitiation></AbortIncompleteMultipartUpload>`), s3err.ErrInvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

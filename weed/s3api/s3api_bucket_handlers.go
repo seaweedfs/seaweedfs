@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go/private/protocol/xml/xmlutil"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
@@ -1360,7 +1361,7 @@ func validateLifecycleRules(rules []lifecycle_xml.Rule) s3err.ErrorCode {
 		if rule.Status != lifecycle_xml.Enabled && rule.Status != lifecycle_xml.Disabled {
 			return s3err.ErrMalformedXML
 		}
-		if len(rule.ID) > 255 || ids[rule.ID] {
+		if utf8.RuneCountInString(rule.ID) > 255 || ids[rule.ID] {
 			return s3err.ErrInvalidArgument
 		}
 		// S3 gives a rule without an ID one of its own
@@ -1370,10 +1371,16 @@ func validateLifecycleRules(rules []lifecycle_xml.Rule) s3err.ErrorCode {
 		if !expiration.Set() && !noncurrent.Set() && !abort.Set() && !rule.Transition.Set() && !rule.NoncurrentVersionTransition.Set() {
 			return s3err.ErrInvalidRequest
 		}
-		if expiration.Set() && (expiration.Days < 0 || expiration.Days == 0 && expiration.Date.IsZero() && expiration.DeleteMarker == (lifecycle_xml.ExpireDeleteMarker{})) {
+		hasDays, hasDate := expiration.HasDays(), !expiration.Date.IsZero()
+		hasMarker := expiration.DeleteMarker != lifecycle_xml.ExpireDeleteMarker{}
+		if hasDays && hasDate {
+			return s3err.ErrMalformedXML
+		}
+		if hasDays && expiration.Days <= 0 || expiration.Set() && !hasDays && !hasDate && !hasMarker {
 			return s3err.ErrInvalidArgument
 		}
-		if noncurrent.Set() && (noncurrent.NoncurrentDays < 0 || noncurrent.NoncurrentDays == 0 && noncurrent.NewerNoncurrentVersions == 0) {
+		days, versions := noncurrent.NoncurrentDays, noncurrent.NewerNoncurrentVersions
+		if noncurrent.Set() && (days < 0 || versions < 0 || days == 0 && versions == 0) {
 			return s3err.ErrInvalidArgument
 		}
 		if abort.Set() && abort.DaysAfterInitiation <= 0 {
