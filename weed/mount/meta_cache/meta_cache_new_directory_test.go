@@ -86,6 +86,13 @@ func TestRemovalOfADirectoryOfTheName(t *testing.T) {
 	}{
 		{"another than the one made here", made, 6, 500, true, true},
 		{"another, by a filer whose clock is ahead", made, 6, 2000, true, true},
+		{"another, after the event of an entry in the one made here", func(mc *MetaCache) {
+			made(mc)
+			if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{Directory: string(dir), TsNs: 1200,
+				EventNotification: &filer_pb.EventNotification{NewEntry: fileEntry("g", 1), NewParentPath: string(dir)}}, SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Fatal(err)
+			}
+		}, 6, 2000, true, false},
 		{"the one made here", made, 7, 2000, false, false},
 		{"the one made here, by a filer whose clock is behind", made, 7, 500, false, false},
 		{"one without a number, before the mkdir", made, 0, 500, false, false},

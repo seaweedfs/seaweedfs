@@ -357,11 +357,12 @@ func (mc *MetaCache) AbortNewDirectory(dirPath util.FullPath) {
 	delete(mc.newDirs, dirPath)
 }
 
-// madeDirectory is the number a directory was stored with, and the stamp of the
-// mkdir.
+// madeDirectory is the number a directory was stored with, the stamp of the
+// mkdir, and whether the event of an entry in it came since.
 type madeDirectory struct {
-	inode uint64
-	tsNs  int64
+	inode   uint64
+	tsNs    int64
+	entered bool
 }
 
 // PublishNewDirectory marks a directory this mount made at tsNs as cached: it
@@ -399,7 +400,7 @@ func (mc *MetaCache) PublishNewDirectory(ctx context.Context, dirPath util.FullP
 		return
 	}
 	mc.markCachedFn(dirPath)
-	mc.madeDirs[dirPath] = madeDirectory{inode, tsNs}
+	mc.madeDirs[dirPath] = madeDirectory{inode: inode, tsNs: tsNs}
 }
 
 func (mc *MetaCache) holdsChildrenLocked(ctx context.Context, dirPath util.FullPath) bool {
@@ -421,19 +422,31 @@ func (mc *MetaCache) uncacheLocked(dirPath util.FullPath) {
 // noteEntryOfNewDirectoryLocked looks at the event of an entry of dirPath for
 // PublishNewDirectory.
 func (mc *MetaCache) noteEntryOfNewDirectoryLocked(dirPath util.FullPath, tsNs int64) {
-	if made, found := mc.madeDirs[dirPath]; found && tsNs != 0 && tsNs <= made.tsNs {
-		mc.uncacheLocked(dirPath)
+	made, found := mc.madeDirs[dirPath]
+	if !found {
+		return
 	}
+	if tsNs != 0 && tsNs <= made.tsNs {
+		mc.uncacheLocked(dirPath)
+		return
+	}
+	made.entered = true
+	mc.madeDirs[dirPath] = made
 }
 
 // dropDirectoryLocked takes out of the cache what it has of the directory old,
 // which an event removed or renamed away from dirPath. The event can be late,
 // with another directory there by now. One this mount made is told by its
-// number, and stays. Any other is not cached from here on: what is dropped can
-// be of the directory there now, and the next listing asks the filer.
+// number, and stays. It is not cached if the event of an entry came in it
+// since, which a filer whose clock is ahead sends of the earlier directory too.
+// Any other is not cached from here on: what is dropped can be of the
+// directory there now, and the next listing asks the filer.
 func (mc *MetaCache) dropDirectoryLocked(ctx context.Context, dirPath util.FullPath, old *filer_pb.Entry) {
 	made := mc.madeDirs[dirPath]
 	if inode := old.GetAttributes().GetInode(); made.inode != 0 && inode != 0 && inode != made.inode {
+		if made.entered {
+			mc.uncacheLocked(dirPath)
+		}
 		return
 	}
 	mc.uncacheLocked(dirPath)
