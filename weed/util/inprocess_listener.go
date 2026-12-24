@@ -25,16 +25,21 @@ type inProcessListener struct {
 // NewInProcessListener returns a listener that serves the dials this process
 // makes to address, until it is closed. Each connection reports the host a TCP
 // connection of the same dial would come from, and admits, if set, is asked at
-// each dial whether a client from that host may connect.
+// each dial whether a client from that host may connect. When the host of
+// address does not resolve, that host is unknown and the listener serves no
+// dials.
 func NewInProcessListener(address string, admits func(host string) bool) net.Listener {
+	addr, resolved := inProcessAddr(address)
 	l := &inProcessListener{
 		address: address,
-		addr:    inProcessAddr(address),
+		addr:    addr,
 		admits:  admits,
 		conns:   make(chan net.Conn),
 		done:    make(chan struct{}),
 	}
-	inProcessListeners.Store(address, l)
+	if resolved {
+		inProcessListeners.Store(address, l)
+	}
 	return l
 }
 
@@ -103,18 +108,18 @@ type inProcessConn struct {
 func (c *inProcessConn) LocalAddr() net.Addr  { return c.local }
 func (c *inProcessConn) RemoteAddr() net.Addr { return c.remote }
 
-func inProcessAddr(address string) *net.TCPAddr {
+func inProcessAddr(address string) (addr *net.TCPAddr, resolved bool) {
 	host, port, _ := net.SplitHostPort(address)
+	p, _ := strconv.Atoi(port)
 	ip := net.ParseIP(host)
 	if ip == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		if ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host); err == nil && len(ips) > 0 {
-			ip = ips[0]
-		} else {
-			ip = net.IPv4(127, 0, 0, 1)
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return &net.TCPAddr{Port: p}, false
 		}
+		ip = ips[0]
 	}
-	p, _ := strconv.Atoi(port)
-	return &net.TCPAddr{IP: ip, Port: p}
+	return &net.TCPAddr{IP: ip, Port: p}, true
 }

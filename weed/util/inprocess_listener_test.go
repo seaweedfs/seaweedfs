@@ -130,7 +130,16 @@ func TestDialInProcessComesFromTheBindAddress(t *testing.T) {
 }
 
 func TestInProcessAddrResolvesAHostname(t *testing.T) {
-	if got := inProcessAddr("localhost:8080"); !got.IP.IsLoopback() || got.Port != 8080 {
-		t.Fatalf("inProcessAddr(localhost:8080) = %v", got)
+	if got, resolved := inProcessAddr("localhost:8080"); !resolved || !got.IP.IsLoopback() || got.Port != 8080 {
+		t.Fatalf("inProcessAddr(localhost:8080) = %v, %v", got, resolved)
+	}
+}
+
+func TestInProcessListenerForAnUnresolvedHostServesNoDials(t *testing.T) {
+	const address = "no-such-host.invalid:8080"
+	l := NewInProcessListener(address, nil)
+	defer l.Close()
+	if _, ok, err := DialInProcess(context.Background(), address, nil); ok || err != nil {
+		t.Fatalf("ok=%v err=%v, want the network dialed for a host that does not resolve", ok, err)
 	}
 }
