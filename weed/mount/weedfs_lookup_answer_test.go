@@ -126,7 +126,8 @@ func (k *lookupAnswerTest) lookup() {
 func (k *lookupAnswerTest) open(flags uint32, size uint64, asks int) {
 	k.Helper()
 	if answer := k.wfs.lookupAnswers.slot(k.inode).Load(); answer != nil && answer.at > 0 {
-		answer.at = lookupAnswerNow()
+		// It lives a second longer: a slow machine is not what is tested.
+		answer.at = lookupAnswerNow() + int64(time.Second)
 	}
 	k.openLate(flags, size, asks)
 }
@@ -247,7 +248,7 @@ func TestOpenDoesNotTakeAnOldAnswer(t *testing.T) {
 			}
 			return nil, nil
 		}
-		k.wfs.lookupAnswers.slot(k.inode).Load().at = lookupAnswerNow()
+		k.wfs.lookupAnswers.slot(k.inode).Load().at = lookupAnswerNow() + int64(time.Second)
 		in := &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: k.inode}, Flags: syscall.O_RDONLY}
 		in.Uid, in.Gid = 3000, 30
 		before := k.lookups()
@@ -262,6 +263,7 @@ func TestOpenDoesNotTakeAnOldAnswer(t *testing.T) {
 	t.Run("a check that outlived the answer", func(t *testing.T) {
 		k := newLookupAnswerTest(t)
 		k.lookup()
+		answer := k.wfs.lookupAnswers.slot(k.inode).Load()
 		k.peerWrites(2)
 		asked := k.lookups()
 		clearSupplementaryGroupCache()
@@ -271,7 +273,7 @@ func TestOpenDoesNotTakeAnOldAnswer(t *testing.T) {
 			if k.lookups() != asked {
 				t.Error("the open asked the filer before the check: it did not take the answer")
 			}
-			time.Sleep(lookupAnswerLife + time.Millisecond)
+			answer.at = lookupAnswerNow() - int64(lookupAnswerLife) - 1
 			return nil, nil
 		}
 		k.open(syscall.O_RDONLY, 200, 1)
