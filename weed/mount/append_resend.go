@@ -33,21 +33,27 @@ var appendResendPause = 100 * time.Millisecond // doubles up to 20 times this
 
 // appendResending sends request until its outcome is known. kept is true when
 // err says it is not, and the handle is to keep the record for a later flush.
+// After an attempt whose outcome is unknown, the next goes out only once a look
+// at the entry finds the record missing and the base still there.
 func (wfs *WFS) appendResending(ctx context.Context, path util.FullPath, base *filer_pb.Entry, request *filer_pb.AppendToEntryRequest, commit *commitBudget) (resp *filer_pb.AppendToEntryResponse, kept bool, err error) {
 	send := func() {
 		callCtx, end := commit.begin(ctx)
 		defer end()
 		resp, err = wfs.appendToEntryOnce(callCtx, proto.Clone(request).(*filer_pb.AppendToEntryRequest))
 	}
+	sendable := true
 	pause := appendResendPause
 	for attempt := 1; ; attempt++ {
-		send()
-		if filer_pb.IsNotWriteOwner(err) {
-			return resp, false, err
-		}
-		switch status.Code(err) {
-		case codes.OK, codes.Unimplemented, codes.NotFound, codes.FailedPrecondition:
-			return resp, false, err
+		sent := sendable
+		if sent {
+			send()
+			if filer_pb.IsNotWriteOwner(err) {
+				return resp, false, err
+			}
+			switch status.Code(err) {
+			case codes.OK, codes.Unimplemented, codes.NotFound, codes.FailedPrecondition:
+				return resp, false, err
+			}
 		}
 		if attempt == 1 {
 			if base.GetAttributes().GetInode() == 0 {
@@ -61,6 +67,7 @@ func (wfs *WFS) appendResending(ctx context.Context, path util.FullPath, base *f
 				return nil, false, err
 			}
 		}
+		sendable = false
 		lookupCtx, end := commit.begin(ctx)
 		stored, _, lookupErr := wfs.lookupAppendedEntry(lookupCtx, path, base)
 		end()
@@ -72,24 +79,25 @@ func (wfs *WFS) appendResending(ctx context.Context, path util.FullPath, base *f
 				glog.V(0).Infof("append %s: the reply was lost, the record is in the file", path)
 				return &filer_pb.AppendToEntryResponse{ConditionsChecked: true}, false, nil
 			}
-			if !util.IsTransientError(err) {
+			if sent && !util.IsTransientError(err) {
 				// A refusal: nothing was placed.
 				return nil, true, err
 			}
 			listCtx, end := commit.begin(ctx)
 			listed, listErr := wfs.baseStillListed(listCtx, base, stored)
 			end()
-			if listErr != nil || !listed {
+			if listErr == nil && !listed {
 				// Rewritten since the base, as a peer's merge of a bloated file
 				// does: a placed record's bytes may be there under new ids.
 				glog.V(0).Infof("append %s: the file was rewritten since it was read, not sending it again", path)
 				return nil, false, err
 			}
+			sendable = listErr == nil
 		}
 		if attempt == appendResendAttempts || commit.spent() || ctx.Err() != nil {
 			return nil, true, fmt.Errorf("no answer after %d attempts: %w", attempt, err)
 		}
-		glog.V(0).Infof("append %s: sending it again after %v: %v", path, pause, err)
+		glog.V(0).Infof("append %s: trying again after %v: %v", path, pause, err)
 		time.Sleep(pause)
 		if pause *= 2; pause > 20*appendResendPause {
 			pause = 20 * appendResendPause

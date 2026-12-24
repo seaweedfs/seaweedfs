@@ -159,3 +159,52 @@ func TestAppendIsNotSentAgainOverAPeersRewrite(t *testing.T) {
 		t.Fatalf("AppendToEntry calls = %d, want 1: a resend would place the record twice", got)
 	}
 }
+
+// The append landed and lost its reply, a peer merged the file, and the entry
+// cannot be read: without a look at it the record is not sent again.
+func TestAppendIsNotSentAgainWithoutALookAtTheEntry(t *testing.T) {
+	shortFilerRetry(t)
+	wfs, fh, fake := newResendFlush(t)
+	fake.dropAppendReply = true
+	fake.failLookups.Store(true)
+	fake.afterAppend = func() {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		for i, c := range fake.stored.Chunks {
+			c.FileId = fmt.Sprintf("7,%02x0123abcd", i+1)
+		}
+	}
+	timeout := metadataFlushTimeout
+	metadataFlushTimeout = 2 * time.Second
+	t.Cleanup(func() { metadataFlushTimeout = timeout })
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1: a resend would place the record twice", got)
+	}
+	if !fh.dirtyMetadata {
+		t.Fatal("the handle gave the record up")
+	}
+}
+
+// The base cannot be told to be in the file, as when a manifest of it cannot
+// be read: the record is kept, not given up.
+func TestAppendIsKeptWhileItsBaseCannotBeChecked(t *testing.T) {
+	wfs, fh, fake := newResendFlush(t)
+	fake.dropAppendReply = true
+	fake.afterAppend = func() {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		fake.stored.Chunks = []*filer_pb.FileChunk{{FileId: "9,01deadbeef", Size: fake.stored.Attributes.FileSize, IsChunkManifest: true}}
+	}
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	}
+	if !fh.dirtyMetadata {
+		t.Fatal("the handle gave the record up")
+	}
+}
