@@ -117,6 +117,13 @@ func (s *AdminServer) DeleteGroup(ctx context.Context, name string) error {
 	if len(g.PolicyNames) > 0 {
 		return fmt.Errorf("cannot delete group %s: group has %d attached policy(ies): %w", name, len(g.PolicyNames), credential.ErrGroupNotEmpty)
 	}
+	inline, err := s.credentialManager.ListGroupInlinePolicies(ctx, name)
+	if err != nil {
+		return fmt.Errorf("failed to list inline policies of group %s: %w", name, err)
+	}
+	if len(inline) > 0 {
+		return fmt.Errorf("cannot delete group %s: group has %d inline policy(ies): %w", name, len(inline), credential.ErrGroupNotEmpty)
+	}
 	if err := s.credentialManager.DeleteGroup(ctx, name); err != nil {
 		return fmt.Errorf("failed to delete group: %w", err)
 	}
