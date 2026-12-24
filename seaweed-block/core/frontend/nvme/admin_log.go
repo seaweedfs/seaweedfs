@@ -27,7 +27,7 @@ func (s *Session) handleGetLogPage(req *Request) error {
 	numd := uint64(cmd.D11&0xFFFF)<<16 | uint64(cmd.D10>>16)
 	length := (numd + 1) * 4
 	lpo := uint64(cmd.D12) | uint64(cmd.D13)<<32
-	if length > uint64(nvmeMinMemoryPageSize)<<mdtsForMaxH2CDataLength(s.maxH2CDataLength()) {
+	if length > uint64(s.maxH2CDataLength()) {
 		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
