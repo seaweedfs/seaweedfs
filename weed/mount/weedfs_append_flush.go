@@ -478,6 +478,11 @@ func (wfs *WFS) adoptAppendedEntry(fh *FileHandle, path util.FullPath, stored *f
 	fh.appendUnsettled = false
 
 	dir, _ := path.DirAndName()
+	if version.tsNs == 0 {
+		// Without the lookup's log position the apply has no version fence.
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
+		return
+	}
 	event := metadataUpdateEvent(dir, stored)
 	event.TsNs = version.tsNs
 	wfs.mapPbIdFromLocalToFiler(event.EventNotification.NewEntry)

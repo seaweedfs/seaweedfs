@@ -40,6 +40,7 @@ type appendFiler struct {
 	failLookups     atomic.Bool // lookups fail as a lost connection
 	hangLookups     atomic.Bool // lookups answer only when their caller gives up
 	failConfig      atomic.Bool // GetFilerConfiguration fails
+	noLogPosition   bool        // lookups answer without a log position, as an older filer
 	capabilities    []string
 	uncheckedReply  bool
 	lastAppend      *filer_pb.AppendToEntryRequest
@@ -85,6 +86,9 @@ func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.Lo
 	}
 	if entry == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	if s.noLogPosition {
+		return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
 	}
 	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry, LogTsNs: 5000}, nil
 }
@@ -1146,5 +1150,26 @@ func TestStatAfterAppendShowsStoredSize(t *testing.T) {
 	k.apply(appendEvent(fake, 4900))
 	if got := k.getAttr().Size; got != want {
 		t.Fatalf("size after the append's event = %d, want %d", got, want)
+	}
+}
+
+// A lookup without a log position gives the adopted entry no version fence:
+// the directory's cache is invalidated instead of overwritten.
+func TestAppendLookupWithoutLogPositionInvalidatesCache(t *testing.T) {
+	k := newKernelAttrTest(t)
+	fake := attachAppendFiler(t, k.wfs)
+	fake.noLogPosition = true
+	if err := k.wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", appendBaseEntry()), 4000); err != nil {
+		t.Fatalf("store entry: %v", err)
+	}
+	fh, _, _, _ := k.wfs.fhMap.AcquireFileHandle(k.wfs, k.inode, appendBaseEntry(), 4000, 0, true)
+	defer k.wfs.ReleaseHandle(fh.fh)
+	fh.setAuthoritativeBase(appendBaseEntry())
+	writeOwnRecord(t, fh)
+	if got := flushAppendHandle(k.wfs, fh); got != fuse.OK {
+		t.Fatalf("flush = %v, want OK", got)
+	}
+	if k.wfs.inodeToPath.IsChildrenCached(util.FullPath("/dir")) {
+		t.Fatalf("/dir still cached after an append adopted without a log position")
 	}
 }
