@@ -3,6 +3,7 @@ package shell
 import (
 	"cmp"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -774,6 +775,13 @@ func (c *commandVolumeBalance) failBalanceMove(move volumeBalanceMove, volumeRep
 
 	rollbackBalanceMove(move, volumeReplicas)
 	c.movedCount--
+	if errors.Is(err, volume_move.ErrSourceGone) {
+		// Deleted since the topology was read, such as with its collection:
+		// there is nothing left to move, and the other volumes still are.
+		fmt.Fprintf(os.Stdout, "  skipping volume %d: it is no longer on %s\n", move.volume.Id, move.source.info.Id)
+		forgetVolume(move.source, move.volume)
+		return nil
+	}
 	if strings.Contains(err.Error(), util.ErrVolumeNoSpaceLeft) {
 		failedTargets[move.target.info.Id] = struct{}{}
 		return nil
@@ -805,6 +813,17 @@ func rollbackBalanceMove(move volumeBalanceMove, volumeReplicas map[uint32][]*Vo
 			addDiskFreeBytes(sourceDisk, -int64(move.volume.Size))
 		}
 		return
+	}
+}
+
+// forgetVolume takes a volume that node no longer has out of the plan, so that
+// it is not picked again and does not count as data of the node.
+func forgetVolume(node *Node, v *master_pb.VolumeInformationMessage) {
+	delete(node.selectedVolumes, v.Id)
+	if diskInfo, found := node.info.DiskInfos[v.DiskType]; found {
+		removeVolumeInfo(diskInfo, v.Id)
+		addVolumeCount(diskInfo, -1)
+		addDiskFreeBytes(diskInfo, int64(v.Size))
 	}
 }
 

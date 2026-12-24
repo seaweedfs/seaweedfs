@@ -24,6 +24,9 @@ type fakeCluster struct {
 
 	// errs fails an RPC, keyed "<server> <method>".
 	errs map[string]error
+	// onCall runs as an RPC arrives, keyed the same, before it is answered. It
+	// may change the answers, e.g. to delete the volume in the middle of a move.
+	onCall map[string]func()
 	// readonly is each server's VolumeStatus.IsReadOnly answer.
 	readonly map[string]bool
 	// status is each server's ReadVolumeFileStatus answer.
@@ -64,6 +67,7 @@ type fakeCluster struct {
 func newFakeCluster() *fakeCluster {
 	return &fakeCluster{
 		errs:              make(map[string]error),
+		onCall:            make(map[string]func()),
 		readonly:          make(map[string]bool),
 		status:            make(map[string]*volume_server_pb.ReadVolumeFileStatusResponse),
 		statusFailures:    make(map[string]int),
@@ -87,7 +91,20 @@ func (c *fakeCluster) record(addr, method string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.calls = append(c.calls, addr+" "+method)
+	if fn := c.onCall[addr+" "+method]; fn != nil {
+		fn()
+	}
 	return c.errs[addr+" "+method]
+}
+
+// dropVolume makes server answer every RPC of a move as one that does not have
+// the volume.
+func (c *fakeCluster) dropVolume(server pb.ServerAddress) {
+	delete(c.status, string(server))
+	delete(c.index, string(server))
+	for _, method := range []string{"VolumeStatus", "VolumeMarkReadonly", "VolumeMarkWritable", "VolumeTailReceiver", "VolumeDelete"} {
+		c.errs[string(server)+" "+method] = status.Error(codes.Unknown, "not found volume id 7")
+	}
 }
 
 func (c *fakeCluster) callList() []string {
