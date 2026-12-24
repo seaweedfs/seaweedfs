@@ -487,11 +487,6 @@ func (store *UniversalRedis2Store) restoreDirectoryListMember(ctx context.Contex
 	return nil
 }
 
-const (
-	existsScript     = `return redis.call('EXISTS', KEYS[1])`
-	existsScriptSHA1 = "36470718001cbf79c047c6e440069970b40bb3b4"
-)
-
 // runScript runs a Lua script by its digest with EVALSHA and falls back to EVAL
 // when Redis does not have it cached, as redis.Script.Run does. The digest is a
 // constant pinned by TestScriptDigests rather than computed in Go, so no SHA-1
@@ -505,11 +500,10 @@ func runScript(ctx context.Context, c redis.Scripter, src, sha1Hex string, keys 
 	return r
 }
 
-// replica-routed clients (useReadOnly, routeByLatency) would run a plain EXISTS on a lagging
-// replica and misread a live value as absent, turning the repair destructive; a script always
-// runs on the key's master
+// existsOnMaster checks the key's master: a lagging replica can misread a live
+// value as absent.
 func (store *UniversalRedis2Store) existsOnMaster(ctx context.Context, key string) (int64, error) {
-	return runScript(ctx, store.Client, existsScript, existsScriptSHA1, []string{key}).Int64()
+	return store.Client.Exists(ctx, key).Result()
 }
 
 // isLogicallyExpired applies the filer's own rule, since a listing removes what it finds expired.

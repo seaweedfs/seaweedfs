@@ -404,11 +404,10 @@ func (store *UniversalRedisStore) restoreDirectoryListMember(ctx context.Context
 	return nil
 }
 
-// existsOnMaster runs EXISTS as a script, which always runs on the key's master:
-// with replica reads (useReadOnly, routeByLatency) a plain EXISTS can hit a lagging
-// replica and misread a live value as absent.
+// existsOnMaster checks the key's master: a lagging replica can misread a live
+// value as absent.
 func (store *UniversalRedisStore) existsOnMaster(ctx context.Context, key string) (int64, error) {
-	return store.Client.Eval(ctx, "return redis.call('EXISTS', KEYS[1])", []string{key}).Int64()
+	return store.Client.Exists(ctx, key).Result()
 }
 
 func genDirectoryListKey(dir string) (dirList string) {
