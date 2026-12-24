@@ -2,6 +2,7 @@ package page_writer
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -186,4 +187,32 @@ func TestIsComplete_AdjacentIntervals(t *testing.T) {
 			assert.Equal(t, tc.expected, list.IsComplete(chunkSize), "IsComplete mismatch")
 		})
 	}
+}
+
+// Small appends fill a chunk with one interval each. A write must not walk them
+// all, or a log of short lines takes time with the square of its length.
+func TestManySmallWritesInOrder(t *testing.T) {
+	const chunkSize, writes = 2 << 20, 200_000
+	list := newChunkWrittenIntervalList()
+	start := time.Now()
+	for i := range int64(writes) {
+		list.MarkWritten(i*10, i*10+10, i)
+		if complete := list.IsComplete(chunkSize); complete != (i*10+10 >= chunkSize) {
+			t.Fatalf("complete %v after %d bytes", complete, i*10+10)
+		}
+		if i*10+10 >= chunkSize {
+			t.Fatal("the chunk is too small for this test")
+		}
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("%d writes took %v", writes, took)
+	}
+	assert.Equal(t, writes, list.size())
+	assert.True(t, list.IsContiguouslyWritten())
+	assert.Equal(t, int64(writes*10), list.WrittenSize())
+
+	// One in the middle still replaces what it covers.
+	list.MarkWritten(15, 35, writes)
+	assert.Equal(t, writes, list.size())
+	assert.True(t, list.IsContiguouslyWritten())
 }
