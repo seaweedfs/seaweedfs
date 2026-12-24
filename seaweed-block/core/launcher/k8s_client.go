@@ -17,10 +17,11 @@ import (
 	"time"
 )
 
-const (
-	defaultServiceAccountRoot = "/var/run/secrets/kubernetes.io/serviceaccount"
-	defaultFieldManager       = "sw-block-launcher"
-)
+const defaultFieldManager = "sw-block-launcher"
+
+// defaultServiceAccountRoot is where a pod finds its token and CA file. A
+// variable so that a test can point it at a directory of its own.
+var defaultServiceAccountRoot = "/var/run/secrets/kubernetes.io/serviceaccount"
 
 type KubernetesDeploymentClientConfig struct {
 	BaseURL      string
