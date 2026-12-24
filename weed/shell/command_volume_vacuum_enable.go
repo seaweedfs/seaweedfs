@@ -31,6 +31,9 @@ func (c *commandEnableVacuum) HasTag(CommandTag) bool {
 }
 
 func (c *commandEnableVacuum) Do(args []string, commandEnv *CommandEnv, writer io.Writer) (err error) {
+	if handleHelpRequest(c, args, writer) {
+		return nil
+	}
 
 	if err = commandEnv.confirmIsLocked(args); err != nil {
 		return

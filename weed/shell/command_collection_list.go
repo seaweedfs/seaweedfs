@@ -48,6 +48,9 @@ func (c *CollectionInfo) LogicalSize() float64 {
 }
 
 func (c *commandCollectionList) Do(args []string, commandEnv *CommandEnv, writer io.Writer) (err error) {
+	if handleHelpRequest(c, args, writer) {
+		return nil
+	}
 
 	collections, err := ListCollectionNames(commandEnv, true, true)
 

@@ -31,6 +31,9 @@ func (c *commandMqBalanceTopics) HasTag(CommandTag) bool {
 }
 
 func (c *commandMqBalanceTopics) Do(args []string, commandEnv *CommandEnv, writer io.Writer) error {
+	if handleHelpRequest(c, args, writer) {
+		return nil
+	}
 
 	// find the broker balancer
 	brokerBalancer, err := findBrokerBalancer(commandEnv)

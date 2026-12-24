@@ -37,6 +37,10 @@ func (c *commandVolumeCheckDuplicateIds) HasTag(CommandTag) bool {
 }
 
 func (c *commandVolumeCheckDuplicateIds) Do(args []string, commandEnv *CommandEnv, writer io.Writer) (err error) {
+	if handleHelpRequest(c, args, writer) {
+		return nil
+	}
+
 	topoInfo, _, err := collectTopologyInfo(commandEnv, 0)
 	if err != nil {
 		return err

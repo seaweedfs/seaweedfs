@@ -30,7 +30,11 @@ func (c *commandSleep) HasTag(CommandTag) bool {
 	return false
 }
 
-func (c *commandSleep) Do(args []string, _ *CommandEnv, _ io.Writer) error {
+func (c *commandSleep) Do(args []string, _ *CommandEnv, writer io.Writer) error {
+	if handleHelpRequest(c, args, writer) {
+		return nil
+	}
+
 	if len(args) == 0 {
 		return fmt.Errorf("sleep requires a seconds argument")
 	}
