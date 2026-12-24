@@ -116,8 +116,10 @@ func (store *UniversalRedis3Store) doInsertEntry(ctx context.Context, entry *fil
 		return err
 	}
 
-	store.recent.note(store.getKey(string(entry.FullPath)))
-	if err = store.Client.Set(ctx, store.getKey(string(entry.FullPath)), value, time.Duration(entry.TtlSec)*time.Second).Err(); err != nil {
+	key := store.getKey(string(entry.FullPath))
+	store.recent.note(key)
+	defer store.recent.note(key)
+	if err = store.Client.Set(ctx, key, value, time.Duration(entry.TtlSec)*time.Second).Err(); err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
 	}
 	return nil
@@ -133,6 +135,7 @@ func (store *UniversalRedis3Store) UpdateEntry(ctx context.Context, entry *filer
 	ttl := time.Duration(max(entry.TtlSec, 0)) * time.Second
 	key := store.getKey(string(entry.FullPath))
 	store.recent.note(key)
+	defer store.recent.note(key)
 	updated, err := store.Client.SetXX(ctx, key, value, ttl).Result()
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
@@ -195,8 +198,10 @@ func (store *UniversalRedis3Store) DeleteEntry(ctx context.Context, fullpath uti
 	// children it describes. Dropping it here would also discard an entry that
 	// arrived after the caller judged this directory empty, and nothing else
 	// records that the entry is there.
-	store.recent.note(store.getKey(string(fullpath)))
-	_, err = store.Client.Del(ctx, store.getKey(string(fullpath))).Result()
+	key := store.getKey(string(fullpath))
+	store.recent.note(key)
+	_, err = store.Client.Del(ctx, key).Result()
+	store.recent.note(key)
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
@@ -224,8 +229,10 @@ func (store *UniversalRedis3Store) DeleteFolderChildren(ctx context.Context, ful
 	dirListKey := store.getKey(genDirectoryListKey(string(fullpath)))
 	if err = removeChildren(ctx, store, dirListKey, func(name string) error {
 		path := util.NewFullPath(string(fullpath), name)
-		store.recent.note(store.getKey(string(path)))
-		_, err = store.Client.Del(ctx, store.getKey(string(path))).Result()
+		key := store.getKey(string(path))
+		store.recent.note(key)
+		_, err = store.Client.Del(ctx, key).Result()
+		store.recent.note(key)
 		if err != nil {
 			return fmt.Errorf("DeleteFolderChildren %s in parent dir: %v", fullpath, err)
 		}
@@ -396,6 +403,7 @@ func (store *UniversalRedis3Store) deleteExpiredEntry(ctx context.Context, path 
 		return false
 	}
 	store.recent.note(valueKey)
+	defer store.recent.note(valueKey)
 	deleted, err := store.Client.Eval(ctx, deleteIfUnchangedScript, []string{valueKey}, data).Int()
 	return err == nil && deleted != 0
 }
