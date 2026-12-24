@@ -13779,79 +13779,123 @@ Content-Type: application/octet-stream\r\n\r\n"
     }
 
     /// A handler dropped after it handed its body to the write keeps the
-    /// upload's place in the intake until the write is done.
-    #[tokio::test]
+    /// upload's place in the intake until the write is done, inline and
+    /// through the write queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_dropped_upload_keeps_its_intake_place_until_written() {
         use crate::server::upload_intake::UPLOAD_INTAKE_MIN_WINDOW;
+        use crate::server::write_queue::{SyncBatchOption, WriteQueue};
+        use crate::storage::volume::needle_write_hook;
         use std::future::Future;
+        use std::sync::Barrier;
         use std::task::{Context, Waker};
         use std::time::Duration;
 
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state = volume_test_state(&tmp);
-        let vol = state
-            .store
-            .read()
-            .unwrap()
-            .find_volume(VolumeId(1))
-            .unwrap()
-            .1;
-        let needle = |data: &[u8]| {
-            let mut n = Needle {
-                id: NeedleId(0x6e7a_0d10),
-                cookie: Cookie(TEST_COOKIE),
-                data: data.to_vec(),
-                data_size: data.len() as u32,
-                ..Needle::default()
+        for (fsync, id) in [(false, 0x6e7a_0d10u64), (true, 0x6e7a_0d11)] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = volume_test_state(&tmp);
+            assert!(
+                state
+                    .write_queue
+                    .set(WriteQueue::new(
+                        state.clone(),
+                        128,
+                        SyncBatchOption::default()
+                    ))
+                    .is_ok()
+            );
+            let vol = state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1;
+            let needle = |data: &[u8]| {
+                let mut n = Needle {
+                    id: NeedleId(id),
+                    cookie: Cookie(TEST_COOKIE),
+                    data: data.to_vec(),
+                    data_size: data.len() as u32,
+                    ..Needle::default()
+                };
+                n.checksum = CRC::new(&n.data);
+                n
             };
-            n.checksum = CRC::new(&n.data);
-            n
-        };
-        let earlier = vol.track_pending_write(&needle(b"earlier"));
-        let upload = needle(b"the upload");
-        let incoming = vol.track_incoming_write(&upload);
-        let charge = Arc::new(UploadCharge {
-            state: state.clone(),
-            bytes: 0,
-            intake: Default::default(),
-        });
-        let ticket = state.upload_intakes.enter(VolumeId(1), |_| true).await;
-        ticket.body_read();
-        let _ = charge.intake.set(ticket);
-        let mut others = Vec::new();
-        for _ in 1..UPLOAD_INTAKE_MIN_WINDOW {
-            others.push(state.upload_intakes.enter(VolumeId(1), |_| true).await);
-        }
-        let mut write = Box::pin(write_upload_needle(
-            &state,
-            VolumeId(1),
-            upload,
-            false,
-            Some(incoming),
-            charge,
-        ));
-        assert!(
-            write
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        drop(write);
+            let in_append = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let _hook = needle_write_hook::register(NeedleId(id), {
+                let in_append = in_append.clone();
+                let release = release.clone();
+                move |_| {
+                    in_append.wait();
+                    release.wait();
+                }
+            });
+            let earlier = vol.track_pending_write(&needle(b"earlier"));
+            let upload = needle(b"the upload");
+            let incoming = vol.track_incoming_write(&upload);
+            let charge = Arc::new(UploadCharge {
+                state: state.clone(),
+                bytes: 0,
+                intake: Default::default(),
+            });
+            let ticket = state.upload_intakes.enter(VolumeId(1), |_| true).await;
+            ticket.body_read();
+            let _ = charge.intake.set(ticket);
+            let mut others = Vec::new();
+            for _ in 1..UPLOAD_INTAKE_MIN_WINDOW {
+                others.push(state.upload_intakes.enter(VolumeId(1), |_| true).await);
+            }
+            let mut write = Box::pin(write_upload_needle(
+                &state,
+                VolumeId(1),
+                upload,
+                fsync,
+                Some(incoming),
+                charge,
+            ));
+            assert!(
+                write
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(write);
 
-        let waiting = state.clone();
-        let next =
-            tokio::spawn(async move { waiting.upload_intakes.enter(VolumeId(1), |_| true).await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(state.upload_intakes.waiters(VolumeId(1)), 1);
-        assert!(!next.is_finished());
-        drop(earlier);
-        drop(
-            tokio::time::timeout(Duration::from_secs(10), next)
+            let waiting = state.clone();
+            let next =
+                tokio::spawn(
+                    async move { waiting.upload_intakes.enter(VolumeId(1), |_| true).await },
+                );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(state.upload_intakes.waiters(VolumeId(1)), 1);
+            drop(earlier);
+            let barrier = in_append.clone();
+            tokio::task::spawn_blocking(move || barrier.wait())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let let_in_during_write = next.is_finished();
+            let barrier = release.clone();
+            tokio::task::spawn_blocking(move || barrier.wait())
+                .await
+                .unwrap();
+            assert!(
+                !let_in_during_write,
+                "fsync={fsync}: let in during the write"
+            );
+            let next = tokio::time::timeout(Duration::from_secs(10), next)
                 .await
                 .unwrap()
-                .unwrap(),
-        );
-        drop(others);
+                .unwrap();
+            assert_eq!(
+                state.upload_intakes.admitted(VolumeId(1)),
+                UPLOAD_INTAKE_MIN_WINDOW,
+                "fsync={fsync}: the write kept its place after it was done"
+            );
+            drop((next, others));
+        }
     }
 
     /// An upload enters the volume when it is handed to its write, not when
