@@ -874,11 +874,12 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 // evaluateConditionBlock evaluates a single condition block
 func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[string]interface{}, evalCtx *EvaluationContext) bool {
 	// Parse set operators (prefixes)
+	forAnyValue := strings.HasPrefix(conditionType, "ForAnyValue:")
 	forAllValues := false
 	if strings.HasPrefix(conditionType, "ForAllValues:") {
 		forAllValues = true
 		conditionType = strings.TrimPrefix(conditionType, "ForAllValues:")
-	} else if strings.HasPrefix(conditionType, "ForAnyValue:") {
+	} else if forAnyValue {
 		conditionType = strings.TrimPrefix(conditionType, "ForAnyValue:")
 		// ForAnyValue is the default behavior (Any context value matches Any condition value),
 		// so we just strip the prefix
@@ -895,7 +896,14 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 	case "ArnEquals", "ArnLike":
 		return e.EvaluateStringCondition(block, evalCtx, true, true, forAllValues)
 	case "ArnNotEquals", "ArnNotLike":
-		return e.EvaluateStringCondition(block, evalCtx, false, true, forAllValues)
+		// No value may match. ForAnyValue asks for one that does not instead,
+		// which a key without a value cannot give.
+		for key := range block {
+			if _, exists := evalCtx.contextValue(key); forAnyValue && !exists {
+				return false
+			}
+		}
+		return e.EvaluateStringCondition(block, evalCtx, false, true, !forAnyValue)
 
 	// String conditions
 	case "StringEquals":
