@@ -96,12 +96,26 @@ func TestParsePostPolicyFormRejectsIncompletePolicies(t *testing.T) {
 		"no conditions":         `{"expiration":"` + expiration + `"}`,
 		"EXPIRATION":            `{"EXPIRATION":"` + expiration + `","conditions":[{"bucket":"b"}]}`,
 		"CONDITIONS":            `{"expiration":"` + expiration + `","CONDITIONS":[{"bucket":"b"}]}`,
+		"null conditions":       `{"expiration":"` + expiration + `","conditions":null}`,
 		"empty condition":       `{"expiration":"` + expiration + `","conditions":[{}]}`,
 		"expiration not a date": `{"expiration":"tomorrow","conditions":[{"bucket":"b"}]}`,
 	} {
 		if _, err := ParsePostPolicyForm(raw); err == nil {
 			t.Errorf("%s: parsed %s", name, raw)
 		}
+	}
+}
+
+// Only the exact names count: a second element that differs in case does not
+// replace what the policy says.
+func TestParsePostPolicyFormTakesElementsByTheirExactNames(t *testing.T) {
+	expiration := time.Now().UTC().Add(24 * time.Hour).Format(iso8601TimeFormat)
+	ppf, err := ParsePostPolicyForm(`{"expiration":"` + expiration + `","conditions":[{"bucket":"b"}],"CONDITIONS":null,"Expiration":"2999-01-01T00:00:00Z"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ppf.Conditions.Policies) != 1 || ppf.Expiration.Year() == 2999 {
+		t.Errorf("parsed %+v", ppf)
 	}
 }
 

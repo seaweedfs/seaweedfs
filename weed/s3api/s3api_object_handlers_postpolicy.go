@@ -459,8 +459,12 @@ func extractPostPolicyFormValues(form *multipart.Form) (filePart io.ReadCloser, 
 	// an ugly way of handling this situation. Refer here
 	// https://golang.org/src/mime/multipart/formdata.go#L61
 	if len(fileHeaders) == 0 {
+		values, sent := formValues["File"]
+		if !sent {
+			return nil, "", "", 0, formValues, nil
+		}
 		var b = &bytes.Buffer{}
-		for _, v := range formValues["File"] {
+		for _, v := range values {
 			b.WriteString(v)
 		}
 		fileSize = int64(b.Len())

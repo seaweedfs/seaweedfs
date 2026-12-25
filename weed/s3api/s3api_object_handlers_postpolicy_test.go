@@ -298,6 +298,21 @@ func TestExtractPostPolicyFormValuesWithFilenames(t *testing.T) {
 		assert.Equal(t, "a/b.txt", formValues.Get("Key"))
 		assert.Equal(t, "payload", content(t, filePart))
 	})
+	t.Run("empty file without a filename", func(t *testing.T) {
+		filePart, _, _, err := extract(t, func(w *multipart.Writer) {
+			withFilename(w, "key", "a/b.txt")
+			require.NoError(t, w.WriteField("file", ""))
+		})
+		require.NoError(t, err)
+		assert.Empty(t, content(t, filePart))
+	})
+	t.Run("no file", func(t *testing.T) {
+		filePart, _, _, err := extract(t, func(w *multipart.Writer) {
+			withFilename(w, "key", "a/b.txt")
+		})
+		require.NoError(t, err)
+		assert.Nil(t, filePart)
+	})
 	t.Run("field too large", func(t *testing.T) {
 		_, _, _, err := extract(t, func(w *multipart.Writer) {
 			withFilename(w, "x-amz-meta-big", strings.Repeat("a", 1024*1024+1))

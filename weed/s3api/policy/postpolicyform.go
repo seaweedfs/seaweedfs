@@ -116,36 +116,34 @@ type PostPolicyForm struct {
 func ParsePostPolicyForm(policy string) (ppf PostPolicyForm, e error) {
 	// Convert po into interfaces and
 	// perform strict type conversion using reflection.
-	var rawPolicy struct {
-		Expiration string        `json:"expiration"`
-		Conditions []interface{} `json:"conditions"`
-	}
-
-	err := json.Unmarshal([]byte(policy), &rawPolicy)
+	// A policy's element names are case-sensitive, unlike a struct's fields.
+	var elements map[string]json.RawMessage
+	err := json.Unmarshal([]byte(policy), &elements)
 	if err != nil {
 		return ppf, err
 	}
-	// The match above ignores case; a policy's element names do not.
-	var elements map[string]json.RawMessage
-	if err = json.Unmarshal([]byte(policy), &elements); err != nil {
-		return ppf, err
+	var expiration string
+	if err = json.Unmarshal(elements["expiration"], &expiration); err != nil {
+		return ppf, fmt.Errorf("Invalid Policy: expiration: %w", err)
 	}
-	for _, name := range []string{"expiration", "conditions"} {
-		if _, found := elements[name]; !found {
-			return ppf, fmt.Errorf("Invalid Policy: Policy missing %s", name)
-		}
+	var conditions []interface{}
+	if err = json.Unmarshal(elements["conditions"], &conditions); err != nil {
+		return ppf, fmt.Errorf("Invalid Policy: conditions: %w", err)
+	}
+	if conditions == nil { // null
+		return ppf, fmt.Errorf("Invalid Policy: Policy missing conditions")
 	}
 
 	parsedPolicy := PostPolicyForm{}
 
 	// Parse expiry time.
-	parsedPolicy.Expiration, err = time.Parse(time.RFC3339Nano, rawPolicy.Expiration)
+	parsedPolicy.Expiration, err = time.Parse(time.RFC3339Nano, expiration)
 	if err != nil {
 		return ppf, err
 	}
 
 	// Parse conditions.
-	for _, val := range rawPolicy.Conditions {
+	for _, val := range conditions {
 		switch condt := val.(type) {
 		case map[string]interface{}: // Handle key:value map types.
 			if len(condt) == 0 {
