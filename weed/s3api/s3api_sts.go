@@ -465,6 +465,10 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	sessionIsAdmin := assumesSelf && identity.isAdmin()
 	modifyClaims := func(claims *sts.STSSessionClaims) {
 		claims.ExternalUserId = sessionUser
+		if assumesSelf {
+			// The caller's own, not those of a role that has the caller's name.
+			claims.Policies = h.iam.attachedPolicyNames(identity)
+		}
 		if !sessionIsAdmin {
 			return
 		}

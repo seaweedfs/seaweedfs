@@ -1704,6 +1704,11 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 			hasManagedSubject = true
 		}
 		if len(policies) == 0 {
+			// A session that a user assumed for itself has the user's name where
+			// its principal has the role's. It is not a session of that role.
+			if sessionInfo != nil && utils.ExtractRoleNameFromArn(sessionInfo.RoleArn) == "" {
+				return false, nil
+			}
 			// Extract role name from principal ARN
 			roleName := utils.ExtractRoleNameFromPrincipal(request.Principal)
 			if roleName == "" {
