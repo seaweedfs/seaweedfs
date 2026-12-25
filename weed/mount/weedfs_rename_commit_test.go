@@ -341,6 +341,21 @@ func TestLookupInADirectoryTheFilerHasMoved(t *testing.T) {
 	}
 }
 
+// Without a rename on the mount, a lookup of a missing name takes no lock.
+func TestRenamedMeanwhileWithoutARenameAllocatesNothing(t *testing.T) {
+	wfs, _, _, runInode, _ := newRenameCommitWFS(t)
+	ctx := context.Background()
+	allocs := testing.AllocsPerRun(100, func() {
+		dir := util.FullPath("/checkpoints/run")
+		if again, _ := wfs.renamedMeanwhile(ctx, runInode, &dir, "missing"); again {
+			t.Fatal("look again without a rename")
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("renamedMeanwhile allocates %v times without a rename, want 0", allocs)
+	}
+}
+
 // The times of a directory are saved in the background. That of one below a
 // directory the filer is moving waits: on a store with transactions one of the
 // two writes would fail. A rename waits for a save it finds in progress.

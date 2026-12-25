@@ -678,8 +678,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		}
 		// Prevent a writer from starting a new partial stage after the
 		// destination has been materialized and before its name is gone.
-		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "SSE rename", oldPath, newPath)
-		defer unlock()
+		defer wfs.lockDirRename(oldPath, newPath)()
 	} else if wfs.option.SSES3CSIWrite || (oldEntry != nil && oldEntry.IsDirectory) {
 		defer wfs.lockDirRename(oldPath, newPath)()
 	}
@@ -1050,8 +1049,12 @@ func (wfs *WFS) publishHeld(fh *FileHandle, metadataTimeout time.Duration) fuse.
 // if publishHandlesBelow finds its handle, so one in progress finishes first,
 // and one after it waits and makes its file under the directory's new name.
 func (wfs *WFS) lockDirRename(names ...util.FullPath) func() {
+	wfs.dirRenames.Add(1)
 	unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "dir Rename", names...)
-	return unlock
+	return func() {
+		unlock()
+		wfs.dirRenames.Add(-1)
+	}
 }
 
 // lockCSIWritePath takes the path and ancestor locks a rename takes, then the
@@ -1103,20 +1106,23 @@ func (wfs *WFS) lockCreateDir(dirInode uint64, name string) (util.FullPath, func
 
 // renamedMeanwhile is for a name that was not found in the directory dirInode,
 // at dir: the filer and the mount do not move what is in a directory at the same
-// moment. It waits for a rename in progress here, and only for a create of name
-// besides, sets dir to where the directory is then, and reports whether to look
-// for the name again.
+// moment. While this mount renames, it waits for a rename in progress here, and
+// only for a create of name besides. It sets dir to where the directory is then,
+// and reports whether to look for the name again.
 func (wfs *WFS) renamedMeanwhile(ctx context.Context, dirInode uint64, dir *util.FullPath, name string) (again bool, code fuse.Status) {
-	was, ended := *dir, make(chan bool, 1)
-	go func() {
-		unlock, waited := filer.LockEntryPaths(wfs.dirRenameTable(), "Lookup", "", was.Child(name))
-		unlock()
-		ended <- waited
-	}()
-	select {
-	case again = <-ended:
-	case <-ctx.Done():
-		return false, fuse.EINTR
+	was := *dir
+	if wfs.dirRenames.Load() > 0 {
+		ended := make(chan bool, 1)
+		go func() {
+			unlock, waited := filer.LockEntryPaths(wfs.dirRenameTable(), "Lookup", "", was.Child(name))
+			unlock()
+			ended <- waited
+		}()
+		select {
+		case again = <-ended:
+		case <-ctx.Done():
+			return false, fuse.EINTR
+		}
 	}
 	if now, status := wfs.inodeToPath.GetPath(dirInode); status == fuse.OK && now != was {
 		*dir, again = now, true

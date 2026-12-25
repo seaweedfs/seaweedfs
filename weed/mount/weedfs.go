@@ -268,6 +268,7 @@ type WFS struct {
 
 	dirRenameOnce  sync.Once
 	dirRenameLocks *util.LockTable[util.FullPath]
+	dirRenames     atomic.Int32 // renames holding names in dirRenameLocks
 
 	// openMtimeCache maps inode -> [mtime_ns, contentHash] from the last Open.
 	// Used to decide whether to set FOPEN_KEEP_CACHE on subsequent opens.
