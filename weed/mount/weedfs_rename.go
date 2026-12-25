@@ -855,7 +855,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			removed = proto.Clone(newEntry).(*filer_pb.Entry)
 			removed.HardLinkCounter = 0
 		}
-		wfs.refreshOtherNames(ctx, replacedInode, removed, 0, newPath, false)
+		// Read after the rename, the other names are not older than it.
+		_, movedTsNs, _ := wfs.metaCache.FindEntry(ctx, newPath)
+		wfs.refreshOtherNames(ctx, replacedInode, removed, movedTsNs, newPath, false)
 	}
 	wfs.inodeToPath.TouchDirectory(oldDir)
 	wfs.inodeToPath.TouchDirectory(newDir)

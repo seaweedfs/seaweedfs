@@ -31,27 +31,42 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// fencedFindEntry reads an entry with an exact log-position fence: the stamp
-// and the read share the path lock mutations hold across write and notify, so
-// every event at or below the fence is in the entry and none above it are.
+// fencedFindEntry reads an entry with the log position the read is complete
+// through: every event at or below it is in the entry. A filer stamps a write
+// before it commits, so the read can miss one that is stamped already: one of a
+// peer on the same store, or one made here to another name of a hard-linked file
+// or to a directory above, which the path lock does not keep out. The position
+// is what had been committed before the read, or the commit the entry shows: a
+// client applies the event of such a write instead of dropping it as read.
 // Any read whose result a client versions must go through here.
 func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) (entry *filer.Entry, logTsNs int64, err error) {
+	logTsNs = fs.committedThroughTsNs()
 	pathLock := fs.entryLockTable.AcquireLock("fencedFindEntry", path, util.SharedLock)
 	unlock := func() { fs.entryLockTable.ReleaseLock(path, pathLock) }
 	entry, err = fs.filer.FindEntry(filer.WithoutLookupWrites(ctx), path)
 	if errors.Is(err, filer.ErrLookupNeedsWrite) {
-		// A write under a shared lock could log its event between another
-		// reader's read and its fence; take the path to ourselves for it,
-		// and its ancestors as any write of an entry does.
+		// This lookup writes: it takes the path to itself, and its ancestors,
+		// as any write of an entry does.
 		unlock()
 		unlock, _ = fs.lockEntryWrite("fencedFindEntry", path)
 		entry, err = fs.filer.FindEntry(ctx, path)
 	}
-	// After the read: it may itself log an event (a remote import, an expiry
-	// delete) that the returned entry reflects.
-	logTsNs = fs.filer.LogFenceTsNs()
 	unlock()
+	if entry != nil {
+		logTsNs = max(logTsNs, entry.CommitTsNs)
+	}
 	return
+}
+
+// committedThroughTsNs is a log position the store has every write up to: of
+// this filer all but those in flight, whatever the wall clock says, and of the
+// others on the store what they have delivered.
+func (fs *FilerServer) committedThroughTsNs() int64 {
+	tsNs := fs.filer.LocalDeliveredThroughTsNs(fs.filer.LogFenceTsNs())
+	if ma := fs.filer.MetaAggregator; ma != nil {
+		tsNs = min(tsNs, resolveAggReadHoldTsNs(ma.RemoteLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon))
+	}
+	return tsNs
 }
 
 func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
