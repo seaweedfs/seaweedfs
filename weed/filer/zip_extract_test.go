@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"io"
@@ -162,5 +163,21 @@ func TestSpoolZipReaderRoundTrip(t *testing.T) {
 	data, _ := io.ReadAll(rc)
 	if string(data) != "hello" {
 		t.Fatalf("member content = %q", data)
+	}
+}
+
+func TestCheckTarLimitsMemberCount(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for i := 0; i <= ZipExtractMaxMembers; i++ {
+		if err := tw.WriteHeader(&tar.Header{Name: "f", Typeflag: tar.TypeReg, Format: tar.FormatUSTAR}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckTarLimits(&buf); err == nil || !strings.Contains(err.Error(), "members") {
+		t.Fatalf("CheckTarLimits = %v, want the member cap", err)
 	}
 }

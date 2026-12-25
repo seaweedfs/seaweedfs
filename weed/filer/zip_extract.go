@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"errors"
@@ -96,6 +97,33 @@ func CheckZipLimits(zr *zip.Reader) error {
 	return nil
 }
 
+// CheckTarLimits reads a tar archive to its end and enforces the caps of
+// CheckZipLimits, so a truncated or oversized one is refused before any member
+// is written.
+func CheckTarLimits(r io.Reader) error {
+	tr := tar.NewReader(r)
+	var total int64
+	for members := 1; ; members++ {
+		header, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if members > ZipExtractMaxMembers {
+			return fmt.Errorf("tar archive has more than %d members", ZipExtractMaxMembers)
+		}
+		if header.Size > ZipExtractMaxBytes-total {
+			return fmt.Errorf("tar archive uncompressed size exceeds %d bytes", ZipExtractMaxBytes)
+		}
+		total += header.Size
+	}
+	// A compressed stream reports truncation or corruption only at its end.
+	_, err := io.Copy(io.Discard, io.LimitReader(r, zipSpoolMemoryLimit))
+	return err
+}
+
 // SanitizeZipMemberName converts a zip member name into a relative filer path.
 // ok=false means the member must be skipped: absolute or escaping paths,
 // non-regular files such as symlinks and devices.
@@ -104,7 +132,13 @@ func SanitizeZipMemberName(f *zip.File) (name string, ok bool) {
 	if mode&(os.ModeSymlink|os.ModeDevice|os.ModeNamedPipe|os.ModeSocket) != 0 {
 		return "", false
 	}
-	name = strings.TrimSuffix(strings.ReplaceAll(f.Name, "\\", "/"), "/")
+	return SanitizeMemberName(f.Name)
+}
+
+// SanitizeMemberName applies the path rules of SanitizeZipMemberName to the
+// name of an archive member.
+func SanitizeMemberName(member string) (name string, ok bool) {
+	name = strings.TrimSuffix(strings.ReplaceAll(member, "\\", "/"), "/")
 	if name == "" || strings.HasPrefix(name, "/") {
 		return "", false
 	}
