@@ -29,6 +29,8 @@ const MaxBucketLifecycleRuleIDLength = 255
 // but we use 256 to allow for more complex identity formats (e.g., email addresses).
 const MaxOwnerNameLength = 256
 
+var errBucketExists = errors.New("already exists")
+
 // S3 Bucket management data structures for templates
 type S3BucketsData struct {
 	Username     string     `json:"username"`
@@ -87,7 +89,7 @@ func (s *AdminServer) ShowBucketDetails(w http.ResponseWriter, r *http.Request) 
 
 	details, err := s.GetBucketDetails(bucketName)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to get bucket details: "+err.Error())
+		writeJSONError(w, bucketLifecycleErrorStatus(err), "Failed to get bucket details: "+err.Error())
 		return
 	}
 
@@ -104,7 +106,7 @@ func (s *AdminServer) ShowBucketLifecycle(w http.ResponseWriter, r *http.Request
 
 	lifecycle, err := s.GetBucketLifecycle(bucketName)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to get bucket lifecycle: "+err.Error())
+		writeJSONError(w, bucketLifecycleErrorStatus(err), "Failed to get bucket lifecycle: "+err.Error())
 		return
 	}
 
@@ -418,6 +420,10 @@ func (s *AdminServer) CreateBucket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = s.CreateS3BucketWithObjectLock(req.Name, quotaBytes, req.QuotaEnabled, req.VersioningEnabled, req.ObjectLockEnabled, req.ObjectLockMode, req.SetDefaultRetention, req.ObjectLockDuration, owner)
+	if errors.Is(err, errBucketExists) {
+		writeJSONError(w, http.StatusConflict, "Failed to create bucket: "+err.Error())
+		return
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "Failed to create bucket: "+err.Error())
 		return
@@ -471,7 +477,7 @@ func (s *AdminServer) UpdateBucketQuota(w http.ResponseWriter, r *http.Request) 
 
 	err = s.SetBucketQuota(bucketName, quotaBytes, req.QuotaEnabled)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to update bucket quota: "+err.Error())
+		writeJSONError(w, bucketLifecycleErrorStatus(err), "Failed to update bucket quota: "+err.Error())
 		return
 	}
 
@@ -494,7 +500,7 @@ func (s *AdminServer) DeleteBucket(w http.ResponseWriter, r *http.Request) {
 
 	err := s.DeleteS3Bucket(bucketName)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to delete bucket: "+err.Error())
+		writeJSONError(w, bucketLifecycleErrorStatus(err), "Failed to delete bucket: "+err.Error())
 		return
 	}
 
@@ -536,7 +542,7 @@ func (s *AdminServer) UpdateBucketOwner(w http.ResponseWriter, r *http.Request) 
 
 	err := s.SetBucketOwner(bucketName, owner)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to update bucket owner: "+err.Error())
+		writeJSONError(w, bucketLifecycleErrorStatus(err), "Failed to update bucket owner: "+err.Error())
 		return
 	}
 
@@ -551,10 +557,13 @@ func (s *AdminServer) UpdateBucketOwner(w http.ResponseWriter, r *http.Request) 
 func (s *AdminServer) SetBucketOwner(bucketName string, owner string) error {
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		// Get the current bucket entry
-		lookupResp, err := client.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{
+		lookupResp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: "/buckets",
 			Name:      bucketName,
 		})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return fmt.Errorf("%w: %s", ErrBucketNotFound, bucketName)
+		}
 		if err != nil {
 			return fmt.Errorf("lookup bucket %s: %w", bucketName, err)
 		}
@@ -642,12 +651,15 @@ func normalizeQuotaUnit(unit string) (string, error) {
 func (s *AdminServer) SetBucketQuota(bucketName string, quotaBytes int64, quotaEnabled bool) error {
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		// Get the current bucket entry
-		lookupResp, err := client.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{
+		lookupResp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: "/buckets",
 			Name:      bucketName,
 		})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return fmt.Errorf("%w: %s", ErrBucketNotFound, bucketName)
+		}
 		if err != nil {
-			return fmt.Errorf("bucket not found: %w", err)
+			return fmt.Errorf("look up bucket %s: %w", bucketName, err)
 		}
 
 		bucketEntry := lookupResp.Entry
@@ -721,7 +733,7 @@ func (s *AdminServer) CreateS3BucketWithObjectLock(bucketName string, quotaBytes
 			Name:      bucketName,
 		})
 		if err == nil {
-			return fmt.Errorf("bucket %s already exists", bucketName)
+			return fmt.Errorf("bucket %s %w", bucketName, errBucketExists)
 		}
 
 		// Determine quota value (negative if disabled)
