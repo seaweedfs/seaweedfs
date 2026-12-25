@@ -2,13 +2,16 @@ package shell
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -63,6 +66,16 @@ func (c *commandS3IAMImport) Do(args []string, commandEnv *CommandEnv, writer io
 	config := &iam_pb.S3ApiConfiguration{}
 	if err := filer.ParseS3ConfigurationFromBytes(data, config); err != nil {
 		return fmt.Errorf("parse configuration: %w", err)
+	}
+
+	for _, policy := range config.Policies {
+		if err := credential.ValidatePolicyName(policy.Name); err != nil {
+			return err
+		}
+		var document policy_engine.PolicyDocument
+		if err := json.Unmarshal([]byte(policy.Content), &document); err != nil {
+			return fmt.Errorf("policy %s: %w", policy.Name, err)
+		}
 	}
 
 	// PutConfiguration leaves the policies out. They go first, so that no user
