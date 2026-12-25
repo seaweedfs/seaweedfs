@@ -2685,19 +2685,22 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 		w.Header()[s3_constants.AmzMetaSymlinkTarget] = []string{urlPathEscape(entry.Attributes.GetSymlinkTarget())}
 	}
 
-	// Set checksum header if stored in metadata, but only when:
-	// 1. The request contains "x-amz-checksum-mode: ENABLED" (per AWS S3 spec)
-	// 2. The response covers the full object (no Range header, no partNumber)
-	//    The stored checksum covers the full object; returning it for partial
-	//    responses causes SDK checksum validation failures.
-	if r != nil && strings.EqualFold(lookupHeaderOrQuery(r, parseRequestQuery(r), s3_constants.AmzChecksumMode), "ENABLED") && r.Header.Get("Range") == "" && requestedPartNumber(r) == 0 {
-		if entry.Extended != nil {
-			if algoName, ok := entry.Extended[s3_constants.ExtChecksumAlgorithm]; ok {
-				if checksumVal, ok := entry.Extended[s3_constants.ExtChecksumValue]; ok {
-					w.Header().Set(string(algoName), string(checksumVal))
-					if checksumType, ok := entry.Extended[s3_constants.ExtChecksumType]; ok && len(checksumType) > 0 {
-						w.Header().Set(s3_constants.AmzChecksumType, string(checksumType))
-					}
+	// Set checksum header if stored in metadata, when the request contains
+	// "x-amz-checksum-mode: ENABLED" (per AWS S3 spec). The header covers the
+	// bytes of the response: the object's checksum for the full object, the
+	// part's for a partNumber request, none for a Range, or SDK checksum
+	// validation fails.
+	if r != nil && strings.EqualFold(lookupHeaderOrQuery(r, parseRequestQuery(r), s3_constants.AmzChecksumMode), "ENABLED") && entry.Extended != nil {
+		if algoName, ok := entry.Extended[s3_constants.ExtChecksumAlgorithm]; ok {
+			if partNumber := requestedPartNumber(r); partNumber > 0 {
+				// a part GET carries the Range it was turned into
+				if _, part, _ := s3a.getMultipartInfo(entry, partNumber); part != nil && part.Checksum != "" {
+					w.Header().Set(string(algoName), part.Checksum)
+				}
+			} else if checksumVal, ok := entry.Extended[s3_constants.ExtChecksumValue]; ok && r.Header.Get("Range") == "" {
+				w.Header().Set(string(algoName), string(checksumVal))
+				if checksumType, ok := entry.Extended[s3_constants.ExtChecksumType]; ok && len(checksumType) > 0 {
+					w.Header().Set(s3_constants.AmzChecksumType, string(checksumType))
 				}
 			}
 		}
@@ -3604,8 +3607,9 @@ type PartBoundaryInfo struct {
 	ETag       string `json:"etag"`
 	// Byte offsets of the part; zero EndOffset means a legacy record carrying
 	// chunk indexes only.
-	StartOffset int64 `json:"startOffset,omitempty"`
-	EndOffset   int64 `json:"endOffset,omitempty"` // exclusive
+	StartOffset int64  `json:"startOffset,omitempty"`
+	EndOffset   int64  `json:"endOffset,omitempty"` // exclusive
+	Checksum    string `json:"checksum,omitempty"`
 }
 
 // partRange returns the inclusive byte range of a part, preferring byte

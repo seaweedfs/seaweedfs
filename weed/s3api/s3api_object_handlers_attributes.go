@@ -47,6 +47,7 @@ type ObjectAttributesParts struct {
 type ObjectAttributesPart struct {
 	PartNumber int   `xml:"PartNumber"`
 	Size       int64 `xml:"Size"`
+	ChecksumResult
 }
 
 // parseObjectAttributes parses the X-Amz-Object-Attributes header.
@@ -362,10 +363,12 @@ func (s3a *S3ApiServer) buildObjectAttributesParts(entry *filer_pb.Entry, maxPar
 		}
 
 		parts.NextPartNumberMarker = b.PartNumber
-		parts.Parts = append(parts.Parts, &ObjectAttributesPart{
+		part := &ObjectAttributesPart{
 			PartNumber: b.PartNumber,
 			Size:       partSize,
-		})
+		}
+		part.SetChecksum(string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), b.Checksum)
+		parts.Parts = append(parts.Parts, part)
 	}
 
 	return parts
