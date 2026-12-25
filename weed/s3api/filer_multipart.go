@@ -246,6 +246,8 @@ type multipartPartBoundary struct {
 	// the chunk list is folded into manifest chunks.
 	StartOffset int64 `json:"startOffset,omitempty"`
 	EndOffset   int64 `json:"endOffset,omitempty"` // exclusive
+	// The part's checksum, in the object's checksum algorithm.
+	Checksum string `json:"checksum,omitempty"`
 }
 
 type multipartSSES3Info struct {
@@ -783,6 +785,15 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		checksumHeaderName = s3_constants.AmzChecksumCRC64NVME
 		checksumType = s3_constants.ChecksumTypeFullObject
 		checksumValue = value
+	}
+
+	if checksumHeaderName != "" {
+		for i := range partBoundaries {
+			partNumber := partBoundaries[i].PartNumber
+			if raw, _, err := decodePartChecksum(partNumber, partEntries[partNumber], checksumHeaderName); err == nil {
+				partBoundaries[i].Checksum = base64.StdEncoding.EncodeToString(raw)
+			}
+		}
 	}
 
 	// Fold after the boundaries captured byte offsets; finalParts is flat
