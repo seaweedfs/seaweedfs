@@ -731,13 +731,14 @@ func (fh *FileHandle) holdsFileOf(inv meta_cache.EntryInvalidation) bool {
 // rename: the filer stored it since, or it was made here since and is not on the
 // filer yet. Creation times are whole seconds, and the clocks of a filer and a
 // mount may be a second apart. Where that leaves it open the file counts as made
-// since: the filer refuses it while something else has the name.
+// since: the filer refuses it while something else has the name. A hard-linked
+// file can have been stored by another of its names, which tells nothing.
 func (fh *FileHandle) tookNameAfter(rename meta_cache.EntryInvalidation) bool {
-	if rename.TsNs == 0 {
+	_, crtime, link := fh.fileIdentity()
+	if rename.TsNs == 0 || len(link) > 0 {
 		return false
 	}
 	if fh.unpublishedCreate() {
-		_, crtime, _ := fh.fileIdentity()
 		return rename.TsNs < time.Unix(crtime+2, 0).UnixNano()
 	}
 	return rename.TsNs < fh.entryVersionTsNs.Load() && sameClockDomain(fh.entryVersionSignature.Load(), rename.Signatures)

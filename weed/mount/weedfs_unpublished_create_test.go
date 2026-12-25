@@ -162,8 +162,9 @@ func TestPeerRenameOntoUnpublishedCreateDoesNotMarkItDeleted(t *testing.T) {
 // left it, and this mount has made another file there since. That file keeps its
 // name and is published, whether or not the filer has it yet.
 func TestLatePeerRenameLeavesTheFileMadeAtItsNameSince(t *testing.T) {
-	const reused = "a file whose old name another has by now"
-	for _, moved := range []string{"a file", reused, "a file open here", "a directory"} {
+	// A hard link's number does not tell whose the old name is.
+	const reused, linked = "a file whose old name another has by now", "a hard link"
+	for _, moved := range []string{"a file", reused, linked, "a file open here", "a directory"} {
 		for _, stored := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, stored %v", moved, stored), func(t *testing.T) {
 				wfs := newInvalidateTestWFS(t)
@@ -172,6 +173,10 @@ func TestLatePeerRenameLeavesTheFileMadeAtItsNameSince(t *testing.T) {
 				number := uint64(77)
 				if moved == reused {
 					number = 78
+				}
+				var link []byte
+				if moved == linked {
+					link = []byte("id")
 				}
 				source := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), 1, directory, false, number, true)
 				if moved == "a file open here" {
@@ -187,8 +192,8 @@ func TestLatePeerRenameLeavesTheFileMadeAtItsNameSince(t *testing.T) {
 					Directory: "/dir",
 					TsNs:      1500,
 					EventNotification: &filer_pb.EventNotification{
-						OldEntry:      &filer_pb.Entry{Name: "other", IsDirectory: directory, Attributes: attributes},
-						NewEntry:      &filer_pb.Entry{Name: "file", IsDirectory: directory, Attributes: attributes},
+						OldEntry:      &filer_pb.Entry{Name: "other", IsDirectory: directory, Attributes: attributes, HardLinkId: link},
+						NewEntry:      &filer_pb.Entry{Name: "file", IsDirectory: directory, Attributes: attributes, HardLinkId: link},
 						NewParentPath: "/dir",
 					},
 				})
@@ -202,7 +207,7 @@ func TestLatePeerRenameLeavesTheFileMadeAtItsNameSince(t *testing.T) {
 				if holder, _ := wfs.inodeToPath.GetInode("/dir/file"); holder != inode {
 					t.Errorf("the name leads to inode %d, want the new file's %d", holder, inode)
 				}
-				if holder, found := wfs.inodeToPath.GetInode("/dir/other"); found != (moved == reused) {
+				if holder, found := wfs.inodeToPath.GetInode("/dir/other"); found != (moved == reused || moved == linked) {
 					t.Errorf("the old name leads to inode %d: %v", holder, found)
 				}
 				if wfs.inodeToPath.OpenedByLostName(inode, 1) {
@@ -213,12 +218,44 @@ func TestLatePeerRenameLeavesTheFileMadeAtItsNameSince(t *testing.T) {
 	}
 }
 
+// A hard link open here was stored by its name /dir/link after another mount had
+// renamed a file over its name /dir/file. That says nothing about /dir/file: the
+// renamed file has it.
+func TestLatePeerRenameOntoANameOfALinkStoredSince(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+	wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), 1, false, false, 77, true)
+	fh, inode := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+	wfs.inodeToPath.AddPath(inode, "/dir/link")
+	fh.UpdateEntry(func(entry *filer_pb.Entry) { entry.HardLinkId = []byte("id") })
+	fh.baseEntry.Store(proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry))
+	fh.advanceEntryVersion(1600, 0)
+
+	applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{
+		Directory: "/dir",
+		TsNs:      1500,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "other", Attributes: attributes},
+			NewEntry:      &filer_pb.Entry{Name: "file", Attributes: attributes},
+			NewParentPath: "/dir",
+		},
+	})
+
+	if holder, _ := wfs.inodeToPath.GetInode("/dir/file"); holder == inode {
+		t.Error("the name still leads to the hard link")
+	}
+	if path := fh.FullPath(); path != "/dir/link" || fh.isDeleted {
+		t.Errorf("the handle publishes at %q, deleted %v", path, fh.isDeleted)
+	}
+}
+
 func TestTookNameAfter(t *testing.T) {
 	const second = int64(time.Second)
 	for _, c := range []struct {
 		name      string
 		stored    int64 // when the filer stored the file, 0 if it has not
 		filer     int32 // the filer whose clock that is
+		linked    bool
 		made      int64 // the second the file was made in
 		renamedAt int64
 		want      bool
@@ -226,6 +263,7 @@ func TestTookNameAfter(t *testing.T) {
 		{name: "stored after the rename", stored: 1501, renamedAt: 1500, want: true},
 		{name: "stored before it", stored: 1499, renamedAt: 1500},
 		{name: "stored by a filer with another clock", stored: 1501, filer: 6, renamedAt: 1500},
+		{name: "a hard link stored after it", stored: 1501, linked: true, renamedAt: 1500},
 		{name: "made after it", made: 100, renamedAt: 90 * second, want: true},
 		{name: "made in its second", made: 100, renamedAt: 100*second + 999, want: true},
 		{name: "made before it", made: 100, renamedAt: 102 * second},
@@ -233,7 +271,12 @@ func TestTookNameAfter(t *testing.T) {
 	} {
 		wfs := newInvalidateTestWFS(t)
 		fh, _ := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), nil)
-		fh.UpdateEntry(func(entry *filer_pb.Entry) { entry.Attributes.Crtime = c.made })
+		fh.UpdateEntry(func(entry *filer_pb.Entry) {
+			entry.Attributes.Crtime = c.made
+			if c.linked {
+				entry.HardLinkId = []byte("id")
+			}
+		})
 		if c.stored != 0 {
 			fh.baseEntry.Store(fh.GetEntry().GetEntry())
 			fh.advanceEntryVersion(c.stored, c.filer)
