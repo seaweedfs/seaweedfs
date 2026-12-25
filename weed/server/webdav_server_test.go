@@ -1238,6 +1238,34 @@ func TestCopyMoveGuardHandler_PutStatus(t *testing.T) {
 	assert.Empty(t, w.Body.String(), "a 204 carries no body")
 }
 
+// A partial PUT must not be stored as the whole file.
+func TestPutContentRange(t *testing.T) {
+	for _, c := range []struct {
+		contentRange string
+		status       int
+	}{
+		{"bytes 0-2/3", http.StatusNoContent},
+		{"bytes 10-12/13", http.StatusBadRequest},
+		{"bytes 0-2/13", http.StatusBadRequest},
+		{"bytes 2-4/3", http.StatusBadRequest},
+		{"bytes 0-2/*", http.StatusBadRequest},
+		{"bytes */3", http.StatusBadRequest},
+	} {
+		filer := newUploadFiler(t)
+		filer.existing = map[string]*filer_pb.Entry{"/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}}
+		filer.files = map[string]bool{"/f": true}
+		fs := newTestDavFS(t, filer)
+		fs.option.MaxMB = 1
+		req := httptest.NewRequest("PUT", "/f", strings.NewReader("abc"))
+		req.Header.Set("Content-Range", c.contentRange)
+		rec := httptest.NewRecorder()
+		davHandler(fs).ServeHTTP(rec, req)
+		if stored := filer.req != nil; rec.Code != c.status || stored != (c.status == http.StatusNoContent) {
+			t.Errorf("Content-Range %q = %d (stored %v), want %d", c.contentRange, rec.Code, stored, c.status)
+		}
+	}
+}
+
 // The 204 comes from the filer's create: replacing an existing entry (at
 // Close for a file the open found) flags the request context, a fresh create
 // does not.

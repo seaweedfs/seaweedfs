@@ -442,6 +442,13 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	// always answers 201, so OpenFile reports a replace on the request
 	// context and the writer rewrites the status it sends
 	if r.Method == "PUT" {
+		// partial PUT is not implemented, and storing the part as the file
+		// would lose the rest (RFC 9110 14.5). A range that is the whole
+		// body, as curl -C - sends, is an ordinary PUT
+		if cr := r.Header.Get("Content-Range"); cr != "" && cr != fmt.Sprintf("bytes 0-%d/%d", r.ContentLength-1, r.ContentLength) {
+			http.Error(w, "partial PUT is not supported", http.StatusBadRequest)
+			return
+		}
 		outcome := &putOutcome{mtime: parseOCMtime(r.Header.Get("X-OC-Mtime"))}
 		w = &putOutcomeWriter{ResponseWriter: w, outcome: outcome}
 		r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, outcome))
