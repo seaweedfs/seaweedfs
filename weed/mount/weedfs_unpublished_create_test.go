@@ -199,7 +199,7 @@ func TestLatePeerRenameLeavesTheFileMadeAtItsNameSince(t *testing.T) {
 				if path := fh.FullPath(); path != "/dir/file" {
 					t.Errorf("the handle publishes at %q", path)
 				}
-				if holder, _ := wfs.inodeToPath.GetInode("/dir/file"); moved != "a file open here" && holder != inode {
+				if holder, _ := wfs.inodeToPath.GetInode("/dir/file"); holder != inode {
 					t.Errorf("the name leads to inode %d, want the new file's %d", holder, inode)
 				}
 				if holder, found := wfs.inodeToPath.GetInode("/dir/other"); found != (moved == reused) {

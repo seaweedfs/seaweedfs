@@ -1567,6 +1567,11 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	if !fhFound {
 		return
 	}
+	laterAtTarget := false
+	if invalidation.RenamedTo != "" {
+		target, found := wfs.inodeToPath.GetInode(invalidation.RenamedTo)
+		laterAtTarget = found && target != inode && wfs.holdsLaterFileAt(invalidation.RenamedTo, invalidation)
+	}
 	handled = true
 	fhActiveLock := wfs.fhLockTable.AcquireLock("invalidateFunc", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
@@ -1601,6 +1606,12 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		// what this handle holds at the source is another file.
 		if invalidation.RenamedTo != "" && !bytes.Equal(fh.baseEntry.Load().GetHardLinkId(), invalidation.HardLinkId) &&
 			wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) {
+			return
+		}
+		// What the rename moved has left the target, and a file made since has
+		// it: the caller keeps that name and drops the vacated one.
+		if laterAtTarget {
+			handled = false
 			return
 		}
 	} else if wfs.ownEvent(invalidation) && fh.holdsLaterFileThan(invalidation) {
