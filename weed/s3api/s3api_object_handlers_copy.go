@@ -128,6 +128,16 @@ func classifyCopySourceError(entry *filer_pb.Entry, err error) s3err.ErrorCode {
 	return s3err.ErrInternalError
 }
 
+// copySourceErrorCode is classifyCopySourceError for a source that may name a
+// version.
+func (s3a *S3ApiServer) copySourceErrorCode(bucket, object, versionId string, entry *filer_pb.Entry, err error) s3err.ErrorCode {
+	code := classifyCopySourceError(entry, err)
+	if code == s3err.ErrNoSuchKey && err != nil {
+		return s3a.versionMissCode(bucket, object, versionId, err)
+	}
+	return code
+}
+
 func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request) {
 	t := time.Now().UTC().Truncate(time.Millisecond)
 
@@ -298,7 +308,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	entry, err := s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
 	entry = prefixObjectSource(entry, srcObject)
-	if errCode := classifyCopySourceError(entry, err); errCode != s3err.ErrNone {
+	if errCode := s3a.copySourceErrorCode(srcBucket, srcObject, srcVersionId, entry, err); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
@@ -414,7 +424,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 				rawEntry, currentErr = s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
 			}
 			currentEntry := prefixObjectSource(rawEntry, srcObject)
-			if errCode := classifyCopySourceError(currentEntry, currentErr); errCode != s3err.ErrNone {
+			if errCode := s3a.copySourceErrorCode(srcBucket, srcObject, srcVersionId, currentEntry, currentErr); errCode != s3err.ErrNone {
 				return errCode
 			}
 			// Report the snapshot this attempt actually read, not the first
@@ -1274,7 +1284,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 	// Share CopyObject's source routing and version resolution.
 	entry, err := s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
 	entry = prefixObjectSource(entry, srcObject)
-	if errCode := classifyCopySourceError(entry, err); errCode != s3err.ErrNone {
+	if errCode := s3a.copySourceErrorCode(srcBucket, srcObject, srcVersionId, entry, err); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
