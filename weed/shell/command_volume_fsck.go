@@ -1209,28 +1209,11 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, t *master_pb.DataNodeInfo) {
 		var volumeCount, ecShardCount int
 		dataNodeId := t.GetId()
+		server := pb.NewServerAddressFromDataNode(t)
+		volumeIdToServer[dataNodeId] = make(map[uint32]VInfo)
 		for _, diskInfo := range t.DiskInfos {
-			if _, ok := volumeIdToServer[dataNodeId]; !ok {
-				volumeIdToServer[dataNodeId] = make(map[uint32]VInfo)
-			}
-			for _, vi := range diskInfo.VolumeInfos {
-				// An EC entry stays, whichever disk is listed first: the
-				// normal volume's index lacks the needles of the shards.
-				if volumeIdToServer[dataNodeId][vi.Id].isEcVolume {
-					volumeCount += 1
-					continue
-				}
-				volumeIdToServer[dataNodeId][vi.Id] = VInfo{
-					server:     pb.NewServerAddressFromDataNode(t),
-					collection: vi.Collection,
-					isEcVolume: false,
-					isReadOnly: vi.ReadOnly,
-				}
-				volumeCount += 1
-			}
 			for _, ecShardInfo := range diskInfo.EcShardInfos {
 				ecShardCount += 1
-				server := pb.NewServerAddressFromDataNode(t)
 				if !slices.Contains(ecHolders[ecShardInfo.Id], server) {
 					ecHolders[ecShardInfo.Id] = append(ecHolders[ecShardInfo.Id], server)
 				}
@@ -1243,6 +1226,22 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 					collection: ecShardInfo.Collection,
 					isEcVolume: true,
 					isReadOnly: true,
+				}
+			}
+		}
+		for _, diskInfo := range t.DiskInfos {
+			for _, vi := range diskInfo.VolumeInfos {
+				volumeCount += 1
+				// Beside shards of the same id, a normal volume's index lacks the
+				// needles of the shards.
+				if slices.Contains(ecHolders[vi.Id], server) {
+					continue
+				}
+				volumeIdToServer[dataNodeId][vi.Id] = VInfo{
+					server:     server,
+					collection: vi.Collection,
+					isEcVolume: false,
+					isReadOnly: vi.ReadOnly,
 				}
 			}
 		}

@@ -860,13 +860,17 @@ func TestVolumeFsckChecksAnEcVolumeOnceWithEveryDeleteJournal(t *testing.T) {
 	}
 }
 
-// The disks of a server are listed in no fixed order.
+// A server can list shards and a normal volume of the same id, on its disks in
+// any order. The volume is checked once, as the EC volume.
 func TestVolumeFsckKeepsTheEcEntryBesideANormalVolume(t *testing.T) {
-	node := &master_pb.DataNodeInfo{Id: "127.0.0.1:1", DiskInfos: map[string]*master_pb.DiskInfo{
-		"":    {EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: 7}}},
-		"ssd": {VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 7}}},
-	}}
-	_, topology := configureReplicationTestEnv(node)
+	var nodes []*master_pb.DataNodeInfo
+	for _, id := range []string{"127.0.0.1:1", "127.0.0.1:2"} {
+		nodes = append(nodes, &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{
+			"":    {EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: 7}}},
+			"ssd": {VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 7}, {Id: 8}}},
+		}})
+	}
+	_, topology := configureReplicationTestEnv(nodes...)
 	master := startFakeDiscoveryMaster(t, &fsckIndexMaster{topology: topology})
 	env, cancel := discoveryEnv(master, 3*time.Second)
 	defer cancel()
@@ -878,8 +882,17 @@ func TestVolumeFsckKeepsTheEcEntryBesideANormalVolume(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !volumes[node.Id][7].isEcVolume {
-			t.Fatal("the normal volume replaced the EC entry")
+		var entries []VInfo
+		for _, node := range nodes {
+			if vinfo, found := volumes[node.Id][7]; found {
+				entries = append(entries, vinfo)
+			}
+			if _, found := volumes[node.Id][8]; !found {
+				t.Fatalf("volume 8 of %s is missing", node.Id)
+			}
+		}
+		if len(entries) != 1 || !entries[0].isEcVolume || len(entries[0].ecHolders) != 2 {
+			t.Fatalf("volume 7 is listed as %+v, want one EC entry with two holders", entries)
 		}
 	}
 }
