@@ -1107,7 +1107,14 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 			noteLock := wfs.fhLockTable.AcquireLock("renameNote", fh.fh, util.ExclusiveLock)
 			// A peer's later rename the subscriber applied since MovePath
 			// took the handle further.
-			if tsNs == 0 || fh.followedRename.tsNs <= tsNs {
+			moves := tsNs == 0 || fh.followedRename.tsNs <= tsNs
+			notes := isNoted && fh.followedRename.tsNs <= tsNs
+			// A file a later rename brought to the name keeps its note there,
+			// and this one stays where its note is.
+			if notes && !wfs.fhMap.SetRenamedTo(newPath, fh, tsNs, kept) {
+				moves, notes = false, false
+			}
+			if moves {
 				if entry := fh.GetEntry(); entry != nil {
 					entry.Name = newName
 				}
@@ -1118,9 +1125,8 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 				// subscriber never re-tracks this handle.
 				wfs.readAuth.TrackHandle(newPath, fh)
 			}
-			if isNoted && fh.followedRename.tsNs <= tsNs {
+			if notes {
 				fh.followedRename = followedRename{to: newPath, tsNs: tsNs}
-				wfs.fhMap.SetRenamedTo(newPath, fh, tsNs, kept)
 			}
 			wfs.fhLockTable.ReleaseLock(fh.fh, noteLock)
 
