@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/internal/faultseam"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -62,7 +63,18 @@ type WALStore struct {
 
 	path string
 	fd   *os.File
-	sb   *superblock
+	// faultMarkerDir and failStop: the durable WAL fault marker
+	// (wal_fault_marker.go).
+	faultMarkerDir string
+	failStop       func(error)
+	// storeUUIDHex is the descriptor UUID, captured at open for the fault
+	// record: recording a fault must not take descMu (a slot fsync fails
+	// inside a publication that holds it).
+	storeUUIDHex  string
+	dirtyMarked   bool         // the dirty mark is on disk (guarded by mu)
+	recoveredUp   bool         // a Recover completed successfully on this open (guarded by mu)
+	syncsInFlight atomic.Int64 // Syncs between their target capture and their return
+	sb            *superblock
 
 	dm        *dirtyMap
 	committer *GroupCommitter
@@ -165,6 +177,15 @@ type WALStore struct {
 	// ioFault latches the first fsync failure of the file (ErrFsyncFailed)
 	// or the first failed WAL append (ErrAppendFailed).
 	ioFault atomic.Pointer[RecoveryFailure]
+	// faultRecorded is closed once the latched fault has been recorded: its
+	// marker is durable, or the process was stopped because it could not be
+	// written, or no marker directory is set. The in-memory fence (ioFault)
+	// is immediate; the ERROR returned to a caller waits for this, so no
+	// caller sees a fault before its marker is durable.
+	faultRecordedOnce sync.Once
+	faultRecordedCh   chan struct{}
+	faultChOnce       sync.Once
+	faultRecordedDone atomic.Bool // set before the channel closes: a recorded fault needs no channel operation
 	// fileSyncMu serializes every fsync of the store's file (WAL, extent,
 	// superblock) with the latching of its failure, and each superblock
 	// publication holds it across its pwrite and fsync: a publication that
@@ -177,12 +198,13 @@ type WALStore struct {
 	testAfterAdmit func()
 	// testBeforeFileSync, when set, runs in syncFile just before fileSyncMu
 	// is taken. Tests only.
-	testBeforeFileSync   func()
-	testBeforeSyncCache  func()       // before a store Sync's file sync (syncWithPhases); tests only
-	testSyncCacheFault   func() error // after it: a non-nil error fails that Sync (nothing latched); tests only
-	testBeforeFenceWrite func() error // before each fence slice's zero writes (an error fails the write); tests only
-	testBeforeFenceFsync func() error // before each fence slice's fsync (an error fails the fsync); tests only
-	testAfterFenceFsync  func()       // after each fence slice's fsync returns; tests only
+	testBeforeFileSync    func()
+	testBeforeSyncCache   func()             // before a store Sync's file sync (syncWithPhases); tests only
+	testSyncCacheFault    func() error       // after it: a non-nil error fails that Sync (nothing latched); tests only
+	testBeforeFenceWrite  func() error       // before each fence slice's zero writes (an error fails the write); tests only
+	testFenceSliceWritten func(off, n int64) // a fence slice's write returned success (before its fsync)
+	testBeforeFenceFsync  func() error       // before each fence slice's fsync (an error fails the fsync); tests only
+	testAfterFenceFsync   func()             // after each fence slice's fsync returns; tests only
 
 	// A cut's hold on new flusher extent writes (holdExtentWrites): extentGate
 	// serializes the hold with extent-write admission, extentHeld says it is
@@ -224,6 +246,11 @@ func CreateWALStoreWithOptions(path string, numBlocks uint32, blockSize int, opt
 	if err := geometry.ValidateVolumeSize(uint64(numBlocks) * uint64(blockSize)); err != nil {
 		return nil, err
 	}
+	resolved, err := prepareFaultMarkerDir(opts.FaultMarkerDir)
+	if err != nil {
+		return nil, err
+	}
+	opts.FaultMarkerDir = resolved // pinned: all marker I/O goes through the resolved path
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -241,8 +268,17 @@ func OpenWALStore(path string) (*WALStore, error) {
 }
 
 func OpenWALStoreWithOptions(path string, opts WALStoreOptions) (*WALStore, error) {
+	resolved, err := prepareFaultMarkerDir(opts.FaultMarkerDir)
+	if err != nil {
+		return nil, err
+	}
+	opts.FaultMarkerDir = resolved // pinned: all marker I/O goes through the resolved path
 	return openWALStoreV3WithOptions(path, true, opts)
 }
+
+// workersStartForTest sees the store right before its background workers
+// (the group committer and the flusher) start. Nil in production.
+var workersStartForTest func(*WALStore)
 
 // openInitializedV3 binds native state before starting background workers.
 func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMetadata, init func(*WALStore) error) (*WALStore, error) {
@@ -274,11 +310,17 @@ func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMe
 	s.walMutation.Store(1)
 	s.syncWALFile = func() error {
 		s.walSyncCalls.Add(1)
+		if err := walFsyncSeam(s.path); err != nil {
+			return err
+		}
 		return dataSync()
 	}
 	s.syncExtentFile = dataSync
 	if err := init(s); err != nil {
 		return nil, err
+	}
+	if h := workersStartForTest; h != nil { // a test seam; nil in production
+		h(s)
 	}
 	committer := NewGroupCommitter(GroupCommitterConfig{
 		SyncFunc: s.syncWALBatch,
@@ -497,7 +539,20 @@ func (s *WALStore) RecoverContext(ctx context.Context) (frontier uint64, err err
 	// before s.mu is released, so no read sees recovered bytes first.
 	defer s.noteChunkRecovery()
 
-	return s.recoverV3(ctx)
+	// The start's dirty mark (DirtyAtStart): before the replay sync, so a crash
+	// or a failed write during recovery still refuses a same-boot restart.
+	if err := s.ensureDirtyMarkLocked(true); err != nil {
+		return 0, err
+	}
+	s.recoveredUp = false
+	frontier, err = s.recoverV3(ctx)
+	if err == nil {
+		s.recoveredUp = true
+		if s.syncedLSN >= s.walHead {
+			s.clearDirtyMarkLocked()
+		}
+	}
+	return frontier, err
 
 }
 
@@ -657,6 +712,10 @@ func (s *WALStore) writeCaptured(ctx context.Context, deadline time.Time, lba ui
 		s.mu.Unlock()
 		return 0, err
 	}
+	if err := s.ensureDirtyMarkLocked(false); err != nil {
+		s.mu.Unlock()
+		return 0, err
+	}
 	lsn := s.nextLSN
 
 	appendStart := time.Now()
@@ -761,6 +820,10 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 		return nil, err
 	}
 	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	if err := s.ensureDirtyMarkLocked(false); err != nil {
 		s.mu.Unlock()
 		return nil, err
 	}
@@ -908,7 +971,13 @@ func (s *WALStore) readExtentBlock(lba uint32) ([]byte, error) {
 // becomes crash-survivable only when a Sync that covers its LSN
 // returns nil. Group commit batches concurrent Sync callers into one
 // fsync.
-func (s *WALStore) Sync() (uint64, error) { return s.syncWithPhases(nil) }
+func (s *WALStore) Sync() (uint64, error) {
+	lsn, err := s.syncWithPhases(nil)
+	if h := descIOEventForTest; h != nil && err == nil {
+		h("ack", -1)
+	}
+	return lsn, err
+}
 
 // Optional capture telemetry leaves the ordinary Sync contract and lock order
 // unchanged. Only the requesting goroutine updates these nested phase costs.
@@ -936,6 +1005,8 @@ func (s *WALStore) syncWithPhases(phases *SyncPhaseStats) (uint64, error) {
 		return 0, err
 	}
 	targetHead := s.walHead
+	s.syncsInFlight.Add(1)
+	defer s.syncsInFlight.Add(-1)
 
 	var targetGen uint64
 
@@ -1016,6 +1087,11 @@ func (s *WALStore) syncWithPhases(phases *SyncPhaseStats) (uint64, error) {
 
 	if targetHead > s.syncedLSN {
 		s.syncedLSN = targetHead
+	}
+	// The dirty mark goes once synced reaches the head and no other Sync is
+	// in flight; s.mu is held, so no append can slip in before the unlink.
+	if s.syncedLSN >= s.walHead && s.syncsInFlight.Load() == 1 {
+		s.clearDirtyMarkLocked()
 	}
 	frontier := s.syncedLSN
 	s.mu.Unlock()
@@ -1366,6 +1442,12 @@ func (s *WALStore) Close() (err error) {
 		s.mu.Unlock()
 		return nil
 	}
+	// A clean close removes the dirty mark: only after a completed,
+	// successful recovery (before it the frontiers are not initialized and
+	// read as synced = head), with synced at the head and no sticky fault.
+	if s.recoveredUp && s.syncedLSN >= s.walHead && s.stickyIOFault() == nil {
+		s.clearDirtyMarkLocked()
+	}
 	s.closed = true
 	s.mu.Unlock()
 
@@ -1523,10 +1605,17 @@ func (s *WALStore) noteFsyncFailure(err error) error {
 	if err == nil {
 		return nil
 	}
-	s.ioFault.CompareAndSwap(nil, NewSubstrateIOFailure(
+	// Fenced in memory at once. Only the latch's winner records the fault;
+	// a later latch of the same store waits on that one attempt, so the
+	// error is never returned before the marker is durable.
+	if s.ioFault.CompareAndSwap(nil, NewSubstrateIOFailure(
 		fmt.Errorf("%w: %w", ErrFsyncFailed, err),
 		"fsync failed; the open store refuses further Syncs, writes and checkpoints",
-	))
+	)) {
+		s.recordFault(err)
+	} else {
+		s.waitFaultRecorded()
+	}
 	return err
 }
 
@@ -1553,10 +1642,49 @@ func (s *WALStore) syncFile(write, sync func() error) error {
 	return s.noteFsyncFailure(sync())
 }
 
-// stickyIOFault reports the latched I/O fault (fsync or append), if any.
+// walFsyncSeam is the one "WAL fsync" read point of the faultseam test seam
+// (nil in production): the store file's fsync that makes the WAL durable,
+// in mode A (syncWALFile) and in mode C (the descriptor slot fsync).
+func walFsyncSeam(path string) error {
+	if h := faultseam.WALFsync; h != nil {
+		return h(path)
+	}
+	return nil
+}
+
+// stickyIOFault reports the latched I/O fault (fsync or append), if any. It
+// is the only reader of ioFault. A latched fault is returned only once it is
+// recorded (its marker durable, or the process stopped): a caller that finds
+// it waits for that, holding whatever it holds, which is safe because the
+// recording takes no store lock (writeDurable is file I/O only).
 func (s *WALStore) stickyIOFault() error {
 	if f := s.ioFault.Load(); f != nil {
+		s.waitFaultRecorded()
 		return f
 	}
 	return nil
+}
+
+// waitFaultRecorded returns once the latched fault is recorded. On the
+// marker-failure path it does not return while the process lives (see
+// recordFault).
+func (s *WALStore) waitFaultRecorded() {
+	if !s.faultRecordedDone.Load() {
+		<-s.faultRecorded()
+	}
+}
+
+// faultRecorded is the channel closed when the latched fault is recorded.
+func (s *WALStore) faultRecorded() chan struct{} {
+	s.faultChOnce.Do(func() { s.faultRecordedCh = make(chan struct{}) })
+	return s.faultRecordedCh
+}
+
+// markFaultRecorded releases every caller waiting for the fault's record.
+func (s *WALStore) markFaultRecorded() {
+	ch := s.faultRecorded()
+	s.faultRecordedOnce.Do(func() {
+		s.faultRecordedDone.Store(true)
+		close(ch)
+	})
 }

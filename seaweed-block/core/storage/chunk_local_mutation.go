@@ -62,7 +62,7 @@ func (s *WALStore) publishChunksLocal(chunks []uint64, all bool) error {
 		return ErrChunkCoverageUnavailable
 	}
 	d := v.pub.current()
-	if d.MapFormatID != mapFormatIDCoverage || d.ChunkStateFormat == 0 {
+	if d.MapFormatID != mapFormatIDCoverage || !chunkStateChunk(d.ChunkStateFormat) {
 		s.mu.Unlock()
 		return ErrChunkCoverageUnavailable
 	}

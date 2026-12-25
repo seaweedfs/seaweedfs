@@ -56,7 +56,7 @@ func TestCutCOWV3_MutationCompletesWhileEarlierChunkCopyIsHeld(t *testing.T) {
 	for _, method := range []string{"Write", "WriteBatch", "ApplyEntry", "ApplyInstallEntry", "WriteOutsideD"} {
 		t.Run(method, func(t *testing.T) {
 			gate := &cowReadGate{entered: make(chan struct{}), release: make(chan struct{})}
-			opts := WALStoreOptions{ChunkBlocks: ctChunkBlocks, MetadataFactory: func(_ BlockMetadataFile, layout BlockMetadataLayout) (BlockMetadataBinding, error) {
+			opts := WALStoreOptions{ChunkBlocks: ctChunkBlocks, unenrolledFactoryForTest: true, MetadataFactory: func(_ BlockMetadataFile, layout BlockMetadataLayout) (BlockMetadataBinding, error) {
 				return BlockMetadataBinding{ImplVersion: layout.ImplVersion, Hook: gate}, nil
 			}}
 			s, err := CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "volume"), ctNumBlocks, ctBlockSize, opts)
@@ -292,7 +292,7 @@ func TestCutCOWV3_CloseJoinsHeldLiveCopy(t *testing.T) {
 	for _, which := range []string{"Layer", "Store"} {
 		t.Run(which, func(t *testing.T) {
 			gate := &cowReadGate{entered: make(chan struct{}), release: make(chan struct{})}
-			opts := WALStoreOptions{ChunkBlocks: ctChunkBlocks, MetadataFactory: func(_ BlockMetadataFile, layout BlockMetadataLayout) (BlockMetadataBinding, error) {
+			opts := WALStoreOptions{ChunkBlocks: ctChunkBlocks, unenrolledFactoryForTest: true, MetadataFactory: func(_ BlockMetadataFile, layout BlockMetadataLayout) (BlockMetadataBinding, error) {
 				return BlockMetadataBinding{ImplVersion: layout.ImplVersion, Hook: gate}, nil
 			}}
 			s, err := CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "volume"), ctNumBlocks, ctBlockSize, opts)

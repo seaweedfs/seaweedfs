@@ -28,7 +28,8 @@ import (
 type storeRecordMaster struct {
 	control.UnimplementedLifecycleServiceServer
 	mu   sync.Mutex
-	mode string // "creating", "ended", "older", "unavailable", "hang"
+	mode string // "creating", "ended", "ended-recorded", "older", "unavailable", "hang"
+	id   []byte // the store id "ended-recorded" answers
 }
 
 func (m *storeRecordMaster) set(mode string) { m.mu.Lock(); m.mode = mode; m.mu.Unlock() }
@@ -41,6 +42,8 @@ func (m *storeRecordMaster) GetReplicaStore(ctx context.Context, q *control.GetR
 		return &control.GetReplicaStoreResponse{Listed: true}, nil
 	case "ended": // a recorded store that is never the one on disk here
 		return &control.GetReplicaStoreResponse{Listed: true, CreationEnded: true, StoreId: bytes.Repeat([]byte{0xab}, 16)}, nil
+	case "ended-recorded": // creation ended, and the store on disk here IS the recorded one
+		return &control.GetReplicaStoreResponse{Listed: true, CreationEnded: true, StoreId: m.id}, nil
 	case "ended-unrecorded": // creation ended, no store recorded for this replica
 		return &control.GetReplicaStoreResponse{Listed: true, CreationEnded: true}, nil
 	case "older":
@@ -180,7 +183,21 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 		t.Fatalf("a creating volume did not create its store:\n%s", out)
 	}
 
-	m.set("ended") // the store here is not the recorded one
+	// The killed creating holder left this boot's dirty mark. The RECORDED
+	// store still gets the WAL-fault refusal: the comparison matches, and the
+	// fault refusal follows as before (78 wal_unclean, never store_lost).
+	id, err := storage.StoreIdentity(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.mode, m.id = "ended-recorded", id[:]
+	m.mu.Unlock()
+	if code, _, out := runHolder(t, bin, ln.Addr().String(), root, locks, nil, 60*time.Second); code != exitWorkspaceSuperseded || !strings.Contains(out, "wal_unclean") || strings.Contains(out, "store_lost") {
+		t.Fatalf("the recorded store after a killed holder: exit %d\n%s", code, out)
+	}
+
+	m.set("ended") // the store here is not the recorded one: store_lost wins over the dirty mark
 	if code, _, out := runHolder(t, bin, ln.Addr().String(), root, locks, nil, 60*time.Second); code != exitWorkspaceSuperseded || !strings.Contains(out, "store_lost") {
 		t.Fatalf("a store other than the recorded one: exit %d\n%s", code, out)
 	}

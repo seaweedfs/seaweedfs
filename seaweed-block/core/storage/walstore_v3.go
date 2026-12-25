@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -110,6 +111,10 @@ type walStoreV3State struct {
 	// bump and before the dirty map is cleared.
 	testReadAdmitted     func()
 	testRecoverAfterBump func()
+	// testScanErr (nil in production) replaces recoverV3's WAL scan result
+	// with an injected read error (a short or failed read), for a store
+	// whose file and cell stay intact.
+	testScanErr func() error
 
 	// installMu is the install admission lock (DESIGN 8.7), the topmost lock
 	// of section 4: begin and complete hold it exclusive, a handle mutation
@@ -219,8 +224,14 @@ func (s *WALStore) FormatV3() bool { return s.v3 != nil }
 
 func (s *WALStore) latchV3(err error) {
 	if err != nil {
-		s.ioFault.CompareAndSwap(nil, NewSubstrateIOFailure(err,
-			"v3 durable persistence failed; the open store refuses further Syncs, writes and checkpoints"))
+		// Only the latch's winner records; a re-latch (the descriptor
+		// publisher latching a leaf failure again) waits on that attempt.
+		if s.ioFault.CompareAndSwap(nil, NewSubstrateIOFailure(err,
+			"v3 durable persistence failed; the open store refuses further Syncs, writes and checkpoints")) {
+			s.recordFault(err)
+		} else {
+			s.waitFaultRecorded()
+		}
 	}
 }
 
@@ -257,6 +268,22 @@ func createWALStoreV3MapAtCursorForTest(path string, numBlocks, blockSize uint32
 func createWALStoreV3Configured(path string, numBlocks, blockSize uint32, walSize uint64, mode WMode, cursor, chunkBlocks uint64, opts WALStoreOptions) (*WALStore, error) {
 	if err := validateNewStorePolicy(); err != nil {
 		return nil, err
+	}
+	// (D) b: a new store is created enrolled, and a metadata factory's region
+	// leaves the cell no provable place: refuse before any file or callback.
+	factoryUnenrolled := opts.MetadataFactory != nil && opts.unenrolledFactoryForTest
+	if opts.MetadataFactory != nil && !factoryUnenrolled {
+		return nil, errIntentCellFactory
+	}
+	// (D) the boot identity is read ONCE, verified, before the file exists:
+	// an unknown boot refuses with no file left,
+	// and the same read names this boot in the cell and the initial open.
+	if !factoryUnenrolled {
+		boot, err := cellBootIdentity()
+		if err != nil {
+			return nil, fmt.Errorf("storage: create: %w", err)
+		}
+		opts.createBoot = boot
 	}
 	d := descriptorV3{
 		ImplKind: ImplKindWALStore, ImplVersion: walStoreImplVersion3,
@@ -322,6 +349,15 @@ func createWALStoreV3Configured(path string, numBlocks, blockSize uint32, walSiz
 			err = errors.Join(err, m.Close())
 		}
 	}
+	// (D) b: a new store is created ENROLLED. The retired cell
+	// (seq 0) is written and synced on the store fd first; only then the
+	// first slot, carrying the cell bit. No earlier writer exists. Slot B is
+	// still zero (undecodable) until the create's Recover publishes it with
+	// the same bits, so an older binary finds no valid unfenced slot.
+	if err == nil && !factoryUnenrolled {
+		err = createIntentCell(fd, d, opts.createBoot)
+		d.ChunkStateFormat |= chunkStateCellBit
+	}
 	if err == nil {
 		_, err = fd.WriteAt(d.encode(), slotAOffsetV3)
 	}
@@ -370,6 +406,13 @@ func openWALStoreV3WithOptions(path string, requireMap bool, opts WALStoreOption
 	}
 	if err := LockWALStoreFile(f); err != nil {
 		_ = f.Close()
+		// The holder may be an operator clear of a WAL fault: its record in
+		// the fault marker is in a clear phase while it runs.
+		if opts.FaultMarkerDir != "" {
+			if phase, perr := ClearRecordPhase(opts.FaultMarkerDir, path); perr == nil && phase != "" {
+				return nil, fmt.Errorf("%w: %w", err, ErrLockedByClear)
+			}
+		}
 		return nil, err
 	}
 	return openWALStoreV3File(path, f, requireMap, opts, nil, false)
@@ -378,6 +421,38 @@ func openWALStoreV3WithOptions(path string, requireMap bool, opts WALStoreOption
 // f is already locked. Creation retains this same descriptor and metadata
 // binding throughout initialization, so there is no close/reopen owner gap.
 func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreOptions, metadata BlockMetadata, creating bool) (*WALStore, error) {
+	// A store with a WAL fault marker is refused before anything reads it:
+	// its WAL may hold, through the page cache, writes that are not on disk.
+	// (D) a factory OPEN refuses before anything runs its callback: an
+	// enrolled native store's cell place was computed without the factory's
+	// AppendedBytes. Creation refused it earlier;
+	// only the per-fixture test allowance passes.
+	if opts.MetadataFactory != nil && !opts.unenrolledFactoryForTest {
+		_ = f.Close()
+		return nil, errIntentCellFactory
+	}
+	// The recorded-store comparison precedes the fault guards, from the
+	// immutable UUID alone on this locked descriptor: written once at
+	// creation, before the master records the store, and never rewritten, so
+	// stale or failed-writeback pages cannot turn the recorded store into
+	// another. Only a CRC-valid slot with ANOTHER UUID refuses; an unreadable
+	// identity or a match continues into the guards below unchanged.
+	if !creating && !opts.ExpectStoreID.IsZero() {
+		if uuid, idErr := storeIdentityAt(f); idErr == nil && StoreIDFromBytes(uuid[:]) != opts.ExpectStoreID {
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: the store holds %x, the record names %x", ErrStoreNotRecorded, uuid[:], opts.ExpectStoreID[:])
+		}
+	}
+	if !creating {
+		if err := refuseIfFaultMarked(opts.FaultMarkerDir, path, f); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if err := refuseIfDirtyThisBoot(opts.FaultMarkerDir, path); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
 	progressCtx := WithRecoveryProgress(context.Background(), opts.RecoveryProgress)
 	if err := refuseLegacyWALStore(f); err != nil {
 		_ = f.Close()
@@ -414,6 +489,31 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 	}
 	if od, oerr := decodeSlotV3(otherRaw, accept); oerr == nil && od.MigrationPhase == MigrationNormal {
 		other = &od
+	}
+	// (D) the open rule: only an enrolled store
+	// opens, and a current-boot intent excludes the slot it names.
+	// A test fixture's per-store factory allowance lets that UN-enrolled
+	// factory-hook store open, with or without its factory (production:
+	// never set; every store takes the rule).
+	var cellPendingDst *slotIDV3
+	// One verified read of this boot, used by the open rule and by every
+	// intent this publisher writes.
+	cellBoot, cellBootErr := cellBootIdentity()
+	if creating && opts.createBoot != "" {
+		cellBoot, cellBootErr = opts.createBoot, nil // the create path's one read
+	}
+	if !(opts.unenrolledFactoryForTest && d.ChunkStateFormat&chunkStateCellBit == 0) {
+		if cellBootErr != nil && d.ChunkStateFormat&chunkStateCellBit != 0 {
+			// A writable enrolled store brackets every publication with
+			// records naming this boot: an unknown boot cannot write them.
+			// A never-enrolled store writes no records, as before.
+			_ = f.Close()
+			return nil, fmt.Errorf("storage: open: %w", cellBootErr)
+		}
+		if d, id, other, cellPendingDst, err = intentCellOpenRule(f, d, id, other, slotFenced(otherRaw, accept), cellBoot, cellBootErr); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	var ownedMap *chunkLSNMapV3
 	var mapCurrent *chunkMapCandidateV3
@@ -473,7 +573,18 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 	s, err := openInitializedV3(path, f, &sb, metadata, func(s *WALStore) error {
 		v := &walStoreV3State{}
 		v.layoutFresh.Store(d.LayoutSet && d.LayoutFresh)
+		cellOff, cellErr := cellOffsetFor(d)
 		v.pub = newDescriptorPublisherV3(d, id, other, descriptorIOV3{
+			writeCell: func(buf []byte) error {
+				if cellErr != nil {
+					return cellErr
+				}
+				n, err := f.WriteAt(buf, cellOff)
+				if err == nil && n != len(buf) {
+					err = fmt.Errorf("storage: intent cell short write %d of %d", n, len(buf))
+				}
+				return err
+			},
 			readSlot: func(off int64, buf []byte) error {
 				_, err := f.ReadAt(buf, off)
 				return err
@@ -483,6 +594,13 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 					if err := h(); err != nil {
 						return err
 					}
+				}
+				if h := descIOEventForTest; h != nil {
+					slot := int(slotA)
+					if off == slotBOffsetV3 {
+						slot = int(slotB)
+					}
+					h("slot-write", slot)
 				}
 				end := s.ckpt.enter(ckptSlotWrite)
 				n, err := f.WriteAt(buf, off)
@@ -494,20 +612,43 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 			},
 			fsync: func() error {
 				end := s.ckpt.enter(ckptSlotFsync)
-				err := f.Sync()
+				err := walFsyncSeam(s.path)
+				if err == nil {
+					err = f.Sync()
+				}
 				end(0)
+				if h := descIOEventForTest; h != nil && err == nil {
+					h("slot-sync", -1)
+				}
 				return err
 			},
-			syncFile: s.syncFile,
-			sticky:   s.stickyIOFault,
-			latch:    s.latchV3,
+			fsyncCell: func() error { return f.Sync() },
+			syncFile:  s.syncFile,
+			sticky:    s.stickyIOFault,
+			latch:     s.latchV3,
 		})
 		v.pub.accept = accept
+		// (D) the writer's cell cursor, snapshotted once at open: the last
+		// sequence the cell holds (0 when it holds none yet).
+		v.pub.cellUUID, v.pub.cellBoot = hex.EncodeToString(d.UUID[:]), cellBoot
+		if d.ChunkStateFormat&chunkStateCellBit != 0 && cellErr == nil {
+			if page, err := readIntentCellPage(f, cellOff); err == nil {
+				if rec, st, _ := decodeIntentCell(page, d.UUID); st == cellValid {
+					v.pub.cellSeq = rec.Q
+				}
+			}
+		}
 		// A reset stopped between its two publications (DESIGN 8.6) binds no
 		// writer across the two nonces: Recover's head publication completes
 		// the new incarnation in the other slot and creates the writer then;
-		// until then every append is refused.
-		if !v.pub.halfResetV3() {
+		// until then every append is refused. A pending intent of this boot is
+		// held the same way (nothing is admitted while the head is pending):
+		// Recover's head publication goes INTO the excluded destination
+		// through the bracket, and creates the writer then.
+		if cellPendingDst != nil {
+			v.pub.cellHeadPending, v.pub.cellHeadDst = true, *cellPendingDst
+		}
+		if !v.pub.halfResetV3() && !v.pub.cellHeadPending {
 			w, err := newWALWriterV3(f, v.pub)
 			if err != nil {
 				return err
@@ -531,6 +672,13 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 			ownedMap.latchPersistence = s.latchV3
 		}
 		s.v3 = v
+		// The fault fields before the background workers start (they start
+		// right after init): a fault they meet at once is recorded under the
+		// configured marker directory and FailStop.
+		cur := v.pub.current()
+		s.storeUUIDHex = hex.EncodeToString(cur.UUID[:])
+		s.faultMarkerDir = opts.FaultMarkerDir
+		s.failStop = opts.FailStop
 		return nil
 	})
 	if err != nil {
@@ -551,8 +699,8 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 // agree, and operational I/O errors do not authorize another slot.
 func coverageHalfFenceFallbackEligible(selected descriptorV3, other *descriptorV3, cause error) bool {
 	integrityFailure := mapIntegrityFailureOnly(cause)
-	return integrityFailure && selected.ChunkStateFormat != 0 && selected.MapFormatID == mapFormatIDCoverage &&
-		other != nil && other.ChunkStateFormat == 0 && other.MapFormatID == mapFormatIDV1 &&
+	return integrityFailure && chunkStateChunk(selected.ChunkStateFormat) && selected.MapFormatID == mapFormatIDCoverage &&
+		other != nil && !chunkStateChunk(other.ChunkStateFormat) && other.MapFormatID == mapFormatIDV1 &&
 		other.MigrationPhase == MigrationNormal && other.SlotGen < selected.SlotGen &&
 		other.UUID == selected.UUID && sameGeometryV3(*other, selected) && other.Nonce == selected.Nonce && other.MapLineage == selected.MapLineage
 }
@@ -595,6 +743,9 @@ func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 	}
 	d := v.pub.current()
 	scan, err := scanWALV3AcceptedProgress(ctx, s.fd, d, v.pub.accept)
+	if h := v.testScanErr; h != nil && err == nil {
+		err = h()
+	}
 	if err != nil {
 		if d.BaseState == BaseInstalling {
 			// Installing keeps its typed not-ready outcome; the cause is a
@@ -848,6 +999,9 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 			err := s.syncFile(func() error {
 				return s.writeFenceSliceV3(direct, zero, off, int64(n))
 			}, func() error {
+				if h := s.testFenceSliceWritten; h != nil {
+					h(off, int64(n))
+				}
 				if h := s.testBeforeFenceFsync; h != nil {
 					if err := h(); err != nil {
 						return err

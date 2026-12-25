@@ -66,7 +66,7 @@ func (s *WALStore) fenceChunkStateUpgradeLocked(epoch uint64) error {
 	published := false
 	for !chunkStateSlotMatches(p.cur, epoch) || !p.otherValid || !chunkStateSlotMatches(p.other, epoch) {
 		if _, err := p.publishLockedCoreV3(func(n *descriptorV3) error {
-			n.ChunkStateFormat, n.LocalWorkEpoch = 1, epoch
+			n.ChunkStateFormat, n.LocalWorkEpoch = n.ChunkStateFormat|chunkStateChunkBit, epoch
 			return nil
 		}, nil, false); err != nil {
 			return err
@@ -117,5 +117,5 @@ func (s *WALStore) fenceChunkStateUpgradeLocked(epoch uint64) error {
 }
 
 func chunkStateSlotMatches(d descriptorV3, epoch uint64) bool {
-	return d.ChunkStateFormat == 1 && d.LocalWorkEpoch == epoch
+	return chunkStateChunk(d.ChunkStateFormat) && d.LocalWorkEpoch == epoch
 }

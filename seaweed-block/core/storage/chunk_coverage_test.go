@@ -566,10 +566,40 @@ func TestChunkCoverageInitializationRefusesActiveBaseBeforeWriting(t *testing.T)
 	}
 }
 
+// newNeverEnrolledMappedStoreV3 is a mapped store as a binary from before
+// the intent cell left it: no cell bit in either slot and an empty cell page,
+// reopened (with its owned map) and ready to recover.
+func newNeverEnrolledMappedStoreV3(t *testing.T) (*WALStore, string) {
+	t.Helper()
+	path := t.TempDir() + "/mapped"
+	s, err := createMappedWALStoreV3ForTest(path, 64, 4096, v3TestWAL, WModeStrict, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	clearCellBit(t, path, slotAOffsetV3, slotBOffsetV3)
+	if err := eraseIntentCellForTest(path); err != nil {
+		t.Fatal(err)
+	}
+	r, err := openWALStoreV3MapInternalForTest(path, true)
+	if err != nil {
+		t.Fatalf("reopen the never-enrolled store: %v", err)
+	}
+	r.DisableAutoFlushForRecoveryTest()
+	t.Cleanup(func() { r.Close() })
+	return r, path
+}
+
 // The legacy allocator sees only the unmarked slot's root. Its next candidate
 // may reuse pages named solely by the marked slot before it publishes a slot.
+// It runs on a NEVER-enrolled store: such a store opens with the behaviour it
+// had before the intent cell (and stays openable by an older binary), so
+// this case is reachable there. An enrolled store's slots are refused by an
+// older reader (TestShippedV114ReaderRefusesBothEnrolledSlots).
 func TestChunkCoverageHalfFenceReusedMapOpensTheIntactLegacySlot(t *testing.T) {
-	s, path := newMappedCheckpointStoreV3(t)
+	s, path := newNeverEnrolledMappedStoreV3(t)
 	s.HoldExtentDrainUntilChunkLayer()
 	if _, err := s.Recover(); err != nil {
 		t.Fatal(err)
@@ -757,7 +787,7 @@ func TestChunkCoverageBothMarkedDamagedMapNeverFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	marked, other := s.v3.pub.current(), s.v3.pub.other
-	if marked.ChunkStateFormat == 0 || other.ChunkStateFormat == 0 || marked.MapRootLocator == other.MapRootLocator {
+	if !chunkStateChunk(marked.ChunkStateFormat) || !chunkStateChunk(other.ChunkStateFormat) || marked.MapRootLocator == other.MapRootLocator {
 		t.Fatal("control did not create two independent marked roots")
 	}
 	if err := s.Close(); err != nil {

@@ -198,7 +198,7 @@ func TestWALStoreV3_ReadOnlyRevalidatesWALAndBindsReadonlyMetadata(t *testing.T)
 	walOff, _, _, _, _ := s.dm.get(5)
 	crashReadOnlyStoreV3(t, s)
 	h := &recordingMetadata{}
-	opts := WALStoreOptions{MetadataFactory: func(f BlockMetadataFile, l BlockMetadataLayout) (BlockMetadataBinding, error) {
+	opts := WALStoreOptions{unenrolledFactoryForTest: true, MetadataFactory: func(f BlockMetadataFile, l BlockMetadataLayout) (BlockMetadataBinding, error) {
 		if !l.ReadOnly || l.Creating || l.ImplVersion != 3 {
 			t.Errorf("wrong readonly metadata layout: %+v", l)
 		}

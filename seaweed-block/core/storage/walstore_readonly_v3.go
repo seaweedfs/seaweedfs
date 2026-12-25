@@ -68,6 +68,23 @@ func openReadOnlyV3(path string, opts WALStoreOptions) (_ *WALStoreReader, err e
 	if od, e := decodeSlotV3(otherRaw, accept); e == nil && od.MigrationPhase == MigrationNormal {
 		fallback = &od
 	}
+	// (D) the read-only open is an opener too: the same cell rule and slot trust, before any metadata or
+	// map read. A current-boot intent excludes its destination; read-only
+	// serves the OTHER (trusted) slot and never reads the excluded slot's
+	// bytes (fallback is dropped). A factory OPEN refuses before its
+	// callback, except the per-fixture test allowance.
+	if opts.MetadataFactory != nil && !opts.unenrolledFactoryForTest {
+		return nil, errIntentCellFactory
+	}
+	if !(opts.unenrolledFactoryForTest && d.ChunkStateFormat&chunkStateCellBit == 0) {
+		boot, bootErr := cellBootIdentity()
+		if bootErr != nil && d.ChunkStateFormat&chunkStateCellBit != 0 {
+			return nil, fmt.Errorf("storage: open read-only: %w", bootErr)
+		}
+		if d, id, fallback, _, err = intentCellOpenRule(f, d, id, fallback, slotFenced(otherRaw, accept), boot, bootErr); err != nil {
+			return nil, err
+		}
+	}
 	cb, err := validateReadOnlyMapV3(path+".chunkmap", d, fallback)
 	if err != nil {
 		return nil, err

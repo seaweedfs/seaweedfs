@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -595,6 +597,36 @@ func ValidVolumeID(volumeID string) bool {
 // volume id. A CSI node with no record of the volume derives the same name.
 func TargetName(prefix, volumeID string) string {
 	return prefix + ":" + volumeID
+}
+
+// TargetNameAt is the volume's target name at an identity generation. An
+// operator clear of a WAL fault raises the generation, so a host still
+// attached to the old name finds no target. Generation 0 is TargetName; a
+// later generation appends ":g<N>". A volume id never contains ':', so no
+// volume's name at one generation equals another volume's at another.
+func TargetNameAt(prefix, volumeID string, generation uint64) string {
+	if generation == 0 {
+		return TargetName(prefix, volumeID)
+	}
+	return TargetName(prefix, volumeID) + ":g" + strconv.FormatUint(generation, 10)
+}
+
+// TargetGeneration returns the identity generation that name carries for
+// volumeID: 0 for the plain TargetName form, N for a name ending in
+// ":<volumeID>:g<N>". ok is false when name is neither form for volumeID.
+func TargetGeneration(name, volumeID string) (generation uint64, ok bool) {
+	if strings.HasSuffix(name, ":"+volumeID) {
+		return 0, true
+	}
+	i := strings.LastIndex(name, ":g")
+	if i < 0 || !strings.HasSuffix(name[:i], ":"+volumeID) {
+		return 0, false
+	}
+	g, err := strconv.ParseUint(name[i+2:], 10, 64)
+	if err != nil || g == 0 {
+		return 0, false
+	}
+	return g, true
 }
 
 func validateVolumeID(volumeID string) error {
