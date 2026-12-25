@@ -36,11 +36,13 @@ func isExtractZip(r *http.Request) bool {
 		r.Header.Get(s3_constants.SeaweedFSExtract) == "zip" {
 		return true
 	}
-	// AWS Snowball auto-extract: header presence requests extraction.
-	if v := r.Header.Get(s3_constants.AmzMetaSnowballAutoExtract); v != "" && v != "false" {
-		return true
-	}
-	return false
+	return isSnowball(r)
+}
+
+// isSnowball: AWS Snowball auto-extract, header presence requests extraction.
+func isSnowball(r *http.Request) bool {
+	v := r.Header.Get(s3_constants.AmzMetaSnowballAutoExtract)
+	return v != "" && v != "false"
 }
 
 func hasExplicitSseHeaders(r *http.Request) bool {
@@ -67,7 +69,7 @@ func isTarArchive(ra io.ReaderAt) bool {
 	n, _ := ra.ReadAt(head, 0)
 	head = head[:n]
 	return bytes.HasPrefix(head, []byte{0x1f, 0x8b}) || bytes.HasPrefix(head, []byte{0xff, 0x06, 0x00, 0x00}) ||
-		n == 262 && string(head[257:]) == "ustar"
+		n == 262 && (string(head[257:]) == "ustar" || len(bytes.Trim(head, "\x00")) == 0) // zeros end an empty tar
 }
 
 // openTarArchive returns the uncompressed bytes of a tar archive.
@@ -203,8 +205,8 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
-	snowball := r.Header.Get(s3_constants.AmzMetaSnowballAutoExtract)
-	isTar := snowball != "" && snowball != "false" && isTarArchive(ra)
+	snowball := isSnowball(r)
+	isTar := snowball && isTarArchive(ra)
 	var zr *zip.Reader
 	var tarStream io.Reader
 	if isTar {
@@ -224,18 +226,22 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	// The extraction options are not metadata of the members.
-	prefix := strings.Trim(r.Header.Get(s3_constants.AmzMetaSnowballPrefix), "/")
-	ignoreDirs := strings.EqualFold(r.Header.Get(s3_constants.AmzMetaSnowballIgnoreDirs), "true")
-	ignoreErrors := strings.EqualFold(r.Header.Get(s3_constants.AmzMetaSnowballIgnoreErrors), "true")
-	for _, key := range []string{s3_constants.AmzMetaSnowballAutoExtract, s3_constants.AmzMetaSnowballPrefix,
-		s3_constants.AmzMetaSnowballIgnoreDirs, s3_constants.AmzMetaSnowballIgnoreErrors} {
-		r.Header.Del(key)
-	}
-	if prefix != "" {
-		if _, ok := filer.SanitizeMemberName(prefix); !ok {
-			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
-			return
+	prefix, ignoreDirs, ignoreErrors := "", false, false
+	if snowball {
+		ignoreDirs = strings.EqualFold(r.Header.Get(s3_constants.AmzMetaSnowballIgnoreDirs), "true")
+		ignoreErrors = strings.EqualFold(r.Header.Get(s3_constants.AmzMetaSnowballIgnoreErrors), "true")
+		if given := strings.Trim(r.Header.Get(s3_constants.AmzMetaSnowballPrefix), "/"); given != "" {
+			// Policies have to see the key that is written.
+			var ok bool
+			if prefix, ok = filer.SanitizeMemberName(given); !ok {
+				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+				return
+			}
+		}
+		// The options are not metadata of the members.
+		for _, key := range []string{s3_constants.AmzMetaSnowballAutoExtract, s3_constants.AmzMetaSnowballPrefix,
+			s3_constants.AmzMetaSnowballIgnoreDirs, s3_constants.AmzMetaSnowballIgnoreErrors} {
+			r.Header.Del(key)
 		}
 	}
 
@@ -341,7 +347,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}
 		result.Extracted = append(result.Extracted, &extractMemberResult{Name: memberKey, Size: memberSize, ETag: etag})
 	}
-	mkdirMember := func(r *http.Request, memberKey string) {
+	mkdirMember := func(memberKey string) {
 		// Policies see a directory marker under its S3 key, which ends with a slash.
 		if authCode := authorizeMember(r, memberKey+"/"); authCode != s3err.ErrNone {
 			fail(memberKey, authCode)
@@ -400,9 +406,9 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		// Unless errors are ignored, a member that fails fails the request:
 		// snowball clients read the status, not the report.
 		for failed == s3err.ErrNone || ignoreErrors {
-			if ctxErr := r.Context().Err(); ctxErr != nil {
-				result.Errors = append(result.Errors, ctxErr.Error())
-				break
+			if r.Context().Err() != nil {
+				s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+				return
 			}
 			header, nextErr := tr.Next()
 			if nextErr == io.EOF {
@@ -431,13 +437,15 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 				fail(header.Name, s3err.ErrInvalidRequest)
 				continue
 			}
+			if header.Typeflag == tar.TypeDir {
+				if !ignoreDirs {
+					mkdirMember(join(rel))
+				}
+				continue
+			}
 			memberRequest := r.WithContext(r.Context())
 			memberRequest.Header = tarMemberHeader(r.Header, header.PAXRecords)
-			if header.Typeflag != tar.TypeDir {
-				writeMember(memberRequest, rel, tr, header.Size)
-			} else if !ignoreDirs {
-				mkdirMember(memberRequest, join(rel))
-			}
+			writeMember(memberRequest, rel, tr, header.Size)
 		}
 		if failed != s3err.ErrNone && !ignoreErrors {
 			s3err.WriteErrorResponseWithMessage(w, r, failed, failedMember+": "+s3err.GetAPIError(failed).Description)
@@ -459,7 +467,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			}
 			if zf.FileInfo().IsDir() {
 				if !ignoreDirs {
-					mkdirMember(r, join(rel))
+					mkdirMember(join(rel))
 				}
 				continue
 			}

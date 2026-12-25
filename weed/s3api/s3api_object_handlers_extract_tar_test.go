@@ -4,7 +4,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -35,6 +37,10 @@ func makeTarArchive(t *testing.T, members ...*tar.Header) []byte {
 	require.NoError(t, tw.Close())
 	return buf.Bytes()
 }
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 func gzipped(t *testing.T, data []byte) []byte {
 	var buf bytes.Buffer
@@ -124,6 +130,16 @@ func TestSnowballTarSparseMember(t *testing.T) {
 	require.EqualValues(t, 65540, filer.entries["/buckets/b/f"].Attributes.FileSize)
 }
 
+func TestSnowballTarEmpty(t *testing.T) {
+	empty := makeTarArchive(t)
+	for name, body := range map[string][]byte{"tar": empty, "tar.gz": gzipped(t, empty)} {
+		s3a, filer := newExtractTestServer(t)
+		rec, keys := extractSnowball(t, s3a, filer, body)
+		require.Equal(t, http.StatusOK, rec.Code, "%s: %s", name, rec.Body.String())
+		require.Empty(t, keys)
+	}
+}
+
 func TestSnowballTarSkipsLinksAndDevices(t *testing.T) {
 	s3a, filer := newExtractTestServer(t)
 	rec, keys := extractSnowball(t, s3a, filer, makeTarArchive(t,
@@ -157,16 +173,33 @@ func TestSnowballTarMemberErrors(t *testing.T) {
 		})
 	}
 
-	t.Run("denied by bucket policy", func(t *testing.T) {
-		s3a, filer := newExtractTestServer(t)
-		engine := NewBucketPolicyEngine()
-		require.NoError(t, engine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[`+
-			`{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/secret"}]}`))
-		s3a.policyEngine = engine
-		rec, keys := extractSnowball(t, s3a, filer, makeTarArchive(t, &tar.Header{Name: "secret"}, &tar.Header{Name: "last"}))
-		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-		require.Contains(t, rec.Body.String(), "<Code>AccessDenied</Code>")
-		require.Empty(t, keys)
+	for prefix, member := range map[string]string{"": "secret/a", "secret": "a", `secret\nested`: "a"} {
+		t.Run("denied by bucket policy, prefix "+prefix, func(t *testing.T) {
+			s3a, filer := newExtractTestServer(t)
+			engine := NewBucketPolicyEngine()
+			require.NoError(t, engine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[`+
+				`{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/secret/*"}]}`))
+			s3a.policyEngine = engine
+			rec, keys := extractSnowball(t, s3a, filer, makeTarArchive(t, &tar.Header{Name: member}, &tar.Header{Name: "last"}),
+				s3_constants.AmzMetaSnowballPrefix, prefix)
+			require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+			require.Contains(t, rec.Body.String(), "<Code>AccessDenied</Code>")
+			require.Empty(t, keys)
+		})
+	}
+
+	t.Run("client gone", func(t *testing.T) {
+		s3a, _ := newExtractTestServer(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		body := makeTarArchive(t, &tar.Header{Name: "a"})
+		r := httptest.NewRequest(http.MethodPut, "/b/snowball.tar", bytes.NewReader(body)).WithContext(ctx)
+		r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true")
+		r.Header.Set(s3_constants.AmzMetaSnowballIgnoreErrors, "true")
+		// as soon as the upload is read
+		upload := io.MultiReader(bytes.NewReader(body), readerFunc(func([]byte) (int, error) { cancel(); return 0, io.EOF }))
+		rec := httptest.NewRecorder()
+		s3a.extractZipObject(rec, r, "b", "snowball.tar", upload)
+		require.Equal(t, http.StatusInternalServerError, rec.Code)
 	})
 }
 
@@ -189,6 +222,16 @@ func TestSnowballPrefixAndIgnoreDirs(t *testing.T) {
 	rec, keys = extractSnowball(t, s3a, filer, body, s3_constants.AmzMetaSnowballPrefix, "../other")
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	require.Empty(t, keys)
+
+	// Without the snowball header they are metadata like any other.
+	s3a, filer = newExtractTestServer(t)
+	r := httptest.NewRequest(http.MethodPut, "/b/a.zip?extract=zip", bytes.NewReader(makeZipArchive(t, map[string]string{"a": "x"})))
+	r.Header.Set(s3_constants.AmzMetaSnowballPrefix, "photos")
+	rec = httptest.NewRecorder()
+	s3a.extractZipObject(rec, r, "b", "a.zip", r.Body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, filer.entries, "/buckets/b/a")
+	require.Equal(t, "photos", string(filer.entries["/buckets/b/a"].Extended[s3_constants.AmzMetaSnowballPrefix]))
 }
 
 // A damaged or oversized archive is refused before any member is written.
@@ -196,14 +239,34 @@ func TestSnowballTarRefusedWhole(t *testing.T) {
 	plain := makeTarArchive(t, &tar.Header{Name: "a"}, &tar.Header{Name: "b"})
 	compressed := gzipped(t, plain)
 
+	// The map of an old GNU sparse member names 2 bytes, and it stores 1.
+	var torn bytes.Buffer
+	tw := tar.NewWriter(&torn)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "a", Typeflag: tar.TypeReg}))
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "sparse", Typeflag: tar.TypeReg, Size: 1, Format: tar.FormatGNU}))
+	_, err := tw.Write([]byte("x"))
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+	header := torn.Bytes()[512:1024]
+	header[156] = tar.TypeGNUSparse
+	copy(header[386:], "00000000000\x0000000000002\x00")
+	copy(header[483:], "00000000004\x00")
+	copy(header[148:], "        ")
+	sum := 0
+	for _, b := range header {
+		sum += int(b)
+	}
+	copy(header[148:], fmt.Sprintf("%06o\x00", sum))
+
 	var bomb bytes.Buffer
 	require.NoError(t, tar.NewWriter(&bomb).WriteHeader(&tar.Header{Name: "huge", Typeflag: tar.TypeReg, Size: 1<<40 + 1}))
 
 	for name, body := range map[string][]byte{
-		"tar cut inside a member": plain[:1024+512+3],
-		"gzip cut":                compressed[:len(compressed)-10],
-		"over the size cap":       bomb.Bytes(),
-		"gzip of no tar":          gzipped(t, []byte(strings.Repeat("not a tar", 100))),
+		"tar cut inside a member":  plain[:1024+512+3],
+		"gzip cut":                 compressed[:len(compressed)-10],
+		"over the size cap":        bomb.Bytes(),
+		"gzip of no tar":           gzipped(t, []byte(strings.Repeat("not a tar", 100))),
+		"sparse map past its data": torn.Bytes(),
 	} {
 		t.Run(name, func(t *testing.T) {
 			s3a, filer := newExtractTestServer(t)

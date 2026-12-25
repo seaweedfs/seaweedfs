@@ -98,8 +98,8 @@ func CheckZipLimits(zr *zip.Reader) error {
 }
 
 // CheckTarLimits reads a tar archive to its end and enforces the caps of
-// CheckZipLimits, so a truncated or oversized one is refused before any member
-// is written.
+// CheckZipLimits, so a damaged or oversized one is refused before any member is
+// written.
 func CheckTarLimits(r io.Reader) error {
 	tr := tar.NewReader(r)
 	var total int64
@@ -118,9 +118,16 @@ func CheckTarLimits(r io.Reader) error {
 			return fmt.Errorf("tar archive uncompressed size exceeds %d bytes", ZipExtractMaxBytes)
 		}
 		total += header.Size
+		// Next would skip the holes of a sparse member unchecked.
+		if _, err := io.Copy(io.Discard, tr); err != nil {
+			return err
+		}
 	}
 	// A compressed stream reports truncation or corruption only at its end.
-	_, err := io.Copy(io.Discard, io.LimitReader(r, zipSpoolMemoryLimit))
+	padding, err := io.Copy(io.Discard, io.LimitReader(r, zipSpoolMemoryLimit+1))
+	if err == nil && padding > zipSpoolMemoryLimit {
+		err = fmt.Errorf("tar archive has more than %d bytes after its end", zipSpoolMemoryLimit)
+	}
 	return err
 }
 
