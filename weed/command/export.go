@@ -142,7 +142,7 @@ func (scanner *VolumeFileScanner4Export) VisitNeedle(n *needle.Needle, offset in
 		if tarOutputFile != nil {
 			return writeFile(vid, n)
 		} else {
-			printNeedle(vid, n, scanner.version, false, offset, n.DiskSize(scanner.version))
+			printNeedle(vid, n, scanner.version, !found, offset, n.DiskSize(scanner.version))
 			return nil
 		}
 	}
