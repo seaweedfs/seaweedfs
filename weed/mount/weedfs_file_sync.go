@@ -404,12 +404,12 @@ func (e *linkNameRemovedError) Error() string {
 func (e *linkNameRemovedError) Unwrap() error { return e.refused }
 
 // followRemovedLink moves the handle off path, the name its flush was refused
-// at, when the filer no longer holds the handle's hard-linked file there and
-// this mount knows another name of it. Another client removed the name, and
+// at, when the filer no longer holds the handle's hard-linked file there but
+// has it at another name this mount knows. Another client removed the name, and
 // the flush ran before the delete's event arrived: the event would have moved
 // the handle the same way (followSurvivingLink). The write went through a name
 // that may still exist, so it is not failed over the one that is gone. With no
-// other name known here the refusal stands. The caller holds the handle's lock.
+// such other name the refusal stands. The caller holds the handle's lock.
 func (wfs *WFS) followRemovedLink(ctx context.Context, fh *FileHandle, path util.FullPath, commit *commitBudget) bool {
 	hardLinkId := fh.baseEntry.Load().GetHardLinkId()
 	if len(hardLinkId) == 0 {
@@ -432,13 +432,29 @@ func (wfs *WFS) followRemovedLink(ctx context.Context, fh *FileHandle, path util
 		// still a name of the file: refused over something else
 		return false
 	}
-	if !wfs.followSurvivingLink(fh, fh.inode, path) {
+	if !wfs.linkedElsewhere(ctx, fh.inode, path, hardLinkId) || !wfs.followSurvivingLink(fh, fh.inode, path) {
 		return false
 	}
 	wfs.invalidateKernelEntrySoon(path)
 	// The next attempt reads the survivor's stored entry before it publishes.
 	fh.linkRefresh = hardLinkId
 	return true
+}
+
+// linkedElsewhere reports whether the filer has the hard-linked file at a name
+// of inode other than path. Another client may have taken those names too. The
+// handle then keeps path: if the file was renamed from there, the event moves
+// the handle along, and the flush that waits for it succeeds.
+func (wfs *WFS) linkedElsewhere(ctx context.Context, inode uint64, path util.FullPath, hardLinkId []byte) bool {
+	for _, other := range wfs.inodeToPath.GetAllPaths(inode) {
+		if other == path {
+			continue
+		}
+		if stored, _, _, err := filer_pb.GetEntry(ctx, wfs, other); err == nil && bytes.Equal(stored.GetHardLinkId(), hardLinkId) {
+			return true
+		}
+	}
+	return false
 }
 
 // flushMetadataThrough is one attempt of flushMetadataToFiler, through the
