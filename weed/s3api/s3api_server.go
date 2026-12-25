@@ -451,10 +451,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 	}
 	iam.objectEntryForPolicy = func(r *http.Request, bucket, object string) (map[string][]byte, bool) {
 		entry, err := s3ApiServer.resolveObjectEntry(bucket, object, r.URL.Query().Get("versionId"))
-		if err != nil || entry == nil {
-			return nil, false
+		if err != nil {
+			return nil, errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
 		}
-		return entry.Extended, true
+		return entry.GetExtended(), true
 	}
 	// Through the bucket config cache (positive and negative entries), which
 	// the IAM path above has often just filled: a denied request costs no

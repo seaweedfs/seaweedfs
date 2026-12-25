@@ -52,13 +52,13 @@ func TestConditionKeyNamesIgnoreCase(t *testing.T) {
 
 // A deny is decided again, on the tags that the object has, only for a policy
 // that is found to name a tag.
-func TestHasExistingObjectTagDenyIgnoresCase(t *testing.T) {
+func TestHasExistingObjectTagConditionIgnoresCase(t *testing.T) {
 	engine := NewPolicyEngine()
 	if err := engine.SetBucketPolicy("b", `{"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Principal": "*", "Action": "s3:*",
 		"Resource": "arn:aws:s3:::b/*", "Condition": {"StringEquals": {"s3:existingobjecttag/Class": "secret"}}}]}`); err != nil {
 		t.Fatal(err)
 	}
-	if !engine.HasExistingObjectTagDeny("b") {
+	if !engine.HasExistingObjectTagCondition("b", PolicyEffectDeny) {
 		t.Error("the deny on an object tag was not found")
 	}
 }

@@ -111,9 +111,9 @@ func (engine *PolicyEngine) HasPolicyForBucket(bucketName string) bool {
 	return exists
 }
 
-// HasExistingObjectTagDeny reports whether the bucket policy has a Deny
-// statement conditioned on s3:ExistingObjectTag/<key>.
-func (engine *PolicyEngine) HasExistingObjectTagDeny(bucketName string) bool {
+// HasExistingObjectTagCondition reports whether the bucket policy has a
+// statement of this effect conditioned on s3:ExistingObjectTag/<key>.
+func (engine *PolicyEngine) HasExistingObjectTagCondition(bucketName string, effect PolicyEffect) bool {
 	engine.mutex.RLock()
 	context, exists := engine.contexts[bucketName]
 	engine.mutex.RUnlock()
@@ -121,7 +121,7 @@ func (engine *PolicyEngine) HasExistingObjectTagDeny(bucketName string) bool {
 		return false
 	}
 	for _, stmt := range context.policy.Statements {
-		if stmt.Statement.Effect != PolicyEffectDeny {
+		if stmt.Statement.Effect != effect {
 			continue
 		}
 		for _, conditionMap := range stmt.Statement.Condition {

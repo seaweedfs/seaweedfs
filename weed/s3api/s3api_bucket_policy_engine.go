@@ -91,8 +91,8 @@ func (bpe *BucketPolicyEngine) HasPolicyForBucket(bucket string) bool {
 	return bpe.engine.HasPolicyForBucket(bucket)
 }
 
-func (bpe *BucketPolicyEngine) HasExistingObjectTagDeny(bucket string) bool {
-	return bpe.engine.HasExistingObjectTagDeny(bucket)
+func (bpe *BucketPolicyEngine) HasExistingObjectTagCondition(bucket string, effect policy_engine.PolicyEffect) bool {
+	return bpe.engine.HasExistingObjectTagCondition(bucket, effect)
 }
 
 // GetBucketPolicy gets the policy for a bucket

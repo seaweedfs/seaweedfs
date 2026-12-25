@@ -747,6 +747,59 @@ func TestNegatedExistingObjectTagDenyDecidedOnObjectTags(t *testing.T) {
 	}
 }
 
+// An Allow conditioned on the object's existing tag is all this user has, so
+// the tags the object has decide alone.
+func TestExistingObjectTagAllowDecidedOnObjectTags(t *testing.T) {
+	const (
+		bucket    = "tag-bucket"
+		accessKey = "LOCALTAGKEY000000001"
+		secretKey = "local-tag-secret-for-loopback-only"
+	)
+	objects := map[string]map[string][]byte{
+		"public.txt":   {s3_constants.AmzObjectTaggingPrefix + "class": []byte("public")},
+		"secret.txt":   {s3_constants.AmzObjectTaggingPrefix + "class": []byte("secret")},
+		"untagged.txt": nil,
+	}
+	for condition, want := range map[string]map[string]s3err.ErrorCode{
+		`{"StringEquals":{"s3:ExistingObjectTag/class":"public"}}`: {
+			"public.txt": s3err.ErrNone, "secret.txt": s3err.ErrAccessDenied, "untagged.txt": s3err.ErrAccessDenied,
+			"missing.txt": s3err.ErrAccessDenied, "unreadable.txt": s3err.ErrAccessDenied,
+		},
+		`{"StringNotEquals":{"s3:ExistingObjectTag/class":"secret"}}`: {
+			"public.txt": s3err.ErrNone, "secret.txt": s3err.ErrAccessDenied, "untagged.txt": s3err.ErrNone,
+			"missing.txt": s3err.ErrNone, "unreadable.txt": s3err.ErrAccessDenied,
+		},
+		`{"Null":{"s3:ExistingObjectTag/class":"true"}}`: {
+			"public.txt": s3err.ErrAccessDenied, "secret.txt": s3err.ErrAccessDenied, "untagged.txt": s3err.ErrNone,
+			"missing.txt": s3err.ErrNone, "unreadable.txt": s3err.ErrAccessDenied,
+		},
+	} {
+		t.Run(condition, func(t *testing.T) {
+			iam := &IdentityAccessManagement{hashes: make(map[string]*sync.Pool), hashCounters: make(map[string]*int32)}
+			require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+				Identities: []*iam_pb.Identity{{Name: "reader", Credentials: []*iam_pb.Credential{{AccessKey: accessKey, SecretKey: secretKey}}}},
+			}))
+			iam.policyEngine = NewBucketPolicyEngine()
+			require.NoError(t, iam.policyEngine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[{
+				"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::`+bucket+`/*","Condition":`+condition+`}]}`))
+			iam.objectEntryForPolicy = func(r *http.Request, b, object string) (map[string][]byte, bool) {
+				key := strings.TrimPrefix(object, "/")
+				return objects[key], b == bucket && key != "unreadable.txt"
+			}
+			identity, _, found := iam.lookupByAccessKey(accessKey)
+			require.True(t, found)
+			for key, code := range want {
+				req := mustNewRequest(http.MethodGet, "http://127.0.0.1:9000/"+bucket+"/"+key, 0, nil, t)
+				require.NoError(t, signRequestV4(req, accessKey, secretKey))
+				req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": key})
+				_, got := iam.authRequest(req, s3_constants.ACTION_READ)
+				assert.Equal(t, code, got, key)
+				assert.Equal(t, code, iam.AuthorizeCopySource(req, identity, bucket, key, ""), "copy source %s", key)
+			}
+		})
+	}
+}
+
 // Only a Deny that reads the object's tags costs an entry lookup.
 func TestDenyWithoutExistingObjectTagSkipsEntryLookup(t *testing.T) {
 	const bucket = "ip-bucket"
@@ -756,7 +809,7 @@ func TestDenyWithoutExistingObjectTagSkipsEntryLookup(t *testing.T) {
 		 "Condition":{"StringNotEquals":{"aws:UserAgent":"scanner"}}},
 		{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::`+bucket+`/*",
 		 "Condition":{"StringEquals":{"s3:ExistingObjectTag/public":"yes"}}}]}`))
-	assert.False(t, engine.HasExistingObjectTagDeny(bucket))
+	assert.False(t, engine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectDeny))
 
 	lookups := 0
 	iam := &IdentityAccessManagement{policyEngine: engine}

@@ -91,7 +91,8 @@ type IdentityAccessManagement struct {
 	primeBucketForIAM func(bucket string) s3err.ErrorCode
 
 	// objectEntryForPolicy returns the extended attributes of the object a
-	// request names, for bucket policy conditions on its existing tags. Set by
+	// request names, for bucket policy conditions on its existing tags: none
+	// if there is no such object, false if they could not be read. Set by
 	// NewS3ApiServer; nil in tests.
 	objectEntryForPolicy func(r *http.Request, bucket, object string) (map[string][]byte, bool)
 
@@ -3311,23 +3312,29 @@ func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionI
 }
 
 // evaluateBucketPolicy evaluates the bucket policy before the handler reads
-// the object. Read that early, a negated condition on s3:ExistingObjectTag
-// sees no tag and would deny an object whose tag satisfies it, so a Deny is
-// decided again on the tags the object has. The returned request carries
-// those tags to the identity checks, which evaluate the mirrored bucket
-// policy again.
+// the object. Read that early, a condition on s3:ExistingObjectTag sees no
+// tag: a negated one matches every object and any other matches none. A policy
+// where that can change the answer is decided again on the tags the object
+// has. The returned request carries those tags to the identity checks, which
+// evaluate the mirrored bucket policy again.
 func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action, principal string, r *http.Request, claims map[string]interface{}) (policyReq *http.Request, allowed, evaluated bool, err error) {
 	allowed, evaluated, err = iam.policyEngine.EvaluatePolicy(bucket, object, action, principal, r, claims, nil)
-	if err != nil || !evaluated || allowed || object == "" || object == "/" ||
-		iam.objectEntryForPolicy == nil || !iam.policyEngine.HasExistingObjectTagDeny(bucket) {
+	// The tags can lift a denial only through a Deny, and give or take an
+	// access only through an Allow. A Deny they add is left to the handler.
+	effect := policy_engine.PolicyEffectAllow
+	if evaluated && !allowed {
+		effect = policy_engine.PolicyEffectDeny
+	}
+	if err != nil || object == "" || object == "/" ||
+		iam.objectEntryForPolicy == nil || !iam.policyEngine.HasExistingObjectTagCondition(bucket, effect) {
 		return r, allowed, evaluated, err
 	}
-	extended, found := servedObjectEntry(r, bucket, object)
-	if !found {
-		extended, found = iam.objectEntryForPolicy(r, bucket, object)
+	extended, known := servedObjectEntry(r, bucket, object)
+	if !known {
+		extended, known = iam.objectEntryForPolicy(r, bucket, object)
 	}
-	if !found {
-		return r, allowed, evaluated, err
+	if !known {
+		return r, false, evaluated, nil
 	}
 	r = r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), extended))
 	allowed, evaluated, err = iam.policyEngine.EvaluatePolicy(bucket, object, action, principal, r, claims, extended)
