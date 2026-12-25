@@ -837,6 +837,68 @@ func TestLocalRenameOverANotedNameKeepsItsNote(t *testing.T) {
 	}
 }
 
+// noteRaceWFS sets up a file a late rename left noted by /dir/e, which a file
+// made here since has: that one is closed and the name is looked up afresh.
+func noteRaceWFS(t *testing.T) (wfs *WFS, open func(name string, number uint64) *FileHandle, rename func(tsNs int64, from, to string, number uint64), second *FileHandle) {
+	wfs = newInvalidateTestWFS(t)
+	rename = func(tsNs int64, from, to string, number uint64) {
+		attributes := &filer_pb.FuseAttributes{Inode: number, Crtime: 1}
+		applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: to, Attributes: attributes}, NewParentPath: "/dir"}})
+	}
+	open = func(name string, number uint64) *FileHandle {
+		inode := wfs.inodeToPath.Lookup(util.FullPath("/dir").Child(name), 1, false, false, number, true)
+		fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Inode: number, Crtime: 1}}, 0, 0)
+		return fh
+	}
+	second = open("two", 88)
+	made, later := openUnpublishedCreate(t, wfs, "/dir/e", []byte("EEEE"))
+	rename(1510, "two", "e", 88)
+	wfs.fhMap.RemoveFileHandle(made.fh, later)
+	wfs.inodeToPath.Forget(later, 1, nil, nil)
+	wfs.inodeToPath.Lookup("/dir/e", 1, false, false, 88, true)
+	return
+}
+
+// moveWhileLocked renames /dir/e to /dir/b here while the test holds held's
+// lock, and runs during before it lets go.
+func moveWhileLocked(t *testing.T, wfs *WFS, held *FileHandle, during func()) {
+	lock := wfs.fhLockTable.AcquireLock("test", held.fh, util.ExclusiveLock)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wfs.moveRenamedLocally("/dir/e", "/dir/b", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "b", Attributes: &filer_pb.FuseAttributes{Inode: 88, Crtime: 1}}}, 0, "", nil, 1600)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	during()
+	wfs.fhLockTable.ReleaseLock(held.fh, lock)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the local rename did not finish")
+	}
+}
+
+// A later rename notes another open file by the destination while this mount's
+// rename of a noted file is checking it: the file stays where its note is.
+func TestLocalRenameOfANotedFileToANameNotedMeanwhile(t *testing.T) {
+	wfs, open, _, second := noteRaceWFS(t)
+	displaced := open("x", 99)
+	displaced.followedRename = followedRename{to: "/dir/b", tsNs: 1400}
+	wfs.fhMap.SetRenamedTo("/dir/b", displaced, 1400)
+	third := open("three", 66)
+	third.followedRename = followedRename{to: "/dir/b", tsNs: 1700}
+
+	moveWhileLocked(t, wfs, displaced, func() { wfs.fhMap.SetRenamedTo("/dir/b", third, 1700) })
+
+	if path := second.FullPath(); path != "/dir/e" || second.isDeleted || wfs.fhMap.FindRenamedTo("/dir/e") != second {
+		t.Errorf("the noted file publishes at %q, deleted %v, noted by /dir/e %v; want /dir/e, still noted there", path, second.isDeleted, wfs.fhMap.FindRenamedTo("/dir/e") == second)
+	}
+	if holder := wfs.fhMap.FindRenamedTo("/dir/b"); holder != third {
+		t.Errorf("/dir/b notes %v, want the file the later rename brought there", holder)
+	}
+}
+
 // Another mount renames a file over the name a late rename brought a file open
 // here to, while a file made here since has the name. The open file is
 // destroyed as by a rename over its inode: its handle must not publish there.

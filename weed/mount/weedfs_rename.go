@@ -1178,8 +1178,10 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 		noted.entryLock.Lock()
 		followed := false
 		if !later && wfs.followedOnlyTo(noted, oldPath, tsNs) && noted.holdsFileOf(renamed) {
-			wfs.followRename(noted, newPath, tsNs)
-			followed = !kept && wfs.fhMap.SetRenamedTo(newPath, noted, tsNs)
+			if kept || wfs.fhMap.SetRenamedTo(newPath, noted, tsNs) {
+				wfs.followRename(noted, newPath, tsNs)
+				followed = !kept
+			}
 		}
 		noted.entryLock.Unlock()
 		wfs.fhLockTable.ReleaseLock(noted.fh, lock)
