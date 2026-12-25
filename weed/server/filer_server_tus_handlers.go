@@ -27,6 +27,21 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 	// Set common TUS response headers
 	w.Header().Set("Tus-Resumable", TusVersion)
 
+	if origin := r.Header.Get("Origin"); origin != "" {
+		allowOrigin, allowed := fs.corsAllowOrigin(origin)
+		if !allowed {
+			writeJsonError(w, r, http.StatusForbidden, errors.New("origin not allowed"))
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Set("Access-Control-Allow-Methods", "POST, HEAD, PATCH, DELETE, OPTIONS")
+		// "*" never covers Authorization, and is taken literally for credentialed
+		// requests, so the headers are named.
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Tus-Resumable, Upload-Concat, Upload-Defer-Length, Upload-Length, Upload-Metadata, Upload-Offset, X-HTTP-Method-Override, X-Request-ID, *")
+		w.Header().Set("Access-Control-Expose-Headers", "Location, Upload-Offset, Upload-Length, Upload-Metadata, Upload-Concat, Tus-Resumable, Tus-Version, Tus-Extension, Tus-Max-Size")
+	}
+
 	// OPTIONS is capability discovery only and carries no data, so it is left
 	// unauthenticated like the main filer OPTIONS handler. Every other TUS method
 	// authenticates the credential first, then authorizes the server-stored
@@ -44,6 +59,12 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 			fs.writeUnauthorized(w, r)
 			return
 		}
+	}
+
+	// A browser preflights every URL it is about to use, upload URLs included.
+	if r.Method == http.MethodOptions {
+		fs.tusOptionsHandler(w, r)
+		return
 	}
 
 	// Route based on method and path
@@ -121,8 +142,6 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Handle creation endpoints (POST to /.tus/{path})
 	switch r.Method {
-	case http.MethodOptions:
-		fs.tusOptionsHandler(w, r)
 	case http.MethodPost:
 		if !authorizeFilerJwtPaths(r, claims, []string{fs.tusTargetPath(r)}) {
 			writeJsonError(w, r, http.StatusUnauthorized, errors.New("wrong jwt"))
@@ -271,6 +290,7 @@ func (fs *FilerServer) tusCreateHandler(w http.ResponseWriter, r *http.Request, 
 
 	// Handle creation-with-upload extension
 	// TUS requires Content-Length for uploads; reject chunked encoding
+	var bytesWritten int64
 	if r.Header.Get("Content-Type") == "application/offset+octet-stream" {
 		if r.ContentLength < 0 {
 			fs.deleteTusSession(ctx, uploadID)
@@ -279,7 +299,8 @@ func (fs *FilerServer) tusCreateHandler(w http.ResponseWriter, r *http.Request, 
 		}
 		if r.ContentLength > 0 {
 			// Upload data in the creation request
-			bytesWritten, uploadErr := fs.tusWriteData(ctx, r, session, 0, r.Body, r.ContentLength)
+			var uploadErr error
+			bytesWritten, uploadErr = fs.tusWriteData(ctx, r, session, 0, r.Body, r.ContentLength)
 			if uploadErr != nil {
 				// Cleanup session on failure
 				fs.deleteTusSession(ctx, uploadID)
@@ -291,27 +312,28 @@ func (fs *FilerServer) tusCreateHandler(w http.ResponseWriter, r *http.Request, 
 				http.Error(w, "Failed to write data", http.StatusInternalServerError)
 				return
 			}
-
-			// Update offset in response header
-			w.Header().Set("Upload-Offset", strconv.FormatInt(bytesWritten, 10))
-
-			// Check if upload is complete; a partial upload keeps its chunks for
-			// a later concatenation instead of landing at the target path.
-			if bytesWritten == session.Size && !session.isPartial() {
-				// Ensure the pinned session still exists, then refresh its chunks.
-				if err = fs.refreshTusSessionChunks(ctx, session); err != nil {
-					glog.Errorf("Failed to get updated TUS session: %v", err)
-					http.Error(w, "Failed to complete upload", http.StatusInternalServerError)
-					return
-				}
-				if err := fs.completeTusUpload(ctx, session); err != nil {
-					glog.Errorf("Failed to complete TUS upload: %v", err)
-					writeTusCompleteError(w, err)
-					return
-				}
-			}
 		}
-		// ContentLength == 0 is allowed, just proceed to respond
+		w.Header().Set("Upload-Offset", strconv.FormatInt(bytesWritten, 10))
+	}
+
+	// Check if upload is complete, as an empty one is with no PATCH to follow; a
+	// partial upload keeps its chunks for a later concatenation instead of
+	// landing at the target path.
+	if bytesWritten == session.Size && !session.isPartial() {
+		// A failure is answered without a Location, so the session would be lost.
+		// Ensure the pinned session still exists, then refresh its chunks.
+		if err = fs.refreshTusSessionChunks(ctx, session); err != nil {
+			fs.deleteTusSession(ctx, uploadID)
+			glog.Errorf("Failed to get updated TUS session: %v", err)
+			http.Error(w, "Failed to complete upload", http.StatusInternalServerError)
+			return
+		}
+		if err := fs.completeTusUpload(ctx, session); err != nil {
+			fs.deleteTusSession(ctx, uploadID)
+			glog.Errorf("Failed to complete TUS upload: %v", err)
+			writeTusCompleteError(w, err)
+			return
+		}
 	}
 
 	w.Header().Set("Location", uploadLocation)

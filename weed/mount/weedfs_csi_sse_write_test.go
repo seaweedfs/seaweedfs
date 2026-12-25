@@ -605,6 +605,34 @@ func TestCSISSES3WriteUpdatesMetaCache(t *testing.T) {
 	}
 }
 
+// Every open of the mount is direct, so the kernel does not sync a write that
+// asks for it: Write stores it before replying.
+func TestCSISSES3SynchronousWriteIsStored(t *testing.T) {
+	wfs, _, gw := newCSISSES3TestMount(t)
+
+	var createOut fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "sync.txt", &createOut); code != fuse.OK {
+		t.Fatalf("Create = %v, want OK", code)
+	}
+	write := func(flags uint32, offset int, payload string) {
+		t.Helper()
+		in := &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh,
+			Flags: flags, Offset: uint64(offset), Size: uint32(len(payload))}
+		if n, code := wfs.Write(nil, in, []byte(payload)); code != fuse.OK || int(n) != len(payload) {
+			t.Fatalf("Write = (%d, %v), want (%d, OK)", n, code, len(payload))
+		}
+	}
+	write(syscall.O_RDWR, 0, "buffered ")
+	if got, _ := gw.decrypted("/b/pvc1/sync.txt"); len(got) != 0 {
+		t.Fatalf("a write without O_SYNC stored %q", got)
+	}
+	write(syscall.O_RDWR|syscall.O_SYNC, len("buffered "), "synced")
+	if got, ok := gw.decrypted("/b/pvc1/sync.txt"); !ok || string(got) != "buffered synced" {
+		t.Fatalf("stored %q (%v) before the reply, want %q", got, ok, "buffered synced")
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+}
+
 func TestCSISSES3CreateRollbackOnGatewayFailure(t *testing.T) {
 	wfs, fakeFiler, gw := newCSISSES3TestMount(t)
 	gw.mu.Lock()

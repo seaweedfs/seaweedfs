@@ -994,7 +994,7 @@ func TestRequestObjectTagCondition(t *testing.T) {
 		{"header counts on a mount SSE-S3 write", "POST", "?weed-mount-sse-s3=tenant-a", nil, "department=engineering", PolicyResultAllow},
 		{"header is ignored on a part upload", "", "?partNumber=1&uploadId=x", nil, "department=engineering", PolicyResultIndeterminate},
 		{"header is ignored on multipart completion", "POST", "?uploadId=x", nil, "department=engineering", PolicyResultIndeterminate},
-		{"header is ignored on a directory marker", "", "/", nil, "department=engineering", PolicyResultIndeterminate},
+		{"header counts on a directory marker", "", "/", nil, "department=engineering", PolicyResultAllow},
 		{"header is ignored on an acl subresource", "", "?acl", nil, "department=engineering", PolicyResultIndeterminate},
 		{"header is ignored on a GET", "GET", "", nil, "department=engineering", PolicyResultIndeterminate},
 		{"header is ignored on a DELETE", "DELETE", "", nil, "department=engineering", PolicyResultIndeterminate},

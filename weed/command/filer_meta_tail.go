@@ -54,7 +54,7 @@ func runFilerMetaTail(cmd *Command, args []string) bool {
 		if strings.Contains(*tailPattern, "/") {
 			println("watch path pattern", *tailPattern)
 			filterFunc = func(dir, fname string) bool {
-				matched, err := filepath.Match(*tailPattern, dir+"/"+fname)
+				matched, err := filepath.Match(*tailPattern, string(util.NewFullPath(dir, fname)))
 				if err != nil {
 					fmt.Printf("error: %v", err)
 				}

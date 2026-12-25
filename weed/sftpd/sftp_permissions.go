@@ -69,7 +69,7 @@ type EntryAttributes struct {
 //   - nil if permission is granted, error otherwise
 func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 
-	if fs.user == nil {
+	if fs.currentPrincipal() == nil {
 		glog.V(0).Infof("permission denied. No user associated with the SftpServer.")
 		return errPermissionDenied
 	}
@@ -96,7 +96,8 @@ func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 // checkEntryPermission is CheckFilePermission for an entry already looked up
 // at path, so a caller can decide on the same entry it then acts on.
 func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, perm string) error {
-	if fs.user == nil {
+	p := fs.currentPrincipal()
+	if p == nil {
 		glog.V(0).Infof("permission denied. No user associated with the SftpServer.")
 		return errPermissionDenied
 	}
@@ -111,21 +112,21 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 	}
 
 	// Special case: root user always has permission
-	if fs.user.IsSuperuser() {
+	if p.Superuser() {
 		return nil
 	}
 
 	// Check if path is within user's home directory and has explicit permissions
-	if isPathInHomeDirectory(fs.user, path) {
+	if isPathInPrincipalHome(p, path) {
 		// Check if user has explicit permissions for this path
-		if HasExplicitPermission(fs.user, path, perm, entry.IsDirectory) {
+		if p.Allowed(path, perm, entry.IsDirectory) {
 			return nil
 		}
 	} else {
 		// For paths outside home directory or without explicit home permissions,
 		// check UNIX-style perms first
-		isOwner := fs.user.Uid == entry.Attributes.Uid
-		isGroup := fs.user.Gid == entry.Attributes.Gid
+		isOwner := p.Uid() == entry.Attributes.Uid
+		isGroup := p.Gid() == entry.Attributes.Gid
 		mode := os.FileMode(entry.Attributes.FileMode)
 
 		if HasUnixPermission(isOwner, isGroup, mode, entry.IsDirectory, perm) {
@@ -133,11 +134,11 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 		}
 
 		// Then check explicit ACLs
-		if HasExplicitPermission(fs.user, path, perm, entry.IsDirectory) {
+		if p.Allowed(path, perm, entry.IsDirectory) {
 			return nil
 		}
 	}
-	glog.V(0).Infof("permission denied for user %s on path %s for permission %s", fs.user.Username, path, perm)
+	glog.V(0).Infof("permission denied for user %s on path %s for permission %s", p.Name(), path, perm)
 	return errPermissionDenied
 }
 
@@ -147,12 +148,16 @@ func pathWithin(base, candidate string) bool {
 	return user.PathWithin(base, candidate)
 }
 
-// isPathInHomeDirectory checks if a path is in the user's home directory
-func isPathInHomeDirectory(user *user.User, path string) bool {
-	if user.HomeDir == "" {
+func isPathInPrincipalHome(p user.Principal, path string) bool {
+	if p == nil || p.HomeDir() == "" {
 		return true
 	}
-	return pathWithin(user.HomeDir, path)
+	return pathWithin(p.HomeDir(), path)
+}
+
+// isPathInHomeDirectory checks if a path is in the user's home directory
+func isPathInHomeDirectory(u *user.User, path string) bool {
+	return isPathInPrincipalHome(user.NewPrincipal(u), path)
 }
 
 // HasUnixPermission checks if the user has the required Unix permission

@@ -1,6 +1,7 @@
 package nvme_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 
@@ -78,6 +79,47 @@ func TestNVMeSMARTLogPage_ReturnsMinimalHealthLog(t *testing.T) {
 	}
 	if got := data[5]; got != 0 {
 		t.Fatalf("SMART percentage_used=%d want 0", got)
+	}
+}
+
+// Error Information and Firmware Slot are mandatory log pages (NVMe 1.3 §5.14).
+func TestNVMeErrorAndFirmwareSlotLogPages(t *testing.T) {
+	_, cli := newANAHarness(t, nil)
+
+	status, errorLog := cli.adminGetLogPage(t, 0x01, 15) // 16 dwords = one entry.
+	expectStatusSuccess(t, status, "GetLogPage(Error Information)")
+	if !bytes.Equal(errorLog, make([]byte, 64)) {
+		t.Fatalf("error log=%x want one unused entry", errorLog)
+	}
+
+	status, fwLog := cli.adminGetLogPage(t, 0x03, 127)
+	expectStatusSuccess(t, status, "GetLogPage(Firmware Slot)")
+	_, identify := cli.adminIdentify(t, 0x01, 0)
+	if len(fwLog) != 512 || fwLog[0] != 1 || !bytes.Equal(fwLog[8:16], identify[64:72]) {
+		t.Fatalf("firmware slot log len=%d, want slot 1 active with revision %q: %x", len(fwLog), identify[64:72], fwLog)
+	}
+}
+
+// A read past the end of a page gets the length it asked for, up to MDTS.
+func TestNVMeLogPageReadLengths(t *testing.T) {
+	_, cli := newANAHarness(t, nil)
+
+	status, errorLog := cli.adminGetLogPage(t, 0x01, 31) // 32 dwords = two entries.
+	expectStatusSuccess(t, status, "GetLogPage(Error Information, two entries)")
+	if !bytes.Equal(errorLog, make([]byte, 128)) {
+		t.Fatalf("error log=%x want 128 zero bytes", errorLog)
+	}
+
+	_, identify := cli.adminIdentify(t, 0x01, 0)
+	mdtsDwords := uint32(4096<<identify[77]) / 4
+	status, smart := cli.adminGetLogPage(t, 0x02, mdtsDwords-1)
+	expectStatusSuccess(t, status, "GetLogPage(SMART, MDTS)")
+	if len(smart) != int(mdtsDwords*4) {
+		t.Fatalf("SMART read of MDTS returned %d bytes, want %d", len(smart), mdtsDwords*4)
+	}
+	status, data := cli.adminGetLogPage(t, 0x02, mdtsDwords)
+	if sct, sc := uint8((status>>9)&0x07), uint8((status>>1)&0xFF); sct != nvme.SCTGeneric || sc != nvme.SCInvalidField || len(data) != 0 {
+		t.Fatalf("read past MDTS: status=0x%04x, %d bytes; want Invalid Field and no data", status, len(data))
 	}
 }
 

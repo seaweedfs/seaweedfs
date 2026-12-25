@@ -399,6 +399,7 @@ func (wfs *WFS) linkSource(path util.FullPath, source *filer_pb.Entry) (linked, 
 // updateLinkSource stores linked over expected. The unary RPC carries a
 // refusal in its status; over the stream the code is only recovered from text.
 func (wfs *WFS) updateLinkSource(dir string, linked, expected *filer_pb.Entry) (resp *filer_pb.UpdateEntryResponse, err error) {
+	defer wfs.lookupAnswers.change(util.NewFullPath(dir, linked.Name))()
 	request := &filer_pb.UpdateEntryRequest{
 		Directory:  dir,
 		Entry:      linked,

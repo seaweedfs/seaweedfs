@@ -72,7 +72,7 @@ func TestWritableChangesOnVacuumDrain(t *testing.T) {
 func TestWritableChangesOnEagerFullRemoval(t *testing.T) {
 	topo, dn, vl := registerWritableChangeVolume(t)
 
-	if !vl.RecordAssign(needle.VolumeId(1), int64(32*1024)) {
+	if _, full := vl.RecordAssign(needle.VolumeId(1), int64(32*1024)); !full {
 		t.Fatal("the assignment did not fill the volume")
 	}
 	if unwritable, _ := takeWritableChanges(t, topo); !slices.Equal(unwritable[dn.Url()], []uint32{1}) {

@@ -110,6 +110,18 @@ func (n NoncurrentVersionTransition) Set() bool { return n.set }
 // Set reports whether the Expiration element was present.
 func (e Expiration) Set() bool { return e.set }
 
+// HasDays reports whether the Expiration element has a Days, 0 included.
+func (e Expiration) HasDays() bool { return e.hasDays }
+
+// Set reports whether the NoncurrentVersionExpiration element was present.
+func (n NoncurrentVersionExpiration) Set() bool { return n.set }
+
+// Set reports whether the AbortIncompleteMultipartUpload element was present.
+func (a AbortIncompleteMultipartUpload) Set() bool { return a.set }
+
+// Val reports whether ExpiredObjectDeleteMarker is true.
+func (b ExpireDeleteMarker) Val() bool { return b.val }
+
 // MarshalXML encodes Prefix field into an XML form.
 func (p Prefix) MarshalXML(e *xml.Encoder, startElement xml.StartElement) error {
 	if !p.set {
@@ -219,7 +231,8 @@ type Expiration struct {
 	Date         ExpirationDate     `xml:"Date,omitempty"`
 	DeleteMarker ExpireDeleteMarker `xml:"ExpiredObjectDeleteMarker"`
 
-	set bool
+	set     bool
+	hasDays bool
 }
 
 // MarshalXML encodes expiration field into an XML form.
@@ -233,12 +246,19 @@ func (e Expiration) MarshalXML(enc *xml.Encoder, startElement xml.StartElement) 
 
 func (e *Expiration) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	type wrapper Expiration
-	var w wrapper
+	var w struct {
+		XMLName xml.Name `xml:"Expiration"`
+		wrapper
+		Days *int `xml:"Days"`
+	}
 	if err := d.DecodeElement(&w, &start); err != nil {
 		return err
 	}
-	*e = Expiration(w)
-	e.set = true
+	*e = Expiration(w.wrapper)
+	e.XMLName, e.set = w.XMLName, true
+	if w.Days != nil {
+		e.Days, e.hasDays = *w.Days, true
+	}
 	return nil
 }
 

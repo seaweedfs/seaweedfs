@@ -268,6 +268,13 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	// Include SSE response headers (important for bucket-default encryption)
 	s3a.setSSEResponseHeaders(w, r, sseMetadata)
 
+	location := fmt.Sprintf("%s://%s/", getRequestScheme(r), r.Host)
+	if !routedByVirtualHost(r) {
+		location += url.PathEscape(bucket) + "/"
+	}
+	location += urlPathEscape(object)
+	w.Header().Set("Location", location)
+
 	// Decide what http response to send depending on success_action_status parameter
 	switch successStatus {
 	case "201":
@@ -275,7 +282,7 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 			Bucket:   bucket,
 			Key:      object,
 			ETag:     `"` + etag + `"`,
-			Location: w.Header().Get("Location"),
+			Location: location,
 		}
 		s3err.WriteXMLResponse(w, r, http.StatusCreated, resp)
 		s3err.PostLog(r, http.StatusCreated, s3err.ErrNone)
@@ -287,6 +294,16 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		s3err.WriteEmptyResponse(w, r, http.StatusNoContent)
 	}
 
+}
+
+// routedByVirtualHost reports whether the router took the bucket from the host.
+func routedByVirtualHost(r *http.Request) bool {
+	route := mux.CurrentRoute(r)
+	if route == nil {
+		return false
+	}
+	host, err := route.GetHostTemplate()
+	return err == nil && strings.Contains(host, "{bucket")
 }
 
 // postPolicyReservedFormFields are multipart form fields that are part of the

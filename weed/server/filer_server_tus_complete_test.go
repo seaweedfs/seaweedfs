@@ -7,9 +7,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestFilerServer_completeTusUpload_OverlappingRecords verifies a session whose
@@ -153,5 +156,74 @@ func TestFilerServer_completeTusUpload_ReadOnlyTarget(t *testing.T) {
 	}
 	if consumed, checkErr := fs.isTusSessionConsumed(context.Background(), tusTestUploadID); checkErr != nil || consumed {
 		t.Fatalf("session consumed = %v (err %v), want false", consumed, checkErr)
+	}
+}
+
+// TestFilerServer_tusCreateHandler_EmptyUpload verifies an upload of no bytes is
+// complete once it is created: a client sends no PATCH for it.
+func TestFilerServer_tusCreateHandler_EmptyUpload(t *testing.T) {
+	for name, tc := range map[string]struct {
+		headers map[string]string
+		created bool
+		offset  string
+	}{
+		"creation":             {headers: nil, created: true},
+		"creation with upload": {headers: map[string]string{"Content-Type": "application/offset+octet-stream"}, created: true, offset: "0"},
+		"partial":              {headers: map[string]string{"Upload-Concat": TusConcatPartial}, created: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs, store := newTusTestServer(t, nil)
+			req := tusRequest(http.MethodPost, "/.tus/buckets/data/empty.txt", tc.headers, "")
+			req.Header.Set("Authorization", "Bearer "+signFilerToken(t, tusTestWriteKey, nil, nil))
+			req.Header.Set("Upload-Length", "0")
+			rec := httptest.NewRecorder()
+			fs.tusHandler(rec, req)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("POST = %d %s, want %d", rec.Code, rec.Body, http.StatusCreated)
+			}
+			if got := rec.Header().Get("Upload-Offset"); got != tc.offset {
+				t.Fatalf("Upload-Offset = %q, want %q", got, tc.offset)
+			}
+
+			entry, err := store.FindEntry(context.Background(), "/buckets/data/empty.txt")
+			if created := err == nil; created != tc.created {
+				t.Fatalf("file created = %v (%v), want %v", created, err, tc.created)
+			}
+			if tc.created && (entry.Size() != 0 || len(entry.GetChunks()) != 0) {
+				t.Fatalf("file has size %d and %d chunks, want an empty one", entry.Size(), len(entry.GetChunks()))
+			}
+			uploadID := strings.TrimPrefix(rec.Header().Get("Location"), "/.tus/.uploads/")
+			_, err = store.FindEntry(context.Background(), util.FullPath(fs.tusSessionInfoPath(uploadID)))
+			if kept := err == nil; kept == tc.created {
+				t.Fatalf("session kept = %v (%v), want %v", kept, err, !tc.created)
+			}
+		})
+	}
+}
+
+// TestFilerServer_tusCreateHandler_FailedCompletionLeavesNoSession verifies a
+// create request whose file cannot be written removes its session: the client
+// is not told where it is.
+func TestFilerServer_tusCreateHandler_FailedCompletionLeavesNoSession(t *testing.T) {
+	fs, store := newTusTestServer(t, nil)
+	if err := fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/data/", Worm: proto.Bool(true)}); err != nil {
+		t.Fatal(err)
+	}
+	kept := &filer.Entry{FullPath: "/buckets/data/kept.txt", WORMEnforcedAtTsNs: time.Now().UnixNano()}
+	if err := store.InsertEntry(context.Background(), kept); err != nil {
+		t.Fatal(err)
+	}
+	req := tusRequest(http.MethodPost, "/.tus/buckets/data/kept.txt", nil, "")
+	req.Header.Set("Authorization", "Bearer "+signFilerToken(t, tusTestWriteKey, nil, nil))
+	req.Header.Set("Upload-Length", "0")
+	rec := httptest.NewRecorder()
+	fs.tusHandler(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST = %d %s, want %d", rec.Code, rec.Body, http.StatusForbidden)
+	}
+	for path := range store.entries {
+		if strings.HasPrefix(path, fs.tusSessionDir()+"/") {
+			t.Errorf("session left behind: %s", path)
+		}
 	}
 }

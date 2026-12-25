@@ -1100,6 +1100,9 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		// Sampled before the read: a contiguous (unrefused) read delivers
 		// every event whose original timestamp is at or below this.
 		preMemDeliveryLowTsNs := fs.filer.MetaAggregator.PeerLowWatermarkTsNs()
+		// Before the read too: this event is not in the buffer it reads.
+		waitingTsNs := fs.filer.MetaAggregator.FirstWaitingEventTsNs()
+		ringHeadTsNs := aggBuffer.LastTsNs.Load()
 
 		diskReprobeDue := false
 		lastReadTime, isDone, readInMemoryLogErr = fs.filer.MetaAggregator.MetaLogBuffer.LoopProcessLogData(aggReaderName, lastReadTime, req.UntilNs, func() bool {
@@ -1163,6 +1166,24 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		}
 		if isDone {
 			if diskReprobeDue {
+				continue
+			}
+			if waitingTsNs == 0 || waitingTsNs > req.UntilNs {
+				waitingTsNs = fs.filer.MetaAggregator.FirstWaitingEventTsNs()
+			}
+			if waitingTsNs != 0 && waitingTsNs <= req.UntilNs {
+				// A read with an end stops at the end of the buffer, but an event
+				// it asks for was still waiting to be appended, or came to wait
+				// while it read.
+				heldAtTsNs = waitingTsNs
+				if !waitHeld("memory", deliveryChan) {
+					return nil
+				}
+				continue
+			}
+			if ringHeadTsNs < req.UntilNs && aggBuffer.LastTsNs.Load() > ringHeadTsNs && ctx.Err() == nil {
+				// An event that waited during the read can have been appended
+				// after the read saw the end, and before the look above.
 				continue
 			}
 			return nil
@@ -1271,7 +1292,7 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 	if upgradeOnRemotePeer == nil {
 		// A delegated SubscribeMetadata keeps reading every filer's log files:
 		// it stands in for the aggregated stream.
-		ctx = filer.WithOwnLogFiles(ctx)
+		ctx = filer.WithOwnLogFiles(ctx, req.ClientId == fs.filer.UniqueFilerId)
 	}
 
 	// use negative client id to differentiate from addClient()/deleteClient() used in SubscribeMetadata()
@@ -1635,6 +1656,11 @@ func (fs *FilerServer) maybeSendIdleHeartbeat(req *filer_pb.SubscribeMetadataReq
 		if logBuffer.LastTsNs.Load() > floorTsNs {
 			return lastHeartbeatNs
 		}
+	} else if fs.filer != nil && fs.filer.MetaAggregator != nil &&
+		(fs.filer.MetaAggregator.FirstWaitingEventTsNs() != 0 || logBuffer.LastTsNs.Load() > floorTsNs) {
+		// An event on its way to the subscriber still waits, or was appended
+		// since the check above. In this order none slips through between them.
+		return lastHeartbeatNs
 	}
 	if err := sender.Send(heartbeat); err != nil {
 		glog.V(0).Infof("=> idle heartbeat to %s: %v", req.ClientName, err)

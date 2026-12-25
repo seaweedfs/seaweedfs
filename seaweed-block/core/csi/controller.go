@@ -265,6 +265,9 @@ func (s *ControllerServer) ValidateVolumeCapabilities(ctx context.Context, req *
 		}
 		return nil, status.Errorf(codes.Internal, "lookup publish target: %v", err)
 	}
+	if !supportsVolumeCapabilities(req.GetVolumeCapabilities()) {
+		return &csipb.ValidateVolumeCapabilitiesResponse{Message: "unsupported volume capability"}, nil
+	}
 	return &csipb.ValidateVolumeCapabilitiesResponse{
 		Confirmed: &csipb.ValidateVolumeCapabilitiesResponse_Confirmed{
 			VolumeCapabilities: req.GetVolumeCapabilities(),
@@ -276,15 +279,9 @@ func volumeSpecFromCreateRequest(req *csipb.CreateVolumeRequest) (VolumeSpec, er
 	if req.GetName() == "" {
 		return VolumeSpec{}, status.Error(codes.InvalidArgument, "volume name is required")
 	}
-	size := req.GetCapacityRange().GetRequiredBytes()
-	if size <= 0 {
-		size = req.GetCapacityRange().GetLimitBytes()
-	}
-	if size <= 0 {
-		return VolumeSpec{}, status.Error(codes.InvalidArgument, "capacity is required")
-	}
-	if err := geometry.ValidateVolumeSize(uint64(size)); err != nil {
-		return VolumeSpec{}, status.Error(codes.InvalidArgument, err.Error())
+	size, err := capacityFromRange(req.GetCapacityRange())
+	if err != nil {
+		return VolumeSpec{}, err
 	}
 	if len(req.GetVolumeCapabilities()) == 0 {
 		return VolumeSpec{}, status.Error(codes.InvalidArgument, "volume capabilities are required")
@@ -310,7 +307,7 @@ func volumeSpecFromCreateRequest(req *csipb.CreateVolumeRequest) (VolumeSpec, er
 	}
 	return VolumeSpec{
 		VolumeID:          req.GetName(),
-		SizeBytes:         uint64(size),
+		SizeBytes:         size,
 		ReplicationFactor: rf,
 		Protocol:          protocol,
 		FrontendTransport: frontendTransport,
@@ -320,6 +317,31 @@ func volumeSpecFromCreateRequest(req *csipb.CreateVolumeRequest) (VolumeSpec, er
 		PVName:            req.GetParameters()["csi.storage.k8s.io/pv/name"],
 		StorageClass:      req.GetParameters()["csi.storage.k8s.io/storageclass/name"],
 	}, nil
+}
+
+// capacityFromRange picks a size in whole blocks within the CSI capacity
+// range: required_bytes rounded up, or else limit_bytes rounded down.
+func capacityFromRange(r *csipb.CapacityRange) (uint64, error) {
+	const block = 4096 // the master's volume block size
+	required, limit := r.GetRequiredBytes(), r.GetLimitBytes()
+	size := required
+	if size <= 0 {
+		size = limit
+	}
+	if size <= 0 {
+		return 0, status.Error(codes.InvalidArgument, "capacity is required")
+	}
+	rounded := uint64(size) / block * block
+	if required > 0 && rounded < uint64(size) {
+		rounded += block
+	}
+	if rounded == 0 || limit > 0 && rounded > uint64(limit) {
+		return 0, status.Errorf(codes.OutOfRange, "no multiple of %d bytes satisfies required_bytes %d and limit_bytes %d", block, required, limit)
+	}
+	if err := geometry.ValidateVolumeSize(rounded); err != nil {
+		return 0, status.Error(codes.OutOfRange, err.Error())
+	}
+	return rounded, nil
 }
 
 func frontendTransportFromParameters(protocol Protocol, params map[string]string) (FrontendTransport, error) {
@@ -377,7 +399,6 @@ func supportsVolumeCapabilities(caps []*csipb.VolumeCapability) bool {
 		}
 		switch cap.GetAccessType().(type) {
 		case *csipb.VolumeCapability_Mount:
-		case *csipb.VolumeCapability_Block:
 		default:
 			return false
 		}

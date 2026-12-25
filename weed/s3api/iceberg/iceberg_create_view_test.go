@@ -257,17 +257,25 @@ func TestCreateViewDuplicateDoesNotClobberMetadata(t *testing.T) {
 	// short-circuit so the persisted v1.metadata.json stays byte-for-byte intact.
 	w = httptest.NewRecorder()
 	s.handleCreateView(w, newCreateViewRequest(t, "ns", "v", "SELECT 2"))
-	if w.Code != http.StatusOK {
-		t.Fatalf("duplicate create status = %d, want 200 (body: %s)", w.Code, w.Body.String())
-	}
+	requireViewAlreadyExists(t, w)
 	if got := fc.entries[metadataKey].Content; !bytes.Equal(got, original) {
 		t.Fatalf("duplicate create clobbered stored metadata:\n got %s\nwant %s", got, original)
 	}
 }
 
-// A view create that loses the race for its name answers with the view the
-// catalog registered and leaves no metadata of its own.
-func TestCreateViewThatLosesTheRaceReturnsTheRegisteredView(t *testing.T) {
+func requireViewAlreadyExists(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want %d (body: %s)", w.Code, http.StatusConflict, w.Body.String())
+	}
+	if got := decodeIcebergError(t, w); got.Type != "AlreadyExistsException" || got.Code != http.StatusConflict {
+		t.Errorf("error = %+v, want AlreadyExistsException/409", got)
+	}
+}
+
+// A view create that loses the race for its name is told the name is taken,
+// leaves no metadata of its own, and keeps the registered view.
+func TestCreateViewThatLosesTheRaceIsRefused(t *testing.T) {
 	const bucket = "warehouse"
 	fc := newMemFiler()
 	seedNamespace(fc, bucket, "ns", s3_constants.AccountAdminId)
@@ -279,9 +287,10 @@ func TestCreateViewThatLosesTheRaceReturnsTheRegisteredView(t *testing.T) {
 	second := httptest.NewRecorder()
 	s.handleCreateView(second, newCreateViewRequest(t, "ns", "v", "SELECT 2"))
 
-	won, lost := decodeCreated(t, first), decodeCreated(t, second)
-	if lost != won {
-		t.Errorf("losing create answered %+v, want the registered view %+v", lost, won)
+	won := decodeCreated(t, first)
+	requireViewAlreadyExists(t, second)
+	if _, ok := fc.entries[path.Join(s3tables.TablesPath, strings.TrimPrefix(won.MetadataLocation, "s3://"))]; !ok {
+		t.Error("losing create removed the registered view's metadata")
 	}
 	for p, entry := range fc.entries {
 		if !entry.IsDirectory && strings.HasSuffix(p, ".metadata.json") && p != path.Join(s3tables.TablesPath, strings.TrimPrefix(won.MetadataLocation, "s3://")) {
@@ -329,7 +338,7 @@ func (f *metadataWriteFiler) CreateEntry(ctx context.Context, in *filer_pb.Creat
 }
 
 // A create that stops before its metadata file is stored must leave no view
-// behind: a retry would answer 200 with a metadata-location holding nothing.
+// behind: its metadata-location would hold nothing.
 func TestCreateViewStoresTheMetadataFileBeforeTheViewIsVisible(t *testing.T) {
 	const bucket = "warehouse"
 	fc := newMemFiler()

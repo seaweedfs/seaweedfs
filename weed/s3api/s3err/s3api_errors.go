@@ -133,6 +133,7 @@ const (
 	ErrTooManyRequest
 	ErrRequestBytesExceed
 	ErrServiceUnavailable
+	ErrStorageFull
 
 	OwnershipControlsNotFoundError
 	ErrNoSuchTagSet
@@ -693,6 +694,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Code:           "ServiceUnavailable",
 		Description:    "Service Unavailable",
 		HTTPStatusCode: http.StatusServiceUnavailable,
+	},
+	ErrStorageFull: {
+		Code:           "InsufficientStorage",
+		Description:    "The cluster has no free space left for this write. Delete objects or add storage to proceed.",
+		HTTPStatusCode: http.StatusInsufficientStorage,
 	},
 
 	OwnershipControlsNotFoundError: {

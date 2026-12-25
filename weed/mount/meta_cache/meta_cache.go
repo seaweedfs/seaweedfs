@@ -297,6 +297,13 @@ func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPa
 		// there would just accumulate.
 		oldDir, _ := oldPath.DirAndName()
 		if versionTsNs != 0 && (allowUncachedInsert || mc.isCachedFn(util.FullPath(oldDir))) {
+			if entry == nil && removal.Inode == 0 && len(removal.HardLinkId) == 0 && removal.RenamedTo == "" {
+				// The second response of a rename has only the name, and the
+				// first vacated it: keep what that one said of the file.
+				if recorded, found := mc.recordedRemovalLocked(ctx, oldPath); found {
+					removal = recorded
+				}
+			}
 			mc.setEntryTombstoneLocked(ctx, oldPath, versionTsNs, removal)
 		} else {
 			mc.clearEntryVersionLocked(ctx, oldPath)
@@ -790,6 +797,12 @@ func (mc *MetaCache) RemovedSince(ctx context.Context, fp util.FullPath, tsNs in
 	if mc.entryExistsLocked(ctx, fp) {
 		return EntryInvalidation{}, false
 	}
+	removal, found := mc.recordedRemovalLocked(ctx, fp)
+	return removal, found && removal.TsNs >= tsNs
+}
+
+// recordedRemovalLocked returns the removal the tombstone at fp describes.
+func (mc *MetaCache) recordedRemovalLocked(ctx context.Context, fp util.FullPath) (EntryInvalidation, bool) {
 	value, err := mc.localStore.KvGet(ctx, entryVersionKey(fp))
 	if err != nil || len(value) < 17 || !isTombstoneRecord(value) {
 		return EntryInvalidation{}, false
@@ -801,7 +814,7 @@ func (mc *MetaCache) RemovedSince(ctx context.Context, fp util.FullPath, tsNs in
 		RenamedTo: util.FullPath(value[17:]),
 	}
 	removal.Deleted = removal.RenamedTo == ""
-	return removal, removal.TsNs >= tsNs
+	return removal, true
 }
 
 // FindEntryOrRemoval is FindEntry for a caller that takes a miss to mean the

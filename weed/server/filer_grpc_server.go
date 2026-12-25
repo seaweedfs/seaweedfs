@@ -144,6 +144,8 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 					pbEntry.Attributes.FileSize = filer.FileSize(pbEntry)
 				}
 				pbEntry.Chunks = nil
+			} else if req.ChunksAsEtag {
+				filer.ChunksToETag(pbEntry)
 			}
 			resp := &filer_pb.ListEntriesResponse{
 				Entry: pbEntry,
@@ -2056,6 +2058,9 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	fullpath := util.NewFullPath(req.Directory, req.EntryName)
 	key := entryRouteKey(fullpath)
 	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
+	if len(req.GetChunks()) > 0 && len(req.GetResendChunks()) > 0 {
+		return nil, status.Error(codes.InvalidArgument, "an append is sent with chunks or resend_chunks, not both")
+	}
 	moved := req.IsMoved
 	if moved {
 		if err := fs.checkForwardedWrite(ctx, key); err != nil {
@@ -2166,6 +2171,17 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	} else if err != nil {
 		return nil, err
 	}
+	resend := len(req.GetResendChunks()) > 0
+	if resend {
+		missing, err := fs.appendResendMissing(ctx, fullpath, entry.GetChunks(), req)
+		if err != nil {
+			return nil, err
+		}
+		if len(missing) == 0 {
+			return &filer_pb.AppendToEntryResponse{LogTsNs: fs.filer.LogFenceTsNs(), ResendChecked: true}, nil
+		}
+		req.Chunks = missing
+	}
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return &filer_pb.AppendToEntryResponse{}, err
 	}
@@ -2181,6 +2197,26 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		}
 	} else if err := checkAppendStoredRepresentation(entry, req.GetChunks()); err != nil {
 		return &filer_pb.AppendToEntryResponse{}, err
+	}
+	if !resend {
+		listed, landed, err := fs.appendResendListed(ctx, entry.GetChunks(), req.Chunks)
+		if err != nil {
+			// Nothing is stored: the caller may send it again.
+			return &filer_pb.AppendToEntryResponse{}, status.Errorf(codes.Unavailable, "read the manifests of %s for a resend: %v", fullpath, err)
+		}
+		if landed {
+			// A first send that arrives after its resend. Its chunks that are
+			// in the entry already are not added a second time: only the
+			// caller's own append lists them, as nobody else has their file ids.
+			var interleaved bool
+			req.Chunks, interleaved = filer_pb.AppendRunUnlisted(req.Chunks, listed)
+			if interleaved {
+				glog.WarningfCtx(ctx, "AppendToEntry %s: some chunks of this append are in the entry, but not as its leading part; appending all", fullpath)
+			}
+			if len(req.Chunks) == 0 {
+				return &filer_pb.AppendToEntryResponse{LogTsNs: fs.filer.LogFenceTsNs()}, nil
+			}
+		}
 	}
 	offset = int64(entry.Size())
 
@@ -2225,7 +2261,62 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	writeCtx, eventSink := filer.WithMetadataEventSink(context.Background())
 	err = fs.filer.CreateEntry(writeCtx, entry, nil, false, false, req.GetSignatures(), false, fs.filer.MaxFilenameLength)
 
-	return &filer_pb.AppendToEntryResponse{LogTsNs: eventSink.Last().GetTsNs()}, err
+	return &filer_pb.AppendToEntryResponse{LogTsNs: eventSink.Last().GetTsNs(), ResendChecked: resend}, err
+}
+
+// appendResendMissing returns the chunks of req's resend that entryChunks does
+// not list yet, at top level or in a manifest, or refuses the resend, storing
+// nothing, when the record may be in the entry under other ids. The caller
+// holds the entry's locks, so a rewrite cannot come between the check and the
+// append.
+func (fs *FilerServer) appendResendMissing(ctx context.Context, fullpath util.FullPath, entryChunks []*filer_pb.FileChunk, req *filer_pb.AppendToEntryRequest) ([]*filer_pb.FileChunk, error) {
+	listed := filer_pb.ListedFileIds(entryChunks)
+	if filer.HasChunkManifest(entryChunks) {
+		data, manifests, err := filer.ResolveChunkManifest(ctx, fs.lookupFileId, entryChunks, 0, math.MaxInt64, fs.filer.MasterClient, false)
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "read the manifests of %s for a resend: %v", fullpath, err)
+		}
+		maps.Copy(listed, filer_pb.ListedFileIds(data))
+		maps.Copy(listed, filer_pb.ListedFileIds(manifests))
+	}
+	missing, rewritten := filer_pb.AppendResendMissing(req.GetResendChunks(), req.GetResendBaseFileIds(), listed)
+	if rewritten {
+		return nil, &appendConditionRefused{st: status.Newf(codes.FailedPrecondition, "%s changed since the append was first sent: not sending it again", fullpath)}
+	}
+	return missing, nil
+}
+
+// appendResendListed returns the file ids of entryChunks that a resend of
+// chunks may find there: the top-level ones, and those of the manifests folded
+// since chunks[0] was written. A fold gives its manifest the latest time of the
+// chunks it takes, so an older manifest cannot hold chunks[0], and a first
+// send, with nothing folded since its chunks were written, reads none. resend
+// is true when chunks[0] is among them.
+func (fs *FilerServer) appendResendListed(ctx context.Context, entryChunks, chunks []*filer_pb.FileChunk) (listed map[string]struct{}, resend bool, err error) {
+	listed = filer_pb.ListedFileIds(entryChunks)
+	if len(chunks) == 0 {
+		return listed, false, nil
+	}
+	first := filer_pb.FileIdOf(chunks[0])
+	if _, found := listed[first]; found || chunks[0].GetModifiedTsNs() <= 0 {
+		return listed, found, nil
+	}
+	var folded []*filer_pb.FileChunk
+	for _, c := range entryChunks {
+		if c.GetIsChunkManifest() && c.GetModifiedTsNs() >= chunks[0].GetModifiedTsNs() {
+			folded = append(folded, c)
+		}
+	}
+	if len(folded) == 0 {
+		return listed, false, nil
+	}
+	data, _, err := filer.ResolveChunkManifest(ctx, fs.lookupFileId, folded, 0, math.MaxInt64, fs.filer.MasterClient, false)
+	if err != nil {
+		return nil, false, err
+	}
+	maps.Copy(listed, filer_pb.ListedFileIds(data))
+	_, resend = listed[first]
+	return listed, resend, nil
 }
 
 // appendConditionRefusal refuses an append whose must_exist or expected_inode

@@ -19,7 +19,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/seaweedfs/seaweedfs/weed/util/buffer_pool"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -145,23 +147,7 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	isUnchanged, writeError := topology.ReplicatedWrite(context.WithoutCancel(ctx), vs.GetMaster, vs.grpcDialOption, vs.store, volumeId, reqNeedle, r, vs.replicaJwt(r, vid, fid, writeSigningKey), vs.replicaContentMd5(reqNeedle, contentMd5), vs.replicaContentCrc32c(reqNeedle, r.Header.Get(needle.ContentCrc32cHeader)))
 	if writeError != nil {
 		stats.VolumeServerFileWriteFailures.Inc()
-		status := http.StatusInternalServerError
-		switch {
-		case errors.Is(writeError, storage.ErrorReadOnly):
-			status = http.StatusConflict
-		case operation.IsUploadOverloaded(writeError):
-			// A replica refused its forward for lack of upload budget. The
-			// client gets the same 503 a refusal here would give it, so it
-			// backs off and retries on a fresh assignment instead of taking a
-			// server fault. The local copy may have landed already, as it is
-			// written alongside the forwards: the outcome header stays unset.
-			status = http.StatusServiceUnavailable
-			w.Header().Set("Retry-After", "1")
-		}
-		if errors.Is(writeError, topology.ErrorWriteRefused) {
-			w.Header().Set(util_http.WriteOutcomeHeader, util_http.WriteOutcomeRefusedBeforeAppend)
-		}
-		writeJsonError(w, r, status, writeError)
+		writeJsonError(w, r, replicatedWriteFailure(w, writeError), writeError)
 		return
 	}
 
@@ -207,11 +193,21 @@ func (vs *VolumeServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	ecVolume, hasEcVolume := vs.store.FindEcVolume(volumeId)
 
 	if hasEcVolume {
-		count, err := vs.store.DeleteEcShardNeedle(ecVolume, n, cookie)
-		if errors.Is(err, storage.ErrorDeleted) {
-			// Already gone. The non-EC path below answers 404 from its
-			// ReadVolumeNeedle pre-check rather than counting a write failure,
-			// and callers fold that 404 into success.
+		var count int64
+		_, err := vs.store.DeleteEcShardNeedle(ecVolume, n, func() error {
+			var ok bool
+			if count, ok = vs.prepareDelete(w, r, n, cookie); !ok {
+				return errDeleteRefused
+			}
+			return nil
+		})
+		if errors.Is(err, errDeleteRefused) {
+			return
+		}
+		if errors.Is(err, storage.ErrorDeleted) || errors.Is(err, erasure_coding.NotFoundError) {
+			// Already gone or never there. The non-EC path below answers 404
+			// from its ReadVolumeNeedle pre-check rather than counting a write
+			// failure, and callers fold that 404 into success.
 			m := make(map[string]uint32)
 			m["size"] = 0
 			writeJsonQuiet(w, r, http.StatusNotFound, m)
@@ -251,28 +247,9 @@ func (vs *VolumeServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if n.Cookie != cookie {
-		glog.V(0).Infoln("delete", r.URL.Path, "with unmaching cookie from ", r.RemoteAddr, "agent", r.UserAgent())
-		writeJsonError(w, r, http.StatusBadRequest, errors.New("File Random Cookie does not match."))
+	count, prepared := vs.prepareDelete(w, r, n, cookie)
+	if !prepared {
 		return
-	}
-
-	count := int64(n.Size)
-
-	if n.IsChunkedManifest() {
-		chunkManifest, e := operation.LoadChunkManifest(n.Data, n.IsCompressed())
-		if e != nil {
-			stats.VolumeServerFileWriteFailures.Inc()
-			writeJsonError(w, r, http.StatusInternalServerError, fmt.Errorf("Load chunks manifest error: %v", e))
-			return
-		}
-		// make sure all chunks had deleted before delete manifest
-		if e := chunkManifest.DeleteChunks(vs.GetMaster, false, vs.grpcDialOption); e != nil {
-			stats.VolumeServerFileWriteFailures.Inc()
-			writeJsonError(w, r, http.StatusInternalServerError, fmt.Errorf("Delete chunks error: %v", e))
-			return
-		}
-		count = chunkManifest.Size
 	}
 
 	n.LastModified = uint64(time.Now().Unix())
@@ -287,6 +264,39 @@ func (vs *VolumeServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 
 	writeDeleteResult(err, count, w, r)
 
+}
+
+var errDeleteRefused = errors.New("delete refused")
+
+// prepareDelete checks the cookie of the needle read into n and deletes the
+// chunks of a manifest. It returns the size the delete answers with, or false
+// after answering the failure.
+func (vs *VolumeServer) prepareDelete(w http.ResponseWriter, r *http.Request, n *needle.Needle, cookie types.Cookie) (int64, bool) {
+	if n.Cookie != cookie {
+		glog.V(0).Infoln("delete", r.URL.Path, "with unmaching cookie from ", r.RemoteAddr, "agent", r.UserAgent())
+		writeJsonError(w, r, http.StatusBadRequest, errors.New("File Random Cookie does not match."))
+		return 0, false
+	}
+
+	count := int64(n.Size)
+
+	if n.IsChunkedManifest() {
+		chunkManifest, e := operation.LoadChunkManifest(n.Data, n.IsCompressed())
+		if e != nil {
+			stats.VolumeServerFileWriteFailures.Inc()
+			writeJsonError(w, r, http.StatusInternalServerError, fmt.Errorf("Load chunks manifest error: %v", e))
+			return 0, false
+		}
+		// make sure all chunks had deleted before delete manifest
+		if e := chunkManifest.DeleteChunks(vs.GetMaster, false, vs.grpcDialOption); e != nil {
+			stats.VolumeServerFileWriteFailures.Inc()
+			writeJsonError(w, r, http.StatusInternalServerError, fmt.Errorf("Delete chunks error: %v", e))
+			return 0, false
+		}
+		count = chunkManifest.Size
+	}
+
+	return count, true
 }
 
 // deleteReadOption returns the read option used by deletes: read only the
@@ -319,4 +329,33 @@ func SetEtag(w http.ResponseWriter, etag string) {
 			w.Header().Set("ETag", "\""+etag+"\"")
 		}
 	}
+}
+
+// replicatedWriteFailure sets the headers for a failed ReplicatedWrite and
+// returns its status: 409 for a read-only volume, 503 with Retry-After for a
+// replica that is behind or refused its forward, 500 otherwise; a refusal before anything was
+// appended also says so (util_http.WriteOutcomeHeader).
+func replicatedWriteFailure(w http.ResponseWriter, writeError error) int {
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(writeError, storage.ErrorReadOnly):
+		status = http.StatusConflict
+	case operation.IsUploadOverloaded(writeError):
+		// A replica refused its forward for lack of upload budget. The
+		// client gets the same 503 a refusal here would give it, so it
+		// backs off and retries on a fresh assignment instead of taking a
+		// server fault. The local copy may have landed already, as it is
+		// written alongside the forwards: the outcome header stays unset.
+		status = http.StatusServiceUnavailable
+		w.Header().Set("Retry-After", "1")
+	}
+	if errors.Is(writeError, topology.ErrorWriteRefused) {
+		w.Header().Set(util_http.WriteOutcomeHeader, util_http.WriteOutcomeRefusedBeforeAppend)
+	}
+	var behind *topology.ReplicaQueueError
+	if errors.As(writeError, &behind) {
+		status = http.StatusServiceUnavailable
+		w.Header().Set("Retry-After", retryAfterSeconds(behind.Wait))
+	}
+	return status
 }

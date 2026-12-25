@@ -9875,6 +9875,7 @@ mod tests {
             inflight_download_bytes: std::sync::atomic::AtomicI64::new(0),
             upload_notify: tokio::sync::Notify::new(),
             upload_intakes: Default::default(),
+            upload_pace: crate::server::upload_pace::UploadPace::default(),
             download_notify: tokio::sync::Notify::new(),
             data_center: String::new(),
             rack: String::new(),
@@ -10059,6 +10060,7 @@ mod tests {
             inflight_download_bytes: std::sync::atomic::AtomicI64::new(0),
             upload_notify: tokio::sync::Notify::new(),
             upload_intakes: Default::default(),
+            upload_pace: crate::server::upload_pace::UploadPace::default(),
             download_notify: tokio::sync::Notify::new(),
             data_center: String::new(),
             rack: String::new(),
@@ -16012,6 +16014,7 @@ mod tests {
             inflight_download_bytes: std::sync::atomic::AtomicI64::new(0),
             upload_notify: tokio::sync::Notify::new(),
             upload_intakes: Default::default(),
+            upload_pace: crate::server::upload_pace::UploadPace::default(),
             download_notify: tokio::sync::Notify::new(),
             data_center: String::new(),
             rack: String::new(),
@@ -18436,11 +18439,12 @@ mod tests {
         {
             let store = service.state.store.read().unwrap();
             let (_, volume) = store.find_volume(VolumeId(1)).unwrap();
+            let data = br#"{"size":1234,"chunks":[]}"#.to_vec();
             let mut manifest = Needle {
                 id: NeedleId(12),
                 cookie: Cookie(0x5566),
-                data: b"[]".to_vec(),
-                data_size: 2,
+                data_size: data.len() as u32,
+                data,
                 ..Needle::default()
             };
             manifest.set_is_chunk_manifest();
@@ -18799,6 +18803,44 @@ mod tests {
         );
     }
 
+    /// Go's TestDeleteHandlerOnEcVolume: an HTTP delete on an EC volume answers
+    /// as one on a normal volume does.
+    #[tokio::test]
+    async fn test_http_delete_on_ec_volume() {
+        let (service, _tmp) = ec_1_with_a_manifest_needle().await;
+        let plain_size = {
+            let store = service.state.store.read().unwrap();
+            let ecv = store.find_ec_volume(VolumeId(1)).unwrap();
+            ecv.find_needle_from_ecx(NeedleId(11)).unwrap().unwrap().1.0
+        };
+        let refused = r#"{"error":"File Random Cookie does not match."}"#.to_string();
+        for (needle_id, cookie, status, body) in [
+            (12345, 0x3344, 404, r#"{"size":0}"#.to_string()),
+            (11, 0x9999, 400, refused.clone()),
+            (11, 0, 400, refused.clone()),
+            (12, 0, 400, refused),
+            (11, 0x3344, 202, format!(r#"{{"size":{plain_size}}}"#)),
+            (12, 0x5566, 202, r#"{"size":1234}"#.to_string()),
+        ] {
+            let fid = needle::FileId::new(VolumeId(1), NeedleId(needle_id), Cookie(cookie));
+            let request = axum::http::Request::builder()
+                .method(axum::http::Method::DELETE)
+                .uri(format!("/{fid}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = crate::server::handlers::delete_handler(
+                axum::extract::State(service.state.clone()),
+                request,
+            )
+            .await;
+            assert_eq!(response.status().as_u16(), status, "{fid}");
+            let answered = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&answered), body, "{fid}");
+        }
+    }
+
     /// Batch atomicity: mount pre-validates the ENTIRE shard_ids before
     /// acquiring the write lock or mounting anything. A batch like [0, 32]
     /// must fail with InvalidArgument and mount NOTHING — not the valid
@@ -19120,6 +19162,7 @@ mod tests {
             inflight_download_bytes: std::sync::atomic::AtomicI64::new(0),
             upload_notify: tokio::sync::Notify::new(),
             upload_intakes: Default::default(),
+            upload_pace: crate::server::upload_pace::UploadPace::default(),
             download_notify: tokio::sync::Notify::new(),
             data_center: String::new(),
             rack: String::new(),

@@ -19,7 +19,11 @@ func (fs *FilerServer) ListEntriesRecursive(req *filer_pb.ListEntriesRecursiveRe
 	}
 	_, err := fs.filer.StreamListRecursiveEntries(stream.Context(), util.FullPath(req.Directory), util.FullPath(req.StartFrom), req.Prefix, limit, func(entry *filer.Entry) (bool, error) {
 		dir, _ := entry.FullPath.DirAndName()
-		if err := stream.Send(&filer_pb.ListEntriesRecursiveResponse{Directory: dir, Entry: entry.ToProtoEntry()}); err != nil {
+		pbEntry := entry.ToProtoEntry()
+		if req.ChunksAsEtag {
+			filer.ChunksToETag(pbEntry)
+		}
+		if err := stream.Send(&filer_pb.ListEntriesRecursiveResponse{Directory: dir, Entry: pbEntry}); err != nil {
 			return false, err
 		}
 		return true, nil

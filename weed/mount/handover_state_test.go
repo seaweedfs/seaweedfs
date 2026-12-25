@@ -797,7 +797,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
 			"nameTaken": "crosses", "linkRefresh": "crosses", "followedRename": "dropped", "takenName": "dropped", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
-			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "writeAfterTsNs": "rebuilt",
+			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt",
 		},
 		"InodeToPath": {
 			"RWMutex": "rebuilt", "nextInodeId": "unused", "forgotten": "crosses", "forgottenInodes": "crosses",
@@ -1197,6 +1197,9 @@ func TestHandoverRecordWithoutAppendWordTakesOrdinaryFlush(t *testing.T) {
 		Entry: testEntry("log", 9), Base: testEntry("log", 9)})
 	if !fh.nonAppendWrite {
 		t.Fatal("a record without appends_only restored on the append path")
+	}
+	if !fh.takenOver[7] {
+		t.Fatal("a restored open is not marked as taken over")
 	}
 }
 

@@ -288,6 +288,9 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	if err != nil {
 		return lockRefusalStatus(err)
 	}
+	if held != nil {
+		held.stamp(fs.filer.LogFenceTsNs())
+	}
 	// Committed. The held responses go out while the rename finishes what the
 	// commit leaves (events, chunk deletions, remote copies): a client that
 	// stopped reading cannot hold that work up, and a slow remote copy does
@@ -493,6 +496,18 @@ func (b *renameResponseBuffer) Send(resp *filer_pb.StreamRenameEntryResponse) er
 	}
 	b.held = append(b.held, resp)
 	return nil
+}
+
+// stamp moves the responses to tsNs, a log position drawn after the commit.
+// Until the commit nobody sees the moves, while the log goes on: a listing or
+// an event the client got meanwhile can have a position past the one a
+// response was made at. The client would take its own rename for the older
+// change and keep the old name, and no event corrects that, since a filer does
+// not send a client the events of the changes it made.
+func (b *renameResponseBuffer) stamp(tsNs int64) {
+	for _, resp := range b.held {
+		resp.TsNs = tsNs
+	}
 }
 
 func (b *renameResponseBuffer) release() error {
@@ -870,6 +885,15 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 			return createErr
 		}
 	}
+	// Drawn after the write, not the stamp the entry got before it: a listing
+	// through another filer can claim a position past that stamp and not have
+	// the move. Drawn before the target's chunks are resolved, which can take
+	// lookups, so a write that lands meanwhile stays above it. Not the wall
+	// clock, which can trail the log's stamps.
+	var movedTsNs int64
+	if stream != nil {
+		movedTsNs = fs.filer.LogFenceTsNs()
+	}
 	if existingTarget != nil {
 		toDelete, err := filer.MinusChunks(ctx, fs.filer.MasterClient.GetLookupFileIdFunction(), existingTarget.GetChunks(), newEntry.GetChunks(), fs.filer.MasterClient)
 		if err != nil {
@@ -904,9 +928,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 				IsFromOtherCluster: false,
 				Signatures:         nil,
 			},
-			// The stamp of the event that covers the move: the wall clock can
-			// trail the log's stamps, and the client versions its cache by them.
-			TsNs: newEntry.CommitTsNs,
+			TsNs: movedTsNs,
 		}); err != nil {
 			return err
 		}
@@ -967,7 +989,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 				IsFromOtherCluster: false,
 				Signatures:         nil,
 			},
-			TsNs: newEntry.CommitTsNs,
+			TsNs: fs.filer.LogFenceTsNs(),
 		}); err != nil {
 			return err
 		}

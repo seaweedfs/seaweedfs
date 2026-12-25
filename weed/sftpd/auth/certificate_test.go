@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -28,18 +29,16 @@ func newStubStore(usernames ...string) *stubStore {
 	return s
 }
 
-func (s *stubStore) GetUser(username string) (*user.User, error) {
+func (s *stubStore) Authenticate(context.Context, string, user.Credential, string) (user.Principal, error) {
+	return nil, user.ErrAuthFailed
+}
+
+func (s *stubStore) Lookup(_ context.Context, username string) (user.Principal, error) {
 	if u, ok := s.users[username]; ok {
-		return u, nil
+		return user.NewPrincipal(u), nil
 	}
 	return nil, &user.UserNotFoundError{Username: username}
 }
-func (s *stubStore) ValidatePassword(string, []byte) bool       { return false }
-func (s *stubStore) ValidatePublicKey(string, string) bool      { return false }
-func (s *stubStore) GetUserPermissions(string, string) []string { return nil }
-func (s *stubStore) SaveUser(*user.User) error                  { return nil }
-func (s *stubStore) DeleteUser(string) error                    { return nil }
-func (s *stubStore) ListUsers() ([]string, error)               { return nil, nil }
 
 // fakeConnMetadata satisfies ssh.ConnMetadata for the parts CertChecker uses.
 type fakeConnMetadata struct {

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go/private/protocol/xml/xmlutil"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
@@ -1248,8 +1249,13 @@ func (s3a *S3ApiServer) GetBucketLifecycleConfigurationHandler(w http.ResponseWr
 		if !found {
 			continue
 		}
+		id := prefix
+		if utf8.RuneCountInString(id) > 255 {
+			// so the document can be PUT back
+			id = ""
+		}
 		response.Rules = append(response.Rules, lifecycle_xml.Rule{
-			ID:         prefix,
+			ID:         id,
 			Status:     lifecycle_xml.Enabled,
 			Prefix:     lifecycle_xml.NewPrefix(prefix),
 			Expiration: lifecycle_xml.NewExpirationDays(days),
@@ -1289,6 +1295,10 @@ func (s3a *S3ApiServer) PutBucketLifecycleConfigurationHandler(w http.ResponseWr
 	if err := xmlDecoder(bytes.NewReader(lifecycleXML), &lifeCycleConfig, int64(len(lifecycleXML))); err != nil {
 		glog.Warningf("PutBucketLifecycleConfigurationHandler xml decode: %s", err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedXML)
+		return
+	}
+	if errCode := validateLifecycleRules(lifeCycleConfig.Rules); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 
@@ -1344,6 +1354,51 @@ func (s3a *S3ApiServer) PutBucketLifecycleConfigurationHandler(w http.ResponseWr
 	}
 
 	writeSuccessResponseEmpty(w, r)
+}
+
+// validateLifecycleRules refuses the configurations S3 refuses.
+func validateLifecycleRules(rules []lifecycle_xml.Rule) s3err.ErrorCode {
+	if len(rules) == 0 {
+		return s3err.ErrMalformedXML
+	}
+	ids := make(map[string]bool, len(rules))
+	for _, rule := range rules {
+		if rule.Status != lifecycle_xml.Enabled && rule.Status != lifecycle_xml.Disabled {
+			return s3err.ErrMalformedXML
+		}
+		if utf8.RuneCountInString(rule.ID) > 255 || ids[rule.ID] {
+			return s3err.ErrInvalidArgument
+		}
+		// S3 gives a rule without an ID one of its own
+		ids[rule.ID] = rule.ID != ""
+
+		expiration, noncurrent, abort := rule.Expiration, rule.NoncurrentVersionExpiration, rule.AbortIncompleteMultipartUpload
+		if !expiration.Set() && !noncurrent.Set() && !abort.Set() && !rule.Transition.Set() && !rule.NoncurrentVersionTransition.Set() {
+			return s3err.ErrInvalidRequest
+		}
+		hasDays, hasDate := expiration.HasDays(), !expiration.Date.IsZero()
+		hasMarker := expiration.DeleteMarker != lifecycle_xml.ExpireDeleteMarker{}
+		if hasDays && hasDate {
+			return s3err.ErrMalformedXML
+		}
+		if expiration.DeleteMarker.Val() && (hasDays || hasDate) {
+			return s3err.ErrInvalidArgument
+		}
+		if hasDate && !expiration.Date.Equal(expiration.Date.UTC().Truncate(24*time.Hour)) {
+			return s3err.ErrInvalidArgument
+		}
+		if hasDays && expiration.Days <= 0 || expiration.Set() && !hasDays && !hasDate && !hasMarker {
+			return s3err.ErrInvalidArgument
+		}
+		days, versions := noncurrent.NoncurrentDays, noncurrent.NewerNoncurrentVersions
+		if noncurrent.Set() && (days < 0 || versions < 0 || versions > 100 || days == 0 && versions == 0) {
+			return s3err.ErrInvalidArgument
+		}
+		if abort.Set() && abort.DaysAfterInitiation <= 0 {
+			return s3err.ErrInvalidArgument
+		}
+	}
+	return s3err.ErrNone
 }
 
 // DeleteBucketLifecycleHandler Delete Bucket Lifecycle

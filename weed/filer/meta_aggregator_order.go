@@ -1,0 +1,157 @@
+package filer
+
+import (
+	"container/heap"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+)
+
+// waitingPeerEvent is an event a peer delivered that is not in the aggregated
+// log yet.
+type waitingPeerEvent struct {
+	tsNs int64 // the position in the peer's log
+	dir  string
+	// target is the directory a move leads to, when that is another one.
+	target string
+	data   []byte
+}
+
+// waitingPeerEvents is a heap with the earliest event first.
+type waitingPeerEvents []waitingPeerEvent
+
+func (w waitingPeerEvents) Len() int           { return len(w) }
+func (w waitingPeerEvents) Less(i, j int) bool { return w[i].tsNs < w[j].tsNs }
+func (w waitingPeerEvents) Swap(i, j int)      { w[i], w[j] = w[j], w[i] }
+func (w *waitingPeerEvents) Push(x any)        { *w = append(*w, x.(waitingPeerEvent)) }
+func (w *waitingPeerEvents) Pop() any {
+	old := *w
+	last := old[len(old)-1]
+	old[len(old)-1] = waitingPeerEvent{}
+	*w = old[:len(old)-1]
+	return last
+}
+
+// waitingEventsMaxAge is how old an event gets at most while it waits for the
+// peers that are behind. The subscribers of the aggregated log wait no longer
+// for a peer either (see peerWatermarkRemovalGrace).
+const waitingEventsMaxAge = peerWatermarkRemovalGrace
+
+// waitingEventsMaxBytes bounds the memory of the waiting events. Past it the
+// earliest are appended without waiting for the peers that are behind, whose
+// events then come after them. Two minutes of waiting need all of it from
+// 4.5 MB/s of metadata log on.
+const waitingEventsMaxBytes = aggregatedLogMaxBytes / 2
+
+// waitingEventsBatch is how many events are appended under one hold of the
+// lock. A peer that was away for a minute can have held back that many events of
+// the others, and every listing needs the lock for its snapshot.
+const waitingEventsBatch = 256
+
+// addPeerEvent gives an event of a peer its place in the aggregated log and
+// returns its position there. data is the event marshaled.
+//
+// Changes to one path are logged by its owner among the filers, and that is
+// another one once a filer left or came back. The streams of the peers arrive
+// side by side: after a start, each brings the last minute, and one that was
+// interrupted is behind the others. Taken in the order of arrival, the delete of
+// a file could end up after the create that followed it, and the subscribers
+// would be left without the file. So an event waits until every peer has
+// delivered everything before it. That delays no subscriber: they are not given
+// an event earlier than that (see PeerLowWatermarkTsNs).
+func (ma *MetaAggregator) addPeerEvent(event *filer_pb.SubscribeMetadataResponse, data []byte) (int64, error) {
+	waiting := waitingPeerEvent{tsNs: event.TsNs, dir: event.Directory, data: data}
+	if target := filer_pb.MetadataEventTargetDirectory(event); target != event.Directory {
+		waiting.target = target
+	}
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	if waiting.tsNs <= ma.MetaLogBuffer.LastTsNs.Load() {
+		// Too late for its place: the log is past it.
+		return ma.appendPeerEvent(waiting)
+	}
+	heap.Push(&ma.waitingEvents, waiting)
+	ma.waitingBytes += int64(len(data))
+	ma.armWaitingReleaseLocked()
+	return waiting.tsNs, nil
+}
+
+// appendWaitingEvents appends, in the order of their time, the waiting events
+// that no peer can deliver an earlier one than, that waited long enough, or that
+// take too much memory.
+func (ma *MetaAggregator) appendWaitingEvents() {
+	for ma.appendWaitingEventsBatch() {
+	}
+}
+
+// appendWaitingEventsBatch reports whether there are more to append.
+func (ma *MetaAggregator) appendWaitingEventsBatch() (more bool) {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	through := max(lowWatermarkOf(ma.peerWatermarks), time.Now().Add(-waitingEventsMaxAge).UnixNano())
+	for i := 0; len(ma.waitingEvents) > 0 && (ma.waitingEvents[0].tsNs <= through || ma.waitingBytes > waitingEventsMaxBytes); i++ {
+		if i == waitingEventsBatch {
+			more = true
+			break
+		}
+		waiting := heap.Pop(&ma.waitingEvents).(waitingPeerEvent)
+		ma.waitingBytes -= int64(len(waiting.data))
+		if _, err := ma.appendPeerEvent(waiting); err != nil {
+			glog.Errorf("failed to add data to log buffer for %s: %v", waiting.dir, err)
+		}
+	}
+	ma.armWaitingReleaseLocked()
+	ma.noteLowWatermarksLocked()
+	return more
+}
+
+// armWaitingReleaseLocked has the earliest waiting event appended once it
+// waited waitingEventsMaxAge, also when no peer reports anything by then.
+// Caller must hold peerWatermarksLock.
+func (ma *MetaAggregator) armWaitingReleaseLocked() {
+	if len(ma.waitingEvents) == 0 || ma.MetaLogBuffer.IsStopping() {
+		return
+	}
+	at := ma.waitingEvents[0].tsNs + int64(waitingEventsMaxAge)
+	if ma.waitingReleaseAt != 0 && ma.waitingReleaseAt <= at {
+		return
+	}
+	ma.waitingReleaseAt = at
+	delay := time.Until(time.Unix(0, at))
+	if ma.waitingReleaseTimer == nil {
+		ma.waitingReleaseTimer = time.AfterFunc(delay, ma.releaseAgedWaitingEvents)
+		return
+	}
+	ma.waitingReleaseTimer.Reset(delay)
+}
+
+func (ma *MetaAggregator) releaseAgedWaitingEvents() {
+	ma.peerWatermarksLock.Lock()
+	ma.waitingReleaseAt = 0
+	ma.peerWatermarksLock.Unlock()
+	if !ma.MetaLogBuffer.IsStopping() {
+		ma.appendWaitingEvents()
+	}
+}
+
+// FirstWaitingEventTsNs returns the time of the earliest event that a peer has
+// delivered and that is not in MetaLogBuffer yet, or 0 when there is none.
+func (ma *MetaAggregator) FirstWaitingEventTsNs() int64 {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	if len(ma.waitingEvents) == 0 {
+		return 0
+	}
+	return ma.waitingEvents[0].tsNs
+}
+
+// appendPeerEvent appends an event to the aggregated log and wakes the
+// subscribers of the directories it is about.
+func (ma *MetaAggregator) appendPeerEvent(event waitingPeerEvent) (int64, error) {
+	tsNs, err := ma.MetaLogBuffer.AddDataToBufferAndGetTs([]byte(event.dir), event.data, event.tsNs)
+	if err == nil && event.target != "" {
+		ma.MetaLogBuffer.NotifySubscribers([]byte(event.target))
+	}
+	return tsNs, err
+}

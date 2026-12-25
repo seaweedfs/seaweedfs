@@ -390,7 +390,7 @@ func (w *SeaweedSftpFileWriter) upload(size int64, stats []fileStat) error {
 		stats = append(slices.Clip(stats), fileStat{flags: sftp.FileAttrFlags{Size: true}, attrs: &sftp.FileStat{Size: uint64(size)}})
 	}
 	// Stream the file to the absolute path (after HomeDir translation)
-	return w.fs.putFile(w.absPath, io.LimitReader(w.tmpFile, dataEnd), w.fs.user, mode, stats)
+	return w.fs.putFile(w.absPath, io.LimitReader(w.tmpFile, dataEnd), w.fs.currentPrincipal(), mode, stats)
 }
 
 // withoutTimes returns stats without the access and modification times, and

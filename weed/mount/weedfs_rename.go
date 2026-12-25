@@ -66,6 +66,8 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 // refusal keeps that failure in its error: the earlier attempt may have moved
 // the entry the retry finds gone.
 func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, answerLost *atomic.Bool, handle func(*filer_pb.StreamRenameEntryResponse) error) error {
+	defer wfs.lookupAnswers.change(oldPath)()
+	defer wfs.lookupAnswers.change(newPath)()
 	var streamErr error
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		err := wfs.streamMutate.Rename(ctx, request, handle)
@@ -186,9 +188,8 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 		return false
 	}
 	// The destination half of the filer's rename events, at the commit stamp
-	// of the entry it moves, as the filer's own carry it: a write to the
-	// destination that reached this mount since the lookup keeps its newer
-	// version.
+	// of the entry it moves: a write to the destination that reached this
+	// mount since the lookup keeps its newer version.
 	if err := wfs.applyLocalMetadataEvent(ctx, &filer_pb.SubscribeMetadataResponse{
 		Directory: request.NewDirectory,
 		EventNotification: &filer_pb.EventNotification{

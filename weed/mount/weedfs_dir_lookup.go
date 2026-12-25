@@ -50,7 +50,7 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	}
 
 	// Use shared lookup logic that checks cache first, then filer if needed
-	localEntry, _, status := wfs.lookupEntry(ctx, fullFilePath)
+	localEntry, version, status := wfs.lookupEntry(ctx, fullFilePath)
 	if status != fuse.OK {
 		if status == fuse.ENOENT && name == "." {
 			return fuse.Status(syscall.ESTALE)
@@ -70,7 +70,8 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		inode = wfs.inodeToPath.Lookup(fullFilePath, localEntry.Crtime.Unix(), localEntry.IsDirectory(), len(localEntry.HardLinkId) > 0, wfs.hardLinkInode(localEntry.Inode, localEntry.HardLinkId), true)
 	}
 
-	if fh, found := wfs.fhMap.FindFileHandle(inode); found {
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	if open {
 		fh.entryLock.RLock()
 		if entry := fh.GetEntry().GetEntry(); entry != nil {
 			glog.V(4).Infof("lookup opened file %s size %d", fullFilePath, filer.FileSize(entry))
@@ -87,6 +88,8 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		if wfs.option.PosixDirNlink {
 			wfs.applyDirNlink(&out.Attr, fullFilePath)
 		}
+	} else if !open && version.signature != 0 && !wfs.option.SSES3CSIWrite {
+		wfs.lookupAnswers.keep(&lookupAnswer{path: fullFilePath, inode: inode, entry: localEntry, version: version})
 	}
 
 	return fuse.OK

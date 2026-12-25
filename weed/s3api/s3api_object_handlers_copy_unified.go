@@ -104,6 +104,9 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 	if isAssignOutOfCapacity(err) {
 		return s3err.ErrTooManyRequest
 	}
+	if operation.IsStorageFullError(err) {
+		return s3err.ErrStorageFull
+	}
 
 	var kmsErr *kms.KMSError
 	if errors.As(err, &kmsErr) {

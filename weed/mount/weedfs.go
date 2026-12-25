@@ -149,6 +149,10 @@ type Option struct {
 	// When true, Flush() returns immediately and data upload + metadata flush happen in background.
 	WritebackCache bool
 
+	// AppendDirectIO opens files for appending with FOPEN_DIRECT_IO, so that
+	// each record reaches the mount whole. See append_direct_io.go.
+	AppendDirectIO bool
+
 	// NfsExport keeps the paths of recently forgotten inodes so the kernel
 	// can decode file handles after evicting them.
 	NfsExport bool
@@ -267,11 +271,13 @@ type WFS struct {
 
 	// openMtimeCache maps inode -> [mtime_ns, contentHash] from the last Open.
 	// Used to decide whether to set FOPEN_KEEP_CACHE on subsequent opens.
+	// An entry goes when the kernel forgets the inode, and its pages with it.
 	// Bounded to openMtimeCacheMaxSize entries; when full a random entry is
 	// evicted. This trades a small amount of cache-miss overhead for
 	// predictable memory usage on mounts that touch many files.
 	openMtimeMu    sync.Mutex
 	openMtimeCache map[uint64][2]int64
+	lookupAnswers  lookupAnswers
 	// kernelAttrs maps the inode of a regular file -> what the attribute
 	// replies the kernel may still trust carried, under openMtimeMu. An open
 	// compares it with the entry it serves. At most kernelAttrsMaxSize records.
@@ -1325,6 +1331,7 @@ func (wfs *WFS) SetEntryChangeListener(fn func(meta_cache.EntryInvalidation)) {
 // onEntryInvalidation runs for every applied event, whether or not the path is
 // open here, so a listener sees changes made anywhere in the cluster.
 func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
+	wfs.lookupAnswers.changed(invalidation.Path)
 	wfs.entryChangeMu.RLock()
 	listener := wfs.entryChanged
 	wfs.entryChangeMu.RUnlock()

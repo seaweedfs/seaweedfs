@@ -3,6 +3,7 @@ package operation
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -230,4 +231,17 @@ func (so *StorageOption) ToAssignRequests(count int) (ar *VolumeAssignRequest, a
 		}
 	}
 	return
+}
+
+// IsStorageFullError reports whether an upload failed because the cluster
+// has no writable volume left (disks full and volume growth failed). The
+// master's message often arrives as plain text, inside
+// AssignVolumeResponse.Error, so match on text rather than a status code.
+func IsStorageFullError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errStr := strings.ToLower(err.Error())
+	return strings.Contains(errStr, "no writable volumes") ||
+		strings.Contains(errStr, "no free volumes")
 }

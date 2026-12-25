@@ -3,6 +3,7 @@ package needle
 import (
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -57,18 +58,26 @@ func (n *FileId) GetNeedleIdCookie() string {
 	return formatNeedleIdCookie(n.Key, n.Cookie)
 }
 
+// String is called for every chunk of an entry that is read, so it allocates
+// nothing but the result.
 func (n *FileId) String() string {
-	return n.VolumeId.String() + "," + formatNeedleIdCookie(n.Key, n.Cookie)
+	var buf [len("4294967295,") + 2*(NeedleIdSize+CookieSize)]byte
+	fid := strconv.AppendUint(buf[:0], uint64(n.VolumeId), 10)
+	return string(appendNeedleIdCookie(append(fid, ','), n.Key, n.Cookie))
 }
 
 func formatNeedleIdCookie(key NeedleId, cookie Cookie) string {
-	bytes := make([]byte, NeedleIdSize+CookieSize)
+	return string(appendNeedleIdCookie(nil, key, cookie))
+}
+
+func appendNeedleIdCookie(dst []byte, key NeedleId, cookie Cookie) []byte {
+	var bytes [NeedleIdSize + CookieSize]byte
 	NeedleIdToBytes(bytes[0:NeedleIdSize], key)
 	CookieToBytes(bytes[NeedleIdSize:NeedleIdSize+CookieSize], cookie)
 	nonzero_index := 0
 	for ; bytes[nonzero_index] == 0 && nonzero_index < NeedleIdSize; nonzero_index++ {
 	}
-	return hex.EncodeToString(bytes[nonzero_index:])
+	return hex.AppendEncode(dst, bytes[nonzero_index:])
 }
 
 // copied from operation/delete_content.go, to cut off cycle dependency
