@@ -259,7 +259,7 @@ func (c *adminController) endShutdownSync(acked uint64, synced bool) bool {
 	defer c.mu.Unlock()
 	again := c.shutdownAgain
 	c.shutdownAgain = false
-	if !synced && again {
+	if !synced && again && c.cc&ccSHNMask == ccSHNNormal {
 		return false
 	}
 	if synced && c.cc&ccSHNMask == ccSHNNormal {

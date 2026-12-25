@@ -98,6 +98,27 @@ func TestShutdownSyncCompletesOnlyAShutdownStillAskedFor(t *testing.T) {
 	if !c.endShutdownSync(acked, true) || c.getCSTS() != 0x9 {
 		t.Fatalf("Sync that covers every write: CSTS=0x%x want 0x9", c.getCSTS())
 	}
+
+	c.setCC(0)
+	c.setCC(enabled)
+	c.noteWrite()
+	c.setCC(enabled | normal)
+	if !c.beginShutdownSync(true) {
+		t.Fatal("a shutdown with an unsynced write runs no Sync")
+	}
+	c.setCC(enabled | normal)
+	if c.beginShutdownSync(true) {
+		t.Fatal("a second shutdown Sync runs beside the first")
+	}
+	if c.endShutdownSync(0, false) {
+		t.Fatal("a failed Sync is not retried for a shutdown asked for again")
+	}
+	c.setCC(enabled | normal)
+	c.beginShutdownSync(true)
+	c.setCC(enabled | 2<<14)
+	if !c.endShutdownSync(0, false) || c.getCSTS() != 0x9 {
+		t.Fatalf("a failed Sync after an abrupt shutdown: CSTS=0x%x, want 0x9 and no retry", c.getCSTS())
+	}
 }
 
 type blockingSyncBackend struct {
