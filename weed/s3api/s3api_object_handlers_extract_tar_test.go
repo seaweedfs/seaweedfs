@@ -38,6 +38,16 @@ func makeTarArchive(t *testing.T, members ...*tar.Header) []byte {
 	return buf.Bytes()
 }
 
+// sumTarHeader stores the checksum of a changed tar header.
+func sumTarHeader(header []byte) {
+	copy(header[148:], "        ")
+	sum := 0
+	for _, b := range header[:512] {
+		sum += int(b)
+	}
+	copy(header[148:], fmt.Sprintf("%06o\x00", sum))
+}
+
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
@@ -130,6 +140,17 @@ func TestSnowballTarSparseMember(t *testing.T) {
 	require.EqualValues(t, 65540, filer.entries["/buckets/b/f"].Attributes.FileSize)
 }
 
+// The tars of Unix V7 have no magic.
+func TestSnowballTarV7(t *testing.T) {
+	body := makeTarArchive(t, &tar.Header{Name: "a", Format: tar.FormatUSTAR})
+	clear(body[257:512])
+	sumTarHeader(body)
+	s3a, filer := newExtractTestServer(t)
+	rec, keys := extractSnowball(t, s3a, filer, body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, []string{"a"}, keys)
+}
+
 func TestSnowballTarEmpty(t *testing.T) {
 	empty := makeTarArchive(t)
 	for name, body := range map[string][]byte{"tar": empty, "tar.gz": gzipped(t, empty)} {
@@ -199,7 +220,7 @@ func TestSnowballTarMemberErrors(t *testing.T) {
 		upload := io.MultiReader(bytes.NewReader(body), readerFunc(func([]byte) (int, error) { cancel(); return 0, io.EOF }))
 		rec := httptest.NewRecorder()
 		s3a.extractZipObject(rec, r, "b", "snowball.tar", upload)
-		require.Equal(t, http.StatusInternalServerError, rec.Code)
+		require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest)
 	})
 }
 
@@ -239,24 +260,29 @@ func TestSnowballTarRefusedWhole(t *testing.T) {
 	plain := makeTarArchive(t, &tar.Header{Name: "a"}, &tar.Header{Name: "b"})
 	compressed := gzipped(t, plain)
 
-	// The map of an old GNU sparse member names 2 bytes, and it stores 1.
-	var torn bytes.Buffer
-	tw := tar.NewWriter(&torn)
-	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "a", Typeflag: tar.TypeReg}))
-	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "sparse", Typeflag: tar.TypeReg, Size: 1, Format: tar.FormatGNU}))
-	_, err := tw.Write([]byte("x"))
-	require.NoError(t, err)
-	require.NoError(t, tw.Close())
-	header := torn.Bytes()[512:1024]
-	header[156] = tar.TypeGNUSparse
-	copy(header[386:], "00000000000\x0000000000002\x00")
-	copy(header[483:], "00000000004\x00")
-	copy(header[148:], "        ")
-	sum := 0
-	for _, b := range header {
-		sum += int(b)
+	// patched returns the tar with the header of its second member changed
+	patched := func(second *tar.Header, content string, change func(header []byte)) []byte {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: "a", Typeflag: tar.TypeReg}))
+		require.NoError(t, tw.WriteHeader(second))
+		_, err := tw.Write([]byte(content))
+		require.NoError(t, err)
+		require.NoError(t, tw.Close())
+		change(buf.Bytes()[512:1024])
+		sumTarHeader(buf.Bytes()[512:1024])
+		return buf.Bytes()
 	}
-	copy(header[148:], fmt.Sprintf("%06o\x00", sum))
+	// The map of an old GNU sparse member names 2 bytes, and it stores 1.
+	torn := patched(&tar.Header{Name: "sparse", Typeflag: tar.TypeReg, Size: 1, Format: tar.FormatGNU}, "x", func(header []byte) {
+		header[156] = tar.TypeGNUSparse
+		copy(header[386:], "00000000000\x0000000000002\x00")
+		copy(header[483:], "00000000004\x00")
+	})
+	// A folder of a negative size would raise the size cap for what follows.
+	negative := patched(&tar.Header{Name: "dir/", Typeflag: tar.TypeDir, Format: tar.FormatGNU}, "", func(header []byte) {
+		copy(header[124:136], bytes.Repeat([]byte{0xff}, 12))
+	})
 
 	var bomb bytes.Buffer
 	require.NoError(t, tar.NewWriter(&bomb).WriteHeader(&tar.Header{Name: "huge", Typeflag: tar.TypeReg, Size: 1<<40 + 1}))
@@ -265,8 +291,9 @@ func TestSnowballTarRefusedWhole(t *testing.T) {
 		"tar cut inside a member":  plain[:1024+512+3],
 		"gzip cut":                 compressed[:len(compressed)-10],
 		"over the size cap":        bomb.Bytes(),
+		"negative size":            negative,
 		"gzip of no tar":           gzipped(t, []byte(strings.Repeat("not a tar", 100))),
-		"sparse map past its data": torn.Bytes(),
+		"sparse map past its data": torn,
 	} {
 		t.Run(name, func(t *testing.T) {
 			s3a, filer := newExtractTestServer(t)

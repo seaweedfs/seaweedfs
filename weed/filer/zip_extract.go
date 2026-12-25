@@ -114,6 +114,9 @@ func CheckTarLimits(r io.Reader) error {
 		if members > ZipExtractMaxMembers {
 			return fmt.Errorf("tar archive has more than %d members", ZipExtractMaxMembers)
 		}
+		if header.Size < 0 {
+			return fmt.Errorf("tar member %q has a negative size", header.Name)
+		}
 		if header.Size > ZipExtractMaxBytes-total {
 			return fmt.Errorf("tar archive uncompressed size exceeds %d bytes", ZipExtractMaxBytes)
 		}

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"cmp"
 	"compress/gzip"
+	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
@@ -64,25 +65,46 @@ type extractZipResult struct {
 
 // isTarArchive reports whether an archive is a tar, plain, gzipped or in the
 // snappy/S2 framing.
-func isTarArchive(ra io.ReaderAt) bool {
-	head := make([]byte, 262)
-	n, _ := ra.ReadAt(head, 0)
-	head = head[:n]
-	return bytes.HasPrefix(head, []byte{0x1f, 0x8b}) || bytes.HasPrefix(head, []byte{0xff, 0x06, 0x00, 0x00}) ||
-		n == 262 && (string(head[257:]) == "ustar" || len(bytes.Trim(head, "\x00")) == 0) // zeros end an empty tar
+func isTarArchive(ra io.ReaderAt, size int64) bool {
+	head := make([]byte, 4)
+	ra.ReadAt(head, 0)
+	if bytes.HasPrefix(head, gzipMagic) || bytes.HasPrefix(head, snappyMagic) {
+		return true
+	}
+	// The oldest tars have no magic, only a header checksum. An empty one is EOF.
+	_, err := tar.NewReader(io.NewSectionReader(ra, 0, size)).Next()
+	return size > 0 && (err == nil || err == io.EOF)
 }
 
-// openTarArchive returns the uncompressed bytes of a tar archive.
-func openTarArchive(ra io.ReaderAt, size int64) (io.Reader, error) {
-	r := bufio.NewReader(io.NewSectionReader(ra, 0, size))
+var (
+	gzipMagic   = []byte{0x1f, 0x8b}
+	snappyMagic = []byte{0xff, 0x06, 0x00, 0x00}
+)
+
+// openTarArchive returns the uncompressed bytes of a tar archive, until ctx ends.
+func openTarArchive(ctx context.Context, ra io.ReaderAt, size int64) (io.Reader, error) {
+	r := bufio.NewReader(contextReader{ctx, io.NewSectionReader(ra, 0, size)})
 	head, _ := r.Peek(4)
 	switch {
-	case bytes.HasPrefix(head, []byte{0x1f, 0x8b}):
+	case bytes.HasPrefix(head, gzipMagic):
 		return gzip.NewReader(r)
-	case bytes.HasPrefix(head, []byte{0xff, 0x06, 0x00, 0x00}):
+	case bytes.HasPrefix(head, snappyMagic):
 		return s2.NewReader(r), nil
 	}
 	return r, nil
+}
+
+// contextReader fails once its context has ended.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // tarMemberHeader adds to the request's headers the user metadata and content
@@ -206,16 +228,16 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	snowball := isSnowball(r)
-	isTar := snowball && isTarArchive(ra)
+	isTar := snowball && isTarArchive(ra, size)
 	var zr *zip.Reader
 	var tarStream io.Reader
 	if isTar {
 		var check io.Reader
-		if check, err = openTarArchive(ra, size); err == nil {
+		if check, err = openTarArchive(r.Context(), ra, size); err == nil {
 			err = filer.CheckTarLimits(check)
 		}
 		if err == nil {
-			tarStream, err = openTarArchive(ra, size)
+			tarStream, err = openTarArchive(r.Context(), ra, size)
 		}
 	} else if zr, err = zip.NewReader(ra, size); err == nil {
 		err = filer.CheckZipLimits(zr)
