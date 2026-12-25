@@ -334,11 +334,11 @@ allInOne.s3 inherits s3's mqBroker and mqBrokerPort when null.
 
 {{/* Return the proper volume image */}}
 {{- define "seaweedfs.volume.image" -}}
-{{- if .Values.volume.imageOverride -}}
-{{- $imageOverride := .Values.volume.imageOverride -}}
+{{- if .volume.imageOverride -}}
+{{- $imageOverride := .volume.imageOverride -}}
 {{- printf "%s" $imageOverride -}}
 {{- else -}}
-{{- include "seaweedfs.image" . }}
+{{- include "seaweedfs.image" .root }}
 {{- end -}}
 {{- end -}}
 
@@ -398,7 +398,7 @@ allInOne.s3 inherits s3's mqBroker and mqBrokerPort when null.
 
 {{/* check if any InitContainers exist for Volumes */}}
 {{- define "seaweedfs.volume.initContainers_exists" -}}
-{{- if or (not (empty .Values.volume.idx )) (not (empty .Values.volume.initContainers )) -}}
+{{- if or (not (empty .idx )) (not (empty .initContainers )) -}}
 {{- printf "true" -}}
 {{- else -}}
 {{- printf "" -}}
