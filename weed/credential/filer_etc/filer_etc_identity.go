@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -193,27 +194,51 @@ func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyConten
 		return store.createIfAbsent(ctx, subDir, name, v)
 	}
 	// An entry that fails keeps the legacy file in place, but not the entries after it.
+	remaining := proto.Clone(legacy).(*iam_pb.S3ApiConfiguration)
+	remaining.Identities, remaining.ServiceAccounts, remaining.Groups = nil, nil, nil
 	var errs []error
+	failed := func(err error) bool {
+		errs = append(errs, err)
+		return err != nil
+	}
 	for _, identity := range legacy.Identities {
-		errs = append(errs, createIfAbsent(IamIdentitiesDirectory, identity.Name, identity))
+		if failed(createIfAbsent(IamIdentitiesDirectory, identity.Name, identity)) {
+			remaining.Identities = append(remaining.Identities, identity)
+		}
 	}
 	for _, sa := range legacy.ServiceAccounts {
-		if err := validateServiceAccountId(sa.Id); err != nil {
-			errs = append(errs, err)
-			continue
+		err := validateServiceAccountId(sa.Id)
+		if err == nil {
+			err = createIfAbsent(IamServiceAccountsDirectory, sa.Id, sa)
 		}
-		errs = append(errs, createIfAbsent(IamServiceAccountsDirectory, sa.Id, sa))
+		if failed(err) {
+			remaining.ServiceAccounts = append(remaining.ServiceAccounts, sa)
+		}
 	}
 	for _, g := range legacy.Groups {
 		g.Name = strings.TrimSpace(g.Name)
-		if g.Name == "" {
-			errs = append(errs, fmt.Errorf("group name is required"))
-			continue
+		err := fmt.Errorf("group name is required")
+		if g.Name != "" {
+			err = createIfAbsent(IamGroupsDirectory, g.Name, g)
 		}
-		errs = append(errs, createIfAbsent(IamGroupsDirectory, g.Name, g))
+		if failed(err) {
+			remaining.Groups = append(remaining.Groups, g)
+		}
 	}
 	if err := errors.Join(errs...); err != nil {
-		return err
+		if len(remaining.Identities)+len(remaining.ServiceAccounts)+len(remaining.Groups) ==
+			len(legacy.Identities)+len(legacy.ServiceAccounts)+len(legacy.Groups) {
+			return err
+		}
+		// The written entries now have their own files: left here too, the next load would
+		// read back one that was deleted since.
+		var buf bytes.Buffer
+		if writeErr := filer.ProtoToText(&buf, remaining); writeErr != nil {
+			return errors.Join(err, writeErr)
+		}
+		return errors.Join(err, store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
+			return filer.SaveInsideFiler(ctx, client, filer.IamConfigDirectory, IamLegacyIdentityFile, buf.Bytes())
+		}))
 	}
 
 	// 4. Rename legacy file

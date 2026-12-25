@@ -267,3 +267,27 @@ func TestMigrationWritesTheEntriesAfterOneItCannotWrite(t *testing.T) {
 	require.NoError(t, store.UpdateGroup(ctx, &iam_pb.Group{Name: "devs"}))
 	assert.True(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityFile))
 }
+
+// While an entry it cannot write keeps the legacy file, the records it did write must not
+// come back from that file once they are deleted.
+func TestPartialMigrationKeepsDeletedRecordsDeleted(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	setEntry(server, filer.IamConfigDirectory, IamLegacyIdentityFile, []byte(`{"identities":[{"name":"alice"},{"name":"bob"}],"serviceAccounts":[{"id":"sa-legacy","parentUser":"alice"}],"groups":[{"name":"devs","members":["alice"]}]}`))
+
+	_, err := store.LoadConfiguration(ctx)
+	require.NoError(t, err)
+	require.NoError(t, store.DeleteGroup(ctx, "devs"))
+	require.NoError(t, store.DeleteUser(ctx, "bob"))
+
+	cfg, err := store.LoadConfiguration(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Groups)
+	require.Len(t, cfg.Identities, 1)
+	assert.Equal(t, "alice", cfg.Identities[0].Name)
+	require.Len(t, cfg.ServiceAccounts, 1)
+	assert.Equal(t, "sa-legacy", cfg.ServiceAccounts[0].Id)
+	assert.False(t, storedFile(server, filer.IamConfigDirectory+"/"+IamGroupsDirectory, "devs.json"))
+	assert.Nil(t, storedIdentity(t, server, "bob"))
+	assert.True(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityFile))
+}
