@@ -4282,7 +4282,14 @@ async fn store_upload(
                 Err(e) => return form_error(e.to_string()),
             };
             let field_name = field.name().map(|s| s.to_string());
-            let fname = part_file_name(&field).map(|name| clean_windows_path_base(&name));
+            // A replica keeps the name the primary stored.
+            let fname = part_file_name(&field).map(|name| {
+                if is_replicate {
+                    name
+                } else {
+                    clean_windows_path_base(&name)
+                }
+            });
             let field_headers = field.headers().clone();
             let fct = field_headers
                 .get(header::CONTENT_TYPE)
