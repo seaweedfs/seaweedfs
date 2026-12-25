@@ -182,17 +182,18 @@ func TestRemovalOfAnEarlierDirectoryDropsTheKernelListingOfTheNewOne(t *testing.
 	late := fake.remove("/dir")
 	dir := mkdirAt(t, wfs, 1, "dir")
 
-	recordKernelDrops(t, wfs)
 	var mu sync.Mutex
 	var notified []uint64
-	oldInode := kernelInodeNotify
+	oldEntry, oldInode := kernelEntryNotify, kernelInodeNotify
+	kernelEntryNotify = func(*fuse.Server, uint64, string) fuse.Status { return fuse.OK }
 	kernelInodeNotify = func(_ *fuse.Server, inode uint64, _, _ int64) fuse.Status {
 		mu.Lock()
 		defer mu.Unlock()
 		notified = append(notified, inode)
 		return fuse.OK
 	}
-	t.Cleanup(func() { kernelInodeNotify = oldInode })
+	t.Cleanup(func() { kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode })
+	wfs.fuseServer = &fuse.Server{}
 
 	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{
 		Path:         "/dir",
