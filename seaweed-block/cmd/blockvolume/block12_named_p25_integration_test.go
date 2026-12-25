@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,11 +92,16 @@ func TestBlock12Named_P25_TheOnlyWallIsLocalSpace(t *testing.T) {
 	t.Logf("P25 free space of the data root's filesystem: %d bytes before the start, %d once it serves (the reserve R is 1 GiB)", freeAtStart, freeOpen)
 
 	before := p.recordOf(t, "big") // the baseline, read while the store is up
-	// The write size: 128 KiB if the device takes it, else 4 KiB (a refused
-	// size must not pose as the wall).
-	blk := 128 << 10
-	if err := c.tryWrite(0, make([]byte, blk)); err != nil || c.tryFlush() != nil {
-		blk = 4096
+	// The write size: 32 KiB, the largest transfer the target takes (its
+	// default MDTS). A refused probe is a failure, not a fallback: a refused
+	// size must not pose as the wall, and the connection after it is not
+	// trusted.
+	blk := 32 << 10
+	if err := c.tryWrite(0, make([]byte, blk)); err != nil {
+		t.Fatalf("P25 the probe write of %d bytes: %v", blk, err)
+	}
+	if err := c.tryFlush(); err != nil {
+		t.Fatalf("P25 the probe flush: %v", err)
 	}
 	// THE OPEN CHECK IS ADVISORY (the local copy is sparse): the wall an
 	// agent host meets is space TAKEN AFTER OPEN by another tenant of the
@@ -114,6 +120,7 @@ func TestBlock12Named_P25_TheOnlyWallIsLocalSpace(t *testing.T) {
 		}
 		_ = f.Close()
 	}
+	ballastAt := time.Now()
 	t.Logf("P25 after open: a second ballast (this test's own) leaves %d bytes free; write size %d", freeBytes(t, root), blk)
 	p.env.cluster.stopProc(t, "filer")
 	stopped := time.Now()
@@ -123,18 +130,20 @@ func TestBlock12Named_P25_TheOnlyWallIsLocalSpace(t *testing.T) {
 	var wallBlock []byte
 	var wallOp string
 	var wallTime time.Time
-	acked := map[uint64][32]byte{} // EVERY acknowledged block, by its hash
+	// EVERY acknowledged block, by its hash: a write counts once its Write is
+	// acknowledged, before its Flush; the probe (lba 0, zeros) is one of them.
+	acked := map[uint64][32]byte{0: sha256.Sum256(make([]byte, blk))}
 	var wallAt time.Duration
 	var longest time.Duration
-	for lba := uint64(0); wrote < size; lba += uint64(blk / 4096) {
+	step := uint64(blk / 4096)
+	for lba := step; lba+step <= uint64(size/4096); lba += step {
 		b := bytes.Repeat([]byte(fmt.Sprintf("p25-%012d|", lba)), blk/17+1)[:blk]
-		if lba == 0 {
-			continue // block 0 held the probe
-		}
 		began := time.Now()
 		op := "write"
 		err := c.tryWrite(lba, b)
 		if err == nil {
+			wrote += int64(blk)
+			acked[lba] = sha256.Sum256(b)
 			op = "flush"
 			err = c.tryFlush()
 		}
@@ -145,14 +154,15 @@ func TestBlock12Named_P25_TheOnlyWallIsLocalSpace(t *testing.T) {
 			wall, wallAt, wallLBA, wallBlock, wallOp, wallTime = err, time.Since(stopped), lba, b, op, time.Now()
 			break
 		}
-		wrote += int64(blk)
-		acked[lba] = sha256.Sum256(b)
 	}
 	freeAtWall := freeBytes(t, root)
 	t.Logf("P25 THE WALL: after %d bytes acknowledged (%.1f s after the store left) the guest saw: %v; the longest write+flush before it %s; free space now %d bytes",
 		wrote, wallAt.Seconds(), wall, longest, freeAtWall)
 	if wall == nil {
 		t.Fatalf("the guest wrote the whole %d-byte volume with the store away and met no wall (free %d -> %d)", int64(size), freeOpen, freeAtWall)
+	}
+	if wrote == 0 {
+		t.Fatalf("the guest's first write after the store left already met the wall (%v): no write was acknowledged before it, so nothing is measured", wall)
 	}
 	// THE WALL IS ATTRIBUTED, not inferred from low space: the guest's error
 	// is a device status (not a transport error or a timeout), and the
@@ -161,30 +171,100 @@ func TestBlock12Named_P25_TheOnlyWallIsLocalSpace(t *testing.T) {
 	if !errors.As(wall, &status) {
 		t.Fatalf("the guest's error is not a device status (a transport error or a timeout, not the wall): %v", wall)
 	}
-	// The ENOSPC must EXPLAIN THE FAILING OPERATION: a "no space left on
-	// device" line the process logged at, or within 5 s before, the guest's
-	// failed write or flush (an earlier, unrelated ENOSPC proves nothing).
+	// The last checkpoint advance, read once, bounded, from the process's own
+	// status before room is made: a checkpoint that advances is counted, not
+	// logged, so the log's silence says nothing.
+	lastAdvance := func() time.Time {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+a.status+"/status/durable?volume=big", nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("P25 GET /status/durable at the wall: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("P25 GET /status/durable at the wall: HTTP %d", resp.StatusCode)
+		}
+		var body struct {
+			Volumes []struct {
+				VolumeID              string
+				CheckpointPersistence *struct{ LastAdvance *time.Time }
+			}
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("P25 decode /status/durable at the wall: %v", err)
+		}
+		var found []time.Time
+		for _, v := range body.Volumes {
+			if v.VolumeID != "big" {
+				continue
+			}
+			if v.CheckpointPersistence == nil || v.CheckpointPersistence.LastAdvance == nil {
+				t.Fatalf("P25 /status/durable at the wall: volume big has no CheckpointPersistence.LastAdvance")
+			}
+			found = append(found, *v.CheckpointPersistence.LastAdvance) // only an explicit zero means none
+		}
+		if len(found) != 1 {
+			t.Fatalf("P25 /status/durable at the wall: %d volumes big (want exactly one; %d volumes)", len(found), len(body.Volumes))
+		}
+		return found[0]
+	}()
+	// The wall's cause, from the process's OWN LINE for the failing
+	// operation ("nvme: Write failed ... lba=<the wall's lba>" or "nvme: Flush
+	// failed"), logged in [failure - 5 s, failure]: either it names "no space
+	// left on device", or it is a Write answered Namespace Not Ready
+	// (sct=0x0 sc=0x82) for a full WAL ("WAL region full") AND the
+	// flusher logged "local disk full, retrying ... no space left on device"
+	// after the second ballast, before the failure and after the last
+	// checkpoint advance (this process serves the one volume, big). The log's
+	// times are UTC; every time here is compared as an instant and printed in
+	// UTC. Missing evidence is an unknown cause.
+	failed := "nvme: Flush failed"
+	if wallOp == "write" {
+		failed = "nvme: Write failed"
+	}
 	logBytes, err := os.ReadFile(vol.log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var causes []string
-	for _, line := range strings.Split(string(logBytes), "\n") {
-		if !strings.Contains(line, "no space left on device") || len(line) < 26 {
-			continue
+	cause := func(logBytes []byte, lastAdvance time.Time) (own, flusher, why string) {
+		after := ballastAt
+		if lastAdvance.After(after) {
+			after = lastAdvance
 		}
-		at, perr := time.ParseInLocation("2006/01/02 15:04:05.000000", line[:26], time.UTC) // the process stamps its log in UTC (internal/logging), whatever the box's time zone
-		if perr != nil {
-			continue
+		for _, line := range strings.Split(string(logBytes), "\n") {
+			if len(line) < 26 {
+				continue
+			}
+			at, perr := time.ParseInLocation("2006/01/02 15:04:05.000000", line[:26], time.UTC) // the process stamps its log in UTC (internal/logging), whatever the box's time zone
+			if perr != nil {
+				continue
+			}
+			if strings.Contains(line, "storage: flusher: local disk full, retrying") && strings.Contains(line, "no space left on device") && at.After(after) && !at.After(wallTime) {
+				flusher = strings.TrimSpace(line)
+			}
+			if !strings.Contains(line, failed) || at.Before(wallTime.Add(-5*time.Second)) || at.After(wallTime) {
+				continue
+			}
+			if wallOp == "write" && !strings.Contains(line, fmt.Sprintf(" lba=%d ", wallLBA)) {
+				continue
+			}
+			own = strings.TrimSpace(line)
 		}
-		if !at.Before(wallTime.Add(-5*time.Second)) && !at.After(wallTime.Add(time.Second)) {
-			causes = append(causes, strings.TrimSpace(line))
+		switch {
+		case own != "" && strings.Contains(own, "no space left on device"):
+			why = "names no space"
+		case own != "" && wallOp == "write" && strings.Contains(own, " sct=0x0 sc=0x82 ") && strings.Contains(own, "WAL region full") && flusher != "":
+			why = "a Write refused by the WAL's admission, the flusher's full disk after the second ballast and the last checkpoint advance"
 		}
+		return own, flusher, why
 	}
-	if len(causes) == 0 {
-		t.Errorf("P25 CAUSE UNKNOWN: the guest's %s of lba %d failed at %s with %v, and the process logged no ENOSPC within 5 s before it (free %d)", wallOp, wallLBA, wallTime.Format("15:04:05.000000"), wall, freeAtWall)
+	own, flusher, why := cause(logBytes, lastAdvance)
+	if why != "" {
+		t.Logf("P25 THE WALL'S CAUSE: the guest's %s of lba %d failed at %s UTC with %v: %s; the process's own line: %s; the flusher's line: %q; the second ballast at %s UTC, the last checkpoint advance %s", wallOp, wallLBA, wallTime.UTC().Format("15:04:05.000000"), wall, why, own, flusher, ballastAt.UTC().Format("15:04:05.000000"), map[bool]string{true: "none", false: lastAdvance.UTC().Format("15:04:05.000000") + " UTC"}[lastAdvance.IsZero()])
 	} else {
-		t.Logf("P25 THE WALL'S CAUSE: the guest's %s of lba %d failed at %s with %v; the process logged ENOSPC at the same moment (%d lines; the first): %s", wallOp, wallLBA, wallTime.Format("15:04:05.000000"), wall, len(causes), causes[0])
+		t.Errorf("P25 CAUSE UNKNOWN: the guest's %s of lba %d failed at %s UTC with %v; the process's own %q line in [failure - 5 s, failure]: %q; the flusher's full-disk line after the second ballast (%s UTC) and the last checkpoint advance (%v): %q (free %d)", wallOp, wallLBA, wallTime.UTC().Format("15:04:05.000000"), wall, failed, own, ballastAt.UTC().Format("15:04:05.000000"), lastAdvance.UTC(), flusher, freeAtWall)
 	}
 	select {
 	case <-vol.done:
@@ -199,7 +279,7 @@ func TestBlock12Named_P25_TheOnlyWallIsLocalSpace(t *testing.T) {
 			unreadable++
 		}
 	}
-	t.Logf("P25 AT THE WALL: the process up (pid %d); of ALL %d acknowledged writes (%d bytes), %d unreadable (want 0)", vol.proc.Pid, len(acked), wrote, unreadable)
+	t.Logf("P25 AT THE WALL: the process up (pid %d); of ALL %d acknowledged writes (%d bytes), %d unreadable (want 0)", vol.proc.Pid, len(acked), int64(len(acked))*int64(blk), unreadable)
 	if unreadable != 0 {
 		t.Errorf("acknowledged data became unreadable at the wall")
 	}
@@ -218,6 +298,19 @@ func TestBlock12Named_P25_TheOnlyWallIsLocalSpace(t *testing.T) {
 		return true
 	})
 	t.Logf("P25 SPACE RETURNED (the store still away): the write that met the wall landed %.1f s later, the same process (pid %d), free now %d bytes", landedNoStore.Seconds(), vol.proc.Pid, freeBytes(t, root))
+	// With room made and the store still away: EVERY acknowledged block and
+	// the retried one read back.
+	acked[wallLBA] = sha256.Sum256(wallBlock)
+	unreadable = 0
+	for lba, h := range acked {
+		if got, err := c.tryRead(lba, blk); err != nil || sha256.Sum256(got) != h {
+			unreadable++
+		}
+	}
+	t.Logf("P25 AFTER ROOM, BEFORE THE STORE: of %d distinct ranges including the retry, %d unreadable (want 0)", len(acked), unreadable)
+	if unreadable != 0 {
+		t.Errorf("acknowledged data became unreadable after room was made")
+	}
 	if vol.proc.Pid != pid {
 		t.Fatalf("the process id changed: %d -> %d", pid, vol.proc.Pid)
 	}
