@@ -797,23 +797,26 @@ func TestPostPolicyBucketHandlerTaggingField(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name, tagging, amzTagging string
-		status                    int
-		code                      string
-		stored                    map[string]string
+		name, tagging string
+		amzTagging    []string
+		status        int
+		code          string
+		stored        map[string]string
 	}{
-		{"stored", tagSet(tag("env", "prod"), tag("team", "a b+c")), "", http.StatusNoContent, "",
+		{"stored", tagSet(tag("env", "prod"), tag("team", "a b+c")), nil, http.StatusNoContent, "",
 			map[string]string{"env": "prod", "team": "a b+c"}},
-		{"same x-amz-tagging", tagSet(tag("team", "a b+c"), tag("env", "prod")), "env=prod&team=a+b%2Bc", http.StatusNoContent, "",
+		{"same x-amz-tagging", tagSet(tag("team", "a b+c"), tag("env", "prod")), []string{"env=prod&team=a+b%2Bc"}, http.StatusNoContent, "",
 			map[string]string{"env": "prod", "team": "a b+c"}},
-		{"different x-amz-tagging", tagSet(tag("env", "prod")), "env=dev", http.StatusBadRequest, "InvalidRequest", nil},
-		{"duplicate key", tagSet(tag("env", "a"), tag("env", "b")), "", http.StatusBadRequest, "InvalidTag", nil},
-		{"empty key", tagSet(tag("", "a")), "", http.StatusBadRequest, "InvalidTag", nil},
+		{"different x-amz-tagging", tagSet(tag("env", "prod")), []string{"env=dev"}, http.StatusBadRequest, "InvalidRequest", nil},
+		{"empty x-amz-tagging", tagSet(tag("env", "prod")), []string{""}, http.StatusBadRequest, "InvalidRequest", nil},
+		{"both empty", tagSet(), []string{""}, http.StatusNoContent, "", map[string]string{}},
+		{"duplicate key", tagSet(tag("env", "a"), tag("env", "b")), nil, http.StatusBadRequest, "InvalidTag", nil},
+		{"empty key", tagSet(tag("", "a")), nil, http.StatusBadRequest, "InvalidTag", nil},
 		{"11 tags", tagSet(tag("0", ""), tag("1", ""), tag("2", ""), tag("3", ""), tag("4", ""), tag("5", ""),
-			tag("6", ""), tag("7", ""), tag("8", ""), tag("9", ""), tag("10", "")), "", http.StatusBadRequest, "InvalidTag", nil},
-		{"key too long", tagSet(tag(strings.Repeat("k", 129), "")), "", http.StatusBadRequest, "InvalidTag", nil},
-		{"value too long", tagSet(tag("k", strings.Repeat("v", 257))), "", http.StatusBadRequest, "InvalidTag", nil},
-		{"not xml", "env=prod", "", http.StatusBadRequest, "MalformedXML", nil},
+			tag("6", ""), tag("7", ""), tag("8", ""), tag("9", ""), tag("10", "")), nil, http.StatusBadRequest, "InvalidTag", nil},
+		{"key too long", tagSet(tag(strings.Repeat("k", 129), "")), nil, http.StatusBadRequest, "InvalidTag", nil},
+		{"value too long", tagSet(tag("k", strings.Repeat("v", 257))), nil, http.StatusBadRequest, "InvalidTag", nil},
+		{"not xml", "env=prod", nil, http.StatusBadRequest, "MalformedXML", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s3a, filer, _ := newHeaderTestServer(t, "")
@@ -821,8 +824,8 @@ func TestPostPolicyBucketHandlerTaggingField(t *testing.T) {
 			writer := multipart.NewWriter(&buf)
 			require.NoError(t, writer.WriteField("key", "o"))
 			require.NoError(t, writer.WriteField("tagging", tc.tagging))
-			if tc.amzTagging != "" {
-				require.NoError(t, writer.WriteField("x-amz-tagging", tc.amzTagging))
+			for _, value := range tc.amzTagging {
+				require.NoError(t, writer.WriteField("x-amz-tagging", value))
 			}
 			filePart, err := writer.CreateFormFile("file", "a.txt")
 			require.NoError(t, err)
