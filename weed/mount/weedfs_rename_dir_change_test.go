@@ -201,3 +201,30 @@ func TestAttributeChangeWaitsForOneRenameAfterAnother(t *testing.T) {
 	unlockNode()
 	waitStatus(t, "Rename", again)
 }
+
+// With the writeback cache, mknod returns before its node reaches the filer. A
+// rename of the directory waits for that create as well, or the create would
+// make the old directory again.
+func TestRenameOfDirectoryWaitsForWritebackMknod(t *testing.T) {
+	wfs, fake, dirInode, _ := newRenameRaceWFS(t)
+	wfs.option.WritebackCache = true
+	runInode := addRenameRaceDir(wfs, fake, "/checkpoints/run")
+	arrived, release := fake.holdCreate(t, "new")
+	if st := wfs.Mknod(nil, &fuse.MknodIn{InHeader: fuse.InHeader{NodeId: runInode}, Mode: 0o644}, "new", &fuse.EntryOut{}); st != fuse.OK {
+		t.Fatalf("Mknod = %v, want OK", st)
+	}
+	waitFor(t, "the create reaching the filer", arrived)
+	renamed := make(chan fuse.Status, 1)
+	go func() { renamed <- renameFile(wfs, dirInode, dirInode, "run", "run.done") }()
+	if !stillWaiting(renamed) || fake.renames.Load() != 0 {
+		t.Error("the rename did not wait for the create")
+	}
+	release()
+
+	if st := waitStatus(t, "Rename", renamed); st != fuse.OK {
+		t.Fatalf("Rename = %v, want OK", st)
+	}
+	if fake.stored("/checkpoints/run.done/new") == nil || fake.stored("/checkpoints/run") != nil {
+		t.Errorf("the new node did not move along (writes %+v)", fake.recorded())
+	}
+}

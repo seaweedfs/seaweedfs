@@ -1028,19 +1028,26 @@ func (wfs *WFS) clearHandleDeleted(inode uint64, epoch uint64) {
 func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entry) {
 	// Clone so the goroutine has its own copy for uid/gid mapping.
 	requestEntry := proto.Clone(entry).(*filer_pb.Entry)
-	dir := string(dirFullPath)
+	dirInode, _ := wfs.inodeToPath.GetInode(dirFullPath)
 	entryPath := dirFullPath.Child(entry.Name)
 	wfs.asyncCreates.Add(1)
 	go func() {
 		defer wfs.asyncCreates.Add(-1)
 		wfs.mapPbIdFromLocalToFiler(requestEntry)
-		request := &filer_pb.CreateEntryRequest{
-			Directory:                dir,
-			Entry:                    requestEntry,
-			Signatures:               []int32{wfs.signature},
-			SkipCheckParentDirectory: true,
-		}
 		err := retryMetadataFlush(context.Background(), func() error {
+			// Each attempt holds the directory against a rename, as the call
+			// that made the node did, and goes to where a rename moved it.
+			if now, unlock, st := wfs.lockCreateDir(dirInode, requestEntry.Name); st == fuse.OK {
+				defer unlock()
+				dirFullPath, entryPath = now, now.Child(requestEntry.Name)
+			}
+			dir := string(dirFullPath)
+			request := &filer_pb.CreateEntryRequest{
+				Directory:                dir,
+				Entry:                    requestEntry,
+				Signatures:               []int32{wfs.signature},
+				SkipCheckParentDirectory: true,
+			}
 			resp, createErr := wfs.streamCreateEntry(context.Background(), request, nil)
 			if createErr != nil {
 				return createErr
