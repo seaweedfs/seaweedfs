@@ -348,6 +348,7 @@ func TestArnConditionsInDenyStatements(t *testing.T) {
 		{"ArnEquals", "arn:aws:iam::*:user/dan", dan, EffectDeny},
 		{"ArnLike", "arn:aws:iam::*:user/d?n", dan, EffectDeny},
 		{"ArnLike", "arn:aws:iam::*:user/eve", dan, EffectAllow},
+		{"ArnLike", "arn:aws:iam::*:user/dan", "arn:aws:iam::000000000000:role/r:user/dan", EffectAllow},
 		{"ArnLike", "arn:aws:iam::*:user/eve", nil, EffectAllow},
 		{"ArnLike", "arn:aws:iam::*:user/eve", []string{dan, eve}, EffectDeny},
 		{"ForAllValues:ArnLike", "arn:aws:iam::*:user/eve", []string{dan, eve}, EffectAllow},
@@ -363,6 +364,10 @@ func TestArnConditionsInDenyStatements(t *testing.T) {
 		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", []string{}, EffectAllow},
 		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", nil, EffectAllow},
 		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", null{}, EffectAllow},
+		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", []interface{}{eve, map[string]interface{}{"ignored": true}}, EffectAllow},
+		{"Null", "true", null{}, EffectDeny},
+		{"Null", "false", null{}, EffectAllow},
+		{"Null", "false", dan, EffectDeny},
 		{"ForAnyValue:ArnNotEquals", "arn:aws:iam::*:user/eve", nil, EffectAllow},
 	}
 	for _, tt := range tests {

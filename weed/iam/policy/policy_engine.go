@@ -967,7 +967,9 @@ func evaluateArnCondition(block map[string]interface{}, evalCtx *EvaluationConte
 		values, matching := conditionStrings(contextValue), 0
 		for _, value := range values {
 			if slices.ContainsFunc(conditionStrings(patterns), func(pattern string) bool {
-				return awsIAMResourceMatch(pattern, value, evalCtx)
+				return policy_engine.MatchArn(pattern, value, func(pattern, value string) bool {
+					return awsIAMResourceMatch(pattern, value, evalCtx)
+				})
 			}) {
 				matching++
 			}
@@ -990,8 +992,8 @@ func evaluateArnCondition(block map[string]interface{}, evalCtx *EvaluationConte
 	return true
 }
 
-// conditionStrings returns the values of a condition or of the request as
-// strings, and none for a missing or null one.
+// conditionStrings returns the strings in a value of the policy or of the
+// request, and none for a missing or null one.
 func conditionStrings(value interface{}) []string {
 	switch v := value.(type) {
 	case nil:
@@ -1003,7 +1005,9 @@ func conditionStrings(value interface{}) []string {
 	case []interface{}:
 		var values []string
 		for _, item := range v {
-			values = append(values, conditionStrings(item)...)
+			if value, ok := item.(string); ok {
+				values = append(values, value)
+			}
 		}
 		return values
 	default:
@@ -2034,7 +2038,8 @@ func (e *PolicyEngine) evaluateBoolCondition(block map[string]interface{}, evalC
 // evaluateNullCondition evaluates null conditions
 func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalCtx *EvaluationContext) bool {
 	for key, expectedValues := range block {
-		_, exists := evalCtx.contextValue(key)
+		value, exists := evalCtx.contextValue(key)
+		exists = exists && value != nil // a null claim
 
 		expectedNull := false
 		switch v := expectedValues.(type) {

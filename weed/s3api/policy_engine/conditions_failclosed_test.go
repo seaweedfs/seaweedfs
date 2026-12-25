@@ -50,6 +50,34 @@ func TestConditionEvaluatorsTolerateNilValue(t *testing.T) {
 	}
 }
 
+// Each of the six components of an ARN is compared by itself.
+func TestArnOperatorsCompareComponents(t *testing.T) {
+	const account = "000000000000"
+	context := map[string][]string{"aws:PrincipalAccount": {account}, "aws:username": {"dan"}}
+	for _, tt := range []struct {
+		pattern, arn string
+		want         bool
+	}{
+		{"arn:aws:iam::*:user/dan", "arn:aws:iam::" + account + ":user/dan", true},
+		{"arn:aws:iam::*:user/dan", "arn:aws:iam::" + account + ":role/r:user/dan", false},
+		{"arn:aws:s3:*:*:trusted/*", "arn:aws:s3:::trusted/a:b", true},
+		{"arn:aws:s3:*:*:trusted/*", "arn:aws:s3:::other/key:trusted/x", false},
+		{"arn:aws:iam::${aws:PrincipalAccount}:user/${aws:username}", "arn:aws:iam::" + account + ":user/dan", true},
+		{"arn:aws:iam::${aws:PrincipalAccount}:user/${aws:username}", "arn:aws:iam::" + account + ":user/eve", false},
+		{"arn:aws:iam::*", "arn:aws:iam::" + account + ":user/dan", true},
+		{"*", "arn:aws:iam::" + account + ":user/dan", true},
+		{"arn:aws:iam::*:user/*", "dan", false},
+	} {
+		for operator, want := range map[string]bool{"ArnEquals": tt.want, "ArnLike": tt.want, "ArnNotEquals": !tt.want, "ArnNotLike": !tt.want} {
+			context["aws:PrincipalArn"] = []string{tt.arn}
+			block := PolicyConditions{operator: {"aws:PrincipalArn": NewStringOrStringSlice(tt.pattern)}}
+			if got := EvaluateConditions(block, context, nil, nil); got != want {
+				t.Errorf("%s %s on %s: got %v, want %v", operator, tt.pattern, tt.arn, got, want)
+			}
+		}
+	}
+}
+
 func TestArnEqualsMatchesWildcards(t *testing.T) {
 	const arn = "arn:aws:iam::000000000000:user/dan"
 	evaluator, err := GetConditionEvaluator("ArnEquals")
