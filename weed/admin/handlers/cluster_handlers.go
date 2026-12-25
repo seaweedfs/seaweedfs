@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -496,6 +497,10 @@ func (h *ClusterHandlers) VacuumVolume(w http.ResponseWriter, r *http.Request) {
 
 	// Perform vacuum operation
 	err = h.adminServer.VacuumVolume(volumeID, server)
+	if errors.Is(err, dash.ErrVolumeNotFound) {
+		writeJSONError(w, http.StatusNotFound, "Failed to vacuum volume: "+err.Error())
+		return
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "Failed to vacuum volume: "+err.Error())
 		return

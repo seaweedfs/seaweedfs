@@ -2,6 +2,7 @@ package dash
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -429,6 +430,9 @@ func (s *AdminServer) SetVolumeReadOnly(ctx context.Context, volumeID uint32, se
 	})
 }
 
+// ErrVolumeNotFound reports that the server holds no such volume.
+var ErrVolumeNotFound = errors.New("not found")
+
 // Resolve the selected replica through the master rather than dialing a
 // user-supplied address. Node IDs can differ from their network addresses.
 func volumeReplicaAddress(topology *master_pb.TopologyInfo, volumeID uint32, server string) (pb.ServerAddress, error) {
@@ -449,7 +453,7 @@ func volumeReplicaAddress(topology *master_pb.TopologyInfo, volumeID uint32, ser
 			}
 		}
 	}
-	return "", fmt.Errorf("volume %d not found on server %s", volumeID, server)
+	return "", fmt.Errorf("volume %d %w on server %s", volumeID, ErrVolumeNotFound, server)
 }
 
 // VacuumVolume performs a vacuum operation on a specific volume
@@ -459,7 +463,15 @@ func (s *AdminServer) VacuumVolume(volumeID int, server string) error {
 		return fmt.Errorf("volume ID out of range: %d", volumeID)
 	}
 	return s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		_, err := client.VacuumVolume(context.Background(), &master_pb.VacuumVolumeRequest{
+		// The master succeeds for an id it does not have, and reads id 0 as every volume.
+		resp, err := client.VolumeList(context.Background(), &master_pb.VolumeListRequest{VolumeIds: []uint32{uint32(volumeID)}})
+		if err != nil {
+			return err
+		}
+		if _, err := volumeReplicaAddress(resp.GetTopologyInfo(), uint32(volumeID), server); err != nil {
+			return err
+		}
+		_, err = client.VacuumVolume(context.Background(), &master_pb.VacuumVolumeRequest{
 			// lgtm[go/incorrect-integer-conversion]
 			// Safe conversion: volumeID has been validated to be in range [0, 0xFFFFFFFF] above
 			VolumeId:         uint32(volumeID),
