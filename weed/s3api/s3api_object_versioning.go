@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -887,8 +888,26 @@ func (vc *versionCollector) processExplicitDirectory(entryPath string, entry *fi
 	*vc.allVersions = append(*vc.allVersions, versionEntry)
 }
 
+// listedPage is one page of a folder's listing, in name order.
+type listedPage struct {
+	entries []*filer_pb.Entry
+	isLast  bool
+}
+
+// find returns the page's entry with the name, nil if there is none. A name
+// past the end of the page is only known to be missing on the last one.
+func (p listedPage) find(name string) (entry *filer_pb.Entry, known bool) {
+	i, found := slices.BinarySearchFunc(p.entries, name, func(e *filer_pb.Entry, name string) int {
+		return strings.Compare(e.Name, name)
+	})
+	if found {
+		return p.entries[i], true
+	}
+	return nil, i < len(p.entries) || p.isLast
+}
+
 // processRegularFile handles a regular file entry (pre-versioning or suspended-versioning object)
-func (vc *versionCollector) processRegularFile(currentPath, entryPath string, entry *filer_pb.Entry) error {
+func (vc *versionCollector) processRegularFile(currentPath, entryPath string, entry *filer_pb.Entry, page listedPage) error {
 	objectKey := entryPath
 	normalizedObjectKey := s3_constants.NormalizeObjectKey(objectKey)
 
@@ -912,11 +931,14 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 
 	// Check if a .versions directory exists for this object
 	versionsEntryName := entry.Name + s3_constants.VersionsFolder
-	versionsDirEntry, versionsErr := vc.getEntry(currentPath, versionsEntryName)
-	if versionsErr != nil && !isFilerNotFound(versionsErr) {
-		return versionsErr
+	versionsDirEntry, known := page.find(versionsEntryName)
+	if !known {
+		var err error
+		if versionsDirEntry, err = vc.getEntry(currentPath, versionsEntryName); err != nil && !isFilerNotFound(err) {
+			return err
+		}
 	}
-	if versionsErr == nil && !hasVersionMeta {
+	if versionsDirEntry != nil && !hasVersionMeta {
 		// .versions exists but file has no version metadata - check for null version in .versions
 		versions, err := vc.getObjectVersionList(normalizedObjectKey, versionsDirEntry)
 		if err != nil && !isFilerNotFound(err) {
@@ -945,7 +967,7 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 	// sibling may still hold replicated versions the lagging pointer has not
 	// caught up with, and the nullObjectWins rule decides.
 	isLatest := true
-	if versionsErr == nil {
+	if versionsDirEntry != nil {
 		if len(versionsDirEntry.Extended[s3_constants.ExtLatestVersionIdKey]) > 0 {
 			isLatest = false
 		} else if !nullVersionIsLatest(versionsDirEntry) {
@@ -1020,6 +1042,7 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 		if err != nil {
 			return err
 		}
+		page := listedPage{entries: entries, isLast: isLast}
 
 		for _, entry := range entries {
 			if !vc.mayCollect(relativePath, entry.Name) {
@@ -1071,7 +1094,7 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 						// entry. A prefix object is also a key of its own, and that key
 						// carries no trailing slash, so it does not roll up with them.
 						if entry.IsPrefixObject() {
-							if err := vc.processPrefixObject(currentPath, entryPath, entry); err != nil {
+							if err := vc.processPrefixObject(currentPath, entryPath, entry, page); err != nil {
 								return err
 							}
 						}
@@ -1088,10 +1111,10 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 					return err
 				}
 			} else if entry.IsDirectory {
-				if err := vc.processDirectory(currentPath, entryPath, entry); err != nil {
+				if err := vc.processDirectory(currentPath, entryPath, entry, page); err != nil {
 					return err
 				}
-			} else if err := vc.processRegularFile(currentPath, entryPath, entry); err != nil {
+			} else if err := vc.processRegularFile(currentPath, entryPath, entry, page); err != nil {
 				return err
 			}
 		}
@@ -1108,7 +1131,7 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 // needs the same reconciliation against a .versions sibling - but the directory it is
 // stored on is walked as an ancestor of the requested prefix, which its own key does
 // not have to match.
-func (vc *versionCollector) processPrefixObject(currentPath, entryPath string, entry *filer_pb.Entry) error {
+func (vc *versionCollector) processPrefixObject(currentPath, entryPath string, entry *filer_pb.Entry, page listedPage) error {
 	if !strings.HasPrefix(entryPath, vc.prefix) {
 		return nil
 	}
@@ -1116,17 +1139,17 @@ func (vc *versionCollector) processPrefixObject(currentPath, entryPath string, e
 		// The key folds into the same CommonPrefix its nested keys do.
 		return nil
 	}
-	return vc.processRegularFile(currentPath, entryPath, entry)
+	return vc.processRegularFile(currentPath, entryPath, entry, page)
 }
 
 // processDirectory handles directory entries
-func (vc *versionCollector) processDirectory(currentPath, entryPath string, entry *filer_pb.Entry) error {
+func (vc *versionCollector) processDirectory(currentPath, entryPath string, entry *filer_pb.Entry, page listedPage) error {
 	// Handle explicit S3 directory object. Match ListObjectsV2's
 	// IsDirectoryKeyObject (any non-empty mime), not just FolderMimeType:
 	// an SDK PutObject of "dir/" carries a default Content-Type, so the two
 	// listings must agree on what counts as a directory key.
 	if entry.IsPrefixObject() {
-		if err := vc.processPrefixObject(currentPath, entryPath, entry); err != nil {
+		if err := vc.processPrefixObject(currentPath, entryPath, entry, page); err != nil {
 			return err
 		}
 	} else if entry.IsDirectoryKeyObject() {
