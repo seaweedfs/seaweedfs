@@ -671,6 +671,9 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 	// The marker replaces the entry at the path, which is checked under the
 	// same lock the marker delete takes.
 	markerCode := s3a.withObjectWriteLock(bucket, object, func() s3err.ErrorCode {
+		if errCode := s3a.checkConditionalHeaders(r, bucket, object); errCode != s3err.ErrNone {
+			return errCode
+		}
 		return s3a.checkDirectoryMarkerWrite(r, bucket, object, fullDirPath, entryName, objectLockEnabled)
 	}, func() s3err.ErrorCode {
 		var sent []*filer_pb.Entry

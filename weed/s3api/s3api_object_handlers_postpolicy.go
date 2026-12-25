@@ -244,9 +244,6 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	case isDirectoryMarker:
 		var tagSet map[string]string
 		if tagSet, errCode = validatePutHeaders(r); errCode == s3err.ErrNone {
-			errCode = s3a.checkConditionalHeaders(r, bucket, object)
-		}
-		if errCode == s3err.ErrNone {
 			etag, errCode, sseMetadata = s3a.putDirectoryMarker(r, bucket, object, fileBody, tagSet, objectLockEnabled)
 		}
 	case versioningState == s3_constants.VersioningEnabled:

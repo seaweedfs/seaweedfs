@@ -823,6 +823,41 @@ func TestEmptyDirectoryMarkerTakesTheBucketDefaultEncryption(t *testing.T) {
 	check(s3a, filer, postAuthzBucket, s3a.PostPolicyBucketHandler, newSignedPostRequestWithFile(t, "uploads/dir/", []byte{}, nil))
 }
 
+// A marker another writer stores while a conditional write waits for the
+// object write lock fails the condition, as it does for an object.
+func TestDirectoryMarkerChecksItsConditionUnderTheWriteLock(t *testing.T) {
+	storeOtherMarker := func(s3a *S3ApiServer, filer *ambiguousPutFiler, bucket string) {
+		s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
+			filer.mu.Lock()
+			filer.entries["/buckets/"+bucket+"/uploads/dir"] = &filer_pb.Entry{
+				Name: "dir", IsDirectory: true, Content: []byte("other"),
+				Attributes: &filer_pb.FuseAttributes{Mime: "text/plain"},
+				Extended:   map[string][]byte{s3_constants.ExtETagKey: []byte("795f3202b17cb6bc3d4b771d8c6c9eaf")},
+			}
+			filer.mu.Unlock()
+			return noopObjectWriteLock{}, nil
+		}
+	}
+	check := func(filer *ambiguousPutFiler, bucket string, handler http.HandlerFunc, req *http.Request) {
+		req.Header.Set(s3_constants.IfNoneMatch, "*")
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		require.Equal(t, http.StatusPreconditionFailed, rr.Code, "%s: %s", req.Method, rr.Body.String())
+		filer.mu.Lock()
+		defer filer.mu.Unlock()
+		require.Equal(t, "other", string(filer.entries["/buckets/"+bucket+"/uploads/dir"].Content), req.Method)
+	}
+
+	s3a, filer := newMultipartInitiateSSETestServer(t, nil)
+	storeOtherMarker(s3a, filer, "b")
+	put := httptest.NewRequest(http.MethodPut, "/b/uploads/dir/", bytes.NewReader([]byte("payload")))
+	check(filer, "b", s3a.PutObjectHandler, mux.SetURLVars(put, map[string]string{"bucket": "b", "object": "uploads/dir/"}))
+
+	s3a, filer = newPostAclWriterServer(t)
+	storeOtherMarker(s3a, filer, postAuthzBucket)
+	check(filer, postAuthzBucket, s3a.PostPolicyBucketHandler, newSignedPostRequestWithFile(t, "uploads/dir/", []byte("payload"), nil))
+}
+
 // A GET whose range the marker cannot satisfy answers 416 without the marker's
 // stored headers, which would describe a body the error does not have; an
 // accepted range answers them.
