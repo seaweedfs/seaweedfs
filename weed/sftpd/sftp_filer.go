@@ -749,20 +749,23 @@ func (fs *SftpServer) listDir(r *sftp.Request) (sftp.ListerAt, error) {
 		return nil, err
 	}
 	if r.Method == "Stat" || r.Method == "Lstat" {
-		entry, err := fs.getEntry(absPath)
 		w := fs.openUpload(absPath)
+		entry, err := fs.getEntry(absPath)
 		// A new file is stored on close, but its open handle already has it:
 		// sshfs stats the path before create(2) returns.
-		if errors.Is(err, os.ErrNotExist) && w != nil && w.opened == nil && !w.exclusive {
+		isNew := errors.Is(err, os.ErrNotExist) && w != nil && w.opened == nil && !w.exclusive
+		if isNew {
 			entry, err = &filer_pb.Entry{Name: path.Base(absPath), Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), Uid: w.uid, Gid: w.gid}}, nil
+		}
+		if err == nil && w != nil && !entry.IsDirectory {
+			var open bool
+			if open, err = w.stat(entry); err == nil && isNew && !open {
+				// closed since the lookup, so it is stored now
+				entry, err = fs.getEntry(absPath)
+			}
 		}
 		if err != nil {
 			return nil, err
-		}
-		if w != nil && !entry.IsDirectory {
-			if err := w.stat(entry); err != nil {
-				return nil, err
-			}
 		}
 		fi := &EnhancedFileInfo{FileInfo: FileInfoFromEntry(entry), uid: entry.Attributes.Uid, gid: entry.Attributes.Gid}
 		return listerat([]os.FileInfo{fi}), nil

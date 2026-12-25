@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -556,5 +557,41 @@ func TestStatNewUpload(t *testing.T) {
 	}
 	if err := f.Close(); err != nil {
 		t.Fatalf("close: %v", err)
+	}
+}
+
+// Another channel of the connection stats the path, finds nothing stored, and
+// the upload closes before it is asked.
+func TestStatNewUploadClosedMeanwhile(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	other := newTestClient(t, rw.fs)
+	f, err := rw.client.OpenFile("/b/new.txt", os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := f.Write([]byte("abc")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	upload, closed, lookups := rw.fs.openUpload("/buckets/b/new.txt"), make(chan error, 1), 0
+	rw.fake.afterLookup = func(key string) {
+		if key != "/buckets/b/new.txt" {
+			return
+		}
+		// the first lookup is the permission check
+		if lookups++; lookups == 2 {
+			go func() { closed <- f.Close() }()
+			for upload.mu.TryLock() { // until Close holds it
+				upload.mu.Unlock()
+				runtime.Gosched()
+			}
+		}
+	}
+
+	info, err := other.Lstat("/b/new.txt")
+	if err != nil || info.Size() != 3 || info.Mode() != 0o644 {
+		t.Errorf("lstat = %v, %v, want 3 bytes, mode 0644", info, err)
+	}
+	if err := <-closed; err != nil {
+		t.Errorf("close: %v", err)
 	}
 }
