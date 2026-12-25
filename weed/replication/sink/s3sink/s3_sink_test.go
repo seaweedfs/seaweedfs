@@ -143,6 +143,10 @@ func TestS3SinkCreateEntrySendsConfiguredAcl(t *testing.T) {
 		require.NoError(t, sink.CreateEntry("/dir/test.bin", entry, nil))
 
 		require.NotNil(t, rt.uploadReq, "uploader should have issued a PUT")
+		if acl == "" {
+			require.NotContains(t, rt.uploadReq.Header, http.CanonicalHeaderKey(s3_constants.AmzCannedAcl))
+			continue
+		}
 		require.Equal(t, acl, rt.uploadReq.Header.Get(s3_constants.AmzCannedAcl))
 	}
 }
