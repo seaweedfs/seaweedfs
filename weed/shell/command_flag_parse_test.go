@@ -40,6 +40,21 @@ func doWithoutCommandEnv(c command, args []string) (err error, needsEnv bool) {
 	return c.Do(args, nil, &out), false
 }
 
+// -h is for reading about a command first, so it must not run any.
+func TestHelpFlagDoesNotRunTheCommand(t *testing.T) {
+	for _, c := range Commands {
+		t.Run(c.Name(), func(t *testing.T) {
+			err, needsEnv := doWithoutCommandEnv(c, []string{"-h"})
+			if needsEnv {
+				t.Fatal("-h ran the command")
+			}
+			if err != nil && !isHelpError(err) {
+				t.Errorf("-h: %v", err)
+			}
+		})
+	}
+}
+
 func TestProcessEachCmdTreatsHelpAsSuccess(t *testing.T) {
 	Commands = append(Commands, &fakeCommand{name: "test.help.command", err: flag.ErrHelp})
 	t.Cleanup(func() { Commands = Commands[:len(Commands)-1] })

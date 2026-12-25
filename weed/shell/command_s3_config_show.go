@@ -35,6 +35,10 @@ func (c *commandS3ConfigShow) HasTag(CommandTag) bool {
 }
 
 func (c *commandS3ConfigShow) Do(args []string, commandEnv *CommandEnv, writer io.Writer) error {
+	if handleHelpRequest(c, args, writer) {
+		return nil
+	}
+
 	return commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		cfg, err := loadIamConfiguration(ctx, client)
 		if err != nil {

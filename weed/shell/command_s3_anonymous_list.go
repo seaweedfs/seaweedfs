@@ -36,6 +36,10 @@ func (c *commandS3AnonymousList) HasTag(CommandTag) bool {
 }
 
 func (c *commandS3AnonymousList) Do(args []string, commandEnv *CommandEnv, writer io.Writer) error {
+	if handleHelpRequest(c, args, writer) {
+		return nil
+	}
+
 	return commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
 		resp, err := client.GetUser(ctx, &iam_pb.GetUserRequest{Username: anonymousUserName})
 		if err != nil {
