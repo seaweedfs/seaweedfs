@@ -661,6 +661,24 @@ func TestLocalRenameOfAFileALateRenameLeftNoted(t *testing.T) {
 	}
 }
 
+// The subscriber applies a peer's later rename of an open file while the reply
+// to this mount's rename of it is being applied: the handle keeps the later
+// name to publish at.
+func TestLocalRenameKeepsTheNameOfALaterPeerRename(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+	inode := wfs.inodeToPath.Lookup("/dir/a", 1, false, false, 77, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: "a", Attributes: attributes}, 0, 0)
+	fh.followedRename = followedRename{to: "/dir/c", tsNs: 1600}
+	fh.RememberPath("/dir/c")
+
+	wfs.moveRenamedLocally("/dir/a", "/dir/b", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "b", Attributes: attributes}}, 0, "", nil, 1550)
+
+	if saved := util.FullPath(fh.savedDir).Child(fh.savedName); saved != "/dir/c" {
+		t.Errorf("the handle publishes at %q, want /dir/c", saved)
+	}
+}
+
 // A late rename left an open file noted by a name it is looked up by afresh.
 // A peer's rename from where this mount then renames it reaches the subscriber
 // before the reply to this mount's rename does: the handle catches up.

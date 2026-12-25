@@ -1099,28 +1099,32 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 				fh.moveSSECreateLocked(oldPath, newPath, event)
 				wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 			}
-			if entry := fh.GetEntry(); entry != nil {
-				entry.Name = newName
+			isNoted := wfs.fhMap.IsRenamedTo(fh)
+			kept := false
+			if isNoted {
+				kept, _ = wfs.destinationNoteKept(newPath, fh, tsNs)
 			}
-			// Keep the saved handle path current so any flush fallback
-			// after Forget uses the post-rename location, not the old one.
-			fh.RememberPath(newPath)
-			// Writeback mounts skip their own rename event, so the
-			// subscriber never re-tracks this handle.
-			wfs.readAuth.TrackHandle(newPath, fh)
-			if wfs.fhMap.IsRenamedTo(fh) {
-				kept, _ := wfs.destinationNoteKept(newPath, fh, tsNs)
-				noteLock := wfs.fhLockTable.AcquireLock("renameNote", fh.fh, util.ExclusiveLock)
-				// A peer's later rename the subscriber applied since MovePath
-				// took the handle further.
-				if fh.followedRename.tsNs <= tsNs {
-					fh.followedRename = followedRename{to: newPath, tsNs: tsNs}
-					if !kept {
-						wfs.fhMap.SetRenamedTo(newPath, fh, tsNs)
-					}
+			noteLock := wfs.fhLockTable.AcquireLock("renameNote", fh.fh, util.ExclusiveLock)
+			// A peer's later rename the subscriber applied since MovePath
+			// took the handle further.
+			if tsNs == 0 || fh.followedRename.tsNs <= tsNs {
+				if entry := fh.GetEntry(); entry != nil {
+					entry.Name = newName
 				}
-				wfs.fhLockTable.ReleaseLock(fh.fh, noteLock)
+				// Keep the saved handle path current so any flush fallback
+				// after Forget uses the post-rename location, not the old one.
+				fh.RememberPath(newPath)
+				// Writeback mounts skip their own rename event, so the
+				// subscriber never re-tracks this handle.
+				wfs.readAuth.TrackHandle(newPath, fh)
 			}
+			if isNoted && fh.followedRename.tsNs <= tsNs {
+				fh.followedRename = followedRename{to: newPath, tsNs: tsNs}
+				if !kept {
+					wfs.fhMap.SetRenamedTo(newPath, fh, tsNs)
+				}
+			}
+			wfs.fhLockTable.ReleaseLock(fh.fh, noteLock)
 
 			// Migrate the DLM lock from old path to new path so the
 			// lock key matches the current file location. Hold the
