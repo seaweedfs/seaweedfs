@@ -336,9 +336,8 @@ func (t *MetadataProcessor) removePathFromIndex(p util.FullPath, kind jobKind) {
 //   - barrier dir vs any descendant (file or dir, barrier or not): wait
 //   - barrier ancestor: always wait, regardless of incoming kind
 //   - non-barrier dir vs descendants: never conflicts
-//   - non-barrier dir vs same-path non-barrier dir: never conflicts (attribute
-//     bumps are "last writer wins"; this intentionally lets rapid mtime /
-//     xattr updates overlap)
+//   - non-barrier dir vs same-path non-barrier dir: wait (extended attributes
+//     carry catalog records, so updates of one directory apply in log order)
 func (t *MetadataProcessor) pathConflicts(p util.FullPath, kind jobKind) bool {
 	// A barrier dir in flight at p serializes every new job at p. This is the
 	// strictest same-path rule and applies regardless of incoming kind.
@@ -349,7 +348,11 @@ func (t *MetadataProcessor) pathConflicts(p util.FullPath, kind jobKind) bool {
 	// dir update at the same path. Without this check, a delete or rename on
 	// a directory could overlap with an attribute bump in progress for the
 	// same directory.
-	if kind == kindBarrierDir && t.activeNonBarrierDirPaths[p] > 0 {
+	// Two attribute updates of one directory are ordered as well: the S3 Tables
+	// catalog keeps a table's whole record, its current-metadata pointer
+	// included, in the directory's extended attributes and rewrites it within
+	// one mtime second, so an older update finishing last rolls the record back.
+	if kind != kindFile && t.activeNonBarrierDirPaths[p] > 0 {
 		return true
 	}
 	// A file in flight at p blocks new file or barrier-dir jobs at p. A
