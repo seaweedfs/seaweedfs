@@ -1379,6 +1379,34 @@ func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]str
 	return actions, nil
 }
 
+// adminFromInlinePolicy reports whether the identity's Admin action is what
+// getActions made of an inline policy with s3:* on every resource. The policy
+// covers S3 only, so such an identity administers nothing else.
+func (iam *IdentityAccessManagement) adminFromInlinePolicy(identity *Identity) bool {
+	prefix := inlinePolicyRuntimeName(identity.Name, "")
+	for _, name := range identity.PolicyNames {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		stored, err := iam.GetPolicy(name)
+		if err != nil {
+			continue
+		}
+		doc, err := policy_engine.ParsePolicy(stored.Content)
+		if err != nil {
+			continue
+		}
+		for _, statement := range doc.Statement {
+			resources := statement.Resource.Strings()
+			if statement.Effect == policy_engine.PolicyEffectAllow && slices.Contains(statement.Action.Strings(), "s3:*") &&
+				(slices.Contains(resources, "*") || slices.Contains(resources, "arn:aws:s3:::*")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // recomputeActions aggregates ident.Actions from all stored inline policies
 // for a user. Returns (nil, nil) when the credential manager is unavailable
 // (caller should keep existing actions). Returns a non-nil error on store
@@ -2948,7 +2976,13 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 		return s3err.ErrNone
 	}
 	if identity.isAdmin() {
-		return s3err.ErrNone
+		if !iam.adminFromInlinePolicy(identity) {
+			return s3err.ErrNone
+		}
+		// The policy documents still can grant the action.
+		scoped := *identity
+		scoped.Actions = nil
+		identity = &scoped
 	}
 	return iam.VerifyActionPermission(r, identity, Action("iam:"+action), resource, "")
 }

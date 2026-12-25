@@ -136,3 +136,46 @@ func TestAssumeRole_SelfAssumptionWithoutPrincipalArn(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, true, session.RequestContext["is_admin"], "a self-assumed session keeps the caller's admin standing")
 }
+
+// The Admin action of a user whose inline policy has s3:* on every resource
+// stands for that policy, so the session carries the policy and not is_admin.
+func TestAssumeRole_SelfAssumptionCarriesInlinePolicy(t *testing.T) {
+	ctx := context.Background()
+	manager := newTestSTSIntegrationManager(t)
+	iam := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{
+		Name:        "dev",
+		Credentials: []*iam_pb.Credential{{AccessKey: "devkey", SecretKey: "devsecret"}},
+	}}).iam
+	iam.SetIAMIntegration(NewS3IAMIntegration(manager, ""))
+	_, iamErr := NewEmbeddedIamApi(iam.credentialManager, iam, false).ExecuteAction(ctx, url.Values{
+		"Action": {"PutUserPolicy"}, "UserName": {"dev"}, "PolicyName": {"p"}, "PolicyDocument": {dataPlanePolicy},
+	}, false, "")
+	require.Nil(t, iamErr)
+
+	body := url.Values{"Action": {"AssumeRole"}, "Version": {"2011-06-15"}, "RoleSessionName": {"self-session"}}.Encode()
+	req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	require.NoError(t, signRequestV4(req, "devkey", "devsecret"))
+	rec := httptest.NewRecorder()
+	NewSTSHandlers(manager.GetSTSService(), iam).handleAssumeRole(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var resp AssumeRoleResponse
+	require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+	session, err := manager.GetSTSService().ValidateSessionToken(ctx, resp.Result.Credentials.SessionToken)
+	require.NoError(t, err)
+	assert.NotContains(t, session.RequestContext, "is_admin")
+	for action, want := range map[string]bool{"s3:PutObject": true, "iam:CreateUser": false} {
+		resource := "arn:aws:s3:::bucket/key"
+		if strings.HasPrefix(action, "iam:") {
+			resource = "arn:aws:iam:::*"
+		}
+		got, err := manager.IsActionAllowed(ctx, &integration.ActionRequest{
+			Principal: session.Principal, Action: action, Resource: resource, SessionToken: resp.Result.Credentials.SessionToken,
+			RequestContext: session.RequestContext, PolicyNames: session.Policies,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, want, got, action)
+	}
+}

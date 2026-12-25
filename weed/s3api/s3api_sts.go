@@ -458,6 +458,8 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	// The session name is the caller's choice, so the session records the
 	// caller itself as the user it was issued to; an STS session caller
 	// passes on its own user, if it has one.
+	// An Admin action that only stands for an inline policy travels as the
+	// policies of the caller, which grant no more than S3.
 	sessionUser := identity.Name
 	if strings.HasPrefix(identity.PrincipalArn, "arn:aws:sts::") {
 		sessionUser, _ = identity.Claims["aws:username"].(string)
@@ -466,6 +468,10 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	modifyClaims := func(claims *sts.STSSessionClaims) {
 		claims.ExternalUserId = sessionUser
 		if !sessionIsAdmin {
+			return
+		}
+		if h.iam.adminFromInlinePolicy(identity) {
+			claims.WithPolicies(h.iam.attachedPolicyNames(identity))
 			return
 		}
 		if claims.RequestContext == nil {
