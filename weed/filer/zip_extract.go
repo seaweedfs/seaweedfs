@@ -3,13 +3,18 @@ package filer
 import (
 	"archive/tar"
 	"archive/zip"
+	"bufio"
 	"bytes"
+	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/klauspost/compress/s2"
 )
 
 const (
@@ -97,10 +102,54 @@ func CheckZipLimits(zr *zip.Reader) error {
 	return nil
 }
 
+var (
+	gzipMagic   = []byte{0x1f, 0x8b}
+	snappyMagic = []byte{0xff, 0x06, 0x00, 0x00}
+)
+
+// IsTarArchive reports whether an archive is a tar, plain, gzipped or in the
+// snappy/S2 framing.
+func IsTarArchive(ctx context.Context, ra io.ReaderAt, size int64) bool {
+	head := make([]byte, 4)
+	ra.ReadAt(head, 0)
+	if bytes.HasPrefix(head, gzipMagic) || bytes.HasPrefix(head, snappyMagic) {
+		return true
+	}
+	// The oldest tars have no magic, only a header checksum. An empty one is EOF.
+	_, err := tar.NewReader(contextReader{ctx, io.NewSectionReader(ra, 0, size)}).Next()
+	return size > 0 && (err == nil || err == io.EOF)
+}
+
+// OpenTarArchive returns the uncompressed bytes of a tar archive, until ctx ends.
+func OpenTarArchive(ctx context.Context, ra io.ReaderAt, size int64) (io.Reader, error) {
+	r := bufio.NewReader(contextReader{ctx, io.NewSectionReader(ra, 0, size)})
+	head, _ := r.Peek(4)
+	switch {
+	case bytes.HasPrefix(head, gzipMagic):
+		return gzip.NewReader(r)
+	case bytes.HasPrefix(head, snappyMagic):
+		return s2.NewReader(r), nil
+	}
+	return r, nil
+}
+
+// contextReader fails once its context has ended.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
 // CheckTarLimits reads a tar archive to its end and enforces the caps of
 // CheckZipLimits, so a damaged or oversized one is refused before any member is
 // written.
-func CheckTarLimits(r io.Reader) error {
+func CheckTarLimits(ctx context.Context, r io.Reader) error {
 	tr := tar.NewReader(r)
 	var total int64
 	for members := 1; ; members++ {
@@ -122,7 +171,7 @@ func CheckTarLimits(r io.Reader) error {
 		}
 		total += header.Size
 		// Next would skip the holes of a sparse member unchecked.
-		if _, err := io.Copy(io.Discard, tr); err != nil {
+		if _, err := io.Copy(io.Discard, contextReader{ctx, tr}); err != nil {
 			return err
 		}
 	}

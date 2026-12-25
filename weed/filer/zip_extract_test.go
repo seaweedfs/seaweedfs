@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"context"
 	"io"
 	"math"
 	"os"
@@ -177,7 +178,21 @@ func TestCheckTarLimitsMemberCount(t *testing.T) {
 	if err := tw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckTarLimits(&buf); err == nil || !strings.Contains(err.Error(), "members") {
+	if err := CheckTarLimits(context.Background(), &buf); err == nil || !strings.Contains(err.Error(), "members") {
 		t.Fatalf("CheckTarLimits = %v, want the member cap", err)
+	}
+}
+
+// The holes of a sparse member are not read from the archive.
+func TestCheckTarLimitsStopsInsideAMember(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "f", Typeflag: tar.TypeReg, Size: 1}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := CheckTarLimits(ctx, &buf); err != context.Canceled {
+		t.Fatalf("CheckTarLimits = %v, want %v", err, context.Canceled)
 	}
 }
