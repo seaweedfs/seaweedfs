@@ -66,7 +66,7 @@ func (c *commandVolumeDelete) Do(args []string, commandEnv *CommandEnv, writer i
 		defer cancel()
 	}
 
-	topologyInfo, _, err := fetchTopologyInfo(ctx, commandEnv, &master_pb.VolumeListRequest{})
+	topologyInfo, _, err := fetchTopologyInfo(ctx, commandEnv, &master_pb.VolumeListRequest{VolumeIds: []uint32{uint32(volumeId)}})
 	if err != nil {
 		return err
 	}
