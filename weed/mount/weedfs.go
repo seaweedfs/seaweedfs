@@ -1916,7 +1916,7 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 // to. A later rename that brought another file there destroyed this one, which
 // it marks deleted, reporting false. Caller holds fh's lock.
 func (wfs *WFS) noteRenamedTo(fh *FileHandle, name util.FullPath, tsNs int64) bool {
-	if wfs.fhMap.SetRenamedTo(name, fh, tsNs) {
+	if wfs.fhMap.SetRenamedTo(name, fh, tsNs, nil) {
 		return true
 	}
 	fh.isDeleted = true
