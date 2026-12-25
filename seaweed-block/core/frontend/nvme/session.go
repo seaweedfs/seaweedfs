@@ -938,7 +938,7 @@ func (s *Session) handleDisconnect(req *Request) error {
 func (s *Session) close() {
 	if s.closed.CompareAndSwap(false, true) {
 		if s.qid == 0 && s.ctrl != nil && s.target != nil {
-			s.target.releaseAdminController(s.ctrl.cntlID)
+			s.target.releaseAdminController(s.ctrl)
 		}
 		_ = s.conn.Close()
 	}

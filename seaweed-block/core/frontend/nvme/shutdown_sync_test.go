@@ -362,3 +362,19 @@ func TestShutdownSyncCoversTheWritesOfEveryQueue(t *testing.T) {
 		t.Fatalf("shutdown after a Flush: CSTS=0x%x Syncs=%d, want 0x9 and no Sync after the Flush", csts, syncs)
 	}
 }
+
+func TestReleasingAnOldControllerKeepsItsSuccessor(t *testing.T) {
+	rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"})
+	tg := NewTarget(TargetConfig{VolumeID: "v1", Provider: testback.NewStaticProvider(rec)})
+	old := tg.allocAdminController("nqn.test", "nqn.host", "v1")
+	tg.nextCntlID = old.cntlID
+	successor := tg.allocAdminController("nqn.test", "nqn.host", "v1")
+	tg.releaseAdminController(old)
+	if got := tg.lookupAdminController(successor.cntlID); got != successor {
+		t.Fatalf("releasing the old controller %d removed its successor with the same ID", old.cntlID)
+	}
+	tg.releaseAdminController(successor)
+	if got := tg.lookupAdminController(successor.cntlID); got != nil {
+		t.Fatalf("controller %d still registered after its release", successor.cntlID)
+	}
+}
