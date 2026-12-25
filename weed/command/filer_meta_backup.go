@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/spf13/viper"
 	"golang.org/x/time/rate"
@@ -343,18 +344,24 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 			entry := filer.FromPbEntry(message.NewParentPath, message.NewEntry)
 			return store.InsertEntry(ctx, entry)
 		} else if filer_pb.IsDelete(resp) {
-			// an excluded directory can hold included ones
-			if oldPathExcluded && !(message.OldEntry.IsDirectory && strings.HasPrefix(oldPath, prefix) && metaBackup.pathFilter.ShouldWalk(oldPath)) {
+			if message.OldEntry.IsDirectory && metaBackup.pathFilter != nil {
+				// an included directory is stored without its excluded parents
+				for _, included := range metaBackup.pathFilter.GetIncludePrefixes() {
+					if strings.HasPrefix(included, oldPath+"/") && strings.HasPrefix(included, prefix) {
+						if err := deleteBackupTree(ctx, store, util.FullPath(strings.TrimSuffix(included, "/"))); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			if oldPathExcluded {
 				return nil
 			}
 			println("-", oldPath)
-			path := util.FullPath(resp.Directory).Child(message.OldEntry.Name)
 			if message.OldEntry.IsDirectory {
-				if err := deleteBackupChildren(ctx, store, path); err != nil {
-					return err
-				}
+				return deleteBackupTree(ctx, store, util.FullPath(oldPath))
 			}
-			return store.DeleteEntry(ctx, path)
+			return store.DeleteEntry(ctx, util.FullPath(oldPath))
 		} else if filer_pb.IsUpdate(resp) {
 			if newPathExcluded {
 				return nil
@@ -404,16 +411,21 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 
 }
 
-// deleteBackupChildren removes what is still under a deleted directory: a filer
-// whose store drops a bucket whole sends no event for what the bucket held.
-func deleteBackupChildren(ctx context.Context, store filer.FilerStore, dir util.FullPath) error {
+// deleteBackupTree removes a deleted directory and what is still under it: a
+// filer whose store drops a bucket whole sends no event for what the bucket held.
+func deleteBackupTree(ctx context.Context, store filer.FilerStore, dir util.FullPath) error {
 	lastFileName := ""
 	for {
 		var children []*filer.Entry
-		if _, err := store.ListDirectoryEntries(ctx, dir, lastFileName, false, filer.PaginationSize, func(entry *filer.Entry) (bool, error) {
+		_, err := store.ListDirectoryEntries(ctx, dir, lastFileName, false, filer.PaginationSize, func(entry *filer.Entry) (bool, error) {
 			children = append(children, entry)
 			return true, nil
-		}); err != nil {
+		})
+		if errors.Is(err, abstract_sql.ErrInvalidBucketName) {
+			// nothing can be stored under it
+			return store.DeleteEntry(ctx, dir)
+		}
+		if err != nil {
 			return fmt.Errorf("list %s: %w", dir, err)
 		}
 		if len(children) == 0 {
@@ -423,7 +435,7 @@ func deleteBackupChildren(ctx context.Context, store filer.FilerStore, dir util.
 		for _, child := range children {
 			lastFileName = child.Name()
 			if child.IsDirectory() {
-				if err := deleteBackupChildren(ctx, store, child.FullPath); err != nil {
+				if err := deleteBackupTree(ctx, store, child.FullPath); err != nil {
 					return err
 				}
 			} else if len(child.HardLinkId) > 0 {
@@ -434,7 +446,10 @@ func deleteBackupChildren(ctx context.Context, store filer.FilerStore, dir util.
 			}
 		}
 	}
-	return store.DeleteFolderChildren(ctx, dir)
+	if err := store.DeleteFolderChildren(ctx, dir); err != nil {
+		return err
+	}
+	return store.DeleteEntry(ctx, dir)
 }
 
 func (metaBackup *FilerMetaBackupOptions) getOffset() (lastWriteTime time.Time, err error) {
