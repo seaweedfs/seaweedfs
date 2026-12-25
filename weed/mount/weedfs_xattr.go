@@ -42,7 +42,7 @@ func (wfs *WFS) GetXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr str
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	_, fh, entry, status := wfs.maybeReadEntry(ctx, header.NodeId)
+	_, fh, entry, status := wfs.readNode(ctx, header.NodeId)
 	if status != fuse.OK {
 		return 0, status
 	}
@@ -204,7 +204,7 @@ func (wfs *WFS) ListXAttr(cancel <-chan struct{}, header *fuse.InHeader, dest []
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	_, fh, entry, status := wfs.maybeReadEntry(ctx, header.NodeId)
+	_, fh, entry, status := wfs.readNode(ctx, header.NodeId)
 	if status != fuse.OK {
 		return 0, status
 	}

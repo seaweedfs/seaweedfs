@@ -195,6 +195,11 @@ func (wfs *WFS) ReadDirPlus(cancel <-chan struct{}, input *fuse.ReadIn, out *fus
 func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out DirEntrySink, isPlusMode bool) (code fuse.Status) {
 	listingCtx := filer_pb.WithChunksOmitted(ctx)
 
+	// A rename here moves what is in the directory on the filer before the mount
+	// has the new path. Listed at the old one in between, the directory would
+	// end early, and nothing would tell.
+	defer wfs.lockNode(input.NodeId)()
+
 	// Get the directory handle and lock it for the duration of this operation.
 	// This serializes concurrent readdir calls on the same handle, fixing the
 	// race condition that caused hangs with NFS-Ganesha.
@@ -221,6 +226,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	}
 	wfs.inodeToPath.TouchDirectory(dirPath)
 
+	inDir := string(dirPath.Child(""))
 	var dirEntry fuse.DirEntry
 	// Only a reference makes a child worth entering in the inode table: without
 	// one nothing ever arrives to take the entry back out again.
@@ -256,9 +262,10 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	processEachEntryFn := func(entry *filer.Entry, index int64) bool {
 		dirEntry.Name = entry.Name()
 		dirEntry.Mode = toSyscallMode(entry.Mode)
-		// Rebuild only for a sanitized name: that is the one a LOOKUP carries.
+		// Rebuild only for a sanitized name, the one a LOOKUP carries, or for an
+		// entry the handle took before the directory was renamed.
 		childPath := entry.FullPath
-		if !strings.HasSuffix(string(childPath), dirEntry.Name) {
+		if name, below := strings.CutPrefix(string(childPath), inDir); !below || name != dirEntry.Name {
 			childPath = dirPath.Child(dirEntry.Name)
 		}
 		var inode uint64

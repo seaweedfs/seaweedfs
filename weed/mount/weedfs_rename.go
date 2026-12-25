@@ -1121,8 +1121,9 @@ func (wfs *WFS) lockResolved(lock func(paths []util.FullPath) func(), inodes ...
 	}
 }
 
-// lockNode holds a node whose attributes change, and the directories above it,
-// as lockCreateDir does. One without a path here has none to hold.
+// lockNode holds a node whose attributes change, or a directory being listed,
+// and the directories above it, as lockCreateDir does. One without a path here
+// has none to hold.
 func (wfs *WFS) lockNode(inode uint64) (unlock func()) {
 	for {
 		_, unlock, st := wfs.lockCreateDir(inode, "")
@@ -1160,6 +1161,26 @@ func (wfs *WFS) renamedMeanwhile(ctx context.Context, dirInode uint64, dir *util
 		*dir, again = now, true
 	}
 	return again, fuse.OK
+}
+
+// readNode is maybeReadEntry for a request that holds no name. The filer moves
+// what a rename here moves before the mount has the new path: a node that is not
+// at its path is read again after the rename.
+func (wfs *WFS) readNode(ctx context.Context, inode uint64) (path util.FullPath, fh *FileHandle, entry *filer_pb.Entry, status fuse.Status) {
+	for try := 0; ; try++ {
+		was, _ := wfs.inodeToPath.GetPath(inode)
+		path, fh, entry, status = wfs.maybeReadEntry(ctx, inode)
+		if status != fuse.ENOENT && status != fuse.Status(syscall.ESTALE) || was == "" || try == 10 {
+			return path, fh, entry, status
+		}
+		again, code := wfs.renamedMeanwhile(ctx, inode, &was, "")
+		if code != fuse.OK {
+			return "", nil, nil, code
+		}
+		if !again {
+			return path, fh, entry, status
+		}
+	}
 }
 
 func (wfs *WFS) dirRenameTable() *util.LockTable[util.FullPath] {
