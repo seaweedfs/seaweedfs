@@ -63,3 +63,43 @@ func TestNotResourceWithVariables(t *testing.T) {
 		t.Errorf("Alice should be denied access to Bob folder, got %v", result)
 	}
 }
+
+// An Allow whose NotResource variable has no value in the request grants
+// nothing, rather than every resource.
+func TestNotResourceAllowWithUnresolvedVariable(t *testing.T) {
+	engine := NewPolicyEngine()
+	policyJSON := `{
+		"Version": "2012-10-17",
+		"Statement": [{
+			"Effect": "Allow",
+			"Principal": "*",
+			"Action": "s3:GetObject",
+			"Resource": "arn:aws:s3:::test-bucket/*",
+			"NotResource": "arn:aws:s3:::test-bucket/${jwt:tenant}/*"
+		}]
+	}`
+	if err := engine.SetBucketPolicy("test-bucket", policyJSON); err != nil {
+		t.Fatalf("Failed to set bucket policy: %v", err)
+	}
+
+	for _, tc := range []struct {
+		resource string
+		claims   map[string]interface{}
+		want     PolicyEvaluationResult
+	}{
+		{"arn:aws:s3:::test-bucket/tenant-x/key", nil, PolicyResultIndeterminate},
+		{"arn:aws:s3:::test-bucket/other/key", nil, PolicyResultIndeterminate},
+		{"arn:aws:s3:::test-bucket/tenant-x/key", map[string]interface{}{"tenant": "tenant-x"}, PolicyResultIndeterminate},
+		{"arn:aws:s3:::test-bucket/tenant-y/key", map[string]interface{}{"tenant": "tenant-x"}, PolicyResultAllow},
+	} {
+		got := engine.EvaluatePolicy("test-bucket", &PolicyEvaluationArgs{
+			Action:    "s3:GetObject",
+			Resource:  tc.resource,
+			Principal: "arn:aws:iam::123456789012:user/alice",
+			Claims:    tc.claims,
+		})
+		if got != tc.want {
+			t.Errorf("%s with claims %v: got %v, want %v", tc.resource, tc.claims, got, tc.want)
+		}
+	}
+}
