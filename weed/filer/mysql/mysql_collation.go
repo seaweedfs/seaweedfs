@@ -42,11 +42,13 @@ func isBinaryCollation(collation string) bool {
 
 // nameColumnFix returns the ALTER advice for a non-binary name column.
 // Converting to VARBINARY keeps the stored bytes, which are the filer's UTF-8
-// names only when the column charset is in the UTF-8 family.
+// names only when the column charset is in the UTF-8 family. CONVERT TO keeps
+// each column's length, so a name too long for the key fails the ALTER
+// instead of being cut.
 func nameColumnFix(charset string) string {
 	switch strings.ToLower(strings.TrimSpace(charset)) {
 	case "utf8mb4", "utf8mb3", "utf8":
 		return "run ALTER TABLE <table> MODIFY name VARBINARY(3064) NOT NULL"
 	}
-	return "convert the name column to utf8mb4 first with ALTER TABLE <table> MODIFY name VARCHAR(766) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, then run ALTER TABLE <table> MODIFY name VARBINARY(3064) NOT NULL, or copy the metadata into a new table with fs.meta.save and fs.meta.load"
+	return "convert the table to utf8mb4 first with ALTER TABLE <table> CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, then run ALTER TABLE <table> MODIFY name VARBINARY(3064) NOT NULL"
 }
