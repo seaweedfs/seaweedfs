@@ -2636,6 +2636,10 @@ func setStoredObjectHeaders(w http.ResponseWriter, entry *filer_pb.Entry) {
 		} else if strings.HasPrefix(lowerKey, "x-amz-") {
 			headerKey = http.CanonicalHeaderKey(k)
 		}
+		// S3 names the storage class of an object only when it is not STANDARD.
+		if headerKey == s3_constants.AmzStorageClass && string(v) == "STANDARD" {
+			continue
+		}
 		w.Header()[headerKey] = []string{string(v)}
 	}
 	if tagCount > 0 {
