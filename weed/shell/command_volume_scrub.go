@@ -76,6 +76,10 @@ func (c *commandVolumeScrub) Do(args []string, commandEnv *CommandEnv, writer io
 				return fmt.Errorf("invalid volume ID %q", vids)
 			}
 		}
+		// no ids at all would scrub every volume
+		if len(volumeIDs) == 0 {
+			return fmt.Errorf("no volume ID in -volumeId %q", *volumeIDsStr)
+		}
 	}
 
 	switch strings.ToUpper(*mode) {
