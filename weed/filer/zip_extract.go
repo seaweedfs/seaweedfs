@@ -120,7 +120,8 @@ func IsTarArchive(ctx context.Context, ra io.ReaderAt, size int64) bool {
 		return true
 	}
 	// The oldest tars have no magic, only a header checksum.
-	_, err := tar.NewReader(contextReader{ctx, io.NewSectionReader(ra, 0, size)}).Next()
+	capped := &cappedReader{r: io.NewSectionReader(ra, 0, size), left: tarMaxOverheadBytes}
+	_, err := tar.NewReader(contextReader{ctx, capped}).Next()
 	if err == io.EOF && size > 0 {
 		// Zeros are an empty tar, unless a zip follows them.
 		_, zipErr := zip.NewReader(ra, size)
@@ -149,11 +150,12 @@ type cappedReader struct {
 }
 
 func (c *cappedReader) Read(p []byte) (int, error) {
-	if c.left <= 0 {
+	// One byte more tells the end of the archive from too much of it.
+	n, err := c.r.Read(p[:min(int64(len(p)), c.left+1)])
+	if c.left -= int64(n); c.left < 0 {
+		c.left = -1
 		return 0, fmt.Errorf("tar archive has more than %d bytes besides the data of its members", tarMaxOverheadBytes)
 	}
-	n, err := c.r.Read(p[:min(int64(len(p)), c.left)])
-	c.left -= int64(n)
 	return n, err
 }
 
@@ -195,11 +197,15 @@ func CheckTarLimits(ctx context.Context, r io.Reader) error {
 			return fmt.Errorf("tar archive uncompressed size exceeds %d bytes", ZipExtractMaxBytes)
 		}
 		total += header.Size
-		capped.left += header.Size
-		// Next would skip the holes of a sparse member unchecked.
+		// Only what is read here is data: a directory has none, whatever size
+		// it declares, and the holes of a sparse member are not in the archive.
+		// Next would skip those unchecked.
+		overhead := capped.left
+		capped.left = header.Size
 		if _, err := io.Copy(io.Discard, contextReader{ctx, tr}); err != nil {
 			return err
 		}
+		capped.left = overhead
 	}
 	// A compressed stream reports truncation or corruption only at its end.
 	padding, err := io.Copy(io.Discard, io.LimitReader(capped, zipSpoolMemoryLimit+1))

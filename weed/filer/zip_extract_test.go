@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -197,39 +198,80 @@ func TestCheckTarLimitsStopsInsideAMember(t *testing.T) {
 	}
 }
 
-// The size of a member does not count its extension records.
+// The size of a member does not count its extension records, and a directory
+// has no data for the size it declares.
 func TestCheckTarLimitsCountsExtensionRecords(t *testing.T) {
 	limit := tarMaxOverheadBytes
 	t.Cleanup(func() { tarMaxOverheadBytes = limit })
-	tarMaxOverheadBytes = 1 << 20
 
-	for _, tt := range []struct {
-		name        string
-		size, count int
-		ok          bool
-	}{
-		{"data", 3 << 20, 1, true},
-		{"records", 0, 10, false},
-	} {
+	archive := func(dirSize int64, size, count int) []byte {
 		var buf bytes.Buffer
+		if dirSize > 0 {
+			header := tarHeaderWithSize(t, tar.TypeDir, "d/", dirSize)
+			buf.Write(header)
+		}
 		tw := tar.NewWriter(&buf)
-		for range tt.count {
-			header := &tar.Header{Name: "f", Typeflag: tar.TypeReg, Size: int64(tt.size), Format: tar.FormatPAX,
+		for range count {
+			header := &tar.Header{Name: "f", Typeflag: tar.TypeReg, Size: int64(size), Format: tar.FormatPAX,
 				PAXRecords: map[string]string{"comment": strings.Repeat("x", 200<<10)}}
 			if err := tw.WriteHeader(header); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := tw.Write(make([]byte, tt.size)); err != nil {
+			if _, err := tw.Write(make([]byte, size)); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if err := tw.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := CheckTarLimits(context.Background(), &buf); (err == nil) != tt.ok {
+		return buf.Bytes()
+	}
+	data := archive(0, 3<<20, 1)
+	for _, tt := range []struct {
+		name    string
+		archive []byte
+		limit   int64
+		ok      bool
+	}{
+		{"data", data, 1 << 20, true},
+		{"overhead at the limit", data, int64(len(data)) - 3<<20, true},
+		{"overhead past the limit", data, int64(len(data)) - 3<<20 - 1, false},
+		{"records", archive(0, 0, 10), 1 << 20, false},
+		{"records behind a directory", archive(1<<30, 0, 10), 1 << 20, false},
+	} {
+		tarMaxOverheadBytes = tt.limit
+		if err := CheckTarLimits(context.Background(), bytes.NewReader(tt.archive)); (err == nil) != tt.ok {
 			t.Errorf("%s: CheckTarLimits = %v", tt.name, err)
 		}
 	}
+
+	// The search for the first member stops at the limit too.
+	tarMaxOverheadBytes = 100 << 10
+	if IsTarArchive(context.Background(), bytes.NewReader(data), int64(len(data))) {
+		t.Error("IsTarArchive read past the limit")
+	}
+}
+
+// tarHeaderWithSize returns a header block that declares size, which the
+// writer refuses for a directory.
+func tarHeaderWithSize(t *testing.T, typeflag byte, name string, size int64) []byte {
+	block := make([]byte, 512)
+	copy(block, name)
+	copy(block[100:], "0000755\x000000000\x000000000\x00")
+	copy(block[124:], fmt.Sprintf("%011o\x00%011o\x00", size, 0))
+	copy(block[148:], "        ")
+	block[156] = typeflag
+	copy(block[257:], "ustar\x0000")
+	sum := 0
+	for _, b := range block {
+		sum += int(b)
+	}
+	copy(block[148:], fmt.Sprintf("%06o\x00 ", sum))
+	header, err := tar.NewReader(bytes.NewReader(block)).Next()
+	if err != nil || header.Size != size {
+		t.Fatalf("header %+v, %v", header, err)
+	}
+	return block
 }
 
 func TestIsTarArchive(t *testing.T) {
