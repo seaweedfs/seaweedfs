@@ -63,6 +63,18 @@ func (i *FileHandleToInode) FindRenamedTo(name util.FullPath) *FileHandle {
 	return i.renamedTo[name]
 }
 
+// IsRenamedTo reports whether fh is noted by a name a rename brought it to.
+func (i *FileHandleToInode) IsRenamedTo(fh *FileHandle) bool {
+	i.RLock()
+	defer i.RUnlock()
+	for _, noted := range i.renamedTo {
+		if noted == fh {
+			return true
+		}
+	}
+	return false
+}
+
 // dropRenamedTo needs the lock held.
 func (i *FileHandleToInode) dropRenamedTo(fh *FileHandle) {
 	maps.DeleteFunc(i.renamedTo, func(_ util.FullPath, noted *FileHandle) bool { return noted == fh })
