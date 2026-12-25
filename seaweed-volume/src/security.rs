@@ -87,7 +87,7 @@ pub fn gen_jwt(
 }
 
 /// Any HMAC algorithm and any audience, as the Go server accepts. The times are
-/// left to `check_times`: the library rounds them to whole seconds.
+/// left to `check_times`: the library compares them another way than Go.
 fn hmac_validation() -> Validation {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.algorithms = vec![Algorithm::HS256, Algorithm::HS384, Algorithm::HS512];
@@ -98,13 +98,13 @@ fn hmac_validation() -> Validation {
     validation
 }
 
-/// Checks exp and nbf when they are present, with no leeway, like Go.
-fn check_times(exp: Option<f64>, nbf: Option<f64>) -> Result<(), JwtError> {
-    let now = unix_now();
-    if exp.is_some_and(|exp| now >= exp) {
+/// Checks exp and nbf when they are present, with no leeway. Like Go, it cuts
+/// them to whole seconds and compares them with the exact time.
+fn check_times(exp: Option<f64>, nbf: Option<f64>, now: f64) -> Result<(), JwtError> {
+    if exp.is_some_and(|exp| now >= exp.floor()) {
         return Err(JwtError::Jwt(ErrorKind::ExpiredSignature.into()));
     }
-    if nbf.is_some_and(|nbf| now < nbf) {
+    if nbf.is_some_and(|nbf| now < nbf.floor()) {
         return Err(JwtError::Jwt(ErrorKind::ImmatureSignature.into()));
     }
     Ok(())
@@ -149,7 +149,7 @@ pub fn decode_jwt(
 
     let claims = result?.claims;
     let seconds = |time: &Option<serde_json::Number>| time.as_ref().and_then(|t| t.as_f64());
-    check_times(seconds(&claims.exp), seconds(&claims.nbf))?;
+    check_times(seconds(&claims.exp), seconds(&claims.nbf), unix_now())?;
     Ok(claims)
 }
 
@@ -182,9 +182,10 @@ pub fn is_expired_volume_jwt(
     else {
         return false;
     };
+    let now = unix_now();
     data.claims.fid.as_deref() == Some(expected_fid)
-        && check_times(None, data.claims.nbf).is_ok()
-        && data.claims.iat.is_none_or(|iat| iat <= unix_now())
+        && check_times(None, data.claims.nbf, now).is_ok()
+        && data.claims.iat.is_none_or(|iat| iat.floor() <= now)
 }
 
 // ============================================================================
@@ -600,10 +601,6 @@ mod tests {
                     assert!(checked.is_err(), "{alg:?} {claims} write={write}");
                 }
             }
-            // to the fraction of a second
-            let decode_at = |claims| decode_jwt(&key, &sign(alg, "secret", claims), &[]);
-            assert!(decode_at(json!({"fid": fid, "exp": unix_now() - 0.001})).is_err());
-            assert!(decode_at(json!({"fid": fid, "nbf": unix_now() - 0.001})).is_ok());
             let token = sign(alg, "other", json!({"fid": fid}));
             assert!(guard.check_jwt_for_file(Some(&token), fid, true).is_err());
         }
@@ -629,6 +626,24 @@ mod tests {
             json!({"fid": fid, "exp": earlier as f64 + 0.5, "iat": earlier as f64 - 0.5, "aud": "app"}),
         );
         assert!(is_expired_volume_jwt(&key, &token, fid, &[]));
+    }
+
+    #[test]
+    fn test_token_times_are_cut_to_seconds_and_compared_exactly() {
+        for (exp, nbf, now, ok) in [
+            (Some(100.0), None, 99.999, true),
+            (Some(100.0), None, 100.0, false),
+            (Some(100.75), None, 99.999, true),
+            (Some(100.75), None, 100.125, false),
+            (None, Some(100.0), 99.999, false),
+            (None, Some(100.0), 100.0, true),
+            (None, Some(100.75), 99.999, false),
+            (None, Some(100.75), 100.125, true),
+            (None, None, 100.0, true),
+        ] {
+            let checked = check_times(exp, nbf, now);
+            assert_eq!(checked.is_ok(), ok, "exp {exp:?} nbf {nbf:?} at {now}");
+        }
     }
 
     #[test]
