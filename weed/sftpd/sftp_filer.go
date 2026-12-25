@@ -145,12 +145,12 @@ func (fs *SftpServer) dispatchCmd(r *sftp.Request) error {
 	switch r.Method {
 	case "Remove":
 		return fs.removeEntry(absPath)
-	case "Rename":
+	case "Rename", "PosixRename":
 		absTarget, err := fs.toAbsolutePath(r.Target)
 		if err != nil {
 			return err
 		}
-		return fs.renameEntry(absPath, absTarget)
+		return fs.renameEntry(absPath, absTarget, r.Method == "PosixRename")
 	case "Mkdir":
 		return fs.makeDir(absPath)
 	case "Rmdir":
@@ -418,7 +418,9 @@ func (fs *SftpServer) removeEntry(absPath string) error {
 	return fs.deleteEntry(absPath, false)
 }
 
-func (fs *SftpServer) renameEntry(absPath, absTarget string) error {
+// renameEntry moves absPath to absTarget. Without replace an existing target
+// is an error, as SSH_FXP_RENAME requires (draft-ietf-secsh-filexfer-02 6.5).
+func (fs *SftpServer) renameEntry(absPath, absTarget string, replace bool) error {
 	if err := fs.checkFilePermission(absPath, "rename"); err != nil {
 		return err
 	}
@@ -458,10 +460,10 @@ func (fs *SftpServer) renameEntry(absPath, absTarget string) error {
 		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
 			OldDirectory: oldDir, OldName: oldName,
 			NewDirectory: newDir, NewName: newName,
-			// A target the user may not delete must stay absent: the filer
-			// checks it again under the rename locks, where a create cannot
-			// slip in.
-			FailIfTargetExists: requireAbsentTarget,
+			// A target that must not be replaced, or that the user may not
+			// delete, stays absent: the filer checks it under the rename
+			// locks, where a create cannot slip in.
+			FailIfTargetExists: !replace || requireAbsentTarget,
 		})
 		return err
 	})
