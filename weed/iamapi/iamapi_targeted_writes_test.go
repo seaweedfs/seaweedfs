@@ -306,13 +306,20 @@ func TestIamApiDeleteUserTargeted(t *testing.T) {
 }
 
 // foreignKeyGroupStore refuses an inline policy for a group it does not hold, as the postgres
-// store's foreign key does.
+// store's foreign key does, and a write for a request that is gone.
 type foreignKeyGroupStore struct {
 	*memory.MemoryStore
-	refusePolicy bool
+	refusePolicy   bool
+	cancelOnPolicy context.CancelFunc
 }
 
 func (s *foreignKeyGroupStore) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, doc policy_engine.PolicyDocument) error {
+	if s.cancelOnPolicy != nil {
+		s.cancelOnPolicy()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.refusePolicy {
 		return errors.New("write refused")
 	}
@@ -322,7 +329,14 @@ func (s *foreignKeyGroupStore) PutGroupInlinePolicy(ctx context.Context, groupNa
 	return s.MemoryStore.PutGroupInlinePolicy(ctx, groupName, policyName, doc)
 }
 
-func renameGroupWithInlinePolicy(t *testing.T, refusePolicy bool) (*httptest.ResponseRecorder, *credential.CredentialManager, *countingConfigSaver) {
+func (s *foreignKeyGroupStore) DeleteGroup(ctx context.Context, groupName string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.MemoryStore.DeleteGroup(ctx, groupName)
+}
+
+func renameGroupWithInlinePolicy(t *testing.T, refusePolicy, cancelRequest bool) (*httptest.ResponseRecorder, *credential.CredentialManager, *countingConfigSaver) {
 	srv, cm, counter := iamApiServerWithCredentialManager()
 	store := &foreignKeyGroupStore{MemoryStore: cm.Store.(*memory.MemoryStore)}
 	cm.Store = store
@@ -339,13 +353,19 @@ func renameGroupWithInlinePolicy(t *testing.T, refusePolicy bool) (*httptest.Res
 		NewGroupName: aws.String("admins"),
 	})
 	_ = req.Build()
+	if cancelRequest {
+		reqCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		store.cancelOnPolicy = cancel
+		req.HTTPRequest = req.HTTPRequest.WithContext(reqCtx)
+	}
 	out := UpdateGroupResponse{}
 	resp, _ := executeRequestWith(srv, req.HTTPRequest, &out)
 	return resp, cm, counter
 }
 
 func TestIamApiUpdateGroupRenameMovesInlinePolicies(t *testing.T) {
-	resp, cm, counter := renameGroupWithInlinePolicy(t, false)
+	resp, cm, counter := renameGroupWithInlinePolicy(t, false, false)
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 	ctx := context.Background()
 
@@ -364,19 +384,21 @@ func TestIamApiUpdateGroupRenameMovesInlinePolicies(t *testing.T) {
 }
 
 func TestIamApiUpdateGroupFailedRenameKeepsGroup(t *testing.T) {
-	resp, cm, counter := renameGroupWithInlinePolicy(t, true)
-	require.NotEqual(t, http.StatusOK, resp.Code)
-	ctx := context.Background()
+	for _, cancelRequest := range []bool{false, true} {
+		resp, cm, counter := renameGroupWithInlinePolicy(t, !cancelRequest, cancelRequest)
+		require.NotEqual(t, http.StatusOK, resp.Code)
+		ctx := context.Background()
 
-	assert.Equal(t, 0, counter.putCalled)
-	g, err := cm.GetGroup(ctx, "devs")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"alice"}, g.Members)
-	names, err := cm.ListGroupInlinePolicies(ctx, "devs")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"guard"}, names)
-	_, err = cm.GetGroup(ctx, "admins")
-	require.ErrorIs(t, err, credential.ErrGroupNotFound)
+		assert.Equal(t, 0, counter.putCalled)
+		g, err := cm.GetGroup(ctx, "devs")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alice"}, g.Members)
+		names, err := cm.ListGroupInlinePolicies(ctx, "devs")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"guard"}, names)
+		_, err = cm.GetGroup(ctx, "admins")
+		require.ErrorIs(t, err, credential.ErrGroupNotFound, "cancelRequest=%v", cancelRequest)
+	}
 }
 
 func TestIamApiCreateGroupDropsPoliciesLeftUnderItsName(t *testing.T) {

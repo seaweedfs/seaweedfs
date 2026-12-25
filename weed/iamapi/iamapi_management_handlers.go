@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
@@ -1440,7 +1441,9 @@ func persistRenamedGroup(ctx context.Context, cm *credential.CredentialManager, 
 		err = cm.UpdateGroup(ctx, group)
 	}
 	if err != nil {
-		if cleanupErr := removeGroup(ctx, cm, newName, policyNames); cleanupErr != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if cleanupErr := removeGroup(cleanupCtx, cm, newName, policyNames); cleanupErr != nil {
 			glog.Warningf("remove group %s after a failed rename: %v", newName, cleanupErr)
 		}
 		return err
@@ -1459,7 +1462,9 @@ func createEmptyGroup(ctx context.Context, cm *credential.CredentialManager, gro
 		err = deleteGroupInlinePolicies(ctx, cm, groupName, policyNames)
 	}
 	if err != nil {
-		if cleanupErr := cm.DeleteGroup(ctx, groupName); cleanupErr != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if cleanupErr := cm.DeleteGroup(cleanupCtx, groupName); cleanupErr != nil {
 			glog.Warningf("remove group %s after a failed creation: %v", groupName, cleanupErr)
 		}
 		return fmt.Errorf("clear the inline policies of an earlier group %s: %w", groupName, err)
