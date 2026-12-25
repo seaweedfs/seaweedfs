@@ -320,6 +320,9 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	if newUserName == userName {
 		return resp, nil
 	}
+	if nameErr := credential.ValidateUserOrGroupName(newUserName); nameErr != nil {
+		return resp, &IamError{Code: "ValidationError", Error: nameErr}
+	}
 
 	// Check for name collision before renaming
 	for _, ident := range s3cfg.Identities {

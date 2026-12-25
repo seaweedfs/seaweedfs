@@ -685,6 +685,9 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 	if newUserName == userName {
 		return resp, nil
 	}
+	if err := credential.ValidateUserOrGroupName(newUserName); err != nil {
+		return resp, &iamError{Code: "ValidationError", Error: err}
+	}
 
 	// Check for name collision before renaming
 	for _, ident := range s3cfg.Identities {
@@ -2472,18 +2475,26 @@ func (e *EmbeddedIamApi) UpdateGroup(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
-			if disabled := values.Get("Disabled"); disabled != "" {
-				if disabled != "true" && disabled != "false" {
-					return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("Disabled must be 'true' or 'false'")}
-				}
-				g.Disabled = disabled == "true"
+			disabled := values.Get("Disabled")
+			if disabled != "" && disabled != "true" && disabled != "false" {
+				return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("Disabled must be 'true' or 'false'")}
 			}
-			if newName := values.Get("NewGroupName"); newName != "" && newName != g.Name {
+			newName := values.Get("NewGroupName")
+			rename := newName != "" && newName != g.Name
+			if rename {
+				if err := credential.ValidateUserOrGroupName(newName); err != nil {
+					return resp, &iamError{Code: "ValidationError", Error: err}
+				}
 				for _, other := range s3cfg.Groups {
 					if other.Name == newName {
 						return resp, &iamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("group %s already exists", newName)}
 					}
 				}
+			}
+			if disabled != "" {
+				g.Disabled = disabled == "true"
+			}
+			if rename {
 				g.Name = newName
 			}
 			return resp, nil
