@@ -193,35 +193,59 @@ func TestDeleteTableChecksWhatItDrops(t *testing.T) {
 	}
 }
 
-// Without DDL the tables are made by hand, and one of something else is told
-// from them all the same.
-func TestCreateTableWithoutDDLRefusesAForeignTable(t *testing.T) {
+// Without DDL the tables are made by hand, and the first use checks that one
+// holds entries.
+func TestForeignTableIsRefusedWithoutDDL(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	mock.ExpectQuery("SELECT meta FROM policies").WillReturnError(errors.New("no such column: meta"))
-	store := &AbstractSqlStore{SqlGenerator: &recordingDDLGen{}, DB: db, SupportBucketTable: true, SkipDDL: true}
-	if err := store.CreateTable(context.Background(), "policies"); !errors.Is(err, errForeignTable) {
-		t.Errorf("CreateTable = %v, want %v", err, errForeignTable)
-	}
-
-	// A transaction may hold the only connection.
-	db.SetMaxOpenConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	store := &AbstractSqlStore{SqlGenerator: &recordingDDLGen{}, DB: db, SupportBucketTable: true, SkipDDL: true}
+	uses := func(ctx context.Context, bucket string) error {
+		_, _, _, err := store.getTxOrDB(ctx, util.FullPath("/buckets/"+bucket+"/a.jpg"), false)
+		return err
+	}
+	entries := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"meta"}) }
+
+	mock.ExpectQuery("SELECT meta FROM photos").WillReturnRows(entries())
+	mock.ExpectQuery("SELECT meta FROM policies").WillReturnError(errors.New("no such column: meta"))
+	if err := uses(ctx, "photos"); err != nil {
+		t.Errorf("own table: %v", err)
+	}
+	store.OnBucketCreation("policies")
+	if err := uses(ctx, "policies"); !errors.Is(err, errForeignTable) {
+		t.Errorf("foreign table: %v, want %v", err, errForeignTable)
+	}
+
+	// A transaction may hold the last connection while another request waits
+	// for one to check its table.
+	db.SetMaxOpenConns(1)
 	mock.ExpectBegin()
 	txCtx, err := store.BeginTransaction(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT meta FROM photos").WillReturnRows(sqlmock.NewRows([]string{"meta"}))
-	if _, bucket, _, err := store.getTxOrDB(txCtx, "/buckets/photos/a.jpg", false); err != nil || bucket != "photos" {
-		t.Errorf("getTxOrDB = %q, %v", bucket, err)
+	waiting := make(chan error, 1)
+	go func() { waiting <- uses(ctx, "waiting") }()
+	for db.Stats().WaitCount == 0 {
+		if ctx.Err() != nil {
+			t.Fatal("the other request does not wait for a connection")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mock.ExpectQuery("SELECT meta FROM held").WillReturnRows(entries())
+	if err := uses(txCtx, "held"); err != nil {
+		t.Errorf("in the transaction: %v", err)
 	}
 	mock.ExpectRollback()
+	mock.ExpectQuery("SELECT meta FROM waiting").WillReturnRows(entries())
 	store.RollbackTransaction(txCtx)
+	if err := <-waiting; err != nil {
+		t.Errorf("after the transaction: %v", err)
+	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)
 	}

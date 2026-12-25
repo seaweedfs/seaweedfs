@@ -98,7 +98,7 @@ func (store *AbstractSqlStore) OnBucketCreation(bucket string) {
 		return
 	}
 
-	if store.dbs == nil {
+	if store.dbs == nil || store.SkipDDL { // the first use checks a table made by hand
 		return
 	}
 	store.dbs[bucket] = true
@@ -110,7 +110,9 @@ func (store *AbstractSqlStore) OnBucketDeletion(bucket string) {
 	store.dbsLock.Lock()
 	defer store.dbsLock.Unlock()
 
-	store.deleteTable(context.Background(), bucket)
+	if err := store.deleteTable(context.Background(), bucket); err != nil {
+		glog.Errorf("drop the table of bucket %s: %v", bucket, err)
+	}
 
 	if store.dbs == nil {
 		return
@@ -324,7 +326,16 @@ func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.Full
 		}
 
 		if _, found := store.dbs[bucket]; !found {
-			if err = store.CreateTable(ctx, bucket); err == nil {
+			if store.SkipDDL {
+				// No table comes or goes here, so the query does not need the
+				// lock, which a transaction with the last connection may want.
+				store.dbsLock.Unlock()
+				err = store.checkTable(ctx, txOrDB, bucket)
+				store.dbsLock.Lock()
+			} else {
+				err = store.CreateTable(ctx, bucket)
+			}
+			if err == nil {
 				store.dbs[bucket] = true
 			}
 		}
@@ -662,22 +673,17 @@ func isValidBucket(bucket string) bool {
 }
 
 func (store *AbstractSqlStore) CreateTable(ctx context.Context, bucket string) error {
-	if !store.SupportBucketTable {
+	if !store.SupportBucketTable || store.SkipDDL {
 		return nil
 	}
-	db := TxOrDB(store.DB)
-	if !store.SkipDDL {
-		sql := store.SqlGenerator.GetSqlCreateTable(bucket)
-		if sql == "" {
-			return nil
-		}
-		if _, err := db.ExecContext(ctx, sql); err != nil {
-			return err
-		}
-	} else if tx, ok := ctx.Value("tx").(*sql.Tx); ok {
-		db = store.txOf(ctx, tx) // it may hold the only connection
+	sql := store.SqlGenerator.GetSqlCreateTable(bucket)
+	if sql == "" {
+		return nil
 	}
-	return store.checkTable(ctx, db, bucket)
+	if _, err := store.DB.ExecContext(ctx, sql); err != nil {
+		return err
+	}
+	return store.checkTable(ctx, store.DB, bucket)
 }
 
 func (store *AbstractSqlStore) deleteTable(ctx context.Context, bucket string) error {
