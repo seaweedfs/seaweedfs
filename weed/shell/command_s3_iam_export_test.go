@@ -72,18 +72,20 @@ func TestS3IamExportAndImportCarryPolicies(t *testing.T) {
 }
 
 func TestS3IamImportWritesNothingWhenAPolicyIsInvalid(t *testing.T) {
-	backup := filepath.Join(t.TempDir(), "backup.json")
-	content := `{"identities":[{"name":"alice"}],"policies":[{"name":"read","content":"{\"Statement\":[]}"},{"name":"broken","content":"{"}]}`
-	require.NoError(t, os.WriteFile(backup, []byte(content), 0600))
-	restored := &iamBackupTestServer{
-		users:    []string{"bob"},
-		policies: map[string]string{"read": "earlier"},
+	for _, broken := range []string{`{`, `null`} {
+		backup := filepath.Join(t.TempDir(), "backup.json")
+		content := `{"identities":[{"name":"alice"}],"policies":[{"name":"read","content":"{\"Statement\":[]}"},{"name":"broken","content":"` + broken + `"}]}`
+		require.NoError(t, os.WriteFile(backup, []byte(content), 0600))
+		restored := &iamBackupTestServer{
+			users:    []string{"bob"},
+			policies: map[string]string{"read": "earlier"},
+		}
+
+		var output bytes.Buffer
+		err := (&commandS3IAMImport{}).Do([]string{"-file", backup, "-apply"}, newUserDeleteTestCommandEnv(t, restored), &output)
+
+		require.ErrorContains(t, err, "policy broken", broken)
+		assert.Equal(t, []string{"bob"}, restored.users, broken)
+		assert.Equal(t, map[string]string{"read": "earlier"}, restored.policies, broken)
 	}
-
-	var output bytes.Buffer
-	err := (&commandS3IAMImport{}).Do([]string{"-file", backup, "-apply"}, newUserDeleteTestCommandEnv(t, restored), &output)
-
-	require.ErrorContains(t, err, "policy broken")
-	assert.Equal(t, []string{"bob"}, restored.users)
-	assert.Equal(t, map[string]string{"read": "earlier"}, restored.policies)
 }
