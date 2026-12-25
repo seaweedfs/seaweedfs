@@ -360,7 +360,7 @@ func (s3a *S3ApiServer) applyDestSSEHeadersToCopyRequest(
 	if uploadEntry == nil || uploadEntry.Extended == nil {
 		return nil
 	}
-	if hasSSECHeaders(r.Header) {
+	if r.Header.Get(s3_constants.AmzServerSideEncryptionCustomerAlgorithm) != "" {
 		return nil // the request has the key, and it wins over a bucket default
 	}
 

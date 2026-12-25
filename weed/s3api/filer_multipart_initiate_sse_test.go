@@ -414,6 +414,14 @@ func TestUploadPartCopyUsesInitiateEncryptionContext(t *testing.T) {
 	encryptionContext, err := parseEncryptionContext(req.Header.Get(s3_constants.AmzServerSideEncryptionContext))
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"department": "finance"}, encryptionContext)
+
+	// An empty SSE-C header in front of another one is no customer key.
+	req = httptest.NewRequest(http.MethodPut, "http://s3/b/o?partNumber=1&uploadId=u", nil)
+	req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "o"})
+	req.Header[s3_constants.AmzServerSideEncryptionCustomerAlgorithm] = []string{"", "AES256"}
+	require.Equal(t, s3err.ErrNone, checkPartCustomerKey(req, uploadEntry))
+	require.NoError(t, (&S3ApiServer{}).applyDestSSEHeadersToCopyRequest(req, uploadEntry, "u"))
+	require.Equal(t, "aws:kms", req.Header.Get(s3_constants.AmzServerSideEncryption))
 }
 
 func TestHandleSSEKMSEncryptionRejectsContextTheKeyServiceRefuses(t *testing.T) {
