@@ -208,8 +208,11 @@ func (c *replicaCatchUp) catchUpWith(ctx context.Context, t *catchUpTask, peer p
 	if err != nil {
 		return err
 	}
-	// Older writes are on disk, so an idle volume has lost none.
 	last, recent := t.disk.LastAppends[t.vid], t.disk.Newest-min(t.disk.Newest, uint64(catchUpRecent))
+	if last > t.disk.Newest && file.DatFileTimestampSeconds < (last-min(last, uint64(catchUpRecent)))/uint64(time.Second) {
+		last = recent // no write there was that late, so the clock was wrong here
+	}
+	// Older writes are on disk, so an idle volume has lost none.
 	if last < recent && file.DatFileTimestampSeconds < recent/uint64(time.Second) {
 		return nil
 	}

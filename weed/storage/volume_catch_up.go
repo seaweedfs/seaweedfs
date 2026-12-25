@@ -31,8 +31,8 @@ type DiskToCatchUp struct {
 }
 
 // ReplicasToCatchUp returns what is to be compared on each disk, along with what
-// an earlier start left. It is to be called before the volumes take writes. A
-// record from after now has a wrong time.
+// an earlier start left. It is to be called before the volumes take writes. No
+// record from after now counts as the newest: its time is wrong, unless now is.
 func (s *Store) ReplicasToCatchUp(now uint64) (disks []*DiskToCatchUp) {
 	for _, location := range s.Locations {
 		d := &DiskToCatchUp{LastAppends: make(map[needle.VolumeId]uint64), Volumes: make(map[needle.VolumeId]*Volume),
@@ -51,11 +51,6 @@ func (s *Store) ReplicasToCatchUp(now uint64) (disks []*DiskToCatchUp) {
 			}
 		}
 		location.volumesLock.RUnlock()
-		for vid, last := range d.LastAppends {
-			if last > d.Newest {
-				d.LastAppends[vid] = d.Newest
-			}
-		}
 		if err := d.resume(); err != nil {
 			glog.Warningf("replica catch-up: what an earlier start left is not known: %v", err)
 		}

@@ -171,22 +171,22 @@ func TestReplicasToCatchUp(t *testing.T) {
 	add(0, 4, 90).hasRemoteFile.Store(true)
 	add(0, 5, 1000)
 	last := add(1, 6, 10)
-	disks := expect("70 map[1:50 5:70]", "10 map[6:10]")
+	disks := expect("70 map[1:50 5:1000]", "10 map[6:10]")
 
 	// The server stops before volumes 1 and 6 are done, but after they were written to.
 	delete(disks[0].LastAppends, 5)
 	save(disks)
 	first.lastAppendAtNs, last.lastAppendAtNs = 80, 90
-	disks = expect("70 map[1:50 5:80]", "10 map[6:10]")
+	disks = expect("70 map[1:50 5:1000]", "10 map[6:10]")
 	delete(store.Locations[1].volumes, 6)
-	expect("70 map[1:50 5:80]", "0 map[]")
+	expect("70 map[1:50 5:1000]", "0 map[]")
 	clear(disks[0].LastAppends)
 	save(disks[:1])
-	expect("80 map[1:80 5:80]", "0 map[]")
+	expect("80 map[1:80 5:1000]", "0 map[]")
 	if err := os.WriteFile(disks[0].fileName, []byte("{"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	expect("80 map[1:80 5:80]", "0 map[]")
+	expect("80 map[1:80 5:1000]", "0 map[]")
 }
 
 func TestCatchUp(t *testing.T) {

@@ -36,6 +36,7 @@ type catchUpPeer struct {
 	port             int
 	lookups, knownAt atomic.Int32 // the master knows it from that lookup on, and answers the one before that
 	pulls            atomic.Int32
+	since            atomic.Uint64                                               // of the first pull
 	pulling          func(ctx context.Context, pull int32) (every time.Duration) // called at the start of each, which sends 100 bytes that often, or all at once
 	asked            func(needleId uint64) error                                 // called with the answer in hand
 	stat             func()                                                      // the same
@@ -70,6 +71,9 @@ func (p *catchUpPeer) VolumeNeedleStatus(ctx context.Context, req *volume_server
 
 func (p *catchUpPeer) VolumeIncrementalCopy(req *volume_server_pb.VolumeIncrementalCopyRequest, stream volume_server_pb.VolumeServer_VolumeIncrementalCopyServer) error {
 	pull, every := p.pulls.Add(1), time.Nanosecond
+	if pull == 1 {
+		p.since.Store(req.SinceNs)
+	}
 	if p.pulling != nil {
 		every = p.pulling(stream.Context(), pull)
 	}
@@ -218,17 +222,28 @@ func TestReplicaCatchUp(t *testing.T) {
 	}
 }
 
-func TestReplicaCatchUpSkipsIdleVolumes(t *testing.T) {
+func TestReplicaCatchUpStartsFrom(t *testing.T) {
 	for _, test := range []struct {
 		here, there time.Duration // from the last write to when another volume was written to
-		pull        bool
-	}{{9 * time.Minute, 11 * time.Minute, true}, {11 * time.Minute, 9 * time.Minute, true}, {11 * time.Minute, 11 * time.Minute, false}} {
+		from        time.Duration // before the last write here
+	}{
+		{9 * time.Minute, 11 * time.Minute, storage.CatchUpOverlap},
+		{11 * time.Minute, 9 * time.Minute, storage.CatchUpOverlap},
+		{11 * time.Minute, 11 * time.Minute, 0}, // idle
+		{11 * time.Minute, 22 * time.Minute, 0},
+		// The clock of this server is behind, or it was ahead when the last write here was made.
+		{-time.Hour, -51 * time.Minute, storage.CatchUpOverlap},
+		{-time.Hour, -49 * time.Minute, time.Hour + catchUpRecent + storage.CatchUpOverlap},
+	} {
 		vs, peer := newCatchUpServers(t, 12)
 		c, tasks := newReplicaCatchUp(vs)
+		last := startOf(tasks)
 		tasks[0].disk.Newest += uint64(test.here)
 		peer.age = test.there - test.here
-		if left := c.tryAll(t.Context(), tasks); len(left) != 0 || (peer.pulls.Load() > 0) != test.pull {
-			t.Errorf("%v: %d pulls, left %v", test, peer.pulls.Load(), left)
+		peer.since.Store(last)
+		left := c.tryAll(t.Context(), tasks)
+		if from := time.Duration(last - peer.since.Load()); len(left) != 0 || from != test.from {
+			t.Errorf("%v: read from %v before the last write, left %v", test, from, left)
 		}
 	}
 }
