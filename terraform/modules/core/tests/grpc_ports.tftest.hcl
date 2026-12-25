@@ -36,3 +36,20 @@ run "custom_grpc_ports_reach_the_peer_addresses" {
     error_message = "the S3 gRPC port must be passed to weed s3"
   }
 }
+
+run "grpc_port_zero_is_the_automatic_port" {
+  command = plan
+  variables {
+    master = {
+      grpc_port = 29333
+      nodes     = { m0 = { address = "10.0.0.10", grpc_port = 0 } }
+    }
+    volume = { nodes = { v0 = { address = "10.0.0.20" } } }
+    filer  = { nodes = { f0 = { address = "10.0.0.30", grpc_port = 0 } } }
+    s3     = { enabled = true, nodes = { s0 = { address = "10.0.0.50" } } }
+  }
+  assert {
+    condition     = output.master_peers == "10.0.0.10:9333" && contains(output.nodes["s3-s0"].argv, "-filer=10.0.0.30:8888")
+    error_message = "an address must not carry gRPC port 0"
+  }
+}

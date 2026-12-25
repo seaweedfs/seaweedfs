@@ -46,17 +46,17 @@ locals {
   # ---- master peers (sorted by key for determinism) ----
   master_keys = sort(keys(var.master.nodes))
   # An address is host:port, or host:port.grpcPort when the gRPC port is set;
-  # without it peers dial port+10000.
-  master_grpc_ports = { for k in local.master_keys : k => try(coalesce(var.master.nodes[k].grpc_port, var.master.grpc_port), null) }
+  # without it, or with 0, weed takes port+10000 on both ends.
+  master_grpc_ports = { for k in local.master_keys : k => coalesce(var.master.nodes[k].grpc_port, var.master.grpc_port, 0) }
   master_peer_list = [for k in local.master_keys :
-    format("%s:%d%s", var.master.nodes[k].address, coalesce(var.master.nodes[k].port, var.master.port), local.master_grpc_ports[k] != null ? ".${local.master_grpc_ports[k]}" : "")
+    format("%s:%d%s", var.master.nodes[k].address, coalesce(var.master.nodes[k].port, var.master.port), local.master_grpc_ports[k] > 0 ? ".${local.master_grpc_ports[k]}" : "")
   ]
   master_peers = join(",", local.master_peer_list)
 
   # ---- first filer (default s3 target + cluster env) ----
   filer_keys = sort(keys(var.filer.nodes))
   filer_addresses = [for k in local.filer_keys :
-    format("%s:%d%s", var.filer.nodes[k].address, coalesce(var.filer.nodes[k].port, var.filer.port), var.filer.nodes[k].grpc_port != null ? ".${var.filer.nodes[k].grpc_port}" : "")
+    format("%s:%d%s", var.filer.nodes[k].address, coalesce(var.filer.nodes[k].port, var.filer.port), coalesce(var.filer.nodes[k].grpc_port, 0) > 0 ? ".${var.filer.nodes[k].grpc_port}" : "")
   ]
   first_filer = length(local.filer_keys) > 0 ? local.filer_addresses[0] : ""
 
