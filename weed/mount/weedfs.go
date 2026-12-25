@@ -1375,8 +1375,11 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		if fileInode == 0 && invalidation.WasDirectory {
 			// A later directory at the old name stays as well: a program working
 			// in it goes by its inode alone.
-			laterDirectory = wfs.laterFileAt(invalidation) ||
-				!wfs.inodeToPath.MoveDirectory(invalidation.Path, invalidation.RenamedTo, invalidation.Inode, invalidation.TsNs)
+			moved := false
+			if !wfs.laterFileAt(invalidation) {
+				replacedInode, moved = wfs.inodeToPath.MoveDirectory(invalidation.Path, invalidation.RenamedTo, invalidation.Inode, invalidation.TsNs)
+			}
+			laterDirectory = !moved
 		} else if wfs.holdsFileAt(invalidation.RenamedTo, invalidation) {
 			// The new name was opened here since the rename, once the filer or
 			// the cache had the file there, under the inode the name had. It

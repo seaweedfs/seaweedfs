@@ -136,26 +136,34 @@ func TestPeerRenameAwayLeavesUnpublishedCreateOnItsName(t *testing.T) {
 	}
 }
 
-// The peer renamed another file onto the name. That replaces nothing of the
-// file this mount created, so its handle is not marked deleted; its flush is
-// refused instead of skipped, so the writes are not dropped silently.
+// The peer renamed another file or a directory onto the name. That replaces
+// nothing of the file this mount created, so its handle is not marked deleted;
+// its flush is refused instead of skipped, so the writes are not dropped
+// silently, and do not land at the name once that is free again.
 func TestPeerRenameOntoUnpublishedCreateDoesNotMarkItDeleted(t *testing.T) {
-	wfs := newInvalidateTestWFS(t)
-	fh, _ := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
-	pages := fh.dirtyPages
-	wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), false, false, 0, true)
+	for name, directory := range map[string]bool{"a file": false, "a directory": true} {
+		t.Run(name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			fh, _ := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+			pages := fh.dirtyPages
+			wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), directory, false, 0, true)
 
-	applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{
-		Directory: "/dir",
-		TsNs:      1500,
-		EventNotification: &filer_pb.EventNotification{
-			OldEntry:      &filer_pb.Entry{Name: "other"},
-			NewEntry:      &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{FileSize: 10}},
-			NewParentPath: "/dir",
-		},
-	})
+			applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{
+				Directory: "/dir",
+				TsNs:      1500,
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      &filer_pb.Entry{Name: "other", IsDirectory: directory},
+					NewEntry:      &filer_pb.Entry{Name: "file", IsDirectory: directory, Attributes: &filer_pb.FuseAttributes{FileSize: 10}},
+					NewParentPath: "/dir",
+				},
+			})
 
-	requireWritesKept(t, fh, pages, []byte("BBBB"))
+			requireWritesKept(t, fh, pages, []byte("BBBB"))
+			if !fh.nameTaken {
+				t.Error("the handle still counts the name as its own")
+			}
+		})
+	}
 }
 
 // Another mount renames /dir/other over /dir/file, which is open here with the

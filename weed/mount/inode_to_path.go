@@ -1033,16 +1033,17 @@ const clockSlack = time.Second
 // MoveDirectory is MovePath for a directory another mount renamed at tsNs, one
 // stored with the number fileInode. If another was seen at sourcePath since,
 // that one stays, and moved is false. One seen long before tells nothing: the
-// name can have changed hands without a lookup here.
-func (i *InodeToPath) MoveDirectory(sourcePath, targetPath util.FullPath, fileInode uint64, tsNs int64) (moved bool) {
+// name can have changed hands without a lookup here. targetInode had the new
+// name before.
+func (i *InodeToPath) MoveDirectory(sourcePath, targetPath util.FullPath, fileInode uint64, tsNs int64) (targetInode uint64, moved bool) {
 	i.Lock()
 	defer i.Unlock()
 	if d := i.dirStateOf(sourcePath); d != nil && d.fileInode != 0 && fileInode != 0 && d.fileInode != fileInode &&
 		tsNs < d.fileInodeNs+int64(clockSlack) {
-		return false
+		return 0, false
 	}
-	i.movePath(sourcePath, targetPath, 0)
-	return true
+	_, targetInode = i.movePath(sourcePath, targetPath, 0)
+	return targetInode, true
 }
 
 // movePath requires the table lock.
