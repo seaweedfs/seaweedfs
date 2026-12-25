@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -197,6 +198,38 @@ func TestRepeatedShutdownsShareOneSync(t *testing.T) {
 			t.Fatalf("after the Sync: CSTS=0x%x Syncs=%d, want 0x9 after one Sync", csts, n)
 		}
 	})
+}
+
+func TestShutdownSyncEndsWithTheSession(t *testing.T) {
+	const enabled, normal = 0x00460001, 1 << 14
+	b := &gatedSyncBackend{Backend: testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"}), release: make(chan struct{})}
+	conn, target := net.Pipe()
+	defer conn.Close()
+	s := newSession(target, NewIOHandler(HandlerConfig{Backend: b}), nil, "", nil)
+	s.ctrl = newAdminController(1, "nqn.test", "nqn.host", "v1")
+	s.ctrl.noteWrite()
+	s.connected.Store(true)
+	h := &ioQueueHost{Conn: conn, r: NewReader(conn), w: NewWriter(conn), ended: make(chan error, 1)}
+	go func() { h.ended <- s.serve(context.Background()) }()
+	if err := h.w.SendHeaderOnly(pduICReq, &ICRequest{}, icBodySize); err != nil {
+		t.Fatal(err)
+	}
+	h.receive(t, pduICResp, &ICResponse{})
+	for _, cc := range []uint32{enabled, enabled | normal} {
+		if err := h.w.SendHeaderOnly(pduCapsuleCmd, &CapsuleCommand{OpCode: adminFabric, FCType: fcPropertySet, D11: propCC, D12: cc}, capsuleCmdSize); err != nil {
+			t.Fatal(err)
+		}
+		h.receive(t, pduCapsuleResp, &CapsuleResponse{})
+	}
+	for b.syncs.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	h.Close()
+	select {
+	case <-h.ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session waits for the shutdown Sync after the host disconnected")
+	}
 }
 
 type syncCountingBackend struct {
