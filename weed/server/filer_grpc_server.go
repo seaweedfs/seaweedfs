@@ -115,6 +115,12 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	includeLastFile := req.InclusiveStartFrom
 	snapshotTsNs := req.SnapshotTsNs
 	listCtx := filer.WithReplicaRead(stream.Context())
+	// An expired entry is read again, chunks included, before it is deleted.
+	if req.OmitChunks {
+		listCtx = filer_pb.WithChunksOmitted(listCtx)
+	} else if req.ChunksAsEtag {
+		listCtx = filer_pb.WithChunksAsEtag(listCtx)
+	}
 	if snapshotTsNs != 0 {
 		// a later page of a listing a filer gave a position: it must hold here too
 		listCtx = filer.WithPrimaryRead(listCtx)
@@ -138,8 +144,7 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 				// it. Most stores fold the chunk extents into FileSize when they
 				// decode, but one that keeps entries as JSON rather than as an
 				// encoded Entry never re-derives it, and the caller would be
-				// left with a zero. The entries are still read whole, because
-				// expiring one here deletes its data and that needs the chunks.
+				// left with a zero.
 				if pbEntry.Attributes != nil {
 					pbEntry.Attributes.FileSize = filer.FileSize(pbEntry)
 				}

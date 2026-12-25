@@ -190,10 +190,10 @@ func (store *UniversalRedis2Store) FindEntry(ctx context.Context, fullpath util.
 		get = client.Get(ctx, key)
 	}
 	filer.NoteAnsweredBy(ctx, client != store.Client)
-	return decodeEntry(fullpath, get)
+	return decodeEntry(fullpath, get, (*filer.Entry).DecodeAttributesAndChunks)
 }
 
-func decodeEntry(fullpath util.FullPath, get *redis.StringCmd) (entry *filer.Entry, err error) {
+func decodeEntry(fullpath util.FullPath, get *redis.StringCmd, decode func(entry *filer.Entry, blob []byte) error) (entry *filer.Entry, err error) {
 
 	data, err := get.Result()
 	if err == redis.Nil {
@@ -207,7 +207,7 @@ func decodeEntry(fullpath util.FullPath, get *redis.StringCmd) (entry *filer.Ent
 	entry = &filer.Entry{
 		FullPath: fullpath,
 	}
-	err = entry.DecodeAttributesAndChunks(util.MaybeDecompressData([]byte(data)))
+	err = decode(entry, util.MaybeDecompressData([]byte(data)))
 	if err != nil {
 		return entry, fmt.Errorf("decode %s : %v", entry.FullPath, err)
 	}
@@ -291,6 +291,7 @@ func (store *UniversalRedis2Store) ListDirectoryPrefixedEntries(ctx context.Cont
 func (store *UniversalRedis2Store) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 
 	dirListKey := store.getKey(genDirectoryListKey(string(dirPath)))
+	decode := filer.ListedEntryDecoder(ctx)
 
 	min := "-"
 	if startFileName != "" {
@@ -326,7 +327,7 @@ func (store *UniversalRedis2Store) ListDirectoryEntries(ctx context.Context, dir
 				gets = store.getEntries(ctx, dirPath, members[i:])
 			}
 			path := util.NewFullPath(string(dirPath), fileName)
-			entry, err := decodeEntry(path, gets[i%listFetchBatchSize])
+			entry, err := decodeEntry(path, gets[i%listFetchBatchSize], decode)
 			lastFileName = fileName
 			if err != nil {
 				glog.V(0).InfofCtx(ctx, "list %s : %v", path, err)

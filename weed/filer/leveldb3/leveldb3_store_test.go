@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -163,6 +164,15 @@ func TestInitializeRejectsOversizedOption(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "write_buffer_size_mb") {
 		t.Fatalf("expected overflow rejection, got %v", err)
 	}
+}
+
+func TestListingLeavesOutChunks(t *testing.T) {
+	store := &LevelDB3Store{}
+	if err := store.initialize(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestListingLeavesOutChunks(t, store, "/chunks")
 }
 
 func TestEmptyRoot(t *testing.T) {

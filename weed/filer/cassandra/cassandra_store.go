@@ -195,13 +195,14 @@ func (store *CassandraStore) ListDirectoryEntries(ctx context.Context, dirPath u
 
 	var data []byte
 	var name string
+	decode := filer.ListedEntryDecoder(ctx)
 	iter := store.session.Query(cqlStr, string(dirPath), startFileName, limit+1).Iter()
 	for iter.Scan(&name, &data) {
 		entry := &filer.Entry{
 			FullPath: util.NewFullPath(string(dirPath), name),
 		}
 		lastFileName = name
-		if decodeErr := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); decodeErr != nil {
+		if decodeErr := decode(entry, util.MaybeDecompressData(data)); decodeErr != nil {
 			err = decodeErr
 			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
 			break

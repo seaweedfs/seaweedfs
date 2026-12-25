@@ -262,6 +262,7 @@ func (store *RocksDBStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 	defer ro.Destroy()
 	ro.SetFillCache(false)
 
+	decode := filer.ListedEntryDecoder(ctx)
 	var callbackErr, decodeErr error
 	iter := store.db.NewIterator(ro)
 	defer iter.Close()
@@ -276,7 +277,7 @@ func (store *RocksDBStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 		lastFileName = fileName
 
 		// println("list", entry.FullPath, "chunks", len(entry.GetChunks()))
-		if decodeErr = entry.DecodeAttributesAndChunks(value); decodeErr != nil {
+		if decodeErr = decode(entry, value); decodeErr != nil {
 			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, decodeErr)
 			return false
 		}
