@@ -935,9 +935,9 @@ func (s *AdminServer) GetS3Buckets() ([]S3Bucket, error) {
 // Note: This no longer lists objects for performance reasons. Use GetS3Buckets for size/count data.
 func (s *AdminServer) GetBucketDetails(bucketName string) (*BucketDetails, error) {
 	// Get filer configuration (buckets path)
-	filerConfig, err := s.getFilerConfig()
-	if err != nil {
-		glog.Warningf("Failed to get filer configuration, using defaults: %v", err)
+	filerConfig, configErr := s.getFilerConfig()
+	if configErr != nil {
+		glog.Warningf("Failed to get filer configuration, using defaults: %v", configErr)
 	}
 
 	details := &BucketDetails{
@@ -967,12 +967,15 @@ func (s *AdminServer) GetBucketDetails(bucketName string) (*BucketDetails, error
 
 	err = s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		// Get bucket info
-		bucketResp, err := client.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{
+		bucketResp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: filerConfig.BucketsPath,
 			Name:      bucketName,
 		})
+		if errors.Is(err, filer_pb.ErrNotFound) && configErr == nil {
+			return fmt.Errorf("%w: %s", ErrBucketNotFound, bucketName)
+		}
 		if err != nil {
-			return fmt.Errorf("bucket not found: %w", err)
+			return fmt.Errorf("look up bucket %s: %w", bucketName, err)
 		}
 
 		details.Bucket.CreatedAt = time.Unix(bucketResp.Entry.Attributes.Crtime, 0)
@@ -1029,9 +1032,9 @@ func (s *AdminServer) GetBucketDetails(bucketName string) (*BucketDetails, error
 
 // GetBucketLifecycle returns the lifecycle configuration stored on a bucket's filer entry
 func (s *AdminServer) GetBucketLifecycle(bucketName string) (*BucketLifecycle, error) {
-	filerConfig, err := s.getFilerConfig()
-	if err != nil {
-		glog.Warningf("Failed to get filer configuration, using defaults: %v", err)
+	filerConfig, configErr := s.getFilerConfig()
+	if configErr != nil {
+		glog.Warningf("Failed to get filer configuration, using defaults: %v", configErr)
 	}
 
 	lifecycle := &BucketLifecycle{
@@ -1039,13 +1042,16 @@ func (s *AdminServer) GetBucketLifecycle(bucketName string) (*BucketLifecycle, e
 		Rules:  []BucketLifecycleRule{},
 	}
 
-	err = s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := client.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{
+	err := s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: filerConfig.BucketsPath,
 			Name:      bucketName,
 		})
+		if errors.Is(err, filer_pb.ErrNotFound) && configErr == nil {
+			return fmt.Errorf("%w: %s", ErrBucketNotFound, bucketName)
+		}
 		if err != nil {
-			return fmt.Errorf("bucket not found: %w", err)
+			return fmt.Errorf("look up bucket %s: %w", bucketName, err)
 		}
 
 		xmlBytes := resp.Entry.Extended[scheduler.BucketLifecycleConfigurationXMLKey]
@@ -1236,6 +1242,9 @@ func (s *AdminServer) DeleteS3Bucket(bucketName string) error {
 	err = s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		return s3api.CheckBucketForLockedObjects(ctx, client, filerConfig.BucketsPath, bucketName)
 	})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return fmt.Errorf("%w: %s", ErrBucketNotFound, bucketName)
+	}
 	if err != nil {
 		return err
 	}
