@@ -681,6 +681,7 @@ func TestCopySSECDirectoryMarkerOntoItself(t *testing.T) {
 			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 			require.Equal(t, "16832", string(marker.Extended["X-Amz-Meta-Mode"]))
 			require.Equal(t, key.KeyMD5, string(marker.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5]))
+			require.Equal(t, key.KeyMD5, rr.Header().Get(s3_constants.AmzServerSideEncryptionCustomerKeyMD5))
 			require.Equal(t, s3_constants.SSEAlgorithmAES256, string(marker.Extended[s3_constants.AmzServerSideEncryptionCustomerAlgorithm]))
 		})
 	}
