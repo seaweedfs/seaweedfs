@@ -316,9 +316,7 @@ spec:
               {{- if $clientAliveCountMax }}
               -sftp.clientAliveCountMax={{ $clientAliveCountMax }} \
               {{- end }}
-              {{- if or .Values.allInOne.sftp.enableAuth .Values.sftp.enableAuth }}
               -sftp.userStoreFile=/etc/sw/sftp/seaweedfs_sftp_config \
-              {{- end }}
               {{- end }}
               {{- $extraArgsCount := len .Values.allInOne.extraArgs }}
               {{- range $i, $arg := .Values.allInOne.extraArgs }}
@@ -338,11 +336,9 @@ spec:
             - name: config-ssh
               mountPath: {{ .Values.allInOne.sftp.hostKeysFolder | default .Values.sftp.hostKeysFolder | default "/etc/sw/ssh" }}
               readOnly: true
-            {{- if or .Values.allInOne.sftp.enableAuth .Values.sftp.enableAuth }}
             - mountPath: /etc/sw/sftp
               name: config-users
               readOnly: true
-            {{- end }}
             {{- $aioAuthMethods := .Values.allInOne.sftp.authMethods | default .Values.sftp.authMethods }}
             {{- if and $aioAuthMethods (contains "certificate" $aioAuthMethods) }}
             - mountPath: /etc/sw/sftp_ca
@@ -485,12 +481,10 @@ spec:
           secret:
             defaultMode: 420
             secretName: {{ default (printf "%s-sftp-ssh-secret" (include "seaweedfs.fullname" .)) (or .Values.allInOne.sftp.existingSshConfigSecret .Values.sftp.existingSshConfigSecret) }}
-        {{- if or .Values.allInOne.sftp.enableAuth .Values.sftp.enableAuth }}
         - name: config-users
           secret:
             defaultMode: 420
             secretName: {{ default (printf "%s-sftp-secret" (include "seaweedfs.fullname" .)) (or .Values.allInOne.sftp.existingConfigSecret .Values.sftp.existingConfigSecret) }}
-        {{- end }}
         {{- $aioAuthMethodsVol := .Values.allInOne.sftp.authMethods | default .Values.sftp.authMethods }}
         {{- if and $aioAuthMethodsVol (contains "certificate" $aioAuthMethodsVol) }}
         {{- $aioCASecret := or .Values.allInOne.sftp.existingCAKeysSecret .Values.sftp.existingCAKeysSecret }}
