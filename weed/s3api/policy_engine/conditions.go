@@ -574,6 +574,17 @@ func (e *forAnyValueEvaluator) Evaluate(conditionValue interface{}, contextValue
 	return false
 }
 
+// CutIfExists splits an operator such as StringEqualsIfExists into the operator
+// it extends and whether a condition key missing from the request matches. AWS
+// allows the suffix on every operator but Null.
+func CutIfExists(operator string) (base string, ifExists bool) {
+	base, ifExists = strings.CutSuffix(operator, "IfExists")
+	if strings.HasSuffix(base, "Null") {
+		return operator, false
+	}
+	return base, ifExists
+}
+
 // GetConditionEvaluator returns the appropriate evaluator for a condition
 // operator, including the ForAllValues: and ForAnyValue: set qualifiers.
 func GetConditionEvaluator(operator string) (ConditionEvaluator, error) {
@@ -698,16 +709,20 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 		return true // No conditions means always true
 	}
 
-	for operator, conditionMap := range conditions {
+	for name, conditionMap := range conditions {
+		operator, ifExists := CutIfExists(name)
 		conditionEvaluator, err := GetConditionEvaluator(operator)
 		if err != nil {
-			glog.Warningf("Unsupported condition operator: %s", operator)
+			glog.Warningf("Unsupported condition operator: %s", name)
 			return false
 		}
 
 		for key, value := range conditionMap {
 			key = CanonicalConditionKey(key)
 			contextVals := getConditionContextValue(key, contextValues, objectEntry)
+			if ifExists && len(contextVals) == 0 {
+				continue
+			}
 			if original := originalGrants[key]; len(original) != 0 && isGrantConditionKey(key) {
 				// Extra values can only make ForAllValues fail, so it keeps the canonical list.
 				switch strings.TrimPrefix(operator, "ForAnyValue:") {

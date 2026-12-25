@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -329,6 +330,38 @@ func TestResourceMatchingIsCaseSensitive(t *testing.T) {
 				Action:    "s3:getobject",
 				Resource:  tt.resource,
 			}, []string{"object-policy"})
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, result.Effect)
+		})
+	}
+}
+
+func TestIfExistsConditions(t *testing.T) {
+	tests := []struct {
+		operator string
+		value    interface{}
+		context  map[string]interface{}
+		expected Effect
+	}{
+		{"BoolIfExists", "false", nil, EffectDeny},
+		{"BoolIfExists", "false", map[string]interface{}{"aws:SecureTransport": "false"}, EffectDeny},
+		{"BoolIfExists", "false", map[string]interface{}{"aws:SecureTransport": "true"}, EffectAllow},
+		{"Bool", "false", nil, EffectAllow},
+		{"ForAnyValue:StringEqualsIfExists", []string{"false"}, nil, EffectDeny},
+		{"NullIfExists", "true", nil, EffectAllow},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s %v", tt.operator, tt.context), func(t *testing.T) {
+			engine := NewPolicyEngine()
+			require.NoError(t, engine.Initialize(&PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"}))
+			require.NoError(t, engine.AddPolicy("", "p", &PolicyDocument{Version: "2012-10-17", Statement: []Statement{
+				{Effect: "Allow", Action: []string{"s3:*"}, Resource: []string{"*"}},
+				{Effect: "Deny", Action: []string{"s3:GetObject"}, Resource: []string{"*"},
+					Condition: map[string]map[string]interface{}{tt.operator: {"aws:SecureTransport": tt.value}}},
+			}}))
+			result, err := engine.Evaluate(context.Background(), "", &EvaluationContext{
+				Principal: "arn:aws:iam::000000000000:user/dan", Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", RequestContext: tt.context,
+			}, []string{"p"})
 			require.NoError(t, err)
 			assert.Equal(t, tt.expected, result.Effect)
 		})

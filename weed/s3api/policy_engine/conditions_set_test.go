@@ -48,6 +48,54 @@ func TestConditionSetOperators(t *testing.T) {
 	}
 }
 
+func TestIfExistsMatchesAMissingKey(t *testing.T) {
+	const key = "aws:PrincipalTag/team"
+	tests := []struct {
+		operator, value          string
+		missing, same, different bool
+	}{
+		{"StringEquals", "a", false, true, false},
+		{"StringEqualsIfExists", "a", true, true, false},
+		{"StringLikeIfExists", "a*", true, true, false},
+		{"StringNotEqualsIfExists", "a", true, false, true},
+		{"ForAnyValue:StringEqualsIfExists", "a", true, true, false},
+		{"ForAllValues:StringEqualsIfExists", "a", true, true, false},
+		{"NullIfExists", "true", false, false, false},
+		{"StringEqualsIfExistsIfExists", "a", false, false, false},
+	}
+	for _, tt := range tests {
+		block := PolicyConditions{tt.operator: {key: NewStringOrStringSlice(tt.value)}}
+		for name, c := range map[string]struct {
+			context map[string][]string
+			want    bool
+		}{
+			"missing":   {nil, tt.missing},
+			"same":      {map[string][]string{key: {"a"}}, tt.same},
+			"different": {map[string][]string{key: {"b"}}, tt.different},
+		} {
+			if got := EvaluateConditions(block, c.context, nil, nil); got != c.want {
+				t.Errorf("%s with the key %s: got %v, want %v", tt.operator, name, got, c.want)
+			}
+		}
+	}
+}
+
+func TestBucketPolicyAcceptsIfExists(t *testing.T) {
+	for operator, valid := range map[string]bool{
+		"BoolIfExists": true, "ForAnyValue:StringLikeIfExists": true,
+		"NullIfExists": false, "StringBogusIfExists": false, "IfExists": false,
+	} {
+		policy, err := ParsePolicy(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*",
+			"Condition":{"` + operator + `":{"aws:SecureTransport":"false"}}}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateBucketPolicy(policy, "b"); (err == nil) != valid {
+			t.Errorf("%s: %v", operator, err)
+		}
+	}
+}
+
 func TestGetConditionEvaluatorRejectsUnknownSetOperators(t *testing.T) {
 	for _, op := range []string{
 		"ForAllValues:StringBogus",

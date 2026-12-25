@@ -884,6 +884,17 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		// so we just strip the prefix
 	}
 
+	if base, ifExists := policy_engine.CutIfExists(conditionType); ifExists {
+		// Keys the request does not carry match, so only the others are compared.
+		present := make(map[string]interface{}, len(block))
+		for key, value := range block {
+			if _, exists := evalCtx.contextValue(key); exists {
+				present[key] = value
+			}
+		}
+		conditionType, block = base, present
+	}
+
 	switch conditionType {
 	// IP Address conditions
 	case "IpAddress":
