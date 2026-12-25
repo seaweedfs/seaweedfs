@@ -482,8 +482,13 @@ func (h copyMoveGuardHandler) preconditionFailed(w http.ResponseWriter, r *http.
 }
 
 func preconditionsHold(match, noneMatch string, exists bool, etag string) bool {
-	return (match == "" || exists && util.ETagListMatches(match, etag, false)) &&
-		(noneMatch == "" || !exists || !util.ETagListMatches(noneMatch, etag, true))
+	return (match == "" || exists && etagListMatches(match, etag, false)) &&
+		(noneMatch == "" || !exists || !etagListMatches(noneMatch, etag, true))
+}
+
+// a folder has no entity tag, so only "*" matches it
+func etagListMatches(list, etag string, weak bool) bool {
+	return strings.TrimSpace(list) == "*" || etag != "" && util.ETagListMatches(list, etag, weak)
 }
 
 // holdFor checks the request's If-Match and If-None-Match against entry, nil

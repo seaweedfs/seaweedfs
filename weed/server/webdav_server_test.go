@@ -2449,10 +2449,15 @@ func TestPutAndDeletePreconditions(t *testing.T) {
 		{"DELETE", "/f", "If-Match", `"etag"`, http.StatusNoContent},
 		{"DELETE", "/f", "If-None-Match", `"etag"`, http.StatusPreconditionFailed},
 		{"DELETE", "/f", "If-None-Match", `"other"`, http.StatusNoContent},
+		// a folder has no entity tag, not an empty one
+		{"DELETE", "/d", "If-Match", `""`, http.StatusPreconditionFailed},
 	} {
 		filer := newUploadFiler(t)
 		md5, _ := hex.DecodeString("aabb")
-		filer.existing = map[string]*filer_pb.Entry{"/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Md5: md5}}}
+		filer.existing = map[string]*filer_pb.Entry{
+			"/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Md5: md5}},
+			"/d": {Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(0755 | os.ModeDir)}},
+		}
 		filer.files = map[string]bool{"/f": true}
 		fs := newTestDavFS(t, filer)
 		fs.option.MaxMB = 1
@@ -2465,6 +2470,14 @@ func TestPutAndDeletePreconditions(t *testing.T) {
 			t.Errorf("%s %s %s: %s = %d (changed %v), want %d", c.method, c.path, c.header, c.value, rec.Code, changed, c.status)
 		}
 	}
+}
+
+// A folder has no entity tag: only "*" matches it.
+func TestPreconditionsOnAFolder(t *testing.T) {
+	assert.False(t, preconditionsHold(`""`, "", true, ""), `If-Match: ""`)
+	assert.True(t, preconditionsHold("", `""`, true, ""), `If-None-Match: ""`)
+	assert.True(t, preconditionsHold("*", "", true, ""), "If-Match: *")
+	assert.False(t, preconditionsHold("", "*", true, ""), "If-None-Match: *")
 }
 
 // Of two clients creating a file with "If-None-Match: *", one is refused, also
