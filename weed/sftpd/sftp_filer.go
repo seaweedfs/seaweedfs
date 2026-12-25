@@ -674,7 +674,8 @@ func (fs *SftpServer) checkSetStat(absPath string, entry *filer_pb.Entry, flags 
 }
 
 // checkOwnerStat refuses what chown(2) and chmod(2) leave to root: another
-// owner or group, and a setuid or setgid bit on a file of another user.
+// owner or group, a setuid or setgid bit on a file of another user, and a
+// setgid bit on a file of another group.
 func (fs *SftpServer) checkOwnerStat(stored *filer_pb.FuseAttributes, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
 	p := fs.currentPrincipal()
 	if p == nil {
@@ -688,6 +689,9 @@ func (fs *SftpServer) checkOwnerStat(stored *filer_pb.FuseAttributes, flags sftp
 	}
 	added := attrs.FileMode() & (os.ModeSetuid | os.ModeSetgid) &^ os.FileMode(stored.GetFileMode())
 	if flags.Permissions && added != 0 && p.Uid() != stored.GetUid() {
+		return errPermissionDenied
+	}
+	if flags.Permissions && added&os.ModeSetgid != 0 && p.Gid() != stored.GetGid() {
 		return errPermissionDenied
 	}
 	return nil

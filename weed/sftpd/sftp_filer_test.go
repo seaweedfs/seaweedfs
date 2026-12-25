@@ -425,15 +425,18 @@ func TestSetstatOwnerNeedsSuperuser(t *testing.T) {
 		{"file of root setuid", setstat("roots", permissions, 0104755), false},
 		{"file of root setgid", setstat("roots", permissions, 0102755), false},
 		{"file of root stays setuid", setstat("roots-setuid", permissions, 0104700), true},
+		{"own file of root's group setuid", setstat("own-roots-group", permissions, 0104755), true},
+		{"own file of root's group setgid", setstat("own-roots-group", permissions, 0102755), false},
 	}
 	for _, username := range []string{"alice", "root"} {
 		for _, tt := range tests {
 			t.Run(username+" "+tt.name, func(t *testing.T) {
 				fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
-					"/buckets/b":              {Name: "b", IsDirectory: true},
-					"/buckets/b/own":          {Name: "own", Attributes: &filer_pb.FuseAttributes{Uid: 1000, Gid: 1000, FileMode: 0644}},
-					"/buckets/b/roots":        {Name: "roots", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}},
-					"/buckets/b/roots-setuid": {Name: "roots-setuid", Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSetuid | 0755)}},
+					"/buckets/b":                 {Name: "b", IsDirectory: true},
+					"/buckets/b/own":             {Name: "own", Attributes: &filer_pb.FuseAttributes{Uid: 1000, Gid: 1000, FileMode: 0644}},
+					"/buckets/b/roots":           {Name: "roots", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}},
+					"/buckets/b/roots-setuid":    {Name: "roots-setuid", Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSetuid | 0755)}},
+					"/buckets/b/own-roots-group": {Name: "own-roots-group", Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
 				})
 				fs.user.Username = username
 				err := fs.dispatchCmd(tt.request)
