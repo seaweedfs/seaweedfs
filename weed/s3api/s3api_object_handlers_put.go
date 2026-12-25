@@ -1956,14 +1956,21 @@ func parseRequestQuery(r *http.Request) url.Values {
 }
 
 // Appending is not supported, and a plain write would replace the object
-// with the appended bytes. Presigners hoist the offset into the query.
+// with the appended bytes. Presigners hoist the offset into the query; only
+// the keys are decoded, so a malformed value cannot hide it.
 func writeOffsetRequested(r *http.Request) bool {
-	return len(r.Header.Values(s3_constants.AmzWriteOffsetBytes)) > 0 || hasQueryKey(parseRequestQuery(r), s3_constants.AmzWriteOffsetBytes)
-}
-
-func hasQueryKey(query url.Values, key string) bool {
-	for k := range query {
-		if strings.EqualFold(k, key) {
+	if len(r.Header.Values(s3_constants.AmzWriteOffsetBytes)) > 0 {
+		return true
+	}
+	if r.URL == nil {
+		return false
+	}
+	for _, pair := range strings.Split(r.URL.RawQuery, "&") {
+		key, _, _ := strings.Cut(pair, "=")
+		if unescaped, err := url.QueryUnescape(key); err == nil {
+			key = unescaped
+		}
+		if strings.EqualFold(key, s3_constants.AmzWriteOffsetBytes) {
 			return true
 		}
 	}
