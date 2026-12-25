@@ -576,7 +576,7 @@ func (vl *VolumeLayout) RecordAssign(vid needle.VolumeId, pendingDelta int64) (r
 // AdjustActiveVolumeCountForFull decrements the active volume count on each
 // data node holding this volume. Mirrors the accounting done in
 // Topology.SetVolumeCapacityFull for the heartbeat-driven path. Call only
-// after RecordAssign returns true for the same vid.
+// after RecordAssign reports reachedCapacity for the same vid.
 func (vl *VolumeLayout) AdjustActiveVolumeCountForFull(vid needle.VolumeId) {
 	vl.adjustActiveVolumeCount(vid, -1)
 }
