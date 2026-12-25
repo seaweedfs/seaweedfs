@@ -112,7 +112,8 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 			if copyStarted && !copyCompleted {
 				// The server can finish the copy and mount the target even when
 				// the client loses the stream, so probe rather than assume.
-				exists, known := m.probeVolume(cleanupCtx, volumeId, target)
+				exists, probeErr := m.ProbeVolume(cleanupCtx, volumeId, target)
+				known := probeErr == nil
 				switch {
 				case known && !exists:
 					// nothing mounted on the target; just undo the freeze below
@@ -188,7 +189,8 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 		fmt.Fprintf(opts.Writer, "volume %d on %s stays readonly across restarts until the move ends; if the move is interrupted and %s has no copy of it, volume.mark -node %s -volumeId %d -writable reopens it, otherwise delete one copy before reopening the other\n", volumeId, source, target, source, volumeId)
 	}
 
-	targetHadVolume, targetStateKnown = m.probeVolume(ctx, volumeId, target)
+	hadVolume, probeErr := m.ProbeVolume(ctx, volumeId, target)
+	targetHadVolume, targetStateKnown = hadVolume, probeErr == nil
 	if !sourceWasWritable {
 		// A readonly source next to an existing copy is the signature of a
 		// previous move whose source delete failed — that copy may be the
@@ -382,21 +384,21 @@ func (m *Mover) ensureVolumeReadonly(ctx context.Context, volumeId needle.Volume
 	return
 }
 
-// probeVolume reports whether server currently has the volume, and whether the
-// answer is trustworthy. The Go server answers a missing volume with a plain
-// error (gRPC code Unknown — the only way this RPC fails there); the Rust
-// server answers with codes.NotFound. Both mean the server responded and the
-// volume is absent. A transport-level failure means the state is unknown, and
-// callers deciding to delete must treat unknown as hands-off.
-func (m *Mover) probeVolume(ctx context.Context, volumeId needle.VolumeId, server pb.ServerAddress) (exists bool, known bool) {
-	_, err := m.ReadVolumeFileStatus(ctx, volumeId, server)
+// ProbeVolume reports whether server currently has the volume. The Go server
+// answers a missing volume with a plain error (gRPC code Unknown — the only way
+// this RPC fails there); the Rust server answers with codes.NotFound. Both mean
+// the server responded and the volume is absent. A transport-level failure is
+// returned: the state is unknown, and callers deciding to delete must treat
+// unknown as hands-off.
+func (m *Mover) ProbeVolume(ctx context.Context, volumeId needle.VolumeId, server pb.ServerAddress) (exists bool, err error) {
+	_, err = m.ReadVolumeFileStatus(ctx, volumeId, server)
 	if err == nil {
-		return true, true
+		return true, nil
 	}
 	if s, ok := status.FromError(err); ok && (s.Code() == codes.Unknown || s.Code() == codes.NotFound) {
-		return false, true
+		return false, nil
 	}
-	return false, false
+	return false, err
 }
 
 // volumeGone reports whether server answers that it does not have the volume.
@@ -404,8 +406,8 @@ func (m *Mover) probeVolume(ctx context.Context, volumeId needle.VolumeId, serve
 func (m *Mover) volumeGone(ctx context.Context, volumeId needle.VolumeId, server pb.ServerAddress) bool {
 	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	exists, known := m.probeVolume(probeCtx, volumeId, server)
-	return known && !exists
+	exists, err := m.ProbeVolume(probeCtx, volumeId, server)
+	return err == nil && !exists
 }
 
 // checkCopyTookNoWrites fails unless the copy on target is shown to hold no

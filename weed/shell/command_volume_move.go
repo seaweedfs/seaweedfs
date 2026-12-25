@@ -35,8 +35,8 @@ func (c *commandVolumeMove) Help() string {
 	volume.move -source <source volume server host:port> -target <target volume server host:port> -volumeId <volume id>
 	volume.move -source <source volume server host:port> -target <target volume server host:port> -volumeId <volume id> -disk [hdd|ssd|<tag>]
 
-	A volume that already has a copy on the target is not moved. Delete that copy
-	first to replace it.
+	A volume that already has a copy on the target, even a stale one, is not
+	moved: moving onto it would leave one copy less.
 
 	This command move a live volume from one volume server to another volume server. Here are the steps:
 
@@ -86,30 +86,22 @@ func (c *commandVolumeMove) Do(args []string, commandEnv *CommandEnv, writer io.
 		return fmt.Errorf("source and target volume servers are the same!")
 	}
 
-	// The copy replaces whatever the target holds, so moving onto another copy
-	// of the volume would leave one copy less.
-	topologyInfo, _, err := collectTopologyInfo(commandEnv, 0)
-	if err != nil {
-		return err
-	}
-	for _, dn := range topologyDataNodes(topologyInfo) {
-		if !volume_move.SameServer(pb.NewServerAddressFromDataNode(dn), targetVolumeServer) {
-			continue
-		}
-		for _, disk := range dn.DiskInfos {
-			for _, v := range disk.VolumeInfos {
-				if v.Id == uint32(volumeId) {
-					return fmt.Errorf("volume %d already has a copy on %s; remove one of the two first: volume.delete -node %s -volumeId %d drops the target's copy, -node %s keeps it", volumeId, *targetNodeStr, *targetNodeStr, volumeId, *sourceNodeStr)
-				}
-			}
-		}
-	}
-
 	ctx := context.Background()
 	if *timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, *timeout)
 		defer cancel()
+	}
+
+	// The copy replaces whatever the target holds, so moving onto another copy
+	// of the volume would leave one copy less. Ask the target itself, which
+	// holds however its address is spelled.
+	exists, err := volume_move.NewMover(commandEnv.option.GrpcDialOption).ProbeVolume(ctx, volumeId, targetVolumeServer)
+	if err != nil {
+		return fmt.Errorf("check volume %d on %s: %w", volumeId, *targetNodeStr, err)
+	}
+	if exists {
+		return fmt.Errorf("volume %d already has a copy on %s; moving onto it would leave one copy less", volumeId, *targetNodeStr)
 	}
 
 	return LiveMoveVolume(ctx, commandEnv.option.GrpcDialOption, writer, volumeId, sourceVolumeServer, targetVolumeServer, 5*time.Second, *diskTypeStr, *ioBytePerSecond)
