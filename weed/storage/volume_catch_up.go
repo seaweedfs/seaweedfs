@@ -269,7 +269,7 @@ func (c *CatchUp) missed(n *needle.Needle) (bool, error) {
 		return false, nil // a client has written it since, and that may not be there yet
 	}
 	deleted, known := c.deletedHere(n)
-	if !found || nv.Offset.IsZero() || !nv.Size.IsValid() {
+	if !found || nv.Offset.IsZero() || nv.Size.IsDeleted() || nv.Size == 0 && n.Size > 0 {
 		if n.Size == 0 || found || deleted {
 			return false, nil // nothing to delete, or the delete here stands
 		}
@@ -290,9 +290,10 @@ func (c *CatchUp) missed(n *needle.Needle) (bool, error) {
 		}
 	} else {
 		// The clocks may differ. When no delete of this file ever was here, this one
-		// is missing even if it seems older.
+		// is missing even if it seems older. And a needle without data may be what a
+		// load made of that delete, if its row in the .idx was lost.
 		cookie, ours := v.recordOf(n.Id, nv.Offset, nv.Size)
-		if ours < n.AppendAtNs || known && !deleted && cookie == n.Cookie && ours < n.AppendAtNs+uint64(CatchUpOverlap) {
+		if ours < n.AppendAtNs || !deleted && (known || nv.Size == 0) && cookie == n.Cookie && ours < n.AppendAtNs+uint64(CatchUpOverlap) {
 			return true, nil
 		}
 	}

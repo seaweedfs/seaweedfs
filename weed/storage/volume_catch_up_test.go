@@ -272,7 +272,19 @@ func TestCatchUp(t *testing.T) {
 			c.delete(1, c.theirs)
 			c.write(1, "c", c.theirs)
 		}, "c", 1, 0, 0},
-		"missing, empty": {func(c *catchUpTest) { c.write(1, "", c.theirs) }, "gone", 0, 0, 0},
+		"missing, empty":            {func(c *catchUpTest) { c.write(1, "", c.theirs) }, "gone", 0, 0, 0},
+		"empty":                     {func(c *catchUpTest) { c.write(1, "", c.ours, c.theirs) }, "", 0, 0, 0},
+		"empty here":                {func(c *catchUpTest) { c.write(1, "", c.ours); c.write(1, "a", c.theirs) }, "", 0, 0, 0},
+		"empty here, deleted there": {func(c *catchUpTest) { c.write(1, "", c.ours, c.theirs); c.delete(1, c.theirs) }, "gone", 0, 1, 0},
+		"deleted, but not in the .idx": {func(c *catchUpTest) {
+			c.write(1, "a", c.ours, c.theirs)
+			c.vacuum(c.ours)
+			c.ours.volumeInfo.VacuumedCompactionRevision = 0 // as an older version leaves it
+			c.delete(1, c.theirs, c.ours)
+			if err := errors.Join(c.ours.SaveVolumeInfo(), os.Truncate(c.ours.FileName(".idx"), 2*types.NeedleMapEntrySize)); err != nil {
+				c.Fatal(err)
+			}
+		}, "gone", 0, 1, 0},
 	}
 	for name, test := range tests {
 		for _, kind := range []NeedleMapKind{NeedleMapInMemory, NeedleMapLevelDb} {

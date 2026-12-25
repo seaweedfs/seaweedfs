@@ -233,13 +233,21 @@ func (c *replicaCatchUp) catchUpWith(ctx context.Context, t *catchUpTask, peer p
 	// A delete of a needle that is not back yet leaves no trace here, but it is
 	// in what the other replica has appended since. So read on from there until
 	// nothing was missing.
+	//
+	// Servers before 4.52 also send what was appended meanwhile, up to somewhere
+	// within a record. In a damaged .dat, that one is not whole the next time either.
 	u := &storage.CatchUp{Volume: t.volume}
 	since := last - min(last, uint64(storage.CatchUpOverlap))
-	for before := -1; before != u.Written+u.Deleted && err == nil; since = u.Last {
-		before = u.Written + u.Deleted
+	for first, again := true, true; again && err == nil; first = false {
+		before, whole := u.Written+u.Deleted, true
 		if err = u.Begin(); err == nil {
-			err = c.pull(ctx, u, peer, since)
+			whole, err = c.pull(ctx, u, peer, since)
 		}
+		if !whole && err == nil && u.Last <= since {
+			err = errors.New("damaged .dat: it ends within a record")
+		}
+		again = u.Written+u.Deleted > before || first && !whole
+		since = u.Last
 	}
 	if u.Written+u.Deleted > 0 {
 		glog.V(0).Infof("volume %d: this replica had lost %d writes and %d deletes, took them from %s", t.vid, u.Written, u.Deleted, peer)
@@ -254,15 +262,16 @@ func (c *replicaCatchUp) catchUpWith(ctx context.Context, t *catchUpTask, peer p
 	return err
 }
 
-// pull applies what the other replica has appended after since.
-func (c *replicaCatchUp) pull(ctx context.Context, u *storage.CatchUp, peer pb.ServerAddress, since uint64) error {
+// pull applies what the other replica has appended after since, and tells
+// whether that ended with a whole record.
+func (c *replicaCatchUp) pull(ctx context.Context, u *storage.CatchUp, peer pb.ServerAddress, since uint64) (whole bool, err error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	// A server whose disk hangs still answers pings.
 	stalled := time.AfterFunc(c.stallTimeout, func() { cancel(fmt.Errorf("sent nothing for %v", c.stallTimeout)) })
 	defer stalled.Stop()
 	maxSize := max(c.vs.fileSizeLimitBytes, 256*1024*1024) + 1024*1024
-	return operation.WithVolumeServerClient(true, peer, c.vs.grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+	err = operation.WithVolumeServerClient(true, peer, c.vs.grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 		has := func(n *needle.Needle) (bool, error) {
 			stalled.Reset(c.stallTimeout)
 			there, err := replicaHas(ctx, client, u.Volume.Id, n)
@@ -288,13 +297,11 @@ func (c *replicaCatchUp) pull(ctx context.Context, u *storage.CatchUp, peer pb.S
 			})
 		}
 		if err == io.EOF {
-			err = nil
-			if len(dat) > 0 {
-				err = errors.New("damaged .dat: it ends within a record")
-			}
+			whole, err = len(dat) == 0, nil
 		}
 		return errors.Join(failed, err, context.Cause(ctx))
 	})
+	return whole, err
 }
 
 // replicaHas tells whether n is what the other replica has now, or if n is a

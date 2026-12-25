@@ -38,6 +38,7 @@ type catchUpPeer struct {
 	pulls            atomic.Int32
 	since            atomic.Uint64                                               // of the first pull
 	pulling          func(ctx context.Context, pull int32) (every time.Duration) // called at the start of each, which sends 100 bytes that often, or all at once
+	pulled           func(pull int32) (more []byte)                              // called at the end of each, which sends that, too
 	asked            func(needleId uint64) error                                 // called with the answer in hand
 	stat             func()                                                      // the same
 	age              time.Duration                                               // of its .dat
@@ -77,7 +78,11 @@ func (p *catchUpPeer) VolumeIncrementalCopy(req *volume_server_pb.VolumeIncremen
 	if p.pulling != nil {
 		every = p.pulling(stream.Context(), pull)
 	}
-	return p.VolumeServer.VolumeIncrementalCopy(req, catchUpStream{stream, every})
+	err := p.VolumeServer.VolumeIncrementalCopy(req, catchUpStream{stream, every})
+	if err == nil && p.pulled != nil {
+		err = stream.Send(&volume_server_pb.VolumeIncrementalCopyResponse{FileContent: p.pulled(pull)})
+	}
+	return err
 }
 
 type catchUpStream struct {
@@ -340,7 +345,7 @@ func TestReplicaCatchUpTriesAgain(t *testing.T) {
 	damaged := slices.Clone(header)
 	types.SizeToBytes(damaged[types.CookieSize+types.NeedleIdSize:], 1<<20)
 	writeHeader(damaged)
-	tasks = tryCatchUp(t, c, tasks, 15, "ends within a record")
+	tasks = tryCatchUp(t, c, tasks, 15, "fail to locate") // the second pass
 	writeHeader(header)
 	peer.asked = func(uint64) error { time.Sleep(c.stallTimeout / 4); return nil } // for 5 needles
 	tasks = tryCatchUp(t, c, tasks, 20, syscall.EIO.Error())                       // only the first sync failed
@@ -353,6 +358,33 @@ func TestReplicaCatchUpTriesAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	tryCatchUp(t, c, tasks, 20, "")
+}
+
+// A server before 4.52 also sends part of what clients append meanwhile. When the
+// next pass gets no more than that part again, the .dat is damaged.
+func TestReplicaCatchUpWithinARecord(t *testing.T) {
+	for _, have := range []uint64{12, 20} {
+		vs, peer := newCatchUpServers(t, have)
+		id, part := uint64(20), make([]byte, 20)
+		peer.pulled = func(int32) []byte {
+			there := peer.store.GetVolume(catchUpTestVid)
+			size, _, _ := there.FileStat()
+			id++
+			for _, store := range []*storage.Store{vs.store, peer.store} {
+				writeTailTestNeedle(t, store, catchUpTestVid, id, 9, fmt.Appendf(nil, "needle %d", id))
+			}
+			if _, err := there.DataBackend.ReadAt(part, int64(size)); err != nil {
+				t.Error(err)
+			}
+			return part
+		}
+		c, tasks := newReplicaCatchUp(vs)
+		tryCatchUp(t, c, tasks, 22, "") // two passes
+
+		peer.pulled = func(int32) []byte { return part }
+		c, tasks = newReplicaCatchUp(vs)
+		tryCatchUp(t, c, tasks, 22, "ends within a record")
+	}
 }
 
 // The volume is unmounted or replaced before all is back.
