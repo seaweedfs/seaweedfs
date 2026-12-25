@@ -1237,4 +1237,9 @@ func (wfs *WFS) catchUpNotedHandle(fh *FileHandle, name util.FullPath, tsNs int6
 		return
 	}
 	wfs.followFromTakenName(caught)
+	// The subscriber may have applied a rename from path before the handle was
+	// there to be found.
+	if wfs.fhMap.FindRenamedTo(path) == fh {
+		wfs.catchUpMovedHandle(path, fh.inode, fileInode, after)
+	}
 }

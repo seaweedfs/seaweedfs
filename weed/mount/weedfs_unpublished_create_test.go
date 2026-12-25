@@ -707,6 +707,51 @@ func TestLocalRenameOfANotedFileCatchesUpWithAPeerRename(t *testing.T) {
 	}
 }
 
+// As above, but the subscriber applies a peer's rename from where the handle
+// catches up to after the catch-up read the cache there and before it noted
+// the handle there: the handle still follows it.
+func TestLocalRenameOfANotedFileCatchesUpWithAPeerRenameMeanwhile(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
+	wfs.inodeToPath.MarkChildrenCached("/dir")
+	attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+	source := wfs.inodeToPath.Lookup("/dir/other", 1, false, false, 77, true)
+	moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: attributes}, 0, 0)
+	fh, later := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+	rename := func(tsNs int64, from, to string) {
+		applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: to, Attributes: attributes}, NewParentPath: "/dir"}})
+	}
+	rename(1500, "other", "file")
+	wfs.fhMap.RemoveFileHandle(fh.fh, later)
+	wfs.inodeToPath.Forget(later, 1, nil, nil)
+	wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 77, true)
+	rename(1600, "file.here", "file.final")
+
+	lock := wfs.fhLockTable.AcquireLock("test", moved.fh, util.ExclusiveLock)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wfs.moveRenamedLocally("/dir/file", "/dir/file.here", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "file.here", Attributes: attributes}}, 0, "", nil, 1550)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	// Queued behind the local rename, ahead of the catch-up.
+	wfs.fhLockTable.ReleaseLock(moved.fh, lock)
+	lock = wfs.fhLockTable.AcquireLock("test", moved.fh, util.ExclusiveLock)
+	time.Sleep(50 * time.Millisecond)
+	rename(1700, "file.final", "file.last")
+	wfs.fhLockTable.ReleaseLock(moved.fh, lock)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the local rename did not finish")
+	}
+
+	if path := moved.FullPath(); path != "/dir/file.last" || moved.isDeleted {
+		t.Errorf("the late renamed file publishes at %q, deleted %v; want /dir/file.last", path, moved.isDeleted)
+	}
+}
+
 // As above, but what the cache recorded at the name since is not about the
 // open file: a copy that kept its inode number was made there and deleted, or
 // the name was taken again and looked up. The handle stays as it is, neither
