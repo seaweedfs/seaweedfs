@@ -162,13 +162,18 @@ func TestPeerRenameOntoUnpublishedCreateDoesNotMarkItDeleted(t *testing.T) {
 // left it, and this mount has made another file there since. That file keeps its
 // name and is published, whether or not the filer has it yet.
 func TestLatePeerRenameLeavesTheFileMadeAtItsNameSince(t *testing.T) {
-	for _, moved := range []string{"a file", "a file open here", "a directory"} {
+	const reused = "a file whose old name another has by now"
+	for _, moved := range []string{"a file", reused, "a file open here", "a directory"} {
 		for _, stored := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, stored %v", moved, stored), func(t *testing.T) {
 				wfs := newInvalidateTestWFS(t)
 				directory := moved == "a directory"
 				attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
-				source := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), 1, directory, false, 77, true)
+				number := uint64(77)
+				if moved == reused {
+					number = 78
+				}
+				source := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), 1, directory, false, number, true)
 				if moved == "a file open here" {
 					wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: attributes}, 0, 0)
 				}
@@ -194,8 +199,14 @@ func TestLatePeerRenameLeavesTheFileMadeAtItsNameSince(t *testing.T) {
 				if path := fh.FullPath(); path != "/dir/file" {
 					t.Errorf("the handle publishes at %q", path)
 				}
-				if holder, _ := wfs.inodeToPath.GetInode("/dir/file"); moved == "a file" && holder != inode {
+				if holder, _ := wfs.inodeToPath.GetInode("/dir/file"); moved != "a file open here" && holder != inode {
 					t.Errorf("the name leads to inode %d, want the new file's %d", holder, inode)
+				}
+				if holder, found := wfs.inodeToPath.GetInode("/dir/other"); found != (moved == reused) {
+					t.Errorf("the old name leads to inode %d: %v", holder, found)
+				}
+				if wfs.inodeToPath.OpenedByLostName(inode, 1) {
+					t.Error("the new file counts as one that lost its name")
 				}
 			})
 		}

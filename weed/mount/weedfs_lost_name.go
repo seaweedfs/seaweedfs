@@ -55,7 +55,7 @@ func (wfs *WFS) resolvedLostDir(header *fuse.InHeader, name string) bool {
 
 // losingName returns the inodes another client takes a name from with the
 // change invalidation tells of: of what it renames or removes, and of what had
-// the new name before.
+// the new name before, unless that came to it since.
 func (wfs *WFS) losingName(invalidation meta_cache.EntryInvalidation) (inodes []uint64) {
 	if wfs.ownEvent(invalidation) || invalidation.RenamedTo == "" && !invalidation.Deleted {
 		return nil
@@ -69,7 +69,7 @@ func (wfs *WFS) losingName(invalidation meta_cache.EntryInvalidation) (inodes []
 			inodes = append(inodes, inode)
 		}
 	}
-	if inode, found := wfs.inodeToPath.GetInode(invalidation.RenamedTo); found {
+	if inode, found := wfs.inodeToPath.GetInode(invalidation.RenamedTo); found && !wfs.holdsLaterFileAt(invalidation.RenamedTo, invalidation) {
 		inodes = append(inodes, inode)
 	}
 	return inodes
