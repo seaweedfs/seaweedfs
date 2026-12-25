@@ -169,6 +169,23 @@ func TestPutObjectRejectsInvalidHeadersBeforeReadingBody(t *testing.T) {
 	}
 }
 
+// A presigner hoists x-amz-write-offset-bytes into the query string.
+func TestPutObjectRejectsWriteOffsetInQuery(t *testing.T) {
+	for _, target := range []string{"/b/o?X-Amz-Write-Offset-Bytes=12", "/b/o?x-amz-write-offset-bytes="} {
+		t.Run(target, func(t *testing.T) {
+			s3a, filer, volume := newHeaderTestServer(t, "")
+			req, probe := newHeaderTestRequest(target, "o", "hello world", "Content-Language", "en")
+
+			s3a.PutObjectHandler(probe, req)
+
+			requireRejected(t, probe, volume, s3err.ErrNotImplemented)
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.Empty(t, filer.entries)
+		})
+	}
+}
+
 func TestPutObjectPartRejectsInvalidHeadersBeforeReadingBody(t *testing.T) {
 	for _, h := range invalidPutHeaders {
 		t.Run(h.name, func(t *testing.T) {

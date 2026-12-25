@@ -647,8 +647,8 @@ func withMultipartPart(r *http.Request, upload uploadFilerClient) *http.Request 
 // body and putToFiler before uploading any chunk. It returns the parsed tag set.
 func validatePutHeaders(r *http.Request) (map[string]string, s3err.ErrorCode) {
 	// Appending is not supported, and a plain write would replace the object
-	// with the appended bytes.
-	if len(r.Header.Values(s3_constants.AmzWriteOffsetBytes)) > 0 {
+	// with the appended bytes. Presigners hoist the offset into the query.
+	if len(r.Header.Values(s3_constants.AmzWriteOffsetBytes)) > 0 || hasQueryKey(parseRequestQuery(r), s3_constants.AmzWriteOffsetBytes) {
 		return nil, s3err.ErrNotImplemented
 	}
 	if sc := r.Header.Get(s3_constants.AmzStorageClass); sc != "" && !validateStorageClass(sc) {
@@ -1905,6 +1905,15 @@ func lookupHeaderOrQuery(r *http.Request, query url.Values, key string) string {
 // lookups on the same request should call this once and thread the result
 // into lookupHeaderOrQuery / detectRequestedChecksumAlgorithmQ to avoid
 // re-parsing the query on every lookup.
+func hasQueryKey(query url.Values, key string) bool {
+	for k := range query {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseRequestQuery(r *http.Request) url.Values {
 	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
 		return nil
