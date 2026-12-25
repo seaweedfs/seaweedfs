@@ -751,6 +751,38 @@ func TestLocalRenameOfANotedFileDoesNotCatchUpWithAnotherFile(t *testing.T) {
 	}
 }
 
+// A late rename left an open file noted by a name it is looked up by afresh,
+// and this mount renames it to a name a later rename noted another open file
+// by. The late reply tells nothing about the first file's end: it is not
+// deleted, and the other file keeps its note.
+func TestLocalRenameOfANotedFileToANameNotedSince(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
+	wfs.inodeToPath.MarkChildrenCached("/dir")
+	attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+	source := wfs.inodeToPath.Lookup("/dir/other", 1, false, false, 77, true)
+	moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: attributes}, 0, 0)
+	fh, later := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+	applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1500, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "other", Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: "file", Attributes: attributes}, NewParentPath: "/dir"}})
+	wfs.fhMap.RemoveFileHandle(fh.fh, later)
+	wfs.inodeToPath.Forget(later, 1, nil, nil)
+	wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 77, true)
+	another := wfs.inodeToPath.Lookup("/dir/two", 1, false, false, 88, true)
+	noted, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, another, &filer_pb.Entry{Name: "two", Attributes: &filer_pb.FuseAttributes{Inode: 88, Crtime: 1}}, 0, 0)
+	noted.followedRename = followedRename{to: "/dir/file.here", tsNs: 1600}
+	wfs.fhMap.SetRenamedTo("/dir/file.here", noted, 1600)
+
+	wfs.moveRenamedLocally("/dir/file", "/dir/file.here", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "file.here", Attributes: attributes}}, 0, "", nil, 1550)
+
+	if moved.isDeleted {
+		t.Errorf("the late renamed file is deleted")
+	}
+	if holder := wfs.fhMap.FindRenamedTo("/dir/file.here"); holder != noted {
+		t.Errorf("/dir/file.here notes %v, want the file a later rename brought there", holder)
+	}
+}
+
 // A late rename left an open file noted by a name a file made here since has,
 // and another one noted by its name here. This mount renames the second over
 // the first one's name after a peer moved the first one on, which it has not

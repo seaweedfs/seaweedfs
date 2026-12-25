@@ -1090,18 +1090,6 @@ func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamR
 // is the rename's log position.
 func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_pb.EventNotification, fileInode uint64, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock, tsNs int64) {
 	sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath, fileInode)
-	// A handle that has no other way to its file keeps its note at the new
-	// name: a peer may have moved that file on before this rename, and the
-	// event is still to come.
-	noteHeld := wfs.fhMap.FindRenamedTo(newPath)
-	if noteHeld != nil {
-		lock := wfs.fhLockTable.AcquireLock("renameNoteHeld", noteHeld.fh, util.SharedLock)
-		held := wfs.followedOnlyTo(noteHeld, newPath, tsNs)
-		wfs.fhLockTable.ReleaseLock(noteHeld.fh, lock)
-		if !held {
-			noteHeld = nil
-		}
-	}
 	if sourceInode != 0 {
 		fh, foundFh := wfs.fhMap.FindFileHandle(sourceInode)
 		if foundFh {
@@ -1121,13 +1109,14 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 			// subscriber never re-tracks this handle.
 			wfs.readAuth.TrackHandle(newPath, fh)
 			if wfs.fhMap.IsRenamedTo(fh) {
+				kept, _ := wfs.destinationNoteKept(newPath, fh, tsNs)
 				noteLock := wfs.fhLockTable.AcquireLock("renameNote", fh.fh, util.ExclusiveLock)
 				// A peer's later rename the subscriber applied since MovePath
 				// took the handle further.
 				if fh.followedRename.tsNs <= tsNs {
 					fh.followedRename = followedRename{to: newPath, tsNs: tsNs}
-					if noteHeld == nil {
-						wfs.noteRenamedTo(fh, newPath, tsNs)
+					if !kept {
+						wfs.fhMap.SetRenamedTo(newPath, fh, tsNs)
 					}
 				}
 				wfs.fhLockTable.ReleaseLock(fh.fh, noteLock)
@@ -1180,12 +1169,13 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 		if attributes := event.GetNewEntry().GetAttributes(); attributes != nil {
 			renamed.Inode, renamed.Crtime = attributes.Inode, attributes.Crtime
 		}
+		kept, later := wfs.destinationNoteKept(newPath, noted, tsNs)
 		lock := wfs.fhLockTable.AcquireLock("renameNoted", noted.fh, util.ExclusiveLock)
 		noted.entryLock.Lock()
 		followed := false
-		if wfs.followedOnlyTo(noted, oldPath, tsNs) && noted.holdsFileOf(renamed) {
+		if !later && wfs.followedOnlyTo(noted, oldPath, tsNs) && noted.holdsFileOf(renamed) {
 			wfs.followRename(noted, newPath, tsNs)
-			followed = noteHeld == nil && wfs.noteRenamedTo(noted, newPath, tsNs)
+			followed = !kept && wfs.fhMap.SetRenamedTo(newPath, noted, tsNs)
 		}
 		noted.entryLock.Unlock()
 		wfs.fhLockTable.ReleaseLock(noted.fh, lock)
@@ -1195,6 +1185,22 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 			wfs.catchUpNotedHandle(noted, newPath, tsNs, renamed.FileInode())
 		}
 	}
+}
+
+// destinationNoteKept reports whether another handle keeps its note at name
+// against the rename at tsNs that brings fh's file there: one that has no other
+// way to its file, as a peer may have moved that file on before this rename
+// and the event is still to come, or one a later rename brought there (later).
+// Neither tells that this rename's file is gone.
+func (wfs *WFS) destinationNoteKept(name util.FullPath, fh *FileHandle, tsNs int64) (kept, later bool) {
+	held := wfs.fhMap.FindRenamedTo(name)
+	if held == nil || held == fh {
+		return false, false
+	}
+	lock := wfs.fhLockTable.AcquireLock("renameNoteHeld", held.fh, util.SharedLock)
+	defer wfs.fhLockTable.ReleaseLock(held.fh, lock)
+	later = held.followedRename.to == name && held.followedRename.tsNs > tsNs
+	return later || wfs.followedOnlyTo(held, name, tsNs), later
 }
 
 // catchUpNotedHandle follows the renames the cache recorded from name after
