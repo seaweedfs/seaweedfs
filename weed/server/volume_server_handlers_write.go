@@ -264,6 +264,16 @@ func (vs *VolumeServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	if !prepared {
 		return
 	}
+	// Deleting the chunks takes a while: a replica published meanwhile gets
+	// the delete too, and one the JWT may not reach fails it after the rest.
+	var unreached error
+	if n.IsChunkedManifest() && !isReplicate && replicated {
+		if locations, err := topology.GetRemoteReplications(vs.store, vs.grpcDialOption, volumeId, vs.GetMaster); err == nil {
+			if unreached = topology.DeleteAuthorizationRefusal(security.GetJwt(r), locations); unreached == nil {
+				remoteLocations = locations
+			}
+		}
+	}
 
 	n.LastModified = uint64(time.Now().Unix())
 	if len(r.FormValue("ts")) > 0 {
@@ -274,6 +284,9 @@ func (vs *VolumeServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, err := topology.ReplicatedDelete(vs.store, volumeId, n, r, remoteLocations, false)
+	if err == nil {
+		err = unreached
+	}
 
 	writeDeleteResult(err, count, w, r)
 

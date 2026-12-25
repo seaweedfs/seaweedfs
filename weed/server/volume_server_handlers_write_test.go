@@ -38,6 +38,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 // heldSyncBackend parks the first .dat fsync until released: the window where
@@ -508,6 +509,74 @@ func TestDeleteHandlerRefusesAnInsecureForwardBeforeDeleting(t *testing.T) {
 		require.Zero(t, forwards.Load())
 		_, err = vs.store.ReadVolumeNeedle(vid, &needle.Needle{Id: fid.Key, Cookie: fid.Cookie}, nil, nil)
 		require.NoError(t, err)
+	}
+}
+
+// hookedLookupMaster runs hook after each lookup it answers.
+type hookedLookupMaster struct {
+	*replicaLookupMaster
+	hook func()
+}
+
+func (m hookedLookupMaster) LookupVolume(ctx context.Context, req *master_pb.LookupVolumeRequest) (*master_pb.LookupVolumeResponse, error) {
+	defer m.hook()
+	return m.replicaLookupMaster.LookupVolume(ctx, req)
+}
+
+// A replica published while a manifest's chunks are deleted gets the delete
+// too. One the delete's JWT may not reach without HTTPS fails the delete once
+// the copies found first have it.
+func TestDeleteHandlerAsksAReplicaPublishedDuringTheChunkDeletes(t *testing.T) {
+	for key, jwt := range []string{"", "token"} {
+		vid := needle.VolumeId(849300205 + key)
+		vs, _ := newReplicatedUploadServer(t, vid)
+		var deletes [2]atomic.Int32
+		replicas := make([]*master_pb.Location, len(deletes))
+		for i := range replicas {
+			replica := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				deletes[i].Add(1)
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			replicas[i] = &master_pb.Location{Url: strings.TrimPrefix(replica.URL, "http://")}
+		}
+		self := &master_pb.Location{Url: util.JoinHostPort(vs.store.Ip, vs.store.Port)}
+		master := &replicaLookupMaster{}
+		before, after := []*master_pb.Location{self, replicas[0]}, []*master_pb.Location{self, replicas[0], replicas[1]}
+		if jwt != "" {
+			// degraded to this copy, so at first there is no one to send the JWT to
+			master.minWritableCopies = 1
+			before, after = before[:1], []*master_pb.Location{self, replicas[1]}
+		}
+		master.setLocations(before...)
+		port := serveGrpc(t, func(s *grpc.Server) {
+			master_pb.RegisterSeaweedServer(s, hookedLookupMaster{master, func() { master.setLocations(after...) }})
+		})
+		vs.setCurrentMaster(pb.NewServerAddress("127.0.0.1", port-10000, port))
+
+		fid := needle.NewFileId(vid, 1, 0x1234)
+		n := &needle.Needle{Id: fid.Key, Cookie: fid.Cookie, Data: []byte(`{"size":5}`)}
+		n.SetIsChunkManifest()
+		n.Checksum = needle.NewCRC(n.Data)
+		_, err := vs.store.WriteVolumeNeedle(vid, n, true, false)
+		require.NoError(t, err)
+
+		r := httptest.NewRequest(http.MethodDelete, "/"+fid.String(), nil)
+		if jwt != "" {
+			r.AddCookie(&http.Cookie{Name: "AT", Value: jwt})
+		}
+		resp := httptest.NewRecorder()
+		vs.DeleteHandler(resp, r)
+		if jwt == "" {
+			require.Equal(t, http.StatusAccepted, resp.Code, resp.Body.String())
+			require.EqualValues(t, 1, deletes[0].Load())
+		} else {
+			require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+			require.Contains(t, resp.Body.String(), "without HTTPS")
+			require.Zero(t, deletes[0].Load())
+		}
+		require.EqualValues(t, 1-key, deletes[1].Load())
+		_, err = vs.store.ReadVolumeNeedle(vid, &needle.Needle{Id: fid.Key, Cookie: fid.Cookie}, nil, nil)
+		require.ErrorIs(t, err, storage.ErrorDeleted)
 	}
 }
 
