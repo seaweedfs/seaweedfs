@@ -171,11 +171,12 @@ spec:
               {{- if .Values.allInOne.idleTimeout }}
               -idleTimeout={{ .Values.allInOne.idleTimeout }} \
               {{- end }}
-              {{- if .Values.allInOne.dataCenter }}
-              -dataCenter={{ .Values.allInOne.dataCenter }} \
+              {{- /* weed server has one of each for its volume server and filer */}}
+              {{- with .Values.allInOne.dataCenter | default .Values.filer.dataCenter }}
+              -dataCenter={{ . }} \
               {{- end }}
-              {{- if .Values.allInOne.rack }}
-              -rack={{ .Values.allInOne.rack }} \
+              {{- with .Values.allInOne.rack | default .Values.filer.rack }}
+              -rack={{ . }} \
               {{- end }}
               {{- if .Values.allInOne.whiteList }}
               -whiteList={{ .Values.allInOne.whiteList }} \
@@ -243,12 +244,6 @@ spec:
               {{- end }}
               {{- if .Values.filer.filerGroup}}
               -filer.filerGroup={{ .Values.filer.filerGroup}} \
-              {{- end }}
-              {{- if .Values.filer.rack }}
-              -filer.rack={{ .Values.filer.rack }} \
-              {{- end }}
-              {{- if .Values.filer.dataCenter }}
-              -filer.dataCenter={{ .Values.filer.dataCenter }} \
               {{- end }}
               {{- if .Values.allInOne.s3.enabled }}
               -s3 \

@@ -385,6 +385,11 @@ func (w *SeaweedSftpFileWriter) upload(size int64, stats []fileStat) error {
 			mode = st.attrs.FileMode().Perm()
 		}
 	}
+	// and its owner, unless the client set one on the handle
+	if existing != nil {
+		owner := fileStat{flags: sftp.FileAttrFlags{UidGid: true}, attrs: &sftp.FileStat{UID: existing.GetAttributes().GetUid(), GID: existing.GetAttributes().GetGid()}}
+		stats = append([]fileStat{owner}, stats...)
+	}
 
 	if size > dataEnd {
 		stats = append(slices.Clip(stats), fileStat{flags: sftp.FileAttrFlags{Size: true}, attrs: &sftp.FileStat{Size: uint64(size)}})

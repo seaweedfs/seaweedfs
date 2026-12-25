@@ -227,12 +227,18 @@ func (e *EmbeddedIamApi) persistRenamedGroup(ctx context.Context, s3cfg *iam_pb.
 		err = e.credentialManager.UpdateGroup(ctx, group)
 	}
 	if err != nil {
-		if cleanupErr := e.removeGroup(ctx, newName, policyNames); cleanupErr != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if cleanupErr := e.removeGroup(cleanupCtx, newName, policyNames); cleanupErr != nil {
 			glog.Warningf("remove group %s after a failed rename: %v", newName, cleanupErr)
 		}
 		return err
 	}
-	return e.removeGroup(ctx, oldName, policyNames)
+	if err := e.removeGroup(ctx, oldName, policyNames); err != nil {
+		glog.Warningf("group %s is renamed to %s but is still stored under its old name; delete group %s to finish: %v", oldName, newName, oldName, err)
+		return err
+	}
+	return nil
 }
 
 // createEmptyGroup creates a group that has nothing yet, not even the inline policies that an
@@ -246,7 +252,9 @@ func (e *EmbeddedIamApi) createEmptyGroup(ctx context.Context, groupName string)
 		err = e.deleteGroupInlinePolicies(ctx, groupName, policyNames)
 	}
 	if err != nil {
-		if cleanupErr := e.credentialManager.DeleteGroup(ctx, groupName); cleanupErr != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if cleanupErr := e.credentialManager.DeleteGroup(cleanupCtx, groupName); cleanupErr != nil {
 			glog.Warningf("remove group %s after a failed creation: %v", groupName, cleanupErr)
 		}
 		return fmt.Errorf("clear the inline policies of an earlier group %s: %w", groupName, err)

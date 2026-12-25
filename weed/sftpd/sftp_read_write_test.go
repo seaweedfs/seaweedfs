@@ -258,6 +258,43 @@ func TestCloseKeepsTrailingHoleAsSize(t *testing.T) {
 	}
 }
 
+// An overwrite keeps the file's owner; a new file belongs to the uploader.
+func TestUploadKeepsOwnerOfReplacedFile(t *testing.T) {
+	for _, c := range []struct {
+		path     string
+		uid, gid uint32
+		chown    bool
+	}{
+		{path: "/b/rw.txt", uid: 2000, gid: 2001},
+		{path: "/b/rw.txt", uid: 3000, gid: 3001, chown: true},
+		{path: "/b/new.txt", uid: 1000, gid: 1000},
+	} {
+		rw := newRWTest(t, PermAll)
+		attrs := rw.fake.entries["/buckets/b/rw.txt"].Attributes
+		attrs.Uid, attrs.Gid = 2000, 2001
+		f, err := rw.client.OpenFile(c.path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+		if err != nil {
+			t.Fatalf("open %s: %v", c.path, err)
+		}
+		if _, err := f.Write([]byte("new")); err != nil {
+			t.Fatalf("write %s: %v", c.path, err)
+		}
+		if c.chown {
+			rw.fs.user.Username = "root"
+			if err := f.Chown(int(c.uid), int(c.gid)); err != nil {
+				t.Fatalf("chown %s: %v", c.path, err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close %s: %v", c.path, err)
+		}
+		got := rw.fake.lastUpdate.Entry.Attributes
+		if got.Uid != c.uid || got.Gid != c.gid {
+			t.Errorf("%s (chown %v): owner %d:%d, want %d:%d", c.path, c.chown, got.Uid, got.Gid, c.uid, c.gid)
+		}
+	}
+}
+
 // Without read permission a read-write open still writes, as a write-only
 // open would, but reads only what the handle itself wrote.
 func TestReadWriteOpenWithoutReadPermission(t *testing.T) {

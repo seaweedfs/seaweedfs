@@ -45,14 +45,20 @@ locals {
 
   # ---- master peers (sorted by key for determinism) ----
   master_keys = sort(keys(var.master.nodes))
+  # An address is host:port, or host:port.grpcPort when the gRPC port is set;
+  # without it, or with 0, weed takes port+10000 on both ends.
+  master_grpc_ports = { for k in local.master_keys : k => coalesce(var.master.nodes[k].grpc_port, var.master.grpc_port, 0) }
   master_peer_list = [for k in local.master_keys :
-    format("%s:%d", var.master.nodes[k].address, coalesce(var.master.nodes[k].port, var.master.port))
+    format("%s:%d%s", var.master.nodes[k].address, coalesce(var.master.nodes[k].port, var.master.port), local.master_grpc_ports[k] > 0 ? ".${local.master_grpc_ports[k]}" : "")
   ]
   master_peers = join(",", local.master_peer_list)
 
   # ---- first filer (default s3 target + cluster env) ----
-  filer_keys  = sort(keys(var.filer.nodes))
-  first_filer = length(local.filer_keys) > 0 ? format("%s:%d", var.filer.nodes[local.filer_keys[0]].address, coalesce(var.filer.nodes[local.filer_keys[0]].port, var.filer.port)) : ""
+  filer_keys = sort(keys(var.filer.nodes))
+  filer_addresses = [for k in local.filer_keys :
+    format("%s:%d%s", var.filer.nodes[k].address, coalesce(var.filer.nodes[k].port, var.filer.port), coalesce(var.filer.nodes[k].grpc_port, 0) > 0 ? ".${var.filer.nodes[k].grpc_port}" : "")
+  ]
+  first_filer = length(local.filer_keys) > 0 ? local.filer_addresses[0] : ""
 
   # ---- cluster discovery env (WEED_CLUSTER_*) ----
   cluster_env = merge(
@@ -247,6 +253,7 @@ locals {
           format("-filer=%s", local.s3_target),
           format("-config=%s", var.s3.config_path),
         ],
+        var.s3.nodes[k].grpc_port != null ? [format("-port.grpc=%d", var.s3.nodes[k].grpc_port)] : [],
         var.s3.https_port > 0 ? [format("-port.https=%d", var.s3.https_port)] : [],
         var.s3.iceberg_port != null ? [format("-port.iceberg=%d", var.s3.iceberg_port)] : [],
         var.s3.domain_name != "" ? [format("-domainName=%s", var.s3.domain_name)] : [],
