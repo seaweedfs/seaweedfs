@@ -1,6 +1,7 @@
 package sub
 
 import (
+	"encoding/base64"
 	"fmt"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -95,10 +96,16 @@ func (k *AwsSqsInput) ReceiveMessage() (key string, message *filer_pb.EventNotif
 	// process the message
 	// fmt.Printf("messages: %+v\n", result.Messages[0])
 	keyValue := result.Messages[0].MessageAttributes["key"]
+	if keyValue == nil || keyValue.StringValue == nil {
+		err = fmt.Errorf("message %s from sqs %s has no key attribute", aws.StringValue(result.Messages[0].MessageId), k.queueUrl)
+		return
+	}
 	key = *keyValue.StringValue
-	text := *result.Messages[0].Body
 	message = &filer_pb.EventNotification{}
-	err = proto.Unmarshal([]byte(text), message)
+	data, err := base64.StdEncoding.DecodeString(*result.Messages[0].Body)
+	if err == nil {
+		err = proto.Unmarshal(data, message)
+	}
 	if err != nil {
 		err = fmt.Errorf("unmarshal message from sqs %s: %w", k.queueUrl, err)
 		return
