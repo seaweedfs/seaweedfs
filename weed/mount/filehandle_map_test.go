@@ -49,8 +49,8 @@ func TestFindRenamedTo(t *testing.T) {
 	for _, draining := range []bool{false, true} {
 		fhMap := NewFileHandleToInode()
 		fh, _, _, _ := fhMap.AcquireFileHandle(wfs, 7, nil, 0, 0)
-		fhMap.SetRenamedTo("/a", fh, 1)
-		fhMap.SetRenamedTo("/b", fh, 2)
+		fhMap.SetRenamedTo("/a", fh, 1, nil)
+		fhMap.SetRenamedTo("/b", fh, 2, nil)
 		if a, b := fhMap.FindRenamedTo("/a"), fhMap.FindRenamedTo("/b"); a != nil || b != fh {
 			t.Errorf("renamed to /a, then to /b: %v and %v", a, b)
 		}
@@ -63,7 +63,7 @@ func TestFindRenamedTo(t *testing.T) {
 		if found := fhMap.FindRenamedTo("/b"); found != nil {
 			t.Errorf("removed, draining %v: %v", draining, found)
 		}
-		fhMap.SetRenamedTo("/c", fh, 3)
+		fhMap.SetRenamedTo("/c", fh, 3, nil)
 		if found := fhMap.FindRenamedTo("/c"); found != nil {
 			t.Errorf("renamed after its end: %v", found)
 		}
@@ -72,10 +72,10 @@ func TestFindRenamedTo(t *testing.T) {
 	fhMap := NewFileHandleToInode()
 	first, _, _, _ := fhMap.AcquireFileHandle(wfs, 7, nil, 0, 0)
 	second, _, _, _ := fhMap.AcquireFileHandle(wfs, 8, nil, 0, 0)
-	if !fhMap.SetRenamedTo("/a", first, 2) || fhMap.SetRenamedTo("/a", second, 1) || fhMap.FindRenamedTo("/a") != first {
+	if !fhMap.SetRenamedTo("/a", first, 2, nil) || fhMap.SetRenamedTo("/a", second, 1, nil) || fhMap.FindRenamedTo("/a") != first {
 		t.Errorf("an earlier rename took the name: %p, want %p", fhMap.FindRenamedTo("/a"), first)
 	}
-	if !fhMap.SetRenamedTo("/a", second, 3) || fhMap.FindRenamedTo("/a") != second {
+	if !fhMap.SetRenamedTo("/a", second, 3, nil) || fhMap.FindRenamedTo("/a") != second {
 		t.Errorf("a later rename did not take the name: %p, want %p", fhMap.FindRenamedTo("/a"), second)
 	}
 }

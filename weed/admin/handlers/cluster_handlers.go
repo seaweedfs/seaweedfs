@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -247,6 +248,9 @@ func (h *ClusterHandlers) ShowClusterEcShards(w http.ResponseWriter, r *http.Req
 	query := r.URL.Query()
 	page, _ := strconv.Atoi(defaultQuery(query.Get("page"), "1"))
 	pageSize, _ := strconv.Atoi(defaultQuery(query.Get("page_size"), "100"))
+	if pageSize > 1000 {
+		pageSize = 100
+	}
 	sortBy := defaultQuery(query.Get("sort_by"), "volume_id")
 	sortOrder := defaultQuery(query.Get("sort_order"), "asc")
 	collection := defaultQuery(query.Get("collection"), "")
@@ -483,7 +487,7 @@ func (h *ClusterHandlers) VacuumVolume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	volumeID, err := strconv.Atoi(volumeIDStr)
+	volumeID, err := strconv.ParseUint(volumeIDStr, 10, 32)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid volume ID")
 		return
@@ -495,7 +499,11 @@ func (h *ClusterHandlers) VacuumVolume(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Perform vacuum operation
-	err = h.adminServer.VacuumVolume(volumeID, server)
+	err = h.adminServer.VacuumVolume(uint32(volumeID), server)
+	if errors.Is(err, dash.ErrVolumeNotFound) {
+		writeJSONError(w, http.StatusNotFound, "Failed to vacuum volume: "+err.Error())
+		return
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "Failed to vacuum volume: "+err.Error())
 		return

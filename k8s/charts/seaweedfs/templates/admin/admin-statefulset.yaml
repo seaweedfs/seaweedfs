@@ -95,10 +95,7 @@ spec:
           image: {{ template "seaweedfs.admin.image" . }}
           imagePullPolicy: {{ default "IfNotPresent" .Values.global.seaweedfs.imagePullPolicy }}
           {{- $adminAuthEnabled := or .Values.admin.secret.existingSecret .Values.admin.secret.adminPassword }}
-          {{- $urlPrefix := .Values.admin.urlPrefix }}
-          {{- if and (not $urlPrefix) .Values.admin.ingress.enabled (ne .Values.admin.ingress.path "/") }}
-          {{- $urlPrefix = trimSuffix "/" .Values.admin.ingress.path }}
-          {{- end }}
+          {{- $urlPrefix := include "seaweedfs.admin.urlPrefix" . }}
           {{- if and .Values.admin.secret.existingSecret (not .Values.admin.secret.userKey) -}}
           {{-   fail "admin.secret.userKey must be set when admin.secret.existingSecret is provided" -}}
           {{- end -}}

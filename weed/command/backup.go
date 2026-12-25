@@ -228,6 +228,7 @@ func runBackup(cmd *Command, args []string) bool {
 	lookup, err := operation.LookupVolumeId(func(_ context.Context) pb.ServerAddress { return pb.ServerAddress(masterServer) }, grpcDialOption, vid.String())
 	if err != nil {
 		fmt.Printf("Error looking up volume %d: %v\n", vid, err)
+		SetCommandExitStatus(1)
 		return true
 	}
 	if len(lookup.Locations) == 0 {
@@ -247,6 +248,7 @@ func runBackup(cmd *Command, args []string) bool {
 			lastErr = err
 			// Check if this is a fatal user-input error
 			if isFatal {
+				SetCommandExitStatus(1)
 				return true
 			}
 			continue
@@ -259,6 +261,7 @@ func runBackup(cmd *Command, args []string) bool {
 
 	// All locations failed
 	fmt.Printf("Failed to backup volume %d after trying all %d locations. Last error: %v\n", vid, len(lookup.Locations), lastErr)
+	SetCommandExitStatus(1)
 
 	return true
 }

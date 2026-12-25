@@ -23,7 +23,6 @@ import (
 // pkg/sftp advertises hardlink and statvfs by default, which weed does not
 // implement. The list is package-level state in pkg/sftp; weed's SFTP server is
 // its only user in this binary, so set it once before any session starts.
-// posix-rename is served as a plain rename.
 func init() {
 	if err := sftp.SetSFTPExtensions("posix-rename@openssh.com"); err != nil {
 		glog.Errorf("sftp: set advertised extensions: %v", err)

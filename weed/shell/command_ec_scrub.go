@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/ec"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 )
 
@@ -52,11 +53,6 @@ func (c *commandEcVolumeScrub) Do(args []string, commandEnv *CommandEnv, writer 
 		return
 	}
 
-	volumeServerAddrs, err := collectVolumeServerAddresses(commandEnv, *nodesStr)
-	if err != nil {
-		return err
-	}
-
 	volumeIDs := []uint32{}
 	if *volumeIDsStr != "" {
 		for _, vids := range strings.Split(*volumeIDsStr, ",") {
@@ -69,6 +65,10 @@ func (c *commandEcVolumeScrub) Do(args []string, commandEnv *CommandEnv, writer 
 			} else {
 				return fmt.Errorf("invalid volume ID %q", vids)
 			}
+		}
+		// no ids at all would scrub every volume
+		if len(volumeIDs) == 0 {
+			return fmt.Errorf("no volume ID in -volumeId %q", *volumeIDsStr)
 		}
 	}
 
@@ -87,11 +87,20 @@ func (c *commandEcVolumeScrub) Do(args []string, commandEnv *CommandEnv, writer 
 	default:
 		return fmt.Errorf("unsupported scrubbing mode %q", *mode)
 	}
+	volumeServerAddrs, idsByServer, err := collectScrubTargets(commandEnv, *nodesStr, volumeIDs, func(disk *master_pb.DiskInfo) (vids []uint32) {
+		for _, shards := range disk.EcShardInfos {
+			vids = append(vids, shards.Id)
+		}
+		return
+	})
+	if err != nil {
+		return err
+	}
 	fmt.Fprintf(writer, "using %s mode\n", scrubMode.String())
 	if *forceDeletedNeedlesCheck &&
 		scrubMode != volume_server_pb.VolumeScrubMode_FULL && scrubMode != volume_server_pb.VolumeScrubMode_READS {
 		return fmt.Errorf("deleted needle checks are only supported for FULL and READS scrubs")
 	}
 
-	return ec.ScrubEcVolumes(commandEnv.ecEnv(), writer, volumeServerAddrs, volumeIDs, scrubMode, *forceDeletedNeedlesCheck, *maxParallelization, *showDetails)
+	return ec.ScrubEcVolumes(commandEnv.ecEnv(), writer, volumeServerAddrs, idsByServer, scrubMode, *forceDeletedNeedlesCheck, *maxParallelization, *showDetails)
 }

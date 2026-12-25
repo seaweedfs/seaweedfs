@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
 )
@@ -263,6 +264,8 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 		})
 	}
 
+	t.Run("list without chunks", func(t *testing.T) { TestListingLeavesOutChunks(t, store, "/chunks") })
+
 	t.Run("delete folder children", func(t *testing.T) {
 		require.NoError(t, store.DeleteFolderChildren(ctx, "/buckets/bkt1/order"))
 		require.Empty(t, list(t, "/buckets/bkt1/order", "", false, 100, ""))
@@ -281,6 +284,44 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 			_, err := store.FindEntry(ctx, "/buckets/bkt1/top.txt")
 			require.NoError(t, err)
 			bucketAware.OnBucketDeletion("bkt2")
+		})
+	}
+}
+
+// TestListingLeavesOutChunks checks that a listing hands over the chunks of a
+// file unless it asked for the size they give, or for an ETag the file stores,
+// in their place. A lookup under the context of such a listing reads them all
+// the same: the filer reads an expired entry again that way to delete it. dir
+// has to be empty.
+func TestListingLeavesOutChunks(t *testing.T, store filer.FilerStore, dir util.FullPath) {
+	ctx := context.Background()
+	chunks := []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 5}, {FileId: "3,02637037d6", Offset: 5, Size: 4}}
+	require.NoError(t, store.InsertEntry(ctx, &filer.Entry{FullPath: dir.Child("file"), Attr: filer.Attr{Mode: 0644}, Chunks: chunks}))
+	require.NoError(t, store.InsertEntry(ctx, &filer.Entry{FullPath: dir.Child("object"), Attr: filer.Attr{Mode: 0644}, Chunks: chunks,
+		Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("e2fc714c4727ee9395f324cd2e7f331f-2")}}))
+	for _, tc := range []struct {
+		name    string
+		listCtx context.Context
+		chunks  map[string]int
+	}{
+		{"whole entries", ctx, map[string]int{"file": 2, "object": 2}},
+		{"no chunks", filer_pb.WithChunksOmitted(ctx), map[string]int{"file": 0, "object": 0}},
+		{"chunks as ETag", filer_pb.WithChunksAsEtag(ctx), map[string]int{"file": 2, "object": 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listed := map[string]int{}
+			_, err := store.ListDirectoryEntries(tc.listCtx, dir, "", false, 10, func(e *filer.Entry) (bool, error) {
+				require.Equal(t, uint64(9), e.FileSize, e.Name())
+				listed[e.Name()] = len(e.GetChunks())
+				return true, nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.chunks, listed)
+			for name := range listed {
+				e, err := store.FindEntry(tc.listCtx, dir.Child(name))
+				require.NoError(t, err)
+				require.Len(t, e.GetChunks(), 2, "lookup of %s", name)
+			}
 		})
 	}
 }
