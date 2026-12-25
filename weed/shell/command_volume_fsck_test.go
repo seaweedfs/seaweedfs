@@ -812,17 +812,19 @@ func TestVolumeFsckChecksAnEcVolumeOnceWithEveryDeleteJournal(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
+		ecj        []byte
 		journalErr error
-		want       string
+		wantErr    string
 	}{
-		{"every holder read", nil, "entries:2\torphan:1\t"},
-		{"a holder cannot be read", errors.New("disk failed"), "EC volume 7 is not checked"},
+		{"every holder read", deletedNeedle2, nil, ""},
+		{"a holder cannot be read", deletedNeedle2, errors.New("disk failed"), "disk failed"},
+		{"a torn journal", append(deletedNeedle2[:len(deletedNeedle2):len(deletedNeedle2)], 0), nil, "not a whole number of needle ids"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var nodes []*master_pb.DataNodeInfo
 			for _, volumeServer := range []*fsckEcTestVolumeServer{
 				{ecx: ecx},
-				{ecx: ecx, ecj: deletedNeedle2, journalErr: tc.journalErr},
+				{ecx: ecx, ecj: tc.ecj, journalErr: tc.journalErr},
 			} {
 				node := startConfigureReplicationTestVolumeServer(t, volumeServer)
 				node.DiskInfos[""].EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{Id: 7}}
@@ -841,15 +843,43 @@ func TestVolumeFsckChecksAnEcVolumeOnceWithEveryDeleteJournal(t *testing.T) {
 			var output bytes.Buffer
 			err := (&commandVolumeFsck{}).Do(nil, env, &output)
 
-			if (err != nil) != (tc.journalErr != nil) {
-				t.Errorf("error = %v", err)
+			got := output.String()
+			if tc.wantErr == "" {
+				if err != nil || !strings.Contains(got, "entries:2\torphan:1\t") || strings.Count(got, "volume:7\t") != 1 {
+					t.Errorf("error %v, output %q, want volume 7 once with one orphan", err, got)
+				}
+				return
 			}
-			if got := output.String(); !strings.Contains(got, tc.want) || strings.Count(got, "volume:7\t") > 1 {
-				t.Errorf("output %q, want %q and volume 7 at most once", got, tc.want)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error %v, want %q", err, tc.wantErr)
 			}
-			if tc.journalErr != nil && strings.Contains(output.String(), "volume:7\t") {
-				t.Errorf("an unchecked volume was reported: %q", output.String())
+			if strings.Contains(got, "orphan") {
+				t.Errorf("reported orphans without every journal: %q", got)
 			}
 		})
+	}
+}
+
+// The disks of a server are listed in no fixed order.
+func TestVolumeFsckKeepsTheEcEntryBesideANormalVolume(t *testing.T) {
+	node := &master_pb.DataNodeInfo{Id: "127.0.0.1:1", DiskInfos: map[string]*master_pb.DiskInfo{
+		"":    {EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: 7}}},
+		"ssd": {VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 7}}},
+	}}
+	_, topology := configureReplicationTestEnv(node)
+	master := startFakeDiscoveryMaster(t, &fsckIndexMaster{topology: topology})
+	env, cancel := discoveryEnv(master, 3*time.Second)
+	defer cancel()
+
+	verbose := false
+	c := &commandVolumeFsck{env: env, verbose: &verbose}
+	for range 100 {
+		volumes, err := c.collectVolumeIds()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !volumes[node.Id][7].isEcVolume {
+			t.Fatal("the normal volume replaced the EC entry")
+		}
 	}
 }

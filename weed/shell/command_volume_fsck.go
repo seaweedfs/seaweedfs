@@ -98,8 +98,8 @@ func (c *commandVolumeFsck) Help() string {
 	3. find out the set B subtract A
 
 	An erasure coded volume is checked once, against its index less the needles
-	that any of its shard holders has journaled as deleted. It is not checked,
-	and the command fails, when one of them cannot be read.
+	that any of its shard holders has journaled as deleted. The command fails
+	when one of them cannot be read.
 
 	-cutoffTimeAgo is used to only check chunks older than the cutoff time.
 	This is important because:
@@ -249,8 +249,6 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	}
 	// collect each volume file ids
 	eg, _ := errgroup.WithContext(context.Background())
-	var uncheckedLock sync.Mutex
-	var unchecked []uint32
 	for _dataNodeId, _volumeIdToVInfo := range dataNodeVolumeIdToVInfo {
 		dataNodeId, volumeIdToVInfo := _dataNodeId, _volumeIdToVInfo
 		eg.Go(func() error {
@@ -270,14 +268,6 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 					continue
 				}
 				if err := c.collectOneVolumeFileIds(dataNodeId, volumeId, vinfo); err != nil {
-					if vinfo.isEcVolume {
-						fmt.Fprintf(c.writer, "EC volume %d is not checked: %v\n", volumeId, err)
-						delete(volumeIdToVInfo, volumeId)
-						uncheckedLock.Lock()
-						unchecked = append(unchecked, volumeId)
-						uncheckedLock.Unlock()
-						continue
-					}
 					return fmt.Errorf("failed to collect file ids from volume %d on %s: %v", volumeId, vinfo.server, err)
 				}
 			}
@@ -291,14 +281,6 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	if err != nil {
 		fmt.Fprintf(c.writer, "got error: %v", err)
 		return err
-	}
-	if len(unchecked) > 0 {
-		slices.Sort(unchecked)
-		defer func() {
-			if err == nil {
-				err = fmt.Errorf("EC volume(s) %v were not checked", unchecked)
-			}
-		}()
 	}
 
 	if *c.findMissingChunksInFiler {
@@ -730,7 +712,10 @@ func (c *commandVolumeFsck) collectOneVolumeFileIds(dataNodeId string, volumeId 
 		if err != nil {
 			return fmt.Errorf("delete journal on %s: %w", holder, err)
 		}
-		for ; len(journal) >= types.NeedleIdSize; journal = journal[types.NeedleIdSize:] {
+		if len(journal)%types.NeedleIdSize != 0 {
+			return fmt.Errorf("delete journal on %s: %d bytes is not a whole number of needle ids", holder, len(journal))
+		}
+		for ; len(journal) > 0; journal = journal[types.NeedleIdSize:] {
 			content = append(content, needle_map.ToBytes(types.BytesToNeedleId(journal[:types.NeedleIdSize]), types.Offset{}, types.TombstoneFileSize)...)
 		}
 	}
@@ -1229,6 +1214,12 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 				volumeIdToServer[dataNodeId] = make(map[uint32]VInfo)
 			}
 			for _, vi := range diskInfo.VolumeInfos {
+				// An EC entry stays, whichever disk is listed first: the
+				// normal volume's index lacks the needles of the shards.
+				if volumeIdToServer[dataNodeId][vi.Id].isEcVolume {
+					volumeCount += 1
+					continue
+				}
 				volumeIdToServer[dataNodeId][vi.Id] = VInfo{
 					server:     pb.NewServerAddressFromDataNode(t),
 					collection: vi.Collection,
@@ -1260,10 +1251,9 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 		}
 	})
 	for volumeId, dataNodeId := range ecNodes {
-		if vinfo := volumeIdToServer[dataNodeId][volumeId]; vinfo.isEcVolume {
-			vinfo.ecHolders = ecHolders[volumeId]
-			volumeIdToServer[dataNodeId][volumeId] = vinfo
-		}
+		vinfo := volumeIdToServer[dataNodeId][volumeId]
+		vinfo.ecHolders = ecHolders[volumeId]
+		volumeIdToServer[dataNodeId][volumeId] = vinfo
 	}
 	return
 }
