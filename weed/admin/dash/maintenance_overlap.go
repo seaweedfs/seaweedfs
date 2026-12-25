@@ -69,12 +69,11 @@ func maintenanceOverlaps(state maintenanceRunnerState) []MaintenanceOverlap {
 func scriptAppliedCommands(script string) map[string]bool {
 	applied := make(map[string]bool)
 	for _, line := range strings.Split(strings.ReplaceAll(script, "\r\n", "\n"), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
 			continue
 		}
 		for _, chunk := range shell.SplitCommands(line) {
-			name, args, ok := shell.SplitScriptCommand(strings.TrimSpace(chunk))
+			name, args, ok := shell.SplitScriptCommand(chunk)
 			if ok && shell.CommandArgsApply(name, args) {
 				applied[name] = true
 			}
