@@ -366,7 +366,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 			}, nil
 		}
 		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, current) {
-			glog.V(3).InfofCtx(ctx, "CreateEntry %s: precondition failed: %v", fullpath, req.Condition)
+			glog.V(3).InfofCtx(ctx, "CreateEntry %s: precondition failed", fullpath)
 			return &filer_pb.CreateEntryResponse{
 				Error:     "precondition failed",
 				ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED,
@@ -1795,7 +1795,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 			return nil
 		}
 		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, entry) {
-			glog.V(3).InfofCtx(ctx, "UpdateEntry %s: precondition failed: %v", fullpath, req.Condition)
+			glog.V(3).InfofCtx(ctx, "UpdateEntry %s: precondition failed", fullpath)
 			refusal = status.Errorf(codes.FailedPrecondition, "precondition failed: %s", fullpath)
 			return nil
 		}
