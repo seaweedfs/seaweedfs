@@ -509,38 +509,43 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 		{name: "one of its number removed elsewhere", tsNs: 1550, from: "third", number: 77, path: "/dir/file"},
 		{name: "has another name here", tsNs: 1550, from: "file", to: "file.old", number: 77, named: "/dir/third", path: "/dir/third"},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			wfs := newInvalidateTestWFS(t)
-			source := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), 1, false, false, 77, true)
-			moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}}, 0, 0)
-			fh, _ := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
-			rename := func(tsNs int64, from, to string, number uint64) {
-				attributes := &filer_pb.FuseAttributes{Inode: number, Crtime: 1}
-				event := &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}}
-				if to != "" {
-					event.NewEntry, event.NewParentPath = &filer_pb.Entry{Name: to, Attributes: attributes}, "/dir"
+		for _, renumbered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, renumbered %v", c.name, renumbered), func(t *testing.T) {
+				wfs := newInvalidateTestWFS(t)
+				if renumbered { // another file has its number here
+					wfs.inodeToPath.Lookup(util.FullPath("/dir/first"), 1, false, false, 77, true)
 				}
-				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: event})
-			}
+				source := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), 1, false, false, 77, true)
+				moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}}, 0, 0)
+				fh, _ := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+				rename := func(tsNs int64, from, to string, number uint64) {
+					attributes := &filer_pb.FuseAttributes{Inode: number, Crtime: 1}
+					event := &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}}
+					if to != "" {
+						event.NewEntry, event.NewParentPath = &filer_pb.Entry{Name: to, Attributes: attributes}, "/dir"
+					}
+					applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: event})
+				}
 
-			rename(1500, "other", "file", 77)
-			if c.named != "" {
-				wfs.inodeToPath.AddPath(source, c.named)
-			}
-			if c.taken {
-				openUnpublishedCreate(t, wfs, c.path, nil)
-			}
-			rename(c.tsNs, c.from, c.to, c.number)
+				rename(1500, "other", "file", 77)
+				if c.named != "" {
+					wfs.inodeToPath.AddPath(source, c.named)
+				}
+				if c.taken {
+					openUnpublishedCreate(t, wfs, c.path, nil)
+				}
+				rename(c.tsNs, c.from, c.to, c.number)
 
-			if path := moved.FullPath(); path != c.path || moved.isDeleted != c.deleted {
-				t.Errorf("the renamed file publishes at %q, deleted %v; want %q, %v", path, moved.isDeleted, c.path, c.deleted)
-			}
-			if holder, _ := wfs.inodeToPath.GetInode("/dir/file.old"); (holder == source) != (c.name == "moved") {
-				t.Errorf("file.old leads to inode %d, the renamed file's is %d", holder, source)
-			}
-			if path := fh.FullPath(); path != "/dir/file" || fh.isDeleted {
-				t.Errorf("the new file publishes at %q, deleted %v", path, fh.isDeleted)
-			}
-		})
+				if path := moved.FullPath(); path != c.path || moved.isDeleted != c.deleted {
+					t.Errorf("the renamed file publishes at %q, deleted %v; want %q, %v", path, moved.isDeleted, c.path, c.deleted)
+				}
+				if holder, _ := wfs.inodeToPath.GetInode("/dir/file.old"); (holder == source) != (c.name == "moved") {
+					t.Errorf("file.old leads to inode %d, the renamed file's is %d", holder, source)
+				}
+				if path := fh.FullPath(); path != "/dir/file" || fh.isDeleted {
+					t.Errorf("the new file publishes at %q, deleted %v", path, fh.isDeleted)
+				}
+			})
+		}
 	}
 }

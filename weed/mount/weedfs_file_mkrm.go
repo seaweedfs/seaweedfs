@@ -944,10 +944,16 @@ func (wfs *WFS) holdsLaterFileAt(path util.FullPath, rename meta_cache.EntryInva
 // old name since, keeps it.
 func (wfs *WFS) dropVacatedName(rename meta_cache.EntryInvalidation, fileInode uint64) bool {
 	inode, found := wfs.inodeToPath.GetInode(rename.Path)
-	if !found || (fileInode != 0 && inode != fileInode) {
+	if !found {
 		return false
 	}
-	if fh, open := wfs.fhMap.FindFileHandle(inode); open && !fh.holdsFileOf(rename) {
+	// An open file is told by its entry: its inode here is not its number if
+	// another file had that one when it was looked up.
+	if fh, open := wfs.fhMap.FindFileHandle(inode); open {
+		if !fh.holdsFileOf(rename) {
+			return false
+		}
+	} else if fileInode != 0 && inode != fileInode {
 		return false
 	}
 	if !wfs.inodeToPath.RemovePathOf(inode, rename.Path) {

@@ -40,6 +40,20 @@ func (i *FileHandleToInode) FindFileHandle(inode uint64) (fh *FileHandle, found 
 	return
 }
 
+// FindStored returns the open handle on the file stored with the inode number
+// and creation time, or nil. It goes through all of them, for a file that has
+// another inode here.
+func (i *FileHandleToInode) FindStored(inode uint64, crtime int64) *FileHandle {
+	i.RLock()
+	defer i.RUnlock()
+	for _, fh := range i.inode2fh {
+		if stored := fh.baseEntry.Load().GetAttributes(); stored.GetInode() == inode && stored.GetCrtime() == crtime {
+			return fh
+		}
+	}
+	return nil
+}
+
 // FindHardLink returns the open handles on the file hardLinkId names,
 // whichever of its names they are open by: the one on inode first, if that is
 // such a handle.
