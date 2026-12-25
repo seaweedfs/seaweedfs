@@ -114,7 +114,8 @@ func copySourceVersionHeader(versionId string) func(h http.Header) {
 
 // requestedEncryptionHeaders are the response headers for the encryption that
 // the copy request, with the bucket default filled in, asks of the destination.
-func requestedEncryptionHeaders(r *http.Request) http.Header {
+// keptKey is the source's key when the copy keeps it, nil when it encrypts again.
+func requestedEncryptionHeaders(r *http.Request, keptKey *SSEKMSKey) http.Header {
 	encryption := http.Header{}
 	for _, name := range []string{
 		s3_constants.AmzServerSideEncryption,
@@ -125,11 +126,13 @@ func requestedEncryptionHeaders(r *http.Request) http.Header {
 			encryption.Set(name, value)
 		}
 	}
-	// The key the copy asks KMS for. Whether the object has a bucket key is only
-	// known once it is stored: re-encrypting takes a data key of its own even
-	// when the request asks for one, a direct copy keeps the source's.
+	// The key the copy asks KMS for. Encrypting again takes a data key of its own
+	// even when the request asks for a bucket key.
 	if IsSSEKMSRequest(r) {
 		encryption.Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, sseKMSKeyIDOrDefault(r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)))
+		if keptKey != nil && keptKey.BucketKeyEnabled {
+			encryption.Set(s3_constants.AmzServerSideEncryptionBucketKeyEnabled, "true")
+		}
 	}
 	return encryption
 }

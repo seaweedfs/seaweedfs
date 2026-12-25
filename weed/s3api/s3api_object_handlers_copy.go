@@ -613,7 +613,11 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// and keeps the connection alive. x-amz-version-id is minted only when the
 	// copy is finalized, so a versioning destination keeps the single answer
 	// sent at the end rather than lose that header.
-	keepAlive := startCopyKeepAlive(w, r, dstVersioningState != s3_constants.VersioningEnabled, copySourceVersionHeader(copySourceVersionId), requestedEncryptionHeaders(r))
+	var keptKey *SSEKMSKey
+	if len(entry.GetChunks()) > 0 && s3a.isDirectCopy(entry, r, srcBucket, srcObject, dstBucket, dstObject) {
+		keptKey = deserializeEntrySSEKMSKey(entry.Extended)
+	}
+	keepAlive := startCopyKeepAlive(w, r, dstVersioningState != s3_constants.VersioningEnabled, copySourceVersionHeader(copySourceVersionId), requestedEncryptionHeaders(r, keptKey))
 	defer keepAlive.halt()
 
 	// Cache remote-only sources before copying; otherwise the copy path below
@@ -638,13 +642,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	var sourceMd5 []byte
 	if entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
 		sourceMd5 = append([]byte(nil), entry.Attributes.Md5...)
-		srcPath := fmt.Sprintf("%s/%s", s3a.bucketDir(srcBucket), srcObject)
-		dstPath := fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), dstObject)
-		state := DetectEncryptionStateWithEntry(entry, r, srcPath, dstPath)
-		s3a.applyCopyBucketDefaultEncryption(state, dstBucket)
-		if strategy, err := DetermineUnifiedCopyStrategy(state, entry.Extended, r); err == nil && strategy == CopyStrategyDirect {
-			canReuseSourceMd5 = true
-		}
+		canReuseSourceMd5 = s3a.isDirectCopy(entry, r, srcBucket, srcObject, dstBucket, dstObject)
 	}
 
 	// Create new entry for destination
