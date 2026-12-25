@@ -27,6 +27,12 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 	// Set common TUS response headers
 	w.Header().Set("Tus-Resumable", TusVersion)
 
+	// For clients that cannot send PATCH or DELETE, such as Java's
+	// HttpURLConnection; the protocol has it replace the actual method.
+	if method := r.Header.Get("X-HTTP-Method-Override"); method != "" {
+		r.Method = method
+	}
+
 	if origin := r.Header.Get("Origin"); origin != "" {
 		allowOrigin, allowed := fs.corsAllowOrigin(origin)
 		if !allowed {
@@ -289,15 +295,9 @@ func (fs *FilerServer) tusCreateHandler(w http.ResponseWriter, r *http.Request, 
 	uploadLocation := fs.tusUploadLocation(uploadID)
 
 	// Handle creation-with-upload extension
-	// TUS requires Content-Length for uploads; reject chunked encoding
 	var bytesWritten int64
 	if r.Header.Get("Content-Type") == "application/offset+octet-stream" {
-		if r.ContentLength < 0 {
-			fs.deleteTusSession(ctx, uploadID)
-			http.Error(w, "Content-Length header required for creation-with-upload", http.StatusBadRequest)
-			return
-		}
-		if r.ContentLength > 0 {
+		if r.ContentLength != 0 {
 			// Upload data in the creation request
 			var uploadErr error
 			bytesWritten, uploadErr = fs.tusWriteData(ctx, r, session, 0, r.Body, r.ContentLength)
@@ -563,12 +563,6 @@ func (fs *FilerServer) tusPatchHandler(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 
-	// TUS requires Content-Length header for PATCH requests
-	if r.ContentLength < 0 {
-		http.Error(w, "Content-Length header required", http.StatusBadRequest)
-		return
-	}
-
 	// Write data
 	bytesWritten, err := fs.tusWriteData(ctx, r, session, uploadOffset, r.Body, r.ContentLength)
 	if err != nil {
@@ -628,6 +622,7 @@ var ErrContentTooLarge = fmt.Errorf("content length exceeds remaining upload siz
 
 // tusWriteData uploads data to volume servers in streaming chunks and updates session
 // It reads data in fixed-size sub-chunks to avoid buffering large TUS chunks entirely in memory
+// A negative contentLength is unknown, as with chunked transfer encoding.
 func (fs *FilerServer) tusWriteData(ctx context.Context, r *http.Request, session *TusSession, offset int64, reader io.Reader, contentLength int64) (int64, error) {
 	if contentLength == 0 {
 		return 0, nil
@@ -638,7 +633,14 @@ func (fs *FilerServer) tusWriteData(ctx context.Context, r *http.Request, sessio
 	if contentLength > remaining {
 		return 0, ErrContentTooLarge
 	}
+	unknownLength := contentLength < 0
+	if unknownLength {
+		contentLength = remaining
+	}
 	if remaining <= 0 {
+		if unknownLength && hasMore(reader) {
+			return 0, ErrContentTooLarge
+		}
 		return 0, nil
 	}
 
@@ -699,6 +701,11 @@ func (fs *FilerServer) tusWriteData(ctx context.Context, r *http.Request, sessio
 		if n == 0 {
 			break
 		}
+		// before the upload is full: a body that goes on is not what was declared
+		if unknownLength && totalWritten+int64(n) == remaining && hasMore(reader) {
+			uploadErr = ErrContentTooLarge
+			break
+		}
 
 		// Store the sub-chunk through the regular write path's chunk writer,
 		// which assigns a fresh file id per attempt; a failed attempt's needle
@@ -736,6 +743,12 @@ func (fs *FilerServer) tusWriteData(ctx context.Context, r *http.Request, sessio
 	// Sub-chunks already recorded stay: the session offset a resuming client
 	// reads back covers them, and the completed entry is assembled from them.
 	return totalWritten, uploadErr
+}
+
+// hasMore reports whether reader is not at its end, and takes a byte of it.
+func hasMore(reader io.Reader) bool {
+	n, _ := io.ReadFull(reader, make([]byte, 1))
+	return n > 0
 }
 
 // parseTusMetadata parses the Upload-Metadata header
