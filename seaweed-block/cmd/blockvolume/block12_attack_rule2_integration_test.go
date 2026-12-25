@@ -80,6 +80,8 @@ type faultFiler struct {
 	commitPlan  []headFault
 	armedSess   map[string]uint64 // session -> the record's position when it began
 	aimed       []aimedCommit     // each commit write a commit fault took
+	armedCommit int               // commit writes of sessions begun after the arm, faulted or not
+	classified  int               // writes since the arm the front told apart (begin, commit, rollback)
 }
 
 // aimedCommit is a commit write an armCommit fault took: its session, the
@@ -164,14 +166,65 @@ func (p *faultFiler) armCommit(plan ...headFault) {
 	defer p.mu.Unlock()
 	p.plan = nil
 	p.commitArmed, p.commitPlan = true, append([]headFault(nil), plan...)
-	p.armedSess, p.aimed = map[string]uint64{}, nil
+	p.armedSess, p.aimed, p.armedCommit, p.classified = map[string]uint64{}, nil, 0, 0
 }
 
-// aimedCommits is each commit write an armCommit fault took, in order.
-func (p *faultFiler) aimedCommits() []aimedCommit {
+// requireNotBlind fails FRONT BLIND when the holder logged a session's begin
+// or commit of the record after the arm (logged) while the front told none
+// of the writes it passed apart: a front that cannot read the record would
+// otherwise show up as a wrong exit, not by name.
+func (p *faultFiler) requireNotBlind(t *testing.T, logged int) {
+	t.Helper()
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]aimedCommit(nil), p.aimed...)
+	n := p.classified
+	p.mu.Unlock()
+	if logged > 0 && n == 0 {
+		t.Fatalf("FRONT BLIND: the holder logged %d session writes of the record after the arm, the front told none apart; it saw %v", logged, p.log())
+	}
+}
+
+// requireFinalCommitAimed fails unless the armCommit faults took every commit
+// write of a session begun after the arm, and all of one session: the stop's
+// final cut, the only session the test lets begin after the arm. It returns
+// that session's aimed writes.
+func (p *faultFiler) requireFinalCommitAimed(t *testing.T) []aimedCommit {
+	t.Helper()
+	p.mu.Lock()
+	hit, all := append([]aimedCommit(nil), p.aimed...), p.armedCommit
+	p.mu.Unlock()
+	if len(hit) == 0 {
+		t.Fatalf("NOT AIMED: no commit write of a session begun after the arm took a fault; the front saw %v", p.log())
+	}
+	if all != len(hit) {
+		t.Fatalf("NOT AIMED: %d commit writes of sessions begun after the arm, %d faulted; the front saw %v", all, len(hit), p.log())
+	}
+	for _, h := range hit {
+		if h.session != hit[0].session {
+			t.Fatalf("NOT AIMED: the faults took commits of two sessions (%s, %s), not one final cut; the front saw %v", hit[0].session, h.session, p.log())
+		}
+	}
+	return hit
+}
+
+// decodeRecord decodes a record entry the way its reader does: a named
+// record (the front watches a named entry) carries its identity in its
+// content, a volume's HEAD is decoded against the volume's id.
+func (p *faultFiler) decodeRecord(e *filerpb.Entry) (layout.Head, error) {
+	if p.name == "" {
+		return chunkstore.DecodeLayoutHeadEntry(e, p.id)
+	}
+	gen, err := strconv.ParseUint(string(e.GetExtended()["swb.layout.gen"]), 10, 64)
+	if err != nil {
+		return layout.Head{}, err
+	}
+	h, got, err := layout.DecodeNamedHead(e.GetContent(), gen, nil)
+	if err != nil {
+		return layout.Head{}, err
+	}
+	if got.ID != p.id {
+		return layout.Head{}, layout.ErrIdentity
+	}
+	return h, nil
 }
 
 // headWriteKind classifies the HEAD update r against the record stored now:
@@ -185,11 +238,11 @@ func (p *faultFiler) headWriteKind(r *filerpb.UpdateEntryRequest) (kind, session
 	if err != nil {
 		return "", "", 0
 	}
-	prev, err := chunkstore.DecodeLayoutHeadEntry(cur.Entry, p.id)
+	prev, err := p.decodeRecord(cur.Entry)
 	if err != nil {
 		return "", "", 0
 	}
-	next, err := chunkstore.DecodeLayoutHeadEntry(r.Entry, p.id)
+	next, err := p.decodeRecord(r.Entry)
 	if err != nil {
 		return "", "", prev.Position
 	}
@@ -249,11 +302,19 @@ func (p *faultFiler) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequ
 		f, p.plan = p.plan[0], p.plan[1:]
 	}
 	if p.commitArmed {
+		if kind != "" {
+			p.classified++
+		}
 		switch {
 		case kind == "begin":
 			p.armedSess[session] = base
+		case kind == "commit" && len(p.commitPlan) == 0:
+			if _, ok := p.armedSess[session]; ok {
+				p.armedCommit++
+			}
 		case kind == "commit" && len(p.commitPlan) > 0:
 			if b, ok := p.armedSess[session]; ok {
+				p.armedCommit++
 				f, p.commitPlan = p.commitPlan[0], p.commitPlan[1:]
 				p.aimed = append(p.aimed, aimedCommit{session: session, base: b, fault: f})
 			}

@@ -198,6 +198,9 @@ func TestBlock12Named_TheRestoreOfAVolumeWhoseHolderIsGone(t *testing.T) {
 	if out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", tAddrs.status, "--at", tokenT, "--timeout", "120s"); code != 0 {
 		t.Fatalf("the restored holder's cut: exit %d: %s %s", code, out, errOut)
 	}
+	// The restored holder's own first scheduled snapshot (unless the restored
+	// record already carries one) must be in the record before its bytes are taken.
+	sched := p.waitScheduledTaken(t)
 	held := p.recordBytes(t)
 
 	// A comes back on its old root: refused for good, told what the record shows.
@@ -214,6 +217,7 @@ func TestBlock12Named_TheRestoreOfAVolumeWhoseHolderIsGone(t *testing.T) {
 	if strings.Contains(refusal, "after the record's position") {
 		t.Fatalf("the old holder's refusal ties what it lost to the record's current position (the restored holder has cut since): %s", refusal)
 	}
+	p.requireNoNewScheduled(t, sched)
 	if !bytes.Equal(p.recordBytes(t), held) {
 		t.Fatal("the old holder's refused start changed the record")
 	}

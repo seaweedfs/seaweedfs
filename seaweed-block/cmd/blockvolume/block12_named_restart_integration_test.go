@@ -166,6 +166,92 @@ func (p *namedProc) recordBytes(t *testing.T) []byte {
 	return append(append([]byte(nil), e.Content...), e.Extended["swb.layout.gen"]...)
 }
 
+// scheduleOff runs a holder with no scheduled snapshot: the fault fixtures of
+// the stop verdict aim at the stop's final cut, and a scheduled snapshot of the
+// holder's own could take their fault or leave the final cut nothing to publish.
+var scheduleOff = []string{"--chunk-snapshot-schedule", "off"}
+
+// waitScheduledTaken waits, bounded, until the record holds a scheduled
+// snapshot and no open session. A live holder's first scheduled snapshot is
+// due at once after its first guest write and writes the record on its own;
+// once it is taken (or the record already carries one), the holder writes no
+// record of its own again before its next slot, so bytes taken after this
+// stay the holder's until the test's own step.
+func (p *namedProc) waitScheduledTaken(t *testing.T) map[string]uint64 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	if err := waits.Poll(ctx, "a scheduled snapshot taken and no session open in the record", 200*time.Millisecond, func(context.Context) (bool, error) {
+		rec := p.record(t)
+		if rec.Activity.Session != "" {
+			return false, nil
+		}
+		for _, snap := range rec.Snapshots {
+			if snap.Meta.Class == layout.ClassScheduled {
+				return true, nil
+			}
+		}
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return scheduledSnapshots(p.record(t))
+}
+
+// scheduledSnapshots is the record's scheduled snapshots: name -> generation.
+func scheduledSnapshots(rec layout.Head) map[string]uint64 {
+	out := map[string]uint64{}
+	for name, snap := range rec.Snapshots {
+		if snap.Meta.Class == layout.ClassScheduled {
+			out[name] = snap.Gen
+		}
+	}
+	return out
+}
+
+// requireNoNewScheduled fails, named, when the record holds a scheduled
+// snapshot the wait did not see: the holder's next slot fell inside the
+// test's window (the 'no own write before the next slot' is a timing
+// assumption), a crossed window, not a data mismatch.
+func (p *namedProc) requireNoNewScheduled(t *testing.T, seen map[string]uint64) {
+	t.Helper()
+	for name, gen := range scheduledSnapshots(p.record(t)) {
+		if g, ok := seen[name]; !ok || g != gen {
+			t.Fatalf("WINDOW CROSSED (next slot): the scheduled snapshot %q (generation %d) was taken after the wait, inside the test's window", name, gen)
+		}
+	}
+}
+
+// headWritesOf is the lines of d's log that record a write of the record of
+// volume id, of any cause, INFO or WARN.
+func headWritesOf(t *testing.T, d *daemon, id layout.VolumeID) []string {
+	t.Helper()
+	b, err := os.ReadFile(d.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.Contains(line, "head_write=") && strings.Contains(line, "volume_id="+id.String()) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// sessionWrites counts the lines of d's log recording a session's begin or
+// commit of the record of volume id.
+func sessionWrites(t *testing.T, d *daemon, id layout.VolumeID) int {
+	t.Helper()
+	n := 0
+	for _, l := range headWritesOf(t, d, id) {
+		if strings.Contains(l, "head_write=session-begin ") || strings.Contains(l, "head_write=commit ") {
+			n++
+		}
+	}
+	return n
+}
+
 // serve waits until the process d serves NVMe at addr and returns a
 // connected initiator; it fails at once if d ends first.
 func (p *namedProc) serve(t *testing.T, d *daemon, addr string) *nvmeInitiator {
@@ -308,12 +394,14 @@ func TestBlock12NamedAttack_SecondProcessAndSecondHostOverALiveRecord(t *testing
 		t.Fatalf("the record while the holder serves: state %s holder %q", rec.State, rec.Holder)
 	}
 	// The holder writes its record on its own while it serves (its first
-	// scheduled snapshot opens a session right after the first guest write),
-	// so the record's bytes are not compared: what a second process or host
-	// could change is checked. The record stays under the holder's CLAIM, and
-	// any session open in it was begun in the holder's own log (the second
-	// process has the same server and replica ids: the holder field proves
-	// nothing between the two).
+	// scheduled snapshot, right after the first guest write): the bytes are
+	// taken once that is in the record. After each attack the record stays
+	// under the holder's CLAIM, any session open in it was begun in the
+	// holder's own log (the second process has the same server and replica
+	// ids: the holder field proves nothing between the two), and its bytes are
+	// unchanged (a foreign write keeping all of that is seen only by them).
+	sched := p.waitScheduledTaken(t)
+	before := p.recordBytes(t)
 	claim := p.record(t).ClaimID
 	holderOwns := func(what string) {
 		t.Helper()
@@ -323,6 +411,12 @@ func TestBlock12NamedAttack_SecondProcessAndSecondHostOverALiveRecord(t *testing
 		}
 		if s := rec.Activity.Session; s != "" && !vol.has(fmt.Sprintf("session=%q", s)) {
 			t.Fatalf("%s: the record's open session %q was not begun in the holder's log", what, s)
+		}
+		// A foreign write keeping the claim, the state and the holder and
+		// leaving no open session is seen only by the bytes.
+		p.requireNoNewScheduled(t, sched)
+		if !bytes.Equal(p.recordBytes(t), before) {
+			t.Fatalf("%s: the record's bytes changed though it stayed under the holder's claim", what)
 		}
 	}
 	other := func() bvAddrs {
@@ -338,8 +432,18 @@ func TestBlock12NamedAttack_SecondProcessAndSecondHostOverALiveRecord(t *testing
 	if _, err := dialNVMeErr(b.nvme, plannedHandoffNQN); err == nil {
 		t.Fatal("the second process on the same root served NVMe")
 	}
-	if second.has("head_write=claim") || second.has("head_write=session-begin") {
-		t.Fatalf("the second process on the same root wrote the record; its log ends:\n%s", second.tail(20))
+	// Its log records no write of this record at all, of any cause, INFO or
+	// WARN (an unknown outcome is logged as WARN); the holder's own claim
+	// in its log shows the check reads the right lines.
+	if w := headWritesOf(t, second, p.id); len(w) != 0 {
+		t.Fatalf("the second process on the same root wrote the record: %q", w)
+	}
+	claimed := false
+	for _, l := range headWritesOf(t, vol, p.id) {
+		claimed = claimed || strings.Contains(l, "head_write=claim")
+	}
+	if !claimed {
+		t.Fatal("the holder's log records no claim of the record: the check of the second process's log reads nothing")
 	}
 	holderOwns("after the second process on the same root")
 
@@ -649,25 +753,14 @@ func TestBlock12Named_AStopThatDoesNotCommitSaysProvedOrUnknown(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p, f := newNamedProcWithFaults(t)
 			a := p.own()
-			vol := p.h.start(t, "named-to-stop", p.h.volume, p.args("s1", p.base, a)...)
+			vol := p.h.start(t, "named-to-stop", p.h.volume, p.args("s1", p.base, a, scheduleOff...)...)
 			c := p.serve(t, vol, a.nvme)
 			block := bytes.Repeat([]byte("kept-at-the-stop"), 4096/16)
 			c.write(t, 71, block)
 			c.flush(t)
 			c.close()
-			// The holder's own first scheduled snapshot opens a session right after
-			// the first guest write; the bytes compared in case a are taken once no
-			// session is open in the record (bounded), so that session cannot land
-			// between them and the stop.
-			idleCtx, idleCancel := context.WithTimeout(context.Background(), 60*time.Second)
-			if err := waits.Poll(idleCtx, "no open session in the record", 200*time.Millisecond, func(context.Context) (bool, error) {
-				return p.record(t).Activity.Session == "", nil
-			}); err != nil {
-				idleCancel()
-				t.Fatal(err)
-			}
-			idleCancel()
 			before := p.recordBytes(t)
+			atArm := sessionWrites(t, vol, p.id)
 			if landsUnanswered {
 				f.armCommit(faultApplyLoseReply) // the final cut's commit, by kind: a session of the holder's begun before cannot take it
 				f.setHoldReads(true)
@@ -678,7 +771,12 @@ func TestBlock12Named_AStopThatDoesNotCommitSaysProvedOrUnknown(t *testing.T) {
 			vol.term(t, 29*time.Second) // gone by itself inside the unit's stop budget
 			took := time.Since(signalled)
 			code := exited(t, vol, time.Second, "the stopped named process")
+			var hit []aimedCommit
 			if landsUnanswered {
+				// Whether the fault was aimed comes before the verdict: a front
+				// that saw nothing is named, not reported as a wrong exit.
+				f.requireNotBlind(t, sessionWrites(t, vol, p.id)-atArm)
+				hit = f.requireFinalCommitAimed(t) // the lost reply took the final cut's commit
 				f.setHoldReads(false)
 			} else {
 				p.env.cluster.restartProc(t, "filer")
@@ -692,10 +790,6 @@ func TestBlock12Named_AStopThatDoesNotCommitSaysProvedOrUnknown(t *testing.T) {
 				if code != 75 || !vol.has("stop_outcome_unknown") || !strings.Contains(log, "UNFINISHED, OUTCOME UNKNOWN") || strings.Contains(strings.ToLower(log), "aborted") {
 					t.Fatalf("exit %d; want 75 stop_outcome_unknown saying UNFINISHED, OUTCOME UNKNOWN and never 'aborted'; the front saw %v; its log ends:\n%s", code, f.log(), log)
 				}
-				hit := f.aimedCommits()
-				if len(hit) == 0 {
-					t.Fatalf("NOT AIMED: the lost reply took no commit write of a session begun after the arm; the front saw %v", f.log())
-				}
 				if after.Position <= hit[0].base || after.State != layout.StateLive || after.Holder != "s1/r1" {
 					t.Fatalf("the final commit whose reply was lost (session %s) is not in the record (position %d, was %d when it began; state %s); the front saw %v", hit[0].session, after.Position, hit[0].base, after.State, f.log())
 				}
@@ -707,7 +801,7 @@ func TestBlock12Named_AStopThatDoesNotCommitSaysProvedOrUnknown(t *testing.T) {
 					t.Fatal("the stop with the store away changed the record")
 				}
 			}
-			again := p.h.start(t, "named-after-the-stop", p.h.volume, p.args("s1", p.base, a)...)
+			again := p.h.start(t, "named-after-the-stop", p.h.volume, p.args("s1", p.base, a, scheduleOff...)...)
 			c = p.serve(t, again, a.nvme)
 			if got := c.read(t, 71, len(block)); !bytes.Equal(got, block) {
 				t.Fatal("after the stop that did not commit, a restart on the same disk lost the acknowledged block")
@@ -740,7 +834,7 @@ func TestBlock12Named_AFinalCommitDelayedPastTheExitRacesTheRestart(t *testing.T
 		t.Run(name, func(t *testing.T) {
 			p, f := newNamedProcWithFaults(t)
 			a := p.own()
-			vol := p.h.start(t, "named-to-stop", p.h.volume, p.args("s1", p.base, a)...)
+			vol := p.h.start(t, "named-to-stop", p.h.volume, p.args("s1", p.base, a, scheduleOff...)...)
 			c := p.serve(t, vol, a.nvme)
 			block := bytes.Repeat([]byte("kept-in-the-race"), 4096/16)
 			c.write(t, 81, block)
@@ -751,20 +845,23 @@ func TestBlock12Named_AFinalCommitDelayedPastTheExitRacesTheRestart(t *testing.T
 			for i := 0; i < 40; i++ {
 				plan = append(plan, faultHoldLate)
 			}
+			atArm := sessionWrites(t, vol, p.id)
 			f.armCommit(plan...)
 			signalled := time.Now()
 			vol.term(t, 29*time.Second)
 			took := time.Since(signalled)
 			code := exited(t, vol, time.Second, "the stopped named process")
+			// Whether the fault was aimed comes before the verdict: a front that
+			// saw nothing is named, not reported as a wrong exit. Every send of
+			// the final cut's commit was held; base is the record's position
+			// when the final cut's session began.
+			f.requireNotBlind(t, sessionWrites(t, vol, p.id)-atArm)
+			hit := f.requireFinalCommitAimed(t)
+			base := hit[0].base
 			log := vol.tail(40)
 			if code != 75 || !vol.has("stop_outcome_unknown") || !strings.Contains(log, "UNFINISHED, OUTCOME UNKNOWN") || strings.Contains(strings.ToLower(log), "aborted") {
 				t.Fatalf("exit %d; want 75 stop_outcome_unknown saying UNFINISHED, OUTCOME UNKNOWN and never 'aborted'; the front saw %v; its log ends:\n%s", code, f.log(), log)
 			}
-			hit := f.aimedCommits()
-			if len(hit) == 0 {
-				t.Fatalf("NOT AIMED: no send of a commit of a session begun after the arm was held; the front saw %v", f.log())
-			}
-			base := hit[0].base // the record's position when the final cut's session began
 			atExit := p.record(t)
 			if atExit.Position != base {
 				t.Fatalf("the held commit (session %s) is already in the record at the exit (position %d, was %d when it began): the front no longer holds it; it saw %v", hit[0].session, atExit.Position, base, f.log())
@@ -786,7 +883,7 @@ func TestBlock12Named_AFinalCommitDelayedPastTheExitRacesTheRestart(t *testing.T
 					t.Fatalf("the delayed commit landed but the record is at position %d (was %d when its session began), state %s", landed.Position, base, landed.State)
 				}
 			}
-			again := p.h.start(t, "named-after-the-race", p.h.volume, p.args("s1", p.base, a)...)
+			again := p.h.start(t, "named-after-the-race", p.h.volume, p.args("s1", p.base, a, scheduleOff...)...)
 			c = p.serve(t, again, a.nvme)
 			if !commitFirst {
 				restarted := p.recordBytes(t)
@@ -860,11 +957,15 @@ func TestBlock12NamedAttack_TwoIncarnationsOfOneCopy(t *testing.T) {
 	c2.flush(t)
 
 	// The older incarnation's record write: a cut through ITS entry, with its token.
+	// The bytes are taken once the newer holder's own first scheduled snapshot
+	// is in the record, so only the older incarnation's write could change them.
+	sched := p.waitScheduledTaken(t)
 	record := p.recordBytes(t)
 	out, errOut, code := p.env.h.cutRetryingBusy(t, "ops", "chunk", "cut", "--volume", "n1", "--status-addr", a.status, "--at", token, "--timeout", "60s")
 	if code == 0 {
 		t.Fatalf("the older incarnation's cut after the newer one's restart write was TAKEN: %s %s", out, errOut)
 	}
+	p.requireNoNewScheduled(t, sched)
 	if !bytes.Equal(p.recordBytes(t), record) {
 		t.Fatalf("the older incarnation's refused cut changed the record: %s %s", out, errOut)
 	}
@@ -1048,6 +1149,10 @@ func TestBlock12Named_MaintenanceRefusalsThroughTheProcess(t *testing.T) {
 			// the cause stays a hypothesis. The helper waits a busy answer out; then
 			// every capture session this process began must have ended.
 			requireCaptureSessionsClosed(t, vol, 60*time.Second)
+			// ...and the first scheduled snapshot, due at once, has been taken: a
+			// session not yet begun is not covered by the wait above, and the
+			// record bytes below must stay the holder's.
+			sched := p.waitScheduledTaken(t)
 			// passes returns the named-clean lines and retention's refusal
 			// lines the process logged after the log's first from bytes.
 			passes := func(from int) (cleans, refusals []string) {
@@ -1110,6 +1215,7 @@ func TestBlock12Named_MaintenanceRefusalsThroughTheProcess(t *testing.T) {
 			if after := p.objects(t); after != objects {
 				t.Fatalf("the store's objects of the volume: %d after the passes, %d before: something was deleted or added", after, objects)
 			}
+			p.requireNoNewScheduled(t, sched)
 			if !bytes.Equal(p.recordBytes(t), record) {
 				t.Fatal("a refused maintenance pass changed the record")
 			}
