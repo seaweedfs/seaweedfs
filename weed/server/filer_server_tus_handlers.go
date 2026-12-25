@@ -28,8 +28,9 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Tus-Resumable", TusVersion)
 
 	// For clients that cannot send PATCH or DELETE, such as Java's
-	// HttpURLConnection; the protocol has it replace the actual method.
-	if method := r.Header.Get("X-HTTP-Method-Override"); method != "" {
+	// HttpURLConnection. Like tusd, only a POST is overridden, so a GET or
+	// HEAD never turns into a write.
+	if method := r.Header.Get("X-HTTP-Method-Override"); r.Method == http.MethodPost && (method == http.MethodPatch || method == http.MethodDelete) {
 		r.Method = method
 	}
 

@@ -720,12 +720,12 @@ func TestTusMethodOverrideAndUnknownLength(t *testing.T) {
 	require.Equal(t, http.StatusCreated, createResp.StatusCode)
 	uploadURL := cluster.FullURL(createResp.Header.Get("Location"))
 
-	send := func(method string, offset int, data []byte) *http.Response {
+	patch := func(offset int, data []byte) *http.Response {
 		// a reader of no known type leaves the length unknown
 		req, err := http.NewRequest(http.MethodPost, uploadURL, io.MultiReader(bytes.NewReader(data)))
 		require.NoError(t, err)
 		req.Header.Set("Tus-Resumable", TusVersion)
-		req.Header.Set("X-HTTP-Method-Override", method)
+		req.Header.Set("X-HTTP-Method-Override", http.MethodPatch)
 		req.Header.Set("Content-Type", "application/offset+octet-stream")
 		req.Header.Set("Upload-Offset", strconv.Itoa(offset))
 		resp, err := client.Do(req)
@@ -735,14 +735,19 @@ func TestTusMethodOverrideAndUnknownLength(t *testing.T) {
 	}
 
 	// more than was declared does not complete the upload
-	assert.Equal(t, http.StatusRequestEntityTooLarge, send(http.MethodPatch, 0, append(testData[:len(testData):len(testData)], 'x')).StatusCode)
-	head := send(http.MethodHead, 0, nil)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, patch(0, append(testData[:len(testData):len(testData)], 'x')).StatusCode)
+	headReq, err := http.NewRequest(http.MethodHead, uploadURL, nil)
+	require.NoError(t, err)
+	headReq.Header.Set("Tus-Resumable", TusVersion)
+	head, err := client.Do(headReq)
+	require.NoError(t, err)
+	head.Body.Close()
 	require.Equal(t, http.StatusOK, head.StatusCode)
 	offset, err := strconv.Atoi(head.Header.Get("Upload-Offset"))
 	require.NoError(t, err)
 	require.Less(t, offset, len(testData))
 
-	resp := send(http.MethodPatch, offset, testData[offset:])
+	resp := patch(offset, testData[offset:])
 	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
 	assert.Equal(t, strconv.Itoa(len(testData)), resp.Header.Get("Upload-Offset"))
 
