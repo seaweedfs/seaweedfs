@@ -2,9 +2,10 @@
 {{- $s3Enabled := or .Values.s3.enabled (and .Values.filer.s3.enabled (not .Values.allInOne.enabled)) (and .Values.allInOne.enabled .Values.allInOne.s3.enabled) }}
 {{- if and $s3Enabled .Values.s3.ingress.enabled }}
 {{- /* Determine service name based on deployment mode */}}
-{{- $serviceName := ternary (include "seaweedfs.componentName" (list . "all-in-one")) (include "seaweedfs.componentName" (list . "s3")) .Values.allInOne.enabled }}
+{{- $serviceName := include "seaweedfs.componentName" (list . "s3") }}
 {{- $s3Port := .Values.filer.s3.port }}
-{{- if .Values.allInOne.enabled }}
+{{- if and .Values.allInOne.enabled .Values.allInOne.s3.enabled }}
+{{- $serviceName = include "seaweedfs.componentName" (list . "all-in-one") }}
 {{- $s3Port = .Values.allInOne.s3.port | default .Values.s3.port }}
 {{- else if .Values.s3.enabled }}
 {{- $s3Port = .Values.s3.port }}

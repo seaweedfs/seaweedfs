@@ -54,7 +54,11 @@ spec:
 {{- end }}
     protocol: TCP
 {{- end }}
-{{- $httpsPort := ternary .Values.s3.httpsPort .Values.filer.s3.httpsPort .Values.s3.enabled }}
+{{- $httpsPort := .Values.s3.httpsPort }}
+{{- if not .Values.s3.enabled }}
+{{- /* the filer serves S3 over HTTPS only with security enabled */}}
+{{- $httpsPort = and .Values.global.seaweedfs.enableSecurity .Values.filer.s3.httpsPort }}
+{{- end }}
 {{- if $httpsPort }}
   - name: "swfs-s3-tls"
     port: {{ $httpsPort }}
