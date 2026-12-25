@@ -18,6 +18,7 @@ import pyarrow as pa
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NamespaceAlreadyExistsError, NoSuchTableError
 from pyiceberg.schema import Schema
+from pyiceberg.table.snapshots import ancestors_of
 from pyiceberg.types import LongType, NestedField, StringType, TimestamptzType
 
 # Few enough distinct values in the two string columns that any writer worth
@@ -26,6 +27,7 @@ CATEGORIES = 7
 VALUES = 13
 ROWS_PER_BATCH = 4000
 BATCHES = 3
+BRANCH = "audit"
 
 SCHEMA = Schema(
     NestedField(1, "id", LongType(), required=True),
@@ -120,7 +122,9 @@ def connect(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--phase", required=True, choices=["write", "verify", "drop"])
+    parser.add_argument(
+        "--phase", required=True, choices=["write", "publish", "verify", "drop"]
+    )
     parser.add_argument("--catalog-url", required=True)
     parser.add_argument("--s3-endpoint", required=True)
     parser.add_argument("--bucket", required=True)
@@ -145,6 +149,24 @@ def main():
             table.append(batch(i * ROWS_PER_BATCH + 1, ROWS_PER_BATCH))
         table = catalog.load_table(identifier)
         print(json.dumps(tally(table)))
+        # A branch committed after main, waiting to be published.
+        table.manage_snapshots().create_branch(
+            table.current_snapshot().snapshot_id, BRANCH
+        ).commit()
+        table.append(
+            batch(ROWS_PER_BATCH * BATCHES + 1, ROWS_PER_BATCH), branch=BRANCH
+        )
+        return
+
+    if args.phase == "publish":
+        # A fast-forward, which clients refuse once main has a commit of its own.
+        table = catalog.load_table(identifier)
+        main = table.current_snapshot().snapshot_id
+        branch = ancestors_of(table.snapshot_by_name(BRANCH), table.metadata)
+        if main not in [snapshot.snapshot_id for snapshot in branch]:
+            raise SystemExit(f"main is not an ancestor of {BRANCH}")
+        table.manage_snapshots().set_current_snapshot(ref_name=BRANCH).commit()
+        print(json.dumps(tally(catalog.load_table(identifier))))
         return
 
     if args.phase == "verify":
