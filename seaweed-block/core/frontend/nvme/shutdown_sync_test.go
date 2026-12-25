@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
@@ -58,19 +59,41 @@ func TestNormalShutdownCompletesOnlyAfterTheBackendSync(t *testing.T) {
 	}
 }
 
-func TestShutdownSyncCompletesOnlyTheShutdownItBeganFor(t *testing.T) {
+func TestShutdownSyncCompletesOnlyAShutdownStillAskedFor(t *testing.T) {
 	const enabled, normal = 0x00460001, 1 << 14
 	c := newAdminController(1, "nqn.test", "nqn.host", "v1")
+	c.noteWrite()
 	c.setCC(enabled)
-	_, first := c.setCC(enabled | normal)
+	c.setCC(enabled | normal)
+	if !c.beginShutdownSync(true) {
+		t.Fatal("a shutdown with an unsynced write runs no Sync")
+	}
+	acked, _ := c.unsyncedWrites()
+	c.setCC(0)
+	if !c.endShutdownSync(acked, true) || c.getCSTS() != 0 {
+		t.Fatalf("Sync of a shutdown reset since: CSTS=0x%x want 0", c.getCSTS())
+	}
+
+	c.setCC(enabled)
+	c.noteWrite()
+	c.setCC(enabled | normal)
+	if !c.beginShutdownSync(true) {
+		t.Fatal("a shutdown with an unsynced write runs no Sync")
+	}
+	acked, _ = c.unsyncedWrites()
 	c.setCC(0)
 	c.setCC(enabled)
-	_, second := c.setCC(enabled | normal)
-	if csts := c.completeShutdown(first); csts != 0x5 {
-		t.Fatalf("Sync of an earlier shutdown: CSTS=0x%x want 0x5 (processing)", csts)
+	c.noteWrite()
+	c.setCC(enabled | normal)
+	if c.beginShutdownSync(true) {
+		t.Fatal("a second shutdown Sync runs beside the first")
 	}
-	if csts := c.completeShutdown(second); csts != 0x9 {
-		t.Fatalf("Sync of the current shutdown: CSTS=0x%x want 0x9 (complete)", csts)
+	if c.endShutdownSync(acked, true) || c.getCSTS() != 0x5 {
+		t.Fatalf("Sync that misses a write acknowledged since: CSTS=0x%x want 0x5 and another Sync", c.getCSTS())
+	}
+	acked, _ = c.unsyncedWrites()
+	if !c.endShutdownSync(acked, true) || c.getCSTS() != 0x9 {
+		t.Fatalf("Sync that covers every write: CSTS=0x%x want 0x9", c.getCSTS())
 	}
 }
 
@@ -123,6 +146,55 @@ func TestShutdownSyncLeavesTheReceiveLoopFree(t *testing.T) {
 	if csts := s.ctrl.getCSTS(); csts != 0x5 {
 		t.Fatalf("Sync stopped by a disconnect: CSTS=0x%x want 0x5 (processing)", csts)
 	}
+}
+
+// gatedSyncBackend holds each Sync until release or the end of its context.
+type gatedSyncBackend struct {
+	frontend.Backend
+	syncs   atomic.Int32
+	release chan struct{}
+}
+
+func (b *gatedSyncBackend) Sync(ctx context.Context) error {
+	b.syncs.Add(1)
+	select {
+	case <-b.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestRepeatedShutdownsShareOneSync(t *testing.T) {
+	const enabled, normal = 0x00460001, 1 << 14
+	synctest.Test(t, func(t *testing.T) {
+		b := &gatedSyncBackend{Backend: testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"}), release: make(chan struct{})}
+		s := &Session{
+			ctrl:    newAdminController(1, "nqn.test", "nqn.host", "v1"),
+			handler: NewIOHandler(HandlerConfig{Backend: b}),
+			respCh:  make(chan *response, 8),
+			done:    make(chan struct{}),
+		}
+		s.ctrl.noteWrite()
+		for _, cc := range []uint32{enabled, enabled | normal, enabled | normal, enabled | normal} {
+			req := &Request{}
+			req.capsule.D11 = propCC
+			req.capsule.D12 = cc
+			if err := s.handlePropertySet(context.Background(), req); err != nil {
+				t.Fatalf("PropertySet(CC=0x%x): %v", cc, err)
+			}
+			<-s.respCh
+			synctest.Wait()
+		}
+		if n := b.syncs.Load(); n != 1 {
+			t.Fatalf("three shutdowns during a stalled Sync run %d Syncs, want 1", n)
+		}
+		close(b.release)
+		s.cmdWg.Wait()
+		if csts, n := s.ctrl.getCSTS(), b.syncs.Load(); csts != 0x9 || n != 1 {
+			t.Fatalf("after the Sync: CSTS=0x%x Syncs=%d, want 0x9 after one Sync", csts, n)
+		}
+	})
 }
 
 type syncCountingBackend struct {

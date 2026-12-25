@@ -82,9 +82,9 @@ func (s *Session) handlePropertySet(ctx context.Context, req *Request) error {
 			s.enqueueResponse(&response{resp: req.resp})
 			return nil
 		}
-		newCSTS, ccWrite := s.ctrl.setCC(uint32(val))
+		newCSTS := s.ctrl.setCC(uint32(val))
 		if uint32(val)&ccSHNMask == ccSHNNormal {
-			newCSTS = s.syncBeforeShutdown(ctx, ccWrite)
+			newCSTS = s.syncBeforeShutdown(ctx)
 		}
 		if s.logger != nil {
 			s.logger.Printf("nvme: PropertySet(CC)=0x%08x → CSTS=0x%08x (RDY=%d)",
@@ -107,24 +107,26 @@ func (s *Session) handlePropertySet(ctx context.Context, req *Request) error {
 }
 
 // syncBeforeShutdown completes a normal shutdown once the writes the
-// controller acknowledged are durable. The Sync runs off the receive loop, so
-// the host can poll CSTS meanwhile and a disconnect cancels it.
-func (s *Session) syncBeforeShutdown(ctx context.Context, ccWrite uint64) uint32 {
-	acked, unsynced := s.ctrl.unsyncedWrites()
-	if !unsynced || s.handler == nil || s.handler.backend == nil {
-		return s.ctrl.completeShutdown(ccWrite)
+// controller acknowledged are durable. One Sync at a time runs off the receive
+// loop, so the host can poll CSTS meanwhile and a disconnect cancels it.
+func (s *Session) syncBeforeShutdown(ctx context.Context) uint32 {
+	canSync := s.handler != nil && s.handler.backend != nil
+	if !s.ctrl.beginShutdownSync(canSync) {
+		return s.ctrl.getCSTS()
 	}
 	s.cmdWg.Add(1)
 	go func() {
 		defer s.cmdWg.Done()
-		if err := s.handler.backend.Sync(ctx); err != nil {
-			if s.logger != nil {
+		for {
+			acked, _ := s.ctrl.unsyncedWrites()
+			err := s.handler.backend.Sync(ctx)
+			if err != nil && s.logger != nil {
 				s.logger.Printf("nvme: Sync for a normal shutdown failed: %v", err)
 			}
-			return
+			if s.ctrl.endShutdownSync(acked, err == nil) {
+				return
+			}
 		}
-		s.ctrl.noteSynced(acked)
-		s.ctrl.completeShutdown(ccWrite)
 	}()
 	return s.ctrl.getCSTS()
 }

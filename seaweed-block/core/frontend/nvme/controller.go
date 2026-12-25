@@ -83,9 +83,10 @@ type adminController struct {
 	anaTold   anaReport
 	anaMasked bool
 
-	// ccWrites counts CC writes, so a Sync completes only the shutdown it
-	// began for.
-	ccWrites uint64
+	// shutdownSyncing is set while a Sync runs to complete a normal shutdown;
+	// shutdownAgain records a normal shutdown asked for meanwhile.
+	shutdownSyncing bool
+	shutdownAgain   bool
 
 	// writesAcked counts the writes the controller acknowledged on any of its
 	// queues; writesSynced is how many of them a successful Sync covers.
@@ -187,14 +188,13 @@ func (c *adminController) getCSTS() uint32 {
 // loopback or any reasonable network.
 //
 // Returns the new CSTS for tests that want to assert the
-// derivation, and the count of this CC write for completeShutdown.
-func (c *adminController) setCC(newCC uint32) (uint32, uint64) {
+// derivation.
+func (c *adminController) setCC(newCC uint32) uint32 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	prevEN := c.cc & 0x01
 	newEN := newCC & 0x01
 	c.cc = newCC
-	c.ccWrites++
 
 	// CSTS layout per NVMe 1.3 §3.1.6:
 	//   bit 0  RDY — Ready
@@ -210,7 +210,7 @@ func (c *adminController) setCC(newCC uint32) (uint32, uint64) {
 		c.acre = false
 	}
 	// An abrupt shutdown is complete at once. A normal one stays in
-	// processing until completeShutdown, after the backend Sync (VWC=1).
+	// processing until every acknowledged write is synced (VWC=1).
 	switch newCC & ccSHNMask {
 	case 0:
 		if prevEN == 0 || newEN == 0 {
@@ -221,18 +221,55 @@ func (c *adminController) setCC(newCC uint32) (uint32, uint64) {
 	default:
 		c.csts = c.csts&^cstsSHSTMask | cstsSHSTComplete
 	}
-	return c.csts, c.ccWrites
+	return c.csts
 }
 
-// completeShutdown reports a normal shutdown complete if ccWrite is still the
-// last CC write.
-func (c *adminController) completeShutdown(ccWrite uint64) uint32 {
+// beginShutdownSync reports whether the caller has to run a Sync for the
+// normal shutdown just asked for. The shutdown completes at once when no
+// acknowledged write needs one, and is left to the Sync already running if
+// there is one.
+func (c *adminController) beginShutdownSync(canSync bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ccWrites == ccWrite && c.cc&ccSHNMask == ccSHNNormal {
+	if c.cc&ccSHNMask != ccSHNNormal {
+		return false
+	}
+	if c.shutdownSyncing {
+		c.shutdownAgain = true
+		return false
+	}
+	if _, unsynced := c.unsyncedWrites(); !unsynced || !canSync {
+		c.csts = c.csts&^cstsSHSTMask | cstsSHSTComplete
+		return false
+	}
+	c.shutdownSyncing = true
+	return true
+}
+
+// endShutdownSync records a shutdown Sync that covered the first acked writes,
+// or failed. A normal shutdown still asked for completes once every
+// acknowledged write is synced. It returns false when another Sync has to run:
+// for writes acknowledged meanwhile, or for a shutdown asked for again after a
+// Sync that failed.
+func (c *adminController) endShutdownSync(acked uint64, synced bool) bool {
+	if synced {
+		c.noteSynced(acked)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	again := c.shutdownAgain
+	c.shutdownAgain = false
+	if !synced && again {
+		return false
+	}
+	if synced && c.cc&ccSHNMask == ccSHNNormal {
+		if _, unsynced := c.unsyncedWrites(); unsynced {
+			return false
+		}
 		c.csts = c.csts&^cstsSHSTMask | cstsSHSTComplete
 	}
-	return c.csts
+	c.shutdownSyncing = false
+	return true
 }
 
 // noteWrite counts a write the controller acknowledged.
