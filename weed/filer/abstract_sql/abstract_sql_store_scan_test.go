@@ -58,6 +58,7 @@ func TestIsMissingColumnError(t *testing.T) {
 		`ERROR: relation "ghost" does not exist (SQLSTATE 42P01)`:            false,
 		`Error 1205 (HY000): Lock wait timeout exceeded`:                     false,
 		`failed to connect: server error: too many clients (SQLSTATE 53300)`: false,
+		`ERROR: permission denied for table backup-42703 (SQLSTATE 42501)`:   false,
 	} {
 		if got := isMissingColumnError(errors.New(msg)); got != want {
 			t.Errorf("%s: missing column %v, want %v", msg, got, want)

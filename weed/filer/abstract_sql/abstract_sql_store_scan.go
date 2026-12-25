@@ -362,13 +362,11 @@ func isMissingTableError(err error) bool {
 }
 
 // isMissingColumnError recognizes a missing column the same way: PostgreSQL
-// `column "x" does not exist` (SQLSTATE 42703), MySQL error 1054 (SQLSTATE
-// 42S22), SQLite "no such column".
+// SQLSTATE 42703, MySQL error 1054, SQLite "no such column". Each text has a
+// space, so the name of a bucket that the message quotes cannot match it.
 func isMissingColumnError(err error) bool {
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "42703") ||
-		(strings.Contains(msg, "column ") && strings.Contains(msg, "does not exist")) ||
-		strings.Contains(msg, "42s22") ||
+	return strings.Contains(msg, "(sqlstate 42703)") ||
 		strings.Contains(msg, "error 1054") ||
 		strings.Contains(msg, "no such column")
 }

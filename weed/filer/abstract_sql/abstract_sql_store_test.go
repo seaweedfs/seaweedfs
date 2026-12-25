@@ -113,7 +113,7 @@ func (g *recordingDDLGen) GetSqlDropTable(tableName string) string {
 	return "DROP"
 }
 
-func (g *recordingDDLGen) GetSqlFind(tableName string, key RowKey) (string, []interface{}) {
+func (g *recordingDDLGen) GetSqlListExclusive(tableName string, _, _, _ string, _ int64) (string, []interface{}) {
 	return "SELECT meta FROM " + tableName, nil
 }
 
@@ -206,6 +206,22 @@ func TestCreateTableWithoutDDLRefusesAForeignTable(t *testing.T) {
 	if err := store.CreateTable(context.Background(), "policies"); !errors.Is(err, errForeignTable) {
 		t.Errorf("CreateTable = %v, want %v", err, errForeignTable)
 	}
+
+	// A transaction may hold the only connection.
+	db.SetMaxOpenConns(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	mock.ExpectBegin()
+	txCtx, err := store.BeginTransaction(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock.ExpectQuery("SELECT meta FROM photos").WillReturnRows(sqlmock.NewRows([]string{"meta"}))
+	if _, bucket, _, err := store.getTxOrDB(txCtx, "/buckets/photos/a.jpg", false); err != nil || bucket != "photos" {
+		t.Errorf("getTxOrDB = %q, %v", bucket, err)
+	}
+	mock.ExpectRollback()
+	store.RollbackTransaction(txCtx)
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)
 	}

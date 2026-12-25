@@ -344,7 +344,7 @@ func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Ent
 		// Refuse a bucket that could not hold an object. A transaction may hold
 		// the only connection; there the first object finds out.
 		if dir, name := entry.FullPath.DirAndName(); dir == bucketsRoot && entry.IsDirectory() && isValidBucket(name) && ctx.Value("tx") == nil {
-			if err := store.checkTable(ctx, name); err != nil {
+			if err := store.checkTable(ctx, store.DB, name); err != nil {
 				return fmt.Errorf("insert %s: %w", entry.FullPath, err)
 			}
 		}
@@ -665,23 +665,26 @@ func (store *AbstractSqlStore) CreateTable(ctx context.Context, bucket string) e
 	if !store.SupportBucketTable {
 		return nil
 	}
+	db := TxOrDB(store.DB)
 	if !store.SkipDDL {
 		sql := store.SqlGenerator.GetSqlCreateTable(bucket)
 		if sql == "" {
 			return nil
 		}
-		if _, err := store.DB.ExecContext(ctx, sql); err != nil {
+		if _, err := db.ExecContext(ctx, sql); err != nil {
 			return err
 		}
+	} else if tx, ok := ctx.Value("tx").(*sql.Tx); ok {
+		db = store.txOf(ctx, tx) // it may hold the only connection
 	}
-	return store.checkTable(ctx, bucket)
+	return store.checkTable(ctx, db, bucket)
 }
 
 func (store *AbstractSqlStore) deleteTable(ctx context.Context, bucket string) error {
 	if !store.SupportBucketTable || store.SkipDDL {
 		return nil
 	}
-	if err := store.checkTable(ctx, bucket); errors.Is(err, errForeignTable) {
+	if err := store.checkTable(ctx, store.DB, bucket); errors.Is(err, errForeignTable) {
 		return nil
 	} else if err != nil {
 		return err
@@ -694,13 +697,14 @@ var errForeignTable = errors.New("the database has a table of this name that is 
 
 // checkTable returns errForeignTable if the table with a bucket's name holds
 // something else, such as the "users" and "policies" of the postgres
-// credential store: it lacks the columns of an entry.
-func (store *AbstractSqlStore) checkTable(ctx context.Context, bucket string) error {
+// credential store: it lacks the columns of an entry, all of which a listing
+// names.
+func (store *AbstractSqlStore) checkTable(ctx context.Context, db TxOrDB, bucket string) error {
 	if !store.SupportBucketTable || bucket == DEFAULT_TABLE {
 		return nil
 	}
-	sqlText, args := store.GetSqlFind(bucket, RowKey{})
-	rows, err := store.DB.QueryContext(ctx, sqlText, args...)
+	sqlText, args := store.GetSqlListExclusive(bucket, "/", "", "%", 0)
+	rows, err := db.QueryContext(ctx, sqlText, args...)
 	if err == nil {
 		rows.Next()
 		err = rows.Err()

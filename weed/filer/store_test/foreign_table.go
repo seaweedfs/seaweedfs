@@ -29,9 +29,10 @@ func TestForeignTable(t *testing.T, store filer.FilerStore, db *sql.DB) {
 		store.(filer.BucketAware).OnBucketDeletion(name)
 	}
 
-	_, err := db.Exec("CREATE TABLE policies (name VARCHAR(255) PRIMARY KEY, document VARCHAR(255))")
+	// It has some of an entry's columns, but no directory.
+	_, err := db.Exec("CREATE TABLE policies (path VARCHAR(255) PRIMARY KEY, name VARCHAR(255), meta VARCHAR(255))")
 	require.NoError(t, err)
-	_, err = db.Exec("INSERT INTO policies VALUES ('p1', '{}')")
+	_, err = db.Exec("INSERT INTO policies VALUES ('/p1', 'p1', '{}')")
 	require.NoError(t, err)
 
 	require.Error(t, store.InsertEntry(ctx, bucket("policies")), "a bucket that cannot hold an object")
