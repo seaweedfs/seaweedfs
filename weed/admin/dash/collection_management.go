@@ -196,6 +196,9 @@ func (s *AdminServer) GetClusterCollections() (*ClusterCollectionsData, error) {
 	}, nil
 }
 
+// allVolumesPage is a page size that holds every volume of a collection.
+const allVolumesPage = 1 << 30
+
 // GetCollectionDetails retrieves detailed information for a specific collection including volumes and EC volumes
 func (s *AdminServer) GetCollectionDetails(collectionName string, page int, pageSize int, sortBy string, sortOrder string) (*CollectionDetailsData, error) {
 	// Set defaults
@@ -219,7 +222,7 @@ func (s *AdminServer) GetCollectionDetails(collectionName string, page int, page
 	diskTypes := make(map[string]bool)
 
 	// Get regular volumes for this collection
-	regularVolumeData, err := s.GetClusterVolumes(1, 10000, "volume_id", "asc", collectionName) // Get all volumes
+	regularVolumeData, err := s.GetClusterVolumes(1, allVolumesPage, "volume_id", "asc", collectionName)
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +247,7 @@ func (s *AdminServer) GetCollectionDetails(collectionName string, page int, page
 	}
 
 	// Get EC volumes for this collection
-	ecVolumeData, err := s.GetClusterEcVolumes(1, 10000, "volume_id", "asc", collectionName) // Get all EC volumes
+	ecVolumeData, err := s.GetClusterEcVolumes(1, allVolumesPage, "volume_id", "asc", collectionName)
 	if err != nil {
 		return nil, err
 	}

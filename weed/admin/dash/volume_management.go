@@ -20,7 +20,7 @@ func (s *AdminServer) GetClusterVolumes(page int, pageSize int, sortBy string, s
 	if page < 1 {
 		page = 1
 	}
-	if pageSize < 1 || pageSize > 1000 {
+	if pageSize < 1 {
 		pageSize = 100
 	}
 	if sortBy == "" {
