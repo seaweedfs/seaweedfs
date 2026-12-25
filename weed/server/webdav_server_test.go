@@ -1361,6 +1361,44 @@ func TestCopyMoveGuardHandler_PutStatus(t *testing.T) {
 	assert.Empty(t, w.Body.String(), "a 204 carries no body")
 }
 
+// A partial PUT must not be stored as the whole file.
+func TestPutContentRange(t *testing.T) {
+	for _, c := range []struct {
+		contentRange string
+		chunked      bool
+		status       int
+	}{
+		{contentRange: "bytes 0-2/3", status: http.StatusNoContent},
+		{contentRange: "bytes 0-2/3", chunked: true, status: http.StatusNoContent},
+		{contentRange: "bytes 0-9/10", chunked: true, status: http.StatusMethodNotAllowed},
+		{contentRange: "bytes 0-1/2", chunked: true, status: http.StatusMethodNotAllowed},
+		{contentRange: "bytes 10-12/13", status: http.StatusBadRequest},
+		{contentRange: "bytes 10-12/13", chunked: true, status: http.StatusBadRequest},
+		{contentRange: "bytes 0-2/13", status: http.StatusBadRequest},
+		{contentRange: "bytes 0-2/13", chunked: true, status: http.StatusBadRequest},
+		{contentRange: "bytes 2-4/3", status: http.StatusBadRequest},
+		{contentRange: "bytes 0-2/*", status: http.StatusBadRequest},
+		{contentRange: "bytes 0-2/*", chunked: true, status: http.StatusBadRequest},
+		{contentRange: "bytes */3", status: http.StatusBadRequest},
+	} {
+		filer := newUploadFiler(t)
+		filer.existing = map[string]*filer_pb.Entry{"/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}}
+		filer.files = map[string]bool{"/f": true}
+		fs := newTestDavFS(t, filer)
+		fs.option.MaxMB = 1
+		req := httptest.NewRequest("PUT", "/f", strings.NewReader("abc"))
+		if c.chunked {
+			req.ContentLength = -1
+		}
+		req.Header.Set("Content-Range", c.contentRange)
+		rec := httptest.NewRecorder()
+		davHandler(fs).ServeHTTP(rec, req)
+		if stored := filer.req != nil; rec.Code != c.status || stored != (c.status == http.StatusNoContent) {
+			t.Errorf("Content-Range %q (chunked %v) = %d (stored %v), want %d", c.contentRange, c.chunked, rec.Code, stored, c.status)
+		}
+	}
+}
+
 // The 204 comes from the filer's create: replacing an existing entry (at
 // Close for a file the open found) flags the request context, a fresh create
 // does not.
