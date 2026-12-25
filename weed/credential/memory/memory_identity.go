@@ -303,6 +303,7 @@ func (store *MemoryStore) CreateAccessKey(ctx context.Context, username string, 
 	user.Credentials = append(user.Credentials, &iam_pb.Credential{
 		AccessKey: cred.AccessKey,
 		SecretKey: cred.SecretKey,
+		Status:    cred.Status,
 	})
 
 	// Index the access key
