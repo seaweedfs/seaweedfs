@@ -6736,9 +6736,7 @@ fn part_file_name(field: &multer::Field<'_>) -> Option<String> {
         .or_else(|| field.file_name().map(str::to_string))
 }
 
-/// Go's decode2231Enc for `filename*=charset'lang'percent-encoded`. A name
-/// with control characters is refused, as it would break the replica's part
-/// header.
+/// Go's decode2231Enc for `filename*=charset'lang'percent-encoded`.
 fn extended_file_name(disposition: &str) -> Option<String> {
     let mut params = Vec::new();
     let (mut start, mut quoted, mut escaped) = (0, false, false);
@@ -6784,7 +6782,7 @@ fn extended_file_name(disposition: &str) -> Option<String> {
     }
     String::from_utf8(decoded)
         .ok()
-        .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+        .filter(|name| !name.is_empty())
 }
 
 fn parse_content_disposition_filename(value: &str) -> Option<String> {
@@ -12510,18 +12508,26 @@ pub(crate) mod tests {
         }
     }
 
-    /// A name with line breaks must not end the headers of the part that goes to
-    /// the replicas, which would put the rest of it in front of the data.
-    #[test]
-    fn test_replica_upload_body_encodes_line_breaks_in_the_name() {
-        let (_, body) = replica_upload_body("a\r\n\r\nb.bin", "", None, None, b"data");
-        let body = String::from_utf8(body.to_vec()).unwrap();
-        let (head, data) = body.split_once("\r\n\r\n").unwrap();
-        assert!(
-            head.ends_with("filename*=utf-8''a%0D%0A%0D%0Ab.bin"),
-            "{head}"
-        );
-        assert!(data.starts_with("data\r\n--"), "{data}");
+    /// The replicas have to store the name the primary stores. One with line
+    /// breaks must not end the headers of its part, which would put the rest of
+    /// the name in front of the data.
+    #[tokio::test]
+    async fn test_replica_upload_body_round_trips_the_name() {
+        for name in [
+            "a.bin",
+            "a b.bin",
+            "\u{4e2d}.bin",
+            "a\u{85}b.bin",
+            "a\r\n\r\nb.bin",
+        ] {
+            let (content_type, body) = replica_upload_body(name, "", None, None, b"data");
+            let boundary = multer::parse_boundary(content_type).unwrap();
+            let body = futures::stream::iter([Ok::<_, std::convert::Infallible>(body)]);
+            let mut parts = multer::Multipart::new(body, boundary);
+            let part = parts.next_field().await.unwrap().unwrap();
+            assert_eq!(part_file_name(&part).as_deref(), Some(name));
+            assert_eq!(&part.bytes().await.unwrap()[..], b"data", "{name:?}");
+        }
     }
 
     #[test]
@@ -14543,6 +14549,10 @@ Content-Encoding: gzip\r\n\r\n"
             extended_file_name(r#"form-data; name="a\";b"; filename*=utf-8''x.txt"#),
             Some("x.txt".to_string())
         );
+        assert_eq!(
+            extended_file_name("form-data; filename*=utf-8''a%0D%0Ab.txt"),
+            Some("a\r\nb.txt".to_string())
+        );
         for value in [
             "form-data; filename=\"a.txt\"; name=file",
             "form-data; filename*=iso-8859-1''na%EFve.txt",
@@ -14551,7 +14561,6 @@ Content-Encoding: gzip\r\n\r\n"
             "form-data; filename*=utf-8''%FF",
             "form-data; filename*=na%C3%AFve.txt",
             "form-data; name=\"note; filename*=utf-8''decoy\"",
-            "form-data; filename*=utf-8''a%0D%0A%0D%0Ab.txt",
         ] {
             assert_eq!(extended_file_name(value), None, "{value}");
         }
