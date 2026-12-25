@@ -992,8 +992,8 @@ func evaluateArnCondition(block map[string]interface{}, evalCtx *EvaluationConte
 	return true
 }
 
-// conditionStrings returns the strings in a value of the policy or of the
-// request, and none for a missing or null one.
+// conditionStrings returns a value of the policy or of the request as strings,
+// and none for a missing, null or empty one.
 func conditionStrings(value interface{}) []string {
 	switch v := value.(type) {
 	case nil:
@@ -1005,8 +1005,10 @@ func conditionStrings(value interface{}) []string {
 	case []interface{}:
 		var values []string
 		for _, item := range v {
-			if value, ok := item.(string); ok {
-				values = append(values, value)
+			switch item.(type) {
+			case map[string]interface{}, []interface{}: // nothing to compare
+			default:
+				values = append(values, conditionStrings(item)...)
 			}
 		}
 		return values
@@ -2038,8 +2040,8 @@ func (e *PolicyEngine) evaluateBoolCondition(block map[string]interface{}, evalC
 // evaluateNullCondition evaluates null conditions
 func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalCtx *EvaluationContext) bool {
 	for key, expectedValues := range block {
-		value, exists := evalCtx.contextValue(key)
-		exists = exists && value != nil // a null claim
+		value, _ := evalCtx.contextValue(key)
+		exists := len(conditionStrings(value)) > 0
 
 		expectedNull := false
 		switch v := expectedValues.(type) {

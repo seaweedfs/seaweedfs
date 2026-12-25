@@ -368,6 +368,12 @@ func TestArnConditionsInDenyStatements(t *testing.T) {
 		{"Null", "true", null{}, EffectDeny},
 		{"Null", "false", null{}, EffectAllow},
 		{"Null", "false", dan, EffectDeny},
+		{"Null", "true", nil, EffectDeny},
+		{"Null", "false", nil, EffectAllow},
+		{"Null", "true", []interface{}{}, EffectDeny},
+		{"Null", "false", []interface{}{}, EffectAllow},
+		{"Null", "false", []interface{}{map[string]interface{}{}}, EffectAllow},
+		{"Null", "false", []interface{}{7.0}, EffectDeny},
 		{"ForAnyValue:ArnNotEquals", "arn:aws:iam::*:user/eve", nil, EffectAllow},
 	}
 	for _, tt := range tests {
