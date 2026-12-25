@@ -1434,11 +1434,19 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 						request.OExcl = outcome.noOverwrite
 						request.Condition = notLockedCondition()
 					}
-					checked := f.replacing && outcome != nil && outcome.checked != nil
+					// a conditional PUT stores only over the file it checked,
+					// or over the placeholder it created
+					var expected *filer_pb.Entry
+					if f.replacing && outcome != nil {
+						expected = outcome.checked
+					} else if f.createdEntry && outcome.conditional() {
+						expected = f.placeholder
+					}
+					checked := expected != nil
 					if checked {
 						request.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 							Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
-							ExpectedEntry: outcome.checked,
+							ExpectedEntry: expected,
 						}}}
 					}
 					resp, err := filer_pb.CreateEntryWithResponse(ctx, client, request)

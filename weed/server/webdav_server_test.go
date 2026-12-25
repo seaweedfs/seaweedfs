@@ -2553,6 +2553,69 @@ func TestConditionalPutReplacesOnlyTheCheckedFile(t *testing.T) {
 	}
 }
 
+// A conditional PUT that creates the file stores its upload only over the
+// placeholder it created: a file another writer stored there or a removal
+// while the body arrived stays, and the PUT answers 412. An unconditional PUT
+// still stores over it.
+func TestConditionalPutCreatesOnlyOverItsPlaceholder(t *testing.T) {
+	other := &filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}, Content: []byte("other")}
+	storeOther := func(f *racingPutFiler) { f.store(other) }
+	for _, tc := range []struct {
+		name, header, value string
+		body                string
+		meanwhile           func(f *racingPutFiler)
+		wantCode            int
+		wantContent         string
+	}{
+		{name: "nothing in between", header: "If-None-Match", value: "*", body: "AB", wantCode: http.StatusCreated},
+		{name: "another writer stores the path", header: "If-None-Match", value: "*", body: "AB", meanwhile: storeOther,
+			wantCode: http.StatusPreconditionFailed, wantContent: "other"},
+		{name: "another writer stores the path, If-None-Match a tag", header: "If-None-Match", value: `"x"`, body: "AB", meanwhile: storeOther,
+			wantCode: http.StatusPreconditionFailed, wantContent: "other"},
+		{name: "another writer removes the path", header: "If-None-Match", value: "*", body: "AB", meanwhile: func(f *racingPutFiler) { f.stored = nil },
+			wantCode: http.StatusPreconditionFailed},
+		// an empty body stores nothing at Close: the create at open was the PUT
+		{name: "empty body, another writer stores the path", header: "If-None-Match", value: "*", meanwhile: storeOther,
+			wantCode: http.StatusCreated, wantContent: "other"},
+		{name: "unconditional, another writer stores the path", body: "AB", meanwhile: storeOther, wantCode: http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, filer, volume := newRacingPutFS(t, 0)
+			body := &cutBody{data: tc.body, err: io.EOF}
+			if tc.meanwhile != nil {
+				body.atStart = func() {
+					filer.mu.Lock()
+					defer filer.mu.Unlock()
+					tc.meanwhile(filer)
+				}
+			}
+			req := httptest.NewRequest("PUT", "/f.txt", body)
+			if tc.header != "" {
+				req.Header.Set(tc.header, tc.value)
+			}
+			rec := httptest.NewRecorder()
+			davHandler(fs).ServeHTTP(rec, req)
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			if tc.wantCode != http.StatusPreconditionFailed && tc.body != "" {
+				assert.Equal(t, uint64(2), filer.stored.GetAttributes().GetFileSize(), "size of the stored file")
+				assert.Empty(t, volume.fileIds(), "chunks deleted")
+				return
+			}
+			if tc.wantContent == "" {
+				assert.Nil(t, filer.stored, "the path removed meanwhile")
+			} else {
+				assert.Equal(t, tc.wantContent, string(filer.stored.GetContent()), "the file stored meanwhile")
+			}
+			if tc.body != "" {
+				assert.ElementsMatch(t, []string{uploadFid(1)}, volume.fileIds(), "chunks deleted")
+			}
+		})
+	}
+}
+
 // vanishingFiler loses an entry once it has been looked up
 type vanishingFiler struct{ *uploadFiler }
 
