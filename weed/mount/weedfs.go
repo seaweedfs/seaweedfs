@@ -1872,9 +1872,8 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 			wfs.inodeToPath.RemovePathOf(holder, invalidation.RenamedTo)
 		}
 	}
-	if !wfs.inodeToPath.AddAlias(fh.inode, invalidation.RenamedTo) {
-		wfs.fhMap.SetRenamedTo(invalidation.RenamedTo, fh)
-	}
+	wfs.inodeToPath.AddAlias(fh.inode, invalidation.RenamedTo)
+	wfs.fhMap.SetRenamedTo(invalidation.RenamedTo, fh)
 }
 
 // replacedByAnotherFile reports whether stored is provably not the file base

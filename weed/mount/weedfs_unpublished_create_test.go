@@ -500,6 +500,7 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 		taken    bool          // a file made here since has the next name too
 		next     string        // it is renamed once more, to this
 		over     bool          // another file was looked up at the next name
+		forgot   bool          // its name here is forgotten before the next rename
 		path     util.FullPath
 		deleted  bool
 	}{
@@ -507,6 +508,7 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 		{name: "moved onto another one made since", tsNs: 1550, from: "file", to: "file.old", number: 77, taken: true, path: "/dir/file.old"},
 		{name: "moved past another one made since", tsNs: 1550, from: "file", to: "file.old", number: 77, taken: true, next: "file.last", path: "/dir/file.last"},
 		{name: "moved over a file looked up here", tsNs: 1550, from: "file", to: "file.old", number: 77, over: true, path: "/dir/file.old"},
+		{name: "moved on after its name here is forgotten", tsNs: 1550, from: "file", to: "file.old", number: 77, forgot: true, next: "file.last", path: "/dir/file.last"},
 		{name: "removed", tsNs: 1550, from: "file", number: 77, path: "/dir/file", deleted: true},
 		{name: "another file removed", tsNs: 1550, from: "file", number: 78, path: "/dir/file"},
 		{name: "removed before", tsNs: 1450, from: "file", number: 77, path: "/dir/file"},
@@ -552,6 +554,9 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 					wfs.inodeToPath.Forget(later, 1, nil, nil)
 				}
 				rename(c.tsNs, c.from, c.to, c.number)
+				if c.forgot {
+					wfs.inodeToPath.Forget(source, 1, nil, nil)
+				}
 				if c.next != "" {
 					rename(c.tsNs+50, c.to, c.next, c.number)
 				}
