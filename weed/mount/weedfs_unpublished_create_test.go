@@ -638,35 +638,45 @@ func TestPeerRenameOverTheNameALateRenameBroughtAnOpenFileTo(t *testing.T) {
 
 // A file a late rename brought to the name of one made since is reached only by
 // a note that does not cross a handover, so it holds the handover back until it
-// has a name here again.
+// has a name here again, or is deleted.
 func TestLatePeerRenameOfAnOpenFileHoldsHandoverBack(t *testing.T) {
-	wfs := newInvalidateTestWFS(t)
-	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), 1, false, false, 77, true)
-	moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: "other", Attributes: &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}}, 0, 0)
-	openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
-	rename := func(tsNs int64, from, to string) {
-		attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
-		applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
-			OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: to, Attributes: attributes}, NewParentPath: "/dir",
-		}})
-	}
-	heldBack := func() bool {
-		_, release, blockers := wfs.lockHandlesForHandover()
-		release()
-		for _, why := range blockers {
-			if strings.HasPrefix(why, string(moved.FullPath())+": a late rename left it") {
-				return true
+	for _, then := range []string{"renamed", "removed"} {
+		t.Run(then, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), 1, false, false, 77, true)
+			moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: "other", Attributes: &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}}, 0, 0)
+			openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+			rename := func(tsNs int64, from, to string) {
+				attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+				event := &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}}
+				if to != "" {
+					event.NewEntry, event.NewParentPath = &filer_pb.Entry{Name: to, Attributes: attributes}, "/dir"
+				}
+				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: event})
 			}
-		}
-		return false
-	}
+			heldBack := func() bool {
+				_, release, blockers := wfs.lockHandlesForHandover()
+				release()
+				for _, why := range blockers {
+					if strings.HasPrefix(why, string(moved.FullPath())+": a late rename left it") {
+						return true
+					}
+				}
+				return false
+			}
 
-	rename(1500, "other", "file")
-	if !heldBack() {
-		t.Error("the file a late rename left without a name here does not hold the handover back")
-	}
-	rename(1550, "file", "file.old")
-	if heldBack() {
-		t.Error("the file holds the handover back after it got a name here again")
+			rename(1500, "other", "file")
+			if !heldBack() {
+				t.Error("the file a late rename left without a name here does not hold the handover back")
+			}
+			if then == "renamed" {
+				rename(1550, "file", "file.old")
+			} else {
+				rename(1550, "file", "")
+			}
+			if heldBack() {
+				t.Errorf("the file holds the handover back after it was %s", then)
+			}
+		})
 	}
 }

@@ -147,8 +147,9 @@ func (wfs *WFS) lockHandlesForHandover() (handles []*FileHandle, release func(),
 		if why := fh.handoverBlocker(); why != "" {
 			blockers.add("%s", why)
 		}
-		// The note that leads a late rename to it does not cross.
-		if _, status := wfs.inodeToPath.GetPath(fh.inode); status != fuse.OK && wfs.fhMap.IsRenamedTo(fh) {
+		// The note that leads a late rename to it does not cross; a deleted
+		// file needs it no more.
+		if _, status := wfs.inodeToPath.GetPath(fh.inode); status != fuse.OK && !fh.isDeleted && wfs.fhMap.IsRenamedTo(fh) {
 			blockers.add("%s: a late rename left it without a name here", fh.FullPath())
 		}
 	}
