@@ -699,12 +699,17 @@ func (store *AbstractSqlStore) deleteTable(ctx context.Context, bucket string) e
 	if !store.SupportBucketTable || store.SkipDDL {
 		return nil
 	}
-	if err := store.checkTable(ctx, store.DB, bucket); errors.Is(err, errForeignTable) {
+	conn, err := store.DB.Conn(ctx) // one connection, as in CreateTable
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := store.checkTable(ctx, conn, bucket); errors.Is(err, errForeignTable) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	_, err := store.DB.ExecContext(ctx, store.SqlGenerator.GetSqlDropTable(bucket))
+	_, err = conn.ExecContext(ctx, store.SqlGenerator.GetSqlDropTable(bucket))
 	return err
 }
 
