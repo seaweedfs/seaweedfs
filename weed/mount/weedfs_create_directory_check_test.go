@@ -21,10 +21,14 @@ type directoryCheckFiler struct {
 	capabilities    []string
 	capabilitiesErr error
 	silent          bool            // no answer to GetFilerConfiguration
+	asked           int             // calls of GetFilerConfiguration, under mu
 	skips           map[string]bool // by the entry's name, under mu
 }
 
 func (s *directoryCheckFiler) GetFilerConfiguration(ctx context.Context, _ *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	s.mu.Lock()
+	s.asked++
+	s.mu.Unlock()
 	if s.silent {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -54,7 +58,8 @@ func TestCreatesHaveAnOlderFilerCheckTheirDirectory(t *testing.T) {
 		silent       bool
 		skip         bool
 	}{
-		{name: "a filer that looks for it", capabilities: []string{filer_pb.CapabilityCreateChecksDirectory}, skip: true},
+		{name: "filers that look for it", capabilities: []string{filer_pb.OfEveryFiler(filer_pb.CapabilityCreateChecksDirectory)}, skip: true},
+		{name: "a filer that looks for it beside an older one", capabilities: []string{filer_pb.CapabilityCreateChecksDirectory}},
 		{name: "an older filer", capabilities: []string{filer_pb.CapabilityRenameNoReplace}},
 		{name: "a filer that cannot tell", err: status.Error(codes.Unimplemented, "GetFilerConfiguration")},
 		{name: "a filer that does not answer", silent: true},
@@ -96,6 +101,9 @@ func TestCreatesHaveAnOlderFilerCheckTheirDirectory(t *testing.T) {
 			if !maps.Equal(fake.skips, want) {
 				t.Fatalf("creates that skip the parents: %v, want %v", fake.skips, want)
 			}
+			if fake.asked != 1 {
+				t.Fatalf("the filer was asked %d times what it can do, want once for all the creates", fake.asked)
+			}
 		})
 	}
 }
@@ -117,7 +125,7 @@ func TestCreateNoticesAnOlderFilerAfterANewerOne(t *testing.T) {
 			fake := &directoryCheckFiler{exclusiveCreateFiler: newExclusiveCreateFiler(), skips: map[string]bool{}}
 			wfs, _ := newCreateTestWFS(t)
 			startFakeFiler(t, wfs, fake)
-			wfs.filerCapsNow.Store(&filerCapabilities{names: []string{filer_pb.CapabilityCreateChecksDirectory}, readAt: time.Now().Add(-tc.age), filer: tc.filer})
+			wfs.filerCapsNow.Store(&filerCapabilities{names: []string{filer_pb.OfEveryFiler(filer_pb.CapabilityCreateChecksDirectory)}, readAt: time.Now().Add(-tc.age), filer: tc.filer})
 
 			if st := wfs.Mkdir(make(chan struct{}), &fuse.MkdirIn{InHeader: createIn(0).InHeader, Mode: 0o755}, "directory", &fuse.EntryOut{}); st != fuse.OK {
 				t.Fatalf("Mkdir = %v", st)

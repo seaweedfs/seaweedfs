@@ -57,20 +57,21 @@ func (wfs *WFS) filerHasCapability(ctx context.Context, name string) (bool, erro
 // filerNowHas says whether the filer has a capability that its replies do not
 // confirm. Nothing else tells then of a filer that was downgraded, or of a
 // failover to an older one: what a filer advertised is trusted for
-// filerCapsRecheck only, even if it has name, and only for that filer. The
-// filer is asked once, and counts as an older one if it does not answer within
-// filerCapsWait.
+// filerCapsRecheck only, even if it has name, and only for that filer. One
+// that cannot tell, or not within filerCapsWait, counts as an older one for as
+// long: the next operation is not to wait for the answer again.
 func (wfs *WFS) filerNowHas(ctx context.Context, name string) bool {
 	filer := atomic.LoadInt32(&wfs.option.filerIndex)
 	caps := wfs.filerCapsNow.Load()
 	if caps == nil || caps.filer != filer || time.Since(caps.readAt) >= filerCapsRecheck {
 		asked := &filerCapabilities{filer: filer}
-		if err := wfs.callFiler(ctx, false, filerCapsWait, wfs.option.FilerAddresses[filer].ToGrpcAddress(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		err := wfs.callFiler(ctx, false, filerCapsWait, wfs.option.FilerAddresses[filer].ToGrpcAddress(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 			asked.names = resp.GetCapabilities()
 			return err
-		}); err != nil {
-			return false
+		})
+		if err != nil && ctx.Err() != nil {
+			return false // the caller gave up, which says nothing about the filer
 		}
 		asked.readAt = time.Now()
 		wfs.filerCapsNow.Store(asked)
@@ -84,9 +85,10 @@ func (wfs *WFS) filerNowHas(ctx context.Context, name string) bool {
 // quarter of a second late of one that another mount deleted or moved away. A
 // filer with CapabilityCreateChecksDirectory notices. An older one stores the
 // entry where no listing shows it, unless it is asked to check the parents,
-// and then makes the directory again as well.
+// and then makes the directory again as well. While one of the filers is older,
+// all are asked: the create may go to that one.
 func (wfs *WFS) checkDirectoryOn(ctx context.Context, request *filer_pb.CreateEntryRequest) {
-	if !wfs.filerNowHas(ctx, filer_pb.CapabilityCreateChecksDirectory) {
+	if !wfs.filerNowHas(ctx, filer_pb.OfEveryFiler(filer_pb.CapabilityCreateChecksDirectory)) {
 		request.SkipCheckParentDirectory = false
 	}
 }
