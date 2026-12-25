@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -58,7 +59,7 @@ func (c *commandFsMv) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 		return err
 	}
 
-	sourceDir, sourceName := util.FullPath(sourcePath).DirAndName()
+	sourceDir, sourceName := util.FullPath(strings.TrimRight(sourcePath, "/")).DirAndName()
 
 	destinationDir, destinationName := util.FullPath(destinationPath).DirAndName()
 

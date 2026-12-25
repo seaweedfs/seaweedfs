@@ -130,6 +130,12 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 	includeLastFile := req.InclusiveStartFrom
 	snapshotTsNs := req.SnapshotTsNs
 	listCtx := filer.WithReplicaRead(stream.Context())
+	// An expired entry is read again, chunks included, before it is deleted.
+	if req.OmitChunks {
+		listCtx = filer_pb.WithChunksOmitted(listCtx)
+	} else if req.ChunksAsEtag {
+		listCtx = filer_pb.WithChunksAsEtag(listCtx)
+	}
 	if snapshotTsNs != 0 {
 		// a later page of a listing a filer gave a position: it must hold here too
 		listCtx = filer.WithPrimaryRead(listCtx)
@@ -153,8 +159,7 @@ func (fs *FilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream file
 				// it. Most stores fold the chunk extents into FileSize when they
 				// decode, but one that keeps entries as JSON rather than as an
 				// encoded Entry never re-derives it, and the caller would be
-				// left with a zero. The entries are still read whole, because
-				// expiring one here deletes its data and that needs the chunks.
+				// left with a zero.
 				if pbEntry.Attributes != nil {
 					pbEntry.Attributes.FileSize = filer.FileSize(pbEntry)
 				}
@@ -381,7 +386,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 			}, nil
 		}
 		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, current) {
-			glog.V(3).InfofCtx(ctx, "CreateEntry %s: precondition failed: %v", fullpath, req.Condition)
+			glog.V(3).InfofCtx(ctx, "CreateEntry %s: precondition failed", fullpath)
 			return &filer_pb.CreateEntryResponse{
 				Error:     "precondition failed",
 				ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED,
@@ -706,6 +711,9 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 				var e error
 				resp, e = client.ObjectTransaction(withCallerAuthContext(ctx), forwarded)
+				if e == nil {
+					fs.awaitOwnerEvents(ctx, owner, resp.GetLogTsNs())
+				}
 				return e
 			})
 		})
@@ -1810,7 +1818,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 			return nil
 		}
 		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, entry) {
-			glog.V(3).InfofCtx(ctx, "UpdateEntry %s: precondition failed: %v", fullpath, req.Condition)
+			glog.V(3).InfofCtx(ctx, "UpdateEntry %s: precondition failed", fullpath)
 			refusal = status.Errorf(codes.FailedPrecondition, "precondition failed: %s", fullpath)
 			return nil
 		}

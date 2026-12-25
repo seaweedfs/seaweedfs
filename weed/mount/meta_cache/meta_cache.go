@@ -85,6 +85,15 @@ type MetaCache struct {
 	// instead of a record per child.
 	dirVersionFloors map[util.FullPath]int64
 
+	// renameHolds are the new names of the directories this mount is renaming,
+	// heldEvents the events that wait for that, and heldNames what else those
+	// are about: true, and false for the directories above. See
+	// HoldEventsOfRename.
+	renameHoldsMu sync.Mutex
+	renameHolds   []util.FullPath
+	heldEvents    []metadataApplyRequest
+	heldNames     map[util.FullPath]bool
+
 	// newDirs are the directories this mount is making, each with whether the
 	// event of an entry in it came meanwhile.
 	newDirs map[util.FullPath]bool
@@ -168,6 +177,7 @@ const (
 	metadataPurgeDir
 	metadataDiscardBuilds
 	metadataSectionRefresh
+	metadataReleaseRename
 	metadataShutdown
 )
 
@@ -180,6 +190,7 @@ type metadataApplyRequest struct {
 	snapshotTsNs int64
 	sections     *sectionList    // the completed build's section table
 	refresh      *sectionRefresh // one section re-listing to reconcile
+	renamedTo    util.FullPath   // of the ended rename whose held events are applied
 	resetFn      func()
 	done         chan error
 }
@@ -1690,6 +1701,15 @@ func (mc *MetaCache) enqueueAndWait(ctx context.Context, req metadataApplyReques
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-mc.applyDone:
+		// The loop ended. It answered what it found in the queue, not a
+		// request that came after.
+		select {
+		case err := <-req.done:
+			return err
+		default:
+			return ErrClosed
+		}
 	}
 }
 
@@ -1740,6 +1760,9 @@ func (mc *MetaCache) drainApplyCh() {
 func (mc *MetaCache) handleApplyRequest(req metadataApplyRequest) error {
 	switch req.kind {
 	case metadataApplyEvent:
+		if mc.holdForRename(req) {
+			return nil
+		}
 		return mc.applyMetadataResponseNow(req.ctx, req.resp, req.options)
 	case metadataBeginBuild:
 		return mc.beginDirectoryBuildNow(req.buildPath)
@@ -1759,6 +1782,9 @@ func (mc *MetaCache) handleApplyRequest(req metadataApplyRequest) error {
 		return nil
 	case metadataSectionRefresh:
 		return mc.applySectionRefreshNow(req.ctx, req.buildPath, req.refresh)
+	case metadataReleaseRename:
+		mc.releaseRenameNow(req.renamedTo)
+		return nil
 	case metadataShutdown:
 		return nil
 	default:

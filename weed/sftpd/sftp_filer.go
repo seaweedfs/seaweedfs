@@ -747,21 +747,39 @@ func (fs *SftpServer) listDir(r *sftp.Request) (sftp.ListerAt, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := fs.checkFilePermission(absPath, "list"); err != nil {
-		return nil, err
-	}
 	if r.Method == "Stat" || r.Method == "Lstat" {
+		w := fs.openUpload(absPath)
 		entry, err := fs.getEntry(absPath)
+		// A new file is stored on close, but its open handle already has it:
+		// sshfs stats the path before create(2) returns.
+		isNew := errors.Is(err, os.ErrNotExist) && w != nil && w.opened == nil && !w.exclusive
+		if isNew {
+			entry, err = &filer_pb.Entry{Name: path.Base(absPath), Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), Uid: w.uid, Gid: w.gid}}, nil
+		}
+		if err == nil && w != nil && !entry.IsDirectory {
+			var filled bool
+			if filled, err = w.stat(entry); err == nil && isNew && !filled {
+				// closed since the lookup, or an unchanged copy Close skips
+				entry, err = fs.getEntry(absPath)
+			}
+		}
+		// Decide on the entry returned, which a new upload's stat made up or
+		// found stored once it closed.
+		if err == nil {
+			err = fs.checkEntryPermission(absPath, entry, "list")
+		} else if errors.Is(err, os.ErrNotExist) {
+			if denied := fs.checkFilePermission(absPath, "list"); denied != nil {
+				err = denied
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
-		if w := fs.openUpload(absPath); w != nil && !entry.IsDirectory {
-			if err := w.stat(entry); err != nil {
-				return nil, err
-			}
-		}
 		fi := &EnhancedFileInfo{FileInfo: FileInfoFromEntry(entry), uid: entry.Attributes.Uid, gid: entry.Attributes.Gid}
 		return listerat([]os.FileInfo{fi}), nil
+	}
+	if err := fs.checkFilePermission(absPath, "list"); err != nil {
+		return nil, err
 	}
 	return fs.listAllPages(absPath)
 }

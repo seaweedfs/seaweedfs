@@ -8883,7 +8883,7 @@ fn read_all_needles_of_volume(
         };
         let scanned = plan.scan_records(proceed, |record| {
             next = Some(record.offset + record.bytes.len() as u64);
-            if record.size.0 <= 0 {
+            if record.size.0 < 0 {
                 return Ok(ControlFlow::Continue(()));
             }
             // A stale copy's parse error must not fail the stream.
@@ -15671,6 +15671,21 @@ mod tests {
                 b"first-overwrite".as_slice()
             ]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_read_all_needles_includes_empty_files() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        write_volume_needle(&service, 10, b"");
+        write_volume_needle(&service, 20, b"kept");
+
+        let items = collect_read_all(read_all_needles_stream(&service, vec![1]).await).await;
+        let needles: Vec<(u64, Vec<u8>)> = items
+            .into_iter()
+            .map(|r| r.unwrap())
+            .map(|n| (n.needle_id, n.needle_blob))
+            .collect();
+        assert_eq!(needles[1..], [(10, vec![]), (20, b"kept".to_vec())]);
     }
 
     // A deleted needle keeps its offset in the needle map, for readDeleted.

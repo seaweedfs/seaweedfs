@@ -168,6 +168,7 @@ func (store *HbaseStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPa
 
 	scanner := store.Client.Scan(scan)
 	defer scanner.Close()
+	decode := filer.ListedEntryDecoder(ctx)
 	for {
 		res, scanErr := scanner.Next()
 		if scanErr == io.EOF {
@@ -207,7 +208,7 @@ func (store *HbaseStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPa
 		entry := &filer.Entry{
 			FullPath: fullpath,
 		}
-		if decodeErr := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(value)); decodeErr != nil {
+		if decodeErr := decode(entry, util.MaybeDecompressData(value)); decodeErr != nil {
 			err = decodeErr
 			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
 			break

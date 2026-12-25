@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -119,6 +120,18 @@ func newSignedPostRequest(t *testing.T, key string) *http.Request {
 // CheckPostPolicy accepts them.
 func newSignedPostRequestFor(t *testing.T, key, accessKey, secretKey string, extraFields map[string]string) *http.Request {
 	t.Helper()
+	return signedPostRequest(t, key, accessKey, secretKey, []byte("payload"), extraFields)
+}
+
+// newSignedPostRequestWithFile is newSignedPostRequest with the file and the
+// extra fields chosen by the caller.
+func newSignedPostRequestWithFile(t *testing.T, key string, file []byte, extraFields map[string]string) *http.Request {
+	t.Helper()
+	return signedPostRequest(t, key, postAuthzAccessKey, postAuthzSecretKey, file, extraFields)
+}
+
+func signedPostRequest(t *testing.T, key, accessKey, secretKey string, file []byte, extraFields map[string]string) *http.Request {
+	t.Helper()
 
 	now := time.Now().UTC()
 	amzDate := now.Format(iso8601Format)
@@ -163,7 +176,7 @@ func newSignedPostRequestFor(t *testing.T, key, accessKey, secretKey string, ext
 	require.NoError(t, writer.WriteField("x-amz-signature", signature))
 	filePart, err := writer.CreateFormFile("file", "payload.txt")
 	require.NoError(t, err)
-	_, err = filePart.Write([]byte("payload"))
+	_, err = filePart.Write(file)
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
 
@@ -495,6 +508,64 @@ func TestPostPolicyBucketHandlerAutoCreatesMissingBucket(t *testing.T) {
 		stored = append(stored, data...)
 	}
 	assert.Contains(t, string(stored), "payload", "the file body must reach the assigned volume")
+}
+
+// filenameOnEveryField resends a POST Object form with a filename on each part,
+// as HTTP libraries do when the whole form is passed to them as files.
+func filenameOnEveryField(t *testing.T, r *http.Request, extra map[string]string) *http.Request {
+	t.Helper()
+	reader, err := r.MultipartReader()
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	write := func(name string, value []byte) {
+		part, err := writer.CreateFormFile(name, name)
+		require.NoError(t, err)
+		_, err = part.Write(value)
+		require.NoError(t, err)
+	}
+	for name, value := range extra {
+		write(name, []byte(value))
+	}
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		value, err := io.ReadAll(part)
+		require.NoError(t, err)
+		write(part.FormName(), value)
+	}
+	require.NoError(t, writer.Close())
+	req := httptest.NewRequest(http.MethodPost, r.URL.Path, &buf)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	return mux.SetURLVars(req, mux.Vars(r))
+}
+
+// Signature, policy and key are read from fields that carry a filename, and the
+// policy still refuses a field it has no condition for.
+func TestPostPolicyBucketHandlerReadsFieldsWithFilenames(t *testing.T) {
+	s3a, filer := newPostAclWriterServer(t)
+	signed := func() *http.Request {
+		return newSignedPostRequestFor(t, "uploads/pic.png", postAuthzAccessKey, postAuthzSecretKey,
+			map[string]string{"x-amz-meta-color": "blue"})
+	}
+
+	rec := httptest.NewRecorder()
+	s3a.PostPolicyBucketHandler(rec, filenameOnEveryField(t, signed(), map[string]string{"x-amz-meta-extra": "1"}))
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "Extra input fields: X-Amz-Meta-Extra")
+
+	rec = httptest.NewRecorder()
+	s3a.PostPolicyBucketHandler(rec, filenameOnEveryField(t, signed(), nil))
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	entry := filer.entries["/buckets/"+postAuthzBucket+"/uploads/pic.png"]
+	require.NotNil(t, entry)
+	assert.Equal(t, "blue", string(entry.Extended["X-Amz-Meta-Color"]))
 }
 
 // A non-admin signer keeps the PUT semantics: the upload itself is authorized

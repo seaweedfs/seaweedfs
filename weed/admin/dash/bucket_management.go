@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -373,9 +374,8 @@ func (s *AdminServer) CreateBucket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate bucket name (basic validation)
-	if len(req.Name) < 3 || len(req.Name) > 63 {
-		writeJSONError(w, http.StatusBadRequest, "Bucket name must be between 3 and 63 characters")
+	if err := s3bucket.VerifyS3BucketName(req.Name); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -720,23 +720,35 @@ func (s *AdminServer) CreateS3BucketWithObjectLock(bucketName string, quotaBytes
 	}
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		bucketsParent, bucketsName := util.FullPath(filerConfig.BucketsPath).DirAndName()
-		err := filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
+		resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: bucketsParent,
-			Entry: &filer_pb.Entry{
-				Name:        bucketsName,
-				IsDirectory: true,
-				Attributes: &filer_pb.FuseAttributes{
-					FileMode: uint32(0755 | os.ModeDir), // Directory mode
-					Uid:      uint32(1000),
-					Gid:      uint32(1000),
-					Crtime:   time.Now().Unix(),
-					Mtime:    time.Now().Unix(),
-					TtlSec:   0,
-				},
-			},
+			Name:      bucketsName,
 		})
-		// Ignore error if directory already exists
-		if err != nil && !strings.Contains(err.Error(), "already exists") && !strings.Contains(err.Error(), "existing entry") {
+		if err == nil && !resp.Entry.IsDirectory {
+			return fmt.Errorf("%s is not a directory", filerConfig.BucketsPath)
+		}
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			err = filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
+				Directory: bucketsParent,
+				Entry: &filer_pb.Entry{
+					Name:        bucketsName,
+					IsDirectory: true,
+					Attributes: &filer_pb.FuseAttributes{
+						FileMode: uint32(0755 | os.ModeDir), // Directory mode
+						Uid:      uint32(1000),
+						Gid:      uint32(1000),
+						Crtime:   time.Now().Unix(),
+						Mtime:    time.Now().Unix(),
+						TtlSec:   0,
+					},
+				},
+				OExcl: true,
+			})
+			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+				err = nil
+			}
+		}
+		if err != nil {
 			return fmt.Errorf("failed to create %s directory: %w", filerConfig.BucketsPath, err)
 		}
 

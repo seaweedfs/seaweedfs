@@ -17,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -94,6 +95,11 @@ func indexMembers(t *testing.T, store *UniversalRedis2Store, dir util.FullPath) 
 		t.Fatalf("read directory index of %s: %v", dir, err)
 	}
 	return members
+}
+
+func TestListingLeavesOutChunks(t *testing.T) {
+	store, dir := newTestStore(t, "")
+	store_test.TestListingLeavesOutChunks(t, &Redis2Store{UniversalRedis2Store: UniversalRedis2Store{Client: store.Client}}, dir)
 }
 
 func TestListDirectoryEntriesRemovesOrphanedIndexMembers(t *testing.T) {

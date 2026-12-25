@@ -75,12 +75,30 @@ func (c *commandVolumeConfigureReplication) Do(args []string, commandEnv *Comman
 	}
 
 	vid := needle.VolumeId(*volumeIdInt)
+	if vid > 0 && !hasVolume(topologyInfo, uint32(vid)) {
+		return fmt.Errorf("volume %d not found", vid)
+	}
 	volumeFilter, err := getVolumeFilter(replicaPlacement, uint32(vid), *collectionPattern)
 	if err != nil {
 		return err
 	}
 
 	return configureReplicationOnVolumeServers(commandEnv, topologyInfo, volumeFilter, replicaPlacement.String(), *maxParallelization)
+}
+
+// hasVolume reports whether any server holds the volume or a shard of it.
+func hasVolume(topologyInfo *master_pb.TopologyInfo, volumeId uint32) (found bool) {
+	eachDataNode(topologyInfo, func(_ DataCenterId, _ RackId, dn *master_pb.DataNodeInfo) {
+		for _, disk := range dn.DiskInfos {
+			for _, v := range disk.VolumeInfos {
+				found = found || v.Id == volumeId
+			}
+			for _, shards := range disk.EcShardInfos {
+				found = found || shards.Id == volumeId
+			}
+		}
+	})
+	return
 }
 
 func configureReplicationOnVolumeServers(commandEnv *CommandEnv, topologyInfo *master_pb.TopologyInfo, volumeFilter func(*master_pb.VolumeInformationMessage) bool, replication string, maxParallelization int) error {

@@ -99,7 +99,7 @@ func SaveInsideFiler(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 		})
 	} else if err == nil {
 		entry := resp.Entry
-		if !setInlineContent(entry, content, contentMd5) {
+		if !SetInlineContent(entry, content, contentMd5) {
 			return nil
 		}
 		err = filer_pb.UpdateEntry(ctx, client, &filer_pb.UpdateEntryRequest{
@@ -111,13 +111,13 @@ func SaveInsideFiler(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 	return err
 }
 
-// setInlineContent makes content the whole of entry's data. The entry may have
+// SetInlineContent makes content the whole of entry's data. The entry may have
 // been written in chunks, by a mount, WebDAV or SFTP: those are dropped, for
 // the filer to free on the update as on any overwrite. Left beside the
 // content, they keep the file's size and are what the filer's HTTP GET, SFTP
 // and S3 serve, while the filer itself and WebDAV read the content. It reports
 // false, and changes nothing, when the entry holds just that content already.
-func setInlineContent(entry *filer_pb.Entry, content, contentMd5 []byte) (changed bool) {
+func SetInlineContent(entry *filer_pb.Entry, content, contentMd5 []byte) (changed bool) {
 	if bytes.Equal(entry.Content, content) && bytes.Equal(entry.GetAttributes().GetMd5(), contentMd5) && len(entry.GetChunks()) == 0 {
 		return false
 	}

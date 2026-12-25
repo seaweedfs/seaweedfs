@@ -35,6 +35,7 @@ type policyTestFilerServer struct {
 	afterListEntry       func(string, string)
 	beforeDelete         func(string, string) error
 	beforeUpdate         func(string, string) error
+	beforeCreate         func(string, string) error
 }
 
 const filerEtcAuthTestKey = "filer-etc-auth-test-key-32-bytes-long"
@@ -158,12 +159,30 @@ func (s *policyTestFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, st
 }
 
 func (s *policyTestFilerServer) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	s.mu.RLock()
+	beforeCreate := s.beforeCreate
+	s.mu.RUnlock()
+	if beforeCreate != nil {
+		if err := beforeCreate(req.Directory, req.Entry.Name); err != nil {
+			return nil, err
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	key := filerEntryKey(req.Directory, req.Entry.Name)
-	if _, found := s.entries[key]; found && req.OExcl {
+	current, found := s.entries[key]
+	if found && req.OExcl {
 		return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrEntryAlreadyExists.Error(), ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
+	}
+	for _, c := range req.GetCondition().GetClauses() {
+		if c.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL {
+			return nil, status.Errorf(codes.Unimplemented, "condition %v", c.Kind)
+		}
+		if !proto.Equal(current, c.ExpectedEntry) {
+			return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrPreconditionFailed.Error(), ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
 	}
 	s.entries[key] = cloneEntry(req.Entry)
 	return &filer_pb.CreateEntryResponse{}, nil
