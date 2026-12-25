@@ -1351,6 +1351,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// on addressing a moved inode by nodeid whether or not anything holds it
 	// open.
 	handled, replacedInode, detached := wfs.invalidateOpenFileHandle(invalidation)
+	wfs.followFromTakenName(invalidation)
 	if len(invalidation.LiveHardLinkId) > 0 && !wfs.ownEvent(invalidation) {
 		wfs.hardLinkLostName(invalidation)
 	}
@@ -1836,6 +1837,36 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	fh.baseEntry.Store(proto.Clone(candidate).(*filer_pb.Entry))
 	fh.advanceEntryVersion(candidateTsNs, 0)
 	return
+}
+
+// followFromTakenName applies a rename or a delete to the handle of a file that
+// a late rename brought to the event's path while a file made since had it here:
+// the name leads to that one, so the handle is found by the file's number.
+func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
+	inode := invalidation.FileInode()
+	if inode == 0 || invalidation.RenamedTo == "" && !invalidation.Deleted {
+		return
+	}
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	if !open {
+		return
+	}
+	lock := wfs.fhLockTable.AcquireLock("followFromTakenName", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	fh.entryLock.Lock()
+	defer fh.entryLock.Unlock()
+	if _, status := wfs.inodeToPath.GetPath(inode); status == fuse.OK ||
+		fh.followedRename.to != invalidation.Path || fh.followedRename.tsNs >= invalidation.TsNs {
+		return
+	}
+	if invalidation.Deleted {
+		fh.isDeleted = true
+		fh.deleteEpoch++
+		wfs.dropNameLease(fh)
+		return
+	}
+	wfs.inodeToPath.AddAlias(inode, invalidation.RenamedTo)
+	wfs.followRename(fh, invalidation.RenamedTo, invalidation.TsNs)
 }
 
 // replacedByAnotherFile reports whether stored is provably not the file base
