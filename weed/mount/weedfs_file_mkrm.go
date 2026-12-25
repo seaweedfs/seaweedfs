@@ -965,7 +965,7 @@ func (wfs *WFS) dropVacatedName(rename meta_cache.EntryInvalidation, fileInode u
 		holds := fh.holdsFileOf(rename)
 		if holds {
 			wfs.followRename(fh, rename.RenamedTo, rename.TsNs)
-			wfs.fhMap.SetRenamedTo(rename.RenamedTo, fh)
+			wfs.noteRenamedTo(fh, rename.RenamedTo, rename.TsNs)
 		}
 		fh.entryLock.Unlock()
 		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)

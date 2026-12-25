@@ -586,6 +586,8 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 // Another mount renames a file over the name a late rename brought a file open
 // here to, while a file made here since has the name. The open file is
 // destroyed as by a rename over its inode: its handle must not publish there.
+// A rename there before, whose event comes late, destroyed the other file
+// instead, and the open one follows its next rename.
 func TestPeerRenameOverTheNameALateRenameBroughtAnOpenFileTo(t *testing.T) {
 	for _, c := range []struct {
 		name      string
@@ -597,6 +599,7 @@ func TestPeerRenameOverTheNameALateRenameBroughtAnOpenFileTo(t *testing.T) {
 		{name: "renamed over from a name not known here", tsNs: 1550, destroyed: true},
 		{name: "renamed over by a file open here", tsNs: 1550, incoming: "open", destroyed: true},
 		{name: "renamed over before", tsNs: 1450, incoming: "looked up"},
+		{name: "renamed over before by a file open here", tsNs: 1450, incoming: "open"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
@@ -610,18 +613,24 @@ func TestPeerRenameOverTheNameALateRenameBroughtAnOpenFileTo(t *testing.T) {
 					incoming, _, _, _ = wfs.fhMap.AcquireFileHandle(wfs, third, &filer_pb.Entry{Name: "third", Attributes: &filer_pb.FuseAttributes{Inode: 79, Crtime: 1}}, 0, 0)
 				}
 			}
-			rename := func(tsNs int64, from string, number uint64) {
+			rename := func(tsNs int64, from, to string, number uint64) {
 				attributes := &filer_pb.FuseAttributes{Inode: number, Crtime: 1}
 				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
-					OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: "file", Attributes: attributes}, NewParentPath: "/dir",
+					OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: to, Attributes: attributes}, NewParentPath: "/dir",
 				}})
 			}
 
-			rename(1500, "other", 77)
-			rename(c.tsNs, "third", 79)
+			rename(1500, "other", "file", 77)
+			rename(c.tsNs, "third", "file", 79)
+			if !c.destroyed {
+				rename(1600, "file", "final", 77)
+			}
 
 			if moved.isDeleted != c.destroyed {
 				t.Errorf("the file renamed over is marked deleted %v, want %v", moved.isDeleted, c.destroyed)
+			}
+			if path := moved.FullPath(); !c.destroyed && path != "/dir/final" {
+				t.Errorf("the file renamed on publishes at %q", path)
 			}
 			if path := fh.FullPath(); path != "/dir/file" || fh.isDeleted {
 				t.Errorf("the new file publishes at %q, deleted %v", path, fh.isDeleted)
@@ -629,7 +638,7 @@ func TestPeerRenameOverTheNameALateRenameBroughtAnOpenFileTo(t *testing.T) {
 			if holder, _ := wfs.inodeToPath.GetInode("/dir/file"); holder != later {
 				t.Errorf("the name leads to inode %d, want the new file's %d", holder, later)
 			}
-			if incoming != nil && (incoming.FullPath() != "/dir/file" || incoming.isDeleted || wfs.fhMap.FindRenamedTo("/dir/file") != incoming) {
+			if incoming != nil && (incoming.FullPath() != "/dir/file" || incoming.isDeleted != !c.destroyed || (wfs.fhMap.FindRenamedTo("/dir/file") == incoming) != c.destroyed) {
 				t.Errorf("the file renamed over it publishes at %q, deleted %v", incoming.FullPath(), incoming.isDeleted)
 			}
 		})

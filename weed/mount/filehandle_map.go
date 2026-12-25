@@ -17,14 +17,20 @@ type FileHandleToInode struct {
 	fh2inode map[FileHandleId]uint64
 	// renamedTo has the open files a late rename brought to a name that leads
 	// to a file made since here, by that name.
-	renamedTo map[util.FullPath]*FileHandle
+	renamedTo map[util.FullPath]renamedNote
+}
+
+// renamedNote is an open file noted by the name the rename at tsNs brought it to.
+type renamedNote struct {
+	fh   *FileHandle
+	tsNs int64
 }
 
 func NewFileHandleToInode() *FileHandleToInode {
 	return &FileHandleToInode{
 		inode2fh:  make(map[uint64]*FileHandle),
 		fh2inode:  make(map[FileHandleId]uint64),
-		renamedTo: make(map[util.FullPath]*FileHandle),
+		renamedTo: make(map[util.FullPath]renamedNote),
 	}
 }
 
@@ -45,22 +51,27 @@ func (i *FileHandleToInode) FindFileHandle(inode uint64) (fh *FileHandle, found 
 	return
 }
 
-// SetRenamedTo notes fh, unless it is closed by now, by the name a rename
-// brought its file to. It gives up its previous one.
-func (i *FileHandleToInode) SetRenamedTo(name util.FullPath, fh *FileHandle) {
+// SetRenamedTo notes fh, unless it is closed by now, by the name the rename at
+// tsNs brought its file to. It gives up its previous one. Another file a later
+// rename brought there keeps the name, and SetRenamedTo reports false.
+func (i *FileHandleToInode) SetRenamedTo(name util.FullPath, fh *FileHandle, tsNs int64) bool {
 	i.Lock()
 	defer i.Unlock()
 	i.dropRenamedTo(fh)
-	if i.inode2fh[fh.inode] == fh {
-		i.renamedTo[name] = fh
+	if noted, found := i.renamedTo[name]; found && noted.tsNs > tsNs {
+		return false
 	}
+	if i.inode2fh[fh.inode] == fh {
+		i.renamedTo[name] = renamedNote{fh: fh, tsNs: tsNs}
+	}
+	return true
 }
 
 // FindRenamedTo returns the handle noted by the name, or nil.
 func (i *FileHandleToInode) FindRenamedTo(name util.FullPath) *FileHandle {
 	i.RLock()
 	defer i.RUnlock()
-	return i.renamedTo[name]
+	return i.renamedTo[name].fh
 }
 
 // IsRenamedTo reports whether fh is noted by a name a rename brought it to.
@@ -68,7 +79,7 @@ func (i *FileHandleToInode) IsRenamedTo(fh *FileHandle) bool {
 	i.RLock()
 	defer i.RUnlock()
 	for _, noted := range i.renamedTo {
-		if noted == fh {
+		if noted.fh == fh {
 			return true
 		}
 	}
@@ -77,7 +88,7 @@ func (i *FileHandleToInode) IsRenamedTo(fh *FileHandle) bool {
 
 // dropRenamedTo needs the lock held.
 func (i *FileHandleToInode) dropRenamedTo(fh *FileHandle) {
-	maps.DeleteFunc(i.renamedTo, func(_ util.FullPath, noted *FileHandle) bool { return noted == fh })
+	maps.DeleteFunc(i.renamedTo, func(_ util.FullPath, noted renamedNote) bool { return noted.fh == fh })
 }
 
 // FindHardLink returns the open handles on the file hardLinkId names,

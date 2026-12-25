@@ -1873,6 +1873,9 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 		return
 	}
 	wfs.followRename(fh, invalidation.RenamedTo, invalidation.TsNs)
+	if !wfs.noteRenamedTo(fh, invalidation.RenamedTo, invalidation.TsNs) {
+		return
+	}
 	// The rename destroyed a file looked up at the new name, as MovePath has
 	// it. One open there has a handle that tells.
 	if holder, taken := wfs.inodeToPath.GetInode(invalidation.RenamedTo); taken && holder != fh.inode {
@@ -1881,7 +1884,19 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 		}
 	}
 	wfs.inodeToPath.AddAlias(fh.inode, invalidation.RenamedTo)
-	wfs.fhMap.SetRenamedTo(invalidation.RenamedTo, fh)
+}
+
+// noteRenamedTo notes the handle by the name the rename at tsNs brought its file
+// to. A later rename that brought another file there destroyed this one, which
+// it marks deleted, reporting false. Caller holds fh's lock.
+func (wfs *WFS) noteRenamedTo(fh *FileHandle, name util.FullPath, tsNs int64) bool {
+	if wfs.fhMap.SetRenamedTo(name, fh, tsNs) {
+		return true
+	}
+	fh.isDeleted = true
+	fh.deleteEpoch++
+	wfs.dropNameLease(fh)
+	return false
 }
 
 // followedOnlyTo reports whether the handle, not deleted, has no name here and
