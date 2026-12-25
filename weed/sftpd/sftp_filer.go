@@ -745,9 +745,6 @@ func (fs *SftpServer) listDir(r *sftp.Request) (sftp.ListerAt, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := fs.checkFilePermission(absPath, "list"); err != nil {
-		return nil, err
-	}
 	if r.Method == "Stat" || r.Method == "Lstat" {
 		w := fs.openUpload(absPath)
 		entry, err := fs.getEntry(absPath)
@@ -764,15 +761,23 @@ func (fs *SftpServer) listDir(r *sftp.Request) (sftp.ListerAt, error) {
 				entry, err = fs.getEntry(absPath)
 			}
 		}
-		if err == nil && isNew {
-			// the permission check found no file here and went by the parent
+		// Decide on the entry returned, which a new upload's stat made up or
+		// found stored once it closed.
+		if err == nil {
 			err = fs.checkEntryPermission(absPath, entry, "list")
+		} else if errors.Is(err, os.ErrNotExist) {
+			if denied := fs.checkFilePermission(absPath, "list"); denied != nil {
+				err = denied
+			}
 		}
 		if err != nil {
 			return nil, err
 		}
 		fi := &EnhancedFileInfo{FileInfo: FileInfoFromEntry(entry), uid: entry.Attributes.Uid, gid: entry.Attributes.Gid}
 		return listerat([]os.FileInfo{fi}), nil
+	}
+	if err := fs.checkFilePermission(absPath, "list"); err != nil {
+		return nil, err
 	}
 	return fs.listAllPages(absPath)
 }

@@ -578,8 +578,7 @@ func TestStatNewUploadClosedMeanwhile(t *testing.T) {
 		if key != "/buckets/b/new.txt" {
 			return
 		}
-		// the first lookup is the permission check
-		if lookups++; lookups == 2 {
+		if lookups++; lookups == 1 {
 			go func() { closed <- f.Close() }()
 			for upload.mu.TryLock() { // until Close holds it
 				upload.mu.Unlock()
@@ -647,7 +646,7 @@ func TestStatNewUploadChecksFilePermission(t *testing.T) {
 				if key != "/buckets/b/new.txt" {
 					return
 				}
-				if lookups++; lookups == 2 {
+				if lookups++; lookups == 1 {
 					go func() { closed <- f.Close() }()
 					for upload.mu.TryLock() {
 						upload.mu.Unlock()
@@ -666,5 +665,27 @@ func TestStatNewUploadChecksFilePermission(t *testing.T) {
 		if err := <-closed; err != nil {
 			t.Errorf("close: %v", err)
 		}
+	}
+}
+
+// The parent may be written but not listed, the new file may be listed: a
+// stat of the open upload is allowed, as it is once the file is stored.
+func TestStatNewUploadListableInUnlistableParent(t *testing.T) {
+	rw := newRWTest(t, PermWrite)
+	rw.fs.user.Permissions["/buckets/b/new.txt"] = []string{PermList, PermWrite}
+	f, err := rw.client.OpenFile("/b/new.txt", os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if info, err := rw.client.Lstat("/b/new.txt"); err != nil {
+		t.Errorf("lstat of the open upload: %v", err)
+	} else if info.Size() != 0 || info.Mode() != 0o644 {
+		t.Errorf("lstat = %d bytes, mode %v, want 0 bytes, mode 0644", info.Size(), info.Mode())
+	}
+	if _, err := rw.client.Lstat("/b/other.txt"); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("lstat of a missing file in an unlistable folder = %v, want permission denied", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
 	}
 }
