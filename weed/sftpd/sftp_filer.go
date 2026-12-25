@@ -670,6 +670,26 @@ func (fs *SftpServer) checkSetStat(absPath string, entry *filer_pb.Entry, flags 
 	if flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && entry.SSEType() != filer_pb.SSEType_NONE {
 		return errEncryptedContent
 	}
+	return fs.checkOwnerStat(entry.GetAttributes(), flags, attrs)
+}
+
+// checkOwnerStat refuses what chown(2) and chmod(2) leave to root: another
+// owner or group, and a setuid or setgid bit on a file of another user.
+func (fs *SftpServer) checkOwnerStat(stored *filer_pb.FuseAttributes, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
+	p := fs.currentPrincipal()
+	if p == nil {
+		return errPermissionDenied
+	}
+	if p.Superuser() {
+		return nil
+	}
+	if flags.UidGid && (attrs.UID != stored.GetUid() || attrs.GID != stored.GetGid()) {
+		return errPermissionDenied
+	}
+	added := attrs.FileMode() & (os.ModeSetuid | os.ModeSetgid) &^ os.FileMode(stored.GetFileMode())
+	if flags.Permissions && added != 0 && p.Uid() != stored.GetUid() {
+		return errPermissionDenied
+	}
 	return nil
 }
 

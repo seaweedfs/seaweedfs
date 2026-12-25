@@ -397,6 +397,68 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
 	}
 }
 
+// The mount shows owner and mode to local users, so as with chown(2) and
+// chmod(2) only a superuser gives a file away or makes the file of another
+// user setuid. A write permission on the path is enough for the rest.
+func TestSetstatOwnerNeedsSuperuser(t *testing.T) {
+	const uidGid, permissions = 0x2, 0x4
+	setstat := func(name string, flags uint32, attrs ...uint32) *sftp.Request {
+		r := sftp.NewRequest("Setstat", "/b/"+name)
+		r.Flags = flags
+		for _, a := range attrs {
+			r.Attrs = binary.BigEndian.AppendUint32(r.Attrs, a)
+		}
+		return r
+	}
+	tests := []struct {
+		name    string
+		request *sftp.Request
+		allowed bool // for alice, uid and gid 1000
+	}{
+		{"own file to root", setstat("own", uidGid, 0, 0), false},
+		{"own file to another group", setstat("own", uidGid, 1000, 0), false},
+		{"own file, same owner", setstat("own", uidGid, 1000, 1000), true},
+		{"own file setuid", setstat("own", permissions, 0104755), true},
+		{"file of root taken over", setstat("roots", uidGid, 1000, 1000), false},
+		{"file of root, plain mode", setstat("roots", permissions, 0100600), true},
+		{"file of root setuid", setstat("roots", permissions, 0104755), false},
+		{"file of root setgid", setstat("roots", permissions, 0102755), false},
+		{"file of root stays setuid", setstat("roots-setuid", permissions, 0104700), true},
+	}
+	for _, username := range []string{"alice", "root"} {
+		for _, tt := range tests {
+			t.Run(username+" "+tt.name, func(t *testing.T) {
+				fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+					"/buckets/b":              {Name: "b", IsDirectory: true},
+					"/buckets/b/own":          {Name: "own", Attributes: &filer_pb.FuseAttributes{Uid: 1000, Gid: 1000, FileMode: 0644}},
+					"/buckets/b/roots":        {Name: "roots", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}},
+					"/buckets/b/roots-setuid": {Name: "roots-setuid", Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSetuid | 0755)}},
+				})
+				fs.user.Username = username
+				err := fs.dispatchCmd(tt.request)
+				if allowed := tt.allowed || username == "root"; allowed != (err == nil) || allowed != (fake.lastUpdate != nil) {
+					t.Errorf("err %v, stored %v; want allowed %v", err, fake.lastUpdate != nil, allowed)
+				}
+			})
+		}
+	}
+
+	t.Run("open upload", func(t *testing.T) {
+		fs, _ := newLockTestServer(t, map[string]*filer_pb.Entry{"/buckets/b": {Name: "b", IsDirectory: true}})
+		open := sftp.NewRequest("Put", "/b/new")
+		open.Flags = 0x1a // write, create, truncate
+		if _, err := fs.newFileWriter(open); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.dispatchCmd(setstat("new", uidGid, 0, 0)); !errors.Is(err, errPermissionDenied) {
+			t.Errorf("chown of an open upload to root: %v", err)
+		}
+		if err := fs.dispatchCmd(setstat("new", uidGid|permissions, 1000, 1000, 0100600)); err != nil {
+			t.Errorf("chown of an open upload to its own user: %v", err)
+		}
+	})
+}
+
 // A setstat names only the path, so it can't pick between two uploads open
 // on the same one and goes to the stored entry instead.
 func TestSetstatWithTwoUploadsOnOnePath(t *testing.T) {

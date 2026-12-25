@@ -152,6 +152,12 @@ func (w *SeaweedSftpFileWriter) setStat(flags sftp.FileAttrFlags, attrs *sftp.Fi
 	if w.closed {
 		return false, nil
 	}
+	owner := w.ownerOver(w.opened)
+	if err := w.fs.checkOwnerStat(owner, flags, attrs); err != nil {
+		return true, err
+	}
+	// the upload keeps the owner by itself
+	flags.UidGid = flags.UidGid && (attrs.UID != owner.GetUid() || attrs.GID != owner.GetGid())
 	if flags.Size {
 		if err := w.tmpFile.Truncate(int64(attrs.Size)); err != nil {
 			return true, err
@@ -164,6 +170,15 @@ func (w *SeaweedSftpFileWriter) setStat(flags sftp.FileAttrFlags, attrs *sftp.Fi
 	w.changed = true // the upload on close applies it
 	w.setStats = append(w.setStats, fileStat{flags: flags, attrs: attrs})
 	return true, nil
+}
+
+// ownerOver returns the attributes with the owner the upload has once stored
+// over existing: the owner of that file, or the user for a new one.
+func (w *SeaweedSftpFileWriter) ownerOver(existing *filer_pb.Entry) *filer_pb.FuseAttributes {
+	if existing != nil {
+		return existing.GetAttributes()
+	}
+	return &filer_pb.FuseAttributes{Uid: w.uid, Gid: w.gid}
 }
 
 // stat applies the buffering upload to entry: the size written so far and
@@ -382,6 +397,10 @@ func (w *SeaweedSftpFileWriter) upload(size int64, stats []fileStat) error {
 		mode = perm
 	}
 	for _, st := range stats {
+		// the file may have changed hands since the client set these
+		if err := w.fs.checkOwnerStat(w.ownerOver(existing), st.flags, st.attrs); err != nil {
+			return err
+		}
 		if st.flags.Permissions {
 			mode = st.attrs.FileMode().Perm()
 		}
