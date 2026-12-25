@@ -196,6 +196,31 @@ func TestResolveAggReadHoldTsNs(t *testing.T) {
 	}
 }
 
+// Asking for the hold takes a lock that all subscribers and all peer streams
+// share, so it is not done for an entry that the last answer lets through. An
+// entry is never held on an old answer.
+func TestLastKnownHoldAsksOnlyForLaterEntries(t *testing.T) {
+	watermark, asked := int64(100), 0
+	hold := lastKnownHold(func() int64 { asked++; return watermark })
+	check := func(entryTsNs int64, wantHeld bool, wantAsked int) {
+		t.Helper()
+		if held := entryTsNs > hold(entryTsNs); held != wantHeld || asked != wantAsked {
+			t.Fatalf("entry %d with the watermark at %d: held %v after asking %d times, want %v after %d", entryTsNs, watermark, held, asked, wantHeld, wantAsked)
+		}
+	}
+	for entryTsNs := int64(1); entryTsNs <= 100; entryTsNs++ {
+		check(entryTsNs, false, 1)
+	}
+	check(101, true, 2)
+	check(101, true, 3)
+	watermark = 200
+	check(101, false, 4)
+	check(200, false, 4)
+	watermark = 0 // a peer joins: what was complete through 200 still is
+	check(150, false, 4)
+	check(201, true, 5)
+}
+
 func TestPreviousMinuteEndTsNs(t *testing.T) {
 	ts := time.Date(2026, 7, 29, 12, 34, 56, 789, time.UTC)
 	want := time.Date(2026, 7, 29, 12, 33, 59, 999999999, time.UTC).UnixNano()
