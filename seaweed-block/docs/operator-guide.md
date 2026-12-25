@@ -313,7 +313,8 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
   its source snapshot: that snapshot and the source volume cannot be deleted until the target is deleted.
 
   Alert on local free space. On a full local disk, a Linux guest's writes fail after about 75 s with an I/O error
-  (EREMOTEIO), and the guest file system may then go read-only. Tell the two cases apart before acting:
+  (EREMOTEIO; seen in a test of a volume started with a `blockmaster`, not a deadline), and the guest file system
+  may then go read-only. Tell the two cases apart before acting:
   - **Refused before any store I/O** (the creation refusal above, which names both numbers): free space and start
     the unit again.
   - **A write or sync to the local store failed** (kernel write errors on the disk, or an `io_error` status unless
@@ -326,7 +327,9 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
     [after a local write or sync error](operations-manual.md#after-a-local-write-or-sync-error) and the
     [v1.1.4 notes](releases/v1.1.4.md#known-issue-restarting-a-volume-after-a-local-disk-write-error).
 - **`--host-limit-dir`:** keep it on a local file system with free space. When it cannot be written, background cuts
-  are refused (they fail closed); the seal at stop still runs.
+  are refused (they fail closed). If the limiter cannot admit ordinary cuts, scheduled and default manual checkpoints
+  can fall behind. In a test with that directory's disk full, a manual cut reported `outcome_unknown` without naming
+  the full disk. If you see this answer, check the free space there.
 - **SeaweedFS space:** every cut and snapshot stores the chunks that changed since the previous one. Space comes
   back only by the holder's cleaning and then a SeaweedFS vacuum (below). An upload interrupted before its filer entry is
   created can leave an unreferenced needle; include this crash-window overhead in space accounting.
@@ -373,9 +376,13 @@ default) can expire the host's slots; keep host clocks synchronized.
     still fetching its chunks skips it.
 - **For a newer recovery point:** set `--chunk-capture-interval` (at least 5 minutes), or take a snapshot before
   risky work.
-- **What does not publish:** a stop, a lease revocation and a lease expiry publish nothing. Only a cut, a snapshot or
-  a seal (`ops chunk detach --plain`) does. `systemctl stop` of a volume does not cut: before a stop after which the
-  host might not come back (maintenance, an upgrade), run `sw-block ops chunk cut` first.
+- **What does not publish, for a volume without a name:** a stop, a lease revocation and a lease expiry publish
+  nothing. Only a cut, a snapshot or a seal (`ops chunk detach --plain`) does. `systemctl stop` of such a volume
+  does not cut: before a stop after which the host might not come back (maintenance, an upgrade), run
+  `sw-block ops chunk cut` first.
+  A stalled local disk can delay the drain during stop or detach. Neither a host timeout nor process exit proves
+  the drain completed. For a named volume, [README step 8](../README.md#quick-start) says what its last line
+  proves.
 - **When SeaweedFS is unavailable** (the filer or a volume server is down):
   - Guest I/O continues from the local disk; in the tests no guest command failed, and every answer came within the
     test's 20 s bound (about 2 s at the slowest in the one measured run; that run's record was not kept).

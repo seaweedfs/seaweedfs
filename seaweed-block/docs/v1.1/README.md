@@ -5,8 +5,13 @@ became the page of Block 1.2. It covers what 1.2's front page does not: the two 
 local block, and the replicated network block preview), volumes that are started with a `blockmaster`, iSCSI,
 the Kubernetes CSI driver, restoring a snapshot into new volumes, and the `sw-block mini` trial.
 
-Existing volumes still start through blockmaster. A fresh retry after a failed checkpoint can upload everything
-again. Named volumes of 1.2 have their own way. The command's words choose, and there is no fallback from one to
+Block 1.2 is not validated with volumes, records or stores created by a 1.1.x release and promises no upgrade path
+from 1.1.x. Keep such volumes and their store on 1.1.x binaries; do not point 1.2 binaries at a 1.1.x store. If a
+volume's record has the wrong format or lacks the creation details required for a named volume, starting that volume
+by name fails with exit 78 (`named_open_refused`). The record stays unchanged and no volume data is created.
+
+Volumes without a name start only with the `blockmaster`; a fresh attempt after a failed checkpoint can upload
+everything again, for them too. Named volumes of 1.2 have their own way. The command's words choose, and there is no fallback from one to
 the other. For 1.2 see the
 [front page](../../README.md).
 

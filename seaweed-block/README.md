@@ -382,14 +382,19 @@ more often on this same path, not from a second mode.
 
 ## Coming from v1.1.x
 
-Volumes created before 1.2 keep their own way: they have their own namespace and start only with the
-`blockmaster`, as before. One change applies to them too: a fresh attempt after a failed cut can upload everything
-again (before 1.2 a retry reused the completed uploads); a cut whose outcome is unknown may settle without uploading
+Block 1.2 is not validated with volumes, records or stores created by a 1.1.x release and promises no upgrade path
+from 1.1.x. Keep such volumes and their store on 1.1.x binaries; do not point 1.2 binaries at a 1.1.x store. If a
+volume's record has the wrong format or lacks the creation details required for a named volume, starting that volume
+by name fails with exit 78 (`named_open_refused`). The record stays unchanged and no volume data is created.
+
+Volumes without a name have their own namespace and start only with the `blockmaster`. A fresh attempt after a
+failed cut can upload everything again, for them too; a cut whose outcome is unknown may settle without uploading
 again. A large first cut of a big volume can therefore cost its whole upload again per failed attempt. A cut has no
 total time limit, only a no-progress window (`sw-block ops chunk cut --timeout`, 60 s by default), so the cure is to
-let one cut run, then stop, seal or detach the small tail. Named volumes have theirs. The command's words choose, and there is no fallback from
-one to the other. The two modes of v1.1.x, the replicated preview and its figures, iSCSI, the Kubernetes CSI
-driver and the v1.1.x quick start are on [the page of the v1.1.x line](docs/v1.1/README.md).
+let one cut run, then stop, seal or detach the small tail. Named volumes have their own namespace. The command's
+words choose, and there is no fallback from one to the other. The two modes of v1.1.x, the replicated preview and
+its figures, iSCSI, the Kubernetes CSI driver and the v1.1.x quick start are on
+[the page of the v1.1.x line](docs/v1.1/README.md).
 
 ## Documentation
 

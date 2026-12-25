@@ -879,6 +879,10 @@ A deleted name is never created again. To delete the restored volume `v2`:
    sw-block ops chunk detach --plain --volume v2 --status-addr 127.0.0.1:9213 --timeout 120s
    ```
 
+   After a successful plain detach, the same running holder may return retryable `cut_busy` (`detach_in_progress`)
+   for the original `--timeout` plus 5 s from completion. That refusal changes nothing. Busy alone does not prove a
+   seal.
+
 2. **Revoke its lease and wait for the holder's acknowledgement.** Do not stop the holder yourself: it acknowledges
    and exits 0 on its own. Repeat `show` until it prints `recorded ACK: r1@E HEAD generation G`, with
    `lease state: revoking` (or `expired`, about 20 s later). Then disable the unit so that it does not start at boot:
