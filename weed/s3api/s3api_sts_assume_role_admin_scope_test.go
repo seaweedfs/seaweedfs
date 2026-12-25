@@ -149,6 +149,19 @@ func TestAssumeRole_SelfAssumptionKeepsScopeOfInlinePolicy(t *testing.T) {
 		{strings.ReplaceAll(dataPlanePolicy, `"s3:*"`, `["s3:*","iam:*"]`), true},
 	} {
 		manager := newTestSTSIntegrationManager(t)
+		// A role with the user's name, which the session was not issued for.
+		require.NoError(t, manager.CreatePolicy(ctx, "", "IAMAdmin", &policy.PolicyDocument{
+			Version:   "2012-10-17",
+			Statement: []policy.Statement{{Effect: "Allow", Action: []string{"iam:*"}, Resource: []string{"*"}}},
+		}))
+		require.NoError(t, manager.CreateRole(ctx, "", "dev", &integration.RoleDefinition{
+			RoleName: "dev",
+			TrustPolicy: &policy.PolicyDocument{
+				Version:   "2012-10-17",
+				Statement: []policy.Statement{{Effect: "Allow", Principal: "arn:aws:iam::" + defaultAccountID + ":user/other", Action: []string{"sts:AssumeRole"}}},
+			},
+			AttachedPolicies: []string{"IAMAdmin"},
+		}))
 		iam := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{
 			Name:        "dev",
 			Credentials: []*iam_pb.Credential{{AccessKey: "devkey", SecretKey: "devsecret"}},
@@ -173,10 +186,11 @@ func TestAssumeRole_SelfAssumptionKeepsScopeOfInlinePolicy(t *testing.T) {
 		session, err := manager.GetSTSService().ValidateSessionToken(ctx, resp.Result.Credentials.SessionToken)
 		require.NoError(t, err)
 		allowed := func(action, resource string) bool {
-			ok, _ := manager.IsActionAllowed(ctx, &integration.ActionRequest{
+			ok, err := manager.IsActionAllowed(ctx, &integration.ActionRequest{
 				Principal: session.Principal, Action: action, Resource: resource, SessionToken: resp.Result.Credentials.SessionToken,
 				RequestContext: session.RequestContext, PolicyNames: session.Policies,
 			})
+			require.NoError(t, err)
 			return ok
 		}
 		assert.True(t, allowed("s3:PutObject", "arn:aws:s3:::bucket/key"), tt.document)
