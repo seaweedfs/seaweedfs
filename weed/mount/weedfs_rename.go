@@ -1188,6 +1188,13 @@ func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamR
 // the file's inode: a name the table maps to another file is left alone. tsNs
 // is the rename's log position.
 func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_pb.EventNotification, fileInode uint64, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock, tsNs int64) {
+	// Noted before the new name leads to the file: the late event of an earlier
+	// one there finds it from then on.
+	if inode, found := wfs.inodeToPath.GetInode(oldPath); found {
+		if fh, open := wfs.fhMap.FindFileHandle(inode); open {
+			fh.renamedTsNs.Store(event.GetNewEntry().GetCommitTsNs())
+		}
+	}
 	sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath, fileInode)
 	if sourceInode != 0 {
 		fh, foundFh := wfs.fhMap.FindFileHandle(sourceInode)

@@ -1808,6 +1808,10 @@ type EntryInvalidation struct {
 	// Signatures from the event. The filer that logged it appends its own, so
 	// this identifies the clock domain TsNs belongs to.
 	Signatures []int32
+	// MutationTsNs is the commit stamp of the change, which the entry it stored
+	// has as well. TsNs is later if the log was past that place already. It is
+	// TsNs for an event without a stamp, and 0 for locally built ones.
+	MutationTsNs int64
 	// WasDirectory records what used to be at a vacated path. Entry is nil
 	// once the path is empty, so this is the only thing left saying whether a
 	// directory or a file went away.
@@ -2441,7 +2445,8 @@ func metadataDeleteFragment(resp *filer_pb.SubscribeMetadataResponse) *filer_pb.
 			OldEntry:   oldEntry,
 			Signatures: resp.EventNotification.Signatures,
 		},
-		TsNs: resp.TsNs,
+		TsNs:         resp.TsNs,
+		MutationTsNs: resp.MutationTsNs,
 	}
 }
 
@@ -2487,7 +2492,8 @@ func metadataCreateFragment(resp *filer_pb.SubscribeMetadataResponse) *filer_pb.
 			NewParentPath: newDir,
 			Signatures:    resp.EventNotification.Signatures,
 		},
-		TsNs: resp.TsNs,
+		TsNs:         resp.TsNs,
+		MutationTsNs: resp.MutationTsNs,
 	}
 }
 
@@ -2614,6 +2620,10 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 
 	var invalidations []EntryInvalidation
 	signatures := message.Signatures
+	mutationTsNs := resp.MutationTsNs
+	if mutationTsNs == 0 {
+		mutationTsNs = resp.TsNs
+	}
 	if message.OldEntry != nil && message.NewEntry != nil {
 		oldKey := util.NewFullPath(resp.Directory, message.OldEntry.Name)
 		// Normalize NewParentPath: empty means same directory as resp.Directory
@@ -2630,10 +2640,10 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 			if left.GetAttributes() == nil {
 				left = message.NewEntry
 			}
-			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
-			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
+			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
+			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
 		} else {
-			invalidation := EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry)
+			invalidation := EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures}.identifiedBy(message.NewEntry)
 			if !bytes.Equal(message.OldEntry.HardLinkId, message.NewEntry.HardLinkId) {
 				invalidation.LiveHardLinkId = liveHardLinkId(message.OldEntry)
 			}
@@ -2648,12 +2658,12 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 			newDir = message.NewParentPath
 		}
 		newKey := util.NewFullPath(newDir, message.NewEntry.Name)
-		invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
+		invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
 	}
 
 	if filer_pb.IsDelete(resp) && message.OldEntry != nil {
 		oldKey := util.NewFullPath(resp.Directory, message.OldEntry.Name)
-		invalidation := EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Deleted: true, Signatures: signatures, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(message.OldEntry)
+		invalidation := EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Deleted: true, Signatures: signatures, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(message.OldEntry)
 		invalidation.LiveHardLinkId = liveHardLinkId(message.OldEntry)
 		invalidations = append(invalidations, invalidation)
 	}

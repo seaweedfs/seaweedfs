@@ -1613,6 +1613,16 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		return
 	}
 
+	// Nor is what had the name before the filer stored the handle's file. An
+	// event about that can come late, for a file created, opened or renamed here
+	// since. Taken for one of another file that has the name now, it would have
+	// the handle marked deleted, and what is written from then on would be
+	// dropped without an error. If the handle's file has no inode number, the
+	// event may be about that very file.
+	if held, _, _ := fh.fileIdentity(); held != 0 && held != invalidation.Inode && fh.storedAfter(invalidation) {
+		return
+	}
+
 	// An event about another file that had this name is not about the one the
 	// handle holds. A writer that renames tmp files into place recreates the
 	// name every few seconds, and a delayed event about the earlier file, this

@@ -122,6 +122,10 @@ type FileHandle struct {
 	// event, whose ordering the subscription already provides.
 	entryVersionSignature atomic.Int32
 
+	// renamedTsNs is the commit stamp of the last rename of the file made here.
+	// The base keeps the stamp from before it.
+	renamedTsNs atomic.Int64
+
 	// baseEntry snapshots the filer state last installed or acknowledged.
 	// Local writes move the live entry away from it, so "is this event new"
 	// must be judged here, not against the live entry. Always store a clone.
@@ -741,7 +745,18 @@ func (fh *FileHandle) tookNameAfter(rename meta_cache.EntryInvalidation) bool {
 	if fh.unpublishedCreate() {
 		return rename.TsNs < time.Unix(crtime+2, 0).UnixNano()
 	}
-	return rename.TsNs < fh.entryVersionTsNs.Load() && sameClockDomain(fh.entryVersionSignature.Load(), rename.Signatures)
+	return fh.storedAfter(rename) ||
+		rename.TsNs < fh.entryVersionTsNs.Load() && sameClockDomain(fh.entryVersionSignature.Load(), rename.Signatures)
+}
+
+// storedAfter reports whether the filer stored the handle's file, or renamed it
+// for this mount, after the change was made, going by the commit stamps. Unlike
+// the positions in two filers' logs these compare: filers take them by the
+// fastest of their clocks, unless that is far off. A hard-linked file can have
+// been stored by another of its names, which tells nothing.
+func (fh *FileHandle) storedAfter(change meta_cache.EntryInvalidation) bool {
+	base := fh.baseEntry.Load()
+	return change.MutationTsNs != 0 && change.MutationTsNs < max(base.GetCommitTsNs(), fh.renamedTsNs.Load()) && len(base.GetHardLinkId()) == 0
 }
 
 // holdsHardLink reports whether the handle holds the hard-linked file the link
