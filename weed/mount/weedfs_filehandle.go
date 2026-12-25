@@ -20,7 +20,7 @@ import (
 func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid uint32) (fileHandle *FileHandle, openFh FileHandleId, status fuse.Status) {
 	var path util.FullPath
 	aliased := false
-	for {
+	for try := 0; ; try++ {
 		// If there is an in-flight async flush for this inode, wait for it to
 		// complete before reopening.  Otherwise the new handle would be built
 		// from pre-close filer metadata and its next flush could overwrite the
@@ -116,8 +116,10 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		var existed, draining bool
 		fileHandle, openFh, existed, draining = wfs.fhMap.acquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0, existingFh, func(*FileHandle) bool {
 			// A change that ended the answer found no handle to go to either,
-			// and a slow permission check may have outlived it.
-			return !wfs.fileEvents.since(events, path, entry.GetHardLinkId()) && (answer == nil || wfs.lookupAnswers.serves(answer))
+			// and a slow permission check may have outlived it. An open does not
+			// wait for a file that changes all the time to stop: the next event
+			// finds the handle.
+			return (try >= 10 || !wfs.fileEvents.since(events, path, entry.GetHardLinkId())) && (answer == nil || wfs.lookupAnswers.serves(answer))
 		})
 		if draining {
 			// A RELEASE slipped between waitForPendingAsyncFlush and this

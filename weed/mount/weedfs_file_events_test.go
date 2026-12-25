@@ -53,6 +53,18 @@ func TestOpenHearsAnEventThatCameBeforeItsHandle(t *testing.T) {
 		}
 		k.openLate(syscall.O_RDONLY, 300, 3)
 	})
+	t.Run("another event during every read", func(t *testing.T) {
+		k := newTest(t)
+		chunks := 1
+		var change func()
+		change = func() {
+			chunks++
+			k.hear(k.peerWrites(chunks))
+			k.fake.answering = change
+		}
+		k.fake.answering = change
+		k.openLate(syscall.O_RDONLY, 1100, 11)
+	})
 	t.Run("about another name of the file", func(t *testing.T) {
 		k := newTest(t)
 		k.peerWritesLink("f", 1)
