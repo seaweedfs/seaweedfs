@@ -1,6 +1,7 @@
 package aws_sqs
 
 import (
+	"encoding/base64"
 	"fmt"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -83,7 +84,8 @@ func (k *AwsSqsPub) SendMessage(key string, message proto.Message) (err error) {
 				StringValue: aws.String(key),
 			},
 		},
-		MessageBody: aws.String(string(text)),
+		// SQS bodies are text, so the protobuf bytes go in base64.
+		MessageBody: aws.String(base64.StdEncoding.EncodeToString(text)),
 		QueueUrl:    &k.queueUrl,
 	})
 

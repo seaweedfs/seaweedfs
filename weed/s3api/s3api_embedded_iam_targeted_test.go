@@ -369,6 +369,7 @@ func mustParseIamTargetedTestPolicy(t *testing.T) (doc policy_engine.PolicyDocum
 type groupStore struct {
 	*memory.MemoryStore
 	refusePolicy, refuseDelete, refusePolicyDelete bool
+	cancelOnPolicy                                 context.CancelFunc
 	told                                           []string
 }
 
@@ -388,6 +389,9 @@ func (s *groupStore) UpdateGroup(ctx context.Context, group *iam_pb.Group) error
 }
 
 func (s *groupStore) DeleteGroup(ctx context.Context, groupName string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.refuseDelete {
 		return errors.New("delete refused")
 	}
@@ -396,6 +400,12 @@ func (s *groupStore) DeleteGroup(ctx context.Context, groupName string) error {
 }
 
 func (s *groupStore) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, doc policy_engine.PolicyDocument) error {
+	if s.cancelOnPolicy != nil {
+		s.cancelOnPolicy()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.refusePolicy {
 		return errors.New("write refused")
 	}
@@ -467,6 +477,15 @@ func TestEmbeddedIamGroupRenameFailureKeepsOldGroup(t *testing.T) {
 	_, iamErr = api.ExecuteAction(context.Background(), rename, false, "")
 	require.NotNil(t, iamErr)
 	assert.Equal(t, map[string][]string{"devs": {"guard"}, "eng": {"guard"}}, store.groups(t))
+
+	// A request that is gone still has its new group removed.
+	api, store = newGroupWithInlinePolicy(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store.cancelOnPolicy = cancel
+	_, iamErr = api.ExecuteAction(ctx, rename, false, "")
+	require.NotNil(t, iamErr)
+	assert.Equal(t, map[string][]string{"devs": {"guard"}}, store.groups(t))
 }
 
 func TestEmbeddedIamGroupNameIsReusedWithoutItsOldPolicies(t *testing.T) {

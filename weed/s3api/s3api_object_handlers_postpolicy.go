@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -158,7 +159,10 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 	// Forward validated POST form fields to the underlying PUT as headers.
-	applyPostPolicyFormHeaders(r, formValues)
+	if errCode := applyPostPolicyFormHeaders(r, formValues); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	if !validHeaderValues(r.Header) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrMalformedPOSTRequest)
 		return
@@ -337,8 +341,9 @@ var postPolicyReservedFormFields = map[string]struct{}{
 // request headers so they are applied to the resulting PUT. Reserved fields
 // that are part of the POST policy mechanism itself (signature, key, etc.) are
 // skipped. The acl form field is translated to the X-Amz-Acl header to match
-// how AWS promotes the form value to the underlying PUT.
-func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) {
+// how AWS promotes the form value to the underlying PUT. The tagging form field
+// is an XML tag set and becomes the X-Amz-Tagging header.
+func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) s3err.ErrorCode {
 	// The policy signs form fields only, so object settings come from the form.
 	for k := range r.Header {
 		if ck := http.CanonicalHeaderKey(k); strings.HasPrefix(ck, "X-Amz-") || slices.Contains(postObjectHeaders, ck) || ck == "Response-Content-Disposition" {
@@ -352,10 +357,34 @@ func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) {
 		switch {
 		case k == "Acl":
 			r.Header.Set(s3_constants.AmzCannedAcl, formValues.Get(k))
+		case strings.HasPrefix(k, "X-Amz-Copy-Source"):
+			// A POST stores the file field and never copies, so policies must not see a copy.
 		case slices.Contains(postObjectHeaders, k), strings.HasPrefix(k, "X-Amz-"):
 			r.Header.Set(k, formValues.Get(k))
 		}
 	}
+	if _, sent := formValues["Tagging"]; sent {
+		// An empty tagging field is an empty tag set.
+		tags := url.Values{}
+		if value := formValues.Get("Tagging"); value != "" {
+			tagging := &Tagging{}
+			if err := xml.Unmarshal([]byte(value), tagging); err != nil {
+				return s3err.ErrMalformedXML
+			}
+			// Add keeps a repeated key, which the upload then rejects.
+			for _, tag := range tagging.TagSet.Tag {
+				tags.Add(tag.Key, tag.Value)
+			}
+		}
+		// tagging and x-amz-tagging both set the tags; differing sets are ambiguous.
+		if _, sent := r.Header[s3_constants.AmzObjectTagging]; sent {
+			if headerTags, err := url.ParseQuery(r.Header.Get(s3_constants.AmzObjectTagging)); err != nil || headerTags.Encode() != tags.Encode() {
+				return s3err.ErrInvalidRequest
+			}
+		}
+		r.Header.Set(s3_constants.AmzObjectTagging, tags.Encode())
+	}
+	return s3err.ErrNone
 }
 
 // postObjectHeaders are the standard headers the upload stores on the object.

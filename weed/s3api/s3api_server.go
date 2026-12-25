@@ -1038,7 +1038,23 @@ func (s3a *S3ApiServer) UnifiedPostHandler(w http.ResponseWriter, r *http.Reques
 	}
 }
 
+// continueEmptyUpload sends the 100 Continue that an upload with an empty body
+// asked for. net/http sends it when the body is read, so not for an empty one.
+// botocore before 1.43.77 then reads the status of the next upload on the
+// connection wrong, waits for its response until it times out, and uploads
+// again.
+func continueEmptyUpload(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength == 0 && r.Proto == "HTTP/1.1" && strings.EqualFold(r.Header.Get("Expect"), "100-continue") {
+			w.WriteHeader(http.StatusContinue)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s3a *S3ApiServer) registerRouter(router *mux.Router) {
+	// before anything that may answer the request
+	router.Use(continueEmptyUpload)
 	router.Use(util_http.EscapeSemicolonsInQuery)
 	// a request naming two subresources routes one way and authorizes another;
 	// reject it rather than guess

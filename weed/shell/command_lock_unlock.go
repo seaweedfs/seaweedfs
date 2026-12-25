@@ -32,6 +32,9 @@ func (c *commandLock) HasTag(CommandTag) bool {
 }
 
 func (c *commandLock) Do(args []string, commandEnv *CommandEnv, writer io.Writer) (err error) {
+	if handleHelpRequest(c, args, writer) {
+		return nil
+	}
 
 	waited := false
 	if !commandEnv.locker.IsLocked() {
@@ -77,6 +80,9 @@ func (c *commandUnlock) HasTag(CommandTag) bool {
 }
 
 func (c *commandUnlock) Do(args []string, commandEnv *CommandEnv, writer io.Writer) (err error) {
+	if handleHelpRequest(c, args, writer) {
+		return nil
+	}
 
 	commandEnv.locker.ReleaseLock()
 

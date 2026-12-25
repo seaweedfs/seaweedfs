@@ -80,17 +80,17 @@ spec:
       {{- end }}
       enableServiceLinks: false
       serviceAccountName: {{ $volume.serviceAccountName | default (include "seaweedfs.serviceAccountName" $) | quote }} # for deleting statefulset pods after migration
-      {{- $initContainers_exists := include "seaweedfs.volume.initContainers_exists" $ -}}
+      {{- $initContainers_exists := include "seaweedfs.volume.initContainers_exists" $volume -}}
       {{- if $initContainers_exists }}
       initContainers:
         {{- if $volume.idx }}
         - name: seaweedfs-vol-move-idx
-          image: {{ template "seaweedfs.volume.image" $ }}
+          image: {{ template "seaweedfs.volume.image" (dict "root" $ "volume" $volume) }}
           imagePullPolicy: {{ $.Values.global.seaweedfs.imagePullPolicy | default "IfNotPresent" }}
           command: [ '/bin/sh', '-c' ]
           args:
             - |
-              for dir in {{ range $index, $dir := $volume.dataDirs }}{{ if ne $index 0 }} {{ end }}/{{ $dir.name }}{{ end }}; do
+              for dir in{{ range $dir := $volume.dataDirs }}{{ if ne $dir.type "custom" }} /{{ $dir.name }}{{ end }}{{ end }}; do
                 # Rebuild a .idx missing from both dirs (e.g. an index volume that lost files) from the .dat, else the server fatally exits on its idx check.
                 for dat in "$dir"/*.dat; do
                   [ -e "$dat" ] || continue
@@ -110,8 +110,11 @@ spec:
             - name: idx
               mountPath: /idx
           {{- range $dir :=  $volume.dataDirs }}
+          {{- /* a custom dir is mounted by extraVolumeMounts, which this container does not get */}}
+          {{- if ne $dir.type "custom" }}
             - name: {{ $dir.name }}
               mountPath: /{{ $dir.name }}
+          {{- end }}
           {{- end }}
           {{- with $volume.idxVolMoveResources }}
           resources:
@@ -130,7 +133,7 @@ spec:
       {{- end }}
       containers:
         - name: seaweedfs
-          image: {{ template "seaweedfs.volume.image" $ }}
+          image: {{ template "seaweedfs.volume.image" (dict "root" $ "volume" $volume) }}
           imagePullPolicy: {{ default "IfNotPresent" $.Values.global.seaweedfs.imagePullPolicy }}
           env:
             - name: POD_NAME
@@ -211,9 +214,6 @@ spec:
                 {{- end }}
                 {{- if $volume.imagesFixOrientation }}
                 -images.fix.orientation \
-                {{- end }}
-                {{- if and $volume.pulseSeconds (not $volume.rust) }}
-                -pulseSeconds={{ $volume.pulseSeconds }} \
                 {{- end }}
                 {{- if $volume.index }}
                 -index={{ $volume.index }} \

@@ -888,7 +888,8 @@ func (wfs *WFS) lockHandleForDelete(inode uint64) (mark func() uint64, unlock fu
 // but the name is no longer its own. Its publication is refused, so the
 // writes are reported or retained instead of landing later at a name that
 // was unlinked or whose directory moved since. A handle that already holds the
-// file the rename moved was opened at the name after it.
+// file the rename moved, or one that took the name since, was opened at the name
+// after it.
 func (wfs *WFS) markHandleReplaced(inode uint64, rename meta_cache.EntryInvalidation) {
 	fh, found := wfs.fhMap.FindFileHandle(inode)
 	if !found {
@@ -896,6 +897,9 @@ func (wfs *WFS) markHandleReplaced(inode uint64, rename meta_cache.EntryInvalida
 	}
 	fhActiveLock := wfs.fhLockTable.AcquireLock("markHandleReplaced", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if fh.tookNameAfter(rename) {
+		return
+	}
 	if fh.unpublishedCreate() {
 		fh.nameTaken = true
 		return
@@ -912,15 +916,15 @@ func (wfs *WFS) markHandleReplaced(inode uint64, rename meta_cache.EntryInvalida
 }
 
 // markNameTaken tells the handle of a file made here and not on the filer yet
-// that a peer's rename took its name.
-func (wfs *WFS) markNameTaken(inode uint64) {
+// that a peer's rename took its name, unless it was made since.
+func (wfs *WFS) markNameTaken(inode uint64, rename meta_cache.EntryInvalidation) {
 	fh, found := wfs.fhMap.FindFileHandle(inode)
 	if !found {
 		return
 	}
 	fhActiveLock := wfs.fhLockTable.AcquireLock("markNameTaken", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-	if fh.unpublishedCreate() {
+	if fh.unpublishedCreate() && !fh.tookNameAfter(rename) {
 		fh.nameTaken = true
 	}
 }
@@ -936,6 +940,17 @@ func (wfs *WFS) holdsFileAt(path util.FullPath, event meta_cache.EntryInvalidati
 	return open && fh.holdsFileOf(event)
 }
 
+// holdsLaterFileAt reports whether the inode at path has an open handle on a
+// file that took the name after the rename.
+func (wfs *WFS) holdsLaterFileAt(path util.FullPath, rename meta_cache.EntryInvalidation) bool {
+	inode, found := wfs.inodeToPath.GetInode(path)
+	if !found {
+		return false
+	}
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	return open && fh.tookNameAfter(rename)
+}
+
 // dropVacatedName takes a rename's old name off its inode, if that may be the
 // renamed file: fileInode, when nonzero, is the one the rename moved. An open
 // that read the name before it went has a handle on the file by now, which
@@ -943,10 +958,16 @@ func (wfs *WFS) holdsFileAt(path util.FullPath, event meta_cache.EntryInvalidati
 // old name since, keeps it.
 func (wfs *WFS) dropVacatedName(rename meta_cache.EntryInvalidation, fileInode uint64) bool {
 	inode, found := wfs.inodeToPath.GetInode(rename.Path)
-	if !found || (fileInode != 0 && inode != fileInode) {
+	if !found {
 		return false
 	}
-	if fh, open := wfs.fhMap.FindFileHandle(inode); open && !fh.holdsFileOf(rename) {
+	// An open file is told by its entry: its inode here is not its number if
+	// another file had that one when it was looked up.
+	if fh, open := wfs.fhMap.FindFileHandle(inode); open {
+		if !fh.holdsFileOf(rename) {
+			return false
+		}
+	} else if fileInode != 0 && inode != fileInode {
 		return false
 	}
 	if !wfs.inodeToPath.RemovePathOf(inode, rename.Path) {
@@ -958,6 +979,7 @@ func (wfs *WFS) dropVacatedName(rename meta_cache.EntryInvalidation, fileInode u
 		holds := fh.holdsFileOf(rename)
 		if holds {
 			wfs.followRename(fh, rename.RenamedTo, rename.TsNs)
+			wfs.noteRenamedTo(fh, rename.RenamedTo, rename.TsNs)
 		}
 		fh.entryLock.Unlock()
 		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)

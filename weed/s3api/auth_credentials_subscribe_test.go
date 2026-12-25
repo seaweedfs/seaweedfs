@@ -3,6 +3,7 @@ package s3api
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/stretchr/testify/require"
 )
 
 func TestOnIamConfigChangeLegacyIdentityDeletionReloadsConfiguration(t *testing.T) {
@@ -65,6 +68,29 @@ func TestOnIamConfigChangeReloadsOnIamIdentityDirectoryChanges(t *testing.T) {
 	}
 
 	waitForIdentity(t, s3a.iam, "alice")
+}
+
+func TestOnIamConfigChangeReloadsGroupInlinePolicies(t *testing.T) {
+	s3a := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{Name: "alice"}})
+	ctx, cm := context.Background(), s3a.iam.credentialManager
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+	entry := &filer_pb.Entry{Name: filer.IamPoliciesFile}
+	hasPolicies := func(names ...string) func() bool {
+		return func() bool {
+			s3a.iam.m.RLock()
+			defer s3a.iam.m.RUnlock()
+			group := s3a.iam.groups["devs"]
+			return group != nil && slices.Equal(group.PolicyNames, names)
+		}
+	}
+
+	require.NoError(t, cm.PutGroupInlinePolicy(ctx, "devs", "guard", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+	require.NoError(t, s3a.onIamConfigChange(filer.IamConfigDirectory, nil, entry))
+	require.Eventually(t, hasPolicies(inlineGroupPolicyRuntimeName("devs", "guard")), 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, cm.DeleteGroupInlinePolicy(ctx, "devs", "guard"))
+	require.NoError(t, s3a.onIamConfigChange(filer.IamConfigDirectory, entry, entry))
+	require.Eventually(t, hasPolicies(), 5*time.Second, 10*time.Millisecond)
 }
 
 func newTestS3ApiServerWithMemoryIAM(t *testing.T, identities []*iam_pb.Identity) *S3ApiServer {

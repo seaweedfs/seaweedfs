@@ -24,6 +24,9 @@ spec:
   endpoints:
     - interval: 30s
       port: http
+      {{- with trimAll "/" (include "seaweedfs.admin.urlPrefix" $) }}
+      path: /{{ . }}/metrics
+      {{- end }}
       scrapeTimeout: 5s
   selector:
     matchLabels:

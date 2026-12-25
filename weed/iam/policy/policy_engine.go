@@ -615,11 +615,14 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 	// ARN spellings resolve to one role, so an sts: Deny matches every role.
 	// An sts: Allow is scoped only by the role it assumes.
 	stsAction := strings.HasPrefix(evalCtx.Action, "sts:")
-	skipResource := stsAction && (statement.Principal != nil || statement.Effect == "Deny" || utils.ExtractRoleNameFromArn(evalCtx.Resource) == "")
-	if !skipResource && len(statement.Resource) > 0 {
-		if !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
-			return false
-		}
+	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
+	skipResource := stsAction && (statement.Principal != nil || statement.Effect == "Deny" || roleName == "")
+	if !skipResource && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
+		return false
+	}
+	checkNotResource := !stsAction || (statement.Principal == nil && roleName != "")
+	if checkNotResource && len(statement.NotResource) > 0 && e.excludedByNotResource(statement, evalCtx) {
+		return false
 	}
 
 	// Check conditions
@@ -628,6 +631,61 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 	}
 
 	return true
+}
+
+// excludedByNotResource reports whether NotResource takes the resource out of
+// the statement. An Allow whose NotResource names a variable the request does
+// not supply grants nothing. Several role ARN spellings resolve to one role,
+// so an sts: action compares role names, and a pattern that names no role or
+// an unsupplied variable excludes only an Allow.
+func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *EvaluationContext) bool {
+	allow := statement.Effect == "Allow"
+	if allow && hasUnresolvedVariable(statement.NotResource, evalCtx) {
+		return true
+	}
+	if !strings.HasPrefix(evalCtx.Action, "sts:") {
+		return e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx)
+	}
+	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
+	for _, pattern := range statement.NotResource {
+		patternRole := roleNamePattern(pattern)
+		if patternRole == "" || hasUnresolvedVariable([]string{pattern}, evalCtx) {
+			if allow {
+				return true
+			}
+			continue
+		}
+		if awsIAMResourceMatch(patternRole, roleName, evalCtx) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnresolvedVariable reports whether a pattern names a variable the request
+// does not supply.
+func hasUnresolvedVariable(patterns []string, evalCtx *EvaluationContext) bool {
+	for _, pattern := range patterns {
+		for _, variable := range policyVariablePattern.FindAllString(pattern, -1) {
+			if expandPolicyVariables(variable, evalCtx) == variable {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// roleNamePattern extracts the role name pattern from a role ARN pattern. A
+// colon inside a policy variable such as ${aws:username} does not separate
+// ARN fields. A pattern holding the NUL used as the mask names no role.
+func roleNamePattern(pattern string) string {
+	if strings.Contains(pattern, "\x00") {
+		return ""
+	}
+	masked := policyVariablePattern.ReplaceAllStringFunc(pattern, func(variable string) string {
+		return strings.ReplaceAll(variable, ":", "\x00")
+	})
+	return strings.ReplaceAll(utils.ExtractRoleNameFromArn(masked), "\x00", ":")
 }
 
 // multipartActionSet contains lowercased S3 multipart upload actions that are
@@ -1211,7 +1269,7 @@ func validateStatementWithType(statement *Statement, policyType string) error {
 
 	// Trust policies don't require Resource field, but resource policies do
 	if policyType == "resource" {
-		if len(statement.Resource) == 0 {
+		if len(statement.Resource) == 0 && len(statement.NotResource) == 0 {
 			return fmt.Errorf("at least one resource is required")
 		}
 	} else if policyType == "trust" {

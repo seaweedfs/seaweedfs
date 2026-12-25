@@ -323,7 +323,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	defer fs.lockLinkWrite("CreateEntry", req.Entry.HardLinkId)()
 	// A create that waited for a write of an ancestor may find its directory
 	// renamed or deleted. It makes its parents although asked to skip them, or
-	// no listing would show the entry; one that did not wait reads nothing more.
+	// no listing would show the entry.
 	if waited || !req.SkipCheckParentDirectory {
 		if err := checkScopeAncestors(ctx, "CreateEntry", string(fullpath)); err != nil {
 			return &filer_pb.CreateEntryResponse{}, err
@@ -442,6 +442,13 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry cleanupChunks %s %s: %v", req.Directory, req.Entry.Name, err2)
 	}
 	newEntry.Chunks = chunks
+	// Another filer may have deleted or renamed the directory without this one's
+	// locks, and a mount that asks to skip the parents hears of it later still.
+	// Looked up beside the write, the directory does not hold up the create.
+	var directoryMissing func() bool
+	if existing == nil && req.SkipCheckParentDirectory {
+		directoryMissing = fs.lookUpDirectoryOf(ctx, fullpath)
+	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	var createErr error
 	if transactional {
@@ -452,6 +459,12 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 
 	if createErr == nil {
 		resp.MetadataEvent = eventSink.Last()
+		// The scope is checked on what the store has: a lookup on a remote mount
+		// would make the directories before the grant is known to cover them.
+		if directoryMissing != nil && directoryMissing() && checkScopeAncestors(filer.WithoutRemoteFetch(ctx), "CreateEntry", string(fullpath)) == nil {
+			fs.ensureParentsAfterCommit(ctx, newEntry, req.IsFromOtherCluster)
+			resp.LogTsNs = fs.filer.LogFenceTsNs() // the answer reflects the directory too
+		}
 		// garbage holds chunks the request's own list covers; when the
 		// create replaced one name of a hard-linked file, the ones the file
 		// still has stay for its other names
@@ -466,6 +479,24 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	}
 
 	return
+}
+
+// lookUpDirectoryOf starts to look for the directory of path. The returned func
+// waits for the answer and tells whether the directory is missing.
+func (fs *FilerServer) lookUpDirectoryOf(ctx context.Context, path util.FullPath) (missing func() bool) {
+	dir, _ := path.DirAndName()
+	answer := make(chan error, 1)
+	go func() {
+		_, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, util.FullPath(dir))
+		answer <- err
+	}()
+	return func() bool {
+		err := <-answer
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			glog.WarningfCtx(ctx, "look up the directory of %s: %v", path, err)
+		}
+		return errors.Is(err, filer_pb.ErrNotFound)
+	}
 }
 
 // createEntryInTransaction checks and writes a routed create in one store

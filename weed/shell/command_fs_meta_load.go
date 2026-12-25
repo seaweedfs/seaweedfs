@@ -52,6 +52,9 @@ func (c *commandFsMetaLoad) HasTag(CommandTag) bool {
 }
 
 func (c *commandFsMetaLoad) Do(args []string, commandEnv *CommandEnv, writer io.Writer) (err error) {
+	if handleHelpRequest(c, args, writer) {
+		return nil
+	}
 
 	if len(args) == 0 {
 		fmt.Fprintf(writer, "missing a metadata file\n")

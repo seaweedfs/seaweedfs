@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/testback"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 func TestNormalShutdownCompletesOnlyAfterTheBackendSync(t *testing.T) {
@@ -288,8 +289,10 @@ func TestShutdownSyncEndsWithTheSession(t *testing.T) {
 		}
 		h.receive(t, pduCapsuleResp, &CapsuleResponse{})
 	}
-	for b.syncs.Load() == 0 {
-		time.Sleep(time.Millisecond)
+	ctx, cancel := waits.Deadline(t, t.Context(), 5*time.Second)
+	defer cancel()
+	if err := waits.Poll(ctx, "the shutdown starts its Sync", time.Millisecond, func(context.Context) (bool, error) { return b.syncs.Load() != 0, nil }); err != nil {
+		t.Fatal(err)
 	}
 	h.Close()
 	select {

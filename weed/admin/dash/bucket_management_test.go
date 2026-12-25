@@ -38,6 +38,10 @@ func (f *bucketTestFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEnt
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
+func (f *bucketTestFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
+}
+
 func newBucketTestAdmin(t *testing.T, filer *bucketTestFiler) *AdminServer {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

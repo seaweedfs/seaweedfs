@@ -44,10 +44,12 @@ type TusSession struct {
 	Size       int64             `json:"size"`
 	Offset     int64             `json:"offset"`
 	Metadata   map[string]string `json:"metadata,omitempty"`
-	CreatedAt  time.Time         `json:"created_at"`
-	ExpiresAt  time.Time         `json:"expires_at,omitempty"`
-	Concat     string            `json:"concat,omitempty"`
-	Chunks     []*TusChunkInfo   `json:"chunks,omitempty"`
+	// UploadMetadata is the Upload-Metadata header as received, for HEAD.
+	UploadMetadata string          `json:"upload_metadata,omitempty"`
+	CreatedAt      time.Time       `json:"created_at"`
+	ExpiresAt      time.Time       `json:"expires_at,omitempty"`
+	Concat         string          `json:"concat,omitempty"`
+	Chunks         []*TusChunkInfo `json:"chunks,omitempty"`
 }
 
 // isPartial reports whether the session is a concatenation partial upload: it
@@ -193,17 +195,18 @@ func parseTusChunkPath(entry *filer.Entry) (*TusChunkInfo, error) {
 }
 
 // createTusSession creates a new TUS upload session
-func (fs *FilerServer) createTusSession(ctx context.Context, uploadID, targetPath string, size int64, metadata map[string]string, concat string) (*TusSession, error) {
+func (fs *FilerServer) createTusSession(ctx context.Context, uploadID, targetPath string, size int64, uploadMetadata, concat string) (*TusSession, error) {
 	session := &TusSession{
-		ID:         uploadID,
-		TargetPath: targetPath,
-		Size:       size,
-		Offset:     0,
-		Metadata:   metadata,
-		CreatedAt:  time.Now(),
-		ExpiresAt:  time.Now().Add(fs.option.TusSessionExpiry),
-		Concat:     concat,
-		Chunks:     []*TusChunkInfo{},
+		ID:             uploadID,
+		TargetPath:     targetPath,
+		Size:           size,
+		Offset:         0,
+		Metadata:       parseTusMetadata(uploadMetadata),
+		UploadMetadata: uploadMetadata,
+		CreatedAt:      time.Now(),
+		ExpiresAt:      time.Now().Add(fs.option.TusSessionExpiry),
+		Concat:         concat,
+		Chunks:         []*TusChunkInfo{},
 	}
 
 	// Create session directory
