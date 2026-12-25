@@ -665,6 +665,9 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 	if newUserName == userName {
 		return resp, nil
 	}
+	if err := credential.ValidateUserOrGroupName(newUserName); err != nil {
+		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+	}
 
 	// Check for name collision before renaming
 	for _, ident := range s3cfg.Identities {

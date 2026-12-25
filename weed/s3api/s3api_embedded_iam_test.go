@@ -3169,3 +3169,19 @@ func TestEmbeddedIamPolicyWritesRejectDocumentsThePolicyEngineRefuses(t *testing
 		})
 	}
 }
+
+func TestEmbeddedIamRefusesUnusableNames(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	api.mockConfig = &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}}
+	require.NoError(t, api.credentialManager.CreateGroup(context.Background(), &iam_pb.Group{Name: "devs"}))
+	for _, params := range []url.Values{
+		{"Action": {"CreateUser"}, "UserName": {"bad/name"}},
+		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bad/name"}},
+		{"Action": {"CreateGroup"}, "GroupName": {".."}},
+		{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"a/b"}},
+	} {
+		_, iamErr := api.ExecuteAction(context.Background(), params, false, "")
+		require.NotNil(t, iamErr, params.Encode())
+		assert.Equal(t, "InvalidInput", iamErr.Code, params.Encode())
+	}
+}

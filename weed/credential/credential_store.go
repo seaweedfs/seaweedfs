@@ -22,6 +22,7 @@ var (
 	ErrGroupAlreadyExists     = errors.New("group already exists")
 	ErrGroupNotEmpty          = errors.New("group is not empty")
 	ErrUserNotInGroup         = errors.New("user is not a member of the group")
+	ErrInvalidName            = errors.New("invalid name")
 )
 
 // CredentialStoreTypeName represents the type name of a credential store

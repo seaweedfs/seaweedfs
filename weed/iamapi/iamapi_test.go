@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -780,5 +781,25 @@ func TestPolicyWritesRejectDocumentsThePolicyEngineRefuses(t *testing.T) {
 			assert.Equal(t, http.StatusBadRequest, resp.Code)
 			assert.Contains(t, resp.Body.String(), iam.ErrCodeMalformedPolicyDocumentException)
 		})
+	}
+}
+
+func TestIamApiRefusesUnusableNames(t *testing.T) {
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	require.NoError(t, cm.CreateUser(context.Background(), &iam_pb.Identity{Name: "alice"}))
+	require.NoError(t, cm.CreateGroup(context.Background(), &iam_pb.Group{Name: "devs"}))
+	for _, params := range []url.Values{
+		{"Action": {"CreateUser"}, "UserName": {"bad/name"}},
+		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bad/name"}},
+		{"Action": {"CreateGroup"}, "GroupName": {".."}},
+		{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"a/b"}},
+	} {
+		req, err := http.NewRequest(http.MethodPost, "/", strings.NewReader(params.Encode()))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		srv.DoActions(rr, req)
+		assert.Equal(t, http.StatusBadRequest, rr.Code, params.Encode())
+		assert.Contains(t, rr.Body.String(), "InvalidInput", params.Encode())
 	}
 }

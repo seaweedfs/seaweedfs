@@ -185,6 +185,9 @@ func (cm *CredentialManager) SaveConfiguration(ctx context.Context, config *iam_
 
 // CreateUser creates a new user
 func (cm *CredentialManager) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
+	if err := ValidateUserOrGroupName(identity.GetName()); err != nil {
+		return err
+	}
 	return cm.Store.CreateUser(ctx, identity)
 }
 
@@ -465,6 +468,9 @@ func (cm *CredentialManager) ListAttachedUserPolicies(ctx context.Context, usern
 // Group Management
 
 func (cm *CredentialManager) CreateGroup(ctx context.Context, group *iam_pb.Group) error {
+	if err := ValidateUserOrGroupName(group.GetName()); err != nil {
+		return err
+	}
 	return cm.Store.CreateGroup(ctx, group)
 }
 
