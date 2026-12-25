@@ -687,6 +687,78 @@ func TestTusCreationWithUpload(t *testing.T) {
 	assert.Equal(t, testData, body)
 }
 
+// TestTusMethodOverrideAndUnknownLength uploads as the official Java client does:
+// PATCH as a POST with X-HTTP-Method-Override, its body in chunked transfer
+// encoding and so without a Content-Length.
+func TestTusMethodOverrideAndUnknownLength(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	cluster, err := startTestCluster(t, ctx)
+	require.NoError(t, err)
+	defer func() {
+		cluster.Stop()
+		os.RemoveAll(cluster.dataDir)
+	}()
+
+	// more than one of the 4 MB pieces the filer stores
+	testData := bytes.Repeat([]byte("0123456789abcde\n"), 6<<20/16)
+	targetPath := "/override/file.txt"
+	client := &http.Client{}
+
+	createReq, err := http.NewRequest(http.MethodPost, cluster.TusURL()+targetPath, nil)
+	require.NoError(t, err)
+	createReq.Header.Set("Tus-Resumable", TusVersion)
+	createReq.Header.Set("Upload-Length", strconv.Itoa(len(testData)))
+	createResp, err := client.Do(createReq)
+	require.NoError(t, err)
+	createResp.Body.Close()
+	require.Equal(t, http.StatusCreated, createResp.StatusCode)
+	uploadURL := cluster.FullURL(createResp.Header.Get("Location"))
+
+	patch := func(offset int, data []byte) *http.Response {
+		// a reader of no known type leaves the length unknown
+		req, err := http.NewRequest(http.MethodPost, uploadURL, io.MultiReader(bytes.NewReader(data)))
+		require.NoError(t, err)
+		req.Header.Set("Tus-Resumable", TusVersion)
+		req.Header.Set("X-HTTP-Method-Override", http.MethodPatch)
+		req.Header.Set("Content-Type", "application/offset+octet-stream")
+		req.Header.Set("Upload-Offset", strconv.Itoa(offset))
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		return resp
+	}
+
+	// more than was declared does not complete the upload
+	assert.Equal(t, http.StatusRequestEntityTooLarge, patch(0, append(testData[:len(testData):len(testData)], 'x')).StatusCode)
+	headReq, err := http.NewRequest(http.MethodHead, uploadURL, nil)
+	require.NoError(t, err)
+	headReq.Header.Set("Tus-Resumable", TusVersion)
+	head, err := client.Do(headReq)
+	require.NoError(t, err)
+	head.Body.Close()
+	require.Equal(t, http.StatusOK, head.StatusCode)
+	offset, err := strconv.Atoi(head.Header.Get("Upload-Offset"))
+	require.NoError(t, err)
+	require.Less(t, offset, len(testData))
+
+	resp := patch(offset, testData[offset:])
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+	assert.Equal(t, strconv.Itoa(len(testData)), resp.Header.Get("Upload-Offset"))
+
+	getResp, err := client.Get(cluster.FilerURL() + targetPath)
+	require.NoError(t, err)
+	defer getResp.Body.Close()
+	body, err := io.ReadAll(getResp.Body)
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(testData, body), "file content")
+}
+
 // TestTusConcatenation tests the concatenation extension: partial uploads
 // assembled into a final upload
 func TestTusConcatenation(t *testing.T) {
