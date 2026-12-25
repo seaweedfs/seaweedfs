@@ -441,6 +441,7 @@ func TestAuthorizeIamActionReadsInlinePolicies(t *testing.T) {
 	}{
 		{"s3 on any resource", nil, dataPlanePolicy, s3err.ErrAccessDenied},
 		{"s3 on any bucket", nil, strings.ReplaceAll(dataPlanePolicy, `"Resource":"*"`, `"Resource":"arn:aws:s3:::*"`), s3err.ErrAccessDenied},
+		{"s3 on any bucket of a region", nil, strings.ReplaceAll(dataPlanePolicy, `"Resource":"*"`, `"Resource":"arn:aws:s3:us-east-1::*"`), s3err.ErrAccessDenied},
 		{"s3 and iam", nil, s3AndIamPolicy, s3err.ErrNone},
 		{"own Admin action besides a narrower policy", []string{"Admin"}, strings.ReplaceAll(dataPlanePolicy, "s3:*", "s3:GetObject"), s3err.ErrNone},
 	}

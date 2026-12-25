@@ -1323,18 +1323,9 @@ func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]str
 			return nil, fmt.Errorf("not a valid effect: '%s'. Only 'Allow' is possible", statement.Effect)
 		}
 		for _, resource := range statement.Resource.Strings() {
-			// AWS IAM treats a bare "*" as "any resource". Normalize it to the
-			// full-wildcard S3 ARN so it flows through the same path as
-			// "arn:aws:s3:::*" instead of being dropped as malformed.
-			var resourcePath string
-			if resource == "*" {
-				resourcePath = "*"
-			} else {
-				res := strings.Split(resource, ":")
-				if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
-					continue
-				}
-				resourcePath = res[5]
+			resourcePath, ok := s3ResourcePath(resource)
+			if !ok {
+				continue
 			}
 			for _, action := range statement.Action.Strings() {
 				act := strings.Split(action, ":")
@@ -1379,9 +1370,22 @@ func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]str
 	return actions, nil
 }
 
+// s3ResourcePath returns the bucket and path an S3 ARN names. AWS IAM treats a
+// bare "*" as "any resource", so that is every bucket too.
+func s3ResourcePath(resource string) (path string, ok bool) {
+	if resource == "*" {
+		return "*", true
+	}
+	res := strings.Split(resource, ":")
+	if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
+		return "", false
+	}
+	return res[5], true
+}
+
 // adminFromInlinePolicy reports whether the identity's Admin action is what
 // getActions made of an inline policy with s3:* on every resource. The policy
-// covers S3 only, so such an identity administers nothing else.
+// covers S3 only, so what else such an identity may do is up to its policies.
 func (iam *IdentityAccessManagement) adminFromInlinePolicy(identity *Identity) bool {
 	prefix := inlinePolicyRuntimeName(identity.Name, "")
 	for _, name := range identity.PolicyNames {
@@ -1397,9 +1401,11 @@ func (iam *IdentityAccessManagement) adminFromInlinePolicy(identity *Identity) b
 			continue
 		}
 		for _, statement := range doc.Statement {
-			resources := statement.Resource.Strings()
 			if statement.Effect == policy_engine.PolicyEffectAllow && slices.Contains(statement.Action.Strings(), "s3:*") &&
-				(slices.Contains(resources, "*") || slices.Contains(resources, "arn:aws:s3:::*")) {
+				slices.ContainsFunc(statement.Resource.Strings(), func(resource string) bool {
+					path, _ := s3ResourcePath(resource)
+					return path == "*"
+				}) {
 				return true
 			}
 		}
@@ -2976,13 +2982,10 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 		return s3err.ErrNone
 	}
 	if identity.isAdmin() {
-		if !iam.adminFromInlinePolicy(identity) {
+		if !iam.adminFromInlinePolicy(identity) || iam.evaluateIAMPolicies(r, identity, Action("iam:"+action), resource, "") {
 			return s3err.ErrNone
 		}
-		// The policy documents still can grant the action.
-		scoped := *identity
-		scoped.Actions = nil
-		identity = &scoped
+		return s3err.ErrAccessDenied
 	}
 	return iam.VerifyActionPermission(r, identity, Action("iam:"+action), resource, "")
 }

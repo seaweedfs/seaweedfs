@@ -1670,7 +1670,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	isAdmin := false
 	if request.RequestContext != nil {
 		if val, ok := request.RequestContext["is_admin"].(bool); ok && val {
-			isAdmin = true
+			isAdmin = request.RequestContext["admin_scope"] != "s3" || !strings.HasPrefix(request.Action, "iam:")
 		}
 		// Print full request context for debugging
 	}

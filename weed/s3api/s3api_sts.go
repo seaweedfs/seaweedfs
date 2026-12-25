@@ -458,8 +458,8 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	// The session name is the caller's choice, so the session records the
 	// caller itself as the user it was issued to; an STS session caller
 	// passes on its own user, if it has one.
-	// An Admin action that only stands for an inline policy travels as the
-	// policies of the caller, which grant no more than S3.
+	// An Admin action that only stands for an s3:* policy is marked, for the
+	// session to administer no more than the caller.
 	sessionUser := identity.Name
 	if strings.HasPrefix(identity.PrincipalArn, "arn:aws:sts::") {
 		sessionUser, _ = identity.Claims["aws:username"].(string)
@@ -470,14 +470,13 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		if !sessionIsAdmin {
 			return
 		}
-		if h.iam.adminFromInlinePolicy(identity) {
-			claims.WithPolicies(h.iam.attachedPolicyNames(identity))
-			return
-		}
 		if claims.RequestContext == nil {
 			claims.RequestContext = make(map[string]interface{})
 		}
 		claims.RequestContext["is_admin"] = true
+		if h.iam.adminFromInlinePolicy(identity) && !h.iam.evaluateIAMPolicies(r, identity, "iam:*", "arn:aws:iam:::*", "") {
+			claims.RequestContext["admin_scope"] = "s3"
+		}
 	}
 
 	// Generate common STS components
