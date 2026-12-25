@@ -758,9 +758,9 @@ func (fs *SftpServer) listDir(r *sftp.Request) (sftp.ListerAt, error) {
 			entry, err = &filer_pb.Entry{Name: path.Base(absPath), Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), Uid: w.uid, Gid: w.gid}}, nil
 		}
 		if err == nil && w != nil && !entry.IsDirectory {
-			var open bool
-			if open, err = w.stat(entry); err == nil && isNew && !open {
-				// closed since the lookup, so it is stored now
+			var filled bool
+			if filled, err = w.stat(entry); err == nil && isNew && !filled {
+				// closed since the lookup, or an unchanged copy Close skips
 				entry, err = fs.getEntry(absPath)
 			}
 		}

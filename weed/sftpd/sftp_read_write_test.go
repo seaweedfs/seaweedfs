@@ -1,6 +1,7 @@
 package sftpd
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -593,5 +594,35 @@ func TestStatNewUploadClosedMeanwhile(t *testing.T) {
 	}
 	if err := <-closed; err != nil {
 		t.Errorf("close: %v", err)
+	}
+}
+
+// The file appears between the open's lookups, so the open copies it, and is
+// then removed. Close skips the unchanged copy, so stat finds no file.
+func TestStatNewUploadOfRemovedCopy(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	lookups := 0
+	rw.fake.afterLookup = func(key string) {
+		// the permission check, then the writable check; the copy finds it
+		if key == "/buckets/b/new.txt" {
+			if lookups++; lookups == 2 {
+				rw.fake.entries[key] = &filer_pb.Entry{Name: "new.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644}}
+			}
+		}
+	}
+	f, err := rw.client.OpenFile("/b/new.txt", os.O_WRONLY|os.O_CREATE)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	rw.fake.mu.Lock()
+	rw.fake.afterLookup = nil
+	delete(rw.fake.entries, "/buckets/b/new.txt")
+	rw.fake.mu.Unlock()
+
+	if info, err := rw.client.Lstat("/b/new.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("lstat = %v, %v, want not exist", info, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
 	}
 }
