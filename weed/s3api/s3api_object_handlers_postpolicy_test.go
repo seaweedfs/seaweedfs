@@ -810,6 +810,8 @@ func TestPostPolicyBucketHandlerTaggingField(t *testing.T) {
 		{"different x-amz-tagging", tagSet(tag("env", "prod")), []string{"env=dev"}, http.StatusBadRequest, "InvalidRequest", nil},
 		{"empty x-amz-tagging", tagSet(tag("env", "prod")), []string{""}, http.StatusBadRequest, "InvalidRequest", nil},
 		{"both empty", tagSet(), []string{""}, http.StatusNoContent, "", map[string]string{}},
+		{"empty tagging, x-amz-tagging set", "", []string{"env=prod"}, http.StatusBadRequest, "InvalidRequest", nil},
+		{"empty tagging only", "", nil, http.StatusNoContent, "", map[string]string{}},
 		{"duplicate key", tagSet(tag("env", "a"), tag("env", "b")), nil, http.StatusBadRequest, "InvalidTag", nil},
 		{"empty key", tagSet(tag("", "a")), nil, http.StatusBadRequest, "InvalidTag", nil},
 		{"11 tags", tagSet(tag("0", ""), tag("1", ""), tag("2", ""), tag("3", ""), tag("4", ""), tag("5", ""),
@@ -849,9 +851,13 @@ func TestPostPolicyBucketHandlerTaggingField(t *testing.T) {
 				return
 			}
 			require.NotNil(t, entry)
-			for key, value := range tc.stored {
-				assert.Equal(t, value, string(entry.Extended[s3_constants.AmzObjectTagging+"-"+key]))
+			stored := map[string]string{}
+			for key, value := range entry.Extended {
+				if tagKey, ok := strings.CutPrefix(key, s3_constants.AmzObjectTagging+"-"); ok {
+					stored[tagKey] = string(value)
+				}
 			}
+			assert.Equal(t, tc.stored, stored)
 		})
 	}
 }

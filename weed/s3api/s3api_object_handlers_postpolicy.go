@@ -346,15 +346,18 @@ func applyPostPolicyFormHeaders(r *http.Request, formValues http.Header) s3err.E
 			r.Header.Set(k, formValues.Get(k))
 		}
 	}
-	if value := formValues.Get("Tagging"); value != "" {
-		tagging := &Tagging{}
-		if err := xml.Unmarshal([]byte(value), tagging); err != nil {
-			return s3err.ErrMalformedXML
-		}
-		// Add keeps a repeated key, which the upload then rejects.
+	if _, sent := formValues["Tagging"]; sent {
+		// An empty tagging field is an empty tag set.
 		tags := url.Values{}
-		for _, tag := range tagging.TagSet.Tag {
-			tags.Add(tag.Key, tag.Value)
+		if value := formValues.Get("Tagging"); value != "" {
+			tagging := &Tagging{}
+			if err := xml.Unmarshal([]byte(value), tagging); err != nil {
+				return s3err.ErrMalformedXML
+			}
+			// Add keeps a repeated key, which the upload then rejects.
+			for _, tag := range tagging.TagSet.Tag {
+				tags.Add(tag.Key, tag.Value)
+			}
 		}
 		// tagging and x-amz-tagging both set the tags; differing sets are ambiguous.
 		if _, sent := r.Header[s3_constants.AmzObjectTagging]; sent {
