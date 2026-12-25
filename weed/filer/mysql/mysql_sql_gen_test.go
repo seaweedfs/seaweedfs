@@ -98,6 +98,9 @@ func TestListSqlPrefixRange(t *testing.T) {
 		{"nothing above the prefix", &SqlGenMysql{}, "\U0010FFFF",
 			"`name` > ? AND `directory` = ? AND (`name` = ? OR `name` >= ?) AND CONCAT(`name`) LIKE ? ESCAPE '!' ORDER BY `name` ASC",
 			[]interface{}{dirHash, "start", "/dir", "\U0010FFFF", "\U0010FFFF\x00", "\U0010FFFF%", int64(10)}},
+		{"narrow charset", &SqlGenMysql{NarrowCharset: true}, "a_",
+			"`name` > ? AND `directory` = ? AND `name` LIKE ? ESCAPE '!' ORDER BY `name` ASC",
+			[]interface{}{dirHash, "start", "/dir", "a!_%", int64(10)}},
 		{"no prefix", &SqlGenMysql{}, "",
 			"`name` > ? AND `directory` = ? AND `name` LIKE ? ESCAPE '!' ORDER BY `name` ASC",
 			[]interface{}{dirHash, "start", "/dir", "%", int64(10)}},
@@ -120,6 +123,19 @@ func TestIsBinaryCollation(t *testing.T) {
 	for _, c := range ci {
 		if isBinaryCollation(c) {
 			t.Fatalf("expected %q to be treated as non-binary", c)
+		}
+	}
+}
+
+func TestHoldsAnyCharacter(t *testing.T) {
+	for _, c := range []string{"", "binary", "utf8mb4", "UTF8MB4"} {
+		if !holdsAnyCharacter(c) {
+			t.Errorf("expected %q to hold any character", c)
+		}
+	}
+	for _, c := range []string{"latin1", "utf8mb3", "utf8", "ascii", "ucs2"} {
+		if holdsAnyCharacter(c) {
+			t.Errorf("expected %q not to hold any character", c)
 		}
 	}
 }

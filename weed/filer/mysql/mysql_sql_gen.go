@@ -15,6 +15,9 @@ type SqlGenMysql struct {
 	UpsertQueryTemplate    string
 	// Force byte ordering on a non-binary name column; see ConfigureListOrdering.
 	ForceBinaryCollation bool
+	// The name column cannot store every character, so a prefix keeps the
+	// LIKE range; see ConfigureListOrdering.
+	NarrowCharset bool
 }
 
 // DefaultUpsertQuery keeps INSERTs idempotent so the inode-index KvPut
@@ -100,7 +103,7 @@ func (gen *SqlGenMysql) list(tableName, op, dir, startFileName, prefix string, l
 	name := gen.nameExpr()
 	match := name + " LIKE ? ESCAPE '!'"
 	args := []interface{}{util.HashStringToLong(dir), startFileName, dir}
-	if prefix != "" {
+	if prefix != "" && !gen.NarrowCharset {
 		bounds := name + " >= ?"
 		args = append(args, prefix, prefix+"\x00")
 		if end, ok := abstract_sql.PrefixEnd(prefix); ok {
