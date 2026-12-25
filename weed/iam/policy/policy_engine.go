@@ -616,8 +616,11 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 	// An sts: Allow is scoped only by the role it assumes.
 	stsAction := strings.HasPrefix(evalCtx.Action, "sts:")
 	skipResource := stsAction && (statement.Principal != nil || statement.Effect == "Deny" || utils.ExtractRoleNameFromArn(evalCtx.Resource) == "")
-	if !skipResource && len(statement.Resource) > 0 {
-		if !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
+	if !skipResource {
+		if len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
+			return false
+		}
+		if len(statement.NotResource) > 0 && e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx) {
 			return false
 		}
 	}
@@ -1211,7 +1214,7 @@ func validateStatementWithType(statement *Statement, policyType string) error {
 
 	// Trust policies don't require Resource field, but resource policies do
 	if policyType == "resource" {
-		if len(statement.Resource) == 0 {
+		if len(statement.Resource) == 0 && len(statement.NotResource) == 0 {
 			return fmt.Errorf("at least one resource is required")
 		}
 	} else if policyType == "trust" {
