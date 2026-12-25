@@ -146,7 +146,7 @@ func TestProcedureCrashWithIOInFlight(t *testing.T) {
 }
 
 // Gap 1, cell A3.5: kill -9 of a holder serving on a FRESH root (after a
-// clean move) while chunk fills from HEAD are in flight. s1 writes one block
+// clean move): kill requested after three completed reads; sequence incomplete. s1 writes one block
 // in each of the first fillChunks chunks; after the hand-over, s2 starts
 // with no local copy. A reader walks those chunks (each read misses and
 // fills) while a writer streams Flush-acknowledged writes into chunks s1
@@ -189,32 +189,16 @@ func TestProcedureCrashOnAFreshRootWithFillsInFlight(t *testing.T) {
 	moved, _ := h.command(t, env.moveClean(e, "s2", "move-v1-1")...)
 	e2 := mustU(movedEpochTo(moved, e, g, l, "s2"))
 	nw := env.start(t, "blockvolume-s2", "s2")
-	must(checkClaimDoneBy(nw.waitLog(t, 60*time.Second, "durable: HEAD claim for volume=v1 done in"), e2, "s2"))
 	if got := env.adopt(t, nw, "s2"); got != e2 {
 		t.Fatalf("s2 adopted at epoch %d; want %d", got, e2)
 	}
+	// The completed layout claim, read from HEAD: s2 holds it at e2 with
+	// the sealed image and position kept (the claim no longer logs "done").
+	out, _ := h.command(t, env.chunkShow()...)
+	must(checkLayoutHeadReopenedBy(out, e2, g, l, "s2"))
 
-	// The reader: read misses fill each source chunk from HEAD.
-	var rmu sync.Mutex
-	reads, readErr := 0, error(nil)
-	readerDone := make(chan struct{})
-	rc := dialNVMe(t, env.hosts["s2"].nvme, plannedHandoffNQN)
-	go func() {
-		defer close(readerDone)
-		defer rc.close()
-		for c := 0; c < fillChunks; c++ {
-			_, err := rc.tryRead(uint64(c*ladderChunkBlocks), 4096)
-			rmu.Lock()
-			if err != nil {
-				readErr = err
-				rmu.Unlock()
-				return
-			}
-			reads = c + 1
-			rmu.Unlock()
-		}
-	}()
-	// The writer: acknowledged local writes into chunks s1 never wrote.
+	// The writer first: acknowledged local writes into chunks s1 never wrote;
+	// it keeps writing until the kill.
 	var wmu sync.Mutex
 	written, flushed := 0, 0
 	writerDone := make(chan struct{})
@@ -240,16 +224,49 @@ func TestProcedureCrashOnAFreshRootWithFillsInFlight(t *testing.T) {
 			wmu.Unlock()
 		}
 	}()
-	poll(t, 60*time.Second, "s2 never got its first fills and acknowledged writes", func() bool {
-		rmu.Lock()
-		r := reads
-		rmu.Unlock()
+	poll(t, 60*time.Second, "s2 never acknowledged its first flushed writes", func() bool {
 		wmu.Lock()
 		f := flushed
 		wmu.Unlock()
-		return r >= 3 && f >= 8
+		return f >= 8
 	})
-	nw.kill(t) // SIGKILL with fills and writes in flight
+	// The reader, only then: read misses fill each source chunk from HEAD;
+	// its third fill signals the kill.
+	var rmu sync.Mutex
+	reads, readErr := 0, error(nil)
+	readerDone := make(chan struct{})
+	thirdFill := make(chan struct{})
+	rc := dialNVMe(t, env.hosts["s2"].nvme, plannedHandoffNQN)
+	go func() {
+		defer close(readerDone)
+		defer rc.close()
+		for c := 0; c < fillChunks; c++ {
+			_, err := rc.tryRead(uint64(c*ladderChunkBlocks), 4096)
+			rmu.Lock()
+			if err != nil {
+				readErr = err
+				rmu.Unlock()
+				return
+			}
+			reads = c + 1
+			rmu.Unlock()
+			if c == 2 {
+				close(thirdFill)
+			}
+		}
+	}()
+	select {
+	case <-thirdFill:
+	case <-readerDone:
+		select {
+		case <-thirdFill: // past its third fill: the check after the kill judges it
+		default:
+			t.Fatalf("the reader ended before its third fill (error %v)", readErr)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("s2 never got its first three fills")
+	}
+	nw.kill(t) // kill requested after three completed reads; sequence incomplete
 	<-readerDone
 	<-writerDone
 	rmu.Lock()
@@ -259,7 +276,10 @@ func TestProcedureCrashOnAFreshRootWithFillsInFlight(t *testing.T) {
 	writtenAtKill, flushedAtKill := written, flushed
 	wmu.Unlock()
 	if readsAtKill >= fillChunks {
-		t.Fatalf("the reader finished all %d fills before the kill: no fill was in flight", fillChunks)
+		t.Fatalf("the reader finished all %d fills before the kill: want kill requested after three completed reads; sequence incomplete", fillChunks)
+	}
+	if rerr == nil {
+		t.Fatalf("setup not formed: the reader ended without an error after %d of %d fills: want kill requested after three completed reads; sequence incomplete", readsAtKill, fillChunks)
 	}
 	t.Logf("at the kill: %d of %d source chunks read (filled), reader error %v; %d writes completed, %d covered by a Flush", readsAtKill, fillChunks, rerr, writtenAtKill, flushedAtKill)
 
