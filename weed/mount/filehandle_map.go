@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bytes"
+	"maps"
 	"sync"
 	"sync/atomic"
 
@@ -14,12 +15,16 @@ type FileHandleToInode struct {
 	sync.RWMutex
 	inode2fh map[uint64]*FileHandle
 	fh2inode map[FileHandleId]uint64
+	// renamedTo has the open files a late rename brought to a name that leads
+	// to a file made since here, by that name.
+	renamedTo map[util.FullPath]*FileHandle
 }
 
 func NewFileHandleToInode() *FileHandleToInode {
 	return &FileHandleToInode{
-		inode2fh: make(map[uint64]*FileHandle),
-		fh2inode: make(map[FileHandleId]uint64),
+		inode2fh:  make(map[uint64]*FileHandle),
+		fh2inode:  make(map[FileHandleId]uint64),
+		renamedTo: make(map[util.FullPath]*FileHandle),
 	}
 }
 
@@ -40,18 +45,27 @@ func (i *FileHandleToInode) FindFileHandle(inode uint64) (fh *FileHandle, found 
 	return
 }
 
-// FindStored returns the open handle on the file stored with the inode number
-// and creation time, or nil. It goes through all of them, for a file that has
-// another inode here.
-func (i *FileHandleToInode) FindStored(inode uint64, crtime int64) *FileHandle {
+// SetRenamedTo notes fh, unless it is closed by now, by the name a rename
+// brought its file to. It gives up its previous one.
+func (i *FileHandleToInode) SetRenamedTo(name util.FullPath, fh *FileHandle) {
+	i.Lock()
+	defer i.Unlock()
+	i.dropRenamedTo(fh)
+	if i.inode2fh[fh.inode] == fh {
+		i.renamedTo[name] = fh
+	}
+}
+
+// FindRenamedTo returns the handle noted by the name, or nil.
+func (i *FileHandleToInode) FindRenamedTo(name util.FullPath) *FileHandle {
 	i.RLock()
 	defer i.RUnlock()
-	for _, fh := range i.inode2fh {
-		if stored := fh.baseEntry.Load().GetAttributes(); stored.GetInode() == inode && stored.GetCrtime() == crtime {
-			return fh
-		}
-	}
-	return nil
+	return i.renamedTo[name]
+}
+
+// dropRenamedTo needs the lock held.
+func (i *FileHandleToInode) dropRenamedTo(fh *FileHandle) {
+	maps.DeleteFunc(i.renamedTo, func(_ util.FullPath, noted *FileHandle) bool { return noted == fh })
 }
 
 // FindHardLink returns the open handles on the file hardLinkId names,
@@ -239,6 +253,7 @@ func (i *FileHandleToInode) ReleaseByHandle(fh FileHandleId) *FileHandle {
 			(&contentPublication{failure: fhHandle.writebackContentError}).abandon()
 		}
 		delete(i.inode2fh, inode)
+		i.dropRenamedTo(fhHandle)
 		for openFh := range fhHandle.fhs {
 			delete(i.fh2inode, openFh)
 		}
@@ -255,6 +270,7 @@ func (i *FileHandleToInode) RemoveFileHandle(fh FileHandleId, inode uint64) {
 	i.Lock()
 	defer i.Unlock()
 	if fhHandle, ok := i.inode2fh[inode]; ok {
+		i.dropRenamedTo(fhHandle)
 		for openFh := range fhHandle.fhs {
 			delete(i.fh2inode, openFh)
 		}

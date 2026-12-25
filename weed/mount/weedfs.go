@@ -1840,28 +1840,21 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 }
 
 // followFromTakenName applies a rename or a delete to the handle of a file that
-// a late rename brought to the event's path while a file made since had it here:
-// the name leads to that one, so the handle is found by the file.
+// a late rename brought to the event's path while a file made since had it here
+// (see dropVacatedName): the name does not lead to it.
 func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
-	inode := invalidation.FileInode()
-	if inode == 0 || invalidation.RenamedTo == "" && !invalidation.Deleted {
+	if invalidation.RenamedTo == "" && !invalidation.Deleted {
 		return
 	}
-	fh, open := wfs.fhMap.FindFileHandle(inode)
-	if !open || !fh.holdsFileOf(invalidation) {
-		// Another file had its number here when it was looked up.
-		if holder, found := wfs.inodeToPath.GetInode(invalidation.Path); !found || holder == inode {
-			return
-		}
-		if fh = wfs.fhMap.FindStored(inode, invalidation.Crtime); fh == nil {
-			return
-		}
+	fh := wfs.fhMap.FindRenamedTo(invalidation.Path)
+	if fh == nil {
+		return
 	}
 	lock := wfs.fhLockTable.AcquireLock("followFromTakenName", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	fh.entryLock.Lock()
 	defer fh.entryLock.Unlock()
-	if _, status := wfs.inodeToPath.GetPath(fh.inode); status == fuse.OK ||
+	if _, status := wfs.inodeToPath.GetPath(fh.inode); status == fuse.OK || !fh.holdsFileOf(invalidation) ||
 		fh.followedRename.to != invalidation.Path || fh.followedRename.tsNs >= invalidation.TsNs {
 		return
 	}
@@ -1871,8 +1864,10 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 		wfs.dropNameLease(fh)
 		return
 	}
-	wfs.inodeToPath.AddAlias(fh.inode, invalidation.RenamedTo)
 	wfs.followRename(fh, invalidation.RenamedTo, invalidation.TsNs)
+	if !wfs.inodeToPath.AddAlias(fh.inode, invalidation.RenamedTo) {
+		wfs.fhMap.SetRenamedTo(invalidation.RenamedTo, fh)
+	}
 }
 
 // replacedByAnotherFile reports whether stored is provably not the file base

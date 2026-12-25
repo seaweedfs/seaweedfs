@@ -498,26 +498,34 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 		number   uint64
 		named    util.FullPath // the name it was given here before the event
 		taken    bool          // a file made here since has the next name too
+		next     string        // it is renamed once more, to this
 		path     util.FullPath
 		deleted  bool
 	}{
 		{name: "moved", tsNs: 1550, from: "file", to: "file.old", number: 77, path: "/dir/file.old"},
 		{name: "moved onto another one made since", tsNs: 1550, from: "file", to: "file.old", number: 77, taken: true, path: "/dir/file.old"},
+		{name: "moved past another one made since", tsNs: 1550, from: "file", to: "file.old", number: 77, taken: true, next: "file.last", path: "/dir/file.last"},
 		{name: "removed", tsNs: 1550, from: "file", number: 77, path: "/dir/file", deleted: true},
 		{name: "another file removed", tsNs: 1550, from: "file", number: 78, path: "/dir/file"},
 		{name: "removed before", tsNs: 1450, from: "file", number: 77, path: "/dir/file"},
 		{name: "one of its number removed elsewhere", tsNs: 1550, from: "third", number: 77, path: "/dir/file"},
 		{name: "has another name here", tsNs: 1550, from: "file", to: "file.old", number: 77, named: "/dir/third", path: "/dir/third"},
 	} {
-		for _, renumbered := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, renumbered %v", c.name, renumbered), func(t *testing.T) {
+		// Another file of its number is open here, the later file is forgotten.
+		for _, setting := range []struct{ twin, forgotten bool }{{}, {twin: true}, {forgotten: true}, {twin: true, forgotten: true}} {
+			t.Run(fmt.Sprintf("%s %+v", c.name, setting), func(t *testing.T) {
 				wfs := newInvalidateTestWFS(t)
-				if renumbered { // another file has its number here
-					wfs.inodeToPath.Lookup(util.FullPath("/dir/first"), 1, false, false, 77, true)
+				open := func(name string) (*FileHandle, uint64) {
+					inode := wfs.inodeToPath.Lookup(util.FullPath("/dir").Child(name), 1, false, false, 77, true)
+					fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}}, 0, 0)
+					return fh, inode
 				}
-				source := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), 1, false, false, 77, true)
-				moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}}, 0, 0)
-				fh, _ := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+				var first *FileHandle
+				if setting.twin {
+					first, _ = open("first")
+				}
+				moved, source := open("other")
+				fh, later := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
 				rename := func(tsNs int64, from, to string, number uint64) {
 					attributes := &filer_pb.FuseAttributes{Inode: number, Crtime: 1}
 					event := &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}}
@@ -532,9 +540,16 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 					wfs.inodeToPath.AddPath(source, c.named)
 				}
 				if c.taken {
-					openUnpublishedCreate(t, wfs, c.path, nil)
+					openUnpublishedCreate(t, wfs, util.FullPath("/dir").Child(c.to), nil)
+				}
+				if setting.forgotten {
+					wfs.fhMap.RemoveFileHandle(fh.fh, later)
+					wfs.inodeToPath.Forget(later, 1, nil, nil)
 				}
 				rename(c.tsNs, c.from, c.to, c.number)
+				if c.next != "" {
+					rename(c.tsNs+50, c.to, c.next, c.number)
+				}
 
 				if path := moved.FullPath(); path != c.path || moved.isDeleted != c.deleted {
 					t.Errorf("the renamed file publishes at %q, deleted %v; want %q, %v", path, moved.isDeleted, c.path, c.deleted)
@@ -544,6 +559,13 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 				}
 				if path := fh.FullPath(); path != "/dir/file" || fh.isDeleted {
 					t.Errorf("the new file publishes at %q, deleted %v", path, fh.isDeleted)
+				}
+				if first != nil && (first.FullPath() != "/dir/first" || first.isDeleted) {
+					t.Errorf("the other file of the number publishes at %q, deleted %v", first.FullPath(), first.isDeleted)
+				}
+				wfs.fhMap.ReleaseByHandle(moved.fh)
+				if noted := wfs.fhMap.renamedTo; len(noted) > 0 {
+					t.Errorf("a closed file is still noted: %v", noted)
 				}
 			})
 		}

@@ -41,3 +41,31 @@ func TestAcquireFileHandleRefusesDrainingHandle(t *testing.T) {
 		t.Fatalf("acquire after drain: fh=%v existed=%v draining=%v, want fresh handle", fh3, existed, draining)
 	}
 }
+
+// A handle is found by the name a rename brought its file to until the next
+// rename, and as long as it is in the map.
+func TestFindRenamedTo(t *testing.T) {
+	wfs := &WFS{option: &Option{}}
+	for _, draining := range []bool{false, true} {
+		fhMap := NewFileHandleToInode()
+		fh, _, _, _ := fhMap.AcquireFileHandle(wfs, 7, nil, 0, 0)
+		fhMap.SetRenamedTo("/a", fh)
+		fhMap.SetRenamedTo("/b", fh)
+		if a, b := fhMap.FindRenamedTo("/a"), fhMap.FindRenamedTo("/b"); a != nil || b != fh {
+			t.Errorf("renamed to /a, then to /b: %v and %v", a, b)
+		}
+		fh.asyncFlushPending.Store(draining)
+		fhMap.ReleaseByHandle(fh.fh)
+		if found := fhMap.FindRenamedTo("/b"); (found == fh) != draining {
+			t.Errorf("released, draining %v: %v", draining, found)
+		}
+		fhMap.RemoveFileHandle(fh.fh, fh.inode)
+		if found := fhMap.FindRenamedTo("/b"); found != nil {
+			t.Errorf("removed, draining %v: %v", draining, found)
+		}
+		fhMap.SetRenamedTo("/c", fh)
+		if found := fhMap.FindRenamedTo("/c"); found != nil {
+			t.Errorf("renamed after its end: %v", found)
+		}
+	}
+}
