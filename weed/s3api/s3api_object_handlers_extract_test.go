@@ -144,6 +144,32 @@ func TestExtractZipMembersStoreTags(t *testing.T) {
 	}
 }
 
+func TestExtractZipDirectoryMemberIsAuthorizedAsItsMarkerKey(t *testing.T) {
+	s3a, filerImpl := newExtractTestServer(t)
+	engine := NewBucketPolicyEngine()
+	if err := engine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[`+
+		`{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/dir/sub/"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	s3a.policyEngine = engine
+
+	body := makeZipArchive(t, map[string]string{"sub/": "", "other/": ""})
+	r := httptest.NewRequest(http.MethodPut, "/b/dir/archive.zip", bytes.NewReader(body))
+	r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true")
+	rec := httptest.NewRecorder()
+	s3a.extractZipObject(rec, r, "b", "dir/archive.zip", r.Body)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := filerImpl.entries["/buckets/b/dir/sub"]; ok {
+		t.Fatalf("a Deny on dir/sub/ let the extracted marker through; body: %s", rec.Body.String())
+	}
+	if _, ok := filerImpl.entries["/buckets/b/dir/other"]; !ok {
+		t.Fatalf("marker dir/other/ was not created; body: %s", rec.Body.String())
+	}
+}
+
 func TestExtractZipPutObjectArchiveChecksum(t *testing.T) {
 	s3a, filerImpl := newExtractTestServer(t)
 

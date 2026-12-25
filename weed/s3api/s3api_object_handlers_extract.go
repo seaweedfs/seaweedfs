@@ -252,7 +252,8 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		result.Extracted = append(result.Extracted, &extractMemberResult{Name: memberKey, Size: memberSize, ETag: etag})
 	}
 	mkdirMember := func(memberKey string) {
-		if authCode := authorizeMember(memberKey); authCode != s3err.ErrNone {
+		// Policies see a directory marker under its S3 key, which ends with a slash.
+		if authCode := authorizeMember(memberKey + "/"); authCode != s3err.ErrNone {
 			result.Errors = append(result.Errors, memberKey+": "+s3err.GetAPIError(authCode).Code)
 			return
 		}
