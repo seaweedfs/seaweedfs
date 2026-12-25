@@ -190,7 +190,7 @@ func TestCopyObjectKeepAliveSlowCopyKeepsEncryptionHeaders(t *testing.T) {
 }
 
 // An aws:kms copy that names no key uses the default one, which HEAD names;
-// so does the early answer. It names no bucket key, which a copy does not use.
+// so does the early answer. It names no bucket key, which re-encrypting does not use.
 func TestCopyObjectKeepAliveSlowCopyNamesTheDefaultKMSKey(t *testing.T) {
 	s3a, _, _ := keepAliveCopyServer(t, 20*time.Millisecond, "", slowCopy)
 	req := copyObjectRequest("/" + keepAliveSrc + "/" + keepAliveObject)

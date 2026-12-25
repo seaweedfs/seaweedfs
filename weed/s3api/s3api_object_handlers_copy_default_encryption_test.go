@@ -139,7 +139,7 @@ func TestCopyObjectAnswersTheDestinationEncryption(t *testing.T) {
 		"SSE-S3 in place": {request: sses3, destination: "source",
 			want: map[string]string{s3_constants.AmzServerSideEncryption: "AES256"}},
 		"SSE-KMS": {request: ssekms, want: ssekms},
-		// a copy encrypts under a data key of its own
+		// re-encrypting takes a data key of its own
 		"SSE-KMS asking for a bucket key": {inline: true, want: ssekms, request: map[string]string{
 			s3_constants.AmzServerSideEncryption:                 "aws:kms",
 			s3_constants.AmzServerSideEncryptionAwsKmsKeyId:      kmsKey.KeyID,

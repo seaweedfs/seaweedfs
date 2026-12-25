@@ -125,8 +125,9 @@ func requestedEncryptionHeaders(r *http.Request) http.Header {
 			encryption.Set(name, value)
 		}
 	}
-	// The key the copy asks KMS for. No bucket key: a copy encrypts under a data
-	// key of its own, whatever the request says.
+	// The key the copy asks KMS for. Whether the object has a bucket key is only
+	// known once it is stored: re-encrypting takes a data key of its own even
+	// when the request asks for one, a direct copy keeps the source's.
 	if IsSSEKMSRequest(r) {
 		encryption.Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, sseKMSKeyIDOrDefault(r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)))
 	}
