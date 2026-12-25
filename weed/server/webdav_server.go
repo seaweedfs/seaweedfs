@@ -476,7 +476,7 @@ func (h copyMoveGuardHandler) preconditionFailed(w http.ResponseWriter, r *http.
 	// another client may write the file after this look
 	if outcome, ok := r.Context().Value(putOutcomeKey{}).(*putOutcome); ok {
 		outcome.ifMatch, outcome.ifNoneMatch = match, noneMatch
-		outcome.noOverwrite = strings.TrimSpace(noneMatch) == "*"
+		outcome.noOverwrite = etagListHasWildcard(noneMatch)
 	}
 	return false
 }
@@ -488,7 +488,17 @@ func preconditionsHold(match, noneMatch string, exists bool, etag string) bool {
 
 // a folder has no entity tag, so only "*" matches it
 func etagListMatches(list, etag string, weak bool) bool {
-	return strings.TrimSpace(list) == "*" || etag != "" && util.ETagListMatches(list, etag, weak)
+	return etagListHasWildcard(list) || etag != "" && util.ETagListMatches(list, etag, weak)
+}
+
+// a "*" in a list joined from several header lines counts as a lone one
+func etagListHasWildcard(list string) bool {
+	for _, tag := range util.SplitETagList(list) {
+		if strings.TrimSpace(tag) == "*" {
+			return true
+		}
+	}
+	return false
 }
 
 // holdFor checks the request's If-Match and If-None-Match against entry, nil

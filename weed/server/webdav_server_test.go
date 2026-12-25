@@ -2445,6 +2445,9 @@ func TestPutAndDeletePreconditions(t *testing.T) {
 		{"PUT", "/f", "If-Match", `"other"`, http.StatusPreconditionFailed},
 		{"PUT", "/new", "If-Match", "*", http.StatusPreconditionFailed},
 		{"PUT", "/new", "If-None-Match", "*", http.StatusCreated},
+		// two "If-None-Match: *" lines
+		{"PUT", "/f", "If-None-Match", "*,*", http.StatusPreconditionFailed},
+		{"PUT", "/new", "If-None-Match", "*,*", http.StatusCreated},
 		{"DELETE", "/f", "If-Match", `"other"`, http.StatusPreconditionFailed},
 		{"DELETE", "/f", "If-Match", `"etag"`, http.StatusNoContent},
 		{"DELETE", "/f", "If-None-Match", `"etag"`, http.StatusPreconditionFailed},
