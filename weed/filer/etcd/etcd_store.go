@@ -258,6 +258,7 @@ func (store *EtcdStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 		if limit < 0 {
 			break
 		}
+		lastFileName = fileName
 		entry := &filer.Entry{
 			FullPath: weed_util.NewFullPath(string(dirPath), fileName),
 		}
@@ -276,8 +277,6 @@ func (store *EtcdStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 		if !resEachEntryFunc {
 			break
 		}
-
-		lastFileName = fileName
 	}
 
 	return lastFileName, err
