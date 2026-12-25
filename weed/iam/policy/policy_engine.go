@@ -636,18 +636,12 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 // excludedByNotResource reports whether NotResource takes the resource out of
 // the statement. An Allow whose NotResource names a variable the request does
 // not supply grants nothing. Several role ARN spellings resolve to one role,
-// so an sts: action compares role names, and a pattern that names no role
-// excludes only an Allow.
+// so an sts: action compares role names, and a pattern that names no role or
+// an unsupplied variable excludes only an Allow.
 func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *EvaluationContext) bool {
 	allow := statement.Effect == "Allow"
-	if allow {
-		for _, pattern := range statement.NotResource {
-			for _, variable := range policyVariablePattern.FindAllString(pattern, -1) {
-				if expandPolicyVariables(variable, evalCtx) == variable {
-					return true
-				}
-			}
-		}
+	if allow && hasUnresolvedVariable(statement.NotResource, evalCtx) {
+		return true
 	}
 	if !strings.HasPrefix(evalCtx.Action, "sts:") {
 		return e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx)
@@ -655,7 +649,7 @@ func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *Eval
 	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
 	for _, pattern := range statement.NotResource {
 		patternRole := roleNamePattern(pattern)
-		if patternRole == "" {
+		if patternRole == "" || hasUnresolvedVariable([]string{pattern}, evalCtx) {
 			if allow {
 				return true
 			}
@@ -663,6 +657,19 @@ func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *Eval
 		}
 		if awsIAMResourceMatch(patternRole, roleName, evalCtx) {
 			return true
+		}
+	}
+	return false
+}
+
+// hasUnresolvedVariable reports whether a pattern names a variable the request
+// does not supply.
+func hasUnresolvedVariable(patterns []string, evalCtx *EvaluationContext) bool {
+	for _, pattern := range patterns {
+		for _, variable := range policyVariablePattern.FindAllString(pattern, -1) {
+			if expandPolicyVariables(variable, evalCtx) == variable {
+				return true
+			}
 		}
 	}
 	return false

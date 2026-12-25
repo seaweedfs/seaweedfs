@@ -209,4 +209,18 @@ func TestNotResourceSTSRoleWithVariable(t *testing.T) {
 	}, map[string]interface{}{"aws:username": "a*"}, map[string]Effect{
 		"arn:aws:iam::000000000000:role/alice": EffectAllow,
 	})
+	tenantDeny := &PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []Statement{
+			{Effect: "Allow", Action: []string{"sts:AssumeRole"}, Resource: []string{"*"}},
+			{Effect: "Deny", Action: []string{"sts:AssumeRole"}, NotResource: []string{"arn:aws:iam::${jwt:tenant}:role/Admin"}},
+		},
+	}
+	evaluateAssumeRoleWithContext(t, tenantDeny, map[string]interface{}{}, map[string]Effect{
+		"arn:aws:iam::000000000000:role/Admin": EffectDeny,
+	})
+	evaluateAssumeRoleWithContext(t, tenantDeny, map[string]interface{}{"jwt:tenant": "000000000000"}, map[string]Effect{
+		"arn:aws:iam::000000000000:role/Admin": EffectAllow,
+		"arn:aws:iam::000000000000:role/bob":   EffectDeny,
+	})
 }
