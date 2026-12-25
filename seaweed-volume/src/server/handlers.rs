@@ -6745,10 +6745,19 @@ fn part_file_name(field: &multer::Field<'_>) -> Option<String> {
             let value = disposition_param(disposition?, "filename")?;
             match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
                 Some(quoted) => {
+                    // Go unescapes a backslash only before a tspecial, so
+                    // a Windows path keeps its separators.
+                    let tspecial = |c: char| "()<>@,;:\\\"/[]?=".contains(c);
                     let mut name = String::with_capacity(quoted.len());
-                    let mut chars = quoted.chars();
+                    let mut chars = quoted.chars().peekable();
                     while let Some(c) = chars.next() {
-                        name.push(if c == '\\' { chars.next()? } else { c });
+                        match chars.peek() {
+                            Some(&next) if c == '\\' && tspecial(next) => {
+                                name.push(next);
+                                chars.next();
+                            }
+                            _ => name.push(c),
+                        }
                     }
                     Some(name)
                 }
@@ -12557,6 +12566,15 @@ pub(crate) mod tests {
             assert_eq!(part_file_name(&part).as_deref(), Some(name));
             assert_eq!(&part.bytes().await.unwrap()[..], b"data", "{name:?}");
         }
+
+        let body = "--b\r\nContent-Disposition: form-data; name=\"file\"; \
+                    filename=\"C:\\foo\\bar.txt\"\r\n\r\ndata\r\n--b--\r\n";
+        let body = futures::stream::iter([Ok::<_, std::convert::Infallible>(
+            bytes::Bytes::from(body),
+        )]);
+        let mut parts = multer::Multipart::new(body, "b");
+        let part = parts.next_field().await.unwrap().unwrap();
+        assert_eq!(part_file_name(&part).as_deref(), Some("C:\\foo\\bar.txt"));
     }
 
     #[test]
