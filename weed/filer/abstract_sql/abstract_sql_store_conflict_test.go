@@ -159,33 +159,39 @@ func TestRefusedWriteFailsTheRestOfItsTransactionAsAConflict(t *testing.T) {
 	}
 }
 
-// A refused insert would abort the transaction, so a key-value write in one
-// that refuses conflicts updates the record a row holds, and inserts only the
-// one no row holds.
-func TestKvPutInATransactionThatAsksUpdatesBeforeItInserts(t *testing.T) {
-	for _, held := range []bool{true, false} {
+// A refused insert would abort a PostgreSQL transaction, so a key-value write
+// in one updates the record a row holds, and inserts only the one no row holds.
+func TestKvPutInATransactionUpdatesBeforeItInserts(t *testing.T) {
+	for _, tc := range []struct{ asks, held bool }{{true, true}, {true, false}, {false, true}, {false, false}} {
+		held := tc.held
 		d := &conflictDriver{}
 		if !held {
 			d.affected = map[string]int64{"UPDATE": 0}
 		}
 		store := conflictRefusingStore(d)
-		ctx, err := store.BeginTransaction(filer.WithConflictsRefused(context.Background()))
+		ctx := context.Background()
+		var want []string
+		if tc.asks {
+			ctx = filer.WithConflictsRefused(ctx)
+			want = append(want, "SET LOCAL lock_timeout = '10s'")
+		}
+		ctx, err := store.BeginTransaction(ctx)
 		if err != nil {
 			t.Fatalf("BeginTransaction: %v", err)
 		}
 		if err := store.KvPut(ctx, []byte("hard-link-id"), []byte("record")); err != nil {
-			t.Fatalf("held %v: KvPut: %v", held, err)
+			t.Fatalf("%+v: KvPut: %v", tc, err)
 		}
 		store.RollbackTransaction(ctx)
 		store.DB.Close()
 
 		_, statements := d.record()
-		want := []string{"SET LOCAL lock_timeout = '10s'", "UPDATE entry"}
+		want = append(want, "UPDATE entry")
 		if !held {
 			want = append(want, "INSERT entry")
 		}
 		if !slices.Equal(statements, want) {
-			t.Errorf("held %v: statements %q, want %q", held, statements, want)
+			t.Errorf("%+v: statements %q, want %q", tc, statements, want)
 		}
 	}
 }
@@ -281,5 +287,36 @@ func TestListDirectoryEntriesInATransactionThatRefusesConflicts(t *testing.T) {
 	}
 	if want := []string{"a.txt", "b.txt"}; !slices.Equal(listed, want) {
 		t.Errorf("listed %v, want %v", listed, want)
+	}
+}
+
+// PostgreSQL's duplicate key, which a plain INSERT (no upsert) of a stored
+// entry meets, falls back to the update. In a transaction it has aborted it.
+func TestInsertEntryOfAStoredEntryOnPostgresUpdates(t *testing.T) {
+	duplicate := errors.New(`ERROR: duplicate key value violates unique constraint "filemeta_pkey" (SQLSTATE 23505)`)
+	for _, inTx := range []bool{false, true} {
+		d := &conflictDriver{fail: map[string]error{"INSERT": duplicate}}
+		store := conflictRefusingStore(d)
+		ctx := context.Background()
+		if inTx {
+			var err error
+			if ctx, err = store.BeginTransaction(ctx); err != nil {
+				t.Fatalf("BeginTransaction: %v", err)
+			}
+		}
+		err := store.InsertEntry(ctx, &filer.Entry{FullPath: "/dir/f"})
+		if inTx != errors.Is(err, duplicate) || !inTx && err != nil {
+			t.Errorf("in a transaction %v: InsertEntry: %v", inTx, err)
+		}
+		store.RollbackTransaction(ctx)
+		store.DB.Close()
+
+		want := []string{"INSERT entry", "UPDATE entry"}
+		if inTx {
+			want = want[:1]
+		}
+		if _, statements := d.record(); !slices.Equal(statements, want) {
+			t.Errorf("in a transaction %v: statements %q, want %q", inTx, statements, want)
+		}
 	}
 }
