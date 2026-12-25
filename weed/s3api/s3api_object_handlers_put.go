@@ -866,7 +866,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			sseS3Metadata, metaErr = SerializeSSES3Metadata(sseS3Key)
 			if metaErr != nil {
 				glog.Errorf("Failed to serialize SSE-S3 metadata for bucket default encryption: %v", metaErr)
-				return "", s3err.ErrInternalError, SSEResponseMetadata{}
+				return "", MapKMSErrorToS3Error(metaErr), SSEResponseMetadata{}
 			}
 		} else if sseKMSKey != nil && len(sseKMSMetadata) == 0 {
 			sseKMSMetadata, metaErr = SerializeSSEKMSMetadata(sseKMSKey)

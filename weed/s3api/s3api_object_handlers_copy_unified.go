@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 )
@@ -109,7 +110,7 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 	}
 
 	var kmsErr *kms.KMSError
-	if errors.As(err, &kmsErr) {
+	if errors.As(err, &kmsErr) || errors.Is(err, s3_sse.ErrEncryptionNotConfigured) {
 		return MapKMSErrorToS3Error(err)
 	}
 
