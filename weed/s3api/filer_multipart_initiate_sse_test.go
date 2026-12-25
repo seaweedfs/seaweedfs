@@ -330,21 +330,24 @@ func TestPartsUseTheCustomerKeyOfTheUpload(t *testing.T) {
 	keyA, keyB := customerKeyHeaders(0x41), customerKeyHeaders(0x42)
 	noMD5 := customerKeyHeaders(0x41)
 	delete(noMD5, s3_constants.AmzServerSideEncryptionCustomerKeyMD5)
+	twoMethods := customerKeyHeaders(0x41)
+	twoMethods[s3_constants.AmzServerSideEncryption] = s3_constants.SSEAlgorithmAES256
 	sseS3 := &s3_pb.EncryptionConfiguration{SseAlgorithm: "AES256"}
 	for _, tc := range []struct {
 		name             string
 		bucketEncryption *s3_pb.EncryptionConfiguration
 		initiate, part   map[string]string
-		want             int
+		want             string // error code
 		sseType          filer_pb.SSEType
 	}{
-		{"same key", nil, keyA, keyA, http.StatusOK, filer_pb.SSEType_SSE_C},
-		{"same key, bucket default encryption", sseS3, keyA, keyA, http.StatusOK, filer_pb.SSEType_SSE_C},
-		{"no encryption", nil, nil, nil, http.StatusOK, filer_pb.SSEType_NONE},
-		{"another key", nil, keyA, keyB, http.StatusBadRequest, 0},
-		{"no key", nil, keyA, nil, http.StatusBadRequest, 0},
-		{"incomplete headers", nil, keyA, noMD5, http.StatusBadRequest, 0},
-		{"key for an upload without one", nil, nil, keyA, http.StatusBadRequest, 0},
+		{"same key", nil, keyA, keyA, "", filer_pb.SSEType_SSE_C},
+		{"same key, bucket default encryption", sseS3, keyA, keyA, "", filer_pb.SSEType_SSE_C},
+		{"no encryption", nil, nil, nil, "", filer_pb.SSEType_NONE},
+		{"another key", nil, keyA, keyB, "InvalidRequest", 0},
+		{"no key", nil, keyA, nil, "InvalidRequest", 0},
+		{"incomplete headers", nil, keyA, noMD5, "InvalidRequest", 0},
+		{"key for an upload without one", nil, nil, keyA, "InvalidRequest", 0},
+		{"same key and another method", nil, keyA, twoMethods, "InvalidArgument", 0},
 	} {
 		for _, copied := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/copied=%v", tc.name, copied), func(t *testing.T) {
@@ -372,7 +375,6 @@ func TestPartsUseTheCustomerKeyOfTheUpload(t *testing.T) {
 				} else {
 					s3a.PutObjectPartHandler(rr, req)
 				}
-				require.Equal(t, tc.want, rr.Code, rr.Body.String())
 
 				f.mu.Lock()
 				defer f.mu.Unlock()
@@ -382,15 +384,18 @@ func TestPartsUseTheCustomerKeyOfTheUpload(t *testing.T) {
 						part = entry
 					}
 				}
-				if tc.want != http.StatusOK {
-					require.Contains(t, rr.Body.String(), "<Code>InvalidRequest</Code>")
+				if tc.want != "" {
+					require.Equal(t, http.StatusBadRequest, rr.Code)
+					require.Contains(t, rr.Body.String(), "<Code>"+tc.want+"</Code>")
 					require.Nil(t, part)
 					return
 				}
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 				require.NotNil(t, part)
 				require.NotEmpty(t, part.Chunks)
 				for _, chunk := range part.Chunks {
 					require.Equal(t, tc.sseType, chunk.SseType)
+					require.Equal(t, tc.sseType == filer_pb.SSEType_SSE_C, len(chunk.SseMetadata) > 0)
 				}
 			})
 		}

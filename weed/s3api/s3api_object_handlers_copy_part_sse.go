@@ -78,6 +78,10 @@ func checkPartCustomerKey(r *http.Request, uploadEntry *filer_pb.Entry) s3err.Er
 	}
 	keyMD5 := ""
 	if customerKey != nil {
+		// Together with another method, the part would be encrypted twice.
+		if errCode := ValidateRequestEncryption(r.Header); errCode != s3err.ErrNone {
+			return errCode
+		}
 		keyMD5 = customerKey.KeyMD5
 	}
 	if keyMD5 != string(uploadEntry.GetExtended()[s3_constants.AmzServerSideEncryptionCustomerKeyMD5]) {
