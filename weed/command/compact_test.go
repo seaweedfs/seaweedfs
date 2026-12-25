@@ -139,3 +139,19 @@ func TestCompactFailureLeavesNoOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactLeavesNoFileForAMissingVolume(t *testing.T) {
+	dir := t.TempDir()
+	oldStatus := commandExitStatus
+	t.Cleanup(func() { commandExitStatus = oldStatus })
+	commandExitStatus = 0
+
+	runCompactOnFixTestVolume(t, dir, "data")
+
+	if got := CommandExitStatus(); got != 1 {
+		t.Errorf("exit status = %d, want 1", got)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Errorf("compacting a missing volume left %v, %v", entries, err)
+	}
+}

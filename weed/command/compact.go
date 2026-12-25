@@ -46,6 +46,13 @@ func runCompact(cmd *Command, args []string) bool {
 	preallocateBytes := *compactVolumePreallocate * (1 << 20)
 
 	vid := needle.VolumeId(*compactVolumeId)
+	// NewVolume creates a missing .dat
+	datFile := storage.VolumeFileName(*compactVolumePath, *compactVolumeCollection, int(vid)) + ".dat"
+	if !util.FileExists(datFile) {
+		glog.Errorf("Load Volume [ERROR] volume data file %s does not exist", datFile)
+		SetCommandExitStatus(1)
+		return true
+	}
 	v, err := storage.NewVolume(*compactVolumePath, *compactVolumePath, *compactVolumeCollection, vid, storage.NeedleMapInMemory, nil, nil, preallocateBytes, needle.GetCurrentVersion(), 0, 0)
 	if err != nil {
 		glog.Fatalf("Load Volume [ERROR] %s\n", err)
