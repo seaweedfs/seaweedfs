@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -209,41 +210,69 @@ func TestCopyObjectKeepAliveSlowCopyNamesTheDefaultKMSKey(t *testing.T) {
 }
 
 // A copy that keeps the source's data key keeps its bucket key, which HEAD
-// names; so does the early answer.
+// names; so does the early answer. A copy under another key encrypts again
+// without one, and neither names it.
 func TestCopyObjectKeepAliveSlowCopyNamesTheBucketKeyItKeeps(t *testing.T) {
-	s3a, filer, _ := keepAliveCopyServer(t, 20*time.Millisecond, "", slowCopy)
-	key, err := SerializeSSEKMSMetadata(&SSEKMSKey{KeyID: "key-1", BucketKeyEnabled: true,
-		EncryptionContext: BuildEncryptionContext(keepAliveDst, "source", true), EncryptedDataKey: []byte("data key"), IV: make([]byte, 16)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	filer.entries["/buckets/"+keepAliveDst+"/source"] = &filer_pb.Entry{
-		Name:       "source",
-		Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 4},
-		Chunks:     []*filer_pb.FileChunk{{FileId: "3,0100000000000001", Size: 4, SseType: filer_pb.SSEType_SSE_KMS, SseMetadata: key}},
-		Extended: map[string][]byte{
-			s3_constants.AmzServerSideEncryption:            []byte("aws:kms"),
-			s3_constants.AmzServerSideEncryptionAwsKmsKeyId: []byte("key-1"),
-			s3_constants.SeaweedFSSSEKMSKey:                 key,
-		},
-	}
-	req := copyObjectRequest("/" + keepAliveDst + "/source")
-	req.Header.Set(s3_constants.AmzServerSideEncryption, "aws:kms")
-	req.Header.Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, "key-1")
-	req.Header.Set(s3_constants.AmzServerSideEncryptionBucketKeyEnabled, "true")
-	rr := httptest.NewRecorder()
-	s3a.CopyObjectHandler(rr, req)
-	keptAliveBody(t, rr)
+	for _, tc := range []struct {
+		name, keyID string
+		want        []string
+	}{
+		{"same key", "key-1", []string{"true"}},
+		{"another key", "key-2", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filer, _ := keepAliveCopyServer(t, 20*time.Millisecond, "", slowCopy)
+			key, err := SerializeSSEKMSMetadata(&SSEKMSKey{KeyID: "key-1", BucketKeyEnabled: true,
+				EncryptionContext: BuildEncryptionContext(keepAliveDst, "source", true), EncryptedDataKey: []byte("data key"), IV: make([]byte, 16)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			filer.entries["/buckets/"+keepAliveDst+"/source"] = &filer_pb.Entry{
+				Name:       "source",
+				Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 4},
+				Chunks:     []*filer_pb.FileChunk{{FileId: "3,0100000000000001", Size: 4, SseType: filer_pb.SSEType_SSE_KMS, SseMetadata: key}},
+				Extended: map[string][]byte{
+					s3_constants.AmzServerSideEncryption:            []byte("aws:kms"),
+					s3_constants.AmzServerSideEncryptionAwsKmsKeyId: []byte("key-1"),
+					s3_constants.SeaweedFSSSEKMSKey:                 key,
+				},
+			}
+			if tc.keyID != "key-1" {
+				reencrypted, err := SerializeSSEKMSMetadata(&SSEKMSKey{KeyID: tc.keyID,
+					EncryptionContext: BuildEncryptionContext(keepAliveDst, keepAliveObject, false), EncryptedDataKey: []byte("new data key"), IV: make([]byte, 16)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				copyObjectData = func(*S3ApiServer, *filer_pb.Entry, *http.Request, string, string, string, string) ([]*filer_pb.FileChunk, map[string][]byte, error) {
+					if err := slowCopy(); err != nil {
+						return nil, nil, err
+					}
+					return []*filer_pb.FileChunk{{FileId: "3,0200000000000002", Size: 4, SseType: filer_pb.SSEType_SSE_KMS, SseMetadata: reencrypted}},
+						map[string][]byte{s3_constants.AmzServerSideEncryptionAwsKmsKeyId: []byte(tc.keyID), s3_constants.SeaweedFSSSEKMSKey: reencrypted}, nil
+				}
+			}
+			req := copyObjectRequest("/" + keepAliveDst + "/source")
+			req.Header.Set(s3_constants.AmzServerSideEncryption, "aws:kms")
+			req.Header.Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, tc.keyID)
+			req.Header.Set(s3_constants.AmzServerSideEncryptionBucketKeyEnabled, "true")
+			rr := httptest.NewRecorder()
+			s3a.CopyObjectHandler(rr, req)
+			keptAliveBody(t, rr)
 
-	filer.mu.Lock()
-	stored := filer.entries["/buckets/"+keepAliveDst+"/"+keepAliveObject]
-	filer.mu.Unlock()
-	head := httptest.NewRecorder()
-	s3a.addSSEResponseHeadersFromEntry(head, req, stored, s3a.detectPrimarySSEType(stored))
-	for name, h := range map[string]http.Header{"early answer": rr.Result().Header, "HEAD": head.Header()} {
-		if got := h.Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled); got != "true" {
-			t.Errorf("%s: %s = %q, want true", name, s3_constants.AmzServerSideEncryptionBucketKeyEnabled, got)
-		}
+			filer.mu.Lock()
+			stored := filer.entries["/buckets/"+keepAliveDst+"/"+keepAliveObject]
+			filer.mu.Unlock()
+			head := httptest.NewRecorder()
+			s3a.addSSEResponseHeadersFromEntry(head, req, stored, s3a.detectPrimarySSEType(stored))
+			for name, h := range map[string]http.Header{"early answer": rr.Result().Header, "HEAD": head.Header()} {
+				if got := h.Values(s3_constants.AmzServerSideEncryptionBucketKeyEnabled); !slices.Equal(got, tc.want) {
+					t.Errorf("%s: %s = %q, want %q", name, s3_constants.AmzServerSideEncryptionBucketKeyEnabled, got, tc.want)
+				}
+				if got := h.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId); got != tc.keyID {
+					t.Errorf("%s: %s = %q, want %s", name, s3_constants.AmzServerSideEncryptionAwsKmsKeyId, got, tc.keyID)
+				}
+			}
+		})
 	}
 }
 
