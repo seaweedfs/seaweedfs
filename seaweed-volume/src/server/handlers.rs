@@ -1080,6 +1080,20 @@ fn delete_authorization_refusal(
     )
 }
 
+/// Go's `DeleteAuthorizationRefusal`: a client delete whose JWT would go to a
+/// replica without HTTPS is refused before it cancels or deletes anything.
+async fn delete_authorization_preflight(
+    state: &VolumeServerState,
+    vid: u32,
+    headers: &HeaderMap,
+) -> Result<(), String> {
+    if !headers.contains_key(header::AUTHORIZATION) || state.outgoing_http_scheme == "https" {
+        return Ok(());
+    }
+    let locations = replica_locations(state, vid, true).await?;
+    delete_authorization_refusal(state, headers, &locations).map_or(Ok(()), Err)
+}
+
 /// Why a replicated request failed: the peers' errors, and whether a peer
 /// refused its forward for lack of upload budget (429 or 503, Go's
 /// operation.IsUploadOverloaded), which a write answers with 503.
@@ -5251,28 +5265,26 @@ pub async fn delete_handler(
             Some(&del_query),
         )
     };
-    let vol = {
+    let replicated = |state: &VolumeServerState| {
         let store = state.store.read().unwrap();
-        store.find_volume(vid).map(|(_, vol)| vol)
+        store
+            .find_volume(vid)
+            .is_some_and(|(_, v)| v.super_block().replica_placement.get_copy_count() > 1)
     };
-    let replicated = vol
-        .as_ref()
-        .is_some_and(|v| v.super_block().replica_placement.get_copy_count() > 1);
-    // Looked up before anything here is cancelled or deleted, so a forward
-    // that cannot be sent fails the delete while every copy is there.
-    let replicas = if !is_replicate && replicated {
-        let locations = match replica_locations(&state, vid.0, true).await {
-            Ok(locations) => locations,
-            Err(e) => return replication_failed(e),
-        };
-        if let Some(e) = delete_authorization_refusal(&state, &replica_headers, &locations) {
-            return replication_failed(e);
-        }
-        Some(locations)
-    } else {
-        None
-    };
+    if !is_replicate
+        && replicated(&state)
+        && let Err(e) = delete_authorization_preflight(&state, vid.0, &replica_headers).await
     {
+        return replication_failed(e);
+    }
+    {
+        let vol = {
+            let store = state.store.read().unwrap();
+            store.find_volume(vid).map(|(_, vol)| vol)
+        };
+        let replicated = vol
+            .as_ref()
+            .is_some_and(|v| v.super_block().replica_placement.get_copy_count() > 1);
         let mut found = vol
             .as_ref()
             .ok_or(crate::storage::volume::VolumeError::NotFound)
@@ -5303,7 +5315,8 @@ pub async fn delete_handler(
                 }
                 // a retry of a delete whose replica fan-out failed finds nothing
                 // here, but the other replicas may still hold the needle
-                if let Some(locations) = replicas
+                if !is_replicate
+                    && replicated
                     && let Err(e) = do_replicated_request(
                         &state,
                         vid.0,
@@ -5313,10 +5326,7 @@ pub async fn delete_handler(
                         &replica_headers,
                         None,
                         None,
-                        Some(AdmittedReplicas {
-                            locations,
-                            probes: Vec::new(),
-                        }),
+                        None,
                     )
                     .await
                 {
@@ -5347,6 +5357,21 @@ pub async fn delete_handler(
     let delete_size_override = match delete_manifest_chunks(&state, &n, &del_query).await {
         Ok(manifest_size) => manifest_size,
         Err(response) => return response,
+    };
+
+    // Looked up before the local delete, as Go's ReplicatedDelete does, so a
+    // forward that cannot be sent fails the delete while every copy is there.
+    let replicas = if !is_replicate && replicated(&state) {
+        let locations = match replica_locations(&state, vid.0, true).await {
+            Ok(locations) => locations,
+            Err(e) => return replication_failed(e),
+        };
+        if let Some(e) = delete_authorization_refusal(&state, &replica_headers, &locations) {
+            return replication_failed(e);
+        }
+        Some(locations)
+    } else {
+        None
     };
 
     let delete_result = {
