@@ -1659,11 +1659,13 @@ async fn get_or_head_handler_inner(
     // monitor runs, not only while it refuses: refusals can start between
     // this check and the one below. read_and_respond checks it again.
     // Mirrors Go's handleGetRequest.
-    if state.memory_pressure.monitored()
-        && let Some(path) = decode_path(request.uri().path())
-        && let Some(resp) = reject_read_jwt(&state, &headers, request.uri(), &path)
-    {
-        return resp;
+    if state.memory_pressure.monitored() {
+        let Some(path) = decode_path(request.uri().path()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if let Some(resp) = reject_read_jwt(&state, &headers, request.uri(), &path) {
+            return resp;
+        }
     }
     if let Some(resp) = refuse_for_memory_pressure(
         &state,
@@ -3267,10 +3269,11 @@ fn parse_go_bool(value: &str) -> Option<bool> {
 /// Matches Go's `mime.FormatMediaType(dispositionType, map[string]string{"filename": filename})`:
 /// - Simple ASCII names (alphanumeric, hyphen, underscore, dot): `attachment; filename=file.txt`
 /// - ASCII names with spaces/special chars: `attachment; filename="my file.txt"`
-/// - Non-ASCII names: `attachment; filename*=utf-8''percent-encoded-name`
+/// - Names with non-ASCII or control characters:
+///   `attachment; filename*=utf-8''percent-encoded-name`
 fn format_content_disposition(disposition_type: &str, filename: &str) -> String {
-    let is_ascii = filename.bytes().all(|b| b.is_ascii());
-    if is_ascii {
+    let is_printable = filename.bytes().all(|b| matches!(b, b' '..=b'~' | b'\t'));
+    if is_printable {
         // Check if the filename is a simple "token" (no quoting needed).
         // RFC 2616 token chars: any CHAR except CTLs or separators.
         // Go's mime.FormatMediaType uses needsQuoting which checks for non-token chars.
@@ -3305,7 +3308,7 @@ fn format_content_disposition(disposition_type: &str, filename: &str) -> String 
             format!("{}; filename=\"{}\"", disposition_type, escaped)
         }
     } else {
-        // Non-ASCII: use RFC 2231 encoding with filename* parameter
+        // RFC 2231 encoding with filename* parameter
         let encoded = percent_encode_rfc2231(filename);
         format!("{}; filename*=utf-8''{}", disposition_type, encoded)
     }
@@ -6612,8 +6615,8 @@ fn replica_upload_body(
 ) -> (String, bytes::Bytes) {
     let boundary = uuid::Uuid::new_v4().simple().to_string();
     let mut head = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\n",
-        filename.replace('\\', "\\\\").replace('"', "\\\"")
+        "--{boundary}\r\nContent-Disposition: {}\r\n",
+        format_content_disposition("form-data; name=\"file\"", filename)
     );
     if !mime.is_empty() {
         head.push_str(&format!("Content-Type: {mime}\r\n"));
@@ -12468,6 +12471,7 @@ pub(crate) mod tests {
             ("%E4%B8%AD.txt", "inline; filename*=utf-8''%E4%B8%AD.txt"),
             ("a%2520b.txt", "inline; filename=a%20b.txt"),
             ("a+b.txt", "inline; filename=a+b.txt"),
+            ("a%0D%0Ab.txt", "inline; filename*=utf-8''a%0D%0Ab.txt"),
         ] {
             let path = format!("/1/{key}/{name}");
             let (status, headers, _) = send_read(&state, Method::GET, &path, None).await;
@@ -12504,6 +12508,20 @@ pub(crate) mod tests {
             let response = router.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), status, "{method}");
         }
+    }
+
+    /// A name with line breaks must not end the headers of the part that goes to
+    /// the replicas, which would put the rest of it in front of the data.
+    #[test]
+    fn test_replica_upload_body_encodes_line_breaks_in_the_name() {
+        let (_, body) = replica_upload_body("a\r\n\r\nb.bin", "", None, None, b"data");
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let (head, data) = body.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.ends_with("filename*=utf-8''a%0D%0A%0D%0Ab.bin"),
+            "{head}"
+        );
+        assert!(data.starts_with("data\r\n--"), "{data}");
     }
 
     #[test]
