@@ -620,7 +620,7 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 		if len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
 			return false
 		}
-		if len(statement.NotResource) > 0 && e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx) {
+		if len(statement.NotResource) > 0 && e.excludedByNotResource(statement, evalCtx) {
 			return false
 		}
 	}
@@ -631,6 +631,26 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 	}
 
 	return true
+}
+
+// excludedByNotResource reports whether NotResource takes the resource out of
+// the statement. An Allow whose NotResource names a variable the request does
+// not supply grants nothing.
+func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *EvaluationContext) bool {
+	if e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx) {
+		return true
+	}
+	if statement.Effect != "Allow" {
+		return false
+	}
+	for _, pattern := range statement.NotResource {
+		for _, variable := range policyVariablePattern.FindAllString(pattern, -1) {
+			if expandPolicyVariables(variable, evalCtx) == variable {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // multipartActionSet contains lowercased S3 multipart upload actions that are
