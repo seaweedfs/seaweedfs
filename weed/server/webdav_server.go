@@ -127,7 +127,7 @@ func (h basicAuthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // putOutcomeKey carries the putOutcome the WebDavFileSystem calls of a PUT,
-// or of a COPY, fill
+// a COPY or a DELETE fill
 type putOutcomeKey struct{}
 
 // putOutcome records whether the PUT replaced an existing entry (decided by
@@ -151,9 +151,10 @@ type putOutcome struct {
 	// noOverwrite is a COPY's "Overwrite: F", which binds the create at Close,
 	// or a PUT's "If-None-Match: *", which binds the create at open
 	noOverwrite bool
-	// ifMatch and ifNoneMatch are the PUT's If-Match and If-None-Match, checked
-	// again against the file it replaces; checked is that file, which the
-	// replace at Close requires to be unchanged
+	// ifMatch and ifNoneMatch are the PUT's or DELETE's If-Match and
+	// If-None-Match, checked again against the file it replaces or deletes;
+	// checked is the file a PUT replaces, which the replace at Close requires
+	// to be unchanged
 	ifMatch, ifNoneMatch string
 	checked              *filer_pb.Entry
 	// refused is a precondition that failed at the write: the name was taken,
@@ -488,7 +489,7 @@ func preconditionsHold(match, noneMatch string, exists bool, etag string) bool {
 // holdFor checks the request's If-Match and If-None-Match against entry, nil
 // for a missing one
 func (o *putOutcome) holdFor(entry *filer_pb.Entry) bool {
-	if o == nil || o.ifMatch == "" && o.ifNoneMatch == "" {
+	if !o.conditional() {
 		return true
 	}
 	etag := ""
@@ -498,15 +499,23 @@ func (o *putOutcome) holdFor(entry *filer_pb.Entry) bool {
 	return preconditionsHold(o.ifMatch, o.ifNoneMatch, entry != nil, etag)
 }
 
+func (o *putOutcome) conditional() bool {
+	return o != nil && (o.ifMatch != "" || o.ifNoneMatch != "")
+}
+
 func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a PUT that replaces a file answers 204 (RFC 9110 9.3.4); webdav.Handler
 	// always answers 201, so OpenFile reports a replace on the request
-	// context and the writer rewrites the status it sends
-	if r.Method == "PUT" {
-		outcome := &putOutcome{mtime: parseOCMtime(r.Header.Get("X-OC-Mtime"))}
+	// context and the writer rewrites the status it sends; a DELETE reports a
+	// precondition that failed at the delete the same way
+	if r.Method == "PUT" || r.Method == "DELETE" {
+		outcome := &putOutcome{}
+		if r.Method == "PUT" {
+			outcome.mtime = parseOCMtime(r.Header.Get("X-OC-Mtime"))
+			r.Body = putBody{ReadCloser: r.Body, outcome: outcome}
+		}
 		w = &putOutcomeWriter{ResponseWriter: w, outcome: outcome}
 		r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, outcome))
-		r.Body = putBody{ReadCloser: r.Body, outcome: outcome}
 	}
 	// RFC 4918 10.6: a missing Overwrite header means T, but webdav.Handler
 	// only overwrites on MOVE when it is set (golang/go#66059)
@@ -906,7 +915,7 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			flag |= os.O_EXCL
 		}
 		if old != nil && !old.IsDirectory && flag&(os.O_TRUNC|os.O_EXCL) == os.O_TRUNC || old == nil && outcome != nil && outcome.copying {
-			if outcome != nil && (outcome.ifMatch != "" || outcome.ifNoneMatch != "") {
+			if outcome.conditional() {
 				outcome.checked = old
 			}
 			return &WebDavFile{
@@ -998,10 +1007,9 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 }
 
 // deletePlaceholder removes the empty entry a failed PUT created, only if
-// the path still holds that exact entry. Checking the entry and deleting it
-// in one ObjectTransaction keeps a file another writer stored meanwhile; an
-// entry without a commit stamp cannot be distinguished from a later recreate,
-// so it is left alone.
+// the path still holds that exact entry, so a file another writer stored
+// meanwhile is kept; an entry without a commit stamp cannot be distinguished
+// from a later recreate, so it is left alone.
 func (fs *WebDavFileSystem) deletePlaceholder(ctx context.Context, fullPath util.FullPath, placeholder *filer_pb.Entry) error {
 	if placeholder == nil || placeholder.GetCommitTsNs() == 0 {
 		return nil
@@ -1011,21 +1019,34 @@ func (fs *WebDavFileSystem) deletePlaceholder(ctx context.Context, fullPath util
 	if err := fs.checkEntryProtected(deleteCtx, string(fullPath), placeholder); err != nil {
 		return err
 	}
+	err := fs.deleteUnchanged(deleteCtx, fullPath, placeholder)
+	if errors.Is(err, filer_pb.ErrPreconditionFailed) {
+		glog.V(2).Infof("bufWriter.Flush keeping %s: placeholder changed before cleanup", fullPath)
+		return nil
+	}
+	return err
+}
+
+// deleteUnchanged deletes the file at fullPath while the path still holds
+// expected, checked and deleted in one ObjectTransaction; it returns
+// filer_pb.ErrPreconditionFailed when the path holds anything else.
+func (fs *WebDavFileSystem) deleteUnchanged(ctx context.Context, fullPath util.FullPath, expected *filer_pb.Entry) error {
 	dir, name := fullPath.DirAndName()
 	var resp *filer_pb.ObjectTransactionResponse
 	err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var callErr error
-		resp, callErr = client.ObjectTransaction(deleteCtx, &filer_pb.ObjectTransactionRequest{
+		resp, callErr = client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
 			LockKey:  string(fullPath),
 			RouteKey: s3_constants.ObjectWriteRouteKeyPrefix + string(fullPath),
 			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 				Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
-				ExpectedEntry: placeholder,
+				ExpectedEntry: expected,
 			}}},
 			Mutations: []*filer_pb.ObjectMutation{{
-				Type:      filer_pb.ObjectMutation_DELETE,
-				Directory: dir,
-				Name:      name,
+				Type:         filer_pb.ObjectMutation_DELETE,
+				Directory:    dir,
+				Name:         name,
+				IsDeleteData: true,
 			}},
 			Signatures: []int32{fs.signature},
 		})
@@ -1035,8 +1056,7 @@ func (fs *WebDavFileSystem) deletePlaceholder(ctx context.Context, fullPath util
 		return err
 	}
 	if resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED {
-		glog.V(2).Infof("bufWriter.Flush keeping %s: placeholder changed before cleanup", fullPath)
-		return nil
+		return filer_pb.ErrPreconditionFailed
 	}
 	if resp.GetError() != "" {
 		return errors.New(resp.GetError())
@@ -1055,11 +1075,16 @@ func (fs *WebDavFileSystem) removeAll(ctx context.Context, fullFilePath string, 
 		return os.ErrInvalid
 	}
 	entry, err := fs.getEntry(ctx, string(fullpath))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	outcome, _ := ctx.Value(putOutcomeKey{}).(*putOutcome)
+	if !outcome.holdFor(entry) {
+		outcome.refused = true
+		return os.ErrPermission
+	}
+	if entry == nil {
+		return nil
 	}
 	if err := fs.checkEntryProtected(ctx, string(fullpath), entry); err != nil {
 		return err
@@ -1068,6 +1093,14 @@ func (fs *WebDavFileSystem) removeAll(ctx context.Context, fullFilePath string, 
 		if err := fs.checkSubtreeProtected(ctx, string(fullpath)); err != nil {
 			return err
 		}
+	}
+	if outcome.conditional() && !entry.IsDirectory {
+		// a DELETE with If-Match or If-None-Match deletes only the file it checked
+		err := fs.deleteUnchanged(ctx, fullpath, entry)
+		if errors.Is(err, filer_pb.ErrPreconditionFailed) {
+			outcome.refused = true
+		}
+		return err
 	}
 	dir, name := fullpath.DirAndName()
 

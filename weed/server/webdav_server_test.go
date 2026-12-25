@@ -2447,6 +2447,8 @@ func TestPutAndDeletePreconditions(t *testing.T) {
 		{"PUT", "/new", "If-None-Match", "*", http.StatusCreated},
 		{"DELETE", "/f", "If-Match", `"other"`, http.StatusPreconditionFailed},
 		{"DELETE", "/f", "If-Match", `"etag"`, http.StatusNoContent},
+		{"DELETE", "/f", "If-None-Match", `"etag"`, http.StatusPreconditionFailed},
+		{"DELETE", "/f", "If-None-Match", `"other"`, http.StatusNoContent},
 	} {
 		filer := newUploadFiler(t)
 		md5, _ := hex.DecodeString("aabb")
@@ -2458,7 +2460,7 @@ func TestPutAndDeletePreconditions(t *testing.T) {
 		req.Header.Set(c.header, strings.ReplaceAll(c.value, "etag", "aabb"))
 		rec := httptest.NewRecorder()
 		davHandler(fs).ServeHTTP(rec, req)
-		changed := filer.req != nil || filer.delReq != nil
+		changed := filer.req != nil || filer.delReq != nil || filer.deleted != nil
 		if rec.Code != c.status || changed == (c.status == http.StatusPreconditionFailed) {
 			t.Errorf("%s %s %s: %s = %d (changed %v), want %d", c.method, c.path, c.header, c.value, rec.Code, changed, c.status)
 		}
@@ -2531,6 +2533,49 @@ func TestConditionalPutReplacesOnlyTheCheckedFile(t *testing.T) {
 			}
 			assert.Equal(t, tc.wantContent, string(filer.stored.GetContent()), "the file stored meanwhile")
 			assert.ElementsMatch(t, []string{uploadFid(1)}, volume.fileIds(), "chunks deleted")
+		})
+	}
+}
+
+// A DELETE with If-Match or If-None-Match deletes only the file it checked:
+// one another writer stored or removed meanwhile is not deleted, and the
+// DELETE answers 412.
+func TestConditionalDeleteRemovesOnlyTheCheckedFile(t *testing.T) {
+	for _, c := range []struct {
+		name, header, value string
+		meanwhile           func(f *uploadFiler)
+		status              int
+	}{
+		{"nothing in between", "If-Match", `"aabb"`, nil, http.StatusNoContent},
+		{"another writer stores the path", "If-Match", `"aabb"`, func(f *uploadFiler) {
+			f.existing["/f"] = &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Md5: []byte{0xcc}}}
+		}, http.StatusPreconditionFailed},
+		{"another writer stores the path, If-None-Match", "If-None-Match", `"other"`, func(f *uploadFiler) {
+			f.existing["/f"] = &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Md5: []byte{0xcc}}}
+		}, http.StatusPreconditionFailed},
+		{"another writer removes the path", "If-Match", "*", func(f *uploadFiler) { delete(f.existing, "/f") }, http.StatusPreconditionFailed},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			filer := newUploadFiler(t)
+			md5, _ := hex.DecodeString("aabb")
+			filer.existing = map[string]*filer_pb.Entry{"/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Md5: md5}}}
+			if c.meanwhile != nil {
+				filer.beforeUpdate = func() { c.meanwhile(filer) }
+			}
+			req := httptest.NewRequest("DELETE", "/f", nil)
+			req.Header.Set(c.header, c.value)
+			rec := httptest.NewRecorder()
+			davHandler(newTestDavFS(t, filer)).ServeHTTP(rec, req)
+
+			assert.Equal(t, c.status, rec.Code)
+			assert.Nil(t, filer.delReq, "unconditional delete")
+			if c.status == http.StatusNoContent {
+				if assert.NotNil(t, filer.deleted, "conditional delete") {
+					assert.True(t, filer.deleted.IsDeleteData, "the file's data is deleted")
+				}
+				return
+			}
+			assert.Nil(t, filer.deleted, "conditional delete")
 		})
 	}
 }
