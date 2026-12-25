@@ -1,23 +1,13 @@
 package shell
 
-import (
-	"regexp"
-	"strings"
-)
-
-var scriptTokenRegex = regexp.MustCompile(`'.*?'|".*?"|\S+`)
-
-// SplitScriptCommand splits one admin script command into its name and unquoted arguments.
+// SplitScriptCommand splits one script command into its name and arguments, as
+// the shell does.
 func SplitScriptCommand(chunk string) (name string, args []string, ok bool) {
-	parts := scriptTokenRegex.FindAllString(chunk, -1)
+	parts := splitCommandLine(chunk)
 	if len(parts) == 0 {
 		return "", nil, false
 	}
-	args = make([]string, 0, len(parts)-1)
-	for _, arg := range parts[1:] {
-		args = append(args, strings.Trim(arg, "\"'"))
-	}
-	return strings.TrimSpace(parts[0]), args, true
+	return parts[0], parts[1:], true
 }
 
 // SplitCommands splits a line into the commands separated by ";". A ";" that is

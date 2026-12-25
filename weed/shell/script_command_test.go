@@ -59,3 +59,26 @@ func TestSplitCommandsKeepsAQuotedSemicolon(t *testing.T) {
 		}
 	}
 }
+
+// The scheduled scripts mean what the same line means in the shell.
+func TestSplitScriptCommand(t *testing.T) {
+	cases := []struct {
+		chunk string
+		name  string
+		args  []string
+	}{
+		{"  ", "", nil},
+		{" volume.balance -force ", "volume.balance", []string{"-force"}},
+		{`fs.rm "/a b" '/c;d'`, "fs.rm", []string{"/a b", "/c;d"}},
+		{`fs.rm "/a\"; /b"`, "fs.rm", []string{`/a"; /b`}},
+		{`fs.rm /a\;b`, "fs.rm", []string{"/a;b"}},
+		{`fs.rm /dir/"a;b"/c`, "fs.rm", []string{"/dir/a;b/c"}},
+		{`volume.list -collection "" -volumeId 3`, "volume.list", []string{"-collection", "", "-volumeId", "3"}},
+	}
+	for _, c := range cases {
+		name, args, ok := SplitScriptCommand(c.chunk)
+		if name != c.name || !slices.Equal(args, c.args) || ok != (c.name != "") {
+			t.Errorf("SplitScriptCommand(%q) = %q, %q, %v, want %q, %q", c.chunk, name, args, ok, c.name, c.args)
+		}
+	}
+}

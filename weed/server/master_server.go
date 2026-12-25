@@ -8,7 +8,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -569,8 +568,6 @@ func (ms *MasterServer) startAdminScripts() {
 
 	commandEnv := shell.NewCommandEnv(&shellOptions)
 
-	reg, _ := regexp.Compile(`'.*?'|".*?"|\S+`)
-
 	go commandEnv.MasterClient.KeepConnectedToMaster(context.Background())
 
 	go func() {
@@ -587,7 +584,7 @@ func (ms *MasterServer) startAdminScripts() {
 				}
 				for _, line := range scriptLines {
 					for _, c := range shell.SplitCommands(line) {
-						processEachCmd(reg, c, commandEnv)
+						processEachCmd(c, commandEnv)
 					}
 				}
 			}
@@ -595,16 +592,11 @@ func (ms *MasterServer) startAdminScripts() {
 	}()
 }
 
-func processEachCmd(reg *regexp.Regexp, line string, commandEnv *shell.CommandEnv) {
-	cmds := reg.FindAllString(line, -1)
-	if len(cmds) == 0 {
+func processEachCmd(line string, commandEnv *shell.CommandEnv) {
+	cmd, args, ok := shell.SplitScriptCommand(line)
+	if !ok {
 		return
 	}
-	args := make([]string, len(cmds[1:]))
-	for i := range args {
-		args[i] = strings.Trim(string(cmds[1+i]), "\"'")
-	}
-	cmd := cmds[0]
 
 	for _, c := range shell.Commands {
 		if c.Name() == cmd {

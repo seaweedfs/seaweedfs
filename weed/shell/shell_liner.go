@@ -163,6 +163,7 @@ func parseShellInput(line string, split bool) (args []string, unbalanced bool) {
 	inDoubleQuotes := false
 	inSingleQuotes := false
 	escaped := false
+	quoted := false // an argument in quotes can be empty
 
 	for i := 0; i < len(line); i++ {
 		c := line[i]
@@ -180,26 +181,29 @@ func parseShellInput(line string, split bool) (args []string, unbalanced bool) {
 
 		if c == '"' && !inSingleQuotes {
 			inDoubleQuotes = !inDoubleQuotes
+			quoted = true
 			continue
 		}
 
 		if c == '\'' && !inDoubleQuotes {
 			inSingleQuotes = !inSingleQuotes
+			quoted = true
 			continue
 		}
 
 		if split && (c == ' ' || c == '\t' || c == '\n' || c == '\r') && !inDoubleQuotes && !inSingleQuotes {
-			if current.Len() > 0 {
+			if current.Len() > 0 || quoted {
 				args = append(args, current.String())
 				current.Reset()
 			}
+			quoted = false
 			continue
 		}
 
 		current.WriteByte(c)
 	}
 
-	if current.Len() > 0 {
+	if current.Len() > 0 || quoted {
 		args = append(args, current.String())
 	}
 
