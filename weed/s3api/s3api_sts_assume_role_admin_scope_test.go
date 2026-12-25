@@ -3,6 +3,7 @@ package s3api
 import (
 	"context"
 	"encoding/xml"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -139,9 +140,9 @@ func TestAssumeRole_SelfAssumptionWithoutPrincipalArn(t *testing.T) {
 	assert.Equal(t, true, session.RequestContext["is_admin"], "a self-assumed session keeps the caller's admin standing")
 }
 
-// Without a RoleArn the session is the caller's: it has the caller's policies
-// and nothing of a role that happens to have the caller's name.
-func TestAssumeRole_SelfAssumptionHasTheCallersPolicies(t *testing.T) {
+// Without a RoleArn the session is the user's: it has the user's policies and
+// nothing of a role that happens to have the user's name.
+func TestAssumeRole_SelfAssumptionHasTheUsersPolicies(t *testing.T) {
 	ctx := context.Background()
 	readAndAssume := &policy.PolicyDocument{
 		Version:   "2012-10-17",
@@ -152,11 +153,10 @@ func TestAssumeRole_SelfAssumptionHasTheCallersPolicies(t *testing.T) {
 		identity *iam_pb.Identity
 		groups   []*iam_pb.Group
 		put      s3err.ErrorCode
-		nextGet  s3err.ErrorCode
 	}{
-		{"attached policy", &iam_pb.Identity{PolicyNames: []string{"ReadAndAssume"}}, nil, s3err.ErrAccessDenied, s3err.ErrNone},
-		{"policy of a group", &iam_pb.Identity{}, []*iam_pb.Group{{Name: "readers", Members: []string{"dev"}, PolicyNames: []string{"ReadAndAssume"}}}, s3err.ErrAccessDenied, s3err.ErrNone},
-		{"admin", &iam_pb.Identity{Actions: []string{"Admin"}}, nil, s3err.ErrNone, s3err.ErrAccessDenied},
+		{"attached policy", &iam_pb.Identity{PolicyNames: []string{"ReadAndAssume"}}, nil, s3err.ErrAccessDenied},
+		{"policy of a group", &iam_pb.Identity{}, []*iam_pb.Group{{Name: "readers", Members: []string{"dev"}, PolicyNames: []string{"ReadAndAssume"}}}, s3err.ErrAccessDenied},
+		{"admin", &iam_pb.Identity{Actions: []string{"Admin"}}, nil, s3err.ErrNone},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			manager := newTestSTSIntegrationManager(t)
@@ -165,21 +165,25 @@ func TestAssumeRole_SelfAssumptionHasTheCallersPolicies(t *testing.T) {
 				Version:   "2012-10-17",
 				Statement: []policy.Statement{{Effect: "Allow", Action: []string{"s3:*", "sts:AssumeRole"}, Resource: []string{"*"}}},
 			}))
-			require.NoError(t, manager.CreateRole(ctx, "", "dev", &integration.RoleDefinition{
-				RoleName: "dev",
-				TrustPolicy: &policy.PolicyDocument{
-					Version:   "2012-10-17",
-					Statement: []policy.Statement{{Effect: "Allow", Principal: "arn:aws:iam::" + defaultAccountID + ":user/other", Action: []string{"sts:AssumeRole"}}},
-				},
-				AttachedPolicies: []string{"AllOfS3"},
-			}))
+			for role, trusted := range map[string]string{"dev": "other", "writer": "dev"} {
+				require.NoError(t, manager.CreateRole(ctx, "", role, &integration.RoleDefinition{
+					RoleName: role,
+					TrustPolicy: &policy.PolicyDocument{
+						Version:   "2012-10-17",
+						Statement: []policy.Statement{{Effect: "Allow", Principal: "arn:aws:iam::" + defaultAccountID + ":user/" + trusted, Action: []string{"sts:AssumeRole"}}},
+					},
+					AttachedPolicies: []string{"AllOfS3"},
+				}))
+			}
 			iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}
 			tt.identity.Name = "dev"
 			tt.identity.Credentials = []*iam_pb.Credential{{AccessKey: "devkey", SecretKey: "devsecret"}}
 			require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{tt.identity}, Groups: tt.groups}))
 
-			assume := func(caller STSCredentials) STSCredentials {
-				body := url.Values{"Action": {"AssumeRole"}, "Version": {"2011-06-15"}, "RoleSessionName": {"self-session"}}.Encode()
+			assume := func(caller STSCredentials, params url.Values) (creds STSCredentials, status int) {
+				form := url.Values{"Action": {"AssumeRole"}, "Version": {"2011-06-15"}, "RoleSessionName": {"a-session"}}
+				maps.Copy(form, params)
+				body := form.Encode()
 				req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
 				require.NoError(t, err)
 				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -189,10 +193,11 @@ func TestAssumeRole_SelfAssumptionHasTheCallersPolicies(t *testing.T) {
 				require.NoError(t, signRequestV4(req, caller.AccessKeyId, caller.SecretAccessKey))
 				rec := httptest.NewRecorder()
 				NewSTSHandlers(manager.GetSTSService(), iam).handleAssumeRole(rec, req)
-				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 				var resp AssumeRoleResponse
-				require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
-				return resp.Result.Credentials
+				if rec.Code == http.StatusOK {
+					require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+				}
+				return resp.Result.Credentials, rec.Code
 			}
 			access := func(creds STSCredentials, method string, action Action) s3err.ErrorCode {
 				r := httptest.NewRequest(method, "/bucket/key", nil)
@@ -201,16 +206,27 @@ func TestAssumeRole_SelfAssumptionHasTheCallersPolicies(t *testing.T) {
 				require.Equal(t, s3err.ErrNone, errCode)
 				return iam.VerifyActionPermission(r, session, action, "bucket", "key")
 			}
+			user := STSCredentials{AccessKeyId: "devkey", SecretAccessKey: "devsecret"}
 
-			session := assume(STSCredentials{AccessKeyId: "devkey", SecretAccessKey: "devsecret"})
+			session, status := assume(user, nil)
+			require.Equal(t, http.StatusOK, status)
 			assert.Equal(t, s3err.ErrNone, access(session, http.MethodGet, s3_constants.ACTION_READ), "GET")
 			assert.Equal(t, tt.put, access(session, http.MethodPut, s3_constants.ACTION_WRITE), "PUT")
 
-			// The session of an administrator can assume another one, which is
-			// not an administrator any more, and has no policies.
-			session = assume(session)
-			assert.Equal(t, tt.nextGet, access(session, http.MethodGet, s3_constants.ACTION_READ), "GET of the next session")
-			assert.Equal(t, s3err.ErrAccessDenied, access(session, http.MethodPut, s3_constants.ACTION_WRITE), "PUT of the next session")
+			// A session that is restricted by its own policy does not get rid of
+			// the restriction by assuming another one.
+			session, status = assume(user, url.Values{"Policy": {`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}`}})
+			require.Equal(t, http.StatusOK, status)
+			assert.Equal(t, s3err.ErrAccessDenied, access(session, http.MethodGet, s3_constants.ACTION_READ), "GET of a restricted session")
+			_, status = assume(session, nil)
+			assert.Equal(t, http.StatusForbidden, status, "session of a session")
+
+			// The session of a role still can.
+			session, status = assume(user, url.Values{"RoleArn": {"arn:aws:iam::" + defaultAccountID + ":role/writer"}})
+			require.Equal(t, http.StatusOK, status)
+			session, status = assume(session, nil)
+			require.Equal(t, http.StatusOK, status)
+			assert.Equal(t, s3err.ErrNone, access(session, http.MethodPut, s3_constants.ACTION_WRITE), "PUT of a role's session")
 		})
 	}
 }

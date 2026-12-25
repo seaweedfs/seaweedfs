@@ -400,7 +400,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	glog.V(2).Infof("AssumeRole: caller identity=%s, roleArn=%s, sessionName=%s",
 		identity.Name, roleArn, roleSessionName)
 
-	assumesSelf := roleArn == ""
+	assumesSelf, callerIsSession := roleArn == "", false
 	// trustedPrincipal is the caller a named role's trust policy admitted;
 	// issuance evaluates that trust again on the definition it binds.
 	var trustedPrincipal string
@@ -442,6 +442,16 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 			h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("access denied"))
 			return
 		}
+		if token := extractSessionToken(r); token != "" {
+			if session, err := h.stsService.ValidateSessionToken(r.Context(), token); err == nil {
+				// The next session would not have this one's session policy.
+				if utils.ExtractUserNameFromPrincipal(session.RoleArn) != "" {
+					h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("the session of a user cannot assume another one for itself"))
+					return
+				}
+				callerIsSession = true
+			}
+		}
 	}
 
 	sessionPolicyJSON, err := sts.NormalizeSessionPolicy(r.FormValue("Policy"))
@@ -465,8 +475,8 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	sessionIsAdmin := assumesSelf && identity.isAdmin()
 	modifyClaims := func(claims *sts.STSSessionClaims) {
 		claims.ExternalUserId = sessionUser
-		if assumesSelf {
-			// The caller's own, not those of a role that has the caller's name.
+		if assumesSelf && !callerIsSession {
+			// The user's own, not those of a role that has the user's name.
 			claims.Policies = h.iam.attachedPolicyNames(identity)
 		}
 		if !sessionIsAdmin {
