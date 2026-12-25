@@ -133,6 +133,8 @@ func newDestination(t *Target) destination {
 		return newKafka(t)
 	case TargetTypeAwsSqs:
 		return newSqs(t)
+	case TargetTypeGooglePubSub:
+		return newGooglePubSub(t)
 	}
 	return nil
 }
