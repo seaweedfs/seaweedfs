@@ -2120,6 +2120,11 @@ func (f *racingPutFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntr
 	if f.stored.GetIsDirectory() && !req.Entry.IsDirectory {
 		return &filer_pb.CreateEntryResponse{Error: "existing entry is a directory", ErrorCode: filer_pb.FilerError_EXISTING_IS_DIRECTORY}, nil
 	}
+	for _, c := range req.GetCondition().GetClauses() {
+		if c.GetKind() == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !proto.Equal(c.GetExpectedEntry(), f.stored) {
+			return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
+	}
 	var old *filer_pb.Entry
 	if f.stored != nil {
 		old = proto.Clone(f.stored).(*filer_pb.Entry)
@@ -2477,5 +2482,55 @@ func TestPutIfNoneMatchCreatesExclusively(t *testing.T) {
 	}
 	if rec.Code != http.StatusPreconditionFailed || filer.assigned != 0 {
 		t.Errorf("PUT = %d, %d chunks uploaded, want 412 and none", rec.Code, filer.assigned)
+	}
+}
+
+// A PUT with If-Match or If-None-Match replaces only the file it checked: one
+// another writer stored or removed while the body arrived stays, and the PUT
+// answers 412.
+func TestConditionalPutReplacesOnlyTheCheckedFile(t *testing.T) {
+	old := &filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}, Content: []byte("old")}
+	other := &filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}, Content: []byte("other")}
+	for _, tc := range []struct {
+		name, header, value string
+		meanwhile           func(f *racingPutFiler)
+		wantCode            int
+		wantContent         string
+	}{
+		{name: "nothing in between", header: "If-Match", value: "etag", wantCode: http.StatusNoContent},
+		{name: "another writer stores the path", header: "If-Match", value: "etag", meanwhile: func(f *racingPutFiler) { f.store(other) },
+			wantCode: http.StatusPreconditionFailed, wantContent: "other"},
+		{name: "another writer stores the path, If-None-Match", header: "If-None-Match", value: `"x"`, meanwhile: func(f *racingPutFiler) { f.store(other) },
+			wantCode: http.StatusPreconditionFailed, wantContent: "other"},
+		{name: "another writer removes the path", header: "If-Match", value: "*", meanwhile: func(f *racingPutFiler) { f.stored = nil },
+			wantCode: http.StatusPreconditionFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, filer, volume := newRacingPutFS(t, 0)
+			filer.store(old)
+			body := &cutBody{data: "AB", err: io.EOF}
+			if tc.meanwhile != nil {
+				body.atStart = func() {
+					filer.mu.Lock()
+					defer filer.mu.Unlock()
+					tc.meanwhile(filer)
+				}
+			}
+			req := httptest.NewRequest("PUT", "/f.txt", body)
+			req.Header.Set(tc.header, strings.ReplaceAll(tc.value, "etag", `"`+contentETag(old)+`"`))
+			rec := httptest.NewRecorder()
+			davHandler(fs).ServeHTTP(rec, req)
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			if tc.wantCode == http.StatusNoContent {
+				assert.Equal(t, uint64(2), filer.stored.GetAttributes().GetFileSize(), "size of the stored file")
+				assert.Empty(t, volume.fileIds(), "chunks deleted")
+				return
+			}
+			assert.Equal(t, tc.wantContent, string(filer.stored.GetContent()), "the file stored meanwhile")
+			assert.ElementsMatch(t, []string{uploadFid(1)}, volume.fileIds(), "chunks deleted")
+		})
 	}
 }
