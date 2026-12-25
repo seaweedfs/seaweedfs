@@ -272,6 +272,47 @@ func TestLargeRenameIsAppliedAsItsResponsesCome(t *testing.T) {
 	checkMovedWithDirectory(t, fake, 0)
 }
 
+// The filer has moved what is in a directory before the mount follows. A name
+// that is not at its old path any more is looked up again after the rename,
+// and after the next one that began meanwhile.
+func TestLookupInADirectoryTheFilerHasMoved(t *testing.T) {
+	const name = "model.bin"
+	wfs, fake, dirInode, runInode, fh := newRenameCommitWFS(t)
+	looked := make(chan fuse.Status, 1)
+	var out fuse.EntryOut
+	checkWaits := func() {
+		if !stillWaiting(looked) {
+			t.Error("the lookup did not wait for the rename")
+			looked <- fuse.ENOENT
+		}
+	}
+	var unlockNext func()
+	fake.beforeCommit = func() error {
+		fake.swapEntries(nil)
+		go func() { looked <- wfs.Lookup(nil, &fuse.InHeader{NodeId: runInode}, name, &out) }()
+		checkWaits()
+		unlockNext = wfs.lockDirRename("/checkpoints/run.done")
+		return nil
+	}
+
+	if st := renameFile(wfs, dirInode, dirInode, "run", "run.done"); st != fuse.OK {
+		t.Fatalf("Rename = %v, want OK", st)
+	}
+	entry := fake.stored("/checkpoints/run.done/" + name)
+	fake.swapEntries(map[util.FullPath]*filer_pb.Entry{"/checkpoints/run.last/" + name: entry})
+	checkWaits()
+	for _, below := range []util.FullPath{"", "/" + name} {
+		wfs.inodeToPath.MovePath("/checkpoints/run.done"+below, "/checkpoints/run.last"+below, 0)
+	}
+	unlockNext()
+	if st := waitStatus(t, "Lookup", looked); st != fuse.OK || out.NodeId != fh.inode {
+		t.Errorf("Lookup = %v, inode %d, want OK, the open file's %d", st, out.NodeId, fh.inode)
+	}
+	if st := wfs.Lookup(nil, &fuse.InHeader{NodeId: runInode}, "other.bin", &fuse.EntryOut{}); st != fuse.ENOENT {
+		t.Errorf("Lookup of a name that does not exist = %v, want ENOENT", st)
+	}
+}
+
 // The times of a directory are saved in the background. That of one below a
 // directory the filer is moving waits: on a store with transactions one of the
 // two writes would fail. A rename waits for a save it finds in progress.

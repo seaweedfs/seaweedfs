@@ -3,7 +3,9 @@ package meta_cache
 import (
 	"cmp"
 	"context"
+	"iter"
 	"slices"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -40,14 +42,39 @@ func (mc *MetaCache) holdForRename(req metadataApplyRequest) bool {
 		return false
 	}
 	names := eventNames(req.resp)
-	elsewhere := slices.DeleteFunc(slices.Clone(names), func(name util.FullPath) bool { return atOrBelow(name, mc.renameHolds) })
-	if len(elsewhere) == len(names) && !slices.ContainsFunc(names, func(name util.FullPath) bool { return atOrBelow(name, mc.heldNames) }) &&
-		!slices.ContainsFunc(mc.heldNames, func(name util.FullPath) bool { return atOrBelow(name, names) }) {
+	elsewhere := slices.DeleteFunc(slices.Clone(names), func(name util.FullPath) bool {
+		return slices.ContainsFunc(mc.renameHolds, func(newPath util.FullPath) bool { return name == newPath || name.IsUnder(newPath) })
+	})
+	if len(elsewhere) == len(names) && !slices.ContainsFunc(names, mc.behindHeld) {
 		return false
 	}
 	mc.heldEvents = append(mc.heldEvents, req)
-	mc.heldNames = append(mc.heldNames, elsewhere...)
+	if mc.heldNames == nil {
+		mc.heldNames = make(map[util.FullPath]bool)
+	}
+	for _, name := range elsewhere {
+		mc.heldNames[name] = true
+		for dir := range dirsAbove(name) {
+			if _, found := mc.heldNames[dir]; !found {
+				mc.heldNames[dir] = false
+			}
+		}
+	}
 	return true
+}
+
+// behindHeld reports whether a kept event is about name elsewhere, about what
+// is below it, or about a directory above it.
+func (mc *MetaCache) behindHeld(name util.FullPath) bool {
+	if _, found := mc.heldNames[name]; found {
+		return true
+	}
+	for dir := range dirsAbove(name) {
+		if mc.heldNames[dir] {
+			return true
+		}
+	}
+	return false
 }
 
 func (mc *MetaCache) releaseRenameNow(newPath util.FullPath) {
@@ -80,7 +107,13 @@ func eventNames(resp *filer_pb.SubscribeMetadataResponse) (names []util.FullPath
 	return names
 }
 
-// atOrBelow reports whether name is one of dirs or below it.
-func atOrBelow(name util.FullPath, dirs []util.FullPath) bool {
-	return slices.ContainsFunc(dirs, func(dir util.FullPath) bool { return name == dir || name.IsUnder(dir) })
+// dirsAbove goes from the directory name is in up to the one below the root.
+func dirsAbove(name util.FullPath) iter.Seq[util.FullPath] {
+	return func(yield func(util.FullPath) bool) {
+		for i := strings.LastIndexByte(string(name), '/'); i > 0; i = strings.LastIndexByte(string(name[:i]), '/') {
+			if !yield(name[:i]) {
+				return
+			}
+		}
+	}
 }

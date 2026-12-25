@@ -87,11 +87,12 @@ type MetaCache struct {
 
 	// renameHolds are the new names of the directories this mount is renaming,
 	// heldEvents the events that wait for that, and heldNames what else those
-	// are about. See HoldEventsOfRename.
+	// are about: true, and false for the directories above. See
+	// HoldEventsOfRename.
 	renameHoldsMu sync.Mutex
 	renameHolds   []util.FullPath
 	heldEvents    []metadataApplyRequest
-	heldNames     []util.FullPath
+	heldNames     map[util.FullPath]bool
 
 	// newDirs are the directories this mount is making, each with whether the
 	// event of an entry in it came meanwhile.

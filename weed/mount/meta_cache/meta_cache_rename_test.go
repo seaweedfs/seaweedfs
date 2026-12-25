@@ -33,14 +33,17 @@ func TestEventsThatWaitForARename(t *testing.T) {
 		{"a file moved out", "/dir/new", &filer_pb.EventNotification{OldEntry: entry("file"), NewEntry: entry("file"), NewParentPath: "/dir"}, true},
 		{"the old name", "/dir/old", &filer_pb.EventNotification{NewEntry: entry("file"), NewParentPath: "/dir/old"}, false},
 		{"a name that begins like it", "/dir/new2", &filer_pb.EventNotification{OldEntry: entry("file")}, false},
-		// behind the move of a directory from there to /other/sub
+		// behind the move of a directory from there to /other/sub and of a
+		// file into that
 		{"where that went", "/other", &filer_pb.EventNotification{OldEntry: entry("sub")}, true},
 		{"below where that went", "/other/sub", &filer_pb.EventNotification{NewEntry: entry("file")}, true},
 		{"above where that went", "/", &filer_pb.EventNotification{OldEntry: entry("other"), NewEntry: entry("third"), NewParentPath: "/"}, true},
 		{"next to where that went", "/other", &filer_pb.EventNotification{NewEntry: entry("sub2")}, false},
+		{"the directory of where that went", "/", &filer_pb.EventNotification{OldEntry: entry("other"), NewEntry: entry("other")}, true},
 	} {
 		mc.heldEvents, mc.heldNames = nil, nil
 		waits("/dir/new", &filer_pb.EventNotification{OldEntry: entry("sub"), NewEntry: entry("sub"), NewParentPath: "/other"})
+		waits("/dir/new", &filer_pb.EventNotification{OldEntry: entry("file2"), NewEntry: entry("file2"), NewParentPath: "/other/sub"})
 		if got := waits(c.dir, c.event); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}

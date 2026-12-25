@@ -1101,6 +1101,20 @@ func (wfs *WFS) lockCreateDir(dirInode uint64, name string) (util.FullPath, func
 	}
 }
 
+// renamedMeanwhile reports whether the directory dirInode is not at dir any
+// more, and sets dir to where it is. The filer moves what is in a directory
+// before the mount follows: a rename in progress here is waited for.
+func (wfs *WFS) renamedMeanwhile(dirInode uint64, dir *util.FullPath) bool {
+	unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "Lookup", "", dir.Child(""))
+	unlock()
+	now, status := wfs.inodeToPath.GetPath(dirInode)
+	if status != fuse.OK || now == *dir {
+		return false
+	}
+	*dir = now
+	return true
+}
+
 func (wfs *WFS) dirRenameTable() *util.LockTable[util.FullPath] {
 	wfs.dirRenameOnce.Do(func() { wfs.dirRenameLocks = util.NewLockTable[util.FullPath]() })
 	return wfs.dirRenameLocks
