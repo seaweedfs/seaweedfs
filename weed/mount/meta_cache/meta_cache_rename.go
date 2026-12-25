@@ -1,6 +1,7 @@
 package meta_cache
 
 import (
+	"cmp"
 	"context"
 	"slices"
 
@@ -9,75 +10,77 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// renameHold is a directory rename this mount has in flight, with the events
-// that wait for its end.
-type renameHold struct {
-	newPath util.FullPath
-	events  []metadataApplyRequest
-}
-
 // HoldEventsOfRename is called before this mount renames a directory to newPath.
 // What other clients do at that name and below it they do after the rename, but
 // their events can come before the mount has applied the rename's responses, and
 // would not find the directory here yet. They wait for the returned function, to
 // be called once the responses are applied.
 func (mc *MetaCache) HoldEventsOfRename(newPath util.FullPath) (release func()) {
-	hold := &renameHold{newPath: newPath}
 	mc.renameHoldsMu.Lock()
-	mc.renameHolds = append(mc.renameHolds, hold)
+	mc.renameHolds = append(mc.renameHolds, newPath)
 	mc.renameHoldsMu.Unlock()
 	return func() {
 		// On the apply loop, so that a later event does not overtake them.
-		if err := mc.enqueueAndWait(context.Background(), metadataApplyRequest{kind: metadataReleaseRename, rename: hold}); err != nil {
+		if err := mc.enqueueAndWait(context.Background(), metadataApplyRequest{kind: metadataReleaseRename, renamedTo: newPath}); err != nil {
 			glog.V(1).Infof("events held for the rename to %s: %v", newPath, err)
 		}
 	}
 }
 
 // holdForRename keeps another client's event for the end of a rename in flight
-// whose new name it is about, with the events held behind it, and reports
-// whether it did.
-func (mc *MetaCache) holdForRename(req metadataApplyRequest, behind ...metadataApplyRequest) bool {
+// whose new name it is about, and reports whether it did. An event about a name
+// that a kept one has elsewhere, the other end of a move, waits behind it.
+func (mc *MetaCache) holdForRename(req metadataApplyRequest) bool {
 	if !req.options.InvalidateEntries {
 		return false // this mount's own
 	}
 	mc.renameHoldsMu.Lock()
 	defer mc.renameHoldsMu.Unlock()
-	for _, hold := range mc.renameHolds {
-		if hold.concerns(req.resp) {
-			hold.events = append(append(hold.events, req), behind...)
-			return true
-		}
+	if len(mc.renameHolds) == 0 {
+		return false
 	}
-	return false
+	names := eventNames(req.resp)
+	elsewhere := slices.DeleteFunc(slices.Clone(names), func(name util.FullPath) bool { return atOrBelow(name, mc.renameHolds) })
+	if len(elsewhere) == len(names) && !slices.ContainsFunc(names, func(name util.FullPath) bool { return atOrBelow(name, mc.heldNames) }) &&
+		!slices.ContainsFunc(mc.heldNames, func(name util.FullPath) bool { return atOrBelow(name, names) }) {
+		return false
+	}
+	mc.heldEvents = append(mc.heldEvents, req)
+	mc.heldNames = append(mc.heldNames, elsewhere...)
+	return true
 }
 
-func (hold *renameHold) concerns(resp *filer_pb.SubscribeMetadataResponse) bool {
-	covers := func(dir string, entry *filer_pb.Entry) bool {
-		if entry == nil {
-			return false
-		}
-		path := util.NewFullPath(dir, entry.Name)
-		return path == hold.newPath || path.IsUnder(hold.newPath)
-	}
-	event := resp.GetEventNotification()
-	newDir := event.GetNewParentPath()
-	if newDir == "" {
-		newDir = resp.GetDirectory()
-	}
-	return covers(resp.GetDirectory(), event.GetOldEntry()) || covers(newDir, event.GetNewEntry())
-}
-
-func (mc *MetaCache) releaseRenameNow(hold *renameHold) {
+func (mc *MetaCache) releaseRenameNow(newPath util.FullPath) {
 	mc.renameHoldsMu.Lock()
-	mc.renameHolds = slices.DeleteFunc(mc.renameHolds, func(other *renameHold) bool { return other == hold })
+	if i := slices.Index(mc.renameHolds, newPath); i >= 0 {
+		mc.renameHolds = slices.Delete(mc.renameHolds, i, i+1)
+	}
+	held := mc.heldEvents
+	mc.heldEvents, mc.heldNames = nil, nil
 	mc.renameHoldsMu.Unlock()
-	for i, event := range hold.events {
-		if mc.holdForRename(event, hold.events[i+1:]...) { // for another rename in flight
-			return
+	for _, event := range held {
+		if mc.holdForRename(event) { // for another rename in flight
+			continue
 		}
 		if err := mc.applyMetadataResponseNow(event.ctx, event.resp, event.options); err != nil {
-			glog.Warningf("apply an event held for the rename to %s: %v", hold.newPath, err)
+			glog.Warningf("apply an event held for the rename to %s: %v", newPath, err)
 		}
 	}
+}
+
+// eventNames are the names resp is about: two for a move.
+func eventNames(resp *filer_pb.SubscribeMetadataResponse) (names []util.FullPath) {
+	event := resp.GetEventNotification()
+	if entry := event.GetOldEntry(); entry != nil {
+		names = append(names, util.NewFullPath(resp.GetDirectory(), entry.Name))
+	}
+	if entry := event.GetNewEntry(); entry != nil {
+		names = append(names, util.NewFullPath(cmp.Or(event.GetNewParentPath(), resp.GetDirectory()), entry.Name))
+	}
+	return names
+}
+
+// atOrBelow reports whether name is one of dirs or below it.
+func atOrBelow(name util.FullPath, dirs []util.FullPath) bool {
+	return slices.ContainsFunc(dirs, func(dir util.FullPath) bool { return name == dir || name.IsUnder(dir) })
 }
