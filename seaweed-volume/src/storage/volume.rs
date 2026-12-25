@@ -3381,6 +3381,7 @@ impl Volume {
         if read_size.0 == 0 {
             // An empty file still has a cookie, which callers compare with theirs.
             n.cookie = self.read_needle_header_of(&io, n.id, nv.offset, read_size)?.cookie;
+            self.check_read_write_error(None);
             return Ok(0);
         }
 
@@ -14482,8 +14483,11 @@ mod tests {
                     must_meta_only,
                     ..ReadOption::default()
                 };
+                let eio = media_error_for_test();
+                v.io_errors.check_read_write_error(Some(&eio));
                 assert_eq!(v.read_needle_with_option(&mut got, &mut option).unwrap(), 0);
                 assert_eq!(got.cookie, empty.cookie, "version {version:?}");
+                assert_eq!(v.get_io_error_state().1, 0, "version {version:?}");
             }
         }
     }

@@ -90,6 +90,7 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 		if err != nil {
 			return 0, err
 		}
+		v.checkReadWriteError(nil)
 		n.Cookie = stored.Cookie
 		return 0, nil
 	}

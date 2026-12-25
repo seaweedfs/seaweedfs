@@ -844,9 +844,13 @@ func TestReadNeedleEmptyFileCookie(t *testing.T) {
 			t.Fatalf("version %d: write: %v", version, err)
 		}
 		for _, option := range []*ReadOption{nil, {AttemptMetaOnly: true, MustMetaOnly: true}} {
+			v.checkReadWriteError(syscall.EIO)
 			got := &needle.Needle{Id: 1, Cookie: 0x5678}
 			if count, err := v.readNeedle(got, option, nil); err != nil || count != 0 {
 				t.Fatalf("version %d: read %d bytes, err %v", version, count, err)
+			}
+			if _, streak, _ := v.getIoErrorState(); streak != 0 {
+				t.Errorf("version %d: a successful read leaves an EIO streak of %d", version, streak)
 			}
 			if got.Cookie != empty.Cookie {
 				t.Errorf("version %d: cookie %x, want %x", version, got.Cookie, empty.Cookie)
