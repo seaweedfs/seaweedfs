@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -34,8 +36,9 @@ type catchUpPeer struct {
 	port             int
 	lookups, knownAt atomic.Int32 // the master knows it from that lookup on, and answers the one before that
 	pulls            atomic.Int32
-	pulling          func(ctx context.Context, pull int32) (every time.Duration) // called at the start of each, which sends 100 bytes that often
-	pulled           func(pull int32)                                            // called at the end of each
+	pulling          func(ctx context.Context, pull int32) (every time.Duration) // called at the start of each, which sends 100 bytes that often, or all at once
+	asked            func(needleId uint64) error                                 // called with the answer in hand
+	stat             func()                                                      // the same
 	age              time.Duration                                               // of its .dat
 }
 
@@ -49,19 +52,28 @@ func (p *catchUpPeer) ReadVolumeFileStatus(ctx context.Context, req *volume_serv
 	if err == nil {
 		resp.DatFileTimestampSeconds -= uint64(p.age / time.Second)
 	}
+	if p.stat != nil {
+		p.stat()
+	}
+	return resp, err
+}
+
+func (p *catchUpPeer) VolumeNeedleStatus(ctx context.Context, req *volume_server_pb.VolumeNeedleStatusRequest) (*volume_server_pb.VolumeNeedleStatusResponse, error) {
+	resp, err := p.VolumeServer.VolumeNeedleStatus(ctx, req)
+	if p.asked != nil {
+		if err := p.asked(req.NeedleId); err != nil {
+			return nil, err
+		}
+	}
 	return resp, err
 }
 
 func (p *catchUpPeer) VolumeIncrementalCopy(req *volume_server_pb.VolumeIncrementalCopyRequest, stream volume_server_pb.VolumeServer_VolumeIncrementalCopyServer) error {
-	pull, every := p.pulls.Add(1), time.Duration(0)
+	pull, every := p.pulls.Add(1), time.Nanosecond
 	if p.pulling != nil {
 		every = p.pulling(stream.Context(), pull)
 	}
-	err := p.VolumeServer.VolumeIncrementalCopy(req, catchUpStream{stream, every})
-	if p.pulled != nil {
-		p.pulled(pull)
-	}
-	return err
+	return p.VolumeServer.VolumeIncrementalCopy(req, catchUpStream{stream, every})
 }
 
 type catchUpStream struct {
@@ -70,7 +82,11 @@ type catchUpStream struct {
 }
 
 func (s catchUpStream) Send(resp *volume_server_pb.VolumeIncrementalCopyResponse) error {
-	for part := range slices.Chunk(resp.FileContent, 100) {
+	size := 100
+	if s.every == 0 {
+		size = len(resp.FileContent) + 1
+	}
+	for part := range slices.Chunk(resp.FileContent, size) {
 		time.Sleep(s.every)
 		if err := s.VolumeServer_VolumeIncrementalCopyServer.Send(&volume_server_pb.VolumeIncrementalCopyResponse{FileContent: part}); err != nil {
 			return err
@@ -148,6 +164,8 @@ func expectCatchUpNeedles(t *testing.T, vs *VolumeServer, want ...uint64) {
 	}
 }
 
+func startOf(tasks []*catchUpTask) uint64 { return tasks[0].disk.LastAppends[catchUpTestVid] }
+
 func upTo(last uint64, except ...uint64) (ids []uint64) {
 	for id := uint64(1); id <= last; id++ {
 		if !slices.Contains(except, id) {
@@ -166,18 +184,21 @@ func TestReplicaCatchUp(t *testing.T) {
 		vs, peer := newCatchUpServers(t, test.have)
 		_, before := newReplicaCatchUp(vs) // a start that stops before it is done
 		peer.knownAt.Store(test.knownAt)
-		peer.pulled = func(pull int32) {
-			if pull == 1 { // a client deletes a needle that is missing here until then
+		deleteTailTestNeedle(t, peer.store, catchUpTestVid, 14, 9)
+		var asked []uint64
+		peer.asked = func(id uint64) error {
+			if asked = append(asked, id); id == 15 { // a client deletes it while it is still missing here
 				deleteTailTestNeedle(t, peer.store, catchUpTestVid, 15, 9)
 			}
+			return nil
 		}
 		v := vs.store.GetVolume(catchUpTestVid)
 		disk := &catchUpBackend{BackendStorageFile: v.DataBackend}
 		v.DataBackend = disk
 		writeTailTestNeedle(t, vs.store, catchUpTestVid, 25, 9, []byte("needle 25"))
 		c, tasks := newReplicaCatchUp(vs)
-		if tasks[0].lastAppend != before[0].lastAppend {
-			t.Errorf("starts from %d, the last start did from %d", tasks[0].lastAppend, before[0].lastAppend)
+		if since, want := startOf(tasks), startOf(before); since != want {
+			t.Errorf("starts from %d, the last start did from %d", since, want)
 		}
 		c.retryInterval = test.retryInterval
 		c.run(t.Context(), tasks)
@@ -187,9 +208,12 @@ func TestReplicaCatchUp(t *testing.T) {
 		if size, _, _ := v.FileStat(); disk.synced != int64(size) {
 			t.Errorf("%d of %d bytes were synced", disk.synced, size)
 		}
-		expectCatchUpNeedles(t, vs, append(upTo(20, 15), 25)...)
-		if peer.lookups.Load() != test.knownAt || peer.pulls.Load() != 3 { // the third one changed nothing
-			t.Errorf("%d lookups, %d pulls", peer.lookups.Load(), peer.pulls.Load())
+		expectCatchUpNeedles(t, vs, append(upTo(20, 14, 15), 25)...)
+		if _, err := vs.store.ReadVolumeNeedle(catchUpTestVid, &needle.Needle{Id: 14}, nil, nil); err != storage.ErrorNotFound {
+			t.Errorf("needle 14 was here for a moment: %v", err)
+		}
+		if want := append(upTo(20)[test.have:], 15); peer.lookups.Load() != test.knownAt || peer.pulls.Load() != 3 || !slices.Equal(asked, want) {
+			t.Errorf("%d lookups, %d pulls, asked for %v, want %v", peer.lookups.Load(), peer.pulls.Load(), asked, want)
 		}
 	}
 }
@@ -249,6 +273,18 @@ func TestReplicaCatchUpWaitsUntilWritable(t *testing.T) {
 	expectCatchUpNeedles(t, vs, upTo(20)...)
 }
 
+// tryCatchUp returns the tasks left, which is to be for that reason, and expects
+// the needles up to last.
+func tryCatchUp(t *testing.T, c *replicaCatchUp, tasks []*catchUpTask, last uint64, why string) []*catchUpTask {
+	t.Helper()
+	tasks = c.tryAll(t.Context(), tasks)
+	if left := fmt.Sprint(tasks); (left == "[]") != (why == "") || !strings.Contains(left, why) {
+		t.Fatalf("left %s, want %q", left, why)
+	}
+	expectCatchUpNeedles(t, c.vs, upTo(last)...)
+	return tasks
+}
+
 // A replica that stops sending or has a damaged .dat has not been compared yet,
 // and one whose data did not get to the disk here is not done.
 func TestReplicaCatchUpTriesAgain(t *testing.T) {
@@ -256,14 +292,6 @@ func TestReplicaCatchUpTriesAgain(t *testing.T) {
 	here := vs.store.GetVolume(catchUpTestVid)
 	here.DataBackend = &catchUpBackend{BackendStorageFile: here.DataBackend, fail: syscall.EIO}
 	c, tasks := newReplicaCatchUp(vs)
-	expectUpTo := func(last uint64, why string) {
-		t.Helper()
-		tasks = c.tryAll(t.Context(), tasks)
-		if left := fmt.Sprint(tasks); (left == "[]") != (why == "") || !strings.Contains(left, why) {
-			t.Errorf("left %s, want %q", left, why)
-		}
-		expectCatchUpNeedles(t, vs, upTo(last)...)
-	}
 	peer.pulling = func(ctx context.Context, pull int32) time.Duration {
 		switch pull {
 		case 1:
@@ -274,7 +302,7 @@ func TestReplicaCatchUpTriesAgain(t *testing.T) {
 		return 0
 	}
 	c.stallTimeout = 20 * time.Millisecond
-	expectUpTo(12, "sent nothing for 20ms")
+	tasks = tryCatchUp(t, c, tasks, 12, "sent nothing for 20ms")
 	c.stallTimeout = time.Second // less than the next pull takes, but that one goes on
 
 	there := peer.store.GetVolume(catchUpTestVid)
@@ -293,32 +321,109 @@ func TestReplicaCatchUpTriesAgain(t *testing.T) {
 		}
 	}
 	writeHeader(make([]byte, len(header)))
-	expectUpTo(15, "no record")
+	tasks = tryCatchUp(t, c, tasks, 15, "no record")
 	damaged := slices.Clone(header)
 	types.SizeToBytes(damaged[types.CookieSize+types.NeedleIdSize:], 1<<20)
 	writeHeader(damaged)
-	expectUpTo(15, "ends within a record")
+	tasks = tryCatchUp(t, c, tasks, 15, "ends within a record")
 	writeHeader(header)
-	expectUpTo(20, syscall.EIO.Error()) // only the first sync failed
+	peer.asked = func(uint64) error { time.Sleep(c.stallTimeout / 4); return nil } // for 5 needles
+	tasks = tryCatchUp(t, c, tasks, 20, syscall.EIO.Error())                       // only the first sync failed
 	pulls := peer.pulls.Load()
-	expectUpTo(20, syscall.EIO.Error())
+	tasks = tryCatchUp(t, c, tasks, 20, syscall.EIO.Error())
 	if peer.pulls.Load() != pulls {
 		t.Error("read it again")
 	}
+	if err := errors.Join(vs.store.UnmountVolume(catchUpTestVid), vs.store.MountVolume(catchUpTestVid, nil)); err != nil {
+		t.Fatal(err)
+	}
+	tryCatchUp(t, c, tasks, 20, "")
+}
 
-	if err := vs.store.UnmountVolume(catchUpTestVid); err != nil {
-		t.Fatal(err)
+// The volume is unmounted or replaced before all is back.
+func TestReplicaCatchUpAfterMount(t *testing.T) {
+	vs, peer := newCatchUpServers(t, 12)
+	c, tasks := newReplicaCatchUp(vs)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	expectUpTo(0, "not mounted")
-	if err := errors.Join(vs.store.MountVolume(catchUpTestVid, nil), vs.store.DeleteVolume(catchUpTestVid, false, false, false)); err != nil {
-		t.Fatal(err)
+	replace := func() {
+		must(vs.store.DeleteVolume(catchUpTestVid, false, false, false))
+		addCatchUpVolume(t, vs.store, 12)
 	}
-	if left := c.tryAll(t.Context(), slices.Clone(tasks)); len(left) != 0 {
-		t.Errorf("deleted, but left %v", left)
+	must(vs.store.UnmountVolume(catchUpTestVid))
+	tasks = tryCatchUp(t, c, tasks, 0, "not mounted")
+	must(vs.store.MountVolume(catchUpTestVid, nil))
+
+	disk := tasks[0].disk
+	disk.Newest += uint64(time.Hour)
+	peer.stat = func() { peer.stat = nil; replace() } // the one that was idle
+	tasks = tryCatchUp(t, c, tasks, 12, "unmounted meanwhile")
+	disk.Newest -= uint64(time.Hour)
+
+	disk.LastAppends[catchUpTestVid] += uint64(time.Hour) // the one that is replaced has newer records
+	c.save()
+	replace()
+	since := vs.store.GetVolume(catchUpTestVid).LastAppendAtNs()
+	inTheWay := filepath.Join(vs.store.Locations[0].Directory, "catch_up.json.tmp")
+	must(os.Mkdir(inTheWay, 0755))
+	tasks = tryCatchUp(t, c, tasks, 12, "is a directory")
+	must(os.Remove(inTheWay))
+	var nextStart []*catchUpTask // of a server that stops now
+	peer.asked = func(id uint64) error {
+		if id <= 15 {
+			return nil
+		}
+		if nextStart == nil {
+			_, nextStart = newReplicaCatchUp(vs)
+		}
+		return errors.New("no answer")
 	}
-	addCatchUpVolume(t, vs.store, 12)
-	tasks[0].lastAppend += uint64(time.Hour) // the volume that was here had newer records
-	expectUpTo(20, "")
+	tasks = tryCatchUp(t, c, tasks, 15, "no answer")
+	if got := startOf(nextStart); got != since {
+		t.Errorf("the next start goes on from %d, want %d", got, since)
+	}
+	peer.asked = nil
+	tryCatchUp(t, c, tasks, 20, "")
+
+	c, tasks = newReplicaCatchUp(vs)
+	must(vs.store.DeleteVolume(catchUpTestVid, false, false, false))
+	tryCatchUp(t, c, tasks, 0, "")
+}
+
+type needleStatusClient struct {
+	volume_server_pb.VolumeServerClient
+	err error
+}
+
+func (c needleStatusClient) VolumeNeedleStatus(context.Context, *volume_server_pb.VolumeNeedleStatusRequest, ...grpc.CallOption) (*volume_server_pb.VolumeNeedleStatusResponse, error) {
+	return &volume_server_pb.VolumeNeedleStatusResponse{Cookie: 9, Size: 6, Crc: needle.NewCRC([]byte("a")).Value()}, c.err
+}
+
+func TestReplicaHas(t *testing.T) {
+	for _, test := range []struct {
+		n       needle.Needle
+		err     error
+		has, ok bool
+	}{
+		{needle.Needle{Cookie: 9, Size: 6, Checksum: needle.NewCRC([]byte("a"))}, nil, true, true},
+		{needle.Needle{Cookie: 8, Size: 6, Checksum: needle.NewCRC([]byte("a"))}, nil, false, true},
+		{needle.Needle{Cookie: 9, Size: 7, Checksum: needle.NewCRC([]byte("a"))}, nil, false, true},
+		{needle.Needle{Cookie: 9, Size: 6, Checksum: needle.NewCRC([]byte("b"))}, nil, false, true},
+		{needle.Needle{}, nil, true, true},
+		{needle.Needle{}, status.Error(codes.NotFound, "needle not found 1"), false, true},
+		{needle.Needle{}, errors.New("not found"), false, true},
+		{needle.Needle{}, errors.New("already deleted"), false, true},
+		{needle.Needle{}, errors.New("volume not found 77"), false, false},
+		{needle.Needle{}, status.Error(codes.Unavailable, "closing"), false, false},
+	} {
+		if has, err := replicaHas(t.Context(), needleStatusClient{err: test.err}, 77, &test.n); has != test.has || (err == nil) != test.ok {
+			t.Errorf("%v, %v: %v, %v", test.n, test.err, has, err)
+		}
+	}
 }
 
 func TestReplicaCatchUpStops(t *testing.T) {

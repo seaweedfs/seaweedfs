@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -20,6 +21,7 @@ type catchUpTest struct {
 	ttl          string
 	ours, theirs *Volume
 	catchUp      *CatchUp
+	asked        func() // called once, after the other replica has answered
 }
 
 func newCatchUpTest(t *testing.T, kind NeedleMapKind, ttl string) *catchUpTest {
@@ -73,9 +75,9 @@ func (c *catchUpTest) vacuum(v *Volume) {
 	}
 }
 
-// apply applies all the records there. Before the first time it loads our replica
+// begin returns all the records there. Before the first time it loads our replica
 // again, and has a LevelDB map forget that needle 1 was deleted, as older ones do.
-func (c *catchUpTest) apply() (failed error) {
+func (c *catchUpTest) begin() (dat []byte) {
 	c.Helper()
 	if c.catchUp == nil {
 		dir := c.ours.dir
@@ -89,18 +91,30 @@ func (c *catchUpTest) apply() (failed error) {
 		c.catchUp = &CatchUp{Volume: c.ours}
 	}
 	dat, err := os.ReadFile(c.theirs.FileName(".dat"))
-	if err == nil {
-		err = c.catchUp.Begin()
-	}
-	if err != nil {
+	if err = errors.Join(err, c.catchUp.Begin()); err != nil {
 		c.Fatal(err)
 	}
-	if _, err = ForEachRecord(1, dat[super_block.SuperBlockSize:], 1<<20, func(n *needle.Needle) {
-		failed = errors.Join(failed, c.catchUp.Apply(n))
+	return dat[super_block.SuperBlockSize:]
+}
+
+func (c *catchUpTest) apply(dat []byte) (failed error) {
+	c.Helper()
+	if _, err := ForEachRecord(1, dat, 1<<20, func(n *needle.Needle) {
+		failed = errors.Join(failed, c.catchUp.Apply(n, c.has))
 	}); err != nil {
 		c.Fatal(err)
 	}
 	return failed
+}
+
+func (c *catchUpTest) has(n *needle.Needle) (bool, error) {
+	there := &needle.Needle{Id: n.Id}
+	_, err := c.theirs.readNeedle(there, nil, nil)
+	if asked := c.asked; asked != nil {
+		c.asked = nil
+		asked()
+	}
+	return err == nil && (n.Size == 0 || there.Cookie == n.Cookie && bytes.Equal(there.Data, n.Data)), nil
 }
 
 func (c *catchUpTest) expect(id types.NeedleId, want string) {
@@ -196,7 +210,18 @@ func TestCatchUp(t *testing.T) {
 			c.delete(1, c.theirs)
 		}, "gone", 0, 1, 0},
 		"deleted there, clock ahead here": {func(c *catchUpTest) {
-			c.ours.lastAppendAtNs += uint64(time.Hour)
+			c.ours.lastAppendAtNs += uint64(CatchUpOverlap) - uint64(time.Second)
+			c.write(1, "a", c.ours, c.theirs)
+			c.delete(1, c.theirs)
+		}, "gone", 0, 1, 0},
+		"deleted there long before": {func(c *catchUpTest) {
+			c.ours.lastAppendAtNs += 2 * uint64(CatchUpOverlap)
+			c.write(1, "a", c.ours, c.theirs)
+			c.delete(1, c.theirs)
+		}, "a", 0, 0, 1},
+		"deleted there twice, here once": {func(c *catchUpTest) {
+			c.write(1, "a", c.ours, c.theirs)
+			c.delete(1, c.ours, c.theirs)
 			c.write(1, "a", c.ours, c.theirs)
 			c.delete(1, c.theirs)
 		}, "gone", 0, 1, 0},
@@ -204,14 +229,26 @@ func TestCatchUp(t *testing.T) {
 			c.write(1, "a", c.ours, c.theirs)
 			c.delete(1, c.ours, c.theirs)
 			c.write(1, "a", c.ours)
+		}, "a", 0, 0, 1},
+		"deleted, written again there": {func(c *catchUpTest) {
+			c.write(1, "a", c.ours, c.theirs)
+			c.delete(1, c.theirs)
+			c.write(1, "b", c.theirs)
+		}, "a", 0, 0, 1},
+		"deleted, written again, clock behind here": {func(c *catchUpTest) {
+			c.theirs.lastAppendAtNs += uint64(time.Hour)
+			c.write(1, "a", c.ours, c.theirs)
+			c.delete(1, c.ours, c.theirs)
+			c.write(1, "a", c.ours, c.theirs)
 		}, "a", 0, 0, 0},
-		"missing, deleted there": {func(c *catchUpTest) { c.write(1, "a", c.theirs); c.delete(1, c.theirs) }, "gone", 1, 1, 0},
+		"emptied there":          {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.write(1, "", c.theirs) }, "a", 0, 0, 0},
+		"missing, deleted there": {func(c *catchUpTest) { c.write(1, "a", c.theirs); c.delete(1, c.theirs) }, "gone", 0, 0, 0},
 		"missing, written again there": {func(c *catchUpTest) {
 			c.write(1, "a", c.theirs)
 			c.write(1, "b", c.theirs)
 			c.delete(1, c.theirs)
 			c.write(1, "c", c.theirs)
-		}, "c", 3, 1, 0},
+		}, "c", 1, 0, 0},
 		"missing, empty": {func(c *catchUpTest) { c.write(1, "", c.theirs) }, "gone", 0, 0, 0},
 	}
 	for name, test := range tests {
@@ -221,14 +258,15 @@ func TestCatchUp(t *testing.T) {
 					c, test := newCatchUpTest(t, kind, ttl), test
 					c.write(9, "x", c.ours, c.theirs)
 					test.prepare(c)
-					for range 2 { // the second pass has nothing left to do
-						if err := c.apply(); err != nil {
+					for range 2 { // the second time there is nothing left to do
+						if err := c.apply(c.begin()); err != nil {
 							t.Fatal(err)
 						}
 						c.expect(1, test.want)
 						c.expect(9, "x")
 						c.expectDone(test.written, test.deleted, test.left)
 						test.written, test.deleted = 0, 0
+						c.catchUp = &CatchUp{Volume: c.ours}
 					}
 				})
 			}
@@ -236,24 +274,68 @@ func TestCatchUp(t *testing.T) {
 	}
 }
 
+// Clients go on while the records of the other replica are applied.
+func TestCatchUpWithClients(t *testing.T) {
+	tests := map[string]struct {
+		prepare, during        func(c *catchUpTest) // during: after the records were read there, or once it asks
+		want                   string
+		written, deleted, left int
+	}{
+		"written": {func(c *catchUpTest) { c.write(1, "a", c.theirs) },
+			func(c *catchUpTest) { c.write(1, "a", c.ours) }, "a", 0, 0, 0},
+		"written, then deleted": {func(c *catchUpTest) { c.write(1, "a", c.theirs) },
+			func(c *catchUpTest) { c.write(1, "a", c.ours); c.delete(1, c.ours, c.theirs) }, "gone", 0, 0, 0},
+		"deleted": {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.delete(1, c.theirs) },
+			func(c *catchUpTest) { c.delete(1, c.ours) }, "gone", 0, 0, 0},
+		"damaged, then deleted": {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.damage(1, c.ours); c.write(2, "b", c.ours) },
+			func(c *catchUpTest) { c.delete(1, c.ours) }, "gone", 0, 0, 0},
+		// The other replica gets the last write only after this one.
+		"written again": {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.delete(1, c.theirs) },
+			func(c *catchUpTest) { c.write(1, "b", c.ours) }, "b", 0, 0, 0},
+		"deleted, then written again": {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.delete(1, c.theirs) },
+			func(c *catchUpTest) { c.delete(1, c.ours); c.write(1, "a", c.ours) }, "a", 0, 0, 0},
+	}
+	for name, test := range tests {
+		for _, asked := range []bool{false, true} {
+			t.Run(fmt.Sprint(name, asked), func(t *testing.T) {
+				c := newCatchUpTest(t, NeedleMapInMemory, "")
+				test.prepare(c)
+				dat := c.begin()
+				if asked {
+					c.asked = func() { test.during(c) }
+				} else {
+					test.during(c)
+				}
+				if err := c.apply(dat); err != nil || c.asked != nil {
+					t.Fatal("did not ask", err)
+				}
+				c.expect(1, test.want)
+				c.expectDone(test.written, test.deleted, test.left)
+			})
+		}
+	}
+}
+
+// A client may delete a needle right before it is written back here. The next
+// pass or try has that delete, which is older than the needle here.
 func TestCatchUpFollowsWhatItWrote(t *testing.T) {
-	for _, stopped := range []bool{false, true} { // before it is done
+	for _, stopped := range []bool{false, true} { // before the next pass
 		c := newCatchUpTest(t, NeedleMapInMemory, "")
-		c.apply()
-		c.ours.lastAppendAtNs = uint64(time.Now().Add(time.Hour).UnixNano()) // our copies are newer than the deletes there
 		c.write(1, "a", c.theirs)
 		c.write(2, "b", c.theirs)
-		c.apply()
+		c.asked = func() { c.delete(1, c.theirs) }
+		c.apply(c.begin())
+		c.expect(1, "a")
 		c.expectDone(2, 0, 0)
-		c.delete(1, c.theirs)
 		c.delete(2, c.ours)
+		written := 2
 		if stopped {
-			c.catchUp = nil
+			c.catchUp, written = nil, 0
 		}
-		c.apply()
+		c.apply(c.begin())
 		c.expect(1, "gone")
 		c.expect(2, "gone")
-		c.expectDone(0, 1, 0)
+		c.expectDone(written, 1, 0)
 	}
 }
 
@@ -267,7 +349,7 @@ func TestCatchUpKeepsTheRecord(t *testing.T) {
 	if _, _, _, err := c.theirs.writeNeedle2(n, true, false, false); err != nil {
 		t.Fatal(err)
 	}
-	c.apply()
+	c.apply(c.begin())
 	var records [2][]byte // without the append time
 	for i, v := range []*Volume{c.ours, c.theirs} {
 		if nv, ok := v.nm.Get(1); ok {
@@ -291,57 +373,78 @@ func TestCatchUpAfterVacuum(t *testing.T) {
 	c.vacuum(c.ours)
 	c.write(2, "x", c.ours)
 	c.write(6, "x", c.theirs)
-	c.apply()
+	c.delete(3, c.theirs)
+	again := func(written, deleted, left int) {
+		t.Helper()
+		c.catchUp = nil
+		if err := c.apply(c.begin()); err != nil {
+			t.Fatal(err)
+		}
+		c.expectDone(written, deleted, left)
+	}
+	again(1, 1, 2)
 	c.expect(1, "gone")
 	c.expect(2, "x") // written again after the delete
+	c.expect(3, "gone")
 	c.expect(6, "x") // a key no vacuum has seen
-	c.expectDone(1, 0, 1)
 
 	c.ours.volumeInfo.VacuumedCompactionRevision = 0 // as an older version leaves it
+	if err := c.ours.SaveVolumeInfo(); err != nil {
+		t.Fatal(err)
+	}
 	c.write(7, "x", c.theirs)
-	c.apply()
+	again(0, 0, 3)
 	c.expect(7, "gone")
-	c.expectDone(0, 0, 2)
 
 	c.delete(5, c.ours, c.theirs)
 	c.write(8, "x", c.theirs)
 	c.theirs.lastAppendAtNs += 2 * uint64(CatchUpOverlap)
 	c.write(9, "x", c.theirs)
-	c.apply()
+	again(1, 0, 4)
 	c.expect(1, "gone")
 	c.expect(7, "gone")
 	c.expect(8, "gone") // the clocks may differ by more than that
 	c.expect(9, "x")    // written after a delete that no vacuum has erased
-	c.expectDone(1, 0, 3)
 }
+
+type noStat struct{ backend.BackendStorageFile }
+
+func (noStat) GetStat() (int64, time.Time, error) { return 0, time.Time{}, errors.New("no stat") }
 
 func TestCatchUpRefused(t *testing.T) {
 	c := newCatchUpTest(t, NeedleMapInMemory, "")
-	c.write(1, "a", c.theirs)
-	c.write(2, "b", c.ours, c.theirs)
-	c.delete(2, c.theirs)
-	c.apply()
-	c.write(3, "c", c.theirs)
+	c.write(1, "a", c.ours, c.theirs)
+	c.write(2, "b", c.theirs)
 	c.delete(1, c.theirs)
-	size, _, _ := c.ours.FileStat()
-	c.ours.noWriteOrDelete = true
-	if err := c.apply(); err == nil {
-		t.Error("applied to a read-only volume")
+	expectError := func(why string, has func(*needle.Needle) (bool, error)) {
+		t.Helper()
+		size, _, _ := c.ours.FileStat()
+		for _, n := range []*needle.Needle{{Id: 1, AppendAtNs: c.theirs.lastAppendAtNs}, {Id: 2, Size: 6, Data: []byte("b"), AppendAtNs: c.theirs.lastAppendAtNs}} {
+			if err := c.catchUp.Apply(n, has); err == nil {
+				t.Errorf("%s: needle %d was applied", why, n.Id)
+			}
+		}
+		if after, _, _ := c.ours.FileStat(); after != size {
+			t.Errorf("%s: the .dat went from %d to %d bytes", why, size, after)
+		}
 	}
+	c.begin()
+	dat := c.ours.DataBackend
+	c.ours.DataBackend = noStat{dat}
+	if err := c.catchUp.Begin(); err == nil {
+		t.Error("began without the size of the .dat")
+	}
+	c.ours.DataBackend = dat
+	c.begin()
+	expectError("no answer", func(*needle.Needle) (bool, error) { return true, errors.New("no answer") })
+	c.ours.noWriteOrDelete = true
+	expectError("read only", c.has)
 	c.ours.noWriteOrDelete = false
 	c.ours.CompactionRevision++
-	n := &needle.Needle{Id: 3, Size: 1, AppendAtNs: c.theirs.lastAppendAtNs}
-	if err := c.catchUp.Apply(n); err == nil {
-		t.Error("applied after a vacuum")
-	}
+	expectError("vacuumed", c.has)
 	c.ours.CompactionRevision--
-	if after, _, _ := c.ours.FileStat(); after != size {
-		t.Errorf("the .dat went from %d to %d bytes", size, after)
-	}
 	c.ours.Close()
-	if err := c.catchUp.Apply(n); err == nil {
-		t.Error("applied to a closed volume")
-	}
+	expectError("closed", c.has)
 }
 
 func TestForEachRecord(t *testing.T) {
