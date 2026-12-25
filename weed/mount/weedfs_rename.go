@@ -41,22 +41,26 @@ var errRenameNotChecked = errors.New("the filer did not check that the rename ta
 // A RENAME_NOREPLACE answered without fail_if_target_exists_checked still has
 // its responses applied (the rename ran, and this mount's own changes do not
 // come back through the subscription), then fails with errRenameNotChecked.
-func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) error {
+// movedTsNs is the log position of the move, 0 when its answer was lost.
+func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) (movedTsNs int64, err error) {
 	var answerLost atomic.Bool
 	unchecked := false
-	err := wfs.sendRename(ctx, request, oldPath, newPath, &answerLost, func(resp *filer_pb.StreamRenameEntryResponse) error {
+	err = wfs.sendRename(ctx, request, oldPath, newPath, &answerLost, func(resp *filer_pb.StreamRenameEntryResponse) error {
 		if request.FailIfTargetExists && !resp.GetFailIfTargetExistsChecked() {
 			unchecked = true
+		}
+		if resp.EventNotification.GetNewEntry() != nil {
+			movedTsNs = resp.TsNs
 		}
 		return wfs.handleRenameResponse(ctx, resp, newPath, newPathLock)
 	})
 	if err != nil && answerLost.Load() && wfs.renameLandedEarlier(ctx, request, oldPath, newPath, source, sourceInode, newPathLock) {
-		return nil
+		return 0, nil
 	}
 	if err == nil && unchecked {
-		return errRenameNotChecked
+		return movedTsNs, errRenameNotChecked
 	}
-	return err
+	return movedTsNs, err
 }
 
 // sendRename runs the rename on the filer, the mux first and unary after a
@@ -806,6 +810,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// too, so a waiter then publishes under the name the rename left. Taken
 	// after the drains above, which wait for flushes that take them.
 	var failed fuse.Status
+	var movedTsNs int64
 	err := func() error {
 		defer wfs.lockRenamePublication(oldPath, newPath, below...)()
 		if replacedInode != 0 && wfs.option.SSES3Incremental {
@@ -818,7 +823,8 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			}
 		}
 		source := wfs.renameSource(oldPath, mappedSourceInode, oldEntry)
-		err := wfs.doRename(context.Background(), request, oldPath, newPath, source, mappedSourceInode, &newPathLock)
+		var err error
+		movedTsNs, err = wfs.doRename(context.Background(), request, oldPath, newPath, source, mappedSourceInode, &newPathLock)
 		if err == nil && replacedInode != 0 {
 			// Under the publication locks: a flush of the destination that
 			// waited for the rename sees the mark, or its new name, and leaves
@@ -856,7 +862,6 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			removed.HardLinkCounter = 0
 		}
 		// Read after the rename, the other names are not older than it.
-		_, movedTsNs, _ := wfs.metaCache.FindEntry(ctx, newPath)
 		wfs.refreshOtherNames(ctx, replacedInode, removed, movedTsNs, newPath, false)
 	}
 	wfs.inodeToPath.TouchDirectory(oldDir)

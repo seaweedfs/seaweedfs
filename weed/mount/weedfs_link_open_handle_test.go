@@ -14,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
@@ -64,8 +65,9 @@ type hardLinkFiler struct {
 	position int64
 	// updates, creates and lookups count the requests that arrived.
 	updates, creates, lookups int
-	// beforeRename runs once as the next rename arrives, the same way.
-	beforeRename func()
+	// beforeRename runs once as the next rename arrives, the same way, and
+	// afterRename once before the answer to it ends, without the lock.
+	beforeRename, afterRename func()
 	// lookupEntered, when set, runs as a lookup of the name arrives, before
 	// it takes the store's lock.
 	lookupEntered func(ctx context.Context, name string)
@@ -278,12 +280,17 @@ func (s *hardLinkFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, 
 	moved.Name = r.NewName
 	moved = s.store(moved)
 	delete(s.records, r.OldName)
+	after := s.afterRename
+	s.afterRename = nil
 	s.mu.Unlock()
 	old := &filer_pb.Entry{Name: r.OldName}
 	for _, notification := range []*filer_pb.EventNotification{{OldEntry: old, NewEntry: moved, NewParentPath: r.NewDirectory}, {OldEntry: old}} {
 		if err := stream.Send(&filer_pb.StreamRenameEntryResponse{Directory: r.OldDirectory, EventNotification: notification, TsNs: moved.CommitTsNs}); err != nil {
 			return err
 		}
+	}
+	if after != nil {
+		after()
 	}
 	return nil
 }
@@ -1203,6 +1210,44 @@ func TestRenameOverAliasCountsAPeersOnce(t *testing.T) {
 	}
 	if got := cachedLink(t, wfs, "/third"); len(got.HardLinkId) > 0 || got.Attr.Inode != 78 {
 		t.Errorf("/third is not the other client's file here: %v", got)
+	}
+}
+
+// The new file at the name a rename here took changes before the names left are
+// read again. What another client wrote to those before that, with the event
+// still to come, is not in what is read: they are stored at the rename.
+func TestRenameOverAliasHearsAWriteBeforeTheNextChange(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.inodeToPath.MarkChildrenCached("/")
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
+		t.Fatalf("cache /tmp: %v", err)
+	}
+	linkInRoot(t, wfs, inode, "final")
+	fake.position = 1
+	var write *filer_pb.SubscribeMetadataResponse
+	fake.afterRename = func() {
+		for {
+			if entry, _, err := wfs.metaCache.FindEntry(context.Background(), "/tmp"); err == nil && entry != nil && entry.Attr.Inode == 77 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		fake.mu.Lock()
+		file, taker, renamed := fake.resolve("final"), fake.resolve("tmp"), fake.stamp
+		fake.mu.Unlock()
+		file.Chunks, file.Attributes.FileSize = append(file.Chunks, linkHandleChunk(9, 100)), 200
+		write = &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: renamed + 1, EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: "final"}, NewEntry: file, NewParentPath: "/"}}
+		change := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: renamed + 2, EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: "tmp"}, NewEntry: taker, NewParentPath: "/"}}
+		if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), change, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Errorf("change the new file: %v", err)
+		}
+	}
+	renameNewOver(t, wfs, fake, "tmp")
+	deliverPeerDelete(t, wfs, write)
+	if size := cachedLink(t, wfs, "/final").Attr.FileSize; size != 200 {
+		t.Errorf("/final has %d bytes here, want 200", size)
 	}
 }
 
