@@ -132,6 +132,7 @@ var invalidPutHeaders = []struct {
 	{"storage class", s3_constants.AmzStorageClass, "BOGUS", s3err.ErrInvalidStorageClass},
 	{"11 tags", s3_constants.AmzObjectTagging, tagHeader(11), s3err.ErrInvalidTag},
 	{"append", s3_constants.AmzWriteOffsetBytes, "0", s3err.ErrNotImplemented},
+	{"append, empty offset", s3_constants.AmzWriteOffsetBytes, "", s3err.ErrNotImplemented},
 }
 
 func requireRejected(t *testing.T, probe *drainProbe, volume *fakeVolumeServer, want s3err.ErrorCode) {

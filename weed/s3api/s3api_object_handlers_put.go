@@ -648,7 +648,7 @@ func withMultipartPart(r *http.Request, upload uploadFilerClient) *http.Request 
 func validatePutHeaders(r *http.Request) (map[string]string, s3err.ErrorCode) {
 	// Appending is not supported, and a plain write would replace the object
 	// with the appended bytes.
-	if r.Header.Get(s3_constants.AmzWriteOffsetBytes) != "" {
+	if len(r.Header.Values(s3_constants.AmzWriteOffsetBytes)) > 0 {
 		return nil, s3err.ErrNotImplemented
 	}
 	if sc := r.Header.Get(s3_constants.AmzStorageClass); sc != "" && !validateStorageClass(sc) {
