@@ -12,12 +12,15 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // lostNameRun is /tmp, looked up here and with no handle open, in a directory
@@ -646,11 +649,13 @@ func TestFlushOfALinkThatLostBothNames(t *testing.T) {
 		names []string
 		take  func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse
 		flush bool // between the two changes
+		lag   bool // the mount's filer has not applied the take
 	}{
-		{"removed", []string{"other", "tmp"}, remove, false},
-		{"removed before a flush", []string{"other", "tmp"}, remove, true},
-		{"replaced before a flush", []string{"other", "tmp"}, replace, true},
-		{"removed, with a third name", []string{"other", "third", "tmp"}, remove, true},
+		{"removed", []string{"other", "tmp"}, remove, false, false},
+		{"removed before a flush", []string{"other", "tmp"}, remove, true, false},
+		{"replaced before a flush", []string{"other", "tmp"}, replace, true, false},
+		{"removed, with a third name", []string{"other", "third", "tmp"}, remove, true, false},
+		{"removed, behind a lagging filer", []string{"other", "tmp"}, remove, false, true},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
 			r := newLostNameRun(t)
@@ -667,6 +672,12 @@ func TestFlushOfALinkThatLostBothNames(t *testing.T) {
 				r.wfs.inodeToPath.Lookup(util.FullPath("/"+name), 1, false, true, r.inode, true)
 			}
 			fh, flush := r.openForAWhile("fsync")
+			if tc.lag {
+				owner := r.wfs.option.FilerAddresses[0]
+				startFakeFiler(t, r.wfs, &laggingLinkFiler{hardLinkFiler: r.fake, stale: map[string]*filer_pb.Entry{"other": r.fake.stored("other")}})
+				r.wfs.lockClient = cluster.NewLockClient(nil, r.wfs.option.FilerAddresses[0])
+				r.wfs.lockClient.SetRing([]pb.ServerAddress{owner}, 1)
+			}
 			taken := tc.take(r)
 			chunks := 2
 			if tc.flush {
@@ -701,6 +712,20 @@ func TestFlushOfALinkThatLostBothNames(t *testing.T) {
 			}
 		})
 	}
+}
+
+// laggingLinkFiler has not applied the owner's changes to the names in stale.
+// It passes every other call to the owner.
+type laggingLinkFiler struct {
+	*hardLinkFiler
+	stale map[string]*filer_pb.Entry
+}
+
+func (s *laggingLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if entry := s.stale[r.Name]; entry != nil {
+		return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}, nil
+	}
+	return s.hardLinkFiler.LookupDirectoryEntry(ctx, r)
 }
 
 // Controls: the flush fails as before, and at once unless an event may explain

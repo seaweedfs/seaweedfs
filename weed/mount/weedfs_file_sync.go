@@ -441,16 +441,17 @@ func (wfs *WFS) followRemovedLink(ctx context.Context, fh *FileHandle, path util
 	return true
 }
 
-// linkedElsewhere reports whether the filer has the hard-linked file at a name
-// of inode other than path. Another client may have taken those names too. The
-// handle then keeps path: if the file was renamed from there, the event moves
-// the handle along, and the flush that waits for it succeeds.
+// linkedElsewhere reports whether the filer that checks a name's writes has the
+// hard-linked file at a name of inode other than path. Another client may have
+// taken those names too. The handle then keeps path: if the file was renamed
+// from there, the event moves the handle along, and the flush that waits for it
+// succeeds.
 func (wfs *WFS) linkedElsewhere(ctx context.Context, inode uint64, path util.FullPath, hardLinkId []byte) bool {
 	for _, other := range wfs.inodeToPath.GetAllPaths(inode) {
 		if other == path {
 			continue
 		}
-		if stored, _, _, err := filer_pb.GetEntry(ctx, wfs, other); err == nil && bytes.Equal(stored.GetHardLinkId(), hardLinkId) {
+		if stored, _, err := wfs.lookupOwnerEntry(ctx, other); err == nil && bytes.Equal(stored.GetHardLinkId(), hardLinkId) {
 			return true
 		}
 	}
