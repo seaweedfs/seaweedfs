@@ -125,6 +125,16 @@ func ParsePostPolicyForm(policy string) (ppf PostPolicyForm, e error) {
 	if err != nil {
 		return ppf, err
 	}
+	// The match above ignores case; a policy's element names do not.
+	var elements map[string]json.RawMessage
+	if err = json.Unmarshal([]byte(policy), &elements); err != nil {
+		return ppf, err
+	}
+	for _, name := range []string{"expiration", "conditions"} {
+		if _, found := elements[name]; !found {
+			return ppf, fmt.Errorf("Invalid Policy: Policy missing %s", name)
+		}
+	}
 
 	parsedPolicy := PostPolicyForm{}
 
@@ -138,6 +148,9 @@ func ParsePostPolicyForm(policy string) (ppf PostPolicyForm, e error) {
 	for _, val := range rawPolicy.Conditions {
 		switch condt := val.(type) {
 		case map[string]interface{}: // Handle key:value map types.
+			if len(condt) == 0 {
+				return parsedPolicy, fmt.Errorf("Invalid Policy: Empty condition")
+			}
 			for k, v := range condt {
 				if !isString(v) { // Pre-check value type.
 					// All values must be of type string.

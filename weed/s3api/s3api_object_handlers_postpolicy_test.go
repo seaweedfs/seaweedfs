@@ -249,6 +249,73 @@ func TestExtractPostPolicyFormValues(t *testing.T) {
 	}
 }
 
+// A part is a form field by its name, with or without a filename, as AWS reads
+// the form; only "file" is the upload.
+func TestExtractPostPolicyFormValuesWithFilenames(t *testing.T) {
+	extract := func(t *testing.T, write func(*multipart.Writer)) (io.ReadCloser, string, http.Header, error) {
+		var buf bytes.Buffer
+		writer := multipart.NewWriter(&buf)
+		write(writer)
+		require.NoError(t, writer.Close())
+		form, err := multipart.NewReader(&buf, writer.Boundary()).ReadForm(5 * 1024 * 1024)
+		require.NoError(t, err)
+		t.Cleanup(func() { form.RemoveAll() })
+		filePart, fileName, _, _, formValues, err := extractPostPolicyFormValues(form)
+		return filePart, fileName, formValues, err
+	}
+	withFilename := func(writer *multipart.Writer, name, value string) {
+		part, err := writer.CreateFormFile(name, name)
+		require.NoError(t, err)
+		_, err = io.WriteString(part, value)
+		require.NoError(t, err)
+	}
+	content := func(t *testing.T, filePart io.ReadCloser) string {
+		require.NotNil(t, filePart)
+		data, err := io.ReadAll(filePart)
+		require.NoError(t, err)
+		return string(data)
+	}
+
+	t.Run("fields with a filename", func(t *testing.T) {
+		filePart, fileName, formValues, err := extract(t, func(w *multipart.Writer) {
+			withFilename(w, "key", "a/b.txt")
+			withFilename(w, "x-amz-meta-color", "blue")
+			withFilename(w, "file", "payload")
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "a/b.txt", formValues.Get("Key"))
+		assert.Equal(t, "blue", formValues.Get("X-Amz-Meta-Color"))
+		assert.Empty(t, formValues["File"])
+		assert.Equal(t, "file", fileName)
+		assert.Equal(t, "payload", content(t, filePart))
+	})
+	t.Run("file sent without a filename", func(t *testing.T) {
+		filePart, _, formValues, err := extract(t, func(w *multipart.Writer) {
+			withFilename(w, "key", "a/b.txt")
+			require.NoError(t, w.WriteField("file", "payload"))
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "a/b.txt", formValues.Get("Key"))
+		assert.Equal(t, "payload", content(t, filePart))
+	})
+	t.Run("field too large", func(t *testing.T) {
+		_, _, _, err := extract(t, func(w *multipart.Writer) {
+			withFilename(w, "x-amz-meta-big", strings.Repeat("a", 1024*1024+1))
+			withFilename(w, "file", "payload")
+		})
+		assert.Error(t, err)
+	})
+	t.Run("too many large fields", func(t *testing.T) {
+		_, _, _, err := extract(t, func(w *multipart.Writer) {
+			for i := 0; i < 11; i++ {
+				withFilename(w, fmt.Sprintf("x-amz-meta-%d", i), strings.Repeat("a", 1024*1024))
+			}
+			withFilename(w, "file", "payload")
+		})
+		assert.Error(t, err)
+	})
+}
+
 // TestPostPolicyPathConstruction is an integration-style test that verifies
 // the complete path construction logic
 func TestPostPolicyPathConstruction(t *testing.T) {

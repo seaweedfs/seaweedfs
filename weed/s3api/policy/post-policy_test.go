@@ -88,6 +88,23 @@ func buildParsedPolicy(t *testing.T, conditions string) PostPolicyForm {
 	return ppf
 }
 
+// A policy states when it expires and what it allows, under those names.
+func TestParsePostPolicyFormRejectsIncompletePolicies(t *testing.T) {
+	expiration := time.Now().UTC().Add(24 * time.Hour).Format(iso8601TimeFormat)
+	for name, raw := range map[string]string{
+		"no expiration":         `{"conditions":[{"bucket":"b"}]}`,
+		"no conditions":         `{"expiration":"` + expiration + `"}`,
+		"EXPIRATION":            `{"EXPIRATION":"` + expiration + `","conditions":[{"bucket":"b"}]}`,
+		"CONDITIONS":            `{"expiration":"` + expiration + `","CONDITIONS":[{"bucket":"b"}]}`,
+		"empty condition":       `{"expiration":"` + expiration + `","conditions":[{}]}`,
+		"expiration not a date": `{"expiration":"tomorrow","conditions":[{"bucket":"b"}]}`,
+	} {
+		if _, err := ParsePostPolicyForm(raw); err == nil {
+			t.Errorf("%s: parsed %s", name, raw)
+		}
+	}
+}
+
 // TestCheckPostPolicy_RejectsUnknownConditionKey verifies that a policy
 // containing a condition key that is neither in startsWithConds nor prefixed
 // with $x-amz- is rejected instead of being silently accepted.
