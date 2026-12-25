@@ -2,9 +2,11 @@ package storage
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -12,40 +14,104 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // CatchUpOverlap is how far apart the clocks of two replicas may be.
 const CatchUpOverlap = 30 * time.Second
 
-// ReplicasToCatchUp returns when the newest record of each volume with other
-// replicas was appended, and the newest of all volumes, which is about when the
-// server last took writes. A record from after now has a wrong time.
-func (s *Store) ReplicasToCatchUp(now uint64) (lastAppends map[needle.VolumeId]uint64, newest uint64) {
-	lastAppends = make(map[needle.VolumeId]uint64)
+// DiskToCatchUp has the volumes on a disk that are to be compared with their
+// other replicas.
+type DiskToCatchUp struct {
+	Newest      uint64                     // when the newest record in all volumes was appended, about when the disk last took writes
+	LastAppends map[needle.VolumeId]uint64 // the same for each volume to compare
+	fileName    string
+}
+
+// ReplicasToCatchUp returns what is to be compared on each disk, along with what
+// an earlier start left. It is to be called before the volumes take writes. A
+// record from after now has a wrong time.
+func (s *Store) ReplicasToCatchUp(now uint64) (disks []*DiskToCatchUp) {
 	for _, location := range s.Locations {
+		d := &DiskToCatchUp{LastAppends: make(map[needle.VolumeId]uint64), fileName: filepath.Join(location.Directory, "catch_up.json")}
 		location.volumesLock.RLock()
 		for vid, v := range location.volumes {
 			if v.Version() != needle.Version3 || v.HasRemoteFile() {
 				continue
 			}
-			v.dataFileAccessLock.RLock()
-			last := v.lastAppendAtNs
-			v.dataFileAccessLock.RUnlock()
+			last := v.LastAppendAtNs()
 			if last <= now {
-				newest = max(newest, last)
+				d.Newest = max(d.Newest, last)
 			}
 			if v.NeedToReplicate() {
-				lastAppends[vid] = last
+				d.LastAppends[vid] = last
 			}
 		}
 		location.volumesLock.RUnlock()
-	}
-	for vid, last := range lastAppends {
-		if last > newest {
-			lastAppends[vid] = newest
+		for vid, last := range d.LastAppends {
+			if last > d.Newest {
+				d.LastAppends[vid] = d.Newest
+			}
 		}
+		if err := d.resume(); err != nil {
+			glog.Warningf("read %s: %v", d.fileName, err)
+		}
+		disks = append(disks, d)
 	}
 	return
+}
+
+// resume takes over the times of an earlier start that was not done with these
+// volumes. By now they may have newer records than those they still miss.
+func (d *DiskToCatchUp) resume() error {
+	data, err := os.ReadFile(d.fileName)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	var before DiskToCatchUp
+	if err == nil {
+		err = json.Unmarshal(data, &before)
+	}
+	if err != nil {
+		return err
+	}
+	if before.Newest < d.Newest {
+		d.Newest = before.Newest
+	}
+	for vid, last := range before.LastAppends {
+		if last < d.LastAppends[vid] {
+			d.LastAppends[vid] = last
+		}
+	}
+	return nil
+}
+
+// Save keeps what is left for the next start.
+func (d *DiskToCatchUp) Save() error {
+	if len(d.LastAppends) == 0 {
+		if err := os.Remove(d.fileName); !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	data, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	if err := util.WriteFile(d.fileName+".tmp", data, 0644); err != nil {
+		return err
+	}
+	if err := os.Rename(d.fileName+".tmp", d.fileName); err != nil {
+		return err
+	}
+	return util.FsyncDir(filepath.Dir(d.fileName))
+}
+
+// LastAppendAtNs is when the newest record was appended.
+func (v *Volume) LastAppendAtNs() uint64 {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+	return v.lastAppendAtNs
 }
 
 // CatchUp applies the records of another replica to a volume that lost some of
@@ -57,6 +123,7 @@ type CatchUp struct {
 	Last             uint64                // when the newest record there was appended
 
 	applied      map[NeedleId]caughtUp
+	same         map[NeedleId]uint64 // append times here of needles that equal a record there, so a later delete there is of them
 	revision     uint16
 	tombstones   []NeedleId // sorted
 	maxErasedKey uint64
@@ -73,7 +140,7 @@ func (c *CatchUp) Begin() error {
 	v := c.Volume
 	c.Written, c.Deleted, c.Last, c.Left = 0, 0, 0, make(map[NeedleId]struct{})
 	if c.applied == nil {
-		c.applied = make(map[NeedleId]caughtUp)
+		c.applied, c.same = make(map[NeedleId]caughtUp), make(map[NeedleId]uint64)
 	}
 	v.dataFileAccessLock.RLock()
 	c.revision = v.CompactionRevision
@@ -126,13 +193,14 @@ func (v *Volume) appendAtNsOf(key NeedleId, offset Offset, size Size) (appendAtN
 	return
 }
 
-// neverHere tells for a needle without a trace here that this replica never had
-// it. Only a vacuum erases the trace of a deleted needle. So either none ran, or
-// they recorded the largest key they may have erased, as volume.check.disk
-// relies on, or the needle is newer than a tombstone that is still here: a
-// vacuum erases all of those.
-func (c *CatchUp) neverHere(n *needle.Needle) bool {
-	return uint64(n.Id) > c.maxErasedKey || n.AppendAtNs > c.vacuumedBy
+// deletedHere tells whether a delete of the needle was here before, as far as
+// that is known. Only a vacuum erases the trace of one. So there was none if no
+// vacuum ran, or if they recorded the largest key they may have erased, as
+// volume.check.disk relies on, or if the needle is newer than a tombstone that is
+// still here: a vacuum erases all of those.
+func (c *CatchUp) deletedHere(n *needle.Needle) (deleted, known bool) {
+	_, deleted = slices.BinarySearch(c.tombstones, n.Id)
+	return deleted, deleted || uint64(n.Id) > c.maxErasedKey || n.AppendAtNs > c.vacuumedBy
 }
 
 // Apply writes or deletes the needle here if this replica missed that. n is as
@@ -170,7 +238,9 @@ func (c *CatchUp) Apply(n *needle.Needle) error {
 		if !live {
 			return nil
 		}
-		if ours := v.appendAtNsOf(n.Id, nv.Offset, nv.Size); ours >= theirs && !(followed && ours == last.ours) {
+		// What was deleted there can have a later time here: the clocks differ, or
+		// Apply wrote it.
+		if ours := v.appendAtNsOf(n.Id, nv.Offset, nv.Size); ours >= theirs && ours != c.same[n.Id] {
 			return nil
 		}
 		if _, err := v.doDeleteRequest(n); err != nil {
@@ -181,12 +251,16 @@ func (c *CatchUp) Apply(n *needle.Needle) error {
 		return nil
 	}
 
+	deleted, known := c.deletedHere(n)
 	if live {
 		mine := new(needle.Needle)
 		err := mine.ReadData(v.DataBackend, nv.Offset.ToActualOffset(), nv.Size, v.Version())
 		if err != nil || mine.Id != n.Id {
 			glog.Warningf("volume %d: needle %s does not read back, taking the other replica's: %v", v.Id, n.Id, err)
 		} else if mine.Cookie == n.Cookie && mine.Checksum == n.Checksum && bytes.Equal(mine.Data, n.Data) {
+			if known && !deleted {
+				c.same[n.Id] = mine.AppendAtNs
+			}
 			return nil
 		} else if !followed || mine.AppendAtNs != last.ours {
 			c.Left[n.Id] = struct{}{}
@@ -196,24 +270,25 @@ func (c *CatchUp) Apply(n *needle.Needle) error {
 		if !followed || last.ours != 0 {
 			return nil // the delete here stands
 		}
-	} else if _, deleted := slices.BinarySearch(c.tombstones, n.Id); deleted {
+	} else if deleted {
 		return nil
-	} else if !c.neverHere(n) {
+	} else if !known {
 		c.Left[n.Id] = struct{}{}
 		return nil
 	}
 	if _, _, _, err := v.doWriteRequest(n, true, false); err != nil {
 		return err
 	}
-	c.applied[n.Id] = caughtUp{theirs: theirs, ours: n.AppendAtNs}
+	c.applied[n.Id], c.same[n.Id] = caughtUp{theirs: theirs, ours: n.AppendAtNs}, n.AppendAtNs
 	c.Written++
 	return nil
 }
 
-// ForEachRecord calls fn for each record in dat, a stretch of a version 3 .dat,
-// and returns what is left, which is not a whole record. Damaged records are
-// passed over. After an error it is not known where the next record starts.
-func ForEachRecord(dat []byte, maxSize int64, fn func(n *needle.Needle)) (rest []byte, err error) {
+// ForEachRecord calls fn for each record in dat, a stretch of another replica's
+// version 3 .dat, and returns what is left, which is not a whole record. Damaged
+// records are passed over. After an error it is not known where the next record
+// starts.
+func ForEachRecord(vid needle.VolumeId, dat []byte, maxSize int64, fn func(n *needle.Needle)) (rest []byte, err error) {
 	for len(dat) >= NeedleHeaderSize {
 		n := new(needle.Needle)
 		n.ParseNeedleHeader(dat)
@@ -225,7 +300,7 @@ func ForEachRecord(dat []byte, maxSize int64, fn func(n *needle.Needle)) (rest [
 			break
 		}
 		if n.Size > 0 && n.Size <= DataSizeSize || n.ReadNeedleBodyBytes(dat[NeedleHeaderSize:end], needle.Version3) != nil || n.Size > 0 && len(n.Data) == 0 {
-			glog.Warningf("needle %s of size %d is damaged on the other replica", n.Id, n.Size)
+			glog.Warningf("volume %d: needle %s of size %d is damaged on the other replica", vid, n.Id, n.Size)
 		} else {
 			fn(n)
 		}

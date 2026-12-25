@@ -31,7 +31,7 @@ const catchUpRecent = 10 * time.Minute
 // ones, and the other replicas have them.
 type replicaCatchUp struct {
 	vs            *VolumeServer
-	newest        uint64 // when the newest record here was appended
+	disks         []*storage.DiskToCatchUp
 	retryInterval time.Duration
 	stallTimeout  time.Duration
 
@@ -42,6 +42,7 @@ type replicaCatchUp struct {
 
 type catchUpTask struct {
 	vid        needle.VolumeId
+	disk       *storage.DiskToCatchUp
 	lastAppend uint64
 	err        error
 
@@ -63,11 +64,24 @@ func (vs *VolumeServer) StartReplicaCatchUp() {
 }
 
 func newReplicaCatchUp(vs *VolumeServer) (c *replicaCatchUp, tasks []*catchUpTask) {
-	lastAppends, newest := vs.store.ReplicasToCatchUp(uint64(time.Now().UnixNano()))
-	for vid, last := range lastAppends {
-		tasks = append(tasks, &catchUpTask{vid: vid, lastAppend: last})
+	disks := vs.store.ReplicasToCatchUp(uint64(time.Now().UnixNano()))
+	for _, disk := range disks {
+		for vid, last := range disk.LastAppends {
+			tasks = append(tasks, &catchUpTask{vid: vid, disk: disk, lastAppend: last})
+		}
 	}
-	return &replicaCatchUp{vs: vs, newest: newest, retryInterval: time.Minute, stallTimeout: time.Minute, throttler: util.NewWriteThrottler(vs.maintenanceBytePerSecond)}, tasks
+	c = &replicaCatchUp{vs: vs, disks: disks, retryInterval: time.Minute, stallTimeout: time.Minute, throttler: util.NewWriteThrottler(vs.maintenanceBytePerSecond)}
+	c.save()
+	return c, tasks
+}
+
+// save is for a server that stops again before it is done.
+func (c *replicaCatchUp) save() {
+	for _, disk := range c.disks {
+		if err := disk.Save(); err != nil {
+			glog.Warningf("replica catch-up: keep what is left for the next start: %v", err)
+		}
+	}
 }
 
 // run tries until every volume was compared with its other replicas: one that
@@ -88,6 +102,7 @@ func (c *replicaCatchUp) run(ctx context.Context, tasks []*catchUpTask) {
 		tasks = c.tryAll(ctx, tasks)
 		if len(tasks) != left {
 			left = len(tasks)
+			c.save()
 			glog.V(0).Infof("replica catch-up: compared %d of %d volumes after %v, read %d bytes, left %v",
 				total-left, total, time.Since(start).Round(time.Millisecond), c.pulled, tasks[:min(left, 10)])
 		}
@@ -95,7 +110,7 @@ func (c *replicaCatchUp) run(ctx context.Context, tasks []*catchUpTask) {
 			interval *= 10
 			glog.Warningf("replica catch-up: trying the %d volumes left only every %v from now on: %v", left, interval, tasks[:min(left, 10)])
 		}
-		wait = interval
+		wait = min(2*wait+time.Second, interval) // the other servers may be starting, too
 	}
 }
 
@@ -123,17 +138,26 @@ func (c *replicaCatchUp) tryAll(ctx context.Context, tasks []*catchUpTask) []*ca
 		})
 	}
 	g.Wait()
-	return slices.DeleteFunc(tasks, func(t *catchUpTask) bool { return t.err == nil })
+	return slices.DeleteFunc(tasks, func(t *catchUpTask) bool {
+		if t.err == nil {
+			delete(t.disk.LastAppends, t.vid)
+		}
+		return t.err == nil
+	})
 }
 
 // compare returns no error when there is nothing left to do for the volume.
 func (c *replicaCatchUp) compare(ctx context.Context, t *catchUpTask, replicas *operation.LookupResult) (err error) {
 	v := c.vs.store.GetVolume(t.vid)
 	if v == nil {
+		if t.catchUp != nil && util.FileExists(t.catchUp.Volume.FileName(".dat")) {
+			return errors.New("it is not mounted")
+		}
 		return nil // deleted, or moved away
 	}
 	if t.catchUp == nil || t.catchUp.Volume != v {
 		t.catchUp, t.compared, t.syncErr = &storage.CatchUp{Volume: v}, make(map[pb.ServerAddress]bool), nil
+		t.lastAppend = min(t.lastAppend, v.LastAppendAtNs())
 	}
 	if replicas != nil {
 		for _, location := range replicas.Locations {
@@ -166,7 +190,7 @@ func (c *replicaCatchUp) catchUpWith(ctx context.Context, t *catchUpTask, v *sto
 		return err
 	}
 	// Older writes are on disk, so an idle volume has lost none.
-	recent := c.newest - min(c.newest, uint64(catchUpRecent))
+	recent := t.disk.Newest - min(t.disk.Newest, uint64(catchUpRecent))
 	if t.lastAppend < recent && status.DatFileTimestampSeconds < recent/uint64(time.Second) {
 		return nil
 	}
@@ -229,7 +253,7 @@ func (c *replicaCatchUp) pull(ctx context.Context, u *storage.CatchUp, peer pb.S
 			c.pulled += len(resp.FileContent)
 			c.throttler.MaybeSlowdown(int64(len(resp.FileContent)))
 			c.mu.Unlock()
-			dat, err = storage.ForEachRecord(append(dat, resp.FileContent...), maxSize, func(n *needle.Needle) {
+			dat, err = storage.ForEachRecord(u.Volume.Id, append(dat, resp.FileContent...), maxSize, func(n *needle.Needle) {
 				if err := u.Apply(n); err != nil && failed == nil {
 					failed = fmt.Errorf("needle %s: %w", n.Id, err)
 				}

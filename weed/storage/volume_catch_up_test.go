@@ -3,7 +3,7 @@ package storage
 import (
 	"bytes"
 	"errors"
-	"maps"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -95,7 +95,7 @@ func (c *catchUpTest) apply() (failed error) {
 	if err != nil {
 		c.Fatal(err)
 	}
-	if _, err = ForEachRecord(dat[super_block.SuperBlockSize:], 1<<20, func(n *needle.Needle) {
+	if _, err = ForEachRecord(1, dat[super_block.SuperBlockSize:], 1<<20, func(n *needle.Needle) {
 		failed = errors.Join(failed, c.catchUp.Apply(n))
 	}); err != nil {
 		c.Fatal(err)
@@ -122,22 +122,56 @@ func (c *catchUpTest) expectDone(written, deleted, left int) {
 }
 
 func TestReplicasToCatchUp(t *testing.T) {
-	c, location := &catchUpTest{T: t}, &DiskLocation{volumes: make(map[needle.VolumeId]*Volume)}
-	add := func(vid needle.VolumeId, lastAppend uint64) *Volume {
+	c, store := &catchUpTest{T: t}, &Store{}
+	for range 2 {
+		store.Locations = append(store.Locations, &DiskLocation{Directory: t.TempDir(), volumes: make(map[needle.VolumeId]*Volume)})
+	}
+	add := func(disk int, vid needle.VolumeId, lastAppend uint64) *Volume {
 		v := c.load(t.TempDir())
 		v.lastAppendAtNs = lastAppend
-		location.volumes[vid] = v
+		store.Locations[disk].volumes[vid] = v
 		return v
 	}
-	add(1, 50)
-	add(2, 70).ReplicaPlacement = &super_block.ReplicaPlacement{}
-	add(3, 90).volumeInfo.Version = uint32(needle.Version2)
-	add(4, 90).hasRemoteFile.Store(true)
-	add(5, 1000)
-	lastAppends, newest := (&Store{Locations: []*DiskLocation{location}}).ReplicasToCatchUp(100)
-	if want := map[needle.VolumeId]uint64{1: 50, 5: 70}; newest != 70 || !maps.Equal(lastAppends, want) {
-		t.Errorf("newest %d, %v, want %v", newest, lastAppends, want)
+	expect := func(want ...string) (disks []*DiskToCatchUp) {
+		t.Helper()
+		disks = store.ReplicasToCatchUp(100)
+		for i, disk := range disks {
+			if got := fmt.Sprint(disk.Newest, disk.LastAppends); got != want[i] {
+				t.Errorf("disk %d: %s, want %s", i, got, want[i])
+			}
+		}
+		return disks
 	}
+	save := func(disks []*DiskToCatchUp) {
+		t.Helper()
+		for _, disk := range disks {
+			if err := disk.Save(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	first := add(0, 1, 50)
+	add(0, 2, 70).ReplicaPlacement = &super_block.ReplicaPlacement{}
+	add(0, 3, 90).volumeInfo.Version = uint32(needle.Version2)
+	add(0, 4, 90).hasRemoteFile.Store(true)
+	add(0, 5, 1000)
+	last := add(1, 6, 10)
+	disks := expect("70 map[1:50 5:70]", "10 map[6:10]")
+
+	// The server stops before volumes 1 and 6 are done, but after they were written to.
+	delete(disks[0].LastAppends, 5)
+	save(disks)
+	first.lastAppendAtNs, last.lastAppendAtNs = 80, 90
+	disks = expect("70 map[1:50 5:80]", "10 map[6:10]")
+	delete(store.Locations[1].volumes, 6)
+	expect("70 map[1:50 5:80]", "0 map[]")
+	clear(disks[0].LastAppends)
+	save(disks[:1])
+	expect("80 map[1:80 5:80]", "0 map[]")
+	if err := os.WriteFile(disks[0].fileName, []byte("{"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	expect("80 map[1:80 5:80]", "0 map[]")
 }
 
 func TestCatchUp(t *testing.T) {
@@ -161,9 +195,14 @@ func TestCatchUp(t *testing.T) {
 			c.write(1, "b", c.theirs)
 			c.delete(1, c.theirs)
 		}, "gone", 0, 1, 0},
-		"deleted there before the write here": {func(c *catchUpTest) {
-			c.write(1, "a", c.theirs)
+		"deleted there, clock ahead here": {func(c *catchUpTest) {
+			c.ours.lastAppendAtNs += uint64(time.Hour)
+			c.write(1, "a", c.ours, c.theirs)
 			c.delete(1, c.theirs)
+		}, "gone", 0, 1, 0},
+		"deleted, written again here": {func(c *catchUpTest) {
+			c.write(1, "a", c.ours, c.theirs)
+			c.delete(1, c.ours, c.theirs)
 			c.write(1, "a", c.ours)
 		}, "a", 0, 0, 0},
 		"missing, deleted there": {func(c *catchUpTest) { c.write(1, "a", c.theirs); c.delete(1, c.theirs) }, "gone", 1, 1, 0},
@@ -198,19 +237,24 @@ func TestCatchUp(t *testing.T) {
 }
 
 func TestCatchUpFollowsWhatItWrote(t *testing.T) {
-	c := newCatchUpTest(t, NeedleMapInMemory, "")
-	c.apply()
-	c.ours.lastAppendAtNs = uint64(time.Now().Add(time.Hour).UnixNano()) // our copies are newer than the deletes there
-	c.write(1, "a", c.theirs)
-	c.write(2, "b", c.theirs)
-	c.apply()
-	c.expectDone(2, 0, 0)
-	c.delete(1, c.theirs)
-	c.delete(2, c.ours)
-	c.apply()
-	c.expect(1, "gone")
-	c.expect(2, "gone")
-	c.expectDone(0, 1, 0)
+	for _, stopped := range []bool{false, true} { // before it is done
+		c := newCatchUpTest(t, NeedleMapInMemory, "")
+		c.apply()
+		c.ours.lastAppendAtNs = uint64(time.Now().Add(time.Hour).UnixNano()) // our copies are newer than the deletes there
+		c.write(1, "a", c.theirs)
+		c.write(2, "b", c.theirs)
+		c.apply()
+		c.expectDone(2, 0, 0)
+		c.delete(1, c.theirs)
+		c.delete(2, c.ours)
+		if stopped {
+			c.catchUp = nil
+		}
+		c.apply()
+		c.expect(1, "gone")
+		c.expect(2, "gone")
+		c.expectDone(0, 1, 0)
+	}
 }
 
 func TestCatchUpKeepsTheRecord(t *testing.T) {
@@ -243,10 +287,13 @@ func TestCatchUpAfterVacuum(t *testing.T) {
 		c.write(id, "x", c.ours, c.theirs)
 	}
 	c.delete(1, c.ours)
+	c.delete(2, c.ours, c.theirs)
 	c.vacuum(c.ours)
+	c.write(2, "x", c.ours)
 	c.write(6, "x", c.theirs)
 	c.apply()
 	c.expect(1, "gone")
+	c.expect(2, "x") // written again after the delete
 	c.expect(6, "x") // a key no vacuum has seen
 	c.expectDone(1, 0, 1)
 
@@ -308,7 +355,7 @@ func TestForEachRecord(t *testing.T) {
 	size := len(dat) / 3
 	for end := range dat {
 		var ids []types.NeedleId
-		rest, err := ForEachRecord(dat[:end], 1<<20, func(n *needle.Needle) { ids = append(ids, n.Id) })
+		rest, err := ForEachRecord(1, dat[:end], 1<<20, func(n *needle.Needle) { ids = append(ids, n.Id) })
 		if err != nil || len(rest) != end%size || len(ids) != min(end/size, 1) {
 			t.Fatalf("%d of %d bytes: needles %v, %d bytes left, %v", end, len(dat), ids, len(rest), err)
 		}
@@ -316,7 +363,7 @@ func TestForEachRecord(t *testing.T) {
 	for _, damaged := range []types.Size{-1, 1<<20 + 1} {
 		types.SizeToBytes(dat[size+types.CookieSize+types.NeedleIdSize:], damaged)
 		var ids []types.NeedleId
-		if _, err := ForEachRecord(dat, 1<<20, func(n *needle.Needle) { ids = append(ids, n.Id) }); err == nil || len(ids) != 1 {
+		if _, err := ForEachRecord(1, dat, 1<<20, func(n *needle.Needle) { ids = append(ids, n.Id) }); err == nil || len(ids) != 1 {
 			t.Errorf("size %d: needles %v, %v", damaged, ids, err)
 		}
 	}

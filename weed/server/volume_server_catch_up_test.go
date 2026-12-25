@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -35,11 +36,20 @@ type catchUpPeer struct {
 	pulls            atomic.Int32
 	pulling          func(ctx context.Context, pull int32) (every time.Duration) // called at the start of each, which sends 100 bytes that often
 	pulled           func(pull int32)                                            // called at the end of each
+	age              time.Duration                                               // of its .dat
 }
 
 type catchUpMaster struct {
 	master_pb.UnimplementedSeaweedServer
 	peer *catchUpPeer
+}
+
+func (p *catchUpPeer) ReadVolumeFileStatus(ctx context.Context, req *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	resp, err := p.VolumeServer.ReadVolumeFileStatus(ctx, req)
+	if err == nil {
+		resp.DatFileTimestampSeconds -= uint64(p.age / time.Second)
+	}
+	return resp, err
 }
 
 func (p *catchUpPeer) VolumeIncrementalCopy(req *volume_server_pb.VolumeIncrementalCopyRequest, stream volume_server_pb.VolumeServer_VolumeIncrementalCopyServer) error {
@@ -148,9 +158,14 @@ func upTo(last uint64, except ...uint64) (ids []uint64) {
 }
 
 func TestReplicaCatchUp(t *testing.T) {
-	for _, have := range []uint64{0, 12} {
-		vs, peer := newCatchUpServers(t, have)
-		peer.knownAt.Store(3) // the other server comes back later
+	for _, test := range []struct {
+		have          uint64
+		knownAt       int32 // when the other server is back
+		retryInterval time.Duration
+	}{{0, 5, 10 * time.Millisecond}, {12, 2, time.Hour}} { // the first retry comes sooner
+		vs, peer := newCatchUpServers(t, test.have)
+		_, before := newReplicaCatchUp(vs) // a start that stops before it is done
+		peer.knownAt.Store(test.knownAt)
 		peer.pulled = func(pull int32) {
 			if pull == 1 { // a client deletes a needle that is missing here until then
 				deleteTailTestNeedle(t, peer.store, catchUpTestVid, 15, 9)
@@ -159,15 +174,21 @@ func TestReplicaCatchUp(t *testing.T) {
 		v := vs.store.GetVolume(catchUpTestVid)
 		disk := &catchUpBackend{BackendStorageFile: v.DataBackend}
 		v.DataBackend = disk
+		writeTailTestNeedle(t, vs.store, catchUpTestVid, 25, 9, []byte("needle 25"))
 		c, tasks := newReplicaCatchUp(vs)
-		c.retryInterval = 10 * time.Millisecond
-		writeTailTestNeedle(t, vs.store, catchUpTestVid, 25, 9, []byte("needle 25")) // does not move where to start from
+		if tasks[0].lastAppend != before[0].lastAppend {
+			t.Errorf("starts from %d, the last start did from %d", tasks[0].lastAppend, before[0].lastAppend)
+		}
+		c.retryInterval = test.retryInterval
 		c.run(t.Context(), tasks)
+		if left, _ := filepath.Glob(filepath.Join(vs.store.Locations[0].Directory, "catch_up*")); len(left) != 0 {
+			t.Errorf("done, but left %v", left)
+		}
 		if size, _, _ := v.FileStat(); disk.synced != int64(size) {
 			t.Errorf("%d of %d bytes were synced", disk.synced, size)
 		}
 		expectCatchUpNeedles(t, vs, append(upTo(20, 15), 25)...)
-		if peer.lookups.Load() != 3 || peer.pulls.Load() != 3 { // the third one changed nothing
+		if peer.lookups.Load() != test.knownAt || peer.pulls.Load() != 3 { // the third one changed nothing
 			t.Errorf("%d lookups, %d pulls", peer.lookups.Load(), peer.pulls.Load())
 		}
 	}
@@ -180,8 +201,8 @@ func TestReplicaCatchUpSkipsIdleVolumes(t *testing.T) {
 	}{{9 * time.Minute, 11 * time.Minute, true}, {11 * time.Minute, 9 * time.Minute, true}, {11 * time.Minute, 11 * time.Minute, false}} {
 		vs, peer := newCatchUpServers(t, 12)
 		c, tasks := newReplicaCatchUp(vs)
-		c.newest += uint64(test.there)
-		tasks[0].lastAppend = c.newest - uint64(test.here)
+		tasks[0].disk.Newest += uint64(test.here)
+		peer.age = test.there - test.here
 		if left := c.tryAll(t.Context(), tasks); len(left) != 0 || (peer.pulls.Load() > 0) != test.pull {
 			t.Errorf("%v: %d pulls, left %v", test, peer.pulls.Load(), left)
 		}
@@ -285,10 +306,18 @@ func TestReplicaCatchUpTriesAgain(t *testing.T) {
 		t.Error("read it again")
 	}
 
-	if err := vs.store.DeleteVolume(catchUpTestVid, false, false, false); err != nil {
+	if err := vs.store.UnmountVolume(catchUpTestVid); err != nil {
 		t.Fatal(err)
 	}
+	expectUpTo(0, "not mounted")
+	if err := errors.Join(vs.store.MountVolume(catchUpTestVid, nil), vs.store.DeleteVolume(catchUpTestVid, false, false, false)); err != nil {
+		t.Fatal(err)
+	}
+	if left := c.tryAll(t.Context(), slices.Clone(tasks)); len(left) != 0 {
+		t.Errorf("deleted, but left %v", left)
+	}
 	addCatchUpVolume(t, vs.store, 12)
+	tasks[0].lastAppend += uint64(time.Hour) // the volume that was here had newer records
 	expectUpTo(20, "")
 }
 
