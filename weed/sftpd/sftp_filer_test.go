@@ -494,23 +494,54 @@ func TestSetstatOwnerNeedsSuperuser(t *testing.T) {
 			t.Errorf("owner %d:%d, want 1000:1000", got.Uid, got.Gid)
 		}
 	})
-	for _, takenMode := range []os.FileMode{0644, os.ModeSetuid | 0755} {
-		t.Run(fmt.Sprintf("file taken away while open, then %v", takenMode), func(t *testing.T) {
+	const setID = os.ModeSetuid | os.ModeSetgid
+	for _, tt := range []struct {
+		name     string
+		uid, gid uint32
+		mode     os.FileMode // of the file when it changes hands
+		want     os.FileMode
+	}{
+		{"to another user", 0, 0, 0644, 0755},
+		{"to another user, setuid", 0, 0, setID | 0755, 0755},
+		{"to another group", 1000, 0, 0644, os.ModeSetuid | 0755},
+	} {
+		t.Run("file goes "+tt.name+" while open", func(t *testing.T) {
 			got := overwrite(t, "alice", func(rw *rwTest, f *sftp.File) {
-				if err := f.Chmod(os.ModeSetuid | 0755); err != nil {
+				if err := f.Chmod(setID | 0755); err != nil {
 					t.Fatalf("setuid on an own file: %v", err)
 				}
 				rw.fake.mu.Lock()
+				defer rw.fake.mu.Unlock()
 				taken := proto.Clone(rw.fake.entries["/buckets/b/rw.txt"]).(*filer_pb.Entry)
-				taken.Attributes.Uid, taken.Attributes.Gid, taken.Attributes.FileMode = 0, 0, uint32(takenMode)
+				taken.Attributes.Uid, taken.Attributes.Gid, taken.Attributes.FileMode = tt.uid, tt.gid, uint32(tt.mode)
 				rw.fake.entries["/buckets/b/rw.txt"] = taken
-				rw.fake.mu.Unlock()
 			})
-			if mode := os.FileMode(got.FileMode); got.Uid != 0 || mode&os.ModeSetuid != 0 || mode.Perm() != 0755 {
-				t.Errorf("uid %d mode %v, want root's file without the setuid bit", got.Uid, mode)
+			if mode := os.FileMode(got.FileMode); got.Uid != tt.uid || got.Gid != tt.gid || mode != tt.want {
+				t.Errorf("owner %d:%d mode %v, want %d:%d %v", got.Uid, got.Gid, mode, tt.uid, tt.gid, tt.want)
 			}
 		})
 	}
+	t.Run("setuid file of root", func(t *testing.T) {
+		rw := newRWTest(t, PermAll)
+		rw.fs.user.Username = "alice"
+		rw.fake.entries["/buckets/b/rw.txt"].Attributes.FileMode = uint32(os.ModeSetuid | 0755)
+		f, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY|os.O_TRUNC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Chmod(os.ModeSetuid | 0700); err != nil {
+			t.Fatalf("chmod that adds nothing: %v", err)
+		}
+		if info, err := rw.client.Stat("/b/rw.txt"); err != nil || info.Mode() != 0700 {
+			t.Errorf("open upload: mode %v, %v, want 0700", info, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if mode := os.FileMode(rw.fake.lastUpdate.Entry.Attributes.FileMode); mode != 0700 {
+			t.Errorf("stored: mode %v, want 0700", mode)
+		}
+	})
 }
 
 // A setstat names only the path, so it can't pick between two uploads open

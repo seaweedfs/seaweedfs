@@ -157,6 +157,7 @@ func (w *SeaweedSftpFileWriter) setStat(flags sftp.FileAttrFlags, attrs *sftp.Fi
 	}
 	// anyone else named the owner that the upload keeps by itself
 	flags.UidGid = flags.UidGid && w.fs.currentPrincipal().Superuser()
+	attrs = w.withoutForeignSetID(attrs, w.opened)
 	if flags.Size {
 		if err := w.tmpFile.Truncate(int64(attrs.Size)); err != nil {
 			return true, err
@@ -178,6 +179,29 @@ func (w *SeaweedSftpFileWriter) ownerOver(existing *filer_pb.Entry) *filer_pb.Fu
 		return existing.GetAttributes()
 	}
 	return &filer_pb.FuseAttributes{Uid: w.uid, Gid: w.gid}
+}
+
+// withoutForeignSetID returns attrs without the setuid and setgid bits that the
+// user's content may not get, as after a write(2) on Linux: on a file of
+// another user neither, on one of another group not setgid.
+func (w *SeaweedSftpFileWriter) withoutForeignSetID(attrs *sftp.FileStat, existing *filer_pb.Entry) *sftp.FileStat {
+	p, owner := w.fs.currentPrincipal(), w.ownerOver(existing)
+	var foreign uint32
+	switch {
+	case p == nil:
+		foreign = 06000
+	case p.Superuser():
+	case p.Uid() != owner.GetUid():
+		foreign = 06000
+	case p.Gid() != owner.GetGid():
+		foreign = 02000
+	}
+	if attrs.Mode&foreign == 0 {
+		return attrs
+	}
+	cleared := *attrs
+	cleared.Mode &^= foreign
+	return &cleared
 }
 
 // stat applies the buffering upload to entry: the size written so far and
@@ -396,15 +420,9 @@ func (w *SeaweedSftpFileWriter) upload(size int64, stats []fileStat) error {
 		mode = perm
 	}
 	stats = slices.Clone(stats)
-	p := w.fs.currentPrincipal()
 	for i, st := range stats {
-		// Like a write(2) by someone who does not own the file, or not any
-		// more, the upload clears the setuid and setgid bits.
-		if p == nil || !p.Superuser() && p.Uid() != w.ownerOver(existing).GetUid() {
-			attrs := *st.attrs
-			attrs.Mode &^= 06000
-			stats[i].attrs = &attrs
-		}
+		// the file may have gone to another user or group since the setstat
+		stats[i].attrs = w.withoutForeignSetID(st.attrs, existing)
 		if st.flags.Permissions {
 			mode = st.attrs.FileMode().Perm()
 		}
@@ -419,7 +437,7 @@ func (w *SeaweedSftpFileWriter) upload(size int64, stats []fileStat) error {
 		stats = append(slices.Clip(stats), fileStat{flags: sftp.FileAttrFlags{Size: true}, attrs: &sftp.FileStat{Size: uint64(size)}})
 	}
 	// Stream the file to the absolute path (after HomeDir translation)
-	return w.fs.putFile(w.absPath, io.LimitReader(w.tmpFile, dataEnd), p, mode, stats)
+	return w.fs.putFile(w.absPath, io.LimitReader(w.tmpFile, dataEnd), w.fs.currentPrincipal(), mode, stats)
 }
 
 // withoutTimes returns stats without the access and modification times, and
