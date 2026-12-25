@@ -169,6 +169,7 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 // event of that is here. From then on the handle publishes under the file's new
 // name, or nowhere when the file is gone. So it waits for the event.
 func (wfs *WFS) flushAndFollow(fh *FileHandle, uid, gid uint32, allowAsync bool) fuse.Status {
+	defer fh.awaitDirSaved()
 	givenUp := fh.givenUp.Load()
 	for moves := 0; ; moves++ {
 		name := fh.FullPath()
@@ -182,6 +183,21 @@ func (wfs *WFS) flushAndFollow(fh *FileHandle, uid, gid uint32, allowAsync bool)
 		if code != fuse.EIO || moves == maxContentFlushMerges || !wfs.awaitTakenName(fh, name) {
 			return code
 		}
+	}
+}
+
+// awaitDirSaved waits for the save of the directory's times that the file's
+// create started, if touchDirFor left it to the flush. It ran beside the
+// writes, so it mostly ended before. A filer that does not answer holds the
+// flush for as long as a commit may take.
+func (fh *FileHandle) awaitDirSaved() {
+	saved, waits := fh.dirSaved.Load().(<-chan struct{})
+	if !waits {
+		return
+	}
+	select {
+	case <-saved:
+	case <-time.After(metadataFlushTimeout):
 	}
 }
 

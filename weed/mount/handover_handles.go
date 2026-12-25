@@ -59,6 +59,8 @@ import (
 //	wfs, entryLock, remoteInstallMu, pageWrites, givenUp, attrChanges, mirrorFile
 //	                            rebuilt: process-local; the counters only compare against themselves.
 //	openedToWrite               rebuilt: as if opened now, when a flush does not follow a rename.
+//	dirSaved                    dropped: the export is refused while a directory's times are still to
+//	                            be saved, so a flush after it has nothing to wait for.
 //	takenOver                   rebuilt: set on import.
 
 // handoverBlocker returns why fh cannot cross, or "". The caller holds fh's

@@ -18,3 +18,9 @@ const CapabilityRenameNoReplace = "rename-noreplace"
 // target. A filer that only has CapabilityRenameNoReplace takes a forwarded
 // rename as the write owner of the source, and refuses this one otherwise.
 const CapabilityRenameByTarget = "rename-by-target"
+
+// CapabilityRenameRunsAgain is the capability a filer reports in
+// GetFilerConfigurationResponse.capabilities when StreamRenameEntry runs the
+// rename of a directory again after its store refused it for a write to the
+// directory, or to one below it. An older filer omits it, and the rename fails.
+const CapabilityRenameRunsAgain = "rename-runs-again"

@@ -212,6 +212,106 @@ func TestDirTimesDropForgetsTheChange(t *testing.T) {
 	}
 }
 
+// ended reports whether the save a touchNow waits for has ended.
+func ended(saved <-chan struct{}) bool {
+	select {
+	case <-saved:
+		return true
+	default:
+		return false
+	}
+}
+
+func awaitEnd(t *testing.T, saved <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-saved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wait for the save never ended")
+	}
+}
+
+// A change that a caller waits for is saved at once. A directory is saved once
+// at a time: the changes made meanwhile share the next save, and end their
+// waits with it. Other directories are saved alongside.
+func TestDirTimesTouchNowSavesADirectoryOnceAtATime(t *testing.T) {
+	saves := make(chan savedDirTimes, 16)
+	release := make(chan struct{})
+	d := newDirTimes(func(inode uint64, path util.FullPath, at time.Time) {
+		saves <- savedDirTimes{inode, path, at}
+		if inode == 7 {
+			<-release
+		}
+	}, time.Hour)
+	at := func(ns int64) time.Time { return time.Unix(1000, ns) }
+
+	first := d.touchNow(7, "/a", at(1))
+	checkSave(t, receiveSave(t, saves), 7, "/a", at(1))
+	second, third := d.touchNow(7, "/a", at(2)), d.touchNow(7, "/a", at(3))
+	awaitEnd(t, d.touchNow(8, "/b", at(4)))
+	checkSave(t, receiveSave(t, saves), 8, "/b", at(4))
+	if ended(first) || ended(second) || ended(third) {
+		t.Fatal("a wait ended before the save")
+	}
+
+	release <- struct{}{}
+	awaitEnd(t, first)
+	checkSave(t, receiveSave(t, saves), 7, "/a", at(3))
+	if ended(second) || ended(third) {
+		t.Fatal("the save before ended the wait for the next one")
+	}
+	release <- struct{}{}
+	awaitEnd(t, second)
+	awaitEnd(t, third)
+	if err := d.saveNow(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(saves) != 0 || d.unsaved() != 0 {
+		t.Fatalf("%d more saves, %d left unsaved", len(saves), d.unsaved())
+	}
+}
+
+// The wait for a change ends with whatever save takes it, and without one when
+// the directory is removed.
+func TestDirTimesEndTheWaitForAChange(t *testing.T) {
+	for name, tc := range map[string]struct {
+		take func(d *dirTimes)
+		want int64 // the change saved for the wait, if any
+	}{
+		"saveNow":                 {func(d *dirTimes) { go d.saveNow(context.Background()) }, 2},
+		"a later change by touch": {func(d *dirTimes) { d.touch(7, "/a", time.Unix(1000, 3)) }, 3},
+		"drop":                    {func(d *dirTimes) { d.drop(7) }, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			saves := make(chan savedDirTimes, 16)
+			release := make(chan struct{})
+			d := newDirTimes(func(inode uint64, path util.FullPath, at time.Time) {
+				saves <- savedDirTimes{inode, path, at}
+				<-release
+			}, time.Hour)
+			first := d.touchNow(7, "/a", time.Unix(1000, 1))
+			receiveSave(t, saves)
+			second := d.touchNow(7, "/a", time.Unix(1000, 2))
+			tc.take(d)
+			if tc.want == 0 {
+				awaitEnd(t, second)
+			}
+			close(release)
+			awaitEnd(t, first)
+			awaitEnd(t, second)
+			if tc.want != 0 {
+				checkSave(t, receiveSave(t, saves), 7, "/a", time.Unix(1000, tc.want))
+			}
+			if err := d.saveNow(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(saves) != 0 {
+				t.Fatalf("saved %+v", <-saves)
+			}
+		})
+	}
+}
+
 // A rename of a directory, or of one above it, renames the name kept for its
 // change; a name that only begins the same way stays.
 func TestDirTimesMovedFollowsARename(t *testing.T) {
@@ -244,7 +344,7 @@ func TestDirTimesStopLeavesLaterChangesToTheCaller(t *testing.T) {
 		t.Fatal("refused before stop")
 	}
 	d.stop()
-	if d.touch(2, "/b", t1) || d.touch(1, "/a", t1.Add(time.Second)) {
+	if d.touch(2, "/b", t1) || d.touch(1, "/a", t1.Add(time.Second)) || d.touchNow(2, "/b", t1) != nil {
 		t.Fatal("taken after stop")
 	}
 	if err := d.saveNow(context.Background()); err != nil {

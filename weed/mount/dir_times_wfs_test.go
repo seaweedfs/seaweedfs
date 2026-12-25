@@ -19,12 +19,14 @@ import (
 
 // newDirTimesWFS returns a mount with the directory /dir, cached as the filer
 // holds it, the directory's inode, and the filer, which refuses an update made
-// from a stale copy of the entry. Directory times are saved when a test says.
+// from a stale copy of the entry. Directory times are saved when a test says:
+// the filer runs a rename again that such a save collides with.
 func newDirTimesWFS(t *testing.T) (*WFS, *attributeCASFiler, uint64) {
 	t.Helper()
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.FilerMountRootPath = "/"
 	wfs.dirTimes = newDirTimes(wfs.saveDirTimes, time.Hour)
+	wfs.filerCapsNow.Store(&filerCapabilities{names: []string{filer_pb.CapabilityRenameRunsAgain}, readAt: time.Now()})
 	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir"), 100, true, false, 0, true)
 	wfs.inodeToPath.MarkChildrenCached(util.FullPath("/"))
 	dir := &filer_pb.Entry{
@@ -98,6 +100,136 @@ func TestDirTimesAreSavedInTheBackground(t *testing.T) {
 	}
 	if got := dirAttr(t, wfs, inode); got.Mtime != shown.Mtime || got.Mtimensec != shown.Mtimensec {
 		t.Fatalf("after the save the mount shows mtime %d.%d, want %d.%d", got.Mtime, got.Mtimensec, shown.Mtime, shown.Mtimensec)
+	}
+}
+
+// An older filer fails the rename of a directory that a save collides with, and
+// another mount may ask for one as soon as it sees a change. So the change
+// leaves nothing to save behind.
+func TestDirTimesAreSavedAtOnceWithAnOlderFiler(t *testing.T) {
+	for name, caps := range map[string]*filerCapabilities{
+		"an older filer":                   {names: []string{filer_pb.CapabilityRenameNoReplace}, readAt: time.Now()},
+		"an older filer after a newer one": {names: []string{filer_pb.CapabilityRenameRunsAgain}, readAt: time.Now().Add(-filerCapsRecheck)},
+		"a filer that does not tell":       nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fake, inode := newDirTimesWFS(t)
+			wfs.filerCapsNow.Store(caps)
+			wfs.touchDirMtimeCtimeBest(util.FullPath("/dir"))
+			stored, updates := storedDir(fake)
+			if updates != 1 || wfs.dirTimes.unsaved() != 0 {
+				t.Fatalf("%d updates, %d directories left to save, want 1 and none", updates, wfs.dirTimes.unsaved())
+			}
+			attr, shown := stored.Attributes, dirAttr(t, wfs, inode)
+			if attr.Mtime == 100 || uint64(attr.Mtime) != shown.Mtime || uint32(attr.MtimeNs) != shown.Mtimensec {
+				t.Fatalf("filer has mtime %d.%d, the mount shows %d.%d", attr.Mtime, attr.MtimeNs, shown.Mtime, shown.Mtimensec)
+			}
+		})
+	}
+}
+
+// creatingCASFiler is an attributeCASFiler that takes creates as well.
+type creatingCASFiler struct {
+	*attributeCASFiler
+	created chan string
+}
+
+func (f creatingCASFiler) CreateEntry(_ context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.created <- r.Entry.Name
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+// newCreateDirTimesWFS is newDirTimesWFS for a filer of the capabilities caps
+// that takes creates in /dir, which holds nothing yet.
+func newCreateDirTimesWFS(t *testing.T, caps ...string) (*WFS, creatingCASFiler, uint64) {
+	t.Helper()
+	wfs, dirFiler, dir := newDirTimesWFS(t)
+	wfs.filerCapsNow.Store(&filerCapabilities{names: caps, readAt: time.Now()})
+	wfs.inodeToPath.MarkChildrenCached(util.FullPath("/dir"))
+	fake := creatingCASFiler{dirFiler, make(chan string, 4)}
+	startFakeFiler(t, wfs, fake)
+	return wfs, fake, dir
+}
+
+// createOpenFile creates the file f in the directory inode dir, and leaves it open.
+func createOpenFile(t *testing.T, wfs *WFS, dir uint64) (header fuse.InHeader, fh uint64) {
+	t.Helper()
+	in, out := &fuse.CreateIn{Mode: 0o644, Flags: uint32(os.O_WRONLY)}, &fuse.CreateOut{}
+	in.NodeId = dir
+	if status := wfs.Create(nil, in, "f", out); status != fuse.OK {
+		t.Fatalf("Create = %v", status)
+	}
+	return fuse.InHeader{NodeId: out.NodeId}, out.Fh
+}
+
+// A new file is on the filer from its first flush on. With an older filer the
+// save of its directory's times runs beside its writes, and the flush waits for
+// it. A filer that runs a rename again needs neither.
+func TestFlushWaitsForTheDirectoryTimesOfTheCreate(t *testing.T) {
+	flushes := map[string]func(*WFS, fuse.InHeader, uint64) fuse.Status{
+		"close": func(wfs *WFS, header fuse.InHeader, fh uint64) fuse.Status {
+			return wfs.Flush(nil, &fuse.FlushIn{InHeader: header, Fh: fh})
+		},
+		"fsync": func(wfs *WFS, header fuse.InHeader, fh uint64) fuse.Status {
+			return wfs.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: fh})
+		},
+	}
+	for name, flush := range flushes {
+		t.Run(name+" with an older filer", func(t *testing.T) {
+			wfs, fake, dir := newCreateDirTimesWFS(t)
+			saving, release := make(chan struct{}), make(chan struct{})
+			fake.beforeUpdate = func(int, *filer_pb.Entry) { close(saving); <-release }
+			header, fh := createOpenFile(t, wfs, dir)
+			select {
+			case <-saving:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the create did not start the save")
+			}
+			flushed := make(chan fuse.Status, 1)
+			go func() { flushed <- flush(wfs, header, fh) }()
+			if got := <-fake.created; got != "f" {
+				t.Fatalf("created %s", got)
+			}
+			waitAttributeReadFrame(t, ".flushAndFollow(", ".awaitDirSaved(")
+			select {
+			case status := <-flushed:
+				t.Fatalf("the flush ended before the save: %v", status)
+			default:
+			}
+			close(release)
+			if status := <-flushed; status != fuse.OK {
+				t.Fatalf("flush = %v", status)
+			}
+			if stored, updates := storedDir(fake.attributeCASFiler); updates != 1 || stored.Attributes.Mtime == 100 || wfs.dirTimes.unsaved() != 0 {
+				t.Fatalf("%d updates, mtime %d, %d directories left to save", updates, stored.Attributes.Mtime, wfs.dirTimes.unsaved())
+			}
+			if status := flush(wfs, header, fh); status != fuse.OK {
+				t.Fatalf("another flush = %v", status)
+			}
+		})
+		t.Run(name+" with a filer that runs a rename again", func(t *testing.T) {
+			wfs, fake, dir := newCreateDirTimesWFS(t, filer_pb.CapabilityRenameRunsAgain)
+			header, fh := createOpenFile(t, wfs, dir)
+			if status := flush(wfs, header, fh); status != fuse.OK {
+				t.Fatalf("flush = %v", status)
+			}
+			if _, updates := storedDir(fake.attributeCASFiler); updates != 0 || wfs.dirTimes.unsaved() != 1 {
+				t.Fatalf("%d updates, %d directories left to save, want 0 and 1", updates, wfs.dirTimes.unsaved())
+			}
+		})
+	}
+}
+
+// A save that fails does not fail the flush: the file is stored.
+func TestFlushSucceedsWhenTheDirectoryTimesOfTheCreateAreNotSaved(t *testing.T) {
+	wfs, fake, dir := newCreateDirTimesWFS(t)
+	fake.updateErr = status.Error(codes.PermissionDenied, "read only")
+	header, fh := createOpenFile(t, wfs, dir)
+	if status := wfs.Flush(nil, &fuse.FlushIn{InHeader: header, Fh: fh}); status != fuse.OK {
+		t.Fatalf("Flush = %v", status)
+	}
+	if _, updates := storedDir(fake.attributeCASFiler); updates == 0 || wfs.dirTimes.unsaved() != 0 {
+		t.Fatalf("%d updates, %d directories left to save, want some and none", updates, wfs.dirTimes.unsaved())
 	}
 }
 

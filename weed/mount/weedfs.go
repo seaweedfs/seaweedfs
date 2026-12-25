@@ -195,8 +195,10 @@ type WFS struct {
 	fuse.RawFileSystem
 	mount_pb.UnimplementedSeaweedMountServer
 	// filerCaps is what the filer's GetFilerConfiguration advertised; nil
-	// until a read succeeds (see filerHasCapability).
+	// until a read succeeds (see filerHasCapability). filerCapsNow is the same
+	// for what no reply confirms (see filerNowHas).
 	filerCaps             atomic.Pointer[filerCapabilities]
+	filerCapsNow          atomic.Pointer[filerCapabilities]
 	filerStores           sync.Map // filer address -> *knownFilerStore (see filerStore)
 	option                *Option
 	metaCache             *meta_cache.MetaCache

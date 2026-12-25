@@ -3,6 +3,7 @@ package mount
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -13,9 +14,14 @@ import (
 // newer one, is picked up after it.
 const filerCapsRecheck = time.Minute
 
+// filerCapsWait bounds the question of filerNowHas. A variable for tests to
+// shorten.
+var filerCapsWait = 5 * time.Second
+
 type filerCapabilities struct {
 	names  []string
 	readAt time.Time
+	filer  int32 // for filerCapsNow: whose they are, an index into FilerAddresses
 }
 
 // filerHasCapability says whether the filer advertises name in
@@ -46,4 +52,37 @@ func (wfs *WFS) filerHasCapability(ctx context.Context, name string) (bool, erro
 	}
 	wfs.filerCaps.Store(&filerCapabilities{names: got, readAt: time.Now()})
 	return slices.Contains(got, name), nil
+}
+
+// filerNowHas says whether the filer has a capability that its replies do not
+// confirm. Nothing else tells then of a filer that was downgraded, or of a
+// failover to an older one: what a filer advertised is trusted for
+// filerCapsRecheck only, even if it has name, and only for that filer. The
+// filer is asked once, and counts as an older one if it does not answer within
+// filerCapsWait.
+func (wfs *WFS) filerNowHas(ctx context.Context, name string) bool {
+	filer := atomic.LoadInt32(&wfs.option.filerIndex)
+	caps := wfs.filerCapsNow.Load()
+	if caps == nil || caps.filer != filer || time.Since(caps.readAt) >= filerCapsRecheck {
+		asked := &filerCapabilities{filer: filer}
+		if err := wfs.callFiler(ctx, false, filerCapsWait, wfs.option.FilerAddresses[filer].ToGrpcAddress(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+			asked.names = resp.GetCapabilities()
+			return err
+		}); err != nil {
+			return false
+		}
+		asked.readAt = time.Now()
+		wfs.filerCapsNow.Store(asked)
+		caps = asked
+	}
+	return slices.Contains(caps.names, name)
+}
+
+// renameRunsAgain says whether the filer runs a directory's rename again that
+// another write collided with. With an older one on a store with transactions,
+// what this mount saves for a directory in the background can fail the rename
+// that another mount asks for once the files are written.
+func (wfs *WFS) renameRunsAgain() bool {
+	return wfs.filerNowHas(context.Background(), filer_pb.CapabilityRenameRunsAgain)
 }
