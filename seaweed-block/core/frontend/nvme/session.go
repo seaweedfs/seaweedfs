@@ -807,6 +807,16 @@ func (s *Session) handleIOConnect(req *Request, cd *ConnectData, qid, queueSize 
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	}
+	if cd.HostNQN != ctrl.hostNQN {
+		if s.logger != nil {
+			s.logger.Printf("nvme: IO Connect CNTLID=%d HostNQN mismatch: got %q want %q",
+				cd.CNTLID, cd.HostNQN, ctrl.hostNQN)
+		}
+		req.resp.Status = MakeStatusField(SCTCommandSpecific,
+			SCConnectInvalidHost, true)
+		s.enqueueResponse(&response{resp: req.resp})
+		return nil
+	}
 	s.qid = qid
 	s.qidSet = true
 	s.ctrl = ctrl
