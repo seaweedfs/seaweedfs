@@ -69,11 +69,12 @@ func (c *commandCollectionDelete) Do(args []string, commandEnv *CommandEnv, writ
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(collections, *collectionName) {
-		return fmt.Errorf("collection '%s' not found", *collectionName)
-	}
+	listed := slices.Contains(collections, *collectionName)
 
 	if !*applyBalancing {
+		if !listed {
+			return fmt.Errorf("collection '%s' not found", *collectionName)
+		}
 		fmt.Fprintf(writer, "collection '%s' will be deleted. Use -apply to apply the change.\n", *collectionName)
 		return nil
 	}
@@ -86,6 +87,10 @@ func (c *commandCollectionDelete) Do(args []string, commandEnv *CommandEnv, writ
 	})
 	if err != nil {
 		return
+	}
+	// sent anyway: the delete also fences a grow whose first volume is not listed yet
+	if !listed {
+		return fmt.Errorf("collection '%s' not found", *collectionName)
 	}
 
 	fmt.Fprintf(writer, "collection %s is deleted.\n", *collectionName)

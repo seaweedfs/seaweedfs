@@ -44,7 +44,7 @@ func TestCollectionDeleteFailsForAnUnknownCollection(t *testing.T) {
 			t.Errorf("collection.delete %s: %v", name, err)
 		}
 	}
-	if want := []string{"photos", ""}; !slices.Equal(master.deleted, want) {
+	if want := []string{"photo", "photos", ""}; !slices.Equal(master.deleted, want) {
 		t.Errorf("deleted %q, want %q", master.deleted, want)
 	}
 }
