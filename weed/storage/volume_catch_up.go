@@ -281,7 +281,8 @@ func (c *CatchUp) missed(n *needle.Needle) (bool, error) {
 	}
 	if n.Size > 0 {
 		mine := new(needle.Needle)
-		if mine.ReadData(v.DataBackend, nv.Offset.ToActualOffset(), nv.Size, v.Version()) != nil || mine.Id != n.Id {
+		// A write does not replace a record with another cookie.
+		if mine.ReadData(v.DataBackend, nv.Offset.ToActualOffset(), nv.Size, v.Version()) != nil || mine.Id != n.Id && mine.Cookie == n.Cookie {
 			return true, nil
 		}
 		if mine.Cookie == n.Cookie && mine.Checksum == n.Checksum && bytes.Equal(mine.Data, n.Data) {

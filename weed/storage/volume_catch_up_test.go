@@ -208,6 +208,16 @@ func TestCatchUp(t *testing.T) {
 				c.Fatal(err)
 			}
 		}, "a", 1, 0, 0},
+		"points at another needle with another cookie": {func(c *catchUpTest) {
+			c.cookie++
+			c.write(2, "b", c.ours)
+			c.cookie--
+			c.write(1, "a", c.ours, c.theirs)
+			nv, _ := c.ours.nm.Get(2)
+			if err := c.ours.nm.Put(1, nv.Offset, nv.Size); err != nil {
+				c.Fatal(err)
+			}
+		}, "b", 0, 0, 1},
 		"deleted here":  {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.delete(1, c.ours) }, "gone", 0, 0, 0},
 		"deleted there": {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.delete(1, c.theirs) }, "gone", 0, 1, 0},
 		"differs, deleted there": {func(c *catchUpTest) {
