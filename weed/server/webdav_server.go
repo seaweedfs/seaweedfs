@@ -1378,6 +1378,15 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 		f.bufWriter.CloseFunc = func() error {
 			f.committing = true
 
+			outcome, _ := f.requestContext().Value(putOutcomeKey{}).(*putOutcome)
+			if f.created && f.placeholder == nil && f.keptOver == nil && outcome.conditional() {
+				// the create at open came back without the entry it stored,
+				// so a file stored over it since cannot be told apart from it
+				outcome.refused = true
+				f.fs.deleteChunks(f.saved)
+				return fmt.Errorf("update %s: %w", f.name, filer_pb.ErrPreconditionFailed)
+			}
+
 			var manifests []*filer_pb.FileChunk
 			saveManifest := func(reader io.Reader, name string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
 				chunk, err := f.saveDataAsChunk(reader, name, offset, tsNs, size)
@@ -1424,7 +1433,6 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 					}
 					// as the create at open would have: the filer decides
 					// under its path lock whether this replaced a file
-					outcome, _ := f.requestContext().Value(putOutcomeKey{}).(*putOutcome)
 					request := &filer_pb.CreateEntryRequest{
 						Directory:  dir,
 						Entry:      f.entry,

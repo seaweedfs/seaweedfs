@@ -2464,7 +2464,13 @@ func TestPutAndDeletePreconditions(t *testing.T) {
 		filer.files = map[string]bool{"/f": true}
 		fs := newTestDavFS(t, filer)
 		fs.option.MaxMB = 1
-		req := httptest.NewRequest(c.method, c.path, strings.NewReader("abc"))
+		body := "abc"
+		if c.path == "/new" {
+			// this filer answers a create without the entry it stored, so a
+			// conditional create is the create at open, with nothing to upload
+			body = ""
+		}
+		req := httptest.NewRequest(c.method, c.path, strings.NewReader(body))
 		req.Header.Set(c.header, strings.ReplaceAll(c.value, "etag", "aabb"))
 		rec := httptest.NewRecorder()
 		davHandler(fs).ServeHTTP(rec, req)
@@ -2612,6 +2618,49 @@ func TestConditionalPutCreatesOnlyOverItsPlaceholder(t *testing.T) {
 			if tc.body != "" {
 				assert.ElementsMatch(t, []string{uploadFid(1)}, volume.fileIds(), "chunks deleted")
 			}
+		})
+	}
+}
+
+// A conditional PUT whose create came back without the entry it stored, as a
+// create under the filer's system log folder or on an older filer does, cannot
+// tell its placeholder from a file stored over it since: it stores nothing
+// and answers 412.
+func TestConditionalPutWithoutItsPlaceholderStoresNothing(t *testing.T) {
+	other := &filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}, Content: []byte("other")}
+	for _, tc := range []struct {
+		name               string
+		noEvent, unstamped bool
+		storeOther         bool
+	}{
+		{name: "create answers without its entry", noEvent: true},
+		{name: "create answers without its entry, another writer stores the path", noEvent: true, storeOther: true},
+		{name: "create answers without a commit stamp, another writer stores the path", unstamped: true, storeOther: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, filer, volume := newRacingPutFS(t, 0)
+			filer.noEvent, filer.unstamped = tc.noEvent, tc.unstamped
+			body := &cutBody{data: "AB", err: io.EOF}
+			if tc.storeOther {
+				body.atStart = func() {
+					filer.mu.Lock()
+					defer filer.mu.Unlock()
+					filer.store(other)
+				}
+			}
+			req := httptest.NewRequest("PUT", "/f.txt", body)
+			req.Header.Set("If-None-Match", "*")
+			rec := httptest.NewRecorder()
+			davHandler(fs).ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusPreconditionFailed, rec.Code)
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			assert.Zero(t, filer.updates, "updates")
+			if tc.storeOther {
+				assert.Equal(t, "other", string(filer.stored.GetContent()), "the file stored meanwhile")
+			}
+			assert.ElementsMatch(t, []string{uploadFid(1)}, volume.fileIds(), "chunks deleted")
 		})
 	}
 }
