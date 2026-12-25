@@ -299,6 +299,37 @@ func (store *PostgresStore) SaveConfiguration(ctx context.Context, config *iam_p
 		}
 	}
 
+	groupNames := make([]string, 0, len(config.Groups))
+	for _, group := range config.Groups {
+		groupNames = append(groupNames, group.Name)
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM groups WHERE NOT (name = ANY($1))", groupNames); err != nil {
+		return fmt.Errorf("failed to prune groups: %w", err)
+	}
+	for _, group := range config.Groups {
+		if group.Name == "" {
+			return fmt.Errorf("group name is required")
+		}
+		membersJSON, err := json.Marshal(group.Members)
+		if err != nil {
+			return fmt.Errorf("failed to marshal members for group %s: %w", group.Name, err)
+		}
+		policyNamesJSON, err := json.Marshal(group.PolicyNames)
+		if err != nil {
+			return fmt.Errorf("failed to marshal policy_names for group %s: %w", group.Name, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO groups (name, members, policy_names, disabled) VALUES ($1, $2, $3, $4)
+			 ON CONFLICT (name) DO UPDATE SET
+				members = EXCLUDED.members,
+				policy_names = EXCLUDED.policy_names,
+				disabled = EXCLUDED.disabled,
+				updated_at = CURRENT_TIMESTAMP`,
+			group.Name, jsonbParam(membersJSON), jsonbParam(policyNamesJSON), group.Disabled); err != nil {
+			return fmt.Errorf("failed to upsert group %s: %w", group.Name, err)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		glog.Errorf("credential postgres: SaveConfiguration commit failed: %v", err)
 		return fmt.Errorf("failed to commit SaveConfiguration: %w", err)
