@@ -11,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"google.golang.org/grpc"
 )
@@ -22,7 +23,7 @@ func init() {
 type commandVolumeScrub struct {
 	env               *CommandEnv
 	volumeServerAddrs []pb.ServerAddress
-	volumeIDs         []uint32
+	volumeIDs         map[pb.ServerAddress][]uint32
 	mode              volume_server_pb.VolumeScrubMode
 	grpcDialOption    grpc.DialOption
 }
@@ -62,11 +63,7 @@ func (c *commandVolumeScrub) Do(args []string, commandEnv *CommandEnv, writer io
 		return
 	}
 
-	if c.volumeServerAddrs, err = collectVolumeServerAddresses(commandEnv, *nodesStr); err != nil {
-		return err
-	}
-
-	c.volumeIDs = []uint32{}
+	volumeIDs := []uint32{}
 	if *volumeIDsStr != "" {
 		for _, vids := range strings.Split(*volumeIDsStr, ",") {
 			vids = strings.TrimSpace(vids)
@@ -74,7 +71,7 @@ func (c *commandVolumeScrub) Do(args []string, commandEnv *CommandEnv, writer io
 				continue
 			}
 			if vid, err := strconv.ParseUint(vids, 10, 32); err == nil {
-				c.volumeIDs = append(c.volumeIDs, uint32(vid))
+				volumeIDs = append(volumeIDs, uint32(vid))
 			} else {
 				return fmt.Errorf("invalid volume ID %q", vids)
 			}
@@ -94,8 +91,16 @@ func (c *commandVolumeScrub) Do(args []string, commandEnv *CommandEnv, writer io
 	default:
 		return fmt.Errorf("unsupported scrubbing mode %q", *mode)
 	}
-	fmt.Fprintf(writer, "using %s mode\n", c.mode.String())
 	c.env = commandEnv
+	if c.volumeServerAddrs, c.volumeIDs, err = collectScrubTargets(commandEnv, *nodesStr, volumeIDs, func(disk *master_pb.DiskInfo) (vids []uint32) {
+		for _, v := range disk.VolumeInfos {
+			vids = append(vids, v.Id)
+		}
+		return
+	}); err != nil {
+		return err
+	}
+	fmt.Fprintf(writer, "using %s mode\n", c.mode.String())
 
 	return c.scrubVolumes(writer, *maxParallelization, *markBrokenReadonly, *showDetails)
 }
@@ -118,7 +123,7 @@ func (c *commandVolumeScrub) scrubVolumes(writer io.Writer, maxParallelization i
 			err := operation.WithVolumeServerClient(false, addr, c.env.option.GrpcDialOption, func(volumeServerClient volume_server_pb.VolumeServerClient) error {
 				res, err := volumeServerClient.ScrubVolume(context.Background(), &volume_server_pb.ScrubVolumeRequest{
 					Mode:                      c.mode,
-					VolumeIds:                 c.volumeIDs,
+					VolumeIds:                 c.volumeIDs[addr],
 					MarkBrokenVolumesReadonly: markBrokenReadonly,
 				})
 				if err != nil {
