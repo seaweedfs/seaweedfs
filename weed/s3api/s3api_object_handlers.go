@@ -657,6 +657,7 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 	// carries none of them.
 	if isDirectoryMarkerEntry(entry) && !inReservedDirectory(strings.Trim(object, "/")) {
 		setStoredObjectHeaders(w, directoryMarkerHeaders(entry))
+		setStoredChecksumHeaders(w, r, entry)
 	}
 
 	// Set last modified
@@ -2639,6 +2640,28 @@ func setStoredObjectHeaders(w http.ResponseWriter, entry *filer_pb.Entry) {
 	}
 }
 
+// setStoredChecksumHeaders answers with the stored full-object checksum when
+// the request asks for it with x-amz-checksum-mode: ENABLED and the response
+// covers the whole object (no Range, no partNumber); a partial response with
+// it fails SDK checksum validation.
+func setStoredChecksumHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry) {
+	if r == nil || entry.Extended == nil || !strings.EqualFold(lookupHeaderOrQuery(r, parseRequestQuery(r), s3_constants.AmzChecksumMode), "ENABLED") || r.Header.Get("Range") != "" || requestedPartNumber(r) != 0 {
+		return
+	}
+	algoName, ok := entry.Extended[s3_constants.ExtChecksumAlgorithm]
+	if !ok {
+		return
+	}
+	checksumVal, ok := entry.Extended[s3_constants.ExtChecksumValue]
+	if !ok {
+		return
+	}
+	w.Header().Set(string(algoName), string(checksumVal))
+	if checksumType := entry.Extended[s3_constants.ExtChecksumType]; len(checksumType) > 0 {
+		w.Header().Set(s3_constants.AmzChecksumType, string(checksumType))
+	}
+}
+
 // setResponseHeaders sets all standard HTTP response headers from entry metadata
 func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, totalSize int64) {
 	// Safety check: entry must be valid
@@ -2681,23 +2704,7 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 		w.Header()[s3_constants.AmzMetaSymlinkTarget] = []string{urlPathEscape(entry.Attributes.GetSymlinkTarget())}
 	}
 
-	// Set checksum header if stored in metadata, but only when:
-	// 1. The request contains "x-amz-checksum-mode: ENABLED" (per AWS S3 spec)
-	// 2. The response covers the full object (no Range header, no partNumber)
-	//    The stored checksum covers the full object; returning it for partial
-	//    responses causes SDK checksum validation failures.
-	if r != nil && strings.EqualFold(lookupHeaderOrQuery(r, parseRequestQuery(r), s3_constants.AmzChecksumMode), "ENABLED") && r.Header.Get("Range") == "" && requestedPartNumber(r) == 0 {
-		if entry.Extended != nil {
-			if algoName, ok := entry.Extended[s3_constants.ExtChecksumAlgorithm]; ok {
-				if checksumVal, ok := entry.Extended[s3_constants.ExtChecksumValue]; ok {
-					w.Header().Set(string(algoName), string(checksumVal))
-					if checksumType, ok := entry.Extended[s3_constants.ExtChecksumType]; ok && len(checksumType) > 0 {
-						w.Header().Set(s3_constants.AmzChecksumType, string(checksumType))
-					}
-				}
-			}
-		}
-	}
+	setStoredChecksumHeaders(w, r, entry)
 
 	// Apply S3 passthrough headers from query parameters
 	// AWS S3 supports overriding response headers via query parameters like:

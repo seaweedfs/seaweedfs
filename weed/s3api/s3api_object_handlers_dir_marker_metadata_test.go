@@ -905,3 +905,44 @@ func TestGetDirectoryMarkerRangeErrorCarriesNoStoredHeaders(t *testing.T) {
 		require.Nil(t, userMetadata(rr, "x-amz-meta-mode"))
 	}
 }
+
+// A marker answers the checksum it was stored with on GET and HEAD under
+// x-amz-checksum-mode: ENABLED, and not for a range or without the mode.
+func TestDirectoryMarkerReadAnswersItsStoredChecksum(t *testing.T) {
+	s3a, _, _ := newHeaderTestServer(t, "")
+	put := httptest.NewRequest(http.MethodPut, "/b/dir/", strings.NewReader("payload"))
+	put.Header.Set(s3_constants.AmzChecksumCRC32, "QixqFQ==")
+	put = mux.SetURLVars(put, map[string]string{"bucket": "b", "object": "dir/"})
+	rr := httptest.NewRecorder()
+	s3a.PutObjectHandler(rr, put)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	for _, tt := range []struct {
+		method, mode, rng, want string
+	}{
+		{http.MethodGet, "ENABLED", "", "QixqFQ=="},
+		{http.MethodHead, "ENABLED", "", "QixqFQ=="},
+		{http.MethodGet, "", "", ""},
+		{http.MethodGet, "ENABLED", "bytes=0-1", ""},
+	} {
+		req := httptest.NewRequest(tt.method, "/b/dir/", nil)
+		if tt.mode != "" {
+			req.Header.Set(s3_constants.AmzChecksumMode, tt.mode)
+		}
+		if tt.rng != "" {
+			req.Header.Set("Range", tt.rng)
+		}
+		req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "dir/"})
+		rr := httptest.NewRecorder()
+		if tt.method == http.MethodHead {
+			s3a.HeadObjectHandler(rr, req)
+		} else {
+			s3a.GetObjectHandler(rr, req)
+		}
+		require.Equal(t, 2, rr.Code/100, "%s %s: %s", tt.method, tt.rng, rr.Body.String())
+		require.Equal(t, tt.want, rr.Header().Get(s3_constants.AmzChecksumCRC32), "%s mode=%q range=%q", tt.method, tt.mode, tt.rng)
+		if tt.want != "" {
+			require.Equal(t, s3_constants.ChecksumTypeFullObject, rr.Header().Get(s3_constants.AmzChecksumType), tt.method)
+		}
+	}
+}
