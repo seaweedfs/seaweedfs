@@ -27,7 +27,8 @@ func TestConditionEvaluatorsTolerateNilValue(t *testing.T) {
 		"NumericGreaterThan", "NumericGreaterThanEquals",
 		"DateEquals", "DateNotEquals", "DateLessThan", "DateLessThanEquals",
 		"DateGreaterThan", "DateGreaterThanEquals",
-		"Bool", "IpAddress", "NotIpAddress", "ArnEquals", "ArnLike", "Null",
+		"Bool", "IpAddress", "NotIpAddress",
+		"ArnEquals", "ArnNotEquals", "ArnLike", "ArnNotLike", "Null",
 	}
 	for _, base := range operators {
 		for _, operator := range []string{base, "ForAnyValue:" + base, "ForAllValues:" + base} {
@@ -46,5 +47,22 @@ func TestConditionEvaluatorsTolerateNilValue(t *testing.T) {
 				}()
 			}
 		}
+	}
+}
+
+func TestArnEqualsMatchesWildcards(t *testing.T) {
+	const arn = "arn:aws:iam::000000000000:user/dan"
+	evaluator, err := GetConditionEvaluator("ArnEquals")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !evaluator.Evaluate("arn:aws:iam::*:user/dan", []string{arn}) {
+		t.Error("a wildcard pattern did not match")
+	}
+	// The value a policy variable expands to is matched literally.
+	block := PolicyConditions{"ArnEquals": {"aws:PrincipalArn": NewStringOrStringSlice("arn:aws:iam::*:user/${aws:username}")}}
+	context := map[string][]string{"aws:PrincipalArn": {arn}, "aws:username": {"*"}}
+	if EvaluateConditions(block, context, nil, nil) {
+		t.Error("a wildcard inside a variable's value was treated as a pattern")
 	}
 }

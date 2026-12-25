@@ -498,22 +498,7 @@ func (e *NotIpAddressEvaluator) Evaluate(conditionValue interface{}, contextValu
 	return true
 }
 
-// ArnEqualsEvaluator evaluates ArnEquals conditions
-type ArnEqualsEvaluator struct{}
-
-func (e *ArnEqualsEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
-	expectedValues := normalizeToStringSlice(conditionValue)
-	for _, expected := range expectedValues {
-		for _, contextValue := range contextValues {
-			if expected == contextValue {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// ArnLikeEvaluator evaluates ArnLike conditions
+// ArnLikeEvaluator evaluates ArnLike and ArnEquals, which AWS defines alike.
 type ArnLikeEvaluator struct{}
 
 func (e *ArnLikeEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
@@ -638,10 +623,10 @@ func baseConditionEvaluator(operator string) (ConditionEvaluator, error) {
 		return &IpAddressEvaluator{}, nil
 	case "NotIpAddress":
 		return &NotIpAddressEvaluator{}, nil
-	case "ArnEquals":
-		return &ArnEqualsEvaluator{}, nil
-	case "ArnLike":
+	case "ArnEquals", "ArnLike":
 		return &ArnLikeEvaluator{}, nil
+	case "ArnNotEquals", "ArnNotLike":
+		return &StringNotLikeEvaluator{}, nil
 	case "Null":
 		return &NullEvaluator{}, nil
 	default:
@@ -719,7 +704,7 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 			// Substitute variables in expected values
 			expectedValues := value.Strings()
 			var conditionValue interface{}
-			if strings.HasSuffix(operator, "Like") {
+			if strings.HasSuffix(operator, "Like") || strings.Contains(operator, "Arn") {
 				conditionValue = likePatterns{patterns: expectedValues, expand: func(v string) string {
 					return SubstituteVariables(v, contextValues, claims)
 				}}

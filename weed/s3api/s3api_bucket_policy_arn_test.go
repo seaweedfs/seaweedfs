@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
@@ -128,6 +129,40 @@ func TestBuildPrincipalARN(t *testing.T) {
 			result := buildPrincipalARN(tt.identity, nil)
 			if result != tt.expected {
 				t.Errorf("buildPrincipalARN() = %q, want %q", result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestBucketPolicyConditionsOnPrincipalArn(t *testing.T) {
+	const dan = "arn:aws:iam::000000000000:user/dan"
+	const eve = "arn:aws:iam::000000000000:user/eve"
+	tests := []struct {
+		condition        string
+		denyDan, denyEve bool
+	}{
+		{`{"ArnEquals":{"aws:PrincipalArn":"arn:aws:iam::*:user/dan"}}`, true, false},
+		{`{"ArnLike":{"aws:PrincipalArn":"arn:aws:iam::*:user/dan"}}`, true, false},
+		{`{"StringEquals":{"aws:PrincipalArn":"` + dan + `"}}`, true, false},
+		{`{"ArnNotEquals":{"aws:PrincipalArn":"arn:aws:iam::*:user/dan"}}`, false, true},
+		{`{"ArnNotLike":{"aws:PrincipalArn":"arn:aws:iam::*:user/dan"}}`, false, true},
+		{`{"StringNotLike":{"aws:PrincipalArn":"arn:aws:iam::*:user/dan"}}`, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.condition, func(t *testing.T) {
+			e := NewBucketPolicyEngine()
+			doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::secret/*","Condition":` + tt.condition + `}]}`
+			if err := e.engine.SetBucketPolicy("secret", doc); err != nil {
+				t.Fatal(err)
+			}
+			for principal, deny := range map[string]bool{dan: tt.denyDan, eve: tt.denyEve} {
+				result := e.engine.EvaluatePolicy("secret", &policy_engine.PolicyEvaluationArgs{
+					Action: "s3:GetObject", Resource: "arn:aws:s3:::secret/k", Principal: principal,
+					Conditions: principalVariables(principal, nil),
+				})
+				if denied := result == policy_engine.PolicyResultDeny; denied != deny {
+					t.Errorf("%s: denied=%v, want %v", principal, denied, deny)
+				}
 			}
 		})
 	}

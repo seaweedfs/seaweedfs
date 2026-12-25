@@ -14,6 +14,7 @@ func TestExtractPrincipalVariables(t *testing.T) {
 			name:      "IAM User ARN",
 			principal: "arn:aws:iam::123456789012:user/alice",
 			expected: map[string][]string{
+				"aws:PrincipalArn":     {"arn:aws:iam::123456789012:user/alice"},
 				"aws:PrincipalAccount": {"123456789012"},
 				"aws:principaltype":    {"IAMUser"},
 				"aws:username":         {"alice"},
@@ -24,6 +25,7 @@ func TestExtractPrincipalVariables(t *testing.T) {
 			name:      "Assumed Role ARN",
 			principal: "arn:aws:sts::123456789012:assumed-role/MyRole/session-alice",
 			expected: map[string][]string{
+				"aws:PrincipalArn":     {"arn:aws:sts::123456789012:assumed-role/MyRole/session-alice"},
 				"aws:PrincipalAccount": {"123456789012"},
 				"aws:principaltype":    {"AssumedRole"},
 			},
@@ -32,6 +34,7 @@ func TestExtractPrincipalVariables(t *testing.T) {
 			name:      "IAM Role ARN",
 			principal: "arn:aws:iam::123456789012:role/MyRole",
 			expected: map[string][]string{
+				"aws:PrincipalArn":     {"arn:aws:iam::123456789012:role/MyRole"},
 				"aws:PrincipalAccount": {"123456789012"},
 				"aws:principaltype":    {"IAMRole"},
 				"aws:username":         {"MyRole"},

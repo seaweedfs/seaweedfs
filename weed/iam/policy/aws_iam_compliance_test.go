@@ -334,3 +334,35 @@ func TestResourceMatchingIsCaseSensitive(t *testing.T) {
 		})
 	}
 }
+
+func TestArnConditionsInDenyStatements(t *testing.T) {
+	const dan = "arn:aws:iam::000000000000:user/dan"
+	tests := []struct {
+		operator, pattern string
+		expected          Effect
+	}{
+		{"ArnEquals", dan, EffectDeny},
+		{"ArnEquals", "arn:aws:iam::*:user/dan", EffectDeny},
+		{"ArnLike", "arn:aws:iam::*:user/d?n", EffectDeny},
+		{"ArnLike", "arn:aws:iam::*:user/eve", EffectAllow},
+		{"ArnNotEquals", "arn:aws:iam::*:user/dan", EffectAllow},
+		{"ArnNotLike", "arn:aws:iam::*:user/eve", EffectDeny},
+	}
+	for _, tt := range tests {
+		t.Run(tt.operator+" "+tt.pattern, func(t *testing.T) {
+			engine := NewPolicyEngine()
+			require.NoError(t, engine.Initialize(&PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"}))
+			require.NoError(t, engine.AddPolicy("", "p", &PolicyDocument{Version: "2012-10-17", Statement: []Statement{
+				{Effect: "Allow", Action: []string{"s3:*"}, Resource: []string{"*"}},
+				{Effect: "Deny", Action: []string{"s3:GetObject"}, Resource: []string{"*"},
+					Condition: map[string]map[string]interface{}{tt.operator: {"aws:PrincipalArn": tt.pattern}}},
+			}}))
+			result, err := engine.Evaluate(context.Background(), "", &EvaluationContext{
+				Principal: dan, Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k",
+				RequestContext: map[string]interface{}{"aws:PrincipalArn": dan},
+			}, []string{"p"})
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, result.Effect)
+		})
+	}
+}

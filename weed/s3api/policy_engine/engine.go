@@ -413,6 +413,7 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 	if len(parts) < 6 {
 		return vars
 	}
+	vars["aws:PrincipalArn"] = []string{principal}
 
 	account := parts[4]      // account ID
 	resourcePart := parts[5] // user/username or assumed-role/role/session

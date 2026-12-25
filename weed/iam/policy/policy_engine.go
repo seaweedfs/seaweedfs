@@ -891,6 +891,12 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 	case "NotIpAddress":
 		return e.evaluateIPCondition(block, evalCtx, false, forAllValues)
 
+	// ARN conditions; AWS defines Equals and Like alike.
+	case "ArnEquals", "ArnLike":
+		return e.EvaluateStringCondition(block, evalCtx, true, true, forAllValues)
+	case "ArnNotEquals", "ArnNotLike":
+		return e.EvaluateStringCondition(block, evalCtx, false, true, forAllValues)
+
 	// String conditions
 	case "StringEquals":
 		return e.EvaluateStringCondition(block, evalCtx, true, false, forAllValues)
