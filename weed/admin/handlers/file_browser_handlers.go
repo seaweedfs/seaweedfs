@@ -211,7 +211,7 @@ func (h *FileBrowserHandlers) CreateFolder(w http.ResponseWriter, r *http.Reques
 
 	// Clean and validate folder name
 	folderName := strings.TrimSpace(request.FolderName)
-	if folderName == "" || strings.Contains(folderName, "/") || strings.Contains(folderName, "\\") {
+	if folderName == "" || folderName == "." || folderName == ".." || strings.Contains(folderName, "/") || strings.Contains(folderName, "\\") {
 		writeJSONError(w, http.StatusBadRequest, "Invalid folder name")
 		return
 	}
@@ -236,9 +236,14 @@ func (h *FileBrowserHandlers) CreateFolder(w http.ResponseWriter, r *http.Reques
 					TtlSec:   0,
 				},
 			},
+			OExcl: true,
 		})
 		return err
 	})
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+		writeJSONError(w, http.StatusConflict, "Failed to create folder: "+fullPath+" already exists")
+		return
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "Failed to create folder: "+err.Error())
 		return
