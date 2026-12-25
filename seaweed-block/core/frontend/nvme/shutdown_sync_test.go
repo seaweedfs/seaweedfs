@@ -151,6 +151,25 @@ func TestShutdownSyncLeavesTheReceiveLoopFree(t *testing.T) {
 	}
 }
 
+func TestPropertySetOnAnIOQueueIsRefused(t *testing.T) {
+	const enabled, normal = 0x00460001, 1 << 14
+	ctrl := newAdminController(1, "nqn.test", "nqn.host", "v1")
+	ctrl.setCC(enabled)
+	s := &Session{ctrl: ctrl, qid: 1, respCh: make(chan *response, 1), done: make(chan struct{})}
+	req := &Request{}
+	req.capsule.D11 = propCC
+	req.capsule.D12 = enabled | normal
+	if err := s.handlePropertySet(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if status, want := (<-s.respCh).resp.Status, MakeStatusField(SCTGeneric, SCInvalidOpcode, true); status != want {
+		t.Fatalf("PropertySet on an I/O queue: status=%#x want %#x (Invalid Command Opcode)", status, want)
+	}
+	if csts := ctrl.getCSTS(); csts != 0x1 {
+		t.Fatalf("PropertySet on an I/O queue changed CSTS to 0x%x", csts)
+	}
+}
+
 // gatedSyncBackend holds each Sync until release or the end of its context.
 type gatedSyncBackend struct {
 	frontend.Backend

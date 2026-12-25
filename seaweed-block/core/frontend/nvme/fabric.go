@@ -58,8 +58,15 @@ func (s *Session) handlePropertyGet(req *Request) error {
 
 // handlePropertySet services Fabric PropertySet. Only CC is writable;
 // CC writes trigger synchronous CSTS.RDY update via setCC (QA #3).
+// It is an Admin Queue command: an I/O queue gets Invalid Command Opcode, as
+// from Linux nvmet.
 func (s *Session) handlePropertySet(ctx context.Context, req *Request) error {
 	cmd := &req.capsule
+	if s.qid != 0 {
+		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidOpcode, true)
+		s.enqueueResponse(&response{resp: req.resp})
+		return nil
+	}
 	if s.ctrl == nil {
 		req.resp.Status = MakeStatusField(SCTCommandSpecific,
 			SCConnectInvalidParameters, true)
