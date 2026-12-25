@@ -223,4 +223,13 @@ func TestNotResourceSTSRoleWithVariable(t *testing.T) {
 		"arn:aws:iam::000000000000:role/Admin": EffectAllow,
 		"arn:aws:iam::000000000000:role/bob":   EffectDeny,
 	})
+	evaluateAssumeRoleWithContext(t, &PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []Statement{
+			{Effect: "Allow", Action: []string{"sts:AssumeRole"}, Resource: []string{"*"}},
+			{Effect: "Deny", Action: []string{"sts:AssumeRole"}, NotResource: []string{"arn:aws:iam::role/a\x00b"}},
+		},
+	}, map[string]interface{}{}, map[string]Effect{
+		"arn:aws:iam::000000000000:role/a:b": EffectDeny,
+	})
 }

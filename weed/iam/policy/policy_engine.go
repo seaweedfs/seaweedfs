@@ -677,8 +677,11 @@ func hasUnresolvedVariable(patterns []string, evalCtx *EvaluationContext) bool {
 
 // roleNamePattern extracts the role name pattern from a role ARN pattern. A
 // colon inside a policy variable such as ${aws:username} does not separate
-// ARN fields.
+// ARN fields. A pattern holding the NUL used as the mask names no role.
 func roleNamePattern(pattern string) string {
+	if strings.Contains(pattern, "\x00") {
+		return ""
+	}
 	masked := policyVariablePattern.ReplaceAllStringFunc(pattern, func(variable string) string {
 		return strings.ReplaceAll(variable, ":", "\x00")
 	})
