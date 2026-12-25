@@ -2,6 +2,7 @@ package s3notification
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -45,7 +46,9 @@ func (g *googlePubSubDestination) Send(ctx context.Context, records []*schema_pb
 		results[i] = publisher.Publish(ctx, &pubsub.Message{Data: body})
 	}
 	for _, result := range results {
-		if _, err := result.Get(ctx); err != nil {
+		if _, err := result.Get(ctx); errors.Is(err, pubsub.ErrPublisherStopped) {
+			return errDestinationClosed
+		} else if err != nil {
 			return fmt.Errorf("publish to %s: %w", publisher, err)
 		}
 	}

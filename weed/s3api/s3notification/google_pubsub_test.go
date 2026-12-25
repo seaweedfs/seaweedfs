@@ -121,6 +121,21 @@ func TestGooglePubSubSendFailsWithoutItsTopicAndAfterClose(t *testing.T) {
 	}
 }
 
+func TestGooglePubSubSendReportsClosedWhenClosedMidSend(t *testing.T) {
+	server := newPubSubServer(t)
+	server.createTopic(t)
+	dest := pubSubDestination(t)
+	publisher, err := dest.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close stopping the publisher between open and publish
+	publisher.Stop()
+	if err := dest.Send(context.Background(), []*schema_pb.RecordValue{namedRecord("a")}); !errors.Is(err, errDestinationClosed) {
+		t.Fatalf("Send = %v on a stopped publisher, want %v", err, errDestinationClosed)
+	}
+}
+
 func TestForwarderDeliversAGooglePubSubTargetOnceItsTopicExists(t *testing.T) {
 	s := newForwarderSetup(t)
 	s.broker.appendRecords("a", "b", "c")
