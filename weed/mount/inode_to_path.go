@@ -79,7 +79,13 @@ type InodeEntry struct {
 }
 
 type dirState struct {
-	path               util.FullPath
+	path util.FullPath
+	// fileInode is the number the directory is stored with, as a lookup or
+	// mkdir gave it at fileInodeNs, zero if unknown. Its inode here can be
+	// another: that stays when a new directory takes the name, and a number in
+	// use here is not given twice.
+	fileInode          uint64
+	fileInodeNs        int64
 	isChildrenCached   bool
 	readDirDirect      bool
 	cachedExpiresTime  time.Time
@@ -272,7 +278,11 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 		// not: another file has the name now.
 		i.removeAlias(inode, path)
 	}
-	return i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup)
+	inode := i.lookup(path, unixTime, isDirectory, isHardlink, possibleInode, isLookup)
+	if d := i.dirStates[inode]; d != nil && isLookup {
+		d.fileInode, d.fileInodeNs = possibleInode, time.Now().UnixNano()
+	}
+	return inode
 }
 
 // LookupListed takes the lookup reference of a listed entry. A listing hands
@@ -322,7 +332,7 @@ func (i *InodeToPath) lookup(path util.FullPath, unixTime int64, isDirectory boo
 			nlookup: nlookup,
 		}
 		if isDirectory {
-			i.setDirState(inode, &dirState{path: path})
+			i.setDirState(inode, &dirState{path: path, fileInode: possibleInode, fileInodeNs: time.Now().UnixNano()})
 		}
 		if i.forgotten != nil {
 			i.forgotten.Remove(inode)
@@ -463,6 +473,16 @@ func (i *InodeToPath) dropDirPath(inode uint64) {
 
 func (i *InodeToPath) dirStateOf(fullpath util.FullPath) *dirState {
 	return i.dirPaths[fullpath]
+}
+
+// ForgetFileInode notes that the directory stored with the number fileInode
+// left path: which one has the name next, the next lookup tells.
+func (i *InodeToPath) ForgetFileInode(path util.FullPath, fileInode uint64) {
+	i.Lock()
+	defer i.Unlock()
+	if d := i.dirStateOf(path); d != nil && d.fileInode == fileInode {
+		d.fileInode = 0
+	}
 }
 
 func (i *InodeToPath) HasPath(path util.FullPath) bool {
@@ -631,6 +651,17 @@ func (i *InodeToPath) InvalidateAllChildrenCache() {
 func (i *InodeToPath) InvalidateChildrenCache(fullpath util.FullPath) {
 	i.Lock()
 	defer i.Unlock()
+	if d := i.dirStateOf(fullpath); d != nil {
+		d.resetCacheState()
+	}
+}
+
+// UncacheChildren drops a directory's cached listing as if it had never been
+// cached: a lookup does not rebuild it, which lists its parents as well.
+func (i *InodeToPath) UncacheChildren(fullpath util.FullPath) {
+	i.Lock()
+	defer i.Unlock()
+	delete(i.wasCachedDirs, fullpath)
 	if d := i.dirStateOf(fullpath); d != nil {
 		d.resetCacheState()
 	}
@@ -992,6 +1023,31 @@ func (i *InodeToPath) removePathFromInode2Path(inode uint64, path util.FullPath)
 func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath, fileInode uint64) (sourceInode, targetInode uint64) {
 	i.Lock()
 	defer i.Unlock()
+	return i.movePath(sourcePath, targetPath, fileInode)
+}
+
+// clockSlack is how far apart the clocks of a filer and a mount may be for the
+// mount to tell a late event.
+const clockSlack = time.Second
+
+// MoveDirectory is MovePath for a directory another mount renamed at tsNs, one
+// stored with the number fileInode. If another was seen at sourcePath since,
+// that one stays, and moved is false. One seen long before tells nothing: the
+// name can have changed hands without a lookup here. targetInode had the new
+// name before.
+func (i *InodeToPath) MoveDirectory(sourcePath, targetPath util.FullPath, fileInode uint64, tsNs int64) (targetInode uint64, moved bool) {
+	i.Lock()
+	defer i.Unlock()
+	if d := i.dirStateOf(sourcePath); d != nil && d.fileInode != 0 && fileInode != 0 && d.fileInode != fileInode &&
+		tsNs < d.fileInodeNs+int64(clockSlack) {
+		return 0, false
+	}
+	_, targetInode = i.movePath(sourcePath, targetPath, 0)
+	return targetInode, true
+}
+
+// movePath requires the table lock.
+func (i *InodeToPath) movePath(sourcePath, targetPath util.FullPath, fileInode uint64) (sourceInode, targetInode uint64) {
 	sourceInode, sourceFound := i.path2inode[sourcePath]
 	if sourceFound && fileInode != 0 && sourceInode != fileInode {
 		return 0, 0
