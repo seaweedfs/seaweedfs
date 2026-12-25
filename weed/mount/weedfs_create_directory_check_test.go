@@ -117,7 +117,7 @@ func TestCreateNoticesAnOlderFilerAfterANewerOne(t *testing.T) {
 			fake := &directoryCheckFiler{exclusiveCreateFiler: newExclusiveCreateFiler(), skips: map[string]bool{}}
 			wfs, _ := newCreateTestWFS(t)
 			startFakeFiler(t, wfs, fake)
-			wfs.filerCaps.Store(&filerCapabilities{names: []string{filer_pb.CapabilityCreateChecksDirectory}, readAt: time.Now().Add(-tc.age), filer: tc.filer})
+			wfs.filerCapsNow.Store(&filerCapabilities{names: []string{filer_pb.CapabilityCreateChecksDirectory}, readAt: time.Now().Add(-tc.age), filer: tc.filer})
 
 			if st := wfs.Mkdir(make(chan struct{}), &fuse.MkdirIn{InHeader: createIn(0).InHeader, Mode: 0o755}, "directory", &fuse.EntryOut{}); st != fuse.OK {
 				t.Fatalf("Mkdir = %v", st)
