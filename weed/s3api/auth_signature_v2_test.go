@@ -397,6 +397,19 @@ func TestDoesSignV2MatchChecksTheDate(t *testing.T) {
 	}
 }
 
+func TestDoesSignV2MatchRefusesAnEmptyAmzDate(t *testing.T) {
+	iam := setupTestIAMForV2Auth()
+	cred := iam.identities[0].Credentials[0]
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/bucket/object", nil)
+	req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+	req.Header.Set("X-Amz-Date", "")
+	req.Header.Set("Authorization", signatureV2(cred, req.Method, req.URL.Path, "", req.Header))
+
+	if _, errCode := iam.doesSignV2Match(req); errCode != s3err.ErrMissingDateHeader {
+		t.Errorf("doesSignV2Match() error = %v, want %v", errCode, s3err.ErrMissingDateHeader)
+	}
+}
+
 func TestDoesPresignV2MatchUnicodePath(t *testing.T) {
 	iam := setupTestIAMForV2Auth()
 	cred := &Credential{

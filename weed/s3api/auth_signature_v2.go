@@ -332,12 +332,12 @@ func validateV2AuthHeader(v2Auth string) (accessKey string, errCode s3err.ErrorC
 }
 
 // checkDateV2 refuses a request whose signed time stamp is missing, unreadable
-// or too far from the server's time. x-amz-date wins over Date, as it does in
-// the string to sign.
+// or too far from the server's time. x-amz-date wins over Date even when it is
+// empty, as AWS refuses that request.
 func checkDateV2(headers http.Header) s3err.ErrorCode {
-	date := headers.Get("x-amz-date")
-	if date == "" {
-		date = headers.Get("Date")
+	date := headers.Get("Date")
+	if amzDate := headers.Values("x-amz-date"); len(amzDate) > 0 {
+		date = amzDate[0]
 	}
 	if date == "" {
 		return s3err.ErrMissingDateHeader
