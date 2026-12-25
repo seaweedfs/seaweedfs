@@ -170,16 +170,29 @@ func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb
 }
 
 func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyContent []byte, loaded map[string]bool) error {
-	current, found, err := store.readInsideFiler(ctx, filer.IamConfigDirectory, IamLegacyIdentityFile)
-	if err != nil {
+	var legacyEntry *filer_pb.Entry
+	if err := store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
+			Directory: filer.IamConfigDirectory,
+			Name:      IamLegacyIdentityFile,
+		})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		if err == nil {
+			legacyEntry = resp.Entry
+		}
+		return err
+	}); err != nil {
 		return err
 	}
-	if !found || !bytes.Equal(current, legacyContent) {
+	if legacyEntry == nil || !bytes.Equal(legacyEntry.Content, legacyContent) ||
+		len(legacyEntry.Content) == 0 && len(legacyEntry.GetChunks()) > 0 {
 		glog.V(0).Infof("%s changed during the IAM load, migrating it at the next load", IamLegacyIdentityFile)
 		return nil
 	}
 	legacy := &iam_pb.S3ApiConfiguration{}
-	if err := filer.ParseS3ConfigurationFromBytes(current, legacy); err != nil {
+	if err := filer.ParseS3ConfigurationFromBytes(legacyEntry.Content, legacy); err != nil {
 		return err
 	}
 
@@ -231,13 +244,31 @@ func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyConten
 			return err
 		}
 		// The written entries now have their own files: left here too, the next load would
-		// read back one that was deleted since.
+		// read back one that was deleted since. Another loader may have finished the
+		// migration meanwhile, so the rewrite applies only to the file this one read.
 		var buf bytes.Buffer
 		if writeErr := filer.ProtoToText(&buf, remaining); writeErr != nil {
 			return errors.Join(err, writeErr)
 		}
+		now := time.Now().Unix()
 		return errors.Join(err, store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-			return filer.SaveInsideFiler(ctx, client, filer.IamConfigDirectory, IamLegacyIdentityFile, buf.Bytes())
+			return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
+				Directory: filer.IamConfigDirectory,
+				Entry: &filer_pb.Entry{
+					Name:    IamLegacyIdentityFile,
+					Content: buf.Bytes(),
+					Attributes: &filer_pb.FuseAttributes{
+						Mtime:    now,
+						Crtime:   now,
+						FileMode: uint32(0644),
+						FileSize: uint64(buf.Len()),
+						Md5:      util.Md5(buf.Bytes()),
+					},
+				},
+				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+					Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: legacyEntry,
+				}}},
+			})
 		}))
 	}
 

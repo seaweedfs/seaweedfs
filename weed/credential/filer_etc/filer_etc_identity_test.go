@@ -11,6 +11,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func putEntry(t *testing.T, server *policyTestFilerServer, dir, name string, content []byte) {
@@ -290,4 +292,33 @@ func TestPartialMigrationKeepsDeletedRecordsDeleted(t *testing.T) {
 	assert.False(t, storedFile(server, filer.IamConfigDirectory+"/"+IamGroupsDirectory, "devs.json"))
 	assert.Nil(t, storedIdentity(t, server, "bob"))
 	assert.True(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityFile))
+}
+
+// A loader whose migration stopped partway must not bring the legacy file back after
+// another loader finished the migration and the record was deleted since.
+func TestPartialMigrationLeavesAFinishedMigrationAlone(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	setEntry(server, filer.IamConfigDirectory, IamLegacyIdentityFile, []byte(`{"identities":[{"name":"alice"},{"name":"bob"}]}`))
+	var finished atomic.Bool
+	server.beforeCreate = func(dir, name string) error {
+		if name != "bob.json" || !finished.CompareAndSwap(false, true) {
+			return nil
+		}
+		_, err := server.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+			OldDirectory: filer.IamConfigDirectory, OldName: IamLegacyIdentityFile,
+			NewDirectory: filer.IamConfigDirectory, NewName: IamLegacyIdentityOldFile,
+		})
+		assert.NoError(t, err)
+		return status.Error(codes.Internal, "write failed")
+	}
+
+	_, err := store.LoadConfiguration(ctx)
+	require.NoError(t, err)
+	assert.False(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityFile))
+
+	cfg, err := store.LoadConfiguration(ctx)
+	require.NoError(t, err)
+	require.Len(t, cfg.Identities, 1)
+	assert.Equal(t, "alice", cfg.Identities[0].Name)
 }
