@@ -85,6 +85,12 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 		}
 	}
 	if readSize == 0 {
+		// An empty file still has a cookie, which callers compare with theirs.
+		stored, err := v.readNeedleHeaderOf(n.Id, nv.Offset, readSize)
+		if err != nil {
+			return 0, err
+		}
+		n.Cookie = stored.Cookie
 		return 0, nil
 	}
 	if onReadSizeFn != nil {
@@ -198,7 +204,13 @@ func (v *Volume) ReadNeedleHeader(id NeedleId, readDeleted bool) (*needle.Needle
 		}
 		size = -size
 	}
-	offset := nv.Offset.ToActualOffset()
+	return v.readNeedleHeaderOf(id, nv.Offset, size)
+}
+
+// readNeedleHeaderOf reads id's record at the index entry's offset, for a
+// caller holding dataFileAccessLock.
+func (v *Volume) readNeedleHeaderOf(id NeedleId, entryOffset Offset, size Size) (*needle.Needle, error) {
+	offset := entryOffset.ToActualOffset()
 	n, err := v.readNeedleHeaderAt(offset, size)
 	if err == needle.ErrorSizeMismatch && OffsetSize == 4 {
 		n, err = v.readNeedleHeaderAt(offset+int64(MaxPossibleVolumeSize), size)

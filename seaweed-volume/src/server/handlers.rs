@@ -11659,6 +11659,22 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// An empty file's cookie is checked like any other file's.
+    #[tokio::test]
+    async fn test_delete_of_an_empty_file_needs_its_cookie() {
+        const ID: u64 = 0x6e7a_0a02;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, ID, b"");
+
+        let wrong_cookie = format!("/1,{:x}{:08x}", ID, TEST_COOKIE + 1);
+        assert_eq!(
+            send_delete(&state, &wrong_cookie).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(send_delete(&state, &path).await, StatusCode::ACCEPTED);
+    }
+
     /// A range streams a small needle from the data file, unless it has no
     /// URL extension and asks for a resize or crop the stored name may call
     /// for: then the needle is read whole, like Go.

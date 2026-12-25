@@ -847,3 +847,37 @@ func TestUploadIsRefusedWhenItsPathNamesTwoFileIds(t *testing.T) {
 	_, err = vs.store.ReadVolumeNeedle(1, &needle.Needle{Id: 4}, nil, nil)
 	require.NoError(t, err)
 }
+
+// An empty file's cookie is checked like any other file's.
+func TestEmptyFileNeedsItsCookie(t *testing.T) {
+	vid := needle.VolumeId(1)
+	store := newTraversalTestStore(t.TempDir())
+	t.Cleanup(store.Close)
+	require.NoError(t, store.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+	vs := &VolumeServer{store: store, ReadMode: "local", guard: security.NewGuard(nil, "", 0, "", 0, "", "")}
+
+	stored := needle.NewFileId(vid, 1, 0x1234)
+	_, err := store.WriteVolumeNeedle(vid, &needle.Needle{Id: stored.Key, Cookie: stored.Cookie}, true, false)
+	require.NoError(t, err)
+
+	request := func(handle http.HandlerFunc, method string, fid *needle.FileId) int {
+		w := httptest.NewRecorder()
+		handle(w, httptest.NewRequest(method, "/"+fid.String(), nil))
+		return w.Code
+	}
+	batchDelete := func(fid *needle.FileId) int {
+		resp, err := (&VolumeServer{store: store}).BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{FileIds: []string{fid.String()}})
+		require.NoError(t, err)
+		require.Len(t, resp.Results, 1)
+		return int(resp.Results[0].Status)
+	}
+
+	other := needle.NewFileId(vid, 1, 0x1235)
+	require.Equal(t, http.StatusNotFound, request(vs.GetOrHeadHandler, http.MethodGet, other))
+	require.Equal(t, http.StatusNotFound, request(vs.GetOrHeadHandler, http.MethodHead, other))
+	require.Equal(t, http.StatusBadRequest, request(vs.DeleteHandler, http.MethodDelete, other))
+	require.Equal(t, http.StatusBadRequest, batchDelete(other))
+
+	require.Equal(t, http.StatusOK, request(vs.GetOrHeadHandler, http.MethodGet, stored))
+	require.Equal(t, http.StatusAccepted, request(vs.DeleteHandler, http.MethodDelete, stored))
+}
