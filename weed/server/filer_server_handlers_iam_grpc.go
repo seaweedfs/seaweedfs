@@ -188,6 +188,9 @@ func (s *IamGrpcServer) UpdateUser(ctx context.Context, req *iam_pb.UpdateUserRe
 		if err == credential.ErrUserNotFound {
 			return nil, status.Errorf(codes.NotFound, "user %s not found", req.Username)
 		}
+		if errors.Is(err, credential.ErrInvalidName) {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
 		glog.Errorf("Failed to update user %s: %v", req.Username, err)
 		return nil, status.Errorf(codes.Internal, "failed to update user: %v", err)
 	}

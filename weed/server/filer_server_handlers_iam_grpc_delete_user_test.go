@@ -70,6 +70,14 @@ func TestIamGrpc_CreateUserRefusesAnUnusableName(t *testing.T) {
 	require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
 }
 
+func TestIamGrpc_UpdateUserRefusesRenamingToAnUnusableName(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+	_, err := s.UpdateUser(ctx, &iam_pb.UpdateUserRequest{Username: "alice", Identity: &iam_pb.Identity{Name: "bad/name"}})
+	require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+	_, err = store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+}
+
 func TestIamGrpc_DeleteUserLeavesNothingToInherit(t *testing.T) {
 	s, ctx, store := newDeleteUserTestServer(t)
 

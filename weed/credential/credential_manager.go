@@ -198,6 +198,11 @@ func (cm *CredentialManager) GetUser(ctx context.Context, username string) (*iam
 
 // UpdateUser updates an existing user
 func (cm *CredentialManager) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	if identity.GetName() != username {
+		if err := ValidateUserOrGroupName(identity.GetName()); err != nil {
+			return err
+		}
+	}
 	return cm.Store.UpdateUser(ctx, username, identity)
 }
 
@@ -374,6 +379,9 @@ func (cm *CredentialManager) RenameUser(ctx context.Context, oldName, newName st
 	store, ok := cm.Store.(UserRenamer)
 	if !ok {
 		return false, nil
+	}
+	if err := ValidateUserOrGroupName(newName); err != nil {
+		return true, err
 	}
 	return true, store.RenameUser(ctx, oldName, newName)
 }
