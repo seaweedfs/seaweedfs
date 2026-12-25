@@ -262,12 +262,16 @@ func TestMigrationWritesTheEntriesAfterOneItCannotWrite(t *testing.T) {
 	ctx := context.Background()
 	store, server := newPolicyTestStoreWithServer(t)
 	setEntry(server, filer.IamConfigDirectory, IamLegacyIdentityFile, []byte(`{"identities":[{"name":"alice"}],"serviceAccounts":[{"id":"sa-legacy","parentUser":"alice"}],"groups":[{"name":"devs","members":["alice"]}]}`))
+	legacyKey := filerEntryKey(filer.IamConfigDirectory, IamLegacyIdentityFile)
+	server.entries[legacyKey].Attributes = &filer_pb.FuseAttributes{FileMode: 0600, Uid: 1000, Gid: 1000}
 
 	_, err := store.LoadConfiguration(ctx)
 	require.NoError(t, err)
 	assert.NotNil(t, storedIdentity(t, server, "alice"))
 	require.NoError(t, store.UpdateGroup(ctx, &iam_pb.Group{Name: "devs"}))
-	assert.True(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityFile))
+	require.True(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityFile))
+	attrs := server.entries[legacyKey].Attributes
+	assert.Equal(t, []uint32{0600, 1000, 1000}, []uint32{attrs.FileMode, attrs.Uid, attrs.Gid})
 }
 
 // While an entry it cannot write keeps the legacy file, the records it did write must not

@@ -250,21 +250,12 @@ func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyConten
 		if writeErr := filer.ProtoToText(&buf, remaining); writeErr != nil {
 			return errors.Join(err, writeErr)
 		}
-		now := time.Now().Unix()
+		entry := proto.Clone(legacyEntry).(*filer_pb.Entry)
+		filer.SetInlineContent(entry, buf.Bytes(), util.Md5(buf.Bytes()))
 		return errors.Join(err, store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 			return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
 				Directory: filer.IamConfigDirectory,
-				Entry: &filer_pb.Entry{
-					Name:    IamLegacyIdentityFile,
-					Content: buf.Bytes(),
-					Attributes: &filer_pb.FuseAttributes{
-						Mtime:    now,
-						Crtime:   now,
-						FileMode: uint32(0644),
-						FileSize: uint64(buf.Len()),
-						Md5:      util.Md5(buf.Bytes()),
-					},
-				},
+				Entry:     entry,
 				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 					Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: legacyEntry,
 				}}},
