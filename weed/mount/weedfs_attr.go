@@ -163,6 +163,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	defer wfs.lockNode(input.NodeId)()
 	path, fh, entry, status := wfs.maybeReadEntry(ctx, input.NodeId)
 	if status != fuse.OK || entry == nil {
 		return status

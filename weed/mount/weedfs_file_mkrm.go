@@ -49,16 +49,11 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	deferCreate := !wfs.option.SSES3CSIWrite && !wfs.option.EagerFilerCreate && (in.Flags&syscall.O_EXCL == 0 || wfs.option.WritebackCache)
 
 	// An SSE-S3 create holds it through the initial publication or rollback.
-	var dirFullPath util.FullPath
-	if deferCreate || wfs.option.SSES3CSIWrite {
-		var unlock func()
-		if dirFullPath, unlock, code = wfs.lockCreateDir(in.NodeId, name); code != fuse.OK {
-			return code
-		}
-		defer unlock()
-	} else if dirFullPath, code = wfs.inodeToPath.GetPath(in.NodeId); code != fuse.OK {
+	dirFullPath, unlock, code := wfs.lockCreateDir(in.NodeId, name)
+	if code != fuse.OK {
 		return code
 	}
+	defer unlock()
 
 	entryFullPath := dirFullPath.Child(name)
 	var inode uint64
@@ -323,10 +318,11 @@ func (wfs *WFS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out
 		return s
 	}
 
-	dirFullPath, code := wfs.inodeToPath.GetPath(in.NodeId)
+	dirFullPath, unlock, code := wfs.lockCreateDir(in.NodeId, name)
 	if code != fuse.OK {
-		return
+		return code
 	}
+	defer unlock()
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
@@ -353,13 +349,14 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		return fuse.ENOENT
 	}
 
-	dirFullPath, code := wfs.inodeToPath.GetPath(header.NodeId)
+	dirFullPath, unlock, code := wfs.lockCreateDir(header.NodeId, name)
 	if code != fuse.OK {
 		if code == fuse.ENOENT {
 			return fuse.OK
 		}
 		return code
 	}
+	defer unlock()
 	entryFullPath := dirFullPath.Child(name)
 
 	ctx, cancelFunc := ctxFromCancel(cancel)

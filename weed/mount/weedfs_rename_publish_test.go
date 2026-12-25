@@ -142,6 +142,15 @@ func (s *renameRaceFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntry
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
+func (s *renameRaceFiler) DeleteEntry(_ context.Context, r *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	p := util.NewFullPath(r.Directory, r.Name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writes = append(s.writes, renameRaceWrite{op: "delete", path: p, duringRename: s.renaming > 0})
+	delete(s.entries, p)
+	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
 func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
 	s.mu.Lock()
 	s.renaming++
