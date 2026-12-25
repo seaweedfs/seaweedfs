@@ -1050,11 +1050,16 @@ func (wfs *WFS) lockResolved(lock func(paths []util.FullPath) func(), inodes ...
 // lockNode holds a node whose attributes change, and the directories above it,
 // as lockCreateDir does. One without a path here has none to hold.
 func (wfs *WFS) lockNode(inode uint64) (unlock func()) {
-	_, unlock, st := wfs.lockCreateDir(inode, "")
-	if st != fuse.OK {
-		return func() {}
+	for {
+		_, unlock, st := wfs.lockCreateDir(inode, "")
+		if st == fuse.OK {
+			return unlock
+		}
+		if st != fuse.Status(syscall.EAGAIN) {
+			return func() {}
+		}
+		// Renamed again each time it waited: it has a path all the same.
 	}
-	return unlock
 }
 
 func (wfs *WFS) dirRenameTable() *util.LockTable[util.FullPath] {

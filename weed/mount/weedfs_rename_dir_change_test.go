@@ -3,11 +3,13 @@
 package mount
 
 import (
+	"fmt"
 	"syscall"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -156,4 +158,46 @@ func TestRenameOfDirectoryWaitsForChangeInProgressBelow(t *testing.T) {
 	if fake.stored("/checkpoints/run.done/new") == nil || fake.stored("/checkpoints/run") != nil {
 		t.Errorf("the new directory did not move along (writes %+v)", fake.recorded())
 	}
+}
+
+// However often the node was renamed while an attribute change waited, the
+// change holds the name that it has in the end.
+func TestAttributeChangeWaitsForOneRenameAfterAnother(t *testing.T) {
+	wfs, fake, _, _ := newRenameRaceWFS(t)
+	name := func(i int) util.FullPath { return util.FullPath(fmt.Sprint("/checkpoints/run", i)) }
+	rename := func(i int) (unlock func()) {
+		unlock, _ = filer.LockEntryPaths(wfs.dirRenameTable(), "Rename", name(i))
+		return unlock
+	}
+	inode := addRenameRaceDir(wfs, fake, name(0))
+	unlock := rename(0)
+	var unlockNode func()
+	held := make(chan fuse.Status, 1)
+	go func() {
+		unlockNode = wfs.lockNode(inode)
+		held <- fuse.OK
+	}()
+	const renames = 5
+	for i := 1; i <= renames; i++ {
+		if !stillWaiting(held) {
+			t.Fatalf("the change did not wait for rename %d", i)
+		}
+		next := rename(i)
+		wfs.inodeToPath.MovePath(name(i-1), name(i), inode)
+		unlock()
+		unlock = next
+	}
+	unlock()
+	waitStatus(t, "lockNode", held)
+
+	again := make(chan fuse.Status, 1)
+	go func() {
+		rename(renames)()
+		again <- fuse.OK
+	}()
+	if !stillWaiting(again) {
+		t.Error("the change does not hold the name the node has")
+	}
+	unlockNode()
+	waitStatus(t, "Rename", again)
 }
