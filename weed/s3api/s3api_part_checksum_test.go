@@ -3,6 +3,7 @@ package s3api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -60,22 +61,38 @@ func TestCompletedObjectReportsPartChecksums(t *testing.T) {
 	}
 }
 
-// A HEAD without the customer key of an object says nothing about its content.
-func TestHeadWithoutCustomerKeyHasNoChecksum(t *testing.T) {
+// Without the customer key of an object, HEAD and GetObjectAttributes say
+// nothing about its content.
+func TestNoChecksumWithoutTheCustomerKey(t *testing.T) {
+	key := GenerateTestSSECKey(1)
 	s3a, filer, _ := newHeaderTestServer(t, "")
 	filer.entries["/buckets/b/o"] = &filer_pb.Entry{Name: "o", Attributes: &filer_pb.FuseAttributes{FileSize: 11}, Extended: map[string][]byte{
 		s3_constants.AmzServerSideEncryptionCustomerAlgorithm: []byte("AES256"),
-		s3_constants.AmzServerSideEncryptionCustomerKeyMD5:    []byte("bWQ1"),
+		s3_constants.AmzServerSideEncryptionCustomerKeyMD5:    []byte(key.KeyMD5),
 		s3_constants.ExtChecksumAlgorithm:                     []byte(s3_constants.AmzChecksumCRC32C),
 		s3_constants.ExtChecksumValue:                         []byte("yZRlqg=="),
 		s3_constants.SeaweedFSMultipartPartBoundaries:         []byte(`[{"part":1,"start":0,"end":1,"etag":"x","endOffset":11,"checksum":"yZRlqg=="}]`),
 	}}
-	for _, query := range []string{"", "partNumber=1"} {
-		r := objectRequest(http.MethodHead, "o", query, "")
-		r.Header.Set(s3_constants.AmzChecksumMode, "ENABLED")
-		w := httptest.NewRecorder()
-		s3a.HeadObjectHandler(w, r)
-		require.Equal(t, http.StatusBadRequest, w.Code, query)
-		require.Empty(t, w.Header().Get(s3_constants.AmzChecksumCRC32C), query)
+	for _, tc := range []struct {
+		name, method, query, header, value string
+		handler                            http.HandlerFunc
+	}{
+		{"HEAD", http.MethodHead, "", s3_constants.AmzChecksumMode, "ENABLED", s3a.HeadObjectHandler},
+		{"HEAD of a part", http.MethodHead, "partNumber=1", s3_constants.AmzChecksumMode, "ENABLED", s3a.HeadObjectHandler},
+		{"checksum attribute", http.MethodGet, "attributes", s3_constants.AmzObjectAttributes, "Checksum", s3a.GetObjectAttributesHandler},
+		{"parts attribute", http.MethodGet, "attributes", s3_constants.AmzObjectAttributes, "ObjectParts", s3a.GetObjectAttributesHandler},
+	} {
+		for _, withKey := range []bool{false, true} {
+			r := objectRequest(tc.method, "o", tc.query, "")
+			r.Header.Set(tc.header, tc.value)
+			if withKey {
+				SetupTestSSECHeaders(r, key)
+			}
+			w := httptest.NewRecorder()
+			tc.handler(w, r)
+			told := w.Header().Get(s3_constants.AmzChecksumCRC32C) + w.Body.String()
+			require.Equal(t, withKey, strings.Contains(told, "yZRlqg=="), "%s, key %v: %d %s", tc.name, withKey, w.Code, told)
+			require.Equal(t, withKey, w.Code < 300, "%s, key %v: %d", tc.name, withKey, w.Code)
+		}
 	}
 }

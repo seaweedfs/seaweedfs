@@ -3059,24 +3059,9 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	glog.V(3).Infof("HeadObjectHandler: Retrieved entry for %s/%s - %d chunks", bucket, object, len(objectEntryForSSE.Chunks))
 	sseType := s3a.detectPrimarySSEType(objectEntryForSSE)
 	glog.V(2).Infof("HeadObjectHandler: Detected SSE type: %s", sseType)
-	if sseType == s3_constants.SSETypeC {
-		customerKey, err := ParseSSECHeaders(r)
-		if err != nil {
-			s3err.WriteErrorResponse(w, r, MapSSECErrorToS3Error(err))
-			return
-		}
-		if customerKey == nil {
-			s3err.WriteErrorResponse(w, r, s3err.ErrSSECustomerKeyMissing)
-			return
-		}
-		// Validate key MD5
-		if objectEntryForSSE.Extended != nil {
-			storedKeyMD5 := string(objectEntryForSSE.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5])
-			if storedKeyMD5 != "" && customerKey.KeyMD5 != storedKeyMD5 {
-				s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-				return
-			}
-		}
+	if errCode := s3a.checkCustomerKey(r, objectEntryForSSE); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
 	}
 
 	// after the key check: an error response keeps the headers set before it
@@ -3086,6 +3071,26 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	w.WriteHeader(statusCode)
+}
+
+// checkCustomerKey refuses a request about an SSE-C object that does not bring
+// the object's key.
+func (s3a *S3ApiServer) checkCustomerKey(r *http.Request, entry *filer_pb.Entry) s3err.ErrorCode {
+	if s3a.detectPrimarySSEType(entry) != s3_constants.SSETypeC {
+		return s3err.ErrNone
+	}
+	customerKey, err := ParseSSECHeaders(r)
+	if err != nil {
+		return MapSSECErrorToS3Error(err)
+	}
+	if customerKey == nil {
+		return s3err.ErrSSECustomerKeyMissing
+	}
+	storedKeyMD5 := string(entry.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5])
+	if storedKeyMD5 != "" && customerKey.KeyMD5 != storedKeyMD5 {
+		return s3err.ErrAccessDenied
+	}
+	return s3err.ErrNone
 }
 
 // fetchObjectEntry fetches the filer entry for an object

@@ -273,6 +273,11 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 		return
 	}
 
+	if errCode := s3a.checkCustomerKey(r, entry); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	// Build response with only requested attributes
 	resp := &GetObjectAttributesResponse{}
 
