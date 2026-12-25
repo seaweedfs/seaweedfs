@@ -23,7 +23,6 @@ const googlePubSubTimeout = 30 * time.Second
 // platforms, and a forwarder batch is well within one request's limits.
 type googlePubSubDestination struct {
 	target *Target
-	topic  string
 	render func(records ...*schema_pb.RecordValue) ([]byte, error)
 
 	mu     sync.Mutex
@@ -33,12 +32,7 @@ type googlePubSubDestination struct {
 }
 
 func newGooglePubSub(t *Target) *googlePubSubDestination {
-	topic := t.Topic
-	// a full topic name is taken as is, as the client's Publisher does
-	if strings.Count(topic, "/") != 3 {
-		topic = fmt.Sprintf("projects/%s/topics/%s", t.ProjectID, topic)
-	}
-	return &googlePubSubDestination{target: t, topic: topic, render: Render}
+	return &googlePubSubDestination{target: t, render: Render}
 }
 
 func (g *googlePubSubDestination) Send(ctx context.Context, records []*schema_pb.RecordValue) error {
@@ -57,10 +51,20 @@ func (g *googlePubSubDestination) Send(ctx context.Context, records []*schema_pb
 	defer g.sends.Done()
 	ctx, cancel := context.WithTimeout(ctx, googlePubSubTimeout)
 	defer cancel()
-	if _, err := client.TopicAdminClient.Publish(ctx, &pubsubpb.PublishRequest{Topic: g.topic, Messages: messages}); err != nil {
-		return fmt.Errorf("publish to %s: %w", g.topic, err)
+	topic := g.topicName(client)
+	if _, err := client.TopicAdminClient.Publish(ctx, &pubsubpb.PublishRequest{Topic: topic, Messages: messages}); err != nil {
+		return fmt.Errorf("publish to %s: %w", topic, err)
 	}
 	return nil
+}
+
+// topicName is the target's topic as a full name, the way the client's
+// Publisher names it: in the client's resolved project, unless it is one.
+func (g *googlePubSubDestination) topicName(client *pubsub.Client) string {
+	if strings.Count(g.target.Topic, "/") == 3 {
+		return g.target.Topic
+	}
+	return fmt.Sprintf("projects/%s/topics/%s", client.Project(), g.target.Topic)
 }
 
 // open creates the client on first use, so credentials that are not there yet
@@ -96,7 +100,7 @@ func (g *googlePubSubDestination) Close() error {
 		go func() {
 			g.sends.Wait()
 			if err := client.Close(); err != nil {
-				glog.V(1).Infof("close google pub/sub client for %s: %v", g.topic, err)
+				glog.V(1).Infof("close google pub/sub client for %s: %v", g.topicName(client), err)
 			}
 		}()
 	}
