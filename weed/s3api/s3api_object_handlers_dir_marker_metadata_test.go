@@ -793,6 +793,36 @@ func TestDirectoryMarkerTakesTheBucketDefaultEncryption(t *testing.T) {
 	check(s3a, filer, postAuthzBucket, s3a.PostPolicyBucketHandler, newSignedPostRequestWithFile(t, "uploads/dir/", body, nil))
 }
 
+// An empty marker takes the bucket's default encryption too, as an empty
+// object does.
+func TestEmptyDirectoryMarkerTakesTheBucketDefaultEncryption(t *testing.T) {
+	aes256 := &s3_pb.EncryptionConfiguration{SseAlgorithm: "AES256"}
+	check := func(s3a *S3ApiServer, filer *ambiguousPutFiler, bucket string, handler http.HandlerFunc, req *http.Request) {
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		require.Equal(t, 2, rr.Code/100, "%s: %s", req.Method, rr.Body.String())
+		require.Equal(t, "AES256", rr.Header().Get(s3_constants.AmzServerSideEncryption), req.Method)
+
+		filer.mu.Lock()
+		marker := filer.entries["/buckets/"+bucket+"/uploads/dir"]
+		filer.mu.Unlock()
+		require.NotNil(t, marker, req.Method)
+		require.Empty(t, marker.Content, req.Method)
+		require.Equal(t, "AES256", string(marker.Extended[s3_constants.AmzServerSideEncryption]), req.Method)
+		plain, code := s3a.decryptDirectoryContent(req, marker, s3a.detectPrimarySSEType(marker))
+		require.Equal(t, s3err.ErrNone, code, req.Method)
+		require.Empty(t, plain, req.Method)
+	}
+
+	s3a, filer := newMultipartInitiateSSETestServer(t, aes256)
+	put := httptest.NewRequest(http.MethodPut, "/b/uploads/dir/", http.NoBody)
+	check(s3a, filer, "b", s3a.PutObjectHandler, mux.SetURLVars(put, map[string]string{"bucket": "b", "object": "uploads/dir/"}))
+
+	s3a, filer = newPostAclWriterServer(t)
+	s3a.bucketConfigCache.Set(postAuthzBucket, &BucketConfig{Name: postAuthzBucket, Encryption: aes256})
+	check(s3a, filer, postAuthzBucket, s3a.PostPolicyBucketHandler, newSignedPostRequestWithFile(t, "uploads/dir/", []byte{}, nil))
+}
+
 // A GET whose range the marker cannot satisfy answers 416 without the marker's
 // stored headers, which would describe a body the error does not have; an
 // accepted range answers them.

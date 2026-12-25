@@ -644,7 +644,7 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 	markerSize := int64(len(dirContent))
 
 	// SSE applies to marker content too — it is stored in entry.Content
-	if len(dirContent) > 0 && !IsSSECRequest(r) && r.Header.Get(s3_constants.AmzServerSideEncryption) == "" {
+	if !IsSSECRequest(r) && r.Header.Get(s3_constants.AmzServerSideEncryption) == "" {
 		encryptionConfig, encErr := s3a.GetBucketEncryptionConfig(bucket)
 		if encErr != nil && !errors.Is(encErr, ErrNoEncryptionConfig) {
 			glog.Errorf("putDirectoryMarker: read encryption config for bucket %s: %v", bucket, encErr)
