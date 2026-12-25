@@ -638,8 +638,9 @@ func (fs *FilerServer) tusWriteData(ctx context.Context, r *http.Request, sessio
 	if unknownLength {
 		contentLength = remaining
 	}
+	body := &tusBodyReader{Reader: reader}
 	if remaining <= 0 {
-		if unknownLength && hasMore(reader) {
+		if unknownLength && hasMore(body) {
 			return 0, ErrContentTooLarge
 		}
 		return 0, nil
@@ -662,12 +663,12 @@ func (fs *FilerServer) tusWriteData(ctx context.Context, r *http.Request, sessio
 		sniffSize = contentLength
 	}
 	sniffBuf := make([]byte, sniffSize)
-	sniffN, sniffErr := io.ReadFull(reader, sniffBuf)
+	sniffN, sniffErr := io.ReadFull(body, sniffBuf)
 	if sniffErr != nil && sniffErr != io.EOF && sniffErr != io.ErrUnexpectedEOF {
 		return 0, fmt.Errorf("read data for mime detection: %w", sniffErr)
 	}
 	if sniffN == 0 {
-		return 0, nil
+		return 0, body.err
 	}
 	sniffBuf = sniffBuf[:sniffN]
 	mimeType := http.DetectContentType(sniffBuf)
@@ -677,7 +678,7 @@ func (fs *FilerServer) tusWriteData(ctx context.Context, r *http.Request, sessio
 	if int64(sniffN) >= contentLength {
 		dataReader = bytes.NewReader(sniffBuf)
 	} else {
-		dataReader = io.MultiReader(bytes.NewReader(sniffBuf), io.LimitReader(reader, contentLength-int64(sniffN)))
+		dataReader = io.MultiReader(bytes.NewReader(sniffBuf), io.LimitReader(body, contentLength-int64(sniffN)))
 	}
 
 	// Upload in streaming chunks to avoid buffering entire content in memory
@@ -703,7 +704,7 @@ func (fs *FilerServer) tusWriteData(ctx context.Context, r *http.Request, sessio
 			break
 		}
 		// before the upload is full: a body that goes on is not what was declared
-		if unknownLength && totalWritten+int64(n) == remaining && hasMore(reader) {
+		if unknownLength && totalWritten+int64(n) == remaining && hasMore(body) {
 			uploadErr = ErrContentTooLarge
 			break
 		}
@@ -740,10 +741,28 @@ func (fs *FilerServer) tusWriteData(ctx context.Context, r *http.Request, sessio
 		currentOffset += chunk.Size
 		stats.FilerHandlerCounter.WithLabelValues("tusUploadChunk").Inc()
 	}
+	if uploadErr == nil && totalWritten < contentLength {
+		uploadErr = body.err
+	}
 
 	// Sub-chunks already recorded stay: the session offset a resuming client
 	// reads back covers them, and the completed entry is assembled from them.
 	return totalWritten, uploadErr
+}
+
+// tusBodyReader keeps the error that cut a request body off, since io.ReadFull
+// reports a body that merely ends early the same way.
+type tusBodyReader struct {
+	io.Reader
+	err error
+}
+
+func (b *tusBodyReader) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		b.err = err
+	}
+	return n, err
 }
 
 // hasMore reports whether reader is not at its end, and takes a byte of it.
