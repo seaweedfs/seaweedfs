@@ -5375,24 +5375,29 @@ pub async fn delete_handler(
         Err(response) => return response,
     };
     // Deleting the chunks takes a while: a replica published meanwhile gets
-    // the delete too, and one the JWT may not reach fails it after the rest.
+    // the delete too. When the replicas cannot be looked up again, or the JWT
+    // may not reach them, the delete fails after the rest, so a retry asks them.
     let mut unreached = None;
     let replicas = match replicas {
-        Some(found) if delete_size_override.is_some() => {
-            Some(match replica_locations(&state, vid.0, true).await {
-                Ok(locations) => {
-                    unreached = delete_authorization_refusal(&state, &replica_headers, &locations);
-                    match unreached {
-                        None => AdmittedReplicas {
-                            locations,
-                            probes: Vec::new(),
-                        },
-                        Some(_) => found,
+        Some(found) if delete_size_override.is_some() => Some(
+            match replica_locations(&state, vid.0, true)
+                .await
+                .and_then(|locations| {
+                    match delete_authorization_refusal(&state, &replica_headers, &locations) {
+                        Some(e) => Err(e),
+                        None => Ok(locations),
                     }
+                }) {
+                Ok(locations) => AdmittedReplicas {
+                    locations,
+                    probes: Vec::new(),
+                },
+                Err(e) => {
+                    unreached = Some(e);
+                    found
                 }
-                Err(_) => found,
-            })
-        }
+            },
+        ),
         replicas => replicas,
     };
 
@@ -13865,8 +13870,9 @@ pub(crate) mod tests {
     }
 
     /// A replica published while a manifest's chunks are deleted gets the
-    /// delete too. One the delete's JWT may not reach without HTTPS fails the
-    /// delete once the copies found first have it.
+    /// delete too. When the replicas cannot be looked up again, or the
+    /// delete's JWT may not reach the new one without HTTPS, the delete fails
+    /// once the copies found first have it.
     #[tokio::test]
     async fn http_delete_asks_a_replica_published_during_the_chunk_deletes() {
         use crate::storage::super_block::ReplicaPlacement;
@@ -13889,7 +13895,21 @@ pub(crate) mod tests {
             };
             volume.read_needle(&mut n).is_ok()
         };
-        for jwt in [None, Some("token")] {
+        // 0 is this server; a second lookup of None fails
+        let cases: [(Option<&str>, &[usize], Option<&[usize]>, [bool; 2], &str); 3] = [
+            (None, &[0, 1], Some(&[0, 1, 2]), [false, false], ""),
+            // degraded to this copy, so at first there is no one to send the
+            // JWT to
+            (
+                Some("token"),
+                &[0],
+                Some(&[0, 2]),
+                [true, true],
+                "without HTTPS",
+            ),
+            (None, &[0, 1], None, [false, true], "lookup volume failed"),
+        ];
+        for (jwt, before, after, peers_hold, err) in cases {
             let tmp = tempfile::TempDir::new().unwrap();
             let mut state = volume_test_state(&tmp);
             Arc::get_mut(&mut state).unwrap().self_url = "127.0.0.1:8080".to_string();
@@ -13903,38 +13923,36 @@ pub(crate) mod tests {
                 .1
                 .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
                 .unwrap();
+            let mut urls = vec!["127.0.0.1:8080".to_string()];
             let mut peers = Vec::new();
             for _ in 0..2 {
                 let peer_tmp = tempfile::TempDir::new().unwrap();
                 let peer = volume_test_state(&peer_tmp);
                 put_manifest(&peer, id, manifest);
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap().to_string();
+                urls.push(listener.local_addr().unwrap().to_string());
                 let app = super::super::volume_server::build_admin_router(peer.clone());
                 tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-                peers.push((peer_tmp, peer, addr));
+                peers.push((peer_tmp, peer));
             }
-            let mut before = vec!["127.0.0.1:8080".to_string(), peers[0].2.clone()];
-            let mut after = vec![before[0].clone(), peers[0].2.clone(), peers[1].2.clone()];
-            if jwt.is_some() {
-                // degraded to this copy, so at first there is no one to send
-                // the JWT to
-                before.truncate(1);
-                after.remove(1);
-            }
-            let lookups = std::sync::atomic::AtomicUsize::new(0);
-            *state.current_master_url.write().await = spawn_lookup_master(move |vid| {
-                let urls = match lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                    0 => &before,
-                    _ => &after,
-                };
-                let locations = urls
+            let pick = move |indexes: &[usize]| -> Vec<master_pb::Location> {
+                indexes
                     .iter()
-                    .map(|url| master_pb::Location {
-                        url: url.clone(),
+                    .map(|&i| master_pb::Location {
+                        url: urls[i].clone(),
                         ..Default::default()
                     })
-                    .collect();
+                    .collect()
+            };
+            let (before, after) = (pick(before), after.map(&pick));
+            let lookups = std::sync::atomic::AtomicUsize::new(0);
+            *state.current_master_url.write().await = spawn_lookup_master(move |vid| {
+                let locations = match lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => before.clone(),
+                    _ => after
+                        .clone()
+                        .ok_or_else(|| tonic::Status::unavailable("no leader"))?,
+                };
                 let mut answer = lookup_answer(vid, locations, "");
                 answer.volume_id_locations[0].min_writable_copies = 1;
                 Ok(answer)
@@ -13954,15 +13972,15 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let body = String::from_utf8_lossy(&body);
-            assert!(!holds(&state), "{body}");
-            if jwt.is_none() {
+            if err.is_empty() {
                 assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-                assert!(!holds(&peers[0].1) && !holds(&peers[1].1));
             } else {
                 assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-                assert!(body.contains("without HTTPS"), "{body}");
-                assert!(holds(&peers[1].1));
+                assert!(body.contains(err), "{body}");
             }
+            assert!(!holds(&state), "{body}");
+            let held: Vec<_> = peers.iter().map(|(_, peer)| holds(peer)).collect();
+            assert_eq!(held, peers_hold);
         }
     }
 
