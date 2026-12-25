@@ -3333,10 +3333,7 @@ func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action
 		extended, known = iam.objectEntryForPolicy(r, bucket, object)
 	}
 	if !known {
-		if !evaluated {
-			err = errors.New("the tags of the object could not be read")
-		}
-		return r, false, evaluated, err
+		return r, false, evaluated, nil
 	}
 	if extended == nil {
 		extended = map[string][]byte{}

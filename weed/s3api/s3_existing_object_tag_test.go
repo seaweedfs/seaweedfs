@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -814,18 +815,18 @@ func TestAllowBesidesExistingObjectTagAllowSkipsEntryLookup(t *testing.T) {
 		lookups++
 		return nil, false
 	}
-	evaluate := func(key string) (bool, error) {
-		_, allowed, _, err := iam.evaluateBucketPolicy(bucket, "/"+key, string(s3_constants.ACTION_READ), "*", httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil), nil)
-		return allowed, err
+	evaluate := func(key string) (allowed, evaluated bool) {
+		_, allowed, evaluated, err := iam.evaluateBucketPolicy(bucket, "/"+key, string(s3_constants.ACTION_READ), "*", httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil), nil)
+		require.NoError(t, err)
+		return allowed, evaluated
 	}
-	allowed, err := evaluate("open/a.txt")
-	require.NoError(t, err)
+	allowed, _ := evaluate("open/a.txt")
 	assert.True(t, allowed)
 	assert.Zero(t, lookups)
 
-	allowed, err = evaluate("other/a.txt")
-	assert.False(t, allowed)
-	assert.Error(t, err, "without the tags the policy has no answer")
+	_, evaluated := evaluate("other/a.txt")
+	assert.False(t, evaluated, "without the tags the policy leaves it to the identity")
+	assert.Equal(t, 1, lookups)
 }
 
 // The object can change between the check at the door and the read. If the
@@ -870,6 +871,19 @@ func TestRecheckAfterExistingObjectTagAllow(t *testing.T) {
 			assert.Equal(t, changed, recheck(tagged("secret")), name)
 			assert.Equal(t, changed, recheck(nil), "%s, no tags", name)
 		}
+	}
+
+	// What the identity may do by itself can depend on the tags too.
+	s3a.iam.iamIntegration = &MockIAMIntegration{authorizeFunc: func(_ context.Context, _ *IAMIdentity, _ Action, _, _ string, r *http.Request) s3err.ErrorCode {
+		if slices.Equal(policy_engine.RequestConditionValues(r)["s3:ExistingObjectTag/class"], []string{"internal"}) {
+			return s3err.ErrNone
+		}
+		return s3err.ErrAccessDenied
+	}}
+	r := httptest.NewRequest(http.MethodGet, "/"+bucket+"/a.txt", nil)
+	r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), &Identity{Name: "reader", Account: &AccountAdmin, PrincipalArn: "arn:aws:iam::123456789012:user/reader"}))
+	for class, code := range map[string]s3err.ErrorCode{"internal": s3err.ErrNone, "secret": s3err.ErrAccessDenied} {
+		assert.Equal(t, code, s3a.recheckPolicyWithObjectEntry(r, bucket, "a.txt", s3_constants.ACTION_READ, tagged(class), "test"), class)
 	}
 }
 

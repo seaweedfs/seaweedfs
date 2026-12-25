@@ -783,6 +783,7 @@ func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, ob
 		s3a.policyEngine != nil && s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectAllow) {
 		// An Allow on the tags may have let the request in, and the object
 		// changed since. What is left is what the identity itself may do.
+		r = r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), objectEntry))
 		return s3a.iam.VerifyActionPermission(r, identity, routeAction(action), bucket, object)
 	}
 	return errCode
