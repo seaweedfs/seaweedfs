@@ -221,3 +221,43 @@ func TestResync_UnparsablePolicyStopsGranting(t *testing.T) {
 
 	require.False(t, allows(), "an unparsable policy must not keep granting its old permissions")
 }
+
+// A replacement the IAM Manager's engine refuses removes the old entry and
+// leaves the rest of the sync running.
+func TestResync_UnloadablePolicyStopsGranting(t *testing.T) {
+	mgr := newTestIAMManager(t)
+	iam := &IdentityAccessManagement{}
+	iam.SetIAMIntegration(NewS3IAMIntegration(mgr, ""))
+
+	allowDoc := func(bucket string) string {
+		doc, _ := json.Marshal(map[string]interface{}{
+			"Version": "2012-10-17",
+			"Statement": []map[string]interface{}{
+				{"Effect": "Allow", "Action": "s3:*", "Resource": "arn:aws:s3:::" + bucket + "/*"},
+			},
+		})
+		return string(doc)
+	}
+	allows := func(name string) bool {
+		allowed, err := mgr.IsActionAllowed(context.Background(), &integration.ActionRequest{
+			Principal:   "arn:aws:iam::111122223333:user/test",
+			Action:      "s3:PutObject",
+			Resource:    "arn:aws:s3:::" + name + "/file.txt",
+			PolicyNames: []string{name},
+		})
+		require.NoError(t, err)
+		return allowed
+	}
+
+	require.NoError(t, iam.PutPolicy("good", allowDoc("good")))
+	require.True(t, allows("good"))
+
+	iam.m.Lock()
+	iam.policies["good"] = &iam_pb.Policy{Name: "good", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","NotResource":"arn:aws:s3:::other/*"}]}`}
+	iam.policies["other"] = &iam_pb.Policy{Name: "other", Content: allowDoc("other")}
+	iam.m.Unlock()
+	iam.resyncIAMManagerPolicies()
+
+	require.False(t, allows("good"), "a policy the engine refuses must not keep granting its old permissions")
+	require.True(t, allows("other"), "a policy the engine refuses must not block the rest of the sync")
+}
