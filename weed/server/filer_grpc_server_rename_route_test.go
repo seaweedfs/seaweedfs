@@ -376,13 +376,14 @@ func TestForwardedWriteWaitsForOwnerEvents(t *testing.T) {
 				t.Fatalf("the owner did not apply the %s: %v", tc.name, err)
 			}
 
-			ma.ReportPeerWatermarksForTesting(c.addrB, c.fsB.filer.LocalMetaLogBuffer.LastTsNs.Load(), 0)
+			// a transaction answers with a fence above its last event
+			ma.ReportPeerWatermarksForTesting(c.addrB, c.fsB.filer.LogFenceTsNs(), 0)
 			select {
 			case err := <-done:
 				if err != nil {
 					t.Fatalf("write via A: %v", err)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(ownerEventsCatchUpCap / 2):
 				t.Fatal("still waiting after A replayed the owner's events")
 			}
 		})
