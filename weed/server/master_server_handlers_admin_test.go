@@ -102,6 +102,13 @@ func TestCollectionInfoHandlerCountsVolumes(t *testing.T) {
 	var info struct{ VolumeCount int }
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &info))
 	assert.Equal(t, 3, info.VolumeCount)
+
+	w = httptest.NewRecorder()
+	ms.collectionInfoHandler(w, httptest.NewRequest(http.MethodGet, "/collection/info?collection=photos&detail=true", nil))
+	var layouts []struct{ VolumeCount int }
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &layouts))
+	require.Len(t, layouts, 1)
+	assert.Equal(t, 3, layouts[0].VolumeCount)
 }
 
 func addCollectionVolume(t *testing.T, ms *MasterServer, id needle.VolumeId, collection string) {

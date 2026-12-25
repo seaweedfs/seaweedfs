@@ -253,6 +253,7 @@ func (ms *MasterServer) collectionInfoHandler(w http.ResponseWriter, r *http.Req
 			m["TotalSize"] = volumeLayoutStats.TotalSize
 			m["FileCount"] = volumeLayoutStats.FileCount
 			m["UsedSize"] = volumeLayoutStats.UsedSize
+			m["VolumeCount"] = volumeLayoutStats.VolumeCount
 			all_stats[i] = m
 		}
 		//write it
