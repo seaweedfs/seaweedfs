@@ -7768,11 +7768,12 @@ impl Volume {
     /// from being synced.
     pub fn sync_to_disk(&self) -> io::Result<()> {
         let io = self.io.read().unwrap();
-        let mut result = if io.nm.is_none() || io.dat_file.is_none() {
-            Err(io::Error::other(format!("volume {} is closed", self.id)))
-        } else {
-            Ok(())
-        };
+        let mut result =
+            if io.nm.is_none() || (io.dat_file.is_none() && io.remote_dat_file.is_none()) {
+                Err(io::Error::other(format!("volume {} is closed", self.id)))
+            } else {
+                Ok(())
+            };
         if let Some(ref nm) = io.nm
             && let Err(e) = nm.sync()
         {
