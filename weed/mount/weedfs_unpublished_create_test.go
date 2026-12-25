@@ -625,6 +625,42 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 	}
 }
 
+// A late rename brought an open file to the name of one made since, which is
+// closed and forgotten; the kernel then looks the name up afresh and renames
+// it here. The handle, on the vacated name only by its note, goes along, and
+// a peer's rename from there takes it further.
+func TestLocalRenameOfAFileALateRenameLeftNoted(t *testing.T) {
+	for _, forgotten := range []bool{true, false} {
+		t.Run(fmt.Sprintf("later file forgotten %v", forgotten), func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+			source := wfs.inodeToPath.Lookup("/dir/other", 1, false, false, 77, true)
+			moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: attributes}, 0, 0)
+			fh, later := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+			applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1500, EventNotification: &filer_pb.EventNotification{
+				OldEntry: &filer_pb.Entry{Name: "other", Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: "file", Attributes: attributes}, NewParentPath: "/dir"}})
+			renamed := fh.GetEntry().GetEntry()
+			if forgotten {
+				wfs.fhMap.RemoveFileHandle(fh.fh, later)
+				wfs.inodeToPath.Forget(later, 1, nil, nil)
+				wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 77, true)
+				renamed = &filer_pb.Entry{Name: "file", Attributes: attributes}
+			}
+			wfs.moveRenamedLocally("/dir/file", "/dir/file.here", &filer_pb.EventNotification{NewEntry: renamed}, 0, "", nil, 1550)
+			applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1600, EventNotification: &filer_pb.EventNotification{
+				OldEntry: &filer_pb.Entry{Name: "file.here", Attributes: renamed.Attributes}, NewEntry: &filer_pb.Entry{Name: "file.final", Attributes: renamed.Attributes}, NewParentPath: "/dir"}})
+
+			want := util.FullPath("/dir/file.final")
+			if !forgotten {
+				want = "/dir/file"
+			}
+			if path := moved.FullPath(); path != want || moved.isDeleted {
+				t.Errorf("the late renamed file publishes at %q, deleted %v; want %q", path, moved.isDeleted, want)
+			}
+		})
+	}
+}
+
 // Another mount renames a file over the name a late rename brought a file open
 // here to, while a file made here since has the name. The open file is
 // destroyed as by a rename over its inode: its handle must not publish there.

@@ -214,7 +214,7 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	// the directory is being built, would otherwise find the handle still at
 	// the old name and mark it deleted.
 	if sourceInode != 0 {
-		wfs.moveRenamedLocally(oldPath, newPath, nil, sourceInode, newPath, newPathLock, moved.GetCommitTsNs())
+		wfs.moveRenamedLocally(oldPath, newPath, &filer_pb.EventNotification{NewEntry: moved}, sourceInode, newPath, newPathLock, moved.GetCommitTsNs())
 		wfs.catchUpMovedHandle(newPath, sourceInode, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	} else if wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode()) {
 		wfs.catchUpMovedHandle(newPath, 0, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
@@ -1154,5 +1154,21 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 	if targetInode != 0 {
 		// invalidate attr and data
 		// wfs.fuseServer.InodeNotify(targetInode, 0, -1)
+	}
+	// A file a late rename left reachable only by its note is not the one the
+	// name leads to here, so MovePath left its handle on the vacated name.
+	if noted := wfs.fhMap.FindRenamedTo(oldPath); noted != nil && noted.inode != sourceInode {
+		renamed := meta_cache.EntryInvalidation{Path: oldPath, RenamedTo: newPath, TsNs: tsNs, HardLinkId: event.GetNewEntry().GetHardLinkId()}
+		if attributes := event.GetNewEntry().GetAttributes(); attributes != nil {
+			renamed.Inode, renamed.Crtime = attributes.Inode, attributes.Crtime
+		}
+		lock := wfs.fhLockTable.AcquireLock("renameNoted", noted.fh, util.ExclusiveLock)
+		noted.entryLock.Lock()
+		if wfs.followedOnlyTo(noted, oldPath, tsNs) && noted.holdsFileOf(renamed) {
+			wfs.followRename(noted, newPath, tsNs)
+			wfs.noteRenamedTo(noted, newPath, tsNs)
+		}
+		noted.entryLock.Unlock()
+		wfs.fhLockTable.ReleaseLock(noted.fh, lock)
 	}
 }
