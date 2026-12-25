@@ -11,6 +11,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func putEntry(t *testing.T, server *policyTestFilerServer, dir, name string, content []byte) {
@@ -252,4 +254,75 @@ func TestMigrationKeepsChangesMadeAfterTheLoad(t *testing.T) {
 		assert.False(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityFile))
 		assert.True(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityOldFile))
 	})
+}
+
+// An entry the migration cannot write must not leave the groups after it only in
+// the legacy file, where a group update cannot find them.
+func TestMigrationWritesTheEntriesAfterOneItCannotWrite(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	setEntry(server, filer.IamConfigDirectory, IamLegacyIdentityFile, []byte(`{"identities":[{"name":"alice"}],"serviceAccounts":[{"id":"sa-legacy","parentUser":"alice"}],"groups":[{"name":"devs","members":["alice"]}]}`))
+	legacyKey := filerEntryKey(filer.IamConfigDirectory, IamLegacyIdentityFile)
+	server.entries[legacyKey].Attributes = &filer_pb.FuseAttributes{FileMode: 0600, Uid: 1000, Gid: 1000}
+
+	_, err := store.LoadConfiguration(ctx)
+	require.NoError(t, err)
+	assert.NotNil(t, storedIdentity(t, server, "alice"))
+	require.NoError(t, store.UpdateGroup(ctx, &iam_pb.Group{Name: "devs"}))
+	require.True(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityFile))
+	attrs := server.entries[legacyKey].Attributes
+	assert.Equal(t, []uint32{0600, 1000, 1000}, []uint32{attrs.FileMode, attrs.Uid, attrs.Gid})
+}
+
+// While an entry it cannot write keeps the legacy file, the records it did write must not
+// come back from that file once they are deleted.
+func TestPartialMigrationKeepsDeletedRecordsDeleted(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	setEntry(server, filer.IamConfigDirectory, IamLegacyIdentityFile, []byte(`{"identities":[{"name":"alice"},{"name":"bob"}],"serviceAccounts":[{"id":"sa-legacy","parentUser":"alice"}],"groups":[{"name":"devs","members":["alice"]}]}`))
+
+	_, err := store.LoadConfiguration(ctx)
+	require.NoError(t, err)
+	require.NoError(t, store.DeleteGroup(ctx, "devs"))
+	require.NoError(t, store.DeleteUser(ctx, "bob"))
+
+	cfg, err := store.LoadConfiguration(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Groups)
+	require.Len(t, cfg.Identities, 1)
+	assert.Equal(t, "alice", cfg.Identities[0].Name)
+	require.Len(t, cfg.ServiceAccounts, 1)
+	assert.Equal(t, "sa-legacy", cfg.ServiceAccounts[0].Id)
+	assert.False(t, storedFile(server, filer.IamConfigDirectory+"/"+IamGroupsDirectory, "devs.json"))
+	assert.Nil(t, storedIdentity(t, server, "bob"))
+	assert.True(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityFile))
+}
+
+// A loader whose migration stopped partway must not bring the legacy file back after
+// another loader finished the migration and the record was deleted since.
+func TestPartialMigrationLeavesAFinishedMigrationAlone(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	setEntry(server, filer.IamConfigDirectory, IamLegacyIdentityFile, []byte(`{"identities":[{"name":"alice"},{"name":"bob"}]}`))
+	var finished atomic.Bool
+	server.beforeCreate = func(dir, name string) error {
+		if name != "bob.json" || !finished.CompareAndSwap(false, true) {
+			return nil
+		}
+		_, err := server.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+			OldDirectory: filer.IamConfigDirectory, OldName: IamLegacyIdentityFile,
+			NewDirectory: filer.IamConfigDirectory, NewName: IamLegacyIdentityOldFile,
+		})
+		assert.NoError(t, err)
+		return status.Error(codes.Internal, "write failed")
+	}
+
+	_, err := store.LoadConfiguration(ctx)
+	require.NoError(t, err)
+	assert.False(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityFile))
+
+	cfg, err := store.LoadConfiguration(ctx)
+	require.NoError(t, err)
+	require.Len(t, cfg.Identities, 1)
+	assert.Equal(t, "alice", cfg.Identities[0].Name)
 }
