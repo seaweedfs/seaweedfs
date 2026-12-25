@@ -228,7 +228,7 @@ func (store *AbstractSqlStore) listBucketNames(ctx context.Context, tx *sql.Tx, 
 		}
 		var rows []row
 		if err := func() error {
-			sqlText, args := store.GetSqlListExclusive(DEFAULT_TABLE, bucketsRoot, startFrom, "%", page)
+			sqlText, args := store.GetSqlListExclusive(DEFAULT_TABLE, bucketsRoot, startFrom, "", page)
 			res, err := tx.QueryContext(ctx, sqlText, args...)
 			if err != nil {
 				return fmt.Errorf("list %s: %v", bucketsRoot, err)

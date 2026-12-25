@@ -40,7 +40,7 @@ func (store *AbstractSqlStore) ListRecursivePrefixedEntries(ctx context.Context,
 	}
 
 	from := strings.TrimSuffix(string(shortPath), "/") + "/" + prefix
-	to, _ := prefixEnd(from)
+	to, _ := PrefixEnd(from)
 	after := string(startPath)
 	if base != "" {
 		switch {
