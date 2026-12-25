@@ -240,6 +240,10 @@ func TestForeignTableIsRefusedWithoutDDL(t *testing.T) {
 	if err := uses(txCtx, "held"); err != nil {
 		t.Errorf("in the transaction: %v", err)
 	}
+	mock.ExpectQuery("SELECT meta FROM policies").WillReturnError(errors.New("no such column: meta"))
+	if _, err := store.ListDirectoryEntries(txCtx, "/buckets/policies", "", true, 10, nil); !errors.Is(err, errForeignTable) {
+		t.Errorf("listing in the transaction: %v, want %v", err, errForeignTable)
+	}
 	mock.ExpectRollback()
 	mock.ExpectQuery("SELECT meta FROM waiting").WillReturnRows(entries())
 	store.RollbackTransaction(txCtx)

@@ -510,8 +510,10 @@ func (store *AbstractSqlStore) DeleteFolderChildren(ctx context.Context, fullpat
 	var doDeleteFolderChildren func() error
 	doDeleteFolderChildren = func() error {
 		db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, true)
-		if errors.Is(err, errForeignTable) {
-			return nil // it never held anything of the bucket
+		// It never held anything of the bucket. A transaction has ended with
+		// the failed check, so there the caller has to know.
+		if errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
+			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("findDB %s : %w", fullpath, err)
@@ -562,11 +564,11 @@ func LikePattern(prefix string) string {
 func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 
 	db, bucket, shortPath, err := store.getTxOrDB(ctx, dirPath, true)
-	if errors.Is(err, errForeignTable) {
-		return lastFileName, nil // it never held anything of the bucket
+	if errors.Is(err, errForeignTable) && ctx.Value("tx") == nil {
+		return lastFileName, nil // as in DeleteFolderChildren
 	}
 	if err != nil {
-		return lastFileName, fmt.Errorf("findDB %s : %v", dirPath, err)
+		return lastFileName, fmt.Errorf("findDB %s : %w", dirPath, err)
 	}
 	if gen, ok := store.SqlGenerator.(PathListSqlGenerator); ok {
 		return store.listDirectoryByPath(ctx, gen, db, bucket, dirPath, shortPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
@@ -680,10 +682,17 @@ func (store *AbstractSqlStore) CreateTable(ctx context.Context, bucket string) e
 	if sql == "" {
 		return nil
 	}
-	if _, err := store.DB.ExecContext(ctx, sql); err != nil {
+	// One connection for both: for a second one the caller, who holds the lock,
+	// might wait for a transaction that waits for the lock.
+	conn, err := store.DB.Conn(ctx)
+	if err != nil {
 		return err
 	}
-	return store.checkTable(ctx, store.DB, bucket)
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, sql); err != nil {
+		return err
+	}
+	return store.checkTable(ctx, conn, bucket)
 }
 
 func (store *AbstractSqlStore) deleteTable(ctx context.Context, bucket string) error {
