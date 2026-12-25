@@ -1047,6 +1047,25 @@ fn without_query_jwt(query: &str) -> String {
         .join("&")
 }
 
+/// Go's url.Values.Get: the first `name` field, decoded. Go's ParseQuery skips
+/// a field holding a ';' or a bad % escape.
+fn first_query_value(query: &str, name: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter(|field| {
+            !field.contains(';')
+                && field.split('%').skip(1).all(|escape| {
+                    escape
+                        .as_bytes()
+                        .get(..2)
+                        .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                })
+        })
+        .filter_map(|field| serde_urlencoded::from_str::<Vec<(String, String)>>(field).ok())
+        .flatten()
+        .find_map(|(key, value)| (key == name).then_some(value))
+}
+
 /// The headers and query of a delete forward, as Go's `ReplicatedDelete` sends
 /// them: the JWT the delete was authorized with is the bearer, also when the
 /// client sent it in the query or the `AT` cookie, and replaces the query's.
@@ -6436,17 +6455,13 @@ fn json_result_with_query<T: Serialize>(status: StatusCode, body: &T, query: &st
 /// Extract JWT token from query param, Authorization header, or Cookie.
 /// Query param takes precedence over header, header over cookie.
 fn extract_jwt(headers: &HeaderMap, uri: &axum::http::Uri) -> Option<String> {
-    // 1. Check ?jwt= query parameter, its value decoded as Go's Query().Get does
-    if let Some(query) = uri.query() {
-        for pair in query.split('&') {
-            if pair.starts_with("jwt=")
-                && let Ok(fields) = serde_urlencoded::from_str::<Vec<(String, String)>>(pair)
-                && let Some((_, value)) = fields.into_iter().next()
-                && !value.is_empty()
-            {
-                return Some(value);
-            }
-        }
+    // 1. Go's r.URL.Query().Get("jwt"); an empty value falls through
+    if let Some(value) = uri
+        .query()
+        .and_then(|query| first_query_value(query, "jwt"))
+        .filter(|value| !value.is_empty())
+    {
+        return Some(value);
     }
 
     // 2. Check Authorization: Bearer <token> (case-insensitive prefix)
@@ -7420,6 +7435,22 @@ pub(crate) mod tests {
         );
         let uri: axum::http::Uri = "/test?jwt=query_token".parse().unwrap();
         assert_eq!(extract_jwt(&headers, &uri), Some("query_token".to_string()));
+        // a redirect keeps the client's query, and Go's holder decodes names
+        // and takes the first jwt value
+        for (query, want) in [
+            ("%6Awt=stale", "stale"),
+            ("jwt=first&jwt=second", "first"),
+            ("jwt=&jwt=second", "header_token"),
+            ("%6Awt=bad;field&jwt=second", "second"),
+            ("jwt=bad%zz&jwt=second", "second"),
+        ] {
+            let uri: axum::http::Uri = format!("/test?{query}").parse().unwrap();
+            assert_eq!(
+                extract_jwt(&headers, &uri).as_deref(),
+                Some(want),
+                "{query}"
+            );
+        }
     }
 
     #[test]
@@ -13643,8 +13674,10 @@ pub(crate) mod tests {
         let id = 0x6e7a_0c05u64;
         let fid = format!("1,{id:x}{TEST_COOKIE:08x}");
         let token = gen_jwt(&key, 60, &fid).unwrap();
-        let query =
-            "%6Awt=expired&tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&%74ype=client&type=old";
+        // Go reads the encoded query jwt before the stale bearer.
+        let query = format!(
+            "%6Awt={token}&tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&%74ype=client&type=old"
+        );
         // Forwards carry their JWT as the bearer, so they drop the query token.
         let expected_query = "tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&type=replicate";
         let payload = b"authenticated replica bytes";
@@ -13655,7 +13688,7 @@ pub(crate) mod tests {
                     Request::builder()
                         .method(method.clone())
                         .uri(format!("/{fid}?{query}"))
-                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(header::AUTHORIZATION, "Bearer stale")
                         .body(Body::from(if method == Method::POST {
                             payload.as_slice()
                         } else {
