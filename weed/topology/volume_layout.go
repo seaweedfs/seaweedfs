@@ -113,6 +113,8 @@ type VolumeLayoutStats struct {
 	// regular volume, the data shards of an EC volume.
 	LogicalUsedSize uint64
 	FileCount       uint64
+	// VolumeCount counts regular volumes, each once however many copies.
+	VolumeCount uint64
 }
 
 func NewVolumeLayout(rp *super_block.ReplicaPlacement, ttl *needle.TTL, diskType types.DiskType, volumeSizeLimit uint64, replicationAsMin bool) *VolumeLayout {
@@ -1618,7 +1620,7 @@ func (vl *VolumeLayout) Stats() *VolumeLayoutStats {
 	vl.accessLock.RLock()
 	defer vl.accessLock.RUnlock()
 
-	ret := &VolumeLayoutStats{}
+	ret := &VolumeLayoutStats{VolumeCount: uint64(len(vl.vid2location))}
 
 	freshThreshold := time.Now().Unix() - 60
 
