@@ -29,18 +29,18 @@ func TestUpdateObjectStoreUserKeepsTheRest(t *testing.T) {
 		Account:           &iam_pb.Account{Id: "1", DisplayName: "alice", EmailAddress: "a@example.com"},
 	}
 	for name, tt := range map[string]struct {
-		edit   func(s *AdminServer) error
+		edit   func(t *testing.T, s *AdminServer) error
 		change func(want *iam_pb.Identity)
 	}{
 		"email": {
-			func(s *AdminServer) error {
+			func(t *testing.T, s *AdminServer) error {
 				_, err := s.UpdateObjectStoreUser("alice", UpdateUserRequest{Email: "b@example.com"})
 				return err
 			},
 			func(want *iam_pb.Identity) { want.Account.EmailAddress = "b@example.com" },
 		},
 		"actions and policies": {
-			func(s *AdminServer) error {
+			func(t *testing.T, s *AdminServer) error {
 				user, err := s.UpdateObjectStoreUser("alice", UpdateUserRequest{Actions: []string{"List"}, PolicyNames: []string{"p2"}})
 				if err == nil {
 					require.Equal(t, "a@example.com", user.Email, "the answer has what is stored")
@@ -50,7 +50,7 @@ func TestUpdateObjectStoreUserKeepsTheRest(t *testing.T) {
 			func(want *iam_pb.Identity) { want.Actions, want.PolicyNames = []string{"List"}, []string{"p2"} },
 		},
 		"permissions page": {
-			func(s *AdminServer) error { return s.UpdateUserPolicies("alice", []string{"Write"}) },
+			func(t *testing.T, s *AdminServer) error { return s.UpdateUserPolicies("alice", []string{"Write"}) },
 			func(want *iam_pb.Identity) { want.Actions = []string{"Write"} },
 		},
 	} {
@@ -59,7 +59,7 @@ func TestUpdateObjectStoreUserKeepsTheRest(t *testing.T) {
 			require.NoError(t, store.Initialize(nil, ""))
 			cm := &credential.CredentialManager{Store: store}
 			require.NoError(t, cm.CreateUser(ctx, stored))
-			require.NoError(t, tt.edit(&AdminServer{credentialManager: cm}))
+			require.NoError(t, tt.edit(t, &AdminServer{credentialManager: cm}))
 
 			got, err := cm.GetUser(ctx, "alice")
 			require.NoError(t, err)
