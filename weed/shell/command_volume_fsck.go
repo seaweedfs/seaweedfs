@@ -30,6 +30,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -697,35 +698,61 @@ func (c *commandVolumeFsck) collectOneVolumeFileIds(dataNodeId string, volumeId 
 		fmt.Fprintf(c.writer, "collecting volume %d file ids from %s ...\n", volumeId, vinfo.server)
 	}
 
-	ext := ".idx"
+	var content []byte
+	var err error
 	if vinfo.isEcVolume {
-		ext = ".ecx"
+		content, err = c.copyEcIndex(volumeId, vinfo)
+	} else {
+		content, err = c.copyVolumeFile(vinfo.server, volumeId, vinfo, ".idx")
 	}
-	content, err := c.copyVolumeFile(vinfo.server, volumeId, vinfo, ext)
 	if err != nil {
 		return err
-	}
-	// .ecx does not record the deletes made since it was written. Each shard
-	// holder journals its own in .ecj, so add a tombstone for every one.
-	for _, holder := range vinfo.ecHolders {
-		journal, err := c.copyVolumeFile(holder, volumeId, vinfo, ".ecj")
-		if err != nil {
-			return fmt.Errorf("delete journal on %s: %w", holder, err)
-		}
-		if len(journal)%types.NeedleIdSize != 0 {
-			return fmt.Errorf("delete journal on %s: %d bytes is not a whole number of needle ids", holder, len(journal))
-		}
-		for ; len(journal) > 0; journal = journal[types.NeedleIdSize:] {
-			content = append(content, needle_map.ToBytes(types.BytesToNeedleId(journal[:types.NeedleIdSize]), types.Offset{}, types.TombstoneFileSize)...)
-		}
 	}
 
 	idxFilename := getVolumeFileIdFile(c.tempFolder, dataNodeId, volumeId)
 	if err = writeToFile(content, idxFilename); err != nil {
-		return fmt.Errorf("failed to copy %d%s from %s: %v", volumeId, ext, vinfo.server, err)
+		return fmt.Errorf("failed to store the index of volume %d from %s: %v", volumeId, vinfo.server, err)
 	}
 	return nil
 
+}
+
+// copyEcIndex returns the index of an EC volume with a tombstone for every
+// needle that one of its shard holders has deleted. A holder journals its own
+// deletes in .ecj, and a rebuild there folds them into its own .ecx.
+func (c *commandVolumeFsck) copyEcIndex(volumeId uint32, vinfo VInfo) (content []byte, err error) {
+	var tombstones []byte
+	for _, holder := range vinfo.ecHolders {
+		// The journal first: a delete that a rebuild folds in between is then
+		// in the index.
+		journal, err := c.copyVolumeFile(holder, volumeId, vinfo, ".ecj")
+		if err != nil {
+			return nil, fmt.Errorf("delete journal on %s: %w", holder, err)
+		}
+		if len(journal)%types.NeedleIdSize != 0 {
+			return nil, fmt.Errorf("delete journal on %s: %d bytes is not a whole number of needle ids", holder, len(journal))
+		}
+		for ; len(journal) > 0; journal = journal[types.NeedleIdSize:] {
+			tombstones = append(tombstones, needle_map.ToBytes(types.BytesToNeedleId(journal[:types.NeedleIdSize]), types.Offset{}, types.TombstoneFileSize)...)
+		}
+		index, err := c.copyVolumeFile(holder, volumeId, vinfo, ".ecx")
+		if err != nil {
+			return nil, fmt.Errorf("index on %s: %w", holder, err)
+		}
+		if holder == vinfo.server {
+			content = index
+			continue
+		}
+		if err = idx.WalkIndexFile(bytes.NewReader(index), 0, func(key types.NeedleId, _ types.Offset, size types.Size) error {
+			if size.IsDeleted() {
+				tombstones = append(tombstones, needle_map.ToBytes(key, types.Offset{}, types.TombstoneFileSize)...)
+			}
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("index on %s: %w", holder, err)
+		}
+	}
+	return append(content, tombstones...), nil
 }
 
 // copyVolumeFile reads one of the volume's files from server. A .ecj that does

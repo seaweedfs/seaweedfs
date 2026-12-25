@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -810,21 +811,26 @@ func TestVolumeFsckChecksAnEcVolumeOnceWithEveryDeleteJournal(t *testing.T) {
 	deletedNeedle2 := make([]byte, types.NeedleIdSize)
 	types.NeedleIdToBytes(deletedNeedle2, 2)
 
+	// the index of a holder that has folded the delete of needle 2 into it
+	folded := slices.Clone(ecx)
+	copy(folded[types.NeedleMapEntrySize:], needle_map.ToBytes(2, types.ToOffset(16), types.TombstoneFileSize))
+
 	for _, tc := range []struct {
 		name       string
-		ecj        []byte
+		ecx, ecj   []byte
 		journalErr error
 		wantErr    string
 	}{
-		{"every holder read", deletedNeedle2, nil, ""},
-		{"a holder cannot be read", deletedNeedle2, errors.New("disk failed"), "disk failed"},
-		{"a torn journal", append(deletedNeedle2[:len(deletedNeedle2):len(deletedNeedle2)], 0), nil, "not a whole number of needle ids"},
+		{"every holder read", ecx, deletedNeedle2, nil, ""},
+		{"a delete folded into the index of a holder", folded, nil, nil, ""},
+		{"a holder cannot be read", ecx, deletedNeedle2, errors.New("disk failed"), "disk failed"},
+		{"a torn journal", ecx, append(deletedNeedle2[:len(deletedNeedle2):len(deletedNeedle2)], 0), nil, "not a whole number of needle ids"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var nodes []*master_pb.DataNodeInfo
 			for _, volumeServer := range []*fsckEcTestVolumeServer{
 				{ecx: ecx},
-				{ecx: ecx, ecj: tc.ecj, journalErr: tc.journalErr},
+				{ecx: tc.ecx, ecj: tc.ecj, journalErr: tc.journalErr},
 			} {
 				node := startConfigureReplicationTestVolumeServer(t, volumeServer)
 				node.DiskInfos[""].EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{Id: 7}}
