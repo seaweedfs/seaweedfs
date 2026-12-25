@@ -860,6 +860,24 @@ func TestLiveMoveVolumeTailErrorToleratedForReadonlySource(t *testing.T) {
 	}
 }
 
+func TestLiveMoveVolumeKeepsReadonlySourceWhenTargetCannotSync(t *testing.T) {
+	cluster := newFakeCluster()
+	cluster.readonly[string(srcAddr)] = true
+	cluster.status[string(srcAddr)] = volumeStatus(1000, 100, 10)
+	cluster.status[string(dstAddr)] = volumeStatus(1000, 100, 10)
+	cluster.statusFailures[string(dstAddr)] = 1 // no volume on the target before the copy
+	cluster.errs["dst:8080 VolumeTailReceiver"] = status.Error(codes.DataLoss, "sync failed")
+
+	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{IdleTimeout: time.Millisecond})
+	if err == nil {
+		t.Fatal("the move went through although the target could not sync its copy")
+	}
+	calls := cluster.callList()
+	if callIndex(calls, "src:8080 VolumeDelete") >= 0 || callIndex(calls, "dst:8080 VolumeDelete") < 0 {
+		t.Fatalf("expected only the copy to be deleted, got: %v", calls)
+	}
+}
+
 func TestLiveMoveVolumeTailFailureAbortsWhenSourceStillChanging(t *testing.T) {
 	// A tolerated tail failure substitutes a drain barrier: the source status
 	// must hold still across the idle window, or the move aborts.

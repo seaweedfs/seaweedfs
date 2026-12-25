@@ -380,9 +380,13 @@ func (v *Volume) SyncToDisk() (err error) {
 	// fsync; writers and file swaps stay excluded by dataFileSyncLock.
 	nm, backend := v.nm, v.DataBackend
 	v.dataFileAccessLock.Unlock()
+	if nm == nil || backend == nil {
+		err = fmt.Errorf("volume %d is closed", v.Id)
+	}
 	if nm != nil {
-		if err = nm.Sync(); err != nil {
+		if syncErr := nm.Sync(); syncErr != nil {
 			glog.Warningf("Volume Close fail to sync volume idx %d", v.Id)
+			err = errors.Join(err, syncErr)
 		}
 	}
 	if backend != nil {

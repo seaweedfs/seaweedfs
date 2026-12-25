@@ -13,6 +13,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func (vs *VolumeServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderRequest, stream volume_server_pb.VolumeServer_VolumeTailSenderServer) error {
@@ -137,9 +139,10 @@ func (vs *VolumeServer) VolumeTailReceiver(ctx context.Context, req *volume_serv
 	}, vs.grpcDialOption, vs.guardedGrpcDialOption(req.SourceVolumeServer)); err != nil {
 		return resp, err
 	}
-	// A move deletes the source next.
+	// A move deletes the source next. DataLoss has it keep the source, even one
+	// that was readonly before, whose move goes on after any other tail error.
 	if err := v.SyncToDisk(); err != nil {
-		return resp, fmt.Errorf("sync tailed volume %d: %w", v.Id, err)
+		return resp, status.Errorf(codes.DataLoss, "sync tailed volume %d: %v", v.Id, err)
 	}
 	return resp, nil
 }

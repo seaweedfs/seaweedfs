@@ -244,8 +244,9 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 		// in-flight writes for the tail to drain — and the stability check
 		// below still proves it. A volume this move froze can have stragglers
 		// admitted just before the freeze that only the tail delivers, so
-		// losing the tail there must abort the move.
-		if sourceWasWritable {
+		// losing the tail there must abort the move. So must DataLoss: the
+		// target could not sync its copy.
+		if sourceWasWritable || status.Code(tailErr) == codes.DataLoss {
 			return fmt.Errorf("tail volume %d from %s to %s: %v", volumeId, source, target, tailErr)
 		}
 		tailFailed = true

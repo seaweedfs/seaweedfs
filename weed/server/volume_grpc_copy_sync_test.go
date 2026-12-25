@@ -11,7 +11,9 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
@@ -277,8 +279,12 @@ func TestVolumeTailReceiverSyncsWhatItTailed(t *testing.T) {
 		v := target.GetVolume(vid)
 		watched := &syncWatchBackend{BackendStorageFile: v.DataBackend, err: diskErr}
 		v.DataBackend = watched
-		if err := runTailReceiver(t, target, address, vid, 0); !errors.Is(err, diskErr) {
-			t.Fatalf("VolumeTailReceiver: %v, want %v", err, diskErr)
+		want := codes.OK
+		if diskErr != nil {
+			want = codes.DataLoss
+		}
+		if err := runTailReceiver(t, target, address, vid, 0); status.Code(err) != want {
+			t.Fatalf("VolumeTailReceiver: %v, want %v", err, want)
 		}
 		if size, _, _ := v.FileStat(); diskErr == nil && watched.synced != int64(size) {
 			t.Errorf("%d of %d bytes were synced when the tail was reported done", watched.synced, size)

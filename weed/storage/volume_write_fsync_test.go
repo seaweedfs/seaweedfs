@@ -768,4 +768,8 @@ func TestSyncToDiskReportsEachFailure(t *testing.T) {
 			}
 		}
 	}
+
+	v, _ := newCountingVolume(t)
+	v.Close()
+	require.Error(t, v.SyncToDisk(), "a closed volume was reported synced")
 }
