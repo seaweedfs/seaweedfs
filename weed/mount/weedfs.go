@@ -1632,6 +1632,9 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 				replacedInode = replaced
 			}
 			wfs.followRename(fh, invalidation.RenamedTo, eventTsNs)
+			if wfs.fhMap.IsRenamedTo(fh) {
+				wfs.noteRenamedTo(fh, invalidation.RenamedTo, eventTsNs)
+			}
 		}
 	}
 
