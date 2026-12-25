@@ -803,3 +803,13 @@ func TestIamApiRefusesUnusableNames(t *testing.T) {
 		assert.Contains(t, rr.Body.String(), "InvalidInput", params.Encode())
 	}
 }
+
+func TestIamApiUpdateGroupWithARefusedNameChangesNothing(t *testing.T) {
+	s3cfg := &iam_pb.S3ApiConfiguration{Groups: []*iam_pb.Group{{Name: "devs"}, {Name: "ops"}}}
+	for _, newName := range []string{"a/b", "ops"} {
+		_, iamErr := (&IamApiServer{}).UpdateGroup(s3cfg, url.Values{"GroupName": {"devs"}, "Disabled": {"true"}, "NewGroupName": {newName}})
+		require.NotNil(t, iamErr, newName)
+		assert.Equal(t, "devs", s3cfg.Groups[0].Name, newName)
+		assert.False(t, s3cfg.Groups[0].Disabled, newName)
+	}
+}
