@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 // Field numbers from filer.proto. Only the ones this decoder has to recognise
@@ -49,11 +51,30 @@ var attributesScratchPool = sync.Pool{
 	},
 }
 
-// DecodeListedEntry decodes one listed entry, dropping the chunk list when the
-// listing asked for attributes only.
-func DecodeListedEntry(ctx context.Context, entry *Entry, blob []byte) error {
-	if filer_pb.ChunksOmitted(ctx) {
-		return entry.DecodeAttributesOnly(blob)
+// ListedEntryDecoder returns what decodes the entries of a listing. It drops
+// the chunk list when the listing asked for attributes only, or for the ETag of
+// a file that stores one.
+func ListedEntryDecoder(ctx context.Context) func(entry *Entry, blob []byte) error {
+	switch {
+	case filer_pb.ChunksOmitted(ctx):
+		return (*Entry).DecodeAttributesOnly
+	case filer_pb.ChunksAsEtag(ctx):
+		return (*Entry).decodeForETag
+	}
+	return (*Entry).DecodeAttributesAndChunks
+}
+
+// decodeForETag drops the chunk list of an entry that ChunksToETag would take
+// it from without looking at the chunks.
+func (entry *Entry) decodeForETag(blob []byte) error {
+	// The key is looked for first so that a file without one is decoded once.
+	if bytes.Contains(blob, []byte(s3_constants.ExtETagKey)) {
+		if err := entry.DecodeAttributesOnly(blob); err != nil {
+			return err
+		}
+		if len(entry.Extended[s3_constants.ExtETagKey]) > 0 && !entry.IsDirectory() && entry.Remote == nil {
+			return nil
+		}
 	}
 	return entry.DecodeAttributesAndChunks(blob)
 }

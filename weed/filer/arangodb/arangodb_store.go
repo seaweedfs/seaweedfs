@@ -320,6 +320,7 @@ sort d.name asc
 		return lastFileName, fmt.Errorf("failed to list directory entries: find error: %w", err)
 	}
 	defer cur.Close()
+	decode := filer.ListedEntryDecoder(ctx)
 	for cur.HasMore() {
 		var data Model
 		_, err = cur.ReadDocument(ctx, &data)
@@ -331,7 +332,7 @@ sort d.name asc
 		}
 		lastFileName = data.Name
 		converted := arrayToBytes(data.Meta)
-		if decodeErr := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(converted)); decodeErr != nil {
+		if decodeErr := decode(entry, util.MaybeDecompressData(converted)); decodeErr != nil {
 			err = decodeErr
 			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
 			break

@@ -38,6 +38,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 // heldSyncBackend parks the first .dat fsync until released: the window where
@@ -480,6 +481,114 @@ func TestDeleteHandlerRetryReachesTheReplicaAfterAFailedFanOut(t *testing.T) {
 			require.Equal(t, http.StatusNotFound, resp.Code, resp.Body.String())
 			require.False(t, live(replicaVs.store))
 		})
+	}
+}
+
+// A delete whose JWT may not go to the replica over plain HTTP is refused
+// before anything is deleted, a manifest's chunks included, so every copy
+// keeps the needle.
+func TestDeleteHandlerRefusesAnInsecureForwardBeforeDeleting(t *testing.T) {
+	vid := needle.VolumeId(849300204)
+	vs, forwards := newReplicatedUploadServer(t, vid)
+	for key, manifest := range []bool{false, true} {
+		fid := needle.NewFileId(vid, uint64(key+1), 0x1234)
+		n := &needle.Needle{Id: fid.Key, Cookie: fid.Cookie, Data: []byte("not-json")}
+		if manifest {
+			n.SetIsChunkManifest()
+		}
+		n.Checksum = needle.NewCRC(n.Data)
+		_, err := vs.store.WriteVolumeNeedle(vid, n, true, false)
+		require.NoError(t, err)
+
+		r := httptest.NewRequest(http.MethodDelete, "/"+fid.String(), nil)
+		r.AddCookie(&http.Cookie{Name: "AT", Value: "token"})
+		resp := httptest.NewRecorder()
+		vs.DeleteHandler(resp, r)
+		require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+		require.Contains(t, resp.Body.String(), "without HTTPS")
+		require.Zero(t, forwards.Load())
+		_, err = vs.store.ReadVolumeNeedle(vid, &needle.Needle{Id: fid.Key, Cookie: fid.Cookie}, nil, nil)
+		require.NoError(t, err)
+	}
+}
+
+// hookedLookupMaster runs hook after each lookup it answers.
+type hookedLookupMaster struct {
+	*replicaLookupMaster
+	hook func()
+}
+
+func (m hookedLookupMaster) LookupVolume(ctx context.Context, req *master_pb.LookupVolumeRequest) (*master_pb.LookupVolumeResponse, error) {
+	defer m.hook()
+	return m.replicaLookupMaster.LookupVolume(ctx, req)
+}
+
+// A replica published while a manifest's chunks are deleted gets the delete
+// too. When the replicas cannot be looked up again, or the delete's JWT may
+// not reach the new one without HTTPS, the delete fails once the copies found
+// first have it.
+func TestDeleteHandlerAsksAReplicaPublishedDuringTheChunkDeletes(t *testing.T) {
+	for key, c := range []struct {
+		jwt           string
+		degraded      bool
+		before, after []int
+		want          [2]int32
+		err           string
+	}{
+		{before: []int{0, 1}, after: []int{0, 1, 2}, want: [2]int32{1, 1}},
+		// degraded to this copy, so at first there is no one to send the JWT to
+		{jwt: "token", degraded: true, before: []int{0}, after: []int{0, 2}, err: "without HTTPS"},
+		{before: []int{0, 1}, after: []int{0}, want: [2]int32{1, 0}, err: "less than volume"},
+	} {
+		vid := needle.VolumeId(849300205 + key)
+		vs, _ := newReplicatedUploadServer(t, vid)
+		var deletes [2]atomic.Int32
+		servers := []*master_pb.Location{{Url: util.JoinHostPort(vs.store.Ip, vs.store.Port)}}
+		for i := range deletes {
+			replica := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				deletes[i].Add(1)
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			servers = append(servers, &master_pb.Location{Url: strings.TrimPrefix(replica.URL, "http://")})
+		}
+		pick := func(indexes []int) (locations []*master_pb.Location) {
+			for _, i := range indexes {
+				locations = append(locations, servers[i])
+			}
+			return
+		}
+		master := &replicaLookupMaster{}
+		if c.degraded {
+			master.minWritableCopies = 1
+		}
+		master.setLocations(pick(c.before)...)
+		port := serveGrpc(t, func(s *grpc.Server) {
+			master_pb.RegisterSeaweedServer(s, hookedLookupMaster{master, func() { master.setLocations(pick(c.after)...) }})
+		})
+		vs.setCurrentMaster(pb.NewServerAddress("127.0.0.1", port-10000, port))
+
+		fid := needle.NewFileId(vid, 1, 0x1234)
+		n := &needle.Needle{Id: fid.Key, Cookie: fid.Cookie, Data: []byte(`{"size":5}`)}
+		n.SetIsChunkManifest()
+		n.Checksum = needle.NewCRC(n.Data)
+		_, err := vs.store.WriteVolumeNeedle(vid, n, true, false)
+		require.NoError(t, err)
+
+		r := httptest.NewRequest(http.MethodDelete, "/"+fid.String(), nil)
+		if c.jwt != "" {
+			r.AddCookie(&http.Cookie{Name: "AT", Value: c.jwt})
+		}
+		resp := httptest.NewRecorder()
+		vs.DeleteHandler(resp, r)
+		if c.err == "" {
+			require.Equal(t, http.StatusAccepted, resp.Code, resp.Body.String())
+		} else {
+			require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+			require.Contains(t, resp.Body.String(), c.err)
+		}
+		require.Equal(t, c.want, [2]int32{deletes[0].Load(), deletes[1].Load()})
+		_, err = vs.store.ReadVolumeNeedle(vid, &needle.Needle{Id: fid.Key, Cookie: fid.Cookie}, nil, nil)
+		require.ErrorIs(t, err, storage.ErrorDeleted)
 	}
 }
 

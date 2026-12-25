@@ -172,6 +172,15 @@ true
 {{- end -}}
 {{- end -}}
 
+{{/* The path admin is served under: admin.urlPrefix, else a non-root ingress path */}}
+{{- define "seaweedfs.admin.urlPrefix" -}}
+{{- $urlPrefix := .Values.admin.urlPrefix -}}
+{{- if and (not $urlPrefix) .Values.admin.ingress.enabled (ne .Values.admin.ingress.path "/") -}}
+{{- $urlPrefix = trimSuffix "/" .Values.admin.ingress.path -}}
+{{- end -}}
+{{- $urlPrefix -}}
+{{- end -}}
+
 {{/* Classify an admin bind address as loopback, mirroring weed admin's
      isLoopbackIp (net.ParseIP + IsLoopback). Helm templates cannot call
      net.ParseIP, so we approximate: valid IPv4 addresses in 127.0.0.0/8
@@ -334,11 +343,11 @@ allInOne.s3 inherits s3's mqBroker and mqBrokerPort when null.
 
 {{/* Return the proper volume image */}}
 {{- define "seaweedfs.volume.image" -}}
-{{- if .Values.volume.imageOverride -}}
-{{- $imageOverride := .Values.volume.imageOverride -}}
+{{- if .volume.imageOverride -}}
+{{- $imageOverride := .volume.imageOverride -}}
 {{- printf "%s" $imageOverride -}}
 {{- else -}}
-{{- include "seaweedfs.image" . }}
+{{- include "seaweedfs.image" .root }}
 {{- end -}}
 {{- end -}}
 
@@ -398,7 +407,7 @@ allInOne.s3 inherits s3's mqBroker and mqBrokerPort when null.
 
 {{/* check if any InitContainers exist for Volumes */}}
 {{- define "seaweedfs.volume.initContainers_exists" -}}
-{{- if or (not (empty .Values.volume.idx )) (not (empty .Values.volume.initContainers )) -}}
+{{- if or (not (empty .idx )) (not (empty .initContainers )) -}}
 {{- printf "true" -}}
 {{- else -}}
 {{- printf "" -}}
@@ -677,7 +686,8 @@ true
 {{-     end }}
 {{-   end }}
 {{- end }}
-{{- join "\n" $commands }}
+{{- /* one delete per StatefulSet: a second one is NotFound and stops the script */}}
+{{- join "\n" (uniq $commands) }}
 {{- end -}}
 
 {{/* S3 TLS cert/key arguments, using custom secret if s3.tlsSecret is set */}}

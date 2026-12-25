@@ -116,28 +116,39 @@ type PostPolicyForm struct {
 func ParsePostPolicyForm(policy string) (ppf PostPolicyForm, e error) {
 	// Convert po into interfaces and
 	// perform strict type conversion using reflection.
-	var rawPolicy struct {
-		Expiration string        `json:"expiration"`
-		Conditions []interface{} `json:"conditions"`
-	}
-
-	err := json.Unmarshal([]byte(policy), &rawPolicy)
+	// A policy's element names are case-sensitive, unlike a struct's fields.
+	var elements map[string]json.RawMessage
+	err := json.Unmarshal([]byte(policy), &elements)
 	if err != nil {
 		return ppf, err
+	}
+	var expiration string
+	if err = json.Unmarshal(elements["expiration"], &expiration); err != nil {
+		return ppf, fmt.Errorf("Invalid Policy: expiration: %w", err)
+	}
+	var conditions []interface{}
+	if err = json.Unmarshal(elements["conditions"], &conditions); err != nil {
+		return ppf, fmt.Errorf("Invalid Policy: conditions: %w", err)
+	}
+	if conditions == nil { // null
+		return ppf, fmt.Errorf("Invalid Policy: Policy missing conditions")
 	}
 
 	parsedPolicy := PostPolicyForm{}
 
 	// Parse expiry time.
-	parsedPolicy.Expiration, err = time.Parse(time.RFC3339Nano, rawPolicy.Expiration)
+	parsedPolicy.Expiration, err = time.Parse(time.RFC3339Nano, expiration)
 	if err != nil {
 		return ppf, err
 	}
 
 	// Parse conditions.
-	for _, val := range rawPolicy.Conditions {
+	for _, val := range conditions {
 		switch condt := val.(type) {
 		case map[string]interface{}: // Handle key:value map types.
+			if len(condt) == 0 {
+				return parsedPolicy, fmt.Errorf("Invalid Policy: Empty condition")
+			}
 			for k, v := range condt {
 				if !isString(v) { // Pre-check value type.
 					// All values must be of type string.
@@ -198,8 +209,8 @@ func ParsePostPolicyForm(policy string) (ppf PostPolicyForm, e error) {
 					reflect.TypeOf(condt).String(), condt)
 			}
 		default:
-			return parsedPolicy, fmt.Errorf("Unknown field %s of type %s found in POST policy form",
-				condt, reflect.TypeOf(condt).String())
+			return parsedPolicy, fmt.Errorf("Unknown field %v of type %T found in POST policy form",
+				condt, condt)
 		}
 	}
 	return parsedPolicy, nil

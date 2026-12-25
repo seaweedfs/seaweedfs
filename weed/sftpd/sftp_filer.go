@@ -145,12 +145,12 @@ func (fs *SftpServer) dispatchCmd(r *sftp.Request) error {
 	switch r.Method {
 	case "Remove":
 		return fs.removeEntry(absPath)
-	case "Rename":
+	case "Rename", "PosixRename":
 		absTarget, err := fs.toAbsolutePath(r.Target)
 		if err != nil {
 			return err
 		}
-		return fs.renameEntry(absPath, absTarget)
+		return fs.renameEntry(absPath, absTarget, r.Method == "PosixRename")
 	case "Mkdir":
 		return fs.makeDir(absPath)
 	case "Rmdir":
@@ -418,7 +418,9 @@ func (fs *SftpServer) removeEntry(absPath string) error {
 	return fs.deleteEntry(absPath, false)
 }
 
-func (fs *SftpServer) renameEntry(absPath, absTarget string) error {
+// renameEntry moves absPath to absTarget. Without replace an existing target
+// is an error, as SSH_FXP_RENAME requires (draft-ietf-secsh-filexfer-02 6.5).
+func (fs *SftpServer) renameEntry(absPath, absTarget string, replace bool) error {
 	if err := fs.checkFilePermission(absPath, "rename"); err != nil {
 		return err
 	}
@@ -458,10 +460,10 @@ func (fs *SftpServer) renameEntry(absPath, absTarget string) error {
 		_, err := client.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
 			OldDirectory: oldDir, OldName: oldName,
 			NewDirectory: newDir, NewName: newName,
-			// A target the user may not delete must stay absent: the filer
-			// checks it again under the rename locks, where a create cannot
-			// slip in.
-			FailIfTargetExists: requireAbsentTarget,
+			// A target that must not be replaced, or that the user may not
+			// delete, stays absent: the filer checks it under the rename
+			// locks, where a create cannot slip in.
+			FailIfTargetExists: !replace || requireAbsentTarget,
 		})
 		return err
 	})
@@ -745,21 +747,39 @@ func (fs *SftpServer) listDir(r *sftp.Request) (sftp.ListerAt, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := fs.checkFilePermission(absPath, "list"); err != nil {
-		return nil, err
-	}
 	if r.Method == "Stat" || r.Method == "Lstat" {
+		w := fs.openUpload(absPath)
 		entry, err := fs.getEntry(absPath)
+		// A new file is stored on close, but its open handle already has it:
+		// sshfs stats the path before create(2) returns.
+		isNew := errors.Is(err, os.ErrNotExist) && w != nil && w.opened == nil && !w.exclusive
+		if isNew {
+			entry, err = &filer_pb.Entry{Name: path.Base(absPath), Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), Uid: w.uid, Gid: w.gid}}, nil
+		}
+		if err == nil && w != nil && !entry.IsDirectory {
+			var filled bool
+			if filled, err = w.stat(entry); err == nil && isNew && !filled {
+				// closed since the lookup, or an unchanged copy Close skips
+				entry, err = fs.getEntry(absPath)
+			}
+		}
+		// Decide on the entry returned, which a new upload's stat made up or
+		// found stored once it closed.
+		if err == nil {
+			err = fs.checkEntryPermission(absPath, entry, "list")
+		} else if errors.Is(err, os.ErrNotExist) {
+			if denied := fs.checkFilePermission(absPath, "list"); denied != nil {
+				err = denied
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
-		if w := fs.openUpload(absPath); w != nil && !entry.IsDirectory {
-			if err := w.stat(entry); err != nil {
-				return nil, err
-			}
-		}
 		fi := &EnhancedFileInfo{FileInfo: FileInfoFromEntry(entry), uid: entry.Attributes.Uid, gid: entry.Attributes.Gid}
 		return listerat([]os.FileInfo{fi}), nil
+	}
+	if err := fs.checkFilePermission(absPath, "list"); err != nil {
+		return nil, err
 	}
 	return fs.listAllPages(absPath)
 }

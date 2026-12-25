@@ -160,6 +160,11 @@ func (fs *SftpServer) Filecmd(req *sftp.Request) error {
 	return fs.dispatchCmd(req)
 }
 
+// PosixRename serves posix-rename@openssh.com, which replaces the target.
+func (fs *SftpServer) PosixRename(req *sftp.Request) error {
+	return fs.dispatchCmd(req)
+}
+
 // Filelist handles directory listings.
 func (fs *SftpServer) Filelist(req *sftp.Request) (sftp.ListerAt, error) {
 	return fs.listDir(req)

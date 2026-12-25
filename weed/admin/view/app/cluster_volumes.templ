@@ -323,7 +323,7 @@ templ ClusterVolumes(data dash.ClusterVolumesData) {
                                             </code>
                                         </td>
                                         <td>
-                                            <a href={templ.SafeURL(fmt.Sprintf("//%s/ui/index.html", volume.Server))} target="_blank" class="text-decoration-none">
+                                            <a href={templ.SafeURL(fmt.Sprintf("//%s/ui/index.html", volume.ServerAddress))} target="_blank" class="text-decoration-none">
                                                 {volume.Server}
                                                 <i class="bi bi-box-arrow-up-right ms-1 text-muted"></i>
                                             </a>
@@ -648,11 +648,14 @@ templ ClusterVolumes(data dash.ClusterVolumesData) {
             toast.style.zIndex = '9999';
             toast.style.minWidth = '300px';
             
-            toast.innerHTML = `
-                ${message}
-                <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-            `;
-            
+            toast.textContent = message;
+            const closeButton = document.createElement('button');
+            closeButton.type = 'button';
+            closeButton.className = 'btn-close';
+            closeButton.setAttribute('data-bs-dismiss', 'alert');
+            closeButton.setAttribute('aria-label', 'Close');
+            toast.appendChild(closeButton);
+
             document.body.appendChild(toast);
             
             // Auto-remove after 5 seconds

@@ -674,9 +674,9 @@ func TestCreateInTransactionPromotesARemoteObjectAtItsParentsKey(t *testing.T) {
 	}
 }
 
-// A create that skips its parents fetches none either: it makes no parent,
-// and a scoped caller's grant is not checked on them.
-func TestCreateInTransactionThatSkipsParentsFetchesNone(t *testing.T) {
+// A create that skips its parents fetches none before it has committed. The
+// store does not have this one, so it is fetched then.
+func TestCreateInTransactionThatSkipsParentsFetchesThemAfterItsCommit(t *testing.T) {
 	server, base, client := remoteMountServer(t, map[string]*filer_pb.RemoteEntry{
 		"/m/reports": {StorageName: "r1", RemoteSize: 10, RemoteMtime: 1700000000, RemoteETag: `"reports"`},
 	})
@@ -692,11 +692,14 @@ func TestCreateInTransactionThatSkipsParentsFetchesNone(t *testing.T) {
 	if err != nil || resp.Error != "" {
 		t.Fatalf("CreateEntry: %v %v", err, resp)
 	}
-	if _, err := base.FindEntry(context.Background(), "/data/m/reports"); !errors.Is(err, filer_pb.ErrNotFound) {
-		t.Fatalf("the parent after the create: %v, want it left unfetched", err)
+	if parent, err := base.FindEntry(context.Background(), "/data/m/reports"); err != nil || !parent.IsDirectory() || parent.Remote.GetRemoteSize() != 10 {
+		t.Fatalf("the parent is %+v, %v, want the remote object promoted to a prefix object", parent, err)
 	}
-	if stats := client.stats.Load(); stats != 1 {
-		t.Fatalf("%d remote stats, want the target's only", stats)
+	if inTxn := client.statsInTxn.Load(); inTxn != 0 {
+		t.Fatalf("%d remote stats inside the transaction, want none", inTxn)
+	}
+	if stats := client.stats.Load(); stats != 2 {
+		t.Fatalf("%d remote stats, want the target's and its parent's", stats)
 	}
 }
 

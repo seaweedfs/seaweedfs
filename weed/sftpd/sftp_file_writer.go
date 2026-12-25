@@ -167,17 +167,18 @@ func (w *SeaweedSftpFileWriter) setStat(flags sftp.FileAttrFlags, attrs *sftp.Fi
 }
 
 // stat applies the buffering upload to entry: the size written so far and
-// the attributes set on the handle, as Close would store them. An upload
-// Close would skip leaves entry as stored.
-func (w *SeaweedSftpFileWriter) stat(entry *filer_pb.Entry) error {
+// the attributes set on the handle, as Close would store them, and reports
+// whether it did. An upload Close would skip leaves entry as stored, and so
+// does one that has closed.
+func (w *SeaweedSftpFileWriter) stat(entry *filer_pb.Entry) (filled bool, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed || w.skipUploadIfUnchanged && !w.changed {
-		return nil
+		return false, nil
 	}
 	info, err := w.tmpFile.Stat()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if mode := os.FileMode(entry.Attributes.FileMode); mode.Perm() == 0 {
 		entry.Attributes.FileMode = uint32(mode | w.permissions)
@@ -186,7 +187,7 @@ func (w *SeaweedSftpFileWriter) stat(entry *filer_pb.Entry) error {
 		applyFileStat(entry, st.flags, st.attrs)
 	}
 	entry.Attributes.FileSize = uint64(info.Size())
-	return nil
+	return true, nil
 }
 
 func (w *SeaweedSftpFileWriter) Write(p []byte) (int, error) {
@@ -384,6 +385,11 @@ func (w *SeaweedSftpFileWriter) upload(size int64, stats []fileStat) error {
 		if st.flags.Permissions {
 			mode = st.attrs.FileMode().Perm()
 		}
+	}
+	// and its owner, unless the client set one on the handle
+	if existing != nil {
+		owner := fileStat{flags: sftp.FileAttrFlags{UidGid: true}, attrs: &sftp.FileStat{UID: existing.GetAttributes().GetUid(), GID: existing.GetAttributes().GetGid()}}
+		stats = append([]fileStat{owner}, stats...)
 	}
 
 	if size > dataEnd {

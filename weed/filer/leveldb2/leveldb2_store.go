@@ -260,6 +260,7 @@ func (store *LevelDB2Store) ListDirectoryPrefixedEntries(ctx context.Context, di
 		return lastFileName, nil
 	}
 	iter := store.dbs[partitionId].NewIterator(&leveldb_util.Range{Start: lastFileStart, Limit: end}, nil)
+	decode := filer.ListedEntryDecoder(ctx)
 	for iter.Next() {
 		key := iter.Key()
 		if !bytes.HasPrefix(key, directoryPrefix) {
@@ -282,7 +283,7 @@ func (store *LevelDB2Store) ListDirectoryPrefixedEntries(ctx context.Context, di
 		}
 
 		// println("list", entry.FullPath, "chunks", len(entry.GetChunks()))
-		if decodeErr := entry.DecodeAttributesAndChunks(weed_util.MaybeDecompressData(iter.Value())); decodeErr != nil {
+		if decodeErr := decode(entry, weed_util.MaybeDecompressData(iter.Value())); decodeErr != nil {
 			err = decodeErr
 			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
 			break

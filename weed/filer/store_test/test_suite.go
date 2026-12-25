@@ -55,6 +55,8 @@ func TestFilerStore(t *testing.T, store filer.FilerStore) {
 	value, err = store.KvGet(ctx, testKey)
 	assert.NoError(t, err)
 	assert.Equal(t, value, testValue2, "KV get after update")
+
+	TestListingLeavesOutChunks(t, store, "/chunks")
 }
 
 func makeEntry(fullPath util.FullPath, isDirectory bool) *filer.Entry {

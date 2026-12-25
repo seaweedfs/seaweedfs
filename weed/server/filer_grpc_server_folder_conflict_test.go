@@ -202,15 +202,13 @@ func TestWriteInTransactionPutsBackAFolderAfterItsCallerHungUp(t *testing.T) {
 	requireNoOrphans(t, store.renameTestStore)
 }
 
-// A client that keeps the folder itself (SkipCheckParentDirectory) gets what it
-// asked for: the filer does not look at the folder, before the commit or after.
-func TestCreateInTransactionSkippingItsParentsDoesNotPutThemBack(t *testing.T) {
+// A client that keeps the folder itself (SkipCheckParentDirectory) may not have
+// heard yet that another filer deleted it: it is put back.
+func TestCreateInTransactionSkippingItsParentsPutsThemBack(t *testing.T) {
 	a, b, store, queue := twoFilersOnOneStore(t)
-	meanwhile(store, "/ckpt/run/head", 2, func() {
-		if err := deleteEntryOf(b, "/ckpt", "run"); err != nil {
-			t.Errorf("delete the folder: %v", err)
-		}
-	})
+	if err := deleteEntryOf(b, "/ckpt", "run"); err != nil {
+		t.Fatalf("delete the folder: %v", err)
+	}
 	req := exclusiveCreateOfHead("a")
 	req.SkipCheckParentDirectory = true
 
@@ -220,8 +218,8 @@ func TestCreateInTransactionSkippingItsParentsDoesNotPutThemBack(t *testing.T) {
 		t.Fatalf("CreateEntry: %v %v", err, resp)
 	}
 	storedEntry(t, store, "/ckpt/run/head")
-	checkNotStored(t, store, "/ckpt/run")
-	checkEvents(t, queue, "/ckpt/run", "/ckpt/run/head")
+	requireNoOrphans(t, store.renameTestStore)
+	checkEvents(t, queue, "/ckpt/run", "/ckpt/run/head", "/ckpt/run")
 	checkNoStampInFlight(t, a, b)
 }
 

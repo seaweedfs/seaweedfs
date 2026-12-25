@@ -1,12 +1,14 @@
 package sftpd
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -255,6 +257,43 @@ func TestCloseKeepsTrailingHoleAsSize(t *testing.T) {
 				t.Fatalf("stored size %d, want %d", got, uint64(size))
 			}
 		})
+	}
+}
+
+// An overwrite keeps the file's owner; a new file belongs to the uploader.
+func TestUploadKeepsOwnerOfReplacedFile(t *testing.T) {
+	for _, c := range []struct {
+		path     string
+		uid, gid uint32
+		chown    bool
+	}{
+		{path: "/b/rw.txt", uid: 2000, gid: 2001},
+		{path: "/b/rw.txt", uid: 3000, gid: 3001, chown: true},
+		{path: "/b/new.txt", uid: 1000, gid: 1000},
+	} {
+		rw := newRWTest(t, PermAll)
+		attrs := rw.fake.entries["/buckets/b/rw.txt"].Attributes
+		attrs.Uid, attrs.Gid = 2000, 2001
+		f, err := rw.client.OpenFile(c.path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+		if err != nil {
+			t.Fatalf("open %s: %v", c.path, err)
+		}
+		if _, err := f.Write([]byte("new")); err != nil {
+			t.Fatalf("write %s: %v", c.path, err)
+		}
+		if c.chown {
+			rw.fs.user.Username = "root"
+			if err := f.Chown(int(c.uid), int(c.gid)); err != nil {
+				t.Fatalf("chown %s: %v", c.path, err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close %s: %v", c.path, err)
+		}
+		got := rw.fake.lastUpdate.Entry.Attributes
+		if got.Uid != c.uid || got.Gid != c.gid {
+			t.Errorf("%s (chown %v): owner %d:%d, want %d:%d", c.path, c.chown, got.Uid, got.Gid, c.uid, c.gid)
+		}
 	}
 }
 
@@ -524,6 +563,164 @@ func TestStatReportsUploadDefaultMode(t *testing.T) {
 	}
 	if fi.Size() != 2 || fi.Mode().Perm() != 0o644 {
 		t.Fatalf("size %d mode %v, want 2 %v", fi.Size(), fi.Mode().Perm(), os.FileMode(0o644))
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// A new file is stored on close. Until then stat of its handle or path must
+// find it: sshfs sends OPEN and LSTAT together when it creates a file.
+func TestStatNewUpload(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	f, err := rw.client.OpenFile("/b/new.txt", os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	for size, write := range []string{"", "a"} {
+		if _, err := f.Write([]byte(write)); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		for name, stat := range map[string]func() (os.FileInfo, error){
+			"fstat": f.Stat,
+			"stat":  func() (os.FileInfo, error) { return rw.client.Stat("/b/new.txt") },
+			"lstat": func() (os.FileInfo, error) { return rw.client.Lstat("/b/new.txt") },
+		} {
+			if info, err := stat(); err != nil {
+				t.Errorf("%s with %d bytes written: %v", name, size, err)
+			} else if info.Size() != int64(size) || info.Mode() != 0o644 {
+				t.Errorf("%s = %d bytes, mode %v, want %d bytes, mode 0644", name, info.Size(), info.Mode(), size)
+			}
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// Another channel of the connection stats the path, finds nothing stored, and
+// the upload closes before it is asked.
+func TestStatNewUploadClosedMeanwhile(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	other := newTestClient(t, rw.fs)
+	f, err := rw.client.OpenFile("/b/new.txt", os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := f.Write([]byte("abc")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	upload, closed, lookups := rw.fs.openUpload("/buckets/b/new.txt"), make(chan error, 1), 0
+	rw.fake.afterLookup = func(key string) {
+		if key != "/buckets/b/new.txt" {
+			return
+		}
+		if lookups++; lookups == 1 {
+			go func() { closed <- f.Close() }()
+			for upload.mu.TryLock() { // until Close holds it
+				upload.mu.Unlock()
+				runtime.Gosched()
+			}
+		}
+	}
+
+	info, err := other.Lstat("/b/new.txt")
+	if err != nil || info.Size() != 3 || info.Mode() != 0o644 {
+		t.Errorf("lstat = %v, %v, want 3 bytes, mode 0644", info, err)
+	}
+	if err := <-closed; err != nil {
+		t.Errorf("close: %v", err)
+	}
+}
+
+// The file appears between the open's lookups, so the open copies it, and is
+// then removed. Close skips the unchanged copy, so stat finds no file.
+func TestStatNewUploadOfRemovedCopy(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	lookups := 0
+	rw.fake.afterLookup = func(key string) {
+		// the permission check, then the writable check; the copy finds it
+		if key == "/buckets/b/new.txt" {
+			if lookups++; lookups == 2 {
+				rw.fake.entries[key] = &filer_pb.Entry{Name: "new.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644}}
+			}
+		}
+	}
+	f, err := rw.client.OpenFile("/b/new.txt", os.O_WRONLY|os.O_CREATE)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	rw.fake.mu.Lock()
+	rw.fake.afterLookup = nil
+	delete(rw.fake.entries, "/buckets/b/new.txt")
+	rw.fake.mu.Unlock()
+
+	if info, err := rw.client.Lstat("/b/new.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("lstat = %v, %v, want not exist", info, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// A stat of a new upload goes by the file's own permissions, as it does once
+// the file is stored, also when the upload closes during the stat.
+func TestStatNewUploadChecksFilePermission(t *testing.T) {
+	for _, closeMeanwhile := range []bool{false, true} {
+		rw := newRWTest(t, PermAll)
+		rw.fs.user.Permissions["/buckets/b/new.txt"] = []string{PermWrite}
+		f, err := rw.client.OpenFile("/b/new.txt", os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		if _, err := f.Write([]byte("abc")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		closed := make(chan error, 1)
+		if closeMeanwhile {
+			upload, lookups := rw.fs.openUpload("/buckets/b/new.txt"), 0
+			rw.fake.afterLookup = func(key string) {
+				if key != "/buckets/b/new.txt" {
+					return
+				}
+				if lookups++; lookups == 1 {
+					go func() { closed <- f.Close() }()
+					for upload.mu.TryLock() {
+						upload.mu.Unlock()
+						runtime.Gosched()
+					}
+				}
+			}
+		}
+		other := newTestClient(t, rw.fs)
+		if info, err := other.Lstat("/b/new.txt"); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("close meanwhile %v: lstat = %v, %v, want permission denied", closeMeanwhile, info, err)
+		}
+		if !closeMeanwhile {
+			closed <- f.Close()
+		}
+		if err := <-closed; err != nil {
+			t.Errorf("close: %v", err)
+		}
+	}
+}
+
+// The parent may be written but not listed, the new file may be listed: a
+// stat of the open upload is allowed, as it is once the file is stored.
+func TestStatNewUploadListableInUnlistableParent(t *testing.T) {
+	rw := newRWTest(t, PermWrite)
+	rw.fs.user.Permissions["/buckets/b/new.txt"] = []string{PermList, PermWrite}
+	f, err := rw.client.OpenFile("/b/new.txt", os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if info, err := rw.client.Lstat("/b/new.txt"); err != nil {
+		t.Errorf("lstat of the open upload: %v", err)
+	} else if info.Size() != 0 || info.Mode() != 0o644 {
+		t.Errorf("lstat = %d bytes, mode %v, want 0 bytes, mode 0644", info.Size(), info.Mode())
+	}
+	if _, err := rw.client.Lstat("/b/other.txt"); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("lstat of a missing file in an unlistable folder = %v, want permission denied", err)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatalf("close: %v", err)

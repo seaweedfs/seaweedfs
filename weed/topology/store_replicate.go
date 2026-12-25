@@ -313,24 +313,24 @@ func replicaDeadlineError(ctx context.Context, bound time.Duration, err error) e
 	return err
 }
 
+// DeleteAuthorizationRefusal refuses a client delete whose JWT would go to a
+// remote replica without verified HTTPS.
+func DeleteAuthorizationRefusal(jwt security.EncodedJwt, remoteLocations []operation.Location) error {
+	if jwt == "" || len(remoteLocations) == 0 || util_http.GetGlobalHttpClient().IsTLSVerified() {
+		return nil
+	}
+	return fmt.Errorf("refusing to forward delete authorization to %s without HTTPS", remoteLocations[0].Url)
+}
+
 // ReplicatedDelete deletes a needle from the local volume and sends delete
-// requests to all remote replica locations; with alreadyDeleted the needle is
-// already gone here and only the replicas are asked. Replica deletes use
+// requests to remoteLocations; with alreadyDeleted the needle is already gone
+// here and only the replicas are asked. Replica deletes use
 // context.Background() so that a client disconnect does not orphan replica
 // deletes.
-func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, store *storage.Store, volumeId needle.VolumeId, n *needle.Needle, r *http.Request, alreadyDeleted bool) (size types.Size, err error) {
+func ReplicatedDelete(store *storage.Store, volumeId needle.VolumeId, n *needle.Needle, r *http.Request, remoteLocations []operation.Location, alreadyDeleted bool) (size types.Size, err error) {
 
 	//check JWT
 	jwt := security.GetJwt(r)
-
-	var remoteLocations []operation.Location
-	if r.FormValue("type") != "replicate" {
-		remoteLocations, err = GetRemoteReplications(store, grpcDialOption, volumeId, masterFn)
-		if err != nil {
-			glog.V(0).Infoln(err)
-			return
-		}
-	}
 
 	replicaCount := len(remoteLocations)
 
@@ -344,6 +344,12 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 				stats.VolumeServerReplicationCounter.WithLabelValues(stats.ReplicationOpDelete, stats.ReplicationSuccess).Inc()
 			}
 		}(time.Now())
+	}
+
+	// Refused before the local delete, so a forward that cannot be sent fails
+	// the delete while every copy is still there.
+	if err = DeleteAuthorizationRefusal(jwt, remoteLocations); err != nil {
+		return
 	}
 
 	fsync := r.FormValue("fsync") == "true"
@@ -369,9 +375,6 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 			url, normalizeErr := util_http.GetGlobalHttpClient().NormalizeHttpScheme(location.Url + r.URL.Path + query)
 			if normalizeErr != nil {
 				return normalizeErr
-			}
-			if jwt != "" && (!strings.HasPrefix(url, "https://") || !util_http.GetGlobalHttpClient().IsTLSVerified()) {
-				return fmt.Errorf("refusing to forward delete authorization to %s without HTTPS", location.Url)
 			}
 			// Bounded as a write forward is, so a peer that never answers
 			// does not hold the delete for the transport's header timeout.

@@ -14,8 +14,8 @@ import (
 )
 
 // ScrubEcVolumes asks each volume server to scrub its EC volumes (optionally
-// narrowed to volumeIds) in the given mode, aggregating and reporting results.
-func ScrubEcVolumes(env *Env, writer io.Writer, volumeServerAddrs []pb.ServerAddress, volumeIds []uint32, mode volume_server_pb.VolumeScrubMode, forceDeletedNeedlesCheck bool, maxParallelization int, showDetails bool) error {
+// narrowed to the ids of idsByServer) in the given mode, aggregating and reporting results.
+func ScrubEcVolumes(env *Env, writer io.Writer, volumeServerAddrs []pb.ServerAddress, idsByServer map[pb.ServerAddress][]uint32, mode volume_server_pb.VolumeScrubMode, forceDeletedNeedlesCheck bool, maxParallelization int, showDetails bool) error {
 	var brokenVolumesStr, brokenShardsStr []string
 	var details []string
 	var totalVolumes, brokenVolumes, brokenShards, totalFiles uint64
@@ -33,7 +33,7 @@ func ScrubEcVolumes(env *Env, writer io.Writer, volumeServerAddrs []pb.ServerAdd
 			err := operation.WithVolumeServerClient(false, addr, env.GrpcDialOption, func(volumeServerClient volume_server_pb.VolumeServerClient) error {
 				res, err := volumeServerClient.ScrubEcVolume(context.Background(), &volume_server_pb.ScrubEcVolumeRequest{
 					Mode:                     mode,
-					VolumeIds:                volumeIds,
+					VolumeIds:                idsByServer[addr],
 					ForceDeletedNeedlesCheck: forceDeletedNeedlesCheck,
 				})
 				if err != nil {

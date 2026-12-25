@@ -217,7 +217,7 @@ func (s *AdminServer) getTopologyViaGRPC(topology *ClusterTopology) error {
 
 						vs := VolumeServer{
 							ID:            node.Id,
-							Address:       node.Id,
+							Address:       nodeAddr,
 							DataCenter:    dc.Id,
 							Rack:          rack.Id,
 							PublicURL:     publicUrl,

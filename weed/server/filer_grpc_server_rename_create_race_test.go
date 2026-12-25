@@ -283,9 +283,9 @@ func TestRenameIntoADirectoryBeingRenamedWaitsForTheRename(t *testing.T) {
 	}
 }
 
-// Skipping the parent check saves a mount a store read per new file. A create
-// keeps that unless it waited for a write of its directory.
-func TestCreateSkippingParentCheckReadsItsDirectoryOnlyAfterWaiting(t *testing.T) {
+// A create that asks to skip the parent check reads its directory once, whether
+// it waited for a write of it or not. One over an entry it has found does not.
+func TestCreateSkippingParentCheckReadsItsDirectoryOnce(t *testing.T) {
 	store := newRenameTestStore()
 	store.entries["/D"] = newDirectoryEntry("/D", 101)
 	server := newRaceTestServer(t, store)
@@ -293,8 +293,17 @@ func TestCreateSkippingParentCheckReadsItsDirectoryOnlyAfterWaiting(t *testing.T
 	if err := createOf(server, "/D/a", true)(); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if reads := store.findEntryCallCount("/D"); reads != 0 {
-		t.Fatalf("a create that did not wait read its directory %d times", reads)
+	if reads := store.findEntryCallCount("/D"); reads != 1 {
+		t.Fatalf("a create that did not wait read its directory %d times, want once", reads)
+	}
+
+	over := raceTestCreateRequest("/D/a", true)
+	over.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_EXISTS}}}
+	if resp, err := server.CreateEntry(context.Background(), over); err != nil || resp.GetError() != "" {
+		t.Fatalf("create over an entry: %v %s", err, resp.GetError())
+	}
+	if reads := store.findEntryCallCount("/D"); reads != 1 {
+		t.Fatalf("a create over an entry read its directory %d times", reads-1)
 	}
 
 	held := server.entryLockTable.AcquireLock("test", "/D", util.ExclusiveLock)
@@ -305,8 +314,8 @@ func TestCreateSkippingParentCheckReadsItsDirectoryOnlyAfterWaiting(t *testing.T
 	if create.landed {
 		t.Fatal("the create did not wait for its directory's lock")
 	}
-	if reads := store.findEntryCallCount("/D"); reads != 1 {
-		t.Fatalf("a create that waited read its directory %d times, want once", reads)
+	if reads := store.findEntryCallCount("/D"); reads != 2 {
+		t.Fatalf("a create that waited read its directory %d times, want once", reads-1)
 	}
 	if !raceTestHas(store, "/D/a") || !raceTestHas(store, "/D/b") {
 		t.Fatal("a created file is not stored")

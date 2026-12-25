@@ -26,7 +26,9 @@ metadata:
     {{- end }}
     {{- with include "seaweedfs.commonLabels" (dict "context" $ "exclude" $.Values.master.ingress.labels) }}{{ . | nindent 4 }}{{ end }}
 spec:
-  ingressClassName: {{ .Values.master.ingress.className | quote }}
+  {{- with .Values.master.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
   tls:
     {{ .Values.master.ingress.tls | default list | toYaml | nindent 6 }}
   rules:

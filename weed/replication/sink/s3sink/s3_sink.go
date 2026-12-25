@@ -211,6 +211,9 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 		Key:    aws.String(key),
 		Body:   decryptedReader,
 	}
+	if s3sink.acl != "" {
+		uploadInput.ACL = aws.String(s3sink.acl)
+	}
 	if tags != "" {
 		uploadInput.Tagging = aws.String(tags)
 	}

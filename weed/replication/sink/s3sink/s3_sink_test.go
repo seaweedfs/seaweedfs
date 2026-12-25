@@ -132,6 +132,25 @@ func TestS3SinkCreateEntryOmitsContentTypeWhenMimeMissing(t *testing.T) {
 	require.Equal(t, "", rt.uploadReq.Header.Get("Content-Type"))
 }
 
+func TestS3SinkCreateEntrySendsConfiguredAcl(t *testing.T) {
+	for _, acl := range []string{"", "bucket-owner-full-control"} {
+		sink, rt := newCapturingS3Sink(t)
+		sink.acl = acl
+		entry := &filer_pb.Entry{
+			Attributes: &filer_pb.FuseAttributes{},
+			Content:    []byte("data"),
+		}
+		require.NoError(t, sink.CreateEntry("/dir/test.bin", entry, nil))
+
+		require.NotNil(t, rt.uploadReq, "uploader should have issued a PUT")
+		if acl == "" {
+			require.NotContains(t, rt.uploadReq.Header, http.CanonicalHeaderKey(s3_constants.AmzCannedAcl))
+			continue
+		}
+		require.Equal(t, acl, rt.uploadReq.Header.Get(s3_constants.AmzCannedAcl))
+	}
+}
+
 func TestBuildTaggingString_EmptyWhenNoTags(t *testing.T) {
 	extended := map[string][]byte{
 		"Content-Encoding":             []byte("gzip"),

@@ -397,6 +397,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	if replacesSource && (replaceMeta || replaceTagging || changesStorageClass) && s3a.canUseMetadataOnlySelfCopy(entry, r, dstBucket, dstObject) {
 		var dstVersionId string
 		var etag string
+		var copied *filer_pb.Entry
 		var logTsNs, size int64
 		// Bind the entire self-copy update to the snapshot read on each attempt.
 		// ACLs and their file mode must commit together, even when another writer
@@ -476,6 +477,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			}
 			keepSymlink(updatedEntry.Attributes, currentEntry.Attributes)
 			updatedEntry.Attributes.Mtime = t.Unix()
+			copied = updatedEntry
 			size = int64(filer.FileSize(currentEntry))
 			if owner != "" {
 				var err error
@@ -528,6 +530,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		}
 		setCopySourceVersionId(w, copySourceVersionId)
 		setEtag(w, etag)
+		s3a.addSSEResponseHeadersFromEntry(w, r, copied, s3a.detectPrimarySSEType(copied))
 		writeSuccessResponseXML(w, r, CopyObjectResult{
 			ETag:         quoteETag(etag),
 			LastModified: t,
@@ -610,7 +613,11 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// and keeps the connection alive. x-amz-version-id is minted only when the
 	// copy is finalized, so a versioning destination keeps the single answer
 	// sent at the end rather than lose that header.
-	keepAlive := startCopyKeepAlive(w, r, dstVersioningState != s3_constants.VersioningEnabled, copySourceVersionHeader(copySourceVersionId))
+	var keptKey *SSEKMSKey
+	if len(entry.GetChunks()) > 0 && s3a.isDirectCopy(entry, r, srcBucket, srcObject, dstBucket, dstObject) {
+		keptKey = deserializeEntrySSEKMSKey(entry.Extended)
+	}
+	keepAlive := startCopyKeepAlive(w, r, dstVersioningState != s3_constants.VersioningEnabled, copySourceVersionHeader(copySourceVersionId), requestedEncryptionHeaders(r, keptKey))
 	defer keepAlive.halt()
 
 	// Cache remote-only sources before copying; otherwise the copy path below
@@ -635,13 +642,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	var sourceMd5 []byte
 	if entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
 		sourceMd5 = append([]byte(nil), entry.Attributes.Md5...)
-		srcPath := fmt.Sprintf("%s/%s", s3a.bucketDir(srcBucket), srcObject)
-		dstPath := fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), dstObject)
-		state := DetectEncryptionStateWithEntry(entry, r, srcPath, dstPath)
-		s3a.applyCopyBucketDefaultEncryption(state, dstBucket)
-		if strategy, err := DetermineUnifiedCopyStrategy(state, entry.Extended, r); err == nil && strategy == CopyStrategyDirect {
-			canReuseSourceMd5 = true
-		}
+		canReuseSourceMd5 = s3a.isDirectCopy(entry, r, srcBucket, srcObject, dstBucket, dstObject)
 	}
 
 	// Create new entry for destination
@@ -767,6 +768,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			w.Header().Set("x-amz-version-id", dstVersionId)
 		}
 		setEtag(w, etag)
+		s3a.addSSEResponseHeadersFromEntry(w, r, dstEntry, s3a.detectPrimarySSEType(dstEntry))
 	}, CopyObjectResult{
 		ETag:         quoteETag(etag),
 		LastModified: t,
@@ -1372,7 +1374,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 	// only once the part is written, so it keeps the single answer sent at
 	// the end rather than lose them. A checksum needs no such care: it is in
 	// the CopyPartResult body too, which is where AWS puts it.
-	keepAlive := startCopyKeepAlive(w, r, !partCopyAnswersSSEHeaders(r, uploadEntry), copySourceVersionHeader(copySourceVersionId))
+	keepAlive := startCopyKeepAlive(w, r, !partCopyAnswersSSEHeaders(r, uploadEntry), copySourceVersionHeader(copySourceVersionId), nil)
 	defer keepAlive.halt()
 
 	// Cache remote-only sources before copying; the part-copy paths below
