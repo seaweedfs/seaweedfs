@@ -764,6 +764,10 @@ func (fs *SftpServer) listDir(r *sftp.Request) (sftp.ListerAt, error) {
 				entry, err = fs.getEntry(absPath)
 			}
 		}
+		if err == nil && isNew {
+			// the permission check found no file here and went by the parent
+			err = fs.checkEntryPermission(absPath, entry, "list")
+		}
 		if err != nil {
 			return nil, err
 		}

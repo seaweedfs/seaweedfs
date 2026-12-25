@@ -626,3 +626,45 @@ func TestStatNewUploadOfRemovedCopy(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 }
+
+// A stat of a new upload goes by the file's own permissions, as it does once
+// the file is stored, also when the upload closes during the stat.
+func TestStatNewUploadChecksFilePermission(t *testing.T) {
+	for _, closeMeanwhile := range []bool{false, true} {
+		rw := newRWTest(t, PermAll)
+		rw.fs.user.Permissions["/buckets/b/new.txt"] = []string{PermWrite}
+		f, err := rw.client.OpenFile("/b/new.txt", os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		if _, err := f.Write([]byte("abc")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		closed := make(chan error, 1)
+		if closeMeanwhile {
+			upload, lookups := rw.fs.openUpload("/buckets/b/new.txt"), 0
+			rw.fake.afterLookup = func(key string) {
+				if key != "/buckets/b/new.txt" {
+					return
+				}
+				if lookups++; lookups == 2 {
+					go func() { closed <- f.Close() }()
+					for upload.mu.TryLock() {
+						upload.mu.Unlock()
+						runtime.Gosched()
+					}
+				}
+			}
+		}
+		other := newTestClient(t, rw.fs)
+		if info, err := other.Lstat("/b/new.txt"); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("close meanwhile %v: lstat = %v, %v, want permission denied", closeMeanwhile, info, err)
+		}
+		if !closeMeanwhile {
+			closed <- f.Close()
+		}
+		if err := <-closed; err != nil {
+			t.Errorf("close: %v", err)
+		}
+	}
+}
