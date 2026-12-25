@@ -3055,35 +3055,33 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	s3a.setResponseHeaders(w, r, objectEntryForSSE, responseSize)
-
 	// Detect and handle SSE
 	glog.V(3).Infof("HeadObjectHandler: Retrieved entry for %s/%s - %d chunks", bucket, object, len(objectEntryForSSE.Chunks))
 	sseType := s3a.detectPrimarySSEType(objectEntryForSSE)
 	glog.V(2).Infof("HeadObjectHandler: Detected SSE type: %s", sseType)
-	if sseType != "" && sseType != "None" {
-		// Validate SSE headers for encrypted objects
-		switch sseType {
-		case s3_constants.SSETypeC:
-			customerKey, err := ParseSSECHeaders(r)
-			if err != nil {
-				s3err.WriteErrorResponse(w, r, MapSSECErrorToS3Error(err))
+	if sseType == s3_constants.SSETypeC {
+		customerKey, err := ParseSSECHeaders(r)
+		if err != nil {
+			s3err.WriteErrorResponse(w, r, MapSSECErrorToS3Error(err))
+			return
+		}
+		if customerKey == nil {
+			s3err.WriteErrorResponse(w, r, s3err.ErrSSECustomerKeyMissing)
+			return
+		}
+		// Validate key MD5
+		if objectEntryForSSE.Extended != nil {
+			storedKeyMD5 := string(objectEntryForSSE.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5])
+			if storedKeyMD5 != "" && customerKey.KeyMD5 != storedKeyMD5 {
+				s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 				return
-			}
-			if customerKey == nil {
-				s3err.WriteErrorResponse(w, r, s3err.ErrSSECustomerKeyMissing)
-				return
-			}
-			// Validate key MD5
-			if objectEntryForSSE.Extended != nil {
-				storedKeyMD5 := string(objectEntryForSSE.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5])
-				if storedKeyMD5 != "" && customerKey.KeyMD5 != storedKeyMD5 {
-					s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-					return
-				}
 			}
 		}
-		// Add SSE response headers
+	}
+
+	// after the key check: an error response keeps the headers set before it
+	s3a.setResponseHeaders(w, r, objectEntryForSSE, responseSize)
+	if sseType != "" && sseType != "None" {
 		s3a.addSSEResponseHeadersFromEntry(w, r, objectEntryForSSE, sseType)
 	}
 

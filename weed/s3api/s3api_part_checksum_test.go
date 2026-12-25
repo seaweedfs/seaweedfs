@@ -59,3 +59,23 @@ func TestCompletedObjectReportsPartChecksums(t *testing.T) {
 		})
 	}
 }
+
+// A HEAD without the customer key of an object says nothing about its content.
+func TestHeadWithoutCustomerKeyHasNoChecksum(t *testing.T) {
+	s3a, filer, _ := newHeaderTestServer(t, "")
+	filer.entries["/buckets/b/o"] = &filer_pb.Entry{Name: "o", Attributes: &filer_pb.FuseAttributes{FileSize: 11}, Extended: map[string][]byte{
+		s3_constants.AmzServerSideEncryptionCustomerAlgorithm: []byte("AES256"),
+		s3_constants.AmzServerSideEncryptionCustomerKeyMD5:    []byte("bWQ1"),
+		s3_constants.ExtChecksumAlgorithm:                     []byte(s3_constants.AmzChecksumCRC32C),
+		s3_constants.ExtChecksumValue:                         []byte("yZRlqg=="),
+		s3_constants.SeaweedFSMultipartPartBoundaries:         []byte(`[{"part":1,"start":0,"end":1,"etag":"x","endOffset":11,"checksum":"yZRlqg=="}]`),
+	}}
+	for _, query := range []string{"", "partNumber=1"} {
+		r := objectRequest(http.MethodHead, "o", query, "")
+		r.Header.Set(s3_constants.AmzChecksumMode, "ENABLED")
+		w := httptest.NewRecorder()
+		s3a.HeadObjectHandler(w, r)
+		require.Equal(t, http.StatusBadRequest, w.Code, query)
+		require.Empty(t, w.Header().Get(s3_constants.AmzChecksumCRC32C), query)
+	}
+}
