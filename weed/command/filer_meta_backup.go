@@ -343,11 +343,18 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 			entry := filer.FromPbEntry(message.NewParentPath, message.NewEntry)
 			return store.InsertEntry(ctx, entry)
 		} else if filer_pb.IsDelete(resp) {
-			if oldPathExcluded {
+			// an excluded directory can hold included ones
+			if oldPathExcluded && !(message.OldEntry.IsDirectory && strings.HasPrefix(oldPath, prefix) && metaBackup.pathFilter.ShouldWalk(oldPath)) {
 				return nil
 			}
 			println("-", oldPath)
-			return store.DeleteEntry(ctx, util.FullPath(resp.Directory).Child(message.OldEntry.Name))
+			path := util.FullPath(resp.Directory).Child(message.OldEntry.Name)
+			if message.OldEntry.IsDirectory {
+				if err := deleteBackupChildren(ctx, store, path); err != nil {
+					return err
+				}
+			}
+			return store.DeleteEntry(ctx, path)
 		} else if filer_pb.IsUpdate(resp) {
 			if newPathExcluded {
 				return nil
@@ -395,6 +402,39 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 
 	return pb.FollowMetadata(pb.ServerAddress(*metaBackup.filerAddress), metaBackup.grpcDialOption, metadataFollowOption, processEventFnWithOffset)
 
+}
+
+// deleteBackupChildren removes what is still under a deleted directory: a filer
+// whose store drops a bucket whole sends no event for what the bucket held.
+func deleteBackupChildren(ctx context.Context, store filer.FilerStore, dir util.FullPath) error {
+	lastFileName := ""
+	for {
+		var children []*filer.Entry
+		if _, err := store.ListDirectoryEntries(ctx, dir, lastFileName, false, filer.PaginationSize, func(entry *filer.Entry) (bool, error) {
+			children = append(children, entry)
+			return true, nil
+		}); err != nil {
+			return fmt.Errorf("list %s: %w", dir, err)
+		}
+		if len(children) == 0 {
+			break
+		}
+		// after the listing: a store may have one connection
+		for _, child := range children {
+			lastFileName = child.Name()
+			if child.IsDirectory() {
+				if err := deleteBackupChildren(ctx, store, child.FullPath); err != nil {
+					return err
+				}
+			} else if len(child.HardLinkId) > 0 {
+				// drops the name from its link record
+				if err := store.DeleteEntry(ctx, child.FullPath); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return store.DeleteFolderChildren(ctx, dir)
 }
 
 func (metaBackup *FilerMetaBackupOptions) getOffset() (lastWriteTime time.Time, err error) {

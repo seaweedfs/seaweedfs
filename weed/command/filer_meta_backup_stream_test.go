@@ -3,13 +3,16 @@ package command
 import (
 	"context"
 	"net"
+	"os"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	leveldb "github.com/seaweedfs/seaweedfs/weed/filer/leveldb2"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -84,6 +87,70 @@ func TestStreamMetadataBackupRenameAcrossFilerDir(t *testing.T) {
 
 			require.NoError(t, backup.streamMetadataBackup(time.Now()))
 			require.Equal(t, tc.want, store.changes)
+		})
+	}
+}
+
+// A store that drops a bucket whole sends one event, for the bucket directory.
+func TestStreamMetadataBackupDeletedDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		include, exclude string
+		want             []string
+	}{
+		{name: "everything"},
+		{name: "included inside an excluded directory", include: "/buckets/b/sub", exclude: "/buckets"},
+		{name: "excluded", exclude: "/buckets/b", want: []string{"/buckets/b", "/buckets/b/f", "/buckets/b/sub", "/buckets/b/sub/deeper", "/buckets/b/sub/deeper/f"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &leveldb.LevelDB2Store{}
+			config := viper.New()
+			config.Set("dir", t.TempDir())
+			require.NoError(t, db.Initialize(config, ""))
+			t.Cleanup(db.Shutdown)
+			store := filer.NewFilerStoreWrapper(db)
+
+			dirs := map[string]bool{"/buckets/b": true, "/buckets/b/sub": true, "/buckets/b/sub/deeper": true, "/buckets/b2": true}
+			paths := []string{"/buckets/b", "/buckets/b/f", "/buckets/b/sub", "/buckets/b/sub/deeper", "/buckets/b/sub/deeper/f", "/buckets/b2", "/buckets/b2/f"}
+			for _, p := range paths {
+				entry := &filer.Entry{FullPath: util.FullPath(p)}
+				if dirs[p] {
+					entry.Mode = os.ModeDir
+				}
+				require.NoError(t, store.InsertEntry(context.Background(), entry))
+			}
+
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			grpcServer := grpc.NewServer()
+			filer_pb.RegisterSeaweedFilerServer(grpcServer, &oneEventFiler{event: &filer_pb.SubscribeMetadataResponse{
+				Directory: "/buckets",
+				TsNs:      time.Now().UnixNano(),
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry: &filer_pb.Entry{Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+				},
+			}})
+			go grpcServer.Serve(listener)
+			defer grpcServer.Stop()
+
+			address := "127.0.0.1:1." + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+			filerDir := "/"
+			backup := &FilerMetaBackupOptions{
+				grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				filerAddress:   &address,
+				filerDirectory: &filerDir,
+				pathFilter:     util.NewPathPrefixFilter(tc.include, tc.exclude, nil),
+				store:          store,
+			}
+			require.NoError(t, backup.streamMetadataBackup(time.Now()))
+
+			var left []string
+			for _, p := range paths {
+				if _, err := store.FindEntry(context.Background(), util.FullPath(p)); err == nil {
+					left = append(left, p)
+				}
+			}
+			require.Equal(t, append(tc.want, "/buckets/b2", "/buckets/b2/f"), left)
 		})
 	}
 }
