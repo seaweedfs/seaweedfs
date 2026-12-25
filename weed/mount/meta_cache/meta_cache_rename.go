@@ -29,6 +29,15 @@ func (mc *MetaCache) HoldEventsOfRename(newPath util.FullPath) (release func()) 
 	}
 }
 
+// HoldsRenameEvents reports whether a directory rename here has not ended yet:
+// the events it holds count as taken, so a position past them is not one to
+// resume from.
+func (mc *MetaCache) HoldsRenameEvents() bool {
+	mc.renameHoldsMu.Lock()
+	defer mc.renameHoldsMu.Unlock()
+	return len(mc.renameHolds) > 0
+}
+
 // holdForRename keeps another client's event for the end of a rename in flight
 // whose new name it is about, and reports whether it did. An event about a name
 // that a kept one has elsewhere, the other end of a move, waits behind it.
