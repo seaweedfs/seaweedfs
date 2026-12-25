@@ -595,6 +595,36 @@ func TestWebDavFileSystem_OverwriteKeepsTargetOnParentFailure(t *testing.T) {
 	assert.Nil(t, filer.req)
 }
 
+// An overwrite keeps the mode and owner of the file it replaces.
+func TestPutKeepsModeAndOwnerOfReplacedFile(t *testing.T) {
+	for _, c := range []struct {
+		path     string
+		mode     uint32
+		uid, gid uint32
+	}{
+		{path: "/run.sh", mode: 0750, uid: 2000, gid: 2001},
+		{path: "/no-mode", mode: 0666, uid: 2000, gid: 2001},
+		{path: "/new", mode: 0666, uid: 1000, gid: 1001},
+	} {
+		filer := newUploadFiler(t)
+		filer.existing = map[string]*filer_pb.Entry{
+			"/run.sh":  {Name: "run.sh", Attributes: &filer_pb.FuseAttributes{FileMode: 0750, Uid: 2000, Gid: 2001}},
+			"/no-mode": {Name: "no-mode", Attributes: &filer_pb.FuseAttributes{Uid: 2000, Gid: 2001}},
+		}
+		fs := newTestDavFS(t, filer)
+		fs.option.MaxMB, fs.option.Uid, fs.option.Gid = 1, 1000, 1001
+		rec := httptest.NewRecorder()
+		davHandler(fs).ServeHTTP(rec, httptest.NewRequest("PUT", c.path, strings.NewReader("new content")))
+		if rec.Code/100 != 2 {
+			t.Fatalf("PUT %s = %d", c.path, rec.Code)
+		}
+		got := filer.req.Entry.Attributes
+		if got.FileMode != c.mode || got.Uid != c.uid || got.Gid != c.gid {
+			t.Errorf("PUT %s stored %o %d:%d, want %o %d:%d", c.path, got.FileMode, got.Uid, got.Gid, c.mode, c.uid, c.gid)
+		}
+	}
+}
+
 // DELETE, and MOVE or COPY with Overwrite: T, remove a collection through RemoveAll, which must take its contents too.
 func TestWebDavFileSystem_RemoveAll_Recursive(t *testing.T) {
 	fs, filer := newWebDavLockFS(t, map[string]*filer_pb.Entry{"/dir/sub": {Name: "sub", IsDirectory: true}})

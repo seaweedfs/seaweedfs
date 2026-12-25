@@ -834,6 +834,14 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		// file only then, so a failed one leaves nothing behind
 		outcome, _ := ctx.Value(putOutcomeKey{}).(*putOutcome)
 		if old != nil && !old.IsDirectory && flag&(os.O_TRUNC|os.O_EXCL) == os.O_TRUNC || old == nil && outcome != nil && outcome.copying {
+			// like open(2) on an existing file, an overwrite keeps its mode and
+			// owner; a zero mode is an entry written without one
+			if attr := old.GetAttributes(); attr != nil {
+				if mode := os.FileMode(attr.FileMode).Perm(); mode != 0 {
+					entry.Attributes.FileMode = uint32(mode)
+				}
+				entry.Attributes.Uid, entry.Attributes.Gid = attr.Uid, attr.Gid
+			}
 			return &WebDavFile{
 				fs:        fs,
 				name:      fullFilePath,
