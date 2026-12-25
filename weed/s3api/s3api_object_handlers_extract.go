@@ -141,6 +141,11 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		archiveMd5Hash = md5.New()
 		dataReader = io.TeeReader(dataReader, archiveMd5Hash)
 	}
+	snowball := isSnowball(r)
+	archiveETag := util.NewMd5()
+	if snowball {
+		dataReader = io.TeeReader(dataReader, archiveETag)
+	}
 	archiveChecksumAlgo, archiveChecksumHeader, checksumCode := detectRequestedChecksumAlgorithmQ(r, requestQuery)
 	if checksumCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, checksumCode)
@@ -179,7 +184,6 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
-	snowball := isSnowball(r)
 	isTar := snowball && filer.IsTarArchive(r.Context(), ra, size)
 	var zr *zip.Reader
 	var tarStream io.Reader
@@ -456,10 +460,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 	if isTar {
 		// Answered as the PutObject it is: S3 SDKs take a 200 whose body is
 		// not XML for an error.
-		archiveHash := util.NewMd5()
-		if _, err := io.Copy(archiveHash, io.NewSectionReader(ra, 0, size)); err == nil {
-			setEtag(w, hex.EncodeToString(archiveHash.Sum(nil)))
-		}
+		setEtag(w, hex.EncodeToString(archiveETag.Sum(nil)))
 		writeSuccessResponseEmpty(w, r)
 		return
 	}

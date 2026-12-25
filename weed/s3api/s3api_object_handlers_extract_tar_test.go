@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/md5"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -112,7 +113,7 @@ func TestSnowballTar(t *testing.T) {
 			require.Equal(t, []string{"a.txt", "dir/" + strings.Repeat("n", 150), "meta.bin"}, keys)
 			// S3 SDKs take a 200 with a body that is not XML for an error
 			require.Empty(t, rec.Body.String())
-			require.NotEmpty(t, rec.Header()["ETag"])
+			require.Equal(t, []string{fmt.Sprintf("\"%x\"", md5.Sum(body))}, rec.Header()["ETag"])
 
 			entry := filer.entries["/buckets/b/meta.bin"]
 			require.Equal(t, "text/csv", entry.Attributes.Mime)

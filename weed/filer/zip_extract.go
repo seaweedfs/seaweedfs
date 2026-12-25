@@ -102,6 +102,10 @@ func CheckZipLimits(zr *zip.Reader) error {
 	return nil
 }
 
+// tarMaxOverheadBytes bounds what a tar holds besides the data of its members:
+// their headers, extension records and padding.
+var tarMaxOverheadBytes = int64(1) << 30 // 1 GiB
+
 var (
 	gzipMagic   = []byte{0x1f, 0x8b}
 	snappyMagic = []byte{0xff, 0x06, 0x00, 0x00}
@@ -115,9 +119,14 @@ func IsTarArchive(ctx context.Context, ra io.ReaderAt, size int64) bool {
 	if bytes.HasPrefix(head, gzipMagic) || bytes.HasPrefix(head, snappyMagic) {
 		return true
 	}
-	// The oldest tars have no magic, only a header checksum. An empty one is EOF.
+	// The oldest tars have no magic, only a header checksum.
 	_, err := tar.NewReader(contextReader{ctx, io.NewSectionReader(ra, 0, size)}).Next()
-	return size > 0 && (err == nil || err == io.EOF)
+	if err == io.EOF && size > 0 {
+		// Zeros are an empty tar, unless a zip follows them.
+		_, zipErr := zip.NewReader(ra, size)
+		return zipErr != nil
+	}
+	return err == nil
 }
 
 // OpenTarArchive returns the uncompressed bytes of a tar archive, until ctx ends.
@@ -131,6 +140,21 @@ func OpenTarArchive(ctx context.Context, ra io.ReaderAt, size int64) (io.Reader,
 		return s2.NewReader(r), nil
 	}
 	return r, nil
+}
+
+// cappedReader fails instead of reading more than left bytes.
+type cappedReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.left <= 0 {
+		return 0, fmt.Errorf("tar archive has more than %d bytes besides the data of its members", tarMaxOverheadBytes)
+	}
+	n, err := c.r.Read(p[:min(int64(len(p)), c.left)])
+	c.left -= int64(n)
+	return n, err
 }
 
 // contextReader fails once its context has ended.
@@ -150,7 +174,8 @@ func (c contextReader) Read(p []byte) (int, error) {
 // CheckZipLimits, so a damaged or oversized one is refused before any member is
 // written.
 func CheckTarLimits(ctx context.Context, r io.Reader) error {
-	tr := tar.NewReader(r)
+	capped := &cappedReader{r: r, left: tarMaxOverheadBytes}
+	tr := tar.NewReader(capped)
 	var total int64
 	for members := 1; ; members++ {
 		header, err := tr.Next()
@@ -170,13 +195,14 @@ func CheckTarLimits(ctx context.Context, r io.Reader) error {
 			return fmt.Errorf("tar archive uncompressed size exceeds %d bytes", ZipExtractMaxBytes)
 		}
 		total += header.Size
+		capped.left += header.Size
 		// Next would skip the holes of a sparse member unchecked.
 		if _, err := io.Copy(io.Discard, contextReader{ctx, tr}); err != nil {
 			return err
 		}
 	}
 	// A compressed stream reports truncation or corruption only at its end.
-	padding, err := io.Copy(io.Discard, io.LimitReader(r, zipSpoolMemoryLimit+1))
+	padding, err := io.Copy(io.Discard, io.LimitReader(capped, zipSpoolMemoryLimit+1))
 	if err == nil && padding > zipSpoolMemoryLimit {
 		err = fmt.Errorf("tar archive has more than %d bytes after its end", zipSpoolMemoryLimit)
 	}

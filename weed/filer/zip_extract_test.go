@@ -196,3 +196,64 @@ func TestCheckTarLimitsStopsInsideAMember(t *testing.T) {
 		t.Fatalf("CheckTarLimits = %v, want %v", err, context.Canceled)
 	}
 }
+
+// The size of a member does not count its extension records.
+func TestCheckTarLimitsCountsExtensionRecords(t *testing.T) {
+	limit := tarMaxOverheadBytes
+	t.Cleanup(func() { tarMaxOverheadBytes = limit })
+	tarMaxOverheadBytes = 1 << 20
+
+	for _, tt := range []struct {
+		name        string
+		size, count int
+		ok          bool
+	}{
+		{"data", 3 << 20, 1, true},
+		{"records", 0, 10, false},
+	} {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		for range tt.count {
+			header := &tar.Header{Name: "f", Typeflag: tar.TypeReg, Size: int64(tt.size), Format: tar.FormatPAX,
+				PAXRecords: map[string]string{"comment": strings.Repeat("x", 200<<10)}}
+			if err := tw.WriteHeader(header); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(make([]byte, tt.size)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckTarLimits(context.Background(), &buf); (err == nil) != tt.ok {
+			t.Errorf("%s: CheckTarLimits = %v", tt.name, err)
+		}
+	}
+}
+
+func TestIsTarArchive(t *testing.T) {
+	var zipped bytes.Buffer
+	zw := zip.NewWriter(&zipped)
+	if _, err := zw.Create("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for name, tt := range map[string]struct {
+		archive []byte
+		want    bool
+	}{
+		"empty body":           {nil, false},
+		"empty tar":            {make([]byte, 1024), true},
+		"zip":                  {zipped.Bytes(), false},
+		"zip behind zeros":     {append(make([]byte, 1024), zipped.Bytes()...), false},
+		"something else":       {bytes.Repeat([]byte("text"), 500), false},
+		"gzip, tar or nothing": {[]byte{0x1f, 0x8b, 8, 0}, true},
+	} {
+		if got := IsTarArchive(context.Background(), bytes.NewReader(tt.archive), int64(len(tt.archive))); got != tt.want {
+			t.Errorf("%s: IsTarArchive = %v, want %v", name, got, tt.want)
+		}
+	}
+}
