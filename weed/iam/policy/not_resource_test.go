@@ -121,3 +121,56 @@ func TestNotResourceAllowWithUnresolvedVariable(t *testing.T) {
 		"arn:aws:s3:::bucket/tenant-y/key": EffectAllow,
 	})
 }
+
+func evaluateAssumeRole(t *testing.T, doc *PolicyDocument, want map[string]Effect) {
+	t.Helper()
+	if err := ValidatePolicyDocument(doc); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	engine := newMemoryPolicyEngine(t)
+	for roleArn, effect := range want {
+		res, err := engine.EvaluatePolicyDocument(context.Background(), &EvaluationContext{
+			Principal:      "arn:aws:iam::000000000000:user/alice",
+			Action:         "sts:AssumeRole",
+			Resource:       roleArn,
+			RequestContext: map[string]interface{}{},
+		}, "p", doc, EffectDeny)
+		if err != nil {
+			t.Fatalf("evaluate %s: %v", roleArn, err)
+		}
+		if res.Effect != effect {
+			t.Errorf("%s: got %s, want %s", roleArn, res.Effect, effect)
+		}
+	}
+}
+
+// An sts: NotResource compares role names, so no spelling of the role ARN
+// escapes the exclusion.
+func TestNotResourceSTSComparesRoleNames(t *testing.T) {
+	evaluateAssumeRole(t, &PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []Statement{
+			{Effect: "Allow", Action: []string{"sts:AssumeRole"}, Resource: []string{"*"}},
+			{Effect: "Deny", Action: []string{"sts:AssumeRole"}, NotResource: []string{"arn:aws:iam::000000000000:role/Reader"}},
+		},
+	}, map[string]Effect{
+		"arn:aws:iam::000000000000:role/Reader": EffectAllow,
+		"arn:aws:iam::111111111111:role/Reader": EffectAllow,
+		"arn:aws:iam::000000000000:role/Admin":  EffectDeny,
+	})
+	evaluateAssumeRole(t, &PolicyDocument{
+		Version:   "2012-10-17",
+		Statement: []Statement{{Effect: "Allow", Action: []string{"sts:AssumeRole"}, NotResource: []string{"arn:aws:iam::000000000000:role/Admin"}}},
+	}, map[string]Effect{
+		"arn:aws:iam::000000000000:role/Admin":  EffectDeny,
+		"arn:aws:iam::111111111111:role/Admin":  EffectDeny,
+		"arn:aws:iam::role/Admin":               EffectDeny,
+		"arn:aws:iam::000000000000:role/Reader": EffectAllow,
+	})
+	evaluateAssumeRole(t, &PolicyDocument{
+		Version:   "2012-10-17",
+		Statement: []Statement{{Effect: "Allow", Action: []string{"sts:AssumeRole"}, NotResource: []string{"arn:aws:iam::000000000000:*"}}},
+	}, map[string]Effect{
+		"arn:aws:iam::111111111111:role/Admin": EffectDeny,
+	})
+}

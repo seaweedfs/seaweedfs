@@ -615,14 +615,14 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 	// ARN spellings resolve to one role, so an sts: Deny matches every role.
 	// An sts: Allow is scoped only by the role it assumes.
 	stsAction := strings.HasPrefix(evalCtx.Action, "sts:")
-	skipResource := stsAction && (statement.Principal != nil || statement.Effect == "Deny" || utils.ExtractRoleNameFromArn(evalCtx.Resource) == "")
-	if !skipResource {
-		if len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
-			return false
-		}
-		if len(statement.NotResource) > 0 && e.excludedByNotResource(statement, evalCtx) {
-			return false
-		}
+	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
+	skipResource := stsAction && (statement.Principal != nil || statement.Effect == "Deny" || roleName == "")
+	if !skipResource && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
+		return false
+	}
+	checkNotResource := !stsAction || (statement.Principal == nil && roleName != "")
+	if checkNotResource && len(statement.NotResource) > 0 && e.excludedByNotResource(statement, evalCtx) {
+		return false
 	}
 
 	// Check conditions
@@ -635,19 +635,34 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 
 // excludedByNotResource reports whether NotResource takes the resource out of
 // the statement. An Allow whose NotResource names a variable the request does
-// not supply grants nothing.
+// not supply grants nothing. Several role ARN spellings resolve to one role,
+// so an sts: action compares role names, and a pattern that names no role
+// excludes only an Allow.
 func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *EvaluationContext) bool {
-	if e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx) {
-		return true
+	allow := statement.Effect == "Allow"
+	if allow {
+		for _, pattern := range statement.NotResource {
+			for _, variable := range policyVariablePattern.FindAllString(pattern, -1) {
+				if expandPolicyVariables(variable, evalCtx) == variable {
+					return true
+				}
+			}
+		}
 	}
-	if statement.Effect != "Allow" {
-		return false
+	if !strings.HasPrefix(evalCtx.Action, "sts:") {
+		return e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx)
 	}
+	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
 	for _, pattern := range statement.NotResource {
-		for _, variable := range policyVariablePattern.FindAllString(pattern, -1) {
-			if expandPolicyVariables(variable, evalCtx) == variable {
+		patternRole := utils.ExtractRoleNameFromArn(pattern)
+		if patternRole == "" {
+			if allow {
 				return true
 			}
+			continue
+		}
+		if awsIAMResourceMatch(patternRole, roleName, evalCtx) {
+			return true
 		}
 	}
 	return false
