@@ -54,12 +54,16 @@ func (i *FileHandleToInode) FindFileHandle(inode uint64) (fh *FileHandle, found 
 // SetRenamedTo notes fh, unless it is closed by now, by the name the rename at
 // tsNs brought its file to. It gives up its previous one. Another file a later
 // rename brought there keeps the name, and SetRenamedTo reports false: fh then
-// keeps its previous one.
-func (i *FileHandleToInode) SetRenamedTo(name util.FullPath, fh *FileHandle, tsNs int64) bool {
+// keeps its previous one. So it does while keep, if not nil, is noted there.
+func (i *FileHandleToInode) SetRenamedTo(name util.FullPath, fh *FileHandle, tsNs int64, keep *FileHandle) bool {
 	i.Lock()
 	defer i.Unlock()
-	if noted, found := i.renamedTo[name]; found && noted.fh != fh && noted.tsNs > tsNs {
+	noted, found := i.renamedTo[name]
+	if found && noted.fh != fh && noted.tsNs > tsNs {
 		return false
+	}
+	if found && noted.fh == keep {
+		return true
 	}
 	i.dropRenamedTo(fh)
 	if i.inode2fh[fh.inode] == fh {

@@ -789,7 +789,7 @@ func TestLocalRenameOfANotedFileToANameNotedSince(t *testing.T) {
 	another := wfs.inodeToPath.Lookup("/dir/two", 1, false, false, 88, true)
 	noted, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, another, &filer_pb.Entry{Name: "two", Attributes: &filer_pb.FuseAttributes{Inode: 88, Crtime: 1}}, 0, 0)
 	noted.followedRename = followedRename{to: "/dir/file.here", tsNs: 1600}
-	wfs.fhMap.SetRenamedTo("/dir/file.here", noted, 1600)
+	wfs.fhMap.SetRenamedTo("/dir/file.here", noted, 1600, nil)
 
 	wfs.moveRenamedLocally("/dir/file", "/dir/file.here", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "file.here", Attributes: attributes}}, 0, "", nil, 1550)
 
@@ -885,17 +885,39 @@ func TestLocalRenameOfANotedFileToANameNotedMeanwhile(t *testing.T) {
 	wfs, open, _, second := noteRaceWFS(t)
 	displaced := open("x", 99)
 	displaced.followedRename = followedRename{to: "/dir/b", tsNs: 1400}
-	wfs.fhMap.SetRenamedTo("/dir/b", displaced, 1400)
+	wfs.fhMap.SetRenamedTo("/dir/b", displaced, 1400, nil)
 	third := open("three", 66)
 	third.followedRename = followedRename{to: "/dir/b", tsNs: 1700}
 
-	moveWhileLocked(t, wfs, displaced, func() { wfs.fhMap.SetRenamedTo("/dir/b", third, 1700) })
+	moveWhileLocked(t, wfs, displaced, func() { wfs.fhMap.SetRenamedTo("/dir/b", third, 1700, nil) })
 
 	if path := second.FullPath(); path != "/dir/e" || second.isDeleted || wfs.fhMap.FindRenamedTo("/dir/e") != second {
 		t.Errorf("the noted file publishes at %q, deleted %v, noted by /dir/e %v; want /dir/e, still noted there", path, second.isDeleted, wfs.fhMap.FindRenamedTo("/dir/e") == second)
 	}
 	if holder := wfs.fhMap.FindRenamedTo("/dir/b"); holder != third {
 		t.Errorf("/dir/b notes %v, want the file the later rename brought there", holder)
+	}
+}
+
+// As TestLocalRenameOverANotedNameKeepsItsNote, but the subscriber moves the
+// first file on while this mount's rename is past checking the note it keeps:
+// the second file takes the name the first one gave up.
+func TestLocalRenameOverANotedNameTakesTheNoteGivenUpMeanwhile(t *testing.T) {
+	wfs, open, rename, second := noteRaceWFS(t)
+	first := open("one", 77)
+	openUnpublishedCreate(t, wfs, "/dir/b", []byte("BBBB"))
+	rename(1500, "one", "b", 77)
+
+	moveWhileLocked(t, wfs, second, func() { rename(1550, "b", "d", 77) })
+
+	if path := first.FullPath(); path != "/dir/d" || first.isDeleted {
+		t.Errorf("the first file publishes at %q, deleted %v; want /dir/d", path, first.isDeleted)
+	}
+	if path := second.FullPath(); path != "/dir/b" || second.isDeleted {
+		t.Errorf("the second file publishes at %q, deleted %v; want /dir/b", path, second.isDeleted)
+	}
+	if holder := wfs.fhMap.FindRenamedTo("/dir/b"); holder != second {
+		t.Errorf("/dir/b notes %v, want the second file", holder)
 	}
 }
 
