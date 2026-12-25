@@ -99,6 +99,11 @@ func clauseSatisfied(c *filer_pb.WriteCondition_Clause, current *filer.Entry) bo
 		filer_pb.BeforeEntrySerialization(expected.Chunks)
 		actual := proto.Clone(current.ToProtoEntry()).(*filer_pb.Entry)
 		filer_pb.BeforeEntrySerialization(actual.Chunks)
+		// A filer or a client from before commit stamps hands an entry on
+		// without its stamp: the rest of the entry decides then.
+		if expected.CommitTsNs == 0 {
+			actual.CommitTsNs = 0
+		}
 		return proto.Equal(filer.FromPbEntry("", actual).ToProtoEntry(), filer.FromPbEntry("", expected).ToProtoEntry())
 	default:
 		// An unrecognized clause kind (e.g. from a newer client) must not be
