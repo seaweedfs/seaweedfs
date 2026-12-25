@@ -127,7 +127,7 @@ func (fs *FilerServer) createEntryUnderLock(ctx context.Context, req *filer_pb.C
 		resp, err = fs.applyCreateEntry(ctx, req, req.OExcl || conditionIsSet(req.Condition))
 		return err
 	}, func(primary pb.ServerAddress) error {
-		req.IsMoved = true
+		fs.moveCreate(req, primary)
 		return pb.WithFilerClient(false, 0, primary, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 			forwarded, e := client.CreateEntry(withCallerAuthContext(ctx), req)
 			if e != nil {

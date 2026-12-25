@@ -893,6 +893,8 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 
 	peerSignature, peerDigest, capabilities, err := ma.readFilerStoreSignature(ctx, peer)
 	if err != nil {
+		// It may answer as an older version by the time it is back.
+		ma.notePeerStore(peer, stopChan, ma.SharesStore(peer), nil)
 		return lastTsNs, fmt.Errorf("%w %s: %v", errPeerUnreachable, peer, err)
 	}
 	if err := checkPeerDigest(peer, peerDigest, peerSignature == f.Signature); err != nil {

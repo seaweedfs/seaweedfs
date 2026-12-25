@@ -2,10 +2,14 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"os"
 	"slices"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -64,6 +68,82 @@ func TestCreateMakesADirectoryAnotherFilerDeleted(t *testing.T) {
 				requireNoOrphans(t, rows)
 			})
 		}
+	}
+}
+
+// createOwner takes the creates that another filer passes on.
+type createOwner struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	moved chan *filer_pb.CreateEntryRequest
+}
+
+func (o *createOwner) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	o.moved <- req
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+// A client that asks to skip the parents goes by the filer it asked. That one
+// passes the create on to the owner of its path, or of its lock, which may be
+// older, or not followed any more.
+func TestCreatePassedOnToAnOlderFilerChecksItsParents(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		peer func(ma *filer.MetaAggregator, owner pb.ServerAddress)
+		skip bool
+	}{
+		{"an owner that looks for the directory", func(ma *filer.MetaAggregator, owner pb.ServerAddress) {
+			ma.TrackPeerForTesting(owner)
+			ma.NotePeerStoreForTesting(owner, true, filer_pb.CapabilityCreateChecksDirectory)
+		}, true},
+		{"an older owner", func(ma *filer.MetaAggregator, owner pb.ServerAddress) {
+			ma.TrackPeerForTesting(owner)
+			ma.NotePeerStoreForTesting(owner, true, filer_pb.CapabilityRenameNoReplace)
+		}, false},
+		{"an owner that is not followed", func(ma *filer.MetaAggregator, owner pb.ServerAddress) {}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _ := createRouteServer(t)
+			owner := &createOwner{moved: make(chan *filer_pb.CreateEntryRequest, 1)}
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			srv := grpc.NewServer()
+			filer_pb.RegisterSeaweedFilerServer(srv, owner)
+			go func() { _ = srv.Serve(lis) }()
+			address := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
+			t.Cleanup(func() {
+				srv.Stop()
+				pb.InvalidateGrpcConnection(address.ToGrpcAddress())
+			})
+			setRing(fs, 0, []pb.ServerAddress{fs.option.Host, address})
+			fs.filer.MetaAggregator = filer.NewMetaAggregator(fs.filer, fs.option.Host, fs.grpcDialOption)
+			tc.peer(fs.filer.MetaAggregator, address)
+
+			name, lock := peerOwnedName(t, fs), ""
+			for i := 0; lock == ""; i++ {
+				if key := fmt.Sprintf("lock-%d", i); fs.filer.Dlm.LockRing.GetPrimary(key) == address {
+					lock = key
+				}
+			}
+			for how, req := range map[string]*filer_pb.CreateEntryRequest{
+				"the path's owner": {OExcl: true},
+				"the lock's owner": {LockName: lock, LockToken: "token"},
+			} {
+				req.Directory, req.Entry, req.SkipCheckParentDirectory = "/test", &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}}, true
+				if resp, err := fs.CreateEntry(context.Background(), req); err != nil || resp.GetError() != "" {
+					t.Fatalf("%s: resp=%v err=%v", how, resp, err)
+				}
+				select {
+				case got := <-owner.moved:
+					if !got.IsMoved || got.SkipCheckParentDirectory != tc.skip {
+						t.Errorf("%s got moved=%v skip=%v, want true and %v", how, got.IsMoved, got.SkipCheckParentDirectory, tc.skip)
+					}
+				default:
+					t.Errorf("%s did not get the create", how)
+				}
+			}
+		})
 	}
 }
 
