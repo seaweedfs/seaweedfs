@@ -75,6 +75,9 @@ func (c *commandVolumeConfigureReplication) Do(args []string, commandEnv *Comman
 	}
 
 	vid := needle.VolumeId(*volumeIdInt)
+	if replicas, _ := collectVolumeReplicaLocations(topologyInfo); vid > 0 && len(replicas[uint32(vid)]) == 0 {
+		return fmt.Errorf("volume %d not found", vid)
+	}
 	volumeFilter, err := getVolumeFilter(replicaPlacement, uint32(vid), *collectionPattern)
 	if err != nil {
 		return err

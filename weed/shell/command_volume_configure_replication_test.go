@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"strings"
@@ -224,5 +225,23 @@ func TestConfigureReplicationOnVolumeServersRunsServersInParallelUpToTheLimit(t 
 	}
 	if gate.calls != servers {
 		t.Errorf("%d servers ran, expected %d", gate.calls, servers)
+	}
+}
+
+func TestConfigureReplicationFailsForAnUnknownVolume(t *testing.T) {
+	volumeServer := &configureReplicationTestVolumeServer{}
+	_, topologyInfo := configureReplicationTestEnv(startConfigureReplicationTestVolumeServer(t, volumeServer, 1))
+	master := startFakeDiscoveryMaster(t, &fsckIndexMaster{topology: topologyInfo})
+	commandEnv, cancel := discoveryEnv(master, 10*time.Second)
+	defer cancel()
+	commandEnv.noLock = true
+
+	command := &commandVolumeConfigureReplication{}
+	err := command.Do([]string{"-volumeId", "9", "-replication", "001"}, commandEnv, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "volume 9 not found") {
+		t.Errorf("volume 9: %v, want not found", err)
+	}
+	if err := command.Do([]string{"-volumeId", "1", "-replication", "001"}, commandEnv, io.Discard); err != nil {
+		t.Errorf("volume 1: %v", err)
 	}
 }

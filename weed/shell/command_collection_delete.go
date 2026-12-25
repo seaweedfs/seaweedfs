@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
@@ -62,6 +63,15 @@ func (c *commandCollectionDelete) Do(args []string, commandEnv *CommandEnv, writ
 		*collectionName = ""
 	}
 	*collectionName = resolveCollectionName(*collectionName)
+
+	// the master answers success for a collection it does not have
+	collections, err := ListCollectionNames(commandEnv, true, true)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(collections, *collectionName) {
+		return fmt.Errorf("collection '%s' not found", *collectionName)
+	}
 
 	if !*applyBalancing {
 		fmt.Fprintf(writer, "collection '%s' will be deleted. Use -apply to apply the change.\n", *collectionName)
