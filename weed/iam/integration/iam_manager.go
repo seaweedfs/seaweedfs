@@ -1670,11 +1670,6 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	isAdmin := false
 	if request.RequestContext != nil {
 		if val, ok := request.RequestContext["is_admin"].(bool); ok && val {
-			// Such a session has no policies either, and a role that happens to
-			// have the caller's name is not its own.
-			if request.RequestContext["admin_scope"] == "s3" && strings.HasPrefix(request.Action, "iam:") {
-				return false, nil
-			}
 			isAdmin = true
 		}
 		// Print full request context for debugging

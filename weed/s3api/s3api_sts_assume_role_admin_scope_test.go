@@ -15,6 +15,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
 // An admin that assumes a named role gets the role's permissions, not its own:
@@ -138,62 +140,61 @@ func TestAssumeRole_SelfAssumptionWithoutPrincipalArn(t *testing.T) {
 }
 
 // The Admin action of a user whose inline policy has s3:* on every resource
-// stands for that policy, so the session administers S3 and not IAM.
+// stands for that policy, so a session the user assumed for itself administers
+// IAM only as far as the user's policies go.
 func TestAssumeRole_SelfAssumptionKeepsScopeOfInlinePolicy(t *testing.T) {
 	ctx := context.Background()
 	for _, tt := range []struct {
-		document  string
-		iamAccess bool
+		name, document         string
+		actions                []string
+		createUser, deleteUser s3err.ErrorCode
 	}{
-		{dataPlanePolicy, false},
-		{strings.ReplaceAll(dataPlanePolicy, `"s3:*"`, `["s3:*","iam:*"]`), true},
+		{"s3", dataPlanePolicy, nil, s3err.ErrAccessDenied, s3err.ErrAccessDenied},
+		{"s3 and iam", strings.ReplaceAll(dataPlanePolicy, `"s3:*"`, `["s3:*","iam:*"]`), nil, s3err.ErrNone, s3err.ErrNone},
+		{"s3 and one iam action", strings.ReplaceAll(dataPlanePolicy, `"s3:*"`, `["s3:*","iam:CreateUser"]`), nil, s3err.ErrNone, s3err.ErrAccessDenied},
+		{"own Admin action", "", []string{"Admin"}, s3err.ErrNone, s3err.ErrNone},
 	} {
-		manager := newTestSTSIntegrationManager(t)
-		// A role with the user's name, which the session was not issued for.
-		require.NoError(t, manager.CreatePolicy(ctx, "", "IAMAdmin", &policy.PolicyDocument{
-			Version:   "2012-10-17",
-			Statement: []policy.Statement{{Effect: "Allow", Action: []string{"iam:*"}, Resource: []string{"*"}}},
-		}))
-		require.NoError(t, manager.CreateRole(ctx, "", "dev", &integration.RoleDefinition{
-			RoleName: "dev",
-			TrustPolicy: &policy.PolicyDocument{
-				Version:   "2012-10-17",
-				Statement: []policy.Statement{{Effect: "Allow", Principal: "arn:aws:iam::" + defaultAccountID + ":user/other", Action: []string{"sts:AssumeRole"}}},
-			},
-			AttachedPolicies: []string{"IAMAdmin"},
-		}))
-		iam := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{
-			Name:        "dev",
-			Credentials: []*iam_pb.Credential{{AccessKey: "devkey", SecretKey: "devsecret"}},
-		}}).iam
-		iam.SetIAMIntegration(NewS3IAMIntegration(manager, ""))
-		_, iamErr := NewEmbeddedIamApi(iam.credentialManager, iam, false).ExecuteAction(ctx, url.Values{
-			"Action": {"PutUserPolicy"}, "UserName": {"dev"}, "PolicyName": {"p"}, "PolicyDocument": {tt.document},
-		}, false, "")
-		require.Nil(t, iamErr)
+		t.Run(tt.name, func(t *testing.T) {
+			manager := newTestSTSIntegrationManager(t)
+			iam := newTestS3ApiServerWithMemoryIAM(t, []*iam_pb.Identity{{
+				Name:        "dev",
+				Credentials: []*iam_pb.Credential{{AccessKey: "devkey", SecretKey: "devsecret"}},
+				Actions:     tt.actions,
+			}, {Name: "victim"}}).iam
+			iam.SetIAMIntegration(NewS3IAMIntegration(manager, ""))
+			if tt.document != "" {
+				_, iamErr := NewEmbeddedIamApi(iam.credentialManager, iam, false).ExecuteAction(ctx, url.Values{
+					"Action": {"PutUserPolicy"}, "UserName": {"dev"}, "PolicyName": {"p"}, "PolicyDocument": {tt.document},
+				}, false, "")
+				require.Nil(t, iamErr)
+			}
 
-		body := url.Values{"Action": {"AssumeRole"}, "Version": {"2011-06-15"}, "RoleSessionName": {"self-session"}}.Encode()
-		req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
-		require.NoError(t, err)
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		require.NoError(t, signRequestV4(req, "devkey", "devsecret"))
-		rec := httptest.NewRecorder()
-		NewSTSHandlers(manager.GetSTSService(), iam).handleAssumeRole(rec, req)
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-
-		var resp AssumeRoleResponse
-		require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
-		session, err := manager.GetSTSService().ValidateSessionToken(ctx, resp.Result.Credentials.SessionToken)
-		require.NoError(t, err)
-		allowed := func(action, resource string) bool {
-			ok, err := manager.IsActionAllowed(ctx, &integration.ActionRequest{
-				Principal: session.Principal, Action: action, Resource: resource, SessionToken: resp.Result.Credentials.SessionToken,
-				RequestContext: session.RequestContext, PolicyNames: session.Policies,
-			})
+			body := url.Values{"Action": {"AssumeRole"}, "Version": {"2011-06-15"}, "RoleSessionName": {"self-session"}}.Encode()
+			req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
 			require.NoError(t, err)
-			return ok
-		}
-		assert.True(t, allowed("s3:PutObject", "arn:aws:s3:::bucket/key"), tt.document)
-		assert.Equal(t, tt.iamAccess, allowed("iam:CreateUser", "arn:aws:iam:::*"), tt.document)
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			require.NoError(t, signRequestV4(req, "devkey", "devsecret"))
+			rec := httptest.NewRecorder()
+			NewSTSHandlers(manager.GetSTSService(), iam).handleAssumeRole(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var resp AssumeRoleResponse
+			require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+			creds := resp.Result.Credentials
+
+			withSession := func(r *http.Request) *http.Request {
+				r.Header.Set("X-Amz-Security-Token", creds.SessionToken)
+				return r
+			}
+			session, _, errCode := iam.validateSTSSessionToken(withSession(iamPostRequest("")), creds.SessionToken, creds.AccessKeyId)
+			require.Equal(t, s3err.ErrNone, errCode)
+			put := withSession(httptest.NewRequest(http.MethodPut, "/bucket/key", nil))
+			assert.Equal(t, s3err.ErrNone, iam.VerifyActionPermission(put, session, s3_constants.ACTION_WRITE, "bucket", "key"), "s3")
+			assert.Equal(t, tt.createUser, iam.AuthorizeIamAction(withSession(iamPostRequest("")), session, "CreateUser", "new"), "CreateUser")
+			assert.Equal(t, tt.deleteUser, iam.AuthorizeIamAction(withSession(iamPostRequest("")), session, "DeleteUser", "victim"), "DeleteUser")
+
+			require.NoError(t, iam.credentialManager.DeleteUser(ctx, "dev"))
+			require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+			assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(withSession(iamPostRequest("")), session, "CreateUser", "new"), "user is gone")
+		})
 	}
 }
