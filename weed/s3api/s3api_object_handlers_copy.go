@@ -1367,6 +1367,10 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
 	}
+	if errCode := checkPartCustomerKey(r, uploadEntry); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 
 	// Everything the request alone decides is validated; a long copy keeps
 	// the connection alive from here, as CopyObject does (#2705). A part

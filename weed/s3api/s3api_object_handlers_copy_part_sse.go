@@ -50,10 +50,10 @@ func isTransientFilerError(err error) bool {
 	return false
 }
 
-// uploadEntryHasSSE reports whether the multipart upload entry was created
+// uploadEntryHasSSE reports whether the destination multipart upload was created
 // with any server-side encryption configured (SSE-S3 or SSE-KMS — explicit at
-// CreateMultipartUpload time or applied as bucket default). It is used to
-// decide whether UploadPartCopy must re-encrypt source bytes for the
+// CreateMultipartUpload time or applied as bucket default — or SSE-C). It is used
+// to decide whether UploadPartCopy must re-encrypt source bytes for the
 // destination, rather than copying them as raw bytes (the fast path).
 func uploadEntryHasSSE(uploadEntry *filer_pb.Entry) bool {
 	if uploadEntry == nil || uploadEntry.Extended == nil {
@@ -65,7 +65,25 @@ func uploadEntryHasSSE(uploadEntry *filer_pb.Entry) bool {
 	if v, ok := uploadEntry.Extended[s3_constants.SeaweedFSSSES3Encryption]; ok && string(v) == s3_constants.SSEAlgorithmAES256 {
 		return true
 	}
-	return false
+	return IsSSECEncrypted(uploadEntry.Extended)
+}
+
+// checkPartCustomerKey compares the SSE-C headers of a part with the key the
+// upload was initiated with. A part under another key, or under none, would
+// complete into an object that no key reads.
+func checkPartCustomerKey(r *http.Request, uploadEntry *filer_pb.Entry) s3err.ErrorCode {
+	customerKey, err := ParseSSECHeaders(r)
+	if err != nil {
+		return MapSSECErrorToS3Error(err)
+	}
+	keyMD5 := ""
+	if customerKey != nil {
+		keyMD5 = customerKey.KeyMD5
+	}
+	if keyMD5 != string(uploadEntry.GetExtended()[s3_constants.AmzServerSideEncryptionCustomerKeyMD5]) {
+		return s3err.ErrSSEEncryptionTypeMismatch
+	}
+	return s3err.ErrNone
 }
 
 func uploadEntryHasChecksum(uploadEntry *filer_pb.Entry) bool {
@@ -337,6 +355,9 @@ func (s3a *S3ApiServer) applyDestSSEHeadersToCopyRequest(
 ) error {
 	if uploadEntry == nil || uploadEntry.Extended == nil {
 		return nil
+	}
+	if hasSSECHeaders(r.Header) {
+		return nil // the request has the key, and it wins over a bucket default
 	}
 
 	if keyIDBytes, hasKMS := uploadEntry.Extended[s3_constants.SeaweedFSSSEKMSKeyID]; hasKMS {
