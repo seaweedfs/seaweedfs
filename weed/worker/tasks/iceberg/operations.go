@@ -506,7 +506,12 @@ func (h *Handler) rewriteManifests(
 			se = &specEntries{specID: sid, spec: spec}
 			specMap[sid] = se
 		}
-		se.entries = append(se.entries, entries...)
+		for _, entry := range entries {
+			// The file was in the table before, only its manifest changes.
+			snap := entry.SnapshotID()
+			se.entries = append(se.entries, iceberg.NewManifestEntry(iceberg.EntryStatusEXISTING, &snap,
+				manifestEntrySeqNum(entry), manifestEntryFileSeqNum(entry), entry.DataFile()))
+		}
 		manifestsRewritten++
 	}
 

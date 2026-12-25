@@ -1,0 +1,170 @@
+package iceberg
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"testing"
+
+	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+)
+
+var threeManifestsConfig = Config{Operations: "rewrite_manifests", MinInputFiles: 3, MinManifestsToRewrite: 3, MaxCommitRetries: 3}
+
+// populateThreeManifests makes a table of the given format version out of three
+// commits, each adding a manifest with one file of one row.
+func populateThreeManifests(t *testing.T, version int) *topicTableFixture {
+	t.Helper()
+	fs, client := startFsyncFiler(t)
+	schema, err := topictable.Schema(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := topictable.PartitionSpec(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &appendFixture{fs: fs, client: client, setup: tableSetup{
+		BucketName: "lake", Namespace: "ns", TableName: "rows", Schema: schema, Spec: &spec,
+		Properties: iceberg.Properties{"format-version": fmt.Sprint(version)},
+	}}
+	populateTable(t, fs.fakeFilerServer, f.setup)
+	for i := range 3 {
+		w := f.writer(t)
+		f.write(t, w, fmt.Sprintf("p%d", i), 1<<20, rawEntry(int64(i), appendDay, "v"))
+		w.manifestPrefix = "append"
+		if _, _, err := w.commit(context.Background(), f.setup.tablePath(), f.state(t).MetadataFileName,
+			func(table.Metadata) error { return nil },
+			func(table.Metadata) (*tableAppend, error) { return &tableAppend{}, nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if meta := f.state(t).Metadata; meta.FormatVersion() != version {
+		t.Fatalf("populated a v%d table, want v%d", meta.FormatVersion(), version)
+	}
+	return &topicTableFixture{client: client, setup: f.setup}
+}
+
+// fileOrigin is the commit a manifest entry says its file came from.
+type fileOrigin struct {
+	snapshotID, dataSequenceNumber, fileSequenceNumber int64
+}
+
+// manifestEntries reads the entries of the current snapshot, by file.
+func manifestEntries(t *testing.T, f *topicTableFixture) (map[string]iceberg.ManifestEntry, []iceberg.ManifestFile) {
+	t.Helper()
+	meta := currentTableMetadata(t, f.client, f.setup)
+	manifests := currentManifests(t, f.client, f.setup)
+	found := map[string]iceberg.ManifestEntry{}
+	for _, mf := range manifests {
+		data, err := loadFileByIcebergPath(context.Background(), f.client, f.setup.BucketName, f.setup.dataPath(), mf.FilePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := s3tables.ReadManifest(mf, data, false, specByID(meta), meta.CurrentSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			name := entry.DataFile().FilePath()
+			if found[name] != nil {
+				t.Errorf("%s is listed twice", name)
+			}
+			found[name] = entry
+		}
+	}
+	return found, manifests
+}
+
+func fileOrigins(t *testing.T, f *topicTableFixture) map[string]fileOrigin {
+	t.Helper()
+	entries, _ := manifestEntries(t, f)
+	origins := map[string]fileOrigin{}
+	for name, entry := range entries {
+		origin := fileOrigin{snapshotID: entry.SnapshotID(), dataSequenceNumber: entry.DataSequenceNumber()}
+		if n := entry.FileSequenceNumber(); n != nil {
+			origin.fileSequenceNumber = *n
+		}
+		origins[name] = origin
+	}
+	return origins
+}
+
+func manifestRewriteProposed(t *testing.T, f *topicTableFixture) bool {
+	t.Helper()
+	tables, err := NewHandler(nil).scanTablesForMaintenance(context.Background(), f.client, threeManifestsConfig, "", "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(tables) == 1
+}
+
+func rewriteThreeManifests(t *testing.T, f *topicTableFixture) {
+	t.Helper()
+	result, _, err := NewHandler(nil).rewriteManifests(context.Background(), f.client, f.setup.BucketName, f.setup.tablePath(), threeManifestsConfig)
+	if err != nil {
+		t.Fatalf("rewriteManifests: %v", err)
+	}
+	if want := "rewrote 3 manifests into 1 (3 entries)"; result != want {
+		t.Fatalf("rewriteManifests = %q, want %q", result, want)
+	}
+}
+
+// The scan proposes a manifest rewrite whatever the table's format version, so
+// the rewrite has to succeed in each, or the scan proposes it for ever. It moves
+// files between manifests and changes no row, and no file's origin.
+func TestRewriteManifestsInEachFormatVersion(t *testing.T) {
+	for _, version := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			f := populateThreeManifests(t, version)
+			rows, origins := f.allRows(t), fileOrigins(t, f)
+			if len(rows) != 3 || len(origins) != 3 {
+				t.Fatalf("populated %d rows in %d files, want 3 in 3", len(rows), len(origins))
+			}
+			if !manifestRewriteProposed(t, f) {
+				t.Fatal("the scan did not propose the rewrite")
+			}
+
+			rewriteThreeManifests(t, f)
+
+			if got := f.allRows(t); !reflect.DeepEqual(got, rows) {
+				t.Errorf("rows after the rewrite: %+v, want %+v", got, rows)
+			}
+			if got := fileOrigins(t, f); !reflect.DeepEqual(got, origins) {
+				t.Errorf("files after the rewrite came from %+v, want %+v", got, origins)
+			}
+			if manifestRewriteProposed(t, f) {
+				t.Error("the scan proposes the rewrite again")
+			}
+		})
+	}
+}
+
+// The files of a merged manifest were in the table before, so it has to list
+// them as existing. Listed as added they count as files the rewrite brought, and
+// Iceberg Java before 1.10 deletes them when it expires a rewrite that main was
+// rolled back past, though main still reads them.
+func TestRewriteManifestsAddsNoFile(t *testing.T) {
+	for _, version := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			f := populateThreeManifests(t, version)
+			rewriteThreeManifests(t, f)
+
+			entries, manifests := manifestEntries(t, f)
+			if len(manifests) != 1 || len(entries) != 3 {
+				t.Fatalf("%d files in %d manifests, want 3 in 1", len(entries), len(manifests))
+			}
+			for name, entry := range entries {
+				if entry.Status() != iceberg.EntryStatusEXISTING {
+					t.Errorf("%s has status %d, want existing (%d)", name, entry.Status(), iceberg.EntryStatusEXISTING)
+				}
+			}
+			if added, existing := manifests[0].AddedDataFiles(), manifests[0].ExistingDataFiles(); added != 0 || existing != 3 {
+				t.Errorf("the merged manifest counts %d added and %d existing files, want 0 and 3", added, existing)
+			}
+		})
+	}
+}
