@@ -452,6 +452,33 @@ func TestWebDavFileSystem_MissingParent(t *testing.T) {
 	assert.NoError(t, fs.Mkdir(context.Background(), "/top/", 0755), "a folder at the root needs no parent")
 }
 
+// The folder -filer.path names need not exist: it is an empty collection, and
+// the first write into it creates it.
+func TestMissingFilerRootPath(t *testing.T) {
+	filer := &createRecordingFiler{}
+	dav := newTestDavFS(t, filer)
+	dav.option.FilerRootPath = "/dav"
+	h := davHandler(NewWrappedFs(dav, "/dav"))
+
+	for _, c := range []struct {
+		method, target string
+		status         int
+	}{
+		{"PROPFIND", "/", http.StatusMultiStatus},
+		{"MKCOL", "/d", http.StatusCreated},
+		{"MKCOL", "/missing/d", http.StatusConflict},
+		{"PUT", "/f", http.StatusCreated},
+	} {
+		req := httptest.NewRequest(c.method, c.target, nil)
+		req.Header.Set("Depth", "0")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != c.status {
+			t.Errorf("%s %s = %d, want %d", c.method, c.target, rec.Code, c.status)
+		}
+	}
+}
+
 // An empty PUT never calls Write, so the entry keeps the time it was created with.
 func TestWebDavFileSystem_CreateSetsMtime(t *testing.T) {
 	filer := &createRecordingFiler{}

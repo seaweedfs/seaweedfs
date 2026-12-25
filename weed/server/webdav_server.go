@@ -86,7 +86,8 @@ func NewWebDavServer(option *WebDavOption) (ws *WebDavServer, err error) {
 	}
 	// filer.path non "/" option means we are accessing filer's sub-folders
 	if option.FilerRootPath != "" {
-		fs = NewWrappedFs(fs, path.Clean(option.FilerRootPath))
+		option.FilerRootPath = path.Clean(option.FilerRootPath)
+		fs = NewWrappedFs(fs, option.FilerRootPath)
 	}
 
 	var handler http.Handler = listedEntriesHandler{
@@ -1089,14 +1090,16 @@ func (fs *WebDavFileSystem) stat(ctx context.Context, fullFilePath string) (os.F
 	}
 
 	entry, _, _, err := filer_pb.GetEntry(ctx, fs, fullpath)
-	if err != nil {
-		if err == filer_pb.ErrNotFound {
-			return nil, os.ErrNotExist
-		}
+	if err != nil && err != filer_pb.ErrNotFound {
 		return nil, err
 	}
-	if entry == nil {
-		return nil, os.ErrNotExist
+	if err != nil || entry == nil {
+		if listedEntryKey(string(fullpath)) != fs.option.FilerRootPath {
+			return nil, os.ErrNotExist
+		}
+		// the folder served as the root need not exist yet: it reads as
+		// empty, and the filer creates it with the first entry stored in it
+		entry = &filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
 	}
 
 	return toFileInfo(fullpath, entry), nil
