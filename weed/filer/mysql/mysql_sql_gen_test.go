@@ -32,6 +32,10 @@ func TestDefaultCreateTableQueryRendersValidSql(t *testing.T) {
 	if !strings.Contains(got, "`filemeta`") {
 		t.Fatalf("expected backticked table name, got: %s", got)
 	}
+	// Under a string collation "report" and "report " can be one row.
+	if !strings.Contains(got, "`name` VARBINARY(3064)") {
+		t.Fatalf("expected names compared by bytes, got: %s", got)
+	}
 }
 
 func TestEmptyUpsertTemplateFallsBackToPlainInsert(t *testing.T) {

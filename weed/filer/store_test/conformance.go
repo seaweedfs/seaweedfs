@@ -57,7 +57,7 @@ func TestFilerStoreConformance(t *testing.T, store filer.FilerStore) {
 		file("/buckets/bkt1/top.txt", 1), file("/buckets/bkt1/a/x.txt", 2), file("/buckets/bkt1/a/b/y.txt", 3),
 		file("/buckets/bkt2/top.txt", 4), dir("/buckets/bkt2/sub"), file("/buckets/bkt2/sub/deep.txt", 7),
 		dir("/topics"), file("/topics/t.log", 5), file("/root.txt", 6), dir("/buckets/bkt1/order"))
-	orderNames := []string{"B", "a", "a_b", "a%b", "aXb", "a!b", "z", "~", "é", "日本"}
+	orderNames := []string{"B", "a", "a ", " ", "a_b", "a%b", "aXb", "a!b", "z", "~", "é", "日本"}
 	for _, n := range orderNames {
 		insert(t, file("/buckets/bkt1/order/"+n, 1))
 	}
