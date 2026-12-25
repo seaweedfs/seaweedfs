@@ -622,13 +622,36 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 
 	// ETag of the marker content, empty or not
 	dirMd5 := util.Md5(dirContent)
-	if expectedMd5, _ := validateContentMd5(r.Header); len(expectedMd5) > 0 && !contentMd5Matches(util.BodyMd5Of(dirMd5, dirContent), expectedMd5) {
+	expectedMd5, md5Err := validateContentMd5(r.Header)
+	if md5Err != nil {
+		return "", s3err.ErrInvalidDigest, SSEResponseMetadata{}
+	}
+	if len(expectedMd5) > 0 && !contentMd5Matches(util.BodyMd5Of(dirMd5, dirContent), expectedMd5) {
 		return "", s3err.ErrBadDigest, SSEResponseMetadata{}
+	}
+	checksumAlgo, checksumHeaderName, checksumErrCode := detectRequestedChecksumAlgorithm(r)
+	if checksumErrCode != s3err.ErrNone {
+		return "", checksumErrCode, SSEResponseMetadata{}
+	}
+	if checksumHash := getCheckSumWriter(checksumAlgo); checksumHash != nil {
+		checksumHash.Write(dirContent)
+		expected := lookupHeaderOrQuery(r, parseRequestQuery(r), checksumHeaderName)
+		if expected != "" && expected != base64.StdEncoding.EncodeToString(checksumHash.Sum(nil)) {
+			return "", s3err.ErrBadDigest, SSEResponseMetadata{}
+		}
 	}
 	dirEtag := fmt.Sprintf("%x", dirMd5)
 	markerSize := int64(len(dirContent))
 
 	// SSE applies to marker content too — it is stored in entry.Content
+	if len(dirContent) > 0 && !IsSSECRequest(r) && r.Header.Get(s3_constants.AmzServerSideEncryption) == "" {
+		encryptionConfig, encErr := s3a.GetBucketEncryptionConfig(bucket)
+		if encErr != nil && !errors.Is(encErr, ErrNoEncryptionConfig) {
+			glog.Errorf("putDirectoryMarker: read encryption config for bucket %s: %v", bucket, encErr)
+			return "", s3err.ErrInternalError, SSEResponseMetadata{}
+		}
+		applyCopyBucketDefaultEncryptionHeaders(r, encryptionConfig)
+	}
 	sseResult, sseErrCode := s3a.handleAllSSEEncryption(r, bytes.NewReader(dirContent), 0)
 	if sseErrCode != s3err.ErrNone {
 		return "", sseErrCode, SSEResponseMetadata{}

@@ -715,31 +715,42 @@ func TestCopyDirectoryMarkerOntoItselfEventCarriesTheFilerStamp(t *testing.T) {
 // entry, not on a file "dir" inside it.
 func TestPostObjectStoresADirectoryMarker(t *testing.T) {
 	for _, tt := range []struct {
-		name string
-		body []byte
-		want int
+		name       string
+		body       []byte
+		checksum   string
+		contentMd5 string
+		refusal    string
 	}{
-		{name: "empty", body: []byte{}, want: http.StatusCreated},
-		{name: "with bytes", body: []byte("payload"), want: http.StatusCreated},
-		{name: "past what a marker holds", body: bytes.Repeat([]byte("x"), maxDirectoryMarkerContentSize+1), want: http.StatusBadRequest},
+		{name: "empty", body: []byte{}},
+		{name: "with bytes", body: []byte("payload"), checksum: "QixqFQ=="},
+		{name: "past what a marker holds", body: bytes.Repeat([]byte("x"), maxDirectoryMarkerContentSize+1), refusal: "EntityTooLarge"},
+		{name: "another checksum", body: []byte("payload"), checksum: "AAAAAA==", refusal: "BadDigest"},
+		{name: "malformed Content-MD5", body: []byte("payload"), contentMd5: "!!!", refusal: "InvalidDigest"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s3a, filer := newPostAclWriterServer(t)
+			fields := map[string]string{"success_action_status": "201", "x-amz-meta-mode": "16877"}
+			if tt.checksum != "" {
+				fields["x-amz-checksum-crc32"] = tt.checksum
+			}
+			req := newSignedPostRequestWithFile(t, "uploads/dir/", tt.body, fields)
+			if tt.contentMd5 != "" {
+				req.Header.Set("Content-Md5", tt.contentMd5)
+			}
 			rr := httptest.NewRecorder()
-			s3a.PostPolicyBucketHandler(rr, newSignedPostRequestWithFile(t, "uploads/dir/", tt.body,
-				map[string]string{"success_action_status": "201", "x-amz-meta-mode": "16877"}))
-			require.Equal(t, tt.want, rr.Code, rr.Body.String())
+			s3a.PostPolicyBucketHandler(rr, req)
 
 			filer.mu.Lock()
 			defer filer.mu.Unlock()
 			bucketDir := "/buckets/" + postAuthzBucket
 			require.Nil(t, filer.entries[bucketDir+"/uploads/dir/dir"], "the body must not land below the key")
 			marker := filer.entries[bucketDir+"/uploads/dir"]
-			if tt.want != http.StatusCreated {
-				require.Contains(t, rr.Body.String(), "<Code>EntityTooLarge</Code>")
+			if tt.refusal != "" {
+				require.Contains(t, rr.Body.String(), "<Code>"+tt.refusal+"</Code>")
 				require.Nil(t, marker)
 				return
 			}
+			require.Equal(t, http.StatusCreated, rr.Code, rr.Body.String())
 			require.NotNil(t, marker)
 			require.True(t, marker.IsDirectory)
 			require.Equal(t, string(tt.body), string(marker.Content))
@@ -750,6 +761,36 @@ func TestPostObjectStoresADirectoryMarker(t *testing.T) {
 			require.Contains(t, rr.Body.String(), "<Key>uploads/dir/</Key>")
 		})
 	}
+}
+
+// The bytes of a marker take the bucket's default encryption, from a PUT and
+// from a POST.
+func TestDirectoryMarkerTakesTheBucketDefaultEncryption(t *testing.T) {
+	aes256 := &s3_pb.EncryptionConfiguration{SseAlgorithm: "AES256"}
+	body := []byte("payload")
+	check := func(s3a *S3ApiServer, filer *ambiguousPutFiler, bucket string, handler http.HandlerFunc, req *http.Request) {
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		require.Equal(t, 2, rr.Code/100, "%s: %s", req.Method, rr.Body.String())
+		require.Equal(t, "AES256", rr.Header().Get(s3_constants.AmzServerSideEncryption), req.Method)
+
+		filer.mu.Lock()
+		marker := filer.entries["/buckets/"+bucket+"/uploads/dir"]
+		filer.mu.Unlock()
+		require.NotNil(t, marker, req.Method)
+		require.NotEqual(t, body, marker.Content, "%s stored the bytes as they came", req.Method)
+		plain, code := s3a.decryptDirectoryContent(req, marker, s3a.detectPrimarySSEType(marker))
+		require.Equal(t, s3err.ErrNone, code, req.Method)
+		require.Equal(t, body, plain, req.Method)
+	}
+
+	s3a, filer := newMultipartInitiateSSETestServer(t, aes256)
+	put := httptest.NewRequest(http.MethodPut, "/b/uploads/dir/", bytes.NewReader(body))
+	check(s3a, filer, "b", s3a.PutObjectHandler, mux.SetURLVars(put, map[string]string{"bucket": "b", "object": "uploads/dir/"}))
+
+	s3a, filer = newPostAclWriterServer(t)
+	s3a.bucketConfigCache.Set(postAuthzBucket, &BucketConfig{Name: postAuthzBucket, Encryption: aes256})
+	check(s3a, filer, postAuthzBucket, s3a.PostPolicyBucketHandler, newSignedPostRequestWithFile(t, "uploads/dir/", body, nil))
 }
 
 // A GET whose range the marker cannot satisfy answers 416 without the marker's
