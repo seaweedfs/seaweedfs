@@ -97,6 +97,20 @@ func TestIsBinaryCollation(t *testing.T) {
 	}
 }
 
+func TestNameColumnFixConvertsNonUTF8CharsetFirst(t *testing.T) {
+	direct := "MODIFY name VARBINARY(3064) NOT NULL"
+	for _, cs := range []string{"utf8mb4", "utf8mb3", "utf8", "UTF8MB4"} {
+		if got := nameColumnFix(cs); !strings.Contains(got, direct) || strings.Contains(got, "CHARACTER SET") {
+			t.Fatalf("charset %q should get the direct VARBINARY advice, got: %s", cs, got)
+		}
+	}
+	for _, cs := range []string{"latin1", "ascii", "gbk", ""} {
+		if got := nameColumnFix(cs); !strings.Contains(got, "CHARACTER SET utf8mb4 COLLATE utf8mb4_bin") {
+			t.Fatalf("charset %q must be converted to utf8mb4 before VARBINARY, got: %s", cs, got)
+		}
+	}
+}
+
 func listQueries(gen *SqlGenMysql) []string {
 	exclusive, _ := gen.GetSqlListExclusive("filemeta", "/dir", "", "%", 10)
 	inclusive, _ := gen.GetSqlListInclusive("filemeta", "/dir", "", "%", 10)
