@@ -605,6 +605,8 @@ func (s *AdminServer) GetEcVolumeDetails(volumeID uint32, sortBy string, sortOrd
 												ModifiedTime: 0, // Not available in current API
 												EcIndexBits:  ecShardInfo.EcIndexBits,
 												ShardCount:   getShardCount(ecShardInfo.EcIndexBits),
+
+												ServerAddress: pb.NewServerAddressFromDataNode(node).ToHttpAddress(),
 											}
 											shards = append(shards, ecShard)
 										}
