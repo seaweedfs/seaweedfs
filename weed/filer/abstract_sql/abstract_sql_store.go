@@ -355,10 +355,7 @@ func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Ent
 		sqlInsert := "insert"
 		sqlText, args := store.GetSqlInsert(bucket, key, meta)
 		res, err := db.ExecContext(ctx, sqlText, args...)
-		// MySQL says "duplicate entry"; PostgreSQL has SQLSTATE 23505, which
-		// aborts a transaction, so only outside one is there an update to run.
-		if err != nil && (strings.Contains(strings.ToLower(err.Error()), "duplicate entry") ||
-			ctx.Value("tx") == nil && strings.Contains(err.Error(), "SQLSTATE 23505")) {
+		if err != nil && strings.Contains(strings.ToLower(err.Error()), "duplicate entry") {
 			// now the insert failed possibly due to duplication constraints
 			sqlInsert = "falls back to update"
 			glog.V(1).InfofCtx(ctx, "insert %s %s: %v", entry.FullPath, sqlInsert, err)

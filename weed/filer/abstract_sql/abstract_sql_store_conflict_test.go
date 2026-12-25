@@ -289,34 +289,3 @@ func TestListDirectoryEntriesInATransactionThatRefusesConflicts(t *testing.T) {
 		t.Errorf("listed %v, want %v", listed, want)
 	}
 }
-
-// PostgreSQL's duplicate key, which a plain INSERT (no upsert) of a stored
-// entry meets, falls back to the update. In a transaction it has aborted it.
-func TestInsertEntryOfAStoredEntryOnPostgresUpdates(t *testing.T) {
-	duplicate := errors.New(`ERROR: duplicate key value violates unique constraint "filemeta_pkey" (SQLSTATE 23505)`)
-	for _, inTx := range []bool{false, true} {
-		d := &conflictDriver{fail: map[string]error{"INSERT": duplicate}}
-		store := conflictRefusingStore(d)
-		ctx := context.Background()
-		if inTx {
-			var err error
-			if ctx, err = store.BeginTransaction(ctx); err != nil {
-				t.Fatalf("BeginTransaction: %v", err)
-			}
-		}
-		err := store.InsertEntry(ctx, &filer.Entry{FullPath: "/dir/f"})
-		if inTx != errors.Is(err, duplicate) || !inTx && err != nil {
-			t.Errorf("in a transaction %v: InsertEntry: %v", inTx, err)
-		}
-		store.RollbackTransaction(ctx)
-		store.DB.Close()
-
-		want := []string{"INSERT entry", "UPDATE entry"}
-		if inTx {
-			want = want[:1]
-		}
-		if _, statements := d.record(); !slices.Equal(statements, want) {
-			t.Errorf("in a transaction %v: statements %q, want %q", inTx, statements, want)
-		}
-	}
-}
