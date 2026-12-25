@@ -624,11 +624,8 @@ func TestReplicatedDeleteFailsAtTheBoundWhenAReplicaNeverAnswers(t *testing.T) {
 	defer func(d time.Duration) { replicaRequestTimeout = d }(replicaRequestTimeout)
 	replicaRequestTimeout = 300 * time.Millisecond
 
-	masterFn, dialOption := startMockMasterServer(t, &mockMasterServer{
-		locations: []*master_pb.Location{{Url: strings.TrimPrefix(replica.URL, "http://")}},
-	})
+	replicas := []operation.Location{{Url: strings.TrimPrefix(replica.URL, "http://")}}
 	volumeId := needle.VolumeId(1)
-	operation.InvalidateVolumeIdLocationCache(volumeId.String())
 	r := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/1,01637037d6", nil)
 	if err := r.ParseForm(); err != nil {
 		t.Fatal(err)
@@ -638,7 +635,7 @@ func TestReplicatedDeleteFailsAtTheBoundWhenAReplicaNeverAnswers(t *testing.T) {
 	timeouts := stats.VolumeServerReplicationFailures.WithLabelValues(stats.ReplicationOpDelete, stats.FailureTimeout)
 	timeoutsBefore := testutil.ToFloat64(timeouts)
 	start := time.Now()
-	_, err := ReplicatedDelete(masterFn, dialOption, &storage.Store{}, volumeId, n, r, true)
+	_, err := ReplicatedDelete(&storage.Store{}, volumeId, n, r, replicas, true)
 	elapsed := time.Since(start)
 	select {
 	case <-received:
@@ -683,20 +680,17 @@ func TestReplicatedDeleteStillReachesAReplicaAfterAnotherFails(t *testing.T) {
 	defer other.Close()
 	defer release()
 
-	masterFn, dialOption := startMockMasterServer(t, &mockMasterServer{
-		locations: []*master_pb.Location{
-			{Url: strings.TrimPrefix(failing.URL, "http://")},
-			{Url: strings.TrimPrefix(other.URL, "http://")},
-		},
-	})
+	replicas := []operation.Location{
+		{Url: strings.TrimPrefix(failing.URL, "http://")},
+		{Url: strings.TrimPrefix(other.URL, "http://")},
+	}
 	volumeId := needle.VolumeId(1)
-	operation.InvalidateVolumeIdLocationCache(volumeId.String())
 	r := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/1,01637037d6", nil)
 	if err := r.ParseForm(); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := ReplicatedDelete(masterFn, dialOption, &storage.Store{}, volumeId, &needle.Needle{Id: 1}, r, true); err == nil {
+	if _, err := ReplicatedDelete(&storage.Store{}, volumeId, &needle.Needle{Id: 1}, r, replicas, true); err == nil {
 		t.Fatal("a replica that failed the delete cannot ack it")
 	}
 	select {
@@ -707,6 +701,60 @@ func TestReplicatedDeleteStillReachesAReplicaAfterAnotherFails(t *testing.T) {
 	release()
 	if err := <-gaveUp; err != nil {
 		t.Fatalf("the delete to the other replica was given up when the first replica failed: %v", err)
+	}
+}
+
+// TestReplicatedDeleteRefusesInsecureAuthorizationBeforeTheLocalDelete: a
+// delete whose JWT may not go to the replicas over plain HTTP fails before the
+// needle is deleted here, so no copy goes on one side only.
+func TestReplicatedDeleteRefusesInsecureAuthorizationBeforeTheLocalDelete(t *testing.T) {
+	var replicaDeletes atomic.Int32
+	replica := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		replicaDeletes.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer replica.Close()
+	replicas := []operation.Location{{Url: strings.TrimPrefix(replica.URL, "http://")}}
+	store := newReplicateTestStore(t, t.TempDir())
+	vid := needle.VolumeId(27)
+	if err := store.AddVolume(vid, "", storage.NeedleMapInMemory, "001", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("delete me")
+	stored := &needle.Needle{Id: 1, Cookie: 0x37d6, Data: data, Checksum: needle.NewCRC(data), Ttl: needle.EMPTY_TTL}
+	if _, err := store.WriteVolumeNeedle(vid, stored, false, false); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("http://127.0.0.1:8080/%d,01000037d6", vid), nil)
+	r.AddCookie(&http.Cookie{Name: "AT", Value: "token"})
+	if err := r.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := ReplicatedDelete(store, vid, &needle.Needle{Id: 1, Cookie: 0x37d6}, r, replicas, false)
+	if err == nil || !strings.Contains(err.Error(), "without HTTPS") {
+		t.Fatalf("ReplicatedDelete = %v, want the HTTPS refusal", err)
+	}
+	if got := replicaDeletes.Load(); got != 0 {
+		t.Errorf("replica received %d deletes", got)
+	}
+	if _, err := store.ReadVolumeNeedle(vid, &needle.Needle{Id: 1, Cookie: 0x37d6}, nil, nil); err != nil {
+		t.Errorf("the local needle is gone after a refused delete: %v", err)
+	}
+}
+
+// TestDeleteAuthorizationRefusal: only a delete that carries a JWT and has a
+// remote replica to forward it to is refused without verified HTTPS.
+func TestDeleteAuthorizationRefusal(t *testing.T) {
+	replicas := []operation.Location{{Url: "127.0.0.1:8081"}}
+	if err := DeleteAuthorizationRefusal("", replicas); err != nil {
+		t.Errorf("delete without a JWT refused: %v", err)
+	}
+	if err := DeleteAuthorizationRefusal("token", nil); err != nil {
+		t.Errorf("delete with no remote replica refused: %v", err)
+	}
+	if err := DeleteAuthorizationRefusal("token", replicas); err == nil || !strings.Contains(err.Error(), "without HTTPS") {
+		t.Errorf("DeleteAuthorizationRefusal = %v, want the HTTPS refusal", err)
 	}
 }
 
