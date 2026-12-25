@@ -19,6 +19,8 @@ import (
 type pubSubServer struct {
 	*pstest.Server
 	publishes atomic.Int32
+	// hold, when set, gets a channel from each publish, which waits for it to close
+	hold chan chan struct{}
 }
 
 func newPubSubServer(t *testing.T) *pubSubServer {
@@ -32,6 +34,11 @@ func newPubSubServer(t *testing.T) *pubSubServer {
 // React counts a publish and leaves its answer to the server.
 func (s *pubSubServer) React(any) (bool, any, error) {
 	s.publishes.Add(1)
+	if s.hold != nil {
+		release := make(chan struct{})
+		s.hold <- release
+		<-release
+	}
 	return false, nil, nil
 }
 
@@ -121,18 +128,23 @@ func TestGooglePubSubSendFailsWithoutItsTopicAndAfterClose(t *testing.T) {
 	}
 }
 
-func TestGooglePubSubSendReportsClosedWhenClosedMidSend(t *testing.T) {
+func TestGooglePubSubCloseLetsASendInFlightFinish(t *testing.T) {
 	server := newPubSubServer(t)
 	server.createTopic(t)
+	server.hold = make(chan chan struct{})
 	dest := pubSubDestination(t)
-	publisher, err := dest.open()
-	if err != nil {
+	sent := make(chan error, 1)
+	go func() { sent <- dest.Send(context.Background(), []*schema_pb.RecordValue{namedRecord("a")}) }()
+	release := <-server.hold
+	if err := dest.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Close stopping the publisher between open and publish
-	publisher.Stop()
-	if err := dest.Send(context.Background(), []*schema_pb.RecordValue{namedRecord("a")}); !errors.Is(err, errDestinationClosed) {
-		t.Fatalf("Send = %v on a stopped publisher, want %v", err, errDestinationClosed)
+	close(release)
+	if err := <-sent; err != nil {
+		t.Fatalf("Send = %v across Close, want it delivered", err)
+	}
+	if got := server.bodies(); len(got) != 1 {
+		t.Fatalf("topic holds %q, want the one record", got)
 	}
 }
 
@@ -150,8 +162,7 @@ func TestForwarderDeliversAGooglePubSubTargetOnceItsTopicExists(t *testing.T) {
 		names = append(names, bodyNames(t, body)...)
 	}
 	slices.Sort(names)
-	// a batch that failed in part is sent again whole
-	if names = slices.Compact(names); !slices.Equal(names, []string{"a", "b", "c"}) {
+	if !slices.Equal(names, []string{"a", "b", "c"}) {
 		t.Fatalf("topic holds %v", names)
 	}
 }
