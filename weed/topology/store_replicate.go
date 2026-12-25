@@ -314,21 +314,8 @@ func replicaDeadlineError(ctx context.Context, bound time.Duration, err error) e
 }
 
 // DeleteAuthorizationRefusal refuses a client delete whose JWT would go to a
-// remote replica of volumeId without verified HTTPS, before the delete cancels
-// or deletes anything.
-func DeleteAuthorizationRefusal(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, store *storage.Store, volumeId needle.VolumeId, r *http.Request) error {
-	jwt := security.GetJwt(r)
-	if jwt == "" || util_http.GetGlobalHttpClient().IsTLSVerified() {
-		return nil
-	}
-	remoteLocations, err := GetRemoteReplications(store, grpcDialOption, volumeId, masterFn)
-	if err != nil {
-		return err
-	}
-	return deleteAuthorizationRefusal(jwt, remoteLocations)
-}
-
-func deleteAuthorizationRefusal(jwt security.EncodedJwt, remoteLocations []operation.Location) error {
+// remote replica without verified HTTPS.
+func DeleteAuthorizationRefusal(jwt security.EncodedJwt, remoteLocations []operation.Location) error {
 	if jwt == "" || len(remoteLocations) == 0 || util_http.GetGlobalHttpClient().IsTLSVerified() {
 		return nil
 	}
@@ -336,23 +323,14 @@ func deleteAuthorizationRefusal(jwt security.EncodedJwt, remoteLocations []opera
 }
 
 // ReplicatedDelete deletes a needle from the local volume and sends delete
-// requests to all remote replica locations; with alreadyDeleted the needle is
-// already gone here and only the replicas are asked. Replica deletes use
+// requests to remoteLocations; with alreadyDeleted the needle is already gone
+// here and only the replicas are asked. Replica deletes use
 // context.Background() so that a client disconnect does not orphan replica
 // deletes.
-func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, store *storage.Store, volumeId needle.VolumeId, n *needle.Needle, r *http.Request, alreadyDeleted bool) (size types.Size, err error) {
+func ReplicatedDelete(store *storage.Store, volumeId needle.VolumeId, n *needle.Needle, r *http.Request, remoteLocations []operation.Location, alreadyDeleted bool) (size types.Size, err error) {
 
 	//check JWT
 	jwt := security.GetJwt(r)
-
-	var remoteLocations []operation.Location
-	if r.FormValue("type") != "replicate" {
-		remoteLocations, err = GetRemoteReplications(store, grpcDialOption, volumeId, masterFn)
-		if err != nil {
-			glog.V(0).Infoln(err)
-			return
-		}
-	}
 
 	replicaCount := len(remoteLocations)
 
@@ -370,7 +348,7 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 
 	// Refused before the local delete, so a forward that cannot be sent fails
 	// the delete while every copy is still there.
-	if err = deleteAuthorizationRefusal(jwt, remoteLocations); err != nil {
+	if err = DeleteAuthorizationRefusal(jwt, remoteLocations); err != nil {
 		return
 	}
 

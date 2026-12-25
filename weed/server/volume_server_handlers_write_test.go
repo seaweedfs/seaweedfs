@@ -483,6 +483,34 @@ func TestDeleteHandlerRetryReachesTheReplicaAfterAFailedFanOut(t *testing.T) {
 	}
 }
 
+// A delete whose JWT may not go to the replica over plain HTTP is refused
+// before anything is deleted, a manifest's chunks included, so every copy
+// keeps the needle.
+func TestDeleteHandlerRefusesAnInsecureForwardBeforeDeleting(t *testing.T) {
+	vid := needle.VolumeId(849300204)
+	vs, forwards := newReplicatedUploadServer(t, vid)
+	for key, manifest := range []bool{false, true} {
+		fid := needle.NewFileId(vid, uint64(key+1), 0x1234)
+		n := &needle.Needle{Id: fid.Key, Cookie: fid.Cookie, Data: []byte("not-json")}
+		if manifest {
+			n.SetIsChunkManifest()
+		}
+		n.Checksum = needle.NewCRC(n.Data)
+		_, err := vs.store.WriteVolumeNeedle(vid, n, true, false)
+		require.NoError(t, err)
+
+		r := httptest.NewRequest(http.MethodDelete, "/"+fid.String(), nil)
+		r.AddCookie(&http.Cookie{Name: "AT", Value: "token"})
+		resp := httptest.NewRecorder()
+		vs.DeleteHandler(resp, r)
+		require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+		require.Contains(t, resp.Body.String(), "without HTTPS")
+		require.Zero(t, forwards.Load())
+		_, err = vs.store.ReadVolumeNeedle(vid, &needle.Needle{Id: fid.Key, Cookie: fid.Cookie}, nil, nil)
+		require.NoError(t, err)
+	}
+}
+
 // A batch delete that skips the cookie check still cancels the in-flight
 // writes of the file id it names, and only those.
 func TestBatchDeleteCancelsAWriteInItsFsyncWindow(t *testing.T) {

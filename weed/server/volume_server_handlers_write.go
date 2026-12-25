@@ -220,8 +220,15 @@ func (vs *VolumeServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	isReplicate := r.FormValue("type") == "replicate"
 	v := vs.store.GetVolume(volumeId)
 	replicated := v != nil && v.ReplicaPlacement.GetCopyCount() > 1
+	// Looked up before the delete cancels or deletes anything, so a failed
+	// lookup or a refused forward leaves every copy as it was.
+	var remoteLocations []operation.Location
 	if !isReplicate && replicated {
-		if err := topology.DeleteAuthorizationRefusal(vs.GetMaster, vs.grpcDialOption, vs.store, volumeId, r); err != nil {
+		var err error
+		if remoteLocations, err = topology.GetRemoteReplications(vs.store, vs.grpcDialOption, volumeId, vs.GetMaster); err == nil {
+			err = topology.DeleteAuthorizationRefusal(security.GetJwt(r), remoteLocations)
+		}
+		if err != nil {
 			writeDeleteResult(err, 0, w, r)
 			return
 		}
@@ -242,7 +249,7 @@ func (vs *VolumeServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 		// a retry of a delete whose replica fan-out failed finds nothing here,
 		// but the other replicas may still hold the needle
 		if !isReplicate && replicated {
-			if _, err := topology.ReplicatedDelete(vs.GetMaster, vs.grpcDialOption, vs.store, volumeId, n, r, true); err != nil {
+			if _, err := topology.ReplicatedDelete(vs.store, volumeId, n, r, remoteLocations, true); err != nil {
 				writeDeleteResult(err, 0, w, r)
 				return
 			}
@@ -266,7 +273,7 @@ func (vs *VolumeServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	_, err := topology.ReplicatedDelete(vs.GetMaster, vs.grpcDialOption, vs.store, volumeId, n, r, false)
+	_, err := topology.ReplicatedDelete(vs.store, volumeId, n, r, remoteLocations, false)
 
 	writeDeleteResult(err, count, w, r)
 
