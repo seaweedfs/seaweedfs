@@ -1448,7 +1448,11 @@ func persistRenamedGroup(ctx context.Context, cm *credential.CredentialManager, 
 		}
 		return err
 	}
-	return removeGroup(ctx, cm, oldName, policyNames)
+	if err := removeGroup(ctx, cm, oldName, policyNames); err != nil {
+		glog.Warningf("group %s is renamed to %s but is still stored under its old name; delete group %s to finish: %v", oldName, newName, oldName, err)
+		return err
+	}
+	return nil
 }
 
 // createEmptyGroup creates a group that has nothing yet, not even the inline policies that an

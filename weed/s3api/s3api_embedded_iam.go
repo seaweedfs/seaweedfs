@@ -224,7 +224,11 @@ func (e *EmbeddedIamApi) persistRenamedGroup(ctx context.Context, s3cfg *iam_pb.
 		}
 		return err
 	}
-	return e.removeGroup(ctx, oldName, policyNames)
+	if err := e.removeGroup(ctx, oldName, policyNames); err != nil {
+		glog.Warningf("group %s is renamed to %s but is still stored under its old name; delete group %s to finish: %v", oldName, newName, oldName, err)
+		return err
+	}
+	return nil
 }
 
 // createEmptyGroup creates a group that has nothing yet, not even the inline policies that an
