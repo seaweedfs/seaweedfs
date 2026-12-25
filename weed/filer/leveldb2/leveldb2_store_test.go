@@ -185,6 +185,7 @@ func TestListingLeavesOutChunks(t *testing.T) {
 	if err := store.initialize(t.TempDir(), 2); err != nil {
 		t.Fatal(err)
 	}
+	defer store.Shutdown()
 	store_test.TestListingLeavesOutChunks(t, store, "/chunks")
 }
 
