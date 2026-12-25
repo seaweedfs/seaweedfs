@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -62,6 +63,17 @@ func TestCreateMakesADirectoryAnotherFilerDeleted(t *testing.T) {
 				requireNoOrphans(t, rows)
 			})
 		}
+	}
+}
+
+// The filer says so, for a mount to ask an older one to check the parents.
+func TestFilerAdvertisesThatACreateChecksItsDirectory(t *testing.T) {
+	resp, err := newCheckWithMasterFilerServer().GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+	if err != nil {
+		t.Fatalf("GetFilerConfiguration: %v", err)
+	}
+	if !slices.Contains(resp.GetCapabilities(), filer_pb.CapabilityCreateChecksDirectory) {
+		t.Fatalf("capabilities %v lack %q", resp.GetCapabilities(), filer_pb.CapabilityCreateChecksDirectory)
 	}
 }
 

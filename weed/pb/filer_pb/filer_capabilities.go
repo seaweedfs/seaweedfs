@@ -6,6 +6,13 @@ package filer_pb
 // filer omits it, and creates the entry an append names.
 const CapabilityAppendConditions = "append-conditions"
 
+// CapabilityCreateChecksDirectory is the capability a filer reports in
+// GetFilerConfigurationResponse.capabilities when CreateEntry looks for the
+// directory of a new entry even with skip_check_parent_directory, and makes it
+// again if it is gone. An older filer omits it, and stores the entry below a
+// directory that does not exist, where no listing shows it.
+const CapabilityCreateChecksDirectory = "create-checks-directory"
+
 // CapabilityRenameNoReplace is the capability a filer reports in
 // GetFilerConfigurationResponse.capabilities when StreamRenameEntry checks
 // fail_if_target_exists and says so in fail_if_target_exists_checked. An older

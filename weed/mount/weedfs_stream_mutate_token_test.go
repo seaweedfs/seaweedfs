@@ -450,6 +450,8 @@ func TestStreamMutateTokenReplacedWhileOpeningIsNotUsed(t *testing.T) {
 		return "token-b", nil
 	}
 	wfs, fake := newTokenMutateMount(t, source)
+	// Known, so that asking for them does not take the first token.
+	wfs.filerCaps.Store(&filerCapabilities{names: []string{filer_pb.CapabilityCreateChecksDirectory}})
 	if err := createThroughMount(wfs, "first"); err != nil {
 		t.Fatalf("create: %v", err)
 	}

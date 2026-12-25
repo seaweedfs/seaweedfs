@@ -47,3 +47,15 @@ func (wfs *WFS) filerHasCapability(ctx context.Context, name string) (bool, erro
 	wfs.filerCaps.Store(&filerCapabilities{names: got, readAt: time.Now()})
 	return slices.Contains(got, name), nil
 }
+
+// checkDirectoryOn has the filer check the directory of a create, unless it
+// does so by itself. The mount has found the directory, but hears up to a
+// quarter of a second late of one that another mount deleted or moved away. A
+// filer with CapabilityCreateChecksDirectory notices. An older one stores the
+// entry where no listing shows it, unless it is asked to check the parents,
+// and then makes the directory again as well.
+func (wfs *WFS) checkDirectoryOn(ctx context.Context, request *filer_pb.CreateEntryRequest) {
+	if checks, err := wfs.filerHasCapability(ctx, filer_pb.CapabilityCreateChecksDirectory); err != nil || !checks {
+		request.SkipCheckParentDirectory = false
+	}
+}
