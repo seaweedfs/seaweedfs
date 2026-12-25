@@ -800,7 +800,7 @@ func TestIamApiRefusesUnusableNames(t *testing.T) {
 		rr := httptest.NewRecorder()
 		srv.DoActions(rr, req)
 		assert.Equal(t, http.StatusBadRequest, rr.Code, params.Encode())
-		assert.Contains(t, rr.Body.String(), "InvalidInput", params.Encode())
+		assert.Contains(t, rr.Body.String(), "ValidationError", params.Encode())
 	}
 }
 

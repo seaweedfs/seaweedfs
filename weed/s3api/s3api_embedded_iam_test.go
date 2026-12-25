@@ -3182,7 +3182,7 @@ func TestEmbeddedIamRefusesUnusableNames(t *testing.T) {
 	} {
 		_, iamErr := api.ExecuteAction(context.Background(), params, false, "")
 		require.NotNil(t, iamErr, params.Encode())
-		assert.Equal(t, "InvalidInput", iamErr.Code, params.Encode())
+		assert.Equal(t, "ValidationError", iamErr.Code, params.Encode())
 	}
 }
 

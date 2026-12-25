@@ -24,7 +24,7 @@ func CredentialErrToIamErrCode(err error) string {
 		errors.Is(err, credential.ErrGroupNotFound):
 		return iam.ErrCodeNoSuchEntityException
 	case errors.Is(err, credential.ErrInvalidName):
-		return iam.ErrCodeInvalidInputException
+		return "ValidationError"
 	default:
 		return iam.ErrCodeServiceFailureException
 	}

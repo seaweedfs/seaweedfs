@@ -674,7 +674,7 @@ func (e *EmbeddedIamApi) UpdateUser(ctx context.Context, s3cfg *iam_pb.S3ApiConf
 		return resp, nil
 	}
 	if err := credential.ValidateUserOrGroupName(newUserName); err != nil {
-		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+		return resp, &iamError{Code: "ValidationError", Error: err}
 	}
 
 	// Check for name collision before renaming
@@ -2471,7 +2471,7 @@ func (e *EmbeddedIamApi) UpdateGroup(s3cfg *iam_pb.S3ApiConfiguration, values ur
 			rename := newName != "" && newName != g.Name
 			if rename {
 				if err := credential.ValidateUserOrGroupName(newName); err != nil {
-					return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+					return resp, &iamError{Code: "ValidationError", Error: err}
 				}
 				for _, other := range s3cfg.Groups {
 					if other.Name == newName {

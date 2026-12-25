@@ -23,7 +23,7 @@ func (iama *IamApiServer) CreateGroup(s3cfg *iam_pb.S3ApiConfiguration, values u
 		return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("GroupName is required")}
 	}
 	if err := credential.ValidateUserOrGroupName(groupName); err != nil {
-		return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+		return resp, &IamError{Code: "ValidationError", Error: err}
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
@@ -83,7 +83,7 @@ func (iama *IamApiServer) UpdateGroup(s3cfg *iam_pb.S3ApiConfiguration, values u
 			newName := values.Get("NewGroupName")
 			if newName != "" && newName != g.Name {
 				if err := credential.ValidateUserOrGroupName(newName); err != nil {
-					return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+					return resp, &IamError{Code: "ValidationError", Error: err}
 				}
 				for _, other := range s3cfg.Groups {
 					if other.Name == newName {
