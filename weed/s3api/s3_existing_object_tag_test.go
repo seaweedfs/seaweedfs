@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -800,6 +801,78 @@ func TestExistingObjectTagAllowDecidedOnObjectTags(t *testing.T) {
 	}
 }
 
+// An Allow without a condition on the tags does not wait for them.
+func TestAllowBesidesExistingObjectTagAllowSkipsEntryLookup(t *testing.T) {
+	const bucket = "tag-bucket"
+	iam := &IdentityAccessManagement{policyEngine: NewBucketPolicyEngine()}
+	require.NoError(t, iam.policyEngine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::`+bucket+`/open/*"},
+		{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::`+bucket+`/*",
+		 "Condition":{"StringNotEquals":{"s3:ExistingObjectTag/class":"secret"}}}]}`))
+	lookups := 0
+	iam.objectEntryForPolicy = func(*http.Request, string, string) (map[string][]byte, bool) {
+		lookups++
+		return nil, false
+	}
+	evaluate := func(key string) (bool, error) {
+		_, allowed, _, err := iam.evaluateBucketPolicy(bucket, "/"+key, string(s3_constants.ACTION_READ), "*", httptest.NewRequest(http.MethodGet, "/"+bucket+"/"+key, nil), nil)
+		return allowed, err
+	}
+	allowed, err := evaluate("open/a.txt")
+	require.NoError(t, err)
+	assert.True(t, allowed)
+	assert.Zero(t, lookups)
+
+	allowed, err = evaluate("other/a.txt")
+	assert.False(t, allowed)
+	assert.Error(t, err, "without the tags the policy has no answer")
+}
+
+// The object can change between the check at the door and the read. If the
+// Allow on its tags does not hold for what was read, only what the identity
+// may do by itself still counts.
+func TestRecheckAfterExistingObjectTagAllow(t *testing.T) {
+	const bucket = "tag-bucket"
+	s3a := &S3ApiServer{policyEngine: NewBucketPolicyEngine(), iam: &IdentityAccessManagement{}}
+	require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[{
+		"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::`+bucket+`/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/class":"public"}}}]}`))
+	tagged := func(class string) map[string][]byte {
+		return map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(class)}
+	}
+	actions := []struct {
+		method, query, action string
+		needs                 Action
+	}{
+		{http.MethodGet, "", s3_constants.ACTION_READ, s3_constants.ACTION_READ},
+		{http.MethodGet, "?tagging", s3_constants.S3_ACTION_GET_OBJECT_TAGGING, s3_constants.ACTION_READ},
+		{http.MethodPut, "?tagging", s3_constants.S3_ACTION_PUT_OBJECT_TAGGING, s3_constants.ACTION_TAGGING},
+		{http.MethodGet, "?acl", s3_constants.S3_ACTION_GET_OBJECT_ACL, s3_constants.ACTION_READ_ACP},
+		{http.MethodPut, "?acl", s3_constants.S3_ACTION_PUT_OBJECT_ACL, s3_constants.ACTION_WRITE_ACP},
+		{http.MethodDelete, "", s3_constants.ACTION_WRITE, s3_constants.ACTION_WRITE},
+	}
+	for _, tt := range actions {
+		for _, granted := range []bool{false, true} {
+			identity := &Identity{Name: "reader", Account: &AccountAdmin}
+			if granted {
+				identity.Actions = []Action{tt.needs}
+			}
+			r := httptest.NewRequest(tt.method, "/"+bucket+"/a.txt"+tt.query, nil)
+			r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), identity))
+			recheck := func(entry map[string][]byte) s3err.ErrorCode {
+				return s3a.recheckPolicyWithObjectEntry(r, bucket, "a.txt", tt.action, entry, "test")
+			}
+			changed := s3err.ErrAccessDenied
+			if granted {
+				changed = s3err.ErrNone
+			}
+			name := fmt.Sprintf("%s %s granted=%v", tt.method, tt.action, granted)
+			assert.Equal(t, s3err.ErrNone, recheck(tagged("public")), name)
+			assert.Equal(t, changed, recheck(tagged("secret")), name)
+			assert.Equal(t, changed, recheck(nil), "%s, no tags", name)
+		}
+	}
+}
+
 // Only a Deny that reads the object's tags costs an entry lookup.
 func TestDenyWithoutExistingObjectTagSkipsEntryLookup(t *testing.T) {
 	const bucket = "ip-bucket"
@@ -923,4 +996,8 @@ func TestServedObjectEntryKeepsTheTagsAuthorized(t *testing.T) {
 	served, found := servedObjectEntry(req, "scan-bucket", "/a.txt")
 	require.True(t, found)
 	assert.Equal(t, "CLEAN", string(served[s3_constants.AmzObjectTaggingPrefix+"ScanStatus"]))
+
+	// They say nothing about another version, which DeleteObjects can name too.
+	_, found = servedObjectEntry(objectKeyPolicyRequest(req, http.MethodDelete, "scan-bucket", "a.txt", "v2"), "scan-bucket", "/a.txt")
+	assert.False(t, found)
 }

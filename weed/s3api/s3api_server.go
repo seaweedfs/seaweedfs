@@ -754,6 +754,9 @@ func (s3a *S3ApiServer) checkPolicyWithEntry(r *http.Request, bucket, object, ac
 //
 // Returns s3err.ErrNone if allowed, or an error code if denied or on error.
 func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, object, action string, objectEntry map[string][]byte, handlerName string) s3err.ErrorCode {
+	if objectEntry == nil {
+		objectEntry = map[string][]byte{} // read, and without tags
+	}
 	recordServedObjectEntry(r, bucket, object, objectEntry)
 	if isAnonymousObjectRead(r) {
 		// Refined like writeAnonymousAwareNotFound's masked miss, so a denied
@@ -775,8 +778,31 @@ func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, ob
 		}
 	}
 	principal := buildPrincipalARN(identity, r)
-	errCode, _ := s3a.checkPolicyWithEntry(r, bucket, object, action, principal, objectEntry)
+	errCode, evaluated := s3a.checkPolicyWithEntry(r, bucket, object, action, principal, objectEntry)
+	if errCode == s3err.ErrNone && !evaluated && identity != nil &&
+		s3a.policyEngine != nil && s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectAllow) {
+		// An Allow on the tags may have let the request in, and the object
+		// changed since. What is left is what the identity itself may do.
+		return s3a.iam.VerifyActionPermission(r, identity, routeAction(action), bucket, object)
+	}
 	return errCode
+}
+
+// routeAction returns the action that let a request in at its route, which is
+// all a legacy identity has, for the S3 action a metadata handler rechecks.
+func routeAction(action string) Action {
+	switch {
+	case !strings.HasPrefix(action, "s3:"):
+		return Action(action)
+	case strings.HasSuffix(action, "Acl") && strings.HasPrefix(action, "s3:Put"):
+		return ACTION_WRITE_ACP
+	case strings.HasSuffix(action, "Acl"):
+		return ACTION_READ_ACP
+	case strings.HasPrefix(action, "s3:Get"):
+		return ACTION_READ
+	default:
+		return ACTION_TAGGING
+	}
 }
 
 // checkVersionReadGrant enforces the version read grant AWS requires alongside

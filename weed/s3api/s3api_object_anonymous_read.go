@@ -156,7 +156,7 @@ func (s3a *S3ApiServer) authorizeAnonymousBucketList(r *http.Request, bucket str
 	}
 	policyAllowed = allowed
 	if !policyAllowed {
-		code, allowed = s3a.checkPolicyWithEntry(readReq, bucket, object, string(s3_constants.ACTION_READ), principal, nil)
+		code, allowed = s3a.checkPolicyWithEntry(readReq, bucket, object, string(s3_constants.ACTION_READ), principal, map[string][]byte{})
 		if code != s3err.ErrNone {
 			return code
 		}

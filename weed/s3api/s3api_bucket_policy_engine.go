@@ -145,10 +145,11 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 
 	// Evaluate using the policy engine
 	args := &policy_engine.PolicyEvaluationArgs{
-		Action:      s3Action,
-		Resource:    resource,
-		Principal:   principal,
-		ObjectEntry: objectEntry,
+		Action:       s3Action,
+		Resource:     resource,
+		Principal:    principal,
+		ObjectEntry:  objectEntry,
+		ObjectUnread: objectEntry == nil,
 	}
 
 	// glog.V(4).Infof("EvaluatePolicy [Wrapper]: bucket=%s, resource=%s, action=%s, principal=%s",

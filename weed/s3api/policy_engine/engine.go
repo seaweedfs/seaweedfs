@@ -121,14 +121,18 @@ func (engine *PolicyEngine) HasExistingObjectTagCondition(bucketName string, eff
 		return false
 	}
 	for _, stmt := range context.policy.Statements {
-		if stmt.Statement.Effect != effect {
-			continue
+		if stmt.Statement.Effect == effect && stmt.dependsOnObjectTags() {
+			return true
 		}
-		for _, conditionMap := range stmt.Statement.Condition {
-			for key := range conditionMap {
-				if strings.HasPrefix(CanonicalConditionKey(key), ExistingObjectTagPrefix) {
-					return true
-				}
+	}
+	return false
+}
+
+func (stmt *CompiledStatement) dependsOnObjectTags() bool {
+	for _, conditionMap := range stmt.Statement.Condition {
+		for key := range conditionMap {
+			if strings.HasPrefix(CanonicalConditionKey(key), ExistingObjectTagPrefix) {
+				return true
 			}
 		}
 	}
@@ -279,6 +283,10 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		if matchedNotPrincipal {
 			return false
 		}
+	}
+
+	if args.ObjectUnread && stmt.Statement.Effect == PolicyEffectAllow && stmt.dependsOnObjectTags() {
+		return false
 	}
 
 	// Check conditions

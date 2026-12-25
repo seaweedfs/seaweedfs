@@ -309,6 +309,9 @@ type PolicyEvaluationArgs struct {
 	// Tags are stored with s3_constants.AmzObjectTaggingPrefix (X-Amz-Tagging-) prefix.
 	// Can be nil for bucket-level operations or when object doesn't exist.
 	ObjectEntry map[string][]byte
+	// ObjectUnread says that the object was not read yet. An Allow that
+	// depends on its tags does not count then.
+	ObjectUnread bool
 	// Claims are JWT claims for jwt:* policy variables (can be nil)
 	Claims map[string]interface{}
 	// InheritedSSEAlgorithm is the canonical SSE algorithm ("AES256" or "aws:kms")
