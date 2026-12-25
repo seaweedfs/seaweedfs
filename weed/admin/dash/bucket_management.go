@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -373,9 +374,8 @@ func (s *AdminServer) CreateBucket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate bucket name (basic validation)
-	if len(req.Name) < 3 || len(req.Name) > 63 {
-		writeJSONError(w, http.StatusBadRequest, "Bucket name must be between 3 and 63 characters")
+	if err := s3bucket.VerifyS3BucketName(req.Name); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
