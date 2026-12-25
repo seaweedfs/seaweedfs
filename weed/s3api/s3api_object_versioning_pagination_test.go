@@ -2,6 +2,10 @@ package s3api
 
 import (
 	"context"
+	"fmt"
+	"path"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -201,48 +205,77 @@ func TestListObjectVersionsNullObjectSiblingReadError(t *testing.T) {
 	}
 }
 
-// The listed page tells whether an object has a .versions sibling; only a name
-// past the end of the page is looked up.
+// The listed page tells whether an object has a .versions sibling, unless the
+// sibling can be on another page. Elasticsearch does not list by name.
 func TestListObjectVersionsFindsSiblingsInThePage(t *testing.T) {
-	plain := func(name string) *filer_pb.Entry {
-		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Mtime: 1}}
-	}
-	client := &testFilerClient{entriesByDir: map[string][]*filer_pb.Entry{
-		"/buckets/b": {
-			plain("a"), versionedDir("a", "a1"), plain("b"), // b.versions is on the next page
-			plain("b-1"), versionedDir("b", "b1"), plain("c"),
-			plain("d"),
-		},
-		"/buckets/b/a.versions": {versionFile("a1", false)},
-		"/buckets/b/b.versions": {versionFile("b1", false)},
-	}}
-	list := clientLister(client)
-	var lookups []string
-	var versions []interface{}
-	vc := &versionCollector{
-		s3a: &S3ApiServer{option: &S3ApiServerOption{BucketsPath: "/buckets"}},
-		list: func(dir, prefix, start string, inclusive bool, limit uint32) ([]*filer_pb.Entry, bool, error) {
-			return list(dir, prefix, start, inclusive, 3)
-		},
-		getEntry: func(dir, name string) (*filer_pb.Entry, error) {
-			lookups = append(lookups, name)
-			return clientLookup(client)(dir, name)
-		},
-		bucket:           "b",
-		processedObjects: map[string]bool{},
-		seenVersionIds:   map[string]bool{},
-		allVersions:      &versions,
-	}
-	require.NoError(t, vc.collectVersions("/buckets/b", ""))
-
-	latest := map[string]bool{}
-	for _, v := range versions {
-		if v, ok := v.(*VersionEntry); ok {
-			latest[v.Key+":"+v.VersionId] = v.IsLatest
+	var byName []*filer_pb.Entry
+	want := map[string]bool{}
+	for i := range 40 {
+		key := fmt.Sprintf("key%02d", i)
+		byName = append(byName, &filer_pb.Entry{Name: key, Attributes: &filer_pb.FuseAttributes{Mtime: 1}})
+		versioned := i%7 == 5
+		want[key+":null"] = !versioned
+		if versioned {
+			byName = append(byName, versionedDir(key, key+"v"))
+			want[key+":"+key+"v"] = true
 		}
 	}
-	assert.Equal(t, map[string]bool{"a:null": false, "a:a1": true, "b:null": false, "b:b1": true, "b-1:null": true, "c:null": true, "d:null": true}, latest)
-	assert.Equal(t, []string{"b.versions", "c.versions"}, lookups)
+	otherOrder := slices.Clone(byName)
+	slices.SortStableFunc(otherOrder, func(a, b *filer_pb.Entry) int { return len(a.Name) - len(b.Name) })
+	slices.Reverse(otherOrder[:40])
+
+	for _, tc := range []struct {
+		name     string
+		entries  []*filer_pb.Entry
+		pageSize int
+		lookups  int // -1: any number
+	}{
+		{"by name, one page", byName, 100, 0},
+		{"by name, several pages", byName, 22, 3}, // key19 and key38 end a page, key39 is alone on the last
+		{"by name, short pages", byName, 3, -1},
+		{"other order, one page", otherOrder, 100, 0},
+		{"other order, several pages", otherOrder, 22, -1},
+		{"other order, short pages", otherOrder, 3, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookups := 0
+			var versions []interface{}
+			vc := &versionCollector{
+				s3a: &S3ApiServer{option: &S3ApiServerOption{BucketsPath: "/buckets"}},
+				list: func(dir, prefix, start string, inclusive bool, limit uint32) ([]*filer_pb.Entry, bool, error) {
+					if key, ok := strings.CutSuffix(dir, s3_constants.VersionsFolder); ok {
+						return []*filer_pb.Entry{versionFile(path.Base(key)+"v", false)}, true, nil
+					}
+					rest := tc.entries[slices.IndexFunc(tc.entries, func(e *filer_pb.Entry) bool { return e.Name == start })+1:]
+					return rest[:min(len(rest), tc.pageSize)], len(rest) <= tc.pageSize, nil
+				},
+				getEntry: func(dir, name string) (*filer_pb.Entry, error) {
+					lookups++
+					for _, e := range tc.entries {
+						if e.Name == name {
+							return e, nil
+						}
+					}
+					return nil, filer_pb.ErrNotFound
+				},
+				bucket:           "b",
+				processedObjects: map[string]bool{},
+				seenVersionIds:   map[string]bool{},
+				allVersions:      &versions,
+			}
+			require.NoError(t, vc.collectVersions("/buckets/b", ""))
+
+			latest := map[string]bool{}
+			for _, v := range versions {
+				v := v.(*VersionEntry)
+				latest[v.Key+":"+v.VersionId] = v.IsLatest
+			}
+			assert.Equal(t, want, latest)
+			if tc.lookups >= 0 {
+				assert.Equal(t, tc.lookups, lookups, "lookups")
+			}
+		})
+	}
 }
 
 func itemId(item versionListItem) string {

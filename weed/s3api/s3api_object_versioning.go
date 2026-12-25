@@ -888,15 +888,35 @@ func (vc *versionCollector) processExplicitDirectory(entryPath string, entry *fi
 	*vc.allVersions = append(*vc.allVersions, versionEntry)
 }
 
-// listedPage is one page of a folder's listing, in name order.
+// listedPage is one page of a folder's listing.
 type listedPage struct {
 	entries []*filer_pb.Entry
+	whole   bool // the folder has no other entries
 	isLast  bool
+	byName  bool // the store lists in name order
 }
 
-// find returns the page's entry with the name, nil if there is none. A name
-// past the end of the page is only known to be missing on the last one.
+// newListedPage looks at the entries for the order of the store: Elasticsearch
+// lists by a hash. A few names can be in order by chance, so a short page is
+// not taken for proof.
+func newListedPage(entries []*filer_pb.Entry, fromStart, isLast bool) listedPage {
+	return listedPage{
+		entries: entries,
+		whole:   fromStart && isLast,
+		isLast:  isLast,
+		byName:  len(entries) >= 16 && slices.IsSortedFunc(entries, func(a, b *filer_pb.Entry) int { return strings.Compare(a.Name, b.Name) }),
+	}
+}
+
+// find returns the entry with the name, nil if the page has none. known is
+// false when the entry can still be on another page.
 func (p listedPage) find(name string) (entry *filer_pb.Entry, known bool) {
+	if !p.byName {
+		if i := slices.IndexFunc(p.entries, func(e *filer_pb.Entry) bool { return e.Name == name }); i >= 0 {
+			return p.entries[i], true
+		}
+		return nil, p.whole
+	}
 	i, found := slices.BinarySearchFunc(p.entries, name, func(e *filer_pb.Entry, name string) int {
 		return strings.Compare(e.Name, name)
 	})
@@ -1036,13 +1056,14 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 			return nil
 		}
 
+		fromStart := startFrom == ""
 		entries, isLast, err := vc.list(currentPath, listPrefix, startFrom, inclusive, filer.PaginationSize)
 		// After the first batch, use exclusive mode for standard pagination
 		inclusive = false
 		if err != nil {
 			return err
 		}
-		page := listedPage{entries: entries, isLast: isLast}
+		page := newListedPage(entries, fromStart, isLast)
 
 		for _, entry := range entries {
 			if !vc.mayCollect(relativePath, entry.Name) {
