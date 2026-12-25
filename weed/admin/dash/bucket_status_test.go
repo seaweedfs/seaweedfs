@@ -2,6 +2,7 @@ package dash
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,24 +17,38 @@ import (
 	"google.golang.org/grpc"
 )
 
-// statusTestFiler holds one bucket, "there".
+// statusTestFiler holds the bucket "there" in the folder it is configured with,
+// and another "there" and "unreadable" in /buckets, where buckets are created.
 type statusTestFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 }
 
 func (statusTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	if req.Directory == "/buckets" && req.Name == "there" {
-		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: "there", IsDirectory: true}}, nil
+	switch req.Directory + "/" + req.Name {
+	case "/objects/there", "/buckets/there":
+		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: req.Name, IsDirectory: true}}, nil
+	case "/buckets/unreadable":
+		return nil, errors.New("store unavailable")
 	}
 	return nil, filer_pb.ErrNotFound
 }
 
-func (statusTestFiler) CreateEntry(context.Context, *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+func (statusTestFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	if req.Entry.Name == "unreadable" && req.OExcl {
+		return &filer_pb.CreateEntryResponse{ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS, Error: "entry already exists"}, nil
+	}
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
+func (statusTestFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	if req.Directory != "/objects" {
+		return nil, errors.New("not in " + req.Directory)
+	}
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
 func (statusTestFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/objects"}, nil
 }
 
 func TestBucketAPIStatusCodes(t *testing.T) {
@@ -49,25 +64,27 @@ func TestBucketAPIStatusCodes(t *testing.T) {
 	admin.lastFilerUpdate = time.Now()
 	admin.filerCacheExpiration = time.Hour
 
+	const quota = `{"quota_size":1,"quota_unit":"GB","quota_enabled":true}`
 	for _, tc := range []struct {
 		name    string
 		handler http.HandlerFunc
+		bucket  string
 		body    string
 		want    int
 	}{
-		{"details", admin.ShowBucketDetails, "", http.StatusNotFound},
-		{"lifecycle", admin.ShowBucketLifecycle, "", http.StatusNotFound},
-		{"delete", admin.DeleteBucket, "", http.StatusNotFound},
-		{"quota", admin.UpdateBucketQuota, `{"quota_enabled":false}`, http.StatusNotFound},
-		{"owner", admin.UpdateBucketOwner, `{"owner":""}`, http.StatusNotFound},
+		{"details", admin.ShowBucketDetails, "missing", "", http.StatusNotFound},
+		{"lifecycle", admin.ShowBucketLifecycle, "missing", "", http.StatusNotFound},
+		{"delete", admin.DeleteBucket, "missing", "", http.StatusNotFound},
+		{"quota", admin.UpdateBucketQuota, "missing", quota, http.StatusNotFound},
+		{"quota", admin.UpdateBucketQuota, "there", quota, http.StatusOK},
+		{"owner", admin.UpdateBucketOwner, "missing", `{"owner":""}`, http.StatusNotFound},
+		{"owner", admin.UpdateBucketOwner, "there", `{"owner":""}`, http.StatusOK},
+		{"create", admin.CreateBucket, "", `{"name":"there"}`, http.StatusConflict},
+		{"create", admin.CreateBucket, "", `{"name":"unreadable"}`, http.StatusConflict},
 	} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
-		tc.handler(w, mux.SetURLVars(r, map[string]string{"bucket": "missing"}))
-		assert.Equal(t, tc.want, w.Code, "%s: %s", tc.name, w.Body.String())
+		tc.handler(w, mux.SetURLVars(r, map[string]string{"bucket": tc.bucket}))
+		assert.Equal(t, tc.want, w.Code, "%s %s%s: %s", tc.name, tc.bucket, tc.body, w.Body.String())
 	}
-
-	w := httptest.NewRecorder()
-	admin.CreateBucket(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"there"}`)))
-	assert.Equal(t, http.StatusConflict, w.Code, "create: %s", w.Body.String())
 }

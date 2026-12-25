@@ -555,10 +555,14 @@ func (s *AdminServer) UpdateBucketOwner(w http.ResponseWriter, r *http.Request) 
 
 // SetBucketOwner sets the owner of a bucket
 func (s *AdminServer) SetBucketOwner(bucketName string, owner string) error {
+	filerConfig, err := s.getFilerConfig()
+	if err != nil {
+		return err
+	}
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		// Get the current bucket entry
 		lookupResp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
-			Directory: "/buckets",
+			Directory: filerConfig.BucketsPath,
 			Name:      bucketName,
 		})
 		if errors.Is(err, filer_pb.ErrNotFound) {
@@ -587,7 +591,7 @@ func (s *AdminServer) SetBucketOwner(bucketName string, owner string) error {
 
 		// Update the entry
 		_, err = client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-			Directory: "/buckets",
+			Directory: filerConfig.BucketsPath,
 			Entry:     bucketEntry,
 		})
 		if err != nil {
@@ -649,10 +653,14 @@ func normalizeQuotaUnit(unit string) (string, error) {
 
 // SetBucketQuota sets the quota for a bucket
 func (s *AdminServer) SetBucketQuota(bucketName string, quotaBytes int64, quotaEnabled bool) error {
+	filerConfig, err := s.getFilerConfig()
+	if err != nil {
+		return err
+	}
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		// Get the current bucket entry
 		lookupResp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
-			Directory: "/buckets",
+			Directory: filerConfig.BucketsPath,
 			Name:      bucketName,
 		})
 		if errors.Is(err, filer_pb.ErrNotFound) {
@@ -679,7 +687,7 @@ func (s *AdminServer) SetBucketQuota(bucketName string, quotaBytes int64, quotaE
 
 		// Update the entry
 		_, err = client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-			Directory: "/buckets",
+			Directory: filerConfig.BucketsPath,
 			Entry:     bucketEntry,
 		})
 		if err != nil {
@@ -689,7 +697,7 @@ func (s *AdminServer) SetBucketQuota(bucketName string, quotaBytes int64, quotaE
 		if quota <= 0 {
 			// with no active quota, quota enforcement can no longer clear a
 			// read-only flag it turned on, so lift it here
-			if _, err := filer.ClearBucketReadOnly(context.Background(), client, "/buckets", bucketName); err != nil {
+			if _, err := filer.ClearBucketReadOnly(context.Background(), client, filerConfig.BucketsPath, bucketName); err != nil {
 				return fmt.Errorf("failed to clear bucket read-only flag: %w", err)
 			}
 		}
@@ -805,7 +813,11 @@ func (s *AdminServer) CreateS3BucketWithObjectLock(bucketName string, quotaBytes
 		err = filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
 			Directory: "/buckets",
 			Entry:     bucketEntry,
+			OExcl:     true, // the lookup above can fail, or be overtaken
 		})
+		if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+			return fmt.Errorf("bucket %s %w", bucketName, errBucketExists)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to create bucket directory: %w", err)
 		}
