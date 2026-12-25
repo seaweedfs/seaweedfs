@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"time"
 
@@ -457,32 +456,26 @@ func volumeReplicaAddress(topology *master_pb.TopologyInfo, volumeID uint32, ser
 }
 
 // VacuumVolume performs a vacuum operation on a specific volume
-func (s *AdminServer) VacuumVolume(volumeID int, server string) error {
-	// Validate volumeID range before converting to uint32
-	if volumeID < 0 || uint64(volumeID) > math.MaxUint32 {
-		return fmt.Errorf("volume ID out of range: %d", volumeID)
-	}
+func (s *AdminServer) VacuumVolume(volumeID uint32, server string) error {
 	// The master succeeds for an id it does not have, and reads id 0 as every volume.
 	if volumeID == 0 {
 		return fmt.Errorf("volume 0 %w on the selected server", ErrVolumeNotFound)
 	}
 	var topology *master_pb.TopologyInfo
 	if err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		resp, err := client.VolumeList(context.Background(), &master_pb.VolumeListRequest{VolumeIds: []uint32{uint32(volumeID)}})
+		resp, err := client.VolumeList(context.Background(), &master_pb.VolumeListRequest{VolumeIds: []uint32{volumeID}})
 		topology = resp.GetTopologyInfo()
 		return err
 	}); err != nil {
 		return err
 	}
 	// Outside the call, which is repeated on errors that look transient.
-	if _, err := volumeReplicaAddress(topology, uint32(volumeID), server); err != nil {
+	if _, err := volumeReplicaAddress(topology, volumeID, server); err != nil {
 		return fmt.Errorf("volume %d %w on the selected server", volumeID, ErrVolumeNotFound)
 	}
 	return s.WithMasterClient(func(client master_pb.SeaweedClient) error {
 		_, err := client.VacuumVolume(context.Background(), &master_pb.VacuumVolumeRequest{
-			// lgtm[go/incorrect-integer-conversion]
-			// Safe conversion: volumeID has been validated to be in range [0, 0xFFFFFFFF] above
-			VolumeId:         uint32(volumeID),
+			VolumeId:         volumeID,
 			GarbageThreshold: 0.0001, // A very low threshold to ensure all garbage is collected
 			Collection:       "",     // Empty for all collections
 		})

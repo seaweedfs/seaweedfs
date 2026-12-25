@@ -50,7 +50,7 @@ func TestVacuumVolumeNeedsAKnownReplica(t *testing.T) {
 	admin := &AdminServer{masterClient: masterClient, grpcDialOption: dialOption}
 
 	for _, tc := range []struct {
-		volumeID int
+		volumeID uint32
 		server   string
 	}{
 		{0, "node-a"}, // the master would vacuum every volume
