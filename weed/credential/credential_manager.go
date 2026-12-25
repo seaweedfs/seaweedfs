@@ -198,6 +198,10 @@ func (cm *CredentialManager) GetUser(ctx context.Context, username string) (*iam
 
 // UpdateUser updates an existing user
 func (cm *CredentialManager) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	if identity != nil && identity.Name == "" {
+		identity = proto.Clone(identity).(*iam_pb.Identity)
+		identity.Name = username
+	}
 	if identity.GetName() != username {
 		if err := ValidateUserOrGroupName(identity.GetName()); err != nil {
 			return err

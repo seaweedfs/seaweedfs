@@ -78,6 +78,19 @@ func TestIamGrpc_UpdateUserRefusesRenamingToAnUnusableName(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestIamGrpc_UpdateUserWithoutNestedNameKeepsTheName(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+	_, err := s.UpdateUser(ctx, &iam_pb.UpdateUserRequest{Username: "alice", Identity: &iam_pb.Identity{
+		Credentials: []*iam_pb.Credential{{AccessKey: "AKIAALICE", SecretKey: "secret"}},
+	}})
+	require.NoError(t, err)
+	alice, err := store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	require.Equal(t, "alice", alice.Name)
+	require.Len(t, alice.Credentials, 1)
+	require.Equal(t, "AKIAALICE", alice.Credentials[0].AccessKey)
+}
+
 func TestIamGrpc_DeleteUserLeavesNothingToInherit(t *testing.T) {
 	s, ctx, store := newDeleteUserTestServer(t)
 
