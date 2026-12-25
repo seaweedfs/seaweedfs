@@ -512,10 +512,15 @@ func TestPostPolicyBucketHandlerAutoCreatesMissingBucket(t *testing.T) {
 
 // A POST the upload refuses does not leave an auto-created bucket behind.
 func TestPostPolicyBucketHandlerRefusedFieldsDoNotCreateBucket(t *testing.T) {
-	for _, fields := range []map[string]string{
-		{"x-amz-write-offset-bytes": "0"},
-		{"x-amz-storage-class": "BOGUS"},
+	for _, tc := range []struct {
+		fields map[string]string
+		status int
+		code   string
+	}{
+		{map[string]string{"x-amz-write-offset-bytes": "0"}, http.StatusNotImplemented, "NotImplemented"},
+		{map[string]string{"x-amz-storage-class": "BOGUS"}, http.StatusBadRequest, "InvalidStorageClass"},
 	} {
+		fields := tc.fields
 		volume := startFakeVolumeServer(t)
 		filer := &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, apply: true}
 		s3a := newPostAutoCreateServer(t, filer)
@@ -523,7 +528,8 @@ func TestPostPolicyBucketHandlerRefusedFieldsDoNotCreateBucket(t *testing.T) {
 		rec := httptest.NewRecorder()
 		s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, "uploads/pic.png", postAdminAccessKey, postAdminSecretKey, fields))
 
-		assert.GreaterOrEqual(t, rec.Code, 400, "fields %v, body: %s", fields, rec.Body.String())
+		assert.Equal(t, tc.status, rec.Code, "fields %v, body: %s", fields, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "<Code>"+tc.code+"</Code>", "fields %v", fields)
 		filer.mu.Lock()
 		assert.Empty(t, filer.entries, "fields %v", fields)
 		filer.mu.Unlock()
