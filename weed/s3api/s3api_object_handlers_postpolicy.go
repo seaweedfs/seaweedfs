@@ -236,10 +236,19 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	var versionId string
 	var sseMetadata SSEResponseMetadata
 	r, commit := withObjectCommit(r)
-	switch versioningState {
-	case s3_constants.VersioningEnabled:
+	// A "dir/" key is stored as PutObject stores it: a marker, except for a body
+	// only a versioned write can keep under the key.
+	isDirectoryMarker := strings.HasSuffix(object, "/") &&
+		(versioningState != s3_constants.VersioningEnabled || fileSize <= maxDirectoryMarkerContentSize)
+	switch {
+	case isDirectoryMarker:
+		var tagSet map[string]string
+		if tagSet, errCode = validatePutHeaders(r); errCode == s3err.ErrNone {
+			etag, errCode, sseMetadata = s3a.putDirectoryMarker(r, bucket, object, fileBody, tagSet, objectLockEnabled)
+		}
+	case versioningState == s3_constants.VersioningEnabled:
 		versionId, etag, errCode, sseMetadata = s3a.putVersionedObject(r, bucket, object, fileBody, contentType)
-	case s3_constants.VersioningSuspended:
+	case versioningState == s3_constants.VersioningSuspended:
 		etag, errCode, sseMetadata = s3a.putSuspendedVersioningObject(r, bucket, object, fileBody, contentType)
 	default:
 		filePath := fmt.Sprintf("%s/%s", s3a.bucketDir(bucket), object)

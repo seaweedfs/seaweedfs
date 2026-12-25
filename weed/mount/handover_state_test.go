@@ -492,6 +492,9 @@ func TestHandoverExportRefusals(t *testing.T) {
 			wfs.metaFollowers.Add(1)
 			return func() { wfs.metaFollowers.Add(-1) }
 		}, "metadata subscription is still running"},
+		{"directory rename holding events", func(t *testing.T, wfs *WFS) func() {
+			return wfs.metaCache.HoldEventsOfRename("/renamed")
+		}, "directory rename holds metadata events"},
 		{"metadata event not yet applied", func(t *testing.T, wfs *WFS) func() {
 			wait := handoverEventSettleWait
 			handoverEventSettleWait = 20 * time.Millisecond

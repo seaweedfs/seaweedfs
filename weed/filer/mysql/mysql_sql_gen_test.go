@@ -32,6 +32,10 @@ func TestDefaultCreateTableQueryRendersValidSql(t *testing.T) {
 	if !strings.Contains(got, "`filemeta`") {
 		t.Fatalf("expected backticked table name, got: %s", got)
 	}
+	// Under a string collation "report" and "report " can be one row.
+	if !strings.Contains(got, "`name` VARBINARY(3064)") {
+		t.Fatalf("expected names compared by bytes, got: %s", got)
+	}
 }
 
 func TestEmptyUpsertTemplateFallsBackToPlainInsert(t *testing.T) {
@@ -89,6 +93,20 @@ func TestIsBinaryCollation(t *testing.T) {
 	for _, c := range ci {
 		if isBinaryCollation(c) {
 			t.Fatalf("expected %q to be treated as non-binary", c)
+		}
+	}
+}
+
+func TestNameColumnFixConvertsNonUTF8CharsetFirst(t *testing.T) {
+	direct := "MODIFY name VARBINARY(3064) NOT NULL"
+	for _, cs := range []string{"utf8mb4", "utf8mb3", "utf8", "UTF8MB4"} {
+		if got := nameColumnFix(cs); !strings.Contains(got, direct) || strings.Contains(got, "CHARACTER SET") {
+			t.Fatalf("charset %q should get the direct VARBINARY advice, got: %s", cs, got)
+		}
+	}
+	for _, cs := range []string{"latin1", "ascii", "gbk", ""} {
+		if got := nameColumnFix(cs); !strings.Contains(got, "CHARACTER SET utf8mb4 COLLATE utf8mb4_bin") {
+			t.Fatalf("charset %q must be converted to utf8mb4 before VARBINARY, got: %s", cs, got)
 		}
 	}
 }

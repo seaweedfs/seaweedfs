@@ -1,14 +1,20 @@
 package filer
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"bufio"
 	"bytes"
+	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/klauspost/compress/s2"
 )
 
 const (
@@ -96,6 +102,119 @@ func CheckZipLimits(zr *zip.Reader) error {
 	return nil
 }
 
+// tarMaxOverheadBytes bounds what a tar holds besides the data of its members:
+// their headers, extension records and padding.
+var tarMaxOverheadBytes = int64(1) << 30 // 1 GiB
+
+var (
+	gzipMagic   = []byte{0x1f, 0x8b}
+	snappyMagic = []byte{0xff, 0x06, 0x00, 0x00}
+)
+
+// IsTarArchive reports whether an archive is a tar, plain, gzipped or in the
+// snappy/S2 framing.
+func IsTarArchive(ctx context.Context, ra io.ReaderAt, size int64) bool {
+	head := make([]byte, 4)
+	ra.ReadAt(head, 0)
+	if bytes.HasPrefix(head, gzipMagic) || bytes.HasPrefix(head, snappyMagic) {
+		return true
+	}
+	// The oldest tars have no magic, only a header checksum.
+	capped := &cappedReader{r: io.NewSectionReader(ra, 0, size), left: tarMaxOverheadBytes}
+	_, err := tar.NewReader(contextReader{ctx, capped}).Next()
+	if err == io.EOF && size > 0 {
+		// Zeros are an empty tar, unless a zip follows them.
+		_, zipErr := zip.NewReader(ra, size)
+		return zipErr != nil
+	}
+	return err == nil
+}
+
+// OpenTarArchive returns the uncompressed bytes of a tar archive, until ctx ends.
+func OpenTarArchive(ctx context.Context, ra io.ReaderAt, size int64) (io.Reader, error) {
+	r := bufio.NewReader(contextReader{ctx, io.NewSectionReader(ra, 0, size)})
+	head, _ := r.Peek(4)
+	switch {
+	case bytes.HasPrefix(head, gzipMagic):
+		return gzip.NewReader(r)
+	case bytes.HasPrefix(head, snappyMagic):
+		return s2.NewReader(r), nil
+	}
+	return r, nil
+}
+
+// cappedReader fails instead of reading more than left bytes.
+type cappedReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	// One byte more tells the end of the archive from too much of it.
+	n, err := c.r.Read(p[:min(int64(len(p)), c.left+1)])
+	if c.left -= int64(n); c.left < 0 {
+		c.left = -1
+		return 0, fmt.Errorf("tar archive has more than %d bytes besides the data of its members", tarMaxOverheadBytes)
+	}
+	return n, err
+}
+
+// contextReader fails once its context has ended.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// CheckTarLimits reads a tar archive to its end and enforces the caps of
+// CheckZipLimits, so a damaged or oversized one is refused before any member is
+// written.
+func CheckTarLimits(ctx context.Context, r io.Reader) error {
+	capped := &cappedReader{r: r, left: tarMaxOverheadBytes}
+	tr := tar.NewReader(capped)
+	var total int64
+	for members := 1; ; members++ {
+		header, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if members > ZipExtractMaxMembers {
+			return fmt.Errorf("tar archive has more than %d members", ZipExtractMaxMembers)
+		}
+		if header.Size < 0 {
+			return fmt.Errorf("tar member %q has a negative size", header.Name)
+		}
+		if header.Size > ZipExtractMaxBytes-total {
+			return fmt.Errorf("tar archive uncompressed size exceeds %d bytes", ZipExtractMaxBytes)
+		}
+		total += header.Size
+		// Only what is read here is data: a directory has none, whatever size
+		// it declares, and the holes of a sparse member are not in the archive.
+		// Next would skip those unchecked.
+		overhead := capped.left
+		capped.left = header.Size
+		if _, err := io.Copy(io.Discard, contextReader{ctx, tr}); err != nil {
+			return err
+		}
+		capped.left = overhead
+	}
+	// A compressed stream reports truncation or corruption only at its end.
+	padding, err := io.Copy(io.Discard, io.LimitReader(capped, zipSpoolMemoryLimit+1))
+	if err == nil && padding > zipSpoolMemoryLimit {
+		err = fmt.Errorf("tar archive has more than %d bytes after its end", zipSpoolMemoryLimit)
+	}
+	return err
+}
+
 // SanitizeZipMemberName converts a zip member name into a relative filer path.
 // ok=false means the member must be skipped: absolute or escaping paths,
 // non-regular files such as symlinks and devices.
@@ -104,7 +223,13 @@ func SanitizeZipMemberName(f *zip.File) (name string, ok bool) {
 	if mode&(os.ModeSymlink|os.ModeDevice|os.ModeNamedPipe|os.ModeSocket) != 0 {
 		return "", false
 	}
-	name = strings.TrimSuffix(strings.ReplaceAll(f.Name, "\\", "/"), "/")
+	return SanitizeMemberName(f.Name)
+}
+
+// SanitizeMemberName applies the path rules of SanitizeZipMemberName to the
+// name of an archive member.
+func SanitizeMemberName(member string) (name string, ok bool) {
+	name = strings.TrimSuffix(strings.ReplaceAll(member, "\\", "/"), "/")
 	if name == "" || strings.HasPrefix(name, "/") {
 		return "", false
 	}
