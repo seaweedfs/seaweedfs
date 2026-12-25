@@ -30,8 +30,7 @@ import (
 //	savedDir, savedName         crosses: the path of a handle whose inode was forgotten.
 //	isDeleted, deleteEpoch,     cross: they change what a later flush, rename or unlink does.
 //	isRenamed, nameTaken,
-//	linkRefresh
-//	linkedAt                    dropped: once a handle has no other name, savedDir and savedName are it.
+//	linkRefresh, linkedAt
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent
@@ -182,6 +181,7 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 			IsRenamed:           fh.isRenamed.Load(),
 			NameTaken:           fh.nameTaken,
 			LinkRefresh:         fh.linkRefresh,
+			LinkedAt:            string(fh.linkedAt),
 			ContentType:         fh.contentType,
 			DirtyMetadata:       fh.dirtyMetadata.Load(),
 			DirtyContent:        fh.dirtyContent,
@@ -347,6 +347,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	fh.openedToWrite.Store(time.Now().UnixNano())
 	fh.nameTaken = rec.NameTaken
 	fh.linkRefresh = rec.LinkRefresh
+	fh.linkedAt = util.FullPath(rec.LinkedAt)
 	fh.contentType = rec.ContentType
 	fh.dirtyMetadata.Store(rec.DirtyMetadata)
 	fh.dirtyContent = rec.DirtyContent

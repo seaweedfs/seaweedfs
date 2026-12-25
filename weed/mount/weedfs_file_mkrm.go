@@ -775,6 +775,7 @@ func (wfs *WFS) leaveLastName(fh *FileHandle, hardLinkId []byte) bool {
 	}
 	fh.linkRefresh = hardLinkId
 	fh.RememberPath(fh.linkedAt)
+	wfs.readAuth.TrackHandle(fh.linkedAt, fh)
 	if base := fh.baseEntry.Load(); base != nil && len(base.HardLinkId) == 0 {
 		// A peer has just made the file's first link. The event that names the
 		// file finds the handle by the link id of its base (FindHardLink).

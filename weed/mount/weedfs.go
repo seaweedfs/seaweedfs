@@ -2150,6 +2150,7 @@ func (wfs *WFS) nameOpenHandle(fh *FileHandle, name util.FullPath, tsNs int64) b
 		fh.linkedAt = name
 		if fh.nameless() {
 			fh.RememberPath(name)
+			wfs.readAuth.TrackHandle(name, fh)
 		}
 		return false
 	}

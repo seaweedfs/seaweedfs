@@ -562,9 +562,13 @@ func TestPeerLinkOverAFileSeenBefore(t *testing.T) {
 				fake.store(&filer_pb.Entry{Name: "final", Attributes: &filer_pb.FuseAttributes{Inode: 43, Crtime: 1}})
 				fake.mu.Unlock()
 				holder := wfs.inodeToPath.Lookup("/final", 1, false, false, 43, true)
+				wfs.readAuth = newReadAuth(wfs)
 				deliver(t, wfs, fake, peerDelete(t, fake, "final"))
 				deliver(t, wfs, fake, link(t, fake)...)
 				wantInodeAt(t, wfs, "/final", holder)
+				if path := wfs.readAuth.paths[linkHandleChunk(1, 0).GetFileIdString()]; path != "/final" {
+					t.Fatalf("read tokens are asked for at %q", path)
+				}
 				fake.failName, fake.failLookups, fake.deleted = "final", 1, true
 				if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK || fake.failLookups != 0 {
 					t.Fatalf("flush after the first name went: %v, %d failed lookups left", code, fake.failLookups)
