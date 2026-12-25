@@ -677,7 +677,8 @@ true
 {{-     end }}
 {{-   end }}
 {{- end }}
-{{- join "\n" $commands }}
+{{- /* one delete per StatefulSet: a second one is NotFound and stops the script */}}
+{{- join "\n" (uniq $commands) }}
 {{- end -}}
 
 {{/* S3 TLS cert/key arguments, using custom secret if s3.tlsSecret is set */}}
