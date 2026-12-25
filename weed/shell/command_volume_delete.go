@@ -31,7 +31,7 @@ func (c *commandVolumeDelete) Help() string {
 
 	This command deletes a volume from one volume server.
 	The remote object of a tiered volume is deleted with it only when no other
-	volume server lists a copy that uses the same object.
+	volume server lists a copy on the same remote backend.
 	The option "-timeout" fails the command if the volume server does not respond in time.
 
 `
@@ -66,7 +66,7 @@ func (c *commandVolumeDelete) Do(args []string, commandEnv *CommandEnv, writer i
 		defer cancel()
 	}
 
-	topologyInfo, _, err := collectTopologyInfo(commandEnv, 0)
+	topologyInfo, _, err := fetchTopologyInfo(ctx, commandEnv, &master_pb.VolumeListRequest{})
 	if err != nil {
 		return err
 	}
@@ -80,28 +80,28 @@ func (c *commandVolumeDelete) Do(args []string, commandEnv *CommandEnv, writer i
 }
 
 // otherHolderOfRemoteObject names a volume server other than server whose copy
-// of the volume uses the same remote object, or any remote object when server
-// is not listed with one.
+// of the volume is on the same remote backend, or on any backend when server is
+// not listed with a remote copy. The master does not keep remote keys, so two
+// objects of one backend cannot be told apart and the object is kept.
 func otherHolderOfRemoteObject(topologyInfo *master_pb.TopologyInfo, volumeId uint32, server pb.ServerAddress) (holder string) {
-	ownObjects := make(map[string]bool)
-	otherObjects := make(map[string]string)
+	ownBackends := make(map[string]bool)
+	otherBackends := make(map[string]string)
 	eachDataNode(topologyInfo, func(_ DataCenterId, _ RackId, dn *master_pb.DataNodeInfo) {
 		for _, disk := range dn.DiskInfos {
 			for _, v := range disk.VolumeInfos {
 				if v.Id != volumeId || v.RemoteStorageName == "" {
 					continue
 				}
-				object := v.RemoteStorageName + "/" + v.RemoteStorageKey
 				if volume_move.SameServer(pb.NewServerAddressFromDataNode(dn), server) {
-					ownObjects[object] = true
+					ownBackends[v.RemoteStorageName] = true
 				} else {
-					otherObjects[object] = dn.Id
+					otherBackends[v.RemoteStorageName] = dn.Id
 				}
 			}
 		}
 	})
-	for object, id := range otherObjects {
-		if len(ownObjects) == 0 || ownObjects[object] {
+	for backend, id := range otherBackends {
+		if len(ownBackends) == 0 || ownBackends[backend] {
 			return id
 		}
 	}
