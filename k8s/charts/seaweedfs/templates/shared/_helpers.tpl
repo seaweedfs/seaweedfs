@@ -172,6 +172,15 @@ true
 {{- end -}}
 {{- end -}}
 
+{{/* The path admin is served under: admin.urlPrefix, else a non-root ingress path */}}
+{{- define "seaweedfs.admin.urlPrefix" -}}
+{{- $urlPrefix := .Values.admin.urlPrefix -}}
+{{- if and (not $urlPrefix) .Values.admin.ingress.enabled (ne .Values.admin.ingress.path "/") -}}
+{{- $urlPrefix = trimSuffix "/" .Values.admin.ingress.path -}}
+{{- end -}}
+{{- $urlPrefix -}}
+{{- end -}}
+
 {{/* Classify an admin bind address as loopback, mirroring weed admin's
      isLoopbackIp (net.ParseIP + IsLoopback). Helm templates cannot call
      net.ParseIP, so we approximate: valid IPv4 addresses in 127.0.0.0/8
