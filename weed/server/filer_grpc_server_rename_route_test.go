@@ -340,6 +340,19 @@ func TestForwardedWriteWaitsForOwnerEvents(t *testing.T) {
 			}
 			return err
 		}},
+		{"transaction", func(c *twoFilers, dir, name string) error {
+			p := util.NewFullPath(dir, name)
+			resp, err := c.fsA.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+				LockKey: string(p), RouteKey: entryRouteKey(p),
+				Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: &filer_pb.Entry{
+					Name: name, Attributes: &filer_pb.FuseAttributes{Mtime: 1700000000, FileMode: 0644},
+				}}},
+			})
+			if err == nil && resp.GetError() != "" {
+				t.Errorf("transaction: %s", resp.GetError())
+			}
+			return err
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newTwoFilers(t)
