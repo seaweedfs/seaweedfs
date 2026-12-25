@@ -108,11 +108,14 @@ func TestBlock12Named_AVolumeStartedFromAnImageThroughTheProcess(t *testing.T) {
 		return true
 	}
 	// whole reads the whole device through the guest.
+	// whole reads the volume back in commands of 8 blocks (32 KiB): within
+	// the transfer limit the target reports (its default MDTS), as a host
+	// must; a larger command is refused before the backend.
 	whole := func(c *nvmeInitiator) []byte {
 		t.Helper()
 		out := make([]byte, 0, blocks*4096)
-		for lba := uint64(0); lba < blocks; lba += 64 {
-			out = append(out, c.read(t, lba, 64*4096)...)
+		for lba := uint64(0); lba < blocks; lba += 8 {
+			out = append(out, c.read(t, lba, 8*4096)...)
 		}
 		return out
 	}
