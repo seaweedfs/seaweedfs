@@ -1,9 +1,12 @@
 package meta_cache
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func TestRenameHoldConcerns(t *testing.T) {
@@ -26,6 +29,33 @@ func TestRenameHoldConcerns(t *testing.T) {
 	} {
 		if got := hold.concerns(&filer_pb.SubscribeMetadataResponse{Directory: c.dir, EventNotification: c.event}); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// What another client moves from one directory renamed here to another waits for
+// both renames, whichever ends first.
+func TestEventOfTwoRenamesWaitsForBoth(t *testing.T) {
+	for _, first := range []int{0, 1} {
+		mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/a": true, "/b": true})
+		defer mc.Shutdown()
+		release := []func(){mc.HoldEventsOfRename("/a"), mc.HoldEventsOfRename("/b")}
+		if err := mc.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+			Directory: "/a", TsNs: time.Now().UnixNano(),
+			EventNotification: &filer_pb.EventNotification{
+				OldEntry: &filer_pb.Entry{Name: "file"}, NewParentPath: "/b",
+				NewEntry: &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Mtime: 1, FileMode: 0o644}},
+			},
+		}, SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Fatal(err)
+		}
+		release[first]()
+		if entry, err := mc.localStore.FindEntry(context.Background(), "/b/file"); err == nil {
+			t.Errorf("%d ended: the event was applied, %v", first, entry)
+		}
+		release[1-first]()
+		if _, err := mc.localStore.FindEntry(context.Background(), "/b/file"); err != nil {
+			t.Errorf("both ended: /b/file: %v", err)
 		}
 	}
 }

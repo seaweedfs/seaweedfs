@@ -147,6 +147,57 @@ func TestRenameIsSentAgainAfterARefusedCommit(t *testing.T) {
 	checkMovedWithDirectory(t, fake, 0)
 }
 
+// Only the filer's own words are such a refusal, not a path that holds them.
+func TestRenameConflictIsNotReadFromAPath(t *testing.T) {
+	const words = " move commit error: transaction conflict"
+	request := func(from, to string) *filer_pb.StreamRenameEntryRequest {
+		return &filer_pb.StreamRenameEntryRequest{OldDirectory: "/dir", OldName: from, NewDirectory: "/dir", NewName: to}
+	}
+	broken := func(r *filer_pb.StreamRenameEntryRequest) error {
+		return fmt.Errorf("dir Rename /dir/%s => /dir/%s receive: connection reset", r.OldName, r.NewName)
+	}
+	for _, c := range []struct {
+		name     string
+		from, to string
+		err      func(*filer_pb.StreamRenameEntryRequest) error
+		want     bool
+	}{
+		{"refused", "a", "b", func(*filer_pb.StreamRenameEntryRequest) error {
+			return errors.New("dir Rename /dir/a => /dir/b receive: rpc error: code = Unknown desc = /dir/a" + words + ": write conflict")
+		}, true},
+		{"another failure", "a", "b", broken, false},
+		{"another failure of a source with the words", "a" + words, "b", broken, false},
+		{"another failure of a target with the words", "a", "a" + words, broken, false},
+		{"no failure", "a", "b", func(*filer_pb.StreamRenameEntryRequest) error { return nil }, false},
+	} {
+		r := request(c.from, c.to)
+		if got := renameConflicted(c.err(r), r); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// Whether the filer checked that the target of a RENAME_NOREPLACE is free is up
+// to the attempt that moved the directory: an earlier one that was refused can
+// have been answered by a filer that does not say so.
+func TestRenameSentAgainIsCheckedByItsLastAnswer(t *testing.T) {
+	wfs, fake, dirInode, runInode, _ := newRenameCommitWFS(t)
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
+	fake.uncheckedReply = true
+	fake.beforeCommit = func() error {
+		if fake.renames.Load() > 1 {
+			return nil
+		}
+		fake.uncheckedReply = false
+		return refusedCommit()
+	}
+
+	if st := renameWithFlags(wfs, dirInode, "run", "run.done", RenameNoReplace); st != fuse.OK {
+		t.Fatalf("Rename = %v, want OK", st)
+	}
+	checkDirectoryAt(t, wfs, runInode, "/checkpoints/run.done")
+}
+
 // One that is refused every time fails, and moved nothing here either: the
 // next one finds the directory.
 func TestRenameRefusedEveryTimeMovesNothing(t *testing.T) {
@@ -276,5 +327,28 @@ func TestSaveOfDirectoryTimesAndRenameWaitForEachOther(t *testing.T) {
 			t.Fatalf("Rename = %v, want OK", st)
 		}
 		check(t, fake)
+	})
+	t.Run("a save during several renames", func(t *testing.T) {
+		wfs, _, _ := start(t)
+		hold := func(name util.FullPath) (unlock func()) {
+			unlock, _ = filer.LockEntryPaths(wfs.dirRenameTable(), "dir Rename", name)
+			return unlock
+		}
+		unlock, saved := hold(sub), save(wfs)
+		for i, name := 0, sub; i < 6; i++ {
+			time.Sleep(20 * time.Millisecond) // for the save to wait for this name
+			next := util.FullPath(fmt.Sprintf("%s%d", sub, i))
+			unlockNext := hold(next)
+			wfs.inodeToPath.MovePath(name, next, 0)
+			unlock()
+			unlock, name = unlockNext, next
+		}
+		if !stillWaiting(saved) {
+			t.Error("the save did not wait for the last rename")
+		}
+		unlock()
+		if st := waitStatus(t, "the save", saved); st != fuse.OK {
+			t.Errorf("the save = %v, want OK", st)
+		}
 	})
 }

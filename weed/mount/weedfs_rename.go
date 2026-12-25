@@ -47,9 +47,11 @@ const (
 // concurrent write to an entry it moves, such as the times of a directory that
 // another mount saves up to a second after its last change there. Nothing has
 // moved then. Filers run such a rename again themselves, older ones only a
-// file's.
-func renameConflicted(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "commit error: "+filer.ErrTransactionConflict.Error())
+// file's. Transport errors quote both paths, which can hold the words too.
+func renameConflicted(err error, request *filer_pb.StreamRenameEntryRequest) bool {
+	refusal := request.OldDirectory + "/" + request.OldName + " move commit error: " + filer.ErrTransactionConflict.Error()
+	return err != nil && strings.Contains(err.Error(), refusal) &&
+		!strings.Contains(request.NewDirectory+"/"+request.NewName, refusal)
 }
 
 // doRename tries the streaming mux first, falling back to unary on transport
@@ -69,11 +71,11 @@ func renameConflicted(err error) bool {
 // and a refused commit would leave it there.
 func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) error {
 	var answerLost atomic.Bool
-	unchecked := false
+	var unchecked bool // of the last attempt
 	var held []*filer_pb.StreamRenameEntryResponse
-	heldBytes, holdBytes := 0, 0
+	limit := 0
 	if source.GetIsDirectory() {
-		holdBytes = maxHeldRenameBytes
+		limit = maxHeldRenameBytes
 		defer wfs.metaCache.HoldEventsOfRename(newPath)()
 	}
 	apply := func() (err error) {
@@ -87,20 +89,25 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 	}
 	var err error
 	for n := 1; ; n++ {
+		unchecked = false
+		room := limit // for the responses still to be held
 		err = wfs.sendRename(ctx, request, oldPath, newPath, &answerLost, func(resp *filer_pb.StreamRenameEntryResponse) error {
 			if request.FailIfTargetExists && !resp.GetFailIfTargetExistsChecked() {
 				unchecked = true
 			}
 			held = append(held, resp)
-			if heldBytes += proto.Size(resp); heldBytes <= holdBytes {
+			if room > 0 {
+				room -= proto.Size(resp)
+			}
+			if room > 0 {
 				return nil
 			}
 			return apply()
 		})
-		if !renameConflicted(err) {
+		if !renameConflicted(err, request) {
 			break
 		}
-		held, heldBytes = nil, 0
+		held = nil
 		if n == renameAttempts {
 			break
 		}

@@ -72,6 +72,9 @@ func (mc *MetaCache) releaseRenameNow(hold *renameHold) {
 	mc.renameHolds = slices.DeleteFunc(mc.renameHolds, func(other *renameHold) bool { return other == hold })
 	mc.renameHoldsMu.Unlock()
 	for _, event := range hold.events {
+		if mc.holdForRename(event) { // for another rename in flight
+			continue
+		}
 		if err := mc.applyMetadataResponseNow(event.ctx, event.resp, event.options); err != nil {
 			glog.Warningf("apply an event held for the rename to %s: %v", hold.newPath, err)
 		}

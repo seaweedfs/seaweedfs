@@ -772,6 +772,9 @@ func (wfs *WFS) saveDirTimes(inode uint64, path util.FullPath, t time.Time) {
 // its new name before the filer has committed the move.
 func (wfs *WFS) saveDirTimesHeld(inode uint64, path util.FullPath, t time.Time) {
 	_, unlock, status := wfs.lockCreateDir(inode, "")
+	for status == fuse.EAGAIN { // renamed again and again meanwhile
+		_, unlock, status = wfs.lockCreateDir(inode, "")
+	}
 	if status != fuse.OK { // the kernel forgot it: held by the name it had
 		unlock, _ = filer.LockEntryPaths(wfs.dirRenameTable(), "Save times", "", path.Child(""))
 	}
