@@ -403,3 +403,16 @@ func TestSaveOfDirectoryTimesAndRenameWaitForEachOther(t *testing.T) {
 		}
 	})
 }
+
+// A lookup of a missing name waits for a rename of the directory, not for the
+// save of its times, which goes to the filer while it holds the directory.
+func TestLookupOfAMissingNameDoesNotWaitForTheSaveOfTimes(t *testing.T) {
+	wfs, _, _, runInode, _ := newRenameCommitWFS(t)
+	unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "Save times", "", util.FullPath("/checkpoints/run").Child(""))
+	defer unlock()
+	looked := make(chan fuse.Status, 1)
+	go func() { looked <- wfs.Lookup(nil, &fuse.InHeader{NodeId: runInode}, "other.bin", &fuse.EntryOut{}) }()
+	if stillWaiting(looked) {
+		t.Fatal("the lookup waited for the save of the directory's times")
+	}
+}
