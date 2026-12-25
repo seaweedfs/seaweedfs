@@ -185,7 +185,7 @@ func TestListingLeavesOutChunks(t *testing.T) {
 	if err := store.initialize(t.TempDir(), 2); err != nil {
 		t.Fatal(err)
 	}
-	store_test.TestListingLeavesOutChunks(t, store)
+	store_test.TestListingLeavesOutChunks(t, store, "/chunks")
 }
 
 func TestEmptyRoot(t *testing.T) {

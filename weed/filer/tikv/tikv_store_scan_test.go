@@ -550,7 +550,7 @@ func TestDeleteFolderChildrenReadsOnlyItsDirectory(t *testing.T) {
 
 func TestListingLeavesOutChunks(t *testing.T) {
 	store, _ := newStoreOnMockTiKV(t)
-	store_test.TestListingLeavesOutChunks(t, store)
+	store_test.TestListingLeavesOutChunks(t, store, "/chunks")
 }
 
 // Expired entries do not count toward the limit: a listing of one entry reads

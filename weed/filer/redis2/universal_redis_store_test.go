@@ -98,8 +98,8 @@ func indexMembers(t *testing.T, store *UniversalRedis2Store, dir util.FullPath) 
 }
 
 func TestListingLeavesOutChunks(t *testing.T) {
-	store, _ := newTestStore(t, "")
-	store_test.TestListingLeavesOutChunks(t, &Redis2Store{UniversalRedis2Store: UniversalRedis2Store{Client: store.Client}})
+	store, dir := newTestStore(t, "")
+	store_test.TestListingLeavesOutChunks(t, &Redis2Store{UniversalRedis2Store: UniversalRedis2Store{Client: store.Client}}, dir)
 }
 
 func TestListDirectoryEntriesRemovesOrphanedIndexMembers(t *testing.T) {

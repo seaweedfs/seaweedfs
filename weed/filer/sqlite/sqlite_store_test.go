@@ -61,7 +61,7 @@ func TestListingLeavesOutChunks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Shutdown()
-	store_test.TestListingLeavesOutChunks(t, store)
+	store_test.TestListingLeavesOutChunks(t, store, "/chunks")
 }
 
 func TestSqliteDSN(t *testing.T) {
