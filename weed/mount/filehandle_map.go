@@ -155,8 +155,15 @@ func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *fil
 // published file. An existing handle, whose inode number outlived an earlier
 // file, comes back as from AcquireFileHandle; the caller installs the create
 // under its lock.
-func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, deferred, appendMode bool) (*FileHandle, FileHandleId, bool, bool) {
+//
+// No new handle is made for an inode path does not lead to any more: an event
+// took the name off it. With the handle in the map it no longer can, unseen by
+// the handle: see moveUnopened.
+func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, path util.FullPath, inode uint64, entry *filer_pb.Entry, deferred, appendMode bool) (*FileHandle, FileHandleId, bool, bool) {
 	return i.acquireFileHandle(wfs, inode, entry, 0, 0, appendMode, nil, func(fh *FileHandle) bool {
+		if named, found := wfs.inodeToPath.GetInode(path); !found || named != inode {
+			return false
+		}
 		fh.installCreated(entry, deferred)
 		return true
 	})

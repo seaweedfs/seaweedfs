@@ -1,0 +1,449 @@
+//go:build !freebsd
+
+package mount
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// Another mount renames /tmp to /tmp.1, and /tmp is created here before the
+// rename's event comes. The event is about the earlier file: the new one keeps
+// the name, whatever the event finds of it. These tests apply the event at each
+// point of the create, in a directory whose listing is not cached.
+
+// lateRename is /tmp renamed away on the filer, with the event still to come.
+type lateRename struct {
+	*testing.T
+	wfs   *WFS
+	fake  *hardLinkFiler
+	inode uint64 // of the earlier file here
+	event *filer_pb.SubscribeMetadataResponse
+}
+
+func newLateRename(t *testing.T, known bool) *lateRename {
+	t.Helper()
+	wfs, fake, fh, inode := openPeerUnlinkTestFile(t)
+	wfs.ReleaseHandle(fh.fh)
+	if !known {
+		wfs.Forget(inode, 1)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	entry := fake.resolve("tmp")
+	delete(fake.records, "tmp")
+	moved := fake.store(&filer_pb.Entry{Name: "tmp.1", Chunks: entry.Chunks, Attributes: entry.Attributes})
+	return &lateRename{T: t, wfs: wfs, fake: fake, inode: inode, event: &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp,
+		EventNotification: &filer_pb.EventNotification{OldEntry: entry, NewEntry: moved, NewParentPath: "/", Signatures: []int32{77}}}}
+}
+
+func (r *lateRename) deliver() {
+	r.Helper()
+	deliverPeerDelete(r.T, r.wfs, r.event)
+}
+
+// at has the hook run then, once.
+func at[F any](t *testing.T, hook *F, wrap func(run func()) F, then func()) {
+	t.Helper()
+	previous := *hook
+	var once sync.Once
+	*hook = wrap(func() { once.Do(then) })
+	t.Cleanup(func() { *hook = previous })
+}
+
+func (r *lateRename) whenNamed(then func()) {
+	r.Helper()
+	at(r.T, &createNamed, func(run func()) func(uint64) { return func(uint64) { run() } }, then)
+}
+
+func (r *lateRename) whenVisible(then func()) {
+	r.Helper()
+	at(r.T, &createHandleVisible, func(run func()) func(*FileHandle) { return func(*FileHandle) { run() } }, then)
+}
+
+// duringTheEvent applies the event and runs then when it has found nothing open
+// at the old name, before it moves the name.
+func (r *lateRename) duringTheEvent(then func()) {
+	r.Helper()
+	at(r.T, &renameUnhandled, func(run func()) func() { return run }, then)
+	r.wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/tmp", RenamedTo: "/tmp.1", TsNs: r.event.TsNs, Inode: 42, Crtime: 1, Signatures: []int32{77}})
+}
+
+// wantAtTheName checks that fh is the new file's handle and publishes it at
+// /tmp, and that the renamed file stays as it is.
+func (r *lateRename) wantAtTheName(fh *FileHandle) {
+	r.Helper()
+	if got := fh.FullPath(); got != "/tmp" {
+		r.Errorf("the new file's handle publishes at %q, want /tmp", got)
+	}
+	if inode, found := r.wfs.inodeToPath.GetInode("/tmp"); !found || inode != fh.inode {
+		r.Errorf("/tmp leads to inode %d (%v), want the new file's, %d", inode, found, fh.inode)
+	}
+	if code := appendAndFlush(r.T, r.wfs, fh, 9); code != fuse.OK {
+		r.Fatalf("flush of the new file: %v", code)
+	}
+	if keys := chunkFileKeys(r.fake.stored("tmp")); fmt.Sprint(keys) != "[9]" {
+		r.Errorf("/tmp at the filer has chunks %v, want the new file's, [9]", keys)
+	}
+	if keys := chunkFileKeys(r.fake.stored("tmp.1")); fmt.Sprint(keys) != "[1]" {
+		r.Errorf("/tmp.1 at the filer has chunks %v, want the renamed file's, [1]", keys)
+	}
+}
+
+// create opens /tmp as open(O_WRONLY|O_CREAT|O_TRUNC) does once the kernel's
+// lookup found nothing.
+func (r *lateRename) create(flags uint32) *FileHandle {
+	r.Helper()
+	out := &fuse.CreateOut{}
+	in := &fuse.CreateIn{InHeader: rootCaller(), Flags: syscall.O_WRONLY | syscall.O_CREAT | flags, Mode: 0o600}
+	if code := r.wfs.Create(make(chan struct{}), in, "tmp", out); code != fuse.OK {
+		r.Fatalf("create: %v", code)
+	}
+	fh := r.wfs.GetHandle(FileHandleId(out.Fh))
+	if fh == nil {
+		r.Fatal("the create's handle is gone")
+	}
+	r.Cleanup(func() { r.wfs.ReleaseHandle(FileHandleId(out.Fh)) })
+	if out.NodeId != fh.inode {
+		r.Errorf("the kernel got inode %d, the handle has %d", out.NodeId, fh.inode)
+	}
+	return fh
+}
+
+func eachCreate(t *testing.T, run func(t *testing.T, r *lateRename, flags uint32, known bool)) {
+	for _, known := range []bool{false, true} {
+		for what, flags := range map[string]uint32{"deferred": syscall.O_TRUNC, "exclusive": syscall.O_EXCL} {
+			t.Run(fmt.Sprintf("%s, the earlier file known %v", what, known), func(t *testing.T) {
+				run(t, newLateRename(t, known), flags, known)
+			})
+		}
+	}
+}
+
+// wantReferences checks that the table counts the one reference the kernel got
+// with the create, and what it had of the earlier file, now at its new name.
+func (r *lateRename) wantReferences(fh *FileHandle, known bool) {
+	r.Helper()
+	want := map[string]uint64{"/": 1, "/tmp": 1}
+	if known {
+		want["/tmp.1"] = 1
+	}
+	got := map[string]uint64{}
+	r.wfs.inodeToPath.RLock()
+	defer r.wfs.inodeToPath.RUnlock()
+	for _, entry := range r.wfs.inodeToPath.inode2path {
+		got[string(entry.path)] += entry.nlookup
+	}
+	if !maps.Equal(got, want) {
+		r.Errorf("references by name: %v, want %v", got, want)
+	}
+}
+
+// The event comes when the name leads to the new file's inode, and nothing is
+// open yet.
+func TestLateRenameEventBeforeACreateHasItsHandle(t *testing.T) {
+	eachCreate(t, func(t *testing.T, r *lateRename, flags uint32, known bool) {
+		r.whenNamed(r.deliver)
+		fh := r.create(flags)
+		r.wantReferences(fh, known)
+		r.wantAtTheName(fh)
+	})
+}
+
+// The event has looked for a handle at the name, and moves the name when the
+// create is done.
+func TestCreateWhileALateRenameEventIsApplied(t *testing.T) {
+	eachCreate(t, func(t *testing.T, r *lateRename, flags uint32, _ bool) {
+		var fh *FileHandle
+		r.duringTheEvent(func() { fh = r.create(flags) })
+		r.wantAtTheName(fh)
+	})
+}
+
+// The earlier file is still open here, so the new one comes to a handle that is
+// there already. The event moves that handle before the create has it.
+func TestLateRenameEventMovesTheHandleACreateFound(t *testing.T) {
+	r := newLateRename(t, true)
+	stored := r.fake.stored("tmp.1")
+	stored.Name = "tmp"
+	r.wfs.mapPbIdFromFilerToLocal(stored)
+	earlier, _, _, _ := r.wfs.fhMap.AcquireFileHandle(r.wfs, r.inode, stored, r.event.TsNs-1, 0)
+	earlier.RememberPath("/tmp")
+	t.Cleanup(func() { r.wfs.ReleaseHandle(earlier.fh) })
+	r.whenVisible(r.deliver)
+	fh := r.create(syscall.O_TRUNC)
+	if fh == earlier {
+		t.Fatal("the new file has the handle of the renamed one")
+	}
+	if got := earlier.FullPath(); got != "/tmp.1" || fmt.Sprint(chunkFileKeys(earlier.GetEntry().GetEntry())) != "[1]" {
+		t.Errorf("the renamed file's handle is at %q with chunks %v, want /tmp.1 and [1]", got, chunkFileKeys(earlier.GetEntry().GetEntry()))
+	}
+	r.wantAtTheName(fh)
+}
+
+// Another client has made a file at the name since the rename, so the create
+// opens that one.
+func TestLateRenameEventWhileACreateOpensTheNextFile(t *testing.T) {
+	for _, flags := range []uint32{0, syscall.O_TRUNC} {
+		for _, known := range []bool{false, true} {
+			t.Run(fmt.Sprintf("flags %#x, the earlier file known %v", flags, known), func(t *testing.T) {
+				r := newLateRename(t, known)
+				r.fake.mu.Lock()
+				r.fake.store(&filer_pb.Entry{Name: "tmp", Chunks: []*filer_pb.FileChunk{linkHandleChunk(5, 0)},
+					Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 2, Mtime: 2, Ctime: 2}})
+				r.fake.mu.Unlock()
+				r.whenNamed(r.deliver)
+				fh := r.create(flags)
+				r.wantReferences(fh, known)
+				if got := fh.FullPath(); got != "/tmp" {
+					t.Errorf("the handle is at %q, want /tmp", got)
+				}
+				if code := appendAndFlush(t, r.wfs, fh, 9); code != fuse.OK {
+					t.Fatalf("flush: %v", code)
+				}
+				want := "[5 9]"
+				if flags != 0 {
+					want = "[9]"
+				}
+				if keys := chunkFileKeys(r.fake.stored("tmp")); fmt.Sprint(keys) != want {
+					t.Errorf("/tmp at the filer has chunks %v, want %s", keys, want)
+				}
+				if keys := chunkFileKeys(r.fake.stored("tmp.1")); fmt.Sprint(keys) != "[1]" {
+					t.Errorf("/tmp.1 at the filer has chunks %v, want the renamed file's, [1]", keys)
+				}
+			})
+		}
+	}
+}
+
+// An open by the old name has read it before the rename, and has its handle when
+// the event has looked for one: that handle goes with the file.
+func TestOpenWhileALateRenameEventIsApplied(t *testing.T) {
+	r := newLateRename(t, true)
+	stored := r.fake.stored("tmp.1")
+	stored.Name = "tmp"
+	r.wfs.mapPbIdFromFilerToLocal(stored)
+	var opened *FileHandle
+	r.duringTheEvent(func() {
+		opened, _, _, _ = r.wfs.fhMap.AcquireFileHandle(r.wfs, r.inode, stored, r.event.TsNs-1, 0)
+		opened.RememberPath("/tmp")
+	})
+	t.Cleanup(func() { r.wfs.ReleaseHandle(opened.fh) })
+	if got := opened.FullPath(); got != "/tmp.1" || opened.isDeleted {
+		t.Errorf("the renamed file's handle is at %q, marked deleted %v, want it at /tmp.1", got, opened.isDeleted)
+	}
+}
+
+// An event ends also when the file open at the old name leaves it meanwhile, by
+// a rename or an unlink here, and when this mount's own rename moved a file that
+// is open under yet another name by now. Nothing is left to move then.
+func TestLateRenameEventOfAnOpenFileThatLeftTheName(t *testing.T) {
+	leave := map[string]func(r *lateRename){
+		"renamed here":  func(r *lateRename) { r.wfs.inodeToPath.MovePath("/tmp", "/other", 0) },
+		"unlinked here": func(r *lateRename) { r.wfs.inodeToPath.RemovePath("/tmp", nil) },
+		"its own rename, late": func(r *lateRename) {
+			r.wfs.inodeToPath.MovePath("/tmp", "/other", 0)
+			r.wfs.inodeToPath.Lookup("/tmp", 2, false, false, 43, true)
+		},
+	}
+	for what, leaves := range leave {
+		t.Run(what, func(t *testing.T) {
+			r := newLateRename(t, true)
+			own := what == "its own rename, late"
+			signature := int32(77)
+			open := func() {
+				stored := r.fake.stored("tmp.1")
+				stored.Name = "tmp"
+				opened, _, _, _ := r.wfs.fhMap.AcquireFileHandle(r.wfs, r.inode, stored, r.event.TsNs-1, 0)
+				opened.RememberPath("/tmp")
+				r.Cleanup(func() { r.wfs.ReleaseHandle(opened.fh) })
+				leaves(r)
+			}
+			if own {
+				signature = r.wfs.signature
+				open()
+			} else {
+				at(t, &renameUnhandled, func(run func()) func() { return run }, open)
+			}
+			applied := make(chan struct{})
+			go func() {
+				defer close(applied)
+				r.wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/tmp", RenamedTo: "/tmp.1", TsNs: r.event.TsNs, Inode: r.inode, Crtime: 1, Signatures: []int32{signature}})
+			}()
+			select {
+			case <-applied:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the event is applied without end")
+			}
+			want := util.FullPath("/other")
+			if what == "unlinked here" {
+				want = ""
+			}
+			if got, _ := r.wfs.inodeToPath.GetPath(r.inode); got != want {
+				t.Errorf("the open file is at %q, want %q", got, want)
+			}
+			if own {
+				wantInodeAt(t, r.wfs, "/tmp", 43)
+			}
+		})
+	}
+}
+
+// The kernel looks up the next file at the name while the event is applied. An
+// open by that inode must not reach the renamed file.
+func TestLookupWhileALateRenameEventIsApplied(t *testing.T) {
+	r := newLateRename(t, false)
+	r.fake.mu.Lock()
+	r.fake.store(&filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, Crtime: 2, Mtime: 2, Ctime: 2}})
+	r.fake.mu.Unlock()
+	var next uint64
+	r.duringTheEvent(func() { next = lookupInRoot(t, r.wfs, "tmp") })
+	wantInodeAt(t, r.wfs, "/tmp", next)
+}
+
+// The same when the renamed file is open by its new name already: that name is
+// left as it is, and only the old one is taken off its inode.
+func TestLookupWhileALateRenameEventFindsTheNewNameOpen(t *testing.T) {
+	r := newLateRename(t, false)
+	moved := r.wfs.inodeToPath.Lookup("/tmp.1", 1, false, false, 42, true)
+	opened, _, _, _ := r.wfs.fhMap.AcquireFileHandle(r.wfs, moved, r.fake.stored("tmp.1"), r.event.TsNs, 0)
+	opened.RememberPath("/tmp.1")
+	t.Cleanup(func() { r.wfs.ReleaseHandle(opened.fh) })
+	r.fake.mu.Lock()
+	r.fake.store(&filer_pb.Entry{Name: "tmp", Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, Crtime: 2, Mtime: 2, Ctime: 2}})
+	r.fake.mu.Unlock()
+	var next uint64
+	r.duringTheEvent(func() { next = lookupInRoot(t, r.wfs, "tmp") })
+	wantInodeAt(t, r.wfs, "/tmp", next)
+	wantInodeAt(t, r.wfs, "/tmp.1", moved)
+}
+
+// Another mount renamed a directory from /dir/old to /dir/new and then away, and
+// files without a number are open here at both names since. Both keep their names.
+func TestLateRenameEventOfADirectoryWithFilesOpenAtBothNames(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	open := func(name string, inode uint64, storedTsNs int64) *FileHandle {
+		path := util.FullPath("/dir").Child(name)
+		wfs.inodeToPath.Lookup(path, 1, false, false, inode, true)
+		fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Crtime: 1}}, storedTsNs, 0)
+		fh.RememberPath(path)
+		return fh
+	}
+	atOld, atNew := open("old", 50, 0), open("new", 51, 1600)
+	applied := make(chan struct{})
+	go func() {
+		defer close(applied)
+		wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/dir/old", RenamedTo: "/dir/new", WasDirectory: true, TsNs: 1500, Signatures: []int32{77}})
+	}()
+	select {
+	case <-applied:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the event is applied without end")
+	}
+	for path, fh := range map[util.FullPath]*FileHandle{"/dir/old": atOld, "/dir/new": atNew} {
+		if inode, _ := wfs.inodeToPath.GetInode(path); inode != fh.inode || fh.isDeleted {
+			t.Errorf("%s leads to inode %d, want %d; the handle is marked deleted: %v", path, inode, fh.inode, fh.isDeleted)
+		}
+	}
+}
+
+// A directory was renamed away, and a file is created at its name. If this mount
+// knew the directory, the file gets its inode.
+func TestLateRenameEventOfADirectoryAtACreate(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		for what, meet := range map[string]func(r *lateRename, apply func(), create func()){
+			"before the handle": func(r *lateRename, apply, create func()) { r.whenNamed(apply); create() },
+			"during the event": func(r *lateRename, apply, create func()) {
+				at(r.T, &renameUnhandled, func(run func()) func() { return run }, create)
+				apply()
+			},
+		} {
+			t.Run(fmt.Sprintf("%s, known %v", what, known), func(t *testing.T) {
+				r := newLateRename(t, false)
+				if known {
+					r.wfs.inodeToPath.Lookup("/tmp", 1, true, false, 50, true)
+				}
+				var fh *FileHandle
+				meet(r, func() {
+					r.wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/tmp", RenamedTo: "/tmp.old", WasDirectory: true, Inode: 50, TsNs: time.Now().Add(-time.Second).UnixNano(), Signatures: []int32{77}})
+				}, func() { fh = r.create(syscall.O_TRUNC) })
+				r.wantAtTheName(fh)
+			})
+		}
+	}
+}
+
+// The table moves a name only off the inode the event found there. One that has
+// the name since keeps it, also when nothing had it then.
+func TestMoveLeavesALaterInodeAtTheName(t *testing.T) {
+	const has = 42
+	for _, directory := range []bool{false, true} {
+		for _, found := range []uint64{0, 41, has} {
+			table := NewInodeToPath("/", 0)
+			table.Lookup("/tmp", 1, directory, false, has, true)
+			if directory {
+				table.MoveDirectory(found, "/tmp", "/tmp.1", has, time.Now().UnixNano())
+			} else {
+				table.MovePathOf(found, "/tmp", "/tmp.1")
+			}
+			want := util.FullPath("/tmp")
+			if found == has {
+				want = "/tmp.1"
+			}
+			if got, _ := table.GetPath(has); got != want {
+				t.Errorf("directory %v, the event found inode %d: the inode is at %s, want %s", directory, found, got, want)
+			}
+		}
+	}
+}
+
+// Creates and the late events of renames away from their names at the same
+// time, many times over, for the race detector. The earlier file, or directory,
+// is known here in most rounds, and the new file gets its inode if that still
+// has the name.
+func TestCreatesAmongLateRenameEvents(t *testing.T) {
+	wfs, srv := newCreateTestWFS(t)
+	srv.lookupEntry = func(*filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+		return nil, filer_pb.ErrNotFound
+	}
+	const rounds = 500
+	for i := 0; i < rounds; i++ {
+		name := fmt.Sprintf("f-%d", i%7)
+		path := util.FullPath("/").Child(name)
+		event := meta_cache.EntryInvalidation{Path: path, RenamedTo: util.FullPath(fmt.Sprintf("%s.%d", path, i)), TsNs: 1, Inode: 1000 + uint64(i), Crtime: 1, Signatures: []int32{77}, WasDirectory: i%3 == 0}
+		if i%4 != 0 {
+			wfs.inodeToPath.Lookup(path, 1, event.WasDirectory, false, event.Inode, true)
+		}
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				wfs.onEntryInvalidation(event)
+			}
+		}()
+		fh := createForWrite(t, wfs, name)
+		stop.Store(true)
+		wg.Wait()
+		if inode, found := wfs.inodeToPath.GetInode(path); !found || inode != fh.inode || fh.FullPath() != path {
+			t.Fatalf("round %d: %s leads to inode %d (%v), the new file's is %d and publishes at %q", i, path, inode, found, fh.inode, fh.FullPath())
+		}
+		wfs.ReleaseHandle(fh.fh)
+		wfs.Forget(fh.inode, 1)
+		if err := wfs.metaCache.DeleteEntry(context.Background(), path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
