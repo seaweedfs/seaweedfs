@@ -369,7 +369,9 @@ func (v *Volume) Location() *DiskLocation {
 	return v.location
 }
 
-func (v *Volume) SyncToDisk() {
+// SyncToDisk syncs the index and the data; a failure of one does not keep the
+// other from being synced.
+func (v *Volume) SyncToDisk() (err error) {
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
 	v.dataFileAccessLock.Lock()
@@ -379,16 +381,18 @@ func (v *Volume) SyncToDisk() {
 	nm, backend := v.nm, v.DataBackend
 	v.dataFileAccessLock.Unlock()
 	if nm != nil {
-		if err := nm.Sync(); err != nil {
+		if err = nm.Sync(); err != nil {
 			glog.Warningf("Volume Close fail to sync volume idx %d", v.Id)
 		}
 	}
 	if backend != nil {
-		if err := backend.Sync(); err != nil {
+		if syncErr := backend.Sync(); syncErr != nil {
 			glog.Warningf("Volume Close fail to sync volume %d", v.Id)
+			err = errors.Join(err, syncErr)
 		}
 	}
 	v.dataFileAccessLock.Lock()
+	return err
 }
 
 // Close cleanly shuts down this volume

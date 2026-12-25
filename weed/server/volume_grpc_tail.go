@@ -129,13 +129,19 @@ func (vs *VolumeServer) VolumeTailReceiver(ctx context.Context, req *volume_serv
 	defer glog.V(1).Infof("receive tailing volume %d finished", v.Id)
 
 	emptyWrites := make(map[types.NeedleId]uint64)
-	return resp, operation.TailVolumeFromSource(pb.ServerAddress(req.SourceVolumeServer), v.Id, req.SinceNs, int(req.IdleTimeoutSeconds), func(n *needle.Needle) error {
+	if err := operation.TailVolumeFromSource(pb.ServerAddress(req.SourceVolumeServer), v.Id, req.SinceNs, int(req.IdleTimeoutSeconds), func(n *needle.Needle) error {
 		if vs.store.GetVolume(v.Id) != v {
 			return fmt.Errorf("volume %d was unmounted or replaced during the tail", v.Id)
 		}
 		return writeTailedNeedle(vs.store, v.Id, n, emptyWrites)
-	}, vs.grpcDialOption, vs.guardedGrpcDialOption(req.SourceVolumeServer))
-
+	}, vs.grpcDialOption, vs.guardedGrpcDialOption(req.SourceVolumeServer)); err != nil {
+		return resp, err
+	}
+	// A move deletes the source next.
+	if err := v.SyncToDisk(); err != nil {
+		return resp, fmt.Errorf("sync tailed volume %d: %w", v.Id, err)
+	}
+	return resp, nil
 }
 
 // writeTailedNeedle applies one tailed .dat record. A delete and an empty
