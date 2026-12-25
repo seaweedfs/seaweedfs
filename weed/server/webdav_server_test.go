@@ -625,6 +625,31 @@ func TestPutKeepsModeAndOwnerOfReplacedFile(t *testing.T) {
 	}
 }
 
+// A COPY onto a file keeps that file's mode and owner, not the source's.
+func TestCopyKeepsModeAndOwnerOfReplacedFile(t *testing.T) {
+	filer := newUploadFiler(t)
+	filer.files = map[string]bool{"/src": true, "/run.sh": true}
+	filer.existing = map[string]*filer_pb.Entry{
+		"/src":    {Name: "src", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Uid: 3000, Gid: 3001}},
+		"/run.sh": {Name: "run.sh", Attributes: &filer_pb.FuseAttributes{FileMode: 0750, Uid: 2000, Gid: 2001}},
+	}
+	fs := newTestDavFS(t, filer)
+	fs.option.MaxMB, fs.option.Uid, fs.option.Gid = 1, 1000, 1001
+	req := httptest.NewRequest("COPY", "/src", nil)
+	req.Header.Set("Destination", "http://example.com/run.sh")
+	rec := httptest.NewRecorder()
+	davHandler(fs).ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("COPY = %d, want 204", rec.Code)
+	}
+	if filer.req == nil || filer.req.Entry.Name != "run.sh" {
+		t.Fatalf("COPY stored %v, want run.sh", filer.req)
+	}
+	if got := filer.req.Entry.Attributes; got.FileMode != 0750 || got.Uid != 2000 || got.Gid != 2001 {
+		t.Errorf("COPY stored %o %d:%d, want 750 2000:2001", got.FileMode, got.Uid, got.Gid)
+	}
+}
+
 // DELETE, and MOVE or COPY with Overwrite: T, remove a collection through RemoveAll, which must take its contents too.
 func TestWebDavFileSystem_RemoveAll_Recursive(t *testing.T) {
 	fs, filer := newWebDavLockFS(t, map[string]*filer_pb.Entry{"/dir/sub": {Name: "sub", IsDirectory: true}})
