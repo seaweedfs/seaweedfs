@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
@@ -577,8 +578,16 @@ func (e *EmbeddedIamApi) CreateUser(s3cfg *iam_pb.S3ApiConfiguration, values url
 		}
 	}
 
-	resp.CreateUserResult.User = iamlib.NewUser(userName)
-	s3cfg.Identities = append(s3cfg.Identities, &iam_pb.Identity{Name: userName}) // Disabled defaults to false (enabled)
+	tags, iamErr := parseTagListParams(values)
+	if iamErr != nil {
+		return resp, iamErr
+	}
+	if len(tags) > MaxUserTags {
+		return resp, &iamError{Code: iam.ErrCodeLimitExceededException, Error: fmt.Errorf("cannot exceed %d tags per user", MaxUserTags)}
+	}
+
+	resp.CreateUserResult.User = iamlib.IAMUser{User: iamlib.NewUser(userName), Tags: userTags(tags)}
+	s3cfg.Identities = append(s3cfg.Identities, &iam_pb.Identity{Name: userName, Tags: tags}) // Disabled defaults to false (enabled)
 	return resp, nil
 }
 
@@ -624,7 +633,7 @@ func (e *EmbeddedIamApi) GetUser(s3cfg *iam_pb.S3ApiConfiguration, userName stri
 	resp := &iamGetUserResponse{}
 	for _, ident := range s3cfg.Identities {
 		if userName == ident.Name {
-			resp.GetUserResult.User = iamlib.NewUser(ident.Name)
+			resp.GetUserResult.User = iamlib.IAMUser{User: iamlib.NewUser(ident.Name), Tags: userTags(ident.Tags)}
 			return resp, nil
 		}
 	}
@@ -1634,7 +1643,7 @@ func parseTagListParams(values url.Values) ([]*iam_pb.UserTag, *iamError) {
 			continue
 		}
 		n, err := strconv.Atoi(rest[:dot])
-		if err != nil || n < 1 {
+		if err != nil || n < 1 || strconv.Itoa(n) != rest[:dot] {
 			continue
 		}
 		entry, ok := indexes[n]
@@ -1655,17 +1664,23 @@ func parseTagListParams(values url.Values) ([]*iam_pb.UserTag, *iamError) {
 	}
 	sort.Ints(keys)
 	tags := make([]*iam_pb.UserTag, 0, len(keys))
+	seen := make(map[string]bool, len(keys))
 	for _, k := range keys {
 		t := indexes[k]
 		if t.key == "" {
 			return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("tag key cannot be empty")}
 		}
-		if len(t.key) > MaxUserTagKeyLength {
+		if utf8.RuneCountInString(t.key) > MaxUserTagKeyLength {
 			return nil, &iamError{Code: "ValidationError", Error: fmt.Errorf("tag key %q exceeds %d characters", t.key, MaxUserTagKeyLength)}
 		}
-		if len(t.value) > MaxUserTagValueLength {
+		if utf8.RuneCountInString(t.value) > MaxUserTagValueLength {
 			return nil, &iamError{Code: "ValidationError", Error: fmt.Errorf("tag value for key %q exceeds %d characters", t.key, MaxUserTagValueLength)}
 		}
+		// AWS refuses a request that names a tag key twice.
+		if seen[t.key] {
+			return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("duplicate tag key %q", t.key)}
+		}
+		seen[t.key] = true
 		tags = append(tags, &iam_pb.UserTag{Key: t.key, Value: t.value})
 	}
 	return tags, nil
@@ -1681,7 +1696,7 @@ func parseTagKeysParams(values url.Values) ([]string, *iamError) {
 		}
 		rest := strings.TrimPrefix(name, "TagKeys.member.")
 		n, err := strconv.Atoi(rest)
-		if err != nil || n < 1 {
+		if err != nil || n < 1 || strconv.Itoa(n) != rest {
 			continue
 		}
 		entries[n] = vs[0]
@@ -1697,7 +1712,7 @@ func parseTagKeysParams(values url.Values) ([]string, *iamError) {
 		if key == "" {
 			return nil, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("tag key cannot be empty")}
 		}
-		if len(key) > MaxUserTagKeyLength {
+		if utf8.RuneCountInString(key) > MaxUserTagKeyLength {
 			return nil, &iamError{Code: "ValidationError", Error: fmt.Errorf("tag key %q exceeds %d characters", key, MaxUserTagKeyLength)}
 		}
 		result = append(result, key)
@@ -1739,14 +1754,6 @@ func (e *EmbeddedIamApi) TagUser(s3cfg *iam_pb.S3ApiConfiguration, values url.Va
 	}
 	if len(incoming) == 0 {
 		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("at least one tag is required")}
-	}
-	// Reject duplicate keys within the same request to match AWS semantics.
-	seen := make(map[string]bool, len(incoming))
-	for _, t := range incoming {
-		if seen[t.Key] {
-			return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("duplicate tag key %q", t.Key)}
-		}
-		seen[t.Key] = true
 	}
 	for _, ident := range s3cfg.Identities {
 		if ident.Name != userName {
@@ -1801,6 +1808,15 @@ func (e *EmbeddedIamApi) UntagUser(s3cfg *iam_pb.S3ApiConfiguration, values url.
 	return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(iamUserDoesNotExist, userName)}
 }
 
+// userTags converts stored tags to the element of a response.
+func userTags(stored []*iam_pb.UserTag) []*iamTag {
+	tags := make([]*iamTag, 0, len(stored))
+	for _, t := range stored {
+		tags = append(tags, &iamTag{Key: t.Key, Value: t.Value})
+	}
+	return tags
+}
+
 // ListUserTags returns the tags attached to an IAM user.
 // https://docs.aws.amazon.com/IAM/latest/APIReference/API_ListUserTags.html
 // Pagination is not implemented: tag counts are bounded by MaxUserTags so the
@@ -1815,11 +1831,7 @@ func (e *EmbeddedIamApi) ListUserTags(s3cfg *iam_pb.S3ApiConfiguration, values u
 		if ident.Name != userName {
 			continue
 		}
-		tags := make([]*iamTag, 0, len(ident.Tags))
-		for _, t := range ident.Tags {
-			tags = append(tags, &iamTag{Key: t.Key, Value: t.Value})
-		}
-		resp.ListUserTagsResult.Tags = tags
+		resp.ListUserTagsResult.Tags = userTags(ident.Tags)
 		resp.ListUserTagsResult.IsTruncated = false
 		return resp, nil
 	}
@@ -2824,10 +2836,43 @@ func iamRequiresAdminForOthers(action string) bool {
 // CreateServiceAccount).
 var iamSelfTargetActions = map[string]bool{
 	"CreateServiceAccount": true,
+	"TagUser":              true,
 }
 
 func iamRequiresSelfTarget(action string) bool {
 	return iamSelfTargetActions[action]
+}
+
+func iamRequestNamesTags(values url.Values) bool {
+	for name := range values {
+		if strings.HasPrefix(name, "Tags.member.") {
+			return true
+		}
+	}
+	return false
+}
+
+// withIamRequestTagConditions evaluates a request with the aws:RequestTag/<key>
+// and aws:TagKeys condition values of the tags its action writes or removes.
+func withIamRequestTagConditions(r *http.Request, action string) *http.Request {
+	var tags []*iam_pb.UserTag
+	var tagKeys []string
+	switch action {
+	case "CreateUser", "TagUser":
+		tags, _ = parseTagListParams(r.PostForm)
+	case "UntagUser":
+		tagKeys, _ = parseTagKeysParams(r.PostForm)
+	}
+	if len(tags) == 0 && len(tagKeys) == 0 {
+		return r
+	}
+	conditions := make(map[string][]string, len(tags)+1)
+	for _, tag := range tags {
+		conditions["aws:RequestTag/"+tag.Key] = []string{tag.Value}
+		tagKeys = append(tagKeys, tag.Key)
+	}
+	conditions["aws:TagKeys"] = tagKeys
+	return r.WithContext(context.WithValue(r.Context(), vectorIAMConditionsKey{}, conditions))
 }
 
 // iamTargetUserName returns the request's target identity for authorization.
@@ -2861,6 +2906,13 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	// action it names would run against someone else's.
 	if identity == nil || identity.Name == s3_constants.AccountAnonymousId {
 		return s3err.ErrAccessDenied
+	}
+	r = withIamRequestTagConditions(r, action)
+	// AWS also requires iam:TagUser to create a user with tags.
+	if action == "CreateUser" && iamRequestNamesTags(r.PostForm) {
+		if errCode := iam.AuthorizeIamAction(r, identity, "TagUser", targetUserName); errCode != s3err.ErrNone {
+			return errCode
+		}
 	}
 	// Self-target actions authorize against the target identity's ARN. The
 	// account segment stays empty so existing arn:aws:iam:::* wildcard
@@ -3037,7 +3089,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		// suppress persistence the same way it does for every other action.
 		if e.credentialManager != nil && !skipPersist {
 			userName := values.Get("UserName")
-			if err := e.credentialManager.CreateUser(ctx, &iam_pb.Identity{Name: userName}); err != nil {
+			if err := e.credentialManager.CreateUser(ctx, findIdentityByName(s3cfg, userName)); err != nil {
 				return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
 			}
 			changed = false

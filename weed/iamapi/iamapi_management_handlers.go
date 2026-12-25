@@ -240,7 +240,7 @@ func (iama *IamApiServer) GetAccessKeyLastUsed(s3cfg *iam_pb.S3ApiConfiguration,
 func (iama *IamApiServer) CreateUser(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *CreateUserResponse) {
 	resp = &CreateUserResponse{}
 	userName := values.Get("UserName")
-	resp.CreateUserResult.User = iamlib.NewUser(userName)
+	resp.CreateUserResult.User.User = iamlib.NewUser(userName)
 	s3cfg.Identities = append(s3cfg.Identities, &iam_pb.Identity{Name: userName})
 	return resp
 }
@@ -288,7 +288,7 @@ func (iama *IamApiServer) GetUser(s3cfg *iam_pb.S3ApiConfiguration, userName str
 	resp = &GetUserResponse{}
 	for _, ident := range s3cfg.Identities {
 		if userName == ident.Name {
-			resp.GetUserResult.User = iamlib.NewUser(ident.Name)
+			resp.GetUserResult.User.User = iamlib.NewUser(ident.Name)
 			return resp, nil
 		}
 	}
