@@ -818,6 +818,9 @@ func (e *EmbeddedIamApi) GetPolicyDocument(policy *string) (policy_engine.Policy
 	if err := json.Unmarshal([]byte(*policy), &policyDocument); err != nil {
 		return policy_engine.PolicyDocument{}, err
 	}
+	if err := policy_engine.ValidatePolicy(&policyDocument); err != nil {
+		return policy_engine.PolicyDocument{}, err
+	}
 	return policyDocument, nil
 }
 
@@ -1207,9 +1210,6 @@ func (e *EmbeddedIamApi) CreatePolicyVersion(ctx context.Context, values url.Val
 	}
 	policyDocument, err := e.GetPolicyDocument(&policyDocumentString)
 	if err != nil {
-		return resp, &iamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
-	}
-	if _, err := e.getActions(&policyDocument); err != nil {
 		return resp, &iamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
 	existing, err := e.credentialManager.GetPolicy(ctx, policyName)

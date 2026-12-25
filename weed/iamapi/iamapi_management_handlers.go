@@ -374,6 +374,9 @@ func GetPolicyDocument(policy *string) (policy_engine.PolicyDocument, error) {
 	if err := json.Unmarshal([]byte(*policy), &policyDocument); err != nil {
 		return policy_engine.PolicyDocument{}, err
 	}
+	if err := policy_engine.ValidatePolicy(&policyDocument); err != nil {
+		return policy_engine.PolicyDocument{}, err
+	}
 	return policyDocument, nil
 }
 
@@ -762,9 +765,6 @@ func (iama *IamApiServer) CreatePolicyVersion(s3cfg *iam_pb.S3ApiConfiguration, 
 	}
 	policyDocument, err := GetPolicyDocument(&policyDocumentString)
 	if err != nil {
-		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
-	}
-	if _, err := GetActions(&policyDocument); err != nil {
 		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
 

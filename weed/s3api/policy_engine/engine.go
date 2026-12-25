@@ -191,6 +191,19 @@ func (engine *PolicyEngine) matchesDynamicPatterns(patterns []string, value stri
 	return false
 }
 
+// hasUnresolvedVariable reports whether a pattern names a variable the request
+// does not supply.
+func hasUnresolvedVariable(patterns []string, args *PolicyEvaluationArgs) bool {
+	for _, pattern := range patterns {
+		for _, variable := range PolicyVariableRegex.FindAllString(pattern, -1) {
+			if SubstituteVariables(variable, args.Conditions, args.Claims) == variable {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // evaluateStatement evaluates a single policy statement
 func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *PolicyEvaluationArgs) bool {
 	// Check if action matches
@@ -236,6 +249,9 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 
 		if !matchedNotResource {
 			matchedNotResource = engine.matchesDynamicPatterns(stmt.DynamicNotResourcePatterns, args.Resource, args)
+		}
+		if !matchedNotResource && stmt.Statement.Effect == PolicyEffectAllow {
+			matchedNotResource = hasUnresolvedVariable(stmt.DynamicNotResourcePatterns, args)
 		}
 
 		if matchedNotResource {

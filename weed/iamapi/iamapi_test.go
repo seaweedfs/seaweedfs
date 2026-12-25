@@ -718,3 +718,67 @@ func TestCreateUserDoesNotSaveAllUsers(t *testing.T) {
 		assert.Equal(t, name, u.Name)
 	}
 }
+
+// CreatePolicyVersion takes the documents CreatePolicy takes.
+func TestCreatePolicyVersionAcceptsCreatePolicyDocuments(t *testing.T) {
+	svc := iam.New(session.New())
+	for name, document := range map[string]string{
+		"deny statement": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`,
+		"no s3 action":   `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:ListUsers","Resource":"*"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newIsolatedIamServer()
+			createReq, _ := svc.CreatePolicyRequest(&iam.CreatePolicyInput{PolicyName: aws.String("p"), PolicyDocument: aws.String(document)})
+			_ = createReq.Build()
+			resp, err := executeRequestWith(srv, createReq.HTTPRequest, nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.Code)
+
+			versionReq, _ := svc.CreatePolicyVersionRequest(&iam.CreatePolicyVersionInput{
+				PolicyArn:      aws.String("arn:aws:iam:::policy/p"),
+				PolicyDocument: aws.String(document),
+				SetAsDefault:   aws.Bool(true),
+			})
+			_ = versionReq.Build()
+			resp, err = executeRequestWith(srv, versionReq.HTTPRequest, nil)
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+		})
+	}
+}
+
+func TestPolicyWritesRejectDocumentsThePolicyEngineRefuses(t *testing.T) {
+	svc := iam.New(session.New())
+	valid := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`
+	for name, invalid := range map[string]string{
+		"lowercase effect": `{"Version":"2012-10-17","Statement":[{"Effect":"allow","Action":"s3:*","Resource":"*"}]}`,
+		"no version":       `{"Statement":[{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newIsolatedIamServer()
+			createReq, _ := svc.CreatePolicyRequest(&iam.CreatePolicyInput{PolicyName: aws.String("p"), PolicyDocument: aws.String(invalid)})
+			_ = createReq.Build()
+			resp, err := executeRequestWith(srv, createReq.HTTPRequest, nil)
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusBadRequest, resp.Code)
+			assert.Contains(t, resp.Body.String(), iam.ErrCodeMalformedPolicyDocumentException)
+
+			createReq, _ = svc.CreatePolicyRequest(&iam.CreatePolicyInput{PolicyName: aws.String("p"), PolicyDocument: aws.String(valid)})
+			_ = createReq.Build()
+			resp, err = executeRequestWith(srv, createReq.HTTPRequest, nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.Code)
+
+			versionReq, _ := svc.CreatePolicyVersionRequest(&iam.CreatePolicyVersionInput{
+				PolicyArn:      aws.String("arn:aws:iam:::policy/p"),
+				PolicyDocument: aws.String(invalid),
+				SetAsDefault:   aws.Bool(true),
+			})
+			_ = versionReq.Build()
+			resp, err = executeRequestWith(srv, versionReq.HTTPRequest, nil)
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusBadRequest, resp.Code)
+			assert.Contains(t, resp.Body.String(), iam.ErrCodeMalformedPolicyDocumentException)
+		})
+	}
+}
