@@ -85,10 +85,14 @@ func TestFlushBeforePeerUnlinkEventReachesSurvivor(t *testing.T) {
 }
 
 // The read of the surviving name fails once. The handle moves there all the
-// same and reads it again, instead of failing the write as a refused one.
+// same and reads it again, instead of failing the write as a refused one, which
+// would fence a writeback inode.
 func TestFlushBeforePeerUnlinkEventRereadsSurvivor(t *testing.T) {
 	wfs, fake, fh, inode := openLinkTestFile(t)
 	linkInRoot(t, wfs, inode, "final")
+	fh.writebackContentError = new(atomic.Bool)
+	wfs.option.WritebackCache = true
+	fh.dirtyContent = true
 	peerDelete(t, fake, "tmp")
 	fake.mu.Lock()
 	fake.failName, fake.failLookups = "final", 1
@@ -97,8 +101,8 @@ func TestFlushBeforePeerUnlinkEventRereadsSurvivor(t *testing.T) {
 		t.Fatalf("flush after a failed read of the surviving name: %v", code)
 	}
 	wantStored(t, fake, "final", 2, 1)
-	if got := fh.FullPath(); got != "/final" {
-		t.Fatalf("the handle publishes through %s, want /final", got)
+	if got := fh.FullPath(); got != "/final" || fh.writebackContentError.Load() {
+		t.Fatalf("the handle publishes through %s, fenced %v; want /final, not fenced", got, fh.writebackContentError.Load())
 	}
 }
 
