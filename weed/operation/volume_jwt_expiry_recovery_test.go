@@ -346,7 +346,11 @@ func TestUploadExpiryCancellation(t *testing.T) {
 	// The client can read the 401 before it sees the cancel; that answer is
 	// the server's verdict on the attempt.
 	if !errors.Is(err, context.Canceled) {
-		require.True(t, answeredFailure(err), "want the cancel or the answered 401, got %v", err)
+		var statusErr *uploadStatusError
+		require.ErrorAs(t, err, &statusErr)
+		require.Equal(t, http.StatusUnauthorized, statusErr.StatusCode)
+		require.True(t, statusErr.expiredBeforeAppend)
+		require.True(t, ShouldReassignUpload(err))
 	}
 	mu.Lock()
 	actual := calls
