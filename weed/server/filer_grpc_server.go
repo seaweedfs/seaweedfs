@@ -696,6 +696,9 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 				var e error
 				resp, e = client.ObjectTransaction(withCallerAuthContext(ctx), forwarded)
+				if e == nil {
+					fs.awaitOwnerEvents(ctx, owner, resp.GetLogTsNs())
+				}
 				return e
 			})
 		})
