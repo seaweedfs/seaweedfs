@@ -642,10 +642,15 @@ func withMultipartPart(r *http.Request, upload uploadFilerClient) *http.Request 
 	return r.WithContext(context.WithValue(r.Context(), multipartPartContextKey{}, upload))
 }
 
-// validatePutHeaders checks x-amz-storage-class and x-amz-tagging, so the
-// handlers can reject them before reading the body and putToFiler before
-// uploading any chunk. It returns the parsed tag set.
+// validatePutHeaders checks x-amz-storage-class, x-amz-tagging and
+// x-amz-write-offset-bytes, so the handlers can reject them before reading the
+// body and putToFiler before uploading any chunk. It returns the parsed tag set.
 func validatePutHeaders(r *http.Request) (map[string]string, s3err.ErrorCode) {
+	// Appending is not supported, and a plain write would replace the object
+	// with the appended bytes.
+	if r.Header.Get(s3_constants.AmzWriteOffsetBytes) != "" {
+		return nil, s3err.ErrNotImplemented
+	}
 	if sc := r.Header.Get(s3_constants.AmzStorageClass); sc != "" && !validateStorageClass(sc) {
 		return nil, s3err.ErrInvalidStorageClass
 	}
