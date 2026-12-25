@@ -661,6 +661,42 @@ func TestLocalRenameOfAFileALateRenameLeftNoted(t *testing.T) {
 	}
 }
 
+// A late rename left an open file noted by a name a file made here since has,
+// and another one noted by its name here. This mount renames the second over
+// the first one's name after a peer moved the first one on, which it has not
+// heard of yet. The first one still follows its file when it does.
+func TestLocalRenameOverANotedNameKeepsItsNote(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	rename := func(tsNs int64, from, to string, number uint64) {
+		attributes := &filer_pb.FuseAttributes{Inode: number, Crtime: 1}
+		applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: to, Attributes: attributes}, NewParentPath: "/dir"}})
+	}
+	open := func(name string, number uint64) *FileHandle {
+		inode := wfs.inodeToPath.Lookup(util.FullPath("/dir").Child(name), 1, false, false, number, true)
+		fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Inode: number, Crtime: 1}}, 0, 0)
+		return fh
+	}
+	first, second := open("one", 77), open("two", 88)
+	openUnpublishedCreate(t, wfs, "/dir/b", []byte("BBBB"))
+	made, later := openUnpublishedCreate(t, wfs, "/dir/e", []byte("EEEE"))
+	rename(1500, "one", "b", 77)
+	rename(1510, "two", "e", 88)
+	wfs.fhMap.RemoveFileHandle(made.fh, later)
+	wfs.inodeToPath.Forget(later, 1, nil, nil)
+	wfs.inodeToPath.Lookup("/dir/e", 1, false, false, 88, true)
+
+	wfs.moveRenamedLocally("/dir/e", "/dir/b", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "b", Attributes: &filer_pb.FuseAttributes{Inode: 88, Crtime: 1}}}, 0, "", nil, 1600)
+	rename(1550, "b", "d", 77)
+
+	if path := first.FullPath(); path != "/dir/d" || first.isDeleted {
+		t.Errorf("the first file publishes at %q, deleted %v; want /dir/d", path, first.isDeleted)
+	}
+	if path := second.FullPath(); path != "/dir/b" || second.isDeleted {
+		t.Errorf("the second file publishes at %q, deleted %v; want /dir/b", path, second.isDeleted)
+	}
+}
+
 // Another mount renames a file over the name a late rename brought a file open
 // here to, while a file made here since has the name. The open file is
 // destroyed as by a rename over its inode: its handle must not publish there.
