@@ -795,7 +795,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
 			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
-			"nameTaken": "crosses", "linkRefresh": "crosses", "followedRename": "dropped", "takenName": "dropped", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
+			"nameTaken": "crosses", "linkRefresh": "crosses", "linkedAt": "dropped", "followedRename": "dropped", "takenName": "dropped", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
 			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt",
 		},

@@ -117,7 +117,7 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 			// A hard-linked file without a name here may have one elsewhere:
 			// a flush of it is not that of a removed file.
 			_, named := wfs.inodeToPath.GetPath(fh.inode)
-			return named == fuse.OK || len(fh.baseEntry.Load().GetHardLinkId()) == 0
+			return named == fuse.OK || fh.FullPath() != name || len(fh.baseEntry.Load().GetHardLinkId()) == 0
 		}
 		if !time.Now().Before(deadline) {
 			return false

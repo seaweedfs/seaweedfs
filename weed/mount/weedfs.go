@@ -2117,28 +2117,16 @@ func (wfs *WFS) nameOpenHardLink(event meta_cache.EntryInvalidation) {
 	if len(handles) == 0 {
 		return
 	}
-	at := event.HardLinkId
 	if dir, _ := name.DirAndName(); wfs.metaCache.IsDirectoryCached(util.FullPath(dir)) {
 		// The cache may be several events ahead of this one.
 		entry, _, err := wfs.metaCache.FindEntry(context.Background(), name)
-		if err != nil {
+		if err != nil || !bytes.Equal(entry.HardLinkId, event.HardLinkId) {
 			return
 		}
-		at = entry.HardLinkId
-	} else if taken {
-		// A file seen here before the event has the name, or one seen since.
-		entry, _, err := wfs.lookupOwnerEntry(context.Background(), name)
-		if err != nil {
-			return
+		// What the kernel still knows by the name is a file removed before.
+		if taken && wfs.inodeToPath.RemovePathOf(holder, name) {
+			wfs.invalidateKernelEntry(name)
 		}
-		at = entry.GetHardLinkId()
-	}
-	if !bytes.Equal(at, event.HardLinkId) {
-		return
-	}
-	// What the kernel still knows by the name is a file removed before.
-	if taken && wfs.inodeToPath.RemovePathOf(holder, name) {
-		wfs.invalidateKernelEntry(name)
 	}
 	for _, fh := range handles {
 		if wfs.nameOpenHandle(fh, name, event.TsNs) {
@@ -2153,7 +2141,16 @@ func (wfs *WFS) nameOpenHandle(fh *FileHandle, name util.FullPath, tsNs int64) b
 	lock := wfs.fhLockTable.AcquireLock("nameOpenHardLink", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	// A released handle's inode number may belong to another file by now.
-	if live, open := wfs.fhMap.FindFileHandle(fh.inode); !open || live != fh || fh.isDeleted || !wfs.inodeToPath.AddAlias(fh.inode, name) {
+	if live, open := wfs.fhMap.FindFileHandle(fh.inode); !open || live != fh || fh.isDeleted {
+		return false
+	}
+	if !wfs.inodeToPath.AddAlias(fh.inode, name) {
+		// A file seen here before the event has the name, or one seen since.
+		// Only the filer knows, and no event waits for it: a flush asks.
+		fh.linkedAt = name
+		if fh.nameless() {
+			fh.RememberPath(name)
+		}
 		return false
 	}
 	fh.followedRename = followedRename{to: name, tsNs: tsNs}

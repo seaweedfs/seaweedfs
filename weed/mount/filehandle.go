@@ -87,6 +87,10 @@ type FileHandle struct {
 	// linkRefresh is the hard link id of a link change whose stored entry
 	// could not be read; the next flush reads it before publishing.
 	linkRefresh []byte
+	// linkedAt is the name a peer last gave the hard-linked file where another
+	// file had it here, see nameOpenHandle. A handle whose last name goes is
+	// flushed there, if the filer still has the file at it.
+	linkedAt util.FullPath
 	// followedRename is the rename event the handle last followed to a new
 	// name. The event's other half, for that name, brings the handle its own
 	// file.
@@ -786,6 +790,15 @@ func (fh *FileHandle) hardLinkIdIn(stored *filer_pb.Entry) []byte {
 func (fh *FileHandle) nameless() bool {
 	_, status := fh.wfs.inodeToPath.GetPath(fh.inode)
 	return fh.linkRefresh != nil && status != fuse.OK
+}
+
+// lookAgain has the next flush read the stored entry first, as this one did, if
+// this mount has no name of the hard-linked file: no event tells the handle
+// when the file leaves the name it was flushed through (linkedAt).
+func (fh *FileHandle) lookAgain() {
+	if _, status := fh.wfs.inodeToPath.GetPath(fh.inode); status != fuse.OK && fh.linkRefresh == nil {
+		fh.linkRefresh = fh.baseEntry.Load().GetHardLinkId()
+	}
 }
 
 // unpublishedCreate reports a file this mount created whose deferred create

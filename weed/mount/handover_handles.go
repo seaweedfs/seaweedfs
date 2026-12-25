@@ -31,6 +31,7 @@ import (
 //	isDeleted, deleteEpoch,     cross: they change what a later flush, rename or unlink does.
 //	isRenamed, nameTaken,
 //	linkRefresh
+//	linkedAt                    dropped: once a handle has no other name, savedDir and savedName are it.
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent

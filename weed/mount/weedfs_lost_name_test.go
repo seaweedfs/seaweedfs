@@ -627,6 +627,34 @@ func TestFlushOfALinkNameAPeerTook(t *testing.T) {
 	}
 }
 
+// The other name of the file, not known here, moves over one a file was seen at
+// before, and the known name goes. The flush waits for those events as well.
+func TestFlushOfALinkThatMovedOverAFileSeenBefore(t *testing.T) {
+	for _, call := range []string{"fsync", "close"} {
+		r := newLostNameRun(t)
+		r.fake.mu.Lock()
+		for _, name := range []string{"other", "tmp"} {
+			linked := r.fake.resolve("tmp")
+			linked.Name, linked.HardLinkId, linked.HardLinkCounter = name, []byte("id of a hard link"), 2
+			r.fake.store(linked)
+		}
+		r.fake.mu.Unlock()
+		r.wfs.inodeToPath.InvalidateChildrenCache("/")
+		r.wfs.inodeToPath.Lookup("/final", 1, false, false, 43, true)
+		_, flush := r.openForAWhile(call)
+		events := []*filer_pb.SubscribeMetadataResponse{r.renameOnFiler("other", "final", 77), peerDelete(t, r.fake, "tmp")}
+		time.AfterFunc(20*time.Millisecond, func() {
+			for _, event := range events {
+				deliverPeerDelete(t, r.wfs, event)
+			}
+		})
+		if code := flush(); code != fuse.OK {
+			t.Fatalf("%s: %v", call, code)
+		}
+		wantStored(t, r.fake, "final", 2, 1)
+	}
+}
+
 // sends counts the creates and updates the filer got.
 func (r *lostNameRun) sends() int {
 	r.fake.mu.Lock()
