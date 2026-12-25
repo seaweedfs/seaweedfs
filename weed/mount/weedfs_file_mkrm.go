@@ -1034,20 +1034,26 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 	go func() {
 		defer wfs.asyncCreates.Add(-1)
 		wfs.mapPbIdFromLocalToFiler(requestEntry)
+		// Held against a rename of the directory, as by the call that made the
+		// node, through the retries: they go where the first attempt went.
+		now, unlock, st := wfs.lockCreateDir(dirInode, requestEntry.Name)
+		for st == fuse.EAGAIN { // renamed again and again meanwhile
+			now, unlock, st = wfs.lockCreateDir(dirInode, requestEntry.Name)
+		}
+		if st == fuse.OK {
+			dirFullPath, entryPath = now, now.Child(requestEntry.Name)
+		} else { // the kernel forgot it: held by the name it had
+			unlock, _ = filer.ShareEntryPaths(wfs.dirRenameTable(), "Create", entryPath)
+		}
+		defer unlock()
+		dir := string(dirFullPath)
+		request := &filer_pb.CreateEntryRequest{
+			Directory:                dir,
+			Entry:                    requestEntry,
+			Signatures:               []int32{wfs.signature},
+			SkipCheckParentDirectory: true,
+		}
 		err := retryMetadataFlush(context.Background(), func() error {
-			// Each attempt holds the directory against a rename, as the call
-			// that made the node did, and goes to where a rename moved it.
-			if now, unlock, st := wfs.lockCreateDir(dirInode, requestEntry.Name); st == fuse.OK {
-				defer unlock()
-				dirFullPath, entryPath = now, now.Child(requestEntry.Name)
-			}
-			dir := string(dirFullPath)
-			request := &filer_pb.CreateEntryRequest{
-				Directory:                dir,
-				Entry:                    requestEntry,
-				Signatures:               []int32{wfs.signature},
-				SkipCheckParentDirectory: true,
-			}
 			resp, createErr := wfs.streamCreateEntry(context.Background(), request, nil)
 			if createErr != nil {
 				return createErr
