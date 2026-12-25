@@ -6726,18 +6726,35 @@ fn clean_windows_path_base(value: &str) -> String {
 
 /// Go's multipart Part.FileName(): the RFC 2231 `filename*` that
 /// mime.FormatMediaType writes for a non-ASCII name wins over `filename`,
-/// which is the only one multer reads.
+/// whose quoted form is unescaped as Go's mime.ParseMediaType does.
 fn part_file_name(field: &multer::Field<'_>) -> Option<String> {
-    field
+    let disposition = field
         .headers()
         .get(header::CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.to_str().ok());
+    disposition
         .and_then(extended_file_name)
+        .or_else(|| {
+            let value = disposition_param(disposition?, "filename")?;
+            match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+                Some(quoted) => {
+                    let mut name = String::with_capacity(quoted.len());
+                    let mut chars = quoted.chars();
+                    while let Some(c) = chars.next() {
+                        name.push(if c == '\\' { chars.next()? } else { c });
+                    }
+                    Some(name)
+                }
+                None => Some(value.to_string()),
+            }
+        })
+        .filter(|name| !name.is_empty())
         .or_else(|| field.file_name().map(str::to_string))
 }
 
-/// Go's decode2231Enc for `filename*=charset'lang'percent-encoded`.
-fn extended_file_name(disposition: &str) -> Option<String> {
+/// The raw value of a Content-Disposition parameter, splitting on `;` outside
+/// quoted strings.
+fn disposition_param<'a>(disposition: &'a str, name: &str) -> Option<&'a str> {
     let mut params = Vec::new();
     let (mut start, mut quoted, mut escaped) = (0, false, false);
     for (i, c) in disposition.char_indices() {
@@ -6753,12 +6770,15 @@ fn extended_file_name(disposition: &str) -> Option<String> {
         }
     }
     params.push(&disposition[start..]);
-    let value = params.into_iter().skip(1).find_map(|param| {
+    params.into_iter().skip(1).find_map(|param| {
         let (key, value) = param.split_once('=')?;
-        key.trim()
-            .eq_ignore_ascii_case("filename*")
-            .then(|| value.trim())
-    })?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// Go's decode2231Enc for `filename*=charset'lang'percent-encoded`.
+fn extended_file_name(disposition: &str) -> Option<String> {
+    let value = disposition_param(disposition, "filename*")?;
     let mut fields = value.splitn(3, '\'');
     let (charset, _language, encoded) = (fields.next()?, fields.next()?, fields.next()?);
     if !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("us-ascii") {
@@ -12519,6 +12539,8 @@ pub(crate) mod tests {
             "\u{4e2d}.bin",
             "a\u{85}b.bin",
             "a\r\n\r\nb.bin",
+            "a\\b.bin",
+            "a\"b.bin",
         ] {
             let (content_type, body) = replica_upload_body(name, "", None, None, b"data");
             let boundary = multer::parse_boundary(content_type).unwrap();
