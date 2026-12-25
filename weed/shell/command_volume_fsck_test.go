@@ -825,6 +825,7 @@ func TestVolumeFsckChecksAnEcVolumeOnceWithEveryDeleteJournal(t *testing.T) {
 		{"a delete folded into the index of a holder", folded, nil, nil, ""},
 		{"a holder cannot be read", ecx, deletedNeedle2, errors.New("disk failed"), "disk failed"},
 		{"a torn journal", ecx, append(deletedNeedle2[:len(deletedNeedle2):len(deletedNeedle2)], 0), nil, "not a whole number of needle ids"},
+		{"a torn index", ecx[:len(ecx)-1], deletedNeedle2, nil, "not a whole number of entries"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var nodes []*master_pb.DataNodeInfo
@@ -867,12 +868,13 @@ func TestVolumeFsckChecksAnEcVolumeOnceWithEveryDeleteJournal(t *testing.T) {
 }
 
 // A server can list shards and a normal volume of the same id, on its disks in
-// any order. The volume is checked once, as the EC volume.
-func TestVolumeFsckKeepsTheEcEntryBesideANormalVolume(t *testing.T) {
+// any order, and shards of an earlier encode. The volume is checked once, as the
+// EC volume of the last encode.
+func TestVolumeFsckListsAnEcVolumeOnce(t *testing.T) {
 	var nodes []*master_pb.DataNodeInfo
-	for _, id := range []string{"127.0.0.1:1", "127.0.0.1:2"} {
-		nodes = append(nodes, &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{
-			"":    {EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: 7}}},
+	for i, encodedAt := range []int64{0, 1, 2, 2} {
+		nodes = append(nodes, &master_pb.DataNodeInfo{Id: fmt.Sprintf("127.0.0.1:%d", i+1), DiskInfos: map[string]*master_pb.DiskInfo{
+			"":    {EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: 7, EncodeTsNs: encodedAt}}},
 			"ssd": {VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 7}, {Id: 8}}},
 		}})
 	}
@@ -897,8 +899,10 @@ func TestVolumeFsckKeepsTheEcEntryBesideANormalVolume(t *testing.T) {
 				t.Fatalf("volume 8 of %s is missing", node.Id)
 			}
 		}
-		if len(entries) != 1 || !entries[0].isEcVolume || len(entries[0].ecHolders) != 2 {
-			t.Fatalf("volume 7 is listed as %+v, want one EC entry with two holders", entries)
+		// the first server does not tell when its shards were encoded
+		if len(entries) != 1 || !entries[0].isEcVolume || entries[0].server != "127.0.0.1:3" ||
+			!slices.Equal(entries[0].ecHolders, []pb.ServerAddress{"127.0.0.1:1", "127.0.0.1:3", "127.0.0.1:4"}) {
+			t.Fatalf("volume 7 is listed as %+v, want one EC entry, under a server of the last encode", entries)
 		}
 	}
 }

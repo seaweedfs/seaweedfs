@@ -739,6 +739,9 @@ func (c *commandVolumeFsck) copyEcIndex(volumeId uint32, vinfo VInfo) (content [
 		if err != nil {
 			return nil, fmt.Errorf("index on %s: %w", holder, err)
 		}
+		if len(index)%types.NeedleMapEntrySize != 0 {
+			return nil, fmt.Errorf("index on %s: %d bytes is not a whole number of entries", holder, len(index))
+		}
 		if holder == vinfo.server {
 			content = index
 			continue
@@ -1230,24 +1233,42 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 		return
 	}
 
-	// an EC volume is listed once, under the first server seen holding it
+	// An EC volume is listed once, under a server that holds shards of its last
+	// encode. A server that was away can come back with shards of an earlier one,
+	// which are not part of the volume.
 	ecNodes := make(map[uint32]string)
+	lastEncode := make(map[uint32]int64)
+	eachDataNode(topologyInfo, func(_ DataCenterId, _ RackId, t *master_pb.DataNodeInfo) {
+		for _, diskInfo := range t.DiskInfos {
+			for _, ecShardInfo := range diskInfo.EcShardInfos {
+				if _, found := ecNodes[ecShardInfo.Id]; !found || ecShardInfo.EncodeTsNs > lastEncode[ecShardInfo.Id] {
+					ecNodes[ecShardInfo.Id] = t.GetId()
+					lastEncode[ecShardInfo.Id] = ecShardInfo.EncodeTsNs
+				}
+			}
+		}
+	})
 	ecHolders := make(map[uint32][]pb.ServerAddress)
 	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, t *master_pb.DataNodeInfo) {
 		var volumeCount, ecShardCount int
 		dataNodeId := t.GetId()
 		server := pb.NewServerAddressFromDataNode(t)
 		volumeIdToServer[dataNodeId] = make(map[uint32]VInfo)
+		hasShards := make(map[uint32]bool)
 		for _, diskInfo := range t.DiskInfos {
 			for _, ecShardInfo := range diskInfo.EcShardInfos {
 				ecShardCount += 1
+				hasShards[ecShardInfo.Id] = true
+				// zero: the server does not tell
+				if ecShardInfo.EncodeTsNs != 0 && ecShardInfo.EncodeTsNs < lastEncode[ecShardInfo.Id] {
+					continue
+				}
 				if !slices.Contains(ecHolders[ecShardInfo.Id], server) {
 					ecHolders[ecShardInfo.Id] = append(ecHolders[ecShardInfo.Id], server)
 				}
-				if first, found := ecNodes[ecShardInfo.Id]; found && first != dataNodeId {
+				if ecNodes[ecShardInfo.Id] != dataNodeId {
 					continue
 				}
-				ecNodes[ecShardInfo.Id] = dataNodeId
 				volumeIdToServer[dataNodeId][ecShardInfo.Id] = VInfo{
 					server:     server,
 					collection: ecShardInfo.Collection,
@@ -1261,7 +1282,7 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 				volumeCount += 1
 				// Beside shards of the same id, a normal volume's index lacks the
 				// needles of the shards.
-				if slices.Contains(ecHolders[vi.Id], server) {
+				if hasShards[vi.Id] {
 					continue
 				}
 				volumeIdToServer[dataNodeId][vi.Id] = VInfo{
