@@ -70,6 +70,24 @@ type faultFiler struct {
 	foreign    func() error
 	foreignErr error
 	foreignRec *filerpb.Entry
+
+	// armCommit's faults are aimed by KIND, not by the count: one per COMMIT
+	// write (a write that ends a snap session with a new position or image)
+	// of a session that BEGAN after the arm; every other write passes. A
+	// session of the holder's own that began before the arm (a scheduled
+	// snapshot's) cannot take them.
+	commitArmed bool
+	commitPlan  []headFault
+	armedSess   map[string]uint64 // session -> the record's position when it began
+	aimed       []aimedCommit     // each commit write a commit fault took
+}
+
+// aimedCommit is a commit write an armCommit fault took: its session, the
+// record's position when that session began, and the fault.
+type aimedCommit struct {
+	session string
+	base    uint64
+	fault   headFault
 }
 
 // heldRequests returns the held updates without applying them.
@@ -135,6 +153,63 @@ func (p *faultFiler) arm(plan ...headFault) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.plan = append([]headFault(nil), plan...)
+	p.commitArmed, p.commitPlan = false, nil
+}
+
+// armCommit aims plan at the commit writes of the sessions that begin from
+// now on, one fault per commit write (each send of a commit is one), and
+// clears the count-based plan.
+func (p *faultFiler) armCommit(plan ...headFault) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.plan = nil
+	p.commitArmed, p.commitPlan = true, append([]headFault(nil), plan...)
+	p.armedSess, p.aimed = map[string]uint64{}, nil
+}
+
+// aimedCommits is each commit write an armCommit fault took, in order.
+func (p *faultFiler) aimedCommits() []aimedCommit {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]aimedCommit(nil), p.aimed...)
+}
+
+// headWriteKind classifies the HEAD update r against the record stored now:
+// "begin" opens a snap session, "commit" ends one with a new position or
+// image, "rollback" ends one with neither; "" is any other write. session
+// is the snap session's; base the stored record's position.
+func (p *faultFiler) headWriteKind(r *filerpb.UpdateEntryRequest) (kind, session string, base uint64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cur, err := p.backend.LookupDirectoryEntry(ctx, &filerpb.LookupDirectoryEntryRequest{Directory: p.dir, Name: r.Entry.GetName()})
+	if err != nil {
+		return "", "", 0
+	}
+	prev, err := chunkstore.DecodeLayoutHeadEntry(cur.Entry, p.id)
+	if err != nil {
+		return "", "", 0
+	}
+	next, err := chunkstore.DecodeLayoutHeadEntry(r.Entry, p.id)
+	if err != nil {
+		return "", "", prev.Position
+	}
+	switch {
+	case next.Activity.Kind == layout.ActSnap && prev.Activity.Kind != layout.ActSnap:
+		return "begin", next.Activity.Session, prev.Position
+	case prev.Activity.Kind == layout.ActSnap && next.Activity.Kind != layout.ActSnap:
+		if next.Position != prev.Position || !sameRoot(prev.Current, next.Current) {
+			return "commit", prev.Activity.Session, prev.Position
+		}
+		return "rollback", prev.Activity.Session, prev.Position
+	}
+	return "", "", prev.Position
+}
+
+func sameRoot(a, b *layout.RootName) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func (p *faultFiler) setHoldReads(on bool) {
@@ -162,15 +237,33 @@ func (p *faultFiler) UpdateEntry(ctx context.Context, r *filerpb.UpdateEntryRequ
 		return p.backend.UpdateEntry(ctx, r)
 	}
 	p.mu.Lock()
+	armed := p.commitArmed
+	p.mu.Unlock()
+	kind, session, base := "", "", uint64(0)
+	if armed {
+		kind, session, base = p.headWriteKind(r)
+	}
+	p.mu.Lock()
 	f := faultNone
 	if len(p.plan) > 0 {
 		f, p.plan = p.plan[0], p.plan[1:]
 	}
+	if p.commitArmed {
+		switch {
+		case kind == "begin":
+			p.armedSess[session] = base
+		case kind == "commit" && len(p.commitPlan) > 0:
+			if b, ok := p.armedSess[session]; ok {
+				f, p.commitPlan = p.commitPlan[0], p.commitPlan[1:]
+				p.aimed = append(p.aimed, aimedCommit{session: session, base: b, fault: f})
+			}
+		}
+	}
 	if f != faultNone && p.holdRdAtFault {
 		p.holdRd = true
 	}
-	p.seen = append(p.seen, fmt.Sprintf("%s fault=%d expect=%s next=%s", time.Now().UTC().Format("15:04:05.000"), f,
-		r.ExpectedExtended["swb.layout.gen"], r.Entry.Extended["swb.layout.gen"]))
+	p.seen = append(p.seen, fmt.Sprintf("%s fault=%d expect=%s next=%s%s", time.Now().UTC().Format("15:04:05.000"), f,
+		r.ExpectedExtended["swb.layout.gen"], r.Entry.Extended["swb.layout.gen"], map[bool]string{true: " " + kind + " " + session, false: ""}[kind != ""]))
 	p.mu.Unlock()
 	switch f {
 	case faultApplyLoseReply:

@@ -307,7 +307,24 @@ func TestBlock12NamedAttack_SecondProcessAndSecondHostOverALiveRecord(t *testing
 	if rec := p.record(t); rec.State != layout.StateLive || rec.Holder != "s1/r1" {
 		t.Fatalf("the record while the holder serves: state %s holder %q", rec.State, rec.Holder)
 	}
-	before := p.recordBytes(t)
+	// The holder writes its record on its own while it serves (its first
+	// scheduled snapshot opens a session right after the first guest write),
+	// so the record's bytes are not compared: what a second process or host
+	// could change is checked. The record stays under the holder's CLAIM, and
+	// any session open in it was begun in the holder's own log (the second
+	// process has the same server and replica ids: the holder field proves
+	// nothing between the two).
+	claim := p.record(t).ClaimID
+	holderOwns := func(what string) {
+		t.Helper()
+		rec := p.record(t)
+		if rec.ClaimID != claim || rec.State != layout.StateLive || rec.Holder != "s1/r1" {
+			t.Fatalf("%s: the record is under claim %q, state %s, holder %q; want the holder's claim %q, Live, s1/r1", what, rec.ClaimID, rec.State, rec.Holder, claim)
+		}
+		if s := rec.Activity.Session; s != "" && !vol.has(fmt.Sprintf("session=%q", s)) {
+			t.Fatalf("%s: the record's open session %q was not begun in the holder's log", what, s)
+		}
+	}
 	other := func() bvAddrs {
 		return bvAddrs{data: handoffAddress(t), ctrl: handoffAddress(t), status: handoffAddress(t), nvme: handoffAddress(t)}
 	}
@@ -315,15 +332,16 @@ func TestBlock12NamedAttack_SecondProcessAndSecondHostOverALiveRecord(t *testing
 	// The same host, the same root: a second process.
 	b := other()
 	second := p.h.start(t, "named-second-process", p.h.volume, p.args("s1", p.base, b)...)
-	if code := exited(t, second, 90*time.Second, "the second process on the same host and root"); code == 0 {
-		t.Fatalf("the second process on the same root ended with status 0; its log ends:\n%s", second.tail(20))
+	if code := exited(t, second, 90*time.Second, "the second process on the same host and root"); code != 1 || !second.has("named_open_failed") || !second.has("already has a live process on this host") {
+		t.Fatalf("the second process on the same root ended with %d; want exit 1 named_open_failed, refused for the live process on this host; its log ends:\n%s", code, second.tail(20))
 	}
 	if _, err := dialNVMeErr(b.nvme, plannedHandoffNQN); err == nil {
 		t.Fatal("the second process on the same root served NVMe")
 	}
-	if !bytes.Equal(p.recordBytes(t), before) {
-		t.Fatalf("the second process on the same root changed the record; its log ends:\n%s", second.tail(20))
+	if second.has("head_write=claim") || second.has("head_write=session-begin") {
+		t.Fatalf("the second process on the same root wrote the record; its log ends:\n%s", second.tail(20))
 	}
+	holderOwns("after the second process on the same root")
 
 	// Another host: its own server id and an empty root, the same --at.
 	otherRoot := filepath.Join(p.h.dir, "another-host-root")
@@ -346,9 +364,7 @@ func TestBlock12NamedAttack_SecondProcessAndSecondHostOverALiveRecord(t *testing
 			t.Fatalf("the refused second host left %q in its root; want nothing but its exit record", e.Name())
 		}
 	}
-	if !bytes.Equal(p.recordBytes(t), before) {
-		t.Fatal("the refused second host changed the record")
-	}
+	holderOwns("after the refused second host")
 
 	// The holder goes on serving.
 	select {
@@ -363,7 +379,7 @@ func TestBlock12NamedAttack_SecondProcessAndSecondHostOverALiveRecord(t *testing
 	}
 	c.close()
 	p.noMaster(t)
-	t.Logf("NAMED-ATTACK: a second process on the same root and a second host over the Live record were both refused; the record's bytes before the holder's own next write were unchanged; the holder went on serving")
+	t.Logf("NAMED-ATTACK: a second process on the same root and a second host over the Live record were both refused; the record stayed under the holder's claim with only its own sessions; the holder went on serving")
 }
 
 // EVERY CUT IS ADMITTED WITH NO MASTER, the TIMER's too. A named
@@ -639,9 +655,21 @@ func TestBlock12Named_AStopThatDoesNotCommitSaysProvedOrUnknown(t *testing.T) {
 			c.write(t, 71, block)
 			c.flush(t)
 			c.close()
-			before, beforeRec := p.recordBytes(t), p.record(t)
+			// The holder's own first scheduled snapshot opens a session right after
+			// the first guest write; the bytes compared in case a are taken once no
+			// session is open in the record (bounded), so that session cannot land
+			// between them and the stop.
+			idleCtx, idleCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			if err := waits.Poll(idleCtx, "no open session in the record", 200*time.Millisecond, func(context.Context) (bool, error) {
+				return p.record(t).Activity.Session == "", nil
+			}); err != nil {
+				idleCancel()
+				t.Fatal(err)
+			}
+			idleCancel()
+			before := p.recordBytes(t)
 			if landsUnanswered {
-				f.arm(faultNone, faultApplyLoseReply) // the final cut: its session's begin, then its commit
+				f.armCommit(faultApplyLoseReply) // the final cut's commit, by kind: a session of the holder's begun before cannot take it
 				f.setHoldReads(true)
 			} else {
 				p.env.cluster.stopProc(t, "filer")
@@ -664,8 +692,12 @@ func TestBlock12Named_AStopThatDoesNotCommitSaysProvedOrUnknown(t *testing.T) {
 				if code != 75 || !vol.has("stop_outcome_unknown") || !strings.Contains(log, "UNFINISHED, OUTCOME UNKNOWN") || strings.Contains(strings.ToLower(log), "aborted") {
 					t.Fatalf("exit %d; want 75 stop_outcome_unknown saying UNFINISHED, OUTCOME UNKNOWN and never 'aborted'; the front saw %v; its log ends:\n%s", code, f.log(), log)
 				}
-				if after.Position <= beforeRec.Position || after.State != layout.StateLive || after.Holder != "s1/r1" {
-					t.Fatalf("the final commit whose reply was lost is not in the record (position %d, was %d; state %s): this test's fault no longer makes the case; the front saw %v", after.Position, beforeRec.Position, after.State, f.log())
+				hit := f.aimedCommits()
+				if len(hit) == 0 {
+					t.Fatalf("NOT AIMED: the lost reply took no commit write of a session begun after the arm; the front saw %v", f.log())
+				}
+				if after.Position <= hit[0].base || after.State != layout.StateLive || after.Holder != "s1/r1" {
+					t.Fatalf("the final commit whose reply was lost (session %s) is not in the record (position %d, was %d when it began; state %s); the front saw %v", hit[0].session, after.Position, hit[0].base, after.State, f.log())
 				}
 			} else {
 				if code != 75 || !vol.has("stop_not_committed") || !strings.Contains(log, "NOT COMMITTED, PROVED") {
@@ -715,11 +747,11 @@ func TestBlock12Named_AFinalCommitDelayedPastTheExitRacesTheRestart(t *testing.T
 			c.flush(t)
 			c.close()
 			before := p.record(t)
-			plan := []headFault{faultNone} // the final cut: its session's begin passes; every send of its commit is held
+			var plan []headFault // every send of the final cut's commit is held, by kind: a session of the holder's begun before cannot take it
 			for i := 0; i < 40; i++ {
 				plan = append(plan, faultHoldLate)
 			}
-			f.arm(plan...)
+			f.armCommit(plan...)
 			signalled := time.Now()
 			vol.term(t, 29*time.Second)
 			took := time.Since(signalled)
@@ -728,9 +760,14 @@ func TestBlock12Named_AFinalCommitDelayedPastTheExitRacesTheRestart(t *testing.T
 			if code != 75 || !vol.has("stop_outcome_unknown") || !strings.Contains(log, "UNFINISHED, OUTCOME UNKNOWN") || strings.Contains(strings.ToLower(log), "aborted") {
 				t.Fatalf("exit %d; want 75 stop_outcome_unknown saying UNFINISHED, OUTCOME UNKNOWN and never 'aborted'; the front saw %v; its log ends:\n%s", code, f.log(), log)
 			}
+			hit := f.aimedCommits()
+			if len(hit) == 0 {
+				t.Fatalf("NOT AIMED: no send of a commit of a session begun after the arm was held; the front saw %v", f.log())
+			}
+			base := hit[0].base // the record's position when the final cut's session began
 			atExit := p.record(t)
-			if atExit.Position != before.Position {
-				t.Fatalf("the held commit is already in the record at the exit (position %d, was %d): the front no longer holds it; it saw %v", atExit.Position, before.Position, f.log())
+			if atExit.Position != base {
+				t.Fatalf("the held commit (session %s) is already in the record at the exit (position %d, was %d when it began): the front no longer holds it; it saw %v", hit[0].session, atExit.Position, base, f.log())
 			}
 			f.arm() // nothing is held from here on
 			accepted := func(answers []error) (n int) {
@@ -745,8 +782,8 @@ func TestBlock12Named_AFinalCommitDelayedPastTheExitRacesTheRestart(t *testing.T
 				if answers := f.releaseHeld(); len(answers) == 0 || answers[0] != nil || accepted(answers) != 1 {
 					t.Fatalf("the delayed sends of the commit released before the restart: answers %v; want the first accepted and every other refused", answers)
 				}
-				if landed := p.record(t); landed.Position <= before.Position || landed.State != layout.StateLive || landed.Holder != "s1/r1" {
-					t.Fatalf("the delayed commit landed but the record is at position %d (was %d), state %s", landed.Position, before.Position, landed.State)
+				if landed := p.record(t); landed.Position <= base || landed.State != layout.StateLive || landed.Holder != "s1/r1" {
+					t.Fatalf("the delayed commit landed but the record is at position %d (was %d when its session began), state %s", landed.Position, base, landed.State)
 				}
 			}
 			again := p.h.start(t, "named-after-the-race", p.h.volume, p.args("s1", p.base, a)...)
