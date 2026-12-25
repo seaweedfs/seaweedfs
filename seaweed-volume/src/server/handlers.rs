@@ -637,6 +637,15 @@ fn split_extension(fid: &str) -> (&str, &str) {
     }
 }
 
+fn comma_file_id_matches(path: &str, needle_id: NeedleId, cookie: Cookie) -> bool {
+    let Some((_, fid)) = path.rsplit_once(',') else {
+        return false;
+    };
+    let fid = fid.rsplit_once('.').map_or(fid, |(fid, _)| fid);
+    crate::storage::needle::needle::parse_needle_id_cookie(fid)
+        .is_ok_and(|parsed| parsed == (needle_id, cookie))
+}
+
 /// Extract the file_id string (e.g., "3,01637037d6") from a URL path for JWT validation.
 ///
 /// Go compares the token's `fid` claim against `vid + "," + fid` for every URL
@@ -3937,6 +3946,17 @@ async fn store_upload(
             hold_unread_body(request);
         }
         return resp;
+    }
+
+    // Go's CreateNeedleFromRequest takes the file id after the last comma, and
+    // its PostHandler refuses one that is not the file id parsed above, so a
+    // vid/fid path is no upload there and a Go replica could not commit it.
+    if !comma_file_id_matches(&path, needle_id, cookie) {
+        return json_error_with_query(
+            StatusCode::BAD_REQUEST,
+            format!("ambiguous file id in path {path}"),
+            Some(&query),
+        );
     }
 
     // Tracked before the upload waits for budget or its body is read, so a
@@ -12542,6 +12562,24 @@ pub(crate) mod tests {
             let response = router.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), status, "{method}");
         }
+        // Go's write path reads the file id after the last comma.
+        for path in [
+            format!("/1/{key}"),
+            format!("/1%2F{key}"),
+            format!("/1/{key}/a.txt"),
+            format!("/1/{key}/my,file.txt"),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(&path)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("other body"))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        }
+        let (status, _, _) = send_read(&state, Method::GET, &format!("/1,{key}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     /// The replicas have to store the name the primary stores. One with line
