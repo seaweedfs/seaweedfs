@@ -494,21 +494,23 @@ func TestSetstatOwnerNeedsSuperuser(t *testing.T) {
 			t.Errorf("owner %d:%d, want 1000:1000", got.Uid, got.Gid)
 		}
 	})
-	t.Run("file taken away while open", func(t *testing.T) {
-		got := overwrite(t, "alice", func(rw *rwTest, f *sftp.File) {
-			if err := f.Chmod(os.ModeSetuid | 0755); err != nil {
-				t.Fatalf("setuid on an own file: %v", err)
+	for _, takenMode := range []os.FileMode{0644, os.ModeSetuid | 0755} {
+		t.Run(fmt.Sprintf("file taken away while open, then %v", takenMode), func(t *testing.T) {
+			got := overwrite(t, "alice", func(rw *rwTest, f *sftp.File) {
+				if err := f.Chmod(os.ModeSetuid | 0755); err != nil {
+					t.Fatalf("setuid on an own file: %v", err)
+				}
+				rw.fake.mu.Lock()
+				taken := proto.Clone(rw.fake.entries["/buckets/b/rw.txt"]).(*filer_pb.Entry)
+				taken.Attributes.Uid, taken.Attributes.Gid, taken.Attributes.FileMode = 0, 0, uint32(takenMode)
+				rw.fake.entries["/buckets/b/rw.txt"] = taken
+				rw.fake.mu.Unlock()
+			})
+			if mode := os.FileMode(got.FileMode); got.Uid != 0 || mode&os.ModeSetuid != 0 || mode.Perm() != 0755 {
+				t.Errorf("uid %d mode %v, want root's file without the setuid bit", got.Uid, mode)
 			}
-			rw.fake.mu.Lock()
-			taken := proto.Clone(rw.fake.entries["/buckets/b/rw.txt"]).(*filer_pb.Entry)
-			taken.Attributes.Uid, taken.Attributes.Gid = 0, 0
-			rw.fake.entries["/buckets/b/rw.txt"] = taken
-			rw.fake.mu.Unlock()
 		})
-		if mode := os.FileMode(got.FileMode); got.Uid != 0 || mode&os.ModeSetuid != 0 || mode.Perm() != 0755 {
-			t.Errorf("uid %d mode %v, want root's file without the setuid bit", got.Uid, mode)
-		}
-	})
+	}
 }
 
 // A setstat names only the path, so it can't pick between two uploads open

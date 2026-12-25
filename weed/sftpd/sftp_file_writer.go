@@ -396,10 +396,11 @@ func (w *SeaweedSftpFileWriter) upload(size int64, stats []fileStat) error {
 		mode = perm
 	}
 	stats = slices.Clone(stats)
+	p := w.fs.currentPrincipal()
 	for i, st := range stats {
-		// The file went to another user since the client made it setuid. Like
-		// a write(2) by its new non-owner, the upload clears that.
-		if w.fs.checkOwnerStat(w.ownerOver(existing), st.flags, st.attrs) != nil {
+		// Like a write(2) by someone who does not own the file, or not any
+		// more, the upload clears the setuid and setgid bits.
+		if p == nil || !p.Superuser() && p.Uid() != w.ownerOver(existing).GetUid() {
 			attrs := *st.attrs
 			attrs.Mode &^= 06000
 			stats[i].attrs = &attrs
@@ -418,7 +419,7 @@ func (w *SeaweedSftpFileWriter) upload(size int64, stats []fileStat) error {
 		stats = append(slices.Clip(stats), fileStat{flags: sftp.FileAttrFlags{Size: true}, attrs: &sftp.FileStat{Size: uint64(size)}})
 	}
 	// Stream the file to the absolute path (after HomeDir translation)
-	return w.fs.putFile(w.absPath, io.LimitReader(w.tmpFile, dataEnd), w.fs.currentPrincipal(), mode, stats)
+	return w.fs.putFile(w.absPath, io.LimitReader(w.tmpFile, dataEnd), p, mode, stats)
 }
 
 // withoutTimes returns stats without the access and modification times, and
