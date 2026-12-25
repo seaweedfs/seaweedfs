@@ -273,7 +273,7 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 		return
 	}
 
-	if errCode := s3a.checkCustomerKey(r, entry); errCode != s3err.ErrNone {
+	if errCode := s3a.checkDirectorySSEAccess(r, entry, s3a.detectPrimarySSEType(entry)); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}

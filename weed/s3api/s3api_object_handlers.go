@@ -738,8 +738,8 @@ func (s3a *S3ApiServer) decryptDirectoryContent(r *http.Request, entry *filer_pb
 }
 
 // checkDirectorySSEAccess runs the request-level checks a HEAD of an encrypted
-// marker needs: SSE-C requires the customer key to parse and to match the key
-// the marker was written with; SSE-KMS and SSE-S3 need nothing from the caller.
+// marker or object needs: SSE-C requires the customer key to parse and to match
+// the key it was written with; SSE-KMS and SSE-S3 need nothing from the caller.
 func (s3a *S3ApiServer) checkDirectorySSEAccess(r *http.Request, entry *filer_pb.Entry, sseType string) s3err.ErrorCode {
 	if sseType != s3_constants.SSETypeC {
 		return s3err.ErrNone
@@ -3059,7 +3059,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	glog.V(3).Infof("HeadObjectHandler: Retrieved entry for %s/%s - %d chunks", bucket, object, len(objectEntryForSSE.Chunks))
 	sseType := s3a.detectPrimarySSEType(objectEntryForSSE)
 	glog.V(2).Infof("HeadObjectHandler: Detected SSE type: %s", sseType)
-	if errCode := s3a.checkCustomerKey(r, objectEntryForSSE); errCode != s3err.ErrNone {
+	if errCode := s3a.checkDirectorySSEAccess(r, objectEntryForSSE, sseType); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
@@ -3076,26 +3076,6 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 // asksForChecksum reports whether a read wants the stored checksum.
 func asksForChecksum(r *http.Request) bool {
 	return strings.EqualFold(lookupHeaderOrQuery(r, parseRequestQuery(r), s3_constants.AmzChecksumMode), "ENABLED")
-}
-
-// checkCustomerKey refuses a request about an SSE-C object that does not bring
-// the object's key.
-func (s3a *S3ApiServer) checkCustomerKey(r *http.Request, entry *filer_pb.Entry) s3err.ErrorCode {
-	if s3a.detectPrimarySSEType(entry) != s3_constants.SSETypeC {
-		return s3err.ErrNone
-	}
-	customerKey, err := ParseSSECHeaders(r)
-	if err != nil {
-		return MapSSECErrorToS3Error(err)
-	}
-	if customerKey == nil {
-		return s3err.ErrSSECustomerKeyMissing
-	}
-	storedKeyMD5 := string(entry.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5])
-	if storedKeyMD5 != "" && customerKey.KeyMD5 != storedKeyMD5 {
-		return s3err.ErrAccessDenied
-	}
-	return s3err.ErrNone
 }
 
 // fetchObjectEntry fetches the filer entry for an object
