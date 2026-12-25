@@ -6,12 +6,16 @@ import (
 	"math"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -262,6 +266,56 @@ func TestListMultipartUploadsRetryCollectsEachUploadOnce(t *testing.T) {
 	}
 	if !*out.IsTruncated || *out.NextKeyMarker != "b" || *out.NextUploadIdMarker != "3" {
 		t.Fatalf("truncation markers got (%v, %v, %v)", *out.IsTruncated, *out.NextKeyMarker, *out.NextUploadIdMarker)
+	}
+}
+
+// Listing the uploads, or the parts of one, reports what the upload's create
+// recorded: the storage class, the account that started it and the checksum it
+// asked for.
+func TestMultipartListingsReportWhatTheUploadRecords(t *testing.T) {
+	plain := uploadEntry("1", "a", 10)
+	full := uploadEntry("2", "b", 10)
+	full.Extended[s3_constants.AmzStorageClass] = []byte("STANDARD_IA")
+	full.Extended[s3_constants.ExtAmzOwnerKey] = []byte("100000000001")
+	full.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(s3_constants.AmzChecksumCRC32)
+	full.Extended[s3_constants.ExtChecksumType] = []byte(s3_constants.ChecksumTypeComposite)
+
+	filer := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{
+		"/buckets/b/.uploads/1": plain,
+		"/buckets/b/.uploads/2": full,
+	}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+	s3a.iam = &IdentityAccessManagement{accounts: map[string]*Account{"100000000001": {Id: "100000000001", DisplayName: "alice"}}}
+	input := listUploadsInput("", "", "", 1000)
+	input.Bucket = aws.String("b")
+	input.Delimiter = aws.String("")
+
+	out, code := s3a.listMultipartUploads(input)
+	require.Equal(t, s3err.ErrNone, code)
+	require.Len(t, out.Upload, 2)
+	body := string(s3err.EncodeXMLResponse(out))
+
+	first, second, _ := strings.Cut(body, "</Upload>")
+	assert.Contains(t, first, "<StorageClass>STANDARD</StorageClass>")
+	assert.NotContains(t, first, "<Owner>")
+	assert.NotContains(t, first, "<Initiator>")
+	assert.NotContains(t, first, "<Checksum")
+	fullUpload := []string{
+		"<StorageClass>STANDARD_IA</StorageClass>",
+		"<Owner><DisplayName>alice</DisplayName><ID>100000000001</ID></Owner>",
+		"<Initiator><DisplayName>alice</DisplayName><ID>100000000001</ID></Initiator>",
+		"<ChecksumAlgorithm>CRC32</ChecksumAlgorithm>",
+		"<ChecksumType>COMPOSITE</ChecksumType>",
+	}
+	for _, want := range fullUpload {
+		assert.Contains(t, second, want)
+	}
+
+	parts, code := s3a.listObjectParts(listPartsInput("2"))
+	require.Equal(t, s3err.ErrNone, code)
+	body = string(s3err.EncodeXMLResponse(parts))
+	for _, want := range fullUpload {
+		assert.Contains(t, body, want)
 	}
 }
 
