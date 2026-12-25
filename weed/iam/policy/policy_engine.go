@@ -654,7 +654,7 @@ func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *Eval
 	}
 	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
 	for _, pattern := range statement.NotResource {
-		patternRole := utils.ExtractRoleNameFromArn(pattern)
+		patternRole := roleNamePattern(pattern)
 		if patternRole == "" {
 			if allow {
 				return true
@@ -666,6 +666,16 @@ func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *Eval
 		}
 	}
 	return false
+}
+
+// roleNamePattern extracts the role name pattern from a role ARN pattern. A
+// colon inside a policy variable such as ${aws:username} does not separate
+// ARN fields.
+func roleNamePattern(pattern string) string {
+	masked := policyVariablePattern.ReplaceAllStringFunc(pattern, func(variable string) string {
+		return strings.ReplaceAll(variable, ":", "\x00")
+	})
+	return strings.ReplaceAll(utils.ExtractRoleNameFromArn(masked), "\x00", ":")
 }
 
 // multipartActionSet contains lowercased S3 multipart upload actions that are

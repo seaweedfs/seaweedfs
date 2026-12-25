@@ -124,6 +124,11 @@ func TestNotResourceAllowWithUnresolvedVariable(t *testing.T) {
 
 func evaluateAssumeRole(t *testing.T, doc *PolicyDocument, want map[string]Effect) {
 	t.Helper()
+	evaluateAssumeRoleWithContext(t, doc, map[string]interface{}{}, want)
+}
+
+func evaluateAssumeRoleWithContext(t *testing.T, doc *PolicyDocument, requestContext map[string]interface{}, want map[string]Effect) {
+	t.Helper()
 	if err := ValidatePolicyDocument(doc); err != nil {
 		t.Fatalf("validate: %v", err)
 	}
@@ -133,7 +138,7 @@ func evaluateAssumeRole(t *testing.T, doc *PolicyDocument, want map[string]Effec
 			Principal:      "arn:aws:iam::000000000000:user/alice",
 			Action:         "sts:AssumeRole",
 			Resource:       roleArn,
-			RequestContext: map[string]interface{}{},
+			RequestContext: requestContext,
 		}, "p", doc, EffectDeny)
 		if err != nil {
 			t.Fatalf("evaluate %s: %v", roleArn, err)
@@ -172,5 +177,36 @@ func TestNotResourceSTSComparesRoleNames(t *testing.T) {
 		Statement: []Statement{{Effect: "Allow", Action: []string{"sts:AssumeRole"}, NotResource: []string{"arn:aws:iam::000000000000:*"}}},
 	}, map[string]Effect{
 		"arn:aws:iam::111111111111:role/Admin": EffectDeny,
+	})
+}
+
+// A colon inside a policy variable does not split the role ARN, whether the
+// variable names the role or the account.
+func TestNotResourceSTSRoleWithVariable(t *testing.T) {
+	requestContext := map[string]interface{}{"aws:username": "alice", "aws:PrincipalAccount": "000000000000"}
+	for _, notResource := range []string{"arn:aws:iam::role/${aws:username}", "arn:aws:iam::${aws:PrincipalAccount}:role/alice"} {
+		evaluateAssumeRoleWithContext(t, &PolicyDocument{
+			Version:   "2012-10-17",
+			Statement: []Statement{{Effect: "Allow", Action: []string{"sts:AssumeRole"}, NotResource: []string{notResource}}},
+		}, requestContext, map[string]Effect{
+			"arn:aws:iam::000000000000:role/alice": EffectDeny,
+			"arn:aws:iam::000000000000:role/bob":   EffectAllow,
+		})
+		evaluateAssumeRoleWithContext(t, &PolicyDocument{
+			Version: "2012-10-17",
+			Statement: []Statement{
+				{Effect: "Allow", Action: []string{"sts:AssumeRole"}, Resource: []string{"*"}},
+				{Effect: "Deny", Action: []string{"sts:AssumeRole"}, NotResource: []string{notResource}},
+			},
+		}, requestContext, map[string]Effect{
+			"arn:aws:iam::000000000000:role/alice": EffectAllow,
+			"arn:aws:iam::000000000000:role/bob":   EffectDeny,
+		})
+	}
+	evaluateAssumeRoleWithContext(t, &PolicyDocument{
+		Version:   "2012-10-17",
+		Statement: []Statement{{Effect: "Allow", Action: []string{"sts:AssumeRole"}, NotResource: []string{"arn:aws:iam::role/${aws:username}"}}},
+	}, map[string]interface{}{"aws:username": "a*"}, map[string]Effect{
+		"arn:aws:iam::000000000000:role/alice": EffectAllow,
 	})
 }
