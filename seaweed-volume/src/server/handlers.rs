@@ -6432,13 +6432,15 @@ fn json_result_with_query<T: Serialize>(status: StatusCode, body: &T, query: &st
 /// Extract JWT token from query param, Authorization header, or Cookie.
 /// Query param takes precedence over header, header over cookie.
 fn extract_jwt(headers: &HeaderMap, uri: &axum::http::Uri) -> Option<String> {
-    // 1. Check ?jwt= query parameter
+    // 1. Check ?jwt= query parameter, its value decoded as Go's Query().Get does
     if let Some(query) = uri.query() {
         for pair in query.split('&') {
-            if let Some(value) = pair.strip_prefix("jwt=")
+            if pair.starts_with("jwt=")
+                && let Ok(fields) = serde_urlencoded::from_str::<Vec<(String, String)>>(pair)
+                && let Some((_, value)) = fields.into_iter().next()
                 && !value.is_empty()
             {
-                return Some(value.to_string());
+                return Some(value);
             }
         }
     }
@@ -7396,6 +7398,13 @@ pub(crate) mod tests {
         let headers = HeaderMap::new();
         let uri: axum::http::Uri = "/test?jwt=mytoken".parse().unwrap();
         assert_eq!(extract_jwt(&headers, &uri), Some("mytoken".to_string()));
+    }
+
+    #[test]
+    fn test_extract_jwt_decodes_the_query_value() {
+        let headers = HeaderMap::new();
+        let uri: axum::http::Uri = "/test?ts=1&jwt=a%2Eb.c&jwt=other".parse().unwrap();
+        assert_eq!(extract_jwt(&headers, &uri), Some("a.b.c".to_string()));
     }
 
     #[test]
