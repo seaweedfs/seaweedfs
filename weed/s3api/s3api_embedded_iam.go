@@ -2703,11 +2703,17 @@ func iamRequestNamesTags(values url.Values) bool {
 	return false
 }
 
-// withIamRequestTagConditions evaluates a request that names tags with their
-// aws:RequestTag/<key> and aws:TagKeys condition values.
-func withIamRequestTagConditions(r *http.Request) *http.Request {
-	tags, _ := parseTagListParams(r.PostForm)
-	tagKeys, _ := parseTagKeysParams(r.PostForm)
+// withIamRequestTagConditions evaluates a request with the aws:RequestTag/<key>
+// and aws:TagKeys condition values of the tags its action writes or removes.
+func withIamRequestTagConditions(r *http.Request, action string) *http.Request {
+	var tags []*iam_pb.UserTag
+	var tagKeys []string
+	switch action {
+	case "CreateUser", "TagUser":
+		tags, _ = parseTagListParams(r.PostForm)
+	case "UntagUser":
+		tagKeys, _ = parseTagKeysParams(r.PostForm)
+	}
 	if len(tags) == 0 && len(tagKeys) == 0 {
 		return r
 	}
@@ -2752,7 +2758,7 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	if identity == nil || identity.Name == s3_constants.AccountAnonymousId {
 		return s3err.ErrAccessDenied
 	}
-	r = withIamRequestTagConditions(r)
+	r = withIamRequestTagConditions(r, action)
 	// AWS also requires iam:TagUser to create a user with tags.
 	if action == "CreateUser" && iamRequestNamesTags(r.PostForm) {
 		if errCode := iam.AuthorizeIamAction(r, identity, "TagUser", targetUserName); errCode != s3err.ErrNone {

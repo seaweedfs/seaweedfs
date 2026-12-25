@@ -406,3 +406,23 @@ func TestAuthorizeIamActionMatchesRequestTagConditions(t *testing.T) {
 	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(untag("owner"), identity, "UntagUser", "carol"))
 	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(untag("env"), identity, "UntagUser", "carol"))
 }
+
+func TestAuthorizeIamActionTagConditionsComeFromTheActionsOwnFields(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("TagOnlyTeam", `{"Version":"2012-10-17","Statement":[`+
+		`{"Effect":"Allow","Action":["iam:TagUser","iam:UntagUser"],"Resource":["*"],"Condition":{"ForAnyValue:StringEquals":{"aws:TagKeys":["team"]}}}]}`))
+	identity := &Identity{Name: "tagger", PolicyNames: []string{"TagOnlyTeam"}}
+	formRequest := func(form url.Values) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "http://s3.example.com/", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		require.NoError(t, r.ParseForm())
+		return r
+	}
+
+	tagWithUnusedRemoval := formRequest(url.Values{"Action": {"TagUser"}, "UserName": {"carol"},
+		"Tags.member.1.Key": {"env"}, "Tags.member.1.Value": {"prod"}, "TagKeys.member.1": {"team"}})
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(tagWithUnusedRemoval, identity, "TagUser", "carol"))
+	untagWithUnusedTags := formRequest(url.Values{"Action": {"UntagUser"}, "UserName": {"carol"},
+		"TagKeys.member.1": {"env"}, "Tags.member.1.Key": {"team"}, "Tags.member.1.Value": {"x"}})
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(untagWithUnusedTags, identity, "UntagUser", "carol"))
+}
