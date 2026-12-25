@@ -24,7 +24,7 @@ func newDirTimesWFS(t *testing.T) (*WFS, *attributeCASFiler, uint64) {
 	t.Helper()
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.FilerMountRootPath = "/"
-	wfs.dirTimes = newDirTimes(wfs.saveDirTimes, time.Hour)
+	wfs.dirTimes = newDirTimes(wfs.saveDirTimesHeld, time.Hour)
 	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir"), 100, true, false, 0, true)
 	wfs.inodeToPath.MarkChildrenCached(util.FullPath("/"))
 	dir := &filer_pb.Entry{

@@ -3,6 +3,7 @@ package mount
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,7 +34,7 @@ type renameRaceFiler struct {
 
 	renameArrived, renameRelease chan struct{}
 
-	holdCreateName               string
+	holdCreateName               string // of the next create or update held
 	createArrived, createRelease chan struct{}
 	failCreate                   error
 
@@ -41,6 +42,12 @@ type renameRaceFiler struct {
 	failRenames bool
 	// refuseRename, when set, is the filer's refusal of every rename.
 	refuseRename error
+	// beforeCommit, when set, runs once a rename's responses are out, as an
+	// older filer sends a directory's: until it returns, the entries show as
+	// they were. Its error ends the rename, which moved nothing, or, with
+	// keepMoved, all it sent, as a store without transactions leaves it.
+	beforeCommit func() error
+	keepMoved    bool
 
 	// capabilities is what GetFilerConfiguration advertises. A rename with
 	// fail_if_target_exists onto an existing name is refused; one that moves
@@ -109,23 +116,26 @@ func (s *renameRaceFiler) CreateEntry(_ context.Context, r *filer_pb.CreateEntry
 	p := util.NewFullPath(r.Directory, r.Entry.GetName())
 	s.mu.Lock()
 	s.writes = append(s.writes, renameRaceWrite{op: "create", path: p, duringRename: s.renaming > 0})
-	var arrived, release chan struct{}
-	if s.holdCreateName != "" && r.Entry.GetName() == s.holdCreateName {
-		arrived, release = s.createArrived, s.createRelease
-		s.holdCreateName = ""
-	}
-	s.mu.Unlock()
-	if arrived != nil {
-		close(arrived)
-		<-release
-	}
-	s.mu.Lock()
+	s.holdWriteLocked(r.Entry.GetName())
 	defer s.mu.Unlock()
 	if s.failCreate != nil {
 		return nil, s.failCreate
 	}
 	s.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
 	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+// holdWriteLocked lets s.mu go while the test holds a write of name.
+func (s *renameRaceFiler) holdWriteLocked(name string) {
+	if s.holdCreateName == "" || name != s.holdCreateName {
+		return
+	}
+	arrived, release := s.createArrived, s.createRelease
+	s.holdCreateName = ""
+	s.mu.Unlock()
+	close(arrived)
+	<-release
+	s.mu.Lock()
 }
 
 // UpdateEntry refuses an update of a name that holds no entry, as the filer
@@ -135,6 +145,7 @@ func (s *renameRaceFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntry
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.writes = append(s.writes, renameRaceWrite{op: "update", path: p, duringRename: s.renaming > 0})
+	s.holdWriteLocked(r.Entry.GetName())
 	if s.entries[p] == nil {
 		return nil, status.Error(codes.FailedPrecondition, "no entry to update")
 	}
@@ -181,6 +192,7 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 		// in the filer's words: a client knows a missing source by them
 		return fmt.Errorf("%s not found: %w", oldPath, filer_pb.ErrNotFound)
 	}
+	before := maps.Clone(s.entries)
 	moved = proto.Clone(moved).(*filer_pb.Entry)
 	moved.Name = r.NewName
 	s.entries[newPath] = moved
@@ -238,12 +250,27 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 			return err
 		}
 	}
-	return stream.Send(&filer_pb.StreamRenameEntryResponse{
+	if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
 		Directory:                 r.OldDirectory,
 		EventNotification:         &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: r.OldName}},
 		TsNs:                      time.Now().UnixNano(),
 		FailIfTargetExistsChecked: checked,
-	})
+	}); err != nil || s.beforeCommit == nil {
+		return err
+	}
+	after := s.swapEntries(before)
+	err := s.beforeCommit()
+	if err == nil || s.keepMoved {
+		s.swapEntries(after)
+	}
+	return err
+}
+
+func (s *renameRaceFiler) swapEntries(entries map[util.FullPath]*filer_pb.Entry) (previous map[util.FullPath]*filer_pb.Entry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous, s.entries = s.entries, entries
+	return previous
 }
 
 // newRenameRaceWFS mounts /checkpoints and /final, neither listed by the
