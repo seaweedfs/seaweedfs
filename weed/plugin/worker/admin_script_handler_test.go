@@ -176,3 +176,10 @@ func TestDefaultScriptsLeaveLogPurgeToItsJob(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminScriptKeepsAQuotedSemicolon(t *testing.T) {
+	commands := parseAdminScriptCommands("fs.rm \"/a;b\"; fs.ls /")
+	if len(commands) != 2 || len(commands[0].Args) != 1 || commands[0].Args[0] != "/a;b" || commands[1].Name != "fs.ls" {
+		t.Fatalf("unexpected commands: %q", commands)
+	}
+}

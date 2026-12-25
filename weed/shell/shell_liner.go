@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 
 	"github.com/peterh/liner"
@@ -84,7 +83,7 @@ func RunShell(options ShellOptions) error {
 				line.AppendHistory(cmd)
 			}
 
-			for _, c := range util.StringSplit(cmd, ";") {
+			for _, c := range SplitCommands(cmd) {
 				if exit, _ := processEachCmd(c, commandEnv); exit {
 					return nil
 				}
@@ -95,7 +94,7 @@ func RunShell(options ShellOptions) error {
 		scanner := bufio.NewScanner(os.Stdin)
 		for scanner.Scan() {
 			cmd := scanner.Text()
-			for _, c := range util.StringSplit(cmd, ";") {
+			for _, c := range SplitCommands(cmd) {
 				exit, err := processEachCmd(c, commandEnv)
 				if err != nil {
 					lastErr = err

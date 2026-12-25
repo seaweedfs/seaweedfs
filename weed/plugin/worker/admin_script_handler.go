@@ -422,7 +422,7 @@ func parseAdminScriptCommands(script string) []adminScriptCommand {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		for _, chunk := range strings.Split(line, ";") {
+		for _, chunk := range shell.SplitCommands(line) {
 			chunk = strings.TrimSpace(chunk)
 			if chunk == "" {
 				continue

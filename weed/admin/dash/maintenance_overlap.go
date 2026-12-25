@@ -73,7 +73,7 @@ func scriptAppliedCommands(script string) map[string]bool {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		for _, chunk := range strings.Split(line, ";") {
+		for _, chunk := range shell.SplitCommands(line) {
 			name, args, ok := shell.SplitScriptCommand(strings.TrimSpace(chunk))
 			if ok && shell.CommandArgsApply(name, args) {
 				applied[name] = true

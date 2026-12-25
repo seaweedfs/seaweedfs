@@ -586,7 +586,7 @@ func (ms *MasterServer) startAdminScripts() {
 					continue
 				}
 				for _, line := range scriptLines {
-					for _, c := range strings.Split(line, ";") {
+					for _, c := range shell.SplitCommands(line) {
 						processEachCmd(reg, c, commandEnv)
 					}
 				}
