@@ -189,6 +189,25 @@ func TestCopyObjectKeepAliveSlowCopyKeepsEncryptionHeaders(t *testing.T) {
 	}
 }
 
+// An aws:kms copy that names no key uses the default one, which HEAD names;
+// so does the early answer, and it sends the bucket key only when on.
+func TestCopyObjectKeepAliveSlowCopyNamesTheDefaultKMSKey(t *testing.T) {
+	s3a, _, _ := keepAliveCopyServer(t, 20*time.Millisecond, "", slowCopy)
+	req := copyObjectRequest("/" + keepAliveSrc + "/" + keepAliveObject)
+	req.Header.Set(s3_constants.AmzServerSideEncryption, "aws:kms")
+	req.Header.Set(s3_constants.AmzServerSideEncryptionBucketKeyEnabled, "false")
+	rr := httptest.NewRecorder()
+	s3a.CopyObjectHandler(rr, req)
+	keptAliveBody(t, rr)
+	sent := rr.Result().Header
+	if got := sent.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId); got != s3_constants.SSEKMSDefaultKeyID {
+		t.Errorf("%s = %q, want %s", s3_constants.AmzServerSideEncryptionAwsKmsKeyId, got, s3_constants.SSEKMSDefaultKeyID)
+	}
+	if got := sent.Values(s3_constants.AmzServerSideEncryptionBucketKeyEnabled); len(got) != 0 {
+		t.Errorf("%s = %q, want none", s3_constants.AmzServerSideEncryptionBucketKeyEnabled, got)
+	}
+}
+
 // A copy that ends before the delay answers exactly as before: one document
 // with its length, no leading whitespace, the ETag header set.
 func TestCopyObjectKeepAliveFastCopyUnchanged(t *testing.T) {

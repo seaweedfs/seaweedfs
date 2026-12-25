@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"maps"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -117,13 +118,18 @@ func copyResponseHeaders(r *http.Request, sourceVersionId string) func(h http.He
 	encryption := http.Header{}
 	for _, name := range []string{
 		s3_constants.AmzServerSideEncryption,
-		s3_constants.AmzServerSideEncryptionAwsKmsKeyId,
-		s3_constants.AmzServerSideEncryptionBucketKeyEnabled,
 		s3_constants.AmzServerSideEncryptionCustomerAlgorithm,
 		s3_constants.AmzServerSideEncryptionCustomerKeyMD5,
 	} {
 		if value := r.Header.Get(name); value != "" {
 			encryption.Set(name, value)
+		}
+	}
+	// The key the copy asks KMS for, and the bucket key only when it is on.
+	if IsSSEKMSRequest(r) {
+		encryption.Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, sseKMSKeyIDOrDefault(r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)))
+		if strings.EqualFold(r.Header.Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled), "true") {
+			encryption.Set(s3_constants.AmzServerSideEncryptionBucketKeyEnabled, "true")
 		}
 	}
 	sourceVersion := copySourceVersionHeader(sourceVersionId)
