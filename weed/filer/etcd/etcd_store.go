@@ -246,6 +246,7 @@ func (store *EtcdStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 		return lastFileName, fmt.Errorf("list %s : %v", dirPath, err)
 	}
 
+	decode := filer.ListedEntryDecoder(ctx)
 	for _, kv := range resp.Kvs {
 		fileName := getNameFromKey(kv.Key)
 		if fileName == "" {
@@ -261,7 +262,7 @@ func (store *EtcdStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 		entry := &filer.Entry{
 			FullPath: weed_util.NewFullPath(string(dirPath), fileName),
 		}
-		if decodeErr := entry.DecodeAttributesAndChunks(weed_util.MaybeDecompressData(kv.Value)); decodeErr != nil {
+		if decodeErr := decode(entry, weed_util.MaybeDecompressData(kv.Value)); decodeErr != nil {
 			err = decodeErr
 			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
 			break

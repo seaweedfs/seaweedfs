@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -52,6 +53,15 @@ func TestListDirectoryOverHardLinkDoesNotDeadlock(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("one listing over one hard-linked entry never returned: %+v", store.DB.Stats())
 	}
+}
+
+func TestListingLeavesOutChunks(t *testing.T) {
+	store := &SqliteStore{}
+	if err := store.initialize(filepath.Join(t.TempDir(), "filer.db"), createTableSql, upsertQuerySql); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestListingLeavesOutChunks(t, store)
 }
 
 func TestSqliteDSN(t *testing.T) {

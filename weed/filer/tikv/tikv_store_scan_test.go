@@ -22,6 +22,7 @@ import (
 	"github.com/tikv/client-go/v2/txnkv/txnsnapshot"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -545,6 +546,11 @@ func TestDeleteFolderChildrenReadsOnlyItsDirectory(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestListingLeavesOutChunks(t *testing.T) {
+	store, _ := newStoreOnMockTiKV(t)
+	store_test.TestListingLeavesOutChunks(t, store)
 }
 
 // Expired entries do not count toward the limit: a listing of one entry reads

@@ -561,6 +561,7 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 	var entries []*filer.Entry
 
 	stoppedEarly := false
+	decode := filer.ListedEntryDecoder(ctx)
 	for rows.Next() {
 		var name string
 		var data []byte
@@ -573,7 +574,7 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 		entry := &filer.Entry{
 			FullPath: util.NewFullPath(string(dirPath), name),
 		}
-		if err = entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); err != nil {
+		if err = decode(entry, util.MaybeDecompressData(data)); err != nil {
 			glog.V(0).InfofCtx(ctx, "scan decode %s : %v", entry.FullPath, err)
 			return lastFileName, fmt.Errorf("scan decode %s : %v", entry.FullPath, err)
 		}
