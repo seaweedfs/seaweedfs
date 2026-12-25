@@ -209,6 +209,11 @@ func TestAssumeRole_SelfAssumptionKeepsScopeOfInlinePolicy(t *testing.T) {
 				require.Nil(t, iamErr)
 				assert.Equal(t, s3err.ErrAccessDenied, createUser(), "no policy")
 			}
+			dev, err := iam.credentialManager.GetUser(ctx, "dev")
+			require.NoError(t, err)
+			dev.Disabled = true
+			require.NoError(t, iam.credentialManager.UpdateUser(ctx, "dev", dev))
+			assert.Equal(t, s3err.ErrAccessDenied, createUser(), "disabled user")
 			require.NoError(t, iam.credentialManager.DeleteUser(ctx, "dev"))
 			assert.Equal(t, s3err.ErrAccessDenied, createUser(), "no user")
 			require.NoError(t, iam.credentialManager.CreateUser(ctx, &iam_pb.Identity{Name: "dev"}))

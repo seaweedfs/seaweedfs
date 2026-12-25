@@ -2994,7 +2994,7 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	// that user does by now.
 	if selfAssumed, _ := identity.Claims["is_admin"].(bool); selfAssumed {
 		name, _ := identity.Claims["aws:username"].(string)
-		if user := iam.lookupByIdentityName(name); user == nil || !administers(user) {
+		if user := iam.lookupByIdentityName(name); user == nil || user.Disabled || !administers(user) {
 			return s3err.ErrAccessDenied
 		}
 	}
