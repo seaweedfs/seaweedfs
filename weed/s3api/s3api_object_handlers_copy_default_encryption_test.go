@@ -128,6 +128,7 @@ func TestCopyObjectAnswersTheDestinationEncryption(t *testing.T) {
 	}
 
 	for name, tc := range map[string]struct {
+		inline        bool // the source keeps its bytes in the entry
 		request       map[string]string
 		bucketDefault *s3_pb.EncryptionConfiguration
 		destination   string
@@ -138,24 +139,28 @@ func TestCopyObjectAnswersTheDestinationEncryption(t *testing.T) {
 		"SSE-S3 in place": {request: sses3, destination: "source",
 			want: map[string]string{s3_constants.AmzServerSideEncryption: "AES256"}},
 		"SSE-KMS": {request: ssekms, want: ssekms},
+		// a copy encrypts under a data key of its own
+		"SSE-KMS asking for a bucket key": {inline: true, want: ssekms, request: map[string]string{
+			s3_constants.AmzServerSideEncryption:                 "aws:kms",
+			s3_constants.AmzServerSideEncryptionAwsKmsKeyId:      kmsKey.KeyID,
+			s3_constants.AmzServerSideEncryptionBucketKeyEnabled: "true",
+		}},
 		"SSE-C": {request: ssec, want: map[string]string{
 			s3_constants.AmzServerSideEncryptionCustomerAlgorithm: "AES256",
 			s3_constants.AmzServerSideEncryptionCustomerKeyMD5:    customerKey.KeyMD5,
 		}},
 		"bucket default SSE-S3": {bucketDefault: &s3_pb.EncryptionConfiguration{SseAlgorithm: "AES256"},
 			want: map[string]string{s3_constants.AmzServerSideEncryption: "AES256"}},
-		"bucket default SSE-KMS with a bucket key": {
-			bucketDefault: &s3_pb.EncryptionConfiguration{SseAlgorithm: "aws:kms", KmsKeyId: kmsKey.KeyID, BucketKeyEnabled: true},
-			want: map[string]string{
-				s3_constants.AmzServerSideEncryption:                 "aws:kms",
-				s3_constants.AmzServerSideEncryptionAwsKmsKeyId:      kmsKey.KeyID,
-				s3_constants.AmzServerSideEncryptionBucketKeyEnabled: "true",
-			}},
+		"bucket default SSE-KMS with a bucket key": {want: ssekms,
+			bucketDefault: &s3_pb.EncryptionConfiguration{SseAlgorithm: "aws:kms", KmsKeyId: kmsKey.KeyID, BucketKeyEnabled: true}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			source := &filer_pb.Entry{Name: "source",
 				Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 4, Mime: "text/plain"},
 				Chunks:     []*filer_pb.FileChunk{{FileId: fmt.Sprintf("3,%016x%08x", 100, 100), Size: 4}}}
+			if tc.inline {
+				source.Chunks, source.Content = nil, []byte("data")
+			}
 			s3a, _ := newCopyKMSContextTestServer(t, source, tc.bucketDefault)
 			destination := tc.destination
 			if destination == "" {

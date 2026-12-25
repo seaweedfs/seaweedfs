@@ -613,7 +613,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// and keeps the connection alive. x-amz-version-id is minted only when the
 	// copy is finalized, so a versioning destination keeps the single answer
 	// sent at the end rather than lose that header.
-	keepAlive := startCopyKeepAlive(w, r, dstVersioningState != s3_constants.VersioningEnabled, copyResponseHeaders(r, copySourceVersionId))
+	keepAlive := startCopyKeepAlive(w, r, dstVersioningState != s3_constants.VersioningEnabled, copySourceVersionHeader(copySourceVersionId), requestedEncryptionHeaders(r))
 	defer keepAlive.halt()
 
 	// Cache remote-only sources before copying; otherwise the copy path below
@@ -1376,7 +1376,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 	// only once the part is written, so it keeps the single answer sent at
 	// the end rather than lose them. A checksum needs no such care: it is in
 	// the CopyPartResult body too, which is where AWS puts it.
-	keepAlive := startCopyKeepAlive(w, r, !partCopyAnswersSSEHeaders(r, uploadEntry), copySourceVersionHeader(copySourceVersionId))
+	keepAlive := startCopyKeepAlive(w, r, !partCopyAnswersSSEHeaders(r, uploadEntry), copySourceVersionHeader(copySourceVersionId), nil)
 	defer keepAlive.halt()
 
 	// Cache remote-only sources before copying; the part-copy paths below
