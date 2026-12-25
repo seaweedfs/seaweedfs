@@ -130,13 +130,15 @@ locals {
   # VOLUME nodes
   # ===========================================================================
   volume_keys = sort(keys(var.volume.nodes))
+  # "" keeps the index next to the data
+  volume_idx_dirs = { for k in local.volume_keys : k => var.volume.nodes[k].idx_dir != null && var.volume.nodes[k].idx_dir != "" ? var.volume.nodes[k].idx_dir : var.volume.idx_dir }
   volume_nodes = var.volume.enabled ? {
     for k in local.volume_keys : "volume-${k}" => {
       role        = "volume"
       name        = "volume-${k}"
       address     = var.volume.nodes[k].address
       disk_mounts = var.volume.nodes[k].disk_mounts
-      data_dirs   = [for d in(var.volume.nodes[k].data_dirs != null ? var.volume.nodes[k].data_dirs : var.volume.data_dirs) : d.path]
+      data_dirs   = distinct(compact(concat([for d in(var.volume.nodes[k].data_dirs != null ? var.volume.nodes[k].data_dirs : var.volume.data_dirs) : d.path], [local.volume_idx_dirs[k]])))
       data_dir    = (var.volume.nodes[k].data_dirs != null ? var.volume.nodes[k].data_dirs : var.volume.data_dirs)[0].path
       ports = {
         http    = coalesce(var.volume.nodes[k].port, var.volume.port)
@@ -160,7 +162,7 @@ locals {
           format("-index=%s", var.volume.index),
         ],
         var.volume.nodes[k].grpc_port != null ? [format("-port.grpc=%d", var.volume.nodes[k].grpc_port)] : [],
-        (var.volume.nodes[k].idx_dir != null && var.volume.nodes[k].idx_dir != "") ? [format("-dir.idx=%s", var.volume.nodes[k].idx_dir)] : (var.volume.idx_dir != "" ? [format("-dir.idx=%s", var.volume.idx_dir)] : []),
+        local.volume_idx_dirs[k] != "" ? [format("-dir.idx=%s", local.volume_idx_dirs[k])] : [],
         var.volume.nodes[k].data_center != null ? [format("-dataCenter=%s", var.volume.nodes[k].data_center)] : [],
         var.volume.nodes[k].rack != null ? [format("-rack=%s", var.volume.nodes[k].rack)] : [],
         var.volume.nodes[k].public_url != null ? [format("-publicUrl=%s", var.volume.nodes[k].public_url)] : [],

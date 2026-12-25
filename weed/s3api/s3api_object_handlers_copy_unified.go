@@ -68,6 +68,17 @@ func (s3a *S3ApiServer) executeUnifiedCopyStrategy(entry *filer_pb.Entry, r *htt
 	}
 }
 
+// isDirectCopy reports whether executeUnifiedCopyStrategy will copy the chunks as
+// they are stored, under the data keys they have.
+func (s3a *S3ApiServer) isDirectCopy(entry *filer_pb.Entry, r *http.Request, srcBucket, srcObject, dstBucket, dstObject string) bool {
+	srcPath := fmt.Sprintf("%s/%s", s3a.bucketDir(srcBucket), srcObject)
+	dstPath := fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), dstObject)
+	state := DetectEncryptionStateWithEntry(entry, r, srcPath, dstPath)
+	s3a.applyCopyBucketDefaultEncryption(state, dstBucket)
+	strategy, err := DetermineUnifiedCopyStrategy(state, entry.Extended, r)
+	return err == nil && strategy == CopyStrategyDirect
+}
+
 // mapCopyErrorToS3Error maps various copy errors to appropriate S3 error codes
 func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 	if err == nil {

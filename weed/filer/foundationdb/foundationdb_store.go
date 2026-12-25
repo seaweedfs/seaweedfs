@@ -649,6 +649,8 @@ func (store *FoundationDBStore) ListDirectoryPrefixedEntries(ctx context.Context
 	// End selector is the end of our calculated range
 	endSelector := fdb.FirstGreaterOrEqual(endKey)
 
+	decode := filer.ListedEntryDecoder(ctx)
+
 	// Read in batches: large ranges can cause transaction timeouts and increase memory pressure
 	var count int64
 	for count < limit {
@@ -669,7 +671,7 @@ func (store *FoundationDBStore) ListDirectoryPrefixedEntries(ctx context.Context
 				FullPath: util.NewFullPath(string(dirPath), fileName),
 			}
 
-			if decodeErr := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(kv.Value)); decodeErr != nil {
+			if decodeErr := decode(entry, util.MaybeDecompressData(kv.Value)); decodeErr != nil {
 				glog.V(0).Infof("list %s : %v", entry.FullPath, decodeErr)
 				continue
 			}

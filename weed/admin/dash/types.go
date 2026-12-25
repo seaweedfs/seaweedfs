@@ -157,9 +157,11 @@ type BucketLifecycle struct {
 // Volume management structures
 type VolumeWithTopology struct {
 	*master_pb.VolumeInformationMessage
-	Server     string `json:"server"`
+	Server     string `json:"server"` // node id
 	DataCenter string `json:"datacenter"`
 	Rack       string `json:"rack"`
+
+	ServerAddress string `json:"server_address"`
 }
 
 type ClusterVolumesData struct {
@@ -257,11 +259,13 @@ type EcShardWithInfo struct {
 	ShardID      uint32 `json:"shard_id"`
 	Collection   string `json:"collection"`
 	Size         uint64 `json:"size"`
-	Server       string `json:"server"`
+	Server       string `json:"server"` // node id
 	DataCenter   string `json:"datacenter"`
 	Rack         string `json:"rack"`
 	DiskType     string `json:"disk_type"`
 	ModifiedTime int64  `json:"modified_time"`
+
+	ServerAddress string `json:"server_address"`
 
 	// EC specific fields
 	EcIndexBits   uint32 `json:"ec_index_bits"`  // Bitmap of which shards this server has

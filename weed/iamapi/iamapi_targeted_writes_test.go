@@ -7,7 +7,13 @@ package iamapi
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -16,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -299,4 +306,182 @@ func TestIamApiDeleteUserTargeted(t *testing.T) {
 	assert.ElementsMatch(t, []string{"bob"}, g.Members)
 	_, err = cm.GetUser(ctx, "bob")
 	require.NoError(t, err, "other identities must be untouched")
+}
+
+// busyStore has another server create a user each time the configuration is loaded.
+type busyStore struct {
+	*targetedRecordingStore
+	created []string
+}
+
+func (s *busyStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
+	config, err := s.targetedRecordingStore.LoadConfiguration(ctx)
+	name := fmt.Sprintf("user%d", len(s.created))
+	s.created = append(s.created, name)
+	return config, errors.Join(err, s.CreateUser(ctx, &iam_pb.Identity{Name: name}))
+}
+
+// Changing a group writes that record alone, and leaves alone what another
+// server wrote since the configuration was loaded.
+func TestIamApiGroupChangesTargeted(t *testing.T) {
+	srv, cm, counter, rec := targetedIamApiServer()
+	ctx := context.Background()
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "bob"}))
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "old"}))
+	counter.policies = Policies{Policies: map[string]policy_engine.PolicyDocument{"read": {}, "write": {}}}
+	store := &busyStore{targetedRecordingStore: rec}
+	cm.Store = store
+
+	for _, vals := range []url.Values{
+		{"Action": {"CreateGroup"}, "GroupName": {"devs"}},
+		{"Action": {"DeleteGroup"}, "GroupName": {"old"}},
+		{"Action": {"AddUserToGroup"}, "GroupName": {"devs"}, "UserName": {"alice"}},
+		{"Action": {"AddUserToGroup"}, "GroupName": {"devs"}, "UserName": {"bob"}},
+		{"Action": {"RemoveUserFromGroup"}, "GroupName": {"devs"}, "UserName": {"bob"}},
+		{"Action": {"AttachGroupPolicy"}, "GroupName": {"devs"}, "PolicyArn": {"arn:aws:iam:::policy/read"}},
+		{"Action": {"AttachGroupPolicy"}, "GroupName": {"devs"}, "PolicyArn": {"arn:aws:iam:::policy/write"}},
+		{"Action": {"DetachGroupPolicy"}, "GroupName": {"devs"}, "PolicyArn": {"arn:aws:iam:::policy/write"}},
+		{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "Disabled": {"true"}},
+	} {
+		req, err := http.NewRequest(http.MethodPost, "/", strings.NewReader(vals.Encode()))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		srv.DoActions(rr, req)
+		require.Equal(t, http.StatusOK, rr.Code, "%v: %s", vals, rr.Body)
+	}
+
+	assert.Equal(t, 0, counter.putCalled, "no action may PutS3ApiConfiguration")
+	assert.Equal(t, 7, rec.updateGroups)
+	names, err := store.ListGroups(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"devs"}, names)
+	group, err := store.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice"}, group.Members)
+	assert.Equal(t, []string{"read"}, group.PolicyNames)
+	assert.True(t, group.Disabled)
+	for _, name := range store.created {
+		_, err := store.GetUser(ctx, name)
+		assert.NoError(t, err, "%s, created by another server", name)
+	}
+}
+
+// foreignKeyGroupStore refuses an inline policy for a group it does not hold, as the postgres
+// store's foreign key does, and a write for a request that is gone.
+type foreignKeyGroupStore struct {
+	*memory.MemoryStore
+	refusePolicy   bool
+	cancelOnPolicy context.CancelFunc
+}
+
+func (s *foreignKeyGroupStore) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, doc policy_engine.PolicyDocument) error {
+	if s.cancelOnPolicy != nil {
+		s.cancelOnPolicy()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.refusePolicy {
+		return errors.New("write refused")
+	}
+	if _, err := s.GetGroup(ctx, groupName); err != nil {
+		return err
+	}
+	return s.MemoryStore.PutGroupInlinePolicy(ctx, groupName, policyName, doc)
+}
+
+func (s *foreignKeyGroupStore) DeleteGroup(ctx context.Context, groupName string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.MemoryStore.DeleteGroup(ctx, groupName)
+}
+
+func renameGroupWithInlinePolicy(t *testing.T, refusePolicy, cancelRequest bool) (*httptest.ResponseRecorder, *credential.CredentialManager, *countingConfigSaver) {
+	srv, cm, counter := iamApiServerWithCredentialManager()
+	store := &foreignKeyGroupStore{MemoryStore: cm.Store.(*memory.MemoryStore)}
+	cm.Store = store
+	ctx := context.Background()
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+	var doc policy_engine.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(targetedTestPolicy), &doc))
+	require.NoError(t, cm.PutGroupInlinePolicy(ctx, "devs", "guard", doc))
+	store.refusePolicy = refusePolicy
+
+	req, _ := iam.New(session.New()).UpdateGroupRequest(&iam.UpdateGroupInput{
+		GroupName:    aws.String("devs"),
+		NewGroupName: aws.String("admins"),
+	})
+	_ = req.Build()
+	if cancelRequest {
+		reqCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		store.cancelOnPolicy = cancel
+		req.HTTPRequest = req.HTTPRequest.WithContext(reqCtx)
+	}
+	out := UpdateGroupResponse{}
+	resp, _ := executeRequestWith(srv, req.HTTPRequest, &out)
+	return resp, cm, counter
+}
+
+func TestIamApiUpdateGroupRenameMovesInlinePolicies(t *testing.T) {
+	resp, cm, counter := renameGroupWithInlinePolicy(t, false, false)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	ctx := context.Background()
+
+	assert.Equal(t, 0, counter.putCalled, "a group rename must not PutS3ApiConfiguration")
+	g, err := cm.GetGroup(ctx, "admins")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice"}, g.Members)
+	_, err = cm.GetGroup(ctx, "devs")
+	require.ErrorIs(t, err, credential.ErrGroupNotFound)
+	names, err := cm.ListGroupInlinePolicies(ctx, "admins")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"guard"}, names)
+	names, err = cm.ListGroupInlinePolicies(ctx, "devs")
+	require.NoError(t, err)
+	assert.Empty(t, names)
+}
+
+func TestIamApiUpdateGroupFailedRenameKeepsGroup(t *testing.T) {
+	for _, cancelRequest := range []bool{false, true} {
+		resp, cm, counter := renameGroupWithInlinePolicy(t, !cancelRequest, cancelRequest)
+		require.NotEqual(t, http.StatusOK, resp.Code)
+		ctx := context.Background()
+
+		assert.Equal(t, 0, counter.putCalled)
+		g, err := cm.GetGroup(ctx, "devs")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alice"}, g.Members)
+		names, err := cm.ListGroupInlinePolicies(ctx, "devs")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"guard"}, names)
+		_, err = cm.GetGroup(ctx, "admins")
+		require.ErrorIs(t, err, credential.ErrGroupNotFound, "cancelRequest=%v", cancelRequest)
+	}
+}
+
+func TestIamApiCreateGroupDropsPoliciesLeftUnderItsName(t *testing.T) {
+	srv, cm, counter := iamApiServerWithCredentialManager()
+	ctx := context.Background()
+	var doc policy_engine.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(targetedTestPolicy), &doc))
+	require.NoError(t, cm.PutGroupInlinePolicy(ctx, "devs", "stale", doc))
+
+	req, _ := iam.New(session.New()).CreateGroupRequest(&iam.CreateGroupInput{GroupName: aws.String("devs")})
+	_ = req.Build()
+	out := CreateGroupResponse{}
+	resp, err := executeRequestWith(srv, req.HTTPRequest, &out)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+
+	assert.Equal(t, 0, counter.putCalled, "CreateGroup must not PutS3ApiConfiguration")
+	_, err = cm.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	names, err := cm.ListGroupInlinePolicies(ctx, "devs")
+	require.NoError(t, err)
+	assert.Empty(t, names, "a new group must not get the policies of an earlier one")
 }

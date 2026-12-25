@@ -157,7 +157,7 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 		if versionId != "" {
 			entry, err = s3a.getSpecificObjectVersion(bucket, object, versionId)
 			if err != nil {
-				s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+				s3err.WriteErrorResponse(w, r, s3a.versionMissCode(bucket, object, versionId, err))
 				return
 			}
 			targetVersionId = versionId

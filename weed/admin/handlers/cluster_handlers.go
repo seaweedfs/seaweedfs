@@ -248,6 +248,9 @@ func (h *ClusterHandlers) ShowClusterEcShards(w http.ResponseWriter, r *http.Req
 	query := r.URL.Query()
 	page, _ := strconv.Atoi(defaultQuery(query.Get("page"), "1"))
 	pageSize, _ := strconv.Atoi(defaultQuery(query.Get("page_size"), "100"))
+	if pageSize > 1000 {
+		pageSize = 100
+	}
 	sortBy := defaultQuery(query.Get("sort_by"), "volume_id")
 	sortOrder := defaultQuery(query.Get("sort_order"), "asc")
 	collection := defaultQuery(query.Get("collection"), "")

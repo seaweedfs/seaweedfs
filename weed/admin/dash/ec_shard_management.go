@@ -248,7 +248,7 @@ func (s *AdminServer) GetClusterEcVolumes(page int, pageSize int, sortBy string,
 	if page < 1 {
 		page = 1
 	}
-	if pageSize < 1 || pageSize > 1000 {
+	if pageSize < 1 {
 		pageSize = 100
 	}
 	if sortBy == "" {
@@ -605,6 +605,8 @@ func (s *AdminServer) GetEcVolumeDetails(volumeID uint32, sortBy string, sortOrd
 												ModifiedTime: 0, // Not available in current API
 												EcIndexBits:  ecShardInfo.EcIndexBits,
 												ShardCount:   getShardCount(ecShardInfo.EcIndexBits),
+
+												ServerAddress: pb.NewServerAddressFromDataNode(node).ToHttpAddress(),
 											}
 											shards = append(shards, ecShard)
 										}

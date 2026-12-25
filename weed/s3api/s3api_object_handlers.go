@@ -657,6 +657,7 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 	// carries none of them.
 	if isDirectoryMarkerEntry(entry) && !inReservedDirectory(strings.Trim(object, "/")) {
 		setStoredObjectHeaders(w, directoryMarkerHeaders(entry))
+		setStoredChecksumHeaders(w, r, entry)
 	}
 
 	// Set last modified
@@ -2643,6 +2644,28 @@ func setStoredObjectHeaders(w http.ResponseWriter, entry *filer_pb.Entry) {
 	}
 }
 
+// setStoredChecksumHeaders answers with the stored full-object checksum when
+// the request asks for it with x-amz-checksum-mode: ENABLED and the response
+// covers the whole object (no Range, no partNumber); a partial response with
+// it fails SDK checksum validation.
+func setStoredChecksumHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry) {
+	if r == nil || entry.Extended == nil || !asksForChecksum(r) || r.Header.Get("Range") != "" || requestedPartNumber(r) != 0 {
+		return
+	}
+	algoName, ok := entry.Extended[s3_constants.ExtChecksumAlgorithm]
+	if !ok {
+		return
+	}
+	checksumVal, ok := entry.Extended[s3_constants.ExtChecksumValue]
+	if !ok {
+		return
+	}
+	w.Header().Set(string(algoName), string(checksumVal))
+	if checksumType := entry.Extended[s3_constants.ExtChecksumType]; len(checksumType) > 0 {
+		w.Header().Set(s3_constants.AmzChecksumType, string(checksumType))
+	}
+}
+
 // setResponseHeaders sets all standard HTTP response headers from entry metadata
 func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, totalSize int64) {
 	// Safety check: entry must be valid
@@ -2685,22 +2708,13 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 		w.Header()[s3_constants.AmzMetaSymlinkTarget] = []string{urlPathEscape(entry.Attributes.GetSymlinkTarget())}
 	}
 
-	// Set checksum header if stored in metadata, when the request contains
-	// "x-amz-checksum-mode: ENABLED" (per AWS S3 spec). The header covers the
-	// bytes of the response: the object's checksum for the full object, the
-	// part's for a partNumber request, none for a Range, or SDK checksum
-	// validation fails.
+	setStoredChecksumHeaders(w, r, entry)
+	// a part GET carries the Range it was turned into; it answers with the part's checksum
 	if r != nil && asksForChecksum(r) && entry.Extended != nil {
-		if algoName, ok := entry.Extended[s3_constants.ExtChecksumAlgorithm]; ok {
-			if partNumber := requestedPartNumber(r); partNumber > 0 {
-				// a part GET carries the Range it was turned into
+		if partNumber := requestedPartNumber(r); partNumber > 0 {
+			if algoName, ok := entry.Extended[s3_constants.ExtChecksumAlgorithm]; ok {
 				if _, part, _ := s3a.getMultipartInfo(entry, partNumber); part != nil && part.Checksum != "" {
 					w.Header().Set(string(algoName), part.Checksum)
-				}
-			} else if checksumVal, ok := entry.Extended[s3_constants.ExtChecksumValue]; ok && r.Header.Get("Range") == "" {
-				w.Header().Set(string(algoName), string(checksumVal))
-				if checksumType, ok := entry.Extended[s3_constants.ExtChecksumType]; ok && len(checksumType) > 0 {
-					w.Header().Set(s3_constants.AmzChecksumType, string(checksumType))
 				}
 			}
 		}

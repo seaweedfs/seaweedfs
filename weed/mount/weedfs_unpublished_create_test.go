@@ -533,7 +533,8 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 		next     string        // it is renamed once more, to this
 		over     bool          // another file was looked up at the next name
 		forgot   bool          // its name here is forgotten before the next rename
-		further  string        // after the next rename, its name here forgotten, it is renamed to this
+		local    string        // this mount renames it to this
+		further  string        // after the next or local rename, its name here forgotten, it is renamed to this
 		path     util.FullPath
 		deleted  bool
 	}{
@@ -543,6 +544,7 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 		{name: "moved over a file looked up here", tsNs: 1550, from: "file", to: "file.old", number: 77, over: true, path: "/dir/file.old"},
 		{name: "moved on after its name here is forgotten", tsNs: 1550, from: "file", to: "file.old", number: 77, forgot: true, next: "file.last", path: "/dir/file.last"},
 		{name: "moved on twice, its name here forgotten between", tsNs: 1550, from: "file", to: "file.old", number: 77, next: "file.last", further: "file.final", path: "/dir/file.final"},
+		{name: "moved on here, its name here forgotten after", tsNs: 1550, from: "file", to: "file.old", number: 77, local: "file.here", further: "file.final", path: "/dir/file.final"},
 		{name: "removed", tsNs: 1550, from: "file", number: 77, path: "/dir/file", deleted: true},
 		{name: "another file removed", tsNs: 1550, from: "file", number: 78, path: "/dir/file"},
 		{name: "removed before", tsNs: 1450, from: "file", number: 77, path: "/dir/file"},
@@ -594,9 +596,12 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 				if c.next != "" {
 					rename(c.tsNs+50, c.to, c.next, c.number)
 				}
+				if c.local != "" {
+					wfs.moveRenamedLocally(util.FullPath("/dir").Child(c.to), util.FullPath("/dir").Child(c.local), nil, 0, "", nil, c.tsNs+50)
+				}
 				if c.further != "" {
 					wfs.inodeToPath.Forget(source, 1, nil, nil)
-					rename(c.tsNs+100, c.next, c.further, c.number)
+					rename(c.tsNs+100, c.next+c.local, c.further, c.number)
 				}
 
 				if path := moved.FullPath(); path != c.path || moved.isDeleted != c.deleted {
@@ -617,6 +622,393 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A late rename brought an open file to the name of one made since, which is
+// closed and forgotten; the kernel then looks the name up afresh and renames
+// it here. The handle, on the vacated name only by its note, goes along, and
+// a peer's rename from there takes it further.
+func TestLocalRenameOfAFileALateRenameLeftNoted(t *testing.T) {
+	for _, forgotten := range []bool{true, false} {
+		t.Run(fmt.Sprintf("later file forgotten %v", forgotten), func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+			source := wfs.inodeToPath.Lookup("/dir/other", 1, false, false, 77, true)
+			moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: attributes}, 0, 0)
+			fh, later := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+			applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1500, EventNotification: &filer_pb.EventNotification{
+				OldEntry: &filer_pb.Entry{Name: "other", Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: "file", Attributes: attributes}, NewParentPath: "/dir"}})
+			renamed := fh.GetEntry().GetEntry()
+			if forgotten {
+				wfs.fhMap.RemoveFileHandle(fh.fh, later)
+				wfs.inodeToPath.Forget(later, 1, nil, nil)
+				wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 77, true)
+				renamed = &filer_pb.Entry{Name: "file", Attributes: attributes}
+			}
+			wfs.moveRenamedLocally("/dir/file", "/dir/file.here", &filer_pb.EventNotification{NewEntry: renamed}, 0, "", nil, 1550)
+			applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1600, EventNotification: &filer_pb.EventNotification{
+				OldEntry: &filer_pb.Entry{Name: "file.here", Attributes: renamed.Attributes}, NewEntry: &filer_pb.Entry{Name: "file.final", Attributes: renamed.Attributes}, NewParentPath: "/dir"}})
+
+			want := util.FullPath("/dir/file.final")
+			if !forgotten {
+				want = "/dir/file"
+			}
+			if path := moved.FullPath(); path != want || moved.isDeleted {
+				t.Errorf("the late renamed file publishes at %q, deleted %v; want %q", path, moved.isDeleted, want)
+			}
+		})
+	}
+}
+
+// The subscriber applies a peer's later rename of an open file while the reply
+// to this mount's rename of it is being applied: the handle keeps the later
+// name to publish at.
+func TestLocalRenameKeepsTheNameOfALaterPeerRename(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+	inode := wfs.inodeToPath.Lookup("/dir/a", 1, false, false, 77, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: "a", Attributes: attributes}, 0, 0)
+	fh.followedRename = followedRename{to: "/dir/c", tsNs: 1600}
+	fh.RememberPath("/dir/c")
+
+	wfs.moveRenamedLocally("/dir/a", "/dir/b", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "b", Attributes: attributes}}, 0, "", nil, 1550)
+
+	if saved := util.FullPath(fh.savedDir).Child(fh.savedName); saved != "/dir/c" {
+		t.Errorf("the handle publishes at %q, want /dir/c", saved)
+	}
+}
+
+// A late rename left an open file noted by a name it is looked up by afresh.
+// Peers' renames from where this mount then renames it reach the subscriber
+// before the reply to this mount's rename does: the handle catches up.
+func TestLocalRenameOfANotedFileCatchesUpWithAPeerRename(t *testing.T) {
+	for _, names := range [][]string{{"file.final"}, {"file.mid", "file.final"}} {
+		t.Run(strings.Join(names, " then "), func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
+			wfs.inodeToPath.MarkChildrenCached("/dir")
+			attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+			source := wfs.inodeToPath.Lookup("/dir/other", 1, false, false, 77, true)
+			moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: attributes}, 0, 0)
+			fh, later := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+			rename := func(tsNs int64, from, to string) {
+				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
+					OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: to, Attributes: attributes}, NewParentPath: "/dir"}})
+			}
+			rename(1500, "other", "file")
+			wfs.fhMap.RemoveFileHandle(fh.fh, later)
+			wfs.inodeToPath.Forget(later, 1, nil, nil)
+			wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 77, true)
+			from := "file.here"
+			for i, to := range names {
+				rename(1600+int64(i)*50, from, to)
+				from = to
+			}
+
+			wfs.moveRenamedLocally("/dir/file", "/dir/file.here", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "file.here", Attributes: attributes}}, 0, "", nil, 1550)
+
+			if path := moved.FullPath(); path != "/dir/file.final" || moved.isDeleted {
+				t.Errorf("the late renamed file publishes at %q, deleted %v; want /dir/file.final", path, moved.isDeleted)
+			}
+		})
+	}
+}
+
+// As above, and this mount then renames the file, now looked up by its note,
+// to a name a later rename noted another open file by: the file stays where
+// its note is, and the other file keeps its note.
+func TestLocalRenameOfAFileLookedUpByItsNoteToANameNotedSince(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
+	wfs.inodeToPath.MarkChildrenCached("/dir")
+	attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+	source := wfs.inodeToPath.Lookup("/dir/other", 1, false, false, 77, true)
+	moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: attributes}, 0, 0)
+	fh, later := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+	applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1500, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "other", Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: "file", Attributes: attributes}, NewParentPath: "/dir"}})
+	wfs.fhMap.RemoveFileHandle(fh.fh, later)
+	wfs.inodeToPath.Forget(later, 1, nil, nil)
+	wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 77, true)
+	applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1600, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "file.here", Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: "file.final", Attributes: attributes}, NewParentPath: "/dir"}})
+	wfs.moveRenamedLocally("/dir/file", "/dir/file.here", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "file.here", Attributes: attributes}}, 0, "", nil, 1550)
+	if path, _ := wfs.inodeToPath.GetPath(moved.inode); path != "/dir/file.final" || wfs.fhMap.FindRenamedTo("/dir/file.final") != moved {
+		t.Fatalf("the late renamed file is looked up at %q, noted by /dir/file.final %v", path, wfs.fhMap.FindRenamedTo("/dir/file.final") == moved)
+	}
+	another := wfs.inodeToPath.Lookup("/dir/two", 1, false, false, 88, true)
+	noted, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, another, &filer_pb.Entry{Name: "two", Attributes: &filer_pb.FuseAttributes{Inode: 88, Crtime: 1}}, 0, 0)
+	noted.followedRename = followedRename{to: "/dir/b", tsNs: 1700}
+	wfs.fhMap.SetRenamedTo("/dir/b", noted, 1700, nil)
+
+	wfs.moveRenamedLocally("/dir/file.final", "/dir/b", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "b", Attributes: attributes}}, 0, "", nil, 1650)
+	wfs.inodeToPath.Forget(moved.inode, 1, nil, nil)
+
+	if path := moved.FullPath(); path != "/dir/file.final" || moved.isDeleted || wfs.fhMap.FindRenamedTo("/dir/file.final") != moved {
+		t.Errorf("the late renamed file publishes at %q, deleted %v, noted by /dir/file.final %v; want /dir/file.final, still noted there", path, moved.isDeleted, wfs.fhMap.FindRenamedTo("/dir/file.final") == moved)
+	}
+	if holder := wfs.fhMap.FindRenamedTo("/dir/b"); holder != noted {
+		t.Errorf("/dir/b notes %v, want the file a later rename brought there", holder)
+	}
+}
+
+// As above, but the subscriber applies a peer's rename from where the handle
+// catches up to after the catch-up read the cache there and before it noted
+// the handle there: the handle still follows it.
+func TestLocalRenameOfANotedFileCatchesUpWithAPeerRenameMeanwhile(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
+	wfs.inodeToPath.MarkChildrenCached("/dir")
+	attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+	source := wfs.inodeToPath.Lookup("/dir/other", 1, false, false, 77, true)
+	moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: attributes}, 0, 0)
+	fh, later := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+	rename := func(tsNs int64, from, to string) {
+		applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: to, Attributes: attributes}, NewParentPath: "/dir"}})
+	}
+	rename(1500, "other", "file")
+	wfs.fhMap.RemoveFileHandle(fh.fh, later)
+	wfs.inodeToPath.Forget(later, 1, nil, nil)
+	wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 77, true)
+	rename(1600, "file.here", "file.final")
+
+	lock := wfs.fhLockTable.AcquireLock("test", moved.fh, util.ExclusiveLock)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wfs.moveRenamedLocally("/dir/file", "/dir/file.here", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "file.here", Attributes: attributes}}, 0, "", nil, 1550)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	// Queued behind the local rename, ahead of the catch-up.
+	wfs.fhLockTable.ReleaseLock(moved.fh, lock)
+	lock = wfs.fhLockTable.AcquireLock("test", moved.fh, util.ExclusiveLock)
+	time.Sleep(50 * time.Millisecond)
+	rename(1700, "file.final", "file.last")
+	wfs.fhLockTable.ReleaseLock(moved.fh, lock)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the local rename did not finish")
+	}
+
+	if path := moved.FullPath(); path != "/dir/file.last" || moved.isDeleted {
+		t.Errorf("the late renamed file publishes at %q, deleted %v; want /dir/file.last", path, moved.isDeleted)
+	}
+}
+
+// As above, but what the cache recorded at the name since is not about the
+// open file: a copy that kept its inode number was made there and deleted, or
+// the name was taken again and looked up. The handle stays as it is, neither
+// deleted nor taking the other file's name.
+func TestLocalRenameOfANotedFileDoesNotCatchUpWithAnotherFile(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		after func(wfs *WFS, event func(tsNs int64, from, to string, attributes *filer_pb.FuseAttributes))
+		check func(t *testing.T, wfs *WFS, moved *FileHandle)
+	}{
+		{name: "a copy deleted", after: func(wfs *WFS, event func(int64, string, string, *filer_pb.FuseAttributes)) {
+			event(1600, "file.here", "file.final", &filer_pb.FuseAttributes{Inode: 77, Crtime: 1})
+			event(1700, "", "file.here", &filer_pb.FuseAttributes{Inode: 77, Crtime: 5})
+			event(1800, "file.here", "", &filer_pb.FuseAttributes{Inode: 77, Crtime: 5})
+		}},
+		{name: "the name taken again", after: func(wfs *WFS, event func(int64, string, string, *filer_pb.FuseAttributes)) {
+			event(1600, "file.here", "file.mid", &filer_pb.FuseAttributes{Inode: 77, Crtime: 1})
+			event(1650, "file.mid", "file.final", &filer_pb.FuseAttributes{Inode: 77, Crtime: 1})
+			event(1700, "", "file.mid", &filer_pb.FuseAttributes{Inode: 88, Crtime: 5})
+			wfs.inodeToPath.Lookup("/dir/file.mid", 1, false, false, 88, true)
+		}, check: func(t *testing.T, wfs *WFS, moved *FileHandle) {
+			if inode, found := wfs.inodeToPath.GetInode("/dir/file.mid"); !found || inode == moved.inode {
+				t.Errorf("/dir/file.mid maps to %d, found %v; want the file made there", inode, found)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
+			wfs.inodeToPath.MarkChildrenCached("/dir")
+			attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+			source := wfs.inodeToPath.Lookup("/dir/other", 1, false, false, 77, true)
+			moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: attributes}, 0, 0)
+			fh, later := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+			event := func(tsNs int64, from, to string, attributes *filer_pb.FuseAttributes) {
+				notification := &filer_pb.EventNotification{NewParentPath: "/dir"}
+				if from != "" {
+					notification.OldEntry = &filer_pb.Entry{Name: from, Attributes: attributes}
+				}
+				if to != "" {
+					notification.NewEntry = &filer_pb.Entry{Name: to, Attributes: attributes}
+				}
+				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: notification})
+			}
+			event(1500, "other", "file", attributes)
+			wfs.fhMap.RemoveFileHandle(fh.fh, later)
+			wfs.inodeToPath.Forget(later, 1, nil, nil)
+			wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 77, true)
+			c.after(wfs, event)
+
+			wfs.moveRenamedLocally("/dir/file", "/dir/file.here", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "file.here", Attributes: attributes}}, 0, "", nil, 1550)
+
+			if path := moved.FullPath(); path != "/dir/file.here" || moved.isDeleted {
+				t.Errorf("the late renamed file publishes at %q, deleted %v; want /dir/file.here", path, moved.isDeleted)
+			}
+			if c.check != nil {
+				c.check(t, wfs, moved)
+			}
+		})
+	}
+}
+
+// A late rename left an open file noted by a name it is looked up by afresh,
+// and this mount renames it to a name a later rename noted another open file
+// by. The late reply tells nothing about the first file's end: it is not
+// deleted, and the other file keeps its note.
+func TestLocalRenameOfANotedFileToANameNotedSince(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
+	wfs.inodeToPath.MarkChildrenCached("/dir")
+	attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+	source := wfs.inodeToPath.Lookup("/dir/other", 1, false, false, 77, true)
+	moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: attributes}, 0, 0)
+	fh, later := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+	applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: 1500, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "other", Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: "file", Attributes: attributes}, NewParentPath: "/dir"}})
+	wfs.fhMap.RemoveFileHandle(fh.fh, later)
+	wfs.inodeToPath.Forget(later, 1, nil, nil)
+	wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 77, true)
+	another := wfs.inodeToPath.Lookup("/dir/two", 1, false, false, 88, true)
+	noted, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, another, &filer_pb.Entry{Name: "two", Attributes: &filer_pb.FuseAttributes{Inode: 88, Crtime: 1}}, 0, 0)
+	noted.followedRename = followedRename{to: "/dir/file.here", tsNs: 1600}
+	wfs.fhMap.SetRenamedTo("/dir/file.here", noted, 1600, nil)
+
+	wfs.moveRenamedLocally("/dir/file", "/dir/file.here", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "file.here", Attributes: attributes}}, 0, "", nil, 1550)
+
+	if moved.isDeleted {
+		t.Errorf("the late renamed file is deleted")
+	}
+	if holder := wfs.fhMap.FindRenamedTo("/dir/file.here"); holder != noted {
+		t.Errorf("/dir/file.here notes %v, want the file a later rename brought there", holder)
+	}
+}
+
+// A late rename left an open file noted by a name a file made here since has,
+// and another one noted by its name here. This mount renames the second over
+// the first one's name after a peer moved the first one on, which it has not
+// heard of yet. The first one still follows its file when it does.
+func TestLocalRenameOverANotedNameKeepsItsNote(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	rename := func(tsNs int64, from, to string, number uint64) {
+		attributes := &filer_pb.FuseAttributes{Inode: number, Crtime: 1}
+		applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: to, Attributes: attributes}, NewParentPath: "/dir"}})
+	}
+	open := func(name string, number uint64) *FileHandle {
+		inode := wfs.inodeToPath.Lookup(util.FullPath("/dir").Child(name), 1, false, false, number, true)
+		fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Inode: number, Crtime: 1}}, 0, 0)
+		return fh
+	}
+	first, second := open("one", 77), open("two", 88)
+	openUnpublishedCreate(t, wfs, "/dir/b", []byte("BBBB"))
+	made, later := openUnpublishedCreate(t, wfs, "/dir/e", []byte("EEEE"))
+	rename(1500, "one", "b", 77)
+	rename(1510, "two", "e", 88)
+	wfs.fhMap.RemoveFileHandle(made.fh, later)
+	wfs.inodeToPath.Forget(later, 1, nil, nil)
+	wfs.inodeToPath.Lookup("/dir/e", 1, false, false, 88, true)
+
+	wfs.moveRenamedLocally("/dir/e", "/dir/b", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "b", Attributes: &filer_pb.FuseAttributes{Inode: 88, Crtime: 1}}}, 0, "", nil, 1600)
+	rename(1550, "b", "d", 77)
+
+	if path := first.FullPath(); path != "/dir/d" || first.isDeleted {
+		t.Errorf("the first file publishes at %q, deleted %v; want /dir/d", path, first.isDeleted)
+	}
+	if path := second.FullPath(); path != "/dir/b" || second.isDeleted {
+		t.Errorf("the second file publishes at %q, deleted %v; want /dir/b", path, second.isDeleted)
+	}
+}
+
+// noteRaceWFS sets up a file a late rename left noted by /dir/e, which a file
+// made here since has: that one is closed and the name is looked up afresh.
+func noteRaceWFS(t *testing.T) (wfs *WFS, open func(name string, number uint64) *FileHandle, rename func(tsNs int64, from, to string, number uint64), second *FileHandle) {
+	wfs = newInvalidateTestWFS(t)
+	rename = func(tsNs int64, from, to string, number uint64) {
+		attributes := &filer_pb.FuseAttributes{Inode: number, Crtime: 1}
+		applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: to, Attributes: attributes}, NewParentPath: "/dir"}})
+	}
+	open = func(name string, number uint64) *FileHandle {
+		inode := wfs.inodeToPath.Lookup(util.FullPath("/dir").Child(name), 1, false, false, number, true)
+		fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Inode: number, Crtime: 1}}, 0, 0)
+		return fh
+	}
+	second = open("two", 88)
+	made, later := openUnpublishedCreate(t, wfs, "/dir/e", []byte("EEEE"))
+	rename(1510, "two", "e", 88)
+	wfs.fhMap.RemoveFileHandle(made.fh, later)
+	wfs.inodeToPath.Forget(later, 1, nil, nil)
+	wfs.inodeToPath.Lookup("/dir/e", 1, false, false, 88, true)
+	return
+}
+
+// moveWhileLocked renames /dir/e to /dir/b here while the test holds held's
+// lock, and runs during before it lets go.
+func moveWhileLocked(t *testing.T, wfs *WFS, held *FileHandle, during func()) {
+	lock := wfs.fhLockTable.AcquireLock("test", held.fh, util.ExclusiveLock)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wfs.moveRenamedLocally("/dir/e", "/dir/b", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "b", Attributes: &filer_pb.FuseAttributes{Inode: 88, Crtime: 1}}}, 0, "", nil, 1600)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	during()
+	wfs.fhLockTable.ReleaseLock(held.fh, lock)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the local rename did not finish")
+	}
+}
+
+// A later rename notes another open file by the destination while this mount's
+// rename of a noted file is checking it: the file stays where its note is.
+func TestLocalRenameOfANotedFileToANameNotedMeanwhile(t *testing.T) {
+	wfs, open, _, second := noteRaceWFS(t)
+	displaced := open("x", 99)
+	displaced.followedRename = followedRename{to: "/dir/b", tsNs: 1400}
+	wfs.fhMap.SetRenamedTo("/dir/b", displaced, 1400, nil)
+	third := open("three", 66)
+	third.followedRename = followedRename{to: "/dir/b", tsNs: 1700}
+
+	moveWhileLocked(t, wfs, displaced, func() { wfs.fhMap.SetRenamedTo("/dir/b", third, 1700, nil) })
+
+	if path := second.FullPath(); path != "/dir/e" || second.isDeleted || wfs.fhMap.FindRenamedTo("/dir/e") != second {
+		t.Errorf("the noted file publishes at %q, deleted %v, noted by /dir/e %v; want /dir/e, still noted there", path, second.isDeleted, wfs.fhMap.FindRenamedTo("/dir/e") == second)
+	}
+	if holder := wfs.fhMap.FindRenamedTo("/dir/b"); holder != third {
+		t.Errorf("/dir/b notes %v, want the file the later rename brought there", holder)
+	}
+}
+
+// As TestLocalRenameOverANotedNameKeepsItsNote, but the subscriber moves the
+// first file on while this mount's rename is past checking the note it keeps:
+// the second file takes the name the first one gave up.
+func TestLocalRenameOverANotedNameTakesTheNoteGivenUpMeanwhile(t *testing.T) {
+	wfs, open, rename, second := noteRaceWFS(t)
+	first := open("one", 77)
+	openUnpublishedCreate(t, wfs, "/dir/b", []byte("BBBB"))
+	rename(1500, "one", "b", 77)
+
+	moveWhileLocked(t, wfs, second, func() { rename(1550, "b", "d", 77) })
+
+	if path := first.FullPath(); path != "/dir/d" || first.isDeleted {
+		t.Errorf("the first file publishes at %q, deleted %v; want /dir/d", path, first.isDeleted)
+	}
+	if path := second.FullPath(); path != "/dir/b" || second.isDeleted {
+		t.Errorf("the second file publishes at %q, deleted %v; want /dir/b", path, second.isDeleted)
+	}
+	if holder := wfs.fhMap.FindRenamedTo("/dir/b"); holder != second {
+		t.Errorf("/dir/b notes %v, want the second file", holder)
 	}
 }
 

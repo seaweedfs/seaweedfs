@@ -185,6 +185,9 @@ func (cm *CredentialManager) SaveConfiguration(ctx context.Context, config *iam_
 
 // CreateUser creates a new user
 func (cm *CredentialManager) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
+	if err := ValidateUserOrGroupName(identity.GetName()); err != nil {
+		return err
+	}
 	return cm.Store.CreateUser(ctx, identity)
 }
 
@@ -195,6 +198,15 @@ func (cm *CredentialManager) GetUser(ctx context.Context, username string) (*iam
 
 // UpdateUser updates an existing user
 func (cm *CredentialManager) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	if identity != nil && identity.Name == "" {
+		identity = proto.Clone(identity).(*iam_pb.Identity)
+		identity.Name = username
+	}
+	if identity.GetName() != username {
+		if err := ValidateUserOrGroupName(identity.GetName()); err != nil {
+			return err
+		}
+	}
 	return cm.Store.UpdateUser(ctx, username, identity)
 }
 
@@ -372,6 +384,9 @@ func (cm *CredentialManager) RenameUser(ctx context.Context, oldName, newName st
 	if !ok {
 		return false, nil
 	}
+	if err := ValidateUserOrGroupName(newName); err != nil {
+		return true, err
+	}
 	return true, store.RenameUser(ctx, oldName, newName)
 }
 
@@ -465,6 +480,9 @@ func (cm *CredentialManager) ListAttachedUserPolicies(ctx context.Context, usern
 // Group Management
 
 func (cm *CredentialManager) CreateGroup(ctx context.Context, group *iam_pb.Group) error {
+	if err := ValidateUserOrGroupName(group.GetName()); err != nil {
+		return err
+	}
 	return cm.Store.CreateGroup(ctx, group)
 }
 

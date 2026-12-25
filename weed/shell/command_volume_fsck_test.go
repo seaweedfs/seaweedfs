@@ -3,12 +3,14 @@ package shell
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -19,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -125,6 +128,10 @@ type stubFilerServer struct {
 	deleted            []string
 	// volumeUrls locates volumes for LookupVolume; other volumes are not found.
 	volumeUrls map[string]string
+}
+
+func (s *stubFilerServer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
 }
 
 func (s *stubFilerServer) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -776,5 +783,126 @@ func TestVolumeFsckCollectFilerFileIdsReportsFailedFlush(t *testing.T) {
 	vinfo := map[string]map[uint32]VInfo{"dn1": {7: {}}}
 	if err := c.collectFilerFileIdAndPaths(vinfo, false, func(purgeItem) {}, 0, 0); err == nil {
 		t.Fatal("expected the failed fid file write to be reported")
+	}
+}
+
+type fsckEcTestVolumeServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	ecx, ecj   []byte
+	journalErr error
+}
+
+func (s *fsckEcTestVolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
+	content := s.ecx
+	if req.Ext == ".ecj" {
+		if s.journalErr != nil {
+			return s.journalErr
+		}
+		content = s.ecj
+	}
+	return stream.Send(&volume_server_pb.CopyFileResponse{FileContent: content})
+}
+
+func TestVolumeFsckChecksAnEcVolumeOnceWithEveryDeleteJournal(t *testing.T) {
+	var ecx []byte
+	for _, key := range []types.NeedleId{1, 2, 3} {
+		ecx = append(ecx, needle_map.ToBytes(key, types.ToOffset(int64(key)*8), 10)...)
+	}
+	deletedNeedle2 := make([]byte, types.NeedleIdSize)
+	types.NeedleIdToBytes(deletedNeedle2, 2)
+
+	// the index of a holder that has folded the delete of needle 2 into it
+	folded := slices.Clone(ecx)
+	copy(folded[types.NeedleMapEntrySize:], needle_map.ToBytes(2, types.ToOffset(16), types.TombstoneFileSize))
+
+	for _, tc := range []struct {
+		name       string
+		ecx, ecj   []byte
+		journalErr error
+		wantErr    string
+	}{
+		{"every holder read", ecx, deletedNeedle2, nil, ""},
+		{"a delete folded into the index of a holder", folded, nil, nil, ""},
+		{"a holder cannot be read", ecx, deletedNeedle2, errors.New("disk failed"), "disk failed"},
+		{"a torn journal", ecx, append(deletedNeedle2[:len(deletedNeedle2):len(deletedNeedle2)], 0), nil, "not a whole number of needle ids"},
+		{"a torn index", ecx[:len(ecx)-1], deletedNeedle2, nil, "not a whole number of entries"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var nodes []*master_pb.DataNodeInfo
+			for _, volumeServer := range []*fsckEcTestVolumeServer{
+				{ecx: ecx},
+				{ecx: tc.ecx, ecj: tc.ecj, journalErr: tc.journalErr},
+			} {
+				node := startConfigureReplicationTestVolumeServer(t, volumeServer)
+				node.DiskInfos[""].EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{Id: 7}}
+				nodes = append(nodes, node)
+			}
+			_, topology := configureReplicationTestEnv(nodes...)
+			master := &fsckIndexMaster{topology: topology}
+			master.leader = startFakeDiscoveryMaster(t, master)
+			env, cancel := discoveryEnv(master.leader, 3*time.Second)
+			defer cancel()
+			env.SetNoLock(true)
+			env.option.FilerAddress = startStubFiler(t, &stubFilerServer{entries: map[string]*filer_pb.Entry{
+				"/file": {Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 1}, Size: 10}}},
+			}}).option.FilerAddress
+
+			var output bytes.Buffer
+			err := (&commandVolumeFsck{}).Do(nil, env, &output)
+
+			got := output.String()
+			if tc.wantErr == "" {
+				if err != nil || !strings.Contains(got, "entries:2\torphan:1\t") || strings.Count(got, "volume:7\t") != 1 {
+					t.Errorf("error %v, output %q, want volume 7 once with one orphan", err, got)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error %v, want %q", err, tc.wantErr)
+			}
+			if strings.Contains(got, "orphan") {
+				t.Errorf("reported orphans without every journal: %q", got)
+			}
+		})
+	}
+}
+
+// A server can list shards and a normal volume of the same id, on its disks in
+// any order, and shards of an earlier encode. The volume is checked once, as the
+// EC volume of the last encode.
+func TestVolumeFsckListsAnEcVolumeOnce(t *testing.T) {
+	var nodes []*master_pb.DataNodeInfo
+	for i, encodedAt := range []int64{0, 1, 2, 2} {
+		nodes = append(nodes, &master_pb.DataNodeInfo{Id: fmt.Sprintf("127.0.0.1:%d", i+1), DiskInfos: map[string]*master_pb.DiskInfo{
+			"":    {EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{{Id: 7, EncodeTsNs: encodedAt}}},
+			"ssd": {VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 7}, {Id: 8}}},
+		}})
+	}
+	_, topology := configureReplicationTestEnv(nodes...)
+	master := startFakeDiscoveryMaster(t, &fsckIndexMaster{topology: topology})
+	env, cancel := discoveryEnv(master, 3*time.Second)
+	defer cancel()
+
+	verbose := false
+	c := &commandVolumeFsck{env: env, verbose: &verbose}
+	for range 100 {
+		volumes, err := c.collectVolumeIds()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var entries []VInfo
+		for _, node := range nodes {
+			if vinfo, found := volumes[node.Id][7]; found {
+				entries = append(entries, vinfo)
+			}
+			if _, found := volumes[node.Id][8]; !found {
+				t.Fatalf("volume 8 of %s is missing", node.Id)
+			}
+		}
+		// the first server does not tell when its shards were encoded
+		if len(entries) != 1 || !entries[0].isEcVolume || entries[0].server != "127.0.0.1:3" ||
+			!slices.Equal(entries[0].ecHolders, []pb.ServerAddress{"127.0.0.1:1", "127.0.0.1:3", "127.0.0.1:4"}) {
+			t.Fatalf("volume 7 is listed as %+v, want one EC entry, under a server of the last encode", entries)
+		}
 	}
 }
