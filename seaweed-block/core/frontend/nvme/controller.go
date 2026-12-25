@@ -33,6 +33,7 @@ package nvme
 
 import (
 	"sync"
+	"sync/atomic"
 )
 
 // adminController is the per-(admin-queue-Connect) state
@@ -84,7 +85,25 @@ type adminController struct {
 	// until such a read (NVMe 1.3 §5.2).
 	anaTold   anaReport
 	anaMasked bool
+
+	// shutdownSyncing is set while a Sync runs to complete a normal shutdown;
+	// shutdownAgain records a normal shutdown asked for meanwhile.
+	shutdownSyncing bool
+	shutdownAgain   bool
+
+	// writesAcked counts the writes the controller acknowledged on any of its
+	// queues; writesSynced is how many of them a successful Sync covers.
+	writesAcked  atomic.Uint64
+	writesSynced atomic.Uint64
 }
+
+const (
+	ccSHNMask          uint32 = 0x3 << 14 // CC.SHN, Shutdown Notification
+	ccSHNNormal        uint32 = 0x1 << 14
+	cstsSHSTMask       uint32 = 0x3 << 2 // CSTS.SHST, Shutdown Status
+	cstsSHSTProcessing uint32 = 0x1 << 2
+	cstsSHSTComplete   uint32 = 0x2 << 2
+)
 
 // newAdminController constructs a controller in its boot state:
 // CC=0, CSTS=0, CAP/VS set to the T2-advertised values.
@@ -186,12 +205,7 @@ func (c *adminController) setCC(newCC uint32) uint32 {
 	//   bits 2:3 SHST — Shutdown Status
 	//   bits 4-  reserved
 	//
-	// T2 flips RDY in lockstep with CC.EN. Shutdown handling
-	// (SHST) is not in 11b scope — CC.SHN triggers a clean
-	// quiesce in V2 but T2 just clears RDY and leaves SHST=0.
-	// That's enough for Linux's 1s RDY poll + clean disconnect;
-	// a real shutdown sequence can be folded in later if m01
-	// exposes a need (Discovery Bridge).
+	// T2 flips RDY in lockstep with CC.EN.
 	if newEN == 1 {
 		c.csts |= 0x01 // set RDY
 	} else {
@@ -199,8 +213,97 @@ func (c *adminController) setCC(newCC uint32) uint32 {
 		c.acre = false
 		c.aenDisabled = 0
 	}
-	_ = prevEN // kept for future state-transition logging
+	// An abrupt shutdown is complete at once. A normal one stays in
+	// processing until every acknowledged write is synced (VWC=1).
+	switch newCC & ccSHNMask {
+	case 0:
+		if prevEN == 0 || newEN == 0 {
+			c.csts &^= cstsSHSTMask
+		}
+	case ccSHNNormal:
+		c.csts = c.csts&^cstsSHSTMask | cstsSHSTProcessing
+	default:
+		c.csts = c.csts&^cstsSHSTMask | cstsSHSTComplete
+	}
 	return c.csts
+}
+
+// beginShutdownSync reports whether the caller has to run a Sync for the
+// normal shutdown just asked for. The shutdown completes at once when no
+// acknowledged write needs one, and is left to the Sync already running if
+// there is one.
+func (c *adminController) beginShutdownSync(canSync bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cc&ccSHNMask != ccSHNNormal {
+		return false
+	}
+	if c.shutdownSyncing {
+		c.shutdownAgain = true
+		return false
+	}
+	if _, unsynced := c.unsyncedWrites(); !unsynced || !canSync {
+		c.csts = c.csts&^cstsSHSTMask | cstsSHSTComplete
+		return false
+	}
+	c.shutdownSyncing = true
+	return true
+}
+
+// endShutdownSync records a shutdown Sync that covered the first acked writes,
+// or failed. A normal shutdown still asked for completes once every
+// acknowledged write is synced. It returns false when another Sync has to run:
+// for writes acknowledged meanwhile, or for a shutdown asked for again after a
+// Sync that failed.
+func (c *adminController) endShutdownSync(acked uint64, synced bool) bool {
+	if synced {
+		c.noteSynced(acked)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	again := c.shutdownAgain
+	c.shutdownAgain = false
+	if !synced && again && c.cc&ccSHNMask == ccSHNNormal {
+		return false
+	}
+	if synced && c.cc&ccSHNMask == ccSHNNormal {
+		if _, unsynced := c.unsyncedWrites(); unsynced {
+			return false
+		}
+		c.csts = c.csts&^cstsSHSTMask | cstsSHSTComplete
+	}
+	c.shutdownSyncing = false
+	return true
+}
+
+// noteWrite counts a write the controller acknowledged.
+func (c *adminController) noteWrite() {
+	if c != nil {
+		c.writesAcked.Add(1)
+	}
+}
+
+// unsyncedWrites returns the count of acknowledged writes, and whether a Sync
+// has yet to cover some of them.
+func (c *adminController) unsyncedWrites() (uint64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	acked := c.writesAcked.Load()
+	return acked, c.writesSynced.Load() < acked
+}
+
+// noteSynced records that a Sync covered the first acked writes.
+func (c *adminController) noteSynced(acked uint64) {
+	if c == nil {
+		return
+	}
+	for {
+		synced := c.writesSynced.Load()
+		if acked <= synced || c.writesSynced.CompareAndSwap(synced, acked) {
+			return
+		}
+	}
 }
 
 // setNumQueues records the granted IO queue count for Get
