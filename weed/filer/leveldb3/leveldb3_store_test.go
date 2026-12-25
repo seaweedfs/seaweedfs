@@ -286,11 +286,21 @@ func TestFolderNamedLikeTheDefaultDatabase(t *testing.T) {
 	if names := list(folder); !slices.Equal(names, []string{"etc"}) {
 		t.Errorf("%s holds %v", folder, names)
 	}
+	// The filer leaves the whole tree of a folder in /buckets to the store.
+	for _, dir := range []util.FullPath{folder.Child("a"), folder.Child("a").Child("b")} {
+		for _, entry := range []*filer.Entry{{FullPath: dir, Attr: filer.Attr{Mode: os.ModeDir | 0755}}, {FullPath: dir.Child("file")}} {
+			if err := store.InsertEntry(ctx, entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	if err := store.DeleteFolderChildren(ctx, folder); err != nil {
 		t.Fatal(err)
 	}
-	if names := list(folder); len(names) != 0 {
-		t.Errorf("%s holds %v after it was emptied", folder, names)
+	for _, dir := range []util.FullPath{folder, folder.Child("a"), folder.Child("a").Child("b")} {
+		if names := list(dir); len(names) != 0 {
+			t.Errorf("%s holds %v after %s was emptied", dir, names, folder)
+		}
 	}
 	if names := list("/"); !slices.Equal(names, []string{"buckets", "etc"}) {
 		t.Errorf("the root holds %v after %s was emptied", names, folder)
