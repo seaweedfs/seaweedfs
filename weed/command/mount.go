@@ -83,6 +83,7 @@ type MountOptions struct {
 
 	// FUSE performance options
 	writebackCache          *bool
+	appendDirectIO          *bool
 	asyncDio                *bool
 	nfsExport               *bool
 	cacheSymlink            *bool
@@ -188,6 +189,7 @@ func init() {
 
 	// FUSE performance options
 	mountOptions.writebackCache = cmdMount.Flag.Bool("writebackCache", false, "enable FUSE writeback cache for improved write performance (at risk of data loss on crash)")
+	mountOptions.appendDirectIO = cmdMount.Flag.Bool("appendDirectIO", false, "open files for appending (O_APPEND) with direct I/O, so that each write reaches the mount whole and records that several mounts append to one file stay intact. The cost: appends bypass the kernel page cache, and a file opened with O_APPEND cannot be mapped with MAP_SHARED. No effect with -writebackCache or on macOS")
 	mountOptions.asyncDio = cmdMount.Flag.Bool("asyncDio", false, "enable async direct I/O for better concurrency")
 	mountOptions.nfsExport = cmdMount.Flag.Bool("nfsExport", false, "support file handles that outlive the kernel's inode cache or, without -filer.tokenFile, a mount restart, for re-exporting the mount over NFS")
 	mountOptions.cacheSymlink = cmdMount.Flag.Bool("cacheSymlink", false, "enable symlink caching to reduce metadata lookups")

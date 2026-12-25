@@ -3003,9 +3003,19 @@ type AppendToEntryRequest struct {
 	IsMoved       bool   `protobuf:"varint,7,opt,name=is_moved,json=isMoved,proto3" json:"is_moved,omitempty"` // set on a forwarded request so the owner applies it locally
 	// Carried into the append's metadata event, as for the other mutations, so
 	// that a mount recognizes its own append when the subscription returns it.
-	Signatures    []int32 `protobuf:"varint,8,rep,packed,name=signatures,proto3" json:"signatures,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Signatures []int32 `protobuf:"varint,8,rep,packed,name=signatures,proto3" json:"signatures,omitempty"`
+	// An append sent again after its reply was lost, with chunks left empty so
+	// that a filer that does not know these fields stores nothing. Under its
+	// locks the filer adds the chunks of resend_chunks the entry does not list
+	// yet, at top level or in a manifest, while the entry still lists every id
+	// of resend_base_file_ids, the top-level chunks of the entry the first send
+	// went over (with none, only resend_chunks); else it refuses with
+	// FailedPrecondition, storing nothing. A filer that did this sets
+	// resend_checked in the reply.
+	ResendChunks      []*FileChunk `protobuf:"bytes,9,rep,name=resend_chunks,json=resendChunks,proto3" json:"resend_chunks,omitempty"`
+	ResendBaseFileIds []string     `protobuf:"bytes,10,rep,name=resend_base_file_ids,json=resendBaseFileIds,proto3" json:"resend_base_file_ids,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *AppendToEntryRequest) Reset() {
@@ -3094,11 +3104,26 @@ func (x *AppendToEntryRequest) GetSignatures() []int32 {
 	return nil
 }
 
+func (x *AppendToEntryRequest) GetResendChunks() []*FileChunk {
+	if x != nil {
+		return x.ResendChunks
+	}
+	return nil
+}
+
+func (x *AppendToEntryRequest) GetResendBaseFileIds() []string {
+	if x != nil {
+		return x.ResendBaseFileIds
+	}
+	return nil
+}
+
 type AppendToEntryResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Set when the filer checked must_exist and expected_inode.
 	ConditionsChecked bool  `protobuf:"varint,1,opt,name=conditions_checked,json=conditionsChecked,proto3" json:"conditions_checked,omitempty"`
 	LogTsNs           int64 `protobuf:"varint,2,opt,name=log_ts_ns,json=logTsNs,proto3" json:"log_ts_ns,omitempty"` // filer log position of the append's event
+	ResendChecked     bool  `protobuf:"varint,3,opt,name=resend_checked,json=resendChecked,proto3" json:"resend_checked,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -3145,6 +3170,13 @@ func (x *AppendToEntryResponse) GetLogTsNs() int64 {
 		return x.LogTsNs
 	}
 	return 0
+}
+
+func (x *AppendToEntryResponse) GetResendChecked() bool {
+	if x != nil {
+		return x.ResendChecked
+	}
+	return false
 }
 
 type DeleteEntryRequest struct {
@@ -8174,7 +8206,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0fclient_atime_ns\x18\x03 \x01(\x03R\rclientAtimeNs\"a\n" +
 	"\x17TouchAccessTimeResponse\x12,\n" +
 	"\x12persisted_atime_ns\x18\x01 \x01(\x03R\x10persistedAtimeNs\x12\x18\n" +
-	"\aupdated\x18\x02 \x01(\bR\aupdated\"\x8d\x03\n" +
+	"\aupdated\x18\x02 \x01(\bR\aupdated\"\xf8\x03\n" +
 	"\x14AppendToEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x1d\n" +
 	"\n" +
@@ -8188,13 +8220,17 @@ const file_filer_proto_rawDesc = "" +
 	"\bis_moved\x18\a \x01(\bR\aisMoved\x12\x1e\n" +
 	"\n" +
 	"signatures\x18\b \x03(\x05R\n" +
-	"signatures\x1a<\n" +
+	"signatures\x128\n" +
+	"\rresend_chunks\x18\t \x03(\v2\x13.filer_pb.FileChunkR\fresendChunks\x12/\n" +
+	"\x14resend_base_file_ids\x18\n" +
+	" \x03(\tR\x11resendBaseFileIds\x1a<\n" +
 	"\x0eChunkAuthEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"b\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x89\x01\n" +
 	"\x15AppendToEntryResponse\x12-\n" +
 	"\x12conditions_checked\x18\x01 \x01(\bR\x11conditionsChecked\x12\x1a\n" +
-	"\tlog_ts_ns\x18\x02 \x01(\x03R\alogTsNs\"\xae\x05\n" +
+	"\tlog_ts_ns\x18\x02 \x01(\x03R\alogTsNs\x12%\n" +
+	"\x0eresend_checked\x18\x03 \x01(\bR\rresendChecked\"\xae\x05\n" +
 	"\x12DeleteEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12$\n" +
@@ -8844,121 +8880,122 @@ var file_filer_proto_depIdxs = []int32{
 	61,  // 39: filer_pb.UpdateEntryResponse.metadata_event:type_name -> filer_pb.SubscribeMetadataResponse
 	15,  // 40: filer_pb.AppendToEntryRequest.chunks:type_name -> filer_pb.FileChunk
 	108, // 41: filer_pb.AppendToEntryRequest.chunk_auth:type_name -> filer_pb.AppendToEntryRequest.ChunkAuthEntry
-	109, // 42: filer_pb.DeleteEntryRequest.expected_extended:type_name -> filer_pb.DeleteEntryRequest.ExpectedExtendedEntry
-	61,  // 43: filer_pb.DeleteEntryResponse.metadata_event:type_name -> filer_pb.SubscribeMetadataResponse
-	14,  // 44: filer_pb.StreamRenameEntryResponse.event_notification:type_name -> filer_pb.EventNotification
-	47,  // 45: filer_pb.AssignVolumeResponse.location:type_name -> filer_pb.Location
-	47,  // 46: filer_pb.AssignVolumeResponse.replicas:type_name -> filer_pb.Location
-	1,   // 47: filer_pb.AssignVolumeResponse.error_code:type_name -> filer_pb.FilerError
-	47,  // 48: filer_pb.Locations.locations:type_name -> filer_pb.Location
-	110, // 49: filer_pb.LookupVolumeResponse.locations_map:type_name -> filer_pb.LookupVolumeResponse.LocationsMapEntry
-	49,  // 50: filer_pb.CollectionListResponse.collections:type_name -> filer_pb.Collection
-	14,  // 51: filer_pb.SubscribeMetadataResponse.event_notification:type_name -> filer_pb.EventNotification
-	61,  // 52: filer_pb.SubscribeMetadataResponse.events:type_name -> filer_pb.SubscribeMetadataResponse
-	65,  // 53: filer_pb.SubscribeMetadataResponse.log_file_refs:type_name -> filer_pb.LogFileChunkRef
-	64,  // 54: filer_pb.ListMetadataSubscribersResponse.subscribers:type_name -> filer_pb.MetadataSubscriber
-	15,  // 55: filer_pb.LogFileChunkRef.chunks:type_name -> filer_pb.FileChunk
-	12,  // 56: filer_pb.TraverseBfsMetadataResponse.entry:type_name -> filer_pb.Entry
-	111, // 57: filer_pb.LocateBrokerResponse.resources:type_name -> filer_pb.LocateBrokerResponse.Resource
-	112, // 58: filer_pb.FilerConf.locations:type_name -> filer_pb.FilerConf.PathConf
-	12,  // 59: filer_pb.CacheRemoteObjectToLocalClusterResponse.entry:type_name -> filer_pb.Entry
-	61,  // 60: filer_pb.CacheRemoteObjectToLocalClusterResponse.metadata_event:type_name -> filer_pb.SubscribeMetadataResponse
-	86,  // 61: filer_pb.TransferLocksRequest.locks:type_name -> filer_pb.Lock
-	19,  // 62: filer_pb.StreamMutateEntryRequest.create_request:type_name -> filer_pb.CreateEntryRequest
-	31,  // 63: filer_pb.StreamMutateEntryRequest.update_request:type_name -> filer_pb.UpdateEntryRequest
-	37,  // 64: filer_pb.StreamMutateEntryRequest.delete_request:type_name -> filer_pb.DeleteEntryRequest
-	41,  // 65: filer_pb.StreamMutateEntryRequest.rename_request:type_name -> filer_pb.StreamRenameEntryRequest
-	30,  // 66: filer_pb.StreamMutateEntryResponse.create_response:type_name -> filer_pb.CreateEntryResponse
-	32,  // 67: filer_pb.StreamMutateEntryResponse.update_response:type_name -> filer_pb.UpdateEntryResponse
-	38,  // 68: filer_pb.StreamMutateEntryResponse.delete_response:type_name -> filer_pb.DeleteEntryResponse
-	42,  // 69: filer_pb.StreamMutateEntryResponse.rename_response:type_name -> filer_pb.StreamRenameEntryResponse
-	97,  // 70: filer_pb.MountListResponse.mounts:type_name -> filer_pb.MountInfo
-	5,   // 71: filer_pb.LookupDirectoryEntriesRequest.requests:type_name -> filer_pb.LookupDirectoryEntryRequest
-	12,  // 72: filer_pb.LookupDirectoryEntryResult.entry:type_name -> filer_pb.Entry
-	99,  // 73: filer_pb.LookupDirectoryEntriesResponse.results:type_name -> filer_pb.LookupDirectoryEntryResult
-	113, // 74: filer_pb.LookupDirectoryEntriesResponse.locations_map:type_name -> filer_pb.LookupDirectoryEntriesResponse.LocationsMapEntry
-	114, // 75: filer_pb.LookupDirectoryEntriesResponse.read_auth:type_name -> filer_pb.LookupDirectoryEntriesResponse.ReadAuthEntry
-	3,   // 76: filer_pb.WriteCondition.Clause.kind:type_name -> filer_pb.WriteCondition.Kind
-	12,  // 77: filer_pb.WriteCondition.Clause.expected_entry:type_name -> filer_pb.Entry
-	46,  // 78: filer_pb.LookupVolumeResponse.LocationsMapEntry.value:type_name -> filer_pb.Locations
-	46,  // 79: filer_pb.LookupDirectoryEntriesResponse.LocationsMapEntry.value:type_name -> filer_pb.Locations
-	5,   // 80: filer_pb.SeaweedFiler.LookupDirectoryEntry:input_type -> filer_pb.LookupDirectoryEntryRequest
-	98,  // 81: filer_pb.SeaweedFiler.LookupDirectoryEntries:input_type -> filer_pb.LookupDirectoryEntriesRequest
-	7,   // 82: filer_pb.SeaweedFiler.ListEntries:input_type -> filer_pb.ListEntriesRequest
-	9,   // 83: filer_pb.SeaweedFiler.ListEntriesRecursive:input_type -> filer_pb.ListEntriesRecursiveRequest
-	19,  // 84: filer_pb.SeaweedFiler.CreateEntry:input_type -> filer_pb.CreateEntryRequest
-	31,  // 85: filer_pb.SeaweedFiler.UpdateEntry:input_type -> filer_pb.UpdateEntryRequest
-	33,  // 86: filer_pb.SeaweedFiler.TouchAccessTime:input_type -> filer_pb.TouchAccessTimeRequest
-	35,  // 87: filer_pb.SeaweedFiler.AppendToEntry:input_type -> filer_pb.AppendToEntryRequest
-	37,  // 88: filer_pb.SeaweedFiler.DeleteEntry:input_type -> filer_pb.DeleteEntryRequest
-	23,  // 89: filer_pb.SeaweedFiler.ObjectTransaction:input_type -> filer_pb.ObjectTransactionRequest
-	28,  // 90: filer_pb.SeaweedFiler.ObjectTransactionBatch:input_type -> filer_pb.ObjectTransactionBatchRequest
-	26,  // 91: filer_pb.SeaweedFiler.PosixLock:input_type -> filer_pb.PosixLockRequest
-	39,  // 92: filer_pb.SeaweedFiler.AtomicRenameEntry:input_type -> filer_pb.AtomicRenameEntryRequest
-	41,  // 93: filer_pb.SeaweedFiler.StreamRenameEntry:input_type -> filer_pb.StreamRenameEntryRequest
-	91,  // 94: filer_pb.SeaweedFiler.StreamMutateEntry:input_type -> filer_pb.StreamMutateEntryRequest
-	43,  // 95: filer_pb.SeaweedFiler.AssignVolume:input_type -> filer_pb.AssignVolumeRequest
-	45,  // 96: filer_pb.SeaweedFiler.LookupVolume:input_type -> filer_pb.LookupVolumeRequest
-	50,  // 97: filer_pb.SeaweedFiler.CollectionList:input_type -> filer_pb.CollectionListRequest
-	52,  // 98: filer_pb.SeaweedFiler.DeleteCollection:input_type -> filer_pb.DeleteCollectionRequest
-	54,  // 99: filer_pb.SeaweedFiler.Statistics:input_type -> filer_pb.StatisticsRequest
-	56,  // 100: filer_pb.SeaweedFiler.Ping:input_type -> filer_pb.PingRequest
-	58,  // 101: filer_pb.SeaweedFiler.GetFilerConfiguration:input_type -> filer_pb.GetFilerConfigurationRequest
-	66,  // 102: filer_pb.SeaweedFiler.TraverseBfsMetadata:input_type -> filer_pb.TraverseBfsMetadataRequest
-	60,  // 103: filer_pb.SeaweedFiler.SubscribeMetadata:input_type -> filer_pb.SubscribeMetadataRequest
-	60,  // 104: filer_pb.SeaweedFiler.SubscribeLocalMetadata:input_type -> filer_pb.SubscribeMetadataRequest
-	62,  // 105: filer_pb.SeaweedFiler.ListMetadataSubscribers:input_type -> filer_pb.ListMetadataSubscribersRequest
-	73,  // 106: filer_pb.SeaweedFiler.KvGet:input_type -> filer_pb.KvGetRequest
-	75,  // 107: filer_pb.SeaweedFiler.KvPut:input_type -> filer_pb.KvPutRequest
-	78,  // 108: filer_pb.SeaweedFiler.CacheRemoteObjectToLocalCluster:input_type -> filer_pb.CacheRemoteObjectToLocalClusterRequest
-	80,  // 109: filer_pb.SeaweedFiler.DistributedLock:input_type -> filer_pb.LockRequest
-	82,  // 110: filer_pb.SeaweedFiler.DistributedUnlock:input_type -> filer_pb.UnlockRequest
-	84,  // 111: filer_pb.SeaweedFiler.FindLockOwner:input_type -> filer_pb.FindLockOwnerRequest
-	87,  // 112: filer_pb.SeaweedFiler.TransferLocks:input_type -> filer_pb.TransferLocksRequest
-	89,  // 113: filer_pb.SeaweedFiler.ReplicateLock:input_type -> filer_pb.ReplicateLockRequest
-	93,  // 114: filer_pb.SeaweedFiler.MountRegister:input_type -> filer_pb.MountRegisterRequest
-	95,  // 115: filer_pb.SeaweedFiler.MountList:input_type -> filer_pb.MountListRequest
-	6,   // 116: filer_pb.SeaweedFiler.LookupDirectoryEntry:output_type -> filer_pb.LookupDirectoryEntryResponse
-	100, // 117: filer_pb.SeaweedFiler.LookupDirectoryEntries:output_type -> filer_pb.LookupDirectoryEntriesResponse
-	8,   // 118: filer_pb.SeaweedFiler.ListEntries:output_type -> filer_pb.ListEntriesResponse
-	10,  // 119: filer_pb.SeaweedFiler.ListEntriesRecursive:output_type -> filer_pb.ListEntriesRecursiveResponse
-	30,  // 120: filer_pb.SeaweedFiler.CreateEntry:output_type -> filer_pb.CreateEntryResponse
-	32,  // 121: filer_pb.SeaweedFiler.UpdateEntry:output_type -> filer_pb.UpdateEntryResponse
-	34,  // 122: filer_pb.SeaweedFiler.TouchAccessTime:output_type -> filer_pb.TouchAccessTimeResponse
-	36,  // 123: filer_pb.SeaweedFiler.AppendToEntry:output_type -> filer_pb.AppendToEntryResponse
-	38,  // 124: filer_pb.SeaweedFiler.DeleteEntry:output_type -> filer_pb.DeleteEntryResponse
-	24,  // 125: filer_pb.SeaweedFiler.ObjectTransaction:output_type -> filer_pb.ObjectTransactionResponse
-	29,  // 126: filer_pb.SeaweedFiler.ObjectTransactionBatch:output_type -> filer_pb.ObjectTransactionBatchResponse
-	27,  // 127: filer_pb.SeaweedFiler.PosixLock:output_type -> filer_pb.PosixLockResponse
-	40,  // 128: filer_pb.SeaweedFiler.AtomicRenameEntry:output_type -> filer_pb.AtomicRenameEntryResponse
-	42,  // 129: filer_pb.SeaweedFiler.StreamRenameEntry:output_type -> filer_pb.StreamRenameEntryResponse
-	92,  // 130: filer_pb.SeaweedFiler.StreamMutateEntry:output_type -> filer_pb.StreamMutateEntryResponse
-	44,  // 131: filer_pb.SeaweedFiler.AssignVolume:output_type -> filer_pb.AssignVolumeResponse
-	48,  // 132: filer_pb.SeaweedFiler.LookupVolume:output_type -> filer_pb.LookupVolumeResponse
-	51,  // 133: filer_pb.SeaweedFiler.CollectionList:output_type -> filer_pb.CollectionListResponse
-	53,  // 134: filer_pb.SeaweedFiler.DeleteCollection:output_type -> filer_pb.DeleteCollectionResponse
-	55,  // 135: filer_pb.SeaweedFiler.Statistics:output_type -> filer_pb.StatisticsResponse
-	57,  // 136: filer_pb.SeaweedFiler.Ping:output_type -> filer_pb.PingResponse
-	59,  // 137: filer_pb.SeaweedFiler.GetFilerConfiguration:output_type -> filer_pb.GetFilerConfigurationResponse
-	67,  // 138: filer_pb.SeaweedFiler.TraverseBfsMetadata:output_type -> filer_pb.TraverseBfsMetadataResponse
-	61,  // 139: filer_pb.SeaweedFiler.SubscribeMetadata:output_type -> filer_pb.SubscribeMetadataResponse
-	61,  // 140: filer_pb.SeaweedFiler.SubscribeLocalMetadata:output_type -> filer_pb.SubscribeMetadataResponse
-	63,  // 141: filer_pb.SeaweedFiler.ListMetadataSubscribers:output_type -> filer_pb.ListMetadataSubscribersResponse
-	74,  // 142: filer_pb.SeaweedFiler.KvGet:output_type -> filer_pb.KvGetResponse
-	76,  // 143: filer_pb.SeaweedFiler.KvPut:output_type -> filer_pb.KvPutResponse
-	79,  // 144: filer_pb.SeaweedFiler.CacheRemoteObjectToLocalCluster:output_type -> filer_pb.CacheRemoteObjectToLocalClusterResponse
-	81,  // 145: filer_pb.SeaweedFiler.DistributedLock:output_type -> filer_pb.LockResponse
-	83,  // 146: filer_pb.SeaweedFiler.DistributedUnlock:output_type -> filer_pb.UnlockResponse
-	85,  // 147: filer_pb.SeaweedFiler.FindLockOwner:output_type -> filer_pb.FindLockOwnerResponse
-	88,  // 148: filer_pb.SeaweedFiler.TransferLocks:output_type -> filer_pb.TransferLocksResponse
-	90,  // 149: filer_pb.SeaweedFiler.ReplicateLock:output_type -> filer_pb.ReplicateLockResponse
-	94,  // 150: filer_pb.SeaweedFiler.MountRegister:output_type -> filer_pb.MountRegisterResponse
-	96,  // 151: filer_pb.SeaweedFiler.MountList:output_type -> filer_pb.MountListResponse
-	116, // [116:152] is the sub-list for method output_type
-	80,  // [80:116] is the sub-list for method input_type
-	80,  // [80:80] is the sub-list for extension type_name
-	80,  // [80:80] is the sub-list for extension extendee
-	0,   // [0:80] is the sub-list for field type_name
+	15,  // 42: filer_pb.AppendToEntryRequest.resend_chunks:type_name -> filer_pb.FileChunk
+	109, // 43: filer_pb.DeleteEntryRequest.expected_extended:type_name -> filer_pb.DeleteEntryRequest.ExpectedExtendedEntry
+	61,  // 44: filer_pb.DeleteEntryResponse.metadata_event:type_name -> filer_pb.SubscribeMetadataResponse
+	14,  // 45: filer_pb.StreamRenameEntryResponse.event_notification:type_name -> filer_pb.EventNotification
+	47,  // 46: filer_pb.AssignVolumeResponse.location:type_name -> filer_pb.Location
+	47,  // 47: filer_pb.AssignVolumeResponse.replicas:type_name -> filer_pb.Location
+	1,   // 48: filer_pb.AssignVolumeResponse.error_code:type_name -> filer_pb.FilerError
+	47,  // 49: filer_pb.Locations.locations:type_name -> filer_pb.Location
+	110, // 50: filer_pb.LookupVolumeResponse.locations_map:type_name -> filer_pb.LookupVolumeResponse.LocationsMapEntry
+	49,  // 51: filer_pb.CollectionListResponse.collections:type_name -> filer_pb.Collection
+	14,  // 52: filer_pb.SubscribeMetadataResponse.event_notification:type_name -> filer_pb.EventNotification
+	61,  // 53: filer_pb.SubscribeMetadataResponse.events:type_name -> filer_pb.SubscribeMetadataResponse
+	65,  // 54: filer_pb.SubscribeMetadataResponse.log_file_refs:type_name -> filer_pb.LogFileChunkRef
+	64,  // 55: filer_pb.ListMetadataSubscribersResponse.subscribers:type_name -> filer_pb.MetadataSubscriber
+	15,  // 56: filer_pb.LogFileChunkRef.chunks:type_name -> filer_pb.FileChunk
+	12,  // 57: filer_pb.TraverseBfsMetadataResponse.entry:type_name -> filer_pb.Entry
+	111, // 58: filer_pb.LocateBrokerResponse.resources:type_name -> filer_pb.LocateBrokerResponse.Resource
+	112, // 59: filer_pb.FilerConf.locations:type_name -> filer_pb.FilerConf.PathConf
+	12,  // 60: filer_pb.CacheRemoteObjectToLocalClusterResponse.entry:type_name -> filer_pb.Entry
+	61,  // 61: filer_pb.CacheRemoteObjectToLocalClusterResponse.metadata_event:type_name -> filer_pb.SubscribeMetadataResponse
+	86,  // 62: filer_pb.TransferLocksRequest.locks:type_name -> filer_pb.Lock
+	19,  // 63: filer_pb.StreamMutateEntryRequest.create_request:type_name -> filer_pb.CreateEntryRequest
+	31,  // 64: filer_pb.StreamMutateEntryRequest.update_request:type_name -> filer_pb.UpdateEntryRequest
+	37,  // 65: filer_pb.StreamMutateEntryRequest.delete_request:type_name -> filer_pb.DeleteEntryRequest
+	41,  // 66: filer_pb.StreamMutateEntryRequest.rename_request:type_name -> filer_pb.StreamRenameEntryRequest
+	30,  // 67: filer_pb.StreamMutateEntryResponse.create_response:type_name -> filer_pb.CreateEntryResponse
+	32,  // 68: filer_pb.StreamMutateEntryResponse.update_response:type_name -> filer_pb.UpdateEntryResponse
+	38,  // 69: filer_pb.StreamMutateEntryResponse.delete_response:type_name -> filer_pb.DeleteEntryResponse
+	42,  // 70: filer_pb.StreamMutateEntryResponse.rename_response:type_name -> filer_pb.StreamRenameEntryResponse
+	97,  // 71: filer_pb.MountListResponse.mounts:type_name -> filer_pb.MountInfo
+	5,   // 72: filer_pb.LookupDirectoryEntriesRequest.requests:type_name -> filer_pb.LookupDirectoryEntryRequest
+	12,  // 73: filer_pb.LookupDirectoryEntryResult.entry:type_name -> filer_pb.Entry
+	99,  // 74: filer_pb.LookupDirectoryEntriesResponse.results:type_name -> filer_pb.LookupDirectoryEntryResult
+	113, // 75: filer_pb.LookupDirectoryEntriesResponse.locations_map:type_name -> filer_pb.LookupDirectoryEntriesResponse.LocationsMapEntry
+	114, // 76: filer_pb.LookupDirectoryEntriesResponse.read_auth:type_name -> filer_pb.LookupDirectoryEntriesResponse.ReadAuthEntry
+	3,   // 77: filer_pb.WriteCondition.Clause.kind:type_name -> filer_pb.WriteCondition.Kind
+	12,  // 78: filer_pb.WriteCondition.Clause.expected_entry:type_name -> filer_pb.Entry
+	46,  // 79: filer_pb.LookupVolumeResponse.LocationsMapEntry.value:type_name -> filer_pb.Locations
+	46,  // 80: filer_pb.LookupDirectoryEntriesResponse.LocationsMapEntry.value:type_name -> filer_pb.Locations
+	5,   // 81: filer_pb.SeaweedFiler.LookupDirectoryEntry:input_type -> filer_pb.LookupDirectoryEntryRequest
+	98,  // 82: filer_pb.SeaweedFiler.LookupDirectoryEntries:input_type -> filer_pb.LookupDirectoryEntriesRequest
+	7,   // 83: filer_pb.SeaweedFiler.ListEntries:input_type -> filer_pb.ListEntriesRequest
+	9,   // 84: filer_pb.SeaweedFiler.ListEntriesRecursive:input_type -> filer_pb.ListEntriesRecursiveRequest
+	19,  // 85: filer_pb.SeaweedFiler.CreateEntry:input_type -> filer_pb.CreateEntryRequest
+	31,  // 86: filer_pb.SeaweedFiler.UpdateEntry:input_type -> filer_pb.UpdateEntryRequest
+	33,  // 87: filer_pb.SeaweedFiler.TouchAccessTime:input_type -> filer_pb.TouchAccessTimeRequest
+	35,  // 88: filer_pb.SeaweedFiler.AppendToEntry:input_type -> filer_pb.AppendToEntryRequest
+	37,  // 89: filer_pb.SeaweedFiler.DeleteEntry:input_type -> filer_pb.DeleteEntryRequest
+	23,  // 90: filer_pb.SeaweedFiler.ObjectTransaction:input_type -> filer_pb.ObjectTransactionRequest
+	28,  // 91: filer_pb.SeaweedFiler.ObjectTransactionBatch:input_type -> filer_pb.ObjectTransactionBatchRequest
+	26,  // 92: filer_pb.SeaweedFiler.PosixLock:input_type -> filer_pb.PosixLockRequest
+	39,  // 93: filer_pb.SeaweedFiler.AtomicRenameEntry:input_type -> filer_pb.AtomicRenameEntryRequest
+	41,  // 94: filer_pb.SeaweedFiler.StreamRenameEntry:input_type -> filer_pb.StreamRenameEntryRequest
+	91,  // 95: filer_pb.SeaweedFiler.StreamMutateEntry:input_type -> filer_pb.StreamMutateEntryRequest
+	43,  // 96: filer_pb.SeaweedFiler.AssignVolume:input_type -> filer_pb.AssignVolumeRequest
+	45,  // 97: filer_pb.SeaweedFiler.LookupVolume:input_type -> filer_pb.LookupVolumeRequest
+	50,  // 98: filer_pb.SeaweedFiler.CollectionList:input_type -> filer_pb.CollectionListRequest
+	52,  // 99: filer_pb.SeaweedFiler.DeleteCollection:input_type -> filer_pb.DeleteCollectionRequest
+	54,  // 100: filer_pb.SeaweedFiler.Statistics:input_type -> filer_pb.StatisticsRequest
+	56,  // 101: filer_pb.SeaweedFiler.Ping:input_type -> filer_pb.PingRequest
+	58,  // 102: filer_pb.SeaweedFiler.GetFilerConfiguration:input_type -> filer_pb.GetFilerConfigurationRequest
+	66,  // 103: filer_pb.SeaweedFiler.TraverseBfsMetadata:input_type -> filer_pb.TraverseBfsMetadataRequest
+	60,  // 104: filer_pb.SeaweedFiler.SubscribeMetadata:input_type -> filer_pb.SubscribeMetadataRequest
+	60,  // 105: filer_pb.SeaweedFiler.SubscribeLocalMetadata:input_type -> filer_pb.SubscribeMetadataRequest
+	62,  // 106: filer_pb.SeaweedFiler.ListMetadataSubscribers:input_type -> filer_pb.ListMetadataSubscribersRequest
+	73,  // 107: filer_pb.SeaweedFiler.KvGet:input_type -> filer_pb.KvGetRequest
+	75,  // 108: filer_pb.SeaweedFiler.KvPut:input_type -> filer_pb.KvPutRequest
+	78,  // 109: filer_pb.SeaweedFiler.CacheRemoteObjectToLocalCluster:input_type -> filer_pb.CacheRemoteObjectToLocalClusterRequest
+	80,  // 110: filer_pb.SeaweedFiler.DistributedLock:input_type -> filer_pb.LockRequest
+	82,  // 111: filer_pb.SeaweedFiler.DistributedUnlock:input_type -> filer_pb.UnlockRequest
+	84,  // 112: filer_pb.SeaweedFiler.FindLockOwner:input_type -> filer_pb.FindLockOwnerRequest
+	87,  // 113: filer_pb.SeaweedFiler.TransferLocks:input_type -> filer_pb.TransferLocksRequest
+	89,  // 114: filer_pb.SeaweedFiler.ReplicateLock:input_type -> filer_pb.ReplicateLockRequest
+	93,  // 115: filer_pb.SeaweedFiler.MountRegister:input_type -> filer_pb.MountRegisterRequest
+	95,  // 116: filer_pb.SeaweedFiler.MountList:input_type -> filer_pb.MountListRequest
+	6,   // 117: filer_pb.SeaweedFiler.LookupDirectoryEntry:output_type -> filer_pb.LookupDirectoryEntryResponse
+	100, // 118: filer_pb.SeaweedFiler.LookupDirectoryEntries:output_type -> filer_pb.LookupDirectoryEntriesResponse
+	8,   // 119: filer_pb.SeaweedFiler.ListEntries:output_type -> filer_pb.ListEntriesResponse
+	10,  // 120: filer_pb.SeaweedFiler.ListEntriesRecursive:output_type -> filer_pb.ListEntriesRecursiveResponse
+	30,  // 121: filer_pb.SeaweedFiler.CreateEntry:output_type -> filer_pb.CreateEntryResponse
+	32,  // 122: filer_pb.SeaweedFiler.UpdateEntry:output_type -> filer_pb.UpdateEntryResponse
+	34,  // 123: filer_pb.SeaweedFiler.TouchAccessTime:output_type -> filer_pb.TouchAccessTimeResponse
+	36,  // 124: filer_pb.SeaweedFiler.AppendToEntry:output_type -> filer_pb.AppendToEntryResponse
+	38,  // 125: filer_pb.SeaweedFiler.DeleteEntry:output_type -> filer_pb.DeleteEntryResponse
+	24,  // 126: filer_pb.SeaweedFiler.ObjectTransaction:output_type -> filer_pb.ObjectTransactionResponse
+	29,  // 127: filer_pb.SeaweedFiler.ObjectTransactionBatch:output_type -> filer_pb.ObjectTransactionBatchResponse
+	27,  // 128: filer_pb.SeaweedFiler.PosixLock:output_type -> filer_pb.PosixLockResponse
+	40,  // 129: filer_pb.SeaweedFiler.AtomicRenameEntry:output_type -> filer_pb.AtomicRenameEntryResponse
+	42,  // 130: filer_pb.SeaweedFiler.StreamRenameEntry:output_type -> filer_pb.StreamRenameEntryResponse
+	92,  // 131: filer_pb.SeaweedFiler.StreamMutateEntry:output_type -> filer_pb.StreamMutateEntryResponse
+	44,  // 132: filer_pb.SeaweedFiler.AssignVolume:output_type -> filer_pb.AssignVolumeResponse
+	48,  // 133: filer_pb.SeaweedFiler.LookupVolume:output_type -> filer_pb.LookupVolumeResponse
+	51,  // 134: filer_pb.SeaweedFiler.CollectionList:output_type -> filer_pb.CollectionListResponse
+	53,  // 135: filer_pb.SeaweedFiler.DeleteCollection:output_type -> filer_pb.DeleteCollectionResponse
+	55,  // 136: filer_pb.SeaweedFiler.Statistics:output_type -> filer_pb.StatisticsResponse
+	57,  // 137: filer_pb.SeaweedFiler.Ping:output_type -> filer_pb.PingResponse
+	59,  // 138: filer_pb.SeaweedFiler.GetFilerConfiguration:output_type -> filer_pb.GetFilerConfigurationResponse
+	67,  // 139: filer_pb.SeaweedFiler.TraverseBfsMetadata:output_type -> filer_pb.TraverseBfsMetadataResponse
+	61,  // 140: filer_pb.SeaweedFiler.SubscribeMetadata:output_type -> filer_pb.SubscribeMetadataResponse
+	61,  // 141: filer_pb.SeaweedFiler.SubscribeLocalMetadata:output_type -> filer_pb.SubscribeMetadataResponse
+	63,  // 142: filer_pb.SeaweedFiler.ListMetadataSubscribers:output_type -> filer_pb.ListMetadataSubscribersResponse
+	74,  // 143: filer_pb.SeaweedFiler.KvGet:output_type -> filer_pb.KvGetResponse
+	76,  // 144: filer_pb.SeaweedFiler.KvPut:output_type -> filer_pb.KvPutResponse
+	79,  // 145: filer_pb.SeaweedFiler.CacheRemoteObjectToLocalCluster:output_type -> filer_pb.CacheRemoteObjectToLocalClusterResponse
+	81,  // 146: filer_pb.SeaweedFiler.DistributedLock:output_type -> filer_pb.LockResponse
+	83,  // 147: filer_pb.SeaweedFiler.DistributedUnlock:output_type -> filer_pb.UnlockResponse
+	85,  // 148: filer_pb.SeaweedFiler.FindLockOwner:output_type -> filer_pb.FindLockOwnerResponse
+	88,  // 149: filer_pb.SeaweedFiler.TransferLocks:output_type -> filer_pb.TransferLocksResponse
+	90,  // 150: filer_pb.SeaweedFiler.ReplicateLock:output_type -> filer_pb.ReplicateLockResponse
+	94,  // 151: filer_pb.SeaweedFiler.MountRegister:output_type -> filer_pb.MountRegisterResponse
+	96,  // 152: filer_pb.SeaweedFiler.MountList:output_type -> filer_pb.MountListResponse
+	117, // [117:153] is the sub-list for method output_type
+	81,  // [81:117] is the sub-list for method input_type
+	81,  // [81:81] is the sub-list for extension type_name
+	81,  // [81:81] is the sub-list for extension extendee
+	0,   // [0:81] is the sub-list for field type_name
 }
 
 func init() { file_filer_proto_init() }

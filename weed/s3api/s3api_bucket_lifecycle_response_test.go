@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"encoding/xml"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/lifecycle_xml"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -108,4 +110,72 @@ func (f failingReadCloser) Read(_ []byte) (int, error) {
 
 func (f failingReadCloser) Close() error {
 	return nil
+}
+
+func TestValidateLifecycleRules(t *testing.T) {
+	const expire = `<Expiration><Days>1</Days></Expiration>`
+	rule := func(id, status, action string) string {
+		return "<Rule><ID>" + id + "</ID><Status>" + status + "</Status><Filter/>" + action + "</Rule>"
+	}
+	enabled := func(action string) string { return rule("a", "Enabled", action) }
+
+	for _, tc := range []struct {
+		name, rules string
+		want        s3err.ErrorCode
+	}{
+		{"days", enabled(expire), s3err.ErrNone},
+		{"date", enabled(`<Expiration><Date>2030-01-01T00:00:00Z</Date></Expiration>`), s3err.ErrNone},
+		{"delete marker", enabled(`<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>`), s3err.ErrNone},
+		{"noncurrent", enabled(`<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>`), s3err.ErrNone},
+		{"abort upload", enabled(`<AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>`), s3err.ErrNone},
+		{"disabled", rule("a", "Disabled", expire), s3err.ErrNone},
+		{"two rules without id", rule("", "Enabled", expire) + rule("", "Enabled", expire), s3err.ErrNone},
+		{"no rules", "", s3err.ErrMalformedXML},
+		{"status case", rule("a", "enabled", expire), s3err.ErrMalformedXML},
+		{"duplicate id", enabled(expire) + enabled(expire), s3err.ErrInvalidArgument},
+		{"longest id", rule(strings.Repeat("a", 255), "Enabled", expire), s3err.ErrNone},
+		{"id too long", rule(strings.Repeat("a", 256), "Enabled", expire), s3err.ErrInvalidArgument},
+		{"longest id of two-byte characters", rule(strings.Repeat("é", 255), "Enabled", expire), s3err.ErrNone},
+		{"no action", enabled(""), s3err.ErrInvalidRequest},
+		{"zero days", enabled(`<Expiration><Days>0</Days></Expiration>`), s3err.ErrInvalidArgument},
+		{"negative days", enabled(`<Expiration><Days>-1</Days></Expiration>`), s3err.ErrInvalidArgument},
+		{"zero days with a delete marker", enabled(`<Expiration><Days>0</Days><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>`), s3err.ErrInvalidArgument},
+		{"date not at midnight", enabled(`<Expiration><Date>2030-01-01T12:00:00Z</Date></Expiration>`), s3err.ErrInvalidArgument},
+		{"date at midnight in another zone", enabled(`<Expiration><Date>2030-01-01T00:00:00+08:00</Date></Expiration>`), s3err.ErrInvalidArgument},
+		{"days with a delete marker", enabled(`<Expiration><Days>1</Days><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>`), s3err.ErrInvalidArgument},
+		{"date with a delete marker", enabled(`<Expiration><Date>2030-01-01T00:00:00Z</Date><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>`), s3err.ErrInvalidArgument},
+		{"days with a false delete marker", enabled(`<Expiration><Days>1</Days><ExpiredObjectDeleteMarker>false</ExpiredObjectDeleteMarker></Expiration>`), s3err.ErrNone},
+		{"days and date", enabled(`<Expiration><Days>1</Days><Date>2030-01-01T00:00:00Z</Date></Expiration>`), s3err.ErrMalformedXML},
+		{"zero noncurrent days", enabled(`<NoncurrentVersionExpiration><NoncurrentDays>0</NoncurrentDays></NoncurrentVersionExpiration>`), s3err.ErrInvalidArgument},
+		{"noncurrent versions to keep", enabled(`<NoncurrentVersionExpiration><NewerNoncurrentVersions>1</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), s3err.ErrNone},
+		{"most noncurrent versions to keep", enabled(`<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays><NewerNoncurrentVersions>100</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), s3err.ErrNone},
+		{"too many noncurrent versions to keep", enabled(`<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays><NewerNoncurrentVersions>101</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), s3err.ErrInvalidArgument},
+		{"negative noncurrent versions to keep", enabled(`<NoncurrentVersionExpiration><NewerNoncurrentVersions>-1</NewerNoncurrentVersions></NoncurrentVersionExpiration>`), s3err.ErrInvalidArgument},
+		{"zero days after initiation", enabled(`<AbortIncompleteMultipartUpload><DaysAfterInitiation>0</DaysAfterInitiation></AbortIncompleteMultipartUpload>`), s3err.ErrInvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var config lifecycle_xml.Lifecycle
+			require.NoError(t, xml.Unmarshal([]byte("<LifecycleConfiguration>"+tc.rules+"</LifecycleConfiguration>"), &config))
+			assert.Equal(t, tc.want, validateLifecycleRules(config.Rules))
+		})
+	}
+}
+
+func TestPutBucketLifecycleConfigurationHandlerRejectsInvalidRules(t *testing.T) {
+	const bucket = "cleanup-test-net"
+
+	s3a := newTestS3ApiServerWithMemoryIAM(t, nil)
+	s3a.option = &S3ApiServerOption{BucketsPath: "/buckets"}
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set(bucket, &BucketConfig{Name: bucket})
+
+	body := "<LifecycleConfiguration><Rule><Status>Enabled</Status><Filter/></Rule></LifecycleConfiguration>"
+	req := httptest.NewRequest(http.MethodPut, "/"+bucket+"?lifecycle", strings.NewReader(body))
+	req = mux.SetURLVars(req, map[string]string{"bucket": bucket})
+	resp := httptest.NewRecorder()
+
+	s3a.PutBucketLifecycleConfigurationHandler(resp, req)
+
+	require.Equal(t, http.StatusBadRequest, resp.Code, "body: %s", resp.Body.String())
+	assert.Contains(t, resp.Body.String(), "<Code>InvalidRequest</Code>")
 }

@@ -3,6 +3,8 @@ package topology
 import (
 	"encoding/json"
 	"math"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -416,7 +418,7 @@ func TestRecordAssignReachingCapacityRemovesFromWritable(t *testing.T) {
 	initialActive := topo.diskUsages.usages[types.HardDriveType].activeVolumeCount
 
 	// Push vid 1 past the hard limit (5000 + 5000 = 10000 == limit).
-	reachedCapacity := vl.RecordAssign(1, 5000)
+	_, reachedCapacity := vl.RecordAssign(1, 5000)
 	if !reachedCapacity {
 		t.Fatalf("RecordAssign should return true when effectiveSize reaches limit")
 	}
@@ -434,12 +436,62 @@ func TestRecordAssignReachingCapacityRemovesFromWritable(t *testing.T) {
 
 	// A second RecordAssign on the already-removed volume should not return
 	// true again (no double accounting).
-	if vl.RecordAssign(1, 10000) {
+	if _, full := vl.RecordAssign(1, 10000); full {
 		t.Errorf("RecordAssign should not report reachedCapacity twice for the same removal")
 	}
 	afterSecond := topo.diskUsages.usages[types.HardDriveType].activeVolumeCount
 	if afterSecond != afterActive {
 		t.Errorf("activeVolumeCount changed on second RecordAssign: before=%d after=%d", afterActive, afterSecond)
+	}
+}
+
+// fillingSequencer calls fill between the pick of a volume and its record.
+type fillingSequencer struct {
+	sequence.Sequencer
+	fill func()
+}
+
+func (s fillingSequencer) NextFileId(count uint64) uint64 {
+	s.fill()
+	return s.Sequencer.NextFileId(count)
+}
+
+func TestPickForWriteVolumeFilledDuringThePick(t *testing.T) {
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":1000, "replication":"000"}], "limit":10}}}}`, 10000)
+	option := &VolumeGrowOption{ReplicaPlacement: vl.rp, Ttl: needle.EMPTY_TTL, DiskType: types.HardDriveType}
+	topo.Sequence = fillingSequencer{topo.Sequence, func() { vl.RecordAssign(1, 9000) }}
+
+	fid, _, _, shouldGrow, err := topo.PickForWrite(1, option, vl, 5000)
+	if err == nil {
+		t.Errorf("a write got file id %s in a volume that others filled", fid)
+	}
+	if !shouldGrow {
+		t.Error("a write that found every volume full asked for no growth")
+	}
+}
+
+func TestPickForWriteConcurrentAssignsKeepTheSizeLimit(t *testing.T) {
+	const limit, size, writers = 32 << 20, 5 << 20, 64
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":0, "replication":"000"},{"id":2, "size":0, "replication":"000"}], "limit":10}}}}`, limit)
+
+	var placed atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range writers {
+		wg.Go(func() {
+			option := &VolumeGrowOption{ReplicaPlacement: vl.rp, Ttl: needle.EMPTY_TTL, DiskType: types.HardDriveType}
+			<-start
+			if _, _, _, _, err := topo.PickForWrite(1, option, vl, size); err == nil {
+				placed.Add(1)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	// Seven writes of 5 MB reach the limit of a volume.
+	if got := placed.Load(); got != 14 {
+		t.Errorf("%d writes of %d bytes went to 2 volumes of %d bytes, want 14", got, size, limit)
 	}
 }
 
@@ -488,7 +540,7 @@ func TestUpdateVolumeSizeRecoversEagerlyRemovedVolume(t *testing.T) {
 	initialWritables, _ := vl.GetWritableVolumeCount()
 
 	// Push vid 1 past the limit (effective = 4000 + 6000 = 10000).
-	if !vl.RecordAssign(1, 6000) {
+	if _, full := vl.RecordAssign(1, 6000); !full {
 		t.Fatalf("RecordAssign should return true at the limit")
 	}
 	vl.AdjustActiveVolumeCountForFull(1)
@@ -557,7 +609,7 @@ func TestUpdateVolumeSizeNoRecoveryWhenDiskStillOversized(t *testing.T) {
 `
 	_, vl := setupPickTest(t, layout, 10000)
 
-	if !vl.RecordAssign(1, 500) {
+	if _, full := vl.RecordAssign(1, 500); !full {
 		t.Fatalf("RecordAssign should hit the limit (9500 + 500 = 10000)")
 	}
 	vl.AdjustActiveVolumeCountForFull(1)

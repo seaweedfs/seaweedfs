@@ -347,6 +347,10 @@ func TestProcessRangeRequestRanges(t *testing.T) {
 		{"bytes=--5", http.StatusRequestedRangeNotSatisfiable, "", ""},
 		{"bytes=-0", http.StatusRequestedRangeNotSatisfiable, "bytes */10", ""},
 		{"bytes=-0,0-1", http.StatusPartialContent, "bytes 0-1/10", "01"},
+		// more bytes than the content has, or no range at all: not a range request
+		{"bytes=0-6,-7", http.StatusOK, "", "0123456789"},
+		{"bytes=0-,0-", http.StatusOK, "", "0123456789"},
+		{"bytes=", http.StatusOK, "", "0123456789"},
 	}
 	for _, tt := range tests {
 		w, err := serve(tt.rangeHeader)

@@ -24,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -535,5 +536,52 @@ func TestGetOrHeadHandlerRangeOnCompressedNeedleServesDecodedBytes(t *testing.T)
 	}
 	if !bytes.Equal(w.Body.Bytes(), compressed) {
 		t.Fatalf("whole GET body is not the stored gzip")
+	}
+}
+
+// A needle marked compressed whose data does not decompress is served as
+// stored, as by the Rust server.
+func TestGetOrHeadHandlerServesStoredBytesWhenDecompressionFails(t *testing.T) {
+	store := storage.NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
+		[]string{t.TempDir()}, []int32{10}, []util.MinFreeSpace{{}}, "",
+		storage.NeedleMapInMemory, []types.DiskType{types.HardDriveType}, nil, 3, stats.DefaultDiskIOProbeConfig())
+	t.Cleanup(store.Close)
+	require.NoError(t, store.AddVolume(1, "", storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+
+	compressed, err := util.GzipData([]byte(strings.Repeat("the quick brown fox ", 100)))
+	require.NoError(t, err)
+	stored := compressed[:len(compressed)-10]
+	n := &needle.Needle{Id: 1, Cookie: 0x1234, Data: stored}
+	n.SetIsCompressed()
+	n.Checksum = needle.NewCRC(n.Data)
+	_, err = store.WriteVolumeNeedle(1, n, true, false)
+	require.NoError(t, err)
+	vs := &VolumeServer{store: store, ReadMode: "local", guard: security.NewGuard(nil, "", 0, "", 0, "", "")}
+
+	for _, tc := range []struct {
+		name, path, acceptEncoding, rangeHeader string
+		code                                    int
+		contentEncoding                         string
+		body                                    []byte
+	}{
+		{"whole read", "/1,0100001234", "", "", http.StatusOK, "", stored},
+		{"range", "/1,0100001234", "gzip", "bytes=0-9", http.StatusPartialContent, "", stored[:10]},
+		{"image resize", "/1,0100001234.jpg?width=10", "", "", http.StatusOK, "", stored},
+		{"gzip passthrough", "/1,0100001234", "gzip", "", http.StatusOK, "gzip", stored},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			if tc.acceptEncoding != "" {
+				r.Header.Set("Accept-Encoding", tc.acceptEncoding)
+			}
+			if tc.rangeHeader != "" {
+				r.Header.Set("Range", tc.rangeHeader)
+			}
+			w := httptest.NewRecorder()
+			vs.GetOrHeadHandler(w, r)
+			require.Equal(t, tc.code, w.Code)
+			require.Equal(t, tc.contentEncoding, w.Header().Get("Content-Encoding"))
+			require.Equal(t, tc.body, w.Body.Bytes())
+		})
 	}
 }

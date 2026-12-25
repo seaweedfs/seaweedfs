@@ -56,9 +56,14 @@ func TestMapChunkedUploadErrorToS3Error(t *testing.T) {
 			want: s3err.ErrInvalidRequest,
 		},
 		{
-			name: "other errors map to InternalError",
+			name: "no free volumes maps to InsufficientStorage",
 			err:  errors.New("assign volume: no free volumes"),
-			want: s3err.ErrInternalError,
+			want: s3err.ErrStorageFull,
+		},
+		{
+			name: "master out of free volumes maps to InsufficientStorage",
+			err:  fmt.Errorf("assign volume: %w", assignVolumeError(filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{Error: "assign volume: rpc error: code = Unknown desc = No writable volumes and no free volumes left for {}"}))),
+			want: s3err.ErrStorageFull,
 		},
 		{
 			// An upload flood fills volumes faster than the master grows new
@@ -84,9 +89,9 @@ func TestMapChunkedUploadErrorToS3Error(t *testing.T) {
 			want: s3err.ErrTooManyRequest,
 		},
 		{
-			name: "filer-reported no free volumes stays InternalError",
+			name: "filer-reported no free volumes maps to InsufficientStorage",
 			err:  fmt.Errorf("assign volume: %w", assignVolumeError(filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{Error: "assign volume: no free volumes"}))),
-			want: s3err.ErrInternalError,
+			want: s3err.ErrStorageFull,
 		},
 		{
 			// A deadline elsewhere in the upload is not a capacity verdict.
@@ -97,9 +102,9 @@ func TestMapChunkedUploadErrorToS3Error(t *testing.T) {
 		{
 			// A write cut by its deadline is reassigned; the reassign failing
 			// for another reason does not make the upload's deadline its own.
-			name: "upload deadline then a reassign refused for no free volumes stays InternalError",
+			name: "upload deadline then a reassign refused for no free volumes maps to InsufficientStorage",
 			err:  fmt.Errorf("upload chunk: %w", fmt.Errorf("reassign volume after %w: %w", uploadDeadline, assignVolumeError(filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{Error: "assign volume: no free volumes"})))),
-			want: s3err.ErrInternalError,
+			want: s3err.ErrStorageFull,
 		},
 		{
 			name: "upload deadline then a reassign out of capacity maps to SlowDown",
@@ -187,7 +192,7 @@ func TestReassignAfterUploadDeadlineJudgedByTheAssign(t *testing.T) {
 		answer string
 		want   s3err.ErrorCode
 	}{
-		{"reassign refused for no free volumes", "assign volume: no free volumes", s3err.ErrInternalError},
+		{"reassign refused for no free volumes", "assign volume: no free volumes", s3err.ErrStorageFull},
 		{"filer reports the reassign deadline", "assign volume: context deadline exceeded", s3err.ErrTooManyRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

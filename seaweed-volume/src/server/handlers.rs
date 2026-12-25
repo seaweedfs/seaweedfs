@@ -1809,7 +1809,8 @@ async fn read_and_respond(
             return head_from_meta_response(&info, response_headers);
         }
         ReadStrategy::RangeFromSource(info) => {
-            return match range.as_deref() {
+            let total = info.data_size as i64;
+            return match range.as_deref().filter(|r| !ignores_range(r, total)) {
                 Some(range) => {
                     range_from_source_response(
                         &state,
@@ -1820,7 +1821,7 @@ async fn read_and_respond(
                     )
                     .await
                 }
-                // If-Range dropped the range; serve the whole content.
+                // The range is dropped or ignored; serve the whole content.
                 None => stream_response(&state, info, response_headers, track_download),
             };
         }
@@ -2778,7 +2779,7 @@ fn buffered_response(
         return (StatusCode::OK, response_headers).into_response();
     }
 
-    if let Some(range) = range {
+    if let Some(range) = range.filter(|r| !ignores_range(r, data.len() as i64)) {
         return handle_range_request(
             range,
             &data,
@@ -2889,6 +2890,13 @@ fn sum_ranges_size(ranges: &[HttpRange]) -> i64 {
     })
 }
 
+/// Whether the whole content answers this Range, as in Go's ProcessRangeRequest:
+/// it names no range, or ranges with more bytes in total than the content.
+fn ignores_range(range_str: &str, total: i64) -> bool {
+    parse_range_header(range_str, total)
+        .is_ok_and(|ranges| ranges.is_empty() || sum_ranges_size(&ranges) > total)
+}
+
 fn range_content_range(r: HttpRange, total: i64) -> String {
     format!("bytes {}-{}/{}", r.start, r.start + r.length - 1, total)
 }
@@ -2923,7 +2931,8 @@ fn handle_range_request(
 }
 
 /// Range reply over an object of `total` bytes; `read` appends `[start, end)`
-/// of it and is called only for the ranges actually served.
+/// of it and is called only for the ranges actually served. The caller serves
+/// a Range that `ignores_range` itself.
 fn handle_range_request_with(
     range_str: &str,
     total: i64,
@@ -2943,15 +2952,6 @@ fn handle_range_request_with(
             return range_error_response(headers, msg);
         }
     };
-
-    // Go's ProcessRangeRequest returns nil (empty body) for empty or oversized ranges
-    if ranges.is_empty() {
-        return (StatusCode::OK, headers).into_response();
-    }
-
-    if sum_ranges_size(&ranges) > total {
-        return (StatusCode::OK, headers).into_response();
-    }
 
     if ranges.len() == 1 {
         let r = ranges[0];
@@ -3032,14 +3032,6 @@ fn handle_range_request_from_source(
             return range_error_response(headers, msg);
         }
     };
-
-    if ranges.is_empty() {
-        return (StatusCode::OK, headers).into_response();
-    }
-
-    if sum_ranges_size(&ranges) > total {
-        return (StatusCode::OK, headers).into_response();
-    }
 
     let block_crcs = if ranges.iter().any(|r| r.start != 0 || r.length != total) {
         match info.verify_checksum(chunk_size) {
@@ -3339,17 +3331,38 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
             )
         }
         "fit" => img.resize(width, height, image::imageops::FilterType::Lanczos3),
-        "fill" => img.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3),
+        "fill" => fill_image(&img, width, height),
         _ => {
             if width > 0 && height > 0 && width == height && src_w != src_h {
-                img.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3)
+                fill_image(&img, width, height)
             } else {
-                img.resize(width, height, image::imageops::FilterType::Lanczos3)
+                img.resize_exact(
+                    width.min(src_w),
+                    height.min(src_h),
+                    image::imageops::FilterType::Lanczos3,
+                )
             }
         }
     };
 
     encode_image(&resized, ext).unwrap_or_else(|| data.to_vec())
+}
+
+/// Crops the center of `img` to the box's aspect ratio and scales the crop down
+/// to the box, never up, so no step is larger than the source.
+fn fill_image(img: &image::DynamicImage, width: u32, height: u32) -> image::DynamicImage {
+    let (src_w, src_h) = (img.width(), img.height());
+    let (mut crop_w, mut crop_h) = (src_w, src_h);
+    if f64::from(src_w) * f64::from(height) < f64::from(src_h) * f64::from(width) {
+        crop_h = ((f64::from(src_w) * f64::from(height) / f64::from(width)).round() as u32).max(1);
+    } else {
+        crop_w = ((f64::from(src_h) * f64::from(width) / f64::from(height)).round() as u32).max(1);
+    }
+    let cropped = img.crop_imm((src_w - crop_w) / 2, (src_h - crop_h) / 2, crop_w, crop_h);
+    if crop_w <= width && crop_h <= height {
+        return cropped;
+    }
+    cropped.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
 }
 
 fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
@@ -5861,11 +5874,10 @@ async fn try_expand_chunk_manifest(
         if exceeds_expansion_limit(sum as u64) {
             return Some(manifest_too_large());
         }
-    } else if let Some(range) = get_range {
+    } else if let Some(range) = get_range.filter(|r| !ignores_range(r, sum)) {
         let parsed = parse_range_header(range, sum);
         let fetch = match &parsed {
             Err(_) => false,
-            Ok(ranges) if ranges.is_empty() || sum_ranges_size(ranges) > sum => false,
             Ok(ranges) => {
                 let covered = sum_ranges_size(ranges);
                 if covered > 0 && exceeds_expansion_limit(covered as u64) {
@@ -6729,6 +6741,68 @@ pub(crate) mod tests {
                     "width={width:?} height={height:?} mode={mode:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_resize_image_by_both_sides_stays_within_the_source() {
+        let mut src = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(200, 100)
+            .write_to(&mut src, image::ImageFormat::Png)
+            .unwrap();
+        for (width, height, mode, want) in [
+            (150, 150, None, (100, 100)),
+            (150, 150, Some("fill"), (100, 100)),
+            (150, 150, Some("fit"), (150, 75)),
+            (100, 80, None, (100, 80)),
+            (100, 80, Some("fill"), (100, 80)),
+            (100, 80, Some("fit"), (100, 50)),
+            (199, 200, None, (199, 100)),
+            (100000, 99, None, (200, 99)),
+            (100000, 99, Some("fill"), (200, 1)),
+            (100000, 99, Some("fit"), (198, 99)),
+            (99, 100000, None, (99, 100)),
+            (99, 100000, Some("fill"), (1, 100)),
+        ] {
+            let query = ReadQueryParams {
+                width: Some(width),
+                height: Some(height),
+                mode: mode.map(str::to_string),
+                ..Default::default()
+            };
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let img = image::load_from_memory(&resized).unwrap();
+            assert_eq!(
+                (img.width(), img.height()),
+                want,
+                "width={width} height={height} mode={mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resize_image_from_a_narrow_source() {
+        let mut src = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(10000, 10)
+            .write_to(&mut src, image::ImageFormat::Png)
+            .unwrap();
+        for (width, height, mode, want) in [
+            (100, 100, Some("fill"), (10, 10)),
+            (9999, 10000, None, (9999, 10)),
+        ] {
+            let query = ReadQueryParams {
+                width: Some(width),
+                height: Some(height),
+                mode: mode.map(str::to_string),
+                ..Default::default()
+            };
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let img = image::load_from_memory(&resized).unwrap();
+            assert_eq!(
+                (img.width(), img.height()),
+                want,
+                "width={width} height={height} mode={mode:?}"
+            );
         }
     }
 
@@ -11672,7 +11746,7 @@ pub(crate) mod tests {
 
     /// Range is read as Go reads it: a byte its parseRange cannot parse is a
     /// 416, Unicode whitespace around a range is trimmed, an empty value is no
-    /// range, and HEAD ignores it.
+    /// range, nor are ranges with more bytes than the content, and HEAD ignores it.
     #[tokio::test]
     async fn test_get_range_header_is_read_as_go_reads_it() {
         const PLAIN: u64 = 0x6e7a_0501;
@@ -11705,9 +11779,13 @@ pub(crate) mod tests {
                 );
             }
 
-            let (status, _, body) = send_read(&state, Method::GET, path, Some(b"")).await;
-            assert_eq!(status, StatusCode::OK, "{path}");
-            assert_eq!(body, data, "{path}");
+            for range in ["", "bytes=", "bytes=0-,0-", "bytes=0-9,-10"] {
+                let (status, headers, body) =
+                    send_read(&state, Method::GET, path, Some(range.as_bytes())).await;
+                assert_eq!(status, StatusCode::OK, "{path} {range:?}");
+                assert_eq!(body, data, "{path} {range:?}");
+                assert_eq!(headers[header::CONTENT_LENGTH], data.len().to_string());
+            }
         }
     }
 
@@ -11832,6 +11910,10 @@ pub(crate) mod tests {
         let body = String::from_utf8(body).unwrap();
         assert!(body.contains("Content-Range: bytes 0-1/16\r\n\r\n01"));
         assert!(body.contains("Content-Range: bytes 14-15/16\r\n\r\nef"));
+
+        let (status, _, body) = send_read(&state, Method::GET, &path, Some(b"bytes=0-8,-8")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, data);
 
         let (status, headers, _) = send_read(&state, Method::GET, &path, Some(b"bytes=16-")).await;
         assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
@@ -12324,9 +12406,9 @@ pub(crate) mod tests {
         let (status, headers, body) =
             send_read(&state, Method::GET, &path, Some(b"bytes=0-7,0-7")).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.is_empty());
+        assert_eq!(body, b"0123456789");
         assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
-        assert_eq!(taken(&reads), vec![0]);
+        assert_eq!(taken(&reads), vec![1]);
     }
 
     /// A negative suffix makes the whole header invalid, so the read is

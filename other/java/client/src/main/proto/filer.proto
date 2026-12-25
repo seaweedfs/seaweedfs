@@ -590,11 +590,22 @@ message AppendToEntryRequest {
     // Carried into the append's metadata event, as for the other mutations, so
     // that a mount recognizes its own append when the subscription returns it.
     repeated int32 signatures = 8;
+    // An append sent again after its reply was lost, with chunks left empty so
+    // that a filer that does not know these fields stores nothing. Under its
+    // locks the filer adds the chunks of resend_chunks the entry does not list
+    // yet, at top level or in a manifest, while the entry still lists every id
+    // of resend_base_file_ids, the top-level chunks of the entry the first send
+    // went over (with none, only resend_chunks); else it refuses with
+    // FailedPrecondition, storing nothing. A filer that did this sets
+    // resend_checked in the reply.
+    repeated FileChunk resend_chunks = 9;
+    repeated string resend_base_file_ids = 10;
 }
 message AppendToEntryResponse {
     // Set when the filer checked must_exist and expected_inode.
     bool conditions_checked = 1;
     int64 log_ts_ns = 2; // filer log position of the append's event
+    bool resend_checked = 3;
 }
 
 message DeleteEntryRequest {
