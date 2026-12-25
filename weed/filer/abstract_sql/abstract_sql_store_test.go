@@ -153,20 +153,20 @@ func TestBucketHooksSkipInvalidBucketNames(t *testing.T) {
 	}
 }
 
-// A bucket's table is dropped only when it is known to hold entries: not one
-// that lacks their columns, and not while the database cannot tell.
+// A bucket's table is dropped only if it holds entries: not one that lacks
+// their columns, and not while the database cannot tell.
 func TestDeleteTableChecksWhatItDrops(t *testing.T) {
-	noColumn, lost := errors.New("no such column: dirhash"), errors.New("connection lost")
+	lost := errors.New("connection lost")
 	for _, tc := range []struct {
-		name                string
-		bucket, defaultMeta error // what a query for an entry says in either table
-		drops               bool
-		want                error
+		name  string
+		find  error // what a query for an entry says
+		drops bool
+		want  error
 	}{
-		{"own table", nil, nil, true, nil},
-		{"no table", errors.New("no such table: policies"), nil, true, nil},
-		{"table of something else", noColumn, nil, false, nil},
-		{"lost connection", lost, lost, false, lost},
+		{"own table", nil, true, nil},
+		{"no table", errors.New("no such table: policies"), true, nil},
+		{"table of something else", errors.New("no such column: dirhash"), false, nil},
+		{"lost connection", lost, false, lost},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
@@ -174,16 +174,10 @@ func TestDeleteTableChecksWhatItDrops(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			expect := func(table string, err error) {
-				if query := mock.ExpectQuery("SELECT meta FROM " + table); err != nil {
-					query.WillReturnError(err)
-				} else {
-					query.WillReturnRows(sqlmock.NewRows([]string{"meta"}))
-				}
-			}
-			expect("policies", tc.bucket)
-			if tc.bucket != nil && !isMissingTableError(tc.bucket) {
-				expect(DEFAULT_TABLE, tc.defaultMeta)
+			if query := mock.ExpectQuery("SELECT meta FROM policies"); tc.find != nil {
+				query.WillReturnError(tc.find)
+			} else {
+				query.WillReturnRows(sqlmock.NewRows([]string{"meta"}))
 			}
 			if tc.drops {
 				mock.ExpectExec("DROP").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -196,6 +190,24 @@ func TestDeleteTableChecksWhatItDrops(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+// Without DDL the tables are made by hand, and one of something else is told
+// from them all the same.
+func TestCreateTableWithoutDDLRefusesAForeignTable(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectQuery("SELECT meta FROM policies").WillReturnError(errors.New("no such column: meta"))
+	store := &AbstractSqlStore{SqlGenerator: &recordingDDLGen{}, DB: db, SupportBucketTable: true, SkipDDL: true}
+	if err := store.CreateTable(context.Background(), "policies"); !errors.Is(err, errForeignTable) {
+		t.Errorf("CreateTable = %v, want %v", err, errForeignTable)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
 	}
 }
 

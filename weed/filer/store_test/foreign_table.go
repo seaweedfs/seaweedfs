@@ -36,6 +36,11 @@ func TestForeignTable(t *testing.T, store filer.FilerStore, db *sql.DB) {
 
 	require.Error(t, store.InsertEntry(ctx, bucket("policies")), "a bucket that cannot hold an object")
 	store.(filer.BucketAware).OnBucketCreation("policies")
+	_, err = store.ListDirectoryEntries(ctx, "/buckets/policies", "", true, 10, func(*filer.Entry) (bool, error) {
+		t.Error("a row of the other application was listed")
+		return true, nil
+	})
+	require.NoError(t, err, "a bucket from before the upgrade can be deleted")
 	remove("policies")
 	rows, err := count("policies")
 	require.NoError(t, err, "the other application's table")

@@ -338,17 +338,17 @@ func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.Full
 
 func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
 
-	// Refuse a bucket that could not hold an object. A transaction may hold
-	// the only connection; there the first object finds out.
-	if dir, name := entry.FullPath.DirAndName(); dir == bucketsRoot && entry.IsDirectory() && isValidBucket(name) && ctx.Value("tx") == nil {
-		if err := store.checkTable(ctx, name); err != nil {
-			return fmt.Errorf("insert %s: %w", entry.FullPath, err)
-		}
-	}
-
 	// define the work to be done
 	var doInsert func() error
 	doInsert = func() error {
+		// Refuse a bucket that could not hold an object. A transaction may hold
+		// the only connection; there the first object finds out.
+		if dir, name := entry.FullPath.DirAndName(); dir == bucketsRoot && entry.IsDirectory() && isValidBucket(name) && ctx.Value("tx") == nil {
+			if err := store.checkTable(ctx, name); err != nil {
+				return fmt.Errorf("insert %s: %w", entry.FullPath, err)
+			}
+		}
+
 		db, bucket, shortPath, err := store.getTxOrDB(ctx, entry.FullPath, false)
 		if err != nil {
 			return fmt.Errorf("findDB %s : %w", entry.FullPath, err)
@@ -551,6 +551,9 @@ func LikePattern(prefix string) string {
 func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 
 	db, bucket, shortPath, err := store.getTxOrDB(ctx, dirPath, true)
+	if errors.Is(err, errForeignTable) {
+		return lastFileName, nil // it never held anything of the bucket
+	}
 	if err != nil {
 		return lastFileName, fmt.Errorf("findDB %s : %v", dirPath, err)
 	}
@@ -659,15 +662,17 @@ func isValidBucket(bucket string) bool {
 }
 
 func (store *AbstractSqlStore) CreateTable(ctx context.Context, bucket string) error {
-	if !store.SupportBucketTable || store.SkipDDL {
+	if !store.SupportBucketTable {
 		return nil
 	}
-	sql := store.SqlGenerator.GetSqlCreateTable(bucket)
-	if sql == "" {
-		return nil
-	}
-	if _, err := store.DB.ExecContext(ctx, sql); err != nil {
-		return err
+	if !store.SkipDDL {
+		sql := store.SqlGenerator.GetSqlCreateTable(bucket)
+		if sql == "" {
+			return nil
+		}
+		if _, err := store.DB.ExecContext(ctx, sql); err != nil {
+			return err
+		}
 	}
 	return store.checkTable(ctx, bucket)
 }
@@ -689,28 +694,24 @@ var errForeignTable = errors.New("the database has a table of this name that is 
 
 // checkTable returns errForeignTable if the table with a bucket's name holds
 // something else, such as the "users" and "policies" of the postgres
-// credential store. It is told by a query for an entry, which such a table
-// has no columns for: that fails there and still works on the default table.
+// credential store: it lacks the columns of an entry.
 func (store *AbstractSqlStore) checkTable(ctx context.Context, bucket string) error {
 	if !store.SupportBucketTable || bucket == DEFAULT_TABLE {
 		return nil
 	}
-	find := func(tableName string) error {
-		sqlText, args := store.GetSqlFind(tableName, RowKey{})
-		rows, err := store.DB.QueryContext(ctx, sqlText, args...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
+	sqlText, args := store.GetSqlFind(bucket, RowKey{})
+	rows, err := store.DB.QueryContext(ctx, sqlText, args...)
+	if err == nil {
 		rows.Next()
-		return rows.Err()
+		err = rows.Err()
+		rows.Close()
 	}
-	err := find(bucket)
-	if err == nil || isMissingTableError(err) {
+	switch {
+	case err == nil || isMissingTableError(err):
 		return nil
-	}
-	if find(DEFAULT_TABLE) != nil {
+	case isMissingColumnError(err):
+		return fmt.Errorf("table %q: %w", bucket, errForeignTable)
+	default:
 		return err
 	}
-	return fmt.Errorf("table %q: %w", bucket, errForeignTable)
 }
