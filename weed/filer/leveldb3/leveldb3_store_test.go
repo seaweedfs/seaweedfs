@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -250,6 +251,49 @@ func TestBucketEventsStayInsideStoreDir(t *testing.T) {
 	ctx := context.Background()
 	if err := store.InsertEntry(ctx, &filer.Entry{FullPath: "/a/b"}); err != nil {
 		t.Fatalf("default db unusable after bucket events: %v", err)
+	}
+}
+
+// A folder under /buckets with the name of the default database is a folder
+// like any other, not a second path to the root.
+func TestFolderNamedLikeTheDefaultDatabase(t *testing.T) {
+	store := &LevelDB3Store{}
+	if err := store.initialize(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	ctx := context.Background()
+	folder := util.FullPath("/buckets/" + DEFAULT)
+	list := func(dir util.FullPath) (names []string) {
+		t.Helper()
+		if _, err := store.ListDirectoryEntries(ctx, dir, "", false, 100, func(entry *filer.Entry) (bool, error) {
+			names = append(names, entry.Name())
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return names
+	}
+
+	for path, size := range map[util.FullPath]uint64{"/etc": 1, "/buckets": 0, folder: 0, folder.Child("etc"): 99} {
+		if err := store.InsertEntry(ctx, &filer.Entry{FullPath: path, Attr: filer.Attr{FileSize: size}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entry, err := store.FindEntry(ctx, "/etc"); err != nil || entry.FileSize != 1 {
+		t.Errorf("/etc after a write to %s: %+v, %v", folder.Child("etc"), entry, err)
+	}
+	if names := list(folder); !slices.Equal(names, []string{"etc"}) {
+		t.Errorf("%s holds %v", folder, names)
+	}
+	if err := store.DeleteFolderChildren(ctx, folder); err != nil {
+		t.Fatal(err)
+	}
+	if names := list(folder); len(names) != 0 {
+		t.Errorf("%s holds %v after it was emptied", folder, names)
+	}
+	if names := list("/"); !slices.Equal(names, []string{"buckets", "etc"}) {
+		t.Errorf("the root holds %v after %s was emptied", names, folder)
 	}
 }
 
