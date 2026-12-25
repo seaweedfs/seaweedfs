@@ -58,8 +58,12 @@ type catchUpTask struct {
 // StartReplicaCatchUp is to be called before the server takes any write.
 func (vs *VolumeServer) StartReplicaCatchUp() {
 	ctx, cancel := context.WithCancel(context.Background())
+	vs.stopCatchUp = cancel
 	go func() {
-		<-vs.stopChan
+		select {
+		case <-vs.stopChan:
+		case <-ctx.Done():
+		}
 		cancel()
 	}()
 	c, tasks := newReplicaCatchUp(vs)
