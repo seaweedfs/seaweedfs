@@ -12405,10 +12405,11 @@ pub(crate) mod tests {
         let id = 0x6e7a_0c05u64;
         let fid = format!("1,{id:x}{TEST_COOKIE:08x}");
         let token = gen_jwt(&key, 60, &fid).unwrap();
-        let query =
-            "%6Awt=expired&tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&%74ype=client&type=old";
+        let query = format!(
+            "%6Awt={token}&tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&%74ype=client&type=old"
+        );
         let expected_query =
-            "%6Awt=expired&tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&type=replicate";
+            format!("%6Awt={token}&tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&type=replicate");
         // A write forward carries a fresh JWT, so it drops the query token.
         let expected_write_query = "tag=a%2Fb+%2B&tag=x%20y&bare&ts=1700000000&type=replicate";
         let payload = b"authenticated replica bytes";
@@ -12456,7 +12457,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             *queries.lock().unwrap(),
-            [expected_write_query, expected_query]
+            [expected_write_query, expected_query.as_str()]
         );
         peer_server.abort();
     }
