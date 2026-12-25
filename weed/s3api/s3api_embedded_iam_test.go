@@ -3149,17 +3149,23 @@ func TestEmbeddedIamCreatePolicyVersionAcceptsCreatePolicyDocuments(t *testing.T
 	}
 }
 
-func TestEmbeddedIamPolicyWritesRejectAnInvalidEffect(t *testing.T) {
-	api := NewEmbeddedIamApiForTest()
-	ctx := context.Background()
+func TestEmbeddedIamPolicyWritesRejectDocumentsThePolicyEngineRefuses(t *testing.T) {
 	valid := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`
-	invalid := `{"Version":"2012-10-17","Statement":[{"Effect":"allow","Action":"s3:*","Resource":"*"}]}`
-	_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicy"}, "PolicyName": {"p"}, "PolicyDocument": {invalid}}, false, "")
-	require.NotNil(t, iamErr)
-	assert.Equal(t, iam.ErrCodeMalformedPolicyDocumentException, iamErr.Code)
-	_, iamErr = api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicy"}, "PolicyName": {"p"}, "PolicyDocument": {valid}}, false, "")
-	require.Nil(t, iamErr)
-	_, iamErr = api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicyVersion"}, "PolicyArn": {"arn:aws:iam:::policy/p"}, "PolicyDocument": {invalid}, "SetAsDefault": {"true"}}, false, "")
-	require.NotNil(t, iamErr)
-	assert.Equal(t, iam.ErrCodeMalformedPolicyDocumentException, iamErr.Code)
+	for name, invalid := range map[string]string{
+		"lowercase effect": `{"Version":"2012-10-17","Statement":[{"Effect":"allow","Action":"s3:*","Resource":"*"}]}`,
+		"no version":       `{"Statement":[{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := NewEmbeddedIamApiForTest()
+			ctx := context.Background()
+			_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicy"}, "PolicyName": {"p"}, "PolicyDocument": {invalid}}, false, "")
+			require.NotNil(t, iamErr)
+			assert.Equal(t, iam.ErrCodeMalformedPolicyDocumentException, iamErr.Code)
+			_, iamErr = api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicy"}, "PolicyName": {"p"}, "PolicyDocument": {valid}}, false, "")
+			require.Nil(t, iamErr)
+			_, iamErr = api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicyVersion"}, "PolicyArn": {"arn:aws:iam:::policy/p"}, "PolicyDocument": {invalid}, "SetAsDefault": {"true"}}, false, "")
+			require.NotNil(t, iamErr)
+			assert.Equal(t, iam.ErrCodeMalformedPolicyDocumentException, iamErr.Code)
+		})
+	}
 }

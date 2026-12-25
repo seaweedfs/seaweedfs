@@ -374,10 +374,8 @@ func GetPolicyDocument(policy *string) (policy_engine.PolicyDocument, error) {
 	if err := json.Unmarshal([]byte(*policy), &policyDocument); err != nil {
 		return policy_engine.PolicyDocument{}, err
 	}
-	for _, statement := range policyDocument.Statement {
-		if statement.Effect != policy_engine.PolicyEffectAllow && statement.Effect != policy_engine.PolicyEffectDeny {
-			return policy_engine.PolicyDocument{}, fmt.Errorf("not a valid effect: '%s'", statement.Effect)
-		}
+	if err := policy_engine.ValidatePolicy(&policyDocument); err != nil {
+		return policy_engine.PolicyDocument{}, err
 	}
 	return policyDocument, nil
 }

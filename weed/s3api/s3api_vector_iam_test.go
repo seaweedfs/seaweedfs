@@ -40,7 +40,7 @@ func TestVectorIAMPolicies(t *testing.T) {
 func TestEmbeddedIAMAcceptsVectorPoliciesWithoutFlattening(t *testing.T) {
 	api := &EmbeddedIamApi{}
 	for _, effect := range []string{"Allow", "Deny"} {
-		raw := fmt.Sprintf(`{"Statement":[{"Effect":%q,"Action":"s3vectors:*","Resource":"arn:aws:s3vectors:us-east-1:000000000000:bucket/embeddings/*"}]}`, effect)
+		raw := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":%q,"Action":"s3vectors:*","Resource":"arn:aws:s3vectors:us-east-1:000000000000:bucket/embeddings/*"}]}`, effect)
 		policy, err := api.GetPolicyDocument(&raw)
 		require.NoError(t, err)
 		actions, err := api.getActions(&policy)
