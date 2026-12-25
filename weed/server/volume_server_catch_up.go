@@ -1,0 +1,232 @@
+package weed_server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// catchUpRecent is how long before the server stopped a write may have been made
+// and still not be on disk. The kernel takes far less.
+const catchUpRecent = 10 * time.Minute
+
+// replicaCatchUp runs once after a start. A write is acknowledged when every
+// replica has it in memory, so a server that died comes back without the last
+// ones, and the other replicas have them.
+type replicaCatchUp struct {
+	vs            *VolumeServer
+	newest        uint64 // when the newest record here was appended
+	retryInterval time.Duration
+
+	mu        sync.Mutex // guards what follows
+	throttler *util.WriteThrottler
+	pulled    int
+}
+
+type catchUpTask struct {
+	vid        needle.VolumeId
+	lastAppend uint64
+	compared   map[pb.ServerAddress]bool
+	catchUp    *storage.CatchUp
+	err        error
+}
+
+// StartReplicaCatchUp is to be called before the server takes any write.
+func (vs *VolumeServer) StartReplicaCatchUp() {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-vs.stopChan
+		cancel()
+	}()
+	c, tasks := newReplicaCatchUp(vs)
+	go c.run(ctx, tasks)
+}
+
+func newReplicaCatchUp(vs *VolumeServer) (c *replicaCatchUp, tasks []*catchUpTask) {
+	lastAppends, newest := vs.store.ReplicasToCatchUp(uint64(time.Now().UnixNano()))
+	for vid, last := range lastAppends {
+		tasks = append(tasks, &catchUpTask{vid: vid, lastAppend: min(last, newest), compared: make(map[pb.ServerAddress]bool)})
+	}
+	return &replicaCatchUp{vs: vs, newest: newest, retryInterval: time.Minute, throttler: util.NewWriteThrottler(vs.maintenanceBytePerSecond)}, tasks
+}
+
+// run tries until every volume was compared with its other replicas: one that
+// is down for long may be the only one with a write.
+func (c *replicaCatchUp) run(ctx context.Context, tasks []*catchUpTask) {
+	start, total, interval, wait := time.Now(), len(tasks), c.retryInterval, time.Duration(0)
+	for len(tasks) > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		if !c.vs.confirmedLeaderOnce.Load() {
+			// The master knows the other replicas once it knows this server.
+			start, wait = time.Now(), time.Second
+			continue
+		}
+		before := len(tasks)
+		tasks = c.tryAll(ctx, tasks)
+		if len(tasks) < before {
+			glog.V(0).Infof("replica catch-up: compared %d of %d volumes after %v, read %d bytes",
+				total-len(tasks), total, time.Since(start).Round(time.Millisecond), c.pulled)
+		}
+		if len(tasks) > 0 && interval == c.retryInterval && time.Since(start) > 60*c.retryInterval {
+			interval *= 10
+			glog.Warningf("replica catch-up: trying the %d volumes left only every %v from now on: %v", len(tasks), interval, tasks[:min(len(tasks), 10)])
+		}
+		wait = interval
+	}
+}
+
+func (t *catchUpTask) String() string { return fmt.Sprintf("%d (%v)", t.vid, t.err) }
+
+// tryAll returns the tasks to try again.
+func (c *replicaCatchUp) tryAll(ctx context.Context, tasks []*catchUpTask) []*catchUpTask {
+	vids := make([]string, len(tasks))
+	for i, t := range tasks {
+		vids[i] = t.vid.String()
+	}
+	found, err := operation.LookupVolumeIdsWithContext(ctx, c.vs.GetMaster, c.vs.grpcDialOption, vids, false)
+	if err != nil {
+		glog.Warningf("replica catch-up: look up %d volumes: %v", len(tasks), err)
+		return tasks
+	}
+	var g errgroup.Group
+	g.SetLimit(4)
+	for i, t := range tasks {
+		g.Go(func() error {
+			t.err = c.compare(ctx, t, found[vids[i]])
+			return nil
+		})
+	}
+	g.Wait()
+	return slices.DeleteFunc(tasks, func(t *catchUpTask) bool { return t.err == nil })
+}
+
+// compare returns no error when there is nothing left to do for the volume.
+func (c *replicaCatchUp) compare(ctx context.Context, t *catchUpTask, replicas *operation.LookupResult) (err error) {
+	v := c.vs.store.GetVolume(t.vid)
+	if v == nil {
+		return nil // deleted, or moved away
+	}
+	if replicas != nil {
+		for _, location := range replicas.Locations {
+			peer := location.ServerAddress()
+			if location.Url == util.JoinHostPort(c.vs.store.Ip, c.vs.store.Port) || t.compared[peer] {
+				continue
+			}
+			if peerErr := c.catchUpWith(ctx, t, v, peer); peerErr != nil {
+				err = errors.Join(err, fmt.Errorf("%s: %w", peer, peerErr))
+			} else {
+				t.compared[peer] = true
+			}
+		}
+	}
+	if err == nil && len(t.compared) < v.ReplicaPlacement.GetCopyCount()-1 {
+		err = errors.New("another replica is not up")
+	}
+	return err
+}
+
+func (c *replicaCatchUp) catchUpWith(ctx context.Context, t *catchUpTask, v *storage.Volume, peer pb.ServerAddress) error {
+	var status *volume_server_pb.ReadVolumeFileStatusResponse
+	err := operation.WithVolumeServerClient(false, peer, c.vs.grpcDialOption, func(client volume_server_pb.VolumeServerClient) (err error) {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		status, err = client.ReadVolumeFileStatus(ctx, &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: uint32(t.vid)})
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	// Older writes are on disk, so an idle volume has lost none.
+	recent := c.newest - min(c.newest, uint64(catchUpRecent))
+	if t.lastAppend < recent && status.DatFileTimestampSeconds < recent/uint64(time.Second) {
+		return nil
+	}
+	if err := c.vs.CheckMaintenanceMode(); err != nil {
+		return err
+	}
+	if v.IsReadOnly() {
+		if !errors.Is(t.err, storage.ErrorReadOnly) { // log it once
+			glog.Warningf("volume %d is read only, so it stays without what it may have lost and %s has", t.vid, peer)
+		}
+		return storage.ErrorReadOnly
+	}
+	if t.catchUp == nil || t.catchUp.Volume != v {
+		t.catchUp = &storage.CatchUp{Volume: v}
+	}
+	u := t.catchUp
+	if err := u.Begin(); err != nil {
+		return err
+	}
+
+	// A delete of a needle that is not back yet leaves no trace here, but it is
+	// in what the other replica has appended since. So read on from there until
+	// nothing was missing.
+	since := t.lastAppend - min(t.lastAppend, uint64(storage.CatchUpOverlap))
+	for before := -1; before != u.Written+u.Deleted && err == nil; {
+		before = u.Written + u.Deleted
+		err = c.pull(ctx, u, peer, since)
+		since = u.Last
+	}
+	if u.Written+u.Deleted > 0 {
+		glog.V(0).Infof("volume %d: this replica had lost %d writes and %d deletes, took them from %s", t.vid, u.Written, u.Deleted, peer)
+		v.SyncToDisk() // the next start looks no further back than the newest record here
+	}
+	if left := slices.Sorted(maps.Keys(u.Left)); err == nil && len(left) > 0 {
+		glog.Warningf("volume %d: left %d needles of %s alone, they differ here or may have been deleted and vacuumed here: %v",
+			t.vid, len(left), peer, left[:min(len(left), 10)])
+	}
+	return err
+}
+
+// pull applies what the other replica has appended after since.
+func (c *replicaCatchUp) pull(ctx context.Context, u *storage.CatchUp, peer pb.ServerAddress, since uint64) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	maxSize := max(c.vs.fileSizeLimitBytes, 256*1024*1024) + 1024*1024
+	return operation.WithVolumeServerClient(true, peer, c.vs.grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+		stream, err := client.VolumeIncrementalCopy(ctx, &volume_server_pb.VolumeIncrementalCopyRequest{VolumeId: uint32(u.Volume.Id), SinceNs: since})
+		var dat []byte
+		var failed, damaged error
+		for err == nil {
+			var resp *volume_server_pb.VolumeIncrementalCopyResponse
+			if resp, err = stream.Recv(); err != nil || damaged != nil {
+				continue // to the end, where the cause of the damage may be
+			}
+			c.mu.Lock()
+			c.pulled += len(resp.FileContent)
+			c.throttler.MaybeSlowdown(int64(len(resp.FileContent)))
+			c.mu.Unlock()
+			dat, damaged = storage.ForEachRecord(append(dat, resp.FileContent...), maxSize, func(n *needle.Needle) {
+				if err := u.Apply(n); err != nil && failed == nil {
+					failed = fmt.Errorf("needle %s: %w", n.Id, err)
+				}
+			})
+		}
+		if err == io.EOF {
+			err = nil
+			if damaged != nil {
+				glog.Warningf("volume %d on %s is damaged, not reading on: %v", u.Volume.Id, peer, damaged)
+			}
+		}
+		return errors.Join(failed, err)
+	})
+}
