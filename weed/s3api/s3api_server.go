@@ -1052,7 +1052,9 @@ func continueEmptyUpload(next http.Handler) http.Handler {
 	})
 }
 
-func (s3a *S3ApiServer) registerRouter(router *mux.Router) {
+// registerRouter also returns the routers it mounts behind a matcher function,
+// which router.Walk does not see.
+func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Router) {
 	// before anything that may answer the request
 	router.Use(continueEmptyUpload)
 	router.Use(util_http.EscapeSemicolonsInQuery)
@@ -1066,7 +1068,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) {
 	// S3 Tables API endpoint
 	// POST / with X-Amz-Target: S3Tables.<OperationName>
 	// plus REST-style endpoints for AWS CLI
-	s3a.registerS3TablesRoutes(apiRouter)
+	mounted = append(mounted, s3a.registerS3TablesRoutes(apiRouter))
 
 	// Health probes
 	apiRouter.Methods(http.MethodGet, http.MethodHead).Path("/status").HandlerFunc(s3a.StatusHandler)
@@ -1138,17 +1140,19 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) {
 		// - requesting bucket with query must precede raw methods with buckets
 		// - requesting bucket must be processed in the end
 
-		// ListMultipartUploads
-		bucket.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.ListMultipartUploadsHandler, ACTION_READ)), "GET")).Queries("uploads", "")
-
 		// The routes of an object have a router of their own, so the path is matched
 		// once for all of them. A subrouter would match it again in every route,
 		// including those of other methods.
-		object := mux.NewRouter()
-		bucket.Path(objectPath).MatcherFunc(object.Match)
+		objectRouter := func() *mux.Router {
+			object := mux.NewRouter()
+			bucket.Path(objectPath).MatcherFunc(object.Match)
+			mounted = append(mounted, object)
+			return object
+		}
 
 		// objects with query
 
+		object := objectRouter()
 		// CopyObjectPart
 		object.Methods(http.MethodPut).HeadersRegexp("X-Amz-Copy-Source", `(?i).*?(\/|%2F).*?`).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitObjectData(s3a.CopyObjectPartHandler, ACTION_WRITE, memoryPressureWrite)), "PUT")).Queries("partNumber", "{partNumber:[0-9]+}", "uploadId", "{uploadId:.*}")
 		// PutObjectPart
@@ -1166,6 +1170,12 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) {
 		object.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitObjectData(s3a.GetPartHandler, ACTION_READ, memoryPressureRead)), "GET")).Queries("part", "", "uploadId", "{uploadId:.*}")
 		// ListObjectParts
 		object.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.ListObjectPartsHandler, ACTION_READ)), "GET")).Queries("uploadId", "{uploadId:.*}")
+		// ListMultipartUploads
+		bucket.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.ListMultipartUploadsHandler, ACTION_READ)), "GET")).Queries("uploads", "")
+
+		// The other object routes follow ListMultipartUploads, so they need a second
+		// router.
+		object = objectRouter()
 
 		// GetObjectAttributes
 		object.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetObjectAttributesHandler, ACTION_READ)), "GET")).Queries("attributes", "")
@@ -1464,6 +1474,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) {
 	// NotFound
 	apiRouter.NotFoundHandler = http.HandlerFunc(s3err.NotFoundHandler)
 
+	return mounted
 }
 
 // loadIAMManagerFromConfig loads the advanced IAM manager from configuration file

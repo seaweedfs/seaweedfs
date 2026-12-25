@@ -88,8 +88,9 @@ func (st *S3TablesApiServer) WithFilerClient(streamingMode bool, fn func(filer_p
 	return st.s3a.WithFilerClient(streamingMode, fn)
 }
 
-// registerS3TablesRoutes registers S3 Tables API routes
-func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) {
+// registerS3TablesRoutes registers S3 Tables API routes and returns the router
+// they are in.
+func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) *mux.Router {
 	// Create S3 Tables handler
 	s3TablesApi := NewS3TablesApiServer(s3a)
 	s3TablesApi.SetEncryptionChecker(GetSSES3KeyManager().IsConfigured)
@@ -211,6 +212,7 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) {
 		HandlerFunc(track(handleUnroutedS3TablesRequest, "S3Tables-Unrouted"))
 
 	glog.V(1).Infof("S3 Tables API enabled")
+	return tables
 }
 
 const s3TablesErrUnknownOperation = "UnknownOperationException"
