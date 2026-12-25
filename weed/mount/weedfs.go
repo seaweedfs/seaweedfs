@@ -426,7 +426,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	if option.FilerTokenSource != nil {
 		wfs.chunkProofs = newChunkProofs(chunkProofLimit)
 	}
-	wfs.dirTimes = newDirTimes(wfs.saveDirTimes, dirTimesDelay)
+	wfs.dirTimes = newDirTimes(wfs.saveDirTimesHeld, dirTimesDelay)
 
 	// With writeback caching, this mount is the single writer. Increase kernel
 	// FUSE cache TTLs so the kernel doesn't re-issue Lookup/GetAttr for every

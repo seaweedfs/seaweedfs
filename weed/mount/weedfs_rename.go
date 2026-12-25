@@ -31,6 +31,27 @@ import (
 // were read): the rename ran, and may have replaced the target.
 var errRenameNotChecked = errors.New("the filer did not check that the rename target is free")
 
+// maxHeldRenameBytes bounds the responses of a directory's rename that wait for
+// its end, as sent. Past it, those of a very large one are applied as they come.
+var maxHeldRenameBytes = 32 << 20
+
+// renameAttempts bounds how often a rename is sent while the filer's store
+// refuses its commit for a concurrent write, renameConflictWait apart, then
+// twice that, and so on.
+const (
+	renameAttempts     = 5
+	renameConflictWait = 20 * time.Millisecond
+)
+
+// renameConflicted reports whether the filer's store refused the rename for a
+// concurrent write to an entry it moves, such as the times of a directory that
+// another mount saves up to a second after its last change there. Nothing has
+// moved then. Filers run such a rename again themselves, older ones only a
+// file's.
+func renameConflicted(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "commit error: "+filer.ErrTransactionConflict.Error())
+}
+
 // doRename tries the streaming mux first, falling back to unary on transport
 // errors, and applies the filer's responses here. source is the entry being
 // renamed as the mount knew it when the rename was sent (see renameSource),
@@ -41,15 +62,56 @@ var errRenameNotChecked = errors.New("the filer did not check that the rename ta
 // A RENAME_NOREPLACE answered without fail_if_target_exists_checked still has
 // its responses applied (the rename ran, and this mount's own changes do not
 // come back through the subscription), then fails with errRenameNotChecked.
+//
+// Those of a directory are applied once the rename has ended. Older filers send
+// them before they commit the move: with the directory under its new name here
+// already, a lookup below it would list what the filer does not have there yet,
+// and a refused commit would leave it there.
 func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) error {
 	var answerLost atomic.Bool
 	unchecked := false
-	err := wfs.sendRename(ctx, request, oldPath, newPath, &answerLost, func(resp *filer_pb.StreamRenameEntryResponse) error {
-		if request.FailIfTargetExists && !resp.GetFailIfTargetExistsChecked() {
-			unchecked = true
+	var held []*filer_pb.StreamRenameEntryResponse
+	heldBytes, holdBytes := 0, 0
+	if source.GetIsDirectory() {
+		holdBytes = maxHeldRenameBytes
+		defer wfs.metaCache.HoldEventsOfRename(newPath)()
+	}
+	apply := func() (err error) {
+		for _, resp := range held {
+			if err == nil {
+				err = wfs.handleRenameResponse(ctx, resp, newPath, newPathLock)
+			}
 		}
-		return wfs.handleRenameResponse(ctx, resp, newPath, newPathLock)
-	})
+		held = nil
+		return err
+	}
+	var err error
+	for n := 1; ; n++ {
+		err = wfs.sendRename(ctx, request, oldPath, newPath, &answerLost, func(resp *filer_pb.StreamRenameEntryResponse) error {
+			if request.FailIfTargetExists && !resp.GetFailIfTargetExistsChecked() {
+				unchecked = true
+			}
+			held = append(held, resp)
+			if heldBytes += proto.Size(resp); heldBytes <= holdBytes {
+				return nil
+			}
+			return apply()
+		})
+		if !renameConflicted(err) {
+			break
+		}
+		held, heldBytes = nil, 0
+		if n == renameAttempts {
+			break
+		}
+		glog.V(0).Infof("Rename %s => %s: sending it again (%d of %d) after a concurrent write: %v", oldPath, newPath, n+1, renameAttempts, err)
+		time.Sleep(time.Duration(n) * renameConflictWait)
+	}
+	// Also those of a rename that failed on the way: a store without
+	// transactions keeps what it has moved.
+	if applyErr := apply(); err == nil {
+		err = applyErr
+	}
 	if err != nil && answerLost.Load() && wfs.renameLandedEarlier(ctx, request, oldPath, newPath, source, sourceInode, newPathLock) {
 		return nil
 	}

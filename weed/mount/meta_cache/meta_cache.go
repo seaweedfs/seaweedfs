@@ -85,6 +85,11 @@ type MetaCache struct {
 	// instead of a record per child.
 	dirVersionFloors map[util.FullPath]int64
 
+	// renameHolds are the directory renames this mount has in flight. See
+	// HoldEventsOfRename.
+	renameHoldsMu sync.Mutex
+	renameHolds   []*renameHold
+
 	// newDirs are the directories this mount is making, each with whether the
 	// event of an entry in it came meanwhile.
 	newDirs map[util.FullPath]bool
@@ -168,6 +173,7 @@ const (
 	metadataPurgeDir
 	metadataDiscardBuilds
 	metadataSectionRefresh
+	metadataReleaseRename
 	metadataShutdown
 )
 
@@ -180,6 +186,7 @@ type metadataApplyRequest struct {
 	snapshotTsNs int64
 	sections     *sectionList    // the completed build's section table
 	refresh      *sectionRefresh // one section re-listing to reconcile
+	rename       *renameHold     // the ended rename whose held events are applied
 	resetFn      func()
 	done         chan error
 }
@@ -1740,6 +1747,9 @@ func (mc *MetaCache) drainApplyCh() {
 func (mc *MetaCache) handleApplyRequest(req metadataApplyRequest) error {
 	switch req.kind {
 	case metadataApplyEvent:
+		if mc.holdForRename(req) {
+			return nil
+		}
 		return mc.applyMetadataResponseNow(req.ctx, req.resp, req.options)
 	case metadataBeginBuild:
 		return mc.beginDirectoryBuildNow(req.buildPath)
@@ -1759,6 +1769,9 @@ func (mc *MetaCache) handleApplyRequest(req metadataApplyRequest) error {
 		return nil
 	case metadataSectionRefresh:
 		return mc.applySectionRefreshNow(req.ctx, req.buildPath, req.refresh)
+	case metadataReleaseRename:
+		mc.releaseRenameNow(req.rename)
+		return nil
 	case metadataShutdown:
 		return nil
 	default:

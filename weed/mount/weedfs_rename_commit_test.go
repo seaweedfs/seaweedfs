@@ -1,0 +1,280 @@
+package mount
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// newRenameCommitWFS returns a mount with the file model.bin, open, in the
+// directory /checkpoints/run, both on the filer.
+func newRenameCommitWFS(t *testing.T) (wfs *WFS, fake *renameRaceFiler, dirInode, runInode uint64, fh *FileHandle) {
+	t.Helper()
+	wfs, fake, dirInode, _ = newRenameRaceWFS(t)
+	wfs.metaCache = meta_cache.NewMetaCache(filepath.Join(t.TempDir(), "meta"), wfs.option.UidGidMapper, "/", false,
+		wfs.inodeToPath.MarkChildrenCached, wfs.inodeToPath.IsChildrenCached, wfs.onEntryInvalidation, nil)
+	t.Cleanup(wfs.metaCache.Shutdown)
+	runInode = addRenameRaceDir(wfs, fake, "/checkpoints/run")
+	out := createDeferredFile(t, wfs, runInode, "model.bin")
+	if st := flushHandle(wfs, out); st != fuse.OK {
+		t.Fatalf("Flush = %v, want OK", st)
+	}
+	return wfs, fake, dirInode, runInode, wfs.GetHandle(FileHandleId(out.Fh))
+}
+
+func checkDirectoryAt(t *testing.T, wfs *WFS, inode uint64, want util.FullPath) {
+	t.Helper()
+	if path, _ := wfs.inodeToPath.GetPath(inode); path != want {
+		t.Errorf("the mount has the directory at %q, want %q", path, want)
+	}
+}
+
+func refusedCommit() error {
+	return fmt.Errorf("/checkpoints/run move commit error: %v", fmt.Errorf("%w: write conflict", filer.ErrTransactionConflict))
+}
+
+// An older filer sends the responses of a directory's rename before it commits
+// the move. Until the rename has ended, the mount finds the directory, and what
+// a program working in it asks for, where the filer has them: a listing below
+// the new name would be of what is not there yet, and count as complete.
+func TestRenamedDirectoryKeepsItsNameUntilTheFilerIsDone(t *testing.T) {
+	wfs, fake, dirInode, runInode, fh := newRenameCommitWFS(t)
+	fake.beforeCommit = func() error {
+		for end := time.Now().Add(200 * time.Millisecond); time.Now().Before(end) && !t.Failed(); time.Sleep(5 * time.Millisecond) {
+			checkDirectoryAt(t, wfs, runInode, "/checkpoints/run")
+		}
+		if st := wfs.Lookup(nil, &fuse.InHeader{NodeId: runInode}, "model.bin", &fuse.EntryOut{}); st != fuse.OK {
+			t.Errorf("a lookup in the directory before the commit: %v", st)
+		}
+		return nil
+	}
+
+	if st := renameFile(wfs, dirInode, dirInode, "run", "run.done"); st != fuse.OK {
+		t.Fatalf("Rename = %v, want OK", st)
+	}
+	checkDirectoryAt(t, wfs, runInode, "/checkpoints/run.done")
+	if path := fh.FullPath(); path != "/checkpoints/run.done/model.bin" {
+		t.Errorf("the open file publishes at %q", path)
+	}
+	checkMovedWithDirectory(t, fake, 0)
+}
+
+// Another client can change the directory as soon as the filer has moved it, and
+// the events of that can be here before the rename has ended. Applied before the
+// mount has the directory at its new name, they would find neither the kernel's
+// listing of it nor its open files.
+func TestChangesInARenamedDirectoryReachItHere(t *testing.T) {
+	const to = "/checkpoints/run.done"
+	wfs, fake, dirInode, runInode, fh := newRenameCommitWFS(t)
+	var mu sync.Mutex
+	var dropped []uint64
+	oldEntry, oldInode := kernelEntryNotify, kernelInodeNotify
+	kernelEntryNotify = func(*fuse.Server, uint64, string) fuse.Status { return fuse.OK }
+	kernelInodeNotify = func(_ *fuse.Server, inode uint64, _, _ int64) fuse.Status {
+		mu.Lock()
+		defer mu.Unlock()
+		dropped = append(dropped, inode)
+		return fuse.OK
+	}
+	t.Cleanup(func() { kernelEntryNotify, kernelInodeNotify = oldEntry, oldInode })
+	wfs.fuseServer = &fuse.Server{}
+	model := proto.Clone(fake.stored("/checkpoints/run/model.bin")).(*filer_pb.Entry)
+	peerWrites := func(size int) {
+		written := proto.Clone(model).(*filer_pb.Entry)
+		written.Attributes.FileSize, written.Content = uint64(size), make([]byte, size)
+		applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: to, TsNs: time.Now().UnixNano(), EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: "model.bin"}, NewEntry: written, NewParentPath: to}})
+	}
+	checkSize := func(want uint64) {
+		t.Helper()
+		if size := fh.GetEntry().GetEntry().GetAttributes().GetFileSize(); size != want {
+			t.Errorf("the open file has %d bytes, want the %d another client wrote", size, want)
+		}
+	}
+	fake.beforeCommit = func() error {
+		peerWrites(5)
+		return nil
+	}
+
+	if st := renameFile(wfs, dirInode, dirInode, "run", "run.done"); st != fuse.OK {
+		t.Fatalf("Rename = %v, want OK", st)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
+	mu.Lock()
+	if !slices.Contains(dropped, runInode) {
+		t.Errorf("kernel listings dropped %v, want the directory %d among them", dropped, runInode)
+	}
+	mu.Unlock()
+	checkSize(5)
+	peerWrites(7) // no longer held
+	checkSize(7)
+}
+
+// A store with transactions refuses the commit of a rename when another mount
+// wrote one of its entries meanwhile, the times of the directory for one. Older
+// filers fail a directory's rename then: the mount sends it again.
+func TestRenameIsSentAgainAfterARefusedCommit(t *testing.T) {
+	wfs, fake, dirInode, runInode, _ := newRenameCommitWFS(t)
+	refuse := renameAttempts - 1
+	fake.beforeCommit = func() error {
+		if checkDirectoryAt(t, wfs, runInode, "/checkpoints/run"); refuse == 0 {
+			return nil
+		}
+		refuse--
+		return refusedCommit()
+	}
+
+	if st := renameFile(wfs, dirInode, dirInode, "run", "run.done"); st != fuse.OK {
+		t.Fatalf("Rename = %v, want OK", st)
+	}
+	if n := fake.renames.Load(); n != renameAttempts {
+		t.Errorf("the rename was sent %d times, want %d", n, renameAttempts)
+	}
+	checkDirectoryAt(t, wfs, runInode, "/checkpoints/run.done")
+	checkMovedWithDirectory(t, fake, 0)
+}
+
+// One that is refused every time fails, and moved nothing here either: the
+// next one finds the directory.
+func TestRenameRefusedEveryTimeMovesNothing(t *testing.T) {
+	wfs, fake, dirInode, runInode, fh := newRenameCommitWFS(t)
+	fake.beforeCommit = refusedCommit
+
+	if st := renameFile(wfs, dirInode, dirInode, "run", "run.done"); st != fuse.EIO {
+		t.Fatalf("Rename = %v, want EIO", st)
+	}
+	if n := fake.renames.Load(); n != renameAttempts {
+		t.Errorf("the rename was sent %d times, want %d", n, renameAttempts)
+	}
+	checkDirectoryAt(t, wfs, runInode, "/checkpoints/run")
+	if path := fh.FullPath(); path != "/checkpoints/run/model.bin" {
+		t.Errorf("the open file publishes at %q", path)
+	}
+
+	fake.beforeCommit = nil
+	if st := renameFile(wfs, dirInode, dirInode, "run", "run.done"); st != fuse.OK {
+		t.Fatalf("the next Rename = %v, want OK", st)
+	}
+	checkMovedWithDirectory(t, fake, 0)
+}
+
+// A store without transactions keeps what a rename moved before it failed. No
+// event tells this mount, so it takes that from the responses.
+func TestRenameThatFailsOnTheWayShowsWhatItMoved(t *testing.T) {
+	wfs, fake, dirInode, runInode, fh := newRenameCommitWFS(t)
+	fake.keepMoved = true
+	fake.beforeCommit = func() error { return errors.New("/checkpoints/run move error: OOM command not allowed") }
+
+	if st := renameFile(wfs, dirInode, dirInode, "run", "run.done"); st != fuse.EIO {
+		t.Fatalf("Rename = %v, want EIO", st)
+	}
+	if n := fake.renames.Load(); n != 1 {
+		t.Errorf("the rename was sent %d times, want once", n)
+	}
+	checkDirectoryAt(t, wfs, runInode, "/checkpoints/run.done")
+	if path := fh.FullPath(); path != "/checkpoints/run.done/model.bin" {
+		t.Errorf("the open file publishes at %q", path)
+	}
+}
+
+// The responses of a very large directory are not all kept until the end.
+func TestLargeRenameIsAppliedAsItsResponsesCome(t *testing.T) {
+	defer func(limit int) { maxHeldRenameBytes = limit }(maxHeldRenameBytes)
+	maxHeldRenameBytes = 1
+	wfs, fake, dirInode, runInode, _ := newRenameCommitWFS(t)
+	fake.beforeCommit = func() error {
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			if path, _ := wfs.inodeToPath.GetPath(runInode); path == "/checkpoints/run.done" {
+				return nil
+			}
+		}
+		t.Error("the responses waited for the end")
+		return nil
+	}
+
+	if st := renameFile(wfs, dirInode, dirInode, "run", "run.done"); st != fuse.OK {
+		t.Fatalf("Rename = %v, want OK", st)
+	}
+	checkMovedWithDirectory(t, fake, 0)
+}
+
+// The times of a directory are saved in the background. That of one below a
+// directory the filer is moving waits: on a store with transactions one of the
+// two writes would fail. A rename waits for a save it finds in progress.
+func TestSaveOfDirectoryTimesAndRenameWaitForEachOther(t *testing.T) {
+	const sub = util.FullPath("/checkpoints/run/sub")
+	start := func(t *testing.T) (*WFS, *renameRaceFiler, uint64) {
+		wfs, fake, dirInode, _, _ := newRenameCommitWFS(t)
+		addRenameRaceDir(wfs, fake, sub)
+		wfs.dirTimes = newDirTimes(wfs.saveDirTimesHeld, time.Hour)
+		wfs.touchDirMtimeCtimeBest(sub)
+		return wfs, fake, dirInode
+	}
+	save := func(wfs *WFS) chan fuse.Status {
+		saved := make(chan fuse.Status, 1)
+		go func() { saved <- fuse.ToStatus(wfs.dirTimes.saveNow(context.Background())) }()
+		return saved
+	}
+	rename := func(wfs *WFS, dirInode uint64) chan fuse.Status {
+		renamed := make(chan fuse.Status, 1)
+		go func() { renamed <- renameFile(wfs, dirInode, dirInode, "run", "run.done") }()
+		return renamed
+	}
+	check := func(t *testing.T, fake *renameRaceFiler) {
+		t.Helper()
+		checkNoWriteDuringRename(t, fake)
+		if stored := fake.stored("/checkpoints/run.done/sub"); stored.GetAttributes().GetMtime() <= 1 {
+			t.Errorf("the filer has %v at /checkpoints/run.done/sub, want the times of the change", stored)
+		}
+	}
+
+	t.Run("a save during a rename", func(t *testing.T) {
+		wfs, fake, dirInode := start(t)
+		arrived, release := fake.holdRename(t)
+		renamed := rename(wfs, dirInode)
+		waitFor(t, "the rename reaching the filer", arrived)
+		saved := save(wfs)
+		if !stillWaiting(saved) {
+			t.Error("the save did not wait for the rename")
+		}
+		release()
+		if st := waitStatus(t, "Rename", renamed); st != fuse.OK {
+			t.Fatalf("Rename = %v, want OK", st)
+		}
+		if st := waitStatus(t, "the save", saved); st != fuse.OK {
+			t.Fatalf("the save = %v, want OK", st)
+		}
+		check(t, fake)
+	})
+	t.Run("a rename during a save", func(t *testing.T) {
+		wfs, fake, dirInode := start(t)
+		arrived, release := fake.holdCreate(t, "sub")
+		saved := save(wfs)
+		waitFor(t, "the save reaching the filer", arrived)
+		renamed := rename(wfs, dirInode)
+		if !stillWaiting(renamed) || fake.renames.Load() != 0 {
+			t.Error("the rename did not wait for the save")
+		}
+		release()
+		if st := waitStatus(t, "the save", saved); st != fuse.OK {
+			t.Fatalf("the save = %v, want OK", st)
+		}
+		if st := waitStatus(t, "Rename", renamed); st != fuse.OK {
+			t.Fatalf("Rename = %v, want OK", st)
+		}
+		check(t, fake)
+	})
+}
