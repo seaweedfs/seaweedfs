@@ -230,7 +230,9 @@ func TestConfigureReplicationOnVolumeServersRunsServersInParallelUpToTheLimit(t 
 
 func TestConfigureReplicationFailsForAnUnknownVolume(t *testing.T) {
 	volumeServer := &configureReplicationTestVolumeServer{}
-	_, topologyInfo := configureReplicationTestEnv(startConfigureReplicationTestVolumeServer(t, volumeServer, 1))
+	node := startConfigureReplicationTestVolumeServer(t, volumeServer, 1)
+	node.DiskInfos[""].EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{Id: 2}}
+	_, topologyInfo := configureReplicationTestEnv(node)
 	master := startFakeDiscoveryMaster(t, &fsckIndexMaster{topology: topologyInfo})
 	commandEnv, cancel := discoveryEnv(master, 10*time.Second)
 	defer cancel()
@@ -241,7 +243,10 @@ func TestConfigureReplicationFailsForAnUnknownVolume(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "volume 9 not found") {
 		t.Errorf("volume 9: %v, want not found", err)
 	}
-	if err := command.Do([]string{"-volumeId", "1", "-replication", "001"}, commandEnv, io.Discard); err != nil {
-		t.Errorf("volume 1: %v", err)
+	// volume 2 exists only as EC shards, which have no replication to change
+	for _, volumeId := range []string{"1", "2"} {
+		if err := command.Do([]string{"-volumeId", volumeId, "-replication", "001"}, commandEnv, io.Discard); err != nil {
+			t.Errorf("volume %s: %v", volumeId, err)
+		}
 	}
 }
