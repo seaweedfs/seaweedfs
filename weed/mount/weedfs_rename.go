@@ -1191,15 +1191,38 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 		wfs.fhLockTable.ReleaseLock(noted.fh, lock)
 		// The subscriber may have applied a peer's rename from the new name
 		// before the note was there to lead it to the handle.
-		for path, after := newPath, tsNs; followed; {
-			removal, removed := wfs.metaCache.RemovedSince(context.Background(), path, after+1)
-			if !removed || removal.FileInode() != renamed.FileInode() || wfs.fhMap.FindRenamedTo(path) != noted {
-				break
-			}
-			removal.Crtime = renamed.Crtime
-			wfs.followFromTakenName(removal)
-			followed = removal.RenamedTo != "" && wfs.fhMap.FindRenamedTo(removal.RenamedTo) == noted
-			path, after = removal.RenamedTo, removal.TsNs
+		if followed {
+			wfs.catchUpNotedHandle(noted, newPath, tsNs, renamed.FileInode())
 		}
 	}
+}
+
+// catchUpNotedHandle follows the renames the cache recorded from name after
+// tsNs, to where the cache has the handle's file now. The cache keeps only the
+// latest removal at a name, and not the creation time of the file it removed:
+// a delete on the way, or another file at the end, leaves the handle as it is.
+func (wfs *WFS) catchUpNotedHandle(fh *FileHandle, name util.FullPath, tsNs int64, fileInode uint64) {
+	path, after := name, tsNs
+	for {
+		removal, removed := wfs.metaCache.RemovedSince(context.Background(), path, after+1)
+		if !removed {
+			break
+		}
+		if removal.RenamedTo == "" || removal.FileInode() != fileInode {
+			return
+		}
+		path, after = removal.RenamedTo, removal.TsNs
+	}
+	if path == name {
+		return
+	}
+	entry, _, err := wfs.metaCache.FindEntry(context.Background(), path)
+	if err != nil || entry == nil {
+		return
+	}
+	caught := meta_cache.EntryInvalidation{Path: name, RenamedTo: path, TsNs: after, Inode: entry.Attr.Inode, Crtime: entry.Attr.Crtime.Unix(), HardLinkId: entry.HardLinkId}
+	if wfs.fhMap.FindRenamedTo(name) != fh || !fh.holdsFileOf(caught) {
+		return
+	}
+	wfs.followFromTakenName(caught)
 }

@@ -689,6 +689,68 @@ func TestLocalRenameOfANotedFileCatchesUpWithAPeerRename(t *testing.T) {
 	}
 }
 
+// As above, but what the cache recorded at the name since is not about the
+// open file: a copy that kept its inode number was made there and deleted, or
+// the name was taken again and looked up. The handle stays as it is, neither
+// deleted nor taking the other file's name.
+func TestLocalRenameOfANotedFileDoesNotCatchUpWithAnotherFile(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		after func(wfs *WFS, event func(tsNs int64, from, to string, attributes *filer_pb.FuseAttributes))
+		check func(t *testing.T, wfs *WFS, moved *FileHandle)
+	}{
+		{name: "a copy deleted", after: func(wfs *WFS, event func(int64, string, string, *filer_pb.FuseAttributes)) {
+			event(1600, "file.here", "file.final", &filer_pb.FuseAttributes{Inode: 77, Crtime: 1})
+			event(1700, "", "file.here", &filer_pb.FuseAttributes{Inode: 77, Crtime: 5})
+			event(1800, "file.here", "", &filer_pb.FuseAttributes{Inode: 77, Crtime: 5})
+		}},
+		{name: "the name taken again", after: func(wfs *WFS, event func(int64, string, string, *filer_pb.FuseAttributes)) {
+			event(1600, "file.here", "file.mid", &filer_pb.FuseAttributes{Inode: 77, Crtime: 1})
+			event(1650, "file.mid", "file.final", &filer_pb.FuseAttributes{Inode: 77, Crtime: 1})
+			event(1700, "", "file.mid", &filer_pb.FuseAttributes{Inode: 88, Crtime: 5})
+			wfs.inodeToPath.Lookup("/dir/file.mid", 1, false, false, 88, true)
+		}, check: func(t *testing.T, wfs *WFS, moved *FileHandle) {
+			if inode, found := wfs.inodeToPath.GetInode("/dir/file.mid"); !found || inode == moved.inode {
+				t.Errorf("/dir/file.mid maps to %d, found %v; want the file made there", inode, found)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
+			wfs.inodeToPath.MarkChildrenCached("/dir")
+			attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+			source := wfs.inodeToPath.Lookup("/dir/other", 1, false, false, 77, true)
+			moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: attributes}, 0, 0)
+			fh, later := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+			event := func(tsNs int64, from, to string, attributes *filer_pb.FuseAttributes) {
+				notification := &filer_pb.EventNotification{NewParentPath: "/dir"}
+				if from != "" {
+					notification.OldEntry = &filer_pb.Entry{Name: from, Attributes: attributes}
+				}
+				if to != "" {
+					notification.NewEntry = &filer_pb.Entry{Name: to, Attributes: attributes}
+				}
+				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: notification})
+			}
+			event(1500, "other", "file", attributes)
+			wfs.fhMap.RemoveFileHandle(fh.fh, later)
+			wfs.inodeToPath.Forget(later, 1, nil, nil)
+			wfs.inodeToPath.Lookup("/dir/file", 1, false, false, 77, true)
+			c.after(wfs, event)
+
+			wfs.moveRenamedLocally("/dir/file", "/dir/file.here", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "file.here", Attributes: attributes}}, 0, "", nil, 1550)
+
+			if path := moved.FullPath(); path != "/dir/file.here" || moved.isDeleted {
+				t.Errorf("the late renamed file publishes at %q, deleted %v; want /dir/file.here", path, moved.isDeleted)
+			}
+			if c.check != nil {
+				c.check(t, wfs, moved)
+			}
+		})
+	}
+}
+
 // A late rename left an open file noted by a name a file made here since has,
 // and another one noted by its name here. This mount renames the second over
 // the first one's name after a peer moved the first one on, which it has not
