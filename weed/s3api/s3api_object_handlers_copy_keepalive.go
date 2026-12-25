@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"encoding/xml"
+	"maps"
 	"net/http"
 	"sync"
 	"time"
@@ -106,6 +107,29 @@ func copySourceVersionHeader(versionId string) func(h http.Header) {
 		if versionId != "" {
 			h.Set("x-amz-copy-source-version-id", versionId)
 		}
+	}
+}
+
+// copyResponseHeaders are the CopyObject headers known before the data moves,
+// for a response that starts early: the source version and the encryption the
+// request, with the bucket default filled in, asks of the destination.
+func copyResponseHeaders(r *http.Request, sourceVersionId string) func(h http.Header) {
+	encryption := http.Header{}
+	for _, name := range []string{
+		s3_constants.AmzServerSideEncryption,
+		s3_constants.AmzServerSideEncryptionAwsKmsKeyId,
+		s3_constants.AmzServerSideEncryptionBucketKeyEnabled,
+		s3_constants.AmzServerSideEncryptionCustomerAlgorithm,
+		s3_constants.AmzServerSideEncryptionCustomerKeyMD5,
+	} {
+		if value := r.Header.Get(name); value != "" {
+			encryption.Set(name, value)
+		}
+	}
+	sourceVersion := copySourceVersionHeader(sourceVersionId)
+	return func(h http.Header) {
+		sourceVersion(h)
+		maps.Copy(h, encryption)
 	}
 }
 

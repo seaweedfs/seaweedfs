@@ -69,6 +69,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 
 	var etag string
 	var size, logTsNs int64
+	var copied *filer_pb.Entry
 	changeChecked := false
 	// The same lock the marker's PUT and DELETE take. A write under another key
 	// can still change the directory entry (an object "dir" turns it into a
@@ -170,6 +171,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 			return filerErrorToS3Error(err)
 		}
 		etag = filer.ETag(updated)
+		copied = updated
 		size = int64(filer.FileSize(updated))
 		return s3err.ErrNone
 	}
@@ -189,6 +191,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 		Size: size, ETag: etag, LogTsNs: logTsNs,
 	})
 	setEtag(w, etag)
+	s3a.addSSEResponseHeadersFromEntry(w, r, copied, s3a.detectPrimarySSEType(copied))
 	writeSuccessResponseXML(w, r, CopyObjectResult{
 		ETag:         quoteETag(etag),
 		LastModified: t,

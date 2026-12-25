@@ -169,6 +169,26 @@ func TestCopyObjectKeepAliveSlowCopyFails(t *testing.T) {
 	}
 }
 
+// The headers of a kept-alive answer leave before the copy ends, so the
+// encryption the request asks for has to be on them by then.
+func TestCopyObjectKeepAliveSlowCopyKeepsEncryptionHeaders(t *testing.T) {
+	s3a, _, _ := keepAliveCopyServer(t, 20*time.Millisecond, "", slowCopy)
+	req := copyObjectRequest("/" + keepAliveSrc + "/" + keepAliveObject)
+	req.Header.Set(s3_constants.AmzServerSideEncryption, "aws:kms")
+	req.Header.Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, "key-1")
+	rr := httptest.NewRecorder()
+	s3a.CopyObjectHandler(rr, req)
+	keptAliveBody(t, rr)
+	// Result() holds the headers as they were when the status line went out.
+	sent := rr.Result().Header
+	if got := sent.Get(s3_constants.AmzServerSideEncryption); got != "aws:kms" {
+		t.Errorf("%s = %q, want aws:kms", s3_constants.AmzServerSideEncryption, got)
+	}
+	if got := sent.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId); got != "key-1" {
+		t.Errorf("%s = %q, want key-1", s3_constants.AmzServerSideEncryptionAwsKmsKeyId, got)
+	}
+}
+
 // A copy that ends before the delay answers exactly as before: one document
 // with its length, no leading whitespace, the ETag header set.
 func TestCopyObjectKeepAliveFastCopyUnchanged(t *testing.T) {
