@@ -35,6 +35,9 @@ func (c *commandVolumeMove) Help() string {
 	volume.move -source <source volume server host:port> -target <target volume server host:port> -volumeId <volume id>
 	volume.move -source <source volume server host:port> -target <target volume server host:port> -volumeId <volume id> -disk [hdd|ssd|<tag>]
 
+	A volume that already has a copy on the target is not moved. Delete that copy
+	first to replace it.
+
 	This command move a live volume from one volume server to another volume server. Here are the steps:
 
 	1. This command marks the source volume as read-only, copies it to the target volume server, and records the last entry timestamp.
@@ -81,6 +84,25 @@ func (c *commandVolumeMove) Do(args []string, commandEnv *CommandEnv, writer io.
 
 	if volume_move.SameServer(sourceVolumeServer, targetVolumeServer) {
 		return fmt.Errorf("source and target volume servers are the same!")
+	}
+
+	// The copy replaces whatever the target holds, so moving onto another copy
+	// of the volume would leave one copy less.
+	topologyInfo, _, err := collectTopologyInfo(commandEnv, 0)
+	if err != nil {
+		return err
+	}
+	for _, dn := range topologyDataNodes(topologyInfo) {
+		if !volume_move.SameServer(pb.NewServerAddressFromDataNode(dn), targetVolumeServer) {
+			continue
+		}
+		for _, disk := range dn.DiskInfos {
+			for _, v := range disk.VolumeInfos {
+				if v.Id == uint32(volumeId) {
+					return fmt.Errorf("volume %d already has a copy on %s; remove one of the two first: volume.delete -node %s -volumeId %d drops the target's copy, -node %s keeps it", volumeId, *targetNodeStr, *targetNodeStr, volumeId, *sourceNodeStr)
+				}
+			}
+		}
 	}
 
 	ctx := context.Background()
