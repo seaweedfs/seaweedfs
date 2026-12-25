@@ -2460,17 +2460,21 @@ func TestPutAndDeletePreconditions(t *testing.T) {
 	}
 }
 
-// Of two clients creating a file with "If-None-Match: *", one is refused.
+// Of two clients creating a file with "If-None-Match: *", one is refused, also
+// when the other stores its file after the precondition was checked.
 func TestPutIfNoneMatchCreatesExclusively(t *testing.T) {
-	filer := newUploadFiler(t)
-	// stored after the look the precondition takes
-	filer.files = map[string]bool{"/f": true}
+	filer := &appearingFiler{uploadFiler: newUploadFiler(t)}
+	filer.files = map[string]bool{}
+	filer.existing = map[string]*filer_pb.Entry{}
 	fs := newTestDavFS(t, filer)
 	fs.option.MaxMB = 1
-	req := httptest.NewRequest("PUT", "/f", strings.NewReader("abc"))
+	req := httptest.NewRequest("PUT", "/f.txt", strings.NewReader("abc"))
 	req.Header.Set("If-None-Match", "*")
 	rec := httptest.NewRecorder()
 	davHandler(fs).ServeHTTP(rec, req)
+	if !filer.stored {
+		t.Error("PUT was answered before its create")
+	}
 	if rec.Code != http.StatusPreconditionFailed || filer.assigned != 0 {
 		t.Errorf("PUT = %d, %d chunks uploaded, want 412 and none", rec.Code, filer.assigned)
 	}
