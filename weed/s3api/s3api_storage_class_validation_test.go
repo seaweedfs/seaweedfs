@@ -280,11 +280,11 @@ func TestParseS3MetadataRejectsInvalidStorageClass(t *testing.T) {
 
 // GET and HEAD name the storage class of an object only when it is not STANDARD.
 func TestObjectHeadersStorageClass(t *testing.T) {
-	for stored, want := range map[string]string{"STANDARD": "", "STANDARD_IA": "STANDARD_IA"} {
+	for stored, want := range map[string][]string{"STANDARD": nil, "STANDARD_IA": {"STANDARD_IA"}} {
 		w := httptest.NewRecorder()
 		setStoredObjectHeaders(w, &filer_pb.Entry{Extended: map[string][]byte{
 			s3_constants.AmzStorageClass: []byte(stored),
 		}})
-		require.Equal(t, want, w.Header().Get(s3_constants.AmzStorageClass), stored)
+		require.Equal(t, want, w.Header().Values(s3_constants.AmzStorageClass), stored)
 	}
 }
