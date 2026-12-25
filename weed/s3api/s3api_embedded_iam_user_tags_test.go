@@ -372,3 +372,20 @@ func TestEmbeddedIamCreateUserStoresTags(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, got.User.Tags)
 }
+
+func TestTagParamsIgnoreNonCanonicalIndexes(t *testing.T) {
+	values := url.Values{
+		"Tags.member.1.Key": {"env"}, "Tags.member.1.Value": {"dev"},
+		"Tags.member.01.Value": {"prod"}, "Tags.member.+1.Value": {"prod"},
+		"TagKeys.member.1": {"env"}, "TagKeys.member.01": {"owner"}, "TagKeys.member.+1": {"owner"},
+	}
+	for i := 0; i < 50; i++ {
+		tags, iamErr := parseTagListParams(values)
+		require.Nil(t, iamErr)
+		require.Len(t, tags, 1)
+		assert.Equal(t, "dev", tags[0].Value)
+		keys, iamErr := parseTagKeysParams(values)
+		require.Nil(t, iamErr)
+		assert.Equal(t, []string{"env"}, keys)
+	}
+}

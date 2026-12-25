@@ -1503,7 +1503,7 @@ func parseTagListParams(values url.Values) ([]*iam_pb.UserTag, *iamError) {
 			continue
 		}
 		n, err := strconv.Atoi(rest[:dot])
-		if err != nil || n < 1 {
+		if err != nil || n < 1 || strconv.Itoa(n) != rest[:dot] {
 			continue
 		}
 		entry, ok := indexes[n]
@@ -1556,7 +1556,7 @@ func parseTagKeysParams(values url.Values) ([]string, *iamError) {
 		}
 		rest := strings.TrimPrefix(name, "TagKeys.member.")
 		n, err := strconv.Atoi(rest)
-		if err != nil || n < 1 {
+		if err != nil || n < 1 || strconv.Itoa(n) != rest {
 			continue
 		}
 		entries[n] = vs[0]
