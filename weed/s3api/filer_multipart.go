@@ -127,6 +127,10 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 			entry.Attributes.Mime = *input.ContentType
 		}
 		applyPutObjectACL(r, entry)
+		// the ACL may have made the bucket's owner the owner of the object
+		if amzAccountId != "" {
+			entry.Extended[s3_constants.ExtMultipartInitiator] = []byte(amzAccountId)
+		}
 		entry.Extended[s3_constants.ExtMultipartFileMode] = []byte(strconv.FormatUint(uint64(s3a.resolveFileMode(r)), 8))
 		s3a.applyMultipartEncryptionConfig(entry, encryptionConfig)
 
@@ -808,7 +812,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 
 // isUploadOnlyKey reports whether an upload entry key stays off the completed object.
 func isUploadOnlyKey(k string) bool {
-	return k == s3_constants.ExtMultipartObjectKey || k == s3_constants.ExtMultipartCommitTarget || k == s3_constants.ExtMultipartFileMode
+	return k == s3_constants.ExtMultipartObjectKey || k == s3_constants.ExtMultipartCommitTarget || k == s3_constants.ExtMultipartFileMode || k == s3_constants.ExtMultipartInitiator
 }
 
 // resolveMultipartFileMode prefers the mode CreateMultipartUpload resolved, so its canned ACL applies.
@@ -1903,16 +1907,22 @@ func uploadStorageClass(upload *filer_pb.Entry) *string {
 	return aws.String("STANDARD")
 }
 
-// uploadOwner returns the account that started the upload, as its owner and its
-// initiator: the upload does not record the user within the account.
-func uploadOwner(upload *filer_pb.Entry, accountName func(id string) string) (*s3.Owner, *s3.Initiator) {
-	id := string(upload.Extended[s3_constants.ExtAmzOwnerKey])
-	if id == "" {
-		return nil, nil
+// uploadOwner returns the account that will own the upload's object, and the one
+// that started the upload: the upload does not record the user within it.
+func uploadOwner(upload *filer_pb.Entry, accountName func(id string) string) (owner *s3.Owner, initiator *s3.Initiator) {
+	displayName := func(id string) *string {
+		if name := accountName(id); name != "" {
+			return &name
+		}
+		return nil
 	}
-	owner, initiator := &s3.Owner{ID: &id}, &s3.Initiator{ID: &id}
-	if name := accountName(id); name != "" {
-		owner.DisplayName, initiator.DisplayName = &name, &name
+	ownerId := string(upload.Extended[s3_constants.ExtAmzOwnerKey])
+	if ownerId != "" {
+		owner = &s3.Owner{ID: &ownerId, DisplayName: displayName(ownerId)}
+	}
+	// an upload started before the initiator was recorded has only its owner
+	if id := cmp.Or(string(upload.Extended[s3_constants.ExtMultipartInitiator]), ownerId); id != "" {
+		initiator = &s3.Initiator{ID: &id, DisplayName: displayName(id)}
 	}
 	return owner, initiator
 }

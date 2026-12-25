@@ -270,13 +270,14 @@ func TestListMultipartUploadsRetryCollectsEachUploadOnce(t *testing.T) {
 }
 
 // Listing the uploads, or the parts of one, reports what the upload's create
-// recorded: the storage class, the account that started it and the checksum it
-// asked for.
+// recorded: the storage class, the object's owner, the account that started the
+// upload and the checksum it asked for.
 func TestMultipartListingsReportWhatTheUploadRecords(t *testing.T) {
 	plain := uploadEntry("1", "a", 10)
 	full := uploadEntry("2", "b", 10)
 	full.Extended[s3_constants.AmzStorageClass] = []byte("STANDARD_IA")
 	full.Extended[s3_constants.ExtAmzOwnerKey] = []byte("100000000001")
+	full.Extended[s3_constants.ExtMultipartInitiator] = []byte("100000000002")
 	full.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(s3_constants.AmzChecksumCRC32)
 	full.Extended[s3_constants.ExtChecksumType] = []byte(s3_constants.ChecksumTypeComposite)
 
@@ -285,7 +286,10 @@ func TestMultipartListingsReportWhatTheUploadRecords(t *testing.T) {
 		"/buckets/b/.uploads/2": full,
 	}}
 	s3a := newPutTestServer(t, startFakeFiler(t, filer))
-	s3a.iam = &IdentityAccessManagement{accounts: map[string]*Account{"100000000001": {Id: "100000000001", DisplayName: "alice"}}}
+	s3a.iam = &IdentityAccessManagement{accounts: map[string]*Account{
+		"100000000001": {Id: "100000000001", DisplayName: "alice"},
+		"100000000002": {Id: "100000000002", DisplayName: "bob"},
+	}}
 	input := listUploadsInput("", "", "", 1000)
 	input.Bucket = aws.String("b")
 	input.Delimiter = aws.String("")
@@ -303,7 +307,7 @@ func TestMultipartListingsReportWhatTheUploadRecords(t *testing.T) {
 	fullUpload := []string{
 		"<StorageClass>STANDARD_IA</StorageClass>",
 		"<Owner><DisplayName>alice</DisplayName><ID>100000000001</ID></Owner>",
-		"<Initiator><DisplayName>alice</DisplayName><ID>100000000001</ID></Initiator>",
+		"<Initiator><DisplayName>bob</DisplayName><ID>100000000002</ID></Initiator>",
 		"<ChecksumAlgorithm>CRC32</ChecksumAlgorithm>",
 		"<ChecksumType>COMPOSITE</ChecksumType>",
 	}
