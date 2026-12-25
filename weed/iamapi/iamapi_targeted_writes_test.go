@@ -378,3 +378,25 @@ func TestIamApiUpdateGroupFailedRenameKeepsGroup(t *testing.T) {
 	_, err = cm.GetGroup(ctx, "admins")
 	require.ErrorIs(t, err, credential.ErrGroupNotFound)
 }
+
+func TestIamApiCreateGroupDropsPoliciesLeftUnderItsName(t *testing.T) {
+	srv, cm, counter := iamApiServerWithCredentialManager()
+	ctx := context.Background()
+	var doc policy_engine.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(targetedTestPolicy), &doc))
+	require.NoError(t, cm.PutGroupInlinePolicy(ctx, "devs", "stale", doc))
+
+	req, _ := iam.New(session.New()).CreateGroupRequest(&iam.CreateGroupInput{GroupName: aws.String("devs")})
+	_ = req.Build()
+	out := CreateGroupResponse{}
+	resp, err := executeRequestWith(srv, req.HTTPRequest, &out)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+
+	assert.Equal(t, 0, counter.putCalled, "CreateGroup must not PutS3ApiConfiguration")
+	_, err = cm.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	names, err := cm.ListGroupInlinePolicies(ctx, "devs")
+	require.NoError(t, err)
+	assert.Empty(t, names, "a new group must not get the policies of an earlier one")
+}
