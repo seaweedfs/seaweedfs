@@ -17,23 +17,26 @@ import (
 	"google.golang.org/grpc"
 )
 
-// statusTestFiler holds the bucket "there" in the folder it is configured with,
-// and another "there" and "unreadable" in /buckets, where buckets are created.
+// statusTestFiler holds the buckets "there" and "unreadable" in the folder it
+// is configured with, and writes nowhere else.
 type statusTestFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 }
 
 func (statusTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	switch req.Directory + "/" + req.Name {
-	case "/objects/there", "/buckets/there":
+	case "/objects/there":
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: req.Name, IsDirectory: true}}, nil
-	case "/buckets/unreadable":
+	case "/objects/unreadable":
 		return nil, errors.New("store unavailable")
 	}
 	return nil, filer_pb.ErrNotFound
 }
 
 func (statusTestFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	if req.Directory+"/"+req.Entry.Name != "//objects" && req.Directory != "/objects" {
+		return nil, errors.New("not in " + req.Directory)
+	}
 	if req.Entry.Name == "unreadable" && req.OExcl {
 		return &filer_pb.CreateEntryResponse{ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS, Error: "entry already exists"}, nil
 	}
@@ -81,6 +84,7 @@ func TestBucketAPIStatusCodes(t *testing.T) {
 		{"owner", admin.UpdateBucketOwner, "there", `{"owner":""}`, http.StatusOK},
 		{"create", admin.CreateBucket, "", `{"name":"there"}`, http.StatusConflict},
 		{"create", admin.CreateBucket, "", `{"name":"unreadable"}`, http.StatusConflict},
+		{"create", admin.CreateBucket, "", `{"name":"fresh"}`, http.StatusCreated},
 	} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))

@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // MaxBucketLifecycleRules mirrors AWS S3's limit of 1000 lifecycle rules per bucket.
@@ -713,12 +714,16 @@ func (s *AdminServer) CreateS3BucketWithQuota(bucketName string, quotaBytes int6
 
 // CreateS3BucketWithObjectLock creates a new S3 bucket with quota, versioning, object lock settings, and owner
 func (s *AdminServer) CreateS3BucketWithObjectLock(bucketName string, quotaBytes int64, quotaEnabled, versioningEnabled, objectLockEnabled bool, objectLockMode string, setDefaultRetention bool, objectLockDuration int32, owner string) error {
+	filerConfig, err := s.getFilerConfig()
+	if err != nil {
+		return err
+	}
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
-		// First ensure /buckets directory exists
+		bucketsParent, bucketsName := util.FullPath(filerConfig.BucketsPath).DirAndName()
 		err := filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
-			Directory: "/",
+			Directory: bucketsParent,
 			Entry: &filer_pb.Entry{
-				Name:        "buckets",
+				Name:        bucketsName,
 				IsDirectory: true,
 				Attributes: &filer_pb.FuseAttributes{
 					FileMode: uint32(0755 | os.ModeDir), // Directory mode
@@ -732,12 +737,12 @@ func (s *AdminServer) CreateS3BucketWithObjectLock(bucketName string, quotaBytes
 		})
 		// Ignore error if directory already exists
 		if err != nil && !strings.Contains(err.Error(), "already exists") && !strings.Contains(err.Error(), "existing entry") {
-			return fmt.Errorf("failed to create /buckets directory: %w", err)
+			return fmt.Errorf("failed to create %s directory: %w", filerConfig.BucketsPath, err)
 		}
 
 		// Check if bucket already exists
 		_, err = client.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{
-			Directory: "/buckets",
+			Directory: filerConfig.BucketsPath,
 			Name:      bucketName,
 		})
 		if err == nil {
@@ -809,9 +814,8 @@ func (s *AdminServer) CreateS3BucketWithObjectLock(bucketName string, quotaBytes
 			}
 		}
 
-		// Create bucket directory under /buckets
 		err = filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
-			Directory: "/buckets",
+			Directory: filerConfig.BucketsPath,
 			Entry:     bucketEntry,
 			OExcl:     true, // the lookup above can fail, or be overtaken
 		})
