@@ -2311,9 +2311,10 @@ cosi:
   # Optional parameters to pass to the default BucketClass (e.g., diskType for tiered storage)
   bucketClassParameters: {}
   # S3 URL handed to bucket consumers. Empty takes https://<s3.ingress.host>
-  # when that ingress is enabled, else the in-cluster s3 Service: its
-  # s3.httpsPort over HTTPS when that listener runs (it needs
-  # global.seaweedfs.enableSecurity), otherwise its plain HTTP port.
+  # when that ingress is enabled, else the S3 HTTPS listener when it runs
+  # (s3.httpsPort on the s3 Service, or filer.s3.httpsPort on the filer
+  # Service; both need global.seaweedfs.enableSecurity), otherwise the
+  # s3 Service's plain HTTP port.
   endpoint: ""
   region: ""
 

@@ -14,7 +14,8 @@ func TestCosiEndpoint(t *testing.T) {
 		{"standalone https", []string{"s3.enabled=true", "s3.httpsPort=8443", "global.seaweedfs.enableSecurity=true"}, "https://vector-test-seaweedfs-s3.default.svc:8443"},
 		{"https port without security", []string{"s3.enabled=true", "s3.httpsPort=8443"}, "http://vector-test-seaweedfs-s3.default.svc:8333"},
 		{"on filer", []string{"filer.s3.enabled=true", "filer.s3.port=9000"}, "http://vector-test-seaweedfs-s3.default.svc:9000"},
-		{"on filer https", []string{"filer.s3.enabled=true", "filer.s3.httpsPort=8443"}, "http://vector-test-seaweedfs-s3.default.svc:8333"},
+		{"on filer https", []string{"filer.s3.enabled=true", "filer.s3.httpsPort=443", "global.seaweedfs.enableSecurity=true"}, "https://vector-test-seaweedfs-filer.default.svc:443"},
+		{"on filer https port without security", []string{"filer.s3.enabled=true", "filer.s3.httpsPort=8443"}, "http://vector-test-seaweedfs-s3.default.svc:8333"},
 		{"ingress", []string{"s3.enabled=true", "s3.ingress.enabled=true", "s3.ingress.host=s3.example.com"}, "https://s3.example.com"},
 		{"own", []string{"s3.enabled=true", "cosi.endpoint=https://own.example.com"}, "https://own.example.com"},
 	} {
