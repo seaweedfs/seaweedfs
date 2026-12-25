@@ -2,6 +2,8 @@ package policy_engine
 
 import (
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 func TestConditionSetOperators(t *testing.T) {
@@ -75,6 +77,34 @@ func TestIfExistsMatchesAMissingKey(t *testing.T) {
 		} {
 			if got := EvaluateConditions(block, c.context, nil, nil); got != c.want {
 				t.Errorf("%s with the key %s: got %v, want %v", tt.operator, name, got, c.want)
+			}
+		}
+	}
+}
+
+// Until the object is read its tags are unknown, not missing, and the operator
+// works as it does without the suffix.
+func TestIfExistsOnUnreadObjectTags(t *testing.T) {
+	const key = ExistingObjectTagPrefix + "team"
+	tag := func(value string) map[string][]byte {
+		return map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "team": []byte(value)}
+	}
+	for operator, want := range map[string]struct{ unread, untagged, same, different bool }{
+		"StringEqualsIfExists":    {false, true, true, false},
+		"StringNotEqualsIfExists": {true, true, false, true},
+	} {
+		block := PolicyConditions{operator: {key: NewStringOrStringSlice("a")}}
+		for name, c := range map[string]struct {
+			entry map[string][]byte
+			want  bool
+		}{
+			"unread":    {nil, want.unread},
+			"untagged":  {map[string][]byte{}, want.untagged},
+			"same":      {tag("a"), want.same},
+			"different": {tag("b"), want.different},
+		} {
+			if got := EvaluateConditions(block, nil, c.entry, nil); got != c.want {
+				t.Errorf("%s on an object that is %s: got %v, want %v", operator, name, got, c.want)
 			}
 		}
 	}

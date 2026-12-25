@@ -698,6 +698,9 @@ func (s3a *S3ApiServer) checkPolicyWithEntry(r *http.Request, bucket, object, ac
 	if s3a.policyEngine == nil {
 		return s3err.ErrNone, false
 	}
+	if objectEntry == nil {
+		objectEntry = map[string][]byte{} // read, and without tags
+	}
 
 	// Skip if no policy for this bucket
 	hasPolicy := s3a.policyEngine.HasPolicyForBucket(bucket)

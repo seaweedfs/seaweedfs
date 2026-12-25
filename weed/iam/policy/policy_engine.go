@@ -885,10 +885,11 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 	}
 
 	if base, ifExists := policy_engine.CutIfExists(conditionType); ifExists {
-		// Keys the request does not carry match, so only the others are compared.
+		// Keys the request does not carry match, so only the others are compared,
+		// and a tag of the object, which may only not have been read yet.
 		present := make(map[string]interface{}, len(block))
 		for key, value := range block {
-			if _, exists := evalCtx.contextValue(key); exists {
+			if _, exists := evalCtx.contextValue(key); exists || strings.HasPrefix(policy_engine.CanonicalConditionKey(key), policy_engine.ExistingObjectTagPrefix) {
 				present[key] = value
 			}
 		}

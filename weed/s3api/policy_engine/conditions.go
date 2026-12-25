@@ -720,7 +720,8 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 		for key, value := range conditionMap {
 			key = CanonicalConditionKey(key)
 			contextVals := getConditionContextValue(key, contextValues, objectEntry)
-			if ifExists && len(contextVals) == 0 {
+			// The tags of an object are not missing before they are read.
+			if ifExists && len(contextVals) == 0 && (objectEntry != nil || !strings.HasPrefix(key, ExistingObjectTagPrefix)) {
 				continue
 			}
 			if original := originalGrants[key]; len(original) != 0 && isGrantConditionKey(key) {
