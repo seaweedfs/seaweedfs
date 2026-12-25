@@ -1361,6 +1361,32 @@ func persistIdentity(ctx context.Context, cm *credential.CredentialManager, s3cf
 	return cm.UpdateUser(ctx, userName, ident)
 }
 
+// persistGroupAction writes the one group that a group action changed in s3cfg through the
+// credential manager. It does nothing and returns false for the other actions, and for a
+// rename, which a store has no method for.
+func persistGroupAction(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (bool, error) {
+	groupName, newGroupName := values.Get("GroupName"), values.Get("NewGroupName")
+	switch values.Get("Action") {
+	case "CreateGroup":
+		return true, cm.CreateGroup(ctx, &iam_pb.Group{Name: groupName})
+	case "DeleteGroup":
+		return true, cm.DeleteGroup(ctx, groupName)
+	case "UpdateGroup":
+		if newGroupName != "" && newGroupName != groupName {
+			return false, nil
+		}
+	case "AddUserToGroup", "RemoveUserFromGroup", "AttachGroupPolicy", "DetachGroupPolicy":
+	default:
+		return false, nil
+	}
+	for _, g := range s3cfg.Groups {
+		if g.Name == groupName {
+			return true, cm.UpdateGroup(ctx, g)
+		}
+	}
+	return true, credential.ErrGroupNotFound
+}
+
 // persistRenamedIdentity writes a user renamed from oldName to newName by UpdateUser through the
 // credential manager: the identity, the groups that listed the old name and the service accounts
 // it parented. UpdateUser under the old name moves the record in stores that treat a changed Name
@@ -1429,7 +1455,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 	glog.V(4).Infof("DoActions: %+v", iamlib.RedactSensitiveFormValues(values))
 	var response iamlib.RequestIDSetter
 	changed := true
-	// persisted is set by the actions that wrote one identity through the credential manager
+	// persisted is set by the actions that wrote one record through the credential manager
 	// instead of SaveConfiguration; the in-memory identity maps are reloaded after them too.
 	persisted := false
 	switch r.Form.Get("Action") {
@@ -1827,6 +1853,18 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		errorResponse := newErrorResponse("InvalidAction", fmt.Sprintf("The action %s is not valid for this endpoint", values.Get("Action")), reqID)
 		s3err.WriteXMLResponse(w, r, http.StatusNotFound, errorResponse)
 		return
+	}
+	if changed && iama.iam != nil {
+		if cm := iama.iam.GetCredentialManager(); cm != nil {
+			// A full save would also write back every other record as it was loaded, and remove
+			// those that another server has added since.
+			var err error
+			if persisted, err = persistGroupAction(r.Context(), cm, s3cfg, values); err != nil {
+				writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
+				return
+			}
+			changed = !persisted
+		}
 	}
 	if changed {
 		err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg)

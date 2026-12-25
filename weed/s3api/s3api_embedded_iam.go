@@ -114,6 +114,16 @@ func (e *EmbeddedIamApi) persistIdentity(ctx context.Context, s3cfg *iam_pb.S3Ap
 	return e.credentialManager.UpdateUser(ctx, userName, ident)
 }
 
+// persistGroup writes the one group a handler changed in s3cfg through the credential manager.
+func (e *EmbeddedIamApi) persistGroup(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, groupName string) error {
+	for _, g := range s3cfg.Groups {
+		if g.Name == groupName {
+			return e.credentialManager.UpdateGroup(ctx, g)
+		}
+	}
+	return credential.ErrGroupNotFound
+}
+
 // persistRenamedIdentity writes a user renamed from oldName to newName by UpdateUser through the
 // credential manager: the identity, the groups that listed the old name and the service accounts
 // it parented. Where the store has RenameUser the handler already moved the record and its inline
@@ -272,7 +282,9 @@ func reloadsAfterTargetedWrite(action string) bool {
 	switch action {
 	case "AttachUserPolicy", "DetachUserPolicy", "CreatePolicy", "CreatePolicyVersion", "DeletePolicy",
 		"CreateUser", "UpdateUser", "DeleteUser", "CreateAccessKey", "DeleteAccessKey", "UpdateAccessKey",
-		"SetUserStatus", "PutUserPolicy", "DeleteUserPolicy", "CreateGroup", "UpdateGroup", "DeleteGroup", "PutGroupPolicy", "DeleteGroupPolicy":
+		"SetUserStatus", "PutUserPolicy", "DeleteUserPolicy", "TagUser", "UntagUser",
+		"CreateGroup", "UpdateGroup", "DeleteGroup", "PutGroupPolicy", "DeleteGroupPolicy",
+		"AddUserToGroup", "RemoveUserFromGroup", "AttachGroupPolicy", "DetachGroupPolicy":
 		return true
 	}
 	return false
@@ -3498,6 +3510,22 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		changed = false
 	default:
 		return nil, &iamError{Code: "InvalidAction", Error: fmt.Errorf("The action %s is not valid for this endpoint", values.Get("Action"))}
+	}
+	if changed && !skipPersist && e.credentialManager != nil {
+		// These change one record. A full save would also write back every other one as it was
+		// loaded, and remove those that another server has added since.
+		var err error
+		switch userName, groupName := values.Get("UserName"), values.Get("GroupName"); action {
+		case "TagUser", "UntagUser":
+			if e.canPersistIdentity(skipPersist, userName) {
+				err, changed = e.persistIdentity(ctx, s3cfg, userName), false
+			}
+		case "UpdateGroup", "AddUserToGroup", "RemoveUserFromGroup", "AttachGroupPolicy", "DetachGroupPolicy":
+			err, changed = e.persistGroup(ctx, s3cfg, groupName), false
+		}
+		if err != nil {
+			return nil, &iamError{Code: CredentialErrToIamErrCode(err), Error: err}
+		}
 	}
 	if changed {
 		if !skipPersist {
