@@ -2690,7 +2690,7 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 	// bytes of the response: the object's checksum for the full object, the
 	// part's for a partNumber request, none for a Range, or SDK checksum
 	// validation fails.
-	if r != nil && strings.EqualFold(lookupHeaderOrQuery(r, parseRequestQuery(r), s3_constants.AmzChecksumMode), "ENABLED") && entry.Extended != nil {
+	if r != nil && asksForChecksum(r) && entry.Extended != nil {
 		if algoName, ok := entry.Extended[s3_constants.ExtChecksumAlgorithm]; ok {
 			if partNumber := requestedPartNumber(r); partNumber > 0 {
 				// a part GET carries the Range it was turned into
@@ -3071,6 +3071,11 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	w.WriteHeader(statusCode)
+}
+
+// asksForChecksum reports whether a read wants the stored checksum.
+func asksForChecksum(r *http.Request) bool {
+	return strings.EqualFold(lookupHeaderOrQuery(r, parseRequestQuery(r), s3_constants.AmzChecksumMode), "ENABLED")
 }
 
 // checkCustomerKey refuses a request about an SSE-C object that does not bring

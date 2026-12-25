@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
@@ -93,7 +92,7 @@ func (s3a *S3ApiServer) getOpenUploadPart(w http.ResponseWriter, r *http.Request
 	setEtag(w, getEtagFromEntry(part))
 	// setResponseHeaders knows the parts of a completed object only, but a whole
 	// open part is exactly what its stored checksum covers.
-	if r.Header.Get("Range") == "" && strings.EqualFold(r.Header.Get(s3_constants.AmzChecksumMode), "ENABLED") {
+	if r.Header.Get("Range") == "" && asksForChecksum(r) {
 		if name, value := part.Extended[s3_constants.ExtChecksumAlgorithm], part.Extended[s3_constants.ExtChecksumValue]; len(name) > 0 && len(value) > 0 {
 			w.Header().Set(string(name), string(value))
 		}
@@ -148,6 +147,9 @@ func (s3a *S3ApiServer) getCompletedUploadPart(w http.ResponseWriter, r *http.Re
 		}
 		w.Header().Set(s3_constants.AmzMultipartUploadStatus, multipartUploadStatusCompleted)
 		setEtag(w, partInfo.ETag)
+		if partInfo.Checksum != "" && asksForChecksum(r) {
+			w.Header().Set(string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), partInfo.Checksum)
+		}
 		w.Header().Set("Content-Length", "0")
 		w.WriteHeader(http.StatusOK)
 		return

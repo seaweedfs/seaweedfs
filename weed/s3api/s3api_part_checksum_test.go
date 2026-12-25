@@ -71,6 +71,25 @@ func TestCompletedObjectReportsPartChecksums(t *testing.T) {
 	}
 }
 
+// The last part of an upload can be empty, and has a checksum too.
+func TestGetPartOfAnEmptyCompletedPart(t *testing.T) {
+	const emptyCRC = "AAAAAA=="
+	s3a, filer, _ := newHeaderTestServer(t, "")
+	filer.entries["/buckets/b/o"] = &filer_pb.Entry{Name: "o", Attributes: &filer_pb.FuseAttributes{FileSize: 11}, Extended: map[string][]byte{
+		s3_constants.SeaweedFSUploadId:                []byte("u1"),
+		s3_constants.ExtChecksumAlgorithm:             []byte(s3_constants.AmzChecksumCRC32C),
+		s3_constants.SeaweedFSMultipartPartBoundaries: []byte(`[{"part":1,"start":0,"end":1,"etag":"x","endOffset":11},{"part":2,"start":1,"end":1,"etag":"y","startOffset":11,"endOffset":11,"checksum":"` + emptyCRC + `"}]`),
+	}}
+	for mode, want := range map[string]string{"ENABLED": emptyCRC, "": ""} {
+		r := objectRequest(http.MethodGet, "o", "part&uploadId=u1&partNumber=2", "")
+		r.Header.Set(s3_constants.AmzChecksumMode, mode)
+		w := httptest.NewRecorder()
+		s3a.getCompletedUploadPart(w, r, "b", "o", "u1", 2)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Equal(t, want, w.Header().Get(s3_constants.AmzChecksumCRC32C), "checksum mode %q", mode)
+	}
+}
+
 // Without the customer key of an object, HEAD and GetObjectAttributes say
 // nothing about its content.
 func TestNoChecksumWithoutTheCustomerKey(t *testing.T) {
