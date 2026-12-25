@@ -531,9 +531,7 @@ func withMultipartPart(r *http.Request, upload uploadFilerClient) *http.Request 
 // x-amz-write-offset-bytes, so the handlers can reject them before reading the
 // body and putToFiler before uploading any chunk. It returns the parsed tag set.
 func validatePutHeaders(r *http.Request) (map[string]string, s3err.ErrorCode) {
-	// Appending is not supported, and a plain write would replace the object
-	// with the appended bytes. Presigners hoist the offset into the query.
-	if len(r.Header.Values(s3_constants.AmzWriteOffsetBytes)) > 0 || hasQueryKey(parseRequestQuery(r), s3_constants.AmzWriteOffsetBytes) {
+	if writeOffsetRequested(r) {
 		return nil, s3err.ErrNotImplemented
 	}
 	if sc := r.Header.Get(s3_constants.AmzStorageClass); sc != "" && !validateStorageClass(sc) {
@@ -1955,6 +1953,12 @@ func parseRequestQuery(r *http.Request) url.Values {
 		return nil
 	}
 	return r.URL.Query()
+}
+
+// Appending is not supported, and a plain write would replace the object
+// with the appended bytes. Presigners hoist the offset into the query.
+func writeOffsetRequested(r *http.Request) bool {
+	return len(r.Header.Values(s3_constants.AmzWriteOffsetBytes)) > 0 || hasQueryKey(parseRequestQuery(r), s3_constants.AmzWriteOffsetBytes)
 }
 
 func hasQueryKey(query url.Values, key string) bool {

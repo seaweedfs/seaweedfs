@@ -186,6 +186,25 @@ func TestPutObjectRejectsWriteOffsetInQuery(t *testing.T) {
 	}
 }
 
+// A part copy refuses an append offset whether it would copy raw chunks or
+// re-stream the source.
+func TestCopyObjectPartRejectsWriteOffset(t *testing.T) {
+	for _, target := range []string{"/b/o?partNumber=1&uploadId=u", "/b/o?partNumber=1&uploadId=u&X-Amz-Write-Offset-Bytes=0"} {
+		t.Run(target, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, target, nil)
+			req.Header.Set("X-Amz-Copy-Source", "/src/obj")
+			if !strings.Contains(target, "Offset") {
+				req.Header.Set(s3_constants.AmzWriteOffsetBytes, "0")
+			}
+			rec := httptest.NewRecorder()
+
+			(&S3ApiServer{}).CopyObjectPartHandler(rec, req)
+
+			require.Equal(t, http.StatusNotImplemented, rec.Code, rec.Body.String())
+		})
+	}
+}
+
 func TestPutObjectPartRejectsInvalidHeadersBeforeReadingBody(t *testing.T) {
 	for _, h := range invalidPutHeaders {
 		t.Run(h.name, func(t *testing.T) {
