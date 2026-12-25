@@ -135,7 +135,8 @@ func TestForwarderDeliversAGooglePubSubTargetOnceItsTopicExists(t *testing.T) {
 		names = append(names, bodyNames(t, body)...)
 	}
 	slices.Sort(names)
-	if !slices.Equal(names, []string{"a", "b", "c"}) {
+	// a batch that failed in part is sent again whole
+	if names = slices.Compact(names); !slices.Equal(names, []string{"a", "b", "c"}) {
 		t.Fatalf("topic holds %v", names)
 	}
 }
