@@ -192,27 +192,28 @@ func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyConten
 		}
 		return store.createIfAbsent(ctx, subDir, name, v)
 	}
+	// An entry that fails keeps the legacy file in place, but not the entries after it.
+	var errs []error
 	for _, identity := range legacy.Identities {
-		if err := createIfAbsent(IamIdentitiesDirectory, identity.Name, identity); err != nil {
-			return err
-		}
+		errs = append(errs, createIfAbsent(IamIdentitiesDirectory, identity.Name, identity))
 	}
 	for _, sa := range legacy.ServiceAccounts {
 		if err := validateServiceAccountId(sa.Id); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
-		if err := createIfAbsent(IamServiceAccountsDirectory, sa.Id, sa); err != nil {
-			return err
-		}
+		errs = append(errs, createIfAbsent(IamServiceAccountsDirectory, sa.Id, sa))
 	}
 	for _, g := range legacy.Groups {
 		g.Name = strings.TrimSpace(g.Name)
 		if g.Name == "" {
-			return fmt.Errorf("group name is required")
+			errs = append(errs, fmt.Errorf("group name is required"))
+			continue
 		}
-		if err := createIfAbsent(IamGroupsDirectory, g.Name, g); err != nil {
-			return err
-		}
+		errs = append(errs, createIfAbsent(IamGroupsDirectory, g.Name, g))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
 	}
 
 	// 4. Rename legacy file

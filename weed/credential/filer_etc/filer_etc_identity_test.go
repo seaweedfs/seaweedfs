@@ -253,3 +253,17 @@ func TestMigrationKeepsChangesMadeAfterTheLoad(t *testing.T) {
 		assert.True(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityOldFile))
 	})
 }
+
+// An entry the migration cannot write must not leave the groups after it only in
+// the legacy file, where a group update cannot find them.
+func TestMigrationWritesTheEntriesAfterOneItCannotWrite(t *testing.T) {
+	ctx := context.Background()
+	store, server := newPolicyTestStoreWithServer(t)
+	setEntry(server, filer.IamConfigDirectory, IamLegacyIdentityFile, []byte(`{"identities":[{"name":"alice"}],"serviceAccounts":[{"id":"sa-legacy","parentUser":"alice"}],"groups":[{"name":"devs","members":["alice"]}]}`))
+
+	_, err := store.LoadConfiguration(ctx)
+	require.NoError(t, err)
+	assert.NotNil(t, storedIdentity(t, server, "alice"))
+	require.NoError(t, store.UpdateGroup(ctx, &iam_pb.Group{Name: "devs"}))
+	assert.True(t, storedFile(server, filer.IamConfigDirectory, IamLegacyIdentityFile))
+}
