@@ -475,6 +475,56 @@ func TestPeerLinkNamesTheOpenFile(t *testing.T) {
 	}
 }
 
+// An earlier file of the new name was looked up here, in a directory this mount
+// does not cache, so the name still leads to that one when the event arrives. A
+// file that took the name after the link or the rename keeps it.
+func TestPeerLinkNamesTheOpenFileOverAnEarlierOne(t *testing.T) {
+	link := func(fake *hardLinkFiler) []*filer_pb.SubscribeMetadataResponse {
+		return linkByPeer(fake, "tmp", "final")
+	}
+	for name, v := range map[string]struct {
+		change func(fake *hardLinkFiler) []*filer_pb.SubscribeMetadataResponse
+		later  bool
+	}{
+		"linked": {change: link},
+		"moved there from a name not known here": {change: func(fake *hardLinkFiler) []*filer_pb.SubscribeMetadataResponse {
+			linked := linkByPeer(fake, "tmp", "other")
+			return []*filer_pb.SubscribeMetadataResponse{linked[0], peerRename(fake, "other", "final")}
+		}},
+		"taken by a later file": {change: link, later: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs, fake, fh, inode := openLinkTestFile(t)
+			storeFinal := func(number uint64) {
+				fake.mu.Lock()
+				defer fake.mu.Unlock()
+				fake.store(&filer_pb.Entry{Name: "final", Attributes: &filer_pb.FuseAttributes{Inode: number, Crtime: 1}})
+			}
+			storeFinal(43)
+			holder := wfs.inodeToPath.Lookup("/final", 1, false, false, 43, true)
+			deliverPeerDelete(t, wfs, peerDelete(t, fake, "final"))
+			events := v.change(fake)
+			if v.later {
+				peerDelete(t, fake, "final")
+				storeFinal(44)
+			}
+			for _, event := range events {
+				deliverPeerDelete(t, wfs, event)
+			}
+			if v.later {
+				wantInodeAt(t, wfs, "/final", holder)
+				return
+			}
+			wantInodeAt(t, wfs, "/final", inode)
+			peerUnlink(t, wfs, fake, "tmp")
+			if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+				t.Fatalf("flush after the first name went: %v", code)
+			}
+			wantChunks(t, "/final", fake.stored("final"), 1, 2)
+		})
+	}
+}
+
 // Another mount renames a name of a hard-linked file and puts a new file there.
 // When a flush here found the file gone from the name and a lookup gave it to
 // the new file, the late event of the rename leaves the new file where it is.

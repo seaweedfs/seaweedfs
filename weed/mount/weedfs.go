@@ -2117,16 +2117,28 @@ func (wfs *WFS) nameOpenHardLink(event meta_cache.EntryInvalidation) {
 	if len(handles) == 0 {
 		return
 	}
+	at := event.HardLinkId
 	if dir, _ := name.DirAndName(); wfs.metaCache.IsDirectoryCached(util.FullPath(dir)) {
 		// The cache may be several events ahead of this one.
 		entry, _, err := wfs.metaCache.FindEntry(context.Background(), name)
-		if err != nil || !bytes.Equal(entry.HardLinkId, event.HardLinkId) {
+		if err != nil {
 			return
 		}
-		// What the kernel still knows by the name is a file removed before.
-		if taken && wfs.inodeToPath.RemovePathOf(holder, name) {
-			wfs.invalidateKernelEntry(name)
+		at = entry.HardLinkId
+	} else if taken {
+		// A file seen here before the event has the name, or one seen since.
+		entry, _, err := wfs.lookupOwnerEntry(context.Background(), name)
+		if err != nil {
+			return
 		}
+		at = entry.GetHardLinkId()
+	}
+	if !bytes.Equal(at, event.HardLinkId) {
+		return
+	}
+	// What the kernel still knows by the name is a file removed before.
+	if taken && wfs.inodeToPath.RemovePathOf(holder, name) {
+		wfs.invalidateKernelEntry(name)
 	}
 	for _, fh := range handles {
 		if wfs.nameOpenHandle(fh, name, event.TsNs) {
