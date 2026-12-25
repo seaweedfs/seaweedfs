@@ -3,6 +3,7 @@ package mount
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	hpb "github.com/seaweedfs/seaweedfs/weed/pb/mount_handover_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -23,7 +24,9 @@ import (
 //	dirStates.fileInode, fileInodeNs        dropped: the next lookup of the directory tells it.
 //	dirPaths                                rebuilt from dirStates and the primary path.
 //	wasCachedDirs, wasCachedOrder, wasCachedGen dropped: a hint for rebuilding dropped listings.
-//	lostNames, lostNamesSwept               dropped: what is noted there matters for a second.
+//	lostNames                               crosses, and its second begins anew: the kernel still
+//	                                        resolves paths by the names lost during the handover.
+//	lostNamesSwept                          dropped: the next lost name sweeps.
 //	forgotten, forgottenInodes              cross when the importer retains them (-nfsExport):
 //	                                        a handle the NFS server holds resolves through them.
 //	inodes                                  rebuilt: the new process counts from its own start.
@@ -45,6 +48,12 @@ func (i *InodeToPath) exportHandover(e *handoverEncoder) error {
 		}
 		if d, isDir := i.dirStates[inode]; isDir {
 			rec.IsDir, rec.Subdirs = true, d.subdirCount
+		}
+		if lost, found := i.lostNames[inode]; found {
+			rec.LostName = &hpb.LostName{}
+			for user := range lost.refused {
+				rec.LostName.Told = append(rec.LostName.Told, &hpb.LostNameUser{Pid: user.pid, Name: user.name})
+			}
 		}
 		for _, p := range ie.appendPaths(nil) {
 			if mapped, found := i.path2inode[p]; found && mapped == inode {
@@ -103,6 +112,7 @@ type handoverInodeTable struct {
 	path2inode map[util.FullPath]uint64
 	dirStates  map[uint64]*dirState
 	dirPaths   map[util.FullPath]*dirState
+	lostNames  map[uint64]lostName
 	fixups     []*hpb.NameFixup
 	forgotten  []*hpb.Forgotten
 }
@@ -113,6 +123,7 @@ func newHandoverInodeTable() *handoverInodeTable {
 		path2inode: make(map[util.FullPath]uint64),
 		dirStates:  make(map[uint64]*dirState),
 		dirPaths:   make(map[util.FullPath]*dirState),
+		lostNames:  make(map[uint64]lostName),
 	}
 }
 
@@ -139,6 +150,13 @@ func (t *handoverInodeTable) addInode(rec *hpb.Inode) error {
 			t.dirPaths[ie.path] = d
 		}
 	}
+	if rec.LostName != nil {
+		told := make(map[lostNameUser]bool, len(rec.LostName.Told))
+		for _, user := range rec.LostName.Told {
+			told[lostNameUser{user.Pid, user.Name}] = true
+		}
+		t.lostNames[rec.Inode] = lostName{refused: told}
+	}
 	return nil
 }
 
@@ -160,8 +178,13 @@ func (i *InodeToPath) installHandover(t *handoverInodeTable) {
 			t.path2inode[util.FullPath(f.Path)] = f.Inode
 		}
 	}
+	now := time.Now()
+	for inode, lost := range t.lostNames {
+		t.lostNames[inode] = lostName{now, lost.refused}
+	}
 	i.Lock()
 	defer i.Unlock()
+	i.lostNames = t.lostNames
 	i.inode2path = t.inode2path
 	i.path2inode = t.path2inode
 	i.dirStates = t.dirStates

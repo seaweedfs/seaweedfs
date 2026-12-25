@@ -346,6 +346,11 @@ type WFS struct {
 	// see handover_quiesce.go.
 	background backgroundGate
 
+	// kernelNotifies is the gate of what has the kernel drop a lookup or pages,
+	// which a handover closes while no request is served. See
+	// handover_quiesce.go.
+	kernelNotifies kernelNotifyGate
+
 	// entryChanged is notified of every applied metadata event, for a front
 	// end that has to push invalidations to its own client.
 	entryChangeMu   sync.RWMutex
@@ -1520,9 +1525,11 @@ func (wfs *WFS) invalidateKernelEntry(path util.FullPath) {
 	if !found {
 		return
 	}
-	if status := kernelEntryNotify(server, dirInode, name); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
-		glog.V(4).Infof("invalidate kernel lookup of %s: %v", path, status)
-	}
+	wfs.sendKernelNotify(func() {
+		if status := kernelEntryNotify(server, dirInode, name); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+			glog.V(4).Infof("invalidate kernel lookup of %s: %v", path, status)
+		}
+	})
 }
 
 // invalidateKernelEntrySoon is invalidateKernelEntry for a name taken off its

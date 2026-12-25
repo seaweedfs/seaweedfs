@@ -77,6 +77,79 @@ func (wfs *WFS) BackgroundQuiesced() bool {
 	return g.closed
 }
 
+// kernelNotifyGate keeps back what has the kernel drop a lookup or a file's
+// pages while a handover has the FUSE server stopped. The kernel takes the
+// lock of the directory, or of the page, for that, and whoever holds it may
+// wait for a request that no one serves before the successor does. The
+// notification would wait as long, and with it all others and the invalidation
+// worker, which the export waits for.
+type kernelNotifyGate struct {
+	// sending is held while the kernel takes one, as the FUSE server sends one
+	// at a time as well. Those waiting for it see closed before they are sent.
+	sending sync.Mutex
+	mu      sync.Mutex
+	closed  bool
+	held    []func()
+	// pages has the inodes whose pages one that was not sent yet will drop.
+	pages sync.Map
+}
+
+// sendKernelNotify runs notify, or keeps it for releaseKernelNotifies while the
+// gate is closed.
+func (wfs *WFS) sendKernelNotify(notify func()) {
+	g := &wfs.kernelNotifies
+	g.sending.Lock()
+	defer g.sending.Unlock()
+	g.mu.Lock()
+	closed := g.closed
+	if closed {
+		g.held = append(g.held, notify)
+	}
+	g.mu.Unlock()
+	if !closed {
+		notify()
+	}
+}
+
+// holdKernelNotifies closes the gate and waits until the kernel has taken what
+// is being sent, for which requests have to be served still. On ctx expiry the
+// gate stays closed, and the caller reopens it with releaseKernelNotifies when
+// it gives up.
+func (wfs *WFS) holdKernelNotifies(ctx context.Context) error {
+	g := &wfs.kernelNotifies
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+	for !g.sending.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+	g.sending.Unlock()
+	return nil
+}
+
+// releaseKernelNotifies reopens the gate and sends what was kept back, for
+// which requests have to be served again. The channel it returns is closed when
+// the kernel has taken all.
+func (wfs *WFS) releaseKernelNotifies() <-chan struct{} {
+	g := &wfs.kernelNotifies
+	g.mu.Lock()
+	held := g.held
+	g.closed, g.held = false, nil
+	g.mu.Unlock()
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		for _, notify := range held {
+			wfs.sendKernelNotify(notify)
+		}
+	}()
+	return sent
+}
+
 // PauseMetadataFollow ends the metadata subscription, for a handover. It fails
 // if the subscription goroutine did not end in time; the caller must not
 // export state then, as that goroutine may still change the meta cache.

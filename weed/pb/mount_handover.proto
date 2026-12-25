@@ -63,6 +63,18 @@ message Inode {
     repeated string extra = 4; // other names of a hard link
     bool is_dir = 5;
     int32 subdirs = 6;
+    LostName lost_name = 7;   // set if another client just took a name from it
+}
+
+// The kernel may still resolve a path by the lost name, and is told once per
+// thread to look it up again. These threads were told.
+message LostName {
+    repeated LostNameUser told = 1;
+}
+
+message LostNameUser {
+    uint32 pid = 1;
+    string name = 2; // what it wants in the directory, if its pid is not known
 }
 
 message NameFixup {

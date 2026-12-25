@@ -788,6 +788,50 @@ func TestHandoverImportSkipsUnknownFields(t *testing.T) {
 	}
 }
 
+// The kernel resolves a path by a name another client took away until the
+// process before has told it. So the notes of these names cross, whatever
+// their age, and hold for a second from then. A thread told to look the path
+// up again is not told twice: its call would fail.
+func TestHandoverCarriesTheLostNames(t *testing.T) {
+	src, dst := newHandoverWFS(t), newHandoverWFS(t)
+	fx := populateForHandover(t, src)
+	it := src.inodeToPath
+	dir := it.Lookup("/b", time.Now().Unix(), true, false, 0, true)
+	it.LoseName(fx.file, dir)
+	if !it.OpenedByLostName(fx.file, 7) || !it.CreatedByLostName(dir, "x", 0) {
+		t.Fatal("the names are not lost before the handover")
+	}
+	for inode, lost := range it.lostNames {
+		it.lostNames[inode] = lostName{lost.at.Add(-2 * lostNameWait), lost.refused}
+	}
+	if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+
+	it = dst.inodeToPath
+	for _, c := range []struct {
+		what      string
+		got, want bool
+	}{
+		{"open by a thread that was told", it.OpenedByLostName(fx.file, 7), false},
+		{"open by another thread", it.OpenedByLostName(fx.file, 8), true},
+		{"its second open", it.OpenedByLostName(fx.file, 8), false},
+		{"open of a file that kept its name", it.OpenedByLostName(fx.unlinked, 8), false},
+		{"create of a name that was told of", it.CreatedByLostName(dir, "x", 0), false},
+		{"create of another name", it.CreatedByLostName(dir, "y", 0), true},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s: sent back to look up again: %v, want %v", c.what, c.got, c.want)
+		}
+	}
+	for inode, lost := range it.lostNames {
+		it.lostNames[inode] = lostName{lost.at.Add(-2 * lostNameWait), lost.refused}
+	}
+	if it.OpenedByLostName(fx.file, 9) {
+		t.Error("the note does not end")
+	}
+}
+
 // Every field of the structures a handover touches has a place in the
 // classification written next to its type. Adding a field fails here until it
 // is classified in the code comment and in handover_*.go.
@@ -809,7 +853,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses",
 			"cacheMetaTtlSec": "config", "inode2path": "crosses", "path2inode": "rebuilt", "dirStates": "crosses",
 			"dirPaths": "rebuilt", "wasCachedDirs": "dropped", "wasCachedOrder": "dropped", "wasCachedGen": "dropped",
-			"lostNames": "dropped", "lostNamesSwept": "dropped",
+			"lostNames": "crosses", "lostNamesSwept": "dropped",
 		},
 		"InodeEntry": {"path": "crosses", "nlookup": "crosses", "extraPaths": "crosses"},
 		"dirState": {
