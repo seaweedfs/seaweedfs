@@ -681,7 +681,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "SSE rename", oldPath, newPath)
 		defer unlock()
 	} else if wfs.option.SSES3CSIWrite || (oldEntry != nil && oldEntry.IsDirectory) {
-		defer wfs.lockDirRename(oldPath)()
+		defer wfs.lockDirRename(oldPath, newPath)()
 	}
 
 	// Acquire DLM locks on both old and new paths to prevent another mount
@@ -1045,12 +1045,12 @@ func (wfs *WFS) publishHeld(fh *FileHandle, metadataTimeout time.Duration) fuse.
 	return wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataTimeout)
 }
 
-// lockDirRename holds dir against creates below it until the returned func:
-// a deferred create the filer does not hold moves only if publishHandlesBelow
-// finds its handle, so one in progress finishes first, and one after it waits
-// and makes its file under the directory's new name.
-func (wfs *WFS) lockDirRename(dir util.FullPath) func() {
-	unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "dir Rename", dir, "")
+// lockDirRename holds a directory's old and new name against creates below them
+// until the returned func: a deferred create the filer does not hold moves only
+// if publishHandlesBelow finds its handle, so one in progress finishes first,
+// and one after it waits and makes its file under the directory's new name.
+func (wfs *WFS) lockDirRename(names ...util.FullPath) func() {
+	unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "dir Rename", names...)
 	return unlock
 }
 
@@ -1101,19 +1101,27 @@ func (wfs *WFS) lockCreateDir(dirInode uint64, name string) (util.FullPath, func
 	}
 }
 
-// renamedMeanwhile reports whether the directory dirInode is not at dir any
-// more, and sets dir to where it is. The filer moves what is in a directory
-// before the mount follows: a rename in progress here is waited for, and only
-// a create of name besides.
-func (wfs *WFS) renamedMeanwhile(dirInode uint64, dir *util.FullPath, name string) bool {
-	unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "Lookup", "", dir.Child(name))
-	unlock()
-	now, status := wfs.inodeToPath.GetPath(dirInode)
-	if status != fuse.OK || now == *dir {
-		return false
+// renamedMeanwhile is for a name that was not found in the directory dirInode,
+// at dir: the filer and the mount do not move what is in a directory at the same
+// moment. It waits for a rename in progress here, and only for a create of name
+// besides, sets dir to where the directory is then, and reports whether to look
+// for the name again.
+func (wfs *WFS) renamedMeanwhile(ctx context.Context, dirInode uint64, dir *util.FullPath, name string) (again bool, code fuse.Status) {
+	was, ended := *dir, make(chan bool, 1)
+	go func() {
+		unlock, waited := filer.LockEntryPaths(wfs.dirRenameTable(), "Lookup", "", was.Child(name))
+		unlock()
+		ended <- waited
+	}()
+	select {
+	case again = <-ended:
+	case <-ctx.Done():
+		return false, fuse.EINTR
 	}
-	*dir = now
-	return true
+	if now, status := wfs.inodeToPath.GetPath(dirInode); status == fuse.OK && now != was {
+		*dir, again = now, true
+	}
+	return again, fuse.OK
 }
 
 func (wfs *WFS) dirRenameTable() *util.LockTable[util.FullPath] {

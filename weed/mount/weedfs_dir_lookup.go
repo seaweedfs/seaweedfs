@@ -50,7 +50,14 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 
 	// Use shared lookup logic that checks cache first, then filer if needed
 	localEntry, version, status := wfs.lookupEntry(ctx, fullFilePath)
-	for status == fuse.ENOENT && dirPath != "" && wfs.renamedMeanwhile(header.NodeId, &dirPath, name) {
+	for try := 0; status == fuse.ENOENT && dirPath != "" && try < 10; try++ {
+		again, code := wfs.renamedMeanwhile(ctx, header.NodeId, &dirPath, name)
+		if code != fuse.OK {
+			return code
+		}
+		if !again {
+			break
+		}
 		fullFilePath = dirPath.Child(name)
 		localEntry, version, status = wfs.lookupEntry(ctx, fullFilePath)
 	}

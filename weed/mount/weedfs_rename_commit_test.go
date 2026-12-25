@@ -256,13 +256,21 @@ func TestLargeRenameIsAppliedAsItsResponsesCome(t *testing.T) {
 	defer func(limit int) { maxHeldRenameBytes = limit }(maxHeldRenameBytes)
 	maxHeldRenameBytes = 1
 	wfs, fake, dirInode, runInode, _ := newRenameCommitWFS(t)
+	looked := make(chan fuse.Status, 1)
 	fake.beforeCommit = func() error {
 		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
 			if path, _ := wfs.inodeToPath.GetPath(runInode); path == "/checkpoints/run.done" {
+				// the filer does not have at its new name what is in it yet
+				go func() { looked <- wfs.Lookup(nil, &fuse.InHeader{NodeId: runInode}, "model.bin", &fuse.EntryOut{}) }()
+				if !stillWaiting(looked) {
+					t.Error("a lookup did not wait for the end")
+					looked <- fuse.ENOENT
+				}
 				return nil
 			}
 		}
 		t.Error("the responses waited for the end")
+		looked <- fuse.ENOENT
 		return nil
 	}
 
@@ -270,6 +278,9 @@ func TestLargeRenameIsAppliedAsItsResponsesCome(t *testing.T) {
 		t.Fatalf("Rename = %v, want OK", st)
 	}
 	checkMovedWithDirectory(t, fake, 0)
+	if st := waitStatus(t, "Lookup", looked); st != fuse.OK {
+		t.Errorf("Lookup = %v, want OK", st)
+	}
 }
 
 // The filer has moved what is in a directory before the mount follows. A name
@@ -286,18 +297,30 @@ func TestLookupInADirectoryTheFilerHasMoved(t *testing.T) {
 			looked <- fuse.ENOENT
 		}
 	}
-	var unlockNext func()
+	next := make(chan func(), 1)
 	fake.beforeCommit = func() error {
 		fake.swapEntries(nil)
+		cancel, interrupted := make(chan struct{}), make(chan fuse.Status, 1)
+		go func() { interrupted <- wfs.Lookup(cancel, &fuse.InHeader{NodeId: runInode}, name, &fuse.EntryOut{}) }()
+		if !stillWaiting(interrupted) {
+			t.Error("the lookup to interrupt did not wait for the rename")
+			interrupted <- fuse.EINTR
+		}
+		close(cancel)
+		if st := waitStatus(t, "the interrupted lookup", interrupted); st != fuse.EINTR {
+			t.Errorf("the interrupted lookup = %v, want EINTR", st)
+		}
 		go func() { looked <- wfs.Lookup(nil, &fuse.InHeader{NodeId: runInode}, name, &out) }()
 		checkWaits()
-		unlockNext = wfs.lockDirRename("/checkpoints/run.done")
+		go func() { next <- wfs.lockDirRename("/checkpoints/run.done") }()
+		time.Sleep(20 * time.Millisecond) // for the next rename to wait for this one
 		return nil
 	}
 
 	if st := renameFile(wfs, dirInode, dirInode, "run", "run.done"); st != fuse.OK {
 		t.Fatalf("Rename = %v, want OK", st)
 	}
+	unlockNext := <-next
 	entry := fake.stored("/checkpoints/run.done/" + name)
 	fake.swapEntries(map[util.FullPath]*filer_pb.Entry{"/checkpoints/run.last/" + name: entry})
 	checkWaits()
@@ -310,6 +333,11 @@ func TestLookupInADirectoryTheFilerHasMoved(t *testing.T) {
 	}
 	if st := wfs.Lookup(nil, &fuse.InHeader{NodeId: runInode}, "other.bin", &fuse.EntryOut{}); st != fuse.ENOENT {
 		t.Errorf("Lookup of a name that does not exist = %v, want ENOENT", st)
+	}
+	// a rename that ended before the lookup came to wait for it
+	dir := util.FullPath("/checkpoints/run")
+	if again, _ := wfs.renamedMeanwhile(context.Background(), runInode, &dir, name); !again || dir != "/checkpoints/run.last" {
+		t.Errorf("look again: %v, at %s, want true, /checkpoints/run.last", again, dir)
 	}
 }
 
