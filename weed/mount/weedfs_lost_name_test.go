@@ -641,7 +641,7 @@ func TestFlushOfALinkThatMovedOverAFileSeenBefore(t *testing.T) {
 		r.fake.mu.Unlock()
 		r.wfs.inodeToPath.InvalidateChildrenCache("/")
 		r.wfs.inodeToPath.Lookup("/final", 1, false, false, 43, true)
-		_, flush := r.openForAWhile(call)
+		fh, flush := r.openForAWhile(call)
 		events := []*filer_pb.SubscribeMetadataResponse{r.renameOnFiler("other", "final", 77), peerDelete(t, r.fake, "tmp")}
 		time.AfterFunc(20*time.Millisecond, func() {
 			for _, event := range events {
@@ -652,6 +652,19 @@ func TestFlushOfALinkThatMovedOverAFileSeenBefore(t *testing.T) {
 			t.Fatalf("%s: %v", call, code)
 		}
 		wantStored(t, r.fake, "final", 2, 1)
+		// It moves on. The table has the other file at the name that this flush
+		// is refused at, which does not say that the event has come.
+		fh.UpdateEntry(func(e *filer_pb.Entry) {
+			e.Chunks = append(e.Chunks, linkHandleChunk(3, 200))
+			e.Attributes.FileSize = 300
+		})
+		fh.dirtyMetadata.Store(true)
+		moved := r.renameOnFiler("final", "last", 77)
+		time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, moved) })
+		if code := flush(); code != fuse.OK {
+			t.Fatalf("%s after the second rename: %v", call, code)
+		}
+		wantStored(t, r.fake, "last", 3, 1)
 	}
 }
 
