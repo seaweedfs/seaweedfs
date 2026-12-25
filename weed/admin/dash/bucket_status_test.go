@@ -88,3 +88,31 @@ func TestBucketAPIStatusCodes(t *testing.T) {
 		assert.Equal(t, tc.want, w.Code, "%s %s%s: %s", tc.name, tc.bucket, tc.body, w.Body.String())
 	}
 }
+
+type unconfiguredTestFiler struct{ statusTestFiler }
+
+func (unconfiguredTestFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return nil, errors.New("configuration unavailable")
+}
+
+// Without the filer's bucket folder, a miss in the default one proves nothing.
+func TestBucketAPINoNotFoundWithoutBucketFolder(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, unconfiguredTestFiler{})
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+
+	admin := newVolumeServersTestAdmin(t, volumeAccessTestTopology())
+	admin.cachedFilers = []string{string(dashAuthAddress(listener.Addr().String()))}
+	admin.lastFilerUpdate = time.Now()
+	admin.filerCacheExpiration = time.Hour
+
+	for name, handler := range map[string]http.HandlerFunc{"details": admin.ShowBucketDetails, "lifecycle": admin.ShowBucketLifecycle} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		handler(w, mux.SetURLVars(r, map[string]string{"bucket": "missing"}))
+		assert.Equal(t, http.StatusInternalServerError, w.Code, "%s: %s", name, w.Body.String())
+	}
+}
