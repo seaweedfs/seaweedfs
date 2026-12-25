@@ -81,8 +81,7 @@ func (iama *IamApiServer) UpdateGroup(s3cfg *iam_pb.S3ApiConfiguration, values u
 				return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("Disabled must be 'true' or 'false'")}
 			}
 			newName := values.Get("NewGroupName")
-			rename := newName != "" && newName != g.Name
-			if rename {
+			if newName != "" && newName != g.Name {
 				if err := credential.ValidateUserOrGroupName(newName); err != nil {
 					return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
 				}
@@ -91,16 +90,10 @@ func (iama *IamApiServer) UpdateGroup(s3cfg *iam_pb.S3ApiConfiguration, values u
 						return resp, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("group %s already exists", newName)}
 					}
 				}
+				g.Name = newName
 			}
 			if disabled != "" {
 				g.Disabled = disabled == "true"
-			}
-			if rename {
-				oldName := g.Name
-				g.Name = newName
-				if err := migrateGroupInlinePolicies(iama, oldName, newName); err != nil {
-					glog.Warningf("Failed to migrate inline policies for group rename %s -> %s: %v", oldName, newName, err)
-				}
 			}
 			return resp, nil
 		}

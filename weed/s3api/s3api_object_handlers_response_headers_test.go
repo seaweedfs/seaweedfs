@@ -65,3 +65,34 @@ func TestSetResponseHeadersFiltersInternalExtendedKeys(t *testing.T) {
 		}
 	}
 }
+
+// Header names are compared without case on the wire, so an SSE header the
+// entry stores under its own spelling must not go out a second time.
+func TestObjectHeadersSendEachSSEHeaderOnce(t *testing.T) {
+	s3a := &S3ApiServer{}
+	entry := &filer_pb.Entry{
+		Name:       "object",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 100},
+		Extended: map[string][]byte{
+			s3_constants.AmzServerSideEncryptionCustomerAlgorithm: []byte("AES256"),
+			s3_constants.AmzServerSideEncryptionCustomerKeyMD5:    []byte("a2V5bWQ1"),
+		},
+	}
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodHead, "/bucket/object", nil)
+	s3a.setResponseHeaders(w, r, entry, 8)
+	s3a.addSSEResponseHeadersFromEntry(w, r, entry, s3_constants.SSETypeC)
+
+	for _, name := range []string{s3_constants.AmzServerSideEncryptionCustomerAlgorithm, s3_constants.AmzServerSideEncryptionCustomerKeyMD5} {
+		var values []string
+		for key, v := range w.Header() {
+			if strings.EqualFold(key, name) {
+				values = append(values, v...)
+			}
+		}
+		if len(values) != 1 {
+			t.Errorf("%s sent %d times: %q", name, len(values), values)
+		}
+	}
+}

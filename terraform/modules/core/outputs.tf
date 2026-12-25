@@ -5,12 +5,12 @@ output "nodes" {
 }
 
 output "master_peers" {
-  description = "Comma-separated master peer list (address:port), as passed to -peers / -mserver / -master."
+  description = "Comma-separated master peer list (address:port, or address:port.grpcPort with a custom gRPC port), as passed to -peers / -mserver / -master."
   value       = local.master_peers
 }
 
 output "first_filer" {
-  description = "address:port of the lexically-first filer node (default S3 target)."
+  description = "address:port (address:port.grpcPort with a custom gRPC port) of the lexically-first filer node (default S3 target)."
   value       = local.first_filer
 }
 
