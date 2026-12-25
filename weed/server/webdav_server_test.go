@@ -2553,6 +2553,39 @@ func TestConditionalPutReplacesOnlyTheCheckedFile(t *testing.T) {
 	}
 }
 
+// vanishingFiler loses an entry once it has been looked up
+type vanishingFiler struct{ *uploadFiler }
+
+func (f vanishingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	resp, err := f.uploadFiler.LookupDirectoryEntry(ctx, req)
+	delete(f.existing, string(util.NewFullPath(req.Directory, req.Name)))
+	return resp, err
+}
+
+// A DELETE whose file is removed after its precondition was checked, before
+// the delete looks it up, answers 412 for If-Match and 404 otherwise.
+func TestConditionalDeleteOfAFileRemovedAfterTheCheck(t *testing.T) {
+	for _, c := range []struct {
+		header, value string
+		status        int
+	}{
+		{"If-Match", "*", http.StatusPreconditionFailed},
+		{"If-Match", `"aabb"`, http.StatusPreconditionFailed},
+		{"If-None-Match", `"other"`, http.StatusNotFound},
+	} {
+		filer := newUploadFiler(t)
+		md5, _ := hex.DecodeString("aabb")
+		filer.existing = map[string]*filer_pb.Entry{"/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Md5: md5}}}
+		req := httptest.NewRequest("DELETE", "/f", nil)
+		req.Header.Set(c.header, c.value)
+		rec := httptest.NewRecorder()
+		davHandler(newTestDavFS(t, vanishingFiler{filer})).ServeHTTP(rec, req)
+		assert.Equal(t, c.status, rec.Code, "%s: %s", c.header, c.value)
+		assert.Nil(t, filer.delReq, "unconditional delete")
+		assert.Nil(t, filer.deleted, "conditional delete")
+	}
+}
+
 // A DELETE with If-Match or If-None-Match deletes only the file it checked:
 // one another writer stored or removed meanwhile is not deleted, and the
 // DELETE answers 412.

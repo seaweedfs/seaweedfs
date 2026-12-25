@@ -206,11 +206,13 @@ type putOutcomeWriter struct {
 	http.ResponseWriter
 	outcome   *putOutcome
 	noContent bool
+	deleting  bool
 }
 
 func (w *putOutcomeWriter) WriteHeader(code int) {
-	// webdav.Handler answers a failed open with 404, and a failed Close with 405
-	if w.outcome.refused {
+	// webdav.Handler answers a failed open with 404, and a failed Close with
+	// 405; a DELETE answers 404 for a file removed after its If-Match held
+	if w.outcome.refused || w.deleting && code == http.StatusNotFound && w.outcome.ifMatch != "" {
 		code, w.noContent = http.StatusPreconditionFailed, true
 	}
 	// the X-OC-Mtime was applied when the entry was created or its content
@@ -529,7 +531,7 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			outcome.mtime = parseOCMtime(r.Header.Get("X-OC-Mtime"))
 			r.Body = putBody{ReadCloser: r.Body, outcome: outcome}
 		}
-		w = &putOutcomeWriter{ResponseWriter: w, outcome: outcome}
+		w = &putOutcomeWriter{ResponseWriter: w, outcome: outcome, deleting: r.Method == "DELETE"}
 		r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, outcome))
 	}
 	// RFC 4918 10.6: a missing Overwrite header means T, but webdav.Handler
