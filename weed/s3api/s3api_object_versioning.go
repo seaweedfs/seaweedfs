@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -923,7 +924,26 @@ func (p listedPage) find(name string) (entry *filer_pb.Entry, known bool) {
 	if found {
 		return p.entries[i], true
 	}
-	return nil, i < len(p.entries) || p.isLast
+	return nil, p.isLast || i < len(p.entries) &&
+		(sortsBeforeInAnyOrder(name, p.entries[i].Name) || sortsBeforeInAnyOrder(name, p.entries[len(p.entries)-1].Name))
+}
+
+// sortsBeforeInAnyOrder reports whether a sorts before b both by bytes and by
+// ArangoDB's ICU order, which puts `_` before `.` and folds case and accents.
+// The two agree only where a and b first differ at ASCII letters or digits.
+func sortsBeforeInAnyOrder(a, b string) bool {
+	k := 0
+	for k < len(a) && k < len(b) && a[k] == b[k] {
+		k++
+	}
+	if k == len(a) || k == len(b) || !isASCIIAlnum(a[k]) || !isASCIIAlnum(b[k]) {
+		return false
+	}
+	return a[k] < b[k] && unicode.ToLower(rune(a[k])) < unicode.ToLower(rune(b[k]))
+}
+
+func isASCIIAlnum(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
 }
 
 // processRegularFile handles a regular file entry (pre-versioning or suspended-versioning object)
