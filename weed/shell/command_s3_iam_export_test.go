@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+const readPolicyForTest = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}`
 
 // iamBackupTestServer keeps the policies apart from the configuration, as the
 // filer does.
@@ -50,7 +53,7 @@ func (s *iamBackupTestServer) PutPolicy(_ context.Context, req *iam_pb.PutPolicy
 }
 
 func TestS3IamExportAndImportCarryPolicies(t *testing.T) {
-	const read, write = `{"Version":"2012-10-17","Statement":[]}`, `{"Statement":[]}`
+	const read, write = readPolicyForTest, `{"Version":"2012-10-17","Statement":{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/*"}}`
 	backup := filepath.Join(t.TempDir(), "backup.json")
 	source := newUserDeleteTestCommandEnv(t, &iamBackupTestServer{
 		users:    []string{"alice"},
@@ -72,17 +75,21 @@ func TestS3IamExportAndImportCarryPolicies(t *testing.T) {
 }
 
 func TestS3IamImportWritesNothingWhenAPolicyIsInvalid(t *testing.T) {
-	for _, broken := range []string{`{`, `null`} {
+	for _, broken := range []string{`{`, `null`, `{"Version":"2012-10-17","Statement":[]}`} {
 		backup := filepath.Join(t.TempDir(), "backup.json")
-		content := `{"identities":[{"name":"alice"}],"policies":[{"name":"read","content":"{\"Statement\":[]}"},{"name":"broken","content":"` + broken + `"}]}`
-		require.NoError(t, os.WriteFile(backup, []byte(content), 0600))
+		content, err := json.Marshal(map[string]any{
+			"identities": []map[string]string{{"name": "alice"}},
+			"policies":   []map[string]string{{"name": "read", "content": readPolicyForTest}, {"name": "broken", "content": broken}},
+		})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(backup, content, 0600))
 		restored := &iamBackupTestServer{
 			users:    []string{"bob"},
 			policies: map[string]string{"read": "earlier"},
 		}
 
 		var output bytes.Buffer
-		err := (&commandS3IAMImport{}).Do([]string{"-file", backup, "-apply"}, newUserDeleteTestCommandEnv(t, restored), &output)
+		err = (&commandS3IAMImport{}).Do([]string{"-file", backup, "-apply"}, newUserDeleteTestCommandEnv(t, restored), &output)
 
 		require.ErrorContains(t, err, "policy broken", broken)
 		assert.Equal(t, []string{"bob"}, restored.users, broken)

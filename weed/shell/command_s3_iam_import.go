@@ -2,7 +2,6 @@ package shell
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -72,8 +71,7 @@ func (c *commandS3IAMImport) Do(args []string, commandEnv *CommandEnv, writer io
 		if err := credential.ValidatePolicyName(policy.Name); err != nil {
 			return err
 		}
-		var document policy_engine.PolicyDocument
-		if err := json.Unmarshal([]byte(policy.Content), &document); err != nil {
+		if _, err := policy_engine.ParsePolicy(policy.Content); err != nil {
 			return fmt.Errorf("policy %s: %w", policy.Name, err)
 		}
 	}
