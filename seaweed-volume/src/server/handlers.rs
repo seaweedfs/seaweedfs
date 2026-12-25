@@ -558,6 +558,18 @@ pub(crate) struct NeedlePath<'a> {
     pub filename: Option<&'a str>,
 }
 
+/// The request path percent-decoded once, as Go's r.URL.Path. None for a
+/// malformed escape, which Go answers 400.
+fn decode_path(path: &str) -> Option<String> {
+    let mut parts = path.split('%');
+    let mut decoded = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        decoded.extend(hex::decode(part.get(..2)?).ok()?);
+        decoded.extend_from_slice(&part.as_bytes()[2..]);
+    }
+    Some(String::from_utf8_lossy(&decoded).into_owned())
+}
+
 /// Split a needle URL path into volume id, file id, extension and filename.
 ///
 /// Dispatches on the slash count like Go's `parseURLPath`, which is what
@@ -1360,7 +1372,7 @@ fn build_proxy_request_info(
     query_string: &str,
     method: &Method,
 ) -> Option<ProxyRequestInfo> {
-    parse_needle_path(path)?;
+    parse_needle_path(&decode_path(path)?)?;
 
     Some(ProxyRequestInfo {
         method: method.clone(),
@@ -1648,7 +1660,8 @@ async fn get_or_head_handler_inner(
     // this check and the one below. read_and_respond checks it again.
     // Mirrors Go's handleGetRequest.
     if state.memory_pressure.monitored()
-        && let Some(resp) = reject_read_jwt(&state, &headers, request.uri(), request.uri().path())
+        && let Some(path) = decode_path(request.uri().path())
+        && let Some(resp) = reject_read_jwt(&state, &headers, request.uri(), &path)
     {
         return resp;
     }
@@ -1685,7 +1698,11 @@ async fn read_and_respond(
     request: Request<Body>,
     reservation: &mut Option<DownloadReservation>,
 ) -> Response {
-    let path = request.uri().path().to_string();
+    // `path` is read here; `raw_path` goes on to another server.
+    let raw_path = request.uri().path().to_string();
+    let Some(path) = decode_path(&raw_path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let method = request.method().clone();
 
     if let Some(resp) = reject_read_jwt(&state, &headers, request.uri(), &path) {
@@ -1706,7 +1723,7 @@ async fn read_and_respond(
             &state,
             request.uri(),
             request.headers(),
-            &path,
+            &raw_path,
             vid,
             &method,
         )
@@ -1718,7 +1735,7 @@ async fn read_and_respond(
             &state,
             request.uri(),
             request.headers(),
-            &path,
+            &raw_path,
             vid,
             &method,
             size,
@@ -1741,7 +1758,7 @@ async fn read_and_respond(
             &state,
             request.uri(),
             request.headers(),
-            &path,
+            &raw_path,
             vid,
             &method,
         )
@@ -2171,7 +2188,8 @@ async fn reserve_download(
 /// budget. A missing needle reports false, also a 404; a request it cannot
 /// tell, a malformed path or a volume this server does not hold, reports true.
 async fn read_cookie_matches(state: &Arc<VolumeServerState>, uri: &axum::http::Uri) -> bool {
-    let Some((vid, needle_id, cookie)) = parse_url_path(uri.path()) else {
+    let Some((vid, needle_id, cookie)) = decode_path(uri.path()).and_then(|p| parse_url_path(&p))
+    else {
         return true;
     };
     let Some((_, volume)) = state.store.read().unwrap().find_volume(vid) else {
@@ -3819,7 +3837,7 @@ async fn store_upload(
     request: Request<Body>,
     forward_admitted: &mut bool,
 ) -> Response {
-    let path = request.uri().path().to_string();
+    let raw_path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or("").to_string();
     let method = request.method().clone();
     let headers = request.headers().clone();
@@ -3846,6 +3864,7 @@ async fn store_upload(
             .iter()
             .find(|(name, _)| name == "src")
             .is_some_and(|(_, value)| value == "client");
+    let path = decode_path(&raw_path).unwrap_or_default();
     let (vid, needle_id, cookie) = match parse_url_path(&path) {
         Some(parsed) => parsed,
         None => {
@@ -4717,7 +4736,7 @@ async fn store_upload(
     // state, so they keep it instead of re-deriving it. The ack waits for both.
     let replication = if needs_replication && local_refusal.is_none() {
         let state_clone = state.clone();
-        let path_clone = path.clone();
+        let path_clone = raw_path.clone();
         let query_clone = match replica_jwt {
             // Replicas read a query jwt before the Authorization header.
             Some(_) => without_query_field(&query, "jwt"),
@@ -5079,7 +5098,8 @@ pub async fn delete_handler(
     State(state): State<Arc<VolumeServerState>>,
     request: Request<Body>,
 ) -> Response {
-    let path = request.uri().path().to_string();
+    let raw_path = request.uri().path().to_string();
+    let path = decode_path(&raw_path).unwrap_or_default();
     let del_query = request.uri().query().unwrap_or("").to_string();
     let del_params: ReadQueryParams = serde_urlencoded::from_str(&del_query).unwrap_or_default();
     let headers = request.headers().clone();
@@ -5334,7 +5354,7 @@ pub async fn delete_handler(
                         &state,
                         vid.0,
                         Method::DELETE,
-                        &path,
+                        &raw_path,
                         &replica_query,
                         &replica_headers,
                         None,
@@ -5431,7 +5451,7 @@ pub async fn delete_handler(
             &state,
             vid.0,
             Method::DELETE,
-            &path,
+            &raw_path,
             &replica_query,
             &replica_headers,
             None,
@@ -12422,6 +12442,68 @@ pub(crate) mod tests {
         assert!(head_body.is_empty());
         assert_eq!(headers[header::CONTENT_LENGTH], body.len().to_string());
         assert_eq!(taken(&reads), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn test_request_path_is_percent_decoded_once() {
+        use tower::ServiceExt;
+        const ID: u64 = 0x6e7a_0401;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let stored = put_test_needle(&state, ID, b"body");
+        let key = &stored[3..];
+
+        for path in [
+            format!("/1%2C{key}"),
+            format!("/1%2c{key}"),
+            format!("/1%2F{key}"),
+            format!("/1,{key}%5F0"),
+        ] {
+            let (status, _, body) = send_read(&state, Method::GET, &path, None).await;
+            assert_eq!((status, body), (StatusCode::OK, b"body".to_vec()), "{path}");
+            assert!(build_proxy_request_info(&path, &HeaderMap::new(), "", &Method::GET).is_some());
+        }
+        for (name, disposition) in [
+            ("my%20report.pdf", "inline; filename=\"my report.pdf\""),
+            ("%E4%B8%AD.txt", "inline; filename*=utf-8''%E4%B8%AD.txt"),
+            ("a%2520b.txt", "inline; filename=a%20b.txt"),
+            ("a+b.txt", "inline; filename=a+b.txt"),
+        ] {
+            let path = format!("/1/{key}/{name}");
+            let (status, headers, _) = send_read(&state, Method::GET, &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(headers[header::CONTENT_DISPOSITION], disposition);
+        }
+
+        let router = super::super::volume_server::build_admin_router(state.clone());
+        for method in [Method::GET, Method::POST, Method::DELETE] {
+            for name in ["%zz", "%2", "%"] {
+                let request = Request::builder()
+                    .method(method.clone())
+                    .uri(format!("/1/{key}/{name}"))
+                    .body(Body::from("x"))
+                    .unwrap();
+                let response = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{method} {name}"
+                );
+            }
+        }
+        for (method, status) in [
+            (Method::POST, StatusCode::CREATED),
+            (Method::DELETE, StatusCode::ACCEPTED),
+        ] {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(format!("/1%2C{key}"))
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("new body"))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{method}");
+        }
     }
 
     #[test]
