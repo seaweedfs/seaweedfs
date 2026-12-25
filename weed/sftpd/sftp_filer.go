@@ -832,7 +832,7 @@ func (fs *SftpServer) fetchDirectoryPage(dirPath, start string) ([]os.FileInfo, 
 			received++
 			lastName = r.Entry.Name
 			p := path.Join(dirPath, r.Entry.Name)
-			if err := fs.checkFilePermission(p, "list"); err != nil {
+			if err := fs.checkEntryPermission(p, r.Entry, "list"); err != nil {
 				continue
 			}
 			list = append(list, &EnhancedFileInfo{FileInfo: FileInfoFromEntry(r.Entry), uid: r.Entry.Attributes.Uid, gid: r.Entry.Attributes.Gid})
@@ -1056,10 +1056,16 @@ func FileInfoFromEntry(e *filer_pb.Entry) FileInfo {
 }
 
 func (fs *SftpServer) deleteEntry(p string, recursive bool) error {
-	if err := fs.checkFilePermission(p, "delete"); err != nil {
-		return err
-	}
+	// Decide on the entry at p: removing a symlink removes the link, wherever
+	// it points.
 	entry, err := fs.getEntry(p)
+	if err == nil {
+		err = fs.checkEntryPermission(p, entry, "delete")
+	} else if errors.Is(err, os.ErrNotExist) {
+		if denied := fs.checkFilePermission(p, "delete"); denied != nil {
+			err = denied
+		}
+	}
 	if err != nil {
 		return err
 	}
