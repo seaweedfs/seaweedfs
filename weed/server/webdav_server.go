@@ -168,6 +168,21 @@ func (b putBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// sizedBody cuts short a body that does not end at the length it declared
+type sizedBody struct {
+	io.ReadCloser
+	left int64
+}
+
+func (b *sizedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.left -= int64(n)
+	if b.left < 0 || err == io.EOF && b.left > 0 {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
 // putMtime is the X-OC-Mtime of the PUT behind ctx, or now when there is none
 func putMtime(ctx context.Context) int64 {
 	if outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome); ok && outcome.mtime > 0 {
@@ -450,6 +465,7 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			if size < 0 { // a chunked body has no length to compare with
 				_, total, _ := strings.Cut(cr, "/")
 				size, _ = strconv.ParseInt(total, 10, 64)
+				r.Body = &sizedBody{ReadCloser: r.Body, left: size}
 			}
 			if cr != fmt.Sprintf("bytes 0-%d/%d", size-1, size) {
 				http.Error(w, "partial PUT is not supported", http.StatusBadRequest)

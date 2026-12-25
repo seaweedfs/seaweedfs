@@ -1247,6 +1247,8 @@ func TestPutContentRange(t *testing.T) {
 	}{
 		{contentRange: "bytes 0-2/3", status: http.StatusNoContent},
 		{contentRange: "bytes 0-2/3", chunked: true, status: http.StatusNoContent},
+		{contentRange: "bytes 0-9/10", chunked: true, status: http.StatusMethodNotAllowed},
+		{contentRange: "bytes 0-1/2", chunked: true, status: http.StatusMethodNotAllowed},
 		{contentRange: "bytes 10-12/13", status: http.StatusBadRequest},
 		{contentRange: "bytes 10-12/13", chunked: true, status: http.StatusBadRequest},
 		{contentRange: "bytes 0-2/13", status: http.StatusBadRequest},
