@@ -19,6 +19,11 @@ const dirTimesDelay = time.Second
 // change did before.
 const dirTimesMaxPending = 8192
 
+// dirTimesMaxSaves bounds the saves that touchNow leaves in progress. Its
+// callers go on meanwhile: with a slow filer, every directory that they make a
+// file in would add one. A change beyond it saves the times itself as well.
+const dirTimesMaxSaves = 128
+
 // dirTimesSavers is how many directories a batch saves at once.
 const dirTimesSavers = 8
 
@@ -96,12 +101,12 @@ func (d *dirTimes) touch(inode uint64, path util.FullPath, t time.Time) bool {
 
 // touchNow is touch without the delay, for a caller that waits for the save:
 // the channel it returns is closed once the save has ended, and is nil where
-// touch returns false. A directory is saved once at a time. The changes it has
-// during a save share the next one.
+// touch returns false, or with dirTimesMaxSaves in progress. A directory is
+// saved once at a time. The changes it has during a save share the next one.
 func (d *dirTimes) touchNow(inode uint64, path util.FullPath, t time.Time) <-chan struct{} {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.record(inode, path, t) {
+	if d.saves >= dirTimesMaxSaves || !d.record(inode, path, t) {
 		return nil
 	}
 	change := d.pending[inode]

@@ -384,6 +384,28 @@ func TestDirTimesLeavesDirectoriesPastTheLimitToTheCaller(t *testing.T) {
 	}
 }
 
+// With dirTimesMaxSaves saves in progress, touchNow leaves a change to the
+// caller to save as well.
+func TestDirTimesTouchNowLeavesSavesPastTheLimitToTheCaller(t *testing.T) {
+	release := make(chan struct{})
+	d := newDirTimes(func(uint64, util.FullPath, time.Time) { <-release }, time.Hour)
+	for i := range dirTimesMaxSaves {
+		if d.touchNow(uint64(i+2), "/d", time.Now()) == nil {
+			t.Fatalf("save %d of %d refused", i+1, dirTimesMaxSaves)
+		}
+	}
+	if d.touchNow(dirTimesMaxSaves+2, "/d", time.Now()) != nil {
+		t.Fatal("a save past the limit was taken")
+	}
+	close(release)
+	if err := d.saveNow(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if d.touchNow(dirTimesMaxSaves+2, "/d", time.Now()) == nil {
+		t.Fatal("refused after the saves ended")
+	}
+}
+
 // A batch saves dirTimesSavers directories at once, and no more.
 func TestDirTimesSavesSeveralDirectoriesAtOnce(t *testing.T) {
 	var running, peak atomic.Int32

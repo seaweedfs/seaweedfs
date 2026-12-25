@@ -57,20 +57,21 @@ func (wfs *WFS) filerHasCapability(ctx context.Context, name string) (bool, erro
 // filerNowHas says whether the filer has a capability that its replies do not
 // confirm. Nothing else tells then of a filer that was downgraded, or of a
 // failover to an older one: what a filer advertised is trusted for
-// filerCapsRecheck only, even if it has name, and only for that filer. The
-// filer is asked once, and counts as an older one if it does not answer within
-// filerCapsWait.
+// filerCapsRecheck only, even if it has name, and only for that filer. One
+// that cannot tell, or not within filerCapsWait, counts as an older one for as
+// long: the next operation is not to wait for the answer again.
 func (wfs *WFS) filerNowHas(ctx context.Context, name string) bool {
 	filer := atomic.LoadInt32(&wfs.option.filerIndex)
 	caps := wfs.filerCapsNow.Load()
 	if caps == nil || caps.filer != filer || time.Since(caps.readAt) >= filerCapsRecheck {
 		asked := &filerCapabilities{filer: filer}
-		if err := wfs.callFiler(ctx, false, filerCapsWait, wfs.option.FilerAddresses[filer].ToGrpcAddress(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		err := wfs.callFiler(ctx, false, filerCapsWait, wfs.option.FilerAddresses[filer].ToGrpcAddress(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 			asked.names = resp.GetCapabilities()
 			return err
-		}); err != nil {
-			return false
+		})
+		if err != nil && ctx.Err() != nil {
+			return false // the caller gave up, which says nothing about the filer
 		}
 		asked.readAt = time.Now()
 		wfs.filerCapsNow.Store(asked)

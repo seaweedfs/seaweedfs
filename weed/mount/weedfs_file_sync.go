@@ -189,7 +189,8 @@ func (wfs *WFS) flushAndFollow(fh *FileHandle, uid, gid uint32, allowAsync bool)
 // awaitDirSaved waits for the save of the directory's times that the file's
 // create started, if touchDirFor left it to the flush. It ran beside the
 // writes, so it mostly ended before. A filer that does not answer holds the
-// flush for as long as a commit may take.
+// flush for as long as a commit may take. The file is stored by then, so the
+// flush succeeds all the same.
 func (fh *FileHandle) awaitDirSaved() {
 	saved, waits := fh.dirSaved.Load().(<-chan struct{})
 	if !waits {

@@ -173,6 +173,11 @@ func TestFlushWaitsForTheDirectoryTimesOfTheCreate(t *testing.T) {
 		"fsync": func(wfs *WFS, header fuse.InHeader, fh uint64) fuse.Status {
 			return wfs.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: fh})
 		},
+		"truncate": func(wfs *WFS, header fuse.InHeader, fh uint64) fuse.Status {
+			in := &fuse.SetAttrIn{}
+			in.InHeader, in.Valid, in.Fh, in.Size = header, fuse.FATTR_SIZE|fuse.FATTR_FH, fh, 8
+			return wfs.SetAttr(nil, in, &fuse.AttrOut{})
+		},
 	}
 	for name, flush := range flushes {
 		t.Run(name+" with an older filer", func(t *testing.T) {
@@ -190,7 +195,7 @@ func TestFlushWaitsForTheDirectoryTimesOfTheCreate(t *testing.T) {
 			if got := <-fake.created; got != "f" {
 				t.Fatalf("created %s", got)
 			}
-			waitAttributeReadFrame(t, ".flushAndFollow(", ".awaitDirSaved(")
+			waitAttributeReadFrame(t, ".awaitDirSaved(", ".awaitDirSaved(")
 			select {
 			case status := <-flushed:
 				t.Fatalf("the flush ended before the save: %v", status)
