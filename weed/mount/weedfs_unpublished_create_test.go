@@ -583,6 +583,59 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 	}
 }
 
+// Another mount renames a file over the name a late rename brought a file open
+// here to, while a file made here since has the name. The open file is
+// destroyed as by a rename over its inode: its handle must not publish there.
+func TestPeerRenameOverTheNameALateRenameBroughtAnOpenFileTo(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		tsNs      int64
+		incoming  string // how this mount knows the file renamed over it
+		destroyed bool
+	}{
+		{name: "renamed over", tsNs: 1550, incoming: "looked up", destroyed: true},
+		{name: "renamed over from a name not known here", tsNs: 1550, destroyed: true},
+		{name: "renamed over by a file open here", tsNs: 1550, incoming: "open", destroyed: true},
+		{name: "renamed over before", tsNs: 1450, incoming: "looked up"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), 1, false, false, 77, true)
+			moved, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: "other", Attributes: &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}}, 0, 0)
+			fh, later := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+			var incoming *FileHandle
+			if c.incoming != "" {
+				third := wfs.inodeToPath.Lookup(util.FullPath("/dir/third"), 1, false, false, 79, true)
+				if c.incoming == "open" {
+					incoming, _, _, _ = wfs.fhMap.AcquireFileHandle(wfs, third, &filer_pb.Entry{Name: "third", Attributes: &filer_pb.FuseAttributes{Inode: 79, Crtime: 1}}, 0, 0)
+				}
+			}
+			rename := func(tsNs int64, from string, number uint64) {
+				attributes := &filer_pb.FuseAttributes{Inode: number, Crtime: 1}
+				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: "/dir", TsNs: tsNs, EventNotification: &filer_pb.EventNotification{
+					OldEntry: &filer_pb.Entry{Name: from, Attributes: attributes}, NewEntry: &filer_pb.Entry{Name: "file", Attributes: attributes}, NewParentPath: "/dir",
+				}})
+			}
+
+			rename(1500, "other", 77)
+			rename(c.tsNs, "third", 79)
+
+			if moved.isDeleted != c.destroyed {
+				t.Errorf("the file renamed over is marked deleted %v, want %v", moved.isDeleted, c.destroyed)
+			}
+			if path := fh.FullPath(); path != "/dir/file" || fh.isDeleted {
+				t.Errorf("the new file publishes at %q, deleted %v", path, fh.isDeleted)
+			}
+			if holder, _ := wfs.inodeToPath.GetInode("/dir/file"); holder != later {
+				t.Errorf("the name leads to inode %d, want the new file's %d", holder, later)
+			}
+			if incoming != nil && (incoming.FullPath() != "/dir/file" || incoming.isDeleted || wfs.fhMap.FindRenamedTo("/dir/file") != incoming) {
+				t.Errorf("the file renamed over it publishes at %q, deleted %v", incoming.FullPath(), incoming.isDeleted)
+			}
+		})
+	}
+}
+
 // A file a late rename brought to the name of one made since is reached only by
 // a note that does not cross a handover, so it holds the handover back until it
 // has a name here again.

@@ -1841,10 +1841,19 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 
 // followFromTakenName applies a rename or a delete to the handle of a file that
 // a late rename brought to the event's path while a file made since had it here
-// (see dropVacatedName): the name does not lead to it.
+// (see dropVacatedName): the name does not lead to it. A rename onto such a
+// name destroys the file there, as MovePath reports for one the name leads to.
 func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 	if invalidation.RenamedTo == "" && !invalidation.Deleted {
 		return
+	}
+	if over := wfs.fhMap.FindRenamedTo(invalidation.RenamedTo); over != nil && invalidation.RenamedTo != "" {
+		lock := wfs.fhLockTable.AcquireLock("followFromTakenName", over.fh, util.SharedLock)
+		destroyed := wfs.followedOnlyTo(over, invalidation.RenamedTo, invalidation.TsNs)
+		wfs.fhLockTable.ReleaseLock(over.fh, lock)
+		if destroyed {
+			wfs.markHandleReplaced(over.inode, invalidation)
+		}
 	}
 	fh := wfs.fhMap.FindRenamedTo(invalidation.Path)
 	if fh == nil {
@@ -1854,8 +1863,7 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	fh.entryLock.Lock()
 	defer fh.entryLock.Unlock()
-	if _, status := wfs.inodeToPath.GetPath(fh.inode); status == fuse.OK || !fh.holdsFileOf(invalidation) ||
-		fh.followedRename.to != invalidation.Path || fh.followedRename.tsNs >= invalidation.TsNs {
+	if !wfs.followedOnlyTo(fh, invalidation.Path, invalidation.TsNs) || !fh.holdsFileOf(invalidation) {
 		return
 	}
 	if invalidation.Deleted {
@@ -1874,6 +1882,16 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 	}
 	wfs.inodeToPath.AddAlias(fh.inode, invalidation.RenamedTo)
 	wfs.fhMap.SetRenamedTo(invalidation.RenamedTo, fh)
+}
+
+// followedOnlyTo reports whether the handle, not deleted, has no name here and
+// the last rename it followed, one before tsNs, brought it to name. Caller holds
+// fh's lock.
+func (wfs *WFS) followedOnlyTo(fh *FileHandle, name util.FullPath, tsNs int64) bool {
+	if _, status := wfs.inodeToPath.GetPath(fh.inode); status == fuse.OK || fh.isDeleted {
+		return false
+	}
+	return fh.followedRename.to == name && fh.followedRename.tsNs < tsNs
 }
 
 // replacedByAnotherFile reports whether stored is provably not the file base
