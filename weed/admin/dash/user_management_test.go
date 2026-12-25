@@ -41,7 +41,10 @@ func TestUpdateObjectStoreUserKeepsTheRest(t *testing.T) {
 		},
 		"actions and policies": {
 			func(s *AdminServer) error {
-				_, err := s.UpdateObjectStoreUser("alice", UpdateUserRequest{Actions: []string{"List"}, PolicyNames: []string{"p2"}})
+				user, err := s.UpdateObjectStoreUser("alice", UpdateUserRequest{Actions: []string{"List"}, PolicyNames: []string{"p2"}})
+				if err == nil {
+					require.Equal(t, "a@example.com", user.Email, "the answer has what is stored")
+				}
 				return err
 			},
 			func(want *iam_pb.Identity) { want.Actions, want.PolicyNames = []string{"List"}, []string{"p2"} },

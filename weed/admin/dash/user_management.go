@@ -131,7 +131,7 @@ func (s *AdminServer) UpdateObjectStoreUser(username string, req UpdateUserReque
 	// Return updated user
 	user := &ObjectStoreUser{
 		Username:    username,
-		Email:       req.Email,
+		Email:       identity.GetAccount().GetEmailAddress(),
 		Permissions: identity.Actions,
 		PolicyNames: identity.PolicyNames,
 	}
