@@ -1916,12 +1916,11 @@ func uploadOwner(upload *filer_pb.Entry, accountName func(id string) string) (ow
 		}
 		return nil
 	}
-	ownerId := string(upload.Extended[s3_constants.ExtAmzOwnerKey])
-	if ownerId != "" {
-		owner = &s3.Owner{ID: &ownerId, DisplayName: displayName(ownerId)}
+	if id := string(upload.Extended[s3_constants.ExtAmzOwnerKey]); id != "" {
+		owner = &s3.Owner{ID: &id, DisplayName: displayName(id)}
 	}
-	// an upload started before the initiator was recorded has only its owner
-	if id := cmp.Or(string(upload.Extended[s3_constants.ExtMultipartInitiator]), ownerId); id != "" {
+	// missing on an upload started before it was recorded; the owner may be another account
+	if id := string(upload.Extended[s3_constants.ExtMultipartInitiator]); id != "" {
 		initiator = &s3.Initiator{ID: &id, DisplayName: displayName(id)}
 	}
 	return owner, initiator
