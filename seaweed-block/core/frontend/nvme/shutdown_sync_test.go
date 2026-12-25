@@ -172,6 +172,33 @@ func TestShutdownSyncLeavesTheReceiveLoopFree(t *testing.T) {
 	}
 }
 
+func TestShutdownSyncDoesNotStartAfterADisconnect(t *testing.T) {
+	const enabled, normal = 0x00460001, 1 << 14
+	b := &syncCountingBackend{Backend: testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"})}
+	s := &Session{
+		ctrl:    newAdminController(1, "nqn.test", "nqn.host", "v1"),
+		handler: NewIOHandler(HandlerConfig{Backend: b}),
+		respCh:  make(chan *response, 8),
+		done:    make(chan struct{}),
+	}
+	s.ctrl.noteWrite()
+	ctx, disconnect := context.WithCancel(context.Background())
+	disconnect()
+	for _, cc := range []uint32{enabled, enabled | normal} {
+		req := &Request{}
+		req.capsule.D11 = propCC
+		req.capsule.D12 = cc
+		if err := s.handlePropertySet(ctx, req); err != nil {
+			t.Fatalf("PropertySet(CC=0x%x): %v", cc, err)
+		}
+		<-s.respCh
+	}
+	s.cmdWg.Wait()
+	if csts, n := s.ctrl.getCSTS(), b.syncs.Load(); csts != 0x5 || n != 0 {
+		t.Fatalf("after a disconnect: CSTS=0x%x Syncs=%d, want 0x5 (processing) and no Sync", csts, n)
+	}
+}
+
 func TestPropertySetOnAnIOQueueIsRefused(t *testing.T) {
 	const enabled, normal = 0x00460001, 1 << 14
 	ctrl := newAdminController(1, "nqn.test", "nqn.host", "v1")

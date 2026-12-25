@@ -124,7 +124,7 @@ func (s *Session) syncBeforeShutdown(ctx context.Context) uint32 {
 	s.cmdWg.Add(1)
 	go func() {
 		defer s.cmdWg.Done()
-		for {
+		for ctx.Err() == nil {
 			acked, _ := s.ctrl.unsyncedWrites()
 			err := s.handler.backend.Sync(ctx)
 			if err != nil && s.logger != nil {
