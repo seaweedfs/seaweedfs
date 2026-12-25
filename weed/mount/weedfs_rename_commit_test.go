@@ -24,6 +24,7 @@ import (
 func newRenameCommitWFS(t *testing.T) (wfs *WFS, fake *renameRaceFiler, dirInode, runInode uint64, fh *FileHandle) {
 	t.Helper()
 	wfs, fake, dirInode, _ = newRenameRaceWFS(t)
+	wfs.metaCache.Shutdown()
 	wfs.metaCache = meta_cache.NewMetaCache(filepath.Join(t.TempDir(), "meta"), wfs.option.UidGidMapper, "/", false,
 		wfs.inodeToPath.MarkChildrenCached, wfs.inodeToPath.IsChildrenCached, wfs.onEntryInvalidation, nil)
 	t.Cleanup(wfs.metaCache.Shutdown)
@@ -222,22 +223,31 @@ func TestRenameRefusedEveryTimeMovesNothing(t *testing.T) {
 	checkMovedWithDirectory(t, fake, 0)
 }
 
-// A store without transactions keeps what a rename moved before it failed. No
-// event tells this mount, so it takes that from the responses.
+// A store without transactions keeps what a rename moved before it failed, and
+// so does one of another kind that holds a part of the directory when the
+// filer's own store refuses the commit. No event tells this mount, so it takes
+// that from the responses.
 func TestRenameThatFailsOnTheWayShowsWhatItMoved(t *testing.T) {
-	wfs, fake, dirInode, runInode, fh := newRenameCommitWFS(t)
-	fake.keepMoved = true
-	fake.beforeCommit = func() error { return errors.New("/checkpoints/run move error: OOM command not allowed") }
+	for _, failure := range []string{
+		"move error: OOM command not allowed",
+		"move commit error, attempt 1: " + filer.ErrTransactionConflict.Error(),
+	} {
+		t.Run(failure, func(t *testing.T) {
+			wfs, fake, dirInode, runInode, fh := newRenameCommitWFS(t)
+			fake.keepMoved = true
+			fake.beforeCommit = func() error { return errors.New("/checkpoints/run " + failure) }
 
-	if st := renameFile(wfs, dirInode, dirInode, "run", "run.done"); st != fuse.EIO {
-		t.Fatalf("Rename = %v, want EIO", st)
-	}
-	if n := fake.renames.Load(); n != 1 {
-		t.Errorf("the rename was sent %d times, want once", n)
-	}
-	checkDirectoryAt(t, wfs, runInode, "/checkpoints/run.done")
-	if path := fh.FullPath(); path != "/checkpoints/run.done/model.bin" {
-		t.Errorf("the open file publishes at %q", path)
+			if st := renameFile(wfs, dirInode, dirInode, "run", "run.done"); st != fuse.EIO {
+				t.Fatalf("Rename = %v, want EIO", st)
+			}
+			if n := fake.renames.Load(); n != 1 {
+				t.Errorf("the rename was sent %d times, want once", n)
+			}
+			checkDirectoryAt(t, wfs, runInode, "/checkpoints/run.done")
+			if path := fh.FullPath(); path != "/checkpoints/run.done/model.bin" {
+				t.Errorf("the open file publishes at %q", path)
+			}
+		})
 	}
 }
 

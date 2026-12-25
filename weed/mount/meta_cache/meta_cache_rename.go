@@ -35,8 +35,9 @@ func (mc *MetaCache) HoldEventsOfRename(newPath util.FullPath) (release func()) 
 }
 
 // holdForRename keeps another client's event for the end of a rename in flight
-// whose new name it is about, and reports whether it did.
-func (mc *MetaCache) holdForRename(req metadataApplyRequest) bool {
+// whose new name it is about, with the events held behind it, and reports
+// whether it did.
+func (mc *MetaCache) holdForRename(req metadataApplyRequest, behind ...metadataApplyRequest) bool {
 	if !req.options.InvalidateEntries {
 		return false // this mount's own
 	}
@@ -44,7 +45,7 @@ func (mc *MetaCache) holdForRename(req metadataApplyRequest) bool {
 	defer mc.renameHoldsMu.Unlock()
 	for _, hold := range mc.renameHolds {
 		if hold.concerns(req.resp) {
-			hold.events = append(hold.events, req)
+			hold.events = append(append(hold.events, req), behind...)
 			return true
 		}
 	}
@@ -71,9 +72,9 @@ func (mc *MetaCache) releaseRenameNow(hold *renameHold) {
 	mc.renameHoldsMu.Lock()
 	mc.renameHolds = slices.DeleteFunc(mc.renameHolds, func(other *renameHold) bool { return other == hold })
 	mc.renameHoldsMu.Unlock()
-	for _, event := range hold.events {
-		if mc.holdForRename(event) { // for another rename in flight
-			continue
+	for i, event := range hold.events {
+		if mc.holdForRename(event, hold.events[i+1:]...) { // for another rename in flight
+			return
 		}
 		if err := mc.applyMetadataResponseNow(event.ctx, event.resp, event.options); err != nil {
 			glog.Warningf("apply an event held for the rename to %s: %v", hold.newPath, err)

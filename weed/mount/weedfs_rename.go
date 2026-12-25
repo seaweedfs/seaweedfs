@@ -46,8 +46,9 @@ const (
 // renameConflicted reports whether the filer's store refused the rename for a
 // concurrent write to an entry it moves, such as the times of a directory that
 // another mount saves up to a second after its last change there. Nothing has
-// moved then. Filers run such a rename again themselves, older ones only a
-// file's. Transport errors quote both paths, which can hold the words too.
+// moved then. These are the words of older filers, which run only a file's
+// rename again: the others do so themselves, unless a part of it stays moved,
+// and use other words. Transport errors quote both paths, which can hold them.
 func renameConflicted(err error, request *filer_pb.StreamRenameEntryRequest) bool {
 	refusal := request.OldDirectory + "/" + request.OldName + " move commit error: " + filer.ErrTransactionConflict.Error()
 	return err != nil && strings.Contains(err.Error(), refusal) &&

@@ -34,28 +34,40 @@ func TestRenameHoldConcerns(t *testing.T) {
 }
 
 // What another client moves from one directory renamed here to another waits for
-// both renames, whichever ends first.
+// both renames, whichever ends first, and what it does after that waits too.
 func TestEventOfTwoRenamesWaitsForBoth(t *testing.T) {
+	file := func(mtime int64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileMode: 0o644}}
+	}
 	for _, first := range []int{0, 1} {
 		mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/a": true, "/b": true})
 		defer mc.Shutdown()
+		mtime := func(path util.FullPath) int64 {
+			entry, err := mc.localStore.FindEntry(context.Background(), path)
+			if err != nil {
+				return 0
+			}
+			return entry.Mtime.Unix()
+		}
 		release := []func(){mc.HoldEventsOfRename("/a"), mc.HoldEventsOfRename("/b")}
-		if err := mc.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
-			Directory: "/a", TsNs: time.Now().UnixNano(),
-			EventNotification: &filer_pb.EventNotification{
-				OldEntry: &filer_pb.Entry{Name: "file"}, NewParentPath: "/b",
-				NewEntry: &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Mtime: 1, FileMode: 0o644}},
-			},
-		}, SubscriberMetadataResponseApplyOptions); err != nil {
-			t.Fatal(err)
+		now := time.Now().UnixNano()
+		for i, event := range []*filer_pb.EventNotification{
+			{OldEntry: file(1), NewParentPath: "/b", NewEntry: file(1)},
+			{NewParentPath: "/a", NewEntry: file(2)},
+		} {
+			if err := mc.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				Directory: "/a", TsNs: now + int64(i), EventNotification: event,
+			}, SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Fatal(err)
+			}
 		}
 		release[first]()
-		if entry, err := mc.localStore.FindEntry(context.Background(), "/b/file"); err == nil {
-			t.Errorf("%d ended: the event was applied, %v", first, entry)
+		if a, b := mtime("/a/file"), mtime("/b/file"); a != 0 || b != 0 {
+			t.Errorf("%d ended: the files are of %d and %d, want none yet", first, a, b)
 		}
 		release[1-first]()
-		if _, err := mc.localStore.FindEntry(context.Background(), "/b/file"); err != nil {
-			t.Errorf("both ended: /b/file: %v", err)
+		if a, b := mtime("/a/file"), mtime("/b/file"); a != 2 || b != 1 {
+			t.Errorf("both ended: the files are of %d and %d, want 2 and 1", a, b)
 		}
 	}
 }
