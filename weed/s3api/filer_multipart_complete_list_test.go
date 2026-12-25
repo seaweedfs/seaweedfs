@@ -65,3 +65,13 @@ func TestCompleteMultipartUploadReadsEveryAttempt(t *testing.T) {
 		t.Fatalf("object = %v, want the chunks of parts 9998 and 9999", entry)
 	}
 }
+
+// A completion must list at least one part; the upload it names is untouched.
+func TestCompleteMultipartUploadWithoutParts(t *testing.T) {
+	s3a := newFailoverTestServer(t, startFakeFiler(t, &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}))
+	input := &s3.CompleteMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("a.bin"), UploadId: aws.String("u1")}
+	_, code := s3a.completeMultipartUpload(httptest.NewRequest("POST", "/b/a.bin?uploadId=u1", nil), input, &CompleteMultipartUpload{})
+	if code != s3err.ErrMalformedXML {
+		t.Fatalf("complete = %v, want MalformedXML", s3err.GetAPIError(code).Code)
+	}
+}
