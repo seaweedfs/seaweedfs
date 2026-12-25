@@ -313,6 +313,28 @@ func replicaDeadlineError(ctx context.Context, bound time.Duration, err error) e
 	return err
 }
 
+// DeleteAuthorizationRefusal refuses a client delete whose JWT would go to a
+// remote replica of volumeId without verified HTTPS, before the delete cancels
+// or deletes anything.
+func DeleteAuthorizationRefusal(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, store *storage.Store, volumeId needle.VolumeId, r *http.Request) error {
+	jwt := security.GetJwt(r)
+	if jwt == "" || util_http.GetGlobalHttpClient().IsTLSVerified() {
+		return nil
+	}
+	remoteLocations, err := GetRemoteReplications(store, grpcDialOption, volumeId, masterFn)
+	if err != nil {
+		return err
+	}
+	return deleteAuthorizationRefusal(jwt, remoteLocations)
+}
+
+func deleteAuthorizationRefusal(jwt security.EncodedJwt, remoteLocations []operation.Location) error {
+	if jwt == "" || len(remoteLocations) == 0 || util_http.GetGlobalHttpClient().IsTLSVerified() {
+		return nil
+	}
+	return fmt.Errorf("refusing to forward delete authorization to %s without HTTPS", remoteLocations[0].Url)
+}
+
 // ReplicatedDelete deletes a needle from the local volume and sends delete
 // requests to all remote replica locations; with alreadyDeleted the needle is
 // already gone here and only the replicas are asked. Replica deletes use
@@ -348,8 +370,7 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 
 	// Refused before the local delete, so a forward that cannot be sent fails
 	// the delete while every copy is still there.
-	if jwt != "" && replicaCount > 0 && !util_http.GetGlobalHttpClient().IsTLSVerified() {
-		err = fmt.Errorf("refusing to forward delete authorization to %s without HTTPS", remoteLocations[0].Url)
+	if err = deleteAuthorizationRefusal(jwt, remoteLocations); err != nil {
 		return
 	}
 

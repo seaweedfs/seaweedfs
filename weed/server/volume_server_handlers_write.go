@@ -220,6 +220,12 @@ func (vs *VolumeServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	isReplicate := r.FormValue("type") == "replicate"
 	v := vs.store.GetVolume(volumeId)
 	replicated := v != nil && v.ReplicaPlacement.GetCopyCount() > 1
+	if !isReplicate && replicated {
+		if err := topology.DeleteAuthorizationRefusal(vs.GetMaster, vs.grpcDialOption, vs.store, volumeId, r); err != nil {
+			writeDeleteResult(err, 0, w, r)
+			return
+		}
+	}
 	_, ok := vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil)
 	if ok != nil && v != nil && (isReplicate || replicated) {
 		// the write this delete undoes can still be queued here

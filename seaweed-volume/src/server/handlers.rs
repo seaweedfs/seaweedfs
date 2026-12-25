@@ -5243,14 +5243,36 @@ pub async fn delete_handler(
     let is_replicate = del_field("type") == Some("replicate");
     let fsync = del_field("fsync") == Some("true");
     let (replica_headers, replica_query) = delete_forward(&headers, &del_query, token.as_deref());
-    {
-        let vol = {
-            let store = state.store.read().unwrap();
-            store.find_volume(vid).map(|(_, vol)| vol)
+    let replication_failed = |e: String| {
+        tracing::error!("replicated delete failed: {}", e);
+        json_error_with_query(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("replication failed: {}", e),
+            Some(&del_query),
+        )
+    };
+    let vol = {
+        let store = state.store.read().unwrap();
+        store.find_volume(vid).map(|(_, vol)| vol)
+    };
+    let replicated = vol
+        .as_ref()
+        .is_some_and(|v| v.super_block().replica_placement.get_copy_count() > 1);
+    // Looked up before anything here is cancelled or deleted, so a forward
+    // that cannot be sent fails the delete while every copy is there.
+    let replicas = if !is_replicate && replicated {
+        let locations = match replica_locations(&state, vid.0, true).await {
+            Ok(locations) => locations,
+            Err(e) => return replication_failed(e),
         };
-        let replicated = vol
-            .as_ref()
-            .is_some_and(|v| v.super_block().replica_placement.get_copy_count() > 1);
+        if let Some(e) = delete_authorization_refusal(&state, &replica_headers, &locations) {
+            return replication_failed(e);
+        }
+        Some(locations)
+    } else {
+        None
+    };
+    {
         let mut found = vol
             .as_ref()
             .ok_or(crate::storage::volume::VolumeError::NotFound)
@@ -5281,8 +5303,7 @@ pub async fn delete_handler(
                 }
                 // a retry of a delete whose replica fan-out failed finds nothing
                 // here, but the other replicas may still hold the needle
-                if !is_replicate
-                    && replicated
+                if let Some(locations) = replicas
                     && let Err(e) = do_replicated_request(
                         &state,
                         vid.0,
@@ -5292,16 +5313,14 @@ pub async fn delete_handler(
                         &replica_headers,
                         None,
                         None,
-                        None,
+                        Some(AdmittedReplicas {
+                            locations,
+                            probes: Vec::new(),
+                        }),
                     )
                     .await
                 {
-                    tracing::error!("replicated delete failed: {}", e);
-                    return json_error_with_query(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("replication failed: {}", e),
-                        Some(&del_query),
-                    );
+                    return replication_failed(e.to_string());
                 }
                 let result = DeleteResult { size: 0 };
                 return json_response_with_params(
@@ -5328,35 +5347,6 @@ pub async fn delete_handler(
     let delete_size_override = match delete_manifest_chunks(&state, &n, &del_query).await {
         Ok(manifest_size) => manifest_size,
         Err(response) => return response,
-    };
-
-    let needs_replication = !is_replicate && {
-        let store = state.store.read().unwrap();
-        store
-            .find_volume(vid)
-            .is_some_and(|(_, v)| v.super_block().replica_placement.get_copy_count() > 1)
-    };
-    // Looked up before the local delete, as Go's ReplicatedDelete does, so a
-    // forward that cannot be sent fails the delete while every copy is there.
-    let replicas = if needs_replication {
-        let failed = |e: String| {
-            tracing::error!("replicated delete failed: {}", e);
-            json_error_with_query(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("replication failed: {}", e),
-                Some(&del_query),
-            )
-        };
-        let locations = match replica_locations(&state, vid.0, true).await {
-            Ok(locations) => locations,
-            Err(e) => return failed(e),
-        };
-        if let Some(e) = delete_authorization_refusal(&state, &replica_headers, &locations) {
-            return failed(e);
-        }
-        Some(locations)
-    } else {
-        None
     };
 
     let delete_result = {
@@ -5404,12 +5394,7 @@ pub async fn delete_handler(
         )
         .await
     {
-        tracing::error!("replicated delete failed: {}", e);
-        return json_error_with_query(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("replication failed: {}", e),
-            Some(&del_query),
-        );
+        return replication_failed(e.to_string());
     }
 
     match delete_result {
@@ -13711,7 +13696,8 @@ pub(crate) mod tests {
 
     /// A delete authorized by the AT cookie alone forwards that JWT as the
     /// bearer, so a replica that checks it drops its copy too. Without HTTPS
-    /// the delete is refused before either copy goes, as Go refuses it.
+    /// the delete is refused before either copy goes, as Go refuses it, and
+    /// before a manifest's chunks are touched.
     #[tokio::test]
     async fn http_replicated_delete_forwards_a_cookie_jwt() {
         use crate::security::{SigningKey, gen_jwt};
@@ -13769,23 +13755,29 @@ pub(crate) mod tests {
                 addr
             };
             *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
-            let token = gen_jwt(&key, 60, &path[1..]).unwrap();
-            let response = super::super::volume_server::build_admin_router(state.clone())
-                .oneshot(
-                    Request::builder()
-                        .method(Method::DELETE)
-                        .uri(&path)
-                        .header(header::COOKIE, format!("AT={token}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let body = String::from_utf8_lossy(&body);
+            let delete = |path: String| {
+                let token = gen_jwt(&key, 60, &path[1..]).unwrap();
+                let app = super::super::volume_server::build_admin_router(state.clone());
+                async move {
+                    let response = app
+                        .oneshot(
+                            Request::builder()
+                                .method(Method::DELETE)
+                                .uri(&path)
+                                .header(header::COOKIE, format!("AT={token}"))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    (status, String::from_utf8_lossy(&body).into_owned())
+                }
+            };
+            let (status, body) = delete(path).await;
             if https {
                 assert_eq!(status, StatusCode::ACCEPTED, "{body}");
                 assert!(!holds(&state) && !holds(&peer));
@@ -13793,6 +13785,9 @@ pub(crate) mod tests {
                 assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
                 assert!(body.contains("without HTTPS"), "{body}");
                 assert!(holds(&state) && holds(&peer));
+                let (status, body) = delete(put_manifest(&state, id + 1, "not-json")).await;
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+                assert!(body.contains("without HTTPS"), "{body}");
             }
         }
     }

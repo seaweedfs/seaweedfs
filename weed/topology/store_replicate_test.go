@@ -752,6 +752,36 @@ func TestReplicatedDeleteRefusesInsecureAuthorizationBeforeTheLocalDelete(t *tes
 	}
 }
 
+// TestDeleteAuthorizationRefusal: a delete whose JWT may not go to the replicas
+// over plain HTTP is refused before it touches anything, and a delete without
+// a JWT does not look the replicas up for it.
+func TestDeleteAuthorizationRefusal(t *testing.T) {
+	master := &mockMasterServer{locations: []*master_pb.Location{{Url: "127.0.0.1:8080"}, {Url: "127.0.0.1:8081"}}}
+	masterFn, dialOption := startMockMasterServer(t, master)
+	store := newReplicateTestStore(t, t.TempDir())
+	vid := needle.VolumeId(28)
+	operation.InvalidateVolumeIdLocationCache(vid.String())
+	if err := store.AddVolume(vid, "", storage.NeedleMapInMemory, "001", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("http://127.0.0.1:8080/%d,01000037d6", vid)
+
+	if err := DeleteAuthorizationRefusal(masterFn, dialOption, store, vid, httptest.NewRequest(http.MethodDelete, path, nil)); err != nil {
+		t.Fatalf("delete without a JWT refused: %v", err)
+	}
+	master.mu.Lock()
+	calls := master.calls
+	master.mu.Unlock()
+	if calls != 0 {
+		t.Errorf("delete without a JWT looked up the replicas %d times", calls)
+	}
+
+	r := httptest.NewRequest(http.MethodDelete, path+"?jwt=token", nil)
+	if err := DeleteAuthorizationRefusal(masterFn, dialOption, store, vid, r); err == nil || !strings.Contains(err.Error(), "without HTTPS") {
+		t.Fatalf("DeleteAuthorizationRefusal = %v, want the HTTPS refusal", err)
+	}
+}
+
 // TestReplicatedWriteGivesALargerBodyMoreTime: a replica that answers after
 // the bodiless bound, but within the bound for its body, still acks the write.
 func TestReplicatedWriteGivesALargerBodyMoreTime(t *testing.T) {
