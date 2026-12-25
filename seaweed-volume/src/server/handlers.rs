@@ -337,9 +337,8 @@ impl SourceReadRequest {
         if self.has_image_ops {
             return false;
         }
-        // A range that may need a transform reads a small needle whole, like Go.
-        self.is_head
-            || (self.has_range && !self.may_have_image_ops)
+        // A HEAD or range that may need a transform reads a small needle whole, like Go.
+        ((self.is_head || self.has_range) && !self.may_have_image_ops)
             || size.0 > STREAMING_THRESHOLD as i32
     }
 }
