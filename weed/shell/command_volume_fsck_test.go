@@ -3,6 +3,7 @@ package shell
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -125,6 +127,10 @@ type stubFilerServer struct {
 	deleted            []string
 	// volumeUrls locates volumes for LookupVolume; other volumes are not found.
 	volumeUrls map[string]string
+}
+
+func (s *stubFilerServer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{DirBuckets: "/buckets"}, nil
 }
 
 func (s *stubFilerServer) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -776,5 +782,74 @@ func TestVolumeFsckCollectFilerFileIdsReportsFailedFlush(t *testing.T) {
 	vinfo := map[string]map[uint32]VInfo{"dn1": {7: {}}}
 	if err := c.collectFilerFileIdAndPaths(vinfo, false, func(purgeItem) {}, 0, 0); err == nil {
 		t.Fatal("expected the failed fid file write to be reported")
+	}
+}
+
+type fsckEcTestVolumeServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	ecx, ecj   []byte
+	journalErr error
+}
+
+func (s *fsckEcTestVolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream volume_server_pb.VolumeServer_CopyFileServer) error {
+	content := s.ecx
+	if req.Ext == ".ecj" {
+		if s.journalErr != nil {
+			return s.journalErr
+		}
+		content = s.ecj
+	}
+	return stream.Send(&volume_server_pb.CopyFileResponse{FileContent: content})
+}
+
+func TestVolumeFsckChecksAnEcVolumeOnceWithEveryDeleteJournal(t *testing.T) {
+	var ecx []byte
+	for _, key := range []types.NeedleId{1, 2, 3} {
+		ecx = append(ecx, needle_map.ToBytes(key, types.ToOffset(int64(key)*8), 10)...)
+	}
+	deletedNeedle2 := make([]byte, types.NeedleIdSize)
+	types.NeedleIdToBytes(deletedNeedle2, 2)
+
+	for _, tc := range []struct {
+		name       string
+		journalErr error
+		want       string
+	}{
+		{"every holder read", nil, "entries:2\torphan:1\t"},
+		{"a holder cannot be read", errors.New("disk failed"), "EC volume 7 is not checked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var nodes []*master_pb.DataNodeInfo
+			for _, volumeServer := range []*fsckEcTestVolumeServer{
+				{ecx: ecx},
+				{ecx: ecx, ecj: deletedNeedle2, journalErr: tc.journalErr},
+			} {
+				node := startConfigureReplicationTestVolumeServer(t, volumeServer)
+				node.DiskInfos[""].EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{Id: 7}}
+				nodes = append(nodes, node)
+			}
+			_, topology := configureReplicationTestEnv(nodes...)
+			master := &fsckIndexMaster{topology: topology}
+			master.leader = startFakeDiscoveryMaster(t, master)
+			env, cancel := discoveryEnv(master.leader, 3*time.Second)
+			defer cancel()
+			env.SetNoLock(true)
+			env.option.FilerAddress = startStubFiler(t, &stubFilerServer{entries: map[string]*filer_pb.Entry{
+				"/file": {Attributes: &filer_pb.FuseAttributes{}, Chunks: []*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 1}, Size: 10}}},
+			}}).option.FilerAddress
+
+			var output bytes.Buffer
+			err := (&commandVolumeFsck{}).Do(nil, env, &output)
+
+			if (err != nil) != (tc.journalErr != nil) {
+				t.Errorf("error = %v", err)
+			}
+			if got := output.String(); !strings.Contains(got, tc.want) || strings.Count(got, "volume:7\t") > 1 {
+				t.Errorf("output %q, want %q and volume 7 at most once", got, tc.want)
+			}
+			if tc.journalErr != nil && strings.Contains(output.String(), "volume:7\t") {
+				t.Errorf("an unchecked volume was reported: %q", output.String())
+			}
+		})
 	}
 }

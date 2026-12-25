@@ -97,6 +97,10 @@ func (c *commandVolumeFsck) Help() string {
 	2. collect all file ids from the filer, as set B
 	3. find out the set B subtract A
 
+	An erasure coded volume is checked once, against its index less the needles
+	that any of its shard holders has journaled as deleted. It is not checked,
+	and the command fails, when one of them cannot be read.
+
 	-cutoffTimeAgo is used to only check chunks older than the cutoff time.
 	This is important because:
 		Chunks are uploaded to volume servers before metadata is committed to filer.
@@ -245,6 +249,8 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	}
 	// collect each volume file ids
 	eg, _ := errgroup.WithContext(context.Background())
+	var uncheckedLock sync.Mutex
+	var unchecked []uint32
 	for _dataNodeId, _volumeIdToVInfo := range dataNodeVolumeIdToVInfo {
 		dataNodeId, volumeIdToVInfo := _dataNodeId, _volumeIdToVInfo
 		eg.Go(func() error {
@@ -264,6 +270,14 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 					continue
 				}
 				if err := c.collectOneVolumeFileIds(dataNodeId, volumeId, vinfo); err != nil {
+					if vinfo.isEcVolume {
+						fmt.Fprintf(c.writer, "EC volume %d is not checked: %v\n", volumeId, err)
+						delete(volumeIdToVInfo, volumeId)
+						uncheckedLock.Lock()
+						unchecked = append(unchecked, volumeId)
+						uncheckedLock.Unlock()
+						continue
+					}
 					return fmt.Errorf("failed to collect file ids from volume %d on %s: %v", volumeId, vinfo.server, err)
 				}
 			}
@@ -277,6 +291,14 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	if err != nil {
 		fmt.Fprintf(c.writer, "got error: %v", err)
 		return err
+	}
+	if len(unchecked) > 0 {
+		slices.Sort(unchecked)
+		defer func() {
+			if err == nil {
+				err = fmt.Errorf("EC volume(s) %v were not checked", unchecked)
+			}
+		}()
 	}
 
 	if *c.findMissingChunksInFiler {
@@ -693,13 +715,39 @@ func (c *commandVolumeFsck) collectOneVolumeFileIds(dataNodeId string, volumeId 
 		fmt.Fprintf(c.writer, "collecting volume %d file ids from %s ...\n", volumeId, vinfo.server)
 	}
 
-	return operation.WithVolumeServerClient(false, vinfo.server, c.env.option.GrpcDialOption,
-		func(volumeServerClient volume_server_pb.VolumeServerClient) error {
-			ext := ".idx"
-			if vinfo.isEcVolume {
-				ext = ".ecx"
-			}
+	ext := ".idx"
+	if vinfo.isEcVolume {
+		ext = ".ecx"
+	}
+	content, err := c.copyVolumeFile(vinfo.server, volumeId, vinfo, ext)
+	if err != nil {
+		return err
+	}
+	// .ecx does not record the deletes made since it was written. Each shard
+	// holder journals its own in .ecj, so add a tombstone for every one.
+	for _, holder := range vinfo.ecHolders {
+		journal, err := c.copyVolumeFile(holder, volumeId, vinfo, ".ecj")
+		if err != nil {
+			return fmt.Errorf("delete journal on %s: %w", holder, err)
+		}
+		for ; len(journal) >= types.NeedleIdSize; journal = journal[types.NeedleIdSize:] {
+			content = append(content, needle_map.ToBytes(types.BytesToNeedleId(journal[:types.NeedleIdSize]), types.Offset{}, types.TombstoneFileSize)...)
+		}
+	}
 
+	idxFilename := getVolumeFileIdFile(c.tempFolder, dataNodeId, volumeId)
+	if err = writeToFile(content, idxFilename); err != nil {
+		return fmt.Errorf("failed to copy %d%s from %s: %v", volumeId, ext, vinfo.server, err)
+	}
+	return nil
+
+}
+
+// copyVolumeFile reads one of the volume's files from server. A .ecj that does
+// not exist reads as empty: nothing was deleted there.
+func (c *commandVolumeFsck) copyVolumeFile(server pb.ServerAddress, volumeId uint32, vinfo VInfo, ext string) (content []byte, err error) {
+	err = operation.WithVolumeServerClient(false, server, c.env.option.GrpcDialOption,
+		func(volumeServerClient volume_server_pb.VolumeServerClient) error {
 			copyFileClient, err := volumeServerClient.CopyFile(context.Background(), &volume_server_pb.CopyFileRequest{
 				VolumeId:                 volumeId,
 				Ext:                      ext,
@@ -707,7 +755,7 @@ func (c *commandVolumeFsck) collectOneVolumeFileIds(dataNodeId string, volumeId 
 				StopOffset:               math.MaxInt64,
 				Collection:               vinfo.collection,
 				IsEcVolume:               vinfo.isEcVolume,
-				IgnoreSourceFileNotFound: false,
+				IgnoreSourceFileNotFound: ext == ".ecj",
 			})
 			if err != nil {
 				return fmt.Errorf("failed to start copying volume %d%s: %v", volumeId, ext, err)
@@ -724,15 +772,10 @@ func (c *commandVolumeFsck) collectOneVolumeFileIds(dataNodeId string, volumeId 
 				}
 				buf.Write(resp.FileContent)
 			}
-			idxFilename := getVolumeFileIdFile(c.tempFolder, dataNodeId, volumeId)
-			err = writeToFile(buf.Bytes(), idxFilename)
-			if err != nil {
-				return fmt.Errorf("failed to copy %d%s from %s: %v", volumeId, ext, vinfo.server, err)
-			}
-
+			content = buf.Bytes()
 			return nil
 		})
-
+	return
 }
 
 type Item struct {
@@ -1157,6 +1200,9 @@ type VInfo struct {
 	collection string
 	isEcVolume bool
 	isReadOnly bool
+	// ecHolders are the servers holding shards of an EC volume, on the one
+	// entry that stands for it.
+	ecHolders []pb.ServerAddress
 }
 
 func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[uint32]VInfo, err error) {
@@ -1172,6 +1218,9 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 		return
 	}
 
+	// an EC volume is listed once, under the first server seen holding it
+	ecNodes := make(map[uint32]string)
+	ecHolders := make(map[uint32][]pb.ServerAddress)
 	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, t *master_pb.DataNodeInfo) {
 		var volumeCount, ecShardCount int
 		dataNodeId := t.GetId()
@@ -1189,19 +1238,33 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 				volumeCount += 1
 			}
 			for _, ecShardInfo := range diskInfo.EcShardInfos {
+				ecShardCount += 1
+				server := pb.NewServerAddressFromDataNode(t)
+				if !slices.Contains(ecHolders[ecShardInfo.Id], server) {
+					ecHolders[ecShardInfo.Id] = append(ecHolders[ecShardInfo.Id], server)
+				}
+				if first, found := ecNodes[ecShardInfo.Id]; found && first != dataNodeId {
+					continue
+				}
+				ecNodes[ecShardInfo.Id] = dataNodeId
 				volumeIdToServer[dataNodeId][ecShardInfo.Id] = VInfo{
-					server:     pb.NewServerAddressFromDataNode(t),
+					server:     server,
 					collection: ecShardInfo.Collection,
 					isEcVolume: true,
 					isReadOnly: true,
 				}
-				ecShardCount += 1
 			}
 		}
 		if *c.verbose {
 			fmt.Fprintf(c.writer, "dn %+v collected %d volumes and %d ec shards.\n", dataNodeId, volumeCount, ecShardCount)
 		}
 	})
+	for volumeId, dataNodeId := range ecNodes {
+		if vinfo := volumeIdToServer[dataNodeId][volumeId]; vinfo.isEcVolume {
+			vinfo.ecHolders = ecHolders[volumeId]
+			volumeIdToServer[dataNodeId][volumeId] = vinfo
+		}
+	}
 	return
 }
 
