@@ -98,6 +98,7 @@ func TestParsePostPolicyFormRejectsIncompletePolicies(t *testing.T) {
 		"CONDITIONS":            `{"expiration":"` + expiration + `","CONDITIONS":[{"bucket":"b"}]}`,
 		"null conditions":       `{"expiration":"` + expiration + `","conditions":null}`,
 		"empty condition":       `{"expiration":"` + expiration + `","conditions":[{}]}`,
+		"null condition":        `{"expiration":"` + expiration + `","conditions":[null]}`,
 		"expiration not a date": `{"expiration":"tomorrow","conditions":[{"bucket":"b"}]}`,
 	} {
 		if _, err := ParsePostPolicyForm(raw); err == nil {

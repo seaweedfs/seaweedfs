@@ -209,8 +209,8 @@ func ParsePostPolicyForm(policy string) (ppf PostPolicyForm, e error) {
 					reflect.TypeOf(condt).String(), condt)
 			}
 		default:
-			return parsedPolicy, fmt.Errorf("Unknown field %s of type %s found in POST policy form",
-				condt, reflect.TypeOf(condt).String())
+			return parsedPolicy, fmt.Errorf("Unknown field %v of type %T found in POST policy form",
+				condt, condt)
 		}
 	}
 	return parsedPolicy, nil
