@@ -7,7 +7,10 @@ package iamapi
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -16,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -299,4 +303,78 @@ func TestIamApiDeleteUserTargeted(t *testing.T) {
 	assert.ElementsMatch(t, []string{"bob"}, g.Members)
 	_, err = cm.GetUser(ctx, "bob")
 	require.NoError(t, err, "other identities must be untouched")
+}
+
+// foreignKeyGroupStore refuses an inline policy for a group it does not hold, as the postgres
+// store's foreign key does.
+type foreignKeyGroupStore struct {
+	*memory.MemoryStore
+	refusePolicy bool
+}
+
+func (s *foreignKeyGroupStore) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, doc policy_engine.PolicyDocument) error {
+	if s.refusePolicy {
+		return errors.New("write refused")
+	}
+	if _, err := s.GetGroup(ctx, groupName); err != nil {
+		return err
+	}
+	return s.MemoryStore.PutGroupInlinePolicy(ctx, groupName, policyName, doc)
+}
+
+func renameGroupWithInlinePolicy(t *testing.T, refusePolicy bool) (*httptest.ResponseRecorder, *credential.CredentialManager, *countingConfigSaver) {
+	srv, cm, counter := iamApiServerWithCredentialManager()
+	store := &foreignKeyGroupStore{MemoryStore: cm.Store.(*memory.MemoryStore)}
+	cm.Store = store
+	ctx := context.Background()
+	require.NoError(t, cm.CreateUser(ctx, &iam_pb.Identity{Name: "alice"}))
+	require.NoError(t, cm.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice"}}))
+	var doc policy_engine.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(targetedTestPolicy), &doc))
+	require.NoError(t, cm.PutGroupInlinePolicy(ctx, "devs", "guard", doc))
+	store.refusePolicy = refusePolicy
+
+	req, _ := iam.New(session.New()).UpdateGroupRequest(&iam.UpdateGroupInput{
+		GroupName:    aws.String("devs"),
+		NewGroupName: aws.String("admins"),
+	})
+	_ = req.Build()
+	out := UpdateGroupResponse{}
+	resp, _ := executeRequestWith(srv, req.HTTPRequest, &out)
+	return resp, cm, counter
+}
+
+func TestIamApiUpdateGroupRenameMovesInlinePolicies(t *testing.T) {
+	resp, cm, counter := renameGroupWithInlinePolicy(t, false)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	ctx := context.Background()
+
+	assert.Equal(t, 0, counter.putCalled, "a group rename must not PutS3ApiConfiguration")
+	g, err := cm.GetGroup(ctx, "admins")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice"}, g.Members)
+	_, err = cm.GetGroup(ctx, "devs")
+	require.ErrorIs(t, err, credential.ErrGroupNotFound)
+	names, err := cm.ListGroupInlinePolicies(ctx, "admins")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"guard"}, names)
+	names, err = cm.ListGroupInlinePolicies(ctx, "devs")
+	require.NoError(t, err)
+	assert.Empty(t, names)
+}
+
+func TestIamApiUpdateGroupFailedRenameKeepsGroup(t *testing.T) {
+	resp, cm, counter := renameGroupWithInlinePolicy(t, true)
+	require.NotEqual(t, http.StatusOK, resp.Code)
+	ctx := context.Background()
+
+	assert.Equal(t, 0, counter.putCalled)
+	g, err := cm.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice"}, g.Members)
+	names, err := cm.ListGroupInlinePolicies(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"guard"}, names)
+	_, err = cm.GetGroup(ctx, "admins")
+	require.ErrorIs(t, err, credential.ErrGroupNotFound)
 }
