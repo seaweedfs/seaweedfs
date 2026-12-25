@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/gorilla/mux"
@@ -152,6 +153,28 @@ func TestEmbeddedIamTagUserInvalidKeyLength(t *testing.T) {
 	assert.NotEqual(t, http.StatusOK, rr.Code)
 	code, _ := extractEmbeddedIamErrorCodeAndMessage(rr)
 	assert.Equal(t, "ValidationError", code)
+}
+
+func TestEmbeddedIamUserTagLimitsCountCharacters(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	api.mockConfig = &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{Name: "dave"}},
+	}
+	key, value := strings.Repeat("é", MaxUserTagKeyLength), strings.Repeat("中", MaxUserTagValueLength)
+	tag := func(key, value string) int {
+		return postTagAction(t, api, url.Values{
+			"Action": {"TagUser"}, "UserName": {"dave"}, "Tags.member.1.Key": {key}, "Tags.member.1.Value": {value},
+		}).Code
+	}
+
+	assert.Equal(t, http.StatusOK, tag(key, value))
+	require.Len(t, findIdentity(api.mockConfig, "dave").Tags, 1)
+	assert.Equal(t, http.StatusBadRequest, tag(key+"é", value))
+	assert.Equal(t, http.StatusBadRequest, tag(key, value+"中"))
+
+	rr := postTagAction(t, api, url.Values{"Action": {"UntagUser"}, "UserName": {"dave"}, "TagKeys.member.1": {key}})
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Empty(t, findIdentity(api.mockConfig, "dave").Tags)
 }
 
 func TestEmbeddedIamTagUserReplacesDuplicate(t *testing.T) {
@@ -316,4 +339,53 @@ func TestEmbeddedIamTagUserNotFound(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, rr.Code)
 	code, _ := extractEmbeddedIamErrorCodeAndMessage(rr)
 	assert.Equal(t, iam.ErrCodeNoSuchEntityException, code)
+}
+
+func TestEmbeddedIamCreateUserStoresTags(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	server := httptest.NewServer(http.HandlerFunc(api.DoActions))
+	defer server.Close()
+	svc := iam.New(session.Must(session.NewSession(&aws.Config{
+		Endpoint: aws.String(server.URL), Region: aws.String("us-east-1"), Credentials: credentials.AnonymousCredentials,
+	})))
+	tags := []*iam.Tag{
+		{Key: aws.String("env"), Value: aws.String("prod")},
+		{Key: aws.String("team"), Value: aws.String("storage")},
+	}
+
+	created, err := svc.CreateUser(&iam.CreateUserInput{UserName: aws.String("carol"), Tags: tags})
+	require.NoError(t, err)
+	assert.Equal(t, tags, created.User.Tags)
+	got, err := svc.GetUser(&iam.GetUserInput{UserName: aws.String("carol")})
+	require.NoError(t, err)
+	assert.Equal(t, "carol", *got.User.UserName)
+	assert.Equal(t, tags, got.User.Tags)
+
+	_, err = svc.CreateUser(&iam.CreateUserInput{UserName: aws.String("dave"), Tags: []*iam.Tag{tags[0], tags[0]}})
+	assert.ErrorContains(t, err, iam.ErrCodeInvalidInputException)
+	_, err = svc.GetUser(&iam.GetUserInput{UserName: aws.String("dave")})
+	assert.ErrorContains(t, err, iam.ErrCodeNoSuchEntityException)
+
+	_, err = svc.CreateUser(&iam.CreateUserInput{UserName: aws.String("dave")})
+	require.NoError(t, err)
+	got, err = svc.GetUser(&iam.GetUserInput{UserName: aws.String("dave")})
+	require.NoError(t, err)
+	assert.Empty(t, got.User.Tags)
+}
+
+func TestTagParamsIgnoreNonCanonicalIndexes(t *testing.T) {
+	values := url.Values{
+		"Tags.member.1.Key": {"env"}, "Tags.member.1.Value": {"dev"},
+		"Tags.member.01.Value": {"prod"}, "Tags.member.+1.Value": {"prod"},
+		"TagKeys.member.1": {"env"}, "TagKeys.member.01": {"owner"}, "TagKeys.member.+1": {"owner"},
+	}
+	for i := 0; i < 50; i++ {
+		tags, iamErr := parseTagListParams(values)
+		require.Nil(t, iamErr)
+		require.Len(t, tags, 1)
+		assert.Equal(t, "dev", tags[0].Value)
+		keys, iamErr := parseTagKeysParams(values)
+		require.Nil(t, iamErr)
+		assert.Equal(t, []string{"env"}, keys)
+	}
 }

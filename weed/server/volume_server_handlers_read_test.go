@@ -435,6 +435,26 @@ func TestProxyReqToTargetServerDistinguishesLookupFailureFromNoLocation(t *testi
 	}
 }
 
+// A redirect asks the holder for what the client asked, proxied=true stopping a
+// second hop.
+func TestRedirectKeepsPathAndQuery(t *testing.T) {
+	const volumeID = "849300108"
+	vs := newProxyTestVolumeServer(t, volumeID, []*master_pb.Location{{Url: "192.0.2.20:8080"}}, nil)
+	vs.ReadMode = "redirect"
+
+	for _, tc := range []struct{ target, want string }{
+		{",01637037d6", ",01637037d6?proxied=true"},
+		{",01637037d6.jpg?jwt=a.b.c&width=50&proxied=false", ",01637037d6.jpg?jwt=a.b.c&proxied=true&width=50"},
+		{"/01637037d6/my%20photo%23.jpg?dl=true", "/01637037d6/my%20photo%23.jpg?dl=true&proxied=true"},
+	} {
+		w := httptest.NewRecorder()
+		vs.proxyReqToTargetServer(w, httptest.NewRequest(http.MethodGet, "/"+volumeID+tc.target, nil))
+		if want := "http://192.0.2.20:8080/" + volumeID + tc.want; w.Code != http.StatusMovedPermanently || w.Header().Get("Location") != want {
+			t.Errorf("%s: status %d Location %q, want 301 %q", tc.target, w.Code, w.Header().Get("Location"), want)
+		}
+	}
+}
+
 // A request that already carries proxied=true must not be proxied again: a
 // stale lookup pointing at servers that already answered would otherwise
 // bounce the read between them until the client gives up.

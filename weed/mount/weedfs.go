@@ -474,6 +474,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		}, wfs.onEntryInvalidation, nil)
 	wfs.metaCache.SetPinnedChildFn(wfs.isLocalOnlyEntry)
 	wfs.metaCache.SetDropListingFn(wfs.inodeToPath.InvalidateChildrenCache)
+	wfs.metaCache.SetUncacheFn(wfs.inodeToPath.UncacheChildren)
 	grace.OnInterrupt(func() {
 		// grace calls os.Exit(0) after all hooks, so WaitForAsyncFlush
 		// after server.Serve() would never execute.  Drain here first.
@@ -1338,11 +1339,19 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if listener != nil {
 		listener(invalidation)
 	}
+	if invalidation.Deleted && invalidation.WasDirectory {
+		wfs.inodeToPath.ForgetFileInode(invalidation.Path, invalidation.Inode)
+	}
 	// Noted before the names move, so that no request finds them moved and
 	// nothing noted.
 	losing := wfs.losingName(invalidation)
 	wfs.inodeToPath.LoseName(losing...)
-	wfs.invalidateKernelDirListing(invalidation.Path)
+	parent, _ := invalidation.Path.DirAndName()
+	wfs.invalidateKernelDirListing(util.FullPath(parent))
+	if invalidation.WasDirectory && invalidation.Entry == nil {
+		// A directory made at the name since can list a row the event took out.
+		wfs.invalidateKernelDirListing(invalidation.Path)
+	}
 	if !wfs.ownEvent(invalidation) {
 		wfs.nameOpenHardLink(invalidation)
 	}
@@ -1362,6 +1371,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 			wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
 		}
 	}
+	laterDirectory := false
 	if !handled && invalidation.RenamedTo != "" {
 		// Only the file this mount's own rename moved: a later file at the old
 		// name stays. A peer's rename names a file by a number another file
@@ -1370,7 +1380,15 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		if wfs.ownEvent(invalidation) {
 			fileInode = invalidation.FileInode()
 		}
-		if wfs.holdsFileAt(invalidation.RenamedTo, invalidation) {
+		if fileInode == 0 && invalidation.WasDirectory {
+			// A later directory at the old name stays as well: a program working
+			// in it goes by its inode alone.
+			moved := false
+			if !wfs.laterFileAt(invalidation) {
+				replacedInode, moved = wfs.inodeToPath.MoveDirectory(invalidation.Path, invalidation.RenamedTo, invalidation.Inode, invalidation.TsNs)
+			}
+			laterDirectory = !moved
+		} else if wfs.holdsFileAt(invalidation.RenamedTo, invalidation) {
 			// The new name was opened here since the rename, once the filer or
 			// the cache had the file there, under the inode the name had. It
 			// keeps it, and the vacated name no longer leads to the inode it had.
@@ -1413,12 +1431,18 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 		wfs.inodeToPath.KeepName(invalidation.Path)
 	}
 	// The kernel holds a lookup of an inode without a handle as well.
-	detached = detached || len(losing) > 0 && invalidation.RenamedTo != ""
+	detached = detached || len(losing) > 0 && invalidation.RenamedTo != "" && !laterDirectory
 	// A rename over an existing file destroys it, so its handle must not flush
 	// the old content back over what took the name. Marked from here, holding
 	// no other handle's lock.
 	if replacedInode != 0 {
 		wfs.markHandleReplaced(replacedInode, invalidation)
+	}
+	if laterDirectory {
+		// The new name is the renamed directory's all the same.
+		if inode, found := wfs.inodeToPath.GetInode(invalidation.RenamedTo); found {
+			wfs.markNameTaken(inode, invalidation)
+		}
 	}
 	// The kernel still resolves the name to the inode whose handle just lost
 	// it, for as long as it trusts its lookup. With that lookup dropped, a
@@ -1468,18 +1492,17 @@ var kernelEntryNotify = func(server *fuse.Server, parent uint64, name string) fu
 }
 
 // invalidateKernelDirListing drops the kernel's cached listing of the directory
-// holding path. Safe here because invalidations run on their own worker, never
+// dir. Safe here because invalidations run on their own worker, never
 // on a thread serving a kernel request; notifying from a handler can deadlock
 // against the page it holds, which is why a handler drops attributes at most.
 // A directory the kernel has not looked up has no inode here and nothing
 // cached, so it is skipped.
-func (wfs *WFS) invalidateKernelDirListing(path util.FullPath) {
+func (wfs *WFS) invalidateKernelDirListing(dir util.FullPath) {
 	server := wfs.fuseServer
 	if server == nil {
 		return
 	}
-	dir, _ := path.DirAndName()
-	dirInode, found := wfs.inodeToPath.GetInode(util.FullPath(dir))
+	dirInode, found := wfs.inodeToPath.GetInode(dir)
 	if !found {
 		return
 	}

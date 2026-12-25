@@ -257,7 +257,7 @@ func (p *PolicyDocument) UnmarshalJSON(data []byte) error {
 		Alias: (*Alias)(p),
 	}
 
-	if err := json.Unmarshal(data, &aux); err != nil {
+	if err := json.Unmarshal(data, aux); err != nil {
 		return err
 	}
 

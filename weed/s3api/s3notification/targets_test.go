@@ -16,7 +16,7 @@ const testTargets = `{
     {"name": "nobody", "type": "topic", "enabled": true},
     {"name": "k", "type": "kafka", "enabled": true, "hosts": ["k1:9092"], "topic": "t",
      "sasl_enabled": true, "sasl_password": "pw", "allowed_buckets": ["*"]},
-    {"name": "sqs", "type": "aws_sqs", "region": "us-east-1", "sqs_queue_name": "q", "aws_secret_access_key": "x"},
+    {"name": "sqs", "type": "aws_sqs", "region": "us-east-1", "sqs_queue_name": "q", "aws_access_key_id": "k", "aws_secret_access_key": "x"},
     {"name": "gcp", "type": "google_pub_sub", "project_id": "p", "topic": "t"},
     {"name": "cdk", "type": "pubsub", "topic_url": "mem://topic"}
   ]
@@ -95,6 +95,9 @@ func TestParseTargetsRejects(t *testing.T) {
 		"kafka cert no key":   `{"targets":[{"name":"a","type":"kafka","hosts":["h"],"topic":"t","tls_enabled":true,"tls_client_cert":"/c.pem"}]}`,
 		"sqs no region":       `{"targets":[{"name":"a","type":"aws_sqs","sqs_queue_name":"q"}]}`,
 		"sqs no queue":        `{"targets":[{"name":"a","type":"aws_sqs","region":"r"}]}`,
+		"sqs bad endpoint":    `{"targets":[{"name":"a","type":"aws_sqs","region":"r","sqs_queue_name":"q","endpoint":"mq:9324"}]}`,
+		"sqs key no secret":   `{"targets":[{"name":"a","type":"aws_sqs","region":"r","sqs_queue_name":"q","aws_access_key_id":"k"}]}`,
+		"sqs secret no key":   `{"targets":[{"name":"a","type":"aws_sqs","region":"r","sqs_queue_name":"q","aws_secret_access_key":"s"}]}`,
 		"gcp no project":      `{"targets":[{"name":"a","type":"google_pub_sub","topic":"t"}]}`,
 		"gcp no topic":        `{"targets":[{"name":"a","type":"google_pub_sub","project_id":"p"}]}`,
 		"pubsub no url":       `{"targets":[{"name":"a","type":"pubsub"}]}`,

@@ -177,7 +177,7 @@ func TestReadDeletedProxyModeOnMissingLocalVolume(t *testing.T) {
 	}
 }
 
-func TestReadDeletedRedirectModeDropsQueryParameterParity(t *testing.T) {
+func TestReadDeletedRedirectModeKeepsQueryParameter(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
@@ -194,7 +194,7 @@ func TestReadDeletedRedirectModeDropsQueryParameterParity(t *testing.T) {
 
 	client := framework.NewHTTPClient()
 	fid := framework.NewFileID(volumeID, 120005, 0x0102FACE)
-	payload := []byte("redirect-readDeleted-query-drop-parity")
+	payload := []byte("redirect-readDeleted-keeps-query")
 
 	uploadResp := framework.UploadBytes(t, client, clusterHarness.VolumeAdminURL(0), fid, payload)
 	_ = framework.ReadAllAndClose(t, uploadResp)
@@ -229,14 +229,17 @@ func TestReadDeletedRedirectModeDropsQueryParameterParity(t *testing.T) {
 	if !strings.Contains(location, "proxied=true") {
 		t.Fatalf("redirect readDeleted Location should include proxied=true, got %q", location)
 	}
-	if strings.Contains(location, "readDeleted=true") {
-		t.Fatalf("redirect readDeleted Location should reflect current query-drop behavior, got %q", location)
+	if !strings.Contains(location, "readDeleted=true") {
+		t.Fatalf("redirect readDeleted Location should preserve readDeleted query, got %q", location)
 	}
 
 	followResp := framework.DoRequest(t, client, mustNewRequest(t, http.MethodGet, location))
-	_ = framework.ReadAllAndClose(t, followResp)
-	if followResp.StatusCode != http.StatusNotFound {
-		t.Fatalf("redirect-follow without readDeleted query expected 404 for deleted needle, got %d", followResp.StatusCode)
+	followBody := framework.ReadAllAndClose(t, followResp)
+	if followResp.StatusCode != http.StatusOK {
+		t.Fatalf("redirect-follow expected 200, got %d", followResp.StatusCode)
+	}
+	if string(followBody) != string(payload) {
+		t.Fatalf("redirect-follow body mismatch: got %q want %q", string(followBody), string(payload))
 	}
 }
 

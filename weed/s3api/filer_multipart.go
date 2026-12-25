@@ -689,6 +689,11 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			found = true
 		}
 	}
+	if value := lookupHeaderOrQuery(r, parseRequestQuery(r), s3_constants.AmzMpObjectSize); value != "" {
+		if size, err := strconv.ParseInt(value, 10, 64); err != nil || size != offset {
+			return nil, nil, s3err.ErrInvalidRequest
+		}
+	}
 	// GET refuses a non-empty object with no chunks, so a layout of holes only
 	// must not commit.
 	if len(finalParts) == 0 && offset > 0 {

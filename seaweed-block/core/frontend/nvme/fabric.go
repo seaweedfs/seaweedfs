@@ -14,7 +14,10 @@ package nvme
 //   0x14 CC    (4 bytes, writable)
 //   0x1C CSTS  (4 bytes, read-only, derived from CC)
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+)
 
 // Property register offsets (NVMe 1.3 §3.1.1+).
 const (
@@ -55,8 +58,15 @@ func (s *Session) handlePropertyGet(req *Request) error {
 
 // handlePropertySet services Fabric PropertySet. Only CC is writable;
 // CC writes trigger synchronous CSTS.RDY update via setCC (QA #3).
-func (s *Session) handlePropertySet(req *Request) error {
+// It is an Admin Queue command: an I/O queue gets Invalid Command Opcode, as
+// from Linux nvmet.
+func (s *Session) handlePropertySet(ctx context.Context, req *Request) error {
 	cmd := &req.capsule
+	if s.qid != 0 {
+		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidOpcode, true)
+		s.enqueueResponse(&response{resp: req.resp})
+		return nil
+	}
 	if s.ctrl == nil {
 		req.resp.Status = MakeStatusField(SCTCommandSpecific,
 			SCConnectInvalidParameters, true)
@@ -80,6 +90,9 @@ func (s *Session) handlePropertySet(req *Request) error {
 			return nil
 		}
 		newCSTS := s.ctrl.setCC(uint32(val))
+		if uint32(val)&ccSHNMask == ccSHNNormal {
+			newCSTS = s.syncBeforeShutdown(ctx)
+		}
 		if s.logger != nil {
 			s.logger.Printf("nvme: PropertySet(CC)=0x%08x → CSTS=0x%08x (RDY=%d)",
 				uint32(val), newCSTS, newCSTS&0x01)
@@ -98,6 +111,31 @@ func (s *Session) handlePropertySet(req *Request) error {
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	}
+}
+
+// syncBeforeShutdown completes a normal shutdown once the writes the
+// controller acknowledged are durable. One Sync at a time runs off the receive
+// loop, so the host can poll CSTS meanwhile and a disconnect cancels it.
+func (s *Session) syncBeforeShutdown(ctx context.Context) uint32 {
+	canSync := s.handler != nil && s.handler.backend != nil
+	if !s.ctrl.beginShutdownSync(canSync) {
+		return s.ctrl.getCSTS()
+	}
+	s.cmdWg.Add(1)
+	go func() {
+		defer s.cmdWg.Done()
+		for ctx.Err() == nil {
+			acked, _ := s.ctrl.unsyncedWrites()
+			err := s.handler.backend.Sync(ctx)
+			if err != nil && s.logger != nil {
+				s.logger.Printf("nvme: Sync for a normal shutdown failed: %v", err)
+			}
+			if s.ctrl.endShutdownSync(acked, err == nil) {
+				return
+			}
+		}
+	}()
+	return s.ctrl.getCSTS()
 }
 
 // getPropertyValue returns (dw0, dw1) for a given offset + size.

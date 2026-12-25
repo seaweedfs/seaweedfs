@@ -84,6 +84,28 @@ func TestFlushBeforePeerUnlinkEventReachesSurvivor(t *testing.T) {
 	}
 }
 
+// The read of the surviving name fails once. The handle moves there all the
+// same and reads it again, instead of failing the write as a refused one, which
+// would fence a writeback inode.
+func TestFlushBeforePeerUnlinkEventRereadsSurvivor(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	linkInRoot(t, wfs, inode, "final")
+	fh.writebackContentError = new(atomic.Bool)
+	wfs.option.WritebackCache = true
+	fh.dirtyContent = true
+	peerDelete(t, fake, "tmp")
+	fake.mu.Lock()
+	fake.failName, fake.failLookups = "final", 1
+	fake.mu.Unlock()
+	if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
+		t.Fatalf("flush after a failed read of the surviving name: %v", code)
+	}
+	wantStored(t, fake, "final", 2, 1)
+	if got := fh.FullPath(); got != "/final" || fh.writebackContentError.Load() {
+		t.Fatalf("the handle publishes through %s, fenced %v; want /final, not fenced", got, fh.writebackContentError.Load())
+	}
+}
+
 // The flush moved the handle off the removed name before the delete's event
 // came, so the event finds no inode there to detach. The kernel's lookup of
 // the name is dropped all the same: it no longer opens the file by that name.
@@ -2081,4 +2103,94 @@ type interruptedSink struct {
 func (s *interruptedSink) AddEntryPlus(entry fuse.DirEntry) *fuse.EntryOut {
 	s.onAdd(entry.Name)
 	return s.benchSink.AddEntryPlus(entry)
+}
+
+// The event of a peer's rename comes when the old name has another directory
+// already. A program that works in that one has nothing but its inode, and
+// creates its files where the inode leads.
+func TestLateRenameLeavesTheNextDirectoryAtTheName(t *testing.T) {
+	const earlier, next = 41, 71
+	out, old := util.FullPath("/dir/out"), util.FullPath("/dir/old")
+	late, soon, later := -100*time.Millisecond, 100*time.Millisecond, 5*time.Second
+	for name, tc := range map[string]struct {
+		lookups []uint64 // the numbers the directories at the name are stored with, in turn
+		listed  bool     // the kernel has it from a listing
+		renamed uint64
+		at      time.Duration // the stamp of the rename, from now
+		moves   bool
+	}{
+		"another directory":                       {[]uint64{next}, false, earlier, late, false},
+		"another one, listed":                     {[]uint64{next}, true, earlier, late, false},
+		"another one, under the earlier inode":    {[]uint64{earlier, next}, false, earlier, late, false},
+		"another one, a filer's clock is ahead":   {[]uint64{next}, false, earlier, soon, false},
+		"the directory itself":                    {[]uint64{next}, false, next, late, true},
+		"itself, under the earlier inode":         {[]uint64{earlier, next}, false, next, late, true},
+		"itself, its number in use elsewhere":     {[]uint64{1}, false, 1, late, true},
+		"itself, listed, its number in use":       {[]uint64{1}, true, 1, late, true},
+		"itself, not looked up since it is there": {[]uint64{earlier}, false, next, later, true},
+		"itself, only listed since it is there":   {[]uint64{earlier, next}, true, next, later, true},
+		"no number known here":                    {[]uint64{0}, false, earlier, late, true},
+		"an event that does not tell the number":  {[]uint64{next}, false, 0, late, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, true)
+			dropped := recordKernelDrops(t, wfs)
+			var inode uint64
+			for _, number := range tc.lookups {
+				if tc.listed {
+					inode = wfs.inodeToPath.LookupListed(out, 1, true, false, number)
+				} else {
+					inode = wfs.inodeToPath.Lookup(out, 1, true, false, number, true)
+				}
+			}
+			seen := time.Unix(0, wfs.inodeToPath.dirStates[inode].fileInodeNs)
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, RenamedTo: old, WasDirectory: true, Inode: tc.renamed, TsNs: seen.Add(tc.at).UnixNano()})
+
+			want := out
+			if tc.moves {
+				want = old
+			}
+			if got, _ := wfs.inodeToPath.GetPath(inode); got != want {
+				t.Errorf("the inode leads to %s, want %s", got, want)
+			}
+			if names := dropped(); !tc.moves && len(names) > 0 {
+				t.Errorf("the kernel is told to drop %v, where a program can be working", names)
+			}
+		})
+	}
+}
+
+// A peer removes the directory and makes another at the name, which this mount
+// has from a listing only. Which one has the name is not known then, and the
+// event of the new one's rename moves the inode, also within a second of the
+// lookup. A late removal of another directory leaves the number of the one here.
+func TestRenameAfterThePathLostItsDirectory(t *testing.T) {
+	const earlier, next = 41, 71
+	out, old := util.FullPath("/dir/out"), util.FullPath("/dir/old")
+	for name, tc := range map[string]struct {
+		lookup, removed, renamed uint64
+		moves                    bool
+	}{
+		"the directory at the name removed": {earlier, earlier, next, true},
+		"a late removal of another":         {next, 7, earlier, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, true)
+			inode := wfs.inodeToPath.Lookup(out, 1, true, false, tc.lookup, true)
+			seen := time.Unix(0, wfs.inodeToPath.dirStates[inode].fileInodeNs)
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, Deleted: true, WasDirectory: true, Inode: tc.removed, TsNs: seen.UnixNano()})
+			wfs.inodeToPath.LookupListed(out, 1, true, false, next)
+			wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: out, RenamedTo: old, WasDirectory: true, Inode: tc.renamed, TsNs: seen.Add(100 * time.Millisecond).UnixNano()})
+
+			want := out
+			if tc.moves {
+				want = old
+			}
+			if got, _ := wfs.inodeToPath.GetPath(inode); got != want {
+				t.Errorf("the inode leads to %s, want %s", got, want)
+			}
+		})
+	}
 }

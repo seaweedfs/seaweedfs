@@ -137,26 +137,56 @@ func TestPeerRenameAwayLeavesUnpublishedCreateOnItsName(t *testing.T) {
 	}
 }
 
-// The peer renamed another file onto the name. That replaces nothing of the
-// file this mount created, so its handle is not marked deleted; its flush is
-// refused instead of skipped, so the writes are not dropped silently.
+// The peer renamed another file or a directory onto the name. That replaces
+// nothing of the file this mount created, so its handle is not marked deleted;
+// its flush is refused instead of skipped, so the writes are not dropped
+// silently, and do not land at the name once that is free again.
 func TestPeerRenameOntoUnpublishedCreateDoesNotMarkItDeleted(t *testing.T) {
+	for name, directory := range map[string]bool{"a file": false, "a directory": true} {
+		t.Run(name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			fh, _ := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+			pages := fh.dirtyPages
+			wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), directory, false, 0, true)
+
+			applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{
+				Directory: "/dir",
+				TsNs:      int64(10 * time.Second),
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      &filer_pb.Entry{Name: "other", IsDirectory: directory},
+					NewEntry:      &filer_pb.Entry{Name: "file", IsDirectory: directory, Attributes: &filer_pb.FuseAttributes{FileSize: 10}},
+					NewParentPath: "/dir",
+				},
+			})
+
+			requireWritesKept(t, fh, pages, []byte("BBBB"))
+			if !fh.nameTaken {
+				t.Error("the handle still counts the name as its own")
+			}
+		})
+	}
+}
+
+// The event of the peer's directory rename comes when the old name has another
+// directory already, which stays there. The new name is the renamed one's all
+// the same.
+func TestLateDirectoryRenameOntoUnpublishedCreateTakesTheName(t *testing.T) {
+	const earlier, next = 41, 71
 	wfs := newInvalidateTestWFS(t)
 	fh, _ := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
 	pages := fh.dirtyPages
-	wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), false, false, 0, true)
+	other := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), true, false, next, true)
+	seen := time.Unix(0, wfs.inodeToPath.dirStates[other].fileInodeNs)
 
-	applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{
-		Directory: "/dir",
-		TsNs:      int64(10 * time.Second),
-		EventNotification: &filer_pb.EventNotification{
-			OldEntry:      &filer_pb.Entry{Name: "other"},
-			NewEntry:      &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{FileSize: 10}},
-			NewParentPath: "/dir",
-		},
-	})
+	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/dir/other", RenamedTo: "/dir/file", WasDirectory: true, Inode: earlier, TsNs: seen.Add(-100 * time.Millisecond).UnixNano()})
 
+	if got, _ := wfs.inodeToPath.GetPath(other); got != "/dir/other" {
+		t.Fatalf("the later directory leads to %s", got)
+	}
 	requireWritesKept(t, fh, pages, []byte("BBBB"))
+	if !fh.nameTaken {
+		t.Error("the handle still counts the name as its own")
+	}
 }
 
 // The event of the peer's rename comes late: what it moved onto the name has
@@ -164,15 +194,15 @@ func TestPeerRenameOntoUnpublishedCreateDoesNotMarkItDeleted(t *testing.T) {
 // name and is published, whether or not the filer has it yet.
 func TestLatePeerRenameLeavesTheFileMadeAtItsNameSince(t *testing.T) {
 	// A hard link's number does not tell whose the old name is.
-	const reused, linked = "a file whose old name another has by now", "a hard link"
-	for _, moved := range []string{"a file", reused, linked, "a file open here", "a directory"} {
+	const reused, linked = " whose old name another has by now", "a hard link"
+	for _, moved := range []string{"a file", "a file" + reused, linked, "a file open here", "a directory", "a directory" + reused} {
 		for _, stored := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, stored %v", moved, stored), func(t *testing.T) {
 				wfs := newInvalidateTestWFS(t)
-				directory := moved == "a directory"
+				directory := strings.HasPrefix(moved, "a directory")
 				attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
 				number := uint64(77)
-				if moved == reused {
+				if strings.HasSuffix(moved, reused) {
 					number = 78
 				}
 				var link []byte
@@ -205,10 +235,11 @@ func TestLatePeerRenameLeavesTheFileMadeAtItsNameSince(t *testing.T) {
 				if path := fh.FullPath(); path != "/dir/file" {
 					t.Errorf("the handle publishes at %q", path)
 				}
-				if holder, _ := wfs.inodeToPath.GetInode("/dir/file"); holder != inode {
+				// The directory has the name until the event that it left it.
+				if holder, _ := wfs.inodeToPath.GetInode("/dir/file"); moved != "a directory" && holder != inode {
 					t.Errorf("the name leads to inode %d, want the new file's %d", holder, inode)
 				}
-				if holder, found := wfs.inodeToPath.GetInode("/dir/other"); found != (moved == reused || moved == linked) {
+				if holder, found := wfs.inodeToPath.GetInode("/dir/other"); found != (number == 78 || moved == linked) {
 					t.Errorf("the old name leads to inode %d: %v", holder, found)
 				}
 				if wfs.inodeToPath.OpenedByLostName(inode, 1) {

@@ -152,6 +152,7 @@ func newCreateTestWFS(t *testing.T) (*WFS, *createEntryTestServer) {
 		func(meta_cache.EntryInvalidation) {},
 		nil,
 	)
+	wfs.metaCache.SetUncacheFn(wfs.inodeToPath.UncacheChildren)
 	wfs.inodeToPath.MarkChildrenCached(root)
 	t.Cleanup(func() {
 		wfs.metaCache.Shutdown()
