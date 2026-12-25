@@ -1423,6 +1423,12 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	if replacedInode != 0 {
 		wfs.markHandleReplaced(replacedInode, invalidation)
 	}
+	if laterDirectory {
+		// The new name is the renamed directory's all the same.
+		if inode, found := wfs.inodeToPath.GetInode(invalidation.RenamedTo); found {
+			wfs.markNameTaken(inode)
+		}
+	}
 	// The kernel still resolves the name to the inode whose handle just lost
 	// it, for as long as it trusts its lookup. With that lookup dropped, a
 	// call by path reaches the file that has the name now, or none. A removed

@@ -911,6 +911,20 @@ func (wfs *WFS) markHandleReplaced(inode uint64, rename meta_cache.EntryInvalida
 	wfs.dropNameLease(fh)
 }
 
+// markNameTaken tells the handle of a file made here and not on the filer yet
+// that a peer's rename took its name.
+func (wfs *WFS) markNameTaken(inode uint64) {
+	fh, found := wfs.fhMap.FindFileHandle(inode)
+	if !found {
+		return
+	}
+	fhActiveLock := wfs.fhLockTable.AcquireLock("markNameTaken", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if fh.unpublishedCreate() {
+		fh.nameTaken = true
+	}
+}
+
 // holdsFileAt reports whether the inode at path has an open handle on the file
 // the event is about.
 func (wfs *WFS) holdsFileAt(path util.FullPath, event meta_cache.EntryInvalidation) bool {

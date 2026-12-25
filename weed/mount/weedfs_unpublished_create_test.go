@@ -166,6 +166,28 @@ func TestPeerRenameOntoUnpublishedCreateDoesNotMarkItDeleted(t *testing.T) {
 	}
 }
 
+// The event of the peer's directory rename comes when the old name has another
+// directory already, which stays there. The new name is the renamed one's all
+// the same.
+func TestLateDirectoryRenameOntoUnpublishedCreateTakesTheName(t *testing.T) {
+	const earlier, next = 41, 71
+	wfs := newInvalidateTestWFS(t)
+	fh, _ := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+	pages := fh.dirtyPages
+	other := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), true, false, next, true)
+	seen := time.Unix(0, wfs.inodeToPath.dirStates[other].fileInodeNs)
+
+	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{Path: "/dir/other", RenamedTo: "/dir/file", WasDirectory: true, Inode: earlier, TsNs: seen.Add(-100 * time.Millisecond).UnixNano()})
+
+	if got, _ := wfs.inodeToPath.GetPath(other); got != "/dir/other" {
+		t.Fatalf("the later directory leads to %s", got)
+	}
+	requireWritesKept(t, fh, pages, []byte("BBBB"))
+	if !fh.nameTaken {
+		t.Error("the handle still counts the name as its own")
+	}
+}
+
 // Another mount renames /dir/other over /dir/file, which is open here with the
 // attributes held. The renamed file may be open by its old name as well. With
 // link, both are the hard link of that id.
