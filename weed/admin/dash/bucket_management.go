@@ -720,10 +720,13 @@ func (s *AdminServer) CreateS3BucketWithObjectLock(bucketName string, quotaBytes
 	}
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		bucketsParent, bucketsName := util.FullPath(filerConfig.BucketsPath).DirAndName()
-		_, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
+		resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: bucketsParent,
 			Name:      bucketsName,
 		})
+		if err == nil && !resp.Entry.IsDirectory {
+			return fmt.Errorf("%s is not a directory", filerConfig.BucketsPath)
+		}
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			err = filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
 				Directory: bucketsParent,

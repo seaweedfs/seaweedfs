@@ -81,3 +81,15 @@ func TestCreateBucketCreatesAMissingBucketsDirectory(t *testing.T) {
 	assert.True(t, filer.entries["//buckets"].IsDirectory)
 	assert.Contains(t, filer.entries, "/buckets/new-bucket")
 }
+
+func TestCreateBucketRefusesABucketsPathThatIsAFile(t *testing.T) {
+	file := &filer_pb.Entry{Name: "buckets", Attributes: &filer_pb.FuseAttributes{SymlinkTarget: "/elsewhere"}}
+	filer := &bucketTestFiler{entries: map[string]*filer_pb.Entry{"//buckets": file}}
+
+	err := newBucketTestAdmin(t, filer).CreateS3BucketWithQuota("new-bucket", 0, false)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "/buckets is not a directory")
+	assert.Same(t, file, filer.entries["//buckets"])
+	assert.Empty(t, filer.creates)
+}
