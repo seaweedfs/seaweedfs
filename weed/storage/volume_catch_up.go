@@ -40,6 +40,11 @@ func (s *Store) ReplicasToCatchUp(now uint64) (lastAppends map[needle.VolumeId]u
 		}
 		location.volumesLock.RUnlock()
 	}
+	for vid, last := range lastAppends {
+		if last > newest {
+			lastAppends[vid] = newest
+		}
+	}
 	return
 }
 

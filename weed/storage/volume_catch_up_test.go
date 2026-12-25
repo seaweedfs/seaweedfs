@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"os"
 	"testing"
 	"time"
@@ -120,18 +121,46 @@ func (c *catchUpTest) expectDone(written, deleted, left int) {
 	}
 }
 
+func TestReplicasToCatchUp(t *testing.T) {
+	c, location := &catchUpTest{T: t}, &DiskLocation{volumes: make(map[needle.VolumeId]*Volume)}
+	add := func(vid needle.VolumeId, lastAppend uint64) *Volume {
+		v := c.load(t.TempDir())
+		v.lastAppendAtNs = lastAppend
+		location.volumes[vid] = v
+		return v
+	}
+	add(1, 50)
+	add(2, 70).ReplicaPlacement = &super_block.ReplicaPlacement{}
+	add(3, 90).volumeInfo.Version = uint32(needle.Version2)
+	add(4, 90).hasRemoteFile.Store(true)
+	add(5, 1000)
+	lastAppends, newest := (&Store{Locations: []*DiskLocation{location}}).ReplicasToCatchUp(100)
+	if want := map[needle.VolumeId]uint64{1: 50, 5: 70}; newest != 70 || !maps.Equal(lastAppends, want) {
+		t.Errorf("newest %d, %v, want %v", newest, lastAppends, want)
+	}
+}
+
 func TestCatchUp(t *testing.T) {
 	tests := map[string]struct {
 		prepare                func(c *catchUpTest)
 		want                   string
 		written, deleted, left int
 	}{
-		"missing":       {func(c *catchUpTest) { c.write(1, "a", c.theirs) }, "a", 1, 0, 0},
-		"same":          {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs) }, "a", 0, 0, 0},
-		"differs":       {func(c *catchUpTest) { c.write(1, "a", c.ours); c.write(1, "b", c.theirs) }, "a", 0, 0, 1},
+		"missing": {func(c *catchUpTest) { c.write(1, "a", c.theirs) }, "a", 1, 0, 0},
+		"same":    {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs) }, "a", 0, 0, 0},
+		"differs": {func(c *catchUpTest) { c.write(1, "a", c.ours); c.write(1, "b", c.theirs) }, "a", 0, 0, 1},
+		"another cookie": {func(c *catchUpTest) {
+			c.write(1, "a", c.ours)
+			c.theirs.writeNeedle2(&needle.Needle{Id: 1, Cookie: 8, Data: []byte("a"), Checksum: needle.NewCRC([]byte("a"))}, true, false, false)
+		}, "a", 0, 0, 1},
 		"damaged":       {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.damage(1, c.ours) }, "a", 1, 0, 0},
 		"deleted here":  {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.delete(1, c.ours) }, "gone", 0, 0, 0},
 		"deleted there": {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.delete(1, c.theirs) }, "gone", 0, 1, 0},
+		"differs, deleted there": {func(c *catchUpTest) {
+			c.write(1, "a", c.ours)
+			c.write(1, "b", c.theirs)
+			c.delete(1, c.theirs)
+		}, "gone", 0, 1, 0},
 		"deleted there before the write here": {func(c *catchUpTest) {
 			c.write(1, "a", c.theirs)
 			c.delete(1, c.theirs)
@@ -228,13 +257,15 @@ func TestCatchUpAfterVacuum(t *testing.T) {
 	c.expectDone(0, 0, 2)
 
 	c.delete(5, c.ours, c.theirs)
-	c.theirs.lastAppendAtNs += 2 * uint64(CatchUpOverlap)
 	c.write(8, "x", c.theirs)
+	c.theirs.lastAppendAtNs += 2 * uint64(CatchUpOverlap)
+	c.write(9, "x", c.theirs)
 	c.apply()
 	c.expect(1, "gone")
 	c.expect(7, "gone")
-	c.expect(8, "x") // written after a delete that no vacuum has erased
-	c.expectDone(1, 0, 2)
+	c.expect(8, "gone") // the clocks may differ by more than that
+	c.expect(9, "x")    // written after a delete that no vacuum has erased
+	c.expectDone(1, 0, 3)
 }
 
 func TestCatchUpRefused(t *testing.T) {
@@ -282,9 +313,11 @@ func TestForEachRecord(t *testing.T) {
 			t.Fatalf("%d of %d bytes: needles %v, %d bytes left, %v", end, len(dat), ids, len(rest), err)
 		}
 	}
-	dat[size+types.CookieSize+types.NeedleIdSize] = 0xff // the size
-	var ids []types.NeedleId
-	if _, err := ForEachRecord(dat, 1<<20, func(n *needle.Needle) { ids = append(ids, n.Id) }); err == nil || len(ids) != 1 {
-		t.Errorf("needles %v, %v", ids, err)
+	for _, damaged := range []types.Size{-1, 1<<20 + 1} {
+		types.SizeToBytes(dat[size+types.CookieSize+types.NeedleIdSize:], damaged)
+		var ids []types.NeedleId
+		if _, err := ForEachRecord(dat, 1<<20, func(n *needle.Needle) { ids = append(ids, n.Id) }); err == nil || len(ids) != 1 {
+			t.Errorf("size %d: needles %v, %v", damaged, ids, err)
+		}
 	}
 }

@@ -43,9 +43,12 @@ type replicaCatchUp struct {
 type catchUpTask struct {
 	vid        needle.VolumeId
 	lastAppend uint64
-	compared   map[pb.ServerAddress]bool
-	catchUp    *storage.CatchUp
 	err        error
+
+	// These start anew when the volume is mounted again.
+	catchUp  *storage.CatchUp
+	compared map[pb.ServerAddress]bool
+	syncErr  error
 }
 
 // StartReplicaCatchUp is to be called before the server takes any write.
@@ -62,7 +65,7 @@ func (vs *VolumeServer) StartReplicaCatchUp() {
 func newReplicaCatchUp(vs *VolumeServer) (c *replicaCatchUp, tasks []*catchUpTask) {
 	lastAppends, newest := vs.store.ReplicasToCatchUp(uint64(time.Now().UnixNano()))
 	for vid, last := range lastAppends {
-		tasks = append(tasks, &catchUpTask{vid: vid, lastAppend: min(last, newest), compared: make(map[pb.ServerAddress]bool)})
+		tasks = append(tasks, &catchUpTask{vid: vid, lastAppend: last})
 	}
 	return &replicaCatchUp{vs: vs, newest: newest, retryInterval: time.Minute, stallTimeout: time.Minute, throttler: util.NewWriteThrottler(vs.maintenanceBytePerSecond)}, tasks
 }
@@ -129,6 +132,9 @@ func (c *replicaCatchUp) compare(ctx context.Context, t *catchUpTask, replicas *
 	if v == nil {
 		return nil // deleted, or moved away
 	}
+	if t.catchUp == nil || t.catchUp.Volume != v {
+		t.catchUp, t.compared, t.syncErr = &storage.CatchUp{Volume: v}, make(map[pb.ServerAddress]bool), nil
+	}
 	if replicas != nil {
 		for _, location := range replicas.Locations {
 			peer := location.ServerAddress()
@@ -145,7 +151,7 @@ func (c *replicaCatchUp) compare(ctx context.Context, t *catchUpTask, replicas *
 	if err == nil && len(t.compared) < v.ReplicaPlacement.GetCopyCount()-1 {
 		err = errors.New("another replica is not up")
 	}
-	return err
+	return errors.Join(err, t.syncErr)
 }
 
 func (c *replicaCatchUp) catchUpWith(ctx context.Context, t *catchUpTask, v *storage.Volume, peer pb.ServerAddress) error {
@@ -173,9 +179,6 @@ func (c *replicaCatchUp) catchUpWith(ctx context.Context, t *catchUpTask, v *sto
 		}
 		return storage.ErrorReadOnly
 	}
-	if t.catchUp == nil || t.catchUp.Volume != v {
-		t.catchUp = &storage.CatchUp{Volume: v}
-	}
 	u := t.catchUp
 	if err := u.Begin(); err != nil {
 		return err
@@ -192,7 +195,9 @@ func (c *replicaCatchUp) catchUpWith(ctx context.Context, t *catchUpTask, v *sto
 	}
 	if u.Written+u.Deleted > 0 {
 		glog.V(0).Infof("volume %d: this replica had lost %d writes and %d deletes, took them from %s", t.vid, u.Written, u.Deleted, peer)
-		v.SyncToDisk() // the next start looks no further back than the newest record here
+		// The next start looks no further back than the newest record here. An
+		// error stays: the kernel tells only once that it gave data up.
+		t.syncErr = errors.Join(t.syncErr, v.SyncToDisk())
 	}
 	if left := slices.Sorted(maps.Keys(u.Left)); err == nil && len(left) > 0 {
 		glog.Warningf("volume %d: left %d needles of %s alone, they differ here or may have been deleted and vacuumed here: %v",
@@ -232,6 +237,9 @@ func (c *replicaCatchUp) pull(ctx context.Context, u *storage.CatchUp, peer pb.S
 		}
 		if err == io.EOF {
 			err = nil
+			if len(dat) > 0 {
+				err = errors.New("damaged .dat: it ends within a record")
+			}
 		}
 		return errors.Join(failed, err, context.Cause(ctx))
 	})
