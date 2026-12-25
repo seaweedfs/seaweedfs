@@ -63,7 +63,7 @@ func (s3a *S3ApiServer) GetObjectTaggingHandler(w http.ResponseWriter, r *http.R
 
 		if err != nil {
 			glog.Errorf("GetObjectTaggingHandler: Failed to get object version %s for %s/%s: %v", versionId, bucket, object, err)
-			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+			s3err.WriteErrorResponse(w, r, s3a.versionMissCode(bucket, object, versionId, err))
 			return
 		}
 
@@ -200,7 +200,7 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 
 		if err != nil {
 			glog.Errorf("PutObjectTaggingHandler: Failed to get object version %s for %s/%s: %v", versionId, bucket, object, err)
-			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+			s3err.WriteErrorResponse(w, r, s3a.versionMissCode(bucket, object, versionId, err))
 			return
 		}
 
@@ -331,7 +331,7 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 
 		if err != nil {
 			glog.Errorf("DeleteObjectTaggingHandler: Failed to get object version %s for %s/%s: %v", versionId, bucket, object, err)
-			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+			s3err.WriteErrorResponse(w, r, s3a.versionMissCode(bucket, object, versionId, err))
 			return
 		}
 

@@ -398,6 +398,21 @@ func (s3a *S3ApiServer) nullDeleteMarkerEntry(bucket, object string) (*filer_pb.
 	return entry, nil
 }
 
+// versionMissCode answers a failed object lookup: NoSuchVersion when the
+// request named a version that does not exist, otherwise NoSuchKey.
+func (s3a *S3ApiServer) versionMissCode(bucket, object, versionId string, err error) s3err.ErrorCode {
+	if versionId == "" || !isObjectEntryMiss(err) || errors.Is(err, ErrDeleteMarker) {
+		return s3err.ErrNoSuchKey
+	}
+	// A null delete marker is filed apart from the null version.
+	if versionId == "null" {
+		if marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object); markerErr != nil || marker != nil {
+			return s3err.ErrNoSuchKey
+		}
+	}
+	return s3err.ErrNoSuchVersion
+}
+
 // versionListItem represents an item in the unified version/prefix list
 type versionListItem struct {
 	key         string
