@@ -214,7 +214,7 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	// the directory is being built, would otherwise find the handle still at
 	// the old name and mark it deleted.
 	if sourceInode != 0 {
-		wfs.moveRenamedLocally(oldPath, newPath, nil, sourceInode, newPath, newPathLock)
+		wfs.moveRenamedLocally(oldPath, newPath, nil, sourceInode, newPath, newPathLock, moved.GetCommitTsNs())
 		wfs.catchUpMovedHandle(newPath, sourceInode, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	} else if wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode()) {
 		wfs.catchUpMovedHandle(newPath, 0, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
@@ -1069,7 +1069,7 @@ func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamR
 		oldPath := oldParent.Child(oldName)
 		newPath := newParent.Child(newName)
 
-		wfs.moveRenamedLocally(oldPath, newPath, resp.EventNotification, 0, renameNewPath, renameNewPathLock)
+		wfs.moveRenamedLocally(oldPath, newPath, resp.EventNotification, 0, renameNewPath, renameNewPathLock, resp.TsNs)
 
 	} else if resp.EventNotification.OldEntry != nil {
 		// without new entry, only old entry name exists. This is the second step to delete old entry
@@ -1085,9 +1085,10 @@ func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamR
 
 // moveRenamedLocally moves the mount's own state of a renamed file from oldPath
 // to newPath: the inode's path, and an open handle's name, remembered path and
-// DLM lock. fileInode, when not 0, is the file's inode: a name the table maps
-// to another file is left alone.
-func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_pb.EventNotification, fileInode uint64, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock) {
+// DLM lock, and the note a late rename left it under. fileInode, when not 0, is
+// the file's inode: a name the table maps to another file is left alone. tsNs
+// is the rename's log position.
+func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_pb.EventNotification, fileInode uint64, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock, tsNs int64) {
 	sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath, fileInode)
 	if sourceInode != 0 {
 		fh, foundFh := wfs.fhMap.FindFileHandle(sourceInode)
@@ -1107,6 +1108,12 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 			// Writeback mounts skip their own rename event, so the
 			// subscriber never re-tracks this handle.
 			wfs.readAuth.TrackHandle(newPath, fh)
+			if wfs.fhMap.IsRenamedTo(fh) {
+				noteLock := wfs.fhLockTable.AcquireLock("renameNote", fh.fh, util.ExclusiveLock)
+				fh.followedRename = followedRename{to: newPath, tsNs: max(tsNs, fh.followedRename.tsNs)}
+				wfs.noteRenamedTo(fh, newPath, fh.followedRename.tsNs)
+				wfs.fhLockTable.ReleaseLock(fh.fh, noteLock)
+			}
 
 			// Migrate the DLM lock from old path to new path so the
 			// lock key matches the current file location. Hold the

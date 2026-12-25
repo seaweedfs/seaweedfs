@@ -533,7 +533,8 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 		next     string        // it is renamed once more, to this
 		over     bool          // another file was looked up at the next name
 		forgot   bool          // its name here is forgotten before the next rename
-		further  string        // after the next rename, its name here forgotten, it is renamed to this
+		local    string        // this mount renames it to this
+		further  string        // after the next or local rename, its name here forgotten, it is renamed to this
 		path     util.FullPath
 		deleted  bool
 	}{
@@ -543,6 +544,7 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 		{name: "moved over a file looked up here", tsNs: 1550, from: "file", to: "file.old", number: 77, over: true, path: "/dir/file.old"},
 		{name: "moved on after its name here is forgotten", tsNs: 1550, from: "file", to: "file.old", number: 77, forgot: true, next: "file.last", path: "/dir/file.last"},
 		{name: "moved on twice, its name here forgotten between", tsNs: 1550, from: "file", to: "file.old", number: 77, next: "file.last", further: "file.final", path: "/dir/file.final"},
+		{name: "moved on here, its name here forgotten after", tsNs: 1550, from: "file", to: "file.old", number: 77, local: "file.here", further: "file.final", path: "/dir/file.final"},
 		{name: "removed", tsNs: 1550, from: "file", number: 77, path: "/dir/file", deleted: true},
 		{name: "another file removed", tsNs: 1550, from: "file", number: 78, path: "/dir/file"},
 		{name: "removed before", tsNs: 1450, from: "file", number: 77, path: "/dir/file"},
@@ -594,9 +596,12 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 				if c.next != "" {
 					rename(c.tsNs+50, c.to, c.next, c.number)
 				}
+				if c.local != "" {
+					wfs.moveRenamedLocally(util.FullPath("/dir").Child(c.to), util.FullPath("/dir").Child(c.local), nil, 0, "", nil, c.tsNs+50)
+				}
 				if c.further != "" {
 					wfs.inodeToPath.Forget(source, 1, nil, nil)
-					rename(c.tsNs+100, c.next, c.further, c.number)
+					rename(c.tsNs+100, c.next+c.local, c.further, c.number)
 				}
 
 				if path := moved.FullPath(); path != c.path || moved.isDeleted != c.deleted {
