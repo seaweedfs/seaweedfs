@@ -349,8 +349,8 @@ func checkDateV2(headers http.Header) s3err.ErrorCode {
 	if err != nil {
 		signedAt, err = time.Parse(iso8601Format, date)
 	}
-	if err != nil || endsInLocalZone(date) {
-		return s3err.ErrMalformedDate
+	if err != nil || endsInLocalZone(date) || signedAt.Before(time.Unix(0, 0)) {
+		return s3err.ErrMissingDateHeader
 	}
 	return checkClockSkew(signedAt)
 }

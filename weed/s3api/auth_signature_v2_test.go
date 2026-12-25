@@ -359,6 +359,7 @@ func TestDoesSignV2MatchChecksTheDate(t *testing.T) {
 		{"14 minutes ahead", at(14*time.Minute, http.TimeFormat), "", s3err.ErrNone},
 		{"16 minutes ago", at(-16*time.Minute, http.TimeFormat), "", s3err.ErrRequestTimeTooSkewed},
 		{"16 minutes ahead", at(16*time.Minute, http.TimeFormat), "", s3err.ErrRequestTimeTooSkewed},
+		{"before 1970", "Tue, 07 Jul 1950 21:53:04 GMT", "", s3err.ErrMissingDateHeader},
 		{"x-amz-date alone", "", at(0, http.TimeFormat), s3err.ErrNone},
 		{"stale x-amz-date alone", "", at(-time.Hour, http.TimeFormat), s3err.ErrRequestTimeTooSkewed},
 		{"fresh x-amz-date over a stale Date", at(-time.Hour, http.TimeFormat), at(0, http.TimeFormat), s3err.ErrNone},
@@ -371,14 +372,14 @@ func TestDoesSignV2MatchChecksTheDate(t *testing.T) {
 		{"asctime", at(0, time.ANSIC), "", s3err.ErrNone},
 		{"RFC 850", at(0, "Monday, 02-Jan-06 15:04:05 GMT"), "", s3err.ErrNone},
 		// Read as UTC, a request signed 9 hours ago in Tokyo is a fresh one.
-		{"stale, named zone", at(0, "Mon, 02 Jan 2006 15:04:05 JST"), "", s3err.ErrMalformedDate},
-		{"stale, named zone and a comment", at(0, "Mon, 02 Jan 2006 15:04:05 JST (Tokyo)"), "", s3err.ErrMalformedDate},
-		{"stale, named zone in RFC 850", at(0, "Monday, 02-Jan-06 15:04:05 JST"), "", s3err.ErrMalformedDate},
-		{"stale, named zone in x-amz-date", "", at(0, "Mon, 02 Jan 2006 15:04:05 JST"), s3err.ErrMalformedDate},
-		{"now, named zone", at(-8*time.Hour, "Mon, 02 Jan 2006 15:04:05 PST"), "", s3err.ErrMalformedDate},
+		{"stale, named zone", at(0, "Mon, 02 Jan 2006 15:04:05 JST"), "", s3err.ErrMissingDateHeader},
+		{"stale, named zone and a comment", at(0, "Mon, 02 Jan 2006 15:04:05 JST (Tokyo)"), "", s3err.ErrMissingDateHeader},
+		{"stale, named zone in RFC 850", at(0, "Monday, 02-Jan-06 15:04:05 JST"), "", s3err.ErrMissingDateHeader},
+		{"stale, named zone in x-amz-date", "", at(0, "Mon, 02 Jan 2006 15:04:05 JST"), s3err.ErrMissingDateHeader},
+		{"now, named zone", at(-8*time.Hour, "Mon, 02 Jan 2006 15:04:05 PST"), "", s3err.ErrMissingDateHeader},
 		{"ISO 8601", "", at(0, iso8601Format), s3err.ErrNone},
 		{"no date", "", "", s3err.ErrMissingDateHeader},
-		{"unreadable", "yesterday", "", s3err.ErrMalformedDate},
+		{"unreadable", "yesterday", "", s3err.ErrMissingDateHeader},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "http://example.com/bucket/object", nil)
