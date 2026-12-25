@@ -1,7 +1,10 @@
 package s3api
 
 import (
+	"bytes"
 	"context"
+	"crypto/md5"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -706,6 +709,47 @@ func TestCopyDirectoryMarkerOntoItselfEventCarriesTheFilerStamp(t *testing.T) {
 		}
 	}
 	require.Equal(t, []int64{filer.stamp}, copies)
+}
+
+// POST Object stores a "dir/" key where PutObject does: on the directory's own
+// entry, not on a file "dir" inside it.
+func TestPostObjectStoresADirectoryMarker(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body []byte
+		want int
+	}{
+		{name: "empty", body: []byte{}, want: http.StatusCreated},
+		{name: "with bytes", body: []byte("payload"), want: http.StatusCreated},
+		{name: "past what a marker holds", body: bytes.Repeat([]byte("x"), maxDirectoryMarkerContentSize+1), want: http.StatusBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s3a, filer := newPostAclWriterServer(t)
+			rr := httptest.NewRecorder()
+			s3a.PostPolicyBucketHandler(rr, newSignedPostRequestWithFile(t, "uploads/dir/", tt.body,
+				map[string]string{"success_action_status": "201", "x-amz-meta-mode": "16877"}))
+			require.Equal(t, tt.want, rr.Code, rr.Body.String())
+
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			bucketDir := "/buckets/" + postAuthzBucket
+			require.Nil(t, filer.entries[bucketDir+"/uploads/dir/dir"], "the body must not land below the key")
+			marker := filer.entries[bucketDir+"/uploads/dir"]
+			if tt.want != http.StatusCreated {
+				require.Contains(t, rr.Body.String(), "<Code>EntityTooLarge</Code>")
+				require.Nil(t, marker)
+				return
+			}
+			require.NotNil(t, marker)
+			require.True(t, marker.IsDirectory)
+			require.Equal(t, string(tt.body), string(marker.Content))
+			require.Equal(t, "16877", string(marker.Extended["X-Amz-Meta-Mode"]))
+			etag := fmt.Sprintf("%x", md5.Sum(tt.body))
+			require.Equal(t, etag, string(marker.Extended[s3_constants.ExtETagKey]))
+			require.Contains(t, rr.Body.String(), etag)
+			require.Contains(t, rr.Body.String(), "<Key>uploads/dir/</Key>")
+		})
+	}
 }
 
 // A GET whose range the marker cannot satisfy answers 416 without the marker's

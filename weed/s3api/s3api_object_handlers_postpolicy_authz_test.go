@@ -119,6 +119,18 @@ func newSignedPostRequest(t *testing.T, key string) *http.Request {
 // CheckPostPolicy accepts them.
 func newSignedPostRequestFor(t *testing.T, key, accessKey, secretKey string, extraFields map[string]string) *http.Request {
 	t.Helper()
+	return signedPostRequest(t, key, accessKey, secretKey, []byte("payload"), extraFields)
+}
+
+// newSignedPostRequestWithFile is newSignedPostRequest with the file and the
+// extra fields chosen by the caller.
+func newSignedPostRequestWithFile(t *testing.T, key string, file []byte, extraFields map[string]string) *http.Request {
+	t.Helper()
+	return signedPostRequest(t, key, postAuthzAccessKey, postAuthzSecretKey, file, extraFields)
+}
+
+func signedPostRequest(t *testing.T, key, accessKey, secretKey string, file []byte, extraFields map[string]string) *http.Request {
+	t.Helper()
 
 	now := time.Now().UTC()
 	amzDate := now.Format(iso8601Format)
@@ -163,7 +175,7 @@ func newSignedPostRequestFor(t *testing.T, key, accessKey, secretKey string, ext
 	require.NoError(t, writer.WriteField("x-amz-signature", signature))
 	filePart, err := writer.CreateFormFile("file", "payload.txt")
 	require.NoError(t, err)
-	_, err = filePart.Write([]byte("payload"))
+	_, err = filePart.Write(file)
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
 
