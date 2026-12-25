@@ -338,6 +338,7 @@ func TestResourceMatchingIsCaseSensitive(t *testing.T) {
 
 func TestArnConditionsInDenyStatements(t *testing.T) {
 	const dan, eve = "arn:aws:iam::000000000000:user/dan", "arn:aws:iam::000000000000:user/eve"
+	type null struct{}
 	tests := []struct {
 		operator, pattern string
 		value             interface{}
@@ -348,6 +349,11 @@ func TestArnConditionsInDenyStatements(t *testing.T) {
 		{"ArnLike", "arn:aws:iam::*:user/d?n", dan, EffectDeny},
 		{"ArnLike", "arn:aws:iam::*:user/eve", dan, EffectAllow},
 		{"ArnLike", "arn:aws:iam::*:user/eve", nil, EffectAllow},
+		{"ArnLike", "arn:aws:iam::*:user/eve", []string{dan, eve}, EffectDeny},
+		{"ForAllValues:ArnLike", "arn:aws:iam::*:user/eve", []string{dan, eve}, EffectAllow},
+		{"ForAllValues:ArnLike", "arn:aws:iam::*:user/*", []interface{}{dan, eve}, EffectDeny},
+		{"ForAllValues:ArnLike", "arn:aws:iam::*:user/eve", nil, EffectDeny},
+		{"ForAnyValue:ArnLike", "arn:aws:iam::*:user/eve", nil, EffectAllow},
 		{"ArnNotEquals", "arn:aws:iam::*:user/dan", dan, EffectAllow},
 		{"ArnNotLike", "arn:aws:iam::*:user/eve", dan, EffectDeny},
 		{"ArnNotLike", "arn:aws:iam::*:user/eve", nil, EffectDeny},
@@ -356,6 +362,7 @@ func TestArnConditionsInDenyStatements(t *testing.T) {
 		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", []string{dan, eve}, EffectDeny},
 		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", []string{}, EffectAllow},
 		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", nil, EffectAllow},
+		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", null{}, EffectAllow},
 		{"ForAnyValue:ArnNotEquals", "arn:aws:iam::*:user/eve", nil, EffectAllow},
 	}
 	for _, tt := range tests {
@@ -367,9 +374,12 @@ func TestArnConditionsInDenyStatements(t *testing.T) {
 				{Effect: "Deny", Action: []string{"s3:GetObject"}, Resource: []string{"*"},
 					Condition: map[string]map[string]interface{}{tt.operator: {"aws:PrincipalArn": tt.pattern}}},
 			}}))
-			requestContext := map[string]interface{}{}
-			if tt.value != nil {
-				requestContext["aws:PrincipalArn"] = tt.value
+			requestContext := map[string]interface{}{"aws:PrincipalArn": tt.value}
+			switch tt.value.(type) {
+			case nil:
+				delete(requestContext, "aws:PrincipalArn")
+			case null: // a claim the token has as null
+				requestContext["aws:PrincipalArn"] = nil
 			}
 			result, err := engine.Evaluate(context.Background(), "", &EvaluationContext{
 				Principal: dan, Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", RequestContext: requestContext,

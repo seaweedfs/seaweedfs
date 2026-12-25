@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -894,16 +895,9 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 
 	// ARN conditions; AWS defines Equals and Like alike.
 	case "ArnEquals", "ArnLike":
-		return e.EvaluateStringCondition(block, evalCtx, true, true, forAllValues)
+		return evaluateArnCondition(block, evalCtx, false, forAllValues, forAnyValue)
 	case "ArnNotEquals", "ArnNotLike":
-		// No value may match. ForAnyValue asks for one that does not instead,
-		// which a key without a value cannot give.
-		for key := range block {
-			if _, exists := evalCtx.contextValue(key); forAnyValue && !exists {
-				return false
-			}
-		}
-		return e.EvaluateStringCondition(block, evalCtx, false, true, !forAnyValue)
+		return evaluateArnCondition(block, evalCtx, true, forAllValues, forAnyValue)
 
 	// String conditions
 	case "StringEquals":
@@ -962,6 +956,58 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 	default:
 		// Unknown condition types default to false (more secure)
 		return false
+	}
+}
+
+// evaluateArnCondition evaluates ARN conditions. A key without a value matches
+// ForAllValues, never ForAnyValue, and without either only a negated operator.
+func evaluateArnCondition(block map[string]interface{}, evalCtx *EvaluationContext, negated, forAllValues, forAnyValue bool) bool {
+	for key, patterns := range block {
+		contextValue, _ := evalCtx.contextValue(key)
+		values, matching := conditionStrings(contextValue), 0
+		for _, value := range values {
+			if slices.ContainsFunc(conditionStrings(patterns), func(pattern string) bool {
+				return awsIAMResourceMatch(pattern, value, evalCtx)
+			}) {
+				matching++
+			}
+		}
+		var satisfied bool
+		switch {
+		case forAnyValue && negated:
+			satisfied = matching < len(values)
+		case negated:
+			satisfied = matching == 0
+		case forAllValues:
+			satisfied = matching == len(values)
+		default:
+			satisfied = matching > 0
+		}
+		if !satisfied {
+			return false
+		}
+	}
+	return true
+}
+
+// conditionStrings returns the values of a condition or of the request as
+// strings, and none for a missing or null one.
+func conditionStrings(value interface{}) []string {
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case string:
+		return []string{v}
+	case []string:
+		return v
+	case []interface{}:
+		var values []string
+		for _, item := range v {
+			values = append(values, conditionStrings(item)...)
+		}
+		return values
+	default:
+		return []string{fmt.Sprintf("%v", v)}
 	}
 }
 
