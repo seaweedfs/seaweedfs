@@ -633,10 +633,14 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 	if checksumErrCode != s3err.ErrNone {
 		return "", checksumErrCode, SSEResponseMetadata{}
 	}
+	if checksumAlgo == ChecksumAlgorithmNone {
+		checksumAlgo, checksumHeaderName = ChecksumAlgorithmCRC64NVMe, s3_constants.AmzChecksumCRC64NVME
+	}
+	checksumValue := ""
 	if checksumHash := getCheckSumWriter(checksumAlgo); checksumHash != nil {
 		checksumHash.Write(dirContent)
-		expected := lookupHeaderOrQuery(r, parseRequestQuery(r), checksumHeaderName)
-		if expected != "" && expected != base64.StdEncoding.EncodeToString(checksumHash.Sum(nil)) {
+		checksumValue = base64.StdEncoding.EncodeToString(checksumHash.Sum(nil))
+		if expected := lookupHeaderOrQuery(r, parseRequestQuery(r), checksumHeaderName); expected != "" && expected != checksumValue {
 			return "", s3err.ErrBadDigest, SSEResponseMetadata{}
 		}
 	}
@@ -694,6 +698,11 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 					entry.Extended = make(map[string][]byte)
 				}
 				entry.Extended[s3_constants.ExtETagKey] = []byte(dirEtag)
+				if checksumValue != "" {
+					entry.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(checksumHeaderName)
+					entry.Extended[s3_constants.ExtChecksumValue] = []byte(checksumValue)
+					entry.Extended[s3_constants.ExtChecksumType] = []byte(s3_constants.ChecksumTypeFullObject)
+				}
 				if markerStorageClass != "" {
 					entry.Extended[s3_constants.AmzStorageClass] = []byte(markerStorageClass)
 				}
@@ -725,6 +734,9 @@ func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object strin
 	}
 	noteObjectCommit(r.Context(), 0, markerSize)
 	sseRespMetadata := SSEResponseMetadata{SSEType: sseResult.SSEType}
+	if checksumValue != "" {
+		sseRespMetadata.ChecksumHeaderName, sseRespMetadata.ChecksumValue = checksumHeaderName, checksumValue
+	}
 	if sseResult.SSEKMSKey != nil {
 		sseRespMetadata.KMSKeyID = sseResult.SSEKMSKey.KeyID
 		sseRespMetadata.BucketKeyEnabled = sseResult.SSEKMSKey.BucketKeyEnabled

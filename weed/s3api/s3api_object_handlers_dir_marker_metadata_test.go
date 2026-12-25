@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -759,6 +760,15 @@ func TestPostObjectStoresADirectoryMarker(t *testing.T) {
 			require.Equal(t, etag, string(marker.Extended[s3_constants.ExtETagKey]))
 			require.Contains(t, rr.Body.String(), etag)
 			require.Contains(t, rr.Body.String(), "<Key>uploads/dir/</Key>")
+			checksumName, checksum := s3_constants.AmzChecksumCRC32, tt.checksum
+			if checksum == "" {
+				h := getCheckSumWriter(ChecksumAlgorithmCRC64NVMe)
+				h.Write(tt.body)
+				checksumName, checksum = s3_constants.AmzChecksumCRC64NVME, base64.StdEncoding.EncodeToString(h.Sum(nil))
+			}
+			require.Equal(t, checksum, rr.Header().Get(checksumName))
+			require.Equal(t, checksumName, string(marker.Extended[s3_constants.ExtChecksumAlgorithm]))
+			require.Equal(t, checksum, string(marker.Extended[s3_constants.ExtChecksumValue]))
 		})
 	}
 }
@@ -773,6 +783,9 @@ func TestDirectoryMarkerTakesTheBucketDefaultEncryption(t *testing.T) {
 		handler(rr, req)
 		require.Equal(t, 2, rr.Code/100, "%s: %s", req.Method, rr.Body.String())
 		require.Equal(t, "AES256", rr.Header().Get(s3_constants.AmzServerSideEncryption), req.Method)
+		h := getCheckSumWriter(ChecksumAlgorithmCRC64NVMe)
+		h.Write(body)
+		require.Equal(t, base64.StdEncoding.EncodeToString(h.Sum(nil)), rr.Header().Get(s3_constants.AmzChecksumCRC64NVME), "%s answers the checksum of the plain bytes", req.Method)
 
 		filer.mu.Lock()
 		marker := filer.entries["/buckets/"+bucket+"/uploads/dir"]
