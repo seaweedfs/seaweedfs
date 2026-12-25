@@ -499,12 +499,14 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 		named    util.FullPath // the name it was given here before the event
 		taken    bool          // a file made here since has the next name too
 		next     string        // it is renamed once more, to this
+		over     bool          // another file was looked up at the next name
 		path     util.FullPath
 		deleted  bool
 	}{
 		{name: "moved", tsNs: 1550, from: "file", to: "file.old", number: 77, path: "/dir/file.old"},
 		{name: "moved onto another one made since", tsNs: 1550, from: "file", to: "file.old", number: 77, taken: true, path: "/dir/file.old"},
 		{name: "moved past another one made since", tsNs: 1550, from: "file", to: "file.old", number: 77, taken: true, next: "file.last", path: "/dir/file.last"},
+		{name: "moved over a file looked up here", tsNs: 1550, from: "file", to: "file.old", number: 77, over: true, path: "/dir/file.old"},
 		{name: "removed", tsNs: 1550, from: "file", number: 77, path: "/dir/file", deleted: true},
 		{name: "another file removed", tsNs: 1550, from: "file", number: 78, path: "/dir/file"},
 		{name: "removed before", tsNs: 1450, from: "file", number: 77, path: "/dir/file"},
@@ -542,6 +544,9 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 				if c.taken {
 					openUnpublishedCreate(t, wfs, util.FullPath("/dir").Child(c.to), nil)
 				}
+				if c.over {
+					wfs.inodeToPath.Lookup(c.path, 1, false, false, 90, true)
+				}
 				if setting.forgotten {
 					wfs.fhMap.RemoveFileHandle(fh.fh, later)
 					wfs.inodeToPath.Forget(later, 1, nil, nil)
@@ -554,7 +559,7 @@ func TestLatePeerRenameOfAnOpenFileIsFollowedFurther(t *testing.T) {
 				if path := moved.FullPath(); path != c.path || moved.isDeleted != c.deleted {
 					t.Errorf("the renamed file publishes at %q, deleted %v; want %q, %v", path, moved.isDeleted, c.path, c.deleted)
 				}
-				if holder, _ := wfs.inodeToPath.GetInode("/dir/file.old"); (holder == source) != (c.name == "moved") {
+				if holder, _ := wfs.inodeToPath.GetInode("/dir/file.old"); (holder == source) != (c.name == "moved" || c.over) {
 					t.Errorf("file.old leads to inode %d, the renamed file's is %d", holder, source)
 				}
 				if path := fh.FullPath(); path != "/dir/file" || fh.isDeleted {

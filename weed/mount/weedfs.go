@@ -1865,6 +1865,13 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 		return
 	}
 	wfs.followRename(fh, invalidation.RenamedTo, invalidation.TsNs)
+	// The rename destroyed a file looked up at the new name, as MovePath has
+	// it. One open there has a handle that tells.
+	if holder, taken := wfs.inodeToPath.GetInode(invalidation.RenamedTo); taken && holder != fh.inode {
+		if _, open := wfs.fhMap.FindFileHandle(holder); !open {
+			wfs.inodeToPath.RemovePathOf(holder, invalidation.RenamedTo)
+		}
+	}
 	if !wfs.inodeToPath.AddAlias(fh.inode, invalidation.RenamedTo) {
 		wfs.fhMap.SetRenamedTo(invalidation.RenamedTo, fh)
 	}
