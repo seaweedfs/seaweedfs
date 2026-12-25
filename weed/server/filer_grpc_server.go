@@ -490,7 +490,13 @@ func (fs *FilerServer) lookUpDirectoryOf(ctx context.Context, path util.FullPath
 		_, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, util.FullPath(dir))
 		answer <- err
 	}()
-	return func() bool { return errors.Is(<-answer, filer_pb.ErrNotFound) }
+	return func() bool {
+		err := <-answer
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			glog.WarningfCtx(ctx, "look up the directory of %s: %v", path, err)
+		}
+		return errors.Is(err, filer_pb.ErrNotFound)
+	}
 }
 
 // createEntryInTransaction checks and writes a routed create in one store
