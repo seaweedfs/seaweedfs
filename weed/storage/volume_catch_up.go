@@ -213,7 +213,7 @@ func ForEachRecord(dat []byte, maxSize int64, fn func(n *needle.Needle)) (rest [
 		n := new(needle.Needle)
 		n.ParseNeedleHeader(dat)
 		if n.Id == 0 || n.Size < 0 || int64(n.Size) > maxSize {
-			return nil, fmt.Errorf("needle %s of size %d is no record", n.Id, n.Size)
+			return nil, fmt.Errorf("damaged .dat: needle %s of size %d is no record", n.Id, n.Size)
 		}
 		end := NeedleHeaderSize + needle.NeedleBodyLength(n.Size, needle.Version3)
 		if end > int64(len(dat)) {

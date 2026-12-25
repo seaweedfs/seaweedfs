@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ type replicaCatchUp struct {
 	vs            *VolumeServer
 	newest        uint64 // when the newest record here was appended
 	retryInterval time.Duration
+	stallTimeout  time.Duration
 
 	mu        sync.Mutex // guards what follows
 	throttler *util.WriteThrottler
@@ -62,13 +64,13 @@ func newReplicaCatchUp(vs *VolumeServer) (c *replicaCatchUp, tasks []*catchUpTas
 	for vid, last := range lastAppends {
 		tasks = append(tasks, &catchUpTask{vid: vid, lastAppend: min(last, newest), compared: make(map[pb.ServerAddress]bool)})
 	}
-	return &replicaCatchUp{vs: vs, newest: newest, retryInterval: time.Minute, throttler: util.NewWriteThrottler(vs.maintenanceBytePerSecond)}, tasks
+	return &replicaCatchUp{vs: vs, newest: newest, retryInterval: time.Minute, stallTimeout: time.Minute, throttler: util.NewWriteThrottler(vs.maintenanceBytePerSecond)}, tasks
 }
 
 // run tries until every volume was compared with its other replicas: one that
 // is down for long may be the only one with a write.
 func (c *replicaCatchUp) run(ctx context.Context, tasks []*catchUpTask) {
-	start, total, interval, wait := time.Now(), len(tasks), c.retryInterval, time.Duration(0)
+	start, total, left, interval, wait := time.Now(), len(tasks), -1, c.retryInterval, time.Duration(0)
 	for len(tasks) > 0 {
 		select {
 		case <-ctx.Done():
@@ -80,15 +82,15 @@ func (c *replicaCatchUp) run(ctx context.Context, tasks []*catchUpTask) {
 			start, wait = time.Now(), time.Second
 			continue
 		}
-		before := len(tasks)
 		tasks = c.tryAll(ctx, tasks)
-		if len(tasks) < before {
-			glog.V(0).Infof("replica catch-up: compared %d of %d volumes after %v, read %d bytes",
-				total-len(tasks), total, time.Since(start).Round(time.Millisecond), c.pulled)
+		if len(tasks) != left {
+			left = len(tasks)
+			glog.V(0).Infof("replica catch-up: compared %d of %d volumes after %v, read %d bytes, left %v",
+				total-left, total, time.Since(start).Round(time.Millisecond), c.pulled, tasks[:min(left, 10)])
 		}
-		if len(tasks) > 0 && interval == c.retryInterval && time.Since(start) > 60*c.retryInterval {
+		if left > 0 && interval == c.retryInterval && time.Since(start) > 60*c.retryInterval {
 			interval *= 10
-			glog.Warningf("replica catch-up: trying the %d volumes left only every %v from now on: %v", len(tasks), interval, tasks[:min(len(tasks), 10)])
+			glog.Warningf("replica catch-up: trying the %d volumes left only every %v from now on: %v", left, interval, tasks[:min(left, 10)])
 		}
 		wait = interval
 	}
@@ -104,7 +106,9 @@ func (c *replicaCatchUp) tryAll(ctx context.Context, tasks []*catchUpTask) []*ca
 	}
 	found, err := operation.LookupVolumeIdsWithContext(ctx, c.vs.GetMaster, c.vs.grpcDialOption, vids, false)
 	if err != nil {
-		glog.Warningf("replica catch-up: look up %d volumes: %v", len(tasks), err)
+		for _, t := range tasks {
+			t.err = fmt.Errorf("look it up: %w", err)
+		}
 		return tasks
 	}
 	var g errgroup.Group
@@ -199,23 +203,28 @@ func (c *replicaCatchUp) catchUpWith(ctx context.Context, t *catchUpTask, v *sto
 
 // pull applies what the other replica has appended after since.
 func (c *replicaCatchUp) pull(ctx context.Context, u *storage.CatchUp, peer pb.ServerAddress, since uint64) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	// A server whose disk hangs still answers pings.
+	stalled := time.AfterFunc(c.stallTimeout, func() { cancel(fmt.Errorf("sent nothing for %v", c.stallTimeout)) })
+	defer stalled.Stop()
 	maxSize := max(c.vs.fileSizeLimitBytes, 256*1024*1024) + 1024*1024
 	return operation.WithVolumeServerClient(true, peer, c.vs.grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 		stream, err := client.VolumeIncrementalCopy(ctx, &volume_server_pb.VolumeIncrementalCopyRequest{VolumeId: uint32(u.Volume.Id), SinceNs: since})
 		var dat []byte
-		var failed, damaged error
+		var failed error
 		for err == nil {
+			stalled.Reset(c.stallTimeout)
 			var resp *volume_server_pb.VolumeIncrementalCopyResponse
-			if resp, err = stream.Recv(); err != nil || damaged != nil {
-				continue // to the end, where the cause of the damage may be
+			resp, err = stream.Recv()
+			if err = cmp.Or(err, c.vs.CheckMaintenanceMode()); err != nil {
+				break
 			}
 			c.mu.Lock()
 			c.pulled += len(resp.FileContent)
 			c.throttler.MaybeSlowdown(int64(len(resp.FileContent)))
 			c.mu.Unlock()
-			dat, damaged = storage.ForEachRecord(append(dat, resp.FileContent...), maxSize, func(n *needle.Needle) {
+			dat, err = storage.ForEachRecord(append(dat, resp.FileContent...), maxSize, func(n *needle.Needle) {
 				if err := u.Apply(n); err != nil && failed == nil {
 					failed = fmt.Errorf("needle %s: %w", n.Id, err)
 				}
@@ -223,10 +232,7 @@ func (c *replicaCatchUp) pull(ctx context.Context, u *storage.CatchUp, peer pb.S
 		}
 		if err == io.EOF {
 			err = nil
-			if damaged != nil {
-				glog.Warningf("volume %d on %s is damaged, not reading on: %v", u.Volume.Id, peer, damaged)
-			}
 		}
-		return errors.Join(failed, err)
+		return errors.Join(failed, err, context.Cause(ctx))
 	})
 }

@@ -3,7 +3,9 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
+	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
@@ -28,7 +31,9 @@ type catchUpPeer struct {
 	port             int
 	lookups, knownAt atomic.Int32 // the master knows it from that lookup on
 	pulls            atomic.Int32
-	pulled           func(pull int32) // called at the end of each
+	every            time.Duration                         // that it sends 100 bytes
+	pulling          func(ctx context.Context, pull int32) // called at the start of each
+	pulled           func(pull int32)                      // called at the end of each
 }
 
 type catchUpMaster struct {
@@ -37,11 +42,30 @@ type catchUpMaster struct {
 }
 
 func (p *catchUpPeer) VolumeIncrementalCopy(req *volume_server_pb.VolumeIncrementalCopyRequest, stream volume_server_pb.VolumeServer_VolumeIncrementalCopyServer) error {
-	err := p.VolumeServer.VolumeIncrementalCopy(req, stream)
-	if pull := p.pulls.Add(1); p.pulled != nil {
+	pull := p.pulls.Add(1)
+	if p.pulling != nil {
+		p.pulling(stream.Context(), pull)
+	}
+	err := p.VolumeServer.VolumeIncrementalCopy(req, catchUpStream{stream, p.every})
+	if p.pulled != nil {
 		p.pulled(pull)
 	}
 	return err
+}
+
+type catchUpStream struct {
+	volume_server_pb.VolumeServer_VolumeIncrementalCopyServer
+	every time.Duration
+}
+
+func (s catchUpStream) Send(resp *volume_server_pb.VolumeIncrementalCopyResponse) error {
+	for part := range slices.Chunk(resp.FileContent, 100) {
+		time.Sleep(s.every)
+		if err := s.VolumeServer_VolumeIncrementalCopyServer.Send(&volume_server_pb.VolumeIncrementalCopyResponse{FileContent: part}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // catchUpBackend notes how much of the .dat was synced.
@@ -160,24 +184,28 @@ func TestReplicaCatchUpSkipsIdleVolumes(t *testing.T) {
 func TestReplicaCatchUpWaitsUntilWritable(t *testing.T) {
 	vs, peer := newCatchUpServers(t, 12)
 	c, tasks := newReplicaCatchUp(vs)
-	expectNothing := func(why string) {
+	expectNothing := func(why string, pulls int32) {
 		t.Helper()
-		if tasks = c.tryAll(t.Context(), tasks); len(tasks) != 1 || peer.pulls.Load() != 0 {
+		if tasks = c.tryAll(t.Context(), tasks); len(tasks) != 1 || peer.pulls.Load() != pulls {
 			t.Fatalf("%s: %d pulls, left %v", why, peer.pulls.Load(), tasks)
 		}
 		expectCatchUpNeedles(t, vs, upTo(12)...)
 	}
-	if err := vs.store.State.Update(&volume_server_pb.VolumeServerState{Maintenance: true}); err != nil {
-		t.Fatal(err)
+	maintenance := func(on bool) {
+		if err := vs.store.State.Update(&volume_server_pb.VolumeServerState{Maintenance: on, Version: vs.store.State.Proto().Version}); err != nil {
+			t.Error(err)
+		}
 	}
-	expectNothing("maintenance mode")
-	if err := vs.store.State.Update(&volume_server_pb.VolumeServerState{Version: vs.store.State.Proto().Version}); err != nil {
-		t.Fatal(err)
-	}
+	peer.pulling = func(_ context.Context, pull int32) { maintenance(pull == 1) }
+	maintenance(true)
+	expectNothing("maintenance mode", 0)
+	maintenance(false)
+	expectNothing("maintenance mode while it reads", 1)
+	maintenance(false)
 	if err := vs.store.MarkVolumeReadonly(catchUpTestVid, false, false); err != nil {
 		t.Fatal(err)
 	}
-	expectNothing("read only")
+	expectNothing("read only", 1)
 	if err := vs.store.MarkVolumeWritable(catchUpTestVid, false); err != nil {
 		t.Fatal(err)
 	}
@@ -185,6 +213,49 @@ func TestReplicaCatchUpWaitsUntilWritable(t *testing.T) {
 		t.Errorf("left %v", tasks)
 	}
 	expectCatchUpNeedles(t, vs, upTo(20)...)
+}
+
+// A replica that stops sending or has a damaged .dat has not been compared yet.
+func TestReplicaCatchUpTriesAgain(t *testing.T) {
+	vs, peer := newCatchUpServers(t, 12)
+	c, tasks := newReplicaCatchUp(vs)
+	expectUpTo := func(last uint64, why string) {
+		t.Helper()
+		tasks = c.tryAll(t.Context(), tasks)
+		if left := fmt.Sprint(tasks); (left == "[]") != (why == "") || !strings.Contains(left, why) {
+			t.Errorf("left %s, want %q", left, why)
+		}
+		expectCatchUpNeedles(t, vs, upTo(last)...)
+	}
+	peer.every = 50 * time.Millisecond
+	peer.pulling = func(ctx context.Context, pull int32) {
+		if pull == 1 {
+			<-ctx.Done()
+		}
+	}
+	c.stallTimeout = 20 * time.Millisecond
+	expectUpTo(12, "sent nothing for 20ms")
+	c.stallTimeout = 400 * time.Millisecond // shorter than a pull takes, but it goes on
+
+	there := peer.store.GetVolume(catchUpTestVid)
+	rows, err := os.ReadFile(there.FileName(".idx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, offset, _ := idx.IdxFileEntry(rows[15*types.NeedleMapEntrySize:]) // needle 16
+	header := make([]byte, types.NeedleHeaderSize)
+	if _, err := there.DataBackend.ReadAt(header, offset.ToActualOffset()); err != nil {
+		t.Fatal(err)
+	}
+	writeHeader := func(header []byte) {
+		if _, err := there.DataBackend.WriteAt(header, offset.ToActualOffset()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeHeader(make([]byte, len(header)))
+	expectUpTo(15, "damaged .dat")
+	writeHeader(header)
+	expectUpTo(20, "")
 }
 
 func TestReplicaCatchUpStops(t *testing.T) {
