@@ -24,6 +24,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"net/http"
+	"net/mail"
 	"sort"
 	"strconv"
 	"strings"
@@ -162,6 +163,9 @@ func (iam *IdentityAccessManagement) doesSignV2Match(r *http.Request) (*Identity
 	v2Auth := r.Header.Get("Authorization")
 	accessKey, errCode := validateV2AuthHeader(v2Auth)
 	if errCode != s3err.ErrNone {
+		return nil, errCode
+	}
+	if errCode := checkDateV2(r.Header); errCode != s3err.ErrNone {
 		return nil, errCode
 	}
 
@@ -325,6 +329,44 @@ func validateV2AuthHeader(v2Auth string) (accessKey string, errCode s3err.ErrorC
 	}
 
 	return authFields[0], s3err.ErrNone
+}
+
+// checkDateV2 refuses a request whose signed time stamp is missing, unreadable
+// or too far from the server's time. x-amz-date wins over Date even when it is
+// empty, as AWS refuses that request.
+func checkDateV2(headers http.Header) s3err.ErrorCode {
+	date := headers.Get("Date")
+	if amzDate := headers.Values("x-amz-date"); len(amzDate) > 0 {
+		date = amzDate[0]
+	}
+	if date == "" {
+		return s3err.ErrMissingDateHeader
+	}
+	signedAt, err := http.ParseTime(date)
+	if err != nil {
+		signedAt, err = mail.ParseDate(date) // RFC 2822, with a numeric zone
+	}
+	if err != nil {
+		signedAt, err = time.Parse(iso8601Format, date)
+	}
+	if err != nil || endsInLocalZone(date) || signedAt.Before(time.Unix(0, 0)) {
+		return s3err.ErrMissingDateHeader
+	}
+	return checkClockSkew(signedAt)
+}
+
+// endsInLocalZone reports whether date names its zone and that is not UTC. Go
+// takes an abbreviation such as PST for UTC unless the server is in that zone,
+// so the time it reads can be hours off.
+func endsInLocalZone(date string) bool {
+	date, _, _ = strings.Cut(date, "(") // RFC 2822 allows a comment after the zone
+	date = strings.TrimSpace(date)
+	switch zone := date[strings.LastIndexAny(date, " \t")+1:]; zone {
+	case "", "GMT", "UTC", "UT":
+		return false
+	default:
+		return zone[0] >= 'A' && zone[0] <= 'Z'
+	}
 }
 
 // signatureV2 - calculates signature version 2 for request.

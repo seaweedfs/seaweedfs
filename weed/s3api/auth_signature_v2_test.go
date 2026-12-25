@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"sort"
 	"strconv"
 	"strings"
@@ -124,6 +125,7 @@ func TestSignatureV2Format(t *testing.T) {
 }
 
 func TestDoesSignV2Match(t *testing.T) {
+	date := time.Now().UTC().Format(http.TimeFormat)
 	iam := setupTestIAMForV2Auth()
 	cred := &Credential{
 		AccessKey: "AKIAIOSFODNN7EXAMPLE",
@@ -145,7 +147,7 @@ func TestDoesSignV2Match(t *testing.T) {
 			method:        "GET",
 			path:          "/bucket/object",
 			query:         "",
-			headers:       map[string]string{"Date": "Mon, 09 Sep 2011 23:36:00 GMT"},
+			headers:       map[string]string{"Date": date},
 			expectedError: s3err.ErrNone,
 			expectIdent:   true,
 		},
@@ -155,7 +157,7 @@ func TestDoesSignV2Match(t *testing.T) {
 			path:   "/bucket/object",
 			query:  "",
 			headers: map[string]string{
-				"Date":         "Mon, 09 Sep 2011 23:36:00 GMT",
+				"Date":         date,
 				"Content-Type": "text/plain",
 				"Content-Md5":  "c8fdb181845a4ca6b8fec737b3581d76",
 			},
@@ -168,7 +170,7 @@ func TestDoesSignV2Match(t *testing.T) {
 			path:   "/bucket/object",
 			query:  "acl&versionId=123",
 			headers: map[string]string{
-				"Date": "Mon, 09 Sep 2011 23:36:00 GMT",
+				"Date": date,
 			},
 			expectedError: s3err.ErrNone,
 			expectIdent:   true,
@@ -179,7 +181,7 @@ func TestDoesSignV2Match(t *testing.T) {
 			path:   "/bucket/object",
 			query:  "",
 			headers: map[string]string{
-				"Date":                "Mon, 09 Sep 2011 23:36:00 GMT",
+				"Date":                date,
 				"x-amz-storage-class": "REDUCED_REDUNDANCY",
 				"x-amz-meta-custom":   "value",
 			},
@@ -191,7 +193,7 @@ func TestDoesSignV2Match(t *testing.T) {
 			method:        "GET",
 			path:          "/bucket/object",
 			query:         "",
-			headers:       map[string]string{"Date": "Mon, 09 Sep 2011 23:36:00 GMT"},
+			headers:       map[string]string{"Date": date},
 			authOverride:  "AWS AKIAIOSFODNN7EXAMPLE:invalidSignature123456==",
 			expectedError: s3err.ErrSignatureDoesNotMatch,
 			expectIdent:   false,
@@ -201,7 +203,7 @@ func TestDoesSignV2Match(t *testing.T) {
 			method:        "GET",
 			path:          "/bucket/object",
 			query:         "",
-			headers:       map[string]string{"Date": "Mon, 09 Sep 2011 23:36:00 GMT"},
+			headers:       map[string]string{"Date": date},
 			authOverride:  "AWS NONEXISTENTKEY:signature==",
 			expectedError: s3err.ErrInvalidAccessKeyID,
 			expectIdent:   false,
@@ -211,7 +213,7 @@ func TestDoesSignV2Match(t *testing.T) {
 			method:        "GET",
 			path:          "/bucket/object",
 			query:         "",
-			headers:       map[string]string{"Date": "Mon, 09 Sep 2011 23:36:00 GMT"},
+			headers:       map[string]string{"Date": date},
 			authOverride:  "",
 			expectedError: s3err.ErrAuthHeaderEmpty,
 			expectIdent:   false,
@@ -221,7 +223,7 @@ func TestDoesSignV2Match(t *testing.T) {
 			method:        "GET",
 			path:          "/bucket/object",
 			query:         "",
-			headers:       map[string]string{"Date": "Mon, 09 Sep 2011 23:36:00 GMT"},
+			headers:       map[string]string{"Date": date},
 			authOverride:  "AWS AKIAIOSFODNN7EXAMPLE",
 			expectedError: s3err.ErrMissingFields,
 			expectIdent:   false,
@@ -231,7 +233,7 @@ func TestDoesSignV2Match(t *testing.T) {
 			method:        "GET",
 			path:          "/bucket/object",
 			query:         "",
-			headers:       map[string]string{"Date": "Mon, 09 Sep 2011 23:36:00 GMT"},
+			headers:       map[string]string{"Date": date},
 			authOverride:  "HMAC AKIAIOSFODNN7EXAMPLE:sig",
 			expectedError: s3err.ErrSignatureVersionNotSupported,
 			expectIdent:   false,
@@ -241,7 +243,7 @@ func TestDoesSignV2Match(t *testing.T) {
 			method:        "GET",
 			path:          "/bucket/object",
 			query:         "",
-			headers:       map[string]string{"Date": "Mon, 09 Sep 2011 23:36:00 GMT"},
+			headers:       map[string]string{"Date": date},
 			authOverride:  "AWSAKIAIOSFODNN7EXAMPLE:signature==",
 			expectedError: s3err.ErrSignatureVersionNotSupported,
 			expectIdent:   false,
@@ -321,7 +323,7 @@ func TestDoesSignV2MatchUnicodePath(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to create request: %v", err)
 			}
-			req.Header.Set("Date", "Mon, 09 Sep 2011 23:36:00 GMT")
+			req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
 
 			// Clients (jclouds, AWS SDK) sign percent-encoded paths, not decoded Path.
 			authHeader := signatureV2(cred, req.Method, tt.path, req.URL.Query().Encode(), req.Header)
@@ -336,6 +338,75 @@ func TestDoesSignV2MatchUnicodePath(t *testing.T) {
 				t.Fatal("Expected non-nil identity")
 			}
 		})
+	}
+}
+
+// A correctly signed request is good for 15 minutes around its time stamp, which
+// is x-amz-date when both headers are there. Without that a captured request can
+// be replayed for as long as the key lives.
+func TestDoesSignV2MatchChecksTheDate(t *testing.T) {
+	iam := setupTestIAMForV2Auth()
+	cred := iam.identities[0].Credentials[0]
+	at := func(offset time.Duration, layout string) string { return time.Now().UTC().Add(offset).Format(layout) }
+	const rfc2822 = "Mon, 2 Jan 2006 15:04:05 -0700"
+
+	for _, tt := range []struct {
+		name, date, amzDate string
+		want                s3err.ErrorCode
+	}{
+		{"now", at(0, http.TimeFormat), "", s3err.ErrNone},
+		{"14 minutes ago", at(-14*time.Minute, http.TimeFormat), "", s3err.ErrNone},
+		{"14 minutes ahead", at(14*time.Minute, http.TimeFormat), "", s3err.ErrNone},
+		{"16 minutes ago", at(-16*time.Minute, http.TimeFormat), "", s3err.ErrRequestTimeTooSkewed},
+		{"16 minutes ahead", at(16*time.Minute, http.TimeFormat), "", s3err.ErrRequestTimeTooSkewed},
+		{"before 1970", "Tue, 07 Jul 1950 21:53:04 GMT", "", s3err.ErrMissingDateHeader},
+		{"x-amz-date alone", "", at(0, http.TimeFormat), s3err.ErrNone},
+		{"stale x-amz-date alone", "", at(-time.Hour, http.TimeFormat), s3err.ErrRequestTimeTooSkewed},
+		{"fresh x-amz-date over a stale Date", at(-time.Hour, http.TimeFormat), at(0, http.TimeFormat), s3err.ErrNone},
+		{"stale x-amz-date over a fresh Date", at(0, http.TimeFormat), at(-time.Hour, http.TimeFormat), s3err.ErrRequestTimeTooSkewed},
+		{"numeric zone", time.Now().In(time.FixedZone("", 7*3600)).Format(rfc2822), "", s3err.ErrNone},
+		{"stale, numeric zone", time.Now().Add(-time.Hour).In(time.FixedZone("", 7*3600)).Format(rfc2822), "", s3err.ErrRequestTimeTooSkewed},
+		{"numeric zone and a comment", time.Now().In(time.FixedZone("", -8*3600)).Format(rfc2822) + " (PST)", "", s3err.ErrNone},
+		{"UTC", at(0, "Mon, 02 Jan 2006 15:04:05 UTC"), "", s3err.ErrNone},
+		{"UT", at(0, "Mon, 02 Jan 2006 15:04:05 UT"), "", s3err.ErrNone},
+		{"asctime", at(0, time.ANSIC), "", s3err.ErrNone},
+		{"RFC 850", at(0, "Monday, 02-Jan-06 15:04:05 GMT"), "", s3err.ErrNone},
+		// Read as UTC, a request signed 9 hours ago in Tokyo is a fresh one.
+		{"stale, named zone", at(0, "Mon, 02 Jan 2006 15:04:05 JST"), "", s3err.ErrMissingDateHeader},
+		{"stale, named zone and a comment", at(0, "Mon, 02 Jan 2006 15:04:05 JST (Tokyo)"), "", s3err.ErrMissingDateHeader},
+		{"stale, named zone in RFC 850", at(0, "Monday, 02-Jan-06 15:04:05 JST"), "", s3err.ErrMissingDateHeader},
+		{"stale, named zone in x-amz-date", "", at(0, "Mon, 02 Jan 2006 15:04:05 JST"), s3err.ErrMissingDateHeader},
+		{"now, named zone", at(-8*time.Hour, "Mon, 02 Jan 2006 15:04:05 PST"), "", s3err.ErrMissingDateHeader},
+		{"ISO 8601", "", at(0, iso8601Format), s3err.ErrNone},
+		{"no date", "", "", s3err.ErrMissingDateHeader},
+		{"unreadable", "yesterday", "", s3err.ErrMissingDateHeader},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/bucket/object", nil)
+			for name, value := range map[string]string{"Date": tt.date, "X-Amz-Date": tt.amzDate} {
+				if value != "" {
+					req.Header.Set(name, value)
+				}
+			}
+			req.Header.Set("Authorization", signatureV2(cred, req.Method, req.URL.Path, "", req.Header))
+
+			if _, errCode := iam.doesSignV2Match(req); errCode != tt.want {
+				t.Errorf("doesSignV2Match() error = %v, want %v", errCode, tt.want)
+			}
+		})
+	}
+}
+
+func TestDoesSignV2MatchRefusesAnEmptyAmzDate(t *testing.T) {
+	iam := setupTestIAMForV2Auth()
+	cred := iam.identities[0].Credentials[0]
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/bucket/object", nil)
+	req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+	req.Header.Set("X-Amz-Date", "")
+	req.Header.Set("Authorization", signatureV2(cred, req.Method, req.URL.Path, "", req.Header))
+
+	if _, errCode := iam.doesSignV2Match(req); errCode != s3err.ErrMissingDateHeader {
+		t.Errorf("doesSignV2Match() error = %v, want %v", errCode, s3err.ErrMissingDateHeader)
 	}
 }
 
