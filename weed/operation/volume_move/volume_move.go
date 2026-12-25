@@ -87,7 +87,7 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 	// failure undo the freeze this move added and clean up the target copy.
 	// Installed before the error check: the marking RPC itself can fail after
 	// the server applied the mark (e.g. its master notification failed).
-	var copyStarted, copyCompleted, sourceDeleteStarted bool
+	var copyStarted, copyCompleted, sourceDeleteStarted, targetSyncFailed bool
 	var targetHadVolume, targetStateKnown bool
 	// copyRevision is the source's compaction revision when the copy began,
 	// recorded by a move to a given disk type.
@@ -140,7 +140,7 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 				// Comparing the copies can read both indexes, so it gets its
 				// own deadline, and the steps after it fresh ones.
 				checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), copyCheckTimeout)
-				keepErr := m.checkCopyTookNoWrites(checkCtx, volumeId, source, target, opts.DiskType, copyRevision)
+				keepErr := m.checkCopyTookNoWrites(checkCtx, volumeId, source, target, opts.DiskType, copyRevision, targetSyncFailed)
 				checkCancel()
 				stepCtx, stepCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 				defer stepCancel()
@@ -246,7 +246,8 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 		// admitted just before the freeze that only the tail delivers, so
 		// losing the tail there must abort the move. So must DataLoss: the
 		// target could not sync its copy.
-		if sourceWasWritable || status.Code(tailErr) == codes.DataLoss {
+		targetSyncFailed = status.Code(tailErr) == codes.DataLoss
+		if sourceWasWritable || targetSyncFailed {
 			return fmt.Errorf("tail volume %d from %s to %s: %v", volumeId, source, target, tailErr)
 		}
 		tailFailed = true
@@ -421,8 +422,10 @@ func (m *Mover) volumeGone(ctx context.Context, volumeId needle.VolumeId, server
 // source takes the delete before the copy goes. A copy is kept when either side
 // has left copyRevision, the source's compaction revision when the copy began,
 // since its needles moved, or when no revision was recorded. diskType is the
-// move's requested disk type, used when a status cannot be read.
-func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.VolumeId, source, target pb.ServerAddress, diskType string, copyRevision *uint32) error {
+// move's requested disk type, used when a status cannot be read. A copy whose
+// sync failed is compared on any disk type: the move did not reach its end,
+// and the deletes and overwrites the copy took would go with it.
+func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.VolumeId, source, target pb.ServerAddress, diskType string, copyRevision *uint32, targetSyncFailed bool) error {
 	sourceStatus, sourceErr := m.ReadVolumeFileStatus(ctx, volumeId, source)
 	targetStatus, targetErr := m.ReadVolumeFileStatus(ctx, volumeId, target)
 	sameDiskType := false
@@ -434,7 +437,7 @@ func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.Volum
 	case sourceErr == nil:
 		sameDiskType = types.ToDiskType(sourceStatus.DiskType) == types.ToDiskType(diskType)
 	}
-	if sameDiskType {
+	if sameDiskType && !targetSyncFailed {
 		return nil
 	}
 	if err := m.MarkVolumeWritable(ctx, volumeId, target, false, true); err != nil {

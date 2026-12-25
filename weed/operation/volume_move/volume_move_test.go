@@ -872,9 +872,31 @@ func TestLiveMoveVolumeKeepsReadonlySourceWhenTargetCannotSync(t *testing.T) {
 	if err == nil {
 		t.Fatal("the move went through although the target could not sync its copy")
 	}
+	// Without a disk type no revision is recorded to compare the copy from,
+	// so the copy, which may have taken deletes, is kept too.
 	calls := cluster.callList()
-	if callIndex(calls, "src:8080 VolumeDelete") >= 0 || callIndex(calls, "dst:8080 VolumeDelete") < 0 {
-		t.Fatalf("expected only the copy to be deleted, got: %v", calls)
+	if !errors.Is(err, ErrSourceKeptReadonly) || callIndex(calls, "src:8080 VolumeDelete") >= 0 || callIndex(calls, "dst:8080 VolumeDelete") >= 0 {
+		t.Fatalf("expected both copies kept, got: %v %v", err, calls)
+	}
+}
+
+func TestLiveMoveVolumeComparesACopyOnTheSourceDiskThatCannotSync(t *testing.T) {
+	// The copy took a delete the source lacks: the source takes it before the
+	// copy goes, as for a copy on another disk type.
+	cluster := copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 392, int32(types.TombstoneFileSize)}))
+	cluster.status[string(srcAddr)] = onDisk("ssd", cluster.status[string(srcAddr)])
+	cluster.errs["dst:8080 VolumeTailReceiver"] = status.Error(codes.DataLoss, "sync failed")
+
+	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
+	if err == nil || errors.Is(err, ErrSourceKeptReadonly) {
+		t.Fatalf("expected a plain abort, got: %v", err)
+	}
+	if len(cluster.batchDeleteReqs[string(srcAddr)]) != 1 {
+		t.Fatalf("expected the source to take the copy's delete: %+v", cluster.batchDeleteReqs)
+	}
+	calls := cluster.callList()
+	if callIndex(calls, "dst:8080 VolumeMarkReadonly") < 0 || callIndex(calls, "dst:8080 VolumeDelete") < 0 {
+		t.Fatalf("expected the copy frozen, compared and deleted, got: %v", calls)
 	}
 }
 
