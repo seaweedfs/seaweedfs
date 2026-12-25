@@ -5,6 +5,7 @@ import (
 	"maps"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/grpc/codes"
@@ -19,10 +20,15 @@ type directoryCheckFiler struct {
 	*exclusiveCreateFiler
 	capabilities    []string
 	capabilitiesErr error
+	silent          bool            // no answer to GetFilerConfiguration
 	skips           map[string]bool // by the entry's name, under mu
 }
 
-func (s *directoryCheckFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+func (s *directoryCheckFiler) GetFilerConfiguration(ctx context.Context, _ *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	if s.silent {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if s.capabilitiesErr != nil {
 		return nil, s.capabilitiesErr
 	}
@@ -39,18 +45,22 @@ func (s *directoryCheckFiler) CreateEntry(ctx context.Context, r *filer_pb.Creat
 // Another mount may have deleted the directory a moment ago. A filer that does
 // not look for it by itself is asked to check it, whatever is created there.
 func TestCreatesHaveAnOlderFilerCheckTheirDirectory(t *testing.T) {
+	defer func(wait time.Duration) { filerCapsWait = wait }(filerCapsWait)
+	filerCapsWait = 20 * time.Millisecond
 	for _, tc := range []struct {
 		name         string
 		capabilities []string
 		err          error
+		silent       bool
 		skip         bool
 	}{
-		{"a filer that looks for it", []string{filer_pb.CapabilityCreateChecksDirectory}, nil, true},
-		{"an older filer", []string{filer_pb.CapabilityRenameNoReplace}, nil, false},
-		{"a filer that does not tell", nil, status.Error(codes.Unimplemented, "GetFilerConfiguration"), false},
+		{name: "a filer that looks for it", capabilities: []string{filer_pb.CapabilityCreateChecksDirectory}, skip: true},
+		{name: "an older filer", capabilities: []string{filer_pb.CapabilityRenameNoReplace}},
+		{name: "a filer that cannot tell", err: status.Error(codes.Unimplemented, "GetFilerConfiguration")},
+		{name: "a filer that does not answer", silent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := &directoryCheckFiler{exclusiveCreateFiler: newExclusiveCreateFiler(), capabilities: tc.capabilities, capabilitiesErr: tc.err, skips: map[string]bool{}}
+			fake := &directoryCheckFiler{exclusiveCreateFiler: newExclusiveCreateFiler(), capabilities: tc.capabilities, capabilitiesErr: tc.err, silent: tc.silent, skips: map[string]bool{}}
 			wfs, _ := newCreateTestWFS(t)
 			startFakeFiler(t, wfs, fake)
 			header := createIn(0).InHeader
@@ -84,6 +94,37 @@ func TestCreatesHaveAnOlderFilerCheckTheirDirectory(t *testing.T) {
 			defer fake.mu.Unlock()
 			want := map[string]bool{"directory": tc.skip, "symlink": tc.skip, "node": tc.skip, "link": tc.skip, "file": tc.skip}
 			if !maps.Equal(fake.skips, want) {
+				t.Fatalf("creates that skip the parents: %v, want %v", fake.skips, want)
+			}
+		})
+	}
+}
+
+// No reply says that the filer looked for the directory. A filer downgraded
+// since, or an older one after a failover, is noticed all the same.
+func TestCreateNoticesAnOlderFilerAfterANewerOne(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		age   time.Duration
+		filer int32
+		skip  bool
+	}{
+		{"just read", 0, 0, true},
+		{"read a while ago", filerCapsRecheck, 0, false},
+		{"read from another filer", 0, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &directoryCheckFiler{exclusiveCreateFiler: newExclusiveCreateFiler(), skips: map[string]bool{}}
+			wfs, _ := newCreateTestWFS(t)
+			startFakeFiler(t, wfs, fake)
+			wfs.filerCaps.Store(&filerCapabilities{names: []string{filer_pb.CapabilityCreateChecksDirectory}, readAt: time.Now().Add(-tc.age), filer: tc.filer})
+
+			if st := wfs.Mkdir(make(chan struct{}), &fuse.MkdirIn{InHeader: createIn(0).InHeader, Mode: 0o755}, "directory", &fuse.EntryOut{}); st != fuse.OK {
+				t.Fatalf("Mkdir = %v", st)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if want := map[string]bool{"directory": tc.skip}; !maps.Equal(fake.skips, want) {
 				t.Fatalf("creates that skip the parents: %v, want %v", fake.skips, want)
 			}
 		})
