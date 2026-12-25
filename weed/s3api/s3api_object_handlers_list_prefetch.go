@@ -3,6 +3,8 @@ package s3api
 import (
 	"context"
 	"io"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -87,18 +89,8 @@ func (p *listPrefetcher) add(dir string) {
 	key := dir + "/"
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed || key <= p.pos || p.windows[key] != nil {
+	if p.closed || key <= p.pos || p.windows[key] != nil || !p.enqueue(key) {
 		return
-	}
-	i := sort.SearchStrings(p.queued, key)
-	if i >= listPrefetchQueued || (i < len(p.queued) && p.queued[i] == key) {
-		return
-	}
-	p.queued = append(p.queued, "")
-	copy(p.queued[i+1:], p.queued[i:])
-	p.queued[i] = key
-	if len(p.queued) > listPrefetchQueued {
-		p.queued = p.queued[:listPrefetchQueued]
 	}
 	if !p.started {
 		p.started = true
@@ -110,6 +102,32 @@ func (p *listPrefetcher) add(dir string) {
 	p.wake.Signal()
 }
 
+// enqueue puts a directory into the queue, in walk order.
+func (p *listPrefetcher) enqueue(key string) bool {
+	i := sort.SearchStrings(p.queued, key)
+	if i >= listPrefetchQueued || (i < len(p.queued) && p.queued[i] == key) {
+		return false
+	}
+	p.queued = slices.Insert(p.queued, i, key)
+	if len(p.queued) > listPrefetchQueued {
+		p.queued = p.queued[:listPrefetchQueued]
+	}
+	return true
+}
+
+// makeRoom gives up windows farther ahead than the directories that wait in the
+// queue. They were read before the nearer directories were known, and the walk would
+// have to list those one by one until it got to the windows.
+func (p *listPrefetcher) makeRoom() {
+	held := slices.Sorted(maps.Keys(p.windows))
+	for len(held) > p.ahead/2 && len(p.queued) > 0 && held[len(held)-1] > p.queued[0] {
+		key := held[len(held)-1]
+		held = held[:len(held)-1]
+		delete(p.windows, key)
+		p.enqueue(key)
+	}
+}
+
 // take hands over the prefetched window for the walk's request, along with the limit
 // the walk must compare the window against: a window shorter than that limit is the
 // end of the directory. ok is false when the request has to go to the filer.
@@ -119,11 +137,13 @@ func (p *listPrefetcher) take(request *filer_pb.ListEntriesRequest) (entries []*
 	}
 	key := request.Directory + "/"
 	p.mu.Lock()
+	waiting := false
 	if key > p.pos {
 		p.pos = key
 		n := sort.SearchStrings(p.queued, key)
 		if n < len(p.queued) && p.queued[n] == key {
 			n++
+			waiting = true
 		}
 		p.queued = p.queued[n:]
 		for k := range p.windows {
@@ -134,6 +154,9 @@ func (p *listPrefetcher) take(request *filer_pb.ListEntriesRequest) (entries []*
 	}
 	w := p.windows[key]
 	delete(p.windows, key)
+	if waiting {
+		p.makeRoom()
+	}
 	p.wake.Broadcast()
 	p.mu.Unlock()
 
