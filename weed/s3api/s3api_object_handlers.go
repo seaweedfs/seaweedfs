@@ -2628,9 +2628,13 @@ func setStoredObjectHeaders(w http.ResponseWriter, entry *filer_pb.Entry) {
 		}
 		// AWS sends user metadata all lowercase, and some SDKs match the
 		// x-amz-meta- prefix case-sensitively and drop anything else.
+		// The other x-amz- headers take the canonical name, so that one set
+		// again below replaces this one instead of going out beside it.
 		headerKey := k
 		if strings.HasPrefix(lowerKey, "x-amz-meta-") {
 			headerKey = lowerKey
+		} else if strings.HasPrefix(lowerKey, "x-amz-") {
+			headerKey = http.CanonicalHeaderKey(k)
 		}
 		w.Header()[headerKey] = []string{string(v)}
 	}
