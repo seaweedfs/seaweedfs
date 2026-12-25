@@ -2,6 +2,7 @@ package tests
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -31,6 +32,20 @@ func TestVolumeGroupSettings(t *testing.T) {
 	}
 	if image != "example/volume:test" {
 		t.Errorf("image %s", image)
+	}
+
+	// The chart has no volume for a custom data dir, so the idx move leaves it out.
+	_, documents := render(t, "volumes.a.idx.type=hostPath", "volumes.a.idx.hostPathPrefix=/idx",
+		"volumes.a.dataDirs[0].name=data1", "volumes.a.dataDirs[0].type=custom",
+		"volumes.a.dataDirs[1].name=data2", "volumes.a.dataDirs[1].type=hostPath", "volumes.a.dataDirs[1].hostPathPrefix=/ssd")
+	spec := findDocument(documents, "StatefulSet", "vector-test-seaweedfs-volume-a")["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{})
+	move := spec["initContainers"].([]interface{})[0].(map[string]interface{})
+	var mounts []string
+	for _, mount := range move["volumeMounts"].([]interface{}) {
+		mounts = append(mounts, mount.(map[string]interface{})["name"].(string))
+	}
+	if want := []string{"idx", "data2"}; !slices.Equal(mounts, want) || !strings.Contains(move["args"].([]interface{})[0].(string), "for dir in /data2; do") {
+		t.Errorf("idx move: mounts %q, want %q, args %v", mounts, want, move["args"])
 	}
 
 	// what the group does not set still comes from volume
