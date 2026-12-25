@@ -720,24 +720,32 @@ func (s *AdminServer) CreateS3BucketWithObjectLock(bucketName string, quotaBytes
 	}
 	return s.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		bucketsParent, bucketsName := util.FullPath(filerConfig.BucketsPath).DirAndName()
-		err := filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
+		_, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: bucketsParent,
-			Entry: &filer_pb.Entry{
-				Name:        bucketsName,
-				IsDirectory: true,
-				Attributes: &filer_pb.FuseAttributes{
-					FileMode: uint32(0755 | os.ModeDir), // Directory mode
-					Uid:      uint32(1000),
-					Gid:      uint32(1000),
-					Crtime:   time.Now().Unix(),
-					Mtime:    time.Now().Unix(),
-					TtlSec:   0,
-				},
-			},
-			OExcl: true,
+			Name:      bucketsName,
 		})
-		// Ignore the error if the directory already exists
-		if err != nil && !errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			err = filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
+				Directory: bucketsParent,
+				Entry: &filer_pb.Entry{
+					Name:        bucketsName,
+					IsDirectory: true,
+					Attributes: &filer_pb.FuseAttributes{
+						FileMode: uint32(0755 | os.ModeDir), // Directory mode
+						Uid:      uint32(1000),
+						Gid:      uint32(1000),
+						Crtime:   time.Now().Unix(),
+						Mtime:    time.Now().Unix(),
+						TtlSec:   0,
+					},
+				},
+				OExcl: true,
+			})
+			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+				err = nil
+			}
+		}
+		if err != nil {
 			return fmt.Errorf("failed to create %s directory: %w", filerConfig.BucketsPath, err)
 		}
 

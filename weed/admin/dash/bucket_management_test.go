@@ -20,6 +20,7 @@ import (
 type bucketTestFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	entries map[string]*filer_pb.Entry
+	creates []string
 }
 
 func (f *bucketTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -31,6 +32,7 @@ func (f *bucketTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.
 
 func (f *bucketTestFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	key := req.Directory + "/" + req.Entry.Name
+	f.creates = append(f.creates, key)
 	if _, found := f.entries[key]; found && req.OExcl {
 		return &filer_pb.CreateEntryResponse{ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS, Error: "entry already exists"}, nil
 	}
@@ -67,4 +69,15 @@ func TestCreateBucketKeepsTheBucketsDirectory(t *testing.T) {
 
 	assert.Contains(t, filer.entries, "/buckets/new-bucket")
 	assert.Equal(t, "a", string(filer.entries["//buckets"].Extended["xattr-user.team"]))
+	assert.Equal(t, []string{"/buckets/new-bucket"}, filer.creates)
+}
+
+func TestCreateBucketCreatesAMissingBucketsDirectory(t *testing.T) {
+	filer := &bucketTestFiler{entries: map[string]*filer_pb.Entry{}}
+
+	require.NoError(t, newBucketTestAdmin(t, filer).CreateS3BucketWithQuota("new-bucket", 0, false))
+
+	require.Contains(t, filer.entries, "//buckets")
+	assert.True(t, filer.entries["//buckets"].IsDirectory)
+	assert.Contains(t, filer.entries, "/buckets/new-bucket")
 }
