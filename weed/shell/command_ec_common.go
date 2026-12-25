@@ -151,6 +151,57 @@ func collectVolumeServerAddresses(commandEnv *CommandEnv, nodes string) ([]pb.Se
 	return volumeServerAddresses(topologyDataNodes(topo), nodes), nil
 }
 
+// collectScrubTargets picks the volume servers to scrub and the volume ids to
+// ask each one for, as a server fails a request naming a volume it lacks.
+// Named nodes, and every node when no id is named, are asked for volumeIds as
+// given. holds lists the ids a disk has.
+func collectScrubTargets(commandEnv *CommandEnv, nodes string, volumeIds []uint32, holds func(*master_pb.DiskInfo) []uint32) (addrs []pb.ServerAddress, idsByServer map[pb.ServerAddress][]uint32, err error) {
+	idsByServer = make(map[pb.ServerAddress][]uint32)
+	if nodes != "" || len(volumeIds) == 0 {
+		if addrs, err = collectVolumeServerAddresses(commandEnv, nodes); err != nil {
+			return nil, nil, err
+		}
+		for _, addr := range addrs {
+			idsByServer[addr] = volumeIds
+		}
+		return addrs, idsByServer, nil
+	}
+
+	topologyInfo, _, err := collectTopologyInfo(commandEnv, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	found := make(map[uint32]bool)
+	for _, dn := range topologyDataNodes(topologyInfo) {
+		held := make(map[uint32]bool)
+		for _, disk := range dn.DiskInfos {
+			for _, vid := range holds(disk) {
+				held[vid] = true
+			}
+		}
+		addr := pb.NewServerAddressFromDataNode(dn)
+		for _, vid := range volumeIds {
+			if held[vid] {
+				idsByServer[addr] = append(idsByServer[addr], vid)
+				found[vid] = true
+			}
+		}
+		if len(idsByServer[addr]) > 0 {
+			addrs = append(addrs, addr)
+		}
+	}
+	var missing []uint32
+	for _, vid := range volumeIds {
+		if !found[vid] {
+			missing = append(missing, vid)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, nil, fmt.Errorf("volume(s) not found on master: %v", missing)
+	}
+	return addrs, idsByServer, nil
+}
+
 func everyNodeNamesGrpcPort(nodes string) bool {
 	for _, node := range strings.Split(nodes, ",") {
 		node = strings.TrimSpace(node)
