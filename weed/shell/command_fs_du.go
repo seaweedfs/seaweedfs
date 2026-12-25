@@ -86,7 +86,7 @@ func (c *commandFsDu) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 	}
 
 	if commandEnv.isDirectory(path) {
-		path = path + "/"
+		path = strings.TrimRight(path, "/") + "/"
 	}
 
 	dir, name := util.FullPath(path).DirAndName()
