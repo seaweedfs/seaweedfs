@@ -625,6 +625,45 @@ func TestPutKeepsModeAndOwnerOfReplacedFile(t *testing.T) {
 	}
 }
 
+// An overwrite takes the mode and owner the replaced file has when it commits.
+func TestPutKeepsModeAndOwnerSetDuringUpload(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		change   func(map[string]*filer_pb.Entry)
+		mode     uint32
+		uid, gid uint32
+	}{
+		{"chmod", func(m map[string]*filer_pb.Entry) {
+			m["/run.sh"].Attributes = &filer_pb.FuseAttributes{FileMode: 0640, Uid: 3000, Gid: 3001}
+		}, 0640, 3000, 3001},
+		{"delete", func(m map[string]*filer_pb.Entry) { delete(m, "/run.sh") }, 0666, 1000, 1001},
+	} {
+		filer := newUploadFiler(t)
+		filer.existing = map[string]*filer_pb.Entry{
+			"/run.sh": {Name: "run.sh", Attributes: &filer_pb.FuseAttributes{FileMode: 0750, Uid: 2000, Gid: 2001}},
+		}
+		fs := newTestDavFS(t, filer)
+		fs.option.MaxMB, fs.option.Uid, fs.option.Gid = 1, 1000, 1001
+		f, err := fs.OpenFile(context.Background(), "/run.sh", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("new content")); err != nil {
+			t.Fatal(err)
+		}
+		c.change(filer.existing)
+		if err := f.Close(); err != nil {
+			t.Fatalf("%s: Close: %v", c.name, err)
+		}
+		if filer.req == nil {
+			t.Fatalf("%s: the upload committed no entry", c.name)
+		}
+		if got := filer.req.Entry.Attributes; got.FileMode != c.mode || got.Uid != c.uid || got.Gid != c.gid {
+			t.Errorf("%s during the upload: stored %o %d:%d, want %o %d:%d", c.name, got.FileMode, got.Uid, got.Gid, c.mode, c.uid, c.gid)
+		}
+	}
+}
+
 // A COPY onto a file keeps that file's mode and owner, not the source's.
 func TestCopyKeepsModeAndOwnerOfReplacedFile(t *testing.T) {
 	filer := newUploadFiler(t)

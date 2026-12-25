@@ -23,19 +23,20 @@ func (fs *WebDavFileSystem) getEntry(ctx context.Context, p string) (*filer_pb.E
 }
 
 // checkWritable refuses a write that would replace a protected file; a file
-// over a directory is left for the filer to refuse.
-func (fs *WebDavFileSystem) checkWritable(ctx context.Context, p string) error {
+// over a directory is left for the filer to refuse. It returns the existing
+// file, or nil when there is none.
+func (fs *WebDavFileSystem) checkWritable(ctx context.Context, p string) (*filer_pb.Entry, error) {
 	entry, err := fs.getEntry(ctx, p)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if entry.IsDirectory {
-		return nil
+		return nil, nil
 	}
-	return fs.checkEntryProtected(ctx, p, entry)
+	return entry, fs.checkEntryProtected(ctx, p, entry)
 }
 
 // notLockedCondition has the filer refuse a write over an entry that came

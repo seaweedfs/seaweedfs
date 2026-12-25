@@ -834,14 +834,6 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		// file only then, so a failed one leaves nothing behind
 		outcome, _ := ctx.Value(putOutcomeKey{}).(*putOutcome)
 		if old != nil && !old.IsDirectory && flag&(os.O_TRUNC|os.O_EXCL) == os.O_TRUNC || old == nil && outcome != nil && outcome.copying {
-			// like open(2) on an existing file, an overwrite keeps its mode and
-			// owner; a zero mode is an entry written without one
-			if attr := old.GetAttributes(); attr != nil {
-				if mode := os.FileMode(attr.FileMode).Perm(); mode != 0 {
-					entry.Attributes.FileMode = uint32(mode)
-				}
-				entry.Attributes.Uid, entry.Attributes.Gid = attr.Uid, attr.Gid
-			}
 			return &WebDavFile{
 				fs:        fs,
 				name:      fullFilePath,
@@ -1279,7 +1271,7 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 			byCreate := f.replacing || f.createdEntry && f.keptOver == nil
 			// checked after the manifest uploads, so a lock taken during
 			// them still refuses the commit
-			err := f.fs.checkWritable(ctx, f.name)
+			stored, err := f.fs.checkWritable(ctx, f.name)
 			if err == nil && byCreate {
 				// the create below would bring back a folder deleted meanwhile
 				err = f.fs.checkParentDir(ctx, dir)
@@ -1287,6 +1279,15 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 			if err != nil {
 				f.fs.deleteChunks(append(f.saved, manifests...))
 				return err
+			}
+			// like open(2) on an existing file, an overwrite keeps the mode
+			// and owner of the file it replaces, as they are now; a zero
+			// mode is an entry written without one
+			if attr := stored.GetAttributes(); f.replacing && attr != nil {
+				if mode := os.FileMode(attr.FileMode).Perm(); mode != 0 {
+					f.entry.Attributes.FileMode = uint32(mode)
+				}
+				f.entry.Attributes.Uid, f.entry.Attributes.Gid = attr.Uid, attr.Gid
 			}
 
 			flushErr := f.fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
