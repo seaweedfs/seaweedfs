@@ -529,3 +529,32 @@ func TestStatReportsUploadDefaultMode(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 }
+
+// A new file is stored on close. Until then stat of its handle or path must
+// find it: sshfs sends OPEN and LSTAT together when it creates a file.
+func TestStatNewUpload(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	f, err := rw.client.OpenFile("/b/new.txt", os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	for size, write := range []string{"", "a"} {
+		if _, err := f.Write([]byte(write)); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		for name, stat := range map[string]func() (os.FileInfo, error){
+			"fstat": f.Stat,
+			"stat":  func() (os.FileInfo, error) { return rw.client.Stat("/b/new.txt") },
+			"lstat": func() (os.FileInfo, error) { return rw.client.Lstat("/b/new.txt") },
+		} {
+			if info, err := stat(); err != nil {
+				t.Errorf("%s with %d bytes written: %v", name, size, err)
+			} else if info.Size() != int64(size) || info.Mode() != 0o644 {
+				t.Errorf("%s = %d bytes, mode %v, want %d bytes, mode 0644", name, info.Size(), info.Mode(), size)
+			}
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}

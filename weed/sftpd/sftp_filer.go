@@ -750,10 +750,16 @@ func (fs *SftpServer) listDir(r *sftp.Request) (sftp.ListerAt, error) {
 	}
 	if r.Method == "Stat" || r.Method == "Lstat" {
 		entry, err := fs.getEntry(absPath)
+		w := fs.openUpload(absPath)
+		// A new file is stored on close, but its open handle already has it:
+		// sshfs stats the path before create(2) returns.
+		if errors.Is(err, os.ErrNotExist) && w != nil && w.opened == nil && !w.exclusive {
+			entry, err = &filer_pb.Entry{Name: path.Base(absPath), Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix(), Uid: w.uid, Gid: w.gid}}, nil
+		}
 		if err != nil {
 			return nil, err
 		}
-		if w := fs.openUpload(absPath); w != nil && !entry.IsDirectory {
+		if w != nil && !entry.IsDirectory {
 			if err := w.stat(entry); err != nil {
 				return nil, err
 			}
