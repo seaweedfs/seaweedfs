@@ -28,6 +28,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestPutFileEscapesQueryInjection ensures a filename containing "?" cannot be
@@ -455,6 +456,57 @@ func TestSetstatOwnerNeedsSuperuser(t *testing.T) {
 		}
 		if err := fs.dispatchCmd(setstat("new", uidGid|permissions, 1000, 1000, 0100600)); err != nil {
 			t.Errorf("chown of an open upload to its own user: %v", err)
+		}
+	})
+
+	// overwrite opens a file of uid 1000 to overwrite it, and returns what is
+	// stored once change was done with the handle open.
+	overwrite := func(t *testing.T, username string, change func(rw *rwTest, f *sftp.File)) *filer_pb.FuseAttributes {
+		rw := newRWTest(t, PermAll)
+		rw.fs.user.Username = username
+		stored := rw.fake.entries["/buckets/b/rw.txt"].Attributes
+		stored.Uid, stored.Gid = 1000, 1000
+		f, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY|os.O_TRUNC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		change(rw, f)
+		if err := f.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		if got := rw.uploads(); len(got) != 1 || got[0] != "new" {
+			t.Fatalf("uploaded %q, want the new content", got)
+		}
+		return rw.fake.lastUpdate.Entry.Attributes
+	}
+	t.Run("the last owner root sets counts", func(t *testing.T) {
+		got := overwrite(t, "root", func(_ *rwTest, f *sftp.File) {
+			for _, id := range []int{0, 1000} {
+				if err := f.Chown(id, id); err != nil {
+					t.Fatalf("chown to %d: %v", id, err)
+				}
+			}
+		})
+		if got.Uid != 1000 || got.Gid != 1000 {
+			t.Errorf("owner %d:%d, want 1000:1000", got.Uid, got.Gid)
+		}
+	})
+	t.Run("file taken away while open", func(t *testing.T) {
+		got := overwrite(t, "alice", func(rw *rwTest, f *sftp.File) {
+			if err := f.Chmod(os.ModeSetuid | 0755); err != nil {
+				t.Fatalf("setuid on an own file: %v", err)
+			}
+			rw.fake.mu.Lock()
+			taken := proto.Clone(rw.fake.entries["/buckets/b/rw.txt"]).(*filer_pb.Entry)
+			taken.Attributes.Uid, taken.Attributes.Gid = 0, 0
+			rw.fake.entries["/buckets/b/rw.txt"] = taken
+			rw.fake.mu.Unlock()
+		})
+		if mode := os.FileMode(got.FileMode); got.Uid != 0 || mode&os.ModeSetuid != 0 || mode.Perm() != 0755 {
+			t.Errorf("uid %d mode %v, want root's file without the setuid bit", got.Uid, mode)
 		}
 	})
 }

@@ -152,12 +152,11 @@ func (w *SeaweedSftpFileWriter) setStat(flags sftp.FileAttrFlags, attrs *sftp.Fi
 	if w.closed {
 		return false, nil
 	}
-	owner := w.ownerOver(w.opened)
-	if err := w.fs.checkOwnerStat(owner, flags, attrs); err != nil {
+	if err := w.fs.checkOwnerStat(w.ownerOver(w.opened), flags, attrs); err != nil {
 		return true, err
 	}
-	// the upload keeps the owner by itself
-	flags.UidGid = flags.UidGid && (attrs.UID != owner.GetUid() || attrs.GID != owner.GetGid())
+	// anyone else named the owner that the upload keeps by itself
+	flags.UidGid = flags.UidGid && w.fs.currentPrincipal().Superuser()
 	if flags.Size {
 		if err := w.tmpFile.Truncate(int64(attrs.Size)); err != nil {
 			return true, err
@@ -396,10 +395,14 @@ func (w *SeaweedSftpFileWriter) upload(size int64, stats []fileStat) error {
 	if perm := os.FileMode(existing.GetAttributes().GetFileMode()).Perm(); perm != 0 {
 		mode = perm
 	}
-	for _, st := range stats {
-		// the file may have changed hands since the client set these
-		if err := w.fs.checkOwnerStat(w.ownerOver(existing), st.flags, st.attrs); err != nil {
-			return err
+	stats = slices.Clone(stats)
+	for i, st := range stats {
+		// The file went to another user since the client made it setuid. Like
+		// a write(2) by its new non-owner, the upload clears that.
+		if w.fs.checkOwnerStat(w.ownerOver(existing), st.flags, st.attrs) != nil {
+			attrs := *st.attrs
+			attrs.Mode &^= 06000
+			stats[i].attrs = &attrs
 		}
 		if st.flags.Permissions {
 			mode = st.attrs.FileMode().Perm()
