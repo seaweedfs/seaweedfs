@@ -59,10 +59,11 @@ func startFakeSqs(t *testing.T) {
 			body, key = sqsBody(in.MessageBody), in.MessageAttributes["key"].StringValue
 			out = map[string]string{"MD5OfMessageBody": sum(in.MessageBody)}
 		case "AmazonSQS.ReceiveMessage":
-			out = map[string]any{"Messages": []any{map[string]any{
-				"Body": body, "MD5OfBody": sum(body), "ReceiptHandle": "h",
-				"MessageAttributes": map[string]any{"key": map[string]string{"DataType": "String", "StringValue": key}},
-			}}}
+			message := map[string]any{"Body": body, "MD5OfBody": sum(body), "ReceiptHandle": "h"}
+			if key != "" {
+				message["MessageAttributes"] = map[string]any{"key": map[string]string{"DataType": "String", "StringValue": key}}
+			}
+			out = map[string]any{"Messages": []any{message}}
 		}
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 		json.NewEncoder(w).Encode(out)
@@ -78,8 +79,7 @@ func startFakeSqs(t *testing.T) {
 	t.Cleanup(func() { http.DefaultClient.Transport = saved })
 }
 
-func TestAwsSqsMessageReadsBackAsSent(t *testing.T) {
-	startFakeSqs(t)
+func sqsTestConfig() util.Configuration {
 	config := util.GetViper()
 	for name, value := range map[string]string{
 		"region": "us-east-2", "sqs_queue_name": "q",
@@ -87,6 +87,12 @@ func TestAwsSqsMessageReadsBackAsSent(t *testing.T) {
 	} {
 		config.Set("sqs_test."+name, value)
 	}
+	return config
+}
+
+func TestAwsSqsMessageReadsBackAsSent(t *testing.T) {
+	startFakeSqs(t)
+	config := sqsTestConfig()
 	publisher, input := &aws_sqs.AwsSqsPub{}, &AwsSqsInput{}
 	if err := publisher.Initialize(config, "sqs_test."); err != nil {
 		t.Fatal(err)
@@ -114,5 +120,16 @@ func TestAwsSqsMessageReadsBackAsSent(t *testing.T) {
 	}
 	if key != "/buckets/data/report.txt" || !proto.Equal(got, sent) {
 		t.Errorf("received %s %v, want %v", key, got, sent)
+	}
+}
+
+func TestAwsSqsMessageWithoutKeyIsAnError(t *testing.T) {
+	startFakeSqs(t)
+	input := &AwsSqsInput{}
+	if err := input.Initialize(sqsTestConfig(), "sqs_test."); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, onSuccessFn, _, err := input.ReceiveMessage(); err == nil || onSuccessFn != nil {
+		t.Errorf("received a message without a key: err %v", err)
 	}
 }

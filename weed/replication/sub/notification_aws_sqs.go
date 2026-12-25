@@ -96,6 +96,10 @@ func (k *AwsSqsInput) ReceiveMessage() (key string, message *filer_pb.EventNotif
 	// process the message
 	// fmt.Printf("messages: %+v\n", result.Messages[0])
 	keyValue := result.Messages[0].MessageAttributes["key"]
+	if keyValue == nil || keyValue.StringValue == nil {
+		err = fmt.Errorf("message %s from sqs %s has no key attribute", aws.StringValue(result.Messages[0].MessageId), k.queueUrl)
+		return
+	}
 	key = *keyValue.StringValue
 	message = &filer_pb.EventNotification{}
 	data, err := base64.StdEncoding.DecodeString(*result.Messages[0].Body)
