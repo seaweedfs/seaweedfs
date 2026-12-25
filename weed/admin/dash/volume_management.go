@@ -462,16 +462,21 @@ func (s *AdminServer) VacuumVolume(volumeID int, server string) error {
 	if volumeID < 0 || uint64(volumeID) > math.MaxUint32 {
 		return fmt.Errorf("volume ID out of range: %d", volumeID)
 	}
-	return s.WithMasterClient(func(client master_pb.SeaweedClient) error {
-		// The master succeeds for an id it does not have, and reads id 0 as every volume.
+	// The master succeeds for an id it does not have, and reads id 0 as every volume.
+	var topology *master_pb.TopologyInfo
+	if err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
 		resp, err := client.VolumeList(context.Background(), &master_pb.VolumeListRequest{VolumeIds: []uint32{uint32(volumeID)}})
-		if err != nil {
-			return err
-		}
-		if _, err := volumeReplicaAddress(resp.GetTopologyInfo(), uint32(volumeID), server); err != nil {
-			return err
-		}
-		_, err = client.VacuumVolume(context.Background(), &master_pb.VacuumVolumeRequest{
+		topology = resp.GetTopologyInfo()
+		return err
+	}); err != nil {
+		return err
+	}
+	// Outside the call, which is repeated on errors that look transient.
+	if _, err := volumeReplicaAddress(topology, uint32(volumeID), server); err != nil {
+		return err
+	}
+	return s.WithMasterClient(func(client master_pb.SeaweedClient) error {
+		_, err := client.VacuumVolume(context.Background(), &master_pb.VacuumVolumeRequest{
 			// lgtm[go/incorrect-integer-conversion]
 			// Safe conversion: volumeID has been validated to be in range [0, 0xFFFFFFFF] above
 			VolumeId:         uint32(volumeID),
