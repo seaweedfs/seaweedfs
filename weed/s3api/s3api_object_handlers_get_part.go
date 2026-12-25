@@ -91,8 +91,8 @@ func (s3a *S3ApiServer) getOpenUploadPart(w http.ResponseWriter, r *http.Request
 	}
 	w.Header().Set(s3_constants.AmzMultipartUploadStatus, multipartUploadStatusInProgress)
 	setEtag(w, getEtagFromEntry(part))
-	// setResponseHeaders leaves out the checksum on any partNumber read, but a
-	// whole open part is exactly what its stored checksum covers.
+	// setResponseHeaders knows the parts of a completed object only, but a whole
+	// open part is exactly what its stored checksum covers.
 	if r.Header.Get("Range") == "" && strings.EqualFold(r.Header.Get(s3_constants.AmzChecksumMode), "ENABLED") {
 		if name, value := part.Extended[s3_constants.ExtChecksumAlgorithm], part.Extended[s3_constants.ExtChecksumValue]; len(name) > 0 && len(value) > 0 {
 			w.Header().Set(string(name), string(value))
@@ -177,6 +177,7 @@ func (s3a *S3ApiServer) getCompletedUploadPart(w http.ResponseWriter, r *http.Re
 		ResponseWriter: w,
 		ranged:         clientRange != "",
 		contentRange:   fmt.Sprintf("bytes %d-%d/%d", readStart-partStart, readEnd-partStart, partEnd-partStart+1),
+		checksum:       string(entry.Extended[s3_constants.ExtChecksumAlgorithm]),
 	}
 	s3a.streamPart(pw, r, entry, sseType, bucket, object, versionId)
 }
@@ -226,17 +227,20 @@ func (s3a *S3ApiServer) checkIncompleteUploadGrant(r *http.Request, bucket, obje
 
 // partRangeWriter answers a read of a completed upload's part the way GetPart
 // does: byte positions count from the part's start, and a read of the whole
-// part is a 200 rather than the object range it was served as.
+// part is a 200 rather than the object range it was served as. The part's
+// checksum covers the whole part only.
 type partRangeWriter struct {
 	http.ResponseWriter
 	ranged       bool
 	contentRange string
+	checksum     string // the name of its header
 }
 
 func (p *partRangeWriter) WriteHeader(code int) {
 	if code == http.StatusPartialContent {
 		if p.ranged {
 			p.Header().Set("Content-Range", p.contentRange)
+			p.Header().Del(p.checksum)
 		} else {
 			p.Header().Del("Content-Range")
 			code = http.StatusOK

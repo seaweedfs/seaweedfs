@@ -49,6 +49,16 @@ func TestCompletedObjectReportsPartChecksums(t *testing.T) {
 				return w.Header().Get(s3_constants.AmzChecksumCRC32C)
 			}
 			require.Equal(t, partCRC, read("/b/a.bin?partNumber=1"))
+			// GetPart of a completed upload answers a range of the part without it
+			for ranged, want := range map[bool]string{false: partCRC, true: ""} {
+				r := httptest.NewRequest(http.MethodGet, "/b/a.bin?part&uploadId=u1&partNumber=1", nil)
+				r.Header.Set(s3_constants.AmzChecksumMode, "ENABLED")
+				w := httptest.NewRecorder()
+				pw := &partRangeWriter{ResponseWriter: w, ranged: ranged, checksum: s3_constants.AmzChecksumCRC32C}
+				s3a.setResponseHeaders(pw, r, entry, 11)
+				pw.WriteHeader(http.StatusPartialContent)
+				require.Equal(t, want, w.Header().Get(s3_constants.AmzChecksumCRC32C), "ranged %v", ranged)
+			}
 			require.Empty(t, read("/b/a.bin?partNumber=2"))
 			attributes := s3a.buildObjectAttributesParts(entry, 1000, 0)
 			require.Equal(t, partCRC, attributes.Parts[0].ChecksumCRC32C)
@@ -76,11 +86,12 @@ func TestNoChecksumWithoutTheCustomerKey(t *testing.T) {
 	for _, tc := range []struct {
 		name, method, query, header, value string
 		handler                            http.HandlerFunc
+		status                             int
 	}{
-		{"HEAD", http.MethodHead, "", s3_constants.AmzChecksumMode, "ENABLED", s3a.HeadObjectHandler},
-		{"HEAD of a part", http.MethodHead, "partNumber=1", s3_constants.AmzChecksumMode, "ENABLED", s3a.HeadObjectHandler},
-		{"checksum attribute", http.MethodGet, "attributes", s3_constants.AmzObjectAttributes, "Checksum", s3a.GetObjectAttributesHandler},
-		{"parts attribute", http.MethodGet, "attributes", s3_constants.AmzObjectAttributes, "ObjectParts", s3a.GetObjectAttributesHandler},
+		{"HEAD", http.MethodHead, "", s3_constants.AmzChecksumMode, "ENABLED", s3a.HeadObjectHandler, http.StatusOK},
+		{"HEAD of a part", http.MethodHead, "partNumber=1", s3_constants.AmzChecksumMode, "ENABLED", s3a.HeadObjectHandler, http.StatusPartialContent},
+		{"checksum attribute", http.MethodGet, "attributes", s3_constants.AmzObjectAttributes, "Checksum", s3a.GetObjectAttributesHandler, http.StatusOK},
+		{"parts attribute", http.MethodGet, "attributes", s3_constants.AmzObjectAttributes, "ObjectParts", s3a.GetObjectAttributesHandler, http.StatusOK},
 	} {
 		for _, withKey := range []bool{false, true} {
 			r := objectRequest(tc.method, "o", tc.query, "")
@@ -92,7 +103,11 @@ func TestNoChecksumWithoutTheCustomerKey(t *testing.T) {
 			tc.handler(w, r)
 			told := w.Header().Get(s3_constants.AmzChecksumCRC32C) + w.Body.String()
 			require.Equal(t, withKey, strings.Contains(told, "yZRlqg=="), "%s, key %v: %d %s", tc.name, withKey, w.Code, told)
-			require.Equal(t, withKey, w.Code < 300, "%s, key %v: %d", tc.name, withKey, w.Code)
+			want := http.StatusBadRequest
+			if withKey {
+				want = tc.status
+			}
+			require.Equal(t, want, w.Code, "%s, key %v", tc.name, withKey)
 		}
 	}
 }
