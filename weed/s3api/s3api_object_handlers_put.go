@@ -1950,6 +1950,13 @@ func lookupHeaderOrQuery(r *http.Request, query url.Values, key string) string {
 // lookups on the same request should call this once and thread the result
 // into lookupHeaderOrQuery / detectRequestedChecksumAlgorithmQ to avoid
 // re-parsing the query on every lookup.
+func parseRequestQuery(r *http.Request) url.Values {
+	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
+		return nil
+	}
+	return r.URL.Query()
+}
+
 func hasQueryKey(query url.Values, key string) bool {
 	for k := range query {
 		if strings.EqualFold(k, key) {
@@ -1957,13 +1964,6 @@ func hasQueryKey(query url.Values, key string) bool {
 		}
 	}
 	return false
-}
-
-func parseRequestQuery(r *http.Request) url.Values {
-	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
-		return nil
-	}
-	return r.URL.Query()
 }
 
 // detectRequestedChecksumAlgorithm detects the checksum algorithm requested by the client.
