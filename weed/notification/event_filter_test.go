@@ -1,4 +1,4 @@
-package webhook
+package notification
 
 import (
 	"testing"
@@ -12,7 +12,7 @@ func TestFilterEventTypes(t *testing.T) {
 		key           string
 		eventTypes    []string
 		notification  *filer_pb.EventNotification
-		expectedType  eventType
+		expectedType  string
 		shouldPublish bool
 	}{
 		{
@@ -22,7 +22,7 @@ func TestFilterEventTypes(t *testing.T) {
 			notification: &filer_pb.EventNotification{
 				NewEntry: &filer_pb.Entry{Name: "test.txt"},
 			},
-			expectedType:  eventTypeCreate,
+			expectedType:  EventTypeCreate,
 			shouldPublish: true,
 		},
 		{
@@ -32,7 +32,7 @@ func TestFilterEventTypes(t *testing.T) {
 			notification: &filer_pb.EventNotification{
 				NewEntry: &filer_pb.Entry{Name: "test.txt"},
 			},
-			expectedType:  eventTypeCreate,
+			expectedType:  EventTypeCreate,
 			shouldPublish: false,
 		},
 		{
@@ -42,7 +42,7 @@ func TestFilterEventTypes(t *testing.T) {
 			notification: &filer_pb.EventNotification{
 				OldEntry: &filer_pb.Entry{Name: "test.txt"},
 			},
-			expectedType:  eventTypeDelete,
+			expectedType:  EventTypeDelete,
 			shouldPublish: true,
 		},
 		{
@@ -54,7 +54,7 @@ func TestFilterEventTypes(t *testing.T) {
 				NewEntry:      &filer_pb.Entry{Name: "test.txt"},
 				NewParentPath: "/test",
 			},
-			expectedType:  eventTypeUpdate,
+			expectedType:  EventTypeUpdate,
 			shouldPublish: true,
 		},
 		{
@@ -66,7 +66,7 @@ func TestFilterEventTypes(t *testing.T) {
 				NewEntry:      &filer_pb.Entry{Name: "new.txt"},
 				NewParentPath: "/new/path",
 			},
-			expectedType:  eventTypeRename,
+			expectedType:  EventTypeRename,
 			shouldPublish: true,
 		},
 		{
@@ -78,7 +78,7 @@ func TestFilterEventTypes(t *testing.T) {
 				NewEntry:      &filer_pb.Entry{Name: "file.txt"},
 				NewParentPath: "/new/path",
 			},
-			expectedType:  eventTypeRename,
+			expectedType:  EventTypeRename,
 			shouldPublish: true,
 		},
 		{
@@ -90,7 +90,7 @@ func TestFilterEventTypes(t *testing.T) {
 				NewEntry:      &filer_pb.Entry{Name: "new.txt"},
 				NewParentPath: "/new/path",
 			},
-			expectedType:  eventTypeRename,
+			expectedType:  EventTypeRename,
 			shouldPublish: false,
 		},
 		{
@@ -100,24 +100,43 @@ func TestFilterEventTypes(t *testing.T) {
 			notification: &filer_pb.EventNotification{
 				NewEntry: &filer_pb.Entry{Name: "test.txt"},
 			},
-			expectedType:  eventTypeCreate,
+			expectedType:  EventTypeCreate,
 			shouldPublish: true,
+		},
+		{
+			name:       "invalid type does not remove a valid one",
+			key:        "/test/test.txt",
+			eventTypes: []string{"create", "bogus"},
+			notification: &filer_pb.EventNotification{
+				NewEntry: &filer_pb.Entry{Name: "test.txt"},
+			},
+			expectedType:  EventTypeCreate,
+			shouldPublish: true,
+		},
+		{
+			name:       "only invalid types publish nothing",
+			key:        "/test/test.txt",
+			eventTypes: []string{"bogus"},
+			notification: &filer_pb.EventNotification{
+				NewEntry: &filer_pb.Entry{Name: "test.txt"},
+			},
+			expectedType:  EventTypeCreate,
+			shouldPublish: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &config{eventTypes: tt.eventTypes}
-			f := newFilter(cfg)
+			f := NewEventFilter(tt.eventTypes, nil)
 
-			eventType := detectEventType(tt.key, tt.notification)
+			eventType := DetectEventType(tt.key, tt.notification)
 			if eventType != tt.expectedType {
-				t.Errorf("detectEventType() = %v, want %v", eventType, tt.expectedType)
+				t.Errorf("DetectEventType() = %v, want %v", eventType, tt.expectedType)
 			}
 
-			shouldPublish := f.shouldPublish(tt.key, tt.notification)
+			shouldPublish := f.ShouldPublish(tt.key, tt.notification)
 			if shouldPublish != tt.shouldPublish {
-				t.Errorf("shouldPublish() = %v, want %v", shouldPublish, tt.shouldPublish)
+				t.Errorf("ShouldPublish() = %v, want %v", shouldPublish, tt.shouldPublish)
 			}
 		})
 	}
@@ -196,26 +215,18 @@ func TestFilterPathPrefixes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &config{
-				pathPrefixes: tt.pathPrefixes,
-				eventTypes:   tt.eventTypes,
-			}
-			f := newFilter(cfg)
+			f := NewEventFilter(tt.eventTypes, tt.pathPrefixes)
 
-			shouldPublish := f.shouldPublish(tt.key, tt.notification)
+			shouldPublish := f.ShouldPublish(tt.key, tt.notification)
 			if shouldPublish != tt.shouldPublish {
-				t.Errorf("shouldPublish() = %v, want %v", shouldPublish, tt.shouldPublish)
+				t.Errorf("ShouldPublish() = %v, want %v", shouldPublish, tt.shouldPublish)
 			}
 		})
 	}
 }
 
 func TestFilterCombined(t *testing.T) {
-	cfg := &config{
-		eventTypes:   []string{"create", "update"},
-		pathPrefixes: []string{"/data/", "/logs/"},
-	}
-	f := newFilter(cfg)
+	f := NewEventFilter([]string{"create", "update"}, []string{"/data/", "/logs/"})
 
 	tests := []struct {
 		name          string
@@ -259,10 +270,20 @@ func TestFilterCombined(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			shouldPublish := f.shouldPublish(tt.key, tt.notification)
+			shouldPublish := f.ShouldPublish(tt.key, tt.notification)
 			if shouldPublish != tt.shouldPublish {
-				t.Errorf("shouldPublish() = %v, want %v", shouldPublish, tt.shouldPublish)
+				t.Errorf("ShouldPublish() = %v, want %v", shouldPublish, tt.shouldPublish)
 			}
 		})
+	}
+}
+
+func TestFilterOtherMessages(t *testing.T) {
+	message := &filer_pb.Entry{Name: "test.txt"}
+	if !NewEventFilter(nil, nil).ShouldPublish("/test/test.txt", message) {
+		t.Error("unset filter dropped a message")
+	}
+	if NewEventFilter([]string{"create"}, nil).ShouldPublish("/test/test.txt", message) {
+		t.Error("filter published a message that is not an event notification")
 	}
 }
