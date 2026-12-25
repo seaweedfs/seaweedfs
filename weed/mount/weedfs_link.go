@@ -720,8 +720,10 @@ func (wfs *WFS) syncHardLinkSiblings(ctx context.Context, inode uint64, authorit
 		// claiming this mutation's version for that stale content would
 		// fence the pending event out at the version gate, leaving old
 		// chunks and attributes until a refresh.
-		pbEntry, entryTsNs, _, fetchErr := filer_pb.GetEntry(ctx, wfs, p)
-		if fetchErr == nil {
+		// An answer signed but without a position is a store replica's: it may
+		// not have this mutation yet.
+		pbEntry, entryTsNs, signature, fetchErr := filer_pb.GetEntry(ctx, wfs, p)
+		if fetchErr == nil && (entryTsNs != 0 || signature == 0) {
 			// A path the filer no longer knows is on its way out — leave the
 			// cache alone. Only touch entries that genuinely share the same
 			// hard-link id: inodeToPath's shared-inode invariant should
@@ -739,7 +741,7 @@ func (wfs *WFS) syncHardLinkSiblings(ctx context.Context, inode uint64, authorit
 			}
 			continue
 		}
-		// The fetch failed: give the sibling the count alone, so it is not left
+		// Without that content give the sibling the count alone, so it is not left
 		// stale. Its content can have changed since the look above, and it
 		// keeps its version — a newer in-flight event still lands and corrects
 		// it, while a replayed older delete stays fenced instead of removing a

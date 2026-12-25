@@ -434,6 +434,45 @@ func TestSyncHardLinkSiblingFetchFailureKeepsVersion(t *testing.T) {
 	}
 }
 
+// A filer that read a replica of its store answers without a position. The
+// replica can be behind the mutation, and behind a write whose event is still on
+// its way: the sibling gets the count alone, and the event lands.
+func TestSyncHardLinkSiblingFromALaggingReplica(t *testing.T) {
+	wfs, server := newCreateTestWFS(t)
+	ctx := context.Background()
+	file := func(size uint64, links int32) *filer_pb.Entry {
+		return &filer_pb.Entry{
+			Name:            "sib.txt",
+			HardLinkId:      []byte{9, 9, 9, 9},
+			HardLinkCounter: links,
+			Attributes:      &filer_pb.FuseAttributes{Crtime: 1, Mtime: 5, FileMode: 0o644, FileSize: size, Uid: 99, Gid: 100},
+		}
+	}
+	if err := wfs.metaCache.InsertEntry(ctx, filer.FromPbEntry("/", file(12, 3)), 7000); err != nil {
+		t.Fatalf("seed sibling: %v", err)
+	}
+	inode := wfs.inodeToPath.Lookup("/sib.txt", 1, false, false, 77, true)
+	server.lookupEntry = func(*filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+		return &filer_pb.LookupDirectoryEntryResponse{Entry: file(12, 3), LogSignature: 7}, nil
+	}
+
+	wfs.syncHardLinkSiblings(ctx, inode, file(12, 2), 9000)
+
+	if links := cachedLink(t, wfs, "/sib.txt").HardLinkCounter; links != 2 {
+		t.Errorf("the sibling has %d links, want 2", links)
+	}
+	if err := wfs.metaCache.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+		Directory:         "/",
+		TsNs:              8000,
+		EventNotification: &filer_pb.EventNotification{OldEntry: file(12, 3), NewEntry: file(99, 3)},
+	}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatalf("apply the event: %v", err)
+	}
+	if size := cachedLink(t, wfs, "/sib.txt").FileSize; size != 99 {
+		t.Errorf("the event of the write was dropped: size %d, want 99", size)
+	}
+}
+
 // The cache can move on while the lookup of a sibling fails, which takes seconds
 // of retries when the filer is away. The fallback then changes the link count
 // and ctime alone, and only where nothing newer than the mutation is cached.
