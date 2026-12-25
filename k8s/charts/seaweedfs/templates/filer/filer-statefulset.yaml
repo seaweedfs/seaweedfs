@@ -373,11 +373,13 @@ spec:
             {{- end }}
           {{- $jwt := (.Values.global.seaweedfs.securityConfig).jwtSigning | default dict }}
           {{- $isJwtEnabled := or $jwt.filerWrite $jwt.filerRead }}
+          {{- /* GET / answers 401 with a filer JWT key and 404 with -disableHttp */}}
+          {{- $tcpProbe := or $isJwtEnabled .Values.filer.disableHttp }}
           {{- if .Values.filer.readinessProbe.enabled }}
           readinessProbe:
-          {{- if or $isJwtEnabled .Values.filer.readinessProbe.tcpSocket }}
+          {{- if or $tcpProbe .Values.filer.readinessProbe.tcpSocket }}
             tcpSocket:
-              port: {{ if $isJwtEnabled }}{{ .Values.filer.port }}{{ else }}{{ .Values.filer.readinessProbe.tcpSocket.port }}{{ end }}
+              port: {{ if and (not $isJwtEnabled) .Values.filer.readinessProbe.tcpSocket }}{{ .Values.filer.readinessProbe.tcpSocket.port }}{{ else }}{{ .Values.filer.port }}{{ end }}
           {{- else }}
             httpGet:
               path: {{ .Values.filer.readinessProbe.httpGet.path }}
@@ -392,9 +394,9 @@ spec:
           {{- end }}
           {{- if .Values.filer.livenessProbe.enabled }}
           livenessProbe:
-          {{- if or $isJwtEnabled .Values.filer.livenessProbe.tcpSocket }}
+          {{- if or $tcpProbe .Values.filer.livenessProbe.tcpSocket }}
             tcpSocket:
-              port: {{ if $isJwtEnabled }}{{ .Values.filer.port }}{{ else }}{{ .Values.filer.livenessProbe.tcpSocket.port }}{{ end }}
+              port: {{ if and (not $isJwtEnabled) .Values.filer.livenessProbe.tcpSocket }}{{ .Values.filer.livenessProbe.tcpSocket.port }}{{ else }}{{ .Values.filer.port }}{{ end }}
           {{- else }}
             httpGet:
               path: {{ .Values.filer.livenessProbe.httpGet.path }}
