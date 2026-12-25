@@ -748,6 +748,16 @@ func (s3a *S3ApiServer) checkPolicyWithEntry(r *http.Request, bucket, object, ac
 	return s3err.ErrNone, true
 }
 
+// readObjectEntry hands the policy engines the extended attributes of an
+// object that was read. They take nil for tags not read yet, so an object
+// without attributes is passed as one without tags.
+func readObjectEntry(extended map[string][]byte) map[string][]byte {
+	if extended == nil {
+		return map[string][]byte{}
+	}
+	return extended
+}
+
 // recheckPolicyWithObjectEntry performs the second phase of policy evaluation after
 // an object's entry is fetched. It extracts identity from context and checks for
 // tag-based conditions like s3:ExistingObjectTag/<key>.
@@ -889,7 +899,7 @@ func (s3a *S3ApiServer) recheckPolicyForKeyWithLookup(r *http.Request, method, b
 		return s3err.ErrAccessDenied
 	}
 	keyReq := objectKeyPolicyRequest(r, method, bucket, object, versionId)
-	errCode, checked := s3a.checkPolicyWithEntry(keyReq, bucket, object, action, "", entry.Extended)
+	errCode, checked := s3a.checkPolicyWithEntry(keyReq, bucket, object, action, "", readObjectEntry(entry.Extended))
 	if errCode != s3err.ErrNone || !checked {
 		return s3err.ErrAccessDenied
 	}
