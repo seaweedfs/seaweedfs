@@ -148,8 +148,11 @@ type putOutcome struct {
 	// copying marks a COPY, whose files are written like a PUT: each is
 	// stored only at Close, and a failed read of the source is its bodyErr
 	copying bool
-	// noOverwrite is a COPY's "Overwrite: F", which binds the create at Close
+	// noOverwrite is a COPY's "Overwrite: F", which binds the create at Close,
+	// or a PUT's "If-None-Match: *", which binds the create at open
 	noOverwrite bool
+	// taken is that PUT finding the name taken by then
+	taken bool
 	// sourceIsDir is what the COPY last found its source to be
 	sourceIsDir bool
 }
@@ -199,6 +202,10 @@ type putOutcomeWriter struct {
 }
 
 func (w *putOutcomeWriter) WriteHeader(code int) {
+	// webdav.Handler answers a failed open with 404
+	if w.outcome.taken {
+		code, w.noContent = http.StatusPreconditionFailed, true
+	}
 	// the X-OC-Mtime was applied when the entry was created or its content
 	// committed
 	if code == http.StatusCreated && w.outcome.mtime > 0 {
@@ -437,6 +444,36 @@ func (f servedFile) Seek(offset int64, whence int) (int64, error) {
 	return f.WebDavFile.Seek(offset, whence)
 }
 
+// preconditionFailed answers a PUT or DELETE whose If-Match or If-None-Match
+// does not hold (RFC 9110 13.1); webdav.Handler ignores both.
+func (h copyMoveGuardHandler) preconditionFailed(w http.ResponseWriter, r *http.Request) bool {
+	match := strings.Join(r.Header.Values("If-Match"), ",")
+	noneMatch := strings.Join(r.Header.Values("If-None-Match"), ",")
+	if match == "" && noneMatch == "" {
+		return false
+	}
+	fi, err := h.fs.Stat(r.Context(), r.URL.Path)
+	if err != nil && !os.IsNotExist(err) {
+		glog.V(1).Infof("webdav %s %s: %v", r.Method, r.URL.Path, err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return true
+	}
+	exists, etag := err == nil, ""
+	if info, ok := fi.(*FileInfo); ok && !info.IsDir() {
+		etag = info.etag
+	}
+	if match != "" && !(exists && util.ETagListMatches(match, etag, false)) ||
+		noneMatch != "" && exists && util.ETagListMatches(noneMatch, etag, true) {
+		w.WriteHeader(http.StatusPreconditionFailed)
+		return true
+	}
+	// another client may create the file after this look
+	if outcome, ok := r.Context().Value(putOutcomeKey{}).(*putOutcome); ok && strings.TrimSpace(noneMatch) == "*" {
+		outcome.noOverwrite = true
+	}
+	return false
+}
+
 func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a PUT that replaces a file answers 204 (RFC 9110 9.3.4); webdav.Handler
 	// always answers 201, so OpenFile reports a replace on the request
@@ -477,6 +514,9 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		case "":
 			r.Header.Set("Depth", "1")
 		}
+	}
+	if (r.Method == "PUT" || r.Method == "DELETE") && h.preconditionFailed(w, r) {
+		return
 	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodPost:
@@ -833,6 +873,10 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		// upload cut short leaves it as it was; a copy also creates a new
 		// file only then, so a failed one leaves nothing behind
 		outcome, _ := ctx.Value(putOutcomeKey{}).(*putOutcome)
+		exclusivePut := outcome != nil && outcome.noOverwrite && !outcome.copying
+		if exclusivePut {
+			flag |= os.O_EXCL
+		}
 		if old != nil && !old.IsDirectory && flag&(os.O_TRUNC|os.O_EXCL) == os.O_TRUNC || old == nil && outcome != nil && outcome.copying {
 			return &WebDavFile{
 				fs:        fs,
@@ -863,6 +907,9 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			// a taken name — an exclusive create, or a file landing on a
 			// directory — is the os.ErrExist x/net/webdav answers 405 for
 			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) || errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+				if exclusivePut {
+					outcome.taken = true
+				}
 				return nil, os.ErrExist
 			}
 			return nil, fmt.Errorf("create %s: %w", fullFilePath, err)

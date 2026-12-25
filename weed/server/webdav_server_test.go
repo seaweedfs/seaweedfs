@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -2422,5 +2423,55 @@ func TestPutCreatedFileIsWrittenIntoItsOwnEntry(t *testing.T) {
 				assert.NotEqual(t, movedInode, filer.stored.GetAttributes().GetInode(), "the moved placeholder keeps its inode to itself")
 			}
 		})
+	}
+}
+
+// PUT and DELETE are not performed when If-Match or If-None-Match fails.
+func TestPutAndDeletePreconditions(t *testing.T) {
+	for _, c := range []struct {
+		method, path, header, value string
+		status                      int
+	}{
+		{"PUT", "/f", "If-None-Match", "*", http.StatusPreconditionFailed},
+		{"PUT", "/f", "If-None-Match", `"etag"`, http.StatusPreconditionFailed},
+		{"PUT", "/f", "If-None-Match", `"other"`, http.StatusNoContent},
+		{"PUT", "/f", "If-Match", `"etag"`, http.StatusNoContent},
+		{"PUT", "/f", "If-Match", "*", http.StatusNoContent},
+		{"PUT", "/f", "If-Match", `"other"`, http.StatusPreconditionFailed},
+		{"PUT", "/new", "If-Match", "*", http.StatusPreconditionFailed},
+		{"PUT", "/new", "If-None-Match", "*", http.StatusCreated},
+		{"DELETE", "/f", "If-Match", `"other"`, http.StatusPreconditionFailed},
+		{"DELETE", "/f", "If-Match", `"etag"`, http.StatusNoContent},
+	} {
+		filer := newUploadFiler(t)
+		md5, _ := hex.DecodeString("aabb")
+		filer.existing = map[string]*filer_pb.Entry{"/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Md5: md5}}}
+		filer.files = map[string]bool{"/f": true}
+		fs := newTestDavFS(t, filer)
+		fs.option.MaxMB = 1
+		req := httptest.NewRequest(c.method, c.path, strings.NewReader("abc"))
+		req.Header.Set(c.header, strings.ReplaceAll(c.value, "etag", "aabb"))
+		rec := httptest.NewRecorder()
+		davHandler(fs).ServeHTTP(rec, req)
+		changed := filer.req != nil || filer.delReq != nil
+		if rec.Code != c.status || changed == (c.status == http.StatusPreconditionFailed) {
+			t.Errorf("%s %s %s: %s = %d (changed %v), want %d", c.method, c.path, c.header, c.value, rec.Code, changed, c.status)
+		}
+	}
+}
+
+// Of two clients creating a file with "If-None-Match: *", one is refused.
+func TestPutIfNoneMatchCreatesExclusively(t *testing.T) {
+	filer := newUploadFiler(t)
+	// stored after the look the precondition takes
+	filer.files = map[string]bool{"/f": true}
+	fs := newTestDavFS(t, filer)
+	fs.option.MaxMB = 1
+	req := httptest.NewRequest("PUT", "/f", strings.NewReader("abc"))
+	req.Header.Set("If-None-Match", "*")
+	rec := httptest.NewRecorder()
+	davHandler(fs).ServeHTTP(rec, req)
+	if rec.Code != http.StatusPreconditionFailed || filer.assigned != 0 {
+		t.Errorf("PUT = %d, %d chunks uploaded, want 412 and none", rec.Code, filer.assigned)
 	}
 }
