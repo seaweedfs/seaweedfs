@@ -19,13 +19,14 @@ type catchUpTest struct {
 	*testing.T
 	kind         NeedleMapKind
 	ttl          string
+	cookie       types.Cookie
 	ours, theirs *Volume
 	catchUp      *CatchUp
 	asked        func() // called once, after the other replica has answered
 }
 
 func newCatchUpTest(t *testing.T, kind NeedleMapKind, ttl string) *catchUpTest {
-	c := &catchUpTest{T: t, kind: kind, ttl: ttl}
+	c := &catchUpTest{T: t, kind: kind, ttl: ttl, cookie: 7}
 	c.ours, c.theirs = c.load(t.TempDir()), c.load(t.TempDir())
 	return c
 }
@@ -45,7 +46,7 @@ func (c *catchUpTest) load(dir string) *Volume {
 func (c *catchUpTest) write(id types.NeedleId, data string, volumes ...*Volume) {
 	c.Helper()
 	for _, v := range volumes {
-		n := &needle.Needle{Id: id, Cookie: 7, Data: []byte(data), Checksum: needle.NewCRC([]byte(data))}
+		n := &needle.Needle{Id: id, Cookie: c.cookie, Data: []byte(data), Checksum: needle.NewCRC([]byte(data))}
 		if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
 			c.Fatal(err)
 		}
@@ -55,7 +56,7 @@ func (c *catchUpTest) write(id types.NeedleId, data string, volumes ...*Volume) 
 func (c *catchUpTest) delete(id types.NeedleId, volumes ...*Volume) {
 	c.Helper()
 	for _, v := range volumes {
-		if _, err := v.deleteNeedle2(&needle.Needle{Id: id, Cookie: 7}, false); err != nil {
+		if _, err := v.deleteNeedle2(&needle.Needle{Id: id, Cookie: c.cookie}, false); err != nil {
 			c.Fatal(err)
 		}
 	}
@@ -194,16 +195,13 @@ func TestCatchUp(t *testing.T) {
 		want                   string
 		written, deleted, left int
 	}{
-		"missing": {func(c *catchUpTest) { c.write(1, "a", c.theirs) }, "a", 1, 0, 0},
-		"same":    {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs) }, "a", 0, 0, 0},
-		"differs": {func(c *catchUpTest) { c.write(1, "a", c.ours); c.write(1, "b", c.theirs) }, "a", 0, 0, 1},
-		"another cookie": {func(c *catchUpTest) {
-			c.write(1, "a", c.ours)
-			c.theirs.writeNeedle2(&needle.Needle{Id: 1, Cookie: 8, Data: []byte("a"), Checksum: needle.NewCRC([]byte("a"))}, true, false, false)
-		}, "a", 0, 0, 1},
-		"damaged":       {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.damage(1, c.ours) }, "a", 1, 0, 0},
-		"deleted here":  {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.delete(1, c.ours) }, "gone", 0, 0, 0},
-		"deleted there": {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.delete(1, c.theirs) }, "gone", 0, 1, 0},
+		"missing":        {func(c *catchUpTest) { c.write(1, "a", c.theirs) }, "a", 1, 0, 0},
+		"same":           {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs) }, "a", 0, 0, 0},
+		"differs":        {func(c *catchUpTest) { c.write(1, "a", c.ours); c.write(1, "b", c.theirs) }, "a", 0, 0, 1},
+		"another cookie": {func(c *catchUpTest) { c.write(1, "a", c.ours); c.cookie++; c.write(1, "a", c.theirs) }, "a", 0, 0, 1},
+		"damaged":        {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.damage(1, c.ours) }, "a", 1, 0, 0},
+		"deleted here":   {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.delete(1, c.ours) }, "gone", 0, 0, 0},
+		"deleted there":  {func(c *catchUpTest) { c.write(1, "a", c.ours, c.theirs); c.delete(1, c.theirs) }, "gone", 0, 1, 0},
 		"differs, deleted there": {func(c *catchUpTest) {
 			c.write(1, "a", c.ours)
 			c.write(1, "b", c.theirs)
@@ -214,6 +212,13 @@ func TestCatchUp(t *testing.T) {
 			c.write(1, "a", c.ours, c.theirs)
 			c.delete(1, c.theirs)
 		}, "gone", 0, 1, 0},
+		"another cookie, deleted there, clock ahead here": {func(c *catchUpTest) {
+			c.ours.lastAppendAtNs += uint64(CatchUpOverlap) - uint64(time.Second)
+			c.write(1, "a", c.ours)
+			c.cookie++
+			c.write(1, "a", c.theirs)
+			c.delete(1, c.theirs)
+		}, "a", 0, 0, 1},
 		"deleted there long before": {func(c *catchUpTest) {
 			c.ours.lastAppendAtNs += 2 * uint64(CatchUpOverlap)
 			c.write(1, "a", c.ours, c.theirs)

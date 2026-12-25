@@ -184,7 +184,7 @@ func (c *CatchUp) Begin() error {
 	}
 	v.dataFileAccessLock.RLock()
 	if v.DataBackend != nil && v.CompactionRevision == c.revision {
-		if appendAtNs := v.appendAtNsOf(c.tombstones[0], first, 0); appendAtNs != 0 {
+		if _, appendAtNs := v.recordOf(c.tombstones[0], first, 0); appendAtNs != 0 {
 			c.vacuumedBy = appendAtNs + uint64(CatchUpOverlap)
 		}
 	}
@@ -193,9 +193,13 @@ func (c *CatchUp) Begin() error {
 	return nil
 }
 
-// appendAtNsOf returns 0 when the record is not there.
-func (v *Volume) appendAtNsOf(key NeedleId, offset Offset, size Size) (appendAtNs uint64) {
+// recordOf returns the cookie and the append time of a record, 0 when it is not
+// there.
+func (v *Volume) recordOf(key NeedleId, offset Offset, size Size) (cookie Cookie, appendAtNs uint64) {
 	if at := findNeedleOffset(v.DataBackend, v.Version(), offset.ToActualOffset(), key, size); at >= 0 {
+		if n, _, _, err := needle.ReadNeedleHeader(v.DataBackend, v.Version(), at); err == nil {
+			cookie = n.Cookie
+		}
 		appendAtNs, _ = readNeedleAppendAtNs(v.DataBackend, at, size)
 	}
 	return
@@ -289,10 +293,10 @@ func (c *CatchUp) missed(n *needle.Needle) (bool, error) {
 			return false, nil
 		}
 	} else {
-		// The clocks may differ. When no delete of it ever was here, this one is
-		// missing even if it seems older.
-		ours := v.appendAtNsOf(n.Id, nv.Offset, nv.Size)
-		if ours < n.AppendAtNs || known && !deleted && ours < n.AppendAtNs+uint64(CatchUpOverlap) {
+		// The clocks may differ. When no delete of this file ever was here, this one
+		// is missing even if it seems older.
+		cookie, ours := v.recordOf(n.Id, nv.Offset, nv.Size)
+		if ours < n.AppendAtNs || known && !deleted && cookie == n.Cookie && ours < n.AppendAtNs+uint64(CatchUpOverlap) {
 			return true, nil
 		}
 	}
