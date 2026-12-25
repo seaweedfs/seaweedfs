@@ -1182,13 +1182,24 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 		}
 		lock := wfs.fhLockTable.AcquireLock("renameNoted", noted.fh, util.ExclusiveLock)
 		noted.entryLock.Lock()
+		followed := false
 		if wfs.followedOnlyTo(noted, oldPath, tsNs) && noted.holdsFileOf(renamed) {
 			wfs.followRename(noted, newPath, tsNs)
-			if noteHeld == nil {
-				wfs.noteRenamedTo(noted, newPath, tsNs)
-			}
+			followed = noteHeld == nil && wfs.noteRenamedTo(noted, newPath, tsNs)
 		}
 		noted.entryLock.Unlock()
 		wfs.fhLockTable.ReleaseLock(noted.fh, lock)
+		// The subscriber may have applied a peer's rename from the new name
+		// before the note was there to lead it to the handle.
+		for path, after := newPath, tsNs; followed; {
+			removal, removed := wfs.metaCache.RemovedSince(context.Background(), path, after+1)
+			if !removed || removal.FileInode() != renamed.FileInode() || wfs.fhMap.FindRenamedTo(path) != noted {
+				break
+			}
+			removal.Crtime = renamed.Crtime
+			wfs.followFromTakenName(removal)
+			followed = removal.RenamedTo != "" && wfs.fhMap.FindRenamedTo(removal.RenamedTo) == noted
+			path, after = removal.RenamedTo, removal.TsNs
+		}
 	}
 }
