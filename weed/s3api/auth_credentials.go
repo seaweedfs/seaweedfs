@@ -2312,6 +2312,12 @@ func (identity *Identity) CanDo(action Action, bucket string, objectKey string) 
 
 	for _, a := range identity.Actions {
 		act := string(a)
+		// What is not a bucket is named by its ARN here, such as the target of
+		// an IAM action. A pattern for bucket names like "a*" is not about it.
+		if buckets, scoped := strings.CutPrefix(act, s3_constants.ACTION_ADMIN+":"); scoped && buckets != "*" &&
+			strings.HasPrefix(bucket, "arn:") && !strings.HasPrefix(buckets, "arn:") {
+			continue
+		}
 		if strings.ContainsAny(act, "*?") {
 			// Pattern has wildcards - use smart matching
 			if wildcard.MatchesWildcard(act, target) {
