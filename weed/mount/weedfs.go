@@ -1339,7 +1339,12 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// nothing noted.
 	losing := wfs.losingName(invalidation)
 	wfs.inodeToPath.LoseName(losing...)
-	wfs.invalidateKernelDirListing(invalidation.Path)
+	parent, _ := invalidation.Path.DirAndName()
+	wfs.invalidateKernelDirListing(util.FullPath(parent))
+	if invalidation.WasDirectory && invalidation.Entry == nil {
+		// A directory made at the name since can list a row the event took out.
+		wfs.invalidateKernelDirListing(invalidation.Path)
+	}
 	if !wfs.ownEvent(invalidation) {
 		wfs.nameOpenHardLink(invalidation)
 	}
@@ -1463,18 +1468,17 @@ var kernelEntryNotify = func(server *fuse.Server, parent uint64, name string) fu
 }
 
 // invalidateKernelDirListing drops the kernel's cached listing of the directory
-// holding path. Safe here because invalidations run on their own worker, never
+// dir. Safe here because invalidations run on their own worker, never
 // on a thread serving a kernel request; notifying from a handler can deadlock
 // against the page it holds, which is why a handler drops attributes at most.
 // A directory the kernel has not looked up has no inode here and nothing
 // cached, so it is skipped.
-func (wfs *WFS) invalidateKernelDirListing(path util.FullPath) {
+func (wfs *WFS) invalidateKernelDirListing(dir util.FullPath) {
 	server := wfs.fuseServer
 	if server == nil {
 		return
 	}
-	dir, _ := path.DirAndName()
-	dirInode, found := wfs.inodeToPath.GetInode(util.FullPath(dir))
+	dirInode, found := wfs.inodeToPath.GetInode(dir)
 	if !found {
 		return
 	}

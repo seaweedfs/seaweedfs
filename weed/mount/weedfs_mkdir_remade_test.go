@@ -2,6 +2,8 @@ package mount
 
 import (
 	"context"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -165,5 +167,42 @@ func TestMkdirKeepsWhatAPeerPutInMeanwhile(t *testing.T) {
 				t.Errorf("the peer's file: %v, want OK", st)
 			}
 		})
+	}
+}
+
+// The removal of the earlier directory has the kernel drop its listing of the
+// one made since, which can list a row the event took out of the cache.
+func TestRemovalOfAnEarlierDirectoryDropsTheKernelListingOfTheNewOne(t *testing.T) {
+	fake := &stampingFiler{exclusiveCreateFiler: newExclusiveCreateFiler()}
+	peer, _ := newCreateTestWFS(t)
+	startFakeFiler(t, peer, fake)
+	wfs, _ := newCreateTestWFS(t)
+	startFakeFiler(t, wfs, fake)
+	mkdirAt(t, peer, 1, "dir")
+	late := fake.remove("/dir")
+	dir := mkdirAt(t, wfs, 1, "dir")
+
+	recordKernelDrops(t, wfs)
+	var mu sync.Mutex
+	var notified []uint64
+	oldInode := kernelInodeNotify
+	kernelInodeNotify = func(_ *fuse.Server, inode uint64, _, _ int64) fuse.Status {
+		mu.Lock()
+		defer mu.Unlock()
+		notified = append(notified, inode)
+		return fuse.OK
+	}
+	t.Cleanup(func() { kernelInodeNotify = oldInode })
+
+	wfs.onEntryInvalidation(meta_cache.EntryInvalidation{
+		Path:         "/dir",
+		Deleted:      true,
+		WasDirectory: true,
+		Inode:        late.EventNotification.OldEntry.GetAttributes().GetInode(),
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Contains(notified, dir) {
+		t.Errorf("kernel listings dropped %v, want the new directory %d among them", notified, dir)
 	}
 }
