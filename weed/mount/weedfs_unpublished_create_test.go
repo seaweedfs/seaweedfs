@@ -147,7 +147,7 @@ func TestPeerRenameOntoUnpublishedCreateDoesNotMarkItDeleted(t *testing.T) {
 
 	applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{
 		Directory: "/dir",
-		TsNs:      1500,
+		TsNs:      int64(10 * time.Second),
 		EventNotification: &filer_pb.EventNotification{
 			OldEntry:      &filer_pb.Entry{Name: "other"},
 			NewEntry:      &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{FileSize: 10}},
@@ -156,6 +156,81 @@ func TestPeerRenameOntoUnpublishedCreateDoesNotMarkItDeleted(t *testing.T) {
 	})
 
 	requireWritesKept(t, fh, pages, []byte("BBBB"))
+}
+
+// The event of the peer's rename comes late: what it moved onto the name has
+// left it, and this mount has made another file there since. That file keeps its
+// name and is published, whether or not the filer has it yet.
+func TestLatePeerRenameLeavesTheFileMadeAtItsNameSince(t *testing.T) {
+	for _, moved := range []string{"a file", "a file open here", "a directory"} {
+		for _, stored := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, stored %v", moved, stored), func(t *testing.T) {
+				wfs := newInvalidateTestWFS(t)
+				directory := moved == "a directory"
+				attributes := &filer_pb.FuseAttributes{Inode: 77, Crtime: 1}
+				source := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), 1, directory, false, 77, true)
+				if moved == "a file open here" {
+					wfs.fhMap.AcquireFileHandle(wfs, source, &filer_pb.Entry{Name: "other", Attributes: attributes}, 0, 0)
+				}
+				fh, inode := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), []byte("BBBB"))
+				if stored {
+					fh.baseEntry.Store(proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry))
+					fh.advanceEntryVersion(1600, 0)
+				}
+
+				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{
+					Directory: "/dir",
+					TsNs:      1500,
+					EventNotification: &filer_pb.EventNotification{
+						OldEntry:      &filer_pb.Entry{Name: "other", IsDirectory: directory, Attributes: attributes},
+						NewEntry:      &filer_pb.Entry{Name: "file", IsDirectory: directory, Attributes: attributes},
+						NewParentPath: "/dir",
+					},
+				})
+
+				if fh.isDeleted || fh.nameTaken {
+					t.Errorf("the handle was marked deleted (%v) or off its name (%v)", fh.isDeleted, fh.nameTaken)
+				}
+				if path := fh.FullPath(); path != "/dir/file" {
+					t.Errorf("the handle publishes at %q", path)
+				}
+				if holder, _ := wfs.inodeToPath.GetInode("/dir/file"); moved == "a file" && holder != inode {
+					t.Errorf("the name leads to inode %d, want the new file's %d", holder, inode)
+				}
+			})
+		}
+	}
+}
+
+func TestTookNameAfter(t *testing.T) {
+	const second = int64(time.Second)
+	for _, c := range []struct {
+		name      string
+		stored    int64 // when the filer stored the file, 0 if it has not
+		filer     int32 // the filer whose clock that is
+		made      int64 // the second the file was made in
+		renamedAt int64
+		want      bool
+	}{
+		{name: "stored after the rename", stored: 1501, renamedAt: 1500, want: true},
+		{name: "stored before it", stored: 1499, renamedAt: 1500},
+		{name: "stored by a filer with another clock", stored: 1501, filer: 6, renamedAt: 1500},
+		{name: "made after it", made: 100, renamedAt: 90 * second, want: true},
+		{name: "made in its second", made: 100, renamedAt: 100*second + 999, want: true},
+		{name: "made before it", made: 100, renamedAt: 102 * second},
+		{name: "a rename without a time", stored: 1501, renamedAt: 0},
+	} {
+		wfs := newInvalidateTestWFS(t)
+		fh, _ := openUnpublishedCreate(t, wfs, util.FullPath("/dir/file"), nil)
+		fh.UpdateEntry(func(entry *filer_pb.Entry) { entry.Attributes.Crtime = c.made })
+		if c.stored != 0 {
+			fh.baseEntry.Store(fh.GetEntry().GetEntry())
+			fh.advanceEntryVersion(c.stored, c.filer)
+		}
+		if got := fh.tookNameAfter(meta_cache.EntryInvalidation{TsNs: c.renamedAt, Signatures: []int32{5}}); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
 }
 
 // Another mount renames /dir/other over /dir/file, which is open here with the

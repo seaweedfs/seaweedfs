@@ -6,6 +6,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -724,6 +725,22 @@ func (fh *FileHandle) holdsFileOf(inv meta_cache.EntryInvalidation) bool {
 	heldInode, heldCrtime, heldLink := fh.fileIdentity()
 	eventInode := inv.FileInode()
 	return eventInode != 0 && len(heldLink) == 0 && heldInode == eventInode && heldCrtime == inv.Crtime && heldCrtime != 0
+}
+
+// tookNameAfter reports whether the handle's file came to its name after the
+// rename: the filer stored it since, or it was made here since and is not on the
+// filer yet. Creation times are whole seconds, and the clocks of a filer and a
+// mount may be a second apart. Where that leaves it open the file counts as made
+// since: the filer refuses it while something else has the name.
+func (fh *FileHandle) tookNameAfter(rename meta_cache.EntryInvalidation) bool {
+	if rename.TsNs == 0 {
+		return false
+	}
+	if fh.unpublishedCreate() {
+		_, crtime, _ := fh.fileIdentity()
+		return rename.TsNs < time.Unix(crtime+2, 0).UnixNano()
+	}
+	return rename.TsNs < fh.entryVersionTsNs.Load() && sameClockDomain(fh.entryVersionSignature.Load(), rename.Signatures)
 }
 
 // holdsHardLink reports whether the handle holds the hard-linked file the link

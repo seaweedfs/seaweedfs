@@ -312,7 +312,7 @@ func TestUnpublishedCreateAfterPeerRenameOntoIsNotPublished(t *testing.T) {
 			w.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), false, false, 0, true)
 			applyPeerEvent(t, w, &filer_pb.SubscribeMetadataResponse{
 				Directory: "/dir",
-				TsNs:      1500,
+				TsNs:      int64(10 * time.Second),
 				EventNotification: &filer_pb.EventNotification{
 					OldEntry:      &filer_pb.Entry{Name: "other"},
 					NewEntry:      &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{FileSize: 10}},

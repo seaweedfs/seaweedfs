@@ -1374,10 +1374,13 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 			// the cache had the file there, under the inode the name had. It
 			// keeps it, and the vacated name no longer leads to the inode it had.
 			detached = !wfs.laterFileAt(invalidation) && wfs.dropVacatedName(invalidation, fileInode)
-		} else if !wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) && !wfs.laterFileAt(invalidation) {
+		} else if !wfs.holdsHardLinkAt(invalidation.RenamedTo, invalidation.HardLinkId) && !wfs.laterFileAt(invalidation) &&
+			!wfs.holdsLaterFileAt(invalidation.RenamedTo, invalidation) {
 			// A handle at the target already holds the hard-linked file the
 			// rename moved: a flush or an open here moved it off the source name
 			// before this event, and a lookup may have put another file there.
+			// Or what the rename moved has left the target, and the handle there
+			// is on a file made since.
 			_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo, fileInode)
 		}
 	} else if !handled && len(invalidation.LiveHardLinkId) > 0 {
