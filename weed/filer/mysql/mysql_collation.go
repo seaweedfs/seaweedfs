@@ -22,7 +22,7 @@ func ConfigureListOrdering(db *sql.DB, gen *SqlGenMysql) {
 		return
 	}
 	gen.ForceBinaryCollation = true
-	glog.Warningf("mysql: filemeta.name collation %q is not binary, so S3 list order is not byte-lexicographic and clients that merge sorted listings may report spurious diffs. Falling back to a slower BINARY sort; convert the name column to a *_bin collation (e.g. utf8mb4_bin) for correct, indexed ordering.", collation)
+	glog.Warningf("mysql: filemeta.name collation %q is not binary, so S3 list order is not byte-lexicographic and clients that merge sorted listings may report spurious diffs. Falling back to a slower BINARY sort; for correct, indexed ordering, on filemeta and, with mysql2, on each bucket table, %s.", collation, nameColumnFix(charset))
 }
 
 func nameColumnCollation(db *sql.DB) (collation, charset string, err error) {
@@ -46,4 +46,17 @@ func isBinaryCollation(collation string) bool {
 func holdsAnyCharacter(charset string) bool {
 	c := strings.ToLower(strings.TrimSpace(charset))
 	return c == "" || c == "binary" || c == "utf8mb4"
+}
+
+// nameColumnFix returns the ALTER advice for a non-binary name column.
+// Converting to VARBINARY keeps the stored bytes, which are the filer's UTF-8
+// names only when the column charset is in the UTF-8 family. CONVERT TO keeps
+// each column's length, so a name too long for the key fails the ALTER
+// instead of being cut.
+func nameColumnFix(charset string) string {
+	switch strings.ToLower(strings.TrimSpace(charset)) {
+	case "utf8mb4", "utf8mb3", "utf8":
+		return "run ALTER TABLE <table> MODIFY name VARBINARY(3064) NOT NULL"
+	}
+	return "convert the table to utf8mb4 first with ALTER TABLE <table> CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, then run ALTER TABLE <table> MODIFY name VARBINARY(3064) NOT NULL"
 }

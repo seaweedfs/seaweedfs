@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/aws/aws-sdk-go/service/iam"
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	iamlib "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -20,6 +21,9 @@ func (iama *IamApiServer) CreateGroup(s3cfg *iam_pb.S3ApiConfiguration, values u
 	groupName := values.Get("GroupName")
 	if groupName == "" {
 		return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("GroupName is required")}
+	}
+	if err := credential.ValidateUserOrGroupName(groupName); err != nil {
+		return resp, &IamError{Code: "ValidationError", Error: err}
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
@@ -72,23 +76,24 @@ func (iama *IamApiServer) UpdateGroup(s3cfg *iam_pb.S3ApiConfiguration, values u
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
-			if disabled := values.Get("Disabled"); disabled != "" {
-				if disabled != "true" && disabled != "false" {
-					return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("Disabled must be 'true' or 'false'")}
-				}
-				g.Disabled = disabled == "true"
+			disabled := values.Get("Disabled")
+			if disabled != "" && disabled != "true" && disabled != "false" {
+				return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("Disabled must be 'true' or 'false'")}
 			}
-			if newName := values.Get("NewGroupName"); newName != "" && newName != g.Name {
+			newName := values.Get("NewGroupName")
+			if newName != "" && newName != g.Name {
+				if err := credential.ValidateUserOrGroupName(newName); err != nil {
+					return resp, &IamError{Code: "ValidationError", Error: err}
+				}
 				for _, other := range s3cfg.Groups {
 					if other.Name == newName {
 						return resp, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("group %s already exists", newName)}
 					}
 				}
-				oldName := g.Name
 				g.Name = newName
-				if err := migrateGroupInlinePolicies(iama, oldName, newName); err != nil {
-					glog.Warningf("Failed to migrate inline policies for group rename %s -> %s: %v", oldName, newName, err)
-				}
+			}
+			if disabled != "" {
+				g.Disabled = disabled == "true"
 			}
 			return resp, nil
 		}

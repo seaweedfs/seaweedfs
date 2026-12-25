@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -223,6 +225,51 @@ func TestDecodeAttributesOnlyRejectsGarbage(t *testing.T) {
 	entry.FullPath = util.FullPath("/d/bad")
 	if err := entry.DecodeAttributesOnly([]byte{0xff, 0xff, 0xff, 0xff}); err == nil {
 		t.Fatal("expected an error for a malformed blob")
+	}
+}
+
+// TestListedEntryDecoderForETag checks that ChunksToETag makes the same of an
+// entry whichever way it was decoded, and which entries do without their chunks.
+func TestListedEntryDecoderForETag(t *testing.T) {
+	stored := map[string][]byte{s3_constants.ExtETagKey: []byte("e2fc714c4727ee9395f324cd2e7f331f-2")}
+	for _, tc := range []struct {
+		name      string
+		attr      Attr
+		extended  map[string][]byte
+		remote    *filer_pb.RemoteEntry
+		hasChunks bool
+	}{
+		{name: "stored ETag", attr: Attr{Mode: 0o644}, extended: stored},
+		{name: "empty stored ETag", attr: Attr{Mode: 0o644}, extended: map[string][]byte{s3_constants.ExtETagKey: {}}, hasChunks: true},
+		{name: "MD5 only", attr: Attr{Mode: 0o644, Md5: []byte("0123456789abcdef")}, hasChunks: true},
+		{name: "neither", attr: Attr{Mode: 0o644}, hasChunks: true},
+		{name: "directory", attr: Attr{Mode: os.ModeDir | 0o755}, extended: stored, hasChunks: true},
+		{name: "remote entry", attr: Attr{Mode: 0o644}, extended: stored, remote: &filer_pb.RemoteEntry{RemoteSize: 4096}, hasChunks: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := &Entry{FullPath: "/d/f", Attr: tc.attr, Extended: tc.extended, Remote: tc.remote,
+				Chunks: []*filer_pb.FileChunk{chunkAt(0, 4<<20, 0), chunkAt(4<<20, 1234, 1)}}
+			blob, err := entry.EncodeAttributesAndChunks()
+			if err != nil {
+				t.Fatal(err)
+			}
+			full, listed := &Entry{FullPath: entry.FullPath}, &Entry{FullPath: entry.FullPath}
+			if err := full.DecodeAttributesAndChunks(blob); err != nil {
+				t.Fatal(err)
+			}
+			if err := ListedEntryDecoder(filer_pb.WithChunksAsEtag(context.Background()))(listed, blob); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(listed.Chunks) > 0; got != tc.hasChunks {
+				t.Errorf("decoded with chunks: %v, want %v", got, tc.hasChunks)
+			}
+			want, got := full.ToProtoEntry(), listed.ToProtoEntry()
+			ChunksToETag(want)
+			ChunksToETag(got)
+			if !proto.Equal(got, want) {
+				t.Errorf("listed as %v, want %v", got, want)
+			}
+		})
 	}
 }
 

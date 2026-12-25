@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"encoding/xml"
+	"maps"
 	"net/http"
 	"sync"
 	"time"
@@ -42,6 +43,7 @@ type copyKeepAlive struct {
 	w       http.ResponseWriter
 	r       *http.Request
 	headers func(h http.Header) // headers known before the copy, sent on the slow path too
+	early   http.Header         // what the request asks for, sent only when the answer cannot wait for what is stored
 	started bool                // the 200 and the declaration went out; set by run, read after done
 	stop    chan struct{}
 	done    chan struct{}
@@ -50,12 +52,12 @@ type copyKeepAlive struct {
 
 // startCopyKeepAlive arms the keep-alive once a copy is authorized and
 // validated. Disabled, it never writes and the answer is exactly today's.
-func startCopyKeepAlive(w http.ResponseWriter, r *http.Request, enabled bool, headers func(h http.Header)) *copyKeepAlive {
+func startCopyKeepAlive(w http.ResponseWriter, r *http.Request, enabled bool, headers func(h http.Header), early http.Header) *copyKeepAlive {
 	// One request id for the header and a late <Error>; a private copy of the
 	// request, because the copy paths may still set headers on theirs.
 	r, _ = request_id.Ensure(r)
 	r = r.Clone(r.Context())
-	k := &copyKeepAlive{w: w, r: r, headers: headers, stop: make(chan struct{}), done: make(chan struct{})}
+	k := &copyKeepAlive{w: w, r: r, headers: headers, early: early, stop: make(chan struct{}), done: make(chan struct{})}
 	if !enabled {
 		close(k.done)
 		return k
@@ -78,6 +80,7 @@ func (k *copyKeepAlive) run() {
 	if k.headers != nil {
 		k.headers(k.w.Header())
 	}
+	maps.Copy(k.w.Header(), k.early)
 	s3err.StartStreamingResponse(k.w, k.r, http.StatusOK, s3err.MimeXML)
 	k.started = true
 	if !k.write([]byte(xml.Header)) {
@@ -107,6 +110,31 @@ func copySourceVersionHeader(versionId string) func(h http.Header) {
 			h.Set("x-amz-copy-source-version-id", versionId)
 		}
 	}
+}
+
+// requestedEncryptionHeaders are the response headers for the encryption that
+// the copy request, with the bucket default filled in, asks of the destination.
+// keptKey is the source's key when the copy keeps it, nil when it encrypts again.
+func requestedEncryptionHeaders(r *http.Request, keptKey *SSEKMSKey) http.Header {
+	encryption := http.Header{}
+	for _, name := range []string{
+		s3_constants.AmzServerSideEncryption,
+		s3_constants.AmzServerSideEncryptionCustomerAlgorithm,
+		s3_constants.AmzServerSideEncryptionCustomerKeyMD5,
+	} {
+		if value := r.Header.Get(name); value != "" {
+			encryption.Set(name, value)
+		}
+	}
+	// The key the copy asks KMS for. Encrypting again takes a data key of its own
+	// even when the request asks for a bucket key.
+	if IsSSEKMSRequest(r) {
+		encryption.Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, sseKMSKeyIDOrDefault(r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)))
+		if keptKey != nil && keptKey.BucketKeyEnabled {
+			encryption.Set(s3_constants.AmzServerSideEncryptionBucketKeyEnabled, "true")
+		}
+	}
+	return encryption
 }
 
 // partCopyAnswersSSEHeaders reports whether an UploadPartCopy answers SSE

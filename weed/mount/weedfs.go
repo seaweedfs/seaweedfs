@@ -268,6 +268,7 @@ type WFS struct {
 
 	dirRenameOnce  sync.Once
 	dirRenameLocks *util.LockTable[util.FullPath]
+	dirRenames     atomic.Int32 // renames holding names in dirRenameLocks
 
 	// openMtimeCache maps inode -> [mtime_ns, contentHash] from the last Open.
 	// Used to decide whether to set FOPEN_KEEP_CACHE on subsequent opens.
@@ -426,7 +427,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	if option.FilerTokenSource != nil {
 		wfs.chunkProofs = newChunkProofs(chunkProofLimit)
 	}
-	wfs.dirTimes = newDirTimes(wfs.saveDirTimes, dirTimesDelay)
+	wfs.dirTimes = newDirTimes(wfs.saveDirTimesHeld, dirTimesDelay)
 
 	// With writeback caching, this mount is the single writer. Increase kernel
 	// FUSE cache TTLs so the kernel doesn't re-issue Lookup/GetAttr for every
@@ -1916,7 +1917,7 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 // to. A later rename that brought another file there destroyed this one, which
 // it marks deleted, reporting false. Caller holds fh's lock.
 func (wfs *WFS) noteRenamedTo(fh *FileHandle, name util.FullPath, tsNs int64) bool {
-	if wfs.fhMap.SetRenamedTo(name, fh, tsNs) {
+	if wfs.fhMap.SetRenamedTo(name, fh, tsNs, nil) {
 		return true
 	}
 	fh.isDeleted = true

@@ -311,6 +311,62 @@ func TestEmbeddedIamDeleteUserTargeted(t *testing.T) {
 
 // TestEmbeddedIamTargetedSkipPersist: skipPersist must suppress the targeted
 // write exactly like it suppresses the full save.
+// busyStore has another server create a user each time the configuration is loaded.
+type busyStore struct {
+	*recordingStore
+	created []string
+}
+
+func (s *busyStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3ApiConfiguration, error) {
+	config, err := s.recordingStore.LoadConfiguration(ctx)
+	name := fmt.Sprintf("user%d", len(s.created))
+	s.created = append(s.created, name)
+	return config, errors.Join(err, s.CreateUser(ctx, &iam_pb.Identity{Name: name}))
+}
+
+// Changing a group or a user's tags writes that record alone, and leaves alone
+// what another server wrote since the configuration was loaded.
+func TestEmbeddedIamGroupAndTagChangesTargeted(t *testing.T) {
+	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{Name: "alice"}, {Name: "bob"}},
+	})
+	ctx := context.Background()
+	require.NoError(t, rec.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"bob"}, PolicyNames: []string{"old"}}))
+	require.NoError(t, rec.PutPolicy(ctx, "read", policy_engine.PolicyDocument{Version: "2012-10-17"}))
+	store := &busyStore{recordingStore: rec}
+	api.credentialManager.Store = store
+
+	for _, vals := range []url.Values{
+		{"Action": {"AddUserToGroup"}, "GroupName": {"devs"}, "UserName": {"alice"}},
+		{"Action": {"RemoveUserFromGroup"}, "GroupName": {"devs"}, "UserName": {"bob"}},
+		{"Action": {"AttachGroupPolicy"}, "GroupName": {"devs"}, "PolicyArn": {"arn:aws:iam::aws:policy/read"}},
+		{"Action": {"DetachGroupPolicy"}, "GroupName": {"devs"}, "PolicyArn": {"arn:aws:iam::aws:policy/old"}},
+		{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "Disabled": {"true"}},
+		{"Action": {"TagUser"}, "UserName": {"alice"}, "Tags.member.1.Key": {"team"}, "Tags.member.1.Value": {"a"}},
+		{"Action": {"TagUser"}, "UserName": {"alice"}, "Tags.member.1.Key": {"env"}, "Tags.member.1.Value": {"b"}},
+		{"Action": {"UntagUser"}, "UserName": {"alice"}, "TagKeys.member.1": {"env"}},
+	} {
+		executeAction(t, api, vals)
+	}
+
+	assert.Equal(t, 0, rec.saves, "no action may SaveConfiguration")
+	assert.Equal(t, 5, rec.updateGroups)
+	assert.Equal(t, 3, rec.updateUsers)
+	group, err := store.GetGroup(ctx, "devs")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice"}, group.Members)
+	assert.Equal(t, []string{"read"}, group.PolicyNames)
+	assert.True(t, group.Disabled)
+	alice, err := store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	require.Len(t, alice.Tags, 1)
+	assert.Equal(t, "team", alice.Tags[0].Key)
+	for _, name := range store.created {
+		_, err := store.GetUser(ctx, name)
+		assert.NoError(t, err, "%s, created by another server", name)
+	}
+}
+
 func TestEmbeddedIamTargetedSkipPersist(t *testing.T) {
 	api, rec := newTargetedWriteTestApi(t, &iam_pb.S3ApiConfiguration{
 		Identities: []*iam_pb.Identity{{Name: "alice"}},
@@ -369,6 +425,7 @@ func mustParseIamTargetedTestPolicy(t *testing.T) (doc policy_engine.PolicyDocum
 type groupStore struct {
 	*memory.MemoryStore
 	refusePolicy, refuseDelete, refusePolicyDelete bool
+	cancelOnPolicy                                 context.CancelFunc
 	told                                           []string
 }
 
@@ -388,6 +445,9 @@ func (s *groupStore) UpdateGroup(ctx context.Context, group *iam_pb.Group) error
 }
 
 func (s *groupStore) DeleteGroup(ctx context.Context, groupName string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.refuseDelete {
 		return errors.New("delete refused")
 	}
@@ -396,6 +456,12 @@ func (s *groupStore) DeleteGroup(ctx context.Context, groupName string) error {
 }
 
 func (s *groupStore) PutGroupInlinePolicy(ctx context.Context, groupName, policyName string, doc policy_engine.PolicyDocument) error {
+	if s.cancelOnPolicy != nil {
+		s.cancelOnPolicy()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.refusePolicy {
 		return errors.New("write refused")
 	}
@@ -467,6 +533,15 @@ func TestEmbeddedIamGroupRenameFailureKeepsOldGroup(t *testing.T) {
 	_, iamErr = api.ExecuteAction(context.Background(), rename, false, "")
 	require.NotNil(t, iamErr)
 	assert.Equal(t, map[string][]string{"devs": {"guard"}, "eng": {"guard"}}, store.groups(t))
+
+	// A request that is gone still has its new group removed.
+	api, store = newGroupWithInlinePolicy(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store.cancelOnPolicy = cancel
+	_, iamErr = api.ExecuteAction(ctx, rename, false, "")
+	require.NotNil(t, iamErr)
+	assert.Equal(t, map[string][]string{"devs": {"guard"}}, store.groups(t))
 }
 
 func TestEmbeddedIamGroupNameIsReusedWithoutItsOldPolicies(t *testing.T) {

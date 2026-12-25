@@ -62,6 +62,7 @@ func (store *AbstractSqlStore) ListRecursivePrefixedEntries(ctx context.Context,
 	// The callback may query the store (a hard link's record), so the entries
 	// are handed over after the rows close.
 	var entries []*filer.Entry
+	decode := filer.ListedEntryDecoder(ctx)
 	for rows.Next() {
 		var dir, name string
 		var data []byte
@@ -72,7 +73,7 @@ func (store *AbstractSqlStore) ListRecursivePrefixedEntries(ctx context.Context,
 			dir = base + strings.TrimSuffix(dir, "/")
 		}
 		entry := &filer.Entry{FullPath: util.NewFullPath(dir, name)}
-		if err = entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); err != nil {
+		if err = decode(entry, util.MaybeDecompressData(data)); err != nil {
 			return lastPath, fmt.Errorf("decode %s : %v", entry.FullPath, err)
 		}
 		entries = append(entries, entry)

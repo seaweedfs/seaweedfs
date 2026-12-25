@@ -128,7 +128,7 @@ func (h basicAuthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // putOutcomeKey carries the putOutcome the WebDavFileSystem calls of a PUT,
-// or of a COPY, fill
+// a COPY or a DELETE fill
 type putOutcomeKey struct{}
 
 // putOutcome records whether the PUT replaced an existing entry (decided by
@@ -149,8 +149,18 @@ type putOutcome struct {
 	// copying marks a COPY, whose files are written like a PUT: each is
 	// stored only at Close, and a failed read of the source is its bodyErr
 	copying bool
-	// noOverwrite is a COPY's "Overwrite: F", which binds the create at Close
+	// noOverwrite is a COPY's "Overwrite: F", which binds the create at Close,
+	// or a PUT's "If-None-Match: *", which binds the create at open
 	noOverwrite bool
+	// ifMatch and ifNoneMatch are the PUT's or DELETE's If-Match and
+	// If-None-Match, checked again against the file it replaces or deletes;
+	// checked is the file a PUT replaces, which the replace at Close requires
+	// to be unchanged
+	ifMatch, ifNoneMatch string
+	checked              *filer_pb.Entry
+	// refused is a precondition that failed at the write: the name was taken,
+	// or the file changed since it was checked
+	refused bool
 	// sourceIsDir is what the COPY last found its source to be
 	sourceIsDir bool
 }
@@ -165,6 +175,21 @@ func (b putBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if err != nil && err != io.EOF {
 		b.outcome.bodyErr = err
+	}
+	return n, err
+}
+
+// sizedBody cuts short a body that does not end at the length it declared
+type sizedBody struct {
+	io.ReadCloser
+	left int64
+}
+
+func (b *sizedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.left -= int64(n)
+	if b.left < 0 || err == io.EOF && b.left > 0 {
+		return n, io.ErrUnexpectedEOF
 	}
 	return n, err
 }
@@ -197,9 +222,15 @@ type putOutcomeWriter struct {
 	http.ResponseWriter
 	outcome   *putOutcome
 	noContent bool
+	deleting  bool
 }
 
 func (w *putOutcomeWriter) WriteHeader(code int) {
+	// webdav.Handler answers a failed open with 404, and a failed Close with
+	// 405; a DELETE answers 404 for a file removed after its If-Match held
+	if w.outcome.refused || w.deleting && code == http.StatusNotFound && w.outcome.ifMatch != "" {
+		code, w.noContent = http.StatusPreconditionFailed, true
+	}
 	// the X-OC-Mtime was applied when the entry was created or its content
 	// committed
 	if code == http.StatusCreated && w.outcome.mtime > 0 {
@@ -438,15 +469,101 @@ func (f servedFile) Seek(offset int64, whence int) (int64, error) {
 	return f.WebDavFile.Seek(offset, whence)
 }
 
+// preconditionFailed answers a PUT or DELETE whose If-Match or If-None-Match
+// does not hold (RFC 9110 13.1); webdav.Handler ignores both.
+func (h copyMoveGuardHandler) preconditionFailed(w http.ResponseWriter, r *http.Request) bool {
+	match := strings.Join(r.Header.Values("If-Match"), ",")
+	noneMatch := strings.Join(r.Header.Values("If-None-Match"), ",")
+	if match == "" && noneMatch == "" {
+		return false
+	}
+	fi, err := h.fs.Stat(r.Context(), r.URL.Path)
+	if err != nil && !os.IsNotExist(err) {
+		glog.V(1).Infof("webdav %s %s: %v", r.Method, r.URL.Path, err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return true
+	}
+	etag := ""
+	if info, ok := fi.(*FileInfo); ok && !info.IsDir() {
+		etag = info.etag
+	}
+	if !preconditionsHold(match, noneMatch, err == nil, etag) {
+		w.WriteHeader(http.StatusPreconditionFailed)
+		return true
+	}
+	// another client may write the file after this look
+	if outcome, ok := r.Context().Value(putOutcomeKey{}).(*putOutcome); ok {
+		outcome.ifMatch, outcome.ifNoneMatch = match, noneMatch
+		outcome.noOverwrite = etagListHasWildcard(noneMatch)
+	}
+	return false
+}
+
+func preconditionsHold(match, noneMatch string, exists bool, etag string) bool {
+	return (match == "" || exists && etagListMatches(match, etag, false)) &&
+		(noneMatch == "" || !exists || !etagListMatches(noneMatch, etag, true))
+}
+
+// a folder has no entity tag, so only "*" matches it
+func etagListMatches(list, etag string, weak bool) bool {
+	return etagListHasWildcard(list) || etag != "" && util.ETagListMatches(list, etag, weak)
+}
+
+// a "*" in a list joined from several header lines counts as a lone one
+func etagListHasWildcard(list string) bool {
+	for _, tag := range util.SplitETagList(list) {
+		if strings.TrimSpace(tag) == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+// holdFor checks the request's If-Match and If-None-Match against entry, nil
+// for a missing one
+func (o *putOutcome) holdFor(entry *filer_pb.Entry) bool {
+	if !o.conditional() {
+		return true
+	}
+	etag := ""
+	if entry != nil && !entry.IsDirectory {
+		etag = contentETag(entry)
+	}
+	return preconditionsHold(o.ifMatch, o.ifNoneMatch, entry != nil, etag)
+}
+
+func (o *putOutcome) conditional() bool {
+	return o != nil && (o.ifMatch != "" || o.ifNoneMatch != "")
+}
+
 func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a PUT that replaces a file answers 204 (RFC 9110 9.3.4); webdav.Handler
 	// always answers 201, so OpenFile reports a replace on the request
-	// context and the writer rewrites the status it sends
-	if r.Method == "PUT" {
-		outcome := &putOutcome{mtime: parseOCMtime(r.Header.Get("X-OC-Mtime"))}
-		w = &putOutcomeWriter{ResponseWriter: w, outcome: outcome}
+	// context and the writer rewrites the status it sends; a DELETE reports a
+	// precondition that failed at the delete the same way
+	if r.Method == "PUT" || r.Method == "DELETE" {
+		outcome := &putOutcome{}
+		if r.Method == "PUT" {
+			// partial PUT is not implemented, and storing the part as the file
+			// would lose the rest (RFC 9110 14.5). A range that is the whole
+			// file, as curl -C - sends, is an ordinary PUT
+			if cr := r.Header.Get("Content-Range"); cr != "" {
+				size := r.ContentLength
+				if size < 0 { // a chunked body has no length to compare with
+					_, total, _ := strings.Cut(cr, "/")
+					size, _ = strconv.ParseInt(total, 10, 64)
+					r.Body = &sizedBody{ReadCloser: r.Body, left: size}
+				}
+				if cr != fmt.Sprintf("bytes 0-%d/%d", size-1, size) {
+					http.Error(w, "partial PUT is not supported", http.StatusBadRequest)
+					return
+				}
+			}
+			outcome.mtime = parseOCMtime(r.Header.Get("X-OC-Mtime"))
+			r.Body = putBody{ReadCloser: r.Body, outcome: outcome}
+		}
+		w = &putOutcomeWriter{ResponseWriter: w, outcome: outcome, deleting: r.Method == "DELETE"}
 		r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, outcome))
-		r.Body = putBody{ReadCloser: r.Body, outcome: outcome}
 	}
 	// RFC 4918 10.6: a missing Overwrite header means T, but webdav.Handler
 	// only overwrites on MOVE when it is set (golang/go#66059)
@@ -478,6 +595,9 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		case "":
 			r.Header.Set("Depth", "1")
 		}
+	}
+	if (r.Method == "PUT" || r.Method == "DELETE") && h.preconditionFailed(w, r) {
+		return
 	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodPost:
@@ -818,6 +938,11 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 				return nil, err
 			}
 		}
+		outcome, _ := ctx.Value(putOutcomeKey{}).(*putOutcome)
+		if !outcome.holdFor(old) {
+			outcome.refused = true
+			return nil, os.ErrExist
+		}
 		entry := &filer_pb.Entry{
 			Name:        name,
 			IsDirectory: perm&os.ModeDir > 0,
@@ -833,8 +958,14 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		// a file is replaced only when Close stores its successor, so an
 		// upload cut short leaves it as it was; a copy also creates a new
 		// file only then, so a failed one leaves nothing behind
-		outcome, _ := ctx.Value(putOutcomeKey{}).(*putOutcome)
+		exclusivePut := outcome != nil && outcome.noOverwrite && !outcome.copying
+		if exclusivePut {
+			flag |= os.O_EXCL
+		}
 		if old != nil && !old.IsDirectory && flag&(os.O_TRUNC|os.O_EXCL) == os.O_TRUNC || old == nil && outcome != nil && outcome.copying {
+			if outcome.conditional() {
+				outcome.checked = old
+			}
 			return &WebDavFile{
 				fs:        fs,
 				name:      fullFilePath,
@@ -864,6 +995,9 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			// a taken name — an exclusive create, or a file landing on a
 			// directory — is the os.ErrExist x/net/webdav answers 405 for
 			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) || errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+				if exclusivePut {
+					outcome.refused = true
+				}
 				return nil, os.ErrExist
 			}
 			return nil, fmt.Errorf("create %s: %w", fullFilePath, err)
@@ -921,10 +1055,9 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 }
 
 // deletePlaceholder removes the empty entry a failed PUT created, only if
-// the path still holds that exact entry. Checking the entry and deleting it
-// in one ObjectTransaction keeps a file another writer stored meanwhile; an
-// entry without a commit stamp cannot be distinguished from a later recreate,
-// so it is left alone.
+// the path still holds that exact entry, so a file another writer stored
+// meanwhile is kept; an entry without a commit stamp cannot be distinguished
+// from a later recreate, so it is left alone.
 func (fs *WebDavFileSystem) deletePlaceholder(ctx context.Context, fullPath util.FullPath, placeholder *filer_pb.Entry) error {
 	if placeholder == nil || placeholder.GetCommitTsNs() == 0 {
 		return nil
@@ -934,21 +1067,34 @@ func (fs *WebDavFileSystem) deletePlaceholder(ctx context.Context, fullPath util
 	if err := fs.checkEntryProtected(deleteCtx, string(fullPath), placeholder); err != nil {
 		return err
 	}
+	err := fs.deleteUnchanged(deleteCtx, fullPath, placeholder)
+	if errors.Is(err, filer_pb.ErrPreconditionFailed) {
+		glog.V(2).Infof("bufWriter.Flush keeping %s: placeholder changed before cleanup", fullPath)
+		return nil
+	}
+	return err
+}
+
+// deleteUnchanged deletes the file at fullPath while the path still holds
+// expected, checked and deleted in one ObjectTransaction; it returns
+// filer_pb.ErrPreconditionFailed when the path holds anything else.
+func (fs *WebDavFileSystem) deleteUnchanged(ctx context.Context, fullPath util.FullPath, expected *filer_pb.Entry) error {
 	dir, name := fullPath.DirAndName()
 	var resp *filer_pb.ObjectTransactionResponse
 	err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var callErr error
-		resp, callErr = client.ObjectTransaction(deleteCtx, &filer_pb.ObjectTransactionRequest{
+		resp, callErr = client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
 			LockKey:  string(fullPath),
 			RouteKey: s3_constants.ObjectWriteRouteKeyPrefix + string(fullPath),
 			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 				Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
-				ExpectedEntry: placeholder,
+				ExpectedEntry: expected,
 			}}},
 			Mutations: []*filer_pb.ObjectMutation{{
-				Type:      filer_pb.ObjectMutation_DELETE,
-				Directory: dir,
-				Name:      name,
+				Type:         filer_pb.ObjectMutation_DELETE,
+				Directory:    dir,
+				Name:         name,
+				IsDeleteData: true,
 			}},
 			Signatures: []int32{fs.signature},
 		})
@@ -958,8 +1104,7 @@ func (fs *WebDavFileSystem) deletePlaceholder(ctx context.Context, fullPath util
 		return err
 	}
 	if resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED {
-		glog.V(2).Infof("bufWriter.Flush keeping %s: placeholder changed before cleanup", fullPath)
-		return nil
+		return filer_pb.ErrPreconditionFailed
 	}
 	if resp.GetError() != "" {
 		return errors.New(resp.GetError())
@@ -978,11 +1123,16 @@ func (fs *WebDavFileSystem) removeAll(ctx context.Context, fullFilePath string, 
 		return os.ErrInvalid
 	}
 	entry, err := fs.getEntry(ctx, string(fullpath))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	outcome, _ := ctx.Value(putOutcomeKey{}).(*putOutcome)
+	if !outcome.holdFor(entry) {
+		outcome.refused = true
+		return os.ErrPermission
+	}
+	if entry == nil {
+		return nil
 	}
 	if err := fs.checkEntryProtected(ctx, string(fullpath), entry); err != nil {
 		return err
@@ -991,6 +1141,14 @@ func (fs *WebDavFileSystem) removeAll(ctx context.Context, fullFilePath string, 
 		if err := fs.checkSubtreeProtected(ctx, string(fullpath)); err != nil {
 			return err
 		}
+	}
+	if outcome.conditional() && !entry.IsDirectory {
+		// a DELETE with If-Match or If-None-Match deletes only the file it checked
+		err := fs.deleteUnchanged(ctx, fullpath, entry)
+		if errors.Is(err, filer_pb.ErrPreconditionFailed) {
+			outcome.refused = true
+		}
+		return err
 	}
 	dir, name := fullpath.DirAndName()
 
@@ -1253,6 +1411,15 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 		f.bufWriter.CloseFunc = func() error {
 			f.committing = true
 
+			outcome, _ := f.requestContext().Value(putOutcomeKey{}).(*putOutcome)
+			if f.created && f.placeholder == nil && f.keptOver == nil && outcome.conditional() {
+				// the create at open came back without the entry it stored,
+				// so a file stored over it since cannot be told apart from it
+				outcome.refused = true
+				f.fs.deleteChunks(f.saved)
+				return fmt.Errorf("update %s: %w", f.name, filer_pb.ErrPreconditionFailed)
+			}
+
 			var manifests []*filer_pb.FileChunk
 			saveManifest := func(reader io.Reader, name string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
 				chunk, err := f.saveDataAsChunk(reader, name, offset, tsNs, size)
@@ -1274,7 +1441,7 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 			byCreate := f.replacing || f.createdEntry && f.keptOver == nil
 			// checked after the manifest uploads, so a lock taken during
 			// them still refuses the commit
-			err := f.fs.checkWritable(ctx, f.name)
+			stored, err := f.fs.checkWritable(ctx, f.name)
 			if err == nil && byCreate {
 				// the create below would bring back a folder deleted meanwhile
 				err = f.fs.checkParentDir(ctx, dir)
@@ -1282,6 +1449,16 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 			if err != nil {
 				f.fs.deleteChunks(append(f.saved, manifests...))
 				return err
+			}
+			// like open(2) on an existing file, a PUT keeps the mode and
+			// owner of the file it replaces, as they are now; a zero mode is
+			// an entry written without one. A COPY stores the file a copy to
+			// a new path would, as if webdav.Handler had deleted the old one
+			if attr := stored.GetAttributes(); f.replacing && attr != nil && (outcome == nil || !outcome.copying) {
+				if mode := os.FileMode(attr.FileMode).Perm(); mode != 0 {
+					f.entry.Attributes.FileMode = uint32(mode)
+				}
+				f.entry.Attributes.Uid, f.entry.Attributes.Gid = attr.Uid, attr.Gid
 			}
 
 			flushErr := f.fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -1299,7 +1476,6 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 					}
 					// as the create at open would have: the filer decides
 					// under its path lock whether this replaced a file
-					outcome, _ := f.requestContext().Value(putOutcomeKey{}).(*putOutcome)
 					request := &filer_pb.CreateEntryRequest{
 						Directory:  dir,
 						Entry:      f.entry,
@@ -1309,11 +1485,29 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 						request.OExcl = outcome.noOverwrite
 						request.Condition = notLockedCondition()
 					}
+					// a conditional PUT stores only over the file it checked,
+					// or over the placeholder it created
+					var expected *filer_pb.Entry
+					if f.replacing && outcome != nil {
+						expected = outcome.checked
+					} else if f.createdEntry && outcome.conditional() {
+						expected = f.placeholder
+					}
+					checked := expected != nil
+					if checked {
+						request.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+							Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+							ExpectedEntry: expected,
+						}}}
+					}
 					resp, err := filer_pb.CreateEntryWithResponse(ctx, client, request)
 					if err != nil {
 						if filer_pb.IsFilerVerdict(err) {
 							// refused before anything was stored
 							f.fs.deleteChunks(append(f.saved, manifests...))
+						}
+						if checked && errors.Is(err, filer_pb.ErrPreconditionFailed) {
+							outcome.refused = true
 						}
 						return fmt.Errorf("create %s: %w", f.name, err)
 					}

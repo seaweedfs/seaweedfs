@@ -2,6 +2,10 @@ package s3api
 
 import (
 	"context"
+	"fmt"
+	"path"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -165,7 +169,11 @@ func TestListObjectVersionsNullObjectSiblingReadError(t *testing.T) {
 					list: func(dir, prefix, start string, inclusive bool, limit uint32) ([]*filer_pb.Entry, bool, error) {
 						switch dir {
 						case "/buckets/b":
-							return []*filer_pb.Entry{tc.file, sibling}, true, nil
+							// the sibling is on the next page, so it is looked up
+							if start == "" {
+								return []*filer_pb.Entry{tc.file}, false, nil
+							}
+							return []*filer_pb.Entry{sibling}, true, nil
 						case "/buckets/b/a.versions":
 							if !tc.lookupErr && !failedSiblingList {
 								failedSiblingList = true
@@ -195,6 +203,115 @@ func TestListObjectVersionsNullObjectSiblingReadError(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The listed page tells whether an object has a .versions sibling, unless the
+// sibling can be on another page. Elasticsearch does not list by name.
+func TestListObjectVersionsFindsSiblingsInThePage(t *testing.T) {
+	var byName []*filer_pb.Entry
+	want := map[string]bool{}
+	for i := range 40 {
+		key := fmt.Sprintf("key%02d", i)
+		byName = append(byName, &filer_pb.Entry{Name: key, Attributes: &filer_pb.FuseAttributes{Mtime: 1}})
+		versioned := i%7 == 5
+		want[key+":null"] = !versioned
+		if versioned {
+			byName = append(byName, versionedDir(key, key+"v"))
+			want[key+":"+key+"v"] = true
+		}
+	}
+	otherOrder := slices.Clone(byName)
+	slices.SortStableFunc(otherOrder, func(a, b *filer_pb.Entry) int { return len(a.Name) - len(b.Name) })
+	slices.Reverse(otherOrder[:40])
+
+	for _, tc := range []struct {
+		name     string
+		entries  []*filer_pb.Entry
+		pageSize int
+		lookups  int // -1: any number
+	}{
+		{"by name, one page", byName, 100, 0},
+		{"by name, several pages", byName, 22, 3}, // key19 and key38 end a page, key39 is alone on the last
+		{"by name, short pages", byName, 3, -1},
+		{"other order, one page", otherOrder, 100, 0},
+		{"other order, several pages", otherOrder, 22, -1},
+		{"other order, short pages", otherOrder, 3, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			latest, lookups := collectListedVersions(t, tc.entries, tc.pageSize)
+			assert.Equal(t, want, latest)
+			if tc.lookups >= 0 {
+				assert.Equal(t, tc.lookups, lookups, "lookups")
+			}
+		})
+	}
+}
+
+// ArangoDB lists in ICU order, which can put a name between an object and its
+// .versions sibling although the page looks sorted by bytes.
+func TestListObjectVersionsSiblingPastAnICUSortedPage(t *testing.T) {
+	for _, tc := range []struct{ object, between string }{
+		{"report", "report_final"},
+		{"A", "a_"},
+		{"e", "é"},
+	} {
+		t.Run(tc.between, func(t *testing.T) {
+			var keys []string
+			for i := range 20 {
+				keys = append(keys, fmt.Sprintf("%03d", i))
+			}
+			var entries []*filer_pb.Entry
+			want := map[string]bool{}
+			for _, key := range append(keys, tc.object, tc.between) {
+				entries = append(entries, &filer_pb.Entry{Name: key, Attributes: &filer_pb.FuseAttributes{Mtime: 1}})
+				want[key+":null"] = key != tc.object
+			}
+			entries = append(entries, versionedDir(tc.object, tc.object+"v"))
+			want[tc.object+":"+tc.object+"v"] = true
+
+			latest, lookups := collectListedVersions(t, entries, 22)
+			assert.Equal(t, want, latest)
+			assert.Equal(t, 2, lookups, "lookups")
+		})
+	}
+}
+
+// collectListedVersions lists a folder that holds entries, in that order, a
+// page of pageSize at a time, and returns the IsLatest of each key:version.
+func collectListedVersions(t *testing.T, entries []*filer_pb.Entry, pageSize int) (latest map[string]bool, lookups int) {
+	t.Helper()
+	var versions []interface{}
+	vc := &versionCollector{
+		s3a: &S3ApiServer{option: &S3ApiServerOption{BucketsPath: "/buckets"}},
+		list: func(dir, prefix, start string, inclusive bool, limit uint32) ([]*filer_pb.Entry, bool, error) {
+			if key, ok := strings.CutSuffix(dir, s3_constants.VersionsFolder); ok {
+				return []*filer_pb.Entry{versionFile(path.Base(key)+"v", false)}, true, nil
+			}
+			rest := entries[slices.IndexFunc(entries, func(e *filer_pb.Entry) bool { return e.Name == start })+1:]
+			return rest[:min(len(rest), pageSize)], len(rest) <= pageSize, nil
+		},
+		getEntry: func(dir, name string) (*filer_pb.Entry, error) {
+			lookups++
+			for _, e := range entries {
+				if e.Name == name {
+					return e, nil
+				}
+			}
+			return nil, filer_pb.ErrNotFound
+		},
+		bucket:           "b",
+		processedObjects: map[string]bool{},
+		seenVersionIds:   map[string]bool{},
+		allVersions:      &versions,
+	}
+	require.NoError(t, vc.collectVersions("/buckets/b", ""))
+
+	latest = map[string]bool{}
+	for _, v := range versions {
+		v := v.(*VersionEntry)
+		latest[v.Key+":"+v.VersionId] = v.IsLatest
+	}
+	return latest, lookups
 }
 
 func itemId(item versionListItem) string {

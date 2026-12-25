@@ -17,7 +17,11 @@ func (fs *FilerServer) ListEntriesRecursive(req *filer_pb.ListEntriesRecursiveRe
 	if limit == 0 {
 		limit = int64(fs.option.DirListingLimit)
 	}
-	_, err := fs.filer.StreamListRecursiveEntries(stream.Context(), util.FullPath(req.Directory), util.FullPath(req.StartFrom), req.Prefix, limit, func(entry *filer.Entry) (bool, error) {
+	ctx := stream.Context()
+	if req.ChunksAsEtag {
+		ctx = filer_pb.WithChunksAsEtag(ctx)
+	}
+	_, err := fs.filer.StreamListRecursiveEntries(ctx, util.FullPath(req.Directory), util.FullPath(req.StartFrom), req.Prefix, limit, func(entry *filer.Entry) (bool, error) {
 		dir, _ := entry.FullPath.DirAndName()
 		pbEntry := entry.ToProtoEntry()
 		if req.ChunksAsEtag {

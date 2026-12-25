@@ -198,7 +198,7 @@ func IsObjectLockEnabled(entry *filer_pb.Entry) bool {
 // Returns an error if the bucket has locked objects or if the check fails.
 func CheckBucketForLockedObjects(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketsPath, bucketName string) error {
 	// Look up the bucket entry
-	lookupResp, err := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{
+	lookupResp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
 		Directory: bucketsPath,
 		Name:      bucketName,
 	})

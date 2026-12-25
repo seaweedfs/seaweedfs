@@ -110,6 +110,7 @@ func readPathListBatch(ctx context.Context, db TxOrDB, sqlText string, args []in
 	defer rows.Close()
 
 	skipping, skipped := "", 0
+	decode := filer.ListedEntryDecoder(ctx)
 	for rows.Next() {
 		var rowDir, name string
 		var data []byte
@@ -131,7 +132,7 @@ func readPathListBatch(ctx context.Context, db TxOrDB, sqlText string, args []in
 		}
 		resume = pathListResume{after: childPrefix + name}
 		entry := &filer.Entry{FullPath: util.NewFullPath(string(dirPath), name)}
-		if err = entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); err != nil {
+		if err = decode(entry, util.MaybeDecompressData(data)); err != nil {
 			return nil, read, resume, fmt.Errorf("scan decode %s : %v", entry.FullPath, err)
 		}
 		entries = append(entries, entry)
