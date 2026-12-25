@@ -45,7 +45,7 @@ type Target struct {
 	// AllowedBuckets are bucket name globs; a target with none is usable by no bucket.
 	AllowedBuckets []string `json:"allowed_buckets,omitempty"`
 
-	// webhook
+	// webhook; for aws_sqs, a service other than AWS that speaks the SQS API
 	Endpoint    string `json:"endpoint,omitempty"`
 	BearerToken string `json:"bearer_token,omitempty"`
 
@@ -107,10 +107,7 @@ func (t *Target) validate() error {
 		if t.Endpoint == "" {
 			return missing("endpoint")
 		}
-		u, err := url.Parse(t.Endpoint)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("target %s: endpoint must be an http or https URL", t.Name)
-		}
+		return t.validateEndpoint()
 	case TargetTypeKafka:
 		if len(t.Hosts) == 0 {
 			return missing("hosts")
@@ -128,6 +125,12 @@ func (t *Target) validate() error {
 		if t.SqsQueueName == "" {
 			return missing("sqs_queue_name")
 		}
+		if (t.AwsAccessKeyID == "") != (t.AwsSecretAccessKey == "") {
+			return fmt.Errorf("target %s: aws_access_key_id and aws_secret_access_key are set together", t.Name)
+		}
+		if t.Endpoint != "" {
+			return t.validateEndpoint()
+		}
 	case TargetTypeGooglePubSub:
 		if t.ProjectID == "" {
 			return missing("project_id")
@@ -141,6 +144,14 @@ func (t *Target) validate() error {
 		}
 	default:
 		return fmt.Errorf("target %s: unknown type %q", t.Name, t.Type)
+	}
+	return nil
+}
+
+func (t *Target) validateEndpoint() error {
+	u, err := url.Parse(t.Endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("target %s: endpoint must be an http or https URL", t.Name)
 	}
 	return nil
 }

@@ -42,20 +42,38 @@ func newWebhook(t *Target) *webhook {
 		endpoint: t.Endpoint,
 		token:    t.BearerToken,
 		render:   Render,
-		client: &http.Client{
-			Timeout: webhookTimeout,
-			Transport: &http.Transport{
-				// no proxy, so the dialer checks the address actually connected to
-				Proxy:               nil,
-				DialContext:         netguard.DialContext(redactedEndpoint(t.Endpoint), netguard.Local),
-				ForceAttemptHTTP2:   true,
-				MaxIdleConnsPerHost: 4,
-				IdleConnTimeout:     90 * time.Second,
-				TLSHandshakeTimeout: 10 * time.Second,
-			},
-			CheckRedirect: sameHostRedirect,
-		},
+		client:   endpointClient(t.Endpoint, webhookTimeout),
 	}
+}
+
+// endpointClient is the HTTP client for an endpoint the operator configured.
+func endpointClient(endpoint string, timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			// no proxy, so the dialer checks the address actually connected to
+			Proxy:               nil,
+			DialContext:         netguard.DialContext(redactedEndpoint(endpoint), netguard.Local),
+			ForceAttemptHTTP2:   true,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     90 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second,
+		},
+		CheckRedirect: sameHostRedirect,
+	}
+}
+
+// checkEndpointHost refuses an endpoint named after an instance metadata
+// service, whatever the name resolves to.
+func checkEndpointHost(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return errors.New("unparsable endpoint")
+	}
+	if netguard.IsMetadataHost(u.Hostname()) {
+		return fmt.Errorf("endpoint %s targets the instance metadata service", u.Hostname())
+	}
+	return nil
 }
 
 // sameHostRedirect follows a redirect only to the endpoint's own host and
@@ -87,10 +105,8 @@ func redactedEndpoint(endpoint string) string {
 }
 
 func (w *webhook) Send(ctx context.Context, records []*schema_pb.RecordValue) error {
-	if u, err := url.Parse(w.endpoint); err != nil {
-		return errors.New("unparsable endpoint")
-	} else if netguard.IsMetadataHost(u.Hostname()) {
-		return fmt.Errorf("endpoint %s targets the instance metadata service", u.Hostname())
+	if err := checkEndpointHost(w.endpoint); err != nil {
+		return err
 	}
 	// render everything before posting anything, so dropping an unrenderable
 	// record and sending the rest again does not repeat a body
@@ -146,6 +162,24 @@ func (e *unrenderableError) Error() string {
 }
 
 func (e *unrenderableError) Unwrap() error { return e.err }
+
+// renderEach renders each record as its own body, or names the ones it cannot
+// render in an *unrenderableError.
+func renderEach(render func(records ...*schema_pb.RecordValue) ([]byte, error), records []*schema_pb.RecordValue) ([][]byte, error) {
+	bodies := make([][]byte, len(records))
+	unrenderable := &unrenderableError{}
+	for i, r := range records {
+		var err error
+		if bodies[i], err = render(r); err != nil {
+			unrenderable.indexes = append(unrenderable.indexes, i)
+			unrenderable.err = err
+		}
+	}
+	if len(unrenderable.indexes) > 0 {
+		return nil, unrenderable
+	}
+	return bodies, nil
+}
 
 func (w *webhook) post(ctx context.Context, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.endpoint, bytes.NewReader(body))
