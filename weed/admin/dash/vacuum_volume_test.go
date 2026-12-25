@@ -57,7 +57,9 @@ func TestVacuumVolumeNeedsAKnownReplica(t *testing.T) {
 		{8, "node-a"},
 		{7, "node-b"},
 	} {
-		assert.ErrorContains(t, admin.VacuumVolume(tc.volumeID, tc.server), "not found on server", "volume %d on %s", tc.volumeID, tc.server)
+		err := admin.VacuumVolume(tc.volumeID, tc.server)
+		assert.ErrorIs(t, err, ErrVolumeNotFound, "volume %d on %s", tc.volumeID, tc.server)
+		assert.NotContains(t, err.Error(), tc.server)
 	}
 	assert.Empty(t, master.vacuums, "the master must not be asked to vacuum")
 

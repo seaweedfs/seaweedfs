@@ -453,7 +453,7 @@ func volumeReplicaAddress(topology *master_pb.TopologyInfo, volumeID uint32, ser
 			}
 		}
 	}
-	return "", fmt.Errorf("volume %d %w on server %s", volumeID, ErrVolumeNotFound, server)
+	return "", fmt.Errorf("volume %d not found on server %s", volumeID, server)
 }
 
 // VacuumVolume performs a vacuum operation on a specific volume
@@ -464,7 +464,7 @@ func (s *AdminServer) VacuumVolume(volumeID int, server string) error {
 	}
 	// The master succeeds for an id it does not have, and reads id 0 as every volume.
 	if volumeID == 0 {
-		return fmt.Errorf("volume 0 %w on server %s", ErrVolumeNotFound, server)
+		return fmt.Errorf("volume 0 %w on the selected server", ErrVolumeNotFound)
 	}
 	var topology *master_pb.TopologyInfo
 	if err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
@@ -476,7 +476,7 @@ func (s *AdminServer) VacuumVolume(volumeID int, server string) error {
 	}
 	// Outside the call, which is repeated on errors that look transient.
 	if _, err := volumeReplicaAddress(topology, uint32(volumeID), server); err != nil {
-		return err
+		return fmt.Errorf("volume %d %w on the selected server", volumeID, ErrVolumeNotFound)
 	}
 	return s.WithMasterClient(func(client master_pb.SeaweedClient) error {
 		_, err := client.VacuumVolume(context.Background(), &master_pb.VacuumVolumeRequest{
