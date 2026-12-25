@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -89,4 +90,13 @@ func TestInMemoryStoreSharesOneDatabase(t *testing.T) {
 	if string(value) != "value" {
 		t.Errorf("KvGet = %q, want value", value)
 	}
+}
+
+func TestForeignTable(t *testing.T) {
+	store := &SqliteStore{}
+	if err := store.initialize(filepath.Join(t.TempDir(), "filer.db"), createTableSql, upsertQuerySql); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestForeignTable(t, store, store.DB)
 }

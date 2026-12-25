@@ -3,6 +3,7 @@ package abstract_sql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -92,7 +93,10 @@ func (store *AbstractSqlStore) OnBucketCreation(bucket string) {
 	store.dbsLock.Lock()
 	defer store.dbsLock.Unlock()
 
-	store.CreateTable(context.Background(), bucket)
+	if err := store.CreateTable(context.Background(), bucket); err != nil {
+		glog.Errorf("create the table of bucket %s: %v", bucket, err)
+		return
+	}
 
 	if store.dbs == nil {
 		return
@@ -334,6 +338,14 @@ func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.Full
 
 func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
 
+	// Refuse a bucket that could not hold an object. A transaction may hold
+	// the only connection; there the first object finds out.
+	if dir, name := entry.FullPath.DirAndName(); dir == bucketsRoot && entry.IsDirectory() && isValidBucket(name) && ctx.Value("tx") == nil {
+		if err := store.checkTable(ctx, name); err != nil {
+			return fmt.Errorf("insert %s: %w", entry.FullPath, err)
+		}
+	}
+
 	// define the work to be done
 	var doInsert func() error
 	doInsert = func() error {
@@ -487,6 +499,9 @@ func (store *AbstractSqlStore) DeleteFolderChildren(ctx context.Context, fullpat
 	var doDeleteFolderChildren func() error
 	doDeleteFolderChildren = func() error {
 		db, bucket, shortPath, err := store.getTxOrDB(ctx, fullpath, true)
+		if errors.Is(err, errForeignTable) {
+			return nil // it never held anything of the bucket
+		}
 		if err != nil {
 			return fmt.Errorf("findDB %s : %w", fullpath, err)
 		}
@@ -651,14 +666,51 @@ func (store *AbstractSqlStore) CreateTable(ctx context.Context, bucket string) e
 	if sql == "" {
 		return nil
 	}
-	_, err := store.DB.ExecContext(ctx, sql)
-	return err
+	if _, err := store.DB.ExecContext(ctx, sql); err != nil {
+		return err
+	}
+	return store.checkTable(ctx, bucket)
 }
 
 func (store *AbstractSqlStore) deleteTable(ctx context.Context, bucket string) error {
 	if !store.SupportBucketTable || store.SkipDDL {
 		return nil
 	}
+	if err := store.checkTable(ctx, bucket); errors.Is(err, errForeignTable) {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	_, err := store.DB.ExecContext(ctx, store.SqlGenerator.GetSqlDropTable(bucket))
 	return err
+}
+
+var errForeignTable = errors.New("the database has a table of this name that is not the filer's")
+
+// checkTable returns errForeignTable if the table with a bucket's name holds
+// something else, such as the "users" and "policies" of the postgres
+// credential store. It is told by a query for an entry, which such a table
+// has no columns for: that fails there and still works on the default table.
+func (store *AbstractSqlStore) checkTable(ctx context.Context, bucket string) error {
+	if !store.SupportBucketTable || bucket == DEFAULT_TABLE {
+		return nil
+	}
+	find := func(tableName string) error {
+		sqlText, args := store.GetSqlFind(tableName, RowKey{})
+		rows, err := store.DB.QueryContext(ctx, sqlText, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		rows.Next()
+		return rows.Err()
+	}
+	err := find(bucket)
+	if err == nil || isMissingTableError(err) {
+		return nil
+	}
+	if find(DEFAULT_TABLE) != nil {
+		return err
+	}
+	return fmt.Errorf("table %q: %w", bucket, errForeignTable)
 }

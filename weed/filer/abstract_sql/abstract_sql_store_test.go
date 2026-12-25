@@ -113,6 +113,10 @@ func (g *recordingDDLGen) GetSqlDropTable(tableName string) string {
 	return "DROP"
 }
 
+func (g *recordingDDLGen) GetSqlFind(tableName string, key RowKey) (string, []interface{}) {
+	return "SELECT meta FROM " + tableName, nil
+}
+
 func TestBucketHooksSkipInvalidBucketNames(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
@@ -120,6 +124,8 @@ func TestBucketHooksSkipInvalidBucketNames(t *testing.T) {
 	}
 	defer db.Close()
 	mock.ExpectExec("CREATE TABLE mybucket").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT meta FROM mybucket").WillReturnRows(sqlmock.NewRows([]string{"meta"}))
+	mock.ExpectQuery("SELECT meta FROM mybucket").WillReturnRows(sqlmock.NewRows([]string{"meta"}))
 	mock.ExpectExec("DROP").WillReturnResult(sqlmock.NewResult(0, 0))
 
 	gen := &recordingDDLGen{}
@@ -144,6 +150,52 @@ func TestBucketHooksSkipInvalidBucketNames(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)
+	}
+}
+
+// A bucket's table is dropped only when it is known to hold entries: not one
+// that lacks their columns, and not while the database cannot tell.
+func TestDeleteTableChecksWhatItDrops(t *testing.T) {
+	noColumn, lost := errors.New("no such column: dirhash"), errors.New("connection lost")
+	for _, tc := range []struct {
+		name                string
+		bucket, defaultMeta error // what a query for an entry says in either table
+		drops               bool
+		want                error
+	}{
+		{"own table", nil, nil, true, nil},
+		{"no table", errors.New("no such table: policies"), nil, true, nil},
+		{"table of something else", noColumn, nil, false, nil},
+		{"lost connection", lost, lost, false, lost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			expect := func(table string, err error) {
+				if query := mock.ExpectQuery("SELECT meta FROM " + table); err != nil {
+					query.WillReturnError(err)
+				} else {
+					query.WillReturnRows(sqlmock.NewRows([]string{"meta"}))
+				}
+			}
+			expect("policies", tc.bucket)
+			if tc.bucket != nil && !isMissingTableError(tc.bucket) {
+				expect(DEFAULT_TABLE, tc.defaultMeta)
+			}
+			if tc.drops {
+				mock.ExpectExec("DROP").WillReturnResult(sqlmock.NewResult(0, 0))
+			}
+			store := &AbstractSqlStore{SqlGenerator: &recordingDDLGen{}, DB: db, SupportBucketTable: true}
+			if err := store.deleteTable(context.Background(), "policies"); !errors.Is(err, tc.want) {
+				t.Errorf("deleteTable = %v, want %v", err, tc.want)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 
