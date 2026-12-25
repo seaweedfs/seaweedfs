@@ -21,7 +21,7 @@ func ConfigureListOrdering(db *sql.DB, gen *SqlGenMysql) {
 		return
 	}
 	gen.ForceBinaryCollation = true
-	glog.Warningf("mysql: filemeta.name collation %q is not binary, so S3 list order is not byte-lexicographic and clients that merge sorted listings may report spurious diffs. Falling back to a slower BINARY sort; convert the name column to a *_bin collation (e.g. utf8mb4_bin) for correct, indexed ordering.", collation)
+	glog.Warningf("mysql: filemeta.name collation %q is not binary, so S3 list order is not byte-lexicographic and clients that merge sorted listings may report spurious diffs. Falling back to a slower BINARY sort; convert the name column with ALTER TABLE filemeta MODIFY name VARBINARY(3064) NOT NULL for correct, indexed ordering.", collation)
 }
 
 func nameColumnCollation(db *sql.DB) (collation string, isBinary bool, err error) {
