@@ -253,11 +253,34 @@ func TestResync_UnloadablePolicyStopsGranting(t *testing.T) {
 	require.True(t, allows("good"))
 
 	iam.m.Lock()
-	iam.policies["good"] = &iam_pb.Policy{Name: "good", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","NotResource":"arn:aws:s3:::other/*"}]}`}
+	iam.policies["good"] = &iam_pb.Policy{Name: "good", Content: `{"Version":"2012-10-17","Statement":[{"Effect":"deny","Action":"s3:*","Resource":"*"}]}`}
 	iam.policies["other"] = &iam_pb.Policy{Name: "other", Content: allowDoc("other")}
 	iam.m.Unlock()
 	iam.resyncIAMManagerPolicies()
 
 	require.False(t, allows("good"), "a policy the engine refuses must not keep granting its old permissions")
 	require.True(t, allows("other"), "a policy the engine refuses must not block the rest of the sync")
+}
+
+// A synced Deny scoped with NotResource overrides another policy's Allow.
+func TestResync_NotResourceDenyIsEnforced(t *testing.T) {
+	mgr := newTestIAMManager(t)
+	iam := &IdentityAccessManagement{}
+	iam.SetIAMIntegration(NewS3IAMIntegration(mgr, ""))
+
+	require.NoError(t, iam.PutPolicy("allow", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`))
+	require.NoError(t, iam.PutPolicy("deny", `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:PutObject","NotResource":"arn:aws:s3:::other/*"}]}`))
+
+	allows := func(bucket string) bool {
+		allowed, err := mgr.IsActionAllowed(context.Background(), &integration.ActionRequest{
+			Principal:   "arn:aws:iam::111122223333:user/test",
+			Action:      "s3:PutObject",
+			Resource:    "arn:aws:s3:::" + bucket + "/file.txt",
+			PolicyNames: []string{"allow", "deny"},
+		})
+		require.NoError(t, err)
+		return allowed
+	}
+	require.False(t, allows("protected"))
+	require.True(t, allows("other"))
 }
