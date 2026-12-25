@@ -138,7 +138,7 @@ func TestDecayQuietVolumeSizesRecoversPhantomFullVolume(t *testing.T) {
 	VolumeGrowStrategy.Threshold = 0.9
 
 	initialActive := topo.diskUsages.usages[types.HardDriveType].activeVolumeCount
-	if !vl.RecordAssign(1, 20000) {
+	if _, full := vl.RecordAssign(1, 20000); !full {
 		t.Fatalf("expected RecordAssign to remove the volume from writable")
 	}
 	vl.AdjustActiveVolumeCountForFull(1)
