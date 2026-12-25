@@ -69,6 +69,19 @@ func TestFsMvMovesIntoExistingDestinationDirectory(t *testing.T) {
 	}
 }
 
+func TestFsMvTakesASourceWithATrailingSlash(t *testing.T) {
+	filerServer := &fsMvTestFilerServer{}
+	commandEnv, cleanup := newFsTestCommandEnv(t, filerServer)
+	defer cleanup()
+
+	if err := (&commandFsMv{}).Do([]string{"/src/dir/", "/dst/dir"}, commandEnv, &bytes.Buffer{}); err != nil {
+		t.Fatalf("fs.mv returned error: %v", err)
+	}
+	if filerServer.renameReq.OldDirectory != "/src" || filerServer.renameReq.OldName != "dir" {
+		t.Fatalf("rename source = directory %q name %q, want /src dir", filerServer.renameReq.OldDirectory, filerServer.renameReq.OldName)
+	}
+}
+
 var fsTestEnvs atomic.Int32
 
 func newFsTestCommandEnv(t *testing.T, filerServer filer_pb.SeaweedFilerServer) (*CommandEnv, func()) {

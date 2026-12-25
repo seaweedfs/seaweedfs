@@ -265,6 +265,7 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 	if err != nil {
 		return lastFileName, err
 	}
+	decode := filer.ListedEntryDecoder(ctx)
 	var callbackErr error
 	err = txn.RunInTxn(ctx, func(txn *txnkv.KVTxn) error {
 		if upperBound != nil && bytes.Compare(lastFileStart, upperBound) >= 0 {
@@ -315,7 +316,7 @@ func (store *TikvStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPat
 			}
 
 			// println("list", entry.FullPath, "chunks", len(entry.GetChunks()))
-			if decodeErr := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(iter.Value())); decodeErr != nil {
+			if decodeErr := decode(entry, util.MaybeDecompressData(iter.Value())); decodeErr != nil {
 				err = decodeErr
 				glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
 				break

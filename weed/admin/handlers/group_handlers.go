@@ -21,7 +21,7 @@ func groupErrorToHTTPStatus(err error) int {
 	if errors.Is(err, credential.ErrGroupAlreadyExists) {
 		return http.StatusConflict
 	}
-	if errors.Is(err, credential.ErrUserNotInGroup) {
+	if errors.Is(err, credential.ErrUserNotInGroup) || errors.Is(err, credential.ErrInvalidName) {
 		return http.StatusBadRequest
 	}
 	if errors.Is(err, credential.ErrPolicyNotAttached) {

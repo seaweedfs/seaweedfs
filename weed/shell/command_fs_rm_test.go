@@ -63,6 +63,7 @@ func TestFsRmFailsWhenAnEntryIsNotRemoved(t *testing.T) {
 			deleted: []string{"/d/ok", "/d/unreachable"}},
 		{name: "missing", args: []string{"/d/missing", "/d/ok"}, wantErr: "could not remove 1 of 2 entries, the first /d/missing:", deleted: []string{"/d/ok"}},
 		{name: "missing with -f", args: []string{"-rf", "/d/missing", "/d/ok"}, deleted: []string{"/d/ok"}},
+		{name: "empty path", args: []string{"-rf", "", "/d/ok"}, wantErr: "could not remove 1 of 2 entries, the first : the path is empty", deleted: []string{"/d/ok"}},
 		{name: "refused with -f", args: []string{"-rf", "/d/refused"}, wantErr: "could not remove 1 of 1 entries", deleted: []string{"/d/refused"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

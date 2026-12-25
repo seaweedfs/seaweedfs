@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -336,4 +337,23 @@ func TestVolumeServerLastHeartbeat(t *testing.T) {
 	for _, vs := range clusterTopology.VolumeServers {
 		require.True(t, want[vs.Address].Equal(vs.LastHeartbeat), "topology %s: %v", vs.Address, vs.LastHeartbeat)
 	}
+}
+
+func TestCollectionDetailsListsEveryVolume(t *testing.T) {
+	disk := &master_pb.DiskInfo{}
+	for i := uint32(1); i <= 130; i++ {
+		disk.VolumeInfos = append(disk.VolumeInfos, &master_pb.VolumeInformationMessage{Id: i, Collection: "big"})
+		disk.EcShardInfos = append(disk.EcShardInfos, &master_pb.VolumeEcShardInformationMessage{Id: 1000 + i, Collection: "big", EcIndexBits: 0x3fff})
+	}
+	node := &master_pb.DataNodeInfo{Id: "node-a", DiskInfos: map[string]*master_pb.DiskInfo{"": disk}}
+	admin := newVolumeServersTestAdmin(t, volumeAccessTestTopology(node))
+
+	data, err := admin.GetCollectionDetails("big", 11, 25, "volume_id", "asc")
+	require.NoError(t, err)
+
+	assert.Equal(t, 130, data.TotalVolumes)
+	assert.Equal(t, 130, data.TotalEcVolumes)
+	// 260 rows in pages of 25 end with a page of 10.
+	assert.Equal(t, 11, data.TotalPages)
+	assert.Len(t, data.EcVolumes, 10)
 }

@@ -277,6 +277,7 @@ func (store *TarantoolStore) ListDirectoryEntries(ctx context.Context, dirPath w
 		return lastFileName, fmt.Errorf("list %s: reply is %T, not a list", dirPath, results[0])
 	}
 
+	decode := filer.ListedEntryDecoder(ctx)
 	for _, result := range rows {
 		row, ok := result.([]interface{})
 		if !ok {
@@ -303,7 +304,7 @@ func (store *TarantoolStore) ListDirectoryEntries(ctx context.Context, dirPath w
 			FullPath: util.NewFullPath(string(dirPath), name),
 		}
 		lastFileName = name
-		if decodeErr := entry.DecodeAttributesAndChunks(util.MaybeDecompressData([]byte(data))); decodeErr != nil {
+		if decodeErr := decode(entry, util.MaybeDecompressData([]byte(data))); decodeErr != nil {
 			err = decodeErr
 			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
 			break

@@ -2,4 +2,3 @@
 # from the generated sftp-ssh-secret, so this exercises the whole path.
 sftp:
   enabled: true
-  enableAuth: true

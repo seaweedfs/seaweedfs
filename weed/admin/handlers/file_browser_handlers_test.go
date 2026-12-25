@@ -2,17 +2,24 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"google.golang.org/grpc"
 )
 
 func TestValidateAndCleanFilePath_AllowsControlChars(t *testing.T) {
@@ -291,5 +298,96 @@ func TestDownloadDisposition_InlinesOnlyScriptFreeTypes(t *testing.T) {
 		if got := downloadDisposition(tc.contentType, tc.inline); got != tc.want {
 			t.Errorf("downloadDisposition(%q, %v) = %q, want %q", tc.contentType, tc.inline, got, tc.want)
 		}
+	}
+}
+
+// createFolderFiler keeps entries the way the filer does: a create replaces
+// the entry at its path unless it is exclusive.
+type createFolderFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu      sync.Mutex
+	entries map[string]*filer_pb.Entry
+}
+
+func (f *createFolderFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := req.Directory + "/" + req.Entry.Name
+	if _, found := f.entries[key]; found && req.OExcl {
+		return &filer_pb.CreateEntryResponse{ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS, Error: "entry already exists"}, nil
+	}
+	f.entries[key] = req.Entry
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+type createFolderMaster struct {
+	master_pb.UnimplementedSeaweedServer
+	filer string
+}
+
+func (m *createFolderMaster) KeepConnected(stream master_pb.Seaweed_KeepConnectedServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if err := stream.Send(&master_pb.KeepConnectedResponse{}); err != nil {
+		return err
+	}
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+func (m *createFolderMaster) ListClusterNodes(context.Context, *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
+	return &master_pb.ListClusterNodesResponse{ClusterNodes: []*master_pb.ListClusterNodesResponse_ClusterNode{{Address: m.filer}}}, nil
+}
+
+func serveCreateFolderTest(t *testing.T, register func(*grpc.Server)) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	register(server)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	return string(pb.NewServerAddress("127.0.0.1", 1, listener.Addr().(*net.TCPAddr).Port))
+}
+
+func TestCreateFolderKeepsAnExistingEntry(t *testing.T) {
+	fileFiler := &createFolderFiler{entries: map[string]*filer_pb.Entry{
+		"/buckets/b": {Name: "b", IsDirectory: true, Quota: 1024, Extended: map[string][]byte{"versioning": []byte("Enabled")}},
+	}}
+	filerAddress := serveCreateFolderTest(t, func(s *grpc.Server) { filer_pb.RegisterSeaweedFilerServer(s, fileFiler) })
+	masterAddress := serveCreateFolderTest(t, func(s *grpc.Server) {
+		master_pb.RegisterSeaweedServer(s, &createFolderMaster{filer: filerAddress})
+	})
+	adminServer := dash.NewAdminServer(masterAddress, "", nil, "", 0, 0, "")
+	t.Cleanup(adminServer.Shutdown)
+	h := &FileBrowserHandlers{adminServer: adminServer}
+
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"b", http.StatusConflict},
+		{".", http.StatusBadRequest},
+		{"..", http.StatusBadRequest},
+		{"new", http.StatusOK},
+	} {
+		body := strings.NewReader(fmt.Sprintf(`{"path":"/buckets","folder_name":%q}`, tc.name))
+		w := httptest.NewRecorder()
+		h.CreateFolder(w, httptest.NewRequest(http.MethodPost, "/api/files/create-folder", body))
+		if w.Code != tc.want {
+			t.Errorf("folder %q: got %d, want %d (body: %s)", tc.name, w.Code, tc.want, w.Body.String())
+		}
+		if tc.want == http.StatusConflict && !strings.Contains(w.Body.String(), `"/buckets/b already exists"`) {
+			t.Errorf("folder %q: body %s does not name the existing path alone", tc.name, w.Body.String())
+		}
+	}
+
+	fileFiler.mu.Lock()
+	defer fileFiler.mu.Unlock()
+	if b := fileFiler.entries["/buckets/b"]; b.Quota != 1024 || string(b.Extended["versioning"]) != "Enabled" {
+		t.Errorf("existing entry was replaced: quota %d, extended %v", b.Quota, b.Extended)
 	}
 }

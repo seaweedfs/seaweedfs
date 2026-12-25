@@ -31,7 +31,7 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
 
-	var fullFilePath util.FullPath
+	var fullFilePath, dirPath util.FullPath
 	var possibleInode uint64
 	if name == "." || name == ".." {
 		if fullFilePath, possibleInode, code = wfs.resolveDotName(ctx, header.NodeId, name); code != fuse.OK {
@@ -42,8 +42,7 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 			return fuse.OK
 		}
 	} else {
-		dirPath, code := wfs.inodeToPath.GetPath(header.NodeId)
-		if code != fuse.OK {
+		if dirPath, code = wfs.inodeToPath.GetPath(header.NodeId); code != fuse.OK {
 			return code
 		}
 		fullFilePath = dirPath.Child(name)
@@ -51,6 +50,17 @@ func (wfs *WFS) Lookup(cancel <-chan struct{}, header *fuse.InHeader, name strin
 
 	// Use shared lookup logic that checks cache first, then filer if needed
 	localEntry, version, status := wfs.lookupEntry(ctx, fullFilePath)
+	for try := 0; status == fuse.ENOENT && dirPath != "" && try < 10; try++ {
+		again, code := wfs.renamedMeanwhile(ctx, header.NodeId, &dirPath, name)
+		if code != fuse.OK {
+			return code
+		}
+		if !again {
+			break
+		}
+		fullFilePath = dirPath.Child(name)
+		localEntry, version, status = wfs.lookupEntry(ctx, fullFilePath)
+	}
 	if status != fuse.OK {
 		if status == fuse.ENOENT && name == "." {
 			return fuse.Status(syscall.ESTALE)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -174,5 +175,19 @@ func TestDefaultScriptsLeaveLogPurgeToItsJob(t *testing.T) {
 		if strings.Contains(script, "fs.log.purge") {
 			t.Errorf("%s default script still purges the metadata log:\n%s", name, script)
 		}
+	}
+}
+
+func TestAdminScriptKeepsAQuotedSemicolon(t *testing.T) {
+	commands := parseAdminScriptCommands("fs.rm \"/a;b\"; fs.ls /")
+	if len(commands) != 2 || len(commands[0].Args) != 1 || commands[0].Args[0] != "/a;b" || commands[1].Name != "fs.ls" {
+		t.Fatalf("unexpected commands: %q", commands)
+	}
+}
+
+func TestAdminScriptKeepsAnEscapedSpace(t *testing.T) {
+	commands := parseAdminScriptCommands(normalizeAdminScript("\r\n  # comment\r\n  fs.rm /a\\ ; fs.rm /b\\ \r\n\r\n"))
+	if len(commands) != 2 || !slices.Equal(commands[0].Args, []string{"/a "}) || !slices.Equal(commands[1].Args, []string{"/b "}) {
+		t.Fatalf("unexpected commands: %q", commands)
 	}
 }

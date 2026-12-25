@@ -3721,9 +3721,6 @@ impl Volume {
                 return Err(VolumeError::Deleted);
             }
         }
-        if size.0 == 0 {
-            return Err(VolumeError::NotFound);
-        }
 
         Ok(NeedleReadPlan {
             source: self.read_source(&io)?,

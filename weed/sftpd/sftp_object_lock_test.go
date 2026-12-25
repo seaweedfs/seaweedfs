@@ -217,7 +217,7 @@ func TestRenameRefusesProtectedSourceAndTarget(t *testing.T) {
 			tt.entries["/buckets/b"] = &filer_pb.Entry{Name: "b", IsDirectory: true}
 			tt.entries["/buckets/b/f.versions"] = &filer_pb.Entry{Name: "f.versions", IsDirectory: true}
 			fs, fake := newLockTestServer(t, tt.entries)
-			err := fs.renameEntry(tt.from, tt.to)
+			err := fs.renameEntry(tt.from, tt.to, true)
 			renames := fake.renameRequests()
 			if tt.refused {
 				if !errors.Is(err, os.ErrPermission) {
@@ -329,7 +329,7 @@ func TestRenameOntoItselfKeepsProtectedEntry(t *testing.T) {
 		"/buckets/b/f.versions": {Name: "f.versions", IsDirectory: true},
 		p:                       lockedEntry("v_1", map[string]string{s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn}),
 	})
-	if err := fs.renameEntry(p, p); err != nil {
+	if err := fs.renameEntry(p, p, true); err != nil {
 		t.Fatalf("rename onto itself: %v", err)
 	}
 }
@@ -428,7 +428,7 @@ func TestRenameRefusesDirectoryHoldingProtectedEntries(t *testing.T) {
 				tt.dir + "/f.versions/v_1": tt.child,
 				"/buckets/b":               {Name: "b", IsDirectory: true},
 			})
-			err := fs.renameEntry(tt.dir, "/buckets/b/moved")
+			err := fs.renameEntry(tt.dir, "/buckets/b/moved", true)
 			if tt.refused {
 				if !errors.Is(err, os.ErrPermission) {
 					t.Fatalf("rename: got %v, want os.ErrPermission", err)

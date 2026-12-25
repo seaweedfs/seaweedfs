@@ -20,7 +20,7 @@ func (s *AdminServer) GetClusterVolumes(page int, pageSize int, sortBy string, s
 	if page < 1 {
 		page = 1
 	}
-	if pageSize < 1 || pageSize > 1000 {
+	if pageSize < 1 {
 		pageSize = 100
 	}
 	if sortBy == "" {
@@ -53,6 +53,7 @@ func (s *AdminServer) GetClusterVolumes(page int, pageSize int, sortBy string, s
 								volume := VolumeWithTopology{
 									VolumeInformationMessage: volInfo,
 									Server:                   node.Id,
+									ServerAddress:            pb.NewServerAddressFromDataNode(node).ToHttpAddress(),
 									DataCenter:               dc.Id,
 									Rack:                     rack.Id,
 								}
@@ -347,6 +348,7 @@ func (s *AdminServer) GetVolumeDetails(volumeID uint32, server string) (*VolumeD
 									volume := VolumeWithTopology{
 										VolumeInformationMessage: volInfo,
 										Server:                   node.Id,
+										ServerAddress:            pb.NewServerAddressFromDataNode(node).ToHttpAddress(),
 										DataCenter:               dc.Id,
 										Rack:                     rack.Id,
 									}
@@ -525,7 +527,8 @@ func (s *AdminServer) GetClusterVolumeServers() (*ClusterVolumeServersData, erro
 								publicUrl = nodeAddr
 							}
 							volumeServerMap[node.Id] = &VolumeServer{
-								Address:        node.Id,
+								ID:             node.Id,
+								Address:        nodeAddr,
 								PublicURL:      publicUrl,
 								DataCenter:     dc.Id,
 								Rack:           rack.Id,

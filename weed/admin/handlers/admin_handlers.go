@@ -107,7 +107,7 @@ func (h *AdminHandlers) registerUIRoutes(r *mux.Router) {
 
 	// Object Store management routes
 	r.HandleFunc("/object-store/buckets", h.ShowS3Buckets).Methods(http.MethodGet)
-	r.HandleFunc("/object-store/buckets/{bucket}", h.ShowBucketDetails).Methods(http.MethodGet)
+	r.HandleFunc("/object-store/buckets/{bucket}", h.adminServer.ShowBucketDetails).Methods(http.MethodGet)
 	r.HandleFunc("/object-store/buckets/{bucket}/inspect", h.ShowS3ObjectInspector).Methods(http.MethodGet)
 	r.HandleFunc("/object-store/users", h.userHandlers.ShowObjectStoreUsers).Methods(http.MethodGet)
 	r.HandleFunc("/object-store/policies", h.policyHandlers.ShowPolicies).Methods(http.MethodGet)
@@ -605,17 +605,6 @@ func (h *AdminHandlers) ShowIcebergTableDetails(w http.ResponseWriter, r *http.R
 	namespace := mux.Vars(r)["namespace"]
 	tableName := mux.Vars(r)["table"]
 	http.Redirect(w, r, dash.P(r.Context(), "/object-store/s3tables/buckets/"+url.PathEscape(catalogName)+"/namespaces/"+url.PathEscape(namespace)+"/tables/"+url.PathEscape(tableName)), http.StatusMovedPermanently)
-}
-
-// ShowBucketDetails returns detailed information about a specific bucket
-func (h *AdminHandlers) ShowBucketDetails(w http.ResponseWriter, r *http.Request) {
-	bucketName := mux.Vars(r)["bucket"]
-	details, err := h.adminServer.GetBucketDetails(bucketName)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to get bucket details: "+err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, details)
 }
 
 func (h *AdminHandlers) ShowS3ObjectInspector(w http.ResponseWriter, r *http.Request) {

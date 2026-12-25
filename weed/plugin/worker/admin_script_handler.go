@@ -405,9 +405,13 @@ type adminScriptCommand struct {
 	Raw  string
 }
 
+// normalizeAdminScript keeps the spaces around commands: the last one can be
+// escaped.
 func normalizeAdminScript(script string) string {
-	script = strings.ReplaceAll(script, "\r\n", "\n")
-	return strings.TrimSpace(script)
+	if strings.TrimSpace(script) == "" {
+		return ""
+	}
+	return strings.Trim(strings.ReplaceAll(script, "\r\n", "\n"), "\n")
 }
 
 func parseAdminScriptCommands(script string) []adminScriptCommand {
@@ -418,15 +422,10 @@ func parseAdminScriptCommands(script string) []adminScriptCommand {
 	lines := strings.Split(script, "\n")
 	commands := make([]adminScriptCommand, 0)
 	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
 			continue
 		}
-		for _, chunk := range strings.Split(line, ";") {
-			chunk = strings.TrimSpace(chunk)
-			if chunk == "" {
-				continue
-			}
+		for _, chunk := range shell.SplitCommands(line) {
 			name, args, ok := shell.SplitScriptCommand(chunk)
 			if !ok {
 				continue
@@ -434,7 +433,7 @@ func parseAdminScriptCommands(script string) []adminScriptCommand {
 			commands = append(commands, adminScriptCommand{
 				Name: name,
 				Args: args,
-				Raw:  chunk,
+				Raw:  strings.TrimSpace(chunk),
 			})
 		}
 	}

@@ -2,6 +2,8 @@ package shell
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"time"
@@ -58,7 +60,11 @@ func (c *commandFsMkdir) Do(args []string, commandEnv *CommandEnv, writer io.Wri
 					FileMode: uint32(0777 | os.ModeDir),
 				},
 			},
+			OExcl: true,
 		})
+		if errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) {
+			return fmt.Errorf("%s already exists", path)
+		}
 		return createErr
 	})
 

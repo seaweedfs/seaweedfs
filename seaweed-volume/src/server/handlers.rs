@@ -11727,6 +11727,65 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    #[tokio::test]
+    async fn test_empty_file_is_served_like_any_other() {
+        use tower::ServiceExt;
+        const ID: u64 = 0x6e7a_0301;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, ID, b"");
+
+        for method in [Method::GET, Method::HEAD] {
+            let (status, headers, body) = send_read(&state, method.clone(), &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{method}");
+            assert!(body.is_empty());
+            assert_eq!(headers[header::CONTENT_LENGTH], "0");
+            assert_eq!(headers[header::ETAG], "\"00000000\"");
+
+            let named = format!("{}/a.txt", path.replace(',', "/"));
+            let (status, headers, _) = send_read(&state, method.clone(), &named, None).await;
+            assert_eq!(status, StatusCode::OK, "{method}");
+            assert_eq!(headers[header::CONTENT_TYPE], "text/plain");
+
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(&path)
+                .header(header::IF_NONE_MATCH, "\"00000000\"")
+                .body(Body::empty())
+                .unwrap();
+            let response = super::super::volume_server::build_public_router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{method}");
+
+            let wrong_cookie = format!("/1,{:x}{:08x}", ID, TEST_COOKIE ^ 1);
+            let (status, _, _) = send_read(&state, method, &wrong_cookie, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        let (status, headers, _) = send_read(&state, Method::GET, &path, Some(b"bytes=0-0")).await;
+        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(headers[header::CONTENT_RANGE], "bytes */0");
+
+        state
+            .store
+            .write()
+            .unwrap()
+            .delete_volume_needle(
+                VolumeId(1),
+                &mut Needle {
+                    id: NeedleId(ID),
+                    cookie: Cookie(TEST_COOKIE),
+                    ..Needle::default()
+                },
+                false,
+            )
+            .unwrap();
+        let (status, _, _) = send_read(&state, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     /// A ranged read served from the data file reports its outcome to the
     /// io-error streak, like readNeedleDataInto: a finished range clears the
     /// count a failed meta read left.
