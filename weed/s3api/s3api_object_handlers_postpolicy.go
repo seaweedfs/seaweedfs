@@ -187,6 +187,12 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 		}
 	}
 
+	// Refuse the forwarded fields before a missing bucket is auto-created.
+	if _, errCode := validatePutHeaders(r); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
 	versioningState, err := s3a.getVersioningState(bucket)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {

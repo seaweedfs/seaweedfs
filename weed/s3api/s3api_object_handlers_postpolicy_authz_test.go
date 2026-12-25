@@ -497,6 +497,26 @@ func TestPostPolicyBucketHandlerAutoCreatesMissingBucket(t *testing.T) {
 	assert.Contains(t, string(stored), "payload", "the file body must reach the assigned volume")
 }
 
+// A POST the upload refuses does not leave an auto-created bucket behind.
+func TestPostPolicyBucketHandlerRefusedFieldsDoNotCreateBucket(t *testing.T) {
+	for _, fields := range []map[string]string{
+		{"x-amz-write-offset-bytes": "0"},
+		{"x-amz-storage-class": "BOGUS"},
+	} {
+		volume := startFakeVolumeServer(t)
+		filer := &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, apply: true}
+		s3a := newPostAutoCreateServer(t, filer)
+
+		rec := httptest.NewRecorder()
+		s3a.PostPolicyBucketHandler(rec, newSignedPostRequestFor(t, "uploads/pic.png", postAdminAccessKey, postAdminSecretKey, fields))
+
+		assert.GreaterOrEqual(t, rec.Code, 400, "fields %v, body: %s", fields, rec.Body.String())
+		filer.mu.Lock()
+		assert.Empty(t, filer.entries, "fields %v", fields)
+		filer.mu.Unlock()
+	}
+}
+
 // A non-admin signer keeps the PUT semantics: the upload itself is authorized
 // but the lazy create is refused, surfacing AccessDenied rather than creating
 // the bucket or answering NoSuchBucket.
