@@ -67,6 +67,10 @@ func (ce *CommandEnv) parseUrl(input string) (path string, err error) {
 		err = fmt.Errorf("http://<filer>:<port> prefix is not supported any more")
 		return
 	}
+	if input == "" { // an empty argument in quotes, not the current directory
+		err = fmt.Errorf("the path is empty")
+		return
+	}
 	if !strings.HasPrefix(input, "/") {
 		input = util.Join(ce.option.Directory, input)
 	}
