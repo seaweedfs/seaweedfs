@@ -378,3 +378,31 @@ func TestAuthorizeIamActionTagUserMatchesUserScopedDeny(t *testing.T) {
 	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(createTagged("dave"), identity, "CreateUser", "dave"))
 	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), identity, "TagUser", "dave"))
 }
+
+func TestAuthorizeIamActionMatchesRequestTagConditions(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("TagButNotProd", `{"Version":"2012-10-17","Statement":[`+
+		`{"Effect":"Allow","Action":["iam:CreateUser","iam:TagUser","iam:UntagUser"],"Resource":["*"]},`+
+		`{"Effect":"Deny","Action":["iam:TagUser"],"Resource":["*"],"Condition":{"StringEquals":{"aws:RequestTag/env":"prod"}}},`+
+		`{"Effect":"Deny","Action":["iam:UntagUser"],"Resource":["*"],"Condition":{"ForAnyValue:StringEquals":{"aws:TagKeys":["owner"]}}}]}`))
+	identity := &Identity{Name: "tagger", PolicyNames: []string{"TagButNotProd"}}
+	formRequest := func(form url.Values) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "http://s3.example.com/", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		require.NoError(t, r.ParseForm())
+		return r
+	}
+	tagged := func(action, env string) *http.Request {
+		return formRequest(url.Values{"Action": {action}, "UserName": {"carol"}, "Tags.member.1.Key": {"env"}, "Tags.member.1.Value": {env}})
+	}
+	untag := func(key string) *http.Request {
+		return formRequest(url.Values{"Action": {"UntagUser"}, "UserName": {"carol"}, "TagKeys.member.1": {key}})
+	}
+
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(tagged("CreateUser", "prod"), identity, "CreateUser", "carol"))
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(tagged("TagUser", "prod"), identity, "TagUser", "carol"))
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(tagged("CreateUser", "dev"), identity, "CreateUser", "carol"))
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(tagged("TagUser", "dev"), identity, "TagUser", "carol"))
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(untag("owner"), identity, "UntagUser", "carol"))
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(untag("env"), identity, "UntagUser", "carol"))
+}

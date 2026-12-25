@@ -2703,6 +2703,23 @@ func iamRequestNamesTags(values url.Values) bool {
 	return false
 }
 
+// withIamRequestTagConditions evaluates a request that names tags with their
+// aws:RequestTag/<key> and aws:TagKeys condition values.
+func withIamRequestTagConditions(r *http.Request) *http.Request {
+	tags, _ := parseTagListParams(r.PostForm)
+	tagKeys, _ := parseTagKeysParams(r.PostForm)
+	if len(tags) == 0 && len(tagKeys) == 0 {
+		return r
+	}
+	conditions := make(map[string][]string, len(tags)+1)
+	for _, tag := range tags {
+		conditions["aws:RequestTag/"+tag.Key] = []string{tag.Value}
+		tagKeys = append(tagKeys, tag.Key)
+	}
+	conditions["aws:TagKeys"] = tagKeys
+	return r.WithContext(context.WithValue(r.Context(), vectorIAMConditionsKey{}, conditions))
+}
+
 // iamTargetUserName returns the request's target identity for authorization.
 // Most IAM actions target UserName; CreateServiceAccount targets ParentUser.
 // Both IAM dispatch surfaces (AuthIamManagement and UnifiedPostHandler) use
@@ -2735,6 +2752,7 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	if identity == nil || identity.Name == s3_constants.AccountAnonymousId {
 		return s3err.ErrAccessDenied
 	}
+	r = withIamRequestTagConditions(r)
 	// AWS also requires iam:TagUser to create a user with tags.
 	if action == "CreateUser" && iamRequestNamesTags(r.PostForm) {
 		if errCode := iam.AuthorizeIamAction(r, identity, "TagUser", targetUserName); errCode != s3err.ErrNone {
