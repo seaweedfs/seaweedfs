@@ -50,6 +50,7 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodOptions {
 		tusVersion := r.Header.Get("Tus-Resumable")
 		if tusVersion != TusVersion {
+			w.Header().Set("Tus-Version", TusVersion)
 			http.Error(w, "Unsupported TUS version", http.StatusPreconditionFailed)
 			return
 		}
@@ -258,9 +259,6 @@ func (fs *FilerServer) tusCreateHandler(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	// Parse Upload-Metadata header (optional)
-	metadata := parseTusMetadata(r.Header.Get("Upload-Metadata"))
-
 	// Determine target path from request URL (leading slash guaranteed)
 	targetPath := fs.tusTargetPath(r)
 	if targetPath == "" || targetPath == "/" {
@@ -279,7 +277,7 @@ func (fs *FilerServer) tusCreateHandler(w http.ResponseWriter, r *http.Request, 
 	uploadID := uuid.New().String()
 
 	// Create upload session
-	session, err := fs.createTusSession(ctx, uploadID, targetPath, uploadLength, metadata, concat)
+	session, err := fs.createTusSession(ctx, uploadID, targetPath, uploadLength, r.Header.Get("Upload-Metadata"), concat)
 	if err != nil {
 		glog.Errorf("Failed to create TUS session: %v", err)
 		http.Error(w, "Failed to create upload", http.StatusInternalServerError)
@@ -471,9 +469,8 @@ func (fs *FilerServer) tusConcatFinalHandler(w http.ResponseWriter, r *http.Requ
 		partials = append(partials, partial)
 	}
 
-	metadata := parseTusMetadata(r.Header.Get("Upload-Metadata"))
 	uploadID := uuid.New().String()
-	session, err := fs.createTusSession(ctx, uploadID, targetPath, totalSize, metadata, concat)
+	session, err := fs.createTusSession(ctx, uploadID, targetPath, totalSize, r.Header.Get("Upload-Metadata"), concat)
 	if err != nil {
 		glog.Errorf("Failed to create TUS session: %v", err)
 		releaseClaims()
@@ -518,6 +515,9 @@ func (fs *FilerServer) tusConcatFinalHandler(w http.ResponseWriter, r *http.Requ
 func (fs *FilerServer) tusHeadHandler(w http.ResponseWriter, session *TusSession) {
 	if session.Concat != "" {
 		w.Header().Set("Upload-Concat", session.Concat)
+	}
+	if session.UploadMetadata != "" {
+		w.Header().Set("Upload-Metadata", session.UploadMetadata)
 	}
 	w.Header().Set("Upload-Offset", strconv.FormatInt(session.Offset, 10))
 	w.Header().Set("Upload-Length", strconv.FormatInt(session.Size, 10))
