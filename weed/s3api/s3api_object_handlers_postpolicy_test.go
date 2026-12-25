@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestPostPolicyKeyNormalization tests that object keys from presigned POST
@@ -809,4 +810,56 @@ func TestGetRedirectPostRawQueryKeepsRedirectQuery(t *testing.T) {
 		"the original query must come first, unchanged: %s", redirectURL.RawQuery)
 
 	assert.Equal(t, "bucket=b&etag=%22e%22&key=k", getRedirectPostRawQuery("", "b", "k", "e"))
+}
+
+func TestPostPolicyBucketHandlerSuccessLocation(t *testing.T) {
+	s3a, _, _ := newHeaderTestServer(t, "")
+	router := mux.NewRouter().SkipClean(true)
+	router.Host("{bucket:.+}.s3.example.com").Subrouter().Methods(http.MethodPost).HandlerFunc(s3a.PostPolicyBucketHandler)
+	router.PathPrefix("/{bucket}").Subrouter().Methods(http.MethodPost).HandlerFunc(s3a.PostPolicyBucketHandler)
+
+	for _, tc := range []struct {
+		name, target, key, status, proto, want string
+	}{
+		{"path style", "http://s3.example.com/b", "dir/a b.txt", "201", "", "http://s3.example.com/b/dir/a%20b.txt"},
+		{"virtual host", "http://b.s3.example.com/", "dir/a b.txt", "201", "", "http://b.s3.example.com/dir/a%20b.txt"},
+		{"virtual host path naming the bucket", "http://b.s3.example.com/b", "o", "201", "", "http://b.s3.example.com/o"},
+		{"host not matching the domain case", "http://b.S3.EXAMPLE.COM/b", "o", "201", "", "http://b.S3.EXAMPLE.COM/b/o"},
+		{"no status", "http://s3.example.com/b", "dir/a b.txt", "", "", "http://s3.example.com/b/dir/a%20b.txt"},
+		{"escaped key", "http://s3.example.com/b", "a+b/100%/é", "201", "", "http://s3.example.com/b/a%2Bb/100%25/%C3%A9"},
+		{"longer path", "http://s3.example.com/b/upload/", "o", "201", "", "http://s3.example.com/b/o"},
+		{"IPv6 address", "http://[2001:db8::10]:8333/b/", "o", "201", "", "http://[2001:db8::10]:8333/b/o"},
+		{"behind a TLS proxy", "http://s3.example.com/b", "o", "201", "https", "https://s3.example.com/b/o"},
+		{"behind two proxies", "http://s3.example.com/b", "o", "201", "https, http", "https://s3.example.com/b/o"},
+		{"proxies listed with spaces", "http://s3.example.com/b", "o", "201", " HTTPS , http", "https://s3.example.com/b/o"},
+		{"unknown forwarded scheme", "http://s3.example.com/b", "o", "201", "javascript", "http://s3.example.com/b/o"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			writer := multipart.NewWriter(&buf)
+			require.NoError(t, writer.WriteField("key", tc.key))
+			require.NoError(t, writer.WriteField("success_action_status", tc.status))
+			filePart, err := writer.CreateFormFile("file", "a.txt")
+			require.NoError(t, err)
+			_, err = filePart.Write([]byte("payload"))
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+
+			req := httptest.NewRequest(http.MethodPost, tc.target, &buf)
+			req.Header.Set("Content-Type", writer.FormDataContentType())
+			if tc.proto != "" {
+				req.Header.Set("X-Forwarded-Proto", tc.proto)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			assert.Equal(t, tc.want, rec.Header().Get("Location"))
+			if tc.status == "201" {
+				assert.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
+				assert.Contains(t, rec.Body.String(), "<Location>"+tc.want+"</Location>")
+			} else {
+				assert.Equal(t, http.StatusNoContent, rec.Code, "body: %s", rec.Body.String())
+			}
+		})
+	}
 }

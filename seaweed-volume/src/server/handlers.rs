@@ -1034,14 +1034,13 @@ struct ReplicaJwt {
     file_id: String,
 }
 
-/// `query` without its `jwt` fields, which replicas read before the
-/// Authorization header (Go's `GetJwt` decodes the name first).
-fn without_query_jwt(query: &str) -> String {
+/// `query` without its `removed` fields. Go decodes a name before it compares.
+fn without_query_field(query: &str, removed: &str) -> String {
     query
         .split('&')
         .filter(|field| {
             !serde_urlencoded::from_str::<Vec<(String, String)>>(field)
-                .is_ok_and(|decoded| decoded.iter().any(|(name, _)| name == "jwt"))
+                .is_ok_and(|decoded| decoded.iter().any(|(name, _)| name == removed))
         })
         .collect::<Vec<_>>()
         .join("&")
@@ -1078,7 +1077,7 @@ fn delete_forward(headers: &HeaderMap, query: &str, jwt: Option<&str>) -> (Heade
         return (forward, query.to_string());
     };
     forward.insert(header::AUTHORIZATION, value);
-    (forward, without_query_jwt(query))
+    (forward, without_query_field(query, "jwt"))
 }
 
 /// Go's `ReplicatedDelete` sends a client's JWT to the replicas only over
@@ -1353,8 +1352,6 @@ struct ProxyRequestInfo {
     original_headers: HeaderMap,
     original_query: String,
     path: String,
-    vid_str: String,
-    fid_str: String,
 }
 
 fn build_proxy_request_info(
@@ -1363,17 +1360,13 @@ fn build_proxy_request_info(
     query_string: &str,
     method: &Method,
 ) -> Option<ProxyRequestInfo> {
-    // Go redirects to "vid,fid" built from parseURLPath, so the extension must
-    // already be off the fid here (volume_server_handlers_read.go:128-137).
-    let parsed = parse_needle_path(path)?;
+    parse_needle_path(path)?;
 
     Some(ProxyRequestInfo {
         method: method.clone(),
         original_headers: headers.clone(),
         original_query: query_string.to_string(),
         path: path.to_string(),
-        vid_str: parsed.vid.to_string(),
-        fid_str: parsed.fid.to_string(),
     })
 }
 
@@ -1461,30 +1454,33 @@ fn hop_by_hop_names(headers: &HeaderMap, extra: &[&str]) -> std::collections::Ha
     names
 }
 
+/// The client's query marked proxied=true. Go's query.Set replaces any proxied
+/// params the client sent, so a stale proxied=false cannot outrank the marker
+/// this hop adds.
+fn proxied_query(original_query: &str) -> String {
+    let mut query = without_query_field(original_query, "proxied");
+    if !query.is_empty() {
+        query.push('&');
+    }
+    query + "proxied=true"
+}
+
 /// Proxy the request to the target volume server.
 async fn proxy_request(
     state: &VolumeServerState,
     info: &ProxyRequestInfo,
     target: &VolumeLocation,
 ) -> Response {
-    // Build target URL, adding proxied=true query param. Go's query.Set
-    // replaces any proxied params the client sent, so a stale proxied=false
-    // cannot outrank the marker this hop adds.
     let path = info.path.trim_start_matches('/');
     // Defensively strip a `.grpcPort` suffix in case target.url carries it.
     let target_http = to_http_address(&target.url);
 
-    let forwarded_query = info
-        .original_query
-        .split('&')
-        .filter(|kv| kv.split('=').next() != Some("proxied"))
-        .collect::<Vec<_>>()
-        .join("&");
-    let raw_target = if forwarded_query.is_empty() {
-        format!("{}/{}?proxied=true", target_http, path)
-    } else {
-        format!("{}/{}?{}&proxied=true", target_http, path, forwarded_query)
-    };
+    let raw_target = format!(
+        "{}/{}?{}",
+        target_http,
+        path,
+        proxied_query(&info.original_query)
+    );
     let target_url = match normalize_outgoing_http_url(&state.outgoing_http_scheme, &raw_target) {
         Ok(url) => url,
         Err(e) => {
@@ -1545,26 +1541,14 @@ async fn proxy_request(
 
 /// Return a redirect response to the target volume server.
 fn redirect_request(info: &ProxyRequestInfo, target: &VolumeLocation, scheme: &str) -> Response {
-    // Build query string: preserve collection, add proxied=true, drop readDeleted (Go parity)
-    let mut query_params = Vec::new();
-    if !info.original_query.is_empty() {
-        for param in info.original_query.split('&') {
-            if let Some((key, value)) = param.split_once('=')
-                && key == "collection"
-            {
-                query_params.push(format!("collection={}", value));
-            }
-            // Intentionally drop readDeleted and other params (Go parity)
-        }
-    }
-    query_params.push("proxied=true".to_string());
-    let query = query_params.join("&");
-
     // Defensively strip a `.grpcPort` suffix in case target.url carries it.
     let target_http = to_http_address(&target.url);
+    // The client keeps its path and query, jwt and resizing included.
     let raw_target = format!(
-        "{}/{},{}?{}",
-        target_http, info.vid_str, info.fid_str, query
+        "{}/{}?{}",
+        target_http,
+        info.path.trim_start_matches('/'),
+        proxied_query(&info.original_query)
     );
     let location = match normalize_outgoing_http_url(scheme, &raw_target) {
         Ok(url) => url,
@@ -1869,7 +1853,8 @@ async fn read_and_respond(
             return head_from_meta_response(&info, response_headers);
         }
         ReadStrategy::RangeFromSource(info) => {
-            return match range.as_deref() {
+            let total = info.data_size as i64;
+            return match range.as_deref().filter(|r| !ignores_range(r, total)) {
                 Some(range) => {
                     range_from_source_response(
                         &state,
@@ -1880,7 +1865,7 @@ async fn read_and_respond(
                     )
                     .await
                 }
-                // If-Range dropped the range; serve the whole content.
+                // The range is dropped or ignored; serve the whole content.
                 None => stream_response(&state, info, response_headers, track_download),
             };
         }
@@ -1991,7 +1976,6 @@ async fn proxy_missing_volume(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    // For redirect, fid must be stripped of extension (Go parity: parseURLPath returns raw fid).
     let info = match build_proxy_request_info(path, request_headers, &query_string, method) {
         Some(info) => info,
         None => return StatusCode::NOT_FOUND.into_response(),
@@ -2838,7 +2822,7 @@ fn buffered_response(
         return (StatusCode::OK, response_headers).into_response();
     }
 
-    if let Some(range) = range {
+    if let Some(range) = range.filter(|r| !ignores_range(r, data.len() as i64)) {
         return handle_range_request(
             range,
             &data,
@@ -2949,6 +2933,13 @@ fn sum_ranges_size(ranges: &[HttpRange]) -> i64 {
     })
 }
 
+/// Whether the whole content answers this Range, as in Go's ProcessRangeRequest:
+/// it names no range, or ranges with more bytes in total than the content.
+fn ignores_range(range_str: &str, total: i64) -> bool {
+    parse_range_header(range_str, total)
+        .is_ok_and(|ranges| ranges.is_empty() || sum_ranges_size(&ranges) > total)
+}
+
 fn range_content_range(r: HttpRange, total: i64) -> String {
     format!("bytes {}-{}/{}", r.start, r.start + r.length - 1, total)
 }
@@ -2983,7 +2974,8 @@ fn handle_range_request(
 }
 
 /// Range reply over an object of `total` bytes; `read` appends `[start, end)`
-/// of it and is called only for the ranges actually served.
+/// of it and is called only for the ranges actually served. The caller serves
+/// a Range that `ignores_range` itself.
 fn handle_range_request_with(
     range_str: &str,
     total: i64,
@@ -3003,15 +2995,6 @@ fn handle_range_request_with(
             return range_error_response(headers, msg);
         }
     };
-
-    // Go's ProcessRangeRequest returns nil (empty body) for empty or oversized ranges
-    if ranges.is_empty() {
-        return (StatusCode::OK, headers).into_response();
-    }
-
-    if sum_ranges_size(&ranges) > total {
-        return (StatusCode::OK, headers).into_response();
-    }
 
     if ranges.len() == 1 {
         let r = ranges[0];
@@ -3092,14 +3075,6 @@ fn handle_range_request_from_source(
             return range_error_response(headers, msg);
         }
     };
-
-    if ranges.is_empty() {
-        return (StatusCode::OK, headers).into_response();
-    }
-
-    if sum_ranges_size(&ranges) > total {
-        return (StatusCode::OK, headers).into_response();
-    }
 
     let block_crcs = if ranges.iter().any(|r| r.start != 0 || r.length != total) {
         match info.verify_checksum(chunk_size) {
@@ -3399,17 +3374,38 @@ fn maybe_resize_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8
             )
         }
         "fit" => img.resize(width, height, image::imageops::FilterType::Lanczos3),
-        "fill" => img.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3),
+        "fill" => fill_image(&img, width, height),
         _ => {
             if width > 0 && height > 0 && width == height && src_w != src_h {
-                img.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3)
+                fill_image(&img, width, height)
             } else {
-                img.resize(width, height, image::imageops::FilterType::Lanczos3)
+                img.resize_exact(
+                    width.min(src_w),
+                    height.min(src_h),
+                    image::imageops::FilterType::Lanczos3,
+                )
             }
         }
     };
 
     encode_image(&resized, ext).unwrap_or_else(|| data.to_vec())
+}
+
+/// Crops the center of `img` to the box's aspect ratio and scales the crop down
+/// to the box, never up, so no step is larger than the source.
+fn fill_image(img: &image::DynamicImage, width: u32, height: u32) -> image::DynamicImage {
+    let (src_w, src_h) = (img.width(), img.height());
+    let (mut crop_w, mut crop_h) = (src_w, src_h);
+    if f64::from(src_w) * f64::from(height) < f64::from(src_h) * f64::from(width) {
+        crop_h = ((f64::from(src_w) * f64::from(height) / f64::from(width)).round() as u32).max(1);
+    } else {
+        crop_w = ((f64::from(src_h) * f64::from(width) / f64::from(height)).round() as u32).max(1);
+    }
+    let cropped = img.crop_imm((src_w - crop_w) / 2, (src_h - crop_h) / 2, crop_w, crop_h);
+    if crop_w <= width && crop_h <= height {
+        return cropped;
+    }
+    cropped.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
 }
 
 fn maybe_crop_image(data: &[u8], ext: &str, query: &ReadQueryParams) -> Vec<u8> {
@@ -4723,7 +4719,8 @@ async fn store_upload(
         let state_clone = state.clone();
         let path_clone = path.clone();
         let query_clone = match replica_jwt {
-            Some(_) => without_query_jwt(&query),
+            // Replicas read a query jwt before the Authorization header.
+            Some(_) => without_query_field(&query, "jwt"),
             None => query.clone(),
         };
         let mut overrides = vec![("ts", n.last_modified.to_string())];
@@ -5967,11 +5964,10 @@ async fn try_expand_chunk_manifest(
         if exceeds_expansion_limit(sum as u64) {
             return Some(manifest_too_large());
         }
-    } else if let Some(range) = get_range {
+    } else if let Some(range) = get_range.filter(|r| !ignores_range(r, sum)) {
         let parsed = parse_range_header(range, sum);
         let fetch = match &parsed {
             Err(_) => false,
-            Ok(ranges) if ranges.is_empty() || sum_ranges_size(ranges) > sum => false,
             Ok(ranges) => {
                 let covered = sum_ranges_size(ranges);
                 if covered > 0 && exceeds_expansion_limit(covered as u64) {
@@ -6836,6 +6832,68 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn test_resize_image_by_both_sides_stays_within_the_source() {
+        let mut src = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(200, 100)
+            .write_to(&mut src, image::ImageFormat::Png)
+            .unwrap();
+        for (width, height, mode, want) in [
+            (150, 150, None, (100, 100)),
+            (150, 150, Some("fill"), (100, 100)),
+            (150, 150, Some("fit"), (150, 75)),
+            (100, 80, None, (100, 80)),
+            (100, 80, Some("fill"), (100, 80)),
+            (100, 80, Some("fit"), (100, 50)),
+            (199, 200, None, (199, 100)),
+            (100000, 99, None, (200, 99)),
+            (100000, 99, Some("fill"), (200, 1)),
+            (100000, 99, Some("fit"), (198, 99)),
+            (99, 100000, None, (99, 100)),
+            (99, 100000, Some("fill"), (1, 100)),
+        ] {
+            let query = ReadQueryParams {
+                width: Some(width),
+                height: Some(height),
+                mode: mode.map(str::to_string),
+                ..Default::default()
+            };
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let img = image::load_from_memory(&resized).unwrap();
+            assert_eq!(
+                (img.width(), img.height()),
+                want,
+                "width={width} height={height} mode={mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resize_image_from_a_narrow_source() {
+        let mut src = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(10000, 10)
+            .write_to(&mut src, image::ImageFormat::Png)
+            .unwrap();
+        for (width, height, mode, want) in [
+            (100, 100, Some("fill"), (10, 10)),
+            (9999, 10000, None, (9999, 10)),
+        ] {
+            let query = ReadQueryParams {
+                width: Some(width),
+                height: Some(height),
+                mode: mode.map(str::to_string),
+                ..Default::default()
+            };
+            let resized = maybe_resize_image(src.get_ref(), ".png", &query);
+            let img = image::load_from_memory(&resized).unwrap();
+            assert_eq!(
+                (img.width(), img.height()),
+                want,
+                "width={width} height={height} mode={mode:?}"
+            );
+        }
+    }
+
     /// A replica that reads the forward and never answers. Each request's
     /// first line is sent on the returned channel.
     async fn spawn_silent_replica() -> (
@@ -7002,7 +7060,7 @@ pub(crate) mod tests {
         assert_eq!(claims.fid.as_deref(), Some("1,01ab"));
         assert!(claims.exp.is_some());
         assert_eq!(
-            without_query_jwt("jwt=stale&%6Awt=x&ts=1&xjwt=y"),
+            without_query_field("jwt=stale&%6Awt=x&ts=1&xjwt=y", "jwt"),
             "ts=1&xjwt=y"
         );
     }
@@ -7763,8 +7821,6 @@ pub(crate) mod tests {
             original_headers: HeaderMap::new(),
             original_query: "collection=photos&readDeleted=true".to_string(),
             path: "/3,01637037d6".to_string(),
-            vid_str: "3".to_string(),
-            fid_str: "01637037d6".to_string(),
         };
         let target = VolumeLocation {
             url: "volume.internal:8080".to_string(),
@@ -7778,7 +7834,7 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
         assert_eq!(
             response.headers().get(header::LOCATION).unwrap(),
-            "https://volume.internal:8080/3,01637037d6?collection=photos&proxied=true"
+            "https://volume.internal:8080/3,01637037d6?collection=photos&readDeleted=true&proxied=true"
         );
     }
 
@@ -7792,8 +7848,6 @@ pub(crate) mod tests {
             original_headers: HeaderMap::new(),
             original_query: String::new(),
             path: "/3,01637037d6".to_string(),
-            vid_str: "3".to_string(),
-            fid_str: "01637037d6".to_string(),
         };
         let target = VolumeLocation {
             url: "volume.internal:8080.18080".to_string(),
@@ -7811,20 +7865,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// Go redirects to `vid,fid` with the extension already stripped: its
-    /// `parseURLPath` case 2 splits `.jpg` off the fid and
-    /// `proxyReqToTargetServer` formats `"%s/%s,%s"` from what is left
-    /// (common.go:224-233, volume_server_handlers_read.go:128-137). Built from
-    /// the real `build_proxy_request_info` so the parse and the Location header
-    /// are covered together.
+    /// Go's TestRedirectKeepsPathAndQuery: the redirect asks the holder for
+    /// what the client asked, proxied=true stopping a second hop.
     #[test]
-    fn test_redirect_location_drops_extension_for_slash_form() {
-        let info =
-            build_proxy_request_info("/3/01637037d6.jpg", &HeaderMap::new(), "", &Method::GET)
-                .expect("parses");
-        assert_eq!(info.vid_str, "3");
-        assert_eq!(info.fid_str, "01637037d6");
-
+    fn test_redirect_location_keeps_path_and_query() {
         let target = VolumeLocation {
             url: "volume.internal:8080".to_string(),
             public_url: "volume.public:8080".to_string(),
@@ -7832,12 +7876,32 @@ pub(crate) mod tests {
             read_only: false,
             read_only_can_delete: false,
         };
-        let response = redirect_request(&info, &target, "http");
-        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
-        assert_eq!(
-            response.headers().get(header::LOCATION).unwrap(),
-            "http://volume.internal:8080/3,01637037d6?proxied=true"
-        );
+        for (path, query, location) in [
+            (
+                "/3,01637037d6.jpg",
+                "jwt=a.b.c&width=50&proxied=false",
+                "/3,01637037d6.jpg?jwt=a.b.c&width=50&proxied=true",
+            ),
+            (
+                "/3/01637037d6/my%20photo.jpg",
+                "dl=true",
+                "/3/01637037d6/my%20photo.jpg?dl=true&proxied=true",
+            ),
+            (
+                "/3,01637037d6",
+                "%70roxied=false&w%69dth=50",
+                "/3,01637037d6?w%69dth=50&proxied=true",
+            ),
+        ] {
+            let info = build_proxy_request_info(path, &HeaderMap::new(), query, &Method::GET)
+                .expect("parses");
+            let response = redirect_request(&info, &target, "http");
+            assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+            assert_eq!(
+                response.headers().get(header::LOCATION).unwrap(),
+                &format!("http://volume.internal:8080{location}")
+            );
+        }
     }
 
     type LookupAnswer =
@@ -8128,8 +8192,6 @@ pub(crate) mod tests {
             original_headers: HeaderMap::new(),
             original_query: String::new(),
             path: "/3,01637037d6".to_string(),
-            vid_str: "3".to_string(),
-            fid_str: "01637037d6".to_string(),
         };
         let target = VolumeLocation {
             url: addr.to_string(),
@@ -8206,8 +8268,6 @@ pub(crate) mod tests {
                 original_headers: HeaderMap::new(),
                 original_query: String::new(),
                 path: "/3,01637037d6".to_string(),
-                vid_str: "3".to_string(),
-                fid_str: "01637037d6".to_string(),
             };
             let response = proxy_request(&state, &info, &target).await;
             assert_eq!(response.status(), StatusCode::OK);
@@ -8261,8 +8321,6 @@ pub(crate) mod tests {
             original_headers: HeaderMap::new(),
             original_query: "proxied=false&collection=photos&proxied".to_string(),
             path: "/3,01637037d6".to_string(),
-            vid_str: "3".to_string(),
-            fid_str: "01637037d6".to_string(),
         };
         let response = proxy_request(&state, &info, &target).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -8361,8 +8419,6 @@ pub(crate) mod tests {
             original_headers,
             original_query: String::new(),
             path: "/3,01637037d6".to_string(),
-            vid_str: "3".to_string(),
-            fid_str: "01637037d6".to_string(),
         };
         let response = proxy_request(&streaming_test_state(), &info, &target).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -11843,7 +11899,7 @@ pub(crate) mod tests {
 
     /// Range is read as Go reads it: a byte its parseRange cannot parse is a
     /// 416, Unicode whitespace around a range is trimmed, an empty value is no
-    /// range, and HEAD ignores it.
+    /// range, nor are ranges with more bytes than the content, and HEAD ignores it.
     #[tokio::test]
     async fn test_get_range_header_is_read_as_go_reads_it() {
         const PLAIN: u64 = 0x6e7a_0501;
@@ -11876,9 +11932,13 @@ pub(crate) mod tests {
                 );
             }
 
-            let (status, _, body) = send_read(&state, Method::GET, path, Some(b"")).await;
-            assert_eq!(status, StatusCode::OK, "{path}");
-            assert_eq!(body, data, "{path}");
+            for range in ["", "bytes=", "bytes=0-,0-", "bytes=0-9,-10"] {
+                let (status, headers, body) =
+                    send_read(&state, Method::GET, path, Some(range.as_bytes())).await;
+                assert_eq!(status, StatusCode::OK, "{path} {range:?}");
+                assert_eq!(body, data, "{path} {range:?}");
+                assert_eq!(headers[header::CONTENT_LENGTH], data.len().to_string());
+            }
         }
     }
 
@@ -12003,6 +12063,10 @@ pub(crate) mod tests {
         let body = String::from_utf8(body).unwrap();
         assert!(body.contains("Content-Range: bytes 0-1/16\r\n\r\n01"));
         assert!(body.contains("Content-Range: bytes 14-15/16\r\n\r\nef"));
+
+        let (status, _, body) = send_read(&state, Method::GET, &path, Some(b"bytes=0-8,-8")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, data);
 
         let (status, headers, _) = send_read(&state, Method::GET, &path, Some(b"bytes=16-")).await;
         assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
@@ -12495,9 +12559,9 @@ pub(crate) mod tests {
         let (status, headers, body) =
             send_read(&state, Method::GET, &path, Some(b"bytes=0-7,0-7")).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.is_empty());
+        assert_eq!(body, b"0123456789");
         assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
-        assert_eq!(taken(&reads), vec![0]);
+        assert_eq!(taken(&reads), vec![1]);
     }
 
     /// A negative suffix makes the whole header invalid, so the read is

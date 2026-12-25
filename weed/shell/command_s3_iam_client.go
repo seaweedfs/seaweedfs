@@ -1,7 +1,10 @@
 package shell
 
 import (
+	"cmp"
 	"context"
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -42,4 +45,20 @@ func iamAdminAuthContext(ctx context.Context) context.Context {
 		return ctx
 	}
 	return metadata.AppendToOutgoingContext(ctx, "authorization", security.BearerPrefix+string(token))
+}
+
+// loadIamConfiguration returns the IAM configuration with its policies, which
+// GetConfiguration leaves out, or nil when there is none.
+func loadIamConfiguration(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) (*iam_pb.S3ApiConfiguration, error) {
+	resp, err := client.GetConfiguration(ctx, &iam_pb.GetConfigurationRequest{})
+	if err != nil || resp.Configuration == nil {
+		return nil, err
+	}
+	list, err := client.ListPolicies(ctx, &iam_pb.ListPoliciesRequest{})
+	if err != nil {
+		return nil, fmt.Errorf("list policies: %w", err)
+	}
+	resp.Configuration.Policies = list.Policies
+	slices.SortFunc(resp.Configuration.Policies, func(a, b *iam_pb.Policy) int { return cmp.Compare(a.Name, b.Name) })
+	return resp.Configuration, nil
 }

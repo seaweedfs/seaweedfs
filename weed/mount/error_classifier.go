@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
@@ -61,19 +62,6 @@ func grpcErrorToFuseStatus(err error) fuse.Status {
 	return fuse.EIO
 }
 
-// isStorageFullError reports whether a chunk upload failed because the cluster
-// has no writable volume left (disks full and volume growth failed). The
-// master's message reaches the mount as plain text inside
-// AssignVolumeResponse.Error, so match on text rather than a status code.
-func isStorageFullError(err error) bool {
-	if err == nil {
-		return false
-	}
-	errStr := strings.ToLower(err.Error())
-	return strings.Contains(errStr, "no writable volumes") ||
-		strings.Contains(errStr, "no free volumes")
-}
-
 // writeErrorToFuseStatus maps a dirty-page write/flush failure to the status
 // returned to the kernel: EDQUOT when the path is read-only (a bucket over
 // quota), ENOSPC when the cluster is out of space, EIO otherwise.
@@ -81,7 +69,7 @@ func writeErrorToFuseStatus(err error) fuse.Status {
 	if errors.Is(err, filer_pb.ErrReadOnly) {
 		return readOnlyStatus
 	}
-	if isStorageFullError(err) {
+	if operation.IsStorageFullError(err) {
 		return fuse.Status(syscall.ENOSPC)
 	}
 	return fuse.EIO

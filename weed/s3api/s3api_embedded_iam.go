@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -224,6 +225,7 @@ type (
 	iamCreatePolicyResponse             = iamlib.CreatePolicyResponse
 	iamDeletePolicyResponse             = iamlib.DeletePolicyResponse
 	iamListPoliciesResponse             = iamlib.ListPoliciesResponse
+	iamListEntitiesForPolicyResponse    = iamlib.ListEntitiesForPolicyResponse
 	iamGetPolicyResponse                = iamlib.GetPolicyResponse
 	iamListPolicyVersionsResponse       = iamlib.ListPolicyVersionsResponse
 	iamGetPolicyVersionResponse         = iamlib.GetPolicyVersionResponse
@@ -848,6 +850,65 @@ func (e *EmbeddedIamApi) DeletePolicy(ctx context.Context, values url.Values) (*
 	}
 	if err := e.credentialManager.DeletePolicy(ctx, policyName); err != nil {
 		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+	}
+	return resp, nil
+}
+
+// ListEntitiesForPolicy lists the users, groups and roles a managed policy is attached to.
+func (e *EmbeddedIamApi) ListEntitiesForPolicy(ctx context.Context, s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*iamListEntitiesForPolicyResponse, *iamError) {
+	resp := &iamListEntitiesForPolicyResponse{}
+	policyName, err := iamPolicyNameFromArn(values.Get("PolicyArn"))
+	if err != nil {
+		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+	}
+	filter, usage := values.Get("EntityFilter"), values.Get("PolicyUsageFilter")
+	if filter != "" && !slices.Contains(iam.EntityType_Values(), filter) {
+		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("invalid EntityFilter %q", filter)}
+	}
+	if usage != "" && !slices.Contains(iam.PolicyUsageType_Values(), usage) {
+		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("invalid PolicyUsageFilter %q", usage)}
+	}
+	if pathPrefix := values.Get("PathPrefix"); pathPrefix != "" && pathPrefix != "/" {
+		return resp, &iamError{Code: "NotImplemented", Error: fmt.Errorf("PathPrefix filtering is not supported yet")}
+	}
+	if e.credentialManager == nil {
+		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: fmt.Errorf("credential manager not configured")}
+	}
+	policy, err := e.credentialManager.GetPolicy(ctx, policyName)
+	if err != nil {
+		return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+	}
+	if policy == nil {
+		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found", policyName)}
+	}
+	// Nothing is used as a permissions boundary.
+	if usage == iam.PolicyUsageTypePermissionsBoundary {
+		return resp, nil
+	}
+
+	result := &resp.ListEntitiesForPolicyResult
+	if filter == "" || filter == iam.EntityTypeUser {
+		for _, ident := range s3cfg.Identities {
+			if slices.Contains(ident.PolicyNames, policyName) {
+				result.PolicyUsers = append(result.PolicyUsers, &iam.PolicyUser{UserName: &ident.Name})
+			}
+		}
+	}
+	if filter == "" || filter == iam.EntityTypeGroup {
+		for _, group := range s3cfg.Groups {
+			if slices.Contains(group.PolicyNames, policyName) {
+				result.PolicyGroups = append(result.PolicyGroups, &iam.PolicyGroup{GroupName: &group.Name})
+			}
+		}
+	}
+	if mgr := e.oidcIAMManager(); (filter == "" || filter == iam.EntityTypeRole) && mgr != nil && mgr.GetRoleStore() != nil {
+		roles, err := integration.RolesAttachingPolicy(ctx, mgr.GetRoleStore(), policyName)
+		if err != nil {
+			return resp, &iamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+		}
+		for _, name := range roles {
+			result.PolicyRoles = append(result.PolicyRoles, &iam.PolicyRole{RoleName: &name})
+		}
 	}
 	return resp, nil
 }
@@ -2821,7 +2882,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	action := values.Get("Action")
 	if e.readOnly {
 		switch action {
-		case "ListUsers", "ListAccessKeys", "GetAccessKeyLastUsed", "GetUser", "GetUserPolicy", "ListUserPolicies", "ListAttachedUserPolicies", "ListPolicies", "GetPolicy", "ListPolicyVersions", "GetPolicyVersion", "ListServiceAccounts", "GetServiceAccount",
+		case "ListUsers", "ListAccessKeys", "GetAccessKeyLastUsed", "GetUser", "GetUserPolicy", "ListUserPolicies", "ListAttachedUserPolicies", "ListPolicies", "GetPolicy", "ListEntitiesForPolicy", "ListPolicyVersions", "GetPolicyVersion", "ListServiceAccounts", "GetServiceAccount",
 			"GetGroup", "ListGroups", "ListAttachedGroupPolicies", "GetGroupPolicy", "ListGroupPolicies", "ListGroupsForUser",
 			"ListUserTags",
 			actionListOpenIDConnectProviders, actionGetOpenIDConnectProvider,
@@ -3084,6 +3145,13 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	case "GetPolicy":
 		var iamErr *iamError
 		response, iamErr = e.GetPolicy(ctx, values)
+		if iamErr != nil {
+			return nil, iamErr
+		}
+		changed = false
+	case "ListEntitiesForPolicy":
+		var iamErr *iamError
+		response, iamErr = e.ListEntitiesForPolicy(ctx, s3cfg, values)
 		if iamErr != nil {
 			return nil, iamErr
 		}

@@ -36,11 +36,10 @@ func (c *commandS3ConfigShow) HasTag(CommandTag) bool {
 
 func (c *commandS3ConfigShow) Do(args []string, commandEnv *CommandEnv, writer io.Writer) error {
 	return commandEnv.withIamClient(func(ctx context.Context, client iam_pb.SeaweedIdentityAccessManagementClient) error {
-		resp, err := client.GetConfiguration(ctx, &iam_pb.GetConfigurationRequest{})
+		cfg, err := loadIamConfiguration(ctx, client)
 		if err != nil {
 			return err
 		}
-		cfg := resp.Configuration
 		if cfg == nil {
 			fmt.Fprintln(writer, "No S3 IAM configuration found.")
 			return nil

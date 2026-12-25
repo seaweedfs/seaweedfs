@@ -2239,6 +2239,10 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		// are filling volumes faster than new ones are created. Like a volume
 		// short of upload budget, that is load to back off from.
 		return s3err.ErrTooManyRequest
+	case operation.IsStorageFullError(err):
+		// No growth can free a slot before the client gives up, so a
+		// retryable answer would only spend its retries.
+		return s3err.ErrStorageFull
 	default:
 		// A part copy's source can fail to decrypt mid-stream.
 		return MapKMSErrorToS3Error(err)

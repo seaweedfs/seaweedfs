@@ -154,6 +154,18 @@ type ListPoliciesResponse struct {
 	CommonResponse
 }
 
+// ListEntitiesForPolicyResponse is the response for ListEntitiesForPolicy action.
+type ListEntitiesForPolicyResponse struct {
+	XMLName                     xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ListEntitiesForPolicyResponse"`
+	ListEntitiesForPolicyResult struct {
+		PolicyGroups []*iam.PolicyGroup `xml:"PolicyGroups>member"`
+		PolicyUsers  []*iam.PolicyUser  `xml:"PolicyUsers>member"`
+		PolicyRoles  []*iam.PolicyRole  `xml:"PolicyRoles>member"`
+		IsTruncated  bool               `xml:"IsTruncated"`
+	} `xml:"ListEntitiesForPolicyResult"`
+	CommonResponse
+}
+
 // GetPolicyResponse is the response for GetPolicy action.
 type GetPolicyResponse struct {
 	XMLName         xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ GetPolicyResponse"`

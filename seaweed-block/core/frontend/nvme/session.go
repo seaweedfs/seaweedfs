@@ -336,7 +336,7 @@ func (s *Session) advanceSQHD() {
 func (s *Session) dispatchFromRx(ctx context.Context, req *Request) error {
 	cmd := &req.capsule
 	if cmd.OpCode == adminFabric {
-		return s.handleFabric(req)
+		return s.handleFabric(ctx, req)
 	}
 	if !s.connected.Load() {
 		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidOpcode, true)
@@ -514,6 +514,7 @@ func (s *Session) dispatchIO(ctx context.Context, req *Request) {
 		s.handleWrite(ctx, req)
 	case ioFlush:
 		s.recordFlushCommand()
+		acked, _ := s.ctrl.unsyncedWrites()
 		// T3b wire: dispatch to IOHandler.Handle which calls
 		// Backend.Sync(ctx) — error propagates to CapsuleResp
 		// status instead of silent Success.
@@ -521,7 +522,9 @@ func (s *Session) dispatchIO(ctx context.Context, req *Request) {
 			Opcode: req.capsule.OpCode,
 			NSID:   req.capsule.NSID,
 		})
-		if res.AsError() != nil {
+		if res.AsError() == nil {
+			s.ctrl.noteSynced(acked)
+		} else {
 			// CQEs carry status, not the backend's diagnostic. Keep the reason
 			// at the real session boundary so host fsync EIO can be attributed.
 			if s.logger != nil {
@@ -671,19 +674,21 @@ func (s *Session) handleWrite(ctx context.Context, req *Request) {
 			s.logger.Printf("nvme: Write failed qid=%d nsid=%d lba=%d blocks=%d sct=%#x sc=%#x elapsed=%s reason=%q", s.qid, req.capsule.NSID, req.capsule.Lba(), req.capsule.LbaLength(), res.SCT, res.SC, time.Since(arrival), res.Reason)
 		}
 		req.resp.Status = s.completionStatus(res)
+	} else {
+		s.ctrl.noteWrite()
 	}
 	s.enqueueResponse(&response{resp: req.resp, writeCompletion: true, queuedAt: time.Now()})
 }
 
 // ---------- Fabric ----------
 
-func (s *Session) handleFabric(req *Request) error {
+func (s *Session) handleFabric(ctx context.Context, req *Request) error {
 	cmd := &req.capsule
 	switch cmd.FCType {
 	case fcPropertyGet:
 		return s.handlePropertyGet(req)
 	case fcPropertySet:
-		return s.handlePropertySet(req)
+		return s.handlePropertySet(ctx, req)
 	case fcDisconnect:
 		return s.handleDisconnect(req) // BUG-002
 	}
@@ -796,6 +801,16 @@ func (s *Session) handleIOConnect(req *Request, cd *ConnectData, qid, queueSize 
 		if s.logger != nil {
 			s.logger.Printf("nvme: IO Connect CNTLID=%d SubNQN mismatch: got %q want %q",
 				cd.CNTLID, cd.SubNQN, ctrl.subNQN)
+		}
+		req.resp.Status = MakeStatusField(SCTCommandSpecific,
+			SCConnectInvalidHost, true)
+		s.enqueueResponse(&response{resp: req.resp})
+		return nil
+	}
+	if cd.HostNQN != ctrl.hostNQN {
+		if s.logger != nil {
+			s.logger.Printf("nvme: IO Connect CNTLID=%d HostNQN mismatch: got %q want %q",
+				cd.CNTLID, cd.HostNQN, ctrl.hostNQN)
 		}
 		req.resp.Status = MakeStatusField(SCTCommandSpecific,
 			SCConnectInvalidHost, true)
@@ -923,7 +938,7 @@ func (s *Session) handleDisconnect(req *Request) error {
 func (s *Session) close() {
 	if s.closed.CompareAndSwap(false, true) {
 		if s.qid == 0 && s.ctrl != nil && s.target != nil {
-			s.target.releaseAdminController(s.ctrl.cntlID)
+			s.target.releaseAdminController(s.ctrl)
 		}
 		_ = s.conn.Close()
 	}

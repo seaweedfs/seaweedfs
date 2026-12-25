@@ -12,12 +12,15 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // lostNameRun is /tmp, looked up here and with no handle open, in a directory
@@ -622,6 +625,107 @@ func TestFlushOfALinkNameAPeerTook(t *testing.T) {
 		}
 		wantStored(t, r.fake, "other", chunks, links)
 	}
+}
+
+// sends counts the creates and updates the filer got.
+func (r *lostNameRun) sends() int {
+	r.fake.mu.Lock()
+	defer r.fake.mu.Unlock()
+	return r.fake.creates + r.fake.updates
+}
+
+// Another client takes one name of a hard-linked file and renames the other, and
+// a flush runs before the events are here. The handle must not go to the name
+// that is gone from the filer as well: the flush would fail there, and the event
+// of the rename would not find it.
+func TestFlushOfALinkThatLostBothNames(t *testing.T) {
+	remove := func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse { return peerDelete(r.T, r.fake, "other") }
+	replace := func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse {
+		r.putNew()
+		return r.renameOnFiler("new", "other", 77)
+	}
+	for _, tc := range []struct {
+		what  string
+		names []string
+		take  func(r *lostNameRun) *filer_pb.SubscribeMetadataResponse
+		flush bool // between the two changes
+		lag   bool // the mount's filer has not applied the take
+	}{
+		{"removed", []string{"other", "tmp"}, remove, false, false},
+		{"removed before a flush", []string{"other", "tmp"}, remove, true, false},
+		{"replaced before a flush", []string{"other", "tmp"}, replace, true, false},
+		{"removed, with a third name", []string{"other", "third", "tmp"}, remove, true, false},
+		{"removed, behind a lagging filer", []string{"other", "tmp"}, remove, false, true},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			r := newLostNameRun(t)
+			links := int32(len(tc.names))
+			r.fake.mu.Lock()
+			for _, name := range tc.names {
+				linked := r.fake.resolve("tmp")
+				linked.Name, linked.HardLinkId, linked.HardLinkCounter = name, []byte("id of a hard link"), links
+				r.fake.store(linked)
+			}
+			r.fake.mu.Unlock()
+			for _, name := range tc.names {
+				r.cache(name)
+				r.wfs.inodeToPath.Lookup(util.FullPath("/"+name), 1, false, true, r.inode, true)
+			}
+			fh, flush := r.openForAWhile("fsync")
+			if tc.lag {
+				owner := r.wfs.option.FilerAddresses[0]
+				startFakeFiler(t, r.wfs, &laggingLinkFiler{hardLinkFiler: r.fake, stale: map[string]*filer_pb.Entry{"other": r.fake.stored("other")}})
+				r.wfs.lockClient = cluster.NewLockClient(nil, r.wfs.option.FilerAddresses[0])
+				r.wfs.lockClient.SetRing([]pb.ServerAddress{owner}, 1)
+			}
+			taken := tc.take(r)
+			chunks := 2
+			if tc.flush {
+				if code := flush(); code != fuse.OK {
+					t.Fatalf("the first fsync: %v", code)
+				}
+				chunks++
+				fh.UpdateEntry(func(e *filer_pb.Entry) {
+					e.Chunks = append(e.Chunks, linkHandleChunk(3, 200))
+					e.Attributes.FileSize = 300
+				})
+				fh.dirtyMetadata.Store(true)
+			}
+			renamed := r.renameOnFiler("tmp", "final", 77)
+			delivered := make(chan struct{})
+			time.AfterFunc(20*time.Millisecond, func() {
+				defer close(delivered)
+				deliverPeerDelete(t, r.wfs, taken)
+				deliverPeerDelete(t, r.wfs, renamed)
+			})
+			sent := r.sends()
+			code := flush()
+			<-delivered
+			// Refused at tmp, then stored at final, where the link count changed.
+			if sent = r.sends() - sent; code != fuse.OK || sent > 3 {
+				t.Fatalf("fsync after the rename: %v with %d sends, want OK with 3", code, sent)
+			}
+			wantStored(t, r.fake, "final", chunks, links-1)
+			names := r.wfs.inodeToPath.GetAllPaths(r.inode)
+			if len(names) != len(tc.names)-1 || !slices.Contains(names, "/final") || slices.Contains(names, "/other") {
+				t.Fatalf("the file has the names %v here", names)
+			}
+		})
+	}
+}
+
+// laggingLinkFiler has not applied the owner's changes to the names in stale.
+// It passes every other call to the owner.
+type laggingLinkFiler struct {
+	*hardLinkFiler
+	stale map[string]*filer_pb.Entry
+}
+
+func (s *laggingLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if entry := s.stale[r.Name]; entry != nil {
+		return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}, nil
+	}
+	return s.hardLinkFiler.LookupDirectoryEntry(ctx, r)
 }
 
 // Controls: the flush fails as before, and at once unless an event may explain

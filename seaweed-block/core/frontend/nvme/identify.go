@@ -41,6 +41,9 @@ import (
 	"math/bits"
 )
 
+// firmwareRevision is Identify Controller's FR and the firmware slot log's FRS1.
+const firmwareRevision = "0001"
+
 // handleAdminIdentify decodes the CNS value from CDW10 and
 // dispatches to the matching builder. Unknown CNS values return
 // InvalidField (Generic SC=0x02) without reaching a builder.
@@ -96,7 +99,7 @@ func (s *Session) buildIdentifyController() []byte {
 	copyPaddedWithSpace(buf[24:64], "SeaweedFS V3 BlockVol")
 
 	// bytes 64-71: Firmware Revision (8 bytes, space-padded ASCII).
-	copyPaddedWithSpace(buf[64:72], "0001")
+	copyPaddedWithSpace(buf[64:72], firmwareRevision)
 
 	// byte 72: RAB (Recommended Arbitration Burst)
 	buf[72] = 6

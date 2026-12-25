@@ -161,10 +161,12 @@ func (t *Target) lookupAdminController(id uint16) *adminController {
 // the session's existing ctrl reference; they do not re-validate
 // against the registry per-command (performance + race-window
 // tradeoff documented here for the T3 review).
-func (t *Target) releaseAdminController(id uint16) {
+func (t *Target) releaseAdminController(ctrl *adminController) {
 	t.ctrlMu.Lock()
 	defer t.ctrlMu.Unlock()
-	delete(t.ctrls, id)
+	if t.ctrls[ctrl.cntlID] == ctrl {
+		delete(t.ctrls, ctrl.cntlID)
+	}
 }
 
 // ConnectedHosts is how many hosts are connected now: the live admin

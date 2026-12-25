@@ -58,8 +58,9 @@ type InitiateMultipartUploadResult struct {
 // getRequestScheme determines the URL scheme (http or https) from the request
 // Checks X-Forwarded-Proto header first (for proxies), then TLS state
 func getRequestScheme(r *http.Request) string {
-	// Check X-Forwarded-Proto header for proxied requests
-	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
+	// Several proxies may each have added theirs, the first is the client's.
+	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	if proto = strings.ToLower(strings.TrimSpace(proto)); proto == "http" || proto == "https" {
 		return proto
 	}
 	// Check if connection is TLS
@@ -686,6 +687,11 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			})
 
 			found = true
+		}
+	}
+	if value := lookupHeaderOrQuery(r, parseRequestQuery(r), s3_constants.AmzMpObjectSize); value != "" {
+		if size, err := strconv.ParseInt(value, 10, 64); err != nil || size != offset {
+			return nil, nil, s3err.ErrInvalidRequest
 		}
 	}
 	// GET refuses a non-empty object with no chunks, so a layout of holes only
