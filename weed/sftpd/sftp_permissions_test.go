@@ -951,10 +951,12 @@ func TestListAndRemoveSymlinks(t *testing.T) {
 					t.Errorf("remove %s: %v", name, err)
 				}
 			}
-			for i, req := range fake.deleteRequests() {
-				if want := []string{"relative", "dangling"}[i]; req.Name != want {
-					t.Errorf("deleted %s, want %s", req.Name, want)
-				}
+			var deleted []string
+			for _, req := range fake.deleteRequests() {
+				deleted = append(deleted, req.Name)
+			}
+			if strings.Join(deleted, " ") != "relative dangling" {
+				t.Errorf("deleted %v, want both links", deleted)
 			}
 		})
 	}
