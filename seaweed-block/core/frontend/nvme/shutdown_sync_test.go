@@ -19,9 +19,10 @@ func TestNormalShutdownCompletesOnlyAfterTheBackendSync(t *testing.T) {
 	const enabled, normal, abrupt = 0x00460001, 1 << 14, 2 << 14
 	var logs bytes.Buffer
 	b := &flushErrorBackend{Backend: testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1"}), syncErr: errors.New("injected Sync failure")}
+	counted := &syncCountingBackend{Backend: b}
 	s := &Session{
 		ctrl:    newAdminController(1, "nqn.test", "nqn.host", "v1"),
-		handler: NewIOHandler(HandlerConfig{Backend: b}),
+		handler: NewIOHandler(HandlerConfig{Backend: counted}),
 		logger:  log.New(&logs, "", 0),
 		respCh:  make(chan *response, 8),
 		done:    make(chan struct{}),
@@ -53,9 +54,10 @@ func TestNormalShutdownCompletesOnlyAfterTheBackendSync(t *testing.T) {
 	}
 	setCC(0)
 	setCC(enabled)
-	b.syncErr = errors.New("injected Sync failure")
-	if csts := setCC(enabled | abrupt); csts != 0x9 {
-		t.Fatalf("abrupt shutdown: CSTS=0x%x want 0x9 (complete without a Sync)", csts)
+	s.ctrl.noteWrite()
+	syncs := counted.syncs.Load()
+	if csts := setCC(enabled | abrupt); csts != 0x9 || counted.syncs.Load() != syncs {
+		t.Fatalf("abrupt shutdown: CSTS=0x%x Syncs=%d, want 0x9 without a Sync", csts, counted.syncs.Load()-syncs)
 	}
 }
 
