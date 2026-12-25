@@ -63,7 +63,13 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csipb.CreateVo
 		if errors.Is(err, ErrVolumeConflict) {
 			return nil, status.Errorf(codes.AlreadyExists, "volume %q already exists with different spec", spec.VolumeID)
 		}
-		return nil, status.Errorf(codes.Internal, "create volume intent: %v", err)
+		// The code says whether the create may still be in progress, so
+		// blockmaster's own is kept.
+		code := status.Code(err)
+		if code == codes.Unknown {
+			code = codes.Internal
+		}
+		return nil, status.Errorf(code, "create volume intent: %v", err)
 	}
 	if s.registrar != nil {
 		if err := s.registrar.EnsureVolumeObject(ctx, created); err != nil {
