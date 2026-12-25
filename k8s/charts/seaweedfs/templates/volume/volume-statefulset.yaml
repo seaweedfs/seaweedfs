@@ -212,9 +212,6 @@ spec:
                 {{- if $volume.imagesFixOrientation }}
                 -images.fix.orientation \
                 {{- end }}
-                {{- if and $volume.pulseSeconds (not $volume.rust) }}
-                -pulseSeconds={{ $volume.pulseSeconds }} \
-                {{- end }}
                 {{- if $volume.index }}
                 -index={{ $volume.index }} \
                 {{- end }}
