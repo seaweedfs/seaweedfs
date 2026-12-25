@@ -32,7 +32,7 @@ func TestVacuumVolumeNeedsAKnownReplica(t *testing.T) {
 	master := &vacuumTestMaster{
 		volumeAccessTestMaster: volumeAccessTestMaster{topology: volumeAccessTestTopology(&master_pb.DataNodeInfo{
 			Id:        "node-a",
-			DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 7}}}},
+			DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 7}, {Id: 0}}}},
 		})},
 		vacuums: make(chan *master_pb.VacuumVolumeRequest, 8),
 	}

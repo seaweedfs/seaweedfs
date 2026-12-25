@@ -463,6 +463,9 @@ func (s *AdminServer) VacuumVolume(volumeID int, server string) error {
 		return fmt.Errorf("volume ID out of range: %d", volumeID)
 	}
 	// The master succeeds for an id it does not have, and reads id 0 as every volume.
+	if volumeID == 0 {
+		return fmt.Errorf("volume 0 %w on server %s", ErrVolumeNotFound, server)
+	}
 	var topology *master_pb.TopologyInfo
 	if err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
 		resp, err := client.VolumeList(context.Background(), &master_pb.VolumeListRequest{VolumeIds: []uint32{uint32(volumeID)}})
