@@ -1280,10 +1280,12 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 				f.fs.deleteChunks(append(f.saved, manifests...))
 				return err
 			}
-			// like open(2) on an existing file, an overwrite keeps the mode
-			// and owner of the file it replaces, as they are now; a zero
-			// mode is an entry written without one
-			if attr := stored.GetAttributes(); f.replacing && attr != nil {
+			// like open(2) on an existing file, a PUT keeps the mode and
+			// owner of the file it replaces, as they are now; a zero mode is
+			// an entry written without one. A COPY stores the file a copy to
+			// a new path would, as if webdav.Handler had deleted the old one
+			outcome, _ := f.requestContext().Value(putOutcomeKey{}).(*putOutcome)
+			if attr := stored.GetAttributes(); f.replacing && attr != nil && (outcome == nil || !outcome.copying) {
 				if mode := os.FileMode(attr.FileMode).Perm(); mode != 0 {
 					f.entry.Attributes.FileMode = uint32(mode)
 				}
@@ -1305,7 +1307,6 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 					}
 					// as the create at open would have: the filer decides
 					// under its path lock whether this replaced a file
-					outcome, _ := f.requestContext().Value(putOutcomeKey{}).(*putOutcome)
 					request := &filer_pb.CreateEntryRequest{
 						Directory:  dir,
 						Entry:      f.entry,

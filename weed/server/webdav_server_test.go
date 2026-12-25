@@ -664,28 +664,30 @@ func TestPutKeepsModeAndOwnerSetDuringUpload(t *testing.T) {
 	}
 }
 
-// A COPY onto a file keeps that file's mode and owner, not the source's.
-func TestCopyKeepsModeAndOwnerOfReplacedFile(t *testing.T) {
+// A COPY onto a file stores the source's mode and the gateway's owner, as a
+// COPY to a new path does, so a private source does not take the readers of
+// the file it replaces.
+func TestCopyOntoFileTakesSourceMode(t *testing.T) {
 	filer := newUploadFiler(t)
-	filer.files = map[string]bool{"/src": true, "/run.sh": true}
+	filer.files = map[string]bool{"/src": true, "/shared": true}
 	filer.existing = map[string]*filer_pb.Entry{
-		"/src":    {Name: "src", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Uid: 3000, Gid: 3001}},
-		"/run.sh": {Name: "run.sh", Attributes: &filer_pb.FuseAttributes{FileMode: 0750, Uid: 2000, Gid: 2001}},
+		"/src":    {Name: "src", Attributes: &filer_pb.FuseAttributes{FileMode: 0600, Uid: 3000, Gid: 3001}},
+		"/shared": {Name: "shared", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Uid: 2000, Gid: 2001}},
 	}
 	fs := newTestDavFS(t, filer)
 	fs.option.MaxMB, fs.option.Uid, fs.option.Gid = 1, 1000, 1001
 	req := httptest.NewRequest("COPY", "/src", nil)
-	req.Header.Set("Destination", "http://example.com/run.sh")
+	req.Header.Set("Destination", "http://example.com/shared")
 	rec := httptest.NewRecorder()
 	davHandler(fs).ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("COPY = %d, want 204", rec.Code)
 	}
-	if filer.req == nil || filer.req.Entry.Name != "run.sh" {
-		t.Fatalf("COPY stored %v, want run.sh", filer.req)
+	if filer.req == nil || filer.req.Entry.Name != "shared" {
+		t.Fatalf("COPY stored %v, want shared", filer.req)
 	}
-	if got := filer.req.Entry.Attributes; got.FileMode != 0750 || got.Uid != 2000 || got.Gid != 2001 {
-		t.Errorf("COPY stored %o %d:%d, want 750 2000:2001", got.FileMode, got.Uid, got.Gid)
+	if got := filer.req.Entry.Attributes; got.FileMode != 0600 || got.Uid != 1000 || got.Gid != 1001 {
+		t.Errorf("COPY stored %o %d:%d, want 600 1000:1001", got.FileMode, got.Uid, got.Gid)
 	}
 }
 
