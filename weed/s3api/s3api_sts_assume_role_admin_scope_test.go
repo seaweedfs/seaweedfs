@@ -192,9 +192,27 @@ func TestAssumeRole_SelfAssumptionKeepsScopeOfInlinePolicy(t *testing.T) {
 			assert.Equal(t, tt.createUser, iam.AuthorizeIamAction(withSession(iamPostRequest("")), session, "CreateUser", "new"), "CreateUser")
 			assert.Equal(t, tt.deleteUser, iam.AuthorizeIamAction(withSession(iamPostRequest("")), session, "DeleteUser", "victim"), "DeleteUser")
 
+			// The session follows what becomes of the user.
+			createUser := func() s3err.ErrorCode {
+				require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
+				return iam.AuthorizeIamAction(withSession(iamPostRequest("")), session, "CreateUser", "new")
+			}
+			if tt.document != "" {
+				_, iamErr := NewEmbeddedIamApi(iam.credentialManager, iam, false).ExecuteAction(ctx, url.Values{
+					"Action": {"PutUserPolicy"}, "UserName": {"dev"}, "PolicyName": {"p"}, "PolicyDocument": {strings.ReplaceAll(dataPlanePolicy, "s3:*", "s3:GetObject")},
+				}, false, "")
+				require.Nil(t, iamErr)
+				assert.Equal(t, s3err.ErrAccessDenied, createUser(), "narrower policy")
+				_, iamErr = NewEmbeddedIamApi(iam.credentialManager, iam, false).ExecuteAction(ctx, url.Values{
+					"Action": {"DeleteUserPolicy"}, "UserName": {"dev"}, "PolicyName": {"p"},
+				}, false, "")
+				require.Nil(t, iamErr)
+				assert.Equal(t, s3err.ErrAccessDenied, createUser(), "no policy")
+			}
 			require.NoError(t, iam.credentialManager.DeleteUser(ctx, "dev"))
-			require.NoError(t, iam.LoadS3ApiConfigurationFromCredentialManager())
-			assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(withSession(iamPostRequest("")), session, "CreateUser", "new"), "user is gone")
+			assert.Equal(t, s3err.ErrAccessDenied, createUser(), "no user")
+			require.NoError(t, iam.credentialManager.CreateUser(ctx, &iam_pb.Identity{Name: "dev"}))
+			assert.Equal(t, s3err.ErrAccessDenied, createUser(), "another user of that name")
 		})
 	}
 }

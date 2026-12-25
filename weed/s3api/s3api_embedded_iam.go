@@ -2981,20 +2981,22 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 		}
 		return s3err.ErrNone
 	}
-	// A session an administrator assumed for itself administers no more than
-	// that user does by now.
-	admin := identity
-	if selfAssumed, _ := identity.Claims["is_admin"].(bool); selfAssumed {
-		user, _ := identity.Claims["aws:username"].(string)
-		if admin = iam.lookupByIdentityName(user); admin == nil {
-			return s3err.ErrAccessDenied
-		}
-	}
-	if iam.adminFromInlinePolicy(admin) && !iam.evaluateIAMPolicies(r, admin, Action("iam:"+action), resource, "") {
-		return s3err.ErrAccessDenied
+	administers := func(admin *Identity) bool {
+		return admin.isAdmin() && !iam.adminFromInlinePolicy(admin) || iam.evaluateIAMPolicies(r, admin, Action("iam:"+action), resource, "")
 	}
 	if identity.isAdmin() {
-		return s3err.ErrNone
+		if administers(identity) {
+			return s3err.ErrNone
+		}
+		return s3err.ErrAccessDenied
+	}
+	// A session an administrator assumed for itself administers no more than
+	// that user does by now.
+	if selfAssumed, _ := identity.Claims["is_admin"].(bool); selfAssumed {
+		name, _ := identity.Claims["aws:username"].(string)
+		if user := iam.lookupByIdentityName(name); user == nil || !administers(user) {
+			return s3err.ErrAccessDenied
+		}
 	}
 	return iam.VerifyActionPermission(r, identity, Action("iam:"+action), resource, "")
 }
