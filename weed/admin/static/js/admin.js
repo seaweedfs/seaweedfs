@@ -210,7 +210,7 @@ function showErrorMessage(message) {
         <div class="d-flex">
             <div class="toast-body">
                 <i class="bi bi-exclamation-triangle me-2"></i>
-                ${message}
+                ${escapeHtml(message)}
             </div>
             <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button>
         </div>
@@ -250,7 +250,7 @@ function showSuccessMessage(message) {
         <div class="d-flex">
             <div class="toast-body">
                 <i class="bi bi-check-circle me-2"></i>
-                ${message}
+                ${escapeHtml(message)}
             </div>
             <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button>
         </div>
@@ -1251,7 +1251,7 @@ async function submitUploadFile() {
     if (!failure) {
         failure = result.uploaded === 0 ? 'All file uploads failed' : `Uploaded ${result.uploaded} file(s), ${result.failed} failed`;
     }
-    showErrorMessage(escapeHtml(failure));
+    showErrorMessage(failure);
     uploadStatus.innerHTML = `<div class="text-danger">${escapeHtml(failure)}</div>` +
         result.errors.slice(0, uploadListLimit).map(error => `<div class="text-break">${escapeHtml(error)}</div>`).join('') +
         (result.errors.length > uploadListLimit ? `<div>and ${result.errors.length - uploadListLimit} more</div>` : '');
@@ -1736,7 +1736,7 @@ function showFileViewer(data) {
                 <div class="modal-content">
                     <div class="modal-header">
                         <h5 class="modal-title" id="fileViewerModalLabel">
-                            <i class="bi bi-eye me-2"></i>File Viewer: ${file.name}
+                            <i class="bi bi-eye me-2"></i>File Viewer: ${escapeHtml(file.name)}
                         </h5>
                         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                     </div>
@@ -1744,7 +1744,7 @@ function showFileViewer(data) {
                         ${viewable ? createFileViewerContent(file, content) : createNonViewableContent(data.reason || 'File cannot be viewed')}
                     </div>
                     <div class="modal-footer">
-                        <button type="button" class="btn btn-primary" onclick="downloadFile('${file.full_path}')">
+                        <button type="button" class="btn btn-primary" data-path="${escapeHtml(file.full_path)}" onclick="downloadFile(this.dataset.path)">
                             <i class="bi bi-download me-1"></i>Download
                         </button>
                         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
@@ -1779,7 +1779,7 @@ function createFileViewerContent(file, content) {
         return `
             <div class="text-center">
                 <img src="${basePath('/api/files/download?path=' + encodeURIComponent(file.full_path) + '&inline=true')}"
-                     class="img-fluid" alt="${file.name}" style="max-height: 500px;">
+                     class="img-fluid" alt="${escapeHtml(file.name)}" style="max-height: 500px;">
             </div>
         `;
     } else if (file.mime.startsWith('text/') || file.mime === 'application/json' || file.mime === 'application/javascript') {
@@ -1788,7 +1788,7 @@ function createFileViewerContent(file, content) {
             <div class="mb-3">
                 <small class="text-muted">
                     <i class="bi bi-info-circle me-1"></i>
-                    Size: ${formatBytes(file.size)} | Type: ${file.mime}
+                    Size: ${formatBytes(file.size)} | Type: ${escapeHtml(file.mime)}
                 </small>
             </div>
             <pre><code class="language-${language}" style="max-height: 400px; overflow-y: auto;">${escapeHtml(content)}</code></pre>
@@ -1811,7 +1811,7 @@ function createNonViewableContent(reason) {
         <div class="text-center py-5">
             <i class="bi bi-file-earmark icon-3x text-muted mb-3"></i>
             <h5 class="text-muted">Cannot preview file</h5>
-            <p class="text-muted">${reason}</p>
+            <p class="text-muted">${escapeHtml(reason)}</p>
         </div>
     `;
 }
@@ -2053,7 +2053,7 @@ function escapeHtml(text) {
         '"': '&quot;',
         "'": '&#039;'
     };
-    return text.replace(/[&<>"']/g, function (m) { return map[m]; });
+    return String(text ?? '').replace(/[&<>"']/g, function (m) { return map[m]; });
 }
 
 

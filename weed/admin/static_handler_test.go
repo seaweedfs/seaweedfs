@@ -81,6 +81,27 @@ func TestStaticGzMirror(t *testing.T) {
 	}
 }
 
+// The viewer and the toasts are put together as HTML from the names and types
+// of files, which any S3 client chooses, and from messages that quote them.
+func TestAdminScriptEscapesFileNames(t *testing.T) {
+	script, err := os.ReadFile("static/js/admin.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, function := range []string{"showFileViewer(", "createFileViewerContent(", "createNonViewableContent(", "showErrorMessage(", "showSuccessMessage("} {
+		_, body, found := bytes.Cut(script, []byte("\nfunction "+function))
+		body, _, closed := bytes.Cut(body, []byte("\n}\n"))
+		if !found || !closed {
+			t.Fatalf("no function %s in admin.js", function)
+		}
+		for _, value := range []string{"${file.name}", "${file.full_path}", "${file.mime}", "${reason}", "${message}"} {
+			if bytes.Contains(body, []byte(value)) {
+				t.Errorf("%s inserts %s as HTML", function, value)
+			}
+		}
+	}
+}
+
 func fetchStatic(t *testing.T, path string, header map[string]string) *http.Response {
 	t.Helper()
 	req := httptest.NewRequest("GET", path, nil)

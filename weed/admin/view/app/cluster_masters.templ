@@ -195,7 +195,7 @@ templ ClusterMasters(data dash.ClusterMastersData) {
 			'<div class="modal-dialog modal-lg">' +
 			'<div class="modal-content">' +
 			'<div class="modal-header">' +
-			'<h5 class="modal-title"><i class="bi bi-award me-2"></i>Master Details: ' + address + '</h5>' +
+			'<h5 class="modal-title"><i class="bi bi-award me-2"></i>Master Details: ' + escapeHtml(address) + '</h5>' +
 			'<button type="button" class="btn-close" data-bs-dismiss="modal"></button>' +
 			'</div>' +
 			'<div class="modal-body">' +
@@ -203,18 +203,18 @@ templ ClusterMasters(data dash.ClusterMastersData) {
 			'<div class="col-md-6">' +
 			'<h6 class="text-primary"><i class="bi bi-info-circle me-1"></i>Basic Information</h6>' +
 			'<table class="table table-sm">' +
-			'<tr><td><strong>Address:</strong></td><td>' + address + '</td></tr>' +
+			'<tr><td><strong>Address:</strong></td><td>' + escapeHtml(address) + '</td></tr>' +
 			'<tr><td><strong>Role:</strong></td><td>' + 
 			(isLeader ? '<span class="badge bg-warning text-dark"><i class="bi bi-star me-1"></i>Leader</span>' :
 			'<span class="badge bg-secondary">Follower</span>') + '</td></tr>' +
-			'<tr><td><strong>Suffrage:</strong></td><td>' + (suffrage || 'N/A') + '</td></tr>' +
+			'<tr><td><strong>Suffrage:</strong></td><td>' + escapeHtml(suffrage || 'N/A') + '</td></tr>' +
 			'<tr><td><strong>Status:</strong></td><td><span class="badge bg-success">Active</span></td></tr>' +
 			'</table>' +
 			'</div>' +
 			'<div class="col-md-6">' +
 			'<h6 class="text-primary"><i class="bi bi-link me-1"></i>Quick Actions</h6>' +
 			'<div class="d-grid gap-2">' +
-			'<a href="//' + address + '" target="_blank" class="btn btn-outline-primary">' +
+			'<a href="//' + escapeHtml(address) + '" target="_blank" class="btn btn-outline-primary">' +
 			'<i class="bi bi-box-arrow-up-right me-1"></i>Open Master UI' +
 			'</a>' +
 			'</div>' +

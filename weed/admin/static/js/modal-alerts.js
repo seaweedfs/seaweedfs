@@ -157,7 +157,7 @@
         titleEl.textContent = title || config.title;
 
         // Update body - support HTML or text
-        if (isHtml || message.includes('<p>') || message.includes('<ul>')) {
+        if (isHtml) {
             bodyEl.innerHTML = message;
         } else {
             bodyEl.innerHTML = '<p class="mb-0">' + escapeHtml(message) + '</p>';
@@ -233,7 +233,7 @@
         }
 
         // Set message
-        if (isHtml || message.includes('<p>') || message.includes('<ul>')) {
+        if (isHtml) {
             bodyEl.innerHTML = message;
         } else {
             bodyEl.innerHTML = '<p class="mb-0">' + escapeHtml(message) + '</p>';
