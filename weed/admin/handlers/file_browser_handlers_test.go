@@ -380,6 +380,9 @@ func TestCreateFolderKeepsAnExistingEntry(t *testing.T) {
 		if w.Code != tc.want {
 			t.Errorf("folder %q: got %d, want %d (body: %s)", tc.name, w.Code, tc.want, w.Body.String())
 		}
+		if tc.want == http.StatusConflict && !strings.Contains(w.Body.String(), `"/buckets/b already exists"`) {
+			t.Errorf("folder %q: body %s does not name the existing path alone", tc.name, w.Body.String())
+		}
 	}
 
 	fileFiler.mu.Lock()

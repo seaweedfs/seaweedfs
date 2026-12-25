@@ -241,7 +241,7 @@ func (h *FileBrowserHandlers) CreateFolder(w http.ResponseWriter, r *http.Reques
 		return err
 	})
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
-		writeJSONError(w, http.StatusConflict, "Failed to create folder: "+fullPath+" already exists")
+		writeJSONError(w, http.StatusConflict, fullPath+" already exists")
 		return
 	}
 	if err != nil {
