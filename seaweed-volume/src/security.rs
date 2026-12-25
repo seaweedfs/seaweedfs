@@ -28,13 +28,13 @@ pub struct FileIdClaims {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fid: Option<String>,
 
-    /// Expiration time (Unix timestamp).
+    /// Expiration time (Unix timestamp), possibly fractional.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub exp: Option<u64>,
+    pub exp: Option<serde_json::Number>,
 
-    /// Not before (Unix timestamp).
+    /// Not before (Unix timestamp), possibly fractional.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub nbf: Option<u64>,
+    pub nbf: Option<serde_json::Number>,
 }
 
 /// Signing key wrapper (empty = security disabled).
@@ -69,7 +69,7 @@ pub fn gen_jwt(
     let claims = FileIdClaims {
         fid: Some(file_id.to_string()),
         exp: if expires_after_sec > 0 {
-            Some(now + expires_after_sec as u64)
+            Some((now + expires_after_sec as u64).into())
         } else {
             None
         },
@@ -85,6 +85,14 @@ pub fn gen_jwt(
     Ok(token)
 }
 
+/// Any HMAC algorithm and any audience, as the Go server accepts.
+fn hmac_validation() -> Validation {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.algorithms = vec![Algorithm::HS256, Algorithm::HS384, Algorithm::HS512];
+    validation.validate_aud = false;
+    validation
+}
+
 /// Decode and validate a JWT token.
 /// A token whose signature does not match `signing_key` is checked against
 /// each non-empty `previous_keys` entry, like Go's `security.DecodeJwt`.
@@ -97,7 +105,7 @@ pub fn decode_jwt(
         return Err(JwtError::NoSigningKey);
     }
 
-    let mut validation = Validation::new(Algorithm::HS256);
+    let mut validation = hmac_validation();
     // Match Go behavior: tokens without exp are accepted (Go's jwt-go does not require exp)
     // But if exp IS present, it must be valid (not expired).
     validation.required_spec_claims.clear();
@@ -143,9 +151,9 @@ pub fn is_expired_volume_jwt(
     #[derive(Deserialize)]
     struct ExpiredClaims {
         fid: Option<String>,
-        iat: Option<u64>,
+        iat: Option<f64>,
     }
-    let mut validation = Validation::new(Algorithm::HS256);
+    let mut validation = hmac_validation();
     validation.required_spec_claims.clear();
     validation.validate_exp = false;
     validation.validate_nbf = true;
@@ -163,7 +171,8 @@ pub fn is_expired_volume_jwt(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    data.claims.fid.as_deref() == Some(expected_fid) && data.claims.iat.is_none_or(|iat| iat <= now)
+    data.claims.fid.as_deref() == Some(expected_fid)
+        && data.claims.iat.is_none_or(|iat| iat.floor() <= now as f64)
 }
 
 // ============================================================================
@@ -533,6 +542,77 @@ mod tests {
         let key2 = SigningKey::from_string("secret2");
         let token = gen_jwt(&key1, 3600, "1,abc").unwrap();
         assert!(decode_jwt(&key2, &token, &[]).is_err());
+    }
+
+    #[test]
+    fn test_jwt_accepts_what_go_accepts() {
+        use base64::Engine;
+        use serde_json::json;
+        let key = SigningKey::from_string("secret");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (later, earlier) = (now + 600, now - 600);
+        let fid = "3,01637037d6";
+        let sign = |alg: Algorithm, key: &str, claims: serde_json::Value| {
+            let key = EncodingKey::from_secret(key.as_bytes());
+            encode(&Header::new(alg), &claims, &key).unwrap()
+        };
+        let guard = Guard::new(&[], key.clone(), 0, key.clone(), 0);
+
+        for alg in [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512] {
+            for claims in [
+                json!({"fid": fid}),
+                json!({"fid": fid, "exp": later}),
+                json!({"fid": fid, "exp": later as f64 + 0.5, "nbf": earlier as f64 + 0.5}),
+                json!({"fid": fid, "aud": "app"}),
+                json!({"fid": fid, "aud": ["app", "other"]}),
+            ] {
+                let token = sign(alg, "secret", claims.clone());
+                for write in [false, true] {
+                    let checked = guard.check_jwt_for_file(Some(&token), fid, write);
+                    assert!(checked.is_ok(), "{alg:?} {claims} write={write}");
+                }
+            }
+            for claims in [
+                json!({"fid": fid, "exp": earlier}),
+                json!({"fid": fid, "exp": earlier as f64 + 0.5, "aud": "app"}),
+                json!({"fid": fid, "nbf": later as f64 + 0.5}),
+                json!({"fid": fid, "exp": "soon"}),
+                json!({"fid": "3,02637037d6", "exp": later}),
+            ] {
+                let token = sign(alg, "secret", claims.clone());
+                for write in [false, true] {
+                    let checked = guard.check_jwt_for_file(Some(&token), fid, write);
+                    assert!(checked.is_err(), "{alg:?} {claims} write={write}");
+                }
+            }
+            let token = sign(alg, "other", json!({"fid": fid}));
+            assert!(guard.check_jwt_for_file(Some(&token), fid, true).is_err());
+        }
+
+        // No signature, or a public-key algorithm.
+        let part = |value: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        };
+        let signed = sign(Algorithm::HS256, "secret", json!({"fid": fid}));
+        let signature = signed.rsplit('.').next().unwrap();
+        for (alg, signature) in [("none", ""), ("RS256", signature)] {
+            let token = format!(
+                "{}.{}.{signature}",
+                part(json!({"alg": alg, "typ": "JWT"})),
+                part(json!({"fid": fid}))
+            );
+            assert!(decode_jwt(&key, &token, &[]).is_err(), "{alg}");
+        }
+
+        let token = sign(
+            Algorithm::HS512,
+            "secret",
+            json!({"fid": fid, "exp": earlier as f64 + 0.5, "iat": earlier as f64 - 0.5, "aud": "app"}),
+        );
+        assert!(is_expired_volume_jwt(&key, &token, fid, &[]));
     }
 
     #[test]
