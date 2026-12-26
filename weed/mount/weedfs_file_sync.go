@@ -183,7 +183,7 @@ func (wfs *WFS) flushAndFollow(fh *FileHandle, uid, gid uint32, allowAsync bool)
 		if fh.givenUp.Load() != givenUp {
 			return fuse.EIO
 		}
-		if code != fuse.EIO || moves == maxContentFlushMerges || !wfs.awaitTakenName(fh, name) {
+		if code != fuse.EIO || moves == maxFlushMoves || !wfs.awaitTakenName(fh, name) {
 			return code
 		}
 	}
@@ -405,7 +405,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	// attempt resolves; each one gives up a name this mount knew. With the
 	// budget spent, a later flush publishes through that name.
 	var moved *linkNameRemovedError
-	for attempt := 0; attempt < maxContentFlushMerges && errors.As(err, &moved) && !commit.spent(); attempt++ {
+	for attempt := 0; attempt < maxFlushMoves && errors.As(err, &moved) && !commit.spent(); attempt++ {
 		err = wfs.flushMetadataThrough(ctx, fh, dir, name, uid, gid, commit, moved.refused, publications...)
 	}
 	return err
@@ -1225,7 +1225,11 @@ func peerChangedChunks(stored, base, local *filer_pb.Entry) bool {
 }
 
 // maxContentFlushMerges bounds how often one flush rebases onto a moving entry.
-const maxContentFlushMerges = 3
+// The flush's commitBudget bounds the time.
+const maxContentFlushMerges = 30
+
+// maxFlushMoves bounds how often one flush follows its file to another name.
+const maxFlushMoves = 3
 
 // mergeContentEntry replays what local changed since base onto stored: the
 // chunks it added or dropped, and the attributes, extended keys and inline
