@@ -60,6 +60,8 @@ type MessageQueueBroker struct {
 	filersLock        sync.RWMutex
 	filers            map[pb.ServerAddress]struct{}
 	currentFiler      pb.ServerAddress
+	filerCiphers      map[pb.ServerAddress]bool // whether each filer runs with -encryptVolumeData
+	filerUpdates      uint64                    // filer updates seen, each dropping its filer's answer
 	localTopicManager *topic.LocalTopicManager
 	PubBalancer       *pub_balancer.PubBalancer
 	// nil until a filer is found to hold the balancer election on
@@ -100,9 +102,6 @@ type MessageQueueBroker struct {
 	// readers of sealed generations a repartition retired, by partition directory
 	retiredReaders   map[string]*retiredReader
 	retiredReadersMu sync.Mutex
-
-	// whether each filer runs with -encryptVolumeData, by address
-	filerCiphers sync.Map
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -256,9 +255,10 @@ func (b *MessageQueueBroker) OnBrokerUpdate(update *master_pb.ClusterNodeUpdate,
 	}
 
 	address := pb.ServerAddress(update.Address)
-	b.filerCiphers.Delete(address)
 	b.filersLock.Lock()
 	defer b.filersLock.Unlock()
+	delete(b.filerCiphers, address)
+	b.filerUpdates++
 	if update.IsAdd {
 		b.filers[address] = struct{}{}
 		if b.currentFiler == "" {

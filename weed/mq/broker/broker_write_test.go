@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -433,6 +434,32 @@ func TestFilerCipherIsReadAgainWhenTheFilerRejoins(t *testing.T) {
 	b.OnBrokerUpdate(&master_pb.ClusterNodeUpdate{NodeType: cluster.FilerType, Address: filer, IsAdd: true}, time.Now())
 	if cipher, err := b.filerCipher(ctx); err != nil || !cipher {
 		t.Fatalf("filerCipher after the filer rejoined: %v, %v", cipher, err)
+	}
+	if n := f.confReads.Load(); n != 2 {
+		t.Errorf("%d configuration reads, want 2", n)
+	}
+}
+
+// An answer read while the master reports the filer leaving and joining again
+// may be the old process's, so it is read again rather than kept.
+func TestFilerCipherReadAcrossAFilerUpdateIsReadAgain(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.filers = map[pb.ServerAddress]struct{}{b.currentFiler: {}}
+	filer := string(b.currentFiler)
+	var once sync.Once
+	f.onConfRead = func(context.Context) {
+		once.Do(func() {
+			f.mu.Lock()
+			f.configuration = &filer_pb.GetFilerConfigurationResponse{Cipher: true}
+			f.mu.Unlock()
+			b.OnBrokerUpdate(&master_pb.ClusterNodeUpdate{NodeType: cluster.FilerType, Address: filer, IsAdd: false}, time.Now())
+			b.OnBrokerUpdate(&master_pb.ClusterNodeUpdate{NodeType: cluster.FilerType, Address: filer, IsAdd: true}, time.Now())
+		})
+	}
+	for range 2 {
+		if cipher, err := b.filerCipher(context.Background()); err != nil || !cipher {
+			t.Fatalf("filerCipher: %v, %v; want the restarted filer's", cipher, err)
+		}
 	}
 	if n := f.confReads.Load(); n != 2 {
 		t.Errorf("%d configuration reads, want 2", n)

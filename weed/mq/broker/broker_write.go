@@ -168,20 +168,36 @@ func (b *MessageQueueBroker) assignAndUpload(ctx context.Context, targetFile str
 	}
 }
 
-// filerCipher tells whether the filer this broker writes to encrypts volume data.
+// filerCipher tells whether the filer this broker writes to encrypts volume
+// data. An answer read across a filer update is read again.
 func (b *MessageQueueBroker) filerCipher(ctx context.Context) (bool, error) {
-	filer := b.GetFiler()
-	if cipher, found := b.filerCiphers.Load(filer); found {
-		return cipher.(bool), nil
+	for {
+		b.filersLock.RLock()
+		filer, updates := b.currentFiler, b.filerUpdates
+		cipher, found := b.filerCiphers[filer]
+		b.filersLock.RUnlock()
+		if found {
+			return cipher, nil
+		}
+		var conf *filer_pb.GetFilerConfigurationResponse
+		err := pb.WithGrpcFilerClient(false, 0, filer, b.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) (err error) {
+			conf, err = client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+			return err
+		})
+		if err != nil {
+			return false, fmt.Errorf("read filer configuration: %w", err)
+		}
+		b.filersLock.Lock()
+		current := b.filerUpdates == updates
+		if current {
+			if b.filerCiphers == nil {
+				b.filerCiphers = make(map[pb.ServerAddress]bool)
+			}
+			b.filerCiphers[filer] = conf.Cipher
+		}
+		b.filersLock.Unlock()
+		if current {
+			return conf.Cipher, nil
+		}
 	}
-	var conf *filer_pb.GetFilerConfigurationResponse
-	err := pb.WithGrpcFilerClient(false, 0, filer, b.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) (err error) {
-		conf, err = client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
-		return err
-	})
-	if err != nil {
-		return false, fmt.Errorf("read filer configuration: %w", err)
-	}
-	b.filerCiphers.Store(filer, conf.Cipher)
-	return conf.Cipher, nil
 }
