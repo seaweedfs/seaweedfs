@@ -1,6 +1,7 @@
 // Command helperimports prints each Go file under ROOT, _test.go files left out,
 // that imports a test helper of this module: internal/weedtest or a testutil
-// package.
+// package below the module root, the same paths spec-trace-check.sh treats as
+// helpers.
 //
 // Usage: go run helperimports.go ROOT
 //
@@ -38,7 +39,7 @@ func main() {
 				return err
 			}
 			pkg, ours := strings.CutPrefix(path+"/", "github.com/seaweedfs/seaweed-block/")
-			if ours && (strings.HasPrefix(pkg, "internal/weedtest/") || strings.Contains("/"+pkg, "/testutil/")) {
+			if ours && (strings.HasPrefix(pkg, "internal/weedtest/") || strings.Contains(pkg, "/testutil/")) {
 				rel, err := filepath.Rel(root, name)
 				if err != nil {
 					return err

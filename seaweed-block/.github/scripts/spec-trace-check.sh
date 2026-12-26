@@ -19,7 +19,7 @@
 # - Simplest: (20+ characters) is present when the PR adds, modifies or
 #   deletes non-test Go under core/ or cmd/.
 # - Whatever the kind: no changed Go file in BLOBS outside the test helpers
-#   (testutil/ and internal/weedtest/) and *_test.go imports a test helper
+#   (*/testutil/ and internal/weedtest/) and *_test.go imports a test helper
 #   (helperimports.go), so a helper's change under TEST or DOCS cannot reach
 #   the product.
 #

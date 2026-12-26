@@ -156,6 +156,8 @@ expect_import 0 core/x/s_test.go "import \"$m/internal/weedtest\""
 expect_import 0 internal/weedtest/x.go "import \"$m/internal/testutil/waits\""
 expect_import 0 internal/testutil/x/x.go "import \"$m/internal/weedtest\""
 expect_import 0 core/x/s.go "import \"$m/internal/weedtestx\""
+expect_import 0 core/x/s.go "import \"$m/testutil\""
+expect_import 1 testutil/x.go "import \"$m/internal/weedtest\""
 expect_import 0 core/x/s.go "var s = \"$m/internal/weedtest\" // \"$m/internal/weedtest\""
 expect_import 2 core/x/s.go "import \"$m/internal/weedtest"
 # The same check over every Go file of this checkout, not only changed ones.
