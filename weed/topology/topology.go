@@ -71,6 +71,8 @@ type Topology struct {
 
 	Configuration *Configuration
 
+	BucketShards BucketShards
+
 	RaftServer           raft.Server
 	RaftServerAccessLock sync.RWMutex
 	HashicorpRaft        *hashicorpRaft.Raft
@@ -839,6 +841,46 @@ func waitRaftFuture(future hashicorpRaft.Future, timeout time.Duration) error {
 	case <-timer.C:
 		return fmt.Errorf("raft did not respond within %v", timeout)
 	}
+}
+
+func (t *Topology) RaftTerm() uint64 {
+	t.RaftServerAccessLock.RLock()
+	defer t.RaftServerAccessLock.RUnlock()
+	if t.RaftServer != nil {
+		return t.RaftServer.Term()
+	} else if t.HashicorpRaft != nil {
+		return t.HashicorpRaft.CurrentTerm()
+	}
+	return 0
+}
+
+// raftReplyTimeout is how old the answer to a raft request can be.
+const raftReplyTimeout = 5 * time.Second
+
+// LeaderConfirmedAt returns a time at which no later leader was elected yet: a
+// leader cut off from the other masters does not notice for a while.
+func (t *Topology) LeaderConfirmedAt() (time.Time, error) {
+	t.RaftServerAccessLock.RLock()
+	defer t.RaftServerAccessLock.RUnlock()
+	now := time.Now()
+	if t.RaftServer != nil {
+		others := t.RaftServer.QuorumSize() - 1
+		if others <= 0 {
+			return now, nil
+		}
+		var heard []time.Time
+		for _, peer := range t.RaftServer.Peers() {
+			heard = append(heard, peer.LastActivity())
+		}
+		if len(heard) < others {
+			return time.Time{}, fmt.Errorf("%d other masters, need %d", len(heard), others)
+		}
+		slices.SortFunc(heard, func(a, b time.Time) int { return b.Compare(a) })
+		return heard[others-1].Add(-raftReplyTimeout), nil
+	} else if t.HashicorpRaft != nil {
+		return now, waitRaftFuture(t.HashicorpRaft.VerifyLeader(), raftReplyTimeout)
+	}
+	return now, errors.New("no raft server")
 }
 
 func (t *Topology) BarrierReset() {

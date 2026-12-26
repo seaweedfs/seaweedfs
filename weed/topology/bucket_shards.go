@@ -1,0 +1,136 @@
+package topology
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+)
+
+var ErrBucketShardChanged = errors.New("bucket shard has changed")
+
+// BucketShard says which filer owns the metadata of a bucket.
+type BucketShard struct {
+	FilerGroup string `json:"filerGroup,omitempty"`
+	Bucket     string `json:"bucket"`
+	// Version is of the last change. In a command it is the version the change
+	// was made from, 0 for a bucket without a shard.
+	Version uint64 `json:"version,omitempty"`
+	// Term is the version that made Owner the owner.
+	Term uint64 `json:"term,omitempty"`
+	// Owner is empty in a command that removes the shard.
+	Owner    string   `json:"owner,omitempty"`
+	Copies   []string `json:"copies,omitempty"`
+	UpToDate []string `json:"upToDate,omitempty"` // the copies that may take over
+}
+
+func (s BucketShard) key() string {
+	return s.FilerGroup + "/" + s.Bucket
+}
+
+func (s BucketShard) clone() BucketShard {
+	s.Copies, s.UpToDate = slices.Clone(s.Copies), slices.Clone(s.UpToDate)
+	return s
+}
+
+// BucketShardTable is what a raft snapshot has of the shards.
+type BucketShardTable struct {
+	// Version counts the changes of all shards, so that a bucket made again
+	// does not repeat a term.
+	Version uint64        `json:"version"`
+	Shards  []BucketShard `json:"shards,omitempty"`
+}
+
+// BucketShards is the table every master holds; it changes by raft commands.
+type BucketShards struct {
+	mu      sync.RWMutex
+	version uint64
+	shards  map[string]BucketShard
+}
+
+func (t *BucketShards) Get(filerGroup, bucket string) (BucketShard, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	s, found := t.shards[BucketShard{FilerGroup: filerGroup, Bucket: bucket}.key()]
+	return s.clone(), found
+}
+
+func (t *BucketShards) Table() *BucketShardTable {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.version == 0 {
+		return nil
+	}
+	table := &BucketShardTable{Version: t.version}
+	for _, key := range slices.Sorted(maps.Keys(t.shards)) {
+		table.Shards = append(table.Shards, t.shards[key].clone())
+	}
+	return table
+}
+
+// Check reports why next can not be stored. force lets a filer own the bucket
+// that is no up-to-date copy.
+func (t *BucketShards) Check(next BucketShard, force bool) error {
+	current, found := t.Get(next.FilerGroup, next.Bucket)
+	switch {
+	case next.Bucket == "" || strings.Contains(next.Bucket, "/"):
+		return fmt.Errorf("bad bucket name %q", next.Bucket)
+	case next.Version != current.Version:
+		return fmt.Errorf("%w: bucket %s is at version %d, not %d", ErrBucketShardChanged, next.Bucket, current.Version, next.Version)
+	case next.Owner == "":
+		if !found {
+			return fmt.Errorf("bucket %s has no owner", next.Bucket)
+		}
+		return nil
+	case slices.Contains(next.Copies, next.Owner):
+		return fmt.Errorf("%s is the owner and a copy of bucket %s", next.Owner, next.Bucket)
+	case found && !force && next.Owner != current.Owner && !slices.Contains(current.UpToDate, next.Owner):
+		return fmt.Errorf("%s is no up-to-date copy of bucket %s", next.Owner, next.Bucket)
+	}
+	for _, copy := range next.UpToDate {
+		if !slices.Contains(next.Copies, copy) {
+			return fmt.Errorf("%s is no copy of bucket %s", copy, next.Bucket)
+		}
+	}
+	return nil
+}
+
+// Apply stores a change from the raft log, unless another one came first.
+func (t *BucketShards) Apply(next BucketShard) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	current := t.shards[next.key()]
+	if next.Version != current.Version {
+		return
+	}
+	t.version++
+	if next.Owner == "" {
+		delete(t.shards, next.key())
+		return
+	}
+	next = next.clone()
+	next.Version, next.Term = t.version, current.Term
+	if next.Owner != current.Owner {
+		next.Term = t.version
+	}
+	if t.shards == nil {
+		t.shards = make(map[string]BucketShard)
+	}
+	t.shards[next.key()] = next
+}
+
+// Restore takes the table of a snapshot, nil for none.
+func (t *BucketShards) Restore(table *BucketShardTable) {
+	if table == nil {
+		table = &BucketShardTable{}
+	}
+	shards := make(map[string]BucketShard, len(table.Shards))
+	for _, s := range table.Shards {
+		shards[s.key()] = s
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.version, t.shards = table.Version, shards
+}

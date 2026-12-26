@@ -108,6 +108,14 @@ func TestMasterAdminRPCs_RejectUnwhitelisted(t *testing.T) {
 			_, err := ms.ResumeVolumeGrowth(ctx, &master_pb.ResumeVolumeGrowthRequest{})
 			return err
 		},
+		"UpdateBucketShard": func() error {
+			_, err := ms.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{Shard: &master_pb.BucketShard{Bucket: "b", Owner: "f"}})
+			return err
+		},
+		"LeaseBucketShards": func() error {
+			_, err := ms.LeaseBucketShards(ctx, &master_pb.LeaseBucketShardsRequest{Filer: "f"})
+			return err
+		},
 		"LeaseAdminToken": func() error {
 			_, err := ms.LeaseAdminToken(ctx, &master_pb.LeaseAdminTokenRequest{LockName: "admin"})
 			return err

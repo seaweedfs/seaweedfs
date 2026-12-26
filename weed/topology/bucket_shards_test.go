@@ -1,0 +1,86 @@
+package topology
+
+import (
+	"encoding/json"
+	"errors"
+	"reflect"
+	"testing"
+)
+
+func TestBucketShardChanges(t *testing.T) {
+	shards := &BucketShards{}
+	change := func(s BucketShard, force bool) (BucketShard, error) {
+		t.Helper()
+		if err := shards.Check(s, force); err != nil {
+			return s, err
+		}
+		shards.Apply(s)
+		stored, _ := shards.Get(s.FilerGroup, s.Bucket)
+		return stored, nil
+	}
+	mustChange := func(s BucketShard, force bool) BucketShard {
+		t.Helper()
+		stored, err := change(s, force)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stored
+	}
+
+	first := mustChange(BucketShard{Bucket: "b", Owner: "f1", Copies: []string{"f2", "f3"}, UpToDate: []string{"f2"}}, false)
+	if first.Version == 0 || first.Term != first.Version {
+		t.Fatalf("new shard: %+v", first)
+	}
+	for name, bad := range map[string]BucketShard{
+		"no name":              {Owner: "f1"},
+		"a path":               {Bucket: "b/c", Owner: "f1"},
+		"owner is a copy":      {Bucket: "c", Owner: "f1", Copies: []string{"f1"}},
+		"up to date, no copy":  {Bucket: "c", Owner: "f1", UpToDate: []string{"f2"}},
+		"removing what is not": {Bucket: "c"},
+		"outdated owner":       {Bucket: "b", Version: first.Version, Owner: "f3"},
+	} {
+		if _, err := change(bad, false); err == nil || errors.Is(err, ErrBucketShardChanged) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := change(BucketShard{Bucket: "b", Owner: "f2"}, false); !errors.Is(err, ErrBucketShardChanged) {
+		t.Errorf("change made from no shard: %v", err)
+	}
+
+	synced := mustChange(BucketShard{Bucket: "b", Version: first.Version, Owner: "f1", Copies: []string{"f2", "f3"}, UpToDate: []string{"f2", "f3"}}, false)
+	if synced.Version <= first.Version || synced.Term != first.Term {
+		t.Fatalf("same owner: %+v after %+v", synced, first)
+	}
+	shards.Apply(BucketShard{Bucket: "b", Version: first.Version, Owner: "f2"})
+	if got, _ := shards.Get("", "b"); !reflect.DeepEqual(got, synced) {
+		t.Fatalf("a late change was stored: %+v", got)
+	}
+	moved := mustChange(BucketShard{Bucket: "b", Version: synced.Version, Owner: "f3", Copies: []string{"f1"}}, false)
+	if moved.Term <= synced.Term {
+		t.Fatalf("new owner in term %d after %d", moved.Term, synced.Term)
+	}
+	forced := mustChange(BucketShard{Bucket: "b", Version: moved.Version, Owner: "f1"}, true)
+
+	if _, found := shards.Get("group", "b"); found {
+		t.Fatal("found in another filer group")
+	}
+	mustChange(BucketShard{Bucket: "b", Version: forced.Version}, false)
+	if _, found := shards.Get("", "b"); found {
+		t.Fatal("removed shard found")
+	}
+
+	data, err := json.Marshal(shards.Table())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table *BucketShardTable
+	if err := json.Unmarshal(data, &table); err != nil {
+		t.Fatal(err)
+	}
+	shards = &BucketShards{}
+	shards.Restore(table)
+	again := mustChange(BucketShard{Bucket: "b", Owner: "f1"}, false)
+	if again.Term <= forced.Term {
+		t.Fatalf("a bucket made again repeats term %d after %d", again.Term, forced.Term)
+	}
+}

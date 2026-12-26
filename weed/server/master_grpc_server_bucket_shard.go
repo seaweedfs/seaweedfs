@@ -1,0 +1,209 @@
+package weed_server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/seaweedfs/raft"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
+)
+
+// bucketLeaseDuration is how long a filer that stops renewing keeps others
+// from taking over its buckets.
+const bucketLeaseDuration = 10 * time.Second
+
+// bucketLeases has the leases this leader gave out. They are not in raft: a new
+// leader takes every filer to have one from the moment it leads.
+type bucketLeases struct {
+	mu     sync.Mutex
+	term   uint64
+	since  time.Time
+	ends   map[string]time.Time
+	change sync.Mutex // one change of a shard at a time
+}
+
+func (l *bucketLeases) leads(term uint64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.ends != nil && l.term == term
+}
+
+func (l *bucketLeases) lead(term uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.ends == nil || l.term != term {
+		l.term, l.since, l.ends = term, time.Now(), make(map[string]time.Time)
+	}
+}
+
+func (l *bucketLeases) renew(filerGroup, filer string, from time.Time) (left time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	key, end := filerGroup+"/"+filer, from.Add(bucketLeaseDuration)
+	if end.After(l.ends[key]) {
+		l.ends[key] = end
+	}
+	return time.Until(l.ends[key])
+}
+
+func (l *bucketLeases) left(filerGroup, filer string) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	end := l.since.Add(bucketLeaseDuration)
+	if renewed := l.ends[filerGroup+"/"+filer]; renewed.After(end) {
+		end = renewed
+	}
+	return time.Until(end)
+}
+
+// leadBucketShards returns an error unless this master leads, keeps the shards
+// over a restart, and has applied what earlier leaders stored.
+func (ms *MasterServer) leadBucketShards() error {
+	if ms.forgetsBucketShards {
+		return status.Error(codes.FailedPrecondition, "bucket shards need a master that resumes its state")
+	}
+	if !ms.Topo.IsLeaderAndCanRead() {
+		return raft.NotLeaderError
+	}
+	term := ms.Topo.RaftTerm()
+	if ms.bucketLeases.leads(term) {
+		return nil
+	}
+	if err := ms.syncRaftCommand(topology.NewMaxVolumeIdCommand(ms.Topo.GetMaxVolumeId(), "")); err != nil {
+		return status.Errorf(codes.Unavailable, "raft: %v", err)
+	}
+	ms.bucketLeases.lead(term)
+	return nil
+}
+
+func (ms *MasterServer) LookupBucketShard(ctx context.Context, req *master_pb.LookupBucketShardRequest) (*master_pb.LookupBucketShardResponse, error) {
+	if err := ms.leadBucketShards(); err != nil {
+		return nil, err
+	}
+	resp := &master_pb.LookupBucketShardResponse{}
+	for _, bucket := range req.Buckets {
+		if s, found := ms.Topo.BucketShards.Get(req.FilerGroup, bucket); found {
+			resp.Shards = append(resp.Shards, toBucketShardPb(s))
+		}
+	}
+	return resp, nil
+}
+
+func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.UpdateBucketShardRequest) (*master_pb.UpdateBucketShardResponse, error) {
+	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
+	ms.bucketLeases.change.Lock()
+	defer ms.bucketLeases.change.Unlock()
+	if err := ms.leadBucketShards(); err != nil {
+		return nil, err
+	}
+	if ms.Topo.BucketShards.Table() == nil {
+		if err := ms.checkMastersKeepBucketShards(ctx); err != nil {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+	}
+
+	next := topology.BucketShard{
+		FilerGroup: req.FilerGroup,
+		Bucket:     req.Shard.GetBucket(),
+		Version:    req.Shard.GetVersion(),
+		Owner:      req.Shard.GetOwner(),
+		Copies:     req.Shard.GetCopies(),
+		UpToDate:   req.Shard.GetUpToDate(),
+	}
+	current, found := ms.Topo.BucketShards.Get(next.FilerGroup, next.Bucket)
+	if err := ms.Topo.BucketShards.Check(next, req.Force); errors.Is(err, topology.ErrBucketShardChanged) {
+		return &master_pb.UpdateBucketShardResponse{Shard: toBucketShardPb(current), Conflict: true}, nil
+	} else if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if found && next.Owner != current.Owner && req.Filer != current.Owner {
+		if left := ms.bucketLeases.left(next.FilerGroup, current.Owner); left > 0 {
+			return nil, status.Errorf(codes.FailedPrecondition, "%s may serve bucket %s for %v more", current.Owner, next.Bucket, left.Round(time.Millisecond))
+		}
+	}
+
+	command := topology.NewMaxVolumeIdCommand(ms.Topo.GetMaxVolumeId(), "")
+	command.BucketShard = &next
+	if err := ms.syncRaftCommand(command); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "raft: %v", err)
+	}
+	stored, found := ms.Topo.BucketShards.Get(next.FilerGroup, next.Bucket)
+	resp := &master_pb.UpdateBucketShardResponse{Shard: toBucketShardPb(stored)}
+	// the change of an earlier leader may have come first
+	resp.Conflict = found && (stored.Version == next.Version || stored.Owner != next.Owner)
+	return resp, nil
+}
+
+func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {
+	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
+	if req.Filer == "" {
+		return nil, status.Error(codes.InvalidArgument, "no filer")
+	}
+	if err := ms.leadBucketShards(); err != nil {
+		return nil, err
+	}
+	confirmed, err := ms.Topo.LeaderConfirmedAt()
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "raft: %v", err)
+	}
+	left := ms.bucketLeases.renew(req.FilerGroup, req.Filer, confirmed)
+	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: max(0, left.Milliseconds()), TableVersion: req.TableVersion}
+	if table := ms.Topo.BucketShards.Table(); table != nil && table.Version != req.TableVersion {
+		resp.TableVersion = table.Version
+		for _, s := range table.Shards {
+			if s.FilerGroup == req.FilerGroup {
+				resp.Shards = append(resp.Shards, toBucketShardPb(s))
+			}
+		}
+	}
+	return resp, nil
+}
+
+// checkMastersKeepBucketShards runs before the first shard is stored: a master
+// of an earlier version drops shards from the raft log.
+func (ms *MasterServer) checkMastersKeepBucketShards(ctx context.Context) error {
+	masters, err := ms.RaftListClusterServers(ctx, &master_pb.RaftListClusterServersRequest{})
+	if err != nil {
+		return err
+	}
+	for _, master := range masters.ClusterServers {
+		if master.IsLeader {
+			continue
+		}
+		err := pb.WithGrpcClient(ctx, false, 0, func(conn *grpc.ClientConn) error {
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			_, err := master_pb.NewSeaweedClient(conn).LookupBucketShard(ctx, &master_pb.LookupBucketShardRequest{})
+			return err
+		}, master.Address, false, ms.grpcDialOption)
+		if err != nil && !strings.Contains(err.Error(), raft.NotLeaderError.Error()) {
+			return fmt.Errorf("master %s does not keep bucket shards: %w", master.Id, err)
+		}
+	}
+	return nil
+}
+
+func toBucketShardPb(s topology.BucketShard) *master_pb.BucketShard {
+	return &master_pb.BucketShard{
+		Bucket:   s.Bucket,
+		Version:  s.Version,
+		Term:     s.Term,
+		Owner:    s.Owner,
+		Copies:   s.Copies,
+		UpToDate: s.UpToDate,
+	}
+}
