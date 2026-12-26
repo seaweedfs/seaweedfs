@@ -203,6 +203,7 @@ func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint
 		interrupted := ctx.Err() != nil || again && existed && !wfs.waitForPendingAsyncFlush(ctx, inode)
 		if !deferred && !interrupted {
 			path = wfs.createdFileNow(ctx, path, inode, entry)
+			interrupted = ctx.Err() != nil
 		}
 		wfs.Forget(inode, 1)
 		if interrupted {
