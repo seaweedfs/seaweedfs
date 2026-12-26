@@ -465,3 +465,26 @@ func TestFilerCipherReadAcrossAFilerUpdateIsReadAgain(t *testing.T) {
 		t.Errorf("%d configuration reads, want 2", n)
 	}
 }
+
+// A filer that takes a configuration read and never answers it does not hold
+// the flush; the read times out and is tried again.
+func TestFlushRetriesAConfigurationReadThatIsNotAnswered(t *testing.T) {
+	timeout := filerConfigurationTimeout
+	filerConfigurationTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { filerConfigurationTimeout = timeout })
+	f, b := newFencingFiler(t)
+	f.keepUploads = true
+	f.configuration = &filer_pb.GetFilerConfigurationResponse{Cipher: true}
+	var once sync.Once
+	f.onConfRead = func(ctx context.Context) {
+		once.Do(func() { <-ctx.Done() })
+	}
+	chunk := flushTwoMessages(t, f, b).Chunks[0]
+	if n := f.confReads.Load(); n != 2 {
+		t.Errorf("%d configuration reads, want 2", n)
+	}
+	if len(chunk.CipherKey) == 0 {
+		t.Error("the window was stored in the clear")
+	}
+	readTwoMessages(t, b)
+}
