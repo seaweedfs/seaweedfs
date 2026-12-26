@@ -1,12 +1,14 @@
 package s3api
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -138,6 +140,81 @@ func TestVersionedRoutedPutAfterConcurrentDeleteBecomesLatest(t *testing.T) {
 	}
 	if got := latestVersionId(filerImpl); got != versionId {
 		t.Fatalf("latest version = %q, want the returned version %q (delete marker %q)", got, versionId, markerId)
+	}
+}
+
+// A suspended DELETE leaves v_null in the history. The first routed PUT
+// after versioning is re-enabled must displace it without removing it.
+func TestVersionedRoutedPutAfterNullDeleteMarker(t *testing.T) {
+	const legacy = "17000000000000000000000000000001"
+	const inverted = "68000000000000000000000000000002"
+	for _, tc := range []struct {
+		name     string
+		history  []string
+		inverted bool
+	}{
+		{"marker only", nil, true},
+		{"inverted history", []string{inverted}, true},
+		{"legacy history", []string{legacy}, false},
+		{"mixed history", []string{legacy, inverted}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, s3a := newVersionedPutFiler(t)
+			const dir = "/buckets/b/k.versions/"
+			first := s3a.getVersionFileName(latestVersionId(f))
+			if err := s3a.createNullDeleteMarker("b", "k"); err != nil {
+				t.Fatal(err)
+			}
+			delete(f.entries, dir+first)
+			for _, id := range tc.history {
+				name := s3a.getVersionFileName(id)
+				f.entries[dir+name] = &filer_pb.Entry{
+					Name:       name,
+					Attributes: &filer_pb.FuseAttributes{},
+					Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)},
+				}
+			}
+			if got := latestVersionId(f); got != "null" {
+				t.Fatalf("latest before PUT = %q, want null", got)
+			}
+			routeToOwner(s3a)
+			r := httptest.NewRequest(http.MethodPut, "/b/k", strings.NewReader("new"))
+			id, _, code, _ := s3a.putVersionedObject(r, "b", "k", r.Body, "")
+			if code != s3err.ErrNone || f.txnCount != 1 {
+				t.Fatalf("PUT = %v, transactions = %d, want success via one transaction", code, f.txnCount)
+			}
+			if got := latestVersionId(f); got != id {
+				t.Fatalf("latest after PUT = %q, want returned version %q", got, id)
+			}
+			if len(tc.history) < 2 && isNewFormatVersionId(id) != tc.inverted {
+				t.Errorf("version %q: want inverted format = %t", id, tc.inverted)
+			}
+			head := httptest.NewRequest(http.MethodHead, "/b/k", nil)
+			w := httptest.NewRecorder()
+			s3a.HeadObjectHandler(w, mux.SetURLVars(head, map[string]string{"bucket": "b", "object": "k"}))
+			if got := w.Header().Get("x-amz-version-id"); w.Code != http.StatusOK || got != id {
+				t.Errorf("HEAD = %d, version %q, want 200 and %q", w.Code, got, id)
+			}
+			marker, err := s3a.nullDeleteMarkerEntry("b", "k")
+			if err != nil || marker == nil {
+				t.Fatalf("null delete marker missing from history: %v", err)
+			}
+			if len(marker.Extended[s3_constants.ExtNoncurrentSinceNsKey]) == 0 {
+				t.Error("displaced null marker missing noncurrent timestamp")
+			}
+		})
+	}
+}
+
+func TestVersionedPutDoesNotGuessFormatOnLookupError(t *testing.T) {
+	f, s3a := newVersionedPutFiler(t)
+	routeToOwner(s3a)
+	f.lookupFailKey = "/buckets/b/k.versions"
+	f.lookupErr = errors.New("version directory lookup failed")
+	r := httptest.NewRequest(http.MethodPut, "/b/k", strings.NewReader("new"))
+	_, _, code, _ := s3a.putVersionedObject(r, "b", "k", r.Body, "")
+	if code != s3err.ErrInternalError || f.txnCount != 0 {
+		t.Fatalf("PUT = %v, transactions = %d, want InternalError before commit", code, f.txnCount)
 	}
 }
 

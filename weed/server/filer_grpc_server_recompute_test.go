@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -65,6 +66,42 @@ func TestRecomputeLatestEmitsPointerUpdateEvent(t *testing.T) {
 	}
 	if e.notification.OldEntry != nil && len(e.notification.OldEntry.Extended["latest-vid"]) != 0 {
 		t.Fatalf("event old entry already had pointer: %+v", e.notification.OldEntry)
+	}
+}
+
+// A previous PUT that left v_null current may already have introduced a
+// raw timestamp alongside inverted IDs. Neither lexical extreme is newest.
+func TestRecomputeLatestAfterNullMarker(t *testing.T) {
+	const dir = "/buckets/b/obj.versions"
+	const newest = "v_19000000000000000000000000000001"
+	const older = "v_68000000000000000000000000000002"
+	const key = s3_constants.ExtLatestVersionFileNameKey
+	store := newRenameTestStore()
+	pointer := newDirectoryEntry(dir, 10)
+	pointer.Extended = map[string][]byte{key: []byte("v_null")}
+	store.entries[dir] = pointer
+	for i, name := range []string{"v_null", older, newest, "v_17000000000000000000000000000003"} {
+		store.entries[dir+"/"+name] = newFileEntry(dir+"/"+name, uint64(i+11))
+	}
+	swapNotificationQueue(t, &captureQueue{})
+	server := &FilerServer{filer: newRenameTestFiler(t, store)}
+	m := &filer_pb.ObjectMutation{
+		Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
+		Directory: "/buckets/b",
+		Name:      "obj.versions",
+		Recompute: &filer_pb.Recompute{
+			ScanDir: dir, Descending: true, NameToKey: key,
+			DemoteKey: "noncurrent-since", DemoteValue: []byte("999"),
+		},
+	}
+	if _, err := server.applyObjectMutation(t.Context(), m, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(findTestEntry(t, store, dir).Extended[key]); got != newest {
+		t.Fatalf("latest = %q, want %q", got, newest)
+	}
+	if got := string(findTestEntry(t, store, dir+"/v_null").Extended["noncurrent-since"]); got != "999" {
+		t.Fatalf("null marker noncurrent-since = %q, want 999", got)
 	}
 }
 
