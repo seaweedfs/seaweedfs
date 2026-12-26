@@ -605,7 +605,14 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 	pick := func(i int) *filer_pb.Entry {
 		return f.entries[rc.ScanDir+"/"+names[i]]
 	}
-	if rc.Descending {
+	if rc.NameToKey == s3_constants.ExtLatestVersionFileNameKey && rc.ExcludeName == "" && (rc.Descending || priorName == "v_null") {
+		for i := range names {
+			entry := pick(i)
+			if chosen == nil || compareVersionIds(versionIdFromEntry(entry), versionIdFromEntry(chosen)) < 0 {
+				chosen = entry
+			}
+		}
+	} else if rc.Descending {
 		for i := len(names) - 1; i >= 0; i-- {
 			if names[i] != rc.ExcludeName {
 				chosen = pick(i)

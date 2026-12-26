@@ -167,32 +167,39 @@ func (s3a *S3ApiServer) getVersionFileName(versionId string) string {
 // Returns true if inverted format (new format) should be used.
 // For new .versions directories, returns true (use new format).
 // For existing directories, infers format from the latest version ID.
-func (s3a *S3ApiServer) getVersionIdFormat(bucket, object string) bool {
+func (s3a *S3ApiServer) getVersionIdFormat(bucket, object string) (bool, error) {
 	bucketDir := s3a.bucketDir(bucket)
 	versionsPath := object + s3_constants.VersionsFolder
 
 	// Try to get the .versions directory entry
 	versionsEntry, err := s3a.getObjectScopedEntryRoutedByKey(bucket, object, bucketDir, versionsPath)
 	if err != nil {
-		// .versions directory doesn't exist yet - use new format
-		return true
+		if isObjectEntryMiss(err) {
+			return true, nil
+		}
+		return false, err
 	}
 
-	// Infer format from the latest version ID stored in metadata
-	if versionsEntry.Extended != nil {
-		if latestVersionId, exists := versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey]; exists {
-			return isNewFormatVersionId(string(latestVersionId))
+	latest := string(versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey])
+	if latest == "" {
+		return true, nil
+	}
+	if latest != "null" {
+		return isNewFormatVersionId(latest), nil
+	}
+
+	// A suspended DELETE leaves v_null current. Its name carries no timestamp.
+	// There is at most one such marker, so two children suffice to find a
+	// numbered sibling even when the store does not list in name order.
+	dir := s3a.getVersionedObjectDir(bucket, object)
+	entries, _, err := s3a.listObjectScopedEntriesRoutedByKey(bucket, object, dir, "v_", "", false, 2)
+	if err != nil {
+		return false, fmt.Errorf("determine version ID format in %s: %w", dir, err)
+	}
+	for _, entry := range entries {
+		if id := versionIdFromEntry(entry); id != "" && id != "null" {
+			return isNewFormatVersionId(id), nil
 		}
 	}
-
-	// No latest version metadata - this is likely a new or empty directory
-	// Use new format
-	return true
-}
-
-// generateVersionIdForObject generates a version ID using the appropriate format for the object.
-// For new objects, uses inverted format. For existing versioned objects, uses their existing format.
-func (s3a *S3ApiServer) generateVersionIdForObject(bucket, object string) string {
-	useInvertedFormat := s3a.getVersionIdFormat(bucket, object)
-	return generateVersionId(useInvertedFormat)
+	return true, nil
 }

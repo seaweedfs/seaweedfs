@@ -901,7 +901,11 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 
 	switch dstVersioningState {
 	case s3_constants.VersioningEnabled:
-		versionId = s3a.generateVersionIdForObject(dstBucket, normalizedObject)
+		useInvertedFormat, err := s3a.getVersionIdFormat(dstBucket, normalizedObject)
+		if err != nil {
+			return "", "", 0, err
+		}
+		versionId = generateVersionId(useInvertedFormat)
 		glog.V(2).Infof("CopyObjectHandler: creating version %s for destination %s/%s", versionId, dstBucket, normalizedObject)
 
 		dstEntry.Extended[s3_constants.ExtVersionIdKey] = []byte(versionId)
@@ -931,7 +935,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 		// distributed lock); RECOMPUTE_LATEST picks the just-written version.
 		if owner != "" {
 			var code s3err.ErrorCode
-			if logTsNs, code = s3a.routedVersionedFinalize(owner, dstBucket, normalizedObject, isNewFormatVersionId(versionId), nil, nil, nil); code != s3err.ErrNone {
+			if logTsNs, code = s3a.routedVersionedFinalize(owner, dstBucket, normalizedObject, useInvertedFormat, nil, nil, nil); code != s3err.ErrNone {
 				if rollbackErr := s3a.rollbackCopyVersion(owner, dstBucket, normalizedObject, versionObjectPath); rollbackErr != nil {
 					glog.Errorf("CopyObjectHandler: failed to rollback version %s for %s/%s after routed finalize error: %v", versionId, dstBucket, normalizedObject, rollbackErr)
 				}

@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -1482,12 +1483,10 @@ func patchedEntry(oldEntry *filer.Entry, m *filer_pb.ObjectMutation) *filer.Entr
 }
 
 // applyRecomputeLatest re-derives the pointer entry (m.Directory/m.Name) from the
-// current contents of recompute.scan_dir, under the transaction's lock. It is
-// mechanical: pick the child that sorts last (descending) or first by name, copy
-// the mapped extended keys from it into the pointer, and store its name under
-// name_to_key. When the scanned directory is empty the pointer keys are cleared.
-// The caller, which knows the versioning scheme, supplies the direction and the
-// key mappings. A missing pointer entry is a no-op (idempotent on replay).
+// current contents of recompute.scan_dir, under the transaction's lock.
+// Normally the caller chooses the last (descending) or first child by name.
+// S3 writes may encounter a null marker or mixed timestamp formats.
+// A missing pointer entry is a no-op (idempotent on replay).
 func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.ObjectMutation, fromOtherCluster bool, signatures []int32) (func(), error) {
 	rc := m.Recompute
 	if rc == nil {
@@ -1528,13 +1527,27 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 	// With an exclusion, the first child may have to be skipped.
 	dir := util.FullPath(rc.ScanDir)
 	ordered := fs.filer.ListsInNameOrder(dir)
+	// A suspended DELETE leaves v_null, which sorts after every numbered
+	// version. A previous write may also have mixed raw and inverted IDs.
+	// Rank S3 writes by version time in these cases, keeping the one-entry
+	// fast path for ordered inverted histories and the caller's deletion order.
+	versionWrite := rc.NameToKey == s3_constants.ExtLatestVersionFileNameKey && rc.ExcludeName == ""
+	byVersion := versionWrite && (rc.Descending || !ordered || priorName == "v_null")
 	limit := int64(math.MaxInt32)
-	if ordered && !rc.Descending && rc.ExcludeName == "" {
+	if ordered && !rc.Descending && rc.ExcludeName == "" && !byVersion {
 		limit = 1
 	}
 	var chosen *filer.Entry
+	var chosenID string
 	_, listErr := fs.filer.StreamListDirectoryEntries(ctx, dir, "", false, limit, "", "", "", func(entry *filer.Entry) (bool, error) {
 		if rc.ExcludeName != "" && entry.Name() == rc.ExcludeName {
+			return true, nil
+		}
+		if byVersion {
+			id, ok := strings.CutPrefix(entry.Name(), "v_")
+			if ok && id != "" && !entry.IsDirectory() && (chosen == nil || s3lifecycle.CompareVersionIds(id, chosenID) < 0) {
+				chosen, chosenID = entry, id
+			}
 			return true, nil
 		}
 		if ordered {

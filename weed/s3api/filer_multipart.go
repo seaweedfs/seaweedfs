@@ -916,7 +916,11 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 		normalizedKey := s3_constants.NormalizeObjectKey(*input.Key)
 
 		if versioningState == s3_constants.VersioningEnabled {
-			useInvertedFormat := s3a.getVersionIdFormat(*input.Bucket, normalizedKey)
+			useInvertedFormat, formatErr := s3a.getVersionIdFormat(*input.Bucket, normalizedKey)
+			if formatErr != nil {
+				glog.Errorf("completeMultipartUpload: %v", formatErr)
+				return s3err.ErrInternalError
+			}
 			versionId := generateVersionId(useInvertedFormat)
 			versionFileName := s3a.getVersionFileName(versionId)
 			versionDir := dirName + "/" + entryName + s3_constants.VersionsFolder
