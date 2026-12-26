@@ -3,7 +3,9 @@ package csi_test
 import (
 	"context"
 	"errors"
+	"net"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/host/master"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/internal/weedtest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -29,7 +32,7 @@ func TestControllerCreateVolume_BlockmasterErrorKeepsItsCode(t *testing.T) {
 	defer cancel()
 	storeCalls := 0 // blockmaster calls the writer under its create lock
 	h, err := master.New(master.Config{
-		Listen:               "127.0.0.1:0",
+		Listen:               net.JoinHostPort("127.0.0.1", strconv.Itoa(weedtest.PickPair(t, map[int]bool{}, "blockmaster"))),
 		AuthorityStoreDir:    t.TempDir(),
 		LifecycleStoreDir:    t.TempDir(),
 		LifecycleProductLoop: true,
