@@ -169,8 +169,10 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 		// Between the two events, a writer that has not heard yet stores the file
 		// at the old name, this mount too. That does not put it back there.
 		if old != nil && from != to || !own && old.GetAttributes().GetInode() != inode {
-			// a create the subscription brings late does not undo a later rename
-			if last, found := r.Peek(inode); !found || tsNs == 0 || last.tsNs <= tsNs {
+			// A create the subscription brings late does not undo a later rename.
+			// Filers stamp by their own clocks: a rename from where the file was
+			// put comes after, whatever its stamp.
+			if last, found := r.Peek(inode); !found || tsNs == 0 || last.tsNs <= tsNs || old != nil && last.path == from {
 				r.Add(inode, putAt{to, tsNs})
 			}
 		}
