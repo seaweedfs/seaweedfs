@@ -152,7 +152,10 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 		}
 	}
 
-	if found && req.Filer != current.Owner {
+	if found && next.Owner == "" && req.Filer != current.Owner && !req.Force {
+		return nil, status.Errorf(codes.FailedPrecondition, "bucket %s is owned by %s", next.Bucket, current.Owner)
+	}
+	if found && next.Owner != "" && req.Filer != current.Owner {
 		// a takeover may name fewer copies, never one the old owner did not, and
 		// none if it is forced: they may be ahead of the new owner
 		upToDate := make(map[string]bool, len(current.UpToDate))
