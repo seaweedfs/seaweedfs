@@ -197,8 +197,11 @@ type WFS struct {
 	// filerCaps is what the filer's GetFilerConfiguration advertised; nil
 	// until a read succeeds (see filerHasCapability). filerCapsNow is the same
 	// for what no reply confirms (see filerNowHas).
-	filerCaps             atomic.Pointer[filerCapabilities]
-	filerCapsNow          atomic.Pointer[filerCapabilities]
+	filerCaps    atomic.Pointer[filerCapabilities]
+	filerCapsNow atomic.Pointer[filerCapabilities]
+	// answersTell is set once an answer to a change carried its event, as it does
+	// from any filer but one before 4.16.
+	answersTell           atomic.Bool
 	filerStores           sync.Map // filer address -> *knownFilerStore (see filerStore)
 	option                *Option
 	metaCache             *meta_cache.MetaCache
@@ -1890,7 +1893,7 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 	}
 	if over := wfs.fhMap.FindRenamedTo(invalidation.RenamedTo); over != nil && invalidation.RenamedTo != "" {
 		lock := wfs.fhLockTable.AcquireLock("followFromTakenName", over.fh, util.SharedLock)
-		destroyed := wfs.followedOnlyTo(over, invalidation.RenamedTo, invalidation.TsNs)
+		destroyed := !over.followedRename.left && wfs.followedOnlyTo(over, invalidation.RenamedTo, invalidation.TsNs)
 		wfs.fhLockTable.ReleaseLock(over.fh, lock)
 		if destroyed {
 			wfs.markHandleReplaced(over.inode, invalidation)
@@ -1998,6 +2001,9 @@ func tookTheNameWithTheSameInode(invalidation meta_cache.EntryInvalidation, cand
 type followedRename struct {
 	to   util.FullPath
 	tsNs int64
+	// left is set once a change made here found the file gone from to, see
+	// noteTakenName. What a rename to that name replaces is another file then.
+	left bool
 }
 
 // broughtHere reports whether invalidation is the other half of that event:
@@ -2197,20 +2203,35 @@ func isLinkOf(linked, base *filer_pb.Entry) bool {
 }
 
 // releaseDeletedName takes path, where a create found nothing, off an inode
-// that must not share it with the new file. One whose open handle is marked
-// deleted has its flushes skipped, and one with another name lives on there: a
-// peer removed this one, and the event has not arrived. The create then gets an
-// inode and a handle of its own.
+// that must not share it with the new file: one whose file was removed, here or
+// by a peer, one a peer renamed away, or one with another name, which lives on
+// there. The event of a peer may not have arrived. The create then gets an inode
+// and a handle of its own. A file made here and not on the filer yet keeps the
+// name.
 func (wfs *WFS) releaseDeletedName(path util.FullPath) {
 	inode, found := wfs.inodeToPath.GetInode(path)
 	if !found {
 		return
 	}
-	if fh, open := wfs.fhMap.FindFileHandle(inode); open && wfs.handleDeleted(fh) {
-		wfs.inodeToPath.RemovePathOf(inode, path)
+	if _, survives := wfs.inodeToPath.RemoveAliasOf(inode, path); survives {
 		return
 	}
-	wfs.inodeToPath.RemoveAliasOf(inode, path)
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	if !open {
+		return
+	}
+	lock := wfs.fhLockTable.AcquireLock("releaseDeletedName", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	if !fh.isDeleted {
+		base := fh.baseEntry.Load()
+		if base == nil {
+			return
+		}
+		if !wfs.leaveLastName(fh, base.HardLinkId) {
+			wfs.noteTakenName(fh, path)
+		}
+	}
+	wfs.inodeToPath.RemovePathOf(inode, path)
 }
 
 func (wfs *WFS) LookupFn() wdclient.LookupFileIdFunctionType {

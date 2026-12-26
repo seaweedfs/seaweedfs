@@ -39,6 +39,9 @@ type hardLinkFiler struct {
 	failDeletes bool
 	// noDeleteEvents answers a delete without its event.
 	noDeleteEvents bool
+	// loseDeleteAnswer has the next delete done without its answer reaching the
+	// mount.
+	loseDeleteAnswer bool
 	// failKvGets refuses to read a hard link's record, denyKvGets does it the
 	// way the filer refuses a scoped token.
 	failKvGets, denyKvGets bool
@@ -244,6 +247,10 @@ func (s *hardLinkFiler) DeleteEntry(ctx context.Context, r *filer_pb.DeleteEntry
 		s.unlinkBlob(record.HardLinkId)
 	}
 	s.stamp++
+	if s.loseDeleteAnswer {
+		s.loseDeleteAnswer = false
+		return nil, status.Error(codes.Unavailable, "connection lost")
+	}
 	if s.noDeleteEvents {
 		return &filer_pb.DeleteEntryResponse{}, nil
 	}

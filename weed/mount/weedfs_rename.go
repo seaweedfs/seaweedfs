@@ -885,9 +885,10 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			}
 		}
 		source := wfs.renameSource(oldPath, mappedSourceInode, oldEntry)
+		left := replacedInode != 0 && wfs.leftBeforeRename(ctx, replacedInode, newPath)
 		var err error
 		movedTsNs, err = wfs.doRename(context.Background(), request, oldPath, newPath, source, mappedSourceInode, &newPathLock)
-		if err == nil && replacedInode != 0 {
+		if err == nil && replacedInode != 0 && !left {
 			// Under the publication locks: a flush of the destination that
 			// waited for the rename sees the mark, or its new name, and leaves
 			// the new content alone; after a refused rename it publishes.

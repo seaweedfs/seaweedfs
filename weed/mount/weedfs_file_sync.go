@@ -1487,6 +1487,7 @@ func (wfs *WFS) ackedBase(resp *filer_pb.CreateEntryResponse, requested *filer_p
 	if stored == nil {
 		return requested
 	}
+	wfs.answersTell.Store(true)
 	base := proto.Clone(stored).(*filer_pb.Entry)
 	filer_pb.AfterEntryDeserialization(base.Chunks)
 	wfs.mapPbIdFromFilerToLocal(base)

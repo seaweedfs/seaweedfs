@@ -79,17 +79,26 @@ func (wfs *WFS) streamUpdateEntry(ctx context.Context, req *filer_pb.UpdateEntry
 
 // streamDeleteEntry routes a DeleteEntryRequest through the streaming mux
 // if available, falling back to a unary gRPC call on transport errors.
-func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+// answerLost is as with streamCreateEntry: the answer is then that to a delete
+// sent again, after the first one may have removed the entry.
+func (wfs *WFS) streamDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, answerLost *atomic.Bool) (*filer_pb.DeleteEntryResponse, error) {
 	defer wfs.lookupAnswers.change(util.NewFullPath(req.Directory, req.Name))()
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.DeleteEntry(ctx, req)
 		if err == nil || !errors.Is(err, ErrStreamTransport) {
 			return resp, err
 		}
+		if answerLost != nil {
+			answerLost.Store(true)
+		}
 		glog.V(1).Infof("streamDeleteEntry %s/%s: stream failed, falling back to unary: %v", req.Directory, req.Name, err)
 	}
 	var resp *filer_pb.DeleteEntryResponse
+	var sends atomic.Int32
 	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		if sends.Add(1) > 1 && answerLost != nil {
+			answerLost.Store(true)
+		}
 		var err error
 		resp, err = client.DeleteEntry(ctx, req)
 		if err != nil {
