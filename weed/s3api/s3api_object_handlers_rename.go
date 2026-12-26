@@ -491,13 +491,14 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 		return s3err.ErrInternalError
 	}
 	keepChunkPrecedence(chunks, srcEntry.GetChunks())
+	entryChunks := s3a.manifestizeChunks(string(dstPath), bucket, 0, chunks)
 
-	if err := s3a.mkFile(dstDir, dstName, chunks, func(entry *filer_pb.Entry) {
+	if err := s3a.mkFile(dstDir, dstName, entryChunks, func(entry *filer_pb.Entry) {
 		copyEntryToTarget(entry, srcEntry)
-		entry.Chunks = chunks
+		entry.Chunks = entryChunks
 	}); err != nil {
 		glog.Errorf("RenameObject %s: write %s: %v", bucket, dstObject, err)
-		s3a.deleteOrphanedChunks(context.Background(), chunks)
+		s3a.deleteOrphanedChunks(context.Background(), copyOwnedChunks(srcEntry.GetChunks(), chunks, entryChunks))
 		return filerErrorToS3Error(err)
 	}
 
