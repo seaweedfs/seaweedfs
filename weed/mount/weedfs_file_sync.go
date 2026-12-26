@@ -865,8 +865,20 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		}
 		next, ok := wfs.mergeOwnContent(fold.unfold(stored), base, unfoldedLocal, fold.unfold(sent), mark)
 		if !ok && sameContentFile(stored, base) {
-			own := mark.unfoldOwn(fold.unfold(stored), unfoldedLocal)
-			if expanded := wfs.expandStoredManifests(ctx, util.FullPath(request.Directory).Child(request.Entry.Name), own, base, unfoldedLocal); expanded != nil {
+			path := util.FullPath(request.Directory).Child(request.Entry.Name)
+			var expanded *filer_pb.Entry
+			if mark.rewrote {
+				// The rewrite may sit in a manifest the handle cannot name. It
+				// is compared whole: unfoldOwn drops a peer's cut of a chunk
+				// the handle sent.
+				if all := wfs.expandStoredManifests(ctx, path, mark.unfold(fold.unfold(stored)), base, unfoldedLocal); all != nil && mark.storedRewrite(all, fold.unfold(sent)) {
+					mark.rewrote, expanded = false, all
+				}
+			}
+			if expanded == nil {
+				expanded = wfs.expandStoredManifests(ctx, path, mark.unfoldOwn(fold.unfold(stored), unfoldedLocal), base, unfoldedLocal)
+			}
+			if expanded != nil {
 				next, ok = wfs.mergeOwnContent(expanded, base, unfoldedLocal, fold.unfold(sent), mark)
 			}
 		}

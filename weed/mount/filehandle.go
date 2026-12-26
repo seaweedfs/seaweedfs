@@ -618,9 +618,7 @@ func (s *sentChunks) holdsAll(chunks []*filer_pb.FileChunk) bool {
 // that local no longer holds: they are the handle's own writes, which it has
 // cut or replaced since, not a peer's.
 func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
-	for _, f := range m.folds {
-		stored = f.unfold(stored)
-	}
+	stored = m.unfold(stored)
 	if m.sent == nil || stored == nil {
 		return stored
 	}
@@ -649,11 +647,17 @@ func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
 // no others: those this flush has sent, which only it can have stored, or those
 // of an earlier one that failed over the same base.
 func (m baseMark) storedRewrite(stored, sent *filer_pb.Entry) bool {
-	for _, f := range m.folds {
-		stored = f.unfold(stored)
-	}
-	digest := visibleChunks(stored.GetChunks())
+	digest := visibleChunks(m.unfold(stored).GetChunks())
 	return digest == visibleChunks(sent.GetChunks()) || slices.Contains(m.rewrites, digest)
+}
+
+// unfold returns e with the manifests of the handle's failed flushes replaced
+// by the chunks they hold.
+func (m baseMark) unfold(e *filer_pb.Entry) *filer_pb.Entry {
+	for _, f := range m.folds {
+		e = f.unfold(e)
+	}
+	return e
 }
 
 func (fh *FileHandle) markBase(update func(m *baseMark)) {
