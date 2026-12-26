@@ -680,6 +680,33 @@ func TestBatchDeleteCancelsAnUploadWhoseIdAnotherHas(t *testing.T) {
 	require.Equal(t, other.Data, stored.Data)
 }
 
+// A batch delete that checks the cookie on a volume that refuses deletes
+// answers the refusal, so the filer retries it, and leaves the upload that is
+// still coming in.
+func TestBatchDeleteWithCookiesRefusedLeavesAnUploadComingIn(t *testing.T) {
+	const fid = "1,01637037d6"
+	vs := newUploadLimitVolumeServer(10, 0, 0)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+	body, answered := startHeldUpload(vs, fid)
+	<-body.entered
+	require.NoError(t, vs.store.MarkVolumeReadonly(1, false, false))
+
+	resp, err := (&VolumeServer{store: vs.store}).BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{FileIds: []string{fid}})
+	require.NoError(t, err)
+	require.Len(t, resp.Results, 1)
+	require.EqualValues(t, http.StatusInternalServerError, resp.Results[0].Status)
+	require.Contains(t, resp.Results[0].Error, "is read only")
+	require.NoError(t, vs.store.MarkVolumeWritable(1, false))
+	close(body.release)
+	require.Equal(t, http.StatusCreated, (<-answered).Code)
+	_, err = vs.store.ReadVolumeNeedle(1, &needle.Needle{Id: 1}, nil, nil)
+	require.NoError(t, err)
+}
+
 // A replica rejects a Content-MD5 or CRC32C that does not match the bytes it
 // is sent.
 func TestPostHandlerForwardsAContentMd5TheReplicaAccepts(t *testing.T) {

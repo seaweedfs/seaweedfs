@@ -76,6 +76,15 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 			if !isEcVolume {
 				_, err := vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil)
 				if v := vs.store.GetVolume(volumeId); v != nil && (err != nil || n.Cookie != cookie) {
+					// a refused delete must not cancel a write that can still land
+					if refused := v.CheckDeletable(); refused != nil {
+						resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+							FileId: fid,
+							Status: http.StatusInternalServerError,
+							Error:  refused.Error(),
+						})
+						continue
+					}
 					// the write this delete undoes can still be queued here
 					v.CancelPendingWrites(id, cookie)
 					n.Id = id // a failed read can have found another needle

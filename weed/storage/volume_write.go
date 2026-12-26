@@ -538,7 +538,7 @@ func (v *Volume) publishWriteRequest(n *needle.Needle, offset uint64, fsync bool
 	return
 }
 
-func (v *Volume) checkDeletable() error {
+func (v *Volume) CheckDeletable() error {
 	if err := v.UnavailableError(); err != nil {
 		return err
 	}
@@ -555,7 +555,7 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
 
-	if err := v.checkDeletable(); err != nil {
+	if err := v.CheckDeletable(); err != nil {
 		return 0, err
 	}
 
@@ -610,7 +610,7 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 // row are on disk, through the batch worker like a durable write.
 func (v *Volume) deleteNeedle2(n *needle.Needle, fsync bool) (Size, error) {
 	// A refused delete must not cancel a write that can still land.
-	if err := v.checkDeletable(); err != nil {
+	if err := v.CheckDeletable(); err != nil {
 		return 0, err
 	}
 	v.CancelPendingWrites(n.Id, n.Cookie)
@@ -761,7 +761,7 @@ func (v *Volume) processBatchRun(run []*needle.AsyncRequest) {
 				run[i].UpdateResult(offset, uint64(size), isUnchanged, err)
 			}
 		} else {
-			if refusedErr := v.checkDeletable(); refusedErr != nil {
+			if refusedErr := v.CheckDeletable(); refusedErr != nil {
 				run[i].UpdateResult(0, 0, false, refusedErr)
 			} else {
 				size, offset, tombstoned, err := v.appendDeleteRequest(run[i].N)
