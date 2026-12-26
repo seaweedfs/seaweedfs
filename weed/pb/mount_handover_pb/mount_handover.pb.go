@@ -753,7 +753,10 @@ type FileHandle struct {
 	// Every write this handle took was an append (O_APPEND): its flushes go
 	// through AppendToEntry. Absent, from an older sender or after any other
 	// write, it is not known, and the handle flushes the ordinary way.
-	AppendsOnly   bool `protobuf:"varint,22,opt,name=appends_only,json=appendsOnly,proto3" json:"appends_only,omitempty"`
+	AppendsOnly bool `protobuf:"varint,22,opt,name=appends_only,json=appendsOnly,proto3" json:"appends_only,omitempty"`
+	// the commit stamp of the last rename made through this mount, which the
+	// base does not have
+	RenamedTsNs   int64 `protobuf:"varint,24,opt,name=renamed_ts_ns,json=renamedTsNs,proto3" json:"renamed_ts_ns,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -940,6 +943,13 @@ func (x *FileHandle) GetAppendsOnly() bool {
 		return x.AppendsOnly
 	}
 	return false
+}
+
+func (x *FileHandle) GetRenamedTsNs() int64 {
+	if x != nil {
+		return x.RenamedTsNs
+	}
+	return 0
 }
 
 type StreamEntry struct {
@@ -1754,7 +1764,7 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\x06append\x18\x02 \x01(\bR\x06append\"G\n" +
 	"\bBaseMark\x12!\n" +
 	"\ftruncated_to\x18\x01 \x01(\x03R\vtruncatedTo\x12\x18\n" +
-	"\arewrote\x18\x02 \x01(\bR\arewrote\"\x97\x06\n" +
+	"\arewrote\x18\x02 \x01(\bR\arewrote\"\xbb\x06\n" +
 	"\n" +
 	"FileHandle\x12\x0e\n" +
 	"\x02fh\x18\x01 \x01(\x04R\x02fh\x12\x14\n" +
@@ -1783,7 +1793,8 @@ const file_mount_handover_proto_rawDesc = "" +
 	"\rdirty_content\x18\x13 \x01(\bR\fdirtyContent\x12%\n" +
 	"\x0epending_append\x18\x14 \x01(\bR\rpendingAppend\x122\n" +
 	"\x15pending_append_offset\x18\x15 \x01(\x04R\x13pendingAppendOffset\x12!\n" +
-	"\fappends_only\x18\x16 \x01(\bR\vappendsOnly\"F\n" +
+	"\fappends_only\x18\x16 \x01(\bR\vappendsOnly\x12\"\n" +
+	"\rrenamed_ts_ns\x18\x18 \x01(\x03R\vrenamedTsNs\"F\n" +
 	"\vStreamEntry\x12\x10\n" +
 	"\x03dir\x18\x01 \x01(\tR\x03dir\x12%\n" +
 	"\x05entry\x18\x02 \x01(\v2\x0f.filer_pb.EntryR\x05entry\"\xf6\x01\n" +

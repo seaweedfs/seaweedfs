@@ -236,3 +236,19 @@ func TestStoredAfter(t *testing.T) {
 		}
 	}
 }
+
+// A rename leaves alone what another file has open at the old name by now.
+func TestRenameStampsTheRenamedFileAlone(t *testing.T) {
+	for _, renamed := range []uint64{0, 1} { // 1: the source had the inode after the open file's
+		wfs := newInvalidateTestWFS(t)
+		fh, inode := openUnpublishedCreate(t, wfs, util.FullPath("/dir/old"), nil)
+		if renamed != 0 {
+			renamed += inode
+		}
+		wfs.moveRenamedLocally("/dir/old", "/dir/new", &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "new", CommitTsNs: 1500}}, renamed, "/dir/new", nil, 1500)
+		want := map[bool]int64{true: 1500}[renamed == 0]
+		if got := fh.renamedTsNs.Load(); got != want {
+			t.Errorf("the file at the old name has inode %d, the renamed one %d: stamp %d, want %d", inode, renamed, got, want)
+		}
+	}
+}
