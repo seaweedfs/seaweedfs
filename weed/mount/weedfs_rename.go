@@ -547,6 +547,12 @@ const (
 	RenameWhiteout  = 1 << 2
 )
 
+func (wfs *WFS) inDifferentBuckets(oldDir, newDir util.FullPath) bool {
+	oldBucket, _ := util.ExtractBucketPath(wfs.option.FilerBucketsPath, string(oldDir), false)
+	newBucket, _ := util.ExtractBucketPath(wfs.option.FilerBucketsPath, string(newDir), false)
+	return oldBucket != newBucket
+}
+
 func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string, newName string) (code fuse.Status) {
 	if wfs.IsOverQuotaWithUncommitted() {
 		return fuse.Status(syscall.ENOSPC)
@@ -579,6 +585,11 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	defer unlock()
 	oldDir, newDir := dirs[0], dirs[1]
 	oldPath, newPath := oldDir.Child(oldName), newDir.Child(newName)
+
+	// The filer refuses these. EXDEV has mv copy the file instead.
+	if wfs.inDifferentBuckets(oldDir, newDir) {
+		return fuse.Status(syscall.EXDEV)
+	}
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()

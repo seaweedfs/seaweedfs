@@ -273,6 +273,9 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		// failure: link(2) reports EPERM, and callers such as git and uv
 		// fall back to a copy or rename.
 		if grpcstatus.Code(err) == codes.PermissionDenied {
+			if wfs.inDifferentBuckets(util.FullPath(oldParentPath), newParentPath) {
+				return fuse.Status(syscall.EXDEV)
+			}
 			return fuse.EPERM
 		}
 		if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
