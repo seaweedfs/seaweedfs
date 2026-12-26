@@ -961,3 +961,33 @@ func TestListAndRemoveSymlinks(t *testing.T) {
 		})
 	}
 }
+
+// Renaming a link moves the link, and renaming onto one replaces the link, so
+// both are decided on the link wherever it points.
+func TestRenameSymlinks(t *testing.T) {
+	link := func(name, target string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: target}}
+	}
+	for _, username := range []string{"root", "alice"} {
+		t.Run(username, func(t *testing.T) {
+			fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+				"/buckets/b":          {Name: "b", IsDirectory: true},
+				"/buckets/b/file":     {Name: "file"},
+				"/buckets/b/relative": link("relative", "file"),
+				"/buckets/b/dangling": link("dangling", "/nowhere"),
+			})
+			fs.user.Username = username
+			client := newTestClient(t, fs)
+
+			if err := client.Rename("/b/relative", "/b/moved"); err != nil {
+				t.Errorf("rename relative: %v", err)
+			}
+			if err := client.PosixRename("/b/file", "/b/dangling"); err != nil {
+				t.Errorf("rename onto dangling: %v", err)
+			}
+			if got := len(fake.renameRequests()); got != 2 {
+				t.Errorf("renames = %d, want 2", got)
+			}
+		})
+	}
+}
