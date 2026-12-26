@@ -1365,16 +1365,23 @@ async fn do_replicated_request(
     Ok(())
 }
 
-/// A peer's refusal as Go's uploader reports it: with the error its JSON answer
-/// gave, else its text. Callers read the cause there, such as a file id that
-/// another needle has.
-pub(crate) async fn peer_refusal(url: &str, resp: reqwest::Response) -> String {
+/// A peer's refusal as Go's uploader reports it: with the error of its JSON
+/// answer, read up to a bound. Callers read the cause there, such as a file id
+/// that another needle has.
+pub(crate) async fn peer_refusal(url: &str, mut resp: reqwest::Response) -> String {
+    const MAX_REFUSAL_BYTES: usize = 64 * 1024;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    let said = serde_json::from_str::<serde_json::Value>(&text)
+    let mut body = Vec::new();
+    while body.len() < MAX_REFUSAL_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    let said = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
         .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
-        .unwrap_or_else(|| text.trim().to_owned());
+        .unwrap_or_default();
     if said.is_empty() {
         format!("{} returned status {}", url, status)
     } else {

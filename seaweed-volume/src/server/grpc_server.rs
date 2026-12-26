@@ -21376,6 +21376,7 @@ mod tests {
             ("201 Created", "", true),
             ("500 Internal Server Error", "", false),
             ("500 Internal Server Error", refusal, false),
+            ("500 Internal Server Error", "<html>no</html>", false),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!(
@@ -21408,9 +21409,13 @@ mod tests {
             );
             assert!(request.contains("needle"), "{request}");
             assert_eq!(result.is_ok(), ok, "{status_line}: {result:?}");
-            if !body.is_empty() {
-                let err = result.unwrap_err();
-                assert!(err.ends_with("cookie mismatch: 0x2b"), "{err}");
+            if let Err(err) = result {
+                let said = if body == refusal {
+                    ": cookie mismatch: 0x2b"
+                } else {
+                    "returned status 500 Internal Server Error"
+                };
+                assert!(err.ends_with(said), "{err}");
             }
         }
     }
