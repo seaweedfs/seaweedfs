@@ -234,6 +234,7 @@ func TestLateEventOfAnEarlierVersion(t *testing.T) {
 		noStamps bool
 		signedBy int32 // 1 is this mount
 		written  bool  // before the event comes
+		setBack  bool  // the time of the last write, by the later change
 	}{
 		{name: "of this mount", signedBy: 1},
 		{name: "of this mount, written since", signedBy: 1, written: true},
@@ -241,12 +242,18 @@ func TestLateEventOfAnEarlierVersion(t *testing.T) {
 		{name: "of another mount, written since", signedBy: 99, written: true},
 		{name: "of this mount, without commit stamps", signedBy: 1, noStamps: true},
 		{name: "of this mount, without commit stamps, written since", signedBy: 1, noStamps: true, written: true},
+		{name: "of this mount, without commit stamps, mtime set back since", signedBy: 1, noStamps: true, setBack: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			wfs, fake, fh, _ := openPeerUnlinkTestFile(t)
 			fake.noStamps = c.noStamps
 			appendAt := func(key uint64) {
-				fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.Mtime = int64(key) })
+				fh.UpdateEntry(func(e *filer_pb.Entry) {
+					e.Attributes.Mtime, e.Attributes.Ctime = int64(key), int64(key)
+					if c.setBack && key == 3 {
+						e.Attributes.Mtime = 1
+					}
+				})
 				if code := appendAndFlush(t, wfs, fh, key); code != fuse.OK {
 					t.Fatalf("flush of chunk %d: %v", key, code)
 				}
@@ -257,7 +264,8 @@ func TestLateEventOfAnEarlierVersion(t *testing.T) {
 			fh.entryVersionSignature.Store(7)
 			if c.written {
 				fh.UpdateEntry(func(e *filer_pb.Entry) {
-					e.Chunks, e.Attributes.FileSize, e.Attributes.Mtime = append(e.Chunks, linkHandleChunk(4, 300)), 400, 4
+					e.Chunks, e.Attributes.FileSize = append(e.Chunks, linkHandleChunk(4, 300)), 400
+					e.Attributes.Mtime, e.Attributes.Ctime = 4, 4
 				})
 				fh.dirtyMetadata.Store(true)
 			}
@@ -278,25 +286,27 @@ func TestLateEventOfAnEarlierVersion(t *testing.T) {
 
 // Control: a version that a filer committed later does reach the handle, also from
 // a filer with a clock of its own, and from one without commit stamps. For what
-// this mount changed itself (a truncate by name, say) the time of the last write
-// counts only where the logs do not order the two: it can have been set back.
+// this mount changed itself (a truncate by name, say) the time of the change counts
+// where the logs do not order the two.
 func TestEventOfALaterVersionReachesTheHandle(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		noStamps bool
 		signedBy int32 // 1 is this mount
 		ordered  bool  // the event is of the filer that answered the handle's flush
-		mtime    int64 // of the later version; 9 is that of the handle's
+		mtime    int64 // of the later version; the handle's has 9
+		ctime    int64 // the same
 	}{
-		{name: "of another mount whose clock is behind", signedBy: 99, mtime: 3},
-		{name: "of another mount, without commit stamps", signedBy: 99, noStamps: true, mtime: 3},
-		{name: "of this mount, without commit stamps", signedBy: 1, noStamps: true, mtime: 10},
-		{name: "of this mount, without commit stamps, in the same log", signedBy: 1, noStamps: true, ordered: true, mtime: 3},
+		{name: "of another mount whose clock is behind", signedBy: 99, mtime: 3, ctime: 3},
+		{name: "of another mount, without commit stamps", signedBy: 99, noStamps: true, mtime: 3, ctime: 3},
+		{name: "of this mount, without commit stamps", signedBy: 1, noStamps: true, mtime: 10, ctime: 10},
+		{name: "of this mount, without commit stamps, mtime set back", signedBy: 1, noStamps: true, mtime: 3, ctime: 10},
+		{name: "of this mount, without commit stamps, in the same log", signedBy: 1, noStamps: true, ordered: true, mtime: 3, ctime: 3},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			wfs, fake, fh, _ := openPeerUnlinkTestFile(t)
 			fake.noStamps = c.noStamps
-			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.Mtime = 9 })
+			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.Mtime, e.Attributes.Ctime = 9, 9 })
 			if code := appendAndFlush(t, wfs, fh, 2); code != fuse.OK {
 				t.Fatalf("flush: %v", code)
 			}
@@ -308,7 +318,7 @@ func TestEventOfALaterVersionReachesTheHandle(t *testing.T) {
 			}
 			later := fake.stored("tmp")
 			later.Chunks, later.Attributes.FileSize = append(later.Chunks, linkHandleChunk(3, 200)), 300
-			later.Attributes.Mtime = c.mtime
+			later.Attributes.Mtime, later.Attributes.Ctime = c.mtime, c.ctime
 			fake.mu.Lock()
 			stored := fake.store(later)
 			fake.mu.Unlock()

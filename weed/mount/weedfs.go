@@ -1893,9 +1893,8 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 
 // holdsLaterVersionThan reports whether entry, which the event brings, is from
 // before what the handle holds. The commit stamps tell, and for what this mount
-// wrote itself the time of the last write where the filers set no stamps. A
-// hard-linked file can have been stored by another of its names, which tells
-// nothing.
+// changed itself its own clock where the filers set no stamps. A hard-linked file
+// can have been stored by another of its names, which tells nothing.
 func (wfs *WFS) holdsLaterVersionThan(fh *FileHandle, entry *filer_pb.Entry, event meta_cache.EntryInvalidation) bool {
 	base := fh.baseEntry.Load()
 	if len(base.GetHardLinkId()) > 0 || len(entry.HardLinkId) > 0 {
@@ -1904,7 +1903,16 @@ func (wfs *WFS) holdsLaterVersionThan(fh *FileHandle, entry *filer_pb.Entry, eve
 	if entry.CommitTsNs != 0 && entry.CommitTsNs < max(base.GetCommitTsNs(), fh.renamedTsNs.Load()) {
 		return true
 	}
-	return wfs.ownEvent(event) && fh.unordered(event) && writtenAfter(base, entry)
+	return wfs.ownEvent(event) && fh.unordered(event) && changedAfter(base, entry)
+}
+
+// changedAfter reports whether a was changed later than b, by the clock of the
+// client that changed both. Not by the time of the last write, which a program
+// can set back.
+func changedAfter(a, b *filer_pb.Entry) bool {
+	at, atNs := filer.CtimeOf(a.GetAttributes())
+	bt, btNs := filer.CtimeOf(b.GetAttributes())
+	return at > bt || at == bt && atNs > btNs
 }
 
 // followFromTakenName applies a rename or a delete to the handle of a file that
