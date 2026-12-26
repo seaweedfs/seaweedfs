@@ -54,6 +54,7 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		defer func() {
 			if code == fuse.OK {
 				code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+				fh.awaitDirSaved()
 				// A flush in parallel may have given these bytes up first.
 				if code == fuse.OK && fh.givenUp.Load() != givenUp {
 					code = fuse.EIO

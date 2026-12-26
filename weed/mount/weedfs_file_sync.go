@@ -130,6 +130,8 @@ func (wfs *WFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
 	if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner) {
 		wfs.forgetLockOwner(in.NodeId, in.LockOwner)
 	}
+	// The file is stored: the wait for its directory holds no lock.
+	fh.awaitDirSaved()
 	return status
 }
 
@@ -160,7 +162,9 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 	}
 
 	// Fsync is an explicit sync request — always flush synchronously
-	return wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+	code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+	fh.awaitDirSaved()
+	return code
 
 }
 
@@ -169,7 +173,6 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 // event of that is here. From then on the handle publishes under the file's new
 // name, or nowhere when the file is gone. So it waits for the event.
 func (wfs *WFS) flushAndFollow(fh *FileHandle, uid, gid uint32, allowAsync bool) fuse.Status {
-	defer fh.awaitDirSaved()
 	givenUp := fh.givenUp.Load()
 	for moves := 0; ; moves++ {
 		name := fh.FullPath()

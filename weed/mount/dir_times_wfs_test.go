@@ -4,7 +4,9 @@ package mount
 
 import (
 	"context"
+	"math"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -222,6 +224,34 @@ func TestFlushWaitsForTheDirectoryTimesOfTheCreate(t *testing.T) {
 				t.Fatalf("%d updates, %d directories left to save, want 0 and 1", updates, wfs.dirTimes.unsaved())
 			}
 		})
+	}
+}
+
+// A close waits for the directory's times after it let go of the owner's locks:
+// the file is stored, and another process may take them.
+func TestFlushReleasesTheLocksBeforeItWaitsForTheDirectoryTimes(t *testing.T) {
+	wfs, fake, dir := newCreateDirTimesWFS(t)
+	wfs.posixLocks = NewPosixLockTable()
+	saving, release := make(chan struct{}), make(chan struct{})
+	fake.beforeUpdate = func(int, *filer_pb.Entry) { close(saving); <-release }
+	released := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(released)
+	header, fh := createOpenFile(t, wfs, dir)
+	<-saving
+	const owner = uint64(42)
+	if st := wfs.posixLocks.SetLk(header.NodeId, lockRange{Start: 0, End: math.MaxUint64, Typ: f_WRLCK, Owner: owner}); st != fuse.OK {
+		t.Fatalf("take lock: %v", st)
+	}
+	flushed := make(chan fuse.Status, 1)
+	go func() { flushed <- wfs.Flush(nil, &fuse.FlushIn{InHeader: header, Fh: fh, LockOwner: owner}) }()
+	<-fake.created
+	waitAttributeReadFrame(t, ".awaitDirSaved(", ".awaitDirSaved(")
+	if wfs.posixLocks.HasPosixOwner(header.NodeId, owner) {
+		t.Fatal("the owner keeps its locks while the flush waits for the directory")
+	}
+	released()
+	if status := <-flushed; status != fuse.OK {
+		t.Fatalf("flush = %v", status)
 	}
 }
 
