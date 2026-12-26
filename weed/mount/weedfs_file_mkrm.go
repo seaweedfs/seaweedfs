@@ -111,9 +111,6 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 			dlmLock.Stop()
 		}
 		return code
-	} else {
-		wfs.releaseDeletedName(entryFullPath)
-		inode = wfs.inodeToPath.Lookup(entryFullPath, newEntry.Attributes.Crtime, false, false, inode, true)
 	}
 
 	var placeholder *filer_pb.Entry
@@ -122,39 +119,18 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		wfs.mapPbIdFromLocalToFiler(placeholder)
 	}
 
-	wfs.outputPbEntry(&out.EntryOut, inode, newEntry)
-
-	// For deferred creates, bypass AcquireHandle (which calls maybeReadEntry
-	// and would fail since the entry is not yet on the filer or in the meta cache).
-	// We already have the entry from createRegularFile, so create the handle directly.
-	// A deferred create is dirty, so its filer create happens on Flush even if
-	// the file is closed without any writes; an eager create has already
-	// persisted the entry, so its handle starts clean. A new handle is in that
-	// state before anything can find it.
-	var fileHandle *FileHandle
-	var openFh FileHandleId
-	var existed, draining bool
-	for {
-		fileHandle, openFh, existed, draining = wfs.fhMap.AcquireCreatedFileHandle(wfs, inode, newEntry, deferCreate, in.Flags&syscall.O_APPEND != 0)
-		if !draining {
-			break
+	created := entryFullPath
+	fileHandle, openFh, existed, entryFullPath, code := wfs.openCreated(ctx, entryFullPath, inode, newEntry, deferCreate, in.Flags&syscall.O_APPEND != 0, &out.EntryOut)
+	if code != fuse.OK {
+		if placeholder != nil {
+			wfs.deleteSSEPlaceholder(created, inode, placeholder)
 		}
-		// A prior incarnation's deferred flush is still draining on this
-		// inode; wait for it to release the handle before attaching ours.
-		if !wfs.waitForPendingAsyncFlush(ctx, inode) {
-			return fuse.EINTR
+		if dlmLock != nil {
+			dlmLock.Stop()
 		}
+		return code
 	}
-	createHandleVisible(fileHandle)
-	if existed {
-		// A create is authoritative for the entry it just made, so it takes
-		// effect even on a handle that outlived a previous incarnation.
-		// Installed under the handle's lock, as events install theirs.
-		fhActiveLock := wfs.fhLockTable.AcquireLock("Create", fileHandle.fh, util.ExclusiveLock)
-		fileHandle.SetEntry(newEntry)
-		fileHandle.installCreated(newEntry, deferCreate)
-		wfs.fhLockTable.ReleaseLock(fileHandle.fh, fhActiveLock)
-	}
+	inode = fileHandle.inode
 	fileHandle.RememberPath(entryFullPath)
 	if !existed {
 		wfs.exportedHandles.AcquireHandle(inode, entryFullPath)
@@ -190,6 +166,133 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	}
 
 	return fuse.OK
+}
+
+// openCreated gives the file Create just made at path an inode, under the
+// number it is stored with if that is free here, and a handle, opened as
+// openFh, at the name the file has by then. It returns none, with EINTR, when
+// ctx ends first, and with EIO when it cannot tell where the file is any more.
+//
+// The inode has the name before it has the handle. In between, the late event
+// of another mount's rename, about the file that had the name before, finds
+// nothing open and takes the inode along to that file's new name, where this
+// file would be published over it. Such an inode is given back for another one.
+// If the rename was of this very file, it is opened at its new name.
+func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint64, entry *filer_pb.Entry, deferred, appendMode bool, out *fuse.EntryOut) (fh *FileHandle, openFh FileHandleId, existed bool, at util.FullPath, code fuse.Status) {
+	created := path
+	var followed uint64
+	for {
+		wfs.releaseDeletedName(path)
+		inode := wfs.inodeToPath.Lookup(path, entry.Attributes.Crtime, false, false, stored, true)
+		if followed != 0 {
+			// The file's inode, held so far, has the new name still unless the
+			// file moved on and another one took it.
+			wfs.Forget(followed, 1)
+			if inode != followed {
+				wfs.Forget(inode, 1)
+				return nil, 0, false, path, fuse.EIO
+			}
+		}
+		createNamed(inode)
+		wfs.outputPbEntry(out, inode, entry)
+
+		// For deferred creates, bypass AcquireHandle (which calls maybeReadEntry
+		// and would fail since the entry is not yet on the filer or in the meta cache).
+		// We already have the entry from createRegularFile, so create the handle directly.
+		// A deferred create is dirty, so its filer create happens on Flush even if
+		// the file is closed without any writes; an eager create has already
+		// persisted the entry, so its handle starts clean. A new handle is in that
+		// state before anything can find it.
+		var again bool
+		fh, openFh, existed, again = wfs.fhMap.AcquireCreatedFileHandle(wfs, path, inode, entry, deferred, appendMode)
+		found := true
+		if !again {
+			createHandleVisible(fh)
+			if !existed || wfs.installOverHandle(fh, path, path != created, entry, deferred) {
+				return fh, openFh, existed, path, fuse.OK
+			}
+			wfs.ReleaseHandle(openFh)
+			// The file has moved on from its new name, and another has it.
+			found = path == created
+		}
+		// A prior incarnation's deferred flush can still be draining on this
+		// inode; wait for it to release the handle before attaching ours.
+		interrupted := ctx.Err() != nil || again && existed && !wfs.waitForPendingAsyncFlush(ctx, inode)
+		followed = 0
+		if found && !deferred && !interrupted {
+			left := path
+			path, found = wfs.createdFileNow(ctx, path, inode, entry)
+			interrupted = ctx.Err() != nil
+			if path != left && !interrupted {
+				followed = inode
+				continue
+			}
+		}
+		wfs.Forget(inode, 1)
+		if interrupted {
+			return nil, 0, false, path, fuse.EINTR
+		}
+		if !found {
+			return nil, 0, false, path, fuse.EIO
+		}
+	}
+}
+
+// createdFileNow returns where the file is that the filer has stored at path for
+// Create, by now: another mount can rename it before Create has opened it, and
+// the event of that takes the inode along. found is false when the filer has it
+// at neither name: it was renamed again, or removed. An event that took the
+// name off the inode leaves path alone to ask about. With writeback the filer
+// may not have it yet, and no other mount can have renamed it then.
+func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode uint64, created *filer_pb.Entry) (at util.FullPath, found bool) {
+	now, status := wfs.inodeToPath.GetPath(inode)
+	number := created.Attributes.Inode
+	if now == path || number == 0 {
+		return path, true
+	}
+	names := []util.FullPath{path}
+	if status == fuse.OK {
+		names = []util.FullPath{now, path}
+	}
+	sending := func() bool {
+		_, sending := wfs.asyncCreating.Load(number)
+		return sending
+	}
+	for pending := sending(); ; {
+		for _, at := range names {
+			if entry, _, err := wfs.lookupEntryOnFiler(ctx, at); err == nil && entry.GetAttributes().GetInode() == number {
+				return at, true
+			}
+		}
+		if !pending {
+			return path, false
+		}
+		// Sent while it was looked for: look again.
+		if pending = sending(); pending {
+			return path, true
+		}
+	}
+}
+
+// installOverHandle has the file created at path take over fh, the handle its
+// inode had already. A create is authoritative for the entry it just made, so
+// it takes effect even on a handle that outlived a previous incarnation, but
+// not on one an event took to another name since. At a name the file was
+// renamed to, fh is another open's, and is kept as it is if it holds the file.
+// Installed under the handle's lock, as events install theirs.
+func (wfs *WFS) installOverHandle(fh *FileHandle, path util.FullPath, renamed bool, entry *filer_pb.Entry, deferred bool) bool {
+	fhActiveLock := wfs.fhLockTable.AcquireLock("Create", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if inode, found := wfs.inodeToPath.GetInode(path); !found || inode != fh.inode {
+		return false
+	}
+	if renamed {
+		held, _, _ := fh.fileIdentity()
+		return held != 0 && held == entry.Attributes.Inode
+	}
+	fh.SetEntry(entry)
+	fh.installCreated(entry, deferred)
+	return true
 }
 
 // Delete only the acknowledged placeholder. The filer compares and deletes it
@@ -247,6 +350,10 @@ func (wfs *WFS) deleteSSEPlaceholder(entryFullPath util.FullPath, inode uint64, 
 	return true
 }
 
+// createNamed runs when the name leads to the inode Create opens the file by,
+// before there is a handle. A hook for tests.
+var createNamed = func(inode uint64) {}
+
 // createHandleVisible runs as soon as Create's handle can be found by other
 // threads. A hook for tests.
 var createHandleVisible = func(fh *FileHandle) {}
@@ -263,16 +370,35 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		return fuse.Status(syscall.EEXIST)
 	}
 
-	inode := wfs.inodeToPath.Lookup(entryFullPath, entry.Attributes.Crtime, false, len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Attributes.Inode, entry.HardLinkId), true)
+	var inode uint64
 	defer func() {
 		// The kernel gets no entry with an error, so it never forgets this lookup.
 		if code != fuse.OK {
 			wfs.Forget(inode, 1)
 		}
 	}()
-	fileHandle, openFh, status := wfs.AcquireHandle(ctx, inode, in.Flags, in.Uid, in.Gid)
-	if status != fuse.OK {
-		return status
+	var fileHandle *FileHandle
+	var openFh FileHandleId
+	for {
+		inode = wfs.inodeToPath.Lookup(entryFullPath, entry.Attributes.Crtime, false, len(entry.HardLinkId) > 0, wfs.hardLinkInode(entry.Attributes.Inode, entry.HardLinkId), true)
+		createNamed(inode)
+		var status fuse.Status
+		if fileHandle, openFh, status = wfs.AcquireHandle(ctx, inode, in.Flags, in.Uid, in.Gid); status != fuse.OK {
+			return status
+		}
+		if named, found := wfs.inodeToPath.GetInode(entryFullPath); found && named == inode {
+			break
+		}
+		if number, _, _ := fileHandle.fileIdentity(); number != 0 && number == entry.Attributes.Inode {
+			// The file itself has just been renamed, and is open at its new name.
+			if now, status := wfs.inodeToPath.GetPath(inode); status == fuse.OK {
+				entryFullPath = now
+			}
+			break
+		}
+		// The inode went with the file that had the name before: see openCreated.
+		wfs.ReleaseHandle(openFh)
+		wfs.Forget(inode, 1)
 	}
 	if in.Flags&fuse.O_ANYWRITE != 0 {
 		fileHandle.openedToWrite.Store(time.Now().UnixNano())
@@ -283,7 +409,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		if wfs.option.SSES3CSIWrite {
 			code = wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0)
 		} else {
-			code = wfs.truncateEntry(ctx, entryFullPath, entry)
+			code = wfs.truncateEntry(ctx, entryFullPath, entry, fileHandle)
 		}
 		if code != fuse.OK {
 			wfs.ReleaseHandle(openFh)
@@ -1036,9 +1162,12 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 	requestEntry := proto.Clone(entry).(*filer_pb.Entry)
 	dirInode, _ := wfs.inodeToPath.GetInode(dirFullPath)
 	entryPath := dirFullPath.Child(entry.Name)
+	number := entry.GetAttributes().GetInode()
 	wfs.asyncCreates.Add(1)
+	wfs.asyncCreating.Store(number, struct{}{})
 	go func() {
 		defer wfs.asyncCreates.Add(-1)
+		defer wfs.asyncCreating.Delete(number)
 		wfs.mapPbIdFromLocalToFiler(requestEntry)
 		inode := requestEntry.GetAttributes().GetInode()
 		// Held against a rename of the directory, as by the call that made the
@@ -1111,7 +1240,7 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 // change it goes to the entry's write owner and, refused, is replayed on the
 // owner's entry. Written unconditionally to another filer, it dropped chunks
 // that a write already accepted by the owner put back.
-func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, entry *filer_pb.Entry) fuse.Status {
+func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, entry *filer_pb.Entry, fh *FileHandle) fuse.Status {
 	if entry == nil {
 		return fuse.EIO
 	}
@@ -1136,16 +1265,17 @@ func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, 
 		return code
 	}
 
-	if inode, found := wfs.inodeToPath.GetInode(entryFullPath); found {
-		wfs.invalidateOpenMtimeCache(inode)
-		if fh, fhFound := wfs.fhMap.FindFileHandle(inode); fhFound {
-			fhActiveLock := fh.wfs.fhLockTable.AcquireLock("truncateEntry", fh.fh, util.ExclusiveLock)
-			fh.ResetDirtyPages()
-			fh.SetEntry(truncated)
-			fh.setAuthoritativeBase(proto.Clone(truncated).(*filer_pb.Entry))
-			fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-		}
+	// fh, not the handle at the name: the file can have been renamed on, and
+	// another file can have the name by now.
+	wfs.invalidateOpenMtimeCache(fh.inode)
+	fhActiveLock := wfs.fhLockTable.AcquireLock("truncateEntry", fh.fh, util.ExclusiveLock)
+	number := truncated.GetAttributes().GetInode()
+	if held, _, _ := fh.fileIdentity(); held == 0 || number == 0 || held == number {
+		fh.ResetDirtyPages()
+		fh.SetEntry(truncated)
+		fh.setAuthoritativeBase(proto.Clone(truncated).(*filer_pb.Entry))
 	}
+	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 
 	return fuse.OK
 }

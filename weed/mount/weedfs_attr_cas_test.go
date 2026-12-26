@@ -153,8 +153,10 @@ func TestTruncateEntryReplaysOnOwnerEntry(t *testing.T) {
 	path := util.FullPath("/dir/file")
 	wfs.inodeToPath.Lookup(util.FullPath("/dir"), 1, true, false, 0, false)
 	wfs.inodeToPath.Lookup(path, 1, false, false, 42, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, 42, proto.Clone(cached).(*filer_pb.Entry), 0, 0)
+	t.Cleanup(fh.dirtyPages.Destroy)
 
-	if code := wfs.truncateEntry(context.Background(), path, cached); code != fuse.OK {
+	if code := wfs.truncateEntry(context.Background(), path, cached, fh); code != fuse.OK {
 		t.Fatalf("truncateEntry: %v", code)
 	}
 	fake.mu.Lock()

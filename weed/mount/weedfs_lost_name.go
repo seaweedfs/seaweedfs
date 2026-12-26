@@ -54,19 +54,20 @@ func (wfs *WFS) resolvedLostDir(header *fuse.InHeader, name string) bool {
 }
 
 // losingName returns the inodes another client takes a name from with the
-// change invalidation tells of: of what it renames or removes, and of what had
-// the new name before, unless that came to it since.
-func (wfs *WFS) losingName(invalidation meta_cache.EntryInvalidation) (inodes []uint64) {
+// change invalidation tells of: of what it renames or removes, had being the
+// inode at that path, and of what had the new name before, unless that came to
+// it since.
+func (wfs *WFS) losingName(invalidation meta_cache.EntryInvalidation, had uint64) (inodes []uint64) {
 	if wfs.ownEvent(invalidation) || invalidation.RenamedTo == "" && !invalidation.Deleted {
 		return nil
 	}
-	if inode, found := wfs.inodeToPath.GetInode(invalidation.Path); found {
+	if had != 0 {
 		// A delete that comes late finds a later file at its path. A hard link
 		// can go by another number here than the one it is stored with.
-		later := invalidation.Inode != 0 && invalidation.Inode != inode &&
-			(len(invalidation.HardLinkId) == 0 || len(wfs.inodeToPath.GetAllPaths(inode)) == 1)
+		later := invalidation.Inode != 0 && invalidation.Inode != had &&
+			(len(invalidation.HardLinkId) == 0 || len(wfs.inodeToPath.GetAllPaths(had)) == 1)
 		if invalidation.RenamedTo != "" || !later {
-			inodes = append(inodes, inode)
+			inodes = append(inodes, had)
 		}
 	}
 	if inode, found := wfs.inodeToPath.GetInode(invalidation.RenamedTo); found && !wfs.holdsLaterFileAt(invalidation.RenamedTo, invalidation) {
