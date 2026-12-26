@@ -89,6 +89,11 @@ func TestBucketLeases(t *testing.T) {
 	if left := leases.left("", "f1"); left <= 0 {
 		t.Fatal("renewed lease has run out")
 	}
+	leases.ends["/gone"] = time.Now().Add(-time.Second)
+	leases.renew("", "f1", time.Now())
+	if len(leases.ends) != 1 {
+		t.Fatalf("keeps leases that ran out: %v", leases.ends)
+	}
 	if left := leases.left("group", "f1"); left > 0 {
 		t.Fatalf("filer of another group has %v left", left)
 	}

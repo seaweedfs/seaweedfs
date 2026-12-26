@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -58,6 +59,7 @@ func (l *bucketLeases) forget() {
 func (l *bucketLeases) renew(filerGroup, filer string, from time.Time) (left time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	maps.DeleteFunc(l.ends, func(_ string, end time.Time) bool { return time.Now().After(end) })
 	key, end := filerGroup+"/"+filer, from.Add(bucketLeaseDuration)
 	if end.After(l.ends[key]) {
 		l.ends[key] = end
