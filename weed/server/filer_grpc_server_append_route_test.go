@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -216,6 +217,18 @@ func newFollowedFilers(t *testing.T) *twoFilers {
 	return c
 }
 
+// lockedByB reports whether B holds p's cluster lock, which an append takes
+// before the path lock. Either filer can keep that lock, and these two hand
+// none over when a ring changes: A may still list the one of its own append.
+func (c *twoFilers) lockedByB(p util.FullPath) bool {
+	for _, fs := range []*FilerServer{c.fsA, c.fsB} {
+		if owner, _, err := fs.filer.Dlm.FindLockOwner(string(p)); err == nil && owner == string(c.addrB) {
+			return true
+		}
+	}
+	return false
+}
+
 // refusedAppendFilers gives A an entry it routes to B, which keeps its own
 // store, or shares A's, and gives the entry back to A until its cooling-off
 // window closes.
@@ -390,6 +403,10 @@ func TestAppendToEntryWaitsForTheOwnersUpdateOnASharedStore(t *testing.T) {
 				c.fsA.filer.Dlm.LockRing.SetSnapshot(both, 2)
 				unlock()
 			}
+			// On B it takes the cluster lock, and then waits for the update.
+			require.Eventually(t, func() bool {
+				return c.lockedByB(p) || len(appended) > 0
+			}, 5*time.Second, 5*time.Millisecond, "the append never reached B")
 			select {
 			case err := <-appended:
 				t.Errorf("the append was made during the owner's update: %v", err)
@@ -407,6 +424,115 @@ func TestAppendToEntryWaitsForTheOwnersUpdateOnASharedStore(t *testing.T) {
 	}
 }
 
+// An owner on this filer's store checks an append's conditions on the same copy
+// as this one would: its refusal is the answer, and is not asked for again.
+func TestAppendToEntryRefusedAtOnceByAnOwnerOnASharedStore(t *testing.T) {
+	slack := notWriteOwnerRetrySlack
+	notWriteOwnerRetrySlack = 10 * time.Second
+	t.Cleanup(func() { notWriteOwnerRetrySlack = slack })
+
+	c := newFollowedFilers(t)
+	both := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, both)
+	setRing(c.fsB, 0, both)
+	p := c.keyOwnedBy(t, c.addrB, c.addrB)
+	c.seed(t, p) // inode 7
+	dir, name := p.DirAndName()
+
+	start := time.Now()
+	_, err := c.fsA.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name,
+		Chunks: []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}}, MustExist: true, ExpectedInode: 8})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	require.Less(t, time.Since(start), 5*time.Second, "the refused append was sent again")
+}
+
+// While the filer an append went to refuses it as not its own, the ring can
+// give the entry to a third one, and what that one needs differs: a filer on
+// this store whose version does not take appends gets none, and before one on
+// another store gets it, the conditions are checked on this filer's copy.
+func TestAppendToEntryAsksWhatItsNextOwnerNeeds(t *testing.T) {
+	appendWhileOwnerChanges := func(c *twoFilers, req *filer_pb.AppendToEntryRequest, next pb.ServerAddress) error {
+		notWriteOwnerRetrySlack = 10 * time.Second // refusedAppendFilers puts it back
+		time.AfterFunc(50*time.Millisecond, func() {
+			c.fsA.filer.Dlm.LockRing.SetSnapshot([]pb.ServerAddress{next}, 2)
+		})
+		_, err := c.fsA.AppendToEntry(context.Background(), req)
+		return err
+	}
+	t.Run("an older filer on this store", func(t *testing.T) {
+		c, req := refusedAppendFilers(t, false)
+		next, addr, _ := serveAppendOwner(t)
+		c.followOnThisStore(t, addr)
+
+		require.NoError(t, appendWhileOwnerChanges(c, req, addr))
+		require.Zero(t, next.appends.Load(), "an older filer got the append")
+		got, err := c.store.FindEntry(context.Background(), util.NewFullPath(req.Directory, req.EntryName))
+		require.NoError(t, err)
+		require.Len(t, got.GetChunks(), 1)
+	})
+	t.Run("a filer on another store", func(t *testing.T) {
+		c, req := refusedAppendFilers(t, true)
+		next, addr, _ := serveAppendOwner(t)
+		// The file was replaced through this filer. The next owner may not have
+		// replayed that yet, and would append to the replaced one.
+		p := util.NewFullPath(req.Directory, req.EntryName)
+		require.NoError(t, c.store.InsertEntry(context.Background(), newFileEntry(string(p), 8)))
+
+		err := appendWhileOwnerChanges(c, req, addr)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+		require.Zero(t, next.appends.Load(), "the append was sent without the check on this filer's copy")
+	})
+}
+
+// appendOwner is a filer that takes any append and does not say that it knows
+// a resent one. It grants any cluster lock.
+type appendOwner struct {
+	fakeOwner
+	appends atomic.Int32
+}
+
+func (o *appendOwner) AppendToEntry(context.Context, *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+	o.appends.Add(1)
+	return &filer_pb.AppendToEntryResponse{}, nil
+}
+
+func (o *appendOwner) DistributedLock(_ context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	return &filer_pb.LockResponse{RenewToken: "granted", LockOwner: req.Owner, Generation: 1}, nil
+}
+
+func (o *appendOwner) DistributedUnlock(context.Context, *filer_pb.UnlockRequest) (*filer_pb.UnlockResponse, error) {
+	return &filer_pb.UnlockResponse{}, nil
+}
+
+// serveAppendOwner starts an appendOwner on the store with signature 41.
+func serveAppendOwner(t *testing.T) (*appendOwner, pb.ServerAddress, *grpc.Server) {
+	t.Helper()
+	owner := &appendOwner{fakeOwner: fakeOwner{signature: 41}}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(srv, owner)
+	go srv.Serve(lis)
+	addr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
+	pb.InvalidateGrpcConnection(addr.ToGrpcAddress())
+	t.Cleanup(func() {
+		srv.Stop()
+		pb.InvalidateGrpcConnection(addr.ToGrpcAddress())
+	})
+	return owner, addr, srv
+}
+
+// followOnThisStore has A follow the filer at addr, which reports A's store.
+func (c *twoFilers) followOnThisStore(t *testing.T, addr pb.ServerAddress) {
+	t.Helper()
+	c.fsA.filer.Signature = 41
+	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
+	c.fsA.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(addr), IsAdd: true}, time.Now())
+	require.Eventually(t, func() bool { return ma.SharesStore(addr) }, 10*time.Second, 10*time.Millisecond)
+}
+
 // An append to an entry whose write owner ran on this filer's store is made
 // here when that filer has left: the master removes one that crashed from this
 // filer's peers at once, while the lock ring names it as a write owner until
@@ -420,33 +546,18 @@ func TestAppendToEntryStaysOnTheSharedStore(t *testing.T) {
 
 func testAppendToEntryStaysOnTheSharedStore(t *testing.T, left bool) {
 	c := newTwoFilers(t)
-	c.fsA.filer.Signature = 41
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	srv := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(srv, &fakeOwner{signature: c.fsA.filer.Signature})
-	go srv.Serve(lis)
-	owner := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), lis.Addr().(*net.TCPAddr).Port)
-	t.Cleanup(func() {
-		srv.Stop()
-		pb.InvalidateGrpcConnection(owner.ToGrpcAddress())
-	})
-	ma := filer.NewMetaAggregator(c.fsA.filer, c.addrA, c.dial)
-	c.fsA.filer.MetaAggregator = ma
-	t.Cleanup(ma.Shutdown)
-	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(owner), IsAdd: true}, time.Now())
-	require.Eventually(t, func() bool { return ma.SharesStore(owner) }, 10*time.Second, 10*time.Millisecond)
-
+	_, owner, srv := serveAppendOwner(t)
+	c.followOnThisStore(t, owner)
 	if left {
 		srv.Stop()
-		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(owner)}, time.Now())
+		c.fsA.filer.MetaAggregator.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(owner)}, time.Now())
 	}
 	setRing(c.fsA, time.Minute, []pb.ServerAddress{c.addrA, owner}, []pb.ServerAddress{c.addrA})
 	setRing(c.fsB, 0, []pb.ServerAddress{c.addrB})
 	p := c.keyOwnedBy(t, owner, c.addrB)
 	c.seed(t, p)
 	dir, name := p.DirAndName()
-	_, err = c.fsA.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{
+	_, err := c.fsA.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{
 		Directory: dir,
 		EntryName: name,
 		Chunks:    []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}},

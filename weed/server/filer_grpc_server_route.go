@@ -51,19 +51,30 @@ func (fs *FilerServer) ownerKeepsOwnStore(key string) bool {
 	return fs.filer.MetaAggregator == nil || !fs.filer.MetaAggregator.RanOnThisStore(owner)
 }
 
-// appendsAtOwner reports whether key's write owner, another filer, makes the
-// appends to its entry. One that keeps its own store does: it has every append
-// before this one. One on this filer's store does as well: conditional updates
-// of the entry go there, and an append stored from here at the same moment
-// would undo one of them, or be undone by it. But an owner that has left cannot,
-// and one of a version that places a resent append twice is not asked to.
+// takesAppends reports whether owner, another filer that is the write owner of
+// an entry, makes the appends to it, and whether it runs on this filer's store.
+// One that keeps its own store does: it has every append before this one. One
+// on this store does as well: conditional updates of the entry go there, and an
+// append stored from here at the same moment would undo one of them, or be
+// undone by it. But one that has left cannot, and one of a version that places
+// a resent append twice is not asked to.
+func (fs *FilerServer) takesAppends(owner pb.ServerAddress) (takes, sharesStore bool) {
+	ma := fs.filer.MetaAggregator
+	if ma == nil || !ma.RanOnThisStore(owner) {
+		return true, false
+	}
+	return ma.PeerHasCapability(owner, filer_pb.CapabilityAppendResend), true
+}
+
+// appendsAtOwner reports whether key's write owner is another filer that makes
+// the appends to its entry.
 func (fs *FilerServer) appendsAtOwner(key string) bool {
 	owner := fs.writeOwner(key)
 	if owner == "" {
 		return false
 	}
-	ma := fs.filer.MetaAggregator
-	return ma == nil || !ma.RanOnThisStore(owner) || ma.PeerHasCapability(owner, filer_pb.CapabilityAppendResend)
+	takes, _ := fs.takesAppends(owner)
+	return takes
 }
 
 // forwardDeleteEntry sends the delete to its write owner. handled=false means
@@ -89,20 +100,35 @@ func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.Del
 	return ownerResp, handled, nil
 }
 
+// errAppendHere has this filer make an append itself: the write owner does not
+// take it.
+var errAppendHere = errors.New("the append is made on this filer")
+
 // forwardAppendToEntry sends the append to its write owner. The cluster lock
 // orders appenders, but a filer on its own store may not have replayed the
 // previous holder's append yet, and would write the entry back without it; and
 // it does not order an append and a conditional update of the entry, which the
 // owner's path lock does. handled=false means this filer applies it: it is the
-// owner, or the owner refused the append as not its own and this filer's ring
-// now gives the entry to a filer that is not asked.
-func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, key string) (*filer_pb.AppendToEntryResponse, bool, error) {
+// owner, the owner does not take appends, or it refused this one as not its own
+// and this filer's ring now gives the entry here.
+func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest, fullpath util.FullPath) (*filer_pb.AppendToEntryResponse, bool, error) {
 	var ownerResp *filer_pb.AppendToEntryResponse
+	key := entryRouteKey(fullpath)
 	handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
+		// Asked for each attempt: the ring may have changed since the last one.
+		takes, sharesStore := fs.takesAppends(owner)
+		if !takes {
+			return errAppendHere
+		}
+		if !sharesStore {
+			if err := fs.checkAppendConditionsHere(ctx, req, fullpath); err != nil {
+				return err
+			}
+		}
 		glog.V(2).InfofCtx(ctx, "AppendToEntry %s: forwarding to owner %s", key, owner)
 		req.IsMoved = true
 		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, e := appendOnOwner(ctx, client, req)
+			forwarded, e := appendOnOwner(ctx, client, req, sharesStore)
 			if e != nil {
 				return e
 			}
@@ -111,7 +137,7 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 			return nil
 		})
 	})
-	if filer_pb.IsNotWriteOwner(err) && ctx.Err() == nil && !fs.appendsAtOwner(key) {
+	if errors.Is(err, errAppendHere) || filer_pb.IsNotWriteOwner(err) && ctx.Err() == nil && !fs.appendsAtOwner(key) {
 		return nil, false, nil
 	}
 	if err != nil {
@@ -120,14 +146,15 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 	return ownerResp, handled, nil
 }
 
-// appendOnOwner sends the append to the owner. This filer has found the
-// append's conditions met on its own copy, and a plain create applies on the
-// filer that takes it, so an owner that refuses them may not have replayed
-// that create yet: a refused condition stores nothing, so it is sent again
-// while notWriteOwnerRetrySlack has not passed. That bounds when an attempt
-// starts; each attempt runs under the caller's context.
-func appendOnOwner(ctx context.Context, client filer_pb.SeaweedFilerClient, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
-	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
+// appendOnOwner sends the append to the owner. For an owner on another store,
+// this filer has found the append's conditions met on its own copy, and a plain
+// create applies on the filer that takes it, so an owner that refuses them may
+// not have replayed that create yet: a refused condition stores nothing, so it
+// is sent again while notWriteOwnerRetrySlack has not passed. That bounds when
+// an attempt starts; each attempt runs under the caller's context. An owner on
+// this filer's store has every create at once: its refusal is the answer.
+func appendOnOwner(ctx context.Context, client filer_pb.SeaweedFilerClient, req *filer_pb.AppendToEntryRequest, sharesStore bool) (*filer_pb.AppendToEntryResponse, error) {
+	conditions := !sharesStore && (req.GetMustExist() || req.GetExpectedInode() != 0)
 	deadline := time.Now().Add(notWriteOwnerRetrySlack)
 	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
 		resp, err := client.AppendToEntry(withCallerAuthContext(ctx), req)

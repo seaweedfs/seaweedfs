@@ -2105,20 +2105,12 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		if err := fs.checkForwardedWrite(ctx, key); err != nil {
 			return nil, err
 		}
-	} else if fs.appendsAtOwner(key) {
-		if err := fs.checkAppendConditionsHere(ctx, req, fullpath); err != nil {
-			return nil, err
-		}
-		if resp, handled, err := fs.forwardAppendToEntry(ctx, req, key); handled {
-			return resp, err
-		}
+	} else if resp, handled, err := fs.forwardAppendToEntry(ctx, req, fullpath); handled {
+		return resp, err
 	}
 	resp, err := fs.appendToEntry(ctx, req, key)
 	if filer_pb.IsNotWriteOwner(err) && !moved {
-		if err := fs.checkAppendConditionsHere(ctx, req, fullpath); err != nil {
-			return nil, err
-		}
-		if ownerResp, handled, forwardErr := fs.forwardAppendToEntry(ctx, req, key); handled {
+		if ownerResp, handled, forwardErr := fs.forwardAppendToEntry(ctx, req, fullpath); handled {
 			return ownerResp, forwardErr
 		}
 		resp, err = fs.appendToEntry(ctx, req, key)
@@ -2140,11 +2132,8 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 // checkAppendConditionsHere checks an append's conditions and WORM retention on
 // this filer's copy before it goes to an owner on another store: a delete,
 // replacement or retained file acknowledged here may not have reached the
-// owner yet. An owner on this store checks them on the same copy.
+// owner yet.
 func (fs *FilerServer) checkAppendConditionsHere(ctx context.Context, req *filer_pb.AppendToEntryRequest, fullpath util.FullPath) error {
-	if !fs.ownerKeepsOwnStore(entryRouteKey(fullpath)) {
-		return nil
-	}
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return err
 	}
