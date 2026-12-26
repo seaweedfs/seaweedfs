@@ -166,9 +166,12 @@ func (d *DB) Close() error {
 	return err
 }
 
-// IsOpen reports whether the database is open, and not closed until the next call.
+// IsOpen reports whether the database is open, and not closed until the next
+// call. It does not wait for one that is being opened or closed.
 func (d *DB) IsOpen() bool {
-	d.mu.RLock()
+	if !d.mu.TryRLock() {
+		return false
+	}
 	defer d.mu.RUnlock()
 	return d.db != nil && !d.closed.Load()
 }
