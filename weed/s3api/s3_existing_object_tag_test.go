@@ -802,6 +802,44 @@ func TestExistingObjectTagAllowDecidedOnObjectTags(t *testing.T) {
 	}
 }
 
+// AWS gives s3:PutObject and s3:DeleteObject no s3:ExistingObjectTag, so an
+// Allow on it holds as if the object had no tags, whatever tags it has.
+func TestExistingObjectTagAllowIgnoresTagsForWrites(t *testing.T) {
+	const (
+		bucket    = "tag-bucket"
+		accessKey = "LOCALTAGKEY000000001"
+		secretKey = "local-tag-secret-for-loopback-only"
+	)
+	for _, tt := range []struct {
+		condition, class string
+		want             s3err.ErrorCode
+	}{
+		{`{"StringEquals":{"s3:ExistingObjectTag/class":"public"}}`, "public", s3err.ErrAccessDenied},
+		{`{"StringNotEquals":{"s3:ExistingObjectTag/class":"secret"}}`, "secret", s3err.ErrNone},
+	} {
+		iam := &IdentityAccessManagement{hashes: make(map[string]*sync.Pool), hashCounters: make(map[string]*int32)}
+		require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+			Identities: []*iam_pb.Identity{{Name: "writer", Credentials: []*iam_pb.Credential{{AccessKey: accessKey, SecretKey: secretKey}}}},
+		}))
+		iam.policyEngine = NewBucketPolicyEngine()
+		require.NoError(t, iam.policyEngine.engine.SetBucketPolicy(bucket, `{"Version":"2012-10-17","Statement":[{
+			"Effect":"Allow","Principal":"*","Action":["s3:PutObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::`+bucket+`/*","Condition":`+tt.condition+`}]}`))
+		lookups := 0
+		iam.objectEntryForPolicy = func(*http.Request, string, string) (map[string][]byte, bool) {
+			lookups++
+			return map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(tt.class)}, true
+		}
+		for _, method := range []string{http.MethodPut, http.MethodDelete} {
+			req := mustNewRequest(method, "http://127.0.0.1:9000/"+bucket+"/a.txt", 0, nil, t)
+			require.NoError(t, signRequestV4(req, accessKey, secretKey))
+			req = mux.SetURLVars(req, map[string]string{"bucket": bucket, "object": "a.txt"})
+			_, got := iam.authRequest(req, s3_constants.ACTION_WRITE)
+			assert.Equal(t, tt.want, got, "%s %s", method, tt.condition)
+		}
+		assert.Zero(t, lookups, tt.condition)
+	}
+}
+
 // An Allow without a condition on the tags does not wait for them.
 func TestAllowBesidesExistingObjectTagAllowSkipsEntryLookup(t *testing.T) {
 	const bucket = "tag-bucket"

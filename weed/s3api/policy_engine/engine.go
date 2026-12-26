@@ -128,6 +128,12 @@ func (engine *PolicyEngine) HasExistingObjectTagCondition(bucketName string, eff
 	return false
 }
 
+// IsExistingObjectTagAction reports whether AWS evaluates s3:ExistingObjectTag
+// for this S3 action.
+func IsExistingObjectTagAction(action string) bool {
+	return existingObjectTagActions[action]
+}
+
 func (stmt *CompiledStatement) dependsOnObjectTags() bool {
 	for _, conditionMap := range stmt.Statement.Condition {
 		for key := range conditionMap {

@@ -58,6 +58,26 @@ var (
 		}
 		return lowered
 	}()
+
+	// existingObjectTagActions are the actions AWS gives s3:ExistingObjectTag
+	// for. Others, such as s3:PutObject and s3:DeleteObject, go without it.
+	existingObjectTagActions = map[string]bool{
+		s3const.S3_ACTION_GET_OBJECT:                    true,
+		s3const.S3_ACTION_GET_OBJECT_VERSION:            true,
+		s3const.S3_ACTION_GET_OBJECT_ACL:                true,
+		s3const.S3_ACTION_GET_OBJECT_VERSION_ACL:        true,
+		s3const.S3_ACTION_GET_OBJECT_ATTRIBUTES:         true,
+		s3const.S3_ACTION_GET_OBJECT_VERSION_ATTRIBUTES: true,
+		s3const.S3_ACTION_GET_OBJECT_TAGGING:            true,
+		s3const.S3_ACTION_GET_OBJECT_VERSION_TAGGING:    true,
+		s3const.S3_ACTION_PUT_OBJECT_ACL:                true,
+		s3const.S3_ACTION_PUT_OBJECT_VERSION_ACL:        true,
+		s3const.S3_ACTION_PUT_OBJECT_TAGGING:            true,
+		s3const.S3_ACTION_PUT_OBJECT_VERSION_TAGGING:    true,
+		s3const.S3_ACTION_DELETE_OBJECT_TAGGING:         true,
+		s3const.S3_ACTION_DELETE_OBJECT_VERSION_TAGGING: true,
+		s3const.S3_ACTION_GET_INCOMPLETE_UPLOAD:         true,
+	}
 )
 
 // StringOrStringSlice represents a value that can be either a string or []string
