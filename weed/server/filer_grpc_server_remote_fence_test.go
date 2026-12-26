@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -228,10 +229,12 @@ func TestCacheRemoteObjectChunksFitInANeedle(t *testing.T) {
 	}
 }
 
-// remoteCacheVolumeFailing refuses the chunk at failOffset and accepts the rest.
+// remoteCacheVolumeFailing refuses the chunk at failOffset with failure, or for
+// lack of space, and accepts the rest.
 type remoteCacheVolumeFailing struct {
 	volume_server_pb.UnimplementedVolumeServerServer
 	failOffset int64
+	failure    error
 	mu         sync.Mutex
 	sent       []string
 	stored     map[uint32]struct{}
@@ -242,7 +245,7 @@ func (v *remoteCacheVolumeFailing) FetchAndWriteNeedle(_ context.Context, req *v
 	defer v.mu.Unlock()
 	v.sent = append(v.sent, fmt.Sprintf("%d,%x%08x", req.VolumeId, req.NeedleId, req.Cookie))
 	if req.Offset == v.failOffset {
-		return nil, errors.New("write needle: no space left on device")
+		return nil, cmp.Or(v.failure, errors.New("write needle: no space left on device"))
 	}
 	v.stored[req.VolumeId] = struct{}{}
 	return &volume_server_pb.FetchAndWriteNeedleResponse{ETag: "etag"}, nil
@@ -255,11 +258,14 @@ func TestCacheRemoteObjectCleansUpFailedChunks(t *testing.T) {
 	const chunkSize = 5 * 1024 * 1024
 	for _, tc := range []struct {
 		name       string
+		object     string
 		remoteSize int64
 		chunks     int
 	}{
-		{name: "only chunk", remoteSize: 10, chunks: 1},
-		{name: "one of three chunks", remoteSize: 3 * chunkSize, chunks: 3},
+		{name: "only chunk", object: "obj.bin", remoteSize: 10, chunks: 1},
+		{name: "one of three chunks", object: "obj.bin", remoteSize: 3 * chunkSize, chunks: 3},
+		// the volume server's error is not the object's name
+		{name: "object named like a taken file id", object: "cookie mismatch.bin", remoteSize: 10, chunks: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, store, _ := newRemoteMountTestServer(t)
@@ -268,12 +274,12 @@ func TestCacheRemoteObjectCleansUpFailedChunks(t *testing.T) {
 			volume := &remoteCacheVolumeFailing{stored: map[uint32]struct{}{}}
 			startRemoteCacheCluster(t, fs, volume)
 
-			obj := remoteOnlyFileEntry("/buckets/b/obj.bin")
+			obj := remoteOnlyFileEntry("/buckets/b/" + tc.object)
 			obj.Remote.RemoteSize = tc.remoteSize
 			store.entries[string(obj.FullPath)] = obj
 
 			_, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
-				Directory: "/buckets/b", Name: "obj.bin",
+				Directory: "/buckets/b", Name: tc.object,
 			})
 			require.ErrorContains(t, err, "no space left")
 			require.Len(t, volume.sent, tc.chunks)
@@ -282,4 +288,34 @@ func TestCacheRemoteObjectCleansUpFailedChunks(t *testing.T) {
 			require.Equal(t, volume.stored, fs.pendingRemoteCacheVids())
 		})
 	}
+}
+
+// A chunk refused because another upload's chunk has its file id is not
+// cleaned up: what is stored there is not this object's.
+func TestCacheRemoteObjectLeavesTheChunkOfATakenFileId(t *testing.T) {
+	fs, store, _ := newRemoteMountTestServer(t)
+	volume := &remoteCacheVolumeFailing{
+		failure: errors.New("local write needle 1 size 5242880: mismatching cookie c0de"),
+		stored:  map[uint32]struct{}{},
+	}
+	startRemoteCacheCluster(t, fs, volume)
+	obj := remoteOnlyFileEntry("/buckets/b/obj.bin")
+	obj.Remote.RemoteSize = 15 * 1024 * 1024
+	store.entries[string(obj.FullPath)] = obj
+
+	_, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+		Directory: "/buckets/b", Name: "obj.bin",
+	})
+	require.ErrorContains(t, err, "mismatching cookie")
+	require.Len(t, volume.sent, 3)
+	var stored []string
+	for _, fid := range volume.sent {
+		if vid, err := needle.ParseFileIdFromString(fid); err != nil {
+			t.Fatal(err)
+		} else if _, found := volume.stored[uint32(vid.VolumeId)]; found {
+			stored = append(stored, fid)
+		}
+	}
+	require.Len(t, stored, 2)
+	require.ElementsMatch(t, stored, queuedDeletions(fs.filer))
 }

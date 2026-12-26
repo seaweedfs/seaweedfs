@@ -158,6 +158,7 @@ type uploadStatusError struct {
 	unanswered          bool          // the request was sent, and no answer came within the transport's response header timeout
 	retryAfter          time.Duration // the delay the response's Retry-After asked for
 	replicaBehind       time.Duration // how long the response said the server is behind on writes
+	fileIdTaken         bool          // the response said another needle has the file id
 	err                 error
 }
 
@@ -227,6 +228,24 @@ func IsUploadAnswered(err error) bool {
 func IsUploadUnanswered(err error) bool {
 	var se *uploadStatusError
 	return errors.As(err, &se) && se.unanswered
+}
+
+// IsFileIdTaken reports whether a volume server refused an upload because
+// another needle has its file id: a master that takes over can hand out ids
+// again that the one before it had handed out in advance. The other needle is
+// somebody else's data, so whoever cleans up after the upload must leave it.
+// Volume servers say so in words only, the Rust one in its own. An upload's
+// error is read by the volume server's answer alone, not by the file name or
+// address around it.
+func IsFileIdTaken(err error) bool {
+	if se := (*uploadStatusError)(nil); errors.As(err, &se) {
+		return se.fileIdTaken
+	}
+	return err != nil && saysFileIdTaken(err.Error())
+}
+
+func saysFileIdTaken(answer string) bool {
+	return strings.Contains(answer, "mismatching cookie") || strings.Contains(answer, "cookie mismatch")
 }
 
 // ReplicaBehind is how long the volume server that failed an upload said it is
@@ -580,6 +599,10 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, prepared *prepa
 		// one place and do not multiply while buffers are held. A watchdog cut
 		// keeps its retry: it blames one wedged conn, and the retry dials anew.
 		if IsUploadBackpressure(err) {
+			return nil, err
+		}
+		// Every attempt with an id that another needle has is refused alike.
+		if IsFileIdTaken(err) {
 			return nil, err
 		}
 		var statusErr *uploadStatusError
@@ -1150,7 +1173,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	}
 	if ret.Error != "" {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, replicaBehind: replicaBehind, err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, retryAfter: retryAfter, replicaBehind: replicaBehind, fileIdTaken: saysFileIdTaken(ret.Error), err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
 	}
 	if bps := uploadObservedBps(bodySize, movedIn); bps > 0 {
 		uploader.fastUploadHosts.Store(req.URL.Host, fastHostMark{at: time.Now().UnixNano(), bps: bps})

@@ -131,6 +131,45 @@ func TestUploadWithRetryDataReassignsOnProvenConflict(t *testing.T) {
 	}
 }
 
+// An id that another needle has is refused however often it is tried, so the
+// upload goes on with another id after one try.
+func TestUploadWithRetryDataReassignsATakenFileId(t *testing.T) {
+	for name, refusal := range map[string]string{
+		"go":      `{"error":"failed to write to local disk: mismatching cookie 2b"}`,
+		"rust":    `{"error":"cookie mismatch: 0x2b"}`,
+		"replica": `{"error":"failed to write to replicas for volume 1: [volume-c:8080]: failed to write to local disk: mismatching cookie 2b"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			httpClient := &scriptedHTTPClient{responses: map[string][]scriptedHTTPResponse{
+				"http://volume-a/1,first":  {{status: http.StatusInternalServerError, body: refusal}},
+				"http://volume-b/2,second": {{status: http.StatusCreated, body: `{"name":"test.bin","size":3}`}},
+			}}
+			assignments := 0
+			fid, _, err := newUploader(httpClient).uploadWithRetryData(func() (string, string, security.EncodedJwt, bool, error) {
+				assignments++
+				if assignments == 1 {
+					return "1,first", "volume-a", "", false, nil
+				}
+				return "2,second", "volume-b", "", false, nil
+			}, &UploadOption{Filename: "test.bin"}, []byte("abc"))
+			if err != nil || fid != "2,second" || assignments != 2 || len(httpClient.calls) != 2 {
+				t.Fatalf("fid=%s, assignments=%d, uploads=%v, error=%v", fid, assignments, httpClient.calls, err)
+			}
+		})
+	}
+}
+
+// Only the volume server's answer tells that another needle has the id, not
+// a file name that reads like one.
+func TestIsFileIdTakenReadsOnlyTheVolumeAnswer(t *testing.T) {
+	_, err := newUploader(&scriptedHTTPClient{}).upload_content(context.Background(), []byte("abc"), &UploadOption{
+		UploadUrl: "http://volume-a/1,first", Filename: "cookie mismatch.bin",
+	})
+	if err == nil || !strings.Contains(err.Error(), "cookie mismatch.bin") || IsFileIdTaken(err) {
+		t.Fatalf("error %v: file id taken %v", err, IsFileIdTaken(err))
+	}
+}
+
 func TestUploadWithRetryDataRetryForeverPreservesAssignmentRetries(t *testing.T) {
 	httpClient := &scriptedHTTPClient{responses: map[string][]scriptedHTTPResponse{
 		"http://volume/1,first": {{status: http.StatusCreated, body: `{"name":"test.bin","size":3}`}},

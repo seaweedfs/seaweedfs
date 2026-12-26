@@ -5879,23 +5879,33 @@ impl VolumeServer for VolumeGrpcService {
             replica_results.push(handle.await);
         }
 
-        // Check local write result
-        match local_result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(Status::internal(e)),
-            Err(e) => return Err(Status::internal(format!("local write task failed: {}", e))),
+        // The local write error wins, unless a replica said another needle has
+        // the file id: the filer must then leave the id. Otherwise the first
+        // replica failure. Mirrors the Go volume server.
+        let local_err = match local_result {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(e) => Some(format!("local write task failed: {}", e)),
+        };
+        let replica_errs = replica_results.into_iter().map(|result| match result {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(e) => Some(format!("replication task failed: {}", e)),
+        });
+        let mut err: Option<String> = None;
+        for e in std::iter::once(local_err).chain(replica_errs).flatten() {
+            if err
+                .as_deref()
+                .is_none_or(|kept| says_file_id_taken(&e) && !says_file_id_taken(kept))
+            {
+                err = Some(e);
+            }
+        }
+        if let Some(e) = err {
+            return Err(Status::internal(e));
         }
 
         let e_tag = n.etag();
-
-        // Check replica write results
-        for result in replica_results {
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(Status::internal(e)),
-                Err(e) => return Err(Status::internal(format!("replication task failed: {}", e))),
-            }
-        }
 
         Ok(Response::new(
             volume_server_pb::FetchAndWriteNeedleResponse { e_tag },
@@ -9266,6 +9276,12 @@ fn fetch_and_write_replica_timeout(body_len: usize) -> std::time::Duration {
         )
 }
 
+/// Whether a write error says another needle has the file id, in the words
+/// of either volume server, as Go's operation.IsFileIdTaken reads it.
+fn says_file_id_taken(err: &str) -> bool {
+    err.contains("mismatching cookie") || err.contains("cookie mismatch")
+}
+
 async fn fetch_and_write_replica(
     client: &reqwest::Client,
     url: &str,
@@ -9286,11 +9302,10 @@ async fn fetch_and_write_replica(
         Ok(())
     } else {
         Err(format!(
-            "remote write needle {} size {}: {} returned status {}",
+            "remote write needle {} size {}: {}",
             needle_id,
             size,
-            url,
-            resp.status()
+            crate::server::handlers::peer_refusal(url, resp).await
         ))
     }
 }
@@ -10044,6 +10059,83 @@ mod tests {
             }
         }
         http.abort();
+    }
+
+    /// A replica that says another needle has the file id is reported over a
+    /// local failure, so the filer leaves that needle alone.
+    #[tokio::test]
+    async fn fetch_and_write_needle_reports_a_taken_file_id_over_the_local_error() {
+        use crate::pb::remote_pb::{RemoteConf, RemoteStorageLocation};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let remote = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(|| async { "remote payload" }),
+            )
+            .await
+            .unwrap();
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let replica_url = format!("http://{}", listener.local_addr().unwrap());
+        let replica = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(|| async {
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        r#"{"error":"cookie mismatch: 0x2b"}"#,
+                    )
+                }),
+            )
+            .await
+            .unwrap();
+        });
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        {
+            let store = service.state.store.read().unwrap();
+            store
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1
+                .set_read_only()
+                .unwrap();
+        }
+        let err = service
+            .fetch_and_write_needle(Request::new(volume_server_pb::FetchAndWriteNeedleRequest {
+                volume_id: 1,
+                needle_id: 777,
+                cookie: 0xaa,
+                size: 14,
+                replicas: vec![volume_server_pb::fetch_and_write_needle_request::Replica {
+                    url: replica_url,
+                    ..Default::default()
+                }],
+                remote_conf: Some(RemoteConf {
+                    r#type: "s3".into(),
+                    name: "taken".into(),
+                    s3_endpoint: endpoint,
+                    s3_force_path_style: true,
+                    s3_access_key: "fixture".into(),
+                    s3_secret_key: "fixture".into(),
+                    ..Default::default()
+                }),
+                remote_location: Some(RemoteStorageLocation {
+                    bucket: "bucket".into(),
+                    path: "object".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message().ends_with("cookie mismatch: 0x2b"),
+            "{}",
+            err.message()
+        );
+        remote.abort();
+        replica.abort();
     }
 
     fn make_local_service_with_volume_and_trust(
@@ -21372,7 +21464,13 @@ mod tests {
     #[tokio::test]
     async fn fetch_and_write_replica_reports_the_peer_status() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for (status_line, ok) in [("201 Created", true), ("500 Internal Server Error", false)] {
+        let refusal = r#"{"error":"cookie mismatch: 0x2b"}"#;
+        for (status_line, body, ok) in [
+            ("201 Created", "", true),
+            ("500 Internal Server Error", "", false),
+            ("500 Internal Server Error", refusal, false),
+            ("500 Internal Server Error", "<html>no</html>", false),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!(
                 "http://{}/3,01637037d6?type=replicate",
@@ -21387,7 +21485,10 @@ mod tests {
                     assert!(n > 0, "request ended early");
                     request.extend_from_slice(&buf[..n]);
                 }
-                let reply = format!("HTTP/1.1 {status_line}\r\nContent-Length: 0\r\n\r\n");
+                let reply = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
                 conn.write_all(reply.as_bytes()).await.unwrap();
                 String::from_utf8_lossy(&request).into_owned()
             });
@@ -21401,6 +21502,14 @@ mod tests {
             );
             assert!(request.contains("needle"), "{request}");
             assert_eq!(result.is_ok(), ok, "{status_line}: {result:?}");
+            if let Err(err) = result {
+                let said = if body == refusal {
+                    ": cookie mismatch: 0x2b"
+                } else {
+                    "returned status 500 Internal Server Error"
+                };
+                assert!(err.ends_with(said), "{err}");
+            }
         }
     }
 }

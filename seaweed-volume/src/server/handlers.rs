@@ -1333,10 +1333,7 @@ async fn do_replicated_request(
                         .inc();
                     let overloaded = r.status() == StatusCode::TOO_MANY_REQUESTS
                         || r.status() == StatusCode::SERVICE_UNAVAILABLE;
-                    Err((
-                        format!("{} returned status {}", url, r.status()),
-                        overloaded,
-                    ))
+                    Err((peer_refusal(&url, r).await, overloaded))
                 }
                 Err(e) => {
                     crate::metrics::UPLOAD_ERROR_COUNTER
@@ -1366,6 +1363,36 @@ async fn do_replicated_request(
     }
 
     Ok(())
+}
+
+/// A peer's refusal as Go's uploader reports it: with the error of its JSON
+/// answer, read within a size and time bound so a stalled peer cannot hold the
+/// forward. Callers read the cause there, such as a file id that another
+/// needle has.
+pub(crate) async fn peer_refusal(url: &str, mut resp: reqwest::Response) -> String {
+    const MAX_REFUSAL_BYTES: usize = 64 * 1024;
+    const REFUSAL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+    let status = resp.status();
+    let deadline = tokio::time::Instant::now() + REFUSAL_READ_TIMEOUT;
+    let mut body = Vec::new();
+    while body.len() < MAX_REFUSAL_BYTES {
+        match tokio::time::timeout_at(deadline, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                let room = MAX_REFUSAL_BYTES - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            _ => break,
+        }
+    }
+    let said = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    if said.is_empty() {
+        format!("{} returned status {}", url, status)
+    } else {
+        format!("{} returned status {}: {}", url, status, said)
+    }
 }
 
 /// Extracted request info needed for proxy/redirect (avoids borrowing Request across await).
@@ -7227,6 +7254,92 @@ pub(crate) mod tests {
         .await;
         sent.expect("the resend reaches the replica on a new connection");
         assert_eq!(receipts.try_recv(), Ok(body.len()));
+    }
+
+    #[tokio::test]
+    async fn test_peer_refusal_reads_at_most_64_kib() {
+        for (len, reported) in [(64 * 1024, true), (64 * 1024 + 1, false)] {
+            let said = "x".repeat(len - r#"{"error":""}"#.len());
+            let body = format!(r#"{{"error":"{said}"}}"#);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/1,01ab", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let app = axum::Router::new().fallback(move || {
+                    let body = body.clone();
+                    async move { (StatusCode::INTERNAL_SERVER_ERROR, body) }
+                });
+                axum::serve(listener, app).await.unwrap();
+            });
+            let resp = reqwest::get(&url).await.unwrap();
+            let err = peer_refusal(&url, resp).await;
+            assert_eq!(err.ends_with(&said), reported, "{len}: {}", err.len());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_peer_refusal_does_not_wait_for_a_stalled_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/1,01ab", listener.local_addr().unwrap());
+        let _held = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf).await.unwrap();
+            conn.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let resp = reqwest::get(&url).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            peer_refusal(&url, resp),
+        )
+        .await
+        .expect("the refusal is reported without its body");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(
+            err.ends_with("returned status 500 Internal Server Error"),
+            "{err}"
+        );
+    }
+
+    /// A replica that refuses the write says why, as a Go one does through its
+    /// uploader, so the uploader can tell a file id another needle has.
+    #[tokio::test]
+    async fn test_replicated_write_reports_what_the_replica_said() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    r#"{"error":"cookie mismatch: 0x2b"}"#,
+                )
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+        let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+        let err = do_replicated_request(
+            &state,
+            1,
+            axum::http::Method::POST,
+            "/1,01ab",
+            "",
+            &axum::http::HeaderMap::new(),
+            Some(bytes::Bytes::from_static(b"abc")),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the replica refused");
+        assert!(
+            err.message.ends_with("cookie mismatch: 0x2b"),
+            "{}",
+            err.message
+        );
     }
 
     /// A peer that accepts the connection but never answers (a silent
