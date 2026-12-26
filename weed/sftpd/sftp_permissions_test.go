@@ -985,8 +985,12 @@ func TestRenameSymlinks(t *testing.T) {
 			if err := client.PosixRename("/b/file", "/b/dangling"); err != nil {
 				t.Errorf("rename onto dangling: %v", err)
 			}
-			if got := len(fake.renameRequests()); got != 2 {
-				t.Errorf("renames = %d, want 2", got)
+			var renames []string
+			for _, req := range fake.renameRequests() {
+				renames = append(renames, req.OldDirectory+"/"+req.OldName+">"+req.NewDirectory+"/"+req.NewName)
+			}
+			if want := "/buckets/b/relative>/buckets/b/moved /buckets/b/file>/buckets/b/dangling"; strings.Join(renames, " ") != want {
+				t.Errorf("renames %v, want %s", renames, want)
 			}
 		})
 	}
