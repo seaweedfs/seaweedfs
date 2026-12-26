@@ -141,6 +141,7 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 		Owner:      req.Shard.GetOwner(),
 		Copies:     req.Shard.GetCopies(),
 		UpToDate:   req.Shard.GetUpToDate(),
+		Home:       req.Shard.GetHome(),
 	}
 	current, found := ms.Topo.BucketShards.Get(next.FilerGroup, next.Bucket)
 	tableVersion, err := ms.Topo.BucketShards.Check(next, req.Force)
@@ -287,5 +288,6 @@ func toBucketShardPb(s topology.BucketShard) *master_pb.BucketShard {
 		Owner:    s.Owner,
 		Copies:   s.Copies,
 		UpToDate: s.UpToDate,
+		Home:     s.Home,
 	}
 }

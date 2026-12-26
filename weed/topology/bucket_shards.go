@@ -26,6 +26,7 @@ type BucketShard struct {
 	Owner    string   `json:"owner,omitempty"`
 	Copies   []string `json:"copies,omitempty"`
 	UpToDate []string `json:"upToDate,omitempty"` // the copies that may take over
+	Home     string   `json:"home,omitempty"`     // the copy that gets the bucket back once it is up to date
 }
 
 // FilerKey is the same for all ways to name a filer: with its gRPC port or not.
@@ -131,6 +132,8 @@ func checkBucketShard(current BucketShard, found bool, next BucketShard, force b
 		return fmt.Errorf("%s is the owner and a copy of bucket %s", next.Owner, next.Bucket)
 	case found && !force && owner != FilerKey(current.Owner) && !filerKeys(current.UpToDate)[owner]:
 		return fmt.Errorf("%s is no up-to-date copy of bucket %s", next.Owner, next.Bucket)
+	case next.Home != "" && !copies[FilerKey(next.Home)]:
+		return fmt.Errorf("%s is no copy of bucket %s", next.Home, next.Bucket)
 	case len(copies) < len(next.Copies) || len(upToDate) < len(next.UpToDate):
 		return fmt.Errorf("a copy of bucket %s is named twice", next.Bucket)
 	}
@@ -144,7 +147,7 @@ func checkBucketShard(current BucketShard, found bool, next BucketShard, force b
 
 // Same reports whether s has what the change next asks for.
 func (s BucketShard) Same(next BucketShard) bool {
-	return s.Owner == next.Owner && (next.Owner == "" || slices.Equal(s.Copies, next.Copies) && slices.Equal(s.UpToDate, next.UpToDate))
+	return s.Owner == next.Owner && (next.Owner == "" || s.Home == next.Home && slices.Equal(s.Copies, next.Copies) && slices.Equal(s.UpToDate, next.UpToDate))
 }
 
 // Apply stores a change from the raft log, unless another one came first, or a
