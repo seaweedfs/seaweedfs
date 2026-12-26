@@ -71,6 +71,7 @@ type DB struct {
 	// a commit checks and writes under commitMu; other writes share it
 	commitMu sync.RWMutex
 	id       int64
+	log      changeLog
 }
 
 func OpenFile(path string, o *opt.Options) (*DB, error) {
