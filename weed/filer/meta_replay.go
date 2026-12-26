@@ -33,7 +33,16 @@ import (
 // The check and the mutation run under the same per-path entry lock the
 // filer server's local writes hold, so they cannot be split by a concurrent
 // local update or by another peer's replay.
-func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) error {
+func (f *Filer) Replay(resp *filer_pb.SubscribeMetadataResponse) (err error) {
+	inBucket := util.FullPath(resp.Directory)
+	if f.followsBucketLog(inBucket) {
+		return nil
+	}
+	defer func() {
+		if err != nil && f.followsBucketLog(inBucket) { // became a copy meanwhile
+			err = nil
+		}
+	}()
 	message := resp.EventNotification
 	dir := resp.Directory
 	if message.NewParentPath != "" {
@@ -186,6 +195,9 @@ func (f *Filer) updateExistingEntry(ctx context.Context, path util.FullPath, new
 // after the event stay — a newer local write wins over a delayed delete —
 // along with the directories that hold them.
 func (f *Filer) deleteReplayedFolderChildren(ctx context.Context, dir util.FullPath, message *filer_pb.EventNotification, commitTsNs, streamTsNs int64) (bool, error) {
+	if f.followsBucketLog(dir) { // the owner has deleted the chunks
+		return false, f.Store.DeleteFolderChildren(ctx, dir)
+	}
 	sweep := &folderSweep{chunksByPath: make(map[util.FullPath][]*filer_pb.FileChunk)}
 	kept, err := f.sweepReplayedFolder(ctx, dir, message, commitTsNs, streamTsNs, sweep)
 	// Flush what was collected even on error: the entries already deleted

@@ -12,6 +12,8 @@ import (
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	leveldb_util "github.com/syndtr/goleveldb/leveldb/util"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 )
 
 var (
@@ -19,8 +21,6 @@ var (
 	ErrLogTrimmed = errors.New("change log does not go back that far")
 	// ErrLogGap is for a record that does not follow the last one.
 	ErrLogGap = errors.New("change does not follow the last one")
-	// ErrFollowsLog is for a change to a copy that is not from its owner's log.
-	ErrFollowsLog = errors.New("a copy is changed by its owner's log only")
 
 	// shorter than any key of a store, which starts with a 16-byte hash or id
 	logPrefix = []byte("\x00log")
@@ -154,7 +154,7 @@ func (d *DB) writeLogged(batch *leveldb.Batch, wo *opt.WriteOptions) error {
 			return d.Write(batch, wo)
 		}
 		if d.log.follows {
-			return fmt.Errorf("%s: %w", d.name, ErrFollowsLog)
+			return fmt.Errorf("%s: %w", d.name, filer.ErrFollowsLog)
 		}
 	}
 	return d.logChanges(term, batch.Dump(), wo)

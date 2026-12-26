@@ -1,0 +1,154 @@
+package leveldb
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb_handle"
+	weed_util "github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+func ignoreRecord(string, uint64) {}
+
+func copyBucket(t *testing.T, from, to *LevelDB3Store, bucket string) leveldb_handle.LogRecord {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, to.ReplaceBucket(ctx, bucket, func(add func([]byte) error) (leveldb_handle.LogRecord, error) {
+		return from.CopyBucket(ctx, bucket, add)
+	}))
+	db, err := to.BucketLog(bucket)
+	require.NoError(t, err)
+	last, err := db.LastLog()
+	require.NoError(t, err)
+	return last
+}
+
+func follow(t *testing.T, from, to *LevelDB3Store, bucket string, after leveldb_handle.LogRecord) leveldb_handle.LogRecord {
+	t.Helper()
+	db, err := from.BucketLog(bucket)
+	require.NoError(t, err)
+	var records []leveldb_handle.LogRecord
+	require.NoError(t, db.ReadLog(after, func(r leveldb_handle.LogRecord) bool { records = append(records, r); return true }))
+	for _, record := range records {
+		require.NoError(t, to.ApplyBucketLog(context.Background(), bucket, record))
+		after = record
+	}
+	return after
+}
+
+func requireSameBucket(t *testing.T, a, b *LevelDB3Store, bucket string) {
+	t.Helper()
+	contents := func(store *LevelDB3Store) map[string]string {
+		db, err := store.BucketLog(bucket)
+		require.NoError(t, err)
+		iter := db.NewIterator(nil, nil)
+		defer iter.Release()
+		all := map[string]string{}
+		for iter.Next() {
+			if string(iter.Key()[:4]) != "\x00log" {
+				all[string(iter.Key())] = string(iter.Value())
+			}
+		}
+		require.NoError(t, iter.Error())
+		return all
+	}
+	require.Equal(t, contents(a), contents(b))
+}
+
+func TestCopyOfABucket(t *testing.T) {
+	ctx, copyDir := context.Background(), t.TempDir()
+	owner, copied := openLevelDB3(t, t.TempDir()), openLevelDB3(t, copyDir)
+	f := &filer.Filer{Store: filer.NewFilerStoreWrapper(owner), DirBucketsPath: "/buckets"}
+	other := &filer.Filer{Store: filer.NewFilerStoreWrapper(copied), DirBucketsPath: "/buckets"}
+	for i := range 100 {
+		require.NoError(t, f.Store.InsertEntry(ctx, namedFile("/buckets/x/old"+weed_util.FullPath(fmt.Sprint(i)), 1)))
+	}
+	require.NoError(t, other.Store.InsertEntry(ctx, namedFile("/buckets/x/stale", 1)))
+	id := filer.NewHardLinkId()
+	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/x/a", id, 1)))
+
+	var recorded []string
+	owner.SetBucketLogs(map[string]uint64{"x": 1}, func(bucket string, _ uint64) { recorded = append(recorded, bucket) })
+	copied.SetBucketLogs(map[string]uint64{"x": 0}, ignoreRecord)
+	require.False(t, copied.FollowsBucketLog("x"), "events fill a bucket that has not been copied yet")
+	require.NoError(t, other.Store.InsertEntry(ctx, namedFile("/buckets/x/stale2", 1)))
+	last := copyBucket(t, owner, copied, "x")
+	require.True(t, copied.FollowsBucketLog("x"))
+	requireSameBucket(t, owner, copied, "x")
+	require.ErrorContains(t, other.Store.InsertEntry(ctx, namedFile("/buckets/x/c", 1)), filer.ErrFollowsLog.Error())
+	require.NoError(t, other.Store.InsertEntry(ctx, namedFile("/buckets/y/c", 1)))
+
+	recorded = nil
+	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/x/b", id, 2)))
+	require.NotEmpty(t, recorded)
+	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/old1"))
+	last = follow(t, owner, copied, "x", last)
+	requireSameBucket(t, owner, copied, "x")
+
+	// the copy goes on after a restart, and then as the owner
+	copied.Shutdown()
+	require.NoError(t, os.MkdirAll(filepath.Join(copyDir, newCopyPrefix+"x"), 0o755))
+	copied = openLevelDB3(t, copyDir)
+	require.NoDirExists(t, filepath.Join(copyDir, newCopyPrefix+"x"))
+	copied.SetBucketLogs(map[string]uint64{"x": 0}, ignoreRecord)
+	require.True(t, copied.FollowsBucketLog("x"))
+	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/a"))
+	last = follow(t, owner, copied, "x", last)
+	owner.SetBucketLogs(map[string]uint64{"x": 0}, ignoreRecord)
+	copied.SetBucketLogs(map[string]uint64{"x": 2}, ignoreRecord)
+	other = &filer.Filer{Store: filer.NewFilerStoreWrapper(copied), DirBucketsPath: "/buckets"}
+	bucket, err := copied.LinkBucket(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "x", bucket)
+	entry, err := other.FindEntry(ctx, "/buckets/x/b")
+	require.NoError(t, err)
+	require.Equal(t, int32(1), entry.HardLinkCounter)
+	require.NoError(t, other.Store.DeleteEntry(ctx, "/buckets/x/b"))
+	follow(t, copied, owner, "x", last)
+	requireSameBucket(t, owner, copied, "x")
+	for _, store := range []*LevelDB3Store{owner, copied} {
+		_, err = store.KvGet(ctx, id)
+		require.ErrorIs(t, err, filer.ErrKvNotFound)
+		bucket, err = store.LinkBucket(ctx, id)
+		require.NoError(t, err)
+		require.Empty(t, bucket)
+	}
+}
+
+// Link records from before buckets had them are not in the db of the bucket.
+func TestCopyTakesOldLinkRecords(t *testing.T) {
+	ctx := context.Background()
+	owner, copied := openLevelDB3(t, t.TempDir()), openLevelDB3(t, t.TempDir())
+	f := &filer.Filer{Store: filer.NewFilerStoreWrapper(owner), DirBucketsPath: "/buckets"}
+	id, outside := filer.NewHardLinkId(), filer.NewHardLinkId()
+	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/out", outside, 1)))
+	owner.linksInDefaultDB = true
+	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/x/a", id, 1)))
+	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/x/b", id, 2)))
+	owner.linksInDefaultDB = false
+
+	owner.SetBucketLogs(map[string]uint64{"x": 1}, ignoreRecord)
+	copied.SetBucketLogs(map[string]uint64{"x": 0}, ignoreRecord)
+	last := copyBucket(t, owner, copied, "x")
+	follow(t, owner, copied, "x", last)
+	requireSameBucket(t, owner, copied, "x")
+	_, err := owner.dbs[DEFAULT].Get(id, nil)
+	require.Error(t, err)
+	_, err = owner.dbs[DEFAULT].Get(outside, nil)
+	require.NoError(t, err)
+	for _, store := range []*LevelDB3Store{owner, copied} {
+		one := &filer.Filer{Store: filer.NewFilerStoreWrapper(store), DirBucketsPath: "/buckets"}
+		entry, err := one.FindEntry(ctx, "/buckets/x/b")
+		require.NoError(t, err)
+		require.Equal(t, int32(2), entry.HardLinkCounter)
+		value, err := store.KvGet(ctx, id)
+		require.NoError(t, err)
+		require.NotEmpty(t, value)
+	}
+}

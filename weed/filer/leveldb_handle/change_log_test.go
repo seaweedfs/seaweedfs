@@ -139,10 +139,10 @@ func TestChangesThatAreNotInTheLog(t *testing.T) {
 	other, _ := copyOf(t, owner)
 
 	// a copy has what the owner has and nothing else
-	require.ErrorIs(t, s.Write(ctx, other, [][]byte{[]byte("x")}, [][]byte{{1}}), ErrFollowsLog)
+	require.ErrorIs(t, s.Write(ctx, other, [][]byte{[]byte("x")}, [][]byte{{1}}), filer.ErrFollowsLog)
 	txCtx, _ := s.BeginTransaction(ctx)
 	put(t, s, txCtx, other, "x", "1")
-	require.ErrorIs(t, s.CommitTransaction(txCtx), ErrFollowsLog)
+	require.ErrorIs(t, s.CommitTransaction(txCtx), filer.ErrFollowsLog)
 	require.Equal(t, withoutLog(contents(t, owner)), withoutLog(contents(t, other)))
 
 	// no copy can go on over them
