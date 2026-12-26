@@ -1628,7 +1628,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	}
 	// The same where nothing orders the two, unless the event says that it is
 	// the handle's file that another one was written over.
-	if entry, base := invalidation.Entry, fh.baseEntry.Load(); entry != nil && len(base.HardLinkId) == 0 && replacedByAnotherFile(entry, base) &&
+	if entry, base := invalidation.Entry, fh.baseEntry.Load(); entry != nil && len(base.GetHardLinkId()) == 0 && replacedByAnotherFile(entry, base) &&
 		(invalidation.Replaced == nil || replacedByAnotherFile(invalidation.Replaced, base)) && fh.unordered(invalidation) {
 		return
 	}
