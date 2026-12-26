@@ -1200,8 +1200,9 @@ func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_
 	}
 	sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath, fileInode)
 	// Without the file's inode only the move tells which file was renamed, and
-	// the name can have changed hands since it was looked up.
-	if stamped != nil && fileInode == 0 && sourceInode != stamped.inode {
+	// the name can have changed hands since it was looked up. A forgotten inode
+	// moves without being reported, so only another one counts.
+	if stamped != nil && fileInode == 0 && sourceInode != 0 && sourceInode != stamped.inode {
 		stamped.renamedTsNs.CompareAndSwap(stamp, stampBefore)
 	}
 	if sourceInode != 0 {
