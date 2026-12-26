@@ -10,6 +10,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
@@ -82,6 +83,7 @@ func (s3a *S3ApiServer) authorizeAnonymousObjectRead(r *http.Request, bucket, ob
 		return code
 	}
 	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+	r = r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), readObjectEntry(extended)))
 	code, policyAllowed := s3a.checkPolicyWithEntry(r, bucket, object, string(s3_constants.ACTION_READ), buildPrincipalARN(identity, r), extended)
 	if code != s3err.ErrNone {
 		return code
@@ -156,7 +158,7 @@ func (s3a *S3ApiServer) authorizeAnonymousBucketList(r *http.Request, bucket str
 	}
 	policyAllowed = allowed
 	if !policyAllowed {
-		code, allowed = s3a.checkPolicyWithEntry(readReq, bucket, object, string(s3_constants.ACTION_READ), principal, nil)
+		code, allowed = s3a.checkPolicyWithEntry(readReq, bucket, object, string(s3_constants.ACTION_READ), principal, map[string][]byte{})
 		if code != s3err.ErrNone {
 			return code
 		}

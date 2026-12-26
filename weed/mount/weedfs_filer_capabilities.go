@@ -92,3 +92,11 @@ func (wfs *WFS) checkDirectoryOn(ctx context.Context, request *filer_pb.CreateEn
 		request.SkipCheckParentDirectory = false
 	}
 }
+
+// renameRunsAgain says whether every filer runs a directory's rename again that
+// another write collided with. With an older one on a store with transactions,
+// what this mount saves for a directory in the background can fail the rename
+// that another mount asks for once the files are written, of any of the filers.
+func (wfs *WFS) renameRunsAgain() bool {
+	return wfs.filerNowHas(context.Background(), filer_pb.OfEveryFiler(filer_pb.CapabilityRenameRunsAgain))
+}

@@ -48,6 +48,9 @@ type renameRaceFiler struct {
 	// keepMoved, all it sent, as a store without transactions leaves it.
 	beforeCommit func() error
 	keepMoved    bool
+	// moved, when set, runs once the entries have moved and before a response
+	// is out, listing before the entries of a listing are read.
+	moved, listing func()
 
 	// capabilities is what GetFilerConfiguration advertises. A rename with
 	// fail_if_target_exists onto an existing name is refused; one that moves
@@ -121,6 +124,9 @@ func (s *renameRaceFiler) CreateEntry(_ context.Context, r *filer_pb.CreateEntry
 	if s.failCreate != nil {
 		return nil, s.failCreate
 	}
+	if r.OExcl && s.entries[p] != nil {
+		return &filer_pb.CreateEntryResponse{Error: "entry already exists", ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
+	}
 	s.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
 	return &filer_pb.CreateEntryResponse{}, nil
 }
@@ -151,6 +157,15 @@ func (s *renameRaceFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntry
 	}
 	s.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (s *renameRaceFiler) DeleteEntry(_ context.Context, r *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	p := util.NewFullPath(r.Directory, r.Name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writes = append(s.writes, renameRaceWrite{op: "delete", path: p, duringRename: s.renaming > 0})
+	delete(s.entries, p)
+	return &filer_pb.DeleteEntryResponse{}, nil
 }
 
 func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
@@ -232,6 +247,9 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 		}
 	}
 	s.mu.Unlock()
+	if s.moved != nil {
+		s.moved()
+	}
 
 	if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
 		Directory: r.OldDirectory,

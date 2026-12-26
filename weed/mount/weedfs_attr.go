@@ -30,7 +30,7 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 	inode := input.NodeId
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	path, fh, entry, status := wfs.maybeReadEntry(ctx, inode)
+	path, fh, entry, status := wfs.readNode(ctx, inode)
 	if status != fuse.OK {
 		return status
 	}
@@ -163,6 +163,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	defer wfs.lockNode(input.NodeId)()
 	path, fh, entry, status := wfs.maybeReadEntry(ctx, input.NodeId)
 	if status != fuse.OK || entry == nil {
 		return status
@@ -263,6 +264,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		if flushStatus := wfs.doFlush(withFlushName(context.Background(), name, nil), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
 			return flushStatus
 		}
+		fh.awaitDirSaved()
 	}
 	// A failure from here on can come after the reply's attributes were
 	// recorded: the kernel never gets them and keeps the ones it has. Those
@@ -287,6 +289,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			defer func() {
 				if _, ok := input.GetSize(); ok && code == fuse.OK && (quotaCut != nil || !wfs.option.WritebackCache || wfs.option.NfsExport) {
 					code = wfs.doFlush(withFlushName(withOverQuotaCut(context.Background(), quotaCut), name, &cut), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
+					fh.awaitDirSaved()
 				}
 			}()
 		}
@@ -660,6 +663,15 @@ func (wfs *WFS) outputFilerEntry(out *fuse.EntryOut, inode uint64, entry *filer.
 // writes. Otherwise they are saved to the filer in the background (dirTimes),
 // and the mount shows them meanwhile (dirMtimeOverlay).
 func (wfs *WFS) touchDirMtimeCtimeBest(dirPath util.FullPath) {
+	wfs.touchDirFor(dirPath, nil)
+}
+
+// touchDirFor is touchDirMtimeCtimeBest for the create of the open file fh, or
+// with nil for a change that is on the filer already. With a filer that does
+// not run a rename again (renameRunsAgain), nothing is left to save by the time
+// other mounts can act on the change: once the operation returns, or for a file
+// whose entry the filer gets at its first flush, once that does (awaitDirSaved).
+func (wfs *WFS) touchDirFor(dirPath util.FullPath, fh *FileHandle) {
 	// The kernel holds the directory an operation changes an entry of, so the
 	// table knows it unless a rename moved it meanwhile.
 	inode, found := wfs.inodeToPath.GetInode(dirPath)
@@ -674,10 +686,20 @@ func (wfs *WFS) touchDirMtimeCtimeBest(dirPath util.FullPath) {
 	if string(dirPath) == wfs.option.FilerMountRootPath {
 		return // its times are the mount's own (setRootAttr), and never saved
 	}
-	// A WFS not made by NewSeaweedFileSystem has no background saves.
-	if wfs.dirTimes == nil || !wfs.dirTimes.touch(inode, dirPath, now) {
-		wfs.saveDirTimes(inode, dirPath, now)
+	switch {
+	case wfs.dirTimes == nil:
+		// A WFS not made by NewSeaweedFileSystem has no background saves.
+	case wfs.renameRunsAgain():
+		if wfs.dirTimes.touch(inode, dirPath, now) {
+			return
+		}
+	case fh != nil:
+		if saved := wfs.dirTimes.touchNow(inode, dirPath, now); saved != nil {
+			fh.dirSaved.Store(saved)
+			return
+		}
 	}
+	wfs.saveDirTimes(inode, dirPath, now)
 }
 
 // dirTimesCurrent is the status of a directory times save that found nothing

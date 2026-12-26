@@ -72,6 +72,7 @@ func TestRmdirDropsTheDirectoryTimesOfTheDirectory(t *testing.T) {
 	}
 	saved := make(chan uint64, 16)
 	wfs.dirTimes = newDirTimes(func(inode uint64, _ util.FullPath, _ time.Time) { saved <- inode }, time.Hour)
+	wfs.filerCapsNow.Store(&filerCapabilities{names: []string{filer_pb.OfEveryFiler(filer_pb.CapabilityRenameRunsAgain)}, readAt: time.Now()})
 	dir := wfs.inodeToPath.Lookup("/d", time.Now().Unix(), true, false, 0, true)
 	sub := wfs.inodeToPath.Lookup("/d/sub", time.Now().Unix(), true, false, 0, true)
 	changed := time.Now()

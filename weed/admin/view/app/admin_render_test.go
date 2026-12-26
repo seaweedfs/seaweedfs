@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/a-h/templ"
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
 )
 
@@ -30,6 +31,39 @@ func TestAdminDashboardShowsDiskUsage(t *testing.T) {
 	}
 	if strings.Contains(got, "276.0 TB") {
 		t.Error("dashboard still shows the logical data size")
+	}
+}
+
+// The details dialogs are put together as HTML from names that clients choose:
+// a volume server reports its id, rack and data center, a write its collection.
+func TestClusterDetailDialogsEscapeNames(t *testing.T) {
+	for name, page := range map[string]struct {
+		component templ.Component
+		start     string
+		names     []string
+	}{
+		"volume servers": {ClusterVolumeServers(dash.ClusterVolumeServersData{}), "function showVolumeServerDetails(",
+			[]string{"server.id", "server.address", "server.publicUrl", "server.datacenter", "server.rack", "server.lastHeartbeat"}},
+		"masters":     {ClusterMasters(dash.ClusterMastersData{}), "function showMasterDetails(", []string{"address", "suffrage"}},
+		"collections": {ClusterCollections(dash.ClusterCollectionsData{}), "function showCollectionDetails(", []string{"collection.name", "collection.datacenter", "type"}},
+	} {
+		var buf bytes.Buffer
+		if err := page.component.Render(context.Background(), &buf); err != nil {
+			t.Fatalf("render %s: %v", name, err)
+		}
+		_, dialog, _ := strings.Cut(buf.String(), page.start)
+		dialog, _, found := strings.Cut(dialog, "insertAdjacentHTML(")
+		if !found {
+			t.Fatalf("%s: no details dialog", name)
+		}
+		for _, value := range page.names {
+			if !strings.Contains(dialog, "' + escapeHtml("+value) {
+				t.Errorf("%s: the dialog does not show %s", name, value)
+			}
+			if strings.Contains(dialog, "' + "+value+" + '") || strings.Contains(dialog, "' + ("+value+" ||") {
+				t.Errorf("%s: the dialog inserts %s as HTML", name, value)
+			}
+		}
 	}
 }
 

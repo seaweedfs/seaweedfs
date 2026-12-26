@@ -142,8 +142,14 @@ type servedObjectEntriesKey struct{}
 // rather than on the one current by then.
 func recordServedObjectEntry(r *http.Request, bucket, object string, extended map[string][]byte) {
 	if served, ok := r.Context().Value(servedObjectEntriesKey{}).(*sync.Map); ok {
-		served.Store(bucket+"/"+object, maps.Clone(extended))
+		served.Store(servedObjectKey(r, bucket, object), maps.Clone(extended))
 	}
+}
+
+// servedObjectKey names the version too: a DeleteObjects request can have
+// several versions of a key.
+func servedObjectKey(r *http.Request, bucket, object string) string {
+	return bucket + "/" + object + "?versionId=" + r.URL.Query().Get("versionId")
 }
 
 func servedObjectEntry(r *http.Request, bucket, object string) (map[string][]byte, bool) {
@@ -151,7 +157,7 @@ func servedObjectEntry(r *http.Request, bucket, object string) (map[string][]byt
 	if !ok {
 		return nil, false
 	}
-	extended, found := served.Load(bucket + "/" + object)
+	extended, found := served.Load(servedObjectKey(r, bucket, object))
 	if !found {
 		return nil, false
 	}

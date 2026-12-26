@@ -24,6 +24,7 @@ import (
 func newRenameCommitWFS(t *testing.T) (wfs *WFS, fake *renameRaceFiler, dirInode, runInode uint64, fh *FileHandle) {
 	t.Helper()
 	wfs, fake, dirInode, _ = newRenameRaceWFS(t)
+	wfs.dhMap = NewDirectoryHandleToInode()
 	wfs.metaCache.Shutdown()
 	wfs.metaCache = meta_cache.NewMetaCache(filepath.Join(t.TempDir(), "meta"), wfs.option.UidGidMapper, "/", false,
 		wfs.inodeToPath.MarkChildrenCached, wfs.inodeToPath.IsChildrenCached, wfs.onEntryInvalidation, nil)
@@ -365,6 +366,7 @@ func TestSaveOfDirectoryTimesAndRenameWaitForEachOther(t *testing.T) {
 		wfs, fake, dirInode, _, _ := newRenameCommitWFS(t)
 		addRenameRaceDir(wfs, fake, sub)
 		wfs.dirTimes = newDirTimes(wfs.saveDirTimesHeld, time.Hour)
+		wfs.filerCapsNow.Store(&filerCapabilities{names: []string{filer_pb.OfEveryFiler(filer_pb.CapabilityRenameRunsAgain)}, readAt: time.Now()})
 		wfs.touchDirMtimeCtimeBest(sub)
 		return wfs, fake, dirInode
 	}

@@ -229,7 +229,12 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
 	wfs.checkDirectoryOn(context.Background(), request)
 
-	resp, merged, err := wfs.createContentEntry(context.Background(), fh, request, baseSnapshot, true, &contentPublication{}, fold)
+	// The handle's locks are held, and a peer that keeps changing the file has
+	// the request sent again and again: it all shares the time a close has.
+	commit := &commitBudget{left: metadataFlushTimeout}
+	ctx, end := commit.begin(context.Background())
+	resp, merged, err := wfs.createContentEntry(ctx, fh, request, baseSnapshot, true, &contentPublication{}, fold)
+	end()
 	if err != nil {
 		fold.revert(fh)
 		return err

@@ -276,6 +276,48 @@ func TestIfEntryEqualSerializedExpected(t *testing.T) {
 	}
 }
 
+// While filers of two versions serve one store, an entry read through one from
+// before commit stamps comes without its stamp. Reading it again there never
+// brings the stamp, so the condition must hold without it.
+func TestIfEntryEqualWithoutCommitStamp(t *testing.T) {
+	entry := &filer_pb.Entry{
+		Name:       "f",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 42},
+		Chunks: []*filer_pb.FileChunk{
+			{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 1, Cookie: 2}, Size: 100},
+		},
+		CommitTsNs: 7,
+	}
+	stored := filer.FromPbEntry("/d", entry)
+	for _, tc := range []struct {
+		name   string
+		change func(expected *filer_pb.Entry)
+		want   bool
+	}{
+		{"its own stamp", func(expected *filer_pb.Entry) {}, true},
+		{"no stamp", func(expected *filer_pb.Entry) { expected.CommitTsNs = 0 }, true},
+		{"another stamp", func(expected *filer_pb.Entry) { expected.CommitTsNs = 8 }, false},
+		{"no stamp, another mtime", func(expected *filer_pb.Entry) {
+			expected.CommitTsNs, expected.Attributes.Mtime = 0, 43
+		}, false},
+		{"no stamp, another chunk", func(expected *filer_pb.Entry) {
+			expected.CommitTsNs, expected.Chunks[0].Fid.FileKey = 0, 9
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expected := proto.Clone(entry).(*filer_pb.Entry)
+			tc.change(expected)
+			cond := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected})
+			if got := writeConditionSatisfied(cond, stored); got != tc.want {
+				t.Errorf("satisfied = %v, want %v", got, tc.want)
+			}
+			if stored.CommitTsNs != 7 {
+				t.Fatalf("the check changed the stored entry's stamp to %d", stored.CommitTsNs)
+			}
+		})
+	}
+}
+
 // storedEntryETag prefers the stored Seaweed ETag attribute and falls back to
 // the Md5-derived ETag, matching the S3 gateway.
 func TestStoredEntryETag(t *testing.T) {

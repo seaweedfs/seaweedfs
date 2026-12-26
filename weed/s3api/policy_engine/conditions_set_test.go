@@ -82,6 +82,28 @@ func TestIfExistsMatchesAMissingKey(t *testing.T) {
 	}
 }
 
+func TestArnIfExistsMatchesAMissingKey(t *testing.T) {
+	const key = "aws:PrincipalArn"
+	for operator, want := range map[string]struct{ missing, same, different bool }{
+		"ArnLikeIfExists":      {true, true, false},
+		"ArnNotEqualsIfExists": {true, false, true},
+	} {
+		block := PolicyConditions{operator: {key: NewStringOrStringSlice("arn:aws:iam::*:user/dan")}}
+		for name, c := range map[string]struct {
+			context map[string][]string
+			want    bool
+		}{
+			"missing":   {nil, want.missing},
+			"same":      {map[string][]string{key: {"arn:aws:iam::000000000000:user/dan"}}, want.same},
+			"different": {map[string][]string{key: {"arn:aws:iam::000000000000:user/eve"}}, want.different},
+		} {
+			if got := EvaluateConditions(block, c.context, nil, nil); got != c.want {
+				t.Errorf("%s with the key %s: got %v, want %v", operator, name, got, c.want)
+			}
+		}
+	}
+}
+
 // Until the object is read its tags are unknown, not missing, and the operator
 // works as it does without the suffix.
 func TestIfExistsOnUnreadObjectTags(t *testing.T) {

@@ -202,7 +202,7 @@ func TestDoRenameFailsOverPastWedgedFiler(t *testing.T) {
 
 	var newPathLock *cluster.LiveLock
 	start := time.Now()
-	err := wfs.doRename(context.Background(), &filer_pb.StreamRenameEntryRequest{
+	_, err := wfs.doRename(context.Background(), &filer_pb.StreamRenameEntryRequest{
 		OldDirectory: "/a",
 		OldName:      "f",
 		NewDirectory: "/b",
@@ -242,7 +242,7 @@ func TestRenameRetryRefusedAfterLostStreamReplyIsUnknown(t *testing.T) {
 
 	request := &filer_pb.StreamRenameEntryRequest{OldDirectory: "/a", OldName: "f", NewDirectory: "/b", NewName: "f"}
 	var newPathLock *cluster.LiveLock
-	err := wfs.doRename(context.Background(), request, util.FullPath("/a/f"), util.FullPath("/b/f"), nil, 0, &newPathLock)
+	_, err := wfs.doRename(context.Background(), request, util.FullPath("/a/f"), util.FullPath("/b/f"), nil, 0, &newPathLock)
 	if err == nil {
 		t.Fatal("doRename succeeded, want the refused retry")
 	}
@@ -280,7 +280,7 @@ func TestRenameRetryRefusedAfterLostUnaryReplyIsUnknown(t *testing.T) {
 
 			request := &filer_pb.StreamRenameEntryRequest{OldDirectory: "/a", OldName: "f", NewDirectory: "/b", NewName: "f"}
 			var newPathLock *cluster.LiveLock
-			err := wfs.doRename(context.Background(), request, util.FullPath("/a/f"), util.FullPath("/b/f"), nil, 0, &newPathLock)
+			_, err := wfs.doRename(context.Background(), request, util.FullPath("/a/f"), util.FullPath("/b/f"), nil, 0, &newPathLock)
 			if err == nil {
 				t.Fatal("doRename succeeded, want the refusal")
 			}

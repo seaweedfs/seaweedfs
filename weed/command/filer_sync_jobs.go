@@ -113,10 +113,10 @@ type MetadataProcessor struct {
 	// serialize every file descendant.
 	activeBarrierDirPaths map[util.FullPath]int
 	// activeNonBarrierDirPaths counts active non-barrier dir jobs at each
-	// exact path. This is read *only* by incoming barrier dirs, so a
-	// delete/rename/create at p correctly waits for an in-flight chmod/
-	// xattr/mtime update at the same p. It is deliberately invisible to the
-	// ancestor check, so non-barrier updates still don't serialize file
+	// exact path. It is read only by incoming dir jobs at the same p, so a
+	// create/delete/rename or another attribute update of p waits for an
+	// in-flight chmod/xattr/mtime update of p. It is deliberately invisible to
+	// the ancestor check, so non-barrier updates still don't serialize file
 	// descendants.
 	activeNonBarrierDirPaths map[util.FullPath]int
 	// descendantCount counts active jobs (of any kind) strictly under each
@@ -336,20 +336,19 @@ func (t *MetadataProcessor) removePathFromIndex(p util.FullPath, kind jobKind) {
 //   - barrier dir vs any descendant (file or dir, barrier or not): wait
 //   - barrier ancestor: always wait, regardless of incoming kind
 //   - non-barrier dir vs descendants: never conflicts
-//   - non-barrier dir vs same-path non-barrier dir: never conflicts (attribute
-//     bumps are "last writer wins"; this intentionally lets rapid mtime /
-//     xattr updates overlap)
+//   - non-barrier dir vs same-path non-barrier dir: wait (extended attributes
+//     carry catalog records, so updates of one directory apply in log order)
 func (t *MetadataProcessor) pathConflicts(p util.FullPath, kind jobKind) bool {
 	// A barrier dir in flight at p serializes every new job at p. This is the
 	// strictest same-path rule and applies regardless of incoming kind.
 	if t.activeBarrierDirPaths[p] > 0 {
 		return true
 	}
-	// An incoming barrier dir must also wait for any in-flight non-barrier
-	// dir update at the same path. Without this check, a delete or rename on
-	// a directory could overlap with an attribute bump in progress for the
-	// same directory.
-	if kind == kindBarrierDir && t.activeNonBarrierDirPaths[p] > 0 {
+	// Any dir job at p waits for an in-flight attribute update of p. Extended
+	// attributes hold whole records (the S3 Tables catalog keeps a table's
+	// current-metadata pointer there and rewrites it within one mtime second),
+	// so an older update finishing last would roll the record back.
+	if kind != kindFile && t.activeNonBarrierDirPaths[p] > 0 {
 		return true
 	}
 	// A file in flight at p blocks new file or barrier-dir jobs at p. A
@@ -657,7 +656,7 @@ func extractJobInfo(resp *filer_pb.SubscribeMetadataResponse) (p, newPath util.F
 	// renaming: the namespace is reshaped on both sides, so a directory
 	// rename is a barrier on both source and destination.
 	p = util.FullPath(resp.Directory).Child(oldEntry.Name)
-	newPath = util.FullPath(resp.EventNotification.NewParentPath).Child(newEntry.Name)
+	newPath = util.FullPath(filer_pb.MetadataEventTargetDirectory(resp)).Child(newEntry.Name)
 	kind = classifyDirEvent(oldEntry.IsDirectory, false)
 	return
 }

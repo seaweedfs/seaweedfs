@@ -360,7 +360,7 @@ message WriteCondition {
         string gate_key = 7;       // IF_EXTENDED_TIME_ELAPSED: only enforce when extended[gate_key] == gate_value
         string gate_value = 8;     // gate value (e.g. retention mode COMPLIANCE for governance bypass)
         repeated string fids = 9;  // chunk fid strings for IF_CHUNKS_EQUAL
-        Entry expected_entry = 10; // whole-entry comparison for IF_ENTRY_EQUAL
+        Entry expected_entry = 10; // whole-entry comparison for IF_ENTRY_EQUAL; one with no commit_ts_ns is compared without it
     }
     repeated Clause clauses = 1;   // all must hold (logical AND)
 }

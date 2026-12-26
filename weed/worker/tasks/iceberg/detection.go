@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -402,6 +403,16 @@ func (h *Handler) tableNeedsMaintenance(
 				return false, err
 			}
 		}
+	}
+
+	if mainIsBehind(meta) {
+		kept := slices.DeleteFunc(slices.Clone(ops), func(op string) bool {
+			return maintenanceJobType(op) == s3tables.MaintenanceTypeIcebergCompaction
+		})
+		if len(kept) < len(ops) {
+			glog.V(1).Infof("iceberg maintenance: %s/%s: rewrites %s", bucketName, tablePath, skippedMainBehind)
+		}
+		ops = kept
 	}
 
 	// Evaluate the metadata-only expiration check first so large tables do not

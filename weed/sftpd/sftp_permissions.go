@@ -90,18 +90,6 @@ func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 		}
 		return fmt.Errorf("failed to get entry for path %s: %w", path, err)
 	}
-	return fs.checkEntryPermission(path, entry, perm)
-}
-
-// checkEntryPermission is CheckFilePermission for an entry already looked up
-// at path, so a caller can decide on the same entry it then acts on.
-func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, perm string) error {
-	p := fs.currentPrincipal()
-	if p == nil {
-		glog.V(0).Infof("permission denied. No user associated with the SftpServer.")
-		return errPermissionDenied
-	}
-	var err error
 
 	// Handle symlinks by resolving them
 	if target := entry.Attributes.GetSymlinkTarget(); target != "" && !entry.IsDirectory {
@@ -109,6 +97,18 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 		if err != nil {
 			return fmt.Errorf("failed to get entry for resolved path %s: %w", target, err)
 		}
+	}
+	return fs.checkEntryPermission(path, entry, perm)
+}
+
+// checkEntryPermission is CheckFilePermission for an entry already looked up
+// at path, so a caller can decide on the same entry it then acts on. A
+// symlink is judged as itself.
+func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, perm string) error {
+	p := fs.currentPrincipal()
+	if p == nil {
+		glog.V(0).Infof("permission denied. No user associated with the SftpServer.")
+		return errPermissionDenied
 	}
 
 	// Special case: root user always has permission

@@ -267,6 +267,24 @@ func TestRenameConflict(t *testing.T) {
 }
 
 // TestActiveRenameConflict verifies that an active rename job registers both paths.
+func TestActiveRenameWithOmittedParentConflict(t *testing.T) {
+	noop := func(resp *filer_pb.SubscribeMetadataResponse) error { return nil }
+	p := NewMetadataProcessor(noop, 100, 0)
+
+	rename := makeRenameResp("/dir1", "old.txt", "", "new.txt", false, 1)
+	path, newPath, kind := extractJobInfo(rename)
+	if newPath != "/dir1/new.txt" {
+		t.Fatalf("newPath = %q, want /dir1/new.txt", newPath)
+	}
+	p.activeJobTs[rename.TsNs] = 1
+	p.addPathToIndex(path, kind)
+	p.addPathToIndex(newPath, kind)
+
+	if !p.conflictsWith(makeResp("/dir1", "new.txt", false, 2, true)) {
+		t.Error("expected conflict at rename destination in the source directory")
+	}
+}
+
 func TestActiveRenameConflict(t *testing.T) {
 	noop := func(resp *filer_pb.SubscribeMetadataResponse) error { return nil }
 	p := NewMetadataProcessor(noop, 100, 0)
@@ -557,17 +575,22 @@ func TestSamePathBarrierSerialization(t *testing.T) {
 		}
 	})
 
-	t.Run("non-barrier update at p does NOT block same-path non-barrier update", func(t *testing.T) {
+	t.Run("non-barrier update at p blocks same-path non-barrier update", func(t *testing.T) {
 		p := NewMetadataProcessor(noop, 100, 0)
 		active := makeDirUpdateResp("/", "dir1", 1)
 		path, _, kind := extractJobInfo(active)
 		p.activeJobTs[active.TsNs] = 1
 		p.addPathToIndex(path, kind)
 
-		// Concurrent attribute bumps are allowed: last writer wins.
+		// Extended attributes carry catalog records: applied out of order, an
+		// older table pointer would replace a newer one.
 		upd2 := makeDirUpdateResp("/", "dir1", 2)
-		if p.conflictsWith(upd2) {
-			t.Error("concurrent non-barrier dir updates should not conflict")
+		if !p.conflictsWith(upd2) {
+			t.Error("two updates of one directory should apply in log order")
+		}
+		other := makeDirUpdateResp("/", "dir2", 2)
+		if p.conflictsWith(other) {
+			t.Error("updates of different directories should not conflict")
 		}
 	})
 }

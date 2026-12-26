@@ -912,3 +912,86 @@ func TestPermissionDenialsAnswerPermissionDenied(t *testing.T) {
 		})
 	}
 }
+
+// A symlink is listed, statted and removed as itself, wherever its target
+// points, and listing reads no entry a second time.
+func TestListAndRemoveSymlinks(t *testing.T) {
+	link := func(name, target string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: target}}
+	}
+	for _, username := range []string{"root", "alice"} {
+		t.Run(username, func(t *testing.T) {
+			fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+				"/buckets/b":          {Name: "b", IsDirectory: true},
+				"/buckets/b/file":     {Name: "file"},
+				"/buckets/b/relative": link("relative", "file"),
+				"/buckets/b/dangling": link("dangling", "/nowhere"),
+			})
+			fs.user.Username = username
+			lookups := 0
+			fake.afterLookup = func(string) { lookups++ }
+			client := newTestClient(t, fs)
+
+			infos, err := client.ReadDir("/b")
+			var names []string
+			for _, info := range infos {
+				names = append(names, info.Name())
+			}
+			if err != nil || strings.Join(names, " ") != "dangling file relative" {
+				t.Fatalf("listing = %v, %v", names, err)
+			}
+			if lookups > 1 {
+				t.Errorf("listing did %d lookups", lookups)
+			}
+			for _, name := range []string{"relative", "dangling"} {
+				if info, err := client.Lstat("/b/" + name); err != nil || info.Mode()&os.ModeSymlink == 0 {
+					t.Errorf("lstat %s: %v, %v", name, info, err)
+				}
+				if err := client.Remove("/b/" + name); err != nil {
+					t.Errorf("remove %s: %v", name, err)
+				}
+			}
+			var deleted []string
+			for _, req := range fake.deleteRequests() {
+				deleted = append(deleted, req.Name)
+			}
+			if strings.Join(deleted, " ") != "relative dangling" {
+				t.Errorf("deleted %v, want both links", deleted)
+			}
+		})
+	}
+}
+
+// Renaming a link moves the link, and renaming onto one replaces the link, so
+// both are decided on the link wherever it points.
+func TestRenameSymlinks(t *testing.T) {
+	link := func(name, target string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: target}}
+	}
+	for _, username := range []string{"root", "alice"} {
+		t.Run(username, func(t *testing.T) {
+			fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+				"/buckets/b":          {Name: "b", IsDirectory: true},
+				"/buckets/b/file":     {Name: "file"},
+				"/buckets/b/relative": link("relative", "file"),
+				"/buckets/b/dangling": link("dangling", "/nowhere"),
+			})
+			fs.user.Username = username
+			client := newTestClient(t, fs)
+
+			if err := client.Rename("/b/relative", "/b/moved"); err != nil {
+				t.Errorf("rename relative: %v", err)
+			}
+			if err := client.PosixRename("/b/file", "/b/dangling"); err != nil {
+				t.Errorf("rename onto dangling: %v", err)
+			}
+			var renames []string
+			for _, req := range fake.renameRequests() {
+				renames = append(renames, req.OldDirectory+"/"+req.OldName+">"+req.NewDirectory+"/"+req.NewName)
+			}
+			if want := "/buckets/b/relative>/buckets/b/moved /buckets/b/file>/buckets/b/dangling"; strings.Join(renames, " ") != want {
+				t.Errorf("renames %v, want %s", renames, want)
+			}
+		})
+	}
+}

@@ -91,8 +91,8 @@ func (bpe *BucketPolicyEngine) HasPolicyForBucket(bucket string) bool {
 	return bpe.engine.HasPolicyForBucket(bucket)
 }
 
-func (bpe *BucketPolicyEngine) HasExistingObjectTagDeny(bucket string) bool {
-	return bpe.engine.HasExistingObjectTagDeny(bucket)
+func (bpe *BucketPolicyEngine) HasExistingObjectTagCondition(bucket string, effect policy_engine.PolicyEffect) bool {
+	return bpe.engine.HasExistingObjectTagCondition(bucket, effect)
 }
 
 // GetBucketPolicy gets the policy for a bucket
@@ -145,10 +145,11 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 
 	// Evaluate using the policy engine
 	args := &policy_engine.PolicyEvaluationArgs{
-		Action:      s3Action,
-		Resource:    resource,
-		Principal:   principal,
-		ObjectEntry: objectEntry,
+		Action:       s3Action,
+		Resource:     resource,
+		Principal:    principal,
+		ObjectEntry:  objectEntry,
+		ObjectUnread: objectEntry == nil && object != "" && object != "/" && policy_engine.IsExistingObjectTagAction(s3Action),
 	}
 
 	// glog.V(4).Infof("EvaluatePolicy [Wrapper]: bucket=%s, resource=%s, action=%s, principal=%s",

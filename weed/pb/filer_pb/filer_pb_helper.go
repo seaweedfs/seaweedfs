@@ -520,7 +520,7 @@ func IsCreate(event *SubscribeMetadataResponse) bool {
 func IsUpdate(event *SubscribeMetadataResponse) bool {
 	return event.EventNotification.NewEntry != nil &&
 		event.EventNotification.OldEntry != nil &&
-		event.Directory == event.EventNotification.NewParentPath &&
+		event.Directory == MetadataEventTargetDirectory(event) &&
 		event.EventNotification.NewEntry.Name == event.EventNotification.OldEntry.Name
 }
 
@@ -531,7 +531,7 @@ func IsDelete(event *SubscribeMetadataResponse) bool {
 func IsRename(event *SubscribeMetadataResponse) bool {
 	return event.EventNotification.NewEntry != nil &&
 		event.EventNotification.OldEntry != nil &&
-		(event.Directory != event.EventNotification.NewParentPath ||
+		(event.Directory != MetadataEventTargetDirectory(event) ||
 			event.EventNotification.NewEntry.Name != event.EventNotification.OldEntry.Name)
 }
 

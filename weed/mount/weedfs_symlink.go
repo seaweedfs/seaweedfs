@@ -25,10 +25,11 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 		return s
 	}
 
-	dirPath, code := wfs.inodeToPath.GetPath(header.NodeId)
+	dirPath, unlock, code := wfs.lockCreateDir(header.NodeId, name)
 	if code != fuse.OK {
-		return
+		return code
 	}
+	defer unlock()
 	entryFullPath := dirPath.Child(name)
 
 	createTime := time.Now()
@@ -107,14 +108,9 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 }
 
 func (wfs *WFS) Readlink(cancel <-chan struct{}, header *fuse.InHeader) (out []byte, code fuse.Status) {
-	entryFullPath, code := wfs.inodeToPath.GetPath(header.NodeId)
-	if code != fuse.OK {
-		return
-	}
-
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	entry, _, status := wfs.maybeLoadEntry(ctx, entryFullPath)
+	_, _, entry, status := wfs.readNode(ctx, header.NodeId)
 	if status != fuse.OK {
 		return nil, status
 	}

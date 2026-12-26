@@ -19,6 +19,11 @@ const dirTimesDelay = time.Second
 // change did before.
 const dirTimesMaxPending = 8192
 
+// dirTimesMaxSaves bounds the saves that touchNow leaves in progress. Its
+// callers go on meanwhile: with a slow filer, every directory that they make a
+// file in would add one. A change beyond it saves the times itself as well.
+const dirTimesMaxSaves = 128
+
 // dirTimesSavers is how many directories a batch saves at once.
 const dirTimesSavers = 8
 
@@ -34,7 +39,8 @@ const dirTimesSavers = 8
 //
 // A timer saves the waiting directories dirTimesDelay after the first of them
 // changed, one batch at a time: the changes made while a batch is saved wait
-// for the next one. saveNow saves them at once, alongside.
+// for the next one. saveNow saves them at once, alongside. A change recorded by
+// touchNow does not wait for the timer.
 //
 // Directories are known by inode, so one renamed before its save is saved under
 // its new name. The name of its latest change serves one the kernel forgot.
@@ -62,6 +68,9 @@ type dirTimes struct {
 type dirChange struct {
 	path util.FullPath
 	t    time.Time
+	// saved is closed once the save of the change has ended. nil when no
+	// touchNow waits for it.
+	saved chan struct{}
 }
 
 func newDirTimes(save func(inode uint64, path util.FullPath, t time.Time), delay time.Duration) *dirTimes {
@@ -80,18 +89,59 @@ func newDirTimes(save func(inode uint64, path util.FullPath, t time.Time), delay
 func (d *dirTimes) touch(inode uint64, path util.FullPath, t time.Time) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	latest, found := d.pending[inode]
-	if d.stopped || !found && len(d.pending) >= dirTimesMaxPending {
+	if !d.record(inode, path, t) {
 		return false
-	}
-	if !found || t.After(latest.t) {
-		d.pending[inode] = dirChange{path, t}
 	}
 	if !d.scheduled {
 		d.scheduled = true
 		time.AfterFunc(d.delay, d.saveScheduled)
 	}
 	return true
+}
+
+// touchNow is touch without the delay, for a caller that waits for the save:
+// the channel it returns is closed once the save has ended, and is nil where
+// touch returns false, or with dirTimesMaxSaves in progress. A directory is
+// saved once at a time. The changes it has during a save share the next one.
+func (d *dirTimes) touchNow(inode uint64, path util.FullPath, t time.Time) <-chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.saves >= dirTimesMaxSaves || !d.record(inode, path, t) {
+		return nil
+	}
+	change := d.pending[inode]
+	if change.saved == nil {
+		change.saved = make(chan struct{})
+		d.pending[inode] = change
+	}
+	d.saveAwaited(inode)
+	return change.saved
+}
+
+// record adds a change to the ones waiting, for touch. d.mu is held.
+func (d *dirTimes) record(inode uint64, path util.FullPath, t time.Time) bool {
+	change, found := d.pending[inode]
+	if d.stopped || !found && len(d.pending) >= dirTimesMaxPending {
+		return false
+	}
+	if !found || t.After(change.t) {
+		change.path, change.t = path, t
+		d.pending[inode] = change
+	}
+	return true
+}
+
+// saveAwaited starts the save of the directory inode if a touchNow waits for
+// it, unless one is in progress: saved starts the next then. d.mu is held.
+func (d *dirTimes) saveAwaited(inode uint64) {
+	change, found := d.pending[inode]
+	if _, saving := d.saving[inode]; saving || !found || change.saved == nil {
+		return
+	}
+	delete(d.pending, inode)
+	batch := map[uint64]dirChange{inode: change}
+	d.begin(batch)
+	go d.saveBatch(batch)
 }
 
 // latest is the time of the latest change of the directory inode whose save
@@ -148,6 +198,9 @@ func (d *dirTimes) saveNow(ctx context.Context) error {
 func (d *dirTimes) drop(inode uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if change := d.pending[inode]; change.saved != nil {
+		close(change.saved)
+	}
 	delete(d.pending, inode)
 }
 
@@ -189,6 +242,12 @@ func (d *dirTimes) take() map[uint64]dirChange {
 		return nil
 	}
 	d.pending = make(map[uint64]dirChange)
+	d.begin(batch)
+	return batch
+}
+
+// begin counts the changes of batch as being saved. d.mu is held.
+func (d *dirTimes) begin(batch map[uint64]dirChange) {
 	if d.saves == 0 {
 		d.idle = make(chan struct{})
 	}
@@ -198,7 +257,6 @@ func (d *dirTimes) take() map[uint64]dirChange {
 			d.saving[inode] = change.t
 		}
 	}
-	return batch
 }
 
 func (d *dirTimes) saveBatch(batch map[uint64]dirChange) {
@@ -209,19 +267,23 @@ func (d *dirTimes) saveBatch(batch map[uint64]dirChange) {
 		wg.Go(func() {
 			defer func() { <-savers }()
 			d.save(inode, change.path, change.t)
-			d.saved(inode, change.t)
+			d.saved(inode, change)
 		})
 	}
 	wg.Wait()
 }
 
-// saved ends the save of the change of the directory inode at t.
-func (d *dirTimes) saved(inode uint64, t time.Time) {
+// saved ends the save of the change of the directory inode.
+func (d *dirTimes) saved(inode uint64, change dirChange) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if latest, found := d.saving[inode]; found && !latest.After(t) {
+	if latest, found := d.saving[inode]; found && !latest.After(change.t) {
 		delete(d.saving, inode)
 	}
+	if change.saved != nil {
+		close(change.saved)
+	}
+	d.saveAwaited(inode)
 	d.saves--
 	if d.saves == 0 {
 		close(d.idle)

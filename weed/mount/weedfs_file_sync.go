@@ -130,6 +130,8 @@ func (wfs *WFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
 	if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner) {
 		wfs.forgetLockOwner(in.NodeId, in.LockOwner)
 	}
+	// The file is stored: the wait for its directory holds no lock.
+	fh.awaitDirSaved()
 	return status
 }
 
@@ -160,7 +162,9 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 	}
 
 	// Fsync is an explicit sync request — always flush synchronously
-	return wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+	code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+	fh.awaitDirSaved()
+	return code
 
 }
 
@@ -179,9 +183,26 @@ func (wfs *WFS) flushAndFollow(fh *FileHandle, uid, gid uint32, allowAsync bool)
 		if fh.givenUp.Load() != givenUp {
 			return fuse.EIO
 		}
-		if code != fuse.EIO || moves == maxContentFlushMerges || !wfs.awaitTakenName(fh, name) {
+		if code != fuse.EIO || moves == maxFlushMoves || !wfs.awaitTakenName(fh, name) {
 			return code
 		}
+	}
+}
+
+// awaitDirSaved waits for the save of the directory's times that the file's
+// create started, if touchDirFor left it to the flush. It ran beside the
+// writes, so it mostly ended before. A filer that does not answer holds the
+// flush for as long as a commit may take. The file is stored by then, so the
+// flush succeeds all the same.
+func (fh *FileHandle) awaitDirSaved() {
+	saved, _ := fh.dirSaved.Load().(<-chan struct{})
+	if saved == nil {
+		return
+	}
+	select {
+	case <-saved:
+	case <-time.After(metadataFlushTimeout):
+		fh.dirSaved.CompareAndSwap(saved, (<-chan struct{})(nil)) // the next flush is not held again
 	}
 }
 
@@ -384,7 +405,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	// attempt resolves; each one gives up a name this mount knew. With the
 	// budget spent, a later flush publishes through that name.
 	var moved *linkNameRemovedError
-	for attempt := 0; attempt < maxContentFlushMerges && errors.As(err, &moved) && !commit.spent(); attempt++ {
+	for attempt := 0; attempt < maxFlushMoves && errors.As(err, &moved) && !commit.spent(); attempt++ {
 		err = wfs.flushMetadataThrough(ctx, fh, dir, name, uid, gid, commit, moved.refused, publications...)
 	}
 	return err
@@ -1195,7 +1216,11 @@ func peerChangedChunks(stored, base, local *filer_pb.Entry) bool {
 }
 
 // maxContentFlushMerges bounds how often one flush rebases onto a moving entry.
-const maxContentFlushMerges = 3
+// The flush's commitBudget bounds the time.
+const maxContentFlushMerges = 30
+
+// maxFlushMoves bounds how often one flush follows its file to another name.
+const maxFlushMoves = 3
 
 // mergeContentEntry replays what local changed since base onto stored: the
 // chunks it added or dropped, and the attributes, extended keys and inline

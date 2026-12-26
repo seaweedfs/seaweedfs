@@ -91,7 +91,8 @@ type IdentityAccessManagement struct {
 	primeBucketForIAM func(bucket string) s3err.ErrorCode
 
 	// objectEntryForPolicy returns the extended attributes of the object a
-	// request names, for bucket policy conditions on its existing tags. Set by
+	// request names, for bucket policy conditions on its existing tags: none
+	// if there is no such object, false if they could not be read. Set by
 	// NewS3ApiServer; nil in tests.
 	objectEntryForPolicy func(r *http.Request, bucket, object string) (map[string][]byte, bool)
 
@@ -1796,6 +1797,11 @@ func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) htt
 			return
 		}
 
+		// The handler decides the caller's policies again on the tags of the
+		// object it reads if they were decided on tags here.
+		ctx, _ := policy_engine.WithObjectTagUse(r.Context())
+		r = r.WithContext(ctx)
+
 		// authRequestWithAuthType keeps the resolved identity when authN
 		// succeeds but authZ denies, so the denied request still audits its
 		// requester; a failed authN resolves no identity at all.
@@ -2217,14 +2223,6 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 			} else if evaluated {
 				// A bucket policy exists and was evaluated with a matching statement
 				if allowed {
-					// A resource policy may supply the Allow an identity policy omits
-					// (for cross-account access and policy-only principals), but it
-					// must not override an applicable explicit Deny from an identity,
-					// group, or session policy.
-					if iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, action, bucket, object) {
-						glog.V(3).Infof("identity policy explicitly denies %s to %s on %s/%s despite bucket policy allow", identity.Name, action, bucket, object)
-						return s3err.ErrAccessDenied
-					}
 					glog.V(3).Infof("Bucket policy allows %s to %s on %s/%s (bypassing IAM)", identity.Name, action, bucket, object)
 					policyAllows = true
 				} else {
@@ -2237,12 +2235,14 @@ func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity 
 			// If not evaluated (no policy or no matching statements), fall through to IAM/identity checks
 		}
 
-		// Only check IAM if bucket policy didn't explicitly allow
-		if !policyAllows {
-			// Use centralized permission check
-			if errCode := iam.VerifyActionPermission(r, identity, action, bucket, object); errCode != s3err.ErrNone {
-				return errCode
-			}
+		tagObject := object
+		if isBucketListingRequest(r, action) {
+			tagObject = ""
+		}
+		if errCode := iam.decideOnObjectTags(r, bucket, tagObject, func(r *http.Request) s3err.ErrorCode {
+			return iam.decideIdentity(r, identity, action, bucket, object, policyAllows)
+		}); errCode != s3err.ErrNone {
+			return errCode
 		}
 	}
 
@@ -2312,6 +2312,12 @@ func (identity *Identity) CanDo(action Action, bucket string, objectKey string) 
 
 	for _, a := range identity.Actions {
 		act := string(a)
+		// What is not a bucket is named by its ARN here, such as the target of
+		// an IAM action. A pattern for bucket names like "a*" is not about it.
+		if buckets, scoped := strings.CutPrefix(act, s3_constants.ACTION_ADMIN+":"); scoped && buckets != "*" &&
+			strings.HasPrefix(bucket, "arn:") && !strings.HasPrefix(buckets, "arn:") {
+			continue
+		}
 		if strings.ContainsAny(act, "*?") {
 			// Pattern has wildcards - use smart matching
 			if wildcard.MatchesWildcard(act, target) {
@@ -2946,6 +2952,8 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 		Claims:     identity.Claims,
 	}
 	evalArgs.OriginalGrantConditions = policy_engine.OriginalGrantConditionsFromRequest(r)
+	evalArgs.ObjectEntry, _ = policy_engine.ExistingObjectTags(r.Context())
+	evalArgs.ObjectTagUse = func() { policy_engine.NoteObjectTagUse(r.Context()) }
 
 	// Evaluate user's own policies
 	for _, policyName := range identity.PolicyNames {
@@ -3312,22 +3320,28 @@ func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionI
 
 // evaluateBucketPolicy evaluates the bucket policy before the handler reads
 // the object. Read that early, a negated condition on s3:ExistingObjectTag
-// sees no tag and would deny an object whose tag satisfies it, so a Deny is
-// decided again on the tags the object has. The returned request carries
-// those tags to the identity checks, which evaluate the mirrored bucket
-// policy again.
+// sees no tag and would deny an object whose tag satisfies it, and an Allow
+// with such a condition does not count yet. If that can change the answer, the
+// policy is decided again on the tags the object has. The returned request
+// carries those tags to the identity checks, which evaluate the mirrored
+// bucket policy again.
 func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action, principal string, r *http.Request, claims map[string]interface{}) (policyReq *http.Request, allowed, evaluated bool, err error) {
 	allowed, evaluated, err = iam.policyEngine.EvaluatePolicy(bucket, object, action, principal, r, claims, nil)
-	if err != nil || !evaluated || allowed || object == "" || object == "/" ||
-		iam.objectEntryForPolicy == nil || !iam.policyEngine.HasExistingObjectTagDeny(bucket) {
+	effect := policy_engine.PolicyEffectAllow
+	if evaluated {
+		effect = policy_engine.PolicyEffectDeny
+	}
+	if err != nil || allowed || object == "" || object == "/" ||
+		iam.objectEntryForPolicy == nil || !iam.policyEngine.HasExistingObjectTagCondition(bucket, effect) ||
+		effect == policy_engine.PolicyEffectAllow && !policy_engine.IsExistingObjectTagAction(ResolveS3Action(r, action, bucket, object)) {
 		return r, allowed, evaluated, err
 	}
-	extended, found := servedObjectEntry(r, bucket, object)
-	if !found {
-		extended, found = iam.objectEntryForPolicy(r, bucket, object)
+	extended, known := servedObjectEntry(r, bucket, object)
+	if !known {
+		extended, known = iam.objectEntryForPolicy(r, bucket, object)
 	}
-	if !found {
-		return r, allowed, evaluated, err
+	if !known {
+		return r, false, evaluated, nil
 	}
 	extended = readObjectEntry(extended)
 	r = r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), extended))
@@ -3361,18 +3375,54 @@ func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, i
 			glog.Errorf("policy evaluation failed for %s %s/%s: %v - denying", action, bucket, objectKey, err)
 			return s3err.ErrAccessDenied
 		}
-		if evaluated {
-			if allowed {
-				if iam.isActionExplicitlyDeniedByApplicablePolicies(keyReq, identity, action, bucket, objectKey) {
-					return s3err.ErrAccessDenied
-				}
-				return s3err.ErrNone
-			}
+		if evaluated && !allowed {
 			return s3err.ErrAccessDenied
 		}
+		policyAllows := evaluated
+		return iam.decideOnObjectTags(keyReq, bucket, objectKey, func(r *http.Request) s3err.ErrorCode {
+			return iam.decideIdentity(r, identity, action, bucket, objectKey, policyAllows)
+		})
 	}
 
-	return iam.VerifyActionPermission(keyReq, identity, action, bucket, objectKey)
+	return iam.decideOnObjectTags(keyReq, bucket, objectKey, func(r *http.Request) s3err.ErrorCode {
+		return iam.VerifyActionPermission(r, identity, action, bucket, objectKey)
+	})
+}
+
+// decideIdentity applies the caller's own policies after the bucket policy:
+// with an Allow there, only an explicit identity, group or session Deny
+// refuses; without one, the identity must allow.
+func (iam *IdentityAccessManagement) decideIdentity(r *http.Request, identity *Identity, action Action, bucket, object string, bucketPolicyAllows bool) s3err.ErrorCode {
+	if !bucketPolicyAllows {
+		return iam.VerifyActionPermission(r, identity, action, bucket, object)
+	}
+	if iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, action, bucket, object) {
+		glog.V(3).Infof("identity policy explicitly denies %s to %s on %s/%s despite bucket policy allow", identity.Name, action, bucket, object)
+		return s3err.ErrAccessDenied
+	}
+	return s3err.ErrNone
+}
+
+// decideOnObjectTags returns what decide answers for the request. If a
+// statement that applies to it has a condition on s3:ExistingObjectTag and
+// the object's tags were not read yet, they are read and decide answers again.
+func (iam *IdentityAccessManagement) decideOnObjectTags(r *http.Request, bucket, object string, decide func(*http.Request) s3err.ErrorCode) s3err.ErrorCode {
+	if _, read := policy_engine.ExistingObjectTags(r.Context()); read || object == "" || object == "/" || iam.objectEntryForPolicy == nil {
+		return decide(r)
+	}
+	ctx, used := policy_engine.WithObjectTagUse(r.Context())
+	errCode := decide(r.WithContext(ctx))
+	if !used() {
+		return errCode
+	}
+	extended, found := servedObjectEntry(r, bucket, object)
+	if !found {
+		extended, found = iam.objectEntryForPolicy(r, bucket, object)
+	}
+	if !found {
+		return errCode
+	}
+	return decide(r.WithContext(policy_engine.WithExistingObjectTags(ctx, readObjectEntry(extended))))
 }
 
 // AuthorizeCopySource verifies the caller is allowed to read the CopyObject /

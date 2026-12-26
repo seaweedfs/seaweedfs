@@ -209,6 +209,34 @@ func TestMovePathWithNoSourceLeavesTheTarget(t *testing.T) {
 	}
 }
 
+// MovePathOf leaves a target that names another inode, and moves onto a free
+// one or one the inode already has.
+func TestMovePathOfLeavesAnotherInodesTarget(t *testing.T) {
+	itp := NewInodeToPath(util.FullPath("/"), 0)
+	node := itp.Lookup("/a/new", 1, false, false, 0, true)
+	other := itp.Lookup("/b/new", 2, false, false, 0, true)
+
+	if itp.MovePathOf(node, "/a/new", "/b/new") {
+		t.Error("moved onto another inode's name")
+	}
+	if got, found := itp.GetInode("/b/new"); !found || got != other {
+		t.Errorf("/b/new = %d (found %v), want the other inode %d", got, found, other)
+	}
+	if got, status := itp.GetPath(node); status != fuse.OK || got != "/a/new" {
+		t.Errorf("node path = %q (%v), want /a/new", got, status)
+	}
+
+	if !itp.MovePathOf(node, "/a/new", "/c/new") {
+		t.Error("did not move onto a free name")
+	}
+	if got, status := itp.GetPath(node); status != fuse.OK || got != "/c/new" {
+		t.Errorf("node path = %q (%v), want /c/new", got, status)
+	}
+	if !itp.MovePathOf(node, "/a/new", "/c/new") {
+		t.Error("a name the inode has is not reported as its own")
+	}
+}
+
 // A second hard link name found by a lookup belongs to the inode, so it is
 // reported with the others and released by the final forget.
 func TestLookupRecordsHardLinkNames(t *testing.T) {

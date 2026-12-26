@@ -327,12 +327,13 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 		// the side outside filerDir, which is not part of the backup.
 		var oldPathExcluded, newPathExcluded bool
 		var oldPath, newPath string
+		newDir := filer_pb.MetadataEventTargetDirectory(resp)
 		if message.OldEntry != nil {
 			oldPath = string(util.FullPath(resp.Directory).Child(message.OldEntry.Name))
 			oldPathExcluded = !strings.HasPrefix(oldPath, prefix) || !metaBackup.shouldInclude(oldPath)
 		}
 		if message.NewEntry != nil {
-			newPath = string(util.FullPath(message.NewParentPath).Child(message.NewEntry.Name))
+			newPath = string(util.FullPath(newDir).Child(message.NewEntry.Name))
 			newPathExcluded = !strings.HasPrefix(newPath, prefix) || !metaBackup.shouldInclude(newPath)
 		}
 
@@ -341,7 +342,7 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 				return nil
 			}
 			println("+", newPath)
-			entry := filer.FromPbEntry(message.NewParentPath, message.NewEntry)
+			entry := filer.FromPbEntry(newDir, message.NewEntry)
 			return store.InsertEntry(ctx, entry)
 		} else if filer_pb.IsDelete(resp) {
 			if message.OldEntry.IsDirectory && resp.Directory == bucketsDir {
@@ -359,7 +360,7 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 				return nil
 			}
 			println("~", newPath)
-			entry := filer.FromPbEntry(message.NewParentPath, message.NewEntry)
+			entry := filer.FromPbEntry(newDir, message.NewEntry)
 			return store.UpdateEntry(ctx, entry)
 		} else {
 			// renaming - handle all four combinations
@@ -371,7 +372,7 @@ func (metaBackup *FilerMetaBackupOptions) streamMetadataBackup(startTime time.Ti
 			}
 			if !newPathExcluded {
 				println("+", newPath)
-				return store.InsertEntry(ctx, filer.FromPbEntry(message.NewParentPath, message.NewEntry))
+				return store.InsertEntry(ctx, filer.FromPbEntry(newDir, message.NewEntry))
 			}
 			return nil
 		}

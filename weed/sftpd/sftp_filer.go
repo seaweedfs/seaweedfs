@@ -421,20 +421,17 @@ func (fs *SftpServer) removeEntry(absPath string) error {
 // renameEntry moves absPath to absTarget. Without replace an existing target
 // is an error, as SSH_FXP_RENAME requires (draft-ietf-secsh-filexfer-02 6.5).
 func (fs *SftpServer) renameEntry(absPath, absTarget string, replace bool) error {
-	if err := fs.checkFilePermission(absPath, "rename"); err != nil {
-		return err
-	}
 	targetDir, _ := util.FullPath(absTarget).DirAndName()
 	if err := fs.checkFilePermission(targetDir, "write"); err != nil {
 		return err
 	}
+	srcEntry, err := fs.checkedEntry(absPath, "rename")
+	if err != nil {
+		return err
+	}
 	requireAbsentTarget := false
-	var srcEntry *filer_pb.Entry
-	if path.Clean(absPath) != path.Clean(absTarget) {
-		var err error
-		if srcEntry, err = fs.getEntry(absPath); err != nil {
-			return err
-		}
+	moved := path.Clean(absPath) != path.Clean(absTarget)
+	if moved {
 		if err := fs.checkEntryProtected(absPath, srcEntry); err != nil {
 			return err
 		}
@@ -449,7 +446,7 @@ func (fs *SftpServer) renameEntry(absPath, absTarget string, replace bool) error
 	if err := fs.requireParentDir(absTarget); err != nil {
 		return err
 	}
-	if srcEntry != nil && srcEntry.IsDirectory {
+	if moved && srcEntry.IsDirectory {
 		if err := fs.checkSubtreeProtected(absPath); err != nil {
 			return err
 		}
@@ -484,7 +481,7 @@ func (fs *SftpServer) checkRenameTargetDelete(absTarget, targetDir string) (requ
 		if err := fs.checkEntryProtected(absTarget, entry); err != nil {
 			return false, err
 		}
-		return false, fs.checkFilePermission(absTarget, "delete")
+		return false, fs.checkEntryPermission(absTarget, entry, "delete")
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
@@ -856,7 +853,7 @@ func (fs *SftpServer) fetchDirectoryPage(dirPath, start string) ([]os.FileInfo, 
 			received++
 			lastName = r.Entry.Name
 			p := path.Join(dirPath, r.Entry.Name)
-			if err := fs.checkFilePermission(p, "list"); err != nil {
+			if err := fs.checkEntryPermission(p, r.Entry, "list"); err != nil {
 				continue
 			}
 			list = append(list, &EnhancedFileInfo{FileInfo: FileInfoFromEntry(r.Entry), uid: r.Entry.Attributes.Uid, gid: r.Entry.Attributes.Gid})
@@ -1079,11 +1076,22 @@ func FileInfoFromEntry(e *filer_pb.Entry) FileInfo {
 	return FileInfo{name: e.Name, size: int64(e.Attributes.FileSize), mode: os.FileMode(e.Attributes.FileMode), modTime: time.Unix(e.Attributes.Mtime, 0), isDir: e.IsDirectory}
 }
 
-func (fs *SftpServer) deleteEntry(p string, recursive bool) error {
-	if err := fs.checkFilePermission(p, "delete"); err != nil {
-		return err
-	}
+// checkedEntry looks up p and decides perm on the entry found there, so a
+// symlink is judged as itself, wherever it points.
+func (fs *SftpServer) checkedEntry(p string, perm string) (*filer_pb.Entry, error) {
 	entry, err := fs.getEntry(p)
+	if err == nil {
+		err = fs.checkEntryPermission(p, entry, perm)
+	} else if errors.Is(err, os.ErrNotExist) {
+		if denied := fs.checkFilePermission(p, perm); denied != nil {
+			err = denied
+		}
+	}
+	return entry, err
+}
+
+func (fs *SftpServer) deleteEntry(p string, recursive bool) error {
+	entry, err := fs.checkedEntry(p, "delete")
 	if err != nil {
 		return err
 	}

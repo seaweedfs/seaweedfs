@@ -1,6 +1,7 @@
 package command
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -44,6 +45,11 @@ func (s *recordingStore) InsertEntry(_ context.Context, entry *filer.Entry) erro
 	return nil
 }
 
+func (s *recordingStore) UpdateEntry(_ context.Context, entry *filer.Entry) error {
+	s.changes = append(s.changes, "~"+string(entry.FullPath))
+	return nil
+}
+
 func (s *recordingStore) DeleteEntry(_ context.Context, path util.FullPath) error {
 	s.changes = append(s.changes, "-"+string(path))
 	return nil
@@ -57,12 +63,15 @@ func TestStreamMetadataBackupRenameAcrossFilerDir(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		oldDir, newDir string
+		newName        string
 		want           []string
 	}{
 		{name: "inside", oldDir: "/dir", newDir: "/dir/sub", want: []string{"-/dir/f", "+/dir/sub/f"}},
 		{name: "out", oldDir: "/dir", newDir: "/other", want: []string{"-/dir/f"}},
 		{name: "out to a sibling with the same prefix", oldDir: "/dir", newDir: "/dir2", want: []string{"-/dir/f"}},
 		{name: "in", oldDir: "/other", newDir: "/dir", want: []string{"+/dir/f"}},
+		{name: "update with an omitted parent", oldDir: "/dir", want: []string{"~/dir/f"}},
+		{name: "rename with an omitted parent", oldDir: "/dir", newName: "g", want: []string{"-/dir/f", "+/dir/g"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -73,7 +82,7 @@ func TestStreamMetadataBackupRenameAcrossFilerDir(t *testing.T) {
 				TsNs:      time.Now().UnixNano(),
 				EventNotification: &filer_pb.EventNotification{
 					OldEntry:      &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}},
-					NewEntry:      &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}},
+					NewEntry:      &filer_pb.Entry{Name: cmp.Or(tc.newName, "f"), Attributes: &filer_pb.FuseAttributes{}},
 					NewParentPath: tc.newDir,
 				},
 			}})
