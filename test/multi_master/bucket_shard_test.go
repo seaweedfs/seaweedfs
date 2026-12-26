@@ -170,4 +170,11 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 	kept := lookup()
 	require.Equal(t, f3, kept.Owner)
 	require.Equal(t, resp.Shard.Version, kept.Version)
+
+	removed := &master_pb.BucketShard{Bucket: "b", Version: kept.Version}
+	_, err = update(f1, removed)
+	require.ErrorContains(t, err, "is owned by")
+	_, err = update(f3, removed)
+	require.NoError(t, err)
+	require.Empty(t, lease(f1, kept.Version).Shards)
 }
