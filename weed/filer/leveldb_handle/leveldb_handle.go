@@ -59,10 +59,12 @@ type DB struct {
 	nextReopen  atomic.Int64
 	reopening   chan struct{}
 	draining    atomic.Pointer[chan struct{}]
+	used        atomic.Bool // since the last CloseIfUnused
 
 	mu      sync.RWMutex
 	db      *leveldb.DB
 	openErr error
+	unused  bool // db was closed by CloseIfUnused
 }
 
 func OpenFile(path string, o *opt.Options) (*DB, error) {
@@ -162,6 +164,44 @@ func (d *DB) Close() error {
 	return err
 }
 
+// IsOpen reports whether the database is open, and not closed until the next call.
+func (d *DB) IsOpen() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.db != nil && !d.closed.Load()
+}
+
+// CloseIfUnused closes the database if no call has used it since the last
+// CloseIfUnused, and reports whether it did. The next call opens it again.
+func (d *DB) CloseIfUnused() bool {
+	if d.used.Swap(false) || !d.mu.TryLock() {
+		return false
+	}
+	defer d.mu.Unlock()
+	if d.db == nil || d.closed.Load() || d.used.Load() {
+		return false
+	}
+	if err := d.db.Close(); err != nil {
+		glog.Warningf("leveldb %s: close unused: %v", d.name, err)
+	}
+	d.db, d.unused = nil, true
+	return true
+}
+
+// openUnused opens the database again after CloseIfUnused. Nobody holds mu
+// for long while there is no database.
+func (d *DB) openUnused() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.unused || d.closed.Load() {
+		return
+	}
+	d.unused = false
+	if d.db, d.openErr = open(d.stor, d.opts, nil); d.openErr != nil {
+		glog.Errorf("leveldb %s: open: %v", d.name, d.openErr)
+	}
+}
+
 func (d *DB) write(fn func(*leveldb.DB) error) error {
 	db, err := d.acquire()
 	if err != nil {
@@ -181,6 +221,9 @@ func (d *DB) write(fn func(*leveldb.DB) error) error {
 
 // acquire returns the open database with mu held shared.
 func (d *DB) acquire() (*leveldb.DB, error) {
+	if !d.used.Load() {
+		d.used.Store(true)
+	}
 	for attempt := 0; ; attempt++ {
 		if draining := d.draining.Load(); draining != nil {
 			<-*draining
@@ -193,8 +236,13 @@ func (d *DB) acquire() (*leveldb.DB, error) {
 		if d.db != nil {
 			return d.db, nil
 		}
-		err := d.openErr
+		err, unused := d.openErr, d.unused
 		d.mu.RUnlock()
+		if unused {
+			d.openUnused()
+			attempt--
+			continue
+		}
 		if attempt > 0 || !d.reopen(nil, err) {
 			return nil, err
 		}

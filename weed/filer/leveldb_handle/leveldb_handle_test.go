@@ -1,6 +1,7 @@
 package leveldb_handle
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -798,5 +799,86 @@ func TestRebuildLeavesTablesOfAnOpenDatabase(t *testing.T) {
 	}
 	if string(after) != string(before) {
 		t.Fatal("table rewritten under an open database")
+	}
+}
+
+func TestUnusedDatabaseClosesAndOpensAgain(t *testing.T) {
+	db, err := OpenFile(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Put([]byte("k"), []byte("v"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if db.CloseIfUnused() {
+		t.Fatal("closed right after a write")
+	}
+	iter := db.NewIterator(nil, nil)
+	db.CloseIfUnused()
+	if db.CloseIfUnused() {
+		t.Fatal("closed below an open iterator")
+	}
+	iter.Release()
+	if !db.CloseIfUnused() || db.IsOpen() {
+		t.Fatal("still open though unused")
+	}
+	if db.CloseIfUnused() {
+		t.Fatal("closed twice")
+	}
+	expectValue(t, db, "k", "v")
+	if !db.IsOpen() {
+		t.Fatal("a read left it closed")
+	}
+
+	db.CloseIfUnused()
+	db.CloseIfUnused()
+	db.Close()
+	if _, err := db.Get([]byte("k"), nil); err != leveldb.ErrClosed {
+		t.Fatalf("read after Close: %v", err)
+	}
+}
+
+func TestClosingUnusedUnderCalls(t *testing.T) {
+	db, err := OpenFile(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stop := make(chan struct{})
+	var closer, writers sync.WaitGroup
+	closed := 0
+	closer.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				db.CloseIfUnused()
+				if db.CloseIfUnused() {
+					closed++
+				}
+			}
+		}
+	})
+	for w := range 4 {
+		writers.Go(func() {
+			for i := range 200 {
+				key := []byte(fmt.Sprintf("%d-%d", w, i))
+				if err := db.Put(key, key, nil); err != nil {
+					t.Errorf("put %s: %v", key, err)
+				}
+				time.Sleep(100 * time.Microsecond)
+				if value, err := db.Get(key, nil); err != nil || !bytes.Equal(value, key) {
+					t.Errorf("get %s: %q %v", key, value, err)
+				}
+			}
+		})
+	}
+	writers.Wait()
+	close(stop)
+	closer.Wait()
+	if closed == 0 {
+		t.Fatal("never closed while in use now and then")
 	}
 }
