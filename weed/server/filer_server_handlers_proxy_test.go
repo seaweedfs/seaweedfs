@@ -620,20 +620,21 @@ func TestProxyAbandonedReadReleasesSlot(t *testing.T) {
 	defer filer.Close()
 	defer unblock()
 
-	get := func(ctx context.Context) error {
+	get := func(ctx context.Context) (int, error) {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, filer.URL, nil)
 		resp, err := http.DefaultClient.Do(req)
-		if err == nil {
-			resp.Body.Close()
+		if err != nil {
+			return 0, err
 		}
-		return err
+		resp.Body.Close()
+		return resp.StatusCode, nil
 	}
 
 	ctx, leave := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	for i := 0; i < proxyReadConcurrencyPerVolumeServer; i++ {
 		wg.Add(1)
-		go func() { defer wg.Done(); get(ctx) }()
+		go func() { defer wg.Done(); _, _ = get(ctx) }()
 	}
 	for deadline := time.Now().Add(5 * time.Second); arrived.Load() < proxyReadConcurrencyPerVolumeServer; {
 		if time.Now().After(deadline) {
@@ -647,7 +648,14 @@ func TestProxyAbandonedReadReleasesSlot(t *testing.T) {
 
 	next, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := get(next); err != nil {
+	status, err := get(next)
+	if err != nil {
 		t.Fatalf("a read waited behind %d reads whose clients had left: %v", proxyReadConcurrencyPerVolumeServer, err)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("read after the abandoned ones: status %d, want %d", status, http.StatusOK)
+	}
+	if got := arrived.Load(); got != proxyReadConcurrencyPerVolumeServer+1 {
+		t.Fatalf("volume server saw %d reads, want %d", got, proxyReadConcurrencyPerVolumeServer+1)
 	}
 }
