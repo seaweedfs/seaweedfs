@@ -107,12 +107,15 @@ func (fs *FilerServer) renewBucketLease(ctx context.Context) error {
 			Filer:        string(fs.option.Host),
 			TableVersion: version,
 		})
-		t.refuse(status.Code(err) == codes.PermissionDenied)
+		if status.Code(err) == codes.PermissionDenied {
+			t.refuse(true)
+		}
 		if err != nil {
 			return err
 		}
 		t.renewedAt = asked
 		t.update(resp, asked)
+		t.refuse(false)
 		return nil
 	})
 }

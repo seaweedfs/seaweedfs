@@ -147,7 +147,7 @@ func TestNoBucketIsServedWhileTheMasterRefuses(t *testing.T) {
 	}
 	require.NoError(t, served("/buckets/b/f"))
 	fs.bucketShards.refuse(true)
-	require.Error(t, served("/buckets/b/f"))
+	require.Error(t, served("/buckets/b/f"), "also after renewals that reach no master")
 	require.NoError(t, served("/etc/f"))
 	fs.bucketShards.refuse(false)
 	require.NoError(t, served("/buckets/b/f"))
