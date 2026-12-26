@@ -710,11 +710,10 @@ func (fs *FilerServer) tusWriteData(ctx context.Context, r *http.Request, sessio
 		}
 
 		// Store the sub-chunk through the regular write path's chunk writer,
-		// which assigns a fresh file id per attempt; a failed attempt's needle
-		// is returned so it can be freed instead of lingering unreferenced.
+		// which assigns a fresh file id per attempt, and frees a failed attempt's
+		// needle instead of leaving it unreferenced.
 		chunks, chunkErr := fs.dataToChunkWithSSE(ctx, r, "", mimeType, chunkBuf[:n], currentOffset, so)
 		if chunkErr != nil {
-			fs.filer.DeleteUncommittedChunks(ctx, chunks)
 			uploadErr = fmt.Errorf("upload data: %w", chunkErr)
 			break
 		}

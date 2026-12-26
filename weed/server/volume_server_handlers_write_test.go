@@ -632,6 +632,24 @@ func TestBatchDeleteCancelsAWriteInItsFsyncWindow(t *testing.T) {
 	}
 }
 
+// A batch delete that checks the cookie finds nothing while the write it undoes
+// is in its fsync, yet the write must not land live afterwards.
+func TestBatchDeleteWithCookiesCancelsAWriteInItsFsyncWindow(t *testing.T) {
+	for cookie, takenBack := range map[string]bool{"00001234": true, "00004321": false} {
+		t.Run(cookie, func(t *testing.T) {
+			store, fid, release, written := startHeldWrite(t)
+			resp, err := (&VolumeServer{store: store}).BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{
+				FileIds: []string{fid[:len(fid)-8] + cookie},
+			})
+			require.NoError(t, err)
+			require.Len(t, resp.Results, 1)
+			require.EqualValues(t, http.StatusNotFound, resp.Results[0].Status)
+			release()
+			requireTakenBack(t, store, written, takenBack)
+		})
+	}
+}
+
 // A replica rejects a Content-MD5 or CRC32C that does not match the bytes it
 // is sent.
 func TestPostHandlerForwardsAContentMd5TheReplicaAccepts(t *testing.T) {
