@@ -8,6 +8,35 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
+func TestMetadataEventUpdateOrRename(t *testing.T) {
+	for _, tc := range []struct {
+		name, parent, newName string
+		wantRename            bool
+	}{
+		{"omitted parent", "", "file", false},
+		{"explicit parent", "/src", "file", false},
+		{"new name without parent", "", "renamed", true},
+		{"new parent with same name", "/dst", "file", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := &SubscribeMetadataResponse{
+				Directory: "/src",
+				EventNotification: &EventNotification{
+					OldEntry:      &Entry{Name: "file"},
+					NewEntry:      &Entry{Name: tc.newName},
+					NewParentPath: tc.parent,
+				},
+			}
+			if got := IsRename(event); got != tc.wantRename {
+				t.Errorf("IsRename = %v, want %v", got, tc.wantRename)
+			}
+			if got := IsUpdate(event); got != !tc.wantRename {
+				t.Errorf("IsUpdate = %v, want %v", got, !tc.wantRename)
+			}
+		})
+	}
+}
+
 func TestAssignVolumeResponseError(t *testing.T) {
 	if err := AssignVolumeResponseError(&AssignVolumeResponse{FileId: "3,01"}); err != nil {
 		t.Fatalf("success response: err = %v, want nil", err)

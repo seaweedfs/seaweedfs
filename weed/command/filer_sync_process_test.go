@@ -295,6 +295,12 @@ func TestGenProcessFunctionRenameMoverKeepsOldWhenDeletesDisabled(t *testing.T) 
 // An in-place update (same dir + same name) must route to UpdateEntry, never the
 // rename create-then-delete path — otherwise it would delete the key it just wrote.
 func TestGenProcessFunctionInPlaceUpdateUsesUpdateEntry(t *testing.T) {
+	t.Run("explicit parent", func(t *testing.T) { checkInPlaceUpdate(t, "/foo/dir") })
+	t.Run("omitted parent", func(t *testing.T) { checkInPlaceUpdate(t, "") })
+}
+
+func checkInPlaceUpdate(t *testing.T, newParentPath string) {
+	t.Helper()
 	dataSink := &recordingSyncSink{updateFoundExisting: true}
 	processFn := genProcessFunction("/foo", "/dest", nil, nil, nil, nil, dataSink, true, false)
 
@@ -303,7 +309,7 @@ func TestGenProcessFunctionInPlaceUpdateUsesUpdateEntry(t *testing.T) {
 		EventNotification: &filer_pb.EventNotification{
 			OldEntry:      &filer_pb.Entry{Name: "file.txt"},
 			NewEntry:      &filer_pb.Entry{Name: "file.txt"},
-			NewParentPath: "/foo/dir",
+			NewParentPath: newParentPath,
 		},
 	})
 	if err != nil {
@@ -311,7 +317,8 @@ func TestGenProcessFunctionInPlaceUpdateUsesUpdateEntry(t *testing.T) {
 	}
 
 	if len(dataSink.updateKeys) != 1 || dataSink.updateKeys[0] != "/dest/dir/file.txt" {
-		t.Fatalf("update keys = %v, want [/dest/dir/file.txt]", dataSink.updateKeys)
+		t.Fatalf("update keys = %v, want [/dest/dir/file.txt] (calls=%v creates=%v deletes=%v)",
+			dataSink.updateKeys, dataSink.ordered, dataSink.createKeys, dataSink.deleteKeys)
 	}
 	if len(dataSink.createKeys) != 0 || len(dataSink.deleteKeys) != 0 {
 		t.Fatalf("in-place update must not create or delete: creates=%v deletes=%v", dataSink.createKeys, dataSink.deleteKeys)
