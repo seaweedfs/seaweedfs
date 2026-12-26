@@ -48,6 +48,9 @@ func TestHardLinksStayInTheirBucket(t *testing.T) {
 
 	err = there.addName(ctx, h.a, x, "z")
 	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+	x.Name = "z"
+	err = there.create(ctx, h.a, &filer_pb.CreateEntryRequest{Entry: x, OExcl: true, RequireNoTtl: true})
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
 
 	y, err := here.lookup(h.a, "y")
 	require.NoError(t, err)
