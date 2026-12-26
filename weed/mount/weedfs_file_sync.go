@@ -546,6 +546,7 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 		return fmt.Errorf("%s: a rename's outcome is unknown, not published", fileFullPath)
 	}
 	if fh.linkRefresh != nil {
+		defer fh.lookAgain()
 		linkCtx, end := commit.begin(ctx)
 		err := wfs.adoptStoredLink(linkCtx, fh, util.NewFullPath(dir, name), fh.linkRefresh)
 		nameless := err == nil && fh.nameless()

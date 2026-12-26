@@ -147,6 +147,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		return nil
 	}
 	if fh.linkRefresh != nil {
+		defer fh.lookAgain()
 		if err := wfs.adoptStoredLink(context.Background(), fh, fileFullPath, fh.linkRefresh); err != nil {
 			return err
 		}

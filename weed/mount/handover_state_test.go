@@ -111,6 +111,7 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	fhA.isRenamed.Store(true)
 	fhA.nameTaken = true
 	fhA.linkRefresh = []byte("link-id")
+	fhA.linkedAt = "/dir/linked"
 	fhA.renamedTsNs.Store(333)
 	fhA.deleteEpoch = 3
 	fhA.noteTruncate(7)
@@ -241,7 +242,7 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 		}
 		if got.savedDir != want.savedDir || got.savedName != want.savedName || got.contentType != want.contentType ||
 			got.isDeleted != want.isDeleted || got.deleteEpoch != want.deleteEpoch || got.isRenamed.Load() != want.isRenamed.Load() ||
-			got.nameTaken != want.nameTaken || !bytes.Equal(got.linkRefresh, want.linkRefresh) ||
+			got.nameTaken != want.nameTaken || !bytes.Equal(got.linkRefresh, want.linkRefresh) || got.linkedAt != want.linkedAt ||
 			got.dirtyMetadata.Load() != want.dirtyMetadata.Load() || got.dirtyContent != want.dirtyContent ||
 			got.pendingAppend != want.pendingAppend || got.pendingAppendOffset != want.pendingAppendOffset ||
 			got.nonAppendWrite != want.nonAppendWrite {
@@ -800,7 +801,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
 			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
-			"nameTaken": "crosses", "linkRefresh": "crosses", "followedRename": "dropped", "takenName": "dropped", "renamedTsNs": "crosses", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
+			"nameTaken": "crosses", "linkRefresh": "crosses", "linkedAt": "crosses", "followedRename": "dropped", "takenName": "dropped", "renamedTsNs": "crosses", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
 			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "dirSaved": "dropped", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt",
 		},

@@ -627,6 +627,47 @@ func TestFlushOfALinkNameAPeerTook(t *testing.T) {
 	}
 }
 
+// The other name of the file, not known here, moves over one a file was seen at
+// before, and the known name goes. The flush waits for those events as well.
+func TestFlushOfALinkThatMovedOverAFileSeenBefore(t *testing.T) {
+	for _, call := range []string{"fsync", "close"} {
+		r := newLostNameRun(t)
+		r.fake.mu.Lock()
+		for _, name := range []string{"other", "tmp"} {
+			linked := r.fake.resolve("tmp")
+			linked.Name, linked.HardLinkId, linked.HardLinkCounter = name, []byte("id of a hard link"), 2
+			r.fake.store(linked)
+		}
+		r.fake.mu.Unlock()
+		r.wfs.inodeToPath.InvalidateChildrenCache("/")
+		r.wfs.inodeToPath.Lookup("/final", 1, false, false, 43, true)
+		fh, flush := r.openForAWhile(call)
+		events := []*filer_pb.SubscribeMetadataResponse{r.renameOnFiler("other", "final", 77), peerDelete(t, r.fake, "tmp")}
+		time.AfterFunc(20*time.Millisecond, func() {
+			for _, event := range events {
+				deliverPeerDelete(t, r.wfs, event)
+			}
+		})
+		if code := flush(); code != fuse.OK {
+			t.Fatalf("%s: %v", call, code)
+		}
+		wantStored(t, r.fake, "final", 2, 1)
+		// It moves on. The table has the other file at the name that this flush
+		// is refused at, which does not say that the event has come.
+		fh.UpdateEntry(func(e *filer_pb.Entry) {
+			e.Chunks = append(e.Chunks, linkHandleChunk(3, 200))
+			e.Attributes.FileSize = 300
+		})
+		fh.dirtyMetadata.Store(true)
+		moved := r.renameOnFiler("final", "last", 77)
+		time.AfterFunc(20*time.Millisecond, func() { deliverPeerDelete(t, r.wfs, moved) })
+		if code := flush(); code != fuse.OK {
+			t.Fatalf("%s after the second rename: %v", call, code)
+		}
+		wantStored(t, r.fake, "last", 3, 1)
+	}
+}
+
 // sends counts the creates and updates the filer got.
 func (r *lostNameRun) sends() int {
 	r.fake.mu.Lock()

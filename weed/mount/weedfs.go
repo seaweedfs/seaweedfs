@@ -2156,7 +2156,17 @@ func (wfs *WFS) nameOpenHandle(fh *FileHandle, name util.FullPath, tsNs int64) b
 	lock := wfs.fhLockTable.AcquireLock("nameOpenHardLink", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	// A released handle's inode number may belong to another file by now.
-	if live, open := wfs.fhMap.FindFileHandle(fh.inode); !open || live != fh || fh.isDeleted || !wfs.inodeToPath.AddAlias(fh.inode, name) {
+	if live, open := wfs.fhMap.FindFileHandle(fh.inode); !open || live != fh || fh.isDeleted {
+		return false
+	}
+	if !wfs.inodeToPath.AddAlias(fh.inode, name) {
+		// A file seen here before the event has the name, or one seen since.
+		// Only the filer knows, and no event waits for it: a flush asks.
+		fh.linkedAt = name
+		if fh.nameless() {
+			fh.RememberPath(name)
+			wfs.readAuth.TrackHandle(name, fh)
+		}
 		return false
 	}
 	fh.followedRename = followedRename{to: name, tsNs: tsNs}
