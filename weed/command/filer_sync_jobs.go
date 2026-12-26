@@ -113,10 +113,10 @@ type MetadataProcessor struct {
 	// serialize every file descendant.
 	activeBarrierDirPaths map[util.FullPath]int
 	// activeNonBarrierDirPaths counts active non-barrier dir jobs at each
-	// exact path. This is read *only* by incoming barrier dirs, so a
-	// delete/rename/create at p correctly waits for an in-flight chmod/
-	// xattr/mtime update at the same p. It is deliberately invisible to the
-	// ancestor check, so non-barrier updates still don't serialize file
+	// exact path. It is read only by incoming dir jobs at the same p, so a
+	// create/delete/rename or another attribute update of p waits for an
+	// in-flight chmod/xattr/mtime update of p. It is deliberately invisible to
+	// the ancestor check, so non-barrier updates still don't serialize file
 	// descendants.
 	activeNonBarrierDirPaths map[util.FullPath]int
 	// descendantCount counts active jobs (of any kind) strictly under each
@@ -344,14 +344,10 @@ func (t *MetadataProcessor) pathConflicts(p util.FullPath, kind jobKind) bool {
 	if t.activeBarrierDirPaths[p] > 0 {
 		return true
 	}
-	// An incoming barrier dir must also wait for any in-flight non-barrier
-	// dir update at the same path. Without this check, a delete or rename on
-	// a directory could overlap with an attribute bump in progress for the
-	// same directory.
-	// Two attribute updates of one directory are ordered as well: the S3 Tables
-	// catalog keeps a table's whole record, its current-metadata pointer
-	// included, in the directory's extended attributes and rewrites it within
-	// one mtime second, so an older update finishing last rolls the record back.
+	// Any dir job at p waits for an in-flight attribute update of p. Extended
+	// attributes hold whole records (the S3 Tables catalog keeps a table's
+	// current-metadata pointer there and rewrites it within one mtime second),
+	// so an older update finishing last would roll the record back.
 	if kind != kindFile && t.activeNonBarrierDirPaths[p] > 0 {
 		return true
 	}
