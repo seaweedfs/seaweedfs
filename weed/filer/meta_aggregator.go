@@ -91,7 +91,8 @@ type MetaAggregator struct {
 	// such as restarted pods' IPs, do not accumulate.
 	peerResumeTsNs map[pb.ServerAddress]int64
 	// newPeerStartTsNs is the newest start of a peer subscription that had no
-	// resume point: the ring holds nothing that peer logged at or before it.
+	// resume point, or started past it: the ring holds nothing that peer
+	// logged at or before it.
 	newPeerStartTsNs int64
 	// waitingEvents holds the received events that are not in MetaLogBuffer
 	// yet, because a peer may still deliver an earlier one; see addPeerEvent.
@@ -620,6 +621,14 @@ func (ma *MetaAggregator) NewPeerStartTsNs() int64 {
 	return ma.newPeerStartTsNs
 }
 
+// noteNewPeerStart records a subscription that starts past the resume point it
+// was given, so the ring lacks what its peer logged in between.
+func (ma *MetaAggregator) noteNewPeerStart(startTsNs int64) {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	ma.newPeerStartTsNs = max(ma.newPeerStartTsNs, startTsNs)
+}
+
 // advancePeerFlushWatermark records the peer's reported flush watermark.
 // Monotonic, and only for tracked peers (see advancePeerWatermark).
 func (ma *MetaAggregator) advancePeerFlushWatermark(peer pb.ServerAddress, tsNs int64) {
@@ -1003,6 +1012,10 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			glog.V(0).Infof("completed full metadata sync from peer %s, will stream changes from %v", peer, time.Unix(0, lastTsNs))
 		} else {
 			return lastTsNs, fmt.Errorf("read offset for peer %s: %w", peer, err)
+		}
+		// past the start it was given, the ring lacks what the peer logged before
+		if lastTsNs > startFrom {
+			ma.noteNewPeerStart(lastTsNs)
 		}
 		defer func(prevTsNs int64) {
 			saveTsNs := persistableTsNs(lastTsNs)

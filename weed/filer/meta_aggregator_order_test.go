@@ -117,6 +117,38 @@ func TestAggregatedLogIsInTheOrderOfTime(t *testing.T) {
 	}
 }
 
+// A peer on another store starts from its own offset, not from the resume point
+// it was given. Past that point, what it logged before the offset is only on
+// disk, so the ring serves no cursor below the offset.
+func TestPeerStartingPastItsResumePointIsANewStart(t *testing.T) {
+	now := time.Now()
+	resumeAt := now.Add(-time.Minute).UnixNano()
+	for name, offsetAt := range map[string]int64{
+		"offset past the resume point":   now.Add(-30 * time.Second).UnixNano(),
+		"offset before the resume point": now.Add(-90 * time.Second).UnixNano(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			peer := serveTestPeer(t, &backlogPeer{through: now.UnixNano()})
+			ma := newOrderTestAggregator(t, peer)
+			ma.filer = newReplayTestFiler(newStubFilerStore())
+			ma.filer.Signature = 1
+			if err := ma.updateOffset(ma.filer, peer, 0, offsetAt); err != nil {
+				t.Fatalf("save the offset: %v", err)
+			}
+			if _, err := ma.doSubscribeToOneFiler(ma.filer, "self:8888", peer, resumeAt, make(chan struct{})); err != nil {
+				t.Fatalf("subscribe: %v", err)
+			}
+			want := int64(0)
+			if offsetAt > resumeAt {
+				want = offsetAt
+			}
+			if got := ma.NewPeerStartTsNs(); got != want {
+				t.Errorf("new peer start %d, want %d", got, want)
+			}
+		})
+	}
+}
+
 func TestPeerEventWaitsForThePeersBehind(t *testing.T) {
 	a, b := pb.ServerAddress("a:8888"), pb.ServerAddress("b:8888")
 	ma := newOrderTestAggregator(t, a, b)
