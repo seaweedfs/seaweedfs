@@ -177,7 +177,8 @@ func (v *Volume) CutIndexToDat() (cut int64, err error) {
 
 	v.nm.Close()
 	v.nm = nil
-	closeErr := v.DataBackend.Close() // it syncs, too
+	os.Remove(v.IndexFileName() + ".sdx") // it has the rows, too
+	closeErr := v.DataBackend.Close()     // it syncs, too
 	if closeErr != nil {
 		glog.Errorf("volume %d stays read-only: close %s: %v", v.Id, v.FileName(".dat"), closeErr)
 	}

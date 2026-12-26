@@ -334,8 +334,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 			glog.V(2).Infof("checking volume data integrity for volume %d", v.Id)
 			v.lastAppendAtNs, err = CheckVolumeDataIntegrity(v, indexFile)
 			v.noWriteLock.Lock()
-			// If it is still set from an earlier load, nobody has marked the volume since.
-			v.readOnlyByCheck = tornEnds(err) && (v.readOnlyByCheck || !v.noWriteOrDelete && !v.noWriteCanDelete)
+			v.readOnlyByCheck = tornEnds(err) && !v.noWriteOrDelete && !v.noWriteCanDelete
 			if err != nil {
 				v.noWriteOrDelete = true
 			}

@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -287,9 +288,8 @@ func TestCutIndexToDatLeavesAlone(t *testing.T) {
 			}
 			c.failCopy()
 		}, false},
-		"marked read-only, then its .idx moved": {tornRecord, func(c *catchUpTest) {
-			store := &Store{Locations: []*DiskLocation{{volumes: map[needle.VolumeId]*Volume{1: c.ours}}}}
-			if err := errors.Join(store.MarkVolumeReadonly(1, false, false), c.ours.RelocateIndexTo(c.TempDir())); err != nil {
+		"loaded again when its .idx moved": {tornRecord, func(c *catchUpTest) {
+			if err := c.ours.RelocateIndexTo(c.TempDir()); err != nil {
 				c.Fatal(err)
 			}
 		}, false},
@@ -377,18 +377,6 @@ func TestCutIndexToDatAfterAFailedCopy(t *testing.T) {
 	c.expectCut(1, false)
 }
 
-// A move of its .idx loads the volume again.
-func TestCutIndexToDatAfterItsIndexMoved(t *testing.T) {
-	c := newCatchUpTest(t, NeedleMapInMemory, "")
-	c.write(1, "some data", c.ours)
-	c.write(2, "some data", c.ours)
-	c.tear(tornRecord)
-	if err := c.ours.RelocateIndexTo(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	c.expectCut(1, false)
-}
-
 // The check at the load can fail for an I/O error in its own repair, too.
 func TestTornEndsAfterAFailedRepair(t *testing.T) {
 	for rows := range int64(2) {
@@ -453,10 +441,17 @@ func TestCutIndexToDatOnAFaultyDisk(t *testing.T) {
 			c.write(2, "some data", c.ours)
 			c.write(3, "some data", c.ours)
 			c.tear(tornRecord)
+			ahead := time.Now().Add(time.Hour) // the clock was wrong at the load
+			if err := os.Chtimes(c.ours.IndexFileName()+".sdx", ahead, ahead); err != nil {
+				t.Fatal(err)
+			}
 			c.ours.DataBackend = faultyClose{c.ours.DataBackend, func() error { return fail(c.ours) }}
 			c.expectCut(1, true)
 			c.expectCut(0, true)
 			c.expect(1, "some data")
+			if _, found := c.ours.nm.Get(3); found {
+				t.Error("the needle map still has a needle that was cut")
+			}
 		})
 	}
 }
