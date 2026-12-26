@@ -378,6 +378,7 @@ func TestArnConditionsInDenyStatements(t *testing.T) {
 		{"Null", "false", "arn:aws:iam::000000000000:role/r", EffectDeny},
 		{"Null", "false", []interface{}{7.0}, EffectDeny},
 		{"ForAnyValue:ArnNotEquals", "arn:aws:iam::*:user/eve", nil, EffectAllow},
+		{"ArnLike", "arn:aws:s3:*:*:trusted/*", "arn:aws:s3:${foo:bar}:bad:trusted/x", EffectAllow},
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%s %s %v", tt.operator, tt.pattern, tt.value), func(t *testing.T) {

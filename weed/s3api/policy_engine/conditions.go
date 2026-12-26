@@ -502,14 +502,14 @@ func (e *NotIpAddressEvaluator) Evaluate(conditionValue interface{}, contextValu
 // MatchArn compares an ARN with a pattern the way AWS does for ArnLike and
 // ArnEquals: each of the six components by itself, so that no wildcard reaches
 // into the next one. matches compares one component. A pattern that has fewer,
-// such as "*", is compared as a whole.
+// such as "*", is compared as a whole. Only the pattern holds policy variables.
 func MatchArn(pattern, arn string, matches func(pattern, value string) bool) bool {
 	patterns, isArn := splitArn(pattern)
 	if !isArn {
 		return matches(pattern, arn)
 	}
-	values, isArn := splitArn(arn)
-	if !isArn {
+	values := strings.SplitN(arn, ":", 6)
+	if len(values) != 6 {
 		return false
 	}
 	for i := range patterns {

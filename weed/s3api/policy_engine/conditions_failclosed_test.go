@@ -62,6 +62,7 @@ func TestArnOperatorsCompareComponents(t *testing.T) {
 		{"arn:aws:iam::*:user/dan", "arn:aws:iam::" + account + ":role/r:user/dan", false},
 		{"arn:aws:s3:*:*:trusted/*", "arn:aws:s3:::trusted/a:b", true},
 		{"arn:aws:s3:*:*:trusted/*", "arn:aws:s3:::other/key:trusted/x", false},
+		{"arn:aws:s3:*:*:trusted/*", "arn:aws:s3:${foo:bar}:bad:trusted/x", false},
 		{"arn:aws:iam::${aws:PrincipalAccount}:user/${aws:username}", "arn:aws:iam::" + account + ":user/dan", true},
 		{"arn:aws:iam::${aws:PrincipalAccount}:user/${aws:username}", "arn:aws:iam::" + account + ":user/eve", false},
 		{"arn:aws:iam::*", "arn:aws:iam::" + account + ":user/dan", true},
