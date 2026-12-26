@@ -660,6 +660,7 @@ type recordingFilerServer struct {
 	lastUpdate atomic.Pointer[filer_pb.Entry]
 	// lastSignatures are the signatures of the last create or update
 	lastSignatures atomic.Pointer[[]int32]
+	lastCondition  atomic.Pointer[filer_pb.WriteCondition]
 }
 
 func (s *recordingFilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -680,6 +681,7 @@ func (s *recordingFilerServer) UpdateEntry(ctx context.Context, req *filer_pb.Up
 	s.updates.Add(1)
 	s.lastUpdate.Store(req.Entry)
 	s.lastSignatures.Store(&req.Signatures)
+	s.lastCondition.Store(req.Condition)
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 

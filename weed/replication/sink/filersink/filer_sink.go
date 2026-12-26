@@ -380,11 +380,15 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 						return nil
 					}
 					glog.V(2).Infof("update metadata of %s", key)
+					// a concurrent write since the lookup fails the update, and the retried event decides again
 					if _, err := client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
 						Directory:          dir,
 						Entry:              updated,
 						IsFromOtherCluster: true,
 						Signatures:         signatures,
+						Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+							{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry},
+						}},
 					}); err != nil {
 						return fmt.Errorf("update metadata of %s: %w", key, err)
 					}

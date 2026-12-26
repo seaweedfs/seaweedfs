@@ -11,6 +11,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -317,6 +318,11 @@ func TestCreateEntryTakesExtendedRetention(t *testing.T) {
 	}
 	if c := updated.GetChunks(); len(c) != 1 || c[0].GetFileIdString() != copiedChunk || c[0].GetSourceFileIdString() != sourceChunk {
 		t.Fatalf("the destination's chunk must stay as it is, got %v", c)
+	}
+	// a write to the destination since the lookup must fail the update
+	clauses := dst.lastCondition.Load().GetClauses()
+	if len(clauses) != 1 || clauses[0].GetKind() != filer_pb.WriteCondition_IF_ENTRY_EQUAL || !proto.Equal(clauses[0].GetExpectedEntry(), existing) {
+		t.Fatalf("the update must expect the entry it was decided on, got %v", clauses)
 	}
 }
 
