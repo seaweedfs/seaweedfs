@@ -348,7 +348,7 @@ func (store *LevelDB3Store) InsertEntry(ctx context.Context, entry *filer.Entry)
 	err = store.Write(ctx, db, [][]byte{key}, [][]byte{value})
 
 	if err != nil {
-		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
+		return fmt.Errorf("persisting %s : %w", entry.FullPath, err)
 	}
 
 	// println("saved", entry.FullPath, "chunks", len(entry.GetChunks()))
@@ -408,7 +408,7 @@ func (store *LevelDB3Store) DeleteEntry(ctx context.Context, fullpath weed_util.
 
 	err = store.Write(ctx, db, [][]byte{key}, [][]byte{nil})
 	if err != nil {
-		return fmt.Errorf("delete %s : %v", fullpath, err)
+		return fmt.Errorf("delete %s : %w", fullpath, err)
 	}
 
 	return nil
@@ -474,13 +474,13 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 		return true
 	})
 	if err != nil {
-		return fmt.Errorf("delete %s : %v", fullpath, err)
+		return fmt.Errorf("delete %s : %w", fullpath, err)
 	}
 
 	err = store.Write(ctx, db, keys, make([][]byte, len(keys)))
 
 	if err != nil {
-		return fmt.Errorf("delete %s : %v", fullpath, err)
+		return fmt.Errorf("delete %s : %w", fullpath, err)
 	}
 
 	return nil
