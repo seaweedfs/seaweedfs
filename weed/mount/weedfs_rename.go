@@ -679,7 +679,8 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	// The filer refuses these. EXDEV has mv copy the file instead, which it
 	// should not do with a whole bucket.
-	if string(oldDir) != wfs.option.FilerBucketsPath && wfs.inDifferentBuckets(oldDir, newDir) {
+	isBucket := string(oldDir) == wfs.option.FilerBucketsPath && oldEntry.IsDirectory && !strings.HasPrefix(oldName, ".")
+	if !isBucket && wfs.inDifferentBuckets(oldDir, newDir) {
 		return fuse.Status(syscall.EXDEV)
 	}
 

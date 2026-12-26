@@ -66,7 +66,7 @@ func TestRenameBetweenBucketsIsCrossDevice(t *testing.T) {
 		}
 		wfs.inodeToPath.MarkChildrenCached(dir)
 	}
-	for _, file := range []util.FullPath{"/buckets/a/f", "/buckets/sticky/f"} {
+	for _, file := range []util.FullPath{"/buckets/a/f", "/buckets/sticky/f", "/buckets/f"} {
 		if err := wfs.metaCache.InsertEntry(context.Background(), &filer.Entry{FullPath: file, Attr: filer.Attr{Mode: 0666, Uid: 1, Inode: 200}}, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -77,6 +77,7 @@ func TestRenameBetweenBucketsIsCrossDevice(t *testing.T) {
 		want fuse.Status
 	}{
 		{"/buckets/a", "f", fuse.Status(syscall.EXDEV)},
+		{"/buckets", "f", fuse.Status(syscall.EXDEV)},
 		{"/buckets/a", "missing", fuse.ENOENT},
 		// refused before mv has copied anything
 		{"/buckets/sticky", "f", fuse.EPERM},
