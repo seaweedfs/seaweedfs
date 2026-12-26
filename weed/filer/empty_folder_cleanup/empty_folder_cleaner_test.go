@@ -14,12 +14,20 @@ import (
 )
 
 type mockFilerOps struct {
+	bucketOwner   func(util.FullPath) pb.ServerAddress
 	countFn       func(path util.FullPath) (int, error)
 	deleteFn      func(path util.FullPath) error
 	attrsFn       func(path util.FullPath) (map[string][]byte, error)
 	isDirKeyObjFn func(path util.FullPath) (bool, error)
 	ensureDirFn   func(path util.FullPath, attrs DirectoryAttributes) error
 	dirAttrsFn    func(path util.FullPath) (DirectoryAttributes, error)
+}
+
+func (m *mockFilerOps) BucketOwner(path util.FullPath) pb.ServerAddress {
+	if m.bucketOwner == nil {
+		return ""
+	}
+	return m.bucketOwner(path)
 }
 
 func (m *mockFilerOps) EnsureDirectoryEntry(_ context.Context, p util.FullPath, attrs DirectoryAttributes) error {
