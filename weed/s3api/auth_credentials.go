@@ -1796,6 +1796,11 @@ func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) htt
 			return
 		}
 
+		// The handler decides the caller's policies again on the tags of the
+		// object it reads if they were decided on tags here.
+		ctx, _ := policy_engine.WithObjectTagUse(r.Context())
+		r = r.WithContext(ctx)
+
 		// authRequestWithAuthType keeps the resolved identity when authN
 		// succeeds but authZ denies, so the denied request still audits its
 		// requester; a failed authN resolves no identity at all.

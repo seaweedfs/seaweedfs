@@ -12,6 +12,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
@@ -133,6 +134,23 @@ func TestIdentityPolicyWithoutExistingObjectTagSkipsEntryLookup(t *testing.T) {
 	_, got := iam.authRequest(identityTagRequest(t, http.MethodGet, "private.txt"), s3_constants.ACTION_READ)
 	assert.Equal(t, s3err.ErrNone, got)
 	assert.Zero(t, lookups)
+}
+
+// The tags can change between the check at the door and the read; the
+// handler decides the caller's policies again on the entry it serves.
+func TestRecheckDecidesIdentityPolicyOnServedObjectTags(t *testing.T) {
+	iam := newIdentityTagIAM(t, identityTagStatements["Deny StringEquals"].statements)
+	s3a := &S3ApiServer{iam: iam}
+
+	req := identityTagRequest(t, http.MethodGet, "public.txt")
+	ctx, _ := policy_engine.WithObjectTagUse(req.Context())
+	req = req.WithContext(ctx)
+	identity, got := iam.authRequest(req, s3_constants.ACTION_READ)
+	require.Equal(t, s3err.ErrNone, got)
+	req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), identity))
+
+	assert.Equal(t, s3err.ErrNone, s3a.recheckPolicyWithObjectEntry(req, identityTagBucket, "public.txt", string(s3_constants.ACTION_READ), statusTags("public"), "test"))
+	assert.Equal(t, s3err.ErrAccessDenied, s3a.recheckPolicyWithObjectEntry(req, identityTagBucket, "public.txt", string(s3_constants.ACTION_READ), statusTags("private"), "test"))
 }
 
 // Policies evaluated through the IAM integration decide on the tags too.
