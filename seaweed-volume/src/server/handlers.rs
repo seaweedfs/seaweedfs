@@ -1366,15 +1366,18 @@ async fn do_replicated_request(
 }
 
 /// A peer's refusal as Go's uploader reports it: with the error of its JSON
-/// answer, read up to a bound. Callers read the cause there, such as a file id
-/// that another needle has.
+/// answer, read within a size and time bound so a stalled peer cannot hold the
+/// forward. Callers read the cause there, such as a file id that another
+/// needle has.
 pub(crate) async fn peer_refusal(url: &str, mut resp: reqwest::Response) -> String {
     const MAX_REFUSAL_BYTES: usize = 64 * 1024;
+    const REFUSAL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
     let status = resp.status();
+    let deadline = tokio::time::Instant::now() + REFUSAL_READ_TIMEOUT;
     let mut body = Vec::new();
     while body.len() < MAX_REFUSAL_BYTES {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
+        match tokio::time::timeout_at(deadline, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
                 let room = MAX_REFUSAL_BYTES - body.len();
                 body.extend_from_slice(&chunk[..chunk.len().min(room)]);
             }
@@ -7271,6 +7274,35 @@ pub(crate) mod tests {
             let err = peer_refusal(&url, resp).await;
             assert_eq!(err.ends_with(&said), reported, "{len}: {}", err.len());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_peer_refusal_does_not_wait_for_a_stalled_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/1,01ab", listener.local_addr().unwrap());
+        let _held = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf).await.unwrap();
+            conn.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let resp = reqwest::get(&url).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            peer_refusal(&url, resp),
+        )
+        .await
+        .expect("the refusal is reported without its body");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(
+            err.ends_with("returned status 500 Internal Server Error"),
+            "{err}"
+        );
     }
 
     /// A replica that refuses the write says why, as a Go one does through its
