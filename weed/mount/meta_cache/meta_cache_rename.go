@@ -138,7 +138,7 @@ type renameHalves struct {
 	*simplelru.LRU[uint64, putAt]
 }
 
-// putAt is where an event put a file, at the event's log position.
+// putAt is where an event put a file, at the event's commit stamp.
 type putAt struct {
 	path util.FullPath
 	tsNs int64
@@ -162,14 +162,16 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 		return ""
 	}
 	from := util.NewFullPath(resp.GetDirectory(), old.GetName())
+	// the subscription delivers a late event at a position past its commit
+	tsNs := cmp.Or(resp.MutationTsNs, resp.TsNs)
 	if event.NewEntry != nil {
 		to := util.NewFullPath(cmp.Or(event.NewParentPath, resp.GetDirectory()), entry.Name)
 		// Between the two events, a writer that has not heard yet stores the file
 		// at the old name, this mount too. That does not put it back there.
 		if old != nil && from != to || !own && old.GetAttributes().GetInode() != inode {
 			// a create the subscription brings late does not undo a later rename
-			if last, found := r.Peek(inode); !found || resp.TsNs == 0 || last.tsNs <= resp.TsNs {
-				r.Add(inode, putAt{to, resp.TsNs})
+			if last, found := r.Peek(inode); !found || tsNs == 0 || last.tsNs <= tsNs {
+				r.Add(inode, putAt{to, tsNs})
 			}
 		}
 		if old != nil && from != to && entry.IsDirectory {
