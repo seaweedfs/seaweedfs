@@ -58,9 +58,13 @@ func (store *LevelDB3Store) setLog(bucket string, db *leveldb_handle.DB) {
 func (store *LevelDB3Store) BucketLog(bucket string) (*leveldb_handle.DB, error) {
 	store.dbsLock.RLock()
 	_, isLogged := store.bucketLogs[bucket]
+	db, found := store.dbs[bucket]
 	store.dbsLock.RUnlock()
 	if !isLogged || !isBucketFolder(bucket) {
 		return nil, fmt.Errorf("bucket %s has no log here", bucket)
+	}
+	if found {
+		return db, nil
 	}
 	return store.createDB(bucket)
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -150,5 +151,26 @@ func TestCopyTakesOldLinkRecords(t *testing.T) {
 		value, err := store.KvGet(ctx, id)
 		require.NoError(t, err)
 		require.NotEmpty(t, value)
+	}
+}
+
+func TestBucketLogOfAnOpenBucketTakesNoStoreLock(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	store.SetBucketLogs(map[string]uint64{"x": 1}, ignoreRecord)
+	_, err := store.BucketLog("x")
+	require.NoError(t, err)
+
+	store.dbsLock.RLock()
+	defer store.dbsLock.RUnlock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := store.BucketLog("x")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("BucketLog waited for the store's write lock")
 	}
 }
