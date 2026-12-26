@@ -120,6 +120,47 @@ func TestLateRenameEventNamesTheOpenHardLink(t *testing.T) {
 	}
 }
 
+// A filer before 4.18 tells of a rename in two events, a create at the new name
+// and then a delete of the old one. An open file goes along: what is written to
+// it from then on is stored at the new name. A flush between the two still
+// stores it at the old one.
+func TestOpenFileFollowsARenameToldInTwoEvents(t *testing.T) {
+	const dir = util.FullPath("/checkpoints/run")
+	for _, between := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flush between=%v", between), func(t *testing.T) {
+			wfs, fake, _, _, fh := newRenameCommitWFS(t)
+			left := fake.stored(dir.Child("model.bin"))
+			moved := proto.Clone(left).(*filer_pb.Entry)
+			moved.Name = "model.old"
+			now := time.Now().UnixNano()
+			tell := func(tsNs int64, event *filer_pb.EventNotification) {
+				applyPeerEvent(t, wfs, &filer_pb.SubscribeMetadataResponse{Directory: string(dir), TsNs: tsNs, EventNotification: event})
+				wfs.metaCache.WaitForEntryInvalidations()
+			}
+			tell(now, &filer_pb.EventNotification{NewEntry: moved, NewParentPath: string(dir)})
+			if between {
+				if code := rewriteAndFlush(t, wfs, fh, 8); code != fuse.OK {
+					t.Fatalf("flush between the events: %v", code)
+				}
+				left = fake.stored(dir.Child("model.bin"))
+			}
+			fake.mu.Lock()
+			fake.entries[dir.Child(moved.Name)] = moved
+			delete(fake.entries, dir.Child(left.Name))
+			fake.mu.Unlock()
+			tell(now+1, &filer_pb.EventNotification{OldEntry: left})
+
+			if code := rewriteAndFlush(t, wfs, fh, 9); code != fuse.OK {
+				t.Fatalf("flush after the rename: %v", code)
+			}
+			wantChunks(t, "the new name", fake.stored(dir.Child("model.old")), 9)
+			if fake.stored(dir.Child("model.bin")) != nil {
+				t.Error("the flush made the old name again")
+			}
+		})
+	}
+}
+
 // Another mount rewrites the open file through a name this one never saw and
 // renames that name. The handle takes the new content, which shares no chunk
 // with its own, and the file keeps the new name: by the event's position when

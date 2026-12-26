@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/hashicorp/golang-lru/v2/simplelru"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -123,6 +125,152 @@ func dirsAbove(name util.FullPath) iter.Seq[util.FullPath] {
 			if !yield(name[:i]) {
 				return
 			}
+		}
+	}
+}
+
+// renameHalves joins the two events in which a filer before 4.18 tells of a
+// rename, a create at the new name and then a delete of the old one. Alone, the
+// delete reads as an unlink: what a program goes on writing to the file it has
+// open would be dropped. It has, by inode number, where the events put a file or
+// a directory, the last recentEventDedupWindow of them. For the apply loop only.
+type renameHalves struct {
+	*simplelru.LRU[uint64, putAt]
+	// names has, by name, the file the events put there last.
+	names *simplelru.LRU[util.FullPath, heldBy]
+	// movedDirs has the stamp of the rename that moved each directory away.
+	movedDirs *simplelru.LRU[util.FullPath, int64]
+}
+
+// putAt is where an event put a file, at the event's commit stamp.
+type putAt struct {
+	path util.FullPath
+	tsNs int64
+}
+
+// heldBy is the number of the file an event put at a name, zero if the events
+// cannot tell, at the event's commit stamp.
+type heldBy struct {
+	inode uint64
+	tsNs  int64
+}
+
+func newRenameHalves() renameHalves {
+	put, _ := simplelru.NewLRU[uint64, putAt](recentEventDedupWindow, nil)
+	names, _ := simplelru.NewLRU[util.FullPath, heldBy](recentEventDedupWindow, nil)
+	dirs, _ := simplelru.NewLRU[util.FullPath, int64](recentEventDedupWindow, nil)
+	return renameHalves{put, names, dirs}
+}
+
+// notePut notes which file an event put at name, by number: none for one told
+// by a link id, nor once an older event of another client puts another file
+// there than the one noted, as filers stamp by their own clocks. What this
+// mount did comes after what it has heard of.
+func (r renameHalves) notePut(name util.FullPath, entry *filer_pb.Entry, tsNs int64, own bool) {
+	inode := entry.GetAttributes().GetInode()
+	if len(entry.HardLinkId) > 0 {
+		inode = 0
+	}
+	last, found := r.names.Peek(name)
+	if found && !own && tsNs != 0 && last.tsNs > tsNs {
+		if last.inode != inode {
+			r.names.Add(name, heldBy{0, last.tsNs})
+		}
+		return
+	}
+	r.names.Add(name, heldBy{inode, max(tsNs, last.tsNs)})
+}
+
+// holds reports whether the file was the last the events put at name.
+func (r renameHalves) holds(name util.FullPath, inode uint64) bool {
+	last, found := r.names.Peek(name)
+	return found && last.inode == inode
+}
+
+// movedTo takes the next event, own if this mount made the change, and returns
+// where the entry it deletes has been moved, or nothing if it is any other event.
+// An unlink has the filer delete the chunks, a rename does not. The names of a
+// hard-linked file go by its link id.
+func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool) util.FullPath {
+	event := resp.GetEventNotification()
+	old := event.GetOldEntry()
+	entry := cmp.Or(event.GetNewEntry(), old)
+	inode := entry.GetAttributes().GetInode()
+	// the subscription delivers a late event at a position past its commit
+	tsNs := cmp.Or(resp.MutationTsNs, resp.TsNs)
+	from := util.NewFullPath(resp.GetDirectory(), old.GetName())
+	to := util.NewFullPath(cmp.Or(event.NewParentPath, resp.GetDirectory()), entry.GetName())
+	// what this mount stores in place puts no file at the name, and its answer
+	// may come after events of others; a link it makes there still tells none
+	if event.NewEntry != nil && !(own && old != nil && from == to && len(entry.HardLinkId) == 0) {
+		r.notePut(to, entry, tsNs, own)
+	}
+	if inode == 0 || len(entry.HardLinkId) > 0 {
+		return ""
+	}
+	if event.NewEntry != nil {
+		if displaced := old.GetAttributes().GetInode(); displaced != inode {
+			if last, found := r.Peek(displaced); found && last.path == from {
+				r.Remove(displaced) // another file has taken its name
+			}
+		}
+		// Between the two events, a writer that has not heard yet stores the file
+		// at the old name, this mount too. That does not put it back there.
+		if old != nil && from != to || !own && old.GetAttributes().GetInode() != inode {
+			// A create the subscription brings late does not undo a later rename.
+			// Filers stamp by their own clocks: a rename from where the file was
+			// put comes after, whatever its stamp.
+			last, found := r.Peek(inode)
+			later := !found || last.tsNs <= tsNs || old != nil && last.path == from
+			if tsNs == 0 || later && !r.movedAfter(to, tsNs) {
+				r.Add(inode, putAt{to, tsNs})
+			} else if last.path == from {
+				r.Remove(inode) // it has left there, for a directory that is gone since
+			}
+		}
+		if old != nil && from != to && entry.IsDirectory {
+			r.movedAway(from, tsNs)
+		}
+		return ""
+	}
+	switch last, _ := r.Peek(inode); {
+	case last.path == from:
+		r.Remove(inode)
+	case !own && !event.DeleteChunks && r.holds(last.path, inode):
+		if entry.IsDirectory {
+			r.movedAway(from, tsNs)
+		}
+		return last.path // unless another file has had the name since
+	}
+	return ""
+}
+
+// movedAway notes that a rename at tsNs has moved the directory dir away, with
+// all that is below it.
+func (r renameHalves) movedAway(dir util.FullPath, tsNs int64) {
+	r.forgetBelow(dir, tsNs)
+	if movedTsNs, _ := r.movedDirs.Peek(dir); tsNs > movedTsNs {
+		r.movedDirs.Add(dir, tsNs)
+	}
+}
+
+// movedAfter reports whether a directory above name was renamed away after
+// tsNs: what an event of then put there has gone along.
+func (r renameHalves) movedAfter(name util.FullPath, tsNs int64) bool {
+	for dir := range dirsAbove(name) {
+		if movedTsNs, found := r.movedDirs.Peek(dir); found && movedTsNs > tsNs {
+			return true
+		}
+	}
+	return false
+}
+
+// forgetBelow drops where events up to tsNs put what is below dir, as a rename
+// told in one event has moved it all.
+func (r renameHalves) forgetBelow(dir util.FullPath, tsNs int64) {
+	for _, inode := range r.Keys() {
+		if last, _ := r.Peek(inode); last.tsNs <= tsNs && last.path.IsUnder(dir) {
+			r.Remove(inode)
 		}
 	}
 }
