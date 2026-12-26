@@ -451,10 +451,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 	}
 	iam.objectEntryForPolicy = func(r *http.Request, bucket, object string) (map[string][]byte, bool) {
 		entry, err := s3ApiServer.resolveObjectEntry(bucket, object, r.URL.Query().Get("versionId"))
-		if err != nil || entry == nil {
-			return nil, false
+		if err != nil {
+			return nil, errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
 		}
-		return entry.Extended, true
+		return entry.GetExtended(), true
 	}
 	// Through the bucket config cache (positive and negative entries), which
 	// the IAM path above has often just filled: a denied request costs no
@@ -789,7 +789,15 @@ func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, ob
 	}
 	principal := buildPrincipalARN(identity, r)
 	errCode, bucketPolicyAllows := s3a.checkPolicyWithEntry(r, bucket, object, action, principal, objectEntry)
-	if errCode != s3err.ErrNone || identity == nil || s3a.iam == nil || !policy_engine.ObjectTagUseNoted(r.Context()) {
+	if errCode != s3err.ErrNone || identity == nil || s3a.iam == nil {
+		return errCode
+	}
+	// An Allow on the tags may have let the request in, and the object changed
+	// since: what is left is what the identity itself may do.
+	tagAllowAdmitted := !bucketPolicyAllows && s3a.policyEngine != nil &&
+		s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectAllow) &&
+		policy_engine.IsExistingObjectTagAction(ResolveS3Action(r, action, bucket, object))
+	if !tagAllowAdmitted && !policy_engine.ObjectTagUseNoted(r.Context()) {
 		return errCode
 	}
 	// The caller's own policies were decided on the object's tags at the
@@ -799,7 +807,27 @@ func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, ob
 		return errCode
 	}
 	policyReq = policyReq.WithContext(policy_engine.WithExistingObjectTags(policyReq.Context(), objectEntry))
+	if tagAllowAdmitted {
+		return s3a.iam.VerifyActionPermission(policyReq, identity, routeAction(action), bucket, object)
+	}
 	return s3a.iam.decideIdentity(policyReq, identity, Action(action), bucket, object, bucketPolicyAllows)
+}
+
+// routeAction returns the action that let a request in at its route, which is
+// all a legacy identity has, for the S3 action a metadata handler rechecks.
+func routeAction(action string) Action {
+	switch {
+	case !strings.HasPrefix(action, "s3:"):
+		return Action(action)
+	case strings.HasSuffix(action, "Acl") && strings.HasPrefix(action, "s3:Put"):
+		return ACTION_WRITE_ACP
+	case strings.HasSuffix(action, "Acl"):
+		return ACTION_READ_ACP
+	case strings.HasPrefix(action, "s3:Get"):
+		return ACTION_READ
+	default:
+		return ACTION_TAGGING
+	}
 }
 
 // checkVersionReadGrant enforces the version read grant AWS requires alongside

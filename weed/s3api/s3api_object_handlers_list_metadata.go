@@ -1,12 +1,14 @@
 package s3api
 
 import (
+	"context"
 	"encoding/xml"
 	"io"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -114,17 +116,19 @@ func isXMLNameTail(s string) bool {
 
 // listMetadataFor returns how a metadata=true listing fills a key's
 // UserMetadata: only when the caller may read that key, as MinIO checks
-// GetObject per key, so a List grant shows no more than before. As for GET, the
-// bucket policy is decided again on the listed entry's tags. An anonymous
-// caller gets none.
+// GetObject per key, so a List grant shows no more than before. The bucket
+// policy is decided on the listed entry's tags, not on a lookup that may find
+// another version of the key. An anonymous caller gets none.
 func (s3a *S3ApiServer) listMetadataFor(r *http.Request, bucket string) func(key string, entry *filer_pb.Entry) *ListUserMetadata {
 	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
 	return func(key string, entry *filer_pb.Entry) *ListUserMetadata {
+		listed := r.WithContext(context.WithValue(r.Context(), servedObjectEntriesKey{}, &sync.Map{}))
+		keyReq := objectKeyPolicyRequest(listed, http.MethodGet, bucket, key, "")
+		recordServedObjectEntry(keyReq, bucket, key, entry.GetExtended())
 		if s3a.iam != nil && s3a.iam.isEnabled() &&
-			s3a.iam.authorizeObjectKeyAction(r, identity, http.MethodGet, s3_constants.ACTION_READ, bucket, key, "") != s3err.ErrNone {
+			s3a.iam.authorizeObjectKeyAction(listed, identity, http.MethodGet, s3_constants.ACTION_READ, bucket, key, "") != s3err.ErrNone {
 			return nil
 		}
-		keyReq := objectKeyPolicyRequest(r, http.MethodGet, bucket, key, "")
 		if code, _ := s3a.checkPolicyWithEntry(keyReq, bucket, key, string(s3_constants.ACTION_READ), "", readObjectEntry(entry.GetExtended())); code != s3err.ErrNone {
 			return nil
 		}
