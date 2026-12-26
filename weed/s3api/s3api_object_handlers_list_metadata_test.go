@@ -276,6 +276,41 @@ func TestListObjectsV2MetadataHonorsExistingObjectTagDeny(t *testing.T) {
 	}
 }
 
+// An Allow on the tags is decided on the listed entry, even when a lookup of
+// the key would find another version of it.
+func TestListObjectsV2MetadataDecidesTagAllowOnTheListedEntry(t *testing.T) {
+	tag := func(class string) map[string][]byte {
+		return map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "class": []byte(class)}
+	}
+	tree := metadataTestTree()
+	tree["/buckets/test/a"][0].Extended[s3_constants.AmzObjectTaggingPrefix+"class"] = []byte("secret")
+	tree["/buckets/test/a"][1].Extended = tag("public")
+	s3a := metadataTestServer(t, tree)
+	lister := &Identity{Name: "lister", Account: &AccountAdmin, Actions: []Action{"List:test"}}
+	s3a.iam = &IdentityAccessManagement{identities: []*Identity{lister}}
+	s3a.iam.isAuthEnabled = true
+	s3a.policyEngine = NewBucketPolicyEngine()
+	s3a.iam.policyEngine = s3a.policyEngine
+	lookups := 0
+	s3a.iam.objectEntryForPolicy = func(*http.Request, string, string) (map[string][]byte, bool) {
+		lookups++
+		return tag("public"), true
+	}
+	require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("test", `{"Version": "2012-10-17", "Statement": [
+		{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::test/*",
+		 "Condition": {"StringEquals": {"s3:ExistingObjectTag/class": "public"}}}]}`))
+	for _, fromStore := range []bool{true, false} {
+		body, page := listV2(t, s3a, lister, fromStore, url.Values{"metadata": {"true"}})
+		got := map[string]bool{}
+		for _, c := range page.Contents {
+			got[c.Key] = c.UserMetadata != nil
+		}
+		assert.Equal(t, map[string]bool{"a/doc.txt": false, "a/models": true, "b/conf.json": false, "b/link": false}, got, "fromStore=%v", fromStore)
+		assert.NotContains(t, body, "alice", "fromStore=%v", fromStore)
+	}
+	assert.Zero(t, lookups)
+}
+
 // On a versioned bucket the pointer cached on a .versions folder keeps no
 // type, user metadata or tags, so a metadata=true listing reads the current
 // version's file, as GET and HEAD do: the version's own fields list, and the
