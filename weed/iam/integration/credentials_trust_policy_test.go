@@ -159,3 +159,19 @@ func TestWebIdentityTrustPolicySeesTheSessionName(t *testing.T) {
 		}
 	}
 }
+
+// Both trust checks of a web identity request see the duration it asked for.
+func TestWebIdentityTrustPolicySeesTheRequestedDuration(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	roleArn := createConditionalRole(t, iamManager, "RequestedLongWebSession", "test-oidc", "sts:AssumeRoleWithWebIdentity",
+		map[string]map[string]interface{}{"NumericEquals": {"sts:DurationSeconds": 7200}})
+	duration := int64(7200)
+	response, err := iamManager.AssumeRoleWithWebIdentity(context.Background(), &sts.AssumeRoleWithWebIdentityRequest{
+		RoleArn:          roleArn,
+		WebIdentityToken: createTestJWT(t, "https://test-issuer.com", "test-user-123", "test-signing-key"),
+		RoleSessionName:  "app-1",
+		DurationSeconds:  &duration,
+	})
+	require.NoError(t, err)
+	assert.NotNil(t, response)
+}

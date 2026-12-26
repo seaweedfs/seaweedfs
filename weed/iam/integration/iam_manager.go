@@ -1447,7 +1447,7 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 	}
 
 	// Validate trust policy before allowing STS to assume the role
-	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, nil)
+	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
 	if err := m.validateTrustPolicyForWebIdentity(ctx, roleDef, request.WebIdentityToken, request.DurationSeconds); err != nil {
 		return nil, fmt.Errorf("trust policy validation failed: %w", err)
 	}
@@ -2030,8 +2030,7 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 		}
 	}
 
-	// Add DurationSeconds to context if provided
-	if durationSeconds != nil {
+	if _, requested := requestContext["sts:DurationSeconds"]; !requested && durationSeconds != nil {
 		requestContext["sts:DurationSeconds"] = *durationSeconds
 	}
 
