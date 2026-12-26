@@ -161,9 +161,16 @@ func TestLinkRecordsLiveInTheBucket(t *testing.T) {
 	f = newLinkingFiler(t, store)
 	_, err = f.Store.KvGet(ctx, id)
 	require.NoError(t, err, "found though its bucket was not opened yet")
-	require.NoError(t, f.Store.KvPut(ctx, id, record), "a write by the id alone")
+	require.NoError(t, f.Store.KvPut(ctx, id, []byte("other")), "a write by the id alone")
+	written, err := store.dbs["x"].Get(id, nil)
+	require.NoError(t, err)
+	require.Equal(t, "other", string(written))
+	written, err = f.Store.KvGet(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "other", string(written))
 	_, err = store.dbs[DEFAULT].Get(id, nil)
 	require.Error(t, err)
+	require.NoError(t, f.Store.KvPut(ctx, id, record))
 
 	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/a"))
 	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/b"))
@@ -173,6 +180,15 @@ func TestLinkRecordsLiveInTheBucket(t *testing.T) {
 	require.Error(t, err)
 	_, err = f.Store.KvGet(ctx, id)
 	require.ErrorIs(t, err, filer.ErrKvNotFound)
+}
+
+func TestLinkIdThatLooksLikeACounterKey(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	f := newLinkingFiler(t, store)
+	id := []byte("names.0123456789\x01")
+	require.NoError(t, f.Store.InsertEntry(context.Background(), linkedName("/buckets/x/a", id, 1)))
+	_, err := f.Store.KvGet(context.Background(), id)
+	require.NoError(t, err)
 }
 
 func TestLinksAddedAndDroppedAtOnce(t *testing.T) {

@@ -231,6 +231,9 @@ func linkNamesKey(hardLinkId HardLinkId) []byte {
 // LinkRecordKey returns the key of the shared record that the record at key
 // belongs to or is.
 func LinkRecordKey(key []byte) []byte {
+	if IsHardLinkId(key) {
+		return key
+	}
 	return bytes.TrimPrefix(key, []byte("names."))
 }
 
