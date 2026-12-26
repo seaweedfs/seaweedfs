@@ -348,14 +348,14 @@ func TestCopyObjectKeepAliveVersionedDestinationKeepsVersionHeader(t *testing.T)
 // written, so a slow part copy into it keeps the single answer carrying them.
 func TestCopyObjectPartKeepAliveSSECUploadKeepsHeaders(t *testing.T) {
 	s3a, filer, _ := keepAliveCopyServer(t, 20*time.Millisecond, "", slowCopy)
-	// The checksum sends it down the re-streaming path, which answers SSE headers.
+	ssec := customerKeyHeaders(0x40)
 	req := partCopyRequest(s3a, filer, map[string][]byte{
-		s3_constants.ExtChecksumAlgorithm:                     []byte("X-Amz-Checksum-Crc32"),
 		s3_constants.AmzServerSideEncryptionCustomerAlgorithm: []byte("AES256"),
-		s3_constants.AmzServerSideEncryptionCustomerKeyMD5:    []byte("bWQ1"),
+		s3_constants.AmzServerSideEncryptionCustomerKeyMD5:    []byte(ssec[s3_constants.AmzServerSideEncryptionCustomerKeyMD5]),
 	})
-	req.Header.Set(s3_constants.AmzServerSideEncryptionCustomerAlgorithm, "AES256")
-	req.Header.Set(s3_constants.AmzServerSideEncryptionCustomerKeyMD5, "bWQ1")
+	for name, value := range ssec {
+		req.Header.Set(name, value)
+	}
 	copyPartReencrypt = func(*S3ApiServer, *http.Request, *filer_pb.Entry, int64, int64, string, string, string, int, *filer_pb.Entry) (string, SSEResponseMetadata, s3err.ErrorCode) {
 		time.Sleep(150 * time.Millisecond)
 		return "0123456789abcdef0123456789abcdef", SSEResponseMetadata{SSEType: s3_constants.SSETypeC}, s3err.ErrNone
