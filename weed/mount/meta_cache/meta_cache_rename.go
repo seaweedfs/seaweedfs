@@ -198,14 +198,16 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 	inode := entry.GetAttributes().GetInode()
 	// the subscription delivers a late event at a position past its commit
 	tsNs := cmp.Or(resp.MutationTsNs, resp.TsNs)
+	from := util.NewFullPath(resp.GetDirectory(), old.GetName())
 	to := util.NewFullPath(cmp.Or(event.NewParentPath, resp.GetDirectory()), entry.GetName())
-	if event.NewEntry != nil {
+	// what this mount stores in place puts no file at the name, and its answer
+	// may come after events of others
+	if event.NewEntry != nil && !(own && old != nil && from == to) {
 		r.notePut(to, entry, tsNs, own)
 	}
 	if inode == 0 || len(entry.HardLinkId) > 0 {
 		return ""
 	}
-	from := util.NewFullPath(resp.GetDirectory(), old.GetName())
 	if event.NewEntry != nil {
 		if displaced := old.GetAttributes().GetInode(); displaced != inode {
 			if last, found := r.Peek(displaced); found && last.path == from {
