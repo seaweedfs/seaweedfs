@@ -350,25 +350,32 @@ func TestCutIndexToDatTriesOnce(t *testing.T) {
 	c.expect(1, "some data")
 }
 
-// quarantineOnClose is a .dat for which a heartbeat finds I/O errors during the cut.
-type quarantineOnClose struct {
+// faultyClose is a .dat whose disk fails during the cut.
+type faultyClose struct {
 	backend.BackendStorageFile
-	v *Volume
+	fail func() error
 }
 
-func (f quarantineOnClose) Close() error {
-	f.v.markIoQuarantined()
-	return f.BackendStorageFile.Close()
+func (f faultyClose) Close() error {
+	return errors.Join(f.fail(), f.BackendStorageFile.Close())
 }
 
-func TestCutIndexToDatKeepsAQuarantine(t *testing.T) {
-	c := newCatchUpTest(t, NeedleMapInMemory, "")
-	c.write(1, "some data", c.ours)
-	c.write(2, "some data", c.ours)
-	c.tear(tornRecord)
-	c.ours.DataBackend = quarantineOnClose{c.ours.DataBackend, c.ours}
-	c.expectCut(1, true)
-	c.expect(1, "some data")
+func TestCutIndexToDatOnAFaultyDisk(t *testing.T) {
+	for name, fail := range map[string]func(v *Volume) error{
+		"found by a heartbeat": func(v *Volume) error { v.markIoQuarantined(); return nil },
+		"found by the close":   func(*Volume) error { return errFaultyDisk },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCatchUpTest(t, NeedleMapInMemory, "")
+			c.write(1, "some data", c.ours)
+			c.write(2, "some data", c.ours)
+			c.tear(tornRecord)
+			c.ours.DataBackend = faultyClose{c.ours.DataBackend, func() error { return fail(c.ours) }}
+			c.expectCut(1, true)
+			c.expectCut(0, true)
+			c.expect(1, "some data")
+		})
+	}
 }
 
 // Nothing is cut while a database is there that has the rows, too. And a mark
@@ -395,6 +402,24 @@ func TestCutIndexToDatAfterItsDatabase(t *testing.T) {
 		t.Errorf("the .idx has %d bytes", stat.Size())
 	}
 	os.Chmod(dir, 0755)
+	c.expectCut(1, false)
+}
+
+// Nor before it is on disk that there is none.
+func TestCutIndexToDatSyncsTheRemoval(t *testing.T) {
+	if os.Getuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("root, and anyone on Windows, opens any directory")
+	}
+	c := newCatchUpTest(t, NeedleMapInMemory, "")
+	c.write(1, "some data", c.ours)
+	c.write(2, "some data", c.ours)
+	c.tear(tornRecord)
+	os.Chmod(c.ours.dir, 0333) // files can be removed, but it cannot be opened for a sync
+	_, err := c.ours.CutIndexToDat()
+	os.Chmod(c.ours.dir, 0755)
+	if err == nil {
+		t.Error("no error")
+	}
 	c.expectCut(1, false)
 }
 

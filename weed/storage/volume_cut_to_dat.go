@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
@@ -13,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // maxZeroTail is how many zeros at the end of a .dat are put down to a power
@@ -145,7 +147,9 @@ func (v *Volume) CutIndexToDat() (cut int64, err error) {
 	}
 	// A database built from the .idx may still have the rows, and a load would go
 	// on from there. So it goes first.
-	if err = errors.Join(os.RemoveAll(v.FileName(".ldb")), os.RemoveAll(v.FileName(".rdb"))); err != nil {
+	err = errors.Join(os.RemoveAll(v.FileName(".ldb")), os.RemoveAll(v.FileName(".rdb")),
+		util.FsyncDir(filepath.Dir(v.FileName(".idx"))))
+	if err != nil {
 		return 0, err
 	}
 	cut = (stat.Size() - idxSize) / NeedleMapEntrySize
@@ -166,8 +170,9 @@ func (v *Volume) CutIndexToDat() (cut int64, err error) {
 
 	v.nm.Close()
 	v.nm = nil
-	if closeErr := v.DataBackend.Close(); closeErr != nil {
-		glog.Warningf("volume %d: close %s: %v", v.Id, v.FileName(".dat"), closeErr)
+	closeErr := v.DataBackend.Close() // it syncs, too
+	if closeErr != nil {
+		glog.Errorf("volume %d stays read-only: close %s: %v", v.Id, v.FileName(".dat"), closeErr)
 	}
 	v.DataBackend = nil
 	stats.VolumeServerVolumeGauge.WithLabelValues(v.Collection, "volume").Dec()
@@ -179,7 +184,7 @@ func (v *Volume) CutIndexToDat() (cut int64, err error) {
 		v.noWriteLock.Unlock()
 		return v.load(true, false, v.needleMapKind, 0, v.Version())
 	}
-	if err = reload(false); err != nil {
+	if err = reload(closeErr != nil); err != nil {
 		// It could be read before, so it goes back to that rather than away.
 		glog.Errorf("volume %d: load with the .idx cut: %v; loading it read-only again", v.Id, err)
 		if readOnlyErr := reload(true); readOnlyErr != nil {
