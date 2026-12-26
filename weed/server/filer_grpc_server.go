@@ -2180,7 +2180,7 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	// The ring may have moved the entry while this filer waited for the locks:
 	// its new owner may have extended it since on a store of its own, and takes
 	// the conditional updates of it from now on.
-	if fs.appendsAtOwner(key) {
+	if fs.appendsAtOwner(fullpath) {
 		return nil, notWriteOwnerError(key, fs.writeOwner(key))
 	}
 

@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -444,6 +445,36 @@ func TestAppendToEntryRefusedAtOnceByAnOwnerOnASharedStore(t *testing.T) {
 		Chunks: []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}}, MustExist: true, ExpectedInode: 8})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
 	require.Less(t, time.Since(start), 5*time.Second, "the refused append was sent again")
+}
+
+// Peers compare the default store's signature only, so an entry that a
+// path-specific store keeps is appended to on the filer that receives it.
+func TestAppendToEntryInAPathSpecificStoreStaysHere(t *testing.T) {
+	c := newFollowedFilers(t)
+	both := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, both)
+	setRing(c.fsB, 0, both)
+	pathStore := newRenameTestStore()
+	c.fsA.filer.Store.(*filer.FilerStoreWrapper).AddPathSpecificStore("/elsewhere/", "elsewhere", pathStore)
+	var p util.FullPath
+	for i := 0; p == "" && i < 4000; i++ {
+		candidate := util.FullPath(fmt.Sprintf("/elsewhere/f-%d", i))
+		key := entryRouteKey(candidate)
+		if c.fsA.filer.Dlm.LockRing.WriteOwner(key) == c.addrB && c.fsB.filer.Dlm.LockRing.WriteOwner(key) == c.addrB {
+			p = candidate
+		}
+	}
+	require.NotEmpty(t, p)
+	dir, name := p.DirAndName()
+	ctx := context.Background()
+	_, err := c.fsA.AppendToEntry(ctx, &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name,
+		Chunks: []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 5}}})
+	require.NoError(t, err)
+	got, err := c.fsA.filer.FindEntry(ctx, p)
+	require.NoError(t, err)
+	require.Len(t, got.GetChunks(), 1)
+	_, err = c.store.FindEntry(ctx, p)
+	require.ErrorIs(t, err, filer_pb.ErrNotFound, "the append was made on the owner's default store")
 }
 
 // While the filer an append went to refuses it as not its own, the ring can

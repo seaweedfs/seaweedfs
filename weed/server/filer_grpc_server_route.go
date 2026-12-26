@@ -52,28 +52,29 @@ func (fs *FilerServer) ownerKeepsOwnStore(key string) bool {
 }
 
 // takesAppends reports whether owner, another filer that is the write owner of
-// an entry, makes the appends to it, and whether it runs on this filer's store.
-// One that keeps its own store does: it has every append before this one. One
-// on this store does as well: conditional updates of the entry go there, and an
-// append stored from here at the same moment would undo one of them, or be
-// undone by it. But one that has left cannot, and one of a version that places
-// a resent append twice is not asked to.
-func (fs *FilerServer) takesAppends(owner pb.ServerAddress) (takes, sharesStore bool) {
+// the entry at fullpath, makes the appends to it, and whether it runs on this
+// filer's store. One that keeps its own store does: it has every append before
+// this one. One on this store does as well: conditional updates of the entry go
+// there, and an append stored from here at the same moment would undo one of
+// them, or be undone by it. But one that has left cannot, one of a version that
+// places a resent append twice is not asked to, and neither is one for an entry
+// that a path-specific store keeps: peers compare the default store only.
+func (fs *FilerServer) takesAppends(owner pb.ServerAddress, fullpath util.FullPath) (takes, sharesStore bool) {
 	ma := fs.filer.MetaAggregator
 	if ma == nil || !ma.RanOnThisStore(owner) {
 		return true, false
 	}
-	return ma.PeerHasCapability(owner, filer_pb.CapabilityAppendResend), true
+	return fs.filer.DefaultStoreHolds(fullpath) && ma.PeerHasCapability(owner, filer_pb.CapabilityAppendResend), true
 }
 
-// appendsAtOwner reports whether key's write owner is another filer that makes
-// the appends to its entry.
-func (fs *FilerServer) appendsAtOwner(key string) bool {
-	owner := fs.writeOwner(key)
+// appendsAtOwner reports whether the write owner of the entry at fullpath is
+// another filer that makes the appends to it.
+func (fs *FilerServer) appendsAtOwner(fullpath util.FullPath) bool {
+	owner := fs.writeOwner(entryRouteKey(fullpath))
 	if owner == "" {
 		return false
 	}
-	takes, _ := fs.takesAppends(owner)
+	takes, _ := fs.takesAppends(owner, fullpath)
 	return takes
 }
 
@@ -116,7 +117,7 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 	key := entryRouteKey(fullpath)
 	handled, err := fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
 		// Asked for each attempt: the ring may have changed since the last one.
-		takes, sharesStore := fs.takesAppends(owner)
+		takes, sharesStore := fs.takesAppends(owner, fullpath)
 		if !takes {
 			return errAppendHere
 		}
@@ -137,7 +138,7 @@ func (fs *FilerServer) forwardAppendToEntry(ctx context.Context, req *filer_pb.A
 			return nil
 		})
 	})
-	if errors.Is(err, errAppendHere) || filer_pb.IsNotWriteOwner(err) && ctx.Err() == nil && !fs.appendsAtOwner(key) {
+	if errors.Is(err, errAppendHere) || filer_pb.IsNotWriteOwner(err) && ctx.Err() == nil && !fs.appendsAtOwner(fullpath) {
 		return nil, false, nil
 	}
 	if err != nil {
