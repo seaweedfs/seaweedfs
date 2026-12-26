@@ -1457,8 +1457,12 @@ Use this only when the holder's host or its disk is lost, or its local copy has 
 local copy are intact, start the volume by name there instead:** it restarts on its own copy and nothing is given up.
 
 1. **Fence the old holder first.** Either its machine is powered off or its process is stopped (`off`), or its links
-   to the guests and to the store are cut and held until it exits (`links`). The product cannot check this. If the
-   statement is false there are two writers and the loss has no bound.
+   to the guests and to the store are both cut and stay cut until its process has ended (`links`). **With `links`
+   the process does not end by itself, with or without the checkpoint timer:** it cannot read the record, so it does
+   not learn that it lost the volume, and it keeps serving its own copy. You may restore while both links are cut.
+   But before you bring back either link, stop the volume's unit on the old host or power the machine off, and check
+   that the process is gone. The product cannot check any of this. If the statement is false, or a link comes back
+   too early, there are two writers and the loss has no bound.
 2. Show the record: `sw-block ops chunk named-restore-show --name NAME --chunk-filer FILER`. It writes nothing. It
    prints the record, what a restore gives up, and the exact restore arguments. A restore serves the image protected
    at the record's position: **all acknowledged writes of the old holder after that position may be lost; no bound
