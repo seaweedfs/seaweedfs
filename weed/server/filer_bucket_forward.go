@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -36,17 +37,24 @@ func (fs *FilerServer) bucketUnary(ctx context.Context, req any, info *grpc.Unar
 		return handler(ctx, req)
 	}
 	err = fs.atBucketOwner(ctx, target, func() (err error) {
+		if md := fs.nameBucketOwner(ctx, target); md != nil {
+			grpc.SetHeader(ctx, md)
+		}
 		resp, err = handler(ctx, req)
 		return err
-	}, func(ctx context.Context, owner pb.ServerAddress) error {
+	}, func(sendCtx context.Context, owner pb.ServerAddress) error {
 		answer, err := newResponse(info.FullMethod)
 		if err != nil {
 			return err
 		}
 		resp = answer
-		err = pb.WithGrpcClient(ctx, false, 0, func(conn *grpc.ClientConn) error {
-			return conn.Invoke(ctx, info.FullMethod, req, answer)
+		var header metadata.MD
+		err = pb.WithGrpcClient(sendCtx, false, 0, func(conn *grpc.ClientConn) error {
+			return conn.Invoke(sendCtx, info.FullMethod, req, answer, grpc.Header(&header))
 		}, owner.ToGrpcAddress(), false, fs.grpcDialOption)
+		if named := header.Get(pb.BucketOwnerKey); len(named) > 0 {
+			grpc.SetHeader(ctx, metadata.MD{pb.BucketOwnerKey: named})
+		}
 		// this filer lists the buckets itself
 		if changed, ok := answer.(interface {
 			GetMetadataEvent() *filer_pb.SubscribeMetadataResponse
@@ -101,6 +109,9 @@ func (fs *FilerServer) bucketStream(srv any, stream grpc.ServerStream, info *grp
 		return err
 	}
 	return fs.streamAtBucketOwner(req, stream, info.FullMethod, func() error {
+		if md := fs.nameBucketOwner(stream.Context(), fs.requestPath(req)); md != nil {
+			stream.SetHeader(md)
+		}
 		return handler(srv, &readStream{ServerStream: stream, req: req})
 	})
 }
@@ -119,6 +130,9 @@ func (fs *FilerServer) streamAtBucketOwner(req proto.Message, stream grpc.Server
 			}
 			if err := forwarded.CloseSend(); err != nil {
 				return err
+			}
+			if header, err := forwarded.Header(); err == nil && len(header.Get(pb.BucketOwnerKey)) > 0 {
+				stream.SetHeader(metadata.MD{pb.BucketOwnerKey: header.Get(pb.BucketOwnerKey)})
 			}
 			for {
 				resp, err := newResponse(fullMethod)

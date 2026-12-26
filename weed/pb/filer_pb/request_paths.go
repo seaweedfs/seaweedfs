@@ -1,0 +1,52 @@
+package filer_pb
+
+import (
+	"path/filepath"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// RequestPaths returns the entries a request is about, one for each of a batch,
+// and none for a request that names no entry.
+func RequestPaths(req any) (paths []util.FullPath) {
+	path := func(dir, name string) []util.FullPath {
+		return []util.FullPath{util.NewFullPath(filepath.ToSlash(dir), name)}
+	}
+	switch r := req.(type) {
+	case *LookupDirectoryEntryRequest:
+		return path(r.Directory, r.Name)
+	case *LookupDirectoryEntriesRequest:
+		for _, one := range r.Requests {
+			paths = append(paths, path(one.GetDirectory(), one.GetName())...)
+		}
+	case *ListEntriesRequest:
+		return path(r.Directory, "")
+	case *ListEntriesRecursiveRequest:
+		return path(r.Directory, "")
+	case *TraverseBfsMetadataRequest:
+		return path(r.Directory, "")
+	case *CreateEntryRequest:
+		return path(r.Directory, r.GetEntry().GetName())
+	case *UpdateEntryRequest:
+		return path(r.Directory, r.GetEntry().GetName())
+	case *TouchAccessTimeRequest:
+		return path(r.Directory, r.Name)
+	case *AppendToEntryRequest:
+		return path(r.Directory, r.EntryName)
+	case *DeleteEntryRequest:
+		return path(r.Directory, r.Name)
+	case *ObjectTransactionRequest:
+		return []util.FullPath{util.FullPath(r.LockKey)}
+	case *ObjectTransactionBatchRequest:
+		for _, one := range r.Transactions {
+			paths = append(paths, util.FullPath(one.GetLockKey()))
+		}
+	case *AtomicRenameEntryRequest:
+		return path(r.OldDirectory, r.OldName)
+	case *StreamRenameEntryRequest:
+		return path(r.OldDirectory, r.OldName)
+	case *CacheRemoteObjectToLocalClusterRequest:
+		return path(r.Directory, r.Name)
+	}
+	return paths
+}
