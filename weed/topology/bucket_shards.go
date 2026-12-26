@@ -68,7 +68,7 @@ func (t *BucketShards) Version() uint64 {
 func (t *BucketShards) Table() *BucketShardTable {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	if t.version == 0 {
+	if t.version == 0 && t.leaderTerm == 0 {
 		return nil
 	}
 	table := &BucketShardTable{Version: t.version, LeaderTerm: t.leaderTerm}
@@ -102,6 +102,11 @@ func checkBucketShard(current BucketShard, found bool, next BucketShard, force b
 		return fmt.Errorf("%s is the owner and a copy of bucket %s", next.Owner, next.Bucket)
 	case found && !force && next.Owner != current.Owner && !slices.Contains(current.UpToDate, next.Owner):
 		return fmt.Errorf("%s is no up-to-date copy of bucket %s", next.Owner, next.Bucket)
+	}
+	for _, copies := range [][]string{next.Copies, next.UpToDate} {
+		if sorted := slices.Sorted(slices.Values(copies)); len(slices.Compact(sorted)) < len(copies) {
+			return fmt.Errorf("a copy of bucket %s is named twice", next.Bucket)
+		}
 	}
 	for _, copy := range next.UpToDate {
 		if !slices.Contains(next.Copies, copy) {
