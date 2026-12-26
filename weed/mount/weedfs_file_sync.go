@@ -867,6 +867,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if !ok && sameContentFile(stored, base) {
 			own := mark.unfoldOwn(fold.unfold(stored), unfoldedLocal)
 			if expanded := wfs.expandStoredManifests(ctx, util.FullPath(request.Directory).Child(request.Entry.Name), own, base, unfoldedLocal); expanded != nil {
+				if mark.rewrote && mark.storedRewrite(expanded, fold.unfold(sent)) {
+					mark.rewrote = false
+				}
 				next, ok = wfs.mergeOwnContent(expanded, base, unfoldedLocal, fold.unfold(sent), mark)
 			}
 		}

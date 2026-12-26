@@ -329,6 +329,58 @@ func testFlushRetryAfterLostAnswer(t *testing.T, rewritten bool, failLookups int
 	require.Equal(t, referenceCounts(live.Chunks), referenceCounts(fake.entry.Chunks))
 }
 
+// The filer folds the rewritten chunks a flush sent, as it does when the mount
+// cannot, and the answer is lost: the retry reads the filer's manifest and takes
+// what it holds for the rewrite.
+func TestFlushRetryOfRewriteReadsTheFilersFold(t *testing.T) {
+	const n = filer.SmallChunkManifestBatch + 4
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriters = 4
+	wfs.option.uniqueCacheDirForWrite = t.TempDir()
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	fake := &lostAnswerFiler{foldMergeFiler: foldMergeFiler{volume: newVolumeStub(t)}}
+	startFakeFiler(t, wfs, &refoldingLostAnswerFiler{lostAnswerFiler: fake, saver: foldMergeSaver{saved: 500}})
+	wfs.option.VolumeServerAccess = "direct"
+	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
+
+	base := flushConditionEntry(1, 2)
+	fake.entry = proto.Clone(base).(*filer_pb.Entry)
+	live := proto.Clone(base).(*filer_pb.Entry)
+	live.Chunks = nil
+	for i := 0; i < n; i++ {
+		live.Chunks = append(live.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: uint64(i + 1), Cookie: 1}, Offset: int64(i) * 300, Size: 300, ModifiedTsNs: int64(100 + i)})
+	}
+	live.Attributes.FileSize = n * 300
+	observed := proto.Clone(base).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(observed)
+	wfs.mapPbIdFromFilerToLocal(live)
+	fh := newFileHandle(wfs, 1, 42, live)
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
+	fh.baseEntry.Store(observed)
+	fh.noteRewrite()
+	fh.RememberPath(util.FullPath("/dir/file"))
+	fh.dirtyMetadata.Store(true)
+
+	saved := truncateManifestResolver
+	t.Cleanup(func() { truncateManifestResolver = saved })
+	truncateManifestResolver = func(ctx context.Context, wfs *WFS, manifest *filer_pb.FileChunk) (held []*filer_pb.FileChunk, err error) {
+		for _, c := range live.Chunks {
+			if c.Offset >= manifest.Offset && chunkSpanEnd(c) <= chunkSpanEnd(manifest) {
+				held = append(held, proto.Clone(c).(*filer_pb.FileChunk))
+			}
+		}
+		return held, nil
+	}
+
+	require.Equal(t, fuse.OK, wfs.doFlush(context.Background(), fh, 1000, 20, false, 0))
+	require.True(t, fake.lost.Load(), "the first commit's answer was dropped")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	manifests, _ := filer.SeparateManifestChunks(fake.entry.Chunks)
+	require.NotEmpty(t, manifests, "the filer folded the chunks")
+	require.Equal(t, uint64(n*300), fake.entry.Attributes.FileSize)
+}
+
 // A flush commits the handle's appended chunks, loses the answer and fails;
 // the handle then truncates them away. The next flush is refused over the
 // stored chunks, which are the handle's own cut writes, not a peer's: it must
