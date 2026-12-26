@@ -146,8 +146,15 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 		}
 	}
 
-	if found && next.Owner == current.Owner && req.Filer != current.Owner && !req.Force && !slices.Equal(next.UpToDate, current.UpToDate) {
-		return nil, status.Errorf(codes.FailedPrecondition, "only %s knows which copies of bucket %s are up to date", current.Owner, next.Bucket)
+	if found && req.Filer != current.Owner && !req.Force {
+		// a takeover may name fewer copies, never one the old owner did not
+		claimed := next.Owner == current.Owner && !slices.Equal(next.UpToDate, current.UpToDate)
+		for _, copy := range next.UpToDate {
+			claimed = claimed || !slices.Contains(current.UpToDate, copy)
+		}
+		if claimed {
+			return nil, status.Errorf(codes.FailedPrecondition, "only %s knows which copies of bucket %s are up to date", current.Owner, next.Bucket)
+		}
 	}
 
 	command := topology.NewMaxVolumeIdCommand(ms.Topo.GetMaxVolumeId(), "")

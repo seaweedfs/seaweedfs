@@ -141,6 +141,9 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 	require.Greater(t, time.Since(renewed), 9*time.Second)
 	require.Greater(t, takeOver.Term, first.Term)
 
+	_, err = update(f3, &master_pb.BucketShard{Bucket: "b", Version: takeOver.Version, Owner: f3, Copies: []string{f1, f2}, UpToDate: []string{f1}})
+	require.ErrorContains(t, err, "are up to date")
+
 	// the owner hands over at once
 	lease(f2, 0)
 	resp, err = update(f2, &master_pb.BucketShard{Bucket: "b", Version: takeOver.Version, Owner: f3, Copies: []string{f1, f2}, UpToDate: []string{f2}})
