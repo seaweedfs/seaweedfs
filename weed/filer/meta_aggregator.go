@@ -491,18 +491,20 @@ func (ma *MetaAggregator) initPeerWatermark(peer pb.ServerAddress) {
 	ma.noteLowWatermarksLocked()
 }
 
-// movePeerWatermarkLocked makes what is known of a filer under one form of its
-// address known under the other one: filers before 4.12 register as host:port,
-// later ones as host:port.grpcPort. As a removed peer of its own, the former
-// address of an upgraded filer would hold every aggregated subscriber until the
-// grace ends, and the filer would not resume where its subscription ended.
+// movePeerWatermarkLocked has a filer resume under one form of its address
+// where its subscription under the other one ended: filers before 4.12 register
+// as host:port, later ones as host:port.grpcPort. As a removed peer of its own,
+// the former address would hold every aggregated subscriber until the grace
+// ends. What the former address delivered and flushed is not carried over: the
+// filer there may run on another store, so the new address claims only what
+// its own stream does once its store is checked.
 // Caller must hold peerWatermarksLock.
 func (ma *MetaAggregator) movePeerWatermarkLocked(former, peer pb.ServerAddress) {
-	for _, tsNsOf := range []map[pb.ServerAddress]int64{ma.peerWatermarks, ma.peerFlushWatermarks, ma.peerResumeTsNs} {
-		if tsNs, found := tsNsOf[former]; found {
-			tsNsOf[peer] = max(tsNsOf[peer], tsNs)
-			delete(tsNsOf, former)
-		}
+	delete(ma.peerWatermarks, former)
+	delete(ma.peerFlushWatermarks, former)
+	if tsNs, found := ma.peerResumeTsNs[former]; found {
+		ma.peerResumeTsNs[peer] = max(ma.peerResumeTsNs[peer], tsNs)
+		delete(ma.peerResumeTsNs, former)
 	}
 	delete(ma.peerRemovedAtNs, former)
 }

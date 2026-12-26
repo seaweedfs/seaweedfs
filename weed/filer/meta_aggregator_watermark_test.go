@@ -186,6 +186,9 @@ func TestPeerBackUnderOtherFormOfItsAddress(t *testing.T) {
 				if ma.PeersCaughtUpTo([]pb.ServerAddress{former}, 100) {
 					t.Error("who waits for its former address does not wait for it any more")
 				}
+				if low, flushLow := ma.PeerLowWatermarkTsNs(), ma.PeerLowFlushWatermarkTsNs(); low != 0 || flushLow != 0 {
+					t.Errorf("low watermarks %d and %d, want 0: the new address claims what its former one delivered before its own stream does", low, flushLow)
+				}
 				for _, peer := range []pb.ServerAddress{self, peer} {
 					ma.advancePeerWatermark(peer, 100)
 					ma.advancePeerFlushWatermark(peer, 100)
