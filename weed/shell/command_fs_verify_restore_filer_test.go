@@ -853,6 +853,22 @@ func TestFsVerifyRestoreFromFilerCopyReadsEntryOncePerPass(t *testing.T) {
 		}
 	})
 
+	t.Run("copy moved since", func(t *testing.T) {
+		filer, other := ft.filers([]*filer_pb.FileChunk{ft.lost}, []*filer_pb.FileChunk{syncedCopy(ft.lost, 8, 101, 0x71)})
+		cmd, _, _ := newFilerRestoreTestCommand(t, filer, other)
+		source := cmd.restore.(*filerCopySource)
+		source.startPass()
+		if _, err := source.findCopy(ft.path, ft.lost); err != nil {
+			t.Fatal(err)
+		}
+		other.entries[string(ft.path)].Chunks = []*filer_pb.FileChunk{syncedCopy(ft.lost, 7, 101, 0x71)}
+		source.startPass()
+		n, copied, err := source.readCopy(ft.path, ft.lost)
+		if err != nil || !bytes.Equal(n.Data, ft.data) || copied.chunk.GetFileIdString() != needle.NewFileId(7, 101, 0x71).String() {
+			t.Fatalf("readCopy: %v, want the copy the entry names now", err)
+		}
+	})
+
 	// -metadataFromLog can repair one path several times in a row
 	t.Run("same path repaired again", func(t *testing.T) {
 		chunks := []*filer_pb.FileChunk{ft.lost}

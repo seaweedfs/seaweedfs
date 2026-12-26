@@ -245,6 +245,14 @@ func (s *filerCopySource) readCopy(path util.FullPath, chunk *filer_pb.FileChunk
 		return nil, nil, err
 	}
 	n, err := s.readStoredNeedle(copied.chunk.GetFileIdString())
+	if err != nil && s.entryPass != s.pass {
+		// the entry was read in an earlier pass, and its copy may have moved
+		s.entryPath = ""
+		if again, againErr := s.findCopy(path, chunk); againErr == nil && again.chunk.GetFileIdString() != copied.chunk.GetFileIdString() {
+			copied = again
+			n, err = s.readStoredNeedle(copied.chunk.GetFileIdString())
+		}
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("copy %s: %w", copied.chunk.GetFileIdString(), err)
 	}
