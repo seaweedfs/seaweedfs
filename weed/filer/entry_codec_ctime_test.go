@@ -68,6 +68,7 @@ func TestStoredEntryHasCtime(t *testing.T) {
 	} {
 		for _, c := range []struct{ has, want time.Time }{{time.Time{}, mtime}, {time.Unix(time.Time{}.Unix(), 0), mtime}, {ctime, ctime}} {
 			fsw := NewFilerStoreWrapper(newStubFilerStore())
+			fsw.countsLinks = true
 			entry := &Entry{FullPath: util.FullPath("/buckets/b/object"), Attr: Attr{Mtime: mtime, Ctime: c.has, Mode: 0o644}}
 			if err := write(fsw, entry); err != nil {
 				t.Fatalf("%s: %v", name, err)
@@ -83,5 +84,23 @@ func TestStoredEntryHasCtime(t *testing.T) {
 				t.Errorf("%s of an entry with the ctime %v: stored with %v, want %v", name, c.has, found.Ctime, c.want)
 			}
 		}
+	}
+}
+
+// A mount's metadata cache keeps the entry as the filer sent it, without a
+// ctime, so the entry it sends back for a change is the one the filer stores.
+func TestCachedEntryKeepsNoCtime(t *testing.T) {
+	ctx := context.Background()
+	fsw := NewFilerStoreWrapper(newStubFilerStore())
+	sent := &filer_pb.Entry{Name: "object", Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, Ctime: time.Time{}.Unix(), FileMode: 0o644}}
+	if err := fsw.InsertEntry(ctx, FromPbEntry("/buckets/b", sent)); err != nil {
+		t.Fatal(err)
+	}
+	found, err := fsw.FindEntry(ctx, "/buckets/b/object")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := found.ToProtoEntry().Attributes.Ctime; got != sent.Attributes.Ctime {
+		t.Errorf("cached with the ctime %d, want %d as sent", got, sent.Attributes.Ctime)
 	}
 }
