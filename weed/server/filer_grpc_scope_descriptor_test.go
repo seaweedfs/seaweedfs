@@ -38,8 +38,6 @@ func TestScopeDescriptorEveryFilerMethodIsAllowedOrExplicitlyRefused(t *testing.
 		"FindLockOwner":                   true,
 		"TransferLocks":                   true,
 		"ReplicateLock":                   true,
-		"FollowBuckets":                   true,
-		"CopyBucket":                      true,
 		"MountRegister":                   true,
 		"MountList":                       true,
 	}
@@ -52,6 +50,8 @@ func TestScopeDescriptorEveryFilerMethodIsAllowedOrExplicitlyRefused(t *testing.
 	}
 	explicitlyRefusedStreams := map[string]bool{
 		"TraverseBfsMetadata":  true,
+		"FollowBuckets":        true,
+		"CopyBucket":           true,
 		"ListEntriesRecursive": true,
 	}
 
