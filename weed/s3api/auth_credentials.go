@@ -3389,8 +3389,9 @@ func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, i
 }
 
 // decideIdentity applies the caller's own policies after the bucket policy:
-// with an Allow there, only an explicit identity, group or session Deny
-// refuses; without one, the identity must allow.
+// with an Allow there, an explicit identity or group Deny refuses, and so does
+// a session policy that does not allow the action; without one, the identity
+// must allow.
 func (iam *IdentityAccessManagement) decideIdentity(r *http.Request, identity *Identity, action Action, bucket, object string, bucketPolicyAllows bool) s3err.ErrorCode {
 	if !bucketPolicyAllows {
 		return iam.VerifyActionPermission(r, identity, action, bucket, object)
