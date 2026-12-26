@@ -1138,6 +1138,14 @@ func copiedChunks(existing, incoming []*filer_pb.FileChunk) (chunks []*filer_pb.
 		default:
 			return nil, false, false
 		}
+		// overlapping chunks are read in ModifiedTsNs order
+		if chunks[i].ModifiedTsNs != in.ModifiedTsNs {
+			if chunks[i] == ex {
+				chunks[i] = proto.Clone(ex).(*filer_pb.FileChunk)
+			}
+			chunks[i].ModifiedTsNs = in.ModifiedTsNs
+			rebound = true
+		}
 	}
 	return chunks, rebound, true
 }

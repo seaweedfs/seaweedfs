@@ -199,6 +199,14 @@ func TestCopiedChunks(t *testing.T) {
 			t.Fatalf("a chunk stored with another %s must not count as the same bytes", name)
 		}
 	}
+	restored := chunk("9,02", "", 4, etag)
+	restored.ModifiedTsNs = 20
+	copied := chunk("7,01", "5,01", 4, etag)
+	copied.ModifiedTsNs = 10
+	if chunks, rebound, ok := copiedChunks([]*filer_pb.FileChunk{copied}, []*filer_pb.FileChunk{restored}); !ok || !rebound || chunks[0].ModifiedTsNs != 20 || copied.ModifiedTsNs != 10 {
+		t.Fatalf("a chunk stored again must take its ModifiedTsNs, which orders overlapping chunks: %v", chunks)
+	}
+
 	manifest := chunk("5,01", "", 4, etag)
 	manifest.IsChunkManifest = true
 	if _, _, ok := copiedChunks([]*filer_pb.FileChunk{chunk("7,01", "5,01", 4, etag)}, []*filer_pb.FileChunk{manifest}); ok {
