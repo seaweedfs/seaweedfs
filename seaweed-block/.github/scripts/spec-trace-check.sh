@@ -18,6 +18,10 @@
 #   go:embed-ed into a binary changes behaviour under DOCS (none today).
 # - Simplest: (20+ characters) is present when the PR adds, modifies or
 #   deletes non-test Go under core/ or cmd/.
+# - Whatever the kind: no changed Go file in BLOBS outside the test helpers
+#   (*/testutil/ and internal/weedtest/) and *_test.go imports a test helper
+#   (helperimports.go), so a helper's change under TEST or DOCS cannot reach
+#   the product.
 #
 # Prints every problem and exits 1 if there is one; exits 0 if none, 2 on a
 # usage error or a malformed change list.
@@ -83,8 +87,9 @@ if [[ -n $mi && $mi != '<'* ]]; then
 	fi
 fi
 
+is_helper() { [[ $1 == */testutil/* || $1 == internal/weedtest/* ]]; }
 # A runner scenario under testops/scenarios/ is a test definition.
-is_test() { [[ $1 == *_test.go || $1 == testdata/* || $1 == */testdata/* || $1 == */testutil/* || $1 == testops/scenarios/*.yaml ]]; }
+is_test() { is_helper "$1" || [[ $1 == *_test.go || $1 == testdata/* || $1 == */testdata/* || $1 == testops/scenarios/*.yaml ]]; }
 # docs/spec holds the models: changing one is not a docs change.
 is_doc() { [[ $1 != docs/spec/* ]] && [[ $1 == *.md || $1 == docs/* ]]; }
 core=0
@@ -110,6 +115,19 @@ if [[ -n $model_map ]]; then
 	1) bad=1 ;;
 	*) exit "$model_status" ;;
 	esac
+fi
+# Built here, not run with "go run": that would take the .go arguments as
+# more source files of the program.
+bin=$(mktemp -d)
+trap 'rm -rf "$bin"' EXIT
+if [[ -n $blobs && -d $blobs/new ]]; then
+	if ! go build -o "$bin/helperimports" "$here/helperimports.go" || ! importers=$("$bin/helperimports" "$blobs/new"); then
+		echo "spec-trace: the changed Go files were not checked for imports of test helpers" >&2
+		exit 2
+	fi
+	while IFS= read -r p; do
+		[[ -z $p ]] || is_helper "$p" || problem "$p imports a test helper: only tests and test helpers may"
+	done <<<"$importers"
 fi
 if ((core)); then
 	s=$(value Simplest:)
@@ -140,10 +158,6 @@ DOCS)
 		if [[ -z $blobs || ! -d $blobs ]]; then
 			problem "kind DOCS: non-test Go changed but no old/new blobs were given to compare"
 		else
-			# Built here, not run with "go run": that would take the .go
-			# arguments as more source files of the program.
-			bin=$(mktemp -d)
-			trap 'rm -rf "$bin"' EXIT
 			if ! go build -o "$bin/sametokens" "$here/sametokens.go"; then
 				echo "spec-trace: could not build sametokens.go; the DOCS check did not run" >&2
 				exit 2

@@ -120,9 +120,51 @@ expect_kind 0 "TEST: a scenario next to tests" TEST - - M testops/scenarios/gate
 expect_kind 1 "TEST: a scenario next to production Go" TEST - - M testops/scenarios/gate.yaml M core/x/s.go
 expect_kind 1 "TEST: a script beside the scenarios" TEST - - A testops/scenarios/run.sh
 expect_kind 1 "TEST: a yaml outside testops/scenarios" TEST - - M testops/gate.yaml
+for k in TEST DOCS; do
+	expect_kind 0 "$k: internal/weedtest is a test helper" "$k" - - M internal/weedtest/cluster.go
+	expect_kind 1 "$k: other Go under internal/" "$k" - - M internal/timebound/x.go
+	expect_kind 1 "$k: weedtest under another path" "$k" - - M core/x/internal/weedtest/y.go
+	expect_kind 1 "$k: a name that starts with weedtest" "$k" - - M internal/weedtestx/x.go
+done
+expect_kind 1 "TEST: weedtest next to production Go" TEST - - M internal/weedtest/cluster.go M core/x/s.go
 expect_kind 0 "CI: workflow" CI - - M .github/workflows/w.yml
 expect_kind 1 "CI: scripts/ is shipped" CI - - A scripts/install.sh
 expect_kind 1 "DOCS next to another kind" "DOCS FIX INV-X-001" - - M docs/a.md
+
+# expect_import WANT_EXIT PATH LINE: a changed file PATH that holds LINE, in a
+# PR of a kind that may change production Go.
+expect_import() {
+	local want=$1 path=$2 line=$3 got=0
+	printf '%s\n%s\n' "$ok" "$simplest" >"$tmp/body"
+	rm -rf "$tmp/imp"; mkdir -p "$tmp/imp/new/$(dirname "$path")"
+	printf 'package x\n\n%s\n' "$line" >"$tmp/imp/new/$path"
+	printf '%s\0' M "$path" | bash "$check" "$tmp/body" "$tmp/imp" >/dev/null 2>&1 || got=$?
+	if [[ $got != "$want" ]]; then
+		echo "FAIL $path with $line: exit $got, want $want"
+		fail=1
+	fi
+}
+m=github.com/seaweedfs/seaweed-block
+expect_import 1 core/x/s.go "import \"$m/internal/weedtest\""
+expect_import 1 cmd/x/main.go "import w \"$m/internal/testutil/waits\""
+expect_import 1 core/x/s.go "import (\"fmt\"; . \"$m/core/frontend/durable/testutil\")"
+expect_import 1 core/x/internal/weedtest/y.go "import \"$m/internal/weedtest\""
+expect_import 1 internal/x/x.go "import \"$m/internal/weedtest\""
+expect_import 1 core/x/s.go "import \"$m/internal/weed\\x74est\""
+expect_import 1 core/x/s.go "import \`$m/internal/weedtest\`"
+expect_import 0 core/x/s_test.go "import \"$m/internal/weedtest\""
+expect_import 0 internal/weedtest/x.go "import \"$m/internal/testutil/waits\""
+expect_import 0 internal/testutil/x/x.go "import \"$m/internal/weedtest\""
+expect_import 0 core/x/s.go "import \"$m/internal/weedtestx\""
+expect_import 0 core/x/s.go "import \"$m/testutil\""
+expect_import 1 testutil/x.go "import \"$m/internal/weedtest\""
+expect_import 0 core/x/s.go "var s = \"$m/internal/weedtest\" // \"$m/internal/weedtest\""
+expect_import 2 core/x/s.go "import \"$m/internal/weedtest"
+# The same check over every Go file of this checkout, not only changed ones.
+mkdir -p "$tmp/all/new"
+(cd "$here/../.." && find . -name '*.go' ! -name '*_test.go' -print0 | tar --null -T - -cf -) | tar -xf - -C "$tmp/all/new"
+printf '%s' "$ok" >"$tmp/body"
+bash "$check" "$tmp/body" "$tmp/all" </dev/null || { echo "FAIL this checkout: see above"; fail=1; }
 
 # The workflow supplies its base-owned map as the third argument.
 expect_map() {
