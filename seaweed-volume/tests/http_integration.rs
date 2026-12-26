@@ -1364,7 +1364,7 @@ async fn write_queue_upload_returns_same_etag_as_direct_write() {
     let compressible = "seaweedfs ".repeat(200).into_bytes();
     let uploads: [(&str, &[u8]); 2] = [
         ("/1,01637037d6", b"hello, seaweedfs!"),
-        ("/1/02637037d6/notes.txt", &compressible),
+        ("/1,02637037d6.txt", &compressible),
     ];
 
     for (uri, payload) in uploads {
@@ -1449,7 +1449,7 @@ async fn write_queue_upload_returns_same_etag_as_direct_write() {
 #[tokio::test]
 async fn range_with_accept_gzip_on_compressed_needle_serves_decoded_bytes() {
     let (state, _tmp) = test_state();
-    let uri = "/1/03637037d6/notes.txt";
+    let uri = "/1,03637037d6.txt";
     let plain: Vec<u8> = (0..400)
         .flat_map(|i| format!("line {i:06}: the quick brown fox\n").into_bytes())
         .collect();
@@ -1503,7 +1503,7 @@ async fn range_with_accept_gzip_on_compressed_needle_serves_decoded_bytes() {
 #[tokio::test]
 async fn head_on_compressed_needle_reports_served_length() {
     let (state, _tmp) = test_state();
-    let uri = "/1/04637037d6/notes.txt";
+    let uri = "/1,04637037d6.txt";
     let plain: Vec<u8> = (0..400)
         .flat_map(|i| format!("line {i:06}: the quick brown fox\n").into_bytes())
         .collect();
