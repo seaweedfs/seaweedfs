@@ -1375,7 +1375,7 @@ func (fs *FilerServer) ObjectTransactionBatch(ctx context.Context, req *filer_pb
 			resp.Responses = append(resp.Responses, &filer_pb.ObjectTransactionResponse{Error: "nil transaction"})
 			continue
 		}
-		one, err := fs.ObjectTransaction(ctx, txn)
+		one, err := callAtBucketOwner(fs, ctx, "ObjectTransaction", txn, fs.ObjectTransaction)
 		if err != nil {
 			// A transport-level error on one transaction is surfaced as that
 			// transaction's error; the batch RPC itself still succeeds.

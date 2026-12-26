@@ -607,6 +607,7 @@ func (fo *FilerOptions) startFiler() {
 	grpcTLSOption, grpcTLSReloadOption := security.LoadServerTLS(util.GetViper(), "grpc.filer")
 	grpcOptions := append([]grpc.ServerOption{grpcTLSOption, grpcTLSReloadOption}, weed_server.FilerGrpcMetricsServerOptions()...)
 	grpcOptions = append(grpcOptions, fs.GrpcScopeServerOptions()...)
+	grpcOptions = append(grpcOptions, fs.GrpcBucketServerOptions()...)
 	grpcS := pb.NewGrpcServer(grpcOptions...)
 	filer_pb.RegisterSeaweedFilerServer(grpcS, fs)
 
