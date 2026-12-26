@@ -854,8 +854,7 @@ func (t *Topology) RaftTerm() uint64 {
 	return 0
 }
 
-// raftReplyTimeout is how old the answer to a raft request can be.
-const raftReplyTimeout = 5 * time.Second
+const verifyLeaderTimeout = 5 * time.Second
 
 // LeaderConfirmedAt returns a time at which no later leader was elected yet: a
 // leader cut off from the other masters does not notice for a while.
@@ -868,17 +867,21 @@ func (t *Topology) LeaderConfirmedAt() (time.Time, error) {
 		if others <= 0 {
 			return now, nil
 		}
+		transporter, ok := t.RaftServer.Transporter().(*RaftTransporter)
+		if !ok {
+			return time.Time{}, errors.New("raft transporter does not tell")
+		}
 		var heard []time.Time
-		for _, peer := range t.RaftServer.Peers() {
-			heard = append(heard, peer.LastActivity())
+		for name := range t.RaftServer.Peers() {
+			heard = append(heard, transporter.confirmedAt(name))
 		}
 		if len(heard) < others {
 			return time.Time{}, fmt.Errorf("%d other masters, need %d", len(heard), others)
 		}
 		slices.SortFunc(heard, func(a, b time.Time) int { return b.Compare(a) })
-		return heard[others-1].Add(-raftReplyTimeout), nil
+		return heard[others-1], nil
 	} else if t.HashicorpRaft != nil {
-		return now, waitRaftFuture(t.HashicorpRaft.VerifyLeader(), raftReplyTimeout)
+		return now, waitRaftFuture(t.HashicorpRaft.VerifyLeader(), verifyLeaderTimeout)
 	}
 	return now, errors.New("no raft server")
 }
