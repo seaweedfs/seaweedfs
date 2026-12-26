@@ -46,6 +46,13 @@ func (l *bucketLeases) lead(term uint64) {
 	}
 }
 
+// forget has the leader start over, as if it was elected now.
+func (l *bucketLeases) forget() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ends = nil
+}
+
 func (l *bucketLeases) renew(filerGroup, filer string, from time.Time) (left time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -108,7 +115,7 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	if err := ms.leadBucketShards(); err != nil {
 		return nil, err
 	}
-	if ms.Topo.BucketShards.Table() == nil {
+	if ms.Topo.BucketShards.Version() == 0 {
 		if err := ms.checkMastersKeepBucketShards(ctx); err != nil {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
@@ -123,7 +130,8 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 		UpToDate:   req.Shard.GetUpToDate(),
 	}
 	current, found := ms.Topo.BucketShards.Get(next.FilerGroup, next.Bucket)
-	if err := ms.Topo.BucketShards.Check(next, req.Force); errors.Is(err, topology.ErrBucketShardChanged) {
+	tableVersion, err := ms.Topo.BucketShards.Check(next, req.Force)
+	if errors.Is(err, topology.ErrBucketShardChanged) {
 		return &master_pb.UpdateBucketShardResponse{Shard: toBucketShardPb(current), Conflict: true}, nil
 	} else if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -135,15 +143,14 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	}
 
 	command := topology.NewMaxVolumeIdCommand(ms.Topo.GetMaxVolumeId(), "")
-	command.BucketShard = &next
+	command.BucketShard, command.BucketShardsVersion = &next, tableVersion
 	if err := ms.syncRaftCommand(command); err != nil {
+		ms.bucketLeases.forget() // the change may still be stored later
 		return nil, status.Errorf(codes.Unavailable, "raft: %v", err)
 	}
-	stored, found := ms.Topo.BucketShards.Get(next.FilerGroup, next.Bucket)
-	resp := &master_pb.UpdateBucketShardResponse{Shard: toBucketShardPb(stored)}
 	// the change of an earlier leader may have come first
-	resp.Conflict = found && (stored.Version == next.Version || stored.Owner != next.Owner)
-	return resp, nil
+	stored, _ := ms.Topo.BucketShards.Get(next.FilerGroup, next.Bucket)
+	return &master_pb.UpdateBucketShardResponse{Shard: toBucketShardPb(stored), Conflict: !stored.Same(next)}, nil
 }
 
 func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {
@@ -160,9 +167,18 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "raft: %v", err)
 	}
+	// a change that found this lease run out may be on its way through raft
+	ms.bucketLeases.change.Lock()
+	defer ms.bucketLeases.change.Unlock()
+	if err := ms.leadBucketShards(); err != nil {
+		return nil, err
+	}
 	left := ms.bucketLeases.renew(req.FilerGroup, req.Filer, confirmed)
 	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: max(0, left.Milliseconds()), TableVersion: req.TableVersion}
-	if table := ms.Topo.BucketShards.Table(); table != nil && table.Version != req.TableVersion {
+	if ms.Topo.BucketShards.Version() == req.TableVersion {
+		return resp, nil
+	}
+	if table := ms.Topo.BucketShards.Table(); table != nil {
 		resp.TableVersion = table.Version
 		for _, s := range table.Shards {
 			if s.FilerGroup == req.FilerGroup {

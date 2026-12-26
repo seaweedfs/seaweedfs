@@ -57,6 +57,12 @@ func (t *BucketShards) Get(filerGroup, bucket string) (BucketShard, bool) {
 	return s.clone(), found
 }
 
+func (t *BucketShards) Version() uint64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.version
+}
+
 func (t *BucketShards) Table() *BucketShardTable {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -71,9 +77,15 @@ func (t *BucketShards) Table() *BucketShardTable {
 }
 
 // Check reports why next can not be stored. force lets a filer own the bucket
-// that is no up-to-date copy.
-func (t *BucketShards) Check(next BucketShard, force bool) error {
-	current, found := t.Get(next.FilerGroup, next.Bucket)
+// that is no up-to-date copy. tableVersion goes to Apply with next.
+func (t *BucketShards) Check(next BucketShard, force bool) (tableVersion uint64, err error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	current, found := t.shards[next.key()]
+	return t.version, checkBucketShard(current, found, next, force)
+}
+
+func checkBucketShard(current BucketShard, found bool, next BucketShard, force bool) error {
 	switch {
 	case next.Bucket == "" || strings.Contains(next.Bucket, "/"):
 		return fmt.Errorf("bad bucket name %q", next.Bucket)
@@ -97,12 +109,18 @@ func (t *BucketShards) Check(next BucketShard, force bool) error {
 	return nil
 }
 
-// Apply stores a change from the raft log, unless another one came first.
-func (t *BucketShards) Apply(next BucketShard) {
+// Same reports whether s has what the change next asks for.
+func (s BucketShard) Same(next BucketShard) bool {
+	return s.Owner == next.Owner && slices.Equal(s.Copies, next.Copies) && slices.Equal(s.UpToDate, next.UpToDate)
+}
+
+// Apply stores a change from the raft log, unless another one came first. The
+// log may repeat changes that a restored snapshot has already.
+func (t *BucketShards) Apply(next BucketShard, tableVersion uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	current := t.shards[next.key()]
-	if next.Version != current.Version {
+	if tableVersion != t.version || next.Version != current.Version {
 		return
 	}
 	t.version++

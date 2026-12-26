@@ -11,10 +11,11 @@ func TestBucketShardChanges(t *testing.T) {
 	shards := &BucketShards{}
 	change := func(s BucketShard, force bool) (BucketShard, error) {
 		t.Helper()
-		if err := shards.Check(s, force); err != nil {
+		tableVersion, err := shards.Check(s, force)
+		if err != nil {
 			return s, err
 		}
-		shards.Apply(s)
+		shards.Apply(s, tableVersion)
 		stored, _ := shards.Get(s.FilerGroup, s.Bucket)
 		return stored, nil
 	}
@@ -51,7 +52,7 @@ func TestBucketShardChanges(t *testing.T) {
 	if synced.Version <= first.Version || synced.Term != first.Term {
 		t.Fatalf("same owner: %+v after %+v", synced, first)
 	}
-	shards.Apply(BucketShard{Bucket: "b", Version: first.Version, Owner: "f2"})
+	shards.Apply(BucketShard{Bucket: "b", Version: first.Version, Owner: "f2"}, synced.Version)
 	if got, _ := shards.Get("", "b"); !reflect.DeepEqual(got, synced) {
 		t.Fatalf("a late change was stored: %+v", got)
 	}
