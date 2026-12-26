@@ -881,6 +881,16 @@ func (t *Topology) LeaderConfirmedAt() (time.Time, error) {
 		slices.SortFunc(heard, func(a, b time.Time) int { return b.Compare(a) })
 		return heard[others-1], nil
 	} else if t.HashicorpRaft != nil {
+		configuration := t.HashicorpRaft.GetConfiguration()
+		if err := configuration.Error(); err != nil {
+			return now, err
+		}
+		for _, server := range configuration.Configuration().Servers {
+			if server.Suffrage != hashicorpRaft.Voter {
+				// VerifyLeader counts the answers of these, a commit does not
+				return now, waitRaftFuture(t.HashicorpRaft.Barrier(verifyLeaderTimeout), verifyLeaderTimeout)
+			}
+		}
 		return now, waitRaftFuture(t.HashicorpRaft.VerifyLeader(), verifyLeaderTimeout)
 	}
 	return now, errors.New("no raft server")
