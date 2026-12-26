@@ -42,6 +42,7 @@ type catchUpPeer struct {
 	asked            func(needleId uint64) error                                 // called with the answer in hand
 	stat             func()                                                      // the same
 	age              time.Duration                                               // of its .dat
+	collection       string
 }
 
 type catchUpMaster struct {
@@ -53,6 +54,7 @@ func (p *catchUpPeer) ReadVolumeFileStatus(ctx context.Context, req *volume_serv
 	resp, err := p.VolumeServer.ReadVolumeFileStatus(ctx, req)
 	if err == nil {
 		resp.DatFileTimestampSeconds -= uint64(p.age / time.Second)
+		resp.Collection = p.collection
 	}
 	if p.stat != nil {
 		p.stat()
@@ -291,6 +293,76 @@ func TestReplicaCatchUpWaitsUntilWritable(t *testing.T) {
 		t.Errorf("left %v", tasks)
 	}
 	expectCatchUpNeedles(t, vs, upTo(20)...)
+}
+
+// A power loss left the .idx longer than the .dat, so the volume loads read-only.
+func TestReplicaCatchUpCutsTheIndex(t *testing.T) {
+	for name, ago := range map[string]time.Duration{"just now": 0, "long ago": time.Hour} {
+		t.Run(name, func(t *testing.T) { testReplicaCatchUpCutsTheIndex(t, ago, false) })
+		t.Run(name+" and started again", func(t *testing.T) { testReplicaCatchUpCutsTheIndex(t, ago, true) })
+	}
+}
+
+func testReplicaCatchUpCutsTheIndex(t *testing.T, ago time.Duration, again bool) {
+	vs, peer := newCatchUpServers(t, 11)
+	last := vs.store.GetVolume(catchUpTestVid).LastAppendAtNs()
+	writeTailTestNeedle(t, vs.store, catchUpTestVid, 12, 9, []byte("needle 12"))
+	dat := vs.store.GetVolume(catchUpTestVid).FileName(".dat")
+	stat, err := os.Stat(dat)
+	if err = errors.Join(err, vs.store.UnmountVolume(catchUpTestVid)); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.Truncate(dat, stat.Size()-8), vs.store.MountVolume(catchUpTestVid, nil)); err != nil {
+		t.Fatal(err)
+	}
+	c, tasks := newReplicaCatchUp(vs)
+	if since := startOf(tasks); since != last {
+		t.Errorf("starts from %d, want %d", since, last)
+	}
+	tasks[0].disk.Newest += uint64(ago)
+	readOnly := func(want bool) {
+		t.Helper()
+		if got := vs.store.GetVolume(catchUpTestVid).IsReadOnly(); got != want {
+			t.Errorf("read-only: %v, want %v", got, want)
+		}
+	}
+	peer.knownAt.Store(2)
+	tasks = tryCatchUp(t, c, tasks, 11, "another replica is not up")
+	readOnly(true)
+	// The cut is done, but what it took is not back yet.
+	peer.pulling = func(ctx context.Context, pull int32) time.Duration {
+		if pull == 1 {
+			<-ctx.Done()
+		}
+		return 0
+	}
+	c.stallTimeout = 20 * time.Millisecond
+	tasks = tryCatchUp(t, c, tasks, 11, "sent nothing for 20ms")
+	readOnly(false)
+	c.stallTimeout = time.Second
+	if again { // the volume loads writable then
+		c, tasks = newReplicaCatchUp(vs)
+		tasks[0].disk.Newest += uint64(ago)
+	}
+	disk := tasks[0].disk
+	tryCatchUp(t, c, tasks, 20, "")
+	readOnly(false)
+	if len(disk.Torn) != 0 {
+		t.Errorf("done, but still torn: %v", disk.Torn)
+	}
+}
+
+// Two volumes with the same id, in different collections, are not replicas.
+func TestReplicaCatchUpOtherCollection(t *testing.T) {
+	vs, peer := newCatchUpServers(t, 12)
+	peer.collection = "other"
+	c, tasks := newReplicaCatchUp(vs)
+	tasks = tryCatchUp(t, c, tasks, 12, `of collection "other"`)
+	if pulls := peer.pulls.Load(); pulls != 0 {
+		t.Errorf("read it %d times", pulls)
+	}
+	peer.collection = ""
+	tryCatchUp(t, c, tasks, 20, "")
 }
 
 // tryCatchUp returns the tasks left, which is to be for that reason, and expects
