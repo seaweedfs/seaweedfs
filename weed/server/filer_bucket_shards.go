@@ -348,10 +348,15 @@ func (fs *FilerServer) linkRecordAtOwner(ctx context.Context, key []byte) ([]byt
 	shard, _, version := fs.bucketShards.get(bucket)
 	if asked, isForwarded := forwardedShardVersion(ctx); isForwarded {
 		if version < asked {
-			if err = fs.renewBucketLease(ctx); err != nil {
+			err = fs.renewBucketLease(ctx)
+			var leased bool
+			shard, leased, _ = fs.bucketShards.get(bucket)
+			if err != nil && leased && pb.ServerAddress(shard.GetOwner()).Equals(fs.option.Host) {
+				return fs.filer.Store.KvGet(ctx, key) // the change was not of this bucket
+			}
+			if err != nil {
 				return nil, err
 			}
-			shard, _, _ = fs.bucketShards.get(bucket)
 		}
 		// the caller knows this owner, and asks it as well
 		isKnown := shard.GetVersion() <= asked && !pb.ServerAddress(shard.GetOwner()).Equals(fs.option.Host)
