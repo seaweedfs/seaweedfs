@@ -1856,9 +1856,9 @@ In every v1.1.x:
   volume server was stopped just after SeaweedFS had grown new volumes on it. For the test's whole limit of 6 minutes
   the master kept naming that server for new chunks, and every upload failed. What in SeaweedFS causes it is not
   proven, and nothing seen puts a limit on how long it can last.
-  - **What you see:** the holder logs a WARN `cuts failing: code=remote_unavailable`, whose cause ends in
-    `connection refused` (or a timeout) at one volume server's address, although the filer answers and other volume
-    servers are up. It logs one WARN per unbroken run of failures with the same code, and `Repeats` counts that run. On
+  - **What you see:** the holder logs a WARN `cuts failing: code=cut_stalled` (no upload of the cut succeeded
+    within its progress window, 5 minutes) or `code=remote_unavailable`. Its cause names `connection refused` (or a
+    timeout) at one volume server's address, although the filer answers and other volume servers are up. It logs one WARN per unbroken run of failures with the same code, and `Repeats` counts that run. On
     `/status/durable`, `Chunk.Stats.LastCutFailure` holds `Repeats` and names the same address, and `UnprotectedBytes`
     beside it grows with every guest write. An upload that happens to go to another volume can still succeed, so
     checkpoints may fail only some of the time.
