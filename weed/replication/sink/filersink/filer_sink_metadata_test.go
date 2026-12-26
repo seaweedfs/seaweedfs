@@ -115,6 +115,7 @@ func TestKeepStrongerObjectLock(t *testing.T) {
 		{"source raises the mode", lock(mode, comp, until, at(7)), lock(mode, gov, until, at(7)), comp, at(7), ""},
 		{"compliance to day 7 and governance to day 8", lock(mode, gov, until, at(8)), lock(mode, comp, until, at(7)), comp, at(8), ""},
 		{"expired compliance does not raise a new retention", lock(mode, gov, until, at(8)), lock(mode, comp, until, at(-1)), gov, at(8), ""},
+		{"expired source compliance does not raise a running retention", lock(mode, comp, until, at(-1)), lock(mode, gov, until, at(8)), gov, at(8), ""},
 		{"source drops the lock", lock(), lock(mode, gov, until, at(7)), gov, at(7), ""},
 		{"empty source mode keeps a running mode", lock(mode, "", until, at(8)), lock(mode, gov, until, at(7)), gov, at(7), ""},
 		{"invalid source mode keeps a running compliance", lock(mode, "compliance", until, at(6)), lock(mode, comp, until, at(7)), comp, at(7), ""},

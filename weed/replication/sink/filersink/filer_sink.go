@@ -1201,8 +1201,9 @@ func keepStrongerObjectLock(source, destination map[string][]byte, now time.Time
 		if destinationUntil > sourceUntil {
 			merged[untilKey] = destination[untilKey]
 		}
-		// an expired COMPLIANCE retention must not turn a later GOVERNANCE one into COMPLIANCE
-		if lockModeRank(destination[modeKey]) > lockModeRank(source[modeKey]) && time.Unix(destinationUntil, 0).After(now) {
+		// an expired COMPLIANCE retention on either side must not turn a later GOVERNANCE one into COMPLIANCE
+		sourceRuns, destinationRuns := time.Unix(sourceUntil, 0).After(now), time.Unix(destinationUntil, 0).After(now)
+		if destinationRuns && (!sourceRuns || lockModeRank(destination[modeKey]) > lockModeRank(source[modeKey])) {
 			merged[modeKey] = destination[modeKey]
 		}
 	case destinationRetains || (!sourceRetains && (destinationHasMode || destinationHasUntil)):
