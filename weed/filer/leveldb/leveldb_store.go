@@ -32,6 +32,7 @@ func init() {
 }
 
 type LevelDBStore struct {
+	leveldb_handle.Transactions
 	db *leveldb_handle.DB
 }
 
@@ -63,25 +64,6 @@ func (store *LevelDBStore) initialize(dir string) (err error) {
 	return
 }
 
-func (store *LevelDBStore) BeginTransaction(ctx context.Context) (context.Context, error) {
-	return ctx, nil
-}
-func (store *LevelDBStore) CommitTransaction(ctx context.Context) error {
-	return nil
-}
-func (store *LevelDBStore) RollbackTransaction(ctx context.Context) error {
-	return nil
-}
-
-var syncWriteOptions = &opt.WriteOptions{Sync: true}
-
-func writeOptions(ctx context.Context) *opt.WriteOptions {
-	if filer.SyncWrite(ctx) {
-		return syncWriteOptions
-	}
-	return nil
-}
-
 func (store *LevelDBStore) InsertEntry(ctx context.Context, entry *filer.Entry) (err error) {
 	key := genKey(entry.DirAndName())
 
@@ -94,7 +76,7 @@ func (store *LevelDBStore) InsertEntry(ctx context.Context, entry *filer.Entry) 
 		value = weed_util.MaybeGzipData(value)
 	}
 
-	err = store.db.Put(key, value, writeOptions(ctx))
+	err = store.Write(ctx, store.db, [][]byte{key}, [][]byte{value})
 
 	if err != nil {
 		return fmt.Errorf("persisting %s : %v", entry.FullPath, err)
@@ -150,12 +132,12 @@ func (store *LevelDBStore) BatchDeleteEntries(ctx context.Context, paths []weed_
 		return nil
 	}
 
-	batch := new(leveldb.Batch)
+	keys := make([][]byte, 0, len(paths))
 	for _, fullpath := range paths {
-		batch.Delete(genKey(fullpath.DirAndName()))
+		keys = append(keys, genKey(fullpath.DirAndName()))
 	}
 
-	if err := store.db.Write(batch, writeOptions(ctx)); err != nil {
+	if err := store.Write(ctx, store.db, keys, make([][]byte, len(keys))); err != nil {
 		return fmt.Errorf("batch delete: %w", err)
 	}
 
@@ -165,7 +147,7 @@ func (store *LevelDBStore) BatchDeleteEntries(ctx context.Context, paths []weed_
 func (store *LevelDBStore) FindEntry(ctx context.Context, fullpath weed_util.FullPath) (entry *filer.Entry, err error) {
 	key := genKey(fullpath.DirAndName())
 
-	data, err := store.db.Get(key, nil)
+	data, err := store.Get(ctx, store.db, key)
 
 	if err == leveldb.ErrNotFound {
 		return nil, filer_pb.ErrNotFound
@@ -190,7 +172,7 @@ func (store *LevelDBStore) FindEntry(ctx context.Context, fullpath weed_util.Ful
 func (store *LevelDBStore) DeleteEntry(ctx context.Context, fullpath weed_util.FullPath) (err error) {
 	key := genKey(fullpath.DirAndName())
 
-	err = store.db.Delete(key, writeOptions(ctx))
+	err = store.Write(ctx, store.db, [][]byte{key}, [][]byte{nil})
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
@@ -200,29 +182,21 @@ func (store *LevelDBStore) DeleteEntry(ctx context.Context, fullpath weed_util.F
 
 func (store *LevelDBStore) DeleteFolderChildren(ctx context.Context, fullpath weed_util.FullPath) (err error) {
 
-	batch := new(leveldb.Batch)
-
 	directoryPrefix := genDirectoryKeyPrefix(fullpath, "")
+	var keys [][]byte
+
 	// Bounded, or the iterator walks deleted keys past the directory up to the next live one.
-	iter := store.db.NewIterator(leveldb_util.BytesPrefix(directoryPrefix), nil)
-	for iter.Next() {
-		key := iter.Key()
-		if !bytes.HasPrefix(key, directoryPrefix) {
-			break
+	err = store.Scan(ctx, store.db, leveldb_util.BytesPrefix(directoryPrefix), func(key, value []byte) bool {
+		if getNameFromKey(key) != "" {
+			keys = append(keys, bytes.Clone(key))
 		}
-		fileName := getNameFromKey(key)
-		if fileName == "" {
-			continue
-		}
-		batch.Delete([]byte(genKey(string(fullpath), fileName)))
-	}
-	iterErr := iter.Error()
-	iter.Release()
-	if iterErr != nil {
-		return fmt.Errorf("delete %s : %v", fullpath, iterErr)
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
 
-	err = store.db.Write(batch, writeOptions(ctx))
+	err = store.Write(ctx, store.db, keys, make([][]byte, len(keys)))
 
 	if err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
@@ -247,48 +221,40 @@ func (store *LevelDBStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 	if end != nil && bytes.Compare(lastFileStart, end) >= 0 {
 		return lastFileName, nil
 	}
-	iter := store.db.NewIterator(&leveldb_util.Range{Start: lastFileStart, Limit: end}, nil)
 	decode := filer.ListedEntryDecoder(ctx)
-	for iter.Next() {
-		key := iter.Key()
-		if !bytes.HasPrefix(key, directoryPrefix) {
-			break
-		}
+	scanErr := store.Scan(ctx, store.db, &leveldb_util.Range{Start: lastFileStart, Limit: end}, func(key, value []byte) bool {
 		fileName := getNameFromKey(key)
 		if fileName == "" {
-			continue
+			return true
 		}
 		if fileName == startFileName && !includeStartFile {
-			continue
+			return true
 		}
 		limit--
 		if limit < 0 {
-			break
+			return false
 		}
 		lastFileName = fileName
 		entry := &filer.Entry{
 			FullPath: weed_util.NewFullPath(string(dirPath), fileName),
 		}
-		if decodeErr := decode(entry, weed_util.MaybeDecompressData(iter.Value())); decodeErr != nil {
+
+		if decodeErr := decode(entry, weed_util.MaybeDecompressData(value)); decodeErr != nil {
 			err = decodeErr
 			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
-			break
+			return false
 		}
 
 		resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
 		if resEachEntryFuncErr != nil {
 			err = fmt.Errorf("failed to process eachEntryFunc: %w", resEachEntryFuncErr)
-			break
+			return false
 		}
-
-		if !resEachEntryFunc {
-			break
-		}
-	}
+		return resEachEntryFunc
+	})
 	if err == nil {
-		err = iter.Error()
+		err = scanErr
 	}
-	iter.Release()
 
 	return lastFileName, err
 }
