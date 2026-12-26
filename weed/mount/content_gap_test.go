@@ -482,6 +482,52 @@ func TestAppendFsyncWhileAPeerKeepsChangingAttributes(t *testing.T) {
 	}
 }
 
+// The periodic flush follows such a file as well, and holds the handle's locks
+// meanwhile. When each send takes long it gives up within the time that a close
+// has for its commit, and the file is saved by a later flush.
+func TestPeriodicFlushFollowsAPeerForALimitedTime(t *testing.T) {
+	budget := metadataFlushTimeout
+	metadataFlushTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { metadataFlushTimeout = budget })
+
+	base := attributeAppendEntry(1)
+	peer := &g6ConditionalPeer{entry: proto.Clone(base).(*filer_pb.Entry)}
+	made, quiet := 0, false
+	peer.beforeCreate = func(context.Context) {
+		peer.mu.Lock()
+		defer peer.mu.Unlock()
+		if !quiet {
+			time.Sleep(20 * time.Millisecond)
+			made++
+			peer.entry.Extended["peer"] = []byte(fmt.Sprint(made))
+		}
+	}
+	w, handle := g6AppendHandle(t, peer, base, 900)
+	body := bytes.Repeat([]byte{'A'}, 256)
+	if n, code := w.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: 256, Size: 256}, body); n != 256 || code != fuse.OK {
+		t.Fatal(n, code)
+	}
+	if err := w.flushFileMetadata(w.GetHandle(FileHandleId(handle))); err == nil {
+		t.Fatal("the flush saved a file that never held still")
+	}
+	peer.mu.Lock()
+	if made < 2 || made > 10 {
+		t.Errorf("the flush was sent %d times, want a few in its 100ms", made)
+	}
+	quiet = true
+	peer.mu.Unlock()
+
+	metadataFlushTimeout = budget
+	if code := w.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle}); code != fuse.OK {
+		t.Fatal(code)
+	}
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	if want := append(bytes.Repeat([]byte{'O'}, 256), body...); !bytes.Equal(g6StoredBytes(t, peer), want) {
+		t.Errorf("the file has %d bytes, want %d", len(g6StoredBytes(t, peer)), len(want))
+	}
+}
+
 func TestPositionalSparseWriteStillPublishes(t *testing.T) {
 	base := attributeAppendEntry(1)
 	peer := &g6ConditionalPeer{entry: proto.Clone(base).(*filer_pb.Entry)}
