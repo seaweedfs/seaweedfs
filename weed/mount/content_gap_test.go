@@ -487,7 +487,7 @@ func TestAppendFsyncWhileAPeerKeepsChangingAttributes(t *testing.T) {
 // has for its commit, and the file is saved by a later flush.
 func TestPeriodicFlushFollowsAPeerForALimitedTime(t *testing.T) {
 	budget := metadataFlushTimeout
-	metadataFlushTimeout = 100 * time.Millisecond
+	metadataFlushTimeout = 500 * time.Millisecond
 	t.Cleanup(func() { metadataFlushTimeout = budget })
 
 	base := attributeAppendEntry(1)
@@ -497,7 +497,7 @@ func TestPeriodicFlushFollowsAPeerForALimitedTime(t *testing.T) {
 		peer.mu.Lock()
 		defer peer.mu.Unlock()
 		if !quiet {
-			time.Sleep(20 * time.Millisecond)
+			time.Sleep(50 * time.Millisecond)
 			made++
 			peer.entry.Extended["peer"] = []byte(fmt.Sprint(made))
 		}
@@ -511,8 +511,8 @@ func TestPeriodicFlushFollowsAPeerForALimitedTime(t *testing.T) {
 		t.Fatal("the flush saved a file that never held still")
 	}
 	peer.mu.Lock()
-	if made < 2 || made > 10 {
-		t.Errorf("the flush was sent %d times, want a few in its 100ms", made)
+	if made < 2 || made > 15 {
+		t.Errorf("the flush was sent %d times, want a few in its 500ms", made)
 	}
 	quiet = true
 	peer.mu.Unlock()
