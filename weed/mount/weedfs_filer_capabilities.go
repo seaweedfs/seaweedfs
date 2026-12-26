@@ -46,13 +46,13 @@ func (wfs *WFS) filerHasCapability(ctx context.Context, name string) (bool, erro
 	return slices.Contains(caps.names, name), nil
 }
 
-// everyFilerHasCapability is filerHasCapability for what does its harm before
-// the reply tells of a filer without it. The filers can share an address, and
-// the request can go to another one than the filer that was asked, so all of
-// them must have name. A list that says so is read again after filerCapsRecheck
+// everyFilerChecksNoReplace says whether no filer takes a RENAME_NOREPLACE for a
+// plain rename, which has replaced the target before the reply tells of it. The
+// filers can share an address, and the request can go to another one than the
+// filer that was asked. A list that says so is read again after filerCapsRecheck
 // as well: one of them can be replaced by an older one. It is kept apart from
 // filerCaps, whose names stay.
-func (wfs *WFS) everyFilerHasCapability(ctx context.Context, name string) (bool, error) {
+func (wfs *WFS) everyFilerChecksNoReplace(ctx context.Context) (bool, error) {
 	caps := wfs.everyFilerCaps.Load()
 	if caps == nil || time.Since(caps.readAt) >= filerCapsRecheck {
 		var err error
@@ -61,7 +61,15 @@ func (wfs *WFS) everyFilerHasCapability(ctx context.Context, name string) (bool,
 		}
 		wfs.everyFilerCaps.Store(caps)
 	}
-	return slices.Contains(caps.names, filer_pb.OfEveryFiler(name)), nil
+	has := func(name string) bool { return slices.Contains(caps.names, name) }
+	if has(filer_pb.CapabilityCreateChecksDirectory) {
+		// It tells of the others, at first only of this capability, which is
+		// newer than the check.
+		return has(filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace)) ||
+			has(filer_pb.OfEveryFiler(filer_pb.CapabilityCreateChecksDirectory)), nil
+	}
+	// 4.58 and 4.59 check, and tell of themselves only.
+	return has(filer_pb.CapabilityRenameNoReplace), nil
 }
 
 func (wfs *WFS) readFilerCapabilities(ctx context.Context) (*filerCapabilities, error) {

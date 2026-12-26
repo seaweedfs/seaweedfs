@@ -41,7 +41,7 @@ func newNoReplaceRename(t *testing.T, capabilities ...string) (*WFS, *renameRace
 
 // RENAME_NOREPLACE onto an existing name: EEXIST, and both files stay.
 func TestNoReplaceRenameOntoExistingTargetFails(t *testing.T) {
-	wfs, fake, dir := newNoReplaceRename(t, filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace))
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
 	if got := renameWithFlags(wfs, dir, "a", "b", RenameNoReplace); got != fuse.Status(syscall.EEXIST) {
 		t.Fatalf("RENAME_NOREPLACE onto b = %v, want EEXIST", got)
 	}
@@ -53,7 +53,7 @@ func TestNoReplaceRenameOntoExistingTargetFails(t *testing.T) {
 // RENAME_NOREPLACE to a free name moves the file, and the request asks the
 // filer to check.
 func TestNoReplaceRenameToFreeNameMoves(t *testing.T) {
-	wfs, fake, dir := newNoReplaceRename(t, filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace))
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
 	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.OK {
 		t.Fatalf("RENAME_NOREPLACE to a free name = %v, want OK", got)
 	}
@@ -68,18 +68,30 @@ func TestNoReplaceRenameToFreeNameMoves(t *testing.T) {
 // A filer without the check would replace the target: EINVAL before anything is
 // sent, so no rename happened. It can be another one than the filer that was
 // asked, as they can share an address.
-func TestNoReplaceRenameToFilerWithoutCheckIsRefusedBeforeSending(t *testing.T) {
-	for name, capabilities := range map[string][]string{
-		"no filer checks":         nil,
-		"only the asked one does": {filer_pb.CapabilityRenameNoReplace},
+func TestNoReplaceRenameIsSentOnlyIfEveryFilerChecks(t *testing.T) {
+	const checks, looks = filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityCreateChecksDirectory
+	for _, tc := range []struct {
+		name         string
+		capabilities []string
+		sent         bool
+	}{
+		{"an older filer", nil, false},
+		{"a newer filer beside an older one", []string{checks, looks}, false},
+		{"newer filers", []string{checks, looks, filer_pb.OfEveryFiler(checks)}, true},
+		{"filers that all have what is newer than the check", []string{checks, looks, filer_pb.OfEveryFiler(looks)}, true},
+		{"a filer that does not tell of the others", []string{checks}, true},
 	} {
-		t.Run(name, func(t *testing.T) {
-			wfs, fake, dir := newNoReplaceRename(t, capabilities...)
-			if got := renameWithFlags(wfs, dir, "a", "b", RenameNoReplace); got != fuse.EINVAL {
-				t.Fatalf("RENAME_NOREPLACE to a filer without the check = %v, want EINVAL", got)
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fake, dir := newNoReplaceRename(t, tc.capabilities...)
+			want, renames := fuse.EINVAL, int32(0)
+			if tc.sent {
+				want, renames = fuse.Status(syscall.EEXIST), 1
 			}
-			if got := fake.renames.Load(); got != 0 {
-				t.Fatalf("renames sent = %d, want 0", got)
+			if got := renameWithFlags(wfs, dir, "a", "b", RenameNoReplace); got != want {
+				t.Fatalf("RENAME_NOREPLACE onto b = %v, want %v", got, want)
+			}
+			if got := fake.renames.Load(); got != renames {
+				t.Fatalf("renames sent = %d, want %d", got, renames)
 			}
 			if b := fake.stored("/checkpoints/b"); b.GetAttributes().GetInode() != 22 {
 				t.Fatalf("b = %v, want it as it was", b)
@@ -95,7 +107,7 @@ func TestNoReplaceRenameRereadsCapabilitiesItLacked(t *testing.T) {
 	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EINVAL {
 		t.Fatalf("RENAME_NOREPLACE to a filer without the check = %v, want EINVAL", got)
 	}
-	fake.capabilities = []string{filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace)}
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
 	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EINVAL {
 		t.Fatalf("RENAME_NOREPLACE right after the read = %v, want EINVAL from the kept list", got)
 	}
@@ -108,11 +120,11 @@ func TestNoReplaceRenameRereadsCapabilitiesItLacked(t *testing.T) {
 // A filer replaced by an older one under a running mount: the list read before
 // it had the check, and is read again once it is filerCapsRecheck old.
 func TestNoReplaceRenameRereadsCapabilitiesItHad(t *testing.T) {
-	wfs, fake, dir := newNoReplaceRename(t, filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace))
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
 	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.OK {
 		t.Fatalf("RENAME_NOREPLACE to a free name = %v, want OK", got)
 	}
-	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityCreateChecksDirectory}
 	wfs.everyFilerCaps.Load().readAt = time.Now().Add(-filerCapsRecheck)
 	if got := renameWithFlags(wfs, dir, "c", "b", RenameNoReplace); got != fuse.EINVAL {
 		t.Fatalf("RENAME_NOREPLACE after a filer was replaced by an older one = %v, want EINVAL", got)
@@ -125,8 +137,7 @@ func TestNoReplaceRenameRereadsCapabilitiesItHad(t *testing.T) {
 // Asking for all filers again leaves alone what the mount has learned of the
 // one it asked before: a reply without the *_checked field takes that back.
 func TestNoReplaceRenameKeepsOtherCapabilities(t *testing.T) {
-	every := filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace)
-	wfs, fake, dir := newNoReplaceRename(t, every, filer_pb.CapabilityAppendConditions)
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityAppendConditions)
 	hasAppend := func() bool {
 		has, err := wfs.filerHasCapability(context.Background(), filer_pb.CapabilityAppendConditions)
 		return has && err == nil
@@ -134,7 +145,7 @@ func TestNoReplaceRenameKeepsOtherCapabilities(t *testing.T) {
 	if !hasAppend() {
 		t.Fatal("the filer's capability was not read")
 	}
-	fake.capabilities = []string{every}
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
 	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.OK {
 		t.Fatalf("RENAME_NOREPLACE to a free name = %v, want OK", got)
 	}
@@ -146,7 +157,7 @@ func TestNoReplaceRenameKeepsOtherCapabilities(t *testing.T) {
 // A filer whose capabilities cannot be read is not one without the check:
 // EIO, not the EINVAL that sends the caller to a lookup-then-rename fallback.
 func TestNoReplaceRenameWhenCapabilitiesCannotBeReadFails(t *testing.T) {
-	wfs, fake, dir := newNoReplaceRename(t, filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace))
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
 	fake.capabilitiesErr = status.Error(codes.Internal, "configuration read failed")
 	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EIO {
 		t.Fatalf("RENAME_NOREPLACE with unreadable capabilities = %v, want EIO", got)
@@ -164,7 +175,7 @@ func TestNoReplaceRenameWhenCapabilitiesCannotBeReadFails(t *testing.T) {
 // rename ran, so the mount applies it to its own names and reports EIO, not
 // EINVAL (which says nothing happened).
 func TestNoReplaceRenameReplyWithoutCheckedFieldFails(t *testing.T) {
-	wfs, fake, dir := newNoReplaceRename(t, filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace))
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
 	fake.uncheckedReply = true
 	inode := wfs.inodeToPath.Lookup("/checkpoints/a", time.Now().Unix(), false, false, 11, true)
 	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EIO {
@@ -179,7 +190,7 @@ func TestNoReplaceRenameReplyWithoutCheckedFieldFails(t *testing.T) {
 // subdirectory counts move with it, as for a checked one.
 func TestNoReplaceRenameReplyWithoutCheckedFieldMovesSubdirCounts(t *testing.T) {
 	wfs, fake, checkpoints, final := newRenameRaceWFS(t)
-	fake.capabilities = []string{filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace)}
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
 	fake.uncheckedReply = true
 	fake.mu.Lock()
 	fake.entries["/checkpoints/d"] = &filer_pb.Entry{Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(0o755 | 1<<31), Uid: 123, Gid: 456, Mtime: 1, Crtime: 1, Inode: 33}}
@@ -215,7 +226,7 @@ func TestPlainRenameAsksForNoCheck(t *testing.T) {
 // before the change moved nothing, so that flush still publishes the change
 // under the name: read back through the filer.
 func TestRefusedNoReplaceRenameKeepsWritebackFlush(t *testing.T) {
-	wfs, fake, dir := newNoReplaceRename(t, filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace))
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
 	wfs.option.WritebackCache = true
 	inode := wfs.inodeToPath.Lookup("/checkpoints/a", time.Now().Unix(), false, false, 11, true)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, fake.stored("/checkpoints/a"), 0, 0, false)
@@ -239,7 +250,7 @@ func TestRefusedNoReplaceRenameKeepsWritebackFlush(t *testing.T) {
 // With the writeback cache, a change made through a handle left open across
 // a rename is published by the deferred flush after close, under the new name.
 func TestRenamedOpenHandleKeepsWritebackFlush(t *testing.T) {
-	wfs, fake, dir := newNoReplaceRename(t, filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace))
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
 	wfs.option.WritebackCache = true
 	inode := wfs.inodeToPath.Lookup("/checkpoints/a", time.Now().Unix(), false, false, 11, true)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, fake.stored("/checkpoints/a"), 0, 0, false)
@@ -287,7 +298,7 @@ func TestRenameOutcomeDecidesSourceMark(t *testing.T) {
 		{"store write failed", 0, "c", func(f *renameRaceFiler) { f.failRenames = true }, fuse.EIO, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			wfs, fake, dir := newNoReplaceRename(t, filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace))
+			wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
 			inode := wfs.inodeToPath.Lookup("/checkpoints/a", time.Now().Unix(), false, false, 11, true)
 			fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, fake.stored("/checkpoints/a"), 0, 0, false)
 			fh.RememberPath("/checkpoints/a")
@@ -330,7 +341,7 @@ func changeAndClose(wfs *WFS, fh *FileHandle) {
 // moves the file settles the mark, so the change made after it is published
 // under the new name.
 func TestRenameRetryAfterUnreadableFailureKeepsWritebackFlush(t *testing.T) {
-	wfs, fake, dir := newNoReplaceRename(t, filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace))
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
 	fh := openWritebackHandle(t, wfs, fake, "/checkpoints/a", 11)
 	fake.mu.Lock()
 	fake.failRenames = true
@@ -355,7 +366,7 @@ func TestRenameRetryAfterUnreadableFailureKeepsWritebackFlush(t *testing.T) {
 // whichever answer comes first.
 func TestRefusedConcurrentRenamesKeepWritebackFlush(t *testing.T) {
 	wfs, fake, checkpoints, final := newRenameRaceWFS(t)
-	fake.capabilities = []string{filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace)}
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
 	file := func(name string, inode uint64) *filer_pb.Entry {
 		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 123, Gid: 456, Mtime: 1, Crtime: 1, Inode: inode}}
 	}
@@ -410,7 +421,7 @@ func TestDeferredFlushDuringRenameWaitsForItsOutcome(t *testing.T) {
 		{"store write failed", 0, "c", true, fuse.EIO, "/checkpoints/a", 0o644},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			wfs, fake, dir := newNoReplaceRename(t, filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace))
+			wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
 			fake.mu.Lock()
 			fake.failRenames = tc.fail
 			fake.mu.Unlock()
@@ -480,7 +491,7 @@ func TestRenameRefusalNamesItsPath(t *testing.T) {
 // failed unreadably is at the filer waits for the retry, then publishes under
 // the name it left.
 func TestDeferredFlushDuringRenameRetryWaitsForItsOutcome(t *testing.T) {
-	wfs, fake, dir := newNoReplaceRename(t, filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace))
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
 	fh := openWritebackHandle(t, wfs, fake, "/checkpoints/a", 11)
 	fake.mu.Lock()
 	fake.failRenames = true

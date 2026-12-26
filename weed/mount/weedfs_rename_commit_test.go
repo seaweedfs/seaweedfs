@@ -184,7 +184,7 @@ func TestRenameConflictIsNotReadFromAPath(t *testing.T) {
 // have been answered by a filer that does not say so.
 func TestRenameSentAgainIsCheckedByItsLastAnswer(t *testing.T) {
 	wfs, fake, dirInode, runInode, _ := newRenameCommitWFS(t)
-	fake.capabilities = []string{filer_pb.OfEveryFiler(filer_pb.CapabilityRenameNoReplace)}
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
 	fake.uncheckedReply = true
 	fake.beforeCommit = func() error {
 		if fake.renames.Load() > 1 {

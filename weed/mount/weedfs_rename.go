@@ -587,7 +587,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// is one. A filer that cannot be asked is not one without the check: EINVAL
 	// would send the caller to a lookup-then-rename fallback.
 	if in.Flags == RenameNoReplace {
-		if checks, err := wfs.everyFilerHasCapability(ctx, filer_pb.CapabilityRenameNoReplace); err != nil {
+		if checks, err := wfs.everyFilerChecksNoReplace(ctx); err != nil {
 			glog.V(0).Infof("Rename %s => %s: read the filer's capabilities: %v", oldPath, newPath, err)
 			return fuse.EIO
 		} else if !checks {
