@@ -10,7 +10,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
@@ -21,6 +23,7 @@ type namingFiler struct {
 	signature int32
 	server    *grpc.Server
 	calls     atomic.Int32
+	failing   atomic.Bool // streams end before their first answer
 
 	mu    sync.Mutex
 	owner *namingFiler
@@ -50,6 +53,9 @@ func (f *namingFiler) LookupDirectoryEntry(ctx context.Context, _ *filer_pb.Look
 
 func (f *namingFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.calls.Add(1)
+	if f.failing.Load() {
+		return status.Error(codes.Unavailable, "going away")
+	}
 	return stream.Send(&filer_pb.ListEntriesResponse{SnapshotTsNs: int64(f.signature)})
 }
 
@@ -161,7 +167,7 @@ func TestClientListsAtTheFilerOnceTheOwnerIsOutOfReach(t *testing.T) {
 		return err == nil && by == int64(owner.signature)
 	}, 5*time.Second, 5*time.Millisecond)
 
-	owner.server.Stop()
+	owner.failing.Store(true)
 	for range 20 {
 		by, err := list()
 		require.NoError(t, err)

@@ -178,11 +178,12 @@ func (o *bucketOwners) stream(ctx context.Context, desc *grpc.StreamDesc, cc *gr
 // ownerStream opens the stream of a call once its request says where to.
 type ownerStream struct {
 	grpc.ClientStream
-	owners        *bucketOwners
-	ctx           context.Context
-	open          func(*grpc.ClientConn) (grpc.ClientStream, error)
-	bucket, owner string
-	received      bool
+	owners           *bucketOwners
+	ctx              context.Context
+	open             func(*grpc.ClientConn) (grpc.ClientStream, error)
+	bucket, owner    string
+	req              any
+	closed, received bool
 }
 
 func (s *ownerStream) Context() context.Context {
@@ -190,29 +191,39 @@ func (s *ownerStream) Context() context.Context {
 }
 
 func (s *ownerStream) SendMsg(m any) (err error) {
-	if s.ClientStream == nil {
-		var conn *grpc.ClientConn
-		if s.bucket, s.owner = s.owners.owner(m); s.owner != "" {
-			cached, err := getOrCreateConnection(s.owner, false, s.owners.opts...)
-			if err != nil {
-				return err
-			}
-			conn = cached.ClientConn
-		}
-		if s.ClientStream, err = s.open(conn); s.owner != "" && status.Code(err) == codes.Unavailable {
-			s.check(err)
-			s.owner = ""
-			s.ClientStream, err = s.open(nil)
-		}
-		if err != nil {
-			return s.check(err)
-		}
+	if s.ClientStream != nil {
+		return s.ClientStream.SendMsg(m)
 	}
-	return s.ClientStream.SendMsg(m)
+	s.req = m
+	var conn *grpc.ClientConn
+	if s.bucket, s.owner = s.owners.owner(m); s.owner != "" {
+		cached, err := getOrCreateConnection(s.owner, false, s.owners.opts...)
+		if err != nil {
+			return err
+		}
+		conn = cached.ClientConn
+	}
+	if s.ClientStream, err = s.open(conn); err == nil {
+		err = s.ClientStream.SendMsg(m)
+	}
+	if s.owner != "" && status.Code(err) == codes.Unavailable {
+		return s.reopen(err)
+	}
+	return s.check(err)
+}
+
+func (s *ownerStream) CloseSend() error {
+	s.closed = true
+	return s.ClientStream.CloseSend()
 }
 
 func (s *ownerStream) RecvMsg(m any) error {
 	err := s.ClientStream.RecvMsg(m)
+	if !s.received && s.owner != "" && status.Code(err) == codes.Unavailable {
+		if err = s.reopen(err); err == nil {
+			err = s.ClientStream.RecvMsg(m)
+		}
+	}
 	if !s.received {
 		if header, headerErr := s.Header(); headerErr == nil {
 			s.owners.learn(s.ctx, header)
@@ -220,6 +231,19 @@ func (s *ownerStream) RecvMsg(m any) error {
 	}
 	s.received = true
 	return s.check(err)
+}
+
+// reopen sends the call to the filer, as the owner could not take it.
+func (s *ownerStream) reopen(err error) error {
+	s.check(err)
+	s.owner = ""
+	if s.ClientStream, err = s.open(nil); err != nil {
+		return err
+	}
+	if err = s.ClientStream.SendMsg(s.req); err == nil && s.closed {
+		err = s.ClientStream.CloseSend()
+	}
+	return err
 }
 
 func (s *ownerStream) check(err error) error {
