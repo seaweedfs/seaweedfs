@@ -73,7 +73,7 @@ func (fs *FilerServer) copy(ctx context.Context, w http.ResponseWriter, r *http.
 		return
 	}
 
-	srcEntry, err := fs.filer.FindEntry(ctx, srcPath)
+	srcEntry, err := fs.findEntryAtOwner(fs.withHTTPForwardAuthContext(ctx, r), srcPath)
 	if err != nil {
 		err = fmt.Errorf("failed to get src entry '%s': %w", src, err)
 		writeJsonError(w, r, http.StatusBadRequest, err)
