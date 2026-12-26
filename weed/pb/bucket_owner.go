@@ -81,10 +81,15 @@ func (o *bucketOwners) owner(req any) (bucket, owner string) {
 	return bucket, o.owners[bucket]
 }
 
-func (o *bucketOwners) forget(bucket string) {
+// forget sends bucket to the filer again, and owner is checked anew only after
+// an interval, as answers keep naming it.
+func (o *bucketOwners) forget(bucket, owner string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	delete(o.owners, bucket)
+	if check := o.checks[owner]; check != nil {
+		check.at, check.reached = time.Now(), false
+	}
 }
 
 // learn takes the owner from the header of an answer, once it was reached: its
@@ -151,7 +156,7 @@ func (o *bucketOwners) unary(ctx context.Context, method string, req, reply any,
 			o.learn(ctx, header)
 			return err
 		}
-		o.forget(bucket)
+		o.forget(bucket, owner)
 	}
 	err := invoker(ctx, method, req, reply, cc, opts...)
 	o.learn(ctx, header)
@@ -219,7 +224,7 @@ func (s *ownerStream) RecvMsg(m any) error {
 
 func (s *ownerStream) check(err error) error {
 	if s.owner != "" && status.Code(err) == codes.Unavailable {
-		s.owners.forget(s.bucket)
+		s.owners.forget(s.bucket, s.owner)
 		InvalidateGrpcConnection(s.owner)
 	}
 	return err

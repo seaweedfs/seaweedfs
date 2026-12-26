@@ -168,3 +168,21 @@ func TestClientListsAtTheFilerOnceTheOwnerIsOutOfReach(t *testing.T) {
 		require.Equal(t, int64(filer.signature), by)
 	}
 }
+
+func TestOwnerOutOfReachIsCheckedAgainOnlyAfterAnInterval(t *testing.T) {
+	owner, filer := startNamingFiler(t, 1), startNamingFiler(t, 2)
+	o := &bucketOwners{filer: filer.address.ToGrpcAddress(), opts: []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	header := BucketOwnerHeader("/buckets/b", owner.address, owner.signature)
+	known := func() bool {
+		o.mu.RLock()
+		defer o.mu.RUnlock()
+		return o.owners["/buckets/b"] != ""
+	}
+	ctx := context.Background()
+	o.learn(ctx, header)
+	require.Eventually(t, known, 5*time.Second, 5*time.Millisecond)
+
+	o.forget("/buckets/b", owner.address.ToGrpcAddress())
+	o.learn(ctx, header)
+	require.False(t, known())
+}
