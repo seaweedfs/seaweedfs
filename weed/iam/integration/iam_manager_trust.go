@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 )
 
 // ErrTrustPolicyDenied is wrapped when a role's trust policy does not admit
@@ -48,7 +49,7 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 		Resource:  roleArn,
 		RequestContext: map[string]interface{}{
 			"principal":        principalArn,
-			"aws:PrincipalArn": principalArn,
+			"aws:PrincipalArn": policy_engine.PrincipalArn(principalArn),
 		},
 	}
 

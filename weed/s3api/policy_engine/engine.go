@@ -399,6 +399,19 @@ func SubstituteVariables(pattern string, context map[string][]string, claims map
 	return result
 }
 
+// PrincipalArn returns the aws:PrincipalArn of a principal. A role session
+// reports the role it assumed, as AWS does, not the session ARN.
+func PrincipalArn(principal string) string {
+	parts := strings.SplitN(principal, ":", 6)
+	if len(parts) == 6 && parts[2] == "sts" {
+		if session := strings.Split(parts[5], "/"); len(session) >= 3 && session[0] == "assumed-role" {
+			parts[2], parts[3], parts[5] = "iam", "", "role/"+strings.Join(session[1:len(session)-1], "/")
+			return strings.Join(parts, ":")
+		}
+	}
+	return principal
+}
+
 // ExtractPrincipalVariables extracts policy variables from a principal ARN
 func ExtractPrincipalVariables(principal string) map[string][]string {
 	vars := make(map[string][]string)
@@ -408,12 +421,13 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 		return vars
 	}
 
+	vars["aws:PrincipalArn"] = []string{PrincipalArn(principal)}
+
 	// Parse ARN: arn:aws:service::account:resource
 	parts := strings.Split(principal, ":")
 	if len(parts) < 6 {
 		return vars
 	}
-	vars["aws:PrincipalArn"] = []string{principal}
 
 	account := parts[4]      // account ID
 	resourcePart := parts[5] // user/username or assumed-role/role/session

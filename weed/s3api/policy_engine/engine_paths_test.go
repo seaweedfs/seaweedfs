@@ -36,7 +36,7 @@ func TestExtractPrincipalVariablesWithPaths(t *testing.T) {
 			name:      "Assumed Role with path",
 			principal: "arn:aws:sts::123456789012:assumed-role/service-role/MyRole/session-name",
 			expected: map[string][]string{
-				"aws:PrincipalArn":     {"arn:aws:sts::123456789012:assumed-role/service-role/MyRole/session-name"},
+				"aws:PrincipalArn":     {"arn:aws:iam::123456789012:role/service-role/MyRole"},
 				"aws:PrincipalAccount": {"123456789012"},
 				"aws:principaltype":    {"AssumedRole"},
 			},

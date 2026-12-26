@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
@@ -244,5 +245,58 @@ func TestTrustPolicyPlainStringPrincipal(t *testing.T) {
 	err = iamManager.ValidateTrustPolicyForPrincipal(ctx, roleArn2, "arn:aws:iam::000000000000:user/other")
 	if assert.Error(t, err, "Non-matching plain string principal should deny user") {
 		assert.Contains(t, err.Error(), "trust policy denies access")
+	}
+}
+
+// A role session's aws:PrincipalArn is its role's ARN, while a Principal still
+// names the session itself.
+func TestTrustPolicyRoleSessionPrincipalArn(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	ctx := context.Background()
+
+	const (
+		readerSession = "arn:aws:sts::000000000000:assumed-role/Reader/s1"
+		otherSession  = "arn:aws:sts::000000000000:assumed-role/Other/s1"
+	)
+	tests := []struct {
+		name      string
+		statement policy.Statement
+		allowed   []string
+		denied    []string
+	}{
+		{
+			name: "ArnLike on the role ARN",
+			statement: policy.Statement{Effect: "Allow", Principal: map[string]interface{}{"AWS": "*"}, Action: []string{"sts:AssumeRole"},
+				Condition: map[string]map[string]interface{}{"ArnLike": {"aws:PrincipalArn": "arn:aws:iam::*:role/Reader"}}},
+			allowed: []string{readerSession},
+			denied:  []string{otherSession},
+		},
+		{
+			name: "ArnLike on the session ARN",
+			statement: policy.Statement{Effect: "Allow", Principal: map[string]interface{}{"AWS": "*"}, Action: []string{"sts:AssumeRole"},
+				Condition: map[string]map[string]interface{}{"ArnLike": {"aws:PrincipalArn": "arn:aws:sts::*:assumed-role/Reader/*"}}},
+			denied: []string{readerSession, otherSession},
+		},
+		{
+			name:      "Principal naming the session",
+			statement: policy.Statement{Effect: "Allow", Principal: map[string]interface{}{"AWS": readerSession}, Action: []string{"sts:AssumeRole"}},
+			allowed:   []string{readerSession},
+			denied:    []string{otherSession},
+		},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			roleName := fmt.Sprintf("SessionTarget%d", i)
+			require.NoError(t, iamManager.CreateRole(ctx, "", roleName, &RoleDefinition{
+				RoleName:    roleName,
+				TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{tt.statement}},
+			}))
+			for _, principal := range tt.allowed {
+				assert.NoError(t, iamManager.ValidateTrustPolicyForPrincipal(ctx, "arn:aws:iam::role/"+roleName, principal), principal)
+			}
+			for _, principal := range tt.denied {
+				assert.Error(t, iamManager.ValidateTrustPolicyForPrincipal(ctx, "arn:aws:iam::role/"+roleName, principal), principal)
+			}
+		})
 	}
 }
