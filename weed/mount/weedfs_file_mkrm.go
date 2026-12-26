@@ -173,9 +173,19 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 // If the rename was of this very file, it is opened at its new name.
 func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint64, entry *filer_pb.Entry, deferred, appendMode bool, out *fuse.EntryOut) (fh *FileHandle, openFh FileHandleId, existed bool, at util.FullPath, code fuse.Status) {
 	created := path
+	var followed uint64
 	for {
 		wfs.releaseDeletedName(path)
 		inode := wfs.inodeToPath.Lookup(path, entry.Attributes.Crtime, false, false, stored, true)
+		if followed != 0 {
+			// The file's inode, held so far, has the new name still unless the
+			// file moved on and another one took it.
+			wfs.Forget(followed, 1)
+			if inode != followed {
+				wfs.Forget(inode, 1)
+				return nil, 0, false, path, fuse.EIO
+			}
+		}
 		createNamed(inode)
 		wfs.outputPbEntry(out, inode, entry)
 
@@ -201,9 +211,15 @@ func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint
 		// A prior incarnation's deferred flush can still be draining on this
 		// inode; wait for it to release the handle before attaching ours.
 		interrupted := ctx.Err() != nil || again && existed && !wfs.waitForPendingAsyncFlush(ctx, inode)
+		followed = 0
 		if found && !deferred && !interrupted {
+			left := path
 			path, found = wfs.createdFileNow(ctx, path, inode, entry)
 			interrupted = ctx.Err() != nil
+			if path != left && !interrupted {
+				followed = inode
+				continue
+			}
 		}
 		wfs.Forget(inode, 1)
 		if interrupted {

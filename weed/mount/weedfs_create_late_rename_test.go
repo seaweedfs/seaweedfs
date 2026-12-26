@@ -276,6 +276,12 @@ func TestCreateFollowsItsFileRenamedMeanwhile(t *testing.T) {
 				if inode, found := r.wfs.inodeToPath.GetInode("/tmp"); found {
 					t.Errorf("/tmp leads to inode %d, want none", inode)
 				}
+				r.wfs.inodeToPath.RLock()
+				references := r.wfs.inodeToPath.inode2path[fh.inode].nlookup
+				r.wfs.inodeToPath.RUnlock()
+				if references != 1 {
+					t.Errorf("the table counts %d references to the file's inode, want the kernel's one", references)
+				}
 				if code := appendAndFlush(t, r.wfs, fh, 9); code != fuse.OK {
 					t.Fatalf("flush: %v", code)
 				}
@@ -344,48 +350,60 @@ func TestCreateOfItsFileOpenAtItsNewName(t *testing.T) {
 }
 
 // The create finds its file renamed, and before it opens the file at the new
-// name, the file moves on again and another one is opened there: the create
-// leaves that one's handle alone.
+// name, the file moves on again and another one is looked up there, or opened:
+// the create leaves that one alone.
 func TestCreateOfItsFileRenamedAgainBeforeItOpensIt(t *testing.T) {
-	r := newLateRename(t, false)
-	r.deliver()
-	var other *FileHandle
-	r.whenNamed(func() {
-		r.renameAgain("tmp.2")
-		var once sync.Once
-		r.fake.lookupAnswered = func(name string) {
-			if name != "tmp.2" {
-				return
-			}
-			once.Do(func() {
-				r.fake.mu.Lock()
-				entry := r.fake.resolve("tmp.2")
-				delete(r.fake.records, "tmp.2")
-				moved := r.fake.store(&filer_pb.Entry{Name: "tmp.3", Chunks: entry.Chunks, Attributes: entry.Attributes})
-				event := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: r.fake.stamp,
-					EventNotification: &filer_pb.EventNotification{OldEntry: entry, NewEntry: moved, NewParentPath: "/", Signatures: []int32{77}}}
-				r.fake.mu.Unlock()
-				deliverPeerDelete(r.T, r.wfs, event)
-				next := &filer_pb.Entry{Name: "tmp.2", Chunks: []*filer_pb.FileChunk{linkHandleChunk(5, 0)},
-					Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 2, Mtime: 2, Ctime: 2}}
-				peerCreate(r.T, r.wfs, r.fake, next)
-				stored := r.fake.stored("tmp.2")
-				inode := r.wfs.inodeToPath.Lookup("/tmp.2", stored.Attributes.Crtime, false, false, stored.Attributes.Inode, true)
-				other, _, _, _ = r.wfs.fhMap.AcquireFileHandle(r.wfs, inode, stored, stored.CommitTsNs, 0)
-				other.RememberPath("/tmp.2")
-				r.Cleanup(func() { r.wfs.ReleaseHandle(other.fh) })
+	for _, open := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the other file open %v", open), func(t *testing.T) {
+			r := newLateRename(t, false)
+			r.deliver()
+			var other uint64
+			var otherFh *FileHandle
+			r.whenNamed(func() {
+				r.renameAgain("tmp.2")
+				var once sync.Once
+				r.fake.lookupAnswered = func(name string) {
+					if name != "tmp.2" {
+						return
+					}
+					once.Do(func() {
+						r.fake.mu.Lock()
+						entry := r.fake.resolve("tmp.2")
+						delete(r.fake.records, "tmp.2")
+						moved := r.fake.store(&filer_pb.Entry{Name: "tmp.3", Chunks: entry.Chunks, Attributes: entry.Attributes})
+						event := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: r.fake.stamp,
+							EventNotification: &filer_pb.EventNotification{OldEntry: entry, NewEntry: moved, NewParentPath: "/", Signatures: []int32{77}}}
+						r.fake.mu.Unlock()
+						deliverPeerDelete(r.T, r.wfs, event)
+						next := &filer_pb.Entry{Name: "tmp.2", Chunks: []*filer_pb.FileChunk{linkHandleChunk(5, 0)},
+							Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 2, Mtime: 2, Ctime: 2}}
+						peerCreate(r.T, r.wfs, r.fake, next)
+						stored := r.fake.stored("tmp.2")
+						other = r.wfs.inodeToPath.Lookup("/tmp.2", stored.Attributes.Crtime, false, false, stored.Attributes.Inode, true)
+						if open {
+							otherFh, _, _, _ = r.wfs.fhMap.AcquireFileHandle(r.wfs, other, stored, stored.CommitTsNs, 0)
+							otherFh.RememberPath("/tmp.2")
+							r.Cleanup(func() { r.wfs.ReleaseHandle(otherFh.fh) })
+						}
+					})
+				}
 			})
-		}
-	})
-	in := &fuse.CreateIn{InHeader: rootCaller(), Flags: syscall.O_WRONLY | syscall.O_CREAT | syscall.O_EXCL, Mode: 0o600}
-	if code := r.wfs.Create(make(chan struct{}), in, "tmp", &fuse.CreateOut{}); code != fuse.EIO {
-		t.Errorf("create: %v, want EIO", code)
-	}
-	if other == nil {
-		t.Fatal("the create did not look for its file at /tmp.2")
-	}
-	if number, _, _ := other.fileIdentity(); number != 43 {
-		t.Errorf("the handle open at /tmp.2 holds file %d, want its own, 43", number)
+			in := &fuse.CreateIn{InHeader: rootCaller(), Flags: syscall.O_WRONLY | syscall.O_CREAT | syscall.O_EXCL, Mode: 0o600}
+			if code := r.wfs.Create(make(chan struct{}), in, "tmp", &fuse.CreateOut{}); code != fuse.EIO {
+				t.Errorf("create: %v, want EIO", code)
+			}
+			if other == 0 {
+				t.Fatal("the create did not look for its file at /tmp.2")
+			}
+			wantInodeAt(t, r.wfs, "/tmp.2", other)
+			if fh, found := r.wfs.fhMap.FindFileHandle(other); found != open {
+				t.Errorf("the other file has a handle %v, want %v", found, open)
+			} else if open {
+				if number, _, _ := fh.fileIdentity(); number != 43 {
+					t.Errorf("the handle open at /tmp.2 holds file %d, want its own, 43", number)
+				}
+			}
+		})
 	}
 }
 
