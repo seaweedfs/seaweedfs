@@ -167,6 +167,8 @@ func TestRenameToldInTwoEvents(t *testing.T) {
 	flush := change("/dir", entry("old", 7), "/dir", entry("old", 7))
 	link, unlink := put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks)
 	link.EventNotification.NewEntry.HardLinkId, unlink.EventNotification.OldEntry.HardLinkId = []byte("link"), []byte("link")
+	linkMoved := change("/dir", entry("other", 9), "/dir", entry("new", 9))
+	linkMoved.EventNotification.OldEntry.HardLinkId, linkMoved.EventNotification.NewEntry.HardLinkId = []byte("link"), []byte("link")
 	for _, c := range []struct {
 		name   string
 		events []event
@@ -179,6 +181,8 @@ func TestRenameToldInTwoEvents(t *testing.T) {
 		{"to a name this mount has renamed another file to since", []event{put("/dir", "new", 7), own(change("/dir", &filer_pb.Entry{Name: "other"}, "/dir", entry("new", 9))), remove("/dir", "old", 7, keepChunks)}, ""},
 		{"to a name another client has renamed another file to since", []event{put("/dir", "new", 7), change("/dir", entry("other", 9), "/dir", entry("new", 9)), remove("/dir", "old", 7, keepChunks)}, ""},
 		{"to a name this mount has renamed another file to, told late", []event{own(at(200, change("/dir", &filer_pb.Entry{Name: "other"}, "/dir", entry("new", 9)))), at(100, put("/dir", "new", 7)), at(300, remove("/dir", "old", 7, keepChunks))}, ""},
+		{"to a name a hard-linked file has been renamed to since", []event{put("/dir", "new", 7), linkMoved, remove("/dir", "old", 7, keepChunks)}, ""},
+		{"to a name a file without a number has taken since", []event{put("/dir", "new", 7), change("/dir", entry("other", 0), "/dir", entry("new", 0)), remove("/dir", "old", 7, keepChunks)}, ""},
 		{"over a file a rename put there before", []event{at(100, put("/dir", "new", 9)), at(200, put("/dir", "new", 7)), at(300, remove("/dir", "old", 7, keepChunks))}, "/dir/new"},
 		{"of a directory", []event{put("/dir", "new", 7), put("/dir/new", "file", 8), remove("/dir/old", "file", 8, keepChunks), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
 		{"while a writer stores the file", []event{put("/dir", "new", 7), flush, remove("/dir", "old", 7, keepChunks)}, "/dir/new"},

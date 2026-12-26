@@ -191,9 +191,7 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 	old := event.GetOldEntry()
 	entry := cmp.Or(event.GetNewEntry(), old)
 	inode := entry.GetAttributes().GetInode()
-	if inode == 0 || len(entry.HardLinkId) > 0 {
-		return ""
-	}
+	tracked := inode != 0 && len(entry.HardLinkId) == 0
 	from := util.NewFullPath(resp.GetDirectory(), old.GetName())
 	// the subscription delivers a late event at a position past its commit
 	tsNs := cmp.Or(resp.MutationTsNs, resp.TsNs)
@@ -205,6 +203,9 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 		}
 		to := util.NewFullPath(cmp.Or(event.NewParentPath, resp.GetDirectory()), entry.Name)
 		taken := r.takeName(to, inode, tsNs, own)
+		if !tracked {
+			return "" // it has only taken the name from the file recorded there
+		}
 		// Between the two events, a writer that has not heard yet stores the file
 		// at the old name, this mount too. That does not put it back there.
 		if old != nil && from != to || !own && old.GetAttributes().GetInode() != inode {
@@ -232,6 +233,7 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 		return ""
 	}
 	switch last, _ := r.Peek(inode); {
+	case !tracked:
 	case last.path == from:
 		r.Remove(inode)
 	case !own && !event.DeleteChunks:
