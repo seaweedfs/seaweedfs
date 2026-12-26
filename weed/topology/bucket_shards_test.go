@@ -15,7 +15,7 @@ func TestBucketShardChanges(t *testing.T) {
 		if err != nil {
 			return s, err
 		}
-		shards.Apply(s, tableVersion)
+		shards.Apply(&MaxVolumeIdCommand{BucketShard: &s, BucketShardsVersion: tableVersion})
 		stored, _ := shards.Get(s.FilerGroup, s.Bucket)
 		return stored, nil
 	}
@@ -52,7 +52,7 @@ func TestBucketShardChanges(t *testing.T) {
 	if synced.Version <= first.Version || synced.Term != first.Term {
 		t.Fatalf("same owner: %+v after %+v", synced, first)
 	}
-	shards.Apply(BucketShard{Bucket: "b", Version: first.Version, Owner: "f2"}, synced.Version)
+	shards.Apply(&MaxVolumeIdCommand{BucketShard: &BucketShard{Bucket: "b", Version: first.Version, Owner: "f2"}, BucketShardsVersion: synced.Version})
 	if got, _ := shards.Get("", "b"); !reflect.DeepEqual(got, synced) {
 		t.Fatalf("a late change was stored: %+v", got)
 	}
@@ -86,5 +86,29 @@ func TestBucketShardChanges(t *testing.T) {
 	again := mustChange(BucketShard{Bucket: "b", Owner: "f1"}, false)
 	if again.Term <= forced.Term {
 		t.Fatalf("a bucket made again repeats term %d after %d", again.Term, forced.Term)
+	}
+}
+
+func TestShardChangeOfAnEarlierLeader(t *testing.T) {
+	shards := &BucketShards{}
+	shards.Apply(&MaxVolumeIdCommand{BucketShardsTerm: 3, BucketShard: &BucketShard{Bucket: "b", Owner: "f1"}})
+	table := shards.Table()
+	shards = &BucketShards{}
+	shards.Restore(table)
+	takeOver := &MaxVolumeIdCommand{BucketShardsTerm: 3, BucketShardsVersion: 1, BucketShard: &BucketShard{Bucket: "b", Version: 1, Owner: "f2"}}
+	for _, tc := range []struct {
+		before uint64
+		owner  string
+	}{{4, "f1"}, {2, "f1"}} {
+		shards.Apply(&MaxVolumeIdCommand{BucketShardsTerm: tc.before})
+		shards.Apply(takeOver)
+		if got, _ := shards.Get("", "b"); got.Owner != tc.owner {
+			t.Fatalf("after a leader of term %d: %+v", tc.before, got)
+		}
+	}
+	takeOver.BucketShardsTerm = 4
+	shards.Apply(takeOver)
+	if got, _ := shards.Get("", "b"); got.Owner != "f2" {
+		t.Fatalf("change of the last leader: %+v", got)
 	}
 }

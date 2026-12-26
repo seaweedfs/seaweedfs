@@ -119,9 +119,7 @@ func (s *StateMachine) Apply(l *hashicorpRaft.Log) interface{} {
 	}
 	s.topo.SetStartedAt(state.StartedAt)
 	s.topo.RaiseFileIdCeiling(state.FileIdCeiling, state.FileIdCeilingBy)
-	if state.BucketShard != nil {
-		s.topo.BucketShards.Apply(*state.BucketShard, state.BucketShardsVersion)
-	}
+	s.topo.BucketShards.Apply(&state)
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
