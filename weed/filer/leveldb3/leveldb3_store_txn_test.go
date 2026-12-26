@@ -161,6 +161,9 @@ func TestLinkRecordsLiveInTheBucket(t *testing.T) {
 	f = newLinkingFiler(t, store)
 	_, err = f.Store.KvGet(ctx, id)
 	require.NoError(t, err, "found though its bucket was not opened yet")
+	require.NoError(t, f.Store.KvPut(ctx, id, record), "a write by the id alone")
+	_, err = store.dbs[DEFAULT].Get(id, nil)
+	require.Error(t, err)
 
 	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/a"))
 	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/b"))

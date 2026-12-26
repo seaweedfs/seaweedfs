@@ -25,11 +25,20 @@ func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_hand
 	if err != nil || store.linksInDefaultDB {
 		return defaultDB, DEFAULT, err
 	}
-	db, bucket, _, err := store.findDB(filer.KvPath(ctx), false)
+	record, path := filer.LinkRecordKey(key), filer.KvPath(ctx)
+	if path == "" && filer.IsHardLinkId(record) {
+		bucket, err := store.get(ctx, defaultDB, DEFAULT, linkBucketKey(record))
+		if err != nil && err != leveldb.ErrNotFound {
+			return nil, "", err
+		}
+		if err == nil && weed_util.FolderExists(filepath.Join(store.dir, string(bucket))) {
+			path = weed_util.FullPath("/buckets/" + string(bucket) + "/")
+		}
+	}
+	db, bucket, _, err := store.findDB(path, false)
 	if err != nil || bucket == DEFAULT {
 		return db, bucket, err
 	}
-	record := filer.LinkRecordKey(key)
 	if _, err = store.get(ctx, db, bucket, record); err != leveldb.ErrNotFound {
 		return db, bucket, err
 	}
@@ -46,25 +55,6 @@ func (store *LevelDB3Store) kvDB(ctx context.Context, key []byte) (*leveldb_hand
 // of a hard link: a mount asks for the record by the link id alone.
 func linkBucketKey(key []byte) []byte {
 	return append([]byte("bucket."), key...)
-}
-
-func (store *LevelDB3Store) findLinkRecord(ctx context.Context, key []byte) ([]byte, error) {
-	defaultDB, _, _, err := store.findDB("", false)
-	if err != nil {
-		return nil, err
-	}
-	bucket, err := store.get(ctx, defaultDB, DEFAULT, linkBucketKey(key))
-	if err != nil {
-		return nil, err
-	}
-	if !weed_util.FolderExists(filepath.Join(store.dir, string(bucket))) {
-		return nil, leveldb.ErrNotFound
-	}
-	db, _, _, err := store.findDB(weed_util.FullPath("/buckets/"+string(bucket)), true)
-	if err != nil {
-		return nil, err
-	}
-	return store.get(ctx, db, string(bucket), key)
 }
 
 // setLinkBucket writes, or with an empty bucket deletes, the row of key.
@@ -115,9 +105,6 @@ func (store *LevelDB3Store) KvGet(ctx context.Context, key []byte) (value []byte
 	}
 
 	value, err = store.get(ctx, db, bucket, key)
-	if err == leveldb.ErrNotFound && filer.KvPath(ctx) == "" && filer.IsHardLinkId(key) {
-		value, err = store.findLinkRecord(ctx, key)
-	}
 
 	if err == leveldb.ErrNotFound {
 		return nil, filer.ErrKvNotFound
