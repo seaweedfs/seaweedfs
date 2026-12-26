@@ -46,6 +46,13 @@ func (l *bucketLeases) lead(term uint64) {
 	}
 }
 
+// forget has the leader start over, as if it was elected now.
+func (l *bucketLeases) forget() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ends = nil
+}
+
 func (l *bucketLeases) renew(filerGroup, filer string, from time.Time) (left time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -138,6 +145,7 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	command := topology.NewMaxVolumeIdCommand(ms.Topo.GetMaxVolumeId(), "")
 	command.BucketShard, command.BucketShardsVersion = &next, tableVersion
 	if err := ms.syncRaftCommand(command); err != nil {
+		ms.bucketLeases.forget() // the change may still be stored later
 		return nil, status.Errorf(codes.Unavailable, "raft: %v", err)
 	}
 	// the change of an earlier leader may have come first
@@ -162,6 +170,9 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	// a change that found this lease run out may be on its way through raft
 	ms.bucketLeases.change.Lock()
 	defer ms.bucketLeases.change.Unlock()
+	if err := ms.leadBucketShards(); err != nil {
+		return nil, err
+	}
 	left := ms.bucketLeases.renew(req.FilerGroup, req.Filer, confirmed)
 	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: max(0, left.Milliseconds()), TableVersion: req.TableVersion}
 	if ms.Topo.BucketShards.Version() == req.TableVersion {

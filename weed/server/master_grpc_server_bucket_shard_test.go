@@ -70,6 +70,10 @@ func TestBucketLeases(t *testing.T) {
 	if left := leases.left("group", "f1"); left > 0 {
 		t.Fatalf("filer of another group has %v left", left)
 	}
+	leases.forget()
+	if leases.leads(1) {
+		t.Fatal("still leads after a change of unknown outcome")
+	}
 	leases.lead(2)
 	if left := leases.left("", "f2"); left < bucketLeaseDuration-time.Second {
 		t.Fatalf("a new leader waits only %v", left)
