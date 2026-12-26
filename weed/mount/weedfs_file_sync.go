@@ -647,6 +647,7 @@ func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, n
 	baseSnapshot := proto.Clone(requestEntry).(*filer_pb.Entry)
 	requestEntry.Chunks = append(requestEntry.Chunks, fh.unpublishedChunks(covered, requestEntry.Chunks)...)
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
+	wfs.checkDirectoryOn(ctx, request)
 
 	// The chunk merge and the manifest above read and upload chunks, which can
 	// take longer than the whole commit budget. It is charged only from here.
