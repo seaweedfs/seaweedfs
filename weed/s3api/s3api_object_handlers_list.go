@@ -464,7 +464,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 			readVersionFiles:      req.userMetadata != nil,
 		}
 		if delimiter != "/" {
-			cursor.prefetch = newListPrefetcher(ctx, client, maxKeys)
+			cursor.prefetch = newListPrefetcher(ctx, client, maxKeys, listWalkDescends)
 			defer cursor.prefetch.close()
 		}
 
