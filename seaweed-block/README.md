@@ -287,7 +287,9 @@ meanwhile. Do not reconnect the NQN or attach other disks while the trial runs.
 ```
 
 Go on only after it prints `formatted and mounted:`. Do not run the line again once `mkfs.ext4` has succeeded:
-the check then refuses the disk, which now has a file system. Then write a file with `fsync` (the runs used
+the check then refuses the disk, which now has a file system. If `mkfs.ext4` succeeded and only the mount failed,
+fix the cause, run the first block again, and mount only if `blkid -p -s UUID -o value "$DEV"` prints `$FSUUID`,
+the file system this line made: `mount "$DEV" "$MNT"`. Then write a file with `fsync` (the runs used
 `dd ... conv=fsync`) and note the file's hash with a hash command of yours.
 
 **6. Checkpoint.**
