@@ -3,6 +3,7 @@ package filer_leveldb3
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"slices"
@@ -166,6 +167,115 @@ func TestCopiesTakeOver(t *testing.T) {
 		for round := range c.filers {
 			require.Len(t, one.list(t, fmt.Sprintf("/buckets/one/round%d", round)), 201, n.name)
 		}
+	}
+}
+
+var slowContent = content(7, 300_000)
+
+func slowPut(n *filerNode, path string) error {
+	body, from := io.Pipe()
+	go func() {
+		for part := range slices.Chunk(slowContent, 50_000) {
+			from.Write(part)
+			time.Sleep(time.Second)
+		}
+		from.Close()
+	}()
+	req, err := http.NewRequest(http.MethodPut, "http://"+n.address+path, body)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		answer, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("%s at %s: %s %s", path, n.name, resp.Status, answer)
+	}
+	return nil
+}
+
+// Every filer is restarted in turn while others are written to. The bucket goes
+// on without a failed request, and is back at its owner afterwards.
+func TestFilersRestartInTurn(t *testing.T) {
+	c := startFilers(t, "leveldb3", 3)
+	require.NoError(t, c.tryPut("/buckets/one/before", []byte("owner")))
+	c.own("one", c.filers[0])
+	c.awaitCopies("one", c.filers[1], c.filers[2])
+
+	written := 0
+	for round, n := range c.filers {
+		stop, writing := make(chan struct{}), make(chan int)
+		for w := range c.filers {
+			if w == round {
+				continue
+			}
+			go func() {
+				one, count := c.only(c.filers[w]), 0
+				defer func() { writing <- count }()
+				for ; ; count++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					path := fmt.Sprintf("/buckets/one/round%d/%d.%d", round, w, count)
+					began := time.Now()
+					if err := one.tryPut(path, []byte(path)); err != nil {
+						t.Errorf("%s stops, write to %s after %v: %v", n.name, c.filers[w].name, time.Since(began), err)
+						return
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}()
+		}
+		// uploads that began before end after the bucket has gone
+		uploads := make(chan error, 2)
+		for _, to := range []*filerNode{n, c.filers[(round+1)%3]} {
+			go func() { uploads <- slowPut(to, fmt.Sprintf("/buckets/one/slow%d.%s", round, to.name)) }()
+		}
+		time.Sleep(time.Second)
+		n.stop(os.Interrupt)
+		for range 2 {
+			require.NoError(t, <-uploads)
+		}
+		if round == 0 {
+			shard := c.shard("one")
+			require.NotEqual(t, n.address, shard.Owner)
+			require.Equal(t, n.address, shard.Home)
+		}
+		time.Sleep(time.Second)
+		c.startFiler(n)
+		require.Eventually(t, func() bool { return c.shard("one").Owner == c.filers[0].address }, time.Minute, 100*time.Millisecond)
+		time.Sleep(time.Second)
+		close(stop)
+		counts := map[bool]int{}
+		for range 2 {
+			count := <-writing
+			counts[count > 0]++
+			written += count
+		}
+		require.Equal(t, 2, counts[true])
+		c.awaitCopies("one", c.filers[1], c.filers[2])
+	}
+	require.False(t, t.Failed())
+	for _, n := range c.filers {
+		one, found := c.only(n), 0
+		for round := range c.filers {
+			for _, to := range []*filerNode{c.filers[round], c.filers[(round+1)%3]} {
+				require.Equal(t, string(slowContent), one.read(t, fmt.Sprintf("/buckets/one/slow%d.%s", round, to.name)), n.name)
+			}
+		}
+		for round := range c.filers {
+			dir := fmt.Sprintf("/buckets/one/round%d", round)
+			for name := range one.list(t, dir) {
+				require.Equal(t, dir+"/"+name, one.read(t, dir+"/"+name), n.name)
+				found++
+			}
+		}
+		require.Equal(t, written, found, n.name)
 	}
 }
 
