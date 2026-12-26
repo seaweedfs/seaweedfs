@@ -167,3 +167,22 @@ func TestBucketPolicyConditionsOnPrincipalArn(t *testing.T) {
 		})
 	}
 }
+
+func TestBucketPolicyArnNotLikeOnSessionWithoutAccount(t *testing.T) {
+	const session = "arn:aws:sts::assumed-role/readRole/s1"
+	const other = "arn:aws:sts::assumed-role/writeRole/s1"
+	e := NewBucketPolicyEngine()
+	doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::secret/*","Condition":{"ArnNotLike":{"aws:PrincipalArn":"arn:aws:sts::assumed-role/readRole/*"}}}]}`
+	if err := e.engine.SetBucketPolicy("secret", doc); err != nil {
+		t.Fatal(err)
+	}
+	for principal, deny := range map[string]bool{session: false, other: true} {
+		result := e.engine.EvaluatePolicy("secret", &policy_engine.PolicyEvaluationArgs{
+			Action: "s3:GetObject", Resource: "arn:aws:s3:::secret/k", Principal: principal,
+			Conditions: principalVariables(principal, nil),
+		})
+		if denied := result == policy_engine.PolicyResultDeny; denied != deny {
+			t.Errorf("%s: denied=%v, want %v", principal, denied, deny)
+		}
+	}
+}
