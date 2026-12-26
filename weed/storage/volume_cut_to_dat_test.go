@@ -257,6 +257,12 @@ func TestCutIndexToDatLeavesAlone(t *testing.T) {
 				c.Fatal(err)
 			}
 		}, false},
+		"marked read-only but for deletes by the master": {tornRecord, func(c *catchUpTest) {
+			store := &Store{Locations: []*DiskLocation{{volumes: map[needle.VolumeId]*Volume{1: c.ours}}}}
+			if err := store.MarkVolumeReadonly(1, true, false); err != nil {
+				c.Fatal(err)
+			}
+		}, false},
 		"marked read-only before":                 {mark(`{"version":3,"readOnly":true}`), nil, false},
 		"marked read-only but for deletes before": {mark(`{"version":3,"readOnly":true,"readOnlyCanDelete":true}`), nil, false},
 		"unavailable":                             {tornRecord, func(c *catchUpTest) { c.ours.ioUnavailable = true }, false},
