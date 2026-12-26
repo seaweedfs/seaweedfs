@@ -72,6 +72,10 @@ type DB struct {
 	commitMu sync.RWMutex
 	id       int64
 	log      changeLog
+
+	// damage is the corruption a call ran into, until a repair succeeds. A
+	// plain open would load the damaged table again.
+	damage atomic.Pointer[error]
 }
 
 func OpenFile(path string, o *opt.Options) (*DB, error) {
@@ -218,7 +222,7 @@ func (d *DB) openUnused() error {
 	if time.Since(d.openFailedAt) < reopenInterval {
 		return d.openErr
 	}
-	db, err := open(d.stor, d.opts, nil)
+	db, err := d.openOrRepair(nil)
 	if err != nil {
 		glog.Errorf("leveldb %s: open: %v", d.name, err)
 		d.openErr, d.openFailedAt = err, time.Now()
@@ -228,21 +232,42 @@ func (d *DB) openUnused() error {
 	return nil
 }
 
+// openOrRepair has mu held.
+func (d *DB) openOrRepair(cause error) (*leveldb.DB, error) {
+	if damage := d.damage.Load(); damage != nil {
+		cause = *damage
+	}
+	db, err := open(d.stor, d.opts, cause)
+	if err == nil {
+		d.damage.Store(nil)
+	}
+	return db, err
+}
+
 func (d *DB) write(fn func(*leveldb.DB) error) error {
 	db, err := d.acquire()
 	if err != nil {
 		return err
 	}
-	err = fn(db)
-	d.mu.RUnlock()
+	err = d.call(db, fn)
 	if !isStorageError(err) || !d.reopen(db, err) {
 		return err
 	}
 	if db, err = d.acquire(); err != nil {
 		return err
 	}
+	return d.call(db, fn)
+}
+
+// call runs fn and lets go of mu. It notes damage before that, so that a repair
+// that came since does not look undone.
+func (d *DB) call(db *leveldb.DB, fn func(*leveldb.DB) error) error {
 	defer d.mu.RUnlock()
-	return fn(db)
+	err := fn(db)
+	if leveldb_errors.IsCorrupted(err) {
+		d.damage.Store(&err)
+	}
+	return err
 }
 
 // acquire returns the open database with mu held shared.
@@ -290,7 +315,7 @@ func (d *DB) reopen(failed *leveldb.DB, cause error) bool {
 	d.mu.RLock()
 	current, unused := d.db, d.unused
 	d.mu.RUnlock()
-	if current != failed {
+	if current != failed && d.damage.Load() == nil {
 		return current != nil || unused
 	}
 	if d.closed.Load() || time.Now().UnixNano() < d.nextReopen.Load() {
@@ -311,14 +336,15 @@ func (d *DB) reopen(failed *leveldb.DB, cause error) bool {
 	if d.closed.Load() {
 		return false
 	}
-	if d.db != failed { // closed as unused meanwhile
+	if d.db != failed && d.damage.Load() == nil {
 		return d.db != nil || d.unused
 	}
 	glog.Warningf("leveldb %s: reopening after %v", d.name, cause)
-	if failed != nil {
-		failed.Close()
+	if d.db != nil {
+		d.db.Close()
 	}
-	d.db, d.openErr = open(d.stor, d.opts, cause)
+	d.db, d.openErr = d.openOrRepair(cause)
+	d.unused = false
 	if d.openErr != nil {
 		glog.Errorf("leveldb %s: reopen: %v", d.name, d.openErr)
 		return false

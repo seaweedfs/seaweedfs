@@ -711,6 +711,71 @@ func TestWriteRecoversFromCorruptedTable(t *testing.T) {
 	expectValue(t, db, "k1999", value)
 }
 
+func TestRecoveryRepairsADatabaseClosedAsUnused(t *testing.T) {
+	for name, meanwhile := range map[string]func(t *testing.T, db *DB, stor *failingStorage){
+		"closed": func(t *testing.T, db *DB, stor *failingStorage) {},
+		"opened by another call": func(t *testing.T, db *DB, stor *failingStorage) {
+			expectNoDamage(t, db)
+		},
+		"repair failed once": func(t *testing.T, db *DB, stor *failingStorage) {
+			stor.failOpen.Store(true)
+			if _, err := db.Get([]byte("k0000"), nil); err == nil {
+				t.Fatal("opened on failing storage")
+			}
+			stor.failOpen.Store(false)
+			db.openFailedAt = time.Time{}
+			expectNoDamage(t, db)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, opts, value := damagedTableDB(t)
+			files, err := storage.OpenFile(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer files.Close()
+			stor := &failingStorage{Storage: files}
+			db, err := Open(stor, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			failed, err := db.acquire()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cause := db.call(failed, func(db *leveldb.DB) error {
+				_, err := db.Get([]byte("k0000"), nil)
+				return err
+			})
+			if !leveldb_errors.IsCorrupted(cause) {
+				t.Fatalf("get from the damaged block: %v", cause)
+			}
+			db.used.Store(false)
+			if !db.CloseIfUnused() {
+				t.Fatal("still open though unused")
+			}
+			meanwhile(t, db, stor)
+			if !db.reopen(failed, cause) {
+				t.Fatal("no retry after the recovery")
+			}
+			expectNoDamage(t, db)
+			expectValue(t, db, "k1999", value)
+			repaired := db.db
+			if !db.reopen(failed, cause) || db.db != repaired {
+				t.Fatal("repaired twice")
+			}
+		})
+	}
+}
+
+func expectNoDamage(t *testing.T, db *DB) {
+	t.Helper()
+	if _, err := db.Get([]byte("k0000"), nil); err != nil && err != leveldb.ErrNotFound {
+		t.Fatalf("get from the damaged block: %v", err)
+	}
+}
+
 func TestOpenDropsUnreadableTable(t *testing.T) {
 	dir := t.TempDir()
 	opts := &opt.Options{Filter: filter.NewBloomFilter(8)}
