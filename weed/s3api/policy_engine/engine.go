@@ -407,6 +407,7 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 	if !strings.HasPrefix(principal, "arn:aws:") {
 		return vars
 	}
+	vars["aws:PrincipalArn"] = []string{principal}
 
 	// Parse ARN: arn:aws:service::account:resource
 	parts := strings.Split(principal, ":")

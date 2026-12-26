@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -874,11 +875,12 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 // evaluateConditionBlock evaluates a single condition block
 func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[string]interface{}, evalCtx *EvaluationContext) bool {
 	// Parse set operators (prefixes)
+	forAnyValue := strings.HasPrefix(conditionType, "ForAnyValue:")
 	forAllValues := false
 	if strings.HasPrefix(conditionType, "ForAllValues:") {
 		forAllValues = true
 		conditionType = strings.TrimPrefix(conditionType, "ForAllValues:")
-	} else if strings.HasPrefix(conditionType, "ForAnyValue:") {
+	} else if forAnyValue {
 		conditionType = strings.TrimPrefix(conditionType, "ForAnyValue:")
 		// ForAnyValue is the default behavior (Any context value matches Any condition value),
 		// so we just strip the prefix
@@ -907,6 +909,12 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		return e.evaluateIPCondition(block, evalCtx, true, forAllValues)
 	case "NotIpAddress":
 		return e.evaluateIPCondition(block, evalCtx, false, forAllValues)
+
+	// ARN conditions; AWS defines Equals and Like alike.
+	case "ArnEquals", "ArnLike":
+		return evaluateArnCondition(block, evalCtx, false, forAllValues, forAnyValue)
+	case "ArnNotEquals", "ArnNotLike":
+		return evaluateArnCondition(block, evalCtx, true, forAllValues, forAnyValue)
 
 	// String conditions
 	case "StringEquals":
@@ -965,6 +973,64 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 	default:
 		// Unknown condition types default to false (more secure)
 		return false
+	}
+}
+
+// evaluateArnCondition evaluates ARN conditions. A key without a value matches
+// ForAllValues, never ForAnyValue, and without either only a negated operator.
+func evaluateArnCondition(block map[string]interface{}, evalCtx *EvaluationContext, negated, forAllValues, forAnyValue bool) bool {
+	for key, patterns := range block {
+		contextValue, _ := evalCtx.contextValue(key)
+		values, matching := conditionStrings(contextValue), 0
+		for _, value := range values {
+			if slices.ContainsFunc(conditionStrings(patterns), func(pattern string) bool {
+				return policy_engine.MatchArn(pattern, value, func(pattern, value string) bool {
+					return awsIAMResourceMatch(pattern, value, evalCtx)
+				})
+			}) {
+				matching++
+			}
+		}
+		var satisfied bool
+		switch {
+		case forAnyValue && negated:
+			satisfied = matching < len(values)
+		case negated:
+			satisfied = matching == 0
+		case forAllValues:
+			satisfied = matching == len(values)
+		default:
+			satisfied = matching > 0
+		}
+		if !satisfied {
+			return false
+		}
+	}
+	return true
+}
+
+// conditionStrings returns a value of the policy or of the request as strings,
+// and none for a missing, null or empty one.
+func conditionStrings(value interface{}) []string {
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case string:
+		return []string{v}
+	case []string:
+		return v
+	case []interface{}:
+		var values []string
+		for _, item := range v {
+			switch item.(type) {
+			case map[string]interface{}, []interface{}: // nothing to compare
+			default:
+				values = append(values, conditionStrings(item)...)
+			}
+		}
+		return values
+	default:
+		return []string{fmt.Sprintf("%v", v)}
 	}
 }
 
@@ -1991,7 +2057,8 @@ func (e *PolicyEngine) evaluateBoolCondition(block map[string]interface{}, evalC
 // evaluateNullCondition evaluates null conditions
 func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalCtx *EvaluationContext) bool {
 	for key, expectedValues := range block {
-		_, exists := evalCtx.contextValue(key)
+		value, _ := evalCtx.contextValue(key)
+		exists := len(conditionStrings(value)) > 0
 
 		expectedNull := false
 		switch v := expectedValues.(type) {
