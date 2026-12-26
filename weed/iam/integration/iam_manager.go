@@ -1583,14 +1583,6 @@ func (m *IAMManager) AssumeRoleWithCredentials(ctx context.Context, request *sts
 		return nil, fmt.Errorf("role not found: %s", roleName)
 	}
 
-	// The STS service evaluates the trust policy again and gets only the context.
-	conditions := trustRequestContext(ctx)
-	conditions["sts:RoleSessionName"] = request.RoleSessionName
-	if request.DurationSeconds != nil {
-		conditions["sts:DurationSeconds"] = *request.DurationSeconds
-	}
-	ctx = WithTrustRequest(ctx, conditions)
-
 	// Validate trust policy
 	if err := m.validateTrustPolicyForCredentials(ctx, roleDef, request); err != nil {
 		return nil, fmt.Errorf("trust policy validation failed: %w", err)
@@ -1974,7 +1966,7 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 	}
 
 	// Create evaluation context for trust policy validation
-	requestContext := trustRequestContext(ctx)
+	requestContext := sts.TrustRequest(ctx)
 
 	// Try to parse as JWT first, fallback to mock token handling
 	tokenClaims, err := parseJWTTokenForTrustPolicy(webIdentityToken)
@@ -2063,8 +2055,14 @@ func (m *IAMManager) validateTrustPolicyForCredentials(ctx context.Context, role
 		return fmt.Errorf("role has no trust policy")
 	}
 
-	requestContext := trustRequestContext(ctx)
+	requestContext := sts.TrustRequest(ctx)
 	requestContext["aws:FederatedProvider"] = request.ProviderName
+	if request.RoleSessionName != "" {
+		requestContext["sts:RoleSessionName"] = request.RoleSessionName
+	}
+	if request.DurationSeconds != nil {
+		requestContext["sts:DurationSeconds"] = *request.DurationSeconds
+	}
 	evalCtx := &policy.EvaluationContext{
 		Principal:      request.Username,
 		Action:         sts.ActionAssumeRoleWithCredentials,

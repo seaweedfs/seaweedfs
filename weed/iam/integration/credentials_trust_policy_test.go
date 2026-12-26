@@ -13,7 +13,7 @@ import (
 
 func TestCredentialsTrustPolicy(t *testing.T) {
 	iamManager := setupIntegratedIAMSystem(t)
-	ctx := WithTrustRequest(context.Background(), map[string]interface{}{"aws:SourceIp": "192.0.2.1"})
+	ctx := sts.WithTrustRequest(context.Background(), map[string]interface{}{"aws:SourceIp": "192.0.2.1"})
 
 	statement := func(effect string, principal interface{}, condition map[string]map[string]interface{}) policy.Statement {
 		return policy.Statement{

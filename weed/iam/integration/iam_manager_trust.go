@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
@@ -14,24 +13,6 @@ import (
 // ErrTrustPolicyDenied is wrapped when a role's trust policy does not admit
 // the principal.
 var ErrTrustPolicyDenied = errors.New("trust policy denies access to principal")
-
-type trustRequestKey struct{}
-
-// WithTrustRequest hands the condition keys of the request for a role, such as
-// aws:SourceIp and sts:ExternalId, to the trust policy evaluations under ctx.
-// For the session a user assumed for itself they include aws:username.
-func WithTrustRequest(ctx context.Context, conditions map[string]interface{}) context.Context {
-	return context.WithValue(ctx, trustRequestKey{}, conditions)
-}
-
-// trustRequestContext returns the keys WithTrustRequest put in ctx, for the
-// evaluation to add those of the principal.
-func trustRequestContext(ctx context.Context) map[string]interface{} {
-	requestContext := make(map[string]interface{})
-	conditions, _ := ctx.Value(trustRequestKey{}).(map[string]interface{})
-	maps.Copy(requestContext, conditions)
-	return requestContext
-}
 
 // ValidateTrustPolicyForPrincipal validates if a principal is allowed to assume a role
 func (m *IAMManager) ValidateTrustPolicyForPrincipal(ctx context.Context, roleArn, principalArn string) error {
@@ -65,7 +46,7 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 	// principal matching works for specific (non-wildcard) principals.
 	// Without this, evaluatePrincipalValue cannot look up "aws:PrincipalArn"
 	// and always returns false for non-wildcard trust policy principals.
-	requestContext := trustRequestContext(ctx)
+	requestContext := sts.TrustRequest(ctx)
 	requestContext["principal"] = principalArn
 	requestContext["aws:PrincipalArn"] = principalArn
 	session := &sts.SessionInfo{}

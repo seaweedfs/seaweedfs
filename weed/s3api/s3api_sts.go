@@ -235,12 +235,7 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 // role's trust policy. selfSessionUser is the user if one signed the request with
 // a session it assumed for itself, whose ARN does not name it.
 func (h *STSHandlers) withTrustConditions(r *http.Request, selfSessionUser string) *http.Request {
-	conditions := make(map[string]interface{})
-	if h.iam != nil {
-		if s3iam, ok := h.iam.iamIntegration.(*S3IAMIntegration); ok {
-			conditions = s3iam.extractRequestContext(r)
-		}
-	}
+	conditions := h.iam.trustConditions(r)
 	for _, parameter := range []string{"ExternalId", "RoleSessionName", "DurationSeconds"} {
 		if value := r.FormValue(parameter); value != "" {
 			conditions["sts:"+parameter] = value
@@ -249,7 +244,18 @@ func (h *STSHandlers) withTrustConditions(r *http.Request, selfSessionUser strin
 	if selfSessionUser != "" {
 		conditions["aws:username"] = selfSessionUser
 	}
-	return r.WithContext(integration.WithTrustRequest(r.Context(), conditions))
+	return r.WithContext(sts.WithTrustRequest(r.Context(), conditions))
+}
+
+// trustConditions returns the condition keys of a request that do not depend on
+// what it asks for.
+func (iam *IdentityAccessManagement) trustConditions(r *http.Request) map[string]interface{} {
+	if iam != nil {
+		if s3iam, ok := iam.iamIntegration.(*S3IAMIntegration); ok {
+			return s3iam.extractRequestContext(r)
+		}
+	}
+	return make(map[string]interface{})
 }
 
 // handleAssumeRoleWithWebIdentity handles the AssumeRoleWithWebIdentity API action
