@@ -312,6 +312,39 @@ func TestCreateOfItsFileRenamedTwiceMeanwhile(t *testing.T) {
 	}
 }
 
+// An eager create with writeback is sent to the filer in the background, and
+// the event can come before the filer has the file: it is not about that file.
+func TestLateRenameEventBeforeTheFilerHasAnEagerCreate(t *testing.T) {
+	r := newLateRename(t, false)
+	r.wfs.option.EagerFilerCreate = true
+	r.wfs.option.WritebackCache = true
+	arrived, release := make(chan struct{}), make(chan struct{})
+	r.fake.beforeCreate = func() {
+		close(arrived)
+		r.fake.mu.Unlock()
+		<-release
+		r.fake.mu.Lock()
+	}
+	r.whenNamed(func() {
+		<-arrived
+		r.deliver()
+	})
+	fh := r.create(syscall.O_EXCL)
+	close(release)
+	for r.wfs.asyncCreates.Load() != 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := fh.FullPath(); got != "/tmp" {
+		t.Errorf("the handle is at %q, want /tmp", got)
+	}
+	if inode, found := r.wfs.inodeToPath.GetInode("/tmp"); !found || inode != fh.inode {
+		t.Errorf("/tmp leads to inode %d (%v), want the new file's, %d", inode, found, fh.inode)
+	}
+	if r.fake.stored("tmp") == nil {
+		t.Error("the filer has no file at /tmp")
+	}
+}
+
 // A create that lost the name to the event is over when its caller gave up.
 func TestInterruptedCreateDoesNotTryAgain(t *testing.T) {
 	for what, flags := range map[string]uint32{"deferred": syscall.O_TRUNC, "exclusive": syscall.O_EXCL} {
