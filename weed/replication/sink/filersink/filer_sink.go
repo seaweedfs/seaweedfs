@@ -1110,9 +1110,9 @@ func catchUpMetadata(existing, incoming *filer_pb.Entry, now time.Time) (updated
 		return nil, false
 	}
 	// reads of a copy whose remote rename is pending follow the marker until
-	// the remote copy lands: leave it as a skipped replay did
+	// the remote copy lands: it takes only a stronger lock meanwhile
 	if _, pending := existing.GetExtended()[filer.ExtRemoteRenameSourceKey]; pending {
-		return nil, true
+		return keepStrongerLockOnly(existing, incoming, now), true
 	}
 
 	updated = proto.Clone(existing).(*filer_pb.Entry)

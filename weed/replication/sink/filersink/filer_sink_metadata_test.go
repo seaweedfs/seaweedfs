@@ -460,20 +460,32 @@ func TestCatchUpMetadataKeepsLockMark(t *testing.T) {
 // A copy whose remote rename is pending is left as it is: its marker steers
 // reads to the old remote key until the remote copy lands.
 func TestCatchUpMetadataLeavesPendingRemoteRename(t *testing.T) {
-	existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, 2000)
+	existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, 3000)
 	existing.Extended[filer.ExtRemoteRenameSourceKey] = []byte("/buckets/b/old")
-	incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, 3000)
+	incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, 2000)
+	incoming.Attributes.Mime = "text/plain"
 	updated, holds := catchUpMetadata(existing, incoming, time.Unix(1000, 0))
 	if !holds || updated != nil {
 		t.Fatalf("the copy must be left as it is: holds %v updated %v", holds, updated)
 	}
+
+	// it still takes a stronger lock, keeping its marker and other metadata
+	incoming.Extended[s3_constants.ExtLegalHoldKey] = []byte(s3_constants.LegalHoldOn)
+	updated, holds = catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+	if !holds || updated == nil || string(updated.GetExtended()[s3_constants.ExtLegalHoldKey]) != s3_constants.LegalHoldOn {
+		t.Fatalf("the copy must take the legal hold: holds %v updated %v", holds, updated)
+	}
+	if string(updated.GetExtended()[filer.ExtRemoteRenameSourceKey]) != "/buckets/b/old" || updated.GetAttributes().GetMime() == "text/plain" {
+		t.Fatalf("the copy must keep its marker and its other metadata, got %v", updated)
+	}
+	delete(incoming.Extended, s3_constants.ExtLegalHoldKey)
 
 	// and a copy without a marker does not take the source's
 	delete(existing.Extended, filer.ExtRemoteRenameSourceKey)
 	incoming.Extended[filer.ExtRemoteRenameSourceKey] = []byte("/buckets/b/old")
 	updated, holds = catchUpMetadata(existing, incoming, time.Unix(1000, 0))
 	if !holds || updated == nil {
-		t.Fatal("the later retention must be taken")
+		t.Fatal("the new content type must be taken")
 	}
 	if _, found := updated.GetExtended()[filer.ExtRemoteRenameSourceKey]; found {
 		t.Fatal("the copy must not take the source's remote rename marker")
