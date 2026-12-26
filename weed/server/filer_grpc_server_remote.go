@@ -267,6 +267,7 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 			// tell filer to tell volume server to download into needles
 			assignedServerAddress := pb.NewServerAddressWithGrpcPort(assignResult.Url, assignResult.GrpcPort)
 			var etag string
+			var fileIdTaken bool
 			err = operation.WithVolumeServerClient(false, assignedServerAddress, fs.volumeGrpcDialOption(), func(volumeServerClient volume_server_pb.VolumeServerClient) error {
 				resp, fetchErr := volumeServerClient.FetchAndWriteNeedle(context.Background(), &volume_server_pb.FetchAndWriteNeedleRequest{
 					VolumeId:            uint32(fileId.VolumeId),
@@ -281,6 +282,7 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 					RemoteLocation:      remoteLocation,
 				})
 				if fetchErr != nil {
+					fileIdTaken = operation.IsFileIdTaken(fetchErr)
 					return fetchAndWriteError(assignResult.Url, remoteLocation.Path, fetchErr)
 				}
 				etag = resp.ETag
@@ -293,7 +295,7 @@ func (fs *FilerServer) cacheRemoteObjectOnce(ctx context.Context, req *filer_pb.
 				if fetchAndWriteErr == nil || errors.Is(err, remote_storage.ErrRemoteObjectChanged) {
 					fetchAndWriteErr = err
 				}
-				if !operation.IsFileIdTaken(err) { // else another upload's chunk is stored there
+				if !fileIdTaken { // else another upload's chunk is stored there
 					failedChunks = append(failedChunks, &filer_pb.FileChunk{FileId: assignResult.Fid})
 				}
 				chunksMu.Unlock()

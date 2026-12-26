@@ -159,6 +159,17 @@ func TestUploadWithRetryDataReassignsATakenFileId(t *testing.T) {
 	}
 }
 
+// Only the volume server's answer tells that another needle has the id, not
+// a file name that reads like one.
+func TestIsFileIdTakenReadsOnlyTheVolumeAnswer(t *testing.T) {
+	_, err := newUploader(&scriptedHTTPClient{}).upload_content(context.Background(), []byte("abc"), &UploadOption{
+		UploadUrl: "http://volume-a/1,first", Filename: "cookie mismatch.bin",
+	})
+	if err == nil || !strings.Contains(err.Error(), "cookie mismatch.bin") || IsFileIdTaken(err) {
+		t.Fatalf("error %v: file id taken %v", err, IsFileIdTaken(err))
+	}
+}
+
 func TestUploadWithRetryDataRetryForeverPreservesAssignmentRetries(t *testing.T) {
 	httpClient := &scriptedHTTPClient{responses: map[string][]scriptedHTTPResponse{
 		"http://volume/1,first": {{status: http.StatusCreated, body: `{"name":"test.bin","size":3}`}},
