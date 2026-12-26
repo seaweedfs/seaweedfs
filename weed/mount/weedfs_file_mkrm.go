@@ -124,12 +124,12 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		wfs.mapPbIdFromLocalToFiler(placeholder)
 	}
 
-	fileHandle, openFh, existed, entryFullPath := wfs.openCreated(ctx, entryFullPath, inode, newEntry, deferCreate, in.Flags&syscall.O_APPEND != 0, &out.EntryOut)
-	if fileHandle == nil {
+	fileHandle, openFh, existed, entryFullPath, code := wfs.openCreated(ctx, entryFullPath, inode, newEntry, deferCreate, in.Flags&syscall.O_APPEND != 0, &out.EntryOut)
+	if code != fuse.OK {
 		if dlmLock != nil {
 			dlmLock.Stop()
 		}
-		return fuse.EINTR
+		return code
 	}
 	inode = fileHandle.inode
 	fileHandle.RememberPath(entryFullPath)
@@ -168,15 +168,16 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 
 // openCreated gives the file Create just made at path an inode, under the
 // number it is stored with if that is free here, and a handle, opened as
-// openFh, at the name the file has by then. It returns none when ctx ends
-// first.
+// openFh, at the name the file has by then. It returns none, with EINTR, when
+// ctx ends first, and with EIO when the filer has the file neither there nor at
+// path any more.
 //
 // The inode has the name before it has the handle. In between, the late event
 // of another mount's rename, about the file that had the name before, finds
 // nothing open and takes the inode along to that file's new name, where this
 // file would be published over it. Such an inode is given back for another one.
 // If the rename was of this very file, it is opened at its new name.
-func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint64, entry *filer_pb.Entry, deferred, appendMode bool, out *fuse.EntryOut) (fh *FileHandle, openFh FileHandleId, existed bool, at util.FullPath) {
+func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint64, entry *filer_pb.Entry, deferred, appendMode bool, out *fuse.EntryOut) (fh *FileHandle, openFh FileHandleId, existed bool, at util.FullPath, code fuse.Status) {
 	for {
 		wfs.releaseDeletedName(path)
 		inode := wfs.inodeToPath.Lookup(path, entry.Attributes.Crtime, false, false, stored, true)
@@ -195,35 +196,44 @@ func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint
 		if !again {
 			createHandleVisible(fh)
 			if !existed || wfs.installOverHandle(fh, path, entry, deferred) {
-				return fh, openFh, existed, path
+				return fh, openFh, existed, path, fuse.OK
 			}
 			wfs.ReleaseHandle(openFh)
 		}
 		// A prior incarnation's deferred flush can still be draining on this
 		// inode; wait for it to release the handle before attaching ours.
 		interrupted := ctx.Err() != nil || again && existed && !wfs.waitForPendingAsyncFlush(ctx, inode)
+		found := true
 		if !deferred && !interrupted {
-			path = wfs.createdFileNow(ctx, path, inode, entry)
+			path, found = wfs.createdFileNow(ctx, path, inode, entry)
 			interrupted = ctx.Err() != nil
 		}
 		wfs.Forget(inode, 1)
 		if interrupted {
-			return nil, 0, false, path
+			return nil, 0, false, path, fuse.EINTR
+		}
+		if !found {
+			return nil, 0, false, path, fuse.EIO
 		}
 	}
 }
 
 // createdFileNow returns where the file is that the filer has stored at path for
 // Create, by now: another mount can rename it before Create has opened it, and
-// the event of that takes the inode along.
-func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode uint64, created *filer_pb.Entry) util.FullPath {
+// the event of that takes the inode along. found is false when the filer has it
+// at neither name: it was renamed again, or removed.
+func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode uint64, created *filer_pb.Entry) (at util.FullPath, found bool) {
 	now, status := wfs.inodeToPath.GetPath(inode)
-	if number := created.Attributes.Inode; status == fuse.OK && now != path && number != 0 {
-		if entry, _, err := wfs.lookupEntryOnFiler(ctx, now); err == nil && entry.GetAttributes().GetInode() == number {
-			return now
+	number := created.Attributes.Inode
+	if status != fuse.OK || now == path || number == 0 {
+		return path, true
+	}
+	for _, at := range []util.FullPath{now, path} {
+		if entry, _, err := wfs.lookupEntryOnFiler(ctx, at); err == nil && entry.GetAttributes().GetInode() == number {
+			return at, true
 		}
 	}
-	return path
+	return path, false
 }
 
 // installOverHandle has the file created at path take over fh, the handle its
