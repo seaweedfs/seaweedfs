@@ -60,7 +60,7 @@ func (l *bucketLeases) renew(filerGroup, filer string, from time.Time) (left tim
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	maps.DeleteFunc(l.ends, func(_ string, end time.Time) bool { return time.Now().After(end) })
-	key, end := filerGroup+"/"+filer, from.Add(bucketLeaseDuration)
+	key, end := filerGroup+"/"+topology.FilerKey(filer), from.Add(bucketLeaseDuration)
 	if end.After(l.ends[key]) {
 		l.ends[key] = end
 	}
@@ -71,7 +71,7 @@ func (l *bucketLeases) left(filerGroup, filer string) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	end := l.since.Add(bucketLeaseDuration)
-	if renewed := l.ends[filerGroup+"/"+filer]; renewed.After(end) {
+	if renewed := l.ends[filerGroup+"/"+topology.FilerKey(filer)]; renewed.After(end) {
 		end = renewed
 	}
 	return time.Until(end)
@@ -148,26 +148,28 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	} else if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if found && next.Owner == "" && req.Filer != current.Owner && !req.Force {
+	owner := topology.FilerKey(current.Owner)
+	isOwner, keepsOwner := topology.FilerKey(req.Filer) == owner, topology.FilerKey(next.Owner) == owner
+	if found && next.Owner == "" && !isOwner && !req.Force {
 		return nil, status.Errorf(codes.FailedPrecondition, "bucket %s is owned by %s", next.Bucket, current.Owner)
 	}
-	if found && next.Owner != current.Owner && req.Filer != current.Owner {
+	if found && !keepsOwner && !isOwner {
 		if left := ms.bucketLeases.left(next.FilerGroup, current.Owner); left > 0 {
 			return nil, status.Errorf(codes.FailedPrecondition, "%s may serve bucket %s for %v more", current.Owner, next.Bucket, left.Round(time.Millisecond))
 		}
 	}
 
-	if found && next.Owner != "" && req.Filer != current.Owner {
+	if found && next.Owner != "" && !isOwner {
 		// a takeover may name fewer copies, never one the old owner did not, and
 		// none if it is forced: they may be ahead of the new owner
 		upToDate := make(map[string]bool, len(current.UpToDate))
 		for _, copy := range current.UpToDate {
-			upToDate[copy] = true
+			upToDate[topology.FilerKey(copy)] = true
 		}
-		claimed := next.Owner == current.Owner && !slices.Equal(next.UpToDate, current.UpToDate) ||
-			next.Owner != current.Owner && len(next.UpToDate) > 0 && !upToDate[next.Owner]
+		claimed := keepsOwner && !slices.Equal(next.UpToDate, current.UpToDate) ||
+			!keepsOwner && len(next.UpToDate) > 0 && !upToDate[topology.FilerKey(next.Owner)]
 		for _, copy := range next.UpToDate {
-			claimed = claimed || !upToDate[copy]
+			claimed = claimed || !upToDate[topology.FilerKey(copy)]
 		}
 		if claimed {
 			return nil, status.Errorf(codes.FailedPrecondition, "only %s knows which copies of bucket %s are up to date", current.Owner, next.Bucket)

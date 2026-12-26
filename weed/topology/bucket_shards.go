@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 )
 
 var ErrBucketShardChanged = errors.New("bucket shard has changed")
@@ -24,6 +26,19 @@ type BucketShard struct {
 	Owner    string   `json:"owner,omitempty"`
 	Copies   []string `json:"copies,omitempty"`
 	UpToDate []string `json:"upToDate,omitempty"` // the copies that may take over
+}
+
+// FilerKey is the same for all ways to name a filer: with its gRPC port or not.
+func FilerKey(filer string) string {
+	return pb.ServerAddress(filer).ToHttpAddress()
+}
+
+func filerKeys(filers []string) map[string]bool {
+	keys := make(map[string]bool, len(filers))
+	for _, filer := range filers {
+		keys[FilerKey(filer)] = true
+	}
+	return keys
 }
 
 func (s BucketShard) key() string {
@@ -104,27 +119,20 @@ func checkBucketShard(current BucketShard, found bool, next BucketShard, force b
 			return fmt.Errorf("bucket %s has no owner", next.Bucket)
 		}
 		return nil
-	case slices.Contains(next.Copies, next.Owner):
+	}
+	owner, copies, upToDate := FilerKey(next.Owner), filerKeys(next.Copies), filerKeys(next.UpToDate)
+	switch {
+	case copies[owner]:
 		return fmt.Errorf("%s is the owner and a copy of bucket %s", next.Owner, next.Bucket)
-	case found && !force && next.Owner != current.Owner && !slices.Contains(current.UpToDate, next.Owner):
+	case found && !force && owner != FilerKey(current.Owner) && !filerKeys(current.UpToDate)[owner]:
 		return fmt.Errorf("%s is no up-to-date copy of bucket %s", next.Owner, next.Bucket)
+	case len(copies) < len(next.Copies) || len(upToDate) < len(next.UpToDate):
+		return fmt.Errorf("a copy of bucket %s is named twice", next.Bucket)
 	}
-	copies := make(map[string]bool, len(next.Copies))
-	for _, copy := range next.Copies {
-		if copies[copy] {
-			return fmt.Errorf("a copy of bucket %s is named twice", next.Bucket)
-		}
-		copies[copy] = true
-	}
-	upToDate := make(map[string]bool, len(next.UpToDate))
-	for _, copy := range next.UpToDate {
-		switch {
-		case upToDate[copy]:
-			return fmt.Errorf("a copy of bucket %s is named twice", next.Bucket)
-		case !copies[copy]:
+	for copy := range upToDate {
+		if !copies[copy] {
 			return fmt.Errorf("%s is no copy of bucket %s", copy, next.Bucket)
 		}
-		upToDate[copy] = true
 	}
 	return nil
 }
@@ -157,7 +165,7 @@ func (t *BucketShards) Apply(command *MaxVolumeIdCommand) {
 	}
 	next = next.clone()
 	next.Version, next.Term = t.version, current.Term
-	if next.Owner != current.Owner {
+	if FilerKey(next.Owner) != FilerKey(current.Owner) {
 		next.Term = t.version
 	}
 	if t.shards == nil {
