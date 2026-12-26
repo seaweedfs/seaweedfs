@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -270,11 +271,13 @@ func (store *LevelDB3Store) closeUnusedBucketsOver(limit int) {
 	store.dbsLock.RLock()
 	var open []*leveldb_handle.DB
 	for name, db := range store.dbs {
-		if name != DEFAULT && db.IsOpen() {
+		if name != DEFAULT {
 			open = append(open, db)
 		}
 	}
 	store.dbsLock.RUnlock()
+	// IsOpen waits for a bucket that is being opened
+	open = slices.DeleteFunc(open, func(db *leveldb_handle.DB) bool { return !db.IsOpen() })
 	left := len(open)
 	for _, db := range open {
 		if left > limit && db.CloseIfUnused() {
