@@ -160,6 +160,9 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "raft: %v", err)
 	}
+	// a change that found this lease run out may be on its way through raft
+	ms.bucketLeases.change.Lock()
+	defer ms.bucketLeases.change.Unlock()
 	left := ms.bucketLeases.renew(req.FilerGroup, req.Filer, confirmed)
 	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: max(0, left.Milliseconds()), TableVersion: req.TableVersion}
 	if table := ms.Topo.BucketShards.Table(); table != nil && table.Version != req.TableVersion {
