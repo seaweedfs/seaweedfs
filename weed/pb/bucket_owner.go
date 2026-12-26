@@ -44,6 +44,10 @@ type bucketOwners struct {
 	checks map[string]*filerCheck // by grpc address
 }
 
+// redirectedKey marks a call sent to the owner, which the connection to the
+// owner does not send on again.
+type redirectedKey struct{}
+
 type filerCheck struct {
 	at      time.Time
 	reached bool
@@ -93,11 +97,15 @@ func (o *bucketOwners) learn(ctx context.Context, header metadata.MD) {
 	bucket, err := url.PathUnescape(named[0])
 	signature, sigErr := strconv.ParseInt(named[2], 10, 32)
 	owner := ServerAddress(named[1]).ToGrpcAddress()
-	if err != nil || sigErr != nil || owner == o.filer {
+	if err != nil || sigErr != nil {
 		return
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if owner == o.filer {
+		delete(o.owners, bucket)
+		return
+	}
 	if o.owners == nil {
 		o.owners, o.checks = make(map[string]string), make(map[string]*filerCheck)
 	}
@@ -130,31 +138,33 @@ func (o *bucketOwners) learn(ctx context.Context, header metadata.MD) {
 }
 
 func (o *bucketOwners) unary(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-	if !strings.HasPrefix(method, "/"+filer_pb.SeaweedFiler_ServiceDesc.ServiceName+"/") {
+	if ctx.Value(redirectedKey{}) != nil || !strings.HasPrefix(method, "/"+filer_pb.SeaweedFiler_ServiceDesc.ServiceName+"/") {
 		return invoker(ctx, method, req, reply, cc, opts...)
 	}
+	var header metadata.MD
+	opts = append(opts[:len(opts):len(opts)], grpc.Header(&header))
 	if bucket, owner := o.owner(req); owner != "" {
 		err := WithGrpcClient(ctx, false, 0, func(conn *grpc.ClientConn) error {
-			return conn.Invoke(ctx, method, req, reply, opts...)
+			return conn.Invoke(context.WithValue(ctx, redirectedKey{}, true), method, req, reply, opts...)
 		}, owner, false, o.opts...)
 		if status.Code(err) == codes.Unavailable {
 			o.forget(bucket)
 		}
+		o.learn(ctx, header)
 		return err
 	}
-	var header metadata.MD
-	err := invoker(ctx, method, req, reply, cc, append(opts[:len(opts):len(opts)], grpc.Header(&header))...)
+	err := invoker(ctx, method, req, reply, cc, opts...)
 	o.learn(ctx, header)
 	return err
 }
 
 func (o *bucketOwners) stream(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	if desc.ClientStreams || !strings.HasPrefix(method, "/"+filer_pb.SeaweedFiler_ServiceDesc.ServiceName+"/") {
+	if desc.ClientStreams || ctx.Value(redirectedKey{}) != nil || !strings.HasPrefix(method, "/"+filer_pb.SeaweedFiler_ServiceDesc.ServiceName+"/") {
 		return streamer(ctx, desc, cc, method, opts...)
 	}
 	return &ownerStream{owners: o, ctx: ctx, open: func(conn *grpc.ClientConn) (grpc.ClientStream, error) {
 		if conn != nil {
-			return conn.NewStream(ctx, desc, method, opts...)
+			return conn.NewStream(context.WithValue(ctx, redirectedKey{}, true), desc, method, opts...)
 		}
 		return streamer(ctx, desc, cc, method, opts...)
 	}}, nil
@@ -193,7 +203,7 @@ func (s *ownerStream) SendMsg(m any) (err error) {
 
 func (s *ownerStream) RecvMsg(m any) error {
 	err := s.ClientStream.RecvMsg(m)
-	if !s.received && s.owner == "" {
+	if !s.received {
 		if header, headerErr := s.Header(); headerErr == nil {
 			s.owners.learn(s.ctx, header)
 		}

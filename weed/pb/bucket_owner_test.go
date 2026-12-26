@@ -3,6 +3,7 @@ package pb
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,9 +19,18 @@ type namingFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	address   ServerAddress
 	signature int32
-	owner     *namingFiler
-	named     int32 // signature given for owner
+	server    *grpc.Server
 	calls     atomic.Int32
+
+	mu    sync.Mutex
+	owner *namingFiler
+	named int32 // signature given for owner
+}
+
+func (f *namingFiler) setOwner(owner *namingFiler, named int32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.owner, f.named = owner, named
 }
 
 func (f *namingFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
@@ -29,8 +39,11 @@ func (f *namingFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerC
 
 func (f *namingFiler) LookupDirectoryEntry(ctx context.Context, _ *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.calls.Add(1)
-	if f.owner != nil {
-		grpc.SetHeader(ctx, BucketOwnerHeader("/buckets/b", f.owner.address, f.named))
+	f.mu.Lock()
+	owner, named := f.owner, f.named
+	f.mu.Unlock()
+	if owner != nil {
+		grpc.SetHeader(ctx, BucketOwnerHeader("/buckets/b", owner.address, named))
 	}
 	return &filer_pb.LookupDirectoryEntryResponse{LogSignature: f.signature}, nil
 }
@@ -44,25 +57,31 @@ func startNamingFiler(t *testing.T, signature int32) *namingFiler {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	f := &namingFiler{signature: signature, address: NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)}
-	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, f)
-	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	f.server = grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(f.server, f)
+	go f.server.Serve(listener)
+	t.Cleanup(f.server.Stop)
 	return f
+}
+
+func lookupAt(at *namingFiler, dir, name string) (by int32, err error) {
+	err = WithFilerClient(false, 0, at.address, grpc.WithTransportCredentials(insecure.NewCredentials()), func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		by = resp.GetLogSignature()
+		return err
+	})
+	return by, err
 }
 
 func TestClientGoesToTheOwnerOnceItIsReached(t *testing.T) {
 	owner, filer, wrong := startNamingFiler(t, 1), startNamingFiler(t, 2), startNamingFiler(t, 3)
-	filer.owner, filer.named = owner, owner.signature
-	wrong.owner, wrong.named = owner, 99 // the address means another filer to this client
+	filer.setOwner(owner, owner.signature)
+	wrong.setOwner(owner, 99) // the address means another filer to this client
 	creds := grpc.WithTransportCredentials(insecure.NewCredentials())
 	ctx := context.Background()
-	lookup := func(at *namingFiler, dir, name string) (by int32) {
-		require.NoError(t, WithFilerClient(false, 0, at.address, creds, func(client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
-			by = resp.GetLogSignature()
-			return err
-		}))
+	lookup := func(at *namingFiler, dir, name string) int32 {
+		by, err := lookupAt(at, dir, name)
+		require.NoError(t, err)
 		return by
 	}
 	require.Equal(t, filer.signature, lookup(filer, "/buckets/b", "f"))
@@ -83,5 +102,23 @@ func TestClientGoesToTheOwnerOnceItIsReached(t *testing.T) {
 	for range 20 {
 		require.Equal(t, wrong.signature, lookup(wrong, "/buckets/b", "f"))
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestClientFollowsTheOwnerBackToItsFiler(t *testing.T) {
+	a, b := startNamingFiler(t, 1), startNamingFiler(t, 2)
+	lookup := func() int32 {
+		by, err := lookupAt(a, "/buckets/b", "f")
+		require.NoError(t, err)
+		return by
+	}
+	a.setOwner(b, b.signature)
+	require.Eventually(t, func() bool { return lookup() == b.signature }, 5*time.Second, 5*time.Millisecond)
+
+	a.setOwner(nil, 0)
+	b.setOwner(a, a.signature)
+	require.Eventually(t, func() bool { return lookup() == a.signature }, 5*time.Second, 5*time.Millisecond)
+	for range 20 {
+		require.Equal(t, a.signature, lookup())
 	}
 }
