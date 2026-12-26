@@ -429,6 +429,15 @@ func recordsOffsetRange(logFile *filer_pb.Entry) bool {
 }
 
 func saveParquetFileToPartitionDir(filerClient filer_pb.FilerClient, sourceFile *os.File, partitionDir, parquetFileName string, preference *operation.StoragePreference, startTsNs, stopTsNs int64, sourceLogFiles []string, earliestBufferStart int64, minOffset, maxOffset int64, hasOffsets bool) error {
+	var conf *filer_pb.GetFilerConfigurationResponse
+	if err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		var err error
+		conf, err = client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+		return err
+	}); err != nil {
+		return fmt.Errorf("read filer configuration: %w", err)
+	}
+
 	uploader, err := operation.NewUploader()
 	if err != nil {
 		return fmt.Errorf("new uploader: %w", err)
@@ -498,7 +507,7 @@ func saveParquetFileToPartitionDir(filerClient filer_pb.FilerClient, sourceFile 
 			},
 			&operation.UploadOption{
 				Filename:          parquetFileName,
-				Cipher:            false,
+				Cipher:            conf.Cipher,
 				IsInputCompressed: false,
 				MimeType:          "application/vnd.apache.parquet",
 				PairMap:           nil,

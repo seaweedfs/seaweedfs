@@ -29,6 +29,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -42,7 +44,9 @@ type compactionFiler struct {
 	blobs   map[string][]byte
 	volume  *httptest.Server
 	// failConfReads is how many more topic.conf lookups fail
-	failConfReads int
+	failConfReads    int
+	configuration    *filer_pb.GetFilerConfigurationResponse
+	configurationErr error
 }
 
 // compactionFileKeys numbers file ids across fixtures, as the parquet reader's
@@ -97,6 +101,16 @@ func (f *compactionFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEnt
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
+func (f *compactionFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	if f.configurationErr != nil {
+		return nil, f.configurationErr
+	}
+	if f.configuration == nil {
+		return &filer_pb.GetFilerConfigurationResponse{}, nil
+	}
+	return f.configuration, nil
+}
+
 func (f *compactionFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	return &filer_pb.AssignVolumeResponse{FileId: newCompactionFileId(), Location: &filer_pb.Location{Url: f.volumeUrl()}}, nil
 }
@@ -121,13 +135,18 @@ func (f *compactionFiler) serveVolume(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(blob))
 		return
 	}
-	file, _, err := r.FormFile("file")
+	// an encrypted chunk comes as a part with no file name, which FormFile skips
+	reader, err := r.MultipartReader()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	defer file.Close()
-	blob, _ := io.ReadAll(file)
+	part, err := reader.NextPart()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	blob, _ := io.ReadAll(part)
 	f.mu.Lock()
 	f.blobs[r.URL.Path] = blob
 	f.mu.Unlock()
@@ -727,5 +746,61 @@ func TestIterateLogEntriesRefusesAFileCutShort(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatalf("read %v and no error from a file whose last record is cut short", got)
+	}
+}
+
+// The volume servers of a filer run with -encryptVolumeData hold no plaintext,
+// so a compacted parquet file is encrypted there too, and reads back by the
+// keys its entry holds.
+func TestCompactionFollowsTheFilersCipher(t *testing.T) {
+	for _, encrypt := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encrypt=%v", encrypt), func(t *testing.T) {
+			f, client := newCompactionFiler(t)
+			f.configuration = &filer_pb.GetFilerConfigurationResponse{Cipher: encrypt}
+			f.putTopicConf(t)
+			f.putTenMessages(t)
+			compactSchemaless(t, client)
+
+			files := f.parquetFiles()
+			if len(files) != 1 || len(files[0].GetChunks()) == 0 {
+				t.Fatalf("got %d parquet files, want 1 with chunks", len(files))
+			}
+			for _, chunk := range files[0].Chunks {
+				f.mu.Lock()
+				blob := f.blobs["/"+chunk.FileId]
+				f.mu.Unlock()
+				if got := len(chunk.CipherKey) > 0; got != encrypt {
+					t.Errorf("chunk at %d: has a key is %v, want %v", chunk.Offset, got, encrypt)
+				}
+				if got := !bytes.Contains(blob, []byte("value-")); chunk.Offset == 0 && got != encrypt {
+					t.Errorf("chunk at %d: encrypted on the volume server is %v, want %v", chunk.Offset, got, encrypt)
+				}
+			}
+
+			f.removeLogFiles()
+			if got := readParquetAtOffsets(t, client, 10); len(got) != 10 {
+				t.Errorf("read %d records back, want 10", len(got))
+			}
+		})
+	}
+}
+
+// A compaction that cannot learn whether the filer encrypts writes nothing.
+func TestCompactionNeedsTheFilersConfiguration(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	f.configurationErr = status.Error(codes.Unavailable, "filer is restarting")
+	f.putTopicConf(t)
+	f.putTenMessages(t)
+	recordType := schema.RecordTypeBegin().WithField(SW_COLUMN_NAME_VALUE, schema.TypeBytes).RecordTypeEnd()
+	recordType = schema.NewRecordTypeBuilder(recordType).
+		WithField(SW_COLUMN_NAME_TS, schema.TypeInt64).
+		WithField(SW_COLUMN_NAME_KEY, schema.TypeBytes).
+		RecordTypeEnd()
+	err := compactTopicPartitionDir(client, compactionTopic.Name, topic.PartitionDir(compactionTopic, compactionPartition), 0, recordType, &operation.StoragePreference{})
+	if err == nil || !strings.Contains(err.Error(), "filer is restarting") {
+		t.Errorf("compaction: %v, want the filer's error", err)
+	}
+	if files := f.parquetFiles(); len(files) != 0 {
+		t.Errorf("%d parquet files written", len(files))
 	}
 }
