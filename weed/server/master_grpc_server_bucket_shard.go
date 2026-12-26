@@ -148,15 +148,15 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	} else if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if found && next.Owner == "" && req.Filer != current.Owner && !req.Force {
+		return nil, status.Errorf(codes.FailedPrecondition, "bucket %s is owned by %s", next.Bucket, current.Owner)
+	}
 	if found && next.Owner != current.Owner && req.Filer != current.Owner {
 		if left := ms.bucketLeases.left(next.FilerGroup, current.Owner); left > 0 {
 			return nil, status.Errorf(codes.FailedPrecondition, "%s may serve bucket %s for %v more", current.Owner, next.Bucket, left.Round(time.Millisecond))
 		}
 	}
 
-	if found && next.Owner == "" && req.Filer != current.Owner && !req.Force {
-		return nil, status.Errorf(codes.FailedPrecondition, "bucket %s is owned by %s", next.Bucket, current.Owner)
-	}
 	if found && next.Owner != "" && req.Filer != current.Owner {
 		// a takeover may name fewer copies, never one the old owner did not, and
 		// none if it is forced: they may be ahead of the new owner
@@ -214,6 +214,7 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	if ms.Topo.BucketShards.Version() == req.TableVersion {
 		return resp, nil
 	}
+	// masters that lost their state have none to tell: a filer keeps what it knows
 	if table := ms.Topo.BucketShards.Table(); table != nil && table.Version > 0 {
 		resp.TableVersion = table.Version
 		for _, s := range table.Shards {
