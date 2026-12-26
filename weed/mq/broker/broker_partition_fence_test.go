@@ -80,6 +80,9 @@ type fencingFiler struct {
 	fileIds     atomic.Int32
 	// answers GetFilerConfiguration; the defaults when nil
 	configuration *filer_pb.GetFilerConfigurationResponse
+	// configuration reads fail this many times
+	failConfReads int
+	confReads     atomic.Int32
 }
 
 func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -257,8 +260,13 @@ func (f *fencingFiler) DistributedUnlock(_ context.Context, req *filer_pb.Unlock
 }
 
 func (f *fencingFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	f.confReads.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failConfReads > 0 {
+		f.failConfReads--
+		return nil, status.Error(codes.Unavailable, "filer unavailable")
+	}
 	if f.configuration == nil {
 		return &filer_pb.GetFilerConfigurationResponse{}, nil
 	}

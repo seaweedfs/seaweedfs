@@ -1,19 +1,23 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
@@ -324,5 +328,113 @@ func TestFlushNamesSortAfterTheNewestStoredLogFile(t *testing.T) {
 	}
 	if !slices.Equal(got, []int64{2, 3}) {
 		t.Errorf("time-bounded read %v, want the new leader's window", got)
+	}
+}
+
+// flushTwoMessages flushes one window of two messages and returns its entry.
+func flushTwoMessages(t *testing.T, f *fencingFiler, b *MessageQueueBroker) *filer_pb.Entry {
+	t.Helper()
+	localPartition, flush := newFencedPartition(t, b)
+	now := time.Now().UTC()
+	window := encodeLogEntries(t,
+		&filer_pb.LogEntry{TsNs: now.UnixNano(), Offset: 0, Key: []byte("k0"), Data: []byte("value-0")},
+		&filer_pb.LogEntry{TsNs: now.UnixNano() + 1, Offset: 1, Key: []byte("k1"), Data: []byte("value-1")})
+	flush(localPartition.LogBuffer, now, now.Add(time.Millisecond), window, 0, 1)
+	files := f.partitionFiles()
+	if len(files) != 1 {
+		t.Fatalf("partition files %v, want one window", files)
+	}
+	entry := f.entry(topic.PartitionDir(fenceTestTopic, fenceTestPartition) + "/" + files[0])
+	if len(entry.GetChunks()) != 1 {
+		t.Fatalf("window entry %v, want one chunk", entry)
+	}
+	return entry
+}
+
+func readTwoMessages(t *testing.T, b *MessageQueueBroker) {
+	t.Helper()
+	var got []string
+	read := logstore.GenLogOnDiskReadFunc(b, fenceTestTopic, fenceTestPartition)
+	if _, _, err := read(log_buffer.NewMessagePositionFromOffset(0), 0, func(logEntry *filer_pb.LogEntry) (bool, error) {
+		got = append(got, string(logEntry.Data))
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"value-0", "value-1"}) {
+		t.Errorf("read %q, want both messages", got)
+	}
+}
+
+// The volume servers of a filer run with -encryptVolumeData hold no plaintext,
+// so a flushed window is encrypted there too, and reads back by the key its
+// entry holds.
+func TestFlushFollowsTheFilersCipher(t *testing.T) {
+	for _, encrypt := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encrypt=%v", encrypt), func(t *testing.T) {
+			f, b := newFencingFiler(t)
+			f.keepUploads = true
+			f.configuration = &filer_pb.GetFilerConfigurationResponse{Cipher: encrypt}
+			chunk := flushTwoMessages(t, f, b).Chunks[0]
+			if got := len(chunk.CipherKey) > 0; got != encrypt {
+				t.Errorf("chunk has a key is %v, want %v", got, encrypt)
+			}
+			f.mu.Lock()
+			stored := f.chunks[chunk.FileId]
+			f.mu.Unlock()
+			if got := !bytes.Contains(stored, []byte("value-")); got != encrypt {
+				t.Errorf("encrypted on the volume server is %v, want %v", got, encrypt)
+			}
+			readTwoMessages(t, b)
+		})
+	}
+}
+
+// A flush that cannot learn whether the filer encrypts uploads nothing until
+// it can.
+func TestFlushWaitsForTheFilersConfiguration(t *testing.T) {
+	f, b := newFencingFiler(t)
+	f.keepUploads = true
+	f.configuration = &filer_pb.GetFilerConfigurationResponse{Cipher: true}
+	f.failConfReads = 2
+	chunk := flushTwoMessages(t, f, b).Chunks[0]
+	if n := f.confReads.Load(); n != 3 {
+		t.Errorf("%d configuration reads, want 3", n)
+	}
+	if n := f.uploads.Load(); n != 1 {
+		t.Errorf("%d uploads, want 1", n)
+	}
+	if len(chunk.CipherKey) == 0 {
+		t.Error("the window was stored in the clear")
+	}
+	readTwoMessages(t, b)
+}
+
+// The broker reads a filer's configuration once, and again after the master
+// reports that filer leaving or joining, as a restart with a new flag does.
+func TestFilerCipherIsReadAgainWhenTheFilerRejoins(t *testing.T) {
+	f, b := newFencingFiler(t)
+	b.filers = map[pb.ServerAddress]struct{}{b.currentFiler: {}}
+	ctx := context.Background()
+	for range 2 {
+		if cipher, err := b.filerCipher(ctx); err != nil || cipher {
+			t.Fatalf("filerCipher: %v, %v", cipher, err)
+		}
+	}
+	if n := f.confReads.Load(); n != 1 {
+		t.Errorf("%d configuration reads, want 1", n)
+	}
+
+	f.mu.Lock()
+	f.configuration = &filer_pb.GetFilerConfigurationResponse{Cipher: true}
+	f.mu.Unlock()
+	filer := string(b.currentFiler)
+	b.OnBrokerUpdate(&master_pb.ClusterNodeUpdate{NodeType: cluster.FilerType, Address: filer, IsAdd: false}, time.Now())
+	b.OnBrokerUpdate(&master_pb.ClusterNodeUpdate{NodeType: cluster.FilerType, Address: filer, IsAdd: true}, time.Now())
+	if cipher, err := b.filerCipher(ctx); err != nil || !cipher {
+		t.Fatalf("filerCipher after the filer rejoined: %v, %v", cipher, err)
+	}
+	if n := f.confReads.Load(); n != 2 {
+		t.Errorf("%d configuration reads, want 2", n)
 	}
 }
