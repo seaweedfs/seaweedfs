@@ -330,25 +330,31 @@ func (fs *FilerServer) linkRecordAtOwner(ctx context.Context, key []byte) ([]byt
 	if _, isForwarded := forwardedShardVersion(ctx); isForwarded && !isHere {
 		return nil, filer.ErrKvNotFound
 	}
-	if !isHere {
-		if value, err := fs.linkRecordElsewhere(ctx, key); err != nil || len(value) > 0 || shard != nil {
-			if err == nil && len(value) == 0 {
-				err = filer.ErrKvNotFound
-			}
-			return value, err
+	if isHere || bucket != "" && shard == nil {
+		return fs.filer.Store.KvGet(ctx, key)
+	}
+	owners := fs.bucketShards.owners()
+	if shard != nil {
+		owners = []pb.ServerAddress{pb.ServerAddress(shard.Owner)}
+	}
+	if value, err := fs.linkRecordElsewhere(ctx, key, owners); err != nil || len(value) > 0 || shard != nil {
+		if err == nil && len(value) == 0 {
+			err = filer.ErrKvNotFound
 		}
+		return value, err
 	}
 	return fs.filer.Store.KvGet(ctx, key)
 }
 
-// linkRecordElsewhere asks the other owners of buckets for the record of a hard
-// link, nil when none has it.
-func (fs *FilerServer) linkRecordElsewhere(ctx context.Context, key []byte) (value []byte, err error) {
-	for _, owner := range fs.bucketShards.owners() {
+// linkRecordElsewhere asks the owners for the record of a hard link, nil when
+// none has it. A filer that cannot be reached fails the read only if no other
+// one has the record.
+func (fs *FilerServer) linkRecordElsewhere(ctx context.Context, key []byte, owners []pb.ServerAddress) (value []byte, err error) {
+	for _, owner := range owners {
 		if owner.Equals(fs.option.Host) {
 			continue
 		}
-		err = pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		askErr := pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 			resp, err := client.KvGet(withForwardedShardVersion(withCallerAuthContext(ctx), 0), &filer_pb.KvGetRequest{Key: key})
 			value = resp.GetValue()
 			if err == nil && resp.GetError() != "" {
@@ -356,9 +362,12 @@ func (fs *FilerServer) linkRecordElsewhere(ctx context.Context, key []byte) (val
 			}
 			return err
 		})
-		if err != nil || len(value) > 0 {
-			return value, err
+		if askErr == nil && len(value) > 0 {
+			return value, nil
+		}
+		if err == nil {
+			err = askErr
 		}
 	}
-	return nil, nil
+	return nil, err
 }

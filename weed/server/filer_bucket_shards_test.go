@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -215,4 +216,45 @@ func TestReadOnlyPortSendsOnlyReadsToTheOwner(t *testing.T) {
 		}
 	}
 	require.Equal(t, []string{http.MethodGet}, sent)
+}
+
+type linkRecordFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	value []byte
+}
+
+func (f *linkRecordFiler) KvGet(context.Context, *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
+	return &filer_pb.KvGetResponse{Value: f.value}, nil
+}
+
+func TestLinkRecordFromAnOwnerWhileAnotherIsDown(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, &linkRecordFiler{value: []byte("record")})
+	go server.Serve(listener)
+	defer server.Stop()
+	dead, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	deadPort := dead.Addr().(*net.TCPAddr).Port
+	dead.Close()
+
+	fs := &FilerServer{
+		filer:          newRenameTestFiler(t, newRenameTestStore()),
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		option:         &FilerOption{Host: "127.0.0.1:1"},
+	}
+	fs.filer.DirBucketsPath = "/buckets"
+	fs.bucketShards.version, fs.bucketShards.leaseEnd = 1, time.Now().Add(time.Minute)
+	fs.bucketShards.shards = map[string]*master_pb.BucketShard{
+		"b": {Bucket: "b", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:2", listener.Addr().(*net.TCPAddr).Port))},
+		"c": {Bucket: "c", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:3", deadPort))},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for range 32 {
+		value, err := fs.linkRecordAtOwner(ctx, filer.NewHardLinkId())
+		require.NoError(t, err)
+		require.Equal(t, "record", string(value))
+	}
 }
