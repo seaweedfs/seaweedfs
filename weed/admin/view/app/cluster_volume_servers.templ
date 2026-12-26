@@ -299,7 +299,7 @@ templ ClusterVolumeServers(data dash.ClusterVolumeServersData) {
             '<div class="modal-dialog modal-lg">' +
             '<div class="modal-content">' +
             '<div class="modal-header">' +
-            '<h5 class="modal-title"><i class="bi bi-server me-2"></i>Volume Server Details: ' + server.address + '</h5>' +
+            '<h5 class="modal-title"><i class="bi bi-server me-2"></i>Volume Server Details: ' + escapeHtml(server.address) + '</h5>' +
             '<button type="button" class="btn-close" data-bs-dismiss="modal"></button>' +
             '</div>' +
             '<div class="modal-body">' +
@@ -307,12 +307,12 @@ templ ClusterVolumeServers(data dash.ClusterVolumeServersData) {
             '<div class="col-md-6">' +
             '<h6 class="text-primary"><i class="bi bi-info-circle me-1"></i>Basic Information</h6>' +
             '<table class="table table-sm">' +
-            '<tr><td><strong>Server ID:</strong></td><td><code>' + server.id + '</code></td></tr>' +
-            '<tr><td><strong>Address:</strong></td><td>' + server.address + '</td></tr>' +
-            '<tr><td><strong>Public URL:</strong></td><td>' + server.publicUrl + '</td></tr>' +
-            '<tr><td><strong>Data Center:</strong></td><td><span class="badge bg-light text-dark">' + server.datacenter + '</span></td></tr>' +
-            '<tr><td><strong>Rack:</strong></td><td><span class="badge bg-light text-dark">' + server.rack + '</span></td></tr>' +
-            '<tr><td><strong>Last Heartbeat:</strong></td><td>' + server.lastHeartbeat + '</td></tr>' +
+            '<tr><td><strong>Server ID:</strong></td><td><code>' + escapeHtml(server.id) + '</code></td></tr>' +
+            '<tr><td><strong>Address:</strong></td><td>' + escapeHtml(server.address) + '</td></tr>' +
+            '<tr><td><strong>Public URL:</strong></td><td>' + escapeHtml(server.publicUrl) + '</td></tr>' +
+            '<tr><td><strong>Data Center:</strong></td><td><span class="badge bg-light text-dark">' + escapeHtml(server.datacenter) + '</span></td></tr>' +
+            '<tr><td><strong>Rack:</strong></td><td><span class="badge bg-light text-dark">' + escapeHtml(server.rack) + '</span></td></tr>' +
+            '<tr><td><strong>Last Heartbeat:</strong></td><td>' + escapeHtml(server.lastHeartbeat) + '</td></tr>' +
             '</table>' +
             '</div>' +
             '<div class="col-md-6">' +
@@ -357,7 +357,7 @@ templ ClusterVolumeServers(data dash.ClusterVolumeServersData) {
             '<div class="col-12">' +
             '<h6 class="text-primary"><i class="bi bi-link me-1"></i>Quick Actions</h6>' +
             '<div class="d-grid gap-2 d-md-flex">' +
-            '<a href="//' + (server.publicUrl || server.address) + '/ui/index.html" target="_blank" class="btn btn-outline-primary">' +
+            '<a href="//' + escapeHtml(server.publicUrl || server.address) + '/ui/index.html" target="_blank" class="btn btn-outline-primary">' +
             '<i class="bi bi-box-arrow-up-right me-1"></i>Open Volume Server UI' +
             '</a>' +
             '<a href="' + (window.__BASE_PATH__ || '') + '/storage/volumes?server=' + encodeURIComponent(server.address) + '" class="btn btn-outline-info">' +

@@ -277,7 +277,7 @@ templ ClusterCollections(data dash.ClusterCollectionsData) {
             '<div class="modal-dialog modal-lg">' +
             '<div class="modal-content">' +
             '<div class="modal-header">' +
-            '<h5 class="modal-title"><i class="bi bi-layers me-2"></i>Collection Details: ' + collection.name + '</h5>' +
+            '<h5 class="modal-title"><i class="bi bi-layers me-2"></i>Collection Details: ' + escapeHtml(collection.name) + '</h5>' +
             '<button type="button" class="btn-close" data-bs-dismiss="modal"></button>' +
             '</div>' +
             '<div class="modal-body">' +
@@ -285,13 +285,13 @@ templ ClusterCollections(data dash.ClusterCollectionsData) {
             '<div class="col-md-6">' +
             '<h6 class="text-primary"><i class="bi bi-info-circle me-1"></i>Basic Information</h6>' +
             '<table class="table table-sm">' +
-            '<tr><td><strong>Collection Name:</strong></td><td><code>' + collection.name + '</code></td></tr>' +
+            '<tr><td><strong>Collection Name:</strong></td><td><code>' + escapeHtml(collection.name) + '</code></td></tr>' +
             '<tr><td><strong>Data Center:</strong></td><td>' +
-            (collection.datacenter ? '<span class="badge bg-light text-dark">' + collection.datacenter + '</span>' : '<span class="text-muted">N/A</span>') +
+            (collection.datacenter ? '<span class="badge bg-light text-dark">' + escapeHtml(collection.datacenter) + '</span>' : '<span class="text-muted">N/A</span>') +
             '</td></tr>' +
             '<tr><td><strong>Disk Types:</strong></td><td>' +
             (collection.diskTypes ? collection.diskTypes.split(', ').map(type => 
-                '<span class="badge bg-' + getDiskTypeBadgeColor(type) + ' me-1">' + type + '</span>'
+                '<span class="badge bg-' + getDiskTypeBadgeColor(type) + ' me-1">' + escapeHtml(type) + '</span>'
             ).join('') : '<span class="text-muted">Unknown</span>') +
             '</td></tr>' +
             '</table>' +
