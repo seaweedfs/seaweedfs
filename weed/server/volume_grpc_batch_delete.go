@@ -75,10 +75,10 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 			id, cookie := n.Id, n.Cookie
 			if !isEcVolume {
 				_, err := vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil)
-				if v := vs.store.GetVolume(volumeId); err != nil && v != nil {
+				if v := vs.store.GetVolume(volumeId); v != nil && (err != nil || n.Cookie != cookie) {
 					// the write this delete undoes can still be queued here
 					v.CancelPendingWrites(id, cookie)
-					n.Id = id // the failed read can have found another needle
+					n.Id = id // a failed read can have found another needle
 					_, err = vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil)
 				}
 				if err != nil {

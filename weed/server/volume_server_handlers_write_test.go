@@ -650,6 +650,36 @@ func TestBatchDeleteWithCookiesCancelsAWriteInItsFsyncWindow(t *testing.T) {
 	}
 }
 
+// The id of a failed upload can hold another upload's needle by the time it is
+// deleted. That needle stays, and the failed upload, which can still be coming
+// in, is not stored once the needle is gone.
+func TestBatchDeleteCancelsAnUploadWhoseIdAnotherHas(t *testing.T) {
+	const fid = "1,01637037d6"
+	vs := newUploadLimitVolumeServer(10, 0, 0)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+	body, answered := startHeldUpload(vs, fid)
+	<-body.entered
+	other := &needle.Needle{Id: 1, Cookie: 0x637037d7, Data: []byte("other")}
+	other.Checksum = needle.NewCRC(other.Data)
+	_, err = vs.store.WriteVolumeNeedle(1, other, true, false)
+	require.NoError(t, err)
+
+	resp, err := (&VolumeServer{store: vs.store}).BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{FileIds: []string{fid}})
+	require.NoError(t, err)
+	require.Len(t, resp.Results, 1)
+	require.EqualValues(t, http.StatusBadRequest, resp.Results[0].Status)
+	close(body.release)
+	require.Contains(t, (<-answered).Body.String(), storage.ErrorDeleted.Error())
+	stored := &needle.Needle{Id: 1}
+	_, err = vs.store.ReadVolumeNeedle(1, stored, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, other.Data, stored.Data)
+}
+
 // A replica rejects a Content-MD5 or CRC32C that does not match the bytes it
 // is sent.
 func TestPostHandlerForwardsAContentMd5TheReplicaAccepts(t *testing.T) {
