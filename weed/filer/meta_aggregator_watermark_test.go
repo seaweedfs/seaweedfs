@@ -179,9 +179,9 @@ func TestPeerBackUnderOtherFormOfItsAddress(t *testing.T) {
 				} else {
 					update(former, false)
 					update(peer, true)
-					if got := <-starts; got != 50 {
-						t.Errorf("resumes at %d, want 50 where its former subscription ended", got)
-					}
+				}
+				if got := <-starts; got != 50 {
+					t.Errorf("resumes at %d, want 50 where its former subscription ended", got)
 				}
 				for _, peer := range []pb.ServerAddress{self, peer} {
 					ma.advancePeerWatermark(peer, 100)

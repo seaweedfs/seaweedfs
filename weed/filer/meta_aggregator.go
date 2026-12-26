@@ -593,7 +593,14 @@ func (ma *MetaAggregator) advancePeerWatermark(peer pb.ServerAddress, tsNs int64
 func (ma *MetaAggregator) peerResumeStartFrom(peer pb.ServerAddress, startFrom time.Time) time.Time {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
-	if prev := ma.peerResumeTsNs[peer]; prev > 0 && prev < startFrom.UnixNano() {
+	var prev int64
+	for known, tsNs := range ma.peerResumeTsNs {
+		// also where it is still followed under the other form of its address
+		if known.ToGrpcAddress() == peer.ToGrpcAddress() {
+			prev = max(prev, tsNs)
+		}
+	}
+	if prev > 0 && prev < startFrom.UnixNano() {
 		return time.Unix(0, prev)
 	}
 	if startTsNs := startFrom.UnixNano(); startTsNs > ma.newPeerStartTsNs {
