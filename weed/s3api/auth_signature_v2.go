@@ -25,6 +25,8 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/mail"
+	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -198,27 +200,11 @@ func (iam *IdentityAccessManagement) doesSignV2Match(r *http.Request) (*Identity
 	if errCode != s3err.ErrNone {
 		return nil, errCode
 	}
-	expectedAuth := signatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header)
-
-	// Extract signatures from both auth headers
-	v2Signature := ""
-	expectedV2Signature := ""
-
-	// Extract signature from request header
-	if idx := strings.LastIndex(v2Auth, ":"); idx != -1 {
-		v2Signature = v2Auth[idx+1:]
-	}
-
-	// Extract signature from expected auth header
-	// This should always succeed if signatureV2 is working correctly
-	if idx := strings.LastIndex(expectedAuth, ":"); idx != -1 {
-		expectedV2Signature = expectedAuth[idx+1:]
-	} else {
-		// This indicates a bug in signatureV2 function
-		return nil, s3err.ErrSignatureDoesNotMatch
-	}
-
-	if !compareSignatureV2(v2Signature, expectedV2Signature) {
+	signature := v2Auth[strings.LastIndex(v2Auth, ":")+1:]
+	if !matchesResourceV2(r, resource, func(resource string) bool {
+		expectedAuth := signatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header)
+		return compareSignatureV2(signature, expectedAuth[strings.LastIndex(expectedAuth, ":")+1:])
+	}) {
 		return nil, s3err.ErrSignatureDoesNotMatch
 	}
 	s3_constants.RecordAccessKeyId(r.Context(), cred.AccessKey)
@@ -281,8 +267,9 @@ func (iam *IdentityAccessManagement) doesPresignV2SignatureMatch(r *http.Request
 	if errCode != s3err.ErrNone {
 		return nil, errCode
 	}
-	expectedSignature := preSignatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header, expires)
-	if !compareSignatureV2(signature, expectedSignature) {
+	if !matchesResourceV2(r, resource, func(resource string) bool {
+		return compareSignatureV2(signature, preSignatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header, expires))
+	}) {
 		return nil, s3err.ErrSignatureDoesNotMatch
 	}
 	s3_constants.RecordAccessKeyId(r.Context(), cred.AccessKey)
@@ -290,7 +277,28 @@ func (iam *IdentityAccessManagement) doesPresignV2SignatureMatch(r *http.Request
 	return identity, s3err.ErrNone
 }
 
-// validateV2AuthHeader validates AWS Signature Version '2' authentication header.
+// matchesResourceV2 reports whether the request's signature matches for resource.
+// The bucket of a path "/bucket" may also be signed as "/bucket/", as boto3 does.
+func matchesResourceV2(r *http.Request, resource string, matches func(resource string) bool) bool {
+	for key, values := range r.URL.Query() {
+		if strings.HasPrefix(key, responseOverridePrefix) && slices.Contains(resourceList, key) && slices.ContainsFunc(values, holdsSignedKeyV2) {
+			return false
+		}
+	}
+	bucketOnly := len(resource) > 1 && strings.LastIndex(resource, "/") == 0 && !strings.Contains(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	return matches(resource) || bucketOnly && matches(resource+"/")
+}
+
+// holdsSignedKeyV2 reports whether a response override reads as a further signed key
+// once it is signed without its escapes, as "x&versionId=1" does. It would pass for
+// the two keys.
+func holdsSignedKeyV2(value string) bool {
+	return slices.ContainsFunc(strings.Split(value, "&")[1:], func(further string) bool {
+		key, _, _ := strings.Cut(further, "=")
+		return slices.Contains(resourceList, key)
+	})
+}
+
 // encodedResourceV2 returns the request path with the virtual-hosted bucket
 // prefixed, as signature V2 signs it.
 func (iam *IdentityAccessManagement) encodedResourceV2(r *http.Request) (string, s3err.ErrorCode) {
@@ -304,6 +312,7 @@ func (iam *IdentityAccessManagement) encodedResourceV2(r *http.Request) (string,
 	return "/" + bucket + r.URL.EscapedPath(), s3err.ErrNone
 }
 
+// validateV2AuthHeader validates AWS Signature Version '2' authentication header.
 func validateV2AuthHeader(v2Auth string) (accessKey string, errCode s3err.ErrorCode) {
 	if v2Auth == "" {
 		return "", s3err.ErrAuthHeaderEmpty
@@ -414,12 +423,21 @@ func getStringToSignV2(method string, encodedResource, encodedQuery string, head
 	return stringToSign
 }
 
+// responseOverridePrefix starts the query keys that set a header of the response.
+// Signature V2 signs their values without the escapes of the URL.
+const responseOverridePrefix = "response-"
+
 // canonicalizedResourceV2 - canonicalize the resource string for signature V2.
 func canonicalizedResourceV2(encodedResource, encodedQuery string) string {
 	queries := strings.Split(encodedQuery, "&")
 	keyval := make(map[string][]string)
 	for _, query := range queries {
 		key, val, _ := strings.Cut(query, "=")
+		if strings.HasPrefix(key, responseOverridePrefix) {
+			if unescaped, err := url.QueryUnescape(val); err == nil {
+				val = unescaped
+			}
+		}
 		keyval[key] = append(keyval[key], val)
 	}
 

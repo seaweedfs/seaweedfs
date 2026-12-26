@@ -593,6 +593,66 @@ func TestPresignV2AcceptsClientSignedSubresource(t *testing.T) {
 	}
 }
 
+// boto3 signs the bucket of a path "/bucket" with a slash behind it, and every
+// client signs the response-* values without the escapes of the URL.
+func TestSignatureV2SignsTheResourceAsClientsDo(t *testing.T) {
+	iam := setupTestIAMForV2Auth()
+	cred := &Credential{
+		AccessKey: "AKIAIOSFODNN7EXAMPLE",
+		SecretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	}
+	const disposition = "?response-content-disposition=attachment%3B+filename%3D%22R%26D+1.txt%22"
+	for _, tt := range []struct {
+		uri, resource string
+		want          s3err.ErrorCode
+	}{
+		{"/bucket?versioning", "/bucket/?versioning", s3err.ErrNone},
+		{"/bucket?versioning", "/bucket?versioning", s3err.ErrNone},
+		{"/bucket?list-type=2", "/bucket/", s3err.ErrNone},
+		{"/bucket/", "/bucket/", s3err.ErrNone},
+		{"/bucket/", "/bucket", s3err.ErrSignatureDoesNotMatch},
+		{"/bucket?versioning", "/bucket/", s3err.ErrSignatureDoesNotMatch},
+		{"/bucket/key", "/bucket/key/", s3err.ErrSignatureDoesNotMatch},
+		{"/bucket%2Fkey", "/bucket%2Fkey/", s3err.ErrSignatureDoesNotMatch},
+		{"/", "//", s3err.ErrSignatureDoesNotMatch},
+		{"/bucket/key" + disposition, `/bucket/key?response-content-disposition=attachment; filename="R&D 1.txt"`, s3err.ErrNone},
+		{"/bucket/key" + disposition + "&versionId=v1", `/bucket/key?response-content-disposition=attachment; filename="R&D 1.txt"&versionId=v1`, s3err.ErrNone},
+		{"/bucket/key?response-content-type=text%2Fx%26versionId%3Dv1", "/bucket/key?response-content-type=text/x&versionId=v1", s3err.ErrSignatureDoesNotMatch},
+		{"/bucket/key?response-content-type=text%2Fx%26versionId%3Dv1", "/bucket/key?response-content-type=text%2Fx%26versionId%3Dv1", s3err.ErrSignatureDoesNotMatch},
+		{"/bucket/key?versionId=a%2Bb", "/bucket/key?versionId=a%2Bb", s3err.ErrNone},
+		{"/bucket/key?response-unsigned=x%26versionId%3Dv1", "/bucket/key", s3err.ErrNone},
+	} {
+		t.Run(tt.uri+" signed as "+tt.resource, func(t *testing.T) {
+			newRequest := func() *http.Request {
+				req, err := http.NewRequest(http.MethodGet, "http://example.com"+tt.uri, nil)
+				if err != nil {
+					t.Fatalf("new request: %v", err)
+				}
+				return req
+			}
+
+			req := newRequest()
+			date := time.Now().UTC().Format(http.TimeFormat)
+			req.Header.Set("Date", date)
+			req.Header.Set("Authorization", signV2Algorithm+" "+cred.AccessKey+":"+calculateSignatureV2("GET\n\n\n"+date+"\n"+tt.resource, cred.SecretKey))
+			if _, errCode := iam.doesSignV2Match(req); errCode != tt.want {
+				t.Errorf("signed: got %v, want %v", errCode, tt.want)
+			}
+
+			req = newRequest()
+			expires := strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)
+			query := req.URL.Query()
+			query.Set("AWSAccessKeyId", cred.AccessKey)
+			query.Set("Expires", expires)
+			query.Set("Signature", calculateSignatureV2("GET\n\n\n"+expires+"\n"+tt.resource, cred.SecretKey))
+			req.URL.RawQuery = query.Encode()
+			if _, errCode := iam.doesPresignV2SignatureMatch(req); errCode != tt.want {
+				t.Errorf("presigned: got %v, want %v", errCode, tt.want)
+			}
+		})
+	}
+}
+
 func TestSignatureV2RejectsRepeatedSubresource(t *testing.T) {
 	iam := setupTestIAMForV2Auth()
 	cred := &Credential{
