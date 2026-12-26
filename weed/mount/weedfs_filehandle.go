@@ -20,7 +20,7 @@ import (
 func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid uint32) (fileHandle *FileHandle, openFh FileHandleId, status fuse.Status) {
 	var path util.FullPath
 	aliased := false
-	for {
+	for try := 0; ; try++ {
 		// If there is an in-flight async flush for this inode, wait for it to
 		// complete before reopening.  Otherwise the new handle would be built
 		// from pre-close filer metadata and its next flush could overwrite the
@@ -29,6 +29,8 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			return nil, 0, fuse.EINTR
 		}
 
+		// An event from here on may find no handle to go to.
+		events := wfs.fileEvents.count.Load()
 		var pathStatus fuse.Status
 		path, pathStatus = wfs.inodeToPath.GetPath(inode)
 		if pathStatus != fuse.OK {
@@ -43,7 +45,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		var entry *filer_pb.Entry
 		var entryVersionTsNs entryVersion
 		var heldLinkId []byte
-		var prepare func(fh *FileHandle) bool
+		var answer *lookupAnswer
 		freshLookup := false
 		existingFh, found := wfs.fhMap.FindFileHandle(inode)
 		if found {
@@ -55,15 +57,11 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			entryVersionTsNs = entryVersion{tsNs: existingFh.entryVersionTsNs.Load(), signature: existingFh.entryVersionSignature.Load()}
 			heldLinkId = existingFh.baseEntry.Load().GetHardLinkId()
 		} else {
-			var answer *lookupAnswer
 			if flags&fuse.O_ANYWRITE == 0 {
 				answer = wfs.lookupAnswers.take(path, inode)
 			}
 			if answer != nil {
 				entry, entryVersionTsNs, status = answer.entry.ToProtoEntry(), answer.version, fuse.OK
-				// A change that ended the answer found no handle to go to, and
-				// a slow permission check may have outlived it.
-				prepare = func(*FileHandle) bool { return wfs.lookupAnswers.serves(answer) }
 			} else {
 				entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
 			}
@@ -106,7 +104,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		// open, so the check (and its supplementary-group lookup) is redundant.
 		if !wfs.option.DefaultPermissions && entry != nil && entry.Attributes != nil {
 			if mask := openFlagsToAccessMask(flags); mask != 0 && !hasAccess(uid, gid, entry.Attributes.Uid, entry.Attributes.Gid, entry.Attributes.FileMode, mask) {
-				if prepare != nil {
+				if answer != nil {
 					// The answer may have ended during the check: a refusal
 					// goes by what the filer has now.
 					continue
@@ -116,7 +114,13 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		}
 		// need to AcquireFileHandle again to ensure correct handle counter
 		var existed, draining bool
-		fileHandle, openFh, existed, draining = wfs.fhMap.acquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0, existingFh, prepare)
+		fileHandle, openFh, existed, draining = wfs.fhMap.acquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0, existingFh, func(*FileHandle) bool {
+			// A change that ended the answer found no handle to go to either,
+			// and a slow permission check may have outlived it. An open does not
+			// wait for a file that changes all the time to stop: the next event
+			// finds the handle.
+			return (try >= 10 || !wfs.fileEvents.since(events, path, entry.GetHardLinkId())) && (answer == nil || wfs.lookupAnswers.serves(answer))
+		})
 		if draining {
 			// A RELEASE slipped between waitForPendingAsyncFlush and this
 			// attach: the handle's last open closed and its deferred flush
@@ -126,7 +130,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			// and rebuilds state from post-flush metadata.
 			continue
 		}
-		if existed && prepare != nil {
+		if existed && answer != nil {
 			// Another open made the handle meanwhile: this one goes by the
 			// handle's entry, which has the events since.
 			wfs.ReleaseHandle(openFh)
