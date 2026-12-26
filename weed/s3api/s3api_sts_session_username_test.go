@@ -179,12 +179,14 @@ func TestAssumeRole_SessionPolicyBoundsBucketPolicyAllow(t *testing.T) {
 	}
 
 	scoped := assume(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::home/tenant-a/*"},
-	  {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::home","Condition":{"StringLike":{"s3:prefix":"tenant-a/*"}}}]}`)
+	  {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::home","Condition":{"StringLike":{"s3:prefix":["","tenant-a/*"]}}}]}`)
 	assert.Equal(t, s3err.ErrNone, do(scoped, http.MethodGet, s3_constants.ACTION_READ, "tenant-a/notes.txt"))
 	assert.Equal(t, s3err.ErrAccessDenied, do(scoped, http.MethodGet, s3_constants.ACTION_READ, "tenant-b/notes.txt"), "read outside the session policy")
 	assert.Equal(t, s3err.ErrAccessDenied, do(scoped, http.MethodPut, s3_constants.ACTION_WRITE, "tenant-a/new.txt"), "write the session policy does not allow")
 	assert.Equal(t, s3err.ErrNone, list(scoped, "tenant-a/"), "listing the prefix the session policy allows")
 	assert.Equal(t, s3err.ErrAccessDenied, list(scoped, "tenant-b/"), "listing outside the session policy")
+	assert.Equal(t, s3err.ErrNone, list(scoped, ""), "an empty prefix is the s3:prefix \"\"")
+	assert.Equal(t, s3err.ErrNone, send(scoped, http.MethodGet, "", map[string]string{"bucket": "home"}, s3_constants.ACTION_LIST), "an omitted prefix is the s3:prefix \"\"")
 
 	unrestricted := assume("")
 	assert.Equal(t, s3err.ErrNone, do(unrestricted, http.MethodGet, s3_constants.ACTION_READ, "tenant-b/notes.txt"), "a session without a session policy keeps the bucket policy grant")
