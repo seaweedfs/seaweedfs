@@ -36,11 +36,15 @@ type shardMaster struct {
 	owner   string
 	leaseMs int64
 	refuse  bool
+	down    bool
 }
 
 func (m *shardMaster) LeaseBucketShards(_ context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.down {
+		return nil, status.Error(codes.Unavailable, "down")
+	}
 	if m.refuse {
 		return nil, status.Error(codes.PermissionDenied, "not on the whitelist")
 	}
@@ -422,9 +426,30 @@ func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "newrecord", string(value))
 
+	// the table has changed for another bucket, and the master can not say so
+	require.NoError(t, next.renewBucketLease(ctx))
+	master.mu.Lock()
+	master.down = true
+	master.mu.Unlock()
+	stranger.bucketShards.mu.Lock()
+	stranger.bucketShards.version = 3
+	stranger.bucketShards.mu.Unlock()
+	value, err = stranger.linkRecordAtOwner(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "newrecord", string(value))
+	next.bucketShards.mu.Lock()
+	next.bucketShards.leaseEnd = time.Now()
+	next.bucketShards.mu.Unlock()
+	resp, err := next.KvGet(withIncomingShardVersion(ctx, "3"), &filer_pb.KvGetRequest{Key: id})
+	require.NoError(t, err)
+	require.NotEmpty(t, resp.Error, "it may not be the owner any more")
+	master.mu.Lock()
+	master.down = false
+	master.mu.Unlock()
+
 	// the old owner still has the row of a record that the owner removed
 	require.NoError(t, next.filer.Store.KvDelete(filer.WithKvPath(ctx, "/buckets/b/f"), id))
-	resp, err := old.KvGet(withIncomingShardVersion(ctx, "2"), &filer_pb.KvGetRequest{Key: id})
+	resp, err = old.KvGet(withIncomingShardVersion(ctx, "2"), &filer_pb.KvGetRequest{Key: id})
 	require.NoError(t, err)
 	require.Empty(t, resp.Value)
 }
