@@ -339,6 +339,75 @@ func TestResourceMatchingIsCaseSensitive(t *testing.T) {
 	}
 }
 
+func TestArnConditionsInDenyStatements(t *testing.T) {
+	const dan, eve = "arn:aws:iam::000000000000:user/dan", "arn:aws:iam::000000000000:user/eve"
+	type null struct{}
+	tests := []struct {
+		operator, pattern string
+		value             interface{}
+		expected          Effect
+	}{
+		{"ArnEquals", dan, dan, EffectDeny},
+		{"ArnEquals", "arn:aws:iam::*:user/dan", dan, EffectDeny},
+		{"ArnLike", "arn:aws:iam::*:user/d?n", dan, EffectDeny},
+		{"ArnLike", "arn:aws:iam::*:user/eve", dan, EffectAllow},
+		{"ArnLike", "arn:aws:iam::*:user/dan", "arn:aws:iam::000000000000:role/r:user/dan", EffectAllow},
+		{"ArnLike", "arn:aws:iam::*:user/eve", nil, EffectAllow},
+		{"ArnLike", "arn:aws:iam::*:user/eve", []string{dan, eve}, EffectDeny},
+		{"ForAllValues:ArnLike", "arn:aws:iam::*:user/eve", []string{dan, eve}, EffectAllow},
+		{"ForAllValues:ArnLike", "arn:aws:iam::*:user/*", []interface{}{dan, eve}, EffectDeny},
+		{"ForAllValues:ArnLike", "arn:aws:iam::*:user/eve", nil, EffectDeny},
+		{"ForAnyValue:ArnLike", "arn:aws:iam::*:user/eve", nil, EffectAllow},
+		{"ArnNotEquals", "arn:aws:iam::*:user/dan", dan, EffectAllow},
+		{"ArnNotLike", "arn:aws:iam::*:user/eve", dan, EffectDeny},
+		{"ArnNotLike", "arn:aws:iam::*:user/eve", nil, EffectDeny},
+		{"ArnNotLike", "arn:aws:iam::*:user/eve", []string{dan, eve}, EffectAllow},
+		{"ForAllValues:ArnNotLike", "arn:aws:iam::*:user/eve", []string{dan, eve}, EffectAllow},
+		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", []string{dan, eve}, EffectDeny},
+		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", []string{}, EffectAllow},
+		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", nil, EffectAllow},
+		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", null{}, EffectAllow},
+		{"ForAnyValue:ArnNotLike", "arn:aws:iam::*:user/eve", []interface{}{eve, map[string]interface{}{"ignored": true}}, EffectAllow},
+		{"Null", "true", null{}, EffectDeny},
+		{"Null", "false", null{}, EffectAllow},
+		{"Null", "false", dan, EffectDeny},
+		{"Null", "true", nil, EffectDeny},
+		{"Null", "false", nil, EffectAllow},
+		{"Null", "true", []interface{}{}, EffectDeny},
+		{"Null", "false", []interface{}{}, EffectAllow},
+		{"Null", "false", []interface{}{map[string]interface{}{}}, EffectAllow},
+		{"Null", "true", []interface{}{map[string]interface{}{}}, EffectDeny},
+		{"Null", "true", "arn:aws:iam::000000000000:role/r", EffectAllow},
+		{"Null", "false", "arn:aws:iam::000000000000:role/r", EffectDeny},
+		{"Null", "false", []interface{}{7.0}, EffectDeny},
+		{"ForAnyValue:ArnNotEquals", "arn:aws:iam::*:user/eve", nil, EffectAllow},
+		{"ArnLike", "arn:aws:s3:*:*:trusted/*", "arn:aws:s3:${foo:bar}:bad:trusted/x", EffectAllow},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s %s %v", tt.operator, tt.pattern, tt.value), func(t *testing.T) {
+			engine := NewPolicyEngine()
+			require.NoError(t, engine.Initialize(&PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"}))
+			require.NoError(t, engine.AddPolicy("", "p", &PolicyDocument{Version: "2012-10-17", Statement: []Statement{
+				{Effect: "Allow", Action: []string{"s3:*"}, Resource: []string{"*"}},
+				{Effect: "Deny", Action: []string{"s3:GetObject"}, Resource: []string{"*"},
+					Condition: map[string]map[string]interface{}{tt.operator: {"aws:PrincipalArn": tt.pattern}}},
+			}}))
+			requestContext := map[string]interface{}{"aws:PrincipalArn": tt.value}
+			switch tt.value.(type) {
+			case nil:
+				delete(requestContext, "aws:PrincipalArn")
+			case null: // a claim the token has as null
+				requestContext["aws:PrincipalArn"] = nil
+			}
+			result, err := engine.Evaluate(context.Background(), "", &EvaluationContext{
+				Principal: dan, Action: "s3:GetObject", Resource: "arn:aws:s3:::b/k", RequestContext: requestContext,
+			}, []string{"p"})
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, result.Effect)
+		})
+	}
+}
+
 func TestIfExistsConditions(t *testing.T) {
 	tests := []struct {
 		operator string
@@ -354,6 +423,9 @@ func TestIfExistsConditions(t *testing.T) {
 		{"ForAnyValue:StringEqualsIfExists", "aws:SecureTransport", []string{"false"}, nil, EffectDeny},
 		{"NullIfExists", "aws:SecureTransport", "true", nil, EffectAllow},
 		{"StringLikeIgnoreCaseIfExists", "aws:SecureTransport", "false", nil, EffectAllow},
+		{"ArnLikeIfExists", "aws:PrincipalArn", "arn:aws:iam::*:user/eve", nil, EffectDeny},
+		{"ArnLikeIfExists", "aws:PrincipalArn", "arn:aws:iam::*:user/eve", map[string]interface{}{"aws:PrincipalArn": "arn:aws:iam::000000000000:user/dan"}, EffectAllow},
+		{"ArnNotEqualsIfExists", "aws:PrincipalArn", "arn:aws:iam::*:user/eve", map[string]interface{}{"aws:PrincipalArn": "arn:aws:iam::000000000000:user/dan"}, EffectDeny},
 		// The tags of an object that was not read are unknown, not missing.
 		{"StringEqualsIfExists", "s3:ExistingObjectTag/team", "a", nil, EffectAllow},
 		{"StringNotEqualsIfExists", "s3:existingobjecttag/team", "a", nil, EffectDeny},

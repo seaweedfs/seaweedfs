@@ -38,10 +38,11 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	createTime := time.Now()
 	now, nowNs := createTime.Unix(), createStampNs(createTime)
 
-	dirFullPath, code := wfs.inodeToPath.GetPath(in.NodeId)
+	dirFullPath, unlock, code := wfs.lockCreateDir(in.NodeId, name)
 	if code != fuse.OK {
-		return
+		return code
 	}
+	defer unlock()
 
 	entryFullPath := dirFullPath.Child(name)
 
@@ -171,10 +172,11 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		return fuse.ENOENT
 	}
 
-	dirFullPath, code := wfs.inodeToPath.GetPath(header.NodeId)
+	dirFullPath, unlockDir, code := wfs.lockCreateDir(header.NodeId, name)
 	if code != fuse.OK {
-		return
+		return code
 	}
+	defer unlockDir()
 	entryFullPath := dirFullPath.Child(name)
 
 	// A save of the directory's times that is under way ends first: the filer

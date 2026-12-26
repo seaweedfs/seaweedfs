@@ -296,7 +296,8 @@ func ConditionValue(operator string, v interface{}) bool {
 func conditionValueReadable(base string, item interface{}) bool {
 	switch base {
 	case "StringEquals", "StringNotEquals", "StringLike", "StringNotLike",
-		"StringEqualsIgnoreCase", "StringNotEqualsIgnoreCase", "ArnEquals", "ArnLike":
+		"StringEqualsIgnoreCase", "StringNotEqualsIgnoreCase",
+		"ArnEquals", "ArnNotEquals", "ArnLike", "ArnNotLike":
 		return true
 	case "NumericEquals", "NumericNotEquals", "NumericLessThan", "NumericLessThanEquals",
 		"NumericGreaterThan", "NumericGreaterThanEquals":

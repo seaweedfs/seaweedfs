@@ -379,6 +379,17 @@ func (f *Filer) lockReplayPaths(oldPath, newPath util.FullPath) func() {
 // shared, of their ancestors, in path order, as lockReplayPaths describes.
 // waited: an ancestor's lock was held or awaited by a writer of it.
 func LockEntryPaths(lt *util.LockTable[util.FullPath], intention string, targets ...util.FullPath) (unlock func(), waited bool) {
+	return lockEntryPaths(lt, intention, util.ExclusiveLock, targets)
+}
+
+// ShareEntryPaths takes the same locks, those of targets shared too: its
+// callers do not wait for each other, only for who locks a target or a path
+// above one.
+func ShareEntryPaths(lt *util.LockTable[util.FullPath], intention string, targets ...util.FullPath) (unlock func(), waited bool) {
+	return lockEntryPaths(lt, intention, util.SharedLock, targets)
+}
+
+func lockEntryPaths(lt *util.LockTable[util.FullPath], intention string, targetLock util.LockType, targets []util.FullPath) (unlock func(), waited bool) {
 	if lt == nil {
 		return func() {}, false
 	}
@@ -402,7 +413,7 @@ func LockEntryPaths(lt *util.LockTable[util.FullPath], intention string, targets
 	for i, p := range paths {
 		lockType := util.SharedLock
 		if slices.Contains(targets, p) {
-			lockType = util.ExclusiveLock
+			lockType = targetLock
 		}
 		locks[i] = lt.AcquireLock(intention, p, lockType)
 		waited = waited || lockType == util.SharedLock && locks[i].Waited()

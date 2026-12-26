@@ -121,6 +121,9 @@ func (s *renameRaceFiler) CreateEntry(_ context.Context, r *filer_pb.CreateEntry
 	if s.failCreate != nil {
 		return nil, s.failCreate
 	}
+	if r.OExcl && s.entries[p] != nil {
+		return &filer_pb.CreateEntryResponse{Error: "entry already exists", ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
+	}
 	s.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
 	return &filer_pb.CreateEntryResponse{}, nil
 }
@@ -151,6 +154,15 @@ func (s *renameRaceFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntry
 	}
 	s.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (s *renameRaceFiler) DeleteEntry(_ context.Context, r *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	p := util.NewFullPath(r.Directory, r.Name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writes = append(s.writes, renameRaceWrite{op: "delete", path: p, duringRename: s.renaming > 0})
+	delete(s.entries, p)
+	return &filer_pb.DeleteEntryResponse{}, nil
 }
 
 func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {

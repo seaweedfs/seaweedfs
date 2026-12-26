@@ -121,7 +121,7 @@ func (engine *PolicyEngine) HasExistingObjectTagCondition(bucketName string, eff
 		return false
 	}
 	for _, stmt := range context.policy.Statements {
-		if stmt.Statement.Effect == effect && stmt.dependsOnObjectTags() {
+		if stmt.Statement.Effect == effect && HasExistingObjectTagKey(stmt.Statement.Condition) {
 			return true
 		}
 	}
@@ -134,8 +134,9 @@ func IsExistingObjectTagAction(action string) bool {
 	return existingObjectTagActions[action]
 }
 
-func (stmt *CompiledStatement) dependsOnObjectTags() bool {
-	for _, conditionMap := range stmt.Statement.Condition {
+// HasExistingObjectTagKey reports whether conditions name s3:ExistingObjectTag/<key>.
+func HasExistingObjectTagKey[V any](conditions map[string]map[string]V) bool {
+	for _, conditionMap := range conditions {
 		for key := range conditionMap {
 			if strings.HasPrefix(CanonicalConditionKey(key), ExistingObjectTagPrefix) {
 				return true
@@ -291,12 +292,15 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		}
 	}
 
-	if args.ObjectUnread && stmt.Statement.Effect == PolicyEffectAllow && stmt.dependsOnObjectTags() {
+	if args.ObjectUnread && stmt.Statement.Effect == PolicyEffectAllow && HasExistingObjectTagKey(stmt.Statement.Condition) {
 		return false
 	}
 
 	// Check conditions
 	if len(stmt.Statement.Condition) > 0 {
+		if args.ObjectTagUse != nil && HasExistingObjectTagKey(stmt.Statement.Condition) {
+			args.ObjectTagUse()
+		}
 		condCtx := args.Conditions
 		// Multipart continuation actions (UploadPart, UploadPartCopy) inherit SSE
 		// from CreateMultipartUpload and do not carry their own SSE header.
@@ -421,6 +425,7 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 	if !strings.HasPrefix(principal, "arn:aws:") {
 		return vars
 	}
+	vars["aws:PrincipalArn"] = []string{principal}
 
 	// Parse ARN: arn:aws:service::account:resource
 	parts := strings.Split(principal, ":")
@@ -508,6 +513,45 @@ type existingObjectTagsKey struct{}
 // prefix alone to say that they were read.
 func WithExistingObjectTags(ctx context.Context, extended map[string][]byte) context.Context {
 	return context.WithValue(ctx, existingObjectTagsKey{}, extended)
+}
+
+// ExistingObjectTags returns the extended attributes WithExistingObjectTags
+// put in ctx, and whether it did.
+func ExistingObjectTags(ctx context.Context) (map[string][]byte, bool) {
+	extended, ok := ctx.Value(existingObjectTagsKey{}).(map[string][]byte)
+	return extended, ok
+}
+
+type objectTagUseKey struct{}
+
+type objectTagUse struct {
+	parent *objectTagUse
+	used   atomic.Bool
+}
+
+// WithObjectTagUse makes the identity policy evaluations under ctx note a
+// statement that applies to the request and has a condition on
+// s3:ExistingObjectTag. The returned function reports whether one did since.
+// The note reaches the WithObjectTagUse contexts ctx derives from too.
+func WithObjectTagUse(ctx context.Context) (context.Context, func() bool) {
+	parent, _ := ctx.Value(objectTagUseKey{}).(*objectTagUse)
+	use := &objectTagUse{parent: parent}
+	return context.WithValue(ctx, objectTagUseKey{}, use), use.used.Load
+}
+
+// NoteObjectTagUse records in ctx that a statement for the request has a
+// condition on s3:ExistingObjectTag.
+func NoteObjectTagUse(ctx context.Context) {
+	use, _ := ctx.Value(objectTagUseKey{}).(*objectTagUse)
+	for ; use != nil; use = use.parent {
+		use.used.Store(true)
+	}
+}
+
+// ObjectTagUseNoted reports whether NoteObjectTagUse was called under ctx.
+func ObjectTagUseNoted(ctx context.Context) bool {
+	use, _ := ctx.Value(objectTagUseKey{}).(*objectTagUse)
+	return use != nil && use.used.Load()
 }
 
 type requestObjectTagsKey struct{}

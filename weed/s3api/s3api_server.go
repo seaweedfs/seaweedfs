@@ -788,16 +788,29 @@ func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, ob
 		}
 	}
 	principal := buildPrincipalARN(identity, r)
-	errCode, evaluated := s3a.checkPolicyWithEntry(r, bucket, object, action, principal, objectEntry)
-	if errCode == s3err.ErrNone && !evaluated && identity != nil &&
-		s3a.policyEngine != nil && s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectAllow) &&
-		policy_engine.IsExistingObjectTagAction(ResolveS3Action(r, action, bucket, object)) {
-		// An Allow on the tags may have let the request in, and the object
-		// changed since. What is left is what the identity itself may do.
-		r = r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), objectEntry))
-		return s3a.iam.VerifyActionPermission(r, identity, routeAction(action), bucket, object)
+	errCode, bucketPolicyAllows := s3a.checkPolicyWithEntry(r, bucket, object, action, principal, objectEntry)
+	if errCode != s3err.ErrNone || identity == nil || s3a.iam == nil {
+		return errCode
 	}
-	return errCode
+	// An Allow on the tags may have let the request in, and the object changed
+	// since: what is left is what the identity itself may do.
+	tagAllowAdmitted := !bucketPolicyAllows && s3a.policyEngine != nil &&
+		s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectAllow) &&
+		policy_engine.IsExistingObjectTagAction(ResolveS3Action(r, action, bucket, object))
+	if !tagAllowAdmitted && !policy_engine.ObjectTagUseNoted(r.Context()) {
+		return errCode
+	}
+	// The caller's own policies were decided on the object's tags at the
+	// door; decide them again on the tags of the entry being served.
+	policyReq, errCode := putObjectACLPolicyRequest(r, Action(action), bucket, object)
+	if errCode != s3err.ErrNone {
+		return errCode
+	}
+	policyReq = policyReq.WithContext(policy_engine.WithExistingObjectTags(policyReq.Context(), objectEntry))
+	if tagAllowAdmitted {
+		return s3a.iam.VerifyActionPermission(policyReq, identity, routeAction(action), bucket, object)
+	}
+	return s3a.iam.decideIdentity(policyReq, identity, Action(action), bucket, object, bucketPolicyAllows)
 }
 
 // routeAction returns the action that let a request in at its route, which is
@@ -924,6 +937,7 @@ func (s3a *S3ApiServer) recheckPolicyForKeyWithLookup(r *http.Request, method, b
 		return s3err.ErrAccessDenied
 	}
 	keyReq := objectKeyPolicyRequest(r, method, bucket, object, versionId)
+	keyReq = keyReq.WithContext(policy_engine.WithExistingObjectTags(keyReq.Context(), readObjectEntry(entry.Extended)))
 	errCode, checked := s3a.checkPolicyWithEntry(keyReq, bucket, object, action, "", readObjectEntry(entry.Extended))
 	if errCode != s3err.ErrNone || !checked {
 		return s3err.ErrAccessDenied

@@ -564,16 +564,17 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		return fuse.EINVAL
 	}
 
-	oldDir, code := wfs.inodeToPath.GetPath(in.NodeId)
+	// Held before the link and the DLM locks, the order a change below the
+	// names takes them in.
+	dirs, unlock, code := wfs.lockResolved(func(dirs []util.FullPath) func() {
+		return wfs.lockDirRename(dirs[0].Child(oldName), dirs[1].Child(newName))
+	}, in.NodeId, in.Newdir)
 	if code != fuse.OK {
-		return
+		return code
 	}
-	oldPath := oldDir.Child(oldName)
-	newDir, code := wfs.inodeToPath.GetPath(in.Newdir)
-	if code != fuse.OK {
-		return
-	}
-	newPath := newDir.Child(newName)
+	defer unlock()
+	oldDir, newDir := dirs[0], dirs[1]
+	oldPath, newPath := oldDir.Child(oldName), newDir.Child(newName)
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
@@ -669,18 +670,10 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	glog.V(4).Infof("dir Rename %s => %s", oldPath, newPath)
 
-	// Held before the DLM locks, the order a create below it takes them in.
-	if wfs.option.SSES3Incremental {
-		// Refuse locally. Skipping hydration and still sending the RPC
-		// would let a peer swap the directory for a regular file first.
-		if in.Flags == RenameEmptyFlag && oldEntry.GetIsDirectory() && newEntry != nil && !newEntry.IsDirectory {
-			return fuse.ENOTDIR
-		}
-		// Prevent a writer from starting a new partial stage after the
-		// destination has been materialized and before its name is gone.
-		defer wfs.lockDirRename(oldPath, newPath)()
-	} else if wfs.option.SSES3CSIWrite || (oldEntry != nil && oldEntry.IsDirectory) {
-		defer wfs.lockDirRename(oldPath, newPath)()
+	// Refuse locally. Skipping hydration and still sending the RPC would let a
+	// peer swap the directory for a regular file first.
+	if wfs.option.SSES3Incremental && in.Flags == RenameEmptyFlag && oldEntry.GetIsDirectory() && newEntry != nil && !newEntry.IsDirectory {
+		return fuse.ENOTDIR
 	}
 
 	// Acquire DLM locks on both old and new paths to prevent another mount
@@ -1044,10 +1037,12 @@ func (wfs *WFS) publishHeld(fh *FileHandle, metadataTimeout time.Duration) fuse.
 	return wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataTimeout)
 }
 
-// lockDirRename holds a directory's old and new name against creates below them
-// until the returned func: a deferred create the filer does not hold moves only
-// if publishHandlesBelow finds its handle, so one in progress finishes first,
-// and one after it waits and makes its file under the directory's new name.
+// lockDirRename holds the names of a rename, and what is below them, against
+// changes made here until the returned func. The filer moves a directory with
+// what it has in it: a change that reaches it with the old name later is lost,
+// or makes the old directory again. One in progress finishes first, and one
+// after it waits and is made under the new name. A deferred create the filer
+// does not hold moves only if publishHandlesBelow finds its handle.
 func (wfs *WFS) lockDirRename(names ...util.FullPath) func() {
 	wfs.dirRenames.Add(1)
 	unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "dir Rename", names...)
@@ -1083,24 +1078,61 @@ func (wfs *WFS) lockCSIWritePath(fh *FileHandle) (func(), fuse.Status) {
 	return nil, fuse.Status(syscall.EAGAIN)
 }
 
-// lockCreateDir resolves the directory of a deferred or SSE-S3 create of name and holds
-// it, and those above it, against a rename until the returned func, as
-// lockDirRename describes. A directory renamed while the create waited is
-// resolved again.
+// lockCreateDir resolves the directory of a create, or of another change of
+// name in it, and holds it, and those above it, against a rename until the
+// returned func, as lockDirRename describes. The changes share the locks.
 func (wfs *WFS) lockCreateDir(dirInode uint64, name string) (util.FullPath, func(), fuse.Status) {
-	for attempt := 0; ; attempt++ {
-		dir, st := wfs.inodeToPath.GetPath(dirInode)
-		if st != fuse.OK {
-			return "", nil, st
+	dirs, unlock, st := wfs.lockResolved(func(dirs []util.FullPath) func() {
+		unlock, _ := filer.ShareEntryPaths(wfs.dirRenameTable(), "Create", dirs[0].Child(name))
+		return unlock
+	}, dirInode)
+	if st != fuse.OK {
+		return "", nil, st
+	}
+	return dirs[0], unlock, fuse.OK
+}
+
+// lockResolved has lock hold what it does by the paths of inodes, and returns
+// those. An inode that a rename moved while lock waited is resolved again.
+func (wfs *WFS) lockResolved(lock func(paths []util.FullPath) func(), inodes ...uint64) ([]util.FullPath, func(), fuse.Status) {
+	resolve := func() (paths []util.FullPath, st fuse.Status) {
+		for _, inode := range inodes {
+			path, st := wfs.inodeToPath.GetPath(inode)
+			if st != fuse.OK {
+				return nil, st
+			}
+			paths = append(paths, path)
 		}
-		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "Create", "", dir.Child(name))
-		if now, st := wfs.inodeToPath.GetPath(dirInode); st == fuse.OK && now == dir {
-			return dir, unlock, fuse.OK
+		return paths, fuse.OK
+	}
+	for attempt := 0; ; attempt++ {
+		paths, st := resolve()
+		if st != fuse.OK {
+			return nil, nil, st
+		}
+		unlock := lock(paths)
+		if now, _ := resolve(); slices.Equal(now, paths) {
+			return paths, unlock, fuse.OK
 		}
 		unlock()
 		if attempt == 3 {
-			return "", nil, fuse.Status(syscall.EAGAIN)
+			return nil, nil, fuse.Status(syscall.EAGAIN)
 		}
+	}
+}
+
+// lockNode holds a node whose attributes change, and the directories above it,
+// as lockCreateDir does. One without a path here has none to hold.
+func (wfs *WFS) lockNode(inode uint64) (unlock func()) {
+	for {
+		_, unlock, st := wfs.lockCreateDir(inode, "")
+		if st == fuse.OK {
+			return unlock
+		}
+		if st != fuse.Status(syscall.EAGAIN) {
+			return func() {}
+		}
+		// Renamed again each time it waited: it has a path all the same.
 	}
 }
 
@@ -1188,7 +1220,23 @@ func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamR
 // the file's inode: a name the table maps to another file is left alone. tsNs
 // is the rename's log position.
 func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_pb.EventNotification, fileInode uint64, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock, tsNs int64) {
+	// Noted before the new name leads to the file: the late event of an earlier
+	// one there finds it from then on.
+	stamp := event.GetNewEntry().GetCommitTsNs()
+	var stamped *FileHandle
+	var stampBefore int64
+	if inode, found := wfs.inodeToPath.GetInode(oldPath); found && (fileInode == 0 || inode == fileInode) {
+		if fh, open := wfs.fhMap.FindFileHandle(inode); open {
+			stamped, stampBefore = fh, fh.renamedTsNs.Swap(stamp)
+		}
+	}
 	sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath, fileInode)
+	// Without the file's inode only the move tells which file was renamed, and
+	// the name can have changed hands since it was looked up. A forgotten inode
+	// moves without being reported, so only another one counts.
+	if stamped != nil && fileInode == 0 && sourceInode != 0 && sourceInode != stamped.inode {
+		stamped.renamedTsNs.CompareAndSwap(stamp, stampBefore)
+	}
 	if sourceInode != 0 {
 		fh, foundFh := wfs.fhMap.FindFileHandle(sourceInode)
 		if foundFh {

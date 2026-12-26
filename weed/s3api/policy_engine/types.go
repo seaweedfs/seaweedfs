@@ -341,6 +341,10 @@ type PolicyEvaluationArgs struct {
 
 	// Original complete grant values supplement only positive string conditions in explicit denies, never allows or negative conditions.
 	OriginalGrantConditions map[string][]string
+
+	// ObjectTagUse, if set, is called for a statement that applies to the
+	// request and has a condition on s3:ExistingObjectTag.
+	ObjectTagUse func()
 }
 
 // PolicyCache for caching compiled policies

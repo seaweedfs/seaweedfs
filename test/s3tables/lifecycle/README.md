@@ -42,6 +42,11 @@ orphans, rewrite manifests. A compaction that merged nothing fails the test
 rather than passing it - otherwise the read afterwards is checking a file the
 worker never wrote.
 
+The PyIceberg table also has a branch committed after `main`, waiting to be
+published. The first maintenance has to leave `main` where a fast-forward still
+finds it. The test then publishes the branch, maintains the table again, and
+reads all of it.
+
 `TestLanceTableLifecycle` does the same against a `LANCE` bucket: declare
 through the namespace, write a fragment per append, maintain, read, drop.
 Maintenance goes through the Rust worker's own handlers where cargo is

@@ -429,6 +429,27 @@ func TestAuthorizeIamActionTagConditionsComeFromTheActionsOwnFields(t *testing.T
 	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(untagWithUnusedTags, identity, "UntagUser", "carol"))
 }
 
+// Admin on some buckets is not Admin of the users, also when the pattern for
+// the bucket names happens to match an ARN.
+func TestAuthorizeIamActionIgnoresAdminOfBuckets(t *testing.T) {
+	iam := &IdentityAccessManagement{}
+	for action, want := range map[Action]s3err.ErrorCode{
+		"Admin":          s3err.ErrNone,
+		"Admin:*":        s3err.ErrNone,
+		"iam:CreateUser": s3err.ErrNone,
+		"iam:Create*":    s3err.ErrNone,
+		"Admin:a*":       s3err.ErrAccessDenied,
+		"Admin:?*":       s3err.ErrAccessDenied,
+		"Admin:*a*":      s3err.ErrAccessDenied,
+		"Admin:archive":  s3err.ErrAccessDenied,
+	} {
+		identity := &Identity{Name: "dev", Account: &AccountAdmin, Actions: []Action{action}}
+		assert.Equal(t, want, iam.AuthorizeIamAction(iamPostRequest(""), identity, "CreateUser", "new"), action)
+	}
+	identity := &Identity{Name: "dev", Account: &AccountAdmin, Actions: []Action{"Admin:a*"}}
+	assert.True(t, identity.CanDo(s3_constants.ACTION_WRITE, "archive", "key"), "the buckets themselves")
+}
+
 // PutUserPolicy stores s3:* on every resource as the Admin action. An inline
 // policy still allows what the same document allows when it is attached.
 func TestAuthorizeIamActionReadsInlinePolicies(t *testing.T) {

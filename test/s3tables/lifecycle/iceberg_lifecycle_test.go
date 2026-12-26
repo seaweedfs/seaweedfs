@@ -99,7 +99,7 @@ func testIcebergLifecycleWithDuckDB(t *testing.T) {
 	}, "\n"))
 	assertSeeded(t, before)
 
-	env.maintainIcebergTable(t, bucket, namespace+"/"+table)
+	env.maintainIcebergTable(t, bucket, namespace+"/"+table, batches)
 
 	after := env.duckdb(t, bucket, "verify", duckdbTallySQL(namespace, table))
 	assertSameData(t, before, after)
@@ -123,10 +123,17 @@ func testIcebergLifecycleWithPyIceberg(t *testing.T) {
 	before := env.pyiceberg(t, "write", bucket, namespace, table)
 	assertSeeded(t, before)
 
-	env.maintainIcebergTable(t, bucket, namespace+"/"+table)
+	// Maintenance leaves main where a branch to publish still finds it, and
+	// merges the branch's file with the others once it is published.
+	env.maintainIcebergTable(t, bucket, namespace+"/"+table, 0)
+	published := env.pyiceberg(t, "publish", bucket, namespace, table)
+	if want := before.Rows + rowsPerBatch; published.Rows != want {
+		t.Fatalf("published %d rows, want %d", published.Rows, want)
+	}
+	env.maintainIcebergTable(t, bucket, namespace+"/"+table, batches+1)
 
 	after := env.pyiceberg(t, "verify", bucket, namespace, table)
-	assertSameData(t, before, after)
+	assertSameData(t, published, after)
 
 	env.pyiceberg(t, "drop", bucket, namespace, table)
 	if env.entryExists(t, fmt.Sprintf("/buckets/%s/%s/%s/", bucket, namespace, table)) {
@@ -138,7 +145,7 @@ func testIcebergLifecycleWithPyIceberg(t *testing.T) {
 // live filer, in the order a scheduled worker would: merge the small files,
 // drop the snapshots that referenced them, sweep what nothing references any
 // more, then fold the manifests together.
-func (env *environment) maintainIcebergTable(t *testing.T, bucket, tablePath string) {
+func (env *environment) maintainIcebergTable(t *testing.T, bucket, tablePath string, merges int64) {
 	t.Helper()
 
 	client := env.filerClient(t)
@@ -181,9 +188,9 @@ func (env *environment) maintainIcebergTable(t *testing.T, bucket, tablePath str
 
 		// A compaction that merged nothing leaves the read below checking a
 		// file the worker never wrote, which proves nothing at all.
-		if operation.name == "compact" && metrics[iceberg.MetricFilesMerged] < batches {
-			t.Fatalf("compaction merged %d files, want all %d written by the client: %s",
-				metrics[iceberg.MetricFilesMerged], batches, result)
+		merged := metrics[iceberg.MetricFilesMerged]
+		if operation.name == "compact" && (merged < merges || merges == 0 && merged > 0) {
+			t.Fatalf("compaction merged %d files, want %d: %s", merged, merges, result)
 		}
 	}
 }
