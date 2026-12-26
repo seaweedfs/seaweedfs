@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/hashicorp/golang-lru/v2/simplelru"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -130,39 +132,44 @@ func dirsAbove(name util.FullPath) iter.Seq[util.FullPath] {
 // renameHalves joins the two events in which a filer before 4.18 tells of a
 // rename, a create at the new name and then a delete of the old one. Alone, the
 // delete reads as an unlink: what a program goes on writing to the file it has
-// open would be dropped. It has, by inode number, where the events last put a
-// file or a directory. For the apply loop only.
-type renameHalves [recentEventDedupWindow]struct {
-	inode uint64
-	path  util.FullPath
+// open would be dropped. It has, by inode number, where the events put a file or
+// a directory, the last recentEventDedupWindow of them. For the apply loop only.
+type renameHalves struct {
+	*simplelru.LRU[uint64, util.FullPath]
 }
 
-// movedTo takes the next event, and returns where the entry it deletes has been
-// moved, or nothing if it is any other event. An unlink has the filer delete the
-// chunks, a rename does not. The names of a hard-linked file go by its link id.
-func (r *renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse) util.FullPath {
+func newRenameHalves() renameHalves {
+	put, _ := simplelru.NewLRU[uint64, util.FullPath](recentEventDedupWindow, nil)
+	return renameHalves{put}
+}
+
+// movedTo takes the next event, own if this mount made the change, and returns
+// where the entry it deletes has been moved, or nothing if it is any other event.
+// An unlink has the filer delete the chunks, a rename does not. The names of a
+// hard-linked file go by its link id.
+func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool) util.FullPath {
 	event := resp.GetEventNotification()
-	old, entry := event.GetOldEntry(), event.GetNewEntry()
-	deleted := entry == nil
-	if deleted {
-		entry = old
-	}
+	old := event.GetOldEntry()
+	entry := cmp.Or(event.GetNewEntry(), old)
 	inode := entry.GetAttributes().GetInode()
 	if inode == 0 || len(entry.HardLinkId) > 0 {
 		return ""
 	}
-	path, last := util.NewFullPath(resp.GetDirectory(), entry.Name), &r[inode%uint64(len(r))]
-	switch {
-	case !deleted:
-		// between the two, a writer that has not heard yet stores the file at the old name
-		if old.GetAttributes().GetInode() != inode {
-			last.inode, last.path = inode, path
+	from := util.NewFullPath(resp.GetDirectory(), old.GetName())
+	if event.NewEntry != nil {
+		to := util.NewFullPath(cmp.Or(event.NewParentPath, resp.GetDirectory()), entry.Name)
+		// Between the two events, a writer that has not heard yet stores the file
+		// at the old name, this mount too. That does not put it back there.
+		if old != nil && from != to || !own && old.GetAttributes().GetInode() != inode {
+			r.Add(inode, to)
 		}
-	case last.inode != inode:
-	case last.path == path:
-		last.inode = 0
-	case !event.DeleteChunks:
-		return last.path
+		return ""
+	}
+	switch last, _ := r.Peek(inode); {
+	case last == from:
+		r.Remove(inode)
+	case !own && !event.DeleteChunks:
+		return last
 	}
 	return ""
 }

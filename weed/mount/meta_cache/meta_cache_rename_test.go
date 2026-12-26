@@ -139,49 +139,55 @@ func TestHeldEventsLetGoAsTheLoopEnds(t *testing.T) {
 // and then a delete of the old one: that delete is no unlink.
 func TestRenameToldInTwoEvents(t *testing.T) {
 	const keepChunks, deleteChunks = false, true
+	type event struct {
+		*filer_pb.SubscribeMetadataResponse
+		own bool
+	}
 	entry := func(name string, inode uint64) *filer_pb.Entry {
 		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Inode: inode}}
 	}
-	put := func(dir, name string, inode uint64) *filer_pb.SubscribeMetadataResponse {
-		return &filer_pb.SubscribeMetadataResponse{Directory: dir, EventNotification: &filer_pb.EventNotification{NewEntry: entry(name, inode), NewParentPath: dir}}
+	change := func(dir string, old *filer_pb.Entry, newDir string, made *filer_pb.Entry) event {
+		return event{&filer_pb.SubscribeMetadataResponse{Directory: dir, EventNotification: &filer_pb.EventNotification{OldEntry: old, NewEntry: made, NewParentPath: newDir}}, false}
 	}
-	remove := func(dir, name string, inode uint64, chunks bool) *filer_pb.SubscribeMetadataResponse {
-		return &filer_pb.SubscribeMetadataResponse{Directory: dir, EventNotification: &filer_pb.EventNotification{OldEntry: entry(name, inode), DeleteChunks: chunks}}
+	put := func(dir, name string, inode uint64) event { return change(dir, nil, dir, entry(name, inode)) }
+	remove := func(dir, name string, inode uint64, chunks bool) event {
+		e := change(dir, entry(name, inode), "", nil)
+		e.EventNotification.DeleteChunks = chunks
+		return e
 	}
-	replace := put("/dir", "taken", 7)
-	replace.EventNotification.OldEntry = entry("taken", 9)
-	unnumbered := put("/dir", "taken", 0)
-	unnumbered.EventNotification.OldEntry = entry("taken", 9)
-	oneEvent := put("/dir/sub", "new", 7)
-	oneEvent.Directory, oneEvent.EventNotification.OldEntry = "/dir", entry("old", 7)
-	flush := put("/dir", "old", 7)
-	flush.EventNotification.OldEntry = entry("old", 7)
+	own := func(e event) event { e.own = true; return e }
+	move := change("/dir", entry("old", 7), "/dir/sub", entry("new", 7))
+	flush := change("/dir", entry("old", 7), "/dir", entry("old", 7))
 	link, unlink := put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks)
 	link.EventNotification.NewEntry.HardLinkId, unlink.EventNotification.OldEntry.HardLinkId = []byte("link"), []byte("link")
-	type events = []*filer_pb.SubscribeMetadataResponse
 	for _, c := range []struct {
 		name   string
-		events events
+		events []event
 		want   util.FullPath // where the last one says that the file went
 	}{
-		{"a rename", events{put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
-		{"into another directory", events{put("/dir/sub", "old", 7), remove("/dir", "old", 7, keepChunks)}, "/dir/sub/old"},
-		{"over another file", events{replace, remove("/dir", "old", 7, keepChunks)}, "/dir/taken"},
-		{"of a directory", events{put("/dir", "new", 7), put("/dir/new", "file", 8), remove("/dir/old", "file", 8, keepChunks), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
-		{"while a writer stores the file", events{put("/dir", "new", 7), flush, remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
-		{"there and back", events{put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks), put("/dir", "old", 7), remove("/dir", "new", 7, keepChunks)}, "/dir/old"},
-		{"an unlink", events{put("/dir", "old", 7), remove("/dir", "old", 7, deleteChunks)}, ""},
-		{"an unlink that keeps the chunks", events{put("/dir", "old", 7), remove("/dir", "old", 7, keepChunks)}, ""},
-		{"such an unlink after a rename told in one event", events{oneEvent, remove("/dir/sub", "new", 7, keepChunks)}, ""},
-		{"an unlink of another file with the number", events{put("/dir", "new", 7), remove("/dir", "old", 7, deleteChunks)}, ""},
-		{"removed at the new name already", events{put("/dir", "new", 7), remove("/dir", "new", 7, deleteChunks), remove("/dir", "old", 7, keepChunks)}, ""},
-		{"another file", events{put("/dir", "new", 8), remove("/dir", "old", 7, keepChunks)}, ""},
-		{"files without a number", events{unnumbered, remove("/dir", "old", 0, keepChunks)}, ""},
-		{"names of a hard-linked file", events{link, unlink}, ""},
+		{"a rename", []event{put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"into another directory", []event{put("/dir/sub", "old", 7), remove("/dir", "old", 7, keepChunks)}, "/dir/sub/old"},
+		{"over another file", []event{change("/dir", entry("taken", 9), "/dir", entry("taken", 7)), remove("/dir", "old", 7, keepChunks)}, "/dir/taken"},
+		{"of a directory", []event{put("/dir", "new", 7), put("/dir/new", "file", 8), remove("/dir/old", "file", 8, keepChunks), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"while a writer stores the file", []event{put("/dir", "new", 7), flush, remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"while this mount stores the file", []event{put("/dir", "new", 7), own(put("/dir", "old", 7)), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"while other files are made", []event{put("/dir", "new", 7), put("/dir", "other", 7+recentEventDedupWindow), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
+		{"there and back", []event{put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks), put("/dir", "old", 7), remove("/dir", "new", 7, keepChunks)}, "/dir/old"},
+		{"after a rename told in one event", []event{move, put("/dir", "third", 7), remove("/dir/sub", "new", 7, keepChunks)}, "/dir/third"},
+		{"an unlink", []event{put("/dir", "old", 7), remove("/dir", "old", 7, deleteChunks)}, ""},
+		{"an unlink that keeps the chunks", []event{put("/dir", "old", 7), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"such an unlink after a rename told in one event", []event{put("/dir", "old", 7), move, remove("/dir/sub", "new", 7, keepChunks)}, ""},
+		{"such an unlink after a rename by this mount", []event{put("/dir", "old", 7), own(change("/dir", &filer_pb.Entry{Name: "old"}, "/dir/sub", entry("new", 7))), remove("/dir/sub", "new", 7, keepChunks)}, ""},
+		{"such an unlink by this mount", []event{put("/dir", "new", 7), own(remove("/dir", "old", 7, keepChunks))}, ""},
+		{"an unlink of another file with the number", []event{put("/dir", "new", 7), remove("/dir", "old", 7, deleteChunks)}, ""},
+		{"removed at the new name already", []event{put("/dir", "new", 7), remove("/dir", "new", 7, deleteChunks), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"another file", []event{put("/dir", "new", 8), remove("/dir", "old", 7, keepChunks)}, ""},
+		{"files without a number", []event{change("/dir", entry("taken", 9), "/dir", entry("taken", 0)), remove("/dir", "old", 0, keepChunks)}, ""},
+		{"names of a hard-linked file", []event{link, unlink}, ""},
 	} {
-		halves, got := &renameHalves{}, util.FullPath("")
-		for _, event := range c.events {
-			got = halves.movedTo(event)
+		halves, got := newRenameHalves(), util.FullPath("")
+		for _, e := range c.events {
+			got = halves.movedTo(e.SubscribeMetadataResponse, e.own)
 		}
 		if got != c.want {
 			t.Errorf("%s: moved to %q, want %q", c.name, got, c.want)

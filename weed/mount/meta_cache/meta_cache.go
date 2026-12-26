@@ -215,6 +215,7 @@ func NewMetaCache(dbFolder string, uidGidMapper *UidGidMapper, root util.FullPat
 		applyDone:            make(chan struct{}),
 		buildingDirs:         make(map[util.FullPath]*directoryBuildState),
 		dedupRing:            newDedupRingBuffer(),
+		renameHalves:         newRenameHalves(),
 		dirVersionFloors:     make(map[util.FullPath]int64),
 		newDirs:              make(map[util.FullPath]bool),
 		madeDirs:             make(map[util.FullPath]madeDirectory),
@@ -1869,10 +1870,8 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 	if mc.shouldSkipDuplicateEvent(resp) {
 		return nil
 	}
-	if options.InvalidateEntries { // not the mount's own change
-		if to := mc.renameHalves.movedTo(resp); to != "" {
-			options.renamedTo = to
-		}
+	if to := mc.renameHalves.movedTo(resp, !options.InvalidateEntries); to != "" {
+		options.renamedTo = to
 	}
 
 	immediateEvents, bufferedEvents := mc.routeMetadataResponse(resp)
