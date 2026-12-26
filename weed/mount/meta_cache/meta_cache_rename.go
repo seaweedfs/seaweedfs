@@ -136,8 +136,8 @@ func dirsAbove(name util.FullPath) iter.Seq[util.FullPath] {
 // a directory, the last recentEventDedupWindow of them. For the apply loop only.
 type renameHalves struct {
 	*simplelru.LRU[uint64, putAt]
-	// holders has, by name, the file recorded there.
-	holders map[util.FullPath]uint64
+	// names has, by name, the file the events put there last.
+	names *simplelru.LRU[util.FullPath, heldBy]
 	// movedDirs has the stamp of the rename that moved each directory away.
 	movedDirs *simplelru.LRU[util.FullPath, int64]
 }
@@ -148,38 +148,43 @@ type putAt struct {
 	tsNs int64
 }
 
+// heldBy is the number of the file an event put at a name, zero if the events
+// cannot tell, at the event's commit stamp.
+type heldBy struct {
+	inode uint64
+	tsNs  int64
+}
+
 func newRenameHalves() renameHalves {
-	holders := make(map[util.FullPath]uint64)
-	put, _ := simplelru.NewLRU[uint64, putAt](recentEventDedupWindow, func(inode uint64, at putAt) {
-		if holders[at.path] == inode {
-			delete(holders, at.path)
-		}
-	})
+	put, _ := simplelru.NewLRU[uint64, putAt](recentEventDedupWindow, nil)
+	names, _ := simplelru.NewLRU[util.FullPath, heldBy](recentEventDedupWindow, nil)
 	dirs, _ := simplelru.NewLRU[util.FullPath, int64](recentEventDedupWindow, nil)
-	return renameHalves{put, holders, dirs}
+	return renameHalves{put, names, dirs}
 }
 
-// put records where an event put the file.
-func (r renameHalves) put(inode uint64, at putAt) {
-	r.Remove(inode)
-	r.Add(inode, at)
-	r.holders[at.path] = inode
+// notePut notes which file an event put at name, by number: none for one told
+// by a link id, nor once an older event of another client puts another file
+// there than the one noted, as filers stamp by their own clocks. What this
+// mount did comes after what it has heard of.
+func (r renameHalves) notePut(name util.FullPath, entry *filer_pb.Entry, tsNs int64, own bool) {
+	inode := entry.GetAttributes().GetInode()
+	if len(entry.HardLinkId) > 0 {
+		inode = 0
+	}
+	last, found := r.names.Peek(name)
+	if found && !own && tsNs != 0 && last.tsNs > tsNs {
+		if last.inode != inode {
+			r.names.Add(name, heldBy{0, last.tsNs})
+		}
+		return
+	}
+	r.names.Add(name, heldBy{inode, max(tsNs, last.tsNs)})
 }
 
-// takeName has the file an event put at name take it from the one recorded
-// there, and reports whether it did: a late event does not undo a later one
-// that put another file there. What this mount did comes after what it has
-// heard of.
-func (r renameHalves) takeName(name util.FullPath, inode uint64, tsNs int64, own bool) bool {
-	holder, found := r.holders[name]
-	if !found || holder == inode {
-		return true
-	}
-	if at, _ := r.Peek(holder); !own && tsNs != 0 && at.tsNs > tsNs {
-		return false
-	}
-	r.Remove(holder)
-	return true
+// holds reports whether the file was the last the events put at name.
+func (r renameHalves) holds(name util.FullPath, inode uint64) bool {
+	last, found := r.names.Peek(name)
+	return found && last.inode == inode
 }
 
 // movedTo takes the next event, own if this mount made the change, and returns
@@ -191,20 +196,21 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 	old := event.GetOldEntry()
 	entry := cmp.Or(event.GetNewEntry(), old)
 	inode := entry.GetAttributes().GetInode()
-	tracked := inode != 0 && len(entry.HardLinkId) == 0
-	from := util.NewFullPath(resp.GetDirectory(), old.GetName())
 	// the subscription delivers a late event at a position past its commit
 	tsNs := cmp.Or(resp.MutationTsNs, resp.TsNs)
+	to := util.NewFullPath(cmp.Or(event.NewParentPath, resp.GetDirectory()), entry.GetName())
+	if event.NewEntry != nil {
+		r.notePut(to, entry, tsNs, own)
+	}
+	if inode == 0 || len(entry.HardLinkId) > 0 {
+		return ""
+	}
+	from := util.NewFullPath(resp.GetDirectory(), old.GetName())
 	if event.NewEntry != nil {
 		if displaced := old.GetAttributes().GetInode(); displaced != inode {
 			if last, found := r.Peek(displaced); found && last.path == from {
 				r.Remove(displaced) // another file has taken its name
 			}
-		}
-		to := util.NewFullPath(cmp.Or(event.NewParentPath, resp.GetDirectory()), entry.Name)
-		taken := r.takeName(to, inode, tsNs, own)
-		if !tracked {
-			return "" // it has only taken the name from the file recorded there
 		}
 		// Between the two events, a writer that has not heard yet stores the file
 		// at the old name, this mount too. That does not put it back there.
@@ -215,11 +221,7 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 			last, found := r.Peek(inode)
 			later := !found || last.tsNs <= tsNs || old != nil && last.path == from
 			if tsNs == 0 || later && !r.movedAfter(to, tsNs) {
-				if taken {
-					r.put(inode, putAt{to, tsNs})
-				} else {
-					r.Remove(inode) // another file has had the name since
-				}
+				r.Add(inode, putAt{to, tsNs})
 			} else if last.path == from {
 				r.Remove(inode) // it has left there, for a directory that is gone since
 			}
@@ -233,11 +235,10 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 		return ""
 	}
 	switch last, _ := r.Peek(inode); {
-	case !tracked:
 	case last.path == from:
 		r.Remove(inode)
-	case !own && !event.DeleteChunks:
-		return last.path
+	case !own && !event.DeleteChunks && r.holds(last.path, inode):
+		return last.path // unless another file has had the name since
 	}
 	return ""
 }
