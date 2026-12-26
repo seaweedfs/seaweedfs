@@ -199,6 +199,20 @@ func ConflictsRefused(ctx context.Context) bool {
 	return ctx.Value(conflictsRefusedKey{}) != nil
 }
 
+type kvPathKey struct{}
+
+// WithKvPath says which entry the key-value records used under ctx belong to,
+// for a store that keeps a bucket's records with the bucket.
+func WithKvPath(ctx context.Context, path util.FullPath) context.Context {
+	return context.WithValue(ctx, kvPathKey{}, path)
+}
+
+// KvPath returns the path given to WithKvPath, or "".
+func KvPath(ctx context.Context) util.FullPath {
+	path, _ := ctx.Value(kvPathKey{}).(util.FullPath)
+	return path
+}
+
 // ExpiredLeftoverStore is implemented by a store whose rows expire on their
 // own and can leave part of an entry behind, as the redis stores leave its
 // name in the parent directory's list.
