@@ -42,3 +42,9 @@ func WithRequestedSession(ctx context.Context, name string, durationSeconds *int
 	}
 	return context.WithValue(WithTrustRequest(ctx, conditions), requestedSessionKey{}, true)
 }
+
+// RequestedSession reports whether WithRequestedSession decided the session
+// keys of ctx, so an omitted duration stays omitted.
+func RequestedSession(ctx context.Context) bool {
+	return ctx.Value(requestedSessionKey{}) != nil
+}

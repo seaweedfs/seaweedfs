@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
@@ -171,6 +172,22 @@ func TestWebIdentityTrustPolicySeesTheRequestedDuration(t *testing.T) {
 		WebIdentityToken: createTestJWT(t, "https://test-issuer.com", "test-user-123", "test-signing-key"),
 		RoleSessionName:  "app-1",
 		DurationSeconds:  &duration,
+	})
+	require.NoError(t, err)
+	assert.NotNil(t, response)
+}
+
+// A web identity request that names no duration has none in either trust
+// check, though the role caps the default one on the way to STS.
+func TestWebIdentityTrustPolicySeesAnOmittedDuration(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	iamManager.stsService.Config.TokenDuration = sts.FlexibleDuration{Duration: 2 * time.Hour}
+	roleArn := createConditionalRole(t, iamManager, "DefaultWebSession", "test-oidc", "sts:AssumeRoleWithWebIdentity",
+		map[string]map[string]interface{}{"Null": {"sts:DurationSeconds": "true"}})
+	response, err := iamManager.AssumeRoleWithWebIdentity(context.Background(), &sts.AssumeRoleWithWebIdentityRequest{
+		RoleArn:          roleArn,
+		WebIdentityToken: createTestJWT(t, "https://test-issuer.com", "test-user-123", "test-signing-key"),
+		RoleSessionName:  "app-1",
 	})
 	require.NoError(t, err)
 	assert.NotNil(t, response)

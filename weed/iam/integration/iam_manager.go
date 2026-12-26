@@ -2030,7 +2030,7 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 		}
 	}
 
-	if _, requested := requestContext["sts:DurationSeconds"]; !requested && durationSeconds != nil {
+	if durationSeconds != nil && !sts.RequestedSession(ctx) {
 		requestContext["sts:DurationSeconds"] = *durationSeconds
 	}
 
