@@ -249,17 +249,19 @@ func TestFilerKilledUnderWrites(t *testing.T) {
 					data := strings.Repeat(base, 3)
 					file := func(suffix string) string { return dir + "/" + base + suffix }
 					unsure[w] = base
-					if c.tryPut(file("a"), []byte(data)) != nil || c.link(file("a"), file("b")) != nil ||
-						c.rename(file("b"), file("c")) != nil {
+					if c.tryPut(file("a"), []byte(data)) != nil {
+						return
+					}
+					names[base+"a"] = data
+					if c.link(file("a"), file("b")) != nil || c.rename(file("b"), file("c")) != nil {
 						return
 					}
 					if i%2 == 0 {
+						delete(names, base+"a")
 						if c.remove(file("a")) != nil {
 							return
 						}
 						removed[w] = append(removed[w], base+"a")
-					} else {
-						names[base+"a"] = data
 					}
 					names[base+"c"] = data
 				}
