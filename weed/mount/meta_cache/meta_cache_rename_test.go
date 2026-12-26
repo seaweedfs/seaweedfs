@@ -175,6 +175,7 @@ func TestRenameToldInTwoEvents(t *testing.T) {
 		{"a rename", []event{put("/dir", "new", 7), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
 		{"into another directory", []event{put("/dir/sub", "old", 7), remove("/dir", "old", 7, keepChunks)}, "/dir/sub/old"},
 		{"over another file", []event{change("/dir", entry("taken", 9), "/dir", entry("taken", 7)), remove("/dir", "old", 7, keepChunks)}, "/dir/taken"},
+		{"to a name another file has taken since", []event{put("/dir", "new", 7), change("/dir", entry("new", 7), "/dir", entry("new", 9)), remove("/dir", "old", 7, keepChunks)}, ""},
 		{"of a directory", []event{put("/dir", "new", 7), put("/dir/new", "file", 8), remove("/dir/old", "file", 8, keepChunks), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
 		{"while a writer stores the file", []event{put("/dir", "new", 7), flush, remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
 		{"while this mount stores the file", []event{put("/dir", "new", 7), own(put("/dir", "old", 7)), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},

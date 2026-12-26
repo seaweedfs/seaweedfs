@@ -168,6 +168,11 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 	// the subscription delivers a late event at a position past its commit
 	tsNs := cmp.Or(resp.MutationTsNs, resp.TsNs)
 	if event.NewEntry != nil {
+		if displaced := old.GetAttributes().GetInode(); displaced != inode {
+			if last, found := r.Peek(displaced); found && last.path == from {
+				r.Remove(displaced) // another file has taken its name
+			}
+		}
 		to := util.NewFullPath(cmp.Or(event.NewParentPath, resp.GetDirectory()), entry.Name)
 		// Between the two events, a writer that has not heard yet stores the file
 		// at the old name, this mount too. That does not put it back there.
