@@ -30,7 +30,7 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 	inode := input.NodeId
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	path, fh, entry, status := wfs.maybeReadEntry(ctx, inode)
+	path, fh, entry, status := wfs.readNode(ctx, inode)
 	if status != fuse.OK {
 		return status
 	}

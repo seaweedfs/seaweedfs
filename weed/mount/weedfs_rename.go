@@ -1143,6 +1143,26 @@ func (wfs *WFS) lockNode(inode uint64) (unlock func()) {
 	}
 }
 
+// lockListed is lockNode for a directory being listed. The program can be
+// interrupted while it waits for a rename.
+func (wfs *WFS) lockListed(ctx context.Context, dirInode uint64) (unlock func(), code fuse.Status) {
+	locked := make(chan func())
+	go func() {
+		unlock := wfs.lockNode(dirInode)
+		select {
+		case locked <- unlock:
+		case <-ctx.Done():
+			unlock()
+		}
+	}()
+	select {
+	case unlock = <-locked:
+		return unlock, fuse.OK
+	case <-ctx.Done():
+		return nil, fuse.EINTR
+	}
+}
+
 // renamedMeanwhile is for a name that was not found in the directory dirInode,
 // at dir: the filer and the mount do not move what is in a directory at the same
 // moment. While this mount renames, it waits for a rename in progress here, and
@@ -1167,6 +1187,26 @@ func (wfs *WFS) renamedMeanwhile(ctx context.Context, dirInode uint64, dir *util
 		*dir, again = now, true
 	}
 	return again, fuse.OK
+}
+
+// readNode is maybeReadEntry for a request that holds no name. The filer moves
+// what a rename here moves before the mount has the new path: a node that is not
+// at its path is read again after the rename.
+func (wfs *WFS) readNode(ctx context.Context, inode uint64) (path util.FullPath, fh *FileHandle, entry *filer_pb.Entry, status fuse.Status) {
+	for try := 0; ; try++ {
+		was, _ := wfs.inodeToPath.GetPath(inode)
+		path, fh, entry, status = wfs.maybeReadEntry(ctx, inode)
+		if status != fuse.ENOENT && status != fuse.Status(syscall.ESTALE) || was == "" || try == 10 {
+			return path, fh, entry, status
+		}
+		again, code := wfs.renamedMeanwhile(ctx, inode, &was, "")
+		if code != fuse.OK {
+			return "", nil, nil, code
+		}
+		if !again {
+			return path, fh, entry, status
+		}
+	}
 }
 
 func (wfs *WFS) dirRenameTable() *util.LockTable[util.FullPath] {

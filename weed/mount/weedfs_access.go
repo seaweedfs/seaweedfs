@@ -90,7 +90,7 @@ func clearSupplementaryGroupCache() {
 func (wfs *WFS) Access(cancel <-chan struct{}, input *fuse.AccessIn) (code fuse.Status) {
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	_, _, entry, code := wfs.maybeReadEntry(ctx, input.NodeId)
+	_, _, entry, code := wfs.readNode(ctx, input.NodeId)
 	if code != fuse.OK {
 		return code
 	}

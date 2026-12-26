@@ -48,6 +48,9 @@ type renameRaceFiler struct {
 	// keepMoved, all it sent, as a store without transactions leaves it.
 	beforeCommit func() error
 	keepMoved    bool
+	// moved, when set, runs once the entries have moved and before a response
+	// is out, listing before the entries of a listing are read.
+	moved, listing func()
 
 	// capabilities is what GetFilerConfiguration advertises. A rename with
 	// fail_if_target_exists onto an existing name is refused; one that moves
@@ -244,6 +247,9 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 		}
 	}
 	s.mu.Unlock()
+	if s.moved != nil {
+		s.moved()
+	}
 
 	if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
 		Directory: r.OldDirectory,
