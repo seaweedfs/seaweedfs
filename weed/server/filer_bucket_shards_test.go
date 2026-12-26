@@ -273,8 +273,10 @@ func TestLinkRecordFromAnOwnerWhileAnotherIsDown(t *testing.T) {
 	deadPort := dead.Addr().(*net.TCPAddr).Port
 	dead.Close()
 
+	store := newRenameTestStore()
+	store.kv = map[string][]byte{}
 	fs := &FilerServer{
-		filer:          newRenameTestFiler(t, newRenameTestStore()),
+		filer:          newRenameTestFiler(t, store),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		option:         &FilerOption{Host: "127.0.0.1:1"},
 	}
@@ -291,6 +293,16 @@ func TestLinkRecordFromAnOwnerWhileAnotherIsDown(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "record", string(value))
 	}
+
+	// a record outside every bucket is read here while an owner is down
+	fs.bucketShards.shards = map[string]*master_pb.BucketShard{"c": fs.bucketShards.shards["c"]}
+	local := filer.NewHardLinkId()
+	require.NoError(t, fs.filer.Store.KvPut(ctx, local, []byte("local")))
+	value, err := fs.linkRecordAtOwner(ctx, local)
+	require.NoError(t, err)
+	require.Equal(t, "local", string(value))
+	_, err = fs.linkRecordAtOwner(ctx, filer.NewHardLinkId())
+	require.Error(t, err, "a record no filer has, while one owner cannot be asked")
 }
 
 type metadataFiler struct {

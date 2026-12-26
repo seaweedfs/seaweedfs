@@ -367,13 +367,18 @@ func (fs *FilerServer) linkRecordAtOwner(ctx context.Context, key []byte) ([]byt
 	if shard != nil {
 		owners = []pb.ServerAddress{pb.ServerAddress(shard.Owner)}
 	}
-	if value, err := fs.linkRecordElsewhere(ctx, key, owners); err != nil || len(value) > 0 || shard != nil {
+	value, err := fs.linkRecordElsewhere(ctx, key, owners)
+	if len(value) > 0 || shard != nil {
 		if err == nil && len(value) == 0 {
 			err = filer.ErrKvNotFound
 		}
 		return value, err
 	}
-	return fs.filer.Store.KvGet(ctx, key)
+	value, localErr := fs.filer.Store.KvGet(ctx, key)
+	if err != nil && errors.Is(localErr, filer.ErrKvNotFound) {
+		return nil, err
+	}
+	return value, localErr
 }
 
 // linkRecordElsewhere asks the owners for the record of a hard link, nil when
