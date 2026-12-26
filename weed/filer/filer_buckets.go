@@ -23,9 +23,9 @@ func (f *Filer) IsBucket(entry *Entry) bool {
 
 }
 
-func (f *Filer) BucketOwner(path util.FullPath) pb.ServerAddress {
+func (f *Filer) BucketOwner(path util.FullPath) (owner pb.ServerAddress, leased bool) {
 	if f.FindBucketOwner == nil {
-		return ""
+		return "", false
 	}
 	return f.FindBucketOwner(path)
 }

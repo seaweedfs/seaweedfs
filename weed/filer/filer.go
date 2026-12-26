@@ -67,8 +67,9 @@ type Filer struct {
 	MasterClient        *wdclient.MasterClient
 	FileIdDeletionQueue *util.UnboundedQueue
 	GrpcDialOption      grpc.DialOption
-	// FindBucketOwner returns the filer that owns the bucket of a path, or empty.
-	FindBucketOwner func(util.FullPath) pb.ServerAddress
+	// FindBucketOwner returns the filer that owns the bucket of a path, or empty,
+	// and whether this filer has its lease.
+	FindBucketOwner func(util.FullPath) (owner pb.ServerAddress, leased bool)
 	// PeerContext supplies fresh per-call authentication for filer-owned RPCs.
 	// Set it before bootstrap or peer aggregation starts.
 	PeerContext func(context.Context) context.Context
@@ -633,7 +634,7 @@ func (f *Filer) CanAddLink(ctx context.Context, path util.FullPath, hardLinkId H
 	if !errors.Is(err, ErrKvNotFound) {
 		return err == nil, err
 	}
-	if f.BucketOwner(path) != "" { // the file may be with another filer
+	if owner, _ := f.BucketOwner(path); owner != "" { // the file may be with another filer
 		return false, nil
 	}
 	if _, err = fsw.KvGet(ctx, hardLinkId); errors.Is(err, ErrKvNotFound) {
