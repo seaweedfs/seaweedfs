@@ -144,6 +144,17 @@ func testBucketShards(t *testing.T, hashicorp bool) {
 	_, err = update(f3, &master_pb.BucketShard{Bucket: "b", Version: takeOver.Version, Owner: f3, Copies: []string{f1, f2}, UpToDate: []string{f1}})
 	require.ErrorContains(t, err, "are up to date")
 
+	for _, forced := range []*master_pb.BucketShard{
+		{Bucket: "b", Version: takeOver.Version, Owner: f2, Copies: []string{f1, f3}, UpToDate: []string{f1, f3}},
+		{Bucket: "b", Version: takeOver.Version, Owner: f1, Copies: []string{f2, f3}, UpToDate: []string{f3}},
+	} {
+		err = askLeader(mc, func(ctx context.Context, client master_pb.SeaweedClient) error {
+			_, err := client.UpdateBucketShard(ctx, &master_pb.UpdateBucketShardRequest{Filer: f1, Force: true, Shard: forced})
+			return err
+		})
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	}
+
 	// the owner hands over at once
 	lease(f2, 0)
 	resp, err = update(f2, &master_pb.BucketShard{Bucket: "b", Version: takeOver.Version, Owner: f3, Copies: []string{f1, f2}, UpToDate: []string{f2}})

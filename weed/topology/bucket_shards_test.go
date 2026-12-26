@@ -112,3 +112,24 @@ func TestShardChangeOfAnEarlierLeader(t *testing.T) {
 		t.Fatalf("change of the last leader: %+v", got)
 	}
 }
+
+func TestSnapshotKeepsTheLeaderTermWithoutShards(t *testing.T) {
+	shards, restored := &BucketShards{}, &BucketShards{}
+	shards.Apply(&MaxVolumeIdCommand{BucketShardsTerm: 5})
+	restored.Restore(shards.Table())
+	restored.Apply(&MaxVolumeIdCommand{BucketShardsTerm: 3, BucketShard: &BucketShard{Bucket: "b", Owner: "f1"}})
+	if got, found := restored.Get("", "b"); found {
+		t.Fatalf("stored %+v", got)
+	}
+}
+
+func TestCopyNamedTwice(t *testing.T) {
+	for _, next := range []BucketShard{
+		{Bucket: "b", Owner: "f1", Copies: []string{"f2", "f3", "f2"}},
+		{Bucket: "b", Owner: "f1", Copies: []string{"f2"}, UpToDate: []string{"f2", "f2"}},
+	} {
+		if _, err := (&BucketShards{}).Check(next, true); err == nil {
+			t.Errorf("accepted %+v", next)
+		}
+	}
+}

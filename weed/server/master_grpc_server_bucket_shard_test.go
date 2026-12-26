@@ -44,7 +44,17 @@ func TestRaftStateKeepsBucketShards(t *testing.T) {
 // A snapshot can have more of the log than the index it is stored with says.
 func TestRepeatedBucketShardChanges(t *testing.T) {
 	topo := topology.NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
-	for range 2 {
+	for round := range 3 {
+		if round == 2 {
+			snapshot, err := StateMachine{topo: topo}.Save()
+			if err != nil {
+				t.Fatal(err)
+			}
+			topo = topology.NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
+			if err := (StateMachine{topo: topo}).Recovery(snapshot); err != nil {
+				t.Fatal(err)
+			}
+		}
 		for tableVersion, shard := range []topology.BucketShard{{Bucket: "b", Owner: "f1"}, {Bucket: "b", Version: 1}} {
 			entry, _ := json.Marshal(&topology.MaxVolumeIdCommand{BucketShard: &shard, BucketShardsVersion: uint64(tableVersion)})
 			(&StateMachine{topo: topo}).Apply(&hashicorpRaft.Log{Data: entry})
