@@ -65,6 +65,12 @@ func (t *BucketShards) Version() uint64 {
 	return t.version
 }
 
+func (t *BucketShards) IsEmpty() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return len(t.shards) == 0
+}
+
 func (t *BucketShards) Table() *BucketShardTable {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -103,15 +109,22 @@ func checkBucketShard(current BucketShard, found bool, next BucketShard, force b
 	case found && !force && next.Owner != current.Owner && !slices.Contains(current.UpToDate, next.Owner):
 		return fmt.Errorf("%s is no up-to-date copy of bucket %s", next.Owner, next.Bucket)
 	}
-	for _, copies := range [][]string{next.Copies, next.UpToDate} {
-		if sorted := slices.Sorted(slices.Values(copies)); len(slices.Compact(sorted)) < len(copies) {
+	copies := make(map[string]bool, len(next.Copies))
+	for _, copy := range next.Copies {
+		if copies[copy] {
 			return fmt.Errorf("a copy of bucket %s is named twice", next.Bucket)
 		}
+		copies[copy] = true
 	}
+	upToDate := make(map[string]bool, len(next.UpToDate))
 	for _, copy := range next.UpToDate {
-		if !slices.Contains(next.Copies, copy) {
+		switch {
+		case upToDate[copy]:
+			return fmt.Errorf("a copy of bucket %s is named twice", next.Bucket)
+		case !copies[copy]:
 			return fmt.Errorf("%s is no copy of bucket %s", copy, next.Bucket)
 		}
+		upToDate[copy] = true
 	}
 	return nil
 }

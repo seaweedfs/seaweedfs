@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -58,6 +59,7 @@ func (l *bucketLeases) forget() {
 func (l *bucketLeases) renew(filerGroup, filer string, from time.Time) (left time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	maps.DeleteFunc(l.ends, func(_ string, end time.Time) bool { return time.Now().After(end) })
 	key, end := filerGroup+"/"+filer, from.Add(bucketLeaseDuration)
 	if end.After(l.ends[key]) {
 		l.ends[key] = end
@@ -146,19 +148,26 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	} else if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if found && next.Owner == "" && req.Filer != current.Owner && !req.Force {
+		return nil, status.Errorf(codes.FailedPrecondition, "bucket %s is owned by %s", next.Bucket, current.Owner)
+	}
 	if found && next.Owner != current.Owner && req.Filer != current.Owner {
 		if left := ms.bucketLeases.left(next.FilerGroup, current.Owner); left > 0 {
 			return nil, status.Errorf(codes.FailedPrecondition, "%s may serve bucket %s for %v more", current.Owner, next.Bucket, left.Round(time.Millisecond))
 		}
 	}
 
-	if found && req.Filer != current.Owner {
+	if found && next.Owner != "" && req.Filer != current.Owner {
 		// a takeover may name fewer copies, never one the old owner did not, and
 		// none if it is forced: they may be ahead of the new owner
+		upToDate := make(map[string]bool, len(current.UpToDate))
+		for _, copy := range current.UpToDate {
+			upToDate[copy] = true
+		}
 		claimed := next.Owner == current.Owner && !slices.Equal(next.UpToDate, current.UpToDate) ||
-			next.Owner != current.Owner && len(next.UpToDate) > 0 && !slices.Contains(current.UpToDate, next.Owner)
+			next.Owner != current.Owner && len(next.UpToDate) > 0 && !upToDate[next.Owner]
 		for _, copy := range next.UpToDate {
-			claimed = claimed || !slices.Contains(current.UpToDate, copy)
+			claimed = claimed || !upToDate[copy]
 		}
 		if claimed {
 			return nil, status.Errorf(codes.FailedPrecondition, "only %s knows which copies of bucket %s are up to date", current.Owner, next.Bucket)
@@ -178,7 +187,7 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 
 func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {
 	if err := ms.checkGrpcAdminAuth(ctx); err != nil {
-		if ms.Topo.IsLeaderAndCanRead() && ms.Topo.BucketShards.Version() == 0 {
+		if ms.Topo.IsLeaderAndCanRead() && ms.Topo.BucketShards.IsEmpty() {
 			// a refusal says that there are shards the filer does not know
 			return &master_pb.LeaseBucketShardsResponse{}, nil
 		}
@@ -205,6 +214,7 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	if ms.Topo.BucketShards.Version() == req.TableVersion {
 		return resp, nil
 	}
+	// masters that lost their state have none to tell: a filer keeps what it knows
 	if table := ms.Topo.BucketShards.Table(); table != nil && table.Version > 0 {
 		resp.TableVersion = table.Version
 		for _, s := range table.Shards {

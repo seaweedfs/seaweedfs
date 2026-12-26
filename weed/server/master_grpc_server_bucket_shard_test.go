@@ -89,6 +89,11 @@ func TestBucketLeases(t *testing.T) {
 	if left := leases.left("", "f1"); left <= 0 {
 		t.Fatal("renewed lease has run out")
 	}
+	leases.ends["/gone"] = time.Now().Add(-time.Second)
+	leases.renew("", "f1", time.Now())
+	if len(leases.ends) != 1 {
+		t.Fatalf("keeps leases that ran out: %v", leases.ends)
+	}
 	if left := leases.left("group", "f1"); left > 0 {
 		t.Fatalf("filer of another group has %v left", left)
 	}
@@ -115,5 +120,9 @@ func TestRefusedFilerLearnsWhetherThereAreBucketShards(t *testing.T) {
 	topo.BucketShards.Apply(&topology.MaxVolumeIdCommand{BucketShard: &topology.BucketShard{Bucket: "b", Owner: "f2"}})
 	if _, err = ms.LeaseBucketShards(ctx, req); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("with a shard: %v", err)
+	}
+	topo.BucketShards.Apply(&topology.MaxVolumeIdCommand{BucketShard: &topology.BucketShard{Bucket: "b", Version: 1}, BucketShardsVersion: 1})
+	if resp, err = ms.LeaseBucketShards(ctx, req); err != nil || resp.LeaseMs != 0 {
+		t.Fatalf("after the last shard is gone: %v, %v", resp, err)
 	}
 }

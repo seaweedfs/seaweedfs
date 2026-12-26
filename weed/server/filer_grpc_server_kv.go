@@ -14,6 +14,9 @@ func (fs *FilerServer) KvGet(ctx context.Context, req *filer_pb.KvGetRequest) (*
 		return &filer_pb.KvGetResponse{}, nil
 	}
 
+	if filer_pb.IsNotWriteOwner(err) {
+		return nil, err
+	}
 	if err != nil {
 		return &filer_pb.KvGetResponse{Error: err.Error()}, nil
 	}
