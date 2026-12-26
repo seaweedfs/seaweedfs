@@ -18,6 +18,9 @@ func TestMoveBetweenBuckets(t *testing.T) {
 	framework := NewFuseTestFramework(t, DefaultTestConfig())
 	defer framework.Cleanup()
 	require.NoError(t, framework.Setup(DefaultTestConfig()))
+	if framework.externalMount {
+		t.Skip("the work directory of an external mount is not below /buckets")
+	}
 
 	from := filepath.Join(framework.GetMountPoint(), "buckets", "bucket-from")
 	to := filepath.Join(framework.GetMountPoint(), "buckets", "bucket-to")
