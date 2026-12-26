@@ -156,8 +156,8 @@ func TestRecomputeLatestInvertedAfterNullMarker(t *testing.T) {
 	}
 }
 
-// A suspended marker sits between A and the resumed versions B and C.
-// Removing C must restore B, then removing B must restore the marker.
+// Match the off-ring selector: numbered versions outrank a null marker,
+// even one created after A. Only promote it once all numbered versions go.
 func TestRecomputeLatestDeleteAcrossNullMarker(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
@@ -182,7 +182,7 @@ func TestRecomputeLatestDeleteAcrossNullMarker(t *testing.T) {
 			store.entries[dir+"/v_null"].Attr.Mtime = markerTime
 			swapNotificationQueue(t, &captureQueue{})
 			server := &FilerServer{filer: newRenameTestFiler(t, store)}
-			for _, step := range []struct{ remove, want string }{{c, b}, {b, "v_null"}, {"v_null", a}} {
+			for _, step := range []struct{ remove, want string }{{c, b}, {b, a}, {a, "v_null"}} {
 				m := &filer_pb.ObjectMutation{
 					Type: filer_pb.ObjectMutation_RECOMPUTE_LATEST, Directory: "/buckets/b", Name: "obj.versions",
 					Recompute: &filer_pb.Recompute{

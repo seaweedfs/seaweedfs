@@ -181,9 +181,6 @@ func (s3a *S3ApiServer) getVersionIdFormat(bucket, object string) (bool, error) 
 	}
 
 	latest := string(versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey])
-	if latest == "" && !nullVersionIsLatest(versionsEntry) {
-		return true, nil
-	}
 	if latest != "" && latest != "null" {
 		return isNewFormatVersionId(latest), nil
 	}

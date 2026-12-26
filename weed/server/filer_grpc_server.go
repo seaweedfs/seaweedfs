@@ -1575,18 +1575,6 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 			return nil, err
 		}
 	}
-	// Deleting a numbered current version can uncover a suspended marker
-	// between two numbered versions. Look it up directly so an ordered
-	// store need not walk the entire inverted history to reach v_null.
-	if s3Versions && rc.ExcludeName != "" && rc.ExcludeName != "v_null" && chosen != nil && chosenID != "null" {
-		marker, err := fs.filer.FindEntry(ctx, dir.Child("v_null"))
-		if err != nil && err != filer_pb.ErrNotFound {
-			return nil, err
-		}
-		if marker != nil && s3lifecycle.NullMarkerNewerThan(marker.Mtime, chosenID) {
-			chosen = marker
-		}
-	}
 
 	cleared := []string{rc.NameToKey, rc.SizeToKey, rc.MtimeToKey}
 	if chosen == nil {

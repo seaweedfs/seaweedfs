@@ -436,7 +436,6 @@ func (s3a *S3ApiServer) routedSuspendedDelete(owner pb.ServerAddress, bucket, ob
 		Name: markerName,
 		Attributes: &filer_pb.FuseAttributes{
 			Mtime:    now.Unix(),
-			MtimeNs:  int32(now.Nanosecond()),
 			Crtime:   now.Unix(),
 			FileMode: uint32(0770),
 			Uid:      filer_pb.OS_UID,

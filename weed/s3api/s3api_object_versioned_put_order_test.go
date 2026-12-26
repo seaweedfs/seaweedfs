@@ -216,6 +216,10 @@ func TestVersionedRoutedPutAfterSuspendedNullWrite(t *testing.T) {
 	entry.Name = s3a.getVersionFileName(legacy)
 	entry.Extended[s3_constants.ExtVersionIdKey] = []byte(legacy)
 	f.entries[dir+"/"+entry.Name] = entry
+	f.entries[dir].Extended = nil
+	if inverted, err := s3a.getVersionIdFormat("b", "k"); err != nil || inverted {
+		t.Fatalf("missing pointer: inverted = %t, err = %v, want legacy", inverted, err)
+	}
 	f.entries[dir].Extended = map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")}
 	var recompute *filer_pb.Recompute
 	f.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
