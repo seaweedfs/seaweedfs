@@ -515,6 +515,47 @@ func TestSignatureV2RejectsAppendedSubresource(t *testing.T) {
 	}
 }
 
+// A PUT is unpacked into the archive's members only when its signer asked for it.
+func TestSignatureV2CoversTheRequestToExtract(t *testing.T) {
+	iam := setupTestIAMForV2Auth()
+	cred := &Credential{
+		AccessKey: "AKIAIOSFODNN7EXAMPLE",
+		SecretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+	}
+	signed := func(query string) *http.Request {
+		req, err := http.NewRequest(http.MethodPut, "http://example.com/bucket/dir/a.zip?"+query, nil)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+		req.Header.Set("Authorization", signatureV2(cred, req.Method, req.URL.EscapedPath(), query, req.Header))
+		return req
+	}
+	presigned := func(query string) *http.Request {
+		return presignV2ForTest(t, cred, http.MethodPut, "/bucket/dir/a.zip", query)
+	}
+	for name, sign := range map[string]func(query string) *http.Request{"header": signed, "presigned": presigned} {
+		for query, edit := range map[string]func(*http.Request){"": nil, "extract=zip": nil,
+			"&added":  func(r *http.Request) { r.URL.RawQuery += "&extract=zip" },
+			"&header": func(r *http.Request) { r.Header.Set(s3_constants.SeaweedFSExtract, "zip") },
+		} {
+			t.Run(name+" "+query, func(t *testing.T) {
+				want, signedQuery := s3err.ErrNone, query
+				if edit != nil {
+					want, signedQuery = s3err.ErrSignatureDoesNotMatch, ""
+				}
+				req := sign(signedQuery)
+				if edit != nil {
+					edit(req)
+				}
+				if _, errCode := iam.isReqAuthenticatedV2(req); errCode != want {
+					t.Fatalf("got %v, want %v", errCode, want)
+				}
+			})
+		}
+	}
+}
+
 func TestPresignV2AcceptsClientSignedSubresource(t *testing.T) {
 	iam := setupTestIAMForV2Auth()
 	cred := &Credential{

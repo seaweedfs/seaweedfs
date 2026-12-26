@@ -48,6 +48,7 @@ var resourceList = []string{
 	"default-storage-class",
 	"delete",
 	"encryption",
+	"extract",
 	"intelligent-tiering",
 	"inventory",
 	"legal-hold",
@@ -91,6 +92,10 @@ var resourceList = []string{
 func (iam *IdentityAccessManagement) isReqAuthenticatedV2(r *http.Request) (*Identity, s3err.ErrorCode) {
 	if fips140Enforced() {
 		return nil, s3err.ErrSignatureVersionNotSupported
+	}
+	// Signature V2 covers no headers but x-amz-*, so this one is not the signer's.
+	if r.Header.Get(s3_constants.SeaweedFSExtract) != "" {
+		return nil, s3err.ErrSignatureDoesNotMatch
 	}
 	var identity *Identity
 	var errCode s3err.ErrorCode
