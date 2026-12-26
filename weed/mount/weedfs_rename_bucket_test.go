@@ -4,7 +4,9 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -34,10 +36,21 @@ func TestInDifferentBuckets(t *testing.T) {
 	}
 }
 
+type renameRefusingFiler struct {
+	*hardLinkFiler
+	asked atomic.Int32
+}
+
+func (f *renameRefusingFiler) StreamRenameEntry(*filer_pb.StreamRenameEntryRequest, filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
+	f.asked.Add(1)
+	return errors.New("can not move across collection")
+}
+
 func TestRenameBetweenBucketsIsCrossDevice(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.FilerMountRootPath, wfs.option.FilerBucketsPath = "/", "/buckets"
-	startFakeFiler(t, wfs, &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}})
+	refusing := &renameRefusingFiler{hardLinkFiler: &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}}
+	startFakeFiler(t, wfs, refusing)
 	inodes := map[util.FullPath]uint64{}
 	for i, dir := range []util.FullPath{"/", "/buckets", "/buckets/a", "/buckets/b", "/buckets/sticky"} {
 		mode := os.ModeDir | 0777
@@ -72,5 +85,10 @@ func TestRenameBetweenBucketsIsCrossDevice(t *testing.T) {
 		if got := wfs.Rename(make(chan struct{}), in, tt.name, tt.name); got != tt.want || got == fuse.OK {
 			t.Errorf("rename %s/%s: %v, want %v", tt.from, tt.name, got, tt.want)
 		}
+	}
+	// mv must not copy a whole bucket and delete it
+	in := &fuse.RenameIn{InHeader: fuse.InHeader{NodeId: inodes["/buckets"], Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000}}}, Newdir: inodes["/buckets/b"]}
+	if got := wfs.Rename(make(chan struct{}), in, "a", "a"); got == fuse.Status(syscall.EXDEV) || got == fuse.OK || refusing.asked.Load() != 1 {
+		t.Errorf("rename of a bucket: %v, filer asked %d times", got, refusing.asked.Load())
 	}
 }
