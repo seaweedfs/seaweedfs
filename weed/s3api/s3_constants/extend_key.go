@@ -26,6 +26,7 @@ const (
 	ExtMultipartObjectKey           = "key"
 	ExtMultipartCommitTarget        = "Seaweed-Multipart-Commit-Target"
 	ExtMultipartFileMode            = "Seaweed-X-Amz-Multipart-File-Mode"
+	ExtMultipartInitiator           = "Seaweed-X-Amz-Multipart-Initiator"
 	// Wall-clock nanoseconds (int64 as decimal string) captured at the
 	// moment a versioned entry was demoted from current to noncurrent
 	// by a later PUT or delete marker. Read by the s3 lifecycle engine

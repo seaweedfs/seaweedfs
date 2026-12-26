@@ -41,6 +41,31 @@ func (gen sqliteSqlGen) GetSqlScanPage(tableName string, after abstract_sql.RowK
 		[]interface{}{after.DirHash, after.Name, limit}
 }
 
+func (gen sqliteSqlGen) GetSqlListExclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{}) {
+	return gen.list(tableName, ">", dir, startFileName, prefix, limit)
+}
+
+func (gen sqliteSqlGen) GetSqlListInclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{}) {
+	return gen.list(tableName, ">=", dir, startFileName, prefix, limit)
+}
+
+// list matches the prefix as a range of names, which SQLite compares byte by
+// byte: its LIKE ignores the case of ASCII letters.
+func (gen sqliteSqlGen) list(tableName, op, dir, startFileName, prefix string, limit int64) (string, []interface{}) {
+	// One lower bound, or the index seek may take the lesser of the two.
+	if prefix > startFileName {
+		op, startFileName = ">=", prefix
+	}
+	args := []interface{}{util.HashStringToLong(dir), startFileName, dir}
+	below := ""
+	if end, ok := abstract_sql.PrefixEnd(prefix); ok {
+		below = " AND `name` < ?"
+		args = append(args, end)
+	}
+	return fmt.Sprintf("SELECT `name`, `meta` FROM `%s` WHERE `dirhash` = ? AND `name` %s ? AND `directory` = ?%s ORDER BY `name` ASC LIMIT ?", tableName, op, below),
+		append(args, limit)
+}
+
 // ScanEntries offers the snapshot scan only in WAL mode: with a rollback
 // journal a long read transaction holds a shared lock and writers fail after
 // the busy timeout.

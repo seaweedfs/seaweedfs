@@ -249,127 +249,12 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, mapValidationErrorToS3Error(validationErr))
 			return
 		}
-		// Split the object into directory path and name
-		objectWithoutSlash := strings.TrimSuffix(object, "/")
-		dirName := path.Dir(objectWithoutSlash)
-		entryName := path.Base(objectWithoutSlash)
-
-		if dirName == "." {
-			dirName = ""
-		}
-		dirName = strings.TrimPrefix(dirName, "/")
-
-		// Construct full directory path
-		fullDirPath := s3a.bucketDir(bucket)
-		if dirName != "" {
-			fullDirPath = fullDirPath + "/" + dirName
-		}
-
-		// Read any content through dataReader (handles chunked encoding properly),
-		// never more than a marker holds plus the byte that proves it too large.
-		var dirContent []byte
-		if r.ContentLength != 0 {
-			var readErr error
-			dirContent, readErr = io.ReadAll(io.LimitReader(dataReader, maxDirectoryMarkerContentSize+1))
-			if readErr != nil {
-				glog.Errorf("PutObjectHandler: failed to read directory marker content %s/%s: %v", bucket, object, readErr)
-				s3err.WriteErrorResponse(w, r, mapChunkedUploadErrorToS3Error(r.Context(), readErr))
-				return
-			}
-			if len(dirContent) > maxDirectoryMarkerContentSize {
-				s3err.WriteErrorResponse(w, r, s3err.ErrEntityTooLarge)
-				return
-			}
-		}
-
-		// ETag of the marker content, empty or not
-		dirMd5 := util.Md5(dirContent)
-		if expectedMd5, _ := validateContentMd5(r.Header); len(expectedMd5) > 0 && !contentMd5Matches(util.BodyMd5Of(dirMd5, dirContent), expectedMd5) {
-			s3err.WriteErrorResponse(w, r, s3err.ErrBadDigest)
+		dirEtag, errCode, sseRespMetadata := s3a.putDirectoryMarker(r, bucket, object, dataReader, tagSet, objectLockEnabled)
+		if errCode != s3err.ErrNone {
+			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-		dirEtag := fmt.Sprintf("%x", dirMd5)
-		markerSize := int64(len(dirContent))
-
-		// SSE applies to marker content too — it is stored in entry.Content
-		sseResult, sseErrCode := s3a.handleAllSSEEncryption(r, bytes.NewReader(dirContent), 0)
-		if sseErrCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, sseErrCode)
-			return
-		}
-		if dirContent, err = io.ReadAll(sseResult.DataReader); err != nil {
-			glog.Errorf("PutObjectHandler: failed to encrypt directory marker content %s/%s: %v", bucket, object, err)
-			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-			return
-		}
-
-		glog.Infof("PutObjectHandler: explicit directory marker %s/%s (contentType=%q, len=%d)",
-			bucket, object, objectContentType, r.ContentLength)
-		markerStorageClass, scCode := s3a.objectStorageClass(r.Header, bucket)
-		if scCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, scCode)
-			return
-		}
-		// The marker replaces the entry at the path, which is checked under the
-		// same lock the marker delete takes.
-		markerCode := s3a.withObjectWriteLock(bucket, object, func() s3err.ErrorCode {
-			return s3a.checkDirectoryMarkerWrite(r, bucket, object, fullDirPath, entryName, objectLockEnabled)
-		}, func() s3err.ErrorCode {
-			var sent []*filer_pb.Entry
-			if err := s3a.mkdirIf(
-				fullDirPath, entryName, s3a.directoryMarkerCondition(r, bucket, object, objectLockEnabled),
-				func(entry *filer_pb.Entry) {
-					if objectContentType == "" {
-						objectContentType = s3_constants.FolderMimeType
-					}
-					if len(dirContent) > 0 {
-						entry.Content = dirContent
-					}
-					entry.Attributes.Mime = objectContentType
-					entry.Attributes.Md5 = dirMd5
-
-					// Store ETag in extended attributes for consistency with regular objects
-					if entry.Extended == nil {
-						entry.Extended = make(map[string][]byte)
-					}
-					entry.Extended[s3_constants.ExtETagKey] = []byte(dirEtag)
-					if markerStorageClass != "" {
-						entry.Extended[s3_constants.AmzStorageClass] = []byte(markerStorageClass)
-					}
-					for key, value := range tagSet {
-						entry.Extended[S3TAG_PREFIX+key] = []byte(value)
-					}
-					// A marker keeps its user metadata like any object: file-system
-					// clients such as s3fs store a directory's mode, owner and
-					// times there.
-					storeObjectHeaders(entry.Extended, r.Header)
-
-					storeSSEMetadata(entry, sseResult)
-
-					// Set object owner for directory objects (same as regular objects)
-					s3a.setObjectOwnerFromRequest(r, bucket, entry)
-					applyPutObjectACL(r, entry)
-
-					if lockErr := s3a.extractObjectLockMetadataFromRequest(r, entry); lockErr != nil {
-						glog.Errorf("PutObjectHandler: failed to extract object lock metadata for %s/%s: %v", bucket, object, lockErr)
-					}
-					sent = append(sent, entry)
-				}); err != nil {
-				return s3a.directoryMarkerWriteError(r, err, bucket, object, fullDirPath, entryName, objectLockEnabled, sent)
-			}
-			return s3err.ErrNone
-		})
-		if markerCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, markerCode)
-			return
-		}
-		noteObjectCommit(r.Context(), 0, markerSize)
 		eventETag = dirEtag
-		sseRespMetadata := SSEResponseMetadata{SSEType: sseResult.SSEType}
-		if sseResult.SSEKMSKey != nil {
-			sseRespMetadata.KMSKeyID = sseResult.SSEKMSKey.KeyID
-			sseRespMetadata.BucketKeyEnabled = sseResult.SSEKMSKey.BucketKeyEnabled
-		}
 		s3a.setSSEResponseHeaders(w, r, sseRespMetadata)
 		setEtag(w, dirEtag)
 	} else {
@@ -642,10 +527,13 @@ func withMultipartPart(r *http.Request, upload uploadFilerClient) *http.Request 
 	return r.WithContext(context.WithValue(r.Context(), multipartPartContextKey{}, upload))
 }
 
-// validatePutHeaders checks x-amz-storage-class and x-amz-tagging, so the
-// handlers can reject them before reading the body and putToFiler before
-// uploading any chunk. It returns the parsed tag set.
+// validatePutHeaders checks x-amz-storage-class, x-amz-tagging and
+// x-amz-write-offset-bytes, so the handlers can reject them before reading the
+// body and putToFiler before uploading any chunk. It returns the parsed tag set.
 func validatePutHeaders(r *http.Request) (map[string]string, s3err.ErrorCode) {
+	if writeOffsetRequested(r) {
+		return nil, s3err.ErrNotImplemented
+	}
 	if sc := r.Header.Get(s3_constants.AmzStorageClass); sc != "" && !validateStorageClass(sc) {
 		return nil, s3err.ErrInvalidStorageClass
 	}
@@ -697,6 +585,166 @@ func (s3a *S3ApiServer) newPutChunkedUploadOption(r *http.Request, bucket, objec
 		SkipMd5Hash:  true,
 		ChunkTimeout: putChunkTimeout(r),
 	}
+}
+
+// putDirectoryMarker stores the body of a "dir/" key as the marker on the
+// directory's own entry. A body past what a marker holds is refused.
+func (s3a *S3ApiServer) putDirectoryMarker(r *http.Request, bucket, object string, dataReader io.Reader, tagSet map[string]string, objectLockEnabled bool) (etag string, errCode s3err.ErrorCode, sseMetadata SSEResponseMetadata) {
+	objectContentType := r.Header.Get("Content-Type")
+
+	// Split the object into directory path and name
+	objectWithoutSlash := strings.TrimSuffix(object, "/")
+	dirName := path.Dir(objectWithoutSlash)
+	entryName := path.Base(objectWithoutSlash)
+
+	if dirName == "." {
+		dirName = ""
+	}
+	dirName = strings.TrimPrefix(dirName, "/")
+
+	// Construct full directory path
+	fullDirPath := s3a.bucketDir(bucket)
+	if dirName != "" {
+		fullDirPath = fullDirPath + "/" + dirName
+	}
+
+	// Read any content through dataReader (handles chunked encoding properly),
+	// never more than a marker holds plus the byte that proves it too large.
+	var dirContent []byte
+	if r.ContentLength != 0 {
+		var readErr error
+		dirContent, readErr = io.ReadAll(io.LimitReader(dataReader, maxDirectoryMarkerContentSize+1))
+		if readErr != nil {
+			glog.Errorf("PutObjectHandler: failed to read directory marker content %s/%s: %v", bucket, object, readErr)
+			return "", mapChunkedUploadErrorToS3Error(r.Context(), readErr), SSEResponseMetadata{}
+		}
+		if len(dirContent) > maxDirectoryMarkerContentSize {
+			return "", s3err.ErrEntityTooLarge, SSEResponseMetadata{}
+		}
+	}
+
+	// ETag of the marker content, empty or not
+	dirMd5 := util.Md5(dirContent)
+	expectedMd5, md5Err := validateContentMd5(r.Header)
+	if md5Err != nil {
+		return "", s3err.ErrInvalidDigest, SSEResponseMetadata{}
+	}
+	if len(expectedMd5) > 0 && !contentMd5Matches(util.BodyMd5Of(dirMd5, dirContent), expectedMd5) {
+		return "", s3err.ErrBadDigest, SSEResponseMetadata{}
+	}
+	checksumAlgo, checksumHeaderName, checksumErrCode := detectRequestedChecksumAlgorithm(r)
+	if checksumErrCode != s3err.ErrNone {
+		return "", checksumErrCode, SSEResponseMetadata{}
+	}
+	if checksumAlgo == ChecksumAlgorithmNone {
+		checksumAlgo, checksumHeaderName = ChecksumAlgorithmCRC64NVMe, s3_constants.AmzChecksumCRC64NVME
+	}
+	checksumValue := ""
+	if checksumHash := getCheckSumWriter(checksumAlgo); checksumHash != nil {
+		checksumHash.Write(dirContent)
+		checksumValue = base64.StdEncoding.EncodeToString(checksumHash.Sum(nil))
+		if expected := lookupHeaderOrQuery(r, parseRequestQuery(r), checksumHeaderName); expected != "" && expected != checksumValue {
+			return "", s3err.ErrBadDigest, SSEResponseMetadata{}
+		}
+	}
+	dirEtag := fmt.Sprintf("%x", dirMd5)
+	markerSize := int64(len(dirContent))
+
+	// SSE applies to marker content too — it is stored in entry.Content
+	if !IsSSECRequest(r) && r.Header.Get(s3_constants.AmzServerSideEncryption) == "" {
+		encryptionConfig, encErr := s3a.GetBucketEncryptionConfig(bucket)
+		if encErr != nil && !errors.Is(encErr, ErrNoEncryptionConfig) {
+			glog.Errorf("putDirectoryMarker: read encryption config for bucket %s: %v", bucket, encErr)
+			return "", s3err.ErrInternalError, SSEResponseMetadata{}
+		}
+		applyCopyBucketDefaultEncryptionHeaders(r, encryptionConfig)
+	}
+	sseResult, sseErrCode := s3a.handleAllSSEEncryption(r, bytes.NewReader(dirContent), 0)
+	if sseErrCode != s3err.ErrNone {
+		return "", sseErrCode, SSEResponseMetadata{}
+	}
+	dirContent, err := io.ReadAll(sseResult.DataReader)
+	if err != nil {
+		glog.Errorf("PutObjectHandler: failed to encrypt directory marker content %s/%s: %v", bucket, object, err)
+		return "", s3err.ErrInternalError, SSEResponseMetadata{}
+	}
+
+	glog.Infof("PutObjectHandler: explicit directory marker %s/%s (contentType=%q, len=%d)",
+		bucket, object, objectContentType, r.ContentLength)
+	markerStorageClass, scCode := s3a.objectStorageClass(r.Header, bucket)
+	if scCode != s3err.ErrNone {
+		return "", scCode, SSEResponseMetadata{}
+	}
+	// The marker replaces the entry at the path, which is checked under the
+	// same lock the marker delete takes.
+	markerCode := s3a.withObjectWriteLock(bucket, object, func() s3err.ErrorCode {
+		if errCode := s3a.checkConditionalHeaders(r, bucket, object); errCode != s3err.ErrNone {
+			return errCode
+		}
+		return s3a.checkDirectoryMarkerWrite(r, bucket, object, fullDirPath, entryName, objectLockEnabled)
+	}, func() s3err.ErrorCode {
+		var sent []*filer_pb.Entry
+		if err := s3a.mkdirIf(
+			fullDirPath, entryName, s3a.directoryMarkerCondition(r, bucket, object, objectLockEnabled),
+			func(entry *filer_pb.Entry) {
+				if objectContentType == "" {
+					objectContentType = s3_constants.FolderMimeType
+				}
+				if len(dirContent) > 0 {
+					entry.Content = dirContent
+				}
+				entry.Attributes.Mime = objectContentType
+				entry.Attributes.Md5 = dirMd5
+
+				// Store ETag in extended attributes for consistency with regular objects
+				if entry.Extended == nil {
+					entry.Extended = make(map[string][]byte)
+				}
+				entry.Extended[s3_constants.ExtETagKey] = []byte(dirEtag)
+				if checksumValue != "" {
+					entry.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(checksumHeaderName)
+					entry.Extended[s3_constants.ExtChecksumValue] = []byte(checksumValue)
+					entry.Extended[s3_constants.ExtChecksumType] = []byte(s3_constants.ChecksumTypeFullObject)
+				}
+				if markerStorageClass != "" {
+					entry.Extended[s3_constants.AmzStorageClass] = []byte(markerStorageClass)
+				}
+				for key, value := range tagSet {
+					entry.Extended[S3TAG_PREFIX+key] = []byte(value)
+				}
+				// A marker keeps its user metadata like any object: file-system
+				// clients such as s3fs store a directory's mode, owner and
+				// times there.
+				storeObjectHeaders(entry.Extended, r.Header)
+
+				storeSSEMetadata(entry, sseResult)
+
+				// Set object owner for directory objects (same as regular objects)
+				s3a.setObjectOwnerFromRequest(r, bucket, entry)
+				applyPutObjectACL(r, entry)
+
+				if lockErr := s3a.extractObjectLockMetadataFromRequest(r, entry); lockErr != nil {
+					glog.Errorf("PutObjectHandler: failed to extract object lock metadata for %s/%s: %v", bucket, object, lockErr)
+				}
+				sent = append(sent, entry)
+			}); err != nil {
+			return s3a.directoryMarkerWriteError(r, err, bucket, object, fullDirPath, entryName, objectLockEnabled, sent)
+		}
+		return s3err.ErrNone
+	})
+	if markerCode != s3err.ErrNone {
+		return "", markerCode, SSEResponseMetadata{}
+	}
+	noteObjectCommit(r.Context(), 0, markerSize)
+	sseRespMetadata := SSEResponseMetadata{SSEType: sseResult.SSEType}
+	if checksumValue != "" {
+		sseRespMetadata.ChecksumHeaderName, sseRespMetadata.ChecksumValue = checksumHeaderName, checksumValue
+	}
+	if sseResult.SSEKMSKey != nil {
+		sseRespMetadata.KMSKeyID = sseResult.SSEKMSKey.KeyID
+		sseRespMetadata.BucketKeyEnabled = sseResult.SSEKMSKey.BucketKeyEnabled
+	}
+	return dirEtag, s3err.ErrNone, sseRespMetadata
 }
 
 // putToFiler writes one chunk of object bytes (a full PutObject body, a
@@ -866,7 +914,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			sseS3Metadata, metaErr = SerializeSSES3Metadata(sseS3Key)
 			if metaErr != nil {
 				glog.Errorf("Failed to serialize SSE-S3 metadata for bucket default encryption: %v", metaErr)
-				return "", s3err.ErrInternalError, SSEResponseMetadata{}
+				return "", MapKMSErrorToS3Error(metaErr), SSEResponseMetadata{}
 			}
 		} else if sseKMSKey != nil && len(sseKMSMetadata) == 0 {
 			sseKMSMetadata, metaErr = SerializeSSEKMSMetadata(sseKMSKey)
@@ -1905,6 +1953,28 @@ func parseRequestQuery(r *http.Request) url.Values {
 		return nil
 	}
 	return r.URL.Query()
+}
+
+// Appending is not supported, and a plain write would replace the object
+// with the appended bytes. Presigners hoist the offset into the query; only
+// the keys are decoded, so a malformed value cannot hide it.
+func writeOffsetRequested(r *http.Request) bool {
+	if len(r.Header.Values(s3_constants.AmzWriteOffsetBytes)) > 0 {
+		return true
+	}
+	if r.URL == nil {
+		return false
+	}
+	for _, pair := range strings.Split(r.URL.RawQuery, "&") {
+		key, _, _ := strings.Cut(pair, "=")
+		if unescaped, err := url.QueryUnescape(key); err == nil {
+			key = unescaped
+		}
+		if strings.EqualFold(key, s3_constants.AmzWriteOffsetBytes) {
+			return true
+		}
+	}
+	return false
 }
 
 // detectRequestedChecksumAlgorithm detects the checksum algorithm requested by the client.

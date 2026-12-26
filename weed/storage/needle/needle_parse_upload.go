@@ -242,8 +242,10 @@ func parseUpload(r *http.Request, sizeLimit int64, pu *ParsedUpload) (e error) {
 			return
 		}
 
+		// A replica keeps the name the primary stored.
+		replicate := r.URL.Query().Get("type") == "replicate"
 		pu.FileName = part.FileName()
-		if pu.FileName != "" {
+		if pu.FileName != "" && !replicate {
 			pu.FileName = util.CleanWindowsPathBase(pu.FileName)
 		}
 
@@ -289,7 +291,10 @@ func parseUpload(r *http.Request, sizeLimit int64, pu *ParsedUpload) (e error) {
 
 				// update
 				pu.Data = pu.bytesBuffer.Bytes()
-				pu.FileName = util.CleanWindowsPathBase(fName)
+				pu.FileName = fName
+				if !replicate {
+					pu.FileName = util.CleanWindowsPathBase(fName)
+				}
 				contentType = part2.Header.Get("Content-Type")
 				pu.ContentMd5 = part2.Header.Get("Content-MD5")
 				part = part2

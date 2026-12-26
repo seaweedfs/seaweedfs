@@ -29,6 +29,8 @@ func TestTransitions_RefuseAStaleHolder(t *testing.T) {
 		"BeginClean": func(h Head, c HolderID) error { _, _, err := h.BeginClean(c, "c"); return err },
 		"EndClean":   func(h Head, c HolderID) error { _, _, err := h.EndClean(c, "c"); return err },
 		"Claim":      func(h Head, c HolderID) error { _, _, err := h.Claim(c); return err },
+		"Restart":    func(h Head, c HolderID) error { _, _, err := h.Restart(c); return err },
+		"Recover":    func(h Head, c HolderID) error { _, _, err := h.Recover(c); return err }, // A restore is another copy at the NEXT epoch; a caller at this epoch or an older one is refused
 	}
 	callers := map[string]HolderID{
 		"older epoch, same server":                {Epoch: 2, Holder: "srv-a"},

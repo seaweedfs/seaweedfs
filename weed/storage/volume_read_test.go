@@ -828,6 +828,37 @@ func TestReadNeedleMetaOnlyVersion1(t *testing.T) {
 	}
 }
 
+// An empty file's read returns the stored cookie, which callers compare with
+// the one they were given.
+func TestReadNeedleEmptyFileCookie(t *testing.T) {
+	for _, version := range []needle.Version{needle.Version1, needle.Version2, needle.Version3} {
+		dir := t.TempDir()
+		v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+		if err != nil {
+			t.Fatalf("volume creation: %v", err)
+		}
+		defer v.Close()
+		v.volumeInfo.Version = uint32(version)
+		empty := &needle.Needle{Id: 1, Cookie: 0x1234}
+		if _, _, _, err := v.writeNeedle2(empty, true, false, false); err != nil {
+			t.Fatalf("version %d: write: %v", version, err)
+		}
+		for _, option := range []*ReadOption{nil, {AttemptMetaOnly: true, MustMetaOnly: true}} {
+			v.checkReadWriteError(syscall.EIO)
+			got := &needle.Needle{Id: 1, Cookie: 0x5678}
+			if count, err := v.readNeedle(got, option, nil); err != nil || count != 0 {
+				t.Fatalf("version %d: read %d bytes, err %v", version, count, err)
+			}
+			if _, streak, _ := v.getIoErrorState(); streak != 0 {
+				t.Errorf("version %d: a successful read leaves an EIO streak of %d", version, streak)
+			}
+			if got.Cookie != empty.Cookie {
+				t.Errorf("version %d: cookie %x, want %x", version, got.Cookie, empty.Cookie)
+			}
+		}
+	}
+}
+
 func TestReadVersion2NeedleWithOwnTtl(t *testing.T) {
 	dir := t.TempDir()
 	if err := volume_info.SaveVolumeInfo(filepath.Join(dir, "1.vif"), &volume_server_pb.VolumeInfo{Version: uint32(needle.Version2)}); err != nil {

@@ -35,6 +35,23 @@ import (
 
 const BufferSizeLimit = 1024 * 1024 * 2
 
+// The source may be deleted as soon as a copy is reported done, so the copy is
+// synced before that. Variables, for tests to watch the syncs or fail them.
+var (
+	syncCopiedFile = (*os.File).Sync
+	syncCopiedDir  = util.FsyncDir
+)
+
+// syncCopiedDirs puts the file names of a copy on disk.
+func syncCopiedDirs(baseFileNames ...string) error {
+	for _, baseFileName := range baseFileNames {
+		if err := syncCopiedDir(filepath.Dir(baseFileName)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // volumeCopyGuard serializes a copy's registration recheck and file
 // clearing against mounts and configures of the same volume.
 type volumeCopyGuard struct {
@@ -695,11 +712,19 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		movedFiles = append(movedFiles, vifFileName)
 	}
 
+	// The .note has to stay on disk until the renames are.
+	if err = syncCopiedDirs(dataBaseFileName, indexBaseFileName); err != nil {
+		return fmt.Errorf("sync copied files of volume %d: %w", req.VolumeId, err)
+	}
+
 	// A leftover .note fails the load on the next restart, so a removal
 	// failure must fail the copy rather than be silently swallowed.
 	if noteErr := os.Remove(dataBaseFileName + ".note"); noteErr != nil && !os.IsNotExist(noteErr) {
 		err = noteErr
 		return fmt.Errorf("remove .note for volume %d: %w", req.VolumeId, noteErr)
+	}
+	if err = syncCopiedDirs(dataBaseFileName); err != nil {
+		return fmt.Errorf("sync .note removal for volume %d: %w", req.VolumeId, err)
 	}
 
 	// Load and validate the volume before announcing it to the master. A failed
@@ -1189,8 +1214,10 @@ func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName s
 		return modifiedTsNs, nil
 	}
 
-	// Nothing fsyncs the copy, so the dropper's writeback wait is the only
-	// place a failed write can surface.
+	if syncErr := syncCopiedFile(dst); syncErr != nil {
+		removeIncomplete("sync error")
+		return modifiedTsNs, fmt.Errorf("sync file %s: %w", fileName, syncErr)
+	}
 	if dropErr := closeDst(); dropErr != nil {
 		removeIncomplete("writeback error")
 		return modifiedTsNs, fmt.Errorf("write file %s: %w", fileName, dropErr)

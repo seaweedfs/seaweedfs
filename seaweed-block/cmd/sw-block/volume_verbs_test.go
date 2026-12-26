@@ -896,7 +896,7 @@ func TestVolumeStopPrintsTheTimeTakenBeforeTheCut(t *testing.T) {
 func TestVolumeTextsForTimeoutsAndNewVolumes(t *testing.T) {
 	h, env := startedHost(t, true)
 	h.cutMode.Store("hang")
-	if _, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: 100 * time.Millisecond}); !strings.Contains(errs, "keeps what it uploaded") || !strings.Contains(errs, "running the same command again continues from it") {
+	if _, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: 100 * time.Millisecond}); !strings.Contains(errs, "starts a fresh attempt") || !strings.Contains(errs, "can upload everything again after a failed cut") {
 		t.Fatalf("timed-out cut: %s", errs)
 	}
 	if !strings.Contains(volumeHelp(), "cluster spec and restart blockmaster") {

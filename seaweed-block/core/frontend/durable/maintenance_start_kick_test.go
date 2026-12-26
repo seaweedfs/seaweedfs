@@ -73,7 +73,7 @@ func runStartLoopFrom(t *testing.T, p *DurableProvider, layer storage.ChunkLayer
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start)
+		p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start, false, time.Time{})
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -215,7 +215,7 @@ func TestDirtyStartKickDuringTheWaitAttemptsTheCut(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start)
+			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start, false, time.Time{})
 		}()
 		defer func() { cancel(); <-done }()
 		kickNow(kick)
@@ -278,7 +278,7 @@ func TestDirtyStartKickAttemptIsJoinedWhenTheLoopEnds(t *testing.T) {
 			start := &maintenanceStart{attempts: cutAttempts(layer.Stats()), deadline: time.Now().Add(time.Hour)}
 			go func() {
 				defer close(done)
-				p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start)
+				p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start, false, time.Time{})
 				note("loop returned")
 			}()
 			kickNow(kick)
@@ -327,7 +327,7 @@ func TestDirtyStartKickAfterTheWaitStartsNoCut(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start)
+					p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start, false, time.Time{})
 				}()
 				defer func() { cancel(); <-done }()
 				kickNow(kick)
@@ -362,7 +362,7 @@ func TestDirtyStartKickInsideTheWaitKeepsTheBusyRetry(t *testing.T) {
 		start := &maintenanceStart{attempts: cutAttempts(layer.Stats()), deadline: time.Now().Add(3 * time.Hour)}
 		go func() {
 			defer close(done)
-			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start)
+			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start, false, time.Time{})
 		}()
 		defer func() { cancel(); <-done }()
 		time.Sleep(time.Hour + time.Second) // the timer's turn: now in the wait
@@ -469,7 +469,7 @@ func TestDirtyStartKickQueuedPastTheWaitIsRefused(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start)
+			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start, false, time.Time{})
 		}()
 		defer func() { cancel(); <-done }()
 		kickNow(kick)

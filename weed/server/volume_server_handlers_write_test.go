@@ -847,3 +847,64 @@ func TestUploadIsRefusedWhenItsPathNamesTwoFileIds(t *testing.T) {
 	_, err = vs.store.ReadVolumeNeedle(1, &needle.Needle{Id: 4}, nil, nil)
 	require.NoError(t, err)
 }
+
+// An empty file's cookie is checked like any other file's.
+func TestEmptyFileNeedsItsCookie(t *testing.T) {
+	vid := needle.VolumeId(1)
+	store := newTraversalTestStore(t.TempDir())
+	t.Cleanup(store.Close)
+	require.NoError(t, store.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+	vs := &VolumeServer{store: store, ReadMode: "local", guard: security.NewGuard(nil, "", 0, "", 0, "", "")}
+
+	stored := needle.NewFileId(vid, 1, 0x1234)
+	_, err := store.WriteVolumeNeedle(vid, &needle.Needle{Id: stored.Key, Cookie: stored.Cookie}, true, false)
+	require.NoError(t, err)
+
+	request := func(handle http.HandlerFunc, method string, fid *needle.FileId) int {
+		w := httptest.NewRecorder()
+		handle(w, httptest.NewRequest(method, "/"+fid.String(), nil))
+		return w.Code
+	}
+	batchDelete := func(fid *needle.FileId) int {
+		resp, err := (&VolumeServer{store: store}).BatchDelete(context.Background(), &volume_server_pb.BatchDeleteRequest{FileIds: []string{fid.String()}})
+		require.NoError(t, err)
+		require.Len(t, resp.Results, 1)
+		return int(resp.Results[0].Status)
+	}
+
+	other := needle.NewFileId(vid, 1, 0x1235)
+	require.Equal(t, http.StatusNotFound, request(vs.GetOrHeadHandler, http.MethodGet, other))
+	require.Equal(t, http.StatusNotFound, request(vs.GetOrHeadHandler, http.MethodHead, other))
+	require.Equal(t, http.StatusBadRequest, request(vs.DeleteHandler, http.MethodDelete, other))
+	require.Equal(t, http.StatusBadRequest, batchDelete(other))
+
+	require.Equal(t, http.StatusOK, request(vs.GetOrHeadHandler, http.MethodGet, stored))
+	require.Equal(t, http.StatusAccepted, request(vs.DeleteHandler, http.MethodDelete, stored))
+}
+
+// A raw upload's body is stored as sent, whatever its Content-Type says.
+func TestUrlencodedUploadStoresTheBody(t *testing.T) {
+	vs := newUploadLimitVolumeServer(0, 0, 0)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+	body := "a=1&b=2;c=%zz&=\x00\x01\xff\r\n"
+
+	for i, method := range []string{http.MethodPost, http.MethodPut} {
+		id := types.NeedleId(i + 1)
+		fid := needle.NewFileIdFromNeedle(1, &needle.Needle{Id: id, Cookie: 0x637037d6}).String()
+		r := httptest.NewRequest(method, "/"+fid+"?ts=1000000", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp := httptest.NewRecorder()
+		vs.privateStoreHandler(resp, r)
+		require.Equal(t, http.StatusCreated, resp.Code, "%s: %s", method, resp.Body.String())
+
+		n := &needle.Needle{Id: id}
+		_, err := vs.store.ReadVolumeNeedle(1, n, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, body, string(n.Data), method)
+		require.EqualValues(t, 1000000, n.LastModified, method)
+	}
+}

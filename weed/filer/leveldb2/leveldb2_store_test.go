@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -177,6 +178,15 @@ func TestListDirectoryPrefixedEntries_StartBelowPrefix(t *testing.T) {
 	if len(names) != 1 || names[0] != "item-b.versions" {
 		t.Fatalf("want [item-b.versions], got %v", names)
 	}
+}
+
+func TestListingLeavesOutChunks(t *testing.T) {
+	store := &LevelDB2Store{}
+	if err := store.initialize(t.TempDir(), 2); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestListingLeavesOutChunks(t, store, "/chunks")
 }
 
 func TestEmptyRoot(t *testing.T) {

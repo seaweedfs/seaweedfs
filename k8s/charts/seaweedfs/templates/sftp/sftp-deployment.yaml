@@ -175,11 +175,9 @@ spec:
             - name: logs
               mountPath: "/logs/"
             {{- end }}
-            {{- if .Values.sftp.enableAuth }}
             - mountPath: /etc/sw
               name: config-users
               readOnly: true
-            {{- end }}
             - mountPath: {{ .Values.sftp.hostKeysFolder | default "/etc/sw/ssh" }}
               name: config-ssh
               readOnly: true
@@ -251,7 +249,6 @@ spec:
       {{- end }}
       volumes:
         {{- include "seaweedfs.tmpDirVolume" (list . .Values.sftp.containerSecurityContext (tpl (.Values.sftp.extraVolumeMounts | default "") .) (tpl (.Values.sftp.extraVolumes | default "") .) false) | nindent 8 }}
-        {{- if .Values.sftp.enableAuth }}
         - name: config-users
           secret:
             defaultMode: 420
@@ -260,7 +257,6 @@ spec:
             {{- else }}
             secretName: {{ include "seaweedfs.fullname" . }}-sftp-secret
             {{- end }}
-        {{- end }}
         - name: config-ssh
           secret:
             defaultMode: 420

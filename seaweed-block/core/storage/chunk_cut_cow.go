@@ -32,31 +32,46 @@ var (
 	// errCutFreeUnreadable: the free space could not be read, so this cut
 	// has no side-file room.
 	errCutFreeUnreadable = errors.New("storage: free space unreadable")
+	// errCutLocalRoom: one more side-file extent would take the filesystem
+	// below cowSpillFreeReserve (checked at every growth).
+	errCutLocalRoom = errors.New("storage: local room: the side file would take the free-space reserve")
 )
 
 // cowSpillCap is one cut's side-file cap. cause is set when the free space
 // made it zero: errCutNoRoom or errCutFreeUnreadable.
 type cowSpillCap struct {
-	bytes int64
-	cause error
+	bytes  int64 // staging's target: at most half this stays exposed to the barrier
+	window int64 // the copy window's side-file ceiling
+	cause  error
 }
 
 // cowSpillLimit is this cut's side-file cap: COWSpillLimit, lowered to
 // half the free space minus cowSpillFreeReserve when COWSpillFree is set.
-// A read error gives a cap of 0 with its own cause.
+// A read error gives a cap of 0 with its own cause. For a named volume
+// (COWSpillUnlimited) the sampled value is staging's target only: the
+// window has no ceiling and the check at each growth alone decides room;
+// an unreadable free space still forbids spill.
 func (l *chunkLayerImpl) cowSpillLimit() cowSpillCap {
 	limit := l.cfg.COWSpillLimit
+	if l.cfg.COWSpillUnlimited {
+		limit = math.MaxInt64
+	}
 	if l.cfg.COWSpillFree == nil {
-		return cowSpillCap{bytes: limit}
+		return cowSpillCap{bytes: limit, window: limit}
 	}
 	free, err := l.cfg.COWSpillFree()
 	if err != nil {
 		return cowSpillCap{cause: fmt.Errorf("%w: %w", errCutFreeUnreadable, err)}
 	}
 	c := cowSpillCap{bytes: max(0, min(limit, free/2-cowSpillFreeReserve))}
+	if l.cfg.COWSpillUnlimited {
+		c.window = math.MaxInt64
+		return c
+	}
 	if c.bytes == 0 {
 		c.cause = errCutNoRoom
 	}
+	c.window = c.bytes
 	return c
 }
 
@@ -71,8 +86,12 @@ func (l *chunkLayerImpl) readCutSpill() cowSpillCap {
 	case errors.Is(c.cause, errCutNoRoom):
 		reason = "no_room_to_cut"
 	}
+	shown := c.window
+	if shown == math.MaxInt64 {
+		shown = -1 // a named volume: no ceiling, the growth check alone
+	}
 	l.stMu.Lock()
-	l.stats.COWSpillCap, l.stats.COWSpillCapReason = c.bytes, reason
+	l.stats.COWSpillCap, l.stats.COWSpillCapReason = shown, reason
 	l.stMu.Unlock()
 	return c
 }
@@ -134,12 +153,16 @@ type cutCOWWindow struct {
 	saverSlots  chan struct{}
 	side        *os.File
 	sideErr     error
+	// grow serializes side-file growth: the reserve check and its
+	// extent's write are one step, so a cut overshoots by one extent at most.
+	grow        sync.Mutex
 	cleanup     sync.Once
 	walReads    atomic.Uint64
 	localReadNs atomic.Int64
 	saved       atomic.Int64
 	saveNs      atomic.Int64
 	waitNs      atomic.Int64
+	waitMaxNs   atomic.Int64 // the longest single segment of waitNs or saveNs
 	// Scheduling/fault controls are nil in production and set before installation.
 
 	// entries (above) are made on a chunk's first touch (a guest write's
@@ -222,7 +245,7 @@ func (l *chunkLayerImpl) installCOWWindow(ctx context.Context, covers func(uint6
 	if size == 0 || size > math.MaxInt64 || l.numChunks > math.MaxInt64/size {
 		return nil, fmt.Errorf("%w: side-store geometry", errCutCOWAborted)
 	}
-	w := &cutCOWWindow{layer: l, ended: make(chan struct{}), entries: make(map[uint64]*cutCOWEntry), covers: covers, spillLimit: spill.bytes, spillCause: spill.cause, chunkBytes: int64(size)}
+	w := &cutCOWWindow{layer: l, ended: make(chan struct{}), entries: make(map[uint64]*cutCOWEntry), covers: covers, spillLimit: spill.window, spillCause: spill.cause, chunkBytes: int64(size)}
 	w.ctx, w.cancel = context.WithCancel(ctx)
 	_, reserved, limit := l.cutPayloadWorkers()
 	savers := min(max(1, int((16<<20)/int64(size))), int((limit-reserved)/(2*int64(size))))
@@ -386,7 +409,19 @@ func (w *cutCOWWindow) wait(ch <-chan struct{}) {
 	case <-ch:
 	case <-w.ended:
 	}
-	w.waitNs.Add(time.Since(start).Nanoseconds())
+	w.noteWait(&w.waitNs, time.Since(start))
+}
+
+// noteWait adds one guest hold segment to its sum and keeps the longest.
+func (w *cutCOWWindow) noteWait(sum *atomic.Int64, d time.Duration) {
+	ns := d.Nanoseconds()
+	sum.Add(ns)
+	for {
+		cur := w.waitMaxNs.Load()
+		if ns <= cur || w.waitMaxNs.CompareAndSwap(cur, ns) {
+			return
+		}
+	}
 }
 
 // Saver admission is bounded independently of local physical I/O. Expiry
@@ -402,7 +437,7 @@ func (w *cutCOWWindow) acquireSaver() bool {
 	start := time.Now()
 	timer := time.NewTimer(cutSaverWaitLimit)
 	defer timer.Stop()
-	defer func() { w.waitNs.Add(time.Since(start).Nanoseconds()) }()
+	defer func() { w.noteWait(&w.waitNs, time.Since(start)) }()
 	if hook := w.layer.testCOWSaverWait; hook != nil {
 		hook()
 	}
@@ -457,7 +492,7 @@ func (l *chunkLayerImpl) beforeCOWMutation(first, count uint64) {
 			} else if w.finish(e, cowSaved) {
 				w.saved.Add(1)
 			}
-			w.saveNs.Add(time.Since(start).Nanoseconds())
+			w.noteWait(&w.saveNs, time.Since(start))
 			// In particular an aborting saver releases itself BEFORE anyone joins.
 			w.refs.Done()
 			<-w.saverSlots
@@ -506,6 +541,14 @@ func (w *cutCOWWindow) save(e *cutCOWEntry, data []byte, missing []uint64) error
 		e.data = data
 		return nil
 	}
+	w.grow.Lock()
+	defer w.grow.Unlock()
+	if err := w.status(); err != nil {
+		return err // an earlier growth aborted this cut
+	}
+	if err := w.keepReserve(); err != nil {
+		return err
+	}
 	if err := w.openSide(); err != nil {
 		return err
 	}
@@ -518,6 +561,30 @@ func (w *cutCOWWindow) save(e *cutCOWEntry, data []byte, missing []uint64) error
 	}
 	e.spilled = true
 	return err
+}
+
+// keepReserve is the reserve check of every side-file growth: the free
+// space after this extent must stay at or above cowSpillFreeReserve, or the
+// cut aborts (local_room) before the extent is written. The caller holds
+// w.grow through the extent's write, so one cut overshoots by at most one
+// extent; across cuts it is not atomic: N cuts in flight overshoot by at
+// most N extents (100 x 4 MiB is under the reserve). Spills already held,
+// or draining after an abort until the window's join, are not given back
+// early. Without a free-space reader (no probe on this platform) there is
+// no check. Caller does not hold w.mu.
+func (w *cutCOWWindow) keepReserve() error {
+	probe := w.layer.cfg.COWSpillFree
+	if probe == nil {
+		return nil
+	}
+	free, err := probe()
+	if err != nil {
+		return fmt.Errorf("%w: %w: %w", errCutCOWAborted, errCutFreeUnreadable, err)
+	}
+	if free-w.chunkBytes < cowSpillFreeReserve {
+		return fmt.Errorf("%w: %w: %d bytes free, extent %d, reserve %d", errCutCOWAborted, errCutLocalRoom, free, w.chunkBytes, int64(cowSpillFreeReserve))
+	}
+	return nil
 }
 
 // readCOWChunk reads chunk idx's LOCAL blocks and never fetches: a block that
@@ -677,6 +744,7 @@ func (l *chunkLayerImpl) copyCOWEntry(w *cutCOWWindow, idx uint64) (capturedChun
 func (l *chunkLayerImpl) endCOWWindow(w *cutCOWWindow) {
 	w.abort(errCutCOWAborted)
 	w.join()
+	l.lastWindowSaved.Store(w.saved.Load()) // read on every exit path (status)
 	l.cowMu.Lock()
 	if l.cow == w {
 		l.cow = nil

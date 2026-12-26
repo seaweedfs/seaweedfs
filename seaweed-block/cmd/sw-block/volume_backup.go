@@ -118,7 +118,7 @@ func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr
 	again := fmt.Sprintf("sudo /usr/local/bin/sw-block volume backup %s --name %s", o.Volume, shQuote(o.Name))
 	id := derivedID("backup", o.Volume, o.Name)
 	if err := env.step(stdout, "snapshot", fmt.Sprintf("snapshot %s as %s (request %s)", o.Volume, shQuote(o.Name), id)); err != nil {
-		fmt.Fprintf(stderr, "sw-block volume backup: snapshot: %v; a cut that timed out keeps what it uploaded; to finish, run the same command (it resumes the same request and reuses completed uploads): %s\n", err, again)
+		fmt.Fprintf(stderr, "sw-block volume backup: snapshot: %v; a fresh attempt after a failed cut can upload everything again, and a cut whose outcome is unknown may settle without uploading again (a cut has no total time limit, only its progress window); to finish, run the same command (it resumes the same request): %s\n", err, again)
 		return 1
 	}
 	a, refusal, err := volumeSnapshot(ctx, env, e["SWB_STATUS_ADDR"], o.Volume, o.Name, id, o.Timeout, o.Deadline)
@@ -127,11 +127,11 @@ func volumeBackup(ctx context.Context, env verbEnv, o backupOpts, stdout, stderr
 		if refusal.Code == "snapshot_name_taken" {
 			return refuse("snapshot", fmt.Sprintf("%s; choose a new snapshot name: sudo /usr/local/bin/sw-block volume backup %s --name <new-name>", text, o.Volume))
 		}
-		return refuse("snapshot", fmt.Sprintf("%s; a cut that timed out keeps what it uploaded; after correcting the refusal, run the same command (it resumes the same request and reuses completed uploads): %s", text, again))
+		return refuse("snapshot", fmt.Sprintf("%s; a fresh attempt after a failed cut can upload everything again; after correcting the refusal, run the same command (it resumes the same request): %s", text, again))
 	}
 	if err != nil {
 		policy, detail := operatorAnswer(err, answer.VolumeJob)
-		fmt.Fprintf(stderr, "sw-block volume backup: snapshot: %v; a cut that timed out keeps what it uploaded; to finish, run the same command (it resumes the same request and reuses completed uploads): %s\n", detail, again)
+		fmt.Fprintf(stderr, "sw-block volume backup: snapshot: %v; a fresh attempt after a failed cut can upload everything again, and a cut whose outcome is unknown may settle without uploading again (a cut has no total time limit, only its progress window); to finish, run the same command (it resumes the same request): %s\n", detail, again)
 		return policy.Exit
 	}
 	fmt.Fprintf(stdout, "sw-block volume backup: snapshot %s of %s: head generation %d, cut LSN %d, at %s\n",

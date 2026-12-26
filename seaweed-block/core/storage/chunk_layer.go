@@ -117,6 +117,12 @@ type chunkLayerImpl struct {
 	numChunks   uint64
 	nonce       string
 
+	// Cut-trigger status (stMu): when the last completed cut started, the
+	// local head at attach, and the last copy window's saved chunks.
+	unprotectedSince time.Time
+	headAtAttach     uint64
+	lastWindowSaved  atomic.Int64
+
 	ctx    context.Context // cancelled by Close
 	cancel context.CancelFunc
 	// settled: confirmed publications not yet reported to
@@ -180,9 +186,8 @@ type chunkLayerImpl struct {
 	pendingBase chunkHeadVersion
 	// stats holds the cumulative cut counters (under stMu).
 	stats chunkLayerStats
-	// Immutable completed uploads survive a refused point. Guarded by stMu;
-	// versions and HEAD generation prevent reuse across mutations/recovery.
-	reusable  map[uint64]stagedChunk
+	// remoteLSN is the RemoteLSN of the HEAD this layer last installed or
+	// loaded: the log position the last committed cut covers.
 	remoteLSN uint64
 	hdr       chunkBitmapHeader // last header written or loaded
 	dirty     map[uint64]bool   // chunks dirtied since the cut in progress or the last HEAD
@@ -420,6 +425,9 @@ func attachChunkLayerImpl(s *WALStore, remote chunkRemote, cfg chunkLayerConfig)
 		return nil, ErrHeadFormatUnsupported
 	}
 	l.remoteLSN = head.RemoteLSN
+	// Written-bytes status counts from here: a fresh copy's head is raised
+	// to RemoteLSN by its seed, which is not a write.
+	l.headAtAttach = max(s.NextLSN()-1, head.RemoteLSN)
 	// A HEAD that already belongs to a newer epoch or a competing holder is
 	// never used as this holder's publication guard.
 	l.fenced = l.supersededBy(head)
@@ -1619,6 +1627,9 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 		st.CommitStateNs += time.Since(start).Nanoseconds()
 	}
 	var pauseStart time.Time
+	// barrierAt is when this cut's content was fixed (the barrier's sync of
+	// H): the status's UnprotectedSince once the cut commits.
+	var barrierAt time.Time
 	var payloadBeforeBarrier int64
 	defer func() {
 		err = CutWindowError(ctx, err)
@@ -1640,13 +1651,21 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 			}
 			res.CandidateTail = l.estimateCandidateTail(tailBytes)
 		}
-		if errors.Is(err, errChunkLayerFenced) {
+		// The one rule: an attempt that ends without a commit and without a
+		// pending proposal ends its session (no-op and yield included).
+		l.stMu.Lock()
+		pending := l.pending != nil
+		l.stMu.Unlock()
+		if errors.Is(err, errChunkLayerFenced) || (!pending && (err != nil || res.Noop)) {
 			l.discardStaged()
 		}
 		if observe := l.precopyPause; observe != nil {
 			observe(time.Duration(st.BarrierPauseNs))
 		}
 		l.recordCut(res, st, err)
+		l.stMu.Lock()
+		l.noteCutWorkLocked(work.uploaded.Load(), l.lastWindowSaved.Swap(0), barrierAt, err, err == nil && !res.Noop && !barrierAt.IsZero())
+		l.stMu.Unlock()
 		errorText := ""
 		if err != nil {
 			errorText = err.Error()
@@ -1672,6 +1691,9 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 	if err := l.admit(ctx); err != nil {
 		return chunkCutResult{}, err
 	}
+	l.stMu.Lock()
+	l.noteCutStartLocked(cutReasonOf(ctx, detach))
+	l.stMu.Unlock()
 	if hook := l.testAfterAdmitHook; hook != nil {
 		hook()
 	}
@@ -1712,6 +1734,9 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 	if err := l.resolvePending(ctx); err != nil {
 		return chunkCutResult{}, err
 	}
+	if r, idle := l.idleTimerCut(ctx, detach); idle {
+		return r, nil
+	}
 
 	// Pre-copy large native dirty sets outside the barrier, bounded by the
 	// remaining COW exposure rather than a fixed candidate count.
@@ -1730,6 +1755,11 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 
 	if cause := context.Cause(ctx); cause != nil {
 		return chunkCutResult{}, cause
+	}
+	// No barrier before the remote acknowledged this attempt's begin (and
+	// with it the abort an earlier attempt owes).
+	if _, err := l.remote.Begin(ctx); err != nil {
+		return chunkCutResult{}, fmt.Errorf("storage: capture session: %w: %w", errChunkRemoteUnavailable, err)
 	}
 
 	// Before the pause: the once-per-layer UNKNOWN seed, and the pre-barrier
@@ -1848,6 +1878,9 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 	barrier := time.Now()
 	st.LockWaitNs = barrier.Sub(pauseStart).Nanoseconds()
 	h, err := l.s.syncWithPhases(&st.SyncPhases)
+	if err == nil {
+		barrierAt = barrier // the content of this cut is fixed here
+	}
 	st.SyncNs = time.Since(barrier).Nanoseconds()
 	if hook := l.testAfterBarrierSyncHook; hook != nil && err == nil {
 		hook(h)
@@ -1993,7 +2026,7 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 	useStaged := map[uint64]bool{}
 	l.stMu.Lock()
 	for idx := range candidates {
-		if sc, ok := staged[idx]; ok && sc.ver == capturedVersions[idx] && sc.headGen == l.head.Gen {
+		if sc, ok := staged[idx]; ok && sc.ver == capturedVersions[idx] && sc.headGen == l.head.Gen && l.stagedInSession(sc) {
 			useStaged[idx] = true
 			captured = append(captured, sc.capturedChunk)
 		}
@@ -2058,6 +2091,7 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 	st.COWWALReadAttempts, st.COWLocalReadNs = w.walReads.Load(), w.localReadNs.Load()
 	st.COWSavedChunks = int(w.saved.Load())
 	st.COWSaveNs, st.COWWaitNs = w.saveNs.Load(), w.waitNs.Load()
+	st.COWWaitMaxNs = w.waitMaxNs.Load()
 
 	st.CopyNs = time.Since(copyStart).Nanoseconds()
 	if st.UploadedBytes > bytesBeforeCopy {
@@ -2103,6 +2137,12 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 			st.ZeroedChunks++
 			continue
 		}
+		if c.key != "" && !l.keyInSession(c.key) {
+			// A staged key of an ended session is never selected above (its
+			// bytes are not kept): reaching here is a projection fault.
+			l.requeueCut(all)
+			return chunkCutResult{}, fmt.Errorf("storage: chunk %d staged under an ended session's key %q", c.idx, c.key)
+		}
 		if c.key != "" { // staged: uploaded before the barrier
 			next.Chunks[c.idx] = chunkRef{Key: c.key, SHA256: c.sum, Encoding: "full"}
 			newKeys[c.idx] = c.key
@@ -2112,7 +2152,7 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 			}
 			continue
 		}
-		uploads = append(uploads, upload{c: c, key: l.keyFor(c.idx, c.sum, l.newKey(c.idx))})
+		uploads = append(uploads, upload{c: c}) // keyed after the begin
 	}
 	if hook := l.testBeforeRecordMarksHook; hook != nil {
 		hook()
@@ -2126,6 +2166,11 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 		if _, err := l.remote.Begin(ctx); err != nil {
 			l.requeueCut(all)
 			return chunkCutResult{}, fmt.Errorf("storage: capture session: %w: %w", errChunkRemoteUnavailable, err)
+		}
+		// Keys are made only once the session's begin returned: a
+		// session-named remote's key carries that session.
+		for i := range uploads {
+			uploads[i].key = l.keyFor(uploads[i].c.idx, uploads[i].c.sum, l.newKey(uploads[i].c.idx))
 		}
 	}
 	st.PublishPrepareNs += time.Since(prepareStart).Nanoseconds()
@@ -2156,7 +2201,10 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 	}
 	st.PublishPrepareNs += time.Since(prepareStart).Nanoseconds()
 	st.UploadNs += time.Since(uploadStart).Nanoseconds()
-	if !detach && len(changed) == 0 && h == baseHead.RemoteLSN && baseHead.Gen != 0 && !chunkHeadIsDetached(baseHead) {
+	// A cut a publication rides on is never a no-op: an unchanged image
+	// commits with no change under this cut's capture, so the publication's
+	// name is written by this cut's own commit.
+	if !detach && !publishingCut(ctx) && len(changed) == 0 && h == baseHead.RemoteLSN && baseHead.Gen != 0 && !chunkHeadIsDetached(baseHead) {
 		// A no-op cut still observes authority: a fresh host may have
 		// claimed HEAD without uploading a single chunk since our last cut.
 		cur, fromBase, err := noopCutHead(baseHead, readCapturedRoot, readCapturedHead)
@@ -2187,6 +2235,12 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 			l.requeueCut(all)
 			l.fencePublication(cur)
 			return chunkCutResult{}, errChunkLayerFenced
+		}
+		// A no-op success leaves no session open on the record: the
+		// attempt's abort is written and read back first, under the capture.
+		if err := l.endSessionConfirmed(ctx); err != nil {
+			l.requeueCut(all)
+			return chunkCutResult{}, err
 		}
 		inPlace := byChange && fromBase              // cur is the cut's base: its candidates only
 		finishCapturedCut(cur, h, nil, nil, inPlace) // nothing new: no CAS
@@ -2242,8 +2296,8 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 		return l.cutDone(chunkCutResult{H: h, Head: l.resultHead(next), FullHash: all}, detach), nil
 	}
 	if errors.Is(casErr, errChunkHeadWriteRefused) && !errors.Is(casErr, errChunkCASOutcomeUnknown) {
-		// An answered pre-write refusal cannot land later. Keep reusable
-		// uploads, but do not invent a pending proposal or a settlement wait.
+		// An answered pre-write refusal cannot land later: no pending
+		// proposal and no settlement wait; the attempt's session ends.
 		st.CASResult = "refused"
 		l.requeueCut(all)
 		return chunkCutResult{}, casErr
@@ -2419,6 +2473,7 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 		l.noteSettledFromHeadLocked(cur)
 		l.setHeadLocked(copyHead(cur))
 		l.remoteLSN = cur.RemoteLSN
+		l.unprotectedSince = time.Time{} // a delayed install: its barrier time is unknown here
 		l.shadowCommitCaptured(landed, true)
 		cut.Head = l.resultHead(cur)
 		l.detached = &cut
@@ -2845,6 +2900,7 @@ func (l *chunkLayerImpl) resolvePendingWithProgress(ctx context.Context, complet
 			l.setHeadLocked(copyHead(cur))
 		}
 		l.remoteLSN = cur.RemoteLSN
+		l.unprotectedSince = time.Time{} // a delayed install: its barrier time is unknown here
 		l.shadowCommitCaptured(landed, true)
 		if wasDetach {
 			cut.Head = l.resultHead(cur)
@@ -2911,20 +2967,9 @@ func (l *chunkLayerImpl) recordCut(r chunkCutResult, st chunkCutStats, err error
 			l.stats.CASUnknown++
 		}
 	}
-	abortReason := ""
-	switch {
-	case errors.Is(err, errCutSaverCapacity):
-		abortReason = "saver_capacity"
-	case errors.Is(err, errCutFreeUnreadable):
-		abortReason = "free_space_unreadable"
-	case errors.Is(err, errCutNoRoom):
-		abortReason = "no_room_to_cut"
-	case errors.Is(err, errCutCOWCapacity):
-		abortReason = "cow_capacity"
-	case errors.Is(err, errCutBudgetRevoked):
-		abortReason = "budget_revoked"
-	case errors.Is(err, errCutUpload):
-		abortReason = "upload"
+	abortReason := CutAbortCause(err)
+	if abortReason == "other" {
+		abortReason = "" // counted by class only (CutsAbortedByClass)
 	}
 	if abortReason != "" {
 		if l.stats.CutsAborted == nil {
@@ -2961,6 +3006,11 @@ func (l *chunkLayerImpl) recordCut(r chunkCutResult, st chunkCutStats, err error
 	if err == nil {
 		l.stats.LastCut, l.stats.LastCutH, l.stats.LastCutNs = st, r.H, time.Now().UnixNano()
 		l.stats.CutSeq++
+		if !r.Noop && st.UploadedChunks > 0 {
+			// Only a committed cut that uploaded clears a store_not_synced
+			// refusal; a no-op cut uploaded nothing under the rule.
+			l.stats.StoreSyncRefused = false
+		}
 		if l.stats.LastCutFailure != nil {
 			log.Printf("level=INFO storage: cuts succeed again after %d failure(s) with code %s", l.stats.LastCutFailure.Repeats, l.stats.LastCutFailure.Code)
 			l.stats.LastCutFailure = nil
@@ -2983,6 +3033,9 @@ func (l *chunkLayerImpl) noteCutFailureLocked(err error, abortReason string) {
 	if len(cause) > chunkCutFailureCauseMax {
 		cause = cause[:chunkCutFailureCauseMax]
 	}
+	if code == "store_not_synced" {
+		l.stats.StoreSyncRefused = true
+	}
 	prev := l.stats.LastCutFailure
 	f := &ChunkCutFailure{Code: code, Cause: cause, Ns: time.Now().UnixNano(), Repeats: 1}
 	if prev != nil && prev.Code == code {
@@ -2997,6 +3050,8 @@ func (l *chunkLayerImpl) noteCutFailureLocked(err error, abortReason string) {
 // first, then an unreachable one, then a local abort's reason.
 func cutFailureCode(err error, abortReason string) string {
 	switch {
+	case errors.Is(err, errChunkStoreNotSynced):
+		return "store_not_synced"
 	case errors.Is(err, errChunkRemoteFull):
 		return "remote_full"
 	case errors.Is(err, ErrCutStalled):
@@ -3012,8 +3067,16 @@ func cutFailureCode(err error, abortReason string) string {
 }
 
 func (l *chunkLayerImpl) Stats() chunkLayerStats {
+	// The local head is read before stMu: NextLSN takes WALStore.mu, which
+	// orders before stMu (Recover holds it while it takes stMu).
+	head := l.s.NextLSN() - 1
+	var remoteSends uint64
+	if r, ok := l.remote.(ChunkObjectSends); ok {
+		remoteSends = r.ObjectSendsIssued()
+	}
 	l.stMu.Lock()
 	out := l.stats
+	out.PutsIssued += remoteSends
 	if f := l.stats.LastCutFailure; f != nil {
 		failure := *f
 		out.LastCutFailure = &failure
@@ -3039,6 +3102,26 @@ func (l *chunkLayerImpl) Stats() chunkLayerStats {
 	out.CutsAborted = make(map[string]uint64, len(l.stats.CutsAborted))
 	for k, v := range l.stats.CutsAborted {
 		out.CutsAborted[k] = v
+	}
+	out.CutsStarted = make(map[string]uint64, len(l.stats.CutsStarted))
+	for k, v := range l.stats.CutsStarted {
+		out.CutsStarted[k] = v
+	}
+	out.CutsAbortedByClass = make(map[string]uint64, len(l.stats.CutsAbortedByClass))
+	for k, v := range l.stats.CutsAbortedByClass {
+		out.CutsAbortedByClass[k] = v
+	}
+	if !l.unprotectedSince.IsZero() {
+		out.UnprotectedSinceNs = l.unprotectedSince.UnixNano()
+	}
+	if h := head; h >= l.remoteLSN {
+		out.UnprotectedBytes = (h - l.remoteLSN) * uint64(l.blockSize)
+		if h >= l.headAtAttach {
+			out.WrittenBytesTotal = (h - l.headAtAttach) * uint64(l.blockSize)
+		}
+	}
+	if out.WrittenBytesTotal > 0 {
+		out.UploadedPerWritten = float64(out.UploadedBytesTotal) / float64(out.WrittenBytesTotal)
 	}
 	out.PendingUnresolved = l.pending != nil
 	out.DirtyChunks = len(l.dirty)
@@ -3089,11 +3172,6 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 	bound := int(spillCap / (2 * int64(l.blockSize) * int64(l.chunkBlocks)))
 
 	staged := map[uint64]stagedChunk{}
-	l.stMu.Lock()
-	for idx, sc := range l.reusable {
-		staged[idx] = sc
-	}
-	l.stMu.Unlock()
 	previous := int(^uint(0) >> 1)
 	for round := 0; ; round++ {
 		wal := l.captureCandidates()
@@ -3103,7 +3181,7 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 			if l.knownEqualToHeadLocked(idx) {
 				return
 			}
-			if sc, ok := staged[idx]; ok && sc.ver == l.chunkVersion(idx) && sc.headGen == l.head.Gen {
+			if sc, ok := staged[idx]; ok && sc.ver == l.chunkVersion(idx) && sc.headGen == l.head.Gen && l.stagedInSession(sc) {
 				return // still current
 			}
 			need[idx] = true
@@ -3127,6 +3205,12 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 			break
 		}
 		previous = len(need)
+		// A batch boundary with another round needed: a long hold gives its
+		// slot to a waiting cut here. What it staged ends with the attempt.
+		if round > 0 && cutObservation(ctx).shouldYield() {
+			l.stMu.Unlock()
+			return nil, ErrCutYielded
+		}
 		recent := make(map[uint64]uint64, len(need))
 		// Release layer state before sampling the store; never invert store -> stMu.
 		l.stMu.Unlock()
@@ -3163,30 +3247,40 @@ func (l *chunkLayerImpl) stage(ctx context.Context, st *chunkCutStats, spillCap 
 		if hook := l.testAfterStageHook; hook != nil {
 			hook(round)
 		}
-		// A batch boundary: a long hold gives its slot to a waiting cut here,
-		// keeping what it staged (its next attempt stages only the rest).
-		if cutObservation(ctx).shouldYield() {
-			return nil, ErrCutYielded
-		}
 	}
 	return staged, nil
 }
 
-// discardStaged drops the reusable staged uploads and, with them, their
-// session (Abort: non-blocking; the remote rolls it back at its next HEAD
-// read). The session lives exactly as long as the staged set: a cut that
-// is refused but keeps its uploads (admission, frozen tail, an upload or
-// copy error) keeps the session, so its retry commits them without
-// staging again. Caller does not hold stMu.
+// discardStaged ends the attempt's session (Abort: non-blocking; the
+// remote writes the rollback at its next Begin or HEAD read). Every
+// attempt that ends without a commit and without a pending proposal ends
+// here: nothing it staged or uploaded is reused by a later attempt.
+// Caller does not hold stMu.
 func (l *chunkLayerImpl) discardStaged() {
-	l.stMu.Lock()
-	l.reusable = nil
-	l.stMu.Unlock()
 	l.remote.Abort()
 }
 
+// endSessionConfirmed ends the attempt's session and reads the record back
+// (the remote writes its rollback on that read): a no-op cut reports success
+// only once no session of it is open. An unconfirmed end keeps the abort owed
+// and is an error. A remote without a root read ends its session in Abort.
+func (l *chunkLayerImpl) endSessionConfirmed(ctx context.Context) error {
+	l.remote.Abort()
+	reader, ok := l.remote.(ChunkHeadRootReader)
+	if !ok {
+		return nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, chunkHeadOperationTimeout)
+	defer cancel()
+	if _, err := reader.GetHeadRoot(rctx); err != nil {
+		l.remote.Abort()
+		return fmt.Errorf("storage: ending the no-op cut's session: %w: %w", errChunkRemoteUnavailable, err)
+	}
+	return nil
+}
+
 // requeueCut returns a cut that ended without a commit to the dirty set.
-// Its staged uploads stay reusable and its session stays open.
+// Its session ends with the attempt unless a proposal is pending.
 func (l *chunkLayerImpl) requeueCut(all bool) {
 	l.stMu.Lock()
 	defer l.stMu.Unlock()
@@ -3216,10 +3310,17 @@ func (l *chunkLayerImpl) finishCut(head chunkHead, h uint64, changed []uint64, n
 	l.remoteLSN, l.pending = h, nil
 	l.pendingInvocation = nil
 	l.pendingCaptured, l.pendingChanges, l.pendingMarked = nil, nil, nil
-	l.reusable = nil
 	l.inflight = map[uint64]bool{}
 	l.hdr = chunkBitmapHeader{BaseLSN: h, HeadGen: head.Gen, Epoch: head.Epoch, Base: chunkBaseNone}
 	l.dirtyVer++
+}
+
+// ChunkObjectSends is implemented by a remote that creates objects of its
+// own during a cut (a record store's segments and roots, a snapshot's
+// fresh root): ObjectSendsIssued counts those creates, each counted before
+// its call (a lost reply counts). The layer adds it to PutsIssued.
+type ChunkObjectSends interface {
+	ObjectSendsIssued() uint64
 }
 
 // ChunkKeyer is implemented by a content-named remote: it names a chunk's
@@ -3227,6 +3328,28 @@ func (l *chunkLayerImpl) finishCut(head chunkHead, h uint64, changed []uint64, n
 // place of a fresh one, so every key the engine holds resolves by name.
 type ChunkKeyer interface {
 	ChunkKey(idx uint64, sum [32]byte) string
+}
+
+// ChunkSessionKeyer is a content-named remote whose keys carry the session
+// they were made in: a key staged in an ended session is uploaded again in
+// the open one, never committed from the ended one.
+type ChunkSessionKeyer interface {
+	KeyInSession(key string) bool
+}
+
+// stagedInSession reports whether a staged chunk may stand for the barrier
+// copy: its key (if any) names the open session. One of an ended session is
+// captured again (its bytes were not kept), never re-sent from metadata.
+func (l *chunkLayerImpl) stagedInSession(sc stagedChunk) bool {
+	return sc.key == "" || l.keyInSession(sc.key)
+}
+
+// keyInSession reports whether a staged key may be committed in this cut.
+func (l *chunkLayerImpl) keyInSession(key string) bool {
+	if k, ok := l.remote.(ChunkSessionKeyer); ok {
+		return k.KeyInSession(key)
+	}
+	return true
 }
 
 // keyFor is the key a chunk with bytes hashing to sum is uploaded under:
@@ -3502,7 +3625,6 @@ func (l *chunkLayerImpl) Close() error {
 		h() // tests: the join returned
 	}
 	l.stMu.Lock()
-	l.reusable = nil
 	unresolved := l.pending != nil
 	l.stMu.Unlock()
 	// A clean stop writes the record's dirty pages and its header: work in

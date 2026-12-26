@@ -2,11 +2,10 @@ package chunkstore
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,6 +34,10 @@ type sessionStore interface {
 }
 
 type LayoutRemote struct {
+	// sends counts the objects this remote created (segments, roots),
+	// each counted before its create (storage.ChunkObjectSends).
+	sends atomic.Uint64
+
 	admission *cleanAdmission
 	st        sessionStore
 	r         *layout.Reader
@@ -50,6 +53,9 @@ type LayoutRemote struct {
 
 	mu      sync.Mutex
 	session string
+	// named: the volume was opened by name (the ref's path is the mark), settled
+	// once with kindKnown; its sessions' keys and objects carry the session's g.
+	named, kindKnown bool
 	// snapshotOnlySession names a session used only to name the unchanged
 	// committed image. Losing its answer does not invalidate engine staging
 	// unless a payload was uploaded in it or the observed image changed.
@@ -102,6 +108,7 @@ type LayoutRemote struct {
 	// for that commit: between two requests of one long cut HEAD is idle, and
 	// a staged upload no root names yet must stay for the commit to adopt.
 	uncommitted bool
+	cat         *BCatalog // for BindHead
 }
 
 type pendingSnapshot struct {
@@ -164,7 +171,21 @@ func NewLayoutRemote(cat *BCatalog, v VolumeRef, me layout.HolderID) (*LayoutRem
 	if err != nil {
 		return nil, err
 	}
-	return &LayoutRemote{st: st, r: r, vol: v, me: me, admission: &cat.cleaningCursor(v).admission}, nil
+	return &LayoutRemote{st: st, r: r, vol: v, me: me, admission: &cat.cleaningCursor(v).admission, cat: cat}, nil
+}
+
+// activityName names a session or clean batch by the generation its begin
+// write produces (Block 1.2): no drawn id.
+func activityName(prefix string, gen uint64) string { return prefix + strconv.FormatUint(gen, 10) }
+
+// BindHead binds this process to the record at h, the HEAD its own accepted
+// claim or restart write produced (Block 1.2 rule 1); it returns the unbind.
+func (l *LayoutRemote) BindHead(h layout.Head) func() { return l.cat.BindVolume(l.vol, h) }
+
+// BindHeadLost is BindHead that also returns the binding's own loss; the
+// release reports when the binding's settlement has ended.
+func (l *LayoutRemote) BindHeadLost(h layout.Head) (release func() <-chan struct{}, lost func() error) {
+	return l.cat.BindVolumeLost(l.vol, h)
 }
 
 // SetSnapshot names the snapshot the next commit at or past position from
@@ -224,8 +245,92 @@ func ParseLayoutKey(key string) (layout.Ref, error) {
 }
 
 // ChunkKey names the key of this volume's chunk idx whose bytes hash to sum.
+// On an object-named volume the key carries the open session's g: it is
+// made only after that session's begin was accepted (none open: no g, and
+// the upload is refused).
 func (l *LayoutRemote) ChunkKey(idx uint64, sum [32]byte) string {
-	return LayoutKey(l.own(idx, sum))
+	ref := l.own(idx, sum)
+	l.mu.Lock()
+	if l.named {
+		ref.Chunk.SessionGen = keyGen(l.session)
+	}
+	l.mu.Unlock()
+	return LayoutKey(ref)
+}
+
+// KeyInSession reports whether a key the engine staged may be committed in
+// the open session: always on an unnamed volume; on an object-named one only
+// a key naming the open session (an ended session's object is uploaded
+// again, never adopted).
+func (l *LayoutRemote) KeyInSession(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.takeAbandonLocked() // an abandoned session is ended for its keys too
+	if !l.named {
+		return true
+	}
+	ref, err := ParseLayoutKey(key)
+	g, gerr := sessionGen(l.session)
+	return err == nil && gerr == nil && ref.Chunk.SessionGen == g
+}
+
+// SessionsNeedNoYield is storage.ChunkSessionKeeper: on an object-named
+// volume cleaning never waits for a session, so the maintenance streak never
+// yields one to it.
+func (l *LayoutRemote) SessionsNeedNoYield() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.named
+}
+
+// sessionGen is the g a session's name carries (s-<g>, g >= 1). Any other
+// name (none, malformed, g 0) is an error, never a default: a g names
+// objects (chunk keys, segments, roots) and 0 would name the unnamed form or
+// the birth's empty image.
+func sessionGen(session string) (uint64, error) {
+	g, ok := strings.CutPrefix(session, "s-")
+	n, err := strconv.ParseUint(g, 10, 64)
+	if !ok || err != nil || n == 0 || activityName("s-", n) != session {
+		return 0, fmt.Errorf("%w: session %q names no generation", layout.ErrMalformed, session)
+	}
+	return n, nil
+}
+
+// keyGen is the g a chunk key of session carries: 0 (the unnamed form, which
+// an object-named volume's upload refuses before any write) when the
+// session names none.
+func keyGen(session string) uint64 {
+	g, _ := sessionGen(session)
+	return g
+}
+
+// volumeKindLocked settles, once, whether the volume is named: it is if its
+// ref was opened by name (the path is the mark). A volume object of the old
+// named layout (format 2) under an unnamed ref is refused.
+func (l *LayoutRemote) volumeKindLocked(ctx context.Context) error {
+	if l.kindKnown {
+		return nil
+	}
+	if l.vol.named {
+		l.named, l.kindKnown = true, true
+		return nil
+	}
+	vs, ok := l.st.(interface {
+		ReadVolumeRecord(context.Context) (layout.Volume, bool, error)
+	})
+	if !ok { // a store without a VOLUME record (tests): unnamed
+		l.kindKnown = true
+		return nil
+	}
+	v, found, err := vs.ReadVolumeRecord(ctx)
+	if err != nil {
+		return layoutRemoteErr(err)
+	}
+	if found && v.Named() {
+		return fmt.Errorf("%w: %s holds a volume object of the old named layout", ErrNamedVolume, l.vol.Name)
+	}
+	l.kindKnown = true
+	return nil
 }
 
 func (l *LayoutRemote) own(idx uint64, sum [32]byte) layout.Ref {
@@ -242,6 +347,10 @@ func (l *LayoutRemote) openSessionLocked(ctx context.Context) error {
 	return err
 }
 
+// beginAfterReadHook, tests only: after the cut's read of the record, before
+// its begin's transition.
+var beginAfterReadHook func()
+
 // beginSessionLocked opens a new session (no session is open) and returns
 // the HEAD its begin wrote.
 func (l *LayoutRemote) beginSessionLocked(ctx context.Context) (layout.Head, error) {
@@ -257,14 +366,28 @@ func (l *LayoutRemote) beginSessionLocked(ctx context.Context) (layout.Head, err
 		}
 		defer done()
 	}
-	if _, err := l.rollBackLocked(ctx); err != nil {
+	if err := l.volumeKindLocked(ctx); err != nil {
 		return layout.Head{}, err
 	}
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	// A session this holder finds open on the record is rolled back, whoever
+	// opened it (a begin of this process whose reply was lost included: the
+	// binding settled that write; nothing here takes its session up).
+	h0, err := l.rollBackLocked(ctx)
+	if err != nil {
 		return layout.Head{}, err
 	}
-	s := "s-" + hex.EncodeToString(b[:])
+	if hook := beginAfterReadHook; hook != nil {
+		hook()
+	}
+	// Block 1.2: a session draws no id; its name is the generation its
+	// begin produces. On a named volume its objects carry that number and the
+	// cleaning judges them by it, so the name is the kernel's: derived from the
+	// record the begin's conditional write is built on, never from the reading
+	// above (another write of this holder may land between the two).
+	s := ""
+	if !l.named {
+		s = activityName("s-", h0.Gen+1)
+	}
 	write, cancel, err := sessionHeadWrite(ctx)
 	if err != nil {
 		return layout.Head{}, err
@@ -274,13 +397,15 @@ func (l *LayoutRemote) beginSessionLocked(ctx context.Context) (layout.Head, err
 	if err != nil {
 		return layout.Head{}, layoutRemoteErr(err)
 	}
-	l.session, l.ownGen = s, h.Gen
+	l.session, l.ownGen = h.Activity.Session, h.Gen // the ACCEPTED record's session, and no other
 	return h, nil
 }
 
 // rollBackLocked rolls back a session of this holder that HEAD shows open
-// but this process does not hold (it died with the process), and returns
-// HEAD.
+// but this process does not hold (it died with the process, its begin's
+// reply was lost, or the engine dropped it), and returns HEAD. It never
+// takes such a session up: the session a cut works in is the one its own
+// begin's accepted record names.
 func (l *LayoutRemote) rollBackLocked(ctx context.Context) (layout.Head, error) {
 	// Within an attach every object call here (the HEAD read, a rollback's
 	// writes) carries its own bound, as each manifest fetch does.
@@ -329,11 +454,25 @@ func (l *LayoutRemote) PutPaced(ctx context.Context, key string, data []byte, be
 	if err != nil {
 		return err
 	}
-	if ref.OwnerID != l.vol.ID || ref.Chunk != layout.NameChunk(ref.Chunk.Index, data) {
-		return fmt.Errorf("%w: %q is not this volume's name for these bytes", storage.ErrChunkKeyInvalid, key)
-	}
 	l.mu.Lock()
 	l.takeAbandonLocked()
+	if err := l.volumeKindLocked(ctx); err != nil {
+		l.mu.Unlock()
+		return err
+	}
+	named := l.named
+	content := layout.NameChunk(ref.Chunk.Index, data)
+	content.SessionGen = ref.Chunk.SessionGen
+	if ref.OwnerID != l.vol.ID || ref.Chunk != content || named != (ref.Chunk.SessionGen != 0) {
+		l.mu.Unlock()
+		return fmt.Errorf("%w: %q is not this volume's name for these bytes", storage.ErrChunkKeyInvalid, key)
+	}
+	if g, gerr := sessionGen(l.session); named && (gerr != nil || ref.Chunk.SessionGen != g) {
+		// A key is made only after its session's begin was accepted, and
+		// names that session: an upload never opens a session for it.
+		l.mu.Unlock()
+		return fmt.Errorf("%w: %q names session g%d; the open session is %q", storage.ErrChunkKeyInvalid, key, ref.Chunk.SessionGen, l.session)
+	}
 	if err := l.openSessionLocked(ctx); err != nil {
 		l.mu.Unlock()
 		return err
@@ -346,7 +485,11 @@ func (l *LayoutRemote) PutPaced(ctx context.Context, key string, data []byte, be
 	l.mu.Unlock()
 	// Pacing and payload I/O do not serialize the upload workers or HEAD
 	// reads. Keep this upload's session even if it ends during the send:
-	// the next commit adopts an object of an ended session of this volume.
+	// the next commit adopts an object of an ended session of this volume
+	// (an object-named volume's never does: its objects are created once).
+	if named {
+		return layoutRemoteErr(layout.WriteObjectOnce(ctx, l.st, ref.Chunk.Path(), data, session, beforeSend))
+	}
 	return layoutRemoteErr(layout.EnsureObjectPaced(ctx, l.st, ref.Chunk.Path(), data, session, beforeSend))
 }
 
@@ -575,6 +718,12 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 		// and segments are already prepared and its plan built.
 		return h, l.checked.req, true, nil
 	}
+	if err := l.volumeKindLocked(ctx); err != nil {
+		return layout.Head{}, layout.CommitRequest{}, false, err
+	}
+	if l.named && !delta {
+		return layout.Head{}, layout.CommitRequest{}, false, fmt.Errorf("%w: an object-named volume commits by change only", storage.ErrChunkKeyInvalid)
+	}
 	var prev, nextM map[uint64]layout.Ref
 	var d layout.CommitDelta
 	if delta {
@@ -588,13 +737,28 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 	if l.session == "" {
 		// No upload of this cut opened its session (every chunk was staged
 		// in an earlier one, which a timed-out request aborted): open it
-		// here and check the commit against the HEAD the begin wrote.
+		// here and check the commit against the HEAD the begin wrote. On an
+		// object-named volume an ended session's object is never adopted:
+		// unless every change is the base's, the commit is refused here,
+		// before any write.
+		if l.named {
+			if err := layout.CheckByPosition(d, 0); err != nil {
+				return layout.Head{}, layout.CommitRequest{}, false, err
+			}
+		}
 		if h, err = l.beginSessionLocked(ctx); err != nil {
 			return layout.Head{}, layout.CommitRequest{}, false, err
 		}
 	}
 	req := layout.CommitRequest{Session: l.session, Prev: prev, Next: nextM, Position: next.RemoteLSN, State: layout.StateLive, V11: l.manifestSizesV11()}
 	if delta {
+		if l.named {
+			g, err := sessionGen(l.session)
+			if err != nil {
+				return layout.Head{}, layout.CommitRequest{}, false, err
+			}
+			d.SessionGen = g
+		}
 		plan, err := layout.PlanCommit(l.vol.Name, layout.CommitRequest{Delta: &d}, true)
 		if err != nil {
 			return layout.Head{}, layout.CommitRequest{}, false, layoutRemoteErr(err)
@@ -973,7 +1137,15 @@ func (l *LayoutRemote) deltaLocked(ctx context.Context, h layout.Head, changes m
 // this session, so the commit finds them prepared.
 func (l *LayoutRemote) writeDeltaRootLocked(ctx context.Context, plan layout.CommitPlan) error {
 	defer storage.MeasureCutWork(ctx, storage.CutSegmentWrites)()
-	_, err := layout.PrepareRootDelta(ctx, manifestSends{l.st}, plan.RootObject(), plan.Segments(), l.session)
+	if l.named {
+		g, err := sessionGen(l.session)
+		if err != nil {
+			return err
+		}
+		_, err = layout.PrepareRootDeltaOnce(ctx, manifestSends{l.st, &l.sends}, plan.RootObject(), plan.Segments(), l.session, g)
+		return layoutRemoteErr(err)
+	}
+	_, err := layout.PrepareRootDelta(ctx, manifestSends{l.st, &l.sends}, plan.RootObject(), plan.Segments(), l.session)
 	return layoutRemoteErr(err)
 }
 
@@ -990,7 +1162,7 @@ func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layo
 	if err != nil {
 		return 0, err
 	}
-	_, err = layout.PrepareRoot(ctx, manifestSends{l.st}, root, segs, l.session)
+	_, err = layout.PrepareRoot(ctx, manifestSends{l.st, &l.sends}, root, segs, l.session)
 	return size, layoutRemoteErr(err)
 }
 
@@ -1100,9 +1272,17 @@ func deltaManifestSize(prev *uint64, d layout.CommitDelta, plan layout.CommitPla
 // (an acknowledged Create, with its bytes) as it completes. An object already
 // present costs no Create and counts nothing; a Create whose answer is lost
 // is not counted (its outcome is unknown).
-type manifestSends struct{ layout.ObjectStore }
+type manifestSends struct {
+	layout.ObjectStore
+	sends *atomic.Uint64 // counted before each create: a lost reply is a send
+}
+
+// ObjectSendsIssued is the number of objects this remote has created of its
+// own (segments, roots), each counted before its create.
+func (l *LayoutRemote) ObjectSendsIssued() uint64 { return l.sends.Load() }
 
 func (m manifestSends) Create(ctx context.Context, rel string, data []byte, session string) error {
+	m.sends.Add(1)
 	err := m.ObjectStore.Create(ctx, rel, data, session)
 	if err != nil {
 		return err
@@ -1119,12 +1299,24 @@ func (m manifestSends) Create(ctx context.Context, rel string, data []byte, sess
 	return nil
 }
 
-// Begin opens the cut's session on HEAD (the kernel's Begin), or replays
-// the open one, and returns it.
+// Begin opens the cut's session on HEAD (the kernel's Begin), or goes on in
+// the one this remote already holds open, and returns it.
 func (l *LayoutRemote) Begin(ctx context.Context) (string, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// After an Abort the session it dropped is rolled back first: the begin
+	// that follows is under a new generation and is never the dropped session
+	// (no begin takes up a session it finds open on the record). A
+	// rollback whose outcome is unknown fails the begin and keeps the abort
+	// owed, so no cut runs on in the old session.
+	abandoned := l.abandoned.Load()
 	l.takeAbandonLocked()
+	if abandoned {
+		if _, err := l.rollBackLocked(ctx); err != nil {
+			l.abandoned.Store(true)
+			return "", err
+		}
+	}
 	if err := l.openSessionLocked(ctx); err != nil {
 		return "", err
 	}
@@ -1198,23 +1390,60 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 		// writes acknowledged before the request.
 		return fmt.Errorf("%w: HEAD at position %d is before the snapshot request's %d", storage.ErrChunkHeadPrecondition, h.Position, p.from)
 	}
-	m := map[uint64]layout.Ref{}
-	if h.Current != nil {
-		if m, err = l.manifest(ctx, *h.Current); err != nil {
-			return err
-		}
-	}
-	size, err := l.writeRootLocked(ctx, m)
-	if err != nil {
+	req := layout.CommitRequest{Session: l.session, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta, V11: l.manifestSizesV11()}
+	var plan layout.CommitPlan
+	if err := l.volumeKindLocked(ctx); err != nil {
 		return err
 	}
-	req := layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta, V11: l.manifestSizesV11()}
-	if l.manifestSizesV11() {
-		req.ManifestBytes = &size
+	if l.named {
+		// A snapshot always commits ONE FRESH root written by its own
+		// session, with no change or with some, empty or not: it never
+		// names an existing root (the birth's empty image included).
+		d, err := l.deltaLocked(ctx, h, nil)
+		if err != nil {
+			return err
+		}
+		if d.SessionGen, err = sessionGen(l.session); err != nil {
+			return err
+		}
+		req.Delta = &d
+		if plan, err = layout.PlanCommit(l.vol.Name, req, true); err != nil {
+			return layoutRemoteErr(err)
+		}
+		if err := l.writeDeltaRootLocked(ctx, plan); err != nil {
+			return err
+		}
+		if l.manifestSizesV11() {
+			// HEAD's size for its root stays (unknown stays unknown); the
+			// first root's size is its own.
+			if d.Base != nil && h.CurrentBytes != nil {
+				size := *h.CurrentBytes
+				req.ManifestBytes = &size
+			} else if d.Base == nil {
+				if req.ManifestBytes, err = deltaManifestSize(nil, d, plan); err != nil {
+					return err
+				}
+			}
+		}
+	} else {
+		m := map[uint64]layout.Ref{}
+		if h.Current != nil {
+			if m, err = l.manifest(ctx, *h.Current); err != nil {
+				return err
+			}
+		}
+		size, err := l.writeRootLocked(ctx, m)
+		if err != nil {
+			return err
+		}
+		req.Prev, req.Next = m, m
+		if l.manifestSizesV11() {
+			req.ManifestBytes = &size
+		}
+		// As for a cut's commit, the plan and the object check run under the
+		// caller's budget, before the HEAD step; only that step is bounded by P.
+		plan, err = layout.PlanCommit(l.vol.Name, req, true)
 	}
-	// As for a cut's commit, the plan and the object check run under the
-	// caller's budget, before the HEAD step; only that step is bounded by P.
-	plan, err := layout.PlanCommit(l.vol.Name, req, true)
 	if err == nil {
 		req.Plan = &plan
 		err = layout.CheckCommitObjects(ctx, h, cutVerificationObjects{l.st}, l.vol.Name, l.me, req)
@@ -1346,6 +1575,16 @@ func (l *LayoutRemote) LastCommit() layout.Head {
 func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, me layout.HolderID, session string) error) error {
 	l.mu.Lock()
 	l.takeAbandonLocked()
+	// A named volume is cleaned by CleanNamed (no clean activity, no record
+	// write): this batch refuses it before its first record write.
+	if err := l.volumeKindLocked(ctx); err != nil {
+		l.mu.Unlock()
+		return err
+	}
+	if l.named {
+		l.mu.Unlock()
+		return fmt.Errorf("%w: this cleaning batch does not clean an object-named volume", ErrNamedVolume)
+	}
 	// An upload not yet named by a commit (a cut over several requests,
 	// HEAD idle between them) holds the cleaning until that commit.
 	if l.session != "" || l.cleaning != "" || l.uncommitted {
@@ -1357,12 +1596,7 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 		l.mu.Unlock()
 		return err
 	}
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		l.mu.Unlock()
-		return err
-	}
-	c := "c-" + hex.EncodeToString(b[:])
+	c := activityName("c-", h.Gen+1) // named by the generation its begin produces
 	// Validate the attached holder before applying offline intent effects. The
 	// pure transition performs the same guard without opening clean activity:
 	// the persisted intent consumer requires HEAD to remain idle.
@@ -1494,21 +1728,27 @@ func imageOf(h layout.Head) imageTuple {
 
 // Abort is the engine's notice that a cut ended without a commit and its
 // staged uploads are dropped. It never blocks: the next call drops the
-// session (HEAD's read then rolls it back) and the pending snapshot name,
-// which never rides onto a later cut, and releases the cleaning's hold on
-// those uploads.
+// session (the next Begin or HEAD read rolls it back, never adopting it)
+// and releases the cleaning's hold on those uploads. A pending snapshot
+// name stays until its request records or withdraws it.
 func (l *LayoutRemote) Abort() {
 	l.dropped.Store(true)
 	l.abandoned.Store(true)
 }
 
 func (l *LayoutRemote) takeAbandonLocked() {
-	if l.abandoned.Swap(false) {
-		// Uploads the engine staged in the dropped session are adopted by
-		// the next commit (CheckCommitObjects) while the engine keeps them.
-		l.session, l.pending = "", nil
+	abandoned, dropped := l.abandoned.Swap(false), l.dropped.Swap(false)
+	if abandoned {
+		// After the engine's Abort the pending name stays: its request
+		// withdraws it when it gives up (DropSnapshot), and a later attempt
+		// of that request may still record it. A stop's settlement
+		// (AbortOpenSession, no engine Abort) drops it with the session.
+		l.session = ""
+		if !dropped {
+			l.pending = nil
+		}
 	}
-	if l.dropped.Swap(false) {
+	if dropped {
 		l.uncommitted = false // the engine dropped what it staged: nothing waits for a commit
 	}
 }

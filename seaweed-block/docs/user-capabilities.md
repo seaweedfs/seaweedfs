@@ -6,7 +6,7 @@ vocabulary means.
 
 This page covers Kubernetes block volumes. Agent workspace disks (chunk
 snapshots, restores and host moves, in checkpointed mode) are described in the
-[README](../README.md#checkpointed-mode) and the
+[README](v1.1/README.md#checkpointed-mode) and the
 [standalone deployment](standalone-deployment.md) guide. Feature status is in
 [Kubernetes status](kubernetes-status.md); the exact release evidence is in
 [`releases/README.md`](releases/README.md).

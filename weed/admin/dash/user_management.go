@@ -99,38 +99,31 @@ func (s *AdminServer) UpdateObjectStoreUser(username string, req UpdateUserReque
 		return nil, fmt.Errorf("failed to get user: %w", err)
 	}
 
-	// Create updated identity
-	updatedIdentity := &iam_pb.Identity{
-		Name:         identity.Name,
-		Account:      identity.Account,
-		Credentials:  identity.Credentials,
-		Actions:      identity.Actions,
-		PolicyNames:  identity.PolicyNames,
-		Certificates: identity.Certificates,
-	}
+	// Everything the request does not name stays, such as the user's status,
+	// tags and service accounts.
 
 	// Update actions if provided
 	if req.Actions != nil {
-		updatedIdentity.Actions = req.Actions
+		identity.Actions = req.Actions
 	}
 	// Always update policy names when present in request (even if empty to allow clearing)
 	if req.PolicyNames != nil {
-		updatedIdentity.PolicyNames = req.PolicyNames
+		identity.PolicyNames = req.PolicyNames
 	}
 
 	// Update email if provided
 	if req.Email != "" {
-		if updatedIdentity.Account == nil {
-			updatedIdentity.Account = &iam_pb.Account{
+		if identity.Account == nil {
+			identity.Account = &iam_pb.Account{
 				Id:          generateAccountId(),
 				DisplayName: username,
 			}
 		}
-		updatedIdentity.Account.EmailAddress = req.Email
+		identity.Account.EmailAddress = req.Email
 	}
 
 	// Update user using credential manager
-	err = s.credentialManager.UpdateUser(ctx, username, updatedIdentity)
+	err = s.credentialManager.UpdateUser(ctx, username, identity)
 	if err != nil {
 		return nil, fmt.Errorf("failed to update user: %w", err)
 	}
@@ -138,15 +131,15 @@ func (s *AdminServer) UpdateObjectStoreUser(username string, req UpdateUserReque
 	// Return updated user
 	user := &ObjectStoreUser{
 		Username:    username,
-		Email:       req.Email,
-		Permissions: updatedIdentity.Actions,
-		PolicyNames: updatedIdentity.PolicyNames,
+		Email:       identity.GetAccount().GetEmailAddress(),
+		Permissions: identity.Actions,
+		PolicyNames: identity.PolicyNames,
 	}
 
 	// Get first access key for display
-	if len(updatedIdentity.Credentials) > 0 {
-		user.AccessKey = updatedIdentity.Credentials[0].AccessKey
-		user.SecretKey = updatedIdentity.Credentials[0].SecretKey
+	if len(identity.Credentials) > 0 {
+		user.AccessKey = identity.Credentials[0].AccessKey
+		user.SecretKey = identity.Credentials[0].SecretKey
 	}
 
 	return user, nil
@@ -434,18 +427,10 @@ func (s *AdminServer) UpdateUserPolicies(username string, actions []string) erro
 		return fmt.Errorf("failed to get user: %w", err)
 	}
 
-	// Create updated identity with new actions
-	updatedIdentity := &iam_pb.Identity{
-		Name:         identity.Name,
-		Account:      identity.Account,
-		Credentials:  identity.Credentials,
-		Actions:      actions,
-		PolicyNames:  identity.PolicyNames,
-		Certificates: identity.Certificates,
-	}
+	identity.Actions = actions
 
 	// Update user using credential manager
-	err = s.credentialManager.UpdateUser(ctx, username, updatedIdentity)
+	err = s.credentialManager.UpdateUser(ctx, username, identity)
 	if err != nil {
 		return fmt.Errorf("failed to update user policies: %w", err)
 	}

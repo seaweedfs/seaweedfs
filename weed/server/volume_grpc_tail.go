@@ -13,6 +13,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func (vs *VolumeServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderRequest, stream volume_server_pb.VolumeServer_VolumeTailSenderServer) error {
@@ -129,13 +131,20 @@ func (vs *VolumeServer) VolumeTailReceiver(ctx context.Context, req *volume_serv
 	defer glog.V(1).Infof("receive tailing volume %d finished", v.Id)
 
 	emptyWrites := make(map[types.NeedleId]uint64)
-	return resp, operation.TailVolumeFromSource(pb.ServerAddress(req.SourceVolumeServer), v.Id, req.SinceNs, int(req.IdleTimeoutSeconds), func(n *needle.Needle) error {
+	if err := operation.TailVolumeFromSource(pb.ServerAddress(req.SourceVolumeServer), v.Id, req.SinceNs, int(req.IdleTimeoutSeconds), func(n *needle.Needle) error {
 		if vs.store.GetVolume(v.Id) != v {
 			return fmt.Errorf("volume %d was unmounted or replaced during the tail", v.Id)
 		}
 		return writeTailedNeedle(vs.store, v.Id, n, emptyWrites)
-	}, vs.grpcDialOption, vs.guardedGrpcDialOption(req.SourceVolumeServer))
-
+	}, vs.grpcDialOption, vs.guardedGrpcDialOption(req.SourceVolumeServer)); err != nil {
+		return resp, err
+	}
+	// A move deletes the source next. DataLoss has it keep the source, even one
+	// that was readonly before, whose move goes on after any other tail error.
+	if err := v.SyncToDisk(); err != nil {
+		return resp, status.Errorf(codes.DataLoss, "sync tailed volume %d: %v", v.Id, err)
+	}
+	return resp, nil
 }
 
 // writeTailedNeedle applies one tailed .dat record. A delete and an empty

@@ -32,7 +32,7 @@ func init() {
 type target struct {
 	name    string
 	config  *config
-	filter  *filter
+	filter  *notification.EventFilter
 	client  client
 	sem     chan struct{}
 	inbox   chan *message.Message
@@ -43,7 +43,7 @@ func newTarget(name string, cfg *config) (*target, error) {
 	t := &target{
 		name:    name,
 		config:  cfg,
-		filter:  newFilter(cfg),
+		filter:  notification.NewEventFilter(cfg.eventTypes, cfg.pathPrefixes),
 		sem:     make(chan struct{}, cfg.nWorkers),
 		inbox:   make(chan *message.Message, cfg.bufferSize),
 		pending: make(chan struct{}, cfg.bufferSize),
@@ -159,7 +159,7 @@ func (w *Queue) SendMessage(key string, msg proto.Message) error {
 
 	var deferred []routedMessage
 	for _, t := range w.targets {
-		if t.filter != nil && !t.filter.shouldPublish(key, eventNotification) {
+		if !t.filter.ShouldPublish(key, eventNotification) {
 			continue
 		}
 		m := newWebhookMessage(key, msg)

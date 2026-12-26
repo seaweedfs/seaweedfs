@@ -64,6 +64,9 @@ const (
 	SeaweedFSExtract                 = "X-Seaweedfs-Extract"
 	SeaweedFSExtractedCount          = "X-Seaweedfs-Extracted-Count"
 	AmzMetaSnowballAutoExtract       = "X-Amz-Meta-Snowball-Auto-Extract"
+	AmzMetaSnowballPrefix            = "X-Amz-Meta-Minio-Snowball-Prefix"
+	AmzMetaSnowballIgnoreDirs        = "X-Amz-Meta-Minio-Snowball-Ignore-Dirs"
+	AmzMetaSnowballIgnoreErrors      = "X-Amz-Meta-Minio-Snowball-Ignore-Errors"
 	SeaweedFSMultipartPartsCount     = "X-Seaweedfs-Multipart-Parts-Count"
 	SeaweedFSMultipartPartBoundaries = "X-Seaweedfs-Multipart-Part-Boundaries" // JSON: [{part:1,start:0,end:2,etag:"abc"},{part:2,start:2,end:3,etag:"def"}]
 	SeaweedFSExpiresS3               = "X-Seaweedfs-Expires-S3"
@@ -105,6 +108,7 @@ const (
 	AmzChecksumType         = "X-Amz-Checksum-Type"
 	AmzChecksumMode         = "X-Amz-Checksum-Mode"
 	AmzMpObjectSize         = "X-Amz-Mp-Object-Size"
+	AmzWriteOffsetBytes     = "X-Amz-Write-Offset-Bytes"
 
 	// S3 checksum type values (x-amz-checksum-type). A COMPOSITE checksum is a
 	// checksum-of-per-part-checksums ("base64-N"); a FULL_OBJECT checksum is the

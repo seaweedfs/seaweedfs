@@ -205,8 +205,9 @@ type uploadFiler struct {
 	existing       map[string]*filer_pb.Entry
 	mu             sync.Mutex
 	updated        *filer_pb.Entry
+	deleted        *filer_pb.ObjectMutation // the last conditional delete applied
 	assigned       int
-	beforeUpdate   func() // another writer stores the path just before an update
+	beforeUpdate   func() // another writer stores the path just before an update or a conditional delete
 }
 
 func (f *uploadFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -251,6 +252,26 @@ func (f *uploadFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntry
 	}
 	f.updated = proto.Clone(req.Entry).(*filer_pb.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (f *uploadFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.beforeUpdate != nil {
+		f.beforeUpdate()
+	}
+	m := req.Mutations[0]
+	for _, clause := range req.GetCondition().GetClauses() {
+		current, _ := f.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: m.Directory, Name: m.Name})
+		if clause.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL || !proto.Equal(current.GetEntry(), clause.ExpectedEntry) {
+			return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
+	}
+	p := string(util.NewFullPath(m.Directory, m.Name))
+	delete(f.existing, p)
+	delete(f.files, p)
+	f.deleted = m
+	return &filer_pb.ObjectTransactionResponse{}, nil
 }
 
 func newUploadFiler(t *testing.T) *uploadFiler {

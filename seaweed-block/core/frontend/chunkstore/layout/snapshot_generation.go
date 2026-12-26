@@ -117,3 +117,53 @@ func RunDeleteSnapshotAt(ctx context.Context, st HeadStore, name string, gen uin
 		return h.DeleteSnapshotAt(name, gen)
 	})
 }
+
+// stampedForWriteOver is stampedForWrite for a write over before (the record
+// it was built on). On a named (born) record only a snapshot's publication
+// owns its generation: an entry that was already unstamped in before is
+// carried unstamped (retention and the explicit delete refuse it), and only
+// an entry new in this write is stamped. A record that is not named stamps
+// every unstamped entry (the upgrade's rule).
+func (h Head) stampedForWriteOver(before Head) (Head, error) {
+	if h.birth == nil {
+		return h.stampedForWrite(before.Gen)
+	}
+	if h.Version != HeadVersion1 || !h.hasUnstampedSnapshot() {
+		return h, nil
+	}
+	if before.Gen == ^uint64(0) {
+		return Head{}, ErrHeadGenerationExhausted
+	}
+	next := h.clone()
+	for name, s := range next.Snapshots {
+		if s.Gen == 0 && !carriedUnstamped(before, name) {
+			s.Gen = before.Gen + 1
+			next.Snapshots[name] = s
+		}
+	}
+	return next, nil
+}
+
+// carriedUnstamped reports that before already held name unstamped.
+func carriedUnstamped(before Head, name string) bool {
+	s, ok := before.Snapshots[name]
+	return ok && s.Gen == 0
+}
+
+// checkWriteOver is checkWrite for a write over before: on a named record an
+// unstamped entry carried from before is allowed (it stays refused by
+// retention and by the delete); any other unstamped entry is refused.
+func (h Head) checkWriteOver(before Head) error {
+	if err := h.check(); err != nil {
+		return err
+	}
+	if h.Version != HeadVersion1 {
+		return nil
+	}
+	for name, s := range h.Snapshots {
+		if s.Gen == 0 && (h.birth == nil || !carriedUnstamped(before, name)) {
+			return fmt.Errorf("%w: a version-1 HEAD write leaves snapshot %q without its publishing generation", ErrMalformed, name)
+		}
+	}
+	return nil
+}

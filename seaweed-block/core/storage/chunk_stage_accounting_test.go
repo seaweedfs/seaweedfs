@@ -63,17 +63,19 @@ func TestChunkStage_StagedChunksCountsFailedAttempts(t *testing.T) {
 	if after.CutSeq != before.CutSeq || after.LastCut.StagedChunks != before.LastCut.StagedChunks {
 		t.Fatal("a failed attempt changed the last successful cut")
 	}
-	// A retry stages nothing again (the chunks are reused) and counts nothing.
+	// A retry stages nothing again and counts nothing: the zero chunks were
+	// found equal to HEAD (knowledge of HEAD, not an upload kept across
+	// the abort).
 	if _, err := l.Cut(ctTimeout(t)); err != nil {
 		t.Fatal(err)
 	}
 	if got := l.Stats().StagedChunks - after.StagedChunks; got != 0 {
-		t.Fatalf("the retry counted %d staged chunks; want 0 (every chunk reused)", got)
+		t.Fatalf("the retry counted %d staged chunks; want 0 (every chunk known equal to HEAD)", got)
 	}
 }
 
-// A round that fails partway counts the chunks it finished, each remembered
-// for reuse, and not the ones it did not: one upload worker stages the five
+// A round that fails partway counts the chunks it finished, and not the
+// ones it did not: one upload worker stages the five
 // zero chunks (the most recent writes go first), then the non-zero chunk's
 // upload fails at its intent.
 func TestChunkStage_StagedChunksCountsAnInterruptedRound(t *testing.T) {
@@ -88,17 +90,10 @@ func TestChunkStage_StagedChunksCountsAnInterruptedRound(t *testing.T) {
 	f.failBegin = errors.New("intent refused")
 	f.mu.Unlock()
 	before := l.Stats().StagedChunks
-	l.stMu.Lock()
-	reusedBefore := len(l.reusable)
-	l.stMu.Unlock()
 	if _, err := l.Cut(ctTimeout(t)); err == nil {
 		t.Fatal("cut succeeded; want the staging round to fail at the intent")
 	}
-	l.stMu.Lock()
-	remembered := len(l.reusable) - reusedBefore
-	l.stMu.Unlock()
-	got := l.Stats().StagedChunks - before
-	if got != 5 || uint64(remembered) != got {
-		t.Fatalf("interrupted round counted %d staged chunks, remembered %d; want 5 and 5", got, remembered)
+	if got := l.Stats().StagedChunks - before; got != 5 {
+		t.Fatalf("interrupted round counted %d staged chunks; want 5", got)
 	}
 }

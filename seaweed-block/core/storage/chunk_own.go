@@ -44,12 +44,6 @@ func (l *chunkLayerImpl) OwnBatch(ctx context.Context, n int, foreign func(key s
 	l.own = make(map[uint64]bool, len(picked))
 	for _, idx := range picked {
 		l.own[idx] = true
-		// A payload remembered from an earlier failed cut that matched HEAD
-		// was never uploaded (no key, data discarded): reusing it would skip
-		// the re-own upload. Drop it, so this cut reads and uploads the chunk.
-		if sc, ok := l.reusable[idx]; ok && sc.key == "" {
-			delete(l.reusable, idx)
-		}
 	}
 	l.stMu.Unlock()
 	_, err := l.captureLocked(ctx, false)

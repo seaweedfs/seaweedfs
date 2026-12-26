@@ -1143,11 +1143,17 @@ func waitReconciledForTest(t *testing.T, layer chunkLayer) {
 		return
 	}
 	// The pass reads every unknown chunk: a large test volume (262,144
-	// chunks) takes seconds, so its bound is its own.
-	passDeadline := time.Now().Add(2 * time.Minute)
+	// chunks) takes seconds, so its bound is its own. Under the race
+	// detector the same pass compared 107,456 of 262,144 chunks in 2 min on
+	// a slow lab box, so a race build gets a bound sized to that, not the plain one.
+	passBound := 2 * time.Minute
+	if raceDetector {
+		passBound = 10 * time.Minute
+	}
+	passDeadline := time.Now().Add(passBound)
 	for layer.Stats().UpgradePass.State == "running" {
 		if time.Now().After(passDeadline) {
-			t.Fatalf("upgrade compare pass still running after 2m: %+v", layer.Stats().UpgradePass)
+			t.Fatalf("upgrade compare pass still running after %v (race detector %t): %+v", passBound, raceDetector, layer.Stats().UpgradePass)
 		}
 		time.Sleep(time.Millisecond)
 	}

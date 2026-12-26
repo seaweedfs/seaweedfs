@@ -30,6 +30,8 @@ var headWriters = map[string]struct{ args, cause int }{
 // are checked in turn. A new forwarder needs a row here and in headWriters.
 var causeForwarders = map[string]bool{
 	"runTransition": true, "RunAbort": true, "RunEndClean": true, "RunCommit": true,
+	// Block 1.2 rule 2: a bound store sends a lost write again with its own cause.
+	"resendPending": true,
 }
 
 // censusScan is what the scan of a set of files found: the census causes
@@ -195,14 +197,14 @@ func causeRebound(body *ast.BlockStmt) string {
 var causeByName = map[string]HeadWriteCause{
 	"CauseSnapshotDeleteIntent": CauseSnapshotDeleteIntent,
 	"CauseListPublish":          CauseListPublish, "CauseListAdvance": CauseListAdvance,
-	"CauseCreate": CauseCreate, "CauseClaim": CauseClaim, "CauseStartRollbackSnap": CauseStartRollbackSnap,
-	"CauseStartRollbackClean": CauseStartRollbackClean, "CauseSessionBegin": CauseSessionBegin,
+	"CauseCreate": CauseCreate, "CauseClaim": CauseClaim, "CauseStartRestart": CauseStartRestart, "CauseRecover": CauseRecover,
+	"CauseSessionBegin":    CauseSessionBegin,
 	"CauseSessionRollback": CauseSessionRollback, "CauseCommit": CauseCommit,
 	"CauseSnapshotUnchanged": CauseSnapshotUnchanged, "CauseStopAbort": CauseStopAbort,
 	"CauseCleanBegin": CauseCleanBegin, "CauseCleanEnd": CauseCleanEnd, "CauseSnapshotRetire": CauseSnapshotRetire,
 	"CauseSnapshotDelete": CauseSnapshotDelete, "CauseDependentAdd": CauseDependentAdd,
 	"CauseDeleteMarking": CauseDeleteMarking, "CauseDeleteDone": CauseDeleteDone,
-	"CauseDependentRelease": CauseDependentRelease, "CauseTombstone": CauseTombstone,
+	"CauseDependentRelease": CauseDependentRelease, "CauseTombstone": CauseTombstone, "CausePublish": CausePublish,
 }
 
 func repoRoot(t *testing.T) string {

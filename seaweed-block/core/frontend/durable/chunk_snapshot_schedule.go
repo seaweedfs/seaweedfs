@@ -291,12 +291,17 @@ func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string
 		r, err := p.CutVolume(hostlimit.WithClass(ctx, hostlimit.Urgent), volumeID, 0)
 		return r.Head, err
 	}
+	// commanded: an explicit request is queued and not yet attempted. It
+	// is kept through a send hold (the timer is then re-armed for the
+	// hold's end) and ends at the attempt it starts, never earlier.
+	commanded := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
 		case <-slot.dueNow:
+			commanded = true
 			if !timer.Stop() {
 				select {
 				case <-timer.C:
@@ -307,6 +312,22 @@ func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string
 		if ctx.Err() != nil || layer.Fenced() || !current() {
 			return
 		}
+		if !commanded && p.quietVolume(volumeID, layer) {
+			// A quiet opening admits no scheduled take: the due slot is
+			// neither taken nor consumed; poll until the first write. An
+			// explicit request runs as today.
+			timer.Reset(chunkSchedulePoll)
+			continue
+		}
+		lock := p.autoSendLock(volumeID)
+		lock.Lock()
+		if held := p.sendsHeldUntil(volumeID); time.Now().Before(held) {
+			// A failed attempt of this volume sent objects within T.
+			lock.Unlock()
+			timer.Reset(time.Until(held))
+			continue
+		}
+		commanded = false // this attempt is the request's
 		at := time.Now()
 		before := layer.Stats()
 		var err error
@@ -323,19 +344,27 @@ func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string
 			end()
 		}
 		if ctx.Err() != nil {
+			lock.Unlock()
 			return
 		}
 		after := layer.Stats()
 		if attempted != nil {
 			attempted(before, after, err)
 		}
-		slot.record(time.Now(), err)
-		if err != nil && after.StagedChunks > before.StagedChunks {
+		now := time.Now()
+		slot.record(now, err)
+		if failedSend(err, after.PutsIssued-before.PutsIssued) {
+			// It sent objects, none reused by the next attempt: this
+			// volume's automatic cuts wait the timer T (failedSendWait).
+			t := now.Add(failedSendWait(p.cutTimer(volumeID)))
+			p.holdSends(volumeID, t)
 			slot.mu.Lock()
-			slot.s.next = time.Now()
-			slot.s.stalled = 0 // progress breaks the backoff, not the reported attempt count
+			if t.After(slot.s.next) {
+				slot.s.next = t
+			}
 			slot.mu.Unlock()
 		}
+		lock.Unlock()
 		if err != nil {
 			next := time.Until(slot.due()).Round(time.Second)
 			if note, stuck := capturePendingNote(err); stuck {

@@ -6,6 +6,21 @@ package filer_pb
 // filer omits it, and creates the entry an append names.
 const CapabilityAppendConditions = "append-conditions"
 
+// CapabilityCreateChecksDirectory is the capability a filer reports in
+// GetFilerConfigurationResponse.capabilities when CreateEntry looks for the
+// directory of a new entry even with skip_check_parent_directory, and makes it
+// again if it is gone. An older filer omits it, and stores the entry below a
+// directory that does not exist, where no listing shows it.
+const CapabilityCreateChecksDirectory = "create-checks-directory"
+
+// OfEveryFiler is the capability a filer reports while it and every other
+// filer of its group have capability. Clients need it for one that no reply
+// confirms: several filers can share an address, and another one than the filer
+// that was asked may take the next request.
+func OfEveryFiler(capability string) string {
+	return "every-filer:" + capability
+}
+
 // CapabilityRenameNoReplace is the capability a filer reports in
 // GetFilerConfigurationResponse.capabilities when StreamRenameEntry checks
 // fail_if_target_exists and says so in fail_if_target_exists_checked. An older

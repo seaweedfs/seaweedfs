@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
@@ -97,6 +98,12 @@ func (c *chunkControl) startSnapshotOperation(ctx context.Context, volume string
 	defer func() { stopRoot(); cancel() }()
 	if _, err := c.catalogVolume(volume); err != nil {
 		return chunkstore.SnapshotOperation{}, err
+	}
+	// A named volume's snapshot is the synchronous one only (a Block 1.2
+	// limit): its operation records have no named form. Refused before any
+	// read or write.
+	if c.volume.IsNamed() {
+		return chunkstore.SnapshotOperation{}, fmt.Errorf("%w: a snapshot by request id is not made on a named volume", chunkstore.ErrNamedVolume)
 	}
 	if req.RequestID == "" || len(req.RequestID) > 128 {
 		return chunkstore.SnapshotOperation{}, &chunkstore.CatalogError{Code: chunkstore.CodeInvalidName, Message: "requestID must be 1..128 bytes for asynchronous snapshots"}

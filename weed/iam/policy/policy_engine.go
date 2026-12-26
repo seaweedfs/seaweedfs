@@ -884,6 +884,23 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		// so we just strip the prefix
 	}
 
+	if base, ifExists := policy_engine.CutIfExists(conditionType); ifExists {
+		if _, err := policy_engine.GetConditionEvaluator(base); err != nil {
+			return false
+		}
+		// Keys the request does not carry match, so only the others are compared.
+		// The tags of an object are not missing before they are read.
+		_, tagsRead := evalCtx.contextValue(policy_engine.ExistingObjectTagPrefix)
+		present := make(map[string]interface{}, len(block))
+		for key, value := range block {
+			_, exists := evalCtx.contextValue(key)
+			if exists || !tagsRead && strings.HasPrefix(policy_engine.CanonicalConditionKey(key), policy_engine.ExistingObjectTagPrefix) {
+				present[key] = value
+			}
+		}
+		conditionType, block = base, present
+	}
+
 	switch conditionType {
 	// IP Address conditions
 	case "IpAddress":

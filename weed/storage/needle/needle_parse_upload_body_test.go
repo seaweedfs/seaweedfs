@@ -111,3 +111,28 @@ func TestReadUploadBodyRefusesABodyLargerThanTheBuffer(t *testing.T) {
 		})
 	}
 }
+
+func TestParseUploadReplicaKeepsTheStoredName(t *testing.T) {
+	for _, tc := range []struct{ query, want string }{
+		{"", "b.txt"},
+		{"?type=replicate", `a\b.txt`},
+	} {
+		var body bytes.Buffer
+		w := multipart.NewWriter(&body)
+		part, err := w.CreateFormFile("file", `a\b.txt`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		part.Write([]byte("data"))
+		w.Close()
+		r := httptest.NewRequest(http.MethodPost, "http://volume/3,01637037d6"+tc.query, &body)
+		r.Header.Set("Content-Type", w.FormDataContentType())
+		pu, err := ParseUpload(r, 1024, new(bytes.Buffer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pu.FileName != tc.want {
+			t.Errorf("%q: name %q, want %q", tc.query, pu.FileName, tc.want)
+		}
+	}
+}

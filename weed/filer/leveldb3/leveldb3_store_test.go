@@ -6,11 +6,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/store_test"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -165,6 +167,15 @@ func TestInitializeRejectsOversizedOption(t *testing.T) {
 	}
 }
 
+func TestListingLeavesOutChunks(t *testing.T) {
+	store := &LevelDB3Store{}
+	if err := store.initialize(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	store_test.TestListingLeavesOutChunks(t, store, "/chunks")
+}
+
 func TestEmptyRoot(t *testing.T) {
 	testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
 	dir := t.TempDir()
@@ -250,6 +261,59 @@ func TestBucketEventsStayInsideStoreDir(t *testing.T) {
 	ctx := context.Background()
 	if err := store.InsertEntry(ctx, &filer.Entry{FullPath: "/a/b"}); err != nil {
 		t.Fatalf("default db unusable after bucket events: %v", err)
+	}
+}
+
+// A folder under /buckets with the name of the default database is a folder
+// like any other, not a second path to the root.
+func TestFolderNamedLikeTheDefaultDatabase(t *testing.T) {
+	store := &LevelDB3Store{}
+	if err := store.initialize(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+	ctx := context.Background()
+	folder := util.FullPath("/buckets/" + DEFAULT)
+	list := func(dir util.FullPath) (names []string) {
+		t.Helper()
+		if _, err := store.ListDirectoryEntries(ctx, dir, "", false, 100, func(entry *filer.Entry) (bool, error) {
+			names = append(names, entry.Name())
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return names
+	}
+
+	for path, size := range map[util.FullPath]uint64{"/etc": 1, "/buckets": 0, folder: 0, folder.Child("etc"): 99} {
+		if err := store.InsertEntry(ctx, &filer.Entry{FullPath: path, Attr: filer.Attr{FileSize: size}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entry, err := store.FindEntry(ctx, "/etc"); err != nil || entry.FileSize != 1 {
+		t.Errorf("/etc after a write to %s: %+v, %v", folder.Child("etc"), entry, err)
+	}
+	if names := list(folder); !slices.Equal(names, []string{"etc"}) {
+		t.Errorf("%s holds %v", folder, names)
+	}
+	// The filer leaves the whole tree of a folder in /buckets to the store.
+	for _, dir := range []util.FullPath{folder.Child("a"), folder.Child("a").Child("b")} {
+		for _, entry := range []*filer.Entry{{FullPath: dir, Attr: filer.Attr{Mode: os.ModeDir | 0755}}, {FullPath: dir.Child("file")}} {
+			if err := store.InsertEntry(ctx, entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := store.DeleteFolderChildren(ctx, folder); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []util.FullPath{folder, folder.Child("a"), folder.Child("a").Child("b")} {
+		if names := list(dir); len(names) != 0 {
+			t.Errorf("%s holds %v after %s was emptied", dir, names, folder)
+		}
+	}
+	if names := list("/"); !slices.Equal(names, []string{"buckets", "etc"}) {
+		t.Errorf("the root holds %v after %s was emptied", names, folder)
 	}
 }
 
