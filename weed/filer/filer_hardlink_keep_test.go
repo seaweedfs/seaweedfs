@@ -93,6 +93,24 @@ func TestNameAddedBringsItsCtime(t *testing.T) {
 	require.True(t, linked.Equal(entry.Ctime), "ctime %v", entry.Ctime)
 }
 
+// A record stored without a ctime has its mtime as one, which a name moved
+// with an older mtime does not take back.
+func TestNameMovedOntoARecordWithoutCtime(t *testing.T) {
+	store := newStubFilerStore()
+	id := linkedFile(t, store, "/d/x", "/d/y")
+	wrapper := countingWrapper(store)
+	record := newerFile(id, 2)
+	record.Ctime = time.Time{}
+	value, err := record.EncodeAttributesAndChunks()
+	require.NoError(t, err)
+	store.kv[string(id)] = value
+
+	name := linkName(id, "/e/z", 2)
+	name.Attr.Mtime, name.Attr.Ctime = newerTime.Add(-time.Minute), time.Time{}
+	require.NoError(t, wrapper.InsertEntry(WithMovedLink(context.Background()), name))
+	require.True(t, newerTime.Equal(name.Ctime), "ctime %v", name.Ctime)
+}
+
 // What the record does not have comes from the entry sent: everything where the
 // record is lost, and the inode number of a file stored without one.
 func TestNameAddedToAFileWithoutARecordOrInode(t *testing.T) {

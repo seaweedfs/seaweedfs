@@ -45,9 +45,10 @@ type FilerStoreWrapper struct {
 
 	// countsLinks is set on a filer's own store (Filer.SetStore): it holds
 	// every name of a hard-linked file, so it counts them itself and lets
-	// no write leave the file's link count below that (linkNames). A wrapper
-	// around a copy of some entries, such as a mount's metadata cache, stores
-	// the count it is given.
+	// no write leave the file's link count below that (linkNames), and it
+	// gives an entry without a ctime its mtime. A wrapper around a copy of
+	// some entries, such as a mount's metadata cache, stores the count and
+	// the ctime it is given.
 	countsLinks bool
 	linkLocks   [64]sync.Mutex
 }
@@ -193,6 +194,7 @@ func (fsw *FilerStoreWrapper) insertEntry(ctx context.Context, entry *Entry, exi
 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
+	fsw.giveCtime(entry)
 	delete(entry.Extended, ExtKeepRemoteObjectKey)
 
 	if len(entry.HardLinkId) > 0 {
@@ -223,6 +225,7 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
+	fsw.giveCtime(entry)
 	delete(entry.Extended, ExtKeepRemoteObjectKey)
 
 	if len(entry.HardLinkId) > 0 {
@@ -273,6 +276,7 @@ func (fsw *FilerStoreWrapper) updateEntry(ctx context.Context, entry *Entry, exi
 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
+	fsw.giveCtime(entry)
 	delete(entry.Extended, ExtKeepRemoteObjectKey)
 
 	if len(entry.HardLinkId) > 0 {
@@ -286,6 +290,14 @@ func (fsw *FilerStoreWrapper) updateEntry(ctx context.Context, entry *Entry, exi
 	}
 	fsw.dropLink(ctx, entry.FullPath, replacedLink)
 	return nil
+}
+
+// giveCtime leaves a mount's copy of an entry as the filer sent it: the mount
+// sends it back as the one its change is made from.
+func (fsw *FilerStoreWrapper) giveCtime(entry *Entry) {
+	if fsw.countsLinks {
+		entry.Ctime = entry.CtimeOrMtime()
+	}
 }
 
 func normalizeEntryMimeForStore(entry *Entry) {

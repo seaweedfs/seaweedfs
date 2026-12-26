@@ -83,7 +83,7 @@ func EntryAttributeToPb(entry *Entry) *filer_pb.FuseAttributes {
 		Crtime:        entry.Attr.Crtime.Unix(),
 		Mtime:         entry.Attr.Mtime.Unix(),
 		MtimeNs:       int32(entry.Attr.Mtime.Nanosecond()),
-		Ctime:         ctimeSecondsForPb(entry.Attr),
+		Ctime:         entry.Attr.Ctime.Unix(),
 		CtimeNs:       int32(entry.Attr.Ctime.Nanosecond()),
 		Atime:         atimeSecondsForPb(entry.Attr),
 		AtimeNs:       atimeNanosForPb(entry.Attr),
@@ -102,13 +102,27 @@ func EntryAttributeToPb(entry *Entry) *filer_pb.FuseAttributes {
 	}
 }
 
-// ctimeSecondsForPb is 0 for an entry without a ctime, which readers replace
-// with its mtime. The zero time itself is year 1, long before the Unix epoch.
-func ctimeSecondsForPb(attr Attr) int64 {
-	if attr.Ctime.IsZero() {
-		return 0
+// noCtime is what filers stored for an entry that had no ctime, before every
+// entry was given one: the Unix time of the zero time, in year 1. It is sent as
+// it is stored: a filer that is not upgraded yet compares the entry a client
+// read with the stored one as a whole, and refuses the change for ever when the
+// two differ.
+var noCtime = time.Time{}.Unix()
+
+// CtimeOf is the ctime to show for an entry: its mtime when it has none.
+func CtimeOf(attr *filer_pb.FuseAttributes) (sec int64, nsec int32) {
+	if sec = attr.GetCtime(); sec == 0 || sec == noCtime {
+		return attr.GetMtime(), attr.GetMtimeNs()
 	}
-	return attr.Ctime.Unix()
+	return sec, attr.GetCtimeNs()
+}
+
+// CtimeOrMtime is CtimeOf for the attributes of a filer entry.
+func (attr Attr) CtimeOrMtime() time.Time {
+	if attr.Ctime.IsZero() {
+		return attr.Mtime
+	}
+	return attr.Ctime
 }
 
 func atimeSecondsForPb(attr Attr) int64 {
@@ -134,7 +148,7 @@ func EntryAttributeToExistingPb(entry *Entry, attr *filer_pb.FuseAttributes) {
 	attr.Crtime = entry.Attr.Crtime.Unix()
 	attr.Mtime = entry.Attr.Mtime.Unix()
 	attr.MtimeNs = int32(entry.Attr.Mtime.Nanosecond())
-	attr.Ctime = ctimeSecondsForPb(entry.Attr)
+	attr.Ctime = entry.Attr.Ctime.Unix()
 	attr.CtimeNs = int32(entry.Attr.Ctime.Nanosecond())
 	attr.Atime = atimeSecondsForPb(entry.Attr)
 	attr.AtimeNs = atimeNanosForPb(entry.Attr)
@@ -162,8 +176,9 @@ func PbToEntryAttribute(attr *filer_pb.FuseAttributes) Attr {
 
 	t.Crtime = time.Unix(attr.Crtime, 0)
 	t.Mtime = time.Unix(attr.Mtime, int64(attr.MtimeNs))
-	// Entries without a ctime were stored with the Unix time of the zero time.
-	if t.Ctime = time.Unix(attr.Ctime, int64(attr.CtimeNs)); attr.Ctime == 0 || t.Ctime.IsZero() {
+	if attr.Ctime != 0 {
+		t.Ctime = time.Unix(attr.Ctime, int64(attr.CtimeNs))
+	} else {
 		t.Ctime = t.Mtime
 	}
 	if attr.Atime != 0 || attr.AtimeNs != 0 {

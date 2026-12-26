@@ -60,3 +60,23 @@ func TestAppendMovesCtime(t *testing.T) {
 		t.Fatalf("ctime %v behind mtime %v after the append", after.Attr.Ctime, after.Attr.Mtime)
 	}
 }
+
+// An entry stored without a ctime shows its mtime as the ctime; an append to
+// one whose mtime is ahead of the filer's clock keeps that, rather than setting
+// the clock as a ctime behind the mtime.
+func TestAppendKeepsMissingCtimeAtMtimeAhead(t *testing.T) {
+	fs, store := newAppendConditionServer(t, false)
+	ahead := time.Now().Add(time.Hour).Truncate(time.Second)
+	entry := store.entries[appendLockTestPath]
+	entry.Attr.Mtime, entry.Attr.Ctime = ahead, time.Time{}
+	if _, err := conditionalAppend(fs, true, 5); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	after, err := store.renameTestStore.FindEntry(context.Background(), appendLockTestPath)
+	if err != nil {
+		t.Fatalf("FindEntry: %v", err)
+	}
+	if !after.Attr.Ctime.Equal(ahead) {
+		t.Fatalf("ctime after the append = %v, want the mtime %v", after.Attr.Ctime, ahead)
+	}
+}

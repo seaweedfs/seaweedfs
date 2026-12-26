@@ -186,7 +186,7 @@ func (fsw *FilerStoreWrapper) keepLinkedFile(ctx context.Context, entry *Entry) 
 		return err
 	}
 	entry.HardLinkCounter, entry.CommitTsNs = sent.HardLinkCounter, sent.CommitTsNs
-	if entry.Ctime.Before(sent.Ctime) {
+	if entry.Ctime = entry.CtimeOrMtime(); entry.Ctime.Before(sent.Ctime) {
 		entry.Ctime = sent.Ctime
 	}
 	if entry.Inode == 0 {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -306,7 +307,7 @@ func TestDeleteOfAFolderWrittenToMeanwhileIsRefused(t *testing.T) {
 			store.entries["/ckpt/tmp"] = newFileEntry("/ckpt/tmp", 120)
 			run := newDirectoryEntry("/ckpt/run", 110)
 			run.Mode = os.ModeDir | 0750
-			run.Uid, run.Gid, run.Atime = 1001, 1002, run.Mtime
+			run.Uid, run.Gid, run.Atime, run.Ctime = 1001, 1002, run.Mtime, run.Mtime.Add(time.Hour)
 			run.Extended = map[string][]byte{"xattr-user.owner": []byte("trainer")}
 			run.Chunks = []*filer_pb.FileChunk{written(storedChunk, 1)}
 			store.entries["/ckpt/run"] = run.ShallowClone()
