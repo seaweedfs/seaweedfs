@@ -65,18 +65,38 @@ func TestNoReplaceRenameToFreeNameMoves(t *testing.T) {
 	}
 }
 
-// A filer that does not advertise the check would replace the target: EINVAL
-// before anything is sent, so no rename happened.
-func TestNoReplaceRenameToFilerWithoutCheckIsRefusedBeforeSending(t *testing.T) {
-	wfs, fake, dir := newNoReplaceRename(t)
-	if got := renameWithFlags(wfs, dir, "a", "b", RenameNoReplace); got != fuse.EINVAL {
-		t.Fatalf("RENAME_NOREPLACE to a filer without the check = %v, want EINVAL", got)
-	}
-	if got := fake.renames.Load(); got != 0 {
-		t.Fatalf("renames sent = %d, want 0", got)
-	}
-	if b := fake.stored("/checkpoints/b"); b.GetAttributes().GetInode() != 22 {
-		t.Fatalf("b = %v, want it as it was", b)
+// A filer without the check would replace the target: EINVAL before anything is
+// sent, so no rename happened. It can be another one than the filer that was
+// asked, as they can share an address.
+func TestNoReplaceRenameIsSentOnlyIfEveryFilerChecks(t *testing.T) {
+	const checks, looks = filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityCreateChecksDirectory
+	for _, tc := range []struct {
+		name         string
+		capabilities []string
+		sent         bool
+	}{
+		{"an older filer", nil, false},
+		{"a newer filer beside an older one", []string{checks, looks}, false},
+		{"newer filers", []string{checks, looks, filer_pb.OfEveryFiler(checks)}, true},
+		{"filers that all have what is newer than the check", []string{checks, looks, filer_pb.OfEveryFiler(looks)}, true},
+		{"a filer that does not tell of the others", []string{checks}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fake, dir := newNoReplaceRename(t, tc.capabilities...)
+			want, renames := fuse.EINVAL, int32(0)
+			if tc.sent {
+				want, renames = fuse.Status(syscall.EEXIST), 1
+			}
+			if got := renameWithFlags(wfs, dir, "a", "b", RenameNoReplace); got != want {
+				t.Fatalf("RENAME_NOREPLACE onto b = %v, want %v", got, want)
+			}
+			if got := fake.renames.Load(); got != renames {
+				t.Fatalf("renames sent = %d, want %d", got, renames)
+			}
+			if b := fake.stored("/checkpoints/b"); b.GetAttributes().GetInode() != 22 {
+				t.Fatalf("b = %v, want it as it was", b)
+			}
+		})
 	}
 }
 
@@ -91,9 +111,46 @@ func TestNoReplaceRenameRereadsCapabilitiesItLacked(t *testing.T) {
 	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EINVAL {
 		t.Fatalf("RENAME_NOREPLACE right after the read = %v, want EINVAL from the kept list", got)
 	}
-	wfs.filerCaps.Load().readAt = time.Now().Add(-filerCapsRecheck)
+	wfs.everyFilerCaps.Load().readAt = time.Now().Add(-filerCapsRecheck)
 	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.OK {
 		t.Fatalf("RENAME_NOREPLACE after the filer was upgraded = %v, want OK", got)
+	}
+}
+
+// A filer replaced by an older one under a running mount: the list read before
+// it had the check, and is read again once it is filerCapsRecheck old.
+func TestNoReplaceRenameRereadsCapabilitiesItHad(t *testing.T) {
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.OK {
+		t.Fatalf("RENAME_NOREPLACE to a free name = %v, want OK", got)
+	}
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityCreateChecksDirectory}
+	wfs.everyFilerCaps.Load().readAt = time.Now().Add(-filerCapsRecheck)
+	if got := renameWithFlags(wfs, dir, "c", "b", RenameNoReplace); got != fuse.EINVAL {
+		t.Fatalf("RENAME_NOREPLACE after a filer was replaced by an older one = %v, want EINVAL", got)
+	}
+	if got := fake.renames.Load(); got != 1 {
+		t.Fatalf("renames sent = %d, want only the first", got)
+	}
+}
+
+// Asking for all filers again leaves alone what the mount has learned of the
+// one it asked before: a reply without the *_checked field takes that back.
+func TestNoReplaceRenameKeepsOtherCapabilities(t *testing.T) {
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityAppendConditions)
+	hasAppend := func() bool {
+		has, err := wfs.filerHasCapability(context.Background(), filer_pb.CapabilityAppendConditions)
+		return has && err == nil
+	}
+	if !hasAppend() {
+		t.Fatal("the filer's capability was not read")
+	}
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.OK {
+		t.Fatalf("RENAME_NOREPLACE to a free name = %v, want OK", got)
+	}
+	if !hasAppend() {
+		t.Fatal("the other capability is gone")
 	}
 }
 
