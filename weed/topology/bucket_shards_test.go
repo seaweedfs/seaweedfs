@@ -65,7 +65,10 @@ func TestBucketShardChanges(t *testing.T) {
 	if _, found := shards.Get("group", "b"); found {
 		t.Fatal("found in another filer group")
 	}
-	mustChange(BucketShard{Bucket: "b", Version: forced.Version}, false)
+	removal := BucketShard{Bucket: "b", Version: forced.Version, Copies: []string{"f2"}}
+	if left := mustChange(removal, false); !left.Same(removal) || forced.Same(removal) {
+		t.Fatalf("after a removal: %+v", left)
+	}
 	if _, found := shards.Get("", "b"); found {
 		t.Fatal("removed shard found")
 	}
