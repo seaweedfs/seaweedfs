@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"regexp"
 	"slices"
@@ -166,6 +167,17 @@ type EvaluationContext struct {
 func (c *EvaluationContext) contextValue(key string) (interface{}, bool) {
 	value, exists := c.RequestContext[policy_engine.CanonicalConditionKey(key)]
 	return value, exists
+}
+
+// withoutObjectTags returns the context of the same request for an object that
+// has no tags.
+func (c *EvaluationContext) withoutObjectTags() *EvaluationContext {
+	untagged := *c
+	untagged.RequestContext = maps.Clone(c.RequestContext)
+	maps.DeleteFunc(untagged.RequestContext, func(key string, _ interface{}) bool {
+		return strings.HasPrefix(key, policy_engine.ExistingObjectTagPrefix) && key != policy_engine.ExistingObjectTagPrefix
+	})
+	return &untagged
 }
 
 // EvaluationResult contains the result of policy evaluation
@@ -601,7 +613,14 @@ func (e *PolicyEngine) EvaluatePolicyDocument(ctx context.Context, evalCtx *Eval
 
 // statementMatches checks if a statement matches the evaluation context
 func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *EvaluationContext) bool {
-	return e.statementApplies(statement, evalCtx) && e.matchesConditions(statement.Condition, evalCtx)
+	if !e.statementApplies(statement, evalCtx) || !e.matchesConditions(statement.Condition, evalCtx) {
+		return false
+	}
+	// The tags of an object do not grant s3:PutObject and others that
+	// IsExistingObjectTagAction leaves out: an Allow has to hold for an object
+	// without tags too. They can keep the caller from any action.
+	return statement.Effect != "Allow" || !policy_engine.HasExistingObjectTagKey(statement.Condition) ||
+		policy_engine.IsExistingObjectTagAction(evalCtx.Action) || e.matchesConditions(statement.Condition, evalCtx.withoutObjectTags())
 }
 
 // noteObjectTagUse tells the caller when a statement that applies to the

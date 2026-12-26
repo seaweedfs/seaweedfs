@@ -173,3 +173,90 @@ func TestIAMIntegrationPolicyDecidesExistingObjectTagOnObjectTags(t *testing.T) 
 		})
 	}
 }
+
+// By an Allow in the caller's own policy or in the bucket's, a tag lets the
+// caller read or delete an object, not replace it. It can keep the caller from
+// any of these.
+func TestAllowOnObjectTagsDoesNotGrantPutObject(t *testing.T) {
+	const (
+		public  = `"Condition":{"StringEquals":{"s3:ExistingObjectTag/status":"public"}}`
+		private = `"Condition":{"StringEquals":{"s3:ExistingObjectTag/status":"private"}}`
+		objects = `"Resource":"arn:aws:s3:::` + identityTagBucket + `/*"`
+	)
+	denied, allowed := s3err.ErrAccessDenied, s3err.ErrNone
+	for name, tc := range map[string]struct {
+		own, bucket string
+		want        map[string][2]s3err.ErrorCode // public.txt, private.txt
+	}{
+		"own Allow": {
+			own:  `{"Effect":"Allow","Action":"s3:*",` + objects + `,` + public + `}`,
+			want: map[string][2]s3err.ErrorCode{http.MethodGet: {allowed, denied}, http.MethodPut: {denied, denied}, http.MethodDelete: {allowed, denied}},
+		},
+		"Allow of the bucket": {
+			own:    `{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::other/*"}`,
+			bucket: `{"Effect":"Allow","Principal":"*","Action":"s3:*",` + objects + `,` + public + `}`,
+			want:   map[string][2]s3err.ErrorCode{http.MethodGet: {allowed, denied}, http.MethodPut: {denied, denied}, http.MethodDelete: {allowed, denied}},
+		},
+		"negated Allow of the bucket": {
+			own:    `{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::other/*"}`,
+			bucket: `{"Effect":"Allow","Principal":"*","Action":"s3:*",` + objects + `,` + strings.ReplaceAll(private, "StringEquals", "StringNotEquals") + `}`,
+			want:   map[string][2]s3err.ErrorCode{http.MethodGet: {allowed, denied}, http.MethodPut: {allowed, denied}, http.MethodDelete: {allowed, denied}},
+		},
+		"own Allow with a Deny on the tags": {
+			own: `{"Effect":"Allow","Action":["s3:PutObject","s3:DeleteObject"],` + objects + `,` + public + `},
+				{"Effect":"Deny","Action":"s3:*",` + objects + `,` + private + `}`,
+			want: map[string][2]s3err.ErrorCode{http.MethodPut: {denied, denied}, http.MethodDelete: {allowed, denied}},
+		},
+		"own Allow with a tag as a variable": {
+			own: `{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::` + identityTagBucket + `/${s3:ExistingObjectTag/status}.txt",
+					"Condition":{"StringEqualsIfExists":{"s3:ExistingObjectTag/status":"public"}}},
+				{"Effect":"Deny","Action":"s3:*",` + objects + `,` + private + `}`,
+			want: map[string][2]s3err.ErrorCode{http.MethodPut: {denied, denied}},
+		},
+		"Deny on the tags": {
+			own: `{"Effect":"Allow","Action":"s3:*",` + objects + `},
+				{"Effect":"Deny","Action":"s3:*",` + objects + `,` + private + `}`,
+			want: map[string][2]s3err.ErrorCode{http.MethodGet: {allowed, denied}, http.MethodPut: {allowed, denied}, http.MethodDelete: {allowed, denied}},
+		},
+		"own Allow if the tag exists": {
+			own:  `{"Effect":"Allow","Action":"s3:*",` + objects + `,` + strings.ReplaceAll(public, "StringEquals", "StringEqualsIfExists") + `}`,
+			want: map[string][2]s3err.ErrorCode{http.MethodGet: {allowed, denied}, http.MethodPut: {allowed, denied}, http.MethodDelete: {allowed, denied}},
+		},
+		"own negated Allow": {
+			own:  `{"Effect":"Allow","Action":"s3:*",` + objects + `,` + strings.ReplaceAll(private, "StringEquals", "StringNotEquals") + `}`,
+			want: map[string][2]s3err.ErrorCode{http.MethodGet: {allowed, denied}, http.MethodPut: {allowed, denied}, http.MethodDelete: {allowed, denied}},
+		},
+	} {
+		for _, integrated := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s integrated=%v", name, integrated), func(t *testing.T) {
+				iam := newIdentityTagIAM(t, tc.own)
+				bucketPolicy := `{"Version":"2012-10-17","Statement":[` + tc.bucket + `]}`
+				if tc.bucket != "" {
+					iam.policyEngine = NewBucketPolicyEngine()
+					require.NoError(t, iam.policyEngine.engine.SetBucketPolicy(identityTagBucket, bucketPolicy))
+				}
+				if integrated {
+					mgr := newTestIAMManager(t)
+					var doc policy.PolicyDocument
+					require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[`+tc.own+`]}`), &doc))
+					require.NoError(t, mgr.CreatePolicy(context.Background(), "", "reader-policy", &doc))
+					if tc.bucket != "" {
+						require.NoError(t, mgr.UpdateBucketPolicy(context.Background(), identityTagBucket, []byte(bucketPolicy)))
+					}
+					iam.SetIAMIntegration(NewS3IAMIntegration(mgr, ""))
+					iam.lookupByIdentityName("reader").PrincipalArn = "arn:aws:iam::111122223333:user/reader"
+				}
+				for method, want := range tc.want {
+					action := Action(s3_constants.ACTION_WRITE)
+					if method == http.MethodGet {
+						action = s3_constants.ACTION_READ
+					}
+					for i, key := range []string{"public.txt", "private.txt"} {
+						_, got := iam.authRequest(identityTagRequest(t, method, key), action)
+						assert.Equal(t, want[i], got, "%s %s", method, key)
+					}
+				}
+			})
+		}
+	}
+}

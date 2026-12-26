@@ -128,8 +128,8 @@ func (engine *PolicyEngine) HasExistingObjectTagCondition(bucketName string, eff
 	return false
 }
 
-// IsExistingObjectTagAction reports whether AWS evaluates s3:ExistingObjectTag
-// for this S3 action.
+// IsExistingObjectTagAction reports whether an Allow can grant this S3 action
+// by a condition on s3:ExistingObjectTag.
 func IsExistingObjectTagAction(action string) bool {
 	return existingObjectTagActions[action]
 }
@@ -317,6 +317,13 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		if !match {
 			return false
 		}
+	}
+
+	// The tags of an object do not grant s3:PutObject and others that
+	// IsExistingObjectTagAction leaves out: an Allow has to hold for an object
+	// without tags too. They can keep the caller from any action.
+	if stmt.Statement.Effect == PolicyEffectAllow && !IsExistingObjectTagAction(args.Action) && args.hasObjectTags() {
+		return engine.evaluateStatement(stmt, args.withoutObjectTags())
 	}
 
 	return true

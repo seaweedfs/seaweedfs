@@ -203,6 +203,8 @@ Tag-based conditions (`s3:ExistingObjectTag/<key>`) are evaluated for the follow
 - `s3:GetObjectRetention` / `s3:PutObjectRetention`
 - `s3:GetObjectLegalHold` / `s3:PutObjectLegalHold`
 
+`s3:PutObject` is not one of them. A tag does not let a caller replace the object that has it: an Allow covers `s3:PutObject` only if it would also hold for an object without tags. A tag can keep a caller from replacing it, by a Deny or by an Allow that excludes the tag, for example with `StringNotEquals`.
+
 Note: For these conditions to be evaluated, the object must exist and the policy engine re-checks access after fetching the object metadata.
 
 ## Policy Evaluation

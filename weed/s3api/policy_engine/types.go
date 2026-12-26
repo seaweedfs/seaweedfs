@@ -3,6 +3,7 @@ package policy_engine
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
@@ -59,8 +60,9 @@ var (
 		return lowered
 	}()
 
-	// existingObjectTagActions are the actions AWS gives s3:ExistingObjectTag
-	// for. Others, such as s3:PutObject and s3:DeleteObject, go without it.
+	// existingObjectTagActions are the actions that an Allow can grant by the
+	// tags of the object: those AWS gives s3:ExistingObjectTag for, and besides
+	// them deletes and the object lock settings. s3:PutObject is not one.
 	existingObjectTagActions = map[string]bool{
 		s3const.S3_ACTION_GET_OBJECT:                    true,
 		s3const.S3_ACTION_GET_OBJECT_VERSION:            true,
@@ -77,6 +79,12 @@ var (
 		s3const.S3_ACTION_DELETE_OBJECT_TAGGING:         true,
 		s3const.S3_ACTION_DELETE_OBJECT_VERSION_TAGGING: true,
 		s3const.S3_ACTION_GET_INCOMPLETE_UPLOAD:         true,
+		s3const.S3_ACTION_DELETE_OBJECT:                 true,
+		s3const.S3_ACTION_DELETE_OBJECT_VERSION:         true,
+		s3const.S3_ACTION_GET_OBJECT_RETENTION:          true,
+		s3const.S3_ACTION_PUT_OBJECT_RETENTION:          true,
+		s3const.S3_ACTION_GET_OBJECT_LEGAL_HOLD:         true,
+		s3const.S3_ACTION_PUT_OBJECT_LEGAL_HOLD:         true,
 	}
 )
 
@@ -345,6 +353,28 @@ type PolicyEvaluationArgs struct {
 	// ObjectTagUse, if set, is called for a statement that applies to the
 	// request and has a condition on s3:ExistingObjectTag.
 	ObjectTagUse func()
+}
+
+// hasObjectTags reports whether the object was read and has tags.
+func (args *PolicyEvaluationArgs) hasObjectTags() bool {
+	for key := range args.ObjectEntry {
+		if strings.HasPrefix(key, s3const.AmzObjectTaggingPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutObjectTags returns the arguments of the same request for an object
+// that has no tags, in conditions and in policy variables.
+func (args *PolicyEvaluationArgs) withoutObjectTags() *PolicyEvaluationArgs {
+	untagged := *args
+	untagged.ObjectEntry = map[string][]byte{}
+	untagged.Conditions = maps.Clone(args.Conditions)
+	maps.DeleteFunc(untagged.Conditions, func(key string, _ []string) bool {
+		return strings.HasPrefix(key, ExistingObjectTagPrefix)
+	})
+	return &untagged
 }
 
 // PolicyCache for caching compiled policies
