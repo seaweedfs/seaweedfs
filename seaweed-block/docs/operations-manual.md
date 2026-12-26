@@ -330,7 +330,9 @@ retains the earlier isolation guidance.
 
 1. **Get the repository at the release tag, then the binaries.** The repository holds the units in `deploy/`. The
    binaries are `blockmaster`, `blockvolume` and `sw-block`, all three from the same release. `TAG` is the release,
-   for example `v1.1.4`. Download the release tarball and check it:
+   for example `v1.1.4`. For 1.2, set `TAG` to a 1.2 release (its version starts with `v1.2` on the
+   [Releases page](https://github.com/seaweedfs/seaweedfs/releases)); the store must then run SeaweedFS 4.57 or later on
+   every node. Download the release tarball and check it:
 
    ```sh
    TAG=v1.1.4

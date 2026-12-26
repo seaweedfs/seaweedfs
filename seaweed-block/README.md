@@ -169,24 +169,41 @@ keep.
 `N` is a name you choose, `DIR` a directory for the volume's local data (it need not exist), `NQN` an NVMe
 subsystem name you choose, `ID` and `G` what the answers print.
 
+**The programs.** `blockvolume` and `sw-block` come from the linux-amd64 tarball of a 1.2 release, one whose version
+starts with `v1.2` on the [Releases page](https://github.com/seaweedfs/seaweedfs/releases), or from your own build
+([appendix A](docs/operations-manual.md#appendix-a-build-from-source) of the operations manual). `weed` comes from a
+released SeaweedFS 4.57 or later, and `nvme` from your distribution's `nvme-cli` package. All four must be on your
+`PATH`, also as root.
+
 **Before you start.** `blockvolume`, `nvme connect`, making the file system and the mount ran as root. The
 store's three processes and the volume's process stay in the foreground: give each its own terminal, or put them
 in the background. The store's directories `m`, `v` and `f` are relative to the directory you start it in.
 
-**1. The store.** Three SeaweedFS processes. Make the volume server's directory first: it ends at once without
-it (the master and the filer make theirs).
+**1. The store.** Three SeaweedFS processes. Each stays in the foreground, so each block below goes into its own
+terminal, all three started in the same directory. First the master:
+
+```bash
+weed master -ip=127.0.0.1 -port=9333 -mdir=m -volumeSizeLimitMB=256 -defaultReplication=000
+```
+
+In a second terminal the volume server. Its directory comes first: it ends at once without it (the master and the
+filer make theirs).
 
 ```bash
 mkdir v
-weed master -ip=127.0.0.1 -port=9333 -mdir=m -volumeSizeLimitMB=256 -defaultReplication=000
 weed volume -ip=127.0.0.1 -port=8080 -dir=v -master=127.0.0.1:9333 -max=32
+```
+
+In a third terminal the filer:
+
+```bash
 weed filer -ip=127.0.0.1 -port=8888 -master=127.0.0.1:9333 -defaultStoreDir=f
 ```
 
 The block commands take the filer's gRPC address in `--chunk-filer`. Its default is the filer's HTTP port plus
-10000 (8888 gives 18888) unless `weed filer -port.grpc` sets another: here `127.0.0.1:18888`. Wait until
-the filer answers there before the next line. In bash, this ends when it does (1 s to 10.5 s after the
-start in three runs):
+10000 (8888 gives 18888) unless `weed filer -port.grpc` sets another: here `127.0.0.1:18888`. In a fourth
+terminal, wait until the filer answers there before the next line. In bash, this ends when it does (1 s to 10.5 s
+after the start in three runs):
 
 ```bash
 until (exec 3<>/dev/tcp/127.0.0.1/18888) 2>/dev/null; do sleep 1; done
@@ -268,15 +285,15 @@ part opens the device first and holds it open while it checks the NQN and the de
 meanwhile. Do not reconnect the NQN or attach other disks while the trial runs.
 
 ```bash
-[ -n "$DEV" ] && [ -d "$MNT" ] && N=${DEV#/dev/} && [ -b "$DEV" ] &&
-  read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN" ] &&            # still the volume's namespace
-  read -r SECTORS < "/sys/block/$N/size" && [ "$SECTORS" = 4194304 ] &&           # 2 GiB in 512-byte sectors
-  read -r MODEL < "/sys/block/$N/device/model" && [ "$MODEL" = 'SeaweedFS V3 BlockVol' ] &&
-  HOLDERS=/sys/block/$N/holders && [ -d "$HOLDERS" ] && [ -x "$HOLDERS" ] &&      # a searchable holders dir
+[ -n "$DEV" ] && [ -d "$MNT" ] && DEVNAME=${DEV#/dev/} && [ -b "$DEV" ] &&
+  read -r n < "/sys/block/$DEVNAME/device/subsysnqn" && [ "$n" = "$NQN" ] &&            # still the volume's namespace
+  read -r SECTORS < "/sys/block/$DEVNAME/size" && [ "$SECTORS" = 4194304 ] &&           # 2 GiB in 512-byte sectors
+  read -r MODEL < "/sys/block/$DEVNAME/device/model" && [ "$MODEL" = 'SeaweedFS V3 BlockVol' ] &&
+  HOLDERS=/sys/block/$DEVNAME/holders && [ -d "$HOLDERS" ] && [ -x "$HOLDERS" ] &&      # a searchable holders dir
   HOLDERS=$(ls -A "$HOLDERS") && [ -z "$HOLDERS" ] &&
-  E=$(ls -A "/sys/block/$N") &&                                                    # no partitions:
-  printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
-  read -r MAJMIN < "/sys/block/$N/dev" && MI=$(cat /proc/self/mountinfo) &&        # mounts by device number
+  E=$(ls -A "/sys/block/$DEVNAME") &&                                                    # no partitions:
+  printf '%s\n' "$E" | awk -v n="$DEVNAME" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
+  read -r MAJMIN < "/sys/block/$DEVNAME/dev" && MI=$(cat /proc/self/mountinfo) &&        # mounts by device number
   printf '%s\n' "$MI" | awk -v m="$MAJMIN" '$3 == m {f=1} END {exit (f ? 1 : 0)}' &&
   FSUUID=$(cat /proc/sys/kernel/random/uuid) && [ -n "$FSUUID" ] &&               # chosen before the format
   sh -c 'exec 3< "$1" && B=$(lsblk -dnr -o MAJ:MIN "$1") && [ "$B" = "$3" ] &&
