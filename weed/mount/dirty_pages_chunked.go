@@ -29,7 +29,7 @@ type ChunkedDirtyPages struct {
 	collection     string
 	replication    string
 	uploadPipeline *page_writer.UploadPipeline
-	hasWrites      bool
+	hasWrites      atomic.Bool
 
 	saveDataAsChunk func(util.FullPath) filer.SaveDataAsChunkFunctionType
 	destroyed       atomic.Bool
@@ -67,22 +67,22 @@ func (pages *ChunkedDirtyPages) AddPage(offset int64, data []byte, isSequential 
 	if err := pages.LastError(); err != nil {
 		return 0, err
 	}
-	pages.hasWrites = true
+	pages.hasWrites.Store(true)
 
 	glog.V(4).Infof("%v memory AddPage [%d, %d)", pages.fh.fh, offset, offset+int64(len(data)))
 	return pages.uploadPipeline.SaveDataAt(data, offset, isSequential, tsNs)
 }
 
 func (pages *ChunkedDirtyPages) HasWrites() bool {
-	return pages.hasWrites
+	return pages.hasWrites.Load()
 }
 
 func (pages *ChunkedDirtyPages) HasPendingUploads() bool {
-	return pages.hasWrites && pages.uploadPipeline.HasPendingUploads()
+	return pages.hasWrites.Load() && pages.uploadPipeline.HasPendingUploads()
 }
 
 func (pages *ChunkedDirtyPages) FlushData() error {
-	if !pages.hasWrites {
+	if !pages.hasWrites.Load() {
 		return nil
 	}
 	pages.uploadPipeline.FlushAll()
@@ -93,7 +93,7 @@ func (pages *ChunkedDirtyPages) FlushData() error {
 }
 
 func (pages *ChunkedDirtyPages) SealData() {
-	if pages.hasWrites {
+	if pages.hasWrites.Load() {
 		pages.uploadPipeline.SealAll()
 	}
 }
@@ -155,7 +155,7 @@ func (pages *ChunkedDirtyPages) HasLostUploads() bool {
 // EachUnstored asks the pipeline first: a failed upload records its range before
 // its chunk leaves there.
 func (pages *ChunkedDirtyPages) EachUnstored(fn func(start, stop int64)) {
-	if !pages.hasWrites {
+	if !pages.hasWrites.Load() {
 		return
 	}
 	pages.uploadPipeline.EachUnstored(fn)
@@ -180,7 +180,7 @@ func (pages *ChunkedDirtyPages) lostDataError(start, stop int64) error {
 }
 
 func (pages *ChunkedDirtyPages) ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64, err error) {
-	if !pages.hasWrites {
+	if !pages.hasWrites.Load() {
 		return
 	}
 	if maxStop, err = pages.uploadPipeline.MaybeReadDataAt(data, startOffset, tsNs); err != nil {

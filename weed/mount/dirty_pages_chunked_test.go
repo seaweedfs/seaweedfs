@@ -30,7 +30,7 @@ func TestChunkedDirtyPagesFailWritesAfterUploadError(t *testing.T) {
 	fh := &FileHandle{wfs: &WFS{option: &Option{}}}
 	pages := newMemoryChunkPages(fh, 1024)
 	defer pages.Destroy()
-	pages.hasWrites = true
+	pages.hasWrites.Store(true)
 
 	uploadErr := errors.New("assign volume failure: no writable volumes")
 	pages.setLastError(uploadErr)
@@ -176,7 +176,7 @@ func TestChunkedDirtyPagesUploadErrorWithoutRetry(t *testing.T) {
 			// A failed upload dropped the bytes, so a read of them fails.
 			// Discarded pages were replaced by a truncate or newer content:
 			// nothing is lost, and no read may fail over them.
-			pages.hasWrites = true
+			pages.hasWrites.Store(true)
 			_, readErr := pages.ReadDirtyDataAt(make([]byte, 5), 0, 0)
 			if lost := tt.discard == nil; errors.Is(readErr, page_writer.ErrDirtyDataUnreadable) != lost {
 				t.Fatalf("read of the range after the upload = %v, lost = %v", readErr, lost)
@@ -193,7 +193,7 @@ var errNoWritableVolumes = errors.New("upload data: assign volume failure: no wr
 // the handle is shared by every open of the file.
 func TestChunkedDirtyPagesReadFailsOverAFailedUpload(t *testing.T) {
 	pages := newUploadTestPages(t, false, &flakySave{failures: []error{errNoWritableVolumes}})
-	pages.hasWrites = true
+	pages.hasWrites.Store(true)
 
 	pages.saveChunkedFileIntervalToStorage(util.NewBytesReader(make([]byte, 100)), 300, 100, 1, func() {})
 
@@ -225,7 +225,7 @@ func TestChunkedDirtyPagesReadFailsOverAFailedUpload(t *testing.T) {
 // pages, and an upload that fails after that records nothing.
 func TestChunkedDirtyPagesLostRangesAreMergedAndBounded(t *testing.T) {
 	pages := newUploadTestPages(t, false, &flakySave{})
-	pages.hasWrites = true
+	pages.hasWrites.Store(true)
 	pages.setLastError(errNoWritableVolumes)
 
 	for _, r := range []lostRange{{100, 200}, {300, 400}, {200, 300}, {50, 150}, {600, 700}, {0, 10}} {

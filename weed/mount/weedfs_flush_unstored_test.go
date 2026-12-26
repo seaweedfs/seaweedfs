@@ -301,8 +301,9 @@ func TestFlushKeepsInlineContentThatIsBeingUploaded(t *testing.T) {
 			t.Fatal("the periodic flush waits for an upload")
 		}
 		require.Equal(t, content, r.stored())
+		r.write(2048, 'b', 512) // while the seal waits for a slot
 		retried()
-		r.uploaded(2)
+		require.NoError(t, r.fh.dirtyPages.FlushData())
 		require.Equal(t, want, r.flushPeriodically())
 	})
 	t.Run("of a close", func(t *testing.T) {
