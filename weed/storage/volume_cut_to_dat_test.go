@@ -266,6 +266,7 @@ func TestCutIndexToDatLeavesAlone(t *testing.T) {
 		"marked read-only before":                 {mark(`{"version":3,"readOnly":true}`), nil, false},
 		"marked read-only but for deletes before": {mark(`{"version":3,"readOnly":true,"readOnlyCanDelete":true}`), nil, false},
 		"unavailable":                             {tornRecord, func(c *catchUpTest) { c.ours.ioUnavailable = true }, false},
+		"quarantined after I/O errors":            {tornRecord, func(c *catchUpTest) { c.ours.markIoQuarantined() }, false},
 		"being replaced by a copy":                {tornRecord, func(c *catchUpTest) { c.ours.StopWrites() }, false},
 		"remote":                                  {tornRecord, func(c *catchUpTest) { c.ours.hasRemoteFile.Store(true) }, false},
 		"compacted":                               {tornRecord, func(c *catchUpTest) { c.ours.tmpNm = &NeedleMap{} }, false},

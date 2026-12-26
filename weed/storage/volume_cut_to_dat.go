@@ -120,7 +120,7 @@ func (v *Volume) CutIndexToDat() (cut int64, err error) {
 	v.noWriteLock.RLock()
 	alone := !v.readOnlyByCheck || v.ioUnavailable || v.writesStopped
 	v.noWriteLock.RUnlock()
-	if alone || v.HasRemoteFile() {
+	if _, _, quarantined := v.getIoErrorState(); alone || quarantined || v.HasRemoteFile() {
 		return 0, nil
 	}
 	if v.tmpNm != nil { // compacted but not committed: a load would take that for the index
