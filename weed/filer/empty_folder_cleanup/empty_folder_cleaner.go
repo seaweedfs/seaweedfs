@@ -58,8 +58,9 @@ type FilerOperations interface {
 	IsDirectoryKeyObject(ctx context.Context, p util.FullPath) (bool, error)
 	DirectoryAttributes(ctx context.Context, p util.FullPath) (DirectoryAttributes, error)
 	EnsureDirectoryEntry(ctx context.Context, p util.FullPath, attrs DirectoryAttributes) error
-	// BucketOwner is the filer that owns the bucket of p, or empty.
-	BucketOwner(p util.FullPath) pb.ServerAddress
+	// BucketOwner is the filer that owns the bucket of p, or empty, and whether
+	// this filer has its lease.
+	BucketOwner(p util.FullPath) (owner pb.ServerAddress, leased bool)
 }
 
 // folderState tracks the state of a folder for empty folder cleanup
@@ -161,8 +162,8 @@ func (efc *EmptyFolderCleaner) IsEnabled() bool {
 // ownsFolder checks if this filer owns the folder via consistent hashing
 func (efc *EmptyFolderCleaner) ownsFolder(folder string) bool {
 	if efc.filer != nil {
-		if owner := efc.filer.BucketOwner(util.FullPath(folder)); owner != "" {
-			return owner.Equals(efc.host)
+		if owner, leased := efc.filer.BucketOwner(util.FullPath(folder)); owner != "" {
+			return leased && owner.Equals(efc.host)
 		}
 	}
 	primary := efc.lockRing.GetPrimary(folder)

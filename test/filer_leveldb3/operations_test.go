@@ -307,6 +307,7 @@ func testFilerKilledUnderWrites(t *testing.T, c *cluster) {
 					if c.link(file("a"), file("b")) != nil || c.rename(file("b"), file("c")) != nil {
 						return
 					}
+					names[base+"c"] = data
 					if i%2 == 0 {
 						delete(names, base+"a")
 						if c.remove(file("a")) != nil {
@@ -314,7 +315,6 @@ func testFilerKilledUnderWrites(t *testing.T, c *cluster) {
 						}
 						removed[w] = append(removed[w], base+"a")
 					}
-					names[base+"c"] = data
 				}
 			})
 		}

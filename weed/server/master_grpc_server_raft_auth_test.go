@@ -85,6 +85,7 @@ func TestRaftMembershipRPCs_NoWhitelistFailsOpen(t *testing.T) {
 func TestMasterAdminRPCs_RejectUnwhitelisted(t *testing.T) {
 	ms := newAdminLockMaster()
 	ms.guard = security.NewGuard([]string{"127.0.0.1"}, "", 0, "", 0, "", "")
+	ms.Topo.BucketShards.Apply(&topology.MaxVolumeIdCommand{BucketShard: &topology.BucketShard{Bucket: "b", Owner: "f"}})
 	ctx := ctxFromHost("10.13.37.66")
 
 	calls := map[string]func() error{

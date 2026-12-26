@@ -463,7 +463,10 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	if d, err := time.ParseDuration(v.GetString("filer.options.s3.empty_folder_cleanup_delay")); err == nil {
 		fs.filer.EmptyFolderCleanupDelay = d
 	}
-	fs.filer.FindBucketOwner = fs.bucketOwner
+	fs.filer.FindBucketOwner = func(path util.FullPath) (pb.ServerAddress, bool) {
+		shard, leased, _ := fs.bucketShards.get(fs.filer.DetectBucket(path))
+		return pb.ServerAddress(shard.GetOwner()), leased
+	}
 	fs.startBucketLease(fs.masterCtx)
 	fs.filer.AggregateFromPeers(option.Host, existingNodes, startFromTime)
 

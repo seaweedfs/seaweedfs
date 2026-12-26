@@ -120,6 +120,9 @@ func (fs *FilerServer) streamAtBucketOwner(req proto.Message, stream grpc.Server
 	return fs.atBucketOwner(stream.Context(), fs.requestPath(req), here, func(ctx context.Context, owner pb.ServerAddress) error {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
+		if mode := metadata.ValueFromIncomingContext(stream.Context(), filer_pb.TraverseModeHeaderKey); len(mode) > 0 {
+			ctx = metadata.AppendToOutgoingContext(ctx, filer_pb.TraverseModeHeaderKey, mode[0])
+		}
 		return pb.WithGrpcClient(ctx, true, 0, func(conn *grpc.ClientConn) error {
 			forwarded, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, fullMethod)
 			if err != nil {
@@ -131,15 +134,24 @@ func (fs *FilerServer) streamAtBucketOwner(req proto.Message, stream grpc.Server
 			if err := forwarded.CloseSend(); err != nil {
 				return err
 			}
-			if header, err := forwarded.Header(); err == nil && len(header.Get(pb.BucketOwnerKey)) > 0 {
-				stream.SetHeader(metadata.MD{pb.BucketOwnerKey: header.Get(pb.BucketOwnerKey)})
-			}
-			for {
+			for first := true; ; first = false {
 				resp, err := newResponse(fullMethod)
 				if err != nil {
 					return err
 				}
-				if err := forwarded.RecvMsg(resp); err == io.EOF {
+				err = forwarded.RecvMsg(resp)
+				if filer_pb.IsNotWriteOwner(err) {
+					return err
+				}
+				if first {
+					if header, headerErr := forwarded.Header(); headerErr == nil {
+						stream.SetHeader(header)
+					}
+				}
+				if err != nil {
+					stream.SetTrailer(forwarded.Trailer())
+				}
+				if err == io.EOF {
 					return nil
 				} else if err != nil {
 					return err
@@ -171,7 +183,7 @@ func (s *readStream) RecvMsg(m any) error {
 // and reports whether it did.
 func (fs *FilerServer) proxyToBucketOwner(w http.ResponseWriter, r *http.Request) bool {
 	target := util.FullPath(r.URL.Path)
-	if fs.bucketOwner(target) == "" && r.Header.Get(bucketShardVersionKey) == "" {
+	if fs.bucketOwner(target) == "" && r.Header.Get(bucketShardVersionKey) == "" && !fs.bucketShards.isRefused() {
 		return false
 	}
 	ctx := r.Context()

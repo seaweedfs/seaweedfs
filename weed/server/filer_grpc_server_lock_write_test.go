@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -474,5 +475,24 @@ func TestCreateEntryUnderLockDuringHandoff(t *testing.T) {
 	}
 	if _, found := store.entries[string(p)]; found {
 		t.Fatal("the create reached the local store")
+	}
+}
+
+func TestCreateEntryUnderLockInAnOwnedBucket(t *testing.T) {
+	c := newTwoFilers(t, func(*FilerServer) {})
+	both := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, both)
+	setRing(c.fsB, 0, both)
+	c.noteStores(t, true)
+	next := lock_manager.NewLockRing(0)
+	next.SetSnapshot(both, 1)
+	name := lockNameServedBy(t, next, c.addrB)
+	token := c.lock(t, c.fsB, name, "", 60)
+	c.fsA.filer.DirBucketsPath = "/buckets"
+	c.fsA.bucketShards.leaseEnd = time.Now().Add(time.Minute)
+	c.fsA.bucketShards.shards = map[string]*master_pb.BucketShard{"b": {Bucket: "b", Version: 1, Owner: string(c.addrA)}}
+	resp, err := c.fsA.CreateEntry(context.Background(), lockedCreate("/buckets/b/f", name, token))
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_STORE_NOT_SHARED {
+		t.Fatalf("lock of another filer: resp=%v err=%v", resp, err)
 	}
 }
