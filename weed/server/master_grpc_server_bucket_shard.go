@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/topology"
@@ -148,6 +149,9 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	} else if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	if unknown := ms.unknownFilers(current, next); len(unknown) > 0 {
+		return nil, status.Errorf(codes.FailedPrecondition, "no filers of group %q: %v", next.FilerGroup, unknown)
+	}
 	owner := topology.FilerKey(current.Owner)
 	isOwner, keepsOwner := topology.FilerKey(req.Filer) == owner, topology.FilerKey(next.Owner) == owner
 	if found && next.Owner == "" && !isOwner && !req.Force {
@@ -185,6 +189,29 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	// the change of an earlier leader may have come first
 	stored, _ := ms.Topo.BucketShards.Get(next.FilerGroup, next.Bucket)
 	return &master_pb.UpdateBucketShardResponse{Shard: toBucketShardPb(stored), Conflict: !stored.Same(next)}, nil
+}
+
+// unknownFilers returns the filers next adds to a bucket that are not connected:
+// filers send the requests of their callers to the owner.
+func (ms *MasterServer) unknownFilers(current, next topology.BucketShard) (unknown []string) {
+	if next.Owner == "" {
+		return nil
+	}
+	known := append([]string{current.Owner}, current.Copies...)
+	for _, node := range ms.Cluster.ListClusterNode(cluster.FilerGroupName(next.FilerGroup), cluster.FilerType) {
+		known = append(known, string(node.Address))
+	}
+	for _, filer := range append([]string{next.Owner}, next.Copies...) {
+		if !slices.ContainsFunc(known, func(k string) bool { return sameFiler(pb.ServerAddress(k), pb.ServerAddress(filer)) }) {
+			unknown = append(unknown, filer)
+		}
+	}
+	return unknown
+}
+
+// sameFiler also compares the gRPC ports, which are where the requests go.
+func sameFiler(a, b pb.ServerAddress) bool {
+	return a.Equals(b) && a.ToGrpcAddress() == b.ToGrpcAddress()
 }
 
 func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {
