@@ -202,6 +202,12 @@ func TestAllowOnObjectTagsDoesNotGrantWrites(t *testing.T) {
 				{"Effect":"Deny","Action":"s3:*",` + objects + `,` + private + `}`,
 			want: map[string][2]s3err.ErrorCode{http.MethodPut: {denied, denied}, http.MethodDelete: {denied, denied}},
 		},
+		"own Allow with a tag as a variable": {
+			own: `{"Effect":"Allow","Action":["s3:PutObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::` + identityTagBucket + `/${s3:ExistingObjectTag/status}.txt",
+					"Condition":{"StringEqualsIfExists":{"s3:ExistingObjectTag/status":"public"}}},
+				{"Effect":"Deny","Action":"s3:*",` + objects + `,` + private + `}`,
+			want: map[string][2]s3err.ErrorCode{http.MethodPut: {denied, denied}, http.MethodDelete: {denied, denied}},
+		},
 		"Deny on the tags": {
 			own: `{"Effect":"Allow","Action":"s3:*",` + objects + `},
 				{"Effect":"Deny","Action":"s3:*",` + objects + `,` + private + `}`,

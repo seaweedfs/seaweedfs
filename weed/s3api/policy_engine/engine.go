@@ -317,15 +317,13 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		if !match {
 			return false
 		}
-		// AWS gives actions such as s3:PutObject and s3:DeleteObject no
-		// s3:ExistingObjectTag. Here the tags of an object can keep the caller
-		// from them, but an Allow of its own policies does not hold because of
-		// a tag.
-		if args.ObjectTagUse != nil && stmt.Statement.Effect == PolicyEffectAllow &&
-			HasExistingObjectTagKey(stmt.Statement.Condition) && !IsExistingObjectTagAction(args.Action) &&
-			!EvaluateConditions(stmt.Statement.Condition, condCtx, map[string][]byte{}, args.Claims) {
-			return false
-		}
+	}
+
+	// AWS gives actions such as s3:PutObject and s3:DeleteObject no
+	// s3:ExistingObjectTag. Here the tags of an object can keep the caller from
+	// them, but an Allow of its own policies does not hold because of a tag.
+	if args.ObjectTagUse != nil && args.ObjectEntry != nil && stmt.Statement.Effect == PolicyEffectAllow && !IsExistingObjectTagAction(args.Action) {
+		return engine.evaluateStatement(stmt, args.withoutObjectTags())
 	}
 
 	return true

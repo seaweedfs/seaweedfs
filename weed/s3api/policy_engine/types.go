@@ -3,6 +3,7 @@ package policy_engine
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
@@ -346,6 +347,18 @@ type PolicyEvaluationArgs struct {
 	// statement that applies to the request and has a condition on
 	// s3:ExistingObjectTag.
 	ObjectTagUse func()
+}
+
+// withoutObjectTags returns the arguments of the same request for an object
+// that has no tags, in conditions and in policy variables.
+func (args *PolicyEvaluationArgs) withoutObjectTags() *PolicyEvaluationArgs {
+	untagged := *args
+	untagged.ObjectEntry, untagged.ObjectTagUse = map[string][]byte{}, nil
+	untagged.Conditions = maps.Clone(args.Conditions)
+	maps.DeleteFunc(untagged.Conditions, func(key string, _ []string) bool {
+		return strings.HasPrefix(key, ExistingObjectTagPrefix)
+	})
+	return &untagged
 }
 
 // PolicyCache for caching compiled policies
