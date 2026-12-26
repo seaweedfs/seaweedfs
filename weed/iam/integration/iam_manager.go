@@ -1447,6 +1447,7 @@ func (m *IAMManager) AssumeRoleWithWebIdentity(ctx context.Context, request *sts
 	}
 
 	// Validate trust policy before allowing STS to assume the role
+	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
 	if err := m.validateTrustPolicyForWebIdentity(ctx, roleDef, request.WebIdentityToken, request.DurationSeconds); err != nil {
 		return nil, fmt.Errorf("trust policy validation failed: %w", err)
 	}
@@ -1584,6 +1585,7 @@ func (m *IAMManager) AssumeRoleWithCredentials(ctx context.Context, request *sts
 	}
 
 	// Validate trust policy
+	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
 	if err := m.validateTrustPolicyForCredentials(ctx, roleDef, request); err != nil {
 		return nil, fmt.Errorf("trust policy validation failed: %w", err)
 	}
@@ -1817,10 +1819,11 @@ func setPrincipalContext(requestContext map[string]interface{}, principal string
 		requestContext["aws:username"] = userName
 		requestContext["aws:userid"] = userName
 	}
-	if arnInfo.AccountID != "" {
-		requestContext["aws:PrincipalAccount"] = arnInfo.AccountID
+	variables := policy_engine.ExtractPrincipalVariables(principal)
+	if account := variables["aws:PrincipalAccount"]; len(account) == 1 {
+		requestContext["aws:PrincipalAccount"] = account[0]
 	}
-	if types := policy_engine.ExtractPrincipalVariables(principal)["aws:principaltype"]; len(types) == 1 {
+	if types := variables["aws:principaltype"]; len(types) == 1 {
 		requestContext["aws:principaltype"] = types[0]
 	} else {
 		delete(requestContext, "aws:principaltype")
@@ -1965,7 +1968,7 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 	}
 
 	// Create evaluation context for trust policy validation
-	requestContext := make(map[string]interface{})
+	requestContext := sts.TrustRequest(ctx)
 
 	// Try to parse as JWT first, fallback to mock token handling
 	tokenClaims, err := parseJWTTokenForTrustPolicy(webIdentityToken)
@@ -2027,8 +2030,7 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 		}
 	}
 
-	// Add DurationSeconds to context if provided
-	if durationSeconds != nil {
+	if durationSeconds != nil && !sts.RequestedSession(ctx) {
 		requestContext["sts:DurationSeconds"] = *durationSeconds
 	}
 
@@ -2054,18 +2056,21 @@ func (m *IAMManager) validateTrustPolicyForCredentials(ctx context.Context, role
 		return fmt.Errorf("role has no trust policy")
 	}
 
-	requestContext := map[string]interface{}{
-		"aws:FederatedProvider": request.ProviderName,
+	requestContext := sts.TrustRequest(ctx)
+	requestContext["aws:FederatedProvider"] = request.ProviderName
+	if request.RoleSessionName != "" {
+		requestContext["sts:RoleSessionName"] = request.RoleSessionName
 	}
 	if request.DurationSeconds != nil {
 		requestContext["sts:DurationSeconds"] = *request.DurationSeconds
 	}
-	result, err := m.policyEngine.EvaluateTrustPolicy(ctx, roleDef.TrustPolicy, &policy.EvaluationContext{
+	evalCtx := &policy.EvaluationContext{
 		Principal:      request.Username,
 		Action:         sts.ActionAssumeRoleWithCredentials,
 		Resource:       roleDef.RoleArn,
 		RequestContext: requestContext,
-	})
+	}
+	result, err := m.policyEngine.EvaluateTrustPolicy(ctx, roleDef.TrustPolicy, evalCtx)
 	if err != nil {
 		return fmt.Errorf("trust policy evaluation failed: %w", err)
 	}
@@ -2082,7 +2087,7 @@ func (m *IAMManager) validateTrustPolicyForCredentials(ctx context.Context, role
 				if action == "sts:AssumeRoleWithCredentials" {
 					if principal, ok := statement.Principal.(map[string]interface{}); ok {
 						if federated, ok := principal["Federated"].(string); ok {
-							if federated == request.ProviderName {
+							if federated == request.ProviderName && m.evaluateTrustPolicy(&policy.PolicyDocument{Statement: []policy.Statement{statement}}, evalCtx) {
 								return nil // Allow
 							}
 						}

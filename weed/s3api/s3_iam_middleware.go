@@ -139,7 +139,8 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// Same trust-policy gate as AssumeRoleWithWebIdentity: the role mapping
 		// alone must not grant a role that STS would refuse for this token.
-		if err := s3iam.iamManager.ValidateTrustPolicyForWebIdentity(ctx, identity.RoleArn, sessionToken, nil); err != nil {
+		trustCtx := sts.WithTrustRequest(ctx, s3iam.extractRequestContext(r))
+		if err := s3iam.iamManager.ValidateTrustPolicyForWebIdentity(trustCtx, identity.RoleArn, sessionToken, nil); err != nil {
 			glog.V(3).Infof("OIDC bearer token rejected by trust policy of role %s: %v", identity.RoleArn, err)
 			return nil, s3err.ErrAccessDenied
 		}

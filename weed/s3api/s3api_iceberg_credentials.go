@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -79,6 +80,14 @@ type VendedCredentials struct {
 	SecretAccessKey string
 	SessionToken    string
 	Expiration      time.Time
+}
+
+// WithTrustConditions is a middleware for the table catalogs: the trust policy
+// of the role they vend credentials for sees the condition keys of the request.
+func (s3a *S3ApiServer) WithTrustConditions(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(sts.WithTrustRequest(r.Context(), s3a.iam.trustConditions(r))))
+	})
 }
 
 // VendTableCredentials mints credentials that can read exactly one table's

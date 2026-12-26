@@ -628,7 +628,8 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 		if roleMappingRefuses(provider, request.RoleArn, externalIdentity) {
 			return nil, fmt.Errorf("role assumption denied: the provider's role mapping does not assign %s to this token", request.RoleArn)
 		}
-		if err := s.validateRoleAssumptionForWebIdentity(ctx, request.RoleArn, request.WebIdentityToken, request.DurationSeconds); err != nil {
+		trustCtx := WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
+		if err := s.validateRoleAssumptionForWebIdentity(trustCtx, request.RoleArn, request.WebIdentityToken, request.DurationSeconds); err != nil {
 			return nil, fmt.Errorf("role assumption denied: %w", err)
 		}
 	}
@@ -788,7 +789,8 @@ func (s *STSService) AssumeRoleWithCredentials(ctx context.Context, request *Ass
 	}
 
 	// 3. Check if the role exists and can be assumed (includes trust policy validation)
-	if err := s.validateRoleAssumptionForCredentials(ctx, request.RoleArn, externalIdentity); err != nil {
+	trustCtx := WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
+	if err := s.validateRoleAssumptionForCredentials(trustCtx, request.RoleArn, externalIdentity); err != nil {
 		return nil, fmt.Errorf("role assumption denied: %w", err)
 	}
 
@@ -970,7 +972,8 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 		DisplayName: request.Principal,
 		Provider:    request.ProviderName,
 	}
-	if err := s.validateRoleAssumptionForCredentials(ctx, request.RoleArn, identity); err != nil {
+	trustCtx := WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
+	if err := s.validateRoleAssumptionForCredentials(trustCtx, request.RoleArn, identity); err != nil {
 		return nil, fmt.Errorf("role assumption denied: %w", err)
 	}
 

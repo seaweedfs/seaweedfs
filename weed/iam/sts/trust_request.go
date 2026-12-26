@@ -1,0 +1,50 @@
+package sts
+
+import (
+	"context"
+	"maps"
+)
+
+type trustRequestKey struct{}
+
+// WithTrustRequest hands the condition keys of the request for a role, such as
+// aws:SourceIp and sts:ExternalId, to the trust policy evaluations under ctx.
+// For the session a user assumed for itself they include aws:username.
+func WithTrustRequest(ctx context.Context, conditions map[string]interface{}) context.Context {
+	return context.WithValue(ctx, trustRequestKey{}, conditions)
+}
+
+// TrustRequest returns a copy of the keys WithTrustRequest put in ctx, for the
+// evaluation to add those of the principal.
+func TrustRequest(ctx context.Context) map[string]interface{} {
+	requestContext := make(map[string]interface{})
+	conditions, _ := ctx.Value(trustRequestKey{}).(map[string]interface{})
+	maps.Copy(requestContext, conditions)
+	return requestContext
+}
+
+type requestedSessionKey struct{}
+
+// WithRequestedSession adds the name and the duration of the session that is
+// asked for to the keys WithTrustRequest put in ctx. The first call for a
+// request decides them, so a duration capped on the way to the STS service is
+// not what its trust policy sees.
+func WithRequestedSession(ctx context.Context, name string, durationSeconds *int64) context.Context {
+	if ctx.Value(requestedSessionKey{}) != nil {
+		return ctx
+	}
+	conditions := TrustRequest(ctx)
+	if name != "" {
+		conditions["sts:RoleSessionName"] = name
+	}
+	if durationSeconds != nil {
+		conditions["sts:DurationSeconds"] = *durationSeconds
+	}
+	return context.WithValue(WithTrustRequest(ctx, conditions), requestedSessionKey{}, true)
+}
+
+// RequestedSession reports whether WithRequestedSession decided the session
+// keys of ctx, so an omitted duration stays omitted.
+func RequestedSession(ctx context.Context) bool {
+	return ctx.Value(requestedSessionKey{}) != nil
+}
