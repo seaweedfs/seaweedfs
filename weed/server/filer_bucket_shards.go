@@ -36,6 +36,7 @@ type bucketShardTable struct {
 	version  uint64
 	shards   map[string]*master_pb.BucketShard
 	leaseEnd time.Time
+	refused  bool // the master has shards that this filer may not read
 
 	renewing  sync.Mutex
 	renewedAt time.Time // start of the last renewal, guarded by renewing
@@ -56,6 +57,18 @@ func (t *bucketShardTable) owners() (owners []pb.ServerAddress) {
 		}
 	}
 	return owners
+}
+
+func (t *bucketShardTable) refuse(refused bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.refused = refused
+}
+
+func (t *bucketShardTable) isRefused() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.refused
 }
 
 func (t *bucketShardTable) update(resp *master_pb.LeaseBucketShardsResponse, asked time.Time) {
@@ -94,6 +107,7 @@ func (fs *FilerServer) renewBucketLease(ctx context.Context) error {
 			Filer:        string(fs.option.Host),
 			TableVersion: version,
 		})
+		t.refuse(status.Code(err) == codes.PermissionDenied)
 		if err != nil {
 			return err
 		}
@@ -108,7 +122,7 @@ func (fs *FilerServer) renewBucketLease(ctx context.Context) error {
 func (fs *FilerServer) startBucketLease(ctx context.Context) {
 	for {
 		err := fs.renewBucketLease(ctx)
-		if code := status.Code(err); err == nil || code == codes.Unimplemented || code == codes.FailedPrecondition || code == codes.PermissionDenied {
+		if code := status.Code(err); err == nil || code == codes.Unimplemented || code == codes.FailedPrecondition {
 			break
 		}
 		glog.Warningf("%s cannot read the bucket shards: %v; retrying", fs.option.Host, err)
@@ -168,7 +182,7 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 	deadline := time.Now().Add(notWriteOwnerRetryLimit)
 	for wait := notWriteOwnerRetryWait; ; wait = min(2*wait, 10*notWriteOwnerRetryWait) {
 		shard, leased, version := fs.bucketShards.get(bucket)
-		if bucket == "" || shard == nil && !isForwarded {
+		if bucket == "" || shard == nil && !isForwarded && !fs.bucketShards.isRefused() {
 			return here()
 		}
 		owner := pb.ServerAddress(shard.GetOwner())
@@ -180,7 +194,7 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 		if !isOwner && isForwarded && version >= forwarded {
 			return err
 		}
-		if !isOwner && !isForwarded {
+		if shard != nil && !isOwner && !isForwarded {
 			sendCtx := ctx
 			if _, isGrpc := metadata.FromIncomingContext(ctx); isGrpc {
 				sendCtx = withCallerAuthContext(ctx)

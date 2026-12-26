@@ -13,8 +13,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -32,11 +34,15 @@ type shardMaster struct {
 	version uint64
 	owner   string
 	leaseMs int64
+	refuse  bool
 }
 
 func (m *shardMaster) LeaseBucketShards(_ context.Context, req *master_pb.LeaseBucketShardsRequest) (*master_pb.LeaseBucketShardsResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.refuse {
+		return nil, status.Error(codes.PermissionDenied, "not on the whitelist")
+	}
 	resp := &master_pb.LeaseBucketShardsResponse{LeaseMs: m.leaseMs, TableVersion: m.version}
 	if m.owner != "" {
 		resp.Shards = []*master_pb.BucketShard{{Bucket: "b", Version: m.version, Owner: m.owner}}
@@ -130,6 +136,21 @@ func TestRequestsFollowTheOwnerOfABucket(t *testing.T) {
 	by, err = servedBy(b, ctx)
 	require.NoError(t, err)
 	require.Same(t, b, by, "the bucket has no owner any more")
+}
+
+func TestNoBucketIsServedWhileTheMasterRefuses(t *testing.T) {
+	fs := newShardTestFiler(t, "127.0.0.1:1")
+	served := func(path util.FullPath) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		return fs.atBucketOwner(ctx, path, func() error { return nil }, nil)
+	}
+	require.NoError(t, served("/buckets/b/f"))
+	fs.bucketShards.refuse(true)
+	require.Error(t, served("/buckets/b/f"))
+	require.NoError(t, served("/etc/f"))
+	fs.bucketShards.refuse(false)
+	require.NoError(t, served("/buckets/b/f"))
 }
 
 func TestRequestPath(t *testing.T) {

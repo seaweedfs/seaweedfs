@@ -173,7 +173,7 @@ func (s *readStream) RecvMsg(m any) error {
 // and reports whether it did.
 func (fs *FilerServer) proxyToBucketOwner(w http.ResponseWriter, r *http.Request) bool {
 	target := util.FullPath(r.URL.Path)
-	if fs.bucketOwner(target) == "" && r.Header.Get(bucketShardVersionKey) == "" {
+	if fs.bucketOwner(target) == "" && r.Header.Get(bucketShardVersionKey) == "" && !fs.bucketShards.isRefused() {
 		return false
 	}
 	ctx := r.Context()
