@@ -328,7 +328,8 @@ func TestLinkRecordStaysInItsBucket(t *testing.T) {
 }
 
 // A filer started again with another buckets_folder still finds the records
-// kept in a bucket, so their names keep their chunks.
+// kept in a bucket, so their names keep their chunks. A record it writes moves
+// to the default db: a name outside the bucket keeps it when the bucket goes.
 func TestBucketLinkRecordsFoundWithAnotherBucketsFolder(t *testing.T) {
 	dir := t.TempDir()
 	store := openLevelDB3(t, dir)
@@ -348,8 +349,21 @@ func TestBucketLinkRecordsFoundWithAnotherBucketsFolder(t *testing.T) {
 	entry, err := f.FindEntry(ctx, "/buckets/x/b")
 	require.NoError(t, err)
 	require.Equal(t, int32(1), entry.HardLinkCounter)
-	_, err = store.dbs[DEFAULT].Get(id, nil)
+
+	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/c", id, 2)))
+	for _, key := range [][]byte{id, filer.LinkNamesKey(id)} {
+		_, err = store.dbs["x"].Get(key, nil)
+		require.Error(t, err, "%s", key)
+	}
+	_, err = store.dbs[DEFAULT].Get(linkBucketKey(id), nil)
 	require.Error(t, err)
+	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/b"))
+	require.NoError(t, store.DeleteFolderChildren(ctx, "/buckets/x"))
+	_, err = f.Store.KvGet(ctx, id)
+	require.NoError(t, err)
+	entry, err = f.FindEntry(ctx, "/c")
+	require.NoError(t, err)
+	require.Equal(t, int32(1), entry.HardLinkCounter)
 }
 
 // Writes that go to a bucket, elsewhere and to the bucket again are stored in
