@@ -9286,11 +9286,10 @@ async fn fetch_and_write_replica(
         Ok(())
     } else {
         Err(format!(
-            "remote write needle {} size {}: {} returned status {}",
+            "remote write needle {} size {}: {}",
             needle_id,
             size,
-            url,
-            resp.status()
+            crate::server::handlers::peer_refusal(url, resp).await
         ))
     }
 }
@@ -21372,7 +21371,12 @@ mod tests {
     #[tokio::test]
     async fn fetch_and_write_replica_reports_the_peer_status() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for (status_line, ok) in [("201 Created", true), ("500 Internal Server Error", false)] {
+        let refusal = r#"{"error":"cookie mismatch: 0x2b"}"#;
+        for (status_line, body, ok) in [
+            ("201 Created", "", true),
+            ("500 Internal Server Error", "", false),
+            ("500 Internal Server Error", refusal, false),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!(
                 "http://{}/3,01637037d6?type=replicate",
@@ -21387,7 +21391,10 @@ mod tests {
                     assert!(n > 0, "request ended early");
                     request.extend_from_slice(&buf[..n]);
                 }
-                let reply = format!("HTTP/1.1 {status_line}\r\nContent-Length: 0\r\n\r\n");
+                let reply = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
                 conn.write_all(reply.as_bytes()).await.unwrap();
                 String::from_utf8_lossy(&request).into_owned()
             });
@@ -21401,6 +21408,10 @@ mod tests {
             );
             assert!(request.contains("needle"), "{request}");
             assert_eq!(result.is_ok(), ok, "{status_line}: {result:?}");
+            if !body.is_empty() {
+                let err = result.unwrap_err();
+                assert!(err.ends_with("cookie mismatch: 0x2b"), "{err}");
+            }
         }
     }
 }

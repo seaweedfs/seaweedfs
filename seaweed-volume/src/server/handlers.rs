@@ -1333,10 +1333,7 @@ async fn do_replicated_request(
                         .inc();
                     let overloaded = r.status() == StatusCode::TOO_MANY_REQUESTS
                         || r.status() == StatusCode::SERVICE_UNAVAILABLE;
-                    Err((
-                        format!("{} returned status {}", url, r.status()),
-                        overloaded,
-                    ))
+                    Err((peer_refusal(&url, r).await, overloaded))
                 }
                 Err(e) => {
                     crate::metrics::UPLOAD_ERROR_COUNTER
@@ -1366,6 +1363,23 @@ async fn do_replicated_request(
     }
 
     Ok(())
+}
+
+/// A peer's refusal as Go's uploader reports it: with the error its JSON answer
+/// gave, else its text. Callers read the cause there, such as a file id that
+/// another needle has.
+pub(crate) async fn peer_refusal(url: &str, resp: reqwest::Response) -> String {
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let said = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+        .unwrap_or_else(|| text.trim().to_owned());
+    if said.is_empty() {
+        format!("{} returned status {}", url, status)
+    } else {
+        format!("{} returned status {}: {}", url, status, said)
+    }
 }
 
 /// Extracted request info needed for proxy/redirect (avoids borrowing Request across await).
@@ -7227,6 +7241,43 @@ pub(crate) mod tests {
         .await;
         sent.expect("the resend reaches the replica on a new connection");
         assert_eq!(receipts.try_recv(), Ok(body.len()));
+    }
+
+    /// A replica that refuses the write says why, as a Go one does through its
+    /// uploader, so the uploader can tell a file id another needle has.
+    #[tokio::test]
+    async fn test_replicated_write_reports_what_the_replica_said() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    r#"{"error":"cookie mismatch: 0x2b"}"#,
+                )
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+        let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+        let err = do_replicated_request(
+            &state,
+            1,
+            axum::http::Method::POST,
+            "/1,01ab",
+            "",
+            &axum::http::HeaderMap::new(),
+            Some(bytes::Bytes::from_static(b"abc")),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the replica refused");
+        assert!(
+            err.message.ends_with("cookie mismatch: 0x2b"),
+            "{}",
+            err.message
+        );
     }
 
     /// A peer that accepts the connection but never answers (a silent
