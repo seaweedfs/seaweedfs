@@ -359,7 +359,9 @@ func (fs *FilerServer) runRenameTransaction(ctx context.Context, oldPath string,
 		releaseMetadataEventStamps(fs.filer, effects.metadataEvents)
 		fs.filer.RollbackTransaction(txCtx)
 		if !retryable || n == renameAttempts || !errors.Is(commitErr, filer.ErrTransactionConflict) {
-			return nil, fmt.Errorf("%s move commit error: %v", oldPath, commitErr)
+			// Filers that never run a directory's rename again say "move
+			// commit error: " here, which has a mount send it again.
+			return nil, fmt.Errorf("%s move commit error, attempt %d: %v", oldPath, n, commitErr)
 		}
 		glog.V(0).Infof("rename %s: running it again (%d of %d) after a concurrent write: %v", oldPath, n+1, renameAttempts, commitErr)
 		time.Sleep(time.Duration(n) * 10 * time.Millisecond)

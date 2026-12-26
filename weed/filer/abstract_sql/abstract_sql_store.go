@@ -3,6 +3,7 @@ package abstract_sql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -43,9 +44,9 @@ type SqlGenerator interface {
 	GetSqlDelete(tableName string, key RowKey) (string, []interface{})
 	GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{})
 	// GetSqlListExclusive selects name and meta of the entries in dir after
-	// startFileName whose name is LIKE namePattern, in name order.
-	GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{})
-	GetSqlListInclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{})
+	// startFileName whose name starts with prefix, in name order.
+	GetSqlListExclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{})
+	GetSqlListInclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{})
 	// GetSqlScanPage returns the query and arguments selecting dirhash, name,
 	// directory and meta of up to limit rows after the cursor row.
 	GetSqlScanPage(tableName string, after RowKey, limit int) (string, []interface{})
@@ -326,7 +327,7 @@ func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.Full
 		}
 
 	} else {
-		err = fmt.Errorf("invalid bucket name %s", bucket)
+		err = fmt.Errorf("%w %s", ErrInvalidBucketName, bucket)
 	}
 
 	return
@@ -537,7 +538,7 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 
 	db, bucket, shortPath, err := store.getTxOrDB(ctx, dirPath, true)
 	if err != nil {
-		return lastFileName, fmt.Errorf("findDB %s : %v", dirPath, err)
+		return lastFileName, fmt.Errorf("findDB %s : %w", dirPath, err)
 	}
 	if gen, ok := store.SqlGenerator.(PathListSqlGenerator); ok {
 		return store.listDirectoryByPath(ctx, gen, db, bucket, dirPath, shortPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
@@ -547,7 +548,7 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 	if includeStartFile {
 		getSqlList = store.GetSqlListInclusive
 	}
-	sqlText, args := getSqlList(bucket, string(shortPath), startFileName, LikePattern(prefix), limit+1)
+	sqlText, args := getSqlList(bucket, string(shortPath), startFileName, prefix, limit+1)
 
 	rows, err := db.QueryContext(ctx, sqlText, args...)
 	if err != nil {
@@ -561,6 +562,7 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 	var entries []*filer.Entry
 
 	stoppedEarly := false
+	decode := filer.ListedEntryDecoder(ctx)
 	for rows.Next() {
 		var name string
 		var data []byte
@@ -573,7 +575,7 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 		entry := &filer.Entry{
 			FullPath: util.NewFullPath(string(dirPath), name),
 		}
-		if err = entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); err != nil {
+		if err = decode(entry, util.MaybeDecompressData(data)); err != nil {
 			glog.V(0).InfofCtx(ctx, "scan decode %s : %v", entry.FullPath, err)
 			return lastFileName, fmt.Errorf("scan decode %s : %v", entry.FullPath, err)
 		}
@@ -635,6 +637,10 @@ func (store *AbstractSqlStore) Shutdown() {
 		store.ScanDB.Close()
 	}
 }
+
+// ErrInvalidBucketName refuses a path below a folder of /buckets whose name
+// cannot be a bucket: there is no table for it, so nothing is stored there.
+var ErrInvalidBucketName = errors.New("invalid bucket name")
 
 func isValidBucket(bucket string) bool {
 	if s3bucket.VerifyS3BucketName(bucket) != nil {

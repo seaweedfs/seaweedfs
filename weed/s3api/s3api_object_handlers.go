@@ -657,6 +657,7 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 	// carries none of them.
 	if isDirectoryMarkerEntry(entry) && !inReservedDirectory(strings.Trim(object, "/")) {
 		setStoredObjectHeaders(w, directoryMarkerHeaders(entry))
+		setStoredChecksumHeaders(w, r, entry)
 	}
 
 	// Set last modified
@@ -738,8 +739,8 @@ func (s3a *S3ApiServer) decryptDirectoryContent(r *http.Request, entry *filer_pb
 }
 
 // checkDirectorySSEAccess runs the request-level checks a HEAD of an encrypted
-// marker needs: SSE-C requires the customer key to parse and to match the key
-// the marker was written with; SSE-KMS and SSE-S3 need nothing from the caller.
+// marker or object needs: SSE-C requires the customer key to parse and to match
+// the key it was written with; SSE-KMS and SSE-S3 need nothing from the caller.
 func (s3a *S3ApiServer) checkDirectorySSEAccess(r *http.Request, entry *filer_pb.Entry, sseType string) s3err.ErrorCode {
 	if sseType != s3_constants.SSETypeC {
 		return s3err.ErrNone
@@ -2643,6 +2644,28 @@ func setStoredObjectHeaders(w http.ResponseWriter, entry *filer_pb.Entry) {
 	}
 }
 
+// setStoredChecksumHeaders answers with the stored full-object checksum when
+// the request asks for it with x-amz-checksum-mode: ENABLED and the response
+// covers the whole object (no Range, no partNumber); a partial response with
+// it fails SDK checksum validation.
+func setStoredChecksumHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry) {
+	if r == nil || entry.Extended == nil || !asksForChecksum(r) || r.Header.Get("Range") != "" || requestedPartNumber(r) != 0 {
+		return
+	}
+	algoName, ok := entry.Extended[s3_constants.ExtChecksumAlgorithm]
+	if !ok {
+		return
+	}
+	checksumVal, ok := entry.Extended[s3_constants.ExtChecksumValue]
+	if !ok {
+		return
+	}
+	w.Header().Set(string(algoName), string(checksumVal))
+	if checksumType := entry.Extended[s3_constants.ExtChecksumType]; len(checksumType) > 0 {
+		w.Header().Set(s3_constants.AmzChecksumType, string(checksumType))
+	}
+}
+
 // setResponseHeaders sets all standard HTTP response headers from entry metadata
 func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, totalSize int64) {
 	// Safety check: entry must be valid
@@ -2685,19 +2708,13 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 		w.Header()[s3_constants.AmzMetaSymlinkTarget] = []string{urlPathEscape(entry.Attributes.GetSymlinkTarget())}
 	}
 
-	// Set checksum header if stored in metadata, but only when:
-	// 1. The request contains "x-amz-checksum-mode: ENABLED" (per AWS S3 spec)
-	// 2. The response covers the full object (no Range header, no partNumber)
-	//    The stored checksum covers the full object; returning it for partial
-	//    responses causes SDK checksum validation failures.
-	if r != nil && strings.EqualFold(lookupHeaderOrQuery(r, parseRequestQuery(r), s3_constants.AmzChecksumMode), "ENABLED") && r.Header.Get("Range") == "" && requestedPartNumber(r) == 0 {
-		if entry.Extended != nil {
+	setStoredChecksumHeaders(w, r, entry)
+	// a part GET carries the Range it was turned into; it answers with the part's checksum
+	if r != nil && asksForChecksum(r) && entry.Extended != nil {
+		if partNumber := requestedPartNumber(r); partNumber > 0 {
 			if algoName, ok := entry.Extended[s3_constants.ExtChecksumAlgorithm]; ok {
-				if checksumVal, ok := entry.Extended[s3_constants.ExtChecksumValue]; ok {
-					w.Header().Set(string(algoName), string(checksumVal))
-					if checksumType, ok := entry.Extended[s3_constants.ExtChecksumType]; ok && len(checksumType) > 0 {
-						w.Header().Set(s3_constants.AmzChecksumType, string(checksumType))
-					}
+				if _, part, _ := s3a.getMultipartInfo(entry, partNumber); part != nil && part.Checksum != "" {
+					w.Header().Set(string(algoName), part.Checksum)
 				}
 			}
 		}
@@ -3052,39 +3069,27 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	s3a.setResponseHeaders(w, r, objectEntryForSSE, responseSize)
-
 	// Detect and handle SSE
 	glog.V(3).Infof("HeadObjectHandler: Retrieved entry for %s/%s - %d chunks", bucket, object, len(objectEntryForSSE.Chunks))
 	sseType := s3a.detectPrimarySSEType(objectEntryForSSE)
 	glog.V(2).Infof("HeadObjectHandler: Detected SSE type: %s", sseType)
+	if errCode := s3a.checkDirectorySSEAccess(r, objectEntryForSSE, sseType); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
+	// after the key check: an error response keeps the headers set before it
+	s3a.setResponseHeaders(w, r, objectEntryForSSE, responseSize)
 	if sseType != "" && sseType != "None" {
-		// Validate SSE headers for encrypted objects
-		switch sseType {
-		case s3_constants.SSETypeC:
-			customerKey, err := ParseSSECHeaders(r)
-			if err != nil {
-				s3err.WriteErrorResponse(w, r, MapSSECErrorToS3Error(err))
-				return
-			}
-			if customerKey == nil {
-				s3err.WriteErrorResponse(w, r, s3err.ErrSSECustomerKeyMissing)
-				return
-			}
-			// Validate key MD5
-			if objectEntryForSSE.Extended != nil {
-				storedKeyMD5 := string(objectEntryForSSE.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5])
-				if storedKeyMD5 != "" && customerKey.KeyMD5 != storedKeyMD5 {
-					s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
-					return
-				}
-			}
-		}
-		// Add SSE response headers
 		s3a.addSSEResponseHeadersFromEntry(w, r, objectEntryForSSE, sseType)
 	}
 
 	w.WriteHeader(statusCode)
+}
+
+// asksForChecksum reports whether a read wants the stored checksum.
+func asksForChecksum(r *http.Request) bool {
+	return strings.EqualFold(lookupHeaderOrQuery(r, parseRequestQuery(r), s3_constants.AmzChecksumMode), "ENABLED")
 }
 
 // fetchObjectEntry fetches the filer entry for an object
@@ -3604,8 +3609,9 @@ type PartBoundaryInfo struct {
 	ETag       string `json:"etag"`
 	// Byte offsets of the part; zero EndOffset means a legacy record carrying
 	// chunk indexes only.
-	StartOffset int64 `json:"startOffset,omitempty"`
-	EndOffset   int64 `json:"endOffset,omitempty"` // exclusive
+	StartOffset int64  `json:"startOffset,omitempty"`
+	EndOffset   int64  `json:"endOffset,omitempty"` // exclusive
+	Checksum    string `json:"checksum,omitempty"`
 }
 
 // partRange returns the inclusive byte range of a part, preferring byte

@@ -189,3 +189,18 @@ func TestTraverseBfsTrailingSlashRoot(t *testing.T) {
 		t.Fatalf("visited %v, want %v", seen, want)
 	}
 }
+
+func TestTraverseBfsRefusesAnEmptyPath(t *testing.T) {
+	failed := make(chan error, 1)
+	go func() {
+		failed <- TraverseBfs(context.Background(), nil, "", func(util.FullPath, *Entry) error { return nil })
+	}()
+	select {
+	case err := <-failed:
+		if err == nil {
+			t.Fatal("no error")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("still waiting")
+	}
+}

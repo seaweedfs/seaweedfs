@@ -58,6 +58,9 @@ func TestFsDuReportPrintsTheRecordsInsteadOfWalking(t *testing.T) {
 		{[]string{"-report", "/buckets/b"}, []string{
 			"block:  10\tlogical size:      1000\t/buckets/b",
 		}},
+		{[]string{"-report", "/buckets/b//"}, []string{
+			"block:  10\tlogical size:      1000\t/buckets/b",
+		}},
 		{[]string{"-report", "-depth=2", "/buckets/b/"}, []string{
 			"block:   3\tlogical size:       300\t/buckets/b/a/x",
 			"block:   6\tlogical size:       600\t/buckets/b/a",

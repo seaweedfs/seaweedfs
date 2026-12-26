@@ -18,8 +18,8 @@ import (
 // below path, the way fs.du prints what it walks. For / or the buckets
 // folder, the totals of the buckets and top-level directories below add up.
 func duReport(commandEnv *CommandEnv, path util.FullPath, depth int, writer io.Writer) error {
-	if path != "/" {
-		path = util.FullPath(strings.TrimSuffix(string(path), "/"))
+	if path = util.FullPath(strings.TrimRight(string(path), "/")); path == "" {
+		path = "/"
 	}
 	ctx := context.Background()
 	var roots dirusage.Roots

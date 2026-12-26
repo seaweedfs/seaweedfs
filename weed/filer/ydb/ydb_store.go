@@ -265,6 +265,7 @@ func (store *YdbStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath
 	tablePathPrefix, shortDir := store.getPrefix(ctx, &dir)
 	baseInclusive := withPragma(tablePathPrefix, listInclusiveDirectoryQuery)
 	baseExclusive := withPragma(tablePathPrefix, listDirectoryQuery)
+	decode := filer.ListedEntryDecoder(ctx)
 	var entryCount int64
 	var prevFetchedLessThanChunk bool
 	for entryCount < limit {
@@ -310,7 +311,7 @@ func (store *YdbStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath
 
 					lastFileName = name
 					entry := &filer.Entry{FullPath: util.NewFullPath(dir, name)}
-					if decodeErr := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); decodeErr != nil {
+					if decodeErr := decode(entry, util.MaybeDecompressData(data)); decodeErr != nil {
 						return fmt.Errorf("decode entry %s: %w", entry.FullPath, decodeErr)
 					}
 

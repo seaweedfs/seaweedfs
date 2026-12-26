@@ -324,7 +324,9 @@ impl SourceReadRequest {
             // manifest or to answer a decoded or transformed length.
             return !self.has_image_ops
                 && !n.is_compressed()
-                && !(n.is_chunk_manifest() && !self.bypass_cm);
+                && !(n.is_chunk_manifest() && !self.bypass_cm)
+                // GET transforms a buffered needle by its stored name.
+                && !(self.may_have_image_ops && n.data_size <= STREAMING_THRESHOLD);
         }
         self.direct(n) && (self.has_range || n.data_size > STREAMING_THRESHOLD)
     }
@@ -335,9 +337,8 @@ impl SourceReadRequest {
         if self.has_image_ops {
             return false;
         }
-        // A range that may need a transform reads a small needle whole, like Go.
-        self.is_head
-            || (self.has_range && !self.may_have_image_ops)
+        // A HEAD or range that may need a transform reads a small needle whole, like Go.
+        ((self.is_head || self.has_range) && !self.may_have_image_ops)
             || size.0 > STREAMING_THRESHOLD as i32
     }
 }
@@ -11743,6 +11744,65 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    #[tokio::test]
+    async fn test_empty_file_is_served_like_any_other() {
+        use tower::ServiceExt;
+        const ID: u64 = 0x6e7a_0301;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let path = put_test_needle(&state, ID, b"");
+
+        for method in [Method::GET, Method::HEAD] {
+            let (status, headers, body) = send_read(&state, method.clone(), &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{method}");
+            assert!(body.is_empty());
+            assert_eq!(headers[header::CONTENT_LENGTH], "0");
+            assert_eq!(headers[header::ETAG], "\"00000000\"");
+
+            let named = format!("{}/a.txt", path.replace(',', "/"));
+            let (status, headers, _) = send_read(&state, method.clone(), &named, None).await;
+            assert_eq!(status, StatusCode::OK, "{method}");
+            assert_eq!(headers[header::CONTENT_TYPE], "text/plain");
+
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(&path)
+                .header(header::IF_NONE_MATCH, "\"00000000\"")
+                .body(Body::empty())
+                .unwrap();
+            let response = super::super::volume_server::build_public_router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{method}");
+
+            let wrong_cookie = format!("/1,{:x}{:08x}", ID, TEST_COOKIE ^ 1);
+            let (status, _, _) = send_read(&state, method, &wrong_cookie, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        let (status, headers, _) = send_read(&state, Method::GET, &path, Some(b"bytes=0-0")).await;
+        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(headers[header::CONTENT_RANGE], "bytes */0");
+
+        state
+            .store
+            .write()
+            .unwrap()
+            .delete_volume_needle(
+                VolumeId(1),
+                &mut Needle {
+                    id: NeedleId(ID),
+                    cookie: Cookie(TEST_COOKIE),
+                    ..Needle::default()
+                },
+                false,
+            )
+            .unwrap();
+        let (status, _, _) = send_read(&state, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     /// A ranged read served from the data file reports its outcome to the
     /// io-error streak, like readNeedleDataInto: a finished range clears the
     /// count a failed meta read left.
@@ -12409,6 +12469,33 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.is_empty());
         assert_eq!(headers[header::CONTENT_LENGTH], cropped.len().to_string());
+    }
+
+    #[tokio::test]
+    async fn test_head_of_an_image_named_only_in_the_needle() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let png = solid_png(8, 8);
+        let stored = put_test_needle_with(&state, 0x6e7a_0a31, &png, |n| {
+            n.name = b"a.png".to_vec();
+            n.name_size = n.name.len() as u8;
+            n.set_has_name();
+        });
+
+        for query in [
+            "width=2&height=2",
+            "crop_x1=0&crop_y1=0&crop_x2=2&crop_y2=2",
+        ] {
+            let url = format!("{stored}?{query}");
+            let (get_status, _, image) = send_read(&state, Method::GET, &url, None).await;
+            assert_eq!(get_status, StatusCode::OK);
+            assert_ne!(image.len(), png.len(), "{query} must change the length");
+
+            let (status, headers, body) = send_read(&state, Method::HEAD, &url, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.is_empty());
+            assert_eq!(headers[header::CONTENT_LENGTH], image.len().to_string());
+        }
     }
 
     /// Go takes the transform extension from the URL first — including a fid

@@ -131,6 +131,8 @@ var invalidPutHeaders = []struct {
 }{
 	{"storage class", s3_constants.AmzStorageClass, "BOGUS", s3err.ErrInvalidStorageClass},
 	{"11 tags", s3_constants.AmzObjectTagging, tagHeader(11), s3err.ErrInvalidTag},
+	{"append", s3_constants.AmzWriteOffsetBytes, "0", s3err.ErrNotImplemented},
+	{"append, empty offset", s3_constants.AmzWriteOffsetBytes, "", s3err.ErrNotImplemented},
 }
 
 func requireRejected(t *testing.T, probe *drainProbe, volume *fakeVolumeServer, want s3err.ErrorCode) {
@@ -164,6 +166,42 @@ func TestPutObjectRejectsInvalidHeadersBeforeReadingBody(t *testing.T) {
 				require.Empty(t, filer.entries)
 			})
 		}
+	}
+}
+
+// A presigner hoists x-amz-write-offset-bytes into the query string.
+func TestPutObjectRejectsWriteOffsetInQuery(t *testing.T) {
+	for _, target := range []string{"/b/o?X-Amz-Write-Offset-Bytes=12", "/b/o?x-amz-write-offset-bytes=", "/b/o?x-amz-write-offset-bytes=%ZZ", "/b/o?x-amz-write-offset%2Dbytes=0"} {
+		t.Run(target, func(t *testing.T) {
+			s3a, filer, volume := newHeaderTestServer(t, "")
+			req, probe := newHeaderTestRequest(target, "o", "hello world", "Content-Language", "en")
+
+			s3a.PutObjectHandler(probe, req)
+
+			requireRejected(t, probe, volume, s3err.ErrNotImplemented)
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.Empty(t, filer.entries)
+		})
+	}
+}
+
+// A part copy refuses an append offset whether it would copy raw chunks or
+// re-stream the source.
+func TestCopyObjectPartRejectsWriteOffset(t *testing.T) {
+	for _, target := range []string{"/b/o?partNumber=1&uploadId=u", "/b/o?partNumber=1&uploadId=u&X-Amz-Write-Offset-Bytes=0"} {
+		t.Run(target, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, target, nil)
+			req.Header.Set("X-Amz-Copy-Source", "/src/obj")
+			if !strings.Contains(target, "Offset") {
+				req.Header.Set(s3_constants.AmzWriteOffsetBytes, "0")
+			}
+			rec := httptest.NewRecorder()
+
+			(&S3ApiServer{}).CopyObjectPartHandler(rec, req)
+
+			require.Equal(t, http.StatusNotImplemented, rec.Code, rec.Body.String())
+		})
 	}
 }
 

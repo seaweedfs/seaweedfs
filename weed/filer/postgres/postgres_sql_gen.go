@@ -100,16 +100,16 @@ func (gen *SqlGenPostgres) GetSqlScanPage(tableName string, after abstract_sql.R
 		[]interface{}{after.DirHash, after.Name, limit}
 }
 
-func (gen *SqlGenPostgres) GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
+func (gen *SqlGenPostgres) GetSqlListExclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{}) {
 	name := gen.nameExpr()
 	return fmt.Sprintf(`SELECT NAME, meta FROM "%s" WHERE dirhash=$1 AND %s>$2 AND directory=$3 AND %s like $4 ESCAPE '!' ORDER BY %s ASC LIMIT $5`, tableIdent(tableName), name, name, name),
-		[]interface{}{util.HashStringToLong(dir), startFileName, dir, namePattern, limit}
+		[]interface{}{util.HashStringToLong(dir), startFileName, dir, abstract_sql.LikePattern(prefix), limit}
 }
 
-func (gen *SqlGenPostgres) GetSqlListInclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
+func (gen *SqlGenPostgres) GetSqlListInclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{}) {
 	name := gen.nameExpr()
 	return fmt.Sprintf(`SELECT NAME, meta FROM "%s" WHERE dirhash=$1 AND %s>=$2 AND directory=$3 AND %s like $4 ESCAPE '!' ORDER BY %s ASC LIMIT $5`, tableIdent(tableName), name, name, name),
-		[]interface{}{util.HashStringToLong(dir), startFileName, dir, namePattern, limit}
+		[]interface{}{util.HashStringToLong(dir), startFileName, dir, abstract_sql.LikePattern(prefix), limit}
 }
 
 func (gen *SqlGenPostgres) GetSqlCreateTable(tableName string) string {

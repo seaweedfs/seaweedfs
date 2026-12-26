@@ -1,7 +1,11 @@
 package s3api
 
 import (
+	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -709,6 +713,165 @@ func TestCopyDirectoryMarkerOntoItselfEventCarriesTheFilerStamp(t *testing.T) {
 	require.Equal(t, []int64{filer.stamp}, copies)
 }
 
+// POST Object stores a "dir/" key where PutObject does: on the directory's own
+// entry, not on a file "dir" inside it.
+func TestPostObjectStoresADirectoryMarker(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		body       []byte
+		checksum   string
+		contentMd5 string
+		refusal    string
+	}{
+		{name: "empty", body: []byte{}},
+		{name: "with bytes", body: []byte("payload"), checksum: "QixqFQ=="},
+		{name: "past what a marker holds", body: bytes.Repeat([]byte("x"), maxDirectoryMarkerContentSize+1), refusal: "EntityTooLarge"},
+		{name: "another checksum", body: []byte("payload"), checksum: "AAAAAA==", refusal: "BadDigest"},
+		{name: "malformed Content-MD5", body: []byte("payload"), contentMd5: "!!!", refusal: "InvalidDigest"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s3a, filer := newPostAclWriterServer(t)
+			fields := map[string]string{"success_action_status": "201", "x-amz-meta-mode": "16877"}
+			if tt.checksum != "" {
+				fields["x-amz-checksum-crc32"] = tt.checksum
+			}
+			req := newSignedPostRequestWithFile(t, "uploads/dir/", tt.body, fields)
+			if tt.contentMd5 != "" {
+				req.Header.Set("Content-Md5", tt.contentMd5)
+			}
+			rr := httptest.NewRecorder()
+			s3a.PostPolicyBucketHandler(rr, req)
+
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			bucketDir := "/buckets/" + postAuthzBucket
+			require.Nil(t, filer.entries[bucketDir+"/uploads/dir/dir"], "the body must not land below the key")
+			marker := filer.entries[bucketDir+"/uploads/dir"]
+			if tt.refusal != "" {
+				require.Contains(t, rr.Body.String(), "<Code>"+tt.refusal+"</Code>")
+				require.Nil(t, marker)
+				return
+			}
+			require.Equal(t, http.StatusCreated, rr.Code, rr.Body.String())
+			require.NotNil(t, marker)
+			require.True(t, marker.IsDirectory)
+			require.Equal(t, string(tt.body), string(marker.Content))
+			require.Equal(t, "16877", string(marker.Extended["X-Amz-Meta-Mode"]))
+			etag := fmt.Sprintf("%x", md5.Sum(tt.body))
+			require.Equal(t, etag, string(marker.Extended[s3_constants.ExtETagKey]))
+			require.Contains(t, rr.Body.String(), etag)
+			require.Contains(t, rr.Body.String(), "<Key>uploads/dir/</Key>")
+			checksumName, checksum := s3_constants.AmzChecksumCRC32, tt.checksum
+			if checksum == "" {
+				h := getCheckSumWriter(ChecksumAlgorithmCRC64NVMe)
+				h.Write(tt.body)
+				checksumName, checksum = s3_constants.AmzChecksumCRC64NVME, base64.StdEncoding.EncodeToString(h.Sum(nil))
+			}
+			require.Equal(t, checksum, rr.Header().Get(checksumName))
+			require.Equal(t, checksumName, string(marker.Extended[s3_constants.ExtChecksumAlgorithm]))
+			require.Equal(t, checksum, string(marker.Extended[s3_constants.ExtChecksumValue]))
+		})
+	}
+}
+
+// The bytes of a marker take the bucket's default encryption, from a PUT and
+// from a POST.
+func TestDirectoryMarkerTakesTheBucketDefaultEncryption(t *testing.T) {
+	aes256 := &s3_pb.EncryptionConfiguration{SseAlgorithm: "AES256"}
+	body := []byte("payload")
+	check := func(s3a *S3ApiServer, filer *ambiguousPutFiler, bucket string, handler http.HandlerFunc, req *http.Request) {
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		require.Equal(t, 2, rr.Code/100, "%s: %s", req.Method, rr.Body.String())
+		require.Equal(t, "AES256", rr.Header().Get(s3_constants.AmzServerSideEncryption), req.Method)
+		h := getCheckSumWriter(ChecksumAlgorithmCRC64NVMe)
+		h.Write(body)
+		require.Equal(t, base64.StdEncoding.EncodeToString(h.Sum(nil)), rr.Header().Get(s3_constants.AmzChecksumCRC64NVME), "%s answers the checksum of the plain bytes", req.Method)
+
+		filer.mu.Lock()
+		marker := filer.entries["/buckets/"+bucket+"/uploads/dir"]
+		filer.mu.Unlock()
+		require.NotNil(t, marker, req.Method)
+		require.NotEqual(t, body, marker.Content, "%s stored the bytes as they came", req.Method)
+		plain, code := s3a.decryptDirectoryContent(req, marker, s3a.detectPrimarySSEType(marker))
+		require.Equal(t, s3err.ErrNone, code, req.Method)
+		require.Equal(t, body, plain, req.Method)
+	}
+
+	s3a, filer := newMultipartInitiateSSETestServer(t, aes256)
+	put := httptest.NewRequest(http.MethodPut, "/b/uploads/dir/", bytes.NewReader(body))
+	check(s3a, filer, "b", s3a.PutObjectHandler, mux.SetURLVars(put, map[string]string{"bucket": "b", "object": "uploads/dir/"}))
+
+	s3a, filer = newPostAclWriterServer(t)
+	s3a.bucketConfigCache.Set(postAuthzBucket, &BucketConfig{Name: postAuthzBucket, Encryption: aes256})
+	check(s3a, filer, postAuthzBucket, s3a.PostPolicyBucketHandler, newSignedPostRequestWithFile(t, "uploads/dir/", body, nil))
+}
+
+// An empty marker takes the bucket's default encryption too, as an empty
+// object does.
+func TestEmptyDirectoryMarkerTakesTheBucketDefaultEncryption(t *testing.T) {
+	aes256 := &s3_pb.EncryptionConfiguration{SseAlgorithm: "AES256"}
+	check := func(s3a *S3ApiServer, filer *ambiguousPutFiler, bucket string, handler http.HandlerFunc, req *http.Request) {
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		require.Equal(t, 2, rr.Code/100, "%s: %s", req.Method, rr.Body.String())
+		require.Equal(t, "AES256", rr.Header().Get(s3_constants.AmzServerSideEncryption), req.Method)
+
+		filer.mu.Lock()
+		marker := filer.entries["/buckets/"+bucket+"/uploads/dir"]
+		filer.mu.Unlock()
+		require.NotNil(t, marker, req.Method)
+		require.Empty(t, marker.Content, req.Method)
+		require.Equal(t, "AES256", string(marker.Extended[s3_constants.AmzServerSideEncryption]), req.Method)
+		plain, code := s3a.decryptDirectoryContent(req, marker, s3a.detectPrimarySSEType(marker))
+		require.Equal(t, s3err.ErrNone, code, req.Method)
+		require.Empty(t, plain, req.Method)
+	}
+
+	s3a, filer := newMultipartInitiateSSETestServer(t, aes256)
+	put := httptest.NewRequest(http.MethodPut, "/b/uploads/dir/", http.NoBody)
+	check(s3a, filer, "b", s3a.PutObjectHandler, mux.SetURLVars(put, map[string]string{"bucket": "b", "object": "uploads/dir/"}))
+
+	s3a, filer = newPostAclWriterServer(t)
+	s3a.bucketConfigCache.Set(postAuthzBucket, &BucketConfig{Name: postAuthzBucket, Encryption: aes256})
+	check(s3a, filer, postAuthzBucket, s3a.PostPolicyBucketHandler, newSignedPostRequestWithFile(t, "uploads/dir/", []byte{}, nil))
+}
+
+// A marker another writer stores while a conditional write waits for the
+// object write lock fails the condition, as it does for an object.
+func TestDirectoryMarkerChecksItsConditionUnderTheWriteLock(t *testing.T) {
+	storeOtherMarker := func(s3a *S3ApiServer, filer *ambiguousPutFiler, bucket string) {
+		s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
+			filer.mu.Lock()
+			filer.entries["/buckets/"+bucket+"/uploads/dir"] = &filer_pb.Entry{
+				Name: "dir", IsDirectory: true, Content: []byte("other"),
+				Attributes: &filer_pb.FuseAttributes{Mime: "text/plain"},
+				Extended:   map[string][]byte{s3_constants.ExtETagKey: []byte("795f3202b17cb6bc3d4b771d8c6c9eaf")},
+			}
+			filer.mu.Unlock()
+			return noopObjectWriteLock{}, nil
+		}
+	}
+	check := func(filer *ambiguousPutFiler, bucket string, handler http.HandlerFunc, req *http.Request) {
+		req.Header.Set(s3_constants.IfNoneMatch, "*")
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		require.Equal(t, http.StatusPreconditionFailed, rr.Code, "%s: %s", req.Method, rr.Body.String())
+		filer.mu.Lock()
+		defer filer.mu.Unlock()
+		require.Equal(t, "other", string(filer.entries["/buckets/"+bucket+"/uploads/dir"].Content), req.Method)
+	}
+
+	s3a, filer := newMultipartInitiateSSETestServer(t, nil)
+	storeOtherMarker(s3a, filer, "b")
+	put := httptest.NewRequest(http.MethodPut, "/b/uploads/dir/", bytes.NewReader([]byte("payload")))
+	check(filer, "b", s3a.PutObjectHandler, mux.SetURLVars(put, map[string]string{"bucket": "b", "object": "uploads/dir/"}))
+
+	s3a, filer = newPostAclWriterServer(t)
+	storeOtherMarker(s3a, filer, postAuthzBucket)
+	check(filer, postAuthzBucket, s3a.PostPolicyBucketHandler, newSignedPostRequestWithFile(t, "uploads/dir/", []byte("payload"), nil))
+}
+
 // A GET whose range the marker cannot satisfy answers 416 without the marker's
 // stored headers, which would describe a body the error does not have; an
 // accepted range answers them.
@@ -741,5 +904,46 @@ func TestGetDirectoryMarkerRangeErrorCarriesNoStoredHeaders(t *testing.T) {
 		}
 		require.Empty(t, rr.Header().Get("Content-Encoding"), "the range error carries the marker's Content-Encoding")
 		require.Nil(t, userMetadata(rr, "x-amz-meta-mode"))
+	}
+}
+
+// A marker answers the checksum it was stored with on GET and HEAD under
+// x-amz-checksum-mode: ENABLED, and not for a range or without the mode.
+func TestDirectoryMarkerReadAnswersItsStoredChecksum(t *testing.T) {
+	s3a, _, _ := newHeaderTestServer(t, "")
+	put := httptest.NewRequest(http.MethodPut, "/b/dir/", strings.NewReader("payload"))
+	put.Header.Set(s3_constants.AmzChecksumCRC32, "QixqFQ==")
+	put = mux.SetURLVars(put, map[string]string{"bucket": "b", "object": "dir/"})
+	rr := httptest.NewRecorder()
+	s3a.PutObjectHandler(rr, put)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	for _, tt := range []struct {
+		method, mode, rng, want string
+	}{
+		{http.MethodGet, "ENABLED", "", "QixqFQ=="},
+		{http.MethodHead, "ENABLED", "", "QixqFQ=="},
+		{http.MethodGet, "", "", ""},
+		{http.MethodGet, "ENABLED", "bytes=0-1", ""},
+	} {
+		req := httptest.NewRequest(tt.method, "/b/dir/", nil)
+		if tt.mode != "" {
+			req.Header.Set(s3_constants.AmzChecksumMode, tt.mode)
+		}
+		if tt.rng != "" {
+			req.Header.Set("Range", tt.rng)
+		}
+		req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "dir/"})
+		rr := httptest.NewRecorder()
+		if tt.method == http.MethodHead {
+			s3a.HeadObjectHandler(rr, req)
+		} else {
+			s3a.GetObjectHandler(rr, req)
+		}
+		require.Equal(t, 2, rr.Code/100, "%s %s: %s", tt.method, tt.rng, rr.Body.String())
+		require.Equal(t, tt.want, rr.Header().Get(s3_constants.AmzChecksumCRC32), "%s mode=%q range=%q", tt.method, tt.mode, tt.rng)
+		if tt.want != "" {
+			require.Equal(t, s3_constants.ChecksumTypeFullObject, rr.Header().Get(s3_constants.AmzChecksumType), tt.method)
+		}
 	}
 }
