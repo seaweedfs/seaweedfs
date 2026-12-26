@@ -502,7 +502,7 @@ func TestMoveLeavesALaterInodeAtTheName(t *testing.T) {
 			if directory {
 				table.MoveDirectory(found, "/tmp", "/tmp.1", has, time.Now().UnixNano())
 			} else {
-				table.MovePathOf(found, "/tmp", "/tmp.1")
+				table.MoveSeenPath(found, "/tmp", "/tmp.1")
 			}
 			want := util.FullPath("/tmp")
 			if found == has {

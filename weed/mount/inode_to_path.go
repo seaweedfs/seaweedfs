@@ -1026,10 +1026,10 @@ func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath, fileInode u
 	return i.movePath(sourcePath, targetPath, fileInode)
 }
 
-// MovePathOf is MovePath while sourcePath is inode's, or no inode's when inode
+// MoveSeenPath is MovePath while sourcePath is inode's, or no inode's when inode
 // is 0. Checked and moved under one lock: an inode that got the name since the
 // caller looked has a later file, and stays.
-func (i *InodeToPath) MovePathOf(inode uint64, sourcePath, targetPath util.FullPath) (targetInode uint64) {
+func (i *InodeToPath) MoveSeenPath(inode uint64, sourcePath, targetPath util.FullPath) (targetInode uint64) {
 	i.Lock()
 	defer i.Unlock()
 	if current, found := i.path2inode[sourcePath]; found && current != inode {
@@ -1043,7 +1043,7 @@ func (i *InodeToPath) MovePathOf(inode uint64, sourcePath, targetPath util.FullP
 // mount to tell a late event.
 const clockSlack = time.Second
 
-// MoveDirectory is MovePathOf for a directory another mount renamed at tsNs, one
+// MoveDirectory is MoveSeenPath for a directory another mount renamed at tsNs, one
 // stored with the number fileInode. If another was seen at sourcePath since,
 // that one stays, and moved is false. One seen long before tells nothing: the
 // name can have changed hands without a lookup here. targetInode had the new

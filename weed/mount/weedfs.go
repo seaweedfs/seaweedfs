@@ -1416,7 +1416,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 				mover = fileInode
 			}
 			done = wfs.moveUnopened(mover, invalidation.Path, func() {
-				replacedInode = wfs.inodeToPath.MovePathOf(mover, invalidation.Path, invalidation.RenamedTo)
+				replacedInode = wfs.inodeToPath.MoveSeenPath(mover, invalidation.Path, invalidation.RenamedTo)
 			})
 		}
 		if done {
