@@ -168,7 +168,8 @@ func (v *Volume) CutIndexToDat() (cut int64, err error) {
 
 	reload := func(readOnly bool) error {
 		v.noWriteLock.Lock()
-		v.noWriteOrDelete = readOnly
+		_, _, quarantined := v.getIoErrorState()
+		v.noWriteOrDelete = readOnly || quarantined
 		v.noWriteLock.Unlock()
 		return v.load(true, false, v.needleMapKind, 0, v.Version())
 	}
