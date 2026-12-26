@@ -127,6 +127,8 @@ func TestCopyNamedTwice(t *testing.T) {
 	for _, next := range []BucketShard{
 		{Bucket: "b", Owner: "f1", Copies: []string{"f2", "f3", "f2"}},
 		{Bucket: "b", Owner: "f1", Copies: []string{"f2"}, UpToDate: []string{"f2", "f2"}},
+		{Bucket: "b", Owner: "f1", Copies: []string{"f2:1", "f2:1.2"}},
+		{Bucket: "b", Owner: "f1:1", Copies: []string{"f1:1.2"}},
 	} {
 		if _, err := (&BucketShards{}).Check(next, true); err == nil {
 			t.Errorf("accepted %+v", next)
