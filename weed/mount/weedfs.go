@@ -235,8 +235,10 @@ type WFS struct {
 	posixLostKeys     sync.Map           // keys whose lock loss was already reported, see notePosixLockLoss
 	// routedLockWaiters counts SetLkw calls polling the filer for a routed lock.
 	routedLockWaiters atomic.Int64
-	// asyncCreates counts file creates being sent to the filer in the background.
-	asyncCreates atomic.Int64
+	// asyncCreates counts file creates being sent to the filer in the background,
+	// and asyncCreating has the inode numbers of their files.
+	asyncCreates  atomic.Int64
+	asyncCreating sync.Map
 	// handoverMetaTsNs, set by ImportHandoverState, is the log position the
 	// metadata subscription resumes from instead of the start time.
 	handoverMetaTsNs  int64

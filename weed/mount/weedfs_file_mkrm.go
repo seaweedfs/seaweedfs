@@ -243,17 +243,28 @@ func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode ui
 	if now == path || number == 0 {
 		return path, true
 	}
-	pending := wfs.option.WritebackCache && wfs.asyncCreates.Load() > 0
 	names := []util.FullPath{path}
 	if status == fuse.OK {
 		names = []util.FullPath{now, path}
 	}
-	for _, at := range names {
-		if entry, _, err := wfs.lookupEntryOnFiler(ctx, at); err == nil && entry.GetAttributes().GetInode() == number {
-			return at, true
+	sending := func() bool {
+		_, sending := wfs.asyncCreating.Load(number)
+		return sending
+	}
+	for pending := sending(); ; {
+		for _, at := range names {
+			if entry, _, err := wfs.lookupEntryOnFiler(ctx, at); err == nil && entry.GetAttributes().GetInode() == number {
+				return at, true
+			}
+		}
+		if !pending {
+			return path, false
+		}
+		// Sent while it was looked for: look again.
+		if pending = sending(); pending {
+			return path, true
 		}
 	}
-	return path, pending
 }
 
 // installOverHandle has the file created at path take over fh, the handle its
@@ -1141,9 +1152,12 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 	requestEntry := proto.Clone(entry).(*filer_pb.Entry)
 	dirInode, _ := wfs.inodeToPath.GetInode(dirFullPath)
 	entryPath := dirFullPath.Child(entry.Name)
+	number := entry.GetAttributes().GetInode()
 	wfs.asyncCreates.Add(1)
+	wfs.asyncCreating.Store(number, struct{}{})
 	go func() {
 		defer wfs.asyncCreates.Add(-1)
+		defer wfs.asyncCreating.Delete(number)
 		wfs.mapPbIdFromLocalToFiler(requestEntry)
 		inode := requestEntry.GetAttributes().GetInode()
 		// Held against a rename of the directory, as by the call that made the

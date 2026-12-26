@@ -509,6 +509,52 @@ func TestCreateOfItsPublishedFileRenamedTwiceMeanwhile(t *testing.T) {
 	}
 }
 
+// The background create of the file reaches the filer while the create looks
+// for it, and another mount renames it twice before that lookup: the create
+// looks again rather than take it for one still on its way.
+func TestCreateOfAFileSentAndRenamedWhileLookedFor(t *testing.T) {
+	r := newLateRename(t, false)
+	r.wfs.option.EagerFilerCreate = true
+	r.wfs.option.WritebackCache = true
+	arrived, release := make(chan struct{}), make(chan struct{})
+	r.fake.beforeCreate = func() {
+		close(arrived)
+		r.fake.mu.Unlock()
+		<-release
+		r.fake.mu.Lock()
+	}
+	var named atomic.Bool
+	r.whenNamed(func() {
+		<-arrived
+		r.deliver()
+		named.Store(true)
+	})
+	var once sync.Once
+	r.fake.onLookup(func(_ context.Context, name string) {
+		if name != "tmp" || !named.Load() {
+			return
+		}
+		once.Do(func() {
+			close(release)
+			for r.wfs.asyncCreates.Load() != 0 {
+				time.Sleep(time.Millisecond)
+			}
+			r.fake.mu.Lock()
+			defer r.fake.mu.Unlock()
+			entry := r.fake.resolve("tmp")
+			delete(r.fake.records, "tmp")
+			r.fake.store(&filer_pb.Entry{Name: "tmp.3", Chunks: entry.Chunks, Attributes: entry.Attributes})
+		})
+	})
+	in := &fuse.CreateIn{InHeader: rootCaller(), Flags: syscall.O_WRONLY | syscall.O_CREAT | syscall.O_EXCL, Mode: 0o600}
+	if code := r.wfs.Create(make(chan struct{}), in, "tmp", &fuse.CreateOut{}); code != fuse.EIO {
+		t.Fatalf("create: %v, want EIO", code)
+	}
+	if inode, found := r.wfs.inodeToPath.GetInode("/tmp"); found {
+		t.Errorf("/tmp leads to inode %d, which nobody refers to", inode)
+	}
+}
+
 // A create that lost the name to the event is over when its caller gave up.
 func TestInterruptedCreateDoesNotTryAgain(t *testing.T) {
 	for what, flags := range map[string]uint32{"deferred": syscall.O_TRUNC, "exclusive": syscall.O_EXCL} {
