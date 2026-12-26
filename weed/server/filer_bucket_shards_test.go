@@ -411,6 +411,20 @@ func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "newrecord", string(value))
 
-	_, err = old.KvGet(withIncomingShardVersion(ctx, "0"), &filer_pb.KvGetRequest{Key: id})
+	_, err = old.KvGet(withIncomingShardVersion(ctx, "1"), &filer_pb.KvGetRequest{Key: id})
 	require.True(t, filer_pb.IsNotWriteOwner(err), "%v", err)
+
+	// a filer without the row of the link asks all owners, and learns of the next
+	stranger := newShardTestFiler(t, address)
+	stranger.option.Host = pb.ServerAddress(strings.Replace(string(stranger.option.Host), ":1.", ":4.", 1))
+	stranger.bucketShards.update(&master_pb.LeaseBucketShardsResponse{TableVersion: 1, Shards: []*master_pb.BucketShard{{Bucket: "b", Version: 1, Owner: string(old.option.Host)}}}, time.Now())
+	value, err = stranger.linkRecordAtOwner(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "newrecord", string(value))
+
+	// the old owner still has the row of a record that the owner removed
+	require.NoError(t, next.filer.Store.KvDelete(filer.WithKvPath(ctx, "/buckets/b/f"), id))
+	resp, err := old.KvGet(withIncomingShardVersion(ctx, "2"), &filer_pb.KvGetRequest{Key: id})
+	require.NoError(t, err)
+	require.Empty(t, resp.Value)
 }

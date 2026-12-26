@@ -345,9 +345,19 @@ func (fs *FilerServer) linkRecordAtOwner(ctx context.Context, key []byte) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	shard, _, _ := fs.bucketShards.get(bucket)
-	if _, isForwarded := forwardedShardVersion(ctx); isForwarded && shard == nil {
-		return nil, filer.ErrKvNotFound
+	shard, _, version := fs.bucketShards.get(bucket)
+	if asked, isForwarded := forwardedShardVersion(ctx); isForwarded {
+		if version < asked {
+			if err = fs.renewBucketLease(ctx); err != nil {
+				return nil, err
+			}
+			shard, _, _ = fs.bucketShards.get(bucket)
+		}
+		// the caller knows this owner, and asks it as well
+		isKnown := shard.GetVersion() <= asked && !pb.ServerAddress(shard.GetOwner()).Equals(fs.option.Host)
+		if shard == nil || isKnown {
+			return nil, filer.ErrKvNotFound
+		}
 	}
 	var value []byte
 	if bucket != "" {
@@ -363,8 +373,18 @@ func (fs *FilerServer) linkRecordAtOwner(ctx context.Context, key []byte) ([]byt
 		})
 		return value, err
 	}
-	if value, err = fs.linkRecordElsewhere(withForwardedShardVersion(ctx, 0), key, fs.bucketShards.owners()); len(value) > 0 {
-		return value, nil
+	for {
+		value, err = fs.linkRecordElsewhere(withForwardedShardVersion(ctx, version), key, fs.bucketShards.owners())
+		if len(value) > 0 {
+			return value, nil
+		}
+		if !filer_pb.IsNotWriteOwner(err) || fs.renewBucketLease(ctx) != nil {
+			break
+		}
+		asked := version
+		if _, _, version = fs.bucketShards.get(bucket); version == asked {
+			break
+		}
 	}
 	value, localErr := fs.filer.Store.KvGet(ctx, key)
 	if err != nil && errors.Is(localErr, filer.ErrKvNotFound) {
