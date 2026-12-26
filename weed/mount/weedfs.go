@@ -197,8 +197,11 @@ type WFS struct {
 	// filerCaps is what the filer's GetFilerConfiguration advertised; nil
 	// until a read succeeds (see filerHasCapability). filerCapsNow is the same
 	// for what no reply confirms (see filerNowHas).
-	filerCaps             atomic.Pointer[filerCapabilities]
-	filerCapsNow          atomic.Pointer[filerCapabilities]
+	filerCaps    atomic.Pointer[filerCapabilities]
+	filerCapsNow atomic.Pointer[filerCapabilities]
+	// answersTell is set once an answer to a change carried its event, as it does
+	// from any filer but one before 4.16.
+	answersTell           atomic.Bool
 	filerStores           sync.Map // filer address -> *knownFilerStore (see filerStore)
 	option                *Option
 	metaCache             *meta_cache.MetaCache
@@ -1896,26 +1899,32 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 			wfs.markHandleReplaced(over.inode, invalidation)
 		}
 	}
-	fh := wfs.fhMap.FindRenamedTo(invalidation.Path)
-	if fh == nil {
-		return
+	for _, fh := range wfs.fhMap.NotedAt(invalidation.Path) {
+		if fh.holdsFileOf(invalidation) && wfs.followFromNote(fh, invalidation) {
+			return
+		}
 	}
-	lock := wfs.fhLockTable.AcquireLock("followFromTakenName", fh.fh, util.ExclusiveLock)
+}
+
+// followFromNote applies the rename or the delete to one handle noted by the
+// event's path, and reports whether that handle's file is the one it is about.
+func (wfs *WFS) followFromNote(fh *FileHandle, invalidation meta_cache.EntryInvalidation) bool {
+	lock := wfs.fhLockTable.AcquireLock("followFromNote", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	fh.entryLock.Lock()
 	defer fh.entryLock.Unlock()
 	if !wfs.followedOnlyTo(fh, invalidation.Path, invalidation.TsNs) || !fh.holdsFileOf(invalidation) {
-		return
+		return false
 	}
 	if invalidation.Deleted {
 		fh.isDeleted = true
 		fh.deleteEpoch++
 		wfs.dropNameLease(fh)
-		return
+		return true
 	}
 	wfs.followRename(fh, invalidation.RenamedTo, invalidation.TsNs)
 	if !wfs.noteRenamedTo(fh, invalidation.RenamedTo, invalidation.TsNs) {
-		return
+		return true
 	}
 	// The rename destroyed a file looked up at the new name, as MovePath has
 	// it. One open there has a handle that tells.
@@ -1925,6 +1934,7 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 		}
 	}
 	wfs.inodeToPath.AddAlias(fh.inode, invalidation.RenamedTo)
+	return true
 }
 
 // noteRenamedTo notes the handle by the name the rename at tsNs brought its file
@@ -2197,20 +2207,35 @@ func isLinkOf(linked, base *filer_pb.Entry) bool {
 }
 
 // releaseDeletedName takes path, where a create found nothing, off an inode
-// that must not share it with the new file. One whose open handle is marked
-// deleted has its flushes skipped, and one with another name lives on there: a
-// peer removed this one, and the event has not arrived. The create then gets an
-// inode and a handle of its own.
+// that must not share it with the new file: one whose file was removed, here or
+// by a peer, one a peer renamed away, or one with another name, which lives on
+// there. The event of a peer may not have arrived. The create then gets an inode
+// and a handle of its own. A file made here and not on the filer yet keeps the
+// name.
 func (wfs *WFS) releaseDeletedName(path util.FullPath) {
 	inode, found := wfs.inodeToPath.GetInode(path)
 	if !found {
 		return
 	}
-	if fh, open := wfs.fhMap.FindFileHandle(inode); open && wfs.handleDeleted(fh) {
-		wfs.inodeToPath.RemovePathOf(inode, path)
+	if _, survives := wfs.inodeToPath.RemoveAliasOf(inode, path); survives {
 		return
 	}
-	wfs.inodeToPath.RemoveAliasOf(inode, path)
+	fh, open := wfs.fhMap.FindFileHandle(inode)
+	if !open {
+		return
+	}
+	lock := wfs.fhLockTable.AcquireLock("releaseDeletedName", fh.fh, util.ExclusiveLock)
+	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+	if !fh.isDeleted {
+		base := fh.baseEntry.Load()
+		if base == nil {
+			return
+		}
+		if !wfs.leaveLastName(fh, base.HardLinkId) {
+			wfs.noteTakenName(fh, path)
+		}
+	}
+	wfs.inodeToPath.RemovePathOf(inode, path)
 }
 
 func (wfs *WFS) LookupFn() wdclient.LookupFileIdFunctionType {

@@ -2400,8 +2400,8 @@ func TestPeerInvalidationLeavesAnotherInodesHardLinks(t *testing.T) {
 			if paths := wfs.inodeToPath.GetAllPaths(other); len(paths) != 2 {
 				t.Errorf("other inode's paths %v, want both hard links", paths)
 			}
-			if fh.savedDir != "/dir" || fh.savedName != "renamed" {
-				t.Errorf("handle followed another inode's alias: saved path %s/%s", fh.savedDir, fh.savedName)
+			if saved := fh.lastKnownPath(); saved != "/dir/renamed" {
+				t.Errorf("handle followed another inode's alias: saved path %s", saved)
 			}
 			if string(fh.linkRefresh) != string(base.HardLinkId) {
 				t.Errorf("linkRefresh %v, want %v: a peer took a name from the handle's file", fh.linkRefresh, base.HardLinkId)

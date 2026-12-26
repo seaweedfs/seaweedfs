@@ -452,7 +452,8 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 			return csiEncryptedWriteError(err)
 		}
 	}
-	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq)
+	var answerLost atomic.Bool
+	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq, &answerLost)
 	if err != nil {
 		unlockHandle()
 		glog.V(0).Infof("remove %s: %v", entryFullPath, err)
@@ -464,7 +465,9 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 		old := resp.GetMetadataEvent().GetEventNotification().GetOldEntry()
 		link := openHandle.hardLinkIdIn(old)
 		last := bytes.Equal(old.GetHardLinkId(), link) && old.GetHardLinkCounter() <= 1
-		if last || !wfs.leaveLastName(openHandle, link) {
+		if len(link) == 0 && wfs.removedAnother(openHandle, resp, answerLost.Load()) {
+			wfs.noteTakenName(openHandle, entryFullPath)
+		} else if last || !wfs.leaveLastName(openHandle, link) {
 			deleteEpoch = markDeleted()
 		}
 	}
@@ -602,6 +605,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	glog.V(1).Infof("createFile: %s", entryFullPath)
 	var answerLost atomic.Bool
 	resp, err := wfs.streamCreateEntry(context.Background(), request, &answerLost)
+	wfs.noteAnswer(resp)
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
 		if stored, tsNs := wfs.ownExclusiveCreate(dirFullPath, newEntry); stored != nil {
 			glog.V(0).Infof("createFile %s: %v, but the file is this create's own: its answer was lost", entryFullPath, err)

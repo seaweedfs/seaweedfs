@@ -69,8 +69,10 @@ type FileHandle struct {
 	asyncFlushPending     atomic.Bool // set in writebackCache mode to defer flush to Release
 	asyncFlushUid         uint32      // saved uid for deferred metadata flush
 	asyncFlushGid         uint32      // saved gid for deferred metadata flush
-	savedDir              string      // last known parent path if inode-to-path state is forgotten
-	savedName             string      // last known file name if inode-to-path state is forgotten
+	// savedPath is the last known path, for when the inode-to-path state is
+	// forgotten. An event can change it while an upload or a flush that waits
+	// for the event reads it without the handle's lock.
+	savedPath atomic.Pointer[util.FullPath]
 
 	isDeleted bool
 	// deleteEpoch counts the times isDeleted was raised, all of them under the
@@ -195,8 +197,13 @@ func (fh *FileHandle) FullPath() util.FullPath {
 	if fp, status := fh.wfs.inodeToPath.GetPath(fh.inode); status == fuse.OK {
 		return fp
 	}
-	if fh.savedName != "" {
-		return util.FullPath(fh.savedDir).Child(fh.savedName)
+	return fh.lastKnownPath()
+}
+
+// lastKnownPath is the path that RememberPath was last given, or "".
+func (fh *FileHandle) lastKnownPath() util.FullPath {
+	if saved := fh.savedPath.Load(); saved != nil {
+		return *saved
 	}
 	return ""
 }
@@ -205,7 +212,9 @@ func (fh *FileHandle) RememberPath(fullPath util.FullPath) {
 	if fullPath == "" {
 		return
 	}
-	fh.savedDir, fh.savedName = fullPath.DirAndName()
+	dir, name := fullPath.DirAndName()
+	saved := util.FullPath(dir).Child(name)
+	fh.savedPath.Store(&saved)
 	if fh.wfs != nil {
 		fh.wfs.exportedHandles.RememberPath(fh.inode, fullPath)
 	}
