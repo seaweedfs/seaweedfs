@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 // Another mount renames /tmp to /tmp.1, and /tmp is created here before the
@@ -302,6 +303,36 @@ func TestCreateOfItsFileRenamedTwiceMeanwhile(t *testing.T) {
 		delete(r.fake.records, "tmp.2")
 		r.fake.store(&filer_pb.Entry{Name: "tmp.3", Chunks: entry.Chunks, Attributes: entry.Attributes})
 		r.fake.mu.Unlock()
+	})
+	in := &fuse.CreateIn{InHeader: rootCaller(), Flags: syscall.O_WRONLY | syscall.O_CREAT | syscall.O_EXCL, Mode: 0o600}
+	if code := r.wfs.Create(make(chan struct{}), in, "tmp", &fuse.CreateOut{}); code != fuse.EIO {
+		t.Fatalf("create: %v, want EIO", code)
+	}
+	if inode, found := r.wfs.inodeToPath.GetInode("/tmp"); found {
+		t.Errorf("/tmp leads to inode %d, which nobody refers to", inode)
+	}
+}
+
+// The file is renamed before the create has opened it, and is open here at its
+// new name when the event of that comes, which takes the name off the create's
+// inode: the create does not open the file at the name it left.
+func TestCreateOfItsFileOpenAtItsNewName(t *testing.T) {
+	r := newLateRename(t, false)
+	r.deliver()
+	r.whenNamed(func() {
+		r.fake.mu.Lock()
+		entry := r.fake.resolve("tmp")
+		delete(r.fake.records, "tmp")
+		moved := r.fake.store(&filer_pb.Entry{Name: "tmp.2", Chunks: entry.Chunks, Attributes: entry.Attributes})
+		event := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: r.fake.stamp,
+			EventNotification: &filer_pb.EventNotification{OldEntry: entry, NewEntry: moved, NewParentPath: "/", Signatures: []int32{77}}}
+		stored := proto.Clone(moved).(*filer_pb.Entry)
+		r.fake.mu.Unlock()
+		inode := r.wfs.inodeToPath.Lookup("/tmp.2", stored.Attributes.Crtime, false, false, stored.Attributes.Inode, true)
+		opened, _, _, _ := r.wfs.fhMap.AcquireFileHandle(r.wfs, inode, stored, event.TsNs, 0)
+		opened.RememberPath("/tmp.2")
+		r.Cleanup(func() { r.wfs.ReleaseHandle(opened.fh) })
+		deliverPeerDelete(r.T, r.wfs, event)
 	})
 	in := &fuse.CreateIn{InHeader: rootCaller(), Flags: syscall.O_WRONLY | syscall.O_CREAT | syscall.O_EXCL, Mode: 0o600}
 	if code := r.wfs.Create(make(chan struct{}), in, "tmp", &fuse.CreateOut{}); code != fuse.EIO {
