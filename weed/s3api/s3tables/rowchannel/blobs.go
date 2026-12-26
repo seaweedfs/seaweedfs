@@ -53,15 +53,15 @@ type volumeBlobs struct {
 }
 
 func (v volumeBlobs) put(ctx context.Context, fullPath string, at placement, content []byte) ([]*filer_pb.FileChunk, func(), error) {
-	var digest string
+	var conf *filer_pb.GetFilerConfigurationResponse
 	if err := v.filer.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		var err error
-		digest, err = filer_pb.ReadFilerDigest(ctx, client)
+		conf, err = client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 		return err
 	}); err != nil {
-		return nil, nil, fmt.Errorf("read filer digest: %w", err)
+		return nil, nil, fmt.Errorf("read filer configuration: %w", err)
 	}
-	if err := util.CheckDigest(digest); err != nil {
+	if err := util.CheckDigest(conf.Digest); err != nil {
 		return nil, nil, fmt.Errorf("filer digest: %w", err)
 	}
 	// the volume and write token of each assigned file ID, to delete it
@@ -104,7 +104,8 @@ func (v volumeBlobs) put(ctx context.Context, fullPath string, at placement, con
 		Collection:  at.collection,
 		Replication: at.replication,
 		AssignFunc:  assign,
-		Digest:      digest,
+		Digest:      conf.Digest,
+		Cipher:      conf.Cipher,
 		SkipMd5Hash: true,
 	})
 	var chunks []*filer_pb.FileChunk
