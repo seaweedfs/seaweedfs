@@ -87,10 +87,10 @@ func TestCompareVersionIds_MixedFormatEqualTimestampReturnsZero(t *testing.T) {
 	newHex := uintToHex16(new_)
 	// Sanity: new_ must be above the threshold, otherwise it'd be parsed
 	// as old-format and the test wouldn't exercise the mixed branch.
-	if !isNewFormatVersionId(newHex) {
+	if !IsInvertedVersionID(newHex) {
 		t.Fatalf("constructed new-format prefix %q didn't classify as new", newHex)
 	}
-	if isNewFormatVersionId(oldHex) {
+	if IsInvertedVersionID(oldHex) {
 		t.Fatalf("constructed old-format prefix %q classified as new", oldHex)
 	}
 	assert.Equal(t, 0, CompareVersionIds(newHex, oldHex), "mixed-format equal timestamps must be 0")
@@ -100,31 +100,31 @@ func TestIsNewFormatVersionId_TooShortRejected(t *testing.T) {
 	// Strings shorter than 16 chars can't carry a hex timestamp prefix;
 	// they must classify as old-format so getVersionTimestamp returns 0
 	// rather than panic on slice bounds.
-	assert.False(t, isNewFormatVersionId(""))
-	assert.False(t, isNewFormatVersionId("4123"))
-	assert.False(t, isNewFormatVersionId("4123456789abcde")) // 15 chars
+	assert.False(t, IsInvertedVersionID(""))
+	assert.False(t, IsInvertedVersionID("4123"))
+	assert.False(t, IsInvertedVersionID("4123456789abcde")) // 15 chars
 }
 
 func TestIsNewFormatVersionId_NullRejected(t *testing.T) {
-	assert.False(t, isNewFormatVersionId("null"))
+	assert.False(t, IsInvertedVersionID("null"))
 }
 
 func TestIsNewFormatVersionId_NonHexRejected(t *testing.T) {
 	// Parse failure on the 16-char prefix means the comparator falls
 	// back to old-format treatment. Non-hex characters or surrounding
 	// whitespace must reject without erroring out.
-	assert.False(t, isNewFormatVersionId("zzzzzzzzzzzzzzzz"))
-	assert.False(t, isNewFormatVersionId("0xff000000000000")) // "0x" prefix breaks ParseUint base-16
-	assert.False(t, isNewFormatVersionId("ABC GHIJKLMNOPQR")) // space mid-string
+	assert.False(t, IsInvertedVersionID("zzzzzzzzzzzzzzzz"))
+	assert.False(t, IsInvertedVersionID("0xff000000000000")) // "0x" prefix breaks ParseUint base-16
+	assert.False(t, IsInvertedVersionID("ABC GHIJKLMNOPQR")) // space mid-string
 }
 
 func TestIsNewFormatVersionId_ThresholdBoundary(t *testing.T) {
 	// versionIdFormatThreshold = 0x4000000000000000. The check is
 	// strictly greater than, so the threshold value itself must
 	// classify as old-format.
-	assert.False(t, isNewFormatVersionId("4000000000000000"), "exactly at threshold is old")
-	assert.True(t, isNewFormatVersionId("4000000000000001"), "one above threshold is new")
-	assert.False(t, isNewFormatVersionId("3fffffffffffffff"), "one below threshold is old")
+	assert.False(t, IsInvertedVersionID("4000000000000000"), "exactly at threshold is old")
+	assert.True(t, IsInvertedVersionID("4000000000000001"), "one above threshold is new")
+	assert.False(t, IsInvertedVersionID("3fffffffffffffff"), "one below threshold is old")
 }
 
 func TestGetVersionTimestamp_ReturnsZeroOnMalformed(t *testing.T) {

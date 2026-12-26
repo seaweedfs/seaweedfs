@@ -26,6 +26,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	s3_constants "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -345,7 +346,7 @@ func (s3a *S3ApiServer) createNullDeleteMarker(bucket, object string) error {
 	versionsDir := bucketDir + "/" + cleanObject + s3_constants.VersionsFolder
 	versionFileName := s3a.getVersionFileName("null")
 
-	mtime := time.Now().Unix()
+	now := time.Now()
 	markerExtended := map[string][]byte{
 		s3_constants.ExtVersionIdKey:    []byte("null"),
 		s3_constants.ExtDeleteMarkerKey: []byte("true"),
@@ -356,7 +357,8 @@ func (s3a *S3ApiServer) createNullDeleteMarker(bucket, object string) error {
 		if entry.Attributes == nil {
 			entry.Attributes = &filer_pb.FuseAttributes{}
 		}
-		entry.Attributes.Mtime = mtime
+		entry.Attributes.Mtime = now.Unix()
+		entry.Attributes.MtimeNs = int32(now.Nanosecond())
 		if entry.Extended == nil {
 			entry.Extended = make(map[string][]byte)
 		}
@@ -370,7 +372,7 @@ func (s3a *S3ApiServer) createNullDeleteMarker(bucket, object string) error {
 	markerEntry := &filer_pb.Entry{
 		Name:        versionFileName,
 		IsDirectory: false,
-		Attributes:  &filer_pb.FuseAttributes{Mtime: mtime},
+		Attributes:  &filer_pb.FuseAttributes{Mtime: now.Unix(), MtimeNs: int32(now.Nanosecond())},
 		Extended:    markerExtended,
 	}
 	if err := s3a.updateLatestVersionInDirectory(bucket, cleanObject, "null", versionFileName, markerEntry); err != nil {
@@ -1627,7 +1629,7 @@ func (s3a *S3ApiServer) repointLatestBeforeDeletion(ctx context.Context, bucket,
 			if vid == versionIdToDelete {
 				continue
 			}
-			if newLatestVersionId == "" || compareVersionIds(vid, newLatestVersionId) < 0 {
+			if newLatestVersionId == "" || newerVersionEntry(entry, vid, newLatestEntry, newLatestVersionId) {
 				newLatestEntry = entry
 				newLatestVersionId = vid
 				newLatestVersionFile = entry.Name
@@ -1895,7 +1897,7 @@ func (s3a *S3ApiServer) updateLatestVersionAfterDeletion(ctx context.Context, bu
 		}
 		totalEntries += len(entries)
 		if pageEntry, pageId, pageFile, pageDM := selectLatestVersion(entries); pageEntry != nil {
-			if latestVersionEntry == nil || compareVersionIds(pageId, latestVersionId) < 0 {
+			if latestVersionEntry == nil || newerVersionEntry(pageEntry, pageId, latestVersionEntry, latestVersionId) {
 				latestVersionEntry = pageEntry
 				latestVersionId = pageId
 				latestVersionFileName = pageFile
@@ -2374,6 +2376,22 @@ func versionIdFromEntry(entry *filer_pb.Entry) string {
 	return ""
 }
 
+// A retained v_null has no timestamp in its ID. When choosing a successor
+// after deletion, rank the marker at its creation time, including across pages.
+func newerVersionEntry(a *filer_pb.Entry, aID string, b *filer_pb.Entry, bID string) bool {
+	markerAfter := func(marker *filer_pb.Entry, id string) bool {
+		attr := marker.GetAttributes()
+		return s3lifecycle.NullMarkerNewerThan(time.Unix(attr.GetMtime(), int64(attr.GetMtimeNs())), id)
+	}
+	if aID == "null" {
+		return markerAfter(a, bID)
+	}
+	if bID == "null" {
+		return !markerAfter(b, aID)
+	}
+	return compareVersionIds(aID, bID) < 0
+}
+
 // selectLatestVersion returns the chronologically newest entry with a version
 // id, including delete markers. isDeleteMarker reflects whether the selected
 // entry is a delete marker. Returns nil for latestEntry when the directory
@@ -2390,8 +2408,7 @@ func selectLatestVersion(entries []*filer_pb.Entry) (latestEntry *filer_pb.Entry
 			continue
 		}
 
-		// compareVersionIds returns negative when the first arg is newer
-		if latestVersionId == "" || compareVersionIds(versionId, latestVersionId) < 0 {
+		if latestVersionId == "" || newerVersionEntry(entry, versionId, latestEntry, latestVersionId) {
 			latestVersionId = versionId
 			latestVersionFileName = entry.Name
 			latestEntry = entry
@@ -2430,7 +2447,7 @@ func scanLatestVersionEntry(list entryLister, versionsDir string) (latestEntry *
 			return nil, "", "", false, fmt.Errorf("list %s: %w", versionsDir, listErr)
 		}
 		if pageEntry, pageId, pageFile, pageDM := selectLatestVersion(entries); pageEntry != nil {
-			if latestEntry == nil || compareVersionIds(pageId, latestVersionId) < 0 {
+			if latestEntry == nil || newerVersionEntry(pageEntry, pageId, latestEntry, latestVersionId) {
 				latestEntry = pageEntry
 				latestVersionId = pageId
 				latestVersionFileName = pageFile

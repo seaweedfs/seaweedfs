@@ -1527,28 +1527,31 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 	// With an exclusion, the first child may have to be skipped.
 	dir := util.FullPath(rc.ScanDir)
 	ordered := fs.filer.ListsInNameOrder(dir)
-	// A suspended DELETE leaves v_null, which sorts after every numbered
-	// version. A previous write may also have mixed raw and inverted IDs.
-	// Rank S3 writes by version time in these cases, keeping the one-entry
-	// fast path for ordered inverted histories and the caller's deletion order.
-	versionWrite := rc.NameToKey == s3_constants.ExtLatestVersionFileNameKey && rc.ExcludeName == ""
-	byVersion := versionWrite && (rc.Descending || !ordered || priorName == "v_null")
+	s3Versions := rc.NameToKey == s3_constants.ExtLatestVersionFileNameKey
+	// A legacy write may exclude v_null to work with name-only owners.
+	// Unlike a guarded delete it retains and demotes the excluded marker.
+	retainMarker := s3Versions && rc.ExcludeName == "v_null" && rc.OnlyIfCurrentName == ""
 	limit := int64(math.MaxInt32)
-	if ordered && !rc.Descending && rc.ExcludeName == "" && !byVersion {
+	if ordered && !rc.Descending && rc.ExcludeName == "" {
 		limit = 1
 	}
 	var chosen *filer.Entry
 	var chosenID string
-	_, listErr := fs.filer.StreamListDirectoryEntries(ctx, dir, "", false, limit, "", "", "", func(entry *filer.Entry) (bool, error) {
+	visit := func(entry *filer.Entry) (bool, error) {
 		if rc.ExcludeName != "" && entry.Name() == rc.ExcludeName {
 			return true, nil
 		}
-		if byVersion {
+		if s3Versions {
 			id, ok := strings.CutPrefix(entry.Name(), "v_")
-			if ok && id != "" && !entry.IsDirectory() && (chosen == nil || s3lifecycle.CompareVersionIds(id, chosenID) < 0) {
+			if !ok || id == "" || entry.IsDirectory() {
+				return true, nil
+			}
+			if chosen == nil || s3lifecycle.CompareVersionIds(id, chosenID) < 0 {
 				chosen, chosenID = entry, id
 			}
-			return true, nil
+			// All raw IDs precede all inverted IDs. The first inverted ID
+			// is the newest of its group, even in a mixed history.
+			return !ordered || !s3lifecycle.IsInvertedVersionID(id), nil
 		}
 		if ordered {
 			chosen = entry
@@ -1560,9 +1563,29 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 			chosen = entry
 		}
 		return true, nil
-	})
-	if listErr != nil {
-		return nil, listErr
+	}
+	last, err := fs.filer.StreamListDirectoryEntries(ctx, dir, "", false, limit, "", "", "", visit)
+	if err != nil {
+		return nil, err
+	}
+	// An inverted write normally needs just one entry. Continue past a
+	// legacy prefix or an unrelated child that sorted before the versions.
+	if s3Versions && limit == 1 && last != "" && !s3lifecycle.IsInvertedVersionID(chosenID) {
+		if _, err := fs.filer.StreamListDirectoryEntries(ctx, dir, last, false, math.MaxInt32, "", "", "", visit); err != nil {
+			return nil, err
+		}
+	}
+	// Deleting a numbered current version can uncover a suspended marker
+	// between two numbered versions. Look it up directly so an ordered
+	// store need not walk the entire inverted history to reach v_null.
+	if s3Versions && rc.ExcludeName != "" && rc.ExcludeName != "v_null" && chosen != nil && chosenID != "null" {
+		marker, err := fs.filer.FindEntry(ctx, dir.Child("v_null"))
+		if err != nil && err != filer_pb.ErrNotFound {
+			return nil, err
+		}
+		if marker != nil && s3lifecycle.NullMarkerNewerThan(marker.Mtime, chosenID) {
+			chosen = marker
+		}
 	}
 
 	cleared := []string{rc.NameToKey, rc.SizeToKey, rc.MtimeToKey}
@@ -1624,7 +1647,7 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		newName = chosen.Name()
 	}
 	var stampErr error
-	if rc.DemoteKey != "" && priorName != "" && priorName != newName && priorName != rc.ExcludeName {
+	if rc.DemoteKey != "" && priorName != "" && priorName != newName && (priorName != rc.ExcludeName || retainMarker) {
 		stampRetry, stampErr = fs.setDemoteStamp(ctx, pointerPath, rc, priorName, rc.DemoteValue, newName, fromOtherCluster, signatures)
 	}
 

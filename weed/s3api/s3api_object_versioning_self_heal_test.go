@@ -25,6 +25,33 @@ func newVersionEntry(name, versionId string, isDeleteMarker bool) *filer_pb.Entr
 	}
 }
 
+func TestScanLatestVersionEntryNullMarkerAcrossPages(t *testing.T) {
+	stamp := time.Unix(1700000000, 500)
+	marker := newVersionEntry("v_null", "null", true)
+	marker.Attributes.Mtime = stamp.Unix()
+	marker.Attributes.MtimeNs = int32(stamp.Nanosecond())
+	before := createNewFormatVersionId(stamp.UnixNano() - 100)
+	after := createOldFormatVersionId(stamp.UnixNano() + 100)
+	for _, tc := range []struct {
+		first, second *filer_pb.Entry
+		want          string
+	}{
+		{newVersionEntry("v_"+before, before, false), marker, "null"},
+		{marker, newVersionEntry("v_"+after, after, false), after},
+	} {
+		list := func(_, _, start string, _ bool, _ uint32) ([]*filer_pb.Entry, bool, error) {
+			if start == "" {
+				return []*filer_pb.Entry{tc.first}, false, nil
+			}
+			return []*filer_pb.Entry{tc.second}, true, nil
+		}
+		_, id, _, isMarker, err := scanLatestVersionEntry(list, "/buckets/b/k.versions")
+		assert.NoError(t, err)
+		assert.Equal(t, tc.want, id)
+		assert.Equal(t, tc.want == "null", isMarker)
+	}
+}
+
 // TestSelectLatestVersion_MixedFormats ensures the chronological comparator
 // is used when the directory contains both old- and new-format version ids
 // created across a format upgrade.

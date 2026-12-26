@@ -2,6 +2,7 @@ package s3lifecycle
 
 import (
 	"strconv"
+	"time"
 )
 
 // versionIdFormatThreshold distinguishes old vs new format version IDs.
@@ -23,8 +24,8 @@ func CompareVersionIds(a, b string) int {
 	if b == "null" {
 		return -1
 	}
-	aIsNew := isNewFormatVersionId(a)
-	bIsNew := isNewFormatVersionId(b)
+	aIsNew := IsInvertedVersionID(a)
+	bIsNew := IsInvertedVersionID(b)
 	if aIsNew == bIsNew {
 		// Same format. New format (inverted timestamps) sorts smaller=newer
 		// lexicographically; old format sorts smaller=older.
@@ -50,7 +51,16 @@ func CompareVersionIds(a, b string) int {
 	return 0
 }
 
-func isNewFormatVersionId(versionId string) bool {
+// NullMarkerNewerThan reports whether a retained suspended delete marker
+// supersedes a numbered version. A copy can preserve its source's mtime, so
+// use the timestamp in the version ID for the numbered side of the comparison.
+func NullMarkerNewerThan(markerTime time.Time, versionID string) bool {
+	ts := getVersionTimestamp(versionID)
+	return ts > 0 && !markerTime.Before(time.Unix(0, ts))
+}
+
+// IsInvertedVersionID reports whether newer IDs in this format sort first.
+func IsInvertedVersionID(versionId string) bool {
 	if len(versionId) < 16 || versionId == "null" {
 		return false
 	}

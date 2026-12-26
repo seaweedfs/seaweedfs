@@ -593,6 +593,9 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 		pointer.Extended = make(map[string][]byte)
 	}
 	priorName := string(pointer.Extended[rc.NameToKey])
+	if rc.OnlyIfCurrentName != "" && priorName != rc.OnlyIfCurrentName {
+		return
+	}
 
 	var names []string
 	for key := range f.entries {
@@ -605,10 +608,19 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 	pick := func(i int) *filer_pb.Entry {
 		return f.entries[rc.ScanDir+"/"+names[i]]
 	}
-	if rc.NameToKey == s3_constants.ExtLatestVersionFileNameKey && rc.ExcludeName == "" && (rc.Descending || priorName == "v_null") {
-		for i := range names {
+	if rc.NameToKey == s3_constants.ExtLatestVersionFileNameKey {
+		newer := func(a, b *filer_pb.Entry) bool {
+			if rc.ExcludeName != "" && rc.ExcludeName != "v_null" {
+				return newerVersionEntry(a, versionIdFromEntry(a), b, versionIdFromEntry(b))
+			}
+			return compareVersionIds(versionIdFromEntry(a), versionIdFromEntry(b)) < 0
+		}
+		for i, name := range names {
+			if name == rc.ExcludeName {
+				continue
+			}
 			entry := pick(i)
-			if chosen == nil || compareVersionIds(versionIdFromEntry(entry), versionIdFromEntry(chosen)) < 0 {
+			if chosen == nil || newer(entry, chosen) {
 				chosen = entry
 			}
 		}
@@ -657,7 +669,7 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 		if rc.DemoteKey != "" {
 			delete(chosen.Extended, rc.DemoteKey)
 		}
-		if rc.DemoteKey != "" && priorName != "" && priorName != chosen.Name && priorName != rc.ExcludeName {
+		if rc.DemoteKey != "" && priorName != "" && priorName != chosen.Name && priorName != rc.OnlyIfCurrentName {
 			if prior := f.entries[rc.ScanDir+"/"+priorName]; prior != nil {
 				if prior.Extended == nil {
 					prior.Extended = make(map[string][]byte)

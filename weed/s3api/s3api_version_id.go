@@ -181,14 +181,15 @@ func (s3a *S3ApiServer) getVersionIdFormat(bucket, object string) (bool, error) 
 	}
 
 	latest := string(versionsEntry.Extended[s3_constants.ExtLatestVersionIdKey])
-	if latest == "" {
+	if latest == "" && !nullVersionIsLatest(versionsEntry) {
 		return true, nil
 	}
-	if latest != "null" {
+	if latest != "" && latest != "null" {
 		return isNewFormatVersionId(latest), nil
 	}
 
-	// A suspended DELETE leaves v_null current. Its name carries no timestamp.
+	// A suspended PUT clears the pointer and a suspended DELETE leaves v_null
+	// current. Neither tells us how the numbered versions are ordered.
 	// There is at most one such marker, so two children suffice to find a
 	// numbered sibling even when the store does not list in name order.
 	dir := s3a.getVersionedObjectDir(bucket, object)
