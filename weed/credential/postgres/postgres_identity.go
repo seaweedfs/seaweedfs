@@ -18,7 +18,7 @@ func (store *PostgresStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3Ap
 
 	config := &iam_pb.S3ApiConfiguration{}
 
-	rows, err := store.db.QueryContext(ctx, "SELECT username, email, account_data, actions, policy_names, certificates FROM users")
+	rows, err := store.db.QueryContext(ctx, "SELECT username, email, account_data, actions, policy_names, certificates, disabled, tags FROM users")
 	if err != nil {
 		glog.Errorf("credential postgres: LoadConfiguration query failed: %v", err)
 		return nil, fmt.Errorf("failed to query users: %w", err)
@@ -27,15 +27,23 @@ func (store *PostgresStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3Ap
 
 	for rows.Next() {
 		var username, email string
-		var accountDataJSON, actionsJSON, policyNamesJSON, certificatesJSON []byte
+		var accountDataJSON, actionsJSON, policyNamesJSON, certificatesJSON, tagsJSON []byte
+		var disabled bool
 
-		if err := rows.Scan(&username, &email, &accountDataJSON, &actionsJSON, &policyNamesJSON, &certificatesJSON); err != nil {
+		if err := rows.Scan(&username, &email, &accountDataJSON, &actionsJSON, &policyNamesJSON, &certificatesJSON, &disabled, &tagsJSON); err != nil {
 			glog.Errorf("credential postgres: LoadConfiguration scan failed: %v", err)
 			return nil, fmt.Errorf("failed to scan user row: %w", err)
 		}
 
 		identity := &iam_pb.Identity{
-			Name: username,
+			Name:     username,
+			Disabled: disabled,
+		}
+
+		if len(tagsJSON) > 0 {
+			if err := json.Unmarshal(tagsJSON, &identity.Tags); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal tags for user %s: %v", username, err)
+			}
 		}
 
 		if len(accountDataJSON) > 0 {
@@ -62,14 +70,14 @@ func (store *PostgresStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3Ap
 			}
 		}
 
-		credRows, err := store.db.QueryContext(ctx, "SELECT access_key, secret_key FROM credentials WHERE username = $1", username)
+		credRows, err := store.db.QueryContext(ctx, "SELECT access_key, secret_key, status FROM credentials WHERE username = $1", username)
 		if err != nil {
 			return nil, fmt.Errorf("failed to query credentials for user %s: %v", username, err)
 		}
 
 		for credRows.Next() {
-			var accessKey, secretKey string
-			if err := credRows.Scan(&accessKey, &secretKey); err != nil {
+			var accessKey, secretKey, status string
+			if err := credRows.Scan(&accessKey, &secretKey, &status); err != nil {
 				credRows.Close()
 				return nil, fmt.Errorf("failed to scan credential row for user %s: %v", username, err)
 			}
@@ -77,6 +85,7 @@ func (store *PostgresStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3Ap
 			identity.Credentials = append(identity.Credentials, &iam_pb.Credential{
 				AccessKey: accessKey,
 				SecretKey: secretKey,
+				Status:    status,
 			})
 		}
 		credErr := credRows.Err()
@@ -186,18 +195,28 @@ func (store *PostgresStore) SaveConfiguration(ctx context.Context, config *iam_p
 			}
 		}
 
+		var tagsJSON []byte
+		if identity.Tags != nil {
+			tagsJSON, err = json.Marshal(identity.Tags)
+			if err != nil {
+				return fmt.Errorf("failed to marshal tags for user %s: %v", identity.Name, err)
+			}
+		}
+
 		// Upsert user — preserves the row (and its CASCADE dependents) if it already exists
 		_, err = tx.ExecContext(ctx,
-			`INSERT INTO users (username, email, account_data, actions, policy_names, certificates)
-			 VALUES ($1, $2, $3, $4, $5, $6)
+			`INSERT INTO users (username, email, account_data, actions, policy_names, certificates, disabled, tags)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 			 ON CONFLICT (username) DO UPDATE SET
 				email = EXCLUDED.email,
 				account_data = EXCLUDED.account_data,
 				actions = EXCLUDED.actions,
 				policy_names = EXCLUDED.policy_names,
 				certificates = EXCLUDED.certificates,
+				disabled = EXCLUDED.disabled,
+				tags = EXCLUDED.tags,
 				updated_at = CURRENT_TIMESTAMP`,
-			identity.Name, "", jsonbParam(accountDataJSON), jsonbParam(actionsJSON), jsonbParam(policyNamesJSON), jsonbParam(certificatesJSON))
+			identity.Name, "", jsonbParam(accountDataJSON), jsonbParam(actionsJSON), jsonbParam(policyNamesJSON), jsonbParam(certificatesJSON), identity.Disabled, jsonbParam(tagsJSON))
 		if err != nil {
 			return fmt.Errorf("failed to upsert user %s: %v", identity.Name, err)
 		}
@@ -261,8 +280,8 @@ func (store *PostgresStore) SaveConfiguration(ctx context.Context, config *iam_p
 	for _, identity := range config.Identities {
 		for _, cred := range identity.Credentials {
 			if _, err := tx.ExecContext(ctx,
-				"INSERT INTO credentials (username, access_key, secret_key) VALUES ($1, $2, $3)",
-				identity.Name, cred.AccessKey, cred.SecretKey); err != nil {
+				"INSERT INTO credentials (username, access_key, secret_key, status) VALUES ($1, $2, $3, $4)",
+				identity.Name, cred.AccessKey, cred.SecretKey, cred.Status); err != nil {
 				return fmt.Errorf("failed to insert credential for user %s: %v", identity.Name, err)
 			}
 		}
@@ -397,9 +416,17 @@ func (store *PostgresStore) CreateUser(ctx context.Context, identity *iam_pb.Ide
 		}
 	}
 
+	var tagsJSON []byte
+	if identity.Tags != nil {
+		tagsJSON, err = json.Marshal(identity.Tags)
+		if err != nil {
+			return fmt.Errorf("failed to marshal tags: %w", err)
+		}
+	}
+
 	_, err = tx.ExecContext(ctx,
-		"INSERT INTO users (username, email, account_data, actions, policy_names, certificates) VALUES ($1, $2, $3, $4, $5, $6)",
-		identity.Name, "", jsonbParam(accountDataJSON), jsonbParam(actionsJSON), jsonbParam(policyNamesJSON), jsonbParam(certificatesJSON))
+		"INSERT INTO users (username, email, account_data, actions, policy_names, certificates, disabled, tags) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+		identity.Name, "", jsonbParam(accountDataJSON), jsonbParam(actionsJSON), jsonbParam(policyNamesJSON), jsonbParam(certificatesJSON), identity.Disabled, jsonbParam(tagsJSON))
 	if err != nil {
 		glog.Errorf("credential postgres: CreateUser insert failed user=%s: %v", identity.Name, err)
 		return fmt.Errorf("failed to insert user: %w", err)
@@ -407,8 +434,8 @@ func (store *PostgresStore) CreateUser(ctx context.Context, identity *iam_pb.Ide
 
 	for _, cred := range identity.Credentials {
 		_, err = tx.ExecContext(ctx,
-			"INSERT INTO credentials (username, access_key, secret_key) VALUES ($1, $2, $3)",
-			identity.Name, cred.AccessKey, cred.SecretKey)
+			"INSERT INTO credentials (username, access_key, secret_key, status) VALUES ($1, $2, $3, $4)",
+			identity.Name, cred.AccessKey, cred.SecretKey, cred.Status)
 		if err != nil {
 			glog.Errorf("credential postgres: CreateUser insert credential failed user=%s accessKey=%s: %v", identity.Name, cred.AccessKey, err)
 			return fmt.Errorf("failed to insert credential: %w", err)
@@ -430,11 +457,12 @@ func (store *PostgresStore) GetUser(ctx context.Context, username string) (*iam_
 	}
 
 	var email string
-	var accountDataJSON, actionsJSON, policyNamesJSON, certificatesJSON []byte
+	var accountDataJSON, actionsJSON, policyNamesJSON, certificatesJSON, tagsJSON []byte
+	var disabled bool
 
 	err := store.db.QueryRowContext(ctx,
-		"SELECT email, account_data, actions, policy_names, certificates FROM users WHERE username = $1",
-		username).Scan(&email, &accountDataJSON, &actionsJSON, &policyNamesJSON, &certificatesJSON)
+		"SELECT email, account_data, actions, policy_names, certificates, disabled, tags FROM users WHERE username = $1",
+		username).Scan(&email, &accountDataJSON, &actionsJSON, &policyNamesJSON, &certificatesJSON, &disabled, &tagsJSON)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			glog.V(2).Infof("credential postgres: GetUser user=%s not found", username)
@@ -445,7 +473,14 @@ func (store *PostgresStore) GetUser(ctx context.Context, username string) (*iam_
 	}
 
 	identity := &iam_pb.Identity{
-		Name: username,
+		Name:     username,
+		Disabled: disabled,
+	}
+
+	if len(tagsJSON) > 0 {
+		if err := json.Unmarshal(tagsJSON, &identity.Tags); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal tags: %w", err)
+		}
 	}
 
 	if len(accountDataJSON) > 0 {
@@ -472,20 +507,21 @@ func (store *PostgresStore) GetUser(ctx context.Context, username string) (*iam_
 		}
 	}
 
-	rows, err := store.db.QueryContext(ctx, "SELECT access_key, secret_key FROM credentials WHERE username = $1", username)
+	rows, err := store.db.QueryContext(ctx, "SELECT access_key, secret_key, status FROM credentials WHERE username = $1", username)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query credentials: %w", err)
 	}
 	defer rows.Close()
 
 	for rows.Next() {
-		var accessKey, secretKey string
-		if err := rows.Scan(&accessKey, &secretKey); err != nil {
+		var accessKey, secretKey, status string
+		if err := rows.Scan(&accessKey, &secretKey, &status); err != nil {
 			return nil, fmt.Errorf("failed to scan credential: %w", err)
 		}
 		identity.Credentials = append(identity.Credentials, &iam_pb.Credential{
 			AccessKey: accessKey,
 			SecretKey: secretKey,
+			Status:    status,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -548,9 +584,17 @@ func (store *PostgresStore) UpdateUser(ctx context.Context, username string, ide
 		}
 	}
 
+	var tagsJSON []byte
+	if identity.Tags != nil {
+		tagsJSON, err = json.Marshal(identity.Tags)
+		if err != nil {
+			return fmt.Errorf("failed to marshal tags: %w", err)
+		}
+	}
+
 	_, err = tx.ExecContext(ctx,
-		"UPDATE users SET email = $2, account_data = $3, actions = $4, policy_names = $5, certificates = $6, updated_at = CURRENT_TIMESTAMP WHERE username = $1",
-		username, "", jsonbParam(accountDataJSON), jsonbParam(actionsJSON), jsonbParam(policyNamesJSON), jsonbParam(certificatesJSON))
+		"UPDATE users SET email = $2, account_data = $3, actions = $4, policy_names = $5, certificates = $6, disabled = $7, tags = $8, updated_at = CURRENT_TIMESTAMP WHERE username = $1",
+		username, "", jsonbParam(accountDataJSON), jsonbParam(actionsJSON), jsonbParam(policyNamesJSON), jsonbParam(certificatesJSON), identity.Disabled, jsonbParam(tagsJSON))
 	if err != nil {
 		glog.Errorf("credential postgres: UpdateUser failed user=%s: %v", username, err)
 		return fmt.Errorf("failed to update user: %w", err)
@@ -563,8 +607,8 @@ func (store *PostgresStore) UpdateUser(ctx context.Context, username string, ide
 
 	for _, cred := range identity.Credentials {
 		_, err = tx.ExecContext(ctx,
-			"INSERT INTO credentials (username, access_key, secret_key) VALUES ($1, $2, $3)",
-			username, cred.AccessKey, cred.SecretKey)
+			"INSERT INTO credentials (username, access_key, secret_key, status) VALUES ($1, $2, $3, $4)",
+			username, cred.AccessKey, cred.SecretKey, cred.Status)
 		if err != nil {
 			return fmt.Errorf("failed to insert credential: %w", err)
 		}
@@ -648,8 +692,8 @@ func (store *PostgresStore) RenameUser(ctx context.Context, oldName, newName str
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO users (username, email, account_data, actions, policy_names, certificates, created_at, updated_at)
-		 SELECT $1, email, account_data, actions, policy_names, certificates, created_at, CURRENT_TIMESTAMP
+		`INSERT INTO users (username, email, account_data, actions, policy_names, certificates, disabled, tags, created_at, updated_at)
+		 SELECT $1, email, account_data, actions, policy_names, certificates, disabled, tags, created_at, CURRENT_TIMESTAMP
 		 FROM users WHERE username = $2`,
 		newName, oldName); err != nil {
 		return fmt.Errorf("failed to insert renamed user %s: %w", newName, err)
@@ -742,8 +786,8 @@ func (store *PostgresStore) CreateAccessKey(ctx context.Context, username string
 	}
 
 	_, err = store.db.ExecContext(ctx,
-		"INSERT INTO credentials (username, access_key, secret_key) VALUES ($1, $2, $3)",
-		username, cred.AccessKey, cred.SecretKey)
+		"INSERT INTO credentials (username, access_key, secret_key, status) VALUES ($1, $2, $3, $4)",
+		username, cred.AccessKey, cred.SecretKey, cred.Status)
 	if err != nil {
 		glog.Errorf("credential postgres: CreateAccessKey failed user=%s accessKey=%s: %v", username, cred.AccessKey, err)
 		return fmt.Errorf("failed to insert credential: %w", err)

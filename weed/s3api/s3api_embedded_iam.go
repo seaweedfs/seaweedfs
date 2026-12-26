@@ -1338,18 +1338,9 @@ func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]str
 			return nil, fmt.Errorf("not a valid effect: '%s'. Only 'Allow' is possible", statement.Effect)
 		}
 		for _, resource := range statement.Resource.Strings() {
-			// AWS IAM treats a bare "*" as "any resource". Normalize it to the
-			// full-wildcard S3 ARN so it flows through the same path as
-			// "arn:aws:s3:::*" instead of being dropped as malformed.
-			var resourcePath string
-			if resource == "*" {
-				resourcePath = "*"
-			} else {
-				res := strings.Split(resource, ":")
-				if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
-					continue
-				}
-				resourcePath = res[5]
+			resourcePath, ok := s3ResourcePath(resource)
+			if !ok {
+				continue
 			}
 			for _, action := range statement.Action.Strings() {
 				act := strings.Split(action, ":")
@@ -1392,6 +1383,49 @@ func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]str
 		return nil, fmt.Errorf("no valid actions found in policy document")
 	}
 	return actions, nil
+}
+
+// s3ResourcePath returns the bucket and path an S3 ARN names. AWS IAM treats a
+// bare "*" as "any resource", so that is every bucket too.
+func s3ResourcePath(resource string) (path string, ok bool) {
+	if resource == "*" {
+		return "*", true
+	}
+	res := strings.Split(resource, ":")
+	if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
+		return "", false
+	}
+	return res[5], true
+}
+
+// adminFromInlinePolicy reports whether the identity's Admin action is what
+// getActions made of an inline policy with s3:* on every resource. The policy
+// covers S3 only, so what else such an identity may do is up to its policies.
+func (iam *IdentityAccessManagement) adminFromInlinePolicy(identity *Identity) bool {
+	prefix := inlinePolicyRuntimeName(identity.Name, "")
+	for _, name := range identity.PolicyNames {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		stored, err := iam.GetPolicy(name)
+		if err != nil {
+			continue
+		}
+		doc, err := policy_engine.ParsePolicy(stored.Content)
+		if err != nil {
+			continue
+		}
+		for _, statement := range doc.Statement {
+			if statement.Effect == policy_engine.PolicyEffectAllow && slices.Contains(statement.Action.Strings(), "s3:*") &&
+				slices.ContainsFunc(statement.Resource.Strings(), func(resource string) bool {
+					path, _ := s3ResourcePath(resource)
+					return path == "*"
+				}) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // recomputeActions aggregates ident.Actions from all stored inline policies
@@ -2970,8 +3004,22 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 		}
 		return s3err.ErrNone
 	}
+	administers := func(admin *Identity) bool {
+		return admin.isAdmin() && !iam.adminFromInlinePolicy(admin) || iam.evaluateIAMPolicies(r, admin, Action("iam:"+action), resource, "")
+	}
 	if identity.isAdmin() {
-		return s3err.ErrNone
+		if administers(identity) {
+			return s3err.ErrNone
+		}
+		return s3err.ErrAccessDenied
+	}
+	// A session an administrator assumed for itself administers no more than
+	// that user does by now.
+	if selfAssumed, _ := identity.Claims["is_admin"].(bool); selfAssumed {
+		name, _ := identity.Claims["aws:username"].(string)
+		if user := iam.lookupByIdentityName(name); user == nil || user.Disabled || !administers(user) {
+			return s3err.ErrAccessDenied
+		}
 	}
 	return iam.VerifyActionPermission(r, identity, Action("iam:"+action), resource, "")
 }

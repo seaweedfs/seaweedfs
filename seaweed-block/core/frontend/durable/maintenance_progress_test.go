@@ -35,7 +35,7 @@ func TestMaintenanceProgressingPastOneMinuteCompletes(t *testing.T) {
 		kick := make(chan struct{}, 1)
 		go func() {
 			defer close(done)
-			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, nil)
+			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, nil, false, time.Time{})
 		}()
 		defer func() { cancel(); <-done }()
 		kick <- struct{}{}
@@ -169,7 +169,7 @@ func TestMaintenanceFenceWithNilSettlementDoesNotCountSuccess(t *testing.T) {
 		kick := make(chan struct{}, 1)
 		go func() {
 			defer close(done)
-			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, nil)
+			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, nil, false, time.Time{})
 		}()
 		defer func() { cancel(); <-done }()
 		kick <- struct{}{}

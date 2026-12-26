@@ -114,6 +114,9 @@ message FileHandle {
     bool appends_only = 22;
     // a name a peer gave the hard-linked file where another file had it here
     string linked_at = 23;
+    // the commit stamp of the last rename made through this mount, which the
+    // base does not have
+    int64 renamed_ts_ns = 24;
 }
 
 message StreamEntry {

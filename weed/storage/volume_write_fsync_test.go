@@ -742,3 +742,34 @@ func TestDurableDeleteIndexFailureStopsWrites(t *testing.T) {
 		})
 	}
 }
+
+type syncErrNeedleMap struct {
+	NeedleMapper
+	err error
+}
+
+func (m syncErrNeedleMap) Sync() error { return m.err }
+
+func TestSyncToDiskReportsEachFailure(t *testing.T) {
+	idxErr, datErr := errors.New("sync .idx"), errors.New("sync .dat")
+	for _, want := range [][]error{{nil, nil}, {idxErr, nil}, {nil, datErr}, {idxErr, datErr}} {
+		v, counting := newCountingVolume(t)
+		v.nm = syncErrNeedleMap{v.nm, want[0]}
+		counting.syncErr, counting.syncErrOnce = want[1], true
+
+		err := v.SyncToDisk()
+		require.Equal(t, 1, counting.syncCount, "the .dat was not synced")
+		if want[0] == nil && want[1] == nil {
+			require.NoError(t, err)
+		}
+		for _, wantErr := range want {
+			if wantErr != nil {
+				require.ErrorIs(t, err, wantErr)
+			}
+		}
+	}
+
+	v, _ := newCountingVolume(t)
+	v.Close()
+	require.Error(t, v.SyncToDisk(), "a closed volume was reported synced")
+}

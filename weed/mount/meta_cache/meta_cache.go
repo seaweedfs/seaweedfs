@@ -85,6 +85,15 @@ type MetaCache struct {
 	// instead of a record per child.
 	dirVersionFloors map[util.FullPath]int64
 
+	// renameHolds are the new names of the directories this mount is renaming,
+	// heldEvents the events that wait for that, and heldNames what else those
+	// are about: true, and false for the directories above. See
+	// HoldEventsOfRename.
+	renameHoldsMu sync.Mutex
+	renameHolds   []util.FullPath
+	heldEvents    []metadataApplyRequest
+	heldNames     map[util.FullPath]bool
+
 	// newDirs are the directories this mount is making, each with whether the
 	// event of an entry in it came meanwhile.
 	newDirs map[util.FullPath]bool
@@ -168,6 +177,7 @@ const (
 	metadataPurgeDir
 	metadataDiscardBuilds
 	metadataSectionRefresh
+	metadataReleaseRename
 	metadataShutdown
 )
 
@@ -180,6 +190,7 @@ type metadataApplyRequest struct {
 	snapshotTsNs int64
 	sections     *sectionList    // the completed build's section table
 	refresh      *sectionRefresh // one section re-listing to reconcile
+	renamedTo    util.FullPath   // of the ended rename whose held events are applied
 	resetFn      func()
 	done         chan error
 }
@@ -1690,6 +1701,15 @@ func (mc *MetaCache) enqueueAndWait(ctx context.Context, req metadataApplyReques
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-mc.applyDone:
+		// The loop ended. It answered what it found in the queue, not a
+		// request that came after.
+		select {
+		case err := <-req.done:
+			return err
+		default:
+			return ErrClosed
+		}
 	}
 }
 
@@ -1740,6 +1760,9 @@ func (mc *MetaCache) drainApplyCh() {
 func (mc *MetaCache) handleApplyRequest(req metadataApplyRequest) error {
 	switch req.kind {
 	case metadataApplyEvent:
+		if mc.holdForRename(req) {
+			return nil
+		}
 		return mc.applyMetadataResponseNow(req.ctx, req.resp, req.options)
 	case metadataBeginBuild:
 		return mc.beginDirectoryBuildNow(req.buildPath)
@@ -1759,6 +1782,9 @@ func (mc *MetaCache) handleApplyRequest(req metadataApplyRequest) error {
 		return nil
 	case metadataSectionRefresh:
 		return mc.applySectionRefreshNow(req.ctx, req.buildPath, req.refresh)
+	case metadataReleaseRename:
+		mc.releaseRenameNow(req.renamedTo)
+		return nil
 	case metadataShutdown:
 		return nil
 	default:
@@ -1782,6 +1808,10 @@ type EntryInvalidation struct {
 	// Signatures from the event. The filer that logged it appends its own, so
 	// this identifies the clock domain TsNs belongs to.
 	Signatures []int32
+	// MutationTsNs is the commit stamp of the change, which the entry it stored
+	// has as well. TsNs is later if the log was past that place already. It is
+	// TsNs for an event without a stamp, and 0 for locally built ones.
+	MutationTsNs int64
 	// WasDirectory records what used to be at a vacated path. Entry is nil
 	// once the path is empty, so this is the only thing left saying whether a
 	// directory or a file went away.
@@ -2415,7 +2445,8 @@ func metadataDeleteFragment(resp *filer_pb.SubscribeMetadataResponse) *filer_pb.
 			OldEntry:   oldEntry,
 			Signatures: resp.EventNotification.Signatures,
 		},
-		TsNs: resp.TsNs,
+		TsNs:         resp.TsNs,
+		MutationTsNs: resp.MutationTsNs,
 	}
 }
 
@@ -2461,7 +2492,8 @@ func metadataCreateFragment(resp *filer_pb.SubscribeMetadataResponse) *filer_pb.
 			NewParentPath: newDir,
 			Signatures:    resp.EventNotification.Signatures,
 		},
-		TsNs: resp.TsNs,
+		TsNs:         resp.TsNs,
+		MutationTsNs: resp.MutationTsNs,
 	}
 }
 
@@ -2588,6 +2620,10 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 
 	var invalidations []EntryInvalidation
 	signatures := message.Signatures
+	mutationTsNs := resp.MutationTsNs
+	if mutationTsNs == 0 {
+		mutationTsNs = resp.TsNs
+	}
 	if message.OldEntry != nil && message.NewEntry != nil {
 		oldKey := util.NewFullPath(resp.Directory, message.OldEntry.Name)
 		// Normalize NewParentPath: empty means same directory as resp.Directory
@@ -2604,10 +2640,10 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 			if left.GetAttributes() == nil {
 				left = message.NewEntry
 			}
-			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
-			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
+			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
+			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
 		} else {
-			invalidation := EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry)
+			invalidation := EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures}.identifiedBy(message.NewEntry)
 			if !bytes.Equal(message.OldEntry.HardLinkId, message.NewEntry.HardLinkId) {
 				invalidation.LiveHardLinkId = liveHardLinkId(message.OldEntry)
 			}
@@ -2622,12 +2658,12 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 			newDir = message.NewParentPath
 		}
 		newKey := util.NewFullPath(newDir, message.NewEntry.Name)
-		invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
+		invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures}.identifiedBy(message.NewEntry))
 	}
 
 	if filer_pb.IsDelete(resp) && message.OldEntry != nil {
 		oldKey := util.NewFullPath(resp.Directory, message.OldEntry.Name)
-		invalidation := EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, Deleted: true, Signatures: signatures, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(message.OldEntry)
+		invalidation := EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Deleted: true, Signatures: signatures, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(message.OldEntry)
 		invalidation.LiveHardLinkId = liveHardLinkId(message.OldEntry)
 		invalidations = append(invalidations, invalidation)
 	}

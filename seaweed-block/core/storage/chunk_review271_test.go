@@ -28,7 +28,7 @@ func TestCutPayloadSessionBeginsIndependentOfCandidates(t *testing.T) {
 		open, begins := false, 0
 		for _, op := range ops {
 			switch {
-			case strings.HasPrefix(op, "begin:") && op != "begin:fail":
+			case strings.HasPrefix(op, "begin:") && op != "begin:fail" && op != "begin:replay": // a replay opens nothing
 				open = true
 				begins++
 			case strings.HasPrefix(op, "abort:"), op == "cas:ok":
@@ -73,7 +73,7 @@ func TestCutUploadRetriesPastThreeAttemptsAtSamePoint(t *testing.T) {
 	}
 }
 
-// Close drops the reusable uploads and aborts a cut's open session, except
+// Close aborts a cut's open session, except
 // while a commit is unresolved: its session stays for the settlement.
 func TestChunkCloseAbortsTheOpenSessionUnlessACommitIsUnresolved(t *testing.T) {
 	for _, pending := range []bool{false, true} {
@@ -83,7 +83,6 @@ func TestChunkCloseAbortsTheOpenSessionUnlessACommitIsUnresolved(t *testing.T) {
 				t.Fatal(err)
 			}
 			l.stMu.Lock()
-			l.reusable = map[uint64]stagedChunk{0: {}}
 			if pending {
 				l.pending = &chunkHead{Gen: 9}
 			}
@@ -94,9 +93,6 @@ func TestChunkCloseAbortsTheOpenSessionUnlessACommitIsUnresolved(t *testing.T) {
 			open := f.openSession() != ""
 			if open != pending {
 				t.Fatalf("pending=%v: session open after Close=%v", pending, open)
-			}
-			if l.reusable != nil {
-				t.Fatal("Close kept the reusable uploads")
 			}
 		})
 	}

@@ -27,6 +27,7 @@ import (
 //	                            any RPC, a manifest chunk is resolved lazily (chunkViewStale).
 //	baseEntry                   crosses: the filer state last acknowledged, merges judge events by it.
 //	entryVersionTsNs/Signature  crosses: events at or below it must not roll the entry back.
+//	renamedTsNs                 crosses: events from before the rename can still come.
 //	savedDir, savedName         crosses: the path of a handle whose inode was forgotten.
 //	isDeleted, deleteEpoch,     cross: they change what a later flush, rename or unlink does.
 //	isRenamed, nameTaken,
@@ -188,6 +189,7 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 			PendingAppend:       fh.pendingAppend,
 			PendingAppendOffset: fh.pendingAppendOffset,
 			AppendsOnly:         !fh.nonAppendWrite,
+			RenamedTsNs:         fh.renamedTsNs.Load(),
 		}
 		for id, appendMode := range fh.fhs {
 			rec.Opens = append(rec.Opens, &hpb.OpenFh{Fh: uint64(id), Append: appendMode})
@@ -357,6 +359,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	fh.nonAppendWrite = !rec.AppendsOnly
 	fh.entryVersionTsNs.Store(rec.VersionTsNs)
 	fh.entryVersionSignature.Store(rec.VersionSignature)
+	fh.renamedTsNs.Store(rec.RenamedTsNs)
 	if wfs.option.WritebackCache {
 		wfs.inodeToPath.RLock()
 		state, found := wfs.writebackContentErrors.Load(rec.Inode)

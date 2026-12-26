@@ -53,6 +53,7 @@ type GoCDKPubSub struct {
 	topicURL  string
 	topic     *pubsub.Topic
 	topicLock sync.RWMutex
+	filter    *notification.EventFilter
 }
 
 func (k *GoCDKPubSub) GetName() string {
@@ -94,6 +95,7 @@ func (k *GoCDKPubSub) doReconnect() {
 func (k *GoCDKPubSub) Initialize(configuration util.Configuration, prefix string) error {
 	k.topicURL = configuration.GetString(prefix + "topic_url")
 	glog.V(0).Infof("notification.gocdk_pub_sub.topic_url: %v", k.topicURL)
+	k.filter = notification.LoadEventFilter(configuration, prefix)
 	topic, err := pubsub.OpenTopic(context.Background(), k.topicURL)
 	if err != nil {
 		glog.Fatalf("Failed to open topic: %v", err)
@@ -103,6 +105,9 @@ func (k *GoCDKPubSub) Initialize(configuration util.Configuration, prefix string
 }
 
 func (k *GoCDKPubSub) SendMessage(key string, message proto.Message) error {
+	if !k.filter.ShouldPublish(key, message) {
+		return nil
+	}
 	bytes, err := proto.Marshal(message)
 	if err != nil {
 		return err

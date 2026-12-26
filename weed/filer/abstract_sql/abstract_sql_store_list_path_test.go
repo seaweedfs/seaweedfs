@@ -14,12 +14,12 @@ func TestPrefixEnd(t *testing.T) {
 		"/a\U0010FFFF": "/b",
 		"/a퟿":          "/a",
 	} {
-		end, ok := prefixEnd(p)
+		end, ok := PrefixEnd(p)
 		require.True(t, ok, p)
 		require.Equal(t, want, end, p)
 		require.Less(t, p, end)
 		require.Less(t, p+"\U0010FFFF\U0010FFFF", end)
 	}
-	_, ok := prefixEnd("\U0010FFFF")
+	_, ok := PrefixEnd("\U0010FFFF")
 	require.False(t, ok)
 }

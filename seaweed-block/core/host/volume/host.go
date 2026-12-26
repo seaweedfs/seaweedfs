@@ -18,6 +18,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
 	"github.com/seaweedfs/seaweed-block/core/engine"
+	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/replication"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
@@ -34,6 +35,11 @@ import (
 type Config struct {
 	// MasterAddr is the gRPC address of the block master daemon.
 	MasterAddr string
+	// Named (Block 1.2): the host of a NAMED volume. It has no
+	// master: nothing is dialled, no loop is started, no lease guard is
+	// installed, and its view answers from the provider's record binding
+	// alone (SetNamedBinding). MasterAddr is not given with it.
+	Named bool
 	// AckProfile is this volume's replication ACK profile in canonical form
 	// (best_effort, sync_quorum, sync_all), answered on every promotion
 	// probe; empty answers none (the master then holds the volume).
@@ -307,6 +313,14 @@ type Host struct {
 
 	frontendMu      sync.RWMutex
 	frontendTargets []*control.FrontendTarget
+	// recordBound reports whether the durable provider is bound to the
+	// volume's record by its own write (Block 1.2); set by SetRecordBound.
+	recordBound atomic.Pointer[func() bool]
+	// namedBinding is a named host's ONE source of who serves the volume:
+	// the provider's record binding, read on every call (SetNamedBinding).
+	namedBinding atomic.Pointer[func() (frontend.Projection, bool)]
+	// loops is the number of master loops Start launched (0 for a named host).
+	loops int
 }
 
 // LastOtherLine returns the most recent VOLUME authority fact
@@ -349,7 +363,10 @@ func (h *Host) recordOtherLine(f *control.AssignmentFact) {
 // New dials the master and builds the adapter+executor pair. Does
 // NOT start the heartbeat / subscribe loops — caller invokes Start.
 func New(cfg Config) (*Host, error) {
-	if cfg.MasterAddr == "" {
+	if cfg.Named && (cfg.MasterAddr != "" || cfg.WorkspaceLease) {
+		return nil, fmt.Errorf("volume.New: a named volume's host has no master: MasterAddr and WorkspaceLease are not given with it")
+	}
+	if cfg.MasterAddr == "" && !cfg.Named {
 		return nil, fmt.Errorf("volume.New: MasterAddr required")
 	}
 	if cfg.ServerID == "" || cfg.VolumeID == "" || cfg.ReplicaID == "" {
@@ -366,9 +383,14 @@ func New(cfg Config) (*Host, error) {
 		lg = log.Default()
 	}
 
-	conn, err := link.DialMaster(cfg.MasterAddr, cfg.MasterTLS, link.MasterReconnect())
-	if err != nil {
-		return nil, fmt.Errorf("volume.New: dial master %q: %w", cfg.MasterAddr, err)
+	// A named volume's host dials nothing: conn and both clients stay nil,
+	// and Start launches none of the loops that would use them.
+	var conn *grpc.ClientConn
+	if !cfg.Named {
+		var err error
+		if conn, err = link.DialMaster(cfg.MasterAddr, cfg.MasterTLS, link.MasterReconnect()); err != nil {
+			return nil, fmt.Errorf("volume.New: dial master %q: %w", cfg.MasterAddr, err)
+		}
 	}
 
 	// Pick executor: T0 default is noopExecutor (adapter stays
@@ -396,10 +418,12 @@ func New(cfg Config) (*Host, error) {
 		adpt:     adpt,
 		realAdpt: adpt,
 		conn:     conn,
-		obsCli:   control.NewObservationServiceClient(conn),
-		asnCli:   control.NewAssignmentServiceClient(conn),
 
 		heartbeatAnswered: make(chan struct{}),
+	}
+	if conn != nil {
+		h.obsCli = control.NewObservationServiceClient(conn)
+		h.asnCli = control.NewAssignmentServiceClient(conn)
 	}
 	h.incarnation = newIncarnation()
 	h.mw = newMasterWait(nil, lg.Printf)
@@ -412,6 +436,9 @@ func New(cfg Config) (*Host, error) {
 	// in when master names another replica at a newer lineage.
 	h.view = NewAdapterProjectionView(adpt, cfg.VolumeID, cfg.ReplicaID, h)
 	h.view.workspaceRequired = cfg.WorkspaceLease
+	if cfg.Named {
+		h.view.binding = &h.namedBinding
+	}
 	return h, nil
 }
 
@@ -953,7 +980,11 @@ func (h *Host) Start() context.Context {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
+	if h.cfg.Named { // no master: no heartbeat, no assignment stream, no probe rounds, no role retry
+		return ctx
+	}
 
+	h.loops = 4
 	h.wg.Add(4)
 	go h.runHeartbeat(ctx)
 	go h.runSubscribe(ctx)
@@ -981,6 +1012,9 @@ func (h *Host) Close() error {
 		h.cancel()
 	}
 	h.wg.Wait()
+	if h.conn == nil { // a named volume's host dialled nothing
+		return nil
+	}
 	return h.conn.Close()
 }
 
@@ -1650,3 +1684,14 @@ const epochStartTimeout = 10 * time.Second
 // epochStartRetry is the delay before a refused epoch-start admission is
 // tried again.
 const epochStartRetry = 2 * time.Second
+
+// SetRecordBound wires the provider's record binding (Block 1.2): a bound
+// process is not stopped by a superseding assignment.
+func (h *Host) SetRecordBound(bound func() bool) { h.recordBound.Store(&bound) }
+
+// SetNamedBinding gives a named host its one source of who serves the volume:
+// bound returns the provider's bound line and true once the process's own
+// claim or restart write was accepted, else false. The host keeps no copy.
+func (h *Host) SetNamedBinding(bound func() (frontend.Projection, bool)) {
+	h.namedBinding.Store(&bound)
+}

@@ -395,8 +395,8 @@ func TestHandleUploadRequestCountsWhatCameOfABody(t *testing.T) {
 	}{
 		{"broken off", "", io.MultiReader(io.LimitReader(zeroReader{}, 1000), iotest.ErrReader(io.ErrUnexpectedEOF)), http.StatusBadRequest, size - 1000},
 		{"left unread", mw.FormDataContentType(), io.MultiReader(bytes.NewReader(form.Bytes()), io.LimitReader(zeroReader{}, size-int64(form.Len()))), http.StatusCreated, -1},
-		// net/http reads at most 10 MiB and one byte of such a form.
-		{"form too large", "application/x-www-form-urlencoded", io.LimitReader(zeroReader{}, size), http.StatusBadRequest, size - 10<<20 - 1},
+		// Data like any other, past the 10 MiB net/http reads of a form.
+		{"urlencoded", "application/x-www-form-urlencoded", io.LimitReader(zeroReader{}, size), http.StatusCreated, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vs := newPacedVolumeServer(0, 100)

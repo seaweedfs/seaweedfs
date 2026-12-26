@@ -6,6 +6,9 @@ from pathlib import Path, PurePosixPath
 
 IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 ACTION = re.compile(rf"{IDENT}\.{IDENT}")
+NONE_CLASSES = ("text-and-tests", "old-form-unreachable", "not-a-safety-bound", "outside-model-scope")
+NONE_ROW = re.compile(rf"NONE: ({'|'.join(NONE_CLASSES)}): (\S.{{8,}}\S)")
+NOT_ACCEPTED_ROW = re.compile(r"NOT ACCEPTED: slice [0-9A-Za-z.]+: (\S.{8,}\S)")
 PURE = re.compile(rf"NONE \(pure function of ({IDENT})\)")
 OUTSIDE = re.compile(rf"NONE \(outside the modules of ([^\s:;()]+): {IDENT}(?:\.{IDENT})?\)")
 
@@ -20,16 +23,22 @@ def read_mapping(path):
         if len(columns) != 2:
             raise ValueError(f"mapping line {number}: expected PATH<TAB>Module.Action")
         file, action = columns
+        is_none = action.startswith("NONE:") or action.startswith("NOT ACCEPTED:")
         parts = PurePosixPath(file).parts
         if (not file or file.startswith("/") or "\\" in file or ":" in file
                 or any(part in (".", "..") for part in file.split("/"))
                 or str(PurePosixPath(file)) != file or not parts):
             raise ValueError(f"mapping line {number}: expected a repository-relative exact path")
-        if not ACTION.fullmatch(action):
+        if is_none and not (NONE_ROW.fullmatch(action) or NOT_ACCEPTED_ROW.fullmatch(action)):
+            raise ValueError(f"mapping line {number}: a NONE row is 'NONE: <class>: <reason>' with class one of "
+                             f"{', '.join(NONE_CLASSES)} and a reason of at least 10 characters")
+        if not is_none and not ACTION.fullmatch(action):
             raise ValueError(f"mapping line {number}: invalid Module.Action")
         if previous is not None and line <= previous:
             raise ValueError(f"mapping line {number}: rows must be sorted and unique; sort and deduplicate the union")
         previous = line
+        if is_none:
+            continue  # a NONE row annotates the path; it is no action and waives nothing
         mapping.setdefault(file, set()).add(action)
     if not mapping:
         raise ValueError("model mapping is empty; populate it before enabling this gate")

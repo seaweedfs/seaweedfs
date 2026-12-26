@@ -58,6 +58,13 @@ func VerifyLayout(ctx context.Context, f Filer, base, vol string, opts layout.Ve
 	if !path.IsAbs(base) || path.Clean(base) != base || base == "/" {
 		return layout.VerifyResult{}, errors.New("chunkstore: verify needs a clean absolute chunk base")
 	}
+	// Verify and the orphan tool do not read a named volume: one pointed into
+	// the named namespace is refused before anything is read.
+	for _, ns := range []string{layout.NamedObjectsDir, layout.NamedRecordDir} {
+		if vol == ns || strings.HasPrefix(vol, ns+"/") {
+			return layout.VerifyResult{}, fmt.Errorf("%w: %s", ErrNamedVolume, path.Join(base, vol))
+		}
+	}
 	s := &LayoutStore{f: f, b: b, root: path.Join(base, vol)}
 	progress := opts.Progress
 	opts.List = func(ctx context.Context, p string) ([]string, error) { return s.listPages(ctx, p, progress) }
@@ -73,6 +80,15 @@ func VerifyLayout(ctx context.Context, f Filer, base, vol string, opts layout.Ve
 		found bool
 	}
 	metadata := map[string]metadataObject{}
+	// Verify and the orphan tool do not read an object-named volume: VOLUME
+	// is read once here (the walk reuses it) and a named one is refused.
+	volumePath := path.Join(s.root, layout.VolumeName)
+	if data, found, err := s.Fetch(ctx, volumePath); err == nil {
+		metadata[volumePath] = metadataObject{data, found}
+		if v, err := layout.DecodeVolume(data); found && err == nil && v.Named() {
+			return layout.VerifyResult{}, fmt.Errorf("%w: %s", ErrNamedVolume, s.root)
+		}
+	}
 	fetch := func(ctx context.Context, p string) ([]byte, bool, error) {
 		if path.Base(p) != layout.HeadName {
 			parts := strings.Split(strings.TrimPrefix(p, base+"/"), "/")

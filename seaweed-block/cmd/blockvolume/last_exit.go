@@ -32,7 +32,7 @@ func boundedExitCause(cause string) string {
 // A reason belongs to exactly one status class. released distinguishes the
 // successful ACK closeout from a permanent revoked refusal.
 var holderExitReasons = map[string]int{
-	"completed": 0, "signal": 0, "released": 0,
+	"completed": 0, "signal": 0, "released": 0, "named_detached": 0,
 	"invalid_arguments": 2, "invalid_logging": 2,
 	"profile_start_failed": 1, "master_tls_failed": 1, "host_open_failed": 1,
 	"status_start_failed": 1, "provider_open_failed": 1, "replica_floor_failed": 1,
@@ -55,8 +55,11 @@ var holderExitReasons = map[string]int{
 	"nvme_rdma_transport_unsupported": 1,
 	"nvme_rdma_listener_disabled":     1,
 	"host_close_failed":               1, "process_failed": 1,
+	"named_open_failed": 1, "named_store_unavailable": 75, "named_local_copy_unknown": 75, "named_open_refused": 78,
+	"stop_covered": 0, "stop_not_committed": 75, "stop_outcome_unknown": 75,
 	"master_too_old": 75, "master_unreachable": 75, "store_record_unreadable": 75, "volume_not_listed": 75,
-	"revoke_ack_unconfirmed": 75, "lease_expired": 75, "assignment_timeout": 75,
+	"revoke_ack_unconfirmed": 75, "lease_expired": 75, "assignment_timeout": 75, "opening_stopped": 75, "opening_refused": 78, "binding_lost": 75,
+	"named_record_absent":       75,
 	"volume_record_unavailable": 75, "remote_full": 75,
 	"startup_probe_timeout": 75, "remote_unavailable": 75,
 	"store_format_newer": 78, "store_lost": 78, "superseded": 78,
@@ -181,7 +184,8 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 			facts.VolumeID, facts.ReplicaID = f.volumeID, f.replicaID
 			facts.ServerID, facts.LayoutID = f.serverID, f.layoutID
 			facts.PID, facts.WorkspaceLease = os.Getpid(), f.workspaceLease
-			record := holderExitRecord{Version: 1, Code: out.code, Reason: reason, Detail: out.detail, Facts: facts, DecidedAt: decided}
+			detail := namedRestoreExitDetail(f, out.detail) // a restore's arguments, once, for the record and the final line
+			record := holderExitRecord{Version: 1, Code: out.code, Reason: reason, Detail: detail, Facts: facts, DecidedAt: decided}
 			data, err := json.Marshal(record)
 			if err != nil {
 				<-reportFailure(err)
@@ -200,7 +204,7 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 					fmt.Fprint(stderr, out.output)
 				}
 				// Retain the journal prefix; record= carries the file's exact JSON.
-				_, err := fmt.Fprintf(stderr, "blockvolume: exiting status=%d reason=%s cure=%q cause=%q record=%s", out.code, reason, out.detail, facts.Cause, data)
+				_, err := fmt.Fprintf(stderr, "blockvolume: exiting status=%d reason=%s cure=%q cause=%q record=%s", out.code, reason, detail, facts.Cause, data)
 				logged <- err
 			}()
 			for written != nil || logged != nil || diagnostic != nil {

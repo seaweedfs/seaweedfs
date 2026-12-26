@@ -527,10 +527,13 @@ func withMultipartPart(r *http.Request, upload uploadFilerClient) *http.Request 
 	return r.WithContext(context.WithValue(r.Context(), multipartPartContextKey{}, upload))
 }
 
-// validatePutHeaders checks x-amz-storage-class and x-amz-tagging, so the
-// handlers can reject them before reading the body and putToFiler before
-// uploading any chunk. It returns the parsed tag set.
+// validatePutHeaders checks x-amz-storage-class, x-amz-tagging and
+// x-amz-write-offset-bytes, so the handlers can reject them before reading the
+// body and putToFiler before uploading any chunk. It returns the parsed tag set.
 func validatePutHeaders(r *http.Request) (map[string]string, s3err.ErrorCode) {
+	if writeOffsetRequested(r) {
+		return nil, s3err.ErrNotImplemented
+	}
 	if sc := r.Header.Get(s3_constants.AmzStorageClass); sc != "" && !validateStorageClass(sc) {
 		return nil, s3err.ErrInvalidStorageClass
 	}
@@ -911,7 +914,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			sseS3Metadata, metaErr = SerializeSSES3Metadata(sseS3Key)
 			if metaErr != nil {
 				glog.Errorf("Failed to serialize SSE-S3 metadata for bucket default encryption: %v", metaErr)
-				return "", s3err.ErrInternalError, SSEResponseMetadata{}
+				return "", MapKMSErrorToS3Error(metaErr), SSEResponseMetadata{}
 			}
 		} else if sseKMSKey != nil && len(sseKMSMetadata) == 0 {
 			sseKMSMetadata, metaErr = SerializeSSEKMSMetadata(sseKMSKey)
@@ -1950,6 +1953,28 @@ func parseRequestQuery(r *http.Request) url.Values {
 		return nil
 	}
 	return r.URL.Query()
+}
+
+// Appending is not supported, and a plain write would replace the object
+// with the appended bytes. Presigners hoist the offset into the query; only
+// the keys are decoded, so a malformed value cannot hide it.
+func writeOffsetRequested(r *http.Request) bool {
+	if len(r.Header.Values(s3_constants.AmzWriteOffsetBytes)) > 0 {
+		return true
+	}
+	if r.URL == nil {
+		return false
+	}
+	for _, pair := range strings.Split(r.URL.RawQuery, "&") {
+		key, _, _ := strings.Cut(pair, "=")
+		if unescaped, err := url.QueryUnescape(key); err == nil {
+			key = unescaped
+		}
+		if strings.EqualFold(key, s3_constants.AmzWriteOffsetBytes) {
+			return true
+		}
+	}
+	return false
 }
 
 // detectRequestedChecksumAlgorithm detects the checksum algorithm requested by the client.

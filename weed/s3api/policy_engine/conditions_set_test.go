@@ -2,6 +2,8 @@ package policy_engine
 
 import (
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 func TestConditionSetOperators(t *testing.T) {
@@ -45,6 +47,104 @@ func TestConditionSetOperators(t *testing.T) {
 				t.Errorf("Expected %v, got %v", tt.expected, got)
 			}
 		})
+	}
+}
+
+func TestIfExistsMatchesAMissingKey(t *testing.T) {
+	const key = "aws:PrincipalTag/team"
+	tests := []struct {
+		operator, value          string
+		missing, same, different bool
+	}{
+		{"StringEquals", "a", false, true, false},
+		{"StringEqualsIfExists", "a", true, true, false},
+		{"StringLikeIfExists", "a*", true, true, false},
+		{"StringNotEqualsIfExists", "a", true, false, true},
+		{"ForAnyValue:StringEqualsIfExists", "a", true, true, false},
+		{"ForAllValues:StringEqualsIfExists", "a", true, true, false},
+		{"NullIfExists", "true", false, false, false},
+		{"StringEqualsIfExistsIfExists", "a", false, false, false},
+	}
+	for _, tt := range tests {
+		block := PolicyConditions{tt.operator: {key: NewStringOrStringSlice(tt.value)}}
+		for name, c := range map[string]struct {
+			context map[string][]string
+			want    bool
+		}{
+			"missing":   {nil, tt.missing},
+			"same":      {map[string][]string{key: {"a"}}, tt.same},
+			"different": {map[string][]string{key: {"b"}}, tt.different},
+		} {
+			if got := EvaluateConditions(block, c.context, nil, nil); got != c.want {
+				t.Errorf("%s with the key %s: got %v, want %v", tt.operator, name, got, c.want)
+			}
+		}
+	}
+}
+
+func TestArnIfExistsMatchesAMissingKey(t *testing.T) {
+	const key = "aws:PrincipalArn"
+	for operator, want := range map[string]struct{ missing, same, different bool }{
+		"ArnLikeIfExists":      {true, true, false},
+		"ArnNotEqualsIfExists": {true, false, true},
+	} {
+		block := PolicyConditions{operator: {key: NewStringOrStringSlice("arn:aws:iam::*:user/dan")}}
+		for name, c := range map[string]struct {
+			context map[string][]string
+			want    bool
+		}{
+			"missing":   {nil, want.missing},
+			"same":      {map[string][]string{key: {"arn:aws:iam::000000000000:user/dan"}}, want.same},
+			"different": {map[string][]string{key: {"arn:aws:iam::000000000000:user/eve"}}, want.different},
+		} {
+			if got := EvaluateConditions(block, c.context, nil, nil); got != c.want {
+				t.Errorf("%s with the key %s: got %v, want %v", operator, name, got, c.want)
+			}
+		}
+	}
+}
+
+// Until the object is read its tags are unknown, not missing, and the operator
+// works as it does without the suffix.
+func TestIfExistsOnUnreadObjectTags(t *testing.T) {
+	const key = ExistingObjectTagPrefix + "team"
+	tag := func(value string) map[string][]byte {
+		return map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "team": []byte(value)}
+	}
+	for operator, want := range map[string]struct{ unread, untagged, same, different bool }{
+		"StringEqualsIfExists":    {false, true, true, false},
+		"StringNotEqualsIfExists": {true, true, false, true},
+	} {
+		block := PolicyConditions{operator: {key: NewStringOrStringSlice("a")}}
+		for name, c := range map[string]struct {
+			entry map[string][]byte
+			want  bool
+		}{
+			"unread":    {nil, want.unread},
+			"untagged":  {map[string][]byte{}, want.untagged},
+			"same":      {tag("a"), want.same},
+			"different": {tag("b"), want.different},
+		} {
+			if got := EvaluateConditions(block, nil, c.entry, nil); got != c.want {
+				t.Errorf("%s on an object that is %s: got %v, want %v", operator, name, got, c.want)
+			}
+		}
+	}
+}
+
+func TestBucketPolicyAcceptsIfExists(t *testing.T) {
+	for operator, valid := range map[string]bool{
+		"BoolIfExists": true, "ForAnyValue:StringLikeIfExists": true,
+		"NullIfExists": false, "StringBogusIfExists": false, "IfExists": false,
+	} {
+		policy, err := ParsePolicy(`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*",
+			"Condition":{"` + operator + `":{"aws:SecureTransport":"false"}}}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateBucketPolicy(policy, "b"); (err == nil) != valid {
+			t.Errorf("%s: %v", operator, err)
+		}
 	}
 }
 

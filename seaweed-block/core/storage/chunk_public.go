@@ -48,7 +48,13 @@ const (
 )
 
 var (
-	ErrCutCOWAborted          = errCutCOWAborted
+	ErrCutCOWAborted = errCutCOWAborted
+	// The named causes of a cut's abort (CutAbortCause classifies them).
+	ErrCutSaverCapacity       = errCutSaverCapacity
+	ErrCutCOWCapacity         = errCutCOWCapacity
+	ErrCutLocalRoom           = errCutLocalRoom
+	ErrCutBudgetRevoked       = errCutBudgetRevoked
+	ErrCutUpload              = errCutUpload
 	ErrChunkKeyExists         = errChunkKeyExists
 	ErrChunkHeadPrecondition  = errChunkHeadPrecondition
 	ErrChunkHeadWriteRefused  = errChunkHeadWriteRefused
@@ -64,6 +70,7 @@ var (
 	ErrChunkBaseInstalling    = errChunkBaseInstalling
 	ErrChunkRemoteUnavailable = errChunkRemoteUnavailable
 	ErrChunkRemoteFull        = errChunkRemoteFull
+	ErrChunkStoreNotSynced    = errChunkStoreNotSynced
 	ErrChunkContentMismatch   = errChunkContentMismatch
 	ErrChunkLSNBehind         = errChunkLSNBehind
 )

@@ -112,6 +112,7 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	fhA.nameTaken = true
 	fhA.linkRefresh = []byte("link-id")
 	fhA.linkedAt = "/dir/linked"
+	fhA.renamedTsNs.Store(333)
 	fhA.deleteEpoch = 3
 	fhA.noteTruncate(7)
 
@@ -235,8 +236,9 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 		if !proto.Equal(got.entry.Entry, want.entry.Entry) || !proto.Equal(got.baseEntry.Load(), want.baseEntry.Load()) {
 			t.Fatalf("inode %d: entry or base differs", inode)
 		}
-		if got.entryVersionTsNs.Load() != want.entryVersionTsNs.Load() || got.entryVersionSignature.Load() != want.entryVersionSignature.Load() {
-			t.Fatalf("inode %d: entry version differs", inode)
+		if got.entryVersionTsNs.Load() != want.entryVersionTsNs.Load() || got.entryVersionSignature.Load() != want.entryVersionSignature.Load() ||
+			got.renamedTsNs.Load() != want.renamedTsNs.Load() {
+			t.Fatalf("inode %d: entry version or the stamp of its rename differs", inode)
 		}
 		if got.savedDir != want.savedDir || got.savedName != want.savedName || got.contentType != want.contentType ||
 			got.isDeleted != want.isDeleted || got.deleteEpoch != want.deleteEpoch || got.isRenamed.Load() != want.isRenamed.Load() ||
@@ -493,6 +495,9 @@ func TestHandoverExportRefusals(t *testing.T) {
 			wfs.metaFollowers.Add(1)
 			return func() { wfs.metaFollowers.Add(-1) }
 		}, "metadata subscription is still running"},
+		{"directory rename holding events", func(t *testing.T, wfs *WFS) func() {
+			return wfs.metaCache.HoldEventsOfRename("/renamed")
+		}, "directory rename holds metadata events"},
 		{"metadata event not yet applied", func(t *testing.T, wfs *WFS) func() {
 			wait := handoverEventSettleWait
 			handoverEventSettleWait = 20 * time.Millisecond
@@ -796,7 +801,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
 			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
-			"nameTaken": "crosses", "linkRefresh": "crosses", "linkedAt": "crosses", "followedRename": "dropped", "takenName": "dropped", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
+			"nameTaken": "crosses", "linkRefresh": "crosses", "linkedAt": "crosses", "followedRename": "dropped", "takenName": "dropped", "renamedTsNs": "crosses", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
 			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt",
 		},

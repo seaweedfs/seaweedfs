@@ -72,6 +72,8 @@ func TestDurableStatusSeparatesUnknownHeadAnswersFromAcknowledgedWrites(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
+		// A volume without a name keeps the public line's writer: the session
+		// is open exactly when the lost begin landed.
 		if (observed.Activity.Kind == layout.ActSnap) != applied {
 			t.Fatal("counter confused persisted outcome")
 		}

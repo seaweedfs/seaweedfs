@@ -163,6 +163,7 @@ func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	defer wfs.lockNode(input.NodeId)()
 	path, fh, entry, status := wfs.maybeReadEntry(ctx, input.NodeId)
 	if status != fuse.OK || entry == nil {
 		return status
@@ -763,6 +764,23 @@ func (wfs *WFS) saveDirTimes(inode uint64, path util.FullPath, t time.Time) {
 		return
 	}
 	glog.V(1).Infof("save times of directory %s: %v", path, status)
+}
+
+// saveDirTimesHeld is saveDirTimes for the background saves. It holds the
+// directory, and those above it, against a rename, as a create in it does: on a
+// store with transactions a save while the filer moves the directory makes one
+// of the two fail, and the lookup of the save could list the directory under
+// its new name before the filer has committed the move.
+func (wfs *WFS) saveDirTimesHeld(inode uint64, path util.FullPath, t time.Time) {
+	_, unlock, status := wfs.lockCreateDir(inode, "")
+	for status == fuse.EAGAIN { // renamed again and again meanwhile
+		_, unlock, status = wfs.lockCreateDir(inode, "")
+	}
+	if status != fuse.OK { // the kernel forgot it: held by the name it had
+		unlock, _ = filer.LockEntryPaths(wfs.dirRenameTable(), "Save times", "", path.Child(""))
+	}
+	defer unlock()
+	wfs.saveDirTimes(inode, path, t)
 }
 
 // changedBefore reports whether the entry records no change at t or later: its

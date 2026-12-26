@@ -1,0 +1,22 @@
+claim	Block12.SendTake
+clean-begin	NONE: old-form-unreachable: legacy clean writes HEAD; CRead/CDel/CDone do not. TestOldCleaningBatchRefusesANamedVolume and TestEveryLegacyWriterRefusesANamedVolume (legacy clean) refuse it on a named volume.
+clean-end	NONE: old-form-unreachable: legacy clean writes HEAD; CRead/CDel/CDone do not. TestOldCleaningBatchRefusesANamedVolume and TestEveryLegacyWriterRefusesANamedVolume (legacy clean) refuse it on a named volume.
+commit	Block12.PubCommit
+create	NONE: text-and-tests: Block12 Init starts after ordinary master creation. TestCreateVolumeExclusiveCollisionRedraws checks collision redraw only. Old-form create-race and own-ID lost-reply classification remain open findings.
+delete-done	NONE: text-and-tests: DelVol, Sweep and MarkDeleted do not cover the operator's Deleting-to-Deleted; TestDeleteNamedVolumeResumesAndReplays (replay) and TestANamedDeleteWhoseLastWriteLostItsReplyEndsDeletedOnce (lost reply on the last write).
+delete-marking	NONE: text-and-tests: DelVol, Sweep and MarkDeleted do not cover the operator Detached-to-Deleting write. TestStartAtRacesAVolumeDelete covers both exact-g orders at the layout boundary.
+dependent-add	NONE: old-form-unreachable: ForkStart/ForkTarget do not cover Published-image start. TestBlock12RestoreFromANamedSourceRefusedBeforeTheTarget covers the master path before target create and dependent registration.
+dependent-release	NONE: old-form-unreachable: legacy release, tombstone and volume delete remain v1.x; TestEveryLegacyWriterRefusesANamedVolume (legacy release, tombstone write, legacy volume delete) refuses them on a named volume.
+list-advance	NONE: old-form-unreachable: legacy list progress; the intent consumer refuses a named volume (TestEveryLegacyWriterRefusesANamedVolume: lists: intent consumer) and the remote's clean refuses one (TestOldCleaningBatchRefusesANamedVolume).
+list-publish	NONE: old-form-unreachable: layout RunPublishList has no product caller; the named image listing reads records and never makes that transition (TestBlock12RunPublishListKeepsNoProductCaller).
+publish	NONE: text-and-tests: the publish write (layout/published.go RunPublish), whose product caller is BCatalog.PublishNamed, is outside the signed module pending the I3/I6 variant, not a signed action (TestPublishOnlyFromDetachedAndIdle, TestStalePublishIsRefused, TestPublish_Closure, TestBlock12PublishNamedIsOneWriteAtTheExactVersion)
+recover	Block12.SendTake
+session-begin	Block12.PubBegin
+session-rollback	Block12.PubAbort
+snapshot-delete	Block12.SnapDel
+snapshot-delete-intent	NONE: old-form-unreachable: the named entry excludes legacy snapshot operation writers: TestNamedSnapshotDeleteRefusedAtAdmission (admission) and TestEveryLegacyWriterRefusesANamedVolume (lists: snapshot delete operation, delete admission).
+snapshot-retire	Block12.SnapDel
+snapshot-unchanged	Block12.PubCommit
+start-restart	Block12.OpenRestart
+stop-abort	Block12.PubAbort
+tombstone	NONE: old-form-unreachable: legacy release, tombstone and volume delete remain v1.x; TestEveryLegacyWriterRefusesANamedVolume (legacy release, tombstone write, legacy volume delete) refuses them on a named volume.

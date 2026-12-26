@@ -276,6 +276,9 @@ func (h *Handler) rewritePositionDeleteFiles(
 		return "", nil, fmt.Errorf("load metadata: %w", err)
 	}
 	meta, dataPath := state.Metadata, state.DataPath
+	if mainIsBehind(meta) {
+		return skippedMainBehind, nil, nil
+	}
 
 	currentSnap := meta.CurrentSnapshot()
 	if currentSnap == nil || currentSnap.ManifestList == "" {
@@ -373,7 +376,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 	newSnapID := time.Now().UnixMilli()
 	version := meta.FormatVersion()
 	snapshotID := currentSnap.SnapshotID
-	seqNum := currentSnap.SequenceNumber + 1
+	seqNum := nextSequenceNumber(meta)
 	metaDir := path.Join(s3tables.TablesPath, bucketName, dataPath, "metadata")
 	dataDir := path.Join(s3tables.TablesPath, bucketName, dataPath, "data")
 	artifactSuffix := compactRandomSuffix()

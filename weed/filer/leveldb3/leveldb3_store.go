@@ -208,11 +208,12 @@ func (store *LevelDB3Store) emptyBucketDB() (*leveldb_handle.DB, error) {
 }
 
 // Dot-prefixed entries directly under /buckets (e.g. .system) are internal
-// folders, not S3 buckets; they stay in the default DB by full path. A bucket
-// also names a single folder under store.dir, so it cannot hold a separator;
-// "\" is an ordinary name character on Unix and only rejected where it separates.
+// folders, not S3 buckets; they stay in the default DB by full path, and so
+// does a folder with the name of the default DB. A bucket also names a single
+// folder under store.dir, so it cannot hold a separator; "\" is an ordinary
+// name character on Unix and only rejected where it separates.
 func isBucketFolder(bucket string) bool {
-	return !strings.HasPrefix(bucket, ".") && filepath.IsLocal(bucket) && !strings.ContainsAny(bucket, "/"+string(os.PathSeparator))
+	return bucket != DEFAULT && !strings.HasPrefix(bucket, ".") && filepath.IsLocal(bucket) && !strings.ContainsAny(bucket, "/"+string(os.PathSeparator))
 }
 
 func (store *LevelDB3Store) createDB(bucket string) (*leveldb_handle.DB, error) {
@@ -358,6 +359,28 @@ func (store *LevelDB3Store) DeleteEntry(ctx context.Context, fullpath weed_util.
 	return nil
 }
 
+// deleteBelowSubfolders empties the folders in dir, with all that is below them.
+func (store *LevelDB3Store) deleteBelowSubfolders(ctx context.Context, dir weed_util.FullPath) error {
+	var folders []weed_util.FullPath
+	if _, err := store.ListDirectoryEntries(ctx, dir, "", false, math.MaxInt64, func(entry *filer.Entry) (bool, error) {
+		if entry.IsDirectory() {
+			folders = append(folders, entry.FullPath)
+		}
+		return true, nil
+	}); err != nil {
+		return err
+	}
+	for _, folder := range folders {
+		if err := store.deleteBelowSubfolders(ctx, folder); err != nil {
+			return err
+		}
+		if err := store.DeleteFolderChildren(ctx, folder); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath weed_util.FullPath) (err error) {
 
 	if store.ReadOnly {
@@ -374,6 +397,14 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 			os.RemoveAll(store.dir + "/" + bucket)
 		}
 		return nil
+	}
+
+	// The filer does not walk a folder in /buckets, because the store drops a
+	// bucket whole. This one is no bucket to the store.
+	if parent, _ := fullpath.DirAndName(); bucket == DEFAULT && parent == "/buckets" {
+		if err := store.deleteBelowSubfolders(ctx, fullpath); err != nil {
+			return err
+		}
 	}
 
 	directoryPrefix := genDirectoryKeyPrefix(shortPath, "")

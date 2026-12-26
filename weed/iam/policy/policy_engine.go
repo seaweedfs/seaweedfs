@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -435,6 +436,7 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 
 		// Evaluate each statement in the policy
 		for _, statement := range policy.Statement {
+			e.noteObjectTagUse(ctx, &statement, evalCtx)
 			if e.statementMatches(&statement, evalCtx) {
 				match := StatementMatch{
 					PolicyName:   policyName,
@@ -568,6 +570,7 @@ func (e *PolicyEngine) EvaluatePolicyDocument(ctx context.Context, evalCtx *Eval
 	hasAllow := false
 
 	for _, statement := range policyDoc.Statement {
+		e.noteObjectTagUse(ctx, &statement, evalCtx)
 		if e.statementMatches(&statement, evalCtx) {
 			match := StatementMatch{
 				PolicyName:   policyName,
@@ -598,6 +601,19 @@ func (e *PolicyEngine) EvaluatePolicyDocument(ctx context.Context, evalCtx *Eval
 
 // statementMatches checks if a statement matches the evaluation context
 func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *EvaluationContext) bool {
+	return e.statementApplies(statement, evalCtx) && e.matchesConditions(statement.Condition, evalCtx)
+}
+
+// noteObjectTagUse tells the caller when a statement that applies to the
+// request decides on the tags of the object.
+func (e *PolicyEngine) noteObjectTagUse(ctx context.Context, statement *Statement, evalCtx *EvaluationContext) {
+	if policy_engine.HasExistingObjectTagKey(statement.Condition) && e.statementApplies(statement, evalCtx) {
+		policy_engine.NoteObjectTagUse(ctx)
+	}
+}
+
+// statementApplies checks the principal, action and resource of a statement.
+func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *EvaluationContext) bool {
 	// Check principal match (for trust policies)
 	// If Principal field is present, it must match
 	if statement.Principal != nil {
@@ -621,16 +637,7 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 		return false
 	}
 	checkNotResource := !stsAction || (statement.Principal == nil && roleName != "")
-	if checkNotResource && len(statement.NotResource) > 0 && e.excludedByNotResource(statement, evalCtx) {
-		return false
-	}
-
-	// Check conditions
-	if !e.matchesConditions(statement.Condition, evalCtx) {
-		return false
-	}
-
-	return true
+	return !checkNotResource || len(statement.NotResource) == 0 || !e.excludedByNotResource(statement, evalCtx)
 }
 
 // excludedByNotResource reports whether NotResource takes the resource out of
@@ -874,14 +881,32 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 // evaluateConditionBlock evaluates a single condition block
 func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[string]interface{}, evalCtx *EvaluationContext) bool {
 	// Parse set operators (prefixes)
+	forAnyValue := strings.HasPrefix(conditionType, "ForAnyValue:")
 	forAllValues := false
 	if strings.HasPrefix(conditionType, "ForAllValues:") {
 		forAllValues = true
 		conditionType = strings.TrimPrefix(conditionType, "ForAllValues:")
-	} else if strings.HasPrefix(conditionType, "ForAnyValue:") {
+	} else if forAnyValue {
 		conditionType = strings.TrimPrefix(conditionType, "ForAnyValue:")
 		// ForAnyValue is the default behavior (Any context value matches Any condition value),
 		// so we just strip the prefix
+	}
+
+	if base, ifExists := policy_engine.CutIfExists(conditionType); ifExists {
+		if _, err := policy_engine.GetConditionEvaluator(base); err != nil {
+			return false
+		}
+		// Keys the request does not carry match, so only the others are compared.
+		// The tags of an object are not missing before they are read.
+		_, tagsRead := evalCtx.contextValue(policy_engine.ExistingObjectTagPrefix)
+		present := make(map[string]interface{}, len(block))
+		for key, value := range block {
+			_, exists := evalCtx.contextValue(key)
+			if exists || !tagsRead && strings.HasPrefix(policy_engine.CanonicalConditionKey(key), policy_engine.ExistingObjectTagPrefix) {
+				present[key] = value
+			}
+		}
+		conditionType, block = base, present
 	}
 
 	switch conditionType {
@@ -890,6 +915,12 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		return e.evaluateIPCondition(block, evalCtx, true, forAllValues)
 	case "NotIpAddress":
 		return e.evaluateIPCondition(block, evalCtx, false, forAllValues)
+
+	// ARN conditions; AWS defines Equals and Like alike.
+	case "ArnEquals", "ArnLike":
+		return evaluateArnCondition(block, evalCtx, false, forAllValues, forAnyValue)
+	case "ArnNotEquals", "ArnNotLike":
+		return evaluateArnCondition(block, evalCtx, true, forAllValues, forAnyValue)
 
 	// String conditions
 	case "StringEquals":
@@ -948,6 +979,64 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 	default:
 		// Unknown condition types default to false (more secure)
 		return false
+	}
+}
+
+// evaluateArnCondition evaluates ARN conditions. A key without a value matches
+// ForAllValues, never ForAnyValue, and without either only a negated operator.
+func evaluateArnCondition(block map[string]interface{}, evalCtx *EvaluationContext, negated, forAllValues, forAnyValue bool) bool {
+	for key, patterns := range block {
+		contextValue, _ := evalCtx.contextValue(key)
+		values, matching := conditionStrings(contextValue), 0
+		for _, value := range values {
+			if slices.ContainsFunc(conditionStrings(patterns), func(pattern string) bool {
+				return policy_engine.MatchArn(pattern, value, func(pattern, value string) bool {
+					return awsIAMResourceMatch(pattern, value, evalCtx)
+				})
+			}) {
+				matching++
+			}
+		}
+		var satisfied bool
+		switch {
+		case forAnyValue && negated:
+			satisfied = matching < len(values)
+		case negated:
+			satisfied = matching == 0
+		case forAllValues:
+			satisfied = matching == len(values)
+		default:
+			satisfied = matching > 0
+		}
+		if !satisfied {
+			return false
+		}
+	}
+	return true
+}
+
+// conditionStrings returns a value of the policy or of the request as strings,
+// and none for a missing, null or empty one.
+func conditionStrings(value interface{}) []string {
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case string:
+		return []string{v}
+	case []string:
+		return v
+	case []interface{}:
+		var values []string
+		for _, item := range v {
+			switch item.(type) {
+			case map[string]interface{}, []interface{}: // nothing to compare
+			default:
+				values = append(values, conditionStrings(item)...)
+			}
+		}
+		return values
+	default:
+		return []string{fmt.Sprintf("%v", v)}
 	}
 }
 
@@ -1974,7 +2063,8 @@ func (e *PolicyEngine) evaluateBoolCondition(block map[string]interface{}, evalC
 // evaluateNullCondition evaluates null conditions
 func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalCtx *EvaluationContext) bool {
 	for key, expectedValues := range block {
-		_, exists := evalCtx.contextValue(key)
+		value, _ := evalCtx.contextValue(key)
+		exists := len(conditionStrings(value)) > 0
 
 		expectedNull := false
 		switch v := expectedValues.(type) {

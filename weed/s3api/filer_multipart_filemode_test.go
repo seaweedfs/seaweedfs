@@ -87,6 +87,7 @@ func TestCompleteMultipartUploadFileMode(t *testing.T) {
 			uploadID := "u1"
 			if tt.useCreateFlow {
 				createReq := httptest.NewRequest(http.MethodPost, "/b/a.bin?uploads", nil)
+				createReq.Header.Set(s3_constants.AmzAccountId, "100000000001")
 				if tt.cannedACL != "" {
 					createReq.Header.Set(s3_constants.AmzCannedAcl, tt.cannedACL)
 				}
@@ -141,8 +142,10 @@ func TestCompleteMultipartUploadFileMode(t *testing.T) {
 			if got := entry.Attributes.FileMode; got != tt.wantMode {
 				t.Errorf("FileMode = %#o, want %#o", got, tt.wantMode)
 			}
-			if _, leaked := entry.Extended[s3_constants.ExtMultipartFileMode]; leaked {
-				t.Errorf("internal %s key leaked onto finalized object", s3_constants.ExtMultipartFileMode)
+			for _, key := range []string{s3_constants.ExtMultipartFileMode, s3_constants.ExtMultipartInitiator} {
+				if _, leaked := entry.Extended[key]; leaked {
+					t.Errorf("internal %s key leaked onto finalized object", key)
+				}
 			}
 		})
 	}

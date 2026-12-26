@@ -25,10 +25,11 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 		return s
 	}
 
-	dirPath, code := wfs.inodeToPath.GetPath(header.NodeId)
+	dirPath, unlock, code := wfs.lockCreateDir(header.NodeId, name)
 	if code != fuse.OK {
-		return
+		return code
 	}
+	defer unlock()
 	entryFullPath := dirPath.Child(name)
 
 	createTime := time.Now()

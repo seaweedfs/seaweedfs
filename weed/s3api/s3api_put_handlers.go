@@ -185,7 +185,7 @@ func (s3a *S3ApiServer) handleSSES3Encryption(r *http.Request, dataReader io.Rea
 	// Prepare SSE-S3 metadata for later header setting
 	sseS3Metadata, metaErr := SerializeSSES3Metadata(sseS3Key)
 	if metaErr != nil {
-		return nil, nil, nil, s3err.ErrInternalError
+		return nil, nil, nil, MapKMSErrorToS3Error(metaErr)
 	}
 
 	glog.V(3).Infof("handleSSES3Encryption: prepared SSE-S3 metadata for object")
