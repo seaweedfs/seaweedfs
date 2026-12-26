@@ -19,7 +19,7 @@ type trustRequestKey struct{}
 
 // WithTrustRequest hands the condition keys of the request for a role, such as
 // aws:SourceIp and sts:ExternalId, to the trust policy evaluations under ctx.
-// If a session asks, aws:username is the user it was issued to.
+// For the session a user assumed for itself they include aws:username.
 func WithTrustRequest(ctx context.Context, conditions map[string]interface{}) context.Context {
 	return context.WithValue(ctx, trustRequestKey{}, conditions)
 }
@@ -70,6 +70,7 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 	requestContext["aws:PrincipalArn"] = principalArn
 	session := &sts.SessionInfo{}
 	session.ExternalUserId, _ = requestContext["aws:username"].(string)
+	delete(requestContext, "aws:username") // a federated user has none
 	setPrincipalContext(requestContext, principalArn, session)
 	evalCtx := &policy.EvaluationContext{
 		Principal:      principalArn,

@@ -232,8 +232,9 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 // withTrustConditions hands the condition keys of a request for a role to the
-// role's trust policy. caller is who signed the request, if anyone did.
-func (h *STSHandlers) withTrustConditions(r *http.Request, caller *Identity) *http.Request {
+// role's trust policy. selfSessionUser is the user if one signed the request with
+// a session it assumed for itself, whose ARN does not name it.
+func (h *STSHandlers) withTrustConditions(r *http.Request, selfSessionUser string) *http.Request {
 	conditions := make(map[string]interface{})
 	if h.iam != nil {
 		if s3iam, ok := h.iam.iamIntegration.(*S3IAMIntegration); ok {
@@ -245,18 +246,15 @@ func (h *STSHandlers) withTrustConditions(r *http.Request, caller *Identity) *ht
 			conditions["sts:"+parameter] = value
 		}
 	}
-	if caller != nil {
-		// The ARN of a session does not name the user it was issued to.
-		if user, _ := caller.Claims["aws:username"].(string); user != "" {
-			conditions["aws:username"] = user
-		}
+	if selfSessionUser != "" {
+		conditions["aws:username"] = selfSessionUser
 	}
 	return r.WithContext(integration.WithTrustRequest(r.Context(), conditions))
 }
 
 // handleAssumeRoleWithWebIdentity handles the AssumeRoleWithWebIdentity API action
 func (h *STSHandlers) handleAssumeRoleWithWebIdentity(w http.ResponseWriter, r *http.Request) {
-	r = h.withTrustConditions(r, nil)
+	r = h.withTrustConditions(r, "")
 	ctx := r.Context()
 
 	// Extract parameters from form (supports both query and POST body)
@@ -420,7 +418,18 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	// Record the caller so the audit entry for the AssumeRole call itself names
 	// who asked for the session, not just the session it minted.
 	r = r.WithContext(recordIdentityInContext(r, identity))
-	r = h.withTrustConditions(r, identity)
+
+	// The session of a user is the user to a trust policy as well. The session
+	// of a role is not: the name it was issued to can be one that an identity
+	// provider gave.
+	var callerSession *sts.SessionInfo
+	selfSessionUser := ""
+	if token := extractSessionToken(r); token != "" {
+		if session, err := h.stsService.ValidateSessionToken(r.Context(), token); err == nil {
+			callerSession, selfSessionUser = session, utils.ExtractUserNameFromPrincipal(session.RoleArn)
+		}
+	}
+	r = h.withTrustConditions(r, selfSessionUser)
 
 	glog.V(2).Infof("AssumeRole: caller identity=%s, roleArn=%s, sessionName=%s",
 		identity.Name, roleArn, roleSessionName)
@@ -467,15 +476,13 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 			h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("access denied"))
 			return
 		}
-		if token := extractSessionToken(r); token != "" {
-			if session, err := h.stsService.ValidateSessionToken(r.Context(), token); err == nil {
-				// The next session would not have this one's session policy.
-				if utils.ExtractUserNameFromPrincipal(session.RoleArn) != "" {
-					h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("the session of a user cannot assume another one for itself"))
-					return
-				}
-				callerIsSession, callerSessionPolicy = true, session.SessionPolicy
+		if callerSession != nil {
+			// The next session would not have this one's session policy.
+			if selfSessionUser != "" {
+				h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("the session of a user cannot assume another one for itself"))
+				return
 			}
+			callerIsSession, callerSessionPolicy = true, callerSession.SessionPolicy
 		}
 	}
 
@@ -549,7 +556,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 
 // handleAssumeRoleWithLDAPIdentity handles the AssumeRoleWithLDAPIdentity API action
 func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *http.Request) {
-	r = h.withTrustConditions(r, nil)
+	r = h.withTrustConditions(r, "")
 
 	// Extract parameters from form
 	roleArn := r.FormValue("RoleArn")

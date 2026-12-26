@@ -87,21 +87,19 @@ func TestAssumeRole_TrustPolicyConditionsOnTheRequest(t *testing.T) {
 	}
 }
 
-// In a trust policy as in its own policies, aws:username of a session is the
-// user it was issued to.
+// To a trust policy the session a user assumed for itself is the user. The
+// session of a role or of a federated user has no aws:username, whoever got it.
 func TestAssumeRole_TrustPolicySeesTheUserOfASession(t *testing.T) {
 	ctx := context.Background()
 	manager := newTestSTSIntegrationManager(t)
+	manager.SetUserStore(&mockUserStore{users: map[string]*iam_pb.Identity{}})
 	iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}
 	require.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{
 		{Name: "dev", Credentials: []*iam_pb.Credential{{AccessKey: "devkey", SecretKey: "devsecret"}}, Actions: []string{"Admin"}},
 	}}))
 	handlers := NewSTSHandlers(manager.GetSTSService(), iam)
-	assume := func(caller STSCredentials, roleArn string) (int, STSCredentials) {
-		parameters := url.Values{"Action": {"AssumeRole"}, "Version": {"2011-06-15"}, "RoleSessionName": {"other"}}
-		if roleArn != "" {
-			parameters.Set("RoleArn", roleArn)
-		}
+	call := func(caller STSCredentials, parameters url.Values, answer interface{}) int {
+		parameters.Set("Version", "2011-06-15")
 		body := parameters.Encode()
 		req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
 		require.NoError(t, err)
@@ -112,37 +110,56 @@ func TestAssumeRole_TrustPolicySeesTheUserOfASession(t *testing.T) {
 		require.NoError(t, signRequestV4(req, caller.AccessKeyId, caller.SecretAccessKey))
 		rec := httptest.NewRecorder()
 		handlers.HandleSTSRequest(rec, req)
-		var resp AssumeRoleResponse
 		if rec.Code == http.StatusOK {
-			require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+			require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), answer))
 		}
-		return rec.Code, resp.Result.Credentials
+		return rec.Code
+	}
+	assume := func(caller STSCredentials, roleArn string) (int, STSCredentials) {
+		parameters := url.Values{"Action": {"AssumeRole"}, "RoleSessionName": {"other"}}
+		if roleArn != "" {
+			parameters.Set("RoleArn", roleArn)
+		}
+		var resp AssumeRoleResponse
+		return call(caller, parameters, &resp), resp.Result.Credentials
 	}
 
+	const roles = "arn:aws:iam::" + defaultAccountID + ":role/"
+	allow := policy.Statement{Effect: "Allow", Principal: "*", Action: []string{"sts:AssumeRole"}}
+	require.NoError(t, manager.CreateRole(ctx, "", "open", &integration.RoleDefinition{
+		RoleName: "open", TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{allow}},
+	}))
 	dev := STSCredentials{AccessKeyId: "devkey", SecretAccessKey: "devsecret"}
 	code, session := assume(dev, "")
 	require.Equal(t, http.StatusOK, code)
-	allow := policy.Statement{Effect: "Allow", Principal: "*", Action: []string{"sts:AssumeRole"}}
+	code, roleSession := assume(dev, roles+"open")
+	require.Equal(t, http.StatusOK, code)
+	var federated GetFederationTokenResponse
+	require.Equal(t, http.StatusOK, call(dev, url.Values{"Action": {"GetFederationToken"}, "Name": {"partner"}}, &federated))
 	named := func(effect, operator, user string) policy.Statement {
 		return policy.Statement{Effect: effect, Principal: "*", Action: []string{"sts:AssumeRole"},
 			Condition: map[string]map[string]interface{}{operator: {"aws:username": user}}}
 	}
 	for name, tt := range map[string]struct {
 		statements []policy.Statement
-		want       int
+		dev, other int
 	}{
-		"Allow for dev":              {[]policy.Statement{named("Allow", "StringEquals", "dev")}, http.StatusOK},
-		"Allow for another":          {[]policy.Statement{named("Allow", "StringEquals", "other")}, http.StatusForbidden},
-		"Allow for another IfExists": {[]policy.Statement{named("Allow", "StringEqualsIfExists", "other")}, http.StatusForbidden},
-		"Deny for dev":               {[]policy.Statement{allow, named("Deny", "StringEquals", "dev")}, http.StatusForbidden},
-		"Deny for another":           {[]policy.Statement{allow, named("Deny", "StringEquals", "other")}, http.StatusOK},
+		"Allow for dev":              {[]policy.Statement{named("Allow", "StringEquals", "dev")}, http.StatusOK, http.StatusForbidden},
+		"Allow for another":          {[]policy.Statement{named("Allow", "StringEquals", "other")}, http.StatusForbidden, http.StatusForbidden},
+		"Allow for another IfExists": {[]policy.Statement{named("Allow", "StringEqualsIfExists", "other")}, http.StatusForbidden, http.StatusOK},
+		"Deny for dev":               {[]policy.Statement{allow, named("Deny", "StringEquals", "dev")}, http.StatusForbidden, http.StatusOK},
+		"Deny for another":           {[]policy.Statement{allow, named("Deny", "StringEquals", "other")}, http.StatusOK, http.StatusOK},
 	} {
 		require.NoError(t, manager.CreateRole(ctx, "", "worker", &integration.RoleDefinition{
 			RoleName: "worker", TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: tt.statements},
 		}))
-		for caller, credentials := range map[string]STSCredentials{"dev": dev, "a session of dev": session} {
-			got, _ := assume(credentials, "arn:aws:iam::"+defaultAccountID+":role/worker")
-			assert.Equal(t, tt.want, got, "%s, asked by %s", name, caller)
+		for _, caller := range []struct {
+			name        string
+			credentials STSCredentials
+			want        int
+		}{{"dev", dev, tt.dev}, {"a session of dev", session, tt.dev}, {"a role session of dev", roleSession, tt.other}, {"a federated user of dev", federated.Result.Credentials, tt.other}} {
+			got, _ := assume(caller.credentials, roles+"worker")
+			assert.Equal(t, caller.want, got, "%s, asked by %s", name, caller.name)
 		}
 	}
 }
