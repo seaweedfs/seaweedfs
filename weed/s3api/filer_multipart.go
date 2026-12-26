@@ -100,7 +100,7 @@ func (s3a *S3ApiServer) createMultipartUpload(r *http.Request, input *s3.CreateM
 
 	encryptionConfig, err := s3a.prepareMultipartEncryptionConfig(r, *input.Bucket, uploadIdString)
 	if err != nil {
-		_, errorCode := handleMultipartInternalError("prepare encryption configuration", err)
+		_, errorCode := handleMultipartError("prepare encryption configuration", err, MapKMSErrorToS3Error(err))
 		return nil, errorCode
 	}
 	if encryptionConfig.IsSSEKMS && !hasSSECHeaders(r.Header) {
@@ -2396,7 +2396,7 @@ func (s3a *S3ApiServer) prepareMultipartEncryptionConfig(r *http.Request, bucket
 
 		keyData, serErr := SerializeSSES3Metadata(sseS3Key)
 		if serErr != nil {
-			return nil, fmt.Errorf("failed to serialize SSE-S3 metadata for multipart upload: %v", serErr)
+			return nil, fmt.Errorf("failed to serialize SSE-S3 metadata for multipart upload: %w", serErr)
 		}
 
 		config.S3KeyDataEncoded = base64.StdEncoding.EncodeToString(keyData)
@@ -2460,7 +2460,7 @@ func (s3a *S3ApiServer) prepareMultipartEncryptionConfig(r *http.Request, bucket
 
 				keyData, serErr := SerializeSSES3Metadata(sseS3Key)
 				if serErr != nil {
-					return nil, fmt.Errorf("failed to serialize SSE-S3 metadata for bucket-default multipart upload: %v", serErr)
+					return nil, fmt.Errorf("failed to serialize SSE-S3 metadata for bucket-default multipart upload: %w", serErr)
 				}
 
 				config.S3KeyDataEncoded = base64.StdEncoding.EncodeToString(keyData)
