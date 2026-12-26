@@ -46,6 +46,10 @@ type stalledAssignFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 }
 
+func (stalledAssignFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{}, nil
+}
+
 func (stalledAssignFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	<-ctx.Done()
 	return nil, ctx.Err()

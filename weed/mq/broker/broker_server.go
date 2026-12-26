@@ -36,7 +36,6 @@ type MessageQueueBrokerOption struct {
 	MaxMB              int
 	Ip                 string
 	Port               int
-	Cipher             bool
 	VolumeServerAccess string // how to access volume servers
 	LogFlushInterval   int    // log buffer flush interval in seconds
 }
@@ -101,6 +100,9 @@ type MessageQueueBroker struct {
 	// readers of sealed generations a repartition retired, by partition directory
 	retiredReaders   map[string]*retiredReader
 	retiredReadersMu sync.Mutex
+
+	// whether each filer runs with -encryptVolumeData, by address
+	filerCiphers sync.Map
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -254,6 +256,7 @@ func (b *MessageQueueBroker) OnBrokerUpdate(update *master_pb.ClusterNodeUpdate,
 	}
 
 	address := pb.ServerAddress(update.Address)
+	b.filerCiphers.Delete(address)
 	b.filersLock.Lock()
 	defer b.filersLock.Unlock()
 	if update.IsAdd {

@@ -13,7 +13,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/util/mem"
@@ -115,13 +117,17 @@ func retryLogWrite(ctx context.Context, targetFile string, write func() error) e
 // own copy of data, because the caller frees data when it returns.
 func (b *MessageQueueBroker) assignAndUpload(ctx context.Context, targetFile string, data []byte) (fileId string, uploadResult *operation.UploadResult, err error) {
 
+	cipher, err := b.filerCipher(ctx)
+	if err != nil {
+		return
+	}
 	uploader, err := operation.NewUploader()
 	if err != nil {
 		return
 	}
 
 	uploadOption := &operation.UploadOption{
-		Cipher: b.option.Cipher,
+		Cipher: cipher,
 	}
 	if b.option.VolumeServerAccess == "filerProxy" {
 		// The current filer can change on failover, so read it per attempt.
@@ -160,4 +166,22 @@ func (b *MessageQueueBroker) assignAndUpload(ctx context.Context, targetFile str
 	case <-ctx.Done():
 		return "", nil, ctx.Err()
 	}
+}
+
+// filerCipher tells whether the filer this broker writes to encrypts volume data.
+func (b *MessageQueueBroker) filerCipher(ctx context.Context) (bool, error) {
+	filer := b.GetFiler()
+	if cipher, found := b.filerCiphers.Load(filer); found {
+		return cipher.(bool), nil
+	}
+	var conf *filer_pb.GetFilerConfigurationResponse
+	err := pb.WithGrpcFilerClient(false, 0, filer, b.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) (err error) {
+		conf, err = client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("read filer configuration: %w", err)
+	}
+	b.filerCiphers.Store(filer, conf.Cipher)
+	return conf.Cipher, nil
 }

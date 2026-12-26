@@ -78,6 +78,8 @@ type fencingFiler struct {
 	// keepUploads gives each upload its own file id and keeps what it sent in chunks
 	keepUploads bool
 	fileIds     atomic.Int32
+	// answers GetFilerConfiguration; the defaults when nil
+	configuration *filer_pb.GetFilerConfigurationResponse
 }
 
 func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -252,6 +254,15 @@ func (f *fencingFiler) DistributedUnlock(_ context.Context, req *filer_pb.Unlock
 		}
 	}
 	return &filer_pb.UnlockResponse{}, nil
+}
+
+func (f *fencingFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.configuration == nil {
+		return &filer_pb.GetFilerConfigurationResponse{}, nil
+	}
+	return f.configuration, nil
 }
 
 func (f *fencingFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
