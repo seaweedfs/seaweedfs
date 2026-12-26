@@ -104,3 +104,37 @@ func TestCredentialsTrustPolicy(t *testing.T) {
 		})
 	}
 }
+
+func createConditionalRole(t *testing.T, iamManager *IAMManager, name, provider, action string, condition map[string]map[string]interface{}) string {
+	require.NoError(t, iamManager.CreateRole(context.Background(), "", name, &RoleDefinition{
+		RoleName: name,
+		TrustPolicy: &policy.PolicyDocument{Version: "2012-10-17", Statement: []policy.Statement{{
+			Effect:    "Allow",
+			Principal: map[string]interface{}{"Federated": provider},
+			Action:    []string{action},
+			Condition: condition,
+		}}},
+		AttachedPolicies:   []string{"LDAPUserPolicy"},
+		MaxSessionDuration: 3600,
+	}))
+	return "arn:aws:iam::role/" + name
+}
+
+// Both trust checks of a request see the duration it asked for, not the one
+// the role capped it to.
+func TestCredentialsTrustPolicySeesTheRequestedDuration(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	roleArn := createConditionalRole(t, iamManager, "RequestedLongSession", "test-ldap", "sts:AssumeRoleWithCredentials",
+		map[string]map[string]interface{}{"NumericEquals": {"sts:DurationSeconds": 7200}})
+	duration := int64(7200)
+	response, err := iamManager.AssumeRoleWithCredentials(context.Background(), &sts.AssumeRoleWithCredentialsRequest{
+		RoleArn:         roleArn,
+		Username:        "testuser",
+		Password:        "testpass",
+		RoleSessionName: "ldap-session",
+		ProviderName:    "test-ldap",
+		DurationSeconds: &duration,
+	})
+	require.NoError(t, err)
+	assert.NotNil(t, response)
+}

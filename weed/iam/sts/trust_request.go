@@ -23,13 +23,22 @@ func TrustRequest(ctx context.Context) map[string]interface{} {
 	return requestContext
 }
 
-// withRequestedSession adds the name and the duration of the session that is
-// asked for to the keys WithTrustRequest put in ctx.
-func withRequestedSession(ctx context.Context, name string, durationSeconds *int64) context.Context {
+type requestedSessionKey struct{}
+
+// WithRequestedSession adds the name and the duration of the session that is
+// asked for to the keys WithTrustRequest put in ctx. The first call for a
+// request decides them, so a duration capped on the way to the STS service is
+// not what its trust policy sees.
+func WithRequestedSession(ctx context.Context, name string, durationSeconds *int64) context.Context {
+	if ctx.Value(requestedSessionKey{}) != nil {
+		return ctx
+	}
 	conditions := TrustRequest(ctx)
-	conditions["sts:RoleSessionName"] = name
+	if name != "" {
+		conditions["sts:RoleSessionName"] = name
+	}
 	if durationSeconds != nil {
 		conditions["sts:DurationSeconds"] = *durationSeconds
 	}
-	return WithTrustRequest(ctx, conditions)
+	return context.WithValue(WithTrustRequest(ctx, conditions), requestedSessionKey{}, true)
 }

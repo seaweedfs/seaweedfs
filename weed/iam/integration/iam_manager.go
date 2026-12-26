@@ -1584,6 +1584,7 @@ func (m *IAMManager) AssumeRoleWithCredentials(ctx context.Context, request *sts
 	}
 
 	// Validate trust policy
+	ctx = sts.WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
 	if err := m.validateTrustPolicyForCredentials(ctx, roleDef, request); err != nil {
 		return nil, fmt.Errorf("trust policy validation failed: %w", err)
 	}
