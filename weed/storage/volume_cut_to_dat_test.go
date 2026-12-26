@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -322,6 +323,27 @@ func TestCutIndexToDatLeavesTooManyZeros(t *testing.T) {
 	if after, _ := os.Stat(c.ours.FileName(".idx")); after.Size() != idx.Size() {
 		t.Errorf("the .idx had %d bytes, now %d", idx.Size(), after.Size())
 	}
+}
+
+// quarantineOnClose is a .dat for which a heartbeat finds I/O errors during the cut.
+type quarantineOnClose struct {
+	backend.BackendStorageFile
+	v *Volume
+}
+
+func (f quarantineOnClose) Close() error {
+	f.v.markIoQuarantined()
+	return f.BackendStorageFile.Close()
+}
+
+func TestCutIndexToDatKeepsAQuarantine(t *testing.T) {
+	c := newCatchUpTest(t, NeedleMapInMemory, "")
+	c.write(1, "some data", c.ours)
+	c.write(2, "some data", c.ours)
+	c.tear(tornRecord)
+	c.ours.DataBackend = quarantineOnClose{c.ours.DataBackend, c.ours}
+	c.expectCut(1, true)
+	c.expect(1, "some data")
 }
 
 // Nothing is cut while a database is there that has the rows, too.
