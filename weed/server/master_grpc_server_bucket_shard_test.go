@@ -16,13 +16,13 @@ func TestRaftStateKeepsBucketShards(t *testing.T) {
 	newTopology := func() *topology.Topology {
 		return topology.NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
 	}
-	change := func(owner string, version uint64) *hashicorpRaft.Log {
-		entry, _ := json.Marshal(&topology.MaxVolumeIdCommand{BucketShard: &topology.BucketShard{Bucket: "b", Owner: owner, Version: version}})
+	change := func(owner string, version, tableVersion uint64) *hashicorpRaft.Log {
+		entry, _ := json.Marshal(&topology.MaxVolumeIdCommand{BucketShard: &topology.BucketShard{Bucket: "b", Owner: owner, Version: version}, BucketShardsVersion: tableVersion})
 		return &hashicorpRaft.Log{Data: entry}
 	}
 
 	recorded := newTopology()
-	(&StateMachine{topo: recorded}).Apply(change("f1", 0))
+	(&StateMachine{topo: recorded}).Apply(change("f1", 0, 0))
 	snapshot, err := StateMachine{topo: recorded}.Save()
 	if err != nil {
 		t.Fatal(err)
@@ -32,10 +32,24 @@ func TestRaftStateKeepsBucketShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, topo := range []*topology.Topology{recorded, restored} {
-		(&StateMachine{topo: topo}).Apply(change("f2", 1))
+		(&StateMachine{topo: topo}).Apply(change("f2", 1, 1))
 	}
 	if got, want := restored.BucketShards.Table(), recorded.BucketShards.Table(); want == nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("restored %+v, want %+v", got, want)
+	}
+}
+
+// A snapshot can have more of the log than the index it is stored with says.
+func TestRepeatedBucketShardChanges(t *testing.T) {
+	topo := topology.NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	for range 2 {
+		for tableVersion, shard := range []topology.BucketShard{{Bucket: "b", Owner: "f1"}, {Bucket: "b", Version: 1}} {
+			entry, _ := json.Marshal(&topology.MaxVolumeIdCommand{BucketShard: &shard, BucketShardsVersion: uint64(tableVersion)})
+			(&StateMachine{topo: topo}).Apply(&hashicorpRaft.Log{Data: entry})
+		}
+		if table := topo.BucketShards.Table(); table.Version != 2 || len(table.Shards) != 0 {
+			t.Fatalf("%+v", table)
+		}
 	}
 }
 

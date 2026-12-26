@@ -34,9 +34,11 @@ type MaxVolumeIdCommand struct {
 	// Topology.RaiseFileIdCeiling. Zero means no change.
 	FileIdCeiling   uint64 `json:"fileIdCeiling,omitempty"`
 	FileIdCeilingBy string `json:"fileIdCeilingBy,omitempty"`
-	// BucketShard is one change, BucketShards the whole table in a snapshot.
-	BucketShard  *BucketShard      `json:"bucketShard,omitempty"`
-	BucketShards *BucketShardTable `json:"bucketShards,omitempty"`
+	// BucketShard is one change, made from the table of BucketShardsVersion;
+	// BucketShards is the whole table in a snapshot.
+	BucketShard         *BucketShard      `json:"bucketShard,omitempty"`
+	BucketShardsVersion uint64            `json:"bucketShardsVersion,omitempty"`
+	BucketShards        *BucketShardTable `json:"bucketShards,omitempty"`
 }
 
 func NewMaxVolumeIdCommand(value needle.VolumeId, topologyId string) *MaxVolumeIdCommand {
@@ -73,7 +75,7 @@ func (c *MaxVolumeIdCommand) Apply(server raft.Server) (interface{}, error) {
 	topo.SetStartedAt(c.StartedAt)
 	topo.RaiseFileIdCeiling(c.FileIdCeiling, c.FileIdCeilingBy)
 	if c.BucketShard != nil {
-		topo.BucketShards.Apply(*c.BucketShard)
+		topo.BucketShards.Apply(*c.BucketShard, c.BucketShardsVersion)
 	}
 	if err := topo.PersistMaxVolumeId(c.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", c.MaxVolumeId, err)
