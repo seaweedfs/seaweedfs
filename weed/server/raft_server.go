@@ -297,8 +297,10 @@ func (s *RaftServer) keepOneNameOfPeer(name string) {
 		if string(known) == name || known.ToGrpcAddress() != address {
 			continue
 		}
-		if added := s.raftServer.Peers()[name]; added == nil || added.ConnectionString != address {
-			continue // admitted with another address than its name says
+		peers := s.raftServer.Peers()
+		added, kept := peers[name], peers[string(known)]
+		if added == nil || added.ConnectionString != address || kept != nil && kept.ConnectionString != address {
+			continue // one of them was admitted with another address than its name says
 		}
 		glog.V(0).Infof("raft peer %s goes by %s here", name, string(known))
 		// a snapshot replaces the peers, so the known name may be gone

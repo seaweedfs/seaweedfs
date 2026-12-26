@@ -39,6 +39,18 @@ func TestRaftPeerAddedUnderItsFormerName(t *testing.T) {
 			}
 		}
 	}
+	remove := func(names ...string) {
+		for _, name := range names {
+			if err := s.raftServer.RemovePeer(name); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	addAt := func(name, address string) {
+		if err := s.raftServer.AddPeer(name, address); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, step := range []struct {
 		name string
 		do   func()
@@ -47,18 +59,17 @@ func TestRaftPeerAddedUnderItsFormerName(t *testing.T) {
 		{"a peer in the log", func() { add("127.0.0.1:9334") }, []string{b, c}},
 		{"this master in the log", func() { add("127.0.0.1:9333") }, []string{b, c}},
 		{"a snapshot, which replaces the peers", func() {
-			for _, name := range []string{b, c} {
-				if err := s.raftServer.RemovePeer(name); err != nil {
-					t.Fatal(err)
-				}
-			}
+			remove(b, c)
 			add("127.0.0.1:9333", "127.0.0.1:9334", "127.0.0.1:9335")
 		}, []string{b, c}},
 		{"a master the leader admitted", func() { add("127.0.0.1:9336") }, []string{b, c, "127.0.0.1:9336"}},
 		{"one admitted with an address of its own", func() {
-			if err := s.raftServer.AddPeer("127.0.0.1:9334", "127.0.0.1:29334"); err != nil {
-				t.Fatal(err)
-			}
+			addAt("127.0.0.1:9334", "127.0.0.1:29334")
+		}, []string{"127.0.0.1:9334", b, c, "127.0.0.1:9336"}},
+		{"the known name admitted with an address of its own", func() {
+			remove("127.0.0.1:9334", b)
+			addAt(b, "127.0.0.1:29334")
+			add("127.0.0.1:9334")
 		}, []string{"127.0.0.1:9334", b, c, "127.0.0.1:9336"}},
 	} {
 		step.do()
