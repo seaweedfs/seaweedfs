@@ -548,9 +548,8 @@ const (
 )
 
 func (wfs *WFS) inDifferentBuckets(oldDir, newDir util.FullPath) bool {
-	oldBucket, _ := util.ExtractBucketPath(wfs.option.FilerBucketsPath, string(oldDir), false)
-	newBucket, _ := util.ExtractBucketPath(wfs.option.FilerBucketsPath, string(newDir), false)
-	return oldBucket != newBucket
+	root := wfs.option.FilerBucketsPath
+	return root != "" && filer.DetectBucket(root, oldDir) != filer.DetectBucket(root, newDir)
 }
 
 func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string, newName string) (code fuse.Status) {
@@ -585,11 +584,6 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	defer unlock()
 	oldDir, newDir := dirs[0], dirs[1]
 	oldPath, newPath := oldDir.Child(oldName), newDir.Child(newName)
-
-	// The filer refuses these. EXDEV has mv copy the file instead.
-	if wfs.inDifferentBuckets(oldDir, newDir) {
-		return fuse.Status(syscall.EXDEV)
-	}
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
@@ -681,6 +675,11 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	if wormEnforced, _ := wfs.wormEnforcedForEntry(oldPath, oldEntry); wormEnforced {
 		return fuse.EPERM
+	}
+
+	// The filer refuses these. EXDEV has mv copy the file instead.
+	if wfs.inDifferentBuckets(oldDir, newDir) {
+		return fuse.Status(syscall.EXDEV)
 	}
 
 	glog.V(4).Infof("dir Rename %s => %s", oldPath, newPath)

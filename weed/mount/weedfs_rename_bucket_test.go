@@ -3,10 +3,14 @@
 package mount
 
 import (
+	"context"
+	"os"
 	"syscall"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -33,10 +37,40 @@ func TestInDifferentBuckets(t *testing.T) {
 func TestRenameBetweenBucketsIsCrossDevice(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.FilerMountRootPath, wfs.option.FilerBucketsPath = "/", "/buckets"
-	a := wfs.inodeToPath.Lookup("/buckets/a", 1, true, false, 101, true)
-	b := wfs.inodeToPath.Lookup("/buckets/b", 1, true, false, 102, true)
-	in := &fuse.RenameIn{InHeader: fuse.InHeader{NodeId: a}, Newdir: b}
-	if status := wfs.Rename(make(chan struct{}), in, "f", "f"); status != fuse.Status(syscall.EXDEV) {
-		t.Fatalf("rename between buckets: %v, want EXDEV", status)
+	startFakeFiler(t, wfs, &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}})
+	inodes := map[util.FullPath]uint64{}
+	for i, dir := range []util.FullPath{"/", "/buckets", "/buckets/a", "/buckets/b", "/buckets/sticky"} {
+		mode := os.ModeDir | 0777
+		if dir == "/buckets/sticky" {
+			mode |= 0o1000
+		}
+		attr := filer.Attr{Mode: mode, Uid: 1, Inode: uint64(100 + i)}
+		if dir != "/" {
+			if err := wfs.metaCache.InsertEntry(context.Background(), &filer.Entry{FullPath: dir, Attr: attr}, 0); err != nil {
+				t.Fatal(err)
+			}
+			inodes[dir] = wfs.inodeToPath.Lookup(dir, 1, true, false, attr.Inode, true)
+		}
+		wfs.inodeToPath.MarkChildrenCached(dir)
+	}
+	for _, file := range []util.FullPath{"/buckets/a/f", "/buckets/sticky/f"} {
+		if err := wfs.metaCache.InsertEntry(context.Background(), &filer.Entry{FullPath: file, Attr: filer.Attr{Mode: 0666, Uid: 1, Inode: 200}}, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		from util.FullPath
+		name string
+		want fuse.Status
+	}{
+		{"/buckets/a", "f", fuse.Status(syscall.EXDEV)},
+		{"/buckets/a", "missing", fuse.ENOENT},
+		// refused before mv has copied anything
+		{"/buckets/sticky", "f", fuse.EPERM},
+	} {
+		in := &fuse.RenameIn{InHeader: fuse.InHeader{NodeId: inodes[tt.from], Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000}}}, Newdir: inodes["/buckets/b"]}
+		if got := wfs.Rename(make(chan struct{}), in, tt.name, tt.name); got != tt.want || got == fuse.OK {
+			t.Errorf("rename %s/%s: %v, want %v", tt.from, tt.name, got, tt.want)
+		}
 	}
 }
