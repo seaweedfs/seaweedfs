@@ -228,6 +228,12 @@ func linkNamesKey(hardLinkId HardLinkId) []byte {
 	return append([]byte("names."), hardLinkId...)
 }
 
+// LinkRecordKey returns the key of the shared record that the record at key
+// belongs to or is.
+func LinkRecordKey(key []byte) []byte {
+	return bytes.TrimPrefix(key, []byte("names."))
+}
+
 // readLinkNames reads the names counted for hardLinkId; known is false where
 // none were counted yet (a record from before the filer counted).
 func (fsw *FilerStoreWrapper) readLinkNames(ctx context.Context, hardLinkId HardLinkId) (count int32, known bool, err error) {

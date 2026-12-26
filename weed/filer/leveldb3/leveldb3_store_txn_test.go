@@ -124,6 +124,54 @@ func linkedName(path util.FullPath, id filer.HardLinkId, count int32) *filer.Ent
 	return entry
 }
 
+func TestLinkRecordsLiveInTheBucket(t *testing.T) {
+	dir := t.TempDir()
+	store := openLevelDB3(t, dir)
+	f := newLinkingFiler(t, store)
+	ctx := context.Background()
+	id := filer.NewHardLinkId()
+	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/x/a", id, 2)))
+	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/x/b", id, 2)))
+
+	_, err := store.dbs["x"].Get(id, nil)
+	require.NoError(t, err)
+	_, err = store.dbs[DEFAULT].Get(id, nil)
+	require.Error(t, err)
+	record, err := f.Store.KvGet(ctx, id)
+	require.NoError(t, err, "a mount asks by the id alone")
+	require.NotEmpty(t, record)
+	unknown, err := f.CanAddLink(ctx, "/buckets/y/c", filer.NewHardLinkId())
+	require.NoError(t, err)
+	require.True(t, unknown, "a restored name brings its record along")
+	for path, want := range map[util.FullPath]bool{"/buckets/x/c": true, "/buckets/y/c": false, "/c": false} {
+		ok, err := f.CanAddLink(ctx, path, id)
+		require.NoError(t, err)
+		require.Equal(t, want, ok, path)
+	}
+
+	store.Shutdown()
+	store = openLevelDB3(t, dir)
+	f = newLinkingFiler(t, store)
+	entry, err := f.FindEntry(ctx, "/buckets/x/b")
+	require.NoError(t, err)
+	require.Equal(t, int32(2), entry.HardLinkCounter)
+
+	store.Shutdown()
+	store = openLevelDB3(t, dir)
+	f = newLinkingFiler(t, store)
+	_, err = f.Store.KvGet(ctx, id)
+	require.NoError(t, err, "found though its bucket was not opened yet")
+
+	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/a"))
+	require.NoError(t, f.Store.DeleteEntry(ctx, "/buckets/x/b"))
+	_, err = store.dbs["x"].Get(id, nil)
+	require.Error(t, err, "the last name takes the record along")
+	_, err = store.dbs[DEFAULT].Get(linkBucketKey(id), nil)
+	require.Error(t, err)
+	_, err = f.Store.KvGet(ctx, id)
+	require.ErrorIs(t, err, filer.ErrKvNotFound)
+}
+
 func TestLinksAddedAndDroppedAtOnce(t *testing.T) {
 	store := openLevelDB3(t, t.TempDir())
 	// two filers' locks do not keep each other out; the commits do
@@ -150,4 +198,62 @@ func TestLinksAddedAndDroppedAtOnce(t *testing.T) {
 	entry, err := filers[0].FindEntry(ctx, "/buckets/x/first")
 	require.NoError(t, err)
 	require.Equal(t, int32(names+1), entry.HardLinkCounter)
+}
+
+// A record from before records were kept with the bucket is shared by names in
+// any bucket, and stays where it is.
+func TestOldLinkRecordsStayInTheDefaultDB(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	f := newLinkingFiler(t, store)
+	ctx := context.Background()
+	id := filer.NewHardLinkId()
+	names := []util.FullPath{"/buckets/x/a", "/buckets/y/b"}
+	record, err := linkedName(names[0], id, 2).EncodeAttributesAndChunks()
+	require.NoError(t, err)
+	require.NoError(t, store.KvPut(ctx, id, record))
+	for _, name := range names {
+		require.NoError(t, store.InsertEntry(ctx, linkedName(name, id, 2)))
+	}
+
+	ok, err := f.CanAddLink(ctx, "/buckets/z/c", id)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, f.Store.InsertEntry(ctx, linkedName("/buckets/z/c", id, 3)))
+	written := linkedName(names[0], id, 3)
+	written.FileSize = 9
+	require.NoError(t, f.Store.UpdateEntry(ctx, written))
+	for _, name := range append(names, "/buckets/z/c") {
+		entry, err := f.FindEntry(ctx, name)
+		require.NoError(t, err)
+		require.Equal(t, int32(3), entry.HardLinkCounter, name)
+		require.Equal(t, uint64(9), entry.FileSize, name)
+	}
+	for _, bucket := range []string{"x", "y", "z"} {
+		for _, key := range [][]byte{id, append([]byte("names."), id...)} {
+			_, err = store.dbs[bucket].Get(key, nil)
+			require.Error(t, err, bucket)
+		}
+	}
+
+	for _, name := range append(names, "/buckets/z/c") {
+		require.NoError(t, f.Store.DeleteEntry(ctx, name))
+	}
+	for _, key := range [][]byte{id, append([]byte("names."), id...)} {
+		_, err = store.dbs[DEFAULT].Get(key, nil)
+		require.Error(t, err)
+	}
+}
+
+func TestLinkRecordsWithAnotherBucketsFolder(t *testing.T) {
+	store := &LevelDB3Store{}
+	require.NoError(t, store.Initialize(fakeConfiguration{"dir": t.TempDir(), "filer.options.buckets_folder": "/b"}, ""))
+	defer store.Shutdown()
+	f := newLinkingFiler(t, store)
+	id := filer.NewHardLinkId()
+	require.NoError(t, f.Store.InsertEntry(context.Background(), linkedName("/buckets/x/a", id, 1)))
+	_, err := store.dbs[DEFAULT].Get(id, nil)
+	require.NoError(t, err)
+	ok, err := f.CanAddLink(context.Background(), "/buckets/y/a", id)
+	require.NoError(t, err)
+	require.True(t, ok)
 }

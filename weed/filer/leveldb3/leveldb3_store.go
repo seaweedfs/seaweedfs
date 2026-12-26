@@ -43,6 +43,9 @@ type LevelDB3Store struct {
 	// a commit checks and writes its buckets under their locks; other writes share them
 	commitLocks [64]sync.RWMutex
 
+	// with another buckets_folder, files may be renamed between what are buckets here
+	linksInDefaultDB bool
+
 	blockCacheSizeMB      int
 	writeBufferSizeMB     int
 	blockSizeKB           int
@@ -62,6 +65,8 @@ func (store *LevelDB3Store) Initialize(configuration weed_util.Configuration, pr
 	if err := store.validateSizeOptions(); err != nil {
 		return err
 	}
+	bucketsFolder := configuration.GetString("filer.options.buckets_folder")
+	store.linksInDefaultDB = bucketsFolder != "" && bucketsFolder != "/buckets"
 	return store.initialize(dir)
 }
 

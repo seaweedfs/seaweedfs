@@ -199,6 +199,13 @@ func ConflictsRefused(ctx context.Context) bool {
 	return ctx.Value(conflictsRefusedKey{}) != nil
 }
 
+// BucketLinkStore is implemented by a store that keeps a file's hard link
+// record with the bucket, so that all names of the file have to be there. A
+// KvGet of the link id without a path finds the record in any bucket.
+type BucketLinkStore interface {
+	KeepsLinksInBucket() bool
+}
+
 type kvPathKey struct{}
 
 // WithKvPath says which entry the key-value records used under ctx belong to,

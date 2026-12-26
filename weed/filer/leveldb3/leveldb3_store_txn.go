@@ -226,7 +226,8 @@ func (store *LevelDB3Store) endTxn(ctx context.Context) *txn {
 
 // CommitTransaction writes each bucket's part in one batch. The parts of several
 // buckets are not one write: those that add something go first, so a crash
-// between them leaves a renamed file under both names, not under none.
+// between them leaves a renamed file under both names, not under none. The row
+// that says where a link record is, in the default db, outlives the record.
 func (store *LevelDB3Store) CommitTransaction(ctx context.Context) error {
 	t := store.endTxn(ctx)
 	if t == nil {
@@ -274,6 +275,12 @@ func (store *LevelDB3Store) CommitTransaction(ctx context.Context) error {
 	slices.SortFunc(names, func(a, b string) int {
 		if d := adds(a) - adds(b); d != 0 {
 			return d
+		}
+		if (a == DEFAULT) != (b == DEFAULT) {
+			if (a == DEFAULT) == (adds(a) == 0) {
+				return -1
+			}
+			return 1
 		}
 		return strings.Compare(a, b)
 	})
