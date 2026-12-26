@@ -106,12 +106,14 @@ func TestRequestsFollowTheOwnerOfABucket(t *testing.T) {
 	b.option.Host = pb.ServerAddress(strings.Replace(string(b.option.Host), ":1.", ":2.", 1))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	servedBy := func(fs *FilerServer, ctx context.Context) (by *FilerServer, err error) {
-		err = fs.atBucketOwner(ctx, "/buckets/b/f", func() error { by = fs; return nil }, func(ctx context.Context, owner pb.ServerAddress) error {
+	var servedBy func(fs *FilerServer, ctx context.Context) (by *FilerServer, err error)
+	servedBy = func(fs *FilerServer, ctx context.Context) (by *FilerServer, err error) {
+		err = fs.atBucketOwner(ctx, "/buckets/b/f", func() error { by = fs; return nil }, func(ctx context.Context, owner pb.ServerAddress) (err error) {
 			for _, other := range []*FilerServer{a, b} {
 				if other.option.Host == owner {
 					md, _ := metadata.FromOutgoingContext(ctx)
-					return other.atBucketOwner(metadata.NewIncomingContext(ctx, md), "/buckets/b/f", func() error { by = other; return nil }, nil)
+					by, err = servedBy(other, metadata.NewIncomingContext(ctx, md))
+					return err
 				}
 			}
 			t.Errorf("sent to %s", owner)
@@ -133,7 +135,7 @@ func TestRequestsFollowTheOwnerOfABucket(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, b, by)
 
-	// b knows of the next owner, a still sends the request to b
+	// b knows of the next owner, a still sends the request to b, which sends it on
 	master.set(6, a.option.Host, 10_000)
 	require.NoError(t, b.renewBucketLease(ctx))
 	by, err = servedBy(a, ctx)
@@ -430,10 +432,11 @@ func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "newrecord", string(value))
 
-	_, err = old.KvGet(withIncomingShardVersion(ctx, "1"), &filer_pb.KvGetRequest{Key: id})
-	require.True(t, filer_pb.IsNotWriteOwner(err), "%v", err)
+	resp, err := old.KvGet(withIncomingShardVersion(ctx, "1"), &filer_pb.KvGetRequest{Key: id})
+	require.NoError(t, err)
+	require.Equal(t, "newrecord", string(resp.Value))
 
-	// a filer without the row of the link asks all owners, and learns of the next
+	// a filer without the row of the link asks all owners
 	stranger := newShardTestFiler(t, address)
 	stranger.option.Host = pb.ServerAddress(strings.Replace(string(stranger.option.Host), ":1.", ":4.", 1))
 	stranger.bucketShards.update(&master_pb.LeaseBucketShardsResponse{TableVersion: 1, Shards: []*master_pb.BucketShard{{Bucket: "b", Version: 1, Owner: string(old.option.Host)}}}, time.Now())
@@ -443,6 +446,7 @@ func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 
 	// the table has changed for another bucket, and the master can not say so
 	require.NoError(t, next.renewBucketLease(ctx))
+	require.NoError(t, stranger.renewBucketLease(ctx))
 	master.mu.Lock()
 	master.down = true
 	master.mu.Unlock()
@@ -455,7 +459,7 @@ func TestLinkRecordWhileItsBucketMoves(t *testing.T) {
 	next.bucketShards.mu.Lock()
 	next.bucketShards.leaseEnd = time.Now()
 	next.bucketShards.mu.Unlock()
-	resp, err := next.KvGet(withIncomingShardVersion(ctx, "3"), &filer_pb.KvGetRequest{Key: id})
+	resp, err = next.KvGet(withIncomingShardVersion(ctx, "3"), &filer_pb.KvGetRequest{Key: id})
 	require.NoError(t, err)
 	require.NotEmpty(t, resp.Error, "it may not be the owner any more")
 	master.mu.Lock()

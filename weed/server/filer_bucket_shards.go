@@ -197,10 +197,12 @@ func (fs *FilerServer) atBucketOwner(ctx context.Context, path util.FullPath, he
 			return here()
 		}
 		err := notWriteOwnerError(bucket, owner)
-		if !isOwner && isForwarded && version >= forwarded {
+		// each filer on the way knows of a later owner than the one before
+		isLater := shard.GetVersion() > forwarded
+		if !isOwner && isForwarded && version >= forwarded && !isLater {
 			return err
 		}
-		if shard != nil && !isOwner && !isForwarded {
+		if shard != nil && !isOwner && (!isForwarded || isLater) {
 			sendCtx := ctx
 			if _, isGrpc := metadata.FromIncomingContext(ctx); isGrpc {
 				sendCtx = withCallerAuthContext(ctx)
