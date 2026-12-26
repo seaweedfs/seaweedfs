@@ -100,8 +100,8 @@ func (store *LevelDBStore) BatchInsertEntries(ctx context.Context, entries []*fi
 		return nil
 	}
 
-	batch := new(leveldb.Batch)
-
+	keys := make([][]byte, 0, len(entries))
+	values := make([][]byte, 0, len(entries))
 	for _, entry := range entries {
 		key := genKey(entry.DirAndName())
 
@@ -114,11 +114,11 @@ func (store *LevelDBStore) BatchInsertEntries(ctx context.Context, entries []*fi
 			value = weed_util.MaybeGzipData(value)
 		}
 
-		batch.Put(key, value)
+		keys = append(keys, key)
+		values = append(values, value)
 	}
 
-	err := store.db.Write(batch, nil)
-	if err != nil {
+	if err := store.Write(ctx, store.db, keys, values); err != nil {
 		return fmt.Errorf("batch write: %w", err)
 	}
 
