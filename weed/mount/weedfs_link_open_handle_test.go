@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
@@ -57,10 +59,15 @@ type hardLinkFiler struct {
 	// beforeCache, when set, runs as a request to cache a remote object
 	// arrives, under the lock.
 	beforeCache func()
+	// position, when set, is how far the lookups claim to have the log, as a
+	// filer does while another one on its store has events to deliver. The
+	// commit of the entry they answer with is always in it.
+	position int64
 	// updates, creates and lookups count the requests that arrived.
 	updates, creates, lookups int
-	// beforeRename runs once as the next rename arrives, the same way.
-	beforeRename func()
+	// beforeRename runs once as the next rename arrives, the same way, and
+	// afterRename once before the answer to it ends, without the lock.
+	beforeRename, afterRename func()
 	// lookupEntered, when set, runs as a lookup of the name arrives, before
 	// it takes the store's lock.
 	lookupEntered func(ctx context.Context, name string)
@@ -133,7 +140,11 @@ func (s *hardLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.Lo
 	if entry == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry, LogTsNs: s.stamp}, nil
+	position := s.stamp
+	if s.position != 0 {
+		position = max(s.position, entry.CommitTsNs)
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry, LogTsNs: position}, nil
 }
 
 func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -269,12 +280,17 @@ func (s *hardLinkFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, 
 	moved.Name = r.NewName
 	moved = s.store(moved)
 	delete(s.records, r.OldName)
+	after := s.afterRename
+	s.afterRename = nil
 	s.mu.Unlock()
 	old := &filer_pb.Entry{Name: r.OldName}
 	for _, notification := range []*filer_pb.EventNotification{{OldEntry: old, NewEntry: moved, NewParentPath: r.NewDirectory}, {OldEntry: old}} {
 		if err := stream.Send(&filer_pb.StreamRenameEntryResponse{Directory: r.OldDirectory, EventNotification: notification, TsNs: moved.CommitTsNs}); err != nil {
 			return err
 		}
+	}
+	if after != nil {
+		after()
 	}
 	return nil
 }
@@ -1113,9 +1129,12 @@ func renameNewOver(t *testing.T, wfs *WFS, fake *hardLinkFiler, name string) {
 // before the rename and after it. The mount shows the link count left at once.
 func TestRenameOverAliasKeepsOpenHandlePublishing(t *testing.T) {
 	for name, kept := range map[string]string{"tmp": "final", "final": "tmp"} {
-		for _, dirty := range []bool{false, true} {
-			t.Run(name+map[bool]string{false: "/clean", true: "/dirty"}[dirty], func(t *testing.T) {
+		for _, state := range []string{"clean", "dirty", "flushed", "flushed, the filer behind"} {
+			t.Run(name+"/"+state, func(t *testing.T) {
 				wfs, fake, fh, inode := openLinkTestFile(t)
+				if strings.HasSuffix(state, "behind") {
+					fake.position = 1
+				}
 				wfs.readAuth = newReadAuth(wfs)
 				wfs.inodeToPath.MarkChildrenCached("/")
 				if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
@@ -1123,13 +1142,18 @@ func TestRenameOverAliasKeepsOpenHandlePublishing(t *testing.T) {
 				}
 				linkInRoot(t, wfs, inode, "final")
 				chunks := 2
-				if dirty {
+				if state != "clean" {
 					fh.UpdateEntry(func(e *filer_pb.Entry) {
 						e.Chunks = append(e.Chunks, linkHandleChunk(9, 100))
 						e.Attributes.FileSize = 200
 					})
 					fh.dirtyMetadata.Store(true)
 					chunks = 3
+				}
+				if strings.HasPrefix(state, "flushed") {
+					if code := wfs.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
+						t.Fatalf("flush before the rename: %v", code)
+					}
 				}
 				renameNewOver(t, wfs, fake, name)
 				if fh.isDeleted {
@@ -1156,6 +1180,74 @@ func TestRenameOverAliasKeepsOpenHandlePublishing(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Another client put a file over a third name of the file just before a rename
+// here takes one, and its event is still to come. The count read after the
+// rename is without both names: the event does not take the third off again.
+func TestRenameOverAliasCountsAPeersOnce(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.inodeToPath.MarkChildrenCached("/")
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
+		t.Fatalf("cache /tmp: %v", err)
+	}
+	for _, name := range []string{"third", "final", "fourth"} {
+		linkInRoot(t, wfs, inode, name)
+	}
+	fake.mu.Lock()
+	fake.stamp++
+	fake.position = fake.stamp // before what follows
+	taker := fake.store(&filer_pb.Entry{Name: "third", Chunks: []*filer_pb.FileChunk{linkHandleChunk(60, 0)}, Attributes: &filer_pb.FuseAttributes{Inode: 78, FileMode: 0o600, FileSize: 100}})
+	event := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: fake.stamp, EventNotification: &filer_pb.EventNotification{
+		OldEntry: &filer_pb.Entry{Name: "other"}, NewEntry: taker, NewParentPath: "/"}}
+	fake.mu.Unlock()
+
+	renameNewOver(t, wfs, fake, "tmp")
+	deliverPeerDelete(t, wfs, event)
+	if links := cachedLink(t, wfs, "/final").HardLinkCounter; links != 2 {
+		t.Errorf("/final has %d links here, want 2", links)
+	}
+	if got := cachedLink(t, wfs, "/third"); len(got.HardLinkId) > 0 || got.Attr.Inode != 78 {
+		t.Errorf("/third is not the other client's file here: %v", got)
+	}
+}
+
+// The new file at the name a rename here took changes before the names left are
+// read again. What another client wrote to those before that, with the event
+// still to come, is not in what is read: they are stored at the rename.
+func TestRenameOverAliasHearsAWriteBeforeTheNextChange(t *testing.T) {
+	wfs, fake, fh, inode := openLinkTestFile(t)
+	wfs.inodeToPath.MarkChildrenCached("/")
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
+		t.Fatalf("cache /tmp: %v", err)
+	}
+	linkInRoot(t, wfs, inode, "final")
+	fake.position = 1
+	var write *filer_pb.SubscribeMetadataResponse
+	fake.afterRename = func() {
+		for {
+			if entry, _, err := wfs.metaCache.FindEntry(context.Background(), "/tmp"); err == nil && entry != nil && entry.Attr.Inode == 77 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		fake.mu.Lock()
+		file, taker, renamed := fake.resolve("final"), fake.resolve("tmp"), fake.stamp
+		fake.mu.Unlock()
+		file.Chunks, file.Attributes.FileSize = append(file.Chunks, linkHandleChunk(9, 100)), 200
+		write = &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: renamed + 1, EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: "final"}, NewEntry: file, NewParentPath: "/"}}
+		change := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: renamed + 2, EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: "tmp"}, NewEntry: taker, NewParentPath: "/"}}
+		if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), change, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Errorf("change the new file: %v", err)
+		}
+	}
+	renameNewOver(t, wfs, fake, "tmp")
+	deliverPeerDelete(t, wfs, write)
+	if size := cachedLink(t, wfs, "/final").Attr.FileSize; size != 200 {
+		t.Errorf("/final has %d bytes here, want 200", size)
 	}
 }
 
@@ -1344,6 +1436,7 @@ func TestRemovedNameWhoseOtherNameAPeerTook(t *testing.T) {
 // the handle has by then.
 func TestPeerUnlinkBeforeTheHandleIsRefreshed(t *testing.T) {
 	wfs, fake, fh, inode := openLinkTestFile(t)
+	fake.position = 1
 	wfs.inodeToPath.MarkChildrenCached("/")
 	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", fh.GetEntry().GetEntry()), 0); err != nil {
 		t.Fatalf("cache /tmp: %v", err)
@@ -1476,13 +1569,17 @@ func TestAdoptLinkChangeKeepsBaseOnPeerWrite(t *testing.T) {
 	wfs.mapPbIdFromLocalToFiler(stored)
 	stored.HardLinkId, stored.HardLinkCounter = []byte("link"), 2
 	stored.Chunks = append(stored.Chunks, linkHandleChunk(7, 100))
+	version := fh.entryVersionTsNs.Load()
 	fh.adoptLinkChange(stored, 99, 0)
 	if fh.baseEntry.Load() != base || len(fh.GetEntry().GetEntry().HardLinkId) != 0 {
 		t.Fatal("a peer's chunk change was adopted as the handle's base")
 	}
+	if fh.entryVersionTsNs.Load() != version {
+		t.Fatal("the event of a peer's write that was left out would be skipped")
+	}
 	stored.Chunks = stored.Chunks[:1]
 	fh.adoptLinkChange(stored, 99, 0)
-	if got := fh.GetEntry().GetEntry(); string(got.HardLinkId) != "link" || got.HardLinkCounter != 2 {
+	if got := fh.GetEntry().GetEntry(); string(got.HardLinkId) != "link" || got.HardLinkCounter != 2 || fh.entryVersionTsNs.Load() != 99 {
 		t.Fatalf("handle did not adopt the link: %v", got)
 	}
 }

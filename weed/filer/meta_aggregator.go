@@ -615,6 +615,23 @@ func (ma *MetaAggregator) PeerLowWatermarkTsNs() int64 {
 	return observeLowWatermark("delivery", ma.deliveryLowWatermarkLocked())
 }
 
+// RemoteLowWatermarkTsNs returns how far every other filer has delivered its
+// events, or math.MaxInt64 without another filer. A filer delivers an event
+// once its write is committed, so a read of the store has every write of theirs
+// up to here. Returns 0 when one has not signalled yet.
+func (ma *MetaAggregator) RemoteLowWatermarkTsNs() int64 {
+	ma.peerWatermarksLock.Lock()
+	defer ma.peerWatermarksLock.Unlock()
+	ma.dropExpiredRemovedPeersLocked()
+	var low int64 = math.MaxInt64
+	for peer, tsNs := range ma.peerWatermarks {
+		if peer != ma.self {
+			low = min(low, tsNs)
+		}
+	}
+	return low
+}
+
 // deliveryLowWatermarkLocked is how far MetaLogBuffer is complete: as far as
 // every peer has delivered, but not up to an event that still waits. Caller must
 // hold peerWatermarksLock.

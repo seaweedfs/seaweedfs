@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
@@ -84,6 +86,60 @@ func TestLookupFenceNotAboveAConcurrentExpiryDelete(t *testing.T) {
 	deletePos := fs.filer.LocalMetaLogBuffer.LastTsNs.Load()
 	if a.resp.LogTsNs >= deletePos {
 		t.Fatalf("first lookup returned the object under fence %d, at or above its delete at %d", a.resp.LogTsNs, deletePos)
+	}
+}
+
+// A lookup can miss a write that has its stamp and is not committed yet: one of
+// another filer on the same store, or one made here to another name of a
+// hard-linked file, which does not share its path lock. Its position stays below
+// such a write, or a client drops the event as read, and shows the file as it
+// was for as long as it is open.
+func TestLookupPositionStaysBelowUncommittedWrites(t *testing.T) {
+	fs, store := newTxnTestServer(t, nil)
+	const path = "/buckets/bkt/obj"
+	store.entries[path] = newFileEntry(path, 1)
+	const self, peer = pb.ServerAddress("self:8888"), pb.ServerAddress("peer:8888")
+	ma := filer.NewMetaAggregator(fs.filer, self, nil)
+	fs.filer.MetaAggregator = ma
+	t.Cleanup(ma.Shutdown)
+	delivered := time.Now().Add(-time.Second).UnixNano()
+	position := func() int64 {
+		t.Helper()
+		resp, err := fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/bkt", Name: "obj"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.LogTsNs
+	}
+
+	// This filer's own writes: a lookup has all it committed, delivered or not.
+	ma.TrackPeerForTesting(self)
+	ma.ReportPeerWatermarksForTesting(self, delivered, delivered)
+	stamped := fs.filer.StampMetaLogInflightForTest()
+	store.afterFind = func(util.FullPath) { fs.filer.DoneMetaLogInflightForTest(stamped) } // committed once the read missed it
+	if got := position(); got >= stamped {
+		t.Errorf("position %d, want one below the write the read missed: %d", got, stamped)
+	}
+	store.afterFind = nil
+	if got := position(); got < stamped {
+		t.Errorf("position %d leaves out a write committed before the read: %d", got, stamped)
+	}
+
+	ma.TrackPeerForTesting(peer)
+	ma.ReportPeerWatermarksForTesting(peer, delivered, delivered)
+	store.afterFind = func(util.FullPath) {
+		now := time.Now().UnixNano()
+		ma.ReportPeerWatermarksForTesting(peer, now, now) // may be of a write the read missed
+	}
+	if got := position(); got != delivered {
+		t.Errorf("position %d, want what the other filer had delivered before the read: %d", got, delivered)
+	}
+	store.afterFind = nil
+
+	committed := time.Now().Add(time.Second).UnixNano()
+	store.entries[path].CommitTsNs = committed
+	if got := position(); got != committed {
+		t.Errorf("position %d, want the commit the entry shows: %d", got, committed)
 	}
 }
 

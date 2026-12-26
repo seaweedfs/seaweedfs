@@ -605,16 +605,18 @@ func (wfs *WFS) cacheRemoteOnlyEntry(ctx context.Context, path util.FullPath) (*
 func (fh *FileHandle) adoptLinkChange(stored *filer_pb.Entry, versionTsNs int64, signature int32) {
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("adoptLinkChange", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-	fh.adoptLinkChangeLocked(stored, versionTsNs, signature)
-}
-
-func (fh *FileHandle) adoptLinkChangeLocked(stored *filer_pb.Entry, versionTsNs int64, signature int32) {
-	if stored == nil {
-		return
-	}
 	handleSignature := fh.entryVersionSignature.Load()
 	provablyOtherClock := signature != 0 && handleSignature != 0 && signature != handleSignature
 	if versionTsNs != 0 && !provablyOtherClock && versionTsNs <= fh.entryVersionTsNs.Load() {
+		return
+	}
+	fh.adoptLinkChangeLocked(stored, versionTsNs, signature)
+}
+
+// adoptLinkChangeLocked is adoptLinkChange for an entry that is known not to be
+// older than the handle's.
+func (fh *FileHandle) adoptLinkChangeLocked(stored *filer_pb.Entry, versionTsNs int64, signature int32) {
+	if stored == nil {
 		return
 	}
 	if base := fh.baseEntry.Load(); base != nil && !fh.wfs.sameApartFromLink(stored, base) {
@@ -642,7 +644,8 @@ func (fh *FileHandle) adoptLinkChangeLocked(stored *filer_pb.Entry, versionTsNs 
 // hardLinkId. A failed read, or a path already gone or holding another file,
 // leaves the id on the handle, so its next flush reads again instead of
 // publishing over a base the change made stale. The caller holds the handle's
-// lock.
+// lock, so the read is not older than the handle, although the position the
+// filer gives it can be below the handle's version.
 func (wfs *WFS) adoptStoredLink(ctx context.Context, fh *FileHandle, path util.FullPath, hardLinkId []byte) error {
 	stored, tsNs, signature, err := filer_pb.GetEntry(ctx, wfs, path)
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
@@ -718,8 +721,10 @@ func (wfs *WFS) syncHardLinkSiblings(ctx context.Context, inode uint64, authorit
 		// claiming this mutation's version for that stale content would
 		// fence the pending event out at the version gate, leaving old
 		// chunks and attributes until a refresh.
-		pbEntry, entryTsNs, _, fetchErr := filer_pb.GetEntry(ctx, wfs, p)
-		if fetchErr == nil {
+		// An answer signed but without a position is a store replica's: it may
+		// not have this mutation yet.
+		pbEntry, entryTsNs, signature, fetchErr := filer_pb.GetEntry(ctx, wfs, p)
+		if fetchErr == nil && (entryTsNs != 0 || signature == 0) {
 			// A path the filer no longer knows is on its way out — leave the
 			// cache alone. Only touch entries that genuinely share the same
 			// hard-link id: inodeToPath's shared-inode invariant should
@@ -737,7 +742,7 @@ func (wfs *WFS) syncHardLinkSiblings(ctx context.Context, inode uint64, authorit
 			}
 			continue
 		}
-		// The fetch failed: give the sibling the count alone, so it is not left
+		// Without that content give the sibling the count alone, so it is not left
 		// stale. Its content can have changed since the look above, and it
 		// keeps its version — a newer in-flight event still lands and corrects
 		// it, while a replayed older delete stays fenced instead of removing a
