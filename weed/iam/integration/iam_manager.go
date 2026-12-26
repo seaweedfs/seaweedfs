@@ -1660,8 +1660,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	if evalCtx.RequestContext == nil {
 		evalCtx.RequestContext = make(map[string]interface{})
 	}
-	// Add principal to context for policy matching
-	// The PolicyEngine checks RequestContext["principal"] or RequestContext["aws:PrincipalArn"]
+	// A statement's Principal matches RequestContext["principal"].
 	evalCtx.RequestContext["principal"] = request.Principal
 	evalCtx.RequestContext["aws:PrincipalArn"] = request.Principal // AWS standard key
 

@@ -41,10 +41,7 @@ func (m *IAMManager) ResolveRoleForPrincipal(ctx context.Context, roleArn, princ
 		return nil, fmt.Errorf("%w: role has no trust policy", ErrTrustPolicyDenied)
 	}
 
-	// Create evaluation context with RequestContext populated so that
-	// principal matching works for specific (non-wildcard) principals.
-	// Without this, evaluatePrincipalValue cannot look up "aws:PrincipalArn"
-	// and always returns false for non-wildcard trust policy principals.
+	// "principal" is what a non-wildcard trust policy principal matches.
 	evalCtx := &policy.EvaluationContext{
 		Principal: principalArn,
 		Action:    "sts:AssumeRole",
