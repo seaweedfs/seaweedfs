@@ -349,8 +349,10 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 			// source changed in place since: an object lock, tags, a version
 			// pointer, or a chunk stored again under a new file id. Bring the
 			// metadata over without copying any data.
+			var updated *filer_pb.Entry
+			holdsContent := false
 			if checkSourceVersion {
-				updated, holdsContent := catchUpMetadata(resp.Entry, entry, time.Now())
+				updated, holdsContent = catchUpMetadata(resp.Entry, entry, time.Now())
 				if holdsContent && updated != nil {
 					// a replayed event can be older than what the destination
 					// already took: write the source's current version
@@ -379,35 +381,38 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 						}
 					}
 				}
-				if holdsContent {
-					if updated == nil {
-						glog.V(3).Infof("skip overwriting %s", key)
-						return nil
-					}
-					glog.V(2).Infof("update metadata of %s", key)
-					// a concurrent write since the lookup fails the update, and the retried event decides again
-					if _, err := client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
-						Directory:          dir,
-						Entry:              updated,
-						IsFromOtherCluster: true,
-						Signatures:         signatures,
-						Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-							{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry},
-						}},
-					}); err != nil {
-						return fmt.Errorf("update metadata of %s: %w", key, err)
-					}
-					return nil
+			} else if destinationHoldsContent(resp.Entry, entry) {
+				// A resolved-latest write carries the caller's pick of the current
+				// version, which can be older than the destination copy it replaces
+				// (the deleted latest): only provably identical content is kept, and
+				// of its metadata only a later WORM stamp is taken.
+				holdsContent = true
+				if entry.GetWormEnforcedAtTsNs() > resp.Entry.GetWormEnforcedAtTsNs() {
+					updated = proto.Clone(resp.Entry).(*filer_pb.Entry)
+					updated.WormEnforcedAtTsNs = entry.GetWormEnforcedAtTsNs()
 				}
 			}
-			// A resolved-latest write carries the caller's pick of the current
-			// version, which can be older than the destination copy it replaces
-			// (the deleted latest) — only provably identical content skips it.
-			skip := destinationHoldsContent(resp.Entry, entry)
-			if checkSourceVersion {
-				skip = destinationSatisfiesSource(resp.Entry, entry)
+			if holdsContent {
+				if updated == nil {
+					glog.V(3).Infof("skip overwriting %s", key)
+					return nil
+				}
+				glog.V(2).Infof("update metadata of %s", key)
+				// a concurrent write since the lookup fails the update, and the retried event decides again
+				if _, err := client.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{
+					Directory:          dir,
+					Entry:              updated,
+					IsFromOtherCluster: true,
+					Signatures:         signatures,
+					Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+						{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: resp.Entry},
+					}},
+				}); err != nil {
+					return fmt.Errorf("update metadata of %s: %w", key, err)
+				}
+				return nil
 			}
-			if skip {
+			if checkSourceVersion && destinationSatisfiesSource(resp.Entry, entry) {
 				glog.V(3).Infof("skip overwriting %s", key)
 				return nil
 			}
@@ -935,10 +940,6 @@ func destinationHoldsContent(existing, reference *filer_pb.Entry) bool {
 	// must already match what the write would install, or a stale tag/version id
 	// survives under equal content.
 	if !sameWritableMetadata(existing, reference) {
-		return false
-	}
-	// a write keeps the later WORM stamp of the same version
-	if reference.GetWormEnforcedAtTsNs() > existing.GetWormEnforcedAtTsNs() {
 		return false
 	}
 	if destinationMatchesReference(existing, reference) {

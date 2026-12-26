@@ -634,7 +634,8 @@ func TestCreateEntryUnreadableSourceKeepsStrongerLock(t *testing.T) {
 }
 
 // A resolved-latest write of content the destination holds still brings a
-// later WORM stamp of the same version.
+// later WORM stamp of the same version, through a metadata update that expects
+// the destination entry it was decided on.
 func TestCreateEntryLatestTakesLaterWormStamp(t *testing.T) {
 	existing := inlineVersion("same", 1000)
 	incoming := inlineVersion("same", 1000)
@@ -643,16 +644,21 @@ func TestCreateEntryLatestTakesLaterWormStamp(t *testing.T) {
 	if err := fs.CreateEntryLatest("/buckets/b/o", incoming, nil); err != nil {
 		t.Fatalf("CreateEntryLatest: %v", err)
 	}
-	if created := dst.lastCreate.Load(); dst.creates.Load() != 1 || created.GetWormEnforcedAtTsNs() != 77 {
-		t.Fatalf("want the later WORM stamp written: creates %d entry %+v", dst.creates.Load(), created)
+	updated := dst.lastUpdate.Load()
+	if dst.creates.Load() != 0 || dst.updates.Load() != 1 || updated.GetWormEnforcedAtTsNs() != 77 || string(updated.GetContent()) != "same" {
+		t.Fatalf("want the later WORM stamp written alone: creates %d updates %d entry %+v", dst.creates.Load(), dst.updates.Load(), updated)
+	}
+	clauses := dst.lastCondition.Load().GetClauses()
+	if len(clauses) != 1 || clauses[0].GetKind() != filer_pb.WriteCondition_IF_ENTRY_EQUAL || !proto.Equal(clauses[0].GetExpectedEntry(), existing) {
+		t.Fatalf("the update must expect the looked-up entry, got %v", clauses)
 	}
 	existing.WormEnforcedAtTsNs = 77
 	fs, dst, _ = metadataSink(t, existing, incoming)
 	if err := fs.CreateEntryLatest("/buckets/b/o", incoming, nil); err != nil {
 		t.Fatalf("CreateEntryLatest: %v", err)
 	}
-	if dst.creates.Load() != 0 {
-		t.Fatalf("the destination holds the stamp already, nothing to write: %+v", dst.lastCreate.Load())
+	if dst.creates.Load() != 0 || dst.updates.Load() != 0 {
+		t.Fatalf("the destination holds the stamp already, nothing to write: creates %d updates %d", dst.creates.Load(), dst.updates.Load())
 	}
 }
 
