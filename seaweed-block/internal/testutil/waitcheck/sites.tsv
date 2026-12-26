@@ -320,7 +320,6 @@ core/frontend/durable/cut_loop_ticket_order_test.go	TestChunkLoop_NoTicketNoCut	
 core/frontend/durable/cut_loop_yield_test.go	TestChunkLoop_AYieldIsRetriedAtOnceAndCountedApart	sleep	1
 core/frontend/durable/cut_manifest_readback_test.go	lostAnswerFiler.LookupEntry	sleep	1
 core/frontend/durable/cut_manifest_work_test.go	slowManifestFiler.LookupEntry	sleep	1
-core/frontend/durable/cut_progress_test.go	TestCutLoopProgressRetriesWithoutBackoff	sleep	1
 core/frontend/durable/cut_progress_test.go	TestDirtyStartCaptureRefusalsDoNotReleaseCleaning	sleep	2
 core/frontend/durable/cut_progress_test.go	TestDirtyStartCleaningWaitsForFirstCutAttempt	sleep	2
 core/frontend/durable/cut_progress_test.go	TestDirtyStartWithPeriodicCutsOffWaitsForRequestOrInterval	sleep	3

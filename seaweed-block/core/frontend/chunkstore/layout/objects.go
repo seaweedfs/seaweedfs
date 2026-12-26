@@ -96,6 +96,63 @@ func EnsureObjectPaced(ctx context.Context, os ObjectStore, rel string, data []b
 	return fmt.Errorf("layout: %s kept moving under %d attempts", rel, maxEnsureRounds)
 }
 
+// WriteObjectOnce writes one object of an object-named volume: only by the
+// exclusive create, never a stat-then-put and never a re-stamp. An entry
+// already under the name is this session's own earlier sending when it
+// carries the session and no mark (the reply of that create was lost);
+// anything else is refused and left as it is.
+func WriteObjectOnce(ctx context.Context, os ObjectStore, rel string, data []byte, session string, beforeSend func(context.Context, int) error) error {
+	if session == "" {
+		return errors.New("layout: WriteObjectOnce needs a session")
+	}
+	if beforeSend != nil {
+		if err := beforeSend(ctx, len(data)); err != nil {
+			return err
+		}
+	}
+	err := os.Create(ctx, rel, data, session)
+	if !errors.Is(err, ErrExists) {
+		return err
+	}
+	meta, found, serr := os.Stat(ctx, rel)
+	if serr != nil {
+		return serr
+	}
+	if found && meta.Session == session && meta.Mark == "" {
+		return nil
+	}
+	return fmt.Errorf("%w: %s is another session's object", ErrExists, rel)
+}
+
+// PrepareRootDeltaOnce is PrepareRootDelta on an object-named volume: the
+// segments and the root are created once, under the session of gen.
+func PrepareRootDeltaOnce(ctx context.Context, os ObjectStore, root Root, segs map[SegName][]byte, session string, gen uint64) (RootName, error) {
+	if gen == 0 {
+		// Generation zero is never a session's: under it an empty root
+		// would take the birth's empty image's name, which no
+		// object may carry. Refused before any write.
+		return RootName{}, fmt.Errorf("layout: session %q has no generation: a named write needs one", session)
+	}
+	names := make([]SegName, 0, len(segs))
+	for n := range segs {
+		if root.Segments[n.Shard] != n || n.SessionGen != gen {
+			return RootName{}, fmt.Errorf("layout: segment %s is not the one the root names for shard %d in session g%d", n.Path(), n.Shard, gen)
+		}
+		names = append(names, n)
+	}
+	sort.Slice(names, func(a, b int) bool { return names[a].Shard < names[b].Shard })
+	for _, n := range names {
+		if err := WriteObjectOnce(ctx, os, n.Path(), segs[n], session, nil); err != nil {
+			return RootName{}, err
+		}
+	}
+	rn, rb, err := NameRootAt(root, gen)
+	if err != nil {
+		return RootName{}, err
+	}
+	return rn, WriteObjectOnce(ctx, os, rn.Path(), rb, session, nil)
+}
+
 // PrepareRoot writes root for session: every segment it names (segs holds
 // their bytes, by name) in shard order, then the root itself, each by
 // EnsureObject, so the root is written only after all it names. It returns

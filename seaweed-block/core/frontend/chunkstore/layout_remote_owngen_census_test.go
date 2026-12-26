@@ -64,6 +64,8 @@ func TestLayoutRemoteOwnWritesCensus(t *testing.T) {
 		"beginSessionLocked seen=no",
 		"rollBackLocked seen=no",
 		"rollBackLocked seen=no",
+		// (No adoption: a session found open on the record is rolled back,
+		// never taken up; the cut's session is its own begin's accepted record's.)
 		// Not an own write: the view following a write by anyone else
 		// (seen is set in its own statement when the image changed).
 		"viewLocked seen=no",

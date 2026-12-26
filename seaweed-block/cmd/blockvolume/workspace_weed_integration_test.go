@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -248,7 +249,26 @@ func startWorkspaceWeedOnce(t *testing.T, dir, weed string, o w4WeedOpts) (*w4We
 	if err := c.exitedEarly("master"); err != nil {
 		return c, err
 	}
+	// The store's sync rule, BEFORE the first volume's write: a named
+	// volume's uploads refuse a rule that does not fsync (store_not_synced).
+	// One rule over the whole store; a test about the rule changes it.
+	if err := c.fsConfigure("-locationPrefix=/", "-fsync=true"); err != nil {
+		return c, err
+	}
 	return c, nil
+}
+
+// fsConfigure sets one of the filer's storage rules through weed shell
+// (fs.configure ... -apply): -locationPrefix=P with -fsync=true or false, or
+// -delete to remove the rule for P.
+func (c *w4WeedCluster) fsConfigure(args ...string) error {
+	cmd := exec.Command(c.weed, "shell", "-master="+c.master, "-filer="+c.filerHTTP)
+	cmd.Stdin = strings.NewReader("fs.configure " + strings.Join(args, " ") + " -apply\nexit\n")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("weed shell fs.configure %s: %v: %s", strings.Join(args, " "), err, out)
+	}
+	return nil
 }
 
 // exitedEarly reports a server of this start that has already exited: its

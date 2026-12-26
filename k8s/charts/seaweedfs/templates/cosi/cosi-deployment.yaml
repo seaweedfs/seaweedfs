@@ -83,10 +83,12 @@ spec:
               value: "{{ .Values.cosi.endpoint }}"
               {{- else if .Values.s3.ingress.enabled }}
               value: "{{ printf "https://%s" .Values.s3.ingress.host }}"
-              {{- else if .Values.s3.enabled }}
-              value: "{{ printf "https://%s.%s.svc" (include "seaweedfs.componentName" (list . "s3")) (include "seaweedfs.namespace" .) }}"
+              {{- else if and .Values.s3.enabled .Values.s3.httpsPort .Values.global.seaweedfs.enableSecurity }}
+              value: "{{ printf "https://%s.%s.svc:%d" (include "seaweedfs.componentName" (list . "s3")) (include "seaweedfs.namespace" .) (int .Values.s3.httpsPort) }}"
+              {{- else if and (not .Values.s3.enabled) .Values.filer.s3.enabled .Values.filer.s3.httpsPort .Values.global.seaweedfs.enableSecurity }}
+              value: "{{ printf "https://%s.%s.svc:%d" (include "seaweedfs.componentName" (list . "filer")) (include "seaweedfs.namespace" .) (int .Values.filer.s3.httpsPort) }}"
               {{- else }}
-              value: "{{ printf "https://%s.%s.svc" (include "seaweedfs.componentName" (list . "filer")) (include "seaweedfs.namespace" .) }}"
+              value: "{{ printf "http://%s.%s.svc:%d" (include "seaweedfs.componentName" (list . "s3")) (include "seaweedfs.namespace" .) (int (ternary .Values.s3.port .Values.filer.s3.port .Values.s3.enabled)) }}"
               {{- end }}
             {{- with .Values.cosi.region }}
             - name: REGION

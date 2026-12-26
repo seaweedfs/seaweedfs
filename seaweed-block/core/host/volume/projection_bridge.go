@@ -78,6 +78,11 @@ type AdapterProjectionView struct {
 	probe             SupersedeProbe
 	workspaceRequired bool // immutable after Host.New
 	workspaceGuard    atomic.Pointer[WorkspaceLeaseGuard]
+	// binding, set for a NAMED volume's host only (immutable after Host.New),
+	// is the ONE source of this view: the provider's record binding, read on
+	// every call. Nothing else feeds a named host's view: no assignment, role
+	// result or lease can arrive, because nothing is dialled.
+	binding *atomic.Pointer[func() (frontend.Projection, bool)]
 }
 
 // NewAdapterProjectionView wires the bridge. probe may be nil
@@ -104,6 +109,14 @@ func (v *AdapterProjectionView) Projection() frontend.Projection {
 // control-plane diagnostics can explain why Healthy is false without
 // changing the frontend contract.
 func (v *AdapterProjectionView) projectionWithSupersede() (frontend.Projection, bool) {
+	if v.binding != nil { // a named volume: the provider's binding itself, no copy
+		if bound := v.binding.Load(); bound != nil {
+			if line, ok := (*bound)(); ok {
+				return line, false
+			}
+		}
+		return frontend.Projection{VolumeID: v.volumeID, ReplicaID: v.replicaID}, false
+	}
 	p := v.projector.Projection()
 	healthy := p.Mode == engine.ModeHealthy
 	superseded := healthy && v.isSupersededLine(p.Epoch, p.EndpointVersion)

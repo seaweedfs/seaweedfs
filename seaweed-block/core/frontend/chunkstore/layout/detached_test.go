@@ -45,6 +45,7 @@ func TestDetachedHEAD_RefusesEveryHolderTransition(t *testing.T) {
 	h.State = StateDetached
 	rn := RootName{Hash: Sum([]byte("image"))}
 	h.Current = &rn
+	restorer := HolderID{Epoch: h.Epoch + 1, Holder: "srv-t", ClaimID: "k-t"} // A detached record is claimed, never restored
 	steps := map[string]func() error{
 		"Begin":      func() error { _, _, e := h.Begin(me, "s"); return e },
 		"Abort":      func() error { _, _, e := h.Abort(me, "s"); return e },
@@ -52,6 +53,8 @@ func TestDetachedHEAD_RefusesEveryHolderTransition(t *testing.T) {
 		"BeginClean": func() error { _, _, e := h.BeginClean(me, "c"); return e },
 		"EndClean":   func() error { _, _, e := h.EndClean(me, "c"); return e },
 		"Claim":      func() error { _, _, e := h.Claim(me); return e },
+		"Restart":    func() error { _, _, e := h.Restart(me); return e },
+		"Recover":    func() error { _, _, e := h.Recover(restorer); return e },
 	}
 	for name, step := range steps {
 		if err := step(); !errors.Is(err, ErrDetached) {

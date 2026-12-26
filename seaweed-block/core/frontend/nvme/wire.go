@@ -7,6 +7,7 @@ package nvme
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -65,7 +66,7 @@ func (r *Reader) Dequeue() (*CommonHeader, error) {
 		return nil, fmt.Errorf("nvme: HeaderLength %d < minimum %d", r.CH.HeaderLength, commonHeaderSize)
 	}
 	if want := headerLengthFor(r.CH.Type); want != 0 && r.CH.HeaderLength != want {
-		return nil, fmt.Errorf("nvme: PDU type 0x%x HeaderLength %d, want %d", r.CH.Type, r.CH.HeaderLength, want)
+		return nil, fmt.Errorf("%w: type 0x%x HeaderLength %d, want %d", ErrHeaderLength, r.CH.Type, r.CH.HeaderLength, want)
 	}
 	if r.CH.HeaderLength > maxHeaderSize {
 		return nil, fmt.Errorf("nvme: HeaderLength %d > maximum %d", r.CH.HeaderLength, maxHeaderSize)
@@ -85,6 +86,16 @@ func (r *Reader) Dequeue() (*CommonHeader, error) {
 	}
 	return &r.CH, nil
 }
+
+// ErrHeaderLength is PDU framing the reader rejects: a header length of 8
+// or more that is not the one defined for its type, for a type with a
+// defined header length. The PDU is not read further; its connection is ended.
+var ErrHeaderLength = errors.New("nvme: header length does not match the PDU type")
+
+// ErrInCapsuleData is a command capsule carrying more in-capsule data than
+// its queue allows (INV-NVME-CAPSULE-DATA-001). Nothing of it is read; its
+// connection is ended.
+var ErrInCapsuleData = errors.New("nvme: in-capsule data above the limit of its queue")
 
 // Receive reads the PDU-specific header (HeaderLength - 8 bytes)
 // and unmarshals it into pdu. Skips any padding before data.

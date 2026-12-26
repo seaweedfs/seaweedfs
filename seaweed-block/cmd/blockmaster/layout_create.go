@@ -81,6 +81,9 @@ func newRetirementHeadReader(cfg chunkstore.SWFSConfig) (func(context.Context, l
 		return nil, nil, err
 	}
 	cat, err := chunkstore.NewBCatalog(client, client, cfg.AssignPath)
+	if err == nil {
+		cat.RefuseLiveWritesOfOthers() // Block 1.2: the master is never a holder; no fork from a serving volume
+	}
 	if err != nil {
 		_ = client.Close()
 		return nil, nil, err

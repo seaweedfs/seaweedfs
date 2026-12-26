@@ -80,6 +80,12 @@ func createVolume(ctx context.Context, st NewVolumeStore, v Volume, current *Roo
 	if _, err := v.Encode(); err != nil {
 		return Head{}, err
 	}
+	// A named volume (Block 1.2) has no VOLUME: its create is the one
+	// exclusive create of its record under names/. A VOLUME of the old named
+	// layout is neither written here nor completed by a replay.
+	if v.Named() {
+		return Head{}, fmt.Errorf("%w: a volume object of the old named layout is not created", ErrIdentity)
+	}
 	if err := st.CreateVolumeRecord(ctx, v); err != nil {
 		if !errors.Is(err, ErrExists) {
 			return Head{}, err
@@ -94,7 +100,9 @@ func createVolume(ctx context.Context, st NewVolumeStore, v Volume, current *Roo
 		if got.Geometry != v.Geometry {
 			return Head{}, ErrGeometryMismatch
 		}
-
+		if got.Named() {
+			return Head{}, fmt.Errorf("%w: VOLUME is of the old named layout; its create is not completed", ErrIdentity)
+		}
 	}
 	h := Unclaimed(v.ID, current)
 	if err := h.check(); err != nil {

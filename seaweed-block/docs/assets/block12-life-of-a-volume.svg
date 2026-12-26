@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="660" viewBox="0 0 1200 660" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
+  <title>The life of a Seaweed Block 1.2 volume in eight stations across host A, the SeaweedFS store and host B: create, boot a VM on it, checkpoint, sleep and wake, move, restore after a lost host, fork, delete</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0f766e"/></marker>
+    <marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/></marker>
+    <marker id="n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#dc2626"/></marker>
+  </defs>
+  <rect width="1200" height="660" rx="18" fill="#f8fafc"/>
+  <text x="40" y="52" font-size="26" font-weight="700" fill="#0f172a">The life of a volume</text>
+  <text x="40" y="80" font-size="15" fill="#475569">One volume, one process, one record in the store. Stations 5 and 6 are alternatives: each starts from host A.</text>
+  <rect x="40" y="150" width="1120" height="150" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="28" y="225" font-size="13" font-weight="700" fill="#475569" text-anchor="middle" transform="rotate(-90 28 225)">Host A</text>
+  <rect x="40" y="320" width="1120" height="130" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="28" y="385" font-size="13" font-weight="700" fill="#475569" text-anchor="middle" transform="rotate(-90 28 385)">SeaweedFS (the store)</text>
+  <rect x="40" y="470" width="1120" height="150" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="28" y="545" font-size="13" font-weight="700" fill="#475569" text-anchor="middle" transform="rotate(-90 28 545)">Host B</text>
+  <circle cx="65" cy="118" r="13" fill="#0f172a"/>
+  <text x="65" y="123" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">1</text>
+  <text x="84" y="123" font-size="13" font-weight="700" fill="#0f172a">Create</text>
+  <rect x="54" y="353.0" width="129" height="64" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="118.5" y="375.0" font-size="11" text-anchor="middle" fill="#4c1d95">a record for</text>
+  <text x="118.5" y="390.0" font-size="11" text-anchor="middle" fill="#4c1d95">the name:</text>
+  <text x="118.5" y="405.0" font-size="11" text-anchor="middle" fill="#4c1d95">detached, no holder</text>
+  <circle cx="204" cy="118" r="13" fill="#0f172a"/>
+  <text x="204" y="123" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">2</text>
+  <text x="223" y="123" font-size="13" font-weight="700" fill="#0f172a">Boot a VM on it</text>
+  <rect x="193" y="177.0" width="129" height="96" rx="8" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="257.5" y="199.0" font-size="11" text-anchor="middle" fill="#164e63">the volume starts</text>
+  <text x="257.5" y="214.0" font-size="11" text-anchor="middle" fill="#164e63">by name and</text>
+  <text x="257.5" y="229.0" font-size="11" text-anchor="middle" fill="#164e63">claims the record;</text>
+  <text x="257.5" y="244.0" font-size="11" text-anchor="middle" fill="#164e63">the guest attaches</text>
+  <text x="257.5" y="259.0" font-size="11" text-anchor="middle" fill="#164e63">over NVMe/TCP</text>
+  <rect x="193" y="369.0" width="129" height="32" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="257.5" y="391.0" font-size="11" text-anchor="middle" fill="#4c1d95">live on host A</text>
+  <path d="M257.5,275.0 L257.5,366.0" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <circle cx="343" cy="118" r="13" fill="#0f172a"/>
+  <text x="343" y="123" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">3</text>
+  <text x="362" y="123" font-size="13" font-weight="700" fill="#0f172a">Checkpoint</text>
+  <rect x="332" y="185.0" width="129" height="80" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="396.5" y="207.0" font-size="11" text-anchor="middle" fill="#78350f">a write is durable</text>
+  <text x="396.5" y="222.0" font-size="11" text-anchor="middle" fill="#78350f">on the host's disk</text>
+  <text x="396.5" y="237.0" font-size="11" text-anchor="middle" fill="#78350f">once the guest's</text>
+  <text x="396.5" y="252.0" font-size="11" text-anchor="middle" fill="#78350f">flush completes</text>
+  <rect x="332" y="345.0" width="129" height="80" rx="8" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="396.5" y="367.0" font-size="11" text-anchor="middle" fill="#134e4a">changed 4 MiB</text>
+  <text x="396.5" y="382.0" font-size="11" text-anchor="middle" fill="#134e4a">chunks, then ONE</text>
+  <text x="396.5" y="397.0" font-size="11" text-anchor="middle" fill="#134e4a">conditional write</text>
+  <text x="396.5" y="412.0" font-size="11" text-anchor="middle" fill="#134e4a">switches the record</text>
+  <path d="M396.5,267.0 L396.5,342.0" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <circle cx="482" cy="118" r="13" fill="#0f172a"/>
+  <text x="482" y="123" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">4</text>
+  <text x="501" y="123" font-size="13" font-weight="700" fill="#0f172a">Sleep and wake</text>
+  <rect x="471" y="177.0" width="129" height="96" rx="8" fill="#eef2ff" stroke="#6366f1" stroke-width="1.5"/>
+  <text x="535.5" y="199.0" font-size="11" text-anchor="middle" fill="#312e81">the VM sleeps; the</text>
+  <text x="535.5" y="214.0" font-size="11" text-anchor="middle" fill="#312e81">platform keeps its</text>
+  <text x="535.5" y="229.0" font-size="11" text-anchor="middle" fill="#312e81">memory image; the</text>
+  <text x="535.5" y="244.0" font-size="11" text-anchor="middle" fill="#312e81">volume stays, stops,</text>
+  <text x="535.5" y="259.0" font-size="11" text-anchor="middle" fill="#312e81">or is released</text>
+  <circle cx="621" cy="118" r="13" fill="#0f172a"/>
+  <text x="621" y="123" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">5</text>
+  <text x="640" y="123" font-size="13" font-weight="700" fill="#0f172a">Move</text>
+  <rect x="610" y="193.0" width="129" height="64" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="674.5" y="215.0" font-size="11" text-anchor="middle" fill="#334155">detach: a final</text>
+  <text x="674.5" y="230.0" font-size="11" text-anchor="middle" fill="#334155">checkpoint seals</text>
+  <text x="674.5" y="245.0" font-size="11" text-anchor="middle" fill="#334155">the record</text>
+  <rect x="610" y="361.0" width="129" height="48" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="674.5" y="383.0" font-size="11" text-anchor="middle" fill="#4c1d95">detached, then</text>
+  <text x="674.5" y="398.0" font-size="11" text-anchor="middle" fill="#4c1d95">live on host B</text>
+  <rect x="610" y="513.0" width="129" height="64" rx="8" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="674.5" y="535.0" font-size="11" text-anchor="middle" fill="#164e63">claim on a fresh</text>
+  <text x="674.5" y="550.0" font-size="11" text-anchor="middle" fill="#164e63">local copy; chunks</text>
+  <text x="674.5" y="565.0" font-size="11" text-anchor="middle" fill="#164e63">come on first read</text>
+  <path d="M674.5,259.0 L674.5,358.0" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <path d="M674.5,411.0 L674.5,510.0" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <circle cx="760" cy="118" r="13" fill="#0f172a"/>
+  <text x="760" y="123" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">6</text>
+  <text x="779" y="114" font-size="13" font-weight="700" fill="#0f172a">Restore after</text>
+  <text x="779" y="130" font-size="13" font-weight="700" fill="#0f172a">a lost host</text>
+  <rect x="749" y="193.0" width="129" height="64" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5"/>
+  <text x="813.5" y="215.0" font-size="11" text-anchor="middle" fill="#991b1b">host A is lost,</text>
+  <text x="813.5" y="230.0" font-size="11" text-anchor="middle" fill="#991b1b">fenced off by</text>
+  <text x="813.5" y="245.0" font-size="11" text-anchor="middle" fill="#991b1b">the operator</text>
+  <rect x="749" y="361.0" width="129" height="48" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="813.5" y="383.0" font-size="11" text-anchor="middle" fill="#4c1d95">the last</text>
+  <text x="813.5" y="398.0" font-size="11" text-anchor="middle" fill="#4c1d95">checkpoint</text>
+  <rect x="749" y="505.0" width="129" height="80" rx="8" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="813.5" y="527.0" font-size="11" text-anchor="middle" fill="#164e63">restore: back from</text>
+  <text x="813.5" y="542.0" font-size="11" text-anchor="middle" fill="#164e63">the last checkpoint;</text>
+  <text x="813.5" y="557.0" font-size="11" text-anchor="middle" fill="#164e63">later writes are</text>
+  <text x="813.5" y="572.0" font-size="11" text-anchor="middle" fill="#164e63">lost; cold boot</text>
+  <path d="M813.5,259.0 L813.5,358.0" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <path d="M813.5,411.0 L813.5,502.0" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <circle cx="899" cy="118" r="13" fill="#0f172a"/>
+  <text x="899" y="123" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">7</text>
+  <text x="918" y="123" font-size="13" font-weight="700" fill="#0f172a">Fork</text>
+  <rect x="888" y="345.0" width="129" height="80" rx="8" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="952.5" y="367.0" font-size="11" text-anchor="middle" fill="#134e4a">detach, publish</text>
+  <text x="952.5" y="382.0" font-size="11" text-anchor="middle" fill="#134e4a">an image; new</text>
+  <text x="952.5" y="397.0" font-size="11" text-anchor="middle" fill="#134e4a">volumes start</text>
+  <text x="952.5" y="412.0" font-size="11" text-anchor="middle" fill="#134e4a">from the image</text>
+  <rect x="888" y="513.0" width="129" height="64" rx="8" fill="#ecfeff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="952.5" y="535.0" font-size="11" text-anchor="middle" fill="#164e63">a new volume</text>
+  <text x="952.5" y="550.0" font-size="11" text-anchor="middle" fill="#164e63">with its own</text>
+  <text x="952.5" y="565.0" font-size="11" text-anchor="middle" fill="#164e63">changes</text>
+  <path d="M952.5,427.0 L952.5,510.0" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#s)"/>
+  <circle cx="1038" cy="118" r="13" fill="#0f172a"/>
+  <text x="1038" y="123" font-size="13" font-weight="700" text-anchor="middle" fill="#ffffff">8</text>
+  <text x="1057" y="123" font-size="13" font-weight="700" fill="#0f172a">Delete</text>
+  <rect x="1027" y="345.0" width="129" height="80" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="1091.5" y="367.0" font-size="11" text-anchor="middle" fill="#4c1d95">a DETACHED volume</text>
+  <text x="1091.5" y="382.0" font-size="11" text-anchor="middle" fill="#4c1d95">is deleted; its name</text>
+  <text x="1091.5" y="397.0" font-size="11" text-anchor="middle" fill="#4c1d95">stays taken. An image</text>
+  <text x="1091.5" y="412.0" font-size="11" text-anchor="middle" fill="#4c1d95">is never deleted</text>
+  <text x="40" y="644" font-size="13" fill="#475569">Every change of a record is decided by conditional writes on it; a fork creates a NEW record. A replaced holder is refused by the store itself.</text>
+</svg>

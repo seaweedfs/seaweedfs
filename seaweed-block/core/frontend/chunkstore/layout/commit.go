@@ -32,6 +32,11 @@ var (
 	ErrForeignRefAdded = errors.New("layout: commit adds a reference to another volume's chunk")
 )
 
+// ErrWrongReference: on an object-named volume, a commit names at some
+// position neither an object its own session wrote nor the base root's
+// reference there.
+var ErrWrongReference = errors.New("layout: a commit names an object of neither its session nor its base")
+
 // CommitRequest is what a snapshot session commits: the image at
 // Position, as a manifest, and optionally a snapshot name for it. Prev is
 // the manifest of HEAD's current root that the session computed what is
@@ -72,10 +77,14 @@ type CommitRequest struct {
 // the previous segment of every changed shard it names, and the changes.
 // Base is nil only when HEAD has no current root (BaseRoot is then empty).
 type CommitDelta struct {
-	Base     *RootName
-	BaseRoot Root
-	Prev     map[uint64]Segment // by shard; only the changed shards Base names
-	Changes  map[uint64]*Ref    // by chunk index; nil = the index reads as zeros
+	// SessionGen, on an object-named volume, is the g of the committing
+	// session: its new objects carry it, and every other changed position
+	// must equal the base's (CheckByPosition). 0: an unnamed volume.
+	SessionGen uint64
+	Base       *RootName
+	BaseRoot   Root
+	Prev       map[uint64]Segment // by shard; only the changed shards Base names
+	Changes    map[uint64]*Ref    // by chunk index; nil = the index reads as zeros
 }
 
 // CommitRoot is the root a commit of next names.
@@ -92,6 +101,25 @@ func rootOf(m map[uint64]Ref) (RootName, map[SegName][]byte, error) {
 	}
 	rn, _, err := NameRoot(root)
 	return rn, segs, err
+}
+
+// CheckByPosition is an object-named volume's commit check, per changed
+// position: a reference naming the session of gen is the session's own new
+// object (looked up later, never adopted); any other reference must equal
+// the base's at that position; a position may read as zeros. Anything else
+// is ErrWrongReference. gen 0 means no session is open: then every
+// reference must be the base's.
+func CheckByPosition(d CommitDelta, gen uint64) error {
+	for i, r := range d.Changes {
+		if r == nil || gen != 0 && r.Chunk.SessionGen == gen {
+			continue
+		}
+		if was, ok := d.Prev[Shard(i)].Chunks[i]; ok && was == *r {
+			continue
+		}
+		return fmt.Errorf("%w: position %d names %s of session g%d", ErrWrongReference, i, r.Chunk, r.Chunk.SessionGen)
+	}
+	return nil
 }
 
 // newOwn returns the entries of next held in vol's pool whose name is not
@@ -182,6 +210,9 @@ func (h Head) Commit(me HolderID, session string, root RootName, position uint64
 	next.Position = position
 	next.Activity = Activity{Kind: ActIdle}
 	next.State = state
+	if state == StateDetached { // a process that no longer serves has no address
+		next.endpoint = Endpoint{}
+	}
 	return next, true, nil
 }
 
@@ -200,6 +231,7 @@ type CommitPlan struct {
 	owners    []changedOwner
 	lookups   bool
 	rels      []string
+	named     bool // an object-named volume's commit: no adoption
 }
 
 // changedOwner is one owner of the entries of Next that differ from Prev at
@@ -277,7 +309,7 @@ func planDelta(vol string, d CommitDelta, lookups bool) (CommitPlan, error) {
 		return CommitPlan{}, fmt.Errorf("%w: a base root without its name", ErrMalformed)
 	}
 	if d.Base != nil {
-		bn, _, err := NameRoot(d.BaseRoot)
+		bn, _, err := NameRootAt(d.BaseRoot, d.Base.SessionGen)
 		if err != nil {
 			return CommitPlan{}, err
 		}
@@ -285,15 +317,20 @@ func planDelta(vol string, d CommitDelta, lookups bool) (CommitPlan, error) {
 			return CommitPlan{}, fmt.Errorf("%w: base root %s does not hash to its name %s", ErrMalformed, bn, *d.Base)
 		}
 	}
-	root, segs, err := BuildDelta(d.BaseRoot, d.Prev, d.Changes)
+	if d.SessionGen != 0 {
+		if err := CheckByPosition(d, d.SessionGen); err != nil {
+			return CommitPlan{}, err
+		}
+	}
+	root, segs, err := BuildDeltaAt(d.BaseRoot, d.Prev, d.Changes, d.SessionGen)
 	if err != nil {
 		return CommitPlan{}, err
 	}
-	rn, _, err := NameRoot(root)
+	rn, _, err := NameRootAt(root, d.SessionGen)
 	if err != nil {
 		return CommitPlan{}, err
 	}
-	p := CommitPlan{rootObj: root, root: rn, segs: segs, prevEmpty: d.Base == nil, lookups: lookups}
+	p := CommitPlan{rootObj: root, root: rn, segs: segs, prevEmpty: d.Base == nil, lookups: lookups, named: d.SessionGen != 0}
 	if d.Base != nil {
 		p.base = *d.Base
 	}
@@ -464,7 +501,7 @@ func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me H
 		// volume. Every production commit is checked first (fixed-limits
 		// table, the unchecked-commit row, and its caller guard); a new
 		// caller must check first too.
-		if err := allOwnedBySession(ctx, os, plan.rels, req.Session, h.VolumeID, adopt); err != nil {
+		if err := allOwnedBySession(ctx, os, plan.rels, req.Session, h.VolumeID, adopt && !plan.named); err != nil {
 			return Head{}, false, err
 		}
 	}

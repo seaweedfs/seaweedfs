@@ -123,7 +123,7 @@ func owners(m map[string]bool) []string {
 //   - Lease, claim half: OldLeaseEnded is used only in RunClaim, and
 //     RunClaim, when it is declared, uses it.
 //   - Every declared exported Run function goes through runTransition.
-//   - Claim: RunClaim is used only by Start, which applies the local-root
+//   - Claim: RunClaim is used only by Start and StartAt, which apply the local-root
 //     rules (own epoch: continue only on HEAD's claim id) before claiming.
 //   - Release of a dependent: RunReleaseDependent is used only by
 //     DeleteVolume (its own HEAD is deleting) and OperatorReleaseDependent,
@@ -185,7 +185,7 @@ func guardFindings(code map[string]map[string]bool, decl, tests map[string]bool)
 		}
 	}
 	for _, fn := range owners(code["RunClaim"]) {
-		if fn != "Start" {
+		if fn != "Start" && fn != "StartAt" { // the two openings, each applying the local-root rules
 			bad = append(bad, fn+" uses RunClaim: a claim is made only by Start, which first applies the local-root rules")
 		}
 	}
@@ -211,7 +211,7 @@ func guardFindings(code map[string]map[string]bool, decl, tests map[string]bool)
 		bad = append(bad, "OperatorReleaseDependent does not read the target's HEAD before releasing")
 	}
 	for name, by := range code {
-		if name == "DeleteSnapshot" || name == "DeleteSnapshotAt" {
+		if name == "DeleteSnapshot" || name == "DeleteSnapshotAt" || name == "DeleteNamedSnapshotAt" {
 			continue // a HEAD transition (a snapshot's name leaves HEAD), not a store remover
 		}
 		if strings.HasPrefix(name, "Delete") || strings.HasPrefix(name, "Remove") {

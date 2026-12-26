@@ -36,7 +36,7 @@ const (
 )
 
 // setupRoutingTestServer creates a minimal S3ApiServer for routing tests
-func setupRoutingTestServer(t *testing.T) *S3ApiServer {
+func setupRoutingTestServer(t testing.TB) *S3ApiServer {
 	opt := &S3ApiServerOption{EnableIam: true}
 	iam := NewIdentityAccessManagementWithStore(opt, nil, "memory")
 	iam.isAuthEnabled = true

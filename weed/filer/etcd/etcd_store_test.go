@@ -113,3 +113,23 @@ func TestListHasNoRequestDeadline(t *testing.T) {
 		t.Fatalf("got deadlines %v for list, list, find; want %v", kv.deadlines, want)
 	}
 }
+
+// A listing the callback stops returns the name it stopped at.
+func TestListStoppedByCallbackReturnsItsName(t *testing.T) {
+	kv := newFakeMVCC()
+	for _, name := range []string{"a", "b", "c"} {
+		value, err := (&filer.Entry{}).EncodeAttributesAndChunks()
+		if err != nil {
+			t.Fatal(err)
+		}
+		kv.put(string(genKey("/dir", name)), value)
+	}
+	store := &EtcdStore{client: &clientv3.Client{KV: kv}}
+
+	last, err := store.ListDirectoryEntries(context.Background(), "/dir", "", false, 1024, func(e *filer.Entry) (bool, error) {
+		return e.Name() != "b", nil
+	})
+	if err != nil || last != "b" {
+		t.Fatalf("last name %q, %v; want b", last, err)
+	}
+}

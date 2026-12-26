@@ -5,6 +5,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -26,7 +27,7 @@ func TestListDirectoryPrefixedEntriesEscapesLikeWildcards(t *testing.T) {
 	}
 
 	store := &SqliteStore{}
-	store.SqlGenerator = &mysql.SqlGenMysql{}
+	store.SqlGenerator = sqliteSqlGen{&mysql.SqlGenMysql{}}
 	store.DB = db
 
 	ctx := context.Background()
@@ -37,6 +38,11 @@ func TestListDirectoryPrefixedEntriesEscapesLikeWildcards(t *testing.T) {
 		"100%_done", // % and _ in the name
 		"100aXdone", // would match prefix "100%_" if unescaped
 		"bang!file",
+		"Report.txt",
+		"report.txt",
+		"a",
+		"a😀",
+		"a\U0010FFFF",
 	}
 	for _, n := range names {
 		entry := &filer.Entry{FullPath: util.FullPath("/dir/" + n)}
@@ -68,6 +74,38 @@ func TestListDirectoryPrefixedEntriesEscapesLikeWildcards(t *testing.T) {
 	}
 	if got := list("bang!"); len(got) != 1 || got[0] != "bang!file" {
 		t.Fatalf("prefix with !: got %v", got)
+	}
+	for prefix, want := range map[string][]string{
+		"R":   {"Report.txt"},
+		"rep": {"report.txt"},
+		"a":   {"a", "a😀", "a\U0010FFFF"},
+		"a😀":  {"a😀"},
+	} {
+		if got := list(prefix); !slices.Equal(got, want) {
+			t.Errorf("prefix %q: got %q, want %q", prefix, got, want)
+		}
+	}
+	// A start name before the prefix, at it, and past it.
+	for _, tc := range []struct {
+		start     string
+		inclusive bool
+		want      []string
+	}{
+		{"Z", false, []string{"a", "a😀", "a\U0010FFFF"}},
+		{"a", false, []string{"a😀", "a\U0010FFFF"}},
+		{"a", true, []string{"a", "a😀", "a\U0010FFFF"}},
+		{"b", true, nil},
+	} {
+		var got []string
+		if _, err := store.ListDirectoryPrefixedEntries(ctx, "/dir", tc.start, tc.inclusive, 100, "a", func(e *filer.Entry) (bool, error) {
+			got = append(got, e.Name())
+			return true, nil
+		}); err != nil {
+			t.Fatalf("list from %q: %v", tc.start, err)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("from %q inclusive %v: got %q, want %q", tc.start, tc.inclusive, got, tc.want)
+		}
 	}
 	if got := list(""); len(got) != len(names) {
 		t.Fatalf("empty prefix: got %v", got)

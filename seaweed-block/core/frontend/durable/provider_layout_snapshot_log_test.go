@@ -16,10 +16,10 @@ import (
 )
 
 // A snapshot of an unchanged image is a publication on a cut with nothing
-// to commit: the cut is a no-op and the snapshot's HEAD write
-// (snapshot-unchanged) follows it. That cut is a transition, so its "cut
-// phases" record is logged at the default INFO (noop=true, candidates=0);
-// an idle no-op cut, with nothing riding on it, is not.
+// to change: the cut commits it with no change under its own capture (never
+// a no-op), so its "cut phases" record is logged at the default INFO
+// (noop=false, candidates=0); an idle no-op cut, with nothing riding on it,
+// is not.
 func TestASnapshotOfAnUnchangedImageLogsItsCutRecord(t *testing.T) {
 	ctx := context.Background()
 	cat, err := chunkstore.NewBCatalog(chunkstore.NewMemFiler(), &layoutProviderBlobs{blobs: map[string][]byte{}}, "/layout-test")
@@ -81,10 +81,10 @@ func TestASnapshotOfAnUnchangedImageLogsItsCutRecord(t *testing.T) {
 			cut = l
 		}
 	}
-	if !strings.Contains(cut, "level=INFO") || !strings.Contains(cut, "noop=true") || !strings.Contains(cut, "candidates=0") {
-		t.Fatalf("the snapshot's no-op cut left no INFO record: %q (all: %s)", cut, out.String())
+	if !strings.Contains(cut, "level=INFO") || !strings.Contains(cut, "noop=false") || !strings.Contains(cut, "candidates=0") {
+		t.Fatalf("the snapshot's zero-change cut left no INFO record: %q (all: %s)", cut, out.String())
 	}
-	if !strings.Contains(out.String(), "head_write=snapshot-unchanged") {
-		t.Fatalf("setup: the snapshot was not a snapshot of an unchanged image: %s", out.String())
+	if !strings.Contains(cut, "uploaded=0") {
+		t.Fatalf("setup: the snapshot was not a snapshot of an unchanged image: %q", cut)
 	}
 }

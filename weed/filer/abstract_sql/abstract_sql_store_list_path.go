@@ -42,7 +42,7 @@ func (store *AbstractSqlStore) listDirectoryByPath(ctx context.Context, gen Path
 	dir := string(shortPath)
 	childPrefix := strings.TrimSuffix(dir, "/") + "/"
 	from := childPrefix + prefix
-	to, _ := prefixEnd(from)
+	to, _ := PrefixEnd(from)
 	after := ""
 	if start := childPrefix + startFileName; !includeStartFile {
 		after = start
@@ -110,6 +110,7 @@ func readPathListBatch(ctx context.Context, db TxOrDB, sqlText string, args []in
 	defer rows.Close()
 
 	skipping, skipped := "", 0
+	decode := filer.ListedEntryDecoder(ctx)
 	for rows.Next() {
 		var rowDir, name string
 		var data []byte
@@ -131,7 +132,7 @@ func readPathListBatch(ctx context.Context, db TxOrDB, sqlText string, args []in
 		}
 		resume = pathListResume{after: childPrefix + name}
 		entry := &filer.Entry{FullPath: util.NewFullPath(string(dirPath), name)}
-		if err = entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data)); err != nil {
+		if err = decode(entry, util.MaybeDecompressData(data)); err != nil {
 			return nil, read, resume, fmt.Errorf("scan decode %s : %v", entry.FullPath, err)
 		}
 		entries = append(entries, entry)
@@ -145,9 +146,9 @@ func readPathListBatch(ctx context.Context, db TxOrDB, sqlText string, args []in
 	return entries, read, resume, nil
 }
 
-// prefixEnd returns the least string greater than every string starting with
+// PrefixEnd returns the least string greater than every string starting with
 // p, in byte order. ok is false when there is none.
-func prefixEnd(p string) (end string, ok bool) {
+func PrefixEnd(p string) (end string, ok bool) {
 	for len(p) > 0 {
 		r, size := utf8.DecodeLastRuneInString(p)
 		p = p[:len(p)-size]

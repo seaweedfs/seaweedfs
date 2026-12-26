@@ -30,9 +30,10 @@ func (r *abortUploadBytesRemote) Put(ctx context.Context, key string, b []byte) 
 	return nil
 }
 
-// INV-CUT-STAGED-REUSE-001: an interrupted rolling cut retains its completed
-// uploads in-process; retrying the unchanged image sends only the remainder.
-func TestChunkStageV3_MidUploadAbortReducesRetryBytes(t *testing.T) {
+// INV-CUT-STAGED-REUSE-001: nothing an interrupted rolling cut uploaded
+// outlives it: its session ends, and the retry of the unchanged image sends
+// every chunk again, once each, in a new session.
+func TestChunkStageV3_MidUploadAbortRetriesEveryChunk(t *testing.T) {
 	s, f, l, w := precopyLayer(t, 1, 5)
 	l.cfg.COWSpillLimit = ctChunkBytes
 	l.cfg.UploadConcurrency = 1
@@ -62,11 +63,8 @@ func TestChunkStageV3_MidUploadAbortReducesRetryBytes(t *testing.T) {
 	retryCalls, retryStored := r.calls-firstCalls, r.stored-firstStored
 	retrySubmitted, retryBytes := r.submittedBytes-firstSubmitted, r.storedBytes-firstBytes
 	t.Logf("first: PUTs=%d stored=%d submitted_bytes=%d stored_bytes=%d; retry: PUTs=%d stored=%d submitted_bytes=%d stored_bytes=%d", firstCalls, firstStored, firstSubmitted, firstBytes, retryCalls, retryStored, retrySubmitted, retryBytes)
-	if retryCalls != 2 || retryStored != 2 || retryBytes != 2*ctChunkBytes || retrySubmitted != retryBytes {
-		t.Fatalf("retry did not send only the two remaining chunks: PUTs=%d stored=%d submitted=%d stored_bytes=%d", retryCalls, retryStored, retrySubmitted, retryBytes)
-	}
-	if retrySubmitted >= firstSubmitted || retryBytes >= firstBytes {
-		t.Fatal("retry uploaded at least as many bytes as the aborted attempt")
+	if retryCalls != 5 || retryStored != 5 || retryBytes != 5*ctChunkBytes || retrySubmitted != retryBytes {
+		t.Fatalf("retry did not send all five chunks once each: PUTs=%d stored=%d submitted=%d stored_bytes=%d", retryCalls, retryStored, retrySubmitted, retryBytes)
 	}
 	if result.Head.RemoteLSN != frontier {
 		t.Fatalf("retry frontier=%d want%d", result.Head.RemoteLSN, frontier)

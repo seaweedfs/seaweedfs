@@ -85,8 +85,10 @@ func (s *fsDuTestFilerServer) addEntry(dir string, entry *filer_pb.Entry) {
 }
 
 func (s *fsDuTestFilerServer) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
-	for _, entry := range s.children[req.Directory] {
-		if entry.Name == req.Name {
+	// the filer looks up the joined path, so an empty name means the directory
+	dir, name := util.JoinPath(req.Directory, req.Name).DirAndName()
+	for _, entry := range s.children[dir] {
+		if entry.Name == name {
 			return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
 		}
 	}
@@ -414,6 +416,19 @@ func TestFsDuRefusesBadArguments(t *testing.T) {
 		server.mu.Unlock()
 		if listed != 0 {
 			t.Errorf("fs.du %s listed %d directories", strings.Join(args, " "), listed)
+		}
+	}
+}
+
+func TestFsDuTotalsAPathWithATrailingSlash(t *testing.T) {
+	commandEnv := newFsDuTestCommandEnv(t, newFsDuTestTree())
+	for _, path := range []string{"/data/", "/data//"} {
+		output, err := runFsDu(t, commandEnv, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := duLines("block:   5\tlogical size:        25\t/data"); output != want {
+			t.Errorf("fs.du %s = %q, want %q", path, output, want)
 		}
 	}
 }

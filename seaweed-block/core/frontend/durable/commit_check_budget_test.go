@@ -113,8 +113,14 @@ func TestProviderWrappedRemoteKeepsTheLayoutRemotesOptionalInterfaces(t *testing
 		},
 		"ChunkHeadFormatter": func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkHeadFormatter); return ok },
 		"ChunkKeyer":         func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkKeyer); return ok },
+		"ChunkSessionKeyer":  func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkSessionKeyer); return ok },
+		"ChunkSessionKeeper": func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkSessionKeeper); return ok },
 		"ChunkPutRounds":     func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkPutRounds); return ok },
 		"ChunkSegmentReader": func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkSegmentReader); return ok },
+		"ChunkObjectSends":   func(r storage.ChunkRemote) bool { _, ok := r.(storage.ChunkObjectSends); return ok },
+	}
+	if !checks["ChunkObjectSends"](lr) {
+		t.Fatal("the LayoutRemote does not count its own object creates (ChunkObjectSends): the wrapper's check below would show nothing")
 	}
 	for name, has := range checks {
 		if has(lr) && !has(wrapped) {

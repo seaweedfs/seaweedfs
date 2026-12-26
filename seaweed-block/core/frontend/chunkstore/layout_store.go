@@ -39,6 +39,52 @@ type LayoutStore struct {
 	// chunkGuard: the filer enforces IF_CHUNKS_EQUAL (the startup probe said
 	// so), and metadata changes send the looked-up entry's chunk fids with it.
 	chunkGuard bool
+	// bind finds this process's binding to the volume's record, if any
+	// (Block 1.2 rule 1): HEAD is then read from it and written on its g.
+	bind func() *layout.Binding
+	// liveGuard: a non-holder process's store: refuses any HEAD write leaving
+	// a Live, held record that carries a birth (a named volume's).
+	liveGuard bool
+	// rec: a named volume's store (Block 1.2). Its record is the entry
+	// rec.name of rec.dir (names/), not HEAD under root, and every read and
+	// conditional write of it is checked against the identity it was opened
+	// with. nil for an unnamed volume.
+	rec *namedRecord
+}
+
+// namedRecord is where a named volume's record is and the identity its open
+// fixed.
+type namedRecord struct {
+	dir, name string
+	opened    layout.NamedIdentity
+}
+
+// headAt is the directory and entry name of the volume's record.
+func (s *LayoutStore) headAt() (dir, name string) {
+	if s.rec != nil {
+		return s.rec.dir, s.rec.name
+	}
+	return s.root, layout.HeadName
+}
+
+// decodeHeadEntry decodes the record's entry as this store reads it.
+func (s *LayoutStore) decodeHeadEntry(e *filerpb.Entry) (layout.Head, error) {
+	if s.rec != nil {
+		h, _, err := decodeNamedHeadEntry(e, &s.rec.opened)
+		return h, err
+	}
+	return DecodeLayoutHeadEntry(e, s.id)
+}
+
+// settlingKey marks a write made inside its binding's settlement (which holds
+// the serialised point already).
+type settlingKey struct{}
+
+func (s *LayoutStore) binding() *layout.Binding {
+	if s.bind == nil {
+		return nil
+	}
+	return s.bind()
 }
 
 func NewLayoutStore(f Filer, b Blobs, root string, id layout.VolumeID) (*LayoutStore, error) {
@@ -52,6 +98,31 @@ var _ layout.HeadStore = (*LayoutStore)(nil)
 var _ layout.ObjectStore = (*LayoutStore)(nil)
 
 func (s *LayoutStore) ReadHead(ctx context.Context) (layout.Head, bool, error) {
+	if b := s.binding(); b != nil { // this process's own last accepted HEAD, never a re-read
+		if b.Pending() { // a reply is lost: this read is rule 2's read of the store
+			unlock := b.LockSettle() // one settlement at a time (rule 3)
+			defer unlock()
+			if !b.Pending() { // settled meanwhile by another reader: send nothing
+				h, err := b.Head()
+				return h, err == nil, err
+			}
+			raw, _, found, rerr := s.ReadHeadObserved(ctx)
+			h, err := b.Settle(raw, found, rerr)
+			if err == nil && b.Pending() {
+				// Not landed: settle it before any new decision by sending the
+				// same write again at the same generation (rule 2).
+				if gen, next, cause, ok := b.PendingWrite(); ok {
+					if err := s.resendPending(context.WithValue(ctx, settlingKey{}, true), b, gen, next, cause); err != nil {
+						return layout.Head{}, false, err
+					}
+					h, err = b.Head()
+				}
+			}
+			return h, err == nil, err
+		}
+		h, err := b.Head()
+		return h, err == nil, err
+	}
 	h, _, found, err := s.ReadHeadObserved(ctx)
 	return h, found, err
 }
@@ -60,14 +131,15 @@ func (s *LayoutStore) ReadHead(ctx context.Context) (layout.Head, bool, error) {
 // the filer reports it on the same lookup (seconds resolution; the commit
 // that wrote HEAD set it), in nanoseconds; 0 when the entry carries none.
 func (s *LayoutStore) ReadHeadObserved(ctx context.Context) (h layout.Head, mtimeNS int64, found bool, err error) {
-	e, err := s.f.LookupEntry(ctx, s.root, layout.HeadName)
+	dir, headName := s.headAt()
+	e, err := s.f.LookupEntry(ctx, dir, headName)
 	if errors.Is(err, ErrNotFound) {
 		return layout.Head{}, 0, false, nil
 	}
 	if err != nil {
 		return layout.Head{}, 0, false, err
 	}
-	h, err = DecodeLayoutHeadEntry(e, s.id)
+	h, err = s.decodeHeadEntry(e)
 	if err != nil {
 		return layout.Head{}, 0, false, err
 	}
@@ -83,46 +155,163 @@ func (s *LayoutStore) ReadHeadObserved(ctx context.Context) (h layout.Head, mtim
 // generation and volume attributes must describe the canonical HEAD content.
 // Every HEAD reader (the holder's and the master's) uses this boundary.
 func DecodeLayoutHeadEntry(e *filerpb.Entry, id layout.VolumeID) (layout.Head, error) {
-	if e == nil || e.IsDirectory {
-		return layout.Head{}, fmt.Errorf("%w: HEAD is not a file", layout.ErrCorrupt)
-	}
-	if len(e.Content) > layout.MaxHeadBytes {
-		return layout.Head{}, layout.ErrHeadTooLarge
-	}
-	if string(e.Extended[layoutKind]) != "head" {
-		return layout.Head{}, ErrLegacyStore
+	gen, err := headEntryGen(e)
+	if err != nil {
+		return layout.Head{}, err
 	}
 	if id.IsZero() || string(e.Extended[layoutVolume]) != id.String() {
 		return layout.Head{}, layout.ErrIdentity
 	}
-	gen, err := strconv.ParseUint(string(e.Extended[layoutGen]), 10, 64)
-	if err != nil || gen == 0 || strconv.FormatUint(gen, 10) != string(e.Extended[layoutGen]) || len(e.Chunks) != 0 {
-		return layout.Head{}, fmt.Errorf("%w: invalid HEAD entry", layout.ErrCorrupt)
-	}
 	return layout.DecodeHead(e.Content, gen, id)
 }
 
+// headEntryGen checks a record entry's shape and returns its generation.
+func headEntryGen(e *filerpb.Entry) (uint64, error) {
+	if e == nil || e.IsDirectory {
+		return 0, fmt.Errorf("%w: HEAD is not a file", layout.ErrCorrupt)
+	}
+	if len(e.Content) > layout.MaxHeadBytes {
+		return 0, layout.ErrHeadTooLarge
+	}
+	if string(e.Extended[layoutKind]) != "head" {
+		return 0, ErrLegacyStore
+	}
+	gen, err := strconv.ParseUint(string(e.Extended[layoutGen]), 10, 64)
+	if err != nil || gen == 0 || strconv.FormatUint(gen, 10) != string(e.Extended[layoutGen]) || len(e.Chunks) != 0 {
+		return 0, fmt.Errorf("%w: invalid HEAD entry", layout.ErrCorrupt)
+	}
+	return gen, nil
+}
+
+// decodeNamedHeadEntry is DecodeLayoutHeadEntry for a record read from
+// names/: opened nil is the cold first open, which fixes the identity it
+// returns; otherwise a record of another id or birth is layout.ErrIdentity.
+// The entry's volume attribute must name the record's own id.
+func decodeNamedHeadEntry(e *filerpb.Entry, opened *layout.NamedIdentity) (layout.Head, layout.NamedIdentity, error) {
+	gen, err := headEntryGen(e)
+	if err != nil {
+		return layout.Head{}, layout.NamedIdentity{}, err
+	}
+	h, got, err := layout.DecodeNamedHead(e.Content, gen, opened)
+	if err != nil {
+		return layout.Head{}, layout.NamedIdentity{}, err
+	}
+	if string(e.Extended[layoutVolume]) != got.ID.String() {
+		return layout.Head{}, layout.NamedIdentity{}, layout.ErrIdentity
+	}
+	return h, got, nil
+}
+
 func (s *LayoutStore) UpdateHead(ctx context.Context, expectedGen uint64, next layout.Head, cause layout.HeadWriteCause) error {
-	started := time.Now()
-	if !cause.Known() {
-		return fmt.Errorf("chunkstore: HEAD update with cause %q, not a census row", cause)
+	if s.liveGuard && next.State == layout.StateLive && next.Holder != "" && next.CarriesBirth() {
+		return fmt.Errorf("%w: volume record is live, held by %q at epoch %d: only its holder writes it (Block 1.2); detach it first", layout.ErrHolderActive, next.Holder, next.Epoch)
 	}
-	if next.VolumeID != s.id {
-		return layout.ErrIdentity
+	b := s.binding()
+	if b == nil {
+		return s.updateHead(ctx, expectedGen, next, cause)
 	}
-	if expectedGen == ^uint64(0) {
-		return errors.New("chunkstore: HEAD generation exhausted")
+	return s.updateBound(ctx, b, expectedGen, next, cause)
+}
+
+// updateBound is a record write through binding b (rules 1 and 2). A
+// settlement's resend passes its own binding here, never a lookup: a binding
+// forgotten meanwhile still refuses the send (Before, once released).
+func (s *LayoutStore) updateBound(ctx context.Context, b *layout.Binding, expectedGen uint64, next layout.Head, cause layout.HeadWriteCause) error {
+	if ctx.Value(settlingKey{}) == nil { // not already inside this binding's settlement
+		unlock := b.LockSettle()
+		defer unlock()
 	}
-	raw, err := next.Encode()
+	resend, err := b.Before(expectedGen, next)
 	if err != nil {
 		return err
 	}
-	e := layoutEntry(layout.HeadName, raw)
+	// A write that fails before any request is issued (its cause, identity,
+	// generation or encoding) is no unknown result: nothing is in flight, so
+	// nothing is recorded as pending and the caller gets the error.
+	e, err := s.headEntry(expectedGen, next, cause)
+	if err != nil {
+		return err
+	}
+	err = s.sendHead(ctx, expectedGen, next, cause, e, time.Now())
+	if err == nil {
+		b.Accepted(expectedGen, next)
+		return nil
+	}
+	// A refusal is an answer (the store's precondition); anything else is no
+	// answer, which concludes nothing (rule 2).
+	readNow, out := b.Failed(expectedGen, next, cause, err, errors.Is(err, layout.ErrPrecondition), resend)
+	if b.Pending() {
+		s.settleSoon(b) // rule 2: the unknown result reads the record first
+	}
+	if !readNow {
+		if out != nil && out != err {
+			return fmt.Errorf("%w (the refused write: %s, store: %v)", out, cause, err)
+		}
+		return out
+	}
+	h, _, found, rerr := s.ReadHeadObserved(ctx) // rule 2: one read, after a refused resend
+	return b.Resolve(expectedGen, next, err, h, found, rerr)
+}
+
+// resendPending sends again, as it is, the record write whose reply was lost
+// (rule 2), with that write's own cause.
+func (s *LayoutStore) resendPending(ctx context.Context, b *layout.Binding, gen uint64, next layout.Head, cause layout.HeadWriteCause) error {
+	return s.updateBound(ctx, b, gen, next, cause)
+}
+
+func (s *LayoutStore) updateHead(ctx context.Context, expectedGen uint64, next layout.Head, cause layout.HeadWriteCause) error {
+	started := time.Now()
+	e, err := s.headEntry(expectedGen, next, cause)
+	if err != nil {
+		return err // nothing was sent
+	}
+	err = s.sendHead(ctx, expectedGen, next, cause, e, started)
+	if err != nil && !errors.Is(err, layout.ErrPrecondition) {
+		// Sent, and neither applied nor refused as far as this process
+		// knows: the answer is unknown (the write may have landed).
+		return fmt.Errorf("%w: %w", layout.ErrWriteUnknown, err)
+	}
+	return err
+}
+
+// headEntry checks a HEAD write and builds its entry: everything that can
+// fail before a request is issued.
+func (s *LayoutStore) headEntry(expectedGen uint64, next layout.Head, cause layout.HeadWriteCause) (*filerpb.Entry, error) {
+	if !cause.Known() {
+		return nil, fmt.Errorf("chunkstore: HEAD update with cause %q, not a census row", cause)
+	}
+	if next.VolumeID != s.id {
+		return nil, layout.ErrIdentity
+	}
+	if s.rec != nil { // every conditional write is checked against the opened identity
+		if g, ok := next.Birth(); !ok || g != s.rec.opened.Geometry {
+			return nil, fmt.Errorf("%w: a write of %s does not carry the birth it was opened with", layout.ErrIdentity, s.rec.name)
+		}
+	}
+	if expectedGen == ^uint64(0) {
+		return nil, errors.New("chunkstore: HEAD generation exhausted")
+	}
+	raw, err := next.Encode()
+	if err != nil {
+		return nil, err
+	}
+	_, name := s.headAt()
+	e := layoutEntry(name, raw)
 	e.Extended = map[string][]byte{layoutKind: []byte("head"), layoutGen: []byte(strconv.FormatUint(expectedGen+1, 10)), layoutVolume: []byte(s.id.String())}
+	return e, nil
+}
+
+// sendHead issues the conditional HEAD write e (headEntry's) and records it.
+func (s *LayoutStore) sendHead(ctx context.Context, expectedGen uint64, next layout.Head, cause layout.HeadWriteCause, e *filerpb.Entry, started time.Time) error {
+	var err error
+	dir, _ := s.headAt()
 	if expectedGen == 0 {
-		err = s.f.CreateEntry(ctx, s.root, e, true)
+		if s.rec != nil {
+			return errors.New("chunkstore: a named record is created by the named create only")
+		}
+		err = s.f.CreateEntry(ctx, dir, e, true)
 	} else {
-		err = s.f.UpdateEntry(ctx, s.root, e, map[string][]byte{layoutGen: []byte(strconv.FormatUint(expectedGen, 10)), layoutVolume: []byte(s.id.String())})
+		err = s.f.UpdateEntry(ctx, dir, e, map[string][]byte{layoutGen: []byte(strconv.FormatUint(expectedGen, 10)), layoutVolume: []byte(s.id.String())})
 	}
 	if err == nil {
 		s.headWrites.record(cause)
@@ -274,7 +463,7 @@ func (s *LayoutStore) Create(ctx context.Context, rel string, raw []byte, sessio
 		if _, err := layout.DecodeListPage(raw, layout.ListRef{Hash: name, Pages: count.Pages}, s.id); err != nil {
 			return err
 		}
-	} else if !strings.HasSuffix(name, layout.Sum(raw).String()) {
+	} else if base, _, err := layout.CutSessionGen(name); err != nil || !strings.HasSuffix(base, layout.Sum(raw).String()) {
 		return layout.ErrCorrupt
 	}
 	fid, err := s.b.Put(ctx, raw)

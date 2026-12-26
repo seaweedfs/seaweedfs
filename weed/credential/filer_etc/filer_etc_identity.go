@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -169,16 +170,29 @@ func (store *FilerEtcStore) loadFromMultiFile(ctx context.Context, s3cfg *iam_pb
 }
 
 func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyContent []byte, loaded map[string]bool) error {
-	current, found, err := store.readInsideFiler(ctx, filer.IamConfigDirectory, IamLegacyIdentityFile)
-	if err != nil {
+	var legacyEntry *filer_pb.Entry
+	if err := store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
+			Directory: filer.IamConfigDirectory,
+			Name:      IamLegacyIdentityFile,
+		})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		if err == nil {
+			legacyEntry = resp.Entry
+		}
+		return err
+	}); err != nil {
 		return err
 	}
-	if !found || !bytes.Equal(current, legacyContent) {
+	if legacyEntry == nil || !bytes.Equal(legacyEntry.Content, legacyContent) ||
+		len(legacyEntry.Content) == 0 && len(legacyEntry.GetChunks()) > 0 {
 		glog.V(0).Infof("%s changed during the IAM load, migrating it at the next load", IamLegacyIdentityFile)
 		return nil
 	}
 	legacy := &iam_pb.S3ApiConfiguration{}
-	if err := filer.ParseS3ConfigurationFromBytes(current, legacy); err != nil {
+	if err := filer.ParseS3ConfigurationFromBytes(legacyEntry.Content, legacy); err != nil {
 		return err
 	}
 
@@ -192,27 +206,61 @@ func (store *FilerEtcStore) migrateToMultiFile(ctx context.Context, legacyConten
 		}
 		return store.createIfAbsent(ctx, subDir, name, v)
 	}
+	// An entry that fails keeps the legacy file in place, but not the entries after it.
+	remaining := proto.Clone(legacy).(*iam_pb.S3ApiConfiguration)
+	remaining.Identities, remaining.ServiceAccounts, remaining.Groups = nil, nil, nil
+	var errs []error
+	failed := func(err error) bool {
+		errs = append(errs, err)
+		return err != nil
+	}
 	for _, identity := range legacy.Identities {
-		if err := createIfAbsent(IamIdentitiesDirectory, identity.Name, identity); err != nil {
-			return err
+		if failed(createIfAbsent(IamIdentitiesDirectory, identity.Name, identity)) {
+			remaining.Identities = append(remaining.Identities, identity)
 		}
 	}
 	for _, sa := range legacy.ServiceAccounts {
-		if err := validateServiceAccountId(sa.Id); err != nil {
-			return err
+		err := validateServiceAccountId(sa.Id)
+		if err == nil {
+			err = createIfAbsent(IamServiceAccountsDirectory, sa.Id, sa)
 		}
-		if err := createIfAbsent(IamServiceAccountsDirectory, sa.Id, sa); err != nil {
-			return err
+		if failed(err) {
+			remaining.ServiceAccounts = append(remaining.ServiceAccounts, sa)
 		}
 	}
 	for _, g := range legacy.Groups {
 		g.Name = strings.TrimSpace(g.Name)
-		if g.Name == "" {
-			return fmt.Errorf("group name is required")
+		err := fmt.Errorf("group name is required")
+		if g.Name != "" {
+			err = createIfAbsent(IamGroupsDirectory, g.Name, g)
 		}
-		if err := createIfAbsent(IamGroupsDirectory, g.Name, g); err != nil {
+		if failed(err) {
+			remaining.Groups = append(remaining.Groups, g)
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		if len(remaining.Identities)+len(remaining.ServiceAccounts)+len(remaining.Groups) ==
+			len(legacy.Identities)+len(legacy.ServiceAccounts)+len(legacy.Groups) {
 			return err
 		}
+		// The written entries now have their own files: left here too, the next load would
+		// read back one that was deleted since. Another loader may have finished the
+		// migration meanwhile, so the rewrite applies only to the file this one read.
+		var buf bytes.Buffer
+		if writeErr := filer.ProtoToText(&buf, remaining); writeErr != nil {
+			return errors.Join(err, writeErr)
+		}
+		entry := proto.Clone(legacyEntry).(*filer_pb.Entry)
+		filer.SetInlineContent(entry, buf.Bytes(), util.Md5(buf.Bytes()))
+		return errors.Join(err, store.withFilerClient(func(client filer_pb.SeaweedFilerClient) error {
+			return filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
+				Directory: filer.IamConfigDirectory,
+				Entry:     entry,
+				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+					Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: legacyEntry,
+				}}},
+			})
+		}))
 	}
 
 	// 4. Rename legacy file

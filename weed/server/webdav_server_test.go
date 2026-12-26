@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -1361,6 +1362,44 @@ func TestCopyMoveGuardHandler_PutStatus(t *testing.T) {
 	assert.Empty(t, w.Body.String(), "a 204 carries no body")
 }
 
+// A partial PUT must not be stored as the whole file.
+func TestPutContentRange(t *testing.T) {
+	for _, c := range []struct {
+		contentRange string
+		chunked      bool
+		status       int
+	}{
+		{contentRange: "bytes 0-2/3", status: http.StatusNoContent},
+		{contentRange: "bytes 0-2/3", chunked: true, status: http.StatusNoContent},
+		{contentRange: "bytes 0-9/10", chunked: true, status: http.StatusMethodNotAllowed},
+		{contentRange: "bytes 0-1/2", chunked: true, status: http.StatusMethodNotAllowed},
+		{contentRange: "bytes 10-12/13", status: http.StatusBadRequest},
+		{contentRange: "bytes 10-12/13", chunked: true, status: http.StatusBadRequest},
+		{contentRange: "bytes 0-2/13", status: http.StatusBadRequest},
+		{contentRange: "bytes 0-2/13", chunked: true, status: http.StatusBadRequest},
+		{contentRange: "bytes 2-4/3", status: http.StatusBadRequest},
+		{contentRange: "bytes 0-2/*", status: http.StatusBadRequest},
+		{contentRange: "bytes 0-2/*", chunked: true, status: http.StatusBadRequest},
+		{contentRange: "bytes */3", status: http.StatusBadRequest},
+	} {
+		filer := newUploadFiler(t)
+		filer.existing = map[string]*filer_pb.Entry{"/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}}
+		filer.files = map[string]bool{"/f": true}
+		fs := newTestDavFS(t, filer)
+		fs.option.MaxMB = 1
+		req := httptest.NewRequest("PUT", "/f", strings.NewReader("abc"))
+		if c.chunked {
+			req.ContentLength = -1
+		}
+		req.Header.Set("Content-Range", c.contentRange)
+		rec := httptest.NewRecorder()
+		davHandler(fs).ServeHTTP(rec, req)
+		if stored := filer.req != nil; rec.Code != c.status || stored != (c.status == http.StatusNoContent) {
+			t.Errorf("Content-Range %q (chunked %v) = %d (stored %v), want %d", c.contentRange, c.chunked, rec.Code, stored, c.status)
+		}
+	}
+}
+
 // The 204 comes from the filer's create: replacing an existing entry (at
 // Close for a file the open found) flags the request context, a fresh create
 // does not.
@@ -2242,6 +2281,11 @@ func (f *racingPutFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntr
 	if f.stored.GetIsDirectory() && !req.Entry.IsDirectory {
 		return &filer_pb.CreateEntryResponse{Error: "existing entry is a directory", ErrorCode: filer_pb.FilerError_EXISTING_IS_DIRECTORY}, nil
 	}
+	for _, c := range req.GetCondition().GetClauses() {
+		if c.GetKind() == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !proto.Equal(c.GetExpectedEntry(), f.stored) {
+			return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
+	}
 	var old *filer_pb.Entry
 	if f.stored != nil {
 		old = proto.Clone(f.stored).(*filer_pb.Entry)
@@ -2544,6 +2588,316 @@ func TestPutCreatedFileIsWrittenIntoItsOwnEntry(t *testing.T) {
 				assert.NotZero(t, movedInode)
 				assert.NotEqual(t, movedInode, filer.stored.GetAttributes().GetInode(), "the moved placeholder keeps its inode to itself")
 			}
+		})
+	}
+}
+
+// PUT and DELETE are not performed when If-Match or If-None-Match fails.
+func TestPutAndDeletePreconditions(t *testing.T) {
+	for _, c := range []struct {
+		method, path, header, value string
+		status                      int
+	}{
+		{"PUT", "/f", "If-None-Match", "*", http.StatusPreconditionFailed},
+		{"PUT", "/f", "If-None-Match", `"etag"`, http.StatusPreconditionFailed},
+		{"PUT", "/f", "If-None-Match", `"other"`, http.StatusNoContent},
+		{"PUT", "/f", "If-Match", `"etag"`, http.StatusNoContent},
+		{"PUT", "/f", "If-Match", "*", http.StatusNoContent},
+		{"PUT", "/f", "If-Match", `"other"`, http.StatusPreconditionFailed},
+		{"PUT", "/new", "If-Match", "*", http.StatusPreconditionFailed},
+		{"PUT", "/new", "If-None-Match", "*", http.StatusCreated},
+		// two "If-None-Match: *" lines
+		{"PUT", "/f", "If-None-Match", "*,*", http.StatusPreconditionFailed},
+		{"PUT", "/new", "If-None-Match", "*,*", http.StatusCreated},
+		{"DELETE", "/f", "If-Match", `"other"`, http.StatusPreconditionFailed},
+		{"DELETE", "/f", "If-Match", `"etag"`, http.StatusNoContent},
+		{"DELETE", "/f", "If-None-Match", `"etag"`, http.StatusPreconditionFailed},
+		{"DELETE", "/f", "If-None-Match", `"other"`, http.StatusNoContent},
+		// a folder has no entity tag, not an empty one
+		{"DELETE", "/d", "If-Match", `""`, http.StatusPreconditionFailed},
+	} {
+		filer := newUploadFiler(t)
+		md5, _ := hex.DecodeString("aabb")
+		filer.existing = map[string]*filer_pb.Entry{
+			"/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Md5: md5}},
+			"/d": {Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(0755 | os.ModeDir)}},
+		}
+		filer.files = map[string]bool{"/f": true}
+		fs := newTestDavFS(t, filer)
+		fs.option.MaxMB = 1
+		body := "abc"
+		if c.path == "/new" {
+			// this filer answers a create without the entry it stored, so a
+			// conditional create is the create at open, with nothing to upload
+			body = ""
+		}
+		req := httptest.NewRequest(c.method, c.path, strings.NewReader(body))
+		req.Header.Set(c.header, strings.ReplaceAll(c.value, "etag", "aabb"))
+		rec := httptest.NewRecorder()
+		davHandler(fs).ServeHTTP(rec, req)
+		changed := filer.req != nil || filer.delReq != nil || filer.deleted != nil
+		if rec.Code != c.status || changed == (c.status == http.StatusPreconditionFailed) {
+			t.Errorf("%s %s %s: %s = %d (changed %v), want %d", c.method, c.path, c.header, c.value, rec.Code, changed, c.status)
+		}
+	}
+}
+
+// A folder has no entity tag: only "*" matches it.
+func TestPreconditionsOnAFolder(t *testing.T) {
+	assert.False(t, preconditionsHold(`""`, "", true, ""), `If-Match: ""`)
+	assert.True(t, preconditionsHold("", `""`, true, ""), `If-None-Match: ""`)
+	assert.True(t, preconditionsHold("*", "", true, ""), "If-Match: *")
+	assert.False(t, preconditionsHold("", "*", true, ""), "If-None-Match: *")
+}
+
+// Of two clients creating a file with "If-None-Match: *", one is refused, also
+// when the other stores its file after the precondition was checked.
+func TestPutIfNoneMatchCreatesExclusively(t *testing.T) {
+	filer := &appearingFiler{uploadFiler: newUploadFiler(t)}
+	filer.files = map[string]bool{}
+	filer.existing = map[string]*filer_pb.Entry{}
+	fs := newTestDavFS(t, filer)
+	fs.option.MaxMB = 1
+	req := httptest.NewRequest("PUT", "/f.txt", strings.NewReader("abc"))
+	req.Header.Set("If-None-Match", "*")
+	rec := httptest.NewRecorder()
+	davHandler(fs).ServeHTTP(rec, req)
+	if !filer.stored {
+		t.Error("PUT was answered before its create")
+	}
+	if rec.Code != http.StatusPreconditionFailed || filer.assigned != 0 {
+		t.Errorf("PUT = %d, %d chunks uploaded, want 412 and none", rec.Code, filer.assigned)
+	}
+}
+
+// A PUT with If-Match or If-None-Match replaces only the file it checked: one
+// another writer stored or removed while the body arrived stays, and the PUT
+// answers 412.
+func TestConditionalPutReplacesOnlyTheCheckedFile(t *testing.T) {
+	old := &filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3}, Content: []byte("old")}
+	other := &filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}, Content: []byte("other")}
+	for _, tc := range []struct {
+		name, header, value string
+		meanwhile           func(f *racingPutFiler)
+		wantCode            int
+		wantContent         string
+	}{
+		{name: "nothing in between", header: "If-Match", value: "etag", wantCode: http.StatusNoContent},
+		{name: "another writer stores the path", header: "If-Match", value: "etag", meanwhile: func(f *racingPutFiler) { f.store(other) },
+			wantCode: http.StatusPreconditionFailed, wantContent: "other"},
+		{name: "another writer stores the path, If-None-Match", header: "If-None-Match", value: `"x"`, meanwhile: func(f *racingPutFiler) { f.store(other) },
+			wantCode: http.StatusPreconditionFailed, wantContent: "other"},
+		{name: "another writer removes the path", header: "If-Match", value: "*", meanwhile: func(f *racingPutFiler) { f.stored = nil },
+			wantCode: http.StatusPreconditionFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, filer, volume := newRacingPutFS(t, 0)
+			filer.store(old)
+			body := &cutBody{data: "AB", err: io.EOF}
+			if tc.meanwhile != nil {
+				body.atStart = func() {
+					filer.mu.Lock()
+					defer filer.mu.Unlock()
+					tc.meanwhile(filer)
+				}
+			}
+			req := httptest.NewRequest("PUT", "/f.txt", body)
+			req.Header.Set(tc.header, strings.ReplaceAll(tc.value, "etag", `"`+contentETag(old)+`"`))
+			rec := httptest.NewRecorder()
+			davHandler(fs).ServeHTTP(rec, req)
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			if tc.wantCode == http.StatusNoContent {
+				assert.Equal(t, uint64(2), filer.stored.GetAttributes().GetFileSize(), "size of the stored file")
+				assert.Empty(t, volume.fileIds(), "chunks deleted")
+				return
+			}
+			assert.Equal(t, tc.wantContent, string(filer.stored.GetContent()), "the file stored meanwhile")
+			assert.ElementsMatch(t, []string{uploadFid(1)}, volume.fileIds(), "chunks deleted")
+		})
+	}
+}
+
+// A conditional PUT that creates the file stores its upload only over the
+// placeholder it created: a file another writer stored there or a removal
+// while the body arrived stays, and the PUT answers 412. An unconditional PUT
+// still stores over it.
+func TestConditionalPutCreatesOnlyOverItsPlaceholder(t *testing.T) {
+	other := &filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}, Content: []byte("other")}
+	storeOther := func(f *racingPutFiler) { f.store(other) }
+	for _, tc := range []struct {
+		name, header, value string
+		body                string
+		meanwhile           func(f *racingPutFiler)
+		wantCode            int
+		wantContent         string
+	}{
+		{name: "nothing in between", header: "If-None-Match", value: "*", body: "AB", wantCode: http.StatusCreated},
+		{name: "another writer stores the path", header: "If-None-Match", value: "*", body: "AB", meanwhile: storeOther,
+			wantCode: http.StatusPreconditionFailed, wantContent: "other"},
+		{name: "another writer stores the path, If-None-Match a tag", header: "If-None-Match", value: `"x"`, body: "AB", meanwhile: storeOther,
+			wantCode: http.StatusPreconditionFailed, wantContent: "other"},
+		{name: "another writer removes the path", header: "If-None-Match", value: "*", body: "AB", meanwhile: func(f *racingPutFiler) { f.stored = nil },
+			wantCode: http.StatusPreconditionFailed},
+		// an empty body stores nothing at Close: the create at open was the PUT
+		{name: "empty body, another writer stores the path", header: "If-None-Match", value: "*", meanwhile: storeOther,
+			wantCode: http.StatusCreated, wantContent: "other"},
+		{name: "unconditional, another writer stores the path", body: "AB", meanwhile: storeOther, wantCode: http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, filer, volume := newRacingPutFS(t, 0)
+			body := &cutBody{data: tc.body, err: io.EOF}
+			if tc.meanwhile != nil {
+				body.atStart = func() {
+					filer.mu.Lock()
+					defer filer.mu.Unlock()
+					tc.meanwhile(filer)
+				}
+			}
+			req := httptest.NewRequest("PUT", "/f.txt", body)
+			if tc.header != "" {
+				req.Header.Set(tc.header, tc.value)
+			}
+			rec := httptest.NewRecorder()
+			davHandler(fs).ServeHTTP(rec, req)
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			if tc.wantCode != http.StatusPreconditionFailed && tc.body != "" {
+				assert.Equal(t, uint64(2), filer.stored.GetAttributes().GetFileSize(), "size of the stored file")
+				assert.Empty(t, volume.fileIds(), "chunks deleted")
+				return
+			}
+			if tc.wantContent == "" {
+				assert.Nil(t, filer.stored, "the path removed meanwhile")
+			} else {
+				assert.Equal(t, tc.wantContent, string(filer.stored.GetContent()), "the file stored meanwhile")
+			}
+			if tc.body != "" {
+				assert.ElementsMatch(t, []string{uploadFid(1)}, volume.fileIds(), "chunks deleted")
+			}
+		})
+	}
+}
+
+// A conditional PUT whose create came back without the entry it stored, as a
+// create under the filer's system log folder or on an older filer does, cannot
+// tell its placeholder from a file stored over it since: it stores nothing
+// and answers 412.
+func TestConditionalPutWithoutItsPlaceholderStoresNothing(t *testing.T) {
+	other := &filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}, Content: []byte("other")}
+	for _, tc := range []struct {
+		name               string
+		noEvent, unstamped bool
+		storeOther         bool
+	}{
+		{name: "create answers without its entry", noEvent: true},
+		{name: "create answers without its entry, another writer stores the path", noEvent: true, storeOther: true},
+		{name: "create answers without a commit stamp, another writer stores the path", unstamped: true, storeOther: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, filer, volume := newRacingPutFS(t, 0)
+			filer.noEvent, filer.unstamped = tc.noEvent, tc.unstamped
+			body := &cutBody{data: "AB", err: io.EOF}
+			if tc.storeOther {
+				body.atStart = func() {
+					filer.mu.Lock()
+					defer filer.mu.Unlock()
+					filer.store(other)
+				}
+			}
+			req := httptest.NewRequest("PUT", "/f.txt", body)
+			req.Header.Set("If-None-Match", "*")
+			rec := httptest.NewRecorder()
+			davHandler(fs).ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusPreconditionFailed, rec.Code)
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			assert.Zero(t, filer.updates, "updates")
+			if tc.storeOther {
+				assert.Equal(t, "other", string(filer.stored.GetContent()), "the file stored meanwhile")
+			}
+			assert.ElementsMatch(t, []string{uploadFid(1)}, volume.fileIds(), "chunks deleted")
+		})
+	}
+}
+
+// vanishingFiler loses an entry once it has been looked up
+type vanishingFiler struct{ *uploadFiler }
+
+func (f vanishingFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	resp, err := f.uploadFiler.LookupDirectoryEntry(ctx, req)
+	delete(f.existing, string(util.NewFullPath(req.Directory, req.Name)))
+	return resp, err
+}
+
+// A DELETE whose file is removed after its precondition was checked, before
+// the delete looks it up, answers 412 for If-Match and 404 otherwise.
+func TestConditionalDeleteOfAFileRemovedAfterTheCheck(t *testing.T) {
+	for _, c := range []struct {
+		header, value string
+		status        int
+	}{
+		{"If-Match", "*", http.StatusPreconditionFailed},
+		{"If-Match", `"aabb"`, http.StatusPreconditionFailed},
+		{"If-None-Match", `"other"`, http.StatusNotFound},
+	} {
+		filer := newUploadFiler(t)
+		md5, _ := hex.DecodeString("aabb")
+		filer.existing = map[string]*filer_pb.Entry{"/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Md5: md5}}}
+		req := httptest.NewRequest("DELETE", "/f", nil)
+		req.Header.Set(c.header, c.value)
+		rec := httptest.NewRecorder()
+		davHandler(newTestDavFS(t, vanishingFiler{filer})).ServeHTTP(rec, req)
+		assert.Equal(t, c.status, rec.Code, "%s: %s", c.header, c.value)
+		assert.Nil(t, filer.delReq, "unconditional delete")
+		assert.Nil(t, filer.deleted, "conditional delete")
+	}
+}
+
+// A DELETE with If-Match or If-None-Match deletes only the file it checked:
+// one another writer stored or removed meanwhile is not deleted, and the
+// DELETE answers 412.
+func TestConditionalDeleteRemovesOnlyTheCheckedFile(t *testing.T) {
+	for _, c := range []struct {
+		name, header, value string
+		meanwhile           func(f *uploadFiler)
+		status              int
+	}{
+		{"nothing in between", "If-Match", `"aabb"`, nil, http.StatusNoContent},
+		{"another writer stores the path", "If-Match", `"aabb"`, func(f *uploadFiler) {
+			f.existing["/f"] = &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Md5: []byte{0xcc}}}
+		}, http.StatusPreconditionFailed},
+		{"another writer stores the path, If-None-Match", "If-None-Match", `"other"`, func(f *uploadFiler) {
+			f.existing["/f"] = &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Md5: []byte{0xcc}}}
+		}, http.StatusPreconditionFailed},
+		{"another writer removes the path", "If-Match", "*", func(f *uploadFiler) { delete(f.existing, "/f") }, http.StatusPreconditionFailed},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			filer := newUploadFiler(t)
+			md5, _ := hex.DecodeString("aabb")
+			filer.existing = map[string]*filer_pb.Entry{"/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, Md5: md5}}}
+			if c.meanwhile != nil {
+				filer.beforeUpdate = func() { c.meanwhile(filer) }
+			}
+			req := httptest.NewRequest("DELETE", "/f", nil)
+			req.Header.Set(c.header, c.value)
+			rec := httptest.NewRecorder()
+			davHandler(newTestDavFS(t, filer)).ServeHTTP(rec, req)
+
+			assert.Equal(t, c.status, rec.Code)
+			assert.Nil(t, filer.delReq, "unconditional delete")
+			if c.status == http.StatusNoContent {
+				if assert.NotNil(t, filer.deleted, "conditional delete") {
+					assert.True(t, filer.deleted.IsDeleteData, "the file's data is deleted")
+				}
+				return
+			}
+			assert.Nil(t, filer.deleted, "conditional delete")
 		})
 	}
 }

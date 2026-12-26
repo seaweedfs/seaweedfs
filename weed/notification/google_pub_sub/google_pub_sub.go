@@ -18,7 +18,8 @@ func init() {
 }
 
 type GooglePubSub struct {
-	topic *pubsub.Topic
+	topic  *pubsub.Topic
+	filter *notification.EventFilter
 }
 
 func (k *GooglePubSub) GetName() string {
@@ -28,6 +29,7 @@ func (k *GooglePubSub) GetName() string {
 func (k *GooglePubSub) Initialize(configuration util.Configuration, prefix string) (err error) {
 	glog.V(0).Infof("notification.google_pub_sub.project_id: %v", configuration.GetString(prefix+"project_id"))
 	glog.V(0).Infof("notification.google_pub_sub.topic: %v", configuration.GetString(prefix+"topic"))
+	k.filter = notification.LoadEventFilter(configuration, prefix)
 	return k.initialize(
 		configuration.GetString(prefix+"google_application_credentials"),
 		configuration.GetString(prefix+"project_id"),
@@ -68,6 +70,10 @@ func (k *GooglePubSub) initialize(google_application_credentials, projectId, top
 }
 
 func (k *GooglePubSub) SendMessage(key string, message proto.Message) (err error) {
+
+	if !k.filter.ShouldPublish(key, message) {
+		return nil
+	}
 
 	bytes, err := proto.Marshal(message)
 	if err != nil {

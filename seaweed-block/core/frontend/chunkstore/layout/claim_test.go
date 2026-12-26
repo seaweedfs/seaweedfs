@@ -26,11 +26,23 @@ func (l *fakeLease) OldLeaseEnded(_ context.Context, epoch uint64) error {
 	return nil
 }
 
+// detachedOf is h after its holder's final cut wrote Detached (idle): the
+// one HEAD a new holder may claim (Block 1.2: no takeover of a live HEAD).
+func detachedOf(h Head) Head {
+	h.State, h.Activity = StateDetached, Activity{Kind: ActIdle}
+	if h.Current == nil { // a detach names its final image
+		rn := RootName{Hash: Sum([]byte("final-image"))}
+		h.Current = &rn
+	}
+	return h
+}
+
 func TestClaim_Closure(t *testing.T) {
 	for name, h := range map[string]Head{
 		"idle":     idleHead(),
 		"snap(s)":  snapHead("s1"),
 		"clean(c)": {Gen: 7, Epoch: 3, Holder: "srv-a", ClaimID: "k-a", VolumeID: idFor("v1"), Activity: Activity{Kind: ActClean, Session: "c1"}},
+		"detached": detachedOf(idleHead()),
 	} {
 		next, changed, err := h.Claim(newer)
 		if err != nil || !changed || next.Epoch != 4 || next.Holder != "srv-b" || next.Activity != (Activity{Kind: ActIdle}) {

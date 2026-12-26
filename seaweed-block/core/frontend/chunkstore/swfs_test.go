@@ -314,3 +314,86 @@ func TestSWFS_AssignOnAFullStoreIsRemoteFull(t *testing.T) {
 		})
 	}
 }
+
+// The assign path handed to the client after the dial (SetAssignPath) is
+// the path its object writes assign under: the filer's rules for that path
+// (collection, replication, sync) govern them.
+func TestSWFS_SetAssignPathIsTheAssignsPath(t *testing.T) {
+	f := &fakeFilerGRPC{assignResp: &filerpb.AssignVolumeResponse{Error: "no free volumes"}}
+	c := startFakeFiler(t, f)
+	setter, ok := any(c).(interface{ SetAssignPath(string) })
+	if !ok {
+		t.Fatal("the store client takes no assign path after the dial")
+	}
+	setter.SetAssignPath("/chunks/of/the/volume")
+	_, _ = c.Put(context.Background(), []byte("x"))
+	f.mu.Lock()
+	got := f.lastAssign
+	f.mu.Unlock()
+	if got == nil || got.GetPath() != "/chunks/of/the/volume" {
+		t.Fatalf("the assign carried path %q; want the one handed to the client", got.GetPath())
+	}
+}
+
+// storeSyncFixture is a store client over a fake filer whose assign answer
+// the test flips, and a volume server that counts the uploads it receives.
+func storeSyncFixture(t *testing.T) (*SWFS, *fakeFilerGRPC, func() int) {
+	t.Helper()
+	var mu sync.Mutex
+	posts := 0
+	vol := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			mu.Lock()
+			posts++
+			mu.Unlock()
+			_, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"size":1}`))
+		}
+	}))
+	t.Cleanup(vol.Close)
+	host := strings.TrimPrefix(vol.URL, "http://")
+	f := &fakeFilerGRPC{assignResp: &filerpb.AssignVolumeResponse{FileId: "7,01abcdef", Fsync: true, Location: &filerpb.Location{Url: host}}}
+	return startFakeFiler(t, f), f, func() int { mu.Lock(); defer mu.Unlock(); return posts }
+}
+
+func setFsync(f *fakeFilerGRPC, on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.assignResp = &filerpb.AssignVolumeResponse{FileId: f.assignResp.FileId, Fsync: on, Location: f.assignResp.Location}
+}
+
+// A client that REQUIRES the store's sync (a named
+// volume's) refuses an upload whose assign answer does not fsync, read AT
+// THAT WRITE (the rule changed after the client was made), before any byte
+// is posted.
+func TestSWFS_RequiredSyncRefusesAnUnsyncedUploadBeforeThePost(t *testing.T) {
+	c, f, posts := storeSyncFixture(t)
+	setter, ok := any(c).(interface{ SetRequireStoreSync(bool) })
+	if !ok {
+		t.Fatal("the store client cannot be told to require the store's sync")
+	}
+	setter.SetRequireStoreSync(true)
+	c.SetAssignPath("/swblock/chunks")
+	if _, err := c.Put(context.Background(), []byte("synced")); err != nil || posts() != 1 {
+		t.Fatalf("an upload under a syncing rule: %v, %d post(s); want it posted", err, posts())
+	}
+	setFsync(f, false) // the rule changed after the client was made
+	_, err := c.Put(context.Background(), []byte("not synced"))
+	if err == nil || !strings.Contains(err.Error(), "store_not_synced") || !strings.Contains(err.Error(), "/swblock/chunks") || !strings.Contains(err.Error(), "fs.configure") {
+		t.Fatalf("an upload under a rule that does not fsync: %v; want a store_not_synced refusal naming the path and the cure", err)
+	}
+	if posts() != 1 {
+		t.Fatalf("the refused upload was posted (%d posts); want it refused BEFORE the post", posts())
+	}
+}
+
+// A client that does not require it (a legacy volume's)
+// uploads under a rule that does not fsync, as today.
+func TestSWFS_UnrequiredSyncUploadsAsToday(t *testing.T) {
+	c, f, posts := storeSyncFixture(t)
+	setFsync(f, false)
+	if _, err := c.Put(context.Background(), []byte("legacy")); err != nil || posts() != 1 {
+		t.Fatalf("a legacy upload under a rule that does not fsync: %v, %d post(s); want it posted as today", err, posts())
+	}
+}
