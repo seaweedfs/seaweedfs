@@ -325,6 +325,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 				return fmt.Errorf("cannot write Volume Index %s: %v", v.FileName(".idx"), err)
 			}
 		}
+		wasReadOnly := v.noWriteOrDelete || v.noWriteCanDelete
 		// Do not need to check the data integrity for remote volumes,
 		// since the remote storage tier may have larger capacity, the volume
 		// data read will trigger the ReadAt() function to read from the remote
@@ -332,19 +333,11 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 		// capactiy overloading.
 		if !v.HasRemoteFile() {
 			glog.V(2).Infof("checking volume data integrity for volume %d", v.Id)
-			v.lastAppendAtNs, err = CheckVolumeDataIntegrity(v, indexFile)
-			v.noWriteLock.Lock()
-			v.readOnlyByCheck = tornEnds(err) && !v.noWriteOrDelete && !v.noWriteCanDelete
-			if err != nil {
+			if v.lastAppendAtNs, err = CheckVolumeDataIntegrity(v, indexFile); err != nil {
 				v.noWriteOrDelete = true
-			}
-			v.noWriteLock.Unlock()
-			if err != nil {
 				glog.V(0).Infof("volumeDataIntegrityChecking failed %v", err)
-				if _, _, last, lastErr := v.wholeParts(indexFile); lastErr == nil {
-					v.lastAppendAtNs = last
-				}
 			}
+			v.markReadOnlyByCheck(indexFile, err, wasReadOnly)
 			if !v.keepLastModifiedTsOnLoad {
 				v.recoverLastModifiedTs(indexFile)
 			}
