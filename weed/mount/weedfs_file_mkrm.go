@@ -174,6 +174,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 // of another mount's rename, about the file that had the name before, finds
 // nothing open and takes the inode along to that file's new name, where this
 // file would be published over it. Such an inode is given back for another one.
+// If the rename was of this very file, it is opened at its new name.
 func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint64, entry *filer_pb.Entry, deferred, appendMode bool, out *fuse.EntryOut) (fh *FileHandle, openFh FileHandleId, existed bool) {
 	for {
 		wfs.releaseDeletedName(path)
@@ -199,12 +200,28 @@ func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint
 		}
 		// A prior incarnation's deferred flush can still be draining on this
 		// inode; wait for it to release the handle before attaching ours.
-		interrupted := again && existed && !wfs.waitForPendingAsyncFlush(ctx, inode)
+		interrupted := ctx.Err() != nil || again && existed && !wfs.waitForPendingAsyncFlush(ctx, inode)
+		if !deferred && !interrupted {
+			path = wfs.createdFileNow(ctx, path, inode, entry)
+		}
 		wfs.Forget(inode, 1)
 		if interrupted {
 			return nil, 0, false
 		}
 	}
+}
+
+// createdFileNow returns where the file is that the filer has stored at path for
+// Create, by now: another mount can rename it before Create has opened it, and
+// the event of that takes the inode along.
+func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode uint64, created *filer_pb.Entry) util.FullPath {
+	now, status := wfs.inodeToPath.GetPath(inode)
+	if number := created.Attributes.Inode; status == fuse.OK && now != path && number != 0 {
+		if entry, _, err := wfs.lookupEntryOnFiler(ctx, now); err == nil && entry.GetAttributes().GetInode() == number {
+			return now
+		}
+	}
+	return path
 }
 
 // installOverHandle has the file created at path take over fh, the handle its
@@ -315,6 +332,13 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 			return status
 		}
 		if named, found := wfs.inodeToPath.GetInode(entryFullPath); found && named == inode {
+			break
+		}
+		if number, _, _ := fileHandle.fileIdentity(); number != 0 && number == entry.Attributes.Inode {
+			// The file itself has just been renamed, and is open at its new name.
+			if now, status := wfs.inodeToPath.GetPath(inode); status == fuse.OK {
+				entryFullPath = now
+			}
 			break
 		}
 		// The inode went with the file that had the name before: see openCreated.

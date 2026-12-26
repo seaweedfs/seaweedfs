@@ -227,6 +227,87 @@ func TestLateRenameEventWhileACreateOpensTheNextFile(t *testing.T) {
 	}
 }
 
+// renameAgain has another mount rename what the filer has at /tmp by now, and
+// applies the event of that.
+func (r *lateRename) renameAgain(name string) {
+	r.Helper()
+	r.fake.mu.Lock()
+	entry := r.fake.resolve("tmp")
+	delete(r.fake.records, "tmp")
+	moved := r.fake.store(&filer_pb.Entry{Name: name, Chunks: entry.Chunks, Attributes: entry.Attributes})
+	event := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: r.fake.stamp,
+		EventNotification: &filer_pb.EventNotification{OldEntry: entry, NewEntry: moved, NewParentPath: "/", Signatures: []int32{77}}}
+	r.fake.mu.Unlock()
+	deliverPeerDelete(r.T, r.wfs, event)
+}
+
+// The rename is of the very file that is being created, or opened by a create:
+// it is opened at its new name.
+func TestCreateFollowsItsFileRenamedMeanwhile(t *testing.T) {
+	for _, c := range []struct {
+		what   string
+		flags  uint32
+		exists bool
+		want   string
+	}{
+		{"created", syscall.O_EXCL, false, "[9]"},
+		{"opened", 0, true, "[5 9]"},
+		{"opened and truncated", syscall.O_TRUNC, true, "[9]"},
+	} {
+		for _, known := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, the earlier file known %v", c.what, known), func(t *testing.T) {
+				r := newLateRename(t, known)
+				r.deliver()
+				if c.exists {
+					r.fake.mu.Lock()
+					r.fake.store(&filer_pb.Entry{Name: "tmp", Chunks: []*filer_pb.FileChunk{linkHandleChunk(5, 0)},
+						Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 2, Mtime: 2, Ctime: 2}})
+					r.fake.mu.Unlock()
+				}
+				r.whenNamed(func() { r.renameAgain("tmp.2") })
+				fh := r.create(c.flags)
+				if got := fh.FullPath(); got != "/tmp.2" {
+					t.Errorf("the handle is at %q, want /tmp.2", got)
+				}
+				if inode, found := r.wfs.inodeToPath.GetInode("/tmp"); found {
+					t.Errorf("/tmp leads to inode %d, want none", inode)
+				}
+				if code := appendAndFlush(t, r.wfs, fh, 9); code != fuse.OK {
+					t.Fatalf("flush: %v", code)
+				}
+				if keys := chunkFileKeys(r.fake.stored("tmp.2")); fmt.Sprint(keys) != c.want {
+					t.Errorf("/tmp.2 at the filer has chunks %v, want %s", keys, c.want)
+				}
+				if entry := r.fake.stored("tmp"); entry != nil {
+					t.Errorf("the filer has a file at /tmp again: %v", entry)
+				}
+			})
+		}
+	}
+}
+
+// A create that lost the name to the event is over when its caller gave up.
+func TestInterruptedCreateDoesNotTryAgain(t *testing.T) {
+	for what, flags := range map[string]uint32{"deferred": syscall.O_TRUNC, "exclusive": syscall.O_EXCL} {
+		t.Run(what, func(t *testing.T) {
+			r := newLateRename(t, false)
+			cancel := make(chan struct{})
+			r.whenNamed(func() {
+				r.deliver()
+				close(cancel)
+				time.Sleep(20 * time.Millisecond) // for the context to follow
+			})
+			in := &fuse.CreateIn{InHeader: rootCaller(), Flags: syscall.O_WRONLY | syscall.O_CREAT | flags, Mode: 0o600}
+			if code := r.wfs.Create(cancel, in, "tmp", &fuse.CreateOut{}); code != fuse.EINTR {
+				t.Fatalf("create: %v, want EINTR", code)
+			}
+			if inode, found := r.wfs.inodeToPath.GetInode("/tmp"); found {
+				t.Errorf("/tmp still leads to inode %d, which nobody refers to", inode)
+			}
+		})
+	}
+}
+
 // An open by the old name has read it before the rename, and has its handle when
 // the event has looked for one: that handle goes with the file.
 func TestOpenWhileALateRenameEventIsApplied(t *testing.T) {
