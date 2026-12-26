@@ -26,7 +26,7 @@ func newDirTimesWFS(t *testing.T) (*WFS, *attributeCASFiler, uint64) {
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.FilerMountRootPath = "/"
 	wfs.dirTimes = newDirTimes(wfs.saveDirTimesHeld, time.Hour)
-	wfs.filerCapsNow.Store(&filerCapabilities{names: []string{filer_pb.CapabilityRenameRunsAgain}, readAt: time.Now()})
+	wfs.filerCapsNow.Store(&filerCapabilities{names: []string{filer_pb.OfEveryFiler(filer_pb.CapabilityRenameRunsAgain)}, readAt: time.Now()})
 	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir"), 100, true, false, 0, true)
 	wfs.inodeToPath.MarkChildrenCached(util.FullPath("/"))
 	dir := &filer_pb.Entry{
@@ -109,7 +109,7 @@ func TestDirTimesAreSavedInTheBackground(t *testing.T) {
 func TestDirTimesAreSavedAtOnceWithAnOlderFiler(t *testing.T) {
 	for name, caps := range map[string]*filerCapabilities{
 		"an older filer":                   {names: []string{filer_pb.CapabilityRenameNoReplace}, readAt: time.Now()},
-		"an older filer after a newer one": {names: []string{filer_pb.CapabilityRenameRunsAgain}, readAt: time.Now().Add(-filerCapsRecheck)},
+		"an older filer after a newer one": {names: []string{filer_pb.OfEveryFiler(filer_pb.CapabilityRenameRunsAgain)}, readAt: time.Now().Add(-filerCapsRecheck)},
 		"a filer that does not tell":       nil,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -213,7 +213,7 @@ func TestFlushWaitsForTheDirectoryTimesOfTheCreate(t *testing.T) {
 			}
 		})
 		t.Run(name+" with a filer that runs a rename again", func(t *testing.T) {
-			wfs, fake, dir := newCreateDirTimesWFS(t, filer_pb.CapabilityRenameRunsAgain)
+			wfs, fake, dir := newCreateDirTimesWFS(t, filer_pb.OfEveryFiler(filer_pb.CapabilityRenameRunsAgain))
 			header, fh := createOpenFile(t, wfs, dir)
 			if status := flush(wfs, header, fh); status != fuse.OK {
 				t.Fatalf("flush = %v", status)

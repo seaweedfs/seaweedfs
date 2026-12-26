@@ -67,16 +67,3 @@ func TestFilerAdvertisesRenameNoReplace(t *testing.T) {
 		}
 	}
 }
-
-// The filer runs a directory's rename again that collided with another write
-// (TestRenameOfDirectoryRunsAgainAfterConcurrentWrite), and says so: a mount
-// may then save a directory's times in the background.
-func TestFilerAdvertisesThatARenameRunsAgain(t *testing.T) {
-	resp, err := newCheckWithMasterFilerServer().GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
-	if err != nil {
-		t.Fatalf("GetFilerConfiguration: %v", err)
-	}
-	if !slices.Contains(resp.GetCapabilities(), filer_pb.CapabilityRenameRunsAgain) {
-		t.Fatalf("capabilities %v lack %q", resp.GetCapabilities(), filer_pb.CapabilityRenameRunsAgain)
-	}
-}

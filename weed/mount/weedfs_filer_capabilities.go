@@ -80,14 +80,6 @@ func (wfs *WFS) filerNowHas(ctx context.Context, name string) bool {
 	return slices.Contains(caps.names, name)
 }
 
-// renameRunsAgain says whether the filer runs a directory's rename again that
-// another write collided with. With an older one on a store with transactions,
-// what this mount saves for a directory in the background can fail the rename
-// that another mount asks for once the files are written.
-func (wfs *WFS) renameRunsAgain() bool {
-	return wfs.filerNowHas(context.Background(), filer_pb.CapabilityRenameRunsAgain)
-}
-
 // checkDirectoryOn has the filer check the directory of a create, unless it
 // does so by itself. The mount has found the directory, but hears up to a
 // quarter of a second late of one that another mount deleted or moved away. A
@@ -99,4 +91,12 @@ func (wfs *WFS) checkDirectoryOn(ctx context.Context, request *filer_pb.CreateEn
 	if !wfs.filerNowHas(ctx, filer_pb.OfEveryFiler(filer_pb.CapabilityCreateChecksDirectory)) {
 		request.SkipCheckParentDirectory = false
 	}
+}
+
+// renameRunsAgain says whether every filer runs a directory's rename again that
+// another write collided with. With an older one on a store with transactions,
+// what this mount saves for a directory in the background can fail the rename
+// that another mount asks for once the files are written, of any of the filers.
+func (wfs *WFS) renameRunsAgain() bool {
+	return wfs.filerNowHas(context.Background(), filer_pb.OfEveryFiler(filer_pb.CapabilityRenameRunsAgain))
 }

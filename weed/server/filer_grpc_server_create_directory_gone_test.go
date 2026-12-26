@@ -147,45 +147,45 @@ func TestCreatePassedOnToAnOlderFilerChecksItsParents(t *testing.T) {
 	}
 }
 
-// The filer says so, and whether every filer does: a mount that cannot tell
-// which of them takes its create asks for the check while one is older.
-func TestFilerAdvertisesThatACreateChecksItsDirectory(t *testing.T) {
-	const peer = pb.ServerAddress("peer:8888.18888")
-	for _, tc := range []struct {
-		name  string
-		peers func(ma *filer.MetaAggregator)
-		every bool
-	}{
-		{"the only filer", func(ma *filer.MetaAggregator) {}, true},
-		{"a peer that does too", func(ma *filer.MetaAggregator) {
-			ma.TrackPeerForTesting(peer)
-			ma.NotePeerStoreForTesting(peer, true, filer_pb.CapabilityCreateChecksDirectory)
-		}, true},
-		{"an older peer", func(ma *filer.MetaAggregator) {
-			ma.TrackPeerForTesting(peer)
-			ma.NotePeerStoreForTesting(peer, true, filer_pb.CapabilityRenameNoReplace)
-		}, false},
-		{"a peer not yet connected", func(ma *filer.MetaAggregator) { ma.TrackPeerForTesting(peer) }, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fs := newCheckWithMasterFilerServer()
-			const self = pb.ServerAddress("self:8888.18888")
-			fs.filer.MetaAggregator = filer.NewMetaAggregator(fs.filer, self, nil)
-			fs.filer.MetaAggregator.TrackPeerForTesting(self)
-			tc.peers(fs.filer.MetaAggregator)
-			resp, err := fs.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
-			if err != nil {
-				t.Fatalf("GetFilerConfiguration: %v", err)
-			}
-			for name, want := range map[string]bool{
-				filer_pb.CapabilityCreateChecksDirectory:                        true,
-				filer_pb.OfEveryFiler(filer_pb.CapabilityCreateChecksDirectory): tc.every,
-			} {
-				if got := slices.Contains(resp.GetCapabilities(), name); got != want {
-					t.Errorf("capabilities %v have %q: %v, want %v", resp.GetCapabilities(), name, got, want)
+// The filer says so, and whether every filer does. A mount that cannot tell
+// which of them takes its create asks for the check while one is older. While
+// one does not run a directory's rename again that collided with another write,
+// it saves the directory's times at once: another mount may rename there.
+func TestFilerAdvertisesWhatEveryFilerDoes(t *testing.T) {
+	const self, peer = pb.ServerAddress("self:8888.18888"), pb.ServerAddress("peer:8888.18888")
+	for _, capability := range []string{filer_pb.CapabilityCreateChecksDirectory, filer_pb.CapabilityRenameRunsAgain} {
+		for _, tc := range []struct {
+			name  string
+			peers func(ma *filer.MetaAggregator)
+			every bool
+		}{
+			{"the only filer", func(ma *filer.MetaAggregator) {}, true},
+			{"a peer that does too", func(ma *filer.MetaAggregator) {
+				ma.TrackPeerForTesting(peer)
+				ma.NotePeerStoreForTesting(peer, true, capability)
+			}, true},
+			{"an older peer", func(ma *filer.MetaAggregator) {
+				ma.TrackPeerForTesting(peer)
+				ma.NotePeerStoreForTesting(peer, true, filer_pb.CapabilityRenameNoReplace)
+			}, false},
+			{"a peer not yet connected", func(ma *filer.MetaAggregator) { ma.TrackPeerForTesting(peer) }, false},
+		} {
+			t.Run(capability+"/"+tc.name, func(t *testing.T) {
+				fs := newCheckWithMasterFilerServer()
+				fs.filer.MetaAggregator = filer.NewMetaAggregator(fs.filer, self, nil)
+				fs.filer.MetaAggregator.TrackPeerForTesting(self)
+				tc.peers(fs.filer.MetaAggregator)
+				resp, err := fs.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+				if err != nil {
+					t.Fatalf("GetFilerConfiguration: %v", err)
 				}
-			}
-		})
+				for name, want := range map[string]bool{capability: true, filer_pb.OfEveryFiler(capability): tc.every} {
+					if got := slices.Contains(resp.GetCapabilities(), name); got != want {
+						t.Errorf("capabilities %v have %q: %v, want %v", resp.GetCapabilities(), name, got, want)
+					}
+				}
+			})
+		}
 	}
 }
 
