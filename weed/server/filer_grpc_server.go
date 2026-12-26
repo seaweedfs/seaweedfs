@@ -499,7 +499,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 		if replaced := resp.MetadataEvent.GetEventNotification().GetOldEntry(); replaced != nil {
 			garbage = fs.filer.KeepHardLinkedChunks(ctx, filer.FromPbEntry(req.Directory, replaced), newEntry, garbage)
 		}
-		fs.filer.DeleteChunksNotRecursive(garbage)
+		fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 	} else {
 		glog.V(3).InfofCtx(ctx, "CreateEntry %s: %v", filepath.Join(req.Directory, req.Entry.Name), createErr)
 		resp.Error = createErr.Error()
@@ -1955,7 +1955,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	// an update that is not the same hard link as entry dropped entry's
 	// link; the file's other names still read entry's chunks
 	garbage = fs.filer.KeepHardLinkedChunks(ctx, entry, newEntry, garbage)
-	fs.filer.DeleteChunksNotRecursive(garbage)
+	fs.filer.DeleteReplacedChunks(newEntry.FullPath, garbage)
 
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	fs.filer.NotifyUpdateEvent(ctx, entry, newEntry, true, req.IsFromOtherCluster, req.Signatures)

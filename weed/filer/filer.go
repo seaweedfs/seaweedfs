@@ -70,6 +70,11 @@ type Filer struct {
 	// FindBucketOwner returns the filer that owns the bucket of a path, or empty,
 	// and whether this filer has its lease.
 	FindBucketOwner func(util.FullPath) (owner pb.ServerAddress, leased bool)
+
+	// HoldDeletions takes over the deletion of chunks that a bucket had, and
+	// calls DeleteFileIds once no filer can list them any more. False leaves
+	// them to the caller.
+	HoldDeletions func(bucket string, fsync bool, fileIds []string) bool
 	// PeerContext supplies fresh per-call authentication for filer-owned RPCs.
 	// Set it before bootstrap or peer aggregation starts.
 	PeerContext func(context.Context) context.Context
