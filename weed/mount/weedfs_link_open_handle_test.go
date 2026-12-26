@@ -64,6 +64,9 @@ type hardLinkFiler struct {
 	// lookupEntered, when set, runs as a lookup of the name arrives, before
 	// it takes the store's lock.
 	lookupEntered func(ctx context.Context, name string)
+	// lookupAnswered, when set, runs once a lookup of the name has its answer,
+	// before the mount gets it, without the store's lock.
+	lookupAnswered func(name string)
 }
 
 func (s *hardLinkFiler) onLookup(entered func(ctx context.Context, name string)) {
@@ -114,8 +117,11 @@ func (s *hardLinkFiler) unlinkBlob(id []byte) {
 
 func (s *hardLinkFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	s.mu.Lock()
-	entered := s.lookupEntered
+	entered, answered := s.lookupEntered, s.lookupAnswered
 	s.mu.Unlock()
+	if answered != nil {
+		defer answered(r.Name)
+	}
 	if entered != nil {
 		entered(ctx, r.Name)
 		if err := ctx.Err(); err != nil {

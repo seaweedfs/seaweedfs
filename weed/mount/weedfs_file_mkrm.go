@@ -164,8 +164,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 // openCreated gives the file Create just made at path an inode, under the
 // number it is stored with if that is free here, and a handle, opened as
 // openFh, at the name the file has by then. It returns none, with EINTR, when
-// ctx ends first, and with EIO when the filer has the file neither there nor at
-// path any more.
+// ctx ends first, and with EIO when it cannot tell where the file is any more.
 //
 // The inode has the name before it has the handle. In between, the late event
 // of another mount's rename, about the file that had the name before, finds
@@ -173,6 +172,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 // file would be published over it. Such an inode is given back for another one.
 // If the rename was of this very file, it is opened at its new name.
 func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint64, entry *filer_pb.Entry, deferred, appendMode bool, out *fuse.EntryOut) (fh *FileHandle, openFh FileHandleId, existed bool, at util.FullPath, code fuse.Status) {
+	created := path
 	for {
 		wfs.releaseDeletedName(path)
 		inode := wfs.inodeToPath.Lookup(path, entry.Attributes.Crtime, false, false, stored, true)
@@ -188,18 +188,20 @@ func (wfs *WFS) openCreated(ctx context.Context, path util.FullPath, stored uint
 		// state before anything can find it.
 		var again bool
 		fh, openFh, existed, again = wfs.fhMap.AcquireCreatedFileHandle(wfs, path, inode, entry, deferred, appendMode)
+		found := true
 		if !again {
 			createHandleVisible(fh)
-			if !existed || wfs.installOverHandle(fh, path, entry, deferred) {
+			if !existed || wfs.installOverHandle(fh, path, path != created, entry, deferred) {
 				return fh, openFh, existed, path, fuse.OK
 			}
 			wfs.ReleaseHandle(openFh)
+			// The file has moved on from its new name, and another has it.
+			found = path == created
 		}
 		// A prior incarnation's deferred flush can still be draining on this
 		// inode; wait for it to release the handle before attaching ours.
 		interrupted := ctx.Err() != nil || again && existed && !wfs.waitForPendingAsyncFlush(ctx, inode)
-		found := true
-		if !deferred && !interrupted {
+		if found && !deferred && !interrupted {
 			path, found = wfs.createdFileNow(ctx, path, inode, entry)
 			interrupted = ctx.Err() != nil
 		}
@@ -240,13 +242,18 @@ func (wfs *WFS) createdFileNow(ctx context.Context, path util.FullPath, inode ui
 // installOverHandle has the file created at path take over fh, the handle its
 // inode had already. A create is authoritative for the entry it just made, so
 // it takes effect even on a handle that outlived a previous incarnation, but
-// not on one an event took to another name since. Installed under the handle's
-// lock, as events install theirs.
-func (wfs *WFS) installOverHandle(fh *FileHandle, path util.FullPath, entry *filer_pb.Entry, deferred bool) bool {
+// not on one an event took to another name since. At a name the file was
+// renamed to, fh is another open's, and is kept as it is if it holds the file.
+// Installed under the handle's lock, as events install theirs.
+func (wfs *WFS) installOverHandle(fh *FileHandle, path util.FullPath, renamed bool, entry *filer_pb.Entry, deferred bool) bool {
 	fhActiveLock := wfs.fhLockTable.AcquireLock("Create", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	if inode, found := wfs.inodeToPath.GetInode(path); !found || inode != fh.inode {
 		return false
+	}
+	if renamed {
+		held, _, _ := fh.fileIdentity()
+		return held != 0 && held == entry.Attributes.Inode
 	}
 	fh.SetEntry(entry)
 	fh.installCreated(entry, deferred)

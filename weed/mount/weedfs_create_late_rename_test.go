@@ -343,6 +343,52 @@ func TestCreateOfItsFileOpenAtItsNewName(t *testing.T) {
 	}
 }
 
+// The create finds its file renamed, and before it opens the file at the new
+// name, the file moves on again and another one is opened there: the create
+// leaves that one's handle alone.
+func TestCreateOfItsFileRenamedAgainBeforeItOpensIt(t *testing.T) {
+	r := newLateRename(t, false)
+	r.deliver()
+	var other *FileHandle
+	r.whenNamed(func() {
+		r.renameAgain("tmp.2")
+		var once sync.Once
+		r.fake.lookupAnswered = func(name string) {
+			if name != "tmp.2" {
+				return
+			}
+			once.Do(func() {
+				r.fake.mu.Lock()
+				entry := r.fake.resolve("tmp.2")
+				delete(r.fake.records, "tmp.2")
+				moved := r.fake.store(&filer_pb.Entry{Name: "tmp.3", Chunks: entry.Chunks, Attributes: entry.Attributes})
+				event := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: r.fake.stamp,
+					EventNotification: &filer_pb.EventNotification{OldEntry: entry, NewEntry: moved, NewParentPath: "/", Signatures: []int32{77}}}
+				r.fake.mu.Unlock()
+				deliverPeerDelete(r.T, r.wfs, event)
+				next := &filer_pb.Entry{Name: "tmp.2", Chunks: []*filer_pb.FileChunk{linkHandleChunk(5, 0)},
+					Attributes: &filer_pb.FuseAttributes{Inode: 43, FileMode: 0o600, Uid: 2000, Gid: 20, FileSize: 100, Crtime: 2, Mtime: 2, Ctime: 2}}
+				peerCreate(r.T, r.wfs, r.fake, next)
+				stored := r.fake.stored("tmp.2")
+				inode := r.wfs.inodeToPath.Lookup("/tmp.2", stored.Attributes.Crtime, false, false, stored.Attributes.Inode, true)
+				other, _, _, _ = r.wfs.fhMap.AcquireFileHandle(r.wfs, inode, stored, stored.CommitTsNs, 0)
+				other.RememberPath("/tmp.2")
+				r.Cleanup(func() { r.wfs.ReleaseHandle(other.fh) })
+			})
+		}
+	})
+	in := &fuse.CreateIn{InHeader: rootCaller(), Flags: syscall.O_WRONLY | syscall.O_CREAT | syscall.O_EXCL, Mode: 0o600}
+	if code := r.wfs.Create(make(chan struct{}), in, "tmp", &fuse.CreateOut{}); code != fuse.EIO {
+		t.Errorf("create: %v, want EIO", code)
+	}
+	if other == nil {
+		t.Fatal("the create did not look for its file at /tmp.2")
+	}
+	if number, _, _ := other.fileIdentity(); number != 43 {
+		t.Errorf("the handle open at /tmp.2 holds file %d, want its own, 43", number)
+	}
+}
+
 // An eager create with writeback is sent to the filer in the background, and
 // the event can come before the filer has the file: it is not about that file.
 func TestLateRenameEventBeforeTheFilerHasAnEagerCreate(t *testing.T) {
