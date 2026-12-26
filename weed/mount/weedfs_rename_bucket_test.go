@@ -46,7 +46,7 @@ func (f *renameRefusingFiler) StreamRenameEntry(*filer_pb.StreamRenameEntryReque
 	return errors.New("can not move across collection")
 }
 
-func TestRenameBetweenBucketsIsCrossDevice(t *testing.T) {
+func newBucketsTestWFS(t *testing.T) (*WFS, *renameRefusingFiler, map[util.FullPath]uint64) {
 	wfs := newInvalidateTestWFS(t)
 	wfs.option.FilerMountRootPath, wfs.option.FilerBucketsPath = "/", "/buckets"
 	refusing := &renameRefusingFiler{hardLinkFiler: &hardLinkFiler{records: map[string]*filer_pb.Entry{}, blobs: map[string]*filer_pb.Entry{}}}
@@ -71,6 +71,11 @@ func TestRenameBetweenBucketsIsCrossDevice(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return wfs, refusing, inodes
+}
+
+func TestRenameBetweenBucketsIsCrossDevice(t *testing.T) {
+	wfs, refusing, inodes := newBucketsTestWFS(t)
 	for _, tt := range []struct {
 		from util.FullPath
 		name string
@@ -91,5 +96,17 @@ func TestRenameBetweenBucketsIsCrossDevice(t *testing.T) {
 	in := &fuse.RenameIn{InHeader: fuse.InHeader{NodeId: inodes["/buckets"], Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1000}}}, Newdir: inodes["/buckets/b"]}
 	if got := wfs.Rename(make(chan struct{}), in, "a", "a"); got == fuse.Status(syscall.EXDEV) || got == fuse.OK || refusing.asked.Load() != 1 {
 		t.Errorf("rename of a bucket: %v, filer asked %d times", got, refusing.asked.Load())
+	}
+}
+
+func TestLinkBetweenBucketsIsCrossDevice(t *testing.T) {
+	wfs, refusing, inodes := newBucketsTestWFS(t)
+	file := wfs.inodeToPath.Lookup("/buckets/a/f", 1, false, false, 200, true)
+	in := &fuse.LinkIn{InHeader: fuse.InHeader{NodeId: inodes["/buckets/b"], Caller: fuse.Caller{Owner: fuse.Owner{Uid: 1}}}, Oldnodeid: file}
+	if got := wfs.Link(make(chan struct{}), in, "f", &fuse.EntryOut{}); got != fuse.Status(syscall.EXDEV) {
+		t.Errorf("link between buckets: %v, want EXDEV", got)
+	}
+	if entry, _, err := wfs.metaCache.FindEntry(context.Background(), "/buckets/a/f"); err != nil || len(entry.HardLinkId) != 0 || len(refusing.records) != 0 {
+		t.Errorf("link between buckets changed the source: %v, %d records", err, len(refusing.records))
 	}
 }

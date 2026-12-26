@@ -95,6 +95,11 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	if wormEnforced, _ := wfs.wormEnforcedForEntry(oldEntryPath, oldEntry); wormEnforced {
 		return fuse.EPERM
 	}
+	// The link would keep its data in the source bucket's collection, which
+	// deleting that bucket drops.
+	if wfs.inDifferentBuckets(util.FullPath(oldParentPath), newParentPath) {
+		return fuse.Status(syscall.EXDEV)
+	}
 
 	// If the source is already a hard link, serialize on its HardLinkId
 	// so concurrent Link/Unlink operations on different siblings cannot
@@ -273,9 +278,6 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		// failure: link(2) reports EPERM, and callers such as git and uv
 		// fall back to a copy or rename.
 		if grpcstatus.Code(err) == codes.PermissionDenied {
-			if wfs.inDifferentBuckets(util.FullPath(oldParentPath), newParentPath) {
-				return fuse.Status(syscall.EXDEV)
-			}
 			return fuse.EPERM
 		}
 		if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
