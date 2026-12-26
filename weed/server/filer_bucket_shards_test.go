@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
@@ -190,4 +191,28 @@ func TestProxyKeepsTheOwnersHeaders(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusTeapot, recorder.Code)
 	require.Equal(t, []string{"*"}, recorder.Header().Values("Access-Control-Allow-Origin"))
+}
+
+func TestReadOnlyPortSendsOnlyReadsToTheOwner(t *testing.T) {
+	var sent []string
+	owner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent = append(sent, r.Method)
+	}))
+	defer owner.Close()
+	fs := &FilerServer{
+		filer:      newRenameTestFiler(t, newRenameTestStore()),
+		filerGuard: security.NewGuard(nil, "", 0, "", 0, "", ""),
+		option:     &FilerOption{Host: "127.0.0.1:1"},
+	}
+	fs.filer.DirBucketsPath = "/buckets"
+	fs.bucketShards.version, fs.bucketShards.leaseEnd = 1, time.Now().Add(time.Minute)
+	fs.bucketShards.shards = map[string]*master_pb.BucketShard{"b": {Bucket: "b", Version: 1, Owner: strings.TrimPrefix(owner.URL, "http://")}}
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodGet} {
+		recorder := httptest.NewRecorder()
+		fs.readonlyFilerHandler(recorder, httptest.NewRequest(method, "/buckets/b/f", nil))
+		if method != http.MethodGet {
+			require.Equal(t, http.StatusMethodNotAllowed, recorder.Code, method)
+		}
+	}
+	require.Equal(t, []string{http.MethodGet}, sent)
 }

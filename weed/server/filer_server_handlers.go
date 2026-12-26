@@ -276,7 +276,8 @@ func (fs *FilerServer) readonlyFilerHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if fs.proxyToBucketOwner(w, r) {
+	isRead := r.Method == http.MethodGet || r.Method == http.MethodHead
+	if isRead && fs.proxyToBucketOwner(w, r) {
 		return
 	}
 
