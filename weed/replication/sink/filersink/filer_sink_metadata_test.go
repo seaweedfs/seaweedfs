@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -546,13 +548,19 @@ func TestCreateEntryRetriesWhenSourceLookupFails(t *testing.T) {
 	existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, now+30*day)
 	replayed := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, now+7*day)
 	replayed.Extended[s3_constants.AmzObjectTaggingPrefix+"t"] = []byte("1")
-	unavailable := func(dir, name string) (*filer_pb.Entry, error) { return nil, errors.New("source unavailable") }
-	fs, dst, _ := metadataSinkWithSource(t, existing, &sourceFilerServer{lookupFn: unavailable})
-	if err := fs.CreateEntry("/buckets/b/o.versions/v_1", replayed, nil); err == nil {
-		t.Fatal("want the lookup error, so that the event is retried")
-	}
-	if dst.updates.Load() != 0 || dst.creates.Load() != 0 {
-		t.Fatalf("the destination must be left as it is: updates %d creates %d", dst.updates.Load(), dst.creates.Load())
+	for name, lookupErr := range map[string]error{
+		"failed lookup": errors.New("source unavailable"),
+		// only the filer's own miss says the source deleted the entry
+		"not-found text on another status": status.Error(codes.Unavailable, filer_pb.ErrNotFound.Error()),
+	} {
+		failing := func(dir, name string) (*filer_pb.Entry, error) { return nil, lookupErr }
+		fs, dst, _ := metadataSinkWithSource(t, existing, &sourceFilerServer{lookupFn: failing})
+		if err := fs.CreateEntry("/buckets/b/o.versions/v_1", replayed, nil); err == nil {
+			t.Fatalf("%s: want the lookup error, so that the event is retried", name)
+		}
+		if dst.updates.Load() != 0 || dst.creates.Load() != 0 {
+			t.Fatalf("%s: the destination must be left as it is: updates %d creates %d", name, dst.updates.Load(), dst.creates.Load())
+		}
 	}
 }
 

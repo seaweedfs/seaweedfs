@@ -8,7 +8,6 @@ import (
 	"math"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -804,7 +803,7 @@ func (fs *FilerSink) catchUpSource(targetPath string, replayed *filer_pb.Entry) 
 		return replayed, false, nil
 	}
 	live, lookupErr := fs.sourceEntry(sourcePath)
-	if lookupErr != nil && !isEntryNotFound(lookupErr) && !strings.Contains(lookupErr.Error(), filer_pb.ErrNotFound.Error()) {
+	if lookupErr != nil && !isEntryNotFound(lookupErr) {
 		return nil, false, lookupErr
 	}
 	if lookupErr == nil && live != nil && committedBefore(replayed, live) {
