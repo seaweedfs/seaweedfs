@@ -60,8 +60,9 @@ var (
 		return lowered
 	}()
 
-	// existingObjectTagActions are the actions AWS gives s3:ExistingObjectTag
-	// for. Others, such as s3:PutObject and s3:DeleteObject, go without it.
+	// existingObjectTagActions are the actions that an Allow can grant by the
+	// tags of the object: those AWS gives s3:ExistingObjectTag for, and besides
+	// them deletes and the object lock settings. s3:PutObject is not one.
 	existingObjectTagActions = map[string]bool{
 		s3const.S3_ACTION_GET_OBJECT:                    true,
 		s3const.S3_ACTION_GET_OBJECT_VERSION:            true,
@@ -78,6 +79,12 @@ var (
 		s3const.S3_ACTION_DELETE_OBJECT_TAGGING:         true,
 		s3const.S3_ACTION_DELETE_OBJECT_VERSION_TAGGING: true,
 		s3const.S3_ACTION_GET_INCOMPLETE_UPLOAD:         true,
+		s3const.S3_ACTION_DELETE_OBJECT:                 true,
+		s3const.S3_ACTION_DELETE_OBJECT_VERSION:         true,
+		s3const.S3_ACTION_GET_OBJECT_RETENTION:          true,
+		s3const.S3_ACTION_PUT_OBJECT_RETENTION:          true,
+		s3const.S3_ACTION_GET_OBJECT_LEGAL_HOLD:         true,
+		s3const.S3_ACTION_PUT_OBJECT_LEGAL_HOLD:         true,
 	}
 )
 

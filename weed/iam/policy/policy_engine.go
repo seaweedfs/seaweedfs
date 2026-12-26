@@ -616,9 +616,9 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 	if !e.statementApplies(statement, evalCtx) || !e.matchesConditions(statement.Condition, evalCtx) {
 		return false
 	}
-	// AWS gives actions such as s3:PutObject and s3:DeleteObject no
-	// s3:ExistingObjectTag. Here the tags of an object can keep the caller from
-	// them, but an Allow does not hold because of a tag.
+	// The tags of an object do not grant s3:PutObject and others that
+	// IsExistingObjectTagAction leaves out. They can keep the caller from them,
+	// but an Allow does not hold because of a tag.
 	return statement.Effect != "Allow" || !policy_engine.HasExistingObjectTagKey(statement.Condition) ||
 		policy_engine.IsExistingObjectTagAction(evalCtx.Action) || e.matchesConditions(statement.Condition, evalCtx.withoutObjectTags())
 }

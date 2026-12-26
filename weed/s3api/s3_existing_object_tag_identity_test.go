@@ -174,10 +174,10 @@ func TestIAMIntegrationPolicyDecidesExistingObjectTagOnObjectTags(t *testing.T) 
 	}
 }
 
-// AWS gives s3:PutObject and s3:DeleteObject no s3:ExistingObjectTag. A tag
-// lets the caller read an object by an Allow in its own policy or in the
-// bucket's, not replace or delete it. It can keep the caller from any of these.
-func TestAllowOnObjectTagsDoesNotGrantWrites(t *testing.T) {
+// By an Allow in the caller's own policy or in the bucket's, a tag lets the
+// caller read or delete an object, not replace it. It can keep the caller from
+// any of these.
+func TestAllowOnObjectTagsDoesNotGrantPutObject(t *testing.T) {
 	const (
 		public  = `"Condition":{"StringEquals":{"s3:ExistingObjectTag/status":"public"}}`
 		private = `"Condition":{"StringEquals":{"s3:ExistingObjectTag/status":"private"}}`
@@ -190,23 +190,23 @@ func TestAllowOnObjectTagsDoesNotGrantWrites(t *testing.T) {
 	}{
 		"own Allow": {
 			own:  `{"Effect":"Allow","Action":"s3:*",` + objects + `,` + public + `}`,
-			want: map[string][2]s3err.ErrorCode{http.MethodGet: {allowed, denied}, http.MethodPut: {denied, denied}, http.MethodDelete: {denied, denied}},
+			want: map[string][2]s3err.ErrorCode{http.MethodGet: {allowed, denied}, http.MethodPut: {denied, denied}, http.MethodDelete: {allowed, denied}},
 		},
 		"Allow of the bucket": {
 			own:    `{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::other/*"}`,
 			bucket: `{"Effect":"Allow","Principal":"*","Action":"s3:*",` + objects + `,` + public + `}`,
-			want:   map[string][2]s3err.ErrorCode{http.MethodGet: {allowed, denied}, http.MethodPut: {denied, denied}, http.MethodDelete: {denied, denied}},
+			want:   map[string][2]s3err.ErrorCode{http.MethodGet: {allowed, denied}, http.MethodPut: {denied, denied}, http.MethodDelete: {allowed, denied}},
 		},
 		"own Allow with a Deny on the tags": {
 			own: `{"Effect":"Allow","Action":["s3:PutObject","s3:DeleteObject"],` + objects + `,` + public + `},
 				{"Effect":"Deny","Action":"s3:*",` + objects + `,` + private + `}`,
-			want: map[string][2]s3err.ErrorCode{http.MethodPut: {denied, denied}, http.MethodDelete: {denied, denied}},
+			want: map[string][2]s3err.ErrorCode{http.MethodPut: {denied, denied}, http.MethodDelete: {allowed, denied}},
 		},
 		"own Allow with a tag as a variable": {
-			own: `{"Effect":"Allow","Action":["s3:PutObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::` + identityTagBucket + `/${s3:ExistingObjectTag/status}.txt",
+			own: `{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::` + identityTagBucket + `/${s3:ExistingObjectTag/status}.txt",
 					"Condition":{"StringEqualsIfExists":{"s3:ExistingObjectTag/status":"public"}}},
 				{"Effect":"Deny","Action":"s3:*",` + objects + `,` + private + `}`,
-			want: map[string][2]s3err.ErrorCode{http.MethodPut: {denied, denied}, http.MethodDelete: {denied, denied}},
+			want: map[string][2]s3err.ErrorCode{http.MethodPut: {denied, denied}},
 		},
 		"Deny on the tags": {
 			own: `{"Effect":"Allow","Action":"s3:*",` + objects + `},
