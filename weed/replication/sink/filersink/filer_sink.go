@@ -356,16 +356,17 @@ func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures [
 					// already took: write the source's current version
 					current, gone, err := fs.catchUpSource(key, entry)
 					if err != nil {
-						return fmt.Errorf("look up source of %s before metadata update: %w", key, err)
+						glog.Warningf("look up source of %s before metadata update, taking only a stronger lock: %v", key, err)
 					}
 					switch {
-					case gone:
-						// The source deleted the entry since, so nothing but the
-						// event tells its lock: the copy takes the stronger lock
-						// and the later WORM stamp, and keeps the rest as it is.
+					case gone || err != nil:
+						// The source deleted the entry since or cannot be read, so
+						// nothing but the event tells its lock: the copy takes the
+						// stronger lock and the later WORM stamp, which roll nothing
+						// back, and keeps the rest as it is.
 						updated = keepStrongerLockOnly(resp.Entry, entry, time.Now())
 						if updated == nil {
-							glog.Warningf("skip stale entry %s, source superseded before metadata update", key)
+							glog.V(1).Infof("skip %s, the copy holds the event's lock", key)
 							return nil
 						}
 					case current != entry:
@@ -801,7 +802,7 @@ func movedPast(sourcePath util.FullPath, live *filer_pb.Entry, lookupErr error, 
 // Besides the moves sourceVersion sees, a live entry that the source
 // committed after the replayed one is later: a metadata change keeps the
 // mtime and the chunks. gone reports that the source no longer holds it. A
-// failed lookup proves nothing, so it is returned for the event to be retried.
+// failed lookup proves nothing about the source's version and is returned.
 func (fs *FilerSink) catchUpSource(targetPath string, replayed *filer_pb.Entry) (current *filer_pb.Entry, gone bool, err error) {
 	sourcePath, ok := fs.targetPathToSourcePath(targetPath)
 	if !ok {

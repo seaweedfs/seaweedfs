@@ -549,33 +549,11 @@ func TestCreateEntryWritesCurrentSourceVersion(t *testing.T) {
 	}
 }
 
-// A source that cannot be asked proves nothing about how old the event is, so
-// the event is retried rather than written over the destination's metadata.
-func TestCreateEntryRetriesWhenSourceLookupFails(t *testing.T) {
-	now := time.Now().Unix()
-	existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, now+30*day)
-	replayed := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, now+7*day)
-	replayed.Extended[s3_constants.AmzObjectTaggingPrefix+"t"] = []byte("1")
-	for name, lookupErr := range map[string]error{
-		"failed lookup": errors.New("source unavailable"),
-		// only the filer's own miss says the source deleted the entry
-		"not-found text on another status": status.Error(codes.Unavailable, filer_pb.ErrNotFound.Error()),
-	} {
-		failing := func(dir, name string) (*filer_pb.Entry, error) { return nil, lookupErr }
-		fs, dst, _ := metadataSinkWithSource(t, existing, &sourceFilerServer{lookupFn: failing})
-		if err := fs.CreateEntry("/buckets/b/o.versions/v_1", replayed, nil); err == nil {
-			t.Fatalf("%s: want the lookup error, so that the event is retried", name)
-		}
-		if dst.updates.Load() != 0 || dst.creates.Load() != 0 {
-			t.Fatalf("%s: the destination must be left as it is: updates %d creates %d", name, dst.updates.Load(), dst.creates.Load())
-		}
-	}
-}
-
-// When the source deleted the entry before the event is replayed, the event
-// still tells the entry's lock: the copy takes the stronger lock and the later
-// WORM stamp, and keeps its other metadata and its chunks.
-func TestCreateEntryGoneSourceKeepsStrongerLock(t *testing.T) {
+// When the source deleted the entry before the event is replayed, or cannot be
+// read, the event still tells the entry's lock: the copy takes the stronger
+// lock and the later WORM stamp, and keeps its other metadata and its chunks,
+// which an older event would roll back. The event is not retried.
+func TestCreateEntryUnreadableSourceKeepsStrongerLock(t *testing.T) {
 	now := time.Now().Unix()
 	const gov, comp = s3_constants.RetentionModeGovernance, s3_constants.RetentionModeCompliance
 	locked := func(fileId, sourceFileId, mode string, days int64, hold string, worm int64, tag string) *filer_pb.Entry {
@@ -587,7 +565,14 @@ func TestCreateEntryGoneSourceKeepsStrongerLock(t *testing.T) {
 		e.WormEnforcedAtTsNs = worm
 		return e
 	}
-	notFound := func(dir, name string) (*filer_pb.Entry, error) { return nil, filer_pb.ErrNotFound }
+	answers := []struct {
+		name string
+		err  error
+	}{
+		{"deleted", filer_pb.ErrNotFound},
+		{"failed lookup", errors.New("source unavailable")},
+		{"not-found text on another status", status.Error(codes.Unavailable, filer_pb.ErrNotFound.Error())},
+	}
 	for _, tt := range []struct {
 		name               string
 		existing, replayed *filer_pb.Entry
@@ -608,40 +593,43 @@ func TestCreateEntryGoneSourceKeepsStrongerLock(t *testing.T) {
 		{"longer governance over an expired compliance", locked(copiedChunk, sourceChunk, comp, -1, "", 5, "b"), locked(restoredChunk, "", gov, 30, "", 5, "r"),
 			true, gov, 30, "", 5},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			fs, dst, volumeLookups := metadataSinkWithSource(t, tt.existing, &sourceFilerServer{lookupFn: notFound})
-			if err := fs.CreateEntry("/buckets/b/o.versions/v_1", tt.replayed, nil); err != nil {
-				t.Fatalf("CreateEntry: %v", err)
-			}
-			if dst.creates.Load() != 0 || volumeLookups.Load() != 0 {
-				t.Fatalf("nothing may be copied: creates %d volume lookups %d", dst.creates.Load(), volumeLookups.Load())
-			}
-			if !tt.wantUpdate {
-				if dst.updates.Load() != 0 {
-					t.Fatalf("the copy's lock is the stronger one, nothing to write: %+v", dst.lastUpdate.Load())
+		for _, answer := range answers {
+			lookupFn := func(dir, name string) (*filer_pb.Entry, error) { return nil, answer.err }
+			t.Run(tt.name+", "+answer.name, func(t *testing.T) {
+				fs, dst, volumeLookups := metadataSinkWithSource(t, tt.existing, &sourceFilerServer{lookupFn: lookupFn})
+				if err := fs.CreateEntry("/buckets/b/o.versions/v_1", tt.replayed, nil); err != nil {
+					t.Fatalf("CreateEntry: %v", err)
 				}
-				return
-			}
-			updated := dst.lastUpdate.Load()
-			if dst.updates.Load() != 1 || updated == nil {
-				t.Fatalf("want one update of the lock, got %d", dst.updates.Load())
-			}
-			if mode, until := retention(updated); mode != tt.wantMode || until != now+tt.wantDays*day {
-				t.Fatalf("retention %s until %d, want %s until %d", mode, until, tt.wantMode, now+tt.wantDays*day)
-			}
-			if hold := string(updated.GetExtended()[s3_constants.ExtLegalHoldKey]); hold != tt.wantHold {
-				t.Fatalf("legal hold %q, want %q", hold, tt.wantHold)
-			}
-			if updated.WormEnforcedAtTsNs != tt.wantWorm {
-				t.Fatalf("WORM stamp %d, want %d", updated.WormEnforcedAtTsNs, tt.wantWorm)
-			}
-			if tag := string(updated.GetExtended()[s3_constants.AmzObjectTaggingPrefix+"t"]); tag != "b" {
-				t.Fatalf("tag %q, want the copy's own b", tag)
-			}
-			if c := updated.GetChunks(); len(c) != 1 || c[0].GetFileIdString() != copiedChunk || c[0].GetSourceFileIdString() != sourceChunk {
-				t.Fatalf("the copy's chunk must stay as it is, got %v", c)
-			}
-		})
+				if dst.creates.Load() != 0 || volumeLookups.Load() != 0 {
+					t.Fatalf("nothing may be copied: creates %d volume lookups %d", dst.creates.Load(), volumeLookups.Load())
+				}
+				if !tt.wantUpdate {
+					if dst.updates.Load() != 0 {
+						t.Fatalf("the copy's lock is the stronger one, nothing to write: %+v", dst.lastUpdate.Load())
+					}
+					return
+				}
+				updated := dst.lastUpdate.Load()
+				if dst.updates.Load() != 1 || updated == nil {
+					t.Fatalf("want one update of the lock, got %d", dst.updates.Load())
+				}
+				if mode, until := retention(updated); mode != tt.wantMode || until != now+tt.wantDays*day {
+					t.Fatalf("retention %s until %d, want %s until %d", mode, until, tt.wantMode, now+tt.wantDays*day)
+				}
+				if hold := string(updated.GetExtended()[s3_constants.ExtLegalHoldKey]); hold != tt.wantHold {
+					t.Fatalf("legal hold %q, want %q", hold, tt.wantHold)
+				}
+				if updated.WormEnforcedAtTsNs != tt.wantWorm {
+					t.Fatalf("WORM stamp %d, want %d", updated.WormEnforcedAtTsNs, tt.wantWorm)
+				}
+				if tag := string(updated.GetExtended()[s3_constants.AmzObjectTaggingPrefix+"t"]); tag != "b" {
+					t.Fatalf("tag %q, want the copy's own b", tag)
+				}
+				if c := updated.GetChunks(); len(c) != 1 || c[0].GetFileIdString() != copiedChunk || c[0].GetSourceFileIdString() != sourceChunk {
+					t.Fatalf("the copy's chunk must stay as it is, got %v", c)
+				}
+			})
+		}
 	}
 }
 
