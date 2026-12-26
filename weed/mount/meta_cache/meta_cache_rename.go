@@ -229,10 +229,7 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 			}
 		}
 		if old != nil && from != to && entry.IsDirectory {
-			r.forgetBelow(from, tsNs)
-			if movedTsNs, _ := r.movedDirs.Peek(from); tsNs > movedTsNs {
-				r.movedDirs.Add(from, tsNs)
-			}
+			r.movedAway(from, tsNs)
 		}
 		return ""
 	}
@@ -240,9 +237,21 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 	case last.path == from:
 		r.Remove(inode)
 	case !own && !event.DeleteChunks && r.holds(last.path, inode):
+		if entry.IsDirectory {
+			r.movedAway(from, tsNs)
+		}
 		return last.path // unless another file has had the name since
 	}
 	return ""
+}
+
+// movedAway notes that a rename at tsNs has moved the directory dir away, with
+// all that is below it.
+func (r renameHalves) movedAway(dir util.FullPath, tsNs int64) {
+	r.forgetBelow(dir, tsNs)
+	if movedTsNs, _ := r.movedDirs.Peek(dir); tsNs > movedTsNs {
+		r.movedDirs.Add(dir, tsNs)
+	}
 }
 
 // movedAfter reports whether a directory above name was renamed away after
