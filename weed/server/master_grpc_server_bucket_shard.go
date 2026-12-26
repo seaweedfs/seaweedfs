@@ -76,26 +76,28 @@ func (l *bucketLeases) left(filerGroup, filer string) time.Duration {
 
 // leadBucketShards returns an error unless this master leads, keeps the shards
 // over a restart, and has applied what earlier leaders stored.
-func (ms *MasterServer) leadBucketShards() error {
+func (ms *MasterServer) leadBucketShards() (term uint64, err error) {
 	if ms.forgetsBucketShards {
-		return status.Error(codes.FailedPrecondition, "bucket shards need a master that resumes its state")
+		return 0, status.Error(codes.FailedPrecondition, "bucket shards need a master that resumes its state")
 	}
 	if !ms.Topo.IsLeaderAndCanRead() {
-		return raft.NotLeaderError
+		return 0, raft.NotLeaderError
 	}
-	term := ms.Topo.RaftTerm()
+	term = ms.Topo.RaftTerm()
 	if ms.bucketLeases.leads(term) {
-		return nil
+		return term, nil
 	}
-	if err := ms.syncRaftCommand(topology.NewMaxVolumeIdCommand(ms.Topo.GetMaxVolumeId(), "")); err != nil {
-		return status.Errorf(codes.Unavailable, "raft: %v", err)
+	command := topology.NewMaxVolumeIdCommand(ms.Topo.GetMaxVolumeId(), "")
+	command.BucketShardsTerm = term
+	if err := ms.syncRaftCommand(command); err != nil {
+		return 0, status.Errorf(codes.Unavailable, "raft: %v", err)
 	}
 	ms.bucketLeases.lead(term)
-	return nil
+	return term, nil
 }
 
 func (ms *MasterServer) LookupBucketShard(ctx context.Context, req *master_pb.LookupBucketShardRequest) (*master_pb.LookupBucketShardResponse, error) {
-	if err := ms.leadBucketShards(); err != nil {
+	if _, err := ms.leadBucketShards(); err != nil {
 		return nil, err
 	}
 	resp := &master_pb.LookupBucketShardResponse{}
@@ -113,7 +115,8 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	}
 	ms.bucketLeases.change.Lock()
 	defer ms.bucketLeases.change.Unlock()
-	if err := ms.leadBucketShards(); err != nil {
+	term, err := ms.leadBucketShards()
+	if err != nil {
 		return nil, err
 	}
 	if ms.Topo.BucketShards.Version() == 0 {
@@ -148,7 +151,7 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 	}
 
 	command := topology.NewMaxVolumeIdCommand(ms.Topo.GetMaxVolumeId(), "")
-	command.BucketShard, command.BucketShardsVersion = &next, tableVersion
+	command.BucketShard, command.BucketShardsVersion, command.BucketShardsTerm = &next, tableVersion, term
 	if err := ms.syncRaftCommand(command); err != nil {
 		ms.bucketLeases.forget() // the change may still be stored later
 		return nil, status.Errorf(codes.Unavailable, "raft: %v", err)
@@ -165,7 +168,7 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	if req.Filer == "" {
 		return nil, status.Error(codes.InvalidArgument, "no filer")
 	}
-	if err := ms.leadBucketShards(); err != nil {
+	if _, err := ms.leadBucketShards(); err != nil {
 		return nil, err
 	}
 	confirmed, err := ms.Topo.LeaderConfirmedAt()
@@ -175,7 +178,7 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	// a change that found this lease run out may be on its way through raft
 	ms.bucketLeases.change.Lock()
 	defer ms.bucketLeases.change.Unlock()
-	if err := ms.leadBucketShards(); err != nil {
+	if _, err := ms.leadBucketShards(); err != nil {
 		return nil, err
 	}
 	left := ms.bucketLeases.renew(req.FilerGroup, req.Filer, confirmed)
