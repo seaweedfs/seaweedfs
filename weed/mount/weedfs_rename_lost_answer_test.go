@@ -225,11 +225,10 @@ func checkMovedLocally(t *testing.T, wfs *WFS, oldName, newName string, inode ui
 	}
 }
 
-// The zhongwei case: one filer address, the rename goes out on the mutation
-// mux to a filer that commits it and then stalls. The mux gives up, the unary
-// fallback reaches the store again and finds no source. The rename happened,
-// so it succeeds, and the mount's view moves as the lost events would have
-// moved it.
+// One filer address: the rename goes out on the mutation mux to a filer that
+// commits it and then stalls. The mux gives up, the unary fallback looks for
+// the source and finds none. The rename happened, so it succeeds, and the
+// mount's view moves as the lost events would have moved it.
 func TestRenameWhoseAnswerTheMuxLostSucceeds(t *testing.T) {
 	store := newLostRenameStore()
 	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
@@ -241,8 +240,8 @@ func TestRenameWhoseAnswerTheMuxLostSucceeds(t *testing.T) {
 	if code := renameFile(wfs, 1, 1, ".done.json.tmp", "done.json"); code != fuse.OK {
 		t.Fatalf("rename = %v, want OK: the first attempt moved the file", code)
 	}
-	if got := fake.renames.Load(); got != 2 {
-		t.Fatalf("renames sent = %d, want 2 (the lost one over the mux, then unary)", got)
+	if got := fake.renames.Load(); got != 1 {
+		t.Fatalf("renames sent = %d, want only the lost one", got)
 	}
 	if moved := store.stored("/done.json"); moved == nil || moved.Attributes.Inode != lostRenameInode {
 		t.Fatalf("store /done.json = %v, want the renamed file", moved)
@@ -262,8 +261,8 @@ func TestRenameWhoseAnswerAFilerLostSucceedsOnTheNext(t *testing.T) {
 	if code := renameFile(wfs, 1, 1, "tmp7h5so0d3", "mesh.glb"); code != fuse.OK {
 		t.Fatalf("rename = %v, want OK", code)
 	}
-	if stalled.renames.Load() != 1 || healthy.renames.Load() != 1 {
-		t.Fatalf("renames stalled=%d healthy=%d, want 1 and 1", stalled.renames.Load(), healthy.renames.Load())
+	if stalled.renames.Load() != 1 || healthy.renames.Load() != 0 {
+		t.Fatalf("renames stalled=%d healthy=%d, want 1 and 0", stalled.renames.Load(), healthy.renames.Load())
 	}
 	checkMovedLocally(t, wfs, "tmp7h5so0d3", "mesh.glb", lostRenameInode)
 }
@@ -303,7 +302,7 @@ func roundRobinProxy(t *testing.T, backends ...pb.ServerAddress) pb.ServerAddres
 	return pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
 }
 
-// The zhongwei shape in full: the mount knows one address, a Service that
+// The same with more filers: the mount knows one address, a Service that
 // hands each connection to a filer in turn. The rename goes out on the mux to
 // the first filer, which commits it and then answers nothing, lookups
 // included; the unary fallback reaches the other filer and finds no source.
@@ -322,8 +321,8 @@ func TestRenameWhoseAnswerWasLostBehindOneServiceAddress(t *testing.T) {
 	if code := renameFile(wfs, 1, 1, "generation.json.tmp", "generation.json"); code != fuse.OK {
 		t.Fatalf("rename = %v, want OK", code)
 	}
-	if stalled.renames.Load() != 1 || healthy.renames.Load() != 1 {
-		t.Fatalf("renames stalled=%d healthy=%d, want 1 and 1", stalled.renames.Load(), healthy.renames.Load())
+	if stalled.renames.Load() != 1 || healthy.renames.Load() != 0 {
+		t.Fatalf("renames stalled=%d healthy=%d, want 1 and 0", stalled.renames.Load(), healthy.renames.Load())
 	}
 	if stalled.lookups.Load() == 0 {
 		t.Fatalf("no outcome lookup reached the stalled filer: the test did not exercise asking again")
@@ -675,7 +674,7 @@ func TestRenameOutcomeStaysWithinItsBound(t *testing.T) {
 			start := time.Now()
 			moved := wfs.renameOutcome(context.Background(), &filer_pb.StreamRenameEntryRequest{
 				OldDirectory: "/", OldName: "tmp", NewDirectory: "/", NewName: "final",
-			})
+			}, lostRenameFile("tmp", lostRenameInode))
 			if moved != nil {
 				t.Fatalf("renameOutcome = %v without an answer", moved)
 			}
@@ -712,7 +711,7 @@ func TestRenameOutcomeAsksAgainAfterAWalkEndingUnanswered(t *testing.T) {
 
 			moved := wfs.renameOutcome(context.Background(), &filer_pb.StreamRenameEntryRequest{
 				OldDirectory: "/", OldName: "tmp", NewDirectory: "/", NewName: "final",
-			})
+			}, lostRenameFile("tmp", lostRenameInode))
 			if moved.GetAttributes().GetInode() != lostRenameInode {
 				t.Fatalf("renameOutcome = %v, want the entry at /final from the second walk", moved)
 			}

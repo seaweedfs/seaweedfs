@@ -438,7 +438,7 @@ func TestChangesEndLookupAnswers(t *testing.T) {
 	rename := func(from, to util.FullPath) {
 		var answerLost atomic.Bool
 		k.wfs.sendRename(ctx, &filer_pb.StreamRenameEntryRequest{OldDirectory: "/", OldName: from.Name(), NewDirectory: "/", NewName: to.Name()},
-			from, to, &answerLost, func(*filer_pb.StreamRenameEntryResponse) error { return nil })
+			from, to, nil, &answerLost, func(*filer_pb.StreamRenameEntryResponse) error { return nil })
 	}
 	for _, tc := range []struct {
 		name   string
