@@ -39,15 +39,17 @@ func (s BucketShard) clone() BucketShard {
 type BucketShardTable struct {
 	// Version counts the changes of all shards, so that a bucket made again
 	// does not repeat a term.
-	Version uint64        `json:"version"`
-	Shards  []BucketShard `json:"shards,omitempty"`
+	Version    uint64        `json:"version"`
+	LeaderTerm uint64        `json:"leaderTerm,omitempty"`
+	Shards     []BucketShard `json:"shards,omitempty"`
 }
 
 // BucketShards is the table every master holds; it changes by raft commands.
 type BucketShards struct {
-	mu      sync.RWMutex
-	version uint64
-	shards  map[string]BucketShard
+	mu         sync.RWMutex
+	version    uint64
+	leaderTerm uint64 // of the last leader that gave out leases
+	shards     map[string]BucketShard
 }
 
 func (t *BucketShards) Get(filerGroup, bucket string) (BucketShard, bool) {
@@ -69,7 +71,7 @@ func (t *BucketShards) Table() *BucketShardTable {
 	if t.version == 0 {
 		return nil
 	}
-	table := &BucketShardTable{Version: t.version}
+	table := &BucketShardTable{Version: t.version, LeaderTerm: t.leaderTerm}
 	for _, key := range slices.Sorted(maps.Keys(t.shards)) {
 		table.Shards = append(table.Shards, t.shards[key].clone())
 	}
@@ -77,7 +79,7 @@ func (t *BucketShards) Table() *BucketShardTable {
 }
 
 // Check reports why next can not be stored. force lets a filer own the bucket
-// that is no up-to-date copy. tableVersion goes to Apply with next.
+// that is no up-to-date copy. tableVersion goes into the command.
 func (t *BucketShards) Check(next BucketShard, force bool) (tableVersion uint64, err error) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -114,13 +116,20 @@ func (s BucketShard) Same(next BucketShard) bool {
 	return s.Owner == next.Owner && (next.Owner == "" || slices.Equal(s.Copies, next.Copies) && slices.Equal(s.UpToDate, next.UpToDate))
 }
 
-// Apply stores a change from the raft log, unless another one came first. The
+// Apply stores a change from the raft log, unless another one came first, or a
+// later leader, which may have renewed the lease the change found run out. The
 // log may repeat changes that a restored snapshot has already.
-func (t *BucketShards) Apply(next BucketShard, tableVersion uint64) {
+func (t *BucketShards) Apply(command *MaxVolumeIdCommand) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	late := command.BucketShardsTerm < t.leaderTerm
+	t.leaderTerm = max(t.leaderTerm, command.BucketShardsTerm)
+	if command.BucketShard == nil || late {
+		return
+	}
+	next := *command.BucketShard
 	current := t.shards[next.key()]
-	if tableVersion != t.version || next.Version != current.Version {
+	if command.BucketShardsVersion != t.version || next.Version != current.Version {
 		return
 	}
 	t.version++
@@ -150,5 +159,5 @@ func (t *BucketShards) Restore(table *BucketShardTable) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.version, t.shards = table.Version, shards
+	t.version, t.leaderTerm, t.shards = table.Version, table.LeaderTerm, shards
 }
