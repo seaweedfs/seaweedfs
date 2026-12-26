@@ -26,6 +26,11 @@ import (
 // It merges any two data files, and records its status on the table. A job that
 // ran and failed is an error too.
 func runCompactionJob(tbl rowsTable) error {
+	return runCompactionJobAt(sharedCluster.filerGrpcPort, tbl)
+}
+
+// runCompactionJobAt is runCompactionJob against the filer at filerGrpcPort.
+func runCompactionJobAt(filerGrpcPort int, tbl rowsTable) error {
 	handler := iceberg.NewHandler(grpc.WithTransportCredentials(insecure.NewCredentials()))
 	text := func(s string) *plugin_pb.ConfigValue {
 		return &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_StringValue{StringValue: s}}
@@ -38,7 +43,7 @@ func runCompactionJob(tbl rowsTable) error {
 				"bucket_name":   text(tbl.bucket),
 				"namespace":     text(path.Base(path.Dir(tbl.path))),
 				"table_name":    text(path.Base(tbl.path)),
-				"filer_address": text(fmt.Sprintf("127.0.0.1:%d", sharedCluster.filerGrpcPort)),
+				"filer_address": text(fmt.Sprintf("127.0.0.1:%d", filerGrpcPort)),
 			},
 		},
 		WorkerConfigValues: map[string]*plugin_pb.ConfigValue{

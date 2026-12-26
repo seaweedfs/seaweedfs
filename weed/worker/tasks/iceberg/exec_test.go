@@ -53,6 +53,10 @@ type fakeFilerServer struct {
 	assignVolumeServer string
 	assignCount        int
 
+	// What GetFilerConfiguration answers; nil is a filer that reports nothing.
+	configuration    *filer_pb.GetFilerConfigurationResponse
+	configurationErr error
+
 	// Counters for assertions
 	createCalls int
 	updateCalls int
@@ -237,9 +241,12 @@ func (f *fakeFilerServer) AssignVolume(_ context.Context, _ *filer_pb.AssignVolu
 	}, nil
 }
 
-// GetFilerConfiguration reports no digest, as a filer that predates the
-// setting does, so uploads use the test process's digest mode.
+// GetFilerConfiguration reports no digest unless a test sets one, as a filer
+// that predates the setting does, so uploads use the test process's digest mode.
 func (f *fakeFilerServer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	if f.configuration != nil || f.configurationErr != nil {
+		return f.configuration, f.configurationErr
+	}
 	return &filer_pb.GetFilerConfigurationResponse{}, nil
 }
 

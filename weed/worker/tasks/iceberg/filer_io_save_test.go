@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // fakeVolumeServer accepts chunk uploads and records what it received, so a
@@ -187,5 +192,76 @@ func TestSaveFilerFileFailsWhenUploadFails(t *testing.T) {
 	}
 	if entry := fakeServer.getEntry("/buckets/lake/ns/tbl/data", "compact-2.parquet"); entry != nil {
 		t.Errorf("entry created despite the failed upload: %d inline bytes", len(entry.Content))
+	}
+}
+
+// The volume servers of a filer run with -encryptVolumeData hold no plaintext,
+// so a file the worker writes is encrypted there too, each chunk under the key
+// its entry holds. The worker reads its own file back, and the chunk digests are
+// those of the plaintext, in the filer's digest, whether it encrypts or not.
+func TestSaveFilerFileFollowsTheFilersSettings(t *testing.T) {
+	const dir, name = "/buckets/lake/ns/tbl/data", "compact-1.parquet"
+	content := make([]byte, 3*filerFileChunkSize/2)
+	for i := range content {
+		content[i] = byte(i)
+	}
+	for _, encrypt := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encrypt=%v", encrypt), func(t *testing.T) {
+			srv, client := startRemoteCachingFiler(t)
+			srv.enableAssign(srv.volumeHost)
+			srv.configuration = &filer_pb.GetFilerConfigurationResponse{Cipher: encrypt, Digest: util.DigestSha256}
+			if err := saveFilerFile(context.Background(), client, dir, name, content); err != nil {
+				t.Fatalf("saveFilerFile: %v", err)
+			}
+
+			entry := srv.getEntry(dir, name)
+			if len(entry.GetChunks()) != 2 {
+				t.Fatalf("got %d chunks, want 2", len(entry.GetChunks()))
+			}
+			for _, chunk := range entry.Chunks {
+				plain := content[chunk.Offset : chunk.Offset+int64(chunk.Size)]
+				if got := !bytes.Contains(srv.volume.dataFor(chunk.FileId), plain[:1024]); got != encrypt {
+					t.Errorf("chunk at %d: encrypted on the volume server is %v, want %v", chunk.Offset, got, encrypt)
+				}
+				if got := len(chunk.CipherKey) > 0; got != encrypt {
+					t.Errorf("chunk at %d: has a key is %v, want %v", chunk.Offset, got, encrypt)
+				}
+				if want := util.Base64Encode(util.Md5For(util.DigestSha256, plain)); chunk.ETag != want {
+					t.Errorf("chunk at %d: digest %q, want the plaintext's %q", chunk.Offset, chunk.ETag, want)
+				}
+			}
+			got, err := readEntryContent(context.Background(), client, entry, name)
+			if err != nil || !bytes.Equal(got, content) {
+				t.Errorf("the file does not read back as written: %d bytes, %v", len(got), err)
+			}
+		})
+	}
+}
+
+// Without the filer's settings, or with a digest this process cannot write, a
+// large file is not written at all.
+func TestSaveFilerFileNeedsTheFilersSettings(t *testing.T) {
+	const dir, name = "/buckets/lake/ns/tbl/data", "compact-1.parquet"
+	for _, tc := range []struct {
+		name          string
+		configuration *filer_pb.GetFilerConfigurationResponse
+		err           error
+		want          string
+	}{
+		{"unknown digest", &filer_pb.GetFilerConfigurationResponse{Digest: "sha3"}, nil, "unknown digest"},
+		{"no answer", nil, status.Error(codes.Unavailable, "filer is restarting"), "filer is restarting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, client := startRemoteCachingFiler(t)
+			srv.enableAssign(srv.volumeHost)
+			srv.configuration, srv.configurationErr = tc.configuration, tc.err
+			err := saveFilerFile(context.Background(), client, dir, name, make([]byte, inlineContentLimit+1))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("saveFilerFile: %v, want %q", err, tc.want)
+			}
+			if srv.volume.uploaded() != 0 || srv.getEntry(dir, name) != nil {
+				t.Error("the file was written")
+			}
+		})
 	}
 }

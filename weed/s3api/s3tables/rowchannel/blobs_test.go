@@ -3,7 +3,9 @@ package rowchannel
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"sync"
@@ -11,6 +13,8 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/s3tablestest"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -133,5 +137,54 @@ func TestReplayedCreateKeepsChunksOfUnknownAttempt(t *testing.T) {
 		if !slices.Contains(stored, chunk.GetFileIdString()) {
 			t.Fatalf("chunk %s of the landed create deleted; stored %v", chunk.GetFileIdString(), stored)
 		}
+	}
+}
+
+// cipherFiler is a filer run with -encryptVolumeData.
+type cipherFiler struct{ filer_pb.SeaweedFilerClient }
+
+func (c cipherFiler) GetFilerConfiguration(ctx context.Context, in *filer_pb.GetFilerConfigurationRequest, opts ...grpc.CallOption) (*filer_pb.GetFilerConfigurationResponse, error) {
+	resp, err := c.SeaweedFilerClient.GetFilerConfiguration(ctx, in, opts...)
+	if resp != nil {
+		resp.Cipher = true
+	}
+	return resp, err
+}
+
+// The volume servers of a filer that encrypts volume data hold a batch only
+// encrypted, each chunk under the key its entry holds, and it reads back.
+func TestUploadFollowsTheFilersCipher(t *testing.T) {
+	h, _ := volumeHarness(t)
+	v := volumeBlobs{filer: testFiler{cipherFiler{h.fs.Client}}}
+	content := make([]byte, uploadChunkSize+1024)
+	rand.Read(content)
+	ctx := context.Background()
+	chunks, _, err := v.put(ctx, h.table.batchesDir()+"/b", placement{collection: testBucket, replication: "000"}, content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chunks) != 2 {
+		t.Fatalf("got %d chunks, want 2", len(chunks))
+	}
+	for _, chunk := range chunks {
+		resp, err := http.Get(fmt.Sprintf("http://%s/%s", h.fs.VolumeURL, chunk.GetFileIdString()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(stored, content[chunk.Offset:chunk.Offset+1024]) {
+			t.Errorf("chunk at %d is on the volume server in the clear", chunk.Offset)
+		}
+		if _, err := util.Decrypt(stored, util.CipherKey(chunk.CipherKey)); err != nil {
+			t.Errorf("chunk at %d does not open with its key of %d bytes: %v", chunk.Offset, len(chunk.CipherKey), err)
+		}
+	}
+	got, err := v.get(ctx, &filer_pb.Entry{Chunks: chunks})
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("the batch does not read back as written: %d bytes, %v", len(got), err)
 	}
 }
