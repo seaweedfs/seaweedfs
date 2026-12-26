@@ -351,3 +351,25 @@ func TestBucketLinkRecordsFoundWithAnotherBucketsFolder(t *testing.T) {
 	_, err = store.dbs[DEFAULT].Get(id, nil)
 	require.Error(t, err)
 }
+
+// Writes that go to a bucket, elsewhere and to the bucket again are stored in
+// that order: an old name removed after its new one is kept when the new one
+// could not be stored.
+func TestCommitKeepsTheOldNameUntilTheNewOneIsStored(t *testing.T) {
+	store := openLevelDB3(t, t.TempDir())
+	ctx := context.Background()
+	require.NoError(t, store.InsertEntry(ctx, namedFile("/buckets/x/a", 1)))
+
+	txCtx, err := store.BeginTransaction(ctx)
+	require.NoError(t, err)
+	require.NoError(t, store.InsertEntry(txCtx, namedFile("/buckets/x/b", 2)))
+	require.NoError(t, store.InsertEntry(txCtx, namedFile("/moved", 1)))
+	require.NoError(t, store.DeleteEntry(txCtx, "/buckets/x/a"))
+	require.NoError(t, store.dbs[DEFAULT].Close())
+	require.Error(t, store.CommitTransaction(txCtx))
+
+	_, err = store.dbs["x"].Get(genKey("/", "a"), nil)
+	require.NoError(t, err)
+	_, err = store.dbs["x"].Get(genKey("/", "b"), nil)
+	require.NoError(t, err)
+}
