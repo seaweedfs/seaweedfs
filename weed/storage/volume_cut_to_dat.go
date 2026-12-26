@@ -96,12 +96,12 @@ func tornEnds(err error) bool {
 	return err != nil && (!errors.Is(err, errTailRepair) || errors.Is(err, errTailNotTorn))
 }
 
-// markReadOnlyByCheck takes what the check at a load returned for a volume that
-// was writable before it. After a failed check, the last append is that of the
-// records still whole.
+// markReadOnlyByCheck takes what the check at a load returned for a version 3
+// volume that was writable before it. After a failed check, the last append is
+// that of the records still whole.
 func (v *Volume) markReadOnlyByCheck(indexFile *os.File, err error, wasReadOnly bool) {
 	v.noWriteLock.Lock()
-	v.readOnlyByCheck = tornEnds(err) && !wasReadOnly
+	v.readOnlyByCheck = tornEnds(err) && !wasReadOnly && v.Version() == needle.Version3
 	v.noWriteLock.Unlock()
 	if err != nil {
 		if _, _, last, lastErr := v.wholeParts(indexFile); lastErr == nil {

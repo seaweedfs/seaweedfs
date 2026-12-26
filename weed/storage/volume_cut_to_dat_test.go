@@ -270,7 +270,7 @@ func TestCutIndexToDatLeavesAlone(t *testing.T) {
 			tornRecord(dat, "")
 			tornRecord(dat, "") // without a time a whole one is 8 bytes shorter
 			overwrite(dat, 0, byte(needle.Version2))
-		}, nil, true},
+		}, nil, false},
 		"marked read-only": {tornRecord, func(c *catchUpTest) {
 			store := &Store{Locations: []*DiskLocation{{volumes: map[needle.VolumeId]*Volume{1: c.ours}}}}
 			if err := store.MarkVolumeReadonly(1, false, false); err != nil {
