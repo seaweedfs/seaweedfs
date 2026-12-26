@@ -431,6 +431,31 @@ func TestCreateEntryTakesTags(t *testing.T) {
 	}
 }
 
+// The lock-required mark belongs to the destination's own writers: the copy's
+// mark stays, and the source's is not added.
+func TestCatchUpMetadataKeepsLockMark(t *testing.T) {
+	for _, tt := range []struct{ existing, incoming, want string }{
+		{"dst", "", "dst"}, {"dst", "src", "dst"}, {"", "src", ""},
+	} {
+		existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, 2000)
+		incoming := lockedVersion(sourceChunk, "", s3_constants.RetentionModeGovernance, 3000)
+		if tt.existing != "" {
+			existing.Extended[filer_pb.ExtLockRequiredKey] = []byte(tt.existing)
+		}
+		if tt.incoming != "" {
+			incoming.Extended[filer_pb.ExtLockRequiredKey] = []byte(tt.incoming)
+		}
+		updated, holds := catchUpMetadata(existing, incoming, time.Unix(1000, 0))
+		if !holds || updated == nil {
+			t.Fatalf("%+v: the later retention must be taken", tt)
+		}
+		mark, found := updated.GetExtended()[filer_pb.ExtLockRequiredKey]
+		if string(mark) != tt.want || found != (tt.want != "") {
+			t.Fatalf("%+v: lock mark %q (found %v), want %q", tt, mark, found, tt.want)
+		}
+	}
+}
+
 // A chunk the source stored again under a new file id, with the same bytes, as
 // a restore from another copy does: the copy keeps its chunk, which now names
 // the new file id as its source, and nothing is copied.

@@ -1112,6 +1112,15 @@ func catchUpMetadata(existing, incoming *filer_pb.Entry, now time.Time) (updated
 		}
 	}
 	updated.Extended = keepStrongerObjectLock(incoming.GetExtended(), existing.GetExtended(), now)
+	// the lock-required mark guards the destination's own writers: a catch-up neither drops nor adds it
+	if mark, found := existing.GetExtended()[filer_pb.ExtLockRequiredKey]; found {
+		if updated.Extended == nil {
+			updated.Extended = make(map[string][]byte)
+		}
+		updated.Extended[filer_pb.ExtLockRequiredKey] = mark
+	} else {
+		delete(updated.Extended, filer_pb.ExtLockRequiredKey)
+	}
 	updated.WormEnforcedAtTsNs = max(existing.GetWormEnforcedAtTsNs(), incoming.GetWormEnforcedAtTsNs())
 
 	if !rebound && updated.WormEnforcedAtTsNs == existing.GetWormEnforcedAtTsNs() && sameWritableMetadata(existing, updated) {
