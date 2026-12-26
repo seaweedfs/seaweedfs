@@ -743,7 +743,8 @@ func (fh *FileHandle) holdsFileOf(inv meta_cache.EntryInvalidation) bool {
 // filer yet. Creation times are whole seconds, and the clocks of a filer and a
 // mount may be a second apart. Where that leaves it open the file counts as made
 // since: the filer refuses it while something else has the name. A hard-linked
-// file can have been stored by another of its names, which tells nothing.
+// file can have been stored by another of its names, which tells nothing. A
+// stored file that nothing orders counts as the later one too, see unordered.
 func (fh *FileHandle) tookNameAfter(rename meta_cache.EntryInvalidation) bool {
 	_, crtime, link := fh.fileIdentity()
 	if rename.TsNs == 0 || len(link) > 0 {
@@ -752,8 +753,20 @@ func (fh *FileHandle) tookNameAfter(rename meta_cache.EntryInvalidation) bool {
 	if fh.unpublishedCreate() {
 		return rename.TsNs < time.Unix(crtime+2, 0).UnixNano()
 	}
-	return fh.storedAfter(rename) ||
+	return fh.storedAfter(rename) || fh.unordered(rename) ||
 		rename.TsNs < fh.entryVersionTsNs.Load() && sameClockDomain(fh.entryVersionSignature.Load(), rename.Signatures)
+}
+
+// unordered reports whether nothing tells which came first, the change or what
+// the handle holds: the filer that stored that is one that sets no commit stamp,
+// and the change has its place in the log of another one. So the change can be
+// from before the handle's file came to the name. Taken for a later one that
+// replaced the file, it would have the handle marked deleted, and what is
+// written from then on would be dropped without an error. A change that did
+// replace the file names it, or the filer sends its removal as well.
+func (fh *FileHandle) unordered(change meta_cache.EntryInvalidation) bool {
+	base := fh.baseEntry.Load()
+	return base != nil && base.CommitTsNs == 0 && !sameClockDomain(fh.entryVersionSignature.Load(), change.Signatures)
 }
 
 // storedAfter reports whether the filer stored the handle's file, or renamed it

@@ -31,6 +31,9 @@ type hardLinkFiler struct {
 	records map[string]*filer_pb.Entry
 	blobs   map[string]*filer_pb.Entry
 	stamp   int64
+	// noStamps leaves the commit stamp out of what is stored, as a filer does
+	// that has none. The answers still have the position.
+	noStamps bool
 	// failLookups fails that many lookups of failName once a delete ran.
 	failName    string
 	failLookups int
@@ -97,6 +100,9 @@ func (s *hardLinkFiler) store(entry *filer_pb.Entry) *filer_pb.Entry {
 	s.stamp++
 	stored := filer.FromPbEntry("/", entry).ToProtoEntry()
 	stored.CommitTsNs = s.stamp
+	if s.noStamps {
+		stored.CommitTsNs = 0
+	}
 	if old := s.records[entry.Name]; old != nil && len(old.HardLinkId) > 0 && string(old.HardLinkId) != string(entry.HardLinkId) {
 		s.unlinkBlob(old.HardLinkId)
 	}
@@ -169,9 +175,9 @@ func (s *hardLinkFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntry
 			return nil, err
 		}
 	}
-	return &filer_pb.CreateEntryResponse{LogTsNs: stored.CommitTsNs, MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+	return &filer_pb.CreateEntryResponse{LogTsNs: s.stamp, MetadataEvent: &filer_pb.SubscribeMetadataResponse{
 		Directory:         r.Directory,
-		TsNs:              stored.CommitTsNs,
+		TsNs:              s.stamp,
 		EventNotification: &filer_pb.EventNotification{OldEntry: current, NewEntry: stored, NewParentPath: r.Directory},
 	}}, nil
 }
