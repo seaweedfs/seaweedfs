@@ -656,7 +656,7 @@ func extractJobInfo(resp *filer_pb.SubscribeMetadataResponse) (p, newPath util.F
 	// renaming: the namespace is reshaped on both sides, so a directory
 	// rename is a barrier on both source and destination.
 	p = util.FullPath(resp.Directory).Child(oldEntry.Name)
-	newPath = util.FullPath(resp.EventNotification.NewParentPath).Child(newEntry.Name)
+	newPath = util.FullPath(filer_pb.MetadataEventTargetDirectory(resp)).Child(newEntry.Name)
 	kind = classifyDirEvent(oldEntry.IsDirectory, false)
 	return
 }
