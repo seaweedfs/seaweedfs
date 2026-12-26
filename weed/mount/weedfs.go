@@ -1334,7 +1334,7 @@ func (wfs *WFS) SetEntryChangeListener(fn func(meta_cache.EntryInvalidation)) {
 // open here, so a listener sees changes made anywhere in the cluster.
 func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	wfs.lookupAnswers.changed(invalidation.Path)
-	wfs.fileEvents.note(invalidation)
+	defer wfs.fileEvents.note(invalidation)()
 	wfs.entryChangeMu.RLock()
 	listener := wfs.entryChanged
 	wfs.entryChangeMu.RUnlock()

@@ -4,9 +4,11 @@ package mount
 
 import (
 	"fmt"
+	"sync"
 	"syscall"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
@@ -87,6 +89,36 @@ func TestOpenHearsAnEventThatCameBeforeItsHandle(t *testing.T) {
 			return nil, nil
 		}
 		k.openLate(syscall.O_RDONLY, 200, 1)
+	})
+	t.Run("with the handle of an earlier open closed as the event came", func(t *testing.T) {
+		k := newTest(t)
+		_, earlier, _, _ := k.wfs.fhMap.AcquireFileHandle(k.wfs, k.inode, k.fake.stored("f"), 1, 7)
+		clearSupplementaryGroupCache()
+		groups := lookupSupplementaryGroupIDs
+		t.Cleanup(func() { lookupSupplementaryGroupIDs = groups })
+		released, resume, opened := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		lookupSupplementaryGroupIDs = func(uint32) ([]string, error) {
+			if earlier != 0 {
+				k.wfs.ReleaseHandle(earlier)
+				earlier = 0
+				close(released)
+				<-resume
+			}
+			return nil, nil
+		}
+		var once sync.Once
+		k.wfs.SetEntryChangeListener(func(meta_cache.EntryInvalidation) {
+			once.Do(func() {
+				go func() {
+					defer close(opened)
+					k.openLate(syscall.O_RDONLY, 200, 1)
+				}()
+				<-released
+			})
+		})
+		k.hear(k.peerWrites(2))
+		close(resume)
+		<-opened
 	})
 	t.Run("about another file", func(t *testing.T) {
 		k := newTest(t)

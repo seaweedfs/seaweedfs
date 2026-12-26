@@ -21,16 +21,19 @@ func (e *fileEvents) slot(file string) *atomic.Int64 {
 	return &e.last[maphash.String(lookupAnswerSeed, file)%uint64(len(e.last))]
 }
 
-// note goes before the event looks for a handle: an open then finds the note,
-// or the event finds the handle. It has the link id as well as the names: the
-// open may go by another name of the file.
-func (e *fileEvents) note(event meta_cache.EntryInvalidation) {
-	at := e.count.Add(1)
+// note goes before the event looks for a handle, and the count moves on only
+// once it has, by calling what note returns: an open that read the count before
+// then finds the note, or the event finds the handle. Events come one at a
+// time. It has the link id as well as the names: the open may go by another
+// name of the file.
+func (e *fileEvents) note(event meta_cache.EntryInvalidation) (looked func()) {
+	at := e.count.Load() + 1
 	for _, file := range [...]string{string(event.Path), string(event.RenamedTo), string(event.HardLinkId), string(event.LiveHardLinkId)} {
 		if file != "" {
 			e.slot(file).Store(at)
 		}
 	}
+	return func() { e.count.Store(at) }
 }
 
 // since reports whether an event about the file came after the count was read.
