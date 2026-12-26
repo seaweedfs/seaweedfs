@@ -294,7 +294,7 @@ func TestTookNameAfter(t *testing.T) {
 	}{
 		{name: "stored after the rename", stored: 1501, renamedAt: 1500, want: true},
 		{name: "stored before it", stored: 1499, renamedAt: 1500},
-		{name: "stored by a filer with another clock", stored: 1501, filer: 6, renamedAt: 1500},
+		{name: "stored by a filer with another clock, which nothing orders", stored: 1499, filer: 6, renamedAt: 1500, want: true},
 		{name: "a hard link stored after it", stored: 1501, linked: true, renamedAt: 1500},
 		{name: "made after it", made: 100, renamedAt: 90 * second, want: true},
 		{name: "made in its second", made: 100, renamedAt: 100*second + 999, want: true},

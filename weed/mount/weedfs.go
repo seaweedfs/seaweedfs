@@ -1626,6 +1626,12 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	if held, _, _ := fh.fileIdentity(); held != 0 && held != invalidation.Inode && fh.storedAfter(invalidation) {
 		return
 	}
+	// The same where nothing orders the two, unless the event says that it is
+	// the handle's file that another one was written over.
+	if entry, base := invalidation.Entry, fh.baseEntry.Load(); entry != nil && len(base.GetHardLinkId()) == 0 && replacedByAnotherFile(entry, base) &&
+		(invalidation.Replaced == nil || replacedByAnotherFile(invalidation.Replaced, base)) && fh.unordered(invalidation) {
+		return
+	}
 
 	// An event about another file that had this name is not about the one the
 	// handle holds. A writer that renames tmp files into place recreates the
@@ -1795,6 +1801,11 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		fh.advanceEntryVersion(candidateTsNs, 0)
 		return
 	}
+	// Late, and from a filer whose positions do not compare with the handle's.
+	// No other event would bring the handle forward again.
+	if wfs.holdsLaterVersionThan(fh, candidate, invalidation) {
+		return
+	}
 	// A dirty handle replays its own changes onto the peer's entry, keeping
 	// its pages. An unmergeable change or a replaced file keeps the writes;
 	// the flush reports the conflict.
@@ -1878,6 +1889,30 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	fh.baseEntry.Store(proto.Clone(candidate).(*filer_pb.Entry))
 	fh.advanceEntryVersion(candidateTsNs, 0)
 	return
+}
+
+// holdsLaterVersionThan reports whether entry, which the event brings, is from
+// before what the handle holds. The commit stamps tell, and for what this mount
+// changed itself its own clock where the filers set no stamps. A hard-linked file
+// can have been stored by another of its names, which tells nothing.
+func (wfs *WFS) holdsLaterVersionThan(fh *FileHandle, entry *filer_pb.Entry, event meta_cache.EntryInvalidation) bool {
+	base := fh.baseEntry.Load()
+	if len(base.GetHardLinkId()) > 0 || len(entry.HardLinkId) > 0 {
+		return false
+	}
+	if entry.CommitTsNs != 0 && entry.CommitTsNs < max(base.GetCommitTsNs(), fh.renamedTsNs.Load()) {
+		return true
+	}
+	return wfs.ownEvent(event) && fh.unordered(event) && changedAfter(base, entry)
+}
+
+// changedAfter reports whether a was changed later than b, by the clock of the
+// client that changed both. Not by the time of the last write, which a program
+// can set back.
+func changedAfter(a, b *filer_pb.Entry) bool {
+	at, atNs := filer.CtimeOf(a.GetAttributes())
+	bt, btNs := filer.CtimeOf(b.GetAttributes())
+	return at > bt || at == bt && atNs > btNs
 }
 
 // followFromTakenName applies a rename or a delete to the handle of a file that

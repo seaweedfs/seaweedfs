@@ -1805,6 +1805,10 @@ type EntryInvalidation struct {
 	// RenamedFrom is the source when a rename brought Entry to this path:
 	// whatever file had the name before is not the one that has it now.
 	RenamedFrom util.FullPath
+	// Replaced is the entry that Entry was written over at the path. A create
+	// has none, and neither has a rename: the filer tells of a file that one
+	// replaced by an event of its own, the removal of that file.
+	Replaced *filer_pb.Entry
 	// Signatures from the event. The filer that logged it appends its own, so
 	// this identifies the clock domain TsNs belongs to.
 	Signatures []int32
@@ -2643,7 +2647,7 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 			invalidations = append(invalidations, EntryInvalidation{Path: oldKey, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedTo: newKey, WasDirectory: message.OldEntry.IsDirectory}.identifiedBy(left))
 			invalidations = append(invalidations, EntryInvalidation{Path: newKey, Entry: message.NewEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures, RenamedFrom: oldKey}.identifiedBy(message.NewEntry))
 		} else {
-			invalidation := EntryInvalidation{Path: oldKey, Entry: message.NewEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures}.identifiedBy(message.NewEntry)
+			invalidation := EntryInvalidation{Path: oldKey, Entry: message.NewEntry, Replaced: message.OldEntry, TsNs: resp.TsNs, MutationTsNs: mutationTsNs, Signatures: signatures}.identifiedBy(message.NewEntry)
 			if !bytes.Equal(message.OldEntry.HardLinkId, message.NewEntry.HardLinkId) {
 				invalidation.LiveHardLinkId = liveHardLinkId(message.OldEntry)
 			}
