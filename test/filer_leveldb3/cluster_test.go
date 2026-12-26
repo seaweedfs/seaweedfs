@@ -24,7 +24,9 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/test/testutil"
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
 
 const (
@@ -107,6 +109,13 @@ func startFilers(t *testing.T, store string, filers int) *cluster {
 	}
 	require.Eventually(t, func() bool { return c.tryPut("/ready", []byte("x")) == nil }, time.Minute, 200*time.Millisecond,
 		"volume: %s", c.logTail("volume"))
+	master, err := grpc.NewClient(pb.ServerAddress(c.master).ToGrpcAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer master.Close()
+	require.Eventually(t, func() bool {
+		resp, err := master_pb.NewSeaweedClient(master).ListClusterNodes(context.Background(), &master_pb.ListClusterNodesRequest{ClientType: "filer"})
+		return err == nil && len(resp.ClusterNodes) == filers
+	}, time.Minute, 50*time.Millisecond, "a bucket goes only to a filer that is connected to the master")
 	return c
 }
 
