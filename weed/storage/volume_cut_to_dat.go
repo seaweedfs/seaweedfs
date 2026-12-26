@@ -143,6 +143,11 @@ func (v *Volume) CutIndexToDat() (cut int64, err error) {
 	if err != nil || idxSize == stat.Size() && datSize == datFileSize {
 		return 0, err
 	}
+	// A database built from the .idx may still have the rows, and a load would go
+	// on from there. So it goes first.
+	if err = errors.Join(os.RemoveAll(v.FileName(".ldb")), os.RemoveAll(v.FileName(".rdb"))); err != nil {
+		return 0, err
+	}
 	cut = (stat.Size() - idxSize) / NeedleMapEntrySize
 	glog.Warningf("volume %d: a power loss left %d rows in the .idx without a record in the .dat, and %d bytes of zeros at its end; cutting both off",
 		v.Id, cut, datFileSize-datSize)
@@ -162,9 +167,6 @@ func (v *Volume) CutIndexToDat() (cut int64, err error) {
 	}
 	v.DataBackend = nil
 	stats.VolumeServerVolumeGauge.WithLabelValues(v.Collection, "volume").Dec()
-	// A database built from the .idx may still have the rows.
-	os.RemoveAll(v.FileName(".ldb"))
-	os.Remove(v.FileName(".rdb"))
 
 	reload := func(readOnly bool) error {
 		v.noWriteLock.Lock()

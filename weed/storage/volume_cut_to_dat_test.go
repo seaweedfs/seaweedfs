@@ -324,6 +324,28 @@ func TestCutIndexToDatLeavesTooManyZeros(t *testing.T) {
 	}
 }
 
+// Nothing is cut while a database is there that has the rows, too.
+func TestCutIndexToDatAfterItsDatabase(t *testing.T) {
+	if os.Getuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("root, and anyone on Windows, removes files from any directory")
+	}
+	c := newCatchUpTest(t, NeedleMapLevelDb, "")
+	c.write(1, "some data", c.ours)
+	c.write(2, "some data", c.ours)
+	c.tear(tornRecord)
+	ldb, idx := c.ours.FileName(".ldb"), c.ours.FileName(".idx")
+	os.Chmod(ldb, 0555)
+	defer os.Chmod(ldb, 0755)
+	if cut, err := c.ours.CutIndexToDat(); cut != 0 || err == nil || !c.ours.IsReadOnly() {
+		t.Errorf("cut %d rows, %v, read-only %v", cut, err, c.ours.IsReadOnly())
+	}
+	if stat, _ := os.Stat(idx); stat.Size() != 2*types.NeedleMapEntrySize {
+		t.Errorf("the .idx has %d bytes", stat.Size())
+	}
+	os.Chmod(ldb, 0755)
+	c.expectCut(1, false)
+}
+
 // A volume that cannot be loaded for writes is loaded for reads again.
 func TestCutIndexToDatFallsBack(t *testing.T) {
 	if os.Getuid() == 0 || runtime.GOOS == "windows" {
