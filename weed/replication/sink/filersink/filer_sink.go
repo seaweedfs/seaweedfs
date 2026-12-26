@@ -1114,10 +1114,9 @@ func catchUpMetadata(existing, incoming *filer_pb.Entry, now time.Time) (updated
 	updated.Chunks = chunks
 	if incoming.Attributes != nil {
 		updated.Attributes = proto.Clone(incoming.Attributes).(*filer_pb.FuseAttributes)
-		if updated.Attributes.TtlSec == 0 {
-			// as in sameWritableMetadata, a TTL-less source keeps the destination's storage-rule TTL
-			updated.Attributes.TtlSec = existing.GetAttributes().GetTtlSec()
-		}
+		// the TTL counts from the copy's creation, which the update keeps, so the
+		// source's TTL could expire the copy at once: the copy keeps its own
+		updated.Attributes.TtlSec = existing.GetAttributes().GetTtlSec()
 	}
 	updated.Extended = keepStrongerObjectLock(incoming.GetExtended(), existing.GetExtended(), now)
 	// the lock-required mark guards the destination's own writers: a catch-up neither drops nor adds it

@@ -274,11 +274,11 @@ func TestCatchUpMetadataWormStamp(t *testing.T) {
 	}
 }
 
-// A source without a TTL keeps the TTL the destination's storage rule gave the
-// copy; a TTL the source sets is taken.
+// The copy keeps its own TTL, the one its storage rule gave it or none: the
+// TTL counts from the copy's creation, so a source TTL could expire it at once.
 func TestCatchUpMetadataKeepsStorageRuleTtl(t *testing.T) {
 	for _, tt := range []struct{ existing, incoming, want int32 }{
-		{3600, 0, 3600}, {3600, 60, 60}, {0, 0, 0},
+		{3600, 0, 3600}, {3600, 60, 3600}, {0, 60, 0}, {0, 0, 0},
 	} {
 		existing := lockedVersion(copiedChunk, sourceChunk, s3_constants.RetentionModeGovernance, 2000)
 		existing.Attributes.TtlSec = tt.existing
