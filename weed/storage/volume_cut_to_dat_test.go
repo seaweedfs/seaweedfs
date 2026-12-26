@@ -27,6 +27,16 @@ func (c *catchUpTest) tear(change func(dat, idx string)) {
 	}
 }
 
+// failCopy mounts our replica again as after a copy that failed to replace it.
+func (c *catchUpTest) failCopy() {
+	c.Helper()
+	noWriteOrDelete, noWriteCanDelete, _, _ := c.ours.StopWrites()
+	dir := c.ours.dir
+	c.ours.Close()
+	c.ours = c.load(dir)
+	c.ours.RestoreMarks(noWriteOrDelete, noWriteCanDelete)
+}
+
 func (c *catchUpTest) expectCut(rows int64, readOnly bool) {
 	c.Helper()
 	if cut, err := c.ours.CutIndexToDat(); cut != rows || err != nil || c.ours.IsReadOnly() != readOnly {
@@ -73,6 +83,7 @@ func TestCutIndexToDat(t *testing.T) {
 		{"rows for the zeros", 4, 0, 0, 6 * row, 0, 2},
 		{"rows for the zeros and past the end", 4, 0, -30, 6 * row, 0, 2},
 		{"fewer rows than records before the zeros", 4, 0, 0, 2 * row, 0, 0},
+		{"no rows for the records before the zeros", 4, 0, 0, 0, 0, 0},
 		{"zeros from within a record", 4, 20, 0, 6 * row, 0, 2},
 		{"zeros from within a record, without rows", 4, 20, 0, 4 * row, 0, 0},
 		{"more zeros than the records had", 6, 0, 4096, 6 * row, 0, 0},
@@ -110,7 +121,7 @@ func TestCutIndexToDat(t *testing.T) {
 				c.expectCut(test.cut, false)
 
 				written, deleted := 0, 0
-				if test.idx == 2*row {
+				if test.idx <= 2*row {
 					deleted++ // a load makes a needle without data of a delete that has no row
 				}
 				for i := test.whole; i < records; i++ {
@@ -269,8 +280,18 @@ func TestCutIndexToDatLeavesAlone(t *testing.T) {
 				c.Fatal(err)
 			}
 		}, false},
-		"marked read-only until its copy failed":                 {tornRecord, func(c *catchUpTest) { c.ours.RestoreMarks(true, false) }, false},
-		"marked read-only but for deletes until its copy failed": {tornRecord, func(c *catchUpTest) { c.ours.RestoreMarks(false, true) }, false},
+		"marked read-only, then a copy failed": {tornRecord, func(c *catchUpTest) {
+			store := &Store{Locations: []*DiskLocation{{volumes: map[needle.VolumeId]*Volume{1: c.ours}}}}
+			if err := store.MarkVolumeReadonly(1, false, false); err != nil {
+				c.Fatal(err)
+			}
+			c.failCopy()
+		}, false},
+		"quarantined after I/O errors, then a copy failed": {tornRecord, func(c *catchUpTest) {
+			c.ours.markIoQuarantined()
+			c.failCopy()
+		}, false},
+		"marked read-only but for deletes until a copy failed": {tornRecord, func(c *catchUpTest) { c.ours.RestoreMarks(false, true) }, false},
 		"marked writable, then a sync failed": {tornRecord, func(c *catchUpTest) {
 			store := &Store{Locations: []*DiskLocation{{volumes: map[needle.VolumeId]*Volume{1: c.ours}}}}
 			if err := store.MarkVolumeWritable(1, false); err != nil {
@@ -337,6 +358,35 @@ func TestCutIndexToDatLeavesTooManyZeros(t *testing.T) {
 	}
 	if after, _ := os.Stat(c.ours.FileName(".idx")); after.Size() != idx.Size() {
 		t.Errorf("the .idx had %d bytes, now %d", idx.Size(), after.Size())
+	}
+}
+
+// A copy that failed to replace a torn volume leaves it to be cut.
+func TestCutIndexToDatAfterAFailedCopy(t *testing.T) {
+	c := newCatchUpTest(t, NeedleMapInMemory, "")
+	c.write(1, "some data", c.ours)
+	c.write(2, "some data", c.ours)
+	c.tear(tornRecord)
+	c.failCopy()
+	c.expectCut(1, false)
+}
+
+// The check at the load can fail for an I/O error in its own repair, too.
+func TestTornEndsAfterAFailedRepair(t *testing.T) {
+	for rows := range int64(2) {
+		c := newCatchUpTest(t, NeedleMapInMemory, "")
+		c.write(1, "some data", c.ours)
+		c.write(2, "some data", c.ours)
+		resize(c.ours.FileName(".idx"), rows*types.NeedleMapEntrySize)
+		indexFile, err := os.OpenFile(c.ours.FileName(".idx"), os.O_RDWR, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer indexFile.Close()
+		c.ours.DataBackend = &faultyDatFile{BackendStorageFile: c.ours.DataBackend, failSync: true}
+		if _, err = CheckVolumeDataIntegrity(c.ours, indexFile); err == nil || tornEnds(err) {
+			t.Errorf("%d rows: %v", rows, err)
+		}
 	}
 }
 

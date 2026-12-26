@@ -89,6 +89,13 @@ func (v *Volume) wholeParts(indexFile *os.File) (idxSize, datSize int64, lastApp
 	return idxSize, datSize, 0, nil
 }
 
+// tornEnds tells whether the check at a load failed for what it found. If it was
+// for an I/O error in a repair, no other one is tried: the kernel tells only once
+// that it gave data up.
+func tornEnds(err error) bool {
+	return err != nil && (!errors.Is(err, errTailRepair) || errors.Is(err, errTailNotTorn))
+}
+
 // ReadOnlyByCheck tells whether a volume is read-only for no other reason than
 // that the check at its load failed.
 func (v *Volume) ReadOnlyByCheck() bool {

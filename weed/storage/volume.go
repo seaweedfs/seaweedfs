@@ -868,14 +868,17 @@ var ErrVolumeBeingReplaced = errors.New("being replaced by a copy")
 // StopWrites refuses writes and deletes until ResumeWrites, and returns what
 // the volume refused before. It waits for the write in flight: one whose fsync
 // fails can still make the volume unavailable. Marks are refused too: a copy
-// that fails mounts the volume again with the ones returned here.
+// that fails mounts the volume again with the ones returned here. What the check
+// at the load found is not among them, as the next load finds it again.
 func (v *Volume) StopWrites() (noWriteOrDelete, noWriteCanDelete, unavailable bool, unavailableReason string) {
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
 	v.noWriteLock.Lock()
 	defer v.noWriteLock.Unlock()
 	v.writesStopped = true
-	return v.noWriteOrDelete || v.ioUnavailable, v.noWriteCanDelete, v.ioUnavailable, v.ioUnavailableError
+	_, _, quarantined := v.getIoErrorState()
+	marked := v.noWriteOrDelete && (!v.readOnlyByCheck || quarantined)
+	return marked || v.ioUnavailable, v.noWriteCanDelete, v.ioUnavailable, v.ioUnavailableError
 }
 
 // RestoreMarks sets the marks StopWrites returned on the volume mounted again.
