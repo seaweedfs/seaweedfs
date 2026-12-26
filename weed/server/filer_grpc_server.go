@@ -2273,7 +2273,7 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		if now.After(entry.Attr.Mtime) {
 			entry.Attr.Mtime = now
 		}
-		if now.After(entry.Attr.Ctime) {
+		if entry.Attr.Ctime = entry.Attr.CtimeOrMtime(); now.After(entry.Attr.Ctime) {
 			entry.Attr.Ctime = now
 		}
 	}
