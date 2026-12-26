@@ -605,6 +605,7 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	glog.V(1).Infof("createFile: %s", entryFullPath)
 	var answerLost atomic.Bool
 	resp, err := wfs.streamCreateEntry(context.Background(), request, &answerLost)
+	wfs.noteAnswer(resp)
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
 		if stored, tsNs := wfs.ownExclusiveCreate(dirFullPath, newEntry); stored != nil {
 			glog.V(0).Infof("createFile %s: %v, but the file is this create's own: its answer was lost", entryFullPath, err)

@@ -3,6 +3,7 @@ package mount
 import (
 	"bytes"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -18,6 +19,10 @@ type FileHandleToInode struct {
 	// renamedTo has the open files a late rename brought to a name that leads
 	// to a file made since here, by that name.
 	renamedTo map[util.FullPath]renamedNote
+	// leftName has the open files that another client took from a name before a
+	// change made here did, by that name, until the events come that tell. One
+	// after the other, several can have left it by then.
+	leftName map[util.FullPath][]*FileHandle
 }
 
 // renamedNote is an open file noted by the name the rename at tsNs brought it to.
@@ -31,6 +36,7 @@ func NewFileHandleToInode() *FileHandleToInode {
 		inode2fh:  make(map[uint64]*FileHandle),
 		fh2inode:  make(map[FileHandleId]uint64),
 		renamedTo: make(map[util.FullPath]renamedNote),
+		leftName:  make(map[util.FullPath][]*FileHandle),
 	}
 }
 
@@ -72,19 +78,48 @@ func (i *FileHandleToInode) SetRenamedTo(name util.FullPath, fh *FileHandle, tsN
 	return true
 }
 
-// FindRenamedTo returns the handle noted by the name, or nil.
+// NoteLeft notes fh, unless it is closed by now, as one of the files that have
+// left the name. It gives up its previous note.
+func (i *FileHandleToInode) NoteLeft(name util.FullPath, fh *FileHandle) {
+	i.Lock()
+	defer i.Unlock()
+	i.dropRenamedTo(fh)
+	if i.inode2fh[fh.inode] == fh {
+		i.leftName[name] = append(i.leftName[name], fh)
+	}
+}
+
+// NotedAt returns the handles noted by the name: of the file a rename brought
+// there, and of those that have left it, the first one first.
+func (i *FileHandleToInode) NotedAt(name util.FullPath) (noted []*FileHandle) {
+	i.RLock()
+	defer i.RUnlock()
+	if renamed, found := i.renamedTo[name]; found {
+		noted = append(noted, renamed.fh)
+	}
+	return append(noted, i.leftName[name]...)
+}
+
+// FindRenamedTo returns the handle of the file noted as brought to the name by a
+// rename, or nil.
 func (i *FileHandleToInode) FindRenamedTo(name util.FullPath) *FileHandle {
 	i.RLock()
 	defer i.RUnlock()
 	return i.renamedTo[name].fh
 }
 
-// IsRenamedTo reports whether fh is noted by a name a rename brought it to.
+// IsRenamedTo reports whether fh is noted by a name, one a rename brought it to
+// or one it has left.
 func (i *FileHandleToInode) IsRenamedTo(fh *FileHandle) bool {
 	i.RLock()
 	defer i.RUnlock()
 	for _, noted := range i.renamedTo {
 		if noted.fh == fh {
+			return true
+		}
+	}
+	for _, left := range i.leftName {
+		if slices.Contains(left, fh) {
 			return true
 		}
 	}
@@ -94,6 +129,13 @@ func (i *FileHandleToInode) IsRenamedTo(fh *FileHandle) bool {
 // dropRenamedTo needs the lock held.
 func (i *FileHandleToInode) dropRenamedTo(fh *FileHandle) {
 	maps.DeleteFunc(i.renamedTo, func(_ util.FullPath, noted renamedNote) bool { return noted.fh == fh })
+	for name, left := range i.leftName {
+		if left = slices.DeleteFunc(left, func(noted *FileHandle) bool { return noted == fh }); len(left) > 0 {
+			i.leftName[name] = left
+		} else {
+			delete(i.leftName, name)
+		}
+	}
 }
 
 // FindHardLink returns the open handles on the file hardLinkId names,

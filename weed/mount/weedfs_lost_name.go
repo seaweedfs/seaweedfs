@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"syscall"
 	"time"
 
@@ -120,7 +121,7 @@ func (wfs *WFS) awaitTakenName(fh *FileHandle, name util.FullPath) bool {
 			// still to come: the table never has the file at linkedAt, nor one
 			// that a change here took the name from (see noteTakenName).
 			_, named := wfs.inodeToPath.GetPath(fh.inode)
-			toCome := len(fh.baseEntry.Load().GetHardLinkId()) > 0 || wfs.fhMap.FindRenamedTo(name) == fh && !wfs.handleDeleted(fh)
+			toCome := len(fh.baseEntry.Load().GetHardLinkId()) > 0 || slices.Contains(wfs.fhMap.NotedAt(name), fh) && !wfs.handleDeleted(fh)
 			if named == fuse.OK || fh.FullPath() != name || !toCome {
 				return true
 			}
@@ -146,8 +147,17 @@ func (wfs *WFS) noteTakenName(fh *FileHandle, path util.FullPath) {
 		return // the event has come meanwhile
 	}
 	fh.RememberPath(path)
-	fh.followedRename = followedRename{to: path, left: true}
-	wfs.fhMap.SetRenamedTo(path, fh, 0, nil)
+	fh.followedRename = followedRename{to: path}
+	wfs.fhMap.NoteLeft(path, fh)
+	wfs.dropNameLease(fh)
+}
+
+// noteAnswer learns from the filer's answer to a create whether its answers carry
+// the event of the change, see answersTell.
+func (wfs *WFS) noteAnswer(resp *filer_pb.CreateEntryResponse) {
+	if resp.GetMetadataEvent() != nil {
+		wfs.answersTell.Store(true)
+	}
 }
 
 // removedAnother reports whether the delete that the filer answered with resp did

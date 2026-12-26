@@ -816,6 +816,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			sends++
 			var callErr error
 			resp, callErr = filer_pb.CreateEntryWithResponse(ctx, client, request)
+			wfs.noteAnswer(resp)
 			if errors.Is(callErr, filer_pb.ErrPreconditionFailed) {
 				publication.refused = true
 			}
@@ -1487,7 +1488,6 @@ func (wfs *WFS) ackedBase(resp *filer_pb.CreateEntryResponse, requested *filer_p
 	if stored == nil {
 		return requested
 	}
-	wfs.answersTell.Store(true)
 	base := proto.Clone(stored).(*filer_pb.Entry)
 	filer_pb.AfterEntryDeserialization(base.Chunks)
 	wfs.mapPbIdFromFilerToLocal(base)

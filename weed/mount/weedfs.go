@@ -1893,32 +1893,38 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 	}
 	if over := wfs.fhMap.FindRenamedTo(invalidation.RenamedTo); over != nil && invalidation.RenamedTo != "" {
 		lock := wfs.fhLockTable.AcquireLock("followFromTakenName", over.fh, util.SharedLock)
-		destroyed := !over.followedRename.left && wfs.followedOnlyTo(over, invalidation.RenamedTo, invalidation.TsNs)
+		destroyed := wfs.followedOnlyTo(over, invalidation.RenamedTo, invalidation.TsNs)
 		wfs.fhLockTable.ReleaseLock(over.fh, lock)
 		if destroyed {
 			wfs.markHandleReplaced(over.inode, invalidation)
 		}
 	}
-	fh := wfs.fhMap.FindRenamedTo(invalidation.Path)
-	if fh == nil {
-		return
+	for _, fh := range wfs.fhMap.NotedAt(invalidation.Path) {
+		if fh.holdsFileOf(invalidation) && wfs.followFromNote(fh, invalidation) {
+			return
+		}
 	}
-	lock := wfs.fhLockTable.AcquireLock("followFromTakenName", fh.fh, util.ExclusiveLock)
+}
+
+// followFromNote applies the rename or the delete to one handle noted by the
+// event's path, and reports whether that handle's file is the one it is about.
+func (wfs *WFS) followFromNote(fh *FileHandle, invalidation meta_cache.EntryInvalidation) bool {
+	lock := wfs.fhLockTable.AcquireLock("followFromNote", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	fh.entryLock.Lock()
 	defer fh.entryLock.Unlock()
 	if !wfs.followedOnlyTo(fh, invalidation.Path, invalidation.TsNs) || !fh.holdsFileOf(invalidation) {
-		return
+		return false
 	}
 	if invalidation.Deleted {
 		fh.isDeleted = true
 		fh.deleteEpoch++
 		wfs.dropNameLease(fh)
-		return
+		return true
 	}
 	wfs.followRename(fh, invalidation.RenamedTo, invalidation.TsNs)
 	if !wfs.noteRenamedTo(fh, invalidation.RenamedTo, invalidation.TsNs) {
-		return
+		return true
 	}
 	// The rename destroyed a file looked up at the new name, as MovePath has
 	// it. One open there has a handle that tells.
@@ -1928,6 +1934,7 @@ func (wfs *WFS) followFromTakenName(invalidation meta_cache.EntryInvalidation) {
 		}
 	}
 	wfs.inodeToPath.AddAlias(fh.inode, invalidation.RenamedTo)
+	return true
 }
 
 // noteRenamedTo notes the handle by the name the rename at tsNs brought its file
@@ -2001,9 +2008,6 @@ func tookTheNameWithTheSameInode(invalidation meta_cache.EntryInvalidation, cand
 type followedRename struct {
 	to   util.FullPath
 	tsNs int64
-	// left is set once a change made here found the file gone from to, see
-	// noteTakenName. What a rename to that name replaces is another file then.
-	left bool
 }
 
 // broughtHere reports whether invalidation is the other half of that event:

@@ -5,12 +5,15 @@ package mount
 import (
 	"context"
 	"fmt"
+	"slices"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
@@ -175,6 +178,76 @@ func TestNameTakenHereAfterAnotherClientTookIt(t *testing.T) {
 	}
 }
 
+// The other client does so again with the file made here since, open as well, and
+// this mount takes the name once more, all before an event comes. Each of the two
+// open files is found by its own.
+func TestNameTakenHereFromOneFileAfterTheOther(t *testing.T) {
+	for _, how := range []string{"unlinked", "renamed over", "created", "made a node", "made a directory", "made a symlink"} {
+		for _, movedTo := range [][2]string{{"a", "b"}, {"a", ""}, {"", "b"}} {
+			for _, flushedFirst := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s here, moved to %q, flushed before the events %v", how, movedTo, flushedFirst), func(t *testing.T) {
+					wfs, fake, first, _ := openPeerUnlinkTestFile(t)
+					fake.mu.Lock()
+					fake.store(smallFile("next", 43, 50))
+					fake.mu.Unlock()
+					if code := appendAndFlush(t, wfs, first, 2); code != fuse.OK {
+						t.Fatalf("flush: %v", code)
+					}
+					events := []*filer_pb.SubscribeMetadataResponse{peerMoveOrRemove(fake, "tmp", movedTo[0])}
+					second, _ := createInRoot(t, wfs, "tmp")
+					if code := appendAndFlush(t, wfs, second, 7); code != fuse.OK || second == first {
+						t.Fatalf("flush of the second file: %v", code)
+					}
+					if how == "unlinked" || how == "renamed over" {
+						knowNames(t, wfs, fake, "tmp", "next")
+					}
+					events = append(events, peerMoveOrRemove(fake, "tmp", movedTo[1]))
+					takeNameHere(t, wfs, how)
+					here := fake.stored("tmp")
+
+					deliver := func() {
+						for _, event := range events {
+							if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), event, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+								t.Errorf("apply an event: %v", err)
+							}
+						}
+					}
+					delivered := make(chan struct{})
+					if flushedFirst {
+						go func() {
+							defer close(delivered)
+							time.Sleep(50 * time.Millisecond)
+							deliver()
+						}()
+					} else {
+						deliver()
+						wfs.metaCache.WaitForEntryInvalidations()
+						close(delivered)
+					}
+					for i, fh := range []*FileHandle{first, second} {
+						writeChunk(fh, uint64(3+5*i))
+						if code := wfs.flushAndFollow(fh, 1000, 20, false); code != fuse.OK {
+							t.Errorf("flush of open file %d: %v", i, code)
+						}
+					}
+					<-delivered
+					for i, chunks := range [][]uint64{{1, 2, 3}, {7, 8}} {
+						if movedTo[i] != "" {
+							wantChunks(t, "renamed file", fake.stored(movedTo[i]), chunks...)
+						}
+					}
+					if first.isDeleted != (movedTo[0] == "") || second.isDeleted != (movedTo[1] == "") {
+						t.Errorf("the open files count as deleted: %v, %v", first.isDeleted, second.isDeleted)
+					}
+					if now := fake.stored("tmp"); !proto.Equal(now, here) {
+						t.Errorf("a write changed what has the name now: %v, was %v", now, here)
+					}
+				})
+			}
+		}
+	}
+}
+
 // The same with a file that has a hard link id, and no other name known here. A
 // flush before the event asks whether the file has any name left.
 func TestHardLinkNameTakenHereAfterAnotherClientTookIt(t *testing.T) {
@@ -313,7 +386,7 @@ func TestReleaseDeletedNameOfAFileNotStoredYet(t *testing.T) {
 	wfs, _, fh, inode := openPeerUnlinkTestFile(t)
 	fh.baseEntry.Store(nil)
 	wfs.releaseDeletedName("/tmp")
-	if at, _ := wfs.inodeToPath.GetInode("/tmp"); at != inode || wfs.fhMap.FindRenamedTo("/tmp") != nil {
+	if at, _ := wfs.inodeToPath.GetInode("/tmp"); at != inode || wfs.fhMap.NotedAt("/tmp") != nil {
 		t.Errorf("/tmp has inode %d, want %d; noted %v", at, inode, fh.followedRename)
 	}
 }
@@ -355,6 +428,21 @@ func TestRemovedAnother(t *testing.T) {
 	}
 }
 
+// The answer to an exclusive create tells as well whether a filer's answers carry
+// events.
+func TestAnswerToAnExclusiveCreateTells(t *testing.T) {
+	wfs, _, _, _ := openPeerUnlinkTestFile(t)
+	if wfs.answersTell.Load() {
+		t.Fatal("the filer has answered nothing yet")
+	}
+	if code := wfs.Create(make(chan struct{}), createIn(syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL), "mine", &fuse.CreateOut{}); code != fuse.OK {
+		t.Fatalf("create: %v", code)
+	}
+	if !wfs.answersTell.Load() {
+		t.Error("the answer carried an event")
+	}
+}
+
 // What the filer has at a name that a rename is about to replace tells whether
 // another client took it from the file that is open here. When the filer cannot
 // say, the rename goes by what is known here.
@@ -380,7 +468,7 @@ func TestLeftBeforeRename(t *testing.T) {
 			fake.deleted, fake.failName, fake.failLookups = true, "tmp", 1000
 		}
 		fake.mu.Unlock()
-		if got := wfs.leftBeforeRename(context.Background(), inode, "/tmp"); got != c.want || (wfs.fhMap.FindRenamedTo("/tmp") == fh) != c.want {
+		if got := wfs.leftBeforeRename(context.Background(), inode, "/tmp"); got != c.want || slices.Contains(wfs.fhMap.NotedAt("/tmp"), fh) != c.want {
 			t.Errorf("%s: %v, noted %v, want %v", c.name, got, fh.followedRename, c.want)
 		}
 	}
@@ -394,7 +482,7 @@ func TestNoteTakenName(t *testing.T) {
 	fh.RememberPath("/renamed directory/tmp")
 	wfs.noteTakenName(fh, "/tmp")
 	wfs.inodeToPath.RemovePathOf(inode, "/tmp")
-	if fh.FullPath() != "/tmp" || wfs.fhMap.FindRenamedTo("/tmp") != fh || !wfs.followedOnlyTo(fh, "/tmp", 1) {
+	if fh.FullPath() != "/tmp" || !slices.Equal(wfs.fhMap.NotedAt("/tmp"), []*FileHandle{fh}) || !wfs.followedOnlyTo(fh, "/tmp", 1) {
 		t.Errorf("the handle is at %s, noted %v", fh.FullPath(), fh.followedRename)
 	}
 
@@ -404,8 +492,39 @@ func TestNoteTakenName(t *testing.T) {
 	wfs.followRename(fh, "/moved", 7)
 	followed := fh.followedRename
 	wfs.noteTakenName(fh, "/tmp")
-	if wfs.fhMap.FindRenamedTo("/tmp") != nil || fh.followedRename != followed || fh.lastKnownPath() != "/moved" {
+	if wfs.fhMap.NotedAt("/tmp") != nil || fh.followedRename != followed || fh.lastKnownPath() != "/moved" {
 		t.Errorf("the handle at /moved is noted at /tmp: %v, saved as %s", fh.followedRename, fh.lastKnownPath())
+	}
+}
+
+// A create of that name waits for this lease.
+func TestNoteTakenNameGivesUpNameLease(t *testing.T) {
+	wfs, _, fh, _ := openPeerUnlinkTestFile(t)
+	wfs.option.SSES3CSIWrite = true
+	fh.dlmLock = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0]).
+		StartLongLivedLock("/tmp", "the open file", nil, time.Second)
+	wfs.noteTakenName(fh, "/tmp")
+	if fh.dlmLock != nil {
+		t.Error("the handle kept the lease of the name it lost")
+	}
+}
+
+// A closed file is noted no more.
+func TestNotedAt(t *testing.T) {
+	wfs, _, first, _ := openPeerUnlinkTestFile(t)
+	second, _ := createInRoot(t, wfs, "second")
+	wfs.fhMap.NoteLeft("/tmp", first)
+	wfs.fhMap.NoteLeft("/tmp", second)
+	if noted := wfs.fhMap.NotedAt("/tmp"); !slices.Equal(noted, []*FileHandle{first, second}) || wfs.fhMap.FindRenamedTo("/tmp") != nil {
+		t.Fatalf("noted: %v", noted)
+	}
+	wfs.fhMap.SetRenamedTo("/moved", first, 1, nil)
+	if noted := wfs.fhMap.NotedAt("/tmp"); !slices.Equal(noted, []*FileHandle{second}) || !wfs.fhMap.IsRenamedTo(first) || !wfs.fhMap.IsRenamedTo(second) {
+		t.Fatalf("noted after the first has moved on: %v", noted)
+	}
+	wfs.ReleaseHandle(second.fh)
+	if noted := wfs.fhMap.NotedAt("/tmp"); noted != nil || wfs.fhMap.IsRenamedTo(second) || len(wfs.fhMap.leftName) != 0 {
+		t.Fatalf("noted after the second is closed: %v", noted)
 	}
 }
 
