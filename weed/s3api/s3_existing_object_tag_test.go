@@ -1059,3 +1059,47 @@ func TestServedObjectEntryKeepsTheTagsAuthorized(t *testing.T) {
 	_, found = servedObjectEntry(objectKeyPolicyRequest(req, http.MethodDelete, "scan-bucket", "a.txt", "v2"), "scan-bucket", "/a.txt")
 	assert.False(t, found)
 }
+
+// An object read without any extended attributes has no tags, so an IfExists
+// Deny on one of its tags covers it.
+func TestListMetadataIfExistsDenyOnObjectWithoutAttributes(t *testing.T) {
+	s3a := newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{}}))
+	s3a.policyEngine = NewBucketPolicyEngine()
+	require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[{
+		"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*",
+		"Condition":{"StringEqualsIfExists":{"s3:ExistingObjectTag/status":"private"}}}]}`))
+	req := httptest.NewRequest(http.MethodGet, "/b?list-type=2", nil)
+	metadataOf := s3a.listMetadataFor(req, "b")
+
+	assert.Nil(t, metadataOf("bare.txt", &filer_pb.Entry{Name: "bare.txt"}))
+	assert.Nil(t, metadataOf("private.txt", &filer_pb.Entry{Name: "private.txt",
+		Extended: map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "status": []byte("private")}}))
+	assert.NotNil(t, metadataOf("public.txt", &filer_pb.Entry{Name: "public.txt",
+		Extended: map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "status": []byte("public")}}))
+}
+
+func TestRecheckPolicyForKeyWithLookupIfExistsOnObjectWithoutAttributes(t *testing.T) {
+	filerImpl := &ambiguousPutFiler{
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/src-bucket/src-key": {Name: "src-key"},
+		},
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	s3a.policyEngine = NewBucketPolicyEngine()
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("src-bucket", &BucketConfig{Name: "src-bucket"})
+	require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("src-bucket", `{"Version":"2012-10-17","Statement":[{
+		"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::src-bucket/*",
+		"Condition":{"StringEqualsIfExists":{"s3:ExistingObjectTag/status":"public"}}}]}`))
+
+	identity := &Identity{Name: "tagged-user", PrincipalArn: "arn:aws:iam::123456789012:user/tagged"}
+	req := httptest.NewRequest(http.MethodPut, "/dst-bucket/dst-key", nil)
+	req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), identity))
+	assert.Equal(t, s3err.ErrNone,
+		s3a.recheckPolicyForKeyWithLookup(req, http.MethodGet, "src-bucket", "src-key", "", string(s3_constants.ACTION_READ), "test"),
+		"an object without tags matches an IfExists Allow on one")
+
+	filerImpl.entries["/buckets/src-bucket/src-key"].Extended = map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "status": []byte("private")}
+	assert.Equal(t, s3err.ErrAccessDenied,
+		s3a.recheckPolicyForKeyWithLookup(req, http.MethodGet, "src-bucket", "src-key", "", string(s3_constants.ACTION_READ), "test"))
+}

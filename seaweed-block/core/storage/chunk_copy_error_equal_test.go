@@ -92,7 +92,9 @@ func TestCopyErrorKeepsCapturedEqualMarks(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantCompared := int64(2)
-			if mode == "write_after_capture" {
+			if mode == "write_after_capture" || mode == "different_staged" {
+				// different_staged: chunk 2's staged upload ended with the
+				// failed attempt, so the retry compares and uploads it again.
 				wantCompared++
 			}
 			wantCandidates := int(wantCompared)

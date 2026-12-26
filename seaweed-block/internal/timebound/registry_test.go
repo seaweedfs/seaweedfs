@@ -50,6 +50,12 @@ func TestTheTimeBoundRegistryNamesEveryBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	trace := parseTrace(string(traceRaw))
+	if pin, err := os.ReadFile(filepath.Join(root, block12PinPath)); err == nil {
+		// The installed signed Block12 trace: scope rows are judged by its rule (block12_trace_test.go).
+		b, _ := loadBlock12(root, strings.TrimSpace(string(pin)))
+		activeB12 = b
+		t.Cleanup(func() { activeB12 = block12{} })
+	}
 	if os.Getenv("TIME_BOUNDS_UPDATE") == "1" {
 		if err := os.WriteFile(filepath.Join(root, registryPath), []byte(update(comments, sites, rows, trace)), 0o644); err != nil {
 			t.Fatal(err)

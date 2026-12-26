@@ -195,8 +195,10 @@ type WFS struct {
 	fuse.RawFileSystem
 	mount_pb.UnimplementedSeaweedMountServer
 	// filerCaps is what the filer's GetFilerConfiguration advertised; nil
-	// until a read succeeds (see filerHasCapability).
+	// until a read succeeds (see filerHasCapability). filerCapsNow is the same
+	// for what no reply confirms (see filerNowHas).
 	filerCaps             atomic.Pointer[filerCapabilities]
+	filerCapsNow          atomic.Pointer[filerCapabilities]
 	filerStores           sync.Map // filer address -> *knownFilerStore (see filerStore)
 	option                *Option
 	metaCache             *meta_cache.MetaCache
@@ -268,6 +270,7 @@ type WFS struct {
 
 	dirRenameOnce  sync.Once
 	dirRenameLocks *util.LockTable[util.FullPath]
+	dirRenames     atomic.Int32 // renames holding names in dirRenameLocks
 
 	// openMtimeCache maps inode -> [mtime_ns, contentHash] from the last Open.
 	// Used to decide whether to set FOPEN_KEEP_CACHE on subsequent opens.
@@ -278,6 +281,7 @@ type WFS struct {
 	openMtimeMu    sync.Mutex
 	openMtimeCache map[uint64][2]int64
 	lookupAnswers  lookupAnswers
+	fileEvents     fileEvents
 	// kernelAttrs maps the inode of a regular file -> what the attribute
 	// replies the kernel may still trust carried, under openMtimeMu. An open
 	// compares it with the entry it serves. At most kernelAttrsMaxSize records.
@@ -426,7 +430,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	if option.FilerTokenSource != nil {
 		wfs.chunkProofs = newChunkProofs(chunkProofLimit)
 	}
-	wfs.dirTimes = newDirTimes(wfs.saveDirTimes, dirTimesDelay)
+	wfs.dirTimes = newDirTimes(wfs.saveDirTimesHeld, dirTimesDelay)
 
 	// With writeback caching, this mount is the single writer. Increase kernel
 	// FUSE cache TTLs so the kernel doesn't re-issue Lookup/GetAttr for every
@@ -1333,6 +1337,7 @@ func (wfs *WFS) SetEntryChangeListener(fn func(meta_cache.EntryInvalidation)) {
 // open here, so a listener sees changes made anywhere in the cluster.
 func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	wfs.lookupAnswers.changed(invalidation.Path)
+	defer wfs.fileEvents.note(invalidation)()
 	wfs.entryChangeMu.RLock()
 	listener := wfs.entryChanged
 	wfs.entryChangeMu.RUnlock()

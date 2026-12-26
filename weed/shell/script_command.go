@@ -1,23 +1,47 @@
 package shell
 
-import (
-	"regexp"
-	"strings"
-)
-
-var scriptTokenRegex = regexp.MustCompile(`'.*?'|".*?"|\S+`)
-
-// SplitScriptCommand splits one admin script command into its name and unquoted arguments.
+// SplitScriptCommand splits one script command into its name and arguments, as
+// the shell does.
 func SplitScriptCommand(chunk string) (name string, args []string, ok bool) {
-	parts := scriptTokenRegex.FindAllString(chunk, -1)
+	parts := splitCommandLine(chunk)
 	if len(parts) == 0 {
 		return "", nil, false
 	}
-	args = make([]string, 0, len(parts)-1)
-	for _, arg := range parts[1:] {
-		args = append(args, strings.Trim(arg, "\"'"))
+	return parts[0], parts[1:], true
+}
+
+// SplitCommands splits a line into the commands separated by ";". A ";" that is
+// escaped, or inside a pair of quotes, belongs to its argument. A quote that is
+// never closed holds nothing together.
+func SplitCommands(line string) (commands []string) {
+	start := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '\\':
+			i++
+		case '"', '\'':
+			if end := closingQuote(line, i); end > 0 {
+				i = end
+			}
+		case ';':
+			commands = append(commands, line[start:i])
+			start = i + 1
+		}
 	}
-	return strings.TrimSpace(parts[0]), args, true
+	return append(commands, line[start:])
+}
+
+// closingQuote finds the quote that closes the one at open, or returns -1.
+func closingQuote(line string, open int) int {
+	for i := open + 1; i < len(line); i++ {
+		if line[i] == line[open] {
+			return i
+		}
+		if line[i] == '\\' && line[open] == '"' {
+			i++
+		}
+	}
+	return -1
 }
 
 type argsApplier interface {

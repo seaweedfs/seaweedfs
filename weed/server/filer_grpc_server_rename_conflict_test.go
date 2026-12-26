@@ -523,7 +523,7 @@ func TestStreamRenameRefusedCommitSendsNothing(t *testing.T) {
 			err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
 				OldDirectory: "/ckpt", OldName: tc.source, NewDirectory: "/ckpt", NewName: "ema.safetensors",
 			}, stream)
-			if err == nil || !strings.Contains(err.Error(), "move commit error") {
+			if err == nil || !strings.Contains(err.Error(), "move commit error, attempt ") {
 				t.Fatalf("StreamRenameEntry = %v, want the commit error", err)
 			}
 			if got := store.commitCount(); got != tc.wantCommits {
@@ -566,7 +566,7 @@ func TestStreamRenameOfRemoteFileIsNotRunAgain(t *testing.T) {
 			err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
 				OldDirectory: "/ckpt", OldName: source, NewDirectory: "/ckpt", NewName: "s.bin",
 			}, stream)
-			if err == nil || !strings.Contains(err.Error(), "move commit error") {
+			if err == nil || !strings.Contains(err.Error(), "move commit error, attempt ") {
 				t.Fatalf("StreamRenameEntry = %v, want the commit error", err)
 			}
 			if got := store.commitCount(); got != 1 {
@@ -668,7 +668,7 @@ func TestRenameWithPathSpecificStore(t *testing.T) {
 						OldDirectory: "/ckpt", OldName: tc.source, NewDirectory: tc.newDir, NewName: tc.newName,
 					})
 				}
-				if tc.wantCommits == 1 && (err == nil || !strings.Contains(err.Error(), "move commit error")) {
+				if tc.wantCommits == 1 && (err == nil || !strings.Contains(err.Error(), "move commit error, attempt ")) {
 					t.Fatalf("rename = %v, want the commit error", err)
 				} else if tc.wantCommits == 2 && err != nil {
 					t.Fatalf("rename = %v, want it run again after the conflict", err)

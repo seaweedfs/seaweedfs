@@ -689,44 +689,30 @@ func f1RSS(d *daemon) int64 {
 // chunk path, by the filer's JSON listing.
 func f1FilerEntries(t *testing.T, env *handoffEnv) int {
 	t.Helper()
+	return f1FilerCount(t, env, func(string, bool) bool { return true })
+}
+
+// f1FilerCount walks the chunk path by the filer's JSON listing and counts
+// the entries match takes.
+func f1FilerCount(t *testing.T, env *handoffEnv, match func(fullPath string, dir bool) bool) int {
+	t.Helper()
 	c := &http.Client{Timeout: 30 * time.Second}
-	var walk func(dir string) int
-	walk = func(dir string) int {
-		n, last := 0, ""
-		for {
-			u := "http://" + env.cluster.filerHTTP + dir + "/?limit=1000&lastFileName=" + url.QueryEscape(last)
-			req, _ := http.NewRequest(http.MethodGet, u, nil)
-			req.Header.Set("Accept", "application/json")
-			resp, err := c.Do(req)
-			if err != nil {
-				t.Fatalf("filer list %s: %v", dir, err)
-			}
-			var page struct {
-				Entries []struct {
-					FullPath string
-					Mode     uint32
-				}
-				ShouldDisplayLoadMore bool
-				LastFileName          string
-			}
-			err = json.NewDecoder(resp.Body).Decode(&page)
-			resp.Body.Close()
-			if err != nil {
-				t.Fatalf("filer list %s: %v", dir, err)
-			}
-			for _, e := range page.Entries {
-				n++
-				if e.Mode&uint32(os.ModeDir) != 0 {
-					n += walk(e.FullPath)
-				}
-			}
-			if !page.ShouldDisplayLoadMore || page.LastFileName == "" {
-				return n
-			}
-			last = page.LastFileName
+	n, err := filerWalkCount(func(dir, last string) (int, []byte, error) {
+		u := "http://" + env.cluster.filerHTTP + dir + "/?limit=1000&lastFileName=" + url.QueryEscape(last)
+		req, _ := http.NewRequest(http.MethodGet, u, nil)
+		req.Header.Set("Accept", "application/json")
+		resp, err := c.Do(req)
+		if err != nil {
+			return 0, nil, err
 		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		return resp.StatusCode, body, err
+	}, env.chunkPath, match)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return walk(env.chunkPath)
+	return n
 }
 
 // f1Judge applies the pass rule: no failure recorded, and every snapshot

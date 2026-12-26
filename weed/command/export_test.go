@@ -6,13 +6,36 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"text/template"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
+
+func TestExportDefaultFileNameKeepsOneExtension(t *testing.T) {
+	saved := tarOutputFile
+	oldTemplate := fileNameTemplate
+	t.Cleanup(func() { tarOutputFile, fileNameTemplate = saved, oldTemplate })
+
+	var buffer bytes.Buffer
+	tarOutputFile = tar.NewWriter(&buffer)
+	fileNameTemplate = template.Must(template.New("name").Parse(defaultFnFormat))
+	if err := writeFile(7, &needle.Needle{Id: 1, Name: []byte("photo.jpg"), Data: []byte("x")}); err != nil {
+		t.Fatal(err)
+	}
+	header, err := tar.NewReader(&buffer).Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if header.Name != "1_photo.jpg" {
+		t.Errorf("tar member %q, want 1_photo.jpg", header.Name)
+	}
+}
 
 func TestExportUnreadableNeedleBody(t *testing.T) {
 	for _, tc := range []struct {
@@ -142,5 +165,45 @@ func checkTestExport(t *testing.T, dir string, maxEntries int, since string, wan
 	}
 	if h, err := r.Next(); err != io.EOF {
 		t.Fatalf("unexpected tar member: %+v, error %v", h, err)
+	}
+}
+
+func TestExportDeletedFlagListsDeletedFilesAsDeleted(t *testing.T) {
+	dir := t.TempDir()
+	gone := needle.Needle{Id: 2, Data: []byte("gone")}
+	old := needle.Needle{Id: 1, Data: []byte("old")}
+	current := needle.Needle{Id: 1, Data: []byte("current")}
+	writeTestVolume(t, dir, needle.GetCurrentVersion(), gone, old, current, needle.Needle{Id: 2})
+	doFixOneVolume(dir, "fix_7", "fix", 7, true)
+
+	oldDir, oldCollection, oldID := *export.dir, *export.collection, *export.volumeId
+	oldOutput, oldTar, oldDeleted, oldStdout := *output, tarOutputFile, *showDeleted, os.Stdout
+	t.Cleanup(func() {
+		*export.dir, *export.collection, *export.volumeId = oldDir, oldCollection, oldID
+		*output, tarOutputFile, *showDeleted, os.Stdout = oldOutput, oldTar, oldDeleted, oldStdout
+	})
+	*export.dir, *export.collection, *export.volumeId = dir, "fix", 7
+	*output, tarOutputFile, *showDeleted = "", nil, true
+
+	listing, err := os.Create(filepath.Join(dir, "listing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listing.Close()
+	os.Stdout = listing
+	runExport(cmdExport, nil)
+	os.Stdout = oldStdout
+
+	out, err := os.ReadFile(listing.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deleted []string
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n")[1:] {
+		deleted = append(deleted, strings.Split(line, "\t")[7])
+	}
+	// the deleted file, the overwritten record, the current one, the tombstone
+	if want := []string{"true", "false", "false", "true"}; !slices.Equal(deleted, want) {
+		t.Errorf("deleted column = %q, want %q\n%s", deleted, want, out)
 	}
 }

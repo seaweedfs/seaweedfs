@@ -3379,6 +3379,9 @@ impl Volume {
             }
         }
         if read_size.0 == 0 {
+            // An empty file still has a cookie, which callers compare with theirs.
+            n.cookie = self.read_needle_header_of(&io, n.id, nv.offset, read_size)?.cookie;
+            self.check_read_write_error(None);
             return Ok(0);
         }
 
@@ -3464,15 +3467,27 @@ impl Volume {
             }
             size = Size(-size.0);
         }
+        self.read_needle_header_of(&io, id, nv.offset, size)
+    }
+
+    /// Reads `id`'s record at the index entry's offset, for a caller holding
+    /// the data file access lock.
+    fn read_needle_header_of(
+        &self,
+        io: &VolumeIo,
+        id: NeedleId,
+        entry_offset: Offset,
+        size: Size,
+    ) -> Result<Needle, VolumeError> {
         let mut n = Needle::default();
-        let mut offset = nv.offset.to_actual_offset();
+        let mut offset = entry_offset.to_actual_offset();
         // A version 1 record has no fields after its data, and no TTL.
         let read = if self.version() == VERSION_1 {
             with_offset_retry(&mut offset, |off| {
-                self.read_needle_header_at(&io, &mut n, off, size)
+                self.read_needle_header_at(io, &mut n, off, size)
             })
         } else {
-            self.read_needle_meta_at_unlocked(&io, &mut n, offset, size)
+            self.read_needle_meta_at_unlocked(io, &mut n, offset, size)
         };
         if let Err(VolumeError::Io(ref e)) = read {
             self.check_read_write_error(Some(e));
@@ -3720,9 +3735,6 @@ impl Volume {
             } else {
                 return Err(VolumeError::Deleted);
             }
-        }
-        if size.0 == 0 {
-            return Err(VolumeError::NotFound);
         }
 
         Ok(NeedleReadPlan {
@@ -7764,15 +7776,27 @@ impl Volume {
 
     // ---- Sync / Close ----
 
+    /// Syncs the index and the data; a failure of one does not keep the other
+    /// from being synced.
     pub fn sync_to_disk(&self) -> io::Result<()> {
         let io = self.io.read().unwrap();
-        if let Some(ref dat_file) = io.dat_file {
-            dat_file.sync_all()?;
+        let mut result =
+            if io.nm.is_none() || (io.dat_file.is_none() && io.remote_dat_file.is_none()) {
+                Err(io::Error::other(format!("volume {} is closed", self.id)))
+            } else {
+                Ok(())
+            };
+        if let Some(ref nm) = io.nm
+            && let Err(e) = nm.sync()
+        {
+            result = result.and(Err(e));
         }
-        if let Some(ref nm) = io.nm {
-            nm.sync()?;
+        if let Some(ref dat_file) = io.dat_file
+            && let Err(e) = dat_file.sync_all()
+        {
+            result = result.and(Err(e));
         }
-        Ok(())
+        result
     }
 
     /// Go's `Volume.Close`: the write lease excludes in-flight I/O — with a
@@ -9120,6 +9144,15 @@ mod tests {
         assert_eq!(status.file_count, 0);
         assert!(status.dat_file_size >= SUPER_BLOCK_SIZE as u64);
         assert!(footprint >= status.dat_file_size);
+    }
+
+    #[test]
+    fn test_sync_to_disk_fails_for_a_closed_volume() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        v.sync_to_disk().unwrap();
+        v.close();
+        assert!(v.sync_to_disk().is_err());
     }
 
     /// A closed volume is not reported from what was read before it closed.
@@ -14430,6 +14463,51 @@ mod tests {
             0,
             "the failed read reaches the I/O error tracker"
         );
+    }
+
+    /// An empty file's read returns the stored cookie, which callers compare
+    /// with the one they were given.
+    #[test]
+    fn test_read_needle_returns_the_cookie_of_an_empty_file() {
+        for version in [VERSION_1, VERSION_2, VERSION_3] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let v = Volume::new(
+                dir,
+                dir,
+                VolumeId(1),
+                NeedleMapKind::InMemory,
+                &VolumeSpec {
+                    version,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(v.version(), version);
+            let mut empty = Needle {
+                id: NeedleId(1),
+                cookie: Cookie(0x1234),
+                ..Needle::default()
+            };
+            v.write_needle(&mut empty, true, false).unwrap();
+
+            for must_meta_only in [false, true] {
+                let mut got = Needle {
+                    id: NeedleId(1),
+                    cookie: Cookie(0x5678),
+                    ..Needle::default()
+                };
+                let mut option = ReadOption {
+                    must_meta_only,
+                    ..ReadOption::default()
+                };
+                let eio = media_error_for_test();
+                v.io_errors.check_read_write_error(Some(&eio));
+                assert_eq!(v.read_needle_with_option(&mut got, &mut option).unwrap(), 0);
+                assert_eq!(got.cookie, empty.cookie, "version {version:?}");
+                assert_eq!(v.get_io_error_state().1, 0, "version {version:?}");
+            }
+        }
     }
 
     #[test]

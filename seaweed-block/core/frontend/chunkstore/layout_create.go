@@ -39,6 +39,9 @@ func (s *LayoutStore) CreateDeletedHead(ctx context.Context, h layout.Head, caus
 }
 
 func (s *LayoutStore) createHead(ctx context.Context, h layout.Head, cause layout.HeadWriteCause) error {
+	if s.rec != nil { // neither a first record nor a tombstone: the named create is the one creator
+		return fmt.Errorf("%w: a named record is created by the named create only", ErrNamedVolume)
+	}
 	started := time.Now()
 	if h.VolumeID != s.id {
 		return layout.ErrIdentity
@@ -84,6 +87,9 @@ func (s *LayoutStore) ReadVolumeRecord(ctx context.Context) (layout.Volume, bool
 // CreateVolumeRecord writes the VOLUME record exclusively; layout.ErrExists
 // if one is already there.
 func (s *LayoutStore) CreateVolumeRecord(ctx context.Context, v layout.Volume) error {
+	if s.rec != nil { // a named volume has no VOLUME: nothing writes one under its id
+		return fmt.Errorf("%w: a named volume has no volume object", ErrNamedVolume)
+	}
 	if v.ID != s.id {
 		return layout.ErrIdentity
 	}

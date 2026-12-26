@@ -122,6 +122,11 @@ func (s *services) CreateVolume(ctx context.Context, req *control.CreateVolumeRe
 		if err != nil || v.ID != id || v.Name != source.Spec.VolumeID || v.CheckIdentity() != nil || v.Geometry.Check() != nil {
 			return nil, status.Error(codes.FailedPrecondition, "restore source VOLUME identity or geometry is invalid")
 		}
+		if v.Named() {
+			// Before anything exists for the target: restore does not read
+			// an object-named volume's snapshots. Final, not a retry.
+			return nil, lifecycleclient.WithReason(status.Newf(codes.FailedPrecondition, "restore source %q is an object-named volume; restore does not support it", spec.SourceVolume), lifecycleclient.ReasonRestoreSourceNamed).Err()
+		}
 		head, err := s.host.cfg.LayoutReadHead(ctx, source.Spec)
 		if err != nil {
 			if errors.Is(err, layout.ErrHeadAbsent) || errors.Is(err, layout.ErrVolumeDeleting) {

@@ -2303,7 +2303,7 @@ jobs:
           NS_ARGS=(
             --set s3.enabled=true --set s3.enableAuth=true
             --set 's3.createBuckets[0].name=data'
-            --set sftp.enabled=true --set sftp.enableAuth=true
+            --set sftp.enabled=true
             --set admin.enabled=true --set admin.secret.adminPassword=ci
             --set worker.enabled=true
             --set cosi.enabled=true --set cosi.bucketClassName=seaweedfs

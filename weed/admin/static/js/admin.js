@@ -1026,7 +1026,7 @@ async function submitCreateFolder() {
         });
 
         if (response.ok) {
-            showSuccessMessage(`Folder "${folderName}" created successfully`);
+            showSuccessMessage(`Folder "${escapeHtml(folderName)}" created successfully`);
             // Hide modal
             const modal = bootstrap.Modal.getInstance(document.getElementById('createFolderModal'));
             modal.hide();
@@ -1038,7 +1038,7 @@ async function submitCreateFolder() {
             }, 1000);
         } else {
             const error = await response.json();
-            showErrorMessage(`Failed to create folder: ${error.error || 'Unknown error'}`);
+            showErrorMessage(`Failed to create folder: ${escapeHtml(error.error || 'Unknown error')}`);
         }
     } catch (error) {
         console.error('Create folder error:', error);

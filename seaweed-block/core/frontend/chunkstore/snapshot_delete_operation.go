@@ -28,6 +28,10 @@ func (s *LayoutStore) AdmitSnapshotDeleteOperation(ctx context.Context, id, name
 	if err := ctx.Err(); err != nil {
 		return SnapshotOperation{}, err
 	}
+	// Before the intent is written: the delete does not read a named volume.
+	if err := refuseNamed(ctx, s); err != nil {
+		return SnapshotOperation{}, err
+	}
 	if err := layout.CheckSnapshot(name, layout.SnapshotMeta{}); err != nil {
 		return SnapshotOperation{}, err
 	}

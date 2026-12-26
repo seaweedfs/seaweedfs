@@ -306,6 +306,7 @@ func (store *MongodbStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 		return lastFileName, fmt.Errorf("failed to list directory entries: find error: %w", err)
 	}
 
+	decode := filer.ListedEntryDecoder(ctx)
 	for cur.Next(ctx) {
 		var data Model
 		err = cur.Decode(&data)
@@ -317,7 +318,7 @@ func (store *MongodbStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 			FullPath: util.NewFullPath(string(dirPath), data.Name),
 		}
 		lastFileName = data.Name
-		if decodeErr := entry.DecodeAttributesAndChunks(util.MaybeDecompressData(data.Meta)); decodeErr != nil {
+		if decodeErr := decode(entry, util.MaybeDecompressData(data.Meta)); decodeErr != nil {
 			err = decodeErr
 			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
 			break

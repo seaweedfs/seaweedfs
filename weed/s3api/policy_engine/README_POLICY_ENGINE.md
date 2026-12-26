@@ -126,6 +126,7 @@ Support for all AWS condition operators:
 - **ARN**: `ArnEquals`, `ArnLike`
 - **Null**: `Null`
 - **Set qualifiers**: `ForAllValues:` and `ForAnyValue:` before any of the above, for multi-valued keys such as `s3:RequestObjectTagKeys`
+- **IfExists**: after any of the above except `Null`, e.g. `StringEqualsIfExists`: a request that does not carry the key matches. Table and vector bucket policies do not accept it
 
 ### 4. Condition Keys
 

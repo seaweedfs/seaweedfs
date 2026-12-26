@@ -3336,9 +3336,7 @@ func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action
 	if !known {
 		return r, false, evaluated, nil
 	}
-	if extended == nil {
-		extended = map[string][]byte{}
-	}
+	extended = readObjectEntry(extended)
 	r = r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), extended))
 	allowed, evaluated, err = iam.policyEngine.EvaluatePolicy(bucket, object, action, principal, r, claims, extended)
 	return r, allowed, evaluated, err

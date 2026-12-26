@@ -21,7 +21,9 @@
     "version": "Head.Version (0 absent: the v1.0 format; 1: v1.1)",
     "current_bytes": "Head.CurrentBytes, the manifest size of Current (including nil: unknown)",
     "ext": "Head.Ext, the v1.1 extension object, written back verbatim by every writer that does not own an entry in it",
-    "list": "Head.List: admitted immutable chain context and current continuation; nil only after all page effects complete"
+    "list": "Head.List: admitted immutable chain context and current continuation; nil only after all page effects complete",
+    "endpoint": "a named record's endpoint (data and control address; absent: none): set only by claim, start-restart and recover, cleared by a commit to detached and by publish, an address and never authority",
+    "history": "a named record's history number h (absent: 0); raised by exactly one by recover (the operator's restore) and changed by no other row"
   },
   "notes": [
     "snapshots removal includes removal of its empty dependent list; snapshots with dependents cannot be removed.",
@@ -59,22 +61,19 @@
         "holder",
         "claim_id",
         "activity",
-        "state"
+        "state",
+        "endpoint"
       ]
     },
     {
-      "cause": "start-rollback-snap",
+      "cause": "start-restart",
       "kind": "update",
-      "may_change": [
-        "activity"
-      ]
+      "may_change": ["activity", "epoch", "endpoint"]
     },
     {
-      "cause": "start-rollback-clean",
+      "cause": "recover",
       "kind": "update",
-      "may_change": [
-        "activity"
-      ]
+      "may_change": ["epoch", "holder", "claim_id", "activity", "endpoint", "history"]
     },
     {
       "cause": "session-begin",
@@ -100,7 +99,8 @@
         "state",
         "snapshots",
         "version",
-        "current_bytes"
+        "current_bytes",
+        "endpoint"
       ]
     },
     {
@@ -219,6 +219,17 @@
         "version",
         "snapshots",
         "list"
+      ]
+    },
+    {
+      "cause": "publish",
+      "kind": "update",
+      "may_change": [
+        "state",
+        "epoch",
+        "holder",
+        "claim_id",
+        "endpoint"
       ]
     }
   ]

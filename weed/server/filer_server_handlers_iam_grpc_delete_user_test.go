@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // separatePolicyStore keeps inline policies when a user is deleted, the way filer_etc does,
@@ -61,6 +62,33 @@ func newDeleteUserTestServer(t *testing.T) (*IamGrpcServer, context.Context, *se
 	}
 	require.NoError(t, store.CreateGroup(ctx, &iam_pb.Group{Name: "devs", Members: []string{"alice", "bob"}, PolicyNames: []string{"p"}}))
 	return s, ctx, store
+}
+
+func TestIamGrpc_CreateUserRefusesAnUnusableName(t *testing.T) {
+	s, ctx, _ := newDeleteUserTestServer(t)
+	_, err := s.CreateUser(ctx, &iam_pb.CreateUserRequest{Identity: &iam_pb.Identity{Name: "bad/name"}})
+	require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+}
+
+func TestIamGrpc_UpdateUserRefusesRenamingToAnUnusableName(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+	_, err := s.UpdateUser(ctx, &iam_pb.UpdateUserRequest{Username: "alice", Identity: &iam_pb.Identity{Name: "bad/name"}})
+	require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+	_, err = store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+}
+
+func TestIamGrpc_UpdateUserWithoutNestedNameKeepsTheName(t *testing.T) {
+	s, ctx, store := newDeleteUserTestServer(t)
+	_, err := s.UpdateUser(ctx, &iam_pb.UpdateUserRequest{Username: "alice", Identity: &iam_pb.Identity{
+		Credentials: []*iam_pb.Credential{{AccessKey: "AKIAALICE", SecretKey: "secret"}},
+	}})
+	require.NoError(t, err)
+	alice, err := store.GetUser(ctx, "alice")
+	require.NoError(t, err)
+	require.Equal(t, "alice", alice.Name)
+	require.Len(t, alice.Credentials, 1)
+	require.Equal(t, "AKIAALICE", alice.Credentials[0].AccessKey)
 }
 
 func TestIamGrpc_DeleteUserLeavesNothingToInherit(t *testing.T) {

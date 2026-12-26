@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
 	"github.com/seaweedfs/seaweedfs/weed/admin/view/app"
 	"github.com/seaweedfs/seaweedfs/weed/admin/view/layout"
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
 
@@ -81,6 +82,10 @@ func (h *UserHandlers) CreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user, err := h.adminServer.CreateObjectStoreUser(req)
+	if errors.Is(err, credential.ErrInvalidName) {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err != nil {
 		glog.Errorf("Failed to create user %s: %v", req.Username, err)
 		writeJSONError(w, http.StatusInternalServerError, "Failed to create user: "+err.Error())

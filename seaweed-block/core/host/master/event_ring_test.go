@@ -2,6 +2,7 @@ package master
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -97,15 +99,50 @@ func TestMasterTimeline_RecordsAuthorityPublishedAfterMint(t *testing.T) {
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatalf("product tick: %v", err)
 	}
-	waitAuthorityLine(t, h.Publisher(), "pvc-a")
+	waitAuthorityPublished(t, h, "pvc-a")
+}
 
-	timeline, err := newServices(h).GetVolumeTimeline(context.Background(), &control.GetVolumeTimelineRequest{VolumeId: "pvc-a"})
-	if err != nil {
-		t.Fatalf("timeline: %v", err)
+// waitAuthorityPublished waits for volumeID's authority line and then,
+// bounded, for the authority_published event of that mint in the timeline.
+// The line is visible before the event is there: the publisher releases its
+// state lock and only then runs its observer, which appends the event.
+func waitAuthorityPublished(t *testing.T, h *Host, volumeID string) {
+	t.Helper()
+	line := waitAuthorityLine(t, h.Publisher(), volumeID)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var last error
+	if err := waits.Poll(ctx, "the authority_published event of "+volumeID, 10*time.Millisecond, func(ctx context.Context) (bool, error) {
+		timeline, err := newServices(h).GetVolumeTimeline(ctx, &control.GetVolumeTimelineRequest{VolumeId: volumeID})
+		if err != nil {
+			return false, err
+		}
+		last = authorityPublishedFor(timeline.GetEvents(), line)
+		return last == nil, nil
+	}); err != nil {
+		t.Fatalf("%v (last check: %v)", err, last)
 	}
-	if !timelineHasEvent(timeline.GetEvents(), "authority_published", "candidate_covers_required_frontier") {
-		t.Fatalf("timeline=%+v missing authority_published", timeline.GetEvents())
+}
+
+// authorityPublishedFor is nil when events hold the authority_published event
+// of line: its replica, epoch and endpoint version, so the event belongs to
+// that mint (an event is appended only after its mint is visible).
+func authorityPublishedFor(events []*control.ClusterEvent, line authority.AuthorityBasis) error {
+	var other *control.ClusterEvent
+	for _, e := range events {
+		if e.GetEventType() != "authority_published" || e.GetReasonCode() != "candidate_covers_required_frontier" || strings.TrimSpace(e.GetEventId()) == "" {
+			continue
+		}
+		if e.GetReplicaId() == line.ReplicaID && e.GetEpoch() == line.Epoch && e.GetEndpointVersion() == line.EndpointVersion {
+			return nil
+		}
+		other = e
 	}
+	if other != nil {
+		return fmt.Errorf("authority_published names replica %s epoch %d endpoint_version %d; the line is replica %s epoch %d endpoint_version %d",
+			other.GetReplicaId(), other.GetEpoch(), other.GetEndpointVersion(), line.ReplicaID, line.Epoch, line.EndpointVersion)
+	}
+	return fmt.Errorf("no authority_published event in %d events", len(events))
 }
 
 func TestClusterEvidenceService_WatchClusterEventsCursor(t *testing.T) {
@@ -120,7 +157,7 @@ func TestClusterEvidenceService_WatchClusterEventsCursor(t *testing.T) {
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatalf("product tick: %v", err)
 	}
-	waitAuthorityLine(t, h.Publisher(), "pvc-a")
+	waitAuthorityPublished(t, h, "pvc-a")
 
 	conn, err := grpc.NewClient(h.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -170,7 +207,7 @@ func TestClusterEvidenceService_WatchClusterEventsStreamsNewEvents(t *testing.T)
 	if _, err := h.RunLifecycleProductTick(); err != nil {
 		t.Fatalf("product tick: %v", err)
 	}
-	waitAuthorityLine(t, h.Publisher(), "pvc-a")
+	waitAuthorityPublished(t, h, "pvc-a")
 
 	conn, err := grpc.NewClient(h.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {

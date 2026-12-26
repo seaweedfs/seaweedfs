@@ -157,8 +157,10 @@ func TestFakeFiler_ListAndConditionalDelete(t *testing.T) {
 		return
 	}
 	got, _ := f.ListEntries(ctx, "/d", "", "", 0)
-	if want := []string{"a", "ab", "b", "c"}; !equalStrings(names(got), want) {
-		t.Fatalf("list /d: %v, want %v (sorted, children only)", names(got), want)
+	// A directory that holds entries lists as a child, as a filer lists it,
+	// whether or not an entry was created for it; its own entries do not.
+	if want := []string{"a", "ab", "b", "c", "sub"}; !equalStrings(names(got), want) || !got[4].IsDirectory {
+		t.Fatalf("list /d: %v, want %v (sorted, children only, sub a directory)", names(got), want)
 	}
 	got, _ = f.ListEntries(ctx, "/d", "a", "", 0)
 	if want := []string{"a", "ab"}; !equalStrings(names(got), want) {

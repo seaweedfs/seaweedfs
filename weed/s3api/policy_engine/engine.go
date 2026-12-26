@@ -504,7 +504,8 @@ func WithRequestTime(ctx context.Context, t time.Time) context.Context {
 type existingObjectTagsKey struct{}
 
 // WithExistingObjectTags makes RequestConditionValues report the tags held in
-// an object entry's extended attributes as s3:ExistingObjectTag/<key>.
+// an object entry's extended attributes as s3:ExistingObjectTag/<key>, and the
+// prefix alone to say that they were read.
 func WithExistingObjectTags(ctx context.Context, extended map[string][]byte) context.Context {
 	return context.WithValue(ctx, existingObjectTagsKey{}, extended)
 }
@@ -544,6 +545,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	}
 
 	if extended, ok := r.Context().Value(existingObjectTagsKey{}).(map[string][]byte); ok {
+		values[ExistingObjectTagPrefix] = nil
 		for key, value := range extended {
 			if tagKey, found := strings.CutPrefix(key, s3_constants.AmzObjectTaggingPrefix); found && tagKey != "" {
 				values[ExistingObjectTagPrefix+tagKey] = []string{string(value)}

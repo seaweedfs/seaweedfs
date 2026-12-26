@@ -129,7 +129,7 @@ func (s3a *S3ApiServer) listMetadataFor(r *http.Request, bucket string) func(key
 			s3a.iam.authorizeObjectKeyAction(listed, identity, http.MethodGet, s3_constants.ACTION_READ, bucket, key, "") != s3err.ErrNone {
 			return nil
 		}
-		if code, _ := s3a.checkPolicyWithEntry(keyReq, bucket, key, string(s3_constants.ACTION_READ), "", entry.GetExtended()); code != s3err.ErrNone {
+		if code, _ := s3a.checkPolicyWithEntry(keyReq, bucket, key, string(s3_constants.ACTION_READ), "", readObjectEntry(entry.GetExtended())); code != s3err.ErrNone {
 			return nil
 		}
 		return listUserMetadata(entry)

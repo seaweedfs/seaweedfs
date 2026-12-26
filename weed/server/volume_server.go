@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sync"
@@ -84,6 +85,7 @@ type VolumeServer struct {
 	fileSizeLimitBytes            int64
 	isHeartbeating                bool
 	stopChan                      chan bool
+	stopCatchUp                   context.CancelFunc
 
 	// Volumes with an EC decode in flight. A cancelled request does not
 	// stop the handler; this keeps a retry from racing it on the same
@@ -232,6 +234,9 @@ func (vs *VolumeServer) LoadNewVolumes() {
 
 func (vs *VolumeServer) Shutdown() {
 	glog.V(0).Infoln("Shutting down volume server...")
+	if vs.stopCatchUp != nil {
+		vs.stopCatchUp()
+	}
 	vs.store.Close()
 	glog.V(0).Infoln("Shut down successfully!")
 }
