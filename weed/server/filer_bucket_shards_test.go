@@ -221,10 +221,22 @@ func TestReadOnlyPortSendsOnlyReadsToTheOwner(t *testing.T) {
 
 type linkRecordFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	value []byte
+	value  []byte
+	tokens []string
 }
 
-func (f *linkRecordFiler) KvGet(context.Context, *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
+func (f *linkRecordFiler) LookupDirectoryEntry(ctx context.Context, _ *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.tokens = append(f.tokens, metadata.ValueFromIncomingContext(ctx, "authorization")...)
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}}, nil
+}
+
+func (f *linkRecordFiler) CreateEntry(ctx context.Context, _ *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.tokens = append(f.tokens, metadata.ValueFromIncomingContext(ctx, "authorization")...)
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+func (f *linkRecordFiler) KvGet(ctx context.Context, _ *filer_pb.KvGetRequest) (*filer_pb.KvGetResponse, error) {
+	f.tokens = append(f.tokens, metadata.ValueFromIncomingContext(ctx, "authorization")...)
 	return &filer_pb.KvGetResponse{Value: f.value}, nil
 }
 
@@ -303,4 +315,34 @@ func TestForwardedStreamKeepsItsMetadata(t *testing.T) {
 		require.Equal(t, []string{"7"}, list.Trailer().Get(filer_pb.ListSnapshotTsNsTrailerKey))
 		return nil
 	}))
+}
+
+// The token of a scoped caller, or of an HTTP one, may not allow these calls.
+func TestOwnerIsAskedAsAFiler(t *testing.T) {
+	owner := &linkRecordFiler{value: []byte("record")}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, owner)
+	go server.Serve(listener)
+	defer server.Stop()
+
+	fs := newShardTestFiler(t, "127.0.0.1:1")
+	fs.filerGuard = security.NewGuard(nil, "filer-key", 10, "", 0, "", "")
+	fs.bucketShards.version, fs.bucketShards.leaseEnd = 1, time.Now().Add(time.Minute)
+	fs.bucketShards.shards = map[string]*master_pb.BucketShard{
+		"b": {Bucket: "b", Version: 1, Owner: string(pb.NewServerAddressWithGrpcPort("127.0.0.1:2", listener.Addr().(*net.TCPAddr).Port))},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs("authorization", "Bearer caller"))
+	_, err = fs.scopeFindEntry(ctx, "/buckets/b")
+	require.NoError(t, err)
+	_, err = fs.scopeKvGet(ctx, filer.NewHardLinkId())
+	require.NoError(t, err)
+	require.NoError(t, fs.createEntryAtOwner(ctx, &filer.Entry{FullPath: "/buckets/b/f"}, 255))
+	require.Len(t, owner.tokens, 3)
+	for _, token := range owner.tokens {
+		require.True(t, strings.HasPrefix(token, "Bearer ") && token != "Bearer caller", token)
+	}
 }
