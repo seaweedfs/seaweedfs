@@ -436,6 +436,7 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 
 		// Evaluate each statement in the policy
 		for _, statement := range policy.Statement {
+			e.noteObjectTagUse(ctx, &statement, evalCtx)
 			if e.statementMatches(&statement, evalCtx) {
 				match := StatementMatch{
 					PolicyName:   policyName,
@@ -569,6 +570,7 @@ func (e *PolicyEngine) EvaluatePolicyDocument(ctx context.Context, evalCtx *Eval
 	hasAllow := false
 
 	for _, statement := range policyDoc.Statement {
+		e.noteObjectTagUse(ctx, &statement, evalCtx)
 		if e.statementMatches(&statement, evalCtx) {
 			match := StatementMatch{
 				PolicyName:   policyName,
@@ -599,6 +601,19 @@ func (e *PolicyEngine) EvaluatePolicyDocument(ctx context.Context, evalCtx *Eval
 
 // statementMatches checks if a statement matches the evaluation context
 func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *EvaluationContext) bool {
+	return e.statementApplies(statement, evalCtx) && e.matchesConditions(statement.Condition, evalCtx)
+}
+
+// noteObjectTagUse tells the caller when a statement that applies to the
+// request decides on the tags of the object.
+func (e *PolicyEngine) noteObjectTagUse(ctx context.Context, statement *Statement, evalCtx *EvaluationContext) {
+	if policy_engine.HasExistingObjectTagKey(statement.Condition) && e.statementApplies(statement, evalCtx) {
+		policy_engine.NoteObjectTagUse(ctx)
+	}
+}
+
+// statementApplies checks the principal, action and resource of a statement.
+func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *EvaluationContext) bool {
 	// Check principal match (for trust policies)
 	// If Principal field is present, it must match
 	if statement.Principal != nil {
@@ -622,16 +637,7 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 		return false
 	}
 	checkNotResource := !stsAction || (statement.Principal == nil && roleName != "")
-	if checkNotResource && len(statement.NotResource) > 0 && e.excludedByNotResource(statement, evalCtx) {
-		return false
-	}
-
-	// Check conditions
-	if !e.matchesConditions(statement.Condition, evalCtx) {
-		return false
-	}
-
-	return true
+	return !checkNotResource || len(statement.NotResource) == 0 || !e.excludedByNotResource(statement, evalCtx)
 }
 
 // excludedByNotResource reports whether NotResource takes the resource out of
