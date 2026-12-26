@@ -606,6 +606,27 @@ func TestDescribeTableInternalVendsNothing(t *testing.T) {
 	}
 }
 
+// A declare whose vend is refused still answers for the table it declared,
+// without credentials.
+func TestDeclareAnswersWithoutCredentialsWhenTheVendIsRefused(t *testing.T) {
+	h := newTestHarness(t)
+	h.server.SetCredentialVendor(refusingVendor{})
+	h.createBucket(t, "lnc", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/lnc$ns/create", `{}`, http.StatusOK)
+
+	resp := decode[DeclareTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/lnc$ns$t/declare", `{"vend_credentials":true}`, http.StatusOK))
+	if resp.Location != "s3://lnc/ns/t" || resp.StorageOptions["aws_endpoint"] != "http://127.0.0.1:8333" {
+		t.Fatalf("declared %q %v", resp.Location, resp.StorageOptions)
+	}
+	if got, ok := resp.StorageOptions["aws_access_key_id"]; ok {
+		t.Errorf("vended %q", got)
+	}
+	if h.filer.Get("/buckets/lnc/ns/t", reservedMarker) == nil {
+		t.Error("the declare did not reserve the table")
+	}
+}
+
 // A declare may restate the dataset's own name path; any other location is refused.
 func TestDeclareTakesOnlyItsNamePath(t *testing.T) {
 	h := newTestHarness(t)

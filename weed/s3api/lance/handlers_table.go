@@ -165,8 +165,9 @@ func (s *Server) handleDeclareTable(w http.ResponseWriter, r *http.Request) {
 
 	options, err := s.storageOptions(r, bucket, location, wants(r, "vend_credentials", req.VendCredentials), func() bool { return writable })
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, codeInternal, err.Error())
-		return
+		// The table is declared by now, so answer for it without credentials.
+		glog.Warningf("lance: failed to vend credentials for %s: %v", location, err)
+		options, _ = s.storageOptions(r, bucket, location, false, nil)
 	}
 	// Properties are not persisted for a table, so neither response carries
 	// them: null says "this catalog does not keep them", where echoing the
