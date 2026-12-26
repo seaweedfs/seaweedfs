@@ -179,10 +179,12 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 			later := !found || last.tsNs <= tsNs || old != nil && last.path == from
 			if tsNs == 0 || later && !r.movedAfter(to, tsNs) {
 				r.Add(inode, putAt{to, tsNs})
+			} else if last.path == from {
+				r.Remove(inode) // it has left there, for a directory that is gone since
 			}
 		}
 		if old != nil && from != to && entry.IsDirectory {
-			r.forgetBelow(from)
+			r.forgetBelow(from, tsNs)
 			if movedTsNs, _ := r.movedDirs.Peek(from); tsNs > movedTsNs {
 				r.movedDirs.Add(from, tsNs)
 			}
@@ -209,11 +211,11 @@ func (r renameHalves) movedAfter(name util.FullPath, tsNs int64) bool {
 	return false
 }
 
-// forgetBelow drops where the events put what is below dir, as a rename told in
-// one event has moved it all.
-func (r renameHalves) forgetBelow(dir util.FullPath) {
+// forgetBelow drops where events up to tsNs put what is below dir, as a rename
+// told in one event has moved it all.
+func (r renameHalves) forgetBelow(dir util.FullPath, tsNs int64) {
 	for _, inode := range r.Keys() {
-		if last, _ := r.Peek(inode); last.path.IsUnder(dir) {
+		if last, _ := r.Peek(inode); last.tsNs <= tsNs && last.path.IsUnder(dir) {
 			r.Remove(inode)
 		}
 	}
