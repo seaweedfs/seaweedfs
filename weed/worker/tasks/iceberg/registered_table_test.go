@@ -1,0 +1,101 @@
+package iceberg
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/table"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables/rowchannel"
+)
+
+// registerTable registers ns/reg with the catalog from the metadata file fileName, as a
+// client does with a table that another catalog created.
+func (f *claimFixture) registerTable(t *testing.T, fileName string) {
+	t.Helper()
+	location := "s3://" + claimTestBucket + "/ns/reg"
+	meta, err := table.NewMetadata(newTestSchema(), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.catalog("RegisterTable", &s3tables.RegisterTableRequest{TableBucketARN: f.arn, Namespace: []string{"ns"}, Name: "reg",
+		MetadataLocation: location + "/metadata/" + fileName, Metadata: &s3tables.TableMetadata{FullMetadata: full}}); err != nil {
+		t.Fatalf("RegisterTable: %v", err)
+	}
+}
+
+func (f *claimFixture) recordedVersion(t *testing.T, name string) int {
+	t.Helper()
+	var record tableMetadataEnvelope
+	if err := json.Unmarshal(f.attributes(name)[s3tables.ExtendedKeyMetadata], &record); err != nil {
+		t.Fatal(err)
+	}
+	return record.MetadataVersion
+}
+
+// The worker commits to a registered table whatever its metadata file is called. Iceberg's
+// Java library numbers the first file of a table 0, which the catalog records as version 1.
+func TestWorkerCommitsToRegisteredTable(t *testing.T) {
+	for fileName, registered := range map[string]int{
+		"00000-2b1f6d0a-3a52-4b4e-9d55-0f1f8f8a1c11.metadata.json": 1,
+		"v0.metadata.json":    1,
+		"table.metadata.json": 1,
+		"00001-2b1f6d0a-3a52-4b4e-9d55-0f1f8f8a1c11.metadata.json": 1,
+		"00004-2b1f6d0a-3a52-4b4e-9d55-0f1f8f8a1c11.metadata.json": 4,
+		"v7.metadata.json": 7,
+	} {
+		t.Run(fileName, func(t *testing.T) {
+			f := newClaimFixture(t)
+			f.registerTable(t, fileName)
+			if got := f.recordedVersion(t, "reg"); got != registered {
+				t.Fatalf("registered as version %d, want %d", got, registered)
+			}
+			for commit, value := range []string{"first", "second"} {
+				err := NewHandler(nil).commitWithRetry(t.Context(), f.fs.Client, claimTestBucket, "ns/reg", fileName, Config{MaxCommitRetries: 1},
+					func(_ table.Metadata, builder *table.MetadataBuilder) error {
+						return builder.SetProperties(iceberg.Properties{"maintained": value})
+					})
+				if err != nil {
+					t.Fatalf("%s commit: %v", value, err)
+				}
+				if got, want := f.recordedVersion(t, "reg"), registered+commit+1; got != want {
+					t.Fatalf("version %d after the %s commit, want %d", got, value, want)
+				}
+			}
+			state, err := loadCurrentMetadata(t.Context(), f.fs.Client, claimTestBucket, "ns/reg")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := state.Metadata.Properties()["maintained"]; got != "second" {
+				t.Fatalf("maintained = %q, want the second commit", got)
+			}
+		})
+	}
+}
+
+// Admitted rows reach a table registered from metadata file 0. Until they do, the table
+// takes no commit from a client either.
+func TestRowIngestIntoRegisteredTable(t *testing.T) {
+	f := newClaimFixture(t)
+	f.registerTable(t, "00000-2b1f6d0a-3a52-4b4e-9d55-0f1f8f8a1c11.metadata.json")
+	f.fs.ServeVolumes(t)
+	channel, err := rowchannel.Enable(t.Context(), f.fs.Client, s3tables.GetTablePath(claimTestBucket, "ns", "reg"), rowchannel.EnableOptions{Replication: "000"})
+	if err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	rows := &rowIngestFixture{fs: f.fs, in: rowchannel.NewIngester(singleFilerClient{f.fs.Client}), table: channel}
+	rows.admitAs(t, newTestSchema(), *iceberg.UnpartitionedSpec, 1, 2, 3)
+
+	result, err := newRowIngest(NewHandler(nil), f.fs.Client, "worker").run(t.Context(), claimTestBucket, "ns/reg", nil)
+	if err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+	if !result.committed || result.rows != 3 {
+		t.Fatalf("result %+v, want 3 rows committed", result)
+	}
+}

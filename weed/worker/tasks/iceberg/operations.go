@@ -781,7 +781,9 @@ func (h *Handler) commitWithOptions(
 
 		// Determine new metadata file name. Include a timestamp suffix so
 		// concurrent writers stage to distinct files instead of clobbering.
-		currentVersion := extractMetadataVersion(metaFileName)
+		// The catalog counts from 1: it registers a table whose file name gives
+		// no version, or 0 as the first one from Iceberg's Java library, as 1.
+		currentVersion := max(extractMetadataVersion(metaFileName), 1)
 		newVersion := currentVersion + 1
 		newMetadataFileName := fmt.Sprintf("v%d-%d.metadata.json", newVersion, time.Now().UnixNano())
 
