@@ -1873,10 +1873,12 @@ In every v1.1.x:
     master makes it build that list again from the servers that report to it. Neither step was tested for this fault.
   - **How to tell that it is over for a volume:** once the server is back, note the volume's `HeadLSN` while
     `Chunk.RemoteLSN` is still behind it. If no cut runs on its own (`--chunk-capture-interval 0`, the default for a
-    volume that is not named, and no snapshot schedule), run one (`sw-block ops chunk cut`): the writes stay local
-    until a checkpoint commits. When `Chunk.RemoteLSN` has reached the noted number, a committed checkpoint
-    covers everything written up to then. Do not go by `LastCutNs` or by `LastCutFailure` being gone: a checkpoint
-    with nothing new to upload changes both. One successful upload does not show that SeaweedFS places every new
+    volume that is not named, and no snapshot schedule), run one, since the writes stay local until a checkpoint
+    commits: `sw-block ops chunk cut --volume NAME --status-addr STATUS_ADDR`, plus `--at ID,EPOCH` from the holder's
+    start line for a named volume. That needs a holder started with `--status-addr` and `--chunk-control-endpoint`;
+    without them nothing checkpoints the volume while this holder runs. When `Chunk.RemoteLSN` has reached the
+    noted number, a committed checkpoint covers everything written up to then. Do not go by `LastCutNs` or by
+    `LastCutFailure` being gone: a checkpoint with nothing new to upload changes both. One successful upload does not show that SeaweedFS places every new
     chunk well, so watch several checkpoints, and every volume.
 - **No guest freeze.** Snapshots are crash-consistent only.
 - **Shared I/O caps** can starve a volume or blockmaster (section 8).
