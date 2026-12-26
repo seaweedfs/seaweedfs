@@ -1846,6 +1846,30 @@ In every v1.1.x:
   replicated. A placement that fails for lack of free volume slots still fails. After `-apply`, run the command again
   without `-apply`: a volume it still lists is still under replicated (with no free slot, `-apply` prints `no progress
   made on N under replicated volumes` and stops); add capacity, then run `-apply` again.
+- **Uploads can keep going to a volume server that is down** (seen once, in a test with SeaweedFS 4.58). A rack's
+  volume server was stopped just after SeaweedFS had grown new volumes on it. For the test's whole limit of 6 minutes
+  the master kept naming that server for new chunks, and every upload failed. What in SeaweedFS causes it is not
+  proven, and nothing seen puts a limit on how long it can last.
+  - **What you see:** the holder logs a WARN `cuts failing: code=remote_unavailable`, whose cause ends in
+    `connection refused` (or a timeout) at one volume server's address, although the filer answers and other volume
+    servers are up. It logs one WARN per unbroken run of failures with the same code, and `Repeats` counts that run. On
+    `/status/durable`, `Chunk.Stats.LastCutFailure` holds `Repeats` and names the same address, and `UnprotectedBytes`
+    beside it grows with every guest write. An upload that happens to go to another volume can still succeed, so
+    checkpoints may fail only some of the time.
+  - **What is safe:** guest I/O goes on, and what the volume acknowledged stays in its local data on this host, while
+    there is local space for it. The last committed checkpoint stays valid. A read of data that is not local yet (a
+    volume started from an image, or restored) still needs the store, so it can wait or fail.
+  - **What is at risk:** everything acknowledged after the last committed checkpoint exists on this host only. While
+    checkpoints fail, that loss window grows without a bound: a lost host or disk loses all of it.
+  - **What to do:** keep the volume's host and its disk running. Do not stop, detach, move or restore the volume: a
+    stop's final checkpoint fails in the same way. Bring the named volume server back at the same address. If it
+    cannot come back, look in `weed shell` with `volume.list` for volumes that still show it; restarting the SeaweedFS
+    master makes it build that list again from the servers that report to it. Neither step was tested for this fault.
+  - **How to tell that it is over for a volume:** once the server is back, note the volume's `HeadLSN` while
+    `Chunk.RemoteLSN` is still behind it. When `Chunk.RemoteLSN` has reached the noted number, a committed checkpoint
+    covers everything written up to then. Do not go by `LastCutNs` or by `LastCutFailure` being gone: a checkpoint
+    with nothing new to upload changes both. One successful upload does not show that SeaweedFS places every new
+    chunk well, so watch several checkpoints, and every volume.
 - **No guest freeze.** Snapshots are crash-consistent only.
 - **Shared I/O caps** can starve a volume or blockmaster (section 8).
 - **The finalize is one-way** (section 7).
