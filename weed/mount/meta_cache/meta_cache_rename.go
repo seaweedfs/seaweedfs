@@ -201,8 +201,8 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 	from := util.NewFullPath(resp.GetDirectory(), old.GetName())
 	to := util.NewFullPath(cmp.Or(event.NewParentPath, resp.GetDirectory()), entry.GetName())
 	// what this mount stores in place puts no file at the name, and its answer
-	// may come after events of others
-	if event.NewEntry != nil && !(own && old != nil && from == to) {
+	// may come after events of others; a link it makes there still tells none
+	if event.NewEntry != nil && !(own && old != nil && from == to && len(entry.HardLinkId) == 0) {
 		r.notePut(to, entry, tsNs, own)
 	}
 	if inode == 0 || len(entry.HardLinkId) > 0 {

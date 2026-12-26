@@ -171,6 +171,10 @@ func TestRenameToldInTwoEvents(t *testing.T) {
 	linkMoved.EventNotification.OldEntry.HardLinkId, linkMoved.EventNotification.NewEntry.HardLinkId = []byte("link"), []byte("link")
 	linkedOver := own(change("/dir", &filer_pb.Entry{Name: "other"}, "/dir", entry("new", 9)))
 	linkedOver.EventNotification.NewEntry.HardLinkId = []byte("other link")
+	linkedHere, linkedHereAnswered := own(change("/dir", &filer_pb.Entry{Name: "new"}, "/dir", entry("new", 7))), own(change("/dir", entry("new", 7), "/dir", entry("new", 7)))
+	linkedHere.EventNotification.NewEntry.HardLinkId, linkedHereAnswered.EventNotification.NewEntry.HardLinkId = []byte("link"), []byte("link")
+	linkedAway := change("/dir", entry("new", 7), "/dir", entry("moved", 7))
+	linkedAway.EventNotification.OldEntry.HardLinkId, linkedAway.EventNotification.NewEntry.HardLinkId = []byte("link"), []byte("link")
 	for _, c := range []struct {
 		name   string
 		events []event
@@ -190,6 +194,8 @@ func TestRenameToldInTwoEvents(t *testing.T) {
 		{"to a name a file without a number has taken since", []event{put("/dir", "new", 7), change("/dir", entry("other", 0), "/dir", entry("new", 0)), remove("/dir", "old", 7, keepChunks)}, ""},
 		{"to a name another file has taken since, after this mount's answer to a store there", []event{at(100, put("/dir", "new", 7)), at(300, change("/dir", entry("other", 9), "/dir", entry("new", 9))), own(at(200, change("/dir", &filer_pb.Entry{Name: "new"}, "/dir", entry("new", 7)))), at(301, remove("/dir", "old", 7, keepChunks))}, ""},
 		{"to a name another file has taken since, after the filer's answer to this mount's store there", []event{at(100, put("/dir", "new", 7)), at(300, change("/dir", entry("other", 9), "/dir", entry("new", 9))), own(at(200, change("/dir", entry("new", 7), "/dir", entry("new", 7)))), at(301, remove("/dir", "old", 7, keepChunks))}, ""},
+		{"to a name this mount has linked the file at and it has left since", []event{put("/dir", "new", 7), linkedHere, linkedAway, remove("/dir", "old", 7, keepChunks)}, ""},
+		{"to a name this mount has linked the file at and it has left since, as the filer answered", []event{put("/dir", "new", 7), linkedHereAnswered, linkedAway, remove("/dir", "old", 7, keepChunks)}, ""},
 		{"after a late event about the file there", []event{at(200, put("/dir", "new", 7)), at(150, change("/dir", entry("new", 7), "/dir", entry("new", 7))), at(300, remove("/dir", "old", 7, keepChunks))}, "/dir/new"},
 		{"over a file a rename put there before", []event{at(100, put("/dir", "new", 9)), at(200, put("/dir", "new", 7)), at(300, remove("/dir", "old", 7, keepChunks))}, "/dir/new"},
 		{"of a directory", []event{put("/dir", "new", 7), put("/dir/new", "file", 8), remove("/dir/old", "file", 8, keepChunks), remove("/dir", "old", 7, keepChunks)}, "/dir/new"},
