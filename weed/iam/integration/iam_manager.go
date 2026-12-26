@@ -1585,6 +1585,7 @@ func (m *IAMManager) AssumeRoleWithCredentials(ctx context.Context, request *sts
 
 	// The STS service evaluates the trust policy again and gets only the context.
 	conditions := trustRequestContext(ctx)
+	conditions["sts:RoleSessionName"] = request.RoleSessionName
 	if request.DurationSeconds != nil {
 		conditions["sts:DurationSeconds"] = *request.DurationSeconds
 	}
