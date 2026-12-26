@@ -158,9 +158,12 @@ has the restore, with the statement that the old host is fenced:
 
 One host, over loopback: the store, one named volume, a file, a checkpoint, a stop, a look, a start again, and
 the file read back. This sequence ran once on one volume, typed from this page by someone who used only the
-page. Step 1's `mkdir`, its `fs.configure` sync rule and the notes about that run were added afterwards: the
-rule has not run from this page. It is a trial, not a deployment:
-nothing here is for data you keep.
+page. Step 1's `mkdir`, its `fs.configure` sync rule and the notes about that run were added afterwards. Step 1's
+wait line and step 5's two command blocks were added later as well. The whole page then ran once more, steps 1 to
+11, from a script with these lines, in a fresh virtual machine (Linux 6.8, arm64) with a second NVMe disk attached;
+that disk was unchanged at the end. It is a trial, not a deployment:
+nothing here is for data you keep. Run it in a virtual machine you can throw away, with no disk attached that you
+keep.
 
 `N` is a name you choose, `DIR` a directory for the volume's local data (it need not exist), `NQN` an NVMe
 subsystem name you choose, `ID` and `G` what the answers print.
@@ -180,8 +183,13 @@ weed filer -ip=127.0.0.1 -port=8888 -master=127.0.0.1:9333 -defaultStoreDir=f
 ```
 
 The block commands take the filer's gRPC address in `--chunk-filer`. Its default is the filer's HTTP port plus
-10000 (8888 gives 18888) unless `weed filer -port.grpc` sets another: here `127.0.0.1:18888`. Give the store a
-moment before the next step: in that run the filer was ready about 5 s after its start.
+10000 (8888 gives 18888) unless `weed filer -port.grpc` sets another: here `127.0.0.1:18888`. Wait until
+the filer answers there before the next line. In bash, this ends when it does (1 s to 10.5 s after the
+start in three runs):
+
+```bash
+until (exec 3<>/dev/tcp/127.0.0.1/18888) 2>/dev/null; do sleep 1; done
+```
 
 Set the store's sync rule on the chunk path BEFORE the first create. A named volume's process refuses to upload
 under a path whose rule does not fsync (`store_not_synced`), so without the rule its first cut with data fails:
@@ -189,6 +197,9 @@ under a path whose rule does not fsync (`store_not_synced`), so without the rule
 ```bash
 printf 'fs.configure -locationPrefix=/swblock/chunks -fsync=true -apply\nexit\n' | weed shell -master=127.0.0.1:9333 -filer=127.0.0.1:8888
 ```
+
+Go on only if that line printed the rule: a locations entry with `/swblock/chunks` and fsync true. On an error
+such as connection refused the rule is not set: type the line again.
 
 The operations manual's
 [store section](docs/operations-manual.md#durability-depends-on-seaweedfs-keeping-acknowledged-writes) is required
@@ -217,20 +228,69 @@ blockvolume --named-volume N --at ID,1 --server-id s1 --replica-id r1 \
 It serves when it prints `{"component":"blockvolume","phase":"nvme-listening","nvme_addr":"127.0.0.1:4600","subsys_nqn":NQN}`
 (0.3 s in that run). Before it, it prints `incarnation ID,1`: that `1` is the holder's epoch, which step 6 needs.
 
-**4. Attach.**
+**4. Attach.** `NQN` must be a name that no connected device has: `nvme list-subsys` must not show it before this
+step. If the connect fails, stop here: step 5 would then look at another device with that name.
 
 ```bash
 nvme connect -t tcp -a 127.0.0.1 -s 4600 -n NQN
 ```
 
-The address is that of `--nvme-listen`, the name that of `--nvme-subsysnqn`. **Find the device before you go
-on.** The connect prints the controller (in that run `connecting to device: nvme0`); the block device is then
-`/dev/nvme0n1`, and `nvme list` shows it by its model, `SeaweedFS V3 BlockVol`, and its size. On your host the
-numbers can differ, and the next step erases a device.
+The address is that of `--nvme-listen`, the name that of `--nvme-subsysnqn`. The connect prints the controller
+(in that run `connecting to device: nvme0`, so the block device was `/dev/nvme0n1`), and `nvme list` shows the
+device by its model, `SeaweedFS V3 BlockVol`, and its size. Do not take the device's name from that line or from
+a guess: on many hosts `nvme0n1` is the boot disk, every Seaweed Block disk has the same model, and a name can
+pass to another disk when a connection is lost. Step 5 finds the device by the volume's own NQN.
 
-**5. Write.** Make a file system on that device, mount it on a mount point of yours, write a file with `fsync`
-(the runs used `dd ... conv=fsync`), and note the file's hash with a hash command of yours. Making a file system
-erases the device: be sure it is the device of step 4.
+**5. Write.** Making a file system erases a device, so the device is found by the volume's own NQN and checked
+again in the same step that formats it. In bash, as root, set `NQN` to the name you gave `--nvme-subsysnqn` and
+`MNT` to an empty directory of yours. First find the device (this block formats nothing; step 11 uses it again):
+
+```bash
+DEVS=()
+ok=1
+for b in /sys/block/nvme*; do
+  [[ ${b##*/} =~ ^nvme[0-9]+n[0-9]+$ ]] || continue   # a namespace, not a hidden path device (nvme0c0n1)
+  read -r n < "$b/device/subsysnqn" || { echo "STOP: the subsystem of ${b##*/} cannot be read"; ok=0; continue; }
+  [ "$n" != "$NQN" ] || DEVS+=("/dev/${b##*/}")
+done
+DEV=
+[ "$ok" = 1 ] && [ -n "$NQN" ] && [ "${#DEVS[@]}" = 1 ] && [ -b "${DEVS[0]}" ] && DEV=${DEVS[0]} && echo "device: $DEV"
+```
+
+Go on only after it prints `device:` and no `STOP`: then exactly one namespace has the volume's NQN. Now check
+the device and format it, in the same shell. The line formats only when every check passes: the device still has
+the NQN, it is a 2 GiB `SeaweedFS V3 BlockVol` disk, it has no holders (device-mapper or md), no partitions and no
+mount in this mount namespace (by device number, whatever path it was mounted through), and `wipefs` finds no
+signature on it. The `sh -c`
+part opens the device first and holds it open while it checks the NQN and the device number again and runs
+`wipefs`, `mkfs.ext4` and the mount: an open disk keeps its name and number, so no other disk can take them
+meanwhile. Do not reconnect the NQN or attach other disks while the trial runs.
+
+```bash
+[ -n "$DEV" ] && [ -d "$MNT" ] && N=${DEV#/dev/} && [ -b "$DEV" ] &&
+  read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN" ] &&            # still the volume's namespace
+  read -r SECTORS < "/sys/block/$N/size" && [ "$SECTORS" = 4194304 ] &&           # 2 GiB in 512-byte sectors
+  read -r MODEL < "/sys/block/$N/device/model" && [ "$MODEL" = 'SeaweedFS V3 BlockVol' ] &&
+  HOLDERS=/sys/block/$N/holders && [ -d "$HOLDERS" ] && [ -x "$HOLDERS" ] &&      # a searchable holders dir
+  HOLDERS=$(ls -A "$HOLDERS") && [ -z "$HOLDERS" ] &&
+  E=$(ls -A "/sys/block/$N") &&                                                    # no partitions:
+  printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
+  read -r MAJMIN < "/sys/block/$N/dev" && MI=$(cat /proc/self/mountinfo) &&        # mounts by device number
+  printf '%s\n' "$MI" | awk -v m="$MAJMIN" '$3 == m {f=1} END {exit (f ? 1 : 0)}' &&
+  FSUUID=$(cat /proc/sys/kernel/random/uuid) && [ -n "$FSUUID" ] &&               # chosen before the format
+  sh -c 'exec 3< "$1" && B=$(lsblk -dnr -o MAJ:MIN "$1") && [ "$B" = "$3" ] &&
+    read -r n < "/sys/block/${1#/dev/}/device/subsysnqn" && [ "$n" = "$2" ] &&
+    read -r M2 < "/sys/block/${1#/dev/}/dev" && [ "$M2" = "$3" ] &&
+    SIG=$(wipefs -- "$1") && [ -z "$SIG" ] && mkfs.ext4 -U "$4" "$1" && mount "$1" "$5"' \
+    sh "$DEV" "$NQN" "$MAJMIN" "$FSUUID" "$MNT" &&
+  echo "formatted and mounted: $DEV on $MNT"
+```
+
+Go on only after it prints `formatted and mounted:`. Do not run the line again once `mkfs.ext4` has succeeded:
+the check then refuses the disk, which now has a file system. If `mkfs.ext4` succeeded and only the mount failed,
+fix the cause, run the first block again, and mount only if `blkid -p -s UUID -o value "$DEV"` prints `$FSUUID`,
+the file system this line made: `mount "$DEV" "$MNT"`. Then write a file with `fsync` (the runs used
+`dd ... conv=fsync`) and note the file's hash with a hash command of yours.
 
 **6. Checkpoint.**
 
@@ -266,8 +326,9 @@ can be stale.
 **10. Start again.** The start line of step 3 with `--at ID,G` from step 9 and the same `--durable-root`, until
 it prints `nvme-listening` again. It prints `incarnation ID,1` again: the epoch is kept.
 
-**11. Attach again and read the file back.** The `nvme connect` line of step 4, then mount the device WITHOUT
-making a file system again, and compare the file's hash with the one of step 5. In that run the hash was equal,
+**11. Attach again and read the file back.** The `nvme connect` line of step 4, then find the device again with
+the first block of step 5 (its name can differ after a reconnect), mount it WITHOUT making a file system again,
+and compare the file's hash with the one of step 5. In that run the hash was equal,
 read from a fresh mount after the reconnect. A read-write mount writes to the volume. A read-only mount
 (`mount -o ro`) keeps applications from writing; it does not rule out every write to the device (a file system
 may still replay its journal).
