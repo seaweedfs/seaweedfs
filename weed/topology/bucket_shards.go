@@ -68,7 +68,7 @@ func (t *BucketShards) Version() uint64 {
 func (t *BucketShards) Table() *BucketShardTable {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	if t.version == 0 {
+	if t.version == 0 && t.leaderTerm == 0 {
 		return nil
 	}
 	table := &BucketShardTable{Version: t.version, LeaderTerm: t.leaderTerm}

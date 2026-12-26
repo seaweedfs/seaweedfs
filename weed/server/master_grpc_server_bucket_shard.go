@@ -193,7 +193,7 @@ func (ms *MasterServer) LeaseBucketShards(ctx context.Context, req *master_pb.Le
 	if ms.Topo.BucketShards.Version() == req.TableVersion {
 		return resp, nil
 	}
-	if table := ms.Topo.BucketShards.Table(); table != nil {
+	if table := ms.Topo.BucketShards.Table(); table != nil && table.Version > 0 {
 		resp.TableVersion = table.Version
 		for _, s := range table.Shards {
 			if s.FilerGroup == req.FilerGroup {
