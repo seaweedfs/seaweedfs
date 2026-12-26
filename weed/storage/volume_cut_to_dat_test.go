@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -393,6 +394,36 @@ func TestTornEndsAfterAFailedRepair(t *testing.T) {
 		if _, err = CheckVolumeDataIntegrity(c.ours, indexFile); err == nil || tornEnds(err) {
 			t.Errorf("%d rows: %v", rows, err)
 		}
+	}
+}
+
+// unreadableAt is a .dat whose disk fails to read what is at one offset.
+type unreadableAt struct {
+	backend.BackendStorageFile
+	at int64
+}
+
+func (f unreadableAt) ReadAt(p []byte, off int64) (int, error) {
+	if off == f.at {
+		return 0, syscall.EIO
+	}
+	return f.BackendStorageFile.ReadAt(p, off)
+}
+
+// Nor is an I/O error in reading the last indexed record what a power loss left.
+func TestTornEndsAfterAFailedAnchorRead(t *testing.T) {
+	c := newCatchUpTest(t, NeedleMapInMemory, "")
+	c.write(1, "some data", c.ours)
+	c.write(2, "some data", c.ours)
+	resize(c.ours.FileName(".idx"), types.NeedleMapEntrySize)
+	indexFile, err := os.OpenFile(c.ours.FileName(".idx"), os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	c.ours.DataBackend = unreadableAt{c.ours.DataBackend, int64(c.ours.SuperBlock.BlockSize())}
+	if _, err = CheckVolumeDataIntegrity(c.ours, indexFile); err == nil || tornEnds(err) {
+		t.Error(err)
 	}
 }
 

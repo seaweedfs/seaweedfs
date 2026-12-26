@@ -359,6 +359,9 @@ func repairUnindexedDatTail(v *Volume, indexFile *os.File, indexSize int64, tail
 			onDiskSize = 0
 		}
 		anchor, err := readTailNeedle(v.DataBackend, version, offset.ToActualOffset(), onDiskSize)
+		if isStorageIoError(err) {
+			return 0, 0, fmt.Errorf("read last indexed needle %v at %d: %w", key, offset.ToActualOffset(), err)
+		}
 		if err != nil {
 			return 0, 0, fmt.Errorf("last indexed needle %v at %d: %v: %w", key, offset.ToActualOffset(), err, errTailNotTorn)
 		}
