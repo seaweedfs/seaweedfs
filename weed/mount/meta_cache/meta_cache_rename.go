@@ -136,6 +136,8 @@ func dirsAbove(name util.FullPath) iter.Seq[util.FullPath] {
 // a directory, the last recentEventDedupWindow of them. For the apply loop only.
 type renameHalves struct {
 	*simplelru.LRU[uint64, putAt]
+	// movedDirs has the stamp of the rename that moved each directory away.
+	movedDirs *simplelru.LRU[util.FullPath, int64]
 }
 
 // putAt is where an event put a file, at the event's commit stamp.
@@ -146,7 +148,8 @@ type putAt struct {
 
 func newRenameHalves() renameHalves {
 	put, _ := simplelru.NewLRU[uint64, putAt](recentEventDedupWindow, nil)
-	return renameHalves{put}
+	dirs, _ := simplelru.NewLRU[util.FullPath, int64](recentEventDedupWindow, nil)
+	return renameHalves{put, dirs}
 }
 
 // movedTo takes the next event, own if this mount made the change, and returns
@@ -172,12 +175,17 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 			// A create the subscription brings late does not undo a later rename.
 			// Filers stamp by their own clocks: a rename from where the file was
 			// put comes after, whatever its stamp.
-			if last, found := r.Peek(inode); !found || tsNs == 0 || last.tsNs <= tsNs || old != nil && last.path == from {
+			last, found := r.Peek(inode)
+			later := !found || last.tsNs <= tsNs || old != nil && last.path == from
+			if tsNs == 0 || later && !r.movedAfter(to, tsNs) {
 				r.Add(inode, putAt{to, tsNs})
 			}
 		}
 		if old != nil && from != to && entry.IsDirectory {
 			r.forgetBelow(from)
+			if movedTsNs, _ := r.movedDirs.Peek(from); tsNs > movedTsNs {
+				r.movedDirs.Add(from, tsNs)
+			}
 		}
 		return ""
 	}
@@ -188,6 +196,17 @@ func (r renameHalves) movedTo(resp *filer_pb.SubscribeMetadataResponse, own bool
 		return last.path
 	}
 	return ""
+}
+
+// movedAfter reports whether a directory above name was renamed away after
+// tsNs: what an event of then put there has gone along.
+func (r renameHalves) movedAfter(name util.FullPath, tsNs int64) bool {
+	for dir := range dirsAbove(name) {
+		if movedTsNs, found := r.movedDirs.Peek(dir); found && movedTsNs > tsNs {
+			return true
+		}
+	}
+	return false
 }
 
 // forgetBelow drops where the events put what is below dir, as a rename told in
