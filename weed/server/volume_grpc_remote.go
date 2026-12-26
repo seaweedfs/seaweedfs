@@ -660,10 +660,12 @@ func (vs *VolumeServer) FetchAndWriteNeedle(ctx context.Context, req *volume_ser
 
 	wg.Wait()
 
-	// local write error wins; otherwise surface the first replica failure
+	// local write error wins, unless a replica said another needle has the
+	// file id: the filer must then leave the id. Otherwise surface the first
+	// replica failure.
 	err = localErr
 	for _, replicaErr := range replicaErrs {
-		if err == nil {
+		if err == nil || operation.IsFileIdTaken(replicaErr) && !operation.IsFileIdTaken(err) {
 			err = replicaErr
 		}
 	}
