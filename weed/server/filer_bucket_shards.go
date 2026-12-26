@@ -332,7 +332,21 @@ func (fs *FilerServer) linkRecordAtOwner(ctx context.Context, key []byte) ([]byt
 	if _, isForwarded := forwardedShardVersion(ctx); isForwarded && !isHere {
 		return nil, filer.ErrKvNotFound
 	}
-	if isHere || bucket != "" && shard == nil {
+	if isHere {
+		var value []byte
+		err = fs.atBucketOwner(ctx, util.FullPath(fs.filer.DirBucketsPath).Child(bucket), func() (err error) {
+			value, err = fs.filer.Store.KvGet(ctx, key)
+			return err
+		}, func(ctx context.Context, owner pb.ServerAddress) (err error) {
+			value, err = fs.linkRecordElsewhere(ctx, key, []pb.ServerAddress{owner})
+			if err == nil && len(value) == 0 {
+				err = filer.ErrKvNotFound
+			}
+			return err
+		})
+		return value, err
+	}
+	if bucket != "" && shard == nil {
 		return fs.filer.Store.KvGet(ctx, key)
 	}
 	owners := fs.bucketShards.owners()
