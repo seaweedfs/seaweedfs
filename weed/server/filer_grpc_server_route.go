@@ -33,6 +33,12 @@ func (fs *FilerServer) writeOwner(key string) pb.ServerAddress {
 	if fs.filer.Dlm == nil {
 		return ""
 	}
+	if owner := fs.bucketOwner(util.FullPath(strings.TrimPrefix(key, s3_constants.ObjectWriteRouteKeyPrefix))); owner != "" {
+		if owner.Equals(fs.option.Host) {
+			return ""
+		}
+		return owner
+	}
 	owner := fs.filer.Dlm.LockRing.WriteOwner(key)
 	if owner == fs.option.Host {
 		return ""
