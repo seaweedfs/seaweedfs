@@ -231,8 +231,32 @@ func (h *STSHandlers) HandleSTSRequest(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// withTrustConditions hands the condition keys of a request for a role to the
+// role's trust policy. caller is who signed the request, if anyone did.
+func (h *STSHandlers) withTrustConditions(r *http.Request, caller *Identity) *http.Request {
+	conditions := make(map[string]interface{})
+	if h.iam != nil {
+		if s3iam, ok := h.iam.iamIntegration.(*S3IAMIntegration); ok {
+			conditions = s3iam.extractRequestContext(r)
+		}
+	}
+	for _, parameter := range []string{"ExternalId", "RoleSessionName", "DurationSeconds"} {
+		if value := r.FormValue(parameter); value != "" {
+			conditions["sts:"+parameter] = value
+		}
+	}
+	if caller != nil {
+		// The ARN of a session does not name the user it was issued to.
+		if user, _ := caller.Claims["aws:username"].(string); user != "" {
+			conditions["aws:username"] = user
+		}
+	}
+	return r.WithContext(integration.WithTrustRequest(r.Context(), conditions))
+}
+
 // handleAssumeRoleWithWebIdentity handles the AssumeRoleWithWebIdentity API action
 func (h *STSHandlers) handleAssumeRoleWithWebIdentity(w http.ResponseWriter, r *http.Request) {
+	r = h.withTrustConditions(r, nil)
 	ctx := r.Context()
 
 	// Extract parameters from form (supports both query and POST body)
@@ -396,6 +420,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	// Record the caller so the audit entry for the AssumeRole call itself names
 	// who asked for the session, not just the session it minted.
 	r = r.WithContext(recordIdentityInContext(r, identity))
+	r = h.withTrustConditions(r, identity)
 
 	glog.V(2).Infof("AssumeRole: caller identity=%s, roleArn=%s, sessionName=%s",
 		identity.Name, roleArn, roleSessionName)
@@ -524,6 +549,8 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 
 // handleAssumeRoleWithLDAPIdentity handles the AssumeRoleWithLDAPIdentity API action
 func (h *STSHandlers) handleAssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *http.Request) {
+	r = h.withTrustConditions(r, nil)
+
 	// Extract parameters from form
 	roleArn := r.FormValue("RoleArn")
 	roleSessionName := r.FormValue("RoleSessionName")

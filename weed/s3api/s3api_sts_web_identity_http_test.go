@@ -193,6 +193,26 @@ func TestAssumeRoleWithWebIdentityOverHTTP(t *testing.T) {
 		}
 	})
 
+	t.Run("the trust policy sees where the request comes from", func(t *testing.T) {
+		for sourceRange, want := range map[string]int{"192.0.2.0/24": http.StatusOK, "198.51.100.0/24": http.StatusForbidden} {
+			officeTrust := trustPolicy("test-oidc")
+			officeTrust.Statement[0].Condition = map[string]map[string]interface{}{"IpAddressIfExists": {"aws:SourceIp": sourceRange}}
+			require.NoError(t, manager.CreateRole(ctx, "", "OfficeRole", &integration.RoleDefinition{
+				RoleName: "OfficeRole", TrustPolicy: officeTrust, AttachedPolicies: []string{"WebIdentityPolicy"},
+			}))
+			form := url.Values{
+				"Action": {"AssumeRoleWithWebIdentity"}, "Version": {"2011-06-15"}, "RoleSessionName": {"web-session"},
+				"RoleArn":          {"arn:aws:iam::" + defaultAccountID + ":role/OfficeRole"},
+				"WebIdentityToken": {signOIDCToken(t, "oidc-user-1")},
+			}
+			req := httptest.NewRequest(http.MethodPost, "http://sts.seaweedfs.test/?"+form.Encode(), nil)
+			req.RemoteAddr = "192.0.2.1:1234"
+			rec := httptest.NewRecorder()
+			handlers.HandleSTSRequest(rec, req)
+			assert.Equal(t, want, rec.Code, "%s: %s", sourceRange, rec.Body.String())
+		}
+	})
+
 	t.Run("inline session policy is reported in PackedPolicySize", func(t *testing.T) {
 		sessionPolicy := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"]}]}`
 		form := url.Values{

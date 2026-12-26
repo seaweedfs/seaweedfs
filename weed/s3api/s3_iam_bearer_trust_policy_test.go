@@ -60,6 +60,7 @@ func TestOIDCBearerEnforcesRoleTrustPolicy(t *testing.T) {
 			Rules: []providers.MappingRule{
 				{Claim: "groups", Value: "denied-group", Role: "arn:aws:iam::role/BearerDeniedRole"},
 				{Claim: "groups", Value: "trusted-group", Role: "arn:aws:iam::role/BearerTrustedRole"},
+				{Claim: "groups", Value: "office-group", Role: "arn:aws:iam::role/BearerOfficeRole"},
 			},
 		},
 	}))
@@ -108,6 +109,14 @@ func TestOIDCBearerEnforcesRoleTrustPolicy(t *testing.T) {
 		AttachedPolicies: []string{"BearerTestPolicy"},
 	}))
 
+	officeTrust := trustPolicy("test-oidc")
+	officeTrust.Statement[0].Condition = map[string]map[string]interface{}{"IpAddressIfExists": {"aws:SourceIp": "192.0.2.0/24"}}
+	require.NoError(t, iamManager.CreateRole(ctx, "", "BearerOfficeRole", &integration.RoleDefinition{
+		RoleName:         "BearerOfficeRole",
+		TrustPolicy:      officeTrust,
+		AttachedPolicies: []string{"BearerTestPolicy"},
+	}))
+
 	signJWT := func(groups ...string) string {
 		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
 			"iss":    server.URL,
@@ -124,11 +133,13 @@ func TestOIDCBearerEnforcesRoleTrustPolicy(t *testing.T) {
 	}
 
 	s3iam := NewS3IAMIntegration(iamManager, "localhost:8888")
-	authenticate := func(token string) (*IAMIdentity, s3err.ErrorCode) {
+	authenticateFrom := func(address, token string) (*IAMIdentity, s3err.ErrorCode) {
 		req := httptest.NewRequest("GET", "/test-bucket/test-object", http.NoBody)
+		req.RemoteAddr = address + ":1234"
 		req.Header.Set("Authorization", "Bearer "+token)
 		return s3iam.AuthenticateJWT(ctx, req)
 	}
+	authenticate := func(token string) (*IAMIdentity, s3err.ErrorCode) { return authenticateFrom("192.0.2.1", token) }
 
 	deniedToken := signJWT("denied-group")
 
@@ -149,6 +160,12 @@ func TestOIDCBearerEnforcesRoleTrustPolicy(t *testing.T) {
 	identity, errCode = authenticate(signJWT("trusted-group"))
 	require.Equal(t, s3err.ErrNone, errCode)
 	assert.Equal(t, "arn:aws:iam::role/BearerTrustedRole", identity.Principal)
+
+	// a trust policy sees where the request comes from
+	_, errCode = authenticateFrom("192.0.2.1", signJWT("office-group"))
+	assert.Equal(t, s3err.ErrNone, errCode)
+	_, errCode = authenticateFrom("198.51.100.1", signJWT("office-group"))
+	assert.Equal(t, s3err.ErrAccessDenied, errCode)
 }
 
 // An OIDC bearer token's aws:userid claim is server-asserted from the

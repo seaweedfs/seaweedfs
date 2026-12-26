@@ -1817,10 +1817,11 @@ func setPrincipalContext(requestContext map[string]interface{}, principal string
 		requestContext["aws:username"] = userName
 		requestContext["aws:userid"] = userName
 	}
-	if arnInfo.AccountID != "" {
-		requestContext["aws:PrincipalAccount"] = arnInfo.AccountID
+	variables := policy_engine.ExtractPrincipalVariables(principal)
+	if account := variables["aws:PrincipalAccount"]; len(account) == 1 {
+		requestContext["aws:PrincipalAccount"] = account[0]
 	}
-	if types := policy_engine.ExtractPrincipalVariables(principal)["aws:principaltype"]; len(types) == 1 {
+	if types := variables["aws:principaltype"]; len(types) == 1 {
 		requestContext["aws:principaltype"] = types[0]
 	} else {
 		delete(requestContext, "aws:principaltype")
@@ -1965,7 +1966,7 @@ func (m *IAMManager) validateTrustPolicyForWebIdentity(ctx context.Context, role
 	}
 
 	// Create evaluation context for trust policy validation
-	requestContext := make(map[string]interface{})
+	requestContext := trustRequestContext(ctx)
 
 	// Try to parse as JWT first, fallback to mock token handling
 	tokenClaims, err := parseJWTTokenForTrustPolicy(webIdentityToken)
@@ -2054,9 +2055,8 @@ func (m *IAMManager) validateTrustPolicyForCredentials(ctx context.Context, role
 		return fmt.Errorf("role has no trust policy")
 	}
 
-	requestContext := map[string]interface{}{
-		"aws:FederatedProvider": request.ProviderName,
-	}
+	requestContext := trustRequestContext(ctx)
+	requestContext["aws:FederatedProvider"] = request.ProviderName
 	if request.DurationSeconds != nil {
 		requestContext["sts:DurationSeconds"] = *request.DurationSeconds
 	}
