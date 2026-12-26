@@ -146,9 +146,11 @@ func (ms *MasterServer) UpdateBucketShard(ctx context.Context, req *master_pb.Up
 		}
 	}
 
-	if found && req.Filer != current.Owner && !req.Force {
-		// a takeover may name fewer copies, never one the old owner did not
-		claimed := next.Owner == current.Owner && !slices.Equal(next.UpToDate, current.UpToDate)
+	if found && req.Filer != current.Owner {
+		// a takeover may name fewer copies, never one the old owner did not, and
+		// none if it is forced: they may be ahead of the new owner
+		claimed := next.Owner == current.Owner && !slices.Equal(next.UpToDate, current.UpToDate) ||
+			next.Owner != current.Owner && len(next.UpToDate) > 0 && !slices.Contains(current.UpToDate, next.Owner)
 		for _, copy := range next.UpToDate {
 			claimed = claimed || !slices.Contains(current.UpToDate, copy)
 		}
